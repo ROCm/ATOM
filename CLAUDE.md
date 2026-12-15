@@ -114,7 +114,11 @@ Key entry points:
   the model plan's `kernels(step)` -> the build keys, each built, compiled and
   gated on every rank on the step's first `prepare`, then a read-only
   `StepLaunchers` the forward looks each key up in; `kernels(step)` raising
-  anything but `MonoUnsupported` raises on every rank), the routing wrapper's
+  anything but `MonoUnsupported` raises on every rank; a step taken instead
+  from an `aot_preload.AotPreloader` where one holds its keys: built from the
+  model's install by CPU child processes into aiter's FlyDSL AOT cache and
+  gated there, the model supplying its `AotKernels` -- cache name, sources,
+  entry key, builder, ABI, as V4.1's `indexer_aot`), the routing wrapper's
   lazy runner (`route`), debug wait reports, kernel argument tables, compile-only
   builds and their traced hand-offs (`compile.trace` / `compile.check_traced`),
   the refusals every model shares (`deployment`), a built kernel's code
@@ -160,7 +164,8 @@ Key entry points:
   deployment runs in its `build_plan.py` (MiniMax-M3, `M3Plan`; DeepSeek-V4.1 and
   Kimi-K3, both wrapped after load through
   `models.registry.mono_decode_installers`; V4.1's per-step cell decisions live in
-  `deepseek_v41/mono/{index,attention,moe}_plan.py`, each called by both the
+  `atom/mono/dsa_indexer/plan.py` (the indexer's, shared with the standalone
+  indexer) and `deepseek_v41/mono/{attention,moe}_plan.py`, each called by both the
   kernel and its CPU I3 test; its dual-copy regions in `numa_plan.py`; every
   build key a runner deploys in `build_plan.py` (`StepPlan`, made from the
   loaded model or from the HF config, so a harness builds the runner's keys;
@@ -222,7 +227,13 @@ Key entry points:
   through the selected KV slots; any model with the V3.2-style `Indexer`, keyed and
   named by the layer's `IndexerShape`, `plan.unsupported` the shapes it is not
   written for); the bf16 GEMV it shares with K1 / K2 is
-  `atom/mono/device/gemv.py`. GLM-5.2's single `kernels/kernel.py` covers the
+  `atom/mono/device/gemv.py`. The same package holds DeepSeek-V4.1's indexer
+  (q projection, FP4 MFMA scoring, Top-512; a long request's keys split over the
+  TP ranks): one standalone launch a selecting layer on the decode steps its
+  whole-layer kernels do not take (`ATOM_DSV41_MONO_INDEXER`, on by default for
+  the FP4 MFMA index cache: TP2/4/8 up to 384 rows, DP attention 2/4/8 up to 192
+  a rank; host side `deepseek_v41/mono/indexer*.py`), and the plan and query
+  pieces V4.1's whole-layer kernels score with. GLM-5.2's single `kernels/kernel.py` covers the
   whole layer, `kernels/op.py` is its host wrapper, and `kernels/geometry.py` /
   `kernels/geometry_config.py` hold its launch geometry and its own `LayerConfig`.
   What is NOT GLM-5.2's sits in `atom/mono/`: the storage vocabulary and host-side

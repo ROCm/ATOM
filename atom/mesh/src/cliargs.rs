@@ -317,16 +317,16 @@ pub struct CliArgs {
     )]
     pub dp_aware_pools: Vec<String>,
 
-    /// Follow the KV cache events each worker reports at /kv_event_sources (ATOM, vLLM),
-    /// or publishes where --kv-event-source says, replaying missed batches from engines
-    /// that keep them (ATOM_KV_EVENTS_REPLAY_ENDPOINT); /kv_events/sources shows every
-    /// subscription
+    /// Follow the KV cache events each worker reports at /kv_event_sources (ATOM, vLLM;
+    /// an ATOM gRPC worker reports them in GetServerInfo), or publishes where
+    /// --kv-event-source says, replaying missed batches from engines that keep them
+    /// (ATOM_KV_EVENTS_REPLAY_ENDPOINT); /kv_events/sources shows every subscription
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     pub kv_events: bool,
 
     /// With --kv-events, where a DP rank of a worker publishes its KV events, as JSON;
-    /// repeat it for each rank. For a worker that serves no /kv_event_sources, as one
-    /// reached over gRPC (its engine starts no HTTP server):
+    /// repeat it for each rank. For a worker that reports none, as a vLLM one reached
+    /// over gRPC (its engine starts no HTTP server):
     /// {"worker":"grpc://<host>:<port>","rank":<the rank's number in its batches, 0 if
     /// left out>,"endpoint":"tcp://*:<the port the rank binds>","block_size":<tokens per
     /// hashed block>,"replay_endpoint":"tcp://*:<port>","topic":"<the publisher's>"}. A

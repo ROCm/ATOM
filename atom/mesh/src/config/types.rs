@@ -145,12 +145,13 @@ pub struct RouterConfig {
     /// worker, and its engine places each request on a rank.
     #[serde(default)]
     pub dp_aware_pools: Vec<String>,
-    /// Follow the KV cache events of each worker, where it reports publishing them at
-    /// `/kv_event_sources` or where `kv_event_sources` declares.
+    /// Follow the KV cache events of each worker, where it reports publishing them (at
+    /// `/kv_event_sources`, or, an ATOM gRPC worker, in its GetServerInfo) or where
+    /// `kv_event_sources` declares.
     #[serde(default)]
     pub kv_events: bool,
     /// With `kv_events`, where the DP ranks of workers that report no sources publish
-    /// theirs, as a gRPC worker's, one entry a rank; a worker named here is not asked.
+    /// theirs, as a vLLM gRPC worker's, one entry a rank; a worker named here is not asked.
     #[serde(default)]
     pub kv_event_sources: Vec<KvEventSourceConfig>,
     /// The admin port of each master of the Mooncake Store a worker offloads to.

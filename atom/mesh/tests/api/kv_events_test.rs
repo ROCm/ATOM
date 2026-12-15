@@ -305,8 +305,8 @@ async fn a_vllm_dp_server_registered_without_dp_aware_is_not_followed() {
 
 /// A source declared to the router (`--kv-event-source`) is followed in place of the
 /// worker's report: the worker is asked neither for its sources nor, a vLLM one, for its
-/// block size. So is a worker followed that could answer neither, as one reached over
-/// gRPC, whose engine starts no HTTP server.
+/// block size. So is a worker followed that could answer neither, as a vLLM one reached
+/// over gRPC, whose engine starts no HTTP server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_declared_kv_event_source_is_followed_in_place_of_the_workers_report() {
     let mut publisher = PubSocket::new();
