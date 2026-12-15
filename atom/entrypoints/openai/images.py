@@ -30,8 +30,9 @@ MAX_REQUEST_IMAGE_BYTES = 64 << 20
 # the byte limits and still decode to tens of GiB.
 MAX_REQUEST_PIXELS = 256 * 10**6
 MAX_IMAGES = 600
+# A longer side is scaled down to this, keeping the aspect ratio.
 MAX_SIDE = 8192
-# From this many images a request on, a side may be only half as long.
+# From this many images a request on, to half of it.
 MANY_IMAGES = 15
 MAX_SIDE_MANY = 4096
 DOWNLOAD_SECONDS = 60
@@ -259,27 +260,22 @@ def _shut(sock: socket.socket) -> None:
 
 def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
     """The image in its own mode, as the media loader returns one: color
-    conversion is the processor's, which may use the alpha channel."""
+    conversion is the processor's, which may use the alpha channel. A side
+    longer than ``side`` is scaled down to it, keeping the aspect ratio."""
     from PIL import Image
 
-    many = f" from {MANY_IMAGES} images a request on" if side < MAX_SIDE else ""
     # Pillow fails on bad data with more than OSError (SyntaxError, IndexError,
     # struct.error, ...): any of it is the client's data, not a server error.
     try:
         image = Image.open(io.BytesIO(data))
     except Image.DecompressionBombError as exc:  # too large to even open
-        raise ValueError(f"images are limited to {side} px a side{many}") from exc
+        raise ValueError(f"image too large: {exc}") from exc
     except Exception as exc:
         raise ValueError("invalid image data") from exc
     if image.format not in FORMATS:
         raise ValueError(
             f"unsupported image format {image.format}; "
             "supported: JPEG, PNG, GIF, WebP"
-        )
-    if max(image.size) > side:
-        raise ValueError(
-            f"images are limited to {side} px a side{many}, "
-            f"got {image.size[0]}x{image.size[1]}"
         )
     admit(image)
     try:
@@ -288,10 +284,11 @@ def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
         image.load()
     except Exception as exc:
         raise ValueError("invalid image data") from exc
-    if detail == "low":
+    fit = LOW_DETAIL_SIDE if detail == "low" else side
+    if max(image.size) > fit:
         if image.mode.startswith("I;16"):
             image = image.convert("I")  # Pillow resizes no 16-bit mode
-        image.thumbnail((LOW_DETAIL_SIDE, LOW_DETAIL_SIDE))
+        image.thumbnail((fit, fit))
     return image
 
 

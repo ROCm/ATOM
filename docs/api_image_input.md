@@ -21,8 +21,10 @@ rules is HTTP 400 before generation.
   bytes rather than the type a data URL declares or a server sends. The image
   keeps its own mode; color conversion is the processor's.
 - **Size.** An image is at most 32 MiB, base64 or fetched, and a request's
-  images at most 64 MiB together. A side is at most 8192 px, or 4096 px from
-  15 images a request on, and a request carries at most 600 images.
+  images at most 64 MiB together, and a request carries at most 600 images.
+  An image with a side longer than 8192 px, or 4096 px from 15 images a
+  request on, is scaled down to fit, keeping its aspect ratio, where
+  DeepSeek's contract refuses it.
   Beyond DeepSeek's limits, a request's images hold at most 256 megapixels
   together once decoded, as their headers say before any is decoded: images
   that compress well would otherwise fit the byte limits and decode to tens

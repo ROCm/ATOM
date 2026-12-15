@@ -226,7 +226,7 @@ def _png_header(width, height):
 
 def test_a_huge_image_is_refused_from_its_header():
     """Pillow refuses a 20000x20000 header on opening."""
-    with pytest.raises(ValueError, match="8192 px a side"):
+    with pytest.raises(ValueError, match="image too large"):
         _load(_image(_data_url(_png_header(20000, 20000))))
 
 
@@ -246,23 +246,26 @@ def test_an_image_is_at_most_32_mib_however_sent(monkeypatch):
         _load(_image(PNG))
 
 
-def test_a_side_is_at_most_8192_px_or_4096_from_15_images_on():
+def test_a_side_over_8192_px_or_4096_from_15_images_on_is_scaled_to_fit():
     def line(width):
         return _image(_data_url(_encoded(size=(width, 1), mode="1")))
 
-    _load(line(8192))
-    with pytest.raises(ValueError, match="8192 px a side"):
-        _load(line(8193))
-    _load(line(4097), *[_image(PNG)] * 13)
-    with pytest.raises(ValueError, match="4096 px a side from 15 images"):
-        _load(line(4097), *[_image(PNG)] * 14)
+    def size(loaded):
+        return loaded[0].size
+
+    assert size(_load(line(8192))) == (8192, 1)
+    assert size(_load(line(8193))) == (8192, 1)
+    # An OCRBench page, 1500x9007, keeps its aspect ratio.
+    page = _image(_data_url(_encoded(size=(1500, 9007), mode="1")))
+    assert size(_load(page)) == (1364, 8192)
+    assert size(_load(line(4097), *[_image(PNG)] * 13)) == (4097, 1)
+    assert size(_load(line(4097), *[_image(PNG)] * 14)) == (4096, 1)
     # Counted across the request, not per message.
     split = [
         {"role": "user", "content": [line(4097), *[_image(PNG)] * 6]},
         {"role": "user", "content": [_image(PNG)] * 8},
     ]
-    with pytest.raises(ValueError, match="4096 px a side from 15 images"):
-        images.load_chat_images(split)
+    assert images.load_chat_images(split)[0]["content"][0]["image"].size == (4096, 1)
 
 
 def test_a_requests_images_are_limited_together(monkeypatch):
