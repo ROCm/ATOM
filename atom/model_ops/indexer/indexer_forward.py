@@ -138,7 +138,7 @@ def sparse_attn_indexer(
     # A padded prefill replay hands the bucket's rows; the step's metadata
     # covers its scheduled rows alone. Later readers keep the bucket's slots.
     context = get_forward_context().context
-    mode = context.forward_mode
+    mode = getattr(context, "forward_mode", None)
     live = None
     if (
         context.is_prefill
