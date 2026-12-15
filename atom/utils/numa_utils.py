@@ -164,10 +164,17 @@ def numa_bind_to_node(gpu_id: int, label: str = "") -> None:
         )
 
 
+def _positive_int(value: str | None) -> bool:
+    try:
+        return int(value.strip()) > 0
+    except (AttributeError, ValueError):  # unset, or not a number
+        return False
+
+
 def cap_worker_threads(config) -> None:
     """Cap this worker's ATen intra-op threads at ``WORKER_INTRA_OP_THREADS``
-    when the deployment runs more than one GPU worker (TP x PCP x PP x DP,
-    counted for the whole deployment, not per host) and the launcher set no
+    when the deployment runs more than one GPU worker (TP x PCP x PP x DP, x2
+    under RapidServe, counted for the whole deployment, not per host) and the launcher set no
     thread count (``OMP_NUM_THREADS`` or ``MKL_NUM_THREADS``, either of which
     torch takes its default from).
 
@@ -184,9 +191,11 @@ def cap_worker_threads(config) -> None:
         * config.pcp_group_size
         * config.pipeline_parallel_size
         * config.parallel_config.data_parallel_size
+        # RapidServe runs a prefill and a decode worker set on the same GPUs.
+        * (2 if config.enable_rapidserve else 1)
     )
     if ranks < 2 or any(
-        os.environ.get(name, "").strip().isdigit() and int(os.environ[name]) > 0
+        _positive_int(os.environ.get(name))
         for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS")
     ):
         return

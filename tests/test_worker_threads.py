@@ -17,12 +17,13 @@ with stubbed_aiter():
     from atom.model_engine import async_proc
 
 
-def _config(tp=1, pcp=1, pp=1, dp=1):
+def _config(tp=1, pcp=1, pp=1, dp=1, rapidserve=False):
     return SimpleNamespace(
         tp_world_size=tp,
         pcp_group_size=pcp,
         pipeline_parallel_size=pp,
         parallel_config=SimpleNamespace(data_parallel_size=dp),
+        enable_rapidserve=rapidserve,
     )
 
 
@@ -47,6 +48,9 @@ def threads(monkeypatch):
         pytest.param(_config(dp=8), id="DP8 (DP attention's layout)"),
         pytest.param(_config(pcp=2), id="PCP2"),
         pytest.param(_config(pp=2), id="PP2"),
+        pytest.param(
+            _config(rapidserve=True), id="RapidServe TP1 (prefill + decode workers)"
+        ),
     ],
 )
 def test_a_multi_worker_deployment_caps_at_four(threads, config):
@@ -54,14 +58,15 @@ def test_a_multi_worker_deployment_caps_at_four(threads, config):
     assert threads["n"] == numa_utils.WORKER_INTRA_OP_THREADS == 4
 
 
+@pytest.mark.parametrize("value", ["16", "+16", " 16 "])
 @pytest.mark.parametrize("name", ["OMP_NUM_THREADS", "MKL_NUM_THREADS"])
-def test_a_launcher_thread_count_chooses(threads, monkeypatch, name):
-    monkeypatch.setenv(name, "16")
+def test_a_launcher_thread_count_chooses(threads, monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
     numa_utils.cap_worker_threads(_config(tp=8))
     assert threads["n"] == 118
 
 
-@pytest.mark.parametrize("value", ["", "abc", "0"])
+@pytest.mark.parametrize("value", ["", "abc", "0", "-2", "\u00b2"])
 def test_an_invalid_thread_count_still_caps(threads, monkeypatch, value):
     """torch ignores these and takes its full default, so the cap applies."""
     monkeypatch.setenv("OMP_NUM_THREADS", value)
