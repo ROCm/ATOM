@@ -244,12 +244,18 @@ checkpoint with its dense linears stored as per-channel FP8.
   group32 GEMM query) and [#8178](https://github.com/ROCm/aiter/pull/8178)
   (the clamped per-channel FP8 MoE at this checkpoint's 576-wide TP4
   intermediate). The pin above has both.
+- **Prefill all-reduce.** `AITER_QUICK_REDUCE_QUANTIZATION=INT4` moves the
+  prefill all-reduces (84 MB for an 8,192-token chunk) from RCCL to AITER's
+  INT4 quick reduce. On 4×MI308X that cut TTFT by about 5% at 32K and 64K
+  input tokens and 2% at 8K, with GSM8K and 64K passkey retrieval unchanged.
+  Decode all-reduces are below the quick-reduce threshold and do not change.
 
 TP4 (add `--method dspark --num-speculative-tokens 5` for DSpark):
 
 ```bash
 HIP_VISIBLE_DEVICES=0,1,2,3 OMP_NUM_THREADS=4 \
 AITER_REUSE_IDENTICAL_COMM_GROUPS=1 HF_HUB_OFFLINE=1 \
+AITER_QUICK_REDUCE_QUANTIZATION=INT4 \
 python3 -m atom.entrypoints.openai_server \
   --model <FP4PTPC checkpoint> --trust-remote-code \
   --server-port 8000 -tp 4 \
