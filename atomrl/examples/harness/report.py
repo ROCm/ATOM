@@ -99,7 +99,8 @@ def markdown(summary: dict) -> str:
             fence = "~" * max(3, longest + 1)
             details.append((number, fence, raw))
         else:
-            reason = raw.replace("|", "\\|").replace("\n", " ")
+            reason = raw.replace("|", "\\|")
+            reason = re.sub(r"\r\n?|\n", " ", reason)
             if r["status"] != "SKIP":
                 reason = reason[:300]
         lines.append(
