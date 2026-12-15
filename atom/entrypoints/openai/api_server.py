@@ -1523,9 +1523,8 @@ async def generate_async_multimodal(
     def completion_callback(request_output: RequestOutput):
         nonlocal kv_transfer_output_meta_info, num_cached_tokens_seen
         kv_transfer_output_meta_info = request_output.kv_transfer_params_output
-        _ct = getattr(request_output, "num_cached_tokens", 0)
-        if _ct:
-            num_cached_tokens_seen = _ct
+        if request_output.num_cached_tokens:
+            num_cached_tokens_seen = request_output.num_cached_tokens
         now = time.time()
         call_soon_unless_closed(
             loop,
@@ -1651,9 +1650,7 @@ async def generate_async_fanout(
                         "logprobs": request_output.logprobs,
                         "finished": request_output.finished,
                         "finish_reason": request_output.finish_reason,
-                        "num_cached_tokens": getattr(
-                            request_output, "num_cached_tokens", 0
-                        ),
+                        "num_cached_tokens": request_output.num_cached_tokens,
                         "ts": now,
                     },
                 ),

@@ -17,8 +17,8 @@ from atom.model_engine.request import RequestOutput
 
 class Engine:
     """Registers each preprocessed seq as ATOM's io_processor does. On submit a seq
-    gets two outputs: a token with the hit `cached` holds for its place in the
-    submission, then its end, which carries no count (the engine says it once)."""
+    gets two outputs, a token and then its end, each with the count `cached` holds
+    for it at the seq's place in the submission: (first output's, last output's)."""
 
     def __init__(self, cached):
         self.cached, self.ids = cached, itertools.count(1)
@@ -47,9 +47,10 @@ class Engine:
         return seqs
 
     def add_request(self, seqs):
-        for hit, seq in zip(self.cached, seqs, strict=True):
-            seq.callback(RequestOutput(seq.id, [5], False, num_cached_tokens=hit))
-            seq.callback(RequestOutput(seq.id, [6], True, "stop"))
+        for (first, last), seq in zip(self.cached, seqs, strict=True):
+            seq.callback(RequestOutput(seq.id, [5], False, num_cached_tokens=first))
+            end = RequestOutput(seq.id, [6], True, "stop", num_cached_tokens=last)
+            seq.callback(end)
 
 
 @pytest.fixture
@@ -67,8 +68,7 @@ def serve(monkeypatch):
     return serve
 
 
-def test_a_request_answers_the_count_the_engine_reported(serve):
-    engine = serve([7])
+def test_a_request_answers_the_latest_count_the_engine_reported(serve):
     sampling = SamplingParams(max_tokens=2)
 
     async def text():
@@ -78,17 +78,21 @@ def test_a_request_answers_the_count_the_engine_reported(serve):
         call = api_server.generate_async_multimodal([1, 2, 3], {}, sampling, "r")
         return [o async for o in call]
 
-    for answers in (text, media):
-        (output,) = asyncio.run(answers())
-        assert (output["num_tokens_output"], output["num_cached_tokens"]) == (2, 7)
-    assert engine.io_processor.requests == {}
+    # A count said once and not again stays; a later one replaces it.
+    for counts, answered in (((7, 0), 7), ((7, 8), 8), ((0, 0), 0)):
+        for answers in (text, media):
+            engine = serve([counts])
+            (output,) = asyncio.run(answers())
+            assert output["num_tokens_output"] == 2
+            assert output["num_cached_tokens"] == answered, (counts, answers)
+            assert engine.io_processor.requests == {}
 
 
-def test_each_of_n_siblings_answers_its_own_count(serve):
-    # One sibling whose prompt the engine found nowhere, between two it did.
-    engine = serve([7, 0, 9])
+def test_each_of_n_siblings_answers_its_own_latest_count(serve):
+    # A sibling whose count changes, one the engine found nowhere, one said once.
+    engine = serve([(7, 8), (0, 0), (9, 0)])
     sampling = SamplingParams(max_tokens=2, n=3, temperature=1.0)
     outputs = asyncio.run(api_server.generate_async_fanout([1, 2, 3], sampling, "r"))
-    assert [o["num_cached_tokens"] for o in outputs] == [7, 0, 9]
+    assert [o["num_cached_tokens"] for o in outputs] == [8, 0, 9]
     assert [o["num_tokens_output"] for o in outputs] == [2, 2, 2]
     assert engine.io_processor.requests == {}
