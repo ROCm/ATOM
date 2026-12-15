@@ -1703,6 +1703,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
                         t = torch.empty(shape, dtype=dtype, device="cuda")
                     dist.broadcast(t, src=src_global, group=pp_group)
                     yield k, t
+                    del t
                     continue
                 flat = torch.empty(
                     group[-1][1] + group[-1][2], dtype=torch.uint8, device="cuda"
@@ -1711,8 +1712,12 @@ class MegatronNativeEngine(MegatronBaseEngine):
                     for i, off, n in group:
                         t = _own_next(*metas[i])
                         flat[off : off + n].copy_(t.reshape(-1).view(torch.uint8))
+                        del t
                 dist.broadcast(flat, src=src_global, group=pp_group)
                 yield from _pp_chunk_views(flat, metas, group)
+                # Retained consumer views own their storage. The generator
+                # need not keep this allocation alive across the next chunk.
+                del flat
 
     @staticmethod
     def _stream_to_sink(

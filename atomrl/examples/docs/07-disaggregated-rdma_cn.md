@@ -1633,7 +1633,9 @@ Ray ATOM rollout ready: 4 colocated replicas
 R3Manager: router recording ENABLED
 ```
 
-同机 TP=2×4 且选择 `auto` 时，检查 `ATOM online weight reload` 的桶数和权重数。
+同机 TP=2×4 且选择 `auto` 时，逐步核对实际传输方式。
+CUDA IPC 路径检查 `ATOM online weight reload` 的桶数和权重数。
+共享内存路径检查 `load_weights_via_shm: done` 的参数数量。
 显式选择 `shared_folder` 时，检查 `reloaded weights from`。每步必须确认
 `callbacks: step=N`。
 
@@ -1642,7 +1644,7 @@ R3Manager: router recording ENABLED
 ```bash
 source "$HOME/qwen3-rdma-node.env"
 LOG="$RUNTIME_HOST_DIR/logs/qwen3-30b-a3b-atom-smoke3.log"
-grep -aE "ATOMReplicaManager|Ray ATOM rollout ready|ATOM online weight reload|reloaded weights|callbacks: step=" "$LOG" | tail -30
+grep -aE "ATOMReplicaManager|Ray ATOM rollout ready|ATOM online weight reload|load_weights_via_shm: done|reloaded weights|callbacks: step=" "$LOG" | tail -30
 grep -aiE "Traceback|OutOfMemory|illegal memory access|ca_comm|=nan" "$LOG" | tail
 ```
 

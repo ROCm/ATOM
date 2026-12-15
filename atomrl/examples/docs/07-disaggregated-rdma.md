@@ -1664,8 +1664,10 @@ Ray ATOM rollout ready: 4 colocated replicas
 R3Manager: router recording ENABLED
 ```
 
-For colocated TP=2 x 4 with `auto`, check the bucket and weight counts in
-`ATOM online weight reload`. For explicit `shared_folder`, check `reloaded weights from`.
+For colocated TP=2 x 4 with `auto`, check the transport used on each step.
+For CUDA IPC, check the bucket and weight counts in `ATOM online weight reload`.
+For shared memory, check the parameter count in `load_weights_via_shm: done`.
+For explicit `shared_folder`, check `reloaded weights from`.
 Each step must output `callbacks: step=N`.
 
 Check:
@@ -1673,7 +1675,7 @@ Check:
 ```bash
 source "$HOME/qwen3-rdma-node.env"
 LOG="$RUNTIME_HOST_DIR/logs/qwen3-30b-a3b-atom-smoke3.log"
-grep -aE "ATOMReplicaManager|Ray ATOM rollout ready|ATOM online weight reload|reloaded weights|callbacks: step=" "$LOG" | tail -30
+grep -aE "ATOMReplicaManager|Ray ATOM rollout ready|ATOM online weight reload|load_weights_via_shm: done|reloaded weights|callbacks: step=" "$LOG" | tail -30
 grep -aiE "Traceback|OutOfMemory|illegal memory access|ca_comm|=nan" "$LOG" | tail
 ```
 

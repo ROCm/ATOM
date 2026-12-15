@@ -395,7 +395,7 @@ def compute_rollout_correction_weights(
 
     # Masking non-finite rollout log-probs can remove every response token.
     # Neither the weight extrema nor the effective sample size is defined then.
-    mask_count = response_mask.sum().item()
+    mask_count = response_mask.sum(dtype=torch.float64).item()
     if mask_count == 0:
         return torch.zeros_like(is_weights), {}
 
@@ -405,7 +405,6 @@ def compute_rollout_correction_weights(
     # A response with no valid tokens contributes no sequence observation.
     # Keep real responses even when IcePop rejects all their weights.
     valid_rows = mask_bool.any(dim=-1)
-    metrics["rollout_is_mean"] = _masked_mean(is_weights, response_mask).item()
 
     if rollout_is == "token":
         above = raw_weights > threshold_upper
@@ -448,28 +447,26 @@ def compute_rollout_correction_weights(
 
     # Rejected tokens still count towards the population. They contribute
     # zero weight, unlike padding which contributes neither weight nor count.
-    weights = is_weights.clamp(min=0.0, max=threshold_upper)
-    mean = _masked_mean(weights, response_mask)
-    second = _masked_mean(weights.square(), response_mask)
-    if mask_count > 1:
-        var = second - mean.square()
-        metrics["rollout_is_std"] = torch.sqrt(torch.clamp(var, min=0.0)).item()
-    else:
-        metrics["rollout_is_std"] = 0.0
-
+    weights = is_weights.detach().double()
+    total = _masked_sum(weights, response_mask).item()
+    squares = _masked_sum(weights.square(), response_mask).item()
+    mean = total / mask_count
+    metrics["rollout_is_mean"] = mean
+    metrics["rollout_is_std"] = max(0.0, squares / mask_count - mean**2) ** 0.5
     if collect_ess_moments:
         metrics["_ess_count"] = mask_count
-        metrics["_ess_sum"] = metrics["rollout_is_mean"] * mask_count
-        metrics["_ess_sum_sq"] = second.item() * mask_count
-    else:
-        w_norm = weights / (mean + 1e-8)
-        mean_square = _masked_mean(w_norm.square(), response_mask).item()
-        if mean_square != 0.0:
-            metrics["rollout_is_eff_sample_size"] = 1.0 / mean_square
+        metrics["_ess_sum"] = total
+        metrics["_ess_sum_sq"] = squares
+    elif squares > 0:
+        metrics["rollout_is_eff_sample_size"] = min(
+            1.0, total**2 / (mask_count * squares)
+        )
 
     # Sequence-level metrics
     if is_weights.dim() > 1:
-        seq_mean_w = _masked_mean(is_weights, response_mask, axis=-1)[valid_rows]
+        seq_mean_w = _masked_mean(weights, response_mask, axis=-1)[valid_rows]
+        if collect_ess_moments:
+            metrics["_seq_sum_sq"] = seq_mean_w.square().sum().item()
         metrics["rollout_is_seq_mean"] = seq_mean_w.mean().item()
         metrics["rollout_is_seq_std"] = (
             seq_mean_w.std().item() if seq_mean_w.numel() > 1 else 0.0
@@ -636,6 +633,13 @@ def compute_rollout_correction_and_rejection_mask(
 
     op_m = compute_offpolicy_metrics(old_log_prob, rollout_log_prob, response_mask)
     metrics.update(op_m)
+    if collect_ess_moments:
+        # Population before rejection. Empty rows contribute to neither mean.
+        metrics["_tokens"] = response_mask.sum(dtype=torch.float64).item()
+        metrics["_rows"] = response_mask.bool().any(-1).sum().item()
+        metrics["_ratio_count"] = metrics[
+            "_rows" if rollout_is == "sequence" else "_tokens"
+        ]
 
     prefixed: dict[str, float] = {}
     for k, v in metrics.items():

@@ -229,3 +229,76 @@ def test_packed_export_delivery(monkeypatch):
         for (k, t), (name, expected) in zip(actual, stage[0] + stage[1], strict=True):
             assert k == name and t.dtype == expected.dtype
             assert torch.equal(t, expected)
+
+
+@pytest.mark.parametrize("family", ["DSV3", "QWEN3_MOE"])
+@pytest.mark.parametrize("targets", [{"sink_rank": 0}, {"consumer_ranks": {0, 2}}])
+@pytest.mark.parametrize("stack", [False, True])
+def test_moe_export_forwards_target_and_preserves_router_bias(
+    monkeypatch, family, targets, stack
+):
+    from atomrl.engine.training import model_specs
+
+    engine = object.__new__(eng.MegatronNativeEngine)
+    engine.module = object()
+    engine._spec = getattr(model_specs, family)
+    engine._dims = object()
+    seen = []
+
+    def gather(stack_experts=False, **route):
+        seen.append((stack_experts, route))
+        yield "expert", torch.ones(1)
+
+    engine._full_megatron_named_params_moe = gather
+    engine._router_bias_buffers = lambda: iter([("router_bias", torch.zeros(1))])
+    monkeypatch.setattr(model_specs.dsv3, "megatron_to_hf", lambda pairs: pairs)
+    monkeypatch.setattr(model_specs.gpt, "megatron_to_hf", lambda pairs, dims: pairs)
+    stream, _ = engine.get_per_tensor_param(stack_experts=stack, **targets)
+    names = [name for name, _ in stream]
+    assert seen == [(stack and family == "QWEN3_MOE", targets)]
+    assert names == (["expert", "router_bias"] if family == "DSV3" else ["expert"])
+
+
+def test_pp_broadcast_releases_previous_buffer_before_next_allocation(monkeypatch):
+    import weakref
+
+    mpu = SimpleNamespace(
+        get_pipeline_model_parallel_world_size=lambda: 2,
+        get_pipeline_model_parallel_group=lambda: object(),
+        get_pipeline_model_parallel_rank=lambda: 0,
+    )
+    monkeypatch.setitem(
+        sys.modules, "megatron.core", SimpleNamespace(parallel_state=mpu)
+    )
+    # Local packed pair, remote singleton, then a second packed pair.
+    local = [("a", (1,), torch.float32), ("b", (1,), torch.float32)]
+    remote = [("large", (1 << 19,), torch.float32), *local]
+
+    def gather(output, entry, group):
+        output[:] = [entry, remote]
+
+    monkeypatch.setattr(eng.dist, "all_gather_object", gather)
+    monkeypatch.setattr(eng.dist, "get_global_rank", lambda group, i: i)
+    monkeypatch.setattr(eng.dist, "broadcast", lambda t, src, group: None)
+    engine = object.__new__(eng.MegatronNativeEngine)
+    engine._agreed_export_limits_mb = lambda: (0, 1)
+    engine._stage_plan = lambda stack: local
+    engine._stage_metadata = lambda plan: plan
+    engine._stage_named_params = lambda plan: (
+        (k, torch.ones(shape)) for k, shape, _ in plan
+    )
+    allocate = torch.empty
+    buffers = []
+
+    def tracked_empty(shape, *, dtype, device):
+        assert all(ref() is None for ref in buffers)
+        buf = allocate(shape, dtype=dtype)
+        buffers.append(weakref.ref(buf))
+        return buf
+
+    monkeypatch.setattr(torch, "empty", tracked_empty)
+    stream = engine._full_named_params()
+    # The consumer releases each view before requesting the next one.
+    assert [next(stream)[0] for _ in range(5)] == ["a", "b", "large", "a", "b"]
+    assert list(stream) == []
+    assert len(buffers) == 3

@@ -23,7 +23,6 @@ import math
 import os
 import shutil
 import time
-from collections import Counter
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import asdict, is_dataclass
@@ -107,56 +106,158 @@ _INSIGHT_LENGTH_EDGES = (
 )
 
 
-def _reduce_step_metrics(metrics: dict[str, float], device: torch.device) -> None:
-    """Reduce the same keys on all ranks, averaging only reporting ranks.
-
-    Compute ESS from the global weight moments. Entropy already has a
-    separate token-weighted reduction.
-    """
-    dist = torch.distributed
-    local = tuple(key for key in metrics if key != "entropy")
-    reported: list[tuple[str, ...]] = [()] * dist.get_world_size()
-    dist.all_gather_object(reported, local)
-    counts = Counter(key for keys in reported for key in keys)
-
-    # Pack by operation to avoid per-key collectives and device readbacks.
-    groups: dict[str, list[str]] = {"max": [], "min": [], "mean": []}
-    ess_keys = (
-        "rollout_corr/_ess_count",
-        "rollout_corr/_ess_sum",
-        "rollout_corr/_ess_sum_sq",
-    )
-    for key in sorted(counts):
-        suffix = key.rsplit("/", 1)[-1] if "/" in key else ""
-        groups[suffix if suffix in ("min", "max") else "mean"].append(key)
-
-    for reduction, op, missing in (
-        ("max", dist.ReduceOp.MAX, -math.inf),
-        ("min", dist.ReduceOp.MIN, math.inf),
-        ("mean", dist.ReduceOp.SUM, 0.0),
+def _correction_count(key: str, metrics: dict[str, float]) -> float:
+    """Population of a local mean, before rejection or batch normalization."""
+    prefix, _, name = key.partition("/")
+    if prefix not in ("rollout_corr", "rollout_correction"):
+        return 1.0
+    if name.startswith("rollout_is_ratio_fraction_"):
+        return metrics["rollout_corr/_ratio_count"]
+    if (
+        name.startswith("rollout_is_seq_")
+        or name.endswith("_seq_masked_fraction")
+        or name
+        in {
+            "training_ppl",
+            "training_log_ppl",
+            "rollout_ppl",
+            "rollout_log_ppl",
+            "log_ppl_diff",
+            "log_ppl_abs_diff",
+            "ppl_ratio",
+            "chi2_seq",
+        }
     ):
-        keys = groups[reduction]
-        if not keys:
-            continue
-        values = torch.tensor(
-            [metrics.get(key, missing) for key in keys],
-            dtype=torch.float64,
-            device=device,
-        )
-        dist.all_reduce(values, op=op)
-        for key, value in zip(keys, values.tolist()):
-            if reduction == "mean" and key not in ess_keys:
-                value /= counts[key]
-            metrics[key] = value
+        return metrics["rollout_corr/_rows"]
+    if name == "rollout_is_batch_norm_factor":
+        # Each rank applied its own factor to the training weights.
+        return 1.0
+    return metrics.get("rollout_corr/_tokens", 1.0)
 
-    # Pack these sums with the scalar means. Empty shards contribute zero.
-    # Keep the local ESS normalization epsilon and omit undefined ratios.
-    if ess_keys[0] in metrics:
-        count, total, squares = (metrics.pop(k) for k in ess_keys)
-        if count > 0 and squares > 0:
-            metrics["rollout_corr/rollout_is_eff_sample_size"] = (
-                total / count + 1e-8
-            ) ** 2 / (squares / count)
+
+class _StepMetrics:
+    """Collect correction moments and reduce the non-Ray training step."""
+
+    def __init__(self, distributed: bool, device: torch.device) -> None:
+        self.distributed = distributed
+        self.device = device
+        self.keys: list[str] = []
+
+    def correct(
+        self, batch: DataProto, config: Any
+    ) -> tuple[DataProto, dict[str, float]]:
+        from atomrl.algorithms.rollout_correction import (
+            compute_rollout_correction_and_add_to_batch,
+        )
+
+        return compute_rollout_correction_and_add_to_batch(
+            batch, config, collect_ess_moments=self.distributed
+        )
+
+    def reduce(
+        self, metrics: dict[str, float], entropy_sum: float, entropy_tokens: float
+    ) -> None:
+        if not self.distributed:
+            return
+        dist = torch.distributed
+        # Share the new-key flag with entropy's existing token-weighted SUM.
+        # A missing key requires no rediscovery; zero presence suppresses it.
+        new_keys = metrics.keys() - {"entropy"} - set(self.keys)
+        state = torch.tensor(
+            [entropy_sum, entropy_tokens, bool(new_keys)],
+            dtype=torch.float64,
+            device=self.device,
+        )
+        dist.all_reduce(state, op=dist.ReduceOp.SUM)
+        total, tokens, discover = state.tolist()
+        if tokens:
+            metrics["entropy"] = total / tokens
+        if discover:
+            reported: list[tuple[str, ...]] = [()] * dist.get_world_size()
+            dist.all_gather_object(reported, tuple(new_keys))
+            self.keys = sorted(set(self.keys).union(*reported))
+        if not self.keys:
+            return
+
+        # One packed SUM for weighted sums, denominators and presence.
+        # Pack both extrema in a MAX by negating the minima.
+        sums = []
+        extrema = []
+        directions = {}
+        for key in self.keys:
+            suffix = key.rsplit("/", 1)[-1]
+            if key.startswith(("rollout_corr/", "rollout_correction/")):
+                if suffix.endswith(("_max", "_max_deviation")):
+                    suffix = "max"
+                elif suffix.endswith("_min"):
+                    suffix = "min"
+            present = key in metrics
+            value = metrics.get(key, 0.0)
+            if suffix in ("min", "max"):
+                sign = 1 if suffix == "max" else -1
+                directions[key] = sign
+                extrema.append(sign * value if present else -math.inf)
+            weight = _correction_count(key, metrics) if present else 0.0
+            if key.startswith("rollout_corr/_"):
+                weight = 1.0
+            sums.append((value * weight, weight, present))
+
+        packed = torch.tensor(sums, dtype=torch.float64, device=self.device)
+        dist.all_reduce(packed, op=dist.ReduceOp.SUM)
+        if extrema:
+            bounds = torch.tensor(extrema, dtype=torch.float64, device=self.device)
+            dist.all_reduce(bounds, op=dist.ReduceOp.MAX)
+            extrema = bounds.tolist()
+        limits = dict(zip(directions, extrema))
+
+        moments = {}
+        for key, (value, weight, present) in zip(self.keys, packed.tolist()):
+            if not present:
+                continue
+            if key.startswith("rollout_corr/_"):
+                moments[key.split("/", 1)[1]] = value
+                metrics.pop(key, None)
+            elif key in directions:
+                metrics[key] = limits[key] * directions[key]
+            else:
+                metrics[key] = value / weight if weight else 0.0
+
+        if "_ess_count" in moments:
+            count = moments["_ess_count"]
+            total = moments["_ess_sum"]
+            squares = moments["_ess_sum_sq"]
+            metrics["rollout_corr/rollout_is_std"] = math.sqrt(
+                max(0.0, squares / count - (total / count) ** 2)
+            )
+            if squares > 0:
+                metrics["rollout_corr/rollout_is_eff_sample_size"] = min(
+                    1.0, total**2 / (count * squares)
+                )
+        if "_seq_sum_sq" in moments:
+            n = moments["_rows"]
+            mean = metrics["rollout_corr/rollout_is_seq_mean"]
+            centered = moments["_seq_sum_sq"] - n * mean**2
+            metrics["rollout_corr/rollout_is_seq_std"] = (
+                math.sqrt(max(0.0, centered) / (n - 1)) if n > 1 else 0.0
+            )
+
+
+def _generation_metrics_batch(batch: DataProto, lengths: list[int]) -> DataProto:
+    """Use actual generation lengths without modifying the training tensors."""
+    if not lengths:
+        return batch
+    attention = batch.tensors["attention_mask"]
+    generated = attention.new_tensor(
+        batch.meta.get("response_lengths", lengths), dtype=torch.float
+    )
+    return DataProto(
+        tensors={
+            **batch.tensors,
+            "prompt_length": (attention.sum(-1) - generated).clamp_min(0),
+            "response_length": generated,
+        },
+        meta=batch.meta.copy(),
+    )
 
 
 def _insight_ids(first_group: int, rows: int, per_group: int) -> dict[str, list[int]]:
@@ -968,7 +1069,7 @@ class RLTrainer:
         whose ROCm wake allocates its KV cache, or when the checkpoint's size
         cannot be read.
         """
-        if not getattr(self, "_ray_use_atom", False):
+        if not self._ray_use_atom:
             return None
         if hasattr(self, "_atom_wake_bytes"):
             return self._atom_wake_bytes
@@ -1514,7 +1615,7 @@ class RLTrainer:
             return
 
         fp8_sync = self.config.weight_sync.resolve_fp8_quantize()
-        if fp8_sync and getattr(self, "_ray_use_atom", False):
+        if fp8_sync and self._ray_use_atom:
             raise RuntimeError(
                 "weight_sync.fp8_quantize requires a vLLM FP8 rollout. "
                 "ATOM expects unquantized weights from the trainer."
@@ -4275,6 +4376,10 @@ class RLTrainer:
         my_indices = partitions[self._rank]
         perm = torch.tensor(my_indices, device=self._device, dtype=torch.long)
         batch.reorder(perm)
+        # DataProto.reorder only touches tensors and ragged rows.
+        if "response_lengths" in batch.meta:
+            lengths = batch.meta["response_lengths"]
+            batch.meta["response_lengths"] = [lengths[i] for i in my_indices]
         return stats
 
     def _dynamic_mini_batches(
@@ -4523,6 +4628,7 @@ class RLTrainer:
             )
             self._sync_weights_to_atom()
 
+        step_metrics = _StepMetrics(self._is_distributed, self._device)
         for step in range(start_step, total_steps):
             step_start = time.time()
             self.global_step = step
@@ -4807,13 +4913,7 @@ class RLTrainer:
                 and _rollout_lp is not None
             )
             if _rc_want:
-                from atomrl.algorithms.rollout_correction import (
-                    compute_rollout_correction_and_add_to_batch,
-                )
-
-                batch, _rc_metrics = compute_rollout_correction_and_add_to_batch(
-                    batch, _rc_cfg, collect_ess_moments=self._is_distributed
-                )
+                batch, _rc_metrics = step_metrics.correct(batch, _rc_cfg)
 
             # --- Seqlen balanced partitioning ---
             # (verl/utils/seqlen_balancing.py, verl/trainer/ppo/ray_trainer.py L1098-1165)
@@ -4824,6 +4924,21 @@ class RLTrainer:
                 and self._world_size > 1
             ):
                 _balance_metrics = self._balance_batch(batch)
+
+            # Measure the selected generation rows before PPO reshuffles them.
+            from atomrl.trainer.metric_utils import compute_data_metrics
+
+            try:
+                data_view = _generation_metrics_batch(batch, response_lengths)
+                data_view.meta["max_response_length"] = int(
+                    self.config.policy.max_response_length
+                )
+                _data_m = compute_data_metrics(
+                    data_view, use_critic=self._critic_worker is not None
+                )
+                del data_view
+            except (RuntimeError, ValueError):
+                _data_m = {}
 
             if self._use_atom and self._atom_engine is not None:
                 self._reload_optimizer_to_gpu()
@@ -5101,44 +5216,14 @@ class RLTrainer:
             if _balance_metrics:
                 metrics.update(_balance_metrics)
 
-            # Comprehensive data metrics (verl/trainer/ppo/metric_utils.py L89-268)
-            try:
-                from atomrl.trainer.metric_utils import compute_data_metrics
-
-                batch.meta["max_response_length"] = int(
-                    self.config.policy.max_response_length
-                )
-                _data_m = compute_data_metrics(
-                    batch, use_critic=self._critic_worker is not None
-                )
-                metrics.update(_data_m)
-            except (RuntimeError, ValueError):
-                pass
+            metrics.update(_data_m)
 
             metrics["seq/max_len"] = int(sequences.shape[1])
             metrics["seq/mean_response_len"] = float(
                 sum(response_lengths) / max(1, len(response_lengths))
             )
 
-            if self._is_distributed:
-                # Cross-rank reduction must respect the metric's semantics:
-                # ``*/max`` is a maximum (use MAX), ``*/min`` is a minimum (use MIN),
-                # everything else is a mean (AVG). Previously AVG was applied to all,
-                # which turned ``response_length/max`` etc. into the *mean of per-rank
-                # maxes* (a fractional value far below the true global max) and made
-                # length/entropy max comparisons against verl misleading.
-                # entropy: token-weighted GLOBAL token-mean across ranks (verl-aligned).
-                # all_reduce SUM of (sum, tok) then divide — NOT AVG of per-rank means,
-                # which is biased when ranks have different response-token counts.
-                _et = torch.tensor(
-                    [_ent_sum_local, _ent_tok_local],
-                    dtype=torch.float64,
-                    device=self._device,
-                )
-                torch.distributed.all_reduce(_et, op=torch.distributed.ReduceOp.SUM)
-                if float(_et[1].item()) > 0:
-                    metrics["entropy"] = float(_et[0].item() / _et[1].item())
-                _reduce_step_metrics(metrics, self._device)
+            step_metrics.reduce(metrics, _ent_sum_local, _ent_tok_local)
 
             # Validation
             val_steps = getattr(self.config, "val_steps", 0)
@@ -5556,24 +5641,7 @@ class RLTrainer:
             compute_timing_metrics,
         )
 
-        if response_lengths:
-            # Generation lengths precede loss masking. Give the dashboard its
-            # own view without adding columns to the actor's training batch.
-            # Ray balances the tensor rows and the per-row metadata together.
-            # Keep the original length lists paired for global_seqlen below.
-            attention = batch.tensors["attention_mask"]
-            generated = attention.new_tensor(
-                batch.meta.get("response_lengths", response_lengths), dtype=torch.float
-            )
-            batch = DataProto(
-                tensors={
-                    **batch.tensors,
-                    "prompt_length": (attention.sum(-1) - generated).clamp_min(0),
-                    "response_length": generated,
-                },
-                meta=batch.meta,
-            )
-
+        batch = _generation_metrics_batch(batch, response_lengths)
         batch.meta["max_prompt_length"] = self._max_prompt_length()
         batch.meta["max_response_length"] = int(self.config.policy.max_response_length)
         metrics.update(

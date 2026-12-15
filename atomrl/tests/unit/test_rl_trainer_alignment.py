@@ -665,6 +665,7 @@ def test_ipc_sync_refuses_fp8_quantize_on_the_safetensors_fallback() -> None:
     stub = SimpleNamespace(
         _ray_rollout_mgr=SimpleNamespace(num_replicas=4, servers=[]),
         _actor_wg=SimpleNamespace(num_workers=8),
+        _ray_use_atom=False,
         _rollout_wg=SimpleNamespace(),  # separated -> fallback
         config=SimpleNamespace(weight_sync=WeightSyncConfig(fp8_quantize=True)),
     )
@@ -1316,6 +1317,38 @@ def test_generation_metrics_survive_finite_rejection(backend, guard):
     assert not batch["response_mask"].any()
 
 
+@pytest.mark.parametrize("rank", [0, 1])
+def test_native_metrics_keep_generated_length_after_rejection_and_balance(rank) -> None:
+    from atomrl.core.protocol import DataProto
+    from atomrl.trainer.metric_utils import compute_data_metrics
+
+    trainer = object.__new__(RLTrainer)
+    trainer._device = torch.device("cpu")
+    trainer._rank = rank
+    trainer._world_size = 2
+    lengths = [1, 4, 2, 3]
+    batch = DataProto(
+        tensors={
+            "attention_mask": torch.arange(6) < torch.tensor(lengths)[:, None] + 2,
+            "response_mask": torch.arange(5) < torch.tensor([0, 4, 2, 3])[:, None],
+            "rewards": torch.tensor(lengths, dtype=torch.float),
+        },
+        meta={"response_lengths": lengths},
+    )
+    trainer._balance_batch(batch)
+    expected = batch["rewards"].tolist()
+    assert batch.meta["response_lengths"] == expected
+    mask = batch["response_mask"].clone()
+    data = compute_data_metrics(
+        rl_trainer._generation_metrics_batch(batch, lengths), use_critic=False
+    )
+    assert data["response_length/mean"] == pytest.approx(sum(expected) / len(expected))
+    assert data["prompt_length/mean"] == 2
+    assert data["response/aborted_ratio"] == 0
+    assert torch.equal(batch["response_mask"], mask)
+    assert "response_length" not in batch.tensors
+
+
 def test_generation_metrics_follow_balanced_rows() -> None:
     from atomrl.core.protocol import DataProto
 
@@ -1350,6 +1383,17 @@ def test_generation_metrics_follow_balanced_rows() -> None:
     assert batch["response_mask"].sum().item() == 2
 
 
+@pytest.mark.parametrize("level", ["token", "sequence"])
+def test_ess_for_uniform_small_weights(level):
+    from atomrl.algorithms.rollout_correction import compute_rollout_correction_weights
+
+    ratios = torch.full((3, 2), -20.0)
+    _, metrics = compute_rollout_correction_weights(
+        ratios, torch.ones_like(ratios), rollout_is=level
+    )
+    assert metrics["rollout_is_eff_sample_size"] == pytest.approx(1.0)
+
+
 def _distributed_rollout_metrics_worker(rank, init_method):
     from datetime import timedelta
 
@@ -1369,12 +1413,74 @@ def _distributed_rollout_metrics_worker(rank, init_method):
         timeout=timedelta(seconds=15),
     )
     try:
+        reducer = rl_trainer._StepMetrics(True, torch.device("cpu"))
+        prefix = "rollout_corr/"
+
+        def inputs(old, mask, index):
+            return DataProto(
+                tensors={
+                    "old_log_probs": old[index],
+                    "rollout_log_probs": torch.full_like(old[index], -3.0),
+                    "response_mask": mask[index].clone(),
+                }
+            )
+
+        for level in ("token", "sequence"):
+            for lengths, ratios in (
+                ([0, 1], [0.0, 2.0]),
+                ([1, 1, 1], [-1.0, 0.0, 2.0]),
+                ([1, 3, 2], [-1.0, 0.0, 2.0]),
+                ([1, 1], [-20.0, -20.0]),
+                ([0, 0], [0.0, 0.0]),
+            ):
+                mask = (torch.arange(3) < torch.tensor(lengths)[:, None]).float()
+                old = (torch.tensor(ratios)[:, None] - 3).expand_as(mask)
+                config = RolloutCorrectionConfig(
+                    rollout_is=level,
+                    rollout_is_threshold="2",
+                    rollout_rs="token_k1,seq_sum_k1",
+                    rollout_rs_threshold="2",
+                )
+                _, expected = compute_rollout_correction_and_add_to_batch(
+                    inputs(old, mask, slice(None)), config
+                )
+                _, observed = reducer.correct(
+                    inputs(old, mask, slice(rank, None, 2)), config
+                )
+                reducer.reduce(observed, 0.0, 0.0)
+                assert observed.keys() == expected.keys(), (
+                    observed.keys() ^ expected.keys()
+                )
+                for key, value in expected.items():
+                    assert observed[key] == pytest.approx(value, rel=1e-6, abs=1e-7), (
+                        key,
+                        observed[key],
+                        value,
+                    )
+                if ratios[0] == -20.0:
+                    assert observed[
+                        prefix + "rollout_is_eff_sample_size"
+                    ] == pytest.approx(1.0)
+
+        # No new key on either rank means no schema exchange. A key
+        # appearing on a single rank must trigger discovery on both.
+        from unittest.mock import patch
+
+        with patch.object(
+            dist, "all_gather_object", wraps=dist.all_gather_object
+        ) as gather:
+            for step in range(3):
+                current = {"one_rank": 3.0} if rank and step < 2 else {}
+                reducer.reduce(current, 0.0, 0.0)
+                assert current == ({"one_rank": 3.0} if step < 2 else {})
+            assert gather.call_count == 1
+
         for empty, reject_all in ((False, False), (True, False), (False, True)):
             mask = torch.ones(1, 2)
             if empty and rank == 0:
                 mask.zero_()
             ratio = torch.full_like(mask, 2.0 if rank == 0 or reject_all else 0.0)
-            _, stats = compute_rollout_correction_and_add_to_batch(
+            _, stats = reducer.correct(
                 DataProto(
                     tensors={
                         "old_log_probs": ratio - 3,
@@ -1385,7 +1491,6 @@ def _distributed_rollout_metrics_worker(rank, init_method):
                 RolloutCorrectionConfig(
                     rollout_is="token", rollout_is_threshold="0.5_2.0"
                 ),
-                collect_ess_moments=True,
             )
             metrics = {
                 "loss": float(rank),
@@ -1399,14 +1504,14 @@ def _distributed_rollout_metrics_worker(rank, init_method):
                 metrics["only/min"] = 7.0
             else:
                 metrics["only/max"] = -7.0
-            rl_trainer._reduce_step_metrics(metrics, torch.device("cpu"))
+            reducer.reduce(metrics, 1.5 * rank, 2.0 * rank)
             assert metrics["loss"] == 0.5
             assert metrics["entropy"] == 0.75
             assert metrics["len/max"] == 3.0
             assert metrics["len/min"] == 2.0
             assert metrics["only/min"] == 7.0
             assert metrics["only/max"] == -7.0
-            assert not any("/_ess_" in key for key in metrics)
+            assert not any(key.startswith("rollout_corr/_") for key in metrics)
             ess = "rollout_corr/rollout_is_eff_sample_size"
             if reject_all:
                 assert ess not in metrics
@@ -1436,6 +1541,61 @@ def test_distributed_rollout_metrics_allow_missing_ess(tmp_path) -> None:
         args=((tmp_path / "init").as_uri(),),
         nprocs=2,
     )
+
+
+def test_ray_step_keeps_original_positions_and_cleans_bypass_log_probs() -> None:
+    from atomrl.core.config import AtomRLConfig
+
+    cfg = AtomRLConfig()
+    cfg.num_training_steps = 1
+    cfg.controller.ray.enabled = True
+    cfg.algorithm.force_on_policy_ratio = False
+    cfg.policy.training_backend = "megatron_native"
+    cfg.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs = True
+    cfg.quantization.rollout_correction.bypass_mode = True
+    cfg.weight_sync.enabled = False
+    cfg.val_steps = 0
+
+    trainer = RLTrainer(cfg)
+    trainer._resume_step = 0
+    trainer._rank = 0
+    trainer._algorithm = SimpleNamespace(compute_advantages=lambda batch: batch)
+    trainer._actor_wg = SimpleNamespace(num_workers=1, execute_all_sync=lambda op: [])
+    trainer._ray_use_atom = True
+    trainer._ray_vllm_engine = SimpleNamespace(sleep=lambda: None)
+    trainer._actor_dp_size = 1
+    sequence = torch.ones(1, 130, dtype=torch.long)
+    rollout = torch.full((1, 129), -1.0)
+    rollout[0, 0] = float("nan")
+    trainer._collect_rollout_batch = lambda step, n: (
+        sequence,
+        sequence.clone(),
+        [1],
+        torch.ones(1),
+        ["answer"],
+        ["target"],
+        rollout,
+        {},
+    )
+    updates = []
+
+    def update(batch):
+        updates.append(batch.meta["batch_num_tokens"])
+        assert torch.isfinite(batch["old_log_probs"]).all()
+        assert torch.equal(batch["old_log_probs"], batch["rollout_log_probs"])
+        assert batch["response_mask"][0, 0] == 0
+        return {"nflp_sum": 0.0, "nflp_tok": 128.0}
+
+    trainer._update_actor_with_ray = update
+    trainer._train_with_ray_controller()
+    assert updates == [128]
+    metrics = trainer.last_metrics
+    assert metrics["rollout_corr/nonfinite_rollout_logprob_frac"] == pytest.approx(
+        1 / 129
+    )
+    assert metrics["rollout_corr/pos_0_127/tokens"] == 127
+    assert metrics["rollout_corr/pos_128_511/tokens"] == 1
+    assert metrics["response_length/mean"] == 129
 
 
 def test_position_buckets_keep_original_token_indices_after_filtering() -> None:
