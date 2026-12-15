@@ -15,7 +15,6 @@ use crate::{
     routers::prepare::{
         capabilities::Capabilities,
         dialect::{ForcedToolChoice, ReasoningSpec, ReplyDialect, UsagePlacement},
-        response_context::THINK_OPEN,
     },
 };
 
@@ -96,14 +95,20 @@ impl ModelProfile {
         }))
     }
 
-    /// The ATOM bridge's, its engine's `end_token_ids` given: chats render with the
-    /// router's `--chat-template`, else its tokenizer's, replies are read as ATOM's servers
-    /// read them, and the bridge refuses what it does not serve itself.
+    /// The ATOM bridge's, its engine's `end_token_ids` and the `open_markers` ATOM reads
+    /// a prompt's reasoning opener among (`TokenBridge.reasoning_open_markers`) given:
+    /// chats render with the router's `--chat-template`, else its tokenizer's, replies
+    /// are read as ATOM's servers read them, and the bridge refuses what it does not
+    /// serve itself.
     // Unused in a build without the bridge (the `python` feature).
     #[cfg_attr(not(feature = "python"), allow(dead_code))]
-    pub(crate) fn bridge(app: &AppContext, end_token_ids: Vec<u32>) -> Self {
+    pub(crate) fn bridge(
+        app: &AppContext,
+        end_token_ids: Vec<u32>,
+        open_markers: Vec<String>,
+    ) -> Self {
         let reasoning = ReasoningSpec {
-            open_markers: vec![THINK_OPEN.to_string()],
+            open_markers,
             ..atom_reasoning()
         };
         let own = app.own_tokenizer().map(|(_, source)| source);
@@ -368,12 +373,13 @@ mod tests {
     /// The bridge's usage chunk stays the router's: under include_usage only.
     #[test]
     fn the_bridges_profile_reads_as_atoms_servers_with_the_routers_usage_chunk() {
-        let bridge = ModelProfile::bridge(&app_context(), vec![5]);
+        let markers = vec!["<mm:think>".to_string(), "<think>".to_string()];
+        let bridge = ModelProfile::bridge(&app_context(), vec![5], markers.clone());
         let dialect = &bridge.dialect;
         assert_eq!(dialect.end_token_ids, [5]);
         assert!(!dialect.cut_at_stops && dialect.opening_empty_delta);
         assert_eq!(dialect.usage, UsagePlacement::IncludeUsageOnly);
-        assert_eq!(dialect.reasoning.open_markers, [THINK_OPEN]);
+        assert_eq!(dialect.reasoning.open_markers, markers);
         assert_eq!(bridge.caps, Capabilities::default());
     }
 }

@@ -42,20 +42,23 @@ const ENCODER_KWARGS: [&str; 6] = [
 /// Kimi-K3's channel openers (`kimi_k3_tokens.py`).
 const K3_OPENERS: [&str; 2] = ["<|open|>think<|sep|>", "<|open|>response<|sep|>"];
 
-/// Every opener a prompt can end on, whichever renders it: `<think>` and
-/// Kimi-K3's channels (the Python server's `_REASONING_OPEN_MARKERS`).
+/// Every opener a prompt can end on, whichever renders it: the `markers`
+/// that open reasoning (the model's profile's, ATOM's
+/// `_REASONING_OPEN_MARKERS`) and Kimi-K3's channels, its answer's included.
 #[cfg_attr(not(feature = "python"), allow(dead_code))]
-const PROMPT_OPENERS: [&str; 3] = [THINK_OPEN, K3_OPENERS[0], K3_OPENERS[1]];
+fn prompt_openers(markers: &[String]) -> impl Iterator<Item = &str> {
+    let markers = markers.iter().map(String::as_str);
+    markers.filter(|m| !m.is_empty()).chain(K3_OPENERS)
+}
 
 /// The opener `text` (trailing whitespace aside) ends on, of any model's
 /// (`prompt_starts_in_reasoning`).
 #[cfg_attr(not(feature = "python"), allow(dead_code))]
-fn opener_of_text(text: &str) -> Option<String> {
+fn opener_of_text(text: &str, markers: &[String]) -> Option<String> {
     let tail = text.trim_end();
-    PROMPT_OPENERS
-        .iter()
-        .find(|o| tail.ends_with(*o))
-        .map(|o| o.to_string())
+    prompt_openers(markers)
+        .find(|o| tail.ends_with(o))
+        .map(str::to_string)
 }
 
 /// The opener a prompt sent as token ids ends on, as
@@ -64,10 +67,14 @@ fn opener_of_text(text: &str) -> Option<String> {
 /// fewer than one). A request whose ids replace its render takes its reply's
 /// channel from these, not from the render.
 #[cfg_attr(not(feature = "python"), allow(dead_code))]
-pub(crate) fn prompt_ids_opener(ids: &[u32], tokenizer: &dyn Tokenizer) -> Option<String> {
-    let longest = PROMPT_OPENERS.iter().map(|o| o.chars().count()).max()?;
+pub(crate) fn prompt_ids_opener(
+    ids: &[u32],
+    tokenizer: &dyn Tokenizer,
+    markers: &[String],
+) -> Option<String> {
+    let longest = prompt_openers(markers).map(|o| o.chars().count()).max()?;
     let tail = &ids[ids.len().saturating_sub(longest)..];
-    opener_of_text(&tokenizer.decode(tail, false).ok()?)
+    opener_of_text(&tokenizer.decode(tail, false).ok()?, markers)
 }
 
 /// A model whose chats ATOM renders with an encoder of its own.
@@ -863,18 +870,52 @@ mod tests {
         assert!(prompt(None).ends_with("<｜Assistant｜><think>"));
     }
 
+    /// ATOM's `_REASONING_OPEN_MARKERS`, as its `TokenBridge` hands them over:
+    /// Kimi-K3's, MiniMax-M3's and `<think>`.
+    fn atoms_open_markers() -> Vec<String> {
+        [K3_OPENERS[0], "<mm:think>", THINK_OPEN]
+            .map(str::to_string)
+            .to_vec()
+    }
+
     #[test]
     fn a_prompt_sent_as_ids_names_the_opener_its_tail_ends_on() {
-        for (text, opener) in [
-            ("<|im_start|>assistant\n<think>\n", Some(THINK_OPEN)),
-            ("x<|open|>think<|sep|>", Some(K3_OPENERS[0])),
-            ("x<|open|>response<|sep|>", Some(K3_OPENERS[1])),
-            ("<|im_start|>assistant\n", None),
-        ] {
-            assert_eq!(opener_of_text(text).as_deref(), opener, "{text}");
+        use crate::{
+            routers::test_mocks::tokenizer::byte_level_tokenizer_dir,
+            tokenizer::{huggingface::HuggingFaceTokenizer, traits::Encoder},
+        };
+
+        let markers = atoms_open_markers();
+        // A token a byte: the tail read is as long as the longest opener, no longer.
+        let dir = byte_level_tokenizer_dir(&[], false, json!({}));
+        let path = dir.path().join("tokenizer.json");
+        let tokenizer = HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap();
+        let sent = |text: &str| {
+            let ids = tokenizer.encode(text, false).unwrap().token_ids().to_vec();
+            prompt_ids_opener(&ids, &tokenizer, &markers)
+        };
+        // Every marker ATOM lists, and K3's answer channel, which opens no reasoning.
+        for opener in markers.iter().map(String::as_str).chain(K3_OPENERS) {
+            let ending = format!("]~b]ai\n{opener}");
+            assert_eq!(opener_of_text(&ending, &markers).as_deref(), Some(opener));
+            assert_eq!(sent(&ending).as_deref(), Some(opener), "{opener}");
+            let closed = format!("{opener}r</think>x");
+            assert_eq!(opener_of_text(&closed, &markers), None, "{opener}");
+            assert_eq!(sent(&closed), None, "{opener}");
         }
-        let tokenizer = crate::tokenizer::MockTokenizer::new();
-        assert_eq!(prompt_ids_opener(&[1, 5, 2], &tokenizer), None);
-        assert_eq!(prompt_ids_opener(&[], &tokenizer), None);
+        // Whitespace after the opener aside, as far as the tail reaches.
+        let spaced = "<|im_start|>assistant\n<think>\n";
+        assert_eq!(sent(spaced).as_deref(), Some(THINK_OPEN));
+        assert_eq!(sent("]~b]ai\n<mm:think>\n").as_deref(), Some("<mm:think>"));
+        assert_eq!(sent("<|im_start|>assistant\n"), None);
+        assert_eq!(prompt_ids_opener(&[], &tokenizer, &markers), None);
+
+        // A marker the profile does not list opens nothing; K3's channels stay.
+        let think = [THINK_OPEN.to_string()];
+        assert_eq!(opener_of_text("]~b]ai\n<mm:think>", &think), None);
+        assert_eq!(
+            opener_of_text("x<|open|>think<|sep|>", &[]).as_deref(),
+            Some(K3_OPENERS[0])
+        );
     }
 }

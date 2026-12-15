@@ -330,11 +330,13 @@ impl Pipeline {
 
 /// Prompt ids a token bridge request was sent run in place of its render, so the
 /// reply's channel is the one they open, as on the OpenAI server
-/// (`prompt_tokens_start_in_reasoning`), not the render's.
+/// (`prompt_tokens_start_in_reasoning`), not the render's: among the markers
+/// the render's opener is read from, the model's profile's.
 #[cfg(feature = "python")]
 fn read_after_sent_prompt_ids(ctx: &mut ResponseContext) {
     if let Some(ids) = crate::routers::atom_bridge::sent_prompt_token_ids() {
-        ctx.prompt_opener = prepare::chat_render::prompt_ids_opener(&ids, &*ctx.tokenizer);
+        let markers = &ctx.dialect.reasoning.open_markers;
+        ctx.prompt_opener = prepare::chat_render::prompt_ids_opener(&ids, &*ctx.tokenizer, markers);
     }
 }
 

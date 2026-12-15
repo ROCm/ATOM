@@ -84,6 +84,10 @@ pub struct AtomBridgeRuntime {
     pub(crate) checks_tool_call_grammar: bool,
     /// Every id that ends the model's output (`TokenBridge.end_token_ids`).
     pub(crate) end_token_ids: Vec<u32>,
+    /// The markers a prompt that opens reasoning ends on, any dialect's
+    /// (`TokenBridge.reasoning_open_markers`): a reply is read after the one
+    /// its prompt ends on, rendered here or sent as ids.
+    pub(crate) reasoning_open_markers: Vec<String>,
     /// Tokens per block of the prompt hash chain submitted with each prompt
     /// (`TokenBridge.prompt_hash_block_size`); 0, none.
     pub(crate) prompt_hash_block_size: usize,
@@ -104,6 +108,9 @@ impl AtomBridgeRuntime {
             .getattr("checks_tool_call_grammar")?
             .extract::<bool>()?;
         let end_token_ids = bridge.getattr("end_token_ids")?.extract::<Vec<u32>>()?;
+        let reasoning_open_markers = bridge
+            .getattr("reasoning_open_markers")?
+            .extract::<Vec<String>>()?;
         let prompt_hash_block_size = bridge
             .getattr("prompt_hash_block_size")?
             .extract::<usize>()?;
@@ -122,6 +129,7 @@ impl AtomBridgeRuntime {
             default_chat_template_kwargs,
             checks_tool_call_grammar,
             end_token_ids,
+            reasoning_open_markers,
             prompt_hash_block_size,
         })
     }
@@ -485,18 +493,33 @@ pub struct AtomBridgeRouter {
     app_context: Arc<AppContext>,
 }
 
+/// Registers the reasoning parser the launch named where it is one read from its
+/// closer (`atom_markers:</mm:think>`, which ATOM's launcher names for MiniMax-M3),
+/// as a gRPC worker's profile registers its own (`reasoning::register_marker_parser`).
+fn register_named_marker_parser(ctx: &AppContext) {
+    let name = ctx.configured_reasoning_parser.as_deref();
+    if let (Some(factory), Some(name)) = (&ctx.reasoning_parser_factory, name) {
+        crate::reasoning::register_marker_parser(factory, name);
+    }
+}
+
 impl AtomBridgeRouter {
     pub fn new(ctx: &Arc<AppContext>, runtime: Arc<AtomBridgeRuntime>) -> Result<Self, String> {
         if ctx.reasoning_parser_factory.is_none() || ctx.tool_parser_factory.is_none() {
             return Err("ATOM Rust frontend requires the parser factories".to_string());
         }
+        register_named_marker_parser(ctx);
         let worker: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("atom://local")
                 .model_id(runtime.served_model_name.clone())
                 .build(),
         );
         // The served model's profile, which no worker registers: read as ATOM's servers read it.
-        let profile = ModelProfile::bridge(ctx, runtime.end_token_ids.clone());
+        let profile = ModelProfile::bridge(
+            ctx,
+            runtime.end_token_ids.clone(),
+            runtime.reasoning_open_markers.clone(),
+        );
         ctx.model_profiles
             .insert(&runtime.served_model_name, profile);
         let pipeline = Pipeline::with_injected(
@@ -1092,5 +1115,37 @@ mod tests {
             session_ids(&headers(&[("x-correlation-id", "c")])),
             (Some("c".into()), None)
         );
+    }
+
+    /// MiniMax-M3's parser, as ATOM's launcher names it (`_mesh_reasoning_parser`):
+    /// read after the opener the prompt ended on, rendered or sent as ids.
+    #[test]
+    fn a_reasoning_parser_named_by_its_closer_reads_a_reply_after_its_opener() {
+        let name = "atom_markers:</mm:think>";
+        let config = crate::config::RouterConfig {
+            reasoning_parser: Some(name.to_string()),
+            ..Default::default()
+        };
+        let app = crate::routers::test_mocks::app_context::app_context_with_router_config(config);
+        register_named_marker_parser(&app);
+        let registry = app.reasoning_parser_factory.as_ref().unwrap().registry();
+        let mut parser = registry.create_parser(name).expect("registered");
+        let (mut reasoning, mut answer) = (String::new(), String::new());
+        for piece in ["<mm:think>", "17*23", "=391.", "</mm:think>", "391"] {
+            let read = parser.parse_reasoning_streaming_incremental(piece).unwrap();
+            reasoning.push_str(&read.reasoning_text);
+            answer.push_str(&read.normal_text);
+        }
+        assert_eq!((reasoning.as_str(), answer.as_str()), ("17*23=391.", "391"));
+
+        // Any other name is the factory's own to find.
+        let config = crate::config::RouterConfig {
+            reasoning_parser: Some("qwen3".to_string()),
+            ..Default::default()
+        };
+        let app = crate::routers::test_mocks::app_context::app_context_with_router_config(config);
+        register_named_marker_parser(&app);
+        let registry = app.reasoning_parser_factory.as_ref().unwrap().registry();
+        assert!(registry.has_parser("qwen3"));
     }
 }

@@ -106,8 +106,12 @@ the bottleneck.
 * **Parsers as ATOM picks them.** The launcher reads the tool-call format and
   the reasoning dialect off the model as ATOM's server does and hands the
   router the same choice (`--tool-call-parser`, `--reasoning-parser`, in the
-  router's names: `MESH_TOOL_CALL_PARSERS`), unless the launch named one. A
-  prompt that ends by opening a channel (`<think>`, K3's think or response)
+  router's names: `MESH_TOOL_CALL_PARSERS`; MiniMax-M3's reasoning as
+  `atom_markers:</mm:think>`, the parser the router reads from the closer),
+  unless the launch named one. A prompt that ends by opening a channel (one
+  of ATOM's `_REASONING_OPEN_MARKERS`, which the bridge hands the router as
+  `TokenBridge.reasoning_open_markers`: K3's think, `<mm:think>`, `<think>`;
+  or K3's response)
   has the parser read that opener first (`ResponseContext.prompt_opener`),
   on this router only (`Pipeline::reading_prompt_opener`): gRPC routing keeps
   its parsers' own start.
@@ -172,7 +176,8 @@ mesh's gRPC routing already runs.
   `openai/pd_handoff.py`, which both frontends call); a decode submits the
   prompt its prefill ran in place of its own render, and its reply's
   channel is the opener those ids end on (`prompt_ids_opener`, as
-  `prompt_tokens_start_in_reasoning` reads it): the ids sent top-level (`prompt_token_ids`, a chat's
+  `prompt_tokens_start_in_reasoning` reads it, among the same markers as a
+  rendered prompt's): the ids sent top-level (`prompt_token_ids`, a chat's
   `prompt_token_ids_b64` under `ATOM_PROMPT_IDS_B64`, as the router's
   concurrent and chunked relays send them) or in
   `kv_transfer_params.prompt_token_ids`, resolved as

@@ -62,7 +62,10 @@ from atom.entrypoints.openai.protocol import (
     ChatCompletionRequest,
     check_media_handoff,
 )
-from atom.entrypoints.openai.reasoning import template_opens_reasoning_implicitly
+from atom.entrypoints.openai.reasoning import (
+    _REASONING_OPEN_MARKERS,
+    template_opens_reasoning_implicitly,
+)
 from atom.entrypoints.openai.reasoning_dialects import resolve_dialect
 from atom.entrypoints.openai.serving_chat import normalize_chat_tools, request_tools
 from atom.entrypoints.openai.tool_parser.registry import (
@@ -163,6 +166,12 @@ class ChatFormat:
 
 class TokenBridge:
     """The Python half of ``AtomBridgeRouter``; see the module docstring."""
+
+    # Read by Rust: the markers a prompt that opens reasoning ends on, every
+    # dialect's, as `prompt_starts_in_reasoning` reads them. A reply is read
+    # after the one its prompt ends on, rendered there or sent as ids (a
+    # decode's), so Rust keeps no list of its own to fall behind this one.
+    reasoning_open_markers = _REASONING_OPEN_MARKERS
 
     def __init__(
         self,

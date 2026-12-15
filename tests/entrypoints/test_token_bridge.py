@@ -109,6 +109,30 @@ def _bridge(engine=None, *, max_model_len=None, output_limit=None, channel=None)
     return bridge
 
 
+# ── what Rust reads off the bridge ────────────────────────────────────────
+
+
+def test_rust_reads_a_prompts_opener_among_every_dialects_markers():
+    """The markers `prompt_starts_in_reasoning` reads are the ones Rust reads a
+    prompt's opener among, rendered or sent as ids (a decode's); and the parser
+    the launcher names the router reads the reply with is its dialect's."""
+    from atom.entrypoints.atomesh import server
+    from atom.entrypoints.openai.reasoning import prompt_starts_in_reasoning
+    from atom.entrypoints.openai.reasoning_dialects import DIALECTS
+
+    markers = _bridge().reasoning_open_markers
+    assert markers == tuple(d.prompt_open_marker for d in DIALECTS)
+    assert markers == ("<|open|>think<|sep|>", "<mm:think>", "<think>")
+    for marker in markers:
+        assert prompt_starts_in_reasoning(f"]~b]ai\n{marker}\n")
+    assert {d.think_end_marker: server._mesh_reasoning_parser(d) for d in DIALECTS} == {
+        "<|close|>think<|sep|>": "kimi_k3",
+        # `reasoning::marker_parser_name`, the name a gRPC worker's closer gets.
+        "</mm:think>": "atom_markers:</mm:think>",
+        "</think>": "qwen3",
+    }
+
+
 # ── admission ─────────────────────────────────────────────────────────────
 
 
