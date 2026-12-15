@@ -261,14 +261,15 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
             or super()._save_computed_tokens(seq) < int(seq.num_prompt_tokens)
         ):
             return False
-        holder = self.__dict__.get("_decode_save_holder")
+        ref = self.__dict__.get("_decode_save_holder")
+        holder = ref() if ref is not None else None
         if (
             holder is not None
             and holder is not seq
             and getattr(holder, "status", None) == SequenceStatus.RUNNING
         ):
             return False
-        self._decode_save_holder = seq
+        self._decode_save_holder = self._weak_seq(seq)
         self._perf_bump("save_deferred_steps")
         return True
 

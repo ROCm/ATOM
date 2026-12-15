@@ -1443,7 +1443,30 @@ def test_one_decoding_request_holds_its_save_at_a_time(monkeypatch):
     assert scheduler.should_defer_free(first) is True
     assert scheduler.should_defer_free(second) is False  # preemptable
 
+    third = sequence(request_id=3, count=16, computed=16, token_offset=300)
+    checkpoint(scheduler, checkpoints, third, 16)
+    scheduler.update_state_after_alloc(third)
+    third.status = SequenceStatus.RUNNING
     first.status = SequenceStatus.FINISHED
     scheduler.request_finished(first)
     [late] = scheduler.build_connector_meta().requests
-    assert late.req_id == 1
+    assert late.req_id == 1  # and the third one holds now
+    assert scheduler.build_connector_meta().requests == []
+    assert scheduler.should_defer_free(third) is True
+
+    def decoding(request_id):
+        seq = sequence(request_id, count=16, computed=16, token_offset=request_id * 100)
+        checkpoint(scheduler, checkpoints, seq, 16)
+        scheduler.update_state_after_alloc(seq)
+        seq.status = SequenceStatus.RUNNING
+        return seq
+
+    decoding(4)
+    [request] = scheduler.build_connector_meta().requests  # the third still holds
+    assert request.req_id == 4
+    terminal(scheduler, request.save_operation)
+    third.status = SequenceStatus.WAITING  # left RUNNING: the slot is free
+    third.num_cached_tokens = 0  # its KV is gone, nothing to save
+    fifth = decoding(5)
+    assert 5 not in {r.req_id for r in scheduler.build_connector_meta().requests}
+    assert scheduler.should_defer_free(fifth) is True
