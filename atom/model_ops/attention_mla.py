@@ -1411,20 +1411,6 @@ class MLAAttention(nn.Module):
         The vLLM plugin initializes its process groups independently from the
         native ATOM config, so it calls this again with vLLM's DCP size.
         """
-        # Sparse / DSA layers decode and verify as q_len=1 rows, so the
-        # round-robin refusal below never reaches them; speculative decode + DCP
-        # on them is validated on gfx950 only, so refuse it elsewhere.
-        if (
-            self.is_sparse_mla
-            and dcp_world_size > 1
-            and get_gfx() != "gfx950"
-            and get_current_atom_config().speculative_config is not None
-        ):
-            raise ValueError(
-                "Speculative decode + DCP on sparse / DSA MLA layers is validated "
-                f"on gfx950 only (got {get_gfx()}). Disable DCP or speculative "
-                "decode."
-            )
         # Whether aiter runs this layer's DCP decode persistent, at one width
         # the persistent path gathers to for every call this layer makes: a
         # dense layer under speculative decode decodes the verify, the one-row
@@ -1442,6 +1428,40 @@ class MLAAttention(nn.Module):
             )
             is not None
         )
+        # Sparse / DSA layers decode and verify as q_len=1 rows, so the
+        # round-robin refusal below never reaches them. Their speculative verify
+        # under DCP is validated on gfx950 in either decode mode; elsewhere only
+        # in the persistent one (the work plan rebuilt from each layer's owned
+        # top-k counts, the partials merged on their LSE), so refuse the
+        # non-persistent sparse decode there.
+        if (
+            self.is_sparse_mla
+            and dcp_world_size > 1
+            and get_current_atom_config().speculative_config is not None
+            and get_gfx() != "gfx950"
+            and not mla_dcp_decode_is_persistent(
+                True,
+                dcp_world_size,
+                self.dcp_persistent_supported,
+                sparse_metadata_rebuild=getattr(
+                    self, "sparse_dcp_metadata_rebuild", False
+                ),
+            )
+        ):
+            gathered = mla_kernel_num_heads(
+                max(self.num_heads * dcp_world_size, self.min_query_heads)
+            )
+            reasons = _aiter_reasons(
+                gathered, query_lens, self.kv_cache_dtype, dcp_world_size, True
+            )
+            raise ValueError(
+                "Speculative decode + DCP on sparse / DSA MLA layers needs the "
+                f"persistent sparse DCP decode off gfx950 (got {get_gfx()}): "
+                f"aiter's persistent decode with LSE for {gathered} gathered "
+                f"query heads at q_len=1 ({self.kv_cache_dtype} KV; {reasons}) "
+                "and ATOM_MLA_PAGE_SIZE <= 1 (got "
+                f"{envs.ATOM_MLA_PAGE_SIZE}). Disable DCP or speculative decode."
+            )
         # A speculative verify (q > 1) over the round-robin KV shard needs the
         # persistent kernel, which masks on GLOBAL positions; the
         # non-persistent fallback masks on local order: wrong output, no error.

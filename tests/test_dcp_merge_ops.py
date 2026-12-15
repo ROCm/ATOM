@@ -2830,21 +2830,43 @@ def test_widest_width_must_run_at_every_length(
 
 @needs_dcp_ops
 @pytest.mark.parametrize(
-    "gfx,spec,dcp,refused",
+    "gfx,spec,dcp,rebuild,runs,page,refused",
     [
-        ("gfx1250", True, 2, True),
-        ("gfx942", True, 2, True),
-        ("gfx950", True, 2, False),
-        ("gfx1250", False, 2, False),
-        ("gfx1250", True, 1, False),
+        ("gfx1250", True, 2, True, True, 1, False),
+        ("gfx1250", True, 8, True, True, 1, False),
+        ("gfx942", True, 2, True, True, 1, False),
+        ("gfx1250", True, 2, False, True, 1, True),
+        ("gfx1250", True, 8, True, False, 1, True),
+        ("gfx1250", True, 2, True, True, 64, True),
+        ("gfx942", True, 2, False, True, 1, True),
+        ("gfx950", True, 2, False, True, 1, False),
+        ("gfx1250", False, 2, False, True, 1, False),
+        ("gfx1250", True, 1, False, True, 1, False),
     ],
-    ids=["gfx1250", "gfx942", "gfx950", "no_spec", "dcp1"],
+    ids=[
+        "gfx1250_persistent",
+        "gfx1250_dcp8_persistent",
+        "gfx942_persistent",
+        "no_rebuild",
+        "no_persistent_kernel",
+        "page64",
+        "gfx942_no_rebuild",
+        "gfx950",
+        "no_spec",
+        "dcp1",
+    ],
 )
-def test_sparse_speculative_dcp_is_gfx950_only(monkeypatch, gfx, spec, dcp, refused):
+def test_sparse_speculative_dcp_needs_persistent_decode_off_gfx950(
+    monkeypatch, gfx, spec, dcp, rebuild, runs, page, refused
+):
     """Sparse / DSA layers never reach the round-robin refusal (they decode at
-    q_len=1); speculative decode + DCP on them is validated on gfx950 only."""
-    _use_aiter_rules(monkeypatch, runs=lambda width, q: True)
+    q_len=1). Speculative decode + DCP on them is validated on gfx950 in either
+    decode mode and elsewhere in the persistent one: aiter's persistent decode
+    with LSE at the gathered width, the work plan rebuilt per layer, page 1."""
+    _use_aiter_rules(monkeypatch, runs=lambda width, q: runs)
+    monkeypatch.setenv("ATOM_MLA_PAGE_SIZE", str(page))
     layer = _spec_dcp_layer(monkeypatch, sparse=True)
+    layer.sparse_dcp_metadata_rebuild = rebuild
     if not spec:
         monkeypatch.setattr(
             attention_mla_module,
@@ -2855,7 +2877,9 @@ def test_sparse_speculative_dcp_is_gfx950_only(monkeypatch, gfx, spec, dcp, refu
         )
     monkeypatch.setattr(attention_mla_module, "get_gfx", lambda: gfx)
     if refused:
-        with pytest.raises(ValueError, match="validated on gfx950 only"):
+        with pytest.raises(
+            ValueError, match="needs the persistent sparse DCP decode off gfx950"
+        ):
             layer._configure_dcp_decode_head_padding(dcp)
     else:
         layer._configure_dcp_decode_head_padding(dcp)
@@ -2878,7 +2902,8 @@ def test_speculative_dcp_refusal_skips(monkeypatch, causal, sparse, dcp):
     layer = _spec_dcp_layer(
         monkeypatch, causal=causal, sparse=sparse, decode_query_len=4
     )
-    # sparse / DSA + speculative decode + DCP is gfx950-only (see the gate test)
+    # sparse / DSA + speculative decode + DCP needs the persistent sparse decode
+    # off gfx950, which this layer lacks (see the gate test)
     monkeypatch.setattr(attention_mla_module, "get_gfx", lambda: "gfx950")
     layer._configure_dcp_decode_head_padding(dcp)
     if sparse:

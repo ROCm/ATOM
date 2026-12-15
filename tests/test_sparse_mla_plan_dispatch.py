@@ -62,6 +62,7 @@ def production(monkeypatch):
         "_forward_prefill_mla",
         "_rebuild_sparse_dcp_persistent_metadata",
         "_configure_dcp_decode_head_padding",
+        "_layer_dcp_decode_query_lens",
     }
     functions = [
         node
@@ -361,12 +362,15 @@ def test_plan_support_is_bound_to_the_final_width_and_reset(
         mla_dcp_sparse_prefill_is_persistent=lambda *a, **k: True,
         mla_dcp_sparse_prefill_uses_nonps=lambda *a: nonps,
         mla_dcp_sparse_prefill_mode=lambda n, p, h: (False, 64) if n else (p, h),
-        get_current_atom_config=lambda: SimpleNamespace(max_num_batched_tokens=16384),
+        get_current_atom_config=lambda: SimpleNamespace(
+            speculative_config=None, max_num_batched_tokens=16384
+        ),
     )
     layer = SimpleNamespace(
         num_heads=8,
         min_query_heads=16,
         is_sparse_mla=True,
+        causal_decode=True,
         sparse_dcp_metadata_rebuild=True,
     )
     production["initialize_dtypes"](layer, cache_dtype, activation_dtype)

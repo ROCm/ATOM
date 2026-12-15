@@ -286,7 +286,8 @@ existing TP ranks, so `world = tp` and `tp` must be divisible by `dcp`.
   and sparse / DSA, and **DSpark** (`--method dspark`) on Kimi-K3. Dense MLA
   and DSpark need a persistent decode aiter serves at every query length the
   layer runs (gfx950, or gfx1250 with `AITER_MLA_DECODE_PS1_FLYDSL=1`, where
-  128 gathered heads is refused); sparse / DSA is gfx950-only.
+  128 gathered heads is refused); sparse / DSA needs, off gfx950, the
+  persistent sparse DCP decode (see the support matrix below).
 - **Little benefit / avoid**: short-context, KV-memory-plentiful workloads —
   DCP adds per-step decode communication (Q all-gather + output reduce-scatter)
   that isn't worth it when KV memory isn't the constraint.
@@ -564,7 +565,9 @@ Tips:
   from 1 to k + 1 under the vLLM plugin or DSpark's `confidence_schedule`): gfx950, or
   gfx1250 with `AITER_MLA_DECODE_PS1_FLYDSL=1` below 128 gathered heads (PS1
   takes 128 heads at one query row only, so e.g. DeepSeek-R1 at `-tp 8 -dcp 8`
-  is refused there). Sparse / DSA layers with MTP under DCP are gfx950-only.
+  is refused there). Sparse / DSA layers with MTP under DCP run on gfx950 in
+  either decode mode and elsewhere only on the persistent sparse DCP decode
+  (aiter's persistent decode with LSE at the gathered width, page size 1).
   Dense MLA works with both bf16 and fp8 KV cache for `num_speculative_tokens`
   1–3 — see [DCP + Speculative Decode](#dcp--speculative-decode-mtp--dspark).
 
@@ -832,7 +835,7 @@ MLA rows; see the [recipe](../recipes/DSpark.md)).
 | gathered head width 64 | Eligible decode rebuilds persistent metadata per full IndexShare layer. Native persistent `q` prefill patches whole-row plans; folded plans and small BF16 head groups rebuild. Eligible FP8 non-persistent `q` prefill needs no plan. The `kv` transport uses the dcp=1 plan. See [Sparse DCP persistent attention and gqa=64](#sparse-dcp-persistent-attention-and-gqa64). |
 | speculative decode (MTP), dense MLA | Supported on gfx950 (bf16/fp8, `num_speculative_tokens` 1–3); gfx1250 takes the same persistent PS1 path with `AITER_MLA_DECODE_PS1_FLYDSL=1` but is not validated; raises at model construction where aiter has no persistent kernel at every query length the layer runs (gfx942; gfx1250 at 128 gathered heads, e.g. DeepSeek-R1 `-tp 8 -dcp 8`) |
 | speculative decode (DSpark), Kimi-K3 | Supported on gfx950, and on gfx1250 with `AITER_MLA_DECODE_PS1_FLYDSL=1` (TP8 + DCP8 on two MI455X nodes; with ROCm/aiter#7913 the 64-head draft runs unpadded); needs ROCm/aiter#8181 on every arch; validated at `tp8 -dcp 8` with `num_speculative_tokens 2` (Inferact MLA draft) and 5 (RadixArk DSpark GQA draft, which runs outside the DCP group); on gfx1250 validated at `tp8 -dcp 8` with `num_speculative_tokens 4` |
-| speculative decode (MTP), sparse / DSA | gfx950 only: refused at model construction on other archs, where it is not validated; validated on GLM-5.2-FP8 at fp8 KV, `num_speculative_tokens=3`, dcp8 |
+| speculative decode (MTP / DSpark), sparse / DSA | gfx950: validated on GLM-5.2-FP8 at fp8 KV, `num_speculative_tokens=3`, dcp8. Other archs: only on the persistent sparse DCP decode (aiter's persistent decode with LSE at the gathered width, the work plan rebuilt per layer, `ATOM_MLA_PAGE_SIZE=1`), else refused at model construction; on gfx1250 the decode chain (indexer exchange, PS1 FP8 decode at 96 gathered heads, LSE merge) is unit-tested against an fp32 reference at dcp 2/4/8 and verify widths 1–8, no end-to-end run yet |
 | vllm-atom plugin | Validated for dense MLA only; the sparse / DSA and Kimi-K3 plugin paths are not yet verified |
 | DCP + PCP | Independent dimensions (different phases); combined use not validated here |
 
