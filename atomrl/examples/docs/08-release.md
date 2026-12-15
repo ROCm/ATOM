@@ -79,7 +79,7 @@ from the current checkout and inherits MORI from the base image.
 |---|---|---|---|
 | ATOM | `ROCm/ATOM` | baked into 261125 | `4f40b7e87` |
 | AtomRL | `atomrl/` | mounted | your checkout |
-| Lumen | `atomrl/lumen` | in-tree | current checkout |
+| Lumen | `atomrl/atomrl/lumen` | mounted with AtomRL | your checkout |
 | AITER | `ROCm/aiter` | detached | `c813348adc36` |
 | MORI | `rocm/atom-dev:vllm-v0.31.0-nightly_20261119` | installed package | `amd_mori_nightly 1.2.6.dev20261119` |
 
@@ -430,10 +430,9 @@ atomrl/output/regression/<timestamp>-<id>/             # summary.json, summary.m
 
 `DATA_ROOT` comes from the environment unless the site file sets `data_root`.
 
-The other trees in the image are editable installs too. `--atom-src` mounts an ATOM
-checkout over the image's; unlike AtomRL, ATOM, Lumen and aiter are what the reference
-values are pinned to, so a result from a swapped tree is no longer comparable with
-§8.5.1.
+The launcher mounts AtomRL and its Lumen package together. Use `--atomrl-src`
+to select both. ATOM comes from the image unless you pass `--atom-src`.
+Record the source revisions when comparing results with §8.5.1.
 
 ### 8.4.5 The manual command, without the launcher
 

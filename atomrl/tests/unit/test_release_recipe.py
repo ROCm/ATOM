@@ -5,6 +5,7 @@
 """Check the release build arguments without starting Docker."""
 
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -74,3 +75,16 @@ def test_build_detects_clean_and_dirty_checkout(tmp_path):
     with script.open("a") as f:
         f.write("\n# local edit\n")
     assert f"ATOM_COMMIT={head}-dirty" in _build_args(script)
+
+
+def test_release_uses_pinned_aiter_with_system_triton(tmp_path):
+    args = _build_args(_release_script(tmp_path), ATOM_COMMIT="fixture")
+    path = Path(__file__).resolve().parents[2] / "docker" / "Dockerfile.release"
+    recipe = path.read_text().replace("\\\n", " ")
+    for key in ("BASE_IMAGE", "AITER_SHA"):
+        default = re.search(rf"^ARG ({key}=\S+)$", recipe, re.MULTILINE)
+        assert default and default.group(1) in args
+    install = 'pip install --no-build-isolation --no-deps -e "${AITER_DIR}"'
+    runs = [line for line in recipe.splitlines() if line.startswith("RUN ")]
+    (layer,) = [run for run in runs if install in run]
+    assert "export AITER_USE_SYSTEM_TRITON=1;" in layer.split(install)[0]
