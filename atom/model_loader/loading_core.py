@@ -248,7 +248,7 @@ def load_weights_into_model(
         num_threads = online_quant_streamer.resolve_num_threads(num_threads)
         online_quant_streamer.setup_online_quant_pool()
     # Each loader thread copies one tensor at a time. Left at torch's default
-    # (the machine's size; 4 in a model runner since
+    # (the machine's size; 4 in a multi-worker model runner since
     # numa_utils.cap_worker_threads), every one of them gets its own OpenMP
     # team: at the machine's size, 16 threads x 8 TP ranks became ~17k OS
     # threads on 256 cores, and the scheduling cost, not the copies, set the

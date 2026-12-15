@@ -33,7 +33,8 @@ logger = logging.getLogger("atom")
 
 TASKS_DIR = Path("/proc/self/task")
 
-# ATen intra-op threads of a model-runner worker (`cap_worker_threads`).
+# ATen intra-op threads of a worker that shares its host with other ranks
+# (`cap_worker_threads`).
 WORKER_INTRA_OP_THREADS = 4
 
 
@@ -171,23 +172,30 @@ def _positive_int(value: str | None) -> bool:
     return m is not None and int(m.group(1)) > 0
 
 
-def cap_worker_threads() -> None:
-    """Cap this model-runner worker's ATen intra-op threads at
-    ``WORKER_INTRA_OP_THREADS`` unless the launcher set a thread count
-    (``OMP_NUM_THREADS`` or ``MKL_NUM_THREADS``, either of which torch takes its
-    default from).
+def cap_worker_threads(config) -> None:
+    """Cap this worker's ATen intra-op threads at ``WORKER_INTRA_OP_THREADS``
+    when the deployment runs more than one GPU worker (TP x PCP x PP x DP, x2
+    under RapidServe, counted for the whole deployment, not per host) and the launcher set no
+    thread count (``OMP_NUM_THREADS`` or ``MKL_NUM_THREADS``, either of which
+    torch takes its default from).
 
     By default every worker runs one thread per core it may use (118 on an
     MI355X node under the NUMA bind), and ATen's parallel copy behind
     ``pin_memory()`` (``upload_numpy`` past 512 KB) then cost 31-41 ms a call
     with 8 ranks at once, against 0.05-0.6 ms at 4 threads (0.5-16 MB, copy to
-    the GPU included); a lone process was no slower at 4. No worker can tell how
-    many others share its host (separate deployments, RL rollout engines), so
-    every one is capped. A count the launcher set wins; an empty or invalid
-    one, which OpenMP ignores, does not; a worker torch already runs on fewer
-    threads keeps them. A thread keeps the team of its first ATen call, so this
-    runs before the worker makes one."""
-    if any(
+    the GPU included). A count the launcher set wins; an empty or invalid one,
+    which OpenMP ignores, does not; a worker torch already runs on fewer threads
+    keeps them. A thread keeps the team of its first ATen call, so this runs
+    before the worker makes one."""
+    ranks = (
+        config.tp_world_size
+        * config.pcp_group_size
+        * config.pipeline_parallel_size
+        * config.parallel_config.data_parallel_size
+        # RapidServe runs a prefill and a decode worker set on the same GPUs.
+        * (2 if config.enable_rapidserve else 1)
+    )
+    if ranks < 2 or any(
         _positive_int(os.environ.get(name))
         for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS")
     ):
@@ -197,5 +205,5 @@ def cap_worker_threads() -> None:
         torch.set_num_threads(WORKER_INTRA_OP_THREADS)
         logger.info(
             f"worker intra-op threads {threads} -> {WORKER_INTRA_OP_THREADS} "
-            f"(OMP_NUM_THREADS sets another count)"
+            f"({ranks} GPU workers; OMP_NUM_THREADS sets another count)"
         )
