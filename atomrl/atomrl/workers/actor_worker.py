@@ -1270,11 +1270,9 @@ class AtomActorWorker(BaseWorker):
         """
         if self._engine is None:
             raise RuntimeError("init_model() must be called before get_state_dict().")
-        from torch.distributed.tensor import DTensor
-
         params, _ = self._engine.get_per_tensor_param()
         out: dict[str, torch.Tensor] = {}
-        for name, param in params:
+        for name, full in _whole_tensors(params):
             # Megatron collectives inside get_per_tensor_param() must run on
             # every rank, but returning a complete CPU state from every Ray
             # actor multiplies host/object-store usage by world size.  The
@@ -1282,7 +1280,6 @@ class AtomActorWorker(BaseWorker):
             # in the generator collectives and discard the resulting tensors.
             if self.rank != 0:
                 continue
-            full = param.full_tensor() if isinstance(param, DTensor) else param
             out[name] = full.detach().cpu()
         return out
 
@@ -1893,8 +1890,19 @@ class AtomActorWorker(BaseWorker):
             # export need not copy every stage to the other ranks: 437.9 GiB to
             # each of 32 ranks for Qwen3-235B at PP4 with ATOM TP8 x 4.
             self._engine.export_consumer_ranks = frozenset(range(0, world, rollout_tp))
-        params, _ = self._engine.get_per_tensor_param(stack_experts=stack_experts)
+        params, _ = self._engine.get_per_tensor_param(
+            stack_experts=stack_experts, stage_on_gpu=False
+        )
         gather_s = 0.0
+
+        def _gather_ipc_tensor(param):
+            # CPU-offloaded shards must reach the mesh device on every rank,
+            # including those that only participate in the all-gather.
+            if not isinstance(param, DTensor):
+                return param
+            if param.device.type != param.device_mesh.device_type:
+                param = param.to("cuda", non_blocking=True)
+            return param.full_tensor()
 
         if is_atom and local_rank != 0:
             # ATOM listens on its replica's rank-0 socket only and copies each
@@ -1902,8 +1910,7 @@ class AtomActorWorker(BaseWorker):
             # be drained: its gathers are collectives the sending rank waits on.
             t0 = time.perf_counter()
             for _name, param in params:
-                if isinstance(param, DTensor):
-                    param.full_tensor()
+                _gather_ipc_tensor(param)
             gather_s = time.perf_counter() - t0
             peak = torch.cuda.max_memory_allocated() if torch.cuda.is_available() else 0
             return {
@@ -1923,8 +1930,7 @@ class AtomActorWorker(BaseWorker):
                     name, param = next(it)
                 except StopIteration:
                     break
-                full = param.full_tensor() if isinstance(param, DTensor) else param
-                full = full.detach()
+                full = _gather_ipc_tensor(param).detach()
                 if full.dtype == torch.float32 and not keep_fp32:
                     full = full.to(torch.bfloat16)
                 if not full.is_cuda:

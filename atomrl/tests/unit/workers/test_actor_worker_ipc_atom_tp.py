@@ -150,3 +150,39 @@ def test_non_sender_counts_gather_memory(worker, monkeypatch) -> None:
     stats = worker.update_weights_ipc_send()
     assert stats["peak_alloc_gb"] == 6.0
     assert stats["peak_extra_gb"] == 4.0
+
+
+def test_non_sender_stages_offloaded_shards_before_gather(worker, monkeypatch):
+    """A non-sender still joins the sender's GPU-mesh collectives."""
+    import torch.distributed.tensor
+
+    events = []
+
+    class Shard:
+        device_mesh = SimpleNamespace(device_type="cuda")
+
+        def __init__(self, name, device):
+            self.name = name
+            self.device = torch.device(device)
+
+        def to(self, device, *, non_blocking):
+            assert non_blocking
+            events.append(("stage", self.name))
+            return Shard(self.name, device)
+
+        def full_tensor(self):
+            assert self.device.type == self.device_mesh.device_type
+            events.append(("gather", self.name))
+
+    def export(*, stack_experts, stage_on_gpu):
+        assert not stack_experts and not stage_on_gpu
+        return [("a", Shard("a", "cpu")), ("b", Shard("b", "cuda"))], None
+
+    monkeypatch.setattr(torch.distributed.tensor, "DTensor", Shard)
+    worker.rank = 1
+    worker._engine = SimpleNamespace(get_per_tensor_param=export)
+
+    worker.update_weights_ipc_send()
+
+    assert events == [("stage", "a"), ("gather", "a"), ("gather", "b")]
+    assert not _Sender.built
