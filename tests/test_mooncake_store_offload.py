@@ -1410,8 +1410,11 @@ def test_lookup_counts_rank_objects_past_the_shared_prefix(
         assert not any("LOOKUP-STATS" in r.getMessage() for r in caplog.records)
         scheduler_clock.now += scheduler_mod._LOOKUP_STATS_INTERVAL_S
         _completed_lookup(lookup, _seq(0, 48))
+    # ATOM_STORE_COEVICT_ORPHANS adds an orphan-count line on the same cadence.
     assert [
-        r.getMessage() for r in caplog.records if "LOOKUP-STATS" in r.getMessage()
+        r.getMessage()
+        for r in caplog.records
+        if r.getMessage().startswith("[OFFLOAD-LOOKUP-STATS] lookups=")
     ] == ["[OFFLOAD-LOOKUP-STATS] lookups=4 uneven_lookups=1 stranded_objects=4"]
 
 

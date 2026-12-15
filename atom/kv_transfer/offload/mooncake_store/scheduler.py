@@ -431,7 +431,15 @@ class _StoreLookup(StoreLookupBase):
 
     def _remove_orphans(self, pool: _PoolLookups, orphans: list[str]) -> None:
         """Remove ``orphans`` from ``pool``, unforced; failures are counted and
-        logged (at most once a minute), never raised."""
+        logged (at most once a minute), never raised.
+
+        Runs on the removal worker, beside lookups on the same client. Mooncake
+        allows that: the binding releases the GIL for ``batch_remove`` /
+        ``batch_probe_key`` / ``batch_is_exist``, and each is one master RPC
+        through ``MasterClient::invoke_batch_rpc``, which takes the shared
+        coro_io client pool under a shared lock (``RpcClientPool::GetClientPool``)
+        and counts in-flight calls atomically. No pool state of this class
+        (pause, taint) is touched here."""
         client, failure = pool.client, None
         try:
             if client is None:
