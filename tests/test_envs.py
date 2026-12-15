@@ -10,6 +10,7 @@ import pytest
 _ATOM_ENV_VARS = [
     "ATOM_ENABLE_OTEL_TRACE",
     "ATOM_PREFILL_INITIAL_RAMP",
+    "ATOM_PREFILL_SHORT_FIRST_TOKENS",
     "ATOM_TRACE_VERSION",
     "ATOM_DP_RANK",
     "ATOM_DP_RANK_LOCAL",
@@ -110,6 +111,13 @@ class TestEnvsDefaults:
     def test_initial_ramp_boolean(self, monkeypatch, value, expected):
         monkeypatch.setenv("ATOM_PREFILL_INITIAL_RAMP", value)
         assert _get_envs().ATOM_PREFILL_INITIAL_RAMP is expected
+
+    def test_prefill_short_first_tokens_default(self):
+        assert _get_envs().ATOM_PREFILL_SHORT_FIRST_TOKENS == 0
+
+    def test_prefill_short_first_tokens_set(self, monkeypatch):
+        monkeypatch.setenv("ATOM_PREFILL_SHORT_FIRST_TOKENS", "512")
+        assert _get_envs().ATOM_PREFILL_SHORT_FIRST_TOKENS == 512
 
     def test_dp_rank_default(self):
         assert _get_envs().ATOM_DP_RANK == 0

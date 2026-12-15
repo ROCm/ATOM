@@ -447,6 +447,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_PREFILL_BALANCE_MIN_TOKENS": lambda: _int_env(
         "ATOM_DP_PREFILL_BALANCE_MIN_TOKENS", 4096
     ),
+    # Short-first admission, 0 (default) off. S > 0: while a chunked prefill
+    # with more than S tokens left is mid-prompt, fresh waiting prefills that
+    # finish whole within S tokens (and an offload resume's next chunk, cut to
+    # what is left of S) are admitted ahead of its next chunk, which takes what
+    # they leave of the step's prefill budget and, under DP cost balancing, of
+    # the cost floor. A step on which that would leave the partial no chunk
+    # keeps the default order.
+    "ATOM_PREFILL_SHORT_FIRST_TOKENS": lambda: _int_env(
+        "ATOM_PREFILL_SHORT_FIRST_TOKENS", 0, min_value=0
+    ),
     # Prefix for process titles set via set_process_title (shown in ps/top/rocm-smi)
     "ATOM_PROCESS_NAME_PREFIX": lambda: os.getenv("ATOM_PROCESS_NAME_PREFIX", "ATOM"),
     # SGLang's GLM-5.2 and DeepSeek V4 prefill CP paths still force

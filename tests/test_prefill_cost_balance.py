@@ -17,7 +17,7 @@ from conftest import MockConfig
 
 from atom.model_engine import block_manager as bm_module
 from atom.model_engine.prefill_delayer import PrefillDecision
-from atom.model_engine.scheduler import Scheduler
+from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 
 
 class _Delayer:
@@ -289,6 +289,42 @@ def test_local_pending_probe_ignores_the_previous_step_limit(monkeypatch, seq_fa
     sched.schedule()
     # The 57 tokens left of the prompt, not the 8-token floor.
     assert delayer.pending[-1] == 57
+
+
+def test_short_first_falls_back_when_the_cost_floor_leaves_the_partial_nothing(
+    monkeypatch, seq_factory
+):
+    """ATOM_PREFILL_SHORT_FIRST_TOKENS under balancing: once the cost target is
+    spent, a partial resumes on the floor less the tokens already batched, and
+    short-first batches the shorts ahead of it. With S at the 64-token floor a
+    short taking all of S would leave it 0, though budget - S (128 - 64) is one
+    aligned chunk: that tick keeps the default order, the floor giving it 64."""
+    monkeypatch.setenv("ATOM_PREFILL_SHORT_FIRST_TOKENS", "64")
+    sched = _sched(monkeypatch, min_tokens=64, max_tokens=128)
+    # Seven near-idle ranks hold the target under a 64-token chunk's cost.
+    sched.set_prefill_delayer(_Delayer(others=[1.0] * 7))
+    partial = seq_factory(list(range(100, 260)))
+    sched.add(partial)
+    batch, _ = sched.schedule()
+    assert list(batch.num_scheduled_tokens) == [64]  # the floor
+    sched.postprocess(
+        list(sched.running),
+        ScheduledBatchOutput(
+            req_ids=[],
+            token_ids=[],
+            num_rejected=None,
+            num_bonus=None,
+            draft_token_ids=None,
+        ),
+        batch=batch,
+    )
+    assert partial.is_partial_prefill and partial.num_cached_tokens == 64
+    short = seq_factory(list(range(300, 364)))
+    sched.add(short)
+    batch, _ = sched.schedule()
+    assert batch.req_ids == [partial.id]
+    assert list(batch.num_scheduled_tokens) == [64]
+    assert list(sched.waiting) == [short]
 
 
 def test_balances_a_prefill_released_inside_the_decode_window(monkeypatch, seq_factory):

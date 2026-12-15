@@ -1706,6 +1706,130 @@ class TestPartialPrefillRemainingTokens:
         assert sched._partial_prefill_remaining_tokens() == 16  # capped
 
 
+class TestPrefillShortFirst:
+    """ATOM_PREFILL_SHORT_FIRST_TOKENS=S: with a partial prefill to resume,
+    fresh waiting prefills that finish whole within S tokens go ahead of its
+    next chunk. Budget 256 tokens; the chunk alignment is 64."""
+
+    def _sched(self, monkeypatch, seq_factory, short_first):
+        """A scheduler whose 1000-token prompt is mid-prefill (256 done)."""
+        monkeypatch.setenv("ATOM_PREFILL_SHORT_FIRST_TOKENS", str(short_first))
+        sched = Scheduler(
+            MockConfig(
+                max_num_batched_tokens=256,
+                max_model_len=2048,
+                num_kvcache_blocks=600,
+                enable_chunked_prefill=True,
+            )
+        )
+        partial = seq_factory(list(range(1000)))
+        sched.add(partial)
+        batch, _ = sched.schedule()
+        _step(sched, batch, [])
+        assert partial.is_partial_prefill and partial.num_cached_tokens == 256
+        return sched, partial
+
+    def test_off_resumes_the_partial_first(self, monkeypatch, seq_factory):
+        sched, partial = self._sched(monkeypatch, seq_factory, 0)
+        short = seq_factory(list(range(2000, 2100)))
+        sched.add(short)
+        batch, _ = sched.schedule()
+        assert batch.req_ids == [partial.id]
+        assert list(batch.num_scheduled_tokens) == [256]
+        assert list(sched.waiting) == [short]
+
+    def test_short_goes_ahead_and_the_partial_keeps_budget_minus_s(
+        self, monkeypatch, seq_factory
+    ):
+        sched, partial = self._sched(monkeypatch, seq_factory, 128)
+        long = seq_factory(list(range(3000, 3400)))
+        short = seq_factory(list(range(2000, 2100)))
+        sched.add(long)
+        sched.add(short)
+        batch, _ = sched.schedule()
+        # The 100-token short whole; the 400-token prompt cannot finish within
+        # S and keeps its place; the partial gets 256 - 100 = 156, aligned to
+        # 128 = budget - S.
+        assert batch.req_ids == [short.id, partial.id]
+        assert list(batch.num_scheduled_tokens) == [100, 128]
+        assert list(sched.waiting) == [long]
+
+    def test_a_prompt_over_s_waits_though_the_budget_fits_it(
+        self, monkeypatch, seq_factory
+    ):
+        # 200 tokens fit the 256 budget but not S: on the whole budget it would
+        # leave the partial 56, aligned to 0.
+        sched, partial = self._sched(monkeypatch, seq_factory, 128)
+        mid = seq_factory(list(range(2000, 2200)))
+        sched.add(mid)
+        batch, _ = sched.schedule()
+        assert batch.req_ids == [partial.id]
+        assert list(batch.num_scheduled_tokens) == [256]
+        assert list(sched.waiting) == [mid]
+
+    def test_a_short_behind_held_prompts_still_goes_first(
+        self, monkeypatch, seq_factory
+    ):
+        # Held long prompts spend no lookup bypass (4 here, max_num_seqs), so
+        # the short behind five of them is still reached.
+        sched, partial = self._sched(monkeypatch, seq_factory, 128)
+        longs = [
+            seq_factory(list(range(3000 + 500 * i, 3400 + 500 * i))) for i in range(5)
+        ]
+        short = seq_factory(list(range(2000, 2100)))
+        for seq in [*longs, short]:
+            sched.add(seq)
+        batch, _ = sched.schedule()
+        assert batch.req_ids == [short.id, partial.id]
+        assert list(batch.num_scheduled_tokens) == [100, 128]
+        assert list(sched.waiting) == longs
+
+    def test_a_shorts_tail_does_not_hold_a_long_prompt(self, monkeypatch, seq_factory):
+        # A short cut short (here for an offload load; a state checkpoint that
+        # is not readable midstep cuts it the same way) leaves a 36-token tail,
+        # under S. The next tick keeps the default order: the long prompt is
+        # admitted behind the tail, not held by every new short.
+        monkeypatch.setenv("ATOM_PREFILL_SHORT_FIRST_TOKENS", "128")
+        sched = Scheduler(
+            MockConfig(
+                max_num_batched_tokens=256,
+                max_model_len=2048,
+                num_kvcache_blocks=600,
+                enable_chunked_prefill=True,
+            )
+        )
+        tail = seq_factory(list(range(1000, 1100)))
+        sched.add(tail)
+        sched._adjust_prefill_chunk_after_alloc = lambda seq, chunk: 64
+        batch, _ = sched.schedule()
+        del sched._adjust_prefill_chunk_after_alloc
+        _step(sched, batch, [])
+        assert tail.is_partial_prefill and tail.num_cached_tokens == 64
+        long = seq_factory(list(range(3000, 3400)))
+        short = seq_factory(list(range(2000, 2100)))
+        sched.add(long)
+        sched.add(short)
+        batch, _ = sched.schedule()
+        # The tail's 36, then 256 - 36 = 220 for the long prompt, aligned to 192.
+        assert batch.req_ids == [tail.id, long.id]
+        assert list(batch.num_scheduled_tokens) == [36, 192]
+        assert list(sched.waiting) == [short]
+
+    def test_falls_back_when_budget_minus_s_is_under_one_chunk(
+        self, monkeypatch, seq_factory
+    ):
+        # 256 - 224 = 32 < 64: short-first would let the 200-token short take
+        # 200 and leave the partial 56, which aligns to 0. The default order
+        # keeps the partial advancing.
+        sched, partial = self._sched(monkeypatch, seq_factory, 224)
+        short = seq_factory(list(range(2000, 2200)))
+        sched.add(short)
+        batch, _ = sched.schedule()
+        assert batch.req_ids == [partial.id]
+        assert list(batch.num_scheduled_tokens) == [256]
+        assert list(sched.waiting) == [short]
+
+
 _PREFIX = list(range(1, 37))  # 9 whole 4-token blocks
 
 

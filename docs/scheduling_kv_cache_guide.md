@@ -76,6 +76,12 @@ delayer whether this tick allows prefill. It then selects work in three phases:
    their completion; ready offload resumes retain their existing allocations.
    Local checkpoint waiters permit a bounded scan for independent work and
    retain their relative FIFO order. See the [delayer settings](environment_variables.md#prefill-delayer-tpdcp-and-dp-attention).
+   With `ATOM_PREFILL_SHORT_FIRST_TOKENS=S > 0` and a partial prefill with more
+   than `S` tokens left to resume, this step runs first on at most `S` tokens,
+   admitting fresh prefills that finish whole within them and offload-tier
+   resumes' next chunk from what is left of `S`, and step 1 follows on the rest
+   of the prefill budget; a tick on which that rest would give the partial no
+   chunk keeps the order above.
 3. If no prefill was selected, or mixed prefill/decode is enabled, schedule
    decode from `running` within the remaining token and request budgets. `_has_page_units(append_blocks_needed(...))`
    checks extension capacity; pressure can preempt a running request back to
