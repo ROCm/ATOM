@@ -421,6 +421,13 @@ def test_runs_with_an_offload_connector(age_s, reserve):
         {},
         {"kv_connector": "lmcache_mp", "kv_role": "offload"},
         {"kv_connector": "lmcache_mp", "kv_role": "kv_consumer"},  # load-only tier
+        {"kv_connector": "lmcache_mp", "kv_role": "kv_producer"},  # save-only tier
+        {"kv_connector": "LMCache_MP", "kv_role": "offload"},
+        {"kv_connector": "lmcache_offload", "kv_role": "kv_both"},
+        {
+            "kv_connector": "MULTI",
+            "connectors": [{"kv_connector": "lmcache_mp", "kv_role": "offload"}],
+        },
     ):
         order = _choose(age_s, reserve, kv_transfer_config=kv)
         assert isinstance(order, ShortestFirstAdmission)
@@ -438,6 +445,26 @@ def test_runs_with_an_offload_connector(age_s, reserve):
         ({"enable_mixed_prefill_decode": True}, "--enable-mixed-prefill-decode"),
         (
             {"kv_transfer_config": {"kv_connector": "mooncake"}},
+            "prefill/decode disaggregation",
+        ),
+        (
+            {"kv_transfer_config": {"kv_connector": "moriio"}},
+            "prefill/decode disaggregation",
+        ),
+        (  # no name: the default backend, moriio
+            {"kv_transfer_config": {"kv_role": "kv_producer"}},
+            "prefill/decode disaggregation",
+        ),
+        (
+            {
+                "kv_transfer_config": {
+                    "kv_connector": "Multi",
+                    "connectors": [
+                        {"kv_connector": "mooncake", "kv_role": "kv_producer"},
+                        {"kv_connector": "lmcache_offload", "kv_role": "offload"},
+                    ],
+                }
+            },
             "prefill/decode disaggregation",
         ),
         (
