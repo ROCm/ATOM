@@ -416,6 +416,55 @@ class NativeStateLMCacheMPConnectorScheduler(LMCacheMPConnectorScheduler):
         seq._mp_save_frontier_memo = (frontier, floor, store.generation, found)
         return found
 
+    def _has_pending_save(self, seq: Any) -> bool:
+        """Base answer, plus (`ATOM_SCHED_SAVE_PENDING_CKPT`) a finished request
+        whose save boundary is still landing.
+
+        A request that ends right after the step that files its prompt-end
+        checkpoint (every `max_tokens=1` warm-up request) reaches
+        `request_finished` before that image is READY. `_save_frontier`
+        accepts only a READY image, so the base answer is "nothing to save",
+        the tracker is dropped and the prefix never reaches the tier. With the
+        switch on, a chunk-aligned boundary in (saved, computed] whose image is
+        READY or already being stored counts as a pending save: the request's
+        save stays open, the store lands a batch later and the ordinary save
+        loop emits it (a late save reacquires the prefix by hash). Under
+        deferred output (every aggregated server) the finish is processed a
+        step after the last prefill forward, and that step's drain begins the
+        store, when it forwards anything. An image not begun yet does not
+        count: only a non-empty batch drains it, so after a lone request (or
+        the last of a burst) waiting on it would hold the request until some
+        unrelated step ran. Such a request saves nothing, as with the switch
+        off. Pure: reads only.
+        """
+        if super()._has_pending_save(seq):
+            return True
+        if (
+            not envs.ATOM_SCHED_SAVE_PENDING_CKPT
+            or self._page_only
+            or not getattr(seq, "has_per_req_cache", False)
+            or getattr(seq, "leave_reason", "") in ("", "aborted")
+        ):
+            return False
+        entry = self._save_tracker.get(str(seq.id))
+        if entry is None or entry[0] is not seq:
+            return False
+        failed = self._save_failures.get(str(seq.id))
+        exhausted = (
+            failed[1]
+            if failed is not None
+            and failed[0] is seq
+            and failed[2] >= _MAX_SAVE_ATTEMPTS
+            else 0
+        )
+        floor = self._save_floor(max(int(entry[1]), exhausted))
+        frontier = self._chunk_floor(self._save_computed_tokens(seq))
+        store = self._checkpoints.store
+        return any(
+            store.contains_or_pending(self._boundary_hash(seq, boundary))
+            for boundary in range(frontier, floor, -self.chunk_size)
+        )
+
     def _save_floor(self, lower: int) -> int:
         """Exclusive lower bound for boundaries worth storing (never 0)."""
         return max(lower, self._min_save_tokens - 1, 0)
