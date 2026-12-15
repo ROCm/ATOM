@@ -2485,14 +2485,13 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         if known is not None:
             return known
         runner = self.model_runner
-        models = [getattr(runner, "model", None)]
+        models = [runner.model]
         drafter = getattr(runner, "drafter", None)
         if drafter is not None and not drafter.is_block_drafter:
             models.append(drafter.model)
         impls = [
             module
             for model in models
-            if model is not None
             for module in model.modules()
             if isinstance(module, MLAAttention)
         ]

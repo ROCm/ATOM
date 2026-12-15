@@ -119,7 +119,6 @@ def test_a_dense_cached_prefill_still_builds_it(monkeypatch, dcp_world_size):
             id="dense drafter run as a prefill",
         ),
         pytest.param(lambda: _runner(torch.nn.Linear(2, 2)), id="no MLA layer"),
-        pytest.param(lambda: SimpleNamespace(forward_vars={}), id="no model"),
     ],
 )
 def test_a_dense_layer_keeps_it_on_a_sparse_step(monkeypatch, make):
