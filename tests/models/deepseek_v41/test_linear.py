@@ -58,7 +58,7 @@ def test_a_native_w4a8_linear_does_not_ask_for_the_group32_gemm(
     linear, group = linear_modules
     group.world_size = 1
 
-    def asked():
+    def asked(*_):
         raise AssertionError("an FP4 linear asked for the group32 FP8 GEMM")
 
     monkeypatch.setattr(linear, "native_group32_runs_bf16", asked)

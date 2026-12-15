@@ -312,6 +312,7 @@ def _m3_model(m, rows=None):
     torch.nn.Module.__init__(model)
     model._qkv_chain_rows = rows
     model.norm_input_reduced = False
+    model.norm_tp_small_block = None
     return model
 
 
@@ -362,6 +363,7 @@ def test_the_decoder_layer_calls_its_attention_as_main_does(monkeypatch, m):
     layer.tp1 = False  # the generic forward, not `_forward_tp1`
     layer.is_moe_layer = True
     layer.block_sparse_moe = lambda h: h
+    layer.prev_tp_small_block = None
     layer.input_layernorm = lambda h: h
     layer.post_attention_layernorm = None
     # The construction-time MXFP8 gates (`_fused_ar_mxfp8`), off: both norms bf16.

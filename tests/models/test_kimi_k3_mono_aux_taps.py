@@ -58,7 +58,7 @@ def _runner(tapped, *, mono):
     out = (torch.full((ROWS, HIDDEN), 2.0), torch.full((ROWS, HIDDEN), 3.0), None)
     if mono:
         runner._k1 = lambda *a, **k: None
-        runner._k2 = lambda launchers, step, plan, core, prefix, blocks: out[1]
+        runner._k2 = lambda launchers, step, plan, core, prefix, blocks, post: out[1]
     else:
         runner._fallback = lambda *a, **k: out
     return runner, out
