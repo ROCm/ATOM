@@ -158,8 +158,8 @@ def test_a_sparse_kimi_records_its_own_prefill_buckets(sparse):
     sizes = kimi._KimiMLAGDNCommon.prefill_token_graph_sizes.fget(
         SimpleNamespace(is_sparse=sparse)
     )
-    # Kimi-K3.1: 256, 512, then every 256 up to the default ladder's 3072.
-    expected = (256, 512, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 2816, 3072)
+    # Kimi-K3.1: 256, 512, then every 256 up to 1536.
+    expected = (256, 512, 1024, 1280, 1536)
     assert sizes == (expected if sparse else None)
 
 
