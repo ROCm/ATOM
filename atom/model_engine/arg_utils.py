@@ -483,7 +483,8 @@ class EngineArgs:
             action="store_true",
             help="Distributed Weight Data Parallelism: run the "
             "--data-parallel-size engines (TP 1, pure DP) with no cross-rank "
-            "collective in the forward, each stepping on its own.",
+            "collective in the forward, each stepping on its own. "
+            "gfx950 with MXFP4 experts only.",
         )
         parser.add_argument(
             "--dp-load-balance",

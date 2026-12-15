@@ -2463,6 +2463,13 @@ def _aiter_has_tp_small_moe() -> bool:
 DWDP_MIN_BATCHED_TOKENS = 65536
 
 
+def _dwdp_gfx() -> str:
+    # The live GPU, not `get_gfx()`, which follows GPU_ARCHS (a build setting).
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    return get_gfx_runtime()
+
+
 @dataclass
 class Config:
     model: str
@@ -3010,6 +3017,10 @@ class Config:
         for bad, reason in checks:
             if bad:
                 raise ValueError(f"--enable-dwdp: {reason}.")
+        # MXFP4 experts only, checked once the layers are built (`dwdp.py`).
+        gfx = _dwdp_gfx()
+        if gfx != "gfx950":
+            raise ValueError(f"--enable-dwdp: validated on gfx950 only, not {gfx}.")
         if envs.ATOM_DP_DISPATCH_DEPTH > 0:
             logger.warning(
                 "--enable-dwdp: ATOM_DP_DISPATCH_DEPTH paces dispatch for "

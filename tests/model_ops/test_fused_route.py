@@ -235,6 +235,7 @@ def _forward_layer(
     dp_attention=False,
     pcp_merge=False,
     dp_repeat=1,
+    dwdp=False,
 ):
     """A FusedMoE whose real forward_impl / forward_impl_graph / _route /
     _run_experts run, with a `fused_route` that takes every step; the quant
@@ -265,7 +266,7 @@ def _forward_layer(
             pcp_merge=pcp_merge,
             dp_logical_ratio=dp_repeat,
             use_all2all_kernels=all2all,
-            dwdp=False,
+            dwdp=dwdp,
         ),
         "global_num_experts": 384,
         "expert_map": None,
@@ -319,6 +320,25 @@ def test_forward_takes_the_placed_routes_where_no_gather_moves_rows(
     applied = method.apply.call_args.kwargs
     assert applied["topk_weights"] is placed[0]
     assert applied["topk_ids"] is placed[1]
+
+
+@pytest.mark.parametrize("dwdp", [False, True])
+def test_a_dwdp_expert_pass_runs_on_the_staged_table(fr, monkeypatch, dwdp):
+    """Under DWDP the expert pass goes through `dwdp_experts`, which swaps in
+    the whole staged table for the call; otherwise `_run_experts` runs as is."""
+    layer, method, _, placed = _forward_layer(
+        fr, monkeypatch, dp_world=2, all2all=False, dwdp=dwdp
+    )
+    staged = []
+
+    def dwdp_experts(owner, fn, *args, **kwargs):
+        staged.append(owner)
+        return fn(*args, **kwargs)
+
+    monkeypatch.setattr(fr.moe, "dwdp_experts", dwdp_experts)
+    layer.forward_impl(torch.randn(ROWS, 8), torch.randn(ROWS, 384))
+    assert staged == ([layer] if dwdp else [])
+    assert method.apply.call_args.kwargs["topk_ids"] is placed[1]
 
 
 @pytest.mark.parametrize(

@@ -73,6 +73,7 @@ def manager(monkeypatch):
             keep_finished_outputs=False,
             asyncio_mode=False,
             kv_events_config=KVEventsConfig(),
+            enable_dwdp=False,
         ),
         label="test",
         local_engine_count=0,

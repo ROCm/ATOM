@@ -125,6 +125,7 @@ def _init_with_strategy(strategy):
     mgr._init_shared_state(
         SimpleNamespace(
             dp_load_balance=strategy,
+            enable_dwdp=False,
             max_num_seqs=1536,
             keep_finished_outputs=False,
             asyncio_mode=False,

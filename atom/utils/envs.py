@@ -369,10 +369,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "ATOM_DP_PREFIX_IDLE_TOKENS", min_value=1
     )
     or 32768,
-    # Place a new agent session on the lightest DP rank, then keep every later
-    # request on that immutable cache owner. Existing sessions never spill;
-    # child correlation ids are independently load-placed rather than
-    # inheriting their parent's owner.
     # --enable-dwdp: after mapping the peers' expert slices, stage every layer
     # once and check each block against its owner's (byte sums) before serving.
     "ATOM_DWDP_VERIFY": lambda: os.getenv("ATOM_DWDP_VERIFY", "0") == "1",
@@ -382,6 +378,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # --enable-dwdp without a P/D kv_producer role: aggregated serving, where
     # every decode step pulls every peer's experts. Off: DWDP is for prefill.
     "ATOM_DWDP_AGGREGATED": lambda: os.getenv("ATOM_DWDP_AGGREGATED", "0") == "1",
+    # Place a new agent session on the lightest DP rank, then keep every later
+    # request on that immutable cache owner. Existing sessions never spill;
+    # child correlation ids are independently load-placed rather than
+    # inheriting their parent's owner.
     "ATOM_DP_SESSION_AFFINITY": lambda: (
         os.getenv("ATOM_DP_SESSION_AFFINITY", "0").lower() in {"1", "true", "yes", "on"}
     ),

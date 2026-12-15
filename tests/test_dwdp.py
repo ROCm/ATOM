@@ -41,6 +41,14 @@ def modules():
         )
 
 
+@pytest.fixture(autouse=True)
+def _gfx950(monkeypatch):
+    """The only arch DWDP is validated on; CPU CI has no GPU to ask."""
+    import atom.config as cfg
+
+    monkeypatch.setattr(cfg, "_dwdp_gfx", lambda: "gfx950")
+
+
 def _pc(dp=4, local=None):
     # `ParallelConfig.__post_init__` resolves an unset local size to the DP size.
     return types.SimpleNamespace(
@@ -194,6 +202,44 @@ def test_a_lockstep_dispatch_depth_is_flagged(monkeypatch, caplog):
     with caplog.at_level("WARNING", logger="atom"):
         Config._init_dwdp(_dwdp())
     assert "ATOM_DP_DISPATCH_DEPTH" in caplog.text
+
+
+def test_an_unvalidated_arch_is_refused(monkeypatch):
+    import atom.config as cfg
+
+    monkeypatch.setattr(cfg, "_dwdp_gfx", lambda: "gfx942")
+    with pytest.raises(ValueError, match="gfx950 only, not gfx942"):
+        Config._init_dwdp(_dwdp())
+
+
+def test_only_mxfp4_experts_are_staged(monkeypatch, modules):
+    """Another format's kernels may read tensors the staged table does not
+    hold, or index them otherwise: refused before anything is shared."""
+    import sys
+
+    from atom.model_ops.fused_moe import dwdp
+
+    moe = modules[2]
+    monkeypatch.setitem(sys.modules, "atom.model_ops.moe", moe)
+
+    def layer(cls, prefix):
+        return types.SimpleNamespace(prefix=prefix, quant_method=object.__new__(cls))
+
+    mxfp4 = [layer(moe.Mxfp4MoEMethod, f"layers.{i}.experts") for i in range(2)]
+    dwdp.check_validated(mxfp4)
+    # A subclass may read other tensors (the mega kernel frees the staged ones).
+    mega = type("MegaMxfp4MoEMethod", (moe.Mxfp4MoEMethod,), {})
+    for cls in (moe.Fp8MoEMethod, moe.UnquantizedFusedMoEMethod, mega):
+        with pytest.raises(TypeError, match=f"layers.1.experts uses {cls.__name__}"):
+            dwdp.check_validated([mxfp4[0], layer(cls, "layers.1.experts")])
+    bare = types.SimpleNamespace(prefix="layers.1.experts")
+    with pytest.raises(TypeError, match="uses no quant method"):
+        dwdp.check_validated([mxfp4[0], bare])
+    # The runtime checks before it shares anything with its peers.
+    with pytest.raises(TypeError, match="uses Fp8MoEMethod"):
+        dwdp.DWDPRuntime(
+            [layer(moe.Fp8MoEMethod, "layers.0.experts")], 0, 2, None, None
+        )
 
 
 def test_plugin_mode_is_refused(monkeypatch):
@@ -525,11 +571,55 @@ def test_the_dwdp_moe_config_shards_as_ep_without_exchanging_tokens(
     assert (ep.exchanges_tokens, ep.splits_shared_rows) == (True, True)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-def test_a_run_sees_the_whole_table_and_no_ep_map():
-    """Same-device tensors stand in for the peers' IPC slices: the expert pass
-    sees every rank's slice in global order plus the shared tail, with no EP
-    mask or map, and the layer gets its own tensors back afterwards."""
+@pytest.mark.parametrize("dwdp", [False, True])
+def test_a_dwdp_moe_layer_registers_as_it_is_built(monkeypatch, modules, dwdp):
+    """Construction is the only registration: the runtime stages the layers
+    `register_dwdp_layer` saw, each holding its own EP slice."""
+    moe = modules[2]
+    registered = []
+    monkeypatch.setattr(moe, "register_dwdp_layer", registered.append)
+    dp = types.SimpleNamespace(world_size=4, rank_in_group=1)
+    monkeypatch.setattr(moe, "get_dp_group", lambda: dp)
+    monkeypatch.setattr(
+        moe,
+        "get_tp_group",
+        lambda: types.SimpleNamespace(world_size=1, rank_in_group=0),
+    )
+    monkeypatch.setattr(
+        moe,
+        "is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config",
+        lambda *a, **k: False,
+    )
+    config = atom_config_double(
+        enable_dwdp=dwdp,
+        parallel_config=_pc(4),
+        torch_dtype=torch.float32,
+        max_num_batched_tokens=16,
+    )
+    monkeypatch.setattr(moe, "get_current_atom_config", lambda: config)
+    # The real DWDP layout; off, the same layout with the flag cleared.
+    staged = moe.FusedMoEParallelConfig.make(1, 4, atom_config_double(enable_dwdp=True))
+    pc = staged if dwdp else dataclasses.replace(staged, dwdp=False)
+    monkeypatch.setattr(moe.FusedMoEParallelConfig, "make", lambda *a: pc)
+    layer = moe.FusedMoE(
+        num_experts=8,
+        top_k=2,
+        hidden_size=8,
+        intermediate_size=8,
+        tp_size=1,
+        dp_size=4,
+        prefix="layers.0.experts",
+        config=types.SimpleNamespace(n_shared_experts=0),
+    )
+    assert registered == ([layer] if dwdp else [])
+    if dwdp:
+        assert layer.local_num_experts == 2
+
+
+def _gpu_runtime():
+    """A one-layer runtime on one GPU: same-device tensors stand in for the
+    peers' IPC slices. Returns it, the layer, the whole table and the layer's
+    own tensor."""
     from atom.model_ops.fused_moe import dwdp
 
     world, per, shared, rank, rows = 4, 2, 1, 1, 3
@@ -569,21 +659,52 @@ def test_a_run_sees_the_whole_table_and_no_ep_map():
     rt.consumed = [torch.cuda.Event() for _ in range(2)]
     rt.schedule = dwdp.SlotSchedule(1)
     rt.stats, rt.waits = False, []
+    return rt, layer, full, local
 
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_a_run_sees_the_whole_table_and_no_ep_map():
+    """The expert pass sees every rank's slice in global order plus the shared
+    tail, with no EP mask or map, and the layer gets its own tensors back
+    afterwards."""
+    rt, layer, full, local = _gpu_runtime()
     seen = {}
 
-    def expert_pass():
+    def expert_pass(*args, **kwargs):
         seen["table"] = layer.w13_weight.clone()
         seen["mask"], seen["map"] = layer.expert_mask, layer.expert_map
+        seen["args"] = args, kwargs
         return 0
 
     for _ in range(3):
-        rt.run(layer, expert_pass)
+        rt.run(layer, expert_pass, 1, shared_add=2)
         torch.cuda.synchronize()
         assert torch.equal(seen["table"], full)
         assert seen["mask"] is None and seen["map"] is None
+        assert seen["args"] == ((1,), {"shared_add": 2})
     assert torch.equal(layer.w13_weight, local)
     assert layer.expert_mask is not None and layer.expert_map is not None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_a_load_issued_on_another_stream_is_waited_for():
+    """A forward's last layers issue the next forward's first loads on their
+    stream, and the next forward may run on another: it must wait for this
+    rank's slice and shared tail, copied on the issuing stream."""
+    rt, layer, full, _ = _gpu_runtime()
+    for slot in rt.slots:
+        slot["w13_weight"].data.fill_(-1)
+    issuing, running = torch.cuda.Stream(), torch.cuda.Stream()
+    rt.schedule.claim(0, 0)
+    with torch.cuda.stream(issuing):
+        # Holds the local copy back well past the peers' copies.
+        torch.cuda._sleep(200_000_000)
+        rt.issue(0, 0)
+    seen = {}
+    with torch.cuda.stream(running):
+        rt.run(layer, lambda: seen.setdefault("table", layer.w13_weight.clone()))
+    torch.cuda.synchronize()
+    assert torch.equal(seen["table"], full)
 
 
 def test_static_input_scales_become_the_max_over_all_ranks(monkeypatch):

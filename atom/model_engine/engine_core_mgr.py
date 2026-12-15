@@ -378,9 +378,8 @@ class CoreManager:
         self._closed = False  # Track whether already closed
         self._engine_failed = Event()
         # A DWDP engine reads its peers' expert weights every layer, so one
-        # engine's death stops them all. Read with a default: managers are also
-        # built from bare stand-in configs.
-        self._stop_all_on_rank_death = bool(getattr(config, "enable_dwdp", False))
+        # engine's death stops them all.
+        self._stop_all_on_rank_death = config.enable_dwdp
         self.local_engine_count = local_engine_count
         self.global_engine_count = (
             local_engine_count if global_engine_count is None else global_engine_count

@@ -137,6 +137,22 @@ def staged_names(layers) -> list[str]:
     return list(first)
 
 
+def check_validated(layers) -> None:
+    """DWDP is validated with MXFP4 experts only: another format's kernels may
+    read tensors outside `EXPERT_TENSORS` or index them otherwise. The exact
+    class: a subclass (e.g. the mega kernel's) may read other tensors."""
+    from atom.model_ops.moe import Mxfp4MoEMethod
+
+    for layer in layers:
+        method = getattr(layer, "quant_method", None)
+        if type(method) is not Mxfp4MoEMethod:
+            name = "no quant method" if method is None else type(method).__name__
+            raise TypeError(
+                f"--enable-dwdp: MoE layer {getattr(layer, 'prefix', '?')} uses "
+                f"{name}; DWDP is validated with MXFP4 experts only"
+            )
+
+
 def whole_table_scale(scale: torch.Tensor, value: float, local: int, table: int):
     """A static activation scale set to `value` for the whole staged table. A
     per-expert scale (one entry per local expert) gets one entry per staged
@@ -190,6 +206,7 @@ class DWDPRuntime:
     def __init__(self, layers, rank: int, world: int, device: torch.device, group):
         from torch.multiprocessing.reductions import reduce_tensor
 
+        check_validated(layers)
         self.layers = layers
         self.rank, self.world, self.device = rank, world, device
         first = layers[0]
@@ -347,7 +364,7 @@ class DWDPRuntime:
         # consumed by the next forward, which need not be on this stream.
         self.local_ready[s].record(compute)
 
-    def run(self, layer, fn):
+    def run(self, layer, fn, /, *args, **kwargs):
         i = getattr(layer, "_dwdp_index", None)
         if i is None:
             raise RuntimeError(
@@ -373,7 +390,7 @@ class DWDPRuntime:
         try:
             layer._parameters.update(self.slots[s])
             layer._buffers.update(dict.fromkeys(saved_buffers))
-            out = fn()
+            out = fn(*args, **kwargs)
         finally:
             layer._parameters.update(saved)
             layer._buffers.update(saved_buffers)
@@ -458,8 +475,9 @@ def init_dwdp_runtime(device: torch.device) -> None:
         _RUNTIME.verify(group.cpu_group)
 
 
-def dwdp_experts(layer, fn):
-    """`fn()` (the layer's expert pass) on its whole staged expert table."""
+def dwdp_experts(layer, fn, /, *args, **kwargs):
+    """`fn(*args, **kwargs)` (the layer's expert pass) on its whole staged
+    expert table."""
     if _RUNTIME is None:
         raise RuntimeError("DWDP runtime not initialized")
-    return _RUNTIME.run(layer, fn)
+    return _RUNTIME.run(layer, fn, *args, **kwargs)

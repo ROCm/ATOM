@@ -7,7 +7,7 @@ from abc import abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
-from functools import cache, lru_cache
+from functools import cache, lru_cache, partial
 
 import torch
 from aiter import ActivationType, QuantType, dtypes, get_hip_quant, topk_gating
@@ -6317,23 +6317,19 @@ class FusedMoE(torch.nn.Module):
             hidden_states, topk_weights, topk_ids, *scale = out
             x_scale = scale[0] if scale else None
 
-        def run_experts():
-            return self._run_experts(
-                hidden_states,
-                topk_weights,
-                topk_ids,
-                x_scale,
-                use_dp_gather_scatter,
-                shared_add=shared_add,
-                shared_ready=shared_ready,
-                placed=placed,
-            )
-
         # DWDP: the whole table, staged from the peers' slices and this rank's.
-        final_hidden_states = (
-            dwdp_experts(self, run_experts)
-            if self.moe_parallel_config.dwdp
-            else run_experts()
+        expert_pass = self._run_experts
+        if self.moe_parallel_config.dwdp:
+            expert_pass = partial(dwdp_experts, self, expert_pass)
+        final_hidden_states = expert_pass(
+            hidden_states,
+            topk_weights,
+            topk_ids,
+            x_scale,
+            use_dp_gather_scatter,
+            shared_add=shared_add,
+            shared_ready=shared_ready,
+            placed=placed,
         )
 
         # Use reduce_scatter when DP > 1 but not using mori all2all kernels

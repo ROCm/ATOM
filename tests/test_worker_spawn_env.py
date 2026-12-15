@@ -136,7 +136,7 @@ def test_model_runner_workers_start_with_gtt_backed_host_memory(
     ):
         monkeypatch.setattr(manager_cls, name, lambda *a, **k: None)
     monkeypatch.setattr(manager_cls, "_reply_addr", lambda self, i, host: f"ipc://{i}")
-    config = SimpleNamespace(enable_dwdp=True) if dwdp else SimpleNamespace()
+    config = SimpleNamespace(enable_dwdp=dwdp)
     manager = manager_cls(None, 2, "pkg.ModelRunner", config)
     try:
         assert recorder.at_start == ["0", "0"]
