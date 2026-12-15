@@ -30,6 +30,7 @@ H, A, E, NEXP, K = (
     2,
 )  # hidden, heads width per rank, expert dim, experts, top-k
 LAYERS = 3
+HOOKED = (0, LAYERS - 1)  # layers that carry a forward hook in the simulation
 
 
 def _load():
@@ -205,7 +206,9 @@ def allreduce(x):
     return y
 
 
-def reference(model, math, ids, positions):
+def reference(model, math, ids, positions, streams=None):
+    """``streams`` (a list) collects the fp32 stream after each layer: what a forward hook on
+    that layer sees as its output on the TP path."""
     rms = math.muse_rms
     h = model.get_input_embeddings(ids)
     h = rms(h, None, model.config.rms_norm_eps).to(h.dtype)
@@ -250,6 +253,8 @@ def reference(model, math, ids, positions):
         ).to(ffn_out.dtype)
         g2 = layer.post_feedforward_residual_gate
         stream = g2.alpha * stream + g2.beta * f.float()
+        if streams is not None:
+            streams.append(stream)
     return rms(
         stream.to(torch.bfloat16), model.norm.effective_weight, model.norm.eps
     ).to(torch.bfloat16)
@@ -258,6 +263,15 @@ def reference(model, math, ids, positions):
 def rel_l2(a, b):
     a, b = a.float(), b.float()
     return float((a - b).norm() / b.norm().clamp_min(1e-12))
+
+
+def _recorder(calls):
+    """A forward hook that records ``(inputs, output)``."""
+
+    def hook(_module, inputs, output):
+        calls.append((inputs, output))
+
+    return hook
 
 
 def _worker(rank, world, port, cases, mutant, q):
@@ -272,12 +286,28 @@ def _worker(rank, world, port, cases, mutant, q):
         model = Model(rank, math)
         ids = torch.randint(0, 100, (t,), generator=torch.Generator().manual_seed(t))
         positions = torch.arange(t)
-        ref = reference(model, math, ids, positions)
+        ref_streams = []
+        ref = reference(model, math, ids, positions, ref_streams)
+        # forward hooks on the first and last layer (a drafter's aux taps)
+        seen = {li: [] for li in HOOKED}
+        for li in HOOKED:
+            model.layers[li]._forward_hooks = {0: _recorder(seen[li])}
         sp = sp_mod.make_shard(t, world, rank)
         out = sp_mod.forward(
             model, ids, positions, None, sp, comm=GlooComm(rank, world, mutant)
         )
         ok_shape = tuple(out.shape) == (t, H)
+        hook_rel, hook_ok = 0.0, True
+        for li, calls in seen.items():
+            # each hook fires once, with the whole [t, hidden] fp32 stream of its layer
+            hook_ok &= (
+                len(calls) == 1
+                and calls[0][0][0] is positions
+                and calls[0][1].dtype == torch.float32
+                and tuple(calls[0][1].shape) == (t, H)
+            )
+            if hook_ok:
+                hook_rel = max(hook_rel, rel_l2(calls[0][1], ref_streams[li]))
         results.append(
             {
                 "t": t,
@@ -287,6 +317,8 @@ def _worker(rank, world, port, cases, mutant, q):
                     bool(torch.isfinite(out.float()).all()) if ok_shape else False
                 ),
                 "rel": rel_l2(out, ref) if ok_shape else 9.9,
+                "hook_ok": bool(hook_ok),
+                "hook_rel": hook_rel,
             }
         )
     q.put((rank, results))
@@ -342,6 +374,8 @@ def test_sp_forward_matches_tp_reference():
         for r in results:
             assert r["shape_ok"] and r["finite"], (rank, r)
             assert r["rel"] < TOL, (rank, r)
+            # every rank's hooks saw the whole [t, hidden] fp32 stream of their layer, once
+            assert r["hook_ok"] and r["hook_rel"] < TOL, (rank, r)
     worst = max(r["rel"] for res in out.values() for r in res)
     print("worst rel-L2 vs TP reference:", worst)
 
@@ -446,7 +480,7 @@ def _as_modules(model):
     return model
 
 
-def test_plan_steps_aside_for_hooked_layers(monkeypatch):
+def test_plan_serves_forward_hooks_and_steps_aside_for_pre_hooks(monkeypatch):
     sp_mod, _ = _load()
     monkeypatch.setattr(sp_mod, "_tp", lambda: _FakeGroup())
     monkeypatch.setattr(sp_mod.torch.cuda, "is_current_stream_capturing", lambda: False)
@@ -454,5 +488,44 @@ def test_plan_steps_aside_for_hooked_layers(monkeypatch):
     sp_mod.build_all(model, None)
     model._sp_warm = True  # the warm-up needs a GPU
     assert sp_mod.plan(model, 10**6) is not None
-    model.layers[1].register_forward_hook(lambda m, i, o: None)
+    # a drafter's aux capture (speculative decoding): served by fire_hooks
+    handle = model.layers[1].register_forward_hook(lambda m, i, o: None)
+    assert sp_mod.plan(model, 10**6) is not None
+    handle.remove()
+    # hooks that need the layer's replicated input: the tensor-parallel path
+    handle = model.layers[1].register_forward_pre_hook(lambda m, i: None)
     assert sp_mod.plan(model, 10**6) is None
+    handle.remove()
+    handle = model.layers[1].register_forward_hook(
+        lambda m, a, k, o: None, with_kwargs=True
+    )
+    assert sp_mod.plan(model, 10**6) is None
+    handle.remove()
+    assert sp_mod.plan(model, 10**6) is not None
+
+
+class _OneBlock:
+    """A comm whose all-gather returns this rank's block only (world 1)."""
+
+    def all_gather(self, x):
+        return x
+
+
+def test_fire_hooks_gathers_once_and_refuses_a_replaced_output():
+    sp_mod, _ = _load()
+    layer = torch.nn.Module()
+    sp = sp_mod.make_shard(40, 1, 0)  # 64 padded rows
+    stream = torch.randn(sp.rows, 8)
+    positions = torch.arange(40)
+    sp_mod.fire_hooks(layer, positions, stream, sp, comm=None)  # no hook: no gather
+    seen = []
+    layer.register_forward_hook(lambda m, i, o: seen.append((m, i, o)))
+    layer.register_forward_hook(lambda m, i, o: seen.append((m, i, o)))
+    sp_mod.fire_hooks(layer, positions, stream, sp, _OneBlock())
+    assert len(seen) == 2
+    for m, inputs, out in seen:
+        assert m is layer and inputs == (positions,)
+        assert torch.equal(out, stream[:40])  # the pad rows are dropped
+    layer.register_forward_hook(lambda m, i, o: o * 2)
+    with pytest.raises(RuntimeError, match="replaced the layer output"):
+        sp_mod.fire_hooks(layer, positions, stream, sp, _OneBlock())

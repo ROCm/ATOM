@@ -22,6 +22,10 @@ all-to-all + all-gather and reduce-scatter + all-gather.
 
 Decode, verify and small prefill steps are untouched: ``plan`` returns None.
 
+Forward hooks on the decoder layers (a drafter's aux capture under speculative
+decoding) are served: the layers are not called as modules here, so after a hooked
+layer its stream is gathered once and handed to the hooks as that layer's output.
+
 The row-sharding skeleton (``SeqShard``, the all-to-all -> whole o_proj ->
 reduce-scatter -> all-gather round of a layer, ``attach``-time ``o_proj_full``)
 follows ROCm/ATOM #3511 (MiniMax-M3.1 sequence-parallel prefill, 2026-12-04)
@@ -37,7 +41,6 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
-from atom.models.muse_fused_ops import layers_hooked
 from atom.models.muse_spark_math import muse_rms, post_expert_combine
 
 logger = logging.getLogger("atom")
@@ -364,6 +367,38 @@ class _TpComm:
         return out
 
 
+# ── forward hooks on the decoder layers ───────────────────────────────────
+
+
+def _hooks_blocker(layers) -> str | None:
+    """Why the hooks set on ``layers`` cannot be served by ``fire_hooks`` (the first one), or None.
+    Plain forward hooks are served; a pre-hook or a kwargs hook needs the layer's replicated
+    input, which no rank holds here."""
+    for layer in layers:
+        if getattr(layer, "_forward_pre_hooks", None):
+            return "forward pre-hook"
+        if getattr(layer, "_forward_hooks_with_kwargs", None):
+            return "forward hook with kwargs"
+    return None
+
+
+def fire_hooks(layer, positions, stream, sp: SeqShard, comm) -> None:
+    """Hand ``layer``'s forward hooks the layer output they see on the TP path: the fp32
+    ``[num_tokens, hidden]`` stream after the layer, gathered from the rank shards (one more
+    all-gather, on hooked layers only). A drafter's aux capture copies it into its buffer.
+    """
+    hooks = getattr(layer, "_forward_hooks", None)
+    if not hooks:
+        return
+    out = comm.all_gather(stream)[: sp.num_tokens]
+    for hook in list(hooks.values()):
+        if hook(layer, (positions,), out) is not None:
+            raise RuntimeError(
+                "a forward hook on a Muse decoder layer replaced the layer output; "
+                "the row-sharded prefill cannot apply it"
+            )
+
+
 # ── model glue ─────────────────────────────────────────────────────────────
 
 
@@ -392,8 +427,8 @@ def plan(model: nn.Module, num_tokens: int) -> SeqShard | None:
         return None
     if torch.cuda.is_current_stream_capturing():
         return None
-    # A drafter's aux capture hooks the decoder layers; this path does not call them as modules.
-    if layers_hooked(model.layers[model.start_layer : model.end_layer]):
+    # A drafter's aux capture hooks the decoder layers: forward hooks are served (``fire_hooks``).
+    if _hooks_blocker(model.layers[model.start_layer : model.end_layer]) is not None:
         return None
     group = _tp()
     if not getattr(model, "_sp_warm", False):
@@ -482,11 +517,12 @@ def _experts_combine(mlp, proj, ids, scores, k, t, sp, comm, fused, fused_route)
     return part
 
 
-def layer_tail(model, layers, i, o, stream, sp: SeqShard, comm):
+def layer_tail(model, layers, i, o, stream, sp: SeqShard, comm, positions=None):
     """One layer from this rank's heads' attention output ``o`` ``[t, heads_local * head_dim]``
     to the next layer's attention input (the final-norm output after the last layer).
     Returns ``(stream, x_next)``: this rank's ``[rows, hidden]`` fp32 stream and the
-    gathered ``[t, hidden]`` bf16 next input."""
+    gathered ``[t, hidden]`` bf16 next input. With ``positions`` (a real step, not the
+    warm-up) the layer's forward hooks fire on the gathered stream."""
     t = sp.num_tokens
     layer = layers[i]
     mlp = layer.mlp
@@ -605,6 +641,8 @@ def layer_tail(model, layers, i, o, stream, sp: SeqShard, comm):
                 gate2.beta,
             )
             nxt_in = _c(_final_norm)(stream, nxt.effective_weight, nxt.eps)
+    if positions is not None:
+        fire_hooks(layer, positions, stream, sp, comm)
     return stream, comm.all_gather(nxt_in)[:t]
 
 
@@ -631,7 +669,7 @@ def forward(
     for i, layer in enumerate(layers):
         # attention: this rank's heads over all rows (the o_proj half is in layer_tail)
         o = layer.self_attn.forward_heads(positions, x_full, fuse)
-        stream, x_full = layer_tail(model, layers, i, o, stream, sp, comm)
+        stream, x_full = layer_tail(model, layers, i, o, stream, sp, comm, positions)
     return x_full  # after the last layer: the gathered final-norm output
 
 
@@ -640,8 +678,9 @@ def warm(model, comm=None, rows=None, layer_ids=(0, 1, -1)) -> None:
     engine warm-up (one 24k step) does not reach, so the first real step of any size does not
     pay a Dynamo recompile of the embedding chains, a late aiter GEMM / MoE kernel load or a new
     MoE token bucket under traffic (measured: +60..130 ms on the first 3k / 4.2k-row steps).
-    The attention half of a layer is not run (it needs a batch). A collective: every rank calls
-    it together, before any CUDA graph capture."""
+    The attention half of a layer is not run (it needs a batch) and no forward hook fires (the
+    rows are synthetic). A collective: every rank calls it together, before any CUDA graph capture.
+    """
     comm = comm or _TpComm()
     rows = WARM_ROWS if rows is None else rows
     layers = model.layers[model.start_layer : model.end_layer]
