@@ -179,9 +179,9 @@ def test_actor_passes_the_expert_probs_dtype_to_the_engine() -> None:
     )
 
 
-@pytest.mark.parametrize("train", [False, True])
+@pytest.mark.parametrize("train, experts_count", [(False, 2), (True, 2), (False, 1)])
 def test_native_routing_options_before_ddp_or_forward_only_return(
-    tmp_path, monkeypatch, train
+    tmp_path, monkeypatch, train, experts_count
 ):
     """Exercise initialize with CPU weights up to the DDP boundary."""
     pytest.importorskip("megatron.core", exc_type=ImportError)
@@ -202,6 +202,7 @@ def test_native_routing_options_before_ddp_or_forward_only_return(
     (tmp_path / "config.json").write_text(json.dumps(config))
     options = {
         "build_optimizer": train,
+        "num_experts": experts_count,
         "freeze_moe_router": True,
         "moe_expert_probs_dtype": "fp32",
         "moe_router_sorted_topk": True,
@@ -229,6 +230,24 @@ def test_native_routing_options_before_ddp_or_forward_only_return(
     monkeypatch.setattr(cls, "backward", cls.__dict__["backward"])
     monkeypatch.setattr(cls, "_atomrl_frozen_wgrad", False, raising=False)
     monkeypatch.setattr(cls, "_atomrl_full_backward", None, raising=False)
+
+    if experts_count == 1:
+        # The engine resolves the override to dense even though the HF
+        # config has two experts. A truthy count alone must not enable MoE.
+        monkeypatch.setattr(
+            gpt_layer_specs,
+            "get_gpt_layer_with_transformer_engine_spec",
+            lambda **kw: None,
+        )
+        monkeypatch.setattr(eng, "hf_to_megatron", lambda *a, **kw: model.state_dict())
+        original = router.topk_routing_with_score_function
+        with pytest.raises(
+            ValueError, match="moe_router_sorted_topk needs a MoE model"
+        ):
+            engine.initialize()
+        assert not engine._is_moe
+        assert router.topk_routing_with_score_function is original
+        return
 
     class ReachedDDP(Exception):
         pass

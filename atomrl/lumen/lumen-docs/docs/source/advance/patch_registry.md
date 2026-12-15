@@ -158,7 +158,10 @@ Then: register → `--list` or unit test → update this catalog.
 | **TRAINING** | 6 | `training/megatron_hooks.py` |
 | **Total** | **66** | |
 
-IMPORT patches: **18 default-on**, **2 opt-in** (`split_along_dim`, `cross_entropy`).
+The default IMPORT selection contains 18 patches. Nine of those require an
+explicit environment flag to run. The fused router can be disabled with
+`LUMEN_MOE_FUSED_ROUTER=0`. Two other patches, `split_along_dim` and
+`cross_entropy`, are outside the default selection.
 
 ---
 
@@ -319,7 +322,7 @@ Applied by: `install_all()` on `import atomrl.lumen.models.megatron`
 | `language_module_checkpoint_guard` | core, checkpoint, lora, megatron | yes | — | Guard `LanguageModule.sharded_state_dict` for LoRA `output_layer` |
 | `mmap_checkpoint` | core, checkpoint, megatron | yes | — | Inject `mmap=True` into Megatron `torch.load` |
 | `requires_grad_fix` | core, lora, recompute, megatron | yes | — | Fix `requires_grad` for LoRA + activation checkpointing |
-| `moe_fused_router` | core, moe, megatron | yes | — | Lumen fused MoE router top-k and aux-loss ops in `moe_utils` |
+| `moe_fused_router` | core, moe, megatron | yes | `LUMEN_MOE_FUSED_ROUTER=0` disables | Lumen fused MoE router top-k and aux-loss ops in `moe_utils` |
 | `swiglu_fp8` | core, fp8, fusion, megatron | yes | — | ROCm FP8 SwiGLU dtype (`e4m3fnuz`) + chunked backward |
 | `fused_swiglu_triton` | fusion, fp8, megatron | yes | `LUMEN_FUSED_SWIGLU=1` | AITER Triton fused SwiGLU |
 | `mlp_fp8_store` | fp8, mlp, megatron | yes | `LUMEN_MLP_FP8_STORE=1` | Store MLP SwiGLU intermediates in FP8 |

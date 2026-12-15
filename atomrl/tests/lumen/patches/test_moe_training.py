@@ -110,6 +110,34 @@ def test_reapply_after_registry_reset_with_other_phases_loaded(monkeypatch):
         assert PatchRegistry.get("unrelated").phase is PatchPhase.IMPORT
 
 
+def test_cached_phases_repopulate_after_partial_reset(monkeypatch, tmp_path):
+    from atomrl.lumen.patches import (
+        apply_megatron_source_patches,
+        apply_training_patches,
+        register_patch,
+    )
+    from atomrl.lumen.patches.runtime import apply_import_patches
+
+    def selected():
+        return (
+            set(apply_training_patches(names={"gc_freeze_hook"}, dry_run=True)),
+            set(apply_import_patches(dry_run=True)),
+            set(apply_megatron_source_patches(str(tmp_path), dry_run=True)),
+        )
+
+    monkeypatch.setenv("LUMEN_MOE_FUSED_ROUTER", "1")
+    monkeypatch.setattr(PatchRegistry, "_patches", dict(PatchRegistry._patches))
+    training, runtime, source = selected()
+    assert "gc_freeze_hook" in training
+    assert {"fused_layer_norm", "moe_fused_router"} <= runtime
+    assert "dsv4_transformer_config" in source
+    PatchRegistry.clear()
+    register_patch("unrelated", PatchPhase.ARGS)(lambda: None)
+    for _ in range(2):
+        assert selected() == (training, runtime, source)
+        assert PatchRegistry.get("unrelated").phase is PatchPhase.ARGS
+
+
 def test_default_does_not_patch_dense_model_or_megatron(routing):
     cls, router = routing
     orig = cls.backward, router.topk_routing_with_score_function

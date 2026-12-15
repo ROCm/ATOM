@@ -57,9 +57,10 @@ class TestMegatronImportPatches:
 
         moe_utils = self._stub_moe_utils(monkeypatch)
         te_ext = types.ModuleType("megatron.core.extensions.transformer_engine")
-        extensions = sys.modules.setdefault(
-            "megatron.core.extensions", types.ModuleType("megatron.core.extensions")
-        )
+        extensions = sys.modules.get("megatron.core.extensions")
+        if extensions is None:
+            extensions = types.ModuleType("megatron.core.extensions")
+            monkeypatch.setitem(sys.modules, extensions.__name__, extensions)
         monkeypatch.setitem(sys.modules, te_ext.__name__, te_ext)
         monkeypatch.setattr(extensions, "transformer_engine", te_ext, raising=False)
 
@@ -82,16 +83,37 @@ class TestMegatronImportPatches:
         import builtins
 
         real_import = builtins.__import__
+        blocked = []
 
-        def _block_moe_utils_import(
-            name, globals=None, locals=None, fromlist=(), level=0
-        ):
-            if name == "megatron.core.transformer.moe.moe_utils":
+        def bindings():
+            names = (
+                "megatron.core.transformer.moe.moe_utils",
+                "megatron.core.extensions.transformer_engine",
+            )
+            return tuple(
+                getattr(sys.modules.get(name), attr, None)
+                for name in names
+                for attr in (
+                    "fused_topk_with_score_function",
+                    "fused_compute_score_for_moe_aux_loss",
+                    "fused_moe_aux_loss",
+                    "_lumen_fused_router_patched",
+                )
+            )
+
+        def block(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "megatron.core.transformer.moe" and "moe_utils" in (
+                fromlist or ()
+            ):
+                blocked.append(name)
                 raise ImportError("megatron not installed")
             return real_import(name, globals, locals, fromlist, level)
 
-        monkeypatch.setattr(builtins, "__import__", _block_moe_utils_import)
+        before = bindings()
+        monkeypatch.setattr(builtins, "__import__", block)
         self.moe_fused_router.install_moe_fused_router()
+        assert blocked == ["megatron.core.transformer.moe"]
+        assert bindings() == before
 
     def _stub_moe_utils(self, monkeypatch):
         moe_utils = types.ModuleType("megatron.core.transformer.moe.moe_utils")
@@ -101,7 +123,8 @@ class TestMegatronImportPatches:
             "megatron.core.transformer",
             "megatron.core.transformer.moe",
         ):
-            sys.modules.setdefault(name, types.ModuleType(name))
+            if name not in sys.modules:
+                monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
         # Restoring sys.modules alone leaves the stub on an imported parent.
         parent = sys.modules["megatron.core.transformer.moe"]
         monkeypatch.setitem(sys.modules, moe_utils.__name__, moe_utils)

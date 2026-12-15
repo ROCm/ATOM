@@ -11,25 +11,16 @@
 
 from __future__ import annotations
 
-from importlib import import_module, reload
 from typing import Any
 
 from atomrl.lumen.patches.registry import PatchPhase, PatchRegistry, apply_patches
 from atomrl.lumen.patches.types import PatchResult
 
 
-def _ensure_builder(module_name: str, patch_name: str) -> None:
-    module = import_module(f".{module_name}", __name__)
-    # Tests can clear the registry and reload only some phases. Check one
-    # registration from this module so we never reload a live builder twice.
-    if not any(spec.name == patch_name for spec in PatchRegistry.all()):
-        reload(module)
-
-
 def _ensure_builders() -> None:
-    _ensure_builder("megatron_args", "common_megatron_args")
-    _ensure_builder("dsv4", "dsv4_config_core")
-    _ensure_builder("llama", "lumen_gpt_config")
+    PatchRegistry.ensure_module("builders.megatron_args", "common_megatron_args")
+    PatchRegistry.ensure_module("builders.dsv4", "dsv4_config_core")
+    PatchRegistry.ensure_module("builders.llama", "lumen_gpt_config")
 
 
 def apply_config_build(
@@ -77,7 +68,7 @@ def apply_model_build(
 ) -> dict[str, PatchResult]:
     """Apply MODEL_BUILD side-effect patches before/after module construction."""
     _ensure_builders()
-    _ensure_builder("megatron_model", "core_attention_spec")
+    PatchRegistry.ensure_module("builders.megatron_model", "core_attention_spec")
     return apply_patches(
         PatchPhase.MODEL_BUILD,
         config=config,
