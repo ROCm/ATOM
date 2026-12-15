@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 from xml.sax.saxutils import escape, quoteattr
@@ -86,15 +87,27 @@ def markdown(summary: dict) -> str:
         "| example | tier | status | min | checked | reason |",
         "|---|---|---|---|---|---|",
     ]
+    details = []
     for r in summary["results"]:
-        reason = (r["reason"] or "").replace("|", "\\|").replace("\n", " ")
-        # A missing-image skip can end with the build command and retry flag.
-        if r["status"] != "SKIP":
-            reason = reason[:300]
+        raw = r["reason"] or ""
+        if r["status"] == "SKIP" and ("\n" in raw or "\r" in raw):
+            # A site build can contain separate commands or a here-document.
+            # A table cell cannot preserve their line breaks.
+            number = len(details) + 1
+            reason = f"[Skip details {number}](#skip-details-{number})"
+            longest = max((len(m) for m in re.findall(r"~+", raw)), default=0)
+            fence = "~" * max(3, longest + 1)
+            details.append((number, fence, raw))
+        else:
+            reason = raw.replace("|", "\\|").replace("\n", " ")
+            if r["status"] != "SKIP":
+                reason = reason[:300]
         lines.append(
             f"| `{r['id']}` | {r['tier']} | {r['status']} | {r['duration_s'] / 60:.0f} "
             f"| {_checked(r)} | {reason} |"
         )
+    for number, fence, raw in details:
+        lines.extend(["", f"### Skip details {number}", "", fence, raw, fence])
     return "\n".join(lines) + "\n"
 
 
