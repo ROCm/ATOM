@@ -1519,7 +1519,6 @@ def _ensure_ple_states(
     model: Any,
     atom_config: Any,
     num_slots: int,
-    *,
     for_verify: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Allocate fixed-width committed PLE pools (plus separate MTP scratch).
@@ -1689,10 +1688,7 @@ def _build_decode_graph_ple_metadata(
     accepted = getattr(gdn_metadata, "num_accepted_tokens", None)
     num_slots = _ple_state_pool_slots(forward_batch, idx)
     conv_state, ngram_state = _ensure_ple_states(
-        model,
-        atom_config,
-        num_slots,
-        for_verify=is_verify or accepted is not None,
+        model, atom_config, num_slots, is_verify or accepted is not None
     )
     _register_ple_slot_state(forward_batch, atom_config, conv_state, ngram_state)
     if accepted is None and is_verify:
@@ -1825,7 +1821,7 @@ def build_ple_metadata(
         model,
         atom_config,
         num_slots,
-        for_verify=_is_target_verify(forward_batch) or accepted is not None,
+        _is_target_verify(forward_batch) or accepted is not None,
     )
     _register_ple_slot_state(forward_batch, atom_config, conv_state, ngram_state)
     last_slot = max(int(conv_state.shape[0]) - 1, 0)
