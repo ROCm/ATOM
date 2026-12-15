@@ -159,7 +159,8 @@ def test_paged_top_k_returns_one_id_per_visible_row(masked):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="ROCm GPU required")
 @pytest.mark.parametrize("units", [8, 16])
-def test_unit_table_expands_the_page_table_in_place(units):
+@pytest.mark.parametrize("flydsl", [False, True])
+def test_unit_table_expands_the_page_table_in_place(units, flydsl, monkeypatch):
     """The kernel against the torch body it replaced, padding rows included.
 
     The batch is ragged, skips a request and is padded past its own end, so a
@@ -171,11 +172,12 @@ def test_unit_table_expands_the_page_table_in_place(units):
 
     from .reference_unit_table import unit_table_reference
 
+    monkeypatch.setenv("ATOM_DSV41_FLYDSL_UNIT_TABLE", "1" if flydsl else "0")
     torch.manual_seed(1409)
-    bs, columns = 5, 7
+    bs, columns = 5, 35
     block_tables = torch.randint(
-        0, 4096, (bs, columns), dtype=torch.int32, device="cuda"
-    )
+        0, 4096, (bs, columns + 3), dtype=torch.int32, device="cuda"
+    )[:, :columns]
     batch_ids = torch.tensor(
         [0, 0, 0, 1, 2, 2, 4, 4, -1, -1, -1], dtype=torch.int32, device="cuda"
     )

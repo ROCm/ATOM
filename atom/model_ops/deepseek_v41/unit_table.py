@@ -9,6 +9,8 @@ materialized table, so the table exists -- but nothing between the PAGE table
 and it has to.
 """
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -73,7 +75,12 @@ def unit_table(block_tables, batch_ids, units_per_page, workspace=None, ratio=No
         if workspace is None
         else workspace.unit_table(ratio, tokens, columns * units_per_page)
     )
-    if not tokens:
+    if not tokens or not columns:
+        return out
+    if os.getenv("ATOM_DSV41_FLYDSL_UNIT_TABLE") == "1":
+        from atom.model_ops.deepseek_v41.unit_table_flydsl import expand_pages
+
+        expand_pages(block_tables, batch_ids[:, None], out, units_per_page, *out.shape)
         return out
     block = min(1024, triton.next_power_of_2(columns * units_per_page))
     _unit_table_kernel[(tokens, triton.cdiv(columns * units_per_page, block))](
