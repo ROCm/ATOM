@@ -7473,6 +7473,14 @@ class DecodeScheduler(Scheduler):
             config,
             state_runtime=state_runtime,
         )
+        if self.waiting_retention is not None:
+            # Its `_schedule` admits through `allocate_waiting`, which never
+            # refreshes the window: say so instead of keeping an empty one.
+            logger.warning(
+                "ATOM_SCHED_RETAIN_WAITING_PREFIX does nothing on a RapidServe "
+                "decode engine; queue-aware eviction is off"
+            )
+            self.waiting_retention = None
         # seq_id → Sequence; blocks allocated, BlockAssignment sent, awaiting PrefillDone.
         self.prefill_waiting: dict[int, Sequence] = {}
         self.prefill_done: deque[Sequence] = deque()

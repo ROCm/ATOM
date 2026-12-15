@@ -815,3 +815,33 @@ def test_a_connectors_pool_runs_no_retention(monkeypatch, caplog):
     assert sched.block_manager.kv is pools[0]
     assert sched.waiting_retention is None
     assert "orders no claims" in caplog.text
+
+
+def test_a_rapidserve_decode_engine_runs_no_retention(monkeypatch, caplog):
+    """Its `_schedule` never refreshes the window: no window, and a warning."""
+    from atom.model_engine.scheduler import DecodeScheduler
+
+    monkeypatch.setenv("ATOM_SCHED_RETAIN_WAITING_PREFIX", "1")
+    sched = DecodeScheduler(
+        MockConfig(enable_prefix_caching=True, enable_rapidserve=True),
+        disagg_cu_shm_name="",
+    )
+    assert sched.waiting_retention is None
+    assert "RapidServe decode engine" in caplog.text
+
+
+def test_slru_sets_a_claimed_protected_block_aside():
+    """Under SLRU a reused block is freed into the protected half; claimed,
+    it is set aside there too, and unclaimed content of both halves goes
+    first."""
+    pool = RetainingBlockPool(num_blocks=3, cache_policy="slru")
+    reused = cached_block(pool, 11)
+    pool.claim(reused)  # a hit: freed again into the protected half
+    pool.free(reused)
+    assert reused in pool._protected
+    cached_block(pool, 12)
+    cached_block(pool, 14)
+    pool.set_retention({11: 0, 14: 1})
+    # 12 goes first; 14 and 11 are set aside, and the later claim (14) goes
+    # before the earlier one, wherever each was set aside.
+    assert drain(pool) == [12, 14, 11]
