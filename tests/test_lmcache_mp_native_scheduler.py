@@ -1389,3 +1389,36 @@ def test_the_shell_forwards_a_taken_back_admission_to_the_scheduler(monkeypatch)
     )
     connector.cancel_preadmission("seq")
     assert taken_back == ["seq"]
+
+
+@pytest.mark.parametrize("switch", ["0", "1"])
+def test_a_decoding_requests_save_waits_until_it_finishes(monkeypatch, switch):
+    """`OFFLOAD_MP_DEFER_DECODE_SAVE`: once the prompt is computed, the save is
+    held while the request decodes (prefill saves are not) and goes out at the
+    first build after the request finishes."""
+    monkeypatch.setenv("OFFLOAD_MP_DEFER_DECODE_SAVE", switch)
+    scheduler, checkpoints, _ = make_scheduler(monkeypatch)
+    prefilling = sequence(request_id=1, count=24, computed=16)
+    checkpoint(scheduler, checkpoints, prefilling, 16)
+    decoding = sequence(request_id=2, count=16, computed=16, token_offset=100)
+    h, _ = checkpoint(scheduler, checkpoints, decoding, 16)
+    for seq in (prefilling, decoding):
+        scheduler.update_state_after_alloc(seq)
+        seq.status = SequenceStatus.RUNNING
+
+    emitted = {r.req_id for r in scheduler.build_connector_meta().requests}
+    assert emitted == ({1} if switch == "1" else {1, 2})
+    if switch == "0":
+        return
+    assert scheduler.build_connector_meta().requests == []
+    assert scheduler._perf_counters["save_deferred_steps"] == 2
+    assert scheduler.should_defer_free(decoding) is True  # its save is owed
+
+    decoding.status = SequenceStatus.FINISHED
+    scheduler.request_finished(decoding)
+    [request] = scheduler.build_connector_meta().requests
+    assert request.req_id == 2
+    assert request.native_state.prefix_hash == h
+    assert request.native_state.boundary_tokens == 16
+    terminal(scheduler, request.save_operation)
+    assert scheduler.should_defer_free(decoding) is False
