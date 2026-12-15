@@ -11,6 +11,8 @@ can only dequantize by folding it into that head's weight (`fold_query_scale`).
 FP4 is E2M1 with one e8m0 scale per 32 dims, its scales in the order the
 cache's layout's kernel reads them; the kernel dequantizes them itself."""
 
+import os
+
 import torch
 from aiter import dtypes, rope_rotate_activation
 from aiter.ops.quant import dynamic_per_token_scaled_quant
@@ -18,6 +20,8 @@ from aiter.ops.quant import dynamic_per_token_scaled_quant
 from atom.model_ops.v4_kernels import scale_indexer_weights
 
 from .layout import MFMA, NATURAL, PRESHUFFLE
+
+_FLYDSL_QUERY_QUANT = os.getenv("ATOM_FLYDSL_ROWWISE_FP8") == "1"
 
 
 def quantize_query(
@@ -94,6 +98,11 @@ def quantize_query_rows(query: torch.Tensor):
     rows = query.reshape(-1, query.shape[-1])
     values = torch.empty_like(rows, dtype=dtypes.fp8)
     scales = torch.empty((rows.shape[0], 1), dtype=torch.float32, device=rows.device)
+    if _FLYDSL_QUERY_QUANT:
+        from aiter.ops.flydsl.rowwise_fp8_quant import try_rowwise_fp8_quant
+
+        if try_rowwise_fp8_quant(values, rows, scales):
+            return values.view_as(query), scales
     dynamic_per_token_scaled_quant(values, rows, scales)
     return values.view_as(query), scales
 
