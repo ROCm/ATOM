@@ -2727,11 +2727,9 @@ def test_pp_stage_relayouts_kv_and_splits_kda_state_for_a_dcp_tp_consumer():
 
 
 # ---------------------------------------------------------------------------
-# Staging on the slot path: a PP stage gathers a DCP rank's MLA rows and its
-# KDA state shard before the RDMA. The direct path is the byte reference.
+# Staging on the slot path: a PP stage gathers a DCP rank's MLA rows before
+# the RDMA; its KDA state stays direct. The direct path is the byte reference.
 # ---------------------------------------------------------------------------
-
-_STATE_STAGING = 49152  # in `_PtrNic.mem`, past every region below
 
 
 class _PtrNic(_ByteNic):
@@ -2769,34 +2767,17 @@ class _PtrNic(_ByteNic):
         )
 
 
-def _arm_state_staging(mc, nic, connector, *, slot_bytes=64):
-    """One KDA state staging slot over ``nic`` and views of the slot regions."""
-    connector._state_staging = nic.tensor(
-        _STATE_STAGING, _STATE_STAGING + slot_bytes
-    ).view(1, slot_bytes)
-    connector._state_staging_slots = mc.SlotPool(1)
-    connector._state_region_views = [
-        nic.tensor(base, base + _SRC_SLOTS * bps).view(_SRC_SLOTS, bps)
-        for base, bps in connector._slot_regions
-    ]
-    connector._send_worker_stream = MagicMock()
-
-
 @pytest.mark.parametrize(
-    "slot_bytes, dcp, ready, staged",
+    "dcp, ready, staged",
     [
-        (64, 2, True, {"staged-kv": 1, "staged-state": 3}),
-        # The 24-byte state shard does not fit: it keeps the direct writes.
-        (16, 2, True, {"staged-kv": 1}),
-        # No DCP: whole MLA blocks, direct state.
-        (64, 1, True, {}),
+        (2, True, {"staged-kv": 1}),
+        # No DCP: whole MLA blocks.
+        (1, True, {}),
         # The gather could read KV the forward is still writing.
-        (64, 2, False, {}),
+        (2, False, {}),
     ],
 )
-def test_a_pp_stage_stages_rows_and_state_only_where_it_may(
-    _no_cuda_stream, slot_bytes, dcp, ready, staged
-):
+def test_a_pp_stage_stages_rows_only_where_it_may(_no_cuda_stream, dcp, ready, staged):
     """Staged or not, the decode receives the direct path's bytes."""
     mc = pytest.importorskip(
         "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
@@ -2805,7 +2786,7 @@ def test_a_pp_stage_stages_rows_and_state_only_where_it_may(
     def run(nic, arm):
         connector = _pp_stage_connector(mc, nic)
         if arm:
-            _arm_state_staging(mc, nic, connector, slot_bytes=slot_bytes)
+            connector._send_worker_stream = MagicMock()
             connector._kv_staging = nic.tensor(32768, 32768 + 64).view(1, 64)
             connector._kv_staging_slots = mc.SlotPool(1)
             connector._kv_source_views = {0: nic.tensor(_MLA_SRC, _MLA_SRC + 4 * _BPB)}
@@ -2832,7 +2813,8 @@ def test_a_pp_stage_stages_rows_and_state_only_where_it_may(
     assert (nic.mem[:16384] == oracle.mem[:16384]).all()
     assert {k: v for k, v in nic.descriptors.items() if "staged" in k} == staged
     assert connector._send_worker_stream().wait_event.call_count == len(staged)
-    assert connector._state_staging_slots.free == [0]
+    # The KDA state keeps the direct path's descriptors.
+    assert nic.descriptors["slot"] == oracle.descriptors["slot"]
     assert connector._kv_staging_slots.free == [0]
 
 
@@ -2977,10 +2959,12 @@ def test_kimi_staged_mla_rows_match_the_per_token_path(_no_cuda_stream, dcp_rank
     assert sorted(connector._kv_staging_slots.free) == [0, 1]
 
 
-def test_only_kimi_slot_backends_build_mla_staging():
+def test_only_kimi_slot_backends_build_mla_staging(monkeypatch):
     """The pool covers the MLA rows alone; a slot backend with no reserve
-    (``kv_staging_reserve_bytes`` is 0 off Kimi-K3) keeps none."""
+    (``staging_reserve_bytes`` is 0 off Kimi-K3) keeps none."""
     torch = pytest.importorskip("torch")
+    from atom.kv_transfer.disaggregation.staging_config import staging_reserve_bytes
+
     mc = pytest.importorskip(
         "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
     )
@@ -3007,12 +2991,27 @@ def test_only_kimi_slot_backends_build_mla_staging():
         ],
         block_tensor_views=[_DeviceView() for _ in roles],
     )
+    monkeypatch.delenv("ATOM_PD_MLA_STAGING", raising=False)
+    monkeypatch.delenv("ATOM_GLM5_KPOOL", raising=False)
     for kimi in (True, False):
+        # The reserve the connector's __init__ takes, from the producer config.
+        config = SimpleNamespace(
+            kv_transfer_config={
+                "kv_connector": "mooncake",
+                "kv_role": "kv_producer",
+                "num_worker_threads": 2,
+            },
+            hf_config=SimpleNamespace(
+                model_type="kimi_linear" if kimi else "qwen3_next"
+            ),
+            decode_context_parallel_size=1,
+        )
         conn = object.__new__(mc.MooncakeConnector)
         conn._has_slot_regions = True
         conn._page_staging_enabled = False
         conn._num_send_workers = 2
-        conn._kv_staging_reserve = 2 * (8 << 20) if kimi else 0
+        conn._kv_staging_reserve = staging_reserve_bytes(config)
+        assert conn._kv_staging_reserve == (2 * (8 << 20) if kimi else 0)
         assert (conn._build_kv_staging(tt) is not None) is kimi
         assert (conn._kv_staging is not None) is kimi
         if kimi:

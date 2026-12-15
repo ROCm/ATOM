@@ -3,8 +3,8 @@
 
 """Admission and memory budgets for validated staging/landing configurations.
 
-The MLA and MiniMax switches gate supported recipes here, not transport
-algorithms.
+The MLA, Kimi-K3 and MiniMax switches gate supported recipes here, not
+transport algorithms.
 Runtime plans select ownership using peer topology and declared region layouts.
 """
 
@@ -19,10 +19,6 @@ from atom.kv_transfer.disaggregation.pd_producer import (
     mooncake_producer_connectors,
     send_worker_count,
     staging_pool_bytes,
-)
-from atom.kv_transfer.disaggregation.state_gather import (
-    STATE_POOL_BYTES,
-    STATE_SLOT_BYTES,
 )
 from atom.kv_transfer.disaggregation.transfer_plan import PAGE_UNITS, TOKEN_UNITS
 from atom.model_ops.glm5_next.geometry import pooled_path_enabled
@@ -174,8 +170,8 @@ def landing_spec(config):
     return None
 
 
-def kimi_state_model(config) -> bool:
-    """Whether ``config`` is Kimi-K3, the model whose KDA slots are staged."""
+def kimi_k3_model(config) -> bool:
+    """Whether ``config`` is Kimi-K3 (text ``model_type`` ``kimi_linear``)."""
 
     hf_config = getattr(config, "hf_config", None)
     if hf_config is None:
@@ -191,7 +187,7 @@ def kimi_mla_admitted(config) -> bool:
     backend refuses anyway; GLM-5.3-Flash shares the family but not the gate.
     """
 
-    if not kimi_state_model(config):
+    if not kimi_k3_model(config):
         return False
     hf_config = config.hf_config
     return not any(
@@ -214,32 +210,12 @@ def kimi_mla_staging_reserve_bytes(config) -> int:
     )
 
 
-def kimi_state_staging_reserve_bytes(config) -> int:
-    """HBM a Kimi producer holds back to gather KDA state shards: one 12 MiB
-    slot per send worker, capped at 256 MiB."""
-    if (
-        not envs.ATOM_PD_MLA_STAGING
-        or getattr(config, "decode_context_parallel_size", 1) > 1
-        or not kimi_state_model(config)
-    ):
-        return 0
-    return sum(
-        min(send_worker_count(connector) * STATE_SLOT_BYTES, STATE_POOL_BYTES)
-        for connector in mooncake_producer_connectors(config)
-    )
-
-
-def kv_staging_reserve_bytes(config):
-    """The KV staging pool's share: what ``_build_kv_staging`` sizes slots from."""
+def staging_reserve_bytes(config):
     return (
         mla_staging_reserve_bytes(config)
         + minimax_staging_reserve_bytes(config)
         + kimi_mla_staging_reserve_bytes(config)
     )
-
-
-def staging_reserve_bytes(config):
-    return kv_staging_reserve_bytes(config) + kimi_state_staging_reserve_bytes(config)
 
 
 def landing_reserve_bytes(config):
