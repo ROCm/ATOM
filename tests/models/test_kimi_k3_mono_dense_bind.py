@@ -45,6 +45,7 @@ def fp8_linear(rows=PADDED, k=SHAPE[1], weight=None, **overrides):
         "quant_type": PER_TOKEN,
         "bias": None,
         "weight_scale": torch.ones(weight.shape[0], 1, dtype=torch.float32),
+        "is_output_padded": False,
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)

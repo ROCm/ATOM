@@ -3,7 +3,7 @@
 
 """ATOM KV-offload connectors.
 
-Defines three backends registered by the shared KV connector factory:
+Defines four backends registered by the shared KV connector factory:
 
 * ``lmcache_offload`` -- the legacy in-process LMCache engine. Enable via
   ``ATOM_KV_OFFLOAD=lmcache`` (or the equivalent
@@ -23,6 +23,16 @@ Defines three backends registered by the shared KV connector factory:
   rebuilt by replay), and Kimi-K3's KV with its KDA state images
   (``mooncake_store.state_tier``). Other stateful layouts and DCP greater
   than 1 stay refused.
+* ``umbp_offload`` -- put and get KV chunks to a Mori UMBP standalone server
+  that runs outside ATOM: start ``umbp_standalone_server`` and select
+  ``{"kv_connector":"umbp_pool","kv_role":"offload",
+  "kv_connector_extra_config":{"share_ratio":0,"address":"unix:///..."}}``.
+  ``umbp_pool`` resolves to this backend at ``share_ratio`` 0; the backend
+  has no name of its own in a config (``internal_to``). Built,
+  like ``mooncake_store``, on the store-agnostic ``kv_store`` layer; dense,
+  MiniMax-M3/M3.1 PAGE and V4.1 replay PAGE layouts; other stateful layouts
+  and DCP greater than 1 refused; aggregated instances only (no P/D connector
+  beside it), and shared-prefix DP routing on one node only.
 """
 
 
@@ -108,4 +118,35 @@ def register_backends(factory) -> None:
         moves_own_dtype_draft=True,
         # Its state tier moves a draft window kept as state (`store_state_tier`).
         keeps_draft_window_state=True,
+    )
+
+    factory.register(
+        "umbp_offload",
+        # What `umbp_pool` runs as at share_ratio=0; no configuration names it.
+        internal_to="umbp_pool",
+        worker_module="atom.kv_transfer.offload.umbp_store.worker",
+        worker_class="UMBPStoreOffloadConnector",
+        scheduler_module="atom.kv_transfer.offload.umbp_store.scheduler",
+        scheduler_class="UMBPStoreOffloadScheduler",
+        requires_pd_staging=False,
+        offload=True,
+        # The same 256-token chunks as mooncake_store, so the same floor.
+        min_load_tokens=512,
+        # One UMBP standalone server per node, shared by every DP rank there:
+        # shared-prefix DP routing is refused when DP spans nodes
+        # (`KVConnectorFactory.offload_tier`).
+        shared_tier=True,
+        node_scoped_tier=True,
+        # Aggregated instances only: refused beside a P/D transport in a
+        # `multi` (`validate_multi_config`).
+        allows_pd_beside=False,
+        chunk_tokens="atom.kv_transfer.offload.umbp_store.config:store_chunk_tokens",
+        # Dense ignores the region map; the M3 and V4.1 PAGE layouts read it
+        # (M3's NSA index cache included). Other layouts are refused at startup; see
+        # `check_engine_compatibility`.
+        reads_block_regions=offload_layout_reads_block_regions,
+        # Dense and PAGE codecs preserve all planes.
+        copies_whole_block_regions=True,
+        # No state tier, so no `keeps_draft_window_state`: a draft window kept
+        # as per-request state (`draft_window_refusal`) is refused with it.
     )
