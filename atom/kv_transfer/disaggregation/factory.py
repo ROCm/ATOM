@@ -365,7 +365,8 @@ class KVConnectorFactory:
 
     @classmethod
     def pool_sharing(cls, config: Any) -> dict[str, Any] | None:
-        """What a configured pool-providing backend offers DP routing, or None.
+        """What a configured backend that shares KV across ranks (a pool, or
+        an offload Store) offers DP routing, or None.
 
         ``{"loads": bool, "session_migrate_margin": float | None}``: whether a
         rank can obtain a prefix it lacks from a pool every rank shares (copied
