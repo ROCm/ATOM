@@ -185,6 +185,7 @@ def runtime(monkeypatch):
         experts=384,
         mtpr=LARGE_CAPACITY,
         layer=None,
+        **kwargs,
     ):
         state.manager.rank = rank
         state.manager.world_size = world
@@ -199,7 +200,7 @@ def runtime(monkeypatch):
             experts=experts,
             topk=6,
             mtpr=mtpr,
-            swiglu_limit=0.0,
+            **{"swiglu_limit": 0.0, **kwargs},
         )
         return mega.run_mega_moe(
             layer,
@@ -220,7 +221,7 @@ def runtime(monkeypatch):
             global_num_experts=experts,
         )
 
-    stub_module("aiter", ActivationType=SimpleNamespace(Silu="silu"))
+    stub_module("aiter", ActivationType=SimpleNamespace(Silu="silu", Swiglu="swiglu"))
 
     # Target layers, then the draft model's: both are built before any forward.
     for layer_id in range(N_LAYERS + N_DRAFT):
@@ -764,7 +765,11 @@ def test_fused_route_is_decided_by_aiter_query(monkeypatch, arch, fused):
     )
 
     assert mega.mega_builds_fused_route(**layout) is fused
-    assert queried == [layout]
+    # the activation is part of the query: AITER fuses a layout per activation
+    assert queried == [{**layout, "act": "silu"}]
+    queried.clear()
+    assert mega.mega_builds_fused_route(**layout, act="swigluoai") is fused
+    assert queried == [{**layout, "act": "swigluoai"}]
 
 
 @pytest.mark.parametrize("fused", [False, True])
@@ -874,6 +879,45 @@ def test_an_attached_shared_expert_goes_into_the_routed_call(runtime, monkeypatc
     runtime.run(_context(32), layer=layer)
     kwargs = runtime.shared_in[-1].kwargs
     assert kwargs["x_fp8"] is pair[0] and kwargs["x_scale"] is pair[1]
+
+
+def test_without_model_settings_the_build_is_upstreams(runtime):
+    runtime.run(_context(64))
+
+    assert runtime.instances
+    for instance in runtime.instances.values():
+        assert instance.kwargs["act"] == "silu"
+        # An aiter before combine_wire takes the build unchanged.
+        assert "combine_wire" not in instance.kwargs
+
+
+def test_cache_key_separates_activations_limits_and_wires(runtime):
+    builds = [
+        ("silu", 7.0, "auto"),
+        ("swigluoai", 7.0, "auto"),
+        ("swigluoai", 10.0, "auto"),
+        ("swigluoai", 7.0, "bf16"),
+    ]
+    for act, limit, wire in builds * 2:
+        runtime.run(
+            _context(64),
+            world=4,
+            experts=128,
+            act=act,
+            swiglu_limit=limit,
+            combine_wire=wire,
+        )
+
+    # One instance per (act, limit, wire), each built once and reused after.
+    assert len(_built(runtime)) == len(builds)
+    assert sorted(
+        (
+            m.kwargs["act"],
+            m.kwargs["swiglu_limit"],
+            m.kwargs.get("combine_wire", "auto"),
+        )
+        for m in mega._MEGA_CACHE.values()
+    ) == sorted(builds)
 
 
 def _backend(layer, **kwargs):

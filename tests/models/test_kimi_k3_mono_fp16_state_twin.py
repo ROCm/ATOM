@@ -33,6 +33,7 @@ if (
 
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
+from atom.models.kimi_k3.mono.kda_plan import gemv_staging
 from atom.models.kimi_k3.mono.kernels.attention import kda as k1
 from atom.mono.runtime.uncached import uncached_bytes
 
@@ -110,7 +111,7 @@ def _case(requests, qlen, cap=0, h_rec=(), flush=(), pad=None, seed=0) -> Case:
         state_len=SL,
         replay_cap=cap,
         replay_window=qlen if cap else 0,
-        **k1.gemv_staging(s),
+        **gemv_staging(s, qlen, False),
     )
     pool = randn(slots, k1.NH, k1.HD, k1.HD, scale=0.5, dtype=torch.float16)
     return Case(key, weights, written, reads, pool, changed)
