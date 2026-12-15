@@ -2636,15 +2636,18 @@ def test_a_moved_session_is_charged_the_prefill_its_new_rank_runs(
     tier, history, prompt, charged
 ):
     from atom.kv_transfer.offload.tier import OffloadTierProfile
+    from atom.model_engine.dp_routing.policies import tier_move_credit
 
     mgr = _make_mgr(4, session_affinity=True)
     mgr._session_migrate_margin = 0.25
     if tier:
-        mgr._session_move_tier = OffloadTierProfile(
-            loads=True,
-            min_load_tokens=512,
-            load_chunk_tokens=256,
-            lowers_hbm_hit_to_chunk=True,
+        mgr._session_moved_credit = tier_move_credit(
+            OffloadTierProfile(
+                loads=True,
+                min_load_tokens=512,
+                load_chunk_tokens=256,
+                lowers_hbm_hit_to_chunk=True,
+            )
         )
     (owner,) = _route(mgr, [_FakeSeq("s-0", history, dp_session_id="s")])
     emptiest = (owner + 1) % 4

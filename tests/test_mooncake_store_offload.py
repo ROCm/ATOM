@@ -525,19 +525,20 @@ def test_a_moved_session_is_credited_through_the_store_tier(margin):
         local_engine_count=0,
     )
     try:
-        tier = mgr._session_move_tier
+        credit = mgr._session_moved_credit
         if margin is None:
-            assert tier is None
+            assert credit is None
         else:
             from atom.kv_transfer.offload.mooncake_store.config import (
                 store_chunk_tokens,
             )
 
             chunk = store_chunk_tokens(kvc)
-            assert (tier.min_load_tokens, tier.load_chunk_tokens) == (512, chunk)
-            # Under the floor: nothing loads, the new rank prefills it all.
-            assert tier.loadable_tokens(0, 256, 300) == 0
-            assert tier.loadable_tokens(0, 1000, 1100) == 1000 // chunk * chunk
+            # Under the floor (512): nothing loads, the new rank prefills it all.
+            assert credit(256, 300) == 0
+            assert credit(1000, 1100) == 1000 // chunk * chunk
+            # A history longer than the new prompt loads no more than the prompt.
+            assert credit(5000, 1100) == credit(1100, 1100)
     finally:
         mgr.close()
         mgr.ctx.term()
@@ -576,7 +577,7 @@ def test_a_pool_copied_between_ranks_keeps_the_whole_history_credit(beside_a_sto
     )
     try:
         assert mgr._session_migrate_margin == 0.2
-        assert mgr._session_move_tier is None
+        assert mgr._session_moved_credit is None
     finally:
         mgr.close()
         mgr.ctx.term()

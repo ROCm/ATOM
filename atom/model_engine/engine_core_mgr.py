@@ -43,6 +43,7 @@ from atom.model_engine.dp_routing.policies import (
     PrefixPolicy,
     SessionPolicy,
     ShareCachePolicy,
+    session_move_credit,
 )
 from atom.model_engine.dp_routing.prefix_owner import session_policy
 from atom.model_engine.dp_routing.prefix_spread import PrefixSpreadRouter
@@ -339,8 +340,8 @@ class CoreManager:
     _backlog = None
     # No session moves unless a pool-sharing connector sets a margin.
     _session_migrate_margin = None
-    # The offload tier a moved session loads its history from, if one does.
-    _session_move_tier = None
+    # What a moved session is charged (`session_move_credit`); None: all of it.
+    _session_moved_credit = None
     _bp_offline_batch = False
     _bp_dispatch_paused = False
     _input_send_lock = Lock()
@@ -497,16 +498,9 @@ class CoreManager:
         self._session_migrate_margin = (
             sharing.get("session_migrate_margin") if sharing else None
         )
-        # A pool copied between ranks (no offload tier) moves all of it; an
-        # offload Store that set the margin loads what its tier serves. A Store
-        # offers a margin only for a role that loads, so its tier loads
-        # (`mooncake_store.config.pool_sharing`).
-        if self._session_migrate_margin is not None and (
-            KVConnectorFactory.is_offload_backend(
-                KVConnectorFactory.pool_sharing_source(config)
-            )
-        ):
-            self._session_move_tier = KVConnectorFactory.offload_tier(config)
+        self._session_moved_credit = session_move_credit(
+            config, self._session_migrate_margin
+        )
         # The ledger holds each rank's reported prefill backlog and the charges
         # it does not cover yet (`EngineCoreRequestType.PREFILL_BACKLOG`).
         self._backlog = (
@@ -1854,7 +1848,6 @@ class CoreManager:
                 # along: the ranks share their pools, and a margin was set.
                 margin = self._session_migrate_margin
                 migrate = margin is not None
-                tier = self._session_move_tier
                 policy = self._session_policy(
                     self._select_dp_rank_locked,
                     self._select_new_session_rank_locked,
@@ -1864,16 +1857,7 @@ class CoreManager:
                     self._record_ignored_parent,
                     rank_reqs=(lambda: self._rank_reqs) if migrate else None,
                     margin=margin if migrate else 0.1,
-                    moved_credit=(
-                        (
-                            # A compacted history can outrun the new prompt.
-                            lambda history, prompt: tier.loadable_tokens(
-                                0, min(history, prompt), prompt
-                            )
-                        )
-                        if migrate and tier is not None
-                        else None
-                    ),
+                    moved_credit=self._session_moved_credit if migrate else None,
                 )
         elif policy is None or type(policy) is not LoadPolicy:
             policy = LoadPolicy(self._select_dp_rank_locked)

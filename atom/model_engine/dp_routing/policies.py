@@ -39,6 +39,32 @@ class LoadPolicy:
         pass
 
 
+def tier_move_credit(tier: Any) -> Callable[[int, int], int]:
+    """`SessionPolicy.moved_credit` for a history an offload tier loads: its
+    load floor and chunk, as shared-prefix routing counts them."""
+    # A compacted history can outrun the new prompt.
+    return lambda history, prompt: tier.loadable_tokens(0, min(history, prompt), prompt)
+
+
+def session_move_credit(
+    config: Any, margin: float | None
+) -> Callable[[int, int], int] | None:
+    """`SessionPolicy.moved_credit` for a manager whose sessions may move
+    (`margin` set), or None to credit the whole history. A pool copied
+    between ranks (umbp_pool) moves all of it; an offload Store that set the
+    margin loads what its tier serves. A Store offers a margin only for a role
+    that loads, so its tier loads (`mooncake_store.config.pool_sharing`)."""
+    if margin is None:
+        return None
+    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+
+    source = KVConnectorFactory.pool_sharing_source(config)
+    if not KVConnectorFactory.is_offload_backend(source):
+        return None
+    tier = KVConnectorFactory.offload_tier(config)
+    return None if tier is None else tier_move_credit(tier)
+
+
 class SessionPolicy(LoadPolicy):
     """A session stays on the rank that holds its conversation.
 
