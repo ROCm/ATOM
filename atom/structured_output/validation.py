@@ -357,18 +357,26 @@ def _check_strict(name, schema, *, top=False):
             _check_strict(name, schema[key])
 
 
+def framed_reasoning(channel):
+    """Whether the answer has a channel of its own after reasoning (Kimi-K3),
+    rather than following one end marker."""
+    from atom.entrypoints.openai.reasoning_dialects import FALLBACK_DIALECT
+
+    dialect = channel.dialect or FALLBACK_DIALECT
+    return bool(dialect.content_framing) or len(dialect.end_markers) != 1
+
+
 def structured_reasoning_marker(channel, tokenizer):
     """Only suspend the JSON grammar when generation starts inside reasoning."""
     from atom.entrypoints.openai.reasoning_dialects import FALLBACK_DIALECT
 
-    dialect = channel.dialect or FALLBACK_DIALECT
-    if dialect.content_framing or len(dialect.end_markers) != 1:
+    if framed_reasoning(channel):
         raise ValueError(
             "Structured output does not yet support framed reasoning channels"
         )
     if not channel.starts_open:
         return ""
-    marker = dialect.think_end_marker
+    marker = (channel.dialect or FALLBACK_DIALECT).think_end_marker
     if not marker:
         raise ValueError(
             "Structured thinking requires an explicit reasoning end marker"
@@ -677,17 +685,25 @@ class WorkerGrammarPreflight:
 TOOL_CALL_GRAMMAR_SCHEMA = '{"x-atom": "tool-call-grammar"}'
 
 
-def tool_call_grammar_format(parser_cls, tools, tool_choice, starts_in_reasoning):
-    """The tool-call grammar the parser declares for this request, or None."""
-    if parser_cls is None or not tools or tool_choice == "none":
+def tool_call_grammar_format(
+    parser_cls, tools, tool_choice, starts_in_reasoning, answer=None
+):
+    """The tool-call grammar the parser declares for this request, or None.
+
+    With ``answer`` (a Lark expression), the grammar of the whole reply with
+    the answer held to it, whether or not the request lets the model call.
+    """
+    tools = tools if tool_choice != "none" else None
+    if parser_cls is None or not (tools or answer):
         return None
+    tools = tools or []
     if any(tool.get("type", "function") != "function" for tool in tools):
         return None  # only function tools have a parameter schema to hold to
     from atom.entrypoints.openai.tool_parser.tool_parser import qualified_tool_name
 
     from .schema import check_schema_safety
 
-    chosen, required = selected_tools(tools, tool_choice)
+    chosen, required = selected_tools(tools, tool_choice) if tools else ([], False)
     functions = [tool.get("function", tool) for tool in chosen]
     if any(
         qualified_tool_name(tool) != function.get("name")
@@ -702,11 +718,35 @@ def tool_call_grammar_format(parser_cls, tools, tool_choice, starts_in_reasoning
         # decode time, after the client has been told it succeeded.
         check_schema_safety(function.get("parameters") or {})
     grammar = parser_cls.tool_call_grammar(
-        functions, required=required, starts_in_reasoning=starts_in_reasoning
+        functions,
+        required=required,
+        starts_in_reasoning=starts_in_reasoning,
+        answer=answer,
     )
     if grammar is None:
         return None
     return json.dumps({"kind": "lark", "grammar": grammar})
+
+
+def framed_answer_format(parser_cls, schema, tools, tool_choice, channel):
+    """The parser's grammar of a whole framed reply (Kimi-K3): reasoning
+    free, the response channel holding ``schema``'s JSON, calls as
+    :func:`tool_call_grammar_format` holds them."""
+    from .dsml_grammar import json_lexeme
+    from .schema import normalize_schema
+
+    # Normalized as `compile_json_schema` normalizes an answer of its own.
+    answer = json_lexeme(normalize_schema(json.loads(schema)))
+    fmt = tool_call_grammar_format(
+        parser_cls, tools, tool_choice, channel.starts_open, answer
+    )
+    if fmt is None:
+        raise ValueError(
+            "Structured output on framed reasoning channels needs a tool-call "
+            "parser that declares their grammar (kimi_k3), and function tools "
+            "named as the prompt shows them"
+        )
+    return fmt
 
 
 # Tool-call grammars that failed to compile, so a repeated tool list does not
@@ -816,8 +856,17 @@ async def configure_request(
         synthetic=synthetic,
         custom_stops=custom_stops,
     )
-    tool_format = structured_tool_format(parser_cls, tools, tool_choice, strict_schemas)
-    reasoning_end = structured_reasoning_marker(channel, tokenizer)
+    if schema is not None and not strict_schemas and framed_reasoning(channel):
+        # The grammar spells the reasoning and response frames out itself.
+        tool_format = framed_answer_format(
+            parser_cls, schema, tools, tool_choice, channel
+        )
+        reasoning_end = ""
+    else:
+        tool_format = structured_tool_format(
+            parser_cls, tools, tool_choice, strict_schemas
+        )
+        reasoning_end = structured_reasoning_marker(channel, tokenizer)
     sampling_params.json_schema = schema
     sampling_params.structured_tool_format = tool_format
     sampling_params.structured_reasoning_end = reasoning_end

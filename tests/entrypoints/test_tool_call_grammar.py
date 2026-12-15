@@ -14,9 +14,12 @@ pytest.importorskip("llguidance")
 torch = pytest.importorskip("torch")
 
 from atom.entrypoints.openai.reasoning import ReasoningChannel
+from atom.entrypoints.openai.reasoning_dialects import resolve_dialect
+from atom.entrypoints.openai.tool_parser import parse_tool_calls
 from atom.entrypoints.openai.tool_parser.kimi_k3_tool_parser import (
     KimiK3Parser,
 )
+from atom.entrypoints.openai.tool_parser.stream import ToolCallStreamParser
 from atom.entrypoints.openai.tool_parser.tool_parser import (
     ToolCallParser,
 )
@@ -523,3 +526,162 @@ def test_stream_without_a_response_schema_turns_a_decode_error_into_an_error_eve
     out = asyncio.run(collect())
     assert out[0] == frames[0]
     assert "structured_output_error" in out[-2] and out[-1] == "data: [DONE]\n\n"
+
+
+# -- a response format on K3's framed reasoning channels ----------------------
+
+K3_DIALECT = resolve_dialect("<|open|>think<|sep|>")[0]
+WEATHER = {
+    "type": "object",
+    "properties": {"city": {"type": "string"}, "temperature": {"type": "number"}},
+    "required": ["city", "temperature"],
+    "additionalProperties": False,
+}
+ANSWER = '{"city":"Beijing","temperature":3}'
+THINK_END = "<|close|>think<|sep|>"
+RESPONSE = "<|open|>response<|sep|>"
+RESPONSE_END = "<|close|>response<|sep|>"
+MESSAGE_END = "<|close|>message<|sep|>"
+CALL = (
+    CALL_HEAD
+    + arg("path", "a")
+    + arg("content", "b")
+    + "<|close|>call<|sep|><|close|>tools<|sep|>"
+)
+
+
+def answer_matcher(schema=WEATHER, tools=(), choice="auto", opened=True):
+    schema = json.dumps(schema)
+    fmt = validation.framed_answer_format(
+        KimiK3Parser, schema, list(tools), choice, ReasoningChannel(K3_DIALECT, opened)
+    )
+    compiler = guidance.GrammarCompiler(
+        guidance.grammar_tokenizer(TOKENIZER, VOCAB, [EOS])
+    )
+    return guidance.GrammarMatcher(compiler.compile_json_schema(schema, fmt))
+
+
+def test_reasoning_is_free_and_the_response_holds_the_schema():
+    m = answer_matcher()
+    assert feed(m, 'plan: {not "json" <tag>\n')
+    assert feed(m, THINK_END + RESPONSE)
+    assert allowed(m, ord("{")) and not allowed(m, ord("p"))
+    assert not allowed(m, CLOSE)  # no empty answer
+    assert feed(m, '{"city":')
+    assert not allowed(m, ord("1")) and allowed(m, ord('"'))
+    assert feed(m, ANSWER[len('{"city":') :] + RESPONSE_END + MESSAGE_END)
+    assert m.accept_token(EOS) and m.is_terminated()
+
+
+def test_the_frame_boundary_is_read_token_by_token():
+    m = answer_matcher()
+    # Brace and quote are reasoning until the whole think closer is written.
+    assert feed(m, '{"x"' + "<|close|>th")
+    assert allowed(m, ord("i")) and not allowed(m, ord("{"))
+    assert feed(m, "ink<|sep|>")
+    # Between the frames: only the response opener, not the JSON yet.
+    assert allowed(m, OPEN) and not allowed(m, ord("{")) and not allowed(m, EOS)
+    assert feed(m, "<|open|>resp")
+    assert not allowed(m, ord("{"))
+    assert feed(m, "onse<|sep|>" + ANSWER + RESPONSE_END)
+    assert m.accept_token(EOS)
+
+
+def test_reasoning_may_be_skipped_but_the_answer_may_not():
+    m = answer_matcher()
+    assert feed(m, RESPONSE + ANSWER + RESPONSE_END + MESSAGE_END)
+    assert m.accept_token(EOS)
+    m = answer_matcher()
+    assert feed(m, "plan" + THINK_END)
+    assert not allowed(m, CLOSE) and not allowed(m, EOS)
+
+
+def test_thinking_off_starts_inside_the_response():
+    m = answer_matcher(opened=False)
+    assert allowed(m, ord("{")) and not allowed(m, OPEN)
+    assert feed(m, ANSWER + RESPONSE_END + MESSAGE_END)
+    assert m.accept_token(EOS)
+
+
+@pytest.mark.parametrize("response", ["", ANSWER])
+def test_required_call_with_a_response_format(response):
+    # KVV prompt_tokens `response_format_tool_choice_required_json_object`.
+    m = answer_matcher({"type": "object"}, [WRITE], "required")
+    assert feed(m, "plan" + THINK_END + RESPONSE + response + RESPONSE_END)
+    assert not allowed(m, CLOSE) and not allowed(m, EOS)  # the call is due
+    assert feed(m, CALL + MESSAGE_END)
+    assert m.accept_token(EOS)
+
+
+def test_auto_tools_with_a_response_format_answer_or_call():
+    m = answer_matcher(WEATHER, [WRITE])
+    assert feed(m, "plan" + THINK_END + RESPONSE + ANSWER + RESPONSE_END)
+    assert m.accept_token(EOS)
+    m = answer_matcher(WEATHER, [WRITE])
+    assert feed(m, "plan" + THINK_END + RESPONSE + RESPONSE_END)
+    assert allowed(m, OPEN) and not allowed(m, CLOSE) and not allowed(m, EOS)
+    assert feed(m, CALL) and m.accept_token(EOS)
+
+
+def test_a_parser_without_a_message_grammar_is_refused():
+    channel = ReasoningChannel(K3_DIALECT, True)
+    with pytest.raises(ValueError, match="framed reasoning channels"):
+        validation.framed_answer_format(None, '{"type":"object"}', None, None, channel)
+
+
+def _streamed(channel, text, size):
+    """The content a stream of ``size``-character chunks delivers."""
+    reasoning = channel.stream()
+    tools = ToolCallStreamParser(parser_cls=KimiK3Parser)
+    events = []
+    for i in range(0, len(text), size):
+        events += reasoning.process(text[i : i + size])
+    events += reasoning.flush(stopped=True)
+    out = [
+        e for kind, piece in events if kind == "content" for e in tools.process(piece)
+    ]
+    out += tools.flush()
+    return "".join(data for kind, data in out if kind == "content")
+
+
+@pytest.mark.parametrize("opened", [True, False])
+def test_the_answer_reads_back_as_the_json(opened):
+    schema = json.dumps(WEATHER)
+    text = ("plan {" + THINK_END + RESPONSE if opened else "") + ANSWER
+    text += RESPONSE_END + MESSAGE_END
+    channel = validation.structured_response_channel(
+        ReasoningChannel(K3_DIALECT, opened), schema
+    )
+    reasoning, content = channel.split(text, stopped=True)
+    content, calls = parse_tool_calls(content, None, parser_cls=KimiK3Parser)
+    assert (reasoning, content, calls) == (("plan {" if opened else None), ANSWER, [])
+    # Streamed in chunks that split every marker.
+    for size in (1, 3, 7):
+        assert _streamed(channel, text, size) == ANSWER
+    validation.validate_output(schema, content, "stop")
+
+
+def test_configure_request_holds_the_k3_answer():
+    calls = []
+    params = _params()
+    asyncio.run(
+        validation.configure_request(
+            _recorder(calls),
+            None,
+            OFFLOAD,
+            params,
+            '{"type":"object"}',
+            ReasoningChannel(K3_DIALECT, True),
+            parser_cls=KimiK3Parser,
+            tools=[WRITE],
+            tool_choice="required",
+        )
+    )
+    grammar = json.loads(params.structured_tool_format)["grammar"]
+    assert (
+        "answer: %json" in grammar
+        and "start: reasoning? response? tools end?" in grammar
+    )
+    assert params.json_schema == '{"type":"object"}'
+    assert params.structured_reasoning_end == "" and params.required_channel is None
+    assert len(calls) == 1

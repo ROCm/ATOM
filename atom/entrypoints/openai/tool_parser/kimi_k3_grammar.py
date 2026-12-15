@@ -4,8 +4,9 @@
 """The Lark grammar of one Kimi-K3 assistant message, tool calls held to their schemas.
 
 A K3 message is ``think? response? tools? <|close|>message<|sep|>`` in XTML
-(`encoding_k3.py` in the checkpoint). Reasoning and response text stay free;
-inside the tools section every call must name a declared tool and carry each
+(`encoding_k3.py` in the checkpoint). Reasoning text stays free, and so does
+the response unless a response format holds it to a JSON Schema; inside the
+tools section every call must name a declared tool and carry each
 of its required arguments, so ``<|close|>call`` cannot be sampled before them.
 Typed values are held to their schema (each type of a union, or each type an
 ``enum`` / ``const`` implies, as its own alternative), string ``enum`` /
@@ -299,7 +300,11 @@ def _call_rules(index: int, function: dict) -> tuple[str, list[str]]:
 
 
 def build_tool_call_grammar(
-    functions: list[dict], *, required: bool, starts_in_reasoning: bool
+    functions: list[dict],
+    *,
+    required: bool,
+    starts_in_reasoning: bool,
+    answer: str | None = None,
 ) -> str:
     """Lark (llguidance) grammar for the rest of a K3 assistant message.
 
@@ -307,6 +312,10 @@ def build_tool_call_grammar(
     ``required``: a tools section must be written (``tool_choice`` required or
     a named function). ``starts_in_reasoning``: the prompt opened the think
     channel; otherwise K3's generation prompt opened the response channel.
+    ``answer``: what the response text must be (a response format's ``%json``
+    lexeme), None for free text. Reasoning stays free either way. A message
+    without a call must then answer; the response before a call may be empty,
+    as a reply with calls and no text has no answer to check.
     """
     calls, rules = [], []
     for i, function in enumerate(functions):
@@ -314,19 +323,26 @@ def build_tool_call_grammar(
         calls.append(rule)
         rules += call_rules
     tools = "tools" if required else "tools?"
-    if starts_in_reasoning:
-        head = [
-            f"start: reasoning? response? {tools} end?",
-            f"reasoning: TEXT? {_close('think')}",
-            f"response: {_open('response')} TEXT? {_close('response')}",
-        ]
+    opened = f"{_open('response')} " if starts_in_reasoning else ""
+    if answer is None:
+        reply, text = f"response? {tools}", "TEXT?"
+    elif not calls:
+        reply, text = "answered", "answer?"
     else:
-        head = [
-            f"start: response? {tools} end?",
-            f"response: TEXT? {_close('response')}",
+        reply = "response? tools" if required else "(answered | response? tools)"
+        text = "answer?"
+    head = [f"start: {'reasoning? ' if starts_in_reasoning else ''}{reply} end?"]
+    if starts_in_reasoning:
+        head.append(f"reasoning: TEXT? {_close('think')}")
+    head.append(f"response: {opened}{text} {_close('response')}")
+    if answer is not None:
+        head += [
+            f"answered: {opened}answer {_close('response')}",
+            f"answer: {answer}",
         ]
+    if calls:
+        head.append(f"tools: {_open('tools')} ({' | '.join(calls)})+ {_close('tools')}")
     head += [
-        f"tools: {_open('tools')} ({' | '.join(calls)})+ {_close('tools')}",
         f"end: {_close('message')}",
         "TEXT: /(.|\\n)+/ & ~/(.|\\n)*("
         + "|".join(re.escape(d) for d in DELIMITERS)
