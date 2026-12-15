@@ -80,6 +80,7 @@ from atom.structured_output.validation import (
     configure_request,
     configure_tool_call_grammar,
     declared_tool_names,
+    framed_reasoning,
     schema_from_format,
     strict_tool_schemas,
     structured_response_channel,
@@ -2554,9 +2555,18 @@ async def _configure_structured_output(
     multimodal=False,
     custom_stops=False,
     all_tools=None,
+    format_in_prompt=True,
 ):
+    """``format_in_prompt``: the template is given the response format (chat's
+    `response_format`; /v1/responses does not pass `text.format`)."""
     if schema is None and not strict_schemas:
         return
+    if schema is not None and not format_in_prompt and framed_reasoning(channel):
+        # K3 learns the format from its template's instruction, not the grammar.
+        raise ValueError(
+            "Structured output on /v1/responses does not yet support framed "
+            "reasoning channels"
+        )
     try:
         await configure_request(
             engine,
@@ -4055,6 +4065,7 @@ async def responses_create(raw_request: Request):
             tool_choice=request.tool_choice,
             kv_transfer=kv_transfer_params,
             multimodal=multimodal_data is not None,
+            format_in_prompt=False,
         )
 
         _reasoning = structured_response_channel(_reasoning, schema)

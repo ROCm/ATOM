@@ -740,7 +740,10 @@ def test_strict_tools_on_k3_are_still_refused():
     assert params.json_schema is None
 
 
-@pytest.mark.parametrize("parameters", [True, {"type": "object", "properties": []}])
+UNREADABLE = [True, {"type": "object", "properties": []}, {"required": 5}]
+
+
+@pytest.mark.parametrize("parameters", UNREADABLE)
 def test_tool_parameters_the_grammar_cannot_read_are_a_400(parameters):
     with pytest.raises(ValueError, match="Unsupported tool parameters"):
         validation.framed_answer_format(
@@ -749,4 +752,32 @@ def test_tool_parameters_the_grammar_cannot_read_are_a_400(parameters):
             [tool(parameters)],
             "auto",
             ReasoningChannel(K3_DIALECT, True),
+        )
+
+
+@pytest.mark.parametrize("parameters", UNREADABLE)
+def test_tool_parameters_the_grammar_cannot_read_stay_unconstrained(
+    parameters, grammar_on
+):
+    # Without a response format such calls are left free, as an unsafe schema is.
+    params = _params()
+    assert not _configure(params, _recorder([]), tools=[tool(parameters)])
+    assert params.json_schema is None and params.required_channel == "held"
+
+
+def test_responses_refuses_a_k3_format_it_cannot_prompt(monkeypatch):
+    from atom.entrypoints.openai import api_server
+
+    async def configure(*args, **kwargs):
+        raise AssertionError("refused before admission")
+
+    monkeypatch.setattr(api_server, "configure_request", configure)
+    with pytest.raises(ValueError, match="/v1/responses"):
+        asyncio.run(
+            api_server._configure_structured_output(
+                _params(),
+                '{"type":"object"}',
+                ReasoningChannel(K3_DIALECT, True),
+                format_in_prompt=False,
+            )
         )

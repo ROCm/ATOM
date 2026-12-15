@@ -712,17 +712,22 @@ def tool_call_grammar_format(
         # The prompt shows a function's own name, not its namespace, so a call
         # cannot carry the qualified identity the request selects tools by.
         return None
-    for function in functions:
-        # The same checks a response schema passes (#2862): a schema llguidance
-        # would accept but cannot match within its budget fails the request at
-        # decode time, after the client has been told it succeeded.
-        check_schema_safety(function.get("parameters") or {})
-    grammar = parser_cls.tool_call_grammar(
-        functions,
-        required=required,
-        starts_in_reasoning=starts_in_reasoning,
-        answer=answer,
-    )
+    try:
+        for function in functions:
+            # The same checks a response schema passes (#2862): a schema
+            # llguidance would accept but cannot match within its budget fails
+            # the request at decode time, after the client was told it succeeded.
+            check_schema_safety(function.get("parameters") or {})
+        grammar = parser_cls.tool_call_grammar(
+            functions,
+            required=required,
+            starts_in_reasoning=starts_in_reasoning,
+            answer=answer,
+        )
+    except (AttributeError, TypeError) as exc:
+        # Client parameters the grammar cannot read, such as `"properties": []`:
+        # refused like an unsafe schema, not a 500.
+        raise ValueError(f"Unsupported tool parameters schema: {exc}") from exc
     if grammar is None:
         return None
     return json.dumps({"kind": "lark", "grammar": grammar})
@@ -737,14 +742,9 @@ def framed_answer_format(parser_cls, schema, tools, tool_choice, channel):
 
     # Normalized as `compile_json_schema` normalizes an answer of its own.
     answer = json_lexeme(normalize_schema(json.loads(schema)))
-    try:
-        fmt = tool_call_grammar_format(
-            parser_cls, tools, tool_choice, channel.starts_open, answer
-        )
-    except (AttributeError, TypeError) as exc:
-        # Client tool parameters the K3 grammar cannot read, such as
-        # `"properties": []`: a 400, not a 500.
-        raise ValueError(f"Unsupported tool parameters schema: {exc}") from exc
+    fmt = tool_call_grammar_format(
+        parser_cls, tools, tool_choice, channel.starts_open, answer
+    )
     if fmt is None:
         raise ValueError(
             "Structured output on framed reasoning channels needs a tool-call "
