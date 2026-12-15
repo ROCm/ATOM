@@ -155,10 +155,10 @@ Then: register → `--list` or unit test → update this catalog.
 | **ARGS** | 3 | `builders/megatron_args.py`, `builders/dsv4.py`, `builders/llama.py` |
 | **CONFIG_BUILD** | 4 | `builders/dsv4.py`, `builders/llama.py` |
 | **MODEL_BUILD** | 12 | `builders/dsv4.py`, `builders/megatron_model.py` |
-| **TRAINING** | 4 | `training/megatron_hooks.py` |
-| **Total** | **64** | |
+| **TRAINING** | 6 | `training/megatron_hooks.py` |
+| **Total** | **66** | |
 
-IMPORT patches: **14 default-on**, **2 opt-in** (`split_along_dim`, `cross_entropy`).
+IMPORT patches: **18 default-on**, **2 opt-in** (`split_along_dim`, `cross_entropy`).
 
 ---
 
@@ -170,7 +170,7 @@ IMPORT patches: **14 default-on**, **2 opt-in** (`split_along_dim`, `cross_entro
 | **IMPORT** | Python import, before model classes load | `import atomrl.lumen.models.megatron` |
 | **ARGS** | CLI argument registration | DSV4 pretrain entry scripts |
 | **CONFIG_BUILD** | After `core_transformer_config_from_args` | `dsv4_gpt_builder`, `lumen_gpt_builder` |
-| **MODEL_BUILD** | During spec / model construction | `get_dsv4_spec`, `lumen_gpt_builder`, `apply_lora` |
+| **MODEL_BUILD** | During spec / model construction | `get_dsv4_spec`, `dsv4_gpt_builder`, `lumen_gpt_builder`, `apply_lora` |
 | **TRAINING** | Training loop hooks | `apply_training_patches(names={...})` in entry scripts |
 
 Tag filtering uses **AND** semantics: `tags={"dsv4", "builder"}` matches patches whose tag
@@ -222,7 +222,7 @@ Patches are **idempotent** — re-applying prints `skipped` for already-patched 
 |-----------|----------------|--------------|
 | `install_all()` / `import atomrl.lumen.models.megatron` | IMPORT (default set) | — |
 | `_override_te_args_for_lumen` + `--lumen-cross-entropy` | IMPORT (opt-in) | `install_cross_entropy()` |
-| `dsv4_gpt_builder()` | CONFIG_BUILD | `{dsv4, builder}` |
+| `dsv4_gpt_builder()` | CONFIG_BUILD before the spec, MODEL_BUILD after GPTModel construction | `{dsv4, builder}`, then `names={"moe_training"}` |
 | `get_dsv4_spec()` | CONFIG_BUILD + MODEL_BUILD | `{dsv4, spec}` |
 | `lumen_gpt_builder()` / `lumen_gpt_builder_with_spec()` | CONFIG_BUILD + MODEL_BUILD | `{lumen, builder}` + spec/model tags |
 | `apply_lora()` | MODEL_BUILD | `names={"lora_layernorm_linear"}` |

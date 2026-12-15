@@ -18,6 +18,7 @@ Tag filtering on the SOURCE CLI:
 | **ARGS** | CLI setup | `lumen/patches/builders/dsv4.py` | `add_dsv4_pretrain_args` in pretrain entry |
 | **CONFIG_BUILD** | After `core_transformer_config_from_args` | `lumen/patches/builders/dsv4.py` | `dsv4_gpt_builder`, `get_dsv4_spec` |
 | **MODEL_BUILD** | Before module spec build | `lumen/patches/builders/dsv4.py` | `get_dsv4_spec` |
+| **MODEL_BUILD** | After GPTModel construction | `lumen/patches/builders/moe.py` | `dsv4_gpt_builder` applies `moe_training` by name |
 
 HF checkpoint → Megatron config for **mbridge convert** stays in
 `examples/dsv4/tools/lumen_mbridge.py` (`@register_model("deepseek_v4")`), not in this
@@ -80,6 +81,7 @@ These run automatically during training — no shell script needed:
 import atomrl.lumen.models.megatron          → IMPORT patches (megatron_patches.install_all)
 dsv4_gpt_builder()                    → CONFIG_BUILD tags {dsv4, builder}
 get_dsv4_spec()                       → CONFIG_BUILD {dsv4, spec} + MODEL_BUILD {dsv4, spec}
+dsv4_gpt_builder() after GPTModel     → MODEL_BUILD names {moe_training}
 ```
 
 Key env gates (IMPORT phase):

@@ -56,10 +56,10 @@ except ImportError:
         "Batch partitioning unavailable in megatron.training.utils, using megatron.core.utils"
     )
 
-    def get_batch_on_this_cp_rank(batch):
-        from megatron.core import parallel_state
-        from megatron.core.utils import get_batch_on_this_cp_rank as _partition_batch
+    from megatron.core import parallel_state
+    from megatron.core.utils import get_batch_on_this_cp_rank as _partition_batch
 
+    def get_batch_on_this_cp_rank(batch):
         return _partition_batch(
             batch,
             is_hybrid_cp=False,
@@ -1118,7 +1118,7 @@ def make_lumen_model_provider(
         # LumenConfig.enable can replace the experts. Hook the final modules
         # before Megatron wraps the returned model in DDP.
         apply_model_build(
-            config=getattr(model, "config", config),
+            config=model.config,
             args=args,
             model=model,
             names={"moe_training"},

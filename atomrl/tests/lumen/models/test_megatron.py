@@ -1372,6 +1372,47 @@ def test_sft_and_qwen_moe_entries(entry, monkeypatch):
         assert batch["tokens"].tolist() == [expected]
 
 
+def test_dsv4_moe_patch_runs_after_model_construction(monkeypatch):
+    from atomrl.lumen.models.dsv4.megatron import pretrain
+
+    config = SimpleNamespace(num_moe_experts=2)
+    args = SimpleNamespace(
+        spec="test_spec",
+        vocab_size=13,
+        padded_vocab_size=16,
+        max_position_embeddings=32,
+        fp16_lm_cross_entropy=False,
+        untie_embeddings_and_output_weights=False,
+        position_embedding_type="rope",
+        rotary_percent=1.0,
+        rotary_base=10000,
+        use_rope_scaling=False,
+        moe_expert_probs_dtype="fp32",
+    )
+
+    class Experts(nn.Module):
+        def forward(self, hidden, tokens_per_expert, permuted_probs):
+            return permuted_probs
+
+    def build(**kwargs):
+        assert kwargs["config"] is config and config.dsv4_mode
+        assert config.vocab_size == args.vocab_size
+        model = nn.Module()
+        model.config = config
+        model.layer = nn.Module()
+        model.layer.mlp = nn.Module()
+        model.layer.mlp.experts = Experts()
+        return model
+
+    monkeypatch.setattr(pretrain, "print_rank_0", lambda *_: None)
+    monkeypatch.setattr(pretrain, "import_module", lambda name: object())
+    monkeypatch.setattr(pretrain, "GPTModel", build)
+    model = pretrain.dsv4_gpt_builder(args, True, True, config=config)
+    probs = torch.tensor([0.25, 0.75], dtype=torch.float64)
+    actual = model.layer.mlp.experts(None, [1, 1], probs)
+    torch.testing.assert_close(actual, probs.float())
+
+
 def test_provider_applies_moe_options_to_final_experts(monkeypatch):
     from atomrl.lumen.config import LumenConfig
     from atomrl.lumen.models import megatron
@@ -1379,6 +1420,7 @@ def test_provider_applies_moe_options_to_final_experts(monkeypatch):
     args = SimpleNamespace(moe_expert_probs_dtype="fp32")
     monkeypatch.setattr(megatron, "get_args", lambda: args)
     model = nn.Module()
+    model.config = SimpleNamespace(num_moe_experts=2)
     model.layer = nn.Module()
     model.layer.mlp = nn.Module()
     original = model.layer.mlp.experts = nn.Identity()
@@ -1424,11 +1466,9 @@ class TestModelProviderParallelLinearRecipe:
     def _captured_kwargs(self, fmt):
         from atomrl.lumen.models.megatron import make_lumen_model_provider
 
-        provider = make_lumen_model_provider(
-            lambda args, pre_process, post_process, vp_stage, config=None: nn.Sequential(
-                nn.Linear(16, 16)
-            )
-        )
+        model = nn.Sequential(nn.Linear(16, 16))
+        model.config = SimpleNamespace(num_moe_experts=None)
+        provider = make_lumen_model_provider(lambda *a, **kw: model)
         captured = {}
         with (
             mock.patch(
@@ -1473,11 +1513,9 @@ class TestModelProviderParallelLinearRecipe:
 
         args = self._args(fmt)
         args.lumen_linear = False
-        provider = make_lumen_model_provider(
-            lambda args, pre_process, post_process, vp_stage, config=None: nn.Sequential(
-                nn.Linear(16, 16)
-            )
-        )
+        model = nn.Sequential(nn.Linear(16, 16))
+        model.config = SimpleNamespace(num_moe_experts=None)
+        provider = make_lumen_model_provider(lambda *a, **kw: model)
         with (
             mock.patch("atomrl.lumen.models.megatron.get_args", return_value=args),
             pytest.raises(ValueError, match="requires --lumen-linear"),
