@@ -5111,6 +5111,7 @@ class Scheduler:
         offload = getattr(getattr(self, "block_manager", None), "state_offload", None)
         if offload is not None:
             offload.publish_touches(self.kv_connector)
+            offload.publish_removes(self.kv_connector)
         take = getattr(getattr(self, "block_manager", None), "take_state_loads", None)
         if take is None:
             return

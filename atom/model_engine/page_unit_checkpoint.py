@@ -1385,8 +1385,10 @@ class PagedStateCheckpointCoordinator:
             self.checkpoints_demoted += 1
         return True
 
-    def rerank_checkpoints(self, seq: Sequence) -> None:
-        """Re-rank `seq`'s checkpoints as its blocks are released.
+    def rerank_checkpoints(self, seq: Sequence) -> tuple[int, tuple[int, ...]]:
+        """Re-rank `seq`'s checkpoints as its blocks are released, and return
+        `(resumed, stored)`: the HBM image it resumed from (-1 for none) and
+        the images it left that HBM still holds.
 
         Its stored images become as warm as its prefix. The image it resumed
         from is superseded, but is demoted only when a successor is restored
@@ -1399,6 +1401,13 @@ class PagedStateCheckpointCoordinator:
             self.store.touch(h)
             if resumed != -1 and h != resumed:
                 self.store.set_predecessor(h, resumed)
+        return resumed, tuple(stored)
+
+    def restored_more_than_once(self, prefix_hash: int) -> bool:
+        """Whether `prefix_hash`'s HBM image was restored by more than one
+        request (a shared prefix): the one `demote` refuses to demote."""
+        checkpoint_id = self.store.lookup(prefix_hash)
+        return checkpoint_id >= 0 and self.store.records[checkpoint_id].restores > 1
 
     def take_checkpoint_ops(
         self,
