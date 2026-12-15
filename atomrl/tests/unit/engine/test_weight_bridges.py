@@ -338,9 +338,9 @@ def test_gpt_moe_load_ties_the_output_layer_when_lm_head_is_absent():
 def test_gpt_load_rejects_an_untied_checkpoint_without_lm_head():
     """An untied checkpoint missing its head is truncated: never fall back to the
     embedding, which would train on the wrong output projection."""
-    with pytest.raises(KeyError, match="tie_word_embeddings is false"):
+    with pytest.raises(KeyError, match="requires tie_word_embeddings=True"):
         gpt.hf_to_megatron(_tied(_hf(4, moe=False)), DENSE)
-    with pytest.raises(KeyError, match="tie_word_embeddings is false"):
+    with pytest.raises(KeyError, match="requires tie_word_embeddings=True"):
         gpt.non_expert_hf_to_megatron(_tied(_hf(2, moe=True)), MOE)
 
 

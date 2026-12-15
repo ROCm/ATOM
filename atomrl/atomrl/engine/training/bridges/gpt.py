@@ -262,8 +262,9 @@ def _lm_head(hf: dict, d: GPTDims) -> torch.Tensor:
         return w
     if not d.tie_word_embeddings:
         raise KeyError(
-            "lm_head.weight is missing and tie_word_embeddings is false: "
-            "the checkpoint looks truncated"
+            "lm_head.weight is missing from the checkpoint; falling back to "
+            "model.embed_tokens.weight requires tie_word_embeddings=True in the "
+            "model config, which is false or unset"
         )
     if "model.embed_tokens.weight" not in hf:
         raise KeyError(
