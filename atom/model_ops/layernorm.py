@@ -3,6 +3,7 @@
 
 import functools
 import inspect
+import os
 
 import aiter
 import torch
@@ -34,6 +35,8 @@ from atom.model_ops.utils import atom_parameter
 from atom.quant_spec import LayerQuantConfig, should_skip_online_quant
 from atom.utils import envs
 from atom.utils.decorators import mark_trace
+
+_FLYDSL_DUAL_NORM = os.getenv("ATOM_V41_FLYDSL_DUAL_NORM") == "1"
 
 
 def silu(input: Tensor, inplace: bool = False) -> Tensor:
@@ -1482,15 +1485,22 @@ class DualRMSNormMXFP8:
         # The kernel takes matrices; fold the leading dims away and give them
         # back, as the RMSNorm branches do, so a caller does not.
         lead = q.shape[:-1]
-        q_fp8, q_scale, k_out = fused_dual_rmsnorm_mxfp8_quant(
+        inputs = (
             q.reshape(-1, q.shape[-1]),
             k.reshape(-1, k.shape[-1]),
             self.q_norm.weight,
             self.k_norm.weight,
             self.q_norm.eps,
-            eps_k=self.k_norm.eps,
-            amax_floor=self.amax_floor,
+            self.k_norm.eps,
         )
+        result = None
+        if _FLYDSL_DUAL_NORM:
+            from aiter.ops.flydsl.v41_dual_norm import dual_norm
+
+            result = dual_norm(*inputs, amax_floor=self.amax_floor)
+        if result is None:
+            result = fused_dual_rmsnorm_mxfp8_quant(*inputs, amax_floor=self.amax_floor)
+        q_fp8, q_scale, k_out = result
         # The kernel types the scale by its bytes; its readers read e8m0.
         q_scale = q_scale.view(torch.float8_e8m0fnu)
         if len(lead) > 1:
