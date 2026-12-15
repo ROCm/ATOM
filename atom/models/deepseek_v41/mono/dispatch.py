@@ -425,11 +425,24 @@ def install_mono_decode(
     (``_standalone_indexer``), it wraps the result for the steps the mono
     layers do not take."""
     from atom.models.deepseek_v41.mono import gfx1250
+    from atom.models.deepseek_v41.mono.gfx1250 import index_dispatch
 
-    if gfx1250.enabled():
-        from atom.models.deepseek_v41.mono.gfx1250.dispatch import install_single_step
+    if gfx1250.enabled() or index_dispatch.enabled():
+        installed = model
+        if gfx1250.enabled():
+            from atom.models.deepseek_v41.mono.gfx1250.dispatch import (
+                install_single_step,
+            )
 
-        return install_single_step(model, atom_config, drafter, metadata_builder)
+            installed = install_single_step(
+                model, atom_config, drafter, metadata_builder
+            )
+        # the steps the single launch does not serve (or every step, where it is
+        # off): the native layers with the gfx1250 standalone indexer on the FP4
+        # natural index plane (TP4 and DP attention alike, a rank's own rows)
+        if installed is model and index_dispatch.enabled():
+            return index_dispatch.install_indexer(model, atom_config)
+        return installed
     dp_ranks = dp_attention_ranks(atom_config)
     standalone = _standalone_indexer(atom_config, dp_ranks)
     # DP attention widths the layers do not serve (DP4): native layers with a
