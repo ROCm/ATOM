@@ -1015,30 +1015,43 @@ class TestStopStringsEndTheAnswer:
         assert choice["message"]["content"] == "<block>no"
         assert choice["finish_reason"] == "stop"
 
-    def test_non_stream_generation_ends_at_the_stop(self, monkeypatch):
-        vocab = {i: c for i, c in enumerate("".join(self.CHUNKS))}
-        tokenizer = type(
-            "Tok",
-            (),
-            {"decode": lambda self, ids, **kw: "".join(vocab[i] for i in ids)},
-        )()
-        callbacks, aborted = [], []
-        seq = type("Seq", (), {"id": 5, "num_prompt_tokens": 1, "max_tokens": 99})()
-
-        def preprocess(_prompt, _sampling, stream_callback=None, **kw):
-            callbacks.append(stream_callback)
-            return seq
-
-        def add_request(_seqs):  # one token per step, never finishes by itself
-            from atom.model_engine.request import RequestOutput
-
-            for i in vocab:
-                callbacks[0](RequestOutput(seq.id, [i], False, None))
-
+    @pytest.mark.parametrize("path", ["text", "image", "n>1"])
+    def test_non_stream_generation_ends_at_the_stop(self, monkeypatch, path):
         from types import SimpleNamespace
 
+        from atom.model_engine.request import RequestOutput
+        from atom.sampling_params import SamplingParams
+
+        vocab = dict(enumerate("".join(self.CHUNKS)))
+        tokenizer = SimpleNamespace(
+            decode=lambda ids, **kw: "".join(vocab[i] for i in ids)
+        )
+        seqs = [
+            SimpleNamespace(id=i, num_prompt_tokens=1, max_tokens=99) for i in (5, 6)
+        ]
+        callbacks, aborted = [], []
+
+        def preprocess(_prompt, _sampling, stream_callback=None, **kw):
+            callbacks[:] = [stream_callback]
+            return seqs[0]
+
+        def preprocess_fanout(_prompt, _sampling, stream_callbacks=None, **kw):
+            callbacks[:] = stream_callbacks
+            return seqs
+
+        def add_request(_seqs):  # one token per step, then max_tokens
+            for i in vocab:
+                for seq, callback in zip(seqs, callbacks):
+                    callback(RequestOutput(seq.id, [i], False, None))
+            for seq, callback in zip(seqs, callbacks):
+                callback(RequestOutput(seq.id, [], True, "max_tokens"))
+
         engine = SimpleNamespace(
-            io_processor=SimpleNamespace(preprocess=preprocess, requests={5: seq}),
+            io_processor=SimpleNamespace(
+                preprocess=preprocess,
+                preprocess_fanout=preprocess_fanout,
+                requests={seq.id: seq for seq in seqs},
+            ),
             core_mgr=SimpleNamespace(
                 add_request=add_request, abort_request=aborted.append
             ),
@@ -1048,19 +1061,27 @@ class TestStopStringsEndTheAnswer:
         monkeypatch.setattr(
             api_server, "_validate_sequence_context_length", lambda *a: None
         )
-        from atom.sampling_params import SamplingParams
+        stops = ReasoningChannel(starts_open=True, stops=("</block>",))
 
         async def run():
-            gen = api_server.generate_async(
-                [1],
-                SamplingParams(max_tokens=99),
-                "r",
-                answer_stops=ReasoningChannel(starts_open=True, stops=("</block>",)),
-            )
+            if path == "n>1":
+                sampling = SamplingParams(max_tokens=99, n=2, temperature=0.5)
+                return await api_server.generate_async_fanout(
+                    [1], sampling, "r", answer_stops=stops
+                )
+            sampling = SamplingParams(max_tokens=99)
+            if path == "image":
+                gen = api_server.generate_async_multimodal(
+                    [1], {}, sampling, "r", answer_stops=stops
+                )
+            else:
+                gen = api_server.generate_async([1], sampling, "r", answer_stops=stops)
             return [out async for out in gen]
 
-        (out,) = asyncio.run(run())
-        assert out["finish_reason"] == "stop_sequence" and aborted == [5]
-        # The seq ended at the answer's stop string, not the reasoning's.
-        assert out["text"].endswith("<block>no</block>")
-        assert out["text"].count("</block>") == 2
+        outs = asyncio.run(run())
+        assert aborted == [seq.id for seq in seqs[: len(outs)]]
+        for out in outs:
+            assert out["finish_reason"] == "stop_sequence"
+            # The seq ended at the answer's stop string, not the reasoning's.
+            assert out["text"].endswith("<block>no</block>")
+            assert out["text"].count("</block>") == 2

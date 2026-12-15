@@ -427,8 +427,27 @@ def test_chat_arms_required_channel_for_message_declared_tools(server):
     assert server.sampling[-1].required_channel is CHANNEL
 
 
-def test_chat_stop_strings_go_to_the_answer_reader_not_the_engine(server):
-    _chat(messages=[USER], stop=["</block>"])
+def test_chat_stop_strings_go_to_the_answer_reader_not_the_engine(server, monkeypatch):
+    """Save a stop holding a special token: decoding skips it, so only the
+    engine's token match can see it."""
+    special = SimpleNamespace(
+        encode=lambda text, **_kw: [7] if text == "<|im_end|>" else [1, 2],
+        decode=lambda *_a, **_kw: "",
+        all_special_ids=[7],
+    )
+    monkeypatch.setattr(api_server, "tokenizer", special)
+    _chat(messages=[USER], stop=["</block>", "<|im_end|>"])
+    assert server.sampling[-1].stop_strings == ["<|im_end|>"]
+    assert server.answer_stops.stops == ("</block>",)
+
+    async def fake_fanout(_prompt, sampling, _request_id, **kwargs):
+        server.sampling.append(sampling)
+        server.answer_stops = kwargs.get("answer_stops")
+        out = {"text": "hi", "finish_reason": "eos", "num_tokens_input": 4}
+        return [{**out, "num_tokens_output": 1}] * sampling.n
+
+    monkeypatch.setattr(api_server, "generate_async_fanout", fake_fanout)
+    _chat(messages=[USER], stop=["</block>"], n=2)
     assert server.sampling[-1].stop_strings is None
     assert server.answer_stops.stops == ("</block>",)
 

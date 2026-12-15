@@ -111,7 +111,7 @@ from .chat_encoders import (
 )
 from .fim import FimFormat, resolve_fim_format
 from .images import check_chat_images, load_chat_images
-from .logprobs import LogprobCollector, TokenBytes
+from .logprobs import LogprobCollector, TokenBytes, special_token_ids
 from .metrics_setup import create_metrics_exporter
 from .prefix_completion import continue_prompt, take_assistant_prefix
 from .protocol import (
@@ -2992,10 +2992,18 @@ async def _chat_completions(
             _reasoning, schema, bool(strict_schemas)
         )
         # Stop strings end the answer, not the reasoning: the reader matches
-        # them on the answer's text, so the engine is not given them.
+        # them on the answer's text, so the engine is not given them. Save one
+        # holding a special token, which that text never shows.
         if sampling_params.stop_strings:
-            _reasoning = replace(_reasoning, stops=tuple(sampling_params.stop_strings))
-            sampling_params.stop_strings = None
+            skipped = special_token_ids(tokenizer)
+            hidden = [
+                s
+                for s in sampling_params.stop_strings
+                if skipped.intersection(tokenizer.encode(s, add_special_tokens=False))
+            ]
+            shown = [s for s in sampling_params.stop_strings if s not in hidden]
+            _reasoning = replace(_reasoning, stops=tuple(shown))
+            sampling_params.stop_strings = hidden or None
 
         # Streaming
         if request.stream:

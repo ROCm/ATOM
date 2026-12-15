@@ -438,8 +438,8 @@ class ReasoningChannel:
         """A complete output as ``(reasoning, content)``: the stream's own
         events, so the two delivery modes cannot differ. Each half is
         byte-for-byte what the model wrote minus the markers the dialect
-        declares, except that a replayed channel is in both; ``reasoning`` is
-        ``None`` when there is none. ``stopped`` is as for
+        declares and the answer from a stop on, except that a replayed
+        channel is in both; ``reasoning`` is ``None`` when there is none. ``stopped`` is as for
         :meth:`ReasoningFilter.flush`."""
         events = self.stream().read_whole_events(text, stopped=stopped)
         join = join_text if isinstance(text, LogprobText) else "".join

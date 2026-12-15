@@ -847,6 +847,24 @@ class TestStopStringsEndTheAnswerNotTheReasoning:
         assert content == expected
         assert channel.split("".join(tokens), stopped=True)[1] == expected
 
+    @pytest.mark.parametrize("chunk", [1, 999])
+    def test_a_reply_replayed_from_the_channel_is_cut(self, chunk):
+        """K3 wrote its reply in the think channel and closed it as a reply:
+        the channel goes out again as content, which the stop cuts."""
+        dialect, _ = resolve_dialect("<|open|>think<|sep|>")
+        channel = ReasoningChannel(dialect=dialect, starts_open=True, stops=("X",))
+        text = "Answer X more<|close|>response<|sep|>"
+        filt = channel.stream()
+        out = [
+            e
+            for i in range(0, len(text), chunk)
+            for e in filt.process(text[i : i + chunk])
+        ]
+        out += filt.flush(stopped=True)
+        assert "".join(x for k, x in out if k == "content") == "Answer "
+        assert filt.hit_stop
+        assert channel.split(text, stopped=True) == ("Answer X more", "Answer ")
+
     def test_the_stop_that_ends_first_cuts_whatever_the_chunking(self):
         channel = ReasoningChannel(stops=("abcdef", "cd"))
         for chunks in (["x abcdef"], ["x abcd", "ef"], list("x abcdef")):
