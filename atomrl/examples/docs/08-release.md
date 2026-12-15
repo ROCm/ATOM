@@ -75,6 +75,8 @@ For new builds, [`release/versions.env`](../../release/versions.env) pins the
 261209b base and AITER revision. The build takes ATOM, AtomRL and Lumen
 from the current checkout and inherits MORI from the base image.
 
+**Component sources when running with the default 261125 image**
+
 | Component | Repository | Source | Revision |
 |---|---|---|---|
 | ATOM | `ROCm/ATOM` | baked into 261125 | `4f40b7e87` |
