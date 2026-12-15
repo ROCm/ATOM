@@ -379,6 +379,8 @@ tokenizer path, chat template, default template kwargs and reasoning markers fro
 GetModelInfo; with `--dp-aware`, its DP size from GetServerInfo; with `--kv-events`,
 where each of its ranks publishes KV events, also from GetServerInfo (an instance of
 several ranks is followed rank by rank when registered with `--dp-aware`, as over HTTP).
+An SGLang or vLLM gRPC worker reports no KV event sources over gRPC: it registers, is not
+followed, and the log says so.
 
 ```bash
 python -m atom.entrypoints.openai_server --model <model> --server-port 8000 --grpc-port 31001

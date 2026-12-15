@@ -59,6 +59,11 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
         };
         // Every rank of an instance registers together: the first one's answer is theirs.
         let Some(sources) = read_sources(app_context, first).await else {
+            info!(
+                worker = first.base_url(),
+                runtime = %first.metadata().runtime_type,
+                "KV events are not followed: over gRPC only an ATOM worker reports its sources"
+            );
             return Ok(StepResult::Skip);
         };
         let sources = sources.map_err(|message| {
@@ -131,7 +136,7 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
 /// Every rank's source as `worker`'s instance reports them: at `/kv_event_sources` over
 /// HTTP, in its GetServerInfo over ATOM's gRPC. None for another gRPC worker, whose
 /// service reports none.
-async fn read_sources(
+pub(super) async fn read_sources(
     app_context: &AppContext,
     worker: &Arc<dyn Worker>,
 ) -> Option<Result<BTreeMap<u32, KvEventSource>, String>> {

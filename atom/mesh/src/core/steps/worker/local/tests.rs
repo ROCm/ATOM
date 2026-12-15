@@ -18,7 +18,7 @@ use tonic::{
 };
 use wfaas::WorkflowId;
 
-use super::{create_local_worker_workflow_data, get_dp_info};
+use super::{create_local_worker_workflow_data, follow_kv_events::read_sources, get_dp_info};
 use crate::{
     app_context::AppContext,
     atom_engine::grpc::{
@@ -897,8 +897,10 @@ async fn an_atom_grpc_worker_whose_kv_event_sources_do_not_read_still_registers(
     let url = serve_atom_with_sources("atom-kv-bad", 1, r#"{"rank0": {}}"#).await;
     let ctx = kv_events_context();
     register(&ctx, json!({ "url": url })).await.unwrap();
-    assert!(ctx.worker_registry.get_by_url(&url).is_some());
+    let worker = ctx.worker_registry.get_by_url(&url).unwrap();
     assert!(followed(&ctx).is_empty());
+    // Its sources were asked for, and the answer did not read.
+    assert!(matches!(read_sources(&ctx, &worker).await, Some(Err(_))));
 }
 
 #[tokio::test]
@@ -912,4 +914,7 @@ async fn a_vllm_grpc_worker_registers_and_is_not_followed() {
     let worker = ctx.worker_registry.get_by_url(&url).unwrap();
     assert_eq!(worker.metadata().runtime_type, RuntimeType::Vllm);
     assert!(followed(&ctx).is_empty());
+    // And its sources are not asked for. Asked as ATOM's are, the read fails and the step
+    // retries it for seconds, after which the worker registers all the same.
+    assert!(read_sources(&ctx, &worker).await.is_none());
 }
