@@ -9,8 +9,8 @@ shared prompt -- a system prompt, a tool list, a forked conversation -- then
 prefill the same prefix on every rank they land on. `PrefixOwnerSessionPolicy`
 records every request in a prefix index and sends a new session to the rank
 whose completed prefills cover the longest prefix of its prompt, when that is
-worth more than the load it adds. Later turns stay on the session's rank, as
-in `SessionPolicy`.
+worth more than the load it adds. Later turns stay on the session's rank, or
+move off a crowded one, as in `SessionPolicy`.
 
 The index, the thresholds, the counters and the log line are all here; the
 manager chooses the class once (`session_policy`).
@@ -42,10 +42,13 @@ class PrefixOwnerSessionPolicy(SessionPolicy):
     prompt instead of to the lightest rank when that rank holds at least
     `owner_tokens` more of it than the lightest one, and has at most
     `owner_extra_reqs` more requests in flight than the least loaded rank.
+    Where sessions may move (`rank_reqs` given), it must also not be a rank
+    the move rule (`SessionPolicy._relieve`) finds crowded: the session's next
+    turn would move it off again.
 
     `counters`: the new sessions placed, how many of them followed a prefix
     (`follows`), how many a prefix on another rank did not move (`refused_
-    threshold`, `refused_guard`), and the prefix tokens the followers found
+    threshold`, `refused_guard`: either load guard above), and the prefix tokens the followers found
     beyond what the lightest rank held (`gained_tokens`: an estimate of the
     prefill saved, not completed cache hits). A follow is a new session to the
     manager like any other (`affinity_new_total`).
