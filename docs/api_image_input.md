@@ -1,7 +1,7 @@
 # API image input
 
 Chat Completions (`/v1/chat/completions` and `/beta/chat/completions`) takes
-images as content parts of `user` messages and loads them itself, before the
+images as content parts of `user` and `tool` messages and loads them itself, before the
 model's processor sees them (`atom/entrypoints/openai/images.py`). What a
 client may send follows DeepSeek's
 [vision contract](https://api-docs.deepseek.com/guides/vision/), which agrees
@@ -29,8 +29,10 @@ rules is HTTP 400 before generation.
   of GiB.
 - **`detail`.** `low` downscales the image to fit 512x512; `high`, `original`
   and `auto` keep it as it is.
-- **Roles.** Images belong to `user` messages; in any other message they are
-  refused.
+- **Roles.** Images belong to `user` messages and `tool` results (a tool may
+  return a screenshot or a figure, as on Responses and Messages); in any other
+  message they are refused. The chat template places a tool result's images:
+  one that renders tool content as plain text has no slot for them.
 
 Whether a deployment serves images at all is the model's to say:
 DeepSeek-V4.1 refuses them under DSpark and DP attention.

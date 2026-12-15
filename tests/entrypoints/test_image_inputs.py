@@ -121,10 +121,13 @@ def test_a_url_is_at_most_8192_characters():
         images.check_chat_images([_user(_image(longest + "a"))])
 
 
-@pytest.mark.parametrize("role", ["system", "assistant", "tool"])
-def test_images_belong_to_user_messages(role):
-    with pytest.raises(ValueError, match="user messages only"):
+@pytest.mark.parametrize("role", ["system", "assistant"])
+def test_images_belong_to_user_messages_and_tool_results(role):
+    with pytest.raises(ValueError, match="user messages and tool results only"):
         images.check_chat_images([ChatMessage(role=role, content=[_image(PNG)])])
+    result = ChatMessage(role="tool", tool_call_id="c1", content=[_image(PNG)])
+    (checked,) = images.check_chat_images([result])
+    assert checked.content == [_image(PNG)]
 
 
 def test_a_request_carries_at_most_600_images():

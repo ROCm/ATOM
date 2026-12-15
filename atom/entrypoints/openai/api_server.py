@@ -3522,9 +3522,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
         # Apply chat template
         from .protocol import ChatMessage
 
-        messages = check_chat_images(
-            [ChatMessage(**m) for m in openai_messages], tool_results=True
-        )
+        messages = check_chat_images([ChatMessage(**m) for m in openai_messages])
 
         merged_kwargs = dict(default_chat_template_kwargs)
         # The request's `thinking` was dropped on the floor here, so the model
@@ -3973,9 +3971,7 @@ async def responses_create(raw_request: Request):
         validate_history_tool_calls(openai_messages)
         from .protocol import ChatMessage
 
-        messages = check_chat_images(
-            [ChatMessage(**m) for m in openai_messages], tool_results=True
-        )
+        messages = check_chat_images([ChatMessage(**m) for m in openai_messages])
 
         merged_kwargs = dict(default_chat_template_kwargs)
         if isinstance(request.tool_choice, str):
