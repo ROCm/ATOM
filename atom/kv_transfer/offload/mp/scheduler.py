@@ -251,15 +251,24 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
         """OFFLOAD_MP_DEFER_DECODE_SAVE: a decoding request's save waits for
         the request to finish. The server's copy then runs between requests
         instead of under the first decode steps. Until then the request keeps
-        its blocks but not a pin on its checkpoint, and cannot be preempted."""
+        its blocks but not a pin on its checkpoint, and cannot be preempted;
+        one request holds at a time, so every other one stays preemptable."""
         if (
             not envs.OFFLOAD_MP_DEFER_DECODE_SAVE
             or getattr(seq, "status", None) != SequenceStatus.RUNNING
-            # Earlier forwards computed the prompt: a same-step save of the
-            # last prefill chunk stays a prefill save.
+            # Held only once earlier forwards computed the prompt: a same-step
+            # save of the last chunk that goes out in its own step is not.
             or super()._save_computed_tokens(seq) < int(seq.num_prompt_tokens)
         ):
             return False
+        holder = self.__dict__.get("_decode_save_holder")
+        if (
+            holder is not None
+            and holder is not seq
+            and getattr(holder, "status", None) == SequenceStatus.RUNNING
+        ):
+            return False
+        self._decode_save_holder = seq
         self._perf_bump("save_deferred_steps")
         return True
 

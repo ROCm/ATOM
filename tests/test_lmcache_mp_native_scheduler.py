@@ -1422,3 +1422,28 @@ def test_a_decoding_requests_save_waits_until_it_finishes(monkeypatch, switch):
     assert request.native_state.boundary_tokens == 16
     terminal(scheduler, request.save_operation)
     assert scheduler.should_defer_free(decoding) is False
+
+
+def test_one_decoding_request_holds_its_save_at_a_time(monkeypatch):
+    """A held save makes its request unpreemptable, so only one request holds
+    one: every other decoding request saves at once and stays preemptable."""
+    monkeypatch.setenv("OFFLOAD_MP_DEFER_DECODE_SAVE", "1")
+    scheduler, checkpoints, _ = make_scheduler(monkeypatch)
+    first = sequence(request_id=1, count=16, computed=16)
+    checkpoint(scheduler, checkpoints, first, 16)
+    second = sequence(request_id=2, count=16, computed=16, token_offset=100)
+    checkpoint(scheduler, checkpoints, second, 16)
+    for seq in (first, second):
+        scheduler.update_state_after_alloc(seq)
+        seq.status = SequenceStatus.RUNNING
+
+    [request] = scheduler.build_connector_meta().requests
+    assert request.req_id == 2  # the first one holds
+    terminal(scheduler, request.save_operation)
+    assert scheduler.should_defer_free(first) is True
+    assert scheduler.should_defer_free(second) is False  # preemptable
+
+    first.status = SequenceStatus.FINISHED
+    scheduler.request_finished(first)
+    [late] = scheduler.build_connector_meta().requests
+    assert late.req_id == 1
