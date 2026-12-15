@@ -340,11 +340,11 @@ def test_status_line_reports_the_windows_kept_and_unspent_tokens(
     with caplog.at_level("INFO"):
         sched._log_pass_times(busy=True)
 
-    assert "| short lane: 512 tokens kept, 384 unspent" in caplog.text
+    assert "| short lane: 512 tokens kept, 384 unspent, reserve " in caplog.text
 
     # The next window starts from zero.
     sched._pass_times.passes = 1
     caplog.clear()
     with caplog.at_level("INFO"):
         sched._log_pass_times(busy=True)
-    assert "| short lane: 0 tokens kept, 0 unspent" in caplog.text
+    assert "| short lane: 0 tokens kept, 0 unspent, reserve " in caplog.text
