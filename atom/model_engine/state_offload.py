@@ -31,6 +31,8 @@ _TIER_VERIFIED_MAX_S = 60.0
 
 #: A hash voted on every scheduling pass is touched at most this often.
 _TIER_TOUCH_INTERVAL_S = 0.5
+#: Requests whose landed state load `StateOffloadIndex` remembers at once.
+_RESUMED_FROM_CAP = 1 << 14
 
 
 class StateOffloadIndex:
@@ -125,6 +127,12 @@ class StateOffloadIndex:
         self.touch_misses = 0
         self.loads_deferred_for_verify = 0
         self.verify_holds_expired = 0
+        # req_id -> hash, for loads that landed: the image the request resumed
+        # from, taken at its release (`take_resumed_from`) to drop that image
+        # once the request leaves a newer one (`want_remove`).
+        self._resumed_from: dict = {}
+        self._remove_wanted: list[int] = []
+        self.removes_sent = 0
 
     # ------------------------------- stores -------------------------------- #
     def note_stored(self, h: int) -> None:
@@ -323,6 +331,11 @@ class StateOffloadIndex:
         """
         h = self.pending_loads.pop(req_id, None)
         if h is not None:
+            self._resumed_from[req_id] = h
+            # A load that settles after its request was released is never
+            # taken; keep the map bounded (insertion order: oldest first).
+            if len(self._resumed_from) > _RESUMED_FROM_CAP:
+                del self._resumed_from[next(iter(self._resumed_from))]
             self.loads_completed += 1
             # The codec's `get` made this image its youngest; keep the same
             # order so the cap trims what the codec will trim.
@@ -350,6 +363,29 @@ class StateOffloadIndex:
         a loadable hash sends the next request back to a full recompute.
         """
         self.pending_loads.pop(req_id, None)
+
+    # ------------------------------- removes ------------------------------- #
+    def take_resumed_from(self, req_id) -> int:
+        """The image `req_id`'s load landed from, once, or -1."""
+        return self._resumed_from.pop(req_id, -1)
+
+    def want_remove(self, h: int) -> None:
+        """`h` is superseded: stop voting for it and have every holder remove
+        its part from the tier on the next publish (`publish_removes`)."""
+        h = int(h)
+        self.forget(h)
+        if h not in self._remove_wanted:
+            self._remove_wanted.append(h)
+
+    def publish_removes(self, connector) -> None:
+        """Hand the wanted removes to `connector`; one that does not carry them
+        drops them (the tier's own eviction takes the images in time)."""
+        if not self._remove_wanted:
+            return
+        hashes, self._remove_wanted = self._remove_wanted, []
+        enqueue = getattr(connector, "enqueue_state_removes", None)
+        if enqueue is not None and enqueue(hashes):
+            self.removes_sent += len(hashes)
 
     def stats(self) -> dict[str, int]:
         """Counters for the periodic `state checkpoints:` line.
@@ -390,6 +426,9 @@ class StateOffloadIndex:
             "touch_misses": self.touch_misses,
             "loads_deferred_for_verify": self.loads_deferred_for_verify,
             "verify_holds_expired": self.verify_holds_expired,
+            # Superseded images handed to the tier for removal
+            # (`ATOM_STORE_STATE_DROP_SUPERSEDED`).
+            "removes_sent": self.removes_sent,
         }
 
 

@@ -4115,7 +4115,8 @@ class BlockManager:
         # go back on the free list, so the intent dies with it.
         if self.paged_state_checkpoints is not None:
             self.paged_state_checkpoints.forget_pending(seq)
-            self.paged_state_checkpoints.rerank_checkpoints(seq)
+            resumed, stored = self.paged_state_checkpoints.rerank_checkpoints(seq)
+            self._drop_superseded_tier_image(seq, resumed, stored)
         # A midstep reservation is the same intent one step earlier: a slot
         # held for a forward that is now not going to run. Handed back vacant —
         # publishing it would file a hash over bytes nobody wrote. Before the
@@ -4166,6 +4167,31 @@ class BlockManager:
 
         seq.offload_joint.load_hash = -1
         seq.offload_joint.reset_joint()
+
+    def _drop_superseded_tier_image(
+        self, seq: Sequence, resumed: int, stored: tuple[int, ...]
+    ) -> None:
+        """Remove the tier image `seq` resumed from once it left a newer one
+        (`ATOM_STORE_STATE_DROP_SUPERSEDED`): the next turn of its conversation
+        resumes from the newer image, and the old one only holds tier capacity
+        the KV chunks could use. An image HBM saw restored by more than one
+        request is a shared prefix and stays. A sibling that still wanted a
+        removed image rebuilds the state (`_rebuild_boundary`) or recomputes,
+        never reads wrong bytes: the hash leaves the index first.
+        """
+        offload = self.state_offload
+        if offload is None or not envs.ATOM_STORE_STATE_DROP_SUPERSEDED:
+            # Off, the index's resumed map is never taken; it stays bounded
+            # (`_RESUMED_FROM_CAP`).
+            return
+        loaded = offload.take_resumed_from(seq.id)
+        if resumed == -1:
+            resumed = loaded
+        if resumed == -1 or not any(h != resumed for h in stored):
+            return
+        if self.paged_state_checkpoints.restored_more_than_once(resumed):
+            return
+        offload.want_remove(resumed)
 
     def _release_live_or_transfer_slots(self, slots) -> None:
         """Hand back live slots to the pool, transfer slots to their own list."""

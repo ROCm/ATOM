@@ -862,6 +862,13 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             return False
         return bool(c.enqueue_state_touches(hashes))
 
+    def enqueue_state_removes(self, hashes) -> bool:
+        """Superseded state images to the sub hosting the tier
+        (`_state_tier_sub`); False if none does or it carries no removes."""
+        c = self._state_tier_sub()
+        enqueue = getattr(c, "enqueue_state_removes", None)
+        return bool(enqueue(hashes)) if enqueue is not None else False
+
     def take_state_touch_verdicts(self) -> dict:
         """`{hash: resident}` from the tier sub; empty if none."""
         c = self._state_tier_sub()

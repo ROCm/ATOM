@@ -314,6 +314,16 @@ class StoreStateCodec:
             TouchResult.GONE if code == 0 else TouchResult.PRESENT for code in found
         ]
 
+    def remove_many(self, hashes) -> int:
+        """Remove this worker's part of each superseded image, non-force: a
+        key a reader holds a lease on stays for the Store's own eviction.
+        Returns how many were removed."""
+        removed = 0
+        for h in hashes:
+            if self._client.remove(self.key(h), force=False) == 0:
+                removed += 1
+        return removed
+
     def close(self) -> None:
         """Unregister the lanes, unless a retired one may still be reached;
         after the tier's threads are joined, before the client closes."""
@@ -354,6 +364,9 @@ class NullStateCodec:
     def touch_many(self, hashes) -> list[TouchResult]:
         return [TouchResult.PRESENT] * len(hashes)
 
+    def remove_many(self, hashes) -> int:
+        return 0
+
     def close(self) -> None:
         """Nothing to release."""
 
@@ -370,6 +383,8 @@ class MooncakeStoreStateConnector(
         self._touch_executor = DaemonExecutor("state-touch")
         self._touch_queue: list = []
         self._touch_inflight: tuple[list, Future] | None = None
+        self.state_images_removed = 0
+        self._warned_remove_failure = False
 
     def close(self) -> None:
         self._touch_executor.shutdown()
@@ -416,6 +431,7 @@ class MooncakeStoreStateConnector(
         LMCache. Touches made while one batch is out ride the next, one per
         hash: another for a queued hash is answered as a failed touch is, kept
         unrefreshed, so a hung master cannot grow the queue."""
+        self._remove_states(metadata)
         touches = getattr(metadata, "state_touches", None)
         if not touches or self._state_tier is None:
             super()._touch_states(metadata)
@@ -428,6 +444,29 @@ class MooncakeStoreStateConnector(
                 queued.add(touch.prefix_hash)
                 self._touch_queue.append(touch)
         self._send_touches()
+
+    def _remove_states(self, metadata) -> None:
+        """The step's superseded images, removed on the touch thread: a Store
+        remove is a master round trip with no timeout. Best effort; a failure
+        leaves the image to the Store's eviction."""
+        removes = getattr(metadata, "state_removes", None)
+        if not removes or self._state_tier is None:
+            return
+        codec = self._state_tier.codec
+        future = self._touch_executor.submit(codec.remove_many, list(removes))
+        future.add_done_callback(self._note_removes)
+
+    def _note_removes(self, future) -> None:
+        try:
+            self.state_images_removed += future.result()
+        except Exception:
+            if not self._warned_remove_failure:
+                self._warned_remove_failure = True
+                logger.warning(
+                    "Mooncake Store state tier: removing a superseded state "
+                    "image failed; it is left to the Store's eviction",
+                    exc_info=True,
+                )
 
     def _send_touches(self) -> None:
         if self._touch_inflight is not None or not self._touch_queue:
@@ -497,6 +536,9 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
     # When this step's first state transfer was enqueued, just after the engine
     # pinned its units or committed its slot: where their reclaim clocks start.
     _state_dispatched_at: float | None = None
+    # Superseded image hashes for the next metadata; replaced, never mutated in
+    # place, so this class-level empty default is never shared state.
+    _pending_state_removes: tuple[int, ...] = ()
 
     def _save_stall_s(self) -> float:
         # Under the Store's own abandon window, not LMCache's pin timeout.
@@ -516,8 +558,21 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         self._stamp_state_dispatch(stores)
         return super().enqueue_state_stores(stores)
 
+    def enqueue_state_removes(self, hashes) -> bool:
+        """Superseded images for every holder to remove on its next step."""
+        self._pending_state_removes = (
+            *self._pending_state_removes,
+            *(int(h) for h in hashes),
+        )
+        return True
+
+    def has_pending_work(self) -> bool:
+        return super().has_pending_work() or bool(self._pending_state_removes)
+
     def build_connector_meta(self):
         meta = super().build_connector_meta()
+        meta.state_removes = list(self._pending_state_removes)
+        self._pending_state_removes = ()
         if meta.state_stores or meta.state_loads:
             meta.state_dispatched_at = self._state_dispatched_at
             meta.state_dispatch_clock = monotonic_clock_id()
