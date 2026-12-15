@@ -298,6 +298,13 @@ class ConnectorSourceTest(unittest.TestCase):
         )
         self.assertIn("self._register_state(layer_name, kv_cache)", body)
 
+    def test_pools_with_extra_page_regions_register_as_regions(self):
+        body = self.segment("register_kv_caches")
+        # Layer by layer, MiniMax-M3's fp8 scales and indexer keys stay behind.
+        route = body.index("if _moves_as_regions(kv_caches, transfer_tensors):")
+        self.assertLess(route, body.index("self._register_regions(transfer_tensors)"))
+        self.assertLess(route, body.index("chunk_tensor_for_rdma("))
+
     def test_state_is_checked_before_any_block_is_written(self):
         body = self.segment("_write_blocks")
         self.assertLess(
