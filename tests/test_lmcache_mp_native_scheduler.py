@@ -1545,16 +1545,18 @@ def test_a_one_token_request_beside_a_decode_saves_its_anchor(monkeypatch, switc
     assert ((one.id, 24) in saves) is (switch == "1"), saves
 
 
-def test_a_deferral_whose_store_is_dropped_is_freed_by_the_next_schedule(
+def test_a_deferral_whose_store_is_dropped_is_freed_by_the_next_engine_step(
     monkeypatch,
 ):
     """A finished request held whole for its pending prompt-end store gets no
-    completion report when that store is dropped before it lands: the next
-    `schedule()` asks the connector again and frees the request's blocks."""
+    transfer report when that store is dropped before it lands: the next
+    engine step's completion poll asks the connector again (its retired-request
+    sweep) and the request's blocks are freed."""
     monkeypatch.setenv("ATOM_SCHED_SAVE_PENDING_CKPT", "1")
     engine, _decode, one = _one_token_beside_a_decode(monkeypatch)
-    # No early block release (as with a load in flight at the finish): the
-    # whole request waits in `deferred_free_blocks`.
+    # No early block release (as behind a MultiConnector with a P/D producer,
+    # which reports no protected blocks): the whole request waits in
+    # `deferred_free_blocks`.
     engine.kv_connector._impl._early_release = False
     saves, held, k = [], [], 0
     for _ in range(40):
@@ -1567,6 +1569,7 @@ def test_a_deferral_whose_store_is_dropped_is_freed_by_the_next_schedule(
     assert checkpoints.store.contains_or_pending(one.checkpoint_anchor_hash)
     checkpoints.unindex(one.checkpoint_anchor_hash)  # dropped before it lands
     engine.schedule()
+    engine._update_from_kv_xfer_finished(KVConnectorOutput())  # nothing reported
     assert one.id not in engine.deferred_free_blocks
     assert list(one.block_table) == []
 

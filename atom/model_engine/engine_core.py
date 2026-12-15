@@ -716,6 +716,15 @@ class EngineCore:
                 else:
                     self.scheduler.engine_stats.note_idle(now)
                     if self.has_pending_kv_work():
+                        # As the DP idle path: the last batch's checkpoint
+                        # copies complete in the next `schedule()`, which an
+                        # idle pass never runs; a store begun there (a save
+                        # `ATOM_SCHED_SAVE_PENDING_CKPT` waits on) would stay
+                        # pending until the next request. (RapidServe's prefill
+                        # scheduler has no block manager.)
+                        bm = self.scheduler.block_manager
+                        if bm is not None:
+                            bm.complete_previous_checkpoint_batch()
                         self._advance_idle_kv_transfer()
                     else:
                         self._wait_for_input()

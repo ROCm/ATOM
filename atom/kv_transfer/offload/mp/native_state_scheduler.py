@@ -83,6 +83,7 @@ class NativeStateLMCacheMPConnectorScheduler(LMCacheMPConnectorScheduler):
         )
         self._do_save = self.kv_role in ("offload", "kv_both", "kv_producer")
         self._do_load = self.kv_role in ("offload", "kv_both", "kv_consumer")
+        self._save_pending_ckpt = envs.ATOM_SCHED_SAVE_PENDING_CKPT
         self._block_manager = None
 
     def bind_block_manager(self, block_manager: Any) -> None:
@@ -440,7 +441,7 @@ class NativeStateLMCacheMPConnectorScheduler(LMCacheMPConnectorScheduler):
         if super()._has_pending_save(seq):
             return True
         if (
-            not envs.ATOM_SCHED_SAVE_PENDING_CKPT
+            not self._save_pending_ckpt
             or self._page_only
             or not getattr(seq, "has_per_req_cache", False)
             or getattr(seq, "leave_reason", "") in ("", "aborted")
