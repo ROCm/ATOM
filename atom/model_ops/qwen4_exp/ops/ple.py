@@ -714,7 +714,10 @@ def _write_ple_checkpoints_kernel(
     channel_block = tl.program_id(1)
     row = tl.load(rows + target)
     slot = tl.load(slots + target)
-    end = tl.load(starts + row) + tl.load(offsets + target)
+    off = tl.load(offsets + target)
+    if row < 0 or slot < 0 or off < NGRAM or off < HISTORY:
+        return
+    end = tl.load(starts + row) + off
     if channel_block == 0:
         positions = tl.arange(0, WINDOW)
         tokens = tl.load(

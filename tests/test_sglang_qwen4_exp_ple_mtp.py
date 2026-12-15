@@ -749,3 +749,319 @@ def test_eager_verify_above_captured_graph_scratch_uses_overflow_buffer_and_comm
     )
     assert seen_src == [(True, True, [0, 1, 2, 3], [10, 15, 20, 25])]
     assert model._atom_ple_eager_spec_scratch is None
+
+
+def test_graph_verify_undersized_scratch_routes_overflow_and_rejects_capture(
+    ple_plugin_modules, monkeypatch
+):
+    """If scratch was pre-allocated smaller than a graph-buffer verify batch
+    (e.g. PD pre-alloc before `_DECODE_GRAPH.active`), non-capturing verify
+    routes through overflow without touching captured storage, while active
+    CUDA-graph capture fails loudly instead of writing out of bounds."""
+    bridge = ple_plugin_modules.bridge
+    cfg = _dummy_atom_config()
+    model = _dummy_model()
+
+    class _VerifyMode:
+        @staticmethod
+        def is_decode_or_idle():
+            return False
+
+        @staticmethod
+        def is_extend():
+            return True
+
+        @staticmethod
+        def is_target_verify():
+            return True
+
+    monkeypatch.setattr(bridge, "_get_qsa_graph_max_tokens_per_req", lambda: 3)
+    monkeypatch.setattr(bridge, "_resolve_ple_req_pool", lambda _fb: None)
+    bridge._ensure_ple_states(model, cfg, num_slots=16, for_verify=True, spec_rows=1)
+    undersized_conv = model._atom_ple_conv_spec_state
+    assert undersized_conv.shape == (1, 16, 12)
+
+    qsl = torch.tensor([0, 3, 6], dtype=torch.int32)
+    slots = torch.tensor([5, 9], dtype=torch.int32)
+    monkeypatch.setattr(bridge, "_use_decode_graph_buffers", lambda _fb: True)
+    monkeypatch.setattr(
+        bridge, "_linear_static_ple_slots", lambda _fb, _g: (qsl, slots)
+    )
+    monkeypatch.setattr(bridge, "_ple_state_pool_slots", lambda _fb, _idx: 16)
+    monkeypatch.setattr(bridge._DECODE_GRAPH, "active", True)
+    monkeypatch.setattr(bridge._DECODE_GRAPH, "max_bs", 8)
+    monkeypatch.setattr(
+        bridge._DECODE_GRAPH, "has_initial_state", torch.ones(8, dtype=torch.bool)
+    )
+    monkeypatch.setattr(
+        bridge._DECODE_GRAPH, "num_accepted_tokens", torch.zeros(8, dtype=torch.int32)
+    )
+    monkeypatch.setattr(
+        bridge._DECODE_GRAPH, "spec_scratch_indices", torch.arange(8, dtype=torch.int32)
+    )
+
+    fb = SimpleNamespace(forward_mode=_VerifyMode(), batch_size=2)
+    # Non-capturing: routes through overflow buffer without replacing captured storage.
+    monkeypatch.setattr(bridge, "_is_capturing", lambda: False)
+    md = bridge.build_ple_metadata(
+        cfg, fb, torch.arange(6, dtype=torch.int64), model=model, gdn_metadata=None
+    )
+    assert md is not None
+    assert model._atom_ple_conv_spec_state is undersized_conv
+    assert md.conv_state_out is not undersized_conv
+    assert md.conv_state_out.shape == (8, 16, 12)
+    assert md.ngram_state_out.shape == (8, 5)
+    assert md.state_indices_out.tolist() == [0, 1]
+
+    # Active CUDA-graph capture: refuses to bake an OOB scratch write.
+    monkeypatch.setattr(bridge, "_is_capturing", lambda: True)
+    with pytest.raises(RuntimeError, match="speculative scratch too small"):
+        bridge.build_ple_metadata(
+            cfg, fb, torch.arange(6, dtype=torch.int64), model=model, gdn_metadata=None
+        )
+
+
+def test_commit_ple_state_reuses_high_water_src_index_buffer(
+    ple_plugin_modules, monkeypatch
+):
+    """Repeated non-PP MTP commits reuse a persistent high-water `0..n-1`
+    index buffer instead of allocating a fresh arange tensor every round."""
+    bridge = ple_plugin_modules.bridge
+    ptrs = []
+    fake_ops = ModuleType("atom.model_ops.qwen4_exp.ops.ple")
+    fake_ops.commit_ple_spec_state = lambda ng, cv, src, dst, *a, **kw: ptrs.append(
+        (src.data_ptr(), src.tolist())
+    )
+    monkeypatch.setitem(sys.modules, "atom.model_ops.qwen4_exp.ops.ple", fake_ops)
+    monkeypatch.setattr(bridge._DECODE_GRAPH, "spec_scratch_indices", None)
+
+    lm = SimpleNamespace(
+        _atom_ple_conv_state=torch.zeros((16, 16, 9), dtype=torch.bfloat16),
+        _atom_ple_ngram_state=torch.zeros((16, 2), dtype=torch.int64),
+        _atom_ple_conv_spec_state=torch.zeros((8, 16, 12), dtype=torch.bfloat16),
+        _atom_ple_ngram_spec_state=torch.zeros((8, 5), dtype=torch.int64),
+        _atom_ple_conv_history=9,
+        _atom_ple_ngram_width=2,
+    )
+    bridge.commit_ple_state_after_mtp_verify(
+        lm,
+        torch.tensor([10, 11, 12, 13], dtype=torch.int32),
+        torch.tensor([2, 1, 0, -1], dtype=torch.int64),
+    )
+    bridge.commit_ple_state_after_mtp_verify(
+        lm,
+        torch.tensor([5, 6], dtype=torch.int32),
+        torch.tensor([1, 2], dtype=torch.int64),
+    )
+    assert ptrs[0][1] == [0, 1, 2, 3]
+    assert ptrs[1][1] == [0, 1]
+    assert ptrs[0][0] == ptrs[1][0]
+
+    # When decode-graph `spec_scratch_indices` is present, reuse it directly.
+    graph_buf = torch.arange(8, dtype=torch.int32)
+    monkeypatch.setattr(bridge._DECODE_GRAPH, "spec_scratch_indices", graph_buf)
+    ptrs.clear()
+    bridge.commit_ple_state_after_mtp_verify(
+        lm,
+        torch.tensor([5, 6, 7], dtype=torch.int32),
+        torch.tensor([0, 1, 2], dtype=torch.int64),
+    )
+    assert ptrs == [(graph_buf.data_ptr(), [0, 1, 2])]
+
+
+def test_prefill_checkpoint_targets_cuda_masked_path_avoids_nonzero_sync(
+    ple_plugin_modules, monkeypatch
+):
+    """When prefill track inputs live on CUDA, `_prefill_ple_checkpoint_targets`
+    builds fixed-size masked targets without calling `.nonzero()` (no host sync)."""
+    bridge = ple_plugin_modules.bridge
+
+    class _FakeCudaTensor:
+        def __init__(self, t: torch.Tensor):
+            self._t = t
+            self.is_cuda = True
+
+        def __getitem__(self, item):
+            return _FakeCudaTensor(self._t[item])
+
+        def to(self, *, device=None, dtype=None):
+            return self._t.to(device=device, dtype=dtype)
+
+    def _forbid_nonzero(self, *args, **kwargs):
+        raise AssertionError("CUDA prefill checkpoint path must not call nonzero()")
+
+    monkeypatch.setattr(torch.Tensor, "nonzero", _forbid_nonzero)
+    fb = SimpleNamespace(
+        mamba_track_mask=_FakeCudaTensor(
+            torch.tensor([True, False, True, True], dtype=torch.bool)
+        ),
+        mamba_track_indices=_FakeCudaTensor(
+            torch.tensor([4, 5, -1, 7], dtype=torch.int64)
+        ),
+        mamba_track_aligned_lens=lambda: _FakeCudaTensor(
+            torch.tensor([64, 64, 64, 4], dtype=torch.int64)
+        ),
+    )
+    targets = bridge._prefill_ple_checkpoint_targets(
+        fb,
+        live_bs=4,
+        conv_hist=9,
+        ngram_width=2,
+        last_slot=10,
+        device=torch.device("cpu"),
+    )
+    assert targets is not None
+    # Row 0 valid; row 1 mask=False; row 2 slot=-1; row 3 off=4 < min_window(9).
+    assert targets["rows"].tolist() == [0, -1, -1, -1]
+    assert targets["slots"].tolist() == [4, -1, -1, -1]
+    assert targets["offs"].tolist() == [64, 0, 0, 0]
+
+
+def test_decode_radix_tracking_copies_ple_once_at_last_gdn_layer_in_both_branches_and_epilogue(
+    ple_plugin_modules, monkeypatch
+):
+    """Exercise real `attention_gdn._track_mamba_radix_slots` (both coalesced
+    all-layers and per-layer fallback branches) and the post-replay epilogue
+    `track_mamba_radix_after_decode_graph`, asserting PLE is copied once at
+    the last GDN layer with live `[:bs]` indices and mask."""
+    # Scoped stubs for GDN ops so `attention_gdn` imports cleanly in CPU CI.
+    stub_attn_gdn = ModuleType("atom.model_ops.attention_gdn")
+    stub_attn_gdn.GatedDeltaNet = object
+    stub_attn_gdn.fused_gdn_gating = lambda *a, **kw: None
+    monkeypatch.setitem(sys.modules, "atom.model_ops.attention_gdn", stub_attn_gdn)
+
+    stub_gdn_attn = ModuleType("atom.model_ops.attentions.gdn_attn")
+    stub_gdn_attn.GDNAttentionMetadata = SimpleNamespace
+    stub_gdn_attn.compute_causal_conv1d_metadata = lambda *a, **kw: None
+    monkeypatch.setitem(
+        sys.modules, "atom.model_ops.attentions.gdn_attn", stub_gdn_attn
+    )
+
+    stub_fla = ModuleType("atom.model_ops.fla_ops")
+    stub_fla.fused_recurrent_gated_delta_rule = lambda *a, **kw: None
+    monkeypatch.setitem(sys.modules, "atom.model_ops.fla_ops", stub_fla)
+
+    stub_chunk = ModuleType("atom.model_ops.fla_ops.chunk")
+    stub_chunk.pop_last_intermediate_states = lambda *a, **kw: None
+    monkeypatch.setitem(sys.modules, "atom.model_ops.fla_ops.chunk", stub_chunk)
+
+    sys.modules["atom.model_ops.fla_ops.replayssm"].replayssm_gated_delta_rule = (
+        lambda *a, **kw: None
+    )
+    stub_conv = ModuleType("atom.model_ops.mamba_ops.causal_conv1d")
+    stub_conv.causal_conv1d_update = lambda *a, **kw: None
+    monkeypatch.setitem(
+        sys.modules, "atom.model_ops.mamba_ops.causal_conv1d", stub_conv
+    )
+
+    sys.modules.pop("atom.plugin.sglang.attention_backend.attention_gdn", None)
+    attention_gdn = importlib.import_module(
+        "atom.plugin.sglang.attention_backend.attention_gdn"
+    )
+
+    all_layers_calls = []
+    per_layer_calls = []
+    ple_calls = []
+
+    fake_scatter = ModuleType("sglang.kernels.ops.mamba.mamba_state_scatter_triton")
+    fake_scatter.track_mamba_states_all_layers = (
+        lambda cp, sp, ci, tm, ti, bs, **kw: all_layers_calls.append(
+            (ci.tolist(), ti.tolist(), tm.tolist(), bs, kw.get("check_freed_slots"))
+        )
+    )
+    fake_scatter.track_mamba_states_if_needed = (
+        lambda c, s, ci, tm, ti, bs, **kw: per_layer_calls.append(
+            (ci.tolist(), ti.tolist(), tm.tolist(), bs, kw.get("check_freed_slots"))
+        )
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.kernels.ops.mamba.mamba_state_scatter_triton",
+        fake_scatter,
+    )
+    fake_ple_ops = ModuleType("atom.model_ops.qwen4_exp.ops.ple")
+    fake_ple_ops.copy_ple_state_slots = (
+        lambda ng, cv, src, dst, mask, n: ple_calls.append(
+            (
+                ng is ple_ngram,
+                cv is ple_conv,
+                src.tolist(),
+                dst.tolist(),
+                mask.tolist(),
+                n,
+            )
+        )
+    )
+    monkeypatch.setitem(sys.modules, "atom.model_ops.qwen4_exp.ops.ple", fake_ple_ops)
+
+    ple_conv = torch.zeros((16, 4, 9), dtype=torch.bfloat16)
+    ple_ngram = torch.zeros((16, 2), dtype=torch.int64)
+    layer_cache = SimpleNamespace(conv=[torch.zeros(1)], temporal=torch.zeros(1))
+    pool = SimpleNamespace(
+        mamba_map={0: 0, 5: 1},
+        mamba2_layer_cache=lambda _lid: layer_cache,
+        _atom_pd_ple=SimpleNamespace(conv=ple_conv, ngram=ple_ngram),
+    )
+    fm = SimpleNamespace(
+        mamba_cache_indices=torch.tensor([3, 7, -1, 9], dtype=torch.int32),
+        mamba_track_indices=torch.tensor([10, 11, -1, 12], dtype=torch.int32),
+    )
+
+    class _DecodeMode:
+        @staticmethod
+        def is_decode_or_idle():
+            return True
+
+    def _make_backend(*, coalesced: bool):
+        linear = SimpleNamespace(
+            forward_metadata=fm,
+            req_to_token_pool=pool,
+            _track_pools=(
+                (lambda: (torch.zeros(1), torch.zeros(1), 1)) if coalesced else None
+            ),
+        )
+        return SimpleNamespace(linear_attn_backend=linear)
+
+    # 1. Coalesced branch: layer 0 is skipped; last layer (5) copies PLE once.
+    fb = SimpleNamespace(
+        forward_mode=_DecodeMode(),
+        batch_size=3,
+        mamba_track_mask=torch.tensor([True, False, True, True], dtype=torch.bool),
+        attn_backend=_make_backend(coalesced=True),
+    )
+    attention_gdn._track_mamba_radix_slots(fb, 0)
+    assert all_layers_calls == []
+    assert ple_calls == []
+    attention_gdn._track_mamba_radix_slots(fb, 5)
+    assert all_layers_calls == [
+        ([3, 7, -1], [10, 11, -1], [True, False, True], 3, True)
+    ]
+    assert ple_calls == [(True, True, [3, 7, -1], [10, 11, -1], [True, False, True], 3)]
+
+    # 2. Per-layer fallback branch: layer 0 tracks GDN only; last layer (5) copies PLE once.
+    ple_calls.clear()
+    per_layer_calls.clear()
+    fb.attn_backend = _make_backend(coalesced=False)
+    attention_gdn._track_mamba_radix_slots(fb, 0)
+    assert len(per_layer_calls) == 1
+    assert ple_calls == []
+    attention_gdn._track_mamba_radix_slots(fb, 5)
+    assert len(per_layer_calls) == 2
+    assert ple_calls == [(True, True, [3, 7, -1], [10, 11, -1], [True, False, True], 3)]
+
+    # 3. Post-replay epilogue drives both branches and copies PLE once each.
+    for coalesced in (True, False):
+        ple_calls.clear()
+        all_layers_calls.clear()
+        per_layer_calls.clear()
+        fb_ep = SimpleNamespace(
+            forward_mode=_DecodeMode(),
+            batch_size=3,
+            mamba_track_mask=torch.tensor([True, False, True, True], dtype=torch.bool),
+        )
+        attention_gdn.track_mamba_radix_after_decode_graph(
+            fb_ep, attn_backend=_make_backend(coalesced=coalesced)
+        )
+        assert ple_calls == [
+            (True, True, [3, 7, -1], [10, 11, -1], [True, False, True], 3)
+        ]

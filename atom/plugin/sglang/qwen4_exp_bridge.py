@@ -1693,6 +1693,62 @@ def _ple_spec_scratch(model: Any) -> tuple[torch.Tensor | None, torch.Tensor | N
     )
 
 
+def _ple_scratch_row_arange(
+    target: Any, n: int, *, device: torch.device
+) -> torch.Tensor:
+    """Reuse a persistent high-water `0..n-1` int32 buffer for MTP commits."""
+    graph_buf = _DECODE_GRAPH.spec_scratch_indices
+    if (
+        graph_buf is not None
+        and graph_buf.device == device
+        and int(graph_buf.shape[0]) >= n
+    ):
+        return graph_buf[:n]
+    buf = getattr(target, "_atom_ple_commit_src_indices", None)
+    if buf is None or buf.device != device or int(buf.shape[0]) < n:
+        buf = torch.arange(n, dtype=torch.int32, device=device)
+        target._atom_ple_commit_src_indices = buf
+    return buf[:n]
+
+
+def _resolve_ple_verify_scratch(
+    model: Any,
+    hf: Any,
+    needed_rows: int,
+    *,
+    allow_overflow: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Return speculative PLE scratch pools, routing undersized non-capture
+    bindings to a transient overflow buffer without touching captured storage."""
+    conv_state_out, ngram_state_out = _ple_spec_scratch(model)
+    if conv_state_out is None or ngram_state_out is None:
+        return None, None
+    target = getattr(model, "_atom_lm", model)
+    if int(conv_state_out.shape[0]) < needed_rows:
+        if not allow_overflow:
+            raise RuntimeError(
+                "Flash PLE speculative scratch too small for CUDA-graph capture: "
+                f"allocated rows={int(conv_state_out.shape[0])}, needed={needed_rows}."
+            )
+        eos = getattr(hf, "eos_token_id", 0)
+        eos_id = int(eos[0] if isinstance(eos, (list, tuple)) else eos)
+        conv_state_out = torch.zeros(
+            (needed_rows, *conv_state_out.shape[1:]),
+            dtype=conv_state_out.dtype,
+            device=conv_state_out.device,
+        )
+        ngram_state_out = torch.full(
+            (needed_rows, *ngram_state_out.shape[1:]),
+            eos_id,
+            dtype=ngram_state_out.dtype,
+            device=ngram_state_out.device,
+        )
+        target._atom_ple_eager_spec_scratch = (conv_state_out, ngram_state_out)
+    elif getattr(target, "_atom_ple_eager_spec_scratch", None) is not None:
+        target._atom_ple_eager_spec_scratch = None
+    return conv_state_out, ngram_state_out
+
+
 def commit_ple_state_after_mtp_verify(
     model: Any,
     slot_idx: torch.Tensor,
@@ -1744,7 +1800,7 @@ def commit_ple_state_after_mtp_verify(
         src_slots = (
             spec_src_idx[:n]
             if spec_src_idx is not None
-            else torch.arange(n, dtype=slot_idx.dtype, device=slot_idx.device)
+            else _ple_scratch_row_arange(target, n, device=slot_idx.device)
         )
     else:
         src_slots = live
@@ -1802,8 +1858,6 @@ def _build_decode_graph_ple_metadata(
     )
     _register_ple_slot_state(forward_batch, atom_config, conv_state, ngram_state)
     target = getattr(model, "_atom_lm", model)
-    if getattr(target, "_atom_ple_eager_spec_scratch", None) is not None:
-        target._atom_ple_eager_spec_scratch = None
     if accepted is None and is_verify:
         # capture does not allocate a fresh tensor whose address dies on replay.
         if _DECODE_GRAPH.num_accepted_tokens is None:
@@ -1811,9 +1865,17 @@ def _build_decode_graph_ple_metadata(
                 "Flash PLE graph buffers must be allocated before TARGET_VERIFY"
             )
         accepted = _DECODE_GRAPH.num_accepted_tokens[:bs]
-    conv_state_out, ngram_state_out = (
-        _ple_spec_scratch(model) if accepted is not None else (None, None)
-    )
+    if accepted is not None:
+        conv_state_out, ngram_state_out = _resolve_ple_verify_scratch(
+            model,
+            _hf_text_config(atom_config),
+            max(spec_rows, bs),
+            allow_overflow=not _is_capturing(),
+        )
+    else:
+        if getattr(target, "_atom_ple_eager_spec_scratch", None) is not None:
+            target._atom_ple_eager_spec_scratch = None
+        conv_state_out, ngram_state_out = (None, None)
     state_indices_out = (
         _ple_spec_scratch_indices(forward_batch, idx, bs=bs, graph=True)
         if (conv_state_out is not None or ngram_state_out is not None)
@@ -1862,21 +1924,38 @@ def _prefill_ple_checkpoint_targets(
     aligned = aligned_fn()
     if aligned is None:
         return None
-    mask = track_mask[:live_bs].to(device=device, dtype=torch.bool)
     # SGLang's HybridLinearAttnBackend.init_forward_metadata already resolves
     # `forward_batch.mamba_track_indices` to physical slots before the model
     # forward runs; do not translate them a second time.
-    slots = track_indices[:live_bs].to(device=device, dtype=torch.int64)
-    offs = aligned[:live_bs].to(device=device, dtype=torch.int64)
+    mask_raw = track_mask[:live_bs]
+    slots_raw = track_indices[:live_bs]
+    offs_raw = aligned[:live_bs]
     min_window = max(int(conv_hist), int(ngram_width))
+    if not (mask_raw.is_cuda or slots_raw.is_cuda or offs_raw.is_cuda):
+        mask = mask_raw.to(dtype=torch.bool)
+        slots = slots_raw.to(dtype=torch.int64)
+        offs = offs_raw.to(dtype=torch.int64)
+        valid = mask & (slots >= 0) & (slots <= last_slot) & (offs >= min_window)
+        rows = valid.nonzero(as_tuple=False).reshape(-1)
+        if rows.numel() == 0:
+            return None
+        return {
+            "rows": rows.to(device=device, dtype=torch.int32),
+            "slots": slots.index_select(0, rows).to(device=device, dtype=torch.int32),
+            "offs": offs.index_select(0, rows).to(device=device, dtype=torch.int32),
+        }
+    # CUDA inputs: launch fixed-size masked targets without `valid.nonzero()`
+    # GPU-to-host sync; `_write_ple_checkpoints_kernel` skips `slot < 0`.
+    mask = mask_raw.to(device=device, dtype=torch.bool)
+    slots = slots_raw.to(device=device, dtype=torch.int64)
+    offs = offs_raw.to(device=device, dtype=torch.int64)
     valid = mask & (slots >= 0) & (slots <= last_slot) & (offs >= min_window)
-    rows = valid.nonzero(as_tuple=False).reshape(-1)
-    if rows.numel() == 0:
-        return None
+    rows = torch.arange(live_bs, dtype=torch.int32, device=device)
+    neg_one = torch.full_like(rows, -1)
     return {
-        "rows": rows.to(dtype=torch.int32),
-        "slots": slots.index_select(0, rows).to(dtype=torch.int32),
-        "offs": offs.index_select(0, rows).to(dtype=torch.int32),
+        "rows": torch.where(valid, rows, neg_one),
+        "slots": torch.where(valid, slots.to(dtype=torch.int32), neg_one),
+        "offs": torch.where(valid, offs.to(dtype=torch.int32), torch.zeros_like(rows)),
     }
 
 
@@ -1958,31 +2037,13 @@ def build_ple_metadata(
         has_initial = has_initial.clone()
         has_initial[live_bs:] = False
 
-    conv_state_out, ngram_state_out = (
-        _ple_spec_scratch(model) if accepted is not None else (None, None)
-    )
+    if accepted is not None:
+        conv_state_out, ngram_state_out = _resolve_ple_verify_scratch(
+            model, hf, max(spec_rows, bs), allow_overflow=True
+        )
+    else:
+        conv_state_out, ngram_state_out = (None, None)
     if conv_state_out is not None and ngram_state_out is not None:
-        target = getattr(model, "_atom_lm", model)
-        needed_rows = max(spec_rows, bs)
-        if int(conv_state_out.shape[0]) < needed_rows:
-            # Eager fallback above captured graph scratch capacity: keep the
-            # graph-baked scratch untouched and commit from a transient buffer.
-            eos = getattr(hf, "eos_token_id", 0)
-            eos_id = int(eos[0] if isinstance(eos, (list, tuple)) else eos)
-            conv_state_out = torch.zeros(
-                (needed_rows, *conv_state_out.shape[1:]),
-                dtype=conv_state_out.dtype,
-                device=conv_state_out.device,
-            )
-            ngram_state_out = torch.full(
-                (needed_rows, *ngram_state_out.shape[1:]),
-                eos_id,
-                dtype=ngram_state_out.dtype,
-                device=ngram_state_out.device,
-            )
-            target._atom_ple_eager_spec_scratch = (conv_state_out, ngram_state_out)
-        elif getattr(target, "_atom_ple_eager_spec_scratch", None) is not None:
-            target._atom_ple_eager_spec_scratch = None
         state_indices_out = _ple_spec_scratch_indices(
             forward_batch, idx, bs=bs, graph=False
         )

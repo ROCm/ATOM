@@ -99,6 +99,7 @@ def prepare_native_pd_buffers(runner):
         _ensure_ple_states,
         _hf_text_config,
         _mamba_physical_slots,
+        _ple_spec_scratch_rows,
         bind_qsa_caches,
     )
 
@@ -125,8 +126,15 @@ def prepare_native_pd_buffers(runner):
     if not is_draft:
         hf = _hf_text_config(wrapper.atom_config)
         if getattr(hf, "ple_layer_ids", None):
+            # Match `_decode_graph_capacity`'s floor of 8 and size from the real
+            # request pool before `_DECODE_GRAPH.active` locks scratch growth.
+            spec_rows = _ple_spec_scratch_rows(batch, 8)
             conv, ngram = _ensure_ple_states(
-                native, wrapper.atom_config, _mamba_physical_slots(req_pool)
+                native,
+                wrapper.atom_config,
+                _mamba_physical_slots(req_pool),
+                False,
+                spec_rows,
             )
             eos = getattr(hf, "eos_token_id", 0)
             eos = eos[0] if isinstance(eos, (tuple, list)) else eos

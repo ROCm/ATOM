@@ -553,3 +553,39 @@ def test_ple_prefill_checkpoint_radix_restore_and_verify_parity():
             torch.testing.assert_close(
                 v_out[k - (track_off + 1)], r_out[0], rtol=0, atol=0
             )
+
+
+def test_write_ple_checkpoint_windows_skips_masked_rows_and_slots():
+    """Fixed-size masked prefill checkpoint launch (`row=-1` / `slot=-1`)
+    writes only valid targets and leaves sentinel/other slots untouched."""
+    gen = torch.Generator(device=DEVICE).manual_seed(99)
+    ids = torch.randint(
+        10, 1000, (32,), dtype=torch.int64, device=DEVICE, generator=gen
+    )
+    x = torch.randn((32, CHANNELS), dtype=torch.bfloat16, device=DEVICE, generator=gen)
+    qsl = torch.tensor([0, 16, 32], dtype=torch.int32, device=DEVICE)
+    conv_c, ngram_c, _, _ = _alloc_pools(num_slots=16, spec_rows=2)
+    conv_c[5].fill_(1.25)
+    ngram_c[5] = torch.tensor([77, 88], dtype=torch.int64, device=DEVICE)
+
+    write_ple_checkpoint_windows(
+        ids,
+        x,
+        ngram_c,
+        conv_c,
+        qsl,
+        torch.tensor([0, -1], dtype=torch.int32, device=DEVICE),
+        torch.tensor([4, -1], dtype=torch.int32, device=DEVICE),
+        torch.tensor([16, 0], dtype=torch.int32, device=DEVICE),
+        history_width=NGRAM_WIDTH,
+        conv_state_len=CONV_HISTORY,
+    )
+    assert torch.equal(ngram_c[4], ids[16 - NGRAM_WIDTH : 16])
+    torch.testing.assert_close(
+        conv_c[4], x[16 - CONV_HISTORY : 16].transpose(0, 1), rtol=0, atol=0
+    )
+    # Untouched sibling slot must remain intact.
+    assert torch.equal(
+        ngram_c[5], torch.tensor([77, 88], dtype=torch.int64, device=DEVICE)
+    )
+    assert torch.all(conv_c[5] == 1.25)
