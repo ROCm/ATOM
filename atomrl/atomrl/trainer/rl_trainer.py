@@ -25,7 +25,7 @@ import shutil
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, is_dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +58,7 @@ from atomrl.insight.api.identity import (
     RESPONSE_ID_COLUMN,
     drop_id_columns,
 )
+from atomrl.insight.api.launch import LaunchPatch, WorkerSpec
 from atomrl.quantization.rollout_correction import apply_rollout_correction
 from atomrl.trainer.callbacks import Callback, LoggingCallback
 from atomrl.trainer.option_paths import TrainerPath, check_setup
@@ -1091,8 +1092,16 @@ class RLTrainer:
                     )
                     or 1
                 )
-                bucket = float(gen.vllm_cfg.update_weights_bucket_megabytes) * (1 << 20)
-                value = 1.25 * total / tp + 2 * bucket + 8.0 * (1 << 30)
+                # The sender floors the bucket at its largest export. ATOM
+                # stages it, then repacks into whole MiB on GPU 0. TP also
+                # allocates a per-device copy, including on GPU 0 itself.
+                sizes = self._actor_wg.execute_all_sync("atom_export_size")
+                if sizes and all(size is not None and size > 0 for size in sizes):
+                    configured = int(gen.vllm_cfg.update_weights_bucket_megabytes) << 20
+                    bucket = max(configured, max(sizes))
+                    repacked = ((bucket + (1 << 20) - 1) >> 20) << 20
+                    buffers = 2 * bucket + (2 if tp > 1 else 1) * repacked
+                    value = 1.25 * total / tp + buffers + 8 * (1 << 30)
         except (OSError, KeyError, TypeError, ValueError):
             value = None
         self._atom_wake_bytes = value
@@ -1150,6 +1159,15 @@ class RLTrainer:
             engine_kwargs.update(dict(extra))
 
         colocation_wg = getattr(self, "_rollout_wg", None) or self._actor_wg
+        # IPC maps actors to replicas by TP alone. Use the same effective
+        # DP value as the replica manager, including engine_kwargs overrides.
+        if (
+            colocation_wg is self._actor_wg
+            and int(engine_kwargs["data_parallel_size"] or 1) != 1
+        ):
+            raise ValueError(
+                "Colocated ATOM requires data_parallel_size=1 within each replica."
+            )
         if colocation_wg is not self._actor_wg:
             logger.info(
                 "ATOM replicas will be placed on rollout workers (separation mode)."
@@ -1160,7 +1178,7 @@ class RLTrainer:
             engine_kwargs,
             max_concurrency=max(8, int(vcfg.max_num_seqs)),
             base_seed=(int(seed) if seed is not None else None),
-            launch_hook=self.launch_hook,
+            launch_hook=self._weight_sync_launch_hook(),
         )
         mgr.create()
         self._ray_rollout_mgr = mgr
@@ -1788,7 +1806,8 @@ class RLTrainer:
         # the driver first. With them held, Qwen3-32B's KV wake overcommitted the
         # device, KFD evicted the actors' memory, and RCCL deadlocked later.
         if sleeping:
-            self._release_actor_cached_memory(before="kv_cache")
+            if self._ray_use_atom:
+                self._release_actor_cached_memory(before="kv_cache")
             rollout_engine.wake(tags=["kv_cache"])
 
     def _sync_weights_rdma(self, mgr) -> None:
@@ -1972,29 +1991,49 @@ class RLTrainer:
         if sleeping:
             rollout_engine.wake(tags=["kv_cache"])
 
+    def _rdma_env(self) -> dict[str, str]:
+        if self.config.weight_sync.backend != "rdma":
+            return {}
+        rdma = self.config.weight_sync.rdma
+        env = {
+            "NCCL_IB_DISABLE": "0",
+            "NCCL_SOCKET_IFNAME": str(rdma.interface),
+            "NCCL_IB_HCA": str(rdma.hca),
+            "NCCL_IB_GID_INDEX": str(rdma.gid_index),
+        }
+        gdr_mode = str(rdma.gdr_mode).lower()
+        if gdr_mode == "required":
+            env["NCCL_NET_GDR_LEVEL"] = "PHB"
+        elif gdr_mode == "off":
+            env["NCCL_NET_GDR_LEVEL"] = "LOC"
+        elif gdr_mode != "auto":
+            raise ValueError(
+                f"weight_sync.rdma.gdr_mode must be off, auto, or required; got {rdma.gdr_mode!r}"
+            )
+        if str(rdma.online_staging) not in ("gpu", "cpu"):
+            raise ValueError(
+                f"weight_sync.rdma.online_staging must be gpu or cpu; got {rdma.online_staging!r}"
+            )
+        return env
+
+    def _weight_sync_launch_hook(self) -> LaunchHook:
+        # A prestarted Ray worker inherits the cluster environment, not
+        # changes made in the driver after the cluster started.
+        hook = self.launch_hook
+        env = self._rdma_env()
+        if not env:
+            return hook
+
+        class RDMALaunchHook:
+            def prepare_worker(self, spec: WorkerSpec) -> LaunchPatch:
+                patch = hook.prepare_worker(replace(spec, env={**spec.env, **env}))
+                return replace(patch, env={**patch.env, **env})
+
+        return RDMALaunchHook()
+
     def _setup_ray_controller(self) -> None:
         """Initialize Ray cluster + worker groups for actor/ref orchestration."""
-        if str(getattr(self.config.weight_sync, "backend", "auto")) == "rdma":
-            rdma_cfg = self.config.weight_sync.rdma
-            os.environ["NCCL_IB_DISABLE"] = "0"
-            os.environ["NCCL_SOCKET_IFNAME"] = str(rdma_cfg.interface)
-            os.environ["NCCL_IB_HCA"] = str(rdma_cfg.hca)
-            os.environ["NCCL_IB_GID_INDEX"] = str(rdma_cfg.gid_index)
-            gdr_mode = str(rdma_cfg.gdr_mode).lower()
-            if gdr_mode == "required":
-                os.environ["NCCL_NET_GDR_LEVEL"] = "PHB"
-            elif gdr_mode == "off":
-                os.environ["NCCL_NET_GDR_LEVEL"] = "LOC"
-            elif gdr_mode != "auto":
-                raise ValueError(
-                    f"weight_sync.rdma.gdr_mode must be off, auto, or required; "
-                    f"got {rdma_cfg.gdr_mode!r}"
-                )
-            if str(rdma_cfg.online_staging) not in ("gpu", "cpu"):
-                raise ValueError(
-                    f"weight_sync.rdma.online_staging must be gpu or cpu; "
-                    f"got {rdma_cfg.online_staging!r}"
-                )
+        os.environ.update(self._rdma_env())
         if RayCluster is None or RayWorkerGroup is None:
             raise RuntimeError(
                 "Ray controller modules are unavailable in this environment."
@@ -2102,7 +2141,7 @@ class RLTrainer:
                 dispatch_mode=DispatchMode(actor_role.dispatch_mode),
                 detached=actor_role.detached,
                 role="actor+ref",
-                launch_hook=self.launch_hook,
+                launch_hook=self._weight_sync_launch_hook(),
             )
             fused_wg.start()
             self._rendezvous_ray_group(fused_wg)
@@ -2125,7 +2164,7 @@ class RLTrainer:
                 dispatch_mode=DispatchMode(actor_role.dispatch_mode),
                 detached=actor_role.detached,
                 role="actor",
-                launch_hook=self.launch_hook,
+                launch_hook=self._weight_sync_launch_hook(),
             )
             self._actor_wg.start()
             self._rendezvous_ray_group(self._actor_wg)

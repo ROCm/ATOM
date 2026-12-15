@@ -155,13 +155,21 @@ def test_release_drops_the_cached_rope_tables_first(monkeypatch):
     RotaryEmbedding.forward.cache_clear = lambda: order.append("rope")
     mod.RotaryEmbedding = RotaryEmbedding
     monkeypatch.setitem(sys.modules, mod.__name__, mod)
-    _fake_cuda(monkeypatch, [200 * GB], [270 * GB, 100 * GB])
+    _fake_cuda(monkeypatch, [200 * GB], [100 * GB] * 4)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: order.append("empty"))
     _no_sysfs(monkeypatch)
     _fake_clock(monkeypatch, lambda s: None)
 
-    object.__new__(AtomActorWorker).free_cached_memory()
+    from atomrl.engine.training.fsdp_engine import FSDP2Engine
+    from atomrl.engine.training.megatron_base_engine import MegatronBaseEngine
 
+    worker = object.__new__(AtomActorWorker)
+    worker._engine = object.__new__(FSDP2Engine)
+    worker.free_cached_memory()
+    assert order == ["empty"]
+    order.clear()
+    worker._engine = object.__new__(MegatronBaseEngine)
+    worker.free_cached_memory()
     assert order == ["rope", "empty"]
 
 

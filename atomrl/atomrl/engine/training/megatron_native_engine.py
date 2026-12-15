@@ -1775,6 +1775,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
                         t = torch.empty(shape, dtype=dtype, device="cuda")
                         dist.recv(t, src=src_global, group=pp_group)
                         yield k, t
+                        del t
                         continue
                     flat = torch.empty(
                         group[-1][1] + group[-1][2], dtype=torch.uint8, device="cuda"

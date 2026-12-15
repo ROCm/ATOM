@@ -578,7 +578,10 @@ class _Ref:
         self.value = value
 
 
-def test_ipc_sync_frees_the_export_before_waking_the_kv_cache(monkeypatch) -> None:
+@pytest.mark.parametrize("atom", [True, False])
+def test_ipc_sync_frees_the_export_before_waking_the_kv_cache(
+    monkeypatch, atom
+) -> None:
     # The export's buckets and conversions land in the actors' allocator caches
     # after the first release. Held through ATOM's KV wake, they overcommitted
     # Qwen3-32B's devices: KFD evicted the actors' memory and RCCL deadlocked.
@@ -603,8 +606,8 @@ def test_ipc_sync_frees_the_export_before_waking_the_kv_cache(monkeypatch) -> No
         _ray_rollout_mgr=SimpleNamespace(num_replicas=1, servers=[server]),
         _actor_wg=SimpleNamespace(num_workers=1, execute_all_async=send),
         _rollout_wg=None,
-        _ray_use_atom=True,
-        _ray_use_vllm=False,
+        _ray_use_atom=atom,
+        _ray_use_vllm=not atom,
         _ray_vllm_engine=SimpleNamespace(
             enable_sleep=True,
             wake=lambda tags=None: calls.append(("wake", tuple(tags or ()))),
@@ -631,7 +634,7 @@ def test_ipc_sync_frees_the_export_before_waking_the_kv_cache(monkeypatch) -> No
         ("wake", ("weights",)),
         "recv",
         "send",
-        "free:kv_cache",
+        *(["free:kv_cache"] if atom else []),
         ("wake", ("kv_cache",)),
     ]
 
@@ -1122,6 +1125,135 @@ def test_atom_tp2_rejects_trainer_fp8_before_starting_receivers(
         trainer._sync_weights_ipc()
 
 
+@pytest.mark.parametrize(
+    ("dp", "override", "separated", "reject"),
+    [
+        (2, None, False, True),
+        (1, 2, False, True),
+        (2, 1, False, False),
+        (2, None, True, False),
+    ],
+)
+def test_atom_colocated_dp_after_engine_overrides(
+    monkeypatch, dp, override, separated, reject
+):
+    from atomrl.engine.inference.atom_ray_server import ATOMReplicaManager
+
+    trainer = _force_on_policy_trainer()
+    trainer._actor_wg = SimpleNamespace(num_workers=4)
+    trainer._rollout_wg = SimpleNamespace(num_workers=4) if separated else None
+    gen = trainer.config.policy.generation
+    gen.atom_cfg.data_parallel_size = dp
+    if override is not None:
+        gen.atom_cfg.engine_kwargs = {"data_parallel_size": override}
+
+    class CreatingReplicas(Exception):
+        pass
+
+    def create(manager):
+        assert manager.data_parallel_size == (override or dp)
+        raise CreatingReplicas
+
+    monkeypatch.setattr(ATOMReplicaManager, "create", create)
+    expected = (
+        pytest.raises(ValueError, match="data_parallel_size")
+        if reject
+        else pytest.raises(CreatingReplicas)
+    )
+    with expected:
+        trainer._setup_ray_atom_rollout("model", gen.vllm_cfg, gen.atom_cfg)
+
+
+@pytest.mark.parametrize("path", ["fifo", "engine", "ray_http"])
+@pytest.mark.parametrize("legacy", [True, False])
+def test_atom_sync_refuses_trainer_fp8_at_setup(path, legacy):
+    from atomrl.core.config import WeightSyncConfig
+
+    trainer = _force_on_policy_trainer(**{"algorithm.force_on_policy_ratio": False})
+    trainer.config.policy.generation_backend = "atom"
+    trainer.config.policy.generation.atom_cfg.transport = path
+    trainer._use_ray_controller = path != "engine"
+    cfg = trainer.config
+    cfg.weight_sync = WeightSyncConfig(
+        fp8_quantize=legacy, fp8_quantization_location=None if legacy else "trainer"
+    )
+    with pytest.raises(ValueError, match="trainer.*FP8"):
+        check_setup(cfg, trainer._trainer_path)
+    cfg.weight_sync.enabled = False
+    check_setup(cfg, trainer._trainer_path)
+    cfg.weight_sync = WeightSyncConfig(fp8_quantization_location="inference")
+    check_setup(cfg, trainer._trainer_path)
+    cfg.policy.generation_backend = "vllm"
+    cfg.weight_sync.fp8_quantization_location = "trainer"
+    check_setup(cfg, trainer._trainer_path)
+
+
+@pytest.mark.parametrize("discount", [1.0, 0.5])
+def test_native_reinforce_rewards_skip_holes_and_empty_rows(discount):
+    from atomrl.algorithms.grpo import GRPOAlgorithm
+    from atomrl.core.protocol import DataProto
+
+    trainer = _force_on_policy_trainer(**{"algorithm.force_on_policy_ratio": False})
+    cfg = trainer.config
+    cfg.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs = True
+    cfg.algorithm.adv_estimator = "reinforce_plus_plus"
+    cfg.algorithm.ppo.discount = discount
+    bad = float("nan")
+    tensors = trainer._rollout_batch_tensors(
+        sequences=torch.ones(4, 4, dtype=torch.long),
+        seq_mask=torch.ones(4, 4),
+        prompt_lengths=[1] * 4,
+        response_mask=torch.ones(4, 3, dtype=torch.long),
+        old_log_probs=torch.full((4, 3), -1.0),
+        ref_log_probs=None,
+        rewards=torch.tensor([1.0, 2.0, 9.0, 0.0]),
+        rollout_lp=torch.tensor(
+            [[bad, -1.0, bad], [-1.0, bad, -1.0], [bad] * 3, [-1.0] * 3]
+        ),
+        rollout_ragged={},
+    )
+    batch = GRPOAlgorithm(cfg).compute_advantages(DataProto(tensors=tensors))
+    valid = torch.tensor([[0, 1, 0], [1, 0, 1], [0, 0, 0], [1, 1, 1]], dtype=torch.bool)
+    assert torch.equal(batch["response_mask"].bool(), valid)
+    returns = torch.tensor([1.0, 2.0 * discount, 2.0, 0.0, 0.0, 0.0])
+    expected = torch.zeros(4, 3)
+    expected[valid] = (returns - returns.mean()) / returns.std()
+    torch.testing.assert_close(batch["advantages"], expected)
+    logits = torch.zeros_like(expected, requires_grad=True)
+    (-(logits.exp() * batch["advantages"]).sum()).backward()
+    torch.testing.assert_close(logits.grad, -expected)
+
+
+@pytest.mark.parametrize("role", ["actor", "actor+ref", "atom"])
+def test_explicit_rdma_launch_overrides_inherited_network(role):
+    from atomrl.insight.api.launch import LaunchPatch, WorkerSpec, apply_patch
+
+    trainer = _force_on_policy_trainer()
+    cfg = trainer.config.weight_sync
+    cfg.rdma.interface = "ens3"
+    cfg.rdma.hca = "=ionic_1:1"
+    cfg.rdma.gid_index = 4
+    cfg.rdma.gdr_mode = "required"
+    hook = SimpleNamespace(
+        prepare_worker=lambda spec: LaunchPatch(env={"KEEP": "ok"}, graceful_exit_s=3)
+    )
+    trainer.launch_hook = hook
+    inherited = {"NCCL_IB_HCA": "mlx5_0", "NCCL_IB_DISABLE": "1"}
+    spec = WorkerSpec(role=role, rank=0, env=inherited)
+    assert trainer._weight_sync_launch_hook() is hook
+    cfg.backend = "rdma"
+    patch = trainer._weight_sync_launch_hook().prepare_worker(spec)
+    assert patch.graceful_exit_s == 3
+    assert apply_patch({"env_vars": inherited}, patch)["env_vars"] == {
+        "NCCL_IB_DISABLE": "0",
+        "NCCL_IB_HCA": "=ionic_1:1",
+        "NCCL_SOCKET_IFNAME": "ens3",
+        "NCCL_IB_GID_INDEX": "4",
+        "NCCL_NET_GDR_LEVEL": "PHB",
+        "KEEP": "ok",
+    }
+
+
 def test_atom_wake_budget_respects_the_engine_tp_override(tmp_path) -> None:
     trainer = _force_on_policy_trainer()
     trainer._ray_use_atom = True
@@ -1131,7 +1263,8 @@ def test_atom_wake_budget_respects_the_engine_tp_override(tmp_path) -> None:
     gen.atom_cfg.tensor_parallel_size = 1
     gen.atom_cfg.engine_kwargs = {"tensor_parallel_size": 2}
     bucket = gen.vllm_cfg.update_weights_bucket_megabytes << 20
-    assert trainer._atom_weight_wake_bytes() == 500 + 2 * bucket + (8 << 30)
+    trainer._actor_wg = SimpleNamespace(execute_all_sync=lambda method: [256])
+    assert trainer._atom_weight_wake_bytes() == 500 + 4 * bucket + (8 << 30)
 
 
 @pytest.mark.parametrize(

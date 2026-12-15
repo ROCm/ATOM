@@ -1430,9 +1430,9 @@ deployment above uses vLLM + RCCL/RoCE RDMA.
 
 ### A.1 Scope and limitations
 
-`policy.generation_backend: atom` uses `ATOMReplicaManager`.
+Ray uses `ATOMReplicaManager` with `policy.generation_backend: atom` and `policy.generation.atom_cfg.transport: ray_http`. The default `fifo` transport uses `AtomEngine`.
 
-- For colocated replicas, `weight_sync.backend: auto` uses ZMQ CUDA-IPC when the replica count times TP equals the actor count. Eight actors can serve eight TP=1 replicas or four TP=2 replicas. A mismatched colocated layout falls back to local safetensors.
+- Colocated replicas require internal DP=1. Setup rejects an actor count that is not divisible by TP. Eight actors can serve eight TP=1 replicas or four TP=2 replicas. The `auto` backend uses ZMQ CUDA-IPC.
 - Each ATOM replica exposes one receiver. The actor on its first GPU sends buckets while the other actors still participate in weight gathering. The replica distributes each bucket across its GPUs.
 - For separate training and rollout workers, explicitly select `shared_folder` with a directory accessible to both groups, or select `rdma` with an engine that supports the RDMA weight receiver. The cross-node `auto` fallback needs HTTP reload, which the ATOM manager does not implement.
 - Send weights to ATOM without trainer-side FP8 quantization. Configure online quantization on the rollout side if needed.
@@ -1560,6 +1560,8 @@ policy:
       attention_backend: flash
   generation:
     atom_cfg:
+      transport: ray_http
+      data_parallel_size: 1
       tensor_parallel_size: 2
       expert_parallel_size: 1
       kv_cache_dtype: fp8
@@ -1645,6 +1647,8 @@ export LOG=/runtime/logs/qwen3-30b-a3b-atom-smoke3.log
 export CKPT_DIR=/runtime/ckpts/qwen3-30b-a3b-atom-smoke3
 export WEIGHT_SYNC_BACKEND=auto
 export RESUME_OVERRIDE=false
+# Disable expandable segments for IPC on this ROCm stack.
+export PYTORCH_ALLOC_CONF="" PYTORCH_CUDA_ALLOC_CONF=""
 
 bash /workspace/ATOM/atomrl/examples/GRPO/run_grpo.sh
 '

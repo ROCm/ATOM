@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-import sys
+import json
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -141,23 +141,65 @@ def test_sft_refuses_overlap(monkeypatch):
 
 
 @pytest.mark.parametrize("overlap", [True, False])
-def test_native_schedule_uses_ddp_no_sync_only_with_overlap(monkeypatch, overlap):
-    # MoE, PP and CP use Megatron's schedule instead of the base update loop.
-    # Its no_sync_func brackets every backward except the last microbatch's.
-    monkeypatch.setitem(
-        sys.modules,
-        "megatron.core.distributed",
-        SimpleNamespace(finalize_model_grads=lambda *_: None),
+def test_native_schedule_uses_ddp_no_sync_only_with_overlap(
+    monkeypatch, tmp_path, overlap
+):
+    pytest.importorskip("megatron.core", exc_type=ImportError)
+    from atomrl.engine.training import megatron_native_engine as native
+    from megatron.core import (
+        distributed,
+        optimizer,
+        optimizer_param_scheduler,
+        parallel_state,
     )
-    eng = object.__new__(MegatronNativeEngine)
-    eng._ddp = _DDP()
-    eng._overlap_grad_reduce = overlap
-    eng._tfcfg = SimpleNamespace(no_sync_func=None)
-    eng.optimizer = SimpleNamespace(scale_loss=lambda loss: loss)
+    from megatron.core.models.gpt import gpt_layer_specs, gpt_model
+    from megatron.core.tensor_parallel import random
+
+    # Exercise the config-to-DDP transition without a device or process group.
+    config = {
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "hidden_size": 4,
+        "intermediate_size": 8,
+        "vocab_size": 8,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    options = {"overlap_grad_reduce": overlap}
+    eng = MegatronNativeEngine({}, options, {}, str(tmp_path))
+    model = torch.nn.Linear(4, 4)
+    monkeypatch.setattr(model, "cuda", lambda: model)
+    for name in ("is_initialized", "is_pipeline_first_stage", "is_pipeline_last_stage"):
+        monkeypatch.setattr(parallel_state, name, lambda: True)
+    monkeypatch.setattr(random, "model_parallel_cuda_manual_seed", lambda seed: None)
+    monkeypatch.setattr(gpt_model, "GPTModel", lambda **kw: model)
+    monkeypatch.setattr(
+        gpt_layer_specs, "get_gpt_layer_with_transformer_engine_spec", lambda **kw: None
+    )
+    monkeypatch.setattr(native, "load_hf_safetensors", lambda path: {})
+    monkeypatch.setattr(native, "hf_to_megatron", lambda *a, **kw: model.state_dict())
+    monkeypatch.setattr(eng, "_rank", lambda: 0)
+    monkeypatch.setattr(eng, "get_data_parallel_size", lambda: 1)
+
+    def ddp(*, ddp_config, **kwargs):
+        assert ddp_config.overlap_grad_reduce is overlap
+        return _DDP()
+
+    monkeypatch.setattr(distributed, "DistributedDataParallel", ddp)
+    monkeypatch.setattr(optimizer, "OptimizerConfig", SimpleNamespace)
+    monkeypatch.setattr(
+        optimizer,
+        "get_megatron_optimizer",
+        lambda *a, **kw: SimpleNamespace(scale_loss=lambda loss: loss),
+    )
+    monkeypatch.setattr(
+        optimizer_param_scheduler, "OptimizerParamScheduler", lambda *a, **kw: object()
+    )
+    eng.initialize()
     eng._pp_setup_config()
 
     if not overlap:
-        assert eng._tfcfg.no_sync_func is None
+        assert getattr(eng._tfcfg, "no_sync_func", None) is None
         return
     assert eng._tfcfg.no_sync_func is not None
     with eng._tfcfg.no_sync_func():

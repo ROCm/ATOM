@@ -151,7 +151,8 @@ def test_sink_local_stage_is_drained_one_tensor_at_a_time(monkeypatch):
     assert [name for name, _ in items] == ["b", "c"]
 
 
-def test_packed_export_delivery(monkeypatch):
+@pytest.mark.parametrize("budget_mb,large", [(1, False), (0, False), (1, True)])
+def test_packed_export_delivery(monkeypatch, budget_mb, large):
     from atomrl.engine.training import model_specs
     from atomrl.workers.actor_worker import AtomActorWorker
 
@@ -160,6 +161,8 @@ def test_packed_export_delivery(monkeypatch):
         [(f"{r}.a", torch.tensor([r + 1.0])), (f"{r}.b", torch.tensor([3 + r, 5 + r]))]
         for r in range(2)
     ]
+    if large:
+        stage[1].insert(0, ("large", torch.arange(262145, dtype=torch.float32)))
     meta = [[(k, t.shape, t.dtype) for k, t in row] for row in stage]
     rank = 1
     mpu = SimpleNamespace(
@@ -187,12 +190,14 @@ def test_packed_export_delivery(monkeypatch):
     wire = []
 
     def send(t, dst, group):
-        assert dst == 0 and t.dtype == torch.uint8
+        assert dst == 0 and rank == 1
         wire.append(t.clone())
 
     def receive(t, src, group):
-        assert src == 1
-        t.copy_(wire[0])
+        assert src == 1 and rank == 0
+        sent = next(incoming)
+        assert t.shape == sent.shape and t.dtype == sent.dtype
+        t.copy_(sent)
 
     monkeypatch.setattr(eng.dist, "send", send)
     monkeypatch.setattr(eng.dist, "recv", receive)
@@ -201,7 +206,7 @@ def test_packed_export_delivery(monkeypatch):
     engine.module = object()
     engine._dims = None
     engine._spec = model_specs.QWEN3_DENSE
-    engine._agreed_export_limits_mb = lambda: (0, 1)
+    engine._agreed_export_limits_mb = lambda: (0, budget_mb)
     engine._stage_plan = lambda stack: stage[rank]
     engine._stage_metadata = lambda recipes: meta[rank]
     engine._stage_named_params = iter
@@ -210,10 +215,13 @@ def test_packed_export_delivery(monkeypatch):
     worker._broadcast_weights_rdma = lambda params, *args: list(params)
     worker.rank = rank
     assert worker.send_weights_rdma(version=1, bucket_size_mb=1) == {"writer": False}
-    assert len(wire) == 1
+    assert len(wire) == (2 if large or budget_mb == 0 else 1)
+    incoming = iter(wire)
     worker.rank = rank = 0
     received = worker.send_weights_rdma(version=1, bucket_size_mb=1)
     assert not hasattr(engine, "export_sink_rank")
+    assert next(incoming, None) is None
+    incoming = iter(wire)
     broadcasts = []
 
     def broadcast(t, src, group):
@@ -224,7 +232,8 @@ def test_packed_export_delivery(monkeypatch):
     monkeypatch.setattr(eng.dist, "broadcast", broadcast)
     stream, _ = engine.get_per_tensor_param(consumer_ranks={0})
     delivered = list(stream)
-    assert broadcasts == [0, 1]
+    assert broadcasts == [0] * (1 if budget_mb else 2) + [1] * len(wire)
+    assert next(incoming, None) is None
     for actual in (received, delivered):
         for (k, t), (name, expected) in zip(actual, stage[0] + stage[1], strict=True):
             assert k == name and t.dtype == expected.dtype

@@ -380,16 +380,14 @@ def compute_reinforce_plus_plus_advantage(
 
     gamma = float(config.algorithm.ppo.discount)
 
-    # Scatter scalar rewards to last response token
-    token_rewards = _scalar_rewards_to_token_rewards(rewards, response_mask)
-
-    # Compute discounted returns by reverse iteration over response tokens
-    b, t = token_rewards.shape
-    returns = torch.zeros_like(token_rewards)
-    running = torch.zeros(b, device=token_rewards.device, dtype=token_rewards.dtype)
-    for step in range(t - 1, -1, -1):
-        running = token_rewards[:, step] + gamma * running * response_mask_f[:, step]
-        returns[:, step] = running
+    # Start with the terminal reward. A hole in the response (e.g. a
+    # filtered log-prob) neither receives a return nor advances the discount.
+    returns = rewards.new_zeros(response_mask.shape)
+    running = rewards
+    for step in range(response_mask.size(1) - 1, -1, -1):
+        valid = response_mask[:, step]
+        returns[:, step] = torch.where(valid, running, 0.0)
+        running = torch.where(valid, gamma * running, running)
 
     # Apply masked whitening (zero-mean, unit-var within response_mask)
     advantages = _masked_whiten(returns, response_mask_f, shift_mean=True)

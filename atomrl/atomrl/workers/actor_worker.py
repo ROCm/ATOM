@@ -124,24 +124,6 @@ def _warn_vram_fallback() -> None:
     )
 
 
-def _drop_rope_tables() -> None:
-    """Empty Megatron's per-length RoPE table cache before giving memory back.
-
-    Dynamic microbatches populate Megatron's per-length LRU cache. A small
-    live table can pin an entire allocator segment after training. Clearing
-    the cache releases it and the next forward recomputes the same table.
-    """
-    try:
-        from megatron.core.models.common.embeddings.rotary_pos_embedding import (
-            RotaryEmbedding,
-        )
-    except ImportError:
-        return
-    clear = getattr(RotaryEmbedding.forward, "cache_clear", None)
-    if clear is not None:
-        clear()
-
-
 class AtomActorWorker(BaseWorker):
     """Trainable policy worker using the Engine abstraction layer.
 
@@ -912,6 +894,16 @@ class AtomActorWorker(BaseWorker):
             torch.cuda.reset_peak_memory_stats()
         return True
 
+    def atom_export_size(self) -> int | None:
+        """Bound the ATOM sender bucket without consuming the export."""
+        try:
+            return self._engine.largest_export_tensor_bytes(
+                os.environ.get("ATOMRL_SYNC_FP32") == "1"
+            )
+        except (NotImplementedError, RuntimeError):
+            # Without a size bound, wait for the complete allocator release.
+            return None
+
     def free_cached_memory(
         self, need_free_bytes: float | None = None, drain: bool = False
     ) -> dict[str, float]:
@@ -936,7 +928,9 @@ class AtomActorWorker(BaseWorker):
         free_before, total = (float(x) for x in torch.cuda.mem_get_info())
         if used_before is not None and not drain:
             self._vram_count_offset = used_before - (total - free_before)
-        _drop_rope_tables()
+        engine = getattr(self, "_engine", None)
+        if engine is not None:
+            engine.release_runtime_caches()
         gc.collect()
         torch.cuda.empty_cache()
         after = float(torch.cuda.memory_reserved())

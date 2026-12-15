@@ -1406,9 +1406,9 @@ examples/GRPO/configs/grpo_qwen3_30b_a3b_vllm_ep8_longrun.yaml
 
 ### A.1 支持范围和限制
 
-`policy.generation_backend: atom` 使用 `ATOMReplicaManager`。
+Ray 使用 `policy.generation_backend: atom` 和 `policy.generation.atom_cfg.transport: ray_http` 时才创建 `ATOMReplicaManager`。默认的 `fifo` 使用 `AtomEngine`。
 
-- 同机部署且副本数乘以 TP 等于 actor 数时，`weight_sync.backend: auto` 使用 ZMQ CUDA-IPC。8 个 actor 可以对应 8 个 TP=1 副本或 4 个 TP=2 副本。布局不匹配时，同机部署回退到本地 safetensors。
+- 同卡部署需要副本内部 DP=1，actor 数必须能被 TP 整除，否则启动失败。8 个 actor 可以对应 8 个 TP=1 副本或 4 个 TP=2 副本。`weight_sync.backend: auto` 使用 ZMQ CUDA-IPC。
 - 每个 ATOM 副本只有一个接收端。副本首卡上的 actor 负责发送，其他 actor 仍参与权重收集。副本将每个桶分发到本组的 GPU。
 - 训练和生成分开部署时，显式选择 `shared_folder` 并挂载双方可见的目录，或在支持 RDMA 权重接收的引擎上显式选择 `rdma`。跨节点的 `auto` 回退路径需要 HTTP 重载接口，ATOM 管理器没有该接口。
 - ATOM 接收未经训练端 FP8 量化的权重。如需在线量化，请在生成端配置。
@@ -1532,6 +1532,8 @@ policy:
       attention_backend: flash
   generation:
     atom_cfg:
+      transport: ray_http
+      data_parallel_size: 1
       tensor_parallel_size: 2
       expert_parallel_size: 1
       kv_cache_dtype: fp8
@@ -1615,6 +1617,8 @@ export LOG=/runtime/logs/qwen3-30b-a3b-atom-smoke3.log
 export CKPT_DIR=/runtime/ckpts/qwen3-30b-a3b-atom-smoke3
 export WEIGHT_SYNC_BACKEND=auto
 export RESUME_OVERRIDE=false
+# 此 ROCm 环境使用 IPC 时，关闭可扩展内存段，避免导出不兼容的句柄。
+export PYTORCH_ALLOC_CONF="" PYTORCH_CUDA_ALLOC_CONF=""
 
 bash /workspace/ATOM/atomrl/examples/GRPO/run_grpo.sh
 '

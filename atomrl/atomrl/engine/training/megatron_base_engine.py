@@ -254,12 +254,33 @@ def check_main_params_match_model(
     )
 
 
+def drop_rope_tables() -> None:
+    """Empty Megatron's per-length RoPE table cache before giving memory back.
+
+    Dynamic microbatches populate Megatron's per-length LRU cache. A small
+    live table can pin an entire allocator segment after training. Clearing
+    the cache releases it and the next forward recomputes the same table.
+    """
+    try:
+        from megatron.core.models.common.embeddings.rotary_pos_embedding import (
+            RotaryEmbedding,
+        )
+    except ImportError:
+        return
+    clear = getattr(RotaryEmbedding.forward, "cache_clear", None)
+    if clear is not None:
+        clear()
+
+
 class MegatronBaseEngine(BaseEngine):
     """Shared implementation for concrete Megatron-Core engines."""
 
     # Set by snapshot_reference_weights; overlap_param_gather by a subclass.
     _reference_weights: dict[str, torch.Tensor] | None = None
     _overlap_param_gather: bool = False
+
+    def release_runtime_caches(self) -> None:
+        drop_rope_tables()
 
     def largest_export_tensor_bytes(self, keep_fp32: bool = False) -> int:
         return self._recorded_export_tensor_bytes(keep_fp32)

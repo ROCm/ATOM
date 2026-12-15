@@ -125,6 +125,9 @@ class BaseEngine:
 
     _export_sizes: tuple[int, int] | None = None
 
+    def release_runtime_caches(self) -> None:
+        """Drop optional engine caches before the actor releases device memory."""
+
     def largest_export_tensor_bytes(self, keep_fp32: bool = False) -> int:
         """Bytes of the largest tensor ``get_per_tensor_param`` hands out, FP32
         counted as the BF16 it is sent as unless ``keep_fp32``: the floor of a

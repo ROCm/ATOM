@@ -733,10 +733,43 @@ def test_without_the_option_a_nonfinite_gradient_is_applied() -> None:
     assert engine._skip_metrics() == {}
 
 
-def test_the_pipeline_update_steps_through_the_guard() -> None:
-    source = inspect.getsource(MegatronNativeEngine._pp_update_policy)
-    assert "self._step_optimizer()" in source
-    assert "self.optimizer.step()" not in source
+@pytest.mark.parametrize("last", [True, False])
+def test_the_pipeline_update_steps_through_the_guard(monkeypatch, last):
+    grad = torch.zeros(1)
+    base, steps, sched = _stepping_engine(True, grad)
+    engine = object.__new__(MegatronNativeEngine)
+    engine.__dict__.update(vars(base))
+    engine._pp_cfg_ready = True
+    engine._r3_enabled = False
+    engine._is_last_stage = last
+    engine._is_moe = False
+    engine._cp = 1
+    engine.module = torch.nn.Linear(1, 1)
+    engine._ddp.zero_grad_buffer = lambda: grad.zero_()
+    engine.optimizer.zero_grad = lambda: None
+    engine.get_data_parallel_size = lambda: 1
+    engine._collect_rows = lambda *args: [(0, 0, 2)]
+    engine._build_microbatches = lambda *args: [{}]
+    engine._pad_mbs_for_ep = lambda mbs: mbs
+    engine._nan_scan = lambda losses: None
+    values = iter([float("nan"), 0.25])
+
+    def schedule(**kwargs):
+        grad.fill_(next(values))
+        return []
+
+    monkeypatch.setitem(
+        sys.modules,
+        "megatron.core.pipeline_parallel",
+        SimpleNamespace(get_forward_backward_func=lambda: schedule),
+    )
+    batch = SimpleNamespace(
+        batch_size=1, meta={}, tensors={"input_ids": torch.ones(1, 2)}
+    )
+    assert engine._pp_update_policy(batch)["nonfinite_update_skipped"] == 1.0
+    assert (steps, sched) == ([], [])
+    assert engine._pp_update_policy(batch)["nonfinite_update_skipped"] == 0.0
+    assert (steps, sched) == ([1], [1])
 
 
 def test_reference_forward_needs_a_snapshot() -> None:

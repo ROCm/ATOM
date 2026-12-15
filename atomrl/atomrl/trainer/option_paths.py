@@ -193,6 +193,16 @@ def check_setup(cfg: AtomRLConfig, path: TrainerPath) -> None:
     KL to its loss (``kl_coeff`` above 0), a ``kl_penalty`` that loss cannot
     form."""
     refuse_unhonoured(cfg, path)
+    if (
+        path.trainer == "rl"
+        and cfg.policy.generation_backend.lower() == "atom"
+        and cfg.weight_sync.enabled
+        and cfg.weight_sync.resolve_fp8_quantize()
+    ):
+        raise ValueError(
+            "ATOM weight sync does not support trainer-side FP8 quantization. "
+            "Use inference-side quantization or a supported vLLM FP8 rollout."
+        )
     if cfg.algorithm.reference_kl_coeff > 0.0:
         from atomrl.algorithms.loss_functions import reference_kl_kind
 
