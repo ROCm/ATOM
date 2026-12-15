@@ -230,10 +230,10 @@ FIXED_SAMPLING = {
 def validate_fixed_sampling(request: ChatCompletionRequest) -> None:
     for name, (low, high) in FIXED_SAMPLING.items():
         value = getattr(request, name)
-        if name in request.model_fields_set and value is not None:
-            if not low <= value <= high:
-                allowed = low if low == high else f"in [{low}, {high}]"
-                raise ValueError(f"{name} must be {allowed} here, got {value}")
+        set_by_client = name in request.model_fields_set and value is not None
+        if set_by_client and not low <= value <= high:
+            allowed = low if low == high else f"in [{low}, {high}]"
+            raise ValueError(f"{name} must be {allowed} here, got {value}")
 
 
 def validate_chat_request(request: ChatCompletionRequest) -> None:

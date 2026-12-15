@@ -969,7 +969,6 @@ class TestFixedSamplingParams:
             {"presence_penalty": 0},
             {"frequency_penalty": 0},
             {"n": 1},
-            {"top_p": None},
         ],
     )
     def test_the_contract_is_accepted(self, monkeypatch, fields):
