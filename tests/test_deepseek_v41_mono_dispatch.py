@@ -650,7 +650,8 @@ def test_only_mega_reads_routed_experts_outside_the_parameters():
     layer = SimpleNamespace(**{n: object() for n in names + mega})
     # the other MXFP4 paths read the parameters, as before
     assert Mxfp4MoEMethod.routed_expert_copies(None, layer) == {}
-    copies = MegaMxfp4MoEMethod.routed_expert_copies(None, layer)
+    method = MegaMxfp4MoEMethod.__new__(MegaMxfp4MoEMethod)
+    copies = method.routed_expert_copies(layer)
     assert copies == {n: getattr(layer, m) for n, m in zip(names, mega)}
 
 

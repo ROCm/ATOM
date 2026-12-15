@@ -306,8 +306,9 @@ def attach_mega_shared_expert(
     Only for a target layer (a DSpark / MTP draft layer keeps its shared
     expert) at TP 1 whose shared expert runs on the routed stream, and only
     where every routed call of the layer reaches ``run_mega_moe`` on this
-    rank's own rows with nothing reduced after it: the Mega method, no
-    comm-fused or sequence-parallel MegaMoE, no reduction after the combine
+    rank's own rows with nothing reduced after it: the Mega method within a
+    node (MegaMoEInternode takes no shared expert), no comm-fused or
+    sequence-parallel MegaMoE, no reduction after the combine
     (``FusedMoE.combine_output_is_reduced``); only with an AITER that takes
     ``shared_in``; and only for weights in the layout AITER reads (a warning,
     once per reason, where they are not).
@@ -323,7 +324,7 @@ def attach_mega_shared_expert(
         or tp_size != 1
         or use_dual_stream
         or not isinstance(layer.quant_method, MegaMxfp4MoEMethod)
-        or not layer.quant_method.routed_call_adds_shared_expert
+        or layer.quant_method.internode
         or layer._comm_fused_moe is not None
         or sp_is_enabled()
         or layer.combine_output_is_reduced()
@@ -923,7 +924,9 @@ def run_mega_moe(
 
 
 class MegaFusedExperts:
-    """MegaMoE as a whole-pipeline ``fused_experts`` backend.
+    """MegaMoE as a whole-pipeline ``fused_experts`` backend: AITER MegaMoEV2
+    within a node, MegaMoEInternode on two-node EP16 (``internode``,
+    ``megamoe_internode_experts``).
 
     Mega owns dispatch + GEMM1 + activation + GEMM2 + combine, so it replaces
     the entire modular kernel rather than plugging into its prepare/finalize
@@ -951,10 +954,12 @@ class MegaFusedExperts:
         inter_dim: int,
         mtpr: int,
         quant: str = "a8w4",
+        internode: bool = False,
     ) -> None:
-        # MegaMoEV2's GEMMs take no bias (`build_mega_weights` and
-        # `run_mega_moe` read no w13_bias / w2_bias), so a biased layer would
-        # run with its biases dropped. Refused here, at load, before any build.
+        # MegaMoE's GEMMs take no bias (`build_mega_weights` /
+        # `build_internode_weights` read no w13_bias / w2_bias), so a biased
+        # layer would run with its biases dropped. Refused here, at load,
+        # before any build.
         if getattr(layer, "has_bias", False) or any(
             getattr(layer, name, None) is not None for name in ("w13_bias", "w2_bias")
         ):
@@ -969,6 +974,19 @@ class MegaFusedExperts:
         self._mtpr = mtpr
         self._quant = quant
         self._route: MegaRoute | None = None
+        self._internode = None
+        if internode:
+            from atom.model_ops.fused_moe.megamoe_internode_experts import (
+                InternodeMegaMoE,
+            )
+
+            self._internode = InternodeMegaMoE(
+                layer,
+                model_dim=model_dim,
+                inter_dim=inter_dim,
+                max_tokens=mtpr,
+                quant=quant,
+            )
 
     def __call__(
         self,
@@ -983,25 +1001,38 @@ class MegaFusedExperts:
         apply_router_weight_on_input: bool = False,
         expert_map: torch.Tensor | None = None,
         x_scale: torch.Tensor | None = None,
+        moe_extra_args: dict | None = None,
         **_ignored,
     ) -> torch.Tensor:
         from aiter import ActivationType
 
         # The method declares no routed-rows wire: MegaMoE quantizes bf16 rows.
-        assert x_scale is None, "MegaMoE takes bf16 rows, not pre-quantized ones"
+        if x_scale is not None:
+            raise NotImplementedError("MegaMoE takes bf16 rows, not pre-quantized ones")
         if apply_router_weight_on_input:
             raise NotImplementedError(
                 "mega does not support apply_router_weight_on_input=True"
-            )
-        acts = {ActivationType.Silu: "silu", ActivationType.Swiglu: "swigluoai"}
-        if activation is not None and activation not in acts:
-            raise NotImplementedError(
-                f"mega runs SiLU or SwiGLU-OAI gating; got activation={activation}"
             )
         # w1/w2 are the emptied AITER staging buffers -- mega reads layer._mega_*.
         # expert_map is intentionally unused: Mega consumes backend dispatch ids,
         # while expert_map belongs to EPLB's routed physical space.
         del w1, w2, expert_map
+
+        if self._internode is not None:
+            return self._internode.forward(
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                experts=global_num_experts,
+                activation=activation,
+                moe_extra_args=moe_extra_args,
+            )
+
+        acts = {ActivationType.Silu: "silu", ActivationType.Swiglu: "swigluoai"}
+        if activation is not None and activation not in acts:
+            raise NotImplementedError(
+                f"mega runs SiLU or SwiGLU-OAI gating; got activation={activation}"
+            )
 
         local_weight_experts = int(self._layer._mega_w1.shape[0])
         if local_weight_experts != self._layer.local_num_experts:

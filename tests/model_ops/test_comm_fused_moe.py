@@ -1533,6 +1533,23 @@ _V4_PRO_LAYOUT = {
 }
 
 
+def _mega_topology(monkeypatch, moe_ops, *, two_node):
+    """`mega` under EP on one node (EP8) or on two (EP16, gfx950)."""
+    monkeypatch.setattr(
+        importlib.import_module("atom.config"), "_runs_internode_mega", lambda: True
+    )
+    config = SimpleNamespace(
+        moe_backend="mega",
+        enable_expert_parallel=True,
+        sequence_parallel_size=1,
+        fake_eplb=False,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=16 if two_node else 8, data_parallel_size_local=8
+        ),
+    )
+    monkeypatch.setattr(moe_ops, "get_current_atom_config", lambda: config)
+
+
 @pytest.mark.parametrize("fused", [False, True])
 def test_mega_method_refuses_a_concurrent_shared_stream_on_a_fused_route(
     monkeypatch, atom_modules, fused
@@ -1697,6 +1714,7 @@ def test_experts_quantizing_online_into_mega_answer_by_the_mega_method(
     """NVFP4 / BF16 experts that `_online_quant` switches to the Mega method
     answer by it at model init, not by the source method they still hold."""
     moe_ops = atom_modules.moe
+    _mega_topology(monkeypatch, moe_ops, two_node=False)
     queried = _stub_fused_route_query(monkeypatch, fused)
     source = object.__new__(moe_ops.Nvfp4MoEMethod)
     experts = SimpleNamespace(
@@ -1716,9 +1734,10 @@ def test_experts_quantizing_online_into_mega_answer_by_the_mega_method(
 def test_experts_quantizing_online_into_internode_mega_keep_one_stream(
     monkeypatch, atom_modules, fused
 ):
-    """Internode MegaMoE answers by its own method, whatever the single-node
-    fused-route query would say."""
+    """The Mega method keeps one stream on two-node EP16 (MegaMoEInternode),
+    whatever the single-node fused-route query would say."""
     moe_ops = atom_modules.moe
+    _mega_topology(monkeypatch, moe_ops, two_node=True)
     queried = _stub_fused_route_query(monkeypatch, fused)
     experts = SimpleNamespace(
         quant_method=object.__new__(moe_ops.Nvfp4MoEMethod),
@@ -1726,9 +1745,14 @@ def test_experts_quantizing_online_into_internode_mega_keep_one_stream(
         moe_config=_V4_PRO_MOE,
         hidden_size=7168,
         intermediate_size_per_partition=3072,
-        _online_quant_method_cls=lambda: moe_ops.MegaInternodeMxfp4MoEMethod,
+        _online_quant_method_cls=lambda: moe_ops.MegaMxfp4MoEMethod,
     )
 
+    assert moe_ops.FusedMoE.allows_concurrent_shared_stream.fget(experts) is False
+    method = object.__new__(moe_ops.MegaMxfp4MoEMethod)
+    method.internode = True
+    experts.quant_method = method
+    experts._online_quant_method_cls = lambda: None
     assert moe_ops.FusedMoE.allows_concurrent_shared_stream.fget(experts) is False
     assert queried == []
 
@@ -1741,7 +1765,7 @@ def test_experts_quantizing_online_into_internode_mega_keep_one_stream(
         (True, "fp4x2", True, "mega", None),
         (True, "fp4x2", False, "aiter", "Mxfp4MoEMethod"),
         (True, "fp4x2", False, "mega", "MegaMxfp4MoEMethod"),
-        (True, "fp4x2", False, "mega-two-node", "MegaInternodeMxfp4MoEMethod"),
+        (True, "fp4x2", False, "mega-two-node", "MegaMxfp4MoEMethod"),
     ],
 )
 def test_online_quant_method_class_follows_the_online_switch(

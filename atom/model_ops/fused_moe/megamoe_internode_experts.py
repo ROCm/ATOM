@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""aiter MegaMoEInternode (two-node EP16 fused MoE) as ATOM's routed-experts step.
+"""aiter MegaMoEInternode (two-node EP16 fused MoE) behind ``MegaFusedExperts``.
 
 ``moe_backend="mega"`` on two-node EP16 replaces dispatch + GEMM1 + activation + GEMM2 +
 combine of an MXFP4 MoE layer with aiter's ``MegaMoEInternode``, which quantizes
-the bf16 rows itself in the format ``MegaMxfp4MoEMethod.mega_quant`` picks (A8W4 by
-default, the activations DSv4.1's reference runs).
+the bf16 rows itself in the format ``MegaMxfp4MoEMethod.mega_quant(self.moe)``
+picks (under ``ATOM_MEGA_MOE_QUANT=auto``, the checkpoint's declared expert
+activation quantization -- A8W4 for DSv4.1, A4W4 for checkpoints declaring MXFP4
+activations -- or overridden by ``ATOM_MEGA_MOE_QUANT``).
 
-Capacities. EP ranks agree on the largest configured token budget at startup.
-The prefill capacity rounds that budget up to a power of two, between 32 and
-4096; larger steps are chunked. The scheduler budget also bounds captured
+Capacities. The prefill capacity rounds the scheduler's token budget (the same
+on every rank, as on one node) up to a power of two, between 32 and 4096;
+larger steps are chunked. The scheduler budget also bounds captured
 token rows. Instances are shared by every shape-identical MoE layer (weights
 are bound per call):
 
@@ -37,7 +39,9 @@ from contextlib import ExitStack
 
 import torch
 
+from atom.model_ops.fused_moe.flydsl_mega_experts import _max_tokens_hint
 from atom.model_ops.fused_moe.mega_cco import mega_communicator, register_closer
+from atom.utils import forward_context
 
 logger = logging.getLogger("atom")
 
@@ -52,8 +56,6 @@ _INSTANCES: dict = {}
 # Instance key without the capacity -> the cco communicator all of its
 # capacities allocate on (mega_cco.mega_communicator).
 _COMMUNICATORS: dict = {}
-# This process's token budget -> the budget the EP group agreed on.
-_AGREED_BUDGETS: dict[int, int] = {}
 
 
 def close_internode_instances() -> None:
@@ -64,8 +66,6 @@ def close_internode_instances() -> None:
     _INSTANCES.clear()
     _COMMUNICATORS.clear()
     _CAPACITY_LOGGED.clear()
-    # A rebuilt runner agrees on its budget again, on every rank alike.
-    _AGREED_BUDGETS.clear()
     if instances:
         logger.info("[MEGA-INTERNODE] closing %d cached capacities", len(instances))
     with ExitStack() as cleanup:
@@ -88,10 +88,10 @@ def build_internode_weights(layer) -> None:
             f"{layer.local_num_experts}"
         )
     (
-        layer._mi_w1,
-        layer._mi_w1_scale,
-        layer._mi_w2,
-        layer._mi_w2_scale,
+        layer._mega_w1,
+        layer._mega_w1_scale,
+        layer._mega_w2,
+        layer._mega_w2_scale,
     ) = MegaMoEInternode.prepare_weights(
         layer.w13_weight.data,
         layer.w13_weight_scale.data,
@@ -131,6 +131,7 @@ def _communicator(family, capacities, *, model_dim, inter_dim, experts, topk, qu
         )
         for mtpr in capacities
     )
+    register_closer(close_internode_instances)
     comm = _COMMUNICATORS[family] = mega_communicator(
         group.device_communicator.get_or_create_all2all_manager("mori_v2"),
         ep_size=world,
@@ -200,10 +201,10 @@ def _get_instance(
                 experts=experts,
                 topk=topk,
                 quant=quant,
-                w1=layer._mi_w1,
-                w1_scale=layer._mi_w1_scale,
-                w2=layer._mi_w2,
-                w2_scale=layer._mi_w2_scale,
+                w1=layer._mega_w1,
+                w1_scale=layer._mega_w1_scale,
+                w2=layer._mega_w2,
+                w2_scale=layer._mega_w2_scale,
                 max_tok_per_rank=mtpr,
                 act=activation,
                 swiglu_limit=swiglu_limit,
@@ -232,55 +233,30 @@ def _run_chunk(inst, layer, x, ids, wts, start, n):
     # Invalid expert IDs are skipped by the operator regardless of their weights.
     # Slicing also handles an empty local chunk without forwarding stale buffer rows.
     end = start + n
-    op.bind_weights(layer._mi_w1, layer._mi_w1_scale, layer._mi_w2, layer._mi_w2_scale)
+    op.bind_weights(
+        layer._mega_w1, layer._mega_w1_scale, layer._mega_w2, layer._mega_w2_scale
+    )
     with torch.inference_mode(False), torch.no_grad():
         return op.forward(x[start:end].contiguous(), wts[start:end], ids[start:end])
 
 
-def _group_rows() -> int:
+def _group_rows(fc=None) -> int:
     """This pass's row count, agreed across ranks (target verify and draft
     passes each use their own), as the single-node Mega path hints it."""
-    from atom.model_ops.fused_moe.flydsl_mega_experts import _max_tokens_hint
-    from atom.utils.forward_context import get_forward_context
-
-    fc = get_forward_context()
+    if fc is None:
+        fc = forward_context.get_forward_context()
     rows = _max_tokens_hint(fc, pcp_merge=False)
     if rows is not None:
         return rows
     return int(fc.dp_metadata.max_tokens_across_dp)
 
 
-def _group_max_tokens(max_tokens: int) -> int:
-    """Agree on the capacity budget before any symmetric operator allocations.
-
-    Runs during weight initialization, before warmup/capture. Even nodes with
-    different scheduler budgets must construct the same sequence of operators.
-    One collective per process: every MoE layer reuses the agreed budget.
-    """
-    agreed = _AGREED_BUDGETS.get(max_tokens)
-    if agreed is not None:
-        return agreed
-    import torch.distributed as dist
-    from aiter.dist.parallel_state import get_ep_group
-
-    group = get_ep_group()
-    budgets = [None] * group.world_size
-    with torch.inference_mode(False):
-        dist.all_gather_object(budgets, max_tokens, group=group.cpu_group)
-    if any(n <= 0 for n in budgets):
-        raise ValueError(f"internode MegaMoE token budgets must be positive: {budgets}")
-    agreed = _AGREED_BUDGETS[max_tokens] = max(budgets)
-    return agreed
-
-
 _CAPACITY_LOGGED: set = set()
 
 
-def _log_capacity(group_rows: int, capacity: int) -> None:
+def _log_capacity(fc, group_rows: int, capacity: int) -> None:
     """Log each (phase, capacity) on rank 0 the first time a step uses it."""
-    from atom.utils.forward_context import get_forward_context
-
-    context = get_forward_context().context
+    context = fc.context
     is_draft = bool(context is not None and context.is_draft)
     key = (is_draft, capacity)
     if key in _CAPACITY_LOGGED:
@@ -296,20 +272,24 @@ def _log_capacity(group_rows: int, capacity: int) -> None:
     )
 
 
-class MegaInternodeFusedExperts:
-    """Whole-pipeline ``fused_experts`` backend (see MegaFusedExperts)."""
+class InternodeMegaMoE:
+    """MegaMoEInternode behind ``MegaFusedExperts`` on two-node EP16: the
+    capacities of one layer and its forward over them."""
 
     def __init__(
         self, layer, *, model_dim: int, inter_dim: int, max_tokens: int, quant: str
     ):
+        if max_tokens <= 0:
+            raise ValueError(
+                f"internode MegaMoE token budget must be positive: {max_tokens}"
+            )
         self._layer = layer
         self._quant = quant
         self._model_dim = model_dim
         self._inter_dim = inter_dim
-        max_tokens = _group_max_tokens(max_tokens)
         # The op takes a power-of-two capacity. Keep the minimum decode
-        # capacity; the larger ones are built only when the group-agreed budget can
-        # reach them. EP keeps rows local and the runner caps graph token rows
+        # capacity; the larger ones are built only when the budget can reach
+        # them. EP keeps rows local and the runner caps graph token rows
         # at this same scheduler budget.
         rounded_tokens = 1 << (max_tokens - 1).bit_length()
         self._prefill_mtpr = min(_PREFILL_MTPR, max(_DECODE_MTPRS[0], rounded_tokens))
@@ -318,28 +298,18 @@ class MegaInternodeFusedExperts:
         # activation parameters reach this backend only through its calls.
         self._instances = None
 
-    def __call__(
+    def forward(
         self,
-        *,
-        hidden_states: torch.Tensor,
-        w1=None,
-        w2=None,
+        x: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
-        global_num_experts: int = -1,
-        activation=None,
-        apply_router_weight_on_input: bool = False,
-        expert_map=None,
-        x_scale=None,
+        *,
+        experts: int,
+        activation,
         moe_extra_args: dict,
-        **_ignored,
     ) -> torch.Tensor:
         from aiter import ActivationType
 
-        if x_scale is not None:
-            raise NotImplementedError("internode MegaMoE takes bf16 rows")
-        if apply_router_weight_on_input:
-            raise NotImplementedError("internode MegaMoE: apply_router_weight_on_input")
         if activation == ActivationType.Situv2:
             act, limit = "situv2", 0.0
             beta = moe_extra_args["beta"]
@@ -354,9 +324,7 @@ class MegaInternodeFusedExperts:
             raise NotImplementedError(
                 f"internode MegaMoE: unsupported activation {activation}"
             )
-        del w1, w2, expert_map
         layer = self._layer
-        x = hidden_states
         rows = int(x.shape[0])
         topk = int(topk_ids.shape[1])
         ids = topk_ids.to(torch.int32).contiguous()
@@ -365,7 +333,7 @@ class MegaInternodeFusedExperts:
             build = {
                 "model_dim": self._model_dim,
                 "inter_dim": self._inter_dim,
-                "experts": global_num_experts,
+                "experts": experts,
                 "topk": topk,
                 "quant": self._quant,
                 "layer": layer,
@@ -382,7 +350,8 @@ class MegaInternodeFusedExperts:
             )
         inst_p, inst_ds = self._instances
 
-        group_rows = _group_rows()
+        fc = forward_context.get_forward_context()
+        group_rows = _group_rows(fc)
         if rows > group_rows:
             raise RuntimeError(
                 f"internode MegaMoE: local rows {rows} > group rows {group_rows}"
@@ -390,12 +359,12 @@ class MegaInternodeFusedExperts:
         out = torch.empty(rows, self._model_dim, dtype=torch.bfloat16, device=x.device)
         for inst_d in inst_ds:
             if group_rows <= inst_d["op"].mtpr:
-                _log_capacity(group_rows, inst_d["op"].mtpr)
+                _log_capacity(fc, group_rows, inst_d["op"].mtpr)
                 res = _run_chunk(inst_d, layer, x, ids, wts, 0, rows)
                 out.copy_(res[:rows])
                 return out
         cap = self._prefill_mtpr
-        _log_capacity(group_rows, cap)
+        _log_capacity(fc, group_rows, cap)
         for c in range((group_rows + cap - 1) // cap):
             start = c * cap
             n = max(0, min(rows - start, cap))

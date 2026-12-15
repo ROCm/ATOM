@@ -3041,14 +3041,25 @@ class Config:
         if self.moe_backend != "mega" or self.sequence_parallel_size > 1:
             return
         if is_internode_mega(self):
+            pc = self.parallel_config
+            tp = self.tensor_parallel_size
+            if self.enable_dp_attention:
+                # Under DP attention, layout_engines folds TP ranks into DP.
+                eff_tp = 1
+                eff_dp = pc.data_parallel_size * tp
+                eff_local = pc.data_parallel_size_local * tp
+            else:
+                eff_tp = tp
+                eff_dp = pc.data_parallel_size
+                eff_local = pc.data_parallel_size_local
             validate_internode_mega_topology(
                 use_ep=self.enable_expert_parallel,
-                tp_size=self.tensor_parallel_size,
+                tp_size=eff_tp,
                 pp_size=self.pipeline_parallel_size,
                 pcp_size=self.prefill_context_parallel_size,
-                dp_size=self.parallel_config.data_parallel_size,
-                ep_size=self.parallel_config.data_parallel_size,
-                local_ep_size=self.parallel_config.data_parallel_size_local,
+                dp_size=eff_dp,
+                ep_size=eff_dp,
+                local_ep_size=eff_local,
             )
             if not (self.enable_dp_attention or self.moe_ep_flatten_tp_across_dp):
                 raise ValueError(
@@ -4334,6 +4345,9 @@ class Config:
         factors.append(
             ("moe_backend", getattr(self, "moe_backend", None) or "standard")
         )
+        # `is_internode_mega` gates on `not fake_eplb`, changing whether shared
+        # experts fuse into the routed MoE op on two-node DP=16 launches.
+        factors.append(("fake_eplb", bool(getattr(self, "fake_eplb", False))))
         # MiniMax-M3 TP MegaMoE: the paired layers' input norm is another op
         # in the traced graph (`MiniMaxM3Model._wire_tp_small_moe`), where the
         # switch is on and the installed aiter has the small-M entries.
