@@ -30,7 +30,8 @@ pub use factory::PolicyFactory;
 pub use power_of_two::PowerOfTwoPolicy;
 pub use prefix_hash::{PrefixHashConfig, PrefixHashPolicy};
 pub use pull::{
-    PullBoard, PullConfig, PullLink, PullPolicy, RankRoom, Room, QUEUE_FULL, QUEUE_TIMEOUT,
+    AffinityConfig, PullBoard, PullConfig, PullLink, PullPolicy, RankRoom, Room, QUEUE_FULL,
+    QUEUE_TIMEOUT,
 };
 pub use random::RandomPolicy;
 pub use registry::PolicyRegistry;

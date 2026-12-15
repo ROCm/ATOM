@@ -35,7 +35,7 @@
 //! load alone. Register the workers DP-aware (`--dp-aware`), so that each rank is a
 //! worker and the engine takes the rank the router selected.
 
-mod index;
+pub(crate) mod index;
 #[cfg(test)]
 mod tests;
 
@@ -500,7 +500,7 @@ impl Default for ShareCachePolicy {
 
 /// The hash of each full block of `tokens`, chained: each names the whole prefix up to
 /// its block.
-fn chain_hashes(tokens: &[u32], block_tokens: usize) -> Arc<[u64]> {
+pub(crate) fn chain_hashes(tokens: &[u32], block_tokens: usize) -> Arc<[u64]> {
     let mut parent = 0;
     tokens
         .chunks_exact(block_tokens.max(1))

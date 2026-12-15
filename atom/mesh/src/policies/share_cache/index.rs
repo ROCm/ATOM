@@ -151,6 +151,19 @@ pub(crate) struct Placement {
     pub longest: usize,
 }
 
+/// What each candidate of a placement would reuse of a prompt ([`PrefixIndex::credits`]).
+#[derive(Debug, Clone)]
+pub(crate) struct Credits {
+    /// Per candidate: the prompt tokens it reuses and, of those, the ones it loads from
+    /// the store.
+    pub credits: Vec<(usize, usize)>,
+    /// The position of the candidate that holds the prefix, if one does.
+    pub owner: Option<usize>,
+    /// The prompt's edges in the index and the store's hit, as they were when asked.
+    path: Vec<(EdgeId, usize)>,
+    in_tier: usize,
+}
+
 /// A request that inherited the unfinished prefix of one that left before prefilling it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Debt {
@@ -331,6 +344,36 @@ impl PrefixIndex {
         candidates: &[Candidate],
         choose: Choose<'_>,
     ) -> Placement {
+        let credits = self.credits(chain, prompt_tokens, candidates);
+        let costs: Vec<usize> = credits
+            .credits
+            .iter()
+            .map(|&(hit, _)| prompt_tokens.saturating_sub(hit))
+            .collect();
+        let loads: Vec<usize> = credits.credits.iter().map(|&(_, loaded)| loaded).collect();
+        let backlog: Vec<u64> = candidates.iter().map(|c| c.backlog).collect();
+        let requests: Vec<u64> = candidates.iter().map(|c| c.requests).collect();
+        let position = choose(&backlog, &requests, &costs, credits.owner, &loads)
+            .min(candidates.len().saturating_sub(1));
+        self.place(
+            request,
+            chain,
+            prompt_tokens,
+            candidates,
+            &credits,
+            position,
+        )
+    }
+
+    /// What each of `candidates` would reuse of a prompt, and which of them holds its
+    /// prefix: its own device hit plus what the store can load of the rest. Changes
+    /// nothing.
+    pub(crate) fn credits(
+        &mut self,
+        chain: &[u64],
+        prompt_tokens: usize,
+        candidates: &[Candidate],
+    ) -> Credits {
         let path = self.path(chain, false, 0);
         let slots: Vec<Slot> = candidates.iter().map(|candidate| candidate.slot).collect();
         let (mut hits, mut owner) = self.slot_hits(&slots, &path);
@@ -366,24 +409,36 @@ impl PrefixIndex {
                 .reduce(|best, next| if next.0 > best.0 { next } else { best })
                 .map(|(_, slot)| slot);
         }
-
-        let credits: Vec<(usize, usize)> = slots
+        let credits = slots
             .iter()
             .map(|slot| self.credit(prompt_tokens, hits.get(slot).copied().unwrap_or(0), in_tier))
             .collect();
-        let costs: Vec<usize> = credits
-            .iter()
-            .map(|&(hit, _)| prompt_tokens.saturating_sub(hit))
-            .collect();
-        let loads: Vec<usize> = credits.iter().map(|&(_, loaded)| loaded).collect();
-        let backlog: Vec<u64> = candidates.iter().map(|c| c.backlog).collect();
-        let requests: Vec<u64> = candidates.iter().map(|c| c.requests).collect();
-        let owner_position = owner.and_then(|owner| slots.iter().position(|&s| s == owner));
-        let position = choose(&backlog, &requests, &costs, owner_position, &loads)
-            .min(candidates.len().saturating_sub(1));
-        let slot = slots[position];
-        let (hit, loaded) = credits[position];
-        let independent = self.independent_hit(prompt_tokens, slot, hit, &path, in_tier);
+        Credits {
+            credits,
+            owner: owner.and_then(|owner| slots.iter().position(|&s| s == owner)),
+            path,
+            in_tier,
+        }
+    }
+
+    /// Places a request on the candidate at `position`. `credits` is what
+    /// [`Self::credits`] answered for the same chain, prompt and candidates, with no
+    /// change of the index since. The request is in flight until
+    /// [`Self::prefill_complete`] or [`Self::release`].
+    pub(crate) fn place(
+        &mut self,
+        request: RequestId,
+        chain: &Arc<[u64]>,
+        prompt_tokens: usize,
+        candidates: &[Candidate],
+        credits: &Credits,
+        position: usize,
+    ) -> Placement {
+        let (path, in_tier) = (&credits.path, credits.in_tier);
+        let owner = credits.owner.map(|owner| candidates[owner].slot);
+        let slot = candidates[position].slot;
+        let (hit, loaded) = credits.credits[position];
+        let independent = self.independent_hit(prompt_tokens, slot, hit, path, in_tier);
         self.record(request, chain, slot, hit, independent);
         if hit > 0 {
             self.reuse_pending
@@ -400,12 +455,13 @@ impl PrefixIndex {
             Outcome::Cold
         };
         self.in_flight.insert(request, hit);
+        let longest = credits.credits.iter().map(|&(hit, _)| hit).max();
         Placement {
             position,
             outcome,
             hit,
             loaded,
-            longest: credits.iter().map(|&(hit, _)| hit).max().unwrap_or(0),
+            longest: longest.unwrap_or(0),
         }
     }
 
