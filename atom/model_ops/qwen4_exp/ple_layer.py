@@ -700,6 +700,10 @@ class Qwen4ExpPLELayer(nn.Module):
     ) -> torch.Tensor:
         """PLE contribution with persistent n-gram and convolution windows."""
         input_ids = input_ids.reshape(-1)
+        ngram_state_out = getattr(metadata, "ngram_state_out", None)
+        ngram_kwargs = (
+            {"state_out": ngram_state_out} if ngram_state_out is not None else {}
+        )
         ngram_context = advance_ngram_state(
             input_ids,
             metadata.query_start_loc,
@@ -710,12 +714,16 @@ class Qwen4ExpPLELayer(nn.Module):
             self.ple_embedding.eos_token_id,
             history_width=self.ple_embedding.ngram_size - 1,
             num_accepted_tokens=metadata.num_accepted_tokens,
-            state_out=metadata.ngram_state_out,
+            **ngram_kwargs,
         )
         gated_value = self.gated_memory(
             hidden_states, input_ids, metadata.query_start_loc, ngram_context
         )
         normalized = self._apply_norm(self.norm_conv, gated_value).flatten(-2)
+        conv_state_out = getattr(metadata, "conv_state_out", None)
+        conv_kwargs = (
+            {"state_out": conv_state_out} if conv_state_out is not None else {}
+        )
         conv_output = self._short_conv(
             normalized,
             metadata.query_start_loc,
@@ -724,7 +732,7 @@ class Qwen4ExpPLELayer(nn.Module):
             metadata.state_indices_out,
             metadata.has_initial_state,
             metadata.num_accepted_tokens,
-            state_out=metadata.conv_state_out,
+            **conv_kwargs,
         )
         # The step's state checkpoints, the targets its GDN layers write
         # conv and SSM state for. A checkpoint inside the forward keeps the

@@ -470,3 +470,133 @@ def test_replayssm_fallback_and_engaged_paths_commit_ple(
         assert seen[-1] == ([4, 2], [1, 0], [12, 15], [0, -1])
     finally:
         gdn_replayssm.reset_replay_runtime_for_tests()
+
+
+def test_build_ple_metadata_eager_target_verify_binds_scratch_outputs_and_zero_acceptance(
+    ple_plugin_modules, monkeypatch
+):
+    """Eager TARGET_VERIFY (`gdn_metadata=None`) must read committed fixed-width
+    pools, write separate speculative scratch pools, and pass zero acceptance."""
+    bridge = ple_plugin_modules.bridge
+    cfg = _dummy_atom_config()
+    model = _dummy_model()
+
+    class _VerifyMode:
+        @staticmethod
+        def is_decode_or_idle():
+            return False
+
+        @staticmethod
+        def is_extend():
+            return True
+
+        @staticmethod
+        def is_target_verify():
+            return True
+
+        @staticmethod
+        def is_draft_extend_v2():
+            return False
+
+    qsl = torch.tensor([0, 3, 6], dtype=torch.int32)
+    slots = torch.tensor([2, 5], dtype=torch.int32)
+    fb = SimpleNamespace(
+        forward_mode=_VerifyMode(),
+        batch_size=2,
+        spec_info=SimpleNamespace(draft_token_num=3),
+    )
+    monkeypatch.setattr(bridge, "_use_decode_graph_buffers", lambda _fb: False)
+    monkeypatch.setattr(
+        bridge, "_linear_static_ple_slots", lambda _fb, _g: (qsl, slots)
+    )
+    monkeypatch.setattr(bridge, "_ple_state_pool_slots", lambda _fb, _idx: 10)
+    monkeypatch.setattr(bridge, "_get_qsa_graph_max_tokens_per_req", lambda: 3)
+    monkeypatch.setattr(bridge, "_resolve_ple_req_pool", lambda _fb: None)
+
+    md = bridge.build_ple_metadata(
+        cfg, fb, torch.arange(6, dtype=torch.int64), model=model, gdn_metadata=None
+    )
+    assert md is not None
+    assert md.conv_state is model._atom_ple_conv_state
+    assert md.ngram_state is model._atom_ple_ngram_state
+    assert md.conv_state.shape == (10, 16, 9)
+    assert md.ngram_state.shape == (10, 2)
+    assert md.conv_state_out is model._atom_ple_conv_spec_state
+    assert md.ngram_state_out is model._atom_ple_ngram_spec_state
+    assert md.conv_state_out is not md.conv_state
+    assert md.ngram_state_out is not md.ngram_state
+    assert md.conv_state_out.shape == (10, 16, 12)
+    assert md.ngram_state_out.shape == (10, 5)
+    assert md.num_accepted_tokens.tolist() == [0, 0]
+    assert md.checkpoint_targets is None
+
+
+def test_build_decode_graph_ple_metadata_target_verify_binds_scratch_outputs_and_zero_acceptance(
+    ple_plugin_modules, monkeypatch
+):
+    """Graph TARGET_VERIFY binds committed input pools, separate scratch output
+    pools, and persistent zero acceptance; graph DECODE leaves scratch unbound."""
+    bridge = ple_plugin_modules.bridge
+    cfg = _dummy_atom_config()
+    model = _dummy_model()
+
+    class _Mode:
+        def __init__(self, *, verify: bool):
+            self._verify = verify
+
+        def is_decode_or_idle(self):
+            return not self._verify
+
+        def is_extend(self):
+            return self._verify
+
+        def is_target_verify(self):
+            return self._verify
+
+    qsl = torch.tensor([0, 3, 6, 9], dtype=torch.int32)
+    slots = torch.tensor([1, 4, -1], dtype=torch.int32)
+    monkeypatch.setattr(bridge, "_use_decode_graph_buffers", lambda _fb: True)
+    monkeypatch.setattr(
+        bridge, "_linear_static_ple_slots", lambda _fb, _g: (qsl, slots)
+    )
+    monkeypatch.setattr(bridge, "_ple_state_pool_slots", lambda _fb, _idx: 10)
+    monkeypatch.setattr(bridge, "_get_qsa_graph_max_tokens_per_req", lambda: 3)
+    monkeypatch.setattr(bridge, "_resolve_ple_req_pool", lambda _fb: None)
+    monkeypatch.setattr(
+        bridge._DECODE_GRAPH, "has_initial_state", torch.ones(4, dtype=torch.bool)
+    )
+    zero_buf = torch.zeros(4, dtype=torch.int32)
+    monkeypatch.setattr(bridge._DECODE_GRAPH, "num_accepted_tokens", zero_buf)
+
+    fb_verify = SimpleNamespace(forward_mode=_Mode(verify=True), batch_size=3)
+    md_v = bridge.build_ple_metadata(
+        cfg,
+        fb_verify,
+        torch.arange(9, dtype=torch.int64),
+        model=model,
+        gdn_metadata=None,
+    )
+    assert md_v is not None
+    assert md_v.conv_state is model._atom_ple_conv_state
+    assert md_v.ngram_state is model._atom_ple_ngram_state
+    assert md_v.conv_state_out is model._atom_ple_conv_spec_state
+    assert md_v.ngram_state_out is model._atom_ple_ngram_spec_state
+    assert md_v.conv_state_out is not md_v.conv_state
+    assert md_v.ngram_state_out is not md_v.ngram_state
+    assert md_v.num_accepted_tokens.data_ptr() == zero_buf.data_ptr()
+    assert md_v.num_accepted_tokens.tolist() == [0, 0, 0]
+
+    fb_decode = SimpleNamespace(forward_mode=_Mode(verify=False), batch_size=2)
+    md_d = bridge.build_ple_metadata(
+        cfg,
+        fb_decode,
+        torch.arange(2, dtype=torch.int64),
+        model=model,
+        gdn_metadata=None,
+    )
+    assert md_d is not None
+    assert md_d.conv_state is model._atom_ple_conv_state
+    assert md_d.ngram_state is model._atom_ple_ngram_state
+    assert md_d.conv_state_out is None
+    assert md_d.ngram_state_out is None
+    assert md_d.num_accepted_tokens is None
