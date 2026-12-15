@@ -178,8 +178,8 @@ def _replay(step, scheduled, prefill=True, token_graph=True, running=5):
 
 
 def test_a_padded_replay_attends_a_sparse_layers_live_rows(monkeypatch, step):
-    # The region a recording breaks at.
-    assert base._attention_region.__wrapped__ is base._attention_live_rows
+    # The region a sparse layer's prefill recording breaks at.
+    assert base._attention_live_region.__wrapped__ is base._attention_live_rows
     metadata = _replay(step, 3)
     calls = []
 
@@ -208,22 +208,21 @@ def test_a_padded_replay_attends_a_sparse_layers_live_rows(monkeypatch, step):
 
 
 @pytest.mark.parametrize(
-    "use_mla, scheduled, prefill, token_graph",
+    "scheduled, prefill, token_graph",
     [
-        (False, 3, True, True),  # no MLA: MiniMax-M3's region, the bucket's rows
-        (True, 5, True, True),  # a bucket the step fills
-        (True, 3, False, True),  # a decode
-        (True, 3, True, False),  # an eager prefill under a whole capture
-        (True, 3, True, None),  # a recording's capture step: no forward mode
+        (5, True, True),  # a bucket the step fills
+        (3, False, True),  # a decode
+        (3, True, False),  # an eager prefill under a whole capture
+        (3, True, None),  # a recording's capture step: no forward mode
     ],
 )
 def test_any_other_step_attends_every_row(
-    monkeypatch, step, use_mla, scheduled, prefill, token_graph
+    monkeypatch, step, scheduled, prefill, token_graph
 ):
     metadata = _replay(step, scheduled, prefill, token_graph)
     slots = metadata.slot_mapping
     monkeypatch.setattr(base, "_attention", lambda *args: args)
-    args = (*(torch.zeros(5, 2) for _ in range(5)), "l", use_mla, None)
+    args = (*(torch.zeros(5, 2) for _ in range(5)), "l", True, None)
     assert base._attention_live_rows(*args) == args
     assert metadata.slot_mapping is slots
 
@@ -294,7 +293,7 @@ def test_the_indexer_writes_a_padded_replays_live_rows(
         return q, weights
 
     monkeypatch.setattr(ix, "indexer_nope_quant_and_cache", write)
-    step.main_stream = None  # nothing records: the region is a plain call
+    step.tr_graph = "replay" if token_graph else None
     ix.sparse_attn_indexer(**_indexer_args())
     live = [float(i) for i in range(rows)]
     assert writes == [(live, live, [4, 9, 7, -1, -1][:rows])]
@@ -302,25 +301,32 @@ def test_the_indexer_writes_a_padded_replays_live_rows(
     assert metadata.slot_mapping.tolist() == [4, 9, 7, -1, -1]
 
 
-@pytest.mark.parametrize("prefill", [True, False])
-def test_the_indexer_breaks_a_prefill_recording_alone(monkeypatch, step, prefill):
-    """A decode recording (TR_HYBRID) keeps it inline, where a request bucket
-    fixes its launches."""
+@pytest.mark.parametrize(
+    "prefill, recorder, broken",
+    [
+        (True, True, True),  # a prefill recording
+        (False, True, False),  # a decode recording (TR_HYBRID) keeps it inline
+        (True, False, False),  # the region's own run inside the recording
+    ],
+)
+def test_the_indexer_breaks_a_prefill_recording_alone(
+    monkeypatch, step, prefill, recorder, broken
+):
     with atom_without_aiter() as load:
         ix = load("atom.model_ops.indexer.indexer_forward")
     breaks = []
-    recorder = SimpleNamespace(eager=lambda fn, *a: breaks.append(fn.__name__))
-    local = ix.sparse_attn_indexer.__globals__["_local"]
-    monkeypatch.setattr(local, "recorder", recorder, raising=False)
+    fake = SimpleNamespace(eager=lambda fn, *a: breaks.append(fn.__name__))
+    local = ix.recording.__globals__["_local"]
+    monkeypatch.setattr(local, "recorder", fake if recorder else None, raising=False)
     monkeypatch.setattr(ix, "get_dcp_world_size", lambda: 1)
-    # The recording's dummy step: inline, the indexer returns at once.
+    # The recording's dummy step: run inline, the indexer returns at once.
+    step.tr_graph = "record"
     step.context = SimpleNamespace(
-        is_prefill=prefill, is_dummy_run=True, forward_mode=None
+        is_prefill=prefill, is_dummy_run=True, scheduled_tokens=5, running_tokens=5
     )
     step.attn_metadata = SimpleNamespace(slot_mapping=None)
-    step.main_stream = None
     assert ix.sparse_attn_indexer(**_indexer_args()) is None
-    assert breaks == (["sparse_attn_indexer"] if prefill else [])
+    assert breaks == (["sparse_attn_indexer"] if broken else [])
 
 
 def test_the_capture_step_is_a_request_less_dummy_prefill_of_the_bucket():
@@ -353,6 +359,10 @@ def test_the_capture_step_is_a_request_less_dummy_prefill_of_the_bucket():
     "use_mla, tr_graph, in_hipgraph, taken",
     [
         (True, "record", True, "split"),
+        # A sparse layer, which takes no split: the live-row region.
+        ("sparse", "record", True, "live"),
+        ("sparse", None, True, "live"),  # the warmup forward before it
+        ("sparse", "record", False, "region"),  # a decode recording
         (False, "record", True, "region"),
         (True, "record", False, "region"),  # a decode recording
         (False, None, True, "region"),  # a whole-forward capture
@@ -373,7 +383,9 @@ def test_the_attention_op_takes_the_split_its_impl_asks_for(
     monkeypatch.setattr(
         mla.MLAAttention, "forward_prefill_split", lambda self, *a: ("split", a)
     )
-    layers = {"layer": SimpleNamespace(impl=_mla_impl())}
+    impl = _mla_impl(is_sparse_mla=use_mla == "sparse")
+    use_mla = bool(use_mla)
+    layers = {"layer": SimpleNamespace(impl=impl)}
     compilation = SimpleNamespace(static_forward_context=layers)
     monkeypatch.setattr(
         base,
@@ -381,6 +393,7 @@ def test_the_attention_op_takes_the_split_its_impl_asks_for(
         lambda: SimpleNamespace(compilation_config=compilation),
     )
     monkeypatch.setattr(base, "_attention_region", lambda *args: ("region", args))
+    monkeypatch.setattr(base, "_attention_live_region", lambda *args: ("live", args))
     monkeypatch.setattr(base, "_attention", lambda *args: ("call", args))
     q, k, v, positions = (torch.zeros(4, 2) for _ in range(4))
     q_scale = torch.ones(4, 1)  # q_b_proj's ptpc FP8 output scale

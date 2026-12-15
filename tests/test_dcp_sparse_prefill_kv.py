@@ -929,9 +929,8 @@ def test_a_kv_prefill_indexes_rows_of_the_gathered_kv(monkeypatch, kv):
         "get_forward_context",
         lambda: SimpleNamespace(
             attn_metadata=md,
-            context=SimpleNamespace(
-                is_dummy_run=False, is_prefill=True, forward_mode=None
-            ),
+            context=SimpleNamespace(is_dummy_run=False, is_prefill=True),
+            tr_graph=None,
         ),
     )
     args = dict.fromkeys(inspect.signature(f.sparse_attn_indexer).parameters)

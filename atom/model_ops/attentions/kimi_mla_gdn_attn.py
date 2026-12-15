@@ -940,7 +940,7 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         every request's `cu_seqlens` (a padding request there is zero long),
         and the KDA metadata names the requests' rows and state slots alone.
         Their kernels skip it. The sparse regions (`sparse_attn_indexer`,
-        `base_attention._attention_region`) run the scheduled rows alone,
+        `base_attention._attention_live_rows`) run the scheduled rows alone,
         which is all a sparse step's metadata covers.
 
         Not under DP: a decoding or idle rank would replay the prefill

@@ -54,6 +54,7 @@ __all__ = [
     "graph_pool",
     "join_stream",
     "prefill_token_graph_capture",
+    "recording",
     "release_eager_cache",
     "retain_eager_cache",
     "token_graph",
@@ -64,6 +65,12 @@ _local = threading.local()
 
 def _recorder() -> "_Recorder | None":
     return getattr(_local, "recorder", None)
+
+
+def recording() -> bool:
+    """Whether this thread records a forward now: not inside one of its eager
+    regions, which run with no recorder."""
+    return _recorder() is not None
 
 
 def _storage(t: torch.Tensor) -> int:
@@ -268,7 +275,6 @@ def _record_segments(fn: Callable, *args, pool=None, **kwargs) -> tuple[_Segment
 def eager_region(
     stream: Callable[[Any], torch.cuda.Stream | None] | None = None,
     live: Callable[[], dict[str, Any]] | None = None,
-    prefill_only: bool = False,
 ):
     """Declare a method as a break in a recorded forward.
 
@@ -278,9 +284,6 @@ def eager_region(
 
     ``live`` returns the arguments, by parameter name, that a replay must not
     take from the recording -- the step being served, not the one recorded.
-
-    ``prefill_only``: a break in a prefill recording alone (`_phase`); a
-    decode recording records the call inline.
 
     Not recording, the method is called directly; a side stream forks exactly
     as `side_stream` does, so a whole-forward graph captures the same fork.
@@ -293,11 +296,8 @@ def eager_region(
                 return fn(*args, **kwargs)
             side = None if stream is None else stream(args[0])
             recorder = _recorder()
-            if recorder is not None and not (prefill_only and _phase() != "prefill"):
+            if recorder is not None:
                 return recorder.eager(fn, args, kwargs, side, live)
-            if side is None:
-                # What `side_stream(None)` would run it as, without its cost.
-                return fn(*args, **kwargs)
             with forward_context.side_stream(side):
                 return fn(*args, **kwargs)
 

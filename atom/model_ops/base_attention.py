@@ -19,7 +19,7 @@ from torch import nn
 from atom.config import get_current_atom_config
 from atom.utils import envs, mark_spliting_op
 from atom.utils.forward_context import get_forward_context
-from atom.utils.region_graph import eager_region
+from atom.utils.region_graph import eager_region, prefill_token_graph_capture
 from atom.utils.selector import Family, get_attn_backend
 
 from .attention_mla import MLAAttention, MLAModules, _mla_output_width
@@ -1167,7 +1167,9 @@ def unified_attention_with_output_base(
 ) -> torch.Tensor:
     """The attention: an MLA layer's prefill split on a prefill token-graph
     recording and the warmup forward before it
-    (`MLAAttention.records_prefill_split`); otherwise one TR-graph break
+    (`MLAAttention.records_prefill_split`), or there, for an MLA layer that
+    takes none, a break that replays on the live rows
+    (`_attention_live_rows`); otherwise one TR-graph break
     (`_attention_region`) on a recording or inside a graph capture, and a
     plain call when nothing records -- a drafter's eager step under a replay
     included, where no recorder exists and the region would run it the same."""
@@ -1179,6 +1181,10 @@ def unified_attention_with_output_base(
         impl = atom_config.compilation_config.static_forward_context[layer_name].impl
         if isinstance(impl, MLAAttention) and impl.records_prefill_split():
             return impl.forward_prefill_split(q, q_scale, k, v, positions, layer_name)
+        if prefill_token_graph_capture():
+            return _attention_live_region(
+                q, q_scale, k, v, positions, layer_name, use_mla, qkv
+            )
     return _attention_region(q, q_scale, k, v, positions, layer_name, use_mla, qkv)
 
 
@@ -1228,16 +1234,14 @@ def _attention_live_rows(
     use_mla: bool,
     qkv: torch.Tensor,
 ) -> torch.Tensor:
-    """`_attention`, as one break in a recorded forward. On a padded prefill
-    replay an MLA layer here, one that takes no split (a sparse one,
-    `MLAAttention.records_prefill_split`), attends the scheduled rows alone,
-    which is all its step's sparse metadata covers; the pad rows come back
-    zero."""
+    """`_attention` for an MLA layer's prefill recording that takes no split
+    (a sparse one, `MLAAttention.records_prefill_split`). On a padded prefill
+    replay it attends the scheduled rows alone, which is all the step's sparse
+    metadata covers; the pad rows come back zero."""
     fwd_ctx = get_forward_context()
     context = fwd_ctx.context
     if not (
-        use_mla
-        and context.is_prefill
+        context.is_prefill
         and (mode := context.forward_mode) is not None
         and mode.prefill_token_graph
         and (rows := context.scheduled_tokens) < q.shape[0]
@@ -1267,7 +1271,8 @@ def _attention_live_rows(
 
 
 # The attention as one break in a recorded forward.
-_attention_region = eager_region()(_attention_live_rows)
+_attention_region = eager_region()(_attention)
+_attention_live_region = eager_region()(_attention_live_rows)
 
 
 @mark_spliting_op(is_custom=True, gen_fake=attention_fp8_fake, mutates_args=["scale"])

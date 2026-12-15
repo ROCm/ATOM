@@ -847,7 +847,7 @@ class MLAAttention(nn.Module):
         # main's expression (`torch.cat`, or two copies at the vLLM plugin sites).
         self._prefill_k_cat_arch = kernel_arch()
         # Set by a model whose prefill token graph records up to the attention
-        # core (`records_prefill_split`), or, on a sparse layer, runs the
+        # core (`records_prefill_split`), or, on a sparse layer, replays the
         # attention on a padded bucket's live rows (`base_attention.
         # _attention_live_rows`).
         self.split_prefill_recording = False
