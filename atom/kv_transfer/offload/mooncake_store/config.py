@@ -11,6 +11,8 @@ same dict, so both sides agree on the chunk size and on the Store they address.
 
 from __future__ import annotations
 
+import functools
+import logging
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
@@ -21,6 +23,8 @@ from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload.kv_store.layouts import check_store_engine
 from atom.kv_transfer.offload.mooncake_store.layouts import require_mooncake_layout
 from atom.kv_transfer.offload.mooncake_store.nic import parse_device_list
+
+logger = logging.getLogger("atom")
 
 KEY_PREFIX = "mooncake_store."
 _MIB = 1 << 20
@@ -207,7 +211,10 @@ def pool_sharing(kv_transfer_config: Mapping[str, Any] | None) -> dict[str, Any]
     cfg = parse_mooncake_store_config(kv_transfer_config)
     margin = cfg.session_migrate_margin
     role = (kv_transfer_config or {}).get("kv_role", "offload")
-    if margin is None or role not in ("offload", "kv_both"):
+    if margin is None:
+        return None
+    if role not in ("offload", "kv_both"):
+        _warn_unused_margin(role)
         return None
     if len(cfg.store_masters()) > 1:
         raise ValueError(
@@ -216,6 +223,15 @@ def pool_sharing(kv_transfer_config: Mapping[str, Any] | None) -> dict[str, Any]
             "pairs"
         )
     return {"loads": True, "session_migrate_margin": margin}
+
+
+@functools.cache
+def _warn_unused_margin(role: str) -> None:
+    logger.warning(
+        "mooncake_store.session_migrate_margin is ignored with kv_role=%s: "
+        "sessions move only where a rank both saves and loads (offload, kv_both)",
+        role,
+    )
 
 
 def store_state_tier(config: Any) -> bool:

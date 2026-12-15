@@ -118,7 +118,7 @@ class PrefixOwnerSessionPolicy(SessionPolicy):
             if rank != lightest and gained > 0:
                 if gained < self.owner_tokens:
                     counters["refused_threshold"] += 1
-                elif reqs[rank] - min(reqs[: self.rank_count]) > self.owner_extra_reqs:
+                elif self._too_crowded(rank, reqs):
                     counters["refused_guard"] += 1
                 else:
                     counters["follows"] += 1
@@ -126,6 +126,14 @@ class PrefixOwnerSessionPolicy(SessionPolicy):
                     self.owners[seq.dp_session_id] = rank
                     route = Route(rank, route.decision, hits[rank])
         return route
+
+    def _too_crowded(self, rank: int, reqs: list[int]) -> bool:
+        """Whether a new session must not follow its prefix to `rank`."""
+        if reqs[rank] - min(reqs[: self.rank_count]) > self.owner_extra_reqs:
+            return True
+        # Where sessions may move, the next turn would leave a rank the move
+        # rule finds crowded (`SessionPolicy._relieve`).
+        return self.rank_reqs is not None and self._relieve(rank) is not None
 
     def _log(self) -> None:
         """The counters since start, one line every `LOG_S` seconds or

@@ -615,16 +615,28 @@ def test_a_session_migrate_margin_needs_one_shared_pool():
         ("kv_consumer", False),  # loads only: the owner never saved the history
     ],
 )
-def test_a_session_migrate_margin_needs_a_role_that_saves_and_loads(role, moves):
+def test_a_session_migrate_margin_needs_a_role_that_saves_and_loads(
+    role, moves, caplog
+):
     """As `offload_tier`: only a role that both saves and loads offers routing
-    a pool to move sessions over."""
-    from atom.kv_transfer.offload.mooncake_store.config import pool_sharing
+    a pool to move sessions over. Another role's margin is ignored, with a
+    warning once."""
+    from atom.kv_transfer.offload.mooncake_store import config as store_config
 
+    store_config._warn_unused_margin.cache_clear()
     kvc = _extra(session_migrate_margin=0.2)
     if role is not None:
         kvc["kv_role"] = role
-    sharing = pool_sharing(kvc)
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        sharing = store_config.pool_sharing(kvc)
+        store_config.pool_sharing(kvc)
     assert (sharing is not None) is moves
+    warned = [
+        r
+        for r in caplog.records
+        if "session_migrate_margin is ignored" in r.getMessage()
+    ]
+    assert len(warned) == int(not moves)
     if moves:
         assert sharing == {"loads": True, "session_migrate_margin": 0.2}
 

@@ -307,6 +307,26 @@ def test_the_guard_reads_load_without_enabling_session_spill(monkeypatch, migrat
     assert _count(mgr, "affinity_spill_total") == int(migrate)
 
 
+@pytest.mark.parametrize("migrate", [False, True])
+def test_a_session_is_not_sent_to_a_rank_its_next_turn_would_leave(
+    monkeypatch, migrate
+):
+    """Where sessions may move, the rule does not place a new session on a
+    rank the move rule finds crowded: its next turn would move it off and
+    load its history again. The extra-requests guard alone lets it through."""
+    mgr = _mgr(monkeypatch, extra_reqs=16)
+    if migrate:
+        mgr._session_migrate_margin = 0.1
+    _, owner = _first_session(mgr)
+    mgr._rank_tokens[owner] = 20_000
+    mgr._rank_reqs[:] = [10 if rank == owner else 2 for rank in range(2)]
+    child = _Seq(2, 70_000, session="child")
+    assert _route(mgr, child) == (1 - owner if migrate else owner)
+    counters = _counters(mgr)
+    assert counters["refused_guard"] == int(migrate)
+    assert counters["follows"] == int(not migrate)
+
+
 def _owner_lines(caplog):
     lines = [record.getMessage() for record in caplog.records]
     return [line for line in lines if "dp prefix owner:" in line]
