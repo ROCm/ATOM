@@ -17,6 +17,7 @@ import copy
 import gc
 import glob
 import json
+import logging
 import multiprocessing
 import os
 import pickle
@@ -81,7 +82,6 @@ from atom.model_loader.weight_cache.transport import (
 )
 from atom.model_loader.weight_cache.values import (
     _TAG,
-    logger,
     release_checksum_buffers,
 )
 from atom.model_loader.weight_utils import (
@@ -105,6 +105,8 @@ from atom.utils import (
 from atom.utils.gc_utils import tune_gc
 from atom.utils.numa_utils import numa_bind_to_node
 from atom.utils.pci_topology import gpu_pci_bdf
+
+logger = logging.getLogger("atom")
 
 # Without a connected server: an idle daemon still holds every GPU's weights.
 _IDLE_TIMEOUT_S = 3600
@@ -927,10 +929,11 @@ class _DaemonLoad:
             try:
                 drafter = _build_draft(config, device, self.rec.model, self.rank)
                 self.draft = _load_draft(config, drafter)
-            except Exception as e:  # noqa: BLE001 - only the drafter goes uncached
+            except Exception as e:
                 logger.warning(
                     f"{_TAG} {worker_process_name(config, self.rank)}: the drafter "
-                    f"is not cached ({e!r}); servers load it from disk"
+                    f"is not cached ({e!r}); servers load it from disk",
+                    exc_info=True,
                 )
         return self.rec.model
 
