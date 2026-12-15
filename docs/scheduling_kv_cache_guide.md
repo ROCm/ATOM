@@ -119,8 +119,10 @@ chunks of the long prompts in progress, then the waiting queue. Under a mixed
 load a short request then waits a step for every long prompt ahead of it.
 
 The scheduler asks one object for that order, chosen when it is built
-(`atom/model_engine/prefill_order.py`): `ArrivalOrder`, or with
-`ATOM_PREFILL_SHORT_FIRST_ROWS=N` (0 = off) `ShortFirstOrder`. It asks each
+(`atom/model_engine/prefill_order.py`): `ArrivalOrder`; with
+`ATOM_PREFILL_SHORT_FIRST_ROWS=N` (0 = off) `ShortFirstOrder`, described here;
+or, with `ATOM_SCHED_SHORTEST_FIRST_AGE_S` or `ATOM_SCHED_PARTIAL_RESERVE_TOKENS`,
+`ShortestFirstAdmission` (see their rows in `environment_variables.md`). It asks each
 step, before it admits from the waiting queue and after. The object orders one
 rank's requests inside a step the group has already agreed on; the delayer's
 decision, the cost target and the long-prefill cap are untouched. The order is:
