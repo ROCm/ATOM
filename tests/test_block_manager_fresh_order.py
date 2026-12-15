@@ -294,3 +294,75 @@ class TestTransferSegments:
         src, dst = self._tables(monkeypatch, seq_factory, True, 10, 16, blocks=14)
         # The vacant ids and the released ones taken sort into one run.
         assert _segments(src, dst) == (1, 1)
+
+
+class TestLeaseRelease:
+    """An offload save holds the blocks it reads on a lease, and the connector
+    hands a lease back as a set of ids (`free_leased_blocks`)."""
+
+    @staticmethod
+    def _spend(bm, seq_factory, late, leased=8, blocks=12):
+        """Run a `blocks`-block prompt through `bm`, lease its first `leased`
+        blocks to a save, give the lease back as a set, and spend the pool.
+
+        `late`: the request is released first and the save claims its prefix
+        back through the hash index (`acquire_offload_prefix`), not at teardown
+        (`deallocate_partial`).
+
+        Returns the prompt's positions in the order the pool hands their blocks
+        out, and how many leading blocks of the prompt a prefix walk would
+        still claim after each."""
+        seq = _admit(bm, seq_factory, list(range(1, 1 + blocks * BS)))
+        table = list(seq.block_table)
+        hashes = [bm.kv.block(b).hash for b in table]
+        assert -1 not in hashes
+        position = {b: i for i, b in enumerate(table)}
+
+        def hittable():
+            n = 0
+            for block_id, h in zip(table, hashes):
+                if bm.kv.lookup(h) != block_id:
+                    break
+                n += 1
+            return n
+
+        if late:
+            bm.deallocate(seq)
+            _, available, claimed = bm.acquire_offload_prefix(seq, 0, leased * BS)
+            assert available == leased * BS and list(claimed) == table[:leased]
+        else:
+            bm.deallocate_partial(seq, frozenset(table[:leased]))
+        bm.free_leased_blocks(frozenset(table[:leased]))
+        assert hittable() == blocks
+        spent, hits = [], []
+        while bm.kv.has_free(1):
+            block_id = bm.kv.pop()
+            bm.kv.allocate(block_id)
+            if block_id in position:
+                spent.append(position[block_id])
+                hits.append(hittable())
+        return spent, hits
+
+    @pytest.mark.parametrize("late", [False, True])
+    @pytest.mark.parametrize("recycled", [False, True])
+    @pytest.mark.parametrize("ordered", [False, True])
+    def test_a_lease_goes_back_tail_first(
+        self, monkeypatch, seq_factory, ordered, recycled, late
+    ):
+        """Whichever way the ids run in the table, the pool spends a released
+        lease from the prompt's tail, as it spends a released table: each block
+        it takes costs one block of the reusable prefix. In the set's own order
+        a table of ascending ids went back head first, and the first block the
+        pool took cost the whole prefix."""
+        bm = _manager()
+        if not ordered:
+            _pool_order(monkeypatch, bm)
+        if recycled:
+            _recycle(bm, seq_factory, 16)
+        spent, hits = self._spend(bm, seq_factory, late)
+        leased = list(range(7, -1, -1))
+        # The lease goes back after the request's own blocks (teardown), or
+        # after it re-claimed them from the cached queue (late): either way
+        # its blocks are the last of the prompt the pool takes.
+        assert spent[-8:] == leased
+        assert hits[-8:] == leased

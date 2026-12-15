@@ -296,6 +296,11 @@ class BlockManager:
         self._admission_walks: WeakKeyDictionary[Sequence, _PrefixWalk] = (
             WeakKeyDictionary()
         )
+        # The table position each leased block was claimed at (`_lease`). A
+        # lease reaches `free_leased_blocks` as a set of ids, which has no
+        # order of its own; this is the order it is released in. One entry a
+        # block id at most, rewritten by the block's next lease.
+        self._lease_positions: dict[int, int] = {}
 
         kv_events = getattr(config, "kv_events_config", None)
         self._events_enabled: bool = bool(kv_events and kv_events.enable)
@@ -4007,15 +4012,25 @@ class BlockManager:
                 "partial PAGE deallocation is unsupported for per-request "
                 "state without an explicit connector safety capability"
             )
-        table = set(seq.block_table)
-        unknown = set(protected_block_ids) - table
+        positions = {block_id: i for i, block_id in enumerate(seq.block_table)}
+        unknown = set(protected_block_ids) - positions.keys()
         if unknown:
             raise ValueError(
                 f"cannot lease blocks not owned by seq {seq.id}: {sorted(unknown)}"
             )
         for block_id in protected_block_ids:
-            self.kv.claim(block_id)
+            self._lease(block_id, positions[block_id])
         self.deallocate(seq)
+
+    def _lease(self, block_id: int, position: int) -> None:
+        """Take one lease share of `block_id`, which sits at `position` of its
+        request's table, for `free_leased_blocks` to give back.
+
+        A block that two leases hold has one position: a hashed block's content
+        fixes its place in the prompt, and an unhashed one has a single owner.
+        """
+        self.kv.claim(block_id)
+        self._lease_positions[block_id] = position
 
     def acquire_offload_prefix(
         self,
@@ -4059,7 +4074,7 @@ class BlockManager:
             block = self.kv.block(block_id)
             if block.hash != block_hash or block.token_bytes != token_ids.tobytes():
                 break
-            self.kv.claim(block_id)
+            self._lease(block_id, index)
             claimed.append(block_id)
             block_ids[index] = block_id
             available_end = (index + 1) * hbs
@@ -4078,8 +4093,16 @@ class BlockManager:
         exactly one of `take_source_safe_releases` / `reclaim_stale_leases` for
         one lease -- calling this twice for the same ID double-frees the block,
         same as calling `BlockPool.free` twice would.
+
+        The blocks go back deepest table position first (`_lease`), as
+        `deallocate` releases a table: the tail is the least reusable content,
+        so the pool spends it first. The connector hands the ids over as a set,
+        whose own order follows the ids rather than the table.
         """
-        self.kv.free_many(block_ids)
+        positions = self._lease_positions
+        self.kv.free_many(
+            sorted(block_ids, key=lambda b: (positions.get(b, -1), b), reverse=True)
+        )
 
     def deallocate(self, seq: Sequence):
         self.kv.free_many(reversed(seq.block_table))
