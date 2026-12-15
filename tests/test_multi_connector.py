@@ -28,6 +28,7 @@ from atom.kv_transfer.disaggregation.types import (
     KVConnectorOutput,
     SaveOperationId,
 )
+from atom.model_engine.kv_block_pool import KVPoolMemory
 
 # ---------------------------------------------------------------------------
 # Mock sub-connectors
@@ -1257,7 +1258,24 @@ class _PoolProvider:
         return ("pool", num_blocks, kwargs.get("reserve_null_block"))
 
     def kv_pool_memory(self, config, rank):
-        return ("memory", rank)
+        return _PoolMemory(rank)
+
+
+class _PoolMemory(KVPoolMemory):
+    def __init__(self, rank):
+        self.rank = rank
+
+    def allocate(self, nbytes, device):
+        raise AssertionError("not allocated here")
+
+
+class _TransportOnlyMemory:
+    """A sub that offers pool memory only so it can move it, as moriio fabric does."""
+
+    def kv_pool_memory(self, config, rank):
+        memory = _PoolMemory(rank)
+        memory.transport_only = True
+        return memory
 
 
 def test_the_one_pool_provider_supplies_the_pool_and_its_memory():
@@ -1268,7 +1286,7 @@ def test_the_one_pool_provider_supplies_the_pool_and_its_memory():
         True,
     )
     worker = _worker([FakeWorkerSub(), _PoolProvider()])
-    assert worker.kv_pool_memory(None, 3) == ("memory", 3)
+    assert worker.kv_pool_memory(None, 3).rank == 3
     assert _sched([FakeSchedSub()]).make_block_pool(None, 8) is None
     assert _worker([FakeWorkerSub()]).kv_pool_memory(None, 0) is None
 
@@ -1278,3 +1296,14 @@ def test_two_pool_providers_are_refused():
         _sched([_PoolProvider(), _PoolProvider()]).make_block_pool(None, 8)
     with pytest.raises(ValueError, match="at most one"):
         _worker([_PoolProvider(), _PoolProvider()]).kv_pool_memory(None, 0)
+
+
+def test_a_transport_only_memory_gives_way_to_the_pool_provider():
+    alone = _worker([_TransportOnlyMemory()]).kv_pool_memory(None, 0)
+    assert alone.transport_only
+    worker = _worker([_TransportOnlyMemory(), _PoolProvider()])
+    assert not worker.kv_pool_memory(None, 0).transport_only
+    with pytest.raises(ValueError, match="at most one"):
+        _worker([_TransportOnlyMemory(), _TransportOnlyMemory()]).kv_pool_memory(
+            None, 0
+        )
