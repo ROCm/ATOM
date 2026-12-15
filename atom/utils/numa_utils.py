@@ -164,18 +164,31 @@ def numa_bind_to_node(gpu_id: int, label: str = "") -> None:
         )
 
 
-def cap_worker_threads(ranks: int) -> None:
+def cap_worker_threads(config) -> None:
     """Cap this worker's ATen intra-op threads at ``WORKER_INTRA_OP_THREADS``
-    when the deployment runs more than one GPU worker (``ranks``; on one host
-    they share its cores) and the launcher did not set ``OMP_NUM_THREADS``.
+    when the deployment runs more than one GPU worker (TP x PCP x PP x DP,
+    counted for the whole deployment, not per host) and the launcher set no
+    thread count (``OMP_NUM_THREADS`` or ``MKL_NUM_THREADS``, either of which
+    torch takes its default from).
 
     By default every worker runs one thread per core it may use (118 on an
     MI355X node under the NUMA bind), and ATen's parallel copy behind
     ``pin_memory()`` (``upload_numpy`` past 512 KB) then cost 31-41 ms a call
     with 8 ranks at once, against 0.05-0.6 ms at 4 threads (0.5-16 MB, copy to
-    the GPU included). ``OMP_NUM_THREADS`` chooses the count instead; a worker
-    torch already runs on fewer threads keeps them."""
-    if ranks < 2 or "OMP_NUM_THREADS" in os.environ:
+    the GPU included). A count the launcher set wins; an empty or invalid one,
+    which torch ignores, does not; a worker torch already runs on fewer threads
+    keeps them. A thread keeps the team of its first ATen call, so this runs
+    before the worker makes one."""
+    ranks = (
+        config.tp_world_size
+        * config.pcp_group_size
+        * config.pipeline_parallel_size
+        * config.parallel_config.data_parallel_size
+    )
+    if ranks < 2 or any(
+        os.environ.get(name, "").strip().isdigit() and int(os.environ[name]) > 0
+        for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS")
+    ):
         return
     threads = torch.get_num_threads()
     if threads > WORKER_INTRA_OP_THREADS:

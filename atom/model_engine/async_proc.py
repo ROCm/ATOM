@@ -182,12 +182,8 @@ class AsyncIOProc:
         # (numa_bind_to_node's own handling).
         numa_bind_to_node(local_device_index(args[0], rank), label)
         config = args[0]
-        cap_worker_threads(
-            config.tp_world_size
-            * config.pcp_group_size
-            * config.pipeline_parallel_size
-            * config.parallel_config.data_parallel_size
-        )
+        # Before the worker's first ATen call (cap_worker_threads' docstring).
+        cap_worker_threads(config)
         self.label = f"AsyncIOProc({label})"
         self.rank = rank
 
