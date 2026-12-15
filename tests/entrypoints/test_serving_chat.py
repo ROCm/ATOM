@@ -1092,6 +1092,7 @@ class TestToolParametersWithUnendingRecursion:
             validate_tool_list(tools[1:])
         message_tools = [tools[:1], tools[1:]]
         serving_chat.validate_chat_tools(None, message_tools, None, None)
+        serving_chat.validate_chat_tools(tools[:1], [tools[1:]], None, None)
 
     def test_each_schema_is_walked_once_however_its_refs_are_spelled(self):
         # 4,000 spellings of one ref took 20 s when each re-walked its target.

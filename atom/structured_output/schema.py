@@ -104,8 +104,10 @@ def check_schema_safety(schema):
     visit(schema, resolver)
 
 
-# What the recursion check may do for one request, over all of its tools and
-# rounds: a unit for each schema it reads and for each list entry it reads there.
+# What the recursion check's fixpoint may do for one request, over all of its
+# tools and rounds: a unit for each schema it evaluates and each list entry it
+# reads there. The walk collecting $refs is not charged: it reads each schema
+# once, linear in the tools' size.
 _RECURSION_BUDGET = 1 << 14
 # The lists the check reads entry by entry.
 _READ_LISTS = ("type", "required", "allOf", "anyOf", "oneOf", "prefixItems")

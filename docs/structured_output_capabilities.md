@@ -235,8 +235,9 @@ object, and one with `items`, `prefixItems` or `minItems` as an array. Other
 contradictions are not refused. A `$ref` to an `$anchor` or through an array
 index is read as ending. A schema with a nested `$id` (which rebases its
 references), or nested past Python's recursion limit, is admitted, as is
-everything after the check has read 16,384 schemas and list entries for a
-request's tools.
+everything after the check has evaluated 16,384 schemas and list entries for a
+request's tools (the walk that collects each tool's `$ref`s reads each schema
+once and is not counted).
 
 Under `ATOM_TOOL_CALL_GRAMMAR=1`, a self-contradicting schema is held to
 walle's reading of it: a `required` name that `additionalProperties: false`
