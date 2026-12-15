@@ -167,7 +167,11 @@ def _replay(step, scheduled, prefill=True, token_graph=True, running=5):
         is_dummy_run=False,
         scheduled_tokens=scheduled,
         running_tokens=running,
-        forward_mode=SimpleNamespace(prefill_token_graph=token_graph),
+        forward_mode=(
+            None
+            if token_graph is None
+            else SimpleNamespace(prefill_token_graph=token_graph)
+        ),
     )
     step.attn_metadata = SimpleNamespace(slot_mapping=torch.tensor([4, 9, 7, -1, -1]))
     return step.attn_metadata
@@ -210,6 +214,7 @@ def test_a_padded_replay_attends_a_sparse_layers_live_rows(monkeypatch, step):
         (True, 5, True, True),  # a bucket the step fills
         (True, 3, False, True),  # a decode
         (True, 3, True, False),  # an eager prefill under a whole capture
+        (True, 3, True, None),  # a recording's capture step: no forward mode
     ],
 )
 def test_any_other_step_attends_every_row(
