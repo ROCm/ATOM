@@ -295,6 +295,9 @@ def eager_region(
             recorder = _recorder()
             if recorder is not None and not (prefill_only and _phase() != "prefill"):
                 return recorder.eager(fn, args, kwargs, side, live)
+            if side is None:
+                # What `side_stream(None)` would run it as, without its cost.
+                return fn(*args, **kwargs)
             with forward_context.side_stream(side):
                 return fn(*args, **kwargs)
 

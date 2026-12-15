@@ -1238,7 +1238,7 @@ def _attention_live_rows(
     if not (
         use_mla
         and context.is_prefill
-        and (mode := getattr(context, "forward_mode", None)) is not None
+        and (mode := context.forward_mode) is not None
         and mode.prefill_token_graph
         and (rows := context.scheduled_tokens) < q.shape[0]
     ):
