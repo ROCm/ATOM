@@ -23,6 +23,7 @@ from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointSpec,
     PageUnitCheckpointStore,
 )
+from atom.model_engine.queue_retention import WaitingRetention
 from atom.model_engine.scheduler import Scheduler
 from atom.model_engine.sequence import SequenceStatus
 
@@ -351,7 +352,7 @@ class TestBlockManager:
             a_next = seq_factory([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])
             b_next = seq_factory([21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33])
             if retain:
-                assert bm.set_waiting_retention([a_next, b_next]) > 0
+                assert WaitingRetention(bm).set_heads([a_next, b_next]) > 0
             # 4 cached blocks (a, b) and 6 vacant: a cold 8-block request
             # has to spend 2 cached ones.
             cold = seq_factory(list(range(100, 132)))
@@ -367,7 +368,8 @@ class TestBlockManager:
         bm = prefix_bm()
         head = seq_factory([1, 2, 3, 4, 5, 6, 7, 8, 9])
         tail = seq_factory([1, 2, 3, 4, 50, 51, 52, 53, 54])
-        bm.set_waiting_retention([head, tail])
+        ret = WaitingRetention(bm)
+        ret.set_heads([head, tail])
         rank = bm.kv.retention
         chain_head = bm._prompt_hashes(head)
         chain_tail = bm._prompt_hashes(tail)
@@ -377,7 +379,7 @@ class TestBlockManager:
         # -1 means unclaimed); the shared hash carries the head's.
         assert 0 < rank[chain_head[1]] < rank[chain_tail[1]]
         assert rank[chain_head[0]] == rank[chain_head[1]]
-        bm.clear_waiting_retention()
+        ret.clear()
         assert bm.kv.retention == {}
 
     def test_fit_does_not_change(self, seq_factory):
@@ -385,7 +387,7 @@ class TestBlockManager:
         a = seq_factory([1, 2, 3, 4, 5, 6, 7, 8, 9])
         finish(bm, a)
         free_before = bm.kv.num_free
-        bm.set_waiting_retention([seq_factory([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])])
+        WaitingRetention(bm).set_heads([seq_factory([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])])
         assert bm.kv.num_free == free_before
         big = seq_factory(list(range(100, 132)))  # exactly the whole pool
         assert bm.can_allocate(big) >= 0
@@ -412,16 +414,17 @@ class TestScheduler:
         sched.add(second)
         batch, _ = sched.schedule()
         # Built at the top of the tick, before admission: both were waiting.
-        assert sched._retain_signature == (first.id, second.id)
+        ret = sched.waiting_retention
+        assert ret._signature == (first.id, second.id)
         # mns 1: `first` runs, `second` waits; the next tick names only it.
         assert set(batch.req_ids) == {first.id}
         assert second.status == SequenceStatus.WAITING
-        sched._refresh_waiting_retention()
-        assert sched._retain_signature == (second.id,)
+        ret.refresh(sched.waiting)
+        assert ret._signature == (second.id,)
         bm = sched.block_manager
         rank = bm.kv.retention
         assert set(rank) == set(bm._prompt_hashes(second))
-        assert set(rank.values()) == {bm._retain_window[second.id][0]}
+        assert set(rank.values()) == {ret._window[second.id][0]}
 
     def test_only_waiting_requests_are_named(self, monkeypatch, seq_factory):
         """A request parked for a remote or tier load is not named: Phase 2
@@ -432,8 +435,8 @@ class TestScheduler:
         sched.add(first)
         sched.add(parked)
         parked.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
-        sched._refresh_waiting_retention()
-        assert sched._retain_signature == (first.id,)
+        sched.waiting_retention.refresh(sched.waiting)
+        assert sched.waiting_retention._signature == (first.id,)
         named = set(sched.block_manager.kv.retention)
         assert named == set(sched.block_manager.full_prompt_chain(first))
 
@@ -443,13 +446,13 @@ class TestScheduler:
         sched.add(seq_factory(list(range(30, 39))))
         sched.schedule()
         assert sched.block_manager.kv.retention == {}
-        assert sched._retain_signature == ()
+        assert sched.waiting_retention is None
 
 
-def claimants(bm) -> dict[float, int]:
-    """Claim key -> waiting request id. Two managers draw different keys; the
+def claimants(ret) -> dict[float, int]:
+    """Claim key -> waiting request id. Two windows draw different keys; the
     requests behind them must agree."""
-    return {key: seq_id for seq_id, (key, _) in bm._retain_window.items()}
+    return {key: seq_id for seq_id, (key, _) in ret._window.items()}
 
 
 def peek_release(pool: BlockPool) -> float | None:
@@ -469,9 +472,9 @@ def peek_release(pool: BlockPool) -> float | None:
     return first[max(first)] if first else None
 
 
-def pool_state(bm) -> tuple:
+def pool_state(ret) -> tuple:
     """What a pool spends and in what order, with claims as requests."""
-    pool, who = bm.kv, claimants(bm)
+    pool, who = ret.kv, claimants(ret)
     return (
         {h: who[key] for h, key in pool.retention.items()},
         [
@@ -506,20 +509,21 @@ def check_aside(pool: BlockPool) -> None:
 
 
 class TestIncrementalRetention:
-    """`set_waiting_retention` moves only the claims of the requests that
+    """`WaitingRetention.set_heads` moves only the claims of the requests that
     entered, left or moved (#4372 review), and must leave the pool exactly
     where a rebuild from scratch would."""
 
     def test_a_slide_sends_only_the_leaver_and_the_arrival(self, seq_factory):
         bm = prefix_bm()
+        ret = WaitingRetention(bm)
         seqs = [seq_factory([10 * i + t for t in range(9)]) for i in range(1, 5)]
-        bm.set_waiting_retention(seqs[:3])
+        ret.set_heads(seqs[:3])
         sent = []
         bm.kv.update_retention = lambda changed: sent.append(dict(changed))
-        bm.set_waiting_retention(seqs[1:])
+        ret.set_heads(seqs[1:])
         (changed,) = sent
-        key = bm._retain_window[seqs[3].id][0]
-        assert key > bm._retain_window[seqs[2].id][0]
+        key = ret._window[seqs[3].id][0]
+        assert key > ret._window[seqs[2].id][0]
         leaver, arrival = bm.full_prompt_chain(seqs[0]), bm.full_prompt_chain(seqs[3])
         assert changed == {**dict.fromkeys(leaver), **dict.fromkeys(arrival, key)}
 
@@ -542,25 +546,25 @@ class TestIncrementalRetention:
         interleaved with pool ops; after every op the same blocks are handed
         out, set aside under the same requests in the same order, and the
         cached halves are in the same order."""
-        from atom.model_engine import block_manager, block_pool
+        from atom.model_engine import block_pool, queue_retention
 
         clock = [0.0]
         monkeypatch.setattr(block_pool, "monotonic", lambda: clock[0])
-        monkeypatch.setattr(block_manager, "_RETAIN_KEY_STEP", step)
+        monkeypatch.setattr(queue_retention, "_RETAIN_KEY_STEP", step)
         monkeypatch.setenv("ATOM_PREFIX_CACHE_POLICY", policy)
         rng = random.Random(seed)
-        inc, full = prefix_bm(num_blocks=48), prefix_bm(num_blocks=48)
+        inc, full = (WaitingRetention(prefix_bm(num_blocks=48)) for _ in range(2))
         pools = (inc.kv, full.kv)
         for pool in pools:
             pool.stamp_release = True
         seen: Counter = Counter()
-        rebuild = inc._retain_rebuild
+        rebuild = inc._rebuild
 
         def counted_rebuild(heads):
             seen["rebuilds"] += 1
             rebuild(heads)
 
-        inc._retain_rebuild = counted_rebuild
+        inc._rebuild = counted_rebuild
 
         families = [[rng.randrange(3, 999) for _ in range(24)] for _ in range(4)]
         prompts: list[list[int]] = []
@@ -586,17 +590,17 @@ class TestIncrementalRetention:
         def sync():
             heads = queue[:window]
             if not heads:
-                inc.clear_waiting_retention()
-                full.clear_waiting_retention()
+                inc.clear()
+                full.clear()
                 return
             pool, who = inc.kv, claimants(inc)
             aside = dict(pool._retained_rank_of)
             named = {h: who[k] for h, k in pool.retention.items()}
-            had = bool(inc._retain_window)
-            stay = any(seq.id in inc._retain_window for seq in heads)
+            had = bool(inc._window)
+            stay = any(seq.id in inc._window for seq in heads)
             rebuilds = seen["rebuilds"]
-            inc.set_waiting_retention(heads)
-            full._retain_rebuild(heads)
+            inc.set_heads(heads)
+            full._rebuild(heads)
             if seen["rebuilds"] > rebuilds and had:
                 seen["fallback_gap" if stay else "fallback_none_kept"] += 1
             after = pool._retained_rank_of
@@ -605,14 +609,14 @@ class TestIncrementalRetention:
             )
             seen["handed_back"] += sum(b not in after for b in aside)
             who = claimants(inc)
-            seen["shared"] += len(inc._retain_more)
+            seen["shared"] += len(inc._more)
             seen["handoff"] += sum(
                 h in pool.retention and who[pool.retention[h]] != r
                 for h, r in named.items()
             )
 
         def chain_of_any():
-            return inc.full_prompt_chain(rng.choice(made)) if made else []
+            return inc.bm.full_prompt_chain(rng.choice(made)) if made else []
 
         def same(name, *args):
             """Run one pool op on both; they must answer alike."""
@@ -700,8 +704,8 @@ class TestIncrementalRetention:
             else:
                 keys = [pool.next_reusable_rank() for pool in pools]
                 a, b = (
-                    k if k is None else claimants(bm)[k]
-                    for bm, k in zip((inc, full), keys)
+                    k if k is None else claimants(ret)[k]
+                    for ret, k in zip((inc, full), keys)
                 )
                 assert a == b
             for pool in pools:
@@ -719,7 +723,7 @@ class TestIncrementalRetention:
 
 
 def test_a_pool_that_orders_no_claims_keeps_the_window_consistent(seq_factory):
-    """A pool with `KVBlockPool`'s no-op retention (UMBP): the manager keeps its
+    """A pool with `KVBlockPool`'s no-op retention (UMBP): the window keeps its
     own claims, so requests sharing a prefix can enter and leave the window."""
     from atom.model_engine.kv_block_pool import KVBlockPool
 
@@ -734,9 +738,10 @@ def test_a_pool_that_orders_no_claims_keeps_the_window_consistent(seq_factory):
         )
     )
     bm.kv.__class__ = NoClaims
+    ret = WaitingRetention(bm)
     shared = [1, 2, 3, 4]
     a, b, c = (seq_factory(shared + [t]) for t in (5, 6, 7))
-    assert bm.set_waiting_retention([a, b]) == 1
-    assert bm.set_waiting_retention([a, b, c]) == 1
-    assert bm.set_waiting_retention([a, b]) == 1  # raised IndexError before
+    assert ret.set_heads([a, b]) == 1
+    assert ret.set_heads([a, b, c]) == 1
+    assert ret.set_heads([a, b]) == 1  # raised IndexError before
     assert bm.kv.retention == {}

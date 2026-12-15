@@ -3,9 +3,8 @@
 
 import array
 import logging
-from bisect import bisect_left, insort
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from itertools import islice
 from math import inf, isinf
@@ -105,33 +104,6 @@ def _make_block_removed(hashes: list[int]) -> BlockRemoved:
 
 def _make_all_cleared() -> AllBlocksCleared:
     return AllBlocksCleared()
-
-
-# Queue retention claim keys (`set_waiting_retention`): fresh ones this far
-# apart, and an arrival this far past the last.
-_RETAIN_KEY_STEP = 1024.0
-
-
-def _longest_increasing(values: list[float]) -> list[int]:
-    """Indices of a longest strictly increasing subsequence of `values`."""
-    tails: list[float] = []
-    tail_at: list[int] = []
-    before = [-1] * len(values)
-    for i, v in enumerate(values):
-        j = bisect_left(tails, v)
-        if j == len(tails):
-            tails.append(v)
-            tail_at.append(i)
-        else:
-            tails[j] = v
-            tail_at[j] = i
-        before[i] = tail_at[j - 1] if j else -1
-    out: list[int] = []
-    i = tail_at[-1] if tail_at else -1
-    while i >= 0:
-        out.append(i)
-        i = before[i]
-    return out[::-1]
 
 
 @dataclass(frozen=True)
@@ -305,14 +277,6 @@ class BlockManager:
         self._prompt_hash_chains: WeakKeyDictionary[Sequence, tuple[int, list[int]]] = (
             WeakKeyDictionary()
         )
-        # Queue retention's window (`set_waiting_retention`): seq id -> (claim
-        # key, full prompt chain), in queue order; each named hash's claim
-        # (the pool gets a copy and the changes); and, for each hash more than
-        # one of them names, every claimant's key, sorted. Kept here, not read
-        # back from the pool: a pool that orders no claims (UMBP) keeps none.
-        self._retain_window: dict[int, tuple[float, list[int]]] = {}
-        self._retain_claim: dict[int, float] = {}
-        self._retain_more: dict[int, list[float]] = {}
         # `_adopt_shipped_chain` outcomes; rejections should stay at 0.
         self.shipped_chains_adopted: int = 0
         self.shipped_chains_rejected: int = 0
@@ -1024,126 +988,6 @@ class BlockManager:
             self._prompt_hash_chains[seq] = cached
         return cached[1]
 
-    def set_waiting_retention(self, waiting: Iterable[Sequence]) -> int:
-        """Name the cached content the waiting queue will claim, in queue order
-        (`BlockPool.set_retention`; `ATOM_SCHED_RETAIN_WAITING_PREFIX`).
-
-        Each request's full prompt-block chain is claimed under its key, a
-        positive float growing along `waiting`; a hash two requests share
-        keeps the earlier claim. The chain is the one admission walks
-        (`_prompt_hashes`), completed here for a request that has not been
-        walked yet, so it is hashed once either way.
-
-        Keys are stable, so a call costs the requests that entered, left or
-        moved, and the pool moves only the blocks under the claims that
-        changed (`BlockPool.update_retention`): a longest run of the previous
-        requests still in order keeps its keys, and every other request gets
-        one between its kept neighbours. With none kept, or a gap a float
-        cannot split, every key is drawn afresh (`_retain_rebuild`); the pool
-        ends the same either way. Returns how many hashes are named.
-        """
-        heads = list(waiting)
-        changed = self._retain_increment(heads)
-        if changed is None:
-            self._retain_rebuild(heads)
-        else:
-            claim = self._retain_claim
-            for h, key in changed.items():
-                if key is None:
-                    claim.pop(h, None)
-                else:
-                    claim[h] = key
-            self.kv.update_retention(changed)
-        return len(self._retain_claim)
-
-    def _retain_increment(
-        self, heads: list[Sequence]
-    ) -> dict[int, float | None] | None:
-        """Move the window to `heads`: the claims that changed (hash -> new
-        key, None for unclaimed), or None, with nothing moved, when the keys
-        have to be drawn afresh."""
-        old = self._retain_window
-        stay = [i for i, seq in enumerate(heads) if seq.id in old]
-        kept = [
-            stay[j] for j in _longest_increasing([old[heads[i].id][0] for i in stay])
-        ]
-        if not kept:
-            return None
-        n = len(heads)
-        keys: list[float] = [0.0] * n
-        for i in kept:
-            keys[i] = old[heads[i].id][0]
-        lo, start = 0.0, 0
-        for end in kept + [n]:
-            if end > start:  # evenly inside the gap, a step apart past the tail
-                hi = keys[end] if end < n else inf
-                step = (hi - lo) / (end - start + 1) if end < n else _RETAIN_KEY_STEP
-                for i in range(start, end):
-                    key = lo + step * (i - start + 1)
-                    if not (keys[i - 1] if i > start else lo) < key < hi:
-                        return None
-                    keys[i] = key
-            if end < n:
-                lo, start = keys[end], end + 1
-        more = self._retain_more
-        claim = self._retain_claim
-        changed: dict[int, float | None] = {}
-        kept_ids = {heads[i].id for i in kept}
-        for seq_id, (key, chain) in old.items():
-            if seq_id in kept_ids:
-                continue
-            for h in chain:  # drop the claims of those that left or moved
-                claimants = more.get(h)
-                if claimants is None:
-                    changed[h] = None
-                    continue
-                del claimants[bisect_left(claimants, key)]
-                if len(claimants) == 1:
-                    del more[h]
-                changed[h] = claimants[0]
-        window: dict[int, tuple[float, list[int]]] = {}
-        for seq, key in zip(heads, keys):
-            entry = old.get(seq.id)
-            if seq.id not in kept_ids:  # entered or moved: claim under `key`
-                chain = self.full_prompt_chain(seq) if entry is None else entry[1]
-                entry = (key, chain)
-                for h in chain:
-                    cur = changed[h] if h in changed else claim.get(h)
-                    if cur is None:
-                        changed[h] = key
-                        continue
-                    claimants = more.get(h)
-                    if claimants is None:
-                        more[h] = [cur, key] if cur <= key else [key, cur]
-                    else:
-                        insort(claimants, key)
-                    if key < cur:
-                        changed[h] = key
-            window[seq.id] = entry
-        self._retain_window = window
-        return changed
-
-    def _retain_rebuild(self, heads: list[Sequence]) -> None:
-        """Every claim from scratch, under fresh keys."""
-        claim: dict[int, float] = {}
-        more: dict[int, list[float]] = {}
-        window: dict[int, tuple[float, list[int]]] = {}
-        for i, seq in enumerate(heads):
-            key = _RETAIN_KEY_STEP * (i + 1)
-            chain = self.full_prompt_chain(seq)
-            window[seq.id] = (key, chain)
-            for h in chain:
-                cur = claim.get(h)
-                if cur is None:
-                    claim[h] = key
-                elif h in more:
-                    more[h].append(key)
-                else:
-                    more[h] = [cur, key]
-        self._retain_window, self._retain_more = window, more
-        self._retain_claim = claim
-        self.kv.set_retention(dict(claim))
-
     def full_prompt_chain(self, seq: Sequence) -> list[int]:
         """`seq`'s prompt-block hash chain over every full prompt block: the
         chain admission walks (`_prompt_hashes`), completed where no walk has
@@ -1155,10 +999,6 @@ class BlockManager:
             for i in range(len(chain), n):
                 h = self._block_hash(seq, chain, i, h)
         return chain
-
-    def clear_waiting_retention(self) -> None:
-        self._retain_window, self._retain_claim, self._retain_more = {}, {}, {}
-        self.kv.set_retention(None)
 
     def _adopt_shipped_chain(self, seq: Sequence) -> list[int]:
         """The frontend's chain for `seq` (consumed), or `[]` to hash here.

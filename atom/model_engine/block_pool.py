@@ -231,7 +231,7 @@ class BlockPool(KVBlockPool):
         self._reused: set[int] = set()
         # Queue-aware retention (`set_retention`, off while empty): content
         # hash -> claim key of the waiting request expected to claim it, keys
-        # growing along the queue (`BlockManager.set_waiting_retention`). A
+        # growing along the queue (`WaitingRetention.set_heads`). A
         # free cached block under such a hash is set aside into
         # `_retained[key]` when the cached half reaches it, and is spent only
         # once `_cached` and `_protected` hold nothing else: highest key (the

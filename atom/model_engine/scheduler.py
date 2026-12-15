@@ -61,6 +61,7 @@ from atom.model_engine.prefill_order import (
     ArrivalOrder,
     choose_prefill_order,
 )
+from atom.model_engine.queue_retention import WaitingRetention
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.sequence import (
     Replay,
@@ -107,9 +108,6 @@ _HOLD_WARN_S = 30.0
 _HOLD_SCAN_S = 1.0
 # Each `[PD-PRODUCER-DEFER]` warning repeats at most this often.
 _PD_DEFER_WARN_INTERVAL_S = 60.0
-# How many requests from the head of `waiting` the queue-aware eviction
-# (`ATOM_SCHED_RETAIN_WAITING_PREFIX`) names: past a C64 point's whole queue.
-_RETAIN_WAITING_DEPTH = 64
 
 
 def defers_output(config, family=None) -> bool:
@@ -1363,43 +1361,16 @@ class Scheduler:
         # seq id -> when `has_forward_work` first saw it blocked on a tier lookup
         # (ATOM_DP_IDLE_WHEN_BLOCKED). Bounded by the waiting queue.
         self._forward_blocked_since: dict[int, float] = {}
-        # Queue-aware eviction (`_refresh_waiting_retention`): the waiting
-        # requests (ids, in order) the pool's retention was last built from.
-        self._retain_waiting = envs.ATOM_SCHED_RETAIN_WAITING_PREFIX
-        self._retain_signature: tuple = ()
+        # Queue-aware eviction (`queue_retention.py`); None with it off.
+        self.waiting_retention = (
+            WaitingRetention(self.block_manager)
+            if envs.ATOM_SCHED_RETAIN_WAITING_PREFIX
+            and self.block_manager.enable_prefix_caching
+            else None
+        )
         # (seq id, prompt tokens reused) of requests `share_cache` routing placed
         # on an estimated prefix, for the CoreManager (`_note_dp_reuse`).
         self.dp_reuse_reports: list[tuple] = []
-
-    def _refresh_waiting_retention(self) -> None:
-        """Point the pool's eviction order at the current waiting queue.
-
-        Under FIFO admission plain LRU spends the queue head's prefix first:
-        it was released longest ago, and it is the one needed next. With
-        retention on, cached content no waiting request names goes first, and
-        the named content goes from the back of the queue forward. Updated only
-        when the head `_RETAIN_WAITING_DEPTH` requests change (an arrival, an
-        admission, a preemption, a reorder); an update costs the chains of the
-        requests that entered, left or moved
-        (`BlockManager.set_waiting_retention`). Order only: no block is
-        pinned, so no fit check changes.
-        """
-        bm = self.block_manager
-        if bm is None or not bm.enable_prefix_caching:
-            return
-        heads = [
-            seq
-            for seq in itertools.islice(self.waiting, 0, _RETAIN_WAITING_DEPTH)
-            if seq.status == SequenceStatus.WAITING
-        ]
-        signature = tuple(seq.id for seq in heads)
-        if signature == self._retain_signature:
-            return
-        self._retain_signature = signature
-        if heads:
-            bm.set_waiting_retention(heads)
-        else:
-            bm.clear_waiting_retention()
 
     def _should_yield_decode_to_group_prefill(self, decision: PrefillDecision) -> bool:
         """Whether a decode-only rank yields to a group prefill this tick.
@@ -2991,8 +2962,8 @@ class Scheduler:
             )
         if self.enable_dynamic_chunking:
             self._record_prefill_supply()
-        if self._retain_waiting:
-            self._refresh_waiting_retention()
+        if self.waiting_retention is not None:
+            self.waiting_retention.refresh(self.waiting)
         # Start tier loads for waiting requests whose lookup answered, on this
         # tick whatever the delayer decides. Before the delayer so a request
         # whose load is in flight is not counted as prefillable work (and so a
