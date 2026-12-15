@@ -356,8 +356,9 @@ def _set_up(model: nn.Module, state: SpState) -> None:
 
 
 class GatheredLayerOutput(tuple):
-    """``(full, None)``: a layer's post-layer hidden state, gathered by SP, as its
-    forward hooks receive it -- the layer's ``(hidden_states, residual)`` with no
+    """``(full, None)``: a layer's post-layer hidden state, gathered by SP (or
+    summed by the norm paired with a TP MegaMoE block), as its forward hooks
+    receive it -- the layer's ``(hidden_states, residual)`` with no
     residual left to add (`MiniMaxM3DecoderLayer.aux_hidden_state`, TorchSpec's
     hidden-state export)."""
 

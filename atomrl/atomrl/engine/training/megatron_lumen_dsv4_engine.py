@@ -880,6 +880,7 @@ class MegatronLumenDSV4Engine(MegatronEngine):
             num_experts,
         )
         hf_state = load_hf_safetensors(self.model_name)
+        self._record_export_sizes(hf_state)
         meg_state = dsv4.hf_to_megatron(
             hf_state,
             self._dims,

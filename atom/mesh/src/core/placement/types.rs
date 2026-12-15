@@ -44,6 +44,9 @@ pub enum PlacementPlan {
         decode_policy: &'static str,
         /// Prompt tokens charged to `prefill` until its prefill finishes.
         prefill_tokens: usize,
+        /// Prompt tokens charged to `decode` until its response finishes; `None`
+        /// when the request has no token count.
+        decode_tokens: Option<usize>,
     },
 }
 
@@ -84,4 +87,15 @@ pub enum AdapterError {
     TpSizeMissing { prefill_url: String },
     #[error("PairCtx type does not match adapter")]
     CtxTypeMismatch,
+    /// The request asks for something the backend cannot serve (a client error).
+    #[error("unsupported request: {0}")]
+    UnsupportedRequest(String),
+    /// The deployment cannot serve this pair (a configuration error).
+    #[error("unsupported P/D topology: {0}")]
+    UnsupportedTopology(String),
+    #[error("prefill response missing kv_transfer_params")]
+    MissingPrefillKv,
+    /// P answered with `kv_transfer_params` D cannot use.
+    #[error("invalid prefill kv_transfer_params: {0}")]
+    InvalidPrefillKv(String),
 }

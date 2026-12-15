@@ -46,7 +46,11 @@ from atom.model_engine.collective_rpc import (
     checked_timeout,
     is_plain_rpc_value,
 )
-from atom.process_env import setup_model_runner_process
+from atom.process_env import (
+    gpu_worker_env,
+    scoped_env,
+    setup_model_runner_process,
+)
 from atom.utils import (
     envs,
     get_engine_inbound_addr,
@@ -509,7 +513,7 @@ class AsyncIOProcManager:
         # Register atexit to clean up shared memory even if exit() doesn't complete
         import atexit
 
-        atexit.register(self._cleanup_shared_memory)
+        atexit.register(self._close_broadcast_queue)
         # A multiprocessing barrier cannot reach another node; barrier RPCs are
         # refused instead (see _collective_rpc).
         self.all_ranks_barrier = None if n_remote else ctx.Barrier(proc_num)
@@ -563,7 +567,8 @@ class AsyncIOProcManager:
                     "side_kv_addr": side_kv_addrs[i],
                 },
             )
-            process.start()
+            with scoped_env(**gpu_worker_env()):
+                process.start()
             self.procs.append(process)
 
         self.zmq_ctx = zmq.Context(io_threads=2)
@@ -680,6 +685,24 @@ class AsyncIOProcManager:
                     # the common case and is harmless. Log rather than pass so
                     # a real leak is visible to whoever goes looking.
                     logger.debug(f"{self.label}: shm unlink/close failed: {e}")
+
+    def _close_broadcast_queue(self):
+        """Close the broadcast queue's zmq context at interpreter exit.
+
+        Left to GC, the queue's ``__del__`` calls ``ctx.destroy()`` after GC has
+        already cleared the weakrefs pyzmq tracks the context's sockets with, so
+        the still-open socket is skipped and ``zmq_ctx_term`` blocks forever --
+        the EngineCore then never exits. atexit runs on the main thread before
+        that GC pass and after the busy loop, so nothing is enqueueing.
+        """
+        self._cleanup_shared_memory()
+        close = getattr(getattr(self, "rpc_broadcast_mq", None), "close", None)
+        if close is None:
+            return
+        try:
+            close()
+        except Exception as e:  # noqa: BLE001 - teardown must not raise
+            logger.debug(f"{self.label}: broadcast queue close failed: {e}")
 
     def process_output_sockets(self, output_address: str):
         """Receive results from rank 0's primary output channel."""

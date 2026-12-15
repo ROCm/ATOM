@@ -40,6 +40,7 @@ def mega(monkeypatch):
 
     fake.mega_builds_fused_route = mega_builds_fused_route
     fake.mega_swiglu_limit = lambda layer: 0.0
+    fake.mega_act = lambda layer: "silu"
     fake.MegaFusedExperts = MegaFusedExperts
     monkeypatch.setitem(sys.modules, MEGA_MODULE, fake)
     monkeypatch.delenv("ATOM_MEGA_MOE_QUANT", raising=False)

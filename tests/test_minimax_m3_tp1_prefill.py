@@ -317,9 +317,9 @@ def test_an_aiter_without_per_slot_inputs_is_asked_once(stage2_api, caplog):
     m, h = 3, 5
     seen = []
 
-    def apply(layer, x, *args, output=None, **kwargs):
-        seen.append(output)
-        return output
+    def apply(layer, x, *args, out=None, **kwargs):
+        seen.append(out)
+        return out
 
     method = SimpleNamespace(
         quant_type=None,
@@ -372,17 +372,17 @@ def test_an_aiter_without_per_slot_inputs_is_asked_once(stage2_api, caplog):
 @pytest.mark.parametrize("own_tensor", [False, True])
 def test_summed_routes_take_aiters_output_without_a_copy(stage2_api, own_tensor):
     """Outside a route bucket the summed output goes to `apply` as its
-    ``output``: aiter's fused_moe writes it in place, so nothing is copied; an
+    ``out``: aiter's fused_moe writes it in place, so nothing is copied; an
     expert path that returns its own tensor is copied into it."""
     m, h = 3, 5
     x, routes = torch.zeros(m, h), torch.zeros(m, 4, h)
     seen = {}
 
-    def apply(layer, x, *args, output=None, **kwargs):
-        seen["output"] = output
+    def apply(layer, x, *args, out=None, **kwargs):
+        seen["out"] = out
         if own_tensor:
             return torch.full((m, h), 2.0)
-        return output.fill_(1.0)
+        return out.fill_(1.0)
 
     method = SimpleNamespace(
         fused_experts=None, use_triton=False, fp8_activations=False, apply=apply
@@ -397,8 +397,8 @@ def test_summed_routes_take_aiters_output_without_a_copy(stage2_api, own_tensor)
         method, layer, x, None, None, None, None, None, routes, False
     )
     assert used is False and not stage2_api.prepared
-    assert seen["output"].data_ptr() == routes.data_ptr()
-    assert seen["output"].shape == (m, h)
+    assert seen["out"].data_ptr() == routes.data_ptr()
+    assert seen["out"].shape == (m, h)
     want = 2.0 if own_tensor else 1.0
     assert (routes.view(-1)[: m * h] == want).all()
     assert not routes.view(-1)[m * h :].any()
