@@ -102,10 +102,15 @@ impl GrpcPDRouter {
     /// server is the KV connector's own); otherwise ATOM pairs through
     /// `AtomPairs` and SGLang pairs by bootstrap. The workers registered by
     /// now, and every one registered later, must be ones the mode can pair
-    /// ([`admit_pd_worker`]).
+    /// ([`admit_pd_worker`]). The check is installed before the registry is
+    /// read, so a worker registered after that read (registration keeps
+    /// running beside startup) meets it at registration.
     async fn pair_mode(ctx: &Arc<AppContext>) -> Result<PairMode, String> {
         let config = &ctx.router_config;
         let vllm_mooncake = config.backend == BackendType::Vllm;
+        ctx.set_worker_admission(Arc::new(move |worker: &dyn Worker| {
+            admit_pd_worker(vllm_mooncake, worker)
+        }));
         let registry = &ctx.worker_registry;
         let workers = [
             registry.get_prefill_workers(),
@@ -129,9 +134,6 @@ impl GrpcPDRouter {
             let mapping = config.atom_pd_rank_mapping_policy;
             PairMode::AtomPairs(Arc::new(AtomPairs::new(registry.clone(), mapping)))
         };
-        ctx.set_worker_admission(Arc::new(move |worker: &dyn Worker| {
-            admit_pd_worker(vllm_mooncake, worker)
-        }));
         Ok(pairs)
     }
 
