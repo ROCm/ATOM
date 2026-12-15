@@ -16,10 +16,6 @@ from aiter import (
     get_mla_metadata_info_v1,
     get_mla_metadata_v1,
 )
-from aiter.dist.parallel_state import (
-    get_tensor_model_parallel_world_size,
-    get_tp_group,
-)
 from aiter.ops.attention import (
     get_mla_decode_fwd_max_splits,
     get_mla_decode_shape_support,
@@ -632,6 +628,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         # builds this builder.
         self._index_prefill_tp_world = self._prefill_indexer_tp_world(config)
         if self._index_prefill_tp_world > 1:
+            from aiter.dist.parallel_state import get_tp_group
+
             warm_qsplit_gather(
                 get_tp_group(), self._index_prefill_tp_world, self.device
             )
@@ -3536,6 +3534,11 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             self._indexer_fp4 and self.index_kpool == 1 and self.dcp_world_size == 1
         ):
             return 1
+        from aiter.dist.parallel_state import (
+            get_tensor_model_parallel_world_size,
+            get_tp_group,
+        )
+
         tp = get_tensor_model_parallel_world_size()
         if tp <= 1:
             return 1
@@ -3570,6 +3573,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         gathers rank-major and would need its own slot conversion."""
         if self._index_prefill_tp_world <= 1:
             return dcp_split
+        from aiter.dist.parallel_state import get_tp_group
+
         return RowSplit.of(
             rows,
             get_tp_group().rank_in_group,

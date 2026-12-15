@@ -133,12 +133,6 @@ def mla_builder_cls():
             get_mla_decode_fwd_max_splits=noop,
             get_mla_decode_shape_support=noop,
         ),
-        "aiter.dist": _module("aiter.dist"),
-        "aiter.dist.parallel_state": _module(
-            "aiter.dist.parallel_state",
-            get_tensor_model_parallel_world_size=lambda: 1,
-            get_tp_group=noop,
-        ),
         "triton": _module("triton", next_power_of_2=lambda value: value),
         "atom.distributed.dcp_utils": _module(
             "atom.distributed.dcp_utils",
