@@ -127,8 +127,8 @@ step, before it admits from the waiting queue and after. `ShortFirstOrder` order
 rank's requests inside a step the group has already agreed on; the delayer's
 decision, the cost target and the long-prefill cap are untouched.
 (`ShortestFirstAdmission` sorts `waiting` earlier, before the delayer reads the
-queue, so under DP attention the sorted head can change what a rank reports to
-it; it has been measured only at DP=1.) `ShortFirstOrder`'s order is:
+queue; it was measured only at DP=1 with an offload connector, and startup refuses
+DP attention, mixed prefill-decode and P/D with it.) `ShortFirstOrder`'s order is:
 
 1. a preemption victim until it is admitted again, and a request that
    `ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS` steps have overtaken (the starvation

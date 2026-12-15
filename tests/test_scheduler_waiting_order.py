@@ -402,20 +402,43 @@ def test_refuses_a_server_the_order_is_not_for(age_s, reserve, config, what):
     assert _sched(4096, **config).prefill_order is ARRIVAL_ORDER
 
 
-@SWITCHES
-def test_runs_with_a_kv_connector(age_s, reserve):
-    """The order is for connector-backed servers (KV offload, P/D)."""
+def _choose(age_s, reserve, cost_balance=False, **config):
     with mock.patch.multiple(
         "atom.model_engine.prefill_order.envs",
         ATOM_SCHED_SHORTEST_FIRST_AGE_S=age_s,
         ATOM_SCHED_PARTIAL_RESERVE_TOKENS=reserve,
     ):
-        order = choose_prefill_order(
-            types.SimpleNamespace(kv_connector=object()),
-            MockConfig(enable_rapidserve=False),
+        return choose_prefill_order(
+            types.SimpleNamespace(kv_connector=object(), cost_balance=cost_balance),
+            MockConfig(enable_rapidserve=False, **config),
         )
-    assert isinstance(order, ShortestFirstAdmission)
-    assert (order.age_s, order.reserve_tokens) == (age_s, reserve)
+
+
+@SWITCHES
+def test_runs_with_an_offload_connector(age_s, reserve):
+    """The order is for servers with a KV offload tier, where it was measured."""
+    for kv in ({}, {"kv_connector": "lmcache_mp", "kv_role": "offload"}):
+        order = _choose(age_s, reserve, kv_transfer_config=kv)
+        assert isinstance(order, ShortestFirstAdmission)
+        assert (order.age_s, order.reserve_tokens) == (age_s, reserve)
+
+
+@SWITCHES
+@pytest.mark.parametrize(
+    ("setting", "what"),
+    [
+        ({"cost_balance": True}, "DP attention"),
+        ({"enable_mixed_prefill_decode": True}, "--enable-mixed-prefill-decode"),
+        ({"kv_transfer_config": {"kv_role": "kv_producer"}}, "kv_producer"),
+        ({"kv_transfer_config": {"kv_role": "kv_consumer"}}, "kv_consumer"),
+        ({"kv_transfer_config": {"kv_connector": "multi"}}, "multi"),
+    ],
+)
+def test_refuses_what_was_not_measured(age_s, reserve, setting, what):
+    """DP attention (the sort runs before the delayer reads the queue), mixed
+    prefill-decode and P/D disaggregation were never run with the order."""
+    with pytest.raises(ValueError, match=what):
+        _choose(age_s, reserve, **setting)
 
 
 def test_the_delayer_sees_the_waiting_queue(seq_factory):

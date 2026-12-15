@@ -509,16 +509,25 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
     if rows == 0:
         if age_s <= 0 and reserve_tokens <= 0:
             return ARRIVAL_ORDER
-        # A KV connector is no refusal: the sort and the reserve handle its
-        # tier resumes, parked remote-KV requests and P/D admission gate.
-        # Measured only with DP=1 and an LMCache offload connector; P/D, DP
-        # attention and mixed prefill-decode run untested.
+        # Refused where it has not been run: it was measured only with DP=1
+        # and an offload connector (whose tier resumes and parked remote-KV
+        # requests the sort and the reserve handle).
+        kv = getattr(config, "kv_transfer_config", None) or {}
+        kv_role = "multi" if kv.get("kv_connector") == "multi" else kv.get("kv_role")
         if config.enable_rapidserve:
             # Neither of the schedulers its engines run asks an order.
             refusal = "--enable-rapidserve"
         elif config.scheduler_delay_factor > 0:
             # `resume` would reserve for a Phase 2 the delay may hold.
             refusal = "--scheduler-delay-factor"
+        elif sched.cost_balance:
+            # The sort runs before the delayer reads the queue, so it would
+            # change what a rank reports to the group.
+            refusal = "DP attention over more than one rank"
+        elif config.enable_mixed_prefill_decode:
+            refusal = "--enable-mixed-prefill-decode"
+        elif kv_role not in (None, "offload"):
+            refusal = f"a {kv_role} KV connector (prefill/decode disaggregation)"
         else:
             return ShortestFirstAdmission(age_s, reserve_tokens)
         raise ValueError(
