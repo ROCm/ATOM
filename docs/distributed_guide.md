@@ -350,9 +350,12 @@ and that sets `session_migrate_margin` (`umbp_pool`, or `mooncake_store` as
 `mooncake_store.session_migrate_margin`, see the offload README's settings
 table): the session's history follows it, so a session may move off a crowded
 owner to the emptiest rank. Child correlation IDs are independent sessions and do
-not inherit the parent's rank. For an established session, load accounting
-charges only positive prompt-length growth rather than repeatedly charging the
-complete cached conversation.
+not inherit the parent's rank. For an established session that stays on its
+owner, load accounting charges only positive prompt-length growth rather than
+repeatedly charging the complete cached conversation. A moved session is charged
+on its new rank: with `umbp_pool` the history is copied whole, so again only the
+growth; with `mooncake_store` the prompt minus the history the Store tier loads
+(whole chunks above `OFFLOAD_MIN_LOAD_TOKENS`).
 
 The OpenAI server reads the session ID from `X-Dynamo-Session-ID`, falling back
 to `X-Correlation-ID`; `X-Dynamo-Parent-Session-ID` is retained for routing
