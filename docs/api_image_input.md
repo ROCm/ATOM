@@ -19,12 +19,14 @@ rules is HTTP 400 before generation.
   is no Files API, so a `file_id` is refused.
 - **Formats.** JPEG, PNG, GIF (its first frame) and WebP, recognised from the
   bytes rather than the type a data URL declares or a server sends. The image
-  keeps its own mode; color conversion is the processor's.
+  keeps its own mode, unless it is scaled (below); color conversion is the
+  processor's.
 - **Size.** An image is at most 32 MiB, base64 or fetched, and a request's
   images at most 64 MiB together, and a request carries at most 600 images.
   An image with a side longer than 8192 px, or 4096 px from 15 images a
   request on, is scaled down to fit, keeping its aspect ratio, where
-  DeepSeek's contract refuses it.
+  DeepSeek's contract refuses it; it still holds at most that side squared
+  in pixels (67.1 or 16.8 megapixels).
   Beyond DeepSeek's limits, a request's images hold at most 256 megapixels
   together once decoded, as their headers say before any is decoded: images
   that compress well would otherwise fit the byte limits and decode to tens

@@ -291,6 +291,32 @@ def test_a_phones_multi_picture_jpeg_loads():
     assert image.format == "MPO"
 
 
+def test_a_scaled_image_holds_at_most_a_side_squared_pixels():
+    """As many pixels as the largest image accepted when a longer side was
+    refused: scaling does not raise what one image may decode to."""
+    with pytest.raises(ValueError, match="at most 67.1 megapixels"):
+        _load(_image(_data_url(_png_header(8193, 8193))))
+    with pytest.raises(ValueError, match="at most 16.8 megapixels"):
+        _load(_image(_data_url(_png_header(4097, 4096))), *[_image(PNG)] * 14)
+
+
+@pytest.mark.parametrize("mode, scaled", [("1", "L"), ("P", "RGBA")])
+def test_a_bilevel_or_palette_image_is_scaled_smoothly(mode, scaled):
+    """Pillow scales `1` and `P` by dropping rows, so a scanned page's
+    one-pixel rules would vanish: they are scaled as gray or RGBA."""
+    page = Image.new(mode, (100, 9000), 1 if mode == "1" else 0)
+    if mode == "P":
+        page.putpalette([255, 255, 255, 0, 0, 0])  # 0 white, 1 black
+    for y in range(0, 9000, 7):
+        page.paste(0 if mode == "1" else 1, (0, y, 100, y + 1))
+    out = io.BytesIO()
+    page.save(out, format="PNG")
+    [image] = _load(_image(_data_url(out.getvalue())))
+    assert image.mode == scaled and image.size == (91, 8192)
+    column = [image.getpixel((45, y)) for y in range(image.height)]
+    assert len(set(column)) > 2  # every rule leaves a trace, none is dropped
+
+
 def test_low_detail_takes_a_16_bit_image():
     """A depth map or a scan: Pillow resizes no 16-bit mode as it stands."""
     out = io.BytesIO()

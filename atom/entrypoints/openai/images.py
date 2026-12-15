@@ -261,7 +261,9 @@ def _shut(sock: socket.socket) -> None:
 def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
     """The image in its own mode, as the media loader returns one: color
     conversion is the processor's, which may use the alpha channel. A side
-    longer than ``side`` is scaled down to it, keeping the aspect ratio."""
+    longer than ``side`` is scaled down to it, keeping the aspect ratio; the
+    image holds at most ``side`` squared pixels, the most it held when such a
+    side was refused."""
     from PIL import Image
 
     # Pillow fails on bad data with more than OSError (SyntaxError, IndexError,
@@ -277,6 +279,12 @@ def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
             f"unsupported image format {image.format}; "
             "supported: JPEG, PNG, GIF, WebP"
         )
+    width, height = image.size
+    if width * height > side * side:
+        raise ValueError(
+            f"an image is at most {side * side / 10**6:.1f} megapixels, "
+            f"got {width}x{height}"
+        )
     admit(image)
     try:
         # Decode now, so bad data fails here rather than in the processor. An
@@ -286,8 +294,10 @@ def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
         raise ValueError("invalid image data") from exc
     fit = LOW_DETAIL_SIDE if detail == "low" else side
     if max(image.size) > fit:
-        if image.mode.startswith("I;16"):
-            image = image.convert("I")  # Pillow resizes no 16-bit mode
+        # Pillow resizes no 16-bit mode, and `1` and `P` only by dropping
+        # rows: a scanned page's thin lines would vanish.
+        if image.mode in ("1", "P") or image.mode.startswith("I;16"):
+            image = image.convert({"1": "L", "P": "RGBA"}.get(image.mode, "I"))
         image.thumbnail((fit, fit))
     return image
 
