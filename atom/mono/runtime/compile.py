@@ -57,7 +57,7 @@ def compile_recorded(launcher, abi) -> Record:
 
 def trace(launcher, abi) -> Record:
     """``launcher``'s hand-offs, traced compile-only (no launch, no GPU needed
-    with ``ARCH`` set); raises if no stage was traced."""
+    with ``FLYDSL_GPU_ARCH`` set); raises if no stage was traced."""
     rec = compile_recorded(launcher, abi)
     if not rec.stages:
         raise RuntimeError("nothing traced")
