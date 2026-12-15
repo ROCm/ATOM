@@ -316,7 +316,10 @@ def answer_stop_check(channel: ReasoningChannel | None):
     reader its response is built with, so the seq ends where the text is cut."""
     if channel is None or not channel.stops:
         return None
-    detokenizer = IncrementalStreamDetokenizer(tokenizer)
+    # The text the response is built from, synthetic text included.
+    detokenizer = IncrementalStreamDetokenizer(
+        tokenizer, synthetic_text=synthetic_token_text
+    )
     reader = channel.stream()
 
     def reached(token_ids) -> bool:

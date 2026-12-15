@@ -826,10 +826,34 @@ class TestStopStringsEndTheAnswerNotTheReasoning:
     def test_an_answer_with_no_reasoning_is_cut_too(self):
         channel = ReasoningChannel(stops=("STOP", "END"))
         filt = channel.stream()
-        assert filt.process("one ST") == [("content", "one ")]
-        assert filt.process("OP two END") == []
+        out = filt.process("one ST") + filt.process("OP two END")
+        assert out == [("content", "one"), ("content", " ")]
         assert filt.hit_stop and filt.flush(stopped=True) == []
         assert filt.process("more") == []
+
+    @pytest.mark.parametrize("stop", [">", "|", "response", "close"])
+    def test_a_stop_inside_the_framing_does_not_cut(self, stop):
+        """K3.1 sends `<|open|>`, `response` and `<|sep|>` as separate tokens:
+        a stop is read on the answer once its framing is gone."""
+        dialect, _ = resolve_dialect("<|open|>think<|sep|>")
+        channel = ReasoningChannel(dialect=dialect, starts_open=True, stops=(stop,))
+        tokens = ["x", "<|close|>", "think", "<|sep|>", "<|open|>", "response"]
+        tokens += ["<|sep|>", "Hello there", "<|close|>", "response", "<|sep|>"]
+        filt = channel.stream()
+        segments = [e for t in tokens for e in filt.process(t)]
+        segments += filt.flush(stopped=True)
+        content = "".join(x for k, x in segments if k == "content")
+        expected = "Hello there".split(stop)[0]
+        assert content == expected
+        assert channel.split("".join(tokens), stopped=True)[1] == expected
+
+    def test_the_stop_that_ends_first_cuts_whatever_the_chunking(self):
+        channel = ReasoningChannel(stops=("abcdef", "cd"))
+        for chunks in (["x abcdef"], ["x abcd", "ef"], list("x abcdef")):
+            filt = channel.stream()
+            out = [e for c in chunks for e in filt.process(c)]
+            out += filt.flush(stopped=True)
+            assert "".join(x for _, x in out) == "x ab"
 
     def test_no_stop_in_the_answer_changes_nothing(self):
         dialect, _ = resolve_dialect("<think></think>")

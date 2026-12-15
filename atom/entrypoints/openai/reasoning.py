@@ -158,8 +158,10 @@ class ReasoningFilter:
     :class:`ReasoningChannel` rather than passing it by hand.
 
     ``stops`` are the client's stop strings. They end the answer, never the
-    reasoning: the first one in the answer's text is cut off with everything
-    after it, and ``hit_stop`` says so.
+    reasoning: read on the answer's text once its markers are gone, the one
+    that ends first cuts it there, with everything after, and sets
+    ``hit_stop``. A generation would have stopped at that one whatever the
+    chunking, so the stream and the whole output cut alike.
 
     Every marker question goes to :class:`MarkerScanner`, the same reader the
     tool-call side uses. It used to have its own: an `_earliest_marker` whose
@@ -181,8 +183,10 @@ class ReasoningFilter:
         stops: tuple[str, ...] = (),
     ) -> None:
         self.starts_thinking = starts_thinking
-        self._stops = frozenset(s for s in stops if s)
+        self._stops = tuple(s for s in stops if s)
         self.hit_stop = False
+        # Answer text that may be the start of a stop: as much as one could be.
+        self._stop_held = ""
         self.dialect = dialect
         speaking = dialect or FALLBACK_DIALECT
         self._think_end = speaking.think_end_marker
@@ -224,7 +228,8 @@ class ReasoningFilter:
     @property
     def held_text(self) -> str:
         """Unresolved marker prefix that may still become visible text."""
-        return self._scanner.held if self._scanner is not None else ""
+        held = self._scanner.held if self._scanner is not None else ""
+        return join_text((self._stop_held, held)) if self._stop_held else held
 
     def _scanner_for(self, state: int) -> MarkerScanner | None:
         """What this state has to watch for. ``None`` when that is nothing,
@@ -237,10 +242,8 @@ class ReasoningFilter:
             # is the model's own words; another one (K3's tools opener) means
             # the answer's channels have begun, wherever it falls.
             watched |= self._open_markers | self._end_markers
-        if state == 1:
+        elif state == 1:
             watched |= self._end_markers | self._answer_end_markers
-        else:
-            watched |= self._stops
         return MarkerScanner(tuple(sorted(watched))) if watched else None
 
     @property
@@ -249,8 +252,40 @@ class ReasoningFilter:
 
     def process(self, text: str) -> list:
         """Consume one chunk; return what it completed."""
+        return self._cut(self._read(text)) if self._stops else self._read(text)
+
+    def _cut(self, events: list, *, final: bool = False) -> list:
+        """``events`` with the answer cut at the first stop to end."""
+        if self.hit_stop:
+            return []
         out: list = []
-        while not self.hit_stop:
+        for field, text in events:
+            if field != "content":
+                if self._stop_held:  # a stop does not span the reasoning
+                    out.append(("content", self._stop_held))
+                    self._stop_held = ""
+                out.append((field, text))
+                continue
+            text = self._stop_held + text
+            ends = [(i + len(s), i) for s in self._stops if (i := text.find(s)) >= 0]
+            if ends:
+                cut = min(ends)[1]
+                if cut:
+                    out.append(("content", text[:cut]))
+                self.hit_stop, self._scanner, self._stop_held = True, None, ""
+                return out
+            keep = 0 if final else min(len(text), max(map(len, self._stops)) - 1)
+            if len(text) > keep:
+                out.append(("content", text[: len(text) - keep]))
+            self._stop_held = text[len(text) - keep :]
+        if final and self._stop_held:
+            out.append(("content", self._stop_held))
+            self._stop_held = ""
+        return out
+
+    def _read(self, text: str) -> list:
+        out: list = []
+        while True:
             if self._scanner is None:
                 if text:
                     out.append((self._field, text))
@@ -266,9 +301,6 @@ class ReasoningFilter:
                 elif self.state == 1:
                     self._keep(scan.released)
             if scan.hit is None:
-                return out
-            if self.state != 1 and scan.hit in self._stops:
-                self.hit_stop, self._scanner = True, None
                 return out
             if self.state == 1 and scan.hit in self._answer_end_markers:
                 # Decided by what follows: see `_close_channel`.
@@ -303,7 +335,6 @@ class ReasoningFilter:
             if self.state == 1:
                 out.extend(self._close_channel(scan.hit, stopped=True))
             text = self._enter(1 if self.state == 0 else 2)
-        return out
 
     def _enter(self, state: int) -> str:
         """Move to `state`, whose markers differ; return the text the old
@@ -348,9 +379,6 @@ class ReasoningFilter:
         if not self._answer_closed or at in self._exits_to_answer or not stopped:
             return []
         reply = join_text(parts) if parts is not None else kept.getvalue()
-        cuts = [i for i in map(reply.find, self._stops) if i >= 0]
-        if cuts:
-            reply, self.hit_stop = reply[: min(cuts)], True
         return [
             ("content", reply[i : i + _REPLAY_PIECE])
             for i in range(0, len(reply), _REPLAY_PIECE)
@@ -368,7 +396,7 @@ class ReasoningFilter:
         out = [(self._field, rest)] if rest else []
         if self.state == 1:
             out.extend(self._close_channel(None, stopped=stopped))
-        return out
+        return self._cut(out, final=True) if self._stops else out
 
     def read_whole_events(self, text: str, *, stopped: bool) -> list:
         """A complete output's events, flushed: the whole output in one feed,

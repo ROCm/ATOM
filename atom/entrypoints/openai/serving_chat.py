@@ -215,21 +215,12 @@ def validate_stream_options(stream: bool | None, stream_options: Any) -> None:
         raise ValueError("stream_options.include_usage must be a boolean")
 
 
-# The reasoning reader watches stop strings by their prefixes, whose total
-# length grows with the square of a stop string's.
-MAX_STOP_CHARS = 1024
-
-
 def validate_chat_request(request: ChatCompletionRequest) -> None:
     """Validate tool / tool_choice / response_format shape before dispatch.
 
     Raises ``ValueError`` (surfaced as HTTP 400) on malformed input so the
     engine is never handed a request the chat template cannot render.
     """
-    if sum(map(len, request.stop or ())) > MAX_STOP_CHARS:
-        raise ValueError(
-            f"stop strings are at most {MAX_STOP_CHARS} characters together"
-        )
     if request.top_logprobs is not None and not request.logprobs:
         raise ValueError("top_logprobs requires logprobs=true")
     validate_stream_options(request.stream, request.stream_options)
