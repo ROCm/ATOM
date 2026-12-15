@@ -384,14 +384,14 @@ class KVConnectorFactory:
 
     @classmethod
     def _pool_sharing_leaf(cls, config: Any) -> tuple[str, dict[str, Any]] | None:
-        """The one leaf whose `shares_pool` hook offers routing something. A
-        hook may answer None (a Store with no margin set), which leaves the
-        other leaves to answer.
+        """The leaf whose `shares_pool` answer routing takes: the one that
+        sets a `session_migrate_margin`, else the first that answers. A hook
+        may answer None (a Store with no margin set).
 
         Raises:
-            ValueError: Two leaves both offer routing a shared pool.
+            ValueError: Two leaves both set a `session_migrate_margin`.
         """
-        found = None
+        offers = []
         for name, sub in cls.leaf_connectors(config) or ():
             target = cls._shares_pool.get(name)
             if target is None:
@@ -400,15 +400,17 @@ class KVConnectorFactory:
             sharing = getattr(importlib.import_module(module), attr)(
                 sub.kv_transfer_config
             )
-            if sharing is None:
-                continue
-            if found is not None:
-                raise ValueError(
-                    f"KV connectors {found[0]} and {name} both offer DP routing "
-                    "a shared pool; configure session migration on one"
-                )
-            found = (name, sharing)
-        return found
+            if sharing is not None:
+                offers.append((name, sharing))
+        moving = [o for o in offers if o[1].get("session_migrate_margin") is not None]
+        if len(moving) > 1:
+            raise ValueError(
+                f"KV connectors {moving[0][0]} and {moving[1][0]} both set "
+                "session_migrate_margin; set it on one"
+            )
+        if moving:
+            return moving[0]
+        return offers[0] if offers else None
 
     @classmethod
     def is_offload_backend(cls, name: str) -> bool:

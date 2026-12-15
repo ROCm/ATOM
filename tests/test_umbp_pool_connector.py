@@ -116,14 +116,16 @@ class TestRegistry:
             "session_migrate_margin": 0.1,
         }
         assert KVConnectorFactory.pool_sharing_source(config) == "umbp_pool"
-        both = {
-            "kv_connector": "multi",
-            "connectors": [
-                {**store, "mooncake_store.session_migrate_margin": 0.2},
-                pool,
-            ],
-        }
-        with pytest.raises(ValueError, match="both offer DP routing"):
+        # The margin may sit on the Store instead: the pool's own answer
+        # (no margin) does not compete with it.
+        moving_store = {**store, "mooncake_store.session_migrate_margin": 0.2}
+        config = config_with(
+            {"kv_connector": "multi", "connectors": [transfer(), moving_store]}
+        )
+        assert KVConnectorFactory.pool_sharing(config)["session_migrate_margin"] == 0.2
+        assert KVConnectorFactory.pool_sharing_source(config) == "mooncake_store"
+        both = {"kv_connector": "multi", "connectors": [moving_store, pool]}
+        with pytest.raises(ValueError, match="both set session_migrate_margin"):
             KVConnectorFactory.pool_sharing(config_with(both))
 
     def test_no_share_provides_and_shares_no_pool(self):

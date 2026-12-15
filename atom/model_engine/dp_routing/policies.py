@@ -55,7 +55,7 @@ class SessionPolicy(LoadPolicy):
     the new rank loads (a tier's load floor and chunk); None credits it all.
     It assumes a cold new rank: the rank's own cached prefix is not counted,
     and the floor is taken on the whole history, not on what lies past that
-    prefix. On a partly warm rank it can be off by less than the floor.
+    prefix. On a partly warm rank it can be off by up to a floor or a chunk.
     """
 
     stateful = True
