@@ -1268,33 +1268,6 @@ class Scheduler:
         bind_block_manager = getattr(self.kv_connector, "bind_block_manager", None)
         if callable(bind_block_manager):
             bind_block_manager(self.block_manager)
-        if (
-            envs.ATOM_SCHED_ANCHOR_TIER_CHUNK
-            and self.block_manager is not None
-            and self._connector_flag("is_offload")
-        ):
-            # The offload shells (`LMCacheMPConnectorScheduler`,
-            # `LMCacheOffloadConnectorScheduler`) inherit `chunk_size = 0` from
-            # the base; the tier's chunk lives on the implementation behind
-            # `_impl`, bound just above.
-            tier_chunk = int(
-                getattr(self.kv_connector, "chunk_size", 0)
-                or getattr(getattr(self.kv_connector, "_impl", None), "chunk_size", 0)
-                or 0
-            )
-            if self.block_manager.align_anchor_to_tier_chunk(tier_chunk):
-                logger.info(
-                    "prompt-end checkpoints floored to the CPU tier's %d-token "
-                    "chunk (ATOM_SCHED_ANCHOR_TIER_CHUNK)",
-                    tier_chunk,
-                )
-            else:
-                logger.warning(
-                    "ATOM_SCHED_ANCHOR_TIER_CHUNK: the connector reports no tier "
-                    "chunk coarser than the hash block (%d tokens); anchors stay "
-                    "where they are",
-                    tier_chunk,
-                )
 
         from atom.distributed.kv_events import (
             EventPublisher as _EventPublisher,
@@ -1394,7 +1367,6 @@ class Scheduler:
         # requests (ids, in order) the pool's retention was last built from.
         self._retain_waiting = envs.ATOM_SCHED_RETAIN_WAITING_PREFIX
         self._retain_signature: tuple = ()
-        self._save_pending_ckpt = envs.ATOM_SCHED_SAVE_PENDING_CKPT
         # (seq id, prompt tokens reused) of requests `share_cache` routing placed
         # on an estimated prefix, for the CoreManager (`_note_dp_reuse`).
         self.dp_reuse_reports: list[tuple] = []
@@ -3019,11 +2991,6 @@ class Scheduler:
             self._record_prefill_supply()
         if self._retain_waiting:
             self._refresh_waiting_retention()
-        if self._save_pending_ckpt and self.deferred_free_blocks:
-            # A deferral waiting on a checkpoint store has no completion report
-            # to wake it if the store is dropped before it lands: ask again.
-            for seq in list(self.deferred_free_blocks.values()):
-                self._maybe_release_deferred(seq)
         # Start tier loads for waiting requests whose lookup answered, on this
         # tick whatever the delayer decides. Before the delayer so a request
         # whose load is in flight is not counted as prefillable work (and so a
