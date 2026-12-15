@@ -1833,7 +1833,7 @@ class Scheduler:
                 # WAITING again, below.
                 if seq.id in self._early_load.entries:
                     # Phase 2 walks past an early load in flight without
-                    # counting it (`early_waiting`), so neither does this probe.
+                    # counting it (`lookup_free_waiters`), nor does this probe.
                     continue
                 examined += 1
                 continue
@@ -2850,18 +2850,19 @@ class Scheduler:
         resume_partials = (
             delayer_allows and prefill_budget > 0 and self._partial_prefill_count > 0
         )
-        # Short-first (ATOM_PREFILL_SHORT_FIRST_TOKENS=S > 0): with a partial to
-        # resume, Phase 2 runs first on at most S tokens, admitting fresh waiting
-        # prefills that finish whole within them and an offload resume's next
-        # chunk from what is left; the partials then resume on what the shorts
-        # leave of `prefill_budget` and, under DP cost balancing, of the cost
-        # floor. Only on a tick where the first partial would still get a chunk
-        # with all of S and the cost target spent; otherwise the default order,
-        # so short arrivals never stall a long prompt.
+        # Short-first (ATOM_PREFILL_SHORT_FIRST_TOKENS=S > 0): with a partial of
+        # more than S tokens left to resume, Phase 2 runs first on at most S
+        # tokens, admitting fresh waiting prefills that finish whole within them
+        # and an offload resume's next chunk from what is left; the partials
+        # then resume on what the shorts leave of `prefill_budget` and, under DP
+        # cost balancing, of the cost floor. Only on a tick where the first
+        # partial would still get a chunk with all of S and the cost target
+        # spent; otherwise the default order. So short arrivals never stall a
+        # long prompt's partial, and a held waiting prompt waits only for the
+        # long partials: a short's own tail (cut at a checkpoint or for an
+        # offload load) does not keep short-first on.
         short_first = self.prefill_short_first_tokens if resume_partials else 0
-        if short_first and not self._short_first_leaves_a_chunk(
-            short_first, prefill_budget
-        ):
+        if short_first and not self._short_first_applies(short_first, prefill_budget):
             short_first = 0
         if resume_partials and not short_first:
             num_seqs_prefill, num_batched_tokens = self._resume_partial_prefills(
@@ -2875,9 +2876,12 @@ class Scheduler:
         # ---- Phase 2: new requests from waiting ----
         prefix_waiters: deque[Sequence] = deque()
         prefix_bypass_left = self._prefix_bypass_limit()
-        # Early-loading requests held in `prefix_waiters` (they keep their place
-        # but bound nothing: they are not waiting on a lookup).
-        early_waiting = 0
+        # Requests in `prefix_waiters` not waiting on a lookup: early loads in
+        # flight and short-first holds. They keep their place and do not start
+        # spending the bypass budget; once a lookup waiter is parked, though,
+        # every further head spends it, a short-first hold included (only an
+        # early load in flight is walked past for free).
+        lookup_free_waiters = 0
         # The gate above leaves the partial a chunk, so S < prefill_budget.
         admit_budget = short_first or prefill_budget
         while (
@@ -2888,7 +2892,7 @@ class Scheduler:
             and num_batched_tokens < admit_budget
             and self._tick_cost < self._tick_cost_limit
         ):
-            if len(prefix_waiters) > early_waiting:
+            if len(prefix_waiters) > lookup_free_waiters:
                 # A lookup waiter is parked, so each further head spends the
                 # bypass budget -- except an early load in flight, which is
                 # walked past for free, as `_can_admit_head_prefill` does.
@@ -2947,7 +2951,7 @@ class Scheduler:
                 # place in line (the tail would let later arrivals pass it once
                 # it lands) and let the requests behind it go first.
                 prefix_waiters.append(seq)
-                early_waiting += 1
+                lookup_free_waiters += 1
                 continue
 
             # Its prefix is still being copied in from another rank's pool:
@@ -3164,10 +3168,10 @@ class Scheduler:
             )
             if short_first and seq.num_tokens - start > budget_remaining:
                 # Short-first pass: it cannot finish whole in what is left of
-                # S. It keeps its place and, not waiting on a lookup, bounds
-                # nothing (as an early load does).
+                # S. It keeps its place and, not waiting on a lookup, does not
+                # start spending the bypass budget (see `lookup_free_waiters`).
                 prefix_waiters.append(seq)
-                early_waiting += 1
+                lookup_free_waiters += 1
                 continue
             # `start` comes from the hit `can_allocate` offered, before
             # `allocate` may disown the boundary. The worker fits
@@ -4689,32 +4693,36 @@ class Scheduler:
             num_scheduled_tokens.append(chunk)
         return num_seqs_prefill, num_batched_tokens
 
-    def _short_first_leaves_a_chunk(
-        self, short_first: int, prefill_budget: int
-    ) -> bool:
-        """Whether the first partial `_resume_partial_prefills` would resume
-        still gets a chunk behind a short-first pass that spent all of
-        `short_first` tokens and this tick's cost target: the least that pass
-        can leave it. A probe like `_local_prefill_pending_work`, which changes
-        nothing. False with no partial to resume."""
+    def _short_first_applies(self, short_first: int, prefill_budget: int) -> bool:
+        """Whether this tick takes the short-first order: a partial
+        `_resume_partial_prefills` would resume has more than `short_first`
+        tokens left, and the first one still gets a chunk behind a pass that
+        spent all of `short_first` tokens and this tick's cost target, the
+        least that pass can leave it. A probe like `_local_prefill_pending_work`,
+        which changes nothing."""
+        partials = [
+            seq
+            for seq in self.running
+            if seq.is_partial_prefill and seq.id not in self._checkpoint_holds
+        ]
+        if not any(s.num_tokens - s.num_cached_tokens > short_first for s in partials):
+            return False
+        seq = partials[0]
         counts = self._dynamic_chunking_counts.copy()
         tick_cost = self._tick_cost
         self._tick_cost = self._tick_cost_limit
         try:
-            for seq in self.running:
-                if seq.is_partial_prefill and seq.id not in self._checkpoint_holds:
-                    resume = seq.num_cached_tokens
-                    start = self.block_manager.replay_start(seq, resume, hit=False)
-                    chunk = self._partial_prefill_chunk(
-                        seq,
-                        start,
-                        resume,
-                        short_first,
-                        cap_from=max(resume, seq.replay_until),
-                        budget=prefill_budget,
-                    )
-                    return chunk > 0
-            return False
+            resume = seq.num_cached_tokens
+            start = self.block_manager.replay_start(seq, resume, hit=False)
+            chunk = self._partial_prefill_chunk(
+                seq,
+                start,
+                resume,
+                short_first,
+                cap_from=max(resume, seq.replay_until),
+                budget=prefill_budget,
+            )
+            return chunk > 0
         finally:
             self._tick_cost = tick_cost
             self._dynamic_chunking_counts = counts

@@ -17,7 +17,7 @@ from conftest import MockConfig
 
 from atom.model_engine import block_manager as bm_module
 from atom.model_engine.prefill_delayer import PrefillDecision
-from atom.model_engine.scheduler import Scheduler
+from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 
 
 class _Delayer:
@@ -305,10 +305,20 @@ def test_short_first_falls_back_when_the_cost_floor_leaves_the_partial_nothing(
     sched.set_prefill_delayer(_Delayer(others=[1.0] * 7))
     partial = seq_factory(list(range(100, 260)))
     sched.add(partial)
-    assert _prefill_tokens(sched) == 64  # the floor
-    partial.num_cached_tokens = 64
-    partial.is_partial_prefill = True
-    sched._partial_prefill_count = 1
+    batch, _ = sched.schedule()
+    assert list(batch.num_scheduled_tokens) == [64]  # the floor
+    sched.postprocess(
+        list(sched.running),
+        ScheduledBatchOutput(
+            req_ids=[],
+            token_ids=[],
+            num_rejected=None,
+            num_bonus=None,
+            draft_token_ids=None,
+        ),
+        batch=batch,
+    )
+    assert partial.is_partial_prefill and partial.num_cached_tokens == 64
     short = seq_factory(list(range(300, 364)))
     sched.add(short)
     batch, _ = sched.schedule()
