@@ -343,9 +343,13 @@ When `ATOM_DP_SESSION_AFFINITY=1`, session routing adds a cache-locality layer
 above the configured fallback strategy. A new correlation/session ID is placed
 on the rank minimizing
 `estimated_uncached_prefill_tokens + ATOM_DP_LB_REQ_EQUIV * in_flight_requests`;
-rendezvous hashing only breaks exact ties. That owner is then immutable for the
-life of the process, so a busy owner never causes a later turn to lose its
-prefix-cache locality. Child correlation IDs are independent sessions and do
+rendezvous hashing only breaks exact ties. That owner is then kept for the life
+of the process, so a busy owner never causes a later turn to lose its
+prefix-cache locality. The exception is a KV connector whose ranks share a pool
+and that sets `session_migrate_margin` (`umbp_pool`, or `mooncake_store` as
+`mooncake_store.session_migrate_margin`, see the offload README's settings
+table): the session's history follows it, so a session may move off a crowded
+owner to the emptiest rank. Child correlation IDs are independent sessions and do
 not inherit the parent's rank. For an established session, load accounting
 charges only positive prompt-length growth rather than repeatedly charging the
 complete cached conversation.
@@ -380,7 +384,8 @@ drained and warns if it is invoked while requests are still charged.
 - Env: `ATOM_DP_LB_REQ_EQUIV` (int, default `512`): token-equivalent cost of one in-flight request for `least_tokens`, for new-session placement under `ATOM_DP_SESSION_AFFINITY`, and for the `share_cache` backlog rule (`SharedWorkPlacement`: tiers other than a loading Mooncake Store, and P/D engines). The `share_cache` lockstep rule (loading Mooncake Store, aggregated engine) does not read it.
 - Env: `ATOM_DP_DISPATCH_DEPTH` (int, default `0`): per-rank in-flight cap for lazy dispatch of an offline batch (`LLMEngine.generate` / `generate_multimodal`). Online API admission is unchanged. While it is positive, that offline routing balances on in-flight request count and ignores `round_robin` and `least_tokens`; init warns when `dp_load_balance` is not `least_requests`. Under `prefix_spread` and `share_cache` the depth is ignored (init warns). A failed send returns the requests to the pending pool. `abort_request` removes a request that has not been sent yet.
 - Env: `ATOM_DP_SESSION_AFFINITY` (bool, default `0`): load-place each new
-  session once, then keep all later turns on its cache owner without spill.
+  session once, then keep all later turns on its cache owner; it spills only
+  when the KV connector sets `session_migrate_margin` (see above).
 
 ## Expert Parallelism (EP)
 
@@ -483,7 +488,7 @@ The block configuration adapts to the batch type: prefill uses `block_num=128, w
 | `ATOM_DP_MASTER_IP` | str | `127.0.0.1` | IP address for DP Gloo rendezvous |
 | `ATOM_DP_MASTER_PORT` | int | `29500` | Port for DP Gloo rendezvous |
 | `ATOM_DP_LB_REQ_EQUIV` | int | `512` | Token-equivalent cost of one in-flight request for the `least_tokens` DP load-balance strategy, new-session placement under `ATOM_DP_SESSION_AFFINITY`, and the `share_cache` backlog rule (the default); not read by the opt-in `share_cache` lockstep rule (`--dp-share-cache-lockstep`) |
-| `ATOM_DP_SESSION_AFFINITY` | bool | `0` | Load-place a new session, then keep later turns on its immutable prefix-cache owner |
+| `ATOM_DP_SESSION_AFFINITY` | bool | `0` | Load-place a new session, then keep later turns on its prefix-cache owner (moved off a crowded owner only when the KV connector sets `session_migrate_margin`) |
 | ~~`ATOM_ENFORCE_EAGER`~~ | | | Removed. Use CLI flag `--enforce-eager` instead. |
 | `ATOM_ENABLE_QK_NORM_ROPE_CACHE_QUANT_FUSION` | bool | `False` | Fuse QK-norm + RoPE + cache quant for Qwen3 dense and MoE models |
 

@@ -47,7 +47,9 @@ class SessionPolicy(LoadPolicy):
     the emptiest one: its owner runs at least `margin` (a fraction of the mean)
     more requests than the mean while that one runs at least as many fewer.
     Under DP-attention every rank waits for the busiest one's step, and the
-    move costs only the copy of its history from the old rank's pool.
+    move costs only obtaining its history from the shared pool: a copy from
+    the old rank's pool (umbp_pool), or a load of the saved chunks a Store
+    tier serves, the rest recomputed (mooncake_store).
 
     `moved_credit(history, prompt)`: the tokens of a moved session's history
     the new rank loads (a tier's load floor and chunk); None credits it all.

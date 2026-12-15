@@ -366,8 +366,9 @@ class KVConnectorFactory:
         """What a configured pool-providing backend offers DP routing, or None.
 
         ``{"loads": bool, "session_migrate_margin": float | None}``: whether a
-        rank copies a prefix it lacks from another rank's pool, and how crowded
-        a rank may get before a session moves off it. From the registry and
+        rank can obtain a prefix it lacks from a pool every rank shares (copied
+        from a peer's pool, or loaded from a shared Store), and how crowded a
+        rank may get before a session moves off it. From the registry and
         ``config`` alone; nothing is built.
         """
         for name, sub in cls.leaf_connectors(config) or ():
