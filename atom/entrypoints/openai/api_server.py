@@ -1260,9 +1260,17 @@ class _EarlyPrefill:
     """A prefill whose HTTP answer left when P scheduled it, until the engine
     ends it."""
 
-    def __init__(self, seq, token_queue: asyncio.Queue):
+    def __init__(self, seq, token_queue: asyncio.Queue, cached_tokens):
         self.seq = seq
+        self._cached_tokens = cached_tokens
         self.task = asyncio.create_task(self._drain(token_queue))
+
+    @property
+    def num_cached_tokens(self) -> int:
+        """The prompt tokens the engine reused, as its latest output counts
+        them: the answer left before the engine had said, so whoever writes
+        the prefill's end reads it here, once `task` is done."""
+        return self._cached_tokens()
 
     async def _drain(self, token_queue: asyncio.Queue) -> dict[str, Any]:
         try:
@@ -1424,7 +1432,9 @@ async def generate_async(
                 early_params["transfer_id"], int(dp_rank)
             ),
             # Read by `_nonstream_response`; no response builder copies it.
-            "_early_prefill": _EarlyPrefill(seq, token_queue),
+            "_early_prefill": _EarlyPrefill(
+                seq, token_queue, lambda: num_cached_tokens_seen
+            ),
         }
         if return_token_ids:
             response["prompt_token_ids"] = list(seq.prompt_token_ids)
