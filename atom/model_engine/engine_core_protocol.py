@@ -42,3 +42,8 @@ class EngineCoreRequestType(enum.Enum):
     DP_REUSE = b"\x0b"
     # Absolute cached-prefix estimate corrections, sent after the seq's ADD.
     DP_PREFIX_CREDIT = b"\x0c"
+    # (seqs ingested so far, prefill tokens the rank can take, requests it can
+    # hold, prefill tokens still to compute), pushed by an engine core when it
+    # changes, after each schedule() and while idle (`ATOM_PREFILL_PULL`); read
+    # by the CoreManager's `PullLedger` for a router that pulls.
+    PREFILL_PULL = b"\x0d"

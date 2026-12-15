@@ -1677,6 +1677,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_GRPC_PACKED_INT_LISTS": lambda: (
         os.getenv("ATOM_GRPC_PACKED_INT_LISTS", "1") == "1"
     ),
+    # Prefill pull: each rank reports the prefill tokens it can take before its
+    # next steps are full, after every schedule() and while idle, and a gRPC
+    # Session passes them to a router that asked for them (atomesh
+    # `--prefill-policy pull`), which then sends a rank no more than it asked
+    # for. "0" (the default): no rank reports, and GetServerInfo's
+    # `prefill_pull` is false.
+    "ATOM_PREFILL_PULL": lambda: os.getenv("ATOM_PREFILL_PULL", "0") == "1",
+    # How many steps of prefill a rank keeps queued under ATOM_PREFILL_PULL: it
+    # asks for what `ATOM_PREFILL_PULL_HORIZON * max_num_batched_tokens` leaves
+    # once the backlog that follows the step it is running is taken out. 1.0
+    # fills the next step; raise it where a step is shorter than a request takes
+    # to arrive.
+    "ATOM_PREFILL_PULL_HORIZON": lambda: _finite_float_env(
+        "ATOM_PREFILL_PULL_HORIZON", 1.0, allow_zero=False
+    ),
     # Read a chat request's `prompt_token_ids_b64` (base64 of
     # `array("I", ids).tobytes()`, uint32 little-endian) instead of a JSON id
     # list. A P/D prefill leg (`do_remote_decode`) whose ids came this way does

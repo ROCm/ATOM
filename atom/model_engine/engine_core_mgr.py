@@ -70,6 +70,7 @@ from atom.model_engine.engine_utility import (
     completes_weight_sync,
     kv_change,
 )
+from atom.model_engine.prefill_pull import PullLedger, RankPull
 from atom.model_engine.prefix_hash import hash_block_size_for, take_shipped_chains
 from atom.model_engine.request import RequestOutput, server_abort
 from atom.model_engine.sequence import Sequence
@@ -344,6 +345,10 @@ class CoreManager:
     _bp_dispatch_paused = False
     _input_send_lock = Lock()
     _dispatch_send_lock = Lock()
+    # No prefill pull unless `_init_shared_state` finds ATOM_PREFILL_PULL set.
+    _pull = None
+    _pull_notify_fn = None
+    _pull_send_lock = Lock()
     # `add_request` records the dispatched DP rank on each request
     # (`Sequence.pd_routed_dp_rank`), which ATOM_PD_EARLY_HANDOFF relies on.
     reports_dp_rank = True
@@ -417,6 +422,15 @@ class CoreManager:
         # an api_server <-> engine_core_mgr import cycle). Stays None on every
         # path that never streams, which the output thread checks for.
         self._flush_stream_batch_fn = None
+        # Prefill pull (`ATOM_PREFILL_PULL`): each rank's last report of the
+        # prefill it can take, less what was sent to it since, and the hook that
+        # hears of every report: the gRPC server, which passes the ranks' pulls
+        # to the routers that asked for them. Called on an output thread.
+        self._pull = (
+            PullLedger(self.global_engine_count) if envs.ATOM_PREFILL_PULL else None
+        )
+        self._pull_notify_fn = None
+        self._pull_send_lock = Lock()
         # Longest prompt the KV pool can hold, reported by each rank's READY.
         # None until the first one arrives, and thereafter the smallest across
         # ranks: a DP rank sizes its pool from its own free memory, so a prompt
@@ -1006,6 +1020,8 @@ class CoreManager:
                     elif request_type == EngineCoreRequestType.DP_REUSE:
                         with self._lb_lock:
                             self._note_dp_reuse_locked(data)
+                    elif request_type == EngineCoreRequestType.PREFILL_PULL:
+                        self._note_prefill_pull(dp_rank, data)
                     elif request_type == EngineCoreRequestType.UTILITY_RESPONSE:
                         self._route_utility_response(dp_rank, data)
                     elif request_type == EngineCoreRequestType.ADD:
@@ -1194,6 +1210,38 @@ class CoreManager:
                 [self.engine_core_identities[dp_rank], payload], copy=False
             )
 
+    def _send_add(self, dp_rank: int, seqs, frame: bytes | None = None) -> None:
+        """Send `seqs` to an engine core as one ADD: `frame`, when the caller
+        pickled it. With prefill pull the ledger counts them in the order the
+        rank ingests them, so the send and its count are one step."""
+        if frame is None:
+            frame = _add_frame(seqs)
+        if self._pull is None:
+            self._send_request(dp_rank, frame)
+            return
+        with self._pull_send_lock:
+            self._send_request(dp_rank, frame)
+            self._pull.note_sent(dp_rank, seqs)
+
+    def _note_prefill_pull(self, dp_rank: int, report) -> None:
+        """A rank's pull report (`EngineCoreRequestType.PREFILL_PULL`)."""
+        if self._pull is None:
+            return
+        self._pull.on_report(dp_rank, *report)
+        notify = self._pull_notify_fn
+        if notify is not None:
+            try:
+                notify()
+            except Exception as e:
+                logger.warning(
+                    f"{self.label}: prefill pull notify failed: {e}", exc_info=True
+                )
+
+    def prefill_pull(self) -> list[RankPull] | None:
+        """What each rank that has reported can take now; None without
+        ATOM_PREFILL_PULL."""
+        return None if self._pull is None else self._pull.snapshot()
+
     def _send_control(self, dp_rank: int, payload: bytes, copy: bool = False) -> None:
         """Send one already-pickled control message. Serialized, never hot.
 
@@ -1253,7 +1301,7 @@ class CoreManager:
             # drives the pipeline downstream. Else the single routable engine.
             logger.debug(f"{self.label}: Add {len(seqs)} requests to engine 0")
             try:
-                self._send_request(0, _add_frame(seqs))
+                self._send_add(0, seqs)
             except Exception:
                 self._forget_callbacks(seqs)
                 raise
@@ -1447,7 +1495,7 @@ class CoreManager:
                     continue
                 frame = _add_frame(rank_seqs)
                 if self._backlog is None:
-                    self._send_request(dp_rank, frame)
+                    self._send_add(dp_rank, rank_seqs, frame)
                     dispatched[dp_rank] = True
                 else:
                     # The ledger counts seqs in the order the rank ingests
@@ -1455,7 +1503,7 @@ class CoreManager:
                     # _send_request takes its own socket lock; neither lock is
                     # acquired while holding _lb_lock in the selection phase.
                     with self._dispatch_send_lock:
-                        self._send_request(dp_rank, frame)
+                        self._send_add(dp_rank, rank_seqs, frame)
                         dispatched[dp_rank] = True
                         with self._lb_lock:
                             self._backlog.note_sent(dp_rank, rank_seqs, self._seq_load)
@@ -1559,8 +1607,10 @@ class CoreManager:
         send_error: Exception | None = None
         for dp_rank, rank_seqs in sends:
             try:
-                self._send_request(
-                    dp_rank, pickle.dumps((EngineCoreRequestType.ADD, rank_seqs))
+                self._send_add(
+                    dp_rank,
+                    rank_seqs,
+                    pickle.dumps((EngineCoreRequestType.ADD, rank_seqs)),
                 )
                 added.append(f"rank{dp_rank}: {len(rank_seqs)} req")
             except Exception as exc:

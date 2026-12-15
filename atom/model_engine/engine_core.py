@@ -34,6 +34,7 @@ from atom.model_engine.engine_utility import (
     ask_what_runners_cannot_take,
 )
 from atom.model_engine.prefill_backlog import prefill_backlog
+from atom.model_engine.prefill_pull import pull_room, scheduled_prefill_tokens
 from atom.model_engine.prefix_hash import attach_shipped_chains
 from atom.model_engine.scheduler import DecodeScheduler, PrefillScheduler, Scheduler
 from atom.model_engine.sequence import (
@@ -156,6 +157,13 @@ class EngineCore:
     # Whether the engine reports its prefill backlog to the CoreManager
     # (`share_cache` routing); the data-parallel engine turns it on.
     _report_backlog = False
+    # `ATOM_PREFILL_PULL_HORIZON` when the engine reports what prefill it can
+    # take (`ATOM_PREFILL_PULL`, `_report_prefill_pull`); None: it reports none.
+    _pull_horizon: float | None = None
+    # The last (ingested, room, slots, left) reported, and when an idle loop
+    # may compute the next.
+    _last_pull_report: tuple[int, int, int, int] | None = None
+    _next_pull_report = 0.0
 
     @property
     def _publish_backlog(self) -> bool:
@@ -193,6 +201,8 @@ class EngineCore:
         self._last_backlog_event: tuple[int, int] | None = None
         self._next_backlog_refresh = 0.0
         self._recent_request_ids: deque = deque(maxlen=self.BACKLOG_EVENT_RECENT_IDS)
+        if envs.ATOM_PREFILL_PULL:
+            self._pull_horizon = envs.ATOM_PREFILL_PULL_HORIZON
         # Set by every input put and worker KV output: wakes a waiting busy loop.
         self._wake_event = threading.Event()
         self.input_queue = queue.Queue[Sequence]()
@@ -715,6 +725,8 @@ class EngineCore:
                     # An RL rollout parks the weights for minutes. No forward
                     # can run meanwhile, so the window must not be charged.
                     self.scheduler.engine_stats.note_idle(now)
+                    if getattr(self, "_pull_horizon", None) is not None:
+                        self._report_prefill_pull(held=True, now=now)
                     self._report_held_kv_work()
                     time.sleep(HELD_POLL_S)
                     continue
@@ -732,6 +744,8 @@ class EngineCore:
                         yield_gil()
                 else:
                     self.scheduler.engine_stats.note_idle(now)
+                    if getattr(self, "_pull_horizon", None) is not None:
+                        self._report_prefill_pull(now=now)
                     if self.has_pending_kv_work():
                         self._advance_idle_kv_transfer()
                     else:
@@ -815,6 +829,11 @@ class EngineCore:
             self._release_request_resources(rejected)
             self.output_queue.put_nowait(rejected)
 
+        # Before the forward, which is the time the requests it asks for have
+        # to arrive in.
+        if getattr(self, "_pull_horizon", None) is not None:
+            self._report_prefill_pull(scheduled_prefill_tokens(result))
+
         if result is None:
             flush_owed_output(self)
             self._advance_idle_kv_transfer()
@@ -890,9 +909,11 @@ class EngineCore:
         if self._report_backlog:
             # Ahead of this step's outputs, which complete or release placements.
             flush_dp_reuse(self.scheduler, self.output_queue)
-        elif getattr(self, "_publish_backlog", False):
+        elif getattr(self, "_publish_backlog", False) or (
+            getattr(self, "_pull_horizon", None) is not None
+        ):
             # A router's estimates (`_note_routed_requests`) are answered on the
-            # KV event stream; no CoreManager takes these.
+            # KV event stream, if at all; no CoreManager takes these.
             self.scheduler.dp_reuse_reports.clear()
         if getattr(self.scheduler, "publishes_reuse", False) is True:
             # Likewise ahead of the outputs: the router that placed a request
@@ -1107,7 +1128,9 @@ class EngineCore:
             self._ingested_seqs += len(recv_reqs)
             if self._ends_new is not None:
                 self._end_waiting(self._ends_new)
-            if getattr(self, "_publish_backlog", False):
+            if getattr(self, "_publish_backlog", False) or (
+                getattr(self, "_pull_horizon", None) is not None
+            ):
                 self._note_routed_requests(recv_reqs)
         self._apply_prefix_credit_updates(credit_updates)
         return False
@@ -1179,6 +1202,31 @@ class EngineCore:
             self.scheduler.publish_prefill_backlog(
                 backlog, self._ingested_seqs, self._recent_request_ids
             )
+
+    def _report_prefill_pull(
+        self, scheduled: int = 0, *, held: bool = False, now: float | None = None
+    ) -> None:
+        """Push (seqs ingested, prefill tokens this rank can take, requests it
+        can hold, prefill tokens left) when it changed (`ATOM_PREFILL_PULL`).
+
+        Called after `schedule()` with the prefill tokens of the step about to
+        run, which leave the backlog when its forward ends: the report is made
+        before the forward, so what the router sends for it arrives in time for
+        the next `schedule()`. An idle loop calls it with `now`, at most every
+        `BACKLOG_REPORT_INTERVAL_S`; a `held` engine runs no forward and takes
+        nothing. The CoreManager adds what it sent since (`PullLedger`).
+        """
+        if self._pull_horizon is None:
+            return
+        if now is not None:
+            if now < self._next_pull_report:
+                return
+            self._next_pull_report = now + self.BACKLOG_REPORT_INTERVAL_S
+        room, slots, left = pull_room(self.scheduler, scheduled, self._pull_horizon)
+        report = (self._ingested_seqs, 0 if held else room, slots, left)
+        if report != self._last_pull_report:
+            self._last_pull_report = report
+            self.output_queue.put_nowait(("PREFILL_PULL", report))
 
     def _offer_tier_lookups(self, reqs) -> None:
         """Let an offload connector start tier lookups for arrived requests.
@@ -1309,6 +1357,11 @@ class EngineCore:
 
                 if isinstance(item, tuple) and item[0] == "DP_REUSE":
                     obj = pickle.dumps((EngineCoreRequestType.DP_REUSE, item[1]))
+                    socket.send(obj)
+                    continue
+
+                if isinstance(item, tuple) and item[0] == "PREFILL_PULL":
+                    obj = pickle.dumps((EngineCoreRequestType.PREFILL_PULL, item[1]))
                     socket.send(obj)
                     continue
 
@@ -1557,6 +1610,8 @@ class DPEngineCoreProc(EngineCore):
                 if global_held:
                     # Already engine-wide, which is what `note_idle` wants.
                     self.scheduler.engine_stats.note_idle(now)
+                    if getattr(self, "_pull_horizon", None) is not None:
+                        self._report_prefill_pull(held=True, now=now)
                     self._report_held_kv_work()
                     time.sleep(0.01)
                     continue
@@ -1565,6 +1620,8 @@ class DPEngineCoreProc(EngineCore):
                     # Global, not local: a locally idle rank reaching the pair
                     # below is running a dummy for its peers, which is work.
                     self.scheduler.engine_stats.note_idle(now)
+                    if getattr(self, "_pull_horizon", None) is not None:
+                        self._report_prefill_pull(now=now)
                     if self.scheduler.prefill_delayer is not None:
                         self.scheduler.prefill_delayer.notify_idle()
                     # The PAGE checkpoint copies the last batch issued complete
