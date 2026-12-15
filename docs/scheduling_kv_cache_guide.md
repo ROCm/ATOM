@@ -145,8 +145,10 @@ cannot be admitted now. A step overtakes a request when it gives prefill to a
 later arrival and none to the request, so a queue of short requests alone
 never reaches the bound, and a long prompt that reaches it goes ahead of the
 short ones until its prefill is done. A server with a KV connector, with
-`--enable-rapidserve`, with `--scheduler-delay-factor` or with
-`--enable-mixed-prefill-decode` does not start with the switch set.
+`--enable-rapidserve`, with `--scheduler-delay-factor`, with
+`--enable-mixed-prefill-decode`, or with `ATOM_SCHED_SHORTEST_FIRST_AGE_S` or
+`ATOM_SCHED_PARTIAL_RESERVE_TOKENS` (the waiting-queue order and partial
+reserve that do run with a KV connector) does not start with the switch set.
 
 `docs/environment_variables.md` lists these switches and
 `ATOM_DP_SESSION_PREFIX_OWNER_TOKENS`, which places a new session on the rank

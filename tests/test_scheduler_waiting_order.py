@@ -15,13 +15,14 @@ import time
 import types
 from unittest import mock
 
+import pytest
 from conftest import MockConfig
 
 from atom.model_engine.prefill_delayer import PrefillDecision
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 
 
-def _sched(budget, *, age_s=0.0, reserve=0, blocks=2000, max_len=4096):
+def _sched(budget, *, age_s=0.0, reserve=0, blocks=2000, max_len=4096, **config):
     with mock.patch.multiple(
         "atom.model_engine.scheduler.envs",
         ATOM_SCHED_SHORTEST_FIRST_AGE_S=age_s,
@@ -34,6 +35,7 @@ def _sched(budget, *, age_s=0.0, reserve=0, blocks=2000, max_len=4096):
                 kv_cache_block_size=4,
                 max_model_len=max_len,
                 enable_chunked_prefill=True,
+                **config,
             )
         )
 
@@ -148,37 +150,6 @@ class TestShortestFirst:
         # prompt's first chunk.
         assert list(batch.req_ids)[:2] == [short.id, mid.id]
         assert list(batch.num_scheduled_tokens)[:2] == [40, 200]
-
-    def test_short_first_rows_tiers_apply_after_this_order(self, seq_factory):
-        """With ATOM_PREFILL_SHORT_FIRST_ROWS also set, its short tier goes
-        first: the aged long prompt waits behind it, still ahead of the young
-        long one."""
-        with (
-            mock.patch.multiple(
-                "atom.model_engine.scheduler.envs", ATOM_SCHED_SHORTEST_FIRST_AGE_S=5.0
-            ),
-            mock.patch.multiple(
-                "atom.model_engine.prefill_order.envs",
-                ATOM_PREFILL_SHORT_FIRST_ROWS=100,
-                ATOM_PREFILL_SHORT_FIRST_LONG_ROWS=64,
-            ),
-        ):
-            sched = Scheduler(
-                MockConfig(
-                    max_num_batched_tokens=4096,
-                    num_kvcache_blocks=2000,
-                    kv_cache_block_size=4,
-                    max_model_len=4096,
-                    enable_rapidserve=False,
-                )
-            )
-        long_seq, mid, short = _three(seq_factory)
-        _add(sched, (long_seq, mid, short))
-        long_seq.arrive_time -= 10.0
-        sched._order_waiting_shortest_first()
-        assert list(sched.waiting) == [long_seq, short, mid]
-        sched.prefill_order._order_waiting(sched)
-        assert list(sched.waiting) == [short, long_seq, mid]
 
 
 BUDGET = 256  # partial chunks are floored onto a 64-token grid
@@ -401,6 +372,21 @@ class _SpyDelayer:
     def should_allow_prefill(self, prefillable, pending_tokens, **kwargs):
         self.kwargs.append(kwargs)
         return PrefillDecision(allow=True, prefillable_ranks=int(prefillable))
+
+
+@pytest.mark.parametrize("age_s,reserve", [(3.0, 0), (0.0, 128)])
+def test_not_with_short_first_rows(age_s, reserve):
+    """ATOM_PREFILL_SHORT_FIRST_ROWS (#3644) orders `waiting` and the partials
+    by its own rules: startup refuses the mix."""
+    with (
+        mock.patch.multiple(
+            "atom.model_engine.prefill_order.envs",
+            ATOM_PREFILL_SHORT_FIRST_ROWS=100,
+            ATOM_PREFILL_SHORT_FIRST_LONG_ROWS=64,
+        ),
+        pytest.raises(ValueError, match="ATOM_PREFILL_SHORT_FIRST_ROWS"),
+    ):
+        _sched(4096, age_s=age_s, reserve=reserve, enable_rapidserve=False)
 
 
 def test_the_delayer_sees_the_waiting_queue(seq_factory):

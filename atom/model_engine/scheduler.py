@@ -1368,6 +1368,17 @@ class Scheduler:
         self._partial_reserve = envs.ATOM_SCHED_PARTIAL_RESERVE_TOKENS
         # Shortest-first admission (`_order_waiting_shortest_first`); 0 = FIFO.
         self._shortest_first_age_s = envs.ATOM_SCHED_SHORTEST_FIRST_AGE_S
+        # The short-first order splits the step between waiting requests and
+        # partials by its own rules and bounds a long prompt's wait its own way;
+        # mixed with these two, neither bound holds.
+        if self.prefill_order is not ARRIVAL_ORDER and (
+            self._partial_reserve > 0 or self._shortest_first_age_s > 0
+        ):
+            raise ValueError(
+                "ATOM_SCHED_SHORTEST_FIRST_AGE_S and "
+                "ATOM_SCHED_PARTIAL_RESERVE_TOKENS do not apply with "
+                "ATOM_PREFILL_SHORT_FIRST_ROWS; unset one"
+            )
 
     def _should_yield_decode_to_group_prefill(self, decision: PrefillDecision) -> bool:
         """Whether a decode-only rank yields to a group prefill this tick.
