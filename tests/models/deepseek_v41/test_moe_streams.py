@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Which side stream each model's MoE layers get for the shared expert.
 
 The shared expert cannot be folded into a routed slot on any V4/V4.1

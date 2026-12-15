@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 """ModelRunner.exit runs once (`still_running` is cleared first), so a MegaMoE
 close error must not cut the rest of the teardown short: it is raised only
 after the dist env, the CUDA graphs, the KV cache and the model are released."""
@@ -7,8 +8,9 @@ after the dist env, the CUDA graphs, the KV cache and the model are released."""
 from types import SimpleNamespace
 
 import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter", reason="needs the AITER GPU kernel library")
+require_gpu_stack("aiter", reason="needs the AITER GPU kernel library")
 
 from atom.model_engine import model_runner as mr
 from atom.model_ops.fused_moe import mori_v2_prepare_finalize as mv2

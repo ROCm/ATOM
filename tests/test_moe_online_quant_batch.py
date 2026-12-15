@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Numerical tests for batched MoE online re-quantization."""
 
@@ -7,12 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 from torch import nn
 
-aiter = pytest.importorskip("aiter", reason="needs the AITER GPU kernel library")
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="needs a ROCm GPU"
-)
+aiter = require_gpu_stack("aiter", reason="needs the AITER GPU kernel library")
 
 from aiter import QuantType, dtypes
 

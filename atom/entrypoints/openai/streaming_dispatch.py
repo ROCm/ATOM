@@ -21,6 +21,8 @@ from typing import Any, NamedTuple
 
 from atom.model_engine.sequence import new_token_ids
 
+from .protocol import raise_for_server_abort
+
 logger = logging.getLogger("atom")
 
 # How long one stream may go without a chunk before it is worth a line. Long
@@ -362,6 +364,16 @@ def enable_delta_reuse(
     return _DELTA_REUSE.enabled
 
 
+def call_soon_unless_closed(loop: AbstractEventLoop, callback, *args) -> None:
+    """`loop.call_soon_threadsafe(callback, *args)`, dropped once `loop` has closed: a
+    stopped gRPC server's loop, whose aborted seqs' last outputs no one reads."""
+    try:
+        loop.call_soon_threadsafe(callback, *args)
+    except RuntimeError:
+        if not loop.is_closed():
+            raise
+
+
 def merge_chunk(into: dict, new: dict) -> None:
     """Fold ``new`` into the chunk already waiting. ``into`` is modified.
 
@@ -432,6 +444,10 @@ class StreamOutputCollector:
         del self._pending[tag]
         if not self._pending:
             self._ready.clear()
+        # For every stream alike: its generator tells the client in its own
+        # API's words (`ServerAborted`).
+        if chunk.get("finish_reason") is not None:
+            raise_for_server_abort(chunk["finish_reason"])
         state = chunk.pop("_detokenizer", None)
         if state is not None:
             try:
@@ -635,7 +651,7 @@ class StreamBatchDispatcher:
             by_loop.setdefault(item.loop, []).append(item)
 
         for loop, items in by_loop.items():
-            loop.call_soon_threadsafe(self._deliver, items)
+            call_soon_unless_closed(loop, self._deliver, items)
 
     def _deliver(self, items: list[_BufferedChunk]) -> None:
         """Run on the target event loop and hand a whole step to its collectors.

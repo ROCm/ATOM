@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Qwen3.8-Flash-Next mono: which deployments and steps it serves and its host-side contracts (CPU), the step prep
 launches and the PLE n-gram host table (the GPU tests skip without a GPU or Triton)."""
 
@@ -10,9 +11,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import gpu_stack_import, require_gpu_stack
 
 from atom.models.qwen38.mono import config as mono_config
-from atom.models.qwen38.mono import step_meta
+from atom.models.qwen38.mono import dispatch, step_meta
 from atom.models.qwen38.mono.kernels.weights import aiter_moe
 from atom.models.qwen38.mono.kernels.weights.source import (
     LayoutError,
@@ -20,10 +22,12 @@ from atom.models.qwen38.mono.kernels.weights.source import (
     check,
 )
 from atom.mono.runtime import deployment
+from atom.mono.runtime.consensus import MonoUnsupported
 
 _HF = {
     "num_hidden_layers": 48,
     "hidden_size": 2560,
+    "vocab_size": 248320,
     "hc_count": 4,
     "hc_lowrank": 320,
     "num_experts": 512,
@@ -135,7 +139,15 @@ def test_the_offload_connector_is_served_under_any_name_the_factory_builds(
             {"quant_config": SimpleNamespace(quant_method="fp8", hf_quant_config={})},
             "Quark MXFP4",
         ),
-        ({"hf_config": SimpleNamespace(**{**_HF, "ple_layer_ids": [3]})}, "PLE layers"),
+        (
+            {"hf_config": SimpleNamespace(**(_HF | {"ple_layer_ids": [3]}))},
+            "PLE layers",
+        ),
+        # the draft heads are built for the one vocabulary
+        (
+            {"hf_config": SimpleNamespace(**(_HF | {"vocab_size": 151936}))},
+            "vocabulary",
+        ),
         # a connector whose kernels can hold the CUs the resident programs wait on
         ({"kv_transfer_config": {"kv_connector": "moriio"}}, "KV connector moriio"),
     ],
@@ -179,7 +191,6 @@ def test_install_reads_a_hub_id_checkpoint_from_its_local_directory(
     """``--model`` may be a hub id: the installer resolves the directory once and hands it to every reader (the
     geometry, the drafter's layer, the target's layers), and wraps the target and the drafter.
     """
-    from atom.models.qwen38.mono import dispatch
 
     hub_id, seen = "amd/Qwen3.8-Flash-Next-Quark-MXFP4", []
     monkeypatch.setattr(
@@ -215,6 +226,43 @@ def test_install_reads_a_hub_id_checkpoint_from_its_local_directory(
     assert isinstance(out, dispatch.MonoTargetModel)
     assert isinstance(drafter.model, Wrapped) and drafter.model.draft is draft
     assert seen == [str(tmp_path)] * 3
+
+
+def test_install_refused_by_what_the_loaded_parts_show_leaves_both_models(
+    native, monkeypatch
+):
+    """A refusal only the loaded weights, aiter's configuration or the compiled heads show (``MonoUnsupported`` from
+    a runner) leaves the target and the drafter as loaded: nothing is installed before every part is built.
+    """
+
+    monkeypatch.setattr(dispatch, "local_model_dir", lambda m: m)
+    monkeypatch.setattr(dispatch, "load_geometry", lambda d: "geo")
+
+    class Runner:
+        def __init__(self, *args, **kwargs):
+            pass
+
+    class Refused:
+        def __init__(self, *args, **kwargs):
+            raise MonoUnsupported("draft expert stages")
+
+    def module(name, **attrs):
+        m = types.ModuleType(name)
+        m.__dict__.update(attrs)
+        monkeypatch.setitem(sys.modules, name, m)
+
+    mtp = type("Qwen4ExpMTP", (), {})
+    module("atom.models.qwen38.mono.runner", TargetRunner=Refused)
+    module("atom.models.qwen38.mono.draft_runner", DraftRunner=Runner)
+    module("atom.models.qwen38.mono.draft_model", MonoDraftModel=lambda d, r: (d, r))
+    module("atom.models.qwen4_exp_mtp", Qwen4ExpMTP=mtp)
+    draft = mtp()
+    draft.model = SimpleNamespace()
+    drafter = SimpleNamespace(model=draft)
+    target = torch.nn.Module()
+    config = _atom_config(model="/data/qwen38")
+    assert dispatch.install_mono_decode(target, config, drafter) is target
+    assert drafter.model is draft
 
 
 def _fwd(batch=2, spec=4, prefill=False, replayssm=False, decodes=0, idx_rows=None):
@@ -405,7 +453,7 @@ def test_expert_layout_checks_reject_dirty_padding(gate_up):
 
 def test_a_shape_that_does_not_build_stops_startup(monkeypatch):
     """An admitted deployment is served whole: a build failure is raised at startup, and a step never builds."""
-    pytest.importorskip("flydsl")
+    require_gpu_stack("flydsl")
     from atom.models.qwen38.mono import runner
     from atom.models.qwen38.mono.kernels.geometry import G
     from atom.models.qwen38.mono.kernels.program import PlanError
@@ -433,26 +481,60 @@ def test_fallback_draft_attention_path(requests, query_length):
     """Decode rows of one or SPEC a request take the fused path only with the three-axis RoPE position cache: a
     text-only pool has none (the fused index preparation reads it), so ATOM's module serves it; six requests are
     past the draft program, where serving reached this path."""
-    rows, cache = requests * query_length, object()
-    assert step_meta.draft_attention_fused(_qsa(requests), False, rows, cache)
-    assert not step_meta.draft_attention_fused(_qsa(requests), False, rows, None)
-    assert not step_meta.draft_attention_fused(_qsa(requests), True, rows, cache)
-    assert not step_meta.draft_attention_fused(None, False, rows, cache)
-    assert not step_meta.draft_attention_fused(_qsa(requests), False, rows + 1, cache)
+    rows, fused = requests * query_length, step_meta.draft_attention_fused
+    qsa, module = _qsa(requests), _qsa_module()
+    assert fused(qsa, False, True, rows, module)
+    assert not fused(qsa, False, True, rows, _qsa_module(rope_position_cache=None))
+    assert not fused(qsa, True, True, rows, module)
+    assert not fused(None, False, True, rows, module)
+    assert not fused(qsa, False, True, rows + 1, module)
+
+
+def _qsa_module(**fields):
+    """ATOM's QSA module as the fused path reads it: BF16 draft caches, a ratio-4 indexer over 128-dim heads."""
+    module = {
+        "rope_position_cache": object(),
+        "compressed_key_scale": None,
+        "k_scale_cache": None,
+        "indexer": SimpleNamespace(compress_ratio=4, index_head_dim=128),
+    }
+    module.update(fields)
+    return SimpleNamespace(**module)
+
+
+@pytest.mark.parametrize(
+    "is_draft, fields",
+    [
+        (False, {}),
+        (True, {"compressed_key_scale": object()}),
+        (True, {"k_scale_cache": object()}),
+        (True, {"indexer": SimpleNamespace(compress_ratio=2, index_head_dim=128)}),
+        (True, {"indexer": SimpleNamespace(compress_ratio=4, index_head_dim=64)}),
+    ],
+)
+def test_fallback_draft_attention_keeps_the_module_outside_its_arithmetic(
+    is_draft, fields
+):
+    """A target pass, an FP8 draft cache (its key scales) or another indexer is a step the fused path is not written
+    for: ATOM's module serves it, not an assertion."""
+    module = _qsa_module(**fields)
+    assert not step_meta.draft_attention_fused(_qsa(1), False, is_draft, 4, module)
 
 
 def test_fallback_draft_attention_runs_the_module_without_a_position_cache(
     monkeypatch,
 ):
     """The wiring: a text-only pool's step goes to ATOM's module before any fused preparation (GPU libraries)."""
-    pytest.importorskip("triton")
-    pytest.importorskip("aiter")
+    require_gpu_stack()
     from atom.models.qwen38.mono import draft_fallback
 
     calls = []
 
     class Module:  # ATOM's QSA module, without the position cache
         rope_position_cache = None
+        compressed_key_scale = None
+        k_scale_cache = None
+        indexer = SimpleNamespace(compress_ratio=4, index_head_dim=128)
 
         def __call__(self, positions, mixed):
             calls.append(mixed)
@@ -845,10 +927,7 @@ def test_draft_program_writes_the_rope_position_cache(programs, monkeypatch, spe
 
 
 def _ple():
-    pytest.importorskip("triton")
-    from atom.models.qwen38.mono import ple
-
-    return ple
+    return gpu_stack_import("atom.models.qwen38.mono.ple")
 
 
 DIM = 160
@@ -899,20 +978,24 @@ def _bitwise_equal(a, b):
     return torch.equal(a.view(torch.uint8), b.view(torch.uint8))
 
 
+def _gather_rows(table, ids):
+    """`table[ids]` through the bytes: CPU indexing has no FP8 kernel."""
+    return table.view(torch.uint8)[ids].view(table.dtype)
+
+
 @pytest.fixture
 def fake_pin(monkeypatch):
     """`pin_rows` as copies into fresh host memory; `fail_at` refuses one
     shard (by its first row), as a full page-locked pool would."""
-    state = SimpleNamespace(calls=0, fail_at=None, copy=[])
+    state = SimpleNamespace(calls=0, fail_at=None)
 
-    def pin_rows(sources, copy=True):
+    def pin_rows(sources):
         state.calls += 1
-        state.copy.append(copy)
         if state.fail_at is not None and state.calls == state.fail_at:
             return None
         return tuple(s.clone() for s in sources)
 
-    monkeypatch.setattr(_ple(), "pin_rows", pin_rows)
+    monkeypatch.setattr(_ple().host_memory, "pin_rows", pin_rows)
     # Copies in plain memory: the device would see them where the host does.
     monkeypatch.setattr(_ple(), "device_address", lambda address, **_: address)
     return state
@@ -942,7 +1025,9 @@ def test_shard_addresses_find_every_row(fake_pin, dtype):
     assert host.on_host
     assert host.pinned_bytes == table.nbytes
     ids = _probe_ids(TABLE_ROWS)
-    assert _bitwise_equal(_follow(bases, ids, 0, TABLE_ROWS, dtype), table[ids])
+    assert _bitwise_equal(
+        _follow(bases, ids, 0, TABLE_ROWS, dtype), _gather_rows(table, ids)
+    )
 
 
 @pytest.mark.parametrize("fail_at", [1, 4])
@@ -957,7 +1042,9 @@ def test_refused_page_lock_moves_the_table_to_device_memory(fake_pin, fail_at):
     # Shards after the refusal are not offered for page-locking at all.
     assert fake_pin.calls == fail_at
     ids = _probe_ids(TABLE_ROWS)
-    assert _bitwise_equal(_follow(bases, ids, 0, TABLE_ROWS, table.dtype), table[ids])
+    assert _bitwise_equal(
+        _follow(bases, ids, 0, TABLE_ROWS, table.dtype), _gather_rows(table, ids)
+    )
 
 
 # ---- GPU: the kernel against the HBM embedding it replaces -----------------
@@ -989,7 +1076,7 @@ def _device_host(table, mode, monkeypatch, tmp_path, start=0, end=None):
     """`PleHostTable` loaded with the real page-locking in `mode`."""
     end = table.shape[0] if end is None else end
     if mode == "hbm":
-        monkeypatch.setattr(_ple(), "pin_rows", lambda sources: None)
+        monkeypatch.setattr(_ple().host_memory, "pin_rows", lambda sources: None)
     host = _host(start, end, table.dtype, "cuda")
     _load(table, host, start, end, _checkpoint_shards(table, tmp_path))
     bases = host.shard_bases(NUM_SHARDS).cuda()

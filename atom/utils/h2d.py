@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import operator
 import threading
+from dataclasses import dataclass
 from functools import wraps
+from typing import Any
 
 import torch
 
@@ -42,6 +44,30 @@ def h2d_producer(*group_names, runner=None):
         return checked
 
     return decorate
+
+
+@dataclass(frozen=True, slots=True)
+class RowPlan:
+    """A producer's plan for the next packed publish of a two-dimensional
+    `rows` member: of the rows below its count only ``rows`` (strictly
+    increasing int32 indices, at least one) differ from the destination, and
+    only in their leading ``row_bytes`` bytes (a positive multiple of 16, at
+    most a row). The packed transport sends just those
+    (`PublicationGroup.set_row_plan`, `PackedCopy._submit_planned`)."""
+
+    rows: Any
+    row_bytes: int
+
+
+def gather_rows(out, source, rows):
+    """Copy ``source[rows]`` into ``out``, reading only those rows: one slice
+    for a single run of consecutive rows, fancy indexing otherwise.
+    (``np.take(..., out=)`` on a strided ``source`` first copies all of it.)"""
+    first, last = int(rows[0]), int(rows[-1])
+    if last - first + 1 == len(rows):
+        out[:] = source[first : last + 1]
+    else:
+        out[:] = source[rows]
 
 
 def _count(value, capacity, name):
@@ -194,8 +220,9 @@ class PublicationOwner:
         if self.device.type == "cuda":
             if torch.cuda.current_device() != self.device.index:
                 raise PublicationError("publication on the wrong device")
-            if torch.cuda.is_current_stream_capturing():
-                raise PublicationError("publish metadata before actual graph capture")
+            # `begin` / `resume` checked that this epoch's stream is not
+            # capturing, so a publish only checks it is still on that stream.
+            # A capture starts only on a sealed epoch (`check_sealed`).
             if self._get_current_stream is not None:
                 same_stream = (
                     self._get_current_stream(self.device.index)[0] == self._stream_id
@@ -203,6 +230,10 @@ class PublicationOwner:
             else:
                 same_stream = torch.cuda.current_stream(self.device) == self._stream
             if not same_stream:
+                if torch.cuda.is_current_stream_capturing():
+                    raise PublicationError(
+                        "publish metadata before actual graph capture"
+                    )
                 raise PublicationError("publish on the owner's current compute stream")
 
     def begin(self):
@@ -227,6 +258,13 @@ class PublicationOwner:
             group._header_busy = False
             group._after_publish = []
         self._state = "active"
+
+    def check_sealed(self):
+        """Raise inside an open epoch. A graph capture calls it once before it
+        starts: captured there, a publish would record the epoch's host
+        metadata as it stands."""
+        if self._state == "active":
+            raise PublicationError("seal the epoch (finish) before graph capture")
 
     def finish(self):
         """Seal preparation and cover every queued source read."""
@@ -403,6 +441,13 @@ class PublicationGroup:
         Lookup by buffer identity keeps binding names private to registration.
         """
         self.counts[self._buffer_indices[buffer]] = count
+
+    def set_row_plan(self, buffer, row_plan):
+        """Hand the packed transport a `RowPlan` (or None) for ``buffer``'s
+        count in the next publish (`PackedCopy.plan_rows`). Only a packed
+        group takes one; producers that never plan never call this, and their
+        publishes take the plain path."""
+        self._backend.plan_rows(self._buffer_indices[buffer], row_plan)
 
     def set_counts(self, counts):
         """Record the count of each member ``counts`` names, by name.

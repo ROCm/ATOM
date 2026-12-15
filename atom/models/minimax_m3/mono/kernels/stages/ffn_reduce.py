@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Layer-kernel stage: the FFN all-reduce of a down task's partial rows (the
 sparse layers' MoE and the dense layers' MLP)."""
 
@@ -47,7 +48,7 @@ def ffn_reduce_defs(k4ctx):
                 t0 = fx.ptr_load(misc + tid * 2)
                 t1 = fx.ptr_load(misc + (tid * 2 + 1))
             else:
-                own = preg(sym, SY["ffn"], "ffn")
+                own = preg(sym, SY, "ffn")
 
                 def rank_sum():
                     return sum_partials(
@@ -64,7 +65,7 @@ def ffn_reduce_defs(k4ctx):
                         t0, t1 = rank_sum()
                         for w in range_constexpr(W):
                             mb_put_bf(
-                                preg(peer_addr(w), SY["ffn_ag"], "ffn_ag"),
+                                preg(peer_addr(w), SY, "ffn_ag"),
                                 row_tok * HIDDEN + row,
                                 [t0, t1],
                             )
@@ -72,7 +73,7 @@ def ffn_reduce_defs(k4ctx):
                         got = mb_poll(
                             [
                                 (
-                                    preg(sym, SY["ffn_ag"], "ffn_ag"),
+                                    preg(sym, SY, "ffn_ag"),
                                     (row_tok * HIDDEN + row) // 2,
                                     1,
                                 )

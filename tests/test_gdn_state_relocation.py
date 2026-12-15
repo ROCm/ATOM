@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # Tests for relocating a GDN state slot's bytes.
 #
 # GDN checkpoints by forking, so this path is not about checkpoints: moving the
@@ -17,25 +19,23 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from aiter_stub import atom_without_aiter
 
-pytest.importorskip("aiter", reason="needs the AITER GPU kernel library")
-
-from atom.kv_transfer.disaggregation.mooncake.mooncake_connector import (
-    MooncakeConnector,
-)
-from atom.kv_transfer.disaggregation.types import (
-    INDEX_CACHE_ROLE,
-    KVTransferRegion,
-    KVTransferTensors,
-    PageRegion,
-)
-from atom.model_ops.attentions.gdn_attn import GDNStateMixin, slot_indexed_caches
-
-K3 = pytest.importorskip(
-    "atom.model_ops.attentions.kimi_mla_gdn_attn",
-    reason="needs the hybrid KDA/MLA backend",
-    exc_type=ImportError,
-)
+# Without AITER (the CPU runner) the attention backends' kernel imports are
+# stand-ins; these tests reach no kernel.
+with atom_without_aiter() as _load:
+    MooncakeConnector = _load(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    ).MooncakeConnector
+    _types = _load("atom.kv_transfer.disaggregation.types")
+    _gdn = _load("atom.model_ops.attentions.gdn_attn")
+    K3 = _load("atom.model_ops.attentions.kimi_mla_gdn_attn")
+INDEX_CACHE_ROLE = _types.INDEX_CACHE_ROLE
+KVTransferRegion = _types.KVTransferRegion
+KVTransferTensors = _types.KVTransferTensors
+PageRegion = _types.PageRegion
+GDNStateMixin = _gdn.GDNStateMixin
+slot_indexed_caches = _gdn.slot_indexed_caches
 
 LAYERS = 3
 SLOTS = 12

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Which PP stage owns which aux tap, and what each stage hooks.
 
@@ -13,8 +14,10 @@ from unittest import mock
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 from torch import nn
 
+require_gpu_stack(reason="requires AITER to import the drafter chain")
 pytest.importorskip(
     "atom.spec_decode.pp_aux_relay",
     reason="requires AITER to import the drafter chain",
@@ -192,7 +195,9 @@ def test_last_stage_arms_only_its_own_taps():
         device="cpu",
         dtype=torch.float32,
     )
-    drafter._make_aux_hook = lambda i, e: Drafter._make_aux_hook(drafter, i, e)
+    drafter._make_aux_hook = lambda i, e, **kw: Drafter._make_aux_hook(
+        drafter, i, e, **kw
+    )
     Drafter.arm_aux_capture(drafter, target)
     assert [b.shape[0] for b in drafter._aux_buffers] == [0, 0, 4]
     assert not target.embed_tokens._forward_hooks

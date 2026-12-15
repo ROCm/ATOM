@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Bound V4 RMSNorm rounding and preserve downstream quantization semantics."""
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter", reason="RMSNorm is an AITER kernel")
+require_gpu_stack("aiter", reason="RMSNorm is an AITER kernel")
 
 from atom.model_ops.blockscale import quantize_fp8
 from atom.model_ops.layernorm import RMSNorm

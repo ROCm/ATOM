@@ -165,6 +165,11 @@ class FusedMoEModularKernel(torch.nn.Module):
         """
         return self.prepare_finalize.output_is_reduced()
 
+    def decode_m_tile(self, rows_per_rank: int, *, dp_size: int) -> int | None:
+        """The expert GEMM's M-tile for a decode step of ``rows_per_rank``
+        rows a rank over ``dp_size`` ranks; None: no tile model here."""
+        return None
+
     def _prepare(
         self,
         hidden_states: torch.Tensor,

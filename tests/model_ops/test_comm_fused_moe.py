@@ -663,11 +663,13 @@ def test_dsv4_single_stream_dispatches_by_token_support(atom_modules, supported)
     moe.shared_experts = MagicMock(return_value=shared_partial)
     moe.experts = MagicMock()
     moe.experts._comm_fused_moe = SimpleNamespace()
+    moe.experts._shared_in_expert = None
     moe.experts.forward_maybe_comm_fused.return_value = (
         fused_output if supported else routed_output,
         supported,
     )
     moe.combine_outputs = MagicMock(return_value=combined_output)
+    moe.experts.combine_accepts_shared.return_value = False
 
     result = atom_modules.deepseek_v4.MoE.single_stream_moe_forward(moe, hidden_states)
 
@@ -711,9 +713,13 @@ def test_dsv41_override_matches_stage2_callback_contract():
         node
         for node in ast.walk(method)
         if isinstance(node, ast.Call)
-        and getattr(node.func, "attr", None) == "forward_maybe_comm_fused"
+        and getattr(node.func, "attr", None) == "routed_expert_forward"
     )
-    assert [keyword.arg for keyword in call.keywords] == callbacks
+    assert [keyword.arg for keyword in call.keywords] == [
+        "shared_partial",
+        "router_logits",
+        *callbacks,
+    ]
 
 
 @pytest.mark.parametrize("join_shared", [False, True])
@@ -739,7 +745,9 @@ def test_dsv4_comm_fused_dual_stream_requires_shared_join(
     moe.shared_experts = MagicMock()
     moe.shared_experts.forward.return_value = shared
     moe.routed_expert_forward = MagicMock(side_effect=run_fused)
-    moe.experts = SimpleNamespace(combine_accepts_shared=lambda rows: False)
+    moe.experts = SimpleNamespace(
+        combine_accepts_shared=lambda rows: False, _shared_in_expert=None
+    )
     moe.combine_outputs = MagicMock()
     if join_shared:
         result = atom_modules.deepseek_v4.MoE.dual_stream_moe_forward(
@@ -769,9 +777,16 @@ def test_dsv4_dual_stream_hands_the_shared_output_to_the_combine(
     ready = MagicMock(name="shared_ready")
     monkeypatch.setattr(atom_modules.deepseek_v4.torch.cuda, "Event", lambda: ready)
     moe.alt_stream = alt_stream
-    moe.experts = SimpleNamespace(combine_accepts_shared=lambda rows: rows == 4)
+    moe.experts = SimpleNamespace(
+        combine_accepts_shared=lambda rows: rows == 4, _shared_in_expert=None
+    )
+    order = []
+    logits = MagicMock(name="router_logits")
+    moe.router_logits = MagicMock(
+        side_effect=lambda _x: order.append("router") or logits
+    )
     moe.shared_experts = MagicMock()
-    moe.shared_experts.forward.return_value = shared
+    moe.shared_experts.forward.side_effect = lambda _x: order.append("shared") or shared
     moe.routed_expert_forward = MagicMock(return_value=(routed, False))
     combined = torch.randn_like(hidden_states)
     moe.combine_outputs = MagicMock(return_value=combined)
@@ -779,8 +794,12 @@ def test_dsv4_dual_stream_hands_the_shared_output_to_the_combine(
     result = atom_modules.deepseek_v4.MoE.dual_stream_moe_forward(moe, hidden_states)
 
     assert result is combined
+    # The router GEMM is captured ahead of the fork, so under graph replay the
+    # routed chain keeps the launch stream and the shared expert is the branch.
+    assert order == ["router", "shared"]
+    moe.router_logits.assert_called_once_with(hidden_states)
     moe.routed_expert_forward.assert_called_once_with(
-        hidden_states, shared_partial=shared, shared_ready=ready
+        hidden_states, shared_partial=shared, shared_ready=ready, router_logits=logits
     )
     ready.record.assert_called_once_with(alt_stream)
     shared.record_stream.assert_called_once_with(routed_stream)
@@ -788,6 +807,145 @@ def test_dsv4_dual_stream_hands_the_shared_output_to_the_combine(
         routed, None, prefix="model.layers.3.mlp.combine_outputs"
     )
     routed_stream.wait_stream.assert_not_called()
+
+
+def test_dsv2_dual_stream_captures_the_routed_chain_before_the_shared_fork(
+    monkeypatch, atom_modules
+):
+    """V2 issues the routed chain on the launch stream, then forks the shared
+    expert to the side stream, so under graph replay the routed chain keeps the
+    launch stream."""
+    v2 = atom_modules.deepseek_v2
+    moe = object.__new__(v2.DeepseekV2MoE)
+    torch.nn.Module.__init__(moe)
+    hidden_states = torch.randn(4, 8)
+    routed, shared, combined = (torch.randn(4, 8) for _ in range(3))
+    current, alt = MagicMock(name="current"), MagicMock(name="alt")
+    monkeypatch.setattr(v2.torch.cuda, "current_stream", lambda *a: current)
+    monkeypatch.setattr(
+        v2.torch.cuda, "stream", lambda _s: contextmanager(lambda: (yield))()
+    )
+    order = []
+    moe.alt_stream = alt
+    moe.routed_expert_forward = MagicMock(
+        side_effect=lambda _x: order.append("routed") or routed
+    )
+    moe.shared_experts = MagicMock(
+        side_effect=lambda _x: order.append("shared") or shared
+    )
+    moe.combine_outputs = MagicMock(return_value=combined)
+
+    result = v2.DeepseekV2MoE.dual_stream_moe_forward(moe, hidden_states)
+
+    assert order == ["routed", "shared"]
+    alt.wait_stream.assert_called_once_with(current)
+    current.wait_stream.assert_called_once_with(alt)
+    moe.combine_outputs.assert_called_once_with(routed, shared, hidden_states)
+    assert result.shape == hidden_states.shape
+
+
+def test_dsv4_single_stream_hands_the_shared_output_to_the_combine(
+    monkeypatch, atom_modules
+):
+    """Where the routed combine adds the shared output, the single-stream path
+    hands it down with an event recorded on its own stream, and does not add
+    it again."""
+    moe = _new_v4_moe(atom_modules)
+    hidden_states = torch.randn(4, 8)
+    routed = torch.randn_like(hidden_states)
+    shared = torch.randn_like(hidden_states)
+    ready = MagicMock(name="shared_ready")
+    monkeypatch.setattr(atom_modules.deepseek_v4.torch.cuda, "Event", lambda: ready)
+    moe.shared_experts = MagicMock(return_value=shared)
+    moe.experts = SimpleNamespace(
+        combine_accepts_shared=lambda rows: rows == 4, _shared_in_expert=None
+    )
+    moe.routed_expert_forward = MagicMock(return_value=(routed, False))
+    combined = torch.randn_like(hidden_states)
+    moe.combine_outputs = MagicMock(return_value=combined)
+
+    result = atom_modules.deepseek_v4.MoE.single_stream_moe_forward(moe, hidden_states)
+
+    assert result is combined
+    moe.routed_expert_forward.assert_called_once_with(
+        hidden_states, shared_partial=shared, shared_ready=ready, router_logits=None
+    )
+    ready.record.assert_called_once_with()
+    moe.combine_outputs.assert_called_once_with(
+        routed, None, prefix="model.layers.3.mlp.combine_outputs"
+    )
+
+
+def _new_v41_moe(monkeypatch):
+    # Imported inside `atom_modules`' stub window, which drops it again.
+    v41 = importlib.import_module("atom.models.deepseek_v41.moe")
+    monkeypatch.setattr(v41, "v41_record_tbo_expert_output", MagicMock())
+    moe = v41.MoE.__new__(v41.MoE)
+    torch.nn.Module.__init__(moe)
+    moe.prefix = "model.layers.3.mlp"
+    return moe
+
+
+@pytest.mark.parametrize("model", ["v4", "v41"])
+@pytest.mark.parametrize("passed", [True, False])
+def test_routed_expert_forward_uses_the_router_logits_it_is_given(
+    monkeypatch, atom_modules, model, passed
+):
+    """Logits issued by the caller reach the experts as they are; the router
+    GEMM runs only when none are passed."""
+    if model == "v4":
+        moe = _new_v4_moe(atom_modules)
+    else:
+        moe = _new_v41_moe(monkeypatch)
+    hidden_states = torch.randn(4, 8)
+    shared = torch.randn_like(hidden_states)
+    ready = MagicMock(name="shared_ready")
+    passed_logits = torch.randn(4, 16)
+    own_logits = torch.randn(4, 16)
+    moe.router_logits = MagicMock(return_value=own_logits)
+    routed = torch.randn_like(hidden_states)
+    moe.experts = MagicMock()
+    moe.experts.forward_maybe_comm_fused.return_value = (routed, False)
+
+    output, is_complete = type(moe).routed_expert_forward(
+        moe,
+        hidden_states,
+        shared_partial=shared,
+        shared_ready=ready,
+        router_logits=passed_logits if passed else None,
+    )
+
+    assert output is routed and is_complete is False
+    if passed:
+        moe.router_logits.assert_not_called()
+    else:
+        moe.router_logits.assert_called_once_with(hidden_states)
+    moe.experts.forward_maybe_comm_fused.assert_called_once_with(
+        hidden_states,
+        passed_logits if passed else own_logits,
+        shared,
+        before_stage2_for_rows=None,
+        before_shared_add=None,
+        stage2_stream=None,
+        shared_ready=ready,
+    )
+
+
+def test_dsv4_single_stream_refuses_a_comm_fused_shared_in_combine(
+    monkeypatch, atom_modules
+):
+    moe = _new_v4_moe(atom_modules)
+    hidden_states = torch.randn(4, 8)
+    monkeypatch.setattr(
+        atom_modules.deepseek_v4.torch.cuda, "Event", lambda: MagicMock()
+    )
+    moe.shared_experts = MagicMock(return_value=torch.randn_like(hidden_states))
+    moe.experts = SimpleNamespace(
+        combine_accepts_shared=lambda rows: True, _shared_in_expert=None
+    )
+    moe.routed_expert_forward = MagicMock(return_value=(hidden_states, True))
+    with pytest.raises(RuntimeError, match="shared-in-combine"):
+        atom_modules.deepseek_v4.MoE.single_stream_moe_forward(moe, hidden_states)
 
 
 def _fused_moe_for_shared_add(atom_modules, *, accepts):
@@ -1167,9 +1325,12 @@ def test_moe_parallel_config_exchanges_tokens(
         assert parallel.selected_all2all_backend is None
 
 
-def _v4_moe_built(monkeypatch, atom_modules, *, parallel):
+def _v4_moe_built(
+    monkeypatch, atom_modules, *, parallel, shared_stream=lambda experts: True
+):
     """A V4 `MoE` through its real `__init__`, GEMM/expert modules stubbed;
-    ``parallel`` is the experts' real `FusedMoEParallelConfig`."""
+    ``parallel`` is the experts' real `FusedMoEParallelConfig` and
+    ``shared_stream(experts)`` their `allows_concurrent_shared_stream`."""
     v4 = atom_modules.deepseek_v4
     forward_context = {}
     config = SimpleNamespace(
@@ -1179,8 +1340,15 @@ def _v4_moe_built(monkeypatch, atom_modules, *, parallel):
     monkeypatch.setattr(v4, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(v4, "ReplicatedLinear", lambda *a, **k: torch.nn.Module())
 
+    class Experts(torch.nn.Module):
+        quant_method = None
+
+        @property
+        def allows_concurrent_shared_stream(self):
+            return shared_stream(self)
+
     def fused_moe(**kwargs):
-        experts = torch.nn.Module()
+        experts = Experts()
         experts.num_fused_shared_experts = 0
         experts._comm_fused_moe = None
         experts.moe_parallel_config = parallel
@@ -1192,6 +1360,7 @@ def _v4_moe_built(monkeypatch, atom_modules, *, parallel):
         dim=8,
         n_routed_experts=4,
         n_activated_experts=2,
+        n_layers=4,
         n_hash_layers=0,
         route_scale=1.0,
         swiglu_limit=7.0,
@@ -1263,3 +1432,317 @@ def test_dsv4_moe_init_sets_its_dual_stream_threshold(
     # 0 turns the dual stream off: no fork and no registration for it.
     assert moe._use_dual_stream == (expected > 0)
     assert (forward_context.get("model.layers.3.ffn") is moe) == (expected > 0)
+
+
+@pytest.mark.parametrize("refuses", [False, True])
+def test_dsv4_moe_keeps_shared_experts_single_stream_when_its_experts_refuse(
+    monkeypatch, atom_modules, refuses
+):
+    """Experts whose method refuses a concurrent shared-expert stream (a fused
+    MegaMoEV2 route: its persistent kernels deadlock next to one) turn the V4
+    dual stream off. V4 asks once it set the experts' swiglu_limit."""
+    monkeypatch.delenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", raising=False)
+    parallel = _moe_parallel(monkeypatch, atom_modules, **_DEP4)
+    asked = []
+
+    def shared_stream(experts):
+        asked.append(experts.swiglu_limit)
+        return not refuses
+
+    moe, forward_context = _v4_moe_built(
+        monkeypatch, atom_modules, parallel=parallel, shared_stream=shared_stream
+    )
+
+    assert asked == [7.0]
+    assert moe._use_dual_stream is not refuses
+    assert ("model.layers.3.ffn" in forward_context) is not refuses
+
+
+@pytest.mark.parametrize("refuses", [False, True])
+def test_dsv2_moe_keeps_shared_experts_single_stream_when_its_experts_refuse(
+    monkeypatch, atom_modules, refuses
+):
+    """The V2 MoE (DeepSeek-V3/R1, Kimi-K2.5) takes the same gate as V4."""
+    monkeypatch.delenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", raising=False)
+    v2 = atom_modules.deepseek_v2
+    forward_context = {}
+    config = SimpleNamespace(
+        enable_tbo=False,
+        compilation_config=SimpleNamespace(static_forward_context=forward_context),
+    )
+    monkeypatch.setattr(v2, "get_current_atom_config", lambda: config)
+    monkeypatch.setattr(v2, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(v2, "ReplicatedLinear", lambda *a, **k: torch.nn.Module())
+    monkeypatch.setattr(v2, "DeepseekV2MLP", lambda *a, **k: torch.nn.Module())
+    monkeypatch.setattr(
+        v2, "is_rocm_aiter_fusion_shared_expert_enabled", lambda **_: False
+    )
+
+    def fused_moe(**kwargs):
+        experts = torch.nn.Module()
+        experts.allows_concurrent_shared_stream = not refuses
+        return experts
+
+    monkeypatch.setattr(v2, "FusedMoE", fused_moe)
+    hf_config = SimpleNamespace(
+        routed_scaling_factor=1.0,
+        n_shared_experts=1,
+        hidden_act="silu",
+        hidden_size=8,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=16,
+        norm_topk_prob=True,
+        n_group=1,
+        topk_group=1,
+        scoring_func="sigmoid",
+        topk_method="greedy",
+        model_type="deepseek_v3",
+    )
+    moe = v2.DeepseekV2MoE(
+        hf_config, prefix="model.layers.3.mlp", alt_stream=object(), layer_id=3
+    )
+
+    assert moe._use_dual_stream is not refuses
+    assert ("model.layers.3.mlp" in forward_context) is not refuses
+
+
+def _stub_fused_route_query(monkeypatch, fused):
+    import atom.model_ops.fused_moe.flydsl_mega_experts as mega
+
+    queried = []
+
+    def mega_builds_fused_route(**layout):
+        queried.append(layout)
+        return fused
+
+    monkeypatch.setattr(mega, "mega_builds_fused_route", mega_builds_fused_route)
+    return queried
+
+
+_V4_PRO_MOE = SimpleNamespace(ep_size=8, num_experts=384, experts_per_token=6)
+_V4_PRO_LAYOUT = {
+    "world_size": 8,
+    "model_dim": 7168,
+    "inter_dim": 3072,
+    "experts": 384,
+    "topk": 6,
+    "quant": "a8w4",
+    "swiglu_limit": 10.0,
+    "act": "silu",
+}
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_mega_method_refuses_a_concurrent_shared_stream_on_a_fused_route(
+    monkeypatch, atom_modules, fused
+):
+    """Only a layout AITER builds a fused MegaMoEV2 route for refuses; other
+    MoE methods always allow the side stream. The experts ask their method."""
+    moe_ops = atom_modules.moe
+    queried = _stub_fused_route_query(monkeypatch, fused)
+    method = object.__new__(moe_ops.MegaMxfp4MoEMethod)
+    method.moe = _V4_PRO_MOE
+    method.hidden_size = 7168
+    method.intermediate_size = 3072
+    experts = SimpleNamespace(
+        quant_method=method,
+        swiglu_limit=10.0,
+        _online_quant_method_cls=lambda: None,
+    )
+
+    assert moe_ops.FusedMoE.allows_concurrent_shared_stream.fget(experts) is not fused
+    assert queried == [_V4_PRO_LAYOUT]
+    other = object.__new__(moe_ops.Mxfp4MoEMethod)
+    assert other.allows_concurrent_shared_stream(experts)
+
+
+def test_mega_route_query_asks_for_the_layers_activation(monkeypatch, atom_modules):
+    """A SwiGLU-OAI layer (M3.1) is queried as such: AITER fuses M3.1's EP4
+    layout only for swigluoai, so a SiLU query would answer for another kernel."""
+    from aiter import ActivationType
+
+    moe_ops = atom_modules.moe
+    queried = _stub_fused_route_query(monkeypatch, True)
+    moe = SimpleNamespace(
+        ep_size=4,
+        num_experts=128,
+        experts_per_token=4,
+        a_quant_dtype=None,
+        checkpoint_a_quant_dtype="fp4",
+    )
+    layer = SimpleNamespace(activation=ActivationType.Swiglu, swiglu_limit=7.0)
+
+    moe_ops.MegaMxfp4MoEMethod.shared_stream_allowed(
+        moe, layer, model_dim=6144, inter_dim=3072
+    )
+
+    assert queried == [
+        {
+            "world_size": 4,
+            "model_dim": 6144,
+            "inter_dim": 3072,
+            "experts": 128,
+            "topk": 4,
+            "quant": "a4w4",
+            "swiglu_limit": 7.0,
+            "act": "swigluoai",
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "bias",
+    [
+        {"has_bias": True},  # GPT-OSS's experts, before their weights exist
+        {"w13_bias": torch.zeros(4, 16)},
+        {"w2_bias": torch.zeros(4, 8)},
+    ],
+)
+def test_mega_refuses_experts_with_biases(atom_modules, bias):
+    """MegaMoE reads no expert bias, so a biased SwiGLU layer (GPT-OSS) is
+    refused by ATOM at load instead of running with its biases dropped."""
+    import atom.model_ops.fused_moe.flydsl_mega_experts as mega
+
+    layer = SimpleNamespace(
+        prefix="model.layers.0.mlp.experts",
+        activation=ActivationType.Swiglu,
+        swiglu_limit=7.0,
+        **bias,
+    )
+    with pytest.raises(
+        NotImplementedError, match="mega does not support MoE experts with biases"
+    ):
+        mega.MegaFusedExperts(layer, model_dim=16, inter_dim=8, mtpr=256)
+
+    unbiased = SimpleNamespace(
+        prefix=layer.prefix, has_bias=False, w13_bias=None, w2_bias=None
+    )
+    mega.MegaFusedExperts(unbiased, model_dim=16, inter_dim=8, mtpr=256)
+
+
+def test_m31_experts_built_from_the_text_config_take_mega_a4w4(
+    monkeypatch, atom_modules
+):
+    """`FusedMoE.__init__` reads the checkpoint's activation dtype from the root
+    config when the layer gets M3.1's text_config, which has no
+    quantization_config: Mega builds a4w4, the other methods keep none."""
+    from transformers import PretrainedConfig
+
+    moe_ops = atom_modules.moe
+    quant = {
+        "quant_method": "quark",
+        "global_quant_config": {
+            "input_tensors": {"dtype": "fp4", "group_size": 32},
+            "weight": {"dtype": "fp4", "group_size": 32},
+        },
+    }
+    root = PretrainedConfig(quantization_config=quant)
+    root.text_config = PretrainedConfig(hidden_size=16, num_local_experts=8)
+    assert getattr(root.text_config, "quantization_config", None) is None
+
+    parallel = moe_ops.FusedMoEParallelConfig(
+        tp_size=1,
+        dp_size=1,
+        ep_size=1,
+        tp_rank=0,
+        dp_rank=0,
+        ep_rank=0,
+        use_ep=False,
+        local_ep_size=1,
+        requested_all2all_backend="none",
+    )
+    monkeypatch.setattr(moe_ops.FusedMoEParallelConfig, "make", lambda *_: parallel)
+    group = SimpleNamespace(world_size=1, rank_in_group=0)
+    monkeypatch.setattr(moe_ops, "get_dp_group", lambda: group)
+    monkeypatch.setattr(moe_ops, "get_tp_group", lambda: group)
+    monkeypatch.setattr(
+        moe_ops,
+        "is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config",
+        lambda *a, **k: False,
+    )
+    atom_config = SimpleNamespace(
+        hf_config=root,
+        eplb_enable=False,
+        torch_dtype=torch.bfloat16,
+        fake_eplb=False,
+        enable_dp_attention=False,
+        max_num_batched_tokens=16,
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    monkeypatch.setattr(moe_ops, "get_current_atom_config", lambda: atom_config)
+
+    layer = moe_ops.FusedMoE(
+        num_experts=8,
+        top_k=2,
+        hidden_size=16,
+        intermediate_size=8,
+        tp_size=1,
+        dp_size=1,
+        layer_id=3,
+        prefix="model.layers.3.block_sparse_moe.experts",
+        activation=ActivationType.Swiglu,
+        config=root.text_config,
+    )
+
+    assert layer.moe_config.a_quant_dtype is None
+    assert layer.moe_config.checkpoint_a_quant_dtype == "fp4"
+    assert moe_ops.MegaMxfp4MoEMethod.mega_quant(layer.moe_config) == "a4w4"
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_experts_quantizing_online_into_mega_answer_by_the_mega_method(
+    monkeypatch, atom_modules, fused
+):
+    """NVFP4 / BF16 experts that `_online_quant` switches to the Mega method
+    answer by it at model init, not by the source method they still hold."""
+    moe_ops = atom_modules.moe
+    queried = _stub_fused_route_query(monkeypatch, fused)
+    source = object.__new__(moe_ops.Nvfp4MoEMethod)
+    experts = SimpleNamespace(
+        quant_method=source,
+        swiglu_limit=10.0,
+        moe_config=_V4_PRO_MOE,
+        hidden_size=7168,
+        intermediate_size_per_partition=3072,
+        _online_quant_method_cls=lambda: moe_ops.MegaMxfp4MoEMethod,
+    )
+
+    assert moe_ops.FusedMoE.allows_concurrent_shared_stream.fget(experts) is not fused
+    assert queried == [_V4_PRO_LAYOUT]
+
+
+@pytest.mark.parametrize(
+    ("online", "target_dtype", "skip", "backend", "expected"),
+    [
+        (False, "fp4x2", False, "mega", None),
+        (True, "fp8", False, "mega", None),
+        (True, "fp4x2", True, "mega", None),
+        (True, "fp4x2", False, "aiter", "Mxfp4MoEMethod"),
+        (True, "fp4x2", False, "mega", "MegaMxfp4MoEMethod"),
+    ],
+)
+def test_online_quant_method_class_follows_the_online_switch(
+    monkeypatch, atom_modules, online, target_dtype, skip, backend, expected
+):
+    moe_ops = atom_modules.moe
+    target = SimpleNamespace(quant_dtype=getattr(moe_ops.dtypes, target_dtype))
+    experts = SimpleNamespace(
+        online_quant=online,
+        layer_name="model.layers.3.ffn.experts",
+        quant_config=SimpleNamespace(
+            get_layer_quant_config=lambda name, use_online_quant: target
+        ),
+        layer_quant_config=SimpleNamespace(quant_type="source"),
+        params_dtype="source",
+    )
+    monkeypatch.setattr(moe_ops, "should_skip_online_quant", lambda *_: skip)
+    monkeypatch.setattr(
+        moe_ops,
+        "get_current_atom_config",
+        # `mega` selects the MegaMoE method under EP (TP / SP keep Mxfp4).
+        lambda: SimpleNamespace(moe_backend=backend, enable_expert_parallel=True),
+    )
+
+    cls = moe_ops.FusedMoE._online_quant_method_cls(experts)
+    assert (cls and cls.__name__) == expected

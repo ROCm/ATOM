@@ -9,6 +9,8 @@ a lease renewal has an executor of its own and takes the backend ahead of any
 queued query, waiting only for the call in flight.
 """
 
+import heapq
+import itertools
 import logging
 import queue
 import threading
@@ -19,13 +21,86 @@ from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import contextmanager
 from threading import Condition, RLock
 
+from atom.kv_transfer import progress_doorbell
 from atom.kv_transfer.offload.lookup_client import LookupClient
 
 logger = logging.getLogger("atom")
 
+
+def _ring_kv_progress(_future) -> None:
+    progress_doorbell.ring()
+
+
+# Called with no arguments, on the thread that completes it, each time a lookup
+# answers (`load_wait.OffloadLoadWait`). Must not block.
+on_answer = None
+
+
+def _lookup_answered(_future) -> None:
+    if on_answer is not None:
+        on_answer()
+
+
 # How long the scheduler thread waits for its own advisory renewal RPC: a slow
 # Store RPC must not stall the scheduler and, through the DP lockstep, its peers.
 RENEW_TIMEOUT_S = 1.0
+
+# The alarm below sleeps on the real clock, as its condition wait does.
+_monotonic = time.monotonic
+
+
+class _RenewalExpiryAlarm:
+    """Rings the KV progress doorbell when an async renewal reaches its timeout
+    unfinished.
+
+    A finished renewal rings it itself (`_ring_kv_progress`); a stalled one
+    rings nothing, yet from its timeout on its load may go out (`renew_async`
+    answers "timeout"). Without this ring an engine holding its step for that
+    load (`load_wait.OffloadLoadWait`) would sleep to the hold's bound. One
+    daemon thread for all renewals, started on first use.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._heap: list = []  # (expiry, seq no, future)
+        self._order = itertools.count()
+        self._thread = None
+        self._closed = False
+
+    def arm(self, future, timeout_s: float) -> None:
+        with self._cond:
+            if self._closed:
+                return
+            expiry = _monotonic() + timeout_s
+            heapq.heappush(self._heap, (expiry, next(self._order), future))
+            if self._thread is None:
+                self._thread = threading.Thread(
+                    target=self._run, name="store-renew-alarm", daemon=True
+                )
+                self._thread.start()
+            self._cond.notify()
+
+    def _run(self) -> None:
+        while True:
+            expired = []
+            with self._cond:
+                while not self._closed:
+                    now = _monotonic()
+                    while self._heap and self._heap[0][0] <= now:
+                        expired.append(heapq.heappop(self._heap)[2])
+                    if expired:
+                        break
+                    self._cond.wait(self._heap[0][0] - now if self._heap else None)
+                if self._closed:
+                    return
+            if any(not f.done() for f in expired):
+                progress_doorbell.ring()
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._heap.clear()
+            self._cond.notify()
 
 
 class DaemonExecutor:
@@ -127,8 +202,13 @@ class AsyncStoreLookup(LookupClient):
         # Renewals ride their own worker so a burst of arrival-time queries
         # cannot queue one behind it; the slot keeps the synchronous Store
         # client (and the pool state around it) to one call at a time.
-        self.renew_executor = DaemonExecutor("store-renew")
+        self.renew_executor = DaemonExecutor("store-renew", limit=capacity)
         self._renewing = False
+        # sid -> (ident, future, submitted) of the renewals the scheduler thread
+        # polls; `_stuck_renewals` holds retired futures whose RPC still runs.
+        self._renewals = {}
+        self._stuck_renewals = []
+        self._renewal_alarm = _RenewalExpiryAlarm()
         self.backend_slot = _BackendSlot()
         self.pending = {}
         # sid -> when its Store query was sent: the read lease the answer grants
@@ -137,18 +217,20 @@ class AsyncStoreLookup(LookupClient):
         self.discarded = set()
         self.discarded_hits = {}
         self.closed = False
-        self._next_failure_warning = 0.0
+        # Per kind ("lookup", "lease renewal"): when its next warning may be
+        # logged, so one kind's failures never mute the other's.
+        self._next_warning_at: dict[str, float] = {}
 
     def supports_async(self):
         return True
 
-    def _warn_lookup_failure(self, exc):
+    def _warn_failure(self, what, outcome, exc):
         now = time.monotonic()
         with self.lock:
-            if now < self._next_failure_warning:
+            if now < self._next_warning_at.get(what, 0.0):
                 return
-            self._next_failure_warning = now + 60.0
-        logger.warning("Mooncake Store lookup failed; answer unavailable: %s", exc)
+            self._next_warning_at[what] = now + 60.0
+        logger.warning("Mooncake Store %s failed; %s: %s", what, outcome, exc)
 
     def _query(self, seq, sid):
         with self.backend_slot.take():
@@ -172,6 +254,7 @@ class AsyncStoreLookup(LookupClient):
             if future is None:
                 return False
             self.pending[sid] = future
+            future.add_done_callback(_lookup_answered)
             return True
 
     def submit_if(self, seq, sid, keep):
@@ -193,7 +276,7 @@ class AsyncStoreLookup(LookupClient):
                             if hit is not None:
                                 self.discarded_hits[sid] = hit
                         except Exception as exc:  # noqa: BLE001
-                            self._warn_lookup_failure(exc)
+                            self._warn_failure("lookup", "answer unavailable", exc)
 
     def pending_ids(self):
         self.pump()
@@ -229,7 +312,7 @@ class AsyncStoreLookup(LookupClient):
         try:
             result = f.result()
         except Exception as exc:  # noqa: BLE001
-            self._warn_lookup_failure(exc)
+            self._warn_failure("lookup", "answer unavailable", exc)
             result = None
         with self.lock:
             if self.pending.get(sid) is f and f.done():
@@ -261,6 +344,10 @@ class AsyncStoreLookup(LookupClient):
         with self.backend_slot.take(renewal=True):
             return self.backend.renew(seq, start, end)
 
+    def _renew_keys(self, keys):
+        with self.backend_slot.take(renewal=True):
+            return self.backend.renew_keys(keys)
+
     def _renewal_done(self, _future) -> None:
         self._renewing = False
 
@@ -291,6 +378,63 @@ class AsyncStoreLookup(LookupClient):
             )
             return 0
 
+    def renew_async(self, sid, ident, make_keys):
+        """Renew `sid`'s keys on the renewal executor; scheduler thread only.
+
+        `ident` names the keys: a ticket with the same `ident` is polled, and
+        the keys, `make_keys()`, are built only to submit.
+
+        "pending" while the renewal (queued or running) has not finished and was
+        submitted less than `RENEW_TIMEOUT_S` ago.
+        Anything else lets the load go ahead, as after the synchronous `renew`:
+        "ready" for an answered renewal (judged by `done()` first, however late
+        it is polled), else the reason the answer is missing: "timeout",
+        "error", "cancelled", "rejected" (queue full or executor closed) or
+        "renewal_busy" (a retired renewal still occupies the worker).
+        """
+        ticket = self._renewals.get(sid)
+        if ticket is not None and ticket[0] != ident:
+            self.cancel_renewal(sid)
+            ticket = None
+        if ticket is None:
+            self._stuck_renewals = [f for f in self._stuck_renewals if not f.done()]
+            if self._stuck_renewals:
+                return "renewal_busy"
+            keys = make_keys()
+            future = self.renew_executor.submit(self._renew_keys, keys)
+            if future is None or future.cancelled():
+                return "rejected"
+            # The load it holds back can leave now: wake an engine holding its
+            # step for it (`load_wait.OffloadLoadWait`); a no-op otherwise.
+            future.add_done_callback(_ring_kv_progress)
+            ticket = self._renewals[sid] = (ident, future, time.monotonic())
+            # A renewal stalled to its timeout releases the load too: wake
+            # the engine then as well.
+            self._renewal_alarm.arm(future, RENEW_TIMEOUT_S)
+        _, future, submitted = ticket
+        if future.done():
+            del self._renewals[sid]
+            if future.cancelled():
+                return "cancelled"
+            exc = future.exception()
+            if exc is not None:
+                self._warn_failure(
+                    "lease renewal", "the load is dispatched without it", exc
+                )
+                return "error"
+            return "ready"
+        if time.monotonic() - submitted >= RENEW_TIMEOUT_S:
+            self.cancel_renewal(sid)
+            return "timeout"
+        return "pending"
+
+    def cancel_renewal(self, sid):
+        """Retire `sid`'s renewal; a running RPC cannot be stopped, so its
+        future is kept until it returns and later loads skip renewal."""
+        ticket = self._renewals.pop(sid, None)
+        if ticket is not None and not ticket[1].cancel() and not ticket[1].done():
+            self._stuck_renewals.append(ticket[1])
+
     def close(self):
         with self.lock:
             self.closed = True
@@ -300,6 +444,7 @@ class AsyncStoreLookup(LookupClient):
         # Daemon workers: a hung Store RPC does not hold engine exit.
         self.executor.shutdown()
         self.renew_executor.shutdown()
+        self._renewal_alarm.close()
         # And the backend's own workers (the Store's per-pool lookups).
         if self.backend is not None:
             self.backend.close()

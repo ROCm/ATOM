@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The block indexer of block-sparse attention (Qwen3.8-Flash-Next's QSA), any
 ``IndexerGeometry`` with ``head_dim`` 128 (``check_geometry``).
 
@@ -87,14 +88,14 @@ from atom.models.qwen38.mono.kernels.device.ops import (
     bf16_round,
     bf_hi,
     bf_lo,
-    fresh,
-    fresh_s,
     global_load,
     global_store,
     lane_gather,
     ld_i32,
     mfma_f64_4x4x4,
     mfma_f64_16x16x4,
+    pin_s,
+    pin_v,
     rsrc,
     traced,
     uniform,
@@ -283,11 +284,11 @@ class _Cfg:
 # ------------------------------------------------------------------ small helpers
 
 
-def _fresh_ctx(k):
+def _pinned_ctx(k):
     """The stage context with lane / tid / wave behind opaque moves (nothing derived from them
     is hoisted out of the task loop into registers held for the stage)."""
     return SimpleNamespace(
-        **dict(vars(k), lane=fresh(k.lane), tid=fresh(k.tid), wave=fresh_s(k.wave))
+        **dict(vars(k), lane=pin_v(k.lane), tid=pin_v(k.tid), wave=pin_s(k.wave))
     )
 
 
@@ -878,7 +879,7 @@ def _score_body_mfma(k, t, c: _Cfg):
 
 
 def _score_stage(k, t, c: _Cfg):
-    _score_body_mfma(_fresh_ctx(k), t, c)
+    _score_body_mfma(_pinned_ctx(k), t, c)
 
 
 # ------------------------------------------------------------------ selection
@@ -902,7 +903,7 @@ def _poll_scores(k, c: _Cfg, row, base, cb, per):
 
 
 def _chunk_stage(k, t, c: _Cfg):
-    _chunk_body(_fresh_ctx(k), t, c)
+    _chunk_body(_pinned_ctx(k), t, c)
 
 
 @traced
@@ -929,7 +930,7 @@ def _chunk_body(k, t, c: _Cfg):
 
 
 def _final_stage(k, t, c: _Cfg):
-    _final_body(_fresh_ctx(k), t, c)
+    _final_body(_pinned_ctx(k), t, c)
 
 
 @traced

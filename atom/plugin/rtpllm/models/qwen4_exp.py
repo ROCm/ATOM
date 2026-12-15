@@ -767,13 +767,9 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
                     install_rtp_gdn_checkpoint_writer,
                     install_rtp_native_prefill_snapshot,
                 )
-                from atom.plugin.rtpllm.utils.qwen4_exp_prefix_cache import (
-                    bind_ple_checkpoint_hooks,
-                )
 
                 install_rtp_gdn_checkpoint_writer()
                 install_rtp_native_prefill_snapshot()
-                bind_ple_checkpoint_hooks(atom_model)
             load_model_in_plugin_mode(
                 model=atom_model,
                 config=atom_model.atom_config,

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """Which bytes of a KDA Active Slot a checkpoint carries, and where they are.
 
@@ -23,16 +25,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from conftest import gpu_stack_import
 
-# The module does `from aiter.dist.parallel_state import ...` at load, which a
-# non-GPU runner cannot satisfy. `exc_type` is not optional: the module *is*
-# found, so a bare `importorskip` would treat the ImportError as the caller's
-# mistake and error out on pytest 9.1, which is what CI runs.
-Mixin = pytest.importorskip(
-    "atom.model_ops.attentions.gdn_attn",
-    reason="the GDN builder's module imports aiter at load",
-    exc_type=ImportError,
-).GDNStateMixin
+# The GDN builder's module imports aiter at load, which a non-GPU runner
+# cannot satisfy.
+Mixin = gpu_stack_import("atom.model_ops.attentions.gdn_attn").GDNStateMixin
 
 # Miniature K3: the real thing is 69 layers, conv (3, 4608) bf16 and ssm
 # (12, 128, 128) fp32. Kept small enough to assert on every byte, and

@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 import json
 from copy import deepcopy
 from dataclasses import FrozenInstanceError
 
 import pytest
+from conftest import require_gpu_stack
 
 from atom.config import SpeculativeConfig, get_hf_config
 from atom.models.deepseek_v41.config import (
@@ -112,7 +115,7 @@ def test_fp4ptpc_keeps_online_quant_and_fp4_routed_experts():
     """The two readers the native contract is for: online quant (the routed
     experts' FP4 -> FP8) stays enabled, and V4's routed-expert detection still
     sees FP4 experts."""
-    pytest.importorskip("aiter", reason="the quant types are AITER enums")
+    require_gpu_stack("aiter", reason="the quant types are AITER enums")
     from aiter import QuantType
 
     from atom.models.deepseek_v4 import make_v4_quant_config
