@@ -2555,17 +2555,16 @@ async def _configure_structured_output(
     multimodal=False,
     custom_stops=False,
     all_tools=None,
-    format_in_prompt=True,
+    framed_refusal=None,
 ):
-    """``format_in_prompt``: the template is given the response format (chat's
-    `response_format`; /v1/responses does not pass `text.format`)."""
+    """``framed_refusal``: why this route cannot serve a response format on a
+    framed reasoning channel (Kimi-K3), or None when it can."""
     if schema is None and not strict_schemas:
         return
-    if schema is not None and not format_in_prompt and framed_reasoning(channel):
-        # K3 learns the format from its template's instruction, not the grammar.
+    if schema is not None and framed_refusal and framed_reasoning(channel):
         raise ValueError(
-            "Structured output on /v1/responses does not yet support framed "
-            "reasoning channels"
+            "Structured output does not yet support framed reasoning channels "
+            + framed_refusal
         )
     try:
         await configure_request(
@@ -2606,6 +2605,7 @@ async def configure_chat_structured_output(
     kv_transfer=None,
     multimodal=False,
     custom_stops=False,
+    framed_refusal=None,
 ):
     """A chat's grammar: its response format or strict tools, else its tool calls
     held to `all_tools`, the top-level tools and those its messages declare.
@@ -2621,6 +2621,7 @@ async def configure_chat_structured_output(
         multimodal=multimodal,
         custom_stops=custom_stops,
         all_tools=all_tools,
+        framed_refusal=framed_refusal,
     )
     if schema is None and not strict_schemas and tool_call_parser_cls is not None:
         await configure_tool_call_grammar(
@@ -4065,7 +4066,9 @@ async def responses_create(raw_request: Request):
             tool_choice=request.tool_choice,
             kv_transfer=kv_transfer_params,
             multimodal=multimodal_data is not None,
-            format_in_prompt=False,
+            # K3 learns the format from its template's instruction.
+            framed_refusal="on /v1/responses, whose text.format does not reach "
+            "the prompt",
         )
 
         _reasoning = structured_response_channel(_reasoning, schema)

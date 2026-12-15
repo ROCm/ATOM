@@ -765,19 +765,19 @@ def test_tool_parameters_the_grammar_cannot_read_stay_unconstrained(
     assert params.json_schema is None and params.required_channel == "held"
 
 
-def test_responses_refuses_a_k3_format_it_cannot_prompt(monkeypatch):
+def test_a_route_can_refuse_a_k3_response_format(monkeypatch):
     from atom.entrypoints.openai import api_server
 
     async def configure(*args, **kwargs):
         raise AssertionError("refused before admission")
 
     monkeypatch.setattr(api_server, "configure_request", configure)
-    with pytest.raises(ValueError, match="/v1/responses"):
+    with pytest.raises(ValueError, match="framed reasoning channels on a route"):
         asyncio.run(
             api_server._configure_structured_output(
                 _params(),
                 '{"type":"object"}',
                 ReasoningChannel(K3_DIALECT, True),
-                format_in_prompt=False,
+                framed_refusal="on a route",
             )
         )
