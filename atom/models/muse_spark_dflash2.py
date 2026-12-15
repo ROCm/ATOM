@@ -7,6 +7,7 @@ import torch
 import triton
 import triton.language as tl
 from aiter.dist.communication_op import tensor_model_parallel_all_gather
+from aiter.tuned_gemm import tgemm
 from torch import nn
 
 from atom.model_ops.attentions.dflash2 import block_attention
@@ -266,7 +267,8 @@ class MuseSparkDFlash2(DSparkDraftModel):
         # Only TP-local top-k can enter the global top-k. Exchange scores
         # and global ids instead of all-gathering the 202048-column head.
         head = self.lm_head
-        logits = torch.mm(hidden.flatten(0, 1), head.weight.T, out_dtype=torch.float32)
+        # The target's head GEMM (MuseSparkLMHead): AITER's tuned BF16 GEMM, fp32 out.
+        logits = tgemm.mm(hidden.flatten(0, 1), head.weight, otype=torch.float32)
         k = self.candidate_selector.top_k
         scores, ids = logits.topk(k)
         ids = ids.int() + head.vocab_start_idx

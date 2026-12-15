@@ -35,6 +35,7 @@ from aiter.dist.communication_op import (
 )
 from aiter.dist.parallel_state import get_pp_group, get_tensor_model_parallel_world_size
 from aiter.rotary_embedding import get_rope
+from aiter.tuned_gemm import tgemm
 from torch import nn
 
 from atom.config import Config
@@ -459,7 +460,9 @@ class MuseSparkLMHead(ParallelLMHead):
         if context.is_prefill and not context.is_draft:
             last_indices = forward_context.attn_metadata.cu_seqlens_q[1:] - 1
             x = x[last_indices].contiguous()
-        logits = torch.mm(x, self.weight.t(), out_dtype=torch.float32)
+        # AITER's tuned BF16 GEMM, fp32 out (fp32 accumulate either way); a shape
+        # without a tuned row falls back to torch, i.e. the hipBLASLt GEMM.
+        logits = tgemm.mm(x, self.weight, otype=torch.float32)
         if self.tp_size > 1:
             logits = tensor_model_parallel_all_gather(
                 logits, use_custom=envs.ATOM_USE_CUSTOM_ALL_GATHER
