@@ -230,17 +230,26 @@ class BlockPool(KVBlockPool):
         self._stamp_release = False
         self._reused: set[int] = set()
         # Queue-aware retention (`set_retention`, off while empty): content
-        # hash -> rank of the waiting request expected to claim it (0 = queue
-        # head). A free cached block under such a hash is set aside into
-        # `_retained[rank]` when the cached half reaches it, and is spent only
-        # once `_cached` and `_protected` hold nothing else: highest rank (the
-        # request served last) first, least recently freed first within a rank.
-        # Nothing is pinned -- a retained block is still free -- so fit checks
-        # and `num_free` do not change, only which content goes first. A bucket
-        # keeps each block's release time, as `_cached` does.
-        self._retain_rank: dict[int, int] = {}
-        self._retained: dict[int, OrderedDict[int, float]] = {}
-        self._retained_rank_of: dict[int, int] = {}
+        # hash -> claim key of the waiting request expected to claim it, keys
+        # growing along the queue (`BlockManager.set_waiting_retention`). A
+        # free cached block under such a hash is set aside into
+        # `_retained[key]` when the cached half reaches it, and is spent only
+        # once `_cached` and `_protected` hold nothing else: highest key (the
+        # request served last) first; within a claim, set aside first, spent
+        # first. Nothing is pinned -- a retained block is still free -- so fit
+        # checks and `num_free` do not change, only which content goes first.
+        # A bucket keeps each block's release time, as `_cached` does.
+        self._retain_rank: dict[int, float] = {}
+        self._retained: dict[float, OrderedDict[int, float]] = {}
+        self._retained_rank_of: dict[int, float] = {}
+        # Each retained block's set-aside number (a bucket is in this order,
+        # so where a block lands does not depend on the order claims changed
+        # in), and the retained blocks under each hash, so a changed claim
+        # moves its own blocks without a scan. A block's hash cannot change
+        # while it is set aside: only a held block is published.
+        self._aside_no: dict[int, int] = {}
+        self._aside_next = 0
+        self._aside_of_hash: dict[int, list[int]] = {}
         # `max_blocks` is how far `extend` may go, and so how many Block
         # objects exist. It is the pool's share of a fixed plane rather than
         # its current size; a pool with a pinned boundary passes neither and
@@ -487,6 +496,8 @@ class BlockPool(KVBlockPool):
         self._reused.clear()
         self._retained.clear()
         self._retained_rank_of.clear()
+        self._aside_no.clear()
+        self._aside_of_hash.clear()
         self._vacant = sorted(self._free)
         heapify(self._vacant)
 
@@ -562,14 +573,16 @@ class BlockPool(KVBlockPool):
 
     # ------------------------- queue-aware retention ----------------------- #
     @property
-    def retention(self) -> dict[int, int]:
-        """Content hash -> waiting rank; empty when retention is off."""
+    def retention(self) -> dict[int, float]:
+        """Content hash -> claim key; empty when retention is off."""
         return self._retain_rank
 
-    def set_retention(self, rank_of_hash: dict[int, int] | None) -> None:
-        """Replace the waiting queue's claim on cached content.
+    def set_retention(self, rank_of_hash: dict[int, float] | None) -> None:
+        """Replace the waiting queue's claims on cached content: content hash
+        -> claim key, smaller for a request served sooner. The map is kept,
+        not copied, and `update_retention` changes it in place.
 
-        Blocks already set aside follow their hash's new rank; one whose hash
+        Blocks already set aside follow their hash's new claim; one whose hash
         no claim names any more goes back to the *front* of the cached half
         (its claimant left the queue without taking it, so it is the coldest
         content there is). A free block newly named stays where it is and is
@@ -577,19 +590,73 @@ class BlockPool(KVBlockPool):
         blocks, not the pool.
         """
         self._retain_rank = rank_of_hash or {}
-        for block_id, rank in list(self._retained_rank_of.items()):
-            h = self.blocks[block_id].hash
-            new = self._retain_rank.get(h) if h != -1 else None
-            if new == rank:
+        self._rebucket(list(self._retained_rank_of))
+
+    def update_retention(self, changed: dict[int, float | None]) -> None:
+        """Change some claims: content hash -> new claim key, or None for a
+        hash no claim names any more. Ends where `set_retention` with the
+        whole new map would, at the cost of the blocks set aside under
+        `changed` rather than of every set-aside block."""
+        rank, aside = self._retain_rank, self._aside_of_hash
+        moved: list[int] = []
+        for h, key in changed.items():
+            if key is None:
+                rank.pop(h, None)
+            else:
+                rank[h] = key
+            ids = aside.get(h)
+            if ids:
+                moved += ids
+        self._rebucket(moved)
+
+    def _rebucket(self, block_ids: list[int]) -> None:
+        """Move set-aside `block_ids` (distinct) to their hash's current claim.
+
+        A bucket stays in set-aside order: blocks a call moves are merged in
+        by number. Blocks no claim names go back to the front of the cached
+        half, the one set aside first in front. Either way the outcome does
+        not depend on the order the blocks come in.
+        """
+        rank, blocks = self._retain_rank, self.blocks
+        key_of, no_of, retained = self._retained_rank_of, self._aside_no, self._retained
+        moved: dict[float, list[tuple[int, int, float]]] = {}
+        back: list[tuple[int, int, float]] = []
+        for block_id in block_ids:
+            old = key_of[block_id]
+            new = rank.get(blocks[block_id].hash)
+            if new == old:
                 continue
-            released = self._drop_retained(block_id)
-            if new is not None:
-                self._put_retained(block_id, new, released)
-            elif block_id in self._free and h != -1:
+            bucket = retained[old]
+            entry = (no_of[block_id], block_id, bucket.pop(block_id))
+            if not bucket:
+                del retained[old]
+            if new is None:
+                back.append(entry)
+            else:
+                key_of[block_id] = new
+                moved.setdefault(new, []).append(entry)
+        for key, entries in moved.items():
+            entries.sort()
+            bucket = retained.get(key)
+            if bucket is None:
+                bucket = retained[key] = OrderedDict()
+            elif no_of[next(reversed(bucket))] > entries[0][0]:
+                # Not all behind the bucket: merge (sorted runs, linear).
+                entries = sorted(
+                    [(no_of[b], b, r) for b, r in bucket.items()] + entries
+                )
+                bucket.clear()
+            for _, block_id, released in entries:
+                bucket[block_id] = released
+        back.sort(reverse=True)
+        for _, block_id, released in back:
+            del key_of[block_id]
+            self._unlist_aside(block_id)
+            if block_id in self._free and blocks[block_id].hash != -1:
                 self._cached.put_front(block_id, released)
 
-    def next_reusable_rank(self) -> int | None:
-        """Waiting rank of the block `next_reusable_release` describes: None
+    def next_reusable_rank(self) -> float | None:
+        """Claim key of the block `next_reusable_release` describes: None
         when that block is unclaimed or there is none."""
         if not self._retain_rank:
             return None
@@ -610,47 +677,54 @@ class BlockPool(KVBlockPool):
                 container.discard(block_id)
 
     def _set_aside(self, block_id: int, released: float) -> bool:
-        """Move a free cached block the queue claims into its rank's bucket."""
-        rank = self._retain_rank.get(self.blocks[block_id].hash)
-        if rank is None:
+        """Move a free cached block the queue claims into its claim's bucket."""
+        key = self._retain_rank.get(self.blocks[block_id].hash)
+        if key is None:
             return False
-        self._put_retained(block_id, rank, released)
+        self._put_retained(block_id, key, released)
         return True
 
-    def _put_retained(self, block_id: int, rank: int, released: float) -> None:
-        bucket = self._retained.get(rank)
+    def _put_retained(self, block_id: int, key: float, released: float) -> None:
+        """Set `block_id` aside under `key`, behind every block set aside
+        before it."""
+        bucket = self._retained.get(key)
         if bucket is None:
-            bucket = self._retained[rank] = OrderedDict()
+            bucket = self._retained[key] = OrderedDict()
         bucket[block_id] = released
-        self._retained_rank_of[block_id] = rank
+        self._retained_rank_of[block_id] = key
+        self._aside_no[block_id] = self._aside_next
+        self._aside_next += 1
+        self._aside_of_hash.setdefault(self.blocks[block_id].hash, []).append(block_id)
 
     def _drop_retained(self, block_id: int) -> float:
         """Take `block_id` out of its bucket; its release time (0.0 if none)."""
-        rank = self._retained_rank_of.pop(block_id, None)
-        if rank is None:
+        key = self._retained_rank_of.pop(block_id, None)
+        if key is None:
             return 0.0
-        bucket = self._retained.get(rank)
-        released = 0.0
-        if bucket is not None:
-            released = bucket.pop(block_id, 0.0)
-            if not bucket:
-                del self._retained[rank]
+        bucket = self._retained[key]
+        released = bucket.pop(block_id)
+        if not bucket:
+            del self._retained[key]
+        self._unlist_aside(block_id)
         return released
 
+    def _unlist_aside(self, block_id: int) -> None:
+        del self._aside_no[block_id]
+        h = self.blocks[block_id].hash
+        ids = self._aside_of_hash[h]
+        ids.remove(block_id)  # one id in the usual case: the one indexed
+        if not ids:
+            del self._aside_of_hash[h]
+
     def _take_retained(self) -> int:
-        """The last resort: the block of the request served last."""
+        """The last resort: the block of the request served last, set aside
+        first within that claim."""
         while self._retained:
-            rank = max(self._retained)
-            bucket = self._retained[rank]
-            while bucket:
-                block_id, _ = bucket.popitem(last=False)
-                self._retained_rank_of.pop(block_id, None)
-                if block_id in self._free and self.blocks[block_id].hash != -1:
-                    if not bucket:
-                        del self._retained[rank]
-                    self._free.discard(block_id)
-                    return block_id
-            del self._retained[rank]
+            block_id = next(iter(self._retained[max(self._retained)]))
+            self._drop_retained(block_id)
+            if block_id in self._free and self.blocks[block_id].hash != -1:
+                self._free.discard(block_id)
+                return block_id
         return -1
 
     def pop(self) -> int:

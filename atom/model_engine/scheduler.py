@@ -1377,10 +1377,12 @@ class Scheduler:
         Under FIFO admission plain LRU spends the queue head's prefix first:
         it was released longest ago, and it is the one needed next. With
         retention on, cached content no waiting request names goes first, and
-        the named content goes from the back of the queue forward. Rebuilt only
+        the named content goes from the back of the queue forward. Updated only
         when the head `_RETAIN_WAITING_DEPTH` requests change (an arrival, an
-        admission, a preemption); a rebuild costs those requests' chain
-        lengths. Order only: no block is pinned, so no fit check changes.
+        admission, a preemption, a reorder); an update costs the chains of the
+        requests that entered, left or moved
+        (`BlockManager.set_waiting_retention`). Order only: no block is
+        pinned, so no fit check changes.
         """
         bm = self.block_manager
         if bm is None or not bm.enable_prefix_caching:

@@ -12,6 +12,7 @@ unchanged), and that the free-list bookkeeping stays exact.
 
 import array
 import random
+from collections import Counter
 
 import pytest
 from conftest import MockConfig
@@ -171,7 +172,7 @@ class TestPoolOrder:
         while pool.num_free:
             times.append(pool.next_reusable_release())
             pool.allocate(pool.pop())
-        assert sorted(times) == [1.0, 2.0]
+        assert times == [2.0, 1.0]  # set aside first (12's), in front
 
     def test_clear_index_empties_the_buckets(self):
         pool = BlockPool(num_blocks=2)
@@ -372,9 +373,10 @@ class TestBlockManager:
         chain_tail = bm._prompt_hashes(tail)
         assert len(chain_head) == 2 and len(chain_tail) == 2
         assert chain_head[0] == chain_tail[0]
-        assert rank[chain_head[0]] == 0
-        assert rank[chain_head[1]] == 0
-        assert rank[chain_tail[1]] == 1
+        # Claim keys grow along the queue and stay positive (a checkpoint's
+        # -1 means unclaimed); the shared hash carries the head's.
+        assert 0 < rank[chain_head[1]] < rank[chain_tail[1]]
+        assert rank[chain_head[0]] == rank[chain_head[1]]
         bm.clear_waiting_retention()
         assert bm.kv.retention == {}
 
@@ -416,9 +418,10 @@ class TestScheduler:
         assert second.status == SequenceStatus.WAITING
         sched._refresh_waiting_retention()
         assert sched._retain_signature == (second.id,)
-        rank = sched.block_manager.kv.retention
-        assert set(rank) == set(sched.block_manager._prompt_hashes(second))
-        assert set(rank.values()) == {0}
+        bm = sched.block_manager
+        rank = bm.kv.retention
+        assert set(rank) == set(bm._prompt_hashes(second))
+        assert set(rank.values()) == {bm._retain_window[second.id][0]}
 
     def test_only_waiting_requests_are_named(self, monkeypatch, seq_factory):
         """A request parked for a remote or tier load is not named: Phase 2
@@ -441,3 +444,275 @@ class TestScheduler:
         sched.schedule()
         assert sched.block_manager.kv.retention == {}
         assert sched._retain_signature == ()
+
+
+def claimants(bm) -> dict[float, int]:
+    """Claim key -> waiting request id. Two managers draw different keys; the
+    requests behind them must agree."""
+    return {key: seq_id for seq_id, (key, _) in bm._retain_window.items()}
+
+
+def peek_release(pool: BlockPool) -> float | None:
+    """`next_reusable_release` without setting anything aside: the first live
+    unclaimed block of the cached halves, else the first block of the highest
+    claim once the claimed ones in front were set aside."""
+    claim, first = pool.retention, {}
+    for order in (pool._cached, pool._protected):
+        for block_id, released in order.items():
+            h = pool.block(block_id).hash
+            if block_id in pool._free and h != -1:
+                if h not in claim:
+                    return released
+                first.setdefault(claim[h], released)
+    for key, bucket in pool._retained.items():
+        first[key] = next(iter(bucket.values()))
+    return first[max(first)] if first else None
+
+
+def pool_state(bm) -> tuple:
+    """What a pool spends and in what order, with claims as requests."""
+    pool, who = bm.kv, claimants(bm)
+    return (
+        {h: who[key] for h, key in pool.retention.items()},
+        [
+            (who[key], list(pool._retained[key].items()))
+            for key in sorted(pool._retained)
+        ],
+        list(pool._cached.items()),
+        list(pool._protected.items()),
+        sorted(pool._free),
+        pool.num_reusable_free,
+        peek_release(pool),
+    )
+
+
+def check_aside(pool: BlockPool) -> None:
+    """Set-aside bookkeeping: every bucket in set-aside order under its hash's
+    claim, and the number and hash maps naming exactly the set-aside blocks."""
+    key_of, no_of = pool._retained_rank_of, pool._aside_no
+    for key, bucket in pool._retained.items():
+        assert bucket
+        numbers = [no_of[b] for b in bucket]
+        assert numbers == sorted(numbers)
+        for b in bucket:
+            assert key_of[b] == key == pool.retention[pool.block(b).hash]
+            assert (
+                b in pool._free and b not in pool._cached and b not in pool._protected
+            )
+    listed = [b for ids in pool._aside_of_hash.values() for b in ids]
+    assert sorted(listed) == sorted(key_of) == sorted(no_of)
+    for h, ids in pool._aside_of_hash.items():
+        assert all(pool.block(b).hash == h for b in ids)
+
+
+class TestIncrementalRetention:
+    """`set_waiting_retention` moves only the claims of the requests that
+    entered, left or moved (#4372 review), and must leave the pool exactly
+    where a rebuild from scratch would."""
+
+    def test_a_slide_sends_only_the_leaver_and_the_arrival(self, seq_factory):
+        bm = prefix_bm()
+        seqs = [seq_factory([10 * i + t for t in range(9)]) for i in range(1, 5)]
+        bm.set_waiting_retention(seqs[:3])
+        sent = []
+        bm.kv.update_retention = lambda changed: sent.append(dict(changed))
+        bm.set_waiting_retention(seqs[1:])
+        (changed,) = sent
+        key = bm._retain_window[seqs[3].id][0]
+        assert key > bm._retain_window[seqs[2].id][0]
+        leaver, arrival = bm.full_prompt_chain(seqs[0]), bm.full_prompt_chain(seqs[3])
+        assert changed == {**dict.fromkeys(leaver), **dict.fromkeys(arrival, key)}
+
+    # A subnormal key step runs gaps out within a few splits: the fallback.
+    @pytest.mark.parametrize(
+        "policy,seed,step",
+        [
+            ("lru", 0, 1024.0),
+            ("slru", 1, 1024.0),
+            ("lru", 2, 2.0**-1066),
+            ("slru", 3, 2.0**-1066),
+        ],
+    )
+    def test_incremental_matches_full_rebuild(
+        self, policy, seed, step, monkeypatch, seq_factory
+    ):
+        """Two managers in lockstep, one rebuilt from scratch on every call:
+        queue churn (arrivals, admissions, preemption to the front, aborts,
+        reorders, windows past and short of 64, shared and repeated prompts)
+        interleaved with pool ops; after every op the same blocks are handed
+        out, set aside under the same requests in the same order, and the
+        cached halves are in the same order."""
+        from atom.model_engine import block_manager, block_pool
+
+        clock = [0.0]
+        monkeypatch.setattr(block_pool, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(block_manager, "_RETAIN_KEY_STEP", step)
+        monkeypatch.setenv("ATOM_PREFIX_CACHE_POLICY", policy)
+        rng = random.Random(seed)
+        inc, full = prefix_bm(num_blocks=48), prefix_bm(num_blocks=48)
+        pools = (inc.kv, full.kv)
+        for pool in pools:
+            pool.stamp_release = True
+        seen: Counter = Counter()
+        rebuild = inc._retain_rebuild
+
+        def counted_rebuild(heads):
+            seen["rebuilds"] += 1
+            rebuild(heads)
+
+        inc._retain_rebuild = counted_rebuild
+
+        families = [[rng.randrange(3, 999) for _ in range(24)] for _ in range(4)]
+        prompts: list[list[int]] = []
+        made: list = []
+        queue: list = []
+        running: list = []
+        live: list[int] = []  # one entry per share both pools hand out
+        window = 16
+
+        def arrive():
+            if prompts and rng.random() < 0.15:
+                tokens = rng.choice(prompts)  # the same prompt again
+            else:
+                tokens = rng.choice(families)[: 4 * rng.randrange(7)]
+                tokens = tokens + [
+                    rng.randrange(1000, 10**6) for _ in range(rng.randrange(1, 14))
+                ]
+            prompts.append(tokens)
+            seq = seq_factory(tokens)
+            made.append(seq)
+            queue.append(seq)
+
+        def sync():
+            heads = queue[:window]
+            if not heads:
+                inc.clear_waiting_retention()
+                full.clear_waiting_retention()
+                return
+            pool, who = inc.kv, claimants(inc)
+            aside = dict(pool._retained_rank_of)
+            named = {h: who[k] for h, k in pool.retention.items()}
+            had = bool(inc._retain_window)
+            stay = any(seq.id in inc._retain_window for seq in heads)
+            rebuilds = seen["rebuilds"]
+            inc.set_waiting_retention(heads)
+            full._retain_rebuild(heads)
+            if seen["rebuilds"] > rebuilds and had:
+                seen["fallback_gap" if stay else "fallback_none_kept"] += 1
+            after = pool._retained_rank_of
+            seen["rebucketed"] += sum(
+                b in after and after[b] != k for b, k in aside.items()
+            )
+            seen["handed_back"] += sum(b not in after for b in aside)
+            who = claimants(inc)
+            seen["shared"] += len(inc._retain_more)
+            seen["handoff"] += sum(
+                h in pool.retention and who[pool.retention[h]] != r
+                for h, r in named.items()
+            )
+
+        def chain_of_any():
+            return inc.full_prompt_chain(rng.choice(made)) if made else []
+
+        def same(name, *args):
+            """Run one pool op on both; they must answer alike."""
+            a, b = (getattr(pool, name)(*args) for pool in pools)
+            a, b = (getattr(x, "block_id", x) for x in (a, b))  # a Block: its id
+            assert a == b, (name, args)
+            return a
+
+        for _ in range(4):
+            arrive()
+        sync()
+        for op in range(2500):
+            clock[0] += 1.0
+            r = rng.random()
+            if r < 0.12:
+                for _ in range(rng.randrange(1, 5)):
+                    arrive()
+                sync()
+            elif r < 0.20:
+                for _ in range(min(len(queue), rng.randrange(1, 3))):
+                    running.append(queue.pop(0))
+                sync()
+            elif r < 0.24 and running:  # preempted: back to the front
+                queue.insert(0, running.pop(rng.randrange(len(running))))
+                sync()
+            elif r < 0.28 and queue:  # aborted from anywhere
+                queue.pop(rng.randrange(len(queue)))
+                sync()
+            elif r < 0.34 and queue:
+                cut = rng.randrange(1, len(queue) + 1)
+                part = queue[:cut]
+                how = rng.randrange(3)
+                if how == 0:
+                    rng.shuffle(part)
+                elif how == 1:  # shortest first (#4335)
+                    part.sort(key=lambda seq: seq.num_prompt_tokens)
+                else:  # one request jumps to just behind the head
+                    part.insert(min(1, len(part) - 1), part.pop())
+                queue[:cut] = part
+                sync()
+            elif r < 0.36:
+                window = rng.choice([1, 2, 5, 16, 64, 80])
+                sync()
+            elif r < 0.37:
+                same("clear_index")
+            elif r < 0.55:
+                if live and rng.random() < 0.2:  # a held block takes new content
+                    block_id = rng.choice(live)
+                elif inc.kv.num_free:
+                    block_id = same("pop")
+                    same("allocate", block_id)
+                    live.append(block_id)
+                else:
+                    continue
+                chain = chain_of_any()
+                h = rng.choice(chain) if chain else rng.randrange(1, 10**9)
+                same("publish", block_id, h, toks(h % 1000))
+            elif r < 0.70 and live:
+                block_id = live.pop(rng.randrange(len(live)))
+                same("free", block_id)
+            elif r < 0.76 and live:
+                ids = list(dict.fromkeys(rng.sample(live, min(len(live), 4))))
+                for block_id in ids:
+                    live.remove(block_id)
+                same("free_many", ids)
+            elif r < 0.84:
+                chain = chain_of_any()
+                hits = []
+                for h in chain:
+                    block_id = same("lookup", h)
+                    if block_id < 0:
+                        break
+                    hits.append(block_id)
+                if not hits:
+                    continue
+                if rng.random() < 0.5:
+                    same("claim_many", hits)
+                else:
+                    for block_id in hits:
+                        same("claim", block_id)
+                live.extend(hits)
+            elif r < 0.92:
+                peeked = peek_release(inc.kv)
+                assert same("next_reusable_release") == peeked
+            else:
+                keys = [pool.next_reusable_rank() for pool in pools]
+                a, b = (
+                    k if k is None else claimants(bm)[k]
+                    for bm, k in zip((inc, full), keys)
+                )
+                assert a == b
+            for pool in pools:
+                check_aside(pool)
+            assert pool_state(inc) == pool_state(full), (op, seed)
+        # Every free block is still handed out exactly once.
+        while inc.kv.num_free:
+            block_id = same("pop")
+            same("allocate", block_id)
+            assert block_id not in live
+        paths = ["rebucketed", "handed_back", "fallback_none_kept", "shared", "handoff"]
+        if step < 1:  # a real step's gaps outlast any test
+            paths.append("fallback_gap")
+        assert all(seen[path] for path in paths), dict(seen)
