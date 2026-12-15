@@ -2328,6 +2328,8 @@ models:
         - &dsv4_0813_agentic_dpa_no_offload
           name: ds-v4-0813-1p1d-dpa-tp8-dspark3-agentic-no-offload-c128
           # Drop prefill_policy and decode_policy to restore cache_aware on both sides.
+          # With them, only the harness's --eviction-interval 300 reaches agentic; the
+          # cache-aware thresholds (and c256's ROUTER_BALANCE_ABS_THRESHOLD) are not passed.
           router:
             policy: cache_aware
             prefill_policy: agentic
@@ -2375,6 +2377,7 @@ models:
           concurrency: [256]
           env:
             common:
+              # Used only when cache_aware is restored (see the c128 anchor).
               ROUTER_BALANCE_ABS_THRESHOLD: "40"
           server:
             common_args:
