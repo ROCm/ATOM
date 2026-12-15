@@ -1452,6 +1452,12 @@ def test_held_decode_saves_never_pin_their_requests(monkeypatch):
     assert scheduler.should_defer_free(second) is False
     prefilling.num_cached_tokens = 24  # decoding now, its prefill save in flight
     assert scheduler.should_defer_free(prefilling) is True
+    second.status = SequenceStatus.ABORTED  # aborted, its leave reason not set yet
+    assert scheduler.should_defer_free(second) is True
+    second.status = SequenceStatus.RUNNING
+    scheduler._active_load_operations["1"] = (first, None)  # a load into its blocks
+    assert scheduler.should_defer_free(first) is True
+    del scheduler._active_load_operations["1"]
 
     first.status = SequenceStatus.WAITING  # as `Scheduler.preempt`, before the free
     scheduler.release_stalled_save(first)

@@ -253,23 +253,29 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
         instead of under the first decode steps. Until then the request keeps
         its blocks but not a pin on its checkpoint, and the held save does not
         keep it from being preempted (`should_defer_free`)."""
-        if not self._holds_save(seq, SequenceStatus.RUNNING):
+        if not self._holds(seq, SequenceStatus.RUNNING):
             return False
         self._perf_bump("save_deferred_steps")
         return True
 
-    def _holds_save(self, seq: Any, status: Any) -> bool:
-        """Whether `seq` (in `status`) owes only a held decode save: nothing of
-        it in flight or loading, and it has not finished."""
+    def _holds(self, seq: Any, status: Any) -> bool:
+        """Whether the save loop holds back `seq`'s save while it is in `status`."""
         return bool(
             envs.OFFLOAD_MP_DEFER_DECODE_SAVE
             and getattr(seq, "status", None) == status
-            and not getattr(seq, "leave_reason", "")
             # Held only once earlier forwards computed the prompt: a same-step
             # save of the last chunk that goes out in its own step is not.
             and super()._save_computed_tokens(seq) >= int(seq.num_prompt_tokens)
+        )
+
+    def _owes_only_a_held_save(self, seq: Any, status: Any) -> bool:
+        """Whether `seq` (in `status`) owes nothing but its held save: it has
+        not finished, loads nothing, and no save of it is emitted and not yet
+        source-safe."""
+        return (
+            self._holds(seq, status)
+            and not getattr(seq, "leave_reason", "")
             and not self._has_active_load(seq)
-            # no save of it emitted and not yet source-safe (in flight or retired)
             and not any(
                 owner is seq
                 for owner in self.__dict__.get("_save_operation_owner", {}).values()
@@ -280,7 +286,7 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
         # A held save reads nothing yet, so it never pins its running request:
         # the scheduler may preempt it, and the save goes with the blocks
         # (`release_stalled_save`); the recompute saves the prompt again.
-        if self._holds_save(seq, SequenceStatus.RUNNING):
+        if self._owes_only_a_held_save(seq, SequenceStatus.RUNNING):
             return False
         return super().should_defer_free(seq)
 
@@ -288,8 +294,15 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
         super().release_stalled_save(seq)
         # `preempt` marks the request WAITING, then frees its blocks: drop the
         # held save before the save loop could read them.
-        if self._holds_save(seq, SequenceStatus.WAITING):
-            self._save_tracker.pop(str(seq.id), None)
+        sid = str(seq.id)
+        entry = self._save_tracker.get(sid)
+        if (
+            entry is not None
+            and entry[0] is seq
+            and self._owes_only_a_held_save(seq, SequenceStatus.WAITING)
+        ):
+            del self._save_tracker[sid]
+            self._forget_save_retries(sid, seq)
 
     def get_num_new_matched_tokens(self, seq: Any) -> tuple[int, bool]:
         sid = str(seq.id)
