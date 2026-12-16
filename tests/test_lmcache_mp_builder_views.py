@@ -218,6 +218,7 @@ def mla_builder_cls():
             fp4_rows=noop,
             fp8_rows=noop,
             packed_concat_rows=noop,
+            sampled_select=SimpleNamespace(reserve=noop),
         ),
         "atom.model_ops.indexer.workspace": _module(
             "atom.model_ops.indexer.workspace",
