@@ -22,7 +22,7 @@ Group Relative Policy Optimization:
 
 - Requires `rewards` shaped `[B]` (or `[B, 1]`).
 - Builds `advantages` by normalizing rewards within each contiguous group of `config.algorithm.grpo.num_generations` rows.
-- `compute_loss` consumes `log_probs`, `old_log_probs`, optional `ref_log_probs` (when `kl_coeff > 0`), and optional `response_mask`; without it, the `attention_mask` without its column 0, so that it lines up with the log-probs.
+- `compute_loss` consumes `log_probs`, `old_log_probs`, optional `ref_log_probs` (when `kl_coeff > 0`), and optional `response_mask` / `attention_mask`.
 
 ```python
 from atomrl.algorithms import GRPOAlgorithm
