@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 
 from atom.diffusion.engine.diffusion_engine import AdmissionError, DiffusionEngine
 from atom.diffusion.request import DiffusionJob, JobStatus
+from atom.utils import envs
 
 logger = logging.getLogger(__name__)
 
@@ -57,10 +58,6 @@ class VideoCreateRequest(BaseModel):
     crf: int | None = Field(default=None, ge=0, le=51)
 
 
-def _env_flag(name: str, default: str = "0") -> bool:
-    return os.environ.get(name, default).strip().lower() in ("1", "true", "yes", "on")
-
-
 def steps_are_updates() -> bool:
     """Whether ``num_inference_steps`` counts denoising *updates*.
 
@@ -69,7 +66,7 @@ def steps_are_updates() -> bool:
     mean 49 updates (its spec asserts denoising_updates == num_inference_steps).
     With this on, the API adds the terminal sigma point.
     """
-    return _env_flag("ATOM_DIFFUSION_STEPS_ARE_UPDATES")
+    return envs.ATOM_DIFFUSION_STEPS_ARE_UPDATES
 
 
 def resolve_canvas(

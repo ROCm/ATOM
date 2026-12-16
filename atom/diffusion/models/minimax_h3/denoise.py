@@ -4,7 +4,6 @@
 """MiniMax-H3 denoise loop and its rectified-flow sampler."""
 
 import math
-import os
 from collections.abc import Callable
 from typing import ClassVar
 
@@ -19,6 +18,7 @@ from atom.diffusion.models.minimax_h3.layout import (
     build_local_embedding_layout,
     scatter_rows_into_packed,
 )
+from atom.utils import envs
 
 
 class _DeferredChecks:
@@ -357,7 +357,7 @@ def run_denoise_loop(
     # copies queue behind the kernels), the timestep tensors, and the schedule
     # checks (validated once on host floats). Same tensors, same math; the GPU
     # no longer drains between steps while Python launches the next one.
-    sync_free = os.environ.get("ATOM_H3_SYNC_FREE_LOOP", "0") == "1"
+    sync_free = envs.ATOM_H3_SYNC_FREE_LOOP
     if sync_free:
         for s_ in range(num_steps):
             for sig, nxt, nm in (

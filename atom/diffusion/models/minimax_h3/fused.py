@@ -14,14 +14,15 @@ is rounded to BF16 here too). SiLU still uses Triton exponential arithmetic:
   silu_mul(h) = silu(h[:, :F]) * h[:, F:]
       eager: silu, mul -> 2 kernels and one [T, F] round trip.
 
-Enabled by ATOM_H3_FUSED_ELEMENTWISE=1 (CUDA/HIP bf16 tensors only).
+Enabled by ATOM_H3_FUSED_ELEMENTWISE=1 (CUDA/HIP bf16 tensors only), read once at
+import.
 """
-
-import os
 
 import torch
 
-_ENABLED = os.environ.get("ATOM_H3_FUSED_ELEMENTWISE", "0") == "1"
+from atom.utils import envs
+
+_ENABLED = envs.ATOM_H3_FUSED_ELEMENTWISE
 
 
 def enabled_for(t: torch.Tensor) -> bool:

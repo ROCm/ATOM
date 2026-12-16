@@ -401,6 +401,10 @@ hardware, model configuration, and quality requirements:
 | `ATOM_DIFFUSION_FLYDSL_STRIDED=0` | Force contiguous Q/K/V copies for FlyDSL; strided views are enabled by default for this explicit backend. |
 | `ATOM_DIFFUSION_ATTN_PAD_DROP=0` | Keep the trailing alignment segment in the explicit gfx1250 attention call; dropping it is the default. |
 
+All of these are registered in `atom/utils/envs.py`; the "Diffusion serving
+(MiniMax-H3)" section of `docs/environment_variables.md` gives each one's type,
+default and when it is read.
+
 Run `python -m pytest tests/diffusion/` with the diffusion and test dependencies
 installed. CPU tests cover request mapping, media encoding, scheduler wakeup,
 and the sync-free loop. They do not establish GPU kernel equivalence, model

@@ -25,6 +25,7 @@ from torch import nn
 from atom.process_env import (
     DIFFUSION_ATTENTION_BACKEND_ENV as ATTENTION_BACKEND_ENV,
 )
+from atom.utils import envs
 
 
 class AttentionBackend(str, Enum):
@@ -99,7 +100,7 @@ def _gfx1250_varlen(
     """
     total = int(q.shape[0])
     drop = (
-        os.environ.get("ATOM_DIFFUSION_ATTN_PAD_DROP", "1") == "1"
+        envs.ATOM_DIFFUSION_ATTN_PAD_DROP
         and pad_from is not None
         and 0 < pad_from < total
     )
@@ -111,10 +112,7 @@ def _gfx1250_varlen(
         dst = out[:pad_from]
     else:
         qq, kk, vv, cu, dst = q, k, v, cu_seqlens, out
-    if (
-        backend is AttentionBackend.FLYDSL
-        and os.environ.get("ATOM_DIFFUSION_FLYDSL_STRIDED", "1") == "1"
-    ):
+    if backend is AttentionBackend.FLYDSL and envs.ATOM_DIFFUSION_FLYDSL_STRIDED:
         # FlyDSL's TDM loaders take the seq and head strides directly, so the
         # q/k/v views into the packed qkv projection (seq stride 3*H*D) go in
         # as they are: no [T, H, D] copy per tensor per layer.

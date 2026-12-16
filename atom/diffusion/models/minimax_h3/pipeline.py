@@ -69,6 +69,7 @@ from atom.diffusion.pipeline import (
     PipelineStage,
     StageParallelism,
 )
+from atom.utils import envs
 
 logger = logging.getLogger(__name__)
 
@@ -375,7 +376,7 @@ class PlanStage(PipelineStage):
         fps = int(target.get("fps", 24))
         text_len = int(batch.require("prompt_embeds").shape[0])
         frame_count = round(duration * fps)
-        if os.environ.get("ATOM_H3_SNAP_AUDIO_TO_FRAMES", "0") == "1":
+        if envs.ATOM_H3_SNAP_AUDIO_TO_FRAMES:
             # Video snaps up to the 17n+5 lattice (5 s -> 124 frames); audio is
             # sized from the duration. Snap that too, so a 5 s request carries
             # the 124/24 s of audio the delivered clip holds (207 latents, the
@@ -775,10 +776,8 @@ class PresentationStage(PipelineStage):
         target = batch.job.target or {}
         # Per request first (the VideoGenX client sends both), then a
         # server-wide default, then libx264's own.
-        preset = target.get("x264_preset") or os.environ.get(
-            "ATOM_DIFFUSION_X264_PRESET"
-        )
-        crf = target.get("x264_crf", os.environ.get("ATOM_DIFFUSION_X264_CRF"))
+        preset = target.get("x264_preset") or envs.ATOM_DIFFUSION_X264_PRESET
+        crf = target.get("x264_crf", envs.ATOM_DIFFUSION_X264_CRF)
         write_video_with_audio(
             path,
             batch.require("frames"),
@@ -872,7 +871,7 @@ class MiniMaxH3Pipeline(ComposedPipeline):
             device=device,
             dtype=VIDEO_VAE_DECODE_DTYPE,
         )
-        if os.environ.get("ATOM_H3_VAE_AITER_ATTN", "0") == "1":
+        if envs.ATOM_H3_VAE_AITER_ATTN:
             route_vae_attention_to_aiter(video_vae)
         self.parallel_decode = enable_parallel_tiled_decode(
             video_vae,
@@ -890,7 +889,7 @@ class MiniMaxH3Pipeline(ComposedPipeline):
             "audio_vae",
             load_checkpoint_vae(os.path.join(root, "audio_vae"), device=device),
         )
-        if os.environ.get("ATOM_H3_TEXT_ENCODER_RESIDENT", "0") == "1":
+        if envs.ATOM_H3_TEXT_ENCODER_RESIDENT:
             # A 432 GB card holds DiT + encoder + VAEs with room to spare, so
             # keep the encoder resident: no per-request upload, no pinned copy.
             # encode_device stays None, which makes TextEncodingStage use the
