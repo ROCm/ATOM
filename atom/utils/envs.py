@@ -1206,9 +1206,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (`atom/models/minimax_m3/launch_a.py`). Default on; "0" keeps production.
     "ATOM_M3_STAGE_O": lambda: _flag_env("ATOM_M3_STAGE_O", "1"),
     # MiniMax-M3 gfx1250 decode: the QKV chain and its indexer-CP scores as one
-    # launch (aiter `flydsl_aq1`) on the steps it serves. Default on; "0" keeps
-    # production's two launches (the A/B arm of the launch alone).
-    "ATOM_M3_AQ": lambda: _flag_env("ATOM_M3_AQ", "1"),
+    # launch (aiter `flydsl_aq1`) on the steps it serves. Default off: on the
+    # 12-08 rebase stack the launch alone measured 0.045 ms a step slower at 8
+    # rows (the paged attention behind it slows down); "1" turns it on.
+    "ATOM_M3_AQ": lambda: _flag_env("ATOM_M3_AQ", "0"),
     # ... and the indexer-CP candidate exchange inside that launch (the full AQ),
     # where the launch and the candidate mailbox serve it. Default on; "0" keeps
     # the exchange launch behind the AQ1 launch.
@@ -1230,9 +1231,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # output with production's kernels on the same rows and log the counts.
     "ATOM_M3_MF_CHECK": lambda: _flag_env("ATOM_M3_MF_CHECK"),
     # The kernel behind the MiniMax-M3 launch-A seam (a module of
-    # `atom/models/minimax_m3/launch_a_kernels`): "mf" (default), "stage_o".
+    # `atom/models/minimax_m3/launch_a_kernels`): "stage_o" (default: o_proj +
+    # all-reduce + norm, production's bytes) or "mf" (the MoE front: + router +
+    # shared expert; on the 12-08 rebase stack its greedy text differs from
+    # production's and it wins only with the MoE tail launch behind it).
     "ATOM_M3_LAUNCH_A_KERNEL": lambda: (
-        os.getenv("ATOM_M3_LAUNCH_A_KERNEL", "mf").strip() or "mf"
+        os.getenv("ATOM_M3_LAUNCH_A_KERNEL", "stage_o").strip() or "stage_o"
     ),
     # MiniMax-M3 NVFP4 sparse decode on gfx1250: merge the top-k window's
     # partitions inside the paged attention (workgroup clusters, or one CTA a
