@@ -19,7 +19,11 @@ from atom.utils.tbo.ubatch_splitting import (
     cut_prefill_ubatches,
 )
 from atom.utils.tbo.ubatch_wrapper import UBatchWrapper
-from tests.attentions.deepseek_v41.helpers import metadata_buffers, stage_query_layout
+from tests.attentions.deepseek_v41.helpers import (
+    metadata_buffers,
+    metadata_builder,
+    stage_query_layout,
+)
 
 
 def attach_ubatch_buffers(builder, max_tokens):
@@ -66,7 +70,7 @@ def make_builder(device, kv_dtype="bf16"):
         kv_dtype=kv_dtype,
     )
     cache = PagedAttentionCache(geo, 8, 4, device, max_tokens=32)
-    builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder = metadata_builder(DeepseekV41MetadataBuilder)
     builder.device, builder.geometry, builder.block_size = device, geo, 32
     builder.cache = cache
     builder.model_runner = SimpleNamespace(
@@ -1170,6 +1174,8 @@ def test_fp4_page_budget_includes_persistent_microbatch_metadata(monkeypatch, kv
         config=SimpleNamespace(
             hf_config=hf,
             speculative_config=None,
+            plugin_config=None,
+            disagg_is_decode=False,
             kv_cache_dtype=kv_dtype,
             index_cache_dtype="fp4",
             index_cache_layout="preshuffle",

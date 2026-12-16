@@ -19,7 +19,9 @@ from tests.attentions.deepseek_v41.helpers import metadata_buffers
 
 
 def _builder(*, speculative_tokens=2, max_tokens=12):
-    builder = VllmDeepseekV41MetadataBuilder.__new__(VllmDeepseekV41MetadataBuilder)
+    from tests.attentions.deepseek_v41.helpers import metadata_builder
+
+    builder = metadata_builder(VllmDeepseekV41MetadataBuilder)
     builder.geometry = V41PoolGeometry(
         2, ((0, 1), (1, 2)), 32, 4, 512, 32, speculative_tokens=speculative_tokens
     )

@@ -22,6 +22,7 @@ from tests.attentions.deepseek_v41.helpers import (
     PagedRequest,
     begin_step,
     metadata_buffers,
+    metadata_builder,
     publish_tables,
     stage_query_layout,
 )
@@ -369,7 +370,7 @@ def test_idle_dp_rank_refreshes_captured_pool_metadata(device):
         index_topk=4,
     )
     cache = PagedAttentionCache(geo, 4, 4, device, max_tokens=24)
-    builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder = metadata_builder(DeepseekV41MetadataBuilder)
     builder.geometry = geo
     builder.device = device
     builder.block_size = 32
@@ -435,7 +436,7 @@ def test_idle_dp_rank_refreshes_captured_pool_metadata(device):
 
 def test_startup_dummy_keeps_private_scratch_before_pool_allocation():
     geo = V41PoolGeometry(1, ((0, 2),), 32, 4, 512, 32)
-    builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder = metadata_builder(DeepseekV41MetadataBuilder)
     builder.geometry, builder.device, builder.block_size = geo, "cpu", 32
     builder.cache = None
     builder.score_workspace = None
@@ -471,7 +472,7 @@ def test_startup_dummy_verify_stands_on_its_batch_prefix(prefix):
     shifts it. Its scratch pages cover the prefix too, past a block."""
     width, requests = 6, 2
     geo = V41PoolGeometry(1, ((0, 2),), 32, 4, 512, 32, speculative_tokens=width - 1)
-    builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder = metadata_builder(DeepseekV41MetadataBuilder)
     builder.geometry, builder.device, builder.block_size = geo, "cpu", 32
     builder.cache = None
     builder.score_workspace = None
@@ -537,7 +538,7 @@ def test_parent_preparation_preserves_phase(device, phase, position, length):
         index_topk=4,
         index_block_rows=8,
     )
-    builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder = metadata_builder(DeepseekV41MetadataBuilder)
     builder.geometry, builder.device, builder.block_size = geo, device, 32
     builder.cache = PagedAttentionCache(geo, 4, 1, device, max_tokens=8)
     builder.model_runner = SimpleNamespace(

@@ -6,6 +6,7 @@
 from dataclasses import replace
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -58,6 +59,7 @@ def fused_factory(single_rank):
         q_lora_rank=256,
         o_lora_rank=128,
         norm_eps=1e-6,
+        fuse_norm_prefill=False,
         prefix_context=None,
         speculative_tokens=0,
     ):
@@ -116,7 +118,14 @@ def fused_factory(single_rank):
             index_topk=topk,
             speculative_tokens=speculative_tokens,
         )
-        cache = PagedAttentionCache(geo, pages, slots, "cuda", max_tokens=max_tokens)
+        cache = PagedAttentionCache(
+            geo,
+            pages,
+            slots,
+            "cuda",
+            max_tokens=max_tokens,
+            fuse_norm_prefill=fuse_norm_prefill,
+        )
         for values, scales in (
             cache.main_view(0),
             cache.ring_view(0),
@@ -155,6 +164,7 @@ def make_step(
     buffers=None,
     bounded=False,
     slot_order=None,
+    cached_until=None,
 ):
     position = case.context if position is None else position
     offset = 0
@@ -192,6 +202,7 @@ def make_step(
         running_tokens=width,
         buffers=buffers,
         state_slot_out=case.slot_ids,
+        cached_until=cached_until,
     )
     if case.model.spec.ratio:
         step.selected[0] = case.selection[:, : step.running_tokens]
@@ -603,17 +614,41 @@ def test_fused_forward_t32_small_heads(
 
 
 @torch.inference_mode()
-@pytest.mark.parametrize("kind", ["token", "request"])
+@pytest.mark.parametrize("kind", ["token", "request", "fused_prefill"])
 @pytest.mark.parametrize("idle", [False, True])
 @needs_fused
 def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
-    case = fused_factory(64, slots=8)
+    fusing = kind == "fused_prefill"
+    case = fused_factory(64, slots=8, fuse_norm_prefill=fusing)
     model, cache, rope = case.model, case.cache, case.rope
     assert model.fused_attn
     buffers = metadata_buffers(8, 8, cache.num_pages, "cuda", cache.geometry)
     lengths = () if idle else (3, 5)
     step, _ = make_step(case, lengths, buffers=buffers, running_tokens=8)
+    step.prefill_window_fusion = fusing and step.is_prefill
     held_steps = [step]
+
+    # Device counters replay with the actual norm/window and AITER calls; the
+    # host flags show that the live fused producer ran outside the capture.
+    from atom.model_ops.attentions.deepseek_v41 import cache as cache_module
+    from atom.models.deepseek_v41 import attention
+
+    launches = torch.zeros(2, dtype=torch.int32, device="cuda")
+    host_calls = []
+
+    def track(module, name, index):
+        original = getattr(module, name)
+
+        def tracked(*args, **kwargs):
+            host_calls.append((index, torch.cuda.is_current_stream_capturing()))
+            launches[index].add_(1)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, tracked)
+
+    if fusing:
+        track(cache_module, "norm_rope_quant_window", 0)
+        track(attention, "fused_sparse_attn_v41_paged_2src", 1)
     ctx = SimpleNamespace(
         in_hipgraph=False,
         main_stream=torch.cuda.current_stream(),
@@ -630,7 +665,7 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
         return model(hidden, None, cache, live, rope)
 
     hidden = torch.randn(1, 8, 256, device="cuda", dtype=torch.bfloat16)
-    graph = TokenGraph() if kind == "token" else ReqGraph()
+    graph = ReqGraph() if kind == "request" else TokenGraph()
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -640,13 +675,16 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
             forward(hidden)
         restore_windows(cache, case.initial)
         ctx.in_hipgraph = True
+        host_calls.clear()
         graph.record(forward, (hidden,), {}, key="attention", phase="prefill")
+        if fusing:
+            assert host_calls == ([] if idle else [(0, False), (1, False)])
         ctx.in_hipgraph = False
     torch.cuda.current_stream().wait_stream(stream)
     ctx.main_stream = torch.cuda.current_stream()
     try:
         phases = [(True, lengths), (True, lengths)]
-        if kind == "token":
+        if kind != "request":
             phases += [
                 (True, (8,)),
                 (True, (3, 5)),
@@ -654,12 +692,21 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
                 (False, (1,) * 8),
                 (True, ()),
             ]
+            if fusing:
+                phases += [(True, (2, 6))]
         previous = None
         for i, (prefill, lengths) in enumerate(phases):
+            position = case.context + i * 16
+            cached_until = None
+            if fusing and i == 3:
+                # A resumed request whose ring already holds its first rows.
+                cached_until = np.zeros(len(lengths), dtype=np.int32)
+                cached_until[0] = position + 2
             step, _ = make_step(
                 case,
                 lengths,
-                position=case.context + i * 16,
+                position=position,
+                cached_until=cached_until,
                 prefill=prefill,
                 running_tokens=8,
                 buffers=buffers,
@@ -667,15 +714,25 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
             )
             held_steps.append(step)
             assert step.slots.data_ptr() == case.slot_ids.data_ptr()
+            if cached_until is not None:
+                assert not step.request_floors.any()
+            step.prefill_window_fusion = fusing and prefill
             ctx.attn_metadata.step = step
             ctx.context.is_prefill = prefill
             fresh = torch.randn_like(hidden)
             restore_windows(cache, case.initial)
+            host_calls.clear()
+            launches.zero_()
             actual = graph.replay(
                 (fresh,), {}, key="attention", phase="prefill"
             ).clone()
             actual_cache = window_bytes(cache)
+            if fusing:
+                assert launches.tolist() == [int(bool(lengths))] * 2
+                assert host_calls == ([(0, False), (1, False)] if lengths else [])
             restore_windows(cache, case.initial)
+            # Independent oracle: staged history and a deferred SWA write.
+            step.prefill_window_fusion = False
             expected = forward(fresh)
             if lengths:
                 assert_output(actual, expected)
