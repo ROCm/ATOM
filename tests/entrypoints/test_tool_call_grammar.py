@@ -360,6 +360,25 @@ def test_a_type_list_is_read_once_a_type():
     assert len(fmt) < 10_000
 
 
+def test_a_definition_named_by_its_anchor_is_carried():
+    """``#Foo`` names a definition by its `$anchor`, not its path: the
+    lexeme carries every definition, as it did before they were cut."""
+    params = {
+        "type": "object",
+        "properties": {
+            "a": {
+                "type": "object",
+                "properties": {"v": {"$ref": "#Foo"}},
+                "required": ["v"],
+            }
+        },
+        "$defs": {"F": {"$anchor": "Foo", "type": "integer"}},
+    }
+    good = HEAD + arg("a", '{"v": 3}', "object") + END_CALL
+    assert feed(matcher([tool(params)]), good)
+    assert not feed(matcher([tool(params)]), HEAD + arg("a", '{"v": "x"}', "object"))
+
+
 def test_one_copy_of_a_target_however_many_refs_spell_it():
     """Percent-encoded spellings of one path are one target: copied once, not
     once a spelling (2187 copies of it would pass the grammar's limit)."""

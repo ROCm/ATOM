@@ -283,6 +283,12 @@ def _reached(schema, root: dict, carried: dict) -> dict:
             stack.extend(node)
             continue
         ref = node.get("$ref")
+        anchor = (
+            isinstance(ref, str) and ref.startswith("#") and ref[1:2] not in ("", "/")
+        )
+        if anchor or "$dynamicRef" in node:
+            # It names a definition by its anchor, not its path: carry them all.
+            return dict(carried)
         if isinstance(ref, str) and ref.startswith("#"):
             path = _segments(ref) if ref.startswith("#/") else []
             defs = carried.get(path[0]) if path else None
