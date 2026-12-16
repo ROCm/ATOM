@@ -67,7 +67,7 @@ One JSON object per line:
 | `p_sent` | P KV worker / send process | every write of the transfer finished |
 | `step` (`dur`, `n_pre`, `tok_pre`, `n_dec`, `tok`, `waiting`, `running`, `inflight`) | engine core (every PP stage) | one forward call and its duration |
 | `stepx` (`sched`, `conn`, `poll`, `post`, `sync`) | engine core, after a step's postprocess | host ms of the step outside the forward call: `schedule()`, the connector RPC, the KV progress poll, postprocess + output, and the DP state sync before it |
-| `rfwd` (`rank`, `rows`, `prep`, `run`, `draft`, `post`) | model runner worker | host ms inside the runner's forward: inputs, model launch / graph replay, draft K/V, head + sampling + verify + propose + output hand-off (waits on the GPU) |
+| `rfwd` (`rank`, `rows`, `prep`, `run`, `draft`, `post`, `wait`, `recv`) | model runner worker | host ms inside the runner's forward: inputs, model launch / graph replay, draft K/V, head + sampling + verify + propose + output hand-off; `wait` the part of it blocked on the previous step's sampled ids (the GPU), `recv` (PP stages after the first) the part blocked receiving the previous stage's tensors |
 | `core_gap` / `mgr_gap` / `http_gap` (`gap`) | engine core output / API process receive / SSE frame | a request's consecutive stream outputs at that layer were `gap` s apart (>= `ATOM_REQ_TRACE_GAP_MS`) |
 | `outs` (`core`, `mgr`, `http`) | each process, every flush | stream outputs seen per layer since the last record |
 
@@ -125,6 +125,9 @@ It prints:
 - **Clocks.** P and D legs on different nodes compare wall clocks; cross-node
   legs (`d_wreq -> p_wreq`, `p_sent -> kv_done`) carry the nodes' clock offset.
 - **PP stages.** Only the PP head schedules, so request events come from the
-  head; every stage records its `step`s.
+  head; every stage records its `step`s. A later stage's `step.dur` includes
+  waiting for the stage before it, so it is not that stage's compute: use
+  `rfwd.recv` for the host-side receive wait, and ATOM_PPTRACE (per-stage GPU
+  events) for the compute and any wait the GPU does on a stream event.
 - **Step duration** is the engine's forward call. With asynchronous scheduling it
   is the time the call blocked, not the GPU time.

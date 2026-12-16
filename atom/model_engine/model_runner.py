@@ -3871,11 +3871,17 @@ class ModelRunner:
 
                 intermediate_tensors = recv_aux = None
                 if pp_enabled and not pp_group.is_first_rank:
+                    rt_recv = time.perf_counter() if req_trace.ON else 0.0
                     if self._pp_ipc:
                         # Its aux block (if any) is filled by `_finish_pp_aux`.
                         intermediate_tensors, recv_aux = self._pp_ipc_receiver().recv()
                     else:
                         intermediate_tensors = recv_intermediate_tensors()
+                    if rt_recv:
+                        # Host time blocked receiving the previous stage's
+                        # tensors; a wait the GPU does on a stream event is
+                        # not seen here (ATOM_PPTRACE times those).
+                        self._rt_recv_ms = (time.perf_counter() - rt_recv) * 1e3
                         # GLM-5.2 IndexShare: load prior rank's top-k for leading
                         # shared layers. Pop so compiled model sees only hidden_states.
                         recv_sparse = intermediate_tensors.tensors.pop(
@@ -4698,8 +4704,10 @@ class ModelRunner:
                 draft=(rt_draft - rt_run) * 1e3,
                 post=(time.perf_counter() - rt_draft) * 1e3,
                 wait=getattr(self, "_rt_wait_ms", 0.0),
+                recv=getattr(self, "_rt_recv_ms", 0.0),
             )
             self._rt_wait_ms = 0.0
+            self._rt_recv_ms = 0.0
         return fwd_output
 
     def _take_prev_output(self) -> ScheduledBatchOutput | None:
