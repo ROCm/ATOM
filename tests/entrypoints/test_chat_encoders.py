@@ -4,6 +4,7 @@
 """Tests for model-scoped custom chat encoder dispatch."""
 
 import pathlib
+from types import SimpleNamespace
 
 import pytest
 from jinja2 import TemplateError
@@ -22,6 +23,7 @@ from atom.entrypoints.openai.chat_encoders import (
     render_probe_prompt,
     resolve_reasoning_toggle,
     template_needs_tool_call_argument_strings,
+    template_sorts_tool_results,
     template_takes_mid_system,
 )
 from atom.entrypoints.openai.protocol import ChatMessage
@@ -506,3 +508,32 @@ class TestToolCallArgumentStrings:
             None, adapter, [msg], preserve_tool_call_arguments=preserve
         )
         assert out == "{'a': 1}"
+
+
+class TestTemplateSortsToolResults:
+    """Whether imaged tool results sent out of call order must be refused is
+    the template's to say: one that sorts them would swap their images."""
+
+    @staticmethod
+    def _tokenizer(sort):
+        def render(messages, **_kwargs):
+            results = [m for m in messages if m["role"] == "tool"]
+            if sort:
+                results.sort(key=lambda m: m["tool_call_id"])
+            return "".join(m["content"] for m in results)
+
+        return SimpleNamespace(apply_chat_template=render)
+
+    def test_a_sorting_template_says_so(self):
+        assert template_sorts_tool_results(self._tokenizer(sort=True))
+
+    def test_a_template_that_keeps_their_order_does_not(self):
+        assert not template_sorts_tool_results(self._tokenizer(sort=False))
+
+    def test_a_template_that_fails_refuses_nothing(self):
+        def fail(*_args, **_kwargs):
+            raise ValueError("no tools here")
+
+        assert not template_sorts_tool_results(
+            SimpleNamespace(apply_chat_template=fail)
+        )

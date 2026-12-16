@@ -43,7 +43,9 @@ NO_FILES_API = "file references are not supported: this server has no Files API"
 _IMAGE_PARTS = frozenset({"image_url", "image", "file"})
 
 
-def check_chat_images(messages: Sequence[Any]) -> list[Any]:
+def check_chat_images(
+    messages: Sequence[Any], *, sorted_results: bool = False
+) -> list[Any]:
     """``messages`` with each image part in its ``image_url`` form, checked
     before anything is fetched.
 
@@ -52,10 +54,10 @@ def check_chat_images(messages: Sequence[Any]) -> list[Any]:
     like any other, so it cannot name a server path either. Images belong to
     ``user`` messages and to ``tool`` results, on every endpoint.
 
-    Tool results that carry images follow the order of the calls they answer:
-    the images are bound in message order, and an encoder that sorts the
-    results into call order (Kimi-K3, DeepSeek-V4.1) would hand each result
-    another's image.
+    With ``sorted_results``, the chat template puts a turn's tool results
+    into the order of its calls (``template_sorts_tool_results``): results
+    that carry images must then come in that order, as the images are bound
+    in message order and each would be rendered with another's.
     """
     checked, count = [], 0
     calls, shown = {}, -1  # the last turn's call ids by position; last imaged
@@ -77,7 +79,7 @@ def check_chat_images(messages: Sequence[Any]) -> list[Any]:
                     "images are allowed in user messages and tool results only, "
                     f"not in {message.role} messages"
                 )
-            if message.role == "tool":
+            if sorted_results and message.role == "tool":
                 call = extra.get("tool_call_id")
                 at = calls.get(call, shown) if isinstance(call, str) else shown
                 if at < shown:

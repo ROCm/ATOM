@@ -33,7 +33,10 @@ rules is HTTP 400 before generation.
   contract, to `tool` results (a tool may return a screenshot or a figure, as
   on Responses and Messages); in any other message they are refused. The chat
   template places a tool result's images: one with no slot for them answers
-  400, its image count not matching its placeholders.
+  400, its image count not matching its placeholders. Where the template sorts
+  a turn's tool results into the order of its calls (Kimi-K3, DeepSeek-V4.1),
+  results that carry images must come in that order, else 400: the images are
+  bound in the order sent.
 
 Whether a deployment serves images at all is the model's to say:
 DeepSeek-V4.1 refuses them under DSpark and DP attention.

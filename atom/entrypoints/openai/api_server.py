@@ -107,6 +107,7 @@ from .chat_encoders import (
     render_probe_prompt,
     resolve_reasoning_toggle,
     template_needs_tool_call_argument_strings,
+    template_sorts_tool_results,
     template_takes_mid_system,
 )
 from .fim import FimFormat, resolve_fim_format
@@ -266,6 +267,9 @@ reasoning_toggle: tuple[str, Any, Any] | None = None
 # Whether the chat template takes a system message inside the conversation
 # (`template_takes_mid_system`); resolved at startup.
 mid_system_supported: bool = True
+# Whether the chat template sorts a turn's tool results into call order
+# (`template_sorts_tool_results`); resolved at startup.
+tool_results_sorted: bool = False
 processor: Any | None = None
 model_name: str = ""
 default_chat_template_kwargs: dict[str, Any] = {}
@@ -2761,7 +2765,9 @@ async def _chat_completions(
         validate_chat_request(request)
         # Before any work: an image's source, form and place are the client's
         # to get right, and nothing is fetched until they are.
-        messages = check_chat_images(request.get_messages())
+        messages = check_chat_images(
+            request.get_messages(), sorted_results=tool_results_sorted
+        )
         assistant_prefix = None
         if beta:
             messages, assistant_prefix = take_assistant_prefix(
@@ -3522,7 +3528,10 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
         # Apply chat template
         from .protocol import ChatMessage
 
-        messages = check_chat_images([ChatMessage(**m) for m in openai_messages])
+        messages = check_chat_images(
+            [ChatMessage(**m) for m in openai_messages],
+            sorted_results=tool_results_sorted,
+        )
 
         merged_kwargs = dict(default_chat_template_kwargs)
         # The request's `thinking` was dropped on the floor here, so the model
@@ -3971,7 +3980,10 @@ async def responses_create(raw_request: Request):
         validate_history_tool_calls(openai_messages)
         from .protocol import ChatMessage
 
-        messages = check_chat_images([ChatMessage(**m) for m in openai_messages])
+        messages = check_chat_images(
+            [ChatMessage(**m) for m in openai_messages],
+            sorted_results=tool_results_sorted,
+        )
 
         merged_kwargs = dict(default_chat_template_kwargs)
         if isinstance(request.tool_choice, str):
@@ -4819,7 +4831,7 @@ def _setup_reasoning_and_tools(args) -> None:
     global tool_call_parser_cls, required_tool_channel
     global preserve_tool_call_arguments
     global model_starts_in_reasoning, reasoning_toggle, reasoning_dialect
-    global mid_system_supported
+    global mid_system_supported, tool_results_sorted
     _template_source = chat_template_source(tokenizer, custom_message_encoder)
     _plain_probe = render_probe_prompt(tokenizer, custom_message_encoder, tools=False)
     reasoning_dialect, _dialect_stated = resolve_dialect(
@@ -4873,6 +4885,14 @@ def _setup_reasoning_and_tools(args) -> None:
             "passing them as sent."
         )
     preserve_tool_call_arguments = keeps or needs_strings
+    tool_results_sorted = template_sorts_tool_results(
+        tokenizer, custom_message_encoder, argument_strings=needs_strings
+    )
+    if tool_results_sorted:
+        logger.info(
+            "The chat template sorts tool results into call order; imaged "
+            "results sent out of that order are refused."
+        )
     required_tool_channel = required_call_channel(tool_call_parser_cls, tokenizer)
 
 

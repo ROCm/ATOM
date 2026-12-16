@@ -130,25 +130,35 @@ def test_images_belong_to_user_messages_and_tool_results(role):
     assert checked.content == [_image(PNG)]
 
 
-def test_tool_results_with_images_follow_their_calls():
+def test_tool_results_with_images_follow_their_calls_where_the_template_sorts():
     """Images bind in message order; K3's and DeepSeek-V4.1's encoders sort a
-    turn's results into call order, which would swap two results' images."""
-    calls = [{"id": i, "type": "function", "function": {"name": "f"}} for i in "ab"]
-    turn = ChatMessage(role="assistant", content="", tool_calls=calls)
+    turn's results into call order, which would swap two results' images.
+    A template that renders results as sent (Qwen, MiniMax-M3) binds them
+    right, so nothing is refused there."""
+    calls = [{"id": i, "type": "function", "function": {"name": "f"}} for i in "abc"]
+    turn = ChatMessage(role="assistant", content="", tool_calls=calls[:2])
+    later = ChatMessage(role="assistant", content="", tool_calls=calls[2:])
 
     def result(call, *parts):
         return ChatMessage(role="tool", tool_call_id=call, content=[*parts, QUESTION])
 
-    images.check_chat_images([turn, result("a", _image(PNG)), result("b", _image(PNG))])
-    images.check_chat_images([turn, result("b"), result("a", _image(PNG))])
+    def check(*messages):
+        return images.check_chat_images(list(messages), sorted_results=True)
+
+    swapped = [turn, result("b", _image(PNG)), result("a", _image(PNG))]
+    images.check_chat_images(swapped)  # as on main
     with pytest.raises(ValueError, match="order of the calls"):
-        images.check_chat_images(
-            [turn, result("b", _image(PNG)), result("a", _image(PNG))]
-        )
+        check(*swapped)
+    check(turn, result("a", _image(PNG)), result("b", _image(PNG)))
+    check(turn, result("b"), result("a", _image(PNG)))
+    # Each turn is ordered on its own.
+    check(turn, result("b", _image(PNG)), later, result("c", _image(PNG)))
     # Ids are the client's JSON: one that is not a string is not an error here.
     odd = [{**calls[0], "id": ["a"]}]
-    images.check_chat_images(
-        [ChatMessage(role="assistant", content="", tool_calls=odd), result(["a"])]
+    check(
+        ChatMessage(role="assistant", content="", tool_calls=odd),
+        result(["a"], _image(PNG)),
+        result(["a"], _image(PNG)),
     )
 
 
