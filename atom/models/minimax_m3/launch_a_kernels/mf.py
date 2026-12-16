@@ -16,6 +16,8 @@ import logging
 
 import torch
 
+from atom.utils import envs
+
 from . import stage_o
 
 logger = logging.getLogger("atom")
@@ -228,6 +230,33 @@ def run(call):
                 roles=3 if outs.shared.data_ptr() in shared_down_registry() else 7,
                 **({"bq": True} if bq else {}),
             )
+            if envs.ATOM_M3_MF_CHECK and not torch.cuda.is_current_stream_capturing():
+                _check_stage_o_part(call, out, res_out)
             launch_a.set_moe_front(moe, out, outs)
             return out, res_out
     return stage_o.run(call)
+
+
+_CHECKED: dict = {}
+
+
+def _check_stage_o_part(call, out, res_out) -> None:
+    """ATOM_M3_MF_CHECK (diagnostic, eager calls, twice a layer): this launch's normed rows and residual against
+    the Stage O launch's on the same call (every rank runs it too: it is a collective)."""
+    name = getattr(call.seam, "name", "?")
+    if _CHECKED.get(name, 0) >= 2:
+        return
+    _CHECKED[name] = _CHECKED.get(name, 0) + 1
+    mine_x, mine_r = out.clone(), res_out.clone()
+    ref_x, ref_r = stage_o.run(call)
+
+    def diff(a, b):
+        a, b = a.contiguous().view(torch.int16), b.contiguous().view(torch.int16)
+        return int((a != b).sum()), a.numel()
+
+    dx, nx = diff(mine_x, ref_x.reshape(mine_x.shape))
+    dr, nr = diff(mine_r, ref_r.reshape(mine_r.shape))
+    logger.warning(
+        "MiniMax-M3 MoE front check (launch A part, %s): normed rows differing %d of %d words "
+        "(dtype %s / %s), residual differing %d of %d", name, dx, nx, mine_x.dtype, ref_x.dtype, dr, nr,
+    )
