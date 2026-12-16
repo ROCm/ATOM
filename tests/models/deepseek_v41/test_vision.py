@@ -71,6 +71,33 @@ def test_transparency_is_put_over_white():
         torch.testing.assert_close(
             preprocess_image(image, vision)[0], expected, rtol=0, atol=0
         )
+    # Gray: with alpha, or an 8-bit gray or bilevel key; a 16-bit key is not
+    # one (Kimi-K3 does not apply it either).
+    la = Image.new("LA", (64, 48), (0, 0))
+    la.paste((90, 255), (8, 8, 40, 30))
+    gray = Image.new("L", (64, 48), 0)
+    gray.paste(90, (8, 8, 40, 30))
+    gray.info["transparency"] = 0
+    bilevel = Image.new("1", (64, 48), 0)
+    bilevel.paste(1, (8, 8, 40, 30))
+    bilevel.info["transparency"] = 0
+    deep = Image.new("I;16", (64, 48), 0)
+    deep.info["transparency"] = 0
+    for image, ink in ((la, 90), (gray, 90), (bilevel, 255)):
+        white = Image.new("RGB", (64, 48), (255, 255, 255))
+        white.paste((ink, ink, ink), (8, 8, 40, 30))
+        torch.testing.assert_close(
+            preprocess_image(image, vision)[0],
+            preprocess_image(white, vision)[0],
+            rtol=0,
+            atol=0,
+        )
+    torch.testing.assert_close(
+        preprocess_image(deep, vision)[0],
+        preprocess_image(deep.convert("RGB"), vision)[0],
+        rtol=0,
+        atol=0,
+    )
 
 
 @pytest.mark.parametrize(

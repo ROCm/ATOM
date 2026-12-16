@@ -295,9 +295,9 @@ def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
     if max(image.size) > fit:
         # Pillow resizes no 16-bit mode, and `1` and `P` only by dropping
         # rows: a scanned page's thin lines would vanish. A transparent color
-        # (a palette's, a gray or bilevel key) becomes alpha first: scaled, the
-        # key would no longer match the pixels it marked. An RGB color key is
-        # one no processor applies (Kimi-K3, HF), so it is dropped instead.
+        # (a palette's, an 8-bit gray or bilevel key) becomes alpha first: scaled, the
+        # key would no longer match the pixels it marked. An RGB or 16-bit key
+        # is one no processor applies (Kimi-K3, HF), so it is dropped instead.
         if "transparency" in image.info and image.mode in ("1", "L", "P"):
             image = image.convert("RGBA")
         elif image.mode in ("1", "P") or image.mode.startswith("I;16"):

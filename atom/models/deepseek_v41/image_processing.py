@@ -95,7 +95,7 @@ def _rgb(image: Image.Image) -> Image.Image:
     pixel, and on a scaled image, whose partly transparent pixels carry their
     opaque content's color, thicker dark edges: this departs from it for
     transparent images only. A transparent color is read as Kimi-K3 reads it:
-    a palette's, a gray or bilevel key; not an RGB key."""
+    a palette's, an 8-bit gray or bilevel key; not an RGB or 16-bit key."""
     keyed = "transparency" in image.info and image.mode in ("1", "L", "P")
     if image.mode in ("RGBA", "LA", "PA", "RGBa") or keyed:
         rgba = image.convert("RGBA")
