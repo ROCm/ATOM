@@ -708,7 +708,11 @@ def _register_deferred_tail_launch() -> None:
         from atom.models.minimax_m3.mono.gfx1250.moe_tail_ar import (
             register_deferred_tail_launch,
         )
-    except ImportError as e:
+
+        # the launch is built on aiter's grouped GEMM2 builder: an aiter whose
+        # builder it was not written for must decline here, not at the first call
+        import atom.models.minimax_m3.mono.gfx1250.kernels.moe_tail_ar  # noqa: F401
+    except (ImportError, AttributeError) as e:
         _log_once(
             "moe_tail_launch",
             f"MiniMax-M3: the one-launch MoE tail is not available ({e}); "

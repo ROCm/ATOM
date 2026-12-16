@@ -65,7 +65,10 @@ def _log_once(key, msg, *args):
 def available() -> bool:
     try:
         from atom.models.minimax_m3.mono.gfx1250.dmf import flydsl_dmf  # noqa: F401
-    except ImportError:
+
+        # its kernel borrows helpers of aiter's grouped GEMM2: decline on an aiter without them
+        import atom.models.minimax_m3.mono.gfx1250.kernels.dmf  # noqa: F401
+    except (ImportError, AttributeError):
         return False
     return True
 
