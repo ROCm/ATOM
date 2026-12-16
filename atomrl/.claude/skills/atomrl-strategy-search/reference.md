@@ -25,8 +25,12 @@ against the code before relying on it after an upgrade.
 
 No effect on this path: `num_ppo_epochs`, `num_mini_batches`, `balance_batch`,
 `train_micro_batch_size`, and `policy.max_token_len_per_gpu` for Megatron. A
-misspelled key under `engine_kwargs` is dropped silently. Not settable from YAML:
-`grad_reduce_in_fp32` (always true) and `overlap_grad_reduce`.
+misspelled key under `engine_kwargs` is dropped silently.
+
+For `megatron_native`, set `policy.training.megatron_cfg.grad_reduce_in_fp32`
+(default `true`) and `overlap_grad_reduce` (default `false`) in YAML.
+Only the native engine supports gradient reduction overlap. Its engine option
+`overlap_param_gather` also enables gradient reduction overlap.
 
 ## Reading A Step
 

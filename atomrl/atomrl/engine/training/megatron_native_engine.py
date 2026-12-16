@@ -313,6 +313,17 @@ class MegatronNativeEngine(MegatronBaseEngine):
     _dsv4_align = 1
 
     @staticmethod
+    def _warn_unused_native_options(family, stages, fusions):
+        unused = sorted(stages.keys() | fusions.keys())
+        if unused:
+            logger.warning(
+                "%s builds its own TransformerConfig and ignores these native "
+                "options: %s",
+                family,
+                ", ".join(unused),
+            )
+
+    @staticmethod
     def _fp8_kwargs(ec, num_layers: int, pp: int) -> dict:
         """TransformerConfig FP8 fields for this run, or ``{}`` for BF16.
 
@@ -551,8 +562,29 @@ class MegatronNativeEngine(MegatronBaseEngine):
             recompute_kwargs["recompute_num_layers"] = int(
                 ec.get("recompute_num_layers") or 1
             )
+        # Fused kernels for the same arithmetic, as NeMo-RL's Megatron defaults set
+        # them: TE's fused RoPE and Megatron's fused SwiGLU. Off unless asked, so a
+        # run that does not set them builds the config it did before.
+        fusion_kwargs: dict = {
+            key: True
+            for key in ("apply_rope_fusion", "bias_activation_fusion")
+            if ec.get(key)
+        }
+        # Uneven pipeline stages, as Megatron splits them: the first and last
+        # stage's layer counts, the layers between shared evenly. The layer
+        # offsets weights are named by come from Megatron (`_pp_layer_offset`).
+        pp_stage_kwargs: dict = {}
+        for key in (
+            "num_layers_in_first_pipeline_stage",
+            "num_layers_in_last_pipeline_stage",
+        ):
+            if ec.get(key) is not None:
+                pp_stage_kwargs[key] = int(ec[key])
 
         if self._spec.build_config is not None:
+            self._warn_unused_native_options(
+                self._spec.name, pp_stage_kwargs, fusion_kwargs
+            )
             det = ec.get("deterministic_mode")
             tfcfg = self._spec.build_config(
                 hf,
@@ -607,6 +639,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 # dispatchers pass the dense-model config validation that rejects
                 # the default allgather dispatcher under variable_seq_lengths.)
                 variable_seq_lengths=(pp > 1),
+                **pp_stage_kwargs,
+                **fusion_kwargs,
                 **moe_dispatcher_kwargs(
                     ec,
                     tp=tp,
@@ -823,7 +857,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
         if self._overlap_param_gather and not self._overlap_grad_reduce:
             self._overlap_grad_reduce = True
         ddp_cfg = DistributedDataParallelConfig(
-            grad_reduce_in_fp32=True,
+            grad_reduce_in_fp32=bool(ec.get("grad_reduce_in_fp32", True)),
             overlap_grad_reduce=self._overlap_grad_reduce,
             overlap_param_gather=self._overlap_param_gather,
             use_distributed_optimizer=True,
@@ -873,6 +907,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
             **opt_kwargs,
         )
         self.optimizer = get_megatron_optimizer(opt_cfg, model_chunks=[self._ddp])
+        # Before a colocated rollout sizes its KV cache from what is left free.
+        self.release_grad_buffers()
 
         warmup = int(oc.get("lr_warmup_steps", 10))
         base_lr = float(oc.get("lr", 1e-6))
@@ -1621,7 +1657,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
     def _pp_setup_config(self) -> None:
         """Wire the schedule's grad hooks onto the transformer config (once).
 
-        Both hooks are backward-only, so a forward-only engine
+        The hooks are backward-only, so a forward-only engine
         (``build_optimizer=False``) leaves them unset rather than dereferencing
         an optimizer it never built.
         """
@@ -1632,6 +1668,10 @@ class MegatronNativeEngine(MegatronBaseEngine):
         if self.optimizer is not None:
             self._tfcfg.finalize_model_grads_func = finalize_model_grads
             self._tfcfg.grad_scale_func = self.optimizer.scale_loss
+            if self._overlaps_grad_reduce():
+                # Only the last backward should mark buckets ready. Packed
+                # microbatch counts can change from one update to the next.
+                self._tfcfg.no_sync_func = self._ddp.no_sync
         self._tfcfg.timers = None
         self._pp_cfg_ready = True
 
@@ -2182,6 +2222,15 @@ class MegatronNativeEngine(MegatronBaseEngine):
             )
 
     def engine_update_policy(self, batch):
+        self.restore_grad_buffers()
+        try:
+            return self._update_policy(batch)
+        finally:
+            self.release_grad_buffers()
+            if self._tfcfg.fp8:
+                self.release_fp8_weight_caches()
+
+    def _update_policy(self, batch):
         if self._spec.pre_forward_check is not None:
             self._spec.pre_forward_check(self)
         if self._caps.requires_pipeline_forward:
@@ -2360,7 +2409,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
 
         _mem_diag_end("update")
         self._nan_scan(losses)
-        update_successful, grad_norm, _ = self.optimizer.step()
+        update_successful, grad_norm, _ = self._step_optimizer()
         _mem_diag_end("update+optstep")
         if not update_successful:
             logger.warning("PP optimizer.step reported update_successful=False")
@@ -2371,7 +2420,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
         # the (global) grad_norm/lr so the controller's metric averaging isn't
         # diluted with zeros from non-last stages.
         if not self._is_last_stage:
-            return {"grad_norm": gn, "lr": lr}
+            return {"grad_norm": gn, "lr": lr, **self._skip_metrics()}
 
         # Aggregate metrics on the last stage (where losses were computed).
         loss_accum = ppo_kl_sum = ppo_kl_tok = rc_kl_sum = rc_kl_tok = 0.0
@@ -2394,6 +2443,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
             ),
             "lr": lr,
             "grad_norm": gn,
+            **self._skip_metrics(),
         }
         if ppo_kl_tok > 0:
             metrics["ppo_kl_sum"] = ppo_kl_sum

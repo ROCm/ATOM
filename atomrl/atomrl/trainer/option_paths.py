@@ -83,6 +83,31 @@ _BEFORE_THE_FORWARD = (
 )
 
 OPTIONS: dict[str, Option] = {
+    **{
+        f"policy.training.megatron_cfg.{field}": Option(
+            lambda cfg, name=field: bool(
+                getattr(cfg.policy.training.megatron_cfg, name)
+            ),
+            lambda cfg, path: _megatron_native(cfg, path) and path.on_ray,
+            "RLTrainer with Ray and policy.training_backend='megatron_native'",
+        )
+        for field in (
+            "reference_weights_on_cpu",
+            "release_grads_between_updates",
+            "skip_nonfinite_grad",
+            "mask_nonfinite_rollout_logprobs",
+            "ddp_bucket_size",
+            "overlap_grad_reduce",
+            "apply_rope_fusion",
+            "bias_activation_fusion",
+        )
+    },
+    "policy.training.megatron_cfg.reference_weights_on_cpu with reference KL": Option(
+        lambda cfg: cfg.policy.training.megatron_cfg.reference_weights_on_cpu
+        and cfg.algorithm.reference_kl_coeff > 0.0,
+        lambda cfg, path: cfg.controller.ray.ref_in_actor,
+        "controller.ray.ref_in_actor=true to hold the actor's reference snapshot on the host",
+    ),
     "policy.lr_warmup_init": Option(
         lambda cfg: cfg.policy.lr_warmup_init != 0.0,
         _megatron_native,

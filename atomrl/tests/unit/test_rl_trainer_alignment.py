@@ -858,6 +858,142 @@ def test_a_megatron_native_option_passes_on_megatron_native(field) -> None:
 
 
 @pytest.mark.parametrize(
+    ("mode", "backend"),
+    [
+        ("sequence", "megatron_native"),
+        ("token", "megatron_native"),
+        ("bypass", "megatron_native"),
+        ("force", "megatron_native"),
+        ("sequence", "Megatron_Native"),
+        ("bypass", "Megatron-Native"),
+    ],
+)
+def test_native_masks_bad_rollout_before_is_and_token_count(mode, backend) -> None:
+    from atomrl.algorithms.rollout_correction import rollout_is_weights
+
+    trainer = _force_on_policy_trainer()
+    trainer.config.policy.training_backend = backend
+    trainer.config.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs = True
+    mask = torch.tensor([[0, 1, 1, 1]])
+    rollout = torch.tensor([[float("inf"), -2.0, float("nan"), -3.0]])
+    old = torch.tensor([[0.0, -2.0, -1.0, -3.0]])
+    if mode == "bypass":
+        old = rollout
+    elif mode == "force":
+        old = None
+    batch = trainer._rollout_batch_tensors(
+        sequences=torch.ones(1, 5, dtype=torch.long),
+        seq_mask=torch.ones(1, 5),
+        prompt_lengths=[2],
+        response_mask=mask,
+        old_log_probs=old,
+        ref_log_probs=None,
+        rewards=torch.ones(1),
+        rollout_lp=rollout,
+        rollout_ragged={},
+    )
+    assert mask.sum() == 3  # original denominator for the dropped-token metric
+    updated = batch["response_mask"]
+    assert updated.tolist() == [[0, 1, 0, 1]]
+    assert int(updated.sum()) == 2
+    assert torch.isfinite(batch["rollout_log_probs"]).all()
+    if old is not None:
+        ratio = batch["old_log_probs"] - batch["rollout_log_probs"]
+        weights, _ = rollout_is_weights(
+            ratio, updated, "sequence" if mode == "sequence" else "token"
+        )
+        assert weights.tolist() == [[0, 1, 0, 1]]
+
+
+@pytest.mark.parametrize(
+    "separate, release, backend, expected",
+    [
+        (False, True, "megatron_native", ["free_cached_memory", "create"]),
+        (True, True, "megatron_native", ["create"]),
+        (False, False, "megatron_native", ["create"]),
+        (False, True, "fsdp2", ["create"]),
+    ],
+)
+def test_vllm_reclaims_released_colocated_gradients_before_create(
+    monkeypatch, separate, release, backend, expected
+):
+    from atomrl.engine.inference import vllm_ray_server
+
+    events = []
+    trainer = _force_on_policy_trainer()
+    trainer.config.policy.training_backend = backend
+    trainer.config.policy.training.megatron_cfg.release_grads_between_updates = release
+    trainer._actor_wg = SimpleNamespace(
+        execute_all_sync=lambda op: events.append(op) or [{}]
+    )
+    trainer._rollout_wg = object() if separate else None
+
+    class Created(Exception):
+        pass
+
+    class Manager:
+        def __init__(self, group, *args, **kwargs):
+            assert group is (trainer._rollout_wg if separate else trainer._actor_wg)
+
+        def create(self):
+            events.append("create")
+            raise Created
+
+    monkeypatch.setattr(vllm_ray_server, "VLLMReplicaManager", Manager)
+    with pytest.raises(Created):
+        trainer._setup_ray_vllm_rollout(
+            "model", trainer.config.policy.generation.vllm_cfg
+        )
+    assert events == expected
+
+
+@pytest.mark.parametrize("trainer", ["async", "opd", "spec_distill"])
+@pytest.mark.parametrize(
+    "field",
+    [
+        "reference_weights_on_cpu",
+        "release_grads_between_updates",
+        "skip_nonfinite_grad",
+        "mask_nonfinite_rollout_logprobs",
+        "ddp_bucket_size",
+        "overlap_grad_reduce",
+        "apply_rope_fusion",
+        "bias_activation_fusion",
+    ],
+)
+def test_native_override_is_not_ignored_by_other_trainers(trainer, field):
+    from atomrl.core.config import AtomRLConfig
+    from atomrl.trainer.option_paths import TrainerPath, check_setup
+
+    cfg = AtomRLConfig()
+    cfg.policy.training_backend = "megatron_native"
+    setattr(
+        cfg.policy.training.megatron_cfg,
+        field,
+        1024 if field == "ddp_bucket_size" else True,
+    )
+    with pytest.raises(ValueError, match=field):
+        check_setup(cfg, TrainerPath(trainer))
+    check_setup(cfg, TrainerPath("rl", megatron_native=True, rollout="ray_http"))
+
+
+def test_cpu_reference_requires_in_actor_placement():
+    from atomrl.core.config import AtomRLConfig
+    from atomrl.trainer.option_paths import TrainerPath, check_setup
+
+    cfg = AtomRLConfig()
+    cfg.policy.training_backend = "megatron_native"
+    cfg.controller.ray.enabled = True
+    cfg.algorithm.grpo.kl_coeff = 0.1
+    cfg.policy.training.megatron_cfg.reference_weights_on_cpu = True
+    path = TrainerPath("rl", megatron_native=True, rollout="ray_http")
+    with pytest.raises(ValueError, match="ref_in_actor"):
+        check_setup(cfg, path)
+    cfg.controller.ray.ref_in_actor = True
+    check_setup(cfg, path)
+
+
+@pytest.mark.parametrize(
     ("ray", "backend", "transports", "kind"),
     [
         (True, "atom", {"atom_cfg": "ray_http"}, "ray_http"),

@@ -1071,6 +1071,13 @@ class RLTrainer:
             logger.info(
                 "vLLM replicas will be placed on rollout workers (separation mode)."
             )
+        elif (
+            self._megatron_native
+            and self.config.policy.training.megatron_cfg.release_grads_between_updates
+        ):
+            # DDP released its storage, but the actor allocator can still hold
+            # those blocks when the colocated replica sizes its KV cache.
+            self._release_actor_cached_memory()
         mgr = VLLMReplicaManager(
             colocation_wg,
             model_name,
@@ -1526,6 +1533,20 @@ class RLTrainer:
         if ref_log_probs is not None:
             tensors["ref_log_probs"] = ref_log_probs
         if rollout_lp is not None:
+            if (
+                self._megatron_native
+                and self.config.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs
+            ):
+                # Sequence IS reduces a whole row before the actor sees it.
+                # Remove bad tokens here so both IS and the global token count
+                # see the same mask. Bypass mode aliases old and rollout LPs.
+                bad = ~torch.isfinite(rollout_lp)
+                response_mask = response_mask.masked_fill(bad, 0)
+                tensors["response_mask"] = response_mask
+                clean_lp = rollout_lp.masked_fill(bad, 0.0)
+                if old_log_probs is rollout_lp:
+                    tensors["old_log_probs"] = clean_lp
+                rollout_lp = clean_lp
             tensors["rollout_log_probs"] = rollout_lp
         self._attach_score_centering_head(
             tensors, rollout_ragged, seq_mask, prompt_lengths, response_mask
@@ -5848,7 +5869,7 @@ class RLTrainer:
         update holds the reference policy in place and forms the old log-probs
         and the rollout IS in its own forward (``controller.ray.ref_in_actor``,
         ``algorithm.force_on_policy_ratio``)."""
-        backend = str(self.config.policy.training_backend).replace("-", "_")
+        backend = str(self.config.policy.training_backend).lower().replace("-", "_")
         return backend == "megatron_native"
 
     @functools.cached_property
@@ -6125,6 +6146,14 @@ class RLTrainer:
                 rollout_lp=rollout_lp,
                 rollout_ragged=rollout_ragged,
             )
+            dropped_fraction = None
+            if tensors["response_mask"] is not response_mask:
+                count = response_mask.sum()
+                response_mask = tensors["response_mask"]
+                dropped_fraction = float(
+                    (count - response_mask.sum()) / count.clamp_min(1)
+                )
+                old_log_probs = tensors.get("old_log_probs")
             batch = DataProto(
                 tensors=tensors,
                 meta={
@@ -6292,11 +6321,17 @@ class RLTrainer:
                 ("refkl", "ref_kl"),
                 ("unrep", "rollout_corr/unreported_frac"),
                 ("unreplp", "rollout_corr/unreported_logp_mean"),
+                ("nflp", "rollout_corr/nonfinite_rollout_logprob_frac"),
             ):
                 _s = metrics.pop(f"{_src}_sum", None)
                 _t = metrics.pop(f"{_src}_tok", None)
                 if _s is not None and _t:
                     metrics[_dst] = _s / _t
+            if dropped_fraction is not None:
+                # The actor only sees sanitized log-probs on this path.
+                metrics["rollout_corr/nonfinite_rollout_logprob_frac"] = (
+                    dropped_fraction
+                )
             self._finalize_score_centering_metrics(metrics)
             self._finalize_mismatch_metrics(metrics)
 

@@ -172,9 +172,9 @@ class RayControllerConfig:
     enabled: bool = False
     fuse_actor_ref: bool = False
     # Reference log-probs from the actors themselves: each keeps its shard of
-    # the initial weights on the GPU and swaps them in for a forward through the
-    # policy's own model, layout and packed log-prob path, as NeMo-RL does (it
-    # keeps them on the host). No reference workers start. megatron_native only.
+    # the initial weights on the GPU by default. Set
+    # policy.training.megatron_cfg.reference_weights_on_cpu for pinned host
+    # storage between forwards. No reference workers start. megatron_native only.
     ref_in_actor: bool = False
     actor: RayWorkerRoleConfig = field(default_factory=RayWorkerRoleConfig)
     ref: RayWorkerRoleConfig = field(default_factory=RayWorkerRoleConfig)
@@ -266,6 +266,26 @@ class MegatronConfig:
     use_distributed_optimizer: bool = True
     # MILES numerical-alignment knobs for BF16 training.
     grad_reduce_in_fp32: bool = True
+    # Hold the actor's reference weights in pinned host memory instead of on the GPU
+    # (controller.ray.ref_in_actor), swapped in for each reference forward.
+    reference_weights_on_cpu: bool = False
+    # megatron_native only. Release DDP gradients for colocated rollout,
+    # then restore and zero them before the next update.
+    release_grads_between_updates: bool = False
+    # megatron_native: skip an update whose gradient is not finite on some rank
+    # (BF16 has no loss scaler, so Megatron would apply it), holding the LR schedule.
+    skip_nonfinite_grad: bool = False
+    # megatron_native: drop response tokens whose rollout log-prob is not finite
+    # from the loss, the in-loss importance weights and token_mult_prob_error.
+    mask_nonfinite_rollout_logprobs: bool = False
+    # megatron_native only. Elements per bucket when gradient reduction overlaps.
+    ddp_bucket_size: int | None = None
+    # megatron_native only. Start bucket reductions in the last backward.
+    overlap_grad_reduce: bool = False
+    # megatron_native only, for families using the generic TransformerConfig.
+    # Enable fused RoPE and fused SwiGLU respectively.
+    apply_rope_fusion: bool = False
+    bias_activation_fusion: bool = False
     attention_softmax_in_fp32: bool = True
     # Activation recomputation (gradient checkpointing) for long sequences.
     recompute_granularity: str | None = None  # None | "full" | "selective"
