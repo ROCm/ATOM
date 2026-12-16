@@ -825,6 +825,26 @@ def test_a_boundary_is_stored_only_while_the_slot_holds_it(staged, forwards, kep
     assert (len(stores), c.checkpoints_dropped) == (kept, 1 - kept)
 
 
+@pytest.mark.parametrize("staged", [False, True])
+def test_a_boundary_pends_until_a_drain_turns_it_into_a_store(staged):
+    """`has_pending` is what keeps a finished request's slot: the copy reads it
+    in the batch the drain builds."""
+    c, _ = _snapshot_coordinator(1, KEEP_SETTLED)
+    seq, other = _seq(5), _seq(6)
+    assert not c.has_pending(seq)
+    if staged:
+        c.checkpoint_when_scheduled(seq, 101)
+    else:
+        c.checkpoint(seq, 8, 101)
+    assert c.has_pending(seq) and not c.has_pending(other)
+    if staged:
+        c.take_checkpoint_ops()  # staged: held back from its own batch
+        assert c.has_pending(seq)
+        seq.num_forwards += 1  # ...whose forward then runs
+    stores, _ = c.take_checkpoint_ops()
+    assert len(stores) == 1 and not c.has_pending(seq)
+
+
 @pytest.mark.parametrize("spec_slots, step_slot", [((), 5), ((6, 7, 8), 7)])
 def test_a_decode_image_names_the_slot_its_step_is_in(spec_slots, step_slot):
     """A slot per verify step, or one for all of them (ReplaySSM)."""

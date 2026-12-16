@@ -49,6 +49,17 @@ from atom.model_engine.state_runtime import (
     snap_midstep_position,
     snapped_checkpoint_interval,
 )
+from atom.model_engine.swa_window import (
+    ADMIT_MULTIPLE,
+    SWA_POOL_CLASS,
+    TAIL_SLACK,
+    SwaWindowManager,
+    pack_assign,
+    swa_hybrid_enabled,
+    swa_window_of,
+    window_checkpoint_floor,
+)
+from atom.model_engine.swa_window_checkpoint import SwaWindowCheckpoints
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -312,9 +323,40 @@ class BlockManager:
             cache_policy=envs.ATOM_PREFIX_CACHE_POLICY,
             protected_ratio=envs.ATOM_PREFIX_CACHE_PROTECTED_RATIO,
             on_remap=self._note_index_change,
-            reserve_null_block=state_runtime.checkpoint_spec is not None,
+            # a block table padded with zeros must never read a raw checkpoint image: PAGE units hold the state images and the SWA windows
+            reserve_null_block=state_runtime.checkpoint_spec is not None
+            or getattr(config, "swa_window_checkpoint_spec", None) is not None,
             kv_connector=kv_connector,
         )
+        # Hybrid KV (Muse Spark): the sliding-window layers live in a small second pool, addressed through the runner's swa_map
+        # (atom/model_engine/swa_window.py). None when the engine runs the single-pool layout.
+        self.swa: SwaWindowManager | None = None
+        # The windows of finished requests, kept as PAGE units (model_engine/swa_window_checkpoint.py); None when the pool retains tails
+        self.swa_checkpoints: SwaWindowCheckpoints | None = None
+        # `(seq, boundary tokens) -> bool`, set by a KV connector that keeps the SWA tails beside its chunks: whether the tier holds the tail at
+        # that boundary, which a joint (KV and state) load from the tier needs as much as it needs the state's image
+        self.host_window_ok: Callable[[Sequence, int], bool] | None = None
+        # `(seq, [(boundary blocks, hash)]) -> None`, set by a KV connector that reads its SWA tails out of the window images: called when a finishing
+        # request has filed (or found already filed) the images of its windows, with the boundaries and the hashes they are held under
+        self.swa_tail_hook: Callable[[Sequence, list[tuple[int, int]]], None] | None = (
+            None
+        )
+        swa_pages = int(
+            (getattr(config, "pool_entries", None) or {}).get(SWA_POOL_CLASS, 0)
+        )
+        if swa_pages and swa_hybrid_enabled(config):
+            self.swa = SwaWindowManager(swa_pages, swa_window_of(config), block_size)
+            logger.info(
+                "[SWA-HYBRID] block manager: %d SWA pages, window %d tokens = %d blocks behind a boundary",
+                swa_pages,
+                self.swa.window,
+                self.swa.back_blocks,
+            )
+            self.swa_checkpoints = self._make_swa_checkpoints(config)
+            self.swa.checkpoints = self.swa_checkpoints
+            if self.swa_checkpoints is not None and hasattr(self.kv, "dedupe"):
+                # the images are filed under content hashes, not block ids: a second copy of a block's content is of no use to a hit and holds a unit
+                self.kv.dedupe = True
         # Sequences whose prompt chain a content-sharing pool was already asked
         # for (`_fetch_shared_prefix`), by the seed it was asked under.
         self._shared_prefix_asked: WeakKeyDictionary[Sequence, int] = (
@@ -360,6 +402,8 @@ class BlockManager:
         # their live slot because every transfer slot was taken.
         self.transfer_slot_moves = 0
         self.transfer_slots_full = 0
+        # Finished requests whose state slots went back before their KV save ended.
+        self.state_slots_released_early = 0
         # Tokens between rungs of the checkpoint ladder, shared by every
         # Pool.STATE class (--state-checkpoint-interval-tokens).
         #
@@ -441,6 +485,12 @@ class BlockManager:
                 readable_midstep=state_runtime.transfer.readable_midstep,
                 decode_keep=state_runtime.transfer.decode_keep,
             )
+            if self.swa_checkpoints is not None:
+                # The draft's ring checkpoints and the SWA window checkpoints are both made of this pool's units: either may be spent for
+                # the other, and for a cached block, by one LRU
+                self.paged_state_checkpoints.store.share_pool(
+                    self.swa_checkpoints.store
+                )
         # The rolling state class: per-request slots plus a content index over
         # the free ones. A checkpoint IS a free slot whose content is still
         # valid, so it holds no capacity of its own and never blocks admission.
@@ -646,18 +696,25 @@ class BlockManager:
         """
         if self.paged_state_checkpoints is not None:
             self.paged_state_checkpoints.complete_previous_batch()
+        if self.swa_checkpoints is not None:
+            self.swa_checkpoints.complete_previous_batch()
 
     def take_state_maintenance_ops(self) -> StateMaintenanceOps:
         """Drain state maintenance for the batch being built."""
         relocations = self.state.take_relocations()
-        stores = restores = ()
+        stores = restores = window_stores = window_restores = ()
         if self.paged_state_checkpoints is not None:
             stores, restores = self.paged_state_checkpoints.take_checkpoint_ops()
+        if self.swa_checkpoints is not None:
+            window_stores, window_restores = self.swa_checkpoints.take_ops()
+            self.swa.restores_drained()
         return StateMaintenanceOps(
             relocations=relocations,
             checkpoint_stores=stores,
             checkpoint_restores=restores,
             block_copies=self.kv.take_block_copies(),
+            window_stores=window_stores,
+            window_restores=window_restores,
         )
 
     def state_checkpoint_fates(self) -> dict[str, int]:
@@ -685,6 +742,40 @@ class BlockManager:
             for k, v in fates_fn().items():
                 totals[k] = totals.get(k, 0) + v
         return totals
+
+    def _make_swa_checkpoints(self, config) -> SwaWindowCheckpoints | None:
+        """The window checkpoint store over the paged pool, if the runner sized the engine for it (`Config.swa_window_checkpoint_spec`).
+
+        Not on when the pool could not keep a window per lane: the checkpoints compete with the prefix cache for units, and at less than
+        `window_checkpoint_floor` images in a quarter of the pool they would only push the cache out and be pushed out in turn.
+        """
+        spec = getattr(config, "swa_window_checkpoint_spec", None)
+        if spec is None:
+            return None
+        floor = window_checkpoint_floor(config.max_num_seqs)
+        units = spec.units_per_checkpoint
+        if floor * units > self.kv.num_usable_blocks // 4:
+            logger.warning(
+                "[SWA-HYBRID] window checkpoints off: %d images of %d units (a window for each of %d requests and 4 more) do not fit in a quarter "
+                "of the %d paged blocks",
+                floor,
+                units,
+                config.max_num_seqs,
+                self.kv.num_usable_blocks,
+            )
+            return None
+        logger.info(
+            "[SWA-HYBRID] window checkpoints: a %d-block window is %d B = %d units of %d B in the paged pool, filed from a boundary %d tokens deep; the "
+            "images and the cached blocks share one LRU (no quota, no reserved share)",
+            self.swa.back_blocks,
+            spec.image_bytes,
+            units,
+            spec.page_unit_bytes,
+            int(ADMIT_MULTIPLE * units * self.hash_block_size),
+        )
+        return SwaWindowCheckpoints(
+            self.kv, spec, self.swa.back_blocks, enabled=self.enable_prefix_caching
+        )
 
     def _note_index_change(self, h: int) -> None:
         """`h` left the KV index or moved to another block id."""
@@ -715,6 +806,8 @@ class BlockManager:
             else:
                 self._event_log.append(_make_block_removed([h]))
         self._state_checkpoint_cache.unindex(h)
+        if self.swa_checkpoints is not None:
+            self.swa_checkpoints.unindex(h)
 
     def _fresh_block(self) -> int:
         """Take a block for content this step is about to compute.
@@ -742,6 +835,8 @@ class BlockManager:
             raise AssertionError("No PAGE unit available for a fresh KV block")
         block_id = self.kv.pop()
         self.kv.allocate(block_id)
+        if self.swa is not None:
+            self.swa.invalidate(block_id)
         return block_id
 
     def disown_claimed_prefix(self, seq: Sequence, keep_blocks: int = 0) -> bool:
@@ -815,6 +910,8 @@ class BlockManager:
         self, count: int, protected_checkpoint_hash: int | None = None
     ) -> bool:
         if self.paged_state_checkpoints is None:
+            if self.swa_checkpoints is not None:
+                return self.swa_checkpoints.has_available_units(count)
             return self.kv.has_free(count)
         return self.paged_state_checkpoints.has_available_units(
             count, protected_hash=protected_checkpoint_hash
@@ -822,6 +919,8 @@ class BlockManager:
 
     def _ensure_page_units(self, count: int) -> bool:
         if self.paged_state_checkpoints is None:
+            if self.swa_checkpoints is not None:
+                return self.swa_checkpoints.ensure_free_units(count)
             return self.kv.has_free(count)
         return self.paged_state_checkpoints.ensure_free_units(count)
 
@@ -1185,6 +1284,16 @@ class BlockManager:
         state_rebuilt = rebuilt > candidate
         if state_rebuilt:
             candidate = rebuilt
+        # The KV leg brings the SWA tail of Muse Spark's hybrid layout with it (a Store that holds the tails as objects of their own):
+        # a rung is a boundary only where the tier has the tail too
+        has_window = self.host_window_ok
+        while (
+            has_window is not None
+            and candidate > hbm_boundary
+            and not has_window(seq, candidate * hbs)
+        ):
+            candidate = self._gated_hit(seq, candidate - 1, chain)
+            state_rebuilt = state_rebuilt and candidate == rebuilt
         if candidate <= hbm_boundary:
             return self._no_joint("no_rung_above_hbm")
         tokens = candidate * hbs
@@ -1213,6 +1322,18 @@ class BlockManager:
         # the joint or refetch KV the pool still holds. A floor still below
         # the hit is the partial chunk `allocate` refills privately.
         claim_tokens = ((claim_blocks * hbs) // chunk) * chunk
+        # The invariant above holds where `_gated_hit` is the only gate. With the SWA window pool the window gate (`_swa_gated_hit`) also cuts
+        # the hit: a request whose whole KV chain is resident can have no window page in HBM at any rung with a state, so the hit gates to 0
+        # while the Store holds the state image and the tail window of a boundary that is *inside* the resident chain. Then the claim reaches
+        # the boundary, the KV leg is empty (`joint_kv_already_resident`), the joint is disowned and the whole prompt is recomputed (the 300k
+        # token "cold" requests of a long multi-turn workload). The leg still has to exist, because it is what brings the window tail (and the
+        # state image) along. With the window pool it spans the window itself: the tail load binds fresh SWA pages to the blocks of
+        # `[boundary - window, boundary)` and fills them, so those blocks have to be this request's own (private, refilled by the leg), not
+        # resident blocks another request may be reading through their old pages. Without it, the boundary's last chunk.
+        leg = chunk
+        if self.swa is not None:
+            leg = max(leg, -(-(self.swa.back_blocks * hbs) // chunk) * chunk)
+        claim_tokens = min(claim_tokens, max(0, ((kv_tokens - leg) // chunk) * chunk))
         # `allocate` claims the boundary in whole hash blocks --
         # `claim_tokens // hbs` -- but the value above is floored to
         # the *chunk* grid, not the hash-block grid. When `hbs` does not divide
@@ -1437,6 +1558,15 @@ class BlockManager:
             if self.receives_state_whole(seq)
             else self._gated_hit(seq, compressed_hit, block_hashes)
         )
+        if self.swa is not None:
+            # A reusable full-attention prefix is only resumable where the trailing window of SWA pages is resident too.
+            resumable = self._swa_gated_hit(
+                seq,
+                walk.ids,
+                resumable,
+                block_hashes,
+                state_gated=not self.receives_state_whole(seq),
+            )
         # A checkpoint far below the compressed hit loses to a bounded replay,
         # which keeps the whole hit and rebuilds the state at its end.
         num_cached_blocks = self._replay_hit(seq, compressed_hit, resumable)
@@ -1983,6 +2113,13 @@ class BlockManager:
         alone.
         """
         chain = probe.block_hashes
+        if lowered and self.swa is not None:
+            # hybrid KV: the lowered boundary must still have its whole trailing window of SWA pages (the gate answered for the unlowered hit)
+            ids = [-1] * lowered
+            for i in range(max(0, lowered - self.swa.back_blocks), lowered):
+                ids[i] = self.kv.lookup(chain[i])
+            if not self.swa.window_complete(ids, lowered, chain):
+                return False
         in_use = 0
         for i in range(lowered, probe.num_cached_blocks):
             block_id = self.kv.lookup(chain[i])
@@ -2190,6 +2327,25 @@ class BlockManager:
             # last one actually claimed, whichever way the loop exits.
             if i < num_cached_blocks:
                 hit_hash = h
+        if (
+            self.swa is not None
+            and num_cached_blocks
+            and not self.swa.attach_hit(
+                seq.id, seq.block_table, num_cached_blocks, hit_hash
+            )
+        ):
+            # The window pages were reclaimed between the probe and here (nothing in one scheduling pass should do that):
+            # give the claim back and prefill from scratch rather than read a window that is gone.
+            logger.warning(
+                "[SWA-HYBRID] window pages of a claimed %d-block hit vanished; recomputing request %s",
+                num_cached_blocks,
+                seq.id,
+            )
+            for block_id in reversed(seq.block_table):
+                self.kv.free(block_id)
+            del seq.block_table[:]
+            num_cached_blocks = 0
+            hit_hash = -1
         # A replay starts from a fresh state slot, never a checkpoint: it
         # rebuilds the state below whatever the claim above reached
         # (`_state_resume_hash` gives it none). A KV-only load past the hit
@@ -3182,6 +3338,7 @@ class BlockManager:
         the keep from disagreeing, which is the standing contract between them.
         """
         seq.checkpoint_end_pos = 0
+        seq.swa_tail_anchor = 0
         if not self.state.enabled:
             return
         # 0 is the off switch for checkpointing as a whole, not just the grid,
@@ -3267,6 +3424,9 @@ class BlockManager:
             end -= end % chunk
         if end > 0:
             seq.checkpoint_end_pos = end
+            # Kept past the request's teardown (`deallocate` resets `checkpoint_end_pos`): the offload tier saves the SWA tail of the hybrid layout at
+            # this boundary, so that the state image and the tail of a conversation's next-turn resume point are at one boundary (a joint load needs both)
+            seq.swa_tail_anchor = end
 
     def _extend_hash_chain(self, seq: Sequence, block_hashes: list[int]) -> None:
         """Cache the chained hash of *every* block of the prompt on `seq`.
@@ -3591,6 +3751,7 @@ class BlockManager:
             "state_rebuilt": self.state_rebuilt_boundaries,
             "state_gate_lost_boundary": self.state_gate_lost_boundary,
             "orphan_load_slots_reclaimed": self._orphan_load_slots_reclaimed,
+            "state_slots_released_early": self.state_slots_released_early,
         } | self.state_checkpoint_fates()
 
     def pool_pressure(self) -> dict[str, int]:
@@ -4011,11 +4172,26 @@ class BlockManager:
         claimed: list[int] = []
         parent_hash = seq.cache_seed
         available_end = start_tokens
+        # Hybrid KV layout: the tail window an offload save carries reaches back from its boundary, below the range being saved (an earlier save
+        # took those blocks), and its SWA pages are found through the blocks' ids. Those blocks are resolved the same way, token-checked and NOT
+        # claimed (the save reads the window from the SWA pages it pins, not from these blocks); without them a finished request's tail was
+        # never found and the conversation's next turn could not resume from the host.
+        window_from = (
+            max(0, start_block - self.swa.back_blocks - TAIL_SLACK)
+            if self.swa is not None
+            else start_block
+        )
         for index in range(end_block):
             token_ids = self._hash_block_tokens(seq, index)
             block_hash = self.compute_hash(token_ids, parent_hash)
             parent_hash = block_hash
             if index < start_block:
+                if index >= window_from:
+                    below = self.kv.lookup(block_hash)
+                    if below >= 0:
+                        blk = self.kv.block(below)
+                        if blk.hash == block_hash and blk.token_ids == token_ids:
+                            block_ids[index] = below
                 continue
             block_id = self.kv.lookup(block_hash)
             if block_id < 0:
@@ -4045,7 +4221,128 @@ class BlockManager:
         """
         self.kv.free_many(block_ids)
 
+    def _swa_gated_hit(
+        self,
+        seq: Sequence,
+        ids: list[int],
+        hit: int,
+        block_hashes: list[int],
+        *,
+        state_gated: bool = True,
+    ) -> int:
+        """`hit` (already settled by `_gated_hit`) lowered to the rightmost boundary whose trailing window of sliding-layer pages is resident.
+
+        The SWA pool is not one of `state_caches`: it answers from pages that are still resident, for the block ids of this hit. With a state
+        class (Muse Spark's draft ring) the two cannot be applied in series for the reason `_gated_hit` gives, so the pair runs to a fixpoint:
+        the state classes are asked again at the window's boundary, and the window again at theirs, until neither lowers it. Every answer is
+        <= its input, so this terminates; 0 is absorbing.
+        """
+        swa = self.swa
+        while True:
+            gated = swa.gate(ids, hit, block_hashes)
+            if gated == hit or not (
+                state_gated and any(c.applies(seq) for c in self.state_caches)
+            ):
+                return gated
+            hit = self._gated_hit(seq, gated, block_hashes)
+            if hit == gated or hit == 0:
+                return hit
+
+    def swa_published_blocks(self, seq: Sequence) -> int:
+        """Leading blocks of `seq` indexed under a content hash (what a later prefix hit can reach)."""
+        n = 0
+        block = self.kv.block
+        for block_id in seq.block_table:
+            if block(block_id).hash == -1:
+                break
+            n += 1
+        return n
+
+    def _swa_prompt_blocks(self, seq: Sequence) -> int:
+        """Blocks of `seq`'s prompt that the SWA pool keeps a window behind while the request decodes and retains when it finishes: where the
+        conversation's next turn resumes.
+
+        The end of the prompt, but where a state class checkpoints the prompt it does so at the prompt-end anchor (`_record_checkpoint_end`),
+        which sits a block short of a prompt that ends on a block (and a chunk short of it where a joint load from a tier resumes). A hit
+        needs the state and the window at one boundary, so the window is kept for the anchor: without it the state's checkpoint has no
+        window beside it once the pool has given the window's pages up, and the hit is lost.
+        """
+        end = seq.num_prompt_tokens // self.block_size
+        if seq.has_per_req_cache:
+            anchor = seq.checkpoint_end_pos // self.block_size
+            if 0 < anchor < end:
+                return anchor
+        return end
+
+    def swa_prepare(self, items) -> tuple | None:
+        """`[(seq, start, end)]` of one step -> the runner's swa_map entries (ids, pages); None without the hybrid layout."""
+        if self.swa is None:
+            return None
+        pairs: list = []
+        for seq, start, end in items:
+            pairs += self.swa.prepare_step(
+                seq.id,
+                seq.block_table,
+                start,
+                end,
+                prompt_blocks=self._swa_prompt_blocks(seq),
+            )
+        return pack_assign(pairs)
+
+    def _swa_window_keep(self, seq: Sequence, prompt_blocks: int):
+        """`keep(boundary blocks, hash)` for `SwaWindowManager.finish`: whether the window behind that boundary is worth a checkpoint.
+
+        Two questions.  Can the hit be resumed there?  A request with per-request state (the draft ring) is resumed only where the state has a
+        checkpoint: the one at its prompt's end (the anchor), and wherever else the state class filed one; a window nobody has a state for
+        would never be taken.  And is it worth the units?  The window's image takes `units_per_checkpoint` of the paged pool, which is that
+        many blocks of history the prefix cache cannot hold; what it buys is the prompt the next turn skips, so a boundary too shallow for
+        the image's own capacity, by a multiple that grows with the pool's share the images already take, is refused
+        (`SwaWindowCheckpoints.admit`); an image already held or on its way is only refreshed.
+        """
+        ckpt = self.swa_checkpoints
+        ring = self.paged_state_checkpoints if seq.has_per_req_cache else None
+        hbs = self.hash_block_size
+
+        def keep(k: int, h: int) -> bool:
+            if ckpt.store.contains_or_pending(h):
+                return True
+            if (
+                ring is not None
+                and k != prompt_blocks
+                and not ring.store.contains_or_pending(h)
+            ):
+                return False
+            return ckpt.admit(k * hbs, hbs)
+
+        return keep
+
     def deallocate(self, seq: Sequence):
+        if self.swa is not None:
+            table = seq.block_table
+            prompt_blocks = self._swa_prompt_blocks(seq)
+            if self.swa_checkpoints is None:
+                self.swa.finish(
+                    seq.id, table, self.swa_published_blocks(seq), prompt_blocks
+                )
+            else:
+                block = self.kv.block
+                filed = self.swa.finish(
+                    seq.id,
+                    table,
+                    self.swa_published_blocks(seq),
+                    prompt_blocks,
+                    lambda i: block(table[i]).hash,
+                    keep=self._swa_window_keep(seq, prompt_blocks),
+                )
+                if filed and self.swa_tail_hook is not None:
+                    try:
+                        self.swa_tail_hook(seq, filed)
+                    except (
+                        Exception
+                    ):  # the tier's tail is lost for this request; the request's blocks must still be freed
+                        logger.exception(
+                            "[SWA-HYBRID] the tail hook failed for %s", seq.id
+                        )
         self.kv.free_many(reversed(seq.block_table))
         seq.num_cached_tokens = 0
         # The block table is gone, so nothing of this seq is hashed any more.
@@ -4068,6 +4365,18 @@ class BlockManager:
         seq.checkpoint_end_pos = 0
         seq.last_checkpoint_pos = 0
         seq.scheduled_checkpoint_pos = 0
+        # State first: `cancel_midstep` reads the block table.
+        self._release_request_state(seq)
+        del seq.block_table[:]  # main's `array("i")` has no `.clear()`
+        seq.offload_joint.load_hash = -1
+        seq.offload_joint.reset_joint()
+
+    def _release_request_state(self, seq: Sequence) -> None:
+        """Hand back everything `seq` holds of per-request state: pending
+        checkpoint intents, midstep reservations and its state slots. Safe to
+        repeat -- a seq that no longer holds a slot has nothing left to give.
+        Reads the block table (`cancel_midstep`), so it runs before the table
+        is cleared."""
         # An uncommitted checkpoint describes state in a slot that is about to
         # go back on the free list, so the intent dies with it.
         if self.paged_state_checkpoints is not None:
@@ -4079,7 +4388,6 @@ class BlockManager:
         # block table is cleared, because a preempted seq re-prefills through
         # `can_allocate` and would otherwise re-plan on top of a live list.
         self.cancel_midstep(seq)
-        del seq.block_table[:]  # main's `array("i")` has no `.clear()`
         if seq.has_per_req_cache and seq.state_slots:
             # Every slot the seq held — the committed one and its speculation
             # scratch, which is this request's alone and has no meaning to the
@@ -4121,8 +4429,30 @@ class BlockManager:
             seq.state_slots = []
             seq.state_fork_src = -1
 
-        seq.offload_joint.load_hash = -1
-        seq.offload_joint.reset_joint()
+    def deallocate_state(self, seq: Sequence) -> bool:
+        """Give back a finished seq's per-request state now, keeping its blocks.
+
+        For a request parked in `deferred_free_blocks` behind an offload save
+        whose state sources are the checkpoint coordinator's, never the seq's
+        own slot (`can_partially_deallocate_state`): the save reads the KV
+        blocks, which stay, while the slot goes back to the pool instead of
+        waiting out a save queue that can be as long as the backend is slow.
+        `deallocate` later finds no slot and frees the blocks as usual.
+
+        False -- nothing released, ask again -- while a checkpoint of this seq
+        is yet to be drained into a batch (its copy reads the slot there), or
+        while a state load may still be writing the slot.
+        """
+        if not seq.has_per_req_cache or not seq.state_slots:
+            return False
+        if seq.offload_joint.load_hash != -1:
+            return False
+        coordinator = self.paged_state_checkpoints
+        if coordinator is None or coordinator.has_pending(seq):
+            return False
+        self._release_request_state(seq)
+        self.state_slots_released_early += 1
+        return True
 
     def _release_live_or_transfer_slots(self, slots) -> None:
         """Hand back live slots to the pool, transfer slots to their own list."""
@@ -4227,6 +4557,10 @@ class BlockManager:
         future requests."""
         self.kv.clear_index()
         self._state_checkpoint_cache.clear_index()
+        if self.swa is not None:
+            self.swa.reset_retained()
+        if self.swa_checkpoints is not None:
+            self.swa_checkpoints.clear_index()
         self._index_clears += 1
         if self._event_log is not None:
             self._event_log.append(_make_all_cleared())

@@ -8,6 +8,7 @@ logical block j of slot s at entry `1 + s * ring_blocks + j % ring_blocks`
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from math import ceil
 from typing import Any
@@ -19,8 +20,28 @@ from atom.model_engine.per_request_state import StateRebuild
 # Draft architectures whose block pass reads its window from a known page:
 # the MiniMax-M3.1 draft starts a row's keys on a 16-token ASM page, the
 # Kimi-K3.1 draft on a 64-token `unified_attention` page of its ring
-# (`dspark_window_ring`, which a Kimi target keeps in its KDA state slot).
-_WINDOW_READ_PAGES = {"DSparkMiniMaxDraftModel": 16, "K3DSparkGQASWAModel": 64}
+# (`dspark_window_ring`, which a Kimi target keeps in its KDA state slot);
+# Muse Spark's DFlash2 reads from the row itself (0), in the scheduler's blocks.
+_WINDOW_READ_PAGES = {
+    "DSparkMiniMaxDraftModel": 16,
+    "K3DSparkGQASWAModel": 64,
+    "DFlash2DraftModel": 0,
+}
+
+# Of those, the ones that keep the window as per-request state unless
+# `DSparkConfig.draft_window_state` says otherwise, when nothing refuses it.
+_WINDOW_STATE_DEFAULT = frozenset({"DFlash2DraftModel"})
+
+# Those whose KV connectors (offload tier, P/D) have been taught to move the ring.
+_WINDOW_CONNECTORS = frozenset({"DSparkMiniMaxDraftModel"})
+
+# Those whose ring only an offload tier's state tier moves (the Mooncake Store's):
+# P/D transports have not been taught Muse Spark's, and a pipeline's stages have not
+# been run with it.
+_WINDOW_OFFLOAD_ONLY = frozenset({"DFlash2DraftModel"})
+
+
+logger = logging.getLogger("atom")
 
 
 @dataclass(frozen=True)
@@ -31,6 +52,12 @@ class DraftWindow:
     read_page: int  # a row's read starts on this page, up to page - 1 earlier
     lookahead: int  # rows past the anchor a step writes (block, verify)
     block_size: int  # tokens per ring entry, the scheduler's block
+    by_default: bool = False  # kept as state unless `draft_window_state` is False
+
+    @property
+    def read_pages(self) -> int:
+        """Tokens of the page the draft's cache is read in."""
+        return self.read_page or self.block_size
 
     @property
     def read_tokens(self) -> int:
@@ -117,7 +144,8 @@ def windowed_draft(config: Any) -> DraftWindow | None:
     # The draft's architecture is the gate: every one in the table is DSpark.
     draft = spec.draft_model_hf_config
     architectures = getattr(draft, "architectures", None) or ()
-    page = _WINDOW_READ_PAGES.get(architectures[0] if architectures else None)
+    arch = architectures[0] if architectures else None
+    page = _WINDOW_READ_PAGES.get(arch)
     window = int(getattr(draft, "sliding_window", None) or 0)
     if page is None or window <= 0:
         return None
@@ -126,6 +154,7 @@ def windowed_draft(config: Any) -> DraftWindow | None:
         read_page=page,
         lookahead=2 * int(spec.num_speculative_tokens),
         block_size=int(config.kv_cache_block_size),
+        by_default=arch in _WINDOW_STATE_DEFAULT,
     )
 
 
@@ -133,27 +162,67 @@ def draft_window(config: Any) -> DraftWindow | None:
     """`config`'s draft window when `DSparkConfig.draft_window_state` keeps it as
     per-request state; None where the draft keeps its pages. Config only, so the
     API process can ask before any runner exists; `draft_window_refusal` turned
-    away at startup what cannot keep it."""
+    away at startup what cannot keep it. Unset, a draft that keeps its window by
+    default does so where nothing refuses it."""
     window = windowed_draft(config)
-    if window is None or not config.dspark.draft_window_state:
+    if window is None:
         return None
-    return window
+    state = config.dspark.draft_window_state
+    if state is None:
+        # Not under data-parallel attention: each rank would keep rings for its own
+        # requests, which no run has covered, so it keeps pages unless asked.
+        state = (
+            window.by_default
+            and not config.enable_dp_attention
+            and draft_window_refusal(config) is None
+        )
+    return window if state else None
 
 
-def state_rebuild(config: Any) -> StateRebuild:
+def state_rebuild(config: Any) -> StateRebuild | None:
     """How a prefill rebuilds the ring on a fresh slot, for a config that keeps
     it (`per_request_state.state_rebuild`): it holds the last `ring_tokens`
     positions, and a resume from a checkpoint reads exactly the draft's
     `window` rows back, a checkpoint sitting on a block boundary, which is on
-    the `read_page` grid."""
+    the `read_page` grid.
+
+    None for a draft in `_WINDOW_OFFLOAD_ONLY`: its ring keeps the
+    checkpoint-image resume path rather than the joint-boundary rebuild."""
     window = draft_window(config)
+    if window is None:
+        return None
+    arch = config.speculative_config.draft_model_hf_config.architectures[0]
+    if arch in _WINDOW_OFFLOAD_ONLY:
+        return None
     return StateRebuild(tokens=window.ring_tokens, resume_read_tokens=window.window)
+
+
+# `Config.state_checkpoint_interval_tokens` and `--state-checkpoint-interval-tokens` default to this: a rung every 8192 tokens of context.
+_DEFAULT_CHECKPOINT_INTERVAL = 8192
+
+
+def ring_checkpoint_interval(config: Any, interval: int) -> int:
+    """`interval` (`Config.state_checkpoint_interval_tokens`), or -1 where it is still the default and the draft keeps its window as rings.
+
+    A ring's checkpoint is its whole window in the target's PAGE units (21 units, 11 MB, for Muse Spark at block 64 fp8), and the default ladder files one
+    every 8192 tokens of every prompt and cuts the prompt's prefill chunks to those positions: a 110k-token turn of a long conversation spends 13 of
+    them, each also a Store image. -1 keeps the two placements that are where such traffic resumes, the prompt's own end (its anchor) and the rung a
+    refused hit asks for. A value other than the default is the user's and stays (an explicit 8192 cannot be told from the default: ask for 8000 or 16384).
+    """
+    if interval == _DEFAULT_CHECKPOINT_INTERVAL and draft_window(config) is not None:
+        logger.info(
+            "draft window kept as rings: state checkpoints at prompts' ends and where a hit asks "
+            "(--state-checkpoint-interval-tokens -1), not every %d tokens",
+            interval,
+        )
+        return -1
+    return interval
 
 
 def draft_window_refusal(config: Any) -> str | None:
     """Why `config` cannot keep its draft's window as per-request state, or None."""
     if windowed_draft(config) is None:
-        return "needs a sliding-window DSpark draft (`_WINDOW_READ_PAGES`)"
+        return "needs a sliding-window DSpark draft (MiniMax-M3.1's, Muse Spark's)"
     from atom.spec_decode.dspark_window_ring import RING_HOST_MODEL_TYPES
     from atom.utils import get_hf_text_config
 
@@ -171,6 +240,31 @@ def draft_window_refusal(config: Any) -> str | None:
         KVConnectorFactory,
     )
 
+    arch = config.speculative_config.draft_model_hf_config.architectures[0]
+    leaves = KVConnectorFactory.leaf_connectors(config)
+    if arch in _WINDOW_OFFLOAD_ONLY:
+        if leaves is None:
+            return f"{arch}'s ring cannot be moved by a transport whose topology is unparsed"
+        moved = [
+            name
+            for name, _ in leaves
+            if not KVConnectorFactory.is_offload_backend(name)
+        ]
+        if moved:
+            return (
+                f"{arch}'s ring moves through an offload tier's state tier (the "
+                f"Mooncake Store), not P/D over {moved[0]}; run without it"
+            )
+        if leaves and int(getattr(config, "pipeline_parallel_size", 1) or 1) > 1:
+            return (
+                f"{arch}'s ring is moved with its KV by one pipeline stage only; "
+                "run the offload tier without pipeline parallelism"
+            )
+    elif arch not in _WINDOW_CONNECTORS and (leaves is None or leaves):
+        return (
+            f"{arch}'s KV connectors do not move the ring; run without an "
+            "offload tier or P/D"
+        )
     if not KVConnectorFactory.topology_keeps_draft_window_state(config):
         unmoved = [
             name
@@ -204,6 +298,7 @@ __all__ = [
     "DraftWindow",
     "draft_window",
     "draft_window_refusal",
+    "ring_checkpoint_interval",
     "state_rebuild",
     "windowed_draft",
 ]
