@@ -181,7 +181,8 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
 
     /// Hands the policy the KV tiers of its router: the KV event index, the stores the
     /// workers read and what a token of each tier counts for. A policy that places by the
-    /// tiers keeps what it reads of them.
+    /// tiers keeps what it reads of them, and one that wraps another policy hands them on
+    /// to it.
     ///
     /// The registry calls this when the router's context is built, for a policy it takes
     /// after that, and again each time it gives a policy it already holds to a new model.
