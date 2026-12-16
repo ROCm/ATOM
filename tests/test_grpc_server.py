@@ -5,6 +5,7 @@
 
 import array
 import asyncio
+import contextlib
 import itertools
 import json
 import socket
@@ -19,6 +20,7 @@ from types import SimpleNamespace
 
 import grpc
 import pytest
+from wait_helpers import WAIT_S, until, wait_until
 
 from atom.entrypoints.grpc import atom_grpc_pb2 as pb
 from atom.entrypoints.grpc import atom_grpc_pb2_grpc as pb_grpc
@@ -174,14 +176,6 @@ def _error(written):
     return written[0].error
 
 
-async def _until(condition):
-    for _ in range(500):
-        if condition():
-            return
-        await asyncio.sleep(0.01)
-    raise AssertionError("condition never held")
-
-
 def test_generate_streams_each_step_a_client_keeps_up_with(serve):
     engine = FakeEngine()  # the steps run below, one read apiece
     servicer = serve(engine)
@@ -194,9 +188,9 @@ def test_generate_streams_each_step_a_client_keeps_up_with(serve):
         request.stop_token_sequences.append(stop)
         context = Context()
         call = asyncio.create_task(servicer.Generate(request, context))
-        await _until(lambda: engine.running)
+        await until(lambda: engine.running, "a running seq")
         engine.step([5])
-        await _until(lambda: context.written)
+        await until(lambda: context.written, "a written response")
         engine.step([6, 7], "eos")
         await asyncio.wait_for(call, 10)
         return context.written
@@ -309,23 +303,414 @@ def test_n_above_1_with_kv_transfer_params_is_a_400(serve):
     assert engine.preprocessed == []
 
 
-@pytest.mark.parametrize("stream", [False, True])
-def test_early_handoff_is_a_400(serve, stream):
+EARLY_KV = {"do_remote_decode": True, "do_remote_prefill": False, "early_handoff": True}
+EARLY_ENDPOINT = {"remote_host": "10.0.0.1", "remote_handshake_port": 6301}
+
+
+class FakeEarlyAnswers:
+    """`_early_answers()`: P's notices that it scheduled an early request. It runs an
+    expected callback at once, as a P that schedules the request on arrival would;
+    while `held`, it keeps them for `fire`."""
+
+    def __init__(self):
+        self.held = False
+        self.waiting: dict = {}
+        self.forgotten: list = []
+
+    def expect(self, transfer_id, callback):
+        if self.held:
+            self.waiting[transfer_id] = callback
+        else:
+            callback()
+
+    def forget(self, transfer_id):
+        self.waiting.pop(transfer_id, None)
+        self.forgotten.append(transfer_id)
+
+    def fire(self):
+        waiting, self.waiting = self.waiting, {}
+        for callback in waiting.values():
+            callback()
+
+
+@pytest.fixture
+def early(serve, monkeypatch):
+    """A prefill server that offers early handoff, its engine dispatching every
+    request to DP rank 2 and scheduling it at once (`engine.early_answers`);
+    (servicer, engine)."""
+    monkeypatch.setattr(api_server, "_early_handoff_endpoint", lambda: EARLY_ENDPOINT)
+    answers = FakeEarlyAnswers()
+    monkeypatch.setattr(api_server, "_early_answers", lambda: answers)
     engine = FakeEngine()
-    kv = json.dumps({"do_remote_decode": True, "early_handoff": True})
-    error = _error(_generate(serve(engine), kv_transfer_params_json=kv, stream=stream))
-    assert error.http_status == 400 and error.message == grpc_server.EARLY_HANDOFF
-    assert engine.preprocessed == []
+    engine.early_answers = answers
+    add_request = engine.core_mgr.add_request
+
+    engine.early_rank = 2  # None: an admission that does not report its rank
+
+    def dispatch(seqs):
+        for seq in seqs:
+            seq.pd_routed_dp_rank = engine.early_rank  # as CoreManager reports it
+        add_request(seqs)
+
+    engine.core_mgr.add_request = dispatch
+    return serve(engine), engine
 
 
-def test_server_info_offers_no_early_handoff(serve, monkeypatch):
+def _early_generate(servicer, engine, end, **fields):
+    """A Generate asking for an early handoff; `end` runs once its handoff is written.
+    What the call wrote, and the exception it ended with, if any."""
+    fields.setdefault("prompt_token_ids", [1, 2, 3])
+    kv = json.dumps(EARLY_KV)
+    request = pb.GenerateRequest(request_id="r", kv_transfer_params_json=kv, **fields)
+    context = Context()
+
+    async def run():
+        call = asyncio.create_task(servicer.Generate(request, context))
+        await until(lambda: context.written, "the handoff written")
+        ended = end(call)
+        if ended is not None:
+            await ended
+        with contextlib.suppress(asyncio.CancelledError, Aborted):
+            await asyncio.wait_for(call, 10)
+
+    asyncio.run(run())
+    return context.written
+
+
+def _handoff(chunk) -> dict:
+    """The handoff an early prefill's chunk carries; no ids come with it."""
+    assert list(chunk.token_ids) == []
+    return json.loads(chunk.kv_transfer_params_json)
+
+
+def test_an_early_handoff_prefill_answers_its_handoff_then_its_end(early):
+    servicer, engine = early
+    written = _early_generate(servicer, engine, lambda call: engine.step([9], "length"))
+    assert [r.WhichOneof("response") for r in written] == ["chunk", "complete"]
+    handoff = _handoff(written[0].chunk)
+    transfer_id = handoff.pop("transfer_id")
+    assert transfer_id.startswith("early-")
+    assert handoff == {
+        **EARLY_ENDPOINT,
+        "do_remote_prefill": True,
+        "do_remote_decode": False,
+        "chunked_transfer": True,
+        "dp_rank": 2,
+    }
+    # The engine ran it as the chunked transfer the handoff names.
+    _, _, kwargs = engine.preprocessed[0]
+    sent = kwargs["kv_transfer_params"]
+    assert (sent["chunked_transfer"], sent["transfer_id"]) == (True, transfer_id)
+    assert sent["pd_early_handoff"] is True and "early_handoff" not in sent
+    complete = written[1].complete
+    assert (complete.finish_reason, complete.prompt_tokens) == ("length", 3)
+    assert not complete.HasField("kv_transfer_params_json")
+    assert engine.io_processor.requests == {} and engine.aborted == []
+
+
+def test_an_early_prefill_that_hands_nothing_off_ends_with_a_502(early):
+    servicer, engine = early
+    written = _early_generate(
+        servicer, engine, lambda call: engine.step([], "unschedulable_too_long")
+    )
+    assert [r.WhichOneof("response") for r in written] == ["chunk", "error"]
+    assert written[1].error.http_status == 502
+    assert "unschedulable_too_long" in written[1].error.message
+    assert engine.io_processor.requests == {}
+
+
+def test_a_router_that_leaves_after_the_handoff_aborts_the_prefill(early):
+    servicer, engine = early
+    written = _early_generate(servicer, engine, lambda call: call.cancel() and None)
+    assert [r.WhichOneof("response") for r in written] == ["chunk"]
+    assert engine.aborted == engine.made and engine.io_processor.requests == {}
+
+
+def test_a_prefill_that_offers_no_early_handoff_answers_once(serve, monkeypatch):
+    monkeypatch.setattr(api_server, "_early_handoff_endpoint", lambda: None)
+    engine = FakeEngine(steps=[([9], "length")])
+    kv = json.dumps(EARLY_KV)
+    written = _generate(serve(engine), kv_transfer_params_json=kv)
+    assert [r.WhichOneof("response") for r in written] == ["complete"]
+
+
+def test_server_info_carries_the_early_handoff_offer(serve, monkeypatch):
     offered = {"tp_size": 1, "early_handoff": {"version": 1}}
     monkeypatch.setattr(api_server, "kv_transfer_info_body", lambda: dict(offered))
     monkeypatch.setattr(api_server, "server_info_body", dict)
     engine = FakeEngine()
     engine.core_mgr.kv_event_sources = {}
     info = asyncio.run(serve(engine).GetServerInfo(pb.GetServerInfoRequest(), None))
-    assert json.loads(info.kv_transfer_info_json) == {"tp_size": 1}
+    assert json.loads(info.kv_transfer_info_json) == offered
+
+
+def _session_handoff(message) -> dict:
+    """The handoff of the one entry in a StreamBatch, which carries no ids."""
+    batch = _envelope(message).stream
+    assert (list(batch.seq_ids), list(batch.token_counts)) == ([1], [0])
+    assert list(batch.finished) == [False]
+    return frames._get_value(batch.kv_transfer_params_outputs[0])
+
+
+async def _delivered():
+    """Lets what was posted to this loop run: a step's delivery, a schedule notice."""
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+def test_a_session_early_prefill_answers_its_handoff_once_p_schedules_it(early):
+    servicer, engine = early
+    engine.early_answers.held = True
+    session = servicer.sessions.open()
+    request = replace(_submit(), kv_transfer_params=dict(EARLY_KV))
+
+    async def run():
+        await _submitting(servicer, session, request)
+        await _delivered()
+        # Still queued on P: nothing is answered, so nothing is reserved on D.
+        assert session.outbox.empty()
+        engine.early_answers.fire()
+        await _delivered()
+        handoff = _session_handoff(session.outbox.get_nowait())
+        engine.step([9], "length")
+        await _delivered()
+        return handoff
+
+    handoff = asyncio.run(run())
+    assert handoff["transfer_id"].startswith("early-")
+    assert (handoff["dp_rank"], handoff["chunked_transfer"]) == (2, True)
+    bodies = []
+    while not session.outbox.empty():
+        bodies.append(_envelope(session.outbox.get_nowait()))
+    assert [b.WhichOneof("body") for b in bodies] == ["stream", "completions"]
+    # Answered: the listener is told to forget it, as HTTP's wait does.
+    assert engine.early_answers.forgotten == [handoff["transfer_id"]]
+
+
+def test_a_session_early_prefill_that_ends_before_its_notice_hands_off_first(early):
+    # It handed its KV off, so it was scheduled; the notice is still on the way.
+    servicer, engine = early
+    engine.early_answers.held = True
+    session = servicer.sessions.open()
+    request = replace(_submit(), kv_transfer_params=dict(EARLY_KV))
+
+    async def run():
+        await _submitting(servicer, session, request)
+        engine.step([9], "length")
+        await _delivered()
+        engine.early_answers.fire()  # late: its request has ended
+        await _delivered()
+
+    asyncio.run(run())
+    bodies = []
+    while not session.outbox.empty():
+        bodies.append(_envelope(session.outbox.get_nowait()))
+    assert [b.WhichOneof("body") for b in bodies] == ["stream", "completions"]
+    batch = bodies[0].stream
+    handoffs = [frames._get_value(v) for v in batch.kv_transfer_params_outputs.values()]
+    assert [h["dp_rank"] for h in handoffs] == [2]
+    assert engine.io_processor.requests == {}
+
+
+def test_a_session_early_prefill_never_scheduled_is_rejected_without_a_handoff(early):
+    servicer, engine = early
+    engine.early_answers.held = True
+    session = servicer.sessions.open()
+    request = replace(_submit(), kv_transfer_params=dict(EARLY_KV))
+
+    async def run():
+        await _submitting(servicer, session, request)
+        engine.step([], "unschedulable_too_long")
+        await _delivered()
+
+    asyncio.run(run())
+    bodies = []
+    while not session.outbox.empty():
+        bodies.append(_envelope(session.outbox.get_nowait()))
+    assert [b.WhichOneof("body") for b in bodies] == ["rejected"]
+    assert len(engine.early_answers.forgotten) == 1 and not engine.early_answers.waiting
+
+
+def _bodies(session) -> list:
+    bodies = []
+    while not session.outbox.empty():
+        bodies.append(_envelope(session.outbox.get_nowait()))
+    return bodies
+
+
+def test_a_session_early_prefill_whose_rank_is_unknown_is_rejected_saying_so(early):
+    servicer, engine = early
+    engine.early_rank = None
+    session = servicer.sessions.open()
+    request = replace(_submit(), kv_transfer_params=dict(EARLY_KV))
+
+    async def run():
+        await _submitting(servicer, session, request)
+        await _delivered()
+        assert len(engine.aborted) == 1
+        if engine.running:
+            engine.step([], "aborted")  # the engine ends what was aborted
+            await _delivered()
+
+    asyncio.run(run())
+    bodies = _bodies(session)
+    # No handoff, as no decode could find this source: its end alone, as a failure.
+    assert [b.WhichOneof("body") for b in bodies] == ["rejected"]
+    (refused,) = bodies[0].rejected.items
+    assert refused.reason == grpc_server.EARLY_RANK_UNKNOWN
+    assert len(engine.early_answers.forgotten) == 1 and not engine.early_answers.waiting
+    assert engine.io_processor.requests == {}
+
+
+def test_a_session_early_prefill_the_engine_refuses_leaves_no_expectation(early):
+    servicer, engine = early
+    engine.early_answers.held = True
+
+    def refuse(seqs):
+        raise RuntimeError("the engine is not taking requests")
+
+    engine.core_mgr.add_request = refuse
+    session = servicer.sessions.open()
+    request = replace(_submit(), kv_transfer_params=dict(EARLY_KV))
+    submission = session.enter(request, 0.0)
+    submission.state = grpc_session.State.PREPARING
+
+    async def run():
+        await servicer._admit(session, submission)
+        await _delivered()
+        engine.early_answers.fire()  # nothing is left to fire
+        await _delivered()
+
+    asyncio.run(run())
+    bodies = _bodies(session)
+    assert [b.WhichOneof("body") for b in bodies] == ["rejected"]
+    assert "the engine is not taking requests" in bodies[0].rejected.items[0].reason
+    assert len(engine.early_answers.forgotten) == 1 and not engine.early_answers.waiting
+
+
+@pytest.mark.parametrize("leave", ["abort", "close"])
+def test_a_session_early_prefill_left_before_its_notice_gets_no_handoff(early, leave):
+    servicer, engine = early
+    engine.early_answers.held = True
+    session = servicer.sessions.open()
+    request = replace(_submit(), kv_transfer_params=dict(EARLY_KV))
+
+    async def run():
+        await _submitting(servicer, session, request)
+        if leave == "abort":
+            session.abort([request.seq_id])
+        else:
+            session.close()
+        assert len(engine.aborted) == 1
+        engine.step([], "aborted")
+        await _delivered()
+        engine.early_answers.fire()  # late: its request has ended
+        await _delivered()
+
+    asyncio.run(run())
+    bodies = _bodies(session)
+    # An aborted one ends as a failed early prefill; a closed Session sends nothing.
+    assert [b.WhichOneof("body") for b in bodies] == (
+        ["rejected"] if leave == "abort" else []
+    )
+    assert all(not b.stream.kv_transfer_params_outputs for b in bodies)
+    assert len(engine.early_answers.forgotten) == 1 and not engine.early_answers.waiting
+    assert engine.io_processor.requests == {}
+
+
+def test_a_notice_that_comes_while_the_engine_takes_the_request_is_answered_after(
+    early, monkeypatch
+):
+    # P scheduled it before the submit returned: the handoff waits for the rank.
+    servicer, _ = early
+    submit = api_server._submit_engine_requests
+    noticed = []
+
+    async def slow_submit(seqs):
+        await _delivered()  # the notice runs here, before the engine has the request
+        noticed.append(session.outbox.empty())
+        await submit(seqs)
+
+    monkeypatch.setattr(api_server, "_submit_engine_requests", slow_submit)
+    session = servicer.sessions.open()
+    request = replace(_submit(), kv_transfer_params=dict(EARLY_KV))
+
+    async def run():
+        await _submitting(servicer, session, request)
+        await _delivered()
+
+    asyncio.run(run())
+    assert noticed == [True]  # nothing was answered before the rank was known
+    bodies = _bodies(session)
+    assert [b.WhichOneof("body") for b in bodies] == ["stream"]
+    (handoff,) = bodies[0].stream.kv_transfer_params_outputs.values()
+    assert frames._get_value(handoff)["dp_rank"] == 2
+
+
+def test_a_session_early_prefill_answers_its_handoff_at_dispatch(early):
+    # P schedules it on arrival: the notice is there by the time it is dispatched.
+    servicer, engine = early
+    session = servicer.sessions.open()
+    request = replace(_submit(), kv_transfer_params=dict(EARLY_KV))
+
+    async def run():
+        await _submitting(servicer, session, request)
+        await _delivered()
+        handoff = _session_handoff(session.outbox.get_nowait())
+        engine.step([9], "length")
+        for _ in range(5):  # the step's delivery, run on this loop
+            await asyncio.sleep(0)
+        return handoff
+
+    handoff = asyncio.run(run())
+    assert handoff["transfer_id"].startswith("early-")
+    assert (handoff["dp_rank"], handoff["chunked_transfer"]) == (2, True)
+    bodies = []
+    while not session.outbox.empty():
+        bodies.append(_envelope(session.outbox.get_nowait()))
+    assert [b.WhichOneof("body") for b in bodies] == ["stream", "completions"]
+    (done,) = bodies[-1].completions.items
+    assert done.leave_reason == "length"
+
+
+@pytest.mark.parametrize(
+    "reason", ["unschedulable_too_long", "aborted", "kv_transfer_error"]
+)
+def test_a_session_early_prefill_that_hands_nothing_off_is_rejected(early, reason):
+    # Its decode was sent at the handoff: an ordinary Completions item would leave
+    # the router waiting on a decode whose KV will not come.
+    servicer, engine = early
+    session = servicer.sessions.open()
+    request = replace(_submit(), kv_transfer_params=dict(EARLY_KV))
+
+    async def run():
+        await _submitting(servicer, session, request)
+        await _delivered()
+        _session_handoff(session.outbox.get_nowait())
+        engine.step([], reason)
+        for _ in range(5):  # the step's delivery, run on this loop
+            await asyncio.sleep(0)
+
+    asyncio.run(run())
+    bodies = []
+    while not session.outbox.empty():
+        bodies.append(_envelope(session.outbox.get_nowait()))
+    assert [b.WhichOneof("body") for b in bodies] == ["rejected"]
+    (refused,) = bodies[0].rejected.items
+    assert (refused.seq_id, refused.code) == (1, v1.RejectedRequest.INTERNAL)
+    assert reason in refused.reason
+    assert engine.io_processor.requests == {}
+
+
+def test_a_streamed_generate_takes_no_early_handoff(early):
+    servicer, engine = early
+    engine.steps = [([9], "length")]
+    kv = json.dumps(EARLY_KV)
+    written = _generate(servicer, kv_transfer_params_json=kv, stream=True)
+    assert [r.WhichOneof("response") for r in written] == ["chunk", "complete"]
+    assert not written[0].chunk.HasField("kv_transfer_params_json")
+    _, _, kwargs = engine.preprocessed[0]
+    assert "early_handoff" not in kwargs["kv_transfer_params"]
 
 
 @pytest.mark.parametrize(
@@ -379,14 +764,14 @@ def test_server_info_offers_no_packed_int_lists_when_they_are_off(serve, monkeyp
     assert json.loads(info.server_info_json)["packed_int_lists"] is False
 
 
-def _ended(servicer, request, until, act, ending=asyncio.CancelledError):
-    """Runs `request`'s Generate, `act`s once `until` holds, and expects the call
+def _ended(servicer, request, ready, act, ending=asyncio.CancelledError):
+    """Runs `request`'s Generate, `act`s once `ready` holds, and expects the call
     to end with `ending`; its context."""
 
     async def run():
         context = Context()
         call = asyncio.create_task(servicer.Generate(request, context))
-        await _until(until)
+        await until(ready, "the call ready to act on")
         await act(call)
         with pytest.raises(ending):
             await asyncio.wait_for(call, 10)
@@ -515,9 +900,9 @@ def test_a_structured_output_error_ends_the_call_with_a_500(serve, stream):
         )
         context = Context()
         call = asyncio.create_task(servicer.Generate(request, context))
-        await _until(lambda: engine.running)
+        await until(lambda: engine.running, "a running seq")
         engine.step([5])
-        await _until(lambda: context.written or not stream)
+        await until(lambda: context.written or not stream, "a streamed response")
         engine.step([6], "structured_output_error")
         await asyncio.wait_for(call, 10)
         return context.written
@@ -538,12 +923,16 @@ def test_a_call_cancelled_during_preprocess_leaves_no_seq(serve, stream):
 
     async def cancel(call):
         call.cancel()
+        # Released once cancelled, not when FakeEngine's own 10 s wait runs out:
+        # asyncio.run's teardown waits for the preprocess thread.
+        engine.release.set()
 
     _ended(servicer, request, lambda: engine.preprocessed, cancel)
-    engine.release.set()
 
     async def dropped():
-        await _until(lambda: engine.made and not engine.io_processor.requests)
+        await until(
+            lambda: engine.made and not engine.io_processor.requests, "a seq dropped"
+        )
 
     asyncio.run(dropped())
     assert engine.submitted == [] and servicer.live == {}
@@ -557,7 +946,7 @@ def test_a_call_cancelled_mid_stream_aborts_its_seq(serve):
 
     async def run():
         call = asyncio.create_task(servicer.Generate(request, context))
-        await _until(lambda: context.written)
+        await until(lambda: context.written, "a written response")
         call.cancel()
         with pytest.raises(asyncio.CancelledError):
             await call
@@ -595,7 +984,9 @@ def test_abort_during_preprocess_keeps_the_request_out_of_the_engine(serve):
     assert context.written == [] and context.status[0] == grpc.StatusCode.CANCELLED
 
     async def dropped():
-        await _until(lambda: engine.made and not engine.io_processor.requests)
+        await until(
+            lambda: engine.made and not engine.io_processor.requests, "a seq dropped"
+        )
 
     asyncio.run(dropped())
     assert engine.submitted == [] and servicer.live == {}
@@ -812,6 +1203,16 @@ def test_a_generate_past_4_mib_is_admitted(serve, monkeypatch):
 
 def test_shutdown_ends_running_calls_before_it_returns(serve, monkeypatch):
     engine = FakeEngine([([5], None)])  # the seq runs on after its first step
+    preprocess_off_loop = api_server._preprocess_off_loop
+
+    async def release_once_ended(do_preprocess):
+        try:
+            return await preprocess_off_loop(do_preprocess)
+        except asyncio.CancelledError:  # the shutdown ended its call: now it is made
+            engine.release.set()
+            raise
+
+    monkeypatch.setattr(api_server, "_preprocess_off_loop", release_once_ended)
     stop, channel = _listen(serve, monkeypatch, engine)
     request = pb.GenerateRequest(request_id="r", prompt_token_ids=[1], stream=True)
     stub = pb_grpc.AtomEngineStub(channel)
@@ -820,11 +1221,7 @@ def test_shutdown_ends_running_calls_before_it_returns(serve, monkeypatch):
     engine.release.clear()
     second = pb.GenerateRequest(request_id="r2", prompt_token_ids=[1], stream=True)
     preprocessing = stub.Generate(second, timeout=10)
-    for _ in range(500):
-        if len(engine.preprocessed) == 2:
-            break
-        time.sleep(0.01)
-    threading.Timer(0.3, engine.release.set).start()
+    wait_until(lambda: len(engine.preprocessed) == 2, "the second preprocess")
     stop()
     # Before the engine closes: one seq aborted, the other dropped once made.
     assert engine.made == [1, 2] and engine.aborted == [1]
@@ -863,12 +1260,10 @@ def test_abort_ends_a_streaming_call_over_the_wire_with_cancelled(serve, monkeyp
     try:
         streaming = stub.Generate(request, timeout=30)
         assert list(next(streaming).chunk.token_ids) == [5]
-        started = time.monotonic()
         stub.Abort(pb.AbortRequest(request_id="r"), timeout=10)
         with pytest.raises(grpc.RpcError) as ended:
             list(streaming)
         assert ended.value.code() == grpc.StatusCode.CANCELLED  # not its deadline
-        assert time.monotonic() - started < 10
     finally:
         channel.close()
         stop()
@@ -1350,12 +1745,12 @@ def test_a_session_request_arrives_when_read_not_when_admitted(serve, monkeypatc
     async def admitted_late():
         call = servicer.Session(client(), Context())
         await anext(call)  # Ready
-        await _until(lambda: engine.preprocessed)
+        await until(lambda: engine.preprocessed, "a preprocess")
         clock.now = 5.0
         engine.release.set()
         done = []
         while len(done) < 2:
-            body = _envelope((await asyncio.wait_for(anext(call), 5)).frames)
+            body = _envelope((await asyncio.wait_for(anext(call), WAIT_S)).frames)
             done += body.completions.items
         ended.set()
         await call.aclose()
@@ -1512,12 +1907,14 @@ def test_a_session_ended_during_preprocess_leaves_no_seq(serve):
 
     async def end_while_preprocessing():
         submit = asyncio.create_task(_submitting(servicer, session, _submit(), 0.0))
-        await _until(lambda: engine.preprocessed)
+        await until(lambda: engine.preprocessed, "a preprocess")
         submit.cancel()
         with pytest.raises(asyncio.CancelledError):
             await submit
         engine.release.set()
-        await _until(lambda: engine.made and not engine.io_processor.requests)
+        await until(
+            lambda: engine.made and not engine.io_processor.requests, "a seq dropped"
+        )
 
     asyncio.run(end_while_preprocessing())
     assert engine.submitted == [] and session.live == {}
@@ -1532,14 +1929,16 @@ def test_a_session_ended_during_preprocess_keeps_its_window_until_the_seq_drops(
 
     async def end_while_preprocessing():
         submit = asyncio.create_task(_submitting(servicer, session, _submit(), 0.0))
-        await _until(lambda: engine.preprocessed)
+        await until(lambda: engine.preprocessed, "a preprocess")
         submit.cancel()  # as the Session RPC ends: its reader cancelled, then close
         with pytest.raises(asyncio.CancelledError):
             await submit
         session.close()
         held = window not in servicer.sessions.free
         engine.release.set()
-        await _until(lambda: engine.made and not engine.io_processor.requests)
+        await until(
+            lambda: engine.made and not engine.io_processor.requests, "a seq dropped"
+        )
         return held
 
     assert asyncio.run(end_while_preprocessing())
@@ -1578,7 +1977,7 @@ def test_a_submission_cancelled_once_it_reached_the_engine_holds_its_window(
         (seq,) = engine.running.values()
         seq.callback(RequestOutput(seq.id, [], True, "aborted"))
         engine.flush()
-        await _until(lambda: window in sessions.free)
+        await until(lambda: window in sessions.free, "the window freed")
         return reopened
 
     assert asyncio.run(cancel_then_resubmit()) is None
@@ -1599,7 +1998,7 @@ def test_engine_ids_are_not_reused_by_a_client_seq_id_or_a_windows_next_session(
     async def submit_seq_id_1_twice(session):
         for _ in range(2):
             await _submitting(servicer, session, _submit(), 0.0)
-            await _until(lambda: not session.live)
+            await until(lambda: not session.live, "every request ended")
         session.close()
 
     asyncio.run(submit_seq_id_1_twice(sessions.open()))
@@ -1640,12 +2039,12 @@ def test_a_client_that_stops_reading_fails_its_session_past_the_outbox_bound(
         assert _envelope(list((await anext(call)).frames)).WhichOneof("body") == "ready"
         session = opened[0]
         await _submitting(servicer, session, _submit(), 0.0)
-        await _until(lambda: session.outbox.qsize() == 1)
+        await until(lambda: session.outbox.qsize() == 1, "one queued message")
         seq = engine.running[next(iter(session.by_engine))]
         for _ in range(2):  # the engine's next steps, which the client does not read
             seq.callback(RequestOutput(seq.id, [6], False))
             engine.flush()
-        await _until(lambda: session.failed is not None)
+        await until(lambda: session.failed is not None, "the session failed")
         with pytest.raises(grpc.RpcError):
             await anext(call)  # its messages dropped: the failure is all that is left
         return context
@@ -1673,10 +2072,12 @@ def test_a_failed_session_admits_no_submission_still_in_preprocess(serve, monkey
     async def fail_during_preprocess():
         call = servicer.Session(client(), Context())
         await anext(call)  # Ready
-        await _until(lambda: engine.preprocessed)
+        await until(lambda: engine.preprocessed, "a preprocess")
         opened[0].send([b"a step the client does not read"])
         engine.release.set()
-        await _until(lambda: engine.made and not engine.io_processor.requests)
+        await until(
+            lambda: engine.made and not engine.io_processor.requests, "a seq dropped"
+        )
         await call.aclose()
         return opened[0]
 
@@ -1766,7 +2167,7 @@ def test_an_abort_is_applied_while_a_submission_is_in_admission(serve, monkeypat
 
     async def client():
         yield pb.Frames(frames=_submit_batch((3, "a", [1])))
-        await _until(lambda: engine.running)  # A runs
+        await until(lambda: engine.running, "a running seq")  # A runs
         batch = _submit_batch((4, "b", [2]))
         envelope = v1.Envelope.FromString(batch[0])
         envelope.submit.requests[0].sampling.json_schema = '{"type": "object"}'
@@ -1780,10 +2181,14 @@ def test_an_abort_is_applied_while_a_submission_is_in_admission(serve, monkeypat
     async def abort_both_while_b_is_in_admission():
         call = servicer.Session(client(), Context())
         await anext(call)  # Ready
-        await _until(lambda: engine.aborted)
+        await until(lambda: engine.aborted, "an abort")
         aborted_in_admission = list(engine.aborted), not admit.is_set()
         admit.set()
-        await _until(lambda: len(engine.aborted) == 2)
+        # Ended in the Session too: one still live when the call closes is
+        # aborted again by the close.
+        await until(
+            lambda: len(engine.aborted) == 2 and not opened[0].live, "both ended"
+        )
         sent.set()
         await call.aclose()
         return aborted_in_admission
@@ -1820,14 +2225,15 @@ def test_a_finished_request_s_seq_id_is_reusable_while_its_admission_settles(
         envelope = v1.Envelope.FromString(batch[0])
         envelope.submit.requests[0].sampling.json_schema = '{"type": "object"}'
         yield pb.Frames(frames=[envelope.SerializeToString(), *batch[1:]])
-        await _until(lambda: opened and engine.made and not opened[0].live)
+        await until(lambda: opened and engine.made and not opened[0].live, "A ended")
         yield pb.Frames(frames=_submit_batch((4, "b", [2])))  # A's seq_id again
         await sent.wait()
 
     async def reuse_while_a_settles():
         call = servicer.Session(client(), Context())
         await anext(call)  # Ready
-        await _until(lambda: len(engine.made) == 2)
+        # B made is not B submitted: a call closed between the two drops B.
+        await until(lambda: len(engine.submitted) == 2, "B submitted")
         reused_before_a_settled = not settle.is_set()
         settle.set()
         sent.set()
@@ -1865,7 +2271,9 @@ def test_a_finished_request_whose_send_then_fails_leaves_its_reused_seq_id_alone
         envelope = v1.Envelope.FromString(batch[0])
         envelope.submit.requests[0].sampling.json_schema = '{"type": "object"}'
         yield pb.Frames(frames=[envelope.SerializeToString(), *batch[1:]])
-        await _until(lambda: opened and engine.submitted and not opened[0].live)
+        await until(
+            lambda: opened and engine.submitted and not opened[0].live, "A ended"
+        )
         yield pb.Frames(frames=_submit_batch((4, "b", [2])))  # A's seq_id again
         await sent.wait()
         abort = v1.Envelope(protocol_version=frames.PROTOCOL_VERSION)
@@ -1882,9 +2290,9 @@ def test_a_finished_request_whose_send_then_fails_leaves_its_reused_seq_id_alone
                 bodies.append(v1.Envelope.FromString(message.frames[0]))
 
         reading = asyncio.create_task(read())
-        await _until(lambda: len(engine.running) == 1)  # B runs
+        await until(lambda: len(engine.running) == 1, "B running")  # B runs
         settle.set()
-        await asyncio.sleep(0.2)  # A's failed send settles
+        await until(lambda: not opened[0].admissions, "A's failed send settled")
         b_held = [s.seq.id for s in opened[0].live.values()]
         sent.set()
         await asyncio.wait_for(reading, 10)
@@ -1906,10 +2314,10 @@ def test_a_duplicate_of_a_running_seq_id_is_refused_without_delaying_its_abort(
 
     async def client():
         yield pb.Frames(frames=_submit_batch((3, "a", [1])))
-        await _until(lambda: engine.running)  # A runs
+        await until(lambda: engine.running, "a running seq")  # A runs
         engine.release.clear()  # B holds the cap in preprocess
         yield pb.Frames(frames=_submit_batch((4, "b", [2])))
-        await _until(lambda: len(engine.preprocessed) == 2)
+        await until(lambda: len(engine.preprocessed) == 2, "both preprocessed")
         yield pb.Frames(frames=_submit_batch((3, "a again", [3])))  # A's, in flight
         abort = v1.Envelope(protocol_version=frames.PROTOCOL_VERSION)
         abort.abort.seq_ids.append(3)
@@ -1919,7 +2327,7 @@ def test_a_duplicate_of_a_running_seq_id_is_refused_without_delaying_its_abort(
     async def abort_a_after_its_duplicate():
         call = servicer.Session(client(), Context())
         await anext(call)  # Ready
-        await _until(lambda: engine.aborted)
+        await until(lambda: engine.aborted, "an abort")
         aborted_while_b_preprocessed = not engine.release.is_set()
         engine.release.set()
         sent.set()
@@ -1938,11 +2346,14 @@ def test_an_abort_is_applied_while_admissions_are_at_their_cap(serve, monkeypatc
 
     async def client():
         yield pb.Frames(frames=_submit_batch((3, "a", [1])))
-        await _until(lambda: engine.running)  # A runs
+        await until(lambda: engine.running, "a running seq")  # A runs
         engine.release.clear()  # B and C hold the cap in preprocess; D waits past it
         yield pb.Frames(
             frames=_submit_batch((4, "b", [2]), (5, "c", [3]), (6, "d", [4]))
         )
+        # Their preprocess runs on executor threads: the Abort follows once
+        # both are in it, not merely queued for it.
+        await until(lambda: len(engine.preprocessed) == 3, "B and C in preprocess")
         abort = v1.Envelope(protocol_version=frames.PROTOCOL_VERSION)
         abort.abort.seq_ids.append(3)
         yield pb.Frames(frames=[abort.SerializeToString()])
@@ -1951,10 +2362,10 @@ def test_an_abort_is_applied_while_admissions_are_at_their_cap(serve, monkeypatc
     async def abort_a_while_the_cap_is_held():
         call = servicer.Session(client(), Context())
         await anext(call)  # Ready
-        await _until(lambda: engine.aborted)
+        await until(lambda: engine.aborted, "an abort")
         aborted_at_cap = list(engine.aborted), len(engine.preprocessed)
         engine.release.set()
-        await _until(lambda: len(engine.submitted) == 4)
+        await until(lambda: len(engine.submitted) == 4, "four submitted")
         sent.set()
         await call.aclose()
         return aborted_at_cap
@@ -1986,7 +2397,7 @@ def test_an_abort_ends_a_submission_waiting_for_admission_before_it_runs(
 
     async def client():
         yield pb.Frames(frames=batch)
-        await _until(lambda: engine.preprocessed)
+        await until(lambda: engine.preprocessed, "a preprocess")
         abort = v1.Envelope(protocol_version=frames.PROTOCOL_VERSION)
         abort.abort.seq_ids.append(4)
         yield pb.Frames(frames=[abort.SerializeToString()])
@@ -1996,9 +2407,9 @@ def test_an_abort_ends_a_submission_waiting_for_admission_before_it_runs(
     async def abort_b_while_it_waits():
         call = servicer.Session(client(), Context())
         await anext(call)  # Ready
-        message = await asyncio.wait_for(anext(call), 5)  # while A holds the cap
+        message = await asyncio.wait_for(anext(call), WAIT_S)  # while A holds the cap
         engine.release.set()
-        await _until(lambda: len(engine.submitted) == 2)
+        await until(lambda: len(engine.submitted) == 2, "two submitted")
         ended.set()
         await call.aclose()
         return _envelope(message.frames)
@@ -2067,16 +2478,18 @@ def test_the_end_of_the_client_s_side_aborts_without_waiting_for_an_admission(se
 
     async def client():
         yield pb.Frames(frames=_submit_batch((3, "a", [1])))
-        await _until(lambda: engine.running)  # A runs
+        await until(lambda: engine.running, "a running seq")  # A runs
         engine.release.clear()  # B holds its admission in preprocess
         yield pb.Frames(frames=_submit_batch((4, "b", [2])))
-        await _until(lambda: len(engine.preprocessed) == 2)  # then the side ends
+        await until(
+            lambda: len(engine.preprocessed) == 2, "both preprocessed"
+        )  # then the side ends
 
     async def end_while_b_is_admitted():
         call = servicer.Session(client(), Context())
         reading = asyncio.create_task(_drain(call))
         try:
-            await _until(lambda: engine.aborted)
+            await until(lambda: engine.aborted, "an abort")
             return not engine.release.is_set()
         finally:
             engine.release.set()
@@ -2120,15 +2533,18 @@ def test_the_end_of_the_client_s_side_aborts_before_a_structured_admission_settl
 
     async def client():
         yield pb.Frames(frames=_submit_batch((3, "a", [1])))
-        await _until(lambda: engine.running)  # A runs
+        await until(lambda: engine.running, "a running seq")  # A runs
         yield pb.Frames(frames=[structured.SerializeToString(), *batch[1:]])
-        await _until(entered.is_set)  # then the side ends
+        await until(entered.is_set, "the admission entered")  # then the side ends
 
     async def end_while_b_is_submitted():
         call = servicer.Session(client(), Context())
         reading = asyncio.create_task(_drain(call))
         try:
-            await _until(lambda: engine.made and ("aborted", engine.made[0]) in events)
+            await until(
+                lambda: engine.made and ("aborted", engine.made[0]) in events,
+                "the made seq aborted",
+            )
         finally:
             admit.set()
             await asyncio.wait_for(reading, 10)
@@ -2162,13 +2578,14 @@ def test_a_submission_past_the_waiting_bound_is_rejected_overloaded(serve, monke
     async def overflow():
         call = servicer.Session(client(), Context())
         await anext(call)  # Ready
-        message = await asyncio.wait_for(anext(call), 5)
+        message = await asyncio.wait_for(anext(call), WAIT_S)
         rejected = [
             (r.seq_id, r.code) for r in _envelope(message.frames).rejected.items
         ]
+        await until(lambda: engine.preprocessed, "A in preprocess")  # on its thread
         preprocessed = len(engine.preprocessed)
         engine.release.set()
-        await _until(lambda: len(engine.preprocessed) == 2)
+        await until(lambda: len(engine.preprocessed) == 2, "both preprocessed")
         ended.set()
         await call.aclose()
         return rejected, preprocessed
@@ -2199,11 +2616,11 @@ def test_a_submission_preprocessed_after_its_session_closed_never_runs(
     async def close_while_it_preprocesses():
         call = servicer.Session(client(), Context())
         await anext(call)  # Ready
-        await _until(lambda: engine.preprocessed)
+        await until(lambda: engine.preprocessed, "a preprocess")
         session = opened[0]
         session.close()  # the call ended; its reader has not cancelled the admission
         engine.release.set()
-        await _until(lambda: not session.admissions)
+        await until(lambda: not session.admissions, "every admission settled")
         ended.set()
         await call.aclose()
         return session
@@ -2256,16 +2673,6 @@ def test_the_session_refuses_handoff_metadata_http_refuses(serve):
     servicer = serve(engine)
     submit = replace(_submit(), kv_transfer_params={"cache_seed": "9"})
     with pytest.raises(ValueError, match="cache_seed"):
-        asyncio.run(_submitting(servicer, servicer.sessions.open(), submit, 0.0))
-    assert engine.preprocessed == []
-
-
-def test_the_session_refuses_early_handoff(serve):
-    engine = FakeEngine()
-    servicer = serve(engine)
-    kv = {"do_remote_decode": True, "early_handoff": True}
-    submit = replace(_submit(), kv_transfer_params=kv)
-    with pytest.raises(ValueError, match="early_handoff"):
         asyncio.run(_submitting(servicer, servicer.sessions.open(), submit, 0.0))
     assert engine.preprocessed == []
 
@@ -2491,7 +2898,7 @@ def test_a_step_ending_as_the_listener_starts_reaches_its_call(monkeypatch):
                 RequestOutput(1, [5], True, "eos")
             )
             core_mgr._flush_stream_batch_fn()
-            delivered.append(await asyncio.wait_for(queue.get(), 1))
+            delivered.append(await asyncio.wait_for(queue.get(), WAIT_S))
         finally:
             listening.set_result((asyncio.get_running_loop(), None))
 

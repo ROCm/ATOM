@@ -74,10 +74,11 @@ impl PlanLoads {
                 prefill,
                 decode,
                 prefill_tokens,
+                decode_tokens,
                 ..
             } => Self::Pair {
                 prefill: load(prefill).with_prefill_tokens(*prefill_tokens),
-                decode: load(decode),
+                decode: load(decode).with_decode_tokens(*decode_tokens),
             },
         }
     }

@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """Checkpoint -> parameter loading, with no GPU or AITER dependency.
 
 `load_model` in `loader.py` is a thin wrapper that binds the host-specific
 callables below and then runs post-processing; everything that decides *which*
 checkpoint tensor lands in *which* parameter lives here.  The split exists so
-this logic is unit-testable on a plain CPU runner — the unit-test gate has no
+this logic is unit-testable on a plain CPU runner — the CPU unit suite has no
 AITER build, and `loader.py` imports AITER at module level.
 """
 
@@ -107,6 +108,26 @@ def _one_omp_thread() -> None:
     set_num_threads.argtypes = [ctypes.c_int]
     set_num_threads.restype = None
     set_num_threads(1)
+
+
+def _release_pinned_staging() -> None:
+    """Return torch's unused cached pinned host blocks to the OS.
+
+    `ExpertStagingPool` stages the batched MoE load in pinned host memory,
+    which torch's caching host allocator keeps once the pool drops it, for the
+    life of the process. Pinned host memory is a KFD userptr range the kernel
+    may still migrate or reclaim, and each such event evicts all of this
+    process's GPU queues. Called once the whole load is written.
+
+    `torch._C._host_emptyCache()` frees every unused cached pinned block in the
+    process, not only the loader's (blocks still in use are untouched). It is
+    the private call because `torch.accelerator.empty_host_cache` is not in the
+    torch the release image pins. No `suppress`: a release that fails silently
+    would hide a leak of tens of GiB a rank.
+    """
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+        torch._C._host_emptyCache()
 
 
 def load_weights_into_model(
@@ -385,6 +406,9 @@ def load_weights_into_model(
             for takes, loaded in groups:
                 _load(lambda n, takes=takes: _wanted(n) and takes(rewritten[n]))
                 loaded()
+        # Only now, after the last group: `_load` runs once per group, and a
+        # release there would just pin the next group's staging again.
+        _release_pinned_staging()
         loaded_weights_record = dispatcher.loaded_weights_record
         dropped_ckpt_keys = dispatcher.dropped_ckpt_keys
         dtype_mismatches = dispatcher.dtype_mismatches

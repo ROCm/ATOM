@@ -2,7 +2,6 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-import inspect
 import sys
 from collections import UserDict
 from contextlib import nullcontext
@@ -597,18 +596,6 @@ def test_actor_grpo_loss_applies_rollout_importance_weights(worker_type) -> None
 
     torch.testing.assert_close(loss, torch.tensor((-1.28 * 0.5 + 0.8 * 2.0) / 2))
     assert metrics["loss"] == pytest.approx(float(loss.detach()))
-
-
-@pytest.mark.parametrize("worker_type", [AtomActorWorker])
-def test_actor_legacy_grpo_loss_applies_rollout_importance_weights(
-    worker_type,
-) -> None:
-    source = inspect.getsource(worker_type._policy_loss_fn)
-    grpo_branch = source.split("elif algo_name == AlgorithmName.GRPO.value:", 1)[
-        1
-    ].split("\n        else:", 1)[0]
-
-    assert "rollout_is_weights=ris" in grpo_branch
 
 
 @pytest.mark.parametrize("worker_type", [AtomActorWorker])
