@@ -5713,6 +5713,13 @@ class ModelRunner:
             if "ATOM_TOKEN_GRAPH_SIZES" in os.environ
             else PP_PREFILL_TOKEN_GRAPH_SIZES
         )
+        relay = getattr(self, "pp_aux_relay", None)
+        if relay is not None:
+            # A replay runs no capture hook: the relay's captures write where
+            # the recording baked them.
+            limit = self.warmup_max_tokens()
+            rows = max((n for n in buckets if 0 < n <= limit), default=0)
+            relay.reserve(rows, self.device, self.config.torch_dtype)
         start = time.time()
         torch.cuda.synchronize()
         reserved = torch.cuda.memory_reserved()
@@ -5733,6 +5740,8 @@ class ModelRunner:
             gc.enable()
             self._token_graph_variant = None
             self._select_forward_vars(home)
+            if relay is not None:
+                relay.discard()
         torch.cuda.synchronize()
         # The recordings ran the model for real: take back what they wrote
         # into the cache before the first request is admitted.
