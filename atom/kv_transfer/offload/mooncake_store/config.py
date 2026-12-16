@@ -230,6 +230,13 @@ def store_draft_window(config: Any) -> DraftReadWindow | None:
     ATOM_MOONCAKE_STORE_DRAFT_WINDOW is off. Raises ValueError where it cannot run."""
     if not envs.ATOM_MOONCAKE_STORE_DRAFT_WINDOW:
         return None
+    dspark = getattr(config, "dspark", None)
+    if getattr(dspark, "draft_window_state", False):
+        raise ValueError(
+            "ATOM_MOONCAKE_STORE_DRAFT_WINDOW splits the draft rows out of the "
+            "target's KV blocks; draft_window_state keeps the draft window as "
+            "per-request state instead, so the two cannot run together"
+        )
     layout = offcfg.select_offload_layout(config)
     if layout != "m3":
         raise ValueError(

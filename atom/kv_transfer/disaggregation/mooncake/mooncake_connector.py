@@ -549,9 +549,6 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
     def supports_pd_admission(self) -> bool:
         return not self.is_producer
 
-    def bind_block_manager(self, block_manager: Any) -> None:
-        self._block_manager = block_manager
-
     def _receive_prefix(
         self, seq, num_cached_blocks: int, geometry: tuple[int, int] | None
     ) -> tuple[int, int]:
@@ -1144,7 +1141,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
     def bind_block_manager(self, block_manager: Any) -> None:
         """Bound the rule by what the allocator can actually hand out: its
         usable pages (a checkpoint-enabled pool reserves a null block that
-        `num_kvcache_blocks` still counts) and its live state slots."""
+        `num_kvcache_blocks` still counts) and its live state slots. A producer
+        also reads V off its draft-row marks (`draft_rows_from`)."""
+        self._block_manager = block_manager
         if not self._speculative:
             return
         self._pool_pages = int(block_manager.kv.num_usable_blocks)

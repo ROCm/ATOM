@@ -5527,12 +5527,16 @@ def _draft_config(*, pp=2, tp=1, window=DRAFT_WINDOW, **fields):
     config.speculative_config = SimpleNamespace(
         method="dspark",
         use_dspark=lambda: True,
+        num_speculative_tokens=7,
         draft_model_hf_config=SimpleNamespace(
             architectures=["DSparkMiniMaxDraftModel"],
             model_type="minimax_m3",
             sliding_window=window,
         ),
     )
+    # The split needs the draft's KV in the target's blocks: no draft-window state.
+    config.dspark = SimpleNamespace(draft_window_state=False)
+    config.kv_cache_block_size = getattr(config, "kv_cache_block_size", 128)
     return config
 
 
@@ -6446,4 +6450,23 @@ def test_profile_lines_time_the_draft_objects_apart(
         " draft_puts=1 draft_put_keys=4 draft_put_bytes=48"
         " draft_save_exists=1 draft_save_held_chunks=0"
         " draft_gets=1 draft_get_keys=4 draft_get_bytes=48"
+    )
+
+
+def test_draft_window_split_refuses_draft_window_state(cluster, draft_window):
+    # The split takes the draft rows out of the target's blocks; a draft window
+    # kept as per-request state has none there, so the two refuse together.
+    config = _draft_config(pp=2)
+    config.dspark = SimpleNamespace(draft_window_state=True)
+    with pytest.raises(ValueError, match="draft_window_state"):
+        MooncakeStoreOffloadScheduler(config)
+
+
+def test_draft_window_split_logs_its_boot_line(cluster, draft_window, caplog):
+    with caplog.at_level(logging.INFO, logger="atom"):
+        MooncakeStoreOffloadScheduler(_draft_config(pp=2))
+    assert any(
+        "Mooncake Store draft window split: window=" in r.getMessage()
+        and "draft_ranks=[1]" in r.getMessage()
+        for r in caplog.records
     )

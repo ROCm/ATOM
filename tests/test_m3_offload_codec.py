@@ -149,7 +149,9 @@ def test_split_codecs_partition_regions_by_draft_namespace(monkeypatch):
         ]
     )
     transfer.set_block_count(4)
-    config = SimpleNamespace(hf_config=SimpleNamespace(model_type="minimax_m3"))
+    config = SimpleNamespace(
+        hf_config=SimpleNamespace(model_type="minimax_m3"), speculative_config=None
+    )
     full = build_mooncake_codec(config, {}, transfer, 4, permit_per_request_state=False)
     assert build_mooncake_draft_codec(config, transfer, 4) is None  # off
     assert mooncake_codec_id(config) == "m3-page-regions"

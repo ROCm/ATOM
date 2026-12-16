@@ -680,7 +680,7 @@ def scheduler_connector(
         )
     )
     # The scheduler binds its block manager; none of these marks a block.
-    connector.bind_block_manager(SimpleNamespace(draft_rows_from=lambda seq: 0))
+    connector._block_manager = SimpleNamespace(draft_rows_from=lambda seq: 0)
     return connector
 
 

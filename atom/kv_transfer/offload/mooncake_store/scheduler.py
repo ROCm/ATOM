@@ -762,6 +762,12 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
             draft_window=store_draft_window(config),
             draft_ranks=draft_ranks(config),
         )
+        if store_lookup.draft_window is not None:
+            logger.info(
+                "Mooncake Store draft window split: window=%d draft_ranks=%s",
+                store_lookup.draft_window.window,
+                list(store_lookup.draft_ranks),
+            )
         super().__init__(
             config,
             store_cfg=cfg,
