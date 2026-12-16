@@ -33,6 +33,7 @@ so the structure cannot be bypassed through a text rule.
 import itertools
 import json
 import re
+from urllib.parse import unquote
 
 from atom.structured_output.dsml_grammar import _LITERALS, _NAME_MAPS
 
@@ -77,7 +78,7 @@ def _pointer(ref, root: dict):
     if not isinstance(ref, str) or not ref.startswith("#/"):
         return None
     node = root
-    for part in ref[2:].split("/"):
+    for part in unquote(ref[2:]).split("/"):  # a URI fragment, as it resolves
         part = part.replace("~1", "/").replace("~0", "~")
         if not isinstance(node, dict) or part not in node:
             return None

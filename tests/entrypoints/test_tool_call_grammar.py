@@ -270,6 +270,24 @@ def test_refs_into_the_parameters_resolve_against_the_parameters(params, good, b
     assert not feed(m, HEAD + arg("node", bad, kind="object"))
 
 
+def test_a_ref_is_percent_decoded_as_the_safety_check_reads_it():
+    """A URI fragment: ``n%20m`` names ``n m``, and ``x%25`` names ``x%``,
+    never a node the safety check did not read (``x%25``'s ``$defs`` of 5)."""
+    params = {
+        "type": "object",
+        "properties": {
+            "v": {"$ref": "#/$defs/n%20m"},
+            "w": {"$ref": "#/x%25"},
+        },
+        "$defs": {"n m": {"type": "integer"}},
+        "x%": {},
+        "x%25": {"type": "number", "$defs": 5},
+    }
+    good = HEAD + arg("v", "3", "number") + arg("w", "w") + END_CALL
+    assert feed(matcher([tool(params)]), good)
+    assert not feed(matcher([tool(params)]), HEAD + arg("v", "x"))
+
+
 @pytest.mark.parametrize(
     "schema, good, bad",
     [
