@@ -120,8 +120,9 @@ def sort_router_topk() -> None:
     order, so the routing probabilities of a log-prob or reference forward
     change in their last bits between two identical calls; MoE amplifies that
     (Qwen3-30B-A3B: 85% of token log-probs differ, by 0.03 on average). Under
-    ``enable_grad`` nothing here records a graph: the logits of a no-grad
-    forward do not require grad.
+    ``enable_grad`` nothing here records a graph: logits that still require
+    grad, because a caller computed them before entering ``no_grad``, are
+    detached first.
     """
     from megatron.core.transformer.moe import router
 
