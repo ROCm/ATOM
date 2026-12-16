@@ -1005,14 +1005,17 @@ def test_native_override_is_not_ignored_by_other_trainers(trainer, field):
 
 
 @pytest.mark.parametrize(
-    ("given", "spelled"),
+    ("given", "spelled", "generation"),
     [
-        ("Megatron_Native", "megatron_native"),
-        ("megatron-native", "megatron_native"),
-        ("FSDP2", "fsdp2"),
+        ("Megatron_Native", "megatron_native", "vllm"),
+        ("megatron-native", "megatron_native", "vllm"),
+        ("FSDP2", "fsdp2", "vllm"),
+        ("fsdp", "fsdp2", "vllm"),
+        ("FSDP", "fsdp2", "vllm"),
+        ("megatron_native", "megatron_native", "VLLM"),
     ],
 )
-def test_the_training_backend_is_spelled_one_way(given, spelled):
+def test_the_training_backend_is_spelled_one_way(given, spelled, generation):
     from dataclasses import replace
 
     from atomrl.algorithms.score_centering import validate_score_centering
@@ -1020,6 +1023,7 @@ def test_the_training_backend_is_spelled_one_way(given, spelled):
     from atomrl.core.types import TrainingBackend
 
     assert PolicyConfig(training_backend=given).training_backend == spelled
+    assert PolicyConfig(generation_backend=generation).generation_backend == "vllm"
     assert (
         PolicyConfig(training_backend=TrainingBackend.MEGATRON_NATIVE).training_backend
         == "megatron_native"
@@ -1031,7 +1035,9 @@ def test_the_training_backend_is_spelled_one_way(given, spelled):
     cfg.policy.generation.vllm_cfg.transport = "ray_http"
     cfg.controller.ray.enabled = True
     cfg.algorithm.score_centering = ScoreCenteringConfig(enabled=True)
-    cfg.policy = replace(cfg.policy, training_backend=given)
+    cfg.policy = replace(
+        cfg.policy, training_backend=given, generation_backend=generation
+    )
     validate_score_centering(cfg)
 
 
