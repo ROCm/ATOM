@@ -70,10 +70,12 @@ def mla_landing_configured(config) -> bool:
     """Whether a Mooncake connector with ``config`` gets an MLA landing pool.
 
     ``config`` holds one Mooncake connector's ``kv_transfer_config`` (see
-    ``KVConnectorFactory.kv_budget_reserve_bytes``). Only a ``kv_consumer``
-    running DCP on a plain MLA model (``plain_mla_model``) lands. The reserve
-    and the allocation in ``register_kv_caches`` both ask this, so no pool
-    goes unreserved.
+    ``KVConnectorFactory.kv_budget_reserve_bytes``). This is the plain-MLA
+    gate: a ``kv_consumer`` running DCP on a plain MLA model
+    (``plain_mla_model``). A Kimi-K3 DCP decode lands through
+    ``kimi_mla_landing_configured`` instead. The reserve and the allocation in
+    ``register_kv_caches`` both ask ``landing_spec``, which admits either, so
+    no pool goes unreserved.
     """
 
     return bool(
