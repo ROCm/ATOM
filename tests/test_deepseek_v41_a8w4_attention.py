@@ -44,7 +44,7 @@ def api():
             "get_mla_sparse_prefill_v41_backend": Mock(return_value="opus"),
             "native_group32_runs_bf16": Mock(return_value=False),
             "mla_sparse_prefill_v41": Mock(side_effect=lambda *a, **kw: kw["out"]),
-            "_asm_sparse_prefill_v41": Mock(),
+            "mla_sparse_prefill_v41_fused": Mock(),
         },
     )
 
@@ -306,7 +306,7 @@ def test_the_asm_entry_gets_every_source_in_its_own_order(api):
     out_scale = torch.empty(
         rows, groups, heads * dim // groups // 32, dtype=torch.float8_e8m0fnu
     )
-    asm = api["_asm_sparse_prefill_v41"]
+    asm = api["mla_sparse_prefill_v41_fused"]
     result = api["sparse_attn_v41_a8w4_qo"](
         query,
         pool,

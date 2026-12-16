@@ -25,9 +25,9 @@ from aiter.ops.fused_norm_rope_attn_rope_cast import (
     is_fused_norm_rope_attn_rope_cast_supported,
 )
 from aiter.ops.mla_sparse_prefill import (
-    _asm_sparse_prefill_v41,
     get_mla_sparse_prefill_v41_backend,
     mla_sparse_prefill_v41,
+    mla_sparse_prefill_v41_fused,
 )
 
 from atom.model_ops.blockscale_kernels.quantization import FP8_DTYPE
@@ -427,7 +427,7 @@ def sparse_attn_v41_a8w4_qo(
         positions = positions[:rows]
     values = out.view(rows, heads, dim)
     scales = out_scale.view(rows, heads, dim // 32)
-    _asm_sparse_prefill_v41(
+    mla_sparse_prefill_v41_fused(
         query,
         rope.cos_cache,
         rope.sin_cache,
