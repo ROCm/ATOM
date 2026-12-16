@@ -865,7 +865,7 @@ def test_dp_moe_original_schedule_preserves_outputs(
     layer = SimpleNamespace(
         dp_size=2,
         moe_parallel_config=SimpleNamespace(
-            use_all2all_kernels=False, dp_logical_ratio=1, pcp_merge=False
+            use_all2all_kernels=False, dp_logical_ratio=1, pcp_merge=False, dwdp=False
         ),
         quant_method=SimpleNamespace(
             select_experts=select_experts, routed_rows_wire=None
