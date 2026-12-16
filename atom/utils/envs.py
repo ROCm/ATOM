@@ -1235,6 +1235,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # this aiter's GEMM2 builder serves it. Default on; "0" keeps production's
     # launches (and the MoE front then runs the shared down itself).
     "ATOM_M3_MOE_TAIL_LAUNCH": lambda: _flag_env("ATOM_M3_MOE_TAIL_LAUNCH", "1"),
+    # ... and where that launch stands against the shared expert's side stream.
+    # "ar" (default): a tail whose addend needs the stream join keeps
+    # production's two launches (GEMM2, then the join and the all-reduce).
+    # "first": the join in front of the one launch (GEMM2 behind it). "none":
+    # no join in a recorded decode graph; the launch waits for the addend's
+    # rows itself (the data is its own flag), the step's last layer joins.
+    "ATOM_M3_MOE_TAIL_JOIN": lambda: (
+        os.getenv("ATOM_M3_MOE_TAIL_JOIN", "ar").strip().lower() or "ar"
+    ),
     # MiniMax-M3 MoE front launch (`mf`): the K splits of its shared gate_up, i.e.
     # the sum order of the production kernel it stands in for. 4 (default):
     # split-K 4; 8: the stream kernel's 8 K waves (the 12-08 rebase's aiter runs
