@@ -11,8 +11,11 @@ these tests; nothing here skips for it.
 over pytest-xdist workers, one GPU each (the worker's HIP_VISIBLE_DEVICES,
 set where xdist starts it): what CI runs. `run_gpu_unit_tests.sh multi_gpu`
 runs the `multi_gpu(n)` tests in one process that sees every GPU; CI does not
-run them for now. The `multi_gpu` and `arch` markers are registered in
-pyproject.toml and acted on here.
+run them for now. `run_gpu_unit_tests.sh exclusive_host` runs the
+`exclusive_host` tests -- timing that CPU contention skews -- in one process,
+once nothing else runs on the host: CI's step after the parallel suites. The
+`multi_gpu`, `arch` and `exclusive_host` markers are registered in
+pyproject.toml; the scripts select on the last.
 """
 
 import pytest

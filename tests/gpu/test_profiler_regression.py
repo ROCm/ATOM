@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 
+import pytest
 import torch
 from torch import nn
 
@@ -222,6 +223,10 @@ def _analyze_trace(trace):
 class TestProfilerRegression:
     """Regression tests for profiler overhead on HIP graph replay."""
 
+    # Occupancy is how promptly the host thread relaunches the graph: with the
+    # host's CPUs shared (the other GPU workers, the compile-only suite) it
+    # fell to 51-58%, a contention a regression cannot be told apart from.
+    @pytest.mark.exclusive_host
     def test_hipgraph_replay_occupancy(self):
         """HIP graph replay should have >90% GPU occupancy under profiler."""
         device = "cuda:0"
