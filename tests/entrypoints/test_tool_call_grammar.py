@@ -1100,6 +1100,20 @@ def test_tool_parameters_the_grammar_cannot_read_stay_unconstrained(
                 },
             },
         },
+        # The root's own $id, and a property named $id, rebase no ref under them.
+        {
+            "$id": "urn:t",
+            "type": "object",
+            "properties": {"a": {"$ref": "#/$defs/A"}},
+            "$defs": {"A": {"type": "string"}},
+        },
+        {
+            "type": "object",
+            "properties": {
+                "$id": {"type": "object", "properties": {"b": {"$ref": "#/$defs/A"}}}
+            },
+            "$defs": {"A": {"type": "string"}},
+        },
         # zod's draft-07 tag: nothing the grammar reads differs.
         {
             "$schema": "http://json-schema.org/draft-07/schema#",
