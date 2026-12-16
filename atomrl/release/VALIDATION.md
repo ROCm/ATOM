@@ -31,7 +31,7 @@ and 261209b all have Triton `3.9.0+amd.rocm7.2.0.git24d5394c` with identical
 SHA-256 hashes of the installed Triton `RECORD` text after CRLF to LF conversion
 (`72760d267bda4564e8f6f83c17bb900ee97395c853ea4b4e5268696bc14f8e17`).
 On 2026-12-15, a CPU-only container started from 261209b ran the two
-AITER pip commands from the release Dockerfile at `a8fe06213f`, with
+AITER pip commands from `docker/Dockerfile.release` in this change, with
 `AITER_USE_SYSTEM_TRITON=1` and the pinned checkout already present.
 The installer reported that it kept the system Triton. Before and after the
 editable install, the version and normalized hash matched the base above.

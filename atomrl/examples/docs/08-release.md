@@ -109,8 +109,8 @@ inherit**:
   yet; drop this once it is.
 
 Both are inert on ATOM builds that predate the corresponding field. What the failures
-look like and why is in the comments of
-[`release/versions.env`](../../release/versions.env).
+look like and why is in
+[`release/VALIDATION.md`](../../release/VALIDATION.md).
 
 Sleep is **not** pinned: it follows ATOM's own default, which releases the rollout's
 weights, graphs and KV pool. AtomRL used to force `sleep_keeps_memory_resident=true`
