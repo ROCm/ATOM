@@ -46,7 +46,10 @@ logger = logging.getLogger("atom")
 
 
 def gluon_takes_pool_dtype_q(
-    head_size: int, block_size: int, kv_dtype: torch.dtype
+    head_size: int,
+    block_size: int,
+    kv_dtype: torch.dtype,
+    window_left: int = -1,
 ) -> bool:
     """Whether aiter's Gluon gate accepts this read with q in ``kv_dtype``.
 
@@ -54,8 +57,9 @@ def gluon_takes_pool_dtype_q(
     (``unified_attention_gluon_supported``) with what the read fixes, as
     `DSparkGQABlockAttention.__call__` passes it: q and the pool in
     ``kv_dtype``, the pool's head and entry sizes, a FLASH-layout (unshuffled)
-    pool, one query row per sequence, and no softcap, ALiBi slopes or qq bias.
-    An aiter without the gate leaves q uncast and says so.
+    pool, one query row per sequence, a sliding window where the read has one
+    (``window_left >= 0``), and no softcap, ALiBi slopes or qq bias. An aiter
+    without the gate leaves q uncast and says so.
     """
     supported = getattr(ua, "unified_attention_gluon_supported", None)
     if supported is None:
@@ -64,20 +68,21 @@ def gluon_takes_pool_dtype_q(
             "the DSpark block read keeps q in bf16 over an fp8 pool"
         )
         return False
-    return bool(
-        supported(
-            q_dtype=kv_dtype,
-            kv_cache_dtype=kv_dtype,
-            head_size=head_size,
-            block_size=block_size,
-            head_size_v=head_size,
-            shuffled_kv_cache=False,
-            softcap=0.0,
-            use_alibi_slopes=False,
-            use_qq_bias=False,
-            all_decode=True,
-        )
-    )
+    kwargs = {
+        "q_dtype": kv_dtype,
+        "kv_cache_dtype": kv_dtype,
+        "head_size": head_size,
+        "block_size": block_size,
+        "head_size_v": head_size,
+        "shuffled_kv_cache": False,
+        "softcap": 0.0,
+        "use_alibi_slopes": False,
+        "use_qq_bias": False,
+        "all_decode": True,
+    }
+    if window_left >= 0:
+        kwargs["sliding_window"] = True
+    return bool(supported(**kwargs))
 
 
 def _check_pool(read, k_cache, v_cache) -> None:
@@ -132,6 +137,9 @@ class DSparkGQABlockAttention:
     Built once per deployment, for the pool it reads: ``num_kv_heads`` K and
     V heads per rank of ``head_size``, entries of ``block_size`` tokens,
     stored in ``kv_dtype``. The folded block comes with each call's q.
+    ``window_left`` (default -1) limits each row to keys no earlier than that
+    many positions before it, for a sliding-window draft; ``num_heads`` and
+    ``block_rows`` describe the folded block a caller passes.
     """
 
     def __init__(
@@ -144,6 +152,9 @@ class DSparkGQABlockAttention:
         block_size: int,
         kv_dtype: torch.dtype,
         softmax_scale: float,
+        num_heads: int | None = None,
+        block_rows: int | None = None,
+        window_left: int = -1,
     ):
         self._ua = ua.unified_attention
         # What aiter picks its kernel and split config from. A heuristic, not a
@@ -155,9 +166,12 @@ class DSparkGQABlockAttention:
         self.block_size = block_size
         self.kv_dtype = kv_dtype
         self.softmax_scale = softmax_scale
+        self.num_heads = num_heads
+        self.block_rows = block_rows
+        self.window_left = window_left
         # Whether a read casts q to the pool's dtype.
         self.casts_q = kv_dtype.itemsize == 1 and gluon_takes_pool_dtype_q(
-            head_size, block_size, kv_dtype
+            head_size, block_size, kv_dtype, window_left
         )
         # q's descale when it is cast: the cast is a plain one, so 1.0.
         self._q_descale = torch.ones(1, dtype=torch.float32, device=device)
@@ -205,7 +219,7 @@ class DSparkGQABlockAttention:
             max_seqlen_k=self.max_model_len,
             softmax_scale=self.softmax_scale,
             causal=True,
-            window_size=(-1, -1),
+            window_size=((-1, -1) if self.window_left < 0 else (self.window_left, 0)),
             block_table=block_tables,
             softcap=0,
             q_descale=self._q_descale if quantized else None,
