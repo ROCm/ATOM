@@ -21,8 +21,12 @@ from atomrl.algorithms.dapo import DAPOAlgorithm
 from atomrl.algorithms.grpo import GRPOAlgorithm
 from atomrl.algorithms.kl_controller import FixedKLController, apply_kl_penalty
 from atomrl.algorithms.opd import OPDAlgorithm
-from atomrl.core.config import AtomRLConfig
+from atomrl.algorithms.rollout_correction import (
+    compute_rollout_correction_and_add_to_batch,
+)
+from atomrl.core.config import AtomRLConfig, RolloutCorrectionConfig
 from atomrl.core.protocol import DataProto
+from atomrl.trainer.metric_utils import compute_data_metrics
 from atomrl.workers.actor_worker import AtomActorWorker
 
 # Row 0 is right-padded, row 1 left-padded.
@@ -101,6 +105,43 @@ def _actor(tensors: dict) -> list[torch.Tensor]:
     return [loss]
 
 
+def _metrics_tensors() -> dict[str, torch.Tensor]:
+    return {
+        "old_log_probs": OLD_LOGP.clone(),
+        "advantages": torch.tensor([[0.3, 1.0, -0.5, 0.8], [2.0, 0.1, 1.2, -0.7]]),
+        "returns": torch.tensor([[0.0, 1.0, 1.0, 3.0], [-2.0, 0.0, -1.0, -1.0]]),
+        "values": VALUES.clone(),
+    }
+
+
+def _metrics(tensors: dict) -> list[torch.Tensor]:
+    metrics = compute_data_metrics(DataProto(tensors=tensors), use_critic=True)
+    # The length metrics count tokens and do not read the response tensors.
+    keys = sorted(k for k in metrics if k.startswith("critic/"))
+    assert keys
+    return [torch.tensor([metrics[k] for k in keys])]
+
+
+# Position 0 of row 1 (attention column 1) is far off the old log-prob.
+_ROLLOUT_LOGP = OLD_LOGP + torch.tensor([[0.0, 0.0, 0.0, 0.0], [-2.0, 0.0, 0.0, 0.0]])
+_REJECT = RolloutCorrectionConfig(
+    rollout_is="token", rollout_rs="token_k2", rollout_rs_threshold=0.5
+)
+
+
+def _correction_tensors() -> dict[str, torch.Tensor]:
+    return {"old_log_probs": OLD_LOGP.clone(), "rollout_log_probs": _ROLLOUT_LOGP}
+
+
+def _correction(tensors: dict) -> list[torch.Tensor]:
+    batch = DataProto(tensors=tensors)
+    compute_rollout_correction_and_add_to_batch(batch, _REJECT)
+    t = batch.tensors
+    # The rejections are written back into the mask the batch carries.
+    mask = t["response_mask"] if "response_mask" in t else t["attention_mask"][:, 1:]
+    return [mask, t["rollout_is_weights"]]
+
+
 SITES: dict[str, tuple[Callable[[], dict], Callable[[dict], list]]] = {
     "grpo": (_policy_tensors, _grpo),
     "dapo": (_policy_tensors, _dapo),
@@ -108,6 +149,8 @@ SITES: dict[str, tuple[Callable[[], dict], Callable[[dict], list]]] = {
     "kl_penalty": (_kl_tensors, _kl),
     "gae": (_gae_tensors, _gae),
     "actor_worker": (_policy_tensors, _actor),
+    "data_metrics": (_metrics_tensors, _metrics),
+    "rollout_correction": (_correction_tensors, _correction),
 }
 
 
@@ -135,6 +178,18 @@ def test_fallback_drops_column_0_of_the_attention_mask(site: str) -> None:
     assert not _close(aligned, last_dropped)
 
 
+def test_rollout_correction_rejects_into_the_aligned_columns() -> None:
+    tensors = _correction_tensors() | {"attention_mask": ATTENTION_MASK.clone()}
+    batch = DataProto(tensors=tensors)
+
+    compute_rollout_correction_and_add_to_batch(batch, _REJECT)
+
+    # Row 1's response position 0 is token 1: its rejection clears attention
+    # column 1, and column 0 keeps its flag.
+    expected = torch.tensor([[1, 1, 1, 1, 0], [0, 0, 1, 1, 1]])
+    assert torch.equal(batch.tensors["attention_mask"], expected)
+
+
 def test_helper_widths() -> None:
     from atomrl.algorithms.advantage_estimators import (
         _response_mask_from_batch,
@@ -145,6 +200,11 @@ def test_helper_widths() -> None:
     # The width comes from the log-probs, or from the caller.
     assert torch.equal(aligned_response_mask(tensors), ATTENTION_MASK[:, 1:])
     assert torch.equal(aligned_response_mask(tensors, 3), ATTENTION_MASK[:, 2:])
+    # Token-level advantages give the width; sequence-level ones do not.
+    adv = {"attention_mask": ATTENTION_MASK, "advantages": VALUES}
+    assert torch.equal(aligned_response_mask(adv), ATTENTION_MASK[:, 1:])
+    seq = {"attention_mask": ATTENTION_MASK, "advantages": torch.ones(2)}
+    assert torch.equal(aligned_response_mask(seq), ATTENTION_MASK)
     # A mask already as wide as the response tensors is left as it is.
     narrow = {"attention_mask": ATTENTION_MASK[:, 1:], "log_probs": LOGP}
     assert torch.equal(aligned_response_mask(narrow), ATTENTION_MASK[:, 1:])

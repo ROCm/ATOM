@@ -78,7 +78,14 @@ def _masked_whiten(values: Tensor, mask: Tensor, shift_mean: bool = True) -> Ten
 
 
 # Response-aligned tensors whose width the attention mask fallback aligns to.
-_RESPONSE_TENSORS = ("log_probs", "old_log_probs", "ref_log_probs", "values")
+_RESPONSE_TENSORS = (
+    "log_probs",
+    "old_log_probs",
+    "ref_log_probs",
+    "advantages",
+    "returns",
+    "values",
+)
 
 
 def aligned_response_mask(
@@ -90,8 +97,9 @@ def aligned_response_mask(
     advantages, values, returns) are ``[B, S-1]``, and their column t is token
     t + 1. The fallback keeps the attention mask's last ``width`` columns, which
     drops column 0; a mask already ``width`` wide is returned as it is. ``width``
-    defaults to that of the batch's log-probs or values; with neither, the
-    attention mask is returned whole. The dtype is left to the caller.
+    defaults to that of the batch's token-level log-probs, advantages, returns
+    or values; with none of them, the attention mask is returned whole. The
+    dtype is left to the caller.
     """
     if "response_mask" in tensors:
         return tensors["response_mask"]
@@ -99,7 +107,11 @@ def aligned_response_mask(
     if mask is None:
         return None
     if width is None:
-        widths = (tensors[k].shape[-1] for k in _RESPONSE_TENSORS if k in tensors)
+        widths = (
+            tensors[k].shape[-1]
+            for k in _RESPONSE_TENSORS
+            if k in tensors and tensors[k].dim() > 1
+        )
         width = next(widths, mask.shape[-1])
     return mask[..., -width:]
 

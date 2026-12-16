@@ -44,6 +44,7 @@ from typing import Any
 import torch
 from torch import Tensor
 
+from atomrl.algorithms.advantage_estimators import aligned_response_mask
 from atomrl.core.config import AtomRLConfig, QuantizationConfig, RolloutCorrectionConfig
 from atomrl.core.protocol import DataProto
 
@@ -681,20 +682,27 @@ def fill_unreported_log_probs(
 
 def _clean_batch_logprobs(
     batch: DataProto,
-) -> tuple[Tensor, Tensor, Tensor, str]:
+) -> tuple[Tensor, Tensor, Tensor, str, int]:
     """Line up the three tensors the IS ratio is built from, and de-alias zeros.
 
     Entry i of each scores token i+1, but the widths need not agree: the mask
     and the rollout log-probs are built pre-shifted (``[:, 1:]``, width S-1)
     while ``old_log_probs`` may be padded out to the full width S depending on
-    the training backend. Same frame, so a common width lines them up.
+    the training backend. Same frame, so a common width lines them up. Without
+    ``response_mask`` the ``[B, S]`` attention mask is first aligned to the
+    rollout log-probs by dropping its column 0.
+
+    Returns the three tensors, the key of the mask in the batch and the column
+    of that mask where the returned mask starts.
     """
     old_lp = batch.tensors["old_log_probs"]
     rollout_lp = batch.tensors.get(
         "rollout_log_probs", batch.tensors.get("fp8_logprobs")
     )
     mask_key = "response_mask" if "response_mask" in batch.tensors else "attention_mask"
-    mask = batch.tensors.get(mask_key)
+    mask = aligned_response_mask(
+        batch.tensors, None if rollout_lp is None else rollout_lp.shape[-1]
+    )
     if rollout_lp is None or mask is None:
         raise KeyError(
             "rollout correction needs rollout_log_probs (or fp8_logprobs) and "
@@ -734,7 +742,8 @@ def _clean_batch_logprobs(
             subst_mean,
         )
 
-    return old_w, roll_w, mask_w, mask_key
+    start = batch.tensors[mask_key].shape[-1] - mask.shape[-1]
+    return old_w, roll_w, mask_w, mask_key, start
 
 
 def compute_rollout_correction_and_add_to_batch(
@@ -752,7 +761,7 @@ def compute_rollout_correction_and_add_to_batch(
     r_rs = rcfg.rollout_rs or None
     r_rs_th = rcfg.rollout_rs_threshold or None
 
-    old_w, roll_w, mask_w, mask_key = _clean_batch_logprobs(batch)
+    old_w, roll_w, mask_w, mask_key, start = _clean_batch_logprobs(batch)
 
     is_weights, modified_mask, metrics = compute_rollout_correction_and_rejection_mask(
         old_log_prob=old_w,
@@ -768,13 +777,14 @@ def compute_rollout_correction_and_add_to_batch(
 
     # The width alignment above may have narrowed the mask; splice the result
     # back rather than reshaping the batch, since the columns past the common
-    # width were never compared and other consumers expect the full width.
+    # width were never compared and other consumers expect the full width. An
+    # attention mask takes it from its column ``start`` (1), where it lines up.
     original_mask = batch.tensors[mask_key]
     if modified_mask.shape[-1] == original_mask.shape[-1]:
         batch.tensors[mask_key] = modified_mask
     else:
         spliced = original_mask.clone()
-        spliced[..., : modified_mask.shape[-1]] = modified_mask
+        spliced[..., start : start + modified_mask.shape[-1]] = modified_mask
         batch.tensors[mask_key] = spliced
     if is_weights is not None:
         batch.tensors["rollout_is_weights"] = is_weights
