@@ -394,6 +394,37 @@ def test_a_dynamic_ref_carries_every_definition():
     assert "DYNAMIC-DEF" in json.loads(fmt)["grammar"]
 
 
+def test_arguments_sharing_a_large_target_do_not_each_walk_it():
+    """5000 arguments, one shared definition whose object half no literal
+    admits: its definitions are never read (5e8 node visits, once an
+    argument); read, each walk counts on the work limit."""
+    params = {
+        "type": "object",
+        "properties": {f"p{i}": {"$ref": "#/$defs/t"} for i in range(5000)},
+        "$defs": {
+            "t": {
+                "type": ["string", "object"],
+                "enum": ["a"],
+                "items": {"$ref": "#/$defs/big"},
+            },
+            "big": {
+                "type": "object",
+                "properties": {f"q{j}": {} for j in range(100_000)},
+            },
+        },
+    }
+    start = time.monotonic()
+    assert validation.tool_call_grammar_format(
+        KimiK3Parser, [tool(params)], "auto", True
+    )
+    assert time.monotonic() - start < 10
+    # Written, each argument's lexeme carries `big`: refused past the limit.
+    params["$defs"]["t"] = {"type": "object", "items": {"$ref": "#/$defs/big"}}
+    with pytest.raises(ValueError, match="too large a grammar"):
+        validation.tool_call_grammar_format(KimiK3Parser, [tool(params)], "auto", True)
+    assert time.monotonic() - start < 20
+
+
 def test_one_copy_of_a_target_however_many_refs_spell_it():
     """Percent-encoded spellings of one path are one target: copied once, not
     once a spelling (2187 copies of it would pass the grammar's limit)."""

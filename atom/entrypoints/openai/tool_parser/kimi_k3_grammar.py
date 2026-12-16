@@ -268,10 +268,11 @@ def _kinds(schema: dict) -> list[str] | None:
     return None
 
 
-def _reached(schema, root: dict, carried: dict) -> dict:
+def _reached(schema, root: dict, carried: dict, budget: list[int]) -> dict:
     """``carried`` (the root's ``$defs`` / ``definitions``) cut to the
     definitions ``schema``'s refs reach, directly or through other refs (``#``
-    included): a lexeme carries those, not every one. Each node is read once."""
+    included): a lexeme carries those, not every one. Each node is read once,
+    and counts on the work ``budget`` (arguments may share a large target)."""
     reached = {container: {} for container in carried}
     stack, seen = [schema], set()
     while stack:
@@ -279,6 +280,7 @@ def _reached(schema, root: dict, carried: dict) -> dict:
         if not isinstance(node, (dict, list)) or id(node) in seen:
             continue
         seen.add(id(node))  # a list too: many refs may reach one
+        _spend(budget, 1, kind=1)
         if isinstance(node, list):
             stack.extend(node)
             continue
@@ -305,15 +307,17 @@ def _reached(schema, root: dict, carried: dict) -> dict:
 
 
 def _variant(
-    target: dict, kind: str, root: dict, reached: dict, budget: list[int]
+    target: dict, kind: str, root: dict, reached, budget: list[int]
 ) -> str | None:
     """``type="T"<|sep|>VALUE`` for the values of type ``kind``, or None if
-    the schema admits none of them."""
+    the schema admits none of them. ``reached()`` gives the definitions a
+    JSON value's lexeme carries, read only when one is written."""
     xtml = "number" if kind == "integer" else kind
     if xtml not in XTML_TYPES:
         return None
     literals = [target["const"]] if "const" in target else target.get("enum")
     if isinstance(literals, list):
+        _spend(budget, len(literals), kind=1)  # a shared enum is read again
         literals = [v for v in literals if _is_kind(v, kind)]
         if not literals:
             return None
@@ -325,7 +329,7 @@ def _variant(
         if not words:  # only the empty string
             return head
         return f"{head} ({' | '.join(words)}){'?' if '' in literals else ''}"
-    json_schema = {**target, "type": kind, **reached}
+    json_schema = {**target, "type": kind, **reached()}
     if literals is not None:
         json_schema.pop("const", None)
         json_schema["enum"] = literals
@@ -342,12 +346,21 @@ def _value(schema, root: dict, carried: dict, budget: list[int]) -> str:
         raise UnsupportedSchema(
             "Unsupported tool parameters schema: `enum` must be an array"
         )
+    if isinstance(target, dict) and isinstance(target.get("enum"), list):
+        _spend(budget, len(target["enum"]), kind=1)  # _kinds reads it
     kinds = _kinds(target) if isinstance(target, dict) else None
     if kinds is None:
         types = " | ".join(_lit(t) for t in XTML_TYPES)
         return f"({types}) {_lit(Q)} <|sep|> TEXT?"
-    # The definitions a JSON value's lexeme carries, read once for all its types.
-    reached = _reached(target, root, carried) if set(kinds) - {"string"} else {}
+    # The definitions a JSON value's lexeme carries: read once, and only if
+    # one is written.
+    cache: list[dict] = []
+
+    def reached() -> dict:
+        if not cache:
+            cache.append(_reached(target, root, carried, budget))
+        return cache[0]
+
     variants = [v for k in kinds if (v := _variant(target, k, root, reached, budget))]
     if not variants:
         raise ValueError("A tool argument schema admits no value")
