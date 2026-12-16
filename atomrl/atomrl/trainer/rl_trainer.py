@@ -1141,6 +1141,15 @@ class RLTrainer:
             len(stats),
         )
 
+    def _release_actor_memory_for_colocated_rollout(self) -> None:
+        """Release the actors' device memory before a weight sync wakes or
+        reloads a rollout on their GPUs. Each sync path calls this once, right
+        before that point, so the cache, rotary tables and FP8 weight copies do
+        not sit under a KV cache sized with the gradients released. A rollout on
+        its own workers wakes into its own memory, so nothing is released."""
+        if getattr(self, "_rollout_wg", None) is None:
+            self._release_actor_cached_memory()
+
     def _setup_ray_atom_rollout(
         self, model_name: str, vcfg: Any, atom_cfg: Any
     ) -> None:
@@ -1730,7 +1739,7 @@ class RLTrainer:
         # 0) return the actors' training-peak allocator cache first: the receivers
         # allocate their reload buffers as soon as they start, in their own
         # processes, and cannot reclaim it (204 of 206 GB on MI300X otherwise).
-        self._actor_wg.execute_all_sync("free_cached_memory")
+        self._release_actor_memory_for_colocated_rollout()
         # 1) wake weight memory before loading (only when sleep is in use).
         if sleeping:
             rollout_engine.wake(tags=["weights"])
@@ -1855,6 +1864,7 @@ class RLTrainer:
             raise RuntimeError("RDMA weight group is not initialized")
         rollout_engine = self._ray_vllm_engine
         sleeping = bool(getattr(rollout_engine, "enable_sleep", False))
+        self._release_actor_memory_for_colocated_rollout()
         if sleeping:
             rollout_engine.wake(tags=["weights"])
 
@@ -1994,6 +2004,8 @@ class RLTrainer:
             int(export_meta["total_bytes"]) / 1e9,
         )
 
+        # After the export, whose gathers stay in the actors' cache.
+        self._release_actor_memory_for_colocated_rollout()
         if sleeping:
             rollout_engine.wake(tags=["weights"])
         separated = getattr(self, "_rollout_wg", None) is not None
@@ -2845,6 +2857,7 @@ class RLTrainer:
         if cpu_state is None:
             return
         torch.cuda.empty_cache()
+        self._release_actor_memory_for_colocated_rollout()
 
         sync_dir = Path(
             os.environ.get(
