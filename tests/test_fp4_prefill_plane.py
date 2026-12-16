@@ -2,22 +2,24 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""When the sparse MLA builder pins an FP4 prefill logits plane, how big it is,
-and that the FP4 prefill bands against it.
+"""How big a logits plane the FP4 prefill needs, that the sparse MLA builder
+sizes its one logits workspace to the larger of it and the decode plane, and
+that the FP4 prefill bands against the whole workspace.
 
-`_fp4_prefill_plane_capacity` sizes, and `_fp4_prefill_plane` decides at init
-whether every builder allocates, a second logits plane (up to the logits budget
-per GPU, counted against the KV pool) for the FP4 prefill to band its rows
-against; `_prefill_fp4_rows` decides which plane those rows are banded against.
-A wrong answer is silent: an FP8-index deployment, or one whose decode plane
-already holds a step's rows (a large max_num_seqs), would lose that memory for
-nothing, and an FP4 one with a small decode plane would fall back to bands
-sized by it. These pin all three.
+`_fp4_prefill_plane_capacity` sizes the FP4 prefill's plane (up to the logits
+budget per GPU, counted against the KV pool); `__init__` allocates one plane of
+the larger of it and the decode plane, the decode rows cut to their own
+capacity's front of it; `_prefill_fp4_rows` decides which plane the prefill
+rows are banded against. A wrong answer is silent: an FP8-index deployment
+would lose that memory for nothing, an FP4 one sized off the decode plane alone
+would fall back to bands sized by it, and a decode view of the whole plane would
+change the decode bands and the mono indexer's served widths. These pin all
+three.
 
-The methods run unbound on stubs carrying only the attributes they read, so the
-code under test is the shipped code. `aiter_mla` is loaded against AITER's
-stand-ins on a host without a GPU (the CPU job), and with the real AITER on a
-GPU host.
+The methods run unbound on stubs carrying only the attributes they read, and
+`__init__` runs on stand-ins up to the wiring after the plane, so the code under
+test is the shipped code. `aiter_mla` is loaded against AITER's stand-ins on a
+host without a GPU (the CPU job), and with the real AITER on a GPU host.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+import torch
 from aiter_stub import atom_without_aiter
 
 with atom_without_aiter() as load:
@@ -108,53 +111,118 @@ def test_fp4_prefill_bands_against_its_own_plane(monkeypatch):
     assert seen["workspace"] is prefill_plane
 
 
-class _Plane:
-    def __init__(self, capacity, device=None):
-        self.capacity = capacity
-        self.device = device
-        self.nbytes = capacity * 4
+# `__init__` on the CPU, up to the plane: a small FP4 model whose prefill plane
+# is a step's 64 rows at the model length, 8,192 elements.
+INIT_MODEL_LEN = 128
+INIT_TOKENS = 64
 
 
-def _plane_builder(want, decode):
-    return SimpleNamespace(
-        _fp4_prefill_plane_capacity=lambda: want,
-        index_logits_workspace=decode,
-        device="cpu",
-    )
+class _Stop(Exception):
+    pass
 
 
-@pytest.fixture
-def allocations(monkeypatch):
+class _Layers:
+    """`static_forward_context`: walked to wire the layers right after the
+    plane is sized, where nothing more is needed."""
+
+    def values(self):
+        raise _Stop
+
+
+class _Buffer:
+    """`CpuGpuBuffer` without the pinned host copy a CPU runner cannot make."""
+
+    def __init__(self, *size, dtype, device, publication_group=None):
+        self.cpu = self.gpu = torch.zeros(*size, dtype=dtype)
+        self.np = self.cpu.numpy()
+
+    def copy_to_gpu(self, *args, **kwargs):
+        pass
+
+
+def _init_planes(monkeypatch, max_bs):
+    """Run AiterMLAMetadataBuilder.__init__ for an FP4 index cache at DCP 1
+    up to the layer wiring after the logits plane. The base builder's
+    __init__ pins host buffers, which a CPU runner cannot; AITER's work
+    buffer sizes and the attention kernels' head widths are stood in for."""
+
+    def base_init(self, runner):
+        self.model_runner = runner
+        self.device = runner.device
+        self.max_bs = runner.max_bs
+        self.max_num_batched_tokens = runner.max_num_batched_tokens
+        self.max_num_blocks_per_seq = self.block_table_cols = INIT_MODEL_LEN
+        self.num_attention_heads = 16
+
+    sizes = ((1, torch.int32),) * 6
+    for name, value in {
+        "get_dcp_world_size": lambda: 1,
+        "get_dcp_rank": lambda: 0,
+        "get_pcp_world_size": lambda: 1,
+        "mla_dense_min_query_heads": lambda *a: 16,
+        "mla_dcp_persistent_width": lambda *a, **k: None,
+        "mla_dcp_sparse_prefill_uses_nonps": lambda *a: False,
+        "sparse_indexer_fp4_enabled": lambda *a, **k: True,
+        "kv_cache_torch_dtype": lambda dtype: torch.bfloat16,
+        "CpuGpuBuffer": _Buffer,
+    }.items():
+        monkeypatch.setattr(aiter_mla, name, value)
+    monkeypatch.setattr(aiter_mla.CommonAttentionBuilder, "__init__", base_init)
+    monkeypatch.setattr(Builder, "_persistent_work_buffer_sizes", lambda *a: sizes)
+    monkeypatch.setattr(Builder, "_sparse_prefill_work_info", lambda *a: sizes)
+    # Imports the DCP kernels before it finds no DCP.
+    monkeypatch.setattr(Builder, "_resolve_dcp_sparse_prefill_mode", lambda *a: "q")
+    monkeypatch.setenv("ATOM_MLA_PAGE_SIZE", "1")
     made = []
 
-    def make(capacity, device):
-        made.append(capacity)
-        return _Plane(capacity, device)
+    class Allocated(aiter_mla.LogitsWorkspace):
+        def __init__(self, capacity, device):
+            made.append(capacity)
+            super().__init__(capacity, device)
 
-    monkeypatch.setattr(aiter_mla, "LogitsWorkspace", make)
-    return made
+    monkeypatch.setattr(aiter_mla, "LogitsWorkspace", Allocated)
+    hf_config = SimpleNamespace(
+        index_topk=8, index_kpool=1, index_n_heads=32, index_head_dim=128
+    )
+    config = SimpleNamespace(
+        max_model_len=INIT_MODEL_LEN,
+        max_num_batched_tokens=INIT_TOKENS,
+        kv_cache_dtype="bf16",
+        index_cache_dtype="fp4",
+        mla_kv_format=None,
+        attn_prefill_chunk_size=0,
+        compilation_config=SimpleNamespace(static_forward_context=_Layers()),
+        hf_config=hf_config,
+    )
+    runner = SimpleNamespace(
+        config=config,
+        device="cpu",
+        max_bs=max_bs,
+        max_num_batched_tokens=INIT_TOKENS,
+        block_size=64,
+        num_spec_tokens=0,
+        has_mla_indexer=True,
+        forward_vars={},
+    )
+    builder = object.__new__(Builder)
+    with pytest.raises(_Stop):
+        builder.__init__(runner)
+    return builder, made
 
 
-def test_no_prefill_plane_outside_fp4_plain_tp(allocations):
-    builder = _plane_builder(0, _Plane(1 << 20))
-    assert Builder._fp4_prefill_plane(builder) is None
-    assert allocations == []
-
-
-@pytest.mark.parametrize("decode_capacity", [384, 512], ids=["equal", "larger"])
-def test_a_decode_plane_as_large_is_reused_not_doubled(allocations, decode_capacity):
-    # A large max_num_seqs: the decode plane already holds a step's rows, so
-    # the prefill bands against it and no second plane is pinned.
-    decode = _Plane(decode_capacity)
-    builder = _plane_builder(384, decode)
-    assert Builder._fp4_prefill_plane(builder) is decode
-    assert allocations == []
-
-
-@pytest.mark.parametrize(
-    "decode", [None, _Plane(64)], ids=["no-decode-plane", "smaller"]
-)
-def test_a_small_decode_plane_gets_a_prefill_plane_of_its_own(allocations, decode):
-    plane = Builder._fp4_prefill_plane(_plane_builder(384, decode))
-    assert allocations == [384]
-    assert plane is not decode and plane.capacity == 384
+@pytest.mark.parametrize("max_bs", [4, 128], ids=["decode-smaller", "decode-larger"])
+def test_one_plane_of_the_larger_decode_a_view_of_its_front(monkeypatch, max_bs):
+    builder, made = _init_planes(monkeypatch, max_bs)
+    decode = max_bs * INIT_MODEL_LEN
+    prefill = INIT_TOKENS * INIT_MODEL_LEN
+    assert prefill == 8192
+    # One allocation, of the larger plane; the FP4 prefill bands against all
+    # of it.
+    assert made == [max(decode, prefill)]
+    plane = builder.index_prefill_logits_workspace
+    assert plane.capacity == max(decode, prefill)
+    # Decode rows keep a decode plane's capacity, so their bands and the mono
+    # indexer's widths are those of a plane sized for decode alone.
+    view = builder.index_logits_workspace
+    assert view.capacity == decode and view.nbytes == 4 * decode
+    assert view.packed_logits().data_ptr() == plane.packed_logits().data_ptr()
