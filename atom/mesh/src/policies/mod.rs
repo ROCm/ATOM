@@ -34,9 +34,10 @@ pub use random::RandomPolicy;
 pub use registry::PolicyRegistry;
 pub use round_robin::RoundRobinPolicy;
 pub use session_affinity::SessionAffinityPolicy;
+pub(crate) use session_affinity::SessionAffinityScope;
 #[cfg(test)]
 pub(crate) use tiers::testing as store_testing;
-pub(crate) use tiers::KvTiers;
+pub use tiers::KvTiers;
 pub use tree::PrefixMatchResult;
 
 pub use crate::kv_tiers::TierWeights;
@@ -178,6 +179,14 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         // Default: no-op for stateless policies
     }
 
+    /// Hands the policy the KV tiers of its router: the KV event index, the stores the
+    /// workers read and what a token of each tier counts for. Called once a policy, when
+    /// the router's context is built or the policy is created after it; a policy that
+    /// places by the tiers keeps what it reads of them.
+    fn set_kv_tiers(&self, _tiers: &KvTiers) {
+        // Default: no-op for policies that do not place by the KV tiers
+    }
+
     /// Get as Any for downcasting
     fn as_any(&self) -> &dyn std::any::Any;
 }
@@ -237,7 +246,8 @@ pub struct SelectWorkerInfo<'a> {
     pub tokens: Option<&'a [u32]>,
     /// HTTP headers for header-based routing policies
     pub headers: Option<&'a http::HeaderMap>,
-    /// Live sessions bound to each of the candidate workers, in their order.
+    /// Session bindings each of the candidate workers holds, in their order; an
+    /// idle binding counts until the sweeper drops it.
     /// Set by the session layer when it places a session.
     pub session_counts: Option<&'a [usize]>,
     /// Pre-computed hash ring for O(log n) consistent hashing

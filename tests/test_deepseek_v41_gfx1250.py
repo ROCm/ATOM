@@ -2,15 +2,17 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """The gfx1250 DeepSeek-V4.1 single-launch decode step on the CPU (no GPU):
-- which deployments and which steps it takes (needs aiter, skipped without it);
+- which deployments and which steps it takes;
 - its kernel's per-step arithmetic (kernels/index_plan.py, moe_plan.py) and counter / LDS layout (layout.py), run on
   Python ints through a plain-integer stand-in for FlyDSL's traced Int32 (no FlyDSL, no aiter needed).
+The gfx950 mono dispatch routing to it (needs aiter) and its step kernel traced through FlyDSL are checked in
+tests/gpu/test_deepseek_v41_gfx1250.py; the served deployment (`atom_config`) and the gate stand-down both modules'
+`cpu` fixtures apply are in tests/deepseek_v41_gfx1250_deployment.py.
 """
 
 import importlib.util
 import random
 import sys
-import threading
 import types
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -19,6 +21,7 @@ from unittest import mock
 import pytest
 import torch
 from aiter_stub import importable
+from deepseek_v41_gfx1250_deployment import atom_config, stand_down_device_gate
 from torch import nn
 
 from atom.models.deepseek_v41.mono import gfx1250
@@ -30,54 +33,14 @@ from atom.models.deepseek_v41.mono.gfx1250.poll_watch import (
     StepTimeout,
 )
 from atom.models.deepseek_v41.mono.kernels.dims import Dims
-from atom.mono.runtime import deployment
 
-try:  # the gfx950 mono dispatch (its draft runner) needs aiter
-    from atom.models.deepseek_v41.mono import dispatch as mono_dispatch
-except ImportError:
-    mono_dispatch = None
-
-# the device gate, before the fixture below stands it down for the deployment tests (they must not depend on the GPU they run on)
+# the device gate, before the fixture `cpu` stands it down for the deployment tests (they must not depend on the GPU they run on)
 real_device_refusal = config.device_refusal
-
-needs_aiter = pytest.mark.skipif(
-    mono_dispatch is None, reason="atom.models.deepseek_v41.mono.dispatch needs aiter"
-)
-
-
-def atom_config(**overrides):
-    fields = {
-        "tensor_parallel_size": 4,
-        "enable_expert_parallel": False,
-        "enable_dp_attention": False,
-        "parallel_config": NS(data_parallel_size=1),
-        "pipeline_parallel_size": 1,
-        "decode_context_parallel_size": 1,
-        "prefill_context_parallel_size": 1,
-        "is_multinode_tp": False,
-        "enable_tbo": False,
-        "enable_tbo_decode": False,
-        "compilation_config": NS(level=0),
-        "kv_cache_dtype": "bf16",
-        "index_cache_dtype": "fp8",
-        "speculative_config": NS(method="dspark", num_speculative_tokens=5),
-        "dspark": NS(confidence_schedule=False, ragged=False),
-    }
-    fields.update(overrides)
-    return NS(**fields)
 
 
 @pytest.fixture(autouse=True)
 def cpu(monkeypatch):
-    monkeypatch.setattr(deployment, "_gfx", lambda: "gfx1250")
-    monkeypatch.setattr(deployment, "is_vllm", lambda: False)
-    monkeypatch.setattr(deployment, "is_sglang", lambda: False)
-    monkeypatch.setattr(deployment, "_takes_weight_updates", lambda c: False)
-    monkeypatch.setattr(deployment, "_uses_tr_hybrid", lambda c: False)
-    monkeypatch.setattr(deployment, "pcp_group_size_of", lambda c: 1)
-    monkeypatch.setenv("ATOM_MONO_CHECK", "0")
-    monkeypatch.delenv("HSA_CU_MASK", raising=False)
-    monkeypatch.setattr(config, "device_refusal", lambda *args, **kwargs: None)
+    stand_down_device_gate(monkeypatch)
 
 
 def test_the_supported_deployment_is_not_refused():
@@ -331,23 +294,6 @@ def test_lossless_sampling_keeps_the_model(monkeypatch):
     inner = nn.Linear(1, 1)
     drafter = NS(lossless=object())
     assert dispatch.install_single_step(inner, atom_config(), drafter) is inner
-
-
-@needs_aiter
-def test_mono_dispatch_routes_to_the_single_launch_when_enabled(monkeypatch):
-    monkeypatch.setattr(gfx1250, "enabled", lambda: True)
-    seen = {}
-
-    def install(model, cfg, drafter):
-        seen["args"] = (model, cfg, drafter)
-        return "single"
-
-    monkeypatch.setattr(dispatch, "install_single_step", install)
-    cfg = atom_config()
-    assert mono_dispatch.install_mono_decode("m", cfg, "d", metadata_builder=None) == (
-        "single"
-    )
-    assert seen["args"] == ("m", cfg, "d")
 
 
 class _Runner:
@@ -762,50 +708,6 @@ def test_tail_slots_ordered():
 
 def test_lds_regions():
     assert LY.TP_PAYLOAD < LY.FRONT_LDS < LY.RKEEP
-
-
-def test_the_step_kernel_traces_on_several_threads_at_once(monkeypatch):
-    """Four ranks' target kernels traced at once on four threads, compile-only for gfx1250 (``ARCH`` and FlyDSL's own
-    ``FLYDSL_GPU_ARCH``, which it reads in place of the device: the host's GPU is not a gfx1250): every trace counts
-    its poll timeouts through its own kernel's counter, and no IR value of one trace reaches another (a module-level
-    counter pointer failed this: 'operand from a different MLIRContext', or an LLVM abort).
-    """
-    pytest.importorskip("flydsl")
-    monkeypatch.setenv("ARCH", "gfx1250")
-    monkeypatch.setenv("FLYDSL_GPU_ARCH", "gfx1250")
-    from atom.models.deepseek_v41.mono.gfx1250.kernels import device as hx
-    from atom.models.deepseek_v41.mono.gfx1250.kernels import step
-    from atom.mono.runtime.compile import compile_only
-
-    seen, errors = {}, {}
-    counter = hx._counter
-
-    def traced_counter():  # each thread's view of the counter while its trace emits the timeout checks
-        ptr = counter()
-        seen.setdefault(threading.get_ident(), set()).add(ptr is not None)
-        return ptr
-
-    monkeypatch.setattr(hx, "_counter", traced_counter)
-
-    def build(rank):
-        try:
-            launcher = step.build(6, rank, part="target", trd=5)[0]
-            launcher(0, 0, 0, 0, 0, 0, 1.0, 0, 0)
-        except Exception as error:  # noqa: BLE001 - reported below, per rank
-            errors[rank] = error
-
-    threads = [threading.Thread(target=build, args=(rank,)) for rank in range(4)]
-    # one scope for every thread: scoped_env is for one thread at a time
-    with compile_only():
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-    assert not errors, errors
-    assert len(seen) == 4 and all(v == {True} for v in seen.values()), seen
-    assert (
-        hx._counter() is None
-    )  # cleared at the end of this thread's traces (none ran here)
 
 
 class _Event:

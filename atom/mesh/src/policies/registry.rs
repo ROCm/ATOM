@@ -9,9 +9,12 @@ use tracing::{debug, info, warn};
 /// When the first worker of a new model is added, it determines the policy for that model.
 /// All subsequent workers of the same model use the established policy.
 /// When the last worker of a model is removed, the policy mapping is cleaned up.
-use super::{AgenticPolicy, CacheAwarePolicy, KvTiers, LoadBalancingPolicy, PolicyFactory};
+use super::{
+    session_affinity::SessionAffinityScope, AgenticPolicy, CacheAwarePolicy, KvTiers,
+    LoadBalancingPolicy, PolicyFactory,
+};
 use crate::{
-    config::types::PolicyConfig,
+    config::{PolicyConfig, SessionSettings},
     core::{Worker, WorkerRegistry, WorkerType},
 };
 
@@ -26,6 +29,10 @@ pub struct PolicyRegistry {
 
     /// Default policy instance (cached, immutable after creation)
     default_policy: Arc<dyn LoadBalancingPolicy>,
+
+    /// Session table settings for every `dp_sticky` this registry creates,
+    /// including one picked by a worker hint.
+    session_affinity: SessionSettings,
 
     /// Prefill policy for PD mode (set once at startup, lock-free reads via OnceLock)
     prefill_policy: Arc<OnceLock<Arc<dyn LoadBalancingPolicy>>>,
@@ -54,9 +61,23 @@ fn forget_worker(policy: &Arc<dyn LoadBalancingPolicy>, worker_url: &str) {
 impl PolicyRegistry {
     /// Create a new PolicyRegistry with a default policy
     pub fn new(default_policy_config: PolicyConfig) -> Self {
-        let default_policy = Self::create_policy_from_config(&default_policy_config);
+        Self::with_session_affinity(default_policy_config, SessionSettings::default())
+    }
+
+    /// Create a registry whose policies share these session-affinity settings.
+    /// Each policy still gets its own session table.
+    pub fn with_session_affinity(
+        default_policy_config: PolicyConfig,
+        session_affinity: SessionSettings,
+    ) -> Self {
+        let default_policy = PolicyFactory::create_from_config(
+            &default_policy_config,
+            &session_affinity,
+            SessionAffinityScope::Regular,
+        );
 
         Self {
+            session_affinity,
             model_policies: Arc::new(DashMap::new()),
             model_worker_counts: Arc::new(DashMap::new()),
             default_policy,
@@ -67,10 +88,11 @@ impl PolicyRegistry {
         }
     }
 
-    /// Lets every cache-aware policy, the ones created later included, place requests by
-    /// the KV tiers: the KV event index, the stores the workers read, and what a token of
-    /// each tier counts for. Whoever creates a policy, the registry or the PD routers, it
-    /// takes the tiers here, so one router has one set of weights.
+    /// Hands every policy, the ones created later included, the KV tiers: the KV event
+    /// index, the stores the workers read, and what a token of each tier counts for.
+    /// Whoever creates a policy, the registry or the PD routers, it takes the tiers here,
+    /// so one router has one set of weights; what a policy reads of them is its own
+    /// (`LoadBalancingPolicy::set_kv_tiers`).
     pub(crate) fn set_kv_tiers(&self, tiers: KvTiers) {
         let _ = self.kv_tiers.set(tiers);
         for (_, policy) in self.pd_policies() {
@@ -83,15 +105,8 @@ impl PolicyRegistry {
     }
 
     fn hand_kv_tiers(&self, policy: &Arc<dyn LoadBalancingPolicy>) {
-        let Some(tiers) = self.kv_tiers.get() else {
-            return;
-        };
-        let policy = policy.as_any();
-        if let Some(cache_aware) = policy.downcast_ref::<CacheAwarePolicy>() {
-            cache_aware.set_kv_tiers(tiers.clone());
-        } else if let Some(agentic) = policy.downcast_ref::<AgenticPolicy>() {
-            // The agentic policy counts a worker's device cache alone: the index.
-            agentic.set_kv_events(tiers.index());
+        if let Some(tiers) = self.kv_tiers.get() {
+            policy.set_kv_tiers(tiers);
         }
     }
 
@@ -219,15 +234,20 @@ impl PolicyRegistry {
             );
             return Arc::clone(&self.default_policy);
         }
-        PolicyFactory::create_by_name(policy_type).unwrap_or_else(|| {
+        PolicyFactory::create_by_name(policy_type, &self.session_affinity).unwrap_or_else(|| {
             warn!("Unknown policy type '{}', using default", policy_type);
             Arc::clone(&self.default_policy)
         })
     }
 
-    /// Create a policy from a PolicyConfig (delegates to PolicyFactory)
-    fn create_policy_from_config(config: &PolicyConfig) -> Arc<dyn LoadBalancingPolicy> {
-        PolicyFactory::create_from_config(config)
+    /// The policy of a pool: a `dp_sticky` gets its own session table in
+    /// `scope`.
+    pub(crate) fn create_pool_policy(
+        &self,
+        config: &PolicyConfig,
+        scope: SessionAffinityScope,
+    ) -> Arc<dyn LoadBalancingPolicy> {
+        PolicyFactory::create_from_config(config, &self.session_affinity, scope)
     }
 
     /// Get current model->policy mappings (for debugging/monitoring)
@@ -711,7 +731,8 @@ mod tests {
             cache_aware.unwrap().tier_weights()
         };
         let registry = PolicyRegistry::new(config.clone());
-        registry.set_prefill_policy(PolicyFactory::create_prefill_from_config(&config));
+        let pool = |scope| registry.create_pool_policy(&config, scope);
+        registry.set_prefill_policy(pool(SessionAffinityScope::Prefill));
         // Before the tiers are set, a policy has none, and no weights.
         assert_eq!(weights(registry.get_default_policy()), None);
         let want = TierWeights {
@@ -720,7 +741,7 @@ mod tests {
             stored: 0.25,
         };
         registry.set_kv_tiers(KvTiers::new(Arc::new(NoHits), None, want));
-        registry.set_decode_policy(PolicyFactory::create_from_config(&config));
+        registry.set_decode_policy(pool(SessionAffinityScope::Decode));
         for policy in [
             registry.get_default_policy(),
             registry.get_prefill_policy(),

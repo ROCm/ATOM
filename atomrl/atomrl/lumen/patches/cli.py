@@ -14,7 +14,12 @@ from __future__ import annotations
 import argparse
 import sys
 
-from atomrl.lumen.patches.registry import PatchPhase, apply_patches, list_patches
+from atomrl.lumen.patches.registry import (
+    PatchPhase,
+    PatchRegistry,
+    apply_patches,
+    list_patches,
+)
 from atomrl.lumen.patches.types import PatchResult
 
 
@@ -53,7 +58,10 @@ def parse_cli_tags(
 
 
 def _ensure_source_patches_registered() -> None:
-    import atomrl.lumen.patches.source  # noqa: F401
+    PatchRegistry.ensure_module("source.dsv4", "dsv4_transformer_config")
+    PatchRegistry.ensure_module("source.llama", "llama_megatron_fused_rmsnorm")
+    PatchRegistry.ensure_module("source.llama_lora", "lora_requires_grad")
+    PatchRegistry.ensure_module("source.rocm", "disable_batch_p2p_comm")
 
 
 def apply_megatron_source_patches(

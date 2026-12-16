@@ -19,7 +19,7 @@ use crate::{
 /// The KV event index, the stores the workers read, if any, and what a token of each tier
 /// counts for in the router these are the tiers of.
 #[derive(Debug, Clone)]
-pub(crate) struct KvTiers {
+pub struct KvTiers {
     index: Arc<dyn PrefixMatchProvider>,
     stores: Option<Arc<StorageSources>>,
     weights: TierWeights,
