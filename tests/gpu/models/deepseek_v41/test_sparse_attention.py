@@ -171,3 +171,106 @@ def test_csa_split_kv_matches_the_unsplit_kernel(monkeypatch, count):
     torch.testing.assert_close(split, whole, rtol=1 / 64, atol=2**-10)
     # A step with no tokens has no programs to split.
     assert real(0, 1, 640.0) == 1
+
+
+def test_csa_rows_aiter_dispatch_boundaries(monkeypatch):
+    """Which unsplit CSA calls go to aiter, and the fallback when aiter has no
+    gfx942 two-source branch."""
+    from atom.model_ops.v4_kernels import paged_2src
+
+    calls = []
+
+    def fake(*args, has_invalid, out):
+        calls.append(has_invalid)
+        return out
+
+    monkeypatch.setattr(paged_2src, "pa_prefill_sparse", fake)
+    monkeypatch.setattr(paged_2src, "_aiter_csa_rows_ok", None)
+    monkeypatch.setattr(paged_2src, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(paged_2src, "_cu_count", lambda: 80)
+
+    def call(tokens=192, heads=16, dtype=torch.bfloat16, **change):
+        q = change.get("q", torch.zeros(tokens, heads, 512, dtype=dtype))
+        pool = change.get("pool", torch.zeros(4, 512, dtype=q.dtype))
+        ids = change.get("ids", torch.zeros(1, dtype=torch.int32))
+        ptr = change.get("ptr", torch.zeros(len(q) + 1, dtype=torch.int32))
+        sink = change.get("sink", torch.zeros(q.shape[1]))
+        out = torch.empty_like(q)
+        args = (q, pool, ids, ptr, pool, ids, ptr, sink, 0.1, out)
+        result = paged_2src._aiter_csa_rows(*args)
+        assert result is None or result is out
+        return result is not None
+
+    assert call()
+    assert calls == [True]
+    for change in (
+        {"tokens": 191},
+        {"heads": 8},
+        {"dtype": torch.float16},
+        {"q": torch.zeros(192, 512, 16, dtype=torch.bfloat16).transpose(1, 2)},
+        {"pool": torch.zeros(512, 4, dtype=torch.bfloat16).t()},
+        {"ids": torch.zeros(1, 1, dtype=torch.int32)},
+        {"ptr": torch.zeros(194, dtype=torch.int32)},
+        {"sink": torch.zeros(17)},
+    ):
+        assert not call(**change), change
+    monkeypatch.setattr(paged_2src, "_cu_count", lambda: 304)
+    assert not call()
+    monkeypatch.setattr(paged_2src, "_cu_count", lambda: 80)
+    monkeypatch.setattr(paged_2src, "get_gfx_runtime", lambda: "gfx950")
+    assert not call()
+    assert calls == [True]
+
+    def old_aiter(*args, **kwargs):
+        calls.append("old")
+        raise NotImplementedError("single-source kernel")
+
+    monkeypatch.setattr(paged_2src, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(paged_2src, "pa_prefill_sparse", old_aiter)
+    monkeypatch.setattr(paged_2src, "_aiter_csa_rows_ok", None)
+    assert not call()
+    assert not call()
+    assert calls == [True, "old"]
+
+
+@pytest.mark.parametrize("tokens", [191, 192, 300])
+def test_csa_rows_match_the_oracle_on_mi308x(monkeypatch, tokens):
+    from atom.model_ops.v4_kernels import paged_2src
+    from tests.models.deepseek_v41.oracle_kernels import sparse_attn as oracle
+
+    if paged_2src.get_gfx_runtime() != "gfx942" or paged_2src._cu_count() != 80:
+        pytest.skip("MI308X CSA routing")
+    monkeypatch.setattr(paged_2src, "_aiter_csa_rows_ok", None)
+    calls = []
+    real = paged_2src.pa_prefill_sparse
+    monkeypatch.setattr(
+        paged_2src,
+        "pa_prefill_sparse",
+        lambda *a, **k: calls.append(k["has_invalid"]) or real(*a, **k),
+    )
+    torch.manual_seed(192)
+    heads, dim, count, window = 16, 512, 640, 128
+    q = torch.randn(tokens, 1, heads, dim, device="cuda", dtype=torch.bfloat16)
+    kv = torch.randn(tokens, count, dim, device="cuda", dtype=torch.bfloat16)
+    sink = torch.randn(heads, device="cuda", dtype=torch.float32)
+    keys = torch.arange(count, device="cuda", dtype=torch.int32)
+    expected = oracle(
+        q, kv, sink, keys.expand(tokens, 1, count).contiguous(), dim**-0.5
+    )
+    rows = torch.arange(tokens, device="cuda", dtype=torch.int32)[:, None] * count
+    ptr = torch.arange(tokens + 1, device="cuda", dtype=torch.int32)
+    pool = kv.flatten(0, 1)
+    actual = paged_2src._sparse_attn_v4_paged_2src_triton(
+        q.flatten(0, 1),
+        pool,
+        (rows + keys[: count - window]).flatten(),
+        ptr * (count - window),
+        pool,
+        (rows + keys[count - window :]).flatten(),
+        ptr * window,
+        sink,
+        dim**-0.5,
+    ).view_as(q)
+    assert calls == ([True] if tokens >= 192 else [])
+    torch.testing.assert_close(actual, expected, rtol=1 / 64, atol=2**-10)
+    assert (actual.float() - expected.float()).norm() / expected.float().norm() < 3e-3
