@@ -2493,11 +2493,19 @@ class MiniMaxM3DecoderLayer(nn.Module):
         # fused launch or the production calls per step.
         self.launch_a_seam = launch_a.bind(self, prefix)
 
-    def _attn_tail(self, positions, hidden_states, hidden_states_scale, residual):
+    def _attn_tail(
+        self,
+        positions,
+        hidden_states,
+        hidden_states_scale,
+        residual,
+        mode=launch_a.TAIL_AR_NORM,
+    ):
         """The Stage O seam: the attention up to o_proj's MXFP8 input, then o_proj
-        + the post-attention all-reduce + residual + Gemma RMSNorm as one op
-        opaque to torch.compile (`launch_a.minimax_m3_attn_tail`), production's
-        calls on any step its launch does not serve."""
+        + the post-attention all-reduce + residual + Gemma RMSNorm (+ the MoE in
+        ``launch_a.TAIL_SP_MOE_FRONT``) as one op opaque to torch.compile
+        (`launch_a.minimax_m3_attn_tail`), production's calls on any step its
+        launch does not serve."""
         attn_output, attn_scale = self.self_attn.attend_mxfp8(
             positions, hidden_states, hidden_states_scale
         )
@@ -2508,7 +2516,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
             self.post_attention_layernorm.weight,
             self.post_attention_layernorm.variance_epsilon,
             self.launch_a_seam,
-            launch_a.TAIL_AR_NORM,
+            mode,
         )
 
     def enable_tp1(self, prefix: str) -> None:
@@ -2792,6 +2800,25 @@ class MiniMaxM3DecoderLayer(nn.Module):
             hidden_states, residual = sp_fused_allreduce_gemma_rms_norm(
                 hidden_states, residual, self.input_layernorm
             )
+        if self.launch_a_seam is not None:
+            # as `forward`: o_proj and the post-attention AR + norm (and, with
+            # ATOM_M3_SP_MOE_FRONT, the MoE) inside the seam's op
+            if self.block_sparse_moe.sp_front:
+                return self._attn_tail(
+                    positions,
+                    hidden_states,
+                    hidden_states_scale,
+                    residual,
+                    launch_a.TAIL_SP_MOE_FRONT,
+                )
+            hidden_states, residual = self._attn_tail(
+                positions,
+                hidden_states,
+                hidden_states_scale,
+                residual,
+                launch_a.TAIL_SP_AR_NORM,
+            )
+            return self.block_sparse_moe(hidden_states), residual
         hidden_states = self.self_attn(
             positions=positions,
             hidden_states=hidden_states,
