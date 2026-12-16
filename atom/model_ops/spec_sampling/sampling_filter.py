@@ -136,6 +136,15 @@ def _counted_row(temp, top_k, top_p, vocab_size, greedy_temperature, MAX_K):
 
 
 @triton.jit
+def _floor_survives(n_above, mass_above, top_k, top_p):
+    """Does a key survive the filter, with ``n_above`` ids of ``mass_above``
+    strictly above it? Fewer than top_k and less than top_p of them: the one
+    rule both floor finders (`sampling_filter_descent`,
+    `sampling_filter_shortlist`) apply."""
+    return (n_above < top_k) & (mass_above < top_p)
+
+
+@triton.jit
 def _logit_key(x, KEY_BITS: tl.constexpr):
     """The top ``KEY_BITS`` of an unsigned key that orders logits as their
     values do. -0 keys as +0, so the two tie as they compare; NaN keys as
@@ -237,6 +246,19 @@ class CountRuns(NamedTuple):
     ids: torch.Tensor  # [cells] int32
 
 
+class Shortlist(NamedTuple):
+    """A top-p row's shortlist (`sampling_filter_shortlist`): per stats tile,
+    how many of its ids it keeps and their logits, the key at or below which
+    a tile with more than it can keep dropped its ids (0: none dropped), and
+    whether the shortlist resolved the row (else the radix descent finds its
+    floor)."""
+
+    count: torch.Tensor  # [rows, stats tiles] int32
+    logits: torch.Tensor  # [rows, stats tiles, _SHORTLIST_TILE_CAP] fp32
+    resolved: torch.Tensor  # [rows] int32
+    dropped: torch.Tensor  # [rows, stats tiles] int32, a uint32 key's bits
+
+
 class FilterScratch(NamedTuple):
     """`ratio_target_p.filter_floor`'s work buffers."""
 
@@ -246,6 +268,13 @@ class FilterScratch(NamedTuple):
     #: A row of last-digit counts per (row, split) of the last count.
     floor_counts: torch.Tensor
     runs: CountRuns
+    shortlist: Shortlist
+
+
+# Logits one stats tile may put on a row's shortlist; a tile with more keeps
+# its highest this many and drops the rest, and the row resolves only if its
+# floor lies above every dropped id (`sampling_filter_shortlist`).
+_SHORTLIST_TILE_CAP = 128
 
 
 def filter_scratch(
@@ -255,10 +284,24 @@ def filter_scratch(
     stats pass over ``stats_block_v`` tiles included."""
     f32, i32 = torch.float32, torch.int32
     cells = _count_run_cells(num_tokens, vocab_size, stats_block_v)
+    stats_tiles = triton.cdiv(vocab_size, stats_block_v)
     return FilterScratch(
         Region((2, num_tokens, _FILTER_F32_WIDTH), f32),
         Region((triton.cdiv(vocab_size, _FILTER_BLOCK_V), num_tokens), f32),
         Region((2, num_tokens, _FILTER_I32_WIDTH), i32),
         Region((max(num_tokens, _FILTER_FLOOR_PROGRAMS) * _FILTER_LAST_BINS,), i32),
         CountRuns(Region((cells,), i32), Region((cells,), i32)),
+        # The shortlist is most of this scratch: 4 * (130 * stats_tiles + 1)
+        # bytes a row (count, dropped, resolved, and _SHORTLIST_TILE_CAP
+        # logits a stats tile). `ratio_verify_scratch` sizes it once for
+        # max_num_seqs * mtp_k rows in device memory, before the KV cache is
+        # sized, so it comes out of the KV budget: at max_num_seqs=512,
+        # mtp_k=5, V=163840 (40 tiles of 4096) that is 53,258,240 bytes
+        # (50.8 MiB) a rank.
+        Shortlist(
+            Region((num_tokens, stats_tiles), i32),
+            Region((num_tokens, stats_tiles, _SHORTLIST_TILE_CAP), f32),
+            Region((num_tokens,), i32),
+            Region((num_tokens, stats_tiles), i32),
+        ),
     )
