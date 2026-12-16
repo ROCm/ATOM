@@ -674,6 +674,8 @@ class PageUnitCheckpointStore:
         self.hash_to_checkpoint[record.prefix_hash] = checkpoint_id
         self._lru[checkpoint_id] = monotonic()
         self._note_change(record.prefix_hash)
+        if self.policy is not None:
+            self.policy.on_adopted(checkpoint_id)
         return True
 
     def complete_inflight(self) -> None:

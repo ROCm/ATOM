@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """`ATOM_SCHED_DROP_SUPERSEDED_CKPT`: release an earlier turn's PAGE prompt-end
 anchor once a deeper image on the same prompt chain is READY.
 
@@ -127,6 +128,17 @@ class SupersedePolicy:
             self._supersedes[checkpoint_id] = hashes
 
     # -------------------------------- store -------------------------------- #
+    def on_adopted(self, checkpoint_id: int) -> None:
+        """`adopt_units` published `checkpoint_id` READY from the CPU tier.
+
+        A restored image is the resume point of the request that loaded it, an
+        earlier turn's anchor, so a deeper landing on its chain may release it
+        as it would the image before offload. The tier does not keep an image's
+        kind: a restored rung is treated the same (perf only: another session
+        forking there reloads it). Nothing was filed for it to supersede."""
+        self._anchors.add(checkpoint_id)
+        self.on_ready(checkpoint_id)
+
     def on_ready(self, checkpoint_id: int) -> None:
         """`checkpoint_id` was just published READY."""
         superseded = self._supersedes.pop(checkpoint_id, None)

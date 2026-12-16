@@ -1280,6 +1280,12 @@ class Scheduler:
                     "chunk (ATOM_SCHED_ANCHOR_TIER_CHUNK)",
                     tier_chunk,
                 )
+            elif tier_chunk <= 0:
+                # `state_tier_chunk_tokens` already logged why it could not read it.
+                logger.warning(
+                    "ATOM_SCHED_ANCHOR_TIER_CHUNK: the offload tier's chunk could "
+                    "not be read; anchors stay where they are"
+                )
             else:
                 logger.warning(
                     "ATOM_SCHED_ANCHOR_TIER_CHUNK: the offload tier's chunk (%d "

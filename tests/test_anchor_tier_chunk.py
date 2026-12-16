@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """Prompt-end anchor on the offload tier's chunk grid (`ATOM_SCHED_ANCHOR_TIER_CHUNK`).
 
@@ -94,3 +95,19 @@ for _name in [n for n in vars(_GridBase) if n.startswith("test_")]:
         "test_the_next_turn_resumes_under_one_chunk_below_the_prompt_end",
     ):
         setattr(TestTierChunkFloorsTheDemandToo, _name, None)
+
+
+def test_an_unread_tier_chunk_is_logged_as_such(monkeypatch, caplog):
+    """A chunk that could not be read (0) is not a grid mismatch."""
+    import types
+
+    import atom.utils.forward_context as fc
+    from atom.model_engine import state_offload
+
+    stub = types.SimpleNamespace(is_offload=True, make_block_pool=lambda *a, **k: None)
+    monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: stub)
+    monkeypatch.setattr(state_offload, "state_tier_chunk_tokens", lambda c: 0)
+    monkeypatch.setenv("ATOM_SCHED_ANCHOR_TIER_CHUNK", "1")
+    sched = Scheduler(MockConfig(enable_prefix_caching=True, kv_cache_block_size=4))
+    assert sched.block_manager._anchor_chunk_tokens == 0
+    assert "could not be read" in caplog.text

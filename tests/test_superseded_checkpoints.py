@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """`ATOM_SCHED_DROP_SUPERSEDED_CKPT`: a PAGE state checkpoint at an interior
 boundary of a prompt whose deeper checkpoint has landed is released.
@@ -60,6 +61,20 @@ def land(c, s, h):
     (_op,), _ = c.take_checkpoint_ops()
     c.complete_previous_batch()
     assert c.store.contains(h)
+
+
+def test_an_anchor_restored_from_the_tier_is_superseded_too():
+    """`adopt_units` publishes a loaded image READY without a store: it is an
+    earlier turn's anchor all the same, so a deeper landing releases it."""
+    c = coordinator()
+    chain = [10, 11, 12, 13]
+    drop_superseded(c, lambda s: chain)
+    assert c.reserve_transfer_units("load-1") is not None
+    assert c.adopt_transfer_units("load-1", 11)
+    assert c.store.contains(11)
+    land(c, seq(), 13)
+    assert not c.store.contains(11) and c.store.contains(13)
+    assert c.checkpoint_fates()["checkpoints_superseded"] == 1
 
 
 def test_off_keeps_every_image():
