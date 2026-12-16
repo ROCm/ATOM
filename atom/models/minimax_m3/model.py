@@ -1509,7 +1509,7 @@ class MiniMaxM3MoE(nn.Module):
                 )
 
         if envs.ATOM_M3_MF_CHECK:
-            self._mf_check(hidden_states, front, before_add)
+            self._mf_check(hidden_states, front, before_add, route_and_experts)
         return self._routed_plus_shared(
             hidden_states,
             front.shared,
@@ -1517,10 +1517,14 @@ class MiniMaxM3MoE(nn.Module):
             route_and_experts=route_and_experts,
         )
 
-    def _mf_check(self, hidden_states: torch.Tensor, front, before_add) -> None:
+    def _mf_check(
+        self, hidden_states: torch.Tensor, front, before_add, route_and_experts
+    ) -> None:
         """ATOM_M3_MF_CHECK (diagnostic, eager calls only, twice a layer): the front
         launch's routes and shared output against production's kernels on the same
-        rows (the router GEMM + `select_experts`; the shared MLP), logged."""
+        rows (the router GEMM + `select_experts`; the shared MLP), then the whole
+        MoE output of the front's routed path against production's (its fused
+        router and experts), both with the tail written at once; logged."""
         if torch.cuda.is_current_stream_capturing() or getattr(self, "_mf_checks", 0) >= 2:
             return
         self._mf_checks = getattr(self, "_mf_checks", 0) + 1
@@ -1543,12 +1547,32 @@ class MiniMaxM3MoE(nn.Module):
         mine = front.shared[:rows].contiguous()
         s_bits = int((mine.view(torch.int16) != ref.contiguous().view(torch.int16)).sum())
         s_max = float((mine.float() - ref.float()).abs().max())
+        # the whole MoE output, the tail written at once on both paths
+        tail_in_ar, self._tail_in_ar = self._tail_in_ar, False
+        try:
+            out_mine = self._routed_plus_shared(
+                hidden_states, front.shared, route_and_experts=route_and_experts
+            ).clone()
+            out_ref = self._routed_plus_shared(hidden_states, ref).clone()
+        finally:
+            self._tail_in_ar = tail_in_ar
+        o_bits = int(
+            (out_mine.contiguous().view(torch.int16) != out_ref.contiguous().view(torch.int16)).sum()
+        )
+        o_max = float((out_mine.float() - out_ref.float()).abs().max())
+        o_rows = int(
+            (out_mine.contiguous().view(torch.int16) != out_ref.contiguous().view(torch.int16))
+            .any(dim=-1)
+            .sum()
+        )
         logging.getLogger("atom").warning(
             f"MiniMax-M3 MoE front check ({getattr(self, 'prefix', '?')}, {rows} rows, "
             f"down {'production' if before_add is not None else 'in launch'}): "
             f"route ids differing {id_diff} of {ids.numel()} (in order {order_diff}), "
             f"route weights differing {w_bits} (max abs {w_max:.3e}, ref dtype {w_ref.dtype}); "
-            f"shared output words differing {s_bits} of {mine.numel()} (max abs {s_max:.3e})"
+            f"shared output words differing {s_bits} of {mine.numel()} (max abs {s_max:.3e}); "
+            f"MoE output words differing {o_bits} of {out_mine.numel()} in {o_rows} rows "
+            f"(max abs {o_max:.3e})"
         )
 
     def _tap_to_next_ar(self, output: torch.Tensor) -> torch.Tensor:
