@@ -1131,7 +1131,7 @@ def test_engine_core_passes_the_ramp_env_to_the_delayer(monkeypatch, raw, armed)
 
 @pytest.mark.parametrize("raw, busy", [("3", 3), ("0", None), ("", None)])
 def test_engine_core_passes_the_busy_interval_env(monkeypatch, raw, busy):
-    d = _delayer_from_env(monkeypatch, ATOM_PREFILL_DECODE_INTERVAL_BUSY=raw)
+    d = _delayer_from_env(monkeypatch, ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED=raw)
     assert d.prefill_decode_interval_busy == busy
 
 

@@ -1913,7 +1913,7 @@ def test_probe_stops_at_a_seq_waiting_for_an_inflight_prefix():
 
 
 def test_the_delayer_sees_the_waiting_queue(seq_factory):
-    """The busy decode interval (ATOM_PREFILL_DECODE_INTERVAL_BUSY) reads the
+    """The busy decode interval (ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED) reads the
     queue length on the arming tick."""
     seen = []
 
