@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The hi programs' weights from the tensors ATOM loaded (no second read of the checkpoint).
 
 ``block_tensors``: a target layer's or a DSpark draft stage's tensors on this TP rank, in the checkpoint's form and
@@ -20,7 +21,7 @@ at load by byte permutations only, undone or followed here:
   order, which is the hi runtime's unit order (``gemv.pack_weight``), so the packs are ATOM's bytes, read in place;
   the E8M0 codes in aiter's ``shuffle_scale`` order, read in place too (``expert_packs``).
 
-The CPU check holds these packs to the checkpoint's, byte for byte (``tests/test_deepseek_v41_mono_hi_weights.py``).
+``tests/compile_only/test_deepseek_v41_mono_hi_weights.py`` holds these packs to the checkpoint's, byte for byte.
 """
 
 from __future__ import annotations

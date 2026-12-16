@@ -30,6 +30,7 @@ from test_pd_chunked_transfer import (
     post_write_requests,
     publish,
 )
+from wait_helpers import WAIT_S, until
 
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
 
@@ -261,7 +262,7 @@ def test_early_answer_channel_round_trip(monkeypatch, tmp_path):
     sender.send("t-2")  # forgotten: dropped
     sender.send("t-0")  # never expected: dropped
     sender.send("t-1")
-    assert done.wait(5)
+    assert done.wait(WAIT_S)
     sender.send("t-1")  # a repeat runs nothing
     time.sleep(0.1)
     assert got == ["t-1"]
@@ -771,7 +772,7 @@ def _pair(seq_factory, name, prompt):
     return ps, ds
 
 
-def _drive(p, d, pw, dw, monkeypatch, done, rounds=300, watch=None):
+def _drive(p, d, pw, dw, monkeypatch, done, watch=None):
     """Step D and P alternately until `done()`; returns (finished on D, the
     order P started requests in)."""
     from atom.model_engine.scheduler import ScheduledBatchOutput
@@ -779,10 +780,10 @@ def _drive(p, d, pw, dw, monkeypatch, done, rounds=300, watch=None):
     finished, started = [], []
     pool = ThreadPoolExecutor(1)
     pw._send_executor = pool
+    deadline = time.monotonic() + WAIT_S
     try:
-        for _ in range(rounds):
-            if done(finished):
-                break
+        while not done(finished):
+            assert time.monotonic() < deadline, f"D finished only {finished}"
             time.sleep(0.01)  # let the send thread write what was published
             d._update_from_kv_xfer_finished(dw.get_finished())
             out = d.schedule()
@@ -1894,7 +1895,7 @@ def test_no_answer_while_the_request_waits_in_ps_queue(monkeypatch, api):
     async def go():
         gen = _generate(api, dict(ROUTER_ASKS))
         first = asyncio.ensure_future(gen.__anext__())
-        await asyncio.sleep(0.05)
+        await until(lambda: calls.listener.waiting, "the request waiting in P's queue")
         assert seq.pd_routed_dp_rank == 2, "dispatched to its DP rank"
         assert not first.done(), "no answer before P schedules the request"
         (tid,) = calls.listener.waiting
@@ -1926,7 +1927,7 @@ def test_a_request_ending_unscheduled_fails(monkeypatch, api, reason):
     async def go():
         gen = _generate(api, dict(ROUTER_ASKS))
         first = asyncio.ensure_future(gen.__anext__())
-        await asyncio.sleep(0.01)
+        await until(lambda: calls.listener.waiting, "the request waiting in P's queue")
         _finished(calls, reason=reason)
         with pytest.raises(RuntimeError, match="before it was scheduled"):
             await first
@@ -1947,7 +1948,7 @@ def test_a_prefill_ending_before_its_notice_is_still_answered(monkeypatch, api):
     async def go():
         gen = _generate(api, dict(ROUTER_ASKS))
         first = asyncio.ensure_future(gen.__anext__())
-        await asyncio.sleep(0.01)
+        await until(lambda: calls.listener.waiting, "the request waiting in P's queue")
         _finished(calls)
         out = await first
         assert out["kv_transfer_output_meta_info"]["chunked_transfer"] is True
@@ -1965,7 +1966,7 @@ def test_router_leaving_before_the_answer_aborts(monkeypatch, api):
     async def go():
         gen = _generate(api, dict(ROUTER_ASKS))
         first = asyncio.ensure_future(gen.__anext__())
-        await asyncio.sleep(0.02)
+        await until(lambda: calls.listener.waiting, "the request waiting in P's queue")
         assert not first.done()
         first.cancel()
         with pytest.raises(asyncio.CancelledError):

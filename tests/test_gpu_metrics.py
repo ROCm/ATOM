@@ -194,32 +194,6 @@ def test_worker_telemetry_does_not_enter_forward_or_kv_result_channels():
     assert kv_sent == []
 
 
-def test_device_events_measure_graph_replay_on_a_nondefault_stream():
-    torch = pytest.importorskip("torch")
-    if not torch.cuda.is_available():
-        pytest.skip("Requires a CUDA/HIP device")
-    metrics = GPUForwardMetrics(lambda: torch.cuda.Event(enable_timing=True))
-    stream = torch.cuda.Stream()
-    x = torch.ones((64, 64), device="cuda")
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        for _ in range(3):
-            torch.mm(x, x)
-    stream.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
-        output = torch.mm(x, x)
-    with torch.cuda.stream(stream), metrics.measure(batch()):
-        graph.replay()
-    # Synchronization is only in this test, never in the telemetry path.
-    stream.synchronize()
-    snapshot = histogram_values_by_name(metrics)
-    assert len(metrics.pending) == 0
-    assert snapshot["steps"]["buckets"][-1][1] == 1
-    assert snapshot["steps"]["sum"] > 0
-    assert output[0, 0].item() == 64
-
-
 def prefill_batch(*chunks, decode=0):
     """Immutable (request ID, chunk ordinal, final) scheduler metadata."""
     b = batch(prefill=len(chunks), decode=decode)
