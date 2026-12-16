@@ -198,11 +198,18 @@ def strict_parameters(function):
     }
     if not isinstance(parameters, dict) or parameters.get("type") != "object":
         raise ValueError(f"{function['name']}: strict parameters must be an object")
-    text = json.dumps(parameters)
-    check = _checked_strict_parameters
-    if len(text) > _CACHED_SCHEMA_CHARS:
-        check = check.__wrapped__
-    return json.loads(check(function["name"], text))
+    from .schema import UnsupportedSchema
+
+    try:  # every step below walks the parameters a level at a time
+        text = json.dumps(parameters)
+        check = _checked_strict_parameters
+        if len(text) > _CACHED_SCHEMA_CHARS:
+            check = check.__wrapped__
+        return json.loads(check(function["name"], text))
+    except RecursionError as exc:
+        raise UnsupportedSchema(
+            f"{function['name']}: Unsupported JSON Schema: nested too deep"
+        ) from exc
 
 
 # An agent sends the same tools with every request, and the meta-schema check

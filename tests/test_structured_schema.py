@@ -246,6 +246,14 @@ def test_a_schema_nested_past_the_recursion_limit_is_a_400():
     fmt = {"type": "json_schema", "name": "deep", "schema": schema}
     with pytest.raises(ValueError, match="nested too deep"):
         schema_from_format(fmt, responses=True)
+    # DeepSeek's `$def` is made `$defs` first, by a walk of its own.
+    from atom.structured_output.validation import strict_tool_schemas
+
+    parameters = {"type": "object", "$def": {}, "properties": {"a": schema}}
+    tool = {"type": "function", "function": {"name": "f", "strict": True}}
+    tool["function"]["parameters"] = parameters
+    with pytest.raises(ValueError, match="f: Unsupported JSON Schema: nested too deep"):
+        strict_tool_schemas([tool])
 
 
 def test_reference_into_literal_cannot_reach_network(monkeypatch):
