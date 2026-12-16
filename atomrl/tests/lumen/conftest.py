@@ -13,6 +13,7 @@ after every test.
 import importlib.util
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -45,3 +46,22 @@ def _restore_sys_modules_after_test():
             and getattr(module, "__path__", None) is None
         ):
             del sys.modules[key]
+
+
+@pytest.fixture(autouse=True)
+def _isolate_patch_tests(request, monkeypatch):
+    """Patch tests clear registrations and reload the norm classes in place."""
+    if request.path.parent.name != "patches":
+        yield
+        return
+
+    from atomrl.lumen.patches import PatchRegistry
+
+    monkeypatch.setattr(PatchRegistry, "_patches", PatchRegistry._patches.copy())
+    builder = sys.modules.get("atomrl.lumen.patches.builders.megatron_model")
+    if builder is None:
+        yield
+    else:
+        # Keep existing imports of the builder's classes valid after reload.
+        with patch.dict(vars(builder)):
+            yield
