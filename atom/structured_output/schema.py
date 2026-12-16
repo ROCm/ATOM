@@ -243,6 +243,10 @@ _ANNOTATIONS = {"title", "description", "default", "examples", "$comment"}
 _MISSING = object()
 
 
+class UnsupportedSchema(ValueError):
+    """The client's schema, in a shape a grammar builder cannot read: a 400."""
+
+
 class SchemaExpansionLimit(ValueError):
     """An exhausted budget is terminal, not an unsupported-predicate fallback."""
 

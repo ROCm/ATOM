@@ -777,6 +777,12 @@ UNREADABLE = [
             "b": {"const": {"type": "string", "enum": 5}},
         },
     },
+    # Under a nested $id a ref resolves against it, not the root.
+    {
+        "type": "object",
+        "properties": {"v": {"$id": "http://example.com/v", "$ref": "#/x", "x": {}}},
+        "x": {"type": "number", "$defs": 5},
+    },
 ]
 
 
@@ -810,6 +816,14 @@ def test_tool_parameters_the_grammar_cannot_read_stay_unconstrained(
         # Not 2020-12, but nothing the grammar reads: held as on main.
         {"type": "object", "properties": {"a": {"type": "string", "required": True}}},
         {"type": "object", "properties": {"a": {"type": "string", "examples": "a"}}},
+        # A nested $id with no ref under it; a property named $id.
+        {
+            "type": "object",
+            "properties": {
+                "$id": {"type": "string"},
+                "v": {"$id": "http://example.com/v", "type": "string"},
+            },
+        },
     ],
 )
 def test_loose_tool_parameters_the_grammar_can_read_are_held(parameters, grammar_on):

@@ -714,14 +714,12 @@ def tool_call_grammar_format(
         # The prompt shows a function's own name, not its namespace, so a call
         # cannot carry the qualified identity the request selects tools by.
         return None
-    from .schema import check_schema_safety
+    from .schema import UnsupportedSchema, check_schema_safety
 
     for function in functions:
         parameters = function.get("parameters") or {}
         if not isinstance(parameters, dict):  # `true`, say: no object to read
-            raise ValueError(  # noqa: TRY004  (the client's schema: a 400)
-                "Unsupported tool parameters schema: not an object"
-            )
+            raise UnsupportedSchema("Unsupported tool parameters schema: not an object")
         # The same checks a response schema passes (#2862): a schema llguidance
         # would accept but cannot match within its budget fails the request at
         # decode time, after the client was told it succeeded. They also refuse

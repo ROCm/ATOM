@@ -36,6 +36,7 @@ import re
 from urllib.parse import unquote
 
 from atom.structured_output.dsml_grammar import _LITERALS, _NAME_MAPS
+from atom.structured_output.schema import UnsupportedSchema
 
 # The XTML `type` attribute values (`_xtml_type` in encoding_k3.py).
 XTML_TYPES = ("string", "number", "boolean", "null", "array", "object")
@@ -84,6 +85,29 @@ def _pointer(ref, root: dict):
             return None
         node = node[part]
     return node
+
+
+def _check_refs_resolve_from_root(node, top: bool = True, rebased: bool = False):
+    """Refs are followed here from the parameters' root; under a nested
+    ``$id`` they resolve against it instead (as the safety check reads them),
+    reaching another node: refused."""
+    if isinstance(node, list):
+        for item in node:
+            _check_refs_resolve_from_root(item, False, rebased)
+        return
+    if not isinstance(node, dict):
+        return
+    rebased = rebased or (not top and "$id" in node)
+    if rebased and "$ref" in node:
+        raise UnsupportedSchema(
+            "Unsupported tool parameters schema: a `$ref` under a nested `$id`"
+        )
+    for key, value in node.items():
+        if key in _LITERALS:  # data, not a schema
+            continue
+        if key in _NAME_MAPS and isinstance(value, dict):
+            value = list(value.values())  # its keys are names, not keywords
+        _check_refs_resolve_from_root(value, False, rebased)
 
 
 def _resolve(schema, root: dict):
@@ -209,7 +233,7 @@ def _value(schema, root: dict, carried: dict) -> str:
     typed value still resolves where it is compiled on its own."""
     target = _resolve(schema, root)
     if isinstance(target, dict) and not isinstance(target.get("enum", []), list):
-        raise ValueError(  # noqa: TRY004  (the client's schema: a 400)
+        raise UnsupportedSchema(
             "Unsupported tool parameters schema: `enum` must be an array"
         )
     kinds = _kinds(target) if isinstance(target, dict) else None
@@ -251,6 +275,7 @@ def _key_except(words: list[str]) -> str:
 
 def _call_rules(index: int, function: dict) -> tuple[str, list[str]]:
     root = function.get("parameters") or {}
+    _check_refs_resolve_from_root(root)
     params = _resolve(root, root)  # parameters may be a `$ref` themselves
     if params is not root and set(root) - ROOT_REF_KEYS:
         raise ValueError("Tool parameters combine a $ref with other keywords")
@@ -258,7 +283,7 @@ def _call_rules(index: int, function: dict) -> tuple[str, list[str]]:
     carried = {k: root[k] for k in ("$defs", "definitions") if k in root}
     extra = params.get("additionalProperties", True)
     if not isinstance(params.get("required") or [], list):
-        raise ValueError(  # noqa: TRY004  (the client's schema: a 400)
+        raise UnsupportedSchema(
             "Unsupported tool parameters schema: `required` must be an array"
         )
     required = list(
