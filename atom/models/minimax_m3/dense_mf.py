@@ -87,6 +87,10 @@ def bind(layer, prefix: str) -> str | None:
 
     attn = layer.self_attn
     mlp = getattr(layer, "mlp", None)
+    if not available():
+        # before any other test: without its kernel nothing below matters (and the
+        # rebase has no ATOM_MINIMAX_M3_GLUON_AR_MXFP8 for the test below to read)
+        return None
     if not (
         not getattr(layer, "is_moe_layer", True)
         and mlp is not None
