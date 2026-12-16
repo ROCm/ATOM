@@ -2823,7 +2823,7 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
 
     @staticmethod
     def mega_quant(moe: FusedMoEConfig | None = None) -> str:
-        """Activation x weight format of the MegaMoEV2 instances. An explicit
+        """Activation x weight format of the MegaMoE instances. An explicit
         ``ATOM_MEGA_MOE_QUANT`` (a8w4 or a4w4) picks it; ``auto`` (the default)
         takes the checkpoint's declared expert activation quant: a4w4 where it
         declares MXFP4 activations, else a8w4 (FP8/MXFP8, none declared, or no

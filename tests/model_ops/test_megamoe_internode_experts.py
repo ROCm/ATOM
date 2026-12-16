@@ -644,13 +644,15 @@ def test_mega_implementation_is_selected_by_topology(overrides, expected, check_
 
 def test_mega_stays_single_node_off_gfx950(atom_modules, monkeypatch):
     monkeypatch.setattr(atom_config, "_runs_internode_mega", lambda: False)
+    monkeypatch.setattr(
+        atom_modules.moe.Mxfp4MoEMethod, "__init__", lambda self, *_a: None
+    )
     config = _config(tensor_parallel_size=4)
     Config._init_moe_backend(config)
     assert not is_internode_mega(config)
     with use_custom_atom_config(config):
-        assert atom_modules.moe._mxfp4_moe_method_cls() is (
-            atom_modules.moe.MegaMxfp4MoEMethod
-        )
+        method = atom_modules.moe.MegaMxfp4MoEMethod(None, None)
+    assert not method.internode
 
 
 @pytest.mark.parametrize(
@@ -704,34 +706,6 @@ def test_compile_hash_changes_with_fake_eplb_on_two_node_mega():
 def test_internode_mega_refuses_unsupported_topology_and_overlap(overrides, reason):
     with pytest.raises(ValueError, match=reason):
         Config._init_moe_backend(_config(**overrides))
-
-
-@pytest.mark.parametrize(
-    "backend,ep,sp,dp,local,method_name",
-    [
-        ("standard", True, 1, 16, 8, "Mxfp4MoEMethod"),
-        ("mega", True, 1, 8, 8, "MegaMxfp4MoEMethod"),
-        ("mega", True, 1, 16, 8, "MegaMxfp4MoEMethod"),
-        ("mega", True, 2, 16, 8, "MegaMxfp4MoEMethod"),
-        ("mega", False, 1, 1, 1, "Mxfp4MoEMethod"),
-    ],
-)
-def test_method_factory_preserves_single_node_and_sp_mega(
-    atom_modules, monkeypatch, backend, ep, sp, dp, local, method_name
-):
-    moe = atom_modules.moe
-    config = _config(
-        moe_backend=backend,
-        enable_expert_parallel=ep,
-        sequence_parallel_size=sp,
-        parallel_config=_dp(dp, local),
-    )
-    methods = {}
-    for name in ("Mxfp4MoEMethod", "MegaMxfp4MoEMethod"):
-        methods[name] = object()
-        monkeypatch.setattr(moe, name, lambda *args, result=methods[name]: result)
-    with use_custom_atom_config(config):
-        assert moe._make_mxfp4_moe_method(None, None) is methods[method_name]
 
 
 @pytest.mark.parametrize(
@@ -915,34 +889,26 @@ def test_expert_biases_are_refused(internode, layouts, bias):
     assert not layouts.calls
 
 
-def test_raw_weights_and_scales_are_released(internode, layouts):
+def test_raw_weights_and_scales_are_released(internode, layouts, monkeypatch):
+    flydsl = importlib.import_module("atom.model_ops.fused_moe.flydsl_mega_experts")
+    single_node_build = Mock()
+    monkeypatch.setattr(flydsl, "build_mega_weights", single_node_build)
+
     method = object.__new__(internode.moe.MegaMxfp4MoEMethod)
     method.internode = True
     layer = _raw_weights()
     method._process_weight_layout_after_loading(layer)
+    assert len(layouts.calls) == 1
+    single_node_build.assert_not_called()
     for name in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"):
         assert getattr(layer, name).numel() == 0, name
 
-
-@pytest.mark.parametrize(
-    "method_name,error",
-    [
-        ("MegaMxfp4MoEMethod", None),
-        ("Mxfp4MoEMethod", "supports only MXFP4"),
-    ],
-)
-def test_internode_backend_check(atom_modules, monkeypatch, method_name, error):
-    moe = atom_modules.moe
-    layer = SimpleNamespace(
-        quant_method=object.__new__(getattr(moe, method_name)),
-        expert_layout=SimpleNamespace(mode=moe.SharedExpertMode.LOCAL_REPLICA),
-    )
-    with use_custom_atom_config(_config()):
-        if error is None:
-            moe.FusedMoE._validate_moe_backend(layer)
-        else:
-            with pytest.raises(TypeError, match=error):
-                moe.FusedMoE._validate_moe_backend(layer)
+    single = object.__new__(internode.moe.MegaMxfp4MoEMethod)
+    single.internode = False
+    single_layer = _raw_weights()
+    single._process_weight_layout_after_loading(single_layer)
+    single_node_build.assert_called_once_with(single_layer)
+    assert len(layouts.calls) == 1
 
 
 @pytest.mark.parametrize("is_internode", [False, True])
@@ -1048,15 +1014,27 @@ def test_the_method_builds_its_backend_for_the_scheduler_budget(
     # MegaMoEInternode quantizes the bf16 rows itself.
     assert method.routed_rows_wire is None
 
+    method.internode = False
+    method.init_prepare_finalize(layer)
+    assert method.fused_experts._internode is None
 
-@pytest.mark.parametrize("two_node", [False, True])
+
+@pytest.mark.parametrize(
+    "backend,dp,local,expected",
+    [
+        ("standard", 16, 8, True),
+        ("mega", 8, 8, True),
+        ("mega", 16, 8, False),
+    ],
+)
 def test_two_node_mega_keeps_shared_experts_out_of_the_routed_launch(
-    atom_modules, monkeypatch, two_node
+    atom_modules, monkeypatch, backend, dp, local, expected
 ):
     topk = importlib.import_module("atom.model_ops.topK")
     spec = SimpleNamespace(quant_dtype="fp4", quant_type="1x32", is_dynamic=True)
     config = _config(
-        moe_backend="mega" if two_node else "standard",
+        moe_backend=backend,
+        parallel_config=_dp(dp, local),
         moe_all2all_backend="mori",
     )
     monkeypatch.setattr(topk, "get_current_atom_config", lambda: config)
@@ -1071,7 +1049,7 @@ def test_two_node_mega_keeps_shared_experts_out_of_the_routed_launch(
     fuses = topk.is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
         quant, "model.layers.3.ffn.shared_experts", "model.layers.3.ffn.experts"
     )
-    assert fuses is not two_node
+    assert fuses is expected
 
 
 def test_mono_decode_gets_no_routed_expert_copies(internode):
