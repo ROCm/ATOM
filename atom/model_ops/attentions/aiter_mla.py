@@ -97,8 +97,8 @@ from atom.model_ops.indexer.workspace import (
 )
 from atom.model_ops.sparse_indexer_chunk import (
     LogitsWorkspace,
-    indexer_qsplit_world,
     plane_capacity,
+    tp_indexer_qsplit_world,
     warm_qsplit_gather,
 )
 from atom.model_ops.sparse_indexer_fp4 import (
@@ -3521,39 +3521,23 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
 
     def _prefill_indexer_tp_world(self, config) -> int:
         """TP width the FP4 prefill indexer splits its rows over, 1 for none
-        (`indexer_qsplit_world`). Only rows scored off the step's own block
+        (`tp_indexer_qsplit_world`). Only rows scored off the step's own block
         tables take it -- FP4, no index pool, no DCP (which splits its rows
         over DCP instead) -- since every TP rank then holds the same rows and
         the whole replicated index cache. Each row is scored and selected on
         its own, as unsplit, so the split has no switch. A P/D decode instance
         keeps its rare recompute prefills whole and skips the startup
         gather."""
-        from atom.kv_transfer.disaggregation.factory import is_pd_consumer
-
         if not (
             self._indexer_fp4 and self.index_kpool == 1 and self.dcp_world_size == 1
         ):
             return 1
-        from aiter.dist.parallel_state import (
-            get_tensor_model_parallel_world_size,
-            get_tp_group,
-        )
-
-        tp = get_tensor_model_parallel_world_size()
-        if tp <= 1:
-            return 1
-        return indexer_qsplit_world(
-            tp,
-            physical_tp=torch.distributed.get_world_size(get_tp_group().device_group),
+        return tp_indexer_qsplit_world(
+            config,
+            dcp=self.dcp_world_size,
             enabled=True,
             # `fp4_rows` bands this rank's rows on every layout.
             gfx1250_opus=False,
-            dp_attention=bool(config.enable_dp_attention),
-            # A TBO ubatch's prefill rows stay whole, as V4's do.
-            tbo=bool(config.enable_tbo),
-            pcp=get_pcp_world_size(),
-            dcp=self.dcp_world_size,
-            kv_consumer=is_pd_consumer(config.kv_transfer_config),
         )
 
     def _prefill_fp4_row_split(self, rows: int, dcp_split: RowSplit) -> RowSplit:

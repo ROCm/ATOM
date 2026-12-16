@@ -52,6 +52,9 @@ def make_runner(
             monkeypatch.setattr(module, "get_dcp_world_size", lambda: dcp)
         if hasattr(module, "get_dcp_rank"):
             monkeypatch.setattr(module, "get_dcp_rank", lambda: dcp - 1)
+    # The FP4 prefill indexer's TP split reads the TP group at call time; one
+    # rank here, which never splits.
+    monkeypatch.setattr(aiter_mla, "tp_indexer_qsplit_world", lambda config, **kw: 1)
     runner = ModelRunner.__new__(ModelRunner)
     runner.device = torch.device("cuda", 0)
     runner.max_bs = 4

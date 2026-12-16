@@ -12,24 +12,23 @@ lands at its own row: the ranks' shares must tile the rows in order, each
 rank's slot must start at its first row, and a run without the split must keep
 the split it was handed. Each row is still scored on its own against the whole
 replicated index cache, so that layout is the whole of what the split changes.
-The gate is pinned too: only an FP4, non-pooled, DCP-1 indexer under plain TP
-splits (no DP attention, TBO, PCP, P/D decode instance or simulated TP).
-So is the wiring: `__init__` sizes the split and warms its all-gather, the FP4
-prefill takes the split for its rows, and the top-k buffer holds the gathered
-rows.
+The gate is pinned too: only an FP4, non-pooled, DCP-1 indexer asks the run
+for its split width (`tp_indexer_qsplit_world`, whose deployment cases
+tests/model_ops/test_sparse_indexer_chunk.py pins). So is the wiring: the
+builder's constructor takes that width and warms its all-gather only when it
+splits, the FP4 prefill takes the split for its rows, and the top-k buffer
+holds the gathered rows.
 
 `_prefill_fp4_row_split` runs unbound on a stub, with the TP rank it reads
-supplied per call. `aiter_mla` is loaded against AITER's stand-ins on a host
-without a GPU (the CPU job), and with the real AITER on a GPU host.
+supplied per call. `aiter_mla` and `indexer_forward` are loaded against
+AITER's stand-ins on a host without a GPU (the CPU job), and with the real
+AITER on a GPU host.
 """
 
 from __future__ import annotations
 
-import ast
 import inspect
 import sys
-import textwrap
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -38,8 +37,13 @@ from aiter_stub import atom_without_aiter
 
 with atom_without_aiter() as load:
     aiter_mla = load("atom.model_ops.attentions.aiter_mla")
+    indexer_forward = load("atom.model_ops.indexer.indexer_forward")
 
 split_of = aiter_mla.AiterMLAMetadataBuilder._prefill_fp4_row_split
+
+
+class _Stop(Exception):
+    pass
 
 
 def _shares(monkeypatch, rows, world):
@@ -81,44 +85,28 @@ def test_no_split_keeps_the_split_it_was_handed():
     assert split_of(builder, 16384, dcp_split=handed) is handed
 
 
-def _gate(monkeypatch, *, tp=8, physical_tp=None, pcp=1, consumer=False, **cfg):
-    """The builder's split width for one deployment, the TP group stood in."""
-    monkeypatch.setitem(
-        sys.modules,
-        "aiter.dist.parallel_state",
-        SimpleNamespace(
-            get_tensor_model_parallel_world_size=lambda: tp,
-            get_tp_group=lambda: SimpleNamespace(device_group=None),
-        ),
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "atom.kv_transfer.disaggregation.factory",
-        SimpleNamespace(is_pd_consumer=lambda kv_transfer_config: consumer),
-    )
-    monkeypatch.setattr(
-        aiter_mla.torch.distributed,
-        "get_world_size",
-        lambda group=None: tp if physical_tp is None else physical_tp,
-    )
-    monkeypatch.setattr(aiter_mla, "get_pcp_world_size", lambda: pcp)
-    builder = SimpleNamespace(
-        _indexer_fp4=cfg.pop("fp4", True),
-        index_kpool=cfg.pop("kpool", 1),
-        dcp_world_size=cfg.pop("dcp", 1),
-    )
-    config = SimpleNamespace(
-        enable_dp_attention=cfg.pop("dp_attention", False),
-        enable_tbo=cfg.pop("tbo", False),
-        kv_transfer_config=None,
-    )
-    assert not cfg, cfg
-    return aiter_mla.AiterMLAMetadataBuilder._prefill_indexer_tp_world(builder, config)
+def _gate(monkeypatch, *, fp4=True, kpool=1, dcp=1):
+    """The builder's split width for one indexer, and what it asked the run
+    (`tp_indexer_qsplit_world`, stood in as a TP-8 run that splits)."""
+    asked = []
+
+    def tp_world(config, **kwargs):
+        asked.append((config, kwargs))
+        return 8
+
+    monkeypatch.setattr(aiter_mla, "tp_indexer_qsplit_world", tp_world)
+    builder = SimpleNamespace(_indexer_fp4=fp4, index_kpool=kpool, dcp_world_size=dcp)
+    config = object()
+    world = aiter_mla.AiterMLAMetadataBuilder._prefill_indexer_tp_world(builder, config)
+    return world, asked, config
 
 
-@pytest.mark.parametrize("tp", [2, 4, 8])
-def test_fp4_plain_tp_splits_over_the_tp_group(monkeypatch, tp):
-    assert _gate(monkeypatch, tp=tp) == tp
+def test_fp4_indexer_takes_the_run_s_split_width(monkeypatch):
+    world, asked, config = _gate(monkeypatch)
+    assert world == 8
+    # Always on, its DCP width the builder's, and no gfx1250 OPUS carve-out:
+    # `fp4_rows` bands this rank's rows on every layout.
+    assert asked == [(config, {"dcp": 1, "enabled": True, "gfx1250_opus": False})]
 
 
 @pytest.mark.parametrize(
@@ -127,37 +115,91 @@ def test_fp4_plain_tp_splits_over_the_tp_group(monkeypatch, tp):
         pytest.param({"fp4": False}, id="fp8-index"),
         pytest.param({"kpool": 4}, id="pooled-indexer"),
         pytest.param({"dcp": 2}, id="dcp"),
-        pytest.param({"tp": 1}, id="tp1"),
-        pytest.param({"dp_attention": True}, id="dp-attention"),
-        pytest.param({"tbo": True}, id="tbo"),
-        pytest.param({"pcp": 2}, id="pcp"),
-        pytest.param({"consumer": True}, id="pd-decode-instance"),
-        pytest.param({"physical_tp": 4}, id="simulated-tp"),
     ],
 )
-def test_no_split_outside_fp4_plain_tp(monkeypatch, kwargs):
-    assert _gate(monkeypatch, **kwargs) == 1
+def test_no_split_outside_the_fp4_unpooled_dcp1_indexer(monkeypatch, kwargs):
+    world, asked, _ = _gate(monkeypatch, **kwargs)
+    assert world == 1
+    assert asked == []
 
 
-def _calls(func):
-    """Names `func`'s source calls, as plain names or attributes."""
-    tree = ast.parse(textwrap.dedent(inspect.getsource(func)))
-    return [
-        node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, (ast.Attribute, ast.Name))
-    ]
+def _construct(monkeypatch, width):
+    """Run `AiterMLAMetadataBuilder.__init__` for an FP4 indexer through the
+    split's startup and stop on the line after it, the run's split width
+    stood in. The base builder's __init__ pins host buffers, which a CPU
+    runner cannot, and the decode width and launch storages are not this
+    file's."""
+    asked, warmed, group = [], [], object()
+
+    def base_init(self, runner):
+        self.model_runner = runner
+        self.max_bs = runner.max_bs
+        self.max_num_batched_tokens = 64
+        self.num_attention_heads = 16
+        self.device = "cpu"
+
+    def tp_world(config, **kwargs):
+        asked.append(config)
+        return width
+
+    def stop(*args, **kwargs):
+        raise _Stop
+
+    for name in (
+        "ATOM_MLA_PAGE_SIZE",
+        "ATOM_MLA_KV_SHUFFLED",
+        "ATOM_USE_TRITON_MLA",
+        "ATOM_USE_TRITON_MLA_SHUFFLE_KV",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(aiter_mla.CommonAttentionBuilder, "__init__", base_init)
+    monkeypatch.setattr(aiter_mla, "mla_dense_min_query_heads", lambda *a: 16)
+    monkeypatch.setattr(aiter_mla, "mla_kernel_num_heads", lambda heads, floor: 16)
+    monkeypatch.setattr(aiter_mla, "sparse_indexer_fp4_enabled", lambda *a, **k: True)
+    monkeypatch.setattr(aiter_mla, "Fp4LaunchStorages", lambda *a: None)
+    monkeypatch.setattr(aiter_mla, "kv_cache_torch_dtype", lambda dtype: torch.uint8)
+    monkeypatch.setattr(aiter_mla, "get_dcp_world_size", lambda: 1)
+    monkeypatch.setattr(aiter_mla, "get_dcp_rank", lambda: 0)
+    monkeypatch.setattr(aiter_mla, "tp_indexer_qsplit_world", tp_world)
+    monkeypatch.setattr(
+        aiter_mla, "warm_qsplit_gather", lambda *args: warmed.append(args)
+    )
+    # The builder imports get_tp_group at call time.
+    monkeypatch.setitem(
+        sys.modules,
+        "aiter.dist.parallel_state",
+        SimpleNamespace(get_tp_group=lambda: group),
+    )
+    # Read on the line after the split's startup: nothing past it is needed.
+    monkeypatch.setattr(aiter_mla, "sparse_prefill_kv_granularity", stop)
+    config = SimpleNamespace(
+        hf_config=SimpleNamespace(index_topk=2048, index_kpool=1, index_n_heads=32),
+        index_cache_dtype="fp4",
+        kv_cache_dtype="fp8",
+    )
+    runner = SimpleNamespace(
+        config=config,
+        max_bs=4,
+        block_size=64,
+        kv_cache_dtype="fp8",
+        has_mla_indexer=True,
+    )
+    builder = object.__new__(aiter_mla.AiterMLAMetadataBuilder)
+    with pytest.raises(_Stop):
+        builder.__init__(runner)
+    assert asked == [config]
+    return builder, warmed, group
 
 
-def test_the_builder_sizes_and_warms_the_split():
-    """`__init__` computes the split width and, when it splits, warms the TP
-    all-gather before the memory profile: the builder is too heavy to construct
-    here, so its source is read. Without these the split is off, or RCCL's first
-    all-gather allocation lands outside the KV budget."""
-    calls = _calls(aiter_mla.AiterMLAMetadataBuilder.__init__)
-    assert calls.count("_prefill_indexer_tp_world") == 1
-    assert calls.count("warm_qsplit_gather") == 1
+@pytest.mark.parametrize("width", [1, 2, 8])
+def test_the_builder_warms_the_split_s_gather_only_when_it_splits(monkeypatch, width):
+    """The constructor takes the run's split width and, when it splits, warms
+    the TP all-gather at that width before the memory profile, so RCCL's first
+    all-gather allocation lands inside the KV budget. A run that does not
+    split never gathers: the gather is a collective."""
+    builder, warmed, group = _construct(monkeypatch, width)
+    assert builder._index_prefill_tp_world == width
+    assert warmed == ([(group, width, "cpu")] if width > 1 else [])
 
 
 def test_fp4_prefill_rows_take_the_tp_split(monkeypatch):
@@ -194,24 +236,67 @@ def test_fp4_prefill_rows_take_the_tp_split(monkeypatch):
     assert metadata.index_rows == "index rows"
 
 
-def test_topk_buffer_holds_the_gathered_rows():
-    """`sparse_attn_indexer` sizes its top-k buffer to at least the rows the
-    split's all-gather writes (`IndexRows.out_rows`, up to TP - 1 past the
+@pytest.mark.parametrize(
+    "rows, out_rows",
+    [
+        pytest.param(1, 8, id="fewer-rows-than-tp"),
+        pytest.param(9, 16, id="rows-not-a-multiple-of-tp"),
+        pytest.param(16, 16, id="rows-a-multiple-of-tp"),
+    ],
+)
+def test_topk_buffer_holds_the_gathered_rows(monkeypatch, rows, out_rows):
+    """`sparse_attn_indexer` hands the scorer a top-k buffer of the rows the
+    split's all-gather writes (`IndexRows.out_rows`, at TP 8 up to 7 past the
     step's rows); a buffer of the step's rows alone would hand the gather a
-    short slice whenever the rows do not divide by TP."""
-    path = Path(aiter_mla.__file__).parents[1] / "indexer" / "indexer_forward.py"
-    tree = ast.parse(path.read_text())
-    [func] = [
-        n
-        for n in ast.walk(tree)
-        if isinstance(n, ast.FunctionDef) and n.name == "sparse_attn_indexer"
-    ]
-    [alloc] = [
-        n.value
-        for n in ast.walk(func)
-        if isinstance(n, ast.Assign)
-        and any(isinstance(t, ast.Name) and t.id == "topk_indices" for t in n.targets)
-        and isinstance(n.value, ast.Call)
-        and ast.unparse(n.value.func) == "torch.empty"
-    ]
-    assert "out_rows" in ast.dump(alloc.args[0])
+    short slice whenever the rows do not divide by TP. The allocation follows
+    every scoring path; the FP8 one needs the fewest stand-ins."""
+    f, seen, topk = indexer_forward, {}, 8
+
+    def score_topk(*args, out, **kwargs):
+        seen["out"] = out
+        raise _Stop
+
+    monkeypatch.setattr(f, "score_topk", score_topk)
+    monkeypatch.setattr(f, "get_dcp_world_size", lambda: 1)
+    monkeypatch.setattr(f, "pcp_is_enabled", lambda: False)
+    monkeypatch.setattr(f, "indexer_k_quant_and_cache", lambda *a, **kw: None)
+    monkeypatch.setattr(f, "_index_cache", lambda *a: None)
+    indexer = SimpleNamespace(
+        _indexer_fp4=False,
+        use_nope_cache_fusion=False,
+        _index_cache_layout=None,
+        exchange_stream=None,
+    )
+    monkeypatch.setattr(
+        f,
+        "get_current_atom_config",
+        lambda: SimpleNamespace(
+            kv_cache_block_size=16,
+            dcp_config=SimpleNamespace(interleave_size=1),
+            compilation_config=SimpleNamespace(static_forward_context={"idx": indexer}),
+        ),
+    )
+    metadata = SimpleNamespace(
+        slot_mapping=None,
+        run_sparse=True,
+        index_rows=SimpleNamespace(out_rows=out_rows),
+    )
+    monkeypatch.setattr(
+        f,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            attn_metadata=metadata,
+            context=SimpleNamespace(is_dummy_run=False, is_prefill=True),
+        ),
+    )
+    args = dict.fromkeys(inspect.signature(f.sparse_attn_indexer).parameters)
+    args.update(
+        hidden_states=torch.zeros(rows, 8),
+        k_cache_prefix="idx.k_cache",
+        kv_cache=torch.zeros(1, 16, 4),
+        topk_tokens=topk,
+        use_qk_rope_cache_fusion=False,
+    )
+    with pytest.raises(_Stop):
+        f.sparse_attn_indexer(**args)
+    assert seen["out"].shape == (out_rows, topk)

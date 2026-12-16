@@ -175,8 +175,9 @@ def indexer_qsplit_world(
     kv_consumer: bool,
 ) -> int:
     """TP width a TP-replicated prefill indexer splits its query rows over
-    (`RowSplit` with `group="tp"`); 1 means no split. Read by DeepSeek-V4's
-    builder and by the MLA builder's FP4 prefill indexer (GLM-5.x).
+    (`RowSplit` with `group="tp"`); 1 means no split. Read through
+    `tp_indexer_qsplit_world` by DeepSeek-V4's builder and by the MLA
+    builder's FP4 prefill indexer (GLM-5.x).
 
     The indexer is replicated across TP, so every rank would score the
     same rows. The split needs every TP rank to hold the same rows, which DP
@@ -203,6 +204,40 @@ def indexer_qsplit_world(
     ):
         return 1
     return tp
+
+
+def tp_indexer_qsplit_world(
+    config, *, dcp: int, enabled: bool, gfx1250_opus: bool
+) -> int:
+    """`indexer_qsplit_world` for this run, read once at a builder's startup:
+    the deployment's TP width (and its device group's), DP attention, TBO,
+    PCP and P/D role. The builder supplies what is its own: the split's
+    switch, whether it scores through gfx1250 OPUS, and the DCP width as it
+    reads it. Below TP 2 no split is possible and the TP group is not read."""
+    from aiter.dist.parallel_state import (
+        get_tensor_model_parallel_world_size,
+        get_tp_group,
+    )
+
+    from atom.distributed.pcp_utils import get_pcp_world_size
+    from atom.kv_transfer.disaggregation.factory import is_pd_consumer
+
+    tp = get_tensor_model_parallel_world_size()
+    if tp <= 1:
+        return 1
+    return indexer_qsplit_world(
+        tp,
+        physical_tp=torch.distributed.get_world_size(get_tp_group().device_group),
+        enabled=enabled,
+        gfx1250_opus=gfx1250_opus,
+        dp_attention=bool(config.enable_dp_attention),
+        # A TBO run's prefill does not split: its ubatches' rows do not take
+        # the split yet.
+        tbo=bool(config.enable_tbo),
+        pcp=get_pcp_world_size(),
+        dcp=dcp,
+        kv_consumer=is_pd_consumer(config.kv_transfer_config),
+    )
 
 
 def warm_qsplit_gather(group, world: int, device) -> None:
