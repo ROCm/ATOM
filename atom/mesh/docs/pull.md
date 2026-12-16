@@ -111,6 +111,19 @@ request until it has scheduled it. A request that leaves before its prefill
 ends takes its prefix out of the record: a request that waited for that prefix
 on the same rank is charged it.
 
+Run it with `--kv-events`. The router's own record cannot tell that a rank
+evicted a prefix or that the store no longer has it; the ranks' KV events can:
+
+| On each prefill instance | The router then |
+| --- | --- |
+| `ATOM_KV_EVENTS_ENABLE=1` | Takes each rank's device cache from its KV events, and keeps its own record for the prefixes still being prefilled. |
+| `ATOM_KV_EVENTS_REUSE=1` | Reads what each request reused when its prefill started. Less than its grant counted on: the rank's finished record and the store's copy past the actual reuse are dropped, and the request is charged the difference (`mesh_pull_raised_tokens_total{cause="reuse"}`). |
+
+`mesh_pull_reuse_tokens_total{branch,kind}` sets the reuse the grants counted
+on (`estimated`) against what the ranks reported (`actual`), by branch, and
+`mesh_pull_reuse_reports_total{result}` counts the reports. Without
+`--kv-events` the router warns once per model and counts on its record alone.
+
 With `--pull-lanes`, the lanes are looked at in their turn, and a lane moves up
 by the tokens its request is charged.
 

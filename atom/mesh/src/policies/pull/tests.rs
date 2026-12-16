@@ -838,6 +838,116 @@ async fn affinity_reads_the_device_caches_from_kv_events_while_a_request_waits()
     assert_eq!(routed, [(1000, Q.to_string()), (1000, P.to_string())]);
 }
 
+/// The ranks' reuse reports, by worker URL.
+#[derive(Debug, Default)]
+struct Reports {
+    reuse: std::sync::Mutex<Vec<(String, u64, u32)>>,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+impl Reports {
+    /// The rank of `worker` reused `reused` tokens of the request sent as `id`.
+    fn reused(&self, worker: &Arc<dyn Worker>, id: &str, reused: u32) {
+        let report = (worker.url().to_string(), request_key(id), reused);
+        self.reuse.lock().unwrap().push(report);
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl PrefixMatchProvider for Reports {
+    fn match_workers(&self, _tokens: &[u32], workers: &[Arc<dyn Worker>]) -> Vec<Option<u32>> {
+        vec![None; workers.len()]
+    }
+
+    fn reuse_generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn take_reuse(&self, worker: &str) -> Vec<(u64, u32)> {
+        let mut reuse = self.reuse.lock().unwrap();
+        let (taken, kept) = reuse.drain(..).partition(|(url, ..)| url == worker);
+        *reuse = kept;
+        taken
+            .into_iter()
+            .map(|(_, key, reused)| (key, reused))
+            .collect()
+    }
+}
+
+/// Two ranks of P that pull and report their reuse, a prompt of 1024 tokens prefilled
+/// on rank 0, and its next turn of 1280 granted there on the 1024 it holds, sent as
+/// `turn-2`.
+async fn a_turn_on_the_rank_that_holds_its_prefix() -> (
+    Arc<PullPolicy>,
+    Arc<Reports>,
+    Vec<Arc<dyn Worker>>,
+    PullLink,
+    RouteLease,
+) {
+    let policy = policy(affine(patient()));
+    let reports = Arc::new(Reports::default());
+    policy.set_kv_events(reports.clone());
+    let workers = ranks(P, 2);
+    let link = PullLink::open(policy.board(), P);
+    link.read(0, [(0, said(10_000, 8, 0)), (1, said(10_000, 8, 0))]);
+    let (_, first) = pick(&policy, &workers, &tokens(1, 1024)).await;
+    drop(first.inspect(RouteLease::prefill_complete));
+    let (decided, second) = pick(&policy, &workers, &tokens(1, 1280)).await;
+    assert_eq!(
+        (decided.0, decided.1, decided.2),
+        (Some(0), "holder", Some(256))
+    );
+    let second = second.unwrap();
+    second.sent("turn-2");
+    assert_eq!(counted(&workers), [(1, 256), (0, 0)]);
+    (policy, reports, workers, link, second)
+}
+
+#[tokio::test]
+async fn affinity_keeps_its_record_when_a_rank_reused_what_the_grant_counted_on() {
+    let (policy, reports, workers, link, _second) =
+        a_turn_on_the_rank_that_holds_its_prefix().await;
+    // A report of a request nobody granted, and one of the reuse counted on: an engine
+    // may back off a block.
+    reports.reused(&workers[0], "nobody", 0);
+    reports.reused(&workers[0], "turn-2", 1008);
+    // Rank 0 has too much ahead: rank 1 still loads the prefix from the store.
+    link.read(0, [(0, said(0, 8, 5000)), (1, said(10_000, 8, 0))]);
+    assert_eq!(counted(&workers), [(1, 256), (0, 0)]);
+    let (decided, _third) = pick(&policy, &workers, &tokens(1, 1280)).await;
+    assert_eq!(
+        (decided.0, decided.1, decided.2),
+        (Some(1), "hit", Some(256))
+    );
+}
+
+#[tokio::test]
+async fn affinity_corrects_its_record_and_the_charge_when_a_rank_reused_less() {
+    let (policy, reports, workers, link, second) = a_turn_on_the_rank_that_holds_its_prefix().await;
+    // Rank 0 had evicted the prefix, and loaded nothing of it: the request prefills all
+    // 1280 tokens there, which count against the rank until its figures count them.
+    reports.reused(&workers[0], "turn-2", 0);
+    link.read(0, [(0, said(10_000, 8, 0)), (1, said(10_000, 8, 0))]);
+    assert_eq!(counted(&workers), [(1, 1280), (0, 0)]);
+    assert_eq!(
+        policy.board().room(P, Some(0), Instant::now()),
+        open(8720, 7, 1280)
+    );
+    // A report of the same request again changes nothing.
+    reports.reused(&workers[0], "turn-2", 0);
+    link.read(0, [(0, said(0, 8, 5000)), (1, said(10_000, 8, 0))]);
+    assert_eq!(counted(&workers), [(1, 1280), (0, 0)]);
+    // The store's copy is not counted on either: rank 1 would compute the prompt.
+    let (decided, third) = pick(&policy, &workers, &tokens(1, 1280)).await;
+    assert_eq!(
+        (decided.0, decided.1, decided.2),
+        (Some(1), "cold", Some(1280))
+    );
+    drop((second, third));
+    assert_eq!(counted(&workers), [(0, 0), (0, 0)]);
+}
+
 #[tokio::test]
 async fn affinity_forgets_a_removed_worker() {
     let policy = policy(affine(patient()));

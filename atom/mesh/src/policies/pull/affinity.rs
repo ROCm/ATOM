@@ -204,6 +204,21 @@ impl State {
         self.index.release(request)
     }
 
+    /// The worker's rank reused `reused` prompt tokens of `request`: what the record
+    /// counted on past that is stale ([`PrefixIndex::note_reuse`]). Whether any was.
+    pub(super) fn note_reuse(&mut self, request: u64, reused: usize) -> bool {
+        let stale = self.index.note_reuse(request, reused);
+        if stale {
+            self.version += 1;
+        }
+        stale
+    }
+
+    /// The workers the index knows, by URL.
+    pub(super) fn workers(&self) -> impl Iterator<Item = &str> {
+        self.slots.keys().map(String::as_str)
+    }
+
     pub(super) fn remove_worker(&mut self, url: &str) {
         if let Some(slot) = self.slots.remove(url) {
             self.version += 1;

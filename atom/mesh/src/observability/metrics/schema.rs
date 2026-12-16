@@ -293,6 +293,9 @@ pub mod names {
     pub const PULL_QUEUE_REQUESTS: &str = "mesh_pull_queue_requests";
     pub const PULL_QUEUE_WAIT_DURATION_SECONDS: &str = "mesh_pull_queue_wait_duration_seconds";
     pub const PULL_RANK_TOKENS: &str = "mesh_pull_rank_tokens";
+    pub const PULL_REUSE_REPORTS_TOTAL: &str = "mesh_pull_reuse_reports_total";
+    pub const PULL_REUSE_TOKENS_TOTAL: &str = "mesh_pull_reuse_tokens_total";
+    pub const PULL_RAISED_TOKENS_TOTAL: &str = "mesh_pull_raised_tokens_total";
 
     pub const WORKER_CB_STATE: &str = "mesh_worker_cb_state";
     pub const WORKER_CB_TRANSITIONS_TOTAL: &str = "mesh_worker_cb_transitions_total";
@@ -588,6 +591,24 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
         name: names::PULL_RANK_TOKENS,
         kind: MetricKind::Gauge,
         help: "Prefill tokens of a rank as the pull policy last read them on its instance's Session, by worker (base URL), dp_rank, part (want: what the rank said it can take; granted: granted to it since, which its figures do not count yet; backlog: what it said it has not computed)",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::PULL_REUSE_REPORTS_TOTAL,
+        kind: MetricKind::Counter,
+        help: "Prefix reuse reports of the ranks the pull policy read with --pull-affinity, by result (stale: the rank reused less than the grant counted on and the prefix record was corrected; short: less, with nothing to correct; met: at least as much; unknown: no granted request in flight by that id)",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::PULL_REUSE_TOKENS_TOTAL,
+        kind: MetricKind::Counter,
+        help: "Prompt tokens of the requests whose rank reported its reuse to the pull policy, by the grant's branch and kind (estimated: the reuse the grant counted on; actual: what the rank reported)",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::PULL_RAISED_TOKENS_TOTAL,
+        kind: MetricKind::Counter,
+        help: "Prefill tokens the pull policy charged a worker after a grant, by cause (inherited: the request waited for a prefix whose producer left before prefilling it; reuse: the rank reported less reuse than the grant counted on)",
         status: MetricStatus::Active,
     },
     MetricSpec {
