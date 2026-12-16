@@ -2992,7 +2992,6 @@ def test_only_kimi_slot_backends_build_mla_staging(monkeypatch):
         block_tensor_views=[_DeviceView() for _ in roles],
     )
     monkeypatch.delenv("ATOM_PD_MLA_STAGING", raising=False)
-    monkeypatch.delenv("ATOM_GLM5_KPOOL", raising=False)
     for kimi in (True, False):
         # The reserve the connector's __init__ takes, from the producer config.
         config = SimpleNamespace(
