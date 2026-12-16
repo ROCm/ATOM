@@ -892,7 +892,7 @@ class RetainingBlockPool(BlockPool):
 
         A block `_put_front` moved there (a lapsed claim, a dead copy) is
         spent before older content behind it, so it reports 0.0, the oldest
-        time: a checkpoint is never evicted to spare it."""
+        time: only a demoted checkpoint (at -inf) is evicted before it."""
         if self._retain_rank:
             self._set_aside_front()
         cached = self._cached
