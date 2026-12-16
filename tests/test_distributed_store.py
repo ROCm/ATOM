@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: MIT
-"""Rendezvous ports stay owned from allocation through worker shutdown."""
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""Rendezvous ports stay owned from allocation through worker shutdown.
+ModelRunner's rendezvous on GPUs is in tests/gpu/test_distributed_store.py."""
 
 import ast
 import copy
@@ -7,6 +10,7 @@ import errno
 import multiprocessing
 import socket
 import time
+from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -56,6 +60,14 @@ def test_distributed_initializers_forward_custom_all_reduce_policy(
 
 @pytest.fixture
 def manager(monkeypatch):
+    with core_manager(monkeypatch) as manager:
+        yield manager
+
+
+@contextmanager
+def core_manager(monkeypatch):
+    """A `CoreManager` with only its shared state (no engines), closed on exit;
+    also tests/gpu/test_distributed_store.py's."""
     for name in (
         "ATOM_DP_SIZE",
         "ATOM_DP_SIZE_LOCAL",
@@ -206,98 +218,6 @@ def test_multinode_requires_shared_fixed_port(manager, rank):
             SimpleNamespace(parallel_config=pc), multinode=True
         )
     assert not manager._distributed_stores
-
-
-def _model_runner_worker(pc, layout, global_rank):
-    from aiter import destroy_dist_env
-    from aiter.dist.parallel_state import (
-        get_dp_group,
-        get_pcp_group,
-        get_pp_group,
-        get_tp_group,
-    )
-
-    from atom.model_engine.model_runner import ModelRunner
-
-    tp, pp, dp, pcp, dcp = layout
-    stage_span = tp * pcp
-    pc.data_parallel_rank = global_rank // (pp * stage_span)
-    pc.data_parallel_rank_local = pc.data_parallel_rank
-    pc.pipeline_parallel_rank = global_rank // stage_span % pp
-    config = SimpleNamespace(
-        parallel_config=pc,
-        tensor_parallel_size=tp,
-        sequence_parallel_size=1,
-        tp_world_size=tp,
-        pipeline_parallel_size=pp,
-        prefill_context_parallel_size=pcp,
-        pcp_group_size=pcp,
-        decode_context_parallel_size=dcp,
-        is_multinode_tp=False,
-        tp_rank_start=0,
-        disable_custom_all_reduce=False,
-        master_addr="127.0.0.1",
-        port=0,
-    )
-    runner = ModelRunner.__new__(ModelRunner)
-    runner.config = config
-    runner._setup_device_and_distributed(global_rank % stage_span, config)
-    try:
-        assert dist.get_rank() == global_rank
-        assert dist.get_world_size() == tp * pp * dp * pcp
-        assert get_tp_group().world_size == tp
-        assert get_pp_group().world_size == pp
-        assert get_dp_group().world_size == dp
-        assert get_pcp_group().world_size == pcp
-        value = torch.tensor(global_rank + 1, device=runner.device)
-        dist.all_reduce(value)
-        world_size = dist.get_world_size()
-        assert value.item() == world_size * (world_size + 1) // 2
-        torch.cuda.synchronize()
-    finally:
-        destroy_dist_env()
-
-
-@pytest.mark.parametrize(
-    "layout",
-    [
-        (2, 1, 1, 1, 1),
-        (1, 1, 2, 1, 1),
-        (2, 1, 2, 1, 1),
-        (1, 2, 1, 1, 1),
-        (1, 1, 1, 2, 1),
-        (2, 1, 1, 1, 2),
-        (1, 1, 8, 1, 1),
-    ],
-    ids=["tp", "dp", "tp_dp", "pp", "pcp", "dcp", "dp8"],
-)
-def test_model_runner_connects_to_managed_store(manager, layout):
-    tp, pp, dp, pcp, _ = layout
-    world_size = tp * pp * dp * pcp
-    if not torch.version.hip or torch.cuda.device_count() < world_size:
-        pytest.skip(f"requires {world_size} ROCm GPUs and AITER")
-    pytest.importorskip("aiter")
-    config = SimpleNamespace(parallel_config=ParallelConfig(data_parallel_size=dp))
-    manager._start_distributed_store(config)
-    _spawn_workers(
-        _model_runner_worker,
-        [(config.parallel_config, layout, rank) for rank in range(world_size)],
-    )
-    _assert_port_owned(config.parallel_config.data_parallel_base_port)
-
-
-def test_standalone_model_runner_keeps_rank_zero_rendezvous(manager):
-    if not torch.version.hip or torch.cuda.device_count() < 2:
-        pytest.skip("requires 2 ROCm GPUs and AITER")
-    pytest.importorskip("aiter")
-    from atom.utils import get_open_port
-
-    # Standalone callers choose a shared endpoint without a CoreManager.
-    pc = ParallelConfig(data_parallel_base_port=get_open_port())
-    assert not pc._managed_distributed_store
-    _spawn_workers(
-        _model_runner_worker, [(pc, (2, 1, 1, 1, 1), rank) for rank in range(2)]
-    )
 
 
 @pytest.mark.parametrize(

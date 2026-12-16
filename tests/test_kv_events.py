@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Tests for atom/distributed/kv_events.py and the BlockManager hooks.
 
@@ -18,6 +19,7 @@ Covers:
 
 from __future__ import annotations
 
+import array
 import contextlib
 import time
 from types import SimpleNamespace
@@ -25,6 +27,7 @@ from types import SimpleNamespace
 import msgspec
 import pytest
 from conftest import MockConfig
+from wait_helpers import WAIT_S, wait_until
 
 from atom.config import KVEventsConfig
 from atom.distributed.kv_events import (
@@ -48,6 +51,10 @@ from atom.model_engine.block_manager import BlockManager
 from atom.model_engine.scheduler import Scheduler
 from atom.model_engine.sequence import new_token_ids
 
+# zmq poll timeouts are in milliseconds.
+_WAIT_MS = int(WAIT_S * 1000)
+_POLL_MS = 200
+
 # ── helpers ───────────────────────────────────────────────────────────────
 
 
@@ -57,11 +64,11 @@ def _bm_with_events(**overrides) -> BlockManager:
     class _KVEventsConfig:
         enable = True
 
-    kwargs = dict(
-        enable_prefix_caching=True,
-        kv_cache_block_size=4,
-        num_kvcache_blocks=8,
-    )
+    kwargs = {
+        "enable_prefix_caching": True,
+        "kv_cache_block_size": 4,
+        "num_kvcache_blocks": 8,
+    }
     kwargs.update(overrides)
     cfg = MockConfig(**kwargs)
     cfg.kv_events_config = _KVEventsConfig()
@@ -590,8 +597,9 @@ class TestSchedulerRemoteStore:
     @staticmethod
     def _scheduler(hash_block_size: int, blocks: dict[int, tuple[int, list[int]]]):
         calls: list[dict] = []
+        # A block keeps its tokens as int32 bytes (`Block.token_bytes`).
         table = {
-            bid: SimpleNamespace(hash=h, token_ids=toks)
+            bid: SimpleNamespace(hash=h, token_bytes=array.array("i", toks).tobytes())
             for bid, (h, toks) in blocks.items()
         }
         bm = SimpleNamespace(
@@ -1073,13 +1081,8 @@ class TestReplayEndpointWiring:
             sub.setsockopt(zmq.SUBSCRIBE, b"")
             sub.connect(endpoint)
             decoder = msgspec.msgpack.Decoder(EventBatch)
-            frames: list[bytes] | None = None
-            for _ in range(10):
-                pub.publish([BlockRemoved(block_hashes=[7], medium=MEDIUM_GPU)])
-                if sub.poll(timeout=200):
-                    frames = sub.recv_multipart()
-                    break
-            assert frames is not None, "SUB did not receive any batch"
+            event = BlockRemoved(block_hashes=[7], medium=MEDIUM_GPU)
+            frames = _first_live_batch(sub, lambda: pub.publish([event]))
             # Wire layout is [topic, seq, payload]; topic is empty by default.
             assert len(frames) == 3
             topic, seq_bytes, payload = frames
@@ -1104,27 +1107,20 @@ class TestReplayEndpointWiring:
             sub.setsockopt(zmq.SUBSCRIBE, b"")
             sub.connect(endpoint)
             # Warm up past the ZMQ "slow joiner": publish until the SUB actually
-            # receives one (subscription now live), then drain extras.
-            warmed = False
-            for _ in range(20):
-                pub.publish([BlockRemoved(block_hashes=[0], medium=MEDIUM_GPU)])
-                if sub.poll(timeout=200):
-                    sub.recv_multipart()
-                    warmed = True
-                    break
-            assert warmed, "SUB never received a warm-up batch"
+            # receives one (subscription now live), then drain extras. A
+            # warm-up batch arriving after the drain still carries the seq
+            # right before the next ones, so the check below holds either way.
+            warm_up = BlockRemoved(block_hashes=[0], medium=MEDIUM_GPU)
+            _first_live_batch(sub, lambda: pub.publish([warm_up]))
             while sub.poll(timeout=100):
                 sub.recv_multipart()
             # The next batches must arrive with strictly consecutive seqs.
             for i in range(5):
                 pub.publish([BlockRemoved(block_hashes=[i], medium=MEDIUM_GPU)])
             seqs: list[int] = []
-            polls = 50
-            while len(seqs) < 5 and polls > 0:
-                if sub.poll(timeout=200):
-                    _, seq_bytes, _ = sub.recv_multipart()
-                    seqs.append(int.from_bytes(seq_bytes, "big"))
-                polls -= 1
+            while len(seqs) < 5 and sub.poll(timeout=_WAIT_MS):
+                _, seq_bytes, _ = sub.recv_multipart()
+                seqs.append(int.from_bytes(seq_bytes, "big"))
             assert len(seqs) == 5, seqs
             assert all(seqs[i + 1] == seqs[i] + 1 for i in range(4)), seqs
         finally:
@@ -1144,17 +1140,13 @@ class TestReplayEndpointWiring:
         try:
             for i in range(3):
                 pub.publish([BlockRemoved(block_hashes=[i], medium=MEDIUM_GPU)])
-            polls = 100
-            while pub.stats["sent"] < 3 and polls > 0:
-                time.sleep(0.02)
-                polls -= 1
-            assert pub.stats["sent"] == 3
+            _wait_sent(pub, 3)
 
             dealer = ctx.socket(zmq.DEALER)
             dealer.connect(replay_ep)
             dealer.send(b"\x00" * 8)  # start_seq = 0
             replayed_seqs: list[int] = []
-            while len(replayed_seqs) < 3 and dealer.poll(timeout=1000):
+            while len(replayed_seqs) < 3 and dealer.poll(timeout=_WAIT_MS):
                 _, seq_bytes, payload = dealer.recv_multipart()
                 replayed_seqs.append(int.from_bytes(seq_bytes, "big"))
                 msgspec.msgpack.Decoder(EventBatch).decode(payload)
@@ -1174,17 +1166,13 @@ class TestReplayEndpointWiring:
         try:
             for i in range(4):
                 pub.publish([BlockRemoved(block_hashes=[i], medium=MEDIUM_GPU)])
-            polls = 100
-            while pub.stats["sent"] < 4 and polls > 0:
-                time.sleep(0.02)
-                polls -= 1
-            assert pub.stats["sent"] == 4
+            _wait_sent(pub, 4)
 
             dealer = ctx.socket(zmq.DEALER)
             dealer.connect(replay_ep)
             dealer.send((2).to_bytes(8, "big"))  # start_seq = 2
             replayed_seqs: list[int] = []
-            while len(replayed_seqs) < 2 and dealer.poll(timeout=1000):
+            while len(replayed_seqs) < 2 and dealer.poll(timeout=_WAIT_MS):
                 _, seq_bytes, _ = dealer.recv_multipart()
                 replayed_seqs.append(int.from_bytes(seq_bytes, "big"))
             dealer.close(linger=0)
@@ -1205,17 +1193,13 @@ class TestReplayEndpointWiring:
         try:
             for i in range(3):
                 pub.publish([BlockRemoved(block_hashes=[i], medium=MEDIUM_GPU)])
-            polls = 100
-            while pub.stats["sent"] < 3 and polls > 0:
-                time.sleep(0.02)
-                polls -= 1
-            assert pub.stats["sent"] == 3
+            _wait_sent(pub, 3)
             dealer = ctx.socket(zmq.DEALER)
             dealer.connect("inproc://term-router")
             dealer.send(b"\x00" * 8)
             data: list[int] = []
             window = None
-            while dealer.poll(timeout=1000):
+            while dealer.poll(timeout=_WAIT_MS):
                 _, seq_bytes, payload = dealer.recv_multipart()
                 if seq_bytes == REPLAY_DONE:
                     window = msgspec.msgpack.decode(payload)
@@ -1240,17 +1224,13 @@ class TestReplayEndpointWiring:
         try:
             for i in range(2):
                 pub.publish([BlockRemoved(block_hashes=[i], medium=MEDIUM_GPU)])
-            polls = 100
-            while pub.stats["sent"] < 2 and polls > 0:
-                time.sleep(0.02)
-                polls -= 1
-            assert pub.stats["sent"] == 2
+            _wait_sent(pub, 2)
             dealer = ctx.socket(zmq.DEALER)
             dealer.connect("inproc://term-router2")
             dealer.send((99).to_bytes(8, "big"))  # start_seq beyond latest
             data: list[int] = []
             got_terminal = False
-            while dealer.poll(timeout=1000):
+            while dealer.poll(timeout=_WAIT_MS):
                 _, seq_bytes, _ = dealer.recv_multipart()
                 if seq_bytes == REPLAY_DONE:
                     got_terminal = True
@@ -1276,27 +1256,26 @@ class TestReplayEndpointWiring:
         try:
             for i in range(3):
                 pub.publish([BlockRemoved(block_hashes=[i], medium=MEDIUM_GPU)])
-            polls = 200
-            while pub.stats["sent"] < 3 and polls > 0:
-                time.sleep(0.02)
-                polls -= 1
+            _wait_sent(pub, 3)
             dealer = ctx.socket(zmq.DEALER)
             dealer.connect("inproc://test-kv-replay-malformed-router")
             dealer.send(b"")  # empty start_seq
             dealer.send(b"\x00" * 3)  # too short
             dealer.send(b"\x00" * 9)  # too long
             dealer.send((1).to_bytes(8, "big"))  # the only valid one
+            # The router answers in request order, so a reply to a malformed
+            # request would arrive before the valid one's terminal frame.
             got: list[int] = []
-            dones = 0
-            while dealer.poll(timeout=500):
+            done = False
+            while dealer.poll(timeout=_WAIT_MS):
                 _, seq_bytes, _ = dealer.recv_multipart()
                 if seq_bytes == REPLAY_DONE:
-                    dones += 1
-                else:
-                    got.append(int.from_bytes(seq_bytes, "big"))
+                    done = True
+                    break
+                got.append(int.from_bytes(seq_bytes, "big"))
             dealer.close(linger=0)
             assert got == [1, 2]
-            assert dones == 1
+            assert done
             assert pub.stats["replayed"] == 2
         finally:
             pub.shutdown()
@@ -1316,17 +1295,13 @@ class TestReplayEndpointWiring:
         try:
             for i in range(n):
                 pub.publish([BlockRemoved(block_hashes=[i], medium=MEDIUM_GPU)])
-            polls = 500
-            while pub.stats["sent"] < n and polls > 0:
-                time.sleep(0.02)
-                polls -= 1
-            assert pub.stats["sent"] == n
+            _wait_sent(pub, n)
             dealer = ctx.socket(zmq.DEALER)
             dealer.connect("inproc://test-kv-replay-chunk-router")
             dealer.send((10).to_bytes(8, "big"))
             got: list[int] = []
             window = None
-            while dealer.poll(timeout=1000):
+            while dealer.poll(timeout=_WAIT_MS):
                 _, seq_bytes, payload = dealer.recv_multipart()
                 if seq_bytes == REPLAY_DONE:
                     window = msgspec.msgpack.decode(payload)
@@ -1355,17 +1330,13 @@ class TestReplayEndpointWiring:
         try:
             for i in range(20):
                 pub.publish([BlockRemoved(block_hashes=[i], medium=MEDIUM_GPU)])
-            polls = 200
-            while pub.stats["sent"] < 20 and polls > 0:
-                time.sleep(0.02)
-                polls -= 1
-            pub._queue.put_nowait(None)  # stop the sender thread
-            pub._sender.join(timeout=2.0)
+            _wait_sent(pub, 20)
+            _stop_sender(pub)
             pub._replay_chunk = 7
 
             dealer.connect("inproc://test-kv-replay-yield-router")
             dealer.send(b"\x00" * 8)
-            assert pub._replay.poll(timeout=1000)
+            assert pub._replay.poll(timeout=_WAIT_MS)
             pub._accept_replay_request()
             assert pub._pending_replay is not None
 
@@ -1380,7 +1351,7 @@ class TestReplayEndpointWiring:
 
             got: list[int] = []
             done = False
-            while dealer.poll(timeout=1000):
+            while dealer.poll(timeout=_WAIT_MS):
                 _, seq_bytes, _ = dealer.recv_multipart()
                 if seq_bytes == REPLAY_DONE:
                     done = True
@@ -1419,29 +1390,20 @@ class TestReplayEndpointWiring:
         try:
             for i in range(n):
                 pub.publish([BlockRemoved(block_hashes=[i], medium=MEDIUM_GPU)])
-            polls = 500
-            while pub.stats["sent"] < n and polls > 0:
-                time.sleep(0.02)
-                polls -= 1
-            assert pub.stats["sent"] == n
+            _wait_sent(pub, n)
 
             dealer.connect(replay_ep)
             dealer.send(b"\x00" * 8)  # start_seq = 0: replay everything, never read
-            polls = 500
-            while pub.stats["replay_aborted"] == 0 and polls > 0:
-                time.sleep(0.02)
-                polls -= 1
+            wait_until(
+                lambda: pub.stats["replay_aborted"] > 0, "the replay to be abandoned"
+            )
             assert pub.stats["replay_aborted"] == 1
             assert pub.stats["replayed"] < n
             assert pub._sender.is_alive()
 
             # Live publication keeps flowing after the abandoned replay.
             pub.publish([BlockRemoved(block_hashes=[n], medium=MEDIUM_GPU)])
-            polls = 200
-            while pub.stats["sent"] < n + 1 and polls > 0:
-                time.sleep(0.02)
-                polls -= 1
-            assert pub.stats["sent"] == n + 1
+            _wait_sent(pub, n + 1)
         finally:
             dealer.close(linger=0)
             pub.shutdown()
@@ -1460,8 +1422,7 @@ class TestReplayEndpointWiring:
         # data seq, even when the raw counter lands exactly on it.
         pytest.importorskip("zmq")
         pub = ZmqEventPublisher(endpoint="inproc://sentinel-pub", buffer_steps=4)
-        pub._queue.put_nowait(None)  # stop sender so we can inspect the queue
-        pub._sender.join(timeout=2.0)
+        _stop_sender(pub)  # so we can inspect the queue
         try:
             reserved = int.from_bytes(REPLAY_DONE, "big")  # 2**64 - 1
             pub._seq_gen = iter([reserved, reserved + 1, 5])
@@ -1478,8 +1439,7 @@ class TestReplayEndpointWiring:
         # a visible gap like an overflow drop, not a silent renumbering.
         pytest.importorskip("zmq")
         pub = ZmqEventPublisher(endpoint="inproc://test-kv-seq-encode", buffer_steps=4)
-        pub._queue.put_nowait(None)  # stop sender so we can inspect the queue
-        pub._sender.join(timeout=2.0)
+        _stop_sender(pub)  # so we can inspect the queue
 
         class _BadEncoder:
             def encode(self, _):
@@ -1505,8 +1465,7 @@ class TestReplayEndpointWiring:
         # gap for subscribers (rather than silently vanishing).
         pytest.importorskip("zmq")
         pub = ZmqEventPublisher(endpoint="inproc://test-kv-seq-drop", buffer_steps=1)
-        pub._queue.put_nowait(None)  # stop the sender so the queue stays full
-        pub._sender.join(timeout=2.0)
+        _stop_sender(pub)  # so the queue stays full
         try:
             for i in range(5):
                 pub.publish([BlockRemoved(block_hashes=[i], medium=MEDIUM_GPU)])
@@ -1529,9 +1488,7 @@ class TestReplayEndpointWiring:
         # drop the oldest queued item and tick stats["dropped"].
         pytest.importorskip("zmq")
         pub = ZmqEventPublisher(endpoint="inproc://test-kv-events-drop", buffer_steps=1)
-        # Stop the sender so the queue stays at capacity.
-        pub._queue.put_nowait(None)
-        pub._sender.join(timeout=2.0)
+        _stop_sender(pub)  # so the queue stays at capacity
         try:
             for i in range(5):
                 pub.publish([BlockRemoved(block_hashes=[i], medium=MEDIUM_GPU)])
@@ -1564,11 +1521,30 @@ class TestReplayEndpointWiring:
 
 
 def _wait_sent(pub, n: int) -> None:
-    polls = 200
-    while pub.stats["sent"] < n and polls > 0:
-        time.sleep(0.02)
-        polls -= 1
+    wait_until(lambda: pub.stats["sent"] >= n, f"the sender to send {n} batches")
     assert pub.stats["sent"] == n
+
+
+def _stop_sender(pub) -> None:
+    pub._queue.put_nowait(None)
+    pub._sender.join(timeout=WAIT_S)
+    assert not pub._sender.is_alive()
+
+
+def _first_live_batch(sub, publish) -> list[bytes]:
+    """Publish until the SUB receives a batch: a SUB misses whatever is
+    published before its subscription reaches the PUB (ZMQ "slow joiner"),
+    and nothing tells when it has."""
+    frames: list[list[bytes]] = []
+
+    def received() -> bool:
+        publish()
+        if sub.poll(timeout=_POLL_MS):
+            frames.append(sub.recv_multipart())
+        return bool(frames)
+
+    wait_until(received, "the SUB to receive a batch")
+    return frames[0]
 
 
 def _vllm_replay(zmq, endpoint: str, start_seq: int) -> list[list[bytes]]:
@@ -1580,7 +1556,7 @@ def _vllm_replay(zmq, endpoint: str, start_seq: int) -> list[list[bytes]]:
         dealer.connect(endpoint)
         dealer.send_multipart([b"", start_seq.to_bytes(8, "big")])
         frames: list[list[bytes]] = []
-        while dealer.poll(timeout=1000):
+        while dealer.poll(timeout=_WAIT_MS):
             frames.append(dealer.recv_multipart())
             if frames[-1][2:3] == [REPLAY_DONE]:
                 break
@@ -1625,13 +1601,8 @@ class TestVllmSubscriber:
 
             sub.setsockopt(zmq.SUBSCRIBE, topic.encode())
             sub.connect(pub.endpoint)
-            live = None
-            for _ in range(20):
-                pub.publish([BlockRemoved(block_hashes=[6], medium=MEDIUM_GPU)])
-                if sub.poll(timeout=200):
-                    live = sub.recv_multipart()
-                    break
-            assert live is not None, "SUB did not receive any batch"
+            event = BlockRemoved(block_hashes=[6], medium=MEDIUM_GPU)
+            live = _first_live_batch(sub, lambda: pub.publish([event]))
             assert len(live) == 3 and live[0] == topic.encode()
             assert int.from_bytes(live[1], "big") >= 2
             assert msgpack.unpackb(live[2])[1] == [
