@@ -349,6 +349,7 @@ pub(crate) async fn dispatch_vllm_mooncake(
     decode: &Arc<dyn Worker>,
     payload: &GenerationPayload,
     prefill_load: Option<WorkerLoadGuard>,
+    mut decode_load: Option<&mut WorkerLoadGuard>,
 ) -> Result<TokenHandle, EngineError> {
     let ctx = adapter
         .prepare_pair(prefill.as_ref(), decode.as_ref())
@@ -386,6 +387,10 @@ pub(crate) async fn dispatch_vllm_mooncake(
         payload.request_id.clone(),
     );
     if adapter.pull_after_prefill {
+        // D's engine has none of the request until its leg is sent (`dp_session`'s sent room).
+        if let Some(load) = decode_load.as_deref_mut() {
+            load.mark_unsent();
+        }
         // Decode reserves KV for the whole prompt once it has the request.
         if let Err(error) = std::future::poll_fn(|cx| prefill_task.poll_outcome(cx)).await {
             warn!(
@@ -394,6 +399,9 @@ pub(crate) async fn dispatch_vllm_mooncake(
             );
             return Err(error);
         }
+    }
+    if let Some(load) = decode_load {
+        load.sent();
     }
     let mut decode_call = VllmCall::new(decode_client, decode_req);
     // Armed once prefill finished, when a KV wait timeout is set.

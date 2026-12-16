@@ -98,6 +98,14 @@ impl PlanLoads {
         }
     }
 
+    /// The load of a single worker: D's once P's is taken.
+    fn single_mut(&mut self) -> Option<&mut WorkerLoadGuard> {
+        match self {
+            Self::Single(load) => Some(load),
+            Self::Pair { .. } => None,
+        }
+    }
+
     /// P's load, for P's leg, and the loads left.
     fn take_prefill(self) -> (Option<WorkerLoadGuard>, Self) {
         match self {
@@ -297,7 +305,7 @@ impl GrpcEngine {
             }
             (_, _, loads) => loads,
         };
-        let (prefill_load, loads) = loads.take_prefill();
+        let (prefill_load, mut loads) = loads.take_prefill();
         let handle = match placement {
             PlacementPlan::Single { worker, .. } => {
                 self.dispatch_one(worker, payload, ProtoErrorRole::Worker, ctx)
@@ -307,8 +315,16 @@ impl GrpcEngine {
                 prefill, decode, ..
             } if self.vllm_mooncake.is_some() => {
                 let adapter = self.vllm_mooncake.as_deref().expect("guarded");
-                vllm_pd::dispatch_vllm_mooncake(adapter, prefill, decode, payload, prefill_load)
-                    .await
+                let decode_load = loads.single_mut();
+                vllm_pd::dispatch_vllm_mooncake(
+                    adapter,
+                    prefill,
+                    decode,
+                    payload,
+                    prefill_load,
+                    decode_load,
+                )
+                .await
             }
             PlacementPlan::Pair {
                 prefill, decode, ..
