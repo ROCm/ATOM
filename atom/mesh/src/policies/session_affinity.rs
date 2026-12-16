@@ -744,6 +744,27 @@ impl SessionAffinityPolicy {
         (Some(selected), decision)
     }
 
+    /// A session found on its bound worker `workers[index]`, with or without
+    /// the lock: soft mode lets the inner policy move it; otherwise the inner
+    /// policy learns of the hit.
+    async fn pinned(
+        &self,
+        key: &str,
+        index: usize,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+        now: Instant,
+        prompt: Option<usize>,
+    ) -> (Option<usize>, RouteDecision) {
+        if self.allows_soft_move() {
+            return self
+                .commit_soft_move(key, index, workers, info, now, prompt)
+                .await;
+        }
+        self.inner.on_session_hit(workers, info, index);
+        self.hit(key, index, prompt)
+    }
+
     fn allows_soft_move(&self) -> bool {
         self.mode == SessionAffinityMode::Soft && self.profile.moves_sessions
     }
@@ -837,17 +858,11 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         };
         if let Lookup::Hit(index) = self.table.lookup(&key, workers, now) {
             if !self.should_rebalance(&key, workers, index, &avoided) {
-                if self.allows_soft_move() {
-                    return self
-                        .commit_soft_move(&key, index, workers, info, now, prompt)
-                        .await;
-                }
-                self.inner.on_session_hit(workers, info, index);
-                return self.hit(&key, index, prompt);
+                return self.pinned(&key, index, workers, info, now, prompt).await;
             }
         }
 
-        let _assign_guard = self.assign_lock.lock().await;
+        let assign_guard = self.assign_lock.lock().await;
         match self.table.lookup(&key, workers, now) {
             Lookup::Hit(index) if self.should_rebalance(&key, workers, index, &avoided) => {
                 self.place(
@@ -862,7 +877,11 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
                 )
                 .await
             }
-            Lookup::Hit(index) => self.hit(&key, index, prompt),
+            Lookup::Hit(index) => {
+                // A soft move takes the lock itself.
+                drop(assign_guard);
+                self.pinned(&key, index, workers, info, now, prompt).await
+            }
             Lookup::Miss { result, avoid } => {
                 if result == AFFINITY_NEW && self.profile.inherit_parent {
                     if let Some(index) = self.parent_index(info.headers, workers, now) {
@@ -1656,6 +1675,85 @@ mod tests {
             let (_, decision) = policy.select_with_decision(&workers, &info).await;
             assert_eq!(decision.branch, AFFINITY_HIT, "{mode:?}");
             assert_eq!(routed.0.load(Ordering::Relaxed), placed + 1, "{mode:?}");
+        }
+    }
+
+    /// Places a new session on worker 0 once `open` is notified, and records
+    /// the soft-mode delegations and session hits it hears of.
+    #[derive(Debug, Default)]
+    struct Gated {
+        open: tokio::sync::Notify,
+        calls: parking_lot::Mutex<Vec<&'static str>>,
+    }
+
+    #[async_trait]
+    impl LoadBalancingPolicy for Gated {
+        async fn select_with_decision(
+            &self,
+            _workers: &[Arc<dyn Worker>],
+            info: &SelectWorkerInfo<'_>,
+        ) -> (Option<usize>, RouteDecision) {
+            if let Some(preferred) = info.preferred_worker {
+                self.calls.lock().push("delegated");
+                return (Some(preferred), RouteDecision::branch("inner"));
+            }
+            self.open.notified().await;
+            (Some(0), RouteDecision::branch("inner"))
+        }
+
+        fn on_session_hit(
+            &self,
+            _workers: &[Arc<dyn Worker>],
+            _info: &SelectWorkerInfo<'_>,
+            _index: usize,
+        ) {
+            self.calls.lock().push("on_session_hit");
+        }
+
+        fn name(&self) -> &'static str {
+            "gated"
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// A turn that misses before the lock while its session's first turn is
+    /// being placed hits under the lock, and is pinned as a lock-free hit is.
+    #[tokio::test]
+    async fn a_turn_pinned_under_the_lock_reaches_the_inner_policy() {
+        for (mode, call) in [
+            (SessionAffinityMode::Hard, "on_session_hit"),
+            (SessionAffinityMode::Soft, "delegated"),
+        ] {
+            let inner = Arc::new(Gated::default());
+            let policy = around(
+                SessionAffinityConfig {
+                    mode,
+                    ..SessionAffinityConfig::default()
+                },
+                inner.clone(),
+            );
+            let workers = workers();
+            let headers = header_map(&[("x-session-id", "session-1")]);
+            let info = info(&headers);
+            let open = async {
+                tokio::task::yield_now().await;
+                inner.open.notify_one();
+            };
+            let (first, second, ()) = tokio::join!(
+                policy.select_with_decision(&workers, &info),
+                policy.select_with_decision(&workers, &info),
+                open,
+            );
+            assert_eq!(first.0, Some(0), "{mode:?}");
+            assert_eq!(
+                (second.0, second.1.branch),
+                (Some(0), AFFINITY_HIT),
+                "{mode:?}"
+            );
+            assert_eq!(*inner.calls.lock(), [call], "{mode:?}");
         }
     }
 

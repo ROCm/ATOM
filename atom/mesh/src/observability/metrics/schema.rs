@@ -500,7 +500,7 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
     MetricSpec {
         name: names::SESSION_AFFINITY_TOTAL,
         kind: MetricKind::Counter,
-        help: "Session affinity decisions by result (hit, new, rebind, expired) and scope (regular, prefill, decode)",
+        help: "Session affinity decisions by result (hit, new, inherit, rebind, expired, rebalance) and scope (regular, prefill, decode, encode)",
         status: MetricStatus::Active,
     },
     MetricSpec {
