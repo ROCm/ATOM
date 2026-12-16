@@ -45,8 +45,10 @@ impl KvTiers {
 
     /// What each worker's engine will take the leading tokens of `tokens` from, in the
     /// order of `workers`; None for a worker the index knows nothing of. A tier the weights
-    /// count for nothing is not asked, and holds no tokens: the index leaves it out of its
-    /// walk, and the stores are asked, once a call, only where what they hold counts.
+    /// count for nothing holds no tokens, and is not asked: the index leaves it out of its
+    /// walk (it still walks the share groups where the tier below them counts, to place
+    /// that tier's tokens), and the stores are asked, once a call, only where what they
+    /// hold counts.
     pub(crate) async fn tiered_hits(
         &self,
         tokens: &[u32],

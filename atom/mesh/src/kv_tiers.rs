@@ -19,7 +19,8 @@
 
 /// What the router knows of a prompt's leading tokens at one worker, by the tier its
 /// engine will take them from. Each tier holds the tokens past those of the tiers before
-/// it, so together they are what the engine will report cached.
+/// it, so together they are what the engine will report cached. A tier that counts for
+/// nothing holds none of its tokens, and the engine then reports more than they sum to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TieredHit {
     /// The tokens the worker's device cache holds.
@@ -28,7 +29,9 @@ pub(crate) struct TieredHit {
     /// pools of its share group: the blocks the other pools hold in a row past its own,
     /// and the blocks of its own that follow them.
     pub shared: u32,
-    /// The tokens its engine will load from the store under the pools of its share group.
+    /// The tokens its engine will load from the store under the pools of its share group:
+    /// the blocks that store holds in a row past the copies from the group, also where
+    /// those count for nothing and `shared` holds none of them.
     pub dram: u32,
     /// The tokens its engine will load from the store it reads; None when that store was
     /// asked and did not answer.

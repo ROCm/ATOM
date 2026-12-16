@@ -476,12 +476,21 @@ impl PrefixMatchProvider for KvEventMonitor {
         let mut hits: Vec<_> = (device.iter())
             .map(|device| device.map(TieredHit::on_device_alone))
             .collect();
-        // A tier that counts for nothing is left out of the walk.
-        if weights.shared > 0.0 {
+        // A tier that counts for nothing holds no tokens, and is left out of the walk. The
+        // share groups are walked for the stores under their pools as well: a store's run
+        // starts where the copies from the group end, whatever those count for, so that a
+        // block a pool of the group holds is never scored as the store's.
+        let (shared, dram) = (weights.shared > 0.0, weights.dram > 0.0);
+        if shared || dram {
             self.count_shared(tokens, workers, &mut hits);
         }
-        if weights.dram > 0.0 {
+        if dram {
             self.count_backed(tokens, workers, &mut hits);
+            if !shared {
+                for hit in hits.iter_mut().flatten() {
+                    hit.shared = 0;
+                }
+            }
         }
         hits
     }
@@ -559,7 +568,8 @@ impl KvEventMonitor {
 
     /// Sets in `hits` the tokens of `tokens` each worker's engine will load from the store
     /// under the pools of its share group, in the order of `workers`: the blocks the store
-    /// is counted to hold in a row past what `hits` has on the worker's device.
+    /// is counted to hold in a row past what `hits` has on the worker's device, its copies
+    /// from the group among them, so `count_shared` comes first.
     ///
     /// The engine's one probe takes a block from a pool of its group or from the store
     /// alike. Counted here as the pools' run and then the store's, that is the same run
@@ -1696,19 +1706,21 @@ mod tests {
         for (rank, blocks) in [(2, 4), (0, 1), (3, 2), (5, 3)] {
             write(rank, stored(blocks)).await;
         }
-        // Each rank that loads from the store takes from it the blocks past its own; the
-        // rank that copies nothing in and the one without a store take none.
+        // Each rank that loads from the store takes from it the blocks past its own and
+        // past those it copies in from the pools of its group in its partition: rank 1
+        // copies the block rank 0 holds, which counts for nothing here and is not the
+        // store's, and the store adds the three after it. The rank that copies nothing in
+        // and the one without a store take none.
         let loaded = [
             (4, 0, 12),
-            (0, 0, 16),
+            (0, 0, 12),
             (16, 0, 0),
             (8, 0, 8),
             (0, 0, 0),
             (12, 0, 0),
         ];
         settled(0.0, 0.5, loaded).await;
-        // Counted too, the pools of its group in its partition come first: rank 1 copies
-        // the block rank 0 holds, and the store adds the rest.
+        // Counted too, the copy is in rank 1's hit, and the store adds the same three.
         let copied = [
             (4, 0, 12),
             (0, 4, 12),
@@ -1730,7 +1742,7 @@ mod tests {
         .await;
         let evicted = [
             (4, 0, 12),
-            (0, 0, 16),
+            (0, 0, 12),
             (8, 0, 8),
             (8, 0, 8),
             (0, 0, 0),
@@ -1748,7 +1760,7 @@ mod tests {
         .await;
         let missed = [
             (4, 0, 4),
-            (0, 0, 8),
+            (0, 0, 4),
             (8, 0, 0),
             (8, 0, 0),
             (0, 0, 0),
@@ -1771,7 +1783,7 @@ mod tests {
         write(3, stored(3)).await;
         let private = [
             (4, 0, 4),
-            (0, 0, 8),
+            (0, 0, 4),
             (8, 0, 0),
             (12, 0, 4),
             (0, 0, 0),
@@ -1782,13 +1794,18 @@ mod tests {
         write(0, stored(3)).await;
         let again = [
             (12, 0, 4),
-            (0, 0, 16),
+            (0, 0, 4),
             (8, 0, 8),
             (12, 0, 4),
             (0, 0, 0),
             (12, 0, 0),
         ];
         settled(0.0, 0.5, again).await;
+        // Rank 1 now copies three blocks from rank 0: counted, they are in its hit, and the
+        // store adds the one after them either way.
+        let mut with_copies = again;
+        with_copies[1] = (0, 12, 4);
+        settled(0.9, 0.5, with_copies).await;
         // A rank that clears its pool starts the group's store over.
         write(2, KvEvent::Cleared).await;
         let cleared = [

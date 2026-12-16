@@ -692,6 +692,11 @@ publish (`UMBP_L1_DRAM_WRITE=publish`) or at eviction
 eviction of a block and the first probe that misses it, the router counts the
 block as held. A store is its server's: under a `fabric` group, each tray's
 store is counted for the ranks of that tray alone.
+A block a pool of the group still holds is a copy and not the store's, also at
+a `--kv-share-weight` of 0: the copies then count for nothing, and the store's
+blocks after them count. The router cannot tell a server that serves such a
+block from its store instead of the pool: it counts the block as a copy there
+too.
 The report carries no identity of the UMBP server itself, so a router takes one
 server a node and `address`: engines on one node that reach different servers
 at the same `address` (separate containers on the host network, each with its
