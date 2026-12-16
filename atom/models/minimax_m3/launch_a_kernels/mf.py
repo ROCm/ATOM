@@ -165,6 +165,8 @@ def _register_shared_down(outs, dn) -> None:
         return
     desc = (outs.h, outs.hs, dn.weight.data.view(torch.uint8), dn.weight_scale.data.view(torch.uint8))
     shared_down_table(*desc)
+    # the tail launch's own scratch is armed outside a capture too: a first 8-row call may be a captured one
+    moe_tail_ar.grouped_scratch(outs.h.device)
     SHARED_DOWN[outs.shared.data_ptr()] = desc
 
 
