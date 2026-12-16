@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """Sampled prefill top-k: a prefill band's ids through `score_topk`,
 the sampled selector against the one-block kernel (gfx950, OPUS FP4 logits).
@@ -8,7 +9,7 @@ Random FP4 codes make a plane of few distinct values: ties everywhere."""
 import pytest
 import torch
 
-rows_module = pytest.importorskip("atom.model_ops.indexer.rows", exc_type=ImportError)
+import atom.model_ops.indexer.rows as rows_module
 
 
 def _permute_scales(scale):
@@ -21,7 +22,6 @@ def _permute_scales(scale):
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="ROCm GPU required")
 @pytest.mark.parametrize(
     "ctx,new,taken",
     [
@@ -31,16 +31,12 @@ def _permute_scales(scale):
         (60000, 512, False),
     ],
 )
+@pytest.mark.arch("gfx950")  # gfx950 OPUS layout
 def test_sampled_prefill_topk_keeps_the_one_block_ids(monkeypatch, ctx, new, taken):
-    from aiter.jit.utils.chip_info import get_gfx
-
     from atom.model_ops.indexer import sampled_select, score
     from atom.model_ops.indexer.query import quantize_query
 
-    if get_gfx() != "gfx950":
-        pytest.skip("gfx950 OPUS layout")
-    if not sampled_select._STABLE:
-        pytest.skip("aiter's sampled top-k has no stable mode")
+    assert sampled_select._STABLE, "aiter's sampled top-k lost its stable mode"
     torch.manual_seed(907)
     dev, heads, page, topk = "cuda", 32, 64, 2048
     width = ctx + new
