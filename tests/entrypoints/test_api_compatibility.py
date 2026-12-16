@@ -1195,3 +1195,32 @@ def test_nonstream_chat_rejects_stream_options_before_generation(server):
     assert response.json()["error"]["message"] == "stream_options requires stream=true"
     assert server.generations == 0
     assert server.templates == []
+
+
+@pytest.mark.parametrize(
+    "path, body",
+    [
+        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
+        (
+            "/v1/messages",
+            {"max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]},
+        ),
+        ("/v1/responses", {"input": "hi"}),
+    ],
+    ids=["chat", "messages", "responses"],
+)
+def test_every_image_check_knows_whether_the_template_sorts_results(
+    server, monkeypatch, path, body
+):
+    """The order refusal is the template's to call: each route hands the
+    startup answer to the one image check."""
+    seen = []
+
+    def check(messages, *, sorted_results):
+        seen.append(sorted_results)
+        raise ValueError("checked")
+
+    monkeypatch.setattr(api_server, "check_chat_images", check)
+    monkeypatch.setattr(api_server, "tool_results_sorted", True)
+    response = post(path, {"model": "renamed-model", **body})
+    assert response.status_code == 400 and seen == [True]

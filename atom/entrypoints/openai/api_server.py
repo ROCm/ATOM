@@ -4885,8 +4885,11 @@ def _setup_reasoning_and_tools(args) -> None:
             "passing them as sent."
         )
     preserve_tool_call_arguments = keeps or needs_strings
+    # Arguments as the server will send them, so the probe renders a real turn.
     tool_results_sorted = template_sorts_tool_results(
-        tokenizer, custom_message_encoder, argument_strings=needs_strings
+        tokenizer,
+        custom_message_encoder,
+        argument_strings=preserve_tool_call_arguments,
     )
     if tool_results_sorted:
         logger.info(
