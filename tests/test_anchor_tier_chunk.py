@@ -56,23 +56,22 @@ class TestAnchorOnTierChunk:
         assert bm._anchor_chunk_tokens == 0
 
     def test_the_scheduler_floors_to_the_tier_chunk_from_config(self, monkeypatch):
-        """Read from config (`state_tier_chunk_tokens`), as the joint load reads
-        it: an offload shell or a MultiConnector carries no chunk of its own."""
+        """Read from config (`KVConnectorFactory.offload_chunk_tokens`), as DP
+        routing reads it: an offload shell or a MultiConnector carries no chunk
+        of its own."""
         import types
 
         import atom.utils.forward_context as fc
-        from atom.model_engine import state_offload
 
         stub = types.SimpleNamespace(
             is_offload=True, chunk_size=0, make_block_pool=lambda *a, **k: None
         )
         monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: stub)
-        monkeypatch.setattr(state_offload, "state_tier_chunk_tokens", lambda c: 8)
         monkeypatch.setenv("ATOM_SCHED_ANCHOR_TIER_CHUNK", "1")
-        on = Scheduler(MockConfig(enable_prefix_caching=True, kv_cache_block_size=4))
+        on = Scheduler(mp_config({"lmcache.chunk_size": 8}))
         assert on.block_manager._anchor_chunk_tokens == 8
         monkeypatch.setenv("ATOM_SCHED_ANCHOR_TIER_CHUNK", "0")
-        off = Scheduler(MockConfig(enable_prefix_caching=True, kv_cache_block_size=4))
+        off = Scheduler(mp_config({"lmcache.chunk_size": 8}))
         assert off.block_manager._anchor_chunk_tokens == 0
 
     @pytest.mark.parametrize("pd", [True, False])
@@ -82,16 +81,14 @@ class TestAnchorOnTierChunk:
         import types
 
         import atom.utils.forward_context as fc
-        from atom.model_engine import state_offload
 
         stub = types.SimpleNamespace(
             is_offload=False, make_block_pool=lambda *a, **k: None
         )
         stub = stub if pd else None
         monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: stub)
-        monkeypatch.setattr(state_offload, "state_tier_chunk_tokens", lambda c: 8)
         monkeypatch.setenv("ATOM_SCHED_ANCHOR_TIER_CHUNK", "1")
-        sched = Scheduler(MockConfig(enable_prefix_caching=True, kv_cache_block_size=4))
+        sched = Scheduler(mp_config({"lmcache.chunk_size": 8}))
         assert sched.block_manager._anchor_chunk_tokens == 0
 
 
@@ -122,30 +119,49 @@ def test_an_unread_tier_chunk_is_logged_as_such(monkeypatch, caplog):
     import types
 
     import atom.utils.forward_context as fc
-    from atom.model_engine import state_offload
 
     stub = types.SimpleNamespace(is_offload=True, make_block_pool=lambda *a, **k: None)
     monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: stub)
-    monkeypatch.setattr(state_offload, "state_tier_chunk_tokens", lambda c: 0)
     monkeypatch.setenv("ATOM_SCHED_ANCHOR_TIER_CHUNK", "1")
     sched = Scheduler(MockConfig(enable_prefix_caching=True, kv_cache_block_size=4))
     assert sched.block_manager._anchor_chunk_tokens == 0
     assert "could not be read" in caplog.text
 
 
-@pytest.mark.parametrize("chunk_from", ["extra", "env"])
-def test_the_scheduler_floors_to_the_runbook_lmcache_mp_chunk(monkeypatch, chunk_from):
-    """The runbook's LMCache MP config (`lmcache.mp.*` client options beside the
-    chunk), read through LMCache's config with no `state_tier_chunk_tokens`
-    stand-in: the floor engages. LMCache refused those options as overrides
-    before the reader dropped them, and the floor stayed off."""
-    import types
+def mp_config(extra, multi=False):
+    """A `MockConfig` on an `lmcache_mp` offload connector, alone or as the
+    offload sub of `multi[moriio producer, lmcache_mp]`."""
+    mp = {
+        "kv_connector": "lmcache_mp",
+        "kv_role": "offload",
+        "kv_connector_extra_config": extra,
+    }
+    if multi:
+        mp = {
+            "kv_connector": "multi",
+            "connectors": [{"kv_connector": "moriio", "kv_role": "kv_producer"}, mp],
+        }
+    return MockConfig(
+        enable_prefix_caching=True, kv_cache_block_size=4, kv_transfer_config=mp
+    )
 
-    from test_lmcache_offload_config import stub_lmcache_engine_config
+
+# Not multi with LMCACHE_CHUNK_SIZE: LMCache's own config read that env right.
+@pytest.mark.parametrize(
+    "chunk_from, multi", [("extra", False), ("env", False), ("extra", True)]
+)
+def test_the_scheduler_floors_to_the_runbook_lmcache_mp_chunk(
+    monkeypatch, chunk_from, multi
+):
+    """The runbook's LMCache MP config (`lmcache.mp.*` client options beside the
+    chunk), alone or beside a MoRIIO producer, with no stand-in for the reader:
+    the floor engages on that connector's chunk. Read through LMCache's config
+    it was refused (`lmcache.mp.*` overrides) or, under `multi`, taken from
+    LMCache's default 256, since `lmcache_mp` hosts no state tier."""
+    import types
 
     import atom.utils.forward_context as fc
 
-    stub_lmcache_engine_config(monkeypatch)
     extra = {"lmcache.mp.host": "tcp://127.0.0.1", "lmcache.mp.port": 5585}
     if chunk_from == "extra":
         extra["lmcache.chunk_size"] = 8
@@ -154,15 +170,34 @@ def test_the_scheduler_floors_to_the_runbook_lmcache_mp_chunk(monkeypatch, chunk
     stub = types.SimpleNamespace(is_offload=True, make_block_pool=lambda *a, **k: None)
     monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: stub)
     monkeypatch.setenv("ATOM_SCHED_ANCHOR_TIER_CHUNK", "1")
+    sched = Scheduler(mp_config(extra, multi=multi))
+    assert sched.block_manager._anchor_chunk_tokens == 8
+
+
+def test_no_floor_or_warning_under_a_joint_load(monkeypatch, caplog):
+    """The joint KV load already floors anchors to its own chunk
+    (`_anchor_grid_tokens`); an in-process `lmcache_offload` registers no
+    `chunk_tokens` hook, so reading one would only warn."""
+    import types
+
+    import atom.utils.forward_context as fc
+    from atom.model_engine.block_manager import BlockManager
+
+    init = BlockManager.__init__
+
+    def joint_init(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        self._joint_chunk_tokens = 16
+
+    monkeypatch.setattr(BlockManager, "__init__", joint_init)
+    stub = types.SimpleNamespace(is_offload=True, make_block_pool=lambda *a, **k: None)
+    monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: stub)
+    monkeypatch.setenv("ATOM_SCHED_ANCHOR_TIER_CHUNK", "1")
+    kvc = {"kv_connector": "lmcache_offload", "kv_role": "offload"}
     sched = Scheduler(
         MockConfig(
-            enable_prefix_caching=True,
-            kv_cache_block_size=4,
-            kv_transfer_config={
-                "kv_connector": "lmcache_mp",
-                "kv_role": "offload",
-                "kv_connector_extra_config": extra,
-            },
+            enable_prefix_caching=True, kv_cache_block_size=4, kv_transfer_config=kvc
         )
     )
-    assert sched.block_manager._anchor_chunk_tokens == 8
+    assert sched.block_manager._anchor_chunk_tokens == 0
+    assert "ATOM_SCHED_ANCHOR_TIER_CHUNK" not in caplog.text

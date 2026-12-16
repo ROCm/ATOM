@@ -35,7 +35,11 @@ from typing import TYPE_CHECKING, NamedTuple
 import numpy as np
 
 from atom.config import Config
-from atom.kv_transfer.disaggregation import KVConnectorOutput, kv_config_has_producer
+from atom.kv_transfer.disaggregation import (
+    KVConnectorFactory,
+    KVConnectorOutput,
+    kv_config_has_producer,
+)
 from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
 from atom.metrics.scheduler import SchedulerMetrics
@@ -1268,12 +1272,12 @@ class Scheduler:
         if (
             envs.ATOM_SCHED_ANCHOR_TIER_CHUNK
             and self.block_manager is not None
+            # A joint KV load already floors anchors to its own chunk.
+            and not self.block_manager._joint_chunk_tokens
             and self._connector_flag("is_offload")
         ):
-            # The tier's chunk from config, as the joint load reads it.
-            from atom.model_engine.state_offload import state_tier_chunk_tokens
-
-            tier_chunk = state_tier_chunk_tokens(self.config)
+            # The tier's chunk from config, as DP routing reads it.
+            tier_chunk = KVConnectorFactory.offload_chunk_tokens(self.config)
             if self.block_manager.align_anchor_to_tier_chunk(tier_chunk):
                 logger.info(
                     "prompt-end checkpoints floored to the CPU tier's %d-token "
@@ -1281,10 +1285,10 @@ class Scheduler:
                     tier_chunk,
                 )
             elif tier_chunk <= 0:
-                # `state_tier_chunk_tokens` already logged why it could not read it.
                 logger.warning(
                     "ATOM_SCHED_ANCHOR_TIER_CHUNK: the offload tier's chunk could "
-                    "not be read; anchors stay where they are"
+                    "not be read (no offload connector in kv_transfer_config "
+                    "registers one); anchors stay where they are"
                 )
             else:
                 logger.warning(
