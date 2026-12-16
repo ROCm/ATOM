@@ -390,9 +390,22 @@ async fn process_choice(
     let mut reasoning_text: Option<String> = None;
     let mut processed_text = final_text;
 
+    // The answer through the stops, as the streamed reply reads it (`answer_stops`), with the
+    // reasoning parser's pieces where it splits the reply; a reply that streamed was ended at
+    // its stop already (`read_to_answer_stop`).
+    let mut answer = None;
+    if !answer_stops.is_empty() {
+        let model = &chat_request.model;
+        let tools = &chat_request.tools;
+        let openers = tool_openers(tools, tool_parser_factory, configured_tool_parser, model);
+        answer = Some(AnswerStops::new(answer_stops, openers.await));
+    }
+    let mut answer_read = false;
+
     // A literal answer the prompt opened no reasoning before is all answer.
     if reasoning_available && (prompt_opener.is_some() || !literal_answer) {
         if let Some(factory) = reasoning_parser_factory {
+            answer_read = true;
             let result = split_reasoning(
                 factory,
                 configured_reasoning_parser,
@@ -402,6 +415,7 @@ async fn process_choice(
                 prompt_opener,
                 literal_answer,
                 dialect.reasoning.split_as_written,
+                answer.as_mut(),
             )
             .await
             .map_err(|e| format!("Reasoning parsing error: {}", e))?;
@@ -418,23 +432,12 @@ async fn process_choice(
         Some(ToolChoice::Value(ToolChoiceValue::None))
     );
 
-    // The answer through the stops, as the streamed reply reads it (`answer_stops`); a reply
-    // that streamed was ended at its stop already (`read_to_answer_stop`).
-    // shortcut: the answer is read as one text, so a stop spanning a reasoning block within
-    // it (Kimi-K3 reopening its think channel) cuts here, not streamed; read it in the
-    // reasoning parser's pieces if a model does that.
     let mut answer_stop = None;
-    if !answer_stops.is_empty() {
-        let model = &chat_request.model;
-        let tools = &chat_request.tools;
-        let openers = tool_openers(tools, tool_parser_factory, configured_tool_parser, model);
-        let mut answer = AnswerStops::new(answer_stops, openers.await);
-        let ((before, after), (held, _)) = (answer.feed(&processed_text), answer.flush());
-        let cut = before + &after + &held;
-        if let Some(stop) = answer.matched {
-            processed_text = cut;
-            answer_stop = Some(stop);
+    if let Some(mut answer) = answer {
+        if !answer_read {
+            processed_text = cut_whole(&mut answer, &processed_text);
         }
+        answer_stop = answer.matched;
     }
 
     if tool_choice_enabled && chat_request.tools.is_some() {
@@ -523,12 +526,15 @@ async fn split_reasoning(
     opener: Option<&str>,
     literal: bool,
     as_written: bool,
+    mut answer: Option<&mut AnswerStops>,
 ) -> Result<ParserResult, String> {
     let opened: Cow<str> = match opener {
         Some(opener) => format!("{opener}{text}").into(),
         None => text.into(),
     };
-    if opened.len() <= ONE_SHOT_MAX_BYTES && !as_written {
+    // The stops are read on the parser's pieces, as streamed: a stop spans no reasoning,
+    // and the reasoning after one is not the reply's.
+    if opened.len() <= ONE_SHOT_MAX_BYTES && !as_written && answer.is_none() {
         let pooled = get_reasoning_parser(factory, configured, model);
         let mut parser = pooled.lock().await;
         return parser
@@ -536,7 +542,10 @@ async fn split_reasoning(
             .map_err(|e| e.to_string());
     }
     let Some(mut parser) = create_reasoning_parser(factory, configured, model) else {
-        return Ok(ParserResult::normal(text.to_string()));
+        return Ok(ParserResult::normal(match answer {
+            Some(answer) => cut_whole(answer, text),
+            None => text.to_string(),
+        }));
     };
     let (mut normal, mut reasoning, mut entered) = (String::new(), String::new(), false);
     // The opener is parsed, no answer of its own; a literal answer is read as written.
@@ -545,19 +554,48 @@ async fn split_reasoning(
     for (piece, literal, answers) in opener.chain(reply) {
         let result = read_piece(parser.as_mut(), piece, literal).map_err(|e| e.to_string())?;
         entered |= parser.is_in_reasoning() || !result.reasoning_text.is_empty();
-        if answers {
-            normal.push_str(&result.normal_text);
+        let reasoned = !result.reasoning_text.is_empty();
+        match answer.as_deref_mut() {
+            Some(answer) if answers => {
+                let in_reasoning = parser.is_in_reasoning();
+                let ((sent, parsed), kept) =
+                    answer.read(&result.normal_text, reasoned, in_reasoning);
+                normal += &(sent + &parsed);
+                if kept {
+                    reasoning.push_str(&result.reasoning_text);
+                }
+            }
+            _ => {
+                if answers {
+                    normal.push_str(&result.normal_text);
+                }
+                reasoning.push_str(&result.reasoning_text);
+            }
         }
-        reasoning.push_str(&result.reasoning_text);
+        if answer
+            .as_ref()
+            .is_some_and(|answer| answer.matched.is_some())
+        {
+            break;
+        }
     }
-    // The parser holds an end that may start a marker (`<`) and has no flush: a piece no
-    // marker continues releases it, and is dropped again.
-    let flushed = parser
-        .parse_reasoning_streaming_incremental(FLUSH)
-        .map_err(|e| e.to_string())?;
-    let released = |text: &str| text.strip_suffix(FLUSH).unwrap_or(text).to_string();
-    normal.push_str(&released(&flushed.normal_text));
-    reasoning.push_str(&released(&flushed.reasoning_text));
+    if answer
+        .as_ref()
+        .is_none_or(|answer| answer.matched.is_none())
+    {
+        // The parser holds an end that may start a marker (`<`) and has no flush: a piece no
+        // marker continues releases it, and is dropped again.
+        let flushed = parser
+            .parse_reasoning_streaming_incremental(FLUSH)
+            .map_err(|e| e.to_string())?;
+        let released = |text: &str| text.strip_suffix(FLUSH).unwrap_or(text).to_string();
+        let tail = released(&flushed.normal_text);
+        normal += &match answer.as_deref_mut() {
+            Some(answer) => cut_whole(answer, &tail),
+            None => tail,
+        };
+        reasoning.push_str(&released(&flushed.reasoning_text));
+    }
     if !entered {
         // The one-shot parse hands back a reply without reasoning as is, here but for a
         // declining closer the parser dropped.
@@ -577,6 +615,13 @@ async fn split_reasoning(
         normal.trim().to_string(),
         reasoning.to_string(),
     ))
+}
+
+/// `text`, the end of an answer, through `answer`'s stops: all of it, or what comes before
+/// the stop that cuts it.
+fn cut_whole(answer: &mut AnswerStops, text: &str) -> String {
+    let ((sent, parsed), (held, held_parsed)) = (answer.feed(text), answer.flush());
+    sent + &parsed + &held + &held_parsed
 }
 
 async fn parse_tool_calls(
@@ -686,6 +731,7 @@ mod split_reasoning_tests {
             opener,
             false,
             false,
+            None,
         )
         .await
         .unwrap()
@@ -701,8 +747,17 @@ mod split_reasoning_tests {
             let answer = "x".repeat(len);
             let parts = ["</mm:think>", answer.as_str()];
             let (text, read) = (parts.concat(), pieces(&parts));
-            let split =
-                split_reasoning(&factory, Some(&name), "m", &read, &text, None, false, false);
+            let split = split_reasoning(
+                &factory,
+                Some(&name),
+                "m",
+                &read,
+                &text,
+                None,
+                false,
+                false,
+                None,
+            );
             let result = split.await.unwrap();
             assert_eq!(result.reasoning_text, "", "len {len}");
             assert_eq!(result.normal_text, answer, "len {len}");
@@ -718,7 +773,17 @@ mod split_reasoning_tests {
         let count = ONE_SHOT_MAX_BYTES / "</mm:think>".len() + 2;
         let text = "</mm:think>".repeat(count);
         let read = pieces(&["</mm:think>", &text["</mm:think>".len()..]]);
-        let split = split_reasoning(&factory, Some(&name), "m", &read, &text, None, false, false);
+        let split = split_reasoning(
+            &factory,
+            Some(&name),
+            "m",
+            &read,
+            &text,
+            None,
+            false,
+            false,
+            None,
+        );
         let result = split.await.unwrap();
         assert_eq!(result.normal_text, "</mm:think>".repeat(count - 1));
     }

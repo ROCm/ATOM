@@ -4773,8 +4773,8 @@ mod answer_stops_chat {
     }
 
     /// A stop does not span a reasoning block in the answer (Kimi-K3 reopening its think
-    /// channel), whatever the chunking: the answer held before it goes out first, and one
-    /// before it still ends the reply there.
+    /// channel), streamed or not, whatever the chunking: the answer held before it goes out
+    /// first, and one before it still ends the reply there, without the reasoning after.
     #[tokio::test]
     async fn a_stop_does_not_span_a_reasoning_block() {
         use crate::tokenizer::huggingface::HuggingFaceTokenizer;
@@ -4791,7 +4791,7 @@ mod answer_stops_chat {
                 "</block>",
                 "a </block> b",
                 Value::Null,
-                &[true][..],
+                &[true, false][..],
             ),
             (
                 format!("a END{think} b"),
@@ -4835,6 +4835,9 @@ mod answer_stops_chat {
                 assert_eq!(read.content.trim(), content, "{case}");
                 assert_eq!(read.matched, matched, "{case}");
                 assert_eq!(read.completed, matched.is_null(), "{case}");
+                // The reasoning after the stop is not the reply's.
+                let reasoning = if matched.is_null() { "r" } else { "" };
+                assert_eq!(read.reasoning.trim(), reasoning, "{case}");
             }
         }
     }
