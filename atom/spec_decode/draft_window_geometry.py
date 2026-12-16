@@ -38,8 +38,9 @@ def draft_read_window(config: Any) -> DraftReadWindow | None:
     spec = config.speculative_config
     if spec is None or not spec.use_dspark():
         return None
-    draft = spec.draft_model_hf_config
-    page = _DRAFT_READ_PAGES.get(draft.architectures[0])
+    draft = getattr(spec, "draft_model_hf_config", None)
+    architectures = getattr(draft, "architectures", None) or ()
+    page = _DRAFT_READ_PAGES.get(architectures[0] if architectures else None)
     window = getattr(draft, "sliding_window", None) or 0
     if page is None or window <= 0:
         return None
