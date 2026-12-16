@@ -847,6 +847,16 @@ def test_loose_tool_parameters_the_grammar_can_read_are_held(parameters, grammar
 HUGE = 10**309  # a JSON integer past float's range
 
 
+def _compile(params, *args):
+    compiler = guidance.GrammarCompiler(
+        guidance.grammar_tokenizer(TOKENIZER, VOCAB, [EOS])
+    )
+    compiler.compile_json_schema(params.json_schema, params.structured_tool_format)
+
+
+COMPILING = NS(prepare_structured_request=_compile)  # an engine that compiles
+
+
 @pytest.mark.parametrize(
     "value", [{"type": "integer", "enum": [HUGE]}, {"const": HUGE}]
 )
@@ -857,15 +867,29 @@ def test_an_integer_past_float_range_is_a_400_or_left_free(value, grammar_on):
     with pytest.raises(ValueError, match="number out of range"):
         answer_matcher({"type": "object"}, tools)
 
-    def prepare(params, *args):
-        compiler = guidance.GrammarCompiler(
-            guidance.grammar_tokenizer(TOKENIZER, VOCAB, [EOS])
-        )
-        compiler.compile_json_schema(params.json_schema, params.structured_tool_format)
-
     params = _params()
-    assert not _configure(params, NS(prepare_structured_request=prepare), tools=tools)
+    assert not _configure(params, COMPILING, tools=tools)
     assert params.json_schema is None
+
+
+def test_an_answer_bound_past_float_range_is_a_400():
+    """JSON's -1e400 reads as -inf: normalizing the answer does not overflow
+    on it (a 500); the grammar compiler refuses the number, a 400."""
+    schema = '{"type":"integer","minimum":-1e400,"maximum":5,"not":{"const":3}}'
+    with pytest.raises(ValueError, match="invalid number"):
+        asyncio.run(
+            validation.configure_request(
+                COMPILING,
+                None,
+                OFFLOAD,
+                _params(),
+                schema,
+                ReasoningChannel(K3_DIALECT, True),
+                parser_cls=KimiK3Parser,
+                tools=[WRITE],
+                tool_choice="auto",
+            )
+        )
 
 
 def test_a_route_can_refuse_a_k3_response_format(monkeypatch):

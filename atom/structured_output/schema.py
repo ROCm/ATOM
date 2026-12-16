@@ -286,7 +286,10 @@ def _finite(schema, budget):
     elif (
         schema.get("type") == "integer" and "minimum" in schema and "maximum" in schema
     ):
-        lo, hi = math.ceil(schema["minimum"]), math.floor(schema["maximum"])
+        lo, hi = schema["minimum"], schema["maximum"]
+        if any(isinstance(x, float) and not math.isfinite(x) for x in (lo, hi)):
+            return None  # JSON's 1e400 reads as inf: no finite domain
+        lo, hi = math.ceil(lo), math.floor(hi)
         if hi - lo >= _LIMIT:
             return None
         values = range(lo, hi + 1)
