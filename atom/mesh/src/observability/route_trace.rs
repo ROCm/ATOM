@@ -7,8 +7,9 @@
 //! instead of the placement API. Work spawned off the request task, such as the
 //! detached Mooncake prefill, takes the trace and the request span along with
 //! [`carry`]. The HTTP routers run each request's attempts in [`estimated`],
-//! whatever the sample rate; the gRPC routers each attempt's plan and dispatch,
-//! which read the estimate there ([`estimate`]) for the engine's answer to come.
+//! whatever the sample rate; the gRPC routers run each attempt's plan and
+//! dispatch in it, and the dispatch reads the estimate there ([`estimate`]) for
+//! the engine's answer to come.
 
 use std::{
     cell::{Cell, RefCell},
