@@ -5,6 +5,8 @@ from collections import deque
 
 import torch
 
+from atom.utils import hip_copy
+
 
 class _D2HSlot:
     def __init__(self, capacity: int, dtype: torch.dtype):
@@ -66,11 +68,22 @@ class D2HQueue:
                 self.stream.wait_stream(producer)
             else:
                 ready.wait(stream=self.stream)
-            slot.tensor_view.copy_(source, non_blocking=True)
+            # A plain memcpy where it is one: the slot is persistent pinned
+            # memory and holds its source until the copy is waited on
+            # (`hip_copy`).
+            if hip_copy.plain_copy(slot.tensor_view, source):
+                hip_copy.copy_async(slot.tensor_view, source, hip_copy.D2H, self.stream)
+            else:
+                slot.tensor_view.copy_(source, non_blocking=True)
             slot.copy_done.record(self.stream)
         slot.source = source
         self._pending.append(slot)
         return slot.copy_done
+
+    @property
+    def pending(self) -> int:
+        """The transfers sent and not yet received."""
+        return len(self._pending)
 
     def receive(self):
         """Wait for the oldest transfer and return an independently owned output."""

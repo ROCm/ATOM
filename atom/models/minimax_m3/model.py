@@ -96,7 +96,7 @@ from atom.model_ops.swiglu_oai import (
     swiglu_oai_split_reducing_quant,
 )
 from atom.model_ops.utils import atom_parameter
-from atom.models.minimax_m3 import sp_prefill
+from atom.models.minimax_m3 import launch_a, sp_prefill
 from atom.models.minimax_m3.config import every_attention_layer_sparse
 from atom.models.minimax_m3.index_schedule import (
     should_skip_index_topk as _should_skip_minimax_m3_index_topk,
@@ -2296,25 +2296,7 @@ class MiniMaxM3SparseAttention(nn.Module):
         hidden_states: torch.Tensor,
         hidden_states_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if self._chain_takes(hidden_states, hidden_states_scale):
-            # ATOM_M3_FUSED_QKV_CHAIN: the MXFP8 activation rides to rope_cache
-            # as `qkv` with its E8M0 scales as `q_scale`; q/k/v only size the
-            # attention's outputs.
-            rows = hidden_states.new_empty(
-                (hidden_states.shape[0], self.q_size + 2 * self.kv_size),
-                dtype=torch.bfloat16,
-            )
-            q, k, v = rows.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-            attn_output = self._attend_qkv(
-                q, k, v, positions, hidden_states, hidden_states_scale
-            )
-        else:
-            # Keep index Q/K packed with main QKV. Layers that reuse cached top-k
-            # skip the indexer norm/rope/top-k path, but still compute the packed
-            # GEMM. `project_qkv`: the qkv linear, or `qkv_front` on a chain
-            # layer (post_load).
-            qkv = self.project_qkv(hidden_states, x_scale=hidden_states_scale)
-            attn_output = self.attend(positions, qkv)
+        attn_output = self._attention(positions, hidden_states, hidden_states_scale)
         if isinstance(attn_output, tuple):
             if self.sparse_pa_mxfp8_out and self.fast_oproj:
                 return torch.ops.aiter.minimax_m3_o_proj_mxfp8(
@@ -2327,6 +2309,47 @@ class MiniMaxM3SparseAttention(nn.Module):
             x, x_scale = attn_qout.oproj_input(attn_output, self.attn.layer_name)
             return self.o_proj(x, x_scale=x_scale)
         return self.o_proj(attn_output)
+
+    def _attention(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        hidden_states_scale: torch.Tensor | None,
+    ):
+        """The attention up to o_proj: its input, as ``(codes, scales)`` where
+        the gfx1250 NVFP4 attention writes o_proj's MXFP8 input
+        (``sparse_pa_mxfp8_out``)."""
+        if self._chain_takes(hidden_states, hidden_states_scale):
+            # ATOM_M3_FUSED_QKV_CHAIN: the MXFP8 activation rides to rope_cache
+            # as `qkv` with its E8M0 scales as `q_scale`; q/k/v only size the
+            # attention's outputs.
+            rows = hidden_states.new_empty(
+                (hidden_states.shape[0], self.q_size + 2 * self.kv_size),
+                dtype=torch.bfloat16,
+            )
+            q, k, v = rows.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            return self._attend_qkv(
+                q, k, v, positions, hidden_states, hidden_states_scale
+            )
+        # Keep index Q/K packed with main QKV. Layers that reuse cached top-k
+        # skip the indexer norm/rope/top-k path, but still compute the packed
+        # GEMM. `project_qkv`: the qkv linear, or `qkv_front` on a chain
+        # layer (post_load).
+        qkv = self.project_qkv(hidden_states, x_scale=hidden_states_scale)
+        return self.attend(positions, qkv)
+
+    def attend_mxfp8(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        hidden_states_scale: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The attention up to o_proj's MXFP8 input on a layer whose sparse
+        attention writes it (``sparse_pa_mxfp8_out``): (E4M3 rows, row-major
+        E8M0 scales). ``forward`` runs o_proj on them; a decoder layer with a
+        Stage O seam (`launch_a`) hands them to its post-attention op."""
+        assert self.sparse_pa_mxfp8_out
+        return self._attention(positions, hidden_states, hidden_states_scale)
 
     def _chain_takes(self, hidden_states, hidden_states_scale) -> bool:
         """Whether this call hands the MXFP8 QKV input to rope_cache's fused
@@ -2390,6 +2413,10 @@ class MiniMaxM3SparseAttention(nn.Module):
 
 
 class MiniMaxM3DecoderLayer(nn.Module):
+    # Stage O's seam name (`launch_a.bind`, set in `__init__`); None: the
+    # production post-attention path (also for a layer built without it).
+    launch_a_seam: str | None = None
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -2460,6 +2487,37 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self.prev_tp_small_block: tuple[nn.Module] | None = None
         # Fixed at construction, so the arch probe stays out of the graph.
         self.input_ar_mxfp8, self.post_attention_ar_mxfp8 = self._fused_ar_mxfp8()
+        # Stage O (C4 decode, gfx1250 TP4): the name of this layer's
+        # post-attention op (`launch_a.minimax_m3_attn_tail`), or None. Fixed at
+        # construction, so the traced forward keeps one branch; the op picks the
+        # fused launch or the production calls per step.
+        self.launch_a_seam = launch_a.bind(self, prefix)
+
+    def _attn_tail(
+        self,
+        positions,
+        hidden_states,
+        hidden_states_scale,
+        residual,
+        mode=launch_a.TAIL_AR_NORM,
+    ):
+        """The Stage O seam: the attention up to o_proj's MXFP8 input, then o_proj
+        + the post-attention all-reduce + residual + Gemma RMSNorm (+ the MoE in
+        ``launch_a.TAIL_SP_MOE_FRONT``) as one op opaque to torch.compile
+        (`launch_a.minimax_m3_attn_tail`), production's calls on any step its
+        launch does not serve."""
+        attn_output, attn_scale = self.self_attn.attend_mxfp8(
+            positions, hidden_states, hidden_states_scale
+        )
+        return torch.ops.aiter.minimax_m3_attn_tail(
+            attn_output,
+            attn_scale,
+            residual,
+            self.post_attention_layernorm.weight,
+            self.post_attention_layernorm.variance_epsilon,
+            self.launch_a_seam,
+            mode,
+        )
 
     def enable_tp1(self, prefix: str) -> None:
         """Run this layer on tp1_prefill's fused ops if its parts allow it: the
@@ -2667,6 +2725,17 @@ class MiniMaxM3DecoderLayer(nn.Module):
         # TP-partial / NaN-prone under CUDAGraph.
         aux_hidden_state = residual.clone() if capture_aux else None
 
+        if self.launch_a_seam is not None:
+            # A TP4 MoE layer: the attention's o_proj and the post-attention
+            # AR + norm below (the `else` branch: an MoE layer's norm is bf16
+            # at TP > 1), inside the seam's op.
+            hidden_states, residual = self._attn_tail(
+                positions, hidden_states, hidden_states_scale, residual
+            )
+            hidden_states = self.block_sparse_moe(hidden_states)
+            if aux_hidden_state is not None:
+                return hidden_states, residual, aux_hidden_state
+            return hidden_states, residual
         hidden_states = self.self_attn(
             positions=positions,
             hidden_states=hidden_states,
@@ -2731,6 +2800,25 @@ class MiniMaxM3DecoderLayer(nn.Module):
             hidden_states, residual = sp_fused_allreduce_gemma_rms_norm(
                 hidden_states, residual, self.input_layernorm
             )
+        if self.launch_a_seam is not None:
+            # as `forward`: o_proj and the post-attention AR + norm (and, with
+            # ATOM_M3_SP_MOE_FRONT, the MoE) inside the seam's op
+            if self.block_sparse_moe.sp_front:
+                return self._attn_tail(
+                    positions,
+                    hidden_states,
+                    hidden_states_scale,
+                    residual,
+                    launch_a.TAIL_SP_MOE_FRONT,
+                )
+            hidden_states, residual = self._attn_tail(
+                positions,
+                hidden_states,
+                hidden_states_scale,
+                residual,
+                launch_a.TAIL_SP_AR_NORM,
+            )
+            return self.block_sparse_moe(hidden_states), residual
         hidden_states = self.self_attn(
             positions=positions,
             hidden_states=hidden_states,

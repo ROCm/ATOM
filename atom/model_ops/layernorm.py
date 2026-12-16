@@ -1333,11 +1333,14 @@ def fused_ar_mxfp8_served() -> bool:
     else the op is the AR + RMSNorm and then aiter's ``per_1x32_mx_quant_hip``,
     the same E4M3 / row-major E8M0 bytes). The configuration it was measured
     on; gfx1250's fused op is not served to these callers until it is."""
-    return (
-        get_gfx_runtime() == "gfx950"
-        and get_tensor_model_parallel_world_size() == 4
-        and _aiter_pull_mxfp8()
-    )
+    if get_tensor_model_parallel_world_size() != 4:
+        return False
+    gfx = get_gfx_runtime()
+    if gfx == "gfx1250":
+        # ATOM_DSPARK_FUSED_AR (opt-in): the k5 one-shot AR + Gemma RMSNorm +
+        # MXFP8 the target's layers take on gfx1250, for the draft's norms too
+        return bool(envs.ATOM_DSPARK_FUSED_AR)
+    return gfx == "gfx950" and _aiter_pull_mxfp8()
 
 
 def fused_allreduce_gemma_rms_norm_mxfp8_served(linear: nn.Module) -> bool:
