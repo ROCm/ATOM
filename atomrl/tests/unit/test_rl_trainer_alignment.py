@@ -1372,6 +1372,79 @@ def test_distributed_rollout_metrics_allow_missing_ess(tmp_path) -> None:
     )
 
 
+def _shared_is_normalization_worker(rank, init_method, level, case):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from atomrl.algorithms.rollout_correction import (
+        RolloutCorrectionConfig,
+        compute_rollout_correction_and_add_to_batch,
+    )
+    from atomrl.core.protocol import DataProto
+
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=2,
+        init_method=init_method,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        # Every response empty, or every log-ratio at the -20 safety bound,
+        # where the mean weight (~2e-9) is too small to divide by.
+        lengths, ratio = {
+            "empty": ([0, 0, 0, 0], 0.0),
+            "vanishing": ([1, 3, 2, 2], -20.0),
+        }[case]
+        mask = (torch.arange(3) < torch.tensor(lengths)[:, None]).float()
+        old = torch.full_like(mask, ratio - 3.0)
+        config = RolloutCorrectionConfig(
+            rollout_is=level,
+            rollout_is_threshold="2",
+            rollout_is_batch_normalize=True,
+        )
+
+        def inputs(rows, meta):
+            return DataProto(
+                tensors={
+                    "old_log_probs": old[rows],
+                    "rollout_log_probs": torch.full_like(old[rows], -3.0),
+                    "response_mask": mask[rows].clone(),
+                },
+                meta=meta,
+            )
+
+        full, expected = compute_rollout_correction_and_add_to_batch(
+            inputs(slice(None), {}), config
+        )
+        shard = slice(2 * rank, 2 * rank + 2)
+        reducer = rl_trainer._StepMetrics(True, torch.device("cpu"))
+        batch, observed = reducer.correct(
+            inputs(shard, {"balanced_data_parallel": True, "global_batch_size": 4}),
+            config,
+        )
+        reducer.reduce(observed, 0.0, 0.0, generation_lengths=lengths[shard])
+        torch.testing.assert_close(
+            batch["rollout_is_weights"], full["rollout_is_weights"][shard]
+        )
+        assert observed.keys() == expected.keys(), observed.keys() ^ expected.keys()
+        for key, value in expected.items():
+            assert observed[key] == pytest.approx(value, rel=1e-6, abs=1e-7), key
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("case", ["empty", "vanishing"])
+@pytest.mark.parametrize("level", ["token", "sequence"])
+def test_shared_is_normalization_matches_unsharded_at_its_limits(tmp_path, level, case):
+    torch.multiprocessing.spawn(
+        _shared_is_normalization_worker,
+        args=((tmp_path / "norm").as_uri(), level, case),
+        nprocs=2,
+        join=True,
+    )
+
+
 def _fsdp_mismatch(mask, log_ratios):
     from atomrl.workers.actor_worker import AtomActorWorker
 
