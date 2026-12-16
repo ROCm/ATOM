@@ -3234,7 +3234,13 @@ class Scheduler:
                 req_trace.defer(seq, "connector_not_ready")
                 # D may reserve a later request first. Unready P requests own no
                 # source blocks and must not block those that already have D space.
-                skipped_waiting_requests.append(seq)
+                if envs.ATOM_SCHED_KEEP_NOT_READY_PLACE:
+                    # Walked past, but back at its place in arrival order, not
+                    # at the tail: like an early load, it bounds nothing.
+                    prefix_waiters.append(seq)
+                    early_waiting += 1
+                else:
+                    skipped_waiting_requests.append(seq)
                 continue
 
             remote_ready_for_decode = self._resolve_waiting_remote_kv(

@@ -319,6 +319,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SCHED_SKIP_BLOCKED_HEAD_MAX_S": lambda: _finite_float_env(
         "ATOM_SCHED_SKIP_BLOCKED_HEAD_MAX_S", 10.0, allow_zero=True
     ),
+    # Phase 2 admission: a waiting request the KV connector is not ready for
+    # (defer `connector_not_ready`, e.g. a P/D early handoff over its pre-D
+    # allocation cap) is walked past as before, but goes back to its place in
+    # arrival order instead of to the tail of `waiting`. Off by default.
+    "ATOM_SCHED_KEEP_NOT_READY_PLACE": lambda: _flag_env(
+        "ATOM_SCHED_KEEP_NOT_READY_PLACE", "0"
+    ),
     "ATOM_PD_RECV_BYPASS_DELAYER": lambda: _flag_env(
         "ATOM_PD_RECV_BYPASS_DELAYER", "1"
     ),
