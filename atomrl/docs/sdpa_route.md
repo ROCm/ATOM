@@ -69,23 +69,26 @@ when the model loads and `LumenConfig`.
 `> Lumen SDPA route: sdpa_route=triton_fwd (explicit)`.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart TD
-    S{"sdpa_route given?"} -->|yes| V["sdpa_route"]
-    S -->|no| E["&nbsp;&nbsp;&nbsp;&nbsp;LUMEN_SDPA_ROUTE&nbsp;&nbsp;&nbsp;&nbsp;"]
+    N["sdpa_route /<br/>LUMEN_SDPA_<br/>ROUTE"] --> A{"set?"}
+    A -->|no| OLD["old switches<br/>(next chart)"]
+    A -->|yes| M{"old switch<br/>too?"}
+    M -->|yes| ERR["ValueError"]
+    M -->|no| V["sdpa_route<br/>if given,<br/>else<br/>LUMEN_SDPA_<br/>ROUTE"]
     V --> R{"route"}
-    E --> R
-    R -->|torch| T["PyTorch SDPA"]
-    R -->|torch_efficient| TE["PyTorch SDPA, flash off"]
-    R -->|triton_fwd| Q{"no mask, no dropout, not causal, no GQA,<br/>4-D BF16, head dim 128, equal heads,<br/>at least 1024 tokens, CUDA?"}
-    Q -->|yes| TR["AITER Triton forward<br/>+ PyTorch efficient backward"]
+    R -->|torch| T["PyTorch<br/>SDPA"]
+    R -->|torch_<br/>efficient| TE["PyTorch<br/>SDPA,<br/>flash off"]
+    R -->|triton_fwd| Q{"Triton<br/>case?"}
+    Q -->|yes| TR["AITER<br/>Triton fwd<br/>+ PyTorch<br/>eff. bwd"]
     Q -->|no| TE
-    R -->|lumen| LB{"&nbsp;&nbsp;&nbsp;&nbsp;LUMEN_ATTN_BACKEND&nbsp;&nbsp;&nbsp;&nbsp;"}
-    LB -->|"auto / csrc / aiter_csrc"| K1["AITER csrc path"]
-    LB -->|"triton / aiter_triton"| K2["&nbsp;&nbsp;&nbsp;&nbsp;AttentionTritonFunction&nbsp;&nbsp;&nbsp;&nbsp;"]
-    LB -->|"opus / aiter_opus"| K3["OPUS forward + csrc backward"]
-    K1 --> P["&nbsp;&nbsp;&nbsp;&nbsp;LUMEN_ATTN_KERNEL_BACKEND:&nbsp;&nbsp;&nbsp;&nbsp;<br/>&nbsp;&nbsp;&nbsp;&nbsp;kernel probe order&nbsp;&nbsp;&nbsp;&nbsp;"]
-    K2 --> P
+    R -->|lumen| LB{"LUMEN_ATTN_<br/>BACKEND"}
+    LB -->|auto / csrc| K1["AITER<br/>csrc"]
+    LB -->|triton| K2["Attention<br/>Triton<br/>Function"]
+    LB -->|opus| K3["OPUS fwd<br/>+ csrc bwd"]
 ```
+
+The Triton case: no mask, no dropout, not causal, no GQA, 4-D BF16, head dim 128, equal head counts, at least 1024 tokens, CUDA. Inside `lumen`, `LUMEN_ATTN_KERNEL_BACKEND` sets the kernel probe order ([Kernel switches](#kernel-switches)).
 
 ## The old switches
 
@@ -105,17 +108,19 @@ They behave exactly as before.
 With only old switches, `enable()` logs no route line.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart TD
-    H["&nbsp;&nbsp;&nbsp;&nbsp;LumenConfig(hf_attn_patch=...)&nbsp;&nbsp;&nbsp;&nbsp;"] -->|True| L["lumen"]
-    H -->|False| T["torch"]
-    DS["&nbsp;&nbsp;&nbsp;&nbsp;DeepSpeed --hf-attn-patch / --no-hf-attn-patch&nbsp;&nbsp;&nbsp;&nbsp;"] -->|on| L
-    DS -->|off| T
-    QW["qwen3 --aiter-attn"] -->|on| L
-    QW -->|off| T
-    SD["&nbsp;&nbsp;&nbsp;&nbsp;SDDD quantization.training.hf_attn_patch&nbsp;&nbsp;&nbsp;&nbsp;"] -->|true| L
-    SD -->|false| T
-    RL["&nbsp;&nbsp;&nbsp;&nbsp;RL LUMEN_DISABLE_HF_ATTN_PATCH&nbsp;&nbsp;&nbsp;&nbsp;"] -->|"=1"| T
-    RL -->|"otherwise"| L
+    S["no new<br/>switch set"] --> H & DS & QW & SD & RL
+    H["hf_attn_<br/>patch"] -->|True| L1["lumen"]
+    H -->|False| T1["torch"]
+    DS["DeepSpeed<br/>--hf-attn-<br/>patch"] -->|on| L2["lumen"]
+    DS -->|off| T2["torch"]
+    QW["qwen3<br/>--aiter-attn"] -->|on| L3["lumen"]
+    QW -->|off| T3["torch"]
+    SD["SDDD YAML<br/>hf_attn_<br/>patch"] -->|true| L4["lumen"]
+    SD -->|false| T4["torch"]
+    RL["RL<br/>LUMEN_<br/>DISABLE_HF_<br/>ATTN_PATCH"] -->|other| L5["lumen"]
+    RL -->|"=1"| T5["torch"]
 ```
 
 The routes are the ones in the table under [The new switch](#the-new-switch).
