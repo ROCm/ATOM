@@ -1118,6 +1118,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # replicated) and all-gathers them before `hidden_norm`. Read at
     # construction: it decides how `fc` is built and loaded. Default off for A/B.
     "ATOM_DSPARK_FC_TP": lambda: _flag_env("ATOM_DSPARK_FC_TP"),
+    # MiniMax-M3.1 DSpark draft on gfx1250 TP4: its layers fold the TP all-reduce
+    # of o_proj / down_proj into the next Gemma RMSNorm with the MXFP8 output
+    # (the k5 one-shot AR + norm + MXFP8 the target's layers already take there,
+    # `fused_allreduce_gemma_rms_norm_quant`), which is also what the two-launch
+    # draft layer (ATOM_DSPARK_DRAFT_LAUNCHES) needs. gfx950 folds without it
+    # (aiter's pull AR). Default off for A/B.
+    "ATOM_DSPARK_FUSED_AR": lambda: _flag_env("ATOM_DSPARK_FUSED_AR"),
     # MiniMax-M3.1 DSpark draft context rows: project only the K/V rows of each
     # layer's `qkv_proj` (a row view of the same weight), not the query that the
     # context write drops. Default off for A/B.
