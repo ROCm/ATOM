@@ -363,13 +363,15 @@ class ShortestFirstAdmission(ArrivalOrder):
 
         Four groups, in this order, each keeping its queue order: requests
         that own blocks (a tier resume: moving them back would hold their
-        blocks longer), requests that have waited at least the age cap or
-        carry no arrival stamp (so no request starves), the rest by the
-        prefill tokens they would compute -- the prompt past the memoised HBM
-        prefix probe, or the whole prompt when the probe refuses --, then
-        requests parked for a remote/tier load, behind as Phase 2 left them.
-        Only the first `depth` entries are ordered. Admission rules are
-        unchanged.
+        blocks longer), preemption victims (`Scheduler.preempt` put them back
+        at the head after KV pressure freed their blocks: requests admitted
+        ahead would take the KV they need) with the requests that have waited
+        at least the age cap or carry no arrival stamp (so no request
+        starves), the rest by the prefill tokens they would compute -- the
+        prompt past the memoised HBM prefix probe, or the whole prompt when
+        the probe refuses --, then requests parked for a remote/tier load,
+        behind as Phase 2 left them. Only the first `depth` entries are
+        ordered. Admission rules are unchanged.
         """
         age = self.age_s
         if age <= 0 or len(sched.waiting) < 2:
@@ -383,7 +385,10 @@ class ShortestFirstAdmission(ArrivalOrder):
                 loading.append(seq)
             elif seq.block_table:
                 owned.append(seq)
-            elif seq.arrive_time <= 0 or now - seq.arrive_time >= age:
+            # `num_forwards`: it has been in a batch, so `preempt` put it back.
+            elif (
+                seq.num_forwards or seq.arrive_time <= 0 or now - seq.arrive_time >= age
+            ):
                 aged.append(seq)
             else:
                 rest.append(seq)

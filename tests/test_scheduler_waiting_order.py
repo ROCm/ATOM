@@ -3,8 +3,9 @@ partial-prefill reserve (both off by default), the `ShortestFirstAdmission`
 prefill order.
 
 ATOM_SCHED_SHORTEST_FIRST_AGE_S: the head of `waiting` is ordered by the
-prefill tokens each request would compute; requests that own blocks and
-requests older than the age cap keep arrival order ahead of the rest.
+prefill tokens each request would compute; requests that own blocks,
+preemption victims and requests older than the age cap keep arrival order
+ahead of the rest.
 
 ATOM_SCHED_PARTIAL_RESERVE_TOKENS: Phase 1 sizes a running chunked prefill's
 chunk on the budget minus a reserve, so Phase 2 admits waiting requests beside
@@ -117,6 +118,21 @@ class TestShortestFirst:
         long_seq.block_table = [0]  # e.g. a tier resume
         _arrange(sched)
         assert list(sched.waiting) == [long_seq, short, mid]
+
+    def test_a_preemption_victim_stays_first(self, seq_factory):
+        """`Scheduler.preempt` frees the victim's blocks and puts it back at
+        the head; sorted behind fresh short requests it would be preempted
+        again by the KV they take."""
+        sched = _sched(4096, age_s=60.0)
+        victim, mid, short = _three(seq_factory)
+        sched.add(victim)
+        sched.schedule()
+        assert victim in sched.running
+        assert sched.preempt(victim)
+        assert not victim.block_table
+        _add(sched, (mid, short))
+        _arrange(sched)
+        assert list(sched.waiting) == [victim, short, mid]
 
     def test_requests_parked_for_a_load_stay_behind(self, seq_factory):
         from atom.model_engine.sequence import SequenceStatus
