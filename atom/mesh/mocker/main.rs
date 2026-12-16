@@ -1,6 +1,7 @@
 use std::{path::PathBuf, time::Duration};
 
 use atomesh_mocker::{
+    calibrate::{self, CalibrateArgs},
     run_dir::{self, ReplayArgs},
     scenario::{self, ScenarioArgs},
     service_model::{Calibration, Fingerprint},
@@ -37,6 +38,8 @@ enum Command {
     Replay(ReplayArgs),
     /// Run a scenario: virtual workers, the router and a trace, for each of its policies.
     Scenario(ScenarioArgs),
+    /// Fit the calibration tables of the service-time model from a recorded run and replay it.
+    Calibrate(CalibrateArgs),
 }
 
 #[derive(Debug, Parser)]
@@ -363,6 +366,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let runs = scenario::command(args).await;
             runs.map_err(|error| -> Box<dyn std::error::Error> { error })
         }
+        // The residual replays the run on a clock of its own, in a thread of its own.
+        Command::Calibrate(args) => Ok(calibrate::command(args)?),
     }
 }
 

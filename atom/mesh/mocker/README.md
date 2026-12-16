@@ -1098,6 +1098,296 @@ cargo test --manifest-path mocker/Cargo.toml --test scenario -- --ignored
 They look for `atomesh` beside `atomesh-mocker` in the target directory, or at
 `$ATOMESH_BIN`.
 
+## Calibration from a recorded run
+
+`atomesh-mocker calibrate` fits the calibration tables of a P/D pair, or the table of
+regular workers ([service time](#service-time)), from the run directory of a recorded
+run, and replays the run through them to say how far the tables are from it.
+
+```bash
+./target/release/atomesh-mocker calibrate <run directory> --out <directory>
+```
+
+What it reads of the run directory, each file plain or gzipped:
+
+| File | | Needed |
+|------|---|--------|
+| `config.md` | The `run` block: `backend` (`vllm`, `atom` or `mocker`), `model`, `bench_start_utc` and `bench_end_utc` (UTC as `2026-12-03T03:34:24.558Z`, or unix seconds; a time of another form is refused), `warmup_s`, `block_tokens`; the engines' limits in the table below; for the replay the caches of each unit that computes the prompt: `kv_capacity_blocks`, its device tier, a number or `unbounded`, without a bound where absent, and `lower_tier_blocks`, the tier below it, a number or `unbounded`, none where absent. The replay gives every unit a lower tier of its own: one that units share, which a scenario writes as `<n> shared`, is refused | always; the limits here or as flags |
+| `metrics/<target>.prom` | The scrapes of one engine's `/metrics`, each after a line `# scrape_ts_ms <unix ms>`. The target's name begins with its role: `prefill`, `decode` or `regular`; other files are not read | always |
+| `bench/requests.jsonl` | The client's rows: `request_id`, `session`, `parent_session`, `t_start_ms`, `ttft_ms`, `e2e_ms`, `prompt_tokens`, `output_tokens`, `status` | always |
+| `bench/chains.jsonl` | Each request's chain of block hashes, as `replay` or `doctor chains` writes it (the blocks a request adds as `append`, or as `"range": [first, count]`) | for the replay, unless the decision records carry the chains |
+| `router/decisions-*.ndjson` | The router's decision records (`atom/mesh/docs/decision_record.md`) | no: without them the replay places requests by a rule of its own |
+| `engine/steplog-<unit>.jsonl` | The steps a prefill unit ran, see below | no: without them the step is fitted from the series |
+
+`replay` and `scenario` write `config.md`, `metrics/` and `bench/` of a [run
+directory](#run-directory) in this form, and a router started with
+`--decision-record-dir` writes the records. Nothing in this repository writes the
+engines' limits into a run block or an engine's step log: a run of real engines has to
+be laid out as such a directory by whoever recorded it, the limits given in the run
+block or as flags, and the step logs taken from the engines if the step is to be theirs.
+
+It writes `calibration_prefill.json` for the prefill units and
+`calibration_decode.json` for the decode units, and beside them `calibration.md`: what
+every number was taken from, what was assumed, and the residual. A run whose scrape
+targets have the role `regular` and none `prefill` or `decode` is a run of regular
+workers: its units serve a request whole, and the tool writes one table,
+`calibration_regular.json`. The tables are written with their notes, when the replay
+is done: a run that cannot be replayed leaves none (`--no-residual` writes them without
+the replay). A table's fingerprint names the run's `model` and `block_tokens`, the
+engine a virtual worker that serves with it is started as (`--backend`: the run's
+`vllm` or `atom`; of a run of virtual workers, `mocker`, `vllm` where its legs were
+sent at once and `atom` where they were relayed; none for regular workers, whose table
+is for any), and the engines' parallelism and scheduler limits. Those the run
+block says in the keys below; a flag of the same name says one the run block lacks, and
+wins over it. The tool asks for what neither gives. The units of a run of regular
+workers take the prefill units' keys and flags, and the decode units' are not asked
+for.
+
+| Run block key | Flag | |
+|---------------|------|---|
+| `prefill_parallelism`, `decode_parallelism` | `--prefill-parallelism`, `--decode-parallelism` | How the units spread the model over devices, as `dep2x4r` |
+| `prefill_max_num_seqs`, `decode_max_num_seqs`, else `max_num_seqs` | `--prefill-max-num-seqs`, `--decode-max-num-seqs` | Requests a unit runs at once |
+| `prefill_max_num_batched_tokens`, `decode_max_num_batched_tokens` | `--prefill-max-num-batched-tokens`, `--decode-max-num-batched-tokens` | Prompt tokens a unit computes in one step at most |
+| `prefill_long_prefill_token_threshold` | `--prefill-long-prefill-token-threshold` | Tokens of a step one prompt gets at most in a prefill unit; 0 or absent for no bound |
+| `step_groups` | `--step-groups` | The prefill units that step together, as `prefill-0+prefill-1 prefill-2+prefill-3`: a unit by the name the residual gives it, or by its scrape target where the target is one unit |
+
+The prefill step comes from the engines' step logs where the run has them, and is
+fitted from their series where it has none. A step log is `engine/steplog-<unit>.jsonl`, plain or gzipped, one for every
+prefill unit, `<unit>` being the unit's name with its `/` written `@`, or its scrape
+target where the target is one unit. Its first line describes it (`{"steplog": 1,
+...}`); every other line is a step that carried tokens:
+
+```json
+{"t_sched_ms": 1796268864815.8, "t_out_ms": 1796268865117.6, "tokens": 16384, "running": 3}
+```
+
+`t_sched_ms` and `t_out_ms` are the unix ms at which the engine scheduled the step and
+at which it took the step's output, `tokens` the prompt tokens of its batch, `running`
+the requests the engine ran when it scheduled the step (optional): those the step
+computes and those of the step that ran then, not the ones that wait in its queue. A
+virtual worker counts the same requests for `per_request_ms`: of a unit with a backlog,
+the requests that wait for their first step hold its slots and do not lengthen its
+steps. The steps are in the order of their times. A
+run with a log of some of its prefill units and not of the others is refused. Files
+of `engine/` that are named `steplog-*` and are of no prefill unit are not read: the
+notes and the terminal name them and the names that were looked for, and the step is
+then fitted from the series. A step runs from the later of its scheduling and the
+output of the unit's step before it. From the logs the tables get a step's time by
+the size of its batch, the median of the steps of sixteen bins of batch sizes, and
+`per_request_ms`, the line through the requests a unit ran and its step's time within
+the bins. A step that ended together with a larger batch of a unit of its step group
+lasted as long as that batch, and is left out. A bin gives a point when it has twenty
+steps. Logs with fewer than two such bins are refused, and so are logs whose points
+end below half of the tokens a step may carry: a table holds a step flat past its last
+point, and would time a full step as a small one. Refused too are points that are no
+step of the run: a point of no time, a cost of a running request that is most of a
+step, and points that explain less than half of the variance of the steps' own times.
+The last is what a run gives that is too short or too lightly loaded: its steps last
+for something else than their batches, and the message says how many steps last more than twice what the points give them.
+
+Without step logs the tool fits what the engines' series carry, and nothing else:
+
+| Entry | Taken from |
+|-------|------------|
+| `prefill_step_ms` | The prefill units' histogram of a request's prefill time and their counters of prompt tokens looked up and found, in bins of `--bin-secs`: with a step of `c0 + c1 * tokens` that carries the tokens a unit missed since the step before, a request's prefill time `t` and the tokens missed a second `R` lie on the line `1 / t = 1 / c0 - (c1 / c0) * R`. Of an engine that schedules ahead `t` is two steps, and `c0` half of that |
+| `schedules_ahead` | The backend: true for vLLM |
+| `read_prompt_ms` | What is left of the client's mean time to first token: the time before an engine sees the prompt, with the answer's way back. Where the run has decision records, without the time the router took to send a request on, which the records have request by request |
+| `handoff_ms` | vLLM, whose decode engine gets its leg with the prefill engine's and counts the wait for the blocks as its queue: the decode units' queue time less the prefill units' queue and prefill time. ATOM, whose decode leg is sent when the prefill engine has answered: the decode units' queue time. A run of virtual workers (`backend: mocker`) does not say which of the two its pairs were: `--legs at-once` or `--legs relayed` tells it. Regular workers: 0 |
+| `decode_first_step_ms` | The decode units' time from scheduling a request to its first token. 0 where they time it for fewer than half of their requests, as virtual workers do, and for regular workers: it is then part of `read_prompt_ms` |
+| `decode_step_ms` | The time the client's answers took after their first tokens over the tokens they had after the first, under the run's own load. Not the mean of the requests' rates, which on the three recorded runs is 5% higher: a short answer's few tokens carry what an answer costs once |
+| `per_request_ms`, `restore_ms_per_token`, `handoff_ms_per_token` | 0: the series do not tell them |
+
+The tool makes no table of too little: it refuses, by name, a run with bins at fewer
+than eight times of it to fit the step from, a line through the bins that does not fall
+or explains less than a tenth of their variance (a request's prefill time then does not
+grow with the tokens missed, and the series give no step: it takes step logs, or
+`--prefill-step-ms`), a hand-off or a time before the engines that comes out negative,
+and a run without an answered request that has `ttft_ms`, `e2e_ms` and more than one
+of `output_tokens`, from which no decode step can be read. The notes say how many
+answers and tokens the decode step rests on, and how many of the client's rows were
+left out: those of another status than 200, and those without `t_start_ms` or
+`prompt_tokens`.
+
+The series read are, of a vLLM engine, `vllm:request_queue_time_seconds`,
+`vllm:request_prefill_time_seconds`, `vllm:prefix_cache_queries_total`,
+`vllm:prefix_cache_hits_total`, `vllm:external_prefix_cache_hits_total` and
+`vllm:num_requests_waiting`; of an ATOM engine or a virtual worker,
+`atom:request_queue_time_seconds`, `atom:prefill_request_gpu_forward_seconds`, the
+`atom:prefix_cache_*_tokens_total` counters and `atom:scheduler_requests` of the state
+`waiting`. An ATOM engine exports a request's prefill time only when it is started with
+`ATOM_ENABLE_METRICS_DEVICE_TIMER=1`; a run without it is refused, with that advice. A
+unit is a scrape target, or each `engine`, `dp_rank` or `rank` of one, in the order of
+their names with the numbers in them read as numbers; of a series an engine keeps per
+worker (`tp_rank`, `pp_rank`) the first worker's is read, and a counter a server keeps
+for all its ranks together is given to them in even parts. A series that a target's
+first scrape already has counts from that scrape where the window begins before it:
+what a server counted before, as the probes of its start, is not the window's.
+
+The residual is the run's own requests replayed through the tables on the workers'
+cache and service-time models, on a clock that does not wait. A request is sent when
+the run sent it, or later where the replay is slower than the run was: as the run's
+client did, not before the answer it had last of its session tree is whole, and then
+after the client's pause. That is what a client does that keeps its think time, and
+the clients of the recorded runs do: of a turn that a run played several times, the
+pause after the answer before it is the same to 5 ms nine times in ten, while the time
+from the turn before to it differs by seconds.
+
+A replay that answers later than the run so sends later, turn after turn of a session,
+and offers its engines less than the run offered: its queues are then those of a
+lighter load, and flatter it. The notes say how far the replay ran behind: the requests
+it sent later than the run and by how much, for all, for those the run sent in the
+first and in the last tenth of the window and for each unit that computes the prompt,
+and the requests and prompt tokens a second it sent in the window beside the run's. A
+lag that is as long at the window's start as at its end was brought into it; one that
+grows is run up in it. Read the residual with them.
+
+Where the run has decision records, each leg of a request goes to the unit its rows
+name as `dispatched`: the row of the request's id and the leg's pool (`prefill`,
+`decode`, or `regular`), the last attempt's of a request that was tried again. The
+records name a unit by its worker's URL and DP rank, the scrapes by their target. The
+run block's `unit_targets` says which target a unit of the records is, as
+`<unit>=<target>` pairs; without it the two are matched in the order of their names,
+unit by unit where they are as many, and a unit of the records with a scrape target
+where those are as many. A unit of the records that is a target of several units, as a
+server whose DP ranks its router does not tell apart, has its legs given to them one
+by one, so that each serves the share of the requests it served in the run. The notes
+say how each pool was matched, and set, unit by unit, the requests the records
+dispatch to it beside those its engine counted, to check the match by, and say so
+where the two are more than a fifth apart on a unit. Records that name another number
+of units of a pool than the scrapes have units or targets place nothing. A request without rows, and every request of a run without records, is
+placed by the rule: a session's prefill legs on one unit,
+its parent's if it has one, and the decode legs one by one, so that every unit serves
+the share of the requests it served in the run. The notes say which placement was
+used, and for how many requests.
+
+The records also say when the router sent a request on: the `ts_ms` of its row of the
+pool that computes the prompt. A replayed request reaches its engine that much after
+it is sent, less the least such time of the run's requests, so that a difference
+between the router's clock and the client's is no part of it; a request without a row
+takes the mean. Where a router holds requests back, as when a burst of long prompts
+waits for its tokenizer, the engines see them later and in another order than the
+client sent them, and a replay that passes them on at once answers them in another
+order than the run did.
+
+`calibration.md` then sets, unit by unit, the replay's queue and prefill times against
+the engines' histograms (mean, P50, P90, P99, both read from the same buckets), the
+replay's time to first token against the client's, the tokens a request misses, and
+how uneven the units' queues are. The chains are those of `bench/chains.jsonl` or,
+where a run has none, those its decision records carry; `--no-residual` writes the
+tables without the replay. `--replay-prefill-table` and `--replay-decode-table` replay
+the run through tables given in place of the fitted ones, as the tables the virtual
+workers of a run were served with: the residual is then of the replay alone, without
+the fit. A table of another serving configuration than the run's is refused.
+
+The replay takes time and memory with the run. It prints a line to the terminal for
+every tenth of the requests (how far into the run it is, the requests sent on and
+answered, the seconds so far), and ends with an error, not a table, when a request's
+task fails or when no request is answered within 24 hours of its own clock, which is
+what a replay that waits for nothing any more comes to. Of the three older recorded runs
+below (127,148 to 204,725 answered requests each, 4 and 8 prefill units with a device
+tier of 724,034 blocks and a lower tier of 1,609,718 blocks each, decode units without
+a bound), a replay took 5 to 10 minutes on one core in a release build and 8.0 to 10.7
+GB of resident memory at its peak: the memory is not bounded by anything but the run,
+and was not broken down.
+
+Read the residual before using a table: it says, quantity by quantity, how far the
+replay of the run is from the run. The step read from step logs is the engines' own.
+The step fitted from the series rests on the assumption that the units are busy, a
+request's prefill being one of a unit's steps, or two of an engine that schedules
+ahead: the notes say how busy the units of the run were and what share of a step a
+request misses, and where units mostly wait for requests, or requests miss more than
+half a step, that the fitted step is not the engines'. Such a step already holds a
+unit's wait for the units it steps with: with a step fitted from the series the
+replay leaves the run's step groups out, and says so. `--prefill-step-ms
+1:45,16384:317` puts a step known otherwise into the tables.
+
+How near a replay comes was measured on five recorded vLLM P/D runs of
+DeepSeek-V4.1-Flash. Three, of 768, 1,024 and 1,280 concurrent sessions, have 4, 8 and
+8 prefill ranks in pairs that step together, 8,192 tokens of a step for a prompt at
+most, and 118,680, 160,104 and 190,598 requests in a window of an hour; they have no
+decision records, and their requests were placed by the rule. Two, A and B, are of 768
+sessions on 4 prefill ranks in two pairs and one decode server of 8 ranks, with 30,683
+and 30,705 requests in windows of about 930 s in which the prefill ranks of A were
+busy 97% of the time; A has decision records, which placed every leg, and B has none. The step was
+read from the engines' step logs and the pairs were step groups in all five. Replayed
+over measured:
+
+| | 768 | 1,024 | 1,280 | A, by its records | B, by the rule |
+|---|---|---|---|---|---|
+| Mean time to first token, replayed / measured, s | 2.680 / 2.561 | 1.193 / 1.204 | 1.617 / 1.575 | 4.068 / 4.124 | 4.822 / 4.043 |
+| Mean prefill queue, replayed / measured, s | 1.560 / 1.425 | 0.309 / 0.279 | 0.591 / 0.511 | 1.874 / 1.950 | 2.747 / 1.919 |
+| Tokens a request misses, replayed / measured | 4,706 / 4,720 | 4,665 / 4,628 | 4,685 / 4,684 | 4,629 / 4,668 | 4,601 / 4,598 |
+| Tokens a request misses in its prefill unit | 1.00 | 1.01 | 1.00 | 0.99 | 1.00 |
+| A request's prefill time: mean | 0.97 | 0.90 | 0.92 | 1.01 | 0.97 |
+| P50 | 0.99 | 0.76 | 0.90 | 1.13 | 1.08 |
+| P90 | 0.97 | 0.98 | 0.97 | 1.00 | 0.98 |
+| P99 | 1.12 | 1.10 | 1.03 | 1.02 | 1.02 |
+| Prefill queue: mean | 1.09 | 1.11 | 1.16 | 0.96 | 1.43 |
+| P50 | 0.91 | 0.96 | 0.94 | 0.93 | 0.90 |
+| P90 | 1.10 | 0.93 | 1.27 | 0.99 | 1.54 |
+| P99 | 1.05 | 1.02 | 1.08 | 1.01 | 2.33 |
+| Time to first token: mean | 1.05 | 0.99 | 1.03 | 0.99 | 1.19 |
+| P50 | 0.93 | 0.92 | 0.95 | 0.98 | 0.97 |
+| P90 | 1.10 | 0.96 | 1.10 | 1.00 | 1.25 |
+| P99 | 1.05 | 0.93 | 1.06 | 1.02 | 1.96 |
+| Unevenness of the prefill ranks' queues, P90 | 1.02 | 0.86 | 0.96 | 0.95 | 1.33 |
+
+With the run's decision records (A) every figure is within 7% of the run but the
+median prefill time, 13% long, and the replay's prefill ranks do what the engines' step logs say theirs
+did: 1.42 to 1.59 steps a second against 1.40 to 1.55, 24,700 to 28,200 tokens a step
+against 25,300 to 29,500, 12.2 to 15.0 requests running against 12.2 to 15.2. Without
+records the tokens a request misses and the medians agree as well, and what does not is
+the queue and what follows from it: the rule shares the requests out by their number,
+not by their tokens, and a rank near its limit queues for every token more. On B the
+rule gave the four ranks 33,900 to 44,000 missed tokens a second where the run's
+router had given them 38,000 to 38,800, and the rank with the most has a mean queue of
+5.3 s for the run's 1.8 s. On the three older runs the mean queue is 9 to 16% too long
+and its P90 up to 27%, the mean time to first token within 5%, its P90 within 10%. A
+quantile of a queue or prefill time is read from the engines' histogram buckets on
+both sides, so a median below the first bound of vLLM's buckets, 0.3 s, says little:
+that is where the queue's medians of the three older runs lie.
+
+These times count from when the replay sent a request, and a replay sends later than
+its run wherever it answers later: 84 to 90% of the requests of the three older runs,
+by 57 to 99 s a request over all (P90 201 to 344 s), and 86% of A's, by 14 s (P90
+36 s). The requests sent within the window were 101% of the run's on these four, and
+99% on B. A table is good for what a policy does to the tokens missed, to medians and,
+where the replay has the run's placement, to the queue; a replay placed by the rule is
+not good for conclusions on the queue of a run near its limit.
+
+Placement by the decision records has been checked only on runs of the virtual workers
+themselves, each replayed through the table its workers were served with. Tokens a
+request misses, replayed over measured:
+
+| Run | Requests | By the records | By the rule |
+|---|---|---|---|
+| Regular workers, 2 x 4 DP ranks, `agentic` | 16,354 | 1.01 | 0.71 |
+| Regular workers, 2 x 2 DP ranks, `agentic` | 686 | 1.10 | 1.10 |
+| The same, `dp_sticky` | 686 | 1.10 | 1.09 |
+| The same, `round_robin` | 686 | 1.01 | 0.30 |
+| P/D, 8 + 8 units, `agentic` | 686 | 0.99 | no chains but the records' |
+| The same, `dp_sticky` | 686 | 0.99 | |
+| The same, `round_robin` | 686 | 1.00 | |
+
+The rule keeps a session on one unit: where the run's router did not, it misses 29 to
+70% fewer tokens than the run, and the records put that right. The 10% too many on
+two runs of regular workers were not traced; one known difference is that the chains
+hold a prompt's blocks alone, so a replayed unit computes an answer's blocks again
+with the session's next prompt, which the run's worker held.
+
+`calibrate` is a subcommand and not a script because the residual has to run the
+models the workers run, not a second copy of them.
+
+| Flag | Default | |
+|------|---------|---|
+| `--out` | required | Where the tables and `calibration.md` are written |
+| the engines' limits | the run block's | See the table above |
+| `--prefill-step-ms` | none | The points of a prefill step, `tokens:ms,...`, in place of the step logs' or the series' |
+| `--bin-secs` | 60 | Seconds of a bin of the step's fit from the series; fewer for a run of a few minutes |
+| `--no-residual` | off | Write the tables without the residual |
+| `--legs` | by the backend | How the router sent the two legs of a request: `at-once`, as to vLLM engines, or `relayed`, as to ATOM engines. Needed for a P/D run of virtual workers |
+| `--replay-prefill-table`, `--replay-decode-table` | the fitted tables | Tables to replay the run through, in place of the fitted ones; the first is the table of the units of a run of regular workers |
+
 ## Commands
 
 ```bash
@@ -1108,4 +1398,5 @@ They look for `atomesh` beside `atomesh-mocker` in the target directory, or at
 ./target/debug/atomesh-mocker trace-stat --help
 ./target/debug/atomesh-mocker replay --help
 ./target/debug/atomesh-mocker scenario --help
+./target/debug/atomesh-mocker calibrate --help
 ```
