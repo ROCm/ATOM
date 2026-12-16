@@ -35,7 +35,8 @@ rules is HTTP 400 before generation.
   and `auto` keep it as it is, within the side limit above.
 - **Transparency.** Every model but Kimi-K3 (DeepSeek-V4.1, Qwen,
   MiniMax-M3) sees a transparent image over white, where its reference
-  processor drops the alpha (and shows the color under it); Kimi-K3
+  processor drops the alpha (and shows the color under it), but for an RGB
+  or 16-bit color key, which they ignore as their references do; Kimi-K3
   composites it over its own chessboard. A scaled image keeps its alpha as
   Pillow scales it, premultiplied.
 - **Roles.** Images belong to `user` messages; in any other message they are
