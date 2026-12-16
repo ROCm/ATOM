@@ -280,7 +280,7 @@ def _reached(schema, root: dict, carried: dict, budget: list[int]) -> dict:
         if not isinstance(node, (dict, list)) or id(node) in seen:
             continue
         seen.add(id(node))  # a list too: many refs may reach one
-        _spend(budget, 1, kind=1)
+        _spend(budget, len(node) if isinstance(node, list) else 1, kind=1)
         if isinstance(node, list):
             stack.extend(node)
             continue
@@ -346,8 +346,9 @@ def _value(schema, root: dict, carried: dict, budget: list[int]) -> str:
         raise UnsupportedSchema(
             "Unsupported tool parameters schema: `enum` must be an array"
         )
-    if isinstance(target, dict) and isinstance(target.get("enum"), list):
-        _spend(budget, len(target["enum"]), kind=1)  # _kinds reads it
+    for listed in ("enum", "type"):  # _kinds reads them, again each argument
+        if isinstance(target, dict) and isinstance(target.get(listed), list):
+            _spend(budget, len(target[listed]), kind=1)
     kinds = _kinds(target) if isinstance(target, dict) else None
     if kinds is None:
         types = " | ".join(_lit(t) for t in XTML_TYPES)

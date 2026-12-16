@@ -1022,6 +1022,13 @@ UNREADABLE = [
     nested_properties(1500),
     # Each argument carries the definitions it reaches: a grammar past the
     # DSML grammar's limit is refused, not built on the event loop.
+    # 2000 arguments sharing one `type` list of 2000 entries: each argument's
+    # read of it counts on the limit, as an `enum`'s does.
+    {
+        "type": "object",
+        "properties": {f"a{i}": {"$ref": "#/$defs/T"} for i in range(2000)},
+        "$defs": {"T": {"type": ["string", *[0] * 2000]}},
+    },
     # 3000 arguments over one 400-ref chain: each hop counts on the limit.
     {
         "type": "object",
