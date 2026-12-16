@@ -335,13 +335,10 @@ def test_family_config_warns_about_ignored_native_options(caplog):
     from atomrl.engine.training.megatron_native_engine import MegatronNativeEngine
 
     MegatronNativeEngine._warn_unused_native_options(
-        "deepseek_v3",
-        {"num_layers_in_first_pipeline_stage": 2},
-        {"apply_rope_fusion": True},
+        "deepseek_v3", {"num_layers_in_first_pipeline_stage": 2}
     )
     assert "deepseek_v3" in caplog.text
     assert "num_layers_in_first_pipeline_stage" in caplog.text
-    assert "apply_rope_fusion" in caplog.text
     caplog.clear()
-    MegatronNativeEngine._warn_unused_native_options("deepseek_v4", {}, {})
+    MegatronNativeEngine._warn_unused_native_options("deepseek_v4", {})
     assert not caplog.text

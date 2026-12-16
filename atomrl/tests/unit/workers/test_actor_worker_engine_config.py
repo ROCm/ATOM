@@ -803,14 +803,25 @@ def test_native_initialization_and_grad_lifetime(
     worker.config = {
         "quantization": {"training": {"fp8": fp8, "fp8_recipe": "tensorwise"}}
     }
-    engine = object.__new__(native.MegatronNativeEngine)
-    engine.model_name = str(tmp_path)
-    engine.engine_config = worker._build_engine_config(
-        "megatron_native", {"megatron_cfg": options}, {}
-    )
-    engine.optimizer_config = {}
-    engine._rank = lambda: 1
-    engine._shard_hf_for_mp = lambda *a: {}
+
+    def new_engine(options):
+        engine = object.__new__(native.MegatronNativeEngine)
+        engine.model_name = str(tmp_path)
+        engine.engine_config = worker._build_engine_config(
+            "megatron_native", {"megatron_cfg": options}, {}
+        )
+        engine.optimizer_config = {}
+        engine._rank = lambda: 1
+        engine._shard_hf_for_mp = lambda *a: {}
+        return engine
+
+    if custom_family:
+        # A family that builds its own TransformerConfig refuses the fusions.
+        with pytest.raises(ValueError, match="custom_gpt"):
+            new_engine(options).initialize()
+        for key in ("apply_rope_fusion", "bias_activation_fusion"):
+            del options[key]
+    engine = new_engine(options)
     engine.initialize()
     ddp_cfg = engine._ddp.ddp_config
     assert ddp_cfg.overlap_grad_reduce and not ddp_cfg.grad_reduce_in_fp32
@@ -819,8 +830,6 @@ def test_native_initialization_and_grad_lifetime(
     if custom_family:
         assert "custom_gpt" in caplog.text
         for key in (
-            "apply_rope_fusion",
-            "bias_activation_fusion",
             "num_layers_in_first_pipeline_stage",
             "num_layers_in_last_pipeline_stage",
         ):

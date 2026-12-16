@@ -94,6 +94,28 @@ def _te_attention_backend(ec) -> str | None:
     return None if name in (None, "auto") else name
 
 
+def _fusion_kwargs(ec, spec) -> dict:
+    """TransformerConfig kwargs for the fused kernels, as NeMo-RL's Megatron
+    defaults set them: TE's fused RoPE and Megatron's fused SwiGLU. Their
+    rounding can differ from the unfused path (on ROCm apex runs fused RoPE on
+    AITER at lower precision). Off unless asked, so a run that does not set them
+    builds the config it did before. A model family that builds its own
+    TransformerConfig (``spec.build_config``) does not take them, so they are
+    refused there rather than dropped."""
+    kwargs = {
+        key: True
+        for key in ("apply_rope_fusion", "bias_activation_fusion")
+        if ec.get(key)
+    }
+    if kwargs and spec.build_config is not None:
+        them = "it" if len(kwargs) == 1 else "them"
+        raise ValueError(
+            f"{', '.join(kwargs)}: {spec.name} builds its own TransformerConfig "
+            f"and does not take {them}; leave {them} unset."
+        )
+    return kwargs
+
+
 def _te_attention_kwargs(ec, spec) -> dict:
     """TransformerConfig kwargs for ``te_attention_backend``. A model family
     that builds its own TransformerConfig (``spec.build_config``) does not
@@ -313,8 +335,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
     _dsv4_align = 1
 
     @staticmethod
-    def _warn_unused_native_options(family, stages, fusions):
-        unused = sorted(stages.keys() | fusions.keys())
+    def _warn_unused_native_options(family, stages):
+        unused = sorted(stages)
         if unused:
             logger.warning(
                 "%s builds its own TransformerConfig and ignores these native "
@@ -562,16 +584,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
             recompute_kwargs["recompute_num_layers"] = int(
                 ec.get("recompute_num_layers") or 1
             )
-        # Fused kernels, as NeMo-RL's Megatron defaults set them: TE's fused RoPE
-        # and Megatron's fused SwiGLU. Their rounding can differ from the unfused
-        # path (on ROCm apex runs fused RoPE on AITER at lower precision). Off
-        # unless asked, so a run that does not set them builds the config it did
-        # before.
-        fusion_kwargs: dict = {
-            key: True
-            for key in ("apply_rope_fusion", "bias_activation_fusion")
-            if ec.get(key)
-        }
+        fusion_kwargs = _fusion_kwargs(ec, self._spec)
         # Uneven pipeline stages, as Megatron splits them: the first and last
         # stage's layer counts, the layers between shared evenly. The layer
         # offsets weights are named by come from Megatron (`_pp_layer_offset`).
@@ -584,9 +597,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 pp_stage_kwargs[key] = int(ec[key])
 
         if self._spec.build_config is not None:
-            self._warn_unused_native_options(
-                self._spec.name, pp_stage_kwargs, fusion_kwargs
-            )
+            self._warn_unused_native_options(self._spec.name, pp_stage_kwargs)
             det = ec.get("deterministic_mode")
             tfcfg = self._spec.build_config(
                 hf,
