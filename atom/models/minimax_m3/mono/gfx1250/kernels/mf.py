@@ -35,6 +35,8 @@ so they agree; no exit counter, no reset). Every wait is on a lower workgroup an
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+
+from atom.utils import envs
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import Constexpr, T
 from flydsl.expr.typing import Vector as Vec
@@ -108,9 +110,14 @@ R_STEPS = R_CHUNK // 32  # 24
 R_XB = R_STEPS * 2 * 16 * 16  # 12288 B of x B fragments a split
 # shared gate_up (gemm_a8w8_mx32_t16x32x512_..._sk4_fsk) and down (batched_gemm_a8w8_mx32_t16x64x128_..._sk1)
 S_INTER = 768
-S_SPLIT = 4
-S_CHUNK = HIDDEN // S_SPLIT  # 1536
-S_STEPS = S_CHUNK // 128  # 12
+# The shared gate_up's K splits: production's kernel for this GEMM decides the sum order this launch must repeat.
+# 8 = ``gemm_a8w8_mx32_stream ... wn1_wk8_sk1`` (8 K waves of contiguous 768-wide ranges, a 6-step chain each from
+# zero, partials summed in wave order): aiter's choice at 8 rows on the 12-08 rebase. 4 = ``gemm_a8w8 mx32 sk4
+# fsk`` (4 splits of 12 steps), the kernel this launch was first written against.
+S_SPLIT = envs.ATOM_M3_MF_GATE_UP_SPLIT
+assert S_SPLIT in (4, 8), f"mf: gate_up K splits {S_SPLIT}"
+S_CHUNK = HIDDEN // S_SPLIT  # 768 (1536 at 4 splits)
+S_STEPS = S_CHUNK // 128  # 6 (12)
 K_STEPS = HIDDEN // 128  # 48
 GROUP = 32
 N_GROUPS = S_INTER // GROUP  # 24
@@ -119,13 +126,13 @@ D_STEPS = S_INTER // 128  # 6
 N_GEMV = 128
 N_RECV = ROWS // 2
 N_ROUTER = EXPERTS // 16  # 8
-N_GU = N_GROUPS * S_SPLIT  # 96: (h group, K split) workgroups
+N_GU = N_GROUPS * S_SPLIT  # 192 (96): (h group, K split) workgroups
 N_DOWN = HIDDEN // 256  # 24
 B_RECV = N_GEMV
 B_ROUTER = B_RECV + N_RECV
 B_GU = B_ROUTER + N_ROUTER
 B_DOWN = B_GU + N_GU
-GRID = B_DOWN + N_DOWN  # 260
+GRID = B_DOWN + N_DOWN  # 356 (260)
 # hand-off buffer copies (bytes a copy)
 XBUF = ROWS * HIDDEN * 2  # x, bf16
 LGBUF = ROWS * EXPERTS * 2  # router logits, bf16
@@ -992,8 +999,11 @@ def launch_mf(
                     if (s == S_SPLIT - 1) & (tid < ROWS):
                         buffer_store(fx.Int32(-1), copy_rs(T_HB, e, HCOPY, 1), HBUF + (tid * N_GROUPS + g) * 4,
                                      offset_is_bytes=True, cache_modifier=SCOPE_DEV)
+                # the split's x: ROWS * (S_CHUNK // 32) MX blocks, one a thread from thread 128 on (all 384 of
+                # waves 4-15 at 4 splits, the first 192 at 8)
+                xstage = (wave >= 4) & (tid - 128 < ROWS * (S_CHUNK // 32))
                 if const_expr(bq):
-                    if wave >= 4:
+                    if xstage:
                         # bq: MX block b = tid - 128 (token b // 48, block b % 48 of the split): its 32 E4M3 bytes and
                         # its E8M0 dword as the receivers published them, polled, copied to the B fragments
                         b_ = tid - 128
@@ -1029,7 +1039,7 @@ def launch_mf(
                         fx.ptr_store(fx.Uint8(us_),
                                      fx.add_offset(lds_ptr, LG_SC + (xtok * S_STEPS + xks) * 4 + xq_))
                 else:
-                    if wave >= 4:
+                    if xstage:
                         # MX block b = tid - 128 (token b // 48, block b % 48 of the split): 4 chunks, polled, quantized
                         b_ = tid - 128
                         xtok = b_ // (S_CHUNK // 32)
@@ -1128,16 +1138,30 @@ def launch_mf(
                             m = m | (fx.Int32(Vec(v)[1]) - e) | (fx.Int32(Vec(v)[3]) - e)
                         return fx.Int32(rocdl.ballot(T.i32, m != 0)) != 0
 
-                    (p0, p1, p2, p3, p4, p5) = load_p()
-                    ppend = p_pending((p0, p1, p2, p3, p4, p5))
-                    pit = fx.Int32(0)
-                    while ppend & (pit < i32_maxit):
-                        rocdl.s_sleep(psleep)
+                    # [split][gate / up] -> (value, tag, value, tag); the names are spelled out: a poll loop's
+                    # carried values are individual names
+                    if const_expr(S_SPLIT == 4):
                         (p0, p1, p2, p3, p4, p5) = load_p()
                         ppend = p_pending((p0, p1, p2, p3, p4, p5))
-                        pit = pit + 1
-                    timeout(ppend)
-                    pv = [[p0, p1], [p2, p3], [p4, p5]]  # [split][gate / up] -> (value, tag, value, tag)
+                        pit = fx.Int32(0)
+                        while ppend & (pit < i32_maxit):
+                            rocdl.s_sleep(psleep)
+                            (p0, p1, p2, p3, p4, p5) = load_p()
+                            ppend = p_pending((p0, p1, p2, p3, p4, p5))
+                            pit = pit + 1
+                        timeout(ppend)
+                        pv = [[p0, p1], [p2, p3], [p4, p5]]
+                    else:
+                        (p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13) = load_p()
+                        ppend = p_pending((p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13))
+                        pit = fx.Int32(0)
+                        while ppend & (pit < i32_maxit):
+                            rocdl.s_sleep(psleep)
+                            (p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13) = load_p()
+                            ppend = p_pending((p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13))
+                            pit = pit + 1
+                        timeout(ppend)
+                        pv = [[p0, p1], [p2, p3], [p4, p5], [p6, p7], [p8, p9], [p10, p11], [p12, p13]]
                     gate = [None, None]
                     up = [None, None]
                     for sp_ in range_constexpr(S_SPLIT - 1):

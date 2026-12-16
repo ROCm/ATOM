@@ -1214,6 +1214,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # this aiter's GEMM2 builder serves it. Default on; "0" keeps production's
     # launches (and the MoE front then runs the shared down itself).
     "ATOM_M3_MOE_TAIL_LAUNCH": lambda: _flag_env("ATOM_M3_MOE_TAIL_LAUNCH", "1"),
+    # MiniMax-M3 MoE front launch (`mf`): the K splits of its shared gate_up, i.e.
+    # the sum order of the production kernel it stands in for. 8 (default): the
+    # stream kernel's 8 K waves (the 12-08 rebase's aiter); 4: split-K 4.
+    "ATOM_M3_MF_GATE_UP_SPLIT": lambda: int(
+        os.getenv("ATOM_M3_MF_GATE_UP_SPLIT", "8").strip() or "8"
+    ),
     # The kernel behind the MiniMax-M3 launch-A seam (a module of
     # `atom/models/minimax_m3/launch_a_kernels`): "mf" (default), "stage_o".
     "ATOM_M3_LAUNCH_A_KERNEL": lambda: (
