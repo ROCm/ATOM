@@ -164,7 +164,7 @@ def _modulate_gate(
     if (
         dtype is _BF16
         and _fused.enabled_for(x)
-        and _fused.available()
+        and _fused.gated_residual_available()
         and x.dtype == other.dtype == gate.dtype == _BF16
         and x.dim() == 2
     ):
@@ -173,7 +173,7 @@ def _modulate_gate(
 
 
 def _silu_mul(hidden: torch.Tensor) -> torch.Tensor:
-    if _fused.enabled_for(hidden) and _fused.available() and hidden.dim() == 2:
+    if _fused.enabled_for(hidden) and _fused.silu_mul_available() and hidden.dim() == 2:
         return _fused.silu_mul(hidden)
     gate, up = hidden.chunk(2, dim=-1)
     return nn.functional.silu(gate) * up
