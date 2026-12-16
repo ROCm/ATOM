@@ -36,12 +36,13 @@ Native ATOM path for the original Kimi-K3.1 checkpoint
 ## AITER requirements
 
 Validated with AITER `main` at `dbaffe23ed` plus
-[ROCm/aiter#7067](https://github.com/ROCm/aiter/pull/7067). K3.1 relies on:
+[ROCm/aiter#7067](https://github.com/ROCm/aiter/pull/7067); the FP8-KV DCP
+decode switches under Launch were measured at AITER `main` `4891e69e1`, which
+holds [ROCm/aiter#7171](https://github.com/ROCm/aiter/pull/7171) and
+[ROCm/aiter#7458](https://github.com/ROCm/aiter/pull/7458). K3.1 relies on:
 
 - With FP8 KV under DCP (see Launch), the fused BF16 BMM, RoPE and KV-cache
-  MLA decode op of [ROCm/aiter#7458](https://github.com/ROCm/aiter/pull/7458),
-  on AITER `main` since 2026-11-17 (measured at `4891e69e1`).
-
+  MLA decode op of ROCm/aiter#7458.
 - Custom all-reduce summing ranks in a fixed order on every reduce path
   (#6954), so a token's sum does not depend on its row offset or the receiving
   rank.
@@ -104,7 +105,8 @@ python -m atom.entrypoints.openai_server \
   (bit-identical). Also set `ATOM_MLA_DCP_DECODE_HEAD_SPLIT=1`: their decode
   attention plans small batches as 16-head rows (changes rounding). On MI355X
   at DCP8 with 4 draft tokens the split saved a further 0.12 to 0.46 ms a step
-  at 4 to 8 requests and nothing measurable elsewhere.
+  at 4 to 8 requests and nothing measurable elsewhere. Neither variable has
+  been run in the P/D topology below.
 - Local prefix caching (`--enable_prefix_caching`) reuses KDA's PAGE-backed
   state checkpoints. MLA and index keys share scheduler block identity, and a
   hit requires a restorable recurrent checkpoint.
@@ -130,7 +132,11 @@ With DSpark (pinned acceptance length 4.59) and ReplaySSM, concurrency 1 / 4 /
 Only that configuration has been validated: TP8 with DCP8,
 `--kv_cache_dtype bf16`, `--index-cache-dtype fp8`, CUDA graphs on, with mono
 on or off, and with the DSpark drafter and ReplaySSM above, plus the P/D
-topology in the next section.
+topology in the next section. Also run: TP8 with DCP8, `--kv_cache_dtype fp8`,
+FP4 index cache, mono on, the released DSpark drafter at 4 draft tokens, with
+`ATOM_MLA_ABSORB_BF16=1` and `ATOM_MLA_DCP_DECODE_HEAD_SPLIT=1`: GSM8K 5-shot
+strict-match 97.12% (1319 questions, 8 concurrent), against 97.88% and 97.04%
+on two runs without the split.
 PCP is rejected while the model is built (the indexer's projections live in
 the fused q_a projection, and the PCP indexer projects k itself). At startup,
 TBO is rejected, PP rejects any speculative method but DSpark, and P/D rejects
