@@ -43,8 +43,9 @@ def _batch() -> DataProto:
     return DataProto(
         tensors={
             "input_ids": torch.arange(10).reshape(2, 5),
-            "attention_mask": torch.tensor([[1, 1, 1, 1, 1], [0, 1, 1, 1, 1]]),
-            "response_mask": torch.tensor([[0, 1, 1, 1], [0, 0, 1, 1]]),
+            # Row 0 is right-padded, row 1 left-padded; prompts are 2 tokens.
+            "attention_mask": torch.tensor([[1, 1, 1, 1, 0], [0, 1, 1, 1, 1]]),
+            "response_mask": torch.tensor([[0, 1, 1, 0], [0, 0, 1, 1]]),
             "values": torch.tensor([[0.4, 0.0, 0.5, 0.2], [0.1, 0.6, 0.0, 0.5]]),
             "returns": torch.tensor([[0.0, 1.0, 1.0, 1.0], [0.0, 0.0, -1.0, -1.0]]),
         }
@@ -65,15 +66,40 @@ def test_train_step_uses_model_values_and_response_mask(output_key: str) -> None
     expected = value_loss(
         _VALUES, t["values"], t["returns"], 0.2, mask=t["response_mask"].float()
     )
-    # The attention mask, cut to the same width, would give a different loss.
+    # The attention mask, aligned to the returns, would give a different loss.
     unexpected = value_loss(
         _VALUES,
         t["values"],
         t["returns"],
         0.2,
-        mask=t["attention_mask"][:, :4].float(),
+        mask=t["attention_mask"][:, 1:].float(),
     )
     assert float(expected) != pytest.approx(float(unexpected))
     assert engine.losses == [pytest.approx(float(expected))]
     assert metrics["critic_loss"] == pytest.approx(float(expected))
     assert engine.scheduler_steps == 1
+
+
+@pytest.mark.parametrize("output_key", ["values", "log_probs"])
+def test_train_step_falls_back_to_shifted_attention_mask(output_key: str) -> None:
+    # Without response_mask the [B, S] attention mask is used without its
+    # column 0, so that it lines up with the [B, S-1] returns.
+    worker = CriticWorker(rank=0, world_size=1, config={})
+    worker._engine = engine = _TrainEngine(output_key)
+    worker._device = torch.device("cpu")
+    batch = _batch()
+    t = batch.tensors
+    del t["response_mask"]
+
+    metrics = worker.train_step(batch)
+
+    def loss(mask: torch.Tensor) -> float:
+        return float(
+            value_loss(_VALUES, t["values"], t["returns"], 0.2, mask=mask.float())
+        )
+
+    expected = loss(t["attention_mask"][:, 1:])
+    # Dropping the last column instead would give a different loss.
+    assert expected != pytest.approx(loss(t["attention_mask"][:, :-1]))
+    assert engine.losses == [pytest.approx(expected)]
+    assert metrics["critic_loss"] == pytest.approx(expected)

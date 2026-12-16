@@ -32,8 +32,9 @@ def _batch() -> DataProto:
     return DataProto(
         tensors={
             "input_ids": torch.arange(10).reshape(2, 5),
-            "attention_mask": torch.tensor([[1, 1, 1, 1, 1], [0, 1, 1, 1, 1]]),
-            "response_mask": torch.tensor([[0, 1, 1, 1], [0, 0, 1, 1]]),
+            # Row 0 is right-padded, row 1 left-padded; prompts are 2 tokens.
+            "attention_mask": torch.tensor([[1, 1, 1, 1, 0], [0, 1, 1, 1, 1]]),
+            "response_mask": torch.tensor([[0, 1, 1, 0], [0, 0, 1, 1]]),
             "log_probs": torch.tensor(
                 [[-1.0, -0.6, -1.4, -0.3], [-0.8, -1.2, -0.2, -0.9]]
             ).requires_grad_(True),
@@ -70,17 +71,29 @@ def test_compute_loss_uses_response_mask_on_shifted_tensors() -> None:
     assert torch.all(t["log_probs"].grad[t["response_mask"] == 0] == 0)
 
 
-def test_compute_loss_falls_back_to_attention_mask() -> None:
-    # Without response_mask the attention mask is used, as GRPO and DAPO do.
+def test_compute_loss_falls_back_to_shifted_attention_mask() -> None:
+    # Without response_mask the [B, S] attention mask is used without its
+    # column 0, so that it lines up with the [B, S-1] response tensors.
     batch = _batch()
     t = batch.tensors
     del t["response_mask"]
-    t["attention_mask"] = torch.tensor([[0, 1, 1, 1], [0, 0, 1, 1]])
 
     _, metrics = _algo().compute_loss(batch)
 
-    mask = t["attention_mask"].float()
-    pg = policy_gradient_loss(
-        t["log_probs"].detach(), t["old_log_probs"], t["advantages"], 0.2, mask=mask
-    )
-    assert metrics["loss_pg"] == pytest.approx(float(pg))
+    logp = t["log_probs"].detach()
+
+    def terms(mask: torch.Tensor) -> tuple[float, float, float]:
+        mask = mask.float()
+        pg = policy_gradient_loss(
+            logp, t["old_log_probs"], t["advantages"], 0.2, mask=mask
+        )
+        vf = value_loss(t["values"], t["values"], t["returns"], 0.2, mask=mask)
+        kl = reference_kl_loss(logp, t["ref_log_probs"], mask=mask, kl_type="kl")
+        return float(pg), float(vf), float(kl)
+
+    pg, vf, kl = terms(t["attention_mask"][:, 1:])
+    # Dropping the last column instead would give other losses.
+    assert (pg, vf, kl) != pytest.approx(terms(t["attention_mask"][:, :-1]))
+    assert metrics["loss_pg"] == pytest.approx(pg)
+    assert metrics["loss_vf"] == pytest.approx(vf)
+    assert metrics["kl"] == pytest.approx(kl)
