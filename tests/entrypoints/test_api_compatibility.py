@@ -1286,3 +1286,60 @@ def test_stop_strings_end_the_answer_on_messages_and_responses(
         assert "<tool_call>" in seen["reader"].tool_openers
     assert text == "<block>no"
     assert ending == (["stop_sequence"] if "messages" in path else ["completed"])
+
+
+@pytest.mark.parametrize(
+    "path, body",
+    [
+        ("/v1/messages", {"messages": [{"role": "user", "content": "hi"}]}),
+        ("/v1/responses", {"input": "hi"}),
+    ],
+    ids=["messages", "responses"],
+)
+def test_a_stop_in_the_last_chunk_ends_with_stop_not_length(
+    server, monkeypatch, path, body
+):
+    """The engine stopped at max_tokens in the chunk that completed the
+    stop: the stop is what the client is told."""
+    from atom.entrypoints.openai.reasoning import ReasoningChannel
+
+    monkeypatch.setattr(
+        api_server,
+        "reasoning_channel",
+        lambda *a, **k: ReasoningChannel(starts_open=True),
+    )
+    last = {"finished": True, "finish_reason": "max_tokens"}
+    server.chunks = [
+        {"text": "x</think><block>no</bl", "token_ids": [1], "finished": False},
+        {"text": "ock> tail", "token_ids": [1], **last},
+    ]
+    stop = {"stop_sequences" if "messages" in path else "stop": ["</block>"]}
+    response = post(path, {"model": "renamed-model", **body, **stop, "stream": True})
+    frames = events([response.text])
+    ending = [
+        f["delta"].get("stop_reason") if "delta" in f else f["response"]["status"]
+        for f in frames
+        if f.get("type")
+        in ("message_delta", "response.completed", "response.incomplete")
+    ]
+    assert ending == (["stop_sequence"] if "messages" in path else ["completed"])
+
+
+def test_generate_nonstream_hands_the_stops_to_both_engine_calls(monkeypatch):
+    from atom.entrypoints.openai.reasoning import ReasoningChannel
+
+    seen = []
+    monkeypatch.setattr(
+        api_server, "generate_async", lambda *a, **k: seen.append(k["answer_stops"])
+    )
+    monkeypatch.setattr(
+        api_server,
+        "generate_async_multimodal",
+        lambda *a, **k: seen.append(k["answer_stops"]),
+    )
+    channel = ReasoningChannel(stops=("x",))
+    for media in (None, {"pixel_values": None}):
+        api_server._generate_nonstream(
+            [1], media, None, "r", None, answer_stops=channel
+        )
+    assert seen == [channel, channel]

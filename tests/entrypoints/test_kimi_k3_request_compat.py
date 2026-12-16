@@ -441,6 +441,16 @@ def test_chat_stop_strings_go_to_the_answer_reader_not_the_engine(server, monkey
     assert server.answer_stops.stops == ("</block>",)
     assert server.answer_stops.tool_openers == ()  # no tool parser here
 
+    # Chat runs a region-only parser (Qwen's) only for a request with tools:
+    # without them its markers are answer text, which the stops read.
+    from atom.entrypoints.openai.tool_parser.qwen3_tool_parser import QwenXmlParser
+
+    monkeypatch.setattr(api_server, "tool_call_parser_cls", QwenXmlParser)
+    _chat(messages=[USER], stop=["</block>"])
+    assert server.answer_stops.tool_openers == ()
+    _chat(messages=[USER], stop=["</block>"], tools=[TOOL])
+    assert "<tool_call>" in server.answer_stops.tool_openers
+
     from atom.entrypoints.openai.tool_parser.kimi_k3_tool_parser import KimiK3Parser
 
     monkeypatch.setattr(api_server, "tool_call_parser_cls", KimiK3Parser)
