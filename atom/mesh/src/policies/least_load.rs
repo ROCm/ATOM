@@ -109,7 +109,11 @@ impl LoadBalancingPolicy for LeastLoadPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::{BasicWorkerBuilder, WorkerLoadGuard, WorkerType};
+    use crate::{
+        config::PolicyConfig,
+        core::{BasicWorkerBuilder, WorkerLoadGuard, WorkerType},
+        policies::PolicyFactory,
+    };
 
     fn worker(url: &str) -> Arc<dyn Worker> {
         Arc::new(
@@ -214,6 +218,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_factory_builds_the_policy_with_the_order_of_its_config() {
+        // The seed of the test above, placed by the policy the factory builds from a
+        // config: a factory that dropped the order would take d1 under `requests` too.
+        for (order, expected) in [(LeastLoadOrder::Tokens, 1), (LeastLoadOrder::Requests, 0)] {
+            let policy = PolicyFactory::create_from_config(&PolicyConfig::LeastLoad {
+                request_token_equivalent: DEFAULT_REQUEST_TOKEN_EQUIVALENT,
+                order,
+            });
+            let workers = vec![worker("http://d0"), worker("http://d1")];
+            seed(&workers[0], 400_000, 1, 0);
+            seed(&workers[1], 1_000, 3, 0);
+            let info = SelectWorkerInfo {
+                tokens: Some(PROMPT),
+                ..SelectWorkerInfo::default()
+            };
+            let picked = policy.select_with_decision(&workers, &info).await.0;
+            assert_eq!(picked, Some(expected), "{order}");
+        }
+    }
+
+    #[tokio::test]
     async fn the_requests_order_breaks_a_count_tie_by_tokens() {
         let workers = vec![
             worker("http://d0"),
@@ -228,20 +253,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_requests_order_keeps_counts_within_one() {
-        // Prompts from 1k to 400k tokens, the mix that left `tokens` ten requests
-        // apart: with every request still in flight, each charged to the rank it was
-        // placed on as the PD routers do, the counts differ by at most one.
-        let workers: Vec<_> = (0..8).map(|i| worker(&format!("http://d{i}"))).collect();
+    async fn the_requests_order_keeps_counts_within_one_where_tokens_lets_them_drift() {
+        // Prompts from 1k to 400k tokens, every request still in flight and charged to
+        // the rank it was placed on, as the PD routers do. `tokens` evens the ranks'
+        // tokens and lets their request counts drift apart; `requests` keeps the counts
+        // within one after every placement.
         let lengths = [1_000usize, 400_000, 20_000, 150_000, 3_000, 250_000, 80_000];
-        for i in 0..100 {
-            let length = lengths[i % lengths.len()];
-            let prompt = vec![0u32; length];
-            let picked = pick_by(LeastLoadOrder::Requests, &workers, Some(&prompt)).await;
-            seed(&workers[picked.unwrap()], length, 1, 0);
-            let loads: Vec<_> = workers.iter().map(|w| w.load()).collect();
-            let spread = loads.iter().max().unwrap() - loads.iter().min().unwrap();
-            assert!(spread <= 1, "after {} requests: {loads:?}", i + 1);
+        for order in [LeastLoadOrder::Tokens, LeastLoadOrder::Requests] {
+            let workers: Vec<_> = (0..8).map(|i| worker(&format!("http://d{i}"))).collect();
+            let mut widest = 0;
+            for i in 0..100 {
+                let length = lengths[i % lengths.len()];
+                let prompt = vec![0u32; length];
+                let picked = pick_by(order, &workers, Some(&prompt)).await;
+                seed(&workers[picked.unwrap()], length, 1, 0);
+                let loads: Vec<_> = workers.iter().map(|w| w.load()).collect();
+                let spread = loads.iter().max().unwrap() - loads.iter().min().unwrap();
+                widest = widest.max(spread);
+            }
+            match order {
+                LeastLoadOrder::Tokens => assert!(widest > 1, "{order}: {widest} apart"),
+                LeastLoadOrder::Requests => assert!(widest <= 1, "{order}: {widest} apart"),
+            }
         }
     }
 
