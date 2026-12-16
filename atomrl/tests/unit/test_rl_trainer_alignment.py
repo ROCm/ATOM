@@ -1695,7 +1695,7 @@ def _non_ray_publication_worker(rank, init_method, reject, lengths, group_size):
             attention.long(),
             prompts,
             rewards,
-            [f"r{i}" for i in range(rows)],
+            [f"r{i}" for i in range(rows)] if rank == 0 else [],
             [f"g{i}" for i in range(rows)],
             rollout,
             {"row_id": list(range(rows))},
@@ -1715,7 +1715,10 @@ def _non_ray_publication_worker(rank, init_method, reject, lengths, group_size):
                         range(start, start + group_size)
                     )
             assert batch.ragged["row_id"] == ids
-            assert batch.meta["responses"] == [f"r{i}" for i in ids]
+            # Only rank 0 decodes; the other ranks have no response texts.
+            assert batch.meta["responses"] == (
+                [f"r{i}" for i in ids] if rank == 0 else []
+            )
             assert batch.meta["ground_truths"] == [f"g{i}" for i in ids]
             assert batch.meta["response_lengths"] == [lengths[i] for i in ids]
             torch.testing.assert_close(batch["rewards"], rewards[ids])
@@ -2264,6 +2267,73 @@ def test_fixed_kl_controller_reports_the_rollout_reward_kl(tmp_path):
     torch.multiprocessing.spawn(
         _sharded_reward_kl_worker,
         args=((tmp_path / "kl").as_uri(),),
+        nprocs=2,
+        join=True,
+    )
+
+
+def _adaptive_kl_worker(rank, init_method):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from atomrl.algorithms.kl_controller import AdaptiveKLController, apply_kl_penalty
+    from atomrl.core.protocol import DataProto
+
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=2,
+        init_method=init_method,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+
+        def rollout(step, rows, meta):
+            g = torch.Generator().manual_seed(step)
+            old = -torch.rand(8, 6, generator=g)
+            # Row KLs rise from 0 to 0.5: the shards' means (0.07 and 0.36)
+            # differ from the rollout's 0.25, which is within the 20% clip of
+            # the 0.3 target.
+            ref = old - torch.linspace(0.0, 0.5, 8)[:, None]
+            mask = torch.ones(8, 6)
+            mask[:, :2] = 0
+            rewards = torch.rand(8, 6, generator=g)
+            return DataProto(
+                tensors={
+                    "old_log_probs": old[rows],
+                    "ref_log_probs": ref[rows],
+                    "response_mask": mask[rows],
+                    "rewards": rewards[rows],
+                },
+                meta=meta,
+            )
+
+        # Unequal shards, as balancing can leave them.
+        shard = slice(0, 3) if rank == 0 else slice(3, 8)
+        sharded = {"balanced_data_parallel": True, "global_batch_size": 8}
+        local = AdaptiveKLController(0.1, target_kl=0.3, horizon=40)
+        whole = AdaptiveKLController(0.1, target_kl=0.3, horizon=40)
+        for step in range(2):
+            batch, metrics = apply_kl_penalty(rollout(step, shard, sharded), local)
+            full, expected = apply_kl_penalty(rollout(step, slice(None), {}), whole)
+            assert metrics["actor/reward_kl_penalty"] == pytest.approx(
+                expected["actor/reward_kl_penalty"], abs=1e-6
+            )
+            assert local.value == pytest.approx(whole.value, abs=1e-7)
+            # From the second step on, the penalty uses the updated coefficient.
+            torch.testing.assert_close(batch["rewards"], full["rewards"][shard])
+            values = [None, None]
+            dist.all_gather_object(values, local.value)
+            assert values[0] == values[1]
+        assert whole.value != 0.1
+    finally:
+        dist.destroy_process_group()
+
+
+def test_adaptive_kl_controller_follows_the_rollout_on_every_rank(tmp_path):
+    torch.multiprocessing.spawn(
+        _adaptive_kl_worker,
+        args=((tmp_path / "adaptive").as_uri(),),
         nprocs=2,
         join=True,
     )
@@ -2892,6 +2962,26 @@ def test_dynamic_groups_reach_the_update(ray, backend, dynamic, signal):
         trainer._train_step = check
     with pytest.raises(ReachedUpdate):
         trainer.train()
+
+
+def test_balanced_shards_split_whole_groups_by_load():
+    # Groups 0 and 1 are long, 2 and 3 short: contiguous halves would give the
+    # ranks 45 and 10 of the 55 tokens.
+    lengths = torch.tensor([12, 11, 10, 12, 3, 2, 2, 3])
+    mask = (torch.arange(12) >= 12 - lengths[:, None]).long()
+    trainer = _rejection_trainer(False, "grpo", None)
+    trainer._world_size = 2
+    trainer.config.policy.balance_batch = True
+    shards = []
+    for rank in range(2):
+        trainer._rank = rank
+        shard, _ = trainer._rollout_shard(mask, 2)
+        shards.append(list(shard))
+        # Whole prompt groups, each in rollout order.
+        for k in range(0, len(shard), 2):
+            assert shard[k] % 2 == 0 and shard[k + 1] == shard[k] + 1
+    assert sorted(shards[0] + shards[1]) == list(range(8))
+    assert sorted(int(lengths[s].sum()) for s in shards) == [27, 28]
 
 
 @pytest.mark.parametrize("rows, group_size, split", [(6, 2, 2), (8, 2, 4), (5, 1, 2)])
