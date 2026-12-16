@@ -1150,6 +1150,10 @@ def test_strict_tools_are_a_beta_feature(structured, handler, tool_choice, stric
     assert structured.validated == (
         [(expected, frozenset({"weather"}))] if strict else []
     )
+    if strict:  # calls may name a tool a message declares beside the strict one
+        other = {"type": "function", "function": {"name": "other", "parameters": {}}}
+        _chat(handler, [{**USER, "tools": [other]}], tools=[STRICT_TOOL])
+        assert structured.validated[-1] == (expected, frozenset({"weather", "other"}))
     # A strict tool only a message declares (Kimi-K3's dynamic tools) is read
     # too, and refused: the reply's calls are parsed among the top-level tools.
     structured.configured.clear()

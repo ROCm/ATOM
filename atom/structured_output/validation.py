@@ -728,6 +728,10 @@ def tool_call_grammar_format(
             # the request at decode time, after the client was told it
             # succeeded. They also refuse a keyword in a shape they or the
             # grammar read it in by name.
+            dialect = parameters.get("$schema")
+            if isinstance(dialect, str) and dialect.rstrip("#") in _STRICT_DIALECTS:
+                # zod writes draft-07's tag; nothing the grammar reads differs.
+                parameters = {k: v for k, v in parameters.items() if k != "$schema"}
             check_schema_safety(parameters)
         grammar = parser_cls.tool_call_grammar(
             functions,

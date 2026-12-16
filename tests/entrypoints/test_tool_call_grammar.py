@@ -288,6 +288,26 @@ def test_a_ref_is_percent_decoded_as_the_safety_check_reads_it():
     assert not feed(matcher([tool(params)]), HEAD + arg("v", "x"))
 
 
+def test_an_argument_carries_only_the_definitions_it_reaches():
+    params = {
+        "type": "object",
+        "properties": {"n": {"type": "number"}, "o": {"$ref": "#/$defs/A"}},
+        "$defs": {
+            "A": {"type": "object", "properties": {"b": {"$ref": "#/$defs/B"}}},
+            "B": {"type": "integer"},
+            "Unused": {"type": "string", "description": "UNUSED-DEF"},
+        },
+    }
+    fmt = validation.tool_call_grammar_format(
+        KimiK3Parser, [tool(params)], "auto", True
+    )
+    grammar = json.loads(fmt)["grammar"]
+    assert "UNUSED-DEF" not in grammar and '"B": {"type": "integer"}' in grammar
+    good = HEAD + arg("o", '{"b": 3}', "object") + END_CALL
+    assert feed(matcher([tool(params)]), good)
+    assert not feed(matcher([tool(params)]), HEAD + arg("o", '{"b": "x"}', "object"))
+
+
 @pytest.mark.parametrize(
     "schema, good, bad",
     [
@@ -803,6 +823,16 @@ UNREADABLE = [
         },
     },
     json.loads('{"properties":{"a":' * 1500 + "{}" + "}}" * 1500),
+    # Each argument carries the definitions it reaches: a grammar past the
+    # DSML grammar's limit is refused, not built on the event loop.
+    {
+        "type": "object",
+        "properties": {
+            f"p{i}": {"type": "object", "properties": {"x": {"$ref": "#/$defs/Big"}}}
+            for i in range(1000)
+        },
+        "$defs": {"Big": {"anyOf": [{"const": f"v{j}"} for j in range(5000)]}},
+    },
 ]
 
 
@@ -857,6 +887,12 @@ def test_tool_parameters_the_grammar_cannot_read_stay_unconstrained(
                     "default": {"$id": "https://e/s", "items": {"$ref": "#/$defs/a"}},
                 },
             },
+        },
+        # zod's draft-07 tag: nothing the grammar reads differs.
+        {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
         },
         # A ref 200000 segments long: its walk is linear in that, not quadratic.
         {"type": "object", "x-a": {"$ref": "#/" + "/" * 200000}},

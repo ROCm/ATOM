@@ -35,7 +35,12 @@ import json
 import re
 from urllib.parse import unquote
 
-from atom.structured_output.dsml_grammar import _LITERALS, _NAME_MAPS
+from atom.structured_output.dsml_grammar import (
+    _LITERALS,
+    _MIN_GRAMMAR_CHARS,
+    _NAME_MAPS,
+    _refs,
+)
 from atom.structured_output.schema import UnsupportedSchema
 
 # The XTML `type` attribute values (`_xtml_type` in encoding_k3.py).
@@ -230,6 +235,26 @@ def _kinds(schema: dict) -> list[str] | None:
     return None
 
 
+def _reached(schema, root: dict, carried: dict) -> dict:
+    """``carried`` (the root's ``$defs`` / ``definitions``) cut to the
+    definitions ``schema``'s refs reach, directly or through other refs: a
+    lexeme carries those, not every one."""
+    reached = {container: {} for container in carried}
+    pending, seen = [schema], set()
+    while pending:
+        for ref in _refs(pending.pop()):
+            if ref in seen or not ref.startswith("#/"):
+                continue
+            seen.add(ref)
+            path = _segments(ref)
+            defs = carried.get(path[0])
+            if len(path) > 1 and isinstance(defs, dict) and path[1] in defs:
+                reached[path[0]][path[1]] = defs[path[1]]
+            if (target := _pointer(ref, root)) is not None:
+                pending.append(target)
+    return reached
+
+
 def _variant(target: dict, kind: str, root: dict, carried: dict) -> str | None:
     """``type="T"<|sep|>VALUE`` for the values of type ``kind``, or None if
     the schema admits none of them."""
@@ -249,7 +274,7 @@ def _variant(target: dict, kind: str, root: dict, carried: dict) -> str | None:
         if not words:  # only the empty string
             return head
         return f"{head} ({' | '.join(words)}){'?' if '' in literals else ''}"
-    json_schema = {**target, "type": kind, **carried}
+    json_schema = {**target, "type": kind, **_reached(target, root, carried)}
     if literals is not None:
         json_schema.pop("const", None)
         json_schema["enum"] = literals
@@ -303,7 +328,7 @@ def _key_except(words: list[str]) -> str:
     return walk(trie, True)
 
 
-def _call_rules(index: int, function: dict) -> tuple[str, list[str]]:
+def _call_rules(index: int, function: dict, budget: list[int]) -> tuple[str, list[str]]:
     root = function.get("parameters") or {}
     _check_refs_resolve_from_root(root)
     params = _resolve(root, root)  # parameters may be a `$ref` themselves
@@ -322,20 +347,28 @@ def _call_rules(index: int, function: dict) -> tuple[str, list[str]]:
     rule = f"call_{index}"
     rules = []
 
+    def spend(text: str) -> None:  # each argument carries the definitions it reaches
+        budget[0] -= len(text)
+        if budget[0] < 0:
+            raise UnsupportedSchema(
+                "Unsupported tool parameters schema: it expands to too large a grammar"
+            )
+        rules.append(text)
+
     # <|open|>argument key="K" type="T"<|sep|>VALUE<|close|>argument<|sep|>
     names = {}
     for i, key in enumerate([*props, *(k for k in required if k not in props)]):
         names[key] = f"{rule}_arg_{i}"
         schema = props.get(key, extra if isinstance(extra, dict) else {})
         head = f'argument key="{_attr(key)}" type="'
-        rules.append(
+        spend(
             f"{names[key]}: <|open|> {_lit(head)} {_value(schema, root, carried)} "
             f"{_close('argument')}"
         )
     optional = [names[k] for k in props if k not in required]
     if extra is not False:  # undeclared keys, never a declared one
         undeclared = _value(extra if isinstance(extra, dict) else {}, root, carried)
-        rules.append(
+        spend(
             f"{rule}_arg_extra: <|open|> {_lit('argument key=' + Q)} "
             f"/{_key_except([_attr(k) for k in names])}/ {_lit(Q + ' type=' + Q)} "
             f"{undeclared} {_close('argument')}"
@@ -384,8 +417,10 @@ def build_tool_call_grammar(
     as a reply with calls and no text has no answer to check.
     """
     calls, rules = [], []
+    # As the DSML grammar's: past this, the tools' grammar is refused.
+    budget = [max(_MIN_GRAMMAR_CHARS, 2 * len(json.dumps(functions)))]
     for i, function in enumerate(functions):
-        rule, call_rules = _call_rules(i, function)
+        rule, call_rules = _call_rules(i, function, budget)
         calls.append(rule)
         rules += call_rules
     tools = "tools" if required else "tools?"
