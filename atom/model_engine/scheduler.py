@@ -81,6 +81,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("atom")
 
+#: Requests `Scheduler._hbm_short_since` tracks before it drops stale entries.
+_HBM_SHORT_TRACKED = 4096
+
 _DYNAMIC_CHUNKING_SUPPLY_WINDOW = 16
 
 
@@ -1213,6 +1216,9 @@ class Scheduler:
         self._schedule_tick: int = 0
 
         self._num_parked_remote_kv: int = 0
+        # seq id -> monotonic of the first pass Phase 2 walked past it for want
+        # of HBM (`_walk_past_hbm_short`, ATOM_SCHED_SKIP_HBM_SHORT).
+        self._hbm_short_since: dict[int, float] = {}
 
         # Under PP the head keeps several batches in flight, so schedule() must
         # advance chunked-prefill progress itself rather than defer it to
@@ -2029,8 +2035,41 @@ class Scheduler:
             # KV-pressured requests definitely cannot prefill. A fit probe, not
             # an admission: it records nothing, and runs every tick, so the
             # walk is memoised across ticks.
-            return self.block_manager.can_allocate_memoized(seq) >= 0
+            if self.block_manager.can_allocate_memoized(seq) >= 0:
+                return True
+            if not self._hbm_short_skippable(seq, time.monotonic()):
+                return False
+            # Phase 2 walks past it (`_walk_past_hbm_short`), so this probe does.
+            lookup_skips -= 1
+            if lookup_skips < 0:
+                break
         return False
+
+    def _hbm_short_skippable(self, seq: Sequence, now: float) -> bool:
+        """Whether a request short of HBM may still be walked past
+        (ATOM_SCHED_SKIP_HBM_SHORT), for at most
+        ATOM_SCHED_SKIP_HBM_SHORT_MAX_S from the first pass that did."""
+        if not envs.ATOM_SCHED_SKIP_HBM_SHORT:
+            return False
+        since = self._hbm_short_since.get(seq.id, now)
+        return now - since <= envs.ATOM_SCHED_SKIP_HBM_SHORT_MAX_S
+
+    def _walk_past_hbm_short(self, seq: Sequence) -> bool:
+        """Phase 2's answer for a request whose KV does not fit HBM yet: True
+        to keep its place among `prefix_waiters` and admit what follows (the
+        lookup bypass bound applies), False to block the queue on it as
+        before. Starts its window on the first pass."""
+        now = time.monotonic()
+        if not self._hbm_short_skippable(seq, now):
+            return False
+        if len(self._hbm_short_since) >= _HBM_SHORT_TRACKED:
+            # Requests aborted while short never clear their entry.
+            horizon = now - 2 * envs.ATOM_SCHED_SKIP_HBM_SHORT_MAX_S
+            self._hbm_short_since = {
+                k: v for k, v in self._hbm_short_since.items() if v >= horizon
+            }
+        self._hbm_short_since.setdefault(seq.id, now)
+        return True
 
     def _prefix_bypass_limit(self) -> int:
         """How many heads whose tier lookup is in flight Phase 2 walks past; the
@@ -3358,6 +3397,9 @@ class Scheduler:
             num_cached_blocks = hbm_probe.num_cached_blocks
             if num_cached_blocks < 0:
                 req_trace.defer(seq, "hbm_probe")
+                if self._walk_past_hbm_short(seq):
+                    prefix_waiters.append(seq)
+                    continue
                 self.waiting.appendleft(seq)
                 break
             if (
@@ -3371,9 +3413,13 @@ class Scheduler:
                 # part of the hit takes private pages for it.
                 if not self._lower_hbm_hit_for_receive(seq, hbm_probe):
                     req_trace.defer(seq, "receive_hbm_room")
+                    if self._walk_past_hbm_short(seq):
+                        prefix_waiters.append(seq)
+                        continue
                     self.waiting.appendleft(seq)
                     break
                 num_cached_blocks = hbm_probe.num_cached_blocks
+            self._hbm_short_since.pop(seq.id, None)
             if (
                 seq.replay_kv_load
                 and not needs_remote_load
