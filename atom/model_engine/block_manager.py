@@ -3088,7 +3088,8 @@ class BlockManager:
             demand = 0
         # Onto the LMCache chunk grid when the joint load serves this tier (or
         # the anchor floor, `ATOM_SCHED_ANCHOR_TIER_CHUNK`), as the prompt-end
-        # anchor is (`_record_checkpoint_end`), and for the same missing chunk. A demand sits where prompts fork, so the chunk covering
+        # anchor is (`_record_checkpoint_end`), and for the same missing chunk.
+        # A demand sits where prompts fork, so the chunk covering
         # it also holds tokens past the fork, and LMCache keys a chunk by all of
         # its tokens: the next fork's lookup stops at the chunk floor. Once the
         # prefix leaves HBM, `_joint_kv_boundary` takes rungs only up to that
@@ -3112,7 +3113,7 @@ class BlockManager:
         # for as long as the prefix stays in HBM, where one more cut would
         # have let them resume at S. A hit at 0 is no floored anchor (one under
         # a chunk never is), so a short shared header keeps its rung.
-        chunk = self._joint_chunk_tokens or self._anchor_chunk_tokens
+        chunk = self._anchor_grid_tokens()
         hit_tokens = hit * self.hash_block_size
         if (
             demand
@@ -3269,7 +3270,7 @@ class BlockManager:
         # checkpoint sits on the chunk grid, so an off-grid anchor is never
         # stored and the next turn recomputes everything once its HBM copy is
         # gone. `_anchor_chunk_tokens` applies the same floor for that tier.
-        chunk = self._joint_chunk_tokens or self._anchor_chunk_tokens
+        chunk = self._anchor_grid_tokens()
         if (
             chunk > self.hash_block_size
             and chunk % self.hash_block_size == 0
@@ -3278,6 +3279,11 @@ class BlockManager:
             end -= end % chunk
         if end > 0:
             seq.checkpoint_end_pos = end
+
+    def _anchor_grid_tokens(self) -> int:
+        """The chunk grid prompt-end anchors and demand rungs are floored to:
+        the joint load's chunk, else the anchor floor's; 0 for none."""
+        return self._joint_chunk_tokens or self._anchor_chunk_tokens
 
     def align_anchor_to_tier_chunk(self, chunk_tokens: int) -> bool:
         """Floor each prompt-end anchor to `chunk_tokens` (the CPU tier's chunk),
