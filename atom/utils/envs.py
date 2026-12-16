@@ -1815,11 +1815,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # next step.
     "OFFLOAD_MP_SAVE_SAME_STEP": lambda: _flag_env("OFFLOAD_MP_SAVE_SAME_STEP"),
     # lmcache_mp worker: take the destruction of interprocess events (which
-    # waits for the GPU) off the step path a save is submitted on. Producer
-    # fences are reused without the transfer thread too, and finished
-    # transfers' futures (the server's imported completion event, the fence)
-    # and replaced fences are dropped at step boundaries where the GPU is idle
-    # (up to 8 a boundary), and at any boundary once more than 8192 are held.
+    # waits for the GPU) off the step path a save is submitted on. An inline
+    # worker reuses producer fences too (unless its adapter records its own
+    # events); finished transfers' futures (the server's imported completion
+    # event, the fence) and replaced fences are dropped at step boundaries
+    # where the GPU is idle (up to 8 a boundary), and at any boundary once
+    # more than 8192 are held. With a transfer thread, only replaced fences
+    # are held; finished futures go back to the thread as without the switch.
     "ATOM_OFFLOAD_ASYNC_PREFILL_SAVE": lambda: _flag_env(
         "ATOM_OFFLOAD_ASYNC_PREFILL_SAVE"
     ),
