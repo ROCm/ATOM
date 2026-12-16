@@ -761,8 +761,8 @@ def _register_deferred_tail_launch() -> None:
         moe_tail_ar.JOIN_FIRST_OK = join == "first"
         moe_tail_ar.ADDEND_POLL = join == "none"
         if join != "ar":
-            # the fused-router path names its top-k ids to the launch (this aiter's
-            # GEMM1 hands no route over): only where a tail behind the shared
+            # the fused-router path names its top-k ids to the launch (an aiter, or a
+            # step, whose GEMM1 hands no route over): only where a tail behind the shared
             # expert's stream can take the held-back GEMM2 at all ('ar': it cannot,
             # and a GEMM2 held back for nothing would launch behind the join)
             _moe_ops.set_routed_ids_scope(_tail_route_ids)
