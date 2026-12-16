@@ -2473,6 +2473,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             attn_metadata.has_cached and not self.kv_shuffled
         )
 
+    @functools.cached_property
     def _has_dense_prefill_layer(self) -> bool:
         """Whether an MLA layer that forwards under a prefill's metadata is
         dense, so takes the dense cached-prefix branch even on a sparse step:
@@ -2481,9 +2482,6 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
 
         No MLA layer found answers yes. Scanned once, at the first cached
         sparse prefill, when the runner's model and drafter are in place."""
-        known = getattr(self, "_dense_prefill_layer", None)
-        if known is not None:
-            return known
         runner = self.model_runner
         models = [runner.model]
         drafter = getattr(runner, "drafter", None)
@@ -2495,10 +2493,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             for module in model.modules()
             if isinstance(module, MLAAttention)
         ]
-        self._dense_prefill_layer = not impls or any(
-            not impl.is_sparse_mla for impl in impls
-        )
-        return self._dense_prefill_layer
+        return not impls or any(not impl.is_sparse_mla for impl in impls)
 
     def _attach_selection(
         self,
@@ -2781,7 +2776,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         if (
             attn_metadata.has_cached
             and attn_metadata.run_sparse
-            and not self._has_dense_prefill_layer()
+            and not self._has_dense_prefill_layer
         ):
             return
 

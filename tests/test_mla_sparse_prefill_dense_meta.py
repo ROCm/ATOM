@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A cached prefill run sparse sends no sparse MLA layer down the dense
 cached-prefix branch, so the builder skips the metadata only that branch
 reads -- unless some layer forwarding under the prefill's metadata is dense."""
@@ -139,8 +141,8 @@ def test_the_layers_are_scanned_once():
 
     runner = _runner(Counted([_mla(True)]), drafter=_dspark())
     builder = _builder(runner)
-    assert builder._has_dense_prefill_layer() is False
-    assert builder._has_dense_prefill_layer() is False
+    assert builder._has_dense_prefill_layer is False
+    assert builder._has_dense_prefill_layer is False
     assert len(scans) == 1
 
 
