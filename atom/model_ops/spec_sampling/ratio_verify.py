@@ -133,6 +133,23 @@ def _sanitize_q(q):
 
 
 @triton.jit
+def _residual_of(weighted_p, q):
+    """``relu(weighted_p - q)``, with a difference within fp32 rounding of
+    ``weighted_p`` counted as 0.
+
+    p here is recomputed as ``exp(l - max) * inv_z`` (and scaled by w), not
+    the value the drafter stored as q, so where p == q in exact arithmetic it
+    can still come out an ulp or two above q. Left as is, that one-ulp
+    residual is the only positive key of the race and takes every draw,
+    where a residual with no mass must fall back to p (the pick kernel).
+    4 ulp of fp32 covers exp, the inv_z multiply and the weight multiply;
+    the reference's own rounding band (`_P_RTOL`) is wider, so a residual
+    zeroed here is one it already counts as undecided."""
+    diff = weighted_p - q
+    return tl.where(diff > 4.76837158203125e-07 * weighted_p, diff, 0.0)
+
+
+@triton.jit
 def _rejecting_row_of(residual_row_ptr, q_row_base_ptr, req_idx):
     """``(row, q_base, has_q)`` of one request: the draft row it rejected at
     (-1 if none, or greedy), its q row base, and whether that rejection has a
@@ -262,7 +279,7 @@ def _block_residual_mass(
             FILTER,
         )
         stored_p += tl.sum(p, axis=0)
-        on_stored += tl.sum(tl.where(mask, tl.maximum(weight * p - q, 0.0), 0.0))
+        on_stored += tl.sum(tl.where(mask, _residual_of(weight * p, q), 0.0))
     return on_stored + weight * tl.maximum(1.0 - stored_p, 0.0)
 
 
@@ -627,7 +644,7 @@ def _ratio_residual_race_kernel(
             # So the residual falls back toward p rather than inheriting garbage.
             q = _sanitize_q(q)
             # w is 1 under the token rule, and the block rule's w_tau after a block.
-            residual = tl.maximum(tl.load(residual_weight_ptr + req_idx) * p - q, 0.0)
+            residual = _residual_of(tl.load(residual_weight_ptr + req_idx) * p, q)
             key = race_key(
                 residual, residual_seed, row.to(tl.int64) * vocab_size, offs, vmask
             )

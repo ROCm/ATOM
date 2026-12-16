@@ -112,6 +112,47 @@ def _passed_delay(self, now: float) -> bool:
 
 A new prefill is scheduled only when the earliest waiting request has waited longer than `delay_factor * last_prompt_latency`, or when there are no running decode requests.
 
+### Short requests first (opt-in)
+
+By default a prefill step goes to a rank's requests in arrival order: the next
+chunks of the long prompts in progress, then the waiting queue. Under a mixed
+load a short request then waits a step for every long prompt ahead of it.
+
+The scheduler asks one object for that order, chosen when it is built
+(`atom/model_engine/prefill_order.py`): `ArrivalOrder`, or with
+`ATOM_PREFILL_SHORT_FIRST_ROWS=N` (0 = off) `ShortFirstOrder`. It asks twice a
+step, before it admits from the waiting queue and after. The object orders one
+rank's requests inside a step the group has already agreed on; the delayer's
+decision, the cost target and the long-prefill cap are untouched. The order is:
+
+1. a preemption victim until it is admitted again, and a request that
+   `ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS` steps have overtaken (the starvation
+   bound, 0 = none) until its prefill is done;
+2. the requests with at most `N` new tokens left after prefix reuse;
+3. the long prompts. With a request of the two groups above waiting,
+   admission runs first, for the requests of those two groups only and inside
+   the step less `ATOM_PREFILL_SHORT_FIRST_LONG_ROWS` tokens and their cost,
+   and the long prompts in progress then take whatever it left of the step:
+   what admission will take is not predicted. A long prompt still waiting is
+   not admitted in such a step, so it gets its first chunk after the ones in
+   progress, as in arrival order. With nobody of the two groups above
+   waiting, the long prompts in progress go first and admission takes every
+   request it can, as in arrival order. The held tokens come out of the
+   step's token budget and cost target, never on top.
+
+Arrival order holds inside each group and nothing overtakes a request that
+cannot be admitted now. A step overtakes a request when it gives prefill to a
+later arrival and none to the request, so a queue of short requests alone
+never reaches the bound, and a long prompt that reaches it goes ahead of the
+short ones until its prefill is done. A server with a KV connector, with
+`--enable-rapidserve`, with `--scheduler-delay-factor` or with
+`--enable-mixed-prefill-decode` does not start with the switch set.
+
+`docs/environment_variables.md` lists these switches and
+`ATOM_DP_SESSION_PREFIX_OWNER_TOKENS`, which places a new session on the rank
+whose completed prefills cover the longest prefix of its prompt
+(`atom/model_engine/dp_routing/prefix_owner.py`).
+
 ### Preemption
 
 When a decode step cannot extend a sequence's KV cache, the scheduler scans the running queue from the tail for a preemptable request. Connector-pinned requests are skipped. If no queued victim can release space, the current decode may preempt itself. With mixed scheduling, a settled waiting KV owner is considered before a running victim only when it arrived no earlier than that victim. Waiting owners are ordered by arrival time, with waiting-tail order breaking ties. If there is no running victim, the comparison uses the current decode before it preempts itself. In-flight transfers and protected waiting owners remain excluded. Mixed prefill admission and continuation preserve the decode page reservation; insufficient capacity skips their execution without blocking transfer completion or changing surviving requests' queue order.
@@ -523,7 +564,8 @@ already in use, and the fit. `allocate` claims the block ids the seq's last
 walk found, unless the index changed under them.
 
 The probes that run every tick (the delayer's head check and probe, the DP
-chunk-cost estimate) call `can_allocate_memoized`. It reuses a seq's walk until
+chunk-cost estimate, and with `ATOM_PREFILL_SHORT_FIRST_ROWS` the prefill
+order's walk of the waiting queue) call `can_allocate_memoized`. It reuses a seq's walk until
 a hash the walk read leaves the index or is remapped, or the hash at its first
 miss is published (`ATOM_PREFIX_WALK_MEMO` lists every trigger), and runs the
 same evaluation on every call, so it returns what `can_allocate` would. `allocate` revalidates only the ids it claims.

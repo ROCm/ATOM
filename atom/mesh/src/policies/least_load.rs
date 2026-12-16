@@ -110,9 +110,9 @@ impl LoadBalancingPolicy for LeastLoadPolicy {
 mod tests {
     use super::*;
     use crate::{
-        config::PolicyConfig,
+        config::{PolicyConfig, SessionSettings},
         core::{BasicWorkerBuilder, WorkerLoadGuard, WorkerType},
-        policies::PolicyFactory,
+        policies::{PolicyFactory, SessionAffinityScope},
     };
 
     fn worker(url: &str) -> Arc<dyn Worker> {
@@ -222,10 +222,15 @@ mod tests {
         // The seed of the test above, placed by the policy the factory builds from a
         // config: a factory that dropped the order would take d1 under `requests` too.
         for (order, expected) in [(LeastLoadOrder::Tokens, 1), (LeastLoadOrder::Requests, 0)] {
-            let policy = PolicyFactory::create_from_config(&PolicyConfig::LeastLoad {
+            let config = PolicyConfig::LeastLoad {
                 request_token_equivalent: DEFAULT_REQUEST_TOKEN_EQUIVALENT,
                 order,
-            });
+            };
+            let policy = PolicyFactory::create_from_config(
+                &config,
+                &SessionSettings::default(),
+                SessionAffinityScope::Decode,
+            );
             let workers = vec![worker("http://d0"), worker("http://d1")];
             seed(&workers[0], 400_000, 1, 0);
             seed(&workers[1], 1_000, 3, 0);
