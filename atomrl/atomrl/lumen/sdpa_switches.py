@@ -132,8 +132,9 @@ def resolve(
         # hf_attn_patch together with the flash-off routes is refused.
         if hf_attn_patch and legacy_route != "torch":
             raise ValueError(
-                f"hf_attn_patch={hf_attn_patch!r} conflicts with "
-                f"sdpa_route={str(legacy_route)!r}"
+                f"hf_attn_patch={hf_attn_patch!r} and perf-veomni LUMEN_PATCH "
+                f"entries ({legacy_route!s}): Lumen attention with flash off is "
+                "not supported; drop one of them"
             )
         return Resolved("lumen" if hf_attn_patch else str(legacy_route), SOURCE_LEGACY)
     if hf_attn_patch is not None:
