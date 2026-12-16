@@ -1257,6 +1257,20 @@ class TestToolParametersWithUnendingRecursion:
         else:
             assert refused is None
 
+    @pytest.mark.parametrize(
+        "malformed",
+        [
+            {"$ref": ["A"]},
+            {"type": "array", "minItems": "1", "items": _ref("A")},
+            {"type": [{}], "required": ["n"], "properties": {"n": _ref("A")}},
+            {"type": "object", "required": [["n"]], "properties": {"n": _ref("A")}},
+        ],
+    )
+    def test_a_malformed_schema_is_never_a_server_error(self, malformed):
+        # /v1 runs no meta-schema check first: any JSON reaches the check.
+        parameters = {**_obj(a=_ref("A"), b=malformed), "$defs": {"A": _STR}}
+        validate_tool_list(self._tools(parameters))
+
     def test_too_deep_to_decide_is_admitted_not_a_server_error(self):
         value = _ref("A")
         for _ in range(5000):

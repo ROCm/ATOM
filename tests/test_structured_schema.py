@@ -500,6 +500,11 @@ def test_budget_failure_precedes_backend_compilation(monkeypatch):
             },
             {"properties": {"a": {}}, "required": ["a"], "additionalProperties": False},
         ),
+        # A malformed required name is no declared one, never a server error.
+        (
+            {"required": [["n"]], "additionalProperties": False, "properties": {}},
+            {"additionalProperties": False, "properties": {}},
+        ),
         # A lone branch beside annotations only is the schema.
         (
             {"description": "d", "anyOf": [{"type": "integer"}]},
