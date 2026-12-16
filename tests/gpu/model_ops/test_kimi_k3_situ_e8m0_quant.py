@@ -6,12 +6,6 @@ per_1x128_e8m0_quant."""
 
 import pytest
 import torch
-
-pytest.importorskip("aiter")
-pytest.importorskip("triton")
-if not torch.cuda.is_available():
-    pytest.skip("ROCm GPU required", allow_module_level=True)
-
 from aiter import dtypes
 
 from atom.model_ops.kimi_k3 import activations
