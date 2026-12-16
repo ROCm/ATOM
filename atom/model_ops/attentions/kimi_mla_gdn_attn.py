@@ -518,8 +518,10 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         forward's tokens before the target.
 
         Interior SSM images use the head re-run's final state, converted by
-        the shared checkpoint writer to the pool dtype (`ATOM_GDN_SSM_DTYPE`).
-        End targets copy the settled runtime state. PAGE storage and restore
+        the shared checkpoint writer to the pool dtype (`ATOM_GDN_SSM_DTYPE`),
+        or, where the builder cuts the recurrence at them (Kimi-K3.1 on an fp32
+        pool, `kda_ckpt_split`), the runtime state the block ending there left,
+        copied as an end target. End targets copy the settled runtime state. PAGE storage and restore
         preserve those slot bytes exactly. Both pool dtypes are named in the
         layout id, so a build that changed either cannot read another's images.
         """
