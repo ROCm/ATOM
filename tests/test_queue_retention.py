@@ -200,13 +200,15 @@ class TestPoolOrder:
         pool.allocate(pool.pop())  # spends 13
         assert pool.next_reusable_release() == 2.0  # the back of the queue
         pool.set_retention({11: 0})  # 12's claimant left: front of the cached half
-        assert pool.next_reusable_release() == 2.0
+        assert pool.next_reusable_release() == 0.0  # moved there: the coldest
         assert drain(pool) == [12, 11]
         assert pool.next_reusable_release() is None
 
-    def test_handed_back_blocks_are_no_newer_than_the_block_behind(self, monkeypatch):
-        """A block handed back to the front of the cached half is stamped no
-        newer than what it goes in front of: the half stays oldest first."""
+    def test_set_aside_and_handed_back_blocks_keep_their_release_time(
+        self, monkeypatch
+    ):
+        """Handed back to the front, a block keeps its release time but is
+        reported as the coldest content (`next_reusable_release` 0.0)."""
         from atom.model_engine import block_pool
 
         clock = iter(range(1, 100))
@@ -219,21 +221,19 @@ class TestPoolOrder:
         cached_block(pool, 13)  # released at 3, behind 11
         pool.allocate(pool.pop())  # sets 11's block aside, spends 13's
         pool.set_retention(None)  # both back to the front of the cached half
-        hashes, times = [], []
+        kept, reported = [], []
         while pool.num_free:
-            times.append(pool.next_reusable_release())
-            block_id = pool.pop()
-            hashes.append(pool.block(block_id).hash)
-            pool.allocate(block_id)
-        assert hashes == [12, 11]  # set aside first (12's), in front
-        assert times == [1.0, 1.0]
+            reported.append(pool.next_reusable_release())
+            kept.append(pool._cached.released(pool._cached.first()))
+            pool.allocate(pool.pop())
+        assert kept == [2.0, 1.0]  # set aside first (12's), in front
+        assert reported == [0.0, 0.0]
 
     @pytest.mark.parametrize("path", ["lapsed-claim", "dead-copy"])
-    def test_a_block_moved_to_the_front_reports_the_oldest_time(
-        self, monkeypatch, path
-    ):
-        """`next_reusable_release` is the age of what is spent next, after a
-        lapsed claim or a dead copy jumps to the front."""
+    def test_a_block_moved_to_the_front_reports_as_the_coldest(self, monkeypatch, path):
+        """A lapsed claim or a dead copy jumped to the front is spent before
+        older content, and `next_reusable_release` says so: 0.0, not its own
+        newer time (which made a checkpoint store evict an older image)."""
         from atom.model_engine import block_pool
 
         clock = iter(range(1, 100))
@@ -249,8 +249,24 @@ class TestPoolOrder:
             new = pool.pop()
             pool.allocate(new)
             pool.publish(new, 7, toks(7))  # the index moves off `moved`
-        assert pool.next_reusable_release() == 1.0
+        assert pool.next_reusable_release() == 0.0
         assert pool.pop() == moved
+
+    def test_a_lapsed_block_named_again_keeps_its_own_time(self, monkeypatch):
+        from atom.model_engine import block_pool
+
+        clock = iter(range(1, 100))
+        monkeypatch.setattr(block_pool, "monotonic", lambda: float(next(clock)))
+        pool = RetainingBlockPool(num_blocks=2)
+        pool.stamp_release = True
+        cached_block(pool, 50)  # released at 1
+        pool.set_retention({7: 0})
+        cached_block(pool, 7)  # released at 2 straight into the bucket
+        pool.set_retention({999: 0})  # lapses: front of the cached half
+        pool.set_retention({7: 0})  # named again
+        assert pool.next_reusable_release() == 1.0  # 7's set aside again
+        pool.allocate(pool.pop())  # spends 50
+        assert pool.next_reusable_release() == 2.0  # 7's own time, in its bucket
 
     def test_clear_index_empties_the_buckets(self):
         pool = RetainingBlockPool(num_blocks=2)
@@ -679,15 +695,19 @@ def claimants(ret) -> dict[float, int]:
 
 def peek_release(pool: BlockPool) -> float | None:
     """`next_reusable_release` without setting anything aside: the first live
-    unclaimed block (or dead copy) of the cached halves, else the first block
-    of the highest claim once the claimed ones in front were set aside."""
+    unclaimed block (or dead copy) of the cached halves (0.0 if `_put_front`
+    moved it there), else the first block of the highest claim once the
+    claimed ones in front were set aside."""
     claim, first = pool.retention, {}
     for order in (pool._cached, pool._protected):
         for block_id, released in order.items():
             h = pool.block(block_id).hash
             if block_id in pool._free and h != -1:
                 if h not in claim or pool.lookup(h) != block_id:
-                    return released
+                    moved = order is pool._cached and (
+                        pool._moved_front.get(block_id) == released
+                    )
+                    return 0.0 if moved else released
                 first.setdefault(claim[h], released)
     for key, bucket in pool._retained.items():
         first[key] = next(iter(bucket.values()))

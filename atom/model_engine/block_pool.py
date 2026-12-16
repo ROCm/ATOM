@@ -877,6 +877,9 @@ class RetainingBlockPool(BlockPool):
         self._aside_no: dict[int, int] = {}
         self._aside_next = 0
         self._aside_of_hash: dict[int, list[int]] = {}
+        # Blocks `_put_front` linked, by the release time they kept: one still
+        # carrying that time has not been freed since. At most one per block.
+        self._moved_front: dict[int, float] = {}
 
     @property
     def num_reusable_free(self) -> int:
@@ -885,9 +888,20 @@ class RetainingBlockPool(BlockPool):
     def next_reusable_release(self) -> float | None:
         """`BlockPool.next_reusable_release`, after setting aside the claimed
         blocks in front, as `_take_free` would set them aside; once only
-        claimed blocks are left it is the retained block spent first."""
+        claimed blocks are left it is the retained block spent first.
+
+        A block `_put_front` moved there (a lapsed claim, a dead copy) is
+        spent before older content behind it, so it reports 0.0, the oldest
+        time: a checkpoint is never evicted to spare it."""
         if self._retain_rank:
             self._set_aside_front()
+        cached = self._cached
+        if cached:
+            front = cached.first()
+            if front in self._free and self._moved_front.get(front) == (
+                cached.times[front]
+            ):
+                return 0.0
         released = super().next_reusable_release()
         if released is None and self._retained:
             # Buckets are never empty and hold only live blocks.
@@ -908,6 +922,7 @@ class RetainingBlockPool(BlockPool):
         self._retained_rank_of.clear()
         self._aside_no.clear()
         self._aside_of_hash.clear()
+        self._moved_front.clear()
 
     def _unindex(self, block_id: int) -> bool:
         if self._retained_rank_of:  # before the hash goes: `_unlist_aside` reads it
@@ -1042,9 +1057,9 @@ class RetainingBlockPool(BlockPool):
 
         Blocks already set aside follow their hash's new claim; one whose hash
         no claim names any more goes back to the *front* of the cached half,
-        the next content spent, stamped no newer than the block it goes in
-        front of (`_put_front`), not to where its release time would put it
-        (that needs a sorted insert per block). That fits a claimant that left
+        the next content spent (and so the oldest `next_reusable_release`
+        reports), not to where its release time would put it (that needs a
+        sorted insert per block). That fits a claimant that left
         the queue without taking it, but it is also what happens to a request
         still waiting and pushed out of the window (past place 64: a
         preemption re-queued at the head, a non-FIFO prefill order): its
@@ -1197,18 +1212,15 @@ class RetainingBlockPool(BlockPool):
     def _put_front(self, block_id: int, released: float) -> None:
         """Link `block_id` at the front of `_cached`, moving it there if
         present: the next block spent. A block no claim names any more goes
-        here (`set_retention`), and so does a dead copy (`publish`).
-
-        Stamped no newer than the block it goes in front of, so `_cached`
-        stays oldest first and `next_reusable_release`, which checkpoint
-        victims are weighed against, is the age of what is spent next."""
+        here (`set_retention`), and so does a dead copy (`publish`): the
+        coldest content there is, which `next_reusable_release` reports as
+        such. It keeps its own release time, for a claim that names it again."""
         cached = self._cached
         cached.discard(block_id)
+        cached.times[block_id] = released
+        self._moved_front[block_id] = released
         nxt, prev, end = cached.next, cached.prev, cached.end
         front = nxt[end]
-        if front != end:
-            released = min(released, cached.times[front])
-        cached.times[block_id] = released
         nxt[end] = block_id
         nxt[block_id] = front
         prev[block_id] = end
