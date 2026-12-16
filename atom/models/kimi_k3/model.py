@@ -1423,8 +1423,8 @@ class KimiKDAAttention(nn.Module):
     # this (22-35 requests at TP8), steps keep the split path.
     fused_kda_lean_from = 1.65
     # The one geometry the second wave was measured in, (local heads, CUs):
-    # TP8 on MI355X. Elsewhere, or with a record cache the lean launch spills
-    # (more than 32 records, `replayssm_kda_fused_update`), steps keep one wave.
+    # TP8 on MI355X, with the default 16-record ReplaySSM cache. Elsewhere, or
+    # with a longer record cache, steps keep one wave.
     fused_kda_lean_geometry = (12, 256)
 
     @property
@@ -1673,7 +1673,7 @@ class KimiKDAAttention(nn.Module):
             self.fused_kda_lean_from * num_cus / self.num_local_heads
         )
         geometry = (self.num_local_heads, num_cus)
-        measured = geometry == self.fused_kda_lean_geometry and records <= 32
+        measured = geometry == self.fused_kda_lean_geometry and records <= 16
         waves = self.fused_kda_waves if measured else 1
         self._fused_kda_max_seqs = waves * num_cus // self.num_local_heads
         self._fused_kda_pool = None
