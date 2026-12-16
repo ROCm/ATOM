@@ -17,6 +17,7 @@ use crate::{
     },
     routers::{comm::error, render::answer_stops::answer_side},
     tokenizer::{registry::TokenizerRegistry, traits::Tokenizer},
+    tool_parser::registry::{check_tool_parser_availability, create_tool_parser},
 };
 
 /// The characters a chat's stops read on its answer hold together, at most.
@@ -239,9 +240,22 @@ pub fn prepare_chat_with(
         req.response_format,
         Some(ResponseFormat::JsonObject | ResponseFormat::JsonSchema { .. })
     );
+    // So do they where the chat's tool parser names no call openers (`ToolParser::call_openers`):
+    // nothing would tell its calls from the answer the stops end. ATOM's parsers all name some.
+    let configured_tool_parser =
+        (components.configured_tool_parser.clone()).or_else(|| dialect.tool_parser.clone());
+    let tool_model = model_id.as_deref().unwrap_or(&req.model);
+    let calls_unbounded = req.tools.is_some()
+        && (components.tool_parser_factory.as_ref()).is_some_and(|factory| {
+            let configured = configured_tool_parser.as_deref();
+            check_tool_parser_availability(factory, configured, tool_model)
+                && create_tool_parser(factory, configured, tool_model)
+                    .is_some_and(|parser| parser.call_openers().is_empty())
+        });
     let mut answer_stops = Vec::new();
     let stop = payload.stop.stop.as_ref();
-    if let (false, false, Some(stop)) = (dialect.cut_at_stops, json_output, stop) {
+    let engine_cuts = dialect.cut_at_stops || json_output || calls_unbounded;
+    if let (false, Some(stop)) = (engine_cuts, stop) {
         let stops = match stop {
             StringOrArray::String(s) => std::slice::from_ref(s),
             StringOrArray::Array(v) => v.as_slice(),
@@ -279,8 +293,7 @@ pub fn prepare_chat_with(
         started,
         tool_parser_factory: components.tool_parser_factory.clone(),
         reasoning_parser_factory: components.reasoning_parser_factory.clone(),
-        configured_tool_parser: (components.configured_tool_parser.clone())
-            .or_else(|| dialect.tool_parser.clone()),
+        configured_tool_parser,
         configured_reasoning_parser: (components.configured_reasoning_parser.clone())
             .or_else(|| dialect.reasoning.parser_name.clone()),
         prompt_opener,

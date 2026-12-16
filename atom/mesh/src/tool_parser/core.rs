@@ -125,8 +125,8 @@ pub trait ToolParser: Send + Sync {
 
     /// The literals a call may begin with, in this parser or in ATOM's for this format: the
     /// answer's text ends at the first, a chat's stops are not read past it, and the text
-    /// before it is sent as it is (`render::answer_stops`). None: no stop sends text past
-    /// this parser.
+    /// before it is sent as it is (`render::answer_stops`). A parser naming none leaves a
+    /// chat's stops with the engine, which cannot tell its calls from the answer.
     fn call_openers(&self) -> Vec<String> {
         Vec::new()
     }

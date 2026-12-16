@@ -1927,6 +1927,47 @@ mod i_atom_structured_output {
         }
     }
 
+    /// A chat whose tool parser names no call openers (`json`, which `gpt-4*` maps to) keeps its
+    /// stops with the engine: nothing would tell its calls from the answer the stops end.
+    #[tokio::test]
+    async fn an_atom_chat_whose_tool_parser_names_no_openers_keeps_its_stops() {
+        use crate::protocols::common::StringOrArray;
+        use crate::tokenizer::{
+            huggingface::HuggingFaceTokenizer, registry::TokenizerRegistry, traits::Tokenizer,
+        };
+
+        let template = "{{ messages[0].content }}";
+        let config = json!({ "chat_template": template });
+        let dir = test_mocks::tokenizer::byte_level_tokenizer_dir(&[], false, config);
+        let path = dir.path().join("tokenizer.json");
+        let tokenizer: Arc<dyn Tokenizer> =
+            Arc::new(HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap());
+        let registry = Arc::new(TokenizerRegistry::new());
+        let id = TokenizerRegistry::generate_id();
+        let loaded = registry.load(&id, "gpt-4o", "t", || async { Ok(tokenizer) });
+        loaded.await.unwrap();
+        let app = test_mocks::app_context::app_context_with_tokenizer_registry(registry);
+        let worker = BasicWorkerBuilder::new("grpc://worker:1")
+            .runtime_type(RuntimeType::Atom)
+            .model_id("gpt-4o")
+            .label("chat_template", template);
+        test_mocks::app_context::register_worker(&app, Arc::new(worker.build()));
+        let tool = json!({"type": "function", "function": {"name": "f", "parameters": {}}});
+        for (tools, answer) in [
+            (json!([tool]), Vec::<&str>::new()),
+            (Value::Null, vec!["##"]),
+        ] {
+            let body = json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}],
+                              "tools": tools, "stop": ["##"]});
+            let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+            let prepared = prepare_chat(Arc::new(request), None, Some("gpt-4o".into()), &app);
+            let (payload, ctx) = prepared.unwrap();
+            assert_eq!(ctx.answer_stops, answer, "{tools}");
+            let engine = (answer.is_empty()).then(|| StringOrArray::Array(vec!["##".into()]));
+            assert_eq!(payload.stop.stop, engine, "{tools}");
+        }
+    }
+
     /// Kimi-K3's prompt with thinking off ends on its answer opener: the reply is read
     /// after it, but it opens no reasoning, as ATOM's `prompt_starts_in_reasoning` reads it.
     #[tokio::test]

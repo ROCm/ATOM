@@ -37,8 +37,9 @@ pub(crate) fn answer_side(
 }
 
 /// Where the answer's text ends for the stops: the openers of the tool parser that reads the
-/// reply (`ToolParser::call_openers`), where the chat declares tools, as ATOM's chat takes
-/// them from the parser it runs (`_tool_parser_for_request`).
+/// reply (`ToolParser::call_openers`), where the chat has tools and so runs it, as ATOM's chat
+/// takes them from the parser it runs (`_tool_parser_for_request`). A parser naming none
+/// keeps the stops with the engine (`prepare_chat_with`).
 pub(crate) async fn tool_openers(
     tools: &Option<Vec<Tool>>,
     factory: Option<&ToolParserFactory>,
@@ -47,8 +48,7 @@ pub(crate) async fn tool_openers(
 ) -> Vec<String> {
     match factory {
         Some(factory)
-            if tools.as_ref().is_some_and(|tools| !tools.is_empty())
-                && check_tool_parser_availability(factory, configured, model) =>
+            if tools.is_some() && check_tool_parser_availability(factory, configured, model) =>
         {
             let parser = get_tool_parser(factory, configured, model);
             let openers = parser.lock().await.call_openers();

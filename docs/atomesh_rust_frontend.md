@@ -87,7 +87,7 @@ the bottleneck.
   call, never in the reasoning, and cut off with what follows
   (`render::answer_stops`), as the OpenAI server reads them; a stop holding
   a special token, a chat's with a JSON response format (refused, as there)
-  and a completion's go to the engine, which ends the output where their
+  or a tool parser naming no call openers, and a completion's go to the engine, which ends the output where their
   ids match, and the text is not cut at them again. The
   model's end-of-sequence ids are left out of the text (the tiktoken
   decoder ignores `skip_special_tokens`).
