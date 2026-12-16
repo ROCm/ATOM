@@ -206,7 +206,9 @@ def minimax_m3_stage_kv_costs(config: Any) -> tuple[list[int], int] | None:
     NVFP4 stack is read too: under ``--kv-cache-dtype fp8`` with
     ``ATOM_M3_SPARSE_KV_NVFP4`` the sparse layers hold NVFP4 K/V
     (`TokenNvfp4Layout`) and the dense ones FP8, and a ``v4g_fp4`` index key
-    is an e2m1 payload and an E4M3 scale per 16 elements (`index_fp4`).
+    is an e2m1 payload and an E4M3 scale per 16 elements (`index_fp4`). Under
+    MiniMax-M3.1's DCP (``index_cache_shards`` N) a rank keeps the index key of
+    one sparse block in N (`models/minimax_m3/index_shards.py`).
     """
     from atom.config import M3_V4G_INDEX_DTYPE, _is_minimax_m3_config
     from atom.utils import envs
@@ -245,7 +247,10 @@ def minimax_m3_stage_kv_costs(config: Any) -> tuple[list[int], int] | None:
     sparse = {i for i, enabled in enumerate(freq) if enabled != 0}
     index_dim = int(sparse_cfg.get("sparse_index_dim", 0) or 0)
     index_dtype = str(getattr(config, "index_cache_dtype", None) or kv_dtype)
-    index_bytes = row_bytes(index_dim, index_dtype)
+    shards = max(1, int(getattr(config, "index_cache_shards", 1) or 1))
+    # An index row a token, kept by one rank in `shards` (a row's bytes divide:
+    # 72 / 4 = 18 for M3.1's v4g_fp4 at DCP4).
+    index_bytes = row_bytes(index_dim, index_dtype) // shards
     sparse_kv_dtype = (
         "nvfp4" if kv_dtype == "fp8" and envs.ATOM_M3_SPARSE_KV_NVFP4 else kv_dtype
     )

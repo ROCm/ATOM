@@ -98,6 +98,155 @@ def _fp4_kv_refusal(config) -> str | None:
     return None
 
 
+# The KV transfers a sharded index cache runs under, with the save policies each
+# takes (None: any). Each moves a rank's whole scheduler-block entry -- its KV head's
+# 128 x N tokens and the index rows of the one sub-block it owns -- as opaque bytes,
+# one shard per rank, keyed by the global tokens of the entry; a rank loads back the
+# object it stored, so the index rows land on their owner again. The in-process
+# tier only with lazy saves: its eager form keeps a copy of what HBM holds (an
+# inclusive tier no larger than HBM adds nothing; `design/tp_c128_cache_policy_1215.md`)
+# and is not validated with the shards.
+INDEX_DCP_OFFLOAD: dict[str, tuple[str, ...] | None] = {
+    "lmcache_offload": ("lazy",),
+    "lmcache_mp": None,
+}
+
+
+def index_dcp_transfer_refusal(config, shards: int) -> str | None:
+    """Why ``config``'s ``--kv-transfer-config`` cannot move a sharded index cache
+    of ``shards`` ranks, or None (no transfer, or one of `INDEX_DCP_OFFLOAD`).
+
+    Its chunk must be whole scheduler blocks of ``128 x shards`` tokens: an object
+    is then a whole number of entries, so the index rows it carries are the
+    owner's whole sub-blocks. The lazy tier stores exactly one entry an object
+    (`LazySaveSchedulerMixin` checks the same at its start, with a less specific
+    message), the MP server whole entries.
+    """
+    if not config.kv_transfer_config:
+        return None
+    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+    from atom.kv_transfer.offload.config import (
+        lmcache_chunk_tokens,
+        lmcache_save_policy,
+    )
+
+    entry = 128 * shards
+    for name, sub in KVConnectorFactory.leaf_connectors(config) or [("?", config)]:
+        kvc = sub.kv_transfer_config or {}
+        if name not in INDEX_DCP_OFFLOAD:
+            return (
+                f"--kv-transfer-config {name} does not move its pages: only an "
+                f"offload tier is wired ({', '.join(INDEX_DCP_OFFLOAD)}), whose "
+                "objects are a rank's whole entries; a P/D transfer or another "
+                "tier would have to describe the owner-only index rows"
+            )
+        role = str(kvc.get("kv_role", "")).strip().casefold()
+        if role != "offload":
+            return (
+                f"{name} runs as an offload tier only (kv_role offload), not {role!r}"
+            )
+        policies = INDEX_DCP_OFFLOAD[name]
+        if policies is not None:
+            policy = lmcache_save_policy(kvc)
+            if policy not in policies:
+                return (
+                    f"{name} runs with save_policy {' / '.join(policies)} only, not "
+                    f"{policy!r}: the eager tier is not validated with the shards"
+                )
+        chunk = lmcache_chunk_tokens(kvc)
+        exact = policies is not None
+        if (chunk != entry) if exact else (chunk % entry):
+            return (
+                f"{name}'s LMCache chunk is {chunk} tokens; it must be "
+                f"{'' if exact else 'a multiple of '}{entry} (a scheduler block of "
+                f"128 x {shards} tokens, so an object holds whole index sub-blocks)"
+            )
+    return None
+
+
+def index_dcp_refusal(
+    config, *, gfx: str, sparse_kv_nvfp4: bool, mono: bool, plugin: bool
+) -> str | None:
+    """Why ``--decode-context-parallel-size`` cannot shard this MiniMax-M3's index
+    cache, or None (``models/minimax_m3/index_shards`` says what it does).
+
+    M3's KV-cache DCP is the index cache's alone: at TP == num_key_value_heads a
+    rank holds one KV head, so no K/V byte is replicated over TP and only the
+    indexer keys are. Read off ``config`` before `Config.fold_m3_index_dcp`
+    rewrites it; ``gfx``, ``sparse_kv_nvfp4`` (``ATOM_M3_SPARSE_KV_NVFP4``),
+    ``mono`` (``ATOM_MONO_ENABLE``) and ``plugin`` are passed in so the check
+    stays a pure function.
+    """
+    dcp = config.decode_context_parallel_size
+    tp = config.tensor_parallel_size
+    text = getattr(config.hf_config, "text_config", None) or config.hf_config
+    heads = getattr(text, "num_key_value_heads", 0)
+    if plugin:
+        return "the vLLM/SGLang bridges bind their own index cache"
+    if not every_attention_layer_sparse(text):
+        return (
+            "it needs every attention layer to be an indexed sparse one (M3.1): a "
+            "dense layer has no index cache to shard and keeps its K/V whole"
+        )
+    if tp != heads:
+        # tp > heads replicates K/V too (a token split would then save them, which
+        # this does not do); tp < heads puts several heads on a rank, which the
+        # indexer-CP candidate exchange (the reader of the shards) rejects.
+        return (
+            f"it needs --tensor-parallel-size == num_key_value_heads ({heads}), got "
+            f"{tp}: one KV head a rank, so only the index keys are replicated"
+        )
+    if dcp != tp:
+        return (
+            f"it shards the index over the whole TP group (the indexer-CP group); "
+            f"--decode-context-parallel-size must be {tp}, got {dcp}"
+        )
+    if gfx != "gfx1250":
+        return f"the sharded index is read by the gfx1250 CP scorers, not {gfx}"
+    from atom.config import M3_V4G_INDEX_DTYPE
+
+    if not (
+        config.kv_cache_dtype == "fp8"
+        and sparse_kv_nvfp4
+        and config.index_cache_dtype == M3_V4G_INDEX_DTYPE
+    ):
+        return (
+            "it runs on the gfx1250 NVFP4 stack only: --kv-cache-dtype fp8, "
+            f"ATOM_M3_SPARSE_KV_NVFP4=1, --index-cache-dtype {M3_V4G_INDEX_DTYPE} "
+            f"(got {config.kv_cache_dtype}, ATOM_M3_SPARSE_KV_NVFP4="
+            f"{int(sparse_kv_nvfp4)}, {config.index_cache_dtype})"
+        )
+    if config.kv_cache_block_size != 128:
+        return (
+            "it needs --block-size 128 (a scheduler block becomes 128 x "
+            f"{dcp} tokens), got {config.kv_cache_block_size}"
+        )
+    if config.dcp_config.interleave_size != 1:
+        return "dcp_config.interleave_size is the MLA token interleave; leave it 1"
+    transfer = index_dcp_transfer_refusal(config, dcp)
+    if transfer is not None:
+        return transfer
+    if config.prefill_context_parallel_size > 1 or config.sequence_parallel_size > 1:
+        return "it does not run with PCP or Ulysses sequence parallelism"
+    if config.pipeline_parallel_size > 1:
+        return "it does not run with pipeline parallelism"
+    if config.enable_dp_attention:
+        return "--enable-dp-attention runs attention at TP 1 (all heads, no replica)"
+    if config.enable_tbo_decode:
+        return "decode TBO (--enable-tbo all) is not wired for the sharded index"
+    if mono:
+        return "the M3 mono decode reads the whole index cache; set ATOM_MONO_ENABLE=0"
+    spec = config.speculative_config
+    if spec is not None and spec.method != "dspark":
+        return f"speculative method {spec.method} is not wired (DSpark only)"
+    dspark = getattr(config, "dspark", None)
+    if getattr(dspark, "draft_window_state", False):
+        # the ring's entries would be 128 x N tokens; only the paged draft
+        # (`DraftKvBuilder`, an entry of N target pages) is wired
+        return "--dspark-config draft_window_state is not wired with it yet"
+    return None
+
+
 def validate_runtime_config(config):
     """Refuse MiniMax-M3's FP4 caches (``--kv-cache-dtype fp4|nvfp4`` and
     ``--index-cache-dtype fp4|nvfp4``) where they cannot run, at startup rather

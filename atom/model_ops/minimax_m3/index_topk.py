@@ -2584,8 +2584,14 @@ def minimax_m3_index_topk(
     index_scorer=None,
     index_kv_scale: torch.Tensor | None = None,
     score_reserve: tuple[int, int] | None = None,
+    score_block_table: torch.Tensor | None = None,
 ):
     """Index block-score + top-k selection. block_size_q == 1 (per-token).
+
+    ``score_block_table``: where the scorer finds each block's index page when
+    that is not ``block_table``'s (a sharded index cache's gathered replica,
+    `index_shards.IndexGatherPlan.table`); ``block_table`` stays the K/V pages the
+    selection emits.
 
     With an ``index_scorer`` (an `IndexScoreBuffers`, an FP4 index cache only)
     ``index_kv_cache`` is the uint8 page cache (``[num_blocks, 8704]`` MXFP4,
@@ -2634,6 +2640,8 @@ def minimax_m3_index_topk(
     ), "M3 expects num_idx_heads == num_kv_heads (no topk index reduce)"
     batch = cu_seqlens_q.shape[0] - 1
     max_block = triton.cdiv(max_seq_len, SPARSE_BLOCK_SIZE)
+    if score_block_table is None:
+        score_block_table = block_table
     _require_packable(max_block)
 
     topk_idx = torch.empty(
@@ -2655,7 +2663,7 @@ def minimax_m3_index_topk(
             idx_q,
             index_kv_cache,
             index_kv_scale,
-            block_table,
+            score_block_table,
             cu_seqlens_q,
             seq_lens,
             prefix_lens,
@@ -2678,7 +2686,7 @@ def minimax_m3_index_topk(
             idx_q,
             index_kv_cache,
             index_kv_scale,
-            block_table,
+            score_block_table,
             cu_seqlens_q,
             seq_lens,
             prefix_lens,
@@ -2710,7 +2718,7 @@ def minimax_m3_index_topk(
             idx_q,
             k_data,
             k_scale,
-            block_table,
+            score_block_table,
             cu_seqlens_q,
             seq_lens,
             prefix_lens,
@@ -2725,7 +2733,7 @@ def minimax_m3_index_topk(
         score = _triton_prefill_score(
             idx_q,
             index_kv_cache,
-            block_table,
+            score_block_table,
             cu_seqlens_q,
             seq_lens,
             prefix_lens,

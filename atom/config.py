@@ -2576,6 +2576,13 @@ class Config:
     tensor_parallel_size: int = 1
     decode_context_parallel_size: int = 1
     dcp_config: DCPConfig = field(default_factory=DCPConfig)
+    # MiniMax-M3.1's DCP: the ranks its indexer key cache is sharded over, a
+    # 128-token block per owner (`models/minimax_m3/index_shards.py`). Set by
+    # `fold_m3_index_dcp` from --decode-context-parallel-size, which it then
+    # clears: no K/V of M3.1 at TP == KV heads is replicated, so the generic
+    # (MLA) token-interleaved DCP has nothing to do. A field, not init=False, so
+    # a `dataclasses.replace` of a folded config keeps it.
+    index_cache_shards: int = 1
     pipeline_parallel_size: int = 1
     # Stage sizes ATOM_PP_LAYER_PARTITION=kv_balanced picked; None when the
     # split is VLLM_PP_LAYER_PARTITION's or the even one. Resolved once, in
@@ -3101,6 +3108,72 @@ class Config:
                 "rank; pass --enable-dp-attention with -tp > 1"
             )
 
+    def fold_m3_index_dcp(self) -> None:
+        """MiniMax-M3.1's ``--decode-context-parallel-size N``: shard the indexer
+        key cache over the N TP ranks instead of the K/V.
+
+        At TP == num_key_value_heads every rank already holds a disjoint KV head,
+        so nothing of the K/V is replicated; the index keys are (72 of a rank's
+        216 bytes a token and layer). A scheduler block becomes ``128 * N`` tokens
+        (N sparse blocks), every rank keeps its head's K/V for all of them and
+        the index key of sub-block ``rank`` only, which the indexer-CP decode
+        scorer is the one to read (`models/minimax_m3/index_shards.py`). The
+        generic token-interleaved DCP (MLA's: query replication, the cprr merge,
+        a DCP group) is left off: ``decode_context_parallel_size`` becomes 1 and
+        ``index_cache_shards`` N. Anything this cannot serve is refused, never run
+        without the shards (`minimax_m3.config.index_dcp_refusal`).
+        """
+        dcp = self.decode_context_parallel_size
+        if dcp <= 1 or not _is_minimax_m3_config(self.hf_config):
+            return
+        from aiter.jit.utils.chip_info import get_gfx
+
+        from atom.models.minimax_m3.config import index_dcp_refusal
+
+        why = index_dcp_refusal(
+            self,
+            gfx=get_gfx(),
+            sparse_kv_nvfp4=envs.ATOM_M3_SPARSE_KV_NVFP4,
+            mono=envs.ATOM_MONO_ENABLE,
+            plugin=is_plugin_mode(),
+        )
+        if why is not None:
+            raise ValueError(f"MiniMax-M3 --decode-context-parallel-size {dcp}: {why}")
+        self.index_cache_shards = dcp
+        self.kv_cache_block_size *= dcp
+        self.decode_context_parallel_size = 1
+        # the sharded index's reader; ATOM_M3_INDEXER_CP=0 is refused after the
+        # indexer-CP gate (__post_init__)
+        self.dcp_config.indexer_dcp_only = True
+        # MLA's query replication: no DCP group is left to replicate over
+        self.dcp_config.enable_query_replication = False
+        logger.info(
+            "MiniMax-M3 DCP%d: K/V stay head-sharded over TP (one KV head a rank, "
+            "nothing replicated); the index key cache is sharded, a 128-token "
+            "block per owner rank (block %% %d). Scheduler block %d tokens.",
+            dcp,
+            dcp,
+            self.kv_cache_block_size,
+        )
+
+    def _check_spec_decode_dcp(self) -> None:
+        """Spec-decode + DCP arch gate, once the model is known. Any speculative
+        method (mtp / eagle3 / dspark) runs a q>1 verify pass, and DCP decode with
+        q>1 uses the round-robin CP (cprr) MLA kernel, which is persistent-only
+        and ships only on gfx950; on gfx942 the non-persistent fallback ignores
+        the cprr masking and silently produces WRONG output. MiniMax-M3.1's DCP
+        has been folded into its index cache by now and is not gated here."""
+        if self.decode_context_parallel_size <= 1 or self.speculative_config is None:
+            return
+        from aiter.jit.utils.chip_info import get_gfx
+
+        gfx = get_gfx()
+        assert gfx == "gfx950", (
+            f"Speculative decode + DCP is only supported on gfx950 (needs "
+            f"the persistent cprr MLA kernel); got {gfx}. Disable DCP or "
+            f"speculative decode on this GPU."
+        )
+
     def _resolve_dcp_comm_backend(self) -> None:
         """``dcp.comm_backend="auto"``: the mailbox combine where it has been
         validated (gfx950, DCP > 1, no decode TBO, not plugin mode), else
@@ -3235,20 +3308,9 @@ class Config:
                 f"tp_size ({self.tensor_parallel_size}) must be divisible by "
                 f"dcp_size ({self.decode_context_parallel_size})"
             )
-            # Spec-decode + DCP arch gating. Any speculative method (mtp /
-            # eagle3 / dspark) runs a q>1 verify pass, and DCP decode with q>1
-            # uses the round-robin CP (cprr) MLA kernel, which is persistent-only
-            # and ships only on gfx950; on gfx942 the non-persistent fallback
-            # ignores the cprr masking and silently produces WRONG output.
-            if self.speculative_config is not None:
-                from aiter.jit.utils.chip_info import get_gfx
-
-                gfx = get_gfx()
-                assert gfx == "gfx950", (
-                    f"Speculative decode + DCP is only supported on gfx950 (needs "
-                    f"the persistent cprr MLA kernel); got {gfx}. Disable DCP or "
-                    f"speculative decode on this GPU."
-                )
+            # The spec-decode + DCP arch gate (`_check_spec_decode_dcp`) runs once
+            # the model is known: MiniMax-M3.1 folds its DCP into the index cache
+            # (`fold_m3_index_dcp`) and runs no cprr kernel.
         # DCP KV-cache interleave granularity S. S=1 (default) = token-level
         # round-robin (unchanged). S>1 = block-level interleave; must divide the
         # KV block so each physical block holds an integer number of S-groups
@@ -3328,6 +3390,9 @@ class Config:
             # builds it after the weights are loaded.
             validate_multi_config(self.kv_transfer_config)
         self.dspark.validate_draft_window(self)
+        # After the KV-transfer config is parsed (the fold refuses offload).
+        self.fold_m3_index_dcp()
+        self._check_spec_decode_dcp()
         # after the CLI's JSON string ("{}" when unset) is parsed: the string
         # itself is truthy
         self.mono_poll_sleep_units = _resolve_mono_poll_sleep_units(
@@ -3453,6 +3518,12 @@ class Config:
         self._resolve_offload_min_load_tokens()
         self._resolve_dynamic_chunking()
         self._resolve_tbo()
+        if self.index_cache_shards > 1 and self.enable_tbo_decode:
+            # `_resolve_tbo` may turn decode TBO on after the fold checked it
+            raise ValueError(
+                "MiniMax-M3 --decode-context-parallel-size: decode TBO "
+                "(--enable-tbo all) is not wired for the sharded index"
+            )
         self._check_pp_support()
         self._check_tbo_support()
         # After TBO is final: "auto" never picks the mailbox next to decode TBO.
@@ -3647,6 +3718,14 @@ class Config:
                     getattr(text_cfg, "num_key_value_heads", 0),
                     self.tensor_parallel_size,
                 )
+        if self.index_cache_shards > 1 and not self.dcp_config.indexer_dcp_only:
+            # The CP decode scorer is the one reader that reads only a rank's own
+            # blocks; the TP scorer would read pages this rank does not hold.
+            raise ValueError(
+                "MiniMax-M3 --decode-context-parallel-size shards the index cache, "
+                "which only the indexer-CP scorer reads; it is off here "
+                "(ATOM_M3_INDEXER_CP=0, or refused above)"
+            )
 
         # Keep ``None`` intact until the model architecture is known so an
         # omitted index-cache option remains distinguishable from an explicit
@@ -4399,6 +4478,9 @@ class Config:
         # block != 128, DCP, TBO). Two topologies that both fall back therefore
         # share one artifact, as they should.
         factors.append(bool(getattr(self.dcp_config, "indexer_dcp_only", False)))
+        # MiniMax-M3.1's DCP shards the index cache: its pool views and writer
+        # slots differ from the unsharded build's.
+        factors.append(getattr(self, "index_cache_shards", 1))
         factors.append(self.enable_dp_attention)
         # The MoE backend: `mega` swaps the traced MoE op and moves the
         # all-reduces into the next norms (TP MegaMoE), small-M or not.

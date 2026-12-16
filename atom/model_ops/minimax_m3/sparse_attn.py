@@ -27,6 +27,7 @@ from aiter.ops.triton.gluon.pa_decode_gluon import pa_decode_gluon_supports_arch
 
 from atom.model_ops.minimax_m3.geometry import SPARSE_BLOCK_SIZE
 from atom.model_ops.minimax_m3.index_buffers import IndexScoreBuffers
+from atom.model_ops.minimax_m3.index_shards import IndexGatherPlan
 from atom.model_ops.minimax_m3.index_topk import (
     build_n_valid_column_per_row,
     flydsl_ops,
@@ -81,6 +82,11 @@ class MiniMaxM3SparsePrefillMetadata:
     """``(row_req_id, row_kv_lens)`` of every prefill row, int32: what the NVFP4 sparse
     PA takes per row. Built once with the step's metadata and read by every sparse layer;
     None unless the KV cache is NVFP4 (``make_sparse_prefill_metadata(nvfp4_kv=True)``)."""
+    index_gather: IndexGatherPlan | None = None
+    """Under a sharded index cache (``Config.index_cache_shards``): which owned pages
+    this rank contributes to the step's gathered replica and where the scorer finds
+    each block in it (`index_shards`). None otherwise: the scorer reads
+    ``block_table`` over the whole cache."""
 
 
 @dataclass
@@ -89,6 +95,10 @@ class MiniMaxM3SparseDecodeMetadata:
     block_table: torch.Tensor
     # Query tokens per request: 1 == plain decode, num_spec+1 == eagle3 verify.
     max_query_len: int = 1
+    # Under a sharded index cache: each block's index page on its owner rank
+    # (`index_shards.index_block_table`), what the CP scorer reads; None reads
+    # `block_table`.
+    index_block_table: torch.Tensor | None = None
 
 
 @dataclass
@@ -116,6 +126,11 @@ class MiniMaxM3SparseMetadata:
     """This step's chain-eligible sparse layers may run the QKV front chain
     (`minimax_m3/qkv_chain.py`): decided once per step here, True on a decode step
     that is not a drafter's warmup pass, False on prefill."""
+    index_slot_mapping: torch.Tensor | None = None
+    """Under a sharded index cache: each token's slot in this rank's index pages, -1
+    where another rank owns its block (`index_shards.index_slot_mapping`); the index
+    writers take it in place of ``slot_mapping`` (`index_shards.index_write_slots`).
+    None: ``slot_mapping``."""
     index_local: bool = False
     """This decode step's sparse layers run the TP-local indexer under indexer CP:
     the rank's own head, every block, no candidate exchange (`index_local_step`,

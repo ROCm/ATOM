@@ -140,20 +140,23 @@ def _draft_rope_theta(config) -> float:
 
 
 def _page16_table(
-    block_tables: torch.Tensor,  # [rb, W] page-128 ids
-    out: torch.Tensor,  # [rb, 8 * W]
-    sub_pages: torch.Tensor,  # [8] = arange(8)
+    block_tables: torch.Tensor,  # [rb, W] entry ids (page-128 at 128 tokens an entry)
+    out: torch.Tensor,  # [rb, S * W]
+    sub_pages: torch.Tensor,  # [S] = arange(S), S page-16 pages an entry (8 at 128)
 ) -> torch.Tensor:
-    """Page-16 ids of a page-128 table: page p covers ``p * 8 + 0..7``.
+    """Page-16 ids of an entry table: entry p covers ``p * S + 0..S-1``, S the
+    entry's tokens over 16 (8 for a page-128 entry; more where a scheduler block
+    spans several sparse pages, e.g. under MiniMax-M3.1's DCP).
 
     Through ``copy_`` of an expanded view: an ``out=`` of the ``[rb, W, 1]``
     product would be resized to that shape rather than broadcast over the
-    eight sub-pages, leaving ``[8p0, 8p1+1, 8p2+2, ...]``.
+    sub-pages, leaving ``[Sp0, Sp1+1, Sp2+2, ...]``.
     """
     rb, W = block_tables.shape
-    out3 = out.view(rb, W, PAGES_PER_SPARSE_BLOCK)
-    out3.copy_(block_tables.unsqueeze(-1).expand(rb, W, PAGES_PER_SPARSE_BLOCK))
-    out3.mul_(PAGES_PER_SPARSE_BLOCK).add_(sub_pages)
+    sub = sub_pages.shape[0]
+    out3 = out.view(rb, W, sub)
+    out3.copy_(block_tables.unsqueeze(-1).expand(rb, W, sub))
+    out3.mul_(sub).add_(sub_pages)
     return out
 
 
@@ -244,7 +247,7 @@ def _block_meta_kernel(
     PW: tl.constexpr,
     PWP: tl.constexpr,
     PAD_CTX: tl.constexpr,
-    SUB: tl.constexpr,  # page-16 pages per page-128 entry (PAGES_PER_SPARSE_BLOCK)
+    SUB: tl.constexpr,  # page-16 pages an entry: ENTRY // PAGE (8 at 128 tokens)
     PAGE: tl.constexpr,  # tokens per page-16 page (ASM_PAGE_SIZE)
     H: tl.constexpr,  # KV heads on the rank: H rows per block position
 ):
@@ -796,6 +799,8 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         # first call.
         self.max_num_seqs = atom_config.max_num_seqs
         self._bt16 = None
+        # page-16 pages one block-table entry spans (`prepare_paged_block`)
+        self._entry_sub_pages = PAGES_PER_SPARSE_BLOCK
         # `_context_kv_weight`, built on first use (after the weights load)
         self._ctx_kv = None
         # `build_block_metadata`'s buffers and launch widths: keyed by T (the
@@ -1010,7 +1015,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             max_bs, dtype=torch.int64, device=device
         ).repeat_interleave(T * H)
         self._sub_pages = torch.arange(
-            PAGES_PER_SPARSE_BLOCK, dtype=torch.int32, device=device
+            self._entry_sub_pages, dtype=torch.int32, device=device
         )
         self._start16 = torch.zeros(rows, dtype=torch.int64, device=device)
         self._ctx_eff = torch.zeros(max_bs, dtype=torch.int32, device=device)
@@ -1067,8 +1072,15 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         is allocated): their draft rows simply miss a few of their own keys.
         """
         running_bs, T = block_positions.shape
-        P = PAGES_PER_SPARSE_BLOCK * block_tables.shape[1]
-        if self._bt16 is None or self._bt16.shape[1] != P:
+        # page-16 pages an entry: 8 at 128 tokens an entry
+        sub = entry_tokens // ASM_PAGE_SIZE
+        P = sub * block_tables.shape[1]
+        if (
+            self._bt16 is None
+            or self._bt16.shape[1] != P
+            or self._entry_sub_pages != sub
+        ):
+            self._entry_sub_pages = sub
             self._alloc_block_rows(P, T, block_tables.device)
 
         alloc = self._alloc_cap.apply(
@@ -1081,7 +1093,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         bt16 = _page16_table(block_tables, self._bt16[:running_bs], self._sub_pages)
         if running_bs > scheduled_bs:
             # A pad row reads one page: page 0.
-            bt16[scheduled_bs:, :PAGES_PER_SPARSE_BLOCK].copy_(self._sub_pages)
+            bt16[scheduled_bs:, :sub].copy_(self._sub_pages)
 
         rows = running_bs * T * self.kv_heads_per_rank
         _window_rows(
@@ -1185,7 +1197,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             scheduled_bs, W,
             T=T, TP=tp, ENTRY=entry_tokens,
             WINDOW=self.sliding_window, PW=pw, PWP=pwp,
-            PAD_CTX=pad_ctx_len, SUB=PAGES_PER_SPARSE_BLOCK, PAGE=ASM_PAGE_SIZE,
+            PAD_CTX=pad_ctx_len, SUB=entry_tokens // ASM_PAGE_SIZE, PAGE=ASM_PAGE_SIZE,
             H=self.kv_heads_per_rank,
             num_warps=4,  # [T, PW] tiles of one request row; more warps only idle
         )  # fmt: skip
