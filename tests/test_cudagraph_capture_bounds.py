@@ -257,19 +257,33 @@ def test_prefill_token_graphs_are_recorded_largest_first_and_their_cost_logged(
     assert passes == [] and len(logged) == 1
 
 
+def _instance(role):
+    """The config of an instance: serving (None), a RapidServe decode one, or
+    a P/D one in ``role``."""
+    pd = role in ("kv_producer", "kv_consumer")
+    return SimpleNamespace(
+        disagg_is_decode=role == "rapidserve",
+        kv_transfer_config=(
+            {"kv_connector": "mooncake", "kv_role": role} if pd else None
+        ),
+    )
+
+
 @pytest.mark.parametrize(
-    "declared, supports, decode_only, env, largest",
+    "declared, supports, role, env, largest",
     [
-        ((256, 1024, 3072), True, False, None, 3072),  # scaled to 3072 rows
-        ((256, 1024, 3072), True, False, "512,256", 512),  # the variable's largest
-        ((256, 1024, 3072), True, False, "", 0),  # no bucket recorded
-        ((256, 1024, 3072), False, False, None, 0),  # a backend that records none
-        ((256, 1024, 3072), True, True, None, 0),  # a decode instance prefills none
-        (None, True, False, None, 0),  # the variable's default buckets: not measured
+        ((256, 1024, 3072), True, None, None, 3072),  # scaled to 3072 rows
+        ((256, 1024, 3072), True, None, "512,256", 512),  # the variable's largest
+        ((256, 1024, 3072), True, None, "", 0),  # no bucket recorded
+        ((256, 1024, 3072), False, None, None, 0),  # a backend that records none
+        ((256, 1024, 3072), True, "rapidserve", None, 0),  # a decode instance
+        ((256, 1024, 3072), True, "kv_consumer", None, 0),  # a P/D decode one
+        ((256, 1024, 3072), True, "kv_producer", None, 3072),  # a P/D prefill one
+        (None, True, None, None, 0),  # the variable's default buckets: not measured
     ],
 )
 def test_the_kv_budget_reserves_the_prefill_token_graphs(
-    monkeypatch, model_runner, declared, supports, decode_only, env, largest
+    monkeypatch, model_runner, declared, supports, role, env, largest
 ):
     if env is None:
         monkeypatch.delenv("ATOM_TOKEN_GRAPH_SIZES", raising=False)
@@ -277,7 +291,10 @@ def test_the_kv_budget_reserves_the_prefill_token_graphs(
         monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", env)
     runner = _bucket_runner(model_runner, declared)
     runner.attn_metadata_builder.supports_token_graph = supports
-    runner.config = SimpleNamespace(disagg_is_decode=decode_only)
+    runner.config = _instance(role)
+    runner._records_prefill_graphs = MethodType(
+        model_runner.ModelRunner._records_prefill_graphs, runner
+    )
     runner.warmup_max_tokens = lambda: 16384
     runner.warmup_tokens = 12000  # the rows the warmup ran, under the budget
     gib = 1 << 30
@@ -286,6 +303,30 @@ def test_the_kv_budget_reserves_the_prefill_token_graphs(
     # a recorded bucket.
     buckets = {3072: 3, 512: 2, 0: 0}[largest]
     assert reserve == int(2 * 8 * gib * largest / 12000 + buckets * 0.2 * gib)
+
+
+@pytest.mark.parametrize(
+    "role, records",
+    [
+        (None, True),
+        ("kv_producer", True),
+        ("kv_consumer", False),
+        ("rapidserve", False),
+    ],
+)
+def test_a_decode_instance_records_no_prefill_graphs(
+    monkeypatch, model_runner, role, records
+):
+    # Whatever the model: DeepSeek-V4.1 and MiniMax-M3 record too.
+    runner = model_runner.ModelRunner.__new__(model_runner.ModelRunner)
+    runner.config = _instance(role)
+    runner.attn_metadata_builder = SimpleNamespace(supports_token_graph=True)
+    events = []
+    runner._record_tr_graphs = lambda: events.append("token")
+    runner._record_prefill_req_graphs = lambda: events.append("request")
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    runner._record_prefill_graphs()
+    assert events == (["token", "request"] if records else [])
 
 
 @pytest.mark.parametrize("tr_hybrid", [False, True])

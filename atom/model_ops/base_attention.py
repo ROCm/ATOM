@@ -19,7 +19,11 @@ from torch import nn
 from atom.config import get_current_atom_config
 from atom.utils import envs, mark_spliting_op
 from atom.utils.forward_context import get_forward_context
-from atom.utils.region_graph import eager_region, prefill_token_graph_capture
+from atom.utils.region_graph import (
+    eager_region,
+    live_prefill_rows,
+    prefill_token_graph_capture,
+)
 from atom.utils.selector import Family, get_attn_backend
 
 from .attention_mla import MLAAttention, MLAModules, _mla_output_width
@@ -1239,13 +1243,8 @@ def _attention_live_rows(
     replay it attends the scheduled rows alone, which is all the step's sparse
     metadata covers; the pad rows come back zero."""
     fwd_ctx = get_forward_context()
-    context = fwd_ctx.context
-    if not (
-        context.is_prefill
-        and (mode := context.forward_mode) is not None
-        and mode.prefill_token_graph
-        and (rows := context.scheduled_tokens) < q.shape[0]
-    ):
+    rows = live_prefill_rows(fwd_ctx.context, q.shape[0])
+    if rows is None:
         return _attention(q, q_scale, k, v, positions, layer_name, use_mla, qkv)
     # The model opts only a layer with an unscaled query in
     # (`MLAAttention.split_prefill_recording`): a scale's layout may not cut.

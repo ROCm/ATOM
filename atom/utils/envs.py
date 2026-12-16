@@ -1948,14 +1948,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
 
 
 def is_set(name: str) -> bool:
-    """Return True if the env var *name* is explicitly set (even if empty)."""
+    """Return True if the env var *name* is set to a non-empty value."""
     val = os.getenv(name)
     return val is not None and val != ""
 
 
 def is_present(name: str) -> bool:
-    """Whether *name* is in the environment at all; an empty value counts,
-    which `is_set` does not."""
+    """Whether *name* is in the environment at all, an empty value included."""
     return name in os.environ
 
 

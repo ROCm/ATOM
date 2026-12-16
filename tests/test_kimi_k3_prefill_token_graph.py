@@ -50,7 +50,9 @@ def _mla_impl(cls=None, **over):
 @pytest.fixture
 def step(monkeypatch):
     """The forward context a test runs under; no PCP."""
-    ctx = SimpleNamespace(context=None, tr_graph=None, in_hipgraph=False)
+    ctx = SimpleNamespace(
+        context=None, tr_graph=None, in_hipgraph=False, main_stream=None
+    )
     monkeypatch.setattr(forward_context, "_forward_context", ctx)
     monkeypatch.setattr(mla, "pcp_is_enabled", lambda: False)
     return ctx
@@ -89,13 +91,8 @@ def test_kimi_records_prefill_token_graphs_without_dp_while_its_layers_split(
     monkeypatch.setattr(attn, "pcp_is_enabled", lambda: False)
     target_layers = 4
 
-    def supports(dp, *layers, pcp=1, dcp=1, kv="fp8", index="fp4", pd_role=None):
+    def supports(dp, *layers, pcp=1, dcp=1, kv="fp8", index="fp4"):
         config = SimpleNamespace(
-            kv_transfer_config=(
-                None
-                if pd_role is None
-                else {"kv_connector": "mooncake", "kv_role": pd_role}
-            ),
             parallel_config=SimpleNamespace(data_parallel_size=dp),
             prefill_context_parallel_size=pcp,
             decode_context_parallel_size=dcp,
@@ -124,10 +121,6 @@ def test_kimi_records_prefill_token_graphs_without_dp_while_its_layers_split(
     assert supports(1, mla_layer(), sparse)
     # Under DCP with any cache dtypes: the recipe's BF16 KV + FP8 index cache too.
     assert supports(1, sparse, kda_layer, dcp=8, kv="bf16", index="fp8")
-    # A P/D prefill instance records; a decode one, which prefills only a
-    # preempted request again, does not.
-    assert supports(1, sparse, kda_layer, pd_role="kv_producer")
-    assert not supports(1, sparse, kda_layer, pd_role="kv_consumer")
     assert not supports(1, sparse, mla_layer(split_prefill_recording=False))
     # GLM-5.3-Flash shares this builder and opts no layer in: its MLA layers
     # are all sparse and never set `split_prefill_recording`; its linear
@@ -148,14 +141,11 @@ def test_kimi_records_prefill_token_graphs_without_dp_while_its_layers_split(
     # Nothing opted in, nothing recorded: a drafter alone, or no MLA layer.
     assert not supports(1, drafter, kda_layer)
     assert not supports(1, kda_layer)
-    monkeypatch.setattr(attn, "pcp_is_enabled", lambda: True)
-    monkeypatch.setattr(attn, "get_pcp_world_size", lambda: 2)
-    assert not supports(1, mla_layer(), kda_layer)
-    monkeypatch.setattr(attn, "pcp_is_enabled", lambda: False)
+    # No layer records under PCP, which the builder alone refuses.
+    assert not supports(1, mla_layer(), kda_layer, pcp=2)
     monkeypatch.setattr(attn, "use_triton_gemm", lambda: True)
     assert not supports(1, mla_layer(), kda_layer)
-    # A sparse layer takes no split, so the dense split's limits leave it be,
-    # but no layer records under PCP.
+    # A sparse layer takes no split, so the dense split's limits leave it be.
     assert supports(1, sparse, kda_layer)
     assert not supports(1, sparse, kda_layer, pcp=2)
 
@@ -316,11 +306,43 @@ def test_the_indexer_writes_a_padded_replays_live_rows(
 
 
 @pytest.mark.parametrize(
+    "prefill, dummy, token_graph, scheduled, running, rows, live",
+    [
+        (True, False, True, 3, 5, 5, 3),  # a padded replay: the bucket cut to 3
+        (True, False, True, 5, 5, 5, None),  # a bucket the step fills
+        (True, False, True, 3, 8, 5, None),  # another forward's rows (a drafter's)
+        (True, True, True, 3, 5, 5, None),  # a dummy run
+        (False, False, True, 3, 5, 5, None),  # a decode
+        (True, False, False, 3, 5, 5, None),  # a prefill not padded to a bucket
+        (True, False, None, 3, 5, 5, None),  # no forward mode (a capture step)
+    ],
+)
+def test_one_test_decides_a_regions_live_rows(
+    prefill, dummy, token_graph, scheduled, running, rows, live
+):
+    # `sparse_attn_indexer` and `_attention_live_rows` both ask it.
+    from atom.utils.region_graph import live_prefill_rows
+
+    context = SimpleNamespace(
+        is_prefill=prefill,
+        is_dummy_run=dummy,
+        scheduled_tokens=scheduled,
+        running_tokens=running,
+        forward_mode=(
+            None
+            if token_graph is None
+            else SimpleNamespace(prefill_token_graph=token_graph)
+        ),
+    )
+    assert live_prefill_rows(context, rows) == live
+
+
+@pytest.mark.parametrize(
     "prefill, recorder, broken",
     [
         (True, True, True),  # a prefill recording
         (False, True, False),  # a decode recording (TR_HYBRID) keeps it inline
-        (True, False, False),  # the region's own run inside the recording
+        (True, False, False),  # no recorder: the body runs inline
     ],
 )
 def test_the_indexer_breaks_a_prefill_recording_alone(
@@ -330,17 +352,22 @@ def test_the_indexer_breaks_a_prefill_recording_alone(
         ix = load("atom.model_ops.indexer.indexer_forward")
     breaks = []
     fake = SimpleNamespace(eager=lambda fn, *a: breaks.append(fn.__name__))
-    local = ix.recording.__globals__["_local"]
+    local = ix.eager_region.__globals__["_local"]
     monkeypatch.setattr(local, "recorder", fake if recorder else None, raising=False)
     monkeypatch.setattr(ix, "get_dcp_world_size", lambda: 1)
     # The recording's dummy step: run inline, the indexer returns at once.
     step.tr_graph = "record"
     step.context = SimpleNamespace(
-        is_prefill=prefill, is_dummy_run=True, scheduled_tokens=5, running_tokens=5
+        is_prefill=prefill,
+        is_dummy_run=True,
+        scheduled_tokens=5,
+        running_tokens=5,
+        forward_mode=None,
     )
     step.attn_metadata = SimpleNamespace(slot_mapping=None)
     assert ix.sparse_attn_indexer(**_indexer_args()) is None
-    assert breaks == (["sparse_attn_indexer"] if broken else [])
+    # The region runs the body, not the op: no way back into the break.
+    assert breaks == (["_sparse_attn_indexer_body"] if broken else [])
 
 
 def test_the_capture_step_is_a_request_less_dummy_prefill_of_the_bucket():
@@ -503,14 +530,6 @@ def test_the_split_needs_the_opt_in_and_a_dense_layer_without_o_proj(step, over)
     step.context = SimpleNamespace(is_prefill=True, is_dummy_run=True)
     assert _mla_impl().records_prefill_split()
     assert not _mla_impl(**over).records_prefill_split()
-
-
-def test_the_split_is_off_under_pcp(step, monkeypatch):
-    step.tr_graph = "record"
-    step.context = SimpleNamespace(is_prefill=True, is_dummy_run=True)
-    monkeypatch.setattr(mla, "pcp_is_enabled", lambda: True)
-    monkeypatch.setattr(mla, "get_pcp_world_size", lambda: 2)
-    assert not _mla_impl().records_prefill_split()
 
 
 def test_the_split_is_off_under_triton_gemm(step, monkeypatch):

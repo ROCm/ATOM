@@ -53,8 +53,8 @@ __all__ = [
     "forks",
     "graph_pool",
     "join_stream",
+    "live_prefill_rows",
     "prefill_token_graph_capture",
-    "recording",
     "release_eager_cache",
     "retain_eager_cache",
     "token_graph",
@@ -67,10 +67,22 @@ def _recorder() -> "_Recorder | None":
     return getattr(_local, "recorder", None)
 
 
-def recording() -> bool:
-    """Whether this thread records a forward now: not inside one of its eager
-    regions, which run with no recorder."""
-    return _recorder() is not None
+def live_prefill_rows(context, rows: int) -> int | None:
+    """The rows a padded prefill replay scheduled, when a region is handed
+    ``rows``, the bucket's: all a sparse step's metadata covers. None when
+    there is nothing to cut: not such a replay, a dummy run, or another
+    forward's rows under one (a drafter's)."""
+    mode = context.forward_mode
+    if (
+        context.is_prefill
+        and not context.is_dummy_run
+        and mode is not None
+        and mode.prefill_token_graph
+        and rows == context.running_tokens
+        and context.scheduled_tokens < rows
+    ):
+        return context.scheduled_tokens
+    return None
 
 
 def _storage(t: torch.Tensor) -> int:

@@ -3634,16 +3634,14 @@ class MLAAttention(nn.Module):
         )
 
     def prefill_split_supported(self) -> bool:
-        """Dense, no ``o_proj`` inside, no PCP group of more than one rank (a
-        group of one shards nothing), and the plain ``kv_b_proj`` the eager
+        """Dense, no ``o_proj`` inside, and the plain ``kv_b_proj`` the eager
         prefill uses: under ``ATOM_USE_TRITON_GEMM`` a prefill without a cached
         prefix takes the fused GEMM + split + cat instead, which the recorded
         head would not. Kimi records no token graphs unless every dense MLA
-        layer of its own passes (`supports_token_graph`)."""
+        layer of its own passes, nor under PCP (`supports_token_graph`)."""
         return (
             not self.is_sparse_mla
             and isinstance(self.o_proj, nn.Identity)
-            and not (pcp_is_enabled() and get_pcp_world_size() > 1)
             and not use_triton_gemm()
         )
 

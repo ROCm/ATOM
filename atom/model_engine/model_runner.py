@@ -61,6 +61,7 @@ from atom.kv_transfer.disaggregation import (
     kv_config_has_producer,
 )
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
+from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
@@ -2364,7 +2365,7 @@ class ModelRunner:
         # headroom. Widen once measured there, or size it from the recording
         # itself once that can run before the KV cache is sized.
         if (
-            self.config.disagg_is_decode
+            not self._records_prefill_graphs()
             or not builder.supports_token_graph
             or builder.prefill_token_graph_sizes is None
         ):
@@ -5574,11 +5575,20 @@ class ModelRunner:
         """
         return warmup_mixed_cache(self)
 
+    def _records_prefill_graphs(self) -> bool:
+        """Whether this instance records what a prefill replays: not a decode
+        one (RapidServe's `disagg_is_decode`, a P/D `kv_consumer`), which
+        receives its prompts' KV and prefills only a preempted request again,
+        so recordings would take KV for next to no replays."""
+        return not (
+            self.config.disagg_is_decode
+            or disaggregated_kv_role(self.config) == "kv_consumer"
+        )
+
     def _record_prefill_graphs(self) -> None:
         """Record what a prefill replays: the model's token graphs, then the
-        layers it runs per request bucket. A disaggregated decode instance
-        receives its prompts' KV, never prefills them."""
-        if self.config.disagg_is_decode:
+        layers it runs per request bucket (`_records_prefill_graphs`)."""
+        if not self._records_prefill_graphs():
             return
         if self.attn_metadata_builder.supports_token_graph:
             self._record_tr_graphs()
