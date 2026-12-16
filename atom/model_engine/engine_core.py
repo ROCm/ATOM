@@ -2138,7 +2138,15 @@ class DecodeEngineCore(EngineCore):
             return False
         self.scheduler.metrics.record_forward(scheduled_batch, seqs)
         t0 = time.perf_counter()
+        fwd_start = time.monotonic()
         fwd_out = self.runner_mgr.call_func("forward", scheduled_batch, wait_out=True)
+        if req_trace.ON:
+            req_trace.step(
+                scheduled_batch,
+                fwd_start,
+                waiting=len(self.scheduler.waiting),
+                running=len(self.scheduler.running),
+            )
         # DEBUG: at INFO, a line a decode step was formatted and written on
         # the scheduling thread every few ms.
         if logger.isEnabledFor(logging.DEBUG):

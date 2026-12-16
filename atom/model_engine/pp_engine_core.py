@@ -563,7 +563,9 @@ class PPEngineCoreProc(EngineCore):
                         self._poll_and_send_kv_status()
                     continue
 
+                fwd_start = time.monotonic()
                 fwd_out = self.runner_mgr.call_func("forward", batch, wait_out=True)
+                req_trace.step(batch, fwd_start)
 
                 if self.kv_transfer_enabled:
                     self._poll_and_send_kv_status()

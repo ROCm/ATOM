@@ -135,9 +135,18 @@ def pct(xs: list[float], p: float) -> float:
     return xs[i]
 
 
+_ABS: dict = {"from": None, "to": None}
+
+
 def window_of(recs, skip_s: float, tail_s: float):
+    """[first record + skip_s, last record - tail_s], narrowed to the
+    absolute --from / --to epoch seconds when given."""
     t0 = recs[0]["t"] + skip_s
     t1 = recs[-1]["t"] - tail_s
+    if _ABS["from"] is not None:
+        t0 = max(t0, _ABS["from"])
+    if _ABS["to"] is not None:
+        t1 = min(t1, _ABS["to"])
     return t0, t1
 
 
@@ -422,7 +431,10 @@ def main(argv=None) -> int:
     ap.add_argument("--skip-s", type=float, default=0.0, help="drop warm-up seconds")
     ap.add_argument("--tail-s", type=float, default=0.0, help="drop drain seconds")
     ap.add_argument("--top", type=int, default=10)
+    ap.add_argument("--from", dest="t_from", type=float, help="window start, epoch s")
+    ap.add_argument("--to", dest="t_to", type=float, help="window end, epoch s")
     args = ap.parse_args(argv)
+    _ABS["from"], _ABS["to"] = args.t_from, args.t_to
     if args.compare:
         print(compare(*args.compare, args.skip_s, args.tail_s))
     elif args.dirs:
