@@ -1041,11 +1041,15 @@ class RetainingBlockPool(BlockPool):
         not copied, and `update_retention` changes it in place.
 
         Blocks already set aside follow their hash's new claim; one whose hash
-        no claim names any more goes back to the *front* of the cached half
-        (its claimant left the queue without taking it, so it is the coldest
-        content there is). A free block newly named stays where it is and is
-        set aside when eviction reaches it, so a call costs the set-aside
-        blocks, not the pool.
+        no claim names any more goes back to the *front* of the cached half,
+        the next content spent, not to where its release time would put it
+        (that needs a sorted insert per block). That fits a claimant that left
+        the queue without taking it, but it is also what happens to a request
+        still waiting and pushed out of the window (past place 64: a
+        preemption re-queued at the head, a non-FIFO prefill order): its
+        prefix is spent first, sooner than main's LRU would spend it. A free
+        block newly named stays where it is and is set aside when eviction
+        reaches it, so a call costs the set-aside blocks, not the pool.
         """
         self._retain_rank = rank_of_hash or {}
         self._rebucket(list(self._retained_rank_of))
@@ -1072,8 +1076,10 @@ class RetainingBlockPool(BlockPool):
 
         A bucket stays in set-aside order: blocks a call moves are merged in
         by number. Blocks no claim names go back to the front of the cached
-        half, the one set aside first in front. Either way the outcome does
-        not depend on the order the blocks come in.
+        half (spent next, whether their claimant left or was only pushed out
+        of the window; see `set_retention`), the one set aside first in
+        front. Either way the outcome does not depend on the order the blocks
+        come in.
         """
         rank, blocks = self._retain_rank, self.blocks
         key_of, no_of, retained = self._retained_rank_of, self._aside_no, self._retained
@@ -1189,7 +1195,8 @@ class RetainingBlockPool(BlockPool):
 
     def _put_front(self, block_id: int, released: float) -> None:
         """Link `block_id` at the front of `_cached`, moving it there if
-        present: the next block spent. A block whose claimant left goes here."""
+        present: the next block spent. A block no claim names any more goes
+        here (`set_retention`), and so does a dead copy (`publish`)."""
         cached = self._cached
         cached.discard(block_id)
         cached.times[block_id] = released

@@ -149,8 +149,8 @@ class TestPoolOrder:
         first = pool.pop()
         assert pool.block(first).hash == 13
         pool.allocate(first)
-        # 12 now heads the queue and 11 left it without claiming: 11 goes back
-        # to the front of the cached half, the coldest content there is.
+        # 12 now heads the queue and 11 is no longer named: 11 goes back to
+        # the front of the cached half, spent next.
         pool.set_retention({12: 0})
         assert drain(pool) == [11, 14, 12]
 
