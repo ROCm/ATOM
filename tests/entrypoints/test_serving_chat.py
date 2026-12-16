@@ -953,6 +953,30 @@ class TestStopStringsEndTheAnswer:
     CHUNKS = ("say <block>no</bl", "ock></think><block>no</bl", "ock> and more")
 
     @staticmethod
+    def _one_a_step(texts, tag=None):
+        """A collector handing out one chunk per read, the last one finished:
+        a stop that never hits ends the stream instead of hanging it."""
+        from types import SimpleNamespace
+
+        chunks = iter(
+            [{"text": t, "token_ids": [1], "finished": False} for t in texts]
+            + [
+                {
+                    "text": " tail",
+                    "token_ids": [1],
+                    "finished": True,
+                    "finish_reason": "eos",
+                }
+            ]
+        )
+
+        def get():
+            chunk = next(chunks)
+            return asyncio.sleep(0, chunk if tag is None else (tag, chunk))
+
+        return SimpleNamespace(get=get)
+
+    @staticmethod
     def _deltas(frames):
         payloads = [
             json.loads(f[6:])
@@ -974,10 +998,7 @@ class TestStopStringsEndTheAnswer:
         cleaned = []
 
         async def run():
-            collector = StreamOutputCollector("req-stop")
-            for text in self.CHUNKS:
-                chunk = {"text": text, "token_ids": [1], "finished": False}
-                collector.put_nowait((0, chunk) if fanout else chunk)
+            collector = self._one_a_step(self.CHUNKS, 0 if fanout else None)
             common = {
                 "request_id": "req-stop",
                 "model": "model",
@@ -1058,11 +1079,7 @@ class TestStopStringsEndTheAnswer:
         chunks = ("a", " <", "x", "more")
 
         async def run():
-            collector = StreamOutputCollector("req-held")
-            for text in chunks:
-                collector.put_nowait(
-                    {"text": text, "token_ids": [1], "finished": False}
-                )
+            collector = self._one_a_step(chunks)
             gen = stream_chat_response(
                 request_id="req-held",
                 model="model",

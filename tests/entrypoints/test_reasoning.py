@@ -890,7 +890,7 @@ class TestStopStringsEndTheAnswerNotTheReasoning:
         ids=["k3", "qwen"],
     )
     @pytest.mark.parametrize("chunk", [1, 999])
-    @pytest.mark.parametrize("stop", ["<", "re."])
+    @pytest.mark.parametrize("stop", ["<", "re.", "ur"])
     def test_stops_are_not_read_in_a_tool_call(
         self, source, openers, text, chunk, stop
     ):
@@ -910,6 +910,9 @@ class TestStopStringsEndTheAnswerNotTheReasoning:
         out += filt.flush(stopped=True)
         streamed = "".join(x for k, x in out if k == "content")
         assert streamed == channel.split(text, stopped=True)[1]
+        if stop == "ur":  # before the call, a stop still cuts
+            assert streamed == "S" and filt.hit_stop
+            return
         assert streamed.startswith("Sure") and "x re. <" in streamed
         assert not filt.hit_stop
 
