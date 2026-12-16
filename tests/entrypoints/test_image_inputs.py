@@ -377,6 +377,29 @@ def test_a_scaled_transparent_page_reads_as_composited_first():
             assert max(abs(a - b) for a, b in pairs) <= 2, case
 
 
+@pytest.mark.parametrize(
+    "ground, read", [((40, 40, 40), (40, 40, 40)), ((0, 0, 0), (255, 255, 255))]
+)
+def test_a_scaled_page_keeps_the_color_under_its_transparency(ground, read):
+    """A keyed page at `detail: low`: where its transparent color was kept,
+    a processor that drops the alpha still reads it once scaled, as at
+    `high`; where it is zero, the page reads over white either way."""
+    from PIL import ImageDraw
+
+    from atom.multimodal.media.image import over_white
+
+    page = Image.new("P", (1000, 800), 0)
+    page.putpalette([*ground, 255, 255, 255])
+    ImageDraw.Draw(page).rectangle((100, 300, 900, 500), fill=1)  # white text
+    out = io.BytesIO()
+    page.save(out, format="PNG", transparency=0)
+    for detail in ("low", "high"):
+        [image] = _load(_image(_data_url(out.getvalue()), detail=detail))
+        shown = over_white(image)
+        assert shown.getpixel((0, 0)) == read, detail
+        assert shown.getpixel((shown.width // 2, shown.height // 2)) == (255, 255, 255)
+
+
 def test_an_rgb_color_key_is_dropped_on_scaling():
     """No processor applies an RGB color key (Kimi-K3, HF), so a scaled image
     reads as unscaled: RGB, its key gone with the pixels it marked."""

@@ -266,6 +266,8 @@ def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
     it held when such a side was refused."""
     from PIL import Image
 
+    from atom.multimodal.media.image import transparent_color_kept
+
     many = f" from {MANY_IMAGES} images a request on" if side < MAX_SIDE else ""
     too_large = f"an image is at most {side * side} pixels ({side}x{side}){many}"
     # Pillow fails on bad data with more than OSError (SyntaxError, IndexError,
@@ -305,7 +307,18 @@ def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
             image = image.convert({"1": "L", "P": "RGB"}.get(image.mode, "I"))
         # Alpha scales premultiplied, as a processor compositing it after its
         # own resize reads it (Kimi-K3, over a chessboard).
+        kept = image.mode in ("RGBA", "LA") and transparent_color_kept(image)
+        color = image.convert(image.mode[:-1]) if kept else None
         image.thumbnail((fit, fit))
+        if color is not None:
+            # Premultiplied scaling zeroes the color under a pixel transparent
+            # through and through; it was kept, and is what a processor that
+            # drops the alpha shows (over_white): refill it, scaled alone.
+            alpha = image.getchannel("A")
+            color.thumbnail((fit, fit))
+            image = image.convert(color.mode)
+            image.paste(color, mask=alpha.point(lambda a: 255 if a == 0 else 0))
+            image.putalpha(alpha)
         # A color key (RGB, 16-bit) no longer marks the pixels it did.
         # shortcut: Kimi-K3 loses a scaled 16-bit page's key; send keyed
         # 16-bit images through RGBA if one shows up.

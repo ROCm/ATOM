@@ -40,15 +40,27 @@ def load_image(data: ImageItem, connector: MediaConnector) -> Image.Image:
     return image
 
 
+def transparent_color_kept(rgba: Image.Image) -> bool:
+    """Whether an RGBA or LA image keeps a color (any not zero) under its
+    fully transparent pixels: most tools save zero there."""
+    from PIL import Image as PILImage
+
+    color = rgba.convert(rgba.mode[:-1])
+    clear = rgba.getchannel("A").point(lambda a: 255 if a == 0 else 0)
+    return (
+        PILImage.composite(color, PILImage.new(color.mode, color.size), clear).getbbox()
+        is not None
+    )
+
+
 def over_white(image: Image.Image) -> Image.Image:
     """``image`` in RGB for a processor that would otherwise drop the alpha
     (HF's ``convert_to_rgb`` at transformers 5.16 is a plain
     ``convert("RGB")``, as is DeepSeek-V4.1's reference). Where the color
     under its fully transparent pixels is gone (all zero, as most tools save
-    it and as scaling leaves it), its transparency goes over white: dropping
-    the alpha would show black there, and dark blots where a scaled pixel is
-    partly transparent. Where that color was kept, the alpha is dropped, as
-    the references do. A transparent color counts where scaling keeps it
+    it), its transparency goes over white: dropping the alpha would show
+    black there. Where that color was kept (scaling keeps it too), the alpha
+    is dropped, as the references do. A transparent color counts where scaling keeps it
     (``images._decode``): a palette's, an 8-bit gray or bilevel key; not an
     RGB one, which Kimi-K3 ignores too, nor a 16-bit one, which Kimi-K3
     applies unscaled."""
@@ -57,10 +69,8 @@ def over_white(image: Image.Image) -> Image.Image:
     keyed = "transparency" in image.info and image.mode in ("1", "L", "P")
     if image.mode in ("RGBA", "LA", "PA", "RGBa") or keyed:
         rgba = image.convert("RGBA")
-        rgb = rgba.convert("RGB")
-        clear = rgba.getchannel("A").point(lambda a: 255 if a == 0 else 0)
-        if PILImage.composite(rgb, PILImage.new("RGB", rgb.size), clear).getbbox():
-            return rgb  # a color under the transparent pixels: kept
+        if transparent_color_kept(rgba):
+            return rgba.convert("RGB")  # the color under the transparency shows
         white = PILImage.new("RGB", rgba.size, (255, 255, 255))
         white.paste(rgba, mask=rgba)  # the alpha band blends, as alpha_composite would
         return white
