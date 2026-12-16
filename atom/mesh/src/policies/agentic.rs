@@ -11,9 +11,13 @@ use rand::{seq::IteratorRandom, Rng};
 
 use super::{
     get_healthy_worker_indices, normalize_model_key, tree::Tree, utils::PeriodicTask,
-    LoadBalancingPolicy, RouteDecision, SelectWorkerInfo, NO_HEALTHY_WORKERS,
+    CandidateDetail, LoadBalancingPolicy, MissTokens, RouteDecision, SelectWorkerInfo,
+    NO_HEALTHY_WORKERS,
 };
-use crate::{core::Worker, kv_index::PrefixMatchProvider};
+use crate::{
+    core::Worker,
+    kv_index::{ExactHits, PrefixMatchProvider},
+};
 
 /// The agentic cost's weight:
 ///
@@ -273,21 +277,27 @@ impl LoadBalancingPolicy for AgenticPolicy {
         let provider = self.kv_events.get();
         let index_hits = matchable
             .zip(provider)
-            .map(|(tokens, provider)| provider.match_workers(tokens, workers))
-            .filter(|hits| healthy.iter().any(|&idx| hits[idx].is_some()));
+            .map(|(tokens, provider)| provider.match_exact(tokens, workers))
+            .filter(|(hits, _)| healthy.iter().any(|&idx| hits[idx].is_some()));
         let tree = text.map(|_| self.tree(workers[healthy[0]].as_ref()));
-        let (source, hits) = match (index_hits, text.zip(tree.as_deref())) {
-            (Some(hits), _) => (
+        let (source, hits, exact) = match (index_hits, text.zip(tree.as_deref())) {
+            (Some((hits, exact)), _) => (
                 Hits::Index,
                 hits.into_iter()
                     .map(|hit| hit.map(|tokens| tokens as usize))
                     .collect(),
+                exact,
             ),
             (None, Some((text, tree))) => (
                 Hits::Text,
                 text_hits(tree, text, prompt_tokens, workers, &healthy),
+                ExactHits::default(),
             ),
-            (None, None) => (Hits::Unmatched, vec![None; workers.len()]),
+            (None, None) => (
+                Hits::Unmatched,
+                vec![None; workers.len()],
+                ExactHits::default(),
+            ),
         };
 
         let candidates: Vec<Candidate> = healthy
@@ -303,6 +313,23 @@ impl LoadBalancingPolicy for AgenticPolicy {
         let Some(selection) = self.cost.select_worker(prompt_tokens, &candidates) else {
             return (None, RouteDecision::branch(NO_HEALTHY_WORKERS));
         };
+        if let Some(sink) = info.candidates {
+            // What the selection read of each candidate, and the cost it gave it.
+            let weighed = |candidate: &Candidate| {
+                let index = candidate.worker_index;
+                let mut detail = CandidateDetail::of(index, workers[index].as_ref());
+                detail.active = candidate.inflight_requests;
+                detail.inflight_prefill = candidate.inflight_prefill_tokens;
+                let cached = candidate.cached_tokens.map(|tokens| tokens as u64);
+                match source {
+                    Hits::Index => detail.gpu = cached,
+                    Hits::Text => detail.predicted = cached,
+                    Hits::Unmatched => {}
+                }
+                detail.with_cost(self.cost.score(prompt_tokens, candidate).cost as f64)
+            };
+            sink.set(candidates.iter().map(weighed).collect());
+        }
         let selected = workers[selection.worker_index].as_ref();
         if let (Some(tokens), Some(provider)) = (matchable, provider) {
             provider.on_routed(tokens, selected);
@@ -330,6 +357,24 @@ impl LoadBalancingPolicy for AgenticPolicy {
             Hits::Text => ("text_relocate", None),
             Hits::Unmatched => ("unmatched", None),
         };
+        // With an index, what the selected worker's device cache lacks of the prompt.
+        let miss = provider.map(|_| match source {
+            Hits::Index => {
+                let held = |idx: usize| {
+                    hits[idx]
+                        .filter(|_| exact.contains(idx))
+                        .map(|held| held as u64)
+                };
+                MissTokens::of(
+                    prompt_tokens,
+                    selection.worker_index,
+                    &healthy,
+                    held,
+                    Some(0),
+                )
+            }
+            Hits::Text | Hits::Unmatched => MissTokens::unknown(prompt_tokens),
+        });
         let decision = RouteDecision {
             branch,
             match_ratio: (source != Hits::Unmatched)
@@ -337,6 +382,7 @@ impl LoadBalancingPolicy for AgenticPolicy {
                 .flatten(),
             estimated_hit_ratio,
             prefill_tokens: Some(selection.uncached_tokens),
+            miss,
         };
         (Some(selection.worker_index), decision)
     }

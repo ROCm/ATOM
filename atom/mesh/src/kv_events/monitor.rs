@@ -38,7 +38,7 @@ use super::{
 };
 use crate::{
     core::{Worker, WorkerType},
-    kv_index::{match_lanes, Holder, Lane, Partition, Predictor, PrefixMatchProvider},
+    kv_index::{match_lanes, ExactHits, Holder, Lane, Partition, Predictor, PrefixMatchProvider},
     kv_storage::StorageSources,
     observability::metrics::schema::names,
 };
@@ -229,6 +229,19 @@ impl KvEventMonitor {
             .clone()
     }
 
+    /// Tokens per block the index hashes a prompt of `model_id` by in `pool`: what the
+    /// pool's ranks report, the smallest if they differ, or the predictions' while
+    /// the index holds nothing of the pool. Without a model, of any model in the pool.
+    pub(crate) fn block_size(&self, model_id: Option<&str>, pool: &str) -> u32 {
+        let of_pool = |partition: &(String, &'static str, u32)| {
+            let (model, partition_pool, _) = partition;
+            *partition_pool == pool && model_id.is_none_or(|model_id| model_id == model)
+        };
+        let partitions = self.partitions.iter();
+        let sizes = partitions.filter(|p| of_pool(p.key())).map(|p| p.key().2);
+        sizes.min().unwrap_or(PREDICTED_BLOCK_SIZE)
+    }
+
     pub fn sources(&self) -> Vec<SourceStatus> {
         let mut sources: Vec<_> = self
             .subscriptions
@@ -243,13 +256,26 @@ impl KvEventMonitor {
 #[async_trait]
 impl PrefixMatchProvider for KvEventMonitor {
     fn match_workers(&self, tokens: &[u32], workers: &[Arc<dyn Worker>]) -> Vec<Option<u32>> {
+        self.match_exact(tokens, workers).0
+    }
+
+    fn match_exact(
+        &self,
+        tokens: &[u32],
+        workers: &[Arc<dyn Worker>],
+    ) -> (Vec<Option<u32>>, ExactHits) {
+        let mut exact = ExactHits::default();
         let (events, predicted): (Vec<_>, Vec<_>) = workers
             .iter()
-            .map(|worker| {
+            .enumerate()
+            .map(|(index, worker)| {
                 let events = self
                     .subscriptions
                     .get(worker.url())
                     .and_then(|s| s.events());
+                if matches!(events, Some((_, true))) {
+                    exact.insert(index);
+                }
                 let predicted = match events {
                     Some((_, true)) => None,
                     _ => self
@@ -260,7 +286,7 @@ impl PrefixMatchProvider for KvEventMonitor {
                 (events.map(|(lane, _)| lane), predicted)
             })
             .unzip();
-        match_lanes(tokens, &events, &predicted)
+        (match_lanes(tokens, &events, &predicted), exact)
     }
 
     fn on_routed(&self, tokens: &[u32], worker: &dyn Worker) {
@@ -1046,6 +1072,10 @@ mod tests {
         }
         // Blocks of 4 short of the last token, and of 16 for the worker without events.
         matched(&monitor, &prompt, &workers, &[Some(36), Some(36), Some(32)]).await;
+        // No hit is its events' own account while no rank's events are exact.
+        let predicted = vec![Some(36), Some(36), Some(32)];
+        let (hits, own_account) = monitor.match_exact(&prompt, &workers);
+        assert_eq!((hits, own_account), (predicted, ExactHits::default()));
         monitor
             .subscriptions
             .get(OTHER)
@@ -1055,6 +1085,13 @@ mod tests {
             .trust = Trust::Exact;
         let exact = [Some(36), Some(0), Some(32)];
         assert_eq!(monitor.match_workers(&prompt, &workers), exact);
+        // Only that rank's hit is its events' own account.
+        let (hits, own_account) = monitor.match_exact(&prompt, &workers);
+        assert_eq!(hits, exact);
+        assert_eq!(
+            [0, 1, 2].map(|index| own_account.contains(index)),
+            [false, true, false]
+        );
 
         monitor.detach(UNFOLLOWED);
         let removed = [Some(36), Some(0), None];

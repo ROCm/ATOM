@@ -22,7 +22,7 @@ use crate::{
     kv_events::KvEventMonitor,
     kv_storage::StorageSources,
     middleware::TokenBucket,
-    observability::inflight_tracker::InFlightRequestTracker,
+    observability::{decision_record::DecisionRecorder, inflight_tracker::InFlightRequestTracker},
     policies::PolicyRegistry,
     reasoning_parser::ParserFactory as ReasoningParserFactory,
     routers::{
@@ -86,6 +86,9 @@ pub struct AppContext {
     pub kv_event_monitor: Option<Arc<KvEventMonitor>>,
     /// Set with `kv_events` in the router config.
     pub kv_storage: Option<Arc<StorageSources>>,
+    /// Set with a `decision_record` directory in the router config. The server ends
+    /// the capture as it stops; dropping the context ends it too.
+    pub decision_recorder: Option<Arc<DecisionRecorder>>,
 }
 
 impl std::fmt::Debug for AppContext {
@@ -338,6 +341,11 @@ impl AppContextBuilder {
             }
             policy_registry.set_kv_events(monitor.clone());
         }
+        let decision_recorder = DecisionRecorder::start(&router_config, kv_event_monitor.as_ref())
+            .map_err(|e| {
+                tracing::error!(error = %e, "Cannot start the decision record");
+                AppContextBuildError("decision_recorder")
+            })?;
         let tokenize_limits = TokenizeLimits::new(&router_config);
         Ok(AppContext {
             prepare_pool: self
@@ -379,6 +387,7 @@ impl AppContextBuilder {
             atom_bridge_runtime: self.atom_bridge_runtime,
             kv_event_monitor,
             kv_storage,
+            decision_recorder,
         })
     }
 

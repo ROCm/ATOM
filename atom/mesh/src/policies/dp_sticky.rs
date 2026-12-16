@@ -152,14 +152,21 @@ impl LoadBalancingPolicy for LeastPrefillLoadPolicy {
     ) -> (Option<usize>, RouteDecision) {
         let counts = info.session_counts;
         let sessions = |index: usize| counts.and_then(|counts| counts.get(index).copied());
-        let selected = get_healthy_worker_indices(workers)
-            .into_iter()
-            .min_by_key(|&index| {
-                (
-                    prefill_load(workers[index].as_ref(), self.request_token_equivalent),
-                    sessions(index).unwrap_or(0),
-                )
+        let healthy = get_healthy_worker_indices(workers);
+        let selected = healthy.iter().copied().min_by_key(|&index| {
+            (
+                prefill_load(workers[index].as_ref(), self.request_token_equivalent),
+                sessions(index).unwrap_or(0),
+            )
+        });
+        if let Some(sink) = info.candidates {
+            // The prefill load the placement goes by, of the load the record shows.
+            sink.weigh(workers, &healthy, |_, candidate| {
+                let requests = self.request_token_equivalent as f64 * candidate.active as f64;
+                let load = candidate.inflight_prefill as f64 + requests;
+                candidate.with_cost(load)
             });
+        }
         let branch = if selected.is_some() {
             NO_SESSION
         } else {
@@ -202,9 +209,17 @@ impl LoadBalancingPolicy for LeastSessionsPolicy {
     ) -> (Option<usize>, RouteDecision) {
         let counts = info.session_counts;
         let sessions = |index: usize| counts.and_then(|counts| counts.get(index).copied());
-        let selected = get_healthy_worker_indices(workers)
-            .into_iter()
+        let healthy = get_healthy_worker_indices(workers);
+        let selected = healthy
+            .iter()
+            .copied()
             .min_by_key(|&index| (sessions(index).unwrap_or(0), workers[index].load()));
+        if let Some(sink) = info.candidates {
+            // The live sessions the placement goes by; load breaks their ties.
+            sink.weigh(workers, &healthy, |index, candidate| {
+                candidate.with_cost(sessions(index).unwrap_or(0) as f64)
+            });
+        }
         let branch = if selected.is_some() {
             NO_SESSION
         } else {
