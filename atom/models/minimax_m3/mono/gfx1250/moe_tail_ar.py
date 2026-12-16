@@ -24,6 +24,9 @@ from aiter.ops.flydsl.kernels.tensor_shim import _preload_compiled, _run_compile
 # One switch read at call time (the served-step A/B flips it per graph config); the gate is shape-only, so every
 # rank decides the same.
 ENABLED = True
+# Set by `register_deferred_tail_launch`: aiter's deferred tail has this module's launch. Until then nothing may
+# count on it (the MoE front keeps the shared down in its own launch).
+LAUNCH_REGISTERED = False
 ROWS = 8
 MAXIT = 20_000_000  # k5's own bound
 # GEMM2 tile inside the launch: 16 x 512 x 256 on 8 waves (the receiver's 256 threads), 2 ring buffers
@@ -267,15 +270,31 @@ class KeptGemm2:
         )  # fmt: skip
 
 
+_DECLINED: set = set()
+
+
+def _declined(where: str, why: str) -> None:
+    """Log once why the fused launch did not take a call (production's launches run instead)."""
+    key = (where, why)
+    if key not in _DECLINED:
+        _DECLINED.add(key)
+        import logging
+
+        logging.getLogger("atom").warning(f"MiniMax-M3 MoE tail launch: {where} declines ({why})")
+
+
 def keep_gemm2(args, kw, tp_gather, tokens: int) -> KeptGemm2 | None:
     """Called by the grouped MoE in place of its GEMM2 launch (``flydsl_grouped_gemm_a8w4_masked(*args, **kw)``):
     a ``KeptGemm2`` when the launch can move into the all-reduce that takes this call's deferred tail, else None
     (the caller launches GEMM2 as usual). Shapes, dtypes and the defer scope only: every rank decides the same."""
     if not ENABLED or tp_gather is None or tokens != ROWS:
+        if ENABLED and tp_gather is not None:
+            _declined("keep_gemm2", f"{tokens} rows")
         return None
     from aiter.ops.flydsl.moe_deferred_tail import _defer_scope
 
     if _defer_scope() is None:
+        _declined("keep_gemm2", "no defer scope")
         return None  # nobody will take the tail: the gather-reduce launch reads GEMM2's rows right away
     ids = tp_gather["topk_ids"]
     plain = (
@@ -290,9 +309,16 @@ def keep_gemm2(args, kw, tp_gather, tokens: int) -> KeptGemm2 | None:
         and ids.data_ptr() % 16 == 0
     )  # fmt: skip
     if not plain:
+        shown = {k: (v if isinstance(v, (int, float, str, bool, type(None))) else type(v).__name__)
+                 for k, v in kw.items() if k not in ("n_experts", "contiguous_m", "N", "K")}  # fmt: skip
+        _declined("keep_gemm2", f"not the plain GEMM2 launch: {shown}; ids {ids.dtype} {tuple(ids.shape)}")
         return None
     kept = KeptGemm2(args, kw, ids)
-    return kept if supported(kept.call(), tokens, True) is None else None
+    why = supported(kept.call(), tokens, True)
+    if why is not None:
+        _declined("keep_gemm2", why)
+        return None
+    return kept
 
 
 def k5_context(ca):
@@ -310,6 +336,8 @@ def fused_tail(ca, tail, operands, res_inp, w, eps, gemma_norm, lamport_order, f
     ``tail.k5_operands()``."""
     kept = tail.gemm2
     if kept is None or operands is None or not gemma_norm or lamport_order:
+        if kept is not None:
+            _declined("fused_tail", f"operands {operands is not None}, gemma_norm {gemma_norm}, lamport {lamport_order}")
         return None
     _, rows_t, w_t, add = operands
     # A registered addend: its `before` is production's shared down into it, which this launch's shared-down
@@ -321,15 +349,19 @@ def fused_tail(ca, tail, operands, res_inp, w, eps, gemma_norm, lamport_order, f
         else:
             shared_down_table(*sd)
     if tail.before is not None and not JOIN_FIRST_OK and sd is None:
+        _declined("fused_tail", f"the addend needs a join (registered shared downs: {len(SHARED_DOWN)})")
         return None  # one stream only (see JOIN_FIRST_OK)
     tokens = tail.out.shape[0]
     if tokens != ROWS or tuple(res_inp.shape) != (ROWS, LY.HIDDEN) or res_inp.dtype != torch.bfloat16:
+        _declined("fused_tail", f"{tokens} rows, residual {tuple(res_inp.shape)} {res_inp.dtype}")
         return None
     dev = res_inp.device
     if _scratch_key(dev, LY.MAX_M_TILES * LY.TILE_M) not in _G and torch.cuda.is_current_stream_capturing():
+        _declined("fused_tail", "scratch not armed before the capture")
         return None  # the scratch is armed outside a capture (the eager warm-up call makes it)
     rank, max_rows, slot, inbox, ctr = k5_context(ca)
     if slot != max_rows * LY.ROW_PACKS or tokens > max_rows:
+        _declined("fused_tail", f"k5 slot {slot}, max_rows {max_rows}")
         return None
     from aiter.dist.device_communicators.custom_all_reduce import _K5_AR_MAXIT, _lamport_aligned
 
@@ -370,4 +402,6 @@ def register_deferred_tail_launch() -> bool:
         )
         return False
     register_tail_launch(keep_gemm2, fused_tail)
+    global LAUNCH_REGISTERED
+    LAUNCH_REGISTERED = True
     return True

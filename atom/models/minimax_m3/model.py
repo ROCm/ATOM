@@ -704,6 +704,12 @@ def _register_ep_combine_tail() -> None:
 def _register_deferred_tail_launch() -> None:
     """gfx1250: GEMM2 + the deferred tail + the all-reduce in one launch (mono/gfx1250/moe_tail_ar); elsewhere,
     or without its kernels, the tail stays in the all-reduce as before (logged once)."""
+    if not envs.ATOM_M3_MOE_TAIL_LAUNCH:
+        _log_once(
+            "moe_tail_launch",
+            "MiniMax-M3: the one-launch MoE tail is switched off (ATOM_M3_MOE_TAIL_LAUNCH=0)",
+        )
+        return
     try:
         from atom.models.minimax_m3.mono.gfx1250.moe_tail_ar import (
             register_deferred_tail_launch,

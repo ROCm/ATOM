@@ -1209,6 +1209,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # launch (aiter `flydsl_aq1`) on the steps it serves. Default on; "0" keeps
     # production's two launches (the A/B arm of the launch alone).
     "ATOM_M3_AQ": lambda: _flag_env("ATOM_M3_AQ", "1"),
+    # MiniMax-M3 gfx1250 TP4 decode: the routed GEMM2, its deferred tail and the
+    # all-reduce that takes it as one launch (`mono/gfx1250/moe_tail_ar`), where
+    # this aiter's GEMM2 builder serves it. Default on; "0" keeps production's
+    # launches (and the MoE front then runs the shared down itself).
+    "ATOM_M3_MOE_TAIL_LAUNCH": lambda: _flag_env("ATOM_M3_MOE_TAIL_LAUNCH", "1"),
     # The kernel behind the MiniMax-M3 launch-A seam (a module of
     # `atom/models/minimax_m3/launch_a_kernels`): "mf" (default), "stage_o".
     "ATOM_M3_LAUNCH_A_KERNEL": lambda: (

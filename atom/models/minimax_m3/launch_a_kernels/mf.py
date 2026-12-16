@@ -155,9 +155,12 @@ def _register_shared_down(outs, dn) -> None:
     it: registered under the launch's shared output (the glue epilogue's addend), whose buffer is armed here,
     outside any capture. The launch then runs router + gate_up only (roles 3) and writes h / hs for it."""
     try:
-        from atom.models.minimax_m3.mono.gfx1250.moe_tail_ar import SHARED_DOWN, shared_down_table
+        from atom.models.minimax_m3.mono.gfx1250 import moe_tail_ar
     except ImportError:
         return
+    if not moe_tail_ar.LAUNCH_REGISTERED:
+        return  # no tail launch on this aiter (or switched off): the down stays in this launch (roles 7)
+    SHARED_DOWN, shared_down_table = moe_tail_ar.SHARED_DOWN, moe_tail_ar.shared_down_table
     if getattr(outs, "h", None) is None:
         return
     desc = (outs.h, outs.hs, dn.weight.data.view(torch.uint8), dn.weight_scale.data.view(torch.uint8))
