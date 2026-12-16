@@ -421,3 +421,68 @@ def test_client_remove_many_batches_or_falls_back_unforced():
     assert client.remove_many(["a", "b"]) == [store_client.OBJECT_HAS_LEASE] * 2
     assert native.calls == [("remove", "a", False), ("remove", "b", False)]
     assert client.stats()["failures"] == {"remove:OBJECT_HAS_LEASE(-706)": 2}
+
+
+# --- switch on, under a draft window -------------------------------------------
+
+
+def _draft_lookup(monkeypatch):
+    from atom.spec_decode.draft_window_geometry import DraftReadWindow
+
+    monkeypatch.setenv("ATOM_STORE_COEVICT_ORPHANS", "1")
+    cfg = SimpleNamespace(
+        store_masters=lambda: [StorePool(m, METADATA) for m in MASTERS[:2]],
+        local_hostname="10.0.0.2",
+    )
+    # 49-token prompt, 8-token chunks: a 24-token window reads chunks [3, 6).
+    lookup = scheduler_mod._StoreLookup(
+        cfg,
+        namespace=NAMESPACE,
+        world=2,
+        chunk_tokens=CHUNK,
+        draft_window=DraftReadWindow(window=24, read_page=8),
+        draft_ranks=range(1, 2),
+    )
+    for pool in lookup._pools:
+        pool.client = FakeClient()
+    return lookup
+
+
+def _draft_key_of(lookup, index, hashes):
+    [key] = lookup._draft_keys(hashes, range(index, index + 1))
+    return key
+
+
+def test_on_cuts_the_hit_at_a_missing_draft_object(monkeypatch, clock):
+    lookup = _draft_lookup(monkeypatch)
+    seq, hashes = _seq(49), _hashes(49)
+    draft = lookup._draft_range(seq, 6)
+    assert draft == range(3, 6)
+    _store(lookup, 0, 0, range(6))
+    _store(lookup, 1, 1, range(6))
+    # Rank 1 (the draft rank) holds the draft objects of chunks 3 and 5, not 4.
+    lookup._pools[1].client.objects.update(
+        _draft_key_of(lookup, i, hashes) for i in (3, 5)
+    )
+    assert lookup.lookup(seq) == 4 * CHUNK
+    leased = lookup._pools[1].client.leased
+    # The load's draft object in [d0, hit) is leased with the rank chunks.
+    assert _draft_key_of(lookup, 3, hashes) in leased
+    # Draft objects are never co-evicted.
+    assert all(
+        "/draft/" not in key
+        for pool in lookup._pools
+        for batch in pool.client.asked("remove")
+        for key in batch
+    )
+
+
+def test_on_a_full_draft_window_keeps_the_full_hit(monkeypatch, clock):
+    lookup = _draft_lookup(monkeypatch)
+    seq, hashes = _seq(49), _hashes(49)
+    _store(lookup, 0, 0, range(6))
+    _store(lookup, 1, 1, range(6))
+    lookup._pools[1].client.objects.update(
+        _draft_key_of(lookup, i, hashes) for i in range(3, 6)
+    )
+    assert lookup.lookup(seq) == 6 * CHUNK

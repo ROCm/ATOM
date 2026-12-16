@@ -224,7 +224,7 @@ class _StoreLookup(StoreLookupBase):
         images, image_keys = probe.keys(seq) if probe is not None else ([], [])
         if self._coevict:
             return self._lookup_coevict(
-                hashes, chunks, keys, images, image_keys, lookup_id, started
+                hashes, chunks, keys, images, image_keys, lookup_id, started, draft
             )
         merged = self._ask(keys + image_keys)
         if merged is None:
@@ -283,9 +283,15 @@ class _StoreLookup(StoreLookupBase):
         image_keys: list[str],
         lookup_id: str | None,
         started: float,
+        draft: range = range(0),
     ) -> int | None:
         """`lookup` with ``ATOM_STORE_COEVICT_ORPHANS``: no lease past the hit,
         and the rank objects past a truncated hit removed.
+
+        Under a draft window (`draft`, its keys after the rank keys in `keys`)
+        the hit is cut by the draft objects as in `lookup`, and the draft
+        objects the load reads, ``[d0, hit)``, are leased with the rank chunks.
+        Draft objects are never co-evicted: they age out in lease order.
 
         1. Every pool is asked for every chunk key with ``batch_probe_key``
            and no lease mode, which leaves the keys' lease deadlines -- the
@@ -358,20 +364,34 @@ class _StoreLookup(StoreLookupBase):
                 min(bound),
             )
             return None
-        hit_chunks = probe_hit
+        hit_chunks = self._gate_draft_rows(
+            lookup_id, draft, probe_hit, merged[self._world * chunks : len(keys)]
+        )
+        if hit_chunks is None:
+            return None
         image_codes = merged[len(keys) :]
         if use_probe:
-            # Lease what the load reads: every rank's chunks [0, hit).
-            lease_keys = self._rank_keys(hashes, 0, hit_chunks) + image_keys
+            # Lease what the load reads: every rank's chunks [0, hit), and the
+            # draft objects in [d0, hit).
+            lease_keys = (
+                self._rank_keys(hashes, 0, hit_chunks)
+                + self._draft_keys(hashes, range(draft.start, max(draft.start, hit_chunks)))
+                + image_keys
+            )
             leased = self._ask(lease_keys) if lease_keys else []
             if leased is None:
                 return None
             if hit_chunks:
-                hit_chunks = min(
-                    self._rank_prefixes(
-                        leased[: len(lease_keys) - len(image_keys)], hit_chunks
-                    )[0]
-                )
+                rank_keys = self._world * hit_chunks
+                hit_chunks = min(self._rank_prefixes(leased[:rank_keys], hit_chunks)[0])
+                if draft and hit_chunks > draft.start:
+                    # A draft object lost between the calls cuts the hit too.
+                    cut = self._draft_cut(
+                        range(draft.start, hit_chunks),
+                        hit_chunks,
+                        leased[rank_keys : len(lease_keys) - len(image_keys)],
+                    )
+                    hit_chunks = hit_chunks if cut is None else min(hit_chunks, cut)
             image_codes = leased[len(lease_keys) - len(image_keys) :]
         self._count_lookup(sum(present - probe_hit for present in held))
         # Every configured pool answered every key: a pool not asked, or one
