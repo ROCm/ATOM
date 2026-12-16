@@ -221,7 +221,7 @@ class PPEngineCoreProc(EngineCore):
     def _pp_head_step(self):
         launched = 0
         while len(self._in_flight) < self.pp_max_inflight:
-            if self._holds_small_launch():
+            if envs.ATOM_PP_COALESCE_SMALL and self._holds_small_launch():
                 break
             result = self.scheduler.schedule()
 
