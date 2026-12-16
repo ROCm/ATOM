@@ -1645,12 +1645,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_DECODE_INTERVAL": lambda: int(
         os.getenv("ATOM_PREFILL_DECODE_INTERVAL", "0")
     ),
-    # With an interval set and DP=1: the shorter interval armed instead after a
-    # prefill while at least two requests wait (capped at the interval), so a
-    # queue drains sooner. 0 (default) keeps one interval.
-    "ATOM_PREFILL_DECODE_INTERVAL_BUSY": lambda: int(
-        os.getenv("ATOM_PREFILL_DECODE_INTERVAL_BUSY", "0") or "0"
-    ),
     # Shortest-first admission: order the head of `waiting` by the prefill
     # tokens each request would compute; requests that own blocks and requests
     # waiting at least this many seconds keep their order ahead of the rest.

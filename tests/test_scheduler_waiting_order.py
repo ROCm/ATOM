@@ -19,7 +19,6 @@ from unittest import mock
 import pytest
 from conftest import MockConfig
 
-from atom.model_engine.prefill_delayer import PrefillDecision
 from atom.model_engine.prefill_order import (
     ARRIVAL_ORDER,
     ShortestFirstAdmission,
@@ -343,21 +342,6 @@ class TestPartialReserveCount:
         assert _reserve(sched, 100) == 0
 
 
-class _SpyDelayer:
-    is_local = True
-    max_queue_ms = None
-
-    def __init__(self):
-        self.kwargs = []
-
-    def protects_decode(self, running_decode_batch):
-        return False
-
-    def should_allow_prefill(self, prefillable, pending_tokens, **kwargs):
-        self.kwargs.append(kwargs)
-        return PrefillDecision(allow=True, prefillable_ranks=int(prefillable))
-
-
 SWITCHES = pytest.mark.parametrize("age_s,reserve", [(3.0, 0), (0.0, 128)])
 
 
@@ -487,24 +471,3 @@ def test_refuses_what_was_not_measured(age_s, reserve, setting, what):
     never run with the order."""
     with pytest.raises(ValueError, match=what):
         _choose(age_s, reserve, **setting)
-
-
-def test_the_delayer_sees_the_waiting_queue(seq_factory):
-    """The busy decode interval (ATOM_PREFILL_DECODE_INTERVAL_BUSY) reads the
-    queue length on the arming tick."""
-    sched = _sched(4096)
-    spy = _SpyDelayer()
-    sched.prefill_delayer = spy
-    _add(sched, _three(seq_factory))
-    sched.schedule()
-    assert spy.kwargs[-1]["queued_requests"] == 3
-
-
-def test_the_busy_queue_leaves_out_requests_a_drain_holds_back(seq_factory):
-    sched = _sched(4096)
-    spy = _SpyDelayer()
-    sched.prefill_delayer = spy
-    _add(sched, _three(seq_factory))
-    sched.admission_closed = True  # pause_generation(mode="drain")
-    sched.schedule()
-    assert spy.kwargs[-1]["queued_requests"] == 0
