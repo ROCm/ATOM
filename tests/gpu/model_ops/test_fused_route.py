@@ -210,3 +210,64 @@ def test_wider_steps_keep_the_separate_launches():
     route = fused_route.FusedRoute(layer, torch.zeros(EXPERTS, device="cuda"), SCALE)
     assert route.runs(torch.zeros(fused_route.MAX_ROWS, EXPERTS, device="cuda"))
     assert route(torch.zeros(fused_route.MAX_ROWS + 1, EXPERTS, device="cuda")) is None
+
+
+@pytest.mark.parametrize("flag", [1, 0, None])
+def test_record_flag(monkeypatch, flag):
+    """`RECORD_GATED`: with the monitor's record flag on (or no flag) the load is
+    the separate launches'; off, nothing is counted and the routes are the same."""
+    torch.manual_seed(7)
+    rows, rank = 64, 3
+    logits = (torch.randn(rows, EXPERTS, device="cuda") * 1.5).to(torch.bfloat16)
+    bias = (torch.randn(EXPERTS, device="cuda") * 0.05).float()
+    layer = _layer(rank, 0)
+    tables = _tables(True, True)
+    if flag is not None:
+        tables = eplb.EplbRouteTables(
+            **{
+                **tables.__dict__,
+                "record_on": torch.tensor([flag], dtype=torch.int32, device="cuda"),
+            }
+        )
+    dp = (EP, rank)
+    monkeypatch.setattr(eplb, "eplb_route_tables", lambda *_: tables)
+    monkeypatch.setattr(eplb, "_replica_spread", lambda gathered=False: dp)
+    monkeypatch.setattr(forward_context, "pass_scheduled_tokens_gpu", lambda _r: None)
+
+    w_ref, id_ref, load_ref = _reference(layer, bias, logits, None, tables, dp)
+    w, ids = fused_route.FusedRoute(layer, bias, SCALE)(logits)
+    torch.cuda.synchronize()
+    assert torch.equal(ids, id_ref.to(torch.int32))
+    assert torch.equal(w.view(torch.int32), w_ref.float().view(torch.int32))
+    if flag == 0:
+        assert int(tables.load.abs().sum()) == 0
+    else:
+        assert torch.equal(tables.load, load_ref)
+
+
+def test_a_captured_graph_follows_the_record_flag(monkeypatch):
+    rows, rank = 96, 1
+    logits = (torch.randn(rows, EXPERTS, device="cuda") * 1.5).to(torch.bfloat16)
+    bias = torch.zeros(EXPERTS, device="cuda")
+    layer = _layer(rank, 0)
+    base = _tables(True, True)
+    on = torch.ones(1, dtype=torch.int32, device="cuda")
+    tables = eplb.EplbRouteTables(**{**base.__dict__, "record_on": on})
+    monkeypatch.setattr(eplb, "eplb_route_tables", lambda *_: tables)
+    monkeypatch.setattr(eplb, "_replica_spread", lambda gathered=False: (EP, rank))
+    monkeypatch.setattr(forward_context, "pass_scheduled_tokens_gpu", lambda _r: None)
+    route = fused_route.FusedRoute(layer, bias, SCALE)
+    route(logits)  # compile outside the capture
+    torch.cuda.synchronize()
+    tables.load.zero_()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        route(logits)
+    counts = []
+    for value in (1, 0, 1):
+        on.fill_(value)
+        graph.replay()
+        torch.cuda.synchronize()
+        counts.append(int(tables.load.sum()))
+    per_pass = rows * TOP_K
+    assert counts == [per_pass, per_pass, 2 * per_pass]

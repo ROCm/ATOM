@@ -74,6 +74,7 @@ def _tables(experts, redundant, replicas, rank, record, flag):
             if record
             else None
         ),
+        recording=bool(record and flag),
     )
 
 
@@ -147,6 +148,9 @@ def test_routes_match_the_separate_launches(
 
     w_ref, id_ref, load_ref = _reference(logits, bias, num_valid, tables, top_k, dp)
     out = fused_route.PlacedTopk(_layer(experts, top_k), bias, SCALE)(logits)
+    if tables.recording and rows > fused_route.PLACED_RECORD_MAX_ROWS:
+        assert out is None  # the separate launches record a wide step
+        return
     assert out is not None
     w, ids = out
     torch.cuda.synchronize()

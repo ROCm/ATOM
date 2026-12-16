@@ -3610,6 +3610,9 @@ class EplbRouteTables:
     # [1] int32 the kernels read before they record (`ExpertLoadMonitor.
     # set_recording`); None: record whenever `load` is set.
     record_on: torch.Tensor | None = None
+    # The monitor's `recording` when the tables were read (host side, for a
+    # caller's choice of kernel; the kernels themselves read `record_on`).
+    recording: bool = True
 
 
 def eplb_route_tables(layer: Any, device: torch.device) -> EplbRouteTables | None:
@@ -3644,8 +3647,10 @@ def _route_tables(
     # RECORD is a compile-time constexpr -> cudagraph capture fixes it, no
     # per-step host branch; the device flag `record_on` turns the record off
     # at run time once the placement is frozen (`set_recording`).
-    load = placement.monitor.pass_count_buffer(layer_id, num_physical)
-    record_on = placement.monitor.record_flag() if load is not None else None
+    monitor = placement.monitor
+    load = monitor.pass_count_buffer(layer_id, num_physical)
+    record_on = monitor.record_flag() if load is not None else None
+    recording = load is not None and monitor.recording
     return EplbRouteTables(
         dispatch=dispatch,
         l2p=l2p,
@@ -3656,6 +3661,7 @@ def _route_tables(
         num_physical=num_physical,
         num_replicas=int(l2p.shape[-1]),
         record_on=record_on,
+        recording=recording,
     )
 
 

@@ -98,7 +98,7 @@ def _layer(moe, **overrides):
     return layer
 
 
-def _tables(eplb, record=True, flag=True, num_logical=384):
+def _tables(eplb, record=True, flag=True, num_logical=384, recording=True):
     return eplb.EplbRouteTables(
         dispatch=torch.zeros(num_logical, dtype=torch.int32),
         l2p=torch.zeros(num_logical, 2, dtype=torch.int32),
@@ -109,6 +109,7 @@ def _tables(eplb, record=True, flag=True, num_logical=384):
         num_physical=392,
         num_replicas=2,
         record_on=torch.ones(1, dtype=torch.int32) if record and flag else None,
+        recording=recording,
     )
 
 
@@ -227,11 +228,6 @@ def test_steps_it_does_not_take(fr_modules, fake_aiter, monkeypatch):
     route, _ = _route(fr_modules, monkeypatch, _tables(fr_modules.eplb))
     assert route(torch.zeros(2, 256, dtype=torch.bfloat16)) is None
     assert route(torch.zeros(384, dtype=torch.bfloat16)) is None
-    # Wider than the decode widths.
-    wide = fr_modules.module.PLACED_MAX_ROWS + 1
-    assert route(torch.zeros(wide, 384, dtype=torch.bfloat16)) is None
-    assert route(torch.zeros(wide - 1, 384, dtype=torch.bfloat16)) is not None
-    fake_aiter.calls.clear()
     # Tables of another expert count.
     route, _ = _route(
         fr_modules, monkeypatch, _tables(fr_modules.eplb, num_logical=385)
@@ -267,3 +263,19 @@ def test_first_route(fr_modules):
     route = first_route(refuses, takes, never)
     assert route("x") == "routes" and seen == ["refuses", "takes"]
     assert first_route(refuses, refuses)("x") is None
+
+
+@pytest.mark.parametrize(
+    "record, recording, widest",
+    [(True, True, 768), (True, False, 1024), (False, True, 1024)],
+)
+def test_row_caps(fr_modules, fake_aiter, monkeypatch, record, recording, widest):
+    """A step that may record: up to PLACED_RECORD_MAX_ROWS (its per-slot
+    atomics queue on hot experts); nothing to record (EPLB frozen, or no
+    buffer): up to PLACED_MAX_ROWS."""
+    module = fr_modules.module
+    assert (module.PLACED_RECORD_MAX_ROWS, module.PLACED_MAX_ROWS) == (768, 1024)
+    tables = _tables(fr_modules.eplb, record=record, recording=recording)
+    route, _ = _route(fr_modules, monkeypatch, tables)
+    assert route(torch.zeros(widest, 384, dtype=torch.bfloat16)) is not None
+    assert route(torch.zeros(widest + 1, 384, dtype=torch.bfloat16)) is None

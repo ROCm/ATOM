@@ -33,6 +33,7 @@ the rows before the experts.
 """
 
 from collections.abc import Callable
+from functools import cache
 
 import torch
 
@@ -335,11 +336,23 @@ class FusedRoute:
 
 # Widest step `PlacedTopk` takes. Its load record is one atomic a selected slot
 # (aiter's kernel runs a row a wave), which queue on hot experts while EPLB
-# learns: past the decode widths (MI355X, 384 experts: 7.5 vs 7.0 us at 1024
-# rows with the record on) the separate launches, whose record histograms a
-# block first, are cheaper. Once EPLB is frozen the record is off and the one
-# launch is the cheaper at every width.
+# learns: MI355X, 384 experts, 392 slots, us a layer against the separate
+# launches (whose record histograms a block first):
+#
+#   rows                  100   400   600  1024
+#   one launch, record   3.39  4.90  5.83  7.53
+#   one launch, frozen   2.85  3.02  3.16  3.22
+#   separate launches    5.88  6.17  6.37  7.04
+#
+# So a step that may record takes the one launch up to PLACED_RECORD_MAX_ROWS
+# (the widest decode graph of a 128-sequence, 5-token-draft batch), and a step
+# with nothing to record (EPLB frozen, or no record buffer) up to
+# PLACED_MAX_ROWS. The choice reads the monitor's host state when the step is
+# launched or captured: a graph captured while EPLB still learns keeps the
+# separate launches for its 769-1024 rows (correct, both paths read the record
+# flag on device, only not the cheaper one once frozen).
 PLACED_MAX_ROWS = 1024
+PLACED_RECORD_MAX_ROWS = 768
 
 
 class PlacedTopk:
@@ -464,6 +477,9 @@ class PlacedTopk:
         tables = eplb_route_tables(self.layer, device)
         if tables is None or tables.num_logical != self.num_experts:
             return None
+        records = tables.load is not None and tables.recording
+        if records and router_logits.shape[0] > PLACED_RECORD_MAX_ROWS:
+            return None
         _, placement_supported, topk_supported, sqrtsoftplus_topk = _aiter_placement()
         rows = router_logits.shape[0]
         ids = torch.empty((rows, self.top_k), dtype=torch.int32, device=device)
@@ -498,6 +514,7 @@ class PlacedTopk:
         return weights, ids
 
 
+@cache
 def _aiter_placement():
     """aiter's placed `sqrtsoftplus_topk` (`ExpertPlacement`,
     `expert_placement_supported`, `sqrtsoftplus_topk_supported`,
