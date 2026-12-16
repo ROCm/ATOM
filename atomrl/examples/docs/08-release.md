@@ -24,8 +24,9 @@ bash examples/run.sh 1                # run example 1 and judge it against §8.5
 ```
 
 The examples use 261125 by default. Section 8.4.2 also shows how to build
-from your checkout with the 261209b dependencies. To switch examples,
-change the final digit. `bash examples/run.sh suite --tier t1`
+from your checkout with the 261209b dependencies and AITER `9afd8548`.
+To switch examples, change the final digit.
+`bash examples/run.sh suite --tier t1`
 runs all eight one after another. `examples/run.sh` is the launcher for every example
 in this repository; [harness/README.md](../harness/README.md) describes it in full.
 
@@ -72,8 +73,9 @@ With the default 261125 image, `run.sh` mounts your AtomRL checkout, including
 Lumen. ATOM comes from the image unless you pass `--atom-src`.
 
 For new builds, [`release/versions.env`](../../release/versions.env) pins the
-261209b base and AITER revision. The build takes ATOM, AtomRL and Lumen
-from the current checkout and inherits MORI from the base image.
+261209b dependencies with AITER moved to `9afd8548` (ROCm/aiter#9702). The
+build updates the base image's AITER checkout in place, takes ATOM, AtomRL
+and Lumen from the current checkout, and inherits MORI from the base image.
 
 **Component sources when running with the default 261125 image**
 
@@ -294,8 +296,9 @@ Pull it:
 docker pull rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125
 ```
 
-For a local build, use the current checkout and the 261209b dependency pins
-in [`release/versions.env`](../../release/versions.env).
+For a local build, use the current checkout and the dependency pins in
+[`release/versions.env`](../../release/versions.env): those of 261209b, with
+AITER moved to `9afd8548`.
 
 ```bash
 git clone -b main https://github.com/ROCm/ATOM.git

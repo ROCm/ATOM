@@ -7,8 +7,9 @@
 
 images:
   # The examples use the published 261125 image by default. The local build
-  # uses the 261209b dependency pins and has its own tag. Select it with
-  # --image release=atomrl:release. Both images mount the AtomRL checkout.
+  # uses the 261209b dependency pins, with AITER moved to 9afd8548, and has
+  # its own tag. Select it with --image release=atomrl:release. Both images
+  # mount the AtomRL checkout.
   release:
     ref: rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125
     atomrl_mount: /opt/atomrl/ATOM/atomrl
