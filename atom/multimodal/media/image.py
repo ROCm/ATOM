@@ -37,3 +37,22 @@ def load_image(data: ImageItem, connector: MediaConnector) -> Image.Image:
     except OSError as exc:  # UnidentifiedImageError included
         raise ValueError("Invalid image data") from exc
     return image
+
+
+def over_white(image: Image.Image) -> Image.Image:
+    """``image`` in RGB, its transparency over white, for a processor that
+    would otherwise drop the alpha (HF's ``convert_to_rgb`` at transformers
+    5.16 is a plain ``convert("RGB")``, as is DeepSeek-V4.1's reference):
+    that shows the color under a transparent pixel, and on a scaled image,
+    whose partly transparent pixels carry their opaque content's color, dark
+    blots. This departs from those references for transparent images only.
+    A transparent color is read as Kimi-K3 reads it: a palette's, an 8-bit
+    gray or bilevel key; not an RGB or 16-bit one."""
+    from PIL import Image as PILImage
+
+    keyed = "transparency" in image.info and image.mode in ("1", "L", "P")
+    if image.mode in ("RGBA", "LA", "PA", "RGBa") or keyed:
+        rgba = image.convert("RGBA")
+        white = PILImage.new("RGBA", rgba.size, (255, 255, 255, 255))
+        return PILImage.alpha_composite(white, rgba).convert("RGB")
+    return image.convert("RGB")

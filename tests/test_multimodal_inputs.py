@@ -440,3 +440,46 @@ def test_kimi_rendered_prompt_reports_required_conversation_before_loading():
             "prompt",
             {"image": "unused.png"},
         )
+
+
+def test_qwen_and_minimax_put_transparency_over_white():
+    """Their HF processors drop the alpha (`convert_to_rgb` is a plain
+    `convert("RGB")`): the builders put it over white first, as DeepSeek-V4.1
+    does, so a transparent pixel is not read as the color under it."""
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from atom.models import qwen3_5_vl
+    from atom.models.minimax_m3 import image_processing as minimax
+
+    class Seen(Exception):
+        pass
+
+    def processor(placeholder):
+        class Processor:  # callable, as the HF processor is
+            chat_template = "t"
+
+            def apply_chat_template(self, *_args, **_kwargs):
+                return placeholder
+
+            def __call__(self, **kwargs):
+                raise Seen(kwargs["images"])
+
+        return Processor()
+
+    image_config = SimpleNamespace(
+        hf_config=SimpleNamespace(vision_config=object()),
+        sequence_parallel_size=1,
+        compilation_config=SimpleNamespace(cudagraph_mode=None),
+        enforce_eager=True,
+    )
+    clear = Image.new("RGBA", (4, 4), (0, 0, 0, 0))
+    for build, placeholder, config, prompt in (
+        (qwen3_5_vl.build_qwen_vl_inputs, "<|image_pad|>", None, "<|image_pad|>"),
+        (minimax.build_minimax_m3_inputs, minimax.IMAGE_TOKEN, image_config, []),
+    ):
+        with pytest.raises(Seen) as seen:
+            build(config, processor(placeholder), prompt, [clear], {})
+        [image] = seen.value.args[0]
+        assert image.mode == "RGB" and image.getpixel((0, 0)) == (255, 255, 255)

@@ -15,6 +15,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from atom.multimodal.media.image import over_white
+
 
 class Qwen3VisionPatchEmbed(nn.Module):
     def __init__(
@@ -439,6 +441,8 @@ def build_qwen_vl_inputs(
         raise ValueError(
             f"Prompt has {num_placeholders} image placeholders but {len(images)} images"
         )
+    # Transparency over white: the processor would drop the alpha.
+    images = [over_white(image) for image in images]
     processed = processor(text=[text], images=images, return_tensors="pt")
     return processed["input_ids"][0].tolist(), {
         "pixel_values": processed["pixel_values"],

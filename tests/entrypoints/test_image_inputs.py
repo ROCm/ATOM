@@ -337,7 +337,7 @@ def test_a_scaled_transparent_page_reads_right_composited_or_not():
     black, keeps the color under it for a processor that drops the alpha.
     Whether the transparency is a palette's, a gray or bilevel key, or an
     alpha band, near zero or at it."""
-    from atom.models.deepseek_v41.image_processing import _rgb
+    from atom.multimodal.media.image import over_white as _rgb
 
     page = Image.new("P", (100, 9000), 0)  # 0 transparent, over blue; 1 black
     page.putpalette([0, 128, 255, 0, 0, 0])
@@ -403,11 +403,13 @@ def test_an_image_at_the_many_images_limit_loads_as_sent():
 
 def test_low_detail_takes_a_16_bit_image():
     """A depth map or a scan: Pillow resizes no 16-bit mode as it stands. A
-    color key it had marks no scaled pixel any more, and is dropped."""
-    for transparency in (None, 1000):
+    color key it had is dropped: Kimi-K3 loses it (the others ignore it)."""
+    for transparency in (None, 0):
         out = io.BytesIO()
         kwargs = {} if transparency is None else {"transparency": transparency}
-        Image.new("I;16", (2048, 1024), 1000).save(out, format="PNG", **kwargs)
+        page = Image.new("I;16", (2048, 1024), 1000)
+        page.paste(0, (0, 0, 1024, 1024))  # what the key marks
+        page.save(out, format="PNG", **kwargs)
         [low] = _load(_image(_data_url(out.getvalue()), detail="low"))
         assert low.size == (512, 256) and "transparency" not in low.info
 

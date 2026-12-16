@@ -72,7 +72,7 @@ def test_transparency_is_put_over_white():
             preprocess_image(image, vision)[0], expected, rtol=0, atol=0
         )
     # Gray: with alpha, or an 8-bit gray or bilevel key; a 16-bit key is not
-    # one (Kimi-K3 does not apply it either).
+    # one, as for the HF processors.
     la = Image.new("LA", (64, 48), (0, 0))
     la.paste((90, 255), (8, 8, 40, 30))
     gray = Image.new("L", (64, 48), 0)

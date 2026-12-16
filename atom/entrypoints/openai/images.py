@@ -296,8 +296,9 @@ def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
         # Pillow resizes no 16-bit mode, and `1` and `P` only by dropping
         # rows: a scanned page's thin lines would vanish. A transparent color
         # (a palette's, an 8-bit gray or bilevel key) becomes alpha first: scaled, the
-        # key would no longer match the pixels it marked. An RGB or 16-bit key
-        # is one no processor applies (Kimi-K3, HF), so it is dropped instead.
+        # key would no longer match the pixels it marked. An RGB key, which no
+        # processor applies (Kimi-K3, HF), is dropped instead, and so is a
+        # 16-bit one: only Kimi-K3 applies it, to values clipped to 8 bits.
         if "transparency" in image.info and image.mode in ("1", "L", "P"):
             image = image.convert("RGBA")
         elif image.mode in ("1", "P") or image.mode.startswith("I;16"):
@@ -322,6 +323,8 @@ def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
         else:
             image.thumbnail((fit, fit))
             # A color key (RGB, 16-bit) no longer marks the pixels it did.
+            # shortcut: Kimi-K3 loses a scaled 16-bit page's key; send keyed
+            # 16-bit images through RGBA if one shows up.
             image.info.pop("transparency", None)
     return image
 

@@ -17,6 +17,8 @@ import numpy as np
 import torch
 from PIL import Image, ImageOps
 
+from atom.multimodal.media.image import over_white
+
 TEXT = -1
 IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(4)
 
@@ -89,25 +91,10 @@ def plan_image_grid(width: int, height: int, args):
     )
 
 
-def _rgb(image: Image.Image) -> Image.Image:
-    """``image`` in RGB, its transparency over white. The released reference
-    drops the alpha (``convert("RGB")``), showing the color under a transparent
-    pixel, and on a scaled image, whose partly transparent pixels carry their
-    opaque content's color, thicker dark edges: this departs from it for
-    transparent images only. A transparent color is read as Kimi-K3 reads it:
-    a palette's, an 8-bit gray or bilevel key; not an RGB or 16-bit key."""
-    keyed = "transparency" in image.info and image.mode in ("1", "L", "P")
-    if image.mode in ("RGBA", "LA", "PA", "RGBa") or keyed:
-        rgba = image.convert("RGBA")
-        white = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-        return Image.alpha_composite(white, rgba).convert("RGB")
-    return image.convert("RGB")
-
-
 def preprocess_image(image: Image.Image, args):
     """Load and transform one image record into ViT patches."""
     p = args.patch_size
-    image = _rgb(image)
+    image = over_white(image)
     n_llm_h, n_llm_w, best_height, best_width = plan_image_grid(
         image.width, image.height, args
     )

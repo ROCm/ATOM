@@ -10,6 +10,7 @@ model nor AITER to render a prompt.
 from typing import TYPE_CHECKING, Any
 
 from atom.model_engine.multimodal_runtime import multimodal_cache_seed
+from atom.multimodal.media.image import over_white
 
 if TYPE_CHECKING:
     from atom.config import Config
@@ -91,6 +92,8 @@ def build_minimax_m3_inputs(
         raise ValueError(
             f"Prompt has {num_placeholders} image placeholders but {len(images)} images"
         )
+    # Transparency over white: the processor would drop the alpha.
+    images = [over_white(image) for image in images]
     # The rendered template already carries its own BOS.
     processed = processor(
         text=[text], images=images, add_special_tokens=False, return_tensors="pt"
