@@ -159,6 +159,23 @@ def _resolve(schema, root: dict, budget: list[int]):
     return schema
 
 
+def _json_chars(value) -> int:
+    """About ``len(json.dumps(value))``, without recursing: a keyword no
+    check reads may nest deeper than json.dumps can follow."""
+    total, stack = 0, [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            total += 2 + 2 * len(node) + sum(len(json.dumps(k)) for k in node)
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            total += 2 + len(node)
+            stack.extend(node)
+        else:
+            total += len(json.dumps(node))
+    return total
+
+
 def _spend(budget: list[int], chars: int, kind: int = 0) -> None:
     """Take ``chars`` from the tools' grammar budget, refusing past it: kind 0
     the grammar's text, kind 1 the work on the way, targets copied and refs
@@ -455,7 +472,7 @@ def build_tool_call_grammar(
     """
     calls, rules = [], []
     # As the DSML grammar's: past this, the tools' grammar is refused.
-    budget = [max(_MIN_GRAMMAR_CHARS, 2 * len(json.dumps(functions)))] * 2
+    budget = [max(_MIN_GRAMMAR_CHARS, 2 * _json_chars(functions))] * 2
     for i, function in enumerate(functions):
         rule, call_rules = _call_rules(i, function, budget)
         calls.append(rule)

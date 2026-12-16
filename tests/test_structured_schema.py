@@ -242,7 +242,9 @@ def test_unbounded_conditionals_preserve_absence_and_type_semantics(guard):
 def test_a_schema_nested_past_the_recursion_limit_is_a_400():
     """A response format, a Responses `text.format` or a strict tool's
     parameters: each goes through these checks, which recurse per level."""
-    schema = json.loads('{"properties":{"a":' * 1500 + "{}" + "}}" * 1500)
+    schema: dict = {}
+    for _ in range(1500):  # not json.loads: that overflows on some interpreters
+        schema = {"properties": {"a": schema}}
     fmt = {"type": "json_schema", "name": "deep", "schema": schema}
     with pytest.raises(ValueError, match="nested too deep"):
         schema_from_format(fmt, responses=True)

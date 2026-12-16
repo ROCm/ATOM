@@ -850,6 +850,23 @@ def test_strict_tools_on_k3_are_still_refused():
     assert params.json_schema is None
 
 
+def nested_list(depth: int) -> list:
+    """A list ``depth`` deep, built without recursion: json.loads of it
+    overflows on some interpreters before any test runs."""
+    node: list = []
+    for _ in range(depth):
+        node = [node]
+    return node
+
+
+def nested_properties(depth: int) -> dict:
+    """``{"properties": {"a": ...}}`` ``depth`` deep, built without recursion."""
+    node: dict = {}
+    for _ in range(depth):
+        node = {"properties": {"a": node}}
+    return node
+
+
 UNREADABLE = [
     True,
     {"type": "object", "properties": []},
@@ -890,11 +907,9 @@ UNREADABLE = [
     # in the ones the safety walk reads.
     {
         "type": "object",
-        "properties": {
-            "a": {"type": "object", "x-meta": json.loads("[" * 3000 + "]" * 3000)}
-        },
+        "properties": {"a": {"type": "object", "x-meta": nested_list(3000)}},
     },
-    json.loads('{"properties":{"a":' * 1500 + "{}" + "}}" * 1500),
+    nested_properties(1500),
     # Each argument carries the definitions it reaches: a grammar past the
     # DSML grammar's limit is refused, not built on the event loop.
     # 3000 arguments over one 400-ref chain: each hop counts on the limit.
@@ -1000,7 +1015,8 @@ def test_tool_parameters_the_grammar_cannot_read_stay_unconstrained(
         # A ref 200000 segments long: its walk is linear in that, not quadratic.
         {"type": "object", "x-a": {"$ref": "#/" + "/" * 200000}},
         # A keyword no check reads, nested past Python's recursion limit.
-        {"type": "object", "x-meta": json.loads("[" * 3000 + "]" * 3000)},
+        # 10000 deep: past what json.dumps can follow, sizing the budget too.
+        {"type": "object", "x-meta": nested_list(10_000)},
     ],
 )
 def test_loose_tool_parameters_the_grammar_can_read_are_held(parameters, grammar_on):
