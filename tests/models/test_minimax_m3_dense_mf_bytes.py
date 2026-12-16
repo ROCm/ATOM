@@ -19,7 +19,14 @@ if not torch.cuda.is_available():
 gfx = pytest.importorskip("aiter.jit.utils.chip_info", exc_type=ImportError)
 if gfx.get_gfx() != "gfx1250":
     pytest.skip("DMF is gfx1250 only", allow_module_level=True)
-dmf = pytest.importorskip("atom.models.minimax_m3.mono.gfx1250.dmf", exc_type=ImportError)
+from atom.extensions import load_extensions  # noqa: E402
+from atom.model_ops import ext_kernels  # noqa: E402
+
+load_extensions()  # ATOM_EXTENSIONS names the extension that provides the launch
+try:
+    dmf = ext_kernels.load("minimax_m3.gfx1250.dmf")
+except ImportError:
+    pytest.skip("no extension provides the DMF launch", allow_module_level=True)
 
 from aiter.ops.flydsl.oproj_ar import flydsl_oproj_ar  # noqa: E402
 from aiter.ops.shuffle import shuffle_mxfp8_bpreshuffle_scale, shuffle_weight  # noqa: E402

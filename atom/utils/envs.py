@@ -1258,9 +1258,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Diagnostic: on eager calls, compare the MoE front launch's routes and shared
     # output with production's kernels on the same rows and log the counts.
     "ATOM_M3_MF_CHECK": lambda: _flag_env("ATOM_M3_MF_CHECK"),
-    # The kernel behind the MiniMax-M3 launch-A seam (a module of
-    # `atom/models/minimax_m3/launch_a_kernels`): "stage_o" (default: o_proj +
-    # all-reduce + norm, production's bytes) or "mf" (the MoE front: + router +
+    # The kernel behind the MiniMax-M3 launch-A seam: "stage_o" (default, a module
+    # of `atom/models/minimax_m3/launch_a_kernels`: o_proj + all-reduce + norm,
+    # production's bytes) or "mf" (an extension's, `atom/model_ops/ext_kernels.py`;
+    # without one the seam serves stage_o. The MoE front: + router +
     # shared expert; on the 12-08 rebase stack its greedy text differs from
     # production's and it wins only with the MoE tail launch behind it).
     "ATOM_M3_LAUNCH_A_KERNEL": lambda: (

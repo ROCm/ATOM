@@ -32,6 +32,7 @@ from transformers import PretrainedConfig
 
 from atom.config import Config, QuantizationConfig, get_current_atom_config
 from atom.distributed.indexer_cp import indexer_cp_enabled
+from atom.model_ops import ext_kernels
 from atom.model_ops import module_dispatch_ops as _module_dispatch_ops
 from atom.model_ops.attention_mha import (
     MiniMaxM3DenseAttentionImpl,
@@ -712,7 +713,7 @@ def _tail_route_ids(topk_ids: torch.Tensor):
     """Name the routed call's top-k ids to the MoE tail launch (`moe_tail_ar.route_ids`),
     where that launch is registered; nothing otherwise."""
     try:
-        from atom.models.minimax_m3.mono.gfx1250 import moe_tail_ar
+        moe_tail_ar = ext_kernels.load("minimax_m3.gfx1250.moe_tail_ar")
     except ImportError:
         moe_tail_ar = None
     if moe_tail_ar is None or not moe_tail_ar.LAUNCH_REGISTERED:
@@ -723,8 +724,9 @@ def _tail_route_ids(topk_ids: torch.Tensor):
 
 
 def _register_deferred_tail_launch() -> None:
-    """gfx1250: GEMM2 + the deferred tail + the all-reduce in one launch (mono/gfx1250/moe_tail_ar); elsewhere,
-    or without its kernels, the tail stays in the all-reduce as before (logged once)."""
+    """gfx1250: GEMM2 + the deferred tail + the all-reduce in one launch (an extension's ``moe_tail_ar``,
+    ``ext_kernels``); elsewhere, or without its kernels, the tail stays in the all-reduce as before (logged
+    once)."""
     if not envs.ATOM_M3_MOE_TAIL_LAUNCH:
         _log_once(
             "moe_tail_launch",
@@ -732,13 +734,11 @@ def _register_deferred_tail_launch() -> None:
         )
         return
     try:
-        from atom.models.minimax_m3.mono.gfx1250.moe_tail_ar import (
-            register_deferred_tail_launch,
-        )
-
+        moe_tail_ar = ext_kernels.load("minimax_m3.gfx1250.moe_tail_ar")
+        register_deferred_tail_launch = moe_tail_ar.register_deferred_tail_launch
         # the launch is built on aiter's grouped GEMM2 builder: an aiter whose
         # builder it was not written for must decline here, not at the first call
-        import atom.models.minimax_m3.mono.gfx1250.kernels.moe_tail_ar  # noqa: F401
+        ext_kernels.load("minimax_m3.gfx1250.kernels.moe_tail_ar")
     except (ImportError, AttributeError) as e:
         _log_once(
             "moe_tail_launch",
@@ -749,8 +749,6 @@ def _register_deferred_tail_launch() -> None:
         return
     if register_deferred_tail_launch():
         from atom.model_ops import moe as _moe_ops
-        from atom.models.minimax_m3.mono.gfx1250 import moe_tail_ar
-
 
         # where the launch stands against the shared expert's side stream
         join = envs.ATOM_M3_MOE_TAIL_JOIN
@@ -923,7 +921,7 @@ class MiniMaxM3MoE(nn.Module):
             # EP decode: the glue epilogue's scale + add go into MegaMoE's combine launch
             _register_ep_combine_tail()
         if self._tail_in_ar:
-            # gfx1250 TP4 decode: GEMM2 + this tail + the all-reduce in one launch (mono/gfx1250/moe_tail_ar)
+            # gfx1250 TP4 decode: GEMM2 + this tail + the all-reduce in one launch (an extension's ``moe_tail_ar``)
             _register_deferred_tail_launch()
         self._owner_layer = None
         # ATOM_MINIMAX_M3_EP_TAIL_NORM: set by the model when the next layer's input
@@ -1536,7 +1534,8 @@ class MiniMaxM3MoE(nn.Module):
             ):
                 return self.experts.forward_impl(x, None, routing=routing)
 
-        from atom.models.minimax_m3.launch_a_kernels.mf import shared_down_registry
+        # reached only after the extension's MF launch ran this layer's front
+        shared_down_registry = ext_kernels.load("minimax_m3.launch_a.mf").shared_down_registry
 
         before_add = None
         if front.shared.data_ptr() in shared_down_registry():

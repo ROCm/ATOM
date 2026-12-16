@@ -16,6 +16,7 @@ import weakref
 
 import torch
 
+from atom.model_ops import ext_kernels
 from atom.utils.custom_register import direct_register_custom_op
 
 logger = logging.getLogger("atom")
@@ -62,12 +63,17 @@ def _log_once(key, msg, *args):
         logger.info(msg, *args)
 
 
+def _dmf():
+    """The DMF launch wrapper an extension provides (``ext_kernels``); ImportError without one."""
+    return ext_kernels.load("minimax_m3.gfx1250.dmf")
+
+
 def available() -> bool:
     try:
-        from atom.models.minimax_m3.mono.gfx1250.dmf import flydsl_dmf  # noqa: F401
-
+        if not hasattr(_dmf(), "flydsl_dmf"):
+            return False
         # its kernel borrows helpers of aiter's grouped GEMM2: decline on an aiter without them
-        import atom.models.minimax_m3.mono.gfx1250.kernels.dmf  # noqa: F401
+        ext_kernels.load("minimax_m3.gfx1250.kernels.dmf")
     except (ImportError, AttributeError):
         return False
     return True
@@ -164,7 +170,7 @@ def _k5_gluon_mxfp8_route(residual: torch.Tensor, norm_w: torch.Tensor, mode: in
 def _mlp_takes(mlp) -> bool:
     """The MLP production runs as DMF's: MXFP8 input, native group-32 E4M3 gate_up [2 x inter, 6144] and down
     [6144, inter] (preshuffled, n32k4 scales), SwiGLU-OAI + MXFP8 between them, inter = DMF's."""
-    from atom.models.minimax_m3.mono.gfx1250.dmf import dmf_supported
+    dmf_supported = _dmf().dmf_supported
 
     from atom.models.minimax_m3 import model as m3
 
@@ -222,7 +228,7 @@ def _next_input_norm(seam):
 
 def _build(ar2):
     """The aiter build a table of this ``ar2`` runs (its scratch key): (gw, bq, dg, rd, ar2)."""
-    from atom.models.minimax_m3.mono.gfx1250 import dmf
+    dmf = _dmf()
 
     return (getattr(dmf, "GW", 1), 0, getattr(dmf, "DG", 1), getattr(dmf, "PR", 0), int(ar2))
 
@@ -235,7 +241,8 @@ def _table(seam):
         return None
     got = None
     if _mlp_takes(seam.mlp):
-        from atom.models.minimax_m3.mono.gfx1250.dmf import DmfOutputs, dmf_scratch, dmf_table
+        dmf = _dmf()
+        DmfOutputs, dmf_scratch, dmf_table = dmf.DmfOutputs, dmf.dmf_scratch, dmf.dmf_table
 
         gu, dn = seam.mlp.gate_up_proj, seam.mlp.down_proj
         dev = gu.weight.device
@@ -295,7 +302,7 @@ def _run(seam, x, x_scale, residual, norm_w, eps, mode):
     got = _table(seam)
     if got is None:
         return None
-    from atom.models.minimax_m3.mono.gfx1250.dmf import flydsl_dmf
+    flydsl_dmf = _dmf().flydsl_dmf
 
     tab, outs, _, nxt = got
     mlp = seam.mlp
@@ -337,7 +344,7 @@ def _aiter_has_ar2() -> bool:
     import inspect
 
     try:
-        from atom.models.minimax_m3.mono.gfx1250.dmf import flydsl_dmf
+        flydsl_dmf = _dmf().flydsl_dmf
     except ImportError:
         return False
     return "ar2" in inspect.signature(flydsl_dmf).parameters

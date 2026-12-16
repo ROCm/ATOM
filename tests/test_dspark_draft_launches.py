@@ -14,6 +14,7 @@ import pytest
 import torch
 
 from atom.model_ops import dspark_draft_mono as mono
+from atom.model_ops import ext_kernels
 
 
 def _fake_module(monkeypatch, name, **attrs):
@@ -50,6 +51,8 @@ def env(monkeypatch):
         monkeypatch, "aiter.jit.utils.chip_info", get_gfx_runtime=lambda: e.gfx
     )
     monkeypatch.setattr(mono, "_info", None)
+    # an extension provides the three kernel modules
+    monkeypatch.setattr(ext_kernels, "_MODULES", {name: name for name in mono._KERNELS})
     monkeypatch.setenv("ATOM_DSPARK_DRAFT_LAUNCHES", "1")
     return e
 
@@ -114,6 +117,12 @@ def test_other_layer_shapes_or_no_cache_keep_production(env):
 def test_the_flag_off_keeps_production(env, monkeypatch):
     monkeypatch.setenv("ATOM_DSPARK_DRAFT_LAUNCHES", "0")
     assert not mono.usable(_layer(), 8, _cache())
+
+
+def test_no_extension_keeps_production(env, monkeypatch):
+    monkeypatch.setattr(ext_kernels, "_MODULES", {})
+    assert not mono.usable(_layer(), 8, _cache())
+    assert not mono.pa_usable(64, 8, None, None)
 
 
 def test_another_k5_layout_keeps_production(env):

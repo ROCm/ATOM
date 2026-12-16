@@ -16,6 +16,7 @@ from aiter.ops.triton.unified_attention import unified_attention
 from torch import nn
 
 from atom.config import FP4_CACHE_DTYPES, get_current_atom_config
+from atom.model_ops import ext_kernels
 from atom.model_ops.base_attention import (
     PA_ASM_MAX_QUERY_GROUP_SIZE,
     cp_mha_gather_cache,
@@ -1726,7 +1727,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         ):
             return None
         try:
-            from atom.models.minimax_m3.mono.gfx1250.aq import aq1_supported
+            aq1_supported = ext_kernels.load("minimax_m3.gfx1250.aq").aq1_supported
         except ImportError:
             return None
         sm = self._sparse_metadata(get_forward_context())
@@ -1770,7 +1771,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         from atom.distributed.indexer_cp import candidate_mailbox
 
         try:
-            from atom.models.minimax_m3.mono.gfx1250.aq import aq_exchange_supported
+            aq_exchange_supported = ext_kernels.load(
+                "minimax_m3.gfx1250.aq"
+            ).aq_exchange_supported
         except ImportError:
             return None
         mailbox = candidate_mailbox()
@@ -1884,7 +1887,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             # One request's decode step under the indexer CP: the chain and this
             # rank's index scores in one launch (aiter flydsl_aq1, the same bytes);
             # _cp_index_topk_decode takes the scores instead of launching the scorer.
-            from atom.models.minimax_m3.mono.gfx1250.aq import flydsl_aq1
+            flydsl_aq1 = ext_kernels.load("minimax_m3.gfx1250.aq").flydsl_aq1
 
             decode_md, max_seq_len = aq1
             # full AQ: the candidate exchange in the same launch (its selection

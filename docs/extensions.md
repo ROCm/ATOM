@@ -43,6 +43,25 @@ core processes and a weight-cache daemon load none. An extension is controlled f
 outside ATOM over HTTP, not through a route it adds to the server, and must be
 installed on every node that runs a rank.
 
+## Kernel modules (`atom/model_ops/ext_kernels.py`)
+
+Some fused launches have their host hook in ATOM and their kernels in an extension: the
+FlyDSL kernel modules and the launch wrappers the hook calls. The extension names each
+module from `load()`:
+
+```python
+from atom.model_ops import ext_kernels
+
+ext_kernels.register("minimax_m3.gfx1250.aq", "mypackage.gfx1250.aq")  # an importable module
+```
+
+A hook imports one with `ext_kernels.load(name)` where it would import an aiter file, and
+declines on `ImportError` (no extension registered the name, or the module does not import
+on this aiter): production's path runs. Nothing is imported at registration. The names the
+hooks ask for are listed in the module's docstring (MiniMax-M3's gfx1250 decode launches
+and the DSpark draft launches). An extension that provides kernels sets a compile cache
+factor (below) from a digest of their sources: they run inside traced and captured ops.
+
 ## Keys
 
 The compile cache (`Config.compute_hash`) is keyed on an extension: it adds

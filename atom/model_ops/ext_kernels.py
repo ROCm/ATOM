@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""Kernel modules an extension provides (``docs/extensions.md``).
+
+The host hooks of some fused launches are ATOM's while the FlyDSL kernels and the
+launch wrappers they call are an out-of-tree package's. That package names each of
+its modules here from its ``load()`` (``register``); a hook imports one through
+``load`` and declines on ``ImportError``, as it does for an aiter file that is not
+there. An ATOM without such an extension runs production's path everywhere.
+
+The names the hooks ask for:
+
+* ``minimax_m3.launch_a.mf``: a launch-A kernel module (``launch_a.kernel``);
+* ``minimax_m3.gfx1250.aq``: the QKV chain + indexer-CP scores launch's wrapper
+  (``attention_mha``);
+* ``minimax_m3.gfx1250.dmf`` / ``minimax_m3.gfx1250.kernels.dmf``: a dense layer's
+  post-attention launch, wrapper and kernel (``dense_mf``);
+* ``minimax_m3.gfx1250.moe_tail_ar`` / ``minimax_m3.gfx1250.kernels.moe_tail_ar``:
+  the MoE tail launch, wrapper and kernel (``MiniMaxM3MoE``);
+* ``dspark_draft.pre`` / ``dspark_draft.post`` / ``dspark_draft.pa``: the DSpark draft
+  layer's launches (``dspark_draft_mono``).
+"""
+
+from __future__ import annotations
+
+import importlib
+from types import ModuleType
+
+_MODULES: dict[str, str] = {}  # the name a hook asks for -> the importable module
+
+
+def register(name: str, module: str) -> None:
+    """``module`` (an importable module name) serves the hook that asks for ``name``."""
+    _MODULES[name] = module
+
+
+def registered(*names: str) -> bool:
+    """Whether an extension registered every one of ``names``."""
+    for name in names:
+        if name not in _MODULES:
+            return False
+    return True
+
+
+def load(name: str) -> ModuleType:
+    """The module registered as ``name``. ImportError when no extension registered
+    one, or when it does not import (a kernel written for another aiter)."""
+    module = _MODULES.get(name)
+    if module is None:
+        raise ImportError(f"no extension provides {name!r} (docs/extensions.md)")
+    return importlib.import_module(module)

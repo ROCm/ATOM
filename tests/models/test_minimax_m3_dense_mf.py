@@ -11,12 +11,13 @@ import types
 import pytest
 import torch
 
+from atom.model_ops import ext_kernels
 from atom.models.minimax_m3 import dense_mf
 
 
 class _FakeDmf(types.ModuleType):
     def __init__(self):
-        super().__init__("atom.models.minimax_m3.mono.gfx1250.dmf")
+        super().__init__("fake_ext_dmf")
         self.tables = 0
         self.launches = []
 
@@ -86,7 +87,9 @@ def env(monkeypatch):
         sp_fused_allreduce_gemma_rms_norm=ar("sp_ar", False),
         sp_fused_allreduce_gemma_rms_norm_mxfp8_quant=ar("sp_ar_mxfp8", True),
     )
-    monkeypatch.setitem(sys.modules, "atom.models.minimax_m3.mono.gfx1250.dmf", fake)
+    # the DMF wrapper an extension registered
+    monkeypatch.setitem(sys.modules, fake.__name__, fake)
+    monkeypatch.setitem(ext_kernels._MODULES, "minimax_m3.gfx1250.dmf", fake.__name__)
     monkeypatch.setitem(
         sys.modules,
         "aiter.ops.flydsl.mxfp8_decode_gemm_gfx1250",

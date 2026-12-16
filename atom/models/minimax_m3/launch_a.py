@@ -12,7 +12,7 @@ fast o_proj) runs its post-attention part as one custom op, opaque to torch.comp
 Inside the op every call decides on the host, from shapes only (so every TP rank decides
 alike), between
 
-* the fused launch ("launch A", ``launch_a_kernels.<KERNEL>``): a decode step of one
+* the fused launch ("launch A", the kernel module ``KERNEL`` names): a decode step of one
   request x 8 rows (DSpark K=7) whose sparse PA launch the attention op deferred, with the
   k5 one-shot all-reduce as the path production takes for that all-reduce. The kernel runs
   the deferred PA, o_proj and the k5 all-reduce + residual + Gemma RMSNorm in one launch
@@ -25,9 +25,11 @@ gfx1250 PA launch is recorded instead of launched (its arguments are pointers an
 same ones the kernel then receives). A CUDA graph captures whatever the op launches, so a
 graph keeps the choice of its capture; the pointers in it are the graph's own buffers.
 
-Which kernel serves the seam is ``KERNEL`` (a module of ``launch_a_kernels``: ``available``,
+Which kernel serves the seam is ``KERNEL`` (a kernel module: ``available``,
 ``hosts(pa_traits)``, ``run(call)``); a new version of a launch is a new module, or new aiter
-files behind the same module.
+files behind the same module. ``stage_o`` is a module of ``launch_a_kernels`` (its kernel is
+aiter's); ``mf`` is an extension's (``ext_kernels``, ``minimax_m3.launch_a.mf``): without one
+the seam serves ``FALLBACK``.
 """
 
 from __future__ import annotations
@@ -39,15 +41,16 @@ import logging
 
 import torch
 
+from atom.model_ops import ext_kernels
 from atom.utils import envs
 from atom.utils.custom_register import direct_register_custom_op
 
 logger = logging.getLogger("atom")
 
-# launch_a_kernels.<KERNEL>: mf (MoE front, Stage O otherwise), stage_o, paop / atta (lose in TP4);
-# ATOM_M3_LAUNCH_A_KERNEL names another one (the A/B arm of the kernels)
+# The seam's kernel module: stage_o (launch_a_kernels), mf (an extension's: MoE front, Stage O otherwise),
+# paop / atta (lose in TP4); ATOM_M3_LAUNCH_A_KERNEL names another one (the A/B arm of the kernels)
 KERNEL = envs.ATOM_M3_LAUNCH_A_KERNEL
-FALLBACK = "stage_o"  # served when KERNEL's aiter files are missing
+FALLBACK = "stage_o"  # served when KERNEL is not provided or its aiter files are missing
 ROWS = 8  # one request of DSpark K=7
 HIDDEN = 6144
 
@@ -141,13 +144,22 @@ _S = {
 _SEAMS: dict[str, Seam] = {}
 
 
+def _kernel_module(name: str):
+    """``launch_a_kernels.<name>`` where ATOM has it, else the module an extension registered as
+    ``minimax_m3.launch_a.<name>``; ImportError when neither."""
+    try:
+        return importlib.import_module(f"atom.models.minimax_m3.launch_a_kernels.{name}")
+    except ModuleNotFoundError:
+        return ext_kernels.load(f"minimax_m3.launch_a.{name}")
+
+
 def kernel():
     """The kernel module behind the seam, or None when its aiter files are missing."""
     if _S["kernel"] is None:
         _S["kernel"] = False
         for name in (KERNEL, FALLBACK):
             try:
-                mod = importlib.import_module(f"atom.models.minimax_m3.launch_a_kernels.{name}")
+                mod = _kernel_module(name)
             except ImportError:
                 continue
             if mod.available():
