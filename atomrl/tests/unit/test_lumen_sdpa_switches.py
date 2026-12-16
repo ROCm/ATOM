@@ -200,6 +200,19 @@ def test_replace_and_asdict_round_trip(value):
     assert dataclasses.asdict(again)["hf_attn_patch"] == (value == "lumen")
 
 
+@pytest.mark.parametrize("spelling", ["Lumen", " lumen ", "LUMEN"])
+def test_explicit_sdpa_is_normalized_like_the_environment(hooks, spelling):
+    cfg = LumenConfig(scaling="none", sdpa=spelling)
+    assert cfg.sdpa == "lumen"
+    assert _outcome(hooks, sdpa=spelling) == MAIN[EQUIVALENT["lumen"]]
+
+
+@pytest.mark.parametrize("blank", ["", " "])
+def test_blank_explicit_sdpa_is_unset(hooks, blank):
+    assert LumenConfig(scaling="none", sdpa=blank).sdpa is None
+    assert _outcome(hooks, sdpa=blank) == MAIN[(None, None, None)]
+
+
 # --- LUMEN_SDPA ------------------------------------------------------------------------
 
 
@@ -227,10 +240,42 @@ def test_empty_environment_value_is_unset(hooks, monkeypatch):
     assert _outcome(hooks) == MAIN[(None, None, None)]
 
 
-def test_bad_environment_value_is_refused(monkeypatch):
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"hf_attn_patch": True},
+        {"dit_sdpa_efficient": True},
+        {"hf_attn_patch": True, "dit_sdpa_efficient": True},
+        {"sdpa": "torch"},
+    ],
+)
+def test_bad_environment_value_is_refused(monkeypatch, kwargs):
     monkeypatch.setenv(sw.ENV_SDPA, "dit")
     with pytest.raises(ValueError, match=sw.ENV_SDPA):
-        LumenConfig(scaling="none")
+        LumenConfig(scaling="none", **kwargs)
+
+
+@pytest.mark.parametrize("value", sw.SDPA_VALUES)
+def test_environment_value_is_not_kept_as_explicit(monkeypatch, value):
+    monkeypatch.setenv(sw.ENV_SDPA, value)
+    cfg = LumenConfig(scaling="none")
+    assert cfg.sdpa is None
+    again = dataclasses.replace(cfg, lora_rank=0)
+    assert again._sdpa_source == sw.SOURCE_ENV
+    assert (
+        again.hf_attn_patch,
+        again.dit_sdpa_efficient,
+        again.dit_sdpa_triton_forward,
+    ) == sw.SWITCHES[value]
+
+
+def test_replace_after_environment_follows_existing_switch_rules(monkeypatch):
+    # Megatron replaces the from_args config; turning on another switch afterwards
+    # is not an sdpa conflict, since sdpa was never set.
+    monkeypatch.setenv(sw.ENV_SDPA, "lumen")
+    cfg = dataclasses.replace(LumenConfig(scaling="none"), dit_sdpa_efficient=True)
+    assert (cfg.hf_attn_patch, cfg.dit_sdpa_efficient) == (True, True)
 
 
 # --- Logging ---------------------------------------------------------------------------
@@ -240,10 +285,48 @@ def _sdpa_lines(caplog):
     return [r.message for r in caplog.records if "Lumen SDPA" in r.message]
 
 
-def test_existing_switches_log_as_on_main(hooks, caplog):
+@pytest.mark.parametrize("combo", [c for c in MAIN if MAIN[c][0] != "error"])
+def test_existing_switches_log_as_on_main(hooks, caplog, combo):
     with caplog.at_level(logging.INFO, logger="atomrl.lumen.config"):
-        LumenConfig(scaling="none", hf_attn_patch=True).enable(torch.nn.Identity())
+        LumenConfig(scaling="none", **_kwargs(combo)).enable(torch.nn.Identity())
     assert _sdpa_lines(caplog) == []
+
+
+@pytest.mark.parametrize(
+    "kwargs, env, line",
+    [
+        ({"hf_attn_patch": True}, "lumen", f"sdpa=lumen (env {sw.ENV_SDPA})"),
+        (
+            {"hf_attn_patch": True},
+            "torch",
+            f"sdpa=lumen (existing switches; {sw.ENV_SDPA}=torch ignored)",
+        ),
+        (
+            {"hf_attn_patch": True, "dit_sdpa_efficient": True},
+            "lumen",
+            f"sdpa={sw.UNNAMED} (existing switches; {sw.ENV_SDPA}=lumen ignored)",
+        ),
+        ({}, "torch", f"sdpa=torch (env {sw.ENV_SDPA})"),
+    ],
+)
+def test_environment_with_existing_switches_logs(
+    hooks, caplog, monkeypatch, kwargs, env, line
+):
+    monkeypatch.setenv(sw.ENV_SDPA, env)
+    with caplog.at_level(logging.INFO, logger="atomrl.lumen.config"):
+        LumenConfig(scaling="none", **kwargs).enable(torch.nn.Identity())
+    assert _sdpa_lines(caplog) == [f"> Lumen SDPA: {line}"]
+
+
+@pytest.mark.parametrize("value", sw.SDPA_VALUES)
+def test_replace_after_environment_logs_the_environment(
+    hooks, caplog, monkeypatch, value
+):
+    monkeypatch.setenv(sw.ENV_SDPA, value)
+    cfg = dataclasses.replace(LumenConfig(scaling="none"), lora_rank=0)
+    with caplog.at_level(logging.INFO, logger="atomrl.lumen.config"):
+        cfg.enable(torch.nn.Identity())
+    assert _sdpa_lines(caplog) == [f"> Lumen SDPA: sdpa={value} (env {sw.ENV_SDPA})"]
 
 
 def test_sdpa_logs_its_value_and_source(hooks, caplog, monkeypatch):
@@ -275,6 +358,7 @@ def test_sdpa_logs_its_value_and_source(hooks, caplog, monkeypatch):
         ({"lumen_sdpa": "lumen"}, (True, None, None)),
         ({"lumen_sdpa": "triton_fwd"}, (None, True, True)),
         ({"lumen_sdpa": "lumen", "hf_attn_patch": True}, (True, None, None)),
+        ({"lumen_sdpa": ""}, (None, None, None)),
         # FSDP and Megatron parsers have none of these attributes
         ({"lumen_attn_backend": "aiter_asm_fp8"}, (None, None, None)),
         ({}, (None, None, None)),
@@ -435,3 +519,89 @@ def test_rl_lumen_config_matches_main(monkeypatch, env, fp8):
     (kwargs,) = built
     assert kwargs["hf_attn_patch"] is _main_rl_lumen_route(env)
     assert "sdpa" not in kwargs
+
+
+RL_SDPA_ENVS = [
+    ({sw.ENV_SDPA: "torch"}, False),
+    ({sw.ENV_SDPA: "lumen"}, True),
+    ({sw.ENV_SDPA: "torch", sw.ENV_DISABLE_HF_ATTN_PATCH: "1"}, False),
+    ({sw.ENV_SDPA: "lumen", sw.ENV_DISABLE_HF_ATTN_PATCH: "0"}, True),
+]
+
+RL_REFUSED_ENVS = [
+    {sw.ENV_SDPA: "lumen", sw.ENV_DISABLE_HF_ATTN_PATCH: "1"},
+    {sw.ENV_SDPA: "triton_fwd"},
+    {sw.ENV_SDPA: "torch_efficient"},
+    {sw.ENV_SDPA: "bogus"},
+]
+
+
+def _record_lumen_config(monkeypatch):
+    import atomrl.lumen.config as lumen_config
+
+    built = []
+
+    class Recorder:
+        def __init__(self, **kwargs):
+            built.append(kwargs)
+
+        def enable(self, model):
+            return None, model
+
+    monkeypatch.setattr(lumen_config, "LumenConfig", Recorder)
+    return built
+
+
+@pytest.mark.parametrize("env, lumen", RL_SDPA_ENVS)
+def test_rl_call_sites_follow_lumen_sdpa(monkeypatch, env, lumen):
+    fsdp_backend = pytest.importorskip("atomrl.engine.training.fsdp_backend")
+    transformers = pytest.importorskip("transformers")
+    monkeypatch.delenv("ATOMRL_CONSISTENT", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    patched = []
+    monkeypatch.setattr(
+        fsdp_backend, "_patch_hf_attention_with_lumen", lambda: patched.append(1)
+    )
+    monkeypatch.setattr(fsdp_backend, "_install_packing_attention", lambda: None)
+
+    def stop(*args, **kwargs):
+        raise _StopLoading
+
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", stop)
+    with pytest.raises(_StopLoading):
+        fsdp_backend._load_hf_model("unused")
+    assert bool(patched) is lumen
+
+    built = _record_lumen_config(monkeypatch)
+    fsdp_backend._apply_lumen_fp8(torch.nn.Linear(2, 2), {"lumen_norm": True})
+    (kwargs,) = built
+    assert kwargs["hf_attn_patch"] is lumen
+
+
+@pytest.mark.parametrize("env", RL_REFUSED_ENVS)
+def test_rl_refusals_are_not_swallowed(monkeypatch, env):
+    # TinyLM and models passed in from outside never go through _load_hf_model,
+    # so apply_lumen_optimizations must refuse on its own.
+    fsdp_backend = pytest.importorskip("atomrl.engine.training.fsdp_backend")
+    monkeypatch.delenv("ATOMRL_CONSISTENT", raising=False)
+    monkeypatch.delenv("ATOMRL_FP8_VIA_VERL", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    built = _record_lumen_config(monkeypatch)
+    backend = fsdp_backend.FSDP2Backend
+    tiny = backend.build_model("", {"use_tiny_lm": True})
+    for model in (tiny, torch.nn.Linear(2, 2)):
+        with pytest.raises(ValueError, match=sw.ENV_SDPA):
+            backend.apply_lumen_optimizations(model, {"lumen_norm": True})
+    assert built == []
+
+
+@pytest.mark.parametrize("value", sw.RL_SDPA_VALUES)
+def test_rl_lumen_sdpa_logs(hooks, caplog, monkeypatch, value):
+    # What _apply_lumen_fp8 builds under LUMEN_SDPA.
+    monkeypatch.setenv(sw.ENV_SDPA, value)
+    cfg = LumenConfig(scaling="none", hf_attn_patch=sw.rl_lumen_route())
+    with caplog.at_level(logging.INFO, logger="atomrl.lumen.config"):
+        cfg.enable(torch.nn.Identity())
+    assert _sdpa_lines(caplog) == [f"> Lumen SDPA: sdpa={value} (env {sw.ENV_SDPA})"]

@@ -194,9 +194,8 @@ class LumenConfig:
     lumen_norm: bool = False
 
     # -- Tier 2: Attention patching --
-    # torch | torch_efficient | triton_fwd | lumen (sdpa_switches); one name for
-    # hf_attn_patch / dit_sdpa_efficient / dit_sdpa_triton_forward, which it sets.
-    # None: those switches decide, else LUMEN_SDPA.
+    # sdpa: torch | torch_efficient | triton_fwd | lumen; sets hf_attn_patch /
+    # dit_sdpa_* (see sdpa_switches). None: those fields, then LUMEN_SDPA.
     sdpa: str | None = None
     hf_attn_patch: bool = False
 
@@ -266,8 +265,10 @@ class LumenConfig:
             self.dit_sdpa_triton_forward,
         )
         self._sdpa_source = source
+        # Only an explicit value is kept: a value from LUMEN_SDPA written back
+        # would read as explicit when dataclasses.replace reruns this.
+        self.sdpa = sdpa if source == sdpa_switches.SOURCE_EXPLICIT else None
         if sdpa is not None:
-            self.sdpa = sdpa
             (
                 self.hf_attn_patch,
                 self.dit_sdpa_efficient,
@@ -390,7 +391,12 @@ class LumenConfig:
             )
 
         if self._sdpa_source:
-            _rank0_print(f"> Lumen SDPA: sdpa={self.sdpa} ({self._sdpa_source})")
+            sdpa = sdpa_switches.implied(
+                self.hf_attn_patch,
+                self.dit_sdpa_efficient,
+                self.dit_sdpa_triton_forward,
+            )
+            _rank0_print(f"> Lumen SDPA: sdpa={sdpa or 'torch'} ({self._sdpa_source})")
 
         # 0a. FP8 param storage (replaces weight.data with FP8, freezes)
         fp8pm_mgr = None

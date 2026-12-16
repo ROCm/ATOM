@@ -351,16 +351,18 @@ def _apply_lumen_fp8(model: nn.Module, quant_config: dict[str, Any]) -> nn.Modul
             logger.exception("verl _maybe_apply_lumen delegation failed")
             return model
 
+    # Same rule as _load_hf_model (rl_lumen_route): the native Ray path runs a
+    # validated packed single-sequence pure-SDPA forward and installs its own
+    # packing attention wrapper. Letting Lumen re-patch SDPA on top corrupts the
+    # padded/packed attention layout (garbage logits -> exploding grad_norm /
+    # rollout_corr/kl). Keep FP8 *linear* + norm while leaving attention to
+    # the native forward unless the user explicitly opts into Lumen attention.
+    # Outside the try below, which logs and swallows errors: a bad LUMEN_SDPA
+    # must fail even for models that did not come from _load_hf_model.
+    hf_attn_patch = rl_lumen_route()
     try:
         from atomrl.lumen.config import LumenConfig
 
-        # Respect LUMEN_DISABLE_HF_ATTN_PATCH: the native Ray path runs a validated
-        # packed single-sequence pure-SDPA forward and installs its own packing
-        # attention wrapper. Letting Lumen re-patch SDPA on top corrupts the
-        # padded/packed attention layout (garbage logits -> exploding grad_norm /
-        # rollout_corr/kl). Keep FP8 *linear* + norm while leaving attention to
-        # the native forward unless the user explicitly opts into Lumen attention.
-        hf_attn_patch = rl_lumen_route()
         kwargs = {
             "fp8_param_manager": bool(fp8_pm),
             "lumen_norm": bool(lumen_norm),

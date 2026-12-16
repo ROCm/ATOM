@@ -16,8 +16,9 @@ switches, which keep working unchanged:
 * ``lumen``: every call on Lumen attention (``hf_attn_patch=True``).
 
 ``LumenConfig`` turns a value into those switches and then runs exactly the code
-path they always ran. An explicit value wins over ``LUMEN_SDPA``; setting ``sdpa``
-together with an existing switch that implies another value is an error.
+path they always ran. An explicit value wins; setting ``sdpa`` together with an
+existing switch that spells another value is an error. ``LUMEN_SDPA`` applies only
+when neither is set: it never overrides an existing switch that is on.
 
 Pure Python, so the RL engine can import it without AITER.
 """
@@ -42,24 +43,40 @@ SWITCHES = {
     "lumen": (True, False, False),
 }
 
+# implied() for switch combinations that no single value spells.
+UNNAMED = "unnamed"
+
+SOURCE_EXPLICIT = "explicit"
+SOURCE_ENV = f"env {ENV_SDPA}"
+
+
+def normalize(
+    value: str | None, choices: tuple[str, ...] = SDPA_VALUES, name: str = "sdpa"
+) -> str | None:
+    """``value`` stripped and lower-cased; ``None`` or blank is unset."""
+    if value is None or not str(value).strip():
+        return None
+    out = str(value).strip().lower()
+    if out not in choices:
+        raise ValueError(f"{name}={value!r} is not one of {', '.join(choices)}")
+    return out
+
 
 def env_sdpa(
-    choices=SDPA_VALUES, environ: Mapping[str, str] | None = None
+    choices: tuple[str, ...] = SDPA_VALUES,
+    environ: Mapping[str, str] | None = None,
 ) -> str | None:
-    """``LUMEN_SDPA`` if set and not empty, checked against ``choices``."""
+    """``LUMEN_SDPA`` if set and not blank, checked against ``choices``."""
     raw = (os.environ if environ is None else environ).get(ENV_SDPA)
-    if raw is None or not raw.strip():
-        return None
-    value = raw.strip().lower()
-    if value not in choices:
-        raise ValueError(f"{ENV_SDPA}={raw!r} is not one of {', '.join(choices)}")
-    return value
+    return normalize(raw, choices, ENV_SDPA)
 
 
-def implied(hf_attn_patch, dit_sdpa_efficient, dit_sdpa_triton_forward):
+def implied(
+    hf_attn_patch: bool, dit_sdpa_efficient: bool, dit_sdpa_triton_forward: bool
+) -> str | None:
     """The ``sdpa`` value the existing switches spell, ``None`` when none is on.
 
-    Returns ``""`` for combinations no single value spells (for instance
+    Returns ``UNNAMED`` for combinations no single value spells (for instance
     ``hf_attn_patch`` together with ``dit_sdpa_efficient``).
     """
     on = (bool(hf_attn_patch), bool(dit_sdpa_efficient), bool(dit_sdpa_triton_forward))
@@ -68,40 +85,40 @@ def implied(hf_attn_patch, dit_sdpa_efficient, dit_sdpa_triton_forward):
     for value, switches in SWITCHES.items():
         if switches == on:
             return value
-    return ""
+    return UNNAMED
 
 
 def resolve(
     sdpa: str | None,
-    hf_attn_patch,
-    dit_sdpa_efficient,
-    dit_sdpa_triton_forward,
+    hf_attn_patch: bool,
+    dit_sdpa_efficient: bool,
+    dit_sdpa_triton_forward: bool,
     environ: Mapping[str, str] | None = None,
 ) -> tuple[str | None, str]:
-    """``(sdpa, source)``; ``(None, "")`` when only the existing switches decide.
+    """``(sdpa, source)`` for ``LumenConfig``.
 
-    An explicit ``sdpa`` wins. Otherwise an existing switch that is on decides (the
-    environment does not override it); otherwise ``LUMEN_SDPA``.
+    ``sdpa`` is the value whose switches to apply, ``None`` to leave the existing
+    switches as they are. ``source`` is what to log, ``""`` for nothing: it is
+    empty whenever neither ``sdpa`` nor ``LUMEN_SDPA`` is set.
     """
+    sdpa = normalize(sdpa)
+    env = env_sdpa(environ=environ)
     current = implied(hf_attn_patch, dit_sdpa_efficient, dit_sdpa_triton_forward)
     if sdpa is not None:
-        if sdpa not in SDPA_VALUES:
-            raise ValueError(
-                f"sdpa must be one of {', '.join(SDPA_VALUES)}, not {sdpa!r}"
-            )
         if current is not None and current != sdpa:
             raise ValueError(
                 f"sdpa={sdpa!r} conflicts with hf_attn_patch={hf_attn_patch!r}, "
                 f"dit_sdpa_efficient={dit_sdpa_efficient!r}, "
                 f"dit_sdpa_triton_forward={dit_sdpa_triton_forward!r}"
             )
-        return sdpa, "explicit"
-    if current is not None:
+        return sdpa, SOURCE_EXPLICIT
+    if env is None:
         return None, ""
-    value = env_sdpa(environ=environ)
-    if value is not None:
-        return value, f"env {ENV_SDPA}"
-    return None, ""
+    if current is None:
+        return env, SOURCE_ENV
+    if current == env:
+        return None, SOURCE_ENV
+    return None, f"existing switches; {ENV_SDPA}={env} ignored"
 
 
 def rl_lumen_route(environ: Mapping[str, str] | None = None) -> bool:
