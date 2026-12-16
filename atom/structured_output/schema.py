@@ -110,7 +110,7 @@ def check_schema_safety(schema):
 # reads each schema once, linear in the tools' size.
 _RECURSION_BUDGET = 1 << 14
 # The lists the check reads entry by entry.
-_READ_LISTS = ("type", "required", "allOf", "anyOf", "oneOf", "prefixItems")
+_READ_LISTS = ("type", "required", "anyOf")
 
 
 class _BudgetSpent(Exception):
@@ -145,16 +145,18 @@ def _pointer(ref, root):
 def check_schema_terminates(schema, budget=None):
     """Refuse a schema that recursion leaves without a finite instance.
 
-    walle, the tool-schema validator the Kimi Vendor Verifier holds servers
-    to, refuses these: every schema reachable from the root (through
-    ``properties``, ``items``, ``prefixItems``, ``additionalProperties``,
-    ``allOf`` and ``$ref``) must have a finite instance, and of ``anyOf`` /
-    ``oneOf`` branches one must (only those are followed). Only a ``$ref``
-    cycle can fail this: an object needs its required, declared properties,
-    an array its first ``minItems`` items; any other value is finite. Other
-    contradictions (``minLength`` above ``maxLength``) are not refused, and a
-    ``$ref`` to an ``$anchor``, through an array index or past 4 KiB reads as
-    ending.
+    The rule of walle, the tool-schema validator the Kimi Vendor Verifier
+    holds servers to (``TraverseAndCheckRefs`` and ``checkRefTermination`` in
+    MoonshotAI/walle ``validator.go`` at 1c465b9), never stricter: every
+    schema reached from the root through ``properties`` (unless ``required``
+    is an empty list), ``items`` and ``anyOf`` branches that can end must
+    have a finite instance. Only a ``$ref`` cycle can fail this: a ``type``
+    besides object and array ends a schema first, an object needs its
+    required, declared properties, an array with a positive ``minItems`` its
+    ``items``, and of ``anyOf`` branches one must end; any other value is
+    finite. Other contradictions (``minLength`` above
+    ``maxLength``) are not refused, and a ``$ref`` to an ``$anchor``, through
+    an array index or past 4 KiB reads as ending.
     ``budget`` (`recursion_budget`) is shared by the request's schemas.
     """
     budget = recursion_budget() if budget is None else budget
@@ -233,17 +235,14 @@ def _unending_recursion(schema, budget):
         seen.add(id(node))
         if not finite(node, done, memo):
             return _path_text(path)
-        if isinstance(node.get("$ref"), str):
-            pending.append((targets[node["$ref"]], node["$ref"]))
-        for name, child in _dict(node, "properties").items():
-            pending.append((child, (path, "properties", name)))
-        for key in ("items", "additionalProperties"):
-            if key in node:
-                pending.append((node[key], (path, key)))
-        for key in ("prefixItems", "allOf", "anyOf", "oneOf"):
-            for i, child in enumerate(_list(node, key)):
-                if key in ("allOf", "prefixItems") or finite(child, done, memo):
-                    pending.append((child, (path, key, i)))
+        if node.get("required") != []:  # walle leaves these properties unchecked
+            for name, child in _dict(node, "properties").items():
+                pending.append((child, (path, "properties", name)))
+        if "items" in node:
+            pending.append((node["items"], (path, "items")))
+        for i, child in enumerate(_list(node, "anyOf")):
+            if finite(child, done, memo):
+                pending.append((child, (path, "anyOf", i)))
     return None
 
 
@@ -260,31 +259,32 @@ def _path_text(path):
 def _finite_instance(node, done, memo, targets, finite):
     """Whether ``node`` has a finite instance, its ``$ref``s ending where in
     ``done``."""
+    kinds = node.get("type")
+    kinds = [kinds] if isinstance(kinds, str) else kinds
+    if isinstance(kinds, list) and any(
+        isinstance(k, str) and k not in ("object", "array") for k in kinds
+    ):
+        return True  # as walle: a type besides object and array ends it first
     ref = node.get("$ref")
     target = targets.get(ref) if isinstance(ref, str) else None
     if isinstance(target, dict) and id(target) not in done:
         return False
-    if not all(finite(s, done, memo) for s in _list(node, "allOf")):
+    branches = _list(node, "anyOf")
+    if branches and not any(finite(s, done, memo) for s in branches):
         return False
-    for key in ("anyOf", "oneOf"):
-        branches = _list(node, key)
-        if branches and not any(finite(s, done, memo) for s in branches):
-            return False
     if "const" in node or "enum" in node:
         return True
-    kinds = node.get("type")
-    kinds = [kinds] if isinstance(kinds, str) else kinds
     if not isinstance(kinds, list):
-        # walle reads a typeless shape as its type; each shape is an
-        # alternative, so one that ends is enough.
+        # walle reads a typeless shape as its type (object first); here each
+        # shape is an alternative, so one that ends is enough.
         shapes = (
-            ("object", ("properties", "required")),
-            ("array", ("items", "prefixItems", "minItems")),
+            ("object", ("properties", "required", "additionalProperties")),
+            ("array", ("items", "prefixItems", "minItems", "maxItems")),
         )
         kinds = [kind for kind, keys in shapes if any(k in node for k in keys)]
-    properties, prefix = _dict(node, "properties"), _list(node, "prefixItems")
+    properties = _dict(node, "properties")
     least = node.get("minItems")
-    least = least if isinstance(least, (int, float)) and least > 0 else 0
+    least = isinstance(least, (int, float)) and least > 0
     for kind in dict.fromkeys(k for k in kinds if isinstance(k, str)) or ["any"]:
         if kind == "object":
             if all(
@@ -293,14 +293,11 @@ def _finite_instance(node, done, memo, targets, finite):
                 if isinstance(n, str) and n in properties
             ):
                 return True
-        elif kind == "array":
-            needed = prefix if least >= len(prefix) else prefix[: math.ceil(least)]
-            if all(finite(s, done, memo) for s in needed) and (
-                least <= len(prefix) or finite(node.get("items"), done, memo)
-            ):
+        elif kind == "array":  # walle reads `items`, not `prefixItems`
+            if not least or finite(node.get("items"), done, memo):
                 return True
         else:
-            return True
+            return True  # typeless without a container shape
     return False
 
 

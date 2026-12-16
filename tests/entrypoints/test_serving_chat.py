@@ -936,9 +936,6 @@ _UNENDING = {
         _ref("N"),
     ),
     # Not KVV's: the other ways a value must go through the loop.
-    "prefix_items_min_self": _needs(
-        {"L": {"type": "array", "prefixItems": [_ref("L")], "minItems": 1}}, _ref("L")
-    ),
     "items_past_the_prefix": _needs(
         {
             "L": {
@@ -950,51 +947,31 @@ _UNENDING = {
         },
         _ref("L"),
     ),
-    "one_of_only_the_loop": _needs(
-        {"Loop": _LOOP, "N": {"oneOf": [_ref("Loop")]}}, _ref("N")
-    ),
     "escaped_definition_name": _needs(
         {"a/b c~": _obj(["n"], n={"$ref": "#/$defs/a~1b%20c~0"})},
         {"$ref": "#/$defs/a~1b%20c~0"},
     ),
+    "items_past_a_short_prefix": _needs(
+        {
+            "L": {
+                "type": "array",
+                "prefixItems": [_STR],
+                "items": _ref("L"),
+                "minItems": 1,
+            }
+        },
+        _ref("L"),
+    ),
     "root_self_ref": _obj(["n"], n={"$ref": "#"}),
-    "typeless_prefix_items_cycle": _needs(
-        {"L": {"prefixItems": [_ref("L")], "minItems": 1}}, _ref("L")
-    ),
-    # Each member of an allOf must end, so a loop can run through one.
-    "loop_through_all_of": _needs(
-        {"N": {"allOf": [_obj(["next"], next=_ref("N"))]}}, _ref("N")
-    ),
-    # A loop the parameters can do without is still refused wherever the
-    # last walk reaches it.
+    # A loop the parameters can do without is still refused where walle
+    # walks: an optional property, `items`, an `anyOf` branch.
     "loop_via_items": {
         **_obj(xs={"type": "array", "items": _ref("Loop")}),
-        "$defs": {"Loop": _LOOP},
-    },
-    "loop_via_prefix_items": {
-        **_obj(xs={"type": "array", "prefixItems": [_ref("Loop")]}),
-        "$defs": {"Loop": _LOOP},
-    },
-    "loop_via_additional_properties": {
-        **_obj(),
-        "additionalProperties": _ref("Loop"),
-        "$defs": {"Loop": _LOOP},
-    },
-    "loop_via_all_of": {
-        "allOf": [_obj(node=_ref("Loop"))],
         "$defs": {"Loop": _LOOP},
     },
     "loop_via_a_finite_any_of_branch": {
         "anyOf": [_obj(node=_ref("Loop")), {"type": "null"}],
         "$defs": {"Loop": _LOOP},
-    },
-    "loop_via_a_finite_one_of_branch": {
-        "oneOf": [_obj(node=_ref("Loop")), {"type": "null"}],
-        "$defs": {"Loop": _LOOP},
-    },
-    "loop_via_a_ref_target": {
-        **_obj(node=_ref("Wrap")),
-        "$defs": {"Wrap": _obj(inner=_ref("Loop")), "Loop": _LOOP},
     },
     # Only a nested $id rebases refs; one at the root does not.
     "root_id": {
@@ -1052,17 +1029,6 @@ _ENDING = {
     "prefix_items_optional_self": _needs(
         {"L": {"type": "array", "prefixItems": [_ref("L")]}}, _ref("L")
     ),
-    "items_within_the_prefix": _needs(
-        {
-            "L": {
-                "type": "array",
-                "prefixItems": [_STR],
-                "items": _ref("L"),
-                "minItems": 1,
-            }
-        },
-        _ref("L"),
-    ),
     "one_of_null_escape": _needs(
         {"N": {"oneOf": [_obj(["next"], next=_ref("N")), {"type": "null"}]}}, _ref("N")
     ),
@@ -1077,7 +1043,8 @@ _ENDING = {
     "ref_past_4_kib": _needs(
         {"L" * 5000: _obj(["n"], n=_ref("L" * 5000))}, _ref("L" * 5000)
     ),
-    # A typeless schema of both shapes may be either: one that ends is enough.
+    # A typeless schema of both shapes may be either here, one that ends being
+    # enough (walle reads it as an object, so refuses the object loops).
     "typeless_object_shape_ends_an_array_loop": _needs(
         {"L": {"properties": {"a": _STR}, "minItems": 1, "items": _ref("L")}},
         _ref("L"),
@@ -1089,6 +1056,61 @@ _ENDING = {
         {"L": {**_obj(["n"], typed=False, n=_ref("L")), "prefixItems": [_STR]}},
         _ref("L"),
     ),
+    # walle admits these: its termination reads neither `allOf`, `oneOf` nor
+    # `prefixItems`, and it does not walk them, `additionalProperties`, a
+    # `$ref`'s target or `properties` beside `required: []`.
+    "prefix_items_min_self": _needs(
+        {"L": {"type": "array", "prefixItems": [_ref("L")], "minItems": 1}}, _ref("L")
+    ),
+    "one_of_only_the_loop": _needs(
+        {"Loop": _LOOP, "N": {"oneOf": [_ref("Loop")]}}, _ref("N")
+    ),
+    "typeless_prefix_items_cycle": _needs(
+        {"L": {"prefixItems": [_ref("L")], "minItems": 1}}, _ref("L")
+    ),
+    "loop_through_all_of": _needs(
+        {"N": {"allOf": [_obj(["next"], next=_ref("N"))]}}, _ref("N")
+    ),
+    "loop_via_prefix_items": {
+        **_obj(xs={"type": "array", "prefixItems": [_ref("Loop")]}),
+        "$defs": {"Loop": _LOOP},
+    },
+    "loop_via_additional_properties": {
+        **_obj(),
+        "additionalProperties": _ref("Loop"),
+        "$defs": {"Loop": _LOOP},
+    },
+    "loop_via_all_of": {
+        "allOf": [_obj(node=_ref("Loop"))],
+        "$defs": {"Loop": _LOOP},
+    },
+    "loop_via_a_finite_one_of_branch": {
+        "oneOf": [_obj(node=_ref("Loop")), {"type": "null"}],
+        "$defs": {"Loop": _LOOP},
+    },
+    "loop_via_a_ref_target": {
+        **_obj(node=_ref("Wrap")),
+        "$defs": {"Wrap": _obj(inner=_ref("Loop")), "Loop": _LOOP},
+    },
+    "typeless_additional_properties_shape": _needs(
+        {"L": {"additionalProperties": _STR, "minItems": 1, "items": _ref("L")}},
+        _ref("L"),
+    ),
+    # Here an anyOf branch that ends is enough; walle walks the other too.
+    "a_loop_in_an_any_of_branch_with_a_way_out": _obj(
+        x={"anyOf": [_ref("Loop"), {"type": "null"}]}
+    )
+    | {"$defs": {"Loop": _LOOP}},
+    # A scalar type ends a node before its $ref is read, as in walle.
+    "nullable_ref_to_a_loop": _needs(
+        {"N": {"type": ["object", "null"], "$ref": "#/$defs/Loop"}, "Loop": _LOOP},
+        _ref("N"),
+    ),
+    "required_empty_list": {
+        **_obj(node=_ref("Loop")),
+        "required": [],
+        "$defs": {"Loop": _LOOP},
+    },
     # A nested $id rebases the refs below it, which the check does not read.
     "nested_id": {
         **_obj(["n"], n=_ref("Node")),
@@ -1110,8 +1132,8 @@ _ENDING = {
 
 
 class TestToolParametersWithUnendingRecursion:
-    """The parameters walle refuses are a 400 at admission; the recursive ones
-    it accepts are admitted."""
+    """KVV's walle rejects are a 400 at admission; nothing walle admits is
+    refused."""
 
     @staticmethod
     def _tools(parameters):
