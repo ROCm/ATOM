@@ -11,6 +11,8 @@ blocks were held by stale images."""
 
 from types import SimpleNamespace
 
+import pytest
+
 from atom.model_engine.block_manager import BlockManager
 from atom.model_engine.block_pool import BlockPool
 from atom.model_engine.page_unit_checkpoint import (
@@ -29,10 +31,13 @@ def coordinator(units=40):
     return c
 
 
-def drop_superseded(c, chain_of):
+def drop_superseded(c, chain_of, restored_are_anchors=False):
     """Switch `ATOM_SCHED_DROP_SUPERSEDED_CKPT` on, as `BlockManager` does."""
     c.store.policy = SupersedePolicy(
-        c.store, chain_of, lambda s: getattr(s, "anchor_hash", -1)
+        c.store,
+        chain_of,
+        lambda s: getattr(s, "anchor_hash", -1),
+        restored_are_anchors=restored_are_anchors,
     )
 
 
@@ -63,18 +68,36 @@ def land(c, s, h):
     assert c.store.contains(h)
 
 
-def test_an_anchor_restored_from_the_tier_is_superseded_too():
-    """`adopt_units` publishes a loaded image READY without a store: it is an
-    earlier turn's anchor all the same, so a deeper landing releases it."""
+@pytest.mark.parametrize("restored_are_anchors", [True, False])
+def test_an_image_restored_from_the_tier(restored_are_anchors):
+    """`adopt_units` publishes a loaded image READY without a store. Where the
+    tier holds only anchors it is an earlier turn's anchor, and a deeper
+    landing releases it; where it may hold rungs it is kept."""
     c = coordinator()
     chain = [10, 11, 12, 13]
-    drop_superseded(c, lambda s: chain)
+    drop_superseded(c, lambda s: chain, restored_are_anchors)
     assert c.reserve_transfer_units("load-1") is not None
     assert c.adopt_transfer_units("load-1", 11)
     assert c.store.contains(11)
     land(c, seq(), 13)
-    assert not c.store.contains(11) and c.store.contains(13)
-    assert c.checkpoint_fates()["checkpoints_superseded"] == 1
+    assert c.store.contains(13)
+    assert c.store.contains(11) is not restored_are_anchors
+    assert c.checkpoint_fates()["checkpoints_superseded"] == int(restored_are_anchors)
+
+
+def test_the_block_manager_counts_restored_images_as_anchors_only_without_rungs(
+    monkeypatch,
+):
+    from test_state_checkpoint import PAGED_COPY_RUNTIME, ckpt_config
+
+    monkeypatch.setenv("ATOM_SCHED_DROP_SUPERSEDED_CKPT", "1")
+    for interval, demand, expected in ((-1, False, True), (-1, True, False)):
+        monkeypatch.setenv("ATOM_STATE_CHECKPOINT_DEMAND", "1" if demand else "0")
+        config = ckpt_config()
+        config.state_checkpoint_interval_tokens = interval
+        bm = BlockManager(config, state_runtime=PAGED_COPY_RUNTIME)
+        policy = bm.paged_state_checkpoints.store.policy
+        assert policy.restored_are_anchors is expected
 
 
 def test_off_keeps_every_image():

@@ -36,8 +36,18 @@ class SupersedePolicy:
     """The per-checkpoint state, counters and release algorithm of
     `ATOM_SCHED_DROP_SUPERSEDED_CKPT`."""
 
-    def __init__(self, store: PageUnitCheckpointStore, chain_of, anchor_of) -> None:
+    def __init__(
+        self,
+        store: PageUnitCheckpointStore,
+        chain_of,
+        anchor_of,
+        restored_are_anchors: bool = False,
+    ) -> None:
         self.store = store
+        # Whether an image loaded back from the CPU tier counts as an anchor
+        # (`on_adopted`): only when the tier can hold nothing but prompt-end
+        # anchors and decode images (no interval grid, no demand rung).
+        self.restored_are_anchors = restored_are_anchors
         # seq -> its full prompt-block hash chain (`BlockManager.full_prompt_chain`),
         # and seq -> the hash its prompt-end anchor is filed under
         # (`BlockManager.prompt_anchor_hash`).
@@ -131,13 +141,14 @@ class SupersedePolicy:
     def on_adopted(self, checkpoint_id: int) -> None:
         """`adopt_units` published `checkpoint_id` READY from the CPU tier.
 
-        A restored image is the resume point of the request that loaded it, an
-        earlier turn's anchor, so a deeper landing on its chain may release it
-        as it would the image before offload. The tier does not keep an image's
-        kind: a restored rung is treated the same (perf only: another session
-        forking there reloads it). Nothing was filed for it to supersede."""
-        self._anchors.add(checkpoint_id)
-        self.on_ready(checkpoint_id)
+        The tier does not keep an image's kind. Where it can hold only
+        prompt-end anchors (and decode images), a restored image is an earlier
+        turn's anchor, released by a deeper landing on its chain as it would
+        have been before offload. Otherwise it is kept: it may be a rung that
+        other sessions fork from, and releasing it would send each of them
+        back to the tier. Nothing was filed for it to supersede."""
+        if self.restored_are_anchors:
+            self._anchors.add(checkpoint_id)
 
     def on_ready(self, checkpoint_id: int) -> None:
         """`checkpoint_id` was just published READY."""

@@ -445,7 +445,12 @@ class BlockManager:
             if envs.ATOM_SCHED_DROP_SUPERSEDED_CKPT:
                 store = self.paged_state_checkpoints.store
                 store.policy = SupersedePolicy(
-                    store, self.full_prompt_chain, self.prompt_anchor_hash
+                    store,
+                    self.full_prompt_chain,
+                    self.prompt_anchor_hash,
+                    # No interval grid and no demand rung: the tier holds no rung.
+                    restored_are_anchors=self.state_checkpoint_interval_tokens <= 0
+                    and not self.state_checkpoint_demand,
                 )
         # The rolling state class: per-request slots plus a content index over
         # the free ones. A checkpoint IS a free slot whose content is still
