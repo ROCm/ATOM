@@ -3890,11 +3890,6 @@ class ModelRunner:
                         intermediate_tensors, recv_aux = self._pp_ipc_receiver().recv()
                     else:
                         intermediate_tensors = recv_intermediate_tensors()
-                    if rt_recv:
-                        # Host time blocked receiving the previous stage's
-                        # tensors; a wait the GPU does on a stream event is
-                        # not seen here (ATOM_PPTRACE times those).
-                        self._rt_recv_ms = (time.perf_counter() - rt_recv) * 1e3
                         # GLM-5.2 IndexShare: load prior rank's top-k for leading
                         # shared layers. Pop so compiled model sees only hidden_states.
                         recv_sparse = intermediate_tensors.tensors.pop(
@@ -3906,6 +3901,11 @@ class ModelRunner:
                         # DSpark aux hidden states from target layers on earlier
                         # stages. Popped for the same reason as the top-k above.
                         recv_aux = intermediate_tensors.tensors.pop(PP_AUX_KEY, None)
+                    if rt_recv:
+                        # Host time blocked receiving the previous stage's
+                        # tensors; a wait the GPU does on a stream event is
+                        # not seen here (ATOM_PPTRACE times those).
+                        self._rt_recv_ms = (time.perf_counter() - rt_recv) * 1e3
                     if self.pp_aux_relay is not None and pp_group.is_last_rank:
                         self.pp_aux_relay.absorb(recv_aux, self.drafter)
 
