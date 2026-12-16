@@ -298,11 +298,15 @@ def _probe_megatron(forward_step, model, iterators) -> int:
     for chunk in chunks:
         chunk.train()
     # Gradients stay enabled so activation checkpointing can run. The graph is
-    # dropped with the output; this pass never backpropagates or steps.
-    for _ in range(microbatches):
-        for chunk, iterator in zip(chunks, wrapped):
-            output = forward_step(iterator, chunk)
-            del output
+    # dropped with the output; this pass never backpropagates or steps. Attention
+    # CUDA graphs would record a runner per forward that never sees a backward.
+    from atomrl.lumen.models.megatron_cuda_graph import attention_graphs_paused
+
+    with attention_graphs_paused():
+        for _ in range(microbatches):
+            for chunk, iterator in zip(chunks, wrapped):
+                output = forward_step(iterator, chunk)
+                del output
     return microbatches
 
 
