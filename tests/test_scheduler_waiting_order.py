@@ -519,6 +519,22 @@ def test_runs_with_an_offload_connector(age_s, reserve):
             },
             "prefill/decode disaggregation",
         ),
+        (  # a nested `Multi`: the factory builds it, so it is walked as deep
+            {
+                "kv_transfer_config": {
+                    "kv_connector": "multi",
+                    "connectors": [
+                        {
+                            "kv_connector": "Multi",
+                            "connectors": [
+                                {"kv_connector": "mooncake", "kv_role": "kv_consumer"}
+                            ],
+                        }
+                    ],
+                }
+            },
+            "prefill/decode disaggregation",
+        ),
     ],
 )
 def test_refuses_what_was_not_measured(age_s, reserve, setting, what):
