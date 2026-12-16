@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797355385372,
+  "lastUpdate": 1797394000167,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -7102,6 +7102,48 @@ window.BENCHMARK_DATA = {
             "value": 0.8999,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49586601664 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612151512 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1547 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "103567126+valarLip@users.noreply.github.com",
+            "name": "Lingpeng Jin",
+            "username": "valarLip"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "feab9d729a116708ef7994b2358cdce40758c889",
+          "message": "ci(tests): split the unit tests into GPU, compile-only and CPU suites (#4514)\n\n## Summary\n\nATOM's unit tests become three suites by directory. None of them skips\nbecause a GPU or the kernel stack is missing:\n\n| Suite | Directory | Needs | Runner | CI |\n|---|---|---|---|---|\n| GPU | `tests/gpu/` | a GPU | `.github/scripts/run_gpu_unit_tests.sh`:\none pytest-xdist worker per GPU (the worker's `HIP_VISIBLE_DEVICES`);\n`run_gpu_unit_tests.sh multi_gpu` runs the `multi_gpu(n)` tests in one\nprocess | new `ATOM GPU Unit Test` workflow |\n| compile-only | `tests/compile_only/` | aiter / triton / FlyDSL, no\nvisible GPU | `.github/scripts/run_compile_only_unit_tests.sh`: 32\nworkers, `HIP_VISIBLE_DEVICES= ARCH=gfx950 FLYDSL_GPU_ARCH=gfx950\nGPU_ARCHS=gfx950 AITER_AOT_REPLAY=1 CU_NUM=256` | same job as the GPU\nsuite, in parallel with it |\n| CPU | the rest of `tests/` | neither (aiter / triton stand-ins) |\n`.github/scripts/run_unit_tests.sh`, now ignoring `tests/gpu` and\n`tests/compile_only`; `tests/unit_test_shard.py` shards the same files |\n`Pre Checkin`, as before |\n\n- `tests/gpu/conftest.py` fails a test where no GPU or no stack is\npresent. It owns two markers, registered in `pyproject.toml`:\n  - `arch(*names)` skips the test on another arch.\n  - `multi_gpu(n)` fails the test where fewer than n GPUs are visible.\n- `tests/compile_only/conftest.py` fails a test where the stack is\nmissing or a GPU is visible.\n- `atom-gpu-unit-test.yaml` runs on pushes to main and on non-fork PRs\nthat touch `atom/`, `tests/` or the runners. A self-hosted GPU runner\ndoes not run a fork's code.\n- Files that mixed CPU and GPU tests are split along the same line;\nshared helpers move to `tests/*_helpers.py`.\n- `require_gpu_stack` / `gpu_stack_import` and the skips they produced\nare gone.\n- Capability skips are gone as well: an older aiter, a missing kernel,\nor another GPU no longer skips a test. A test bound to an arch takes the\n`arch` marker naming the archs the capability serves and asserts the\ncapability there.\n- No lint suppression is added: the stack imports that replaced\n`require_gpu_stack` carry no `noqa`; the directory conftests check the\nstack.\n\n### Also in this PR\n\n- **review-pr**: two new rules, with `REVIEW.md`, `SKILL.md` and\n`references/maintainer-lens.md` updated to match.\n- K13 flags a test sitting in a suite its needs do not put it in, or\nskipping for a missing GPU, stack or capability.\n  - K12 flags a lint suppression.\n- **hi tests**: `tests/test_deepseek_v41_mono_hi_contract.py` moves to\n`tests/compile_only/` without its four ~60 s program cases; the CLI\n`python -m atom.models.deepseek_v41.mono.hi_contract` still checks them.\n`tests/models/deepseek_v41/test_mono_hi_bridge.py` and its reference are\nremoved.\n- **triton_topk_softmax**: a NaN logit counts as -inf, as aiter loads it\n(ROCm/aiter#8385). The ids now match aiter's on NaN rows too.\n- **benchmark bundle**:\n- One Python process (`atom/benchmarks/results/lifecycle.py`) owns the\ncollector, the phase's session and the packaging.\n- `benchmark_bundle.sh` becomes `benchmark_phase.sh`, which only runs\nthe phase.\n- **paths**: comments, docs and recipes point at the moved test paths.\n- **supervise_client.sh**: after a hang or fault it kills the client's\nprocess group, then returns only once no member of the group still runs\n(bounded, 5 s). Before, it waited for its own subshell alone, while the\nclient and `tee` (in the group, not its children) could still be running\nwhen it returned. `test_supervise_client.py`'s `_client_gone` caught\nthis on a loaded CI runner.\n\n## Test plan\n\nLocal results on an MI355X (gfx950) host:\n\n- [x] **CPU suite**, run the way CI runs it: a venv with CPU torch,\n`.[tracing,grpc,test]`, no aiter/triton, and the runner's ignore list.\n  - Result: 23496 passed, 3 failed.\n- The 3 failures are\n`test_deepseek_v41_mono_hi_gate::test_any_block_size_flag_takes_atoms_v41_page[16/64/256]`,\nfrom that local venv's `transformers` version string (`InvalidVersion\n'N/A'`).\n- Every remaining skip needs an optional library (vllm, lmcache,\nmooncake, mori umbp), an opt-in env or checkpoint\n(`ATOM_DSV41_REFERENCE` ...), or a parameter combination that cannot\noccur.\n- [x] **compile-only suite**, compile-only env, no visible GPU: 1796\npassed, 4 skipped. The skips are opt-in env or design skips.\n- [x] **GPU suite**: last full run on gfx950 over 8 GPUs, plus a run of\nthe 29 files whose skips became asserts / `arch` markers (1654 passed).\n- The skips left are `arch` markers for gfx942 / gfx1250 cases and the\n`ATOM_DSV41_REFERENCE` checkpoint tests.\n- The failures left come from the local image only: its aiter lacks\n`FusedAttentionTailPlan`, its torch lacks `shared_memory_per_block`, and\nits torch/triton pair breaks Inductor. They fail on this host without\nthe split too.\n- [x] `ruff check` on every changed file; `black --check`.\n- [x] review-pr's own tests: 845 passed.\n- [ ] First run of `ATOM GPU Unit Test` on the CI image. Only that image\nconfirms the GPU and compile-only suites end to end.\n- [ ] gfx942 / gfx1250 runners, if any: only they exercise the\n`arch`-marked cases for those archs.\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-16T11:04:04+08:00",
+          "tree_id": "afcfaf94ecdb10973ce2f085557ce2800e4890b0",
+          "url": "https://github.com/ROCm/ATOM/commit/feab9d729a116708ef7994b2358cdce40758c889"
+        },
+        "date": 1797393999066,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9462,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49706827058 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612151512 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9431 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8992,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49706827058 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612151512 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.119 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.9075,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49706827058 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612151512 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1918 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
