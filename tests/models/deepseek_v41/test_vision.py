@@ -53,56 +53,6 @@ def configs():
     return config, vision, args
 
 
-def test_transparency_is_put_over_white():
-    """A transparent pixel is white to the model, whether alpha is a band or a
-    palette's transparent color: dropping the alpha would show the color under
-    it, black where scaling left a pixel transparent through and through."""
-    _, vision, _ = configs()
-    rgba = Image.new("RGBA", (64, 48), (0, 0, 0, 0))
-    rgba.paste((200, 30, 30, 255), (8, 8, 40, 30))
-    palette = Image.new("P", (64, 48), 0)
-    palette.putpalette([0, 0, 0, 200, 30, 30])
-    palette.paste(1, (8, 8, 40, 30))
-    palette.info["transparency"] = 0
-    paletted = Image.new("PA", (64, 48), (0, 0))  # a palette with alpha
-    paletted.putpalette([0, 0, 0, 200, 30, 30])
-    paletted.paste((1, 255), (8, 8, 40, 30))
-    white = Image.new("RGB", (64, 48), (255, 255, 255))
-    white.paste((200, 30, 30), (8, 8, 40, 30))
-    expected = preprocess_image(white, vision)[0]
-    for image in (rgba, rgba.convert("RGBa"), palette, paletted):
-        torch.testing.assert_close(
-            preprocess_image(image, vision)[0], expected, rtol=0, atol=0
-        )
-    # Gray: with alpha, or an 8-bit gray or bilevel key; a 16-bit key is not
-    # one, as for the HF processors.
-    la = Image.new("LA", (64, 48), (0, 0))
-    la.paste((90, 255), (8, 8, 40, 30))
-    gray = Image.new("L", (64, 48), 0)
-    gray.paste(90, (8, 8, 40, 30))
-    gray.info["transparency"] = 0
-    bilevel = Image.new("1", (64, 48), 0)
-    bilevel.paste(1, (8, 8, 40, 30))
-    bilevel.info["transparency"] = 0
-    deep = Image.new("I;16", (64, 48), 0)
-    deep.info["transparency"] = 0
-    for image, ink in ((la, 90), (gray, 90), (bilevel, 255)):
-        white = Image.new("RGB", (64, 48), (255, 255, 255))
-        white.paste((ink, ink, ink), (8, 8, 40, 30))
-        torch.testing.assert_close(
-            preprocess_image(image, vision)[0],
-            preprocess_image(white, vision)[0],
-            rtol=0,
-            atol=0,
-        )
-    torch.testing.assert_close(
-        preprocess_image(deep, vision)[0],
-        preprocess_image(deep.convert("RGB"), vision)[0],
-        rtol=0,
-        atol=0,
-    )
-
-
 @pytest.mark.parametrize(
     "size", [(1, 1), (31, 517), (4000, 40), (400, 900), (999, 701), (2500, 2500)]
 )

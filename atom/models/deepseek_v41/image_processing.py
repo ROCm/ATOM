@@ -17,8 +17,6 @@ import numpy as np
 import torch
 from PIL import Image, ImageOps
 
-from atom.multimodal.media.image import over_white
-
 TEXT = -1
 IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(4)
 
@@ -94,7 +92,7 @@ def plan_image_grid(width: int, height: int, args):
 def preprocess_image(image: Image.Image, args):
     """Load and transform one image record into ViT patches."""
     p = args.patch_size
-    image = over_white(image)
+    image = image.convert("RGB")
     n_llm_h, n_llm_w, best_height, best_width = plan_image_grid(
         image.width, image.height, args
     )

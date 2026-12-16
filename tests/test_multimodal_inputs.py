@@ -442,44 +442,70 @@ def test_kimi_rendered_prompt_reports_required_conversation_before_loading():
         )
 
 
-def test_qwen_and_minimax_put_transparency_over_white():
-    """Their HF processors drop the alpha (`convert_to_rgb` is a plain
-    `convert("RGB")`): the builders put it over white first, as DeepSeek-V4.1
-    does, so a transparent pixel is not read as the color under it."""
-    from types import SimpleNamespace
-
+def test_transparency_is_put_over_white():
+    """A transparent pixel is white, whether alpha is a band or a palette's,
+    an 8-bit gray or bilevel key: dropping the alpha would show the color
+    under it. A 16-bit key is not one, as for the HF processors; an RGB image
+    is handed on as is."""
     from PIL import Image
 
-    from atom.models import qwen3_5_vl
-    from atom.models.minimax_m3 import image_processing as minimax
+    from atom.multimodal.media.image import over_white
 
-    class Seen(Exception):
-        pass
+    def page(mode, ground, ink, **info):
+        image = Image.new(mode, (8, 6), ground)
+        image.paste(ink, (2, 2, 6, 4))
+        image.info.update(info)
+        return image
 
-    def processor(placeholder):
-        class Processor:  # callable, as the HF processor is
-            chat_template = "t"
+    def white(ink):
+        return page("RGB", (255, 255, 255), ink).tobytes()
 
-            def apply_chat_template(self, *_args, **_kwargs):
-                return placeholder
+    red = (200, 30, 30)
+    rgba = page("RGBA", (0, 0, 0, 0), (*red, 255))
+    palette = page("P", 0, 1, transparency=0)
+    palette.putpalette([0, 0, 0, *red])
+    paletted = page("PA", (0, 0), (1, 255))
+    paletted.putpalette([0, 0, 0, *red])
+    for image, ink in (
+        (rgba, red),
+        (rgba.convert("RGBa"), red),
+        (palette, red),
+        (paletted, red),
+        (page("LA", (0, 0), (90, 255)), (90, 90, 90)),
+        (page("L", 0, 90, transparency=0), (90, 90, 90)),
+        (page("1", 0, 1, transparency=0), (255, 255, 255)),
+    ):
+        out = over_white(image)
+        assert (out.mode, out.tobytes()) == ("RGB", white(ink)), image.mode
+    deep = page("I;16", 0, 0, transparency=0)
+    assert over_white(deep).tobytes() == deep.convert("RGB").tobytes()
+    rgb = page("RGB", 0, red)
+    assert over_white(rgb) is rgb
 
-            def __call__(self, **kwargs):
-                raise Seen(kwargs["images"])
 
-        return Processor()
+def test_every_builder_but_kimi_reads_transparency_over_white(monkeypatch):
+    """Kimi-K3's processor composites over its own chessboard after its
+    resize; every other builder's processor would drop the alpha, so it is
+    handed the image over white: a registered one, or Qwen's fallback."""
+    from PIL import Image
 
-    image_config = SimpleNamespace(
-        hf_config=SimpleNamespace(vision_config=object()),
-        sequence_parallel_size=1,
-        compilation_config=SimpleNamespace(cudagraph_mode=None),
-        enforce_eager=True,
+    from atom.multimodal import processing, registry
+
+    seen = []
+
+    def builder(_config, _processor, _prompt, images, _kwargs, tools=None):
+        seen.extend(images)
+        return [], {}
+
+    monkeypatch.setattr(
+        processing, "get_multimodal_input_builder", lambda *_a, **_k: builder
     )
     clear = Image.new("RGBA", (4, 4), (0, 0, 0, 0))
-    for build, placeholder, config, prompt in (
-        (qwen3_5_vl.build_qwen_vl_inputs, "<|image_pad|>", None, "<|image_pad|>"),
-        (minimax.build_minimax_m3_inputs, minimax.IMAGE_TOKEN, image_config, []),
-    ):
-        with pytest.raises(Seen) as seen:
-            build(config, processor(placeholder), prompt, [clear], {})
-        [image] = seen.value.args[0]
-        assert image.mode == "RGB" and image.getpixel((0, 0)) == (255, 255, 255)
+    architectures = [*registry._MULTIMODAL_ARCH_TO_INPUT_BUILDER, "Qwen9Unknown"]
+    for architecture in architectures:
+        prepare_multimodal_inputs(
+            config(architecture), None, chat({"type": "image"}), {"image": clear}
+        )
+    read = {a: (i.mode, i.getpixel((0, 0))) for a, i in zip(architectures, seen)}
+    assert read.pop("KimiK3ForConditionalGeneration") == ("RGBA", (0, 0, 0, 0))
+    assert set(read.values()) == {("RGB", (255, 255, 255))}

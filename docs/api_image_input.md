@@ -33,10 +33,11 @@ rules is HTTP 400 before generation.
   of GiB.
 - **`detail`.** `low` downscales the image to fit 512x512; `high`, `original`
   and `auto` keep it as it is, within the side limit above.
-- **Transparency.** DeepSeek-V4.1, Qwen and MiniMax-M3 see a transparent
-  image over white, where their reference processors drop the alpha (and show
-  the color under it); Kimi-K3 composites it over its own chessboard. A
-  scaled image keeps its alpha as Pillow scales it, premultiplied.
+- **Transparency.** Every model but Kimi-K3 (DeepSeek-V4.1, Qwen,
+  MiniMax-M3) sees a transparent image over white, where its reference
+  processor drops the alpha (and shows the color under it); Kimi-K3
+  composites it over its own chessboard. A scaled image keeps its alpha as
+  Pillow scales it, premultiplied.
 - **Roles.** Images belong to `user` messages; in any other message they are
   refused.
 
