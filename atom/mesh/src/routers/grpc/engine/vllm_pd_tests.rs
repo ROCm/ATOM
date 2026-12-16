@@ -1175,3 +1175,53 @@ async fn pull_after_prefill_never_sends_decode_after_prefill_failed() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!((d.request_count(), d.abort_count()), (0, 0));
 }
+
+/// With `pull_after_prefill`, D's load counts its request, with the prompt's KV, as unsent
+/// while P runs (`dp_session`'s sent room), and as sent once D's leg is; without it,
+/// never as unsent.
+#[tokio::test]
+async fn pull_after_prefill_counts_decode_unsent_until_its_leg_is_sent() {
+    for pull in [false, true] {
+        let p = spawn_mock(Behavior::Prefill {
+            delay_ms: 200,
+            finish_reason: "length",
+        })
+        .await;
+        let d = spawn_mock(Behavior::Decode {
+            tokens: vec![1, 2],
+            delay_ms: 0,
+            then_hang: false,
+        })
+        .await;
+        let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+        let (pw, dw) = (prefill_worker(&p, bport), decode_worker(&d));
+        let pws = [pw.clone()];
+        let engine = if pull {
+            engine_pulling_after_prefill(&pws).await
+        } else {
+            engine_for(&pws).await
+        };
+
+        let plan = pair(&pw, &dw);
+        let run = tokio::spawn(async move {
+            let ctx = DispatchContext {
+                tokenizer: &MockTokenizer::new(),
+                headers: None,
+            };
+            let mut payload = payload(true);
+            let loads = PlanLoads::reserve(&plan, None).with_decode_kv_tokens(4);
+            let handle = engine.dispatch(&plan, loads, &mut payload, ctx).await?;
+            Ok::<_, EngineError>(collect(handle).await)
+        });
+        wait_until(|| p.request_count() == 1).await;
+        if pull {
+            assert_eq!((dw.load(), dw.kv_tokens(), dw.unsent()), (1, 4, (1, 4)));
+        } else {
+            // D was sent beside P; it may even have answered already.
+            assert_eq!(dw.unsent(), (0, 0));
+        }
+        let items = run.await.unwrap().unwrap();
+        assert_eq!(partial_ids(&items), vec![1, 2]);
+        assert_eq!((dw.load(), dw.kv_tokens(), dw.unsent()), (0, 0, (0, 0)));
+    }
+}
