@@ -58,8 +58,10 @@ def _response_info(batch: DataProto) -> dict[str, Tensor]:
 
 
 def _safe_stats(values: Tensor) -> dict[str, float]:
+    # Leave out what an empty selection does not define, so that the rank
+    # reduction averages it over the ranks that do, rather than adding a NaN.
     if values.numel() == 0:
-        return {"mean": float("nan"), "max": float("nan"), "min": float("nan")}
+        return {}
     return {
         "mean": values.mean().detach().item(),
         "max": values.max().detach().item(),
