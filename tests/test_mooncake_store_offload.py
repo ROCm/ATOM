@@ -6470,3 +6470,36 @@ def test_draft_window_split_logs_its_boot_line(cluster, draft_window, caplog):
         and "draft_ranks=[1]" in r.getMessage()
         for r in caplog.records
     )
+
+
+def test_traced_save_records_each_store_put(
+    cluster, make_worker, monkeypatch, tmp_path
+):
+    """ATOM_REQ_TRACE: every Store put of a save is one record with its start
+    (wall clock, as the step records), duration, keys and bytes."""
+    import importlib
+
+    from atom.observability import req_trace
+
+    monkeypatch.setenv("ATOM_REQ_TRACE", "1")
+    monkeypatch.setenv("ATOM_REQ_TRACE_DIR", str(tmp_path))
+    importlib.reload(req_trace)
+    try:
+        worker, _gpu = make_worker(save_slots=8)
+        before = time.time()
+        worker._do_save_req(_save_req(11, 40), producer_event="fence")
+        req_trace.flush()
+    finally:
+        monkeypatch.delenv("ATOM_REQ_TRACE")
+        importlib.reload(req_trace)
+    recs = [
+        json.loads(line)
+        for p in tmp_path.glob("req_*.jsonl")
+        for line in p.read_text().splitlines()
+    ]
+    puts = [r for r in recs if r["ev"] == "store_put"]
+    # 5 chunks in windows of 2 (as the untraced test above).
+    assert [r["n"] for r in puts] == [2, 2, 1]
+    for r in puts:
+        assert r["seq"] == 11 and r["nbytes"] == r["n"] * CHUNK_BYTES
+        assert before <= r["t0"] <= r["t"] and r["dur"] >= 0 and not r["draft"]

@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 import uuid
 from typing import Any
 
@@ -74,6 +75,7 @@ from atom.kv_transfer.offload.mooncake_store.scheduler import (
     require_monotonic_clock_id,
 )
 from atom.kv_transfer.offload.mooncake_store.taint import TaintMarker
+from atom.observability import req_trace
 from atom.spec_decode.draft_window_geometry import DraftReadWindow
 
 logger = logging.getLogger("atom")
@@ -346,6 +348,7 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
                 self._namespace, req.chunk_hashes, run.start, run.stop
             )
         clock = store_client.CallClock()
+        rt_t = time.time() if req_trace.ON else 0.0
         codes = client.put(
             keys,
             [slot.ptr for slot in slots],
@@ -353,7 +356,20 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
             group_ids=group_ids,
             tally="draft_" if draft else "",
         )
-        return codes, clock.seconds()
+        seconds = clock.seconds()
+        if rt_t:
+            # One Store put of a save, on this worker's timeline.
+            req_trace.ev_seq_id(
+                req.req_id,
+                "store_put",
+                t0=rt_t,
+                dur=seconds,
+                n=len(keys),
+                nbytes=(self._draft_chunk_bytes if draft else self._chunk_bytes)
+                * len(slots),
+                draft=draft,
+            )
+        return codes, seconds
 
     def _settle_put(
         self,

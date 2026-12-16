@@ -937,9 +937,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             "remote_slot_index": final_state_slot,
             "prefix_cache_hit_tokens": getattr(seq, "prefix_cache_hit_tokens", 0),
         }
-        if self.is_producer and (
-            draft_rows_from := self._draft_rows_from(seq)
-        ):
+        if self.is_producer and (draft_rows_from := self._draft_rows_from(seq)):
             # The decode marks its blocks below V (`register_received_prefix`).
             seq.kv_transfer_params_output["draft_rows_from"] = draft_rows_from
         logger.debug(
@@ -4784,6 +4782,7 @@ class MooncakeConnector(KVConnectorBase):
                 return None
             self._send_transfer.posted = True
             started = time.monotonic()
+            rt_t = time.time() if req_trace.ON else 0.0
             try:
                 ret = engine.batch_transfer_sync_write(
                     target,
@@ -4791,6 +4790,20 @@ class MooncakeConnector(KVConnectorBase):
                     dst_addrs[chunk_start:chunk_end],
                     sizes[chunk_start:chunk_end],
                 )
+                if rt_t:
+                    # One RDMA batch of a P->D send, on this worker's
+                    # timeline: when it started and how long it blocked.
+                    req_trace.ev_seq_id(
+                        None,
+                        "p_rdma",
+                        req=str(req_id),
+                        t0=rt_t,
+                        dur=time.monotonic() - started,
+                        n=chunk_end - chunk_start,
+                        nbytes=int(sum(sizes[chunk_start:chunk_end])),
+                        label=str(label),
+                        ret=ret,
+                    )
             except Exception:
                 logger.exception(
                     "[PRODUCER] %s RDMA chunk FAILED for req %s → %s "

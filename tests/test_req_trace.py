@@ -44,6 +44,9 @@ def records(tmp_path):
 def test_off_installs_nothing(tmp_path, monkeypatch):
     monkeypatch.delenv("ATOM_REQ_TRACE", raising=False)
     monkeypatch.setenv("ATOM_REQ_TRACE_DIR", str(tmp_path))
+    # A writer started by an earlier traced test in this process (a daemon
+    # thread, never stopped) is not this module's.
+    writers = {t for t in threading.enumerate() if t.name == "atom-req-trace"}
     mod = importlib.reload(req_trace)
     assert not mod.ON
     for hook in (mod.ev, mod.ev_seq_id, mod.ev_xfer, mod.step, mod.defer):
@@ -53,7 +56,7 @@ def test_off_installs_nothing(tmp_path, monkeypatch):
     mod.defer(seq, "pd_admission")
     assert not hasattr(seq, "_req_trace_defer")
     assert mod._state["thread"] is None
-    assert not any(t.name == "atom-req-trace" for t in threading.enumerate())
+    assert {t for t in threading.enumerate() if t.name == "atom-req-trace"} == writers
     assert list(tmp_path.iterdir()) == []
 
 

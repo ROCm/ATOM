@@ -68,6 +68,10 @@ One JSON object per line:
 | `step` (`dur`, `n_pre`, `tok_pre`, `n_dec`, `tok`, `waiting`, `running`, `inflight`) | engine core (every PP stage) | one forward call and its duration |
 | `stepx` (`sched`, `conn`, `poll`, `post`, `sync`) | engine core, after a step's postprocess | host ms of the step outside the forward call: `schedule()`, the connector RPC, the KV progress poll, postprocess + output, and the DP state sync before it |
 | `rfwd` (`rank`, `rows`, `prep`, `run`, `draft`, `post`, `wait`, `recv`) | model runner worker | host ms inside the runner's forward: inputs, model launch / graph replay, draft K/V, head + sampling + verify + propose + output hand-off; `wait` the part of it blocked on the previous step's sampled ids (the GPU), `recv` (PP stages after the first) the part blocked receiving the previous stage's tensors |
+| `p_rdma` (`t0`, `dur`, `n`, `nbytes`, `label`, `ret`; `req` is the connector request id) | P KV worker (in-process sender or send process) | one RDMA batch of a P->D send: started at `t0`, blocked `dur` s in `batch_transfer_sync_write` |
+| `store_put` (`t0`, `dur`, `n`, `nbytes`, `draft`; `seq` is the save's request id) | Store offload worker | one Mooncake Store put of a save window |
+| `pp_report` (`t0`, `dur`, `n`) | engine core, last PP stage | completions reported to the head: the wait for deferred sampled ids (`pp_collect_output`) plus the send |
+| `pp_kvpoll` (`t0`, `dur`, `sent`) | engine core, PP stages after the first | KV status poll (workers' aggregation) and its report to the head; recorded only when it sent a report or took >= 1 ms |
 | `core_gap` / `mgr_gap` / `http_gap` (`gap`) | engine core output / API process receive / SSE frame | a request's consecutive stream outputs at that layer were `gap` s apart (>= `ATOM_REQ_TRACE_GAP_MS`) |
 | `outs` (`core`, `mgr`, `http`) | each process, every flush | stream outputs seen per layer since the last record |
 
@@ -129,5 +133,10 @@ It prints:
   waiting for the stage before it, so it is not that stage's compute: use
   `rfwd.recv` for the host-side receive wait, and ATOM_PPTRACE (per-stage GPU
   events) for the compute and any wait the GPU does on a stream event.
+  On the last stage, line `step` up with `pp_report`, `pp_kvpoll`, `p_rdma`
+  and `store_put` (all `time.time()`; span start `t0`, end `t0 + dur`) to see
+  which of sampling, KV status, the P->D send or a Store put overlapped a
+  stall. `p_rdma` / `store_put` come from worker threads, so a long span there
+  that coincides with a long `step` points at contention in that process.
 - **Step duration** is the engine's forward call. With asynchronous scheduling it
   is the time the call blocked, not the GPU time.

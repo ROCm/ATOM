@@ -3328,3 +3328,82 @@ def test_a_tp1_producer_slot_is_the_head_split_regions_k_times_wider():
     # A producer that predates the field publishes no TP: read as equal.
     assert mc.MooncakeAgentMetadata(engine_id="p", rpc_port=1).tp_size is None
     assert mc.producer_slot_bps(mine, segments, replicated, 4, None) == mine
+
+
+@pytest.fixture
+def pp3_trace(monkeypatch, tmp_path):
+    """ATOM_REQ_TRACE on, writing under tmp_path; off again afterwards."""
+    import importlib
+    import json
+
+    from atom.observability import req_trace
+
+    monkeypatch.setenv("ATOM_REQ_TRACE", "1")
+    monkeypatch.setenv("ATOM_REQ_TRACE_DIR", str(tmp_path))
+    importlib.reload(req_trace)
+
+    def records(event):
+        req_trace.flush()
+        out = []
+        for p in tmp_path.glob("req_*.jsonl"):
+            out += [json.loads(line) for line in p.read_text().splitlines()]
+        return [r for r in out if r["ev"] == event]
+
+    yield records
+    monkeypatch.delenv("ATOM_REQ_TRACE")
+    importlib.reload(req_trace)
+
+
+def test_traced_rdma_write_records_each_batch_on_the_step_timeline(pp3_trace):
+    """A P->D send's RDMA batches: start (wall clock, as step records), how
+    long each blocked, entries and bytes, and Mooncake's return code."""
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    conn = object.__new__(mc.MooncakeConnector)
+    conn._MAX_RDMA_ENTRIES_PER_BATCH = 2
+    engine = MagicMock()
+    engine.batch_transfer_sync_write.return_value = 0
+    before = time.time()
+    assert conn._rdma_write(
+        "consumer:1", [1, 2, 3], [4, 5, 6], [10, 20, 30], "r7", "block", engine=engine
+    )
+    recs = pp3_trace("p_rdma")
+    assert [(r["n"], r["nbytes"]) for r in recs] == [(2, 30), (1, 30)]
+    for r in recs:
+        assert r["req"] == "r7" and r["label"] == "block" and r["ret"] == 0
+        assert before <= r["t0"] <= r["t"] and r["dur"] >= 0
+
+
+def test_traced_last_stage_records_report_and_kv_poll(pp3_trace):
+    """pp3: the sampled-ids wait + completion send, and each KV status poll
+    that sent a report or took at least 1 ms (idle polls are not recorded)."""
+    PPEngineCoreProc = _pp_engine_core_cls()
+    stage = _downstream_stage(kv_transfer_enabled=True)
+    batch = MagicMock(req_ids=["a"])
+    batch.produces_output.return_value = True
+    stage.runner_mgr.call_func.return_value = "ids"
+    PPEngineCoreProc._report_last_stage(stage, deque([(batch, "deferred")]))
+    PPEngineCoreProc._report_last_stage(stage, deque())
+    (report,) = pp3_trace("pp_report")
+    assert report["n"] == 1 and report["t0"] <= report["t"] and report["dur"] >= 0
+    stage.pp_transport.send_completion.assert_called_once_with(["a"], "ids")
+
+    kv = MagicMock()
+    kv.is_empty.return_value = False
+    stage.runner_mgr.call_func_with_aggregation.side_effect = [kv, None]
+    PPEngineCoreProc._poll_and_send_kv_status(stage)
+    PPEngineCoreProc._poll_and_send_kv_status(stage)
+    (poll,) = pp3_trace("pp_kvpoll")
+    assert poll["sent"] is True
+    stage.pp_transport.send_kv_status.assert_called_once_with(kv)
+
+
+def test_untraced_last_stage_records_nothing(tmp_path, monkeypatch):
+    monkeypatch.setenv("ATOM_REQ_TRACE_DIR", str(tmp_path))
+    PPEngineCoreProc = _pp_engine_core_cls()
+    stage = _downstream_stage(kv_transfer_enabled=True)
+    stage.runner_mgr.call_func_with_aggregation.return_value = None
+    PPEngineCoreProc._poll_and_send_kv_status(stage)
+    PPEngineCoreProc._report_last_stage(stage, deque())
+    assert list(tmp_path.iterdir()) == []

@@ -635,6 +635,9 @@ class PPEngineCoreProc(EngineCore):
     def _report_last_stage(self, unreported: deque) -> None:
         """Last stage: send the completions of `unreported` in order, waiting
         for a deferred output's sampled ids (`pp_collect_output`)."""
+        # Sampling wait + completion send, on the step records' timeline.
+        t0 = time.time() if req_trace.ON and unreported else 0.0
+        started, n = (time.monotonic(), len(unreported)) if t0 else (0.0, 0)
         while unreported:
             batch, fwd_out = unreported.popleft()
             if isinstance(fwd_out, str):
@@ -643,9 +646,22 @@ class PPEngineCoreProc(EngineCore):
                 self.pp_transport.send_completion(batch.req_ids, fwd_out)
             elif batch.pp_completion_ack:
                 self.pp_transport.send_completion(batch.req_ids)
+        if t0:
+            req_trace.ev_seq_id(
+                None, "pp_report", t0=t0, dur=time.monotonic() - started, n=n
+            )
 
     def _poll_and_send_kv_status(self):
         """Downstream: collect TP-aggregated KV status and send to head."""
+        if req_trace.ON:
+            t0, started = time.time(), time.monotonic()
         kvoutput = self.runner_mgr.call_func_with_aggregation("async_proc_aggregation")
-        if kvoutput is not None and not kvoutput.is_empty():
+        sent = kvoutput is not None and not kvoutput.is_empty()
+        if sent:
             self.pp_transport.send_kv_status(kvoutput)
+        if req_trace.ON:
+            # KV send/save status poll: worker aggregation + report to head.
+            # Idle polls that sent nothing and took <1 ms are not recorded.
+            dur = time.monotonic() - started
+            if sent or dur >= 1e-3:
+                req_trace.ev_seq_id(None, "pp_kvpoll", t0=t0, dur=dur, sent=sent)
