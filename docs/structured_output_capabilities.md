@@ -242,10 +242,11 @@ walk that collects each tool's `$ref`s reads each schema once and is not
 counted).
 
 Under `ATOM_TOOL_CALL_GRAMMAR=1`, a self-contradicting schema is held to
-walle's reading of it: a `required` name that `additionalProperties: false`
-forbids is not required, and `enum` values that the `type` forbids are dropped
-(the `enum` too, if none is left). A lone `anyOf` branch beside annotations
-only is read as the schema itself, so the grammar holds a value to it.
+walle's reading of it: an undeclared `required` name is not required where
+`additionalProperties: false` forbids it (and no `patternProperties` might
+allow it), and `enum` values that the `type` forbids are dropped (the `enum`
+too, if none is left). A lone `anyOf` branch beside annotations only is read
+as the schema itself, so the grammar holds a value to it.
 
 ## Strict function tools (beta)
 

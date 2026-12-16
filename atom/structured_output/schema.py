@@ -311,7 +311,7 @@ def canonical_tool_parameters(schema):
     """``schema`` with what contradicts itself read as walle reads it.
 
     A ``required`` name the object forbids (undeclared, with
-    ``additionalProperties: false``) is dropped; ``enum`` values the
+    ``additionalProperties: false`` and no ``patternProperties``) is dropped; ``enum`` values the
     ``type`` forbids are dropped, and the ``enum`` too if none is left. A
     lone ``anyOf`` branch beside annotations only stands for the schema, so
     a grammar holds a value to it. Everything else is kept.
