@@ -2,19 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Process-wide Lumen replacement of ``F.scaled_dot_product_attention``.
-
-One entry point serves every SDPA caller and picks a kernel per call:
-
-1. the AITER Triton forward (with PyTorch's efficient backward) when it is enabled
-   (``install_triton_forward``) and the call qualifies: unmasked, no dropout, not
-   causal, no GQA, BF16, head dim 128, the same head count, sequence length at least
-   the threshold, CUDA;
-2. otherwise Lumen attention when the Lumen route is enabled (``patch_sdpa``);
-3. otherwise PyTorch's SDPA.
-
-With one of the two enabled this is exactly the former ``lumen`` or ``dit`` mode.
-"""
+"""Process-wide Lumen routes for Hugging Face/PyTorch SDPA callers."""
 
 from __future__ import annotations
 
@@ -25,72 +13,73 @@ import os
 import torch
 import torch.nn.functional as F
 
-from atomrl.lumen.sdpa_switches import ENV_ATTN_BACKEND, SDPA_ROUTE_BACKENDS
-
 logger = logging.getLogger(__name__)
 
 _original_sdpa = None
-_lumen_attention = None
-_lumen_backend = None
-_triton_on = False
+_active_mode = None
 _min_seq = 1024
 _stats = {"routed": 0, "stock": 0}
 _sdpa_calls = 0
 
-_BACKEND_ALIASES = SDPA_ROUTE_BACKENDS
+_BACKEND_ALIASES = {
+    "": "auto",
+    "auto": "auto",
+    "csrc": "aiter_csrc",
+    "aiter_csrc": "aiter_csrc",
+    "opus": "aiter_opus",
+    "aiter_opus": "aiter_opus",
+    "triton": "aiter_triton",
+    "aiter_triton": "aiter_triton",
+}
 
 
 def _resolve_backend() -> str:
-    raw = os.environ.get(ENV_ATTN_BACKEND, "").strip().lower()
+    raw = os.environ.get("LUMEN_ATTN_BACKEND", "").strip().lower()
     backend = _BACKEND_ALIASES.get(raw)
     if backend is None:
         raise ValueError(
-            f"{ENV_ATTN_BACKEND}={raw!r} is not one of "
-            f"{sorted(set(_BACKEND_ALIASES) - {''})} (the FP8 and asm kernels are "
-            "for Lumen's Megatron attention modules, not the SDPA route)"
+            f"LUMEN_ATTN_BACKEND={raw!r} is not one of "
+            f"{sorted(set(_BACKEND_ALIASES) - {''})}"
         )
     return backend
 
 
-def dispatch_decision(
-    query,
-    key,
-    value,
-    attn_mask=None,
-    dropout_p=0.0,
-    is_causal=False,
-    enable_gqa=False,
-) -> str:
-    """Where :func:`lumen_sdpa` sends this call: ``triton``, ``lumen`` or ``stock``."""
-    if _triton_on and _dit_eligible(
-        query, key, value, attn_mask, dropout_p, is_causal, enable_gqa
-    ):
-        return "triton"
-    if _lumen_backend is not None:
-        return "lumen"
-    return "stock"
+def _claim_mode(mode: str) -> bool:
+    """Claim the one process-wide SDPA replacement."""
+    global _active_mode, _original_sdpa
+    if _active_mode == mode:
+        return False
+    if _active_mode is not None:
+        raise RuntimeError(
+            f"SDPA is already patched in {_active_mode!r} mode; "
+            f"cannot also install {mode!r}"
+        )
+    _original_sdpa = F.scaled_dot_product_attention
+    _active_mode = mode
+    return True
 
 
-def lumen_sdpa(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    attn_mask: torch.Tensor | None = None,
-    dropout_p: float = 0.0,
-    is_causal: bool = False,
-    scale: float | None = None,
-    enable_gqa: bool = False,
-) -> torch.Tensor:
-    """The process-wide SDPA: Triton forward, Lumen attention or PyTorch, per call."""
-    global _sdpa_calls
-    route = dispatch_decision(
-        query, key, value, attn_mask, dropout_p, is_causal, enable_gqa
-    )
-    if route == "triton":
-        return _triton_sdpa(query, key, value, scale)
-    if route == "lumen":
+def patch_sdpa() -> None:
+    """Route every PyTorch SDPA call through Lumen attention."""
+    if not _claim_mode("lumen"):
+        return
+    from atomrl.lumen.ops.attention import attention as lumen_attention
+
+    backend = _resolve_backend()
+
+    def _lumen_sdpa(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+        dropout_p: float = 0.0,
+        is_causal: bool = False,
+        scale: float | None = None,
+        **_kwargs,
+    ) -> torch.Tensor:
+        global _sdpa_calls
         _sdpa_calls += 1
-        output = _lumen_attention(
+        output = lumen_attention(
             query.transpose(1, 2),
             key.transpose(1, 2),
             value.transpose(1, 2),
@@ -98,40 +87,11 @@ def lumen_sdpa(
             softmax_scale=scale,
             causal=is_causal,
             bias=attn_mask,
-            backend_type=_lumen_backend,
+            backend_type=backend,
         )
         return output.transpose(1, 2)
-    _stats["stock"] += 1
-    return _original_sdpa(
-        query,
-        key,
-        value,
-        attn_mask=attn_mask,
-        dropout_p=dropout_p,
-        is_causal=is_causal,
-        scale=scale,
-        enable_gqa=enable_gqa,
-    )
 
-
-def _install() -> None:
-    """Make :func:`lumen_sdpa` the process-wide SDPA, once."""
-    global _original_sdpa
-    if _original_sdpa is None:
-        _original_sdpa = F.scaled_dot_product_attention
-        F.scaled_dot_product_attention = lumen_sdpa
-
-
-def patch_sdpa() -> None:
-    """Route SDPA calls the Triton forward does not take through Lumen attention."""
-    global _lumen_attention, _lumen_backend
-    if _lumen_backend is not None:
-        return
-    from atomrl.lumen.ops.attention import attention as lumen_attention
-
-    backend = _resolve_backend()
-    _lumen_attention, _lumen_backend = lumen_attention, backend
-    _install()
+    F.scaled_dot_product_attention = _lumen_sdpa
     logger.info(
         "Patched SDPA with the general Lumen/AITER attention route (backend=%s)",
         backend,
@@ -221,16 +181,6 @@ def _dit_eligible(q, k, v, attn_mask, dropout_p, is_causal, enable_gqa):
     )
 
 
-def _triton_sdpa(query, key, value, scale):
-    _stats["routed"] += 1
-    softmax_scale = scale if scale is not None else 1.0 / math.sqrt(query.shape[-1])
-    if torch.is_grad_enabled() and (
-        query.requires_grad or key.requires_grad or value.requires_grad
-    ):
-        return TritonFwdEfficientBwd.apply(query, key, value, softmax_scale)
-    return _triton_forward(query, key, value, softmax_scale)[0]
-
-
 def dit_scaled_dot_product_attention(
     query,
     key,
@@ -243,7 +193,13 @@ def dit_scaled_dot_product_attention(
 ):
     """Route eligible DiT attention through AITER forward/efficient backward."""
     if _dit_eligible(query, key, value, attn_mask, dropout_p, is_causal, enable_gqa):
-        return _triton_sdpa(query, key, value, scale)
+        _stats["routed"] += 1
+        softmax_scale = scale if scale is not None else 1.0 / math.sqrt(query.shape[-1])
+        if torch.is_grad_enabled() and (
+            query.requires_grad or key.requires_grad or value.requires_grad
+        ):
+            return TritonFwdEfficientBwd.apply(query, key, value, softmax_scale)
+        return _triton_forward(query, key, value, softmax_scale)[0]
     _stats["stock"] += 1
     return _original_sdpa(
         query,
@@ -258,33 +214,29 @@ def dit_scaled_dot_product_attention(
 
 
 def install_triton_forward(min_seq: int = 1024) -> None:
-    """Send qualifying SDPA calls of at least ``min_seq`` tokens to the Triton forward."""
-    global _min_seq, _triton_on
+    """Install the selective DiT SDPA route."""
+    global _min_seq
     _min_seq = int(min_seq)
-    if _triton_on:
+    if not _claim_mode("dit"):
         return
     from aiter.ops.triton.attention.mha import flash_attn_func  # noqa: F401
 
-    _triton_on = True
-    _install()
+    F.scaled_dot_product_attention = dit_scaled_dot_product_attention
     logger.info("Installed Lumen DiT SDPA route for sequence lengths >= %d", _min_seq)
 
 
 def uninstall_sdpa_patch() -> None:
     """Restore PyTorch's original SDPA function."""
-    global _original_sdpa, _lumen_attention, _lumen_backend, _triton_on
+    global _active_mode, _original_sdpa
     if _original_sdpa is not None:
         F.scaled_dot_product_attention = _original_sdpa
     _original_sdpa = None
-    _lumen_attention = _lumen_backend = None
-    _triton_on = False
+    _active_mode = None
 
 
 def uninstall_triton_forward() -> None:
-    """Stop sending calls to the Triton forward; restore SDPA if nothing else is on."""
-    global _triton_on
-    _triton_on = False
-    if _lumen_backend is None:
+    """Compatibility name for removing the DiT route."""
+    if _active_mode == "dit":
         uninstall_sdpa_patch()
 
 
@@ -295,10 +247,8 @@ def stats() -> dict[str, int]:
 
 __all__ = [
     "TritonFwdEfficientBwd",
-    "dispatch_decision",
     "dit_scaled_dot_product_attention",
     "install_triton_forward",
-    "lumen_sdpa",
     "patch_hf_sdpa",
     "patch_sdpa",
     "prefer_efficient_backend",

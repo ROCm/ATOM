@@ -2,51 +2,34 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""SDPA backend switches: the former spellings dispatch exactly as on main.
+"""The ``sdpa`` switch maps onto the existing SDPA switches, which behave as on main.
 
-Runs on CPU. ``hf_patch`` is loaded on its own under a stand-in
-``atomrl.lumen.ops.attention`` (the real package needs AITER); ``LumenConfig`` is
-driven with recording stand-ins for the hf_patch entry points.
+Runs on CPU. ``LumenConfig.enable`` is driven with recording stand-ins for the
+hf_patch entry points (the real module needs AITER); hf_patch itself is unchanged.
 """
 
 from __future__ import annotations
 
 import dataclasses
-import importlib.util
 import inspect
-import itertools
 import logging
-import math
 import sys
 import types
 import warnings
-from pathlib import Path
 
 import pytest
 import torch
-import torch.nn.functional as F
 from atomrl.lumen.config import LumenConfig
 
 from atomrl.lumen import sdpa_switches as sw
-
-HF_PATCH = Path(__file__).parents[2] / "atomrl/lumen/ops/attention/hf_patch.py"
-
-ENV = (
-    sw.ENV_SDPA_ROUTE,
-    sw.ENV_SDPA_BACKWARD,
-    sw.ENV_SDPA_TRITON_FORWARD_MIN_SEQ,
-    sw.ENV_ATTN_BACKEND,
-    sw.ENV_ATTN_KERNEL_BACKEND,
-    sw.ENV_DISABLE_HF_ATTN_PATCH,
-)
 
 # main 1eed915de, recorded with recording stand-ins for the hf_patch entry points:
 # (hf_attn_patch, dit_sdpa_efficient, dit_sdpa_triton_forward), each None when not
 # passed -> ((hf_attn_patch, dit_sdpa_efficient, dit_sdpa_triton_forward,
 # has_any_features) after construction, hf_patch calls of enable()), or the error.
-# (True, True, True) passes enable() with stand-ins; with the real hf_patch it then
-# fails on main's mode lock, and here it is a defined combination (see below).
-MAIN_LEGACY = {
+# With the real hf_patch, (True, True, True) then fails on the mode lock, on main
+# and here alike.
+MAIN = {
     (None, None, None): ((False, False, False, False), ()),
     (None, None, False): ((False, False, False, False), ()),
     (None, None, True): ("error", "ValueError"),
@@ -91,42 +74,21 @@ MAIN_LEGACY = {
     ),
 }
 
-# main's hf_patch._BACKEND_ALIASES, verbatim.
-MAIN_SDPA_ROUTE_BACKENDS = {
-    "": "auto",
-    "auto": "auto",
-    "csrc": "aiter_csrc",
-    "aiter_csrc": "aiter_csrc",
-    "opus": "aiter_opus",
-    "aiter_opus": "aiter_opus",
-    "triton": "aiter_triton",
-    "aiter_triton": "aiter_triton",
+# sdpa value -> the existing switches it equals (a MAIN key).
+EQUIVALENT = {
+    "torch": (None, None, None),
+    "torch_efficient": (None, True, None),
+    "triton_fwd": (None, True, True),
+    "lumen": (True, None, None),
 }
 
-# main's lumen.models.megatron._BACKEND_MAP, verbatim.
-MAIN_MEGATRON_BACKENDS = {
-    "auto": ("aiter_csrc", "aiter_triton_fp8"),
-    "triton": ("aiter_triton", "aiter_triton_fp8"),
-    "csrc": ("aiter_csrc", "aiter_csrc_fp8"),
-    "asm": ("aiter_csrc", "aiter_asm_fp8"),
-    "opus": ("aiter_opus", "aiter_triton_fp8"),
-}
-
-# LUMEN_ATTN_BACKEND values the launch scripts on main export or pass on.
-SCRIPT_ATTN_BACKENDS = (
-    "auto",  # examples/DAPO/run_dapo.sh
-    "csrc",  # lumen/examples/llama2, qwen3-30b-a3b
-    "aiter_csrc",  # lumen/examples/llama31
-    "aiter_asm_fp8",  # lumen/examples/llama2, llama31 (MI355X)
-    "aiter_triton_fp8",  # lumen/examples/llama2/run_finetune.sh
-    "aiter_csrc_fp8",  # lumen/examples/llama2/run_finetune.sh
-)
+NAMES = ("hf_attn_patch", "dit_sdpa_efficient", "dit_sdpa_triton_forward")
 
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
-    for name in ENV:
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv(sw.ENV_SDPA, raising=False)
+    monkeypatch.delenv(sw.ENV_DISABLE_HF_ATTN_PATCH, raising=False)
 
 
 @pytest.fixture
@@ -134,19 +96,15 @@ def hooks(monkeypatch):
     """Recording stand-ins for the hf_patch entry points ``LumenConfig.enable`` calls."""
     calls = []
     stub = types.ModuleType("atomrl.lumen.ops.attention.hf_patch")
-    stub.min_seq = []
-
-    def install_triton_forward(min_seq=1024):
-        calls.append("install_triton_forward")
-        stub.min_seq.append(min_seq)
-
     stub.patch_sdpa = lambda: calls.append("patch_sdpa")
     stub.prefer_efficient_backend = lambda: calls.append("prefer_efficient_backend")
-    stub.install_triton_forward = install_triton_forward
+    stub.install_triton_forward = lambda min_seq=1024: calls.append(
+        "install_triton_forward"
+    )
     pkg = types.ModuleType("atomrl.lumen.ops.attention")
     pkg.hf_patch = stub
-    monkeypatch.setitem(sys.modules, "atomrl.lumen.ops.attention", pkg)
-    monkeypatch.setitem(sys.modules, "atomrl.lumen.ops.attention.hf_patch", stub)
+    monkeypatch.setitem(sys.modules, pkg.__name__, pkg)
+    monkeypatch.setitem(sys.modules, stub.__name__, stub)
     # The quantization config imports AITER; these tests never quantize.
     monkeypatch.setattr(
         LumenConfig,
@@ -157,332 +115,232 @@ def hooks(monkeypatch):
     return stub
 
 
-def _enable(**kwargs):
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        cfg = LumenConfig(scaling="none", **kwargs)
-    attrs = (
-        cfg.hf_attn_patch,
-        cfg.dit_sdpa_efficient,
-        cfg.dit_sdpa_triton_forward,
-        cfg.has_any_features,
-    )
-    cfg.enable(torch.nn.Identity())
-    return cfg, attrs
+def _kwargs(combo):
+    return {n: v for n, v in zip(NAMES, combo) if v is not None}
 
 
-def _legacy_kwargs(h, e, t):
-    names = ("hf_attn_patch", "dit_sdpa_efficient", "dit_sdpa_triton_forward")
-    return {n: v for n, v in zip(names, (h, e, t)) if v is not None}
-
-
-def _new_kwargs(h, e, t):
-    kwargs = {}
-    if h is not None:
-        kwargs["sdpa_route"] = "lumen" if h else "none"
-    if e is not None:
-        kwargs["sdpa_backward"] = "efficient" if e else "default"
-    if t is not None:
-        kwargs["sdpa_triton_forward_min_seq"] = 1024 if t else 0
-    return kwargs
-
-
-def _outcome(hooks, kwargs):
+def _outcome(hooks, **kwargs):
     hooks.calls.clear()
-    try:
-        _, attrs = _enable(**kwargs)
-    except ValueError:
-        return ("error", "ValueError")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        try:
+            cfg = LumenConfig(scaling="none", **kwargs)
+            attrs = (
+                cfg.hf_attn_patch,
+                cfg.dit_sdpa_efficient,
+                cfg.dit_sdpa_triton_forward,
+                cfg.has_any_features,
+            )
+            cfg.enable(torch.nn.Identity())
+        except ValueError:
+            return ("error", "ValueError")
     return (attrs, tuple(hooks.calls))
 
 
-# --- LumenConfig: the former fields against main -------------------------------------
+# --- LumenConfig ----------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("combo", list(MAIN_LEGACY))
-def test_former_fields_enable_the_same_routes_as_main(hooks, combo):
-    assert _outcome(hooks, _legacy_kwargs(*combo)) == MAIN_LEGACY[combo]
+@pytest.mark.parametrize("combo", list(MAIN))
+def test_existing_switches_behave_as_on_main(hooks, combo):
+    # No warnings either: _outcome turns any warning into an error.
+    assert _outcome(hooks, **_kwargs(combo)) == MAIN[combo]
 
 
-@pytest.mark.parametrize("combo", list(MAIN_LEGACY))
-def test_new_fields_enable_the_same_routes_as_the_former(hooks, combo):
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", DeprecationWarning)
-        assert _outcome(hooks, _new_kwargs(*combo)) == MAIN_LEGACY[combo]
+@pytest.mark.parametrize("value", sw.SDPA_VALUES)
+def test_sdpa_values_equal_the_existing_switches(hooks, value):
+    assert _outcome(hooks, sdpa=value) == MAIN[EQUIVALENT[value]]
 
 
-def test_former_triton_forward_keeps_its_1024_threshold(hooks):
-    _enable(dit_sdpa_efficient=True, dit_sdpa_triton_forward=True)
-    _enable(sdpa_backward="efficient", sdpa_triton_forward_min_seq=2048)
-    assert hooks.min_seq == [1024, 2048]
-
-
-@pytest.mark.parametrize(
-    "kwargs, field",
-    [
-        ({"hf_attn_patch": True}, "sdpa_route"),
-        ({"hf_attn_patch": False}, "sdpa_route"),
-        ({"dit_sdpa_efficient": True}, "sdpa_backward"),
-        ({"dit_sdpa_triton_forward": False}, "sdpa_triton_forward_min_seq"),
-    ],
-)
-def test_former_fields_warn(kwargs, field):
-    with pytest.warns(DeprecationWarning, match=field):
-        LumenConfig(scaling="none", **kwargs)
+@pytest.mark.parametrize("value", sw.SDPA_VALUES)
+def test_sdpa_with_its_own_existing_switches_is_accepted(hooks, value):
+    kwargs = dict(zip(NAMES, sw.SWITCHES[value]))
+    assert _outcome(hooks, sdpa=value, **kwargs) == MAIN[EQUIVALENT[value]]
 
 
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"sdpa_route": "lumen", "hf_attn_patch": False},
-        {"sdpa_route": "none", "hf_attn_patch": True},
-        {"sdpa_backward": "efficient", "dit_sdpa_efficient": False},
-        {"sdpa_backward": "default", "dit_sdpa_efficient": True},
-        {"sdpa_triton_forward_min_seq": 1024, "dit_sdpa_triton_forward": False},
-        {"sdpa_triton_forward_min_seq": 0, "dit_sdpa_triton_forward": True},
-        {"sdpa_route": "dit"},
-        {"sdpa_backward": "flash"},
-        {"sdpa_triton_forward_min_seq": -1},
-        {"attn_backend": "cudnn"},
+        {"sdpa": "torch", "hf_attn_patch": True},
+        {"sdpa": "torch", "dit_sdpa_efficient": True},
+        {"sdpa": "lumen", "dit_sdpa_efficient": True},
+        {"sdpa": "lumen", "hf_attn_patch": True, "dit_sdpa_efficient": True},
+        {"sdpa": "torch_efficient", "dit_sdpa_triton_forward": True},
+        {"sdpa": "triton_fwd", "dit_sdpa_efficient": True},
+        {"sdpa": "triton_fwd", "hf_attn_patch": True},
+        {
+            "sdpa": "torch_efficient",
+            "dit_sdpa_triton_forward": True,
+            "dit_sdpa_efficient": True,
+        },
+        {"sdpa": "flash"},
+        {"sdpa": "dit"},
     ],
 )
-def test_conflicting_or_unknown_values_are_refused(kwargs):
+def test_contradictions_and_unknown_values_are_refused(kwargs):
     with pytest.raises(ValueError):
         LumenConfig(scaling="none", **kwargs)
 
 
-def test_former_fields_read_as_the_equivalent_booleans():
-    cfg = LumenConfig(
-        scaling="none",
-        sdpa_route="lumen",
-        sdpa_backward="efficient",
-        sdpa_triton_forward_min_seq=4096,
-    )
-    assert (cfg.hf_attn_patch, cfg.dit_sdpa_efficient, cfg.dit_sdpa_triton_forward) == (
-        True,
-        True,
-        True,
-    )
-
-
-def test_replace_and_asdict_round_trip_without_warnings():
-    cfg = LumenConfig(scaling="none", sdpa_route="lumen", sdpa_backward="efficient")
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", DeprecationWarning)
-        again = dataclasses.replace(cfg, lora_rank=0)
-    assert again.sdpa_route == "lumen" and again.sdpa_backward == "efficient"
-    assert dataclasses.asdict(again)["hf_attn_patch"] is True
-
-
-def test_former_fields_stay_constructor_parameters():
+def test_existing_switches_stay_constructor_parameters():
     # spec_distill_trainer passes hf_attn_patch only if LumenConfig takes it.
     params = inspect.signature(LumenConfig.__init__).parameters
-    for name in ("hf_attn_patch", "dit_sdpa_efficient", "dit_sdpa_triton_forward"):
+    for name in (*NAMES, "sdpa"):
         assert name in params
 
 
-# --- Precedence: explicit > environment > default -------------------------------------
+def test_existing_switches_leave_sdpa_unset():
+    assert LumenConfig(scaling="none", hf_attn_patch=True).sdpa is None
 
 
-@pytest.mark.parametrize(
-    "env, kwargs, expected",
-    [
-        ({}, {}, ("none", "default", 0)),
-        ({sw.ENV_SDPA_ROUTE: "lumen"}, {}, ("lumen", "default", 0)),
-        ({sw.ENV_SDPA_ROUTE: "lumen"}, {"sdpa_route": "none"}, ("none", "default", 0)),
-        (
-            {sw.ENV_SDPA_ROUTE: "lumen"},
-            {"hf_attn_patch": False},
-            ("none", "default", 0),
-        ),
-        ({sw.ENV_SDPA_BACKWARD: "efficient"}, {}, ("none", "efficient", 0)),
-        (
-            {sw.ENV_SDPA_BACKWARD: "efficient"},
-            {"dit_sdpa_efficient": False},
-            ("none", "default", 0),
-        ),
-        ({sw.ENV_SDPA_TRITON_FORWARD_MIN_SEQ: "2048"}, {}, ("none", "default", 2048)),
-        (
-            {sw.ENV_SDPA_TRITON_FORWARD_MIN_SEQ: "2048"},
-            {"sdpa_triton_forward_min_seq": 0},
-            ("none", "default", 0),
-        ),
-    ],
-)
-def test_precedence(monkeypatch, env, kwargs, expected):
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        cfg = LumenConfig(scaling="none", **kwargs)
-    assert (
-        cfg.sdpa_route,
-        cfg.sdpa_backward,
-        cfg.sdpa_triton_forward_min_seq,
-    ) == expected
+@pytest.mark.parametrize("value", sw.SDPA_VALUES)
+def test_replace_and_asdict_round_trip(value):
+    cfg = LumenConfig(scaling="none", sdpa=value)
+    again = dataclasses.replace(cfg, lora_rank=0)
+    assert again.sdpa == value
+    assert dataclasses.asdict(again)["hf_attn_patch"] == (value == "lumen")
 
 
-@pytest.mark.parametrize(
-    "name, value",
-    [
-        (sw.ENV_SDPA_ROUTE, "dit"),
-        (sw.ENV_SDPA_BACKWARD, "flash"),
-        (sw.ENV_SDPA_TRITON_FORWARD_MIN_SEQ, "long"),
-        (sw.ENV_ATTN_BACKEND, "cudnn"),
-    ],
-)
-def test_bad_environment_values_are_refused(monkeypatch, name, value):
-    monkeypatch.setenv(name, value)
-    with pytest.raises(ValueError, match=name):
+# --- LUMEN_SDPA ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", sw.SDPA_VALUES)
+def test_environment_sets_sdpa_when_nothing_else_does(hooks, monkeypatch, value):
+    monkeypatch.setenv(sw.ENV_SDPA, value)
+    assert _outcome(hooks) == MAIN[EQUIVALENT[value]]
+
+
+@pytest.mark.parametrize("combo", [c for c in MAIN if any(c)])
+def test_existing_switch_that_is_on_wins_over_the_environment(
+    hooks, monkeypatch, combo
+):
+    monkeypatch.setenv(sw.ENV_SDPA, "lumen")
+    assert _outcome(hooks, **_kwargs(combo)) == MAIN[combo]
+
+
+def test_explicit_sdpa_wins_over_the_environment(hooks, monkeypatch):
+    monkeypatch.setenv(sw.ENV_SDPA, "lumen")
+    assert _outcome(hooks, sdpa="torch") == MAIN[EQUIVALENT["torch"]]
+
+
+def test_empty_environment_value_is_unset(hooks, monkeypatch):
+    monkeypatch.setenv(sw.ENV_SDPA, " ")
+    assert _outcome(hooks) == MAIN[(None, None, None)]
+
+
+def test_bad_environment_value_is_refused(monkeypatch):
+    monkeypatch.setenv(sw.ENV_SDPA, "dit")
+    with pytest.raises(ValueError, match=sw.ENV_SDPA):
         LumenConfig(scaling="none")
 
 
-def test_unset_environment_matches_main_defaults():
-    cfg = LumenConfig(scaling="none")
-    assert (cfg.sdpa_route, cfg.sdpa_backward, cfg.attn_backend) == (
-        "none",
-        "default",
-        "auto",
-    )
+# --- Logging ---------------------------------------------------------------------------
 
 
-# --- attn_backend ----------------------------------------------------------------------
+def _sdpa_lines(caplog):
+    return [r.message for r in caplog.records if "Lumen SDPA" in r.message]
 
 
-def test_backend_tables_are_mains():
-    assert sw.SDPA_ROUTE_BACKENDS == MAIN_SDPA_ROUTE_BACKENDS
-    assert sw.ATTN_BACKEND_KERNELS == MAIN_MEGATRON_BACKENDS
+def test_existing_switches_log_as_on_main(hooks, caplog):
+    with caplog.at_level(logging.INFO, logger="atomrl.lumen.config"):
+        LumenConfig(scaling="none", hf_attn_patch=True).enable(torch.nn.Identity())
+    assert _sdpa_lines(caplog) == []
 
 
-@pytest.mark.parametrize("value", SCRIPT_ATTN_BACKENDS)
-def test_script_backend_names_are_accepted(monkeypatch, value):
-    assert LumenConfig(scaling="none", attn_backend=value).attn_backend == value
-    monkeypatch.setenv(sw.ENV_ATTN_BACKEND, value)
-    assert LumenConfig(scaling="none").attn_backend == value
+def test_sdpa_logs_its_value_and_source(hooks, caplog, monkeypatch):
+    with caplog.at_level(logging.INFO, logger="atomrl.lumen.config"):
+        LumenConfig(scaling="none", sdpa="triton_fwd").enable(torch.nn.Identity())
+        monkeypatch.setenv(sw.ENV_SDPA, "lumen")
+        LumenConfig(scaling="none").enable(torch.nn.Identity())
+    assert _sdpa_lines(caplog) == [
+        "> Lumen SDPA: sdpa=triton_fwd (explicit)",
+        f"> Lumen SDPA: sdpa=lumen (env {sw.ENV_SDPA})",
+    ]
 
 
-def test_every_megatron_kernel_is_a_backend_name():
-    for pair in MAIN_MEGATRON_BACKENDS.values():
-        for kernel in pair:
-            assert kernel in sw.ATTN_BACKEND_NAMES
-
-
-def test_explicit_backend_wins_over_the_environment(monkeypatch):
-    monkeypatch.setenv(sw.ENV_ATTN_BACKEND, "csrc")
-    assert LumenConfig(scaling="none", attn_backend="opus").attn_backend == "opus"
-
-
-def test_kernel_probe_order_reads_as_on_main(monkeypatch):
-    assert sw.attn_kernel_backend() == "auto"
-    monkeypatch.setenv(sw.ENV_ATTN_KERNEL_BACKEND, "triton")
-    assert sw.attn_kernel_backend() == "triton"
-
-
-# --- from_args: Megatron, FSDP and DeepSpeed launchers ---------------------------------
+# --- from_args -------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    "args, expected",
+    "args, combo",
     [
         # DeepSpeed llama2 pretrain: parser.set_defaults(hf_attn_patch=True)
-        ({"hf_attn_patch": True}, ("lumen", "default", 0, "auto")),
+        ({"hf_attn_patch": True}, (True, None, None)),
         # DeepSpeed llama31 pretrain: hf_attn_patch=False
-        ({"hf_attn_patch": False}, ("none", "default", 0, "auto")),
-        # Megatron after resolve_attn_backend rewrites args.lumen_attn_backend
-        (
-            {"lumen_attn_backend": "aiter_asm_fp8"},
-            ("none", "default", 0, "aiter_asm_fp8"),
-        ),
-        ({"lumen_attn_backend": "auto"}, ("none", "default", 0, "auto")),
-        # FSDP parsers have none of these attributes
-        ({}, ("none", "default", 0, "auto")),
+        ({"hf_attn_patch": False}, (None, None, None)),
+        ({"lumen_dit_sdpa_efficient": True}, (None, True, None)),
         (
             {"lumen_dit_sdpa_efficient": True, "lumen_dit_sdpa_triton_forward": True},
-            ("none", "efficient", 1024, "auto"),
+            (None, True, True),
         ),
-        (
-            {
-                "lumen_sdpa_route": "lumen",
-                "lumen_sdpa_backward": "efficient",
-                "lumen_sdpa_triton_forward_min_seq": 4096,
-            },
-            ("lumen", "efficient", 4096, "auto"),
-        ),
+        ({"lumen_sdpa": "lumen"}, (True, None, None)),
+        ({"lumen_sdpa": "triton_fwd"}, (None, True, True)),
+        ({"lumen_sdpa": "lumen", "hf_attn_patch": True}, (True, None, None)),
+        # FSDP and Megatron parsers have none of these attributes
+        ({"lumen_attn_backend": "aiter_asm_fp8"}, (None, None, None)),
+        ({}, (None, None, None)),
     ],
 )
-def test_from_args(args, expected):
+def test_from_args(hooks, args, combo):
+    hooks.calls.clear()
     with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
+        warnings.simplefilter("error")
         cfg = LumenConfig.from_args(types.SimpleNamespace(**args))
-    assert (
-        cfg.sdpa_route,
-        cfg.sdpa_backward,
-        cfg.sdpa_triton_forward_min_seq,
-        cfg.attn_backend,
-    ) == expected
+        cfg.scaling = "none"
+        cfg.enable(torch.nn.Identity())
+    assert tuple(hooks.calls) == MAIN[combo][1]
 
 
-def test_from_args_refuses_conflicting_spellings():
-    args = types.SimpleNamespace(lumen_sdpa_route="none", hf_attn_patch=True)
+def test_from_args_refuses_contradictions():
     with pytest.raises(ValueError):
-        LumenConfig.from_args(args)
+        LumenConfig.from_args(
+            types.SimpleNamespace(lumen_sdpa="torch", hf_attn_patch=True)
+        )
+
+
+def test_attn_backend_is_mains():
+    cfg = LumenConfig.from_args(
+        types.SimpleNamespace(lumen_attn_backend="aiter_asm_fp8")
+    )
+    assert cfg.attn_backend == "aiter_asm_fp8"
+    assert LumenConfig().attn_backend == "auto"
 
 
 # --- Callers that build LumenConfig directly -------------------------------------------
 
 
 @pytest.mark.parametrize(
-    "patches, calls",
+    "patches, combo",
     [
-        # lumen/examples/perf-veomni/ladder.sh rungs; train_dit_lumen.py maps the
-        # entries to dit_sdpa_efficient / dit_sdpa_triton_forward.
-        ((), ()),
-        (("sdpa_efficient",), ("prefer_efficient_backend",)),
-        (
-            ("sdpa_efficient", "attn_triton_fwd"),
-            ("prefer_efficient_backend", "install_triton_forward"),
-        ),
+        # lumen/examples/perf-veomni/train_dit_lumen.py maps LUMEN_PATCH entries to
+        # dit_sdpa_efficient / dit_sdpa_triton_forward (ladder.sh L3, L4, L5+).
+        ((), (None, False, False)),
+        (("sdpa_efficient",), (None, True, False)),
+        (("sdpa_efficient", "attn_triton_fwd"), (None, True, True)),
+        (("attn_triton_fwd",), (None, False, True)),
     ],
 )
-def test_perf_veomni_entries(hooks, patches, calls):
-    hooks.calls.clear()
-    _enable(
-        dit_sdpa_efficient="sdpa_efficient" in patches,
-        dit_sdpa_triton_forward="attn_triton_fwd" in patches,
-    )
-    assert tuple(hooks.calls) == calls
+def test_perf_veomni_entries(hooks, patches, combo):
+    kwargs = {
+        "dit_sdpa_efficient": "sdpa_efficient" in patches,
+        "dit_sdpa_triton_forward": "attn_triton_fwd" in patches,
+    }
+    assert _outcome(hooks, **kwargs) == MAIN[combo]
 
 
-def test_perf_veomni_triton_entry_alone_is_refused_as_on_main(hooks):
-    with pytest.raises(ValueError):
-        _enable(dit_sdpa_efficient=False, dit_sdpa_triton_forward=True)
-
-
-@pytest.mark.parametrize("hf_attn_patch", [True, False])
-def test_spec_distill_draft_model(hooks, hf_attn_patch):
-    # trainer/spec_distill_trainer.py: SDDD YAML quantization.training.hf_attn_patch
-    hooks.calls.clear()
-    _enable(lumen_norm=False, lumen_linear=False, hf_attn_patch=hf_attn_patch)
-    assert tuple(hooks.calls) == (("patch_sdpa",) if hf_attn_patch else ())
-
-
-def test_startup_line_names_each_switch_and_its_source(hooks, monkeypatch, caplog):
-    monkeypatch.setenv(sw.ENV_ATTN_BACKEND, "csrc")
-    with caplog.at_level(logging.INFO, logger="atomrl.lumen.config"):
-        _enable(hf_attn_patch=True)
-    line = next(r.message for r in caplog.records if "Lumen SDPA:" in r.message)
-    assert "sdpa_route=lumen (hf_attn_patch)" in line
-    assert "sdpa_backward=default (default)" in line
-    assert "sdpa_triton_forward_min_seq=0 (default)" in line
-    assert f"attn_backend=csrc (env {sw.ENV_ATTN_BACKEND})" in line
+@pytest.mark.parametrize("on", [True, False])
+def test_spec_distill_and_qwen3_examples(hooks, on):
+    # spec_distill_trainer (SDDD quantization.training.hf_attn_patch) and the qwen3
+    # FSDP examples (hf_attn_patch=args.aiter_attn)
+    kwargs = {"lumen_norm": False, "lumen_linear": False, "hf_attn_patch": on}
+    assert _outcome(hooks, **kwargs) == MAIN[(on, None, None)]
 
 
 # --- AtomRL's FSDP engine --------------------------------------------------------------
 
 
 def _main_rl_lumen_route(env):
-    # main: hf_attn_patch = os.environ.get("LUMEN_DISABLE_HF_ATTN_PATCH", "0") != "1",
-    # and the model-load patch runs unless that variable is "1".
+    # main: os.environ.get("LUMEN_DISABLE_HF_ATTN_PATCH", "0") != "1", read at the
+    # model-load patch and for LumenConfig(hf_attn_patch=...).
     return env.get(sw.ENV_DISABLE_HF_ATTN_PATCH, "0") != "1"
 
 
@@ -496,42 +354,35 @@ RL_ENVS = [
 
 
 @pytest.mark.parametrize("env", RL_ENVS)
-def test_rl_route_matches_main(env):
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        route = sw.rl_sdpa_route(env)
-    assert (route == "lumen") == _main_rl_lumen_route(env)
+def test_rl_route_is_mains_without_lumen_sdpa(env):
+    assert sw.rl_lumen_route(env) == _main_rl_lumen_route(env)
 
 
 @pytest.mark.parametrize(
-    "env, expected",
+    "env, lumen",
     [
-        ({sw.ENV_SDPA_ROUTE: "none"}, "none"),
-        ({sw.ENV_SDPA_ROUTE: "lumen"}, "lumen"),
-        ({sw.ENV_SDPA_ROUTE: "none", sw.ENV_DISABLE_HF_ATTN_PATCH: "1"}, "none"),
-        ({sw.ENV_SDPA_ROUTE: "lumen", sw.ENV_DISABLE_HF_ATTN_PATCH: "0"}, "lumen"),
+        ({sw.ENV_SDPA: "torch"}, False),
+        ({sw.ENV_SDPA: "lumen"}, True),
+        ({sw.ENV_SDPA: "torch", sw.ENV_DISABLE_HF_ATTN_PATCH: "1"}, False),
+        ({sw.ENV_SDPA: "torch", sw.ENV_DISABLE_HF_ATTN_PATCH: "0"}, False),
+        ({sw.ENV_SDPA: "lumen", sw.ENV_DISABLE_HF_ATTN_PATCH: "0"}, True),
     ],
 )
-def test_rl_route_new_variable(env, expected):
-    assert sw.rl_sdpa_route(env) == expected
+def test_rl_route_with_lumen_sdpa(env, lumen):
+    assert sw.rl_lumen_route(env) is lumen
 
 
 @pytest.mark.parametrize(
     "env",
     [
-        {sw.ENV_SDPA_ROUTE: "lumen", sw.ENV_DISABLE_HF_ATTN_PATCH: "1"},
-        {sw.ENV_SDPA_ROUTE: "none", sw.ENV_DISABLE_HF_ATTN_PATCH: "0"},
-        {sw.ENV_SDPA_ROUTE: "dit"},
+        {sw.ENV_SDPA: "lumen", sw.ENV_DISABLE_HF_ATTN_PATCH: "1"},
+        {sw.ENV_SDPA: "triton_fwd"},
+        {sw.ENV_SDPA: "torch_efficient"},
     ],
 )
-def test_rl_route_refuses_conflicts(env):
+def test_rl_route_refuses(env):
     with pytest.raises(ValueError):
-        sw.rl_sdpa_route(env)
-
-
-def test_rl_former_variable_warns():
-    with pytest.warns(DeprecationWarning, match=sw.ENV_SDPA_ROUTE):
-        sw.rl_sdpa_route({sw.ENV_DISABLE_HF_ATTN_PATCH: "1"})
+        sw.rl_lumen_route(env)
 
 
 class _StopLoading(Exception):
@@ -554,16 +405,14 @@ def test_rl_model_load_patch_matches_main(monkeypatch, env):
         raise _StopLoading
 
     monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", stop)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        with pytest.raises(_StopLoading):
-            fsdp_backend._load_hf_model("unused")
+    with pytest.raises(_StopLoading):
+        fsdp_backend._load_hf_model("unused")
     assert bool(patched) == _main_rl_lumen_route(env)
 
 
 @pytest.mark.parametrize("fp8", [False, True])
 @pytest.mark.parametrize("env", RL_ENVS)
-def test_rl_lumen_config_route_matches_main(monkeypatch, env, fp8):
+def test_rl_lumen_config_matches_main(monkeypatch, env, fp8):
     fsdp_backend = pytest.importorskip("atomrl.engine.training.fsdp_backend")
     import atomrl.lumen.config as lumen_config
 
@@ -580,261 +429,9 @@ def test_rl_lumen_config_route_matches_main(monkeypatch, env, fp8):
             return None, model
 
     monkeypatch.setattr(lumen_config, "LumenConfig", Recorder)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        fsdp_backend._apply_lumen_fp8(
-            torch.nn.Linear(2, 2), {"lumen_norm": True, "fp8": fp8}
-        )
+    fsdp_backend._apply_lumen_fp8(
+        torch.nn.Linear(2, 2), {"lumen_norm": True, "fp8": fp8}
+    )
     (kwargs,) = built
-    assert "hf_attn_patch" not in kwargs and "attn_backend" not in kwargs
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        hf_attn_patch = LumenConfig(sdpa_route=kwargs["sdpa_route"]).hf_attn_patch
-    assert hf_attn_patch == _main_rl_lumen_route(env)
-
-
-# --- hf_patch: one SDPA entry, per-call dispatch --------------------------------------
-
-
-class _Shape:
-    """Duck-typed tensor: what the dispatch reads, without CUDA."""
-
-    def __init__(self, *, b=1, h=4, s=1024, d=128, dtype=torch.bfloat16, cuda=True):
-        self.shape = (b, h, s, d)
-        self.dtype = dtype
-        self.is_cuda = cuda
-
-    def dim(self):
-        return len(self.shape)
-
-
-def _main_dit_eligible(q, k, v, attn_mask, dropout_p, is_causal, enable_gqa, min_seq):
-    # main's hf_patch._dit_eligible, verbatim except for the threshold argument.
-    return (
-        attn_mask is None
-        and dropout_p == 0.0
-        and not is_causal
-        and not enable_gqa
-        and q.dim() == 4
-        and q.dtype == k.dtype == v.dtype == torch.bfloat16
-        and q.shape[-1] == k.shape[-1] == v.shape[-1] == 128
-        and q.shape[1] == k.shape[1] == v.shape[1]
-        and q.shape[2] >= min_seq
-        and q.is_cuda
-    )
-
-
-def _main_dispatch(mode, min_seq, call):
-    # main: one mode at a time; "lumen" takes every call, "dit" the eligible ones.
-    if mode == "lumen":
-        return "lumen"
-    if mode == "dit" and _main_dit_eligible(*call, min_seq):
-        return "triton"
-    return "stock"
-
-
-def _calls():
-    for mask, dropout, causal, gqa, dtype, d, kv_heads, s, cuda in itertools.product(
-        (None, "mask"),
-        (0.0, 0.1),
-        (False, True),
-        (False, True),
-        (torch.bfloat16, torch.float16, torch.float32),
-        (128, 64),
-        (4, 2),
-        (8, 1023, 1024, 2048, 4096),
-        (True, False),
-    ):
-        q = _Shape(s=s, d=d, dtype=dtype, cuda=cuda)
-        k = v = _Shape(h=kv_heads, s=s, d=d, dtype=dtype, cuda=cuda)
-        yield (q, k, v, mask, dropout, causal, gqa)
-
-
-@pytest.fixture
-def hf_patch(monkeypatch):
-    """hf_patch loaded on its own, with a stand-in Lumen attention and Triton forward."""
-    seen = []
-    torch_sdpa = F.scaled_dot_product_attention
-
-    def attention(q, k, v, **kwargs):
-        seen.append(("lumen", kwargs))
-        out = torch_sdpa(
-            q.transpose(1, 2),
-            k.transpose(1, 2),
-            v.transpose(1, 2),
-            attn_mask=kwargs["bias"],
-            dropout_p=kwargs["dropout_p"],
-            is_causal=kwargs["causal"],
-            scale=kwargs["softmax_scale"],
-        )
-        return out.transpose(1, 2) * 2
-
-    def flash_attn_func(q, k, v, **kwargs):
-        seen.append(("triton", kwargs))
-        out = torch_sdpa(
-            q.transpose(1, 2),
-            k.transpose(1, 2),
-            v.transpose(1, 2),
-            scale=kwargs["softmax_scale"],
-        ).transpose(1, 2)
-        return out * 3, torch.zeros(1)
-
-    pkg = types.ModuleType("atomrl.lumen.ops.attention")
-    pkg.attention = attention
-    monkeypatch.setitem(sys.modules, pkg.__name__, pkg)
-    for name in (
-        "aiter",
-        "aiter.ops",
-        "aiter.ops.triton",
-        "aiter.ops.triton.attention",
-    ):
-        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
-    mha = types.ModuleType("aiter.ops.triton.attention.mha")
-    mha.flash_attn_func = flash_attn_func
-    monkeypatch.setitem(sys.modules, mha.__name__, mha)
-    spec = importlib.util.spec_from_file_location(f"{pkg.__name__}.hf_patch", HF_PATCH)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    monkeypatch.setitem(sys.modules, spec.name, module)
-    module.seen = seen
-    module.torch_sdpa = torch_sdpa
-    yield module
-    module.uninstall_sdpa_patch()
-    F.scaled_dot_product_attention = torch_sdpa
-
-
-@pytest.mark.parametrize(
-    "mode, min_seq",
-    [(None, 1024), ("lumen", 1024), ("dit", 1024), ("dit", 2048)],
-)
-def test_dispatch_matches_main_modes(hf_patch, mode, min_seq):
-    if mode == "lumen":
-        hf_patch.patch_sdpa()
-    elif mode == "dit":
-        hf_patch.install_triton_forward(min_seq)
-    for call in _calls():
-        assert hf_patch.dispatch_decision(*call) == _main_dispatch(mode, min_seq, call)
-
-
-def test_both_routes_dispatch_triton_first_then_lumen(hf_patch):
-    # Refused by main's mode lock; defined now.
-    hf_patch.patch_sdpa()
-    hf_patch.install_triton_forward(1024)
-    for call in _calls():
-        expected = "triton" if _main_dit_eligible(*call, 1024) else "lumen"
-        assert hf_patch.dispatch_decision(*call) == expected
-
-
-def test_install_is_idempotent_and_keeps_later_wrappers(hf_patch):
-    hf_patch.patch_sdpa()
-    entry = F.scaled_dot_product_attention
-    assert entry is hf_patch.lumen_sdpa
-    hf_patch.patch_hf_sdpa()
-    hf_patch.install_triton_forward()
-    assert F.scaled_dot_product_attention is entry
-
-
-def test_uninstall_restores_pytorch(hf_patch):
-    hf_patch.install_triton_forward()
-    hf_patch.uninstall_triton_forward()
-    assert F.scaled_dot_product_attention is hf_patch.torch_sdpa
-    hf_patch.patch_sdpa()
-    hf_patch.uninstall_triton_forward()  # main: a no-op in lumen mode
-    assert F.scaled_dot_product_attention is hf_patch.lumen_sdpa
-    hf_patch.uninstall_sdpa_patch()
-    assert F.scaled_dot_product_attention is hf_patch.torch_sdpa
-
-
-def test_lumen_route_backend_names_are_mains(hf_patch, monkeypatch):
-    for raw, backend in MAIN_SDPA_ROUTE_BACKENDS.items():
-        monkeypatch.setenv(sw.ENV_ATTN_BACKEND, raw)
-        assert hf_patch._resolve_backend() == backend
-    for raw in ("aiter_asm_fp8", "asm", "cudnn"):
-        monkeypatch.setenv(sw.ENV_ATTN_BACKEND, raw)
-        with pytest.raises(ValueError):
-            hf_patch._resolve_backend()
-
-
-def _qkv(s=16, d=8, dtype=torch.float32):
-    torch.manual_seed(0)
-    return tuple(torch.randn(2, 3, s, d, dtype=dtype) for _ in range(3))
-
-
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {},
-        {"is_causal": True},
-        {"scale": 0.3},
-        {"attn_mask": torch.randn(16, 16)},
-        {"enable_gqa": True},
-    ],
-)
-def test_lumen_route_output_is_bit_identical_to_mains(hf_patch, kwargs):
-    q, k, v = _qkv()
-    hf_patch.patch_sdpa()
-    got = F.scaled_dot_product_attention(q, k, v, **kwargs)
-    # main's _lumen_sdpa: transpose in, Lumen attention, transpose out; enable_gqa dropped.
-    want = (
-        sys.modules["atomrl.lumen.ops.attention"]
-        .attention(
-            q.transpose(1, 2),
-            k.transpose(1, 2),
-            v.transpose(1, 2),
-            dropout_p=0.0,
-            softmax_scale=kwargs.get("scale"),
-            causal=kwargs.get("is_causal", False),
-            bias=kwargs.get("attn_mask"),
-            backend_type="auto",
-        )
-        .transpose(1, 2)
-    )
-    assert torch.equal(got, want)
-    assert hf_patch.get_sdpa_patch_calls() == 1
-
-
-@pytest.mark.parametrize("kwargs", [{}, {"is_causal": True}, {"scale": 0.3}])
-def test_stock_path_is_bit_identical_to_pytorch(hf_patch, kwargs):
-    q, k, v = _qkv()
-    hf_patch.install_triton_forward()
-    stock = hf_patch.stats()["stock"]
-    got = F.scaled_dot_product_attention(
-        q, k, v, **kwargs
-    )  # CPU: never the Triton path
-    assert torch.equal(got, hf_patch.torch_sdpa(q, k, v, **kwargs))
-    assert hf_patch.stats()["stock"] == stock + 1
-
-
-@pytest.mark.parametrize("scale", [None, 0.3])
-def test_triton_path_runs_mains_forward_without_grad(hf_patch, monkeypatch, scale):
-    q, k, v = _qkv(s=1024, d=128, dtype=torch.bfloat16)
-    hf_patch.install_triton_forward()
-    # CPU tensors never qualify; drop only the CUDA test to reach the Triton forward.
-    monkeypatch.setattr(
-        hf_patch,
-        "_dit_eligible",
-        lambda q, k, v, *a: _main_dit_eligible(
-            _Shape(h=q.shape[1], s=q.shape[2], d=q.shape[3], dtype=q.dtype),
-            k,
-            v,
-            *a,
-            1024,
-        ),
-    )
-    routed = hf_patch.stats()["routed"]
-    with torch.no_grad():
-        got = F.scaled_dot_product_attention(q, k, v, scale=scale)
-    softmax_scale = scale if scale is not None else 1.0 / math.sqrt(128)
-    want = hf_patch._triton_forward(q, k, v, softmax_scale)[0]
-    assert torch.equal(got, want)
-    assert hf_patch.stats()["routed"] == routed + 1
-    assert hf_patch.seen[-1] == (
-        "triton",
-        {
-            "dropout_p": 0.0,
-            "softmax_scale": softmax_scale,
-            "causal": False,
-            "return_lse": True,
-            "backend": "triton",
-        },
-    )
+    assert kwargs["hf_attn_patch"] is _main_rl_lumen_route(env)
+    assert "sdpa" not in kwargs

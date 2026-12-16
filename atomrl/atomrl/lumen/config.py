@@ -89,9 +89,7 @@ _ARG_MAP: dict[str, tuple[str, ...]] = {
     "attn_backend": ("lumen_attn_backend",),
     "attn_quant_type": ("lumen_fp8_quant_type",),
     "lumen_norm": ("lumen_norm",),
-    "sdpa_route": ("lumen_sdpa_route",),
-    "sdpa_backward": ("lumen_sdpa_backward",),
-    "sdpa_triton_forward_min_seq": ("lumen_sdpa_triton_forward_min_seq",),
+    "sdpa": ("lumen_sdpa",),
     "hf_attn_patch": ("hf_attn_patch",),
     "lumen_linear": ("lumen_linear",),
     "aiter_conv": ("lumen_aiter_conv", "aiter_conv"),
@@ -188,25 +186,19 @@ class LumenConfig:
 
     # -- Tier 2: Attention FP8 --
     fp8_attn: str = "none"
-    # auto | triton | csrc | asm | opus, or a concrete aiter_* kernel
-    # (sdpa_switches.ATTN_BACKEND_NAMES). None: LUMEN_ATTN_BACKEND, else "auto".
-    attn_backend: str | None = None
+    # auto | triton | csrc | asm | opus  (see atomrl.lumen.models.megatron._BACKEND_MAP)
+    attn_backend: str = "auto"
     attn_quant_type: str = "blockwise"
 
     # -- Tier 2: Norm replacement --
     lumen_norm: bool = False
 
-    # -- Tier 2: SDPA kernel dispatch (sdpa_switches) --
-    # none | lumen; None: LUMEN_SDPA_ROUTE, else "none".
-    sdpa_route: str | None = None
-    # Qualifying calls of at least this many tokens run AITER's Triton forward;
-    # 0 is off. None: LUMEN_SDPA_TRITON_FORWARD_MIN_SEQ, else 0.
-    sdpa_triton_forward_min_seq: int | None = None
-    # default | efficient; None: LUMEN_SDPA_BACKWARD, else "default".
-    sdpa_backward: str | None = None
-    # Deprecated: hf_attn_patch=True is sdpa_route="lumen". After __post_init__ the
-    # deprecated fields read as the equivalent booleans.
-    hf_attn_patch: bool | None = None
+    # -- Tier 2: Attention patching --
+    # torch | torch_efficient | triton_fwd | lumen (sdpa_switches); one name for
+    # hf_attn_patch / dit_sdpa_efficient / dit_sdpa_triton_forward, which it sets.
+    # None: those switches decide, else LUMEN_SDPA.
+    sdpa: str | None = None
+    hf_attn_patch: bool = False
 
     # -- Tier 2: Linear GEMM patching (BF16) --
     lumen_linear: bool = False
@@ -215,10 +207,8 @@ class LumenConfig:
     aiter_conv: bool = False
 
     # -- Tier 2: Diffusion-model attention and norm routing --
-    # Deprecated: dit_sdpa_efficient=True is sdpa_backward="efficient",
-    # dit_sdpa_triton_forward=True is sdpa_triton_forward_min_seq=1024.
-    dit_sdpa_efficient: bool | None = None
-    dit_sdpa_triton_forward: bool | None = None
+    dit_sdpa_efficient: bool = False
+    dit_sdpa_triton_forward: bool = False
     diffusers_rmsnorm_fuse: bool = False
 
     # -- Tier 3: FSDP2 local-shard optimizer fast path --
@@ -269,56 +259,20 @@ class LumenConfig:
     use_8bit_adam: bool = False
 
     def __post_init__(self):
-        sw = sdpa_switches
-        if self.sdpa_route is not None:
-            sw.check_legacy(
-                "hf_attn_patch",
+        sdpa, source = sdpa_switches.resolve(
+            self.sdpa,
+            self.hf_attn_patch,
+            self.dit_sdpa_efficient,
+            self.dit_sdpa_triton_forward,
+        )
+        self._sdpa_source = source
+        if sdpa is not None:
+            self.sdpa = sdpa
+            (
                 self.hf_attn_patch,
-                self.sdpa_route == "lumen",
-                f"sdpa_route={self.sdpa_route!r}",
-            )
-        route = sw.resolve(
-            "sdpa_route",
-            self.sdpa_route,
-            sw.legacy_route(self.hf_attn_patch),
-            "hf_attn_patch",
-            sw.ENV_SDPA_ROUTE,
-            sw.SDPA_ROUTES,
-            "none",
-        )
-        triton_min_seq = sw.resolve_triton_forward_min_seq(
-            self.sdpa_triton_forward_min_seq, self.dit_sdpa_triton_forward
-        )
-        if self.sdpa_backward is not None:
-            sw.check_legacy(
-                "dit_sdpa_efficient",
                 self.dit_sdpa_efficient,
-                self.sdpa_backward == "efficient",
-                f"sdpa_backward={self.sdpa_backward!r}",
-            )
-        legacy_backward = (
-            None
-            if self.dit_sdpa_efficient is None
-            else ("efficient" if self.dit_sdpa_efficient else "default")
-        )
-        backward = sw.resolve(
-            "sdpa_backward",
-            self.sdpa_backward,
-            legacy_backward,
-            "dit_sdpa_efficient",
-            sw.ENV_SDPA_BACKWARD,
-            sw.SDPA_BACKWARDS,
-            "default",
-        )
-        backend = sw.resolve_attn_backend_name(self.attn_backend)
-        self.sdpa_route = route[0]
-        self.sdpa_triton_forward_min_seq = triton_min_seq[0]
-        self.sdpa_backward = backward[0]
-        self.attn_backend = backend[0]
-        self.hf_attn_patch = self.sdpa_route == "lumen"
-        self.dit_sdpa_triton_forward = self.sdpa_triton_forward_min_seq > 0
-        self.dit_sdpa_efficient = self.sdpa_backward == "efficient"
-        self._sdpa_sources = (route, backward, triton_min_seq, backend)
+                self.dit_sdpa_triton_forward,
+            ) = sdpa_switches.SWITCHES[sdpa]
 
     # -----------------------------------------------------------------------
     # Derived properties
@@ -370,11 +324,11 @@ class LumenConfig:
         return (
             self.quant_config.is_quantized
             or self.lumen_norm
-            or self.sdpa_route != "none"
+            or self.hf_attn_patch
             or self.lumen_linear
             or self.aiter_conv
-            or self.sdpa_backward != "default"
-            or self.sdpa_triton_forward_min_seq > 0
+            or self.dit_sdpa_efficient
+            or self.dit_sdpa_triton_forward
             or self.diffusers_rmsnorm_fuse
             or self.local_shard_adamw
             or self.sonic_moe
@@ -423,11 +377,10 @@ class LumenConfig:
                 "which requires BF16/FP32 masters. Disable fp8_param_manager; "
                 "MXFP4 already caches packed FP4 weights per master-weight version."
             )
-        if self.sdpa_triton_forward_min_seq > 0 and self.sdpa_backward != "efficient":
+        if self.dit_sdpa_triton_forward and not self.dit_sdpa_efficient:
             raise ValueError(
-                "sdpa_triton_forward_min_seq (dit_sdpa_triton_forward) requires "
-                "sdpa_backward='efficient' (dit_sdpa_efficient) so its forward uses "
-                "the matching efficient backward"
+                "dit_sdpa_triton_forward requires dit_sdpa_efficient so its "
+                "forward uses the matching efficient backward"
             )
 
         if self.moe_dispatch_overlap and self.moe_global_expert_layout:
@@ -436,7 +389,8 @@ class LumenConfig:
                 "dispatcher modes and cannot be enabled together"
             )
 
-        _rank0_print("> " + sdpa_switches.describe(*self._sdpa_sources))
+        if self._sdpa_source:
+            _rank0_print(f"> Lumen SDPA: sdpa={self.sdpa} ({self._sdpa_source})")
 
         # 0a. FP8 param storage (replaces weight.data with FP8, freezes)
         fp8pm_mgr = None
@@ -452,7 +406,7 @@ class LumenConfig:
             self._patch_norms(model)
 
         # 1b. Attention patching (monkey-patch F.scaled_dot_product_attention)
-        if self.sdpa_route == "lumen":
+        if self.hf_attn_patch:
             self._patch_sdpa()
 
         # 1c. HuggingFace RoPE patching. Megatron models rotate through the
@@ -474,14 +428,14 @@ class LumenConfig:
         if self.aiter_conv:
             self._patch_conv(model)
 
-        if self.sdpa_backward == "efficient":
+        if self.dit_sdpa_efficient:
             from atomrl.lumen.ops.attention.hf_patch import prefer_efficient_backend
 
             prefer_efficient_backend()
-        if self.sdpa_triton_forward_min_seq > 0:
+        if self.dit_sdpa_triton_forward:
             from atomrl.lumen.ops.attention.hf_patch import install_triton_forward
 
-            install_triton_forward(self.sdpa_triton_forward_min_seq)
+            install_triton_forward()
         if self.diffusers_rmsnorm_fuse:
             from atomrl.lumen.ops.normalization.rmsnorm import patch_diffusers_rmsnorm
 
