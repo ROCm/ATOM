@@ -205,6 +205,10 @@ def _value(schema, root: dict, carried: dict) -> str:
     ``carried`` its own ``$defs`` / ``definitions``, so a ``$ref`` inside a
     typed value still resolves where it is compiled on its own."""
     target = _resolve(schema, root)
+    if isinstance(target, dict) and not isinstance(target.get("enum", []), list):
+        raise ValueError(  # noqa: TRY004  (the client's schema: a 400)
+            "Unsupported tool parameters schema: `enum` must be an array"
+        )
     kinds = _kinds(target) if isinstance(target, dict) else None
     if kinds is None:
         types = " | ".join(_lit(t) for t in XTML_TYPES)

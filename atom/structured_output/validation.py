@@ -712,8 +712,19 @@ def tool_call_grammar_format(
         # The prompt shows a function's own name, not its namespace, so a call
         # cannot carry the qualified identity the request selects tools by.
         return None
+    from .schema import check_schema_safety
+
     for function in functions:
-        _check_grammar_parameters(function.get("parameters") or {})
+        parameters = function.get("parameters") or {}
+        if not isinstance(parameters, dict):  # `true`, say: no object to read
+            raise ValueError(  # noqa: TRY004  (the client's schema: a 400)
+                "Unsupported tool parameters schema: not an object"
+            )
+        # The same checks a response schema passes (#2862): a schema llguidance
+        # would accept but cannot match within its budget fails the request at
+        # decode time, after the client was told it succeeded. They also refuse
+        # a keyword in a shape they or the grammar read it in by name.
+        check_schema_safety(parameters)
     grammar = parser_cls.tool_call_grammar(
         functions,
         required=required,
@@ -723,39 +734,6 @@ def tool_call_grammar_format(
     if grammar is None:
         return None
     return json.dumps({"kind": "lark", "grammar": grammar})
-
-
-def _check_grammar_parameters(parameters):
-    """A tool's parameters pass the checks a response schema does (#2862): the
-    2020-12 meta-schema, then the safety walk. A schema llguidance would
-    accept but cannot match within its budget would fail the request at decode
-    time, after the client was told it succeeded; one in a shape the grammar
-    cannot read (`"properties": []`, `"pattern": 5`) is refused here."""
-    if not isinstance(parameters, dict):  # `true`, say: no object to read
-        raise ValueError(  # noqa: TRY004  (the client's schema: a 400)
-            "Unsupported tool parameters schema: not an object"
-        )
-    text = json.dumps(parameters, sort_keys=True)
-    check = _checked_grammar_parameters
-    if len(text) > _CACHED_SCHEMA_CHARS:
-        check = check.__wrapped__
-    check(text)
-
-
-@lru_cache(maxsize=256)
-def _checked_grammar_parameters(text):
-    """``text``'s parameters checked (``ValueError`` if not), once a distinct
-    tool: an agent sends the same tools with every request."""
-    from jsonschema import Draft202012Validator, SchemaError
-
-    from .schema import check_schema_safety
-
-    parameters = json.loads(text)
-    try:
-        Draft202012Validator.check_schema(parameters, format_checker=None)
-    except SchemaError as exc:
-        raise ValueError(f"Unsupported tool parameters schema: {exc.message}") from exc
-    check_schema_safety(parameters)
 
 
 def framed_answer_format(parser_cls, schema, tools, tool_choice, channel):

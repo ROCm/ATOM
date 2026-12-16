@@ -748,7 +748,16 @@ UNREADABLE = [
     {"anyOf": {"type": "object"}},
     {"properties": {"a": {"type": "string", "pattern": 5}}},
     {"$schema": 5},
-    {"$id": 5},
+    {"properties": {"a": {"$id": 5}}},
+    # A reference into a literal is read as a schema too.
+    {"type": "object", "const": {"pattern": 5}, "$ref": "#/const"},
+    {
+        "type": "object",
+        "properties": {
+            "a": {"$ref": "#/properties/b/const"},
+            "b": {"const": {"type": "string", "enum": 5}},
+        },
+    },
 ]
 
 
@@ -774,6 +783,19 @@ def test_tool_parameters_the_grammar_cannot_read_stay_unconstrained(
     params = _params()
     assert not _configure(params, _recorder([]), tools=[tool(parameters)])
     assert params.json_schema is None and params.required_channel == "held"
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        # Not 2020-12, but nothing the grammar reads: held as on main.
+        {"type": "object", "properties": {"a": {"type": "string", "required": True}}},
+        {"type": "object", "properties": {"a": {"type": "string", "examples": "a"}}},
+    ],
+)
+def test_loose_tool_parameters_the_grammar_can_read_are_held(parameters, grammar_on):
+    params = _params()
+    assert _configure(params, _recorder([]), tools=[tool(parameters)])
 
 
 def test_a_route_can_refuse_a_k3_response_format(monkeypatch):
