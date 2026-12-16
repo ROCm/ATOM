@@ -957,6 +957,14 @@ _UNENDING = {
         {"a/b c~": _obj(["n"], n={"$ref": "#/$defs/a~1b%20c~0"})},
         {"$ref": "#/$defs/a~1b%20c~0"},
     ),
+    "root_self_ref": _obj(["n"], n={"$ref": "#"}),
+    "typeless_prefix_items_cycle": _needs(
+        {"L": {"prefixItems": [_ref("L")], "minItems": 1}}, _ref("L")
+    ),
+    # Each member of an allOf must end, so a loop can run through one.
+    "loop_through_all_of": _needs(
+        {"N": {"allOf": [_obj(["next"], next=_ref("N"))]}}, _ref("N")
+    ),
     # A loop the parameters can do without is still refused wherever the
     # last walk reaches it.
     "loop_via_items": {
@@ -1131,6 +1139,19 @@ class TestToolParametersWithUnendingRecursion:
         parameters = _obj(["n", "loop"], n=_ref("D0"), loop=_ref("Loop"))
         parameters["$defs"] = {**defs, "D400": _STR, "Loop": _LOOP}
         return parameters
+
+    def test_tools_without_a_loop_leave_the_budget_to_the_rest(self):
+        # A tool without a $ref costs nothing; a recursive one that ends walks
+        # each of its schemas once.
+        wide = _obj(**{f"p{i}": {"type": "string"} for i in range(20000)})
+        ending = _ENDING["recursion_optional_self"]
+        schemas = [wide, ending, ending, ending, _UNENDING["recursion_hidden_branch"]]
+        tools = [
+            {"type": "function", "function": {"name": f"t{i}", "parameters": p}}
+            for i, p in enumerate(schemas)
+        ]
+        with pytest.raises(ValueError, match=r"^tools\[4\]"):
+            validate_tool_list(tools)
 
     def test_too_large_to_decide_is_admitted_at_a_bounded_cost(self):
         validate_tool_list(self._tools(self._past_the_budget()))
