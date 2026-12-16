@@ -206,6 +206,33 @@ def _native_template_floor(heads, dtype_q, dtype_kv):
 # Fixed per geometry: ask AITER once, not on every decode step.
 _template_floor = functools.cache(_native_template_floor)
 
+# A decode template's head split plans each query row as rows of this many
+# heads: AITER's 16-head persistent kernel returns a valid LSE.
+SPLIT_HEADS = 16
+
+
+@functools.cache
+def _split_heads_native(dtype_q, dtype_kv) -> bool:
+    """Whether AITER's 16-head persistent decode is native for the dtypes."""
+    support = get_mla_decode_shape_support(
+        SPLIT_HEADS, 1, dtype_q, dtype_kv, persistent=True, return_lse=True, page_size=1
+    )
+    return support.supported is True and bool(support.native)
+
+
+def _widest_work_buffers(*plans):
+    """Each work buffer at its largest shape over the `get_mla_metadata_info_v1`
+    ``plans`` (Nones skipped)."""
+    widest = []
+    for column in zip(*(p for p in plans if p is not None), strict=True):
+        shapes = [shape for shape, _ in column]
+        if isinstance(shapes[0], tuple):
+            shape = tuple(max(dims) for dims in zip(*shapes, strict=True))
+        else:
+            shape = max(shapes)
+        widest.append((shape, column[0][1]))
+    return tuple(widest)
+
 
 @functools.cache
 def _decode_groups(heads, max_q_len, dtype_q, dtype_kv) -> int:
@@ -664,6 +691,10 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             and dcp_persistent
             and self.block_size == 1
         )
+        # Read once: the work buffers below are sized for it.
+        self.decode_head_split = (
+            self.sparse_dcp_metadata_rebuild and envs.ATOM_MLA_DCP_DECODE_HEAD_SPLIT
+        )
         self._sparse_prefill_work_view_cache = {}
         self._dcp_sparse_prefill_mode = self._resolve_dcp_sparse_prefill_mode(
             config.kv_cache_dtype
@@ -917,14 +948,6 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         if self.is_sparse and max_seqlen_qo > 1:
             # Allocate a second set of persistent work buffers for sparse MTP
             # per-token layout: max_bs*max_seqlen_qo virtual seqs, each q_len=1.
-            smt_max_bs = self.max_bs * max_seqlen_qo
-            # Same widening as sparse prefill: the DCP rebuild regenerates these
-            # for the gathered query width, not for a single rank's heads.
-            sparse_mtp_num_heads = (
-                self.persistent_num_heads
-                if self.sparse_dcp_metadata_rebuild
-                else self.padded_num_attention_heads
-            )
             (
                 (smt_wmd_size, smt_wmd_type),
                 (smt_wi_size, smt_wi_type),
@@ -932,16 +955,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 (smt_ri_size, smt_ri_type),
                 (smt_rfm_size, smt_rfm_type),
                 (smt_rpm_size, smt_rpm_type),
-            ) = get_mla_metadata_info_v1(
-                smt_max_bs,
-                1,  # max_seqlen_qo=1 for per-token
-                sparse_mtp_num_heads,
-                self.dtype_q,
-                self.dtype_kv,
-                is_sparse=True,
-                fast_mode=True,
-                **_mla_seg_meta_kwargs(),
-            )
+            ) = self._sparse_mtp_work_buffer_sizes(max_seqlen_qo)
             mla_metadata["sparse_mtp_work_meta_data"] = torch.empty(
                 smt_wmd_size, dtype=smt_wmd_type, device=self.device
             )
@@ -1154,26 +1168,55 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 **_mla_seg_meta_kwargs(),
             )
 
-        allocated = sizes(max_q_len)
-        if not self.sparse_dcp_metadata_rebuild or max_q_len == 1:
-            return allocated
-        # An intermediate capture width can have higher occupancy than either
-        # endpoint. Reserve every buffer for the configured query-width range.
-        for query_length in range(1, max_q_len):
-            allocated = tuple(
-                (
-                    (
-                        tuple(max(a, b) for a, b in zip(shape, other, strict=True))
-                        if isinstance(shape, tuple)
-                        else max(shape, other)
-                    ),
-                    dtype,
-                )
-                for (shape, dtype), (other, _) in zip(
-                    allocated, sizes(query_length), strict=True
-                )
-            )
-        return allocated
+        plans = [sizes(max_q_len), self._head_split_work_buffer_sizes(self.max_bs)]
+        if self.sparse_dcp_metadata_rebuild:
+            # An intermediate capture width can have higher occupancy than either
+            # endpoint. Reserve every buffer for the configured query-width range.
+            plans += [sizes(query_length) for query_length in range(1, max_q_len)]
+        return _widest_work_buffers(*plans)
+
+    def _sparse_mtp_work_buffer_sizes(self, max_seqlen_qo: int):
+        """The sparse_mtp_* work buffers: MTP verify plans each token of up to
+        max_bs requests as a q_len=1 row, its template possibly head-split."""
+        rows = self.max_bs * max_seqlen_qo
+        # Same widening as sparse prefill: the DCP rebuild regenerates these
+        # for the gathered query width, not for a single rank's heads.
+        heads = (
+            self.persistent_num_heads
+            if self.sparse_dcp_metadata_rebuild
+            else self.padded_num_attention_heads
+        )
+        return _widest_work_buffers(
+            get_mla_metadata_info_v1(
+                rows,
+                1,  # max_seqlen_qo=1 for per-token
+                heads,
+                self.dtype_q,
+                self.dtype_kv,
+                is_sparse=True,
+                fast_mode=True,
+                **_mla_seg_meta_kwargs(),
+            ),
+            self._head_split_work_buffer_sizes(rows),
+        )
+
+    def _head_split_work_buffer_sizes(self, rows: int):
+        """The work buffers a head-split template over up to ``rows`` query rows
+        fills (`_decode_head_groups`), else None. AITER reserves a 16-head row
+        as many reduce tiles as a whole one, so the split needs about
+        heads // 16 times the whole rows' reduce maps."""
+        groups = self._split_groups(self.persistent_num_heads)
+        if groups == 1:
+            return None
+        return get_mla_metadata_info_v1(
+            min(rows * groups, 256),
+            1,
+            SPLIT_HEADS,
+            self.dtype_q,
+            self.dtype_kv,
+            is_sparse=True,
+            fast_mode=True,
+        )
 
     def _active_work_indptr(self, work_indptr, heads, max_q_len):
         # AITER launches one worker per entry minus one. Only sparse DCP sizes
@@ -1211,7 +1254,31 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             or work_indptr.numel() < groups + 1
         ):
             return None
-        return (rows, heads, self.dtype_q, self.dtype_kv)
+        return (
+            rows,
+            heads,
+            self.dtype_q,
+            self.dtype_kv,
+            self._decode_head_groups(width, heads),
+        )
+
+    def _split_groups(self, heads: int) -> int:
+        """16-head rows a query row of ``heads`` heads splits into under
+        ATOM_MLA_DCP_DECODE_HEAD_SPLIT, else 1."""
+        groups, rest = divmod(heads, SPLIT_HEADS)
+        return groups if self.decode_head_split and groups > 1 and rest == 0 else 1
+
+    def _decode_head_groups(self, width: int, heads: int) -> int:
+        """Head groups a whole-row template plans each query row as: the
+        `_split_groups` while ``width`` rows of them still fit one workgroup a
+        row, else 1. A decode row costs one workgroup whatever the batch, so a
+        small batch spreads over that many times the CUs."""
+        groups = self._split_groups(heads)
+        if groups == 1 or not _split_heads_native(self.dtype_q, self.dtype_kv):
+            return 1
+        cap = min(256, _decode_groups(SPLIT_HEADS, 1, self.dtype_q, self.dtype_kv))
+        unit_rows = self.model_runner.forward_vars["sparse_cu_seqlens_q"].gpu.numel()
+        return groups if width * groups <= cap and width * groups < unit_rows else 1
 
     def _sparse_dcp_fallback_set(self):
         """The preallocated set a consumer with fewer query rows than the
@@ -1228,7 +1295,20 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         return tuple(fallback)
 
     def _with_fallback(self, plan):
-        return None if plan is None else (*plan, self.sparse_dcp_fallback)
+        """The published template (see `AttentionMetaData.sparse_dcp_decode_plan`)."""
+        if plan is None:
+            return None
+        *geometry, groups = plan
+        split = None
+        if groups > 1:
+            var = self.model_runner.forward_vars
+            # The split rows' unit q / page CSR, as the builder planned them.
+            split = (
+                groups,
+                var["sparse_cu_seqlens_q"].gpu,
+                var["sparse_kv_last_page_lens"].gpu,
+            )
+        return (*geometry, self.sparse_dcp_fallback, split)
 
     def _set_mla_persistent_worker_buffers_sparse_mtp(
         self,
@@ -1253,6 +1333,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         plan = self._sparse_dcp_decode_plan(
             num_tokens, heads, var["sparse_mtp_work_indptr"], graph_tokens
         )
+        groups = 1 if plan is None else plan[4]
+        rows, heads = num_tokens * groups, heads // groups
         split_params = {
             "kv_granularity": (
                 triton.next_power_of_2(self.index_topk_out)
@@ -1271,12 +1353,10 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         reduce_final_map = var["sparse_mtp_reduce_final_map"]
         reduce_partial_map = var["sparse_mtp_reduce_partial_map"]
         get_mla_metadata_v1(
-            var["sparse_cu_seqlens_q"].gpu[: num_tokens + 1],
+            var["sparse_cu_seqlens_q"].gpu[: rows + 1],
             # Unit placeholders give even empty rows their own workgroup.
-            var["sparse_cu_seqlens_q" if plan else "sparse_kv_indptr"].gpu[
-                : num_tokens + 1
-            ],
-            var["sparse_kv_last_page_lens"].gpu[:num_tokens],
+            var["sparse_cu_seqlens_q" if plan else "sparse_kv_indptr"].gpu[: rows + 1],
+            var["sparse_kv_last_page_lens"].gpu[:rows],
             heads,
             1,  # nhead_kv
             True,
@@ -1363,11 +1443,17 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             if use_sparse_meta and max_q_len == 1 and not only_update
             else None
         )
+        heads, rows = self.persistent_num_heads, bs
         if plan is not None:
             split_params.update(
                 kv_granularity=triton.next_power_of_2(self.index_topk_out),
                 max_split_per_batch=1,
             )
+            if plan[4] > 1:
+                heads, rows = heads // plan[4], bs * plan[4]
+                work_indptr = self._active_work_indptr(
+                    var[f"{prefix}work_indptr"], heads, max_q_len
+                )
         kv_indptr_for_metadata = (
             var[f"{prefix}sparse_kv_indptr"].gpu[: bs + 1]
             if use_sparse_meta
@@ -1389,8 +1475,9 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         )
         cu_seqlens_q = var[f"{prefix}cu_seqlens_q"].gpu[: bs + 1]
         if plan is not None:
-            cu_seqlens_q = var["sparse_cu_seqlens_q"].gpu[: bs + 1]
+            cu_seqlens_q = var["sparse_cu_seqlens_q"].gpu[: rows + 1]
             kv_indptr_for_metadata = cu_seqlens_q
+            kv_last_page_lens_for_metadata = var["sparse_kv_last_page_lens"].gpu[:rows]
         if only_update:
             decode_update_mla_metadata_v1(
                 cu_seqlens_q,
@@ -1417,7 +1504,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 cu_seqlens_q,
                 kv_indptr_for_metadata,
                 kv_last_page_lens_for_metadata,
-                self.persistent_num_heads,
+                heads,
                 1,  # nhead_kv,
                 True,
                 work_meta_data,

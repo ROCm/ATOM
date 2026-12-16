@@ -16,6 +16,7 @@ from aiter.ops.triton.fusions.fused_kv_cache import q_nope_prestored_supported
 from aiter.ops.triton.utils._triton import arch_info
 
 from atom.model_ops.mla_fused import kup_qpe_static_reason, kup_qpe_step_reason
+from atom.model_ops.rotary_embedding import NoPositionalRotaryEmbedding
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -196,11 +197,86 @@ class FusedKupQpe(PrestoredQOut):
         )
 
 
+def nope_q_tail_dims_supported(nope: int, rope: int, kv_lora_rank: int) -> bool:
+    """`decode_qtail`'s ``tl.arange`` over each width compiles only for powers
+    of two, and its 128-wide column blocks have no tail mask."""
+    dims = (nope, rope, kv_lora_rank)
+    return all(d > 0 and d & (d - 1) == 0 for d in dims) and kv_lora_rank % 128 == 0
+
+
+class NopeQTail:
+    """ATOM_MLA_DECODE_QTAIL: a NoPE layer's QREP decode query in one kernel
+    (`decode_qtail.mla_decode_qtail`): the W_K absorb into the FP8 q_out, the
+    identity-rope half and the step's KV-cache rows. A step without the BF16
+    absorb into an FP8 q_out (`MLAAttention._absorb_into_q_out`) returns None
+    and keeps the default path."""
+
+    @staticmethod
+    def eligible(layer, q, kv_cache, attn_metadata, use_qrep) -> bool:
+        return (
+            use_qrep
+            and not layer._fused_q_head_pad
+            and layer._absorb_into_q_out(kv_cache, attn_metadata.dtype_q)
+            and kv_cache.dtype == attn_metadata.dtype_q
+            and attn_metadata.slot_mapping.numel() == q.shape[0]
+        )
+
+    def prepare(
+        self,
+        layer,
+        *,
+        q,
+        q_scale,
+        k_nope,
+        k_rope,
+        positions,
+        kv_cache,
+        attn_metadata,
+        use_qrep,
+    ):
+        if not self.eligible(layer, q, kv_cache, attn_metadata, use_qrep):
+            return None
+        from atom.model_ops.mla_fused.decode_qtail import mla_decode_qtail
+
+        q_nope, q_pe = layer._q_proj_and_k_up_proj(
+            q, x_scale=q_scale, group=True, k_up_proj=False
+        )
+        q_out = torch.empty(
+            (*q_nope.shape[:2], layer.kv_lora_rank + layer.qk_rope_head_dim),
+            dtype=attn_metadata.dtype_q,
+            device=q.device,
+        )
+        mla_decode_qtail(
+            q_nope,
+            q_pe,
+            layer.W_K_qrep,
+            q_out,
+            k_nope,
+            k_rope,
+            kv_cache,
+            attn_metadata.slot_mapping,
+            layer._q_scale,
+            layer._k_scale,
+        )
+        return DecodeQ(None, None, q_out, rope_cache_done=True)
+
+
 def select_decode_q_writer(layer):
     """The decode q writer for `layer`, decided once at init; None keeps the
     default path. BF16 absorb without FP4 BMM is what
     `MLAAttention.process_weights_after_loading` turns into an unscaled W_K;
     aiter's query decides which archs take a prestored q_nope."""
+    if (
+        envs.ATOM_MLA_DECODE_QTAIL
+        and layer.qrep_enabled
+        and not layer.kv_shuffled
+        and not layer.use_seg_mla
+        and isinstance(layer.rotary_emb, NoPositionalRotaryEmbedding)
+        and nope_q_tail_dims_supported(
+            layer.qk_nope_head_dim, layer.qk_rope_head_dim, layer.kv_lora_rank
+        )
+    ):
+        return NopeQTail()
     fuse = envs.ATOM_MLA_FUSED_KUP_QPE
     prestored = (
         envs.ATOM_MLA_ABSORB_BF16_FUSE_QOUT
