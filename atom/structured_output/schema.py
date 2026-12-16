@@ -275,10 +275,13 @@ def _finite_instance(node, done, memo, targets, finite):
     kinds = node.get("type")
     kinds = [kinds] if isinstance(kinds, str) else kinds
     if not isinstance(kinds, list):
-        # walle reads a typeless shape as its type; only `required` and
-        # `minItems` can make one need a value.
-        shapes = (("object", "required"), ("array", "minItems"))
-        kinds = [kind for kind, key in shapes if key in node]
+        # walle reads a typeless shape as its type; each shape is an
+        # alternative, so one that ends is enough.
+        shapes = (
+            ("object", ("properties", "required")),
+            ("array", ("items", "prefixItems", "minItems")),
+        )
+        kinds = [kind for kind, keys in shapes if any(k in node for k in keys)]
     properties, prefix = _dict(node, "properties"), _list(node, "prefixItems")
     least = node.get("minItems")
     least = least if isinstance(least, (int, float)) and least > 0 else 0

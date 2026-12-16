@@ -1077,6 +1077,18 @@ _ENDING = {
     "ref_past_4_kib": _needs(
         {"L" * 5000: _obj(["n"], n=_ref("L" * 5000))}, _ref("L" * 5000)
     ),
+    # A typeless schema of both shapes may be either: one that ends is enough.
+    "typeless_object_shape_ends_an_array_loop": _needs(
+        {"L": {"properties": {"a": _STR}, "minItems": 1, "items": _ref("L")}},
+        _ref("L"),
+    ),
+    "typeless_items_shape_ends_an_object_loop": _needs(
+        {"L": {**_obj(["n"], typed=False, n=_ref("L")), "items": _STR}}, _ref("L")
+    ),
+    "typeless_prefix_items_shape_ends_an_object_loop": _needs(
+        {"L": {**_obj(["n"], typed=False, n=_ref("L")), "prefixItems": [_STR]}},
+        _ref("L"),
+    ),
     # A nested $id rebases the refs below it, which the check does not read.
     "nested_id": {
         **_obj(["n"], n=_ref("Node")),
