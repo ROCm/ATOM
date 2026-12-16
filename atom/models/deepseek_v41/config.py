@@ -204,7 +204,8 @@ class DeepseekV41TextConfig(PretrainedConfig):
         kwargs.setdefault("fp4ptpc", False)
         # Whether an FP4PTPC checkpoint also converted the draft's linears
         # (`weights.draft_linears_converted`). The published conversion keeps
-        # `mtp.` native, so this is False unless the checkpoint says otherwise.
+        # `mtp.` native, so this is False unless the checkpoint says otherwise;
+        # None until the weights are there (`weights.resolve_fp4ptpc_draft`).
         kwargs.setdefault("fp4ptpc_draft", False)
         super().__init__(**kwargs)
         # transformers >= 5.13 folds rope_theta into rope_parameters when

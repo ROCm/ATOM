@@ -23,6 +23,7 @@ from atom.models.deepseek_v41.weights import (
     build_weight_manifest,
     checkpoint_schema,
     draft_linears_converted,
+    resolve_fp4ptpc_draft,
 )
 
 from .reference import FIXTURES, FP4PTPC_QUANTIZATION, fp4ptpc_config
@@ -640,7 +641,7 @@ def test_draft_linears_converted_reads_the_checkpoint(tmp_path):
 
 def test_draft_linears_converted_resolves_a_hub_id(tmp_path, monkeypatch):
     """A hub id reads its snapshot in the hub cache; one not downloaded yet
-    reads as not converted, as `unquantized_layer_keys` does."""
+    cannot tell (None)."""
     snapshot = tmp_path / "snapshot"
     snapshot.mkdir()
     _checkpoint(snapshot, {"mtp.0.attn.wkv.weight_scale": torch.ones(512, 1)})
@@ -658,4 +659,57 @@ def test_draft_linears_converted_resolves_a_hub_id(tmp_path, monkeypatch):
         raise FileNotFoundError(repo_id)
 
     monkeypatch.setattr(weight_utils, "snapshot_download", not_downloaded)
-    assert not draft_linears_converted("org/converted")
+    assert draft_linears_converted("org/converted") is None
+
+
+def test_a_config_only_snapshot_defers_the_draft_format(tmp_path, monkeypatch):
+    """Reading a hub id's config fetches `config.json` into its snapshot before
+    any weight. The probe cannot tell from that (None), the config still
+    loads, and the format is asked again where it is used, once the weights
+    are there: the checkpoint schema the Engram reader opens, and the draft."""
+    from atom.model_loader import deepseek_v41 as loader
+
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    raw = json.loads((FIXTURES / "config.json").read_text())
+    (snapshot / "config.json").write_text(
+        json.dumps({**raw, "quantization_config": FP4PTPC_QUANTIZATION})
+    )
+    monkeypatch.setattr(
+        weight_utils, "snapshot_download", lambda repo_id, **kwargs: str(snapshot)
+    )
+    assert draft_linears_converted(snapshot) is None
+    assert draft_linears_converted("org/converted") is None
+    config = get_hf_config(str(snapshot))
+    assert config.fp4ptpc_draft is None
+    # Still unknown: read as the published conversion, and left unknown.
+    assert not resolve_fp4ptpc_draft(config, "org/converted")
+    assert config.fp4ptpc_draft is None
+
+    # The weights arrive, the draft's linears converted too.
+    _checkpoint(snapshot, {"mtp.0.attn.wkv.weight_scale": torch.ones(512, 1)})
+    assert resolve_fp4ptpc_draft(config, "org/converted")
+    assert config.fp4ptpc_draft is True
+
+    schemas = []
+
+    class Reader:
+        def __init__(self, directory, schema):
+            schemas.append(schema)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def engram_tables(self, config):
+            return {}
+
+    monkeypatch.setattr(loader, "CheckpointReader", Reader)
+    config.fp4ptpc_draft = None
+    with loader.engram_tables(snapshot, config):
+        pass
+    assert config.fp4ptpc_draft is True
+    assert "mtp.0.attn.wkv.weight_scale" in schemas[0]
+    assert "mtp.0.attn.wkv.scale" not in schemas[0]

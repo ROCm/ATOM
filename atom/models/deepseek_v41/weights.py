@@ -94,15 +94,32 @@ class LocalWeight:
         return tuple(shape)
 
 
-def draft_linears_converted(model) -> bool:
+def draft_linears_converted(model) -> bool | None:
     """Whether the checkpoint `model` (a directory, or a hub id resolved by
     `local_model_dir`) stores the draft's linears as FP4PTPC's per-channel FP8
-    (`weight_scale`) instead of native blocks (`scale`). False when it is not a
-    local checkpoint, such as a hub id not downloaded yet."""
+    (`weight_scale`) instead of native blocks (`scale`). None when its weights
+    are not there to tell: not a local checkpoint, such as a hub id not
+    downloaded yet, or a snapshot holding only the `config.json` that reading
+    the config fetched (`resolve_fp4ptpc_draft` asks again later)."""
     directory = local_model_dir(str(model))
     if not directory or not Path(directory).is_dir():
-        return False
-    return "mtp.0.attn.wkv.weight_scale" in SafetensorsShards(directory).weight_map
+        return None
+    shards = SafetensorsShards(directory)
+    if shards.index is None and not shards.shards:
+        return None
+    return "mtp.0.attn.wkv.weight_scale" in shards.weight_map
+
+
+def resolve_fp4ptpc_draft(config, model) -> bool:
+    """`config.fp4ptpc_draft`, asking the checkpoint `model` again when the
+    config was read before its weights were there (None), and recording the
+    answer on `config`. Called where the format is used, after the backbone's
+    weights are loaded: the checkpoint schema and the draft's construction. A
+    checkpoint that still cannot tell reads as the published conversion."""
+    converted = getattr(config, "fp4ptpc_draft", False)
+    if converted is None:
+        converted = config.fp4ptpc_draft = draft_linears_converted(model)
+    return bool(converted)
 
 
 def checkpoint_schema(config) -> dict[str, WeightSpec]:
