@@ -159,6 +159,18 @@ def test_sft_update_reports_a_skipped_update(monkeypatch):
     assert eng._engine_update_sft(batch)["nonfinite_update_skipped"] == 1.0
 
 
+def test_dense_update_reports_a_skipped_update(monkeypatch):
+    eng = _engine(monkeypatch, overlap=False, bins=[[0, 1], [2, 3]])
+    eng.engine_config = {"skip_nonfinite_grad": True}
+
+    def skipped_step():
+        eng._update_skipped = True
+        return 0.0
+
+    eng._optimizer_step = skipped_step
+    assert eng.engine_update_policy(_batch())["nonfinite_update_skipped"] == 1.0
+
+
 def test_sft_refuses_overlap(monkeypatch):
     eng = _engine(monkeypatch, overlap=True, bins=[])
     with pytest.raises(NotImplementedError, match="overlap_grad_reduce"):

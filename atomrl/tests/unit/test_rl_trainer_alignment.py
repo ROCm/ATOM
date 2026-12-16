@@ -1096,6 +1096,14 @@ def test_the_ray_setup_picks_its_rollout_from_the_rollout_kind() -> None:
     assert ".transport" not in source
 
 
+def test_the_ray_step_masks_rollout_log_probs_and_reports_the_fraction() -> None:
+    """The helper's tests call it directly; this pins where the step uses it."""
+    source = inspect.getsource(RLTrainer._train_with_ray_controller)
+    mask = source.index("self._mask_nonfinite_rollout_logprobs(")
+    assert mask < source.index("self._rollout_batch_tensors(")
+    assert "metrics.update(nonfinite_metrics)" in source
+
+
 @pytest.mark.parametrize(
     "kl_penalty, kl_coeff",
     [("k3", 0.01), ("low_var_kl", 0.01), ("kl", 0.01), ("mse", 0.01), ("abs", 0.0)],
