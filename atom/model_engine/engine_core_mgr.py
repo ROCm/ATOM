@@ -1419,6 +1419,18 @@ class CoreManager:
             for seq, hint in zip(seqs, hints):
                 route = self._select_dp_rank_for_seq_locked(seq, hint)
                 dp_rank = route.rank
+                if req_trace.ON:
+                    # The rank a request was given and by whom (the router's
+                    # hint or this policy), with its session for replaying
+                    # routing offline.
+                    req_trace.ev(
+                        seq,
+                        "dispatch",
+                        rank=dp_rank,
+                        hinted=hint is not None,
+                        session=getattr(seq, "dp_session_id", None),
+                        parent=getattr(seq, "dp_parent_session_id", None),
+                    )
                 if track_load:
                     self._charge_seq_load_locked(seq, dp_rank, credit=route.credit)
                     if self._backlog is not None:

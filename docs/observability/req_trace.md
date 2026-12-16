@@ -49,6 +49,7 @@ One JSON object per line:
 | event | where | meaning |
 |-------|-------|---------|
 | `recv` | engine core input thread | the request reached the engine core |
+| `dispatch` (`rank`, `hinted`, `session`, `parent`) | API process (CoreManager) | the DP rank a request was sent to, whether the router chose it (`hinted`), and its session lineage |
 | `queued` | `Scheduler.add` / `extend` | entered the waiting queue |
 | `defer` (`reason`) | scheduler waiting loop | passed over this pass, and why; written only when the reason changes |
 | `sched_prefill` (`chunk`, `cached`) | scheduler | a prefill chunk scheduled (the first one ends the queue wait) |
