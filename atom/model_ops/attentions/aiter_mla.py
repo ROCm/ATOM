@@ -1034,19 +1034,11 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                     self.index_logits_workspace.nbytes / (1 << 30),
                 )
             # An FP4 prefill plane is as wide as its longest row, not the model
-            # length: cut to the decode plane above, a long-context prefill
+            # length: cut to a small decode plane, a long-context prefill
             # scores in bands of a few dozen rows. A plane of its own, also
             # before the memory profile, leaves the decode plane (and what is
             # sized off it, the mono indexer's ILOG) as it is.
-            capacity = self._fp4_prefill_plane_capacity()
-            if capacity:
-                self.index_prefill_logits_workspace = LogitsWorkspace(
-                    capacity, self.device
-                )
-                logger.info(
-                    "FP4 prefill indexer logits workspace: %.2f GiB",
-                    self.index_prefill_logits_workspace.nbytes / (1 << 30),
-                )
+            self.index_prefill_logits_workspace = self._fp4_prefill_plane()
             for module in sfc.values():
                 impl = getattr(module, "impl", None)
                 # The indexer writes all three; an attention impl holds the
@@ -3279,6 +3271,30 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             return 0
         rows = cdiv(self.max_num_batched_tokens, get_pcp_world_size())
         return plane_capacity(rows, self.model_runner.config.max_model_len)
+
+    def _fp4_prefill_plane(self) -> LogitsWorkspace | None:
+        """The plane the FP4 prefill bands its rows against, None for none
+        (then the logits budget's bands). A plane of its own only when it holds
+        more than the decode plane: at a large max_num_seqs the decode plane
+        already holds as many of a step's rows, so the prefill bands against it
+        as it did before, and no second plane comes out of the KV pool."""
+        capacity = self._fp4_prefill_plane_capacity()
+        if not capacity:
+            return None
+        decode = self.index_logits_workspace
+        if decode is not None and decode.capacity >= capacity:
+            logger.info(
+                "FP4 prefill indexer bands against the decode logits plane "
+                "(%.2f GiB already holds a step's rows)",
+                decode.nbytes / (1 << 30),
+            )
+            return decode
+        plane = LogitsWorkspace(capacity, self.device)
+        logger.info(
+            "FP4 prefill indexer logits workspace: %.2f GiB",
+            plane.nbytes / (1 << 30),
+        )
+        return plane
 
     def _plan_concat_passes(self, bs, row_ends, pcp_split, has_cached, group, prefix):
         """The FP8 prefill's passes over the ``prefix`` set's requests (under PCP

@@ -5,12 +5,14 @@
 """When the sparse MLA builder pins an FP4 prefill logits plane, how big it is,
 and that the FP4 prefill bands against it.
 
-`_fp4_prefill_plane_capacity` decides at init whether every builder allocates a
-second logits plane (up to the logits budget per GPU, counted against the KV
-pool) for the FP4 prefill to band its rows against, and `_prefill_fp4_rows`
-decides which plane those rows are banded against. A wrong answer is silent: an
-FP8-index deployment would lose that memory for nothing, and an FP4 one would
-fall back to bands sized by the decode plane. These pin both.
+`_fp4_prefill_plane_capacity` sizes, and `_fp4_prefill_plane` decides at init
+whether every builder allocates, a second logits plane (up to the logits budget
+per GPU, counted against the KV pool) for the FP4 prefill to band its rows
+against; `_prefill_fp4_rows` decides which plane those rows are banded against.
+A wrong answer is silent: an FP8-index deployment, or one whose decode plane
+already holds a step's rows (a large max_num_seqs), would lose that memory for
+nothing, and an FP4 one with a small decode plane would fall back to bands
+sized by it. These pin all three.
 
 The methods run unbound on stubs carrying only the attributes they read, so the
 code under test is the shipped code. `aiter_mla` is loaded against AITER's
@@ -104,3 +106,55 @@ def test_fp4_prefill_bands_against_its_own_plane(monkeypatch):
     out = Builder._prefill_fp4_rows(builder, None, 0, metadata, None, 0, None)
     assert out == "rows"
     assert seen["workspace"] is prefill_plane
+
+
+class _Plane:
+    def __init__(self, capacity, device=None):
+        self.capacity = capacity
+        self.device = device
+        self.nbytes = capacity * 4
+
+
+def _plane_builder(want, decode):
+    return SimpleNamespace(
+        _fp4_prefill_plane_capacity=lambda: want,
+        index_logits_workspace=decode,
+        device="cpu",
+    )
+
+
+@pytest.fixture
+def allocations(monkeypatch):
+    made = []
+
+    def make(capacity, device):
+        made.append(capacity)
+        return _Plane(capacity, device)
+
+    monkeypatch.setattr(aiter_mla, "LogitsWorkspace", make)
+    return made
+
+
+def test_no_prefill_plane_outside_fp4_plain_tp(allocations):
+    builder = _plane_builder(0, _Plane(1 << 20))
+    assert Builder._fp4_prefill_plane(builder) is None
+    assert allocations == []
+
+
+@pytest.mark.parametrize("decode_capacity", [384, 512], ids=["equal", "larger"])
+def test_a_decode_plane_as_large_is_reused_not_doubled(allocations, decode_capacity):
+    # A large max_num_seqs: the decode plane already holds a step's rows, so
+    # the prefill bands against it and no second plane is pinned.
+    decode = _Plane(decode_capacity)
+    builder = _plane_builder(384, decode)
+    assert Builder._fp4_prefill_plane(builder) is decode
+    assert allocations == []
+
+
+@pytest.mark.parametrize(
+    "decode", [None, _Plane(64)], ids=["no-decode-plane", "smaller"]
+)
+def test_a_small_decode_plane_gets_a_prefill_plane_of_its_own(allocations, decode):
+    plane = Builder._fp4_prefill_plane(_plane_builder(384, decode))
+    assert allocations == [384]
+    assert plane is not decode and plane.capacity == 384
