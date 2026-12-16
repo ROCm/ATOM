@@ -3,8 +3,9 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """The block pass's ring metadata as the torch chain it was before
 `atom.spec_decode.dspark_fused_prep.ring_block_meta` fused it: the reference
-the kernel is checked against (`test_dspark_fused_prep.py`) and the arithmetic
-the CPU simulation of a request's life runs (`test_dspark_window_ring.py`).
+the kernel is checked against (`tests/gpu/test_dspark_fused_prep.py`) and
+the arithmetic the CPU simulation of a request's life runs
+(`test_dspark_window_ring.py`).
 """
 
 from __future__ import annotations

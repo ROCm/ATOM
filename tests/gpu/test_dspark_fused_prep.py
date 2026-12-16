@@ -3,26 +3,13 @@
 """`dspark_fused_prep` writes what the torch chains it replaced write, bit for
 bit: the block pass's ring metadata against `dspark_ring_reference`, the
 context tag write against its `index_copy_`, the K/V saturation against two
-clamps. Needs a GPU, or a CPU run under ``TRITON_INTERPRET=1`` (set before
-import)."""
+clamps."""
 
 from __future__ import annotations
 
-import os
-
-import pytest
-
-torch = pytest.importorskip("torch")
-pytest.importorskip("triton")
-
-if torch.cuda.is_available():
-    DEV = "cuda"
-elif os.environ.get("TRITON_INTERPRET") == "1":
-    DEV = "cpu"
-else:
-    pytest.skip("needs a GPU or TRITON_INTERPRET=1", allow_module_level=True)
-
 import dspark_ring_reference as ring_ref
+import pytest
+import torch
 
 from atom.spec_decode.dspark_fused_prep import (
     ring_block_meta,
@@ -30,6 +17,8 @@ from atom.spec_decode.dspark_fused_prep import (
     write_ring_tags,
 )
 from atom.spec_decode.dspark_window_ring import window_table_cols
+
+DEV = "cuda"
 
 W, E = 2048, 64
 

@@ -578,7 +578,7 @@ def test_a_staged_step_writes_the_ring_through_the_kv_builder(monkeypatch):
     kvb.model_runner = runner
     monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self, *a, **k: self)
     # The tag write's Triton kernel needs a GPU; its reference writes the same
-    # values (test_dspark_fused_prep.py).
+    # values (tests/gpu/test_dspark_fused_prep.py).
     monkeypatch.setitem(
         sys.modules,
         "atom.spec_decode.dspark_fused_prep",

@@ -16,7 +16,7 @@ ahead, so their GPU time is the cost:
   write: one a layer instead of two.
 
 Integer arithmetic and a clamp: every value written is the torch chain's
-(`tests/dspark_ring_reference.py`) bit for bit (`tests/test_dspark_fused_prep.py`).
+(`tests/dspark_ring_reference.py`) bit for bit (`tests/gpu/test_dspark_fused_prep.py`).
 """
 
 from __future__ import annotations
