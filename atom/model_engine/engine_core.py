@@ -166,7 +166,8 @@ class EngineCore:
     # its own interpreter; `_setup_engine_process` is the only writer.
     _process_name = "EngineCore"
     # Whether the engine reports its prefill backlog to the CoreManager
-    # (`share_cache` routing); the data-parallel engine turns it on.
+    # (`share_cache` routing); the data-parallel engine turns it on, and so
+    # does a DP engine that steps alone (`reports_prefill_backlog`).
     _report_backlog = False
     # Objects called around every step: `before_schedule()` ahead of
     # `schedule()`, `on_forward_done(seconds)` after a real forward or a DP

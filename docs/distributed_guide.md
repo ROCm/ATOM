@@ -75,7 +75,7 @@ Data Parallelism runs multiple independent engine replicas, each handling a subs
 
 ### Architecture
 
-When `data_parallel_size > 1`, `EngineCore.run_engine()` instantiates a `DPEngineCoreProc` instead of a plain `EngineCore`:
+When `data_parallel_size > 1`, `EngineCore.run_engine()` instantiates a `DPEngineCoreProc` instead of a plain `EngineCore`. The exception is `--enable-dwdp`: its engines never run a collective together, so each is a plain `EngineCore` that steps on its own (`dp_lockstep` in `atom/model_engine/capabilities.py`).
 
 ```python
 # atom/model_engine/engine_core.py

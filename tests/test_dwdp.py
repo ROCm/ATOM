@@ -38,6 +38,8 @@ def modules():
             load("atom.model_engine.model_runner"),
             load("atom.model_engine.llm_engine"),
             load("atom.model_ops.moe"),
+            load("atom.model_ops.embed_head"),
+            load("atom.spec_decode.drafter"),
         )
 
 
@@ -454,6 +456,132 @@ def test_a_dwdp_forward_builds_no_dp_metadata(dwdp):
         reset_forward_context()
 
 
+class _Decided(Exception):
+    """Raised by the stand-in `ForwardMode.decide`: the step stops there."""
+
+
+@pytest.mark.parametrize("dwdp,size", [(False, 4), (True, 1)])
+def test_a_dwdp_step_decides_its_shape_without_the_dp_group(
+    monkeypatch, modules, dwdp, size
+):
+    """Given a DP group, `ForwardMode.decide` joins its collective every step:
+    a DWDP engine would wait there on a peer that idles."""
+    mr = modules[0]
+    cpu_group = object()
+    monkeypatch.setattr(
+        mr, "get_dp_group", lambda: types.SimpleNamespace(cpu_group=cpu_group)
+    )
+    seen = {}
+
+    def decide(**kwargs):
+        seen.update(kwargs)
+        raise _Decided
+
+    monkeypatch.setattr(mr, "ForwardMode", types.SimpleNamespace(decide=decide))
+    runner = object.__new__(mr.ModelRunner)
+    runner.config = atom_config_double(enable_dwdp=dwdp, parallel_config=_pc(4))
+    runner.enforce_eager = True
+    runner.capture_sizes_np = np.zeros(1, dtype=np.int32)
+    runner.running_tokens_per_dp_rank = np.zeros(size, dtype=np.int32)
+    runner.tbo_decode_graphs = False
+    runner.attn_metadata_builder = types.SimpleNamespace(
+        step_needs_eager=lambda batch: False
+    )
+    runner._dspark_apply_q_bucket = lambda batch: None
+    runner._local_tbo_eligibility = lambda batch: None
+    runner._producer_graph_shapes = lambda: None
+    with pytest.raises(_Decided):
+        mr.ModelRunner.prepare_model(runner, types.SimpleNamespace(num_spec_step=0))
+    assert seen["dp_size"] == size
+    assert seen["dp_group"] is (None if dwdp else cpu_group)
+
+
+@pytest.mark.parametrize("dwdp,shards", [(False, True), (True, False)])
+def test_a_dwdp_lm_head_is_not_marked_dp_sharded(monkeypatch, modules, dwdp, shards):
+    """Pins the flag only: a DWDP forward also has no `dp_metadata` to shard
+    on. Every other condition for sharding the vocab over DP holds here."""
+    eh = modules[3]
+    monkeypatch.setattr(
+        eh,
+        "get_tp_group",
+        lambda: types.SimpleNamespace(world_size=1, rank_in_group=0),
+    )
+    monkeypatch.setattr(eh, "is_plugin_mode", lambda: False)
+    monkeypatch.setattr(eh, "dp_shards_vocab", lambda tp_size, num_embeddings: True)
+    config = atom_config_double(enable_dwdp=dwdp, parallel_config=_pc(4))
+    monkeypatch.setattr(eh, "get_current_atom_config", lambda: config)
+    head = eh.ParallelLMHead(16, 8)
+    assert head.dp_shards_vocab is shards
+
+
+@pytest.mark.parametrize("dwdp", [False, True])
+def test_a_dwdp_draft_pass_asks_no_peer_for_its_height(monkeypatch, modules, dwdp):
+    """A height this rank alone knows is gathered over the DP group; a DWDP
+    engine has no peer to answer, and builds no DP table."""
+    drafter = modules[4]
+    asked = []
+
+    def gather(parallel_config, running_tokens):
+        asked.append(running_tokens)
+        return np.full(4, running_tokens, dtype=np.int32)
+
+    monkeypatch.setattr(
+        drafter.DPMetadata, "gather_running_tokens", staticmethod(gather)
+    )
+    me = types.SimpleNamespace(
+        config=atom_config_double(enable_dwdp=dwdp, parallel_config=_pc(4)),
+        runner=types.SimpleNamespace(
+            running_tokens_per_dp_rank=np.zeros(1 if dwdp else 4, dtype=np.int32)
+        ),
+    )
+    fc = types.SimpleNamespace(context=types.SimpleNamespace(), dp_metadata=None)
+    drafter.Drafter._publish_draft_shape(
+        me,
+        fc,
+        6,
+        8,
+        running_tokens_are_unified=False,
+        scheduled_tokens_gpu=torch.zeros(1, dtype=torch.int32),
+    )
+    assert fc.context.running_tokens == 8
+    assert asked == ([] if dwdp else [8])
+    assert (fc.dp_metadata is None) is dwdp
+
+
+@pytest.mark.parametrize("dwdp,reports", [(False, False), (True, True)])
+def test_a_dwdp_engine_loop_reports_its_backlog_each_pass(monkeypatch, dwdp, reports):
+    """Through the real `EngineCore.busy_loop`: one idle pass, then shutdown."""
+    monkeypatch.setattr(ec, "yield_gil", lambda: None)
+    config = atom_config_double(
+        enable_dwdp=dwdp, dp_load_balance="share_cache", parallel_config=_pc(4)
+    )
+    reported = []
+    passes = iter([False, True])
+    engine = types.SimpleNamespace(
+        utility_queue=None,
+        utility_handler=types.SimpleNamespace(
+            process_queue=lambda *args: None, push_metrics=lambda **kw: None
+        ),
+        pull_and_process_input_queue=lambda: next(passes),
+        _report_backlog=ec.reports_prefill_backlog(config),
+        _report_prefill_backlog=reported.append,
+        _is_engine_held=lambda: False,
+        has_pending_kv_work=lambda: False,
+        _wait_for_input=lambda: None,
+        _drain_kv_work_at_exit=lambda: None,
+        scheduler=types.SimpleNamespace(
+            heartbeat_throughput=lambda now: None,
+            is_finished=lambda: True,
+            engine_stats=types.SimpleNamespace(note_idle=lambda now: None),
+            publish_kv_events=lambda: None,
+            shutdown_kv_events=lambda: None,
+            close_kv_connector=lambda: None,
+        ),
+    )
+    ec.EngineCore.busy_loop(engine)
+    assert len(reported) == (1 if reports else 0)
+
+
 @pytest.mark.parametrize("world", [2, 4, 8])
 def test_the_staging_slot_is_the_whole_table_in_global_order(world):
     from atom.model_ops.fused_moe.dwdp import table_rows
@@ -571,13 +699,10 @@ def test_the_dwdp_moe_config_shards_as_ep_without_exchanging_tokens(
     assert (ep.exchanges_tokens, ep.splits_shared_rows) == (True, True)
 
 
-@pytest.mark.parametrize("dwdp", [False, True])
-def test_a_dwdp_moe_layer_registers_as_it_is_built(monkeypatch, modules, dwdp):
-    """Construction is the only registration: the runtime stages the layers
-    `register_dwdp_layer` saw, each holding its own EP slice."""
-    moe = modules[2]
-    registered = []
-    monkeypatch.setattr(moe, "register_dwdp_layer", registered.append)
+def _moe_layer_on_rank_1_of_4(monkeypatch, moe, dwdp, n_shared=0):
+    """A FusedMoE of 8 routed experts on DP rank 1 of 4, under the real DWDP
+    layout (off: the same layout with the flag cleared). `n_shared` fuses that
+    many shared experts; with no all2all kernels that is the legacy path."""
     dp = types.SimpleNamespace(world_size=4, rank_in_group=1)
     monkeypatch.setattr(moe, "get_dp_group", lambda: dp)
     monkeypatch.setattr(
@@ -588,7 +713,7 @@ def test_a_dwdp_moe_layer_registers_as_it_is_built(monkeypatch, modules, dwdp):
     monkeypatch.setattr(
         moe,
         "is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config",
-        lambda *a, **k: False,
+        lambda *a, **k: n_shared > 0,
     )
     config = atom_config_double(
         enable_dwdp=dwdp,
@@ -597,11 +722,10 @@ def test_a_dwdp_moe_layer_registers_as_it_is_built(monkeypatch, modules, dwdp):
         max_num_batched_tokens=16,
     )
     monkeypatch.setattr(moe, "get_current_atom_config", lambda: config)
-    # The real DWDP layout; off, the same layout with the flag cleared.
     staged = moe.FusedMoEParallelConfig.make(1, 4, atom_config_double(enable_dwdp=True))
     pc = staged if dwdp else dataclasses.replace(staged, dwdp=False)
     monkeypatch.setattr(moe.FusedMoEParallelConfig, "make", lambda *a: pc)
-    layer = moe.FusedMoE(
+    return moe.FusedMoE(
         num_experts=8,
         top_k=2,
         hidden_size=8,
@@ -609,11 +733,42 @@ def test_a_dwdp_moe_layer_registers_as_it_is_built(monkeypatch, modules, dwdp):
         tp_size=1,
         dp_size=4,
         prefix="layers.0.experts",
-        config=types.SimpleNamespace(n_shared_experts=0),
+        config=types.SimpleNamespace(n_shared_experts=n_shared),
     )
+
+
+@pytest.mark.parametrize("dwdp", [False, True])
+def test_a_dwdp_moe_layer_registers_as_it_is_built(monkeypatch, modules, dwdp):
+    """Construction is the only registration: the runtime stages the layers
+    `register_dwdp_layer` saw, each holding its own EP slice."""
+    moe = modules[2]
+    registered = []
+    monkeypatch.setattr(moe, "register_dwdp_layer", registered.append)
+    layer = _moe_layer_on_rank_1_of_4(monkeypatch, moe, dwdp)
     assert registered == ([layer] if dwdp else [])
     if dwdp:
         assert layer.local_num_experts == 2
+
+
+@pytest.mark.parametrize(
+    "dwdp,is_ep,rank,size", [(False, True, 1, 4), (True, False, 0, 1)]
+)
+def test_a_dwdp_rank_sizes_its_legacy_shared_expert_for_all_its_rows(
+    monkeypatch, modules, dwdp, is_ep, rank, size
+):
+    """EP ranks split a legacy-fused shared expert's rows, so its topK metadata
+    is sized by EP; a DWDP rank runs it alone on every row, sized by its TP."""
+    moe = modules[2]
+    seen = []
+    monkeypatch.setattr(moe, "register_dwdp_layer", lambda layer: None)
+    monkeypatch.setattr(moe, "init_aiter_topK_meta_data", lambda **kw: seen.append(kw))
+    monkeypatch.setattr(moe, "is_rocm_aiter_fuse_routed_scaling_factor", lambda: True)
+    layer = _moe_layer_on_rank_1_of_4(monkeypatch, moe, dwdp, n_shared=1)
+    assert layer.expert_layout.mode is moe.SharedExpertMode.LEGACY_AITER
+    (kwargs,) = seen
+    assert kwargs["n_shared_experts"] == 1
+    got = kwargs["is_EP"], kwargs["tp_rank"], kwargs["tp_size"]
+    assert got == (is_ep, rank, size)
 
 
 def _gpu_runtime():
