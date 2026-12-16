@@ -10,10 +10,10 @@ softmax statistics, for the selection and sampling
 A wave a `tile_ids`-id tile (its width: 64 ids, four 16-row MFMA tiles, on a
 wave64; 32, two WMMA tiles, on a wave32 -- `ops.mma_bf16`): the tile's W2
 rows stream once into the matrix operands and stay in registers while the
-CTA walks its tokens, `GROUP_TOKENS` a group; two waves a SIMD
-(`max_cta_waves`), so one's epilogue runs under the other's MFMAs and memory
--- a narrower CTA where the tiles are too few to fill the CUs so
-(`cta_grid`). A lane holds `LANE_IDS` ids of a token on either wave, and so
+CTA walks its tokens, `GROUP_TOKENS` a group, a group's MFMAs under the
+previous group's epilogue (`_is_pipelined`); two waves a SIMD where the W2
+operands fit (`max_cta_waves`) -- a narrower CTA where the tiles are too few
+to fill the CUs or a CTA's LDS does not hold the widest (`cta_grid`). A lane holds `LANE_IDS` ids of a token on either wave, and so
 the W2 rows' registers ``markov_rank / 2`` VGPRs. A group's ``W1[prev]`` rows
 (the MFMAs' B operand, every wave's), its base logits (the MFMAs'
 accumulators' first value; a token's CTA tiles one copy through the token's
@@ -30,7 +30,7 @@ the rest of the stream; its MFMAs wait for the copies and follow the rest as
 it lands.
 
 That is a `resident` Markov rank's GEMV. Any other Markov rank (past
-`resident_markov_rank`, or odd) streams a group's K instead: both operands
+`_resident_markov_rank`, or odd) streams a group's K instead: both operands
 from memory, pass by pass (`_gemv_streamed`), the copies carrying the base
 and temperatures alone. A Markov rank short of a whole K step masks the last
 step's columns past it on both operands (`_k_tail_masks`).
@@ -46,7 +46,7 @@ copy and a tile's W2 rows through their own resources, a streamed group's
 
 Lane group G (``lane // 16``) of a wave holds ids ``8 G ..`` + 7 and
 ``tile_ids() / 2 + 8 G ..`` + 7 of the tile for token ``lane % 16``
-(`lane_ids`): a store of a token's lane groups is `tile_ids` contiguous bytes,
+(`_lane_tile_ids`): a store of a token's lane groups is `tile_ids` contiguous bytes,
 and so is a W2 load's of an id row. K step s of lane group G is W2 / W1
 columns ``32 s + k G`` .. + k - 1 on both sides, k the
 `ops.MmaLayout.k_lane` (8 on a wave64, 16 on a wave32).
@@ -79,6 +79,7 @@ kernel, read by no other, so they stay beside it.
 """
 
 import functools
+import operator
 from typing import NamedTuple
 
 import flydsl.compiler as flyc
@@ -97,11 +98,10 @@ from atom.model_ops.spec_sampling.draft.kernel_symbols import (
 )
 from atom.model_ops.spec_sampling.sampling_request import exp2_scale
 from atom.model_ops.spec_sampling.verify.layout import (
-    BF16,
     LogitFormat,
     logit_format,
 )
-from atom.model_ops.spec_sampling.verify.logits import shard_resource
+from atom.model_ops.spec_sampling.verify.logits import is_nan_bits, shard_resource
 from atom.mono.device import target
 from atom.mono.device.halves import ashr2, hi_u, lo_u, umax2
 from atom.mono.device.kernargs import arg_fields, stage_args
@@ -111,6 +111,7 @@ from atom.mono.device.ops import (
     close_dma_group,
     hw_exp2,
     launcher,
+    lds_bytes,
     lds_dma,
     mma_bf16,
     mma_f16,
@@ -125,14 +126,13 @@ from atom.mono.device.ops import (
     xshfl,
 )
 from atom.mono.device.pointers import g_ld_words, raw, scalar_load, waitcnt_vm
-from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.mono.runtime.abi import kernarg_fields, python_signature
 from atom.mono.runtime.code_objects import compute_units
 
 #: The widest Markov rank (W2's K) the resident GEMV is written for: a wave
 #: holds the tile's W2 rows in registers whole (``markov_rank / 2`` VGPRs a
 #: lane), the ``W1[prev]`` rows in LDS (`resident`). A target whose lanes hold
-#: fewer VGPRs keeps W2 to half of them (`resident_markov_rank`). Past it a
+#: fewer VGPRs keeps W2 to half of them (`_resident_markov_rank`). Past it a
 #: group's K streams: both operands from memory, `PASS_STEPS` K steps a
 #: pass, the next pass's loads ahead of this one's MFMAs (`_gemv_streamed`).
 RESIDENT_MARKOV_RANK = 512
@@ -173,14 +173,9 @@ MASKED_KEY = 0x007F
 #: quads, the statistics), one more with the run maxima' word: the next
 #: group's inputs are this many ops back when it starts.
 EPILOGUE_VMEM_OPS = 5
-#: A timeline build's stamps a CTA (`atom.mono.device.stamps`): 0 start, 1
-#: the first group's copies and the W2 stream issued, 2 the first group's
-#: copies landed in every wave, 3 the last group's stores done.
-TIMELINE_STAMPS = 4
-#: The kernel's arguments its entry reads (`kernargs.stage_args`): every one
-#: but the timeline's stamps, so a single scalar wait goes ahead of the
-#: first group's copies; the last, ``run_max_keys``, a build with run maxima
-#: alone.
+#: The kernel's arguments its entry reads (`kernargs.stage_args`): every one,
+#: so a single scalar wait goes ahead of the first group's copies; the last,
+#: ``run_max_keys``, a build with run maxima alone.
 KERNEL_ARGS = (
     "base",
     "base_stride",
@@ -209,18 +204,24 @@ _CURRENT_STREAM = fx.Stream(None)
 def max_cta_waves(markov_rank: int) -> int:
     """The most waves a CTA: two a SIMD where a wave's W2 operands fit
     beside the rest in half the register file, else one (fewer where its
-    tiles leave CUs idle, `cta_grid`)."""
+    tiles leave CUs idle or a CTA's LDS does not hold it, `cta_grid`)."""
     return 8 if markov_rank <= 256 else 4
 
 
-def pipelined(markov_rank: int) -> bool:
-    """Whether a wave runs its groups as a pipeline: where it holds a SIMD
-    alone (`max_cta_waves`), no other wave's work hides its own, and the
-    register file's other half is spare. It then reads a resident group's
-    ``W1[prev]`` operands ahead of its MFMAs, and issues the next group's
-    MFMAs before this group's epilogue, so the two run together; each
-    accumulator's MFMAs in their order, every bit as without."""
-    return max_cta_waves(markov_rank) < 8
+def _is_pipelined(markov_rank: int, num_waves: int) -> bool:
+    """Whether a build of ``num_waves`` waves a CTA runs its groups as a
+    pipeline: the widest (`max_cta_waves`), the only width whose CTAs can
+    hold more than one group -- `cta_grid` takes a narrower one where every
+    group has a token CTA of its own, so it has no next group to overlap, or
+    where a CTA's LDS does not hold the widest (`_fitting_wave_counts`),
+    whose groups then run one after another. A wave holding a SIMD alone has no other wave's work to hide its
+    own; two a SIMD (Markov rank 256) neither, as the trip's barrier puts
+    them in the same phase, their MFMAs never under each other's epilogue.
+    It then reads a resident group's ``W1[prev]`` operands ahead of its
+    MFMAs, and issues the next group's MFMAs before this group's epilogue, so
+    the two run together; each accumulator's MFMAs in their order, every bit
+    as without."""
+    return num_waves == max_cta_waves(markov_rank)
 
 
 def tile_ids() -> int:
@@ -242,7 +243,7 @@ def _matrix_tiles_per_run() -> int:
 
 
 def _element(matrix_tile, i):
-    """The `lane_ids` element of C value i of matrix tile ``matrix_tile``."""
+    """The `_lane_tile_ids` element of C value i of matrix tile ``matrix_tile``."""
     tile_c_rows, matrix_tiles_per_run = (
         mma_layout().c_rows,
         _matrix_tiles_per_run(),
@@ -254,7 +255,7 @@ def _element(matrix_tile, i):
     )
 
 
-def lane_ids(lane):
+def _lane_tile_ids(lane):
     """The 16 tile ids (from the tile's first) lane ``lane`` holds of token
     ``lane % 16``: element ``element`` (`_element`) of the lane group
     ``lane // 16``'s two runs of 8, the second ``tile_ids() / 2`` ids past the
@@ -269,7 +270,7 @@ def lane_ids(lane):
 
 def _mfma_a_row_tile_id(a_row, matrix_tile):
     """The tile id matrix tile ``matrix_tile``'s A row ``a_row`` stands for
-    (`lane_ids`): C row ``a_row`` is C value ``a_row % c_rows`` of lane group
+    (`_lane_tile_ids`): C row ``a_row`` is C value ``a_row % c_rows`` of lane group
     ``a_row // c_rows``."""
     tile_c_rows, matrix_tiles_per_run = (
         mma_layout().c_rows,
@@ -337,7 +338,7 @@ def _tables(
     """A build's `Tables` at the (W1, W2) row ``strides`` the kernel reads
     (the Markov rank itself, fixed by the build, where the rows are
     contiguous)."""
-    aligned = markov_rank % 2 == 0 if layout == "c" else layout == "e"
+    aligned = _aligned(markov_rank, layout)
     return Tables(markov_rank, *strides, aligned, layout, dtype_name, tables_int64_base)
 
 
@@ -346,7 +347,7 @@ def _aligned(markov_rank: int, layout: str) -> bool:
     return markov_rank % 2 == 0 if layout == "c" else layout == "e"
 
 
-def resident_markov_rank() -> int:
+def _resident_markov_rank() -> int:
     """The widest resident Markov rank on the target: `RESIDENT_MARKOV_RANK`,
     its W2 rows (``markov_rank / 2`` VGPRs a lane) at most half the lane's
     VGPRs (`target.vgprs_per_lane`)."""
@@ -356,10 +357,10 @@ def resident_markov_rank() -> int:
 def resident(markov_rank: int, layout: str = "c") -> bool:
     """Whether a wave holds the tile's W2 rows in registers and the group's
     ``W1[prev]`` rows sit in LDS, copied a word a lane: up to
-    `resident_markov_rank`, and only where every row starts on a word (an
+    `_resident_markov_rank`, and only where every row starts on a word (an
     even Markov rank or stride; a copy cannot shift a row by half a word).
     Else the group's K streams (`_gemv_streamed`)."""
-    return markov_rank <= resident_markov_rank() and _aligned(markov_rank, layout)
+    return markov_rank <= _resident_markov_rank() and _aligned(markov_rank, layout)
 
 
 def _w1_copies(markov_rank: int) -> int:
@@ -465,16 +466,16 @@ def _token_lane_offsets():
     return [lane_offset for lane_offset in (16, 32) if lane_offset < tile_ids()]
 
 
-def _tile_token_lanes_sum(value):
-    """The sum of ``value`` over the lanes holding one token's tile (lanes
-    ``t``, ``t + 16``, .. within the wave)."""
+def _tile_token_lanes(value, combine):
+    """``value`` combined by ``combine`` over the lanes holding one token's
+    tile (lanes ``t``, ``t + 16``, .. within the wave)."""
     for lane_offset in _token_lane_offsets():
-        value = value + xshfl(value, lane_offset)
+        value = combine(value, xshfl(value, lane_offset))
     return value
 
 
-def lane_values(accumulators):
-    """The lane's 16 logits from its C values, in `lane_ids` order."""
+def _lane_values(accumulators):
+    """The lane's 16 logits from its C values, in `_lane_tile_ids` order."""
     tile_c_rows, matrix_tiles_per_run = (
         mma_layout().c_rows,
         _matrix_tiles_per_run(),
@@ -487,7 +488,7 @@ def lane_values(accumulators):
     ]
 
 
-def max_of_lane_values(lane_logits):
+def _max_of_lane_values(lane_logits):
     """The largest of the lane's ``lane_logits``, NaN if any is
     (``v_maximum3_f32``)."""
     top = lane_logits[0]
@@ -496,27 +497,10 @@ def max_of_lane_values(lane_logits):
     return top
 
 
-def _tile_token_lanes_max(top):
-    """The largest of the lane maxima ``top`` of a token's tile."""
-    for lane_offset in _token_lane_offsets():
-        top = fx.max(top, xshfl(top, lane_offset))
-    return top
-
-
-def _tile_token_lanes_min_i32(value):
-    for lane_offset in _token_lane_offsets():
-        value = fx.min(value, xshfl(value, lane_offset))
-    return value
-
-
 def _nan_as_neg_inf(value):
     """-inf where ``value`` is NaN (``v_max_f32`` with -inf): no NaN is a
     tile's largest or adds to its sum, and its key is -inf's."""
     return Float32(arith.maxnumf(raw(value), raw(Float32(NEG_INF))))
-
-
-def _is_nan(value):
-    return (value.bitcast(Int32) & 0x7FFFFFFF) > 0x7F800000
 
 
 def _store(value, buffer_rsrc, num_words, word_offset, keep):
@@ -531,6 +515,21 @@ def _w1_rows(markov_rank: int, layout: str, num_waves: int) -> int:
     """``W1[prev]`` rows a wave copies into LDS a group: none where the
     group's K streams (`_gemv_streamed`)."""
     return GROUP_TOKENS // num_waves if resident(markov_rank, layout) else 0
+
+
+def _group_token(group, num_tokens, *offsets):
+    """Group ``group``'s token ``offsets`` into it, each added to the
+    group's first in turn, clamped into the batch."""
+    token_idx = GROUP_TOKENS * group
+    for offset in offsets:
+        token_idx = token_idx + offset
+    return fx.min(token_idx, num_tokens - 1)
+
+
+def _prev_id_words(token_idx, prev_ids_stride, int64_prev_ids: bool):
+    """The word offset of token ``token_idx``'s previous id (two words an
+    int64 id)."""
+    return token_idx * prev_ids_stride * (2 if int64_prev_ids else 1)
 
 
 def _copy_prev_ids(
@@ -548,14 +547,12 @@ def _copy_prev_ids(
     prev_ids, prev_ids_stride, int64_prev_ids, num_tokens = sources
     tokens_per_wave = _w1_rows(tables.markov_rank, tables.layout, num_waves)
     if const_expr(tokens_per_wave > 0):
-        token_idx = fx.min(
-            GROUP_TOKENS * group + num_waves * (lane % tokens_per_wave) + wave,
-            num_tokens - 1,
+        token_idx = _group_token(
+            group, num_tokens, num_waves * (lane % tokens_per_wave), wave
         )
-        words_per_id = 2 if int64_prev_ids else 1
         lds_dma(
             rsrc(prev_ids),
-            token_idx * prev_ids_stride * (4 * words_per_id),
+            _prev_id_words(token_idx, prev_ids_stride, int64_prev_ids) * 4,
             destination,
             4,
         )
@@ -567,16 +564,11 @@ def _first_prev_ids(sources, group, wave, num_waves: int, tables: Tables) -> lis
     first group's, counted by lgkmcnt, so its copies follow them without a
     vector load of their own ahead of them in vmcnt's order."""
     prev_ids, prev_ids_stride, int64_prev_ids, num_tokens = sources
-    words_per_id = 2 if int64_prev_ids else 1
     ids = []
     for j in range_constexpr(_w1_rows(tables.markov_rank, tables.layout, num_waves)):
-        token_idx = fx.min(GROUP_TOKENS * group + num_waves * j + wave, num_tokens - 1)
-        ids.append(
-            scalar_load(
-                prev_ids + Int64(token_idx * prev_ids_stride * (4 * words_per_id)),
-                Int32,
-            )
-        )
+        token_idx = _group_token(group, num_tokens, num_waves * j, wave)
+        word_offset = _prev_id_words(token_idx, prev_ids_stride, int64_prev_ids)
+        ids.append(scalar_load(prev_ids + Int64(word_offset * 4), Int32))
     # the scheduler moves nothing across: one scalar wait for all, where
     # they are read
     rocdl.sched_barrier(0)
@@ -748,7 +740,7 @@ def _copy_inputs(
         _copy_token_base_logits(
             sources, group, base_buffer, j, lane, wave, num_waves, logits
         )
-    temperature_token_idx = fx.min(GROUP_TOKENS * group + lane, num_tokens - 1)
+    temperature_token_idx = _group_token(group, num_tokens, lane)
     lds_dma(rsrc(temperatures), temperature_token_idx * 4, temperature_buffer, 4)
 
 
@@ -829,7 +821,7 @@ def _w2_head_steps(markov_rank: int) -> int:
 
 
 def _tile_elements(matrix_tile):
-    """The `lane_ids` elements of matrix tile ``matrix_tile``'s C values
+    """The `_lane_tile_ids` elements of matrix tile ``matrix_tile``'s C values
     (`_element`)."""
     return [_element(matrix_tile, i) for i in range(mma_layout().c_rows)]
 
@@ -837,8 +829,8 @@ def _tile_elements(matrix_tile):
 def _accumulators(
     base_buffer, token_in_group, lane, num_waves: int, logits: LogitFormat
 ):
-    """Matrix tile ``matrix_tile``'s initial C values: the lane's base logits
-    of its elements (`_tile_elements`) from the wave's tile ``base_buffer`` of
+    """Every matrix tile's initial C values: the lane's base logits of its
+    elements (`_tile_elements`) from the wave's tile ``base_buffer`` of
     the LDS tokens, widened to fp32: an fp32 token's C values of a tile are
     contiguous ids, loaded whole; a 16-bit token's a quad of each of the
     lane's two runs."""
@@ -869,8 +861,8 @@ def _accumulators(
 
 
 def _widened(quads, logits: LogitFormat):
-    """Matrix tile ``matrix_tile``'s initial C values from a lane's 16-bit
-    base logit words (two quads, `_accumulators`): bf16 by its bits, fp16
+    """Every matrix tile's initial C values from a lane's 16-bit base logit
+    words (two quads, `_accumulators`): bf16 by its bits, fp16
     converted."""
     if const_expr(logits.name == "f16"):
         wide = [word_quad.bitcast(fx.Float16).to(fx.Float32) for word_quad in quads]
@@ -905,11 +897,19 @@ def _mma(tables: Tables):
 
 
 def _gemv(
-    operands, accumulators, embedding_buffer, token_in_group, lane, tables: Tables, tail
+    operands,
+    accumulators,
+    embedding_buffer,
+    token_in_group,
+    lane,
+    tables: Tables,
+    tail,
+    operands_ahead: bool,
 ):
     """The group's ``base + W1[prev] @ W2^T`` of the tile: a C a matrix
     tile, the group's embedding rows from LDS, the last step's ``tail`` masks
-    applied."""
+    applied; ``operands_ahead`` (an `_is_pipelined` build): every step's
+    ``W1[prev]`` operands read ahead of its MFMAs."""
     operand_type, mma = _mma(tables)
     k_step_words = _k_step_words()
     k_step_vector_type = fx.Vector.make_type(k_step_words, fx.Int32)
@@ -933,9 +933,7 @@ def _gemv(
     # a pipelined wave's every step's operands read ahead of its MFMAs, one
     # wait; else each step's ahead of its own
     ahead = (
-        [b_operand_of(k_step) for k_step in range(steps)]
-        if pipelined(tables.markov_rank)
-        else None
+        [b_operand_of(k_step) for k_step in range(steps)] if operands_ahead else None
     )
     for k_step in range_constexpr(steps):
         b_operand = ahead[k_step] if ahead else b_operand_of(k_step)
@@ -959,12 +957,11 @@ def _lane_prev_id(
     """The previous id of token ``16 group + token_in_group`` (clamped into
     the batch), a lane's load: a streamed group's B operand row
     (`_gemv_streamed`)."""
-    token_idx = fx.min(GROUP_TOKENS * group + token_in_group, num_tokens - 1)
-    words_per_id = 2 if int64_prev_ids else 1
+    token_idx = _group_token(group, num_tokens, token_in_group)
     return fx.Int32(
         bo.buffer_load(
             rsrc(prev_ids),
-            token_idx * prev_ids_stride * words_per_id,
+            _prev_id_words(token_idx, prev_ids_stride, int64_prev_ids),
             vec_width=1,
             dtype=T.i32,
         )
@@ -1162,6 +1159,7 @@ def _group_gemv(
     lane,
     tables: Tables,
     tail,
+    operands_ahead: bool,
 ):
     """Group's GEMV of the tile: `_gemv` over the resident W2 operands and
     LDS ``W1[prev]`` rows, else `_gemv_streamed` (``gemv_operands``
@@ -1176,6 +1174,7 @@ def _group_gemv(
             lane,
             tables,
             tail,
+            operands_ahead,
         )
     prev_id = _lane_prev_id(*prev_id_sources, lane % 16)
     return _gemv_streamed((*gemv_operands, prev_id), accumulators, lane, tables, tail)
@@ -1186,15 +1185,16 @@ def _tile_stats(lane_logits, lane_top, lane_tile_ids, tile_first_global_id, scal
     largest) of the token's tile, its lane groups' (``lane_top`` the lane's
     largest of ``lane_logits``): a tile of none live has -inf, 0 and its
     first id."""
-    top = _tile_token_lanes_max(lane_top)
+    top = _tile_token_lanes(lane_top, fx.max)
     shift = (top == NEG_INF).select(Float32(0.0), top)
     total = Float32(0.0)
     best = Int32(tile_ids())
     for element in range_constexpr(LANE_IDS - 1, -1, -1):
         total = total + hw_exp2((lane_logits[element] - shift) * scale)
         best = (lane_logits[element] == top).select(lane_tile_ids[element], best)
-    best = _tile_token_lanes_min_i32(best)
-    return top, _tile_token_lanes_sum(total), tile_first_global_id + best
+    best = _tile_token_lanes(best, fx.min)
+    total = _tile_token_lanes(total, operator.add)
+    return top, total, tile_first_global_id + best
 
 
 def _plane_words(lane_logits):
@@ -1222,7 +1222,7 @@ def _run_max_key(run_keys):
 def _run_max_word(keys, lane):
     """(the word of two adjacent runs' largest keys, the lower run's id first,
     lane ``lane`` stores; its word index in the token's tile). Lane group G
-    holds runs G and G + NG of the tile (`lane_ids`, NG lane groups); it and
+    holds runs G and G + NG of the tile (`_lane_tile_ids`, NG lane groups); it and
     lane group G ^ 1 swap one, so an even G stores runs G, G + 1 and an odd
     G runs G - 1 + NG, G + NG."""
     run_words = LANE_IDS // 2 // 2
@@ -1239,8 +1239,8 @@ def _run_max_word(keys, lane):
 
 
 def _epilogue(lane_logits, lane_top, epilogue_context, outputs, fixed: bool):
-    """The lane's logits of the group (``lane_logits``, `lane_values`;
-    ``lane_top`` their `max_of_lane_values`): its plane words, its run
+    """The lane's logits of the group (``lane_logits``, `_lane_values`;
+    ``lane_top`` their `_max_of_lane_values`): its plane words, its run
     maxima' word (`_run_max_word`; none where ``outputs``' ``run_max_keys`` is
     None, at build time) and, the first lane group's lane, its tile's
     statistics. `EPILOGUE_VMEM_OPS` stores, one more with the run maxima.
@@ -1265,7 +1265,7 @@ def _epilogue(lane_logits, lane_top, epilogue_context, outputs, fixed: bool):
     first_token = GROUP_TOKENS * group
     tokens_in_group = fx.min(num_tokens - first_token, GROUP_TOKENS)
     live = token_in_group < tokens_in_group
-    lane_tile_ids = lane_ids(lane)
+    lane_tile_ids = _lane_tile_ids(lane)
     if fixed:
         lane_logits = [
             (tile_first_id + lane_tile_id < vocab_size).select(
@@ -1273,7 +1273,7 @@ def _epilogue(lane_logits, lane_top, epilogue_context, outputs, fixed: bool):
             )
             for lane_tile_id, value in zip(lane_tile_ids, lane_logits)
         ]
-        lane_top = max_of_lane_values(lane_logits)
+        lane_top = _max_of_lane_values(lane_logits)
     top, total, best = _tile_stats(
         lane_logits, lane_top, lane_tile_ids, tile_first_global_id, scale
     )
@@ -1329,42 +1329,28 @@ def _epilogue(lane_logits, lane_top, epilogue_context, outputs, fixed: bool):
     )
 
 
-@functools.cache
-def _build(
-    markov_rank: int,
-    int64_prev_ids: bool,
-    timeline: bool = False,
-    layout: str = "c",
-    logits: LogitFormat = BF16,
-    table_dtype: str = "bf16",
-    tables_int64_base: bool = False,
-    num_waves: int = 0,
-    has_run_maxima: bool = False,
-):
-    """The launcher for a Markov rank ``markov_rank`` (any: `resident`, else
-    streamed), int64 previous ids where ``int64_prev_ids``; ``timeline``: the
-    `TIMELINE_STAMPS` stamps a CTA; ``layout`` the tables' rows (`ROW_LAYOUTS`);
-    ``logits`` the base logits' format, ``table_dtype`` the tables' dtype
-    (`TABLE_DTYPES`); ``tables_int64_base``: the tables read from 64-bit bases
-    (`TABLE_OFFSET_BYTES`); ``num_waves`` a CTA's waves, a tile each
-    (`cta_grid`; 0: `max_cta_waves`); ``has_run_maxima``: it stores
-    ``run_max_keys`` too."""
-    assert markov_rank >= 1 and layout in ROW_LAYOUTS, (markov_rank, layout)
-    assert table_dtype in TABLE_DTYPES.values(), table_dtype
-    num_waves = num_waves or max_cta_waves(markov_rank)
-    assert num_waves in _cta_wave_counts(markov_rank), (markov_rank, num_waves)
-    # a token's copy of the CTA's tiles is a dword a lane at least; past the
-    # tiles it lands in the token's skew
-    assert wave_of(None) * 4 <= _base_token_words(num_waves, logits) * 4, num_waves
-    wave_size = wave_of(None)
-    tile_width = tile_ids()
-    threads = wave_size * num_waves
+def _buffer_words(
+    markov_rank: int, layout: str, logits: LogitFormat, num_waves: int
+) -> tuple[int, int]:
+    """(``W1[prev]`` rows, base logits) words of each of a build's two
+    group buffers in LDS: no W1 rows where the group's K streams
+    (`_w1_rows`)."""
     embedding_buffer_words = (
         _w1_rows(markov_rank, layout, num_waves)
         * num_waves
         * _embedding_row_lds_words(markov_rank)
     )
-    base_buffer_words = GROUP_TOKENS * _base_token_words(num_waves, logits)
+    return embedding_buffer_words, GROUP_TOKENS * _base_token_words(num_waves, logits)
+
+
+def _lds_layout(markov_rank: int, layout: str, logits: LogitFormat, num_waves: int):
+    """A build's LDS, an ``fx.struct`` (`ops.lds_bytes` its bytes): two
+    buffers each of a group's ``W1[prev]`` rows and base logits
+    (`_buffer_words`), its temperatures and the waves' previous ids."""
+    wave_size = wave_of(None)
+    embedding_buffer_words, base_buffer_words = _buffer_words(
+        markov_rank, layout, logits, num_waves
+    )
     # a streamed K keeps no W1 rows in LDS; an array holds a word at least
     embedding_array_words = max(2 * embedding_buffer_words, 1)
     # each wave's previous ids of a group, a slot a buffer (none streamed)
@@ -1376,7 +1362,60 @@ def _build(
         base_buffer: fx.Array[Int32, 2 * base_buffer_words, 16]
         temperature_buffer: fx.Array[Int32, 2 * num_waves * wave_size, 16]
         ids: fx.Array[Int32, id_words, 16]
-        timeline_stamps: fx.Array[Int64, TIMELINE_STAMPS if timeline else 1, 16]
+
+    return LdsLayout
+
+
+def _fitting_wave_counts(
+    markov_rank: int, layout: str, logits: LogitFormat
+) -> tuple[int, ...]:
+    """The CTA wave counts a build takes on the target, widest first: those
+    of `_cta_wave_counts` whose LDS (`_lds_layout`) a CTA holds
+    (`target.cta_lds_bytes`)."""
+    wave_counts = tuple(
+        num_waves
+        for num_waves in _cta_wave_counts(markov_rank)
+        if lds_bytes(_lds_layout(markov_rank, layout, logits, num_waves))
+        <= target.cta_lds_bytes()
+    )
+    assert wave_counts, (markov_rank, layout, logits.name)
+    return wave_counts
+
+
+@functools.cache
+def _build(
+    markov_rank: int,
+    int64_prev_ids: bool,
+    layout: str,
+    logits: LogitFormat,
+    table_dtype: str,
+    tables_int64_base: bool,
+    num_waves: int,
+    has_run_maxima: bool,
+):
+    """The launcher for a Markov rank ``markov_rank`` (any: `resident`, else
+    streamed), int64 previous ids where ``int64_prev_ids``; ``layout`` the
+    tables' rows (`ROW_LAYOUTS`); ``logits`` the base logits' format,
+    ``table_dtype`` the tables' dtype (`TABLE_DTYPES`); ``tables_int64_base``:
+    the tables read from 64-bit bases (`TABLE_OFFSET_BYTES`); ``num_waves`` a
+    CTA's waves, a tile each (`cta_grid`); ``has_run_maxima``: it stores
+    ``run_max_keys`` too."""
+    assert markov_rank >= 1 and layout in ROW_LAYOUTS, (markov_rank, layout)
+    assert table_dtype in TABLE_DTYPES.values(), table_dtype
+    assert num_waves in _fitting_wave_counts(markov_rank, layout, logits), (
+        markov_rank,
+        num_waves,
+    )
+    wave_size = wave_of(None)
+    # a token's copy of the CTA's tiles is a dword a lane at least; past the
+    # tiles it lands in the token's skew
+    assert wave_size <= _base_token_words(num_waves, logits), num_waves
+    tile_width = tile_ids()
+    threads = wave_size * num_waves
+    embedding_buffer_words, base_buffer_words = _buffer_words(
+        markov_rank, layout, logits, num_waves
+    )
+    lds_struct = _lds_layout(markov_rank, layout, logits, num_waves)
 
     name = planes_symbol(
         markov_rank,
@@ -1384,7 +1423,6 @@ def _build(
         logits.name,
         table_dtype,
         tables_int64_base,
-        timeline,
         layout,
         num_waves,
         has_run_maxima,
@@ -1408,7 +1446,6 @@ def _build(
         vocab_start: Int32,
         num_tiles: Int32,
         groups_per_cta: Int32,
-        stamps: Int64,
         w1_stride: Int32,
         w2_stride: Int32,
         run_max_keys: Int64,
@@ -1462,9 +1499,7 @@ def _build(
         )
         tail = _k_tail_masks(lane, markov_rank)
         tile = uniform(fx.block_idx.x * num_waves + wave)
-        lds = fx.SharedAllocator().allocate(LdsLayout).peek()
-        timeline_stamps = lds.timeline_stamps.ptr
-        stamp_begin(timeline, timeline_stamps, tid, TIMELINE_STAMPS)
+        lds = fx.SharedAllocator().allocate(lds_struct).peek()
         # a tile past the vocabulary reads tile 0's W2 rows and stores
         # nothing
         tile_live = tile < num_tiles
@@ -1584,6 +1619,7 @@ def _build(
                 lane,
                 tables,
                 tail,
+                _is_pipelined(markov_rank, num_waves),
             )
 
         def group_scale(group):
@@ -1611,10 +1647,10 @@ def _build(
 
         def epilogue(group, accumulators):
             epilogue_context = epilogue_context_of(group, group_scale(group))
-            lane_logits = lane_values(accumulators)
-            top = max_of_lane_values(lane_logits)
+            lane_logits = _lane_values(accumulators)
+            top = _max_of_lane_values(lane_logits)
             # NaN in the lane (its max NaN) or ids past the vocabulary
-            if partial | (ballot(_is_nan(top)) != 0):
+            if partial | (ballot(is_nan_bits(top.bitcast(Int32))) != 0):
                 _epilogue(lane_logits, top, epilogue_context, outputs, True)
             else:
                 _epilogue(lane_logits, top, epilogue_context, outputs, False)
@@ -1629,11 +1665,11 @@ def _build(
             epilogue_context = epilogue_context_of(
                 group, scale, tile_live.select(token_in_group, GROUP_TOKENS)
             )
-            lane_logits = lane_values(accumulators)
-            top = max_of_lane_values(lane_logits)
+            lane_logits = _lane_values(accumulators)
+            top = _max_of_lane_values(lane_logits)
             # NaN in the lane (its max NaN), ids past the vocabulary or a tile
             # past it
-            rare = rare_tile | (ballot(_is_nan(top)) != 0)
+            rare = rare_tile | (ballot(is_nan_bits(top.bitcast(Int32))) != 0)
             return lane_logits, top, epilogue_context, rare
 
         def gemv_beside_epilogue(group, previous, previous_scale):
@@ -1702,10 +1738,8 @@ def _build(
             operands = _streamed_operands(
                 w1, w2, w2_rows, vocab_start + tile_first_id, tables
             )
-        stamp(timeline, timeline_stamps, tid, 1)
         waitcnt_vm(_w2_loads_past_copies(markov_rank, layout))
         ordered_barrier()
-        stamp(timeline, timeline_stamps, tid, 2)
 
         # the first group: its GEMV on every path into the loop, so no path
         # enters it with W2 loads in flight (the compiler's waits for them
@@ -1715,7 +1749,7 @@ def _build(
         # its MFMAs, its epilogue past those
         accumulators = gemv(first_group)
         copy_next(first_group)
-        if const_expr(pipelined(markov_rank)):
+        if const_expr(_is_pipelined(markov_rank, num_waves)):
             # a group's epilogue beside the next group's MFMAs
             # (`gemv_beside_epilogue`), its accumulators carried a trip; its
             # scale read before the barrier, past which the next group's
@@ -1763,16 +1797,6 @@ def _build(
                 if tile_live:
                     epilogue(group, gemv(group))
 
-        if const_expr(timeline):
-            # the stamp after every wave's stores, not at their issue
-            waitcnt_vm(0)
-            ordered_barrier()
-        stamp(timeline, timeline_stamps, tid, 3)
-        bid = fx.block_idx.y * ((num_tiles + num_waves - 1) // num_waves) + (
-            fx.block_idx.x
-        )
-        stamp_flush(timeline, timeline_stamps, stamps, tid, bid, TIMELINE_STAMPS)
-
     @launcher(name)
     def launch(
         base: Int64,
@@ -1792,7 +1816,6 @@ def _build(
         num_tiles: Int32,
         groups_per_cta: Int32,
         token_ctas: Int32,
-        stamps: Int64,
         w1_stride: Int32,
         w2_stride: Int32,
         run_max_keys: Int64,
@@ -1815,7 +1838,6 @@ def _build(
             vocab_start,
             num_tiles,
             groups_per_cta,
-            stamps,
             w1_stride,
             w2_stride,
             run_max_keys,
@@ -1887,21 +1909,23 @@ def cta_grid(
     num_tiles: int,
     markov_rank: int,
     num_compute_units: int,
-    base_bytes: int = 2,
+    logits: LogitFormat,
+    layout: str,
 ) -> tuple[int, int, int]:
     """(groups a CTA, its waves, token CTAs) for ``num_tokens`` tokens of
-    base logits ``base_bytes`` an element: of the CTA widths
-    (`_cta_wave_counts`) the one with the most waves at work, then the most
-    CUs, with the tokens over as many token CTAs as fill the CUs a CTA a CU:
-    the widest unless its tiles leave CUs idle -- a narrower CTA puts a
-    tile's W2 stream on a CU of its own (a wave a tile whatever the width,
-    so every width's planes are alike, bit for bit). The width's token CTAs
-    then `_token_ctas`'s."""
+    ``logits`` base logits and ``layout`` tables (`ROW_LAYOUTS`): of the CTA
+    widths whose LDS the target holds (`_fitting_wave_counts`) the one with
+    the most waves at work, then the most CUs, with the tokens over as many
+    token CTAs as fill the CUs a CTA a CU: the widest of them unless its
+    tiles leave CUs idle -- a narrower CTA puts a tile's W2 stream on a CU of
+    its own (a wave a tile whatever the width, so every width's planes are
+    alike, bit for bit). The width's token CTAs then `_token_ctas`'s."""
     num_groups = triton.cdiv(num_tokens, GROUP_TOKENS)
+    wave_counts = _fitting_wave_counts(markov_rank, layout, logits)
     best = None
-    for num_waves in _cta_wave_counts(markov_rank):
+    for num_waves in wave_counts:
         tile_ctas = triton.cdiv(num_tiles, num_waves)
-        if num_waves < max_cta_waves(markov_rank) and tile_ctas > num_compute_units:
+        if num_waves < wave_counts[0] and tile_ctas > num_compute_units:
             break
         token_ctas = min(num_groups, max(1, num_compute_units // tile_ctas))
         work = (num_tiles * token_ctas, tile_ctas * token_ctas)
@@ -1910,7 +1934,9 @@ def cta_grid(
     _, num_waves, tile_ctas = best
     groups_per_cta = triton.cdiv(
         num_groups,
-        _token_ctas(num_groups, tile_ctas, markov_rank, base_bytes, num_compute_units),
+        _token_ctas(
+            num_groups, tile_ctas, markov_rank, logits.bytes, num_compute_units
+        ),
     )
     # every token CTA has a group: a pipelined build's last epilogue is
     # unguarded
@@ -1934,8 +1960,7 @@ def launch_args(
     lows: torch.Tensor,
     run_max_keys: torch.Tensor | None,
     stats: torch.Tensor,
-    vocab_offset: int = 0,
-    stamps: int = 0,
+    vocab_start: int = 0,
 ) -> tuple:
     """`markov_logits_and_tile_stats`' launcher and its arguments but the
     stream: the host side alone. ``base_logits``' tokens at any stride, of a
@@ -1946,9 +1971,8 @@ def launch_args(
     plane_ids / RUN_IDS]`` int16 (None: a sampling that reads no run maxima,
     none stored), ``stats`` ``[max_num_tokens, num_tiles, 4]`` fp32,
     ``max_num_tokens`` >= ``num_tokens``: a batch of ``num_tokens`` fills the
-    leading tokens of each. ``stamps``: a timeline build's ``[CTAs,
-    TIMELINE_STAMPS]`` int64 record (0: none). The Markov tables' rows at any
-    stride (`row_layout`)."""
+    leading tokens of each. The Markov tables' rows at any stride
+    (`row_layout`)."""
     num_tokens, vocab_size = base_logits.shape
     markov_rank = markov_w2.shape[1]
     assert markov_w1.stride(1) == 1 and markov_w2.stride(1) == 1
@@ -1968,20 +1992,16 @@ def launch_args(
     # a group's plane stores, one resource from its first token
     assert GROUP_TOKENS * num_plane_ids * 2 < 2**31, num_plane_ids
     num_compute_units = compute_units(base_logits.device.index)
+    logits = logit_format(base_logits.dtype)
     groups_per_cta, num_waves, token_ctas = cta_grid(
-        num_tokens,
-        num_tiles,
-        markov_rank,
-        num_compute_units,
-        base_logits.element_size(),
+        num_tokens, num_tiles, markov_rank, num_compute_units, logits, layout
     )
     return (
         _build(
             markov_rank,
             prev_ids.dtype == torch.int64,
-            stamps != 0,
             layout,
-            logit_format(base_logits.dtype),
+            logits,
             TABLE_DTYPES[markov_w2.dtype],
             max(_span_bytes(markov_w1), _span_bytes(markov_w2)) >= TABLE_OFFSET_BYTES,
             num_waves,
@@ -2000,11 +2020,10 @@ def launch_args(
         stats.data_ptr(),
         num_tokens,
         vocab_size,
-        vocab_offset,
+        vocab_start,
         num_tiles,
         groups_per_cta,
         token_ctas,
-        stamps,
         markov_w1.stride(0),
         markov_w2.stride(0),
         run_max_keys.data_ptr() if has_run_maxima else 0,
@@ -2021,11 +2040,10 @@ def markov_logits_and_tile_stats(
     lows: torch.Tensor,
     run_max_keys: torch.Tensor | None,
     stats: torch.Tensor,
-    vocab_offset: int = 0,
-    stamps: int = 0,
+    vocab_start: int = 0,
 ) -> None:
     """Launch over ``base_logits`` ``[num_tokens, vocab_size]`` (`LOGIT_DTYPES`,
-    ids ``vocab_offset`` on of W2) into ``keys``, ``lows``, ``run_max_keys``
+    ids ``vocab_start`` on of W2) into ``keys``, ``lows``, ``run_max_keys``
     and ``stats`` (`launch_args`)."""
     _run_compiled(
         *launch_args(
@@ -2038,8 +2056,7 @@ def markov_logits_and_tile_stats(
             lows,
             run_max_keys,
             stats,
-            vocab_offset,
-            stamps=stamps,
+            vocab_start,
         ),
         torch.cuda.current_stream(),
     )

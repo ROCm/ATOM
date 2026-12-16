@@ -16,8 +16,8 @@ alike)."""
 import numpy as np
 import torch
 
-#: `q_sample_device.BLOCK_IDS`: a head block's ids.
-BLOCK_IDS = 8192
+from atom.model_ops.spec_sampling.draft.unit_plan import BLOCK_IDS, THREADS
+
 #: `q_select_and_sample.MAX_GAP` and
 #: `markov_logits_and_tile_stats.MASKED_KEY`.
 MAX_GAP = 19.0
@@ -34,11 +34,11 @@ _IN_REACH = range(BLOCK_IDS, BLOCK_IDS + 10)
 _OUT_OF_REACH = range(BLOCK_IDS + 108, BLOCK_IDS + 208)
 
 
-def reach_digit_rows(vocab: int) -> torch.Tensor:
-    """``[len(REACH_DIGIT_TOP_K), vocab]`` bf16 logits (at temperature 1)
-    whose cut, under `REACH_DIGIT_TOP_K`, lies in the row's reach digit rd,
-    whose bin the first pass counts past the keys in reach."""
-    row = torch.full((vocab,), -100.0)
+def reach_digit_rows(vocab_size: int) -> torch.Tensor:
+    """``(len(REACH_DIGIT_TOP_K), vocab_size)`` bf16 logits (at temperature
+    1) whose cut, under `REACH_DIGIT_TOP_K`, lies in the row's reach digit
+    rd, whose bin the first pass counts past the keys in reach."""
+    row = torch.full((vocab_size,), -100.0)
     row[_MAX_ID] = 10.0
     row[list(_ABOVE)] = 1.0
     row[list(_IN_REACH)] = -8.5
@@ -58,12 +58,12 @@ FAR_FLOOR_TOP_P = (0.3, 0.5, 0.9, 0.99)
 _FAR_IDS = range(0, 97 * 1000, 97)
 
 
-def far_floor_rows(vocab: int) -> torch.Tensor:
-    """``[len(FAR_FLOOR_TOP_P), vocab]`` bf16 logits (at temperature 1):
-    `_FAR_IDS` evenly over a span through zero, where a key a bin covers a
-    sliver of the span, so the selected keys run far past the offset pass's
+def far_floor_rows(vocab_size: int) -> torch.Tensor:
+    """``(len(FAR_FLOOR_TOP_P), vocab_size)`` bf16 logits (at temperature
+    1): `_FAR_IDS` evenly over a span through zero, where a key a bin covers
+    a sliver of the span, so the selected keys run far past the offset pass's
     last bin; every other id -inf, so the selected mass is the row's Z."""
-    row = torch.full((vocab,), float("-inf"))
+    row = torch.full((vocab_size,), float("-inf"))
     row[list(_FAR_IDS)] = torch.linspace(0.4, -0.4, len(_FAR_IDS))
     return row.expand(len(FAR_FLOOR_TOP_P), -1).to(torch.bfloat16)
 
@@ -127,8 +127,8 @@ def _key16(x: np.ndarray) -> np.ndarray:
     return (key.view(np.uint32) >> 16).astype(np.int64)
 
 
-def _reach(m: float, temp: float) -> int:
-    gap = np.float32(m) - np.float32(MAX_GAP) * np.float32(temp)
+def _reach(max_logit: float, temp: float) -> int:
+    gap = np.float32(max_logit) - np.float32(MAX_GAP) * np.float32(temp)
     return max(int(_key16(np.array([gap]))[0]), MASKED_KEY + 1)
 
 
@@ -193,25 +193,27 @@ def _oracle(keys: np.ndarray, logits: np.ndarray, temp: float, cap: int):
     return np.sort(ids[order[:cap]])
 
 
-#: `q_select_and_sample`'s split launch: a unit of a C-way split takes VP / C ids
-#: (`keys_per_thread` of them a thread, 1024 threads), a wave 64 threads.
-_THREADS = 1024
+#: `q_select_and_sample`'s split launch: a unit of a C-way split takes
+#: plane_ids / C ids (`keys_per_thread` of them a thread, `THREADS` threads),
+#: a wave 64 threads.
 _WAVE_IDS = 64
 
 
 def _keys_per_thread(ids: int) -> int:
     """`top_k_radix_select.keys_per_thread`."""
-    return -(-ids // (8 * _THREADS)) * 8
+    return -(-ids // (8 * THREADS)) * 8
 
 
-def _split_plan(keys: np.ndarray, logits: np.ndarray, temp: float, cap: int, c: int):
-    """The split launch's taken ids at C ``c``, unit by unit and wave by
-    wave as the kernels count: each wave's first pass under its own block's
-    reach, the units' rows summed, the cut from `high_byte_cut` /
+def _split_plan(
+    keys: np.ndarray, logits: np.ndarray, temp: float, cap: int, num_units: int
+):
+    """The split launch's taken ids over ``num_units`` units, unit by unit
+    and wave by wave as the kernels count: each wave's first pass under its
+    own block's reach, the units' rows summed, the cut from `high_byte_cut` /
     `low_byte_cut`'s rule, each unit's keys above the cut and at it, and the
     ties at the cut handed out over the units in order."""
-    kt = _keys_per_thread(-(-keys.size // c))
-    unit_ids = kt * _THREADS
+    kt = _keys_per_thread(-(-keys.size // num_units))
+    unit_ids = kt * THREADS
     reach = _reach(float(logits.max()), temp)
     rd = reach >> 8
     hist = np.zeros(256, dtype=np.int64)
@@ -245,12 +247,12 @@ def _split_plan(keys: np.ndarray, logits: np.ndarray, temp: float, cap: int, c: 
     return np.sort(np.concatenate(taken))
 
 
-def _degenerate_rows(vocab: int, rng) -> list:
+def _degenerate_rows(vocab_size: int, rng) -> list:
     """A plateau row (a few values, many ids each, the max on a few) and a
-    masked row (all but a few tiles at -inf), as window 2's cequal kinds."""
-    plateau = rng.choice(np.float32([12.5, 14.0, 15.125, 15.4375, 16.875]), vocab)
-    masked = np.full(vocab, -np.inf, dtype=np.float32)
-    live = rng.choice(vocab // 64, 8, replace=False)
+    masked row (all but a few tiles at -inf)."""
+    plateau = rng.choice(np.float32([12.5, 14.0, 15.125, 15.4375, 16.875]), vocab_size)
+    masked = np.full(vocab_size, -np.inf, dtype=np.float32)
+    live = rng.choice(vocab_size // 64, 8, replace=False)
     for t in live:
         masked[t * 64 : t * 64 + 64] = rng.normal(13.0, 2.0, 64)
     return [plateau.astype(np.float32), masked]
@@ -267,9 +269,11 @@ def test_the_split_takes_the_same_ids_at_every_c():
         keys = np.where(np.isfinite(logits), _key16(logits), MASKED_KEY)
         for cap in (1, 50, width):
             want = _oracle(keys, logits, 1.0, cap)
-            for c in (1, 2, 4, 8, 16):
-                got = _split_plan(keys, logits, 1.0, cap, c)
-                np.testing.assert_array_equal(got, want, err_msg=f"C {c} cap {cap}")
+            for num_units in (1, 2, 4, 8, 16):
+                got = _split_plan(keys, logits, 1.0, cap, num_units)
+                np.testing.assert_array_equal(
+                    got, want, err_msg=f"num_units {num_units} cap {cap}"
+                )
 
 
 def test_the_reach_digit_rows_land_the_cut_in_each_branch():

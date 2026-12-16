@@ -95,18 +95,20 @@ class RowQ(NamedTuple):
     sample_exact: bool
 
 
-def _top_p_kept(keys, w, logits, m, t, top_p):
-    """Which selected entries (``keys``, weights ``w``) top-p keeps: a key
-    group while the mass of the keys above it is below ``top_p Z``, Z over
-    the whole row; and whether every group clears that bound."""
+def _top_p_kept(keys, weights, logits, max_logit, temperature, top_p):
+    """Which selected entries (``keys``, weights ``weights``) top-p keeps: a
+    key group while the mass of the keys above it is below ``top_p Z``, Z
+    over the whole row; and whether every group clears that bound."""
     if top_p >= 1.0:
         return torch.ones_like(keys, dtype=torch.bool), True
     live = logits > float("-inf")
-    z = torch.exp((logits[live] / t).double() - (m / t).double()).sum()
+    z = torch.exp(
+        (logits[live] / temperature).double() - (max_logit / temperature).double()
+    ).sum()
     bound = top_p * z
     groups, inverse = torch.unique(keys, return_inverse=True)
-    mass = torch.zeros(groups.numel(), dtype=torch.float64, device=w.device)
-    mass.index_add_(0, inverse, w)
+    mass = torch.zeros(groups.numel(), dtype=torch.float64, device=weights.device)
+    mass.index_add_(0, inverse, weights)
     above = mass.flip(0).cumsum(0).flip(0) - mass
     exact = bool(((above - bound).abs() > _P_RTOL * bound).all())
     return (above < bound)[inverse], exact
@@ -222,9 +224,9 @@ def filters(num_tokens, top_k=0, top_p=1.0):
     )
 
 
-def empty_store(rows, num_q_candidates):
+def empty_store(num_draft_tokens, num_q_candidates):
     """A store every slot of which reads as "never written"."""
-    store = SparseQStore.allocate(rows, num_q_candidates, DEV)
+    store = SparseQStore.allocate(num_draft_tokens, num_q_candidates, DEV)
     for t in store:
         t.fill_(-7)
     return store
@@ -517,11 +519,11 @@ def draft_q(q, drafts=None, num_q_candidates=None):
 
 # Supports spread over three vocab tiles, the last one ragged.
 
-VOCAB = 2 * TILE + 1000
+VOCAB_SIZE = 2 * TILE + 1000
 
-P = {5: 0.5, TILE + 7: 0.3, VOCAB - 1: 0.2}
+P = {5: 0.5, TILE + 7: 0.3, VOCAB_SIZE - 1: 0.2}
 
-Q = {5: 0.2, TILE + 7: 0.1, VOCAB - 2: 0.7}
+Q = {5: 0.2, TILE + 7: 0.1, VOCAB_SIZE - 2: 0.7}
 
 
 def tied_logits(num_tokens, vocab_size, low, high):
@@ -639,7 +641,7 @@ def logit_key(logits: torch.Tensor) -> torch.Tensor:
     return torch.where((bits & 0x8000) != 0, 0x8000 - mag, 0x8000 + mag)
 
 
-def _per_row(values, count, dtype):
+def per_row(values, count, dtype):
     """A filter or temperature per row: a tensor as given, one value
     repeated ``count`` times, or None."""
     if values is None or isinstance(values, torch.Tensor):
@@ -690,11 +692,11 @@ def filtered_p(logits, temps, top_ks=None, top_ps=None) -> FilteredP:
     x = torch.where(sound[:, None], x, 0.0)
     p, order, higher, mass = _masses_above(x, temps)
     k = torch.full((num_tokens,), vocab_size + 1, device=x.device)
-    top_ks = _per_row(top_ks, num_tokens, torch.int64)
+    top_ks = per_row(top_ks, num_tokens, torch.int64)
     if top_ks is not None:
         k = torch.where(top_ks > 0, top_ks.long(), vocab_size + 1)
     top_p = torch.full((num_tokens,), 2.0, dtype=torch.float64, device=x.device)
-    top_ps = _per_row(top_ps, num_tokens, torch.float64)
+    top_ps = per_row(top_ps, num_tokens, torch.float64)
     if top_ps is not None:
         top_p = torch.where(top_ps < 1, top_ps.double(), 2.0)
     keep = (higher < k[:, None]) & (mass < top_p[:, None]) & sound[:, None]
@@ -718,7 +720,7 @@ def _masses_above(x, temps):
     those slots the ids strictly above it (the slot its tie group starts at)
     and their p's sum."""
     num_tokens, vocab_size = x.shape
-    temps = _per_row(temps, num_tokens, torch.float64).double()
+    temps = per_row(temps, num_tokens, torch.float64).double()
     p = torch.softmax(x / temps[:, None], -1)
     sorted_x, order = x.sort(dim=-1, descending=True, stable=True)
     starts = torch.ones_like(sorted_x, dtype=torch.bool)
@@ -908,7 +910,7 @@ def ratio_verify_reference(
     owner = torch.tensor(owner, device=DEV)
 
     def at_positions(values, dtype):
-        values = _per_row(values, batch_size, dtype)
+        values = per_row(values, batch_size, dtype)
         return None if values is None else values[owner]
 
     pf = filtered_p(
@@ -973,10 +975,10 @@ class RenormedRows(NamedTuple):
     #: [num_tokens, vocab_size] bool: the ids at or above the token's floor
     #: key, none where 1 / Z_f is 0.
     kept: torch.Tensor
-    #: [num_tokens, vocab_size] fp64: ``exp((logit - m) / T) / Z_f`` over
-    #: ``kept``.
+    #: [num_tokens, vocab_size] fp64: ``exp((logit - row_max) / T) / Z_f``
+    #: over ``kept``.
     p_f: torch.Tensor
-    m: torch.Tensor  # [num_tokens] fp32: raw max
+    row_max: torch.Tensor  # [num_tokens] fp32: raw max
     inv: torch.Tensor  # [num_tokens] fp32: 1 / Z_f, 0 on an unsound token
     floor: torch.Tensor  # [num_tokens] int32: the lowest key p_f keeps
     argmax: torch.Tensor  # [num_tokens] int32: the max's lowest id
@@ -1009,7 +1011,7 @@ def renormed_rows(logits, temps, top_ks=None, top_ps=None, num_draft_tokens=None
     owner = torch.arange(batch_size).repeat_interleave(num_draft_tokens + 1)
     first = (num_draft_tokens + 1).cumsum(0) - (num_draft_tokens + 1)
     position = torch.arange(num_tokens) - first[owner]
-    temps = _per_row(temps, batch_size, torch.float32).float().contiguous()
+    temps = per_row(temps, batch_size, torch.float32).float().contiguous()
     scratch = ratio_verify_scratch(batch_size, steps, vocab_size, DEV)
     store = SparseQStore.allocate(
         max(steps * batch_size, 1), STORE_NUM_Q_CANDIDATES[0], DEV

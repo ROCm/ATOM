@@ -27,52 +27,45 @@ ROW_LAYOUTS = ("c", "e", "o")
 def planes_symbol(
     markov_rank: int,
     int64_prev_ids: bool,
-    logits: str,
-    tables: str,
+    logit_dtype: str,
+    table_dtype: str,
     tables_int64_base: bool,
-    timeline: bool,
     row_layout: str,
-    cta_waves: int,
+    num_waves: int,
     has_run_maxima: bool,
 ) -> str:
     """`markov_logits_and_tile_stats`' build: ``markov_rank`` the Markov rank
-    (any; W2's K), ``int64_prev_ids`` int64 previous ids, ``logits`` /
-    ``tables`` the base logits' and the tables' dtypes, ``tables_int64_base``
-    the tables read from each row's 64-bit base, ``timeline`` the timeline
-    stamps, ``row_layout`` the tables' row layout (`ROW_LAYOUTS`),
-    ``cta_waves`` a CTA's waves, ``has_run_maxima`` the run maxima stored."""
+    (any; W2's K), ``int64_prev_ids`` int64 previous ids, ``logit_dtype`` /
+    ``table_dtype`` the base logits' and the tables' dtypes,
+    ``tables_int64_base`` the tables read from each row's 64-bit base,
+    ``row_layout`` the tables' row layout (`ROW_LAYOUTS`), ``num_waves`` a
+    CTA's waves, ``has_run_maxima`` the run maxima stored."""
     return kernel_symbol(
         "markov_logits_and_tile_stats",
         markov_rank=markov_rank,
         int64_prev_ids=int64_prev_ids,
-        logits=logits,
-        tables=tables,
+        logit_dtype=logit_dtype,
+        table_dtype=table_dtype,
         tables_int64_base=tables_int64_base,
-        timeline=timeline,
         row_layout=row_layout,
-        cta_waves=cta_waves,
+        num_waves=num_waves,
         has_run_maxima=has_run_maxima,
     )
 
 
 def q_sample_symbol(
-    stage: str, int64_out: bool, keys_per_thread: int, limits: tuple, timeline: bool
+    stage: str, int64_out: bool, keys_per_thread: int, max_head_blocks: int
 ) -> str:
     """`q_select_and_sample`'s build: ``stage`` its launch form (`STAGES`),
     ``int64_out`` int64 output ids, ``keys_per_thread`` the keys a thread,
-    ``max_tp_size`` / ``max_units`` / ``max_head_blocks`` the most ranks,
-    units and head blocks a token has (`q_select_and_sample.TokenLimits`),
-    ``timeline`` the timeline stamps."""
-    max_tp_size, max_units, max_head_blocks = limits
+    ``max_head_blocks`` the most head blocks a token has
+    (`q_select_and_sample.head_block_limit`)."""
     return kernel_symbol(
-        "markov_top_q_store_and_sample",
+        "q_select_and_sample",
         stage=stage,
         int64_out=int64_out,
         keys_per_thread=keys_per_thread,
-        max_tp_size=max_tp_size,
-        max_units=max_units,
         max_head_blocks=max_head_blocks,
-        timeline=timeline,
     )
 
 

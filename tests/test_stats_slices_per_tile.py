@@ -18,18 +18,21 @@ from atom.model_ops.spec_sampling.verify import (
 
 SLOTS = 6
 TILES = 32
-CUS = 256
+NUM_COMPUTE_UNITS = 256
 BOUND_COUNTS = (0, 1, 2)
 
 
-def _resident(g1_ctas: int = 6):
+def _resident(ctas_per_cu_at_one_share: int = 6):
     """CTAs held at once by share on 256 CUs: 8 a CU for the shared builds,
-    ``g1_ctas`` for a wave of every run; the shares asked recorded."""
+    ``ctas_per_cu_at_one_share`` for a wave of every run; the shares asked
+    recorded."""
     asked = []
 
     def resident(share: int) -> int:
         asked.append(share)
-        return CUS * (g1_ctas if share == 1 else 8)
+        if share == 1:
+            return NUM_COMPUTE_UNITS * ctas_per_cu_at_one_share
+        return NUM_COMPUTE_UNITS * 8
 
     return resident, asked
 
@@ -61,7 +64,7 @@ def test_share_by_width(requests, bound_count, share):
 def test_a_wave_of_every_run_held_more_at_once_takes_the_wide_end():
     """R32 unfiltered with the one-share build held 7 a CU (V4.1's h8): a
     round of it beats the shared build's one and a half."""
-    resident, _ = _resident(g1_ctas=7)
+    resident, _ = _resident(ctas_per_cu_at_one_share=7)
     assert stats.slices_per_tile(32 * SLOTS, TILES, resident, 0) == 1
 
 
@@ -70,7 +73,7 @@ def test_a_sliver_of_a_second_round_keeps_the_widest_share():
     sliver costs less than a longer wave."""
     for bound_count in BOUND_COUNTS:
         resident, _ = _resident()
-        held = CUS * 8 // TILES
+        held = NUM_COMPUTE_UNITS * 8 // TILES
         assert stats.slices_per_tile(held, TILES, resident, bound_count) == 4
         assert stats.slices_per_tile(held + 1, TILES, resident, bound_count) == 4
 

@@ -25,8 +25,8 @@ from atom.model_ops.spec_sampling.sampling_filter import (
 )
 from atom.sampling_params import SAMPLER_EPS
 
-VOCAB = 129280
-TOP_KS = (-1, 0, 1, 3000, VOCAB - 1, VOCAB, VOCAB + 1)
+VOCAB_SIZE = 129280
+TOP_KS = (-1, 0, 1, 3000, VOCAB_SIZE - 1, VOCAB_SIZE, VOCAB_SIZE + 1)
 TOP_PS = (0.0, 0.5, 0.9999999, 1.0, 1.5)
 EPS = np.float32(SAMPLER_EPS)
 #: Greedy, the greedy temperature itself (greedy too), and a sampled one.
@@ -46,13 +46,13 @@ def bounds(top_k, top_p):
 def expected_filters(top_k, top_p):
     """`SamplingParams`: a top-k of 1 to below the vocab cuts, as does a
     top-p below 1; -1, 0 and a vocab-wide top-k do not."""
-    return (1 <= top_k < VOCAB) or top_p < 1.0
+    return (1 <= top_k < VOCAB_SIZE) or top_p < 1.0
 
 
 @pytest.mark.parametrize("top_k", TOP_KS)
 @pytest.mark.parametrize("top_p", TOP_PS)
 def test_a_request_filters_by_the_one_reading(top_k, top_p):
-    assert any_filter_enabled(*bounds(top_k, top_p), VOCAB) == expected_filters(
+    assert any_filter_enabled(*bounds(top_k, top_p), VOCAB_SIZE) == expected_filters(
         top_k, top_p
     )
 
@@ -85,20 +85,23 @@ def _module(name):
 def test_the_cells_read_are_the_cells_written(top_k, top_p, temperature, sound):
     """The stats write a slot's window counts where it is filtered
     (`is_filtered`: sampled and `any_filter_enabled`); the renorm reads them
-    on a sampled, sound slot where `any_filter_enabled` (`renorm_slot`; a
-    pending slot's finish reads them only where `renorm_slot` queued it):
-    every read cell written, at every edge."""
+    on a sampled, sound slot where `any_filter_enabled` (`renorm_slot` the
+    request's filters, `_renorm_filtered_slot` the read; a pending slot's
+    finish reads them only where it queued it): every read cell written, at
+    every edge."""
     stats = _module("verify/softmax_tile_stats_from_logits.py")
     renorm = _module("verify/renorm/top_k_top_p_renorm_from_tile_stats.py")
     assert {"is_filtered", "request_filter"} <= _assigned_from(
         stats, "_build_stats", "counted"
     )
-    assert {"any_filter_enabled"} <= _assigned_from(renorm, "renorm_slot", "on")
+    assert {"any_filter_enabled"} <= _assigned_from(
+        renorm, "_renorm_filtered_slot", "on"
+    )
     assert {"request_filter"} <= _assigned_from(renorm, "renorm_slot", "top_k")
     # The kernels' `is_filtered`: the clamped temperature against the greedy
     # one, both fp32.
     sampled = max(np.float32(temperature), EPS) > EPS
-    on = any_filter_enabled(*bounds(top_k, top_p), VOCAB)
+    on = any_filter_enabled(*bounds(top_k, top_p), VOCAB_SIZE)
     written = sampled and on
     read = sampled and sound and on
     assert written or not read
@@ -106,7 +109,7 @@ def test_the_cells_read_are_the_cells_written(top_k, top_p, temperature, sound):
 
 def test_an_off_top_k_bounds_nothing():
     for top_k in (-1, 0):
-        assert bounds(top_k, 1.0)[0] == TOP_K_DISABLED > VOCAB
+        assert bounds(top_k, 1.0)[0] == TOP_K_DISABLED > VOCAB_SIZE
 
 
 def _flydsl_modules():

@@ -4,18 +4,22 @@
 """The instruction set of the target a kernel is traced for. A primitive with
 more than one implementation (``ops.permlane_swap``, ``ops.mfma_bf16`` /
 ``ops.mfma_f16``, ``ops.mma_bf16`` / ``ops.mma_f16``, ``ops.lds_dma``,
-``ops.ordered_barrier``,
+``ops.ordered_barrier``, ``ops.vector_memory_landed``,
 ``pointers.waitcnt_vm``, ``halves.udot2``) picks its own by it while it traces: a
 gfx950 build traces the instructions it always has, a build for a target
 without them (gfx942) that target's forms of the same result. Its wave
 (`wave_size`) is every cross-lane primitive's default wave.
 
 A kernel whose LDS is sized by the target (a fewer-copies histogram where
-the CU holds less) reads the budget here, `cta_lds_bytes`.
+the CU holds less) reads the budget here, `cta_lds_bytes`; a buffer access
+its cache-policy word, `cache_policy` (the gfx940 family and gfx12 encode
+one scope in different bits; a target of neither is refused).
 
 ``arch`` is FlyDSL's compile target: ``FLYDSL_GPU_ARCH`` where set, else the
 GPU's.
 """
+
+import enum
 
 from flydsl.runtime.device import get_rocm_arch
 
@@ -28,9 +32,6 @@ LDS_PER_CU = {
     "gfx1201": 64 * 1024,
     "gfx1250": 320 * 1024,
 }
-#: The targets every primitive here has an implementation for: the 64-lane
-#: CDNA waves with MFMA that the mono kernels' lane layouts are written for.
-WAVE64_ARCHS = ("gfx942", "gfx950")
 #: The targets with each cross-row lane swap, by its offset:
 #: v_permlane16_swap (16) and v_permlane32_swap (32).
 PERMLANE_SWAP_ARCHS = {
@@ -48,10 +49,15 @@ WMMA_16X16X32_BF16_ARCHS = frozenset({"gfx1250"})
 WMMA_16X16X32_F16_ARCHS = frozenset({"gfx1250"})
 #: The targets with v_dot2_u32_u16.
 DOT2_U32_U16_ARCHS = frozenset({"gfx942", "gfx950"})
+#: The gfx940 family: gfx9 targets whose cache policy is LLVM's
+#: SC0 / NT / SC1 CPol (gfx90a and older have GLC / SLC instead).
+GFX940_FAMILY_ARCHS = frozenset({"gfx940", "gfx941", "gfx942", "gfx950"})
+#: The gfx12 targets.
+GFX12_ARCHS = frozenset({"gfx1200", "gfx1201", "gfx1250"})
 #: The targets whose waits count loads, stores and LDS apart
 #: (``s_wait_loadcnt`` / ``s_wait_storecnt`` / ``s_wait_dscnt``) and whose
 #: barrier is a signal and a wait: gfx12.
-SPLIT_COUNTER_ARCHS = frozenset({"gfx1201", "gfx1250"})
+SPLIT_COUNTER_ARCHS = GFX12_ARCHS
 #: The VGPRs a lane can hold, by target (CDNA's arch and acc together).
 VGPRS_PER_LANE = {"gfx942": 512, "gfx950": 512, "gfx1201": 256, "gfx1250": 1024}
 #: The bytes a lane one LDS DMA (``buffer_load_* ... lds``) moves, by target.
@@ -59,6 +65,54 @@ LDS_DMA_BYTES = {
     "gfx942": (1, 2, 4),
     "gfx950": (1, 2, 4, 12, 16),
 }
+
+
+class CachePolicy(enum.Enum):
+    """What a buffer access asks of the caches (`cache_policy`)."""
+
+    #: The target's default: no scope or hint.
+    DEFAULT = enum.auto()
+    #: Device scope: past the per-XCD caches, seen by every CTA of the GPU.
+    DEVICE = enum.auto()
+    #: System scope: seen by the TP group's peers over XGMI.
+    SYSTEM = enum.auto()
+    #: Nontemporal: streamed past the caches it would only evict from.
+    NONTEMPORAL = enum.auto()
+
+
+#: LLVM's AMDGPU CPol bits of the gfx940 family: SC1 alone is device scope
+#: (past the per-XCD caches), SC0 | SC1 system scope (peers over XGMI), NT
+#: nontemporal. ``ops.CM_*`` are these words.
+GFX940_SC0 = 1
+GFX940_NT = 2
+GFX940_SC1 = 16
+#: gfx12's CPol fields: TH [2:0] (its nontemporal hint) and SCOPE [4:3].
+GFX12_TH_NT = 1
+GFX12_SCOPE_DEV = 16
+GFX12_SCOPE_SYS = 24
+
+#: A buffer access's cache-policy word (its ``aux`` / ``cache_modifier``), by
+#: the family that encodes it.
+CACHE_POLICY_FAMILIES = (
+    (
+        GFX940_FAMILY_ARCHS,
+        {
+            CachePolicy.DEFAULT: 0,
+            CachePolicy.DEVICE: GFX940_SC1,
+            CachePolicy.SYSTEM: GFX940_SC0 | GFX940_SC1,
+            CachePolicy.NONTEMPORAL: GFX940_NT,
+        },
+    ),
+    (
+        GFX12_ARCHS,
+        {
+            CachePolicy.DEFAULT: 0,
+            CachePolicy.DEVICE: GFX12_SCOPE_DEV,
+            CachePolicy.SYSTEM: GFX12_SCOPE_SYS,
+            CachePolicy.NONTEMPORAL: GFX12_TH_NT,
+        },
+    ),
+)
 
 
 def arch() -> str:
@@ -115,3 +169,18 @@ def has_lds_dma(size: int) -> bool:
 def cta_lds_bytes() -> int:
     """The LDS one CTA can hold on the target: its CU's whole."""
     return LDS_PER_CU[arch()]
+
+
+def cache_policy_words(gfx: str) -> dict[CachePolicy, int]:
+    """Every policy's word on target ``gfx`` (`CACHE_POLICY_FAMILIES`); a
+    target of no family is an error, never another family's bits."""
+    for archs, words in CACHE_POLICY_FAMILIES:
+        if gfx in archs:
+            return words
+    raise ValueError(f"no cache-policy encoding for {gfx}")
+
+
+def cache_policy(policy: CachePolicy) -> int:
+    """The target's cache-policy word of ``policy``: asked where an access is
+    traced, never at import (the target is the compile's)."""
+    return cache_policy_words(arch())[policy]

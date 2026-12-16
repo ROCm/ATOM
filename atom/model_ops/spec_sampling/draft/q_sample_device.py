@@ -29,7 +29,12 @@ from atom.model_ops.spec_sampling.draft.markov_logits_and_tile_stats import (
     STAT_WORDS,
     tile_ids,
 )
-from atom.model_ops.spec_sampling.draft.top_k_radix_select import THREADS, cta_waves
+from atom.model_ops.spec_sampling.draft.top_k_radix_select import (
+    bins_per_lane,
+    cta_waves,
+    lds_add,
+)
+from atom.model_ops.spec_sampling.draft.unit_plan import BLOCK_IDS
 from atom.model_ops.spec_sampling.sampling_request import exp2_scale
 from atom.mono.device.lane_max import lane_max
 from atom.mono.device.ops import (
@@ -55,10 +60,9 @@ from atom.mono.device.ops import (
     xshfl,
 )
 from atom.mono.device.pointers import ld_inv_i32
+from atom.mono.device.race import philox4x32
+from atom.mono.device.target import CachePolicy, cache_policy
 
-#: A head block's ids: 8 x `THREADS`, the least a unit's shard holds, so a
-#: unit holds whole blocks (`block_head`), `head_block_tiles` tiles.
-BLOCK_IDS = 8 * THREADS
 #: The head blocks one pass of `merge_heads` takes (a lane each of a wave64,
 #: two of a wave32), and so the most a token of one launch has (``fused``,
 #: ``split``); a build of separate launches takes ``max_head_blocks``, a multiple
@@ -84,9 +88,6 @@ _WEIGHT_SUM_SLOT, _BEST_KEY_SLOT, _INVERTED_ID_SLOT, _KEPT_COUNT_SLOT = range(4)
 #: The reduction slots a CTA's LDS holds, a word a wave
 #: (`top_k_radix_select.cta_waves`) each.
 RACE_SLOTS = 4
-# Philox4x32-10, Triton's `tl.rand`
-_ROUND_A, _ROUND_B = 0xD2511F53, 0xCD9E8D57
-_KEY_A, _KEY_B = 0x9E3779B9 - 2**32, 0xBB67AE85 - 2**32
 _TO_UNIT = 4.6566127342e-10
 _LN2 = 0.6931471805599453
 
@@ -193,25 +194,6 @@ def _race_round(weight, key, global_id, reduction_context):
     return uniform_f32(total), best, uniform(Int32(NO_ID) - inverted_id)
 
 
-def _philox(c0, c1, k0, k1):
-    """Philox4x32-10 of counter (c0, c1, 0, 0) under key (k0, k1), Triton's
-    rounds -> its first two words."""
-    c2 = Int32(0)
-    c3 = Int32(0)
-    for _ in range_constexpr(10):
-        product_a = (Int64(c0) & Int64(0xFFFFFFFF)) * Int64(_ROUND_A)
-        product_b = (Int64(c2) & Int64(0xFFFFFFFF)) * Int64(_ROUND_B)
-        c0, c1, c2, c3 = (
-            Int32(product_b >> 32) ^ c1 ^ k0,
-            Int32(product_b),
-            Int32(product_a >> 32) ^ c3 ^ k1,
-            Int32(product_a),
-        )
-        k0 = k0 + Int32(_KEY_A)
-        k1 = k1 + Int32(_KEY_B)
-    return c0, c1
-
-
 def _unit_interval(word):
     """`tl.rand`'s uniform in [0, 1) of a Philox word. Never one: the scale
     rounds to the fp32 just below the reciprocal of the largest converted
@@ -225,7 +207,7 @@ def _uniform(seed, counter):
     """`tl.rand(seed, counter)`: Philox under the sign-extended seed, at the
     int64 counter's two words."""
     lo, hi = i64_words(counter)
-    c0, _ = _philox(lo, hi, seed, seed >> 31)
+    c0, _ = philox4x32(lo, hi, seed, seed >> 31)
     return _unit_interval(c0)
 
 
@@ -246,13 +228,13 @@ def _join_mass_limbs(parts):
 
 
 @traced
-def _mass_pass(bin_, parts, mass_hist, hist_offset, counted, lane):
-    """Each counted id's three mass parts into bin ``bin_`` of the three
+def _mass_pass(bin_idx, parts, mass_hist, hist_offset, counted, lane):
+    """Each counted id's three mass parts into bin ``bin_idx`` of the three
     256-bin histograms at word ``hist_offset`` of ``mass_hist``; then the barrier. A wave
     sums its lanes of the first counted lane's bin and adds the sums once:
     lane by lane, the adds to one word serialize. Lanes of other bins add
     their own."""
-    bin_word = hist_offset + bin_
+    bin_word = hist_offset + bin_idx
     left = counted
     live = ballot(left)
     if live != 0:
@@ -261,29 +243,19 @@ def _mass_pass(bin_, parts, mass_hist, hist_offset, counted, lane):
         sums = butterflies([mine.select(part, 0) for part in parts], wave_offsets())
         if lane == 0:
             for part_idx in range_constexpr(3):
-                _lds_add(mass_hist + (lead_bin_word + 256 * part_idx), sums[part_idx])
+                lds_add(mass_hist + (lead_bin_word + 256 * part_idx), sums[part_idx])
         left = left & (bin_word != lead_bin_word)
     if left:
         for part_idx in range_constexpr(3):
-            _lds_add(mass_hist + (bin_word + 256 * part_idx), parts[part_idx])
+            lds_add(mass_hist + (bin_word + 256 * part_idx), parts[part_idx])
     gpu.barrier()
 
 
-def _lds_add(ptr, value):
-    fx.llvm.atomic_add(ptr, value, syncscope="workgroup")
-
-
-def _bins_a_lane() -> int:
-    """A lane's bins of a 256-bin histogram: 4 on a wave64, 8 on a
-    wave32."""
-    return 256 // wave_of(None)
-
-
 def _bin_masses(hist, lane):
-    """Lane l's `_bins_a_lane` (n) bins of the three-part histogram at
+    """Lane l's `bins_per_lane` (n) bins of the three-part histogram at
     ``hist``, digits ``255 - n l - j`` (the top first): their masses, and the
     parts of their sum."""
-    num_lane_bins = _bins_a_lane()
+    num_lane_bins = bins_per_lane()
     masses, sums = [], [Int32(0), Int32(0), Int32(0)]
     for j in range_constexpr(num_lane_bins):
         digit = 255 - num_lane_bins * lane - j
@@ -311,14 +283,14 @@ def _first_from_top(hist, mass_above_keys, bound, inclusive: bool, lane):
     return lane_max(best)
 
 
-def _mass_above(hist, digit_, lane):
+def _mass_above(hist, digit, lane):
     """The mass of the three-part histogram at ``hist`` in digits above
-    ``digit_`` (wave uniform)."""
+    ``digit`` (wave uniform)."""
     masses, _ = _bin_masses(hist, lane)
     num_lane_bins = len(masses)
     parts = [Int32(0), Int32(0), Int32(0)]
     for j in range_constexpr(num_lane_bins):
-        over = (255 - num_lane_bins * lane - j) > digit_
+        over = (255 - num_lane_bins * lane - j) > digit
         for part_idx, limb in enumerate(_split_mass_limbs(masses[j])):
             parts[part_idx] = parts[part_idx] + over.select(limb, 0)
     return _join_mass_limbs([butterfly(part, wave_offsets()) for part in parts])
@@ -339,16 +311,14 @@ def _radix_floor(key, parts, counted, mass_above_keys, bound, mass_hist, lane):
 
 
 @traced
-def _top_p_floor(key, weight, mine, bound, top_key, lds, lane, mark):
+def _top_p_floor(key, weight, mine, bound, top_key, lds, lane):
     """The least key top-p keeps of the selected ids (``mine``: this
     thread's, key ``key`` and weight ``weight``): a key group is kept while the
     mass of the keys above it stays below ``bound``, on fixed-point masses
     (`_mass_pass`). One pass bins each key by its offset below the token's max
     key ``top_key``, a key a bin but the last (`_MAX_KEY_DISTANCE` and further); only a
     floor within that last bin takes its keys' two radix passes
-    (`_radix_floor`). 0 keeps all.
-    ``mark(k)``: a timeline point (7 the offset pass, 8 its floor, 9 the
-    radix passes)."""
+    (`_radix_floor`). 0 keeps all."""
     parts = _split_mass_limbs(
         mine.select((weight * float(2**MASS_FRAC_BITS)).to(Int64), Int64(0))
     )
@@ -357,9 +327,7 @@ def _top_p_floor(key, weight, mine, bound, top_key, lds, lane, mark):
     far = below >= _MAX_KEY_DISTANCE
     digit = far.select(Int32(0), Int32(_MAX_KEY_DISTANCE) - below)
     _mass_pass(digit, parts, mass_hist, 0, mine, lane)
-    mark(7)
     dropped_digit = _first_from_top(mass_hist, Int64(0), bound, False, lane)
-    mark(8)
     # digit dropped_digit holds offset _MAX_KEY_DISTANCE - dropped_digit: the first dropped
     floor = (dropped_digit >= 0).select(
         top_key - _MAX_KEY_DISTANCE + 1 + dropped_digit, Int32(0)
@@ -379,21 +347,21 @@ def _top_p_floor(key, weight, mine, bound, top_key, lds, lane, mark):
                 mass_hist + _MASS_HIST_WORDS,
                 lane,
             )
-            mark(9)
     return floor
 
 
 class QRowStores(NamedTuple):
     """Where a token's q row lands: its ids, probs, meta (n, sampled slot) and
-    drafted id, each a (buffer resource, first word), stored under
-    ``cache_modifier``. A step's store and out (`at_start`), or a token's q
-    row in a peer's buffer (`markov_sample_across_ranks`)."""
+    drafted id, each a (buffer resource, first word), stored under cache
+    policy ``cache`` (`target.cache_policy`). A step's store and out
+    (`at_start`), or a token's q row in a peer's buffer
+    (`markov_sample_across_ranks`)."""
 
     ids: tuple
     probs: tuple
     meta: tuple
     out: tuple
-    cache_modifier: int = 0
+    cache: CachePolicy = CachePolicy.DEFAULT
 
     @classmethod
     def at_start(cls, ids_rsrc, probs_rsrc, meta_rsrc, out_rsrc) -> "QRowStores":
@@ -408,7 +376,7 @@ def store_row_field(row: QRowStores, field: str, value, word):
     fields."""
     resource, first = getattr(row, field)
     offset = word if const_expr(isinstance(first, int) and first == 0) else first + word
-    bo.buffer_store(value, resource, offset, cache_modifier=row.cache_modifier)
+    bo.buffer_store(value, resource, offset, cache_modifier=cache_policy(row.cache))
 
 
 def step_row_stores(store, out, out_stride, q_base, position, token_idx, int64_out):
@@ -439,11 +407,11 @@ def store_id(token_id, row: QRowStores, int64_out: bool):
 
 
 @traced
-def store_point_mass(argmax, q_base, rows, int64_out: bool, tid):
+def store_point_mass(argmax, q_base, q_row_stores, int64_out: bool, tid):
     """A deterministic token: its max's lowest id drafted, and with a store row
-    the point mass on it stored, into each `QRowStores` of ``rows``."""
+    the point mass on it stored, into each `QRowStores` of ``q_row_stores``."""
     if tid == 0:
-        for row in rows:
+        for row in q_row_stores:
             if q_base >= 0:
                 store_row_field(row, "ids", argmax, 0)
                 store_row_field(row, "probs", Float32(1.0), 0)
@@ -500,13 +468,13 @@ def weigh_cut_store_and_sample(
     num_selected,
     token_context,
     sampling_inputs,
-    rows,
+    q_row_stores,
     int64_out: bool,
     finish_context,
 ):
     """Step 4 and 5 from the token's num_selected selected entries, thread j's ``entry``
     (global id, key, low half) for j < num_selected: weights, top-p, q stored into
-    each `QRowStores` of ``rows``, the sampling.
+    each `QRowStores` of ``q_row_stores``, the sampling.
 
     A weight is the dense op's score, ``l / T`` and ``M / T`` each rounded
     (so q is its softmax), Z the tile statistics' ``exp2((l - m) scale)``:
@@ -515,7 +483,7 @@ def weigh_cut_store_and_sample(
     of the bound may be kept or dropped otherwise."""
     global_id, key, low_half = entry
     max_logit, z, temperature, argmax, q_base, token_idx = token_context
-    lane, wave, lds, tid, mark = finish_context
+    lane, wave, lds, tid = finish_context
     reduction_context = (lane, wave, lds.red.ptr)
     mine = tid < num_selected
     inverse_temperature = Float32(1.0) / temperature
@@ -525,13 +493,10 @@ def weigh_cut_store_and_sample(
     )
     weight = mine.select(weight, Float32(0.0))
     top_p_limit = ld_inv_i32(sampling_inputs[2] + Int64(token_idx) * 4).bitcast(Float32)
-    mark(6)
     floor = Int32(0)
     if top_p_limit < Float32(1.0):
         bound = Float64(top_p_limit) * Float64(z) * float(2**MASS_FRAC_BITS)
-        floor = _top_p_floor(
-            key, weight, mine, bound, key16(max_logit), lds, lane, mark
-        )
+        floor = _top_p_floor(key, weight, mine, bound, key16(max_logit), lds, lane)
     kept = mine & (key >= floor)
     # the kept slots: a wave's own by its ballot, the waves' counts riding
     # the sampling's first reduction (`_kept_race_slots`)
@@ -541,23 +506,22 @@ def weigh_cut_store_and_sample(
             popcount(kept_lanes),
             lds.red.ptr + (_KEPT_COUNT_SLOT * cta_waves() + wave),
         )
-    mark(10)
     in_wave = lanes_below(kept_lanes, lane)
     holds_sampled_id, ok, total, slot, num_kept = _sample_kept_id(
         kept, weight, global_id, in_wave, sampling_inputs[:2], reduction_context
     )
     if ok:
         if kept:
-            for row in rows:
+            for row in q_row_stores:
                 store_row_field(row, "ids", global_id, slot)
                 store_row_field(row, "probs", weight * (Float32(1.0) / total), slot)
             if holds_sampled_id:
                 meta = fx.Vector.from_elements([num_kept, slot], fx.Int32)
-                for row in rows:
+                for row in q_row_stores:
                     store_row_field(row, "meta", meta, 0)
                     store_id(global_id, row, int64_out)
     else:
-        store_point_mass(argmax, q_base, rows, int64_out, tid)
+        store_point_mass(argmax, q_base, q_row_stores, int64_out, tid)
 
 
 def head_block_tiles() -> int:
@@ -712,35 +676,17 @@ def _block_z(has_block, words, max_logit, scale):
 def _merge_heads_held(head_of, num_blocks, temperature, lane, max_head_blocks: int):
     """`merge_heads` with a lane's blocks of the build's ``max_head_blocks``
     held through its three steps."""
-    held = []
-    for first_block in range_constexpr(0, max_head_blocks, wave_of(None)):
-        block = lane if first_block == 0 else lane + first_block
-        held.append((block < num_blocks, head_of(fx.min(block, num_blocks - 1))))
-    scale = exp2_scale(temperature)
-    block_maxes = [
-        has_block.select(words[0].bitcast(Float32), Float32(float("-inf")))
-        for has_block, words in held
+    held = [
+        _lane_block(head_of, num_blocks, lane, group)
+        for group in range(max_head_blocks // wave_of(None))
     ]
-    lane_max_logit = block_maxes[0]
-    for block_max in block_maxes[1:]:
-        lane_max_logit = fx.max(lane_max_logit, block_max)
-    max_logit = butterfly(lane_max_logit, wave_offsets(), _max)
-    lane_best_id = None
-    for (has_block, words), block_max in zip(held, block_maxes):
-        at_max = has_block & (block_max == max_logit)
-        block_best_id = at_max.select(words[1], NO_ID)
-        lane_best_id = (
-            block_best_id
-            if lane_best_id is None
-            else fx.min(lane_best_id, block_best_id)
-        )
-    best_id = butterfly(lane_best_id, wave_offsets(), _min)
-    lane_z = None
-    for (has_block, words), block_max in zip(held, block_maxes):
-        block_z = words[2].bitcast(Float32) * hw_exp2((block_max - max_logit) * scale)
-        block_z = has_block.select(block_z, Float32(0.0))
-        lane_z = block_z if lane_z is None else lane_z + block_z
-    z = butterfly(lane_z, wave_offsets(), _add)
+    scale = exp2_scale(temperature)
+    block_maxes = [_block_max(*block) for block in held]
+    max_logit = butterfly(_fold(_max, block_maxes), wave_offsets(), _max)
+    best_ids = [_best_id(*block, max_logit) for block in held]
+    best_id = butterfly(_fold(_min, best_ids), wave_offsets(), _min)
+    block_zs = [_block_z(*block, max_logit, scale) for block in held]
+    z = butterfly(_fold(_add, block_zs), wave_offsets(), _add)
     z = is_finite(max_logit).select(z, Float32(0.0))
     return uniform_f32(max_logit), uniform(best_id), uniform_f32(z)
 

@@ -34,25 +34,21 @@ keys across a wave add to distinct banks. A split launch's unit counts
 straight into at most `SPLIT_COPIES` copies (`count_parts`) and sums them as it
 hands them over: no fold.
 
-A token split over units -- each TP rank's shards -- runs the passes a unit a
-CTA; a pass over the token's units takes `MAX_UNITS` of them at a time, as
-many times as the build's ``max_units`` holds. Each unit's histograms land
-in a ``[tp_size, num_tokens, num_plane_shards, UNIT_HIST_WORDS]`` buffer; summed over the
-units by integer adds (any order), they give the
-token's cut, and each unit's counts above and at the cut give its first slot
-(`unit_first`). Units that meet inside one launch hand the histograms over as
-arrival-count words in a buffer of their own, zero between launches
-(`hist_arrive`, `arrived_unit_hists`: each word says itself when it is in, kept in
-LDS for the counts (`kept_unit_hists`) and added into the token's sum as it comes
-in), the token's last unit zeroing them (`clear_arrival_words`); units across TP
-ranks store the histograms into every rank's sample peer buffer (`hist_out`, an
-overwrite; `markov_sample_across_ranks`) and read them again once flagged
-(`summed_hist`, `global_unit_hists`). A sum over the units or the waves is a word
-a lane and one scan, `scan_chunk` words a scan (`_chunks_before`,
+A token split over units -- its plane's shards, at most `MAX_UNITS` --
+runs the passes a unit a CTA. The units meet inside one launch and hand their histograms over as arrival-count words in a buffer of
+their own, zero between launches (`hist_arrive`, `arrived_unit_hists`: each
+word says itself when it is in, kept in LDS for the counts
+(`kept_unit_hists`) and added into the token's sum as it comes in), the
+token's last unit zeroing them (`clear_arrival_words`). Summed over the units
+by integer adds (any order), the histograms give the token's cut, and each
+unit's counts above and at the cut give its first slot (`unit_first`). Over
+TP ranks no histogram is handed over: the owner rank selects from the
+candidates every rank sends (`markov_sample_across_ranks`). A sum over the
+units or the waves is a word a lane and one scan (`_lanes_before`,
 `_wave_offset`).
 
 Every wave-sized step takes the target's wave (`cta_waves`, `max_copies`,
-`_bins_a_lane`, `scan_chunk`): 64 lanes on gfx9, 32 on gfx12; ``THREADS``
+`bins_per_lane`): 64 lanes on gfx9, 32 on gfx12; ``THREADS``
 and the units are the same on both.
 
 The file runs past the 800-line soft ceiling: the passes, the cuts and the
@@ -68,10 +64,10 @@ from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Int32, Int64, T
 
 from atom.model_ops.spec_sampling.draft.unit_plan import (
+    BLOCK_IDS,
     MAX_KEYS,
     MAX_UNITS,
     THREADS,
-    UNIT_HIST_WORDS,
 )
 from atom.mono.device import target
 from atom.mono.device.arrival_count import (
@@ -92,7 +88,6 @@ from atom.mono.device.halves import (
 )
 from atom.mono.device.lane_max import lane_max
 from atom.mono.device.ops import (
-    CM_DEV,
     ballot,
     butterfly,
     byte_perm,
@@ -109,6 +104,7 @@ from atom.mono.device.ops import (
 )
 from atom.mono.device.pointers import lds_ptr, lds_st_i32
 from atom.mono.device.queue import word
+from atom.mono.device.select import lds4
 from atom.mono.plan.arrival_count import ARRIVAL_UNIT
 
 #: A radix pass counts into histogram copies (`RadixHist`), `COPY_STRIDE`
@@ -150,7 +146,7 @@ def max_copies() -> int:
     return wave_of(None)
 
 
-def _bins_a_lane() -> int:
+def bins_per_lane() -> int:
     """A lane's bins of a 256-bin histogram read across a wave: 4 on a
     wave64, 8 on a wave32."""
     return 256 // wave_of(None)
@@ -196,7 +192,7 @@ def _lane_copy(lane, copies: int):
 def keys_per_thread(plane_ids: int) -> int:
     """A thread's keys for ``plane_ids`` ids of a CTA: a multiple of 8 (whole
     16-byte loads)."""
-    num_keys = -(-plane_ids // (8 * THREADS)) * 8
+    num_keys = -(-plane_ids // BLOCK_IDS) * 8
     assert num_keys <= MAX_KEYS, plane_ids
     return num_keys
 
@@ -254,35 +250,28 @@ def segment_words(keys: PlaneSegments, segment):
     )
 
 
-def _lds4(ptr, offset):
-    quad_words = fx.Vector(
-        fx.ptr_load(ptr + offset, result_type=fx.Vector.make_type(4, Int32))
-    )
-    return [quad_words[element] for element in range(4)]
-
-
 def _lds_bins(ptr, offset):
-    """The `_bins_a_lane` words from LDS word ``offset`` of ``ptr``, a quad a
+    """The `bins_per_lane` words from LDS word ``offset`` of ``ptr``, a quad a
     load."""
     words = []
-    for quad in range(_bins_a_lane() // 4):
-        words += _lds4(ptr, offset if quad == 0 else offset + 4 * quad)
+    for quad in range(bins_per_lane() // 4):
+        words += lds4(ptr, offset if quad == 0 else offset + 4 * quad)
     return words
 
 
 def _lane_bins(hist, copies: int, lane):
     """Lane ``lane``'s bins of the 256 at ``hist`` (the sum of ``copies`` 256
-    words apart), the top first: digits ``255 - bins_per_lane lane - j``,
-    bins_per_lane the `_bins_a_lane`."""
-    bins_per_lane = _bins_a_lane()
-    bins = _lds_bins(hist, 256 - bins_per_lane - bins_per_lane * lane)
+    words apart), the top first: digits ``255 - num_lane_bins lane - j``,
+    num_lane_bins the `bins_per_lane`."""
+    num_lane_bins = bins_per_lane()
+    bins = _lds_bins(hist, 256 - num_lane_bins - num_lane_bins * lane)
     for copy in range_constexpr(1, copies):
         bins = [
             bin_sum + copy_bin
             for bin_sum, copy_bin in zip(
                 bins,
                 _lds_bins(
-                    hist, copy * 256 + (256 - bins_per_lane) - bins_per_lane * lane
+                    hist, copy * 256 + (256 - num_lane_bins) - num_lane_bins * lane
                 ),
             )
         ]
@@ -302,7 +291,8 @@ def _wave_shift() -> int:
     return wave_of(None).bit_length() - 1
 
 
-def _add(ptr, value):
+def lds_add(ptr, value):
+    """``value`` added into the LDS word ``ptr`` (a workgroup-scope atomic)."""
     fx.llvm.atomic_add(ptr, value, syncscope="workgroup")
 
 
@@ -327,11 +317,11 @@ def _count_keys(words, inside_of, byte: int, copy):
         inside = inside_of(key_pair)
         if ballot(inside != 0) != 0:
             if (inside & 0xFFFF) != zero:
-                _add(
+                lds_add(
                     lds_ptr(copy + (byte_perm(zero, key_pair, selectors[0]) << 2)), one
                 )
             if fx.Uint32(inside) > fx.Uint32(0xFFFF):
-                _add(
+                lds_add(
                     lds_ptr(copy + (byte_perm(zero, key_pair, selectors[1]) << 2)), one
                 )
 
@@ -425,14 +415,14 @@ def radix_digit_of_rank(hist, copies: int, need, lane):
     ``need``-th largest counted key and ``need'`` still to take within it;
     the bins' total, uniform)."""
     bin_counts = _lane_bins(hist, copies, lane)
-    bins_per_lane = len(bin_counts)
+    num_lane_bins = len(bin_counts)
     total = _tree_sum(bin_counts)
     inclusive = wave_prefix_dpp(total)
     above = inclusive - total
     pick = Int32(0)
-    for j in range_constexpr(bins_per_lane):
+    for j in range_constexpr(num_lane_bins):
         here = (above < need) & (above + bin_counts[j] >= need)
-        word = ((255 - bins_per_lane * lane - j) << 16) | (need - above)
+        word = ((255 - num_lane_bins * lane - j) << 16) | (need - above)
         pick = here.select(word, pick)
         above = above + bin_counts[j]
     last = wave_of(None) - 1
@@ -449,15 +439,15 @@ def high_byte_cut(hist, copies: int, reach, cap, lane):
     key lies above ``reach_digit``, its digit; else ``reach_digit``, which
     the second pass (from ``reach``) counts exactly."""
     bin_counts = _lane_bins(hist, copies, lane)
-    bins_per_lane = len(bin_counts)
+    num_lane_bins = len(bin_counts)
     total = _tree_sum(bin_counts)
     inclusive = wave_prefix_dpp(total)
     above = inclusive - total
     reach_digit = reach >> 8
     pick = Int32(0)
     over = Int32(0)
-    for j in range_constexpr(bins_per_lane):
-        digit = 255 - bins_per_lane * lane - j
+    for j in range_constexpr(num_lane_bins):
+        digit = 255 - num_lane_bins * lane - j
         here = (above < cap) & (above + bin_counts[j] >= cap)
         pick = here.select((digit << 16) | (cap - above), pick)
         over = over + (digit > reach_digit).select(bin_counts[j], 0)
@@ -591,22 +581,21 @@ def write_selected_slots(words, cut, need, selection_context, split=None):
     while fewer than ``need`` equal keys come first -- into LDS slots in id
     order: global ids (the thread's first ``id_first``) in ``lds.ids``, keys
     in ``lds.keys``; the slots are this CTA's, from 0. ``split``: a split
-    token's (``read_bins``, num_units, (high_digit, low_digit), this unit, the
-    build's max_units), its units' counts above the cut and at it
-    (`unit_counts_out`) taken in the LDS phase of the CTA's own scans, one
-    barrier for both, and the units before this one its bases; None: the
-    token's only CTA. -> (its count, its first slot in the token,
-    `unit_counts_before` or None). Ends with the barrier. ``mark(k)``: a
-    timeline point (4 counted, 5 walked)."""
-    lane, wave, lds, id_first, mark = selection_context
+    token's (``read_bins``, num_units, (high_digit, low_digit), this unit),
+    its units' counts above the cut and at it (`unit_counts_out`) taken in
+    the LDS phase of the CTA's own scans, one barrier for both, and the
+    units before this one its bases; None: the token's only CTA. -> (its
+    count, its first slot in the token, `unit_counts_before` or None). Ends
+    with the barrier."""
+    lane, wave, lds, id_first = selection_context
     above, ties = counts_above_and_at_cut(words, cut)
     publish = None
     if const_expr(split is not None):
-        read_bins, num_units, cut_info, unit, max_units = split
+        read_bins, num_units, cut_info, unit = split
 
         def publish():
             unit_counts_out(
-                read_bins, num_units, cut_info, lds.cnt.ptr, lane, wave, max_units
+                read_bins, num_units, cut_info, lds.unit_counts.ptr, lane, wave
             )
 
     (above_prefix, above_total), (ties_prefix, ties_total) = _block_excl_scans(
@@ -617,9 +606,8 @@ def write_selected_slots(words, cut, need, selection_context, split=None):
     before = None
     above_base, ties_base = Int32(0), Int32(0)
     if const_expr(split is not None):
-        before = unit_counts_before(lds.cnt.ptr, num_units, lane, max_units)
+        before = unit_counts_before(lds.unit_counts.ptr, num_units, lane)
         (above_base, ties_base), _ = unit_first(before, unit, need)
-    mark(4)
     first = above_base + fx.min(ties_base, need)
     ties_before = ties_base + ties_prefix
     slot = above_base + above_prefix + fx.min(ties_before, need) - first
@@ -627,7 +615,6 @@ def write_selected_slots(words, cut, need, selection_context, split=None):
     out = (lds.ids.ptr, lds.keys.ptr)
     _write_thread_keys(words, cut, quota, ties, slot, out, id_first)
     gpu.barrier()
-    mark(5)
     taken = above_total + fx.min(ties_base + ties_total, need) - fx.min(ties_base, need)
     return taken, first, before
 
@@ -650,7 +637,7 @@ def _write_selected_segments(keys, cut, need, selection_context):
     ``keys``, a segment a trip in id order: a segment's counts one block
     scan, the segments before it (the trips' carried counts above and at the
     cut) their slots' base. -> n."""
-    lane, wave, lds, id_first, mark = selection_context
+    lane, wave, lds, id_first = selection_context
     out = (lds.ids.ptr, lds.keys.ptr)
     # (names bound out here must not be rebound in the loop body, or the
     # rewriter carries them as loop state)
@@ -674,8 +661,6 @@ def _write_selected_segments(keys, cut, need, selection_context):
             bases[0] + uniform(above_total),
             bases[1] + uniform(ties_total),
         ]
-    mark(4)
-    mark(5)
     # A loop's results come out as plain values: typed again.
     above, ties = (Int32(count) for count in counted)
     return above + fx.min(ties, need)
@@ -689,17 +674,15 @@ def select_top_n(words, reach, cap, hist, selection_context):
     `_write_selected_segments`), the first pass already counted into
     ``hist`` (a `RadixHist`; `high_pass`, under each wave's reach, at most
     ``reach``). -> n."""
-    lane, mark = selection_context[0], selection_context[4]
+    lane = selection_context[0]
     tid = (selection_context[1] << _wave_shift()) + lane
     high_digit, high_need = high_byte_cut(hist.partial_hists, PARTS, reach, cap, lane)
-    mark(2)
     low_bound, span = low_span(high_digit, reach)
     low_pass(words, low_bound, span, hist, lane, tid)
     low_got, low_total = radix_digit_of_rank(hist.partial_hists, PARTS, high_need, lane)
     cut, need, _, _ = low_byte_cut(
         high_digit, high_need, low_got, low_total, reach, cap
     )
-    mark(3)
     if const_expr(isinstance(words, PlaneSegments)):
         taken = _write_selected_segments(words, cut, need, selection_context)
     else:
@@ -708,19 +691,6 @@ def select_top_n(words, reach, cap, hist, selection_context):
 
 
 # ---- a token split over units -----------------------------------------------
-
-
-def unit_word(token_idx, unit, unit_layout):
-    """Word 0 of unit ``unit``'s `UNIT_HIST_WORDS` histogram of ``token_idx``
-    (TP rank ``unit >> shard_bits``, plane shard ``unit & (2^shard_bits -
-    1)``) in a ``[tp_size, num_tokens, num_plane_shards, UNIT_HIST_WORDS]``
-    buffer; ``unit_layout`` (num_tokens, shard_bits, num_units)."""
-    num_tokens, shard_bits, _ = unit_layout
-    tp_rank = unit >> shard_bits
-    plane_shard = unit & ((1 << shard_bits) - 1)
-    return (
-        ((tp_rank * num_tokens + token_idx) << shard_bits) + plane_shard
-    ) * UNIT_HIST_WORDS
 
 
 def _bin_count(hist, copies: int, tid, stride: int = 256):
@@ -733,22 +703,8 @@ def _bin_count(hist, copies: int, tid, stride: int = 256):
 
 
 @traced
-def hist_out(hist, copies: int, dst, offset, tid, cache_modifier: int = 0):
-    """The 256 bins at LDS ``hist`` (`_bin_count`) into words ``offset`` on of
-    the buffer resource ``dst``, under cache policy ``cache_modifier``, for
-    another CTA or rank."""
-    if tid < 256:
-        bo.buffer_store(
-            _bin_count(hist, copies, tid),
-            dst,
-            offset + tid,
-            cache_modifier=cache_modifier,
-        )
-
-
-@traced
 def hist_arrive(hist, copies: int, dst, unit, tid, stride: int = 256):
-    """`hist_out` within one launch: the 256 bins (copies ``stride`` words
+    """The 256 bins at LDS ``hist`` (`_bin_count`, copies ``stride`` words
     apart) as arrival-count words (`arrive_add`), unit ``unit``'s of the
     pass's words at the device address ``dst`` (`ARRIVAL_PASS_WORDS`), each
     word its unit's alone, so it says itself when it is in -- nothing to
@@ -762,33 +718,34 @@ def hist_arrive(hist, copies: int, dst, unit, tid, stride: int = 256):
 def arrived_unit_hists(src, pass_offset, num_units, kept, sums, lane, wave):
     """The token's ``num_units`` units' `hist_arrive` words of the pass from
     word ``pass_offset`` of the resource ``src`` once each is in, a wave a
-    unit (lane l its `_bins_a_lane` bins b l ..), read at device scope: their
+    unit (lane l its `bins_per_lane` bins b l ..), read at device scope: their
     counts into the unit's histogram at LDS ``kept`` (`kept_unit_hists`) and
     added into the token's histogram at LDS ``sums`` (zero before; integer
     adds, any order). Then the barrier."""
     if wave < num_units:
-        bins_per_lane = _bins_a_lane()
-        offset = pass_offset + wave * 256 + bins_per_lane * lane
+        num_lane_bins = bins_per_lane()
+        offset = pass_offset + wave * 256 + num_lane_bins * lane
 
         def load_bins():
-            return _buffer_bins(src, offset, cache_modifier=CM_DEV)
+            device = target.cache_policy(target.CachePolicy.DEVICE)
+            return _buffer_bins(src, offset, cache_modifier=device)
 
         # Each word has one producer: the unit.
-        arrival_words = wait_arrived(load_bins, (1,) * bins_per_lane)
+        arrival_words = wait_arrived(load_bins, (1,) * num_lane_bins)
         counts = [
-            count_of(arrival_words[lane_bin]) for lane_bin in range(bins_per_lane)
+            count_of(arrival_words[lane_bin]) for lane_bin in range(num_lane_bins)
         ]
         fx.ptr_store(
             fx.Vector.from_elements(counts, Int32),
-            kept + (wave * 256 + bins_per_lane * lane),
+            kept + (wave * 256 + num_lane_bins * lane),
         )
-        for lane_bin in range_constexpr(bins_per_lane):
-            _add(sums + (bins_per_lane * lane + lane_bin), counts[lane_bin])
+        for lane_bin in range_constexpr(num_lane_bins):
+            lds_add(sums + (num_lane_bins * lane + lane_bin), counts[lane_bin])
     gpu.barrier()
 
 
 def _buffer_bins(src, offset, **kwargs):
-    """The `_bins_a_lane` words from word ``offset`` of the buffer resource
+    """The `bins_per_lane` words from word ``offset`` of the buffer resource
     ``src``, a quad a load."""
     quads = [
         fx.Vector(
@@ -800,7 +757,7 @@ def _buffer_bins(src, offset, **kwargs):
                 **kwargs,
             )
         )
-        for quad in range(_bins_a_lane() // 4)
+        for quad in range(bins_per_lane() // 4)
     ]
     if len(quads) == 1:
         return quads[0]
@@ -816,61 +773,11 @@ def clear_arrival_words(src, passes: int, num_units, lane, wave):
     (`zero_quad`), a wave a unit, by the token's last unit once every other
     one is past its reads (`arrived_unit_hists`)."""
     if wave < num_units:
-        bins_per_lane = _bins_a_lane()
-        offset = wave * 256 + bins_per_lane * lane
+        num_lane_bins = bins_per_lane()
+        offset = wave * 256 + num_lane_bins * lane
         for pass_idx in range_constexpr(passes):
-            for quad in range_constexpr(bins_per_lane // 4):
+            for quad in range_constexpr(num_lane_bins // 4):
                 zero_quad(src, pass_idx * ARRIVAL_PASS_WORDS + 4 * quad + offset)
-
-
-def unit_hists(src, token_idx, unit_layout, bin_, first: int = 0):
-    """Bin ``bin_`` (< 256) of the token's units ``first`` .. + `MAX_UNITS`
-    (resource ``src``; past the last unit its copy), the loads issued:
-    `MAX_UNITS` words."""
-    num_units = unit_layout[2]
-    return [
-        Int32(
-            bo.buffer_load(
-                src,
-                unit_word(token_idx, fx.min(Int32(unit), num_units - 1), unit_layout)
-                + bin_,
-                vec_width=1,
-                dtype=T.i32,
-            )
-        )
-        for unit in range(first, first + MAX_UNITS)
-    ]
-
-
-@traced
-def summed_hist(src, token_idx, unit_layout, dst, tid, max_units: int = MAX_UNITS):
-    """The token's `unit_hists` summed into LDS ``dst``, only the 256 bins'
-    threads loading, `MAX_UNITS` units a pass of the build's ``max_units``:
-    a pass's loads all issued before its adds, every pass's before any LDS
-    store (a store between them orders the loads behind it, a round trip
-    each); then the barrier."""
-    if tid < 256:
-        count = Int32(0)
-        for first in range_constexpr(0, max_units, MAX_UNITS):
-            unit_bins = unit_hists(src, token_idx, unit_layout, tid, first)
-            for unit in range_constexpr(MAX_UNITS):
-                count = count + (first + unit < unit_layout[2]).select(
-                    unit_bins[unit], 0
-                )
-        fx.ptr_store(count, dst + tid)
-    gpu.barrier()
-
-
-@traced
-def global_unit_hists(hists, token_idx, unit_layout, lane):
-    """`unit_counts_out`' reader of the units' histograms from the buffer
-    resources ``hists`` (the first pass's, the second's)."""
-
-    def read_bins(pass_idx: int, unit):
-        offset = unit_word(token_idx, unit, unit_layout) + _bins_a_lane() * lane
-        return _buffer_bins(hists[pass_idx], offset)
-
-    return read_bins
 
 
 def kept_unit_hists(kept, lane):
@@ -879,114 +786,69 @@ def kept_unit_hists(kept, lane):
     histograms of 256 words each)."""
 
     def read_bins(pass_idx: int, unit):
-        bins_per_lane = _bins_a_lane()
         return _lds_bins(
-            kept + (pass_idx * MAX_UNITS * 256 + bins_per_lane * lane), unit * 256
+            kept + (pass_idx * MAX_UNITS * 256 + bins_per_lane() * lane), unit * 256
         )
 
     return read_bins
 
 
 @traced
-def unit_counts_out(
-    read_bins, num_units, cut_info, unit_counts, lane, wave, max_units: int
-):
-    """Each unit's keys above the cut and at it, a wave a unit of each
-    `cta_waves` of the build's ``max_units``, from its histograms
-    (``read_bins(pass, unit)``: lane l's `_bins_a_lane` bins from b l), into
-    LDS ``unit_counts`` words u and ``max_units`` + u (`low_byte_cut`'s
+def unit_counts_out(read_bins, num_units, cut_info, unit_counts, lane, wave):
+    """Each unit's keys above the cut and at it, a wave a unit (at most
+    `MAX_UNITS`, at most the `cta_waves`), from its histograms
+    (``read_bins(pass, unit)``: lane l's `bins_per_lane` bins from b l), into
+    LDS ``unit_counts`` words u and `MAX_UNITS` + u (`low_byte_cut`'s
     low_digit -1: every key of digit high_digit counted above), for the
     caller's barrier."""
     high_digit, low_digit = cut_info
-    bins_per_lane = _bins_a_lane()
-    for first in range_constexpr(0, max_units, cta_waves()):
-        unit = wave if first == 0 else wave + first
-        if unit < num_units:
-            high_bins = read_bins(0, unit)
-            low_bins = read_bins(1, unit)
-            above = Int32(0)
-            tie = Int32(0)
-            for j in range_constexpr(bins_per_lane):
-                digit = bins_per_lane * lane + j
-                above = (
-                    above
-                    + (digit > high_digit).select(high_bins[j], 0)
-                    + (digit > low_digit).select(low_bins[j], 0)
-                )
-                tie = tie + (digit == low_digit).select(low_bins[j], 0)
-            above = butterfly(above, wave_offsets())
-            tie = butterfly(tie, wave_offsets())
-            if lane == 0:
-                fx.ptr_store(above, unit_counts + unit)
-                fx.ptr_store(tie, unit_counts + (max_units + unit))
+    num_lane_bins = bins_per_lane()
+    if wave < num_units:
+        high_bins = read_bins(0, wave)
+        low_bins = read_bins(1, wave)
+        above = Int32(0)
+        tie = Int32(0)
+        for j in range_constexpr(num_lane_bins):
+            digit = num_lane_bins * lane + j
+            above = (
+                above
+                + (digit > high_digit).select(high_bins[j], 0)
+                + (digit > low_digit).select(low_bins[j], 0)
+            )
+            tie = tie + (digit == low_digit).select(low_bins[j], 0)
+        above = butterfly(above, wave_offsets())
+        tie = butterfly(tie, wave_offsets())
+        if lane == 0:
+            fx.ptr_store(above, unit_counts + wave)
+            fx.ptr_store(tie, unit_counts + (MAX_UNITS + wave))
 
 
-def scan_chunk() -> int:
-    """Words a scan of the units' counts takes at once: half the wave's
-    lanes, the lane past them the chunk's total."""
-    return wave_of(None) // 2
-
-
-def _lanes_before(address, num_words, lane, max_words: int = MAX_UNITS):
+def _lanes_before(address, num_words, lane):
     """Lane l's sum of the LDS words ``address`` .. ``address + l``
-    (exclusive) of the first ``num_words`` (at most ``max_words``, at most
-    `scan_chunk`), lanes from ``num_words`` on the total: a word a lane, one
-    scan over the least power of two lanes past ``max_words``."""
+    (exclusive) of the first ``num_words`` (at most `MAX_UNITS`), lanes from
+    ``num_words`` on the total: a word a lane, one scan over the least power
+    of two lanes past `MAX_UNITS`."""
     lane_word = (lane < num_words).select(
-        fx.ptr_load(address + fx.min(lane, max_words - 1)), 0
+        fx.ptr_load(address + fx.min(lane, MAX_UNITS - 1)), 0
     )
-    return wave_incl_scan(lane_word, lane, 1 << max_words.bit_length()) - lane_word
+    return wave_incl_scan(lane_word, lane, 1 << MAX_UNITS.bit_length()) - lane_word
 
 
-def _chunks_before(address, num_words, lane, max_words: int):
-    """`_lanes_before` of the first ``num_words`` of ``max_words`` words,
-    `scan_chunk` a scan: chunk c's lane l the sum of the words before
-    ``scan_chunk c + l`` (each chunk past the first carrying the chunks'
-    totals before it)."""
-    chunk_size = scan_chunk()
-    chunks = []
-    for chunk in range_constexpr(-(-max_words // chunk_size)):
-        first = chunk * chunk_size
-        part = _lanes_before(
-            address + first,
-            num_words - first,
-            lane,
-            min(max_words - first, chunk_size),
-        )
-        if const_expr(chunk > 0):
-            part = part + readlane(chunks[-1], chunk_size)
-        chunks.append(part)
-    return chunks
-
-
-def unit_counts_before(unit_counts, num_units, lane, max_units: int = MAX_UNITS):
-    """Each `scan_chunk` units' lanes u of the (keys above the cut, keys at
-    it) on the units before u (`unit_counts_out`' words at LDS
-    ``unit_counts`` of a build's ``max_units``), lanes from ``num_units`` on
-    the token's."""
+def unit_counts_before(unit_counts, num_units, lane):
+    """Lane u's (keys above the cut, keys at it) on the units before u
+    (`unit_counts_out`' words at LDS ``unit_counts``), lanes from
+    ``num_units`` on the token's."""
     return (
-        _chunks_before(unit_counts, num_units, lane, max_units),
-        _chunks_before(unit_counts + max_units, num_units, lane, max_units),
+        _lanes_before(unit_counts, num_units, lane),
+        _lanes_before(unit_counts + MAX_UNITS, num_units, lane),
     )
-
-
-def _chunk_lane(chunks, unit):
-    """Unit ``unit``'s (wave uniform) lane of `_chunks_before`."""
-    chunk_size = scan_chunk()
-    count = readlane(chunks[0], unit if len(chunks) == 1 else fx.min(unit, chunk_size))
-    for chunk in range_constexpr(1, len(chunks)):
-        first = chunk * chunk_size
-        count = (unit > first).select(
-            readlane(chunks[chunk], fx.min(unit - first, chunk_size)), count
-        )
-    return count
 
 
 def unit_first(before, unit, need):
     """(keys above the cut, keys at it) on the units before ``unit`` (wave
     uniform; ``before``: `unit_counts_before`), and so the unit's first slot
     of the token."""
-    above_base, ties_base = (_chunk_lane(chunks, unit) for chunks in before)
+    above_base, ties_base = (readlane(counts, unit) for counts in before)
     return (above_base, ties_base), above_base + fx.min(ties_base, need)
 
 

@@ -16,15 +16,15 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
 from atom.mono.device.ops import (
-    CM_DEV,
-    CM_SYS,
     LaneAddr,
     ballot,
     bf16_pair,
     memrealtime,
     rsrc,
     traced,
+    vector_memory_landed,
 )
+from atom.mono.device.target import CachePolicy, cache_policy
 from atom.mono.plan.layout import (
     DIAG_WORDS,
     EPOCH_MASK,
@@ -99,7 +99,7 @@ def _spin_bounded(load_all, pending, diag, region_id, index, tag):
             bid * DIAG_WORDS,
             vec_width=1,
             dtype=T.i32,
-            cache_modifier=CM_SYS,
+            cache_modifier=cache_policy(CachePolicy.SYSTEM),
         )
         if fx.Int32(seen) == 0:
             at = fx.Int32(memrealtime() & 0x7FFFFFFF)
@@ -111,7 +111,7 @@ def _spin_bounded(load_all, pending, diag, region_id, index, tag):
                     ),
                     rsrc(diag),
                     bid * DIAG_WORDS + 4 * h,
-                    cache_modifier=CM_SYS,
+                    cache_modifier=cache_policy(CachePolicy.SYSTEM),
                 )
     return v
 
@@ -138,8 +138,10 @@ class Addr:
     @property
     def cache_modifier(self):
         """The hand-off's store / load cache policy: system scope for a peer
-        region more than one rank puts into, device scope for any other."""
-        return CM_SYS if self.space is Space.PEER and self.ranks > 1 else CM_DEV
+        region more than one rank puts into, device scope for any other
+        (`target.cache_policy`)."""
+        across_ranks = self.space is Space.PEER and self.ranks > 1
+        return cache_policy(CachePolicy.SYSTEM if across_ranks else CachePolicy.DEVICE)
 
     @property
     def value(self):
@@ -536,7 +538,7 @@ def publish(put, a, i, v, who):
     not overtake the data it announces, and a workgroup-scope release fence does
     not wait for them (LLVM's AMDGPU memory model omits vmcnt outside tgsplit
     mode: the workgroup's waves share one CU, the readers here do not)."""
-    rocdl.s_waitcnt(vmcnt=0)
+    vector_memory_landed()
     gpu.barrier()
     if who:
         put(a, i, v)

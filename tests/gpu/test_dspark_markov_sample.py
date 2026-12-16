@@ -8,7 +8,7 @@ sampled, at its own store row block, nowhere else, and samples ``x`` from
 exactly that q; a deterministic token drafts its lowest-id max and stores the
 delta on it; and its input contract.
 
-The set, the weights and the sample are checked against the E1 oracle
+The set, the weights and the sample are checked against the oracle
 (`markov_q_reference`) over the logits the op's own planes hold, so the
 selection, the top-p cut and the sample are compared exactly, the GEMV to its
 rounding (`markov_logits_reference`). Statistical checks use fixed seeds and
@@ -20,6 +20,7 @@ import pytest
 import torch
 from spec_lossless_reference import (
     DEV,
+    MARKOV_RANK,
     assert_store_row_is_q,
     draft_args,
     empty_store,
@@ -48,7 +49,7 @@ from atom.model_ops.spec_sampling.draft.markov_logits_and_tile_stats import (
     TABLE_OFFSET_BYTES,
     plane_ids,
 )
-from atom.model_ops.spec_sampling.draft.top_k_radix_select import MAX_UNITS, THREADS
+from atom.model_ops.spec_sampling.draft.unit_plan import BLOCK_IDS, MAX_UNITS
 from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
 from atom.sampling_params import SAMPLER_EPS
 from gpu.test_dspark_markov_argmax import _ids, _tables
@@ -59,8 +60,7 @@ from tests.test_markov_cut_rule import (
     reach_digit_rows,
 )
 
-#: The Markov rank most tests run, and the real vocab size.
-MARKOV_RANK = 128
+#: The real vocab size.
 VOCAB_SIZE = 129280
 #: Markov ranks past `MARKOV_RANK` (the op runs any): a rank short of a
 #: 32-column K step, the deployments' 256 and 512, past
@@ -936,7 +936,7 @@ def test_tokens_past_one_ctas_keys_and_one_launch_store_the_oracles_q():
 
 
 @pytest.mark.parametrize(
-    "vocab_size", [VOCAB_SIZE, 3 * 8 * THREADS - 5], ids=["real", "3blk"]
+    "vocab_size", [VOCAB_SIZE, 3 * BLOCK_IDS - 5], ids=["real", "3blk"]
 )
 def test_every_shard_count_stores_and_drafts_the_same_bits(monkeypatch, vocab_size):
     """A token's cut, q and sample do not depend on how many CTAs share it
@@ -950,7 +950,7 @@ def test_every_shard_count_stores_and_drafts_the_same_bits(monkeypatch, vocab_si
     markov_inputs, (temperatures, top_k, top_p), q_row_base, seed = _flagged_batch(
         num_tokens, vocab_size, 41
     )
-    num_head_blocks = -(-vocab_size // (8 * THREADS))
+    num_head_blocks = -(-vocab_size // BLOCK_IDS)
     one_launch = sample_module._split_args
     results = []
     for shard_bits in range(MAX_UNITS.bit_length()):
@@ -1104,8 +1104,8 @@ def test_base_rows_at_any_stride_past_two_gib_of_elements_store_the_contiguous_b
 )
 def test_vocabs_past_one_launch_store_the_oracles_q(vocab_size, markov_rank):
     """Vocabularies whose tokens split past one launch's units and head blocks
-    (token limits taken in passes, `markov_sample_across_ranks`; 32 and 64
-    units a token at 2M and 4.5M ids), and tables past 2 GiB read from 64-bit
+    (a CTA a token, its heads merged a wave's blocks a trip past `MAX_BLOCKS`,
+    `head_block_limit`), and tables past 2 GiB read from 64-bit
     bases (`TABLE_OFFSET_BYTES`): at 2M ids and rank 512 resident, at 1M ids
     and the odd rank 1031 streamed (each lane's ``W1[prev]`` loads its own).
     The planes hold the Markov logits and every stored token is the oracle's

@@ -21,8 +21,7 @@ lays a verify's out at (`logits.verify_token_index`):
   tiles' (max, argmax, the top-k / top-p floor, 1 / Z_f, each tile's
   survivors' mass), p_f and q at its draft, and p_f at its stored q ids.
   With a filter, a token whose floor lies below the keys the statistics
-  counted is pending: it is handed on to the chain launch
-  (`layout.floor_route`).
+  counted is pending: it is handed on to the chain launch.
 - `chain_speculative_sampling_from_renorm`, one CTA a request: the
   verdict, and the request's one sample, by inverse CDF, at the token it
   stops at; only that token's chosen tile is read again. Filtered, its
@@ -94,9 +93,7 @@ from atom.model_ops.spec_sampling.verify.launch_keys import (
 )
 from atom.model_ops.spec_sampling.verify.layout import (
     TILE,
-    FloorRoute,
     carve_scratch_regions,
-    floor_route,
     scratch_buffer,
 )
 from atom.model_ops.spec_sampling.verify.logits import (
@@ -124,6 +121,7 @@ from atom.model_ops.spec_sampling.verify.softmax_tile_stats_from_logits import (
     softmax_tile_stats_from_logits,
     tile_stats_layout,
 )
+from atom.mono.device import target
 from atom.mono.runtime import launch_replay
 
 
@@ -163,19 +161,19 @@ class RatioVerifyInputs(NamedTuple):
 
     #: The q each draft token was sampled from.
     q_store: SparseQStore
-    #: [batch_size] int32, contiguous: each request's first q row, or < 0
+    #: (batch_size,) int32, contiguous: each request's first q row, or < 0
     #: for no live q.
     q_row_base: torch.Tensor
     #: The Philox step this forward staged, < 2**32: the same on every TP
     #: rank, it keys the accept and the sample uniforms.
     step: int
-    #: [batch_size] int32: each request's noise stream id
+    #: (batch_size,) int32: each request's noise stream id
     #: (`chain_speculative_sampling_from_renorm.NOISE_STREAM_STRIDE`), its
     #: fan-out sibling index: requests on one stream share a step's
     #: uniforms, so siblings, alike in all else, sample apart only on streams
     #: apart.
     noise_stream_ids: torch.Tensor
-    #: [batch_size] fp32, contiguous, pre-clamped: p is
+    #: (batch_size,) fp32, contiguous, pre-clamped: p is
     #: softmax(target_logits / T).
     temperatures: torch.Tensor
     #: `Sampler`'s filters for the batch, so the verify targets the same p_f.
@@ -192,20 +190,24 @@ class RatioVerifyInputs(NamedTuple):
 
 def num_vocab_tiles(vocab_size: int, num_vocab_shards: int) -> int:
     """Tiles a token's ``vocab_size`` logits cut, laid as
-    ``num_vocab_shards`` vocab shards (`LogitShards.tiles`)."""
+    ``num_vocab_shards`` vocab shards (`LogitShards.num_tiles`)."""
     assert vocab_size % num_vocab_shards == 0, (vocab_size, num_vocab_shards)
-    return LogitShards(num_vocab_shards, vocab_size // num_vocab_shards, TILE).tiles
+    return LogitShards(num_vocab_shards, vocab_size // num_vocab_shards, TILE).num_tiles
 
 
-def _verify_work(num_slots: int, vocab_size: int, tiles: int) -> VerifyWork:
-    """The regions of ``num_slots`` slots of ``tiles`` tiles a token over a
-    ``vocab_size`` vocab."""
+def _verify_work(
+    num_slots: int, vocab_size: int, num_tiles: int, wave_size: int
+) -> VerifyWork:
+    """The regions of ``num_slots`` slots of ``num_tiles`` tiles a token
+    over a ``vocab_size`` vocab, for kernels traced for a target of
+    ``wave_size`` lanes (the floor queue's parts,
+    `pending_floor_queue.queue_parts`)."""
     num_q_candidates = num_q_candidates_for(vocab_size)
     return VerifyWork(
-        tile_stats_layout(num_slots * tiles),
-        renormed_probs(num_slots, tiles, num_q_candidates),
-        floor_work(num_slots, num_q_candidates),
-        floor_sync(),
+        tile_stats_layout(num_slots * num_tiles),
+        renormed_probs(num_slots, num_tiles, num_q_candidates),
+        floor_work(num_slots, num_q_candidates, wave_size),
+        floor_sync(wave_size),
     )
 
 
@@ -222,8 +224,9 @@ def ratio_verify_scratch(
     its work regions allocated and carved once for the most tiles a token's
     logits cut (a smaller verify uses each region's leading slots, `VerifyWork`,
     so no step carves), the sync words zeroed, and the sync parity."""
-    tiles = max(num_vocab_tiles(vocab_size, n) for n in vocab_shard_counts)
-    spec = _verify_work(max_bs * (num_spec_steps + 1), vocab_size, tiles)
+    num_tiles = max(num_vocab_tiles(vocab_size, n) for n in vocab_shard_counts)
+    num_slots = max_bs * (num_spec_steps + 1)
+    spec = _verify_work(num_slots, vocab_size, num_tiles, target.wave_size())
     work = carve_scratch_regions(scratch_buffer(spec, device), spec)
     zero_floor_sync(work.sync)
     return VerifyScratch(work, LaunchParity(), {})
@@ -248,9 +251,9 @@ class _VerifyBatch(NamedTuple):
 
 
 def ratio_verify(
-    output_token_ids: torch.Tensor,  # [batch_size, num_spec_steps + 1] out
-    verify_outcome: torch.Tensor,  # [3, batch_size] out
-    cu_num_draft_tokens: torch.Tensor,  # [batch_size]
+    output_token_ids: torch.Tensor,  # (batch_size, num_spec_steps + 1) out
+    verify_outcome: torch.Tensor,  # (3, batch_size) out
+    cu_num_draft_tokens: torch.Tensor,  # (batch_size,)
     # the step's input ids, the verify tokens' positions: draft slot_in_req
     # of request req_idx is ``input_ids[verify_token_index(slot_in_req,
     # req_idx, ...) + 1]`` (`logits.verify_token_index`)
@@ -270,8 +273,7 @@ def ratio_verify(
     batch_size = cu_num_draft_tokens.shape[0]
     slots_per_req = num_spec_steps + 1
     filters = request_filters(ratio.top_ks, ratio.top_ps, batch_size)
-    route = floor_route(filters.filtered)
-    sync_set = 0 if route is FloorRoute.UNFILTERED else ratio.scratch.parity.take()
+    sync_set = ratio.scratch.parity.take() if filters.filtered else 0
     batch = _VerifyBatch(
         output_token_ids, verify_outcome, cu_num_draft_tokens, input_ids, filters, ratio
     )
@@ -314,7 +316,7 @@ def _check_inputs(
     assert ratio.noise_stream_ids.dtype == torch.int32
     work = ratio.scratch.work
     # A token's tiles lie densely, slot-major: the regions hold as many.
-    assert work.renorm.survivor_mass.shape[1] >= geometry.tiles
+    assert work.renorm.survivor_mass.shape[1] >= geometry.num_tiles
     num_slots = batch.cu_num_draft_tokens.shape[0] * slots_per_req
     assert num_slots <= work.renorm.row_max.shape[0]
     assert ratio.q_store.ids.shape[1] <= work.renorm.p_at_q_candidates.shape[1]
@@ -454,7 +456,7 @@ def warmup_ratio_verify(
     """
     device = scratch.work.renorm.row_max.device
     for num_vocab_shards in vocab_shard_counts:
-        for filters in warmup_forms(1, device):
+        for form in warmup_forms(1, device):
             _warmup_batch(
                 1,
                 num_spec_steps,
@@ -464,7 +466,7 @@ def warmup_ratio_verify(
                 logits_dtype,
                 scratch,
                 block,
-                filters,
+                form,
             )
 
 
@@ -477,10 +479,10 @@ def _warmup_batch(
     logits_dtype: torch.dtype,
     scratch: VerifyScratch,
     block: bool,
-    filters: tuple,
+    form: tuple,
 ) -> None:
     """`warmup_ratio_verify`'s verify of ``batch_size`` requests in one
-    filter form, each token's logits ``num_vocab_shards`` vocab shards laid
+    filter ``form`` (`warmup_forms`), each token's logits ``num_vocab_shards`` vocab shards laid
     as the
     DP-sharded head's all2all lays them
     (`ParallelLMHead._dp_sharded_logits`)."""
@@ -497,7 +499,7 @@ def _warmup_batch(
         device=device,
     ).permute(1, 0, 2)
     req_ordinals = torch.arange(1, batch_size + 1, dtype=torch.int32, device=device)
-    top_ks, top_ps = filters
+    top_ks, top_ps = form
     inputs = RatioVerifyInputs(
         q_store=store,
         q_row_base=torch.full((batch_size,), -1, dtype=torch.int32, device=device),

@@ -7,21 +7,16 @@ a unit's histogram and the shards a rank's plane of a token splits over
 (`shard_bits`)."""
 
 THREADS = 1024
+#: A head block's ids: 8 x `THREADS`, the least a unit's shard holds, so a
+#: unit holds whole blocks (`q_sample_device.block_head`).
+BLOCK_IDS = 8 * THREADS
 #: The most ids a thread holds (consecutive), as 16-bit keys two a word.
 MAX_KEYS = 128
-#: The most head blocks a unit holds (`q_sample_device.block_head`):
-#: a block is 8 keys a thread.
-UNIT_BLOCKS = MAX_KEYS // 8
-#: A unit's histogram: 256 bins, then (first pass only) its blocks'
-#: heads from `BLOCK_HEADS_OFFSET`, 4 words each: m bits, its lowest id, Z bits, 0.
-BLOCK_HEADS_OFFSET = 256
-UNIT_HIST_WORDS = BLOCK_HEADS_OFFSET + 4 * UNIT_BLOCKS
-#: The units one pass over a token's units takes (a load each in
-#: `top_k_radix_select.unit_hists`; `unit_counts_out` a wave each,
-#: `cta_waves` a pass), and so the most a token of one launch has (``split``:
-#: its LDS keeps each unit's histograms); an across-ranks build takes
-#: ``max_units``, a multiple of it, in passes. A wave64 CTA's waves, half a
-#: wave32 CTA's.
+#: A unit's histogram of a pass: its 256 bins.
+UNIT_HIST_WORDS = 256
+#: The most units a token of one launch has (``split``: its LDS keeps each
+#: unit's histograms), a wave each of one pass (`unit_counts_out`): a wave64
+#: CTA's waves, half a wave32 CTA's.
 MAX_UNITS = 16
 
 
@@ -34,21 +29,19 @@ def least_shard_bits(plane_ids: int) -> int:
     return plane_shard_bits
 
 
-def shard_bits(
-    num_tokens: int, plane_ids: int, tp_size: int, num_compute_units: int
-) -> int:
-    """log2 num_plane_shards, the shards each rank's plane of a token of
+def shard_bits(num_tokens: int, plane_ids: int, num_compute_units: int) -> int:
+    """log2 num_plane_shards, the shards a one-GPU plane of a token of
     ``plane_ids`` ids splits over: at least `least_shard_bits`, then more (a
     power of two) while the tokens' units take at most a CTA of each of the
-    ``num_compute_units`` CUs, no shard past the plane's 8192-id blocks and
-    at most `MAX_UNITS` units (tp_size x num_plane_shards) a token. On one
-    rank, 0 is a CTA a token (``fused``), as is a split the launch cannot
-    hold (`dspark_markov_sample.one_gpu_sample_args`)."""
-    num_blocks = -(-plane_ids // (8 * THREADS))
+    ``num_compute_units`` CUs, no shard past the plane's `BLOCK_IDS`-id
+    blocks and at most `MAX_UNITS` units a token. 0 is a CTA a token
+    (``fused``), as is a split the launch cannot hold
+    (`dspark_markov_sample.one_gpu_sample_args`)."""
+    num_blocks = -(-plane_ids // BLOCK_IDS)
     plane_shard_bits = least_shard_bits(plane_ids)
     while (
         2 << plane_shard_bits <= num_blocks
-        and tp_size << (plane_shard_bits + 1) <= MAX_UNITS
+        and 1 << (plane_shard_bits + 1) <= MAX_UNITS
         and num_tokens << (plane_shard_bits + 1) <= num_compute_units
     ):
         plane_shard_bits += 1

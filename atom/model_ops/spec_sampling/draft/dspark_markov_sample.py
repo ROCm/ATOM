@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2025-2026 ATOM Project Contributors
-# Copyright (c) 2026 ATOM Project Contributors
 
 """Sampled DSpark Markov step (`dspark_markov_sample`, the lossless draft).
 
@@ -19,13 +18,13 @@ form hands over, and each form's arguments. A token runs in one CTA (``fused``) 
 split over units -- C shards of each TP rank's plane row (`shard_bits`: at
 least as many as hold the token's keys, `MAX_KEYS` a thread), a CTA a unit.
 On one GPU a split token is one launch of `q_select_and_sample` (``split``)
-where its units fit one (`ONE_LAUNCH_LIMITS`) and are all resident
+where its units fit one (`fits_one_launch`) and are all resident
 (`resident_ctas`), its units handing each pass's histograms over as
 arrival-count words in the token's own buffer (`QSampleWork.counts`); where
 that launch cannot hold the tokens, a CTA a token (``fused``), which selects
 from the run maxima `markov_logits_and_tile_stats` stores for it
 (`MarkovWork.run_max_keys`) and the candidate runs' keys alone, any
-vocabulary: past `ONE_LAUNCH_LIMITS` its heads merged and its run maxima
+vocabulary: past `MAX_BLOCKS` head blocks its heads merged and its run maxima
 read a segment a trip (`_fused_build`). The form is
 taken before the planes' launch (`sample_args`, `_planes_and_sample`),
 which stores the run maxima for a fused sampling alone. Over TP ranks it is
@@ -76,16 +75,15 @@ from atom.model_ops.spec_sampling.draft.markov_sample_across_ranks import (
     build_across_ranks,
 )
 from atom.model_ops.spec_sampling.draft.q_sample_device import (
+    MAX_BLOCKS,
     head_block_tiles,
 )
 from atom.model_ops.spec_sampling.draft.q_select_and_sample import (
     ARRIVAL_TOKEN_WORDS,
     FUSED_SEGMENT_KEYS,
-    ONE_LAUNCH_LIMITS,
-    TokenLimits,
     build_stage,
-    staging_header_entries,
-    token_limits,
+    fits_one_launch,
+    head_block_limit,
 )
 from atom.model_ops.spec_sampling.draft.sample_peer_buffer import (
     MAX_NUM_Q_CANDIDATES,
@@ -124,10 +122,11 @@ def resident_ctas(args, device_index: int) -> int:
 class QSampleInputs(NamedTuple):
     """What a batch's sampling reads: the planes and statistics of
     `markov_logits_and_tile_stats` (``keys`` / ``lows``
-    ``[num_tokens, plane_ids]`` int16, ``run_max_keys`` ``[num_tokens,
+    ``[max_num_tokens, plane_ids]`` int16, ``run_max_keys`` ``[max_num_tokens,
     plane_ids / RUN_IDS]`` int16, a ``fused`` launch's alone, ``stats``
-    ``[num_tokens, num_tiles, 4]``, this rank's), the request filters (temperatures, top_k, top_p,
-    q_row_base, seed), the `SparseQStore` (ids, probs, meta), ``out``
+    ``[max_num_tokens, num_tiles, 4]``, this rank's, their leading
+    ``num_tokens`` rows read), the request filters (temperatures, top_k,
+    top_p, q_row_base, seed), the `SparseQStore` (ids, probs, meta), ``out``
     ``[num_tokens]`` int32 or int64 (a strided view is fine), the block
     position, the Philox counter base, the whole vocabulary and the planes'
     first id."""
@@ -151,33 +150,31 @@ def _check_inputs(inputs: QSampleInputs) -> None:
     assert inputs.out.dtype in (torch.int32, torch.int64)
 
 
-def _token_build(inputs: QSampleInputs, tp_size: int, plane_shard_bits: int):
-    """(keys a thread, `TokenLimits`) of the tokens' units over ``tp_size``
-    ranks' planes, 2^``plane_shard_bits`` shards each."""
+def _unit_keys(inputs: QSampleInputs, plane_shard_bits: int) -> int:
+    """The keys a thread of a token's unit: its rank's plane row over
+    2^``plane_shard_bits`` shards."""
     _check_inputs(inputs)
-    num_plane_ids = inputs.keys.shape[1]
     num_tiles = inputs.stats.shape[-2]
-    keys = keys_per_thread(-(-num_plane_ids >> plane_shard_bits))
+    keys = keys_per_thread(-(-inputs.keys.shape[1] >> plane_shard_bits))
     # a lane a head block of the token (`merge_heads`), its rank's tiles all
     # in its units' blocks
     assert num_tiles <= ((keys // 8) << plane_shard_bits) * head_block_tiles()
-    num_units = tp_size << plane_shard_bits
-    return keys, token_limits(tp_size, num_units, num_units * (keys // 8))
+    return keys
 
 
-def _fused_build(inputs: QSampleInputs) -> tuple[int, TokenLimits]:
-    """A ``fused`` launch's (keys a thread, `TokenLimits`): its token's head
-    blocks rounded up to `MAX_BLOCKS` (`merge_heads`); within
-    `ONE_LAUNCH_LIMITS` its run maxima held, a thread's share of them, past
-    them read `FUSED_SEGMENT_KEYS` a thread a segment
+def _fused_build(inputs: QSampleInputs) -> tuple[int, int]:
+    """A ``fused`` launch's (keys a thread, ``max_head_blocks``): its token's
+    head blocks rounded up to `MAX_BLOCKS` (`head_block_limit`); within
+    `MAX_BLOCKS` its run maxima held, a thread's share of them, past it read
+    `FUSED_SEGMENT_KEYS` a thread a segment
     (`top_k_radix_select.PlaneSegments`)."""
     _check_inputs(inputs)
     num_runs = inputs.keys.shape[1] // RUN_IDS
     assert inputs.run_max_keys.shape[1] == num_runs
-    limits = token_limits(1, 1, -(-inputs.stats.shape[-2] // head_block_tiles()))
-    if limits == ONE_LAUNCH_LIMITS:
-        return keys_per_thread(num_runs), limits
-    return FUSED_SEGMENT_KEYS, limits
+    max_head_blocks = head_block_limit(-(-inputs.stats.shape[-2] // head_block_tiles()))
+    if max_head_blocks == MAX_BLOCKS:
+        return keys_per_thread(num_runs), max_head_blocks
+    return FUSED_SEGMENT_KEYS, max_head_blocks
 
 
 def _plane_args(inputs: QSampleInputs) -> tuple:
@@ -216,34 +213,30 @@ def _token_args(inputs: QSampleInputs) -> tuple:
     )
 
 
-def stage_args(
-    stage, inputs: QSampleInputs, plane_shard_bits=0, buffers=(0,) * 3, stamps=0
-):
+def stage_args(stage, inputs: QSampleInputs, plane_shard_bits=0, buffers=(0,) * 2):
     """``stage``'s (`kernel_symbols.STAGES`) launcher and its arguments but
     the stream, on one GPU: the host side alone. ``plane_shard_bits``
     `unit_plan.shard_bits` (a ``fused`` launch's 0); ``buffers`` a ``split``
-    launch's staging, its own staging rows and arrival-count words
-    (`QSampleWork`); ``stamps``: a timeline build's ``[CTAs,
-    TIMELINE_STAMPS]`` int64 record (0: none)."""
+    launch's staging rows and arrival-count words (`QSampleWork`)."""
     if stage == "split":
-        keys, limits = _token_build(inputs, 1, plane_shard_bits)
-        assert limits == ONE_LAUNCH_LIMITS, limits
+        keys = _unit_keys(inputs, plane_shard_bits)
+        assert fits_one_launch(
+            1 << plane_shard_bits, (keys // 8) << plane_shard_bits
+        ), (keys, plane_shard_bits)
+        max_head_blocks = MAX_BLOCKS
         run_max_keys = 0
     else:
         assert plane_shard_bits == 0, plane_shard_bits
-        keys, limits = _fused_build(inputs)
+        keys, max_head_blocks = _fused_build(inputs)
         run_max_keys = inputs.run_max_keys.data_ptr()
     return (
-        build_stage(stage, inputs.out.dtype == torch.int64, keys, stamps != 0, limits),
+        build_stage(stage, inputs.out.dtype == torch.int64, keys, max_head_blocks),
         *_plane_args(inputs),
         run_max_keys,
-        1,
-        0,
         inputs.out.shape[0],
         plane_shard_bits,
         *(int(buffer) for buffer in buffers),
         *_token_args(inputs),
-        stamps,
     )
 
 
@@ -253,15 +246,18 @@ def _run(args):
 
 class QSampleWork(NamedTuple):
     """A sampling's own buffers, each one format and its readers': the split
-    launch's and the ranks' staging rows (``[max_num_tokens, staging_header_entries +
-    num_q_candidates, 2]`` int32) and arrival-count words (``[min(max_num_tokens,
-    MAX_SPLIT_UNITS // 2), ARRIVAL_TOKEN_WORDS]`` int32: a token's counter,
-    then its units' `top_k_radix_select.hist_arrive` words), zero between
-    launches: zero at allocation, and the last unit of each token it samples
-    zeroes the token's own; a token it does not sample writes none of them.
-    Then the sample peer buffer of `markov_sample_across_ranks`
-    (`sample_peer_buffer.SamplePeers`: this rank's bytes, every rank's base,
-    the launch count), its layout `sample_layout`'s; on one rank no bytes."""
+    launch's staging rows (``[max_num_tokens, num_q_candidates, 2]`` int32)
+    and arrival-count words (``[min(max_num_tokens, MAX_SPLIT_UNITS // 2),
+    ARRIVAL_TOKEN_WORDS]`` int32: a token's counter, then its units'
+    `top_k_radix_select.hist_arrive` words), zero between launches: zero at
+    allocation, and the last unit of each token it samples zeroes the token's
+    own; a token it does not sample writes none of them. Over TP ranks no
+    launch reads either: no staging entries (``[max_num_tokens, 0, 2]``,
+    its rows the batch bound `across_ranks_args` lays the peer buffer out
+    by) and no arrival-count words. Then the sample peer buffer of
+    `markov_sample_across_ranks` (`sample_peer_buffer.SamplePeers`: this
+    rank's bytes, every rank's base, the launch count), its layout
+    `sample_layout`'s; on one rank no bytes."""
 
     staging: torch.Tensor
     counts: torch.Tensor
@@ -299,36 +295,31 @@ def q_sample_work(
     ``tp_rank`` of ``group``, its CPU group; None at one rank), the sample
     peer buffer ``owner``'s (`sample_peer_buffer.open_sample_peers`,
     collective over ``group``); a split launch's tokens two units at least,
-    so at most half `MAX_SPLIT_UNITS` of them."""
-    header = staging_header_entries(token_limits(tp_size, 1, 1).max_tp_size)
-    counted = min(max_num_tokens, MAX_SPLIT_UNITS // 2)
+    so at most half `MAX_SPLIT_UNITS` of them. Over TP ranks neither the
+    staging entries nor the arrival-count words (no split launch there)."""
+    one_gpu = tp_size == 1
+    staged_entries = num_q_candidates if one_gpu else 0
+    counted = min(max_num_tokens, MAX_SPLIT_UNITS // 2) if one_gpu else 0
     i32 = torch.int32
-    staging = torch.empty(
-        max_num_tokens, header + num_q_candidates, 2, dtype=i32, device=device
-    )
+    staging = torch.empty(max_num_tokens, staged_entries, 2, dtype=i32, device=device)
     counts = torch.zeros(counted, ARRIVAL_TOKEN_WORDS, dtype=i32, device=device)
     layout = sample_layout(max_num_tokens, plane_ids, tp_size)
     peers = open_sample_peers(owner, layout.nbytes, group, tp_rank, tp_size, device)
     return QSampleWork(staging, counts, *peers)
 
 
-def _split_args(inputs, work, plane_shard_bits, stamps):
+def _split_args(inputs, work, plane_shard_bits):
     """The ``split`` launch's `stage_args` -- its staging and arrival-count
-    words ``work``'s -- where its tokens fit one launch: their limits
-    `ONE_LAUNCH_LIMITS` and every unit resident (`resident_ctas`); else
+    words ``work``'s -- where its tokens fit one launch: each token's
+    (`fits_one_launch`) and every unit resident (`resident_ctas`); else
     None."""
     num_tokens = inputs.out.shape[0]
     num_units = num_tokens << plane_shard_bits
     keys = keys_per_thread(-(-inputs.keys.shape[1] >> plane_shard_bits))
-    if (
-        token_limits(1, 1 << plane_shard_bits, (keys // 8) << plane_shard_bits)
-        != ONE_LAUNCH_LIMITS
-    ):
+    if not fits_one_launch(1 << plane_shard_bits, (keys // 8) << plane_shard_bits):
         return None
-    staging = work.staging.data_ptr()
-    buffers = (staging, staging, work.counts.data_ptr())
-    stamp_address = (stamps or {}).get("split", 0)
-    args = stage_args("split", inputs, plane_shard_bits, buffers, stamp_address)
+    buffers = (work.staging.data_ptr(), work.counts.data_ptr())
+    args = stage_args("split", inputs, plane_shard_bits, buffers)
     if num_units > resident_ctas(args, inputs.keys.device.index):
         return None
     assert num_tokens <= work.counts.shape[0] and num_tokens <= work.staging.shape[0], (
@@ -338,22 +329,20 @@ def _split_args(inputs, work, plane_shard_bits, stamps):
     return args
 
 
-def one_gpu_sample_args(inputs: QSampleInputs, work: QSampleWork, stamps=None):
+def one_gpu_sample_args(inputs: QSampleInputs, work: QSampleWork):
     """The batch's sampling on one GPU, (its form, its `stage_args`): the
     tokens split over C shards (`shard_bits`) in one ``split`` launch where
     it holds them (`_split_args`), else a CTA a token (``fused``), which
-    reads ``inputs.run_max_keys``. ``stamps``: a timeline build's record a
-    `kernel_symbols.STAGES` form (``{stage: address}``)."""
+    reads ``inputs.run_max_keys``."""
     num_tokens, num_plane_ids = inputs.out.shape[0], inputs.keys.shape[1]
     plane_shard_bits = shard_bits(
-        num_tokens, num_plane_ids, 1, compute_units(inputs.keys.device.index)
+        num_tokens, num_plane_ids, compute_units(inputs.keys.device.index)
     )
     if plane_shard_bits > 0:
-        args = _split_args(inputs, work, plane_shard_bits, stamps)
+        args = _split_args(inputs, work, plane_shard_bits)
         if args is not None:
             return "split", args
-    stamp_address = (stamps or {}).get("fused", 0)
-    return "fused", stage_args("fused", inputs, stamps=stamp_address)
+    return "fused", stage_args("fused", inputs)
 
 
 def across_ranks_args(inputs: QSampleInputs, work: QSampleWork, tp_rank: int):
@@ -365,8 +354,8 @@ def across_ranks_args(inputs: QSampleInputs, work: QSampleWork, tp_rank: int):
     tp_size = work.sample_peer_bases.numel()
     assert tp_size > 1, tp_size
     num_plane_ids = inputs.keys.shape[1]
-    keys, _ = _token_build(inputs, tp_size, least_shard_bits(num_plane_ids))
     assert least_shard_bits(num_plane_ids) == 0, num_plane_ids
+    keys = _unit_keys(inputs, 0)
     num_tokens = inputs.out.shape[0]
     max_num_tokens = work.staging.shape[0]
     assert num_tokens <= max_num_tokens, num_tokens
@@ -392,18 +381,15 @@ def sample_args(
     inputs: QSampleInputs,
     work: QSampleWork,
     tp_rank: int = 0,
-    stamps=None,
 ) -> tuple[str, tuple]:
     """The batch's sampling, (its form, its launcher and arguments but the
     stream), on this ``tp_rank`` of the sample peer buffer's ranks
     (``inputs`` this rank's planes and statistics): the same q and sampled
     ids on every rank. On one GPU one `q_select_and_sample` launch
     (`one_gpu_sample_args`); over TP ranks, ``across_ranks``
-    (`across_ranks_args`), each token sampled on its owner rank.
-    ``stamps``: a one-GPU timeline build's record a `kernel_symbols.STAGES`
-    form (``{stage: address}``)."""
+    (`across_ranks_args`), each token sampled on its owner rank."""
     if work.sample_peer_bases.numel() == 1:
-        return one_gpu_sample_args(inputs, work, stamps)
+        return one_gpu_sample_args(inputs, work)
     return "across_ranks", across_ranks_args(inputs, work, tp_rank)
 
 
@@ -528,10 +514,7 @@ def sampled_weights_unsupported(
 ) -> str | None:
     """Why the sampled op cannot run these Markov tables, or None: the one
     check the op and lossless sampling's arming ask."""
-    why = markov_weights_unsupported(markov_w1, markov_w2)
-    if why is not None:
-        return why
-    return None
+    return markov_weights_unsupported(markov_w1, markov_w2)
 
 
 def _check_store(q_ids, q_probs, q_meta):
@@ -585,6 +568,19 @@ def _check_sampled(op, base_logits, markov_w1, markov_w2, store, filters):
     why = sampled_weights_unsupported(markov_w1, markov_w2)
     if why is not None:
         raise ValueError(f"{op} cannot run: {why}")
+
+
+def _checked_planes_and_sample(
+    op, markov_inputs: tuple, inputs: QSampleInputs, work: QSampleWork, tp_rank
+):
+    """Both ops' tail past their id columns: `_check_sampled`, then, for a
+    batch of any tokens, `_planes_and_sample`."""
+    base_logits, _, markov_w1, markov_w2 = markov_inputs
+    _check_sampled(
+        op, base_logits, markov_w1, markov_w2, inputs.store, inputs.filters[:4]
+    )
+    if base_logits.shape[0] > 0:
+        _planes_and_sample(markov_inputs, inputs, work, tp_rank)
 
 
 @torch_compile_guard(
@@ -691,32 +687,26 @@ def dspark_markov_sample(
             f"dspark_markov_sample: its work is a {sample_peer_bases.numel()}-rank "
             "group's, the op's over a sharded vocab (dspark_markov_sample_tp)"
         )
-    num_tokens, vocab_size = base_logits.shape
-    filters = (temperatures, top_k, top_p, q_row_base)
-    store = (q_ids, q_probs, q_meta)
-    _check_sampled(
-        "dspark_markov_sample", base_logits, markov_w1, markov_w2, store, filters
-    )
-    if num_tokens == 0:
-        return
-    order_keys, low_halves = planes
-    inputs = QSampleInputs(
-        order_keys,
-        low_halves,
-        run_max_keys,
-        stats,
-        (*filters, seed),
-        store,
-        out,
-        position,
-        noise_offset,
-        vocab_size,
+    _checked_planes_and_sample(
+        "dspark_markov_sample",
+        (base_logits, prev_ids, markov_w1, markov_w2),
+        QSampleInputs(
+            *planes,
+            run_max_keys,
+            stats,
+            (temperatures, top_k, top_p, q_row_base, seed),
+            (q_ids, q_probs, q_meta),
+            out,
+            position,
+            noise_offset,
+            base_logits.shape[1],
+            0,
+        ),
+        QSampleWork(
+            staging, counts, sample_bytes, sample_peer_bases, sample_launch_counts
+        ),
         0,
     )
-    work = QSampleWork(
-        staging, counts, sample_bytes, sample_peer_bases, sample_launch_counts
-    )
-    _planes_and_sample((base_logits, prev_ids, markov_w1, markov_w2), inputs, work, 0)
 
 
 def dspark_markov_sample_tp(
@@ -789,32 +779,25 @@ def dspark_markov_sample_tp(
                 f"{name} {tuple(ids.shape)} {ids.dtype} is not a [{num_tokens}] "
                 "int32 or int64 id column"
             )
-    filters = (temperatures, top_k, top_p, q_row_base)
-    store = (q_ids, q_probs, q_meta)
-    _check_sampled(
-        "dspark_markov_sample_tp", base_logits, markov_w1, markov_w2, store, filters
-    )
-    if num_tokens == 0:
-        return
-    order_keys, low_halves = planes
-    inputs = QSampleInputs(
-        order_keys,
-        low_halves,
-        run_max_keys,
-        stats[:num_tokens],
-        (*filters, seed),
-        store,
-        out,
-        position,
-        noise_offset,
-        vocab_size,
-        vocab_start,
-    )
-    work = QSampleWork(
-        staging, counts, sample_bytes, sample_peer_bases, sample_launch_counts
-    )
-    _planes_and_sample(
-        (base_logits, prev_ids, markov_w1, markov_w2), inputs, work, tp_rank
+    _checked_planes_and_sample(
+        "dspark_markov_sample_tp",
+        (base_logits, prev_ids, markov_w1, markov_w2),
+        QSampleInputs(
+            *planes,
+            run_max_keys,
+            stats,
+            (temperatures, top_k, top_p, q_row_base, seed),
+            (q_ids, q_probs, q_meta),
+            out,
+            position,
+            noise_offset,
+            vocab_size,
+            vocab_start,
+        ),
+        QSampleWork(
+            staging, counts, sample_bytes, sample_peer_bases, sample_launch_counts
+        ),
+        tp_rank,
     )
 
 

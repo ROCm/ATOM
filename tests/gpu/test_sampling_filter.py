@@ -18,14 +18,15 @@ from spec_lossless_reference import (
     _MASS_ATOL,
     DEV,
     filtered_p,
+    per_row,
     renormed_rows,
     sampler_kept,
     tied_rows,
     top_p_clear_of_groups,
 )
 
-from atom.model_ops.spec_sampling.verify.layout import WAVE_TILES
-from atom.model_ops.spec_sampling.verify.softmax_tile_stats_from_logits import TILE
+from atom.model_ops.spec_sampling.verify.layout import TILE
+from atom.mono.device.target import wave_size
 
 # The largest vocab the verify takes beside the real one's.
 REAL_VOCAB = 129280
@@ -36,7 +37,7 @@ WIDE_VOCAB = 163840
 #: (`layout.tile_groups`), the second ragged.
 GROUPS_VOCAB = 300000
 #: An odd vocab whose last tile, alone in its group, holds one id.
-ODD_GROUPS_VOCAB = WAVE_TILES * TILE + TILE + 1
+ODD_GROUPS_VOCAB = wave_size() * TILE + TILE + 1
 #: The logits' dtypes whose filtered verify the floor counts serve, each its
 #: own build (`logit_format`): the 16-bit keys.
 LOGIT_DTYPES = [torch.bfloat16, torch.float16]
@@ -83,28 +84,23 @@ def _assert_is_samplers(got, logits, temps, top_ks, top_ps, robust_share):
     assert torch.equal((got.kept & live)[robust], (ref & live)[robust])
 
 
-def _per_row(value, like):
-    """A batch's one value as one a row, or the rows' own."""
-    if value is None or isinstance(value, torch.Tensor):
-        return value
-    return like * 0 + value
-
-
 @pytest.mark.parametrize("dtype", LOGIT_DTYPES)
 def test_the_kept_set_is_samplers_bit_for_bit(dtype):
     """Top-k alone is a count, so the set is exact on every row (`tied_rows`
-    keeps clear of 0; see the test after next): cuts inside a tie group keep
-    the group whole, top_k = 1 keeps the max's group, top_k >= V and -1 keep
-    everything. Top-p is compared on the rows whose cut is not within
-    rounding of top_p; top-p 1.0 keeps everything. Per row, one value, and
-    one of each, at a vocab whose last tile is ragged; bf16 and fp16
-    logits."""
-    rows, vocab = 96, RAGGED_VOCAB
-    logits = tied_rows(rows, vocab, 113, dtype)
-    temps = torch.rand(rows, device=DEV) + 0.3
-    top_ks = torch.randint(1, 400, (rows,), device=DEV, dtype=torch.int32)
-    top_ks[::8], top_ks[1::8], top_ks[2::8], top_ks[3::8] = 1, vocab, vocab + 9, -1
-    top_ps = torch.rand(rows, device=DEV) * 0.98 + 0.01
+    keeps clear of 0; see
+    test_the_count_rule_splits_only_what_samplers_p_rounds_together): cuts
+    inside a tie group keep the group whole, top_k = 1 keeps the max's group,
+    top_k >= V and -1 keep everything. Top-p is compared on the rows whose
+    cut is not within rounding of top_p; top-p 1.0 keeps everything. Per
+    row, one value, and one of each, at a vocab whose last tile is ragged;
+    bf16 and fp16 logits."""
+    num_tokens, vocab_size = 96, RAGGED_VOCAB
+    logits = tied_rows(num_tokens, vocab_size, 113, dtype)
+    temps = torch.rand(num_tokens, device=DEV) + 0.3
+    top_ks = torch.randint(1, 400, (num_tokens,), device=DEV, dtype=torch.int32)
+    top_ks[::8], top_ks[1::8] = 1, vocab_size
+    top_ks[2::8], top_ks[3::8] = vocab_size + 9, -1
+    top_ps = torch.rand(num_tokens, device=DEV) * 0.98 + 0.01
     top_ps[4::8] = 1.0
     for ks, ps in (
         (top_ks, None),
@@ -117,9 +113,11 @@ def test_the_kept_set_is_samplers_bit_for_bit(dtype):
         (int(top_ks[5]), top_ps),
     ):
         got = renormed_rows(logits, temps, ks, ps)
-        k_rows, p_rows = _per_row(ks, top_ks), _per_row(ps, top_ps)
-        _assert_is_the_reference(got, logits, temps, k_rows, p_rows)
-        _assert_is_samplers(got, logits, temps, k_rows, p_rows, 0.8)
+        per_token_top_ks = per_row(ks, num_tokens, top_ks.dtype)
+        per_token_top_ps = per_row(ps, num_tokens, top_ps.dtype)
+        args = (logits, temps, per_token_top_ks, per_token_top_ps)
+        _assert_is_the_reference(got, *args)
+        _assert_is_samplers(got, *args, 0.8)
     # `Sampler`'s own top-k kernel keeps that set too, tie for tie.
     kept = renormed_rows(logits, temps, top_ks, None).kept
     on = top_ks > 0
@@ -133,21 +131,21 @@ def test_ragged_requests_each_keep_their_own_set_at_the_real_vocab():
     its own temperature, top-k and top-p, at the real vocab: every row keeps
     its own request's set."""
     widths = torch.tensor([3, 0, 7, 1, 5, 0, 2, 7, 4, 6, 0, 7, 7, 6, 2, 7])
-    batch_n = widths.numel()
-    rows = int(widths.sum()) + batch_n
-    logits = tied_rows(rows, REAL_VOCAB, 173)
-    temps = torch.rand(batch_n, device=DEV) + 0.3
-    top_ks = torch.randint(1, 400, (batch_n,), device=DEV, dtype=torch.int32)
+    batch_size = widths.numel()
+    num_tokens = int(widths.sum()) + batch_size
+    logits = tied_rows(num_tokens, REAL_VOCAB, 173)
+    temps = torch.rand(batch_size, device=DEV) + 0.3
+    top_ks = torch.randint(1, 400, (batch_size,), device=DEV, dtype=torch.int32)
     top_ks[::5], top_ks[1::7] = -1, REAL_VOCAB
-    top_ps = torch.rand(batch_n, device=DEV) * 0.98 + 0.01
+    top_ps = torch.rand(batch_size, device=DEV) * 0.98 + 0.01
     top_ps[2::5] = 1.0
 
-    def per_row(x):
+    def per_token(x):
         return None if x is None else x.repeat_interleave((widths + 1).to(DEV))
 
     for ks, ps in ((top_ks, None), (None, top_ps), (top_ks, top_ps)):
         got = renormed_rows(logits, temps, ks, ps, widths)
-        args = (logits, per_row(temps), per_row(ks), per_row(ps))
+        args = (logits, per_token(temps), per_token(ks), per_token(ps))
         _assert_is_the_reference(got, *args)
         # A request's rows stand or fall together, and the real vocab's tie
         # groups are heavy: fewer cuts clear the nudge than above.
@@ -168,26 +166,26 @@ def test_a_cut_inside_a_tie_group_keeps_the_whole_group():
         assert kept[0].nonzero().view(-1).tolist() == [2, 9, 17, 33, 40, 63]
 
 
-def _hard_rows(rows, vocab, seed, dtype):
+def _hard_rows(num_tokens, vocab_size, seed, dtype):
     """Tied rows of ``dtype``, and among them: a masked row, a NaN lane, an
     all-NaN row, an all -inf row, a +inf lane, -0 beside +0, a plateau of
     half the row at its max, an allow-list of 10 ids in -inf, a lone peak
     over zeros, and 30 distinct ids over a flat -1."""
-    logits = tied_rows(rows, vocab, seed).float()
-    logits[0, torch.rand(vocab, device=DEV) < 0.3] = float("-inf")
+    logits = tied_rows(num_tokens, vocab_size, seed).float()
+    logits[0, torch.rand(vocab_size, device=DEV) < 0.3] = float("-inf")
     logits[1, :7] = float("nan")
     logits[2] = float("nan")
     logits[3] = float("-inf")
     logits[4, 11] = float("inf")
     logits[5, 1::2] = 0.0
     logits[5, ::2] = -0.0
-    logits[6, : vocab // 2] = logits[6].max()
+    logits[6, : vocab_size // 2] = logits[6].max()
     logits[7] = float("-inf")
-    logits[7, torch.randperm(vocab, device=DEV)[:10]] = torch.randn(10, device=DEV)
+    logits[7, torch.randperm(vocab_size, device=DEV)[:10]] = torch.randn(10, device=DEV)
     logits[8] = 0.0
     logits[8, 5] = 10.0
     logits[9] = -1.0
-    logits[9, torch.randperm(vocab, device=DEV)[:30]] = torch.arange(
+    logits[9, torch.randperm(vocab_size, device=DEV)[:30]] = torch.arange(
         30, device=DEV, dtype=torch.float32
     )
     return logits.to(dtype)
@@ -195,67 +193,73 @@ def _hard_rows(rows, vocab, seed, dtype):
 
 @pytest.mark.parametrize("dtype", LOGIT_DTYPES)
 @pytest.mark.parametrize(
-    "vocab", [REAL_VOCAB, RAGGED_VOCAB, WIDE_VOCAB, GROUPS_VOCAB, ODD_GROUPS_VOCAB]
+    "vocab_size",
+    [REAL_VOCAB, RAGGED_VOCAB, WIDE_VOCAB, GROUPS_VOCAB, ODD_GROUPS_VOCAB],
 )
-def test_hard_tokens_keep_the_reference_set(vocab, dtype):
+def test_hard_tokens_keep_the_reference_set(vocab_size, dtype):
     """Masked, NaN, +-inf and all -inf rows, an allow-list of 10 ids in -inf,
     -0 beside +0 and plateaus that tie thousands of ids at the cut, under
     top-k 1 to 256 (scalar and per request): the reference's set and p_f, and
     no p on a row with a NaN or +inf or nothing finite. A top-p that is off
     (1.0, scalar or per request) changes nothing, bit for bit."""
-    rows = 40
-    logits = _hard_rows(rows, vocab, 191, dtype)
-    temps = torch.rand(rows, device=DEV) + 0.3
-    top_ks = torch.randint(1, 257, (rows,), device=DEV, dtype=torch.int32)
+    num_tokens = 40
+    logits = _hard_rows(num_tokens, vocab_size, 191, dtype)
+    temps = torch.rand(num_tokens, device=DEV) + 0.3
+    top_ks = torch.randint(1, 257, (num_tokens,), device=DEV, dtype=torch.int32)
     top_ks[::7], top_ks[1::9], top_ks[2::11] = 1, 256, -1
     for ks in (top_ks, 1, 20, 50, 256):
         got = renormed_rows(logits, temps, ks)
-        _assert_is_the_reference(got, logits, temps, _per_row(ks, top_ks), None)
+        per_token_top_ks = per_row(ks, num_tokens, top_ks.dtype)
+        _assert_is_the_reference(got, logits, temps, per_token_top_ks, None)
         assert not (got.inv[[1, 2, 3, 4]] > 0).any()
-        for ps in (1.0, torch.ones(rows, device=DEV)):
+        for ps in (1.0, torch.ones(num_tokens, device=DEV)):
             p_off = renormed_rows(logits, temps, ks, ps)
             for a, b in zip(p_off, got):
                 a, b = (t.contiguous().view(torch.uint8) for t in (a, b))
-                assert torch.equal(a, b), (vocab, ks, ps)
+                assert torch.equal(a, b), (vocab_size, ks, ps)
 
 
-def _peaked_logits(rows, vocab, top, mids, bulk, seed):
+def _peaked_logits(num_tokens, vocab_size, top, mids, bulk, seed):
     """Rows shaped like a served target's: a bulk far below a few hundred
     plausible ids and one clear max."""
     g = torch.Generator(device=DEV).manual_seed(seed)
-    x = torch.randn(rows, vocab, device=DEV, generator=g) * bulk
-    idx = torch.rand(rows, vocab, device=DEV, generator=g).topk(mids, dim=-1).indices
-    mid = torch.rand(rows, mids, device=DEV, generator=g) * (top - 8) + 6
+    x = torch.randn(num_tokens, vocab_size, device=DEV, generator=g) * bulk
+    idx = (
+        torch.rand(num_tokens, vocab_size, device=DEV, generator=g)
+        .topk(mids, dim=-1)
+        .indices
+    )
+    mid = torch.rand(num_tokens, mids, device=DEV, generator=g) * (top - 8) + 6
     x.scatter_(1, idx, mid)
-    x[torch.arange(rows, device=DEV), idx[:, 0]] = top
+    x[torch.arange(num_tokens, device=DEV), idx[:, 0]] = top
     return x
 
 
 @pytest.mark.parametrize("dtype", LOGIT_DTYPES)
-@pytest.mark.parametrize("vocab", [REAL_VOCAB, GROUPS_VOCAB, ODD_GROUPS_VOCAB])
-def test_floors_near_and_far_below_the_max_are_the_references(vocab, dtype):
+@pytest.mark.parametrize("vocab_size", [REAL_VOCAB, GROUPS_VOCAB, ODD_GROUPS_VOCAB])
+def test_floors_near_and_far_below_the_max_are_the_references(vocab_size, dtype):
     """Peaked rows whose floor lies in the statistics' window, flat rows
     whose floor lies far below it (counted again from the logits), a tie
     group at the top, a NaN row and -inf rows, unfiltered and filtered, four
     draft rows and a bonus row a request; at the real vocab and past a wave
     of tiles."""
-    peaked = _peaked_logits(40, vocab, 22.0, 300, 2.5, 211)
-    flat = torch.randn(10, vocab, device=DEV)
-    odd = _peaked_logits(10, vocab, 12.0, 40, 2.5, 223)
+    peaked = _peaked_logits(40, vocab_size, 22.0, 300, 2.5, 211)
+    flat = torch.randn(10, vocab_size, device=DEV)
+    odd = _peaked_logits(10, vocab_size, 12.0, 40, 2.5, 223)
     odd[0, :64] = 10.0  # a tie group at the top
     odd[1, 100:200] = 11.0
     odd[2, 5] = float("nan")
-    odd[3, : vocab // 2] = float("-inf")
+    odd[3, : vocab_size // 2] = float("-inf")
     odd[4] = float("-inf")
     logits = torch.cat((peaked, flat, odd)).to(dtype)
-    batch_n = logits.shape[0] // 5
-    widths = torch.full((batch_n,), 4)
-    temps = torch.tensor([1.0, 0.7, 1.3, 1.0], device=DEV).repeat(batch_n // 4)
-    top_ps = torch.tensor([0.95, 0.8, 0.5, 1.0], device=DEV).repeat(batch_n // 4)
+    batch_size = logits.shape[0] // 5
+    widths = torch.full((batch_size,), 4)
+    temps = torch.tensor([1.0, 0.7, 1.3, 1.0], device=DEV).repeat(batch_size // 4)
+    top_ps = torch.tensor([0.95, 0.8, 0.5, 1.0], device=DEV).repeat(batch_size // 4)
     top_ks = torch.tensor([-1, -1, 1000, 50], device=DEV, dtype=torch.int32)
-    top_ks = top_ks.repeat(batch_n // 4)
+    top_ks = top_ks.repeat(batch_size // 4)
 
-    def per_row(x):
+    def per_token(x):
         if x is None or not isinstance(x, torch.Tensor):
             return x
         return x.repeat_interleave(5)
@@ -263,7 +267,7 @@ def test_floors_near_and_far_below_the_max_are_the_references(vocab, dtype):
     for ks, ps in ((None, None), (None, 0.95), (top_ks, top_ps)):
         got = renormed_rows(logits, temps, ks, ps, widths)
         decided = _assert_is_the_reference(
-            got, logits, per_row(temps), per_row(ks), per_row(ps)
+            got, logits, per_token(temps), per_token(ks), per_token(ps)
         )
         assert decided.float().mean() > 0.9
 
@@ -276,7 +280,7 @@ def test_a_coarse_bin_past_2_20_ids_takes_the_references_floor():
     (`floor_bin_counts._mass_limb_bits`), and the bins past it
     are cut by the mass above them. Top-p keeps the max and the bulk, not the
     ids below."""
-    vocab = (1 << 20) + WAVE_TILES * TILE + 5
+    vocab = (1 << 20) + wave_size() * TILE + 5
     logits = torch.zeros(2, vocab, device=DEV)
     logits[:, 7] = 0.01
     logits[:, 100:1100] = -0.01

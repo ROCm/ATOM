@@ -43,17 +43,13 @@ from atom.mono.plan.build_key import kernel_symbol  # noqa: F401
 from atom.mono.plan.execution import THREADS, WAVES
 from atom.mono.polling import SPIN_PAUSE_ASM
 
-# gfx95x cache policy bits (LLVM CPol): SC0 = 1, SC1 = 16. SC1 alone is device
-# scope (past the per-XCD caches); SC0 | SC1 is system scope (peers over XGMI).
-CM_DEV = 16
-
-
-CM_SYS = 17
-
-
-# NT = 2: nontemporal. A weight a layer reads once streams past the caches it
-# would only evict the step's reused data from
-CM_NT = 2
+# The gfx940 family's cache-policy words (`target.GFX940_SC1` and the rest),
+# for the kernels that build for that family alone; a kernel built for gfx12
+# too asks `target.cache_policy`. CM_NT: a weight a layer reads once streams
+# past the caches it would only evict the step's reused data from.
+CM_DEV = target.GFX940_SC1
+CM_SYS = target.GFX940_SC0 | target.GFX940_SC1
+CM_NT = target.GFX940_NT
 
 # The wave sizes the cross-lane primitives are written for (their
 # ``wave_size``): gfx9's 64 lanes (DPP row_bcast, v_permlane{16,32}_swap) and
@@ -183,22 +179,35 @@ def close_dma_group():
     rocdl.sched_barrier(0)
 
 
-def ring_copies_landed(pending=0):
+def vector_memory_landed(loads_after=0, stores_after=0):
+    """Every vector-memory op of this wave landed but the last
+    ``loads_after`` loads and ``stores_after`` stores it issued: gfx9 counts
+    both in one in-order vmcnt, ``vmcnt(loads_after + stores_after)``; a
+    target counting them apart (`target.has_split_counters`) waits on each
+    its own."""
+    if target.has_split_counters():
+        rocdl.s_wait_loadcnt(loads_after)
+        rocdl.s_wait_storecnt(stores_after)
+        return
+    rocdl.s_waitcnt(vmcnt=loads_after + stores_after)
+
+
+def ring_copies_landed(loads_after=0):
     """A copying wave's copies landed: every vector-memory op of this wave
-    but its last ``pending`` (its copies of the stages the readers take next;
-    those still in flight are later stages' copies or loads past them), the
-    groups closed first so the count holds in issue order. The barrier is the
-    caller's -- one after a per-wave branch of these, not one a branch (an
-    ``ordered_barrier`` is opaque: LLVM merges no copies of it)."""
+    but its last ``loads_after`` loads (its copies of the stages the readers
+    take next, or loads past them), the groups closed first so the count
+    holds in issue order. The barrier is the caller's -- one after a per-wave
+    branch of these, not one a branch (an ``ordered_barrier`` is opaque: LLVM
+    merges no copies of it)."""
     close_dma_group()
-    rocdl.s_waitcnt(vmcnt=pending)
+    vector_memory_landed(loads_after)
 
 
-def ring_publish(pending=0):
+def ring_publish(loads_after=0):
     """A copying wave's side of an LDS ring barrier: its copies landed
     (``ring_copies_landed``), then the barrier (``ordered_barrier``). Unlike
-    ``gpu.barrier`` it leaves the ``pending`` loads in flight."""
-    ring_copies_landed(pending)
+    ``gpu.barrier`` it leaves the last ``loads_after`` loads in flight."""
+    ring_copies_landed(loads_after)
     ordered_barrier()
 
 
@@ -208,12 +217,16 @@ def ordered_barrier():
     across it (``rocdl.s_barrier`` alone is memory-free to LLVM's IR passes).
     The wave's own accesses still in flight stay so: a caller that publishes
     or releases waits for them first. gfx12's barrier is a signal and a wait
-    (`target.has_split_counters`)."""
+    (`target.has_split_counters`). Convergent, as the intrinsic is: no pass
+    copies it into divergent branches, where a wave holding both kinds of lane
+    would run it twice."""
     if target.has_split_counters():
         barrier = "s_barrier_signal -1\n\ts_barrier_wait -1"
     else:
         barrier = "s_barrier"
-    llvm.inline_asm(None, [], barrier, "~{memory}", has_side_effects=True)
+    llvm.inline_asm(
+        None, [], barrier, "~{memory}", has_side_effects=True, convergent=True
+    )
 
 
 def ring_release():
@@ -361,6 +374,14 @@ def pin_s(v):
             has_side_effects=True,
         )
     )  # fmt: skip
+
+
+def keep_issued():
+    """The memory operations traced before here stay issued before here: an
+    empty asm with a memory clobber, so LLVM sinks no load into a branch
+    past it that reads the load (where its wait would follow every load
+    that branch issued first)."""
+    llvm.inline_asm(None, [], "", "~{memory}", has_side_effects=True)
 
 
 def pin_s64(v):
@@ -613,7 +634,7 @@ def lane_reduce_scatter(leaf, n, offsets, lane, wave_size: int | None = None):
     return sums[0], row
 
 
-def lane_reduce_scatters(leaves, n, offsets, lane, wave_size: int = WAVE64):
+def lane_reduce_scatters(leaves, n, offsets, lane, wave_size: int | None = None):
     """`lane_reduce_scatter` of several sets of n values at once, ``leaves(i)``
     the i-th value of each: one halving tree, each halving the sets' values
     side by side, so a leaf's values are taken where they are made, together.
@@ -801,7 +822,8 @@ def ld_f32(ptr, i, dtype=None):
 def st_dev(v, ptr, i):
     """Word ``i`` of a buffer stored at device scope: past the per-XCD L2, so
     another CTA reads it after the flag that follows."""
-    bo.buffer_store(v, rsrc(ptr), i, cache_modifier=CM_DEV)
+    device = target.cache_policy(target.CachePolicy.DEVICE)
+    bo.buffer_store(v, rsrc(ptr), i, cache_modifier=device)
 
 
 def row_live(batch_ids, k):
@@ -814,8 +836,9 @@ def row_live(batch_ids, k):
 def ld_dev(ptr, i, words=1):
     """``words`` i32 (1, 2 or 4) of a buffer from word ``i``, at device scope
     (past the per-XCD L2)."""
+    device = target.cache_policy(target.CachePolicy.DEVICE)
     return bo.buffer_load(
-        rsrc(ptr), i, vec_width=words, dtype=T.i32, cache_modifier=CM_DEV
+        rsrc(ptr), i, vec_width=words, dtype=T.i32, cache_modifier=device
     )
 
 

@@ -1,25 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Who counts a verify's pending floors (`floor_route`): no route without a
-filter, the chain launch's helper CTAs with one; and that launch's request
-CTAs and helpers (`chain_grid`). No GPU."""
+"""The chain launch's request CTAs and the helper CTAs that count a filtered
+verify's pending floors (`chain_grid`). No GPU."""
 
 import pytest
 
-from atom.model_ops.spec_sampling.verify.layout import (
-    FloorRoute,
-    chain_grid,
-    floor_route,
-)
-
-
-def test_an_unfiltered_verify_has_no_floor_to_count():
-    assert floor_route(False) is FloorRoute.UNFILTERED
-
-
-def test_a_filtered_verify_counts_by_the_chain_launchs_helpers():
-    assert floor_route(True) is FloorRoute.CHAIN_HELPERS
+from atom.model_ops.spec_sampling.verify.layout import chain_grid
 
 
 def _served(request_ctas, batch_size):

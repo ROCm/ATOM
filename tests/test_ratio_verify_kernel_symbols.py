@@ -11,6 +11,7 @@ import inspect
 import itertools
 
 import pytest
+import torch
 
 pytest.importorskip("triton")
 
@@ -28,24 +29,28 @@ from atom.model_ops.spec_sampling.verify.layout import (
     F32,
     MASS_FRAC_BITS,
     ROW_MASS_BITS,
+    THREADS,
     TILE,
-    WAVE_TILES,
-    FloorRoute,
-    floor_route,
+    cta_waves,
     group_span,
+    group_tile,
     group_tiles,
     mass_frac_bits,
     tile_groups,
     tile_reduce_lanes,
+    wave_tile_words,
 )
 from atom.model_ops.spec_sampling.verify.logits import LogitShards
+from atom.model_ops.spec_sampling.verify.pending_floor_queue import queue_parts
 from atom.model_ops.spec_sampling.verify.ratio_verify import (
+    _verify_work,
     filter_variant,
     warmup_forms,
 )
 from atom.model_ops.spec_sampling.verify.renorm import (
     top_k_top_p_renorm_from_tile_stats as renorm,
 )
+from atom.mono.device.ops import SUPPORTED_WAVE_SIZES, WAVE32, WAVE64
 
 #: The vocabularies the verify serves (DeepSeek-V3 / V4.1, Kimi-K3).
 VOCAB_SIZES = (129280, 163840)
@@ -56,9 +61,11 @@ WORDS = (1, 2)
 #: The logits' formats an LM head emits.
 FORMATS = (BF16, F16, F32)
 
+#: Each kernel's build parameters (the stats builder's own; the renorm
+#: builder's key, `RenormBuildParams`) and its symbol function.
 BUILDS = (
-    (stats._build_stats, stats_symbol),
-    (renorm._build, renorm_symbol),
+    (stats._build_stats.__wrapped__, stats_symbol),
+    (renorm.RenormBuildParams, renorm_symbol),
 )
 
 
@@ -109,8 +116,7 @@ def _deployed_keys():
 
 @pytest.mark.parametrize("build, symbol", BUILDS)
 def test_a_kernel_symbol_takes_every_parameter_of_its_build(build, symbol):
-    built = inspect.signature(build.__wrapped__).parameters
-    assert inspect.signature(symbol).parameters == built
+    assert inspect.signature(symbol).parameters == inspect.signature(build).parameters
 
 
 def test_every_deployed_build_has_its_own_symbol():
@@ -129,7 +135,7 @@ SHARDED = tuple(
     for num_vocab_shards in (1, 2, 4, 8)
 )
 Q_CANDIDATE_COUNTS = (256, 512, 1024)
-#: A renorm key's ranges, in `renorm._build`'s parameter order.
+#: A renorm key's ranges, in `RenormBuildParams`' field order.
 RENORM_RANGES = (
     SLOTS_PER_REQ,
     SHARDED,
@@ -174,34 +180,68 @@ def test_no_two_kernels_share_a_symbol_stem():
     assert len(firsts) == len(BUILDS) and len(set(stems)) == len(stems)
 
 
-def test_every_route_is_deployed():
-    routes = {
-        floor_route(key[3])
-        for symbol, key in _deployed_keys()
-        if symbol is renorm_symbol
-    }
-    assert routes == set(FloorRoute)
-
-
 @pytest.mark.parametrize("vocab_size", VOCAB_SIZES)
 def test_the_renorm_holds_a_served_vocab_in_one_group_a_tile_a_lane(vocab_size):
     tiles = -(-vocab_size // TILE)
-    lanes = tile_reduce_lanes(tiles)
-    assert tile_groups(tiles) == 1 and group_span(tiles) == lanes
-    assert tiles <= lanes <= WAVE_TILES and lanes & (lanes - 1) == 0
+    lanes = tile_reduce_lanes(tiles, WAVE64)
+    assert tile_groups(tiles, WAVE64) == 1 and group_span(tiles, WAVE64) == lanes
+    assert tiles <= lanes <= WAVE64 and lanes & (lanes - 1) == 0
     assert mass_frac_bits(vocab_size) == MASS_FRAC_BITS
 
 
+@pytest.mark.parametrize("wave_size", SUPPORTED_WAVE_SIZES)
 @pytest.mark.parametrize(
-    "vocab_size", [WAVE_TILES * TILE + 1, 300000, 2**20 + 1, 2**24]
+    "vocab_size",
+    [*VOCAB_SIZES, WAVE32 * TILE + 1, WAVE64 * TILE + 1, 300000, 2**20 + 1, 2**24],
 )
-def test_a_wider_vocab_holds_its_tiles_in_groups_of_a_wave(vocab_size):
+def test_a_vocab_holds_its_tiles_in_groups_of_a_wave(vocab_size, wave_size):
     tiles = -(-vocab_size // TILE)
-    groups = tile_groups(tiles)
-    assert sum(group_tiles(tiles, g) for g in range(groups)) == tiles
-    assert all(group_tiles(tiles, g) == WAVE_TILES for g in range(groups - 1))
-    # Every group, the last one too, a wave's lanes: one store address.
-    assert tile_reduce_lanes(tiles) == WAVE_TILES
-    assert group_span(tiles) == groups * WAVE_TILES
+    groups = tile_groups(tiles, wave_size)
+    assert sum(group_tiles(tiles, g, wave_size) for g in range(groups)) == tiles
+    assert all(group_tiles(tiles, g, wave_size) == wave_size for g in range(groups - 1))
+    lanes = tile_reduce_lanes(tiles, wave_size)
+    if groups > 1:
+        # Every group, the last one too, a wave's lanes: one store address.
+        assert lanes == wave_size
+    else:
+        assert tiles <= lanes <= wave_size and lanes & (lanes - 1) == 0
+    assert group_span(tiles, wave_size) == groups * lanes
+    num_waves = cta_waves(wave_size)
+    assert num_waves * wave_size == THREADS
+    assert wave_tile_words(tiles, wave_size) == num_waves * group_span(tiles, wave_size)
     # The token's whole fixed-point mass stays in an int64 with a bit to spare.
     assert vocab_size << mass_frac_bits(vocab_size) <= 1 << ROW_MASS_BITS
+
+
+def test_a_wave64_target_holds_its_tiles_in_groups_of_64_four_waves_a_cta():
+    # gfx942 / gfx950
+    assert cta_waves(WAVE64) == 4
+    assert tile_groups(WAVE64 * 3 + 1, WAVE64) == 4
+    assert [group_tile(5, g, WAVE64) for g in range(3)] == [5, 69, 133]
+    assert wave_tile_words(40, WAVE64) == 4 * 64
+
+
+@pytest.mark.parametrize("wave_size", SUPPORTED_WAVE_SIZES)
+@pytest.mark.parametrize("num_slots", [1, 31, 64, 65, 72])
+def test_the_scratch_holds_a_floor_queue_part_a_lane_of_the_targets_wave(
+    num_slots, wave_size
+):
+    tiles = -(-VOCAB_SIZES[0] // TILE)
+    work = _verify_work(num_slots, VOCAB_SIZES[0], tiles, wave_size)
+    parts = queue_parts(wave_size)
+    assert parts == wave_size
+    assert work.floor.queue.shape == (parts * -(-num_slots // parts),)
+    # A part's count a 128-byte line, two sync sets.
+    assert work.sync.words.shape == (2, parts * 32)
+    assert work.sync.words.dtype == torch.int32
+
+
+def test_a_wave32_target_holds_its_tiles_in_groups_of_32_eight_waves_a_cta():
+    # gfx1250
+    assert cta_waves(WAVE32) == 8
+    assert tile_groups(WAVE32 * 3 + 1, WAVE32) == 4
+    assert [group_tile(5, g, WAVE32) for g in range(3)] == [5, 37, 69]
+    assert [group_tiles(40, g, WAVE32) for g in range(2)] == [32, 8]
+    assert tile_reduce_lanes(20, WAVE32) == 32 and tile_reduce_lanes(40, WAVE32) == 32
+    assert group_span(40, WAVE32) == 2 * 32
+    assert wave_tile_words(40, WAVE32) == 8 * 2 * 32

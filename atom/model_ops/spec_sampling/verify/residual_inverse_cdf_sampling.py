@@ -22,86 +22,62 @@ runs in a fixed order (a thread's own terms, then the wave's prefix, then
 the waves'), so a request's sample depends on its own inputs alone."""
 
 import flydsl.expr as fx
-from flydsl.expr import const_expr, gpu, range_constexpr
-from flydsl.expr.typing import Float32, Float64, Int32, Int64
+from flydsl.expr import gpu, range_constexpr
+from flydsl.expr.typing import Float32, Float64, Int32
 
 from atom.model_ops.spec_sampling.verify.layout import (
     IDS_PER_THREAD,
     NO_ID,
-    WAVE_TILES,
-    WAVES,
     LogitFormat,
+    cta_waves,
     fold_groups,
+    group_pick,
     group_span,
     group_tile,
     tile_groups,
 )
 from atom.model_ops.spec_sampling.verify.logits import (
-    load_words,
+    ids_left_in_vocab_shard,
     logit_bits_to_f32,
     logit_key,
-    shard_resource,
-    tile_vocab_shard_and_offset,
+    tile_read,
+    tile_words,
     unpack_logit_bits,
 )
 from atom.model_ops.spec_sampling.verify.residual_mass import (
     block_exclusive_prefix_f64,
+    cta_grid_sum,
     readlane_f64,
     relu,
     round_down_to_residual_grid,
+    store_wave_grid_sums,
     wave_inclusive_prefix_f64,
-    wave_sum_grid_values,
 )
 from atom.mono.device.lane_max import lane_max, lane_min
-from atom.mono.device.ops import hw_exp2, traced, uniform
-from atom.mono.device.stamps import stamp
+from atom.mono.device.ops import hw_exp2, traced, uniform, wave_of
 
 # A thread's `IDS_PER_THREAD` stored-id bits lie in one word of the tile's
 # bitmap.
 assert 32 % IDS_PER_THREAD == 0, IDS_PER_THREAD
 
 
-def _load_tile_logits(
-    token_logits_base,
-    vocab_shard,
-    vocab_shard_stride,
-    vocab_id_in_shard,
-    vocab_shard_size: int,
-    fmt: LogitFormat,
-):
-    """`IDS_PER_THREAD` logits of ``fmt`` of a token from id
-    ``vocab_id_in_shard`` of ``vocab_shard`` as words
-    (`logits.unpack_logit_bits`); ids at or past the shard's
-    ``vocab_shard_size`` are masked by their position
-    (`logits.shard_resource`)."""
-    vocab_shard_base = token_logits_base
-    if const_expr(not isinstance(vocab_shard, int)):
-        vocab_shard_base = (
-            token_logits_base
-            + Int64(vocab_shard) * Int64(vocab_shard_stride) * fmt.bytes
-        )
-    resource = shard_resource(vocab_shard_base, vocab_shard_size, fmt)
-    return load_words(
-        resource, vocab_id_in_shard, IDS_PER_THREAD // fmt.ids_per_word, fmt
-    )
-
-
 @traced
 def _block_min_first_max_last(first_last_ptr, first, last, lane, wave):
     """The CTA's ``(min first, max last)`` of each thread's ``first`` /
-    ``last``; ``first_last_ptr`` needs 2 WAVES words."""
+    ``last``; ``first_last_ptr`` needs 2 `cta_waves` words."""
+    num_waves = cta_waves(wave_of(None))
     wave_first = lane_min(first)
     wave_last = lane_max(last)
     if lane == 0:
         fx.ptr_store(wave_first, first_last_ptr + wave)
-        fx.ptr_store(wave_last, first_last_ptr + WAVES + wave)
+        fx.ptr_store(wave_last, first_last_ptr + num_waves + wave)
     gpu.barrier()
-    f = fx.ptr_load(first_last_ptr)
-    lst = fx.ptr_load(first_last_ptr + WAVES)
-    for v in range_constexpr(1, WAVES):
-        f = fx.min(f, fx.ptr_load(first_last_ptr + v))
-        lst = fx.max(lst, fx.ptr_load(first_last_ptr + WAVES + v))
-    return f, lst
+    first = fx.ptr_load(first_last_ptr)
+    last = fx.ptr_load(first_last_ptr + num_waves)
+    for v in range_constexpr(1, num_waves):
+        first = fx.min(first, fx.ptr_load(first_last_ptr + v))
+        last = fx.max(last, fx.ptr_load(first_last_ptr + num_waves + v))
+    return first, last
 
 
 def _inverse_cdf_id(first_passing, last_with_mass):
@@ -124,14 +100,8 @@ def _sum_residual_on_q_candidates(lds, residual, weight, ctx):
     own = Float64(0.0)
     for e in range_constexpr(q_entries_per_thread):
         own = own + round_down_to_residual_grid(residual(weight, e))
-    (sums,) = wave_sum_grid_values([own])
-    if lane == 0:
-        fx.ptr_store(sums.bitcast(Int64), lds.wave_residual_sums.ptr + wave)
-    gpu.barrier()
-    total = Float64(0.0)
-    for v in range_constexpr(WAVES):
-        total = total + fx.ptr_load(lds.wave_residual_sums.ptr + v).bitcast(Float64)
-    return total
+    store_wave_grid_sums(lds.wave_residual_sums.ptr, 0, [own], lane, wave)
+    return cta_grid_sum(lds.wave_residual_sums.ptr, 0)
 
 
 @traced
@@ -159,8 +129,8 @@ def _inverse_cdf_on_q_candidates(lds, q_candidates, weight, target_mass, ctx):
         first = passes[e].select(ids[e], first)
     for e in range_constexpr(q_entries_per_thread):
         last = (gaps[e] > 0.0).select(ids[e], last)
-    f, lst = _block_min_first_max_last(lds.first_last.ptr, first, last, lane, wave)
-    return _inverse_cdf_id(f, lst)
+    first, last = _block_min_first_max_last(lds.first_last.ptr, first, last, lane, wave)
+    return _inverse_cdf_id(first, last)
 
 
 def _group_prefix(masses):
@@ -170,22 +140,9 @@ def _group_prefix(masses):
     for g, mass in enumerate(masses):
         cum = wave_inclusive_prefix_f64(mass)
         if g > 0:
-            cum = cum + readlane_f64(cums[g - 1], WAVE_TILES - 1)
+            cum = cum + readlane_f64(cums[g - 1], wave_of(None) - 1)
         cums.append(cum)
     return cums
-
-
-def _in_group(values, tile):
-    """``(the value of ``tile``'s group, its lane)`` of per-group lane
-    ``values``, ``tile`` wave uniform: the one value and the tile itself for
-    a token's logits of one group."""
-    if len(values) == 1:
-        return values[0], tile
-    held = values[0]
-    group = tile // WAVE_TILES
-    for g in range(1, len(values)):
-        held = (group == g).select(values[g], held)
-    return held, tile - group * WAVE_TILES
 
 
 @traced
@@ -200,16 +157,18 @@ def _locate_tile(
     """``(the tile the rest's target lands in, the mass of the tiles before
     it)``, lane c holding tile c of each group (the chain's
     `_tile_masses_at_sample_position`); tile -1 for none."""
-    span = group_span(num_tiles)
+    wave_size = wave_of(None)
+    span = group_span(num_tiles, wave_size)
     masses = []
-    for g in range_constexpr(tile_groups(num_tiles)):
+    for g in range_constexpr(tile_groups(num_tiles, wave_size)):
         mass_off_q_candidates = survivor_mass[g] - mark_q_candidates.select(
             survivor_mass_on_q_candidates[g], Float32(0.0)
         )
         mass = Float64(relu(mass_off_q_candidates))
-        masses.append((group_tile(lane, g) < num_tiles).select(mass, Float64(0.0)))
+        tile = group_tile(lane, g, wave_size)
+        masses.append((tile < num_tiles).select(mass, Float64(0.0)))
     cums = _group_prefix(masses)
-    tiles = [group_tile(lane, g) for g in range(len(masses))]
+    tiles = [group_tile(lane, g, wave_size) for g in range(len(masses))]
     passed = [
         ((c > target_mass) & (t < span)).select(t, Int32(NO_ID))
         for c, t in zip(cums, tiles)
@@ -220,8 +179,9 @@ def _locate_tile(
     tile = uniform(_inverse_cdf_id(first, last))
     mass_before_tile = Float64(0.0)
     if tile >= 0:
-        excl, at = _in_group([c - m for c, m in zip(cums, masses)], tile)
-        mass_before_tile = readlane_f64(excl, at)
+        mass_before_tile = group_pick(
+            readlane_f64, [c - m for c, m in zip(cums, masses)], tile, wave_size
+        )
     return tile, mass_before_tile
 
 
@@ -310,9 +270,7 @@ def _first_passing_and_last_with_mass(
 
 
 @traced
-def _inverse_cdf_in_tile(
-    lds, token_logits, tile, target_mass, q_candidates, ctx, timeline_ctx
-):
+def _inverse_cdf_in_tile(lds, token_logits, tile, target_mass, q_candidates, ctx):
     """Inverse CDF inside one tile over its survivors not among the stored
     ids: the id where their running mass passes ``target_mass``; past the end
     (rounding) the last of them with mass. A thread holds `IDS_PER_THREAD`
@@ -323,33 +281,31 @@ def _inverse_cdf_in_tile(
     token_logits_base, vocab_shard_stride, m, scale, floor_key = token_logits
     ids, count, mark_q_candidates = q_candidates
     tid, lane, wave, q_entries_per_thread, geometry, fmt = ctx
-    vocab_shard, local, tile_first = tile_vocab_shard_and_offset(tile, geometry)
-    first_id = tile_first + tid * IDS_PER_THREAD
-    packed_logits = _load_tile_logits(
+    read = tile_read(
         token_logits_base,
-        vocab_shard,
+        tile,
+        geometry,
         vocab_shard_stride,
-        local + tid * IDS_PER_THREAD,
-        geometry.vocab_shard_size,
+        geometry.vocab_size,
         fmt,
     )
+    packed_logits, k0 = tile_words(read, tid, fmt)
+    first_id = read.first + k0
     if mark_q_candidates:
         _mark_q_candidates_in_tile_bitmap(
-            lds, ids, count, (tile_first, geometry.tile), tid, q_entries_per_thread
+            lds, ids, count, (read.first, geometry.tile_size), tid, q_entries_per_thread
         )
         gpu.barrier()
-    stamp(*timeline_ctx, 6)
     candidate_bits = Int32(0)
     if mark_q_candidates:
         bit = tid * IDS_PER_THREAD
         candidate_bits = fx.ptr_load(lds.candidate_bitmap.ptr + (bit >> 5)) >> (
             bit & 31
         )
-    ids_left_in_vocab_shard = geometry.vocab_shard_size - (local + tid * IDS_PER_THREAD)
     masses = _tile_survivor_masses(
         packed_logits,
         candidate_bits,
-        ids_left_in_vocab_shard,
+        ids_left_in_vocab_shard(read, k0),
         (m, scale, floor_key),
         fmt,
     )
@@ -364,8 +320,8 @@ def _inverse_cdf_in_tile(
     )
     first = (first_at < IDS_PER_THREAD).select(first_id + first_at, Int32(NO_ID))
     last = (last_at >= 0).select(first_id + last_at, Int32(-1))
-    f, lst = _block_min_first_max_last(lds.first_last.ptr, first, last, lane, wave)
-    return _inverse_cdf_id(f, lst)
+    first, last = _block_min_first_max_last(lds.first_last.ptr, first, last, lane, wave)
+    return _inverse_cdf_id(first, last)
 
 
 @traced
@@ -376,7 +332,6 @@ def sample_residual_or_bonus_token(
     q_candidates,
     sample_uniform,
     ctx,
-    timeline_ctx,
 ):
     """One inverse-CDF sample at the sample position on the uniform
     ``sample_uniform`` from ``relu(w p_f - q)``, q the position's stored q on
@@ -436,11 +391,10 @@ def sample_residual_or_bonus_token(
         survivor_mass,
         survivor_mass_on_q_candidates,
         mark_q_candidates,
-        geometry.tiles,
+        geometry.num_tiles,
         target_mass_off_q_candidates,
         lane,
     )
-    stamp(*timeline_ctx, 5)
     sampled_id = Int32(-1)
     if (target_mass < residual_on_q_candidates) | (tile < 0):
         if has_q_candidates:
@@ -459,6 +413,5 @@ def sample_residual_or_bonus_token(
             target_mass_off_q_candidates - mass_before_tile,
             (ids, count, mark_q_candidates),
             (tid, lane, wave, q_entries_per_thread, geometry, fmt),
-            timeline_ctx,
         )
     return sampled_id

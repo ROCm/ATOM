@@ -13,7 +13,7 @@ import pytest
 
 from atom.spec_decode.draft_q_slots import DraftQSlots
 
-T = 4
+ROWS_PER_SLOT = 4
 
 
 def bases(slots, req_ids, *, claim):
@@ -23,12 +23,12 @@ def bases(slots, req_ids, *, claim):
 
 
 def test_a_request_never_drafted_for_reads_the_sentinel():
-    slots = DraftQSlots(4, T)
+    slots = DraftQSlots(4, ROWS_PER_SLOT)
     assert bases(slots, ["a"], claim=False) == [-1]
 
 
 def test_a_verify_reads_the_rows_its_propose_was_given():
-    slots = DraftQSlots(4, T)
+    slots = DraftQSlots(4, ROWS_PER_SLOT)
     drafted = bases(slots, ["a", "b", "c"], claim=True)
     # The scheduler reorders between the propose and the verify.
     assert bases(slots, ["c", "a", "b"], claim=False) == [
@@ -36,11 +36,11 @@ def test_a_verify_reads_the_rows_its_propose_was_given():
         drafted[0],
         drafted[1],
     ]
-    assert all(base % T == 0 for base in drafted)
+    assert all(base % ROWS_PER_SLOT == 0 for base in drafted)
 
 
 def test_a_returning_request_keeps_its_slot():
-    slots = DraftQSlots(4, T)
+    slots = DraftQSlots(4, ROWS_PER_SLOT)
     first = bases(slots, ["a", "b"], claim=True)
     assert bases(slots, ["b", "a"], claim=True) == [first[1], first[0]]
 
@@ -48,7 +48,7 @@ def test_a_returning_request_keeps_its_slot():
 def test_steps_for_other_requests_leave_a_waiting_requests_slot_alone():
     """A prefill-only step in between proposes for other ids; the decode
     request's verify must still find its own rows."""
-    slots = DraftQSlots(8, T)
+    slots = DraftQSlots(8, ROWS_PER_SLOT)
     (decoding,) = bases(slots, ["d"], claim=True)
     for step in range(3):
         bases(slots, [f"p{step}a", f"p{step}b"], claim=True)
@@ -56,7 +56,7 @@ def test_steps_for_other_requests_leave_a_waiting_requests_slot_alone():
 
 
 def test_the_stalest_request_expires_first_and_then_reads_the_sentinel():
-    slots = DraftQSlots(2, T)
+    slots = DraftQSlots(2, ROWS_PER_SLOT)
     a, b = bases(slots, ["a", "b"], claim=True)
     bases(slots, ["b"], claim=True)  # b is now fresher than a
     (c,) = bases(slots, ["c"], claim=True)
@@ -67,19 +67,19 @@ def test_the_stalest_request_expires_first_and_then_reads_the_sentinel():
 
 def test_slots_claimed_in_one_batch_are_distinct_under_pressure():
     max_bs = 6
-    slots = DraftQSlots(2 * max_bs, T)
+    slots = DraftQSlots(2 * max_bs, ROWS_PER_SLOT)
     for step in range(40):
         # Rotating ids, so most claims expire someone.
         req_ids = [f"r{(step * 5 + i) % 31}" for i in range(max_bs)]
         drafted = bases(slots, req_ids, claim=True)
         assert len(set(drafted)) == max_bs
-        assert all(0 <= base < 2 * max_bs * T for base in drafted)
+        assert all(0 <= base < 2 * max_bs * ROWS_PER_SLOT for base in drafted)
 
 
 def test_a_claim_never_expires_a_member_of_its_own_batch():
     """LRU [b, x], free list empty, batch [a, b]: a takes x's slot and b keeps
     its own -- one expiry, not a chain where a evicts b and b then evicts x."""
-    slots = DraftQSlots(2, T)
+    slots = DraftQSlots(2, ROWS_PER_SLOT)
     b, x = bases(slots, ["b", "x"], claim=True)
     assert bases(slots, ["a", "b"], claim=True) == [x, b]
     assert bases(slots, ["x"], claim=False) == [-1]
@@ -89,14 +89,14 @@ def test_a_verify_computed_before_the_claims_of_its_own_batch_is_unaffected():
     """The order `DraftQStaging.stage` uses: verify bases first, then
     claims. The new request takes the slot of one outside the batch; the
     batch's own requests keep the rows their drafts came from."""
-    slots = DraftQSlots(3, T)
+    slots = DraftQSlots(3, ROWS_PER_SLOT)
     a, b, x = bases(slots, ["a", "b", "x"], claim=True)
     assert bases(slots, ["c", "a", "b"], claim=False) == [-1, a, b]
     assert bases(slots, ["c", "a", "b"], claim=True) == [x, a, b]
 
 
 def test_more_live_requests_than_slots_never_alias():
-    slots = DraftQSlots(3, T)
+    slots = DraftQSlots(3, ROWS_PER_SLOT)
     owner = {}
     for step in range(50):
         req_ids = [f"r{(step + i) % 7}" for i in range(3)]
@@ -111,7 +111,7 @@ def test_more_live_requests_than_slots_never_alias():
 
 
 def test_skipped_requests_claim_nothing():
-    slots = DraftQSlots(4, T)
+    slots = DraftQSlots(4, ROWS_PER_SLOT)
     out = [None] * 3
     slots.claim_bases(["a", "g", "b"], out, [False, True, False])
     assert out[1] == -1 and out[0] >= 0 and out[2] >= 0 and out[0] != out[2]
@@ -121,7 +121,7 @@ def test_skipped_requests_claim_nothing():
 def test_a_skipped_member_may_be_expired_and_then_reads_only_the_sentinel():
     """Only claiming members leave the map before the claims, so a new request
     can expire a skipped one; that member then reads -1, never another's q."""
-    slots = DraftQSlots(2, T)
+    slots = DraftQSlots(2, ROWS_PER_SLOT)
     (m,) = bases(slots, ["m"], claim=True)
     bases(slots, ["b"], claim=True)
     out = [None] * 2
@@ -132,6 +132,6 @@ def test_a_skipped_member_may_be_expired_and_then_reads_only_the_sentinel():
 
 def test_sizes_must_be_positive():
     with pytest.raises(ValueError):
-        DraftQSlots(0, T)
+        DraftQSlots(0, ROWS_PER_SLOT)
     with pytest.raises(ValueError):
         DraftQSlots(4, 0)

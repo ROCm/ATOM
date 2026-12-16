@@ -22,7 +22,7 @@ from atom.spec_decode.draft_q_slots import DraftQSlots
 from atom.spec_decode.draft_q_staging import DraftQStaging
 
 MAX_BS = 4
-T = 3
+ROWS_PER_SLOT = 3
 
 
 def staging(slots=2 * MAX_BS):
@@ -32,7 +32,7 @@ def staging(slots=2 * MAX_BS):
         "verify_q_row_base": np.full(MAX_BS, -1, np.int32),
     }
     return (
-        DraftQStaging(DraftQSlots(slots, T), **arrays),
+        DraftQStaging(DraftQSlots(slots, ROWS_PER_SLOT), **arrays),
         SimpleNamespace(**arrays),
     )
 
@@ -59,9 +59,14 @@ def batch(
     )
 
 
-def stage(st, b, *, verifiable=True, verifies=True):
+def stage(st, scheduled_batch, *, verifiable=True, verifies=True):
     """One forward's staging."""
-    return st.stage(b, len(b.req_ids), drafts_verifiable=verifiable, verifies=verifies)
+    return st.stage(
+        scheduled_batch,
+        len(scheduled_batch.req_ids),
+        drafts_verifiable=verifiable,
+        verifies=verifies,
+    )
 
 
 def test_a_verify_finds_the_rows_its_drafts_were_written_to():
@@ -186,7 +191,7 @@ def test_a_request_still_mid_prompt_claims_no_slot():
 
 
 @pytest.mark.parametrize(
-    "b, verifiable, samples_q",
+    "scheduled_batch, verifiable, samples_q",
     [
         (batch(["s", "g"], [1.0, 0.0]), True, True),
         (batch(["g", "h"], [0.0, 0.0]), True, False),
@@ -207,12 +212,12 @@ def test_a_request_still_mid_prompt_claims_no_slot():
     ],
 )
 def test_a_step_samples_q_only_where_some_row_names_a_destination(
-    b, verifiable, samples_q
+    scheduled_batch, verifiable, samples_q
 ):
     """`samples_q` is what picks the greedy block: False exactly when no row of
     the step was handed a q destination."""
     st, a = staging()
-    stage(st, b, verifiable=verifiable, verifies=False)
+    stage(st, scheduled_batch, verifiable=verifiable, verifies=False)
     assert st.samples_q is samples_q
     assert samples_q is bool((a.q_row_base >= 0).any())
 

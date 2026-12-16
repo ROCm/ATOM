@@ -2,8 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """``floor_bin_counts.mass_unit`` on one GPU, every fp32 p in [0, 1] (each
-bit pattern from +0 to 1.0, subnormals among them), against the integer
-formula it replaced: p's significand placed at bit 24 of an int64 and
+bit pattern from +0 to 1.0, subnormals among them), against a reference
+integer formula: p's significand placed at bit 24 of an int64 and
 shifted right by ``174 - frac_bits - exponent`` clamped to [0, 63], which is
 ``trunc(p * 2**frac_bits)`` from p's bits alone. ``frac_bits`` past 32
 (the two-word path, the production 40 and a row past 2**22 ids' fewer),
@@ -58,22 +58,22 @@ def _launcher(frac_bits: int):
     return _launch
 
 
-def _replaced_formula(bits: torch.Tensor, frac_bits: int) -> torch.Tensor:
-    """The integer ``mass_unit`` this one replaced, of fp32 bits (int64)."""
+def _reference_mass_unit(bits: torch.Tensor, frac_bits: int) -> torch.Tensor:
+    """``mass_unit`` by integer arithmetic on fp32 bits (int64)."""
     significand = ((bits & 0x7FFFFF) | 0x800000) << 24
     shift = (174 - frac_bits - (bits >> 23)).clamp(0, 63)
     return significand >> shift
 
 
 @pytest.mark.parametrize("frac_bits", [MASS_FRAC_BITS, 36, 32, 31])
-def test_mass_unit_is_the_replaced_formula_for_every_p_in_0_1(frac_bits):
+def test_mass_unit_is_the_reference_formula_for_every_p_in_0_1(frac_bits):
     launch = _launcher(frac_bits)
     out = torch.empty(CHUNK, dtype=torch.int64, device="cuda")
     for base in range(0, ONE_BITS + 1, CHUNK):
         launch(base, out.data_ptr(), stream=torch.cuda.current_stream())
         n = min(CHUNK, ONE_BITS + 1 - base)
         bits = torch.arange(base, base + n, dtype=torch.int64, device="cuda")
-        want = _replaced_formula(bits, frac_bits)
+        want = _reference_mass_unit(bits, frac_bits)
         bad = (out[:n] != want).nonzero()
         assert bad.numel() == 0, (
             f"frac_bits {frac_bits}: p bits {hex(base + int(bad[0]))} gives "

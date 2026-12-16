@@ -82,9 +82,11 @@ from atom.model_ops.spec_sampling.verify.layout import (
     NO_ID,
     THREADS,
     TILE,
-    WAVES,
     LogitFormat,
     chain_grid,
+    cta_waves,
+    fold_groups,
+    group_pick,
     group_tile,
     pending_record_words,
     q_entries_per_thread_for,
@@ -96,6 +98,7 @@ from atom.model_ops.spec_sampling.verify.logits import (
     LogitShards,
     token_logits_base,
     verify_token_index,
+    vocab_shard_stride_arg,
 )
 from atom.model_ops.spec_sampling.verify.pending_floor_queue import (
     RENORMED,
@@ -110,10 +113,9 @@ from atom.model_ops.spec_sampling.verify.renorm.kernel_args import (
 )
 from atom.model_ops.spec_sampling.verify.renorm.pending_floor_helper_ctas import (
     HELPER_OCCUPANCY,
-    HELPER_TIMELINE_STAMPS,
     HelperBuild,
-    HelperSmem,
     helper_lds,
+    helper_smem,
     run_floor_helper_cta,
 )
 from atom.model_ops.spec_sampling.verify.renorm.top_k_top_p_renorm_from_tile_stats import (
@@ -124,21 +126,22 @@ from atom.model_ops.spec_sampling.verify.renorm.top_k_top_p_renorm_from_tile_sta
     finish_pending_slot,
     renorm_build_params,
     renorm_context,
+    renorm_key,
     renorm_smem,
 )
 from atom.model_ops.spec_sampling.verify.residual_inverse_cdf_sampling import (
     sample_residual_or_bonus_token,
 )
 from atom.model_ops.spec_sampling.verify.residual_mass import (
+    cta_grid_sum,
     readlane_f64,
     relu,
     residual_f32,
     residual_on_grid,
-    wave_sum_grid_values,
+    store_wave_grid_sums,
 )
 from atom.mono.device.lane_max import lane_max, lane_min
 from atom.mono.device.ops import (
-    WAVE64,
     i64_words,
     launcher,
     ld_f32,
@@ -148,17 +151,14 @@ from atom.mono.device.ops import (
     traced,
     uniform,
     uniform_f32,
+    wave_of,
 )
-from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
+from atom.mono.device.race import philox4x32
 from atom.mono.runtime import launch_replay
 from atom.mono.runtime.abi import kernarg_fields, python_signature
 from atom.mono.runtime.code_objects import compute_units, launcher_ctas_per_cu
 from atom.sampling_params import SAMPLER_EPS
 
-#: A timeline build's stage stamps a request: begin, the token rule's stop,
-#: the accept test's, the block rule's, the masses staged, the tile pick,
-#: the stored ids marked, the sample, end.
-TIMELINE_STAMPS = 9
 _CURRENT_STREAM = fx.Stream(None)
 #: The renorm's outputs the chain reads, by the renorm's names (its
 #: helpers', `kernel_args`) -> the chain's own; every other renorm name a
@@ -182,37 +182,6 @@ ACCEPT_TEST_STREAM = 1
 RESIDUAL_SAMPLE_STREAM = 2
 #: A request's positions a noise stream id: the counter's stride.
 NOISE_STREAM_STRIDE = 65536
-_PHILOX_MULTIPLIER_A = 0xD2511F53
-_PHILOX_MULTIPLIER_B = 0xCD9E8D57
-_PHILOX_KEY_BUMP_A = 0x9E3779B9
-_PHILOX_KEY_BUMP_B = 0xBB67AE85
-_PHILOX_ROUNDS = 10
-
-
-def _as_int32_constant(word: int) -> int:
-    """A 32-bit word as the Int32 constant of its bits."""
-    return word - (1 << 32) if word >> 31 else word
-
-
-def _mul_wide(a, factor: int):
-    """``(high, low)`` words of the 64-bit product of the unsigned word ``a``
-    and ``factor``."""
-    lo, hi = i64_words((Int64(a) & 0xFFFFFFFF) * Int64(factor))
-    return hi, lo
-
-
-def _philox(c0, c1, k0, k1):
-    """Philox4x32-10 of counter (c0, c1, 0, 0) under key (k0, k1), as
-    `triton.language.randint4x` -> its first two words."""
-    c2 = Int32(0)
-    c3 = Int32(0)
-    for _ in range_constexpr(_PHILOX_ROUNDS):
-        hi_b, lo_b = _mul_wide(c2, _PHILOX_MULTIPLIER_B)
-        hi_a, lo_a = _mul_wide(c0, _PHILOX_MULTIPLIER_A)
-        c0, c1, c2, c3 = hi_b ^ c1 ^ k0, lo_b, hi_a ^ c3 ^ k1, lo_a
-        k0 = k0 + _as_int32_constant(_PHILOX_KEY_BUMP_A)
-        k1 = k1 + _as_int32_constant(_PHILOX_KEY_BUMP_B)
-    return c0, c1
 
 
 def philox_uniform(step, purpose: int, offset):
@@ -220,18 +189,21 @@ def philox_uniform(step, purpose: int, offset):
     (Int64) under key (``step``, ``purpose``): the first word's top 27 bits
     over the second's top 26."""
     lo, hi = i64_words(offset)
-    a, b = _philox(lo, hi, step, Int32(purpose))
+    a, b = philox4x32(lo, hi, step, Int32(purpose))
     bits = (Int64((a >> 5) & 0x7FFFFFF) << 26) | Int64((b >> 6) & 0x3FFFFFF)
     return bits.to(Float64) * float(2.0**-53)
 
 
 def slot_lanes(lane, slots_per_req: int) -> list:
     """A request's ``slots_per_req`` positions a lane each, in groups of a
-    wave's lanes: lane l holds position ``g * 64 + l`` of each group g. A
-    per-position value is a list over the groups, this the position each
-    lane holds in each."""
-    groups = -(-slots_per_req // WAVE64)
-    return [lane] + [lane + WAVE64 * g for g in range(1, groups)]
+    wave's lanes: lane l holds position ``g * wave_size + l`` of each group
+    g (`layout.group_tile`). A per-position value is a list over the groups,
+    this the position each lane holds in each."""
+    wave_size = wave_of(None)
+    return [
+        group_tile(lane, g, wave_size)
+        for g in range(tile_groups(slots_per_req, wave_size))
+    ]
 
 
 def slot_at(values, at):
@@ -240,30 +212,19 @@ def slot_at(values, at):
     `slot_readlane`."""
     if not isinstance(at, int):
         return slot_readlane(values, at)
-    return readlane(values[at // WAVE64], at % WAVE64)
-
-
-def _group_pick(read, values, at):
-    """``read(group value, lane)`` of the wave-uniform position ``at``: each
-    group's lane read (typed as the value), then its group's taken."""
-    if len(values) == 1:
-        return read(values[0], at)
-    lane = at % WAVE64
-    held = read(values[0], lane)
-    for g in range(1, len(values)):
-        held = (at >= WAVE64 * g).select(read(values[g], lane), held)
-    return held
+    wave_size = wave_of(None)
+    return readlane(values[at // wave_size], at % wave_size)
 
 
 def slot_readlane(values, at):
     """A per-position value (`slot_lanes`) at the wave-uniform position
     ``at``."""
-    return _group_pick(readlane, values, at)
+    return group_pick(readlane, values, at, wave_of(None))
 
 
 def slot_readlane_f64(values, at):
     """`slot_readlane` of an fp64."""
-    return _group_pick(readlane_f64, values, at)
+    return group_pick(readlane_f64, values, at, wave_of(None))
 
 
 def put_slot(values, positions, at, value, when=None, before: int = 0):
@@ -280,26 +241,20 @@ def put_slot(values, positions, at, value, when=None, before: int = 0):
 
     if not isinstance(at, int):
         return [put(g) for g in range(len(values))]
-    g = (at - before) // WAVE64
+    g = (at - before) // wave_of(None)
     return values[:g] + [put(g)] + values[g + 1 :]
 
 
 def slot_min(values):
     """The minimum of an Int32 per-position value over every position,
     uniform."""
-    v = values[0]
-    for w in values[1:]:
-        v = fx.min(v, w)
-    return lane_min(v)
+    return lane_min(fold_groups(fx.min, values))
 
 
 def slot_max(values):
     """The maximum of an Int32 per-position value over every position,
     uniform."""
-    v = values[0]
-    for w in values[1:]:
-        v = fx.max(v, w)
-    return lane_max(v)
+    return lane_max(fold_groups(fx.max, values))
 
 
 def first_greedy_mismatch(draft, x, argmax, positions, num_draft_tokens):
@@ -336,27 +291,31 @@ def slot_batches(slots_per_req: int, q_entries_per_thread: int) -> list:
     the residual of the draft before it), in batches of at most
     `SLOT_BATCH_WORDS` words a thread; one batch, empty, where there is no
     such slot."""
-    per = max(1, SLOT_BATCH_WORDS // (3 * q_entries_per_thread))
+    slots_per_batch = max(1, SLOT_BATCH_WORDS // (3 * q_entries_per_thread))
     slot_indices = list(range(1, slots_per_req - 1))
-    return [slot_indices[i : i + per] for i in range(0, len(slot_indices), per)] or [[]]
+    return [
+        slot_indices[i : i + slots_per_batch]
+        for i in range(0, len(slot_indices), slots_per_batch)
+    ] or [[]]
 
 
-def mass_words(slots_per_req: int, q_entries_per_thread: int) -> int:
+def num_block_residual_sum_words(slots_per_req: int, q_entries_per_thread: int) -> int:
     """The Int64 words ``lds.block_residual_sums`` takes: the waves' sums of
     each slot of a batch, two batches' places in turn where there are several
     (a batch's sums written while the batch before is still read)."""
     batches = slot_batches(slots_per_req, q_entries_per_thread)
+    num_waves = cta_waves(wave_of(None))
     if len(batches) <= 1:
-        return max(slots_per_req - 2, 1) * WAVES
-    return 2 * len(batches[0]) * WAVES
+        return max(slots_per_req - 2, 1) * num_waves
+    return 2 * len(batches[0]) * num_waves
 
 
-def _slot_live(j, ends: int):
+def _slot_live(j, num_draft_slots: int):
     """Whether draft slot ``j`` is one: always where the build fixes ``j``;
-    a wave-uniform ``j`` (the batch loop's) below ``ends``."""
+    a wave-uniform ``j`` (the batch loop's) below ``num_draft_slots``."""
     if isinstance(j, int):
         return None
-    return j < ends
+    return j < num_draft_slots
 
 
 def _draft_slot(src, j):
@@ -372,12 +331,12 @@ def _draft_slot(src, j):
         tid,
         q_entries_per_thread,
         num_q_candidates,
-        ends,
+        num_draft_slots,
     ) = src
     q_row = q_base + fx.min(j, fx.max(num_draft_tokens - 1, 0))
     slot = first_slot + j
     thread_has_entries = tid * q_entries_per_thread < slot_at(q_candidate_count, j)
-    is_live = _slot_live(j, ends)
+    is_live = _slot_live(j, num_draft_slots)
     if is_live is not None:
         thread_has_entries = thread_has_entries & is_live
     return load_q_candidate_row(
@@ -389,11 +348,11 @@ def _draft_slot(src, j):
     )
 
 
-def _first_batch(src, batches, groups: int) -> list:
+def _first_batch(src, batches, num_groups: int) -> list:
     """The first batch's draft slots, read ahead of the q check where the
     positions are one group; the batch loop past it reads each batch in
     turn."""
-    if groups > 1:
+    if num_groups > 1:
         return []
     return [_draft_slot(src, j) for j in batches[0]]
 
@@ -445,7 +404,7 @@ def _slot_batch(lds, state, batch, slot_values, ctx):
     next_residual_mass, residual_on_q_candidates = state
     loaded, slot_indices, place = batch
     weight_at_slot, q_candidate_count, p_f_on_q_candidates = slot_values
-    tid, lane, wave, q_entries_per_thread, positions, ends = ctx
+    tid, lane, wave, q_entries_per_thread, positions, num_draft_slots = ctx
     residual_sums = []
     for i in range_constexpr(len(slot_indices)):
         j = slot_indices[i]
@@ -461,29 +420,19 @@ def _slot_batch(lds, state, batch, slot_values, ctx):
                 gap, Float64(0.0)
             )
         residual_sums.append(own)
-    residual_sums = wave_sum_grid_values(residual_sums)
-    if lane == 0:
-        for i in range_constexpr(len(residual_sums)):
-            at = (place + i) * WAVES + wave
-            fx.ptr_store(
-                residual_sums[i].bitcast(Int64), lds.block_residual_sums.ptr + at
-            )
-    gpu.barrier()
+    store_wave_grid_sums(lds.block_residual_sums.ptr, place, residual_sums, lane, wave)
     for i in range_constexpr(len(slot_indices)):
         j = slot_indices[i]
-        draft_residual_on_q_candidates = Float64(0.0)
-        for v in range_constexpr(WAVES):
-            at = (place + i) * WAVES + v
-            draft_residual_on_q_candidates = draft_residual_on_q_candidates + (
-                fx.ptr_load(lds.block_residual_sums.ptr + at).bitcast(Float64)
-            )
+        draft_residual_on_q_candidates = cta_grid_sum(
+            lds.block_residual_sums.ptr, place + i
+        )
         p_off_q_candidates = relu(Float32(1.0) - slot_at(p_f_on_q_candidates, j))
         mass = fmath.fma(
             slot_at(weight_at_slot, j - 1),
             p_off_q_candidates,
             draft_residual_on_q_candidates.to(Float32),
         )
-        is_live = _slot_live(j, ends)
+        is_live = _slot_live(j, num_draft_slots)
         next_residual_mass = put_slot(
             next_residual_mass, positions, j, mass, is_live, before=1
         )
@@ -505,13 +454,17 @@ def _batch_loop(lds, state, load_slot, slot_values, ctx):
     next_residual_mass, residual_on_q_candidates = state
     tid, lane, wave, slots_per_req, q_entries_per_thread, positions = ctx
     batches = slot_batches(slots_per_req, q_entries_per_thread)
-    per = len(batches[0])
+    slots_per_batch = len(batches[0])
     for k in range(Int32(0), Int32(len(batches))):
-        slot_indices = [k * per + (1 + i) for i in range(per)]
+        slot_indices = [k * slots_per_batch + (1 + i) for i in range(slots_per_batch)]
         next_residual_mass, residual_on_q_candidates = _slot_batch(
             lds,
             (next_residual_mass, residual_on_q_candidates),
-            ([load_slot(j) for j in slot_indices], slot_indices, (k % 2) * per),
+            (
+                [load_slot(j) for j in slot_indices],
+                slot_indices,
+                (k % 2) * slots_per_batch,
+            ),
             slot_values,
             (tid, lane, wave, q_entries_per_thread, positions, slots_per_req - 1),
         )
@@ -622,7 +575,7 @@ def block_verify(lds, q_store_ptrs, position_values, token_rule_result, ctx):
     first batch (`slot_batches`) are read before it knows whether it has q
     where the positions are one group (`_first_batch`).
     ``lds.block_residual_sums`` holds the waves' sums of a batch's drafts
-    (`mass_words`)."""
+    (`num_block_residual_sum_words`)."""
     q_ids, q_probs, p_at_ptr, q_base, first_slot = q_store_ptrs
     (
         num_draft_tokens,
@@ -717,17 +670,18 @@ def _load_tile_survivor_masses(src, first, slot_tiles: int, tid):
 
 
 @traced
-def _stage_tile_masses_in_lds(lds, masses, slot_tiles: int, mark_words: int, tid):
+def _stage_tile_masses_in_lds(lds, masses, slot_tiles: int, num_bitmap_words: int, tid):
     """`_load_tile_survivor_masses`' entries into LDS, and the stored-id
-    bitmap's ``mark_words`` zeroed; a barrier after it before any read."""
+    bitmap's ``num_bitmap_words`` zeroed; a barrier after it before any
+    read."""
     for i in range_constexpr(len(masses)):
         at = tid + i * THREADS
         if at < slot_tiles:
             fx.ptr_store(masses[i][0], lds.survivor_mass.ptr + at)
             fx.ptr_store(masses[i][1], lds.survivor_mass_on_q_candidates.ptr + at)
-    for i in range_constexpr((mark_words + THREADS - 1) // THREADS):
+    for i in range_constexpr((num_bitmap_words + THREADS - 1) // THREADS):
         at = tid + i * THREADS
-        if at < mark_words:
+        if at < num_bitmap_words:
             fx.ptr_store(Int32(0), lds.candidate_bitmap.ptr + at)
 
 
@@ -743,8 +697,9 @@ def _tile_masses_at_sample_position(
     staged, (survivor_mass_ptr, survivor_mass_on_q_candidates_ptr, first) = masses_src
     none = Float32(0.0)
     survivor_mass, survivor_mass_on_q_candidates = [], []
-    for g in range(tile_groups(num_tiles)):
-        tile = group_tile(lane, g)
+    wave_size = wave_of(None)
+    for g in range(tile_groups(num_tiles, wave_size)):
+        tile = group_tile(lane, g, wave_size)
         slot_tile = sample_position * num_tiles + fx.min(tile, num_tiles - 1)
         on_tile = tile < num_tiles
         if staged:
@@ -770,21 +725,18 @@ class _ChainBuild(NamedTuple):
     geometry: LogitShards
     num_q_candidates: int
     block_verification: bool
-    timeline: bool
     fmt: LogitFormat
     finish: RenormBuildParams | None
 
 
-def _request_args(params, c: _ChainBuild) -> dict:
+def _request_args(params, build: _ChainBuild) -> dict:
     """The arguments each request of a filtered build reads (`_request`'s):
-    the kernel's ``params`` by name, those the build ``c`` never reads
-    fixed, so no request reads them."""
+    the kernel's ``params`` by name, those the build never reads fixed, so
+    no request reads them."""
     args = dict(params)
-    if c.geometry.num_vocab_shards == 1:
-        # One shard: no stride to read (`tile_read`, `logit_offset`).
-        args["vocab_shard_stride"] = 0
-    if not c.timeline:
-        args["timeline_ptr"] = 0
+    args["vocab_shard_stride"] = vocab_shard_stride_arg(
+        build.geometry, params["vocab_shard_stride"]
+    )
     return args
 
 
@@ -793,7 +745,7 @@ def _staged_slot_tiles(slots_per_req: int, num_tiles: int) -> int:
     sample position is known: every position's while the positions fit a
     wave's lanes, else none, the sample position's read once it is
     (`_tile_masses_at_sample_position`)."""
-    return slots_per_req * num_tiles if slots_per_req <= WAVE64 else 0
+    return slots_per_req * num_tiles if slots_per_req <= wave_of(None) else 0
 
 
 def _slot_loads(args, slot):
@@ -819,7 +771,7 @@ def _slot_loads(args, slot):
 def _slot_values(loads, is_draft_position, is_live_position):
     """`_slot_loads`' scalars, a draft's past the request's drafts and a
     live position's past its live ones read as none."""
-    x, argmax, px, qx, p_f_on_q_candidates, inv_z_f, m, floor_key = loads
+    x, argmax, px, qx, p_f_on_q_candidates, inv_z_f, row_max, floor_key = loads
 
     def each(values, live, none):
         return [v.select(value, none) for v, value in zip(live, values)]
@@ -831,31 +783,29 @@ def _slot_values(loads, is_draft_position, is_live_position):
         each(qx, is_draft_position, Float32(0.0)),
         each(p_f_on_q_candidates, is_draft_position, Float32(0.0)),
         each(inv_z_f, is_live_position, Float32(0.0)),
-        m,
+        row_max,
         floor_key,
     )
 
 
 @traced
-def _request(lds, args, c: _ChainBuild, request):
+def _request(lds, args, build: _ChainBuild, request):
     """Request ``request``'s chain (module doc), ``args`` the kernel's
     arguments by name (`_request_args`, else its parameters alone), read
     once at the kernel's entry, none per request; filtered, past its slots'
     finishes."""
-    slots_per_req = c.slots_per_req
-    num_q_candidates = c.num_q_candidates
+    slots_per_req = build.slots_per_req
+    num_q_candidates = build.num_q_candidates
     q_entries_per_thread = q_entries_per_thread_for(num_q_candidates)
-    geometry = c.geometry
-    num_tiles = geometry.tiles
+    geometry = build.geometry
+    num_tiles = geometry.num_tiles
     # The sampled tile's stored-id bitmap, an id a bit
     # (`residual_inverse_cdf_sampling`).
-    mark_words = geometry.tile // 32
+    num_bitmap_words = TILE // 32
     slot_tiles = _staged_slot_tiles(slots_per_req, num_tiles)
     tid = fx.thread_idx.x
-    lane = tid % 64
-    wave = tid // 64
-    timeline_ctx = (c.timeline, lds.stamps.ptr, tid)
-    stamp_begin(c.timeline, lds.stamps.ptr, tid, TIMELINE_STAMPS)
+    lane = tid % wave_of(None)
+    wave = tid // wave_of(None)
     # Every read that needs only the request goes out before any is used (a
     # use between two loads holds the second until the first returns): its
     # span first, which every position's choice below waits on (vmcnt
@@ -863,39 +813,41 @@ def _request(lds, args, c: _ChainBuild, request):
     # position's scalars and done word, a position a lane (`slot_lanes`:
     # each value below a list over the groups of a wave's lanes), and,
     # staged, every position's tile masses.
-    first_draft_token, draft_count = request_span(args["cu_num_draft_tokens"], request)
+    first_draft_token, num_draft_tokens = request_span(
+        args["cu_num_draft_tokens"], request
+    )
     position = slot_lanes(lane, slots_per_req)
     slot = [request * slots_per_req + fx.min(rs, slots_per_req - 1) for rs in position]
-    temp = ld_f32(args["temperatures"], request)
+    temperature = ld_f32(args["temperatures"], request)
     q_base = ld_i32(args["q_row_base"], request)
     noise_stream_id = ld_i32(args["noise_stream_ids"], request)
-    if const_expr(c.finish is not None):
+    if const_expr(build.finish is not None):
         done = [ld_i32(args["done"], s) for s in slot]
     slot_loads = _slot_loads(args, slot)
     masses = []
-    masses_src = (
+    survivor_mass_ptrs = (
         args["survivor_mass_ptr"],
         args["survivor_mass_on_q_candidates_ptr"],
     )
-    masses_src += (request * slots_per_req * num_tiles,)
+    first_slot_tile = request * slots_per_req * num_tiles
     if const_expr(slot_tiles > 0):
         masses = _load_tile_survivor_masses(
-            masses_src[:2], masses_src[2], slot_tiles, tid
+            survivor_mass_ptrs, first_slot_tile, slot_tiles, tid
         )
     q_ids = args["q_ids"]
     q_probs = args["q_probs"]
     p_at_q_candidates_ptr = args["p_at_q_candidates_ptr"]
-    temp = uniform_f32(temp)
-    scale = exp2_scale(temp)
+    temperature = uniform_f32(temperature)
+    scale = exp2_scale(temperature)
     q_base = uniform(q_base)
     noise_stream_offset = Int64(uniform(noise_stream_id)) * NOISE_STREAM_STRIDE
-    is_draft_position = [rs < draft_count for rs in position]
-    is_live_position = [rs <= draft_count for rs in position]
-    x, argmax, px, qx, p_f_on_q_candidates, inv_z_f, m, floor_key = _slot_values(
+    is_draft_position = [rs < num_draft_tokens for rs in position]
+    is_live_position = [rs <= num_draft_tokens for rs in position]
+    x, argmax, px, qx, p_f_on_q_candidates, inv_z_f, row_max, floor_key = _slot_values(
         slot_loads, is_draft_position, is_live_position
     )
     residual_on_q_candidates = [Float64(0.0) for _ in position]
-    if const_expr(c.finish is not None):
+    if const_expr(build.finish is not None):
         # A position the renorm left pending: its outputs read again once its
         # finisher wrote them (`pending_floor_queue`), its masses staged then.
         restaged = Int32(0)
@@ -908,27 +860,26 @@ def _request(lds, args, c: _ChainBuild, request):
             slot_loads = _slot_loads(args, slot)
             if const_expr(slot_tiles > 0):
                 again = _load_tile_survivor_masses(
-                    masses_src[:2], masses_src[2], slot_tiles, tid
+                    survivor_mass_ptrs, first_slot_tile, slot_tiles, tid
                 )
-            x, argmax, px, qx, p_f_on_q_candidates, inv_z_f, m, floor_key = (
+            x, argmax, px, qx, p_f_on_q_candidates, inv_z_f, row_max, floor_key = (
                 _slot_values(slot_loads, is_draft_position, is_live_position)
             )
             if const_expr(slot_tiles > 0):
-                _stage_tile_masses_in_lds(lds, again, slot_tiles, mark_words, tid)
+                _stage_tile_masses_in_lds(lds, again, slot_tiles, num_bitmap_words, tid)
                 restaged = Int32(1)
     sample_position = first_greedy_mismatch(
-        is_draft_position, x, argmax, position, draft_count
+        is_draft_position, x, argmax, position, num_draft_tokens
     )
     token = slot_readlane(argmax, sample_position)
-    stamp(*timeline_ctx, 1)
-    if temp > SAMPLER_EPS:
+    if temperature > SAMPLER_EPS:
         # A request without a live q reads q as 0: its first draft is
         # rejected and the residual is p_f itself.
         has_q = q_base >= 0
         q_candidate_count = [Int32(0) for _ in position]
         if has_q:
             q_slot = [
-                q_base + fx.min(rs, fx.max(draft_count - 1, 0)) for rs in position
+                q_base + fx.min(rs, fx.max(num_draft_tokens - 1, 0)) for rs in position
             ]
             stored_counts = [ld_i32(args["q_meta"], 2 * qs) for qs in q_slot]
             q_candidate_count = [
@@ -949,14 +900,13 @@ def _request(lds, args, c: _ChainBuild, request):
             for rs in position
         ]
         sample_position = first_rejected_draft(
-            is_draft_position, px, qx, accept_uniform, position, draft_count
+            is_draft_position, px, qx, accept_uniform, position, num_draft_tokens
         )
-        stamp(*timeline_ctx, 2)
         weight = Float32(1.0)
         # Whether the block rule summed the sample position's residual
         # mass (every draft past the first); else the sample sums it.
         residual_on_q_candidates_summed = fx.Boolean(False)
-        if const_expr(c.block_verification):
+        if const_expr(build.block_verification):
             sample_position, weight, residual_on_q_candidates = block_verify(
                 lds,
                 (
@@ -967,7 +917,7 @@ def _request(lds, args, c: _ChainBuild, request):
                     request * slots_per_req,
                 ),
                 (
-                    draft_count,
+                    num_draft_tokens,
                     px,
                     qx,
                     p_f_on_q_candidates,
@@ -988,11 +938,10 @@ def _request(lds, args, c: _ChainBuild, request):
         # scalar: no load is wrapped in a readfirstlane loop.
         sample_position = uniform(sample_position)
         sample_uniform = slot_readlane_f64(residual_uniform, sample_position)
-        if const_expr(c.block_verification):
+        if const_expr(build.block_verification):
             residual_on_q_candidates_summed = sample_position > 0
-        stamp(*timeline_ctx, 3)
         # The sample position's q, its entries below its count.
-        count = (sample_position < draft_count).select(
+        count = (sample_position < num_draft_tokens).select(
             slot_readlane(q_candidate_count, sample_position), Int32(0)
         )
         q_candidate_row = load_q_candidate_row(
@@ -1002,13 +951,14 @@ def _request(lds, args, c: _ChainBuild, request):
             has_q & (tid * q_entries_per_thread < count),
             (tid, q_entries_per_thread, num_q_candidates),
         )
-        if const_expr(c.finish is None):
-            _stage_tile_masses_in_lds(lds, masses, slot_tiles, mark_words, tid)
+        if const_expr(build.finish is None):
+            _stage_tile_masses_in_lds(lds, masses, slot_tiles, num_bitmap_words, tid)
         else:
             if restaged == 0:
-                _stage_tile_masses_in_lds(lds, masses, slot_tiles, mark_words, tid)
+                _stage_tile_masses_in_lds(
+                    lds, masses, slot_tiles, num_bitmap_words, tid
+                )
         gpu.barrier()
-        stamp(*timeline_ctx, 4)
         # The sample at the position it stops at, where that position is
         # sound.
         sample_inv_z_f = uniform_f32(slot_readlane(inv_z_f, sample_position))
@@ -1019,22 +969,26 @@ def _request(lds, args, c: _ChainBuild, request):
             )
             survivor_mass, survivor_mass_on_q_candidates = (
                 _tile_masses_at_sample_position(
-                    lds, (slot_tiles > 0, masses_src), sample_position, num_tiles, lane
+                    lds,
+                    (slot_tiles > 0, (*survivor_mass_ptrs, first_slot_tile)),
+                    sample_position,
+                    num_tiles,
+                    lane,
                 )
             )
             base = token_logits_base(
                 LogitsArgs(args["logits"], args["logits_stride"]),
                 verify_token_index(
-                    sample_position, request, first_draft_token, draft_count
+                    sample_position, request, first_draft_token, num_draft_tokens
                 ),
-                c.fmt,
+                build.fmt,
             )
             sampled_id = sample_residual_or_bonus_token(
                 lds,
                 weight,
                 (
                     slot_readlane(p_f_on_q_candidates, sample_position),
-                    uniform_f32(slot_readlane(m, sample_position)),
+                    uniform_f32(slot_readlane(row_max, sample_position)),
                     sample_inv_z_f,
                     uniform(slot_readlane(floor_key, sample_position)),
                     scale,
@@ -1048,10 +1002,8 @@ def _request(lds, args, c: _ChainBuild, request):
                     (base, args["vocab_shard_stride"]),
                 ),
                 sample_uniform,
-                (tid, lane, wave, q_entries_per_thread, geometry, c.fmt),
-                timeline_ctx,
+                (tid, lane, wave, q_entries_per_thread, geometry, build.fmt),
             )
-            stamp(*timeline_ctx, 7)
             token = (sampled_id < 0).select(token, sampled_id)
     for g in range_constexpr(len(position)):
         if (wave == 0) & (position[g] < slots_per_req):
@@ -1063,21 +1015,18 @@ def _request(lds, args, c: _ChainBuild, request):
                 request * slots_per_req + position[g],
             )
     if tid == 0:
-        anchor = verify_token_index(0, request, first_draft_token, draft_count)
-        r_v = rsrc(args["verify_outcome"])
+        anchor = verify_token_index(0, request, first_draft_token, num_draft_tokens)
+        verify_outcome_rsrc = rsrc(args["verify_outcome"])
         batch_size = args["batch_size"]
-        bo.buffer_store(sample_position, r_v, request)
-        bo.buffer_store(slots_per_req - 1 - sample_position, r_v, batch_size + request)
-        bo.buffer_store(anchor + sample_position, r_v, 2 * batch_size + request)
-    stamp(*timeline_ctx, 8)
-    stamp_flush(
-        c.timeline,
-        lds.stamps.ptr,
-        args["timeline_ptr"],
-        tid,
-        request,
-        TIMELINE_STAMPS,
-    )
+        bo.buffer_store(sample_position, verify_outcome_rsrc, request)
+        bo.buffer_store(
+            slots_per_req - 1 - sample_position,
+            verify_outcome_rsrc,
+            batch_size + request,
+        )
+        bo.buffer_store(
+            anchor + sample_position, verify_outcome_rsrc, 2 * batch_size + request
+        )
 
 
 @functools.cache
@@ -1086,23 +1035,25 @@ def _build(
     geometry: LogitShards,
     num_q_candidates: int,
     block_verification: bool,
-    timeline: bool,
     fmt: LogitFormat,
     filtered: bool,
     has_per_req_top_k: bool,
     has_per_req_top_p: bool,
-    id_words: int,
+    num_index_entry_words: int,
 ):
     """The chain of every request, a CTA each (filtered, the requests a
     request CTA takes, `chain_grid`), over logits of ``fmt``;
     ``filtered``, past them the helper CTAs that count the pending slots'
     floors and finish them under the renorm build of ``filtered`` ..
-    ``id_words`` (`renorm_build_params`)."""
+    ``num_index_entry_words`` (`renorm_build_params`)."""
     q_entries_per_thread = q_entries_per_thread_for(num_q_candidates)
     # The sampled tile's stored-id bitmap, an id a bit
     # (`residual_inverse_cdf_sampling`).
-    mark_words = geometry.tile // 32
-    slot_tiles = max(_staged_slot_tiles(slots_per_req, geometry.tiles), 1)
+    num_bitmap_words = TILE // 32
+    num_staged_mass_words = max(
+        _staged_slot_tiles(slots_per_req, geometry.num_tiles), 1
+    )
+    num_waves = cta_waves(wave_of(None))
     finish = None
     if filtered:
         finish = renorm_build_params(
@@ -1112,15 +1063,14 @@ def _build(
             filtered,
             has_per_req_top_k,
             has_per_req_top_p,
-            id_words,
+            num_index_entry_words,
             fmt,
         )
-    c = _ChainBuild(
+    build = _ChainBuild(
         slots_per_req,
         geometry,
         num_q_candidates,
         block_verification,
-        timeline,
         fmt,
         finish,
     )
@@ -1128,22 +1078,21 @@ def _build(
     @fx.struct
     class Smem:
         block_residual_sums: fx.Array[
-            Int64, mass_words(slots_per_req, q_entries_per_thread), 16
+            Int64,
+            num_block_residual_sum_words(slots_per_req, q_entries_per_thread),
+            16,
         ]
-        wave_totals: fx.Array[Int64, WAVES, 16]
-        wave_residual_sums: fx.Array[Int64, WAVES, 16]
-        first_last: fx.Array[Int32, 2 * WAVES, 16]
-        candidate_bitmap: fx.Array[Int32, mark_words, 16]
-        survivor_mass: fx.Array[Float32, slot_tiles, 16]
-        survivor_mass_on_q_candidates: fx.Array[Float32, slot_tiles, 16]
-        stamps: fx.Array[Int64, TIMELINE_STAMPS if timeline else 1, 16]
+        wave_totals: fx.Array[Int64, num_waves, 16]
+        wave_residual_sums: fx.Array[Int64, num_waves, 16]
+        first_last: fx.Array[Int32, 2 * num_waves, 16]
+        candidate_bitmap: fx.Array[Int32, num_bitmap_words, 16]
+        survivor_mass: fx.Array[Float32, num_staged_mass_words, 16]
+        survivor_mass_on_q_candidates: fx.Array[Float32, num_staged_mass_words, 16]
 
     @fx.struct
     class HelperSide:
-        renorm: renorm_smem(geometry)
-        helper: HelperSmem
-        if timeline:
-            stamps: fx.Array[Int64, HELPER_TIMELINE_STAMPS, 16]
+        renorm: renorm_smem(geometry, wave_of(None))
+        helper: helper_smem(wave_of(None))
 
     # A CTA is a request's or a helper, never both: their LDS one place.
     @fx.union
@@ -1153,16 +1102,14 @@ def _build(
 
     name = chain_speculative_sampling_symbol(
         slots_per_req,
-        geometry.num_vocab_shards,
-        geometry.vocab_shard_size,
+        geometry,
         num_q_candidates,
         block_verification,
-        timeline,
         fmt,
         filtered,
         has_per_req_top_k,
         has_per_req_top_p,
-        id_words,
+        num_index_entry_words,
     )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -1192,7 +1139,6 @@ def _build(
         vocab_shard_stride: Int32,
         step: Int32,
         batch_size: Int32,
-        timeline_ptr: Int64,
         top_k_ptr: Int64,
         top_k_val: Int32,
         top_p_ptr: Int64,
@@ -1205,13 +1151,13 @@ def _build(
         coarse_mass: Int64,
         floor_bin_ptr: Int64,
         n_above_ptr: Int64,
-        m_above_ptr: Int64,
+        mass_above_ptr: Int64,
         queue: Int64,
         coarse_done: Int64,
         done: Int64,
         sync: Int64,
         vocab_size: Int32,
-        request_ctas: Int32,
+        num_request_ctas: Int32,
     ):
         # Every argument by name, before any other local.
         got = locals()
@@ -1219,32 +1165,31 @@ def _build(
         params = {n: got[n] for n in fields}
         alloc = fx.SharedAllocator()
         if const_expr(finish is None):
-            _request(alloc.allocate(Smem).peek(), params, c, fx.block_idx.x)
+            _request(alloc.allocate(Smem).peek(), params, build, fx.block_idx.x)
         else:
             split = alloc.allocate(SplitSmem)
             renorm_lds = split.helper.renorm.peek()
-            helper_smem = split.helper.helper.peek()
             cta = fx.block_idx.x
-            if cta < request_ctas:
-                # The requests ``request_ctas`` apart (`chain_grid`), the
+            if cta < num_request_ctas:
+                # The requests ``num_request_ctas`` apart (`chain_grid`), the
                 # LDS of one free once every wave is past it; the arguments
                 # read once at the entry, the loop only using them.
-                request_args = _request_args(params, c)
+                request_args = _request_args(params, build)
                 request = cta
                 while request < batch_size:
-                    _request(split.request.peek(), request_args, c, request)
-                    request = request + request_ctas
+                    _request(split.request.peek(), request_args, build, request)
+                    request = request + num_request_ctas
                     if request < batch_size:
                         gpu.barrier()
             else:
-                helper = cta - request_ctas
+                helper = cta - num_request_ctas
                 named = {n: params[_RENORM_NAMES.get(n, n)] for n in RENORM_FINISH_ARGS}
                 kernel = renorm_context(fields, params, named, finish)
                 run_floor_helper_cta(
-                    helper_lds(helper_smem),
+                    helper_lds(split.helper.helper.peek()),
                     batch_size * slots_per_req,
                     helper,
-                    fx.grid_dim.x - request_ctas,
+                    fx.grid_dim.x - num_request_ctas,
                     lambda names: read_stage_args(kernel, names),
                     lambda s: finish_pending_slot(renorm_lds, s, kernel, finish),
                     HelperBuild(
@@ -1255,13 +1200,6 @@ def _build(
                         fx.thread_idx.x,
                         fmt,
                         pending_record_words(finish.num_q_candidates),
-                        (
-                            timeline,
-                            split.helper.peek().stamps.ptr if timeline else None,
-                            timeline_ptr,
-                            batch_size + helper,
-                            TIMELINE_STAMPS,
-                        ),
                     ),
                 )
 
@@ -1292,7 +1230,6 @@ def _build(
         vocab_shard_stride: Int32,
         step: Int32,
         batch_size: Int32,
-        timeline_ptr: Int64,
         top_k_ptr: Int64,
         top_k_val: Int32,
         top_p_ptr: Int64,
@@ -1305,14 +1242,14 @@ def _build(
         coarse_mass: Int64,
         floor_bin_ptr: Int64,
         n_above_ptr: Int64,
-        m_above_ptr: Int64,
+        mass_above_ptr: Int64,
         queue: Int64,
         coarse_done: Int64,
         done: Int64,
         sync: Int64,
         vocab_size: Int32,
-        request_ctas: Int32,
-        helpers: Int32,
+        num_request_ctas: Int32,
+        num_helper_ctas: Int32,
         stream: fx.Stream = _CURRENT_STREAM,
     ):
         chain_speculative_sampling_kernel(
@@ -1341,7 +1278,6 @@ def _build(
             vocab_shard_stride,
             step,
             batch_size,
-            timeline_ptr,
             top_k_ptr,
             top_k_val,
             top_p_ptr,
@@ -1354,21 +1290,23 @@ def _build(
             coarse_mass,
             floor_bin_ptr,
             n_above_ptr,
-            m_above_ptr,
+            mass_above_ptr,
             queue,
             coarse_done,
             done,
             sync,
             vocab_size,
-            request_ctas,
-        ).launch(grid=(request_ctas + helpers,), block=(THREADS,), stream=stream)
+            num_request_ctas,
+        ).launch(
+            grid=(num_request_ctas + num_helper_ctas,), block=(THREADS,), stream=stream
+        )
 
     if filtered:
         launch.compile_hints["waves_per_eu"] = HELPER_OCCUPANCY
     return launch
 
 
-def renormed_probs_kernel_args(renorm: RenormedProbs) -> tuple:
+def _renormed_probs_kernel_args(renorm: RenormedProbs) -> tuple:
     """The `RenormedProbs` fields the chain reads, in its arguments' order:
     named, so a field the renorm adds for another reader moves none of
     them."""
@@ -1400,65 +1338,65 @@ def chain_speculative_sampling_from_renorm(
     regions: RenormRegions,
     batch_size: int,
     block_verification: bool,
-    timeline: torch.Tensor | None = None,
-    helpers: int | None = None,
+    num_helper_ctas: int | None = None,
 ) -> None:
     """Launch the chain over the batch's ``batch_size`` requests (module
     doc), from the renorm's ``regions`` (``build`` its build), into the
     step's output tensors; ``layout`` the logits' and ``values`` the step's
-    (`ratio_verify`). Filtered, `chain_grid`'s request CTAs and its helpers,
-    or ``helpers`` of them (a test's). ``timeline`` (debug): a timeline
-    build, each request's `TIMELINE_STAMPS` stage stamps into it, then each
-    helper's `HELPER_TIMELINE_STAMPS` (`pending_floor_helper_ctas`), int64
-    ``[num_ctas, TIMELINE_STAMPS]``, a row a request, then a row a helper."""
+    (`ratio_verify`). Filtered, `chain_grid`'s request CTAs and its helper
+    CTAs, or ``num_helper_ctas`` of them (a test's)."""
     geometry = layout.geometry
     slots_per_req = build.slots_per_req
     num_q_candidates = build.num_q_candidates
     filtered = build.filters.filtered
-    assert timeline is None or timeline.shape[1:] == (TIMELINE_STAMPS,), timeline.shape
-    assert geometry.tile == TILE, geometry
+    assert geometry.tile_size == TILE, geometry
     if batch_size == 0:
         return
     # The finish's renorm build beyond the chain's own key: none compiled in
     # unfiltered.
-    filters = build.filters
-    finish = (
-        filters.filtered,
-        filters.has_per_req_top_k,
-        filters.has_per_req_top_p,
-        build.id_words,
-    )
+    finish = (False, False, False, 0)
+    if filtered:
+        renorm = renorm_build_params(*renorm_key(layout, build))
+        finish = (
+            renorm.filtered,
+            renorm.has_per_req_top_k,
+            renorm.has_per_req_top_p,
+            renorm.num_index_entry_words,
+        )
     launch = _build(
         slots_per_req,
         geometry,
         num_q_candidates,
         block_verification,
-        timeline is not None,
         layout.fmt,
-        *(finish if filtered else (False, False, False, 0)),
+        *finish,
     )
-    arg = VerifyArg
     args = (
         *step_args(
             values,
-            arg.OUTPUT_TOKEN_IDS,
-            arg.VERIFY_OUTCOME,
-            arg.CU_NUM_DRAFT_TOKENS,
-            arg.LOGITS,
+            VerifyArg.OUTPUT_TOKEN_IDS,
+            VerifyArg.VERIFY_OUTCOME,
+            VerifyArg.CU_NUM_DRAFT_TOKENS,
+            VerifyArg.LOGITS,
         ),
         layout.logits_stride,
-        *step_args(values, arg.TEMPERATURES, arg.NOISE_STREAM_IDS),
-        *(t.data_ptr() for t in renormed_probs_kernel_args(regions.renorm)),
-        *step_args(values, arg.Q_IDS, arg.Q_PROBS, arg.Q_META, arg.Q_ROW_BASE),
-        *step_args(values, arg.VOCAB_SHARD_STRIDE, arg.STEP),
-        batch_size,
-        0 if timeline is None else timeline.data_ptr(),
+        *step_args(values, VerifyArg.TEMPERATURES, VerifyArg.NOISE_STREAM_IDS),
+        *(t.data_ptr() for t in _renormed_probs_kernel_args(regions.renorm)),
         *step_args(
             values,
-            arg.TOP_K_PTR,
-            arg.TOP_K_VAL,
-            arg.TOP_P_PTR,
-            arg.TOP_P_VAL,
+            VerifyArg.Q_IDS,
+            VerifyArg.Q_PROBS,
+            VerifyArg.Q_META,
+            VerifyArg.Q_ROW_BASE,
+        ),
+        *step_args(values, VerifyArg.VOCAB_SHARD_STRIDE, VerifyArg.STEP),
+        batch_size,
+        *step_args(
+            values,
+            VerifyArg.TOP_K_PTR,
+            VerifyArg.TOP_K_VAL,
+            VerifyArg.TOP_P_PTR,
+            VerifyArg.TOP_P_VAL,
         ),
         regions.stats.tile_max.data_ptr(),
         regions.stats.counts.data_ptr(),
@@ -1469,22 +1407,25 @@ def chain_speculative_sampling_from_renorm(
         geometry.vocab_size,
     )
     stream = torch.cuda.current_stream()
-    request_ctas = batch_size
+    num_request_ctas = batch_size
     if not filtered:
-        helpers = 0
+        num_helper_ctas = 0
     else:
         # The build's CTAs a CU, compiled with no helpers.
         ctas_per_cu = launcher_ctas_per_cu(
             launch, (*launch_replay.plain_values(args), 0, 0, stream)
         )
-        request_ctas, most = chain_grid(
+        num_request_ctas, max_helper_ctas = chain_grid(
             batch_size,
             batch_size * slots_per_req,
-            geometry.tiles,
+            geometry.num_tiles,
             ctas_per_cu,
             compute_units(layout.device),
         )
-        helpers = most if helpers is None else helpers
-        assert 0 < helpers <= most, (helpers, most)
-    assert timeline is None or len(timeline) >= batch_size + helpers, len(timeline)
-    launch_replay.launch(launch, *args, request_ctas, helpers, stream)
+        if num_helper_ctas is None:
+            num_helper_ctas = max_helper_ctas
+        assert 0 < num_helper_ctas <= max_helper_ctas, (
+            num_helper_ctas,
+            max_helper_ctas,
+        )
+    launch_replay.launch(launch, *args, num_request_ctas, num_helper_ctas, stream)

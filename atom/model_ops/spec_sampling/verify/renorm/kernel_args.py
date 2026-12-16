@@ -15,8 +15,9 @@ from atom.mono.device.kernargs import stage_args
 
 #: A slot's token logits (`logits.slot_span_and_logits_base`).
 LOGIT_ARGS = ("cu_num_draft_tokens", *LogitsArgs._fields)
-#: A slot's logits, sampling and tile statistics (`renorm_slot`'s head).
-#: A pending slot's finish reads none of them: its record holds them.
+#: A slot's logits, sampling, tile statistics and its request's stored q's
+#: row base (`renorm_slot`'s head). A pending slot's finish reads none of
+#: them: its record holds them.
 SLOT_INPUT_ARGS = (
     *LOGIT_ARGS,
     "input_ids",
@@ -24,6 +25,7 @@ SLOT_INPUT_ARGS = (
     "tile_max_ptr",
     "tile_argmax_ptr",
     "tile_exp_sum_ptr",
+    "q_row_base",
     "draft_token_out",
     "argmax_out",
     "vocab_size",
@@ -32,7 +34,12 @@ FILTER_ARGS = FilterArgs._fields
 #: A sampled slot's floor: its filters and window counts.
 FLOOR_ARGS = (*FILTER_ARGS, "counts_ptr")
 #: A finish's reads of its floor counts (`pending_floor_helper_ctas`).
-FLOOR_BIN_ARGS = ("floor_bin_ptr", "n_above_ptr", "m_above_ptr", "survivor_mass_out")
+FLOOR_BIN_ARGS = (
+    "floor_bin_ptr",
+    "n_above_ptr",
+    "mass_above_ptr",
+    "survivor_mass_out",
+)
 #: A pending slot's finish (`finish_pending_slot`): its record, its max and
 #: its floor counts, read in one batch.
 PENDING_FINISH_ARGS = ("pending_record", "row_max_out", *FLOOR_BIN_ARGS, "counts_ptr")
@@ -57,9 +64,9 @@ RENORM_OUTPUT_ARGS = (
     "survivor_mass_on_q_candidates_out",
     "q_candidate_count_out",
 )
-#: A draft slot's stored q as far as `q_candidates.load_q_candidates` reads
-#: it.
-Q_READ_ARGS = ("q_ids", "q_probs", "q_meta", "q_row_base")
+#: A draft slot's stored q as far as `q_candidates.issue_q_candidate_loads` reads
+#: it past its request's row base (`SLOT_INPUT_ARGS`').
+Q_READ_ARGS = ("q_ids", "q_probs", "q_meta")
 #: A pending slot's finish (`finish_pending_slot`): the ids and
 #: probabilities its record locates, and p_at.
 Q_ARGS = ("q_ids", "q_probs", "p_at_q_candidates_out")
@@ -88,7 +95,7 @@ HELPER_FINE_ARGS = (
     "survivor_mass_out",
     "floor_bin_ptr",
     "n_above_ptr",
-    "m_above_ptr",
+    "mass_above_ptr",
     *FILTER_ARGS,
     "counts_ptr",
     "tile_max_ptr",

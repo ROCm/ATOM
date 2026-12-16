@@ -3,12 +3,13 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """The layout every launch of the ratio verify (`ratio_verify`) shares: how
 a row is cut into tiles, how a wave's lanes hold a row's tiles (a tile a
-lane, in groups of `WAVE_TILES`: `tile_groups`, `group_tiles`,
-`tile_reduce_lanes`), a CTA's threads, and the units a mass is counted in
-(`mass_frac_bits`); the element format of its logits (`LogitFormat`,
-`logit_format`); who counts a filtered verify's pending floors
-(`FloorRoute`, `floor_route`), the grid of the launch they run in
-(`chain_grid`) and a pending slot's record (`PendingRecord`,
+lane, in groups of a wave's lanes: `tile_groups`, `group_tiles`,
+`tile_reduce_lanes`, `group_pick`; every one of them takes the target's wave size, 64 on
+gfx9 and 32 on gfx12), a CTA's threads and waves (`cta_waves`), and the
+units a mass is counted in (`mass_frac_bits`); the element format of its
+logits (`LogitFormat`,
+`logit_format`); the grid of the launch that counts a filtered verify's
+pending floors (`chain_grid`) and a pending slot's record (`PendingRecord`,
 `pending_record_words`); and the fixed device scratch its work regions
 are carved from (`Region`, `scratch_buffer`, `carve_scratch_regions`).
 Importable without FlyDSL.
@@ -50,15 +51,8 @@ TILE = 4096
 WINDOW = 512
 #: Threads of a CTA.
 THREADS = 256
-#: Lanes a wave.
-LANES = 64
-WAVES = THREADS // LANES
 #: Consecutive ids each thread holds of a tile a CTA reads whole.
 IDS_PER_THREAD = TILE // THREADS
-#: Tiles a group holds, a wave64 lane each: the renorm and the chain hold
-#: a row's tile c in lane ``c % WAVE_TILES`` of its group ``c //
-#: WAVE_TILES``.
-WAVE_TILES = 64
 #: No id: above every id, the identity of a minimum over ids.
 NO_ID = 2**31 - 1
 #: Fraction bits of a fixed-point mass
@@ -70,14 +64,21 @@ MASS_FRAC_BITS = 40
 ROW_MASS_BITS = 62
 
 
-def tile_groups(num_tiles: int) -> int:
-    """Groups of `WAVE_TILES` a row of ``num_tiles`` tiles is held in."""
-    return -(-num_tiles // WAVE_TILES)
+def cta_waves(wave_size: int) -> int:
+    """Waves of a CTA of ``wave_size``-lane waves."""
+    return THREADS // wave_size
 
 
-def group_tiles(num_tiles: int, group: int) -> int:
+def tile_groups(num_tiles: int, wave_size: int) -> int:
+    """Groups a row of ``num_tiles`` tiles is held in, a tile a lane of a
+    ``wave_size``-lane wave: the renorm and the chain hold a row's tile c in
+    lane ``c % wave_size`` of its group ``c // wave_size``."""
+    return -(-num_tiles // wave_size)
+
+
+def group_tiles(num_tiles: int, group: int, wave_size: int) -> int:
     """Tiles group ``group`` of a row of ``num_tiles`` holds."""
-    return min(WAVE_TILES, num_tiles - group * WAVE_TILES)
+    return min(wave_size, num_tiles - group * wave_size)
 
 
 def q_entries_per_thread_for(num_q_candidates: int) -> int:
@@ -113,11 +114,12 @@ class PendingRecord(enum.IntEnum):
     TOP_P = 3
     #: Its request's drafts: the slot is a draft slot below them.
     DRAFTS = 4
-    #: A draft slot's draft id and its logit (fp32).
+    #: A draft slot's draft id and its logit (fp32); a slot without a draft
+    #: holds input entry 0's id and logit 0, which its finish does not read.
     DRAFT = 5
     DRAFT_LOGIT = 6
     #: Its stored q's row (-1: none) and entries
-    #: (`renorm.q_candidates.load_q_candidates`).
+    #: (`renorm.q_candidates.gather_q_candidate_logits`).
     Q_ROW = 7
     Q_COUNT = 8
 
@@ -132,37 +134,37 @@ def pending_record_words(num_q_candidates: int) -> int:
     """Int32 words of a pending slot's record (`PendingRecord`) over a
     stored q of ``num_q_candidates``: its head, then every thread's share of
     the q's logits, ``4 * (16 + 256 * q_entries_per_thread_for(num_q_candidates))``
-    bytes a slot (4160 at 1024 q candidates)."""
+    bytes a slot."""
     return PENDING_RECORD_HEAD + THREADS * q_entries_per_thread_for(num_q_candidates)
 
 
-def tile_reduce_lanes(num_tiles: int) -> int:
+def tile_reduce_lanes(num_tiles: int, wave_size: int) -> int:
     """Lanes each group of a row's per-tile sums is reduce-scattered over, a
     tile a lane: the power of two `lane_reduce_scatter` halves down from, at
-    or past ``num_tiles`` for a row of one group, a wave's `WAVE_TILES` in
+    or past ``num_tiles`` for a row of one group, a wave's ``wave_size`` in
     every group of a wider row (its last group's too: one lane a tile in
     every group, so every group's sums are stored and read at one
     address)."""
-    return 1 << (min(num_tiles, WAVE_TILES) - 1).bit_length()
+    return 1 << (min(num_tiles, wave_size) - 1).bit_length()
 
 
-def group_span(num_tiles: int) -> int:
+def group_span(num_tiles: int, wave_size: int) -> int:
     """Tiles a row's groups span, each its `tile_reduce_lanes`:
     `tile_reduce_lanes` itself for a row of one group."""
-    return tile_groups(num_tiles) * tile_reduce_lanes(num_tiles)
+    return tile_groups(num_tiles, wave_size) * tile_reduce_lanes(num_tiles, wave_size)
 
 
-def group_tile(lane, group: int):
+def group_tile(lane, group: int, wave_size: int):
     """The tile ``lane`` holds in group ``group``: the lane itself in the
     first group."""
-    return lane if group == 0 else lane + group * WAVE_TILES
+    return lane if group == 0 else lane + group * wave_size
 
 
-def wave_tile_words(num_tiles: int) -> int:
+def wave_tile_words(num_tiles: int, wave_size: int) -> int:
     """Words of a CTA's per-wave sums of each tile of a row (`at_group`):
-    group g's from word ``g * WAVES * WAVE_TILES``, a wave the row's
+    group g's from word ``g * THREADS``, a wave the row's
     `tile_reduce_lanes` words of each."""
-    return WAVES * group_span(num_tiles)
+    return cta_waves(wave_size) * group_span(num_tiles, wave_size)
 
 
 def fold_groups(op, values):
@@ -174,9 +176,26 @@ def fold_groups(op, values):
     return out
 
 
+def group_pick(read, values, at, wave_size: int):
+    """``read(group value, lane)`` of the wave-uniform position ``at`` of a
+    value held a lane a position, in groups of ``wave_size`` lanes
+    (``values``, a group each): each group's lane read (typed as the value),
+    then ``at``'s group's taken; the one group's read for a row of one
+    group."""
+    if len(values) == 1:
+        return read(values[0], at)
+    lane = at % wave_size
+    held = read(values[0], lane)
+    for g in range(1, len(values)):
+        held = (at >= wave_size * g).select(read(values[g], lane), held)
+    return held
+
+
 def at_group(ptr, group: int):
-    """Group ``group``'s first word of a `wave_tile_words` region at ``ptr``."""
-    return ptr if group == 0 else ptr + group * WAVES * WAVE_TILES
+    """Group ``group``'s first word of a `wave_tile_words` region at ``ptr``:
+    every wave a tile a lane of each group before it, `THREADS` words a
+    group."""
+    return ptr if group == 0 else ptr + group * THREADS
 
 
 def mass_frac_bits(vocab_size: int) -> int:
@@ -227,23 +246,6 @@ def logit_format(dtype: torch.dtype) -> LogitFormat:
     dtypes an LM head emits."""
     assert dtype in _FORMATS, f"verify logits are bf16, fp16 or fp32, not {dtype}"
     return _FORMATS[dtype]
-
-
-class FloorRoute(enum.Enum):
-    """Who counts a verify's pending floors; the value is its build key's
-    code."""
-
-    #: No filter: no slot has a floor to find.
-    UNFILTERED = "u"
-    #: The chain launch's helper CTAs, past its request CTAs
-    #: (`renorm.pending_floor_helper_ctas`); the one completing a slot's fine
-    #: count finishes it, and the request CTA reading the slot waits for that.
-    CHAIN_HELPERS = "c"
-
-
-def floor_route(filtered: bool) -> FloorRoute:
-    """The route of a verify, ``filtered`` or not."""
-    return FloorRoute.CHAIN_HELPERS if filtered else FloorRoute.UNFILTERED
 
 
 def chain_grid(

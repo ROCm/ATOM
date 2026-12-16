@@ -29,7 +29,7 @@ from flydsl.expr.typing import Int32, Int64
 from spec_lossless_reference import (
     DEV,
     MARKOV_RANK,
-    VOCAB,
+    VOCAB_SIZE,
     P,
     Q,
     draft_args,
@@ -67,13 +67,12 @@ from atom.model_ops.spec_sampling.verify.chain_speculative_sampling_from_renorm 
 )
 from atom.model_ops.spec_sampling.verify.layout import (
     TILE,
-    WAVE_TILES,
     logit_format,
     tile_groups,
 )
 from atom.model_ops.spec_sampling.verify.pending_floor_queue import (
-    QUEUE_PARTS,
     queue_part_capacity,
+    queue_parts,
     queued_count_word,
 )
 from atom.model_ops.spec_sampling.verify.ratio_verify import (
@@ -87,6 +86,7 @@ from atom.model_ops.spec_sampling.verify.renorm import (
 from atom.model_ops.spec_sampling.verify.renorm.pending_floor_helper_ctas import (
     HELPER_OCCUPANCY,
 )
+from atom.mono.device import target
 from atom.mono.device.ops import i64_of, i64_words, kernel_symbol, ld_i32, rsrc
 from atom.mono.runtime.code_objects import compute_units
 from atom.sampling_params import SAMPLER_EPS
@@ -137,7 +137,7 @@ def test_the_emitted_token_follows_p_across_vocab_tiles():
     accept before them would not."""
     torch.manual_seed(91)
     n = 40000
-    p, q = sparse(VOCAB, P), sparse(VOCAB, Q)
+    p, q = sparse(VOCAB_SIZE, P), sparse(VOCAB_SIZE, Q)
     drafts = sample_ids(q, 2 * n)
     out, (accepted, _, _) = verify(
         **verify_batch(drafts, 2, p.log().expand(2 * n, -1), torch.ones(n, device=DEV)),
@@ -145,11 +145,11 @@ def test_the_emitted_token_follows_p_across_vocab_tiles():
         step=5,
     )
     p = bf16_p(p)
-    freq = torch.bincount(out[:, 0].long(), minlength=VOCAB).float() / n
+    freq = torch.bincount(out[:, 0].long(), minlength=VOCAB_SIZE).float() / n
     torch.testing.assert_close(freq, p, rtol=0, atol=0.01)
     reached = out[accepted >= 1, 1].long()
     assert (reached >= 0).all()
-    freq = torch.bincount(reached, minlength=VOCAB).float() / reached.numel()
+    freq = torch.bincount(reached, minlength=VOCAB_SIZE).float() / reached.numel()
     torch.testing.assert_close(freq, p, rtol=0, atol=0.015)
     # Accepted at the rate sum min(p, q).
     rate = torch.minimum(p, q).sum().item()
@@ -160,7 +160,7 @@ def test_a_residual_sample_never_lands_on_an_id_without_residual_mass():
     """Holds for every coin: a rejection's replacement has p > q."""
     torch.manual_seed(17)
     n = 20000
-    p, q = sparse(VOCAB, P), sparse(VOCAB, Q)
+    p, q = sparse(VOCAB_SIZE, P), sparse(VOCAB_SIZE, Q)
     drafts = sample_ids(q, n)
     out, (accepted, _, _) = verify(
         **verify_batch(drafts, 1, p.log().expand(n, -1), torch.ones(n, device=DEV)),
@@ -180,7 +180,7 @@ def test_a_residual_without_mass_falls_back_to_p():
     p rather than land on a fixed id."""
     torch.manual_seed(29)
     n = 30000
-    p = sparse(VOCAB, P)
+    p = sparse(VOCAB_SIZE, P)
     drafts = torch.full((n,), 7, dtype=torch.int32, device=DEV)
     out, (accepted, _, _) = verify(
         **verify_batch(drafts, 1, p.log().expand(n, -1), torch.ones(n, device=DEV)),
@@ -188,7 +188,7 @@ def test_a_residual_without_mass_falls_back_to_p():
         step=8,
     )
     assert (accepted == 0).all()
-    freq = torch.bincount(out[:, 0].long(), minlength=VOCAB).float() / n
+    freq = torch.bincount(out[:, 0].long(), minlength=VOCAB_SIZE).float() / n
     torch.testing.assert_close(freq, bf16_p(p), rtol=0, atol=0.01)
 
 
@@ -200,12 +200,12 @@ def test_a_row_without_a_finite_z_emits_its_argmax_not_id_0():
     n = 64
     hot = TILE + 7
     torch.manual_seed(37)
-    logits = torch.randn(2, VOCAB, device=DEV)
+    logits = torch.randn(2, VOCAB_SIZE, device=DEV)
     logits[:, 0] = -30.0
     logits[0, hot] = float("inf")
     logits[1, hot] = 10.0
     logits[1, 20] = float("nan")
-    q = sparse(VOCAB, {3: 0.5, 11: 0.5})
+    q = sparse(VOCAB_SIZE, {3: 0.5, 11: 0.5})
     drafts = sample_ids(q, 2 * n)
     out, (accepted, _, _) = verify(
         **verify_batch(drafts, 1, logits.repeat(n, 1), torch.ones(2 * n, device=DEV)),
@@ -220,7 +220,7 @@ def test_a_row_without_a_finite_z_emits_its_argmax_not_id_0():
 def test_a_request_without_q_rejects_and_samples_from_p(block):
     torch.manual_seed(23)
     n = 30000
-    p, q = sparse(VOCAB, P), sparse(VOCAB, Q)
+    p, q = sparse(VOCAB_SIZE, P), sparse(VOCAB_SIZE, Q)
     drafts = sample_ids(p, n * 2)  # even drafts p itself would accept, given q
     out, (accepted, _, _) = verify(
         **verify_batch(
@@ -236,7 +236,7 @@ def test_a_request_without_q_rejects_and_samples_from_p(block):
     )
     assert (accepted == 0).all()
     assert (out[:, 1:] == -1).all()
-    freq = torch.bincount(out[:, 0].long(), minlength=VOCAB).float() / n
+    freq = torch.bincount(out[:, 0].long(), minlength=VOCAB_SIZE).float() / n
     torch.testing.assert_close(freq, bf16_p(p), rtol=0, atol=0.01)
 
 
@@ -246,20 +246,25 @@ _COLD_NATS = 40.0
 #: The vocab of the reference test's row of one group of tiles, and the hot
 #: ids of its wider rows.
 _DENSE_VOCAB = 2 * TILE + 500
+#: The device's wave, which the verify kernels are traced for: a tile group
+#: its lanes' tiles (`layout.tile_groups`).
+_WAVE_SIZE = target.wave_size()
+#: The ids of a group of tiles.
+_GROUP_IDS = _WAVE_SIZE * TILE
 
 
-def _hot_ids(rows, vocab_size, hot):
+def _hot_ids(num_tokens, vocab_size, hot):
     """A list a tile group (`tile_groups`) of each row's random ids in it,
-    as many in each ([rows, k]): ``hot`` over the groups, at most the last
+    as many in each ((num_tokens, k)): ``hot`` over the groups, at most the last
     (narrowest) group's ids; ``hot`` None, no list."""
     if hot is None:
         return []
-    group_ids = WAVE_TILES * TILE
-    groups = tile_groups(-(-vocab_size // TILE))
+    group_ids = _GROUP_IDS
+    groups = tile_groups(-(-vocab_size // TILE), _WAVE_SIZE)
     k = min(hot // groups, vocab_size - (groups - 1) * group_ids)
     return [
         g * group_ids
-        + torch.rand(rows, min(group_ids, vocab_size - g * group_ids), device=DEV)
+        + torch.rand(num_tokens, min(group_ids, vocab_size - g * group_ids), device=DEV)
         .topk(k, -1)
         .indices
         for g in range(groups)
@@ -278,7 +283,7 @@ def _mirrored(x, hot_ids, cold):
     return x
 
 
-def _drafted(batch_n, num_spec_steps, vocab_size, support, seed, hot=None):
+def _drafted(batch_size, num_spec_steps, vocab_size, support, seed, hot=None):
     """``(logits, q rows, drafts)``: q each row's top ``support`` of random
     logits, the drafts sampled from it, the target near it. ``hot``: a row's
     mass on about that many random ids (`_hot_ids`), each tile group the
@@ -287,7 +292,7 @@ def _drafted(batch_n, num_spec_steps, vocab_size, support, seed, hot=None):
     a top-p set takes every group's copies of its values alike; the rest
     `_COLD_NATS` below. None, on every id."""
     torch.manual_seed(seed)
-    rows = batch_n * num_spec_steps
+    rows = batch_size * num_spec_steps
     hot_ids = _hot_ids(rows, vocab_size, hot)
     q_logits = _mirrored(
         torch.randn(rows, vocab_size, device=DEV) * 2, hot_ids, _COLD_NATS
@@ -302,18 +307,18 @@ def _drafted(batch_n, num_spec_steps, vocab_size, support, seed, hot=None):
 def test_q_is_read_through_the_row_base_not_the_batch_position():
     """Scattered blocks give exactly the flat layout's answer: same uniforms
     (keyed by the request's position, not its batch slot), same q values."""
-    batch_n, num_spec_steps, vocab_size = 64, 3, 1500
-    logits, q_rows, drafts = _drafted(batch_n, num_spec_steps, vocab_size, 200, 31)
-    temps = torch.full((batch_n,), 0.9, device=DEV)
+    batch_size, num_spec_steps, vocab_size = 64, 3, 1500
+    logits, q_rows, drafts = _drafted(batch_size, num_spec_steps, vocab_size, 200, 31)
+    temps = torch.full((batch_size,), 0.9, device=DEV)
     args = verify_batch(drafts, num_spec_steps, logits, temps)
     flat = draft_q(q_rows, drafts)
     flat_out, flat_verify_outcome = verify(**args, q=flat, step=9)
-    slots = torch.randperm(2 * batch_n, device=DEV)[:batch_n]
-    store = empty_store(2 * batch_n * num_spec_steps, flat.ids.shape[1])
+    slots = torch.randperm(2 * batch_size, device=DEV)[:batch_size]
+    store = empty_store(2 * batch_size * num_spec_steps, flat.ids.shape[1])
     base = (slots * num_spec_steps).to(torch.int32)
     for k in range(num_spec_steps):
         for dst, src in zip(store, flat):
-            dst[base.long() + k] = src.view(batch_n, num_spec_steps, -1)[:, k]
+            dst[base.long() + k] = src.view(batch_size, num_spec_steps, -1)[:, k]
     args["q_row_base"] = base
     out, verify_outcome = verify(**args, q=store, step=9)
     assert torch.equal(out, flat_out) and torch.equal(
@@ -328,13 +333,13 @@ def test_a_reused_scratch_verifies_exactly_what_a_fresh_one_does(filters):
     written. The sync words are the launches' hand-off state, carried from
     one verify to the next by design (`VerifyScratch.parity`), so they are
     left as the last verify left them."""
-    batch_n, num_spec_steps, vocab_size = 48, 5, 3000
-    logits, q_rows, drafts = _drafted(batch_n, num_spec_steps, vocab_size, 200, 43)
-    temps = torch.ones(batch_n, device=DEV)
+    batch_size, num_spec_steps, vocab_size = 48, 5, 3000
+    logits, q_rows, drafts = _drafted(batch_size, num_spec_steps, vocab_size, 200, 43)
+    temps = torch.ones(batch_size, device=DEV)
     temps[::4] = SAMPLER_EPS
-    top_ks = torch.randint(1, 300, (batch_n,), device=DEV, dtype=torch.int32)
+    top_ks = torch.randint(1, 300, (batch_size,), device=DEV, dtype=torch.int32)
     top_ks[1::5] = -1
-    top_ps = torch.rand(batch_n, device=DEV) * 0.9 + 0.05
+    top_ps = torch.rand(batch_size, device=DEV) * 0.9 + 0.05
     top_ps[2::5] = 1.0
     ks, ps = {
         "none": (None, None),
@@ -421,28 +426,30 @@ def test_the_startup_warmup_builds_every_variant_a_serving_verify_launches(
     batches = (5, max_bs)
     # Every kind of top-k beside every kind of top-p.
     cases = [
-        (batch_n, k, p)
-        for batch_n in batches
-        for k in (None, 20, 300, top_ks[:batch_n])
-        for p in (None, 0.8, 1.0, top_ps[:batch_n])
+        (batch_size, k, p)
+        for batch_size in batches
+        for k in (None, 20, 300, top_ks[:batch_size])
+        for p in (None, 0.8, 1.0, top_ps[:batch_size])
     ]
     drafts = {
-        batch_n: _drafted(batch_n, num_spec_steps, vocab_size, 200, 53)[2]
-        for batch_n in batches
+        batch_size: _drafted(batch_size, num_spec_steps, vocab_size, 200, 53)[2]
+        for batch_size in batches
     }
-    for batch_n, top_ks_form, top_ps_form in cases:
-        logits = torch.randn(batch_n * num_spec_steps, vocab_size, device=DEV)
+    for batch_size, top_ks_form, top_ps_form in cases:
+        logits = torch.randn(batch_size * num_spec_steps, vocab_size, device=DEV)
         args = verify_batch(
-            drafts[batch_n],
+            drafts[batch_size],
             num_spec_steps,
             logits,
-            torch.ones(max_bs, device=DEV)[:batch_n],
-            row_base=torch.arange(batch_n, device=DEV, dtype=torch.int32)
+            torch.ones(max_bs, device=DEV)[:batch_size],
+            row_base=torch.arange(batch_size, device=DEV, dtype=torch.int32)
             * num_spec_steps,
             scratch=scratch,
             dtype=dtype,
         )
-        args["noise_stream_ids"] = torch.arange(batch_n, device=DEV, dtype=torch.int32)
+        args["noise_stream_ids"] = torch.arange(
+            batch_size, device=DEV, dtype=torch.int32
+        )
         verify(
             **args,
             q=store,
@@ -458,9 +465,11 @@ def test_the_startup_warmup_builds_every_variant_a_serving_verify_launches(
 
 def test_the_same_key_gives_the_same_verdict():
     """What keeps TP ranks in agreement without exchanging coins."""
-    batch_n, num_spec_steps, vocab_size = 128, 4, 1500
-    logits, q_rows, drafts = _drafted(batch_n, num_spec_steps, vocab_size, 200, 37)
-    args = verify_batch(drafts, num_spec_steps, logits, torch.ones(batch_n, device=DEV))
+    batch_size, num_spec_steps, vocab_size = 128, 4, 1500
+    logits, q_rows, drafts = _drafted(batch_size, num_spec_steps, vocab_size, 200, 37)
+    args = verify_batch(
+        drafts, num_spec_steps, logits, torch.ones(batch_size, device=DEV)
+    )
     q = draft_q(q_rows, drafts)
     a = verify(**args, q=q, step=40)
     b = verify(**args, q=q, step=40)
@@ -496,11 +505,11 @@ def test_a_greedy_row_is_exact_match_whatever_its_batch_mates(draft_first):
         assert ref_out[0, 0].item() == low
 
     # The same request among sampled ones, at several positions and keys.
-    sampled_n = 7
-    for slot in (0, 3, sampled_n):
+    num_sampled_requests = 7
+    for slot in (0, 3, num_sampled_requests):
         for step in range(5):
             others = torch.randint(
-                0, vocab_size, (sampled_n * num_spec_steps,), device=DEV
+                0, vocab_size, (num_sampled_requests * num_spec_steps,), device=DEV
             )
             drafts = torch.cat(
                 (
@@ -516,11 +525,13 @@ def test_a_greedy_row_is_exact_match_whatever_its_batch_mates(draft_first):
                     ),
                     greedy_logits,
                     torch.randn(
-                        (sampled_n - slot) * num_spec_steps, vocab_size, device=DEV
+                        (num_sampled_requests - slot) * num_spec_steps,
+                        vocab_size,
+                        device=DEV,
                     ).to(torch.bfloat16),
                 )
             )
-            temps = torch.ones(sampled_n + 1, device=DEV)
+            temps = torch.ones(num_sampled_requests + 1, device=DEV)
             temps[slot] = SAMPLER_EPS
             # q = p for the greedy row too, the case the ratio rule gets wrong.
             q = torch.softmax(logits.float(), -1)
@@ -640,13 +651,13 @@ def test_the_reference_uniforms_are_the_verifys_bit_for_bit(step, purpose):
 
 
 def _groups_held(logits, top_ps, num_spec_steps):
-    """[rows, groups] bool: whether each tile group (`tile_groups`) of a row
+    """(num_tokens, num_groups) bool: whether each tile group (`tile_groups`) of a row
     of ``logits`` (`_drafted`'s, ``hot`` given) holds one of its hot ids
     and, with ``top_ps`` (a request's, over its ``num_spec_steps`` rows), an id of
     its top-p set at temperature 1 below 1: every id at or above the value
     the set's sorted prefix ends on, ties kept alike."""
-    group_ids = WAVE_TILES * TILE
-    groups = tile_groups(-(-logits.shape[1] // TILE))
+    group_ids = _GROUP_IDS
+    groups = tile_groups(-(-logits.shape[1] // TILE), _WAVE_SIZE)
     group = torch.arange(logits.shape[1], device=logits.device) // group_ids
     values = logits.float()
     held = values > -_COLD_NATS / 2
@@ -679,9 +690,9 @@ def _reach(logits, drafts, num_spec_steps):
     to a position, the positions spread evenly over the block, so requests
     stop at every depth of it; -> whether each draft row is so reached (the
     rows a test's own rejections must leave alone)."""
-    batch_n = drafts.numel() // num_spec_steps
+    batch_size = drafts.numel() // num_spec_steps
     reached = torch.zeros(drafts.numel(), dtype=torch.bool, device=DEV)
-    evens = range(0, batch_n, 2)
+    evens = range(0, batch_size, 2)
     for k, b in enumerate(evens):
         reach = k * (num_spec_steps + 1) // len(evens)
         rows = torch.arange(b * num_spec_steps, b * num_spec_steps + reach, device=DEV)
@@ -705,7 +716,7 @@ def _unreached(start, step, reached):
 _REFERENCE_VOCABS = {
     "one-group": (_DENSE_VOCAB, None),
     "two-groups": (300000, _DENSE_VOCAB),
-    "two-groups-odd": (WAVE_TILES * TILE + 4097, _DENSE_VOCAB),
+    "two-groups-odd": (_GROUP_IDS + 4097, _DENSE_VOCAB),
 }
 #: Each logit dtype and filter at 5 slots (fp32 unfiltered: its floor counts
 #: are not built yet), the last two `_REFERENCE_VOCABS` rows included.
@@ -768,12 +779,16 @@ def test_the_verify_decides_as_the_fp64_reference_on_the_same_coins(
     tiles (`_REFERENCE_VOCABS`): `_REFERENCE_CELLS`."""
     num_spec_steps, num_q_candidates = _REFERENCE_SHAPES[shape]
     vocab_size, hot = _REFERENCE_VOCABS[vocab_case]
-    batch_n = 96
-    logits, q_rows, drafts = _drafted(batch_n, num_spec_steps, vocab_size, 40, 61, hot)
+    batch_size = 96
+    logits, q_rows, drafts = _drafted(
+        batch_size, num_spec_steps, vocab_size, 40, 61, hot
+    )
     reached = _reach(logits, drafts, num_spec_steps)
     # Not stored: q(x) = 0 whatever xslot says.
     drafts[_unreached(5, 23, reached)] = vocab_size - 1
-    temps = torch.tensor([1.0, 0.6, SAMPLER_EPS, 1.3], device=DEV).repeat(batch_n // 4)
+    temps = torch.tensor([1.0, 0.6, SAMPLER_EPS, 1.3], device=DEV).repeat(
+        batch_size // 4
+    )
     args = verify_batch(drafts, num_spec_steps, logits, temps, dtype=dtype)
     args["q_row_base"][7::11] = -1
     q = draft_q(q_rows, drafts, num_q_candidates)
@@ -788,12 +803,12 @@ def test_the_verify_decides_as_the_fp64_reference_on_the_same_coins(
     if filtered:
         top_ks = torch.tensor([-1, 30, 300, 5, -1], dtype=torch.int32, device=DEV)
         top_ps = torch.tensor([1.0, 0.9, 1.0, 0.6, 0.95, 0.8, 1.0], device=DEV)
-        top_ks = top_ks.repeat(batch_n)[:batch_n]
-        top_ps = top_ps.repeat(batch_n)[:batch_n]
+        top_ks = top_ks.repeat(batch_size)[:batch_size]
+        top_ps = top_ps.repeat(batch_size)[:batch_size]
     if hot is not None:
         # The rows `_reach` made one id's: every other row reaches each group.
         assert _groups_held(logits, top_ps, num_spec_steps)[~reached].all()
-    lanes = torch.randint(0, 4, (batch_n,), dtype=torch.int32, device=DEV)
+    lanes = torch.randint(0, 4, (batch_size,), dtype=torch.int32, device=DEV)
     for step, noise_stream_ids in ((0, None), (1, None), (2, lanes)):
         args["noise_stream_ids"] = noise_stream_ids
         out, verify_outcome = verify(
@@ -802,7 +817,7 @@ def test_the_verify_decides_as_the_fp64_reference_on_the_same_coins(
         ref_out, ref_verify_outcome, undecided = ratio_verify_reference(
             args, q, step, top_ks, top_ps, block, noise_stream_ids
         )
-        assert undecided.sum() <= batch_n // 16, step
+        assert undecided.sum() <= batch_size // 16, step
         decided = ~undecided
         assert torch.equal(out[decided], ref_out[decided]), step
         assert torch.equal(
@@ -826,16 +841,19 @@ def test_the_verify_of_dep8s_vocab_shards_decides_as_the_fp64_reference(
     shard's tiles its own: on the same uniforms every request emits what the
     fp64 reference does on the whole logits, save the few whose decision lies
     within rounding of its threshold."""
-    num_spec_steps, batch_n = 5, 32
-    logits, q_rows, drafts = _drafted(batch_n, num_spec_steps, REAL_VOCAB, 40, 67)
-    temps = torch.tensor([1.0, 0.6, SAMPLER_EPS, 1.3], device=DEV).repeat(batch_n // 4)
+    num_spec_steps, batch_size = 5, 32
+    logits, q_rows, drafts = _drafted(batch_size, num_spec_steps, REAL_VOCAB, 40, 67)
+    temps = torch.tensor([1.0, 0.6, SAMPLER_EPS, 1.3], device=DEV).repeat(
+        batch_size // 4
+    )
     args = verify_batch(drafts, num_spec_steps, logits, temps)
     q = draft_q(q_rows, drafts)
     top_ks = top_ps = None
     if filtered:
         top_ks = torch.tensor([-1, 30, 300, 5], dtype=torch.int32, device=DEV)
         top_ps = torch.tensor([1.0, 0.9, 0.6, 0.95], device=DEV)
-        top_ks, top_ps = top_ks.repeat(batch_n // 4), top_ps.repeat(batch_n // 4)
+        top_ks = top_ks.repeat(batch_size // 4)
+        top_ps = top_ps.repeat(batch_size // 4)
     for step in (0, 1):
         out, verify_outcome = verify(
             **args,
@@ -849,7 +867,7 @@ def test_the_verify_of_dep8s_vocab_shards_decides_as_the_fp64_reference(
         ref_out, ref_verify_outcome, undecided = ratio_verify_reference(
             args, q, step, top_ks, top_ps, block, args["noise_stream_ids"]
         )
-        assert undecided.sum() <= batch_n // 16, step
+        assert undecided.sum() <= batch_size // 16, step
         decided = ~undecided
         assert torch.equal(out[decided], ref_out[decided]), step
         assert torch.equal(
@@ -1260,9 +1278,11 @@ def test_masked_and_nan_target_rows_filter_and_emit_inside_the_vocab():
 def test_filters_that_keep_everything_leave_the_verify_bit_for_bit():
     """top_k >= V or -1 and top_p 1.0, as one value or per request: the same
     tokens and verdicts as no filter at all, coin for coin."""
-    batch_n, num_spec_steps, vocab_size = 64, 4, 2 * TILE + 77
-    logits, q_rows, drafts = _drafted(batch_n, num_spec_steps, vocab_size, 30, 157)
-    temps = torch.tensor([1.0, 0.6, SAMPLER_EPS, 1.3], device=DEV).repeat(batch_n // 4)
+    batch_size, num_spec_steps, vocab_size = 64, 4, 2 * TILE + 77
+    logits, q_rows, drafts = _drafted(batch_size, num_spec_steps, vocab_size, 30, 157)
+    temps = torch.tensor([1.0, 0.6, SAMPLER_EPS, 1.3], device=DEV).repeat(
+        batch_size // 4
+    )
     args = verify_batch(drafts, num_spec_steps, logits, temps)
     q = draft_q(q_rows, drafts)
     ref = verify(**args, q=q, step=3)
@@ -1270,7 +1290,7 @@ def test_filters_that_keep_everything_leave_the_verify_bit_for_bit():
         [-1, vocab_size, vocab_size + 5, -1], device=DEV, dtype=torch.int32
     )
     for ks, ps in (
-        (every_k.repeat(batch_n // 4), torch.ones(batch_n, device=DEV)),
+        (every_k.repeat(batch_size // 4), torch.ones(batch_size, device=DEV)),
         (vocab_size, None),
         (None, 1.0),
     ):
@@ -1311,17 +1331,17 @@ def test_a_greedy_row_keeps_exact_match_under_the_block_rule():
     """The block rule is for sampled requests with q only: a greedy row in
     the same batch is verified by exact match against the target argmax."""
     torch.manual_seed(193)
-    batch_n, num_spec_steps, vocab_size = 64, 3, 1024
-    logits = torch.randn(batch_n * num_spec_steps, vocab_size, device=DEV).to(
+    batch_size, num_spec_steps, vocab_size = 64, 3, 1024
+    logits = torch.randn(batch_size * num_spec_steps, vocab_size, device=DEV).to(
         torch.bfloat16
     )
     q_rows = torch.softmax(
-        torch.randn(batch_n * num_spec_steps, vocab_size, device=DEV), -1
+        torch.randn(batch_size * num_spec_steps, vocab_size, device=DEV), -1
     )
     drafts = torch.multinomial(q_rows, 1).view(-1).to(torch.int32)
     argmax = logits.float().argmax(-1).to(torch.int32)
     drafts[::2] = argmax[::2]
-    temps = torch.tensor([SAMPLER_EPS, 1.0], device=DEV).repeat(batch_n // 2)
+    temps = torch.tensor([SAMPLER_EPS, 1.0], device=DEV).repeat(batch_size // 2)
     args = verify_batch(drafts, num_spec_steps, logits, temps)
     q = draft_q(q_rows, drafts)
     token = verify(**args, q=q, step=71)
@@ -1335,9 +1355,11 @@ def test_a_greedy_row_keeps_exact_match_under_the_block_rule():
 def test_a_strided_flat_input_is_refused(name):
     """The verify kernels read these at unit stride through raw pointers, so
     a strided view would verify, and emit, other rows' tokens."""
-    batch_n, num_spec_steps, vocab_size = 4, 3, 1024
-    logits, q_rows, drafts = _drafted(batch_n, num_spec_steps, vocab_size, 200, 197)
-    args = verify_batch(drafts, num_spec_steps, logits, torch.ones(batch_n, device=DEV))
+    batch_size, num_spec_steps, vocab_size = 4, 3, 1024
+    logits, q_rows, drafts = _drafted(batch_size, num_spec_steps, vocab_size, 200, 197)
+    args = verify_batch(
+        drafts, num_spec_steps, logits, torch.ones(batch_size, device=DEV)
+    )
     flat = args[name]
     strided = torch.empty(flat.shape[0] * 2, *flat.shape[1:], dtype=flat.dtype)
     strided = strided.to(DEV)[::2]
@@ -1351,66 +1373,75 @@ def _queued_slots(set_words, queue, num_slots):
     """The slots a launch queued, part by part: sync set ``set_words``'s
     count of each part (`pending_floor_queue.queued_count_word`) and the
     queue, read on the host."""
-    n = queue_part_capacity(num_slots, QUEUE_PARTS)
-    counts = [int(set_words[queued_count_word(k)]) for k in range(QUEUE_PARTS)]
+    parts = queue_parts(_WAVE_SIZE)
+    n = queue_part_capacity(num_slots, parts)
+    counts = [int(set_words[queued_count_word(k)]) for k in range(parts)]
     return torch.cat([queue[k * n : k * n + c] for k, c in enumerate(counts)])
 
 
-def _renorm_bits(monkeypatch, case, helpers=None, fill=0):
+def _renorm_bits(monkeypatch, case, num_helper_ctas=None, fill=0):
     """The verify of ``case``, its chain launch's helper count forced to
-    ``helpers`` (None: the launch's own, `chain_grid`), every work region
-    but the sync sets filled with the 32-bit word ``fill`` first: each slot's
-    `RenormedProbs` and floor_bin / n_above / mass_above, a [batch_size, slots_per_req,
-    ...] tensor each, whether each slot was queued, and the sync
-    set the next launch counts in."""
+    ``num_helper_ctas`` (None: the launch's own, `chain_grid`), every work
+    region but the sync sets filled with the 32-bit word ``fill`` first:
+    each slot's `RenormedProbs` and floor_bin / n_above / mass_above, a
+    [batch_size, slots_per_req, ...] tensor each, whether each slot was
+    queued, the chain's output token ids and each request's accepted count
+    and its draft tokens past it (``verify_outcome``'s first two rows, by
+    request), and the sync set the next launch counts in."""
     chain = ratio_verify_module.chain_speculative_sampling_from_renorm
 
     def forced(*a, **kw):
-        return chain(*a, **kw, helpers=helpers)
+        return chain(*a, **kw, num_helper_ctas=num_helper_ctas)
 
     monkeypatch.setattr(
         ratio_verify_module, "chain_speculative_sampling_from_renorm", forced
     )
-    args, q, batch_n = case
+    args, q, batch_size = case
     scratch = args["ratio_scratch"]
     work = scratch.work
     for t in (*work.stats, *work.renorm, *work.floor):
         t.view(torch.int32).fill_(fill)
-    verify(**args, q=q, step=5, top_ps=0.95)
+    out, verify_outcome = verify(**args, q=q, step=5, top_ps=0.95)
     monkeypatch.undo()
     torch.cuda.synchronize()
+    # The set the next launch takes; the launch counted in the other. The
+    # case's scratch is its own, so taking it here moves no other launch.
+    next_set = scratch.parity.take()
 
     def by_request(t):
-        return t.view(batch_n, -1, *t.shape[1:]).clone()
+        return t.view(batch_size, -1, *t.shape[1:]).clone()
 
     fields = {f"renorm.{k}": by_request(t) for k, t in work.renorm._asdict().items()}
     for k in ("floor_bin", "n_above", "mass_above"):
         fields[f"floor.{k}"] = by_request(getattr(work.floor, k))
-    # The launch counted in the set before the one the next launch takes.
-    counted = work.sync.words[1 - scratch.parity.next]
-    num_slots = batch_n * fields["renorm.row_max"].shape[1]
+    counted = work.sync.words[1 - next_set]
+    num_slots = batch_size * fields["renorm.row_max"].shape[1]
     queued = torch.zeros_like(work.floor.queue, dtype=torch.bool)
     queued[_queued_slots(counted, work.floor.queue, num_slots).long()] = True
     fields["queued"] = by_request(queued[:num_slots])
-    return fields, work.sync.words[scratch.parity.next].clone()
+    fields["output_token_ids"] = by_request(out)
+    # The third row is each request's place in the step's tokens: its batch
+    # position's, not the request's own.
+    fields["verify_outcome"] = by_request(verify_outcome[:2].t().contiguous())
+    return fields, work.sync.words[next_set].clone()
 
 
 def _floor_case(order, dtype, num_spec_steps=5, vocab_size=8 * 4096):
     """Requests of ``num_spec_steps`` drafts, top-p 0.95, every bonus row flat
     (its floor below the tile window: a pending slot), request 3's every id
     alike, in request ``order``; logits of ``dtype``."""
-    batch_n = order.numel()
+    batch_size = order.numel()
     torch.manual_seed(97)
-    logits = torch.randn(batch_n, num_spec_steps + 1, vocab_size, device=DEV) * 2.5
-    logits[:, num_spec_steps] = torch.randn(batch_n, vocab_size, device=DEV) * 0.05
+    logits = torch.randn(batch_size, num_spec_steps + 1, vocab_size, device=DEV) * 2.5
+    logits[:, num_spec_steps] = torch.randn(batch_size, vocab_size, device=DEV) * 0.05
     logits[1, 2] = torch.randn(vocab_size, device=DEV) * 0.05
     # Every id alike: every id in one bin of each count.
     logits[3, num_spec_steps] = 1.5
     # A drafter's q as stored: its `num_q_candidates_for` largest.
-    q_logits = torch.randn(batch_n, num_spec_steps, vocab_size, device=DEV) * 3
+    q_logits = torch.randn(batch_size, num_spec_steps, vocab_size, device=DEV) * 3
     q_rows = top_of(q_logits, num_q_candidates_for(vocab_size))
     drafts = torch.multinomial(q_rows.view(-1, vocab_size), 1).view(
-        batch_n, num_spec_steps
+        batch_size, num_spec_steps
     )
     logits, q_rows, drafts = logits[order], q_rows[order], drafts[order]
     drafts = drafts.reshape(-1).to(torch.int32)
@@ -1418,15 +1449,17 @@ def _floor_case(order, dtype, num_spec_steps=5, vocab_size=8 * 4096):
         drafts,
         num_spec_steps,
         logits[:, :num_spec_steps].reshape(-1, vocab_size),
-        torch.ones(batch_n, device=DEV),
+        torch.ones(batch_size, device=DEV),
         bonus=logits[:, num_spec_steps],
         dtype=dtype,
     )
-    return args, draft_q(q_rows.reshape(-1, vocab_size), drafts), batch_n
+    # Each request on its own noise lane wherever ``order`` puts it.
+    args["noise_stream_ids"] = order.to(torch.int32)
+    return args, draft_q(q_rows.reshape(-1, vocab_size), drafts), batch_size
 
 
 @pytest.mark.parametrize(
-    "dtype, helpers",
+    "dtype, num_helper_ctas",
     [
         *((torch.bfloat16, h) for h in (1, 2, 3, 7, 16, 64, None)),
         (torch.float16, 7),
@@ -1434,26 +1467,27 @@ def _floor_case(order, dtype, num_spec_steps=5, vocab_size=8 * 4096):
     ],
 )
 def test_a_pending_slots_floor_does_not_depend_on_its_helper_or_queue_position(
-    monkeypatch, dtype, helpers
+    monkeypatch, dtype, num_helper_ctas
 ):
     """The pending slots' floors are counted by the chain launch's helper
     CTAs (`pending_floor_helper_ctas`), the one completing a slot's fine
     count finishing it while its request CTA waits: whichever helper takes a
-    task, however many helpers there are and in whatever order the slots
+    unit, however many helpers there are and in whatever order the slots
     queue (here, the requests reversed), each slot's renormed p and floor
-    are the same bits, the same slots are queued, and the launch leaves the
-    next launch's sync set zero; bf16 and fp16 logits. The work regions hold
-    words no launch writes (`_POISONS`) before it: a word read before it is
-    written shows as a difference."""
+    are the same bits, the same slots are queued, the chain's outputs are
+    the same, and the launch leaves the next launch's sync set zero; bf16
+    and fp16 logits. The work regions hold words no launch writes
+    (`_POISONS`) before it: a word read before it is written shows as a
+    difference."""
     order = torch.arange(6, device=DEV)
-    want, _ = _renorm_bits(monkeypatch, _floor_case(order, dtype), helpers=1)
+    want, _ = _renorm_bits(monkeypatch, _floor_case(order, dtype), num_helper_ctas=1)
     queued = want["queued"]
     assert queued.sum() > 1
     for reverse in (False, True):
         perm = order.flip(0) if reverse else order
         for fill in _POISONS:
             got, sync = _renorm_bits(
-                monkeypatch, _floor_case(perm, dtype), helpers, fill
+                monkeypatch, _floor_case(perm, dtype), num_helper_ctas, fill
             )
             assert not sync.any()
             for name, t in want.items():
@@ -1466,16 +1500,16 @@ def test_a_pending_slots_floor_does_not_depend_on_its_helper_or_queue_position(
                 assert torch.equal(g.view(torch.uint8), t.view(torch.uint8)), name
 
 
-def _strided_batch(batch_n, num_spec_steps, vocab_size):
-    """``batch_n`` requests of ``num_spec_steps`` drafts whose neighbours a request
+def _strided_batch(batch_size, num_spec_steps, vocab_size):
+    """``batch_size`` requests of ``num_spec_steps`` drafts whose neighbours a request
     CTA's stride apart differ in every way its LDS carries from one request
     to the next: a flat bonus row (a pending slot: the CTA waits, reads its
     slots again and restages its masses) on two requests in three, a flat
     draft row besides on one in seven, and greedy, cool and plain
     temperatures in turn. ``(logits, temperatures, q_rows, drafts)``."""
     torch.manual_seed(131)
-    r = torch.arange(batch_n, device=DEV)
-    logits = torch.randn(batch_n, num_spec_steps + 1, vocab_size, device=DEV) * 2.5
+    r = torch.arange(batch_size, device=DEV)
+    logits = torch.randn(batch_size, num_spec_steps + 1, vocab_size, device=DEV) * 2.5
     flat_bonus = r % 3 != 2
     logits[flat_bonus, num_spec_steps] = (
         torch.randn(int(flat_bonus.sum()), vocab_size, device=DEV) * 0.05
@@ -1485,10 +1519,10 @@ def _strided_batch(batch_n, num_spec_steps, vocab_size):
         torch.randn(int(flat_draft.sum()), vocab_size, device=DEV) * 0.05
     )
     temperatures = torch.tensor([0.0, 0.7, 1.0], device=DEV)[r % 3]
-    q_logits = torch.randn(batch_n, num_spec_steps, vocab_size, device=DEV) * 3
+    q_logits = torch.randn(batch_size, num_spec_steps, vocab_size, device=DEV) * 3
     q_rows = top_of(q_logits, num_q_candidates_for(vocab_size))
     drafts = torch.multinomial(q_rows.view(-1, vocab_size), 1).view(
-        batch_n, num_spec_steps
+        batch_size, num_spec_steps
     )
     return logits, temperatures, q_rows, drafts
 
@@ -1525,13 +1559,13 @@ def test_a_batch_past_the_resident_ctas_verifies_each_request_as_alone():
     are the bits of its verify in a batch that fits (a request a CTA), the
     neighbours one CTA serves alike in nothing (`_strided_batch`)."""
     places = compute_units(torch.cuda.current_device()) * HELPER_OCCUPANCY
-    batch_n = 2 * places + 37
+    batch_size = 2 * places + 37
     num_spec_steps = 3
-    case = _strided_batch(batch_n, num_spec_steps, 2 * TILE)
-    out, accepted = _verify_requests(*case, range(batch_n))
+    case = _strided_batch(batch_size, num_spec_steps, 2 * TILE)
+    out, accepted = _verify_requests(*case, range(batch_size))
     fits = places // HELPER_OCCUPANCY
-    for start in range(0, batch_n, fits):
-        at = range(start, min(start + fits, batch_n))
+    for start in range(0, batch_size, fits):
+        at = range(start, min(start + fits, batch_size))
         want_out, want_accepted = _verify_requests(*case, at)
         assert torch.equal(out[start : at.stop], want_out), start
         assert torch.equal(accepted[start : at.stop], want_accepted), start

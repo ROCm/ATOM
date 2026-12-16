@@ -11,7 +11,8 @@ probability-ratio verify (`ATOM_SPEC_LOSSLESS_SAMPLING`).
   target's logits.
 - What both read, here: the stored q (`sparse_q_store`), a request's top-k
   / top-p rules (`sampling_filter`) and their reading in a kernel
-  (`sampling_request`).
+  (`sampling_request`); how a kernel hands data to a reader
+  (`hand_off`); and the GPUs its kernels are written for (`targets`).
 
 The modules share private kernels, constants and layout rules (the
 `SCRATCH_ALIGN` boundary, the Philox key words, the -1 row-base sentinel);

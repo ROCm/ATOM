@@ -14,9 +14,9 @@ from atom.model_ops.spec_sampling.sampling_filter import request_filters
 from atom.model_ops.spec_sampling.verify import ratio_verify as rv
 
 
-def _verify_step(top_ks, top_ps, batch_size=4, vocab=1024):
+def _verify_step(top_ks, top_ps, batch_size=4, vocab_size=1024):
     """A verify's (logits, batch) on CPU tensors, new ones a step."""
-    logits = torch.zeros(batch_size * 3, vocab, dtype=torch.bfloat16)
+    logits = torch.zeros(batch_size * 3, vocab_size, dtype=torch.bfloat16)
     store = rv.SparseQStore(
         torch.zeros(batch_size * 2, 256, dtype=torch.int32),
         torch.zeros(batch_size * 2, 256),

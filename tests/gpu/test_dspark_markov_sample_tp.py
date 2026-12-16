@@ -14,6 +14,7 @@ group's: the launch's hand-offs between ranks are the real ones. Each case
 needs a GPU a rank in one process (`multi_gpu`).
 """
 
+import itertools
 import os
 import tempfile
 
@@ -23,16 +24,16 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from spec_lossless_reference import (
     DEV,
+    MARKOV_RANK,
     assert_store_row_is_q,
     empty_store,
     markov_q_reference_rows,
-    plane_logits,
     poisoned_work,
+    sample,
 )
 
 from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
     MarkovWork,
-    dspark_markov_sample,
     dspark_markov_sample_tp,
     sample_layout,
 )
@@ -41,15 +42,9 @@ from atom.model_ops.spec_sampling.draft.markov_logits_and_tile_stats import (
     plane_ids,
     tile_ids,
 )
-from atom.model_ops.spec_sampling.draft.q_select_and_sample import (
-    staging_header_entries,
-    token_limits,
-)
 from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
 from atom.sampling_params import SAMPLER_EPS
 
-#: The Markov rank the tests run (the op runs any).
-MARKOV_RANK = 128
 NUM_Q_CANDIDATES = 1024
 
 
@@ -80,29 +75,23 @@ def _inputs(num_tokens, vocab_size, seed):
 
 def _whole_vocab(base, tables, per_token, position, noise_offset, store_num_tokens):
     """The whole-vocab op: its (out, store, logits)."""
-    num_tokens, vocab_size = base.shape
-    prev_ids, w1, w2 = tables
     temperatures, top_k, top_p, q_row_base, seed = per_token
     store = empty_store(store_num_tokens, NUM_Q_CANDIDATES)
-    out = torch.empty(num_tokens, dtype=torch.int64, device=DEV)
-    work = poisoned_work(num_tokens, vocab_size)
-    dspark_markov_sample(
+    greedy = temperatures <= SAMPLER_EPS
+    out, logits = sample(
         base,
-        prev_ids,
-        w1,
-        w2,
-        out,
-        *store,
+        *tables,
+        store,
         q_row_base,
         position,
         temperatures,
+        greedy,
+        seed,
         top_k,
         top_p,
-        seed,
         noise_offset,
-        *work,
     )
-    return out, store, plane_logits(work.planes, num_tokens, vocab_size)
+    return out, store, logits
 
 
 def _rank_worker(tp_rank, tp_size, init_method, out_dir, call, replays):
@@ -164,8 +153,9 @@ def _check_work(work, num_tokens, vocab_size, tp_size):
         work.planes.shape[-1] // RUN_IDS,
     )
     assert work.stats.shape[0] == num_tokens
-    header = staging_header_entries(token_limits(tp_size, 1, 1).max_tp_size)
-    assert work.staging.shape[:2] == (num_tokens, header + NUM_Q_CANDIDATES)
+    # the entries a one-GPU split launch stages; none over TP ranks
+    staged_entries = NUM_Q_CANDIDATES if tp_size == 1 else 0
+    assert work.staging.shape[:2] == (num_tokens, staged_entries)
     assert work.sample_peer_bases.numel() == tp_size
     layout = sample_layout(work.staging.shape[0], work.planes.shape[-1], tp_size)
     assert work.sample_bytes.numel() == layout.nbytes
@@ -234,13 +224,6 @@ def test_every_rank_stores_and_samples_alike_and_as_the_whole_vocab_op(
     and TP4's, TP8's and TP16's do not. A greedy token, a token without a
     destination, a top-k and a top-p token among them."""
     _check_ranks(num_tokens, vocab_size, tp_size)
-
-
-@pytest.mark.multi_gpu(16)
-def test_sixteen_ranks_of_two_shards_store_and_sample_as_the_whole_vocab_op():
-    """TP16 over 2M ids: each rank's shard past one CTA's keys, so a token's
-    units are 16 ranks x 2 shards, past one launch's (`TokenLimits`)."""
-    _check_ranks(8, 16 * (2**17 + 64), 16)
 
 
 def _check_ranks(num_tokens, vocab_size, tp_size):
@@ -338,6 +321,113 @@ def test_three_head_blocks_a_unit_store_and_sample_as_the_whole_vocab_op():
                     first_token,
                     store_row_base,
                 )
+
+
+def _widths_worker(tp_rank, tp_size, init_method, out_dir, call, widths):
+    """Rank ``tp_rank`` of ``tp_size``: its (out, store) of the TP op over
+    the first ``num_tokens`` tokens of ``call``'s batch for each of
+    ``widths``, one work for the widest (as a drafter allocates it), saved
+    to ``out_dir``."""
+    torch.cuda.set_device(tp_rank)
+    dist.init_process_group(
+        "gloo", init_method=init_method, rank=tp_rank, world_size=tp_size
+    )
+    try:
+        base, tables, per_token, position, noise_offset, store_num_tokens = call
+        vocab_size = base.shape[1]
+        shard_size = vocab_size // tp_size
+        vocab_start = tp_rank * shard_size
+        own_logits = base[:, vocab_start : vocab_start + shard_size].to(DEV)
+        prev_ids, w1, w2 = _on_dev(tables)
+        *token_args, seed = _on_dev(per_token)
+        work = poisoned_work(
+            max(widths), vocab_size, tp_size, dist.group.WORLD, tp_rank
+        )
+        results = []
+        for num_tokens in widths:
+            temperatures, top_k, top_p, q_row_base = (
+                tensor[:num_tokens] for tensor in token_args
+            )
+            store = empty_store(store_num_tokens, NUM_Q_CANDIDATES)
+            out = torch.empty(num_tokens, dtype=torch.int64, device=DEV)
+            dspark_markov_sample_tp(
+                own_logits[:num_tokens].contiguous(),
+                prev_ids[:num_tokens],
+                w1,
+                w2,
+                out,
+                *store,
+                q_row_base,
+                position,
+                temperatures,
+                top_k,
+                top_p,
+                seed,
+                noise_offset,
+                *work,
+                vocab_start,
+                tp_rank,
+            )
+            torch.cuda.synchronize()
+            results.append((out.clone(), *(tensor.clone() for tensor in store)))
+        torch.save(results, os.path.join(out_dir, f"rank{tp_rank}.pt"))
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+#: Launch widths of the width-invariance test: a token a CTA, a rank's
+#: owned tokens uneven, and past the CTAs the GPU holds at once (each CTA
+#: then taking the tokens a grid apart, `across_ranks_args`).
+WIDTHS = (8, 127, 4097)
+
+
+@pytest.mark.parametrize(
+    "tp_size", [pytest.param(n, marks=pytest.mark.multi_gpu(n)) for n in (2, 8)]
+)
+def test_a_token_stores_and_samples_alike_at_every_width(tp_size):
+    """The same tokens at the same token indices in launches of each of
+    `WIDTHS`, from one work for the widest: every rank stores and drafts
+    each token the same bits at every width. A greedy token, a token without
+    a destination, a top-k and a top-p token among them."""
+    vocab_size, position = 4 * 8192, 1
+    max_num_tokens = max(WIDTHS)
+    base, tables, per_token = _inputs(max_num_tokens, vocab_size, 53 + tp_size)
+    noise_offset = position * max_num_tokens * vocab_size
+    store_num_tokens = 2 * max_num_tokens + 2
+    call = (base.cpu(), _on_cpu(tables), _on_cpu(per_token))
+    call += (position, noise_offset, store_num_tokens)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        mp.spawn(
+            _widths_worker,
+            args=(tp_size, f"file://{tmp_dir}/init", tmp_dir, call, WIDTHS),
+            nprocs=tp_size,
+            join=True,
+        )
+        rank_results = [
+            torch.load(os.path.join(tmp_dir, f"rank{tp_rank}.pt"), map_location=DEV)
+            for tp_rank in range(tp_size)
+        ]
+    for tp_rank, results in enumerate(rank_results[1:], 1):
+        for width_index, num_tokens in enumerate(WIDTHS):
+            assert all(
+                torch.equal(tensor, rank_tensor)
+                for tensor, rank_tensor in zip(
+                    rank_results[0][width_index], results[width_index]
+                )
+            ), (tp_rank, num_tokens)
+    q_row_base = per_token[3]
+    for (narrow, narrow_run), (wide, wide_run) in itertools.pairwise(
+        zip(WIDTHS, rank_results[0])
+    ):
+        assert torch.equal(narrow_run[0], wide_run[0][:narrow]), (narrow, wide)
+        q_rows = q_row_base[:narrow]
+        written = (q_rows[q_rows >= 0] + position).long()
+        for narrow_stored, wide_stored in zip(narrow_run[1:], wide_run[1:]):
+            assert torch.equal(narrow_stored[written], wide_stored[written]), (
+                narrow,
+                wide,
+            )
 
 
 #: Replays of a captured TP op (`test_graph_replays_...`).

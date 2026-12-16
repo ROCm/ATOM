@@ -11,7 +11,7 @@ request at once.
 A slot's p_f, as `chain_speculative_sampling_from_renorm` reads it:
 
 1. Its statistics, every wave alike, lane c holding tile c of each group
-   of `layout.WAVE_TILES` (`group_tile`, a group a register): raw
+   of a wave's lanes (`group_tile`, a group a register): raw
    max m, the lowest id at it, ``Z = sum_c tile_exp_sum_c exp2((tile_max_c
    - m) log2(e) / T)`` -- the groups folded in a lane, then DPP reductions,
    no barrier. A slot whose max is not
@@ -60,9 +60,14 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Float32, Float64, Int32, Int64, T
 
+from atom.model_ops.spec_sampling.hand_off import (
+    ACROSS_LAUNCHES,
+    WITHIN_LAUNCH,
+    HandOffAccess,
+)
 from atom.model_ops.spec_sampling.sampling_filter import any_filter_enabled
 from atom.model_ops.spec_sampling.sampling_request import (
     exp2_scale,
@@ -72,7 +77,7 @@ from atom.model_ops.spec_sampling.sampling_request import (
 )
 from atom.model_ops.spec_sampling.verify.floor_bin_counts import (
     COUNTED_KEY_BITS,
-    WIDTH,
+    KEYS_PER_BIN,
     FilterArgs,
     FloorWork,
     join_mass_limbs,
@@ -90,12 +95,12 @@ from atom.model_ops.spec_sampling.verify.layout import (
     PENDING_RECORD_HEAD,
     THREADS,
     TILE,
-    WAVES,
     WINDOW,
     LogitFormat,
     PendingRecord,
     Region,
     at_group,
+    cta_waves,
     fold_groups,
     group_tile,
     group_tiles,
@@ -109,8 +114,9 @@ from atom.model_ops.spec_sampling.verify.layout import (
 from atom.model_ops.spec_sampling.verify.logits import (
     LogitLayout,
     LogitShards,
-    index_entry,
+    is_nan_bits,
     key_logit,
+    load_index_entry,
     logit_offset,
     logit_type,
     max_key,
@@ -118,14 +124,12 @@ from atom.model_ops.spec_sampling.verify.logits import (
     verify_token_index,
 )
 from atom.model_ops.spec_sampling.verify.pending_floor_queue import (
-    ACROSS_LAUNCHES,
-    QUEUE_PARTS,
-    WITHIN_LAUNCH,
     FloorSync,
     load_pending_f32,
     load_pending_i32,
     queue_if_pending_and_signal,
     queue_part_capacity,
+    queue_parts,
     store_pending,
     sync_sets,
 )
@@ -144,10 +148,13 @@ from atom.model_ops.spec_sampling.verify.renorm.kernel_args import (
 )
 from atom.model_ops.spec_sampling.verify.renorm.q_candidates import (
     QCandidates,
+    gather_q_candidate_logits,
+    issue_q_candidate_loads,
+    issued_q_candidate_words,
     load_q_candidate_words,
-    load_q_candidates,
+    load_q_row_base,
     p_at_q_candidates,
-    park_q_candidate_words,
+    park_q_candidate_ids,
     parked_q_candidate_words,
     recorded_q_candidates,
     recorded_q_row,
@@ -164,6 +171,7 @@ from atom.mono.device.ops import (
     hw_exp2,
     i64_of,
     i64_words,
+    keep_issued,
     lane_reduce_scatter,
     launcher,
     ld_f32,
@@ -173,6 +181,8 @@ from atom.mono.device.ops import (
     traced,
     uniform,
     uniform_f32,
+    wave_of,
+    wave_offsets,
     wave_sum,
 )
 from atom.mono.runtime import launch_replay
@@ -194,29 +204,33 @@ assert TILE <= 0x7FFF and _PACKED_COUNT_WORDS_WITHOUT_CARRY * TILE <= 0xFFFF, (
     _PACKED_COUNT_WORDS_WITHOUT_CARRY,
 )
 # a thread's two keys cover a coarse bin, the window holds one
-assert 2 * THREADS >= WIDTH and WINDOW >= WIDTH, (THREADS, WINDOW, WIDTH)
+assert 2 * THREADS >= KEYS_PER_BIN and WINDOW >= KEYS_PER_BIN, (
+    THREADS,
+    WINDOW,
+    KEYS_PER_BIN,
+)
 _CURRENT_STREAM = fx.Stream(None)
 
 
 class RenormedProbs(NamedTuple):
     """What the renorm leaves each slot, the chain's input."""
 
-    row_max: torch.Tensor  # [num_slots] fp32: raw max
-    inv_z_f: torch.Tensor  # [num_slots] fp32: 1 / Z_f, 0 on an unsound slot
-    floor_key: torch.Tensor  # [num_slots] int32: the lowest key p_f keeps
-    argmax: torch.Tensor  # [num_slots] int32: the max's lowest id
-    draft_token: torch.Tensor  # [num_slots] int32: a draft slot's draft
-    px: torch.Tensor  # [num_slots] fp32: p_f(x)
-    qx: torch.Tensor  # [num_slots] fp32: q(x)
-    # [num_slots] fp32: p_f summed over the stored ids
+    row_max: torch.Tensor  # (num_slots,) fp32: raw max
+    inv_z_f: torch.Tensor  # (num_slots,) fp32: 1 / Z_f, 0 on an unsound slot
+    floor_key: torch.Tensor  # (num_slots,) int32: the lowest key p_f keeps
+    argmax: torch.Tensor  # (num_slots,) int32: the max's lowest id
+    draft_token: torch.Tensor  # (num_slots,) int32: a draft slot's draft
+    px: torch.Tensor  # (num_slots,) fp32: p_f(x)
+    qx: torch.Tensor  # (num_slots,) fp32: q(x)
+    # (num_slots,) fp32: p_f summed over the stored ids
     p_f_on_q_candidates: torch.Tensor
-    # [num_slots, num_tiles] fp32: a tile's survivors' mass
+    # (num_slots, num_tiles) fp32: a tile's survivors' mass
     survivor_mass: torch.Tensor
-    # [num_slots, num_tiles] fp32: the stored ids' share
+    # (num_slots, num_tiles) fp32: the stored ids' share
     survivor_mass_on_q_candidates: torch.Tensor
-    # [num_slots, num_q_candidates] fp32: p_f at each stored id
+    # (num_slots, num_q_candidates) fp32: p_f at each stored id
     p_at_q_candidates: torch.Tensor
-    # [num_slots] int32: a draft slot's stored ids, else 0
+    # (num_slots,) int32: a draft slot's stored ids, else 0
     q_candidate_count: torch.Tensor
 
 
@@ -242,10 +256,6 @@ def renormed_probs(
     )
 
 
-def _is_nan(x):
-    return (x.bitcast(Int32) & 0x7FFFFFFF) > 0x7F800000
-
-
 class _SlotTileStats(NamedTuple):
     """Lane c's tile c of each group as loaded (`_load_tile_stats`), the
     lists a group each: whether the tile is the slot's, its raw max, the
@@ -264,8 +274,9 @@ def _load_tile_stats(stats, slot, num_tiles: int, lane) -> _SlotTileStats:
     is read and nothing waits on them past it."""
     tile_max_ptr, tile_argmax_ptr, tile_exp_sum_ptr = stats
     on, slot_tile = [], []
-    for g in range(tile_groups(num_tiles)):
-        tile = group_tile(lane, g)
+    wave_size = wave_of(None)
+    for g in range(tile_groups(num_tiles, wave_size)):
+        tile = group_tile(lane, g, wave_size)
         on.append(tile < num_tiles)
         slot_tile.append(slot * num_tiles + fx.min(tile, num_tiles - 1))
     return _SlotTileStats(
@@ -297,16 +308,16 @@ def _tile_stats(loaded: _SlotTileStats, scale):
         for t, e in zip(tile_max, exp_sum)
     ]
     z = wave_sum(fold_groups(operator.add, share))
-    nan = [_is_nan(e).select(Int32(1), Int32(0)) for e in exp_sum]
+    nan = [is_nan_bits(e.bitcast(Int32)).select(Int32(1), Int32(0)) for e in exp_sum]
     clean = lane_max(fold_groups(fx.max, nan)) == 0
     sound = (m > NEG_INF) & (m < float("inf")) & (z > 0.0) & clean
     return tile_max, m, argmax, sound, z, share
 
 
-def _count_pair(r, at):
+def _count_pair(resource, at):
     """The int16 counts ``at`` and ``at + 1`` as one word, the first low: a
     load of two halves wherever ``at`` falls."""
-    v = fx.Vector(bo.buffer_load(r, at, vec_width=2, dtype=T.i16))
+    v = fx.Vector(bo.buffer_load(resource, at, vec_width=2, dtype=T.i16))
     return v.bitcast(Int32)[0]
 
 
@@ -325,14 +336,14 @@ class _SlotKeyCounts(NamedTuple):
 
     @property
     def groups(self) -> int:
-        return tile_groups(self.num_tiles)
+        return tile_groups(self.num_tiles, wave_of(None))
 
     def group(self, g: int) -> list:
         return self.held if self.held is not None else self.load(g)
 
 
 def _slot_key_counts(load, num_tiles: int) -> _SlotKeyCounts:
-    held = load(0) if tile_groups(num_tiles) == 1 else None
+    held = load(0) if tile_groups(num_tiles, wave_of(None)) == 1 else None
     return _SlotKeyCounts(load, num_tiles, held)
 
 
@@ -348,21 +359,23 @@ def _window_src(tid, top, tile_key, fmt: LogitFormat):
 
 
 def _load_window_key_counts(
-    counts, tile_max, top, tid, num_tiles: int, fmt: LogitFormat
+    counts, tile_max, top, tid, num_tiles: int, fmt: LogitFormat, is_read
 ) -> _SlotKeyCounts:
     """Keys 2 tid and 2 tid + 1 below ``top`` of each tile's window (its own
     max key down, int16 counts) laid onto the slot's: the slot's key d is the
     tile's ``d - (top - tile key)``, ``tile_max`` the lane's tiles' maxes (a
     group each). A word a tile, the first key's count low and the second's
-    high, 0 past the tile's window."""
-    r = rsrc(counts, num_tiles * WINDOW * 2)
+    high, 0 past the tile's window. Issued either way, through a resource of
+    no extent (no access, every word 0) where not ``is_read`` (uniform)."""
+    r = rsrc(counts, is_read.select(Int64(num_tiles * WINDOW * 2), Int64(0)))
+    wave_size = wave_of(None)
 
     def load(g):
         keys = []
-        for c in range_constexpr(group_tiles(num_tiles, g)):
+        for c in range_constexpr(group_tiles(num_tiles, g, wave_size)):
             tile_key = max_key(readlane(tile_max[g], c), fmt)
             src = _window_src(tid, top, tile_key, fmt)
-            w = _count_pair(r, group_tile(c, g) * WINDOW + fx.max(src, 0))
+            w = _count_pair(r, group_tile(c, g, wave_size) * WINDOW + fx.max(src, 0))
             keys.append((src >= 0).select(w, (src == -1).select(w << 16, 0)))
         return keys
 
@@ -375,8 +388,9 @@ def _load_coarse_bin_key_counts(counts, tid, num_tiles: int, access) -> _SlotKey
     tile's window counts, read by ``access``): a word a tile as
     `_load_window_key_counts`', 0 past the bin."""
     r = rsrc(counts, num_tiles * WINDOW * 2)
-    inside = 2 * tid < WIDTH
-    at = fx.min(tid, WIDTH // 2 - 1)
+    inside = 2 * tid < KEYS_PER_BIN
+    at = fx.min(tid, KEYS_PER_BIN // 2 - 1)
+    wave_size = wave_of(None)
 
     def load(g):
         # Every load of the group issued before any word is used: a use
@@ -385,13 +399,13 @@ def _load_coarse_bin_key_counts(counts, tid, num_tiles: int, access) -> _SlotKey
             Int32(
                 bo.buffer_load(
                     r,
-                    group_tile(c, g) * (WINDOW // 2) + at,
+                    group_tile(c, g, wave_size) * (WINDOW // 2) + at,
                     vec_width=1,
                     dtype=T.i32,
                     cache_modifier=access.cache,
                 )
             )
-            for c in range_constexpr(group_tiles(num_tiles, g))
+            for c in range_constexpr(group_tiles(num_tiles, g, wave_size))
         ]
         return [inside.select(w, 0) for w in words]
 
@@ -409,18 +423,19 @@ def _load_floor_counts(f, counts_ptr, slot, num_tiles: int, threads):
     words = [
         load_pending_i32(access, f["floor_bin_ptr"], slot),
         load_pending_i32(access, f["n_above_ptr"], slot),
-        load_pending_i32(access, f["m_above_ptr"], 2 * slot),
-        load_pending_i32(access, f["m_above_ptr"], 2 * slot + 1),
+        load_pending_i32(access, f["mass_above_ptr"], 2 * slot),
+        load_pending_i32(access, f["mass_above_ptr"], 2 * slot + 1),
     ]
     counts = counts_ptr + Int64(slot) * (num_tiles * WINDOW * 2)
     keys = _load_coarse_bin_key_counts(counts, tid, num_tiles, access)
+    wave_size = wave_of(None)
     tile_mass = [
         load_pending_f32(
             access,
             f["survivor_mass_out"],
-            slot * num_tiles + fx.min(group_tile(lane, g), num_tiles - 1),
+            slot * num_tiles + fx.min(group_tile(lane, g, wave_size), num_tiles - 1),
         )
-        for g in range(tile_groups(num_tiles))
+        for g in range(tile_groups(num_tiles, wave_size))
     ]
     floor_bin, n_above, m_lo, m_hi = (uniform(w) for w in words)
     return floor_bin, (n_above, i64_of(m_lo, m_hi)), keys, tile_mass
@@ -476,7 +491,7 @@ def _run_filter_down_keys(
         lane,
         wave,
         sm.scan.ptr,
-        WAVES,
+        cta_waves(wave_of(None)),
     )
     n_scan, total = scans[0]
     n_at = n_off + n_scan
@@ -522,12 +537,13 @@ def _store_wave_tile_survivor_mass(
 ):
     """Each tile's survivors' mass over this wave's keys, into LDS
     (`layout.wave_tile_words`), a group of tiles at a time."""
-    lanes = tile_reduce_lanes(keys.num_tiles)
+    lanes = tile_reduce_lanes(keys.num_tiles, wave_of(None))
+    narrowest_first = tuple(reversed(wave_offsets()))
     for g in range_constexpr(keys.groups):
         mass = functools.partial(
             _tile_survivor_mass_leaf, keys.group(g), kept_p0, kept_p1
         )
-        total, at = lane_reduce_scatter(mass, lanes, (1, 2, 4, 8, 16, 32), lane)
+        total, at = lane_reduce_scatter(mass, lanes, narrowest_first, lane)
         if lane < lanes:
             fx.ptr_store(total, at_group(sm.tile_mass.ptr, g) + wave * lanes + at)
 
@@ -545,10 +561,11 @@ def _find_floor(sm, keys: _SlotKeyCounts, top, m, scale, bounds, above, ctx, fmt
     _store_wave_tile_survivor_mass(sm, keys, kept_p0, kept_p1, lane, wave)
     gpu.barrier()
     groups = keys.groups
-    lanes = tile_reduce_lanes(keys.num_tiles)
+    wave_size = wave_of(None)
+    lanes = tile_reduce_lanes(keys.num_tiles, wave_size)
     floor_d = fx.ptr_load(sm.top.ptr)
     survivor_mass = [Float32(0.0) for _ in range(groups)]
-    for w in range_constexpr(WAVES):
+    for w in range_constexpr(cta_waves(wave_size)):
         floor_d = fx.max(floor_d, fx.ptr_load(sm.top.ptr + w))
         for g in range_constexpr(groups):
             survivor_mass[g] = survivor_mass[g] + fx.ptr_load(
@@ -560,50 +577,83 @@ def _find_floor(sm, keys: _SlotKeyCounts, top, m, scale, bounds, above, ctx, fmt
     return top - floor_d, inv_z_f, survivor_mass, past, total
 
 
-def _logit_at(token_logits, token_id, geometry, fmt: LogitFormat):
-    """``token_id``'s logit of ``fmt`` as f32, ``token_logits`` its token's
-    ``(first logit's address, vocab shard stride)``
+def _uniform_logit_where(token_logits, token_id, is_read, geometry, fmt: LogitFormat):
+    """A uniform ``token_id``'s logit of ``fmt`` as f32 where ``is_read``
+    (uniform), elsewhere 0 with no access: the load issued either way,
+    through a resource of no extent where not read. ``token_logits`` its
+    token's ``(first logit's address, vocab shard stride)``
     (`logits.logit_offset`)."""
     base, vocab_shard_stride = token_logits
-    dtype = logit_type(fmt)
     if const_expr(geometry.num_vocab_shards == 1):
-        return ld_f32(base, token_id, dtype)
-    at = logit_offset(token_id, geometry, vocab_shard_stride) * fmt.bytes
-    return ld_f32(base + at, 0, dtype)
+        at, index, extent = Int64(0), token_id, geometry.vocab_size * fmt.bytes
+    else:
+        at = logit_offset(token_id, geometry, vocab_shard_stride) * fmt.bytes
+        index, extent = Int32(0), fmt.bytes
+    logits = rsrc(base + at, is_read.select(Int64(extent), Int64(0)))
+    return Float32(bo.buffer_load(logits, index, vec_width=1, dtype=logit_type(fmt)))
+
+
+def _gather_q_and_draft_logit(
+    q_loads, draft, token_logits, q_ctx, is_filtered: bool = False
+):
+    """A slot's stored q's logits (`q_candidates.gather_q_candidate_logits`,
+    ``q_ctx`` and ``is_filtered`` its) and its draft id x's, issued once
+    their words land (``q_loads``; ``draft`` x's input entry and whether the
+    slot drafts): -> ``(its QCandidates, x, x's logit)``. x's logit is read
+    on a draft slot alone, so a slot without one waits on no access of its
+    own; all of them kept issued here, read where p_f(x), p_at or the record
+    takes them."""
+    x_entry, is_draft = draft
+    loaded = gather_q_candidate_logits(q_loads, token_logits, q_ctx, is_filtered)
+    x = uniform(x_entry)
+    lx = _uniform_logit_where(token_logits, x, is_draft, q_ctx[-2], q_ctx[-1])
+    keep_issued()
+    return loaded, x, lx
 
 
 @traced
-def _finish(sm, span, draft, stats, out, q, loaded: QCandidates, ctx):
+def _store_draft_token(x, is_draft, tid, out):
+    """A draft slot's draft id x into ``out`` (its pointer and the slot)."""
+    ptr, slot = out
+    if is_draft & (tid == 0):
+        bo.buffer_store(x, rsrc(ptr), slot)
+
+
+@traced
+def _finish(
+    sm, span, draft, stats, out, q, loaded: QCandidates, ctx, access: HandOffAccess
+):
     """Store a sampled slot's p_f and, for a draft slot, p_f(x), q(x) and
     its stored q's (module doc, items 3 and 4): ``draft`` its draft id x
     and x's logit, ``q`` its stored ids and probabilities
-    (`load_q_candidates`, a pending slot's `load_q_candidate_words`) and
+    (`issued_q_candidate_words`, a pending slot's `load_q_candidate_words`) and
     p_at, ``loaded`` its `QCandidates`;
-    ``out`` `RENORM_OUTPUT_ARGS`' by name."""
+    ``out`` `RENORM_OUTPUT_ARGS`' by name, stored as ``access`` says (the
+    chain's reader: a later launch's, or a pending slot's request CTA in the
+    chain launch itself)."""
     slot_in_req, num_draft_tokens, slot = span
     x, lx = draft
     m, scale, inv_z_f, floor_key, survivor_mass = stats
     tid = ctx[0]
     geometry, fmt = ctx[-2:]
-    num_tiles = geometry.tiles
+    num_tiles = geometry.num_tiles
     if tid == 0:
-        bo.buffer_store(m, rsrc(out["row_max_out"]), slot)
-        bo.buffer_store(inv_z_f, rsrc(out["inv_z_f_out"]), slot)
-        bo.buffer_store(floor_key, rsrc(out["floor_key_out"]), slot)
-        bo.buffer_store(loaded.count, rsrc(out["q_candidate_count_out"]), slot)
+        store_pending(access, m, out["row_max_out"], slot)
+        store_pending(access, inv_z_f, out["inv_z_f_out"], slot)
+        store_pending(access, floor_key, out["floor_key_out"], slot)
+        store_pending(access, loaded.q_count, out["q_candidate_count_out"], slot)
     _store_slot_tile_values(
-        survivor_mass, out["survivor_mass_out"], slot, num_tiles, tid
+        survivor_mass, out["survivor_mass_out"], slot, num_tiles, tid, access
     )
     px = Float32(0.0)
     qx = Float32(0.0)
     p_f_on_q_candidates = Float32(0.0)
-    stored_share = [Float32(0.0) for _ in range(tile_groups(num_tiles))]
+    stored_share = [Float32(0.0) for _ in range(tile_groups(num_tiles, wave_of(None)))]
     if slot_in_req < num_draft_tokens:
         lx = uniform_f32(lx)
         kept = (max_key(lx, fmt) >= floor_key) & (inv_z_f > 0.0)
         px = kept.select(hw_exp2((lx - m) * scale) * inv_z_f, Float32(0.0))
-        has_q = loaded.has
-        if has_q:
+        if loaded.has_q:
             qx, p_f_on_q_candidates, stored_share = p_at_q_candidates(
                 sm,
                 q,
@@ -611,23 +661,34 @@ def _finish(sm, span, draft, stats, out, q, loaded: QCandidates, ctx):
                 x,
                 (m, scale, inv_z_f, floor_key, slot),
                 ctx,
+                access,
             )
     if tid == 0:
-        bo.buffer_store(px, rsrc(out["px_out"]), slot)
-        bo.buffer_store(qx, rsrc(out["qx_out"]), slot)
-        bo.buffer_store(p_f_on_q_candidates, rsrc(out["p_f_on_q_candidates_out"]), slot)
+        store_pending(access, px, out["px_out"], slot)
+        store_pending(access, qx, out["qx_out"], slot)
+        store_pending(access, p_f_on_q_candidates, out["p_f_on_q_candidates_out"], slot)
     _store_slot_tile_values(
-        stored_share, out["survivor_mass_on_q_candidates_out"], slot, num_tiles, tid
+        stored_share,
+        out["survivor_mass_on_q_candidates_out"],
+        slot,
+        num_tiles,
+        tid,
+        access,
     )
 
 
 @traced
-def _store_slot_tile_values(values, ptr, slot, num_tiles: int, tid):
+def _store_slot_tile_values(
+    values, ptr, slot, num_tiles: int, tid, access: HandOffAccess
+):
     """A slot's per-tile ``values`` (a lane its tile of each group) stored
-    at ``ptr``'s ``[num_slots, num_tiles]`` row, by the first wave."""
-    for g in range_constexpr(tile_groups(num_tiles)):
-        if tid < group_tiles(num_tiles, g):
-            bo.buffer_store(values[g], rsrc(ptr), slot * num_tiles + group_tile(tid, g))
+    at ``ptr``'s ``[num_slots, num_tiles]`` row, by the first wave, as
+    ``access`` says."""
+    wave_size = wave_of(None)
+    for g in range_constexpr(tile_groups(num_tiles, wave_size)):
+        if tid < group_tiles(num_tiles, g, wave_size):
+            tile = group_tile(tid, g, wave_size)
+            store_pending(access, values[g], ptr, slot * num_tiles + tile)
 
 
 @traced
@@ -657,31 +718,160 @@ def _queue_pending_slot(
 
 
 class RenormBuildParams(NamedTuple):
-    """A renorm build's constants (`renorm_build_params`;
-    ``q_entries_per_thread`` q ids a thread)."""
+    """A renorm build's constants (`renorm_build_params`), its build key:
+    `launch_keys.renorm_symbol`'s parameters in their order."""
 
     slots_per_req: int
     geometry: LogitShards
     num_q_candidates: int
-    q_entries_per_thread: int
     filtered: bool
     has_per_req_top_k: bool
     has_per_req_top_p: bool
-    id_words: int
+    num_index_entry_words: int
     fmt: LogitFormat
 
+    @property
+    def q_entries_per_thread(self) -> int:
+        """Stored q ids a thread (`layout.q_entries_per_thread_for`)."""
+        return q_entries_per_thread_for(self.num_q_candidates)
 
-def _q_words_past_floor(sm, tid, q_words, c: RenormBuildParams):
-    """A slot's stored q's ids and probabilities where its outputs use them:
-    a filtered build's from the LDS park they waited out the floor in, an
-    unfiltered one's (no floor) as loaded."""
-    if const_expr(c.filtered):
-        return parked_q_candidate_words(sm, tid, c.q_entries_per_thread)
-    return q_words
+
+def _finish_slot(sm, launch, span, draft, stats, q, build: RenormBuildParams, ctx):
+    """A sampled slot's outputs not pending (`_finish`), its output
+    arguments read here off ``launch``'s kernel: ``q`` its stored ids and
+    probabilities and its `QCandidates`."""
+    slot, kernel, vocab_size = launch
+    slot_in_req, num_draft_tokens = span
+    (ids, probs), loaded = q
+    tid, lane, wave, _ = ctx
+    outputs = read_stage_args(kernel, (*RENORM_OUTPUT_ARGS, "p_at_q_candidates_out"))
+    _finish(
+        sm,
+        (slot_in_req, num_draft_tokens, slot),
+        draft,
+        stats,
+        outputs,
+        (ids, probs, outputs["p_at_q_candidates_out"]),
+        loaded,
+        (
+            tid,
+            lane,
+            wave,
+            build.num_q_candidates,
+            build.q_entries_per_thread,
+            vocab_size,
+            build.geometry,
+            build.fmt,
+        ),
+        ACROSS_LAUNCHES,
+    )
+
+
+def _gather_parked_q_and_draft(sm, q_loads, draft, q, out):
+    """A slot's stored q's ids parked in ``sm`` once they land (its
+    probabilities copied there as issued), then its logits and x's gathered
+    (`_gather_q_and_draft_logit`; ``q`` the token's logits and the gather's
+    context), x stored to ``out`` on a draft slot: -> ``(its QCandidates, x,
+    x's logit)``."""
+    token_logits, q_ctx = q
+    _, is_draft = draft
+    tid = q_ctx[0]
+    park_q_candidate_ids(sm, tid, q_loads.ids)
+    # parked ahead of the gather, its addresses computed and issued past it
+    keep_issued()
+    loaded, x, lx = _gather_q_and_draft_logit(
+        q_loads, draft, token_logits, q_ctx, is_filtered=True
+    )
+    _store_draft_token(x, is_draft, tid, out)
+    return loaded, x, lx
 
 
 @traced
-def renorm_slot(sm, slot, kernel, c: RenormBuildParams):
+def _renorm_filtered_slot(sm, launch, tiles, span, draft, q, build, ctx):
+    """A filtered build's slot past its tile statistics (``tiles``, with
+    whether it samples): a sampled slot's window counts issued first, the
+    stored q's logits and x's past them, parked under its floor; a greedy
+    slot's x stored alone. -> whether the slot is pending."""
+    slot, kernel, slot_args = launch
+    tile_max, m, sound, z, share, scale, sampled = tiles
+    slot_in_req, num_draft_tokens, top_k, top_p = span
+    q_loads, token_logits, q_ctx = q
+    tid = ctx[0]
+    fmt = build.fmt
+    vocab_size = slot_args["vocab_size"]
+    num_tiles = build.geometry.num_tiles
+    out = (slot_args["draft_token_out"], slot)
+    pending = Int32(0)
+    if sampled:
+        floor_key = Int32(fmt.no_floor)
+        inv_z_f = Float32(0.0)
+        survivor_mass = share
+        top = max_key(m, fmt)
+        on = any_filter_enabled(top_k, top_p, vocab_size)
+        bounds = filter_bounds(top_k, top_p, z, ctx[-1])
+        counts = slot_args["counts_ptr"] + Int64(slot) * (num_tiles * WINDOW * 2)
+        # the window counts issued before the q's gather waits on its words,
+        # the gather landing under the floor; issued whatever the slot, so no
+        # branch's merge holds them
+        is_floored = uniform((sound & on).select(Int32(1), Int32(0))) != 0
+        keys = _load_window_key_counts(
+            counts, tile_max, top, tid, num_tiles, fmt, is_floored
+        )
+        keep_issued()
+        # the scheduler moves nothing across: no read of the q's words (its
+        # count's readfirstlane among them) hoisted ahead of the counts
+        rocdl.sched_barrier(0)
+        loaded, x, lx = _gather_parked_q_and_draft(
+            sm, q_loads, draft, (token_logits, q_ctx), out
+        )
+        if is_floored:
+            floor_key, inv_z_f, survivor_mass, past, total = _find_floor(
+                sm, keys, top, m, scale, bounds, (Int32(0), Int64(0)), ctx, fmt
+            )
+            pending = ((~past) & (total < vocab_size)).select(Int32(1), Int32(0))
+        else:
+            # 1 / Z where no floor sets 1 / Z_f, off the floored path
+            inv_z_f = sound.select(Float32(1.0) / z, Float32(0.0))
+        if pending != 0:
+            record = {
+                PendingRecord.Z: z,
+                PendingRecord.SCALE: scale,
+                PendingRecord.TOP_K: top_k,
+                PendingRecord.TOP_P: top_p,
+                PendingRecord.DRAFTS: num_draft_tokens,
+                PendingRecord.DRAFT: x,
+                PendingRecord.DRAFT_LOGIT: lx,
+                PendingRecord.Q_ROW: recorded_q_row(loaded),
+                PendingRecord.Q_COUNT: loaded.q_count,
+            }
+            _queue_pending_slot(
+                slot,
+                m,
+                record,
+                loaded.logits,
+                read_stage_args(kernel, PENDING_QUEUE_ARGS),
+                build.num_q_candidates,
+                tid,
+            )
+        if pending == 0:
+            _finish_slot(
+                sm,
+                (slot, kernel, vocab_size),
+                (slot_in_req, num_draft_tokens),
+                (x, lx),
+                (m, scale, inv_z_f, floor_key, survivor_mass),
+                (parked_q_candidate_words(sm, tid, build.q_entries_per_thread), loaded),
+                build,
+                ctx,
+            )
+    else:
+        x_entry, is_draft = draft
+        _store_draft_token(uniform(x_entry), is_draft, tid, out)
+    return pending
+
+
+@traced
+def renorm_slot(sm, slot, kernel, build: RenormBuildParams):
     """One slot's renorm (module doc) from its tile statistics, a pending
     slot's queued with its record for the chain launch's helpers to finish
     (`finish_pending_slot`); each part's arguments read at its start off the
@@ -689,143 +879,126 @@ def renorm_slot(sm, slot, kernel, c: RenormBuildParams):
     `kernel_args.read_stage_args`); ``sm`` a `renorm_smem` allocated. ->
     whether the slot is pending."""
     tid = fx.thread_idx.x
-    lane = tid % 64
-    wave = tid // 64
-    frac_bits = mass_frac_bits(c.geometry.vocab_size)
+    lane = tid % wave_of(None)
+    wave = tid // wave_of(None)
+    frac_bits = mass_frac_bits(build.geometry.vocab_size)
     ctx = (tid, lane, wave, frac_bits)
-    has_per_req_filters = (c.has_per_req_top_k, c.has_per_req_top_p)
+    has_per_req_filters = (build.has_per_req_top_k, build.has_per_req_top_p)
     # a filtered build's floor arguments with the head's: one wait for both
-    v = read_stage_args(kernel, (*SLOT_INPUT_ARGS, *(FLOOR_ARGS if c.filtered else ())))
-    vocab_size = v["vocab_size"]
-    num_tiles = c.geometry.tiles
-    fmt = c.fmt
+    slot_args = read_stage_args(
+        kernel, (*SLOT_INPUT_ARGS, *(FLOOR_ARGS if build.filtered else ()))
+    )
+    vocab_size = slot_args["vocab_size"]
+    num_tiles = build.geometry.num_tiles
+    fmt = build.fmt
     # What the slot and its request alone locate, issued before the span:
     # nothing of it waits on cu_num_draft_tokens.
     handed = _load_tile_stats(
-        (v["tile_max_ptr"], v["tile_argmax_ptr"], v["tile_exp_sum_ptr"]),
+        (
+            slot_args["tile_max_ptr"],
+            slot_args["tile_argmax_ptr"],
+            slot_args["tile_exp_sum_ptr"],
+        ),
         slot,
         num_tiles,
         lane,
     )
-    temp = uniform_f32(ld_f32(v["temperatures"], slot // c.slots_per_req))
+    temp = uniform_f32(ld_f32(slot_args["temperatures"], slot // build.slots_per_req))
+    q_row_base = load_q_row_base(slot_args["q_row_base"], slot // build.slots_per_req)
+    if const_expr(build.filtered):
+        # the request's bounds too: the window counts' issue waits on
+        # nothing past these
+        top_k, top_p = request_filter(
+            slot // build.slots_per_req,
+            *FilterArgs(*(slot_args[k] for k in FILTER_ARGS)),
+            *has_per_req_filters,
+        )
+    # ... and kept issued here: none of them sinks into the branch that reads
+    # them, past the waits for the stored q and the draft id
+    keep_issued()
     (req_idx, slot_in_req, start, num_draft_tokens), base = slot_span_and_logits_base(
-        slot, v["cu_num_draft_tokens"], logits_args(v), c.slots_per_req, fmt
+        slot,
+        slot_args["cu_num_draft_tokens"],
+        logits_args(slot_args),
+        build.slots_per_req,
+        fmt,
     )
-    # The stored q read whole before the statistics: nothing of it waits on
+    # The draft id x read with the stored q, whatever the slot (one without a
+    # draft reads entry 0's id, which nothing past it reads): no branch holds
+    # it, and it is waited on past the q's issue, so its wait follows none of
+    # the q's loads.
+    is_draft = slot_in_req < num_draft_tokens
+    x_entry = load_index_entry(
+        slot_args["input_ids"],
+        is_draft.select(
+            verify_token_index(slot_in_req, req_idx, start, num_draft_tokens) + 1,
+            Int32(0),
+        ),
+        build.num_index_entry_words,
+    )
+    # The stored q issued whole before the statistics: nothing of it waits on
     # them or the floor.
     early = read_stage_args(kernel, (*Q_READ_ARGS, "vocab_shard_stride"))
-    loaded, q_words = load_q_candidates(
+    token_logits = (base, early["vocab_shard_stride"])
+    q_ctx = (tid, build.num_q_candidates, build.q_entries_per_thread)
+    q_loads = issue_q_candidate_loads(
         tuple(early[k] for k in Q_READ_ARGS),
-        (req_idx, slot_in_req, num_draft_tokens),
-        (base, early["vocab_shard_stride"]),
-        (
-            tid,
-            c.num_q_candidates,
-            c.q_entries_per_thread,
-            vocab_size,
-            c.geometry,
-            fmt,
-        ),
+        (q_row_base, slot_in_req, num_draft_tokens),
+        q_ctx,
+        sm.q_probs_park if build.filtered else None,
     )
-    if const_expr(c.filtered):
-        park_q_candidate_words(sm, tid, q_words)
+    q_ctx = (*q_ctx, vocab_size, build.geometry, fmt)
+    if const_expr(build.filtered):
+        # gathered past the window counts' issue (below)
+        keep_issued()
+        gathered = None
+    else:
+        # gathered as soon as the q words land, under the statistics
+        gathered = _gather_q_and_draft_logit(
+            q_loads, (x_entry, is_draft), token_logits, q_ctx
+        )
     pending = Int32(0)
     if slot_in_req <= num_draft_tokens:
         scale = exp2_scale(temp)
-        x = Int32(0)
-        # x's logit read as soon as x is: nothing waits on it before p_f(x).
-        lx = Float32(0.0)
-        if slot_in_req < num_draft_tokens:
-            x = index_entry(
-                v["input_ids"],
-                verify_token_index(slot_in_req, req_idx, start, num_draft_tokens) + 1,
-                c.id_words,
-            )
-            lx = _logit_at((base, early["vocab_shard_stride"]), x, c.geometry, fmt)
-            if tid == 0:
-                bo.buffer_store(x, rsrc(v["draft_token_out"]), slot)
+        if const_expr(not build.filtered):
+            loaded, x, lx = gathered
+            q_words = issued_q_candidate_words(q_loads)
+            _store_draft_token(x, is_draft, tid, (slot_args["draft_token_out"], slot))
         sampled = temp > SAMPLER_EPS
         tile_max, m, argmax, sound, z, share = _tile_stats(handed, scale)
         if tid == 0:
-            bo.buffer_store(argmax, rsrc(v["argmax_out"]), slot)
-        if sampled:
-            floor_key = Int32(fmt.no_floor)
-            inv_z_f = sound.select(Float32(1.0) / z, Float32(0.0))
-            survivor_mass = share
-            top = max_key(m, fmt)
-            if const_expr(c.filtered):
-                filters = FilterArgs(*(v[k] for k in FILTER_ARGS))
-                top_k, top_p = request_filter(req_idx, *filters, *has_per_req_filters)
-                on = any_filter_enabled(top_k, top_p, vocab_size)
-                bounds = filter_bounds(top_k, top_p, z, frac_bits)
-                counts = v["counts_ptr"] + Int64(slot) * (num_tiles * WINDOW * 2)
-                if sound & on:
-                    floor_key, inv_z_f, survivor_mass, past, total = _find_floor(
-                        sm,
-                        _load_window_key_counts(
-                            counts, tile_max, top, tid, num_tiles, fmt
-                        ),
-                        top,
-                        m,
-                        scale,
-                        bounds,
-                        (Int32(0), Int64(0)),
-                        ctx,
-                        fmt,
-                    )
-                    pending = ((~past) & (total < vocab_size)).select(
-                        Int32(1), Int32(0)
-                    )
-                if pending != 0:
-                    record = {
-                        PendingRecord.Z: z,
-                        PendingRecord.SCALE: scale,
-                        PendingRecord.TOP_K: top_k,
-                        PendingRecord.TOP_P: top_p,
-                        PendingRecord.DRAFTS: num_draft_tokens,
-                        PendingRecord.DRAFT: x,
-                        PendingRecord.DRAFT_LOGIT: lx,
-                        PendingRecord.Q_ROW: recorded_q_row(loaded),
-                        PendingRecord.Q_COUNT: loaded.count,
-                    }
-                    _queue_pending_slot(
-                        slot,
-                        m,
-                        record,
-                        loaded.logits,
-                        read_stage_args(kernel, PENDING_QUEUE_ARGS),
-                        c.num_q_candidates,
-                        tid,
-                    )
-            if pending == 0:
-                o = read_stage_args(
-                    kernel, (*RENORM_OUTPUT_ARGS, "p_at_q_candidates_out")
-                )
-                ids, probs = _q_words_past_floor(sm, tid, q_words, c)
-                _finish(
+            bo.buffer_store(argmax, rsrc(slot_args["argmax_out"]), slot)
+        if const_expr(build.filtered):
+            pending = _renorm_filtered_slot(
+                sm,
+                (slot, kernel, slot_args),
+                (tile_max, m, sound, z, share, scale, sampled),
+                (slot_in_req, num_draft_tokens, top_k, top_p),
+                (x_entry, is_draft),
+                (q_loads, token_logits, q_ctx),
+                build,
+                ctx,
+            )
+        else:
+            if sampled:
+                floor_key = Int32(fmt.no_floor)
+                inv_z_f = sound.select(Float32(1.0) / z, Float32(0.0))
+                survivor_mass = share
+                _finish_slot(
                     sm,
-                    (slot_in_req, num_draft_tokens, slot),
+                    (slot, kernel, vocab_size),
+                    (slot_in_req, num_draft_tokens),
                     (x, lx),
                     (m, scale, inv_z_f, floor_key, survivor_mass),
-                    o,
-                    (ids, probs, o["p_at_q_candidates_out"]),
-                    loaded,
-                    (
-                        tid,
-                        lane,
-                        wave,
-                        c.num_q_candidates,
-                        c.q_entries_per_thread,
-                        vocab_size,
-                        c.geometry,
-                        fmt,
-                    ),
+                    (q_words, loaded),
+                    build,
+                    ctx,
                 )
     return pending
 
 
 @traced
-def finish_pending_slot(sm, slot, kernel, c: RenormBuildParams):
+def finish_pending_slot(sm, slot, kernel, build: RenormBuildParams):
     """A pending slot's finish once its floor counts are whole, by the chain
     launch's helper that completes them (`pending_floor_helper_ctas`): its
     record (`layout.PendingRecord`: what its slot CTA held of it when it
@@ -836,50 +1009,54 @@ def finish_pending_slot(sm, slot, kernel, c: RenormBuildParams):
     in the window. ``kernel``: `renorm_context`'s; ``sm`` a `renorm_smem`
     allocated."""
     tid = fx.thread_idx.x
-    lane = tid % 64
-    wave = tid // 64
-    vocab_size = c.geometry.vocab_size
+    lane = tid % wave_of(None)
+    wave = tid // wave_of(None)
+    vocab_size = build.geometry.vocab_size
     frac_bits = mass_frac_bits(vocab_size)
-    num_tiles = c.geometry.tiles
-    fmt = c.fmt
+    num_tiles = build.geometry.num_tiles
+    fmt = build.fmt
     access = ACROSS_LAUNCHES
     f = read_stage_args(kernel, PENDING_FINISH_ARGS)
-    at = slot * pending_record_words(c.num_q_candidates)
+    at = slot * pending_record_words(build.num_q_candidates)
     head = {
         field: load_pending_i32(access, f["pending_record"], at + field)
         for field in PendingRecord
     }
-    first = at + PENDING_RECORD_HEAD + tid * c.q_entries_per_thread
+    first = at + PENDING_RECORD_HEAD + tid * build.q_entries_per_thread
     logits = [
         load_pending_f32(access, f["pending_record"], first + e)
-        for e in range_constexpr(c.q_entries_per_thread)
+        for e in range_constexpr(build.q_entries_per_thread)
     ]
     m = load_pending_f32(access, f["row_max_out"], slot)
     floor_bin, above, keys, tile_mass = _load_floor_counts(
         f, f["counts_ptr"], slot, num_tiles, (tid, lane)
     )
-    r = {field: uniform(w) for field, w in head.items()}
+    record = {field: uniform(w) for field, w in head.items()}
     loaded = recorded_q_candidates(
-        r[PendingRecord.Q_ROW],
-        r[PendingRecord.Q_COUNT],
+        record[PendingRecord.Q_ROW],
+        record[PendingRecord.Q_COUNT],
         logits,
         tid,
-        c.num_q_candidates,
-        c.q_entries_per_thread,
+        build.num_q_candidates,
+        build.q_entries_per_thread,
     )
-    o = read_stage_args(kernel, (*RENORM_OUTPUT_ARGS, *Q_ARGS))
+    outputs = read_stage_args(kernel, (*RENORM_OUTPUT_ARGS, *Q_ARGS))
     ids, probs = load_q_candidate_words(
-        o["q_ids"], o["q_probs"], loaded, c.q_entries_per_thread, c.num_q_candidates
+        outputs["q_ids"],
+        outputs["q_probs"],
+        loaded,
+        build.q_entries_per_thread,
+        build.num_q_candidates,
     )
-    z = r[PendingRecord.Z].bitcast(Float32)
-    scale = r[PendingRecord.SCALE].bitcast(Float32)
-    top_p = r[PendingRecord.TOP_P].bitcast(Float32)
-    bounds = filter_bounds(r[PendingRecord.TOP_K], top_p, z, frac_bits)
+    z = record[PendingRecord.Z].bitcast(Float32)
+    scale = record[PendingRecord.SCALE].bitcast(Float32)
+    top_p = record[PendingRecord.TOP_P].bitcast(Float32)
+    bounds = filter_bounds(record[PendingRecord.TOP_K], top_p, z, frac_bits)
     m = uniform_f32(m)
     floor_key, inv_z_f, bin_mass, _, _ = _find_floor(
         sm,
         keys,
-        max_key(m, fmt) - floor_bin * WIDTH,
+        max_key(m, fmt) - floor_bin * KEYS_PER_BIN,
         m,
         scale,
         bounds,
@@ -887,45 +1064,52 @@ def finish_pending_slot(sm, slot, kernel, c: RenormBuildParams):
         (tid, lane, wave, frac_bits),
         fmt,
     )
-    slot_in_req = slot - (slot // c.slots_per_req) * c.slots_per_req
+    slot_in_req = slot - (slot // build.slots_per_req) * build.slots_per_req
     _finish(
         sm,
-        (slot_in_req, r[PendingRecord.DRAFTS], slot),
-        (r[PendingRecord.DRAFT], r[PendingRecord.DRAFT_LOGIT].bitcast(Float32)),
+        (slot_in_req, record[PendingRecord.DRAFTS], slot),
+        (
+            record[PendingRecord.DRAFT],
+            record[PendingRecord.DRAFT_LOGIT].bitcast(Float32),
+        ),
         (m, scale, inv_z_f, floor_key, [t + s for t, s in zip(tile_mass, bin_mass)]),
-        o,
-        (ids, probs, o["p_at_q_candidates_out"]),
+        outputs,
+        (ids, probs, outputs["p_at_q_candidates_out"]),
         loaded,
         (
             tid,
             lane,
             wave,
-            c.num_q_candidates,
-            c.q_entries_per_thread,
+            build.num_q_candidates,
+            build.q_entries_per_thread,
             vocab_size,
-            c.geometry,
+            build.geometry,
             fmt,
         ),
+        WITHIN_LAUNCH,
     )
 
 
 @functools.cache
-def renorm_smem(geometry: LogitShards, q_park_words: int = 0):
+def renorm_smem(geometry: LogitShards, wave_size: int, q_park_words: int = 0):
     """A slot's renorm's LDS (`renorm_slot`'s and `finish_pending_slot`'s
-    ``sm``), over ``geometry``'s tiles; ``q_park_words`` > 0 (a filtered
-    renorm launch's): the stored q's ids and probabilities parked across
-    the floor (`q_candidates.park_q_candidate_words`)."""
-    tile_words = wave_tile_words(geometry.tiles)
+    ``sm``), over ``geometry``'s tiles, on a target of ``wave_size`` lanes;
+    ``q_park_words`` > 0 (a filtered renorm launch's): the stored q's ids
+    and probabilities parked across the floor
+    (`q_candidates.park_q_candidate_ids`, `issue_q_candidate_loads`'
+    ``probs_park``)."""
+    tile_words = wave_tile_words(geometry.num_tiles, wave_size)
+    num_waves = cta_waves(wave_size)
 
     @fx.struct
     class Smem:
-        scan: fx.Array[Int32, 4 * WAVES, 16]
-        top: fx.Array[Int32, WAVES, 16]
+        scan: fx.Array[Int32, 4 * num_waves, 16]
+        top: fx.Array[Int32, num_waves, 16]
         ends: fx.Array[Int32, 4, 16]
         tile_mass: fx.Array[Float32, tile_words, 16]
         share: fx.Array[Float32, tile_words, 16]
-        f_tot: fx.Array[Float32, WAVES, 16]
-        q_tot: fx.Array[Float32, WAVES, 16]
+        p_f_total: fx.Array[Float32, num_waves, 16]
+        qx_total: fx.Array[Float32, num_waves, 16]
         if q_park_words:
             q_ids_park: fx.Array[Int32, q_park_words, 16]
             q_probs_park: fx.Array[Float32, q_park_words, 16]
@@ -961,7 +1145,7 @@ def renorm_build_params(
     filtered: bool,
     has_per_req_top_k: bool,
     has_per_req_top_p: bool,
-    id_words: int,
+    num_index_entry_words: int,
     fmt: LogitFormat,
 ) -> RenormBuildParams:
     """A renorm build's constants: the renorm launch's (`_build`) and the
@@ -973,43 +1157,24 @@ def renorm_build_params(
         slots_per_req,
         geometry,
         num_q_candidates,
-        q_entries_per_thread_for(num_q_candidates),
         filtered,
         has_per_req_top_k,
         has_per_req_top_p,
-        id_words,
+        num_index_entry_words,
         fmt,
     )
 
 
 @functools.cache
-def _build(
-    slots_per_req: int,
-    geometry: LogitShards,
-    num_q_candidates: int,
-    filtered: bool,
-    has_per_req_top_k: bool,
-    has_per_req_top_p: bool,
-    id_words: int,
-    fmt: LogitFormat,
-):
+def _build(build: RenormBuildParams):
     """The renorm of every slot, a CTA each; filtered, its pending slots
-    queued (`pending_floor_queue`, in `QUEUE_PARTS` parts) for the chain
+    queued (`pending_floor_queue`, in `queue_parts` parts) for the chain
     launch's helpers (`pending_floor_helper_ctas`)."""
-    key = (
-        slots_per_req,
-        geometry,
-        num_q_candidates,
-        filtered,
-        has_per_req_top_k,
-        has_per_req_top_p,
-        id_words,
-        fmt,
-    )
-    c = renorm_build_params(*key)
-    parts = QUEUE_PARTS
-    Smem = renorm_smem(geometry, THREADS * c.q_entries_per_thread if c.filtered else 0)
-    name = renorm_symbol(*key)
+    wave_size = wave_of(None)
+    parts = queue_parts(wave_size)
+    q_park_words = THREADS * build.q_entries_per_thread if build.filtered else 0
+    Smem = renorm_smem(build.geometry, wave_size, q_park_words)
+    name = renorm_symbol(*build)
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def renorm(
@@ -1058,18 +1223,18 @@ def _build(
         got = locals()
         fields = kernarg_fields(python_signature(renorm))
         params = {n: got[n] for n in fields}
-        kernel = renorm_context(fields, params, params, c)
+        kernel = renorm_context(fields, params, params, build)
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
         sm = fx.SharedAllocator().allocate(Smem).peek()
-        pending = renorm_slot(sm, bid, kernel, c)
-        if const_expr(c.filtered):
-            a = read_stage_args(kernel, ANNOUNCE_ARGS)
+        pending = renorm_slot(sm, bid, kernel, build)
+        if const_expr(build.filtered):
+            announce_args = read_stage_args(kernel, ANNOUNCE_ARGS)
             queue_if_pending_and_signal(
-                a["sync"],
-                a["sync_next"],
-                a["queue"],
-                a["done"],
+                announce_args["sync"],
+                announce_args["sync_next"],
+                announce_args["queue"],
+                announce_args["done"],
                 pending,
                 bid,
                 (parts, queue_part_capacity(fx.grid_dim.x, parts)),
@@ -1185,24 +1350,24 @@ class RenormBuild(NamedTuple):
     and ``slots_per_req``."""
 
     filters: object
-    id_words: int
+    num_index_entry_words: int
     num_q_candidates: int
     slots_per_req: int
 
 
-def renorm_key(layout: LogitLayout, build: RenormBuild) -> tuple:
-    """The renorm build key (`renorm_build_params`' parameters) of a
-    verify's logits (``layout``) and ``build``: the renorm launch's, and
-    that of the chain launch's finish."""
+def renorm_key(layout: LogitLayout, build: RenormBuild) -> RenormBuildParams:
+    """The renorm build key (`renorm_build_params`) of a verify's logits
+    (``layout``) and ``build``: the renorm launch's, and that of the chain
+    launch's finish."""
     filters = build.filters
-    return (
+    return renorm_build_params(
         build.slots_per_req,
         layout.geometry,
         build.num_q_candidates,
         filters.filtered,
         filters.has_per_req_top_k,
         filters.has_per_req_top_p,
-        build.id_words,
+        build.num_index_entry_words,
         layout.fmt,
     )
 
@@ -1233,7 +1398,7 @@ def top_k_top_p_renorm_from_tile_stats(
     (`pending_floor_helper_ctas`), which find its floor and finish it.
     ``layout`` the logits' and ``values`` the step's (`ratio_verify`)."""
     geometry = layout.geometry
-    launch = _build(*renorm_key(layout, build))
+    launch = _build(renorm_key(layout, build))
     arg = VerifyArg
     launch_replay.launch(
         launch,

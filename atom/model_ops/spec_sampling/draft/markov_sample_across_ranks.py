@@ -88,7 +88,6 @@ from atom.model_ops.spec_sampling.draft.sample_peer_buffer import (
 )
 from atom.model_ops.spec_sampling.draft.top_k_radix_select import (
     MIN_COPIES,
-    THREADS,
     RadixHist,
     cta_waves,
     high_pass,
@@ -97,7 +96,13 @@ from atom.model_ops.spec_sampling.draft.top_k_radix_select import (
     plane_words,
     select_top_n,
 )
-from atom.mono.device.ops import CM_DEV, CM_SYS, launcher, rsrc, uniform_below, wave_of
+from atom.model_ops.spec_sampling.draft.unit_plan import BLOCK_IDS, THREADS
+from atom.model_ops.spec_sampling.hand_off import (
+    ACROSS_LAUNCHES,
+    ACROSS_RANKS,
+    store_hand_off,
+)
+from atom.mono.device.ops import launcher, rsrc, uniform_below, wave_of
 from atom.mono.device.pointers import ld_inv_i32
 from atom.mono.device.queue import take, word
 from atom.mono.device.ranks import group_view
@@ -113,10 +118,6 @@ def _flags_layout(tp_size: int) -> PeerLayout:
     scope: `sync.preg`); the candidate flags from its start, the q-row flags
     where the kernel's arguments say."""
     return PeerLayout([("flags", 1, Writers.GROUP)], {Writers.GROUP: tp_size})
-
-
-def _no_mark(point):
-    """A build without timeline stamps."""
 
 
 @functools.cache
@@ -244,8 +245,8 @@ def build_across_ranks(int64_out: bool, keys_per_thread: int, tp_size: int):
             )
             stats_rsrc = token_stats(stats, token_idx, num_local_tiles)
             if const_expr(blocks_on_waves):
-                block = wave * (lanes * keys_per_thread) // (8 * THREADS)
-                writes_head = (wave * (lanes * keys_per_thread)) % (8 * THREADS) == 0
+                block = wave * (lanes * keys_per_thread) // BLOCK_IDS
+                writes_head = (wave * (lanes * keys_per_thread)) % BLOCK_IDS == 0
             else:
                 block = fx.min(wave, num_rank_blocks - 1)
                 writes_head = wave < num_rank_blocks
@@ -262,11 +263,11 @@ def build_across_ranks(int64_out: bool, keys_per_thread: int, tp_size: int):
                 lds_head_out(wave_block_head, lds.heads.ptr, block)
                 max_logit, argmax, z = wave_block_head
                 head_words = [max_logit.bitcast(Int32), argmax, z.bitcast(Int32)]
-                bo.buffer_store(
+                store_hand_off(
+                    ACROSS_RANKS,
                     fx.Vector.from_elements([*head_words, Int32(0)], fx.Int32),
                     row,
                     HEAD_WORDS * (1 + block),
-                    cache_modifier=CM_SYS,
                 )
             if sampled:
                 high_pass(words, wave_reach, radix, lane, tid)
@@ -278,13 +279,7 @@ def build_across_ranks(int64_out: bool, keys_per_thread: int, tp_size: int):
             num_candidates = Int32(0)
             if sampled & is_finite(rank_max):
                 reach = lowest_storable_key(rank_max, temperature)
-                select_context = (
-                    lane,
-                    wave,
-                    lds,
-                    vocab_start + keys_per_thread * tid,
-                    _no_mark,
-                )
+                select_context = (lane, wave, lds, vocab_start + keys_per_thread * tid)
                 num_candidates = select_top_n(words, reach, cap, radix, select_context)
                 if tid < num_candidates:
                     global_id, key, low_half = selected_entry(
@@ -293,22 +288,22 @@ def build_across_ranks(int64_out: bool, keys_per_thread: int, tp_size: int):
                         tid < num_candidates,
                         (low_plane, token_idx, plane_ids, vocab_start),
                     )
-                    bo.buffer_store(
+                    store_hand_off(
+                        ACROSS_RANKS,
                         fx.Vector.from_elements(
                             [global_id, (key << 16) | low_half], fx.Int32
                         ),
                         row,
                         header_words + 2 * tid,
-                        cache_modifier=CM_SYS,
                     )
             if tid == 0:
-                bo.buffer_store(
+                store_hand_off(
+                    ACROSS_RANKS,
                     fx.Vector.from_elements(
                         [num_candidates, Int32(0), Int32(0), Int32(0)], fx.Int32
                     ),
                     row,
                     0,
-                    cache_modifier=CM_SYS,
                 )
             owner_flags = preg(owner_base, flags_layout, "flags")
             publish(
@@ -388,19 +383,19 @@ def build_across_ranks(int64_out: bool, keys_per_thread: int, tp_size: int):
 
         def rank_q_rows(token_idx):
             """The token's q row in every rank's buffer, as `QRowStores`."""
-            rows = []
+            q_row_stores = []
             for rank_base in rank_bases:
                 row = rsrc(rank_base + q_row(token_idx), Q_ROW_WORDS * 4)
-                rows.append(
+                q_row_stores.append(
                     QRowStores(
                         (row, Q_ROW_IDS_WORD),
                         (row, Q_ROW_PROBS_WORD),
                         (row, Q_ROW_META_WORD),
                         (row, Q_ROW_OUT_WORD),
-                        CM_SYS,
+                        ACROSS_RANKS.policy,
                     )
                 )
-            return rows
+            return q_row_stores
 
         def sample_owned(owned_index):
             """2. The owner's selection and sampling of its token, its q row
@@ -416,20 +411,14 @@ def build_across_ranks(int64_out: bool, keys_per_thread: int, tp_size: int):
             max_logit, argmax, z = merge_heads(
                 head_of, num_token_blocks, temperature, lane
             )
-            rows = rank_q_rows(token_idx)
+            q_row_stores = rank_q_rows(token_idx)
             if sampled & is_finite(max_logit):
                 clear_words(lds.mass.ptr, MASS_WORDS, tid)
                 words = candidate_words(rows_rsrc)
                 reach = lowest_storable_key(max_logit, temperature)
                 gpu.barrier()
                 high_pass(words, reach, radix, lane, tid)
-                select_context = (
-                    lane,
-                    wave,
-                    lds,
-                    candidates_per_thread * tid,
-                    _no_mark,
-                )
+                select_context = (lane, wave, lds, candidates_per_thread * tid)
                 num_selected = select_top_n(words, reach, cap, radix, select_context)
                 entry = candidate_entry(rows_rsrc, tid < num_selected)
                 weigh_cut_store_and_sample(
@@ -441,12 +430,12 @@ def build_across_ranks(int64_out: bool, keys_per_thread: int, tp_size: int):
                         noise_offset + Int64(token_idx) * Int64(vocab_size),
                         top_p,
                     ),
-                    rows,
+                    q_row_stores,
                     False,
-                    (lane, wave, lds, tid, _no_mark),
+                    (lane, wave, lds, tid),
                 )
             else:
-                store_point_mass(argmax, q_base, rows, False, tid)
+                store_point_mass(argmax, q_base, q_row_stores, False, tid)
 
             def put_all(flag_regions, pair_index, value):
                 for flag_region in flag_regions:
@@ -521,16 +510,22 @@ def build_across_ranks(int64_out: bool, keys_per_thread: int, tp_size: int):
                     store_q_row(work_index)
                 work_index = work_index + grid
         # the launch's last CTA moves the count on, past every CTA's read of
-        # it at the entry
+        # it at the entry; the count's next reader this rank's next launch
         gpu.barrier()
         if tid == 0:
             arrived = take(word(launch_counts + 4))
             if arrived == grid - 1:
                 bo.buffer_store(
-                    Int32(0), rsrc(launch_counts, 8), 1, cache_modifier=CM_DEV
+                    Int32(0),
+                    rsrc(launch_counts, 8),
+                    1,
+                    cache_modifier=ACROSS_LAUNCHES.cache,
                 )
                 bo.buffer_store(
-                    launch_tag, rsrc(launch_counts, 8), 0, cache_modifier=CM_DEV
+                    launch_tag,
+                    rsrc(launch_counts, 8),
+                    0,
+                    cache_modifier=ACROSS_LAUNCHES.cache,
                 )
 
     @launcher(name)

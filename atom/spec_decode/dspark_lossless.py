@@ -28,12 +28,12 @@ from atom.model_ops.spec_sampling.sparse_q_store import (
     SparseQStore,
     num_q_candidates_for,
 )
+from atom.model_ops.spec_sampling.targets import IMPLEMENTED_ARCHS
 from atom.model_ops.spec_sampling.verify.ratio_verify import (
     RatioVerifyInputs,
     supports_logits_dtype,
 )
 from atom.models.dspark_draft import DraftSampling
-from atom.mono.device.target import WAVE64_ARCHS
 from atom.spec_decode.draft_q_slots import DraftQSlots
 from atom.spec_decode.draft_q_staging import DraftQStaging
 from atom.spec_decode.dspark_verify import require_ell_from_older_drafts
@@ -42,7 +42,7 @@ from atom.utils import CpuGpuBuffer, envs
 logger = logging.getLogger("atom")
 
 #: Persistent q slots, as a multiple of `max_num_seqs`; one slot holds one
-#: request's block of T q rows. Slots are reclaimed by expiry (`DraftQSlots`), and
+#: request's block of `draft_tokens_per_seq` q rows. Slots are reclaimed by expiry (`DraftQSlots`), and
 #: the headroom above the live set is what makes the expired entry usually a
 #: finished request rather than a running one.
 _Q_SLOT_OVERSUBSCRIBE = 2
@@ -76,12 +76,9 @@ def lossless_unsupported_reason(drafter) -> str | None:
     if not supports_logits_dtype(config.torch_dtype):
         return f"verifies bf16 logits only; the LM head emits {config.torch_dtype}."
     arch = get_gfx_runtime()
-    if arch not in WAVE64_ARCHS:
-        # Its FlyDSL kernels lay their work out over 64-lane waves and CDNA
-        # MFMA tiles; each primitive picks the target's own instructions
-        # (`atom.mono.device.target`).
+    if arch not in IMPLEMENTED_ARCHS:
         return (
-            f"runs on the wave64 GPUs {', '.join(WAVE64_ARCHS)}; this GPU is "
+            f"has kernels for {', '.join(IMPLEMENTED_ARCHS)} only; this GPU is "
             f"{arch}."
         )
     head = drafter.model.markov_head
@@ -199,17 +196,17 @@ class DSparkLossless:
         lossless = cls(drafter)
         if drafter.runner.rank == 0:
             store = lossless.q_store
-            q_rows, num_q_candidates = store.ids.shape
-            t = drafter.draft_tokens_per_seq
+            num_draft_tokens, num_q_candidates = store.ids.shape
+            draft_tokens_per_seq = drafter.draft_tokens_per_seq
             logger.info(
                 "Lossless speculative sampling armed: draft q store %d slots x "
                 "[%d, top %d of %d] (%.1f MiB) + %.1f MiB draft work buffers",
-                q_rows // t,
-                t,
+                num_draft_tokens // draft_tokens_per_seq,
+                draft_tokens_per_seq,
                 num_q_candidates,
                 int(drafter.model.vocab_size),
                 store.nbytes() / 2**20,
-                sum(t.nbytes for t in lossless.draft_work) / 2**20,
+                sum(buffer.nbytes for buffer in lossless.draft_work) / 2**20,
             )
         return lossless
 
@@ -218,14 +215,14 @@ class DSparkLossless:
         before the KV cache is sized, so the budget and the profiling run see
         them and no step allocates."""
         max_bs = drafter.config.max_num_seqs
-        t = drafter.draft_tokens_per_seq
+        draft_tokens_per_seq = drafter.draft_tokens_per_seq
         vocab_size = int(drafter.model.vocab_size)
         device = drafter.device
         q_slots = _Q_SLOT_OVERSUBSCRIBE * max_bs
         # One q row block per live request, not per batch slot: the verify
         # reads it a step later, after the batch may have been reordered.
         self.q_store = SparseQStore.allocate(
-            q_slots * t, num_q_candidates_for(vocab_size), device
+            q_slots * draft_tokens_per_seq, num_q_candidates_for(vocab_size), device
         )
         # The draft's own: the verify reads q from the store, not from here.
         # Its sample peer buffer is collective over the TP group: every rank
@@ -264,7 +261,7 @@ class DSparkLossless:
         # says so (`DSparkDraftModel.lossless_block_verify`).
         self.block_verify = bool(drafter.model.lossless_block_verify)
         self.staging = DraftQStaging(
-            DraftQSlots(q_slots, t),
+            DraftQSlots(q_slots, draft_tokens_per_seq),
             seed=self.seed.np,
             q_row_base=self.q_row_base.np,
             verify_q_row_base=self.verify_q_row_base.np,

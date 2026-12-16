@@ -21,15 +21,15 @@ resource or a lane's own 64-bit address, never one resource over the
 token's logits, so its shards may lie any distance apart.
 
 Tiles are cut per shard:
-``tiles_per_vocab_shard = cdiv(vocab_shard_size, tile)`` tiles a shard, tile
-``t`` in shard ``t // tiles_per_vocab_shard``, starting
-``(t % tiles_per_vocab_shard) * tile`` ids into it; a shard's last tile holds
+``tiles_per_vocab_shard = cdiv(vocab_shard_size, tile_size)`` tiles a shard,
+tile ``t`` in shard ``t // tiles_per_vocab_shard``, starting
+``(t % tiles_per_vocab_shard) * tile_size`` ids into it; a shard's last tile holds
 the ids short of ``vocab_shard_size`` (the others masked, ``local <
 vocab_shard_size``). Tiles ascend with their ids, so "tiles ascending, ids
 ascending within a tile" is id order whatever ``num_vocab_shards``.
 
 With one shard every helper folds at build time to the contiguous formulas
-(tile ``t`` from id ``t * tile``, an id's tile ``id >> log2(tile)``, an
+(tile ``t`` from id ``t * tile_size``, an id's tile ``id >> log2(tile_size)``, an
 id's logit at ``id``, the mask ``id < vocab_size``): no extra instruction.
 
 The device helpers (`tile_vocab_shard_and_offset`, `tile_of_id`,
@@ -64,12 +64,13 @@ from atom.model_ops.spec_sampling.sampling_request import request_span
 from atom.model_ops.spec_sampling.verify.layout import (
     BF16,
     F16,
+    F32,
     IDS_PER_THREAD,
     LogitFormat,
     logit_format,
 )
 from atom.mono.device.halves import ashr2, hi_u, lo_u, splat, sub2
-from atom.mono.device.ops import ld_i32, rsrc, traced, uniform
+from atom.mono.device.ops import ld_i32, rsrc, traced
 from atom.mono.device.pointers import raw
 
 
@@ -81,14 +82,14 @@ class LogitShards(NamedTuple):
     #: Ids a vocab shard.
     vocab_shard_size: int
     #: Ids a tile, a power of two.
-    tile: int
+    tile_size: int
 
     @property
     def tiles_per_vocab_shard(self) -> int:
-        return triton.cdiv(self.vocab_shard_size, self.tile)
+        return triton.cdiv(self.vocab_shard_size, self.tile_size)
 
     @property
-    def tiles(self) -> int:
+    def num_tiles(self) -> int:
         """Tiles a token's logits."""
         return self.num_vocab_shards * self.tiles_per_vocab_shard
 
@@ -98,25 +99,34 @@ class LogitShards(NamedTuple):
 
     @property
     def tile_shift(self) -> int:
-        return self.tile.bit_length() - 1
+        return self.tile_size.bit_length() - 1
 
 
-def logit_shards(logits: torch.Tensor, tile: int) -> LogitShards:
+def logit_shards(logits: torch.Tensor, tile_size: int) -> LogitShards:
     """The geometry of ``logits`` ``(num_tokens, num_vocab_shards,
-    vocab_shard_size)``, tiles of ``tile`` ids."""
+    vocab_shard_size)``, tiles of ``tile_size`` ids."""
     assert logits.dim() == 3 and logits.stride(2) == 1, (
         f"verify logits are (num_tokens, num_vocab_shards, vocab_shard_size) "
         f"with unit id stride, got shape {tuple(logits.shape)} strides "
         f"{logits.stride()}"
     )
-    assert tile > 0 and tile & (tile - 1) == 0, f"tile {tile} not a power of two"
-    return LogitShards(logits.shape[1], logits.shape[2], tile)
+    assert (
+        tile_size > 0 and tile_size & (tile_size - 1) == 0
+    ), f"tile size {tile_size} not a power of two"
+    return LogitShards(logits.shape[1], logits.shape[2], tile_size)
 
 
 def vocab_shard_stride(logits: torch.Tensor) -> int:
     """Elements from a token's vocab shard to its next (``logits``
     ``(num_tokens, num_vocab_shards, vocab_shard_size)``)."""
     return logits.stride(1)
+
+
+def vocab_shard_stride_arg(geometry: LogitShards, stride):
+    """The vocab shard stride a kernel built for ``geometry`` reads of its
+    argument ``stride``: 0 with one shard, so no stage reads it
+    (`tile_read`, `logit_offset`)."""
+    return 0 if geometry.num_vocab_shards == 1 else stride
 
 
 class LogitLayout(NamedTuple):
@@ -133,10 +143,10 @@ class LogitLayout(NamedTuple):
     fmt: LogitFormat
 
 
-def logit_layout(logits: torch.Tensor, tile: int) -> LogitLayout:
-    """The `LogitLayout` of ``logits``, tiles of ``tile`` ids: a shard's
+def logit_layout(logits: torch.Tensor, tile_size: int) -> LogitLayout:
+    """The `LogitLayout` of ``logits``, tiles of ``tile_size`` ids: a shard's
     bytes one buffer resource's, its stride an int32 argument."""
-    geometry = logit_shards(logits, tile)
+    geometry = logit_shards(logits, tile_size)
     fmt = logit_format(logits.dtype)
     assert geometry.vocab_shard_size * fmt.bytes < 1 << 31
     assert vocab_shard_stride(logits) < 1 << 31
@@ -149,10 +159,10 @@ def tile_vocab_shard_and_offset(tile, geometry: LogitShards):
     with ``local + k >= vocab_shard_size`` lie past the shard), and its
     first id."""
     if geometry.num_vocab_shards == 1:
-        first = tile * geometry.tile
+        first = tile * geometry.tile_size
         return 0, first, first
     shard = tile // geometry.tiles_per_vocab_shard
-    local = (tile - shard * geometry.tiles_per_vocab_shard) * geometry.tile
+    local = (tile - shard * geometry.tiles_per_vocab_shard) * geometry.tile_size
     return shard, local, shard * geometry.vocab_shard_size + local
 
 
@@ -303,18 +313,18 @@ def unpack_logit_bits(words, fmt: LogitFormat):
     return bits
 
 
-def not_nan(logit):
-    """Is a logit (fp32, `logit_bits_to_f32`) not NaN? A 16-bit format's
-    widens exactly, NaN to NaN."""
-    x = raw(Float32(logit))
-    return fx.Boolean(arith.cmpf(arith.CmpFPredicate.ORD, x, x))
+def is_nan_bits(word):
+    """Do fp32 bits ``word`` (Int32) hold a NaN: past +inf's once the sign
+    is cleared."""
+    return (word & 0x7FFFFFFF) > F32.inf_bits
 
 
 def ids_left_in_vocab_shard(read: TileRead, k0):
     """Tile positions from ``k0`` on still in the shard (`tile_read`): a
     position ``k0 + e`` is in it where ``e`` is below this (taken once a
-    thread, then a compare a position)."""
-    return read.vocab_shard_size - read.local - k0
+    thread, then a compare a position): the shard size less the position's
+    offset in it, the offset its load reads at (`tile_words`)."""
+    return read.vocab_shard_size - (read.local + k0)
 
 
 def half_logit(bits):
@@ -380,7 +390,9 @@ def logit_key_pair(word):
     low, `unpack_logit_bits`), each in its half (`halves`): ``word ^ (neg |
     0x8000)`` less ``neg``, ``neg`` a half's sign spread over it, as ``-x``
     modulo 2**16 is ``(x ^ 0xFFFF) + 1`` (a negative logit's key ``0x8000 -
-    mag``)."""
+    mag``). The statistics' `softmax_tile_stats_from_logits.pair_keys` is the
+    same key less ``0x8000``, a signed half each, for their signed packed
+    max / min."""
     neg = ashr2(word, 15)
     return sub2(word ^ (neg | _HALF_SIGNS), neg)
 
@@ -436,7 +448,8 @@ def key_logit(k, fmt: LogitFormat):
     return (bits << 16).bitcast(Float32)
 
 
-def index_entry(ptr, i, words: int):
+def load_index_entry(ptr, i, words: int):
     """Entry i of an int32 (``words`` 1) or int64 (2, its low word) index
-    tensor, wave uniform."""
-    return uniform(ld_i32(ptr, i * words))
+    tensor, every lane's alike: `uniform` where it is read, so its wait
+    follows the loads issued between."""
+    return ld_i32(ptr, i * words)

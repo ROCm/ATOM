@@ -12,8 +12,8 @@ point every reader of it has passed) zeroes it before the launch ends."""
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 
-from atom.mono.device.ops import CM_DEV
 from atom.mono.device.sync import _spin
+from atom.mono.device.target import CachePolicy, cache_policy
 from atom.mono.plan.arrival_count import ARRIVAL_UNIT, COUNT_BITS
 
 
@@ -43,8 +43,10 @@ def count_of(word):
     return word & (ARRIVAL_UNIT - 1)
 
 
-def zero_quad(rsrc, word_offset):
-    """Four words from word ``word_offset`` of the buffer resource ``rsrc``
-    back to zero, a device-scope store."""
+def zero_quad(resource, word_offset):
+    """Four words from word ``word_offset`` of the buffer resource
+    ``resource`` back to zero, a device-scope store."""
     zero = fx.Vector.filled(4, 0, fx.Int32)
-    bo.buffer_store(zero, rsrc, word_offset, cache_modifier=CM_DEV)
+    bo.buffer_store(
+        zero, resource, word_offset, cache_modifier=cache_policy(CachePolicy.DEVICE)
+    )

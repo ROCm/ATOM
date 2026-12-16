@@ -53,8 +53,8 @@ histograms over as arrival-count words in the token's own buffer
 token's counter) samples and zeroes the counter and the words. On one GPU a
 batch whose units one launch cannot hold at once runs a CTA a token: its
 selection reads the run maxima and its candidate runs, not the whole plane,
-so a CTA holds any token: past `ONE_LAUNCH_LIMITS` (its build's
-``max_head_blocks``) it merges its heads a wave's blocks a trip and reads its
+so a CTA holds any token: past `MAX_BLOCKS` head blocks (its build's
+``max_head_blocks``, `head_block_limit`) it merges its heads a wave's blocks a trip and reads its
 run maxima a segment a trip (`top_k_radix_select.PlaneSegments`), holding
 none of either. Over TP ranks each token is sampled on its owner
 rank in `markov_sample_across_ranks`, which reads the fused form's pieces
@@ -66,7 +66,6 @@ stay together.
 """
 
 import functools
-from typing import NamedTuple
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -99,12 +98,9 @@ from atom.model_ops.spec_sampling.draft.q_sample_device import (
 )
 from atom.model_ops.spec_sampling.draft.top_k_radix_select import (
     ARRIVAL_PASS_WORDS,
-    MAX_UNITS,
     MIN_COPIES,
     PART_STRIDE,
     SPLIT_COPIES,
-    THREADS,
-    UNIT_HIST_WORDS,
     PlaneSegments,
     RadixHist,
     arrived_unit_hists,
@@ -124,27 +120,34 @@ from atom.model_ops.spec_sampling.draft.top_k_radix_select import (
     plane_words,
     radix_digit_of_rank,
     select_top_n,
-    summed_hist,
-    unit_first,
-    unit_word,
     within,
     write_selected_slots,
 )
-from atom.model_ops.spec_sampling.draft.unit_plan import BLOCK_HEADS_OFFSET
+from atom.model_ops.spec_sampling.draft.unit_plan import (
+    BLOCK_IDS,
+    MAX_UNITS,
+    THREADS,
+    UNIT_HIST_WORDS,
+)
+from atom.model_ops.spec_sampling.hand_off import (
+    ACROSS_LAUNCHES,
+    WITHIN_LAUNCH,
+    HandOffAccess,
+    store_hand_off,
+)
 from atom.mono.device import target
 from atom.mono.device.ops import (
-    CM_DEV,
     launcher,
     lds_bytes,
     rsrc,
     traced,
     uniform,
     uniform_below,
+    vector_memory_landed,
     wave_of,
 )
-from atom.mono.device.pointers import ld_inv_i32, waitcnt_vm
+from atom.mono.device.pointers import ld_inv_i32
 from atom.mono.device.queue import take, word
-from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.sampling_params import SAMPLER_EPS
 
 #: How far below the token's max, in nats of l / T, a stored id may lie.
@@ -155,62 +158,20 @@ COUNT_STRIDE = 32
 #: (`dspark_markov_sample.QSampleWork.counts`): its counter's
 #: line, then its units' `hist_arrive` words of the two passes.
 ARRIVAL_TOKEN_WORDS = COUNT_STRIDE + 2 * ARRIVAL_PASS_WORDS
-#: TP ranks a build's token limits step by (`TokenLimits.max_tp_size`).
-TP_SIZE_STEP = 8
-#: The staging header's words but the ranks' first slots: the token's M bits,
-#: its lowest id, Z bits and n.
-_HEAD_WORDS = 4
-
-
-class TokenLimits(NamedTuple):
-    """The most TP ranks, units (ranks x shards) and head blocks a build's
-    token has, multiples of `TP_SIZE_STEP`, `MAX_UNITS` and `MAX_BLOCKS`: what
-    its loops over them reach, its staging header's size and its LDS. A
-    ``split`` token has at most `ONE_LAUNCH_LIMITS`; a ``fused`` one its
-    head blocks' (`token_limits`)."""
-
-    max_tp_size: int
-    max_units: int
-    max_head_blocks: int
-
-
-ONE_LAUNCH_LIMITS = TokenLimits(TP_SIZE_STEP, MAX_UNITS, MAX_BLOCKS)
-
-
-def token_limits(tp_size: int, num_units: int, num_head_blocks: int) -> TokenLimits:
-    """The least `TokenLimits` holding a token of ``tp_size``, ``num_units`` and
-    ``num_head_blocks``."""
-
-    def round_up(count: int, step: int) -> int:
-        return max(step, -(-count // step) * step)
-
-    return TokenLimits(
-        round_up(tp_size, TP_SIZE_STEP),
-        round_up(num_units, MAX_UNITS),
-        round_up(num_head_blocks, MAX_BLOCKS),
-    )
-
-
-def staging_header_entries(max_tp_size: int) -> int:
-    """A token's leading staging entries (two words each, whole quads): the
-    token's M bits, its lowest id, Z bits, n, and each of ``max_tp_size`` ranks'
-    first slot and the token's end (``max_tp_size`` + 1)."""
-    return -(-(_HEAD_WORDS + max_tp_size + 1) // 4) * 2
-
-
-#: A timeline build's stamps a CTA (`atom.mono.device.stamps`): 0 start, 1
-#: every block's head, 2 the first pass and its digit (a split launch's:
-#: past the units' words), 3 the second, 4 the cut counts scanned, 5 the
-#: walk (a fused token's: of its ids, past its runs');
-#: the CTA that samples, 6 the weights, top-p's 7 offset pass, 8 its floor
-#: and 9 radix passes, 10 the kept ids scanned; a split launch's hand-offs,
-#: 11 the first's words added (`hist_arrive`) and 12 every unit's in
-#: (`arrived_unit_hists`), 13 / 14 the second's; 15 the end.
-TIMELINE_STAMPS = 16
-#: `TIMELINE_STAMPS`' split hand-off stamps: (words added, every unit's in) of the
-#: first pass, the second.
-HANDOFF_STAMPS = ((11, 12), (13, 14))
 _CURRENT_STREAM = fx.Stream(None)
+
+
+def fits_one_launch(num_units: int, num_head_blocks: int) -> bool:
+    """Whether a token of ``num_units`` units and ``num_head_blocks`` head
+    blocks fits a ``split`` launch: its LDS keeps `MAX_UNITS` units'
+    histograms and `MAX_BLOCKS` blocks' heads."""
+    return num_units <= MAX_UNITS and num_head_blocks <= MAX_BLOCKS
+
+
+def head_block_limit(num_head_blocks: int) -> int:
+    """The least multiple of `MAX_BLOCKS` holding ``num_head_blocks``: a
+    ``fused`` build's ``max_head_blocks``."""
+    return max(MAX_BLOCKS, -(-num_head_blocks // MAX_BLOCKS) * MAX_BLOCKS)
 
 
 @traced
@@ -219,17 +180,6 @@ def clear_words(ptr, num_words: int, tid):
     for i in range_constexpr(-(-num_words // THREADS)):
         if tid + THREADS * i < num_words:
             fx.ptr_store(Int32(0), ptr + (tid + THREADS * i))
-
-
-def uniform_words(src, offset, num_quads: int):
-    """``4 num_quads`` words from ``offset`` of resource ``src``, uniform."""
-    words = []
-    for quad_index in range(num_quads):
-        quad_words = fx.Vector(
-            bo.buffer_load(src, offset + 4 * quad_index, vec_width=4, dtype=T.i32)
-        )
-        words += [uniform(quad_words[word_index]) for word_index in range(4)]
-    return words
 
 
 def _logit_low_half(low_plane, token_idx, plane_ids, local_id):
@@ -265,40 +215,18 @@ def stage_out(
     first,
     low_plane_context,
     token_staging_rsrc,
-    header: int,
-    cache_modifier: int,
+    access: HandOffAccess,
 ):
-    """A unit's ``taken`` selected entries, its LDS slots, into its rank's
-    staging entries of the token ``token_staging_rsrc`` at their slots of the token (from ``first``, past the
-    ``header`` entries), under cache policy ``cache_modifier``: (global id, key << 16 |
+    """A unit's ``taken`` selected entries, its LDS slots, into the token's
+    staging entries ``token_staging_rsrc`` at their slots of the token (from
+    ``first``), a hand-off to ``access``'s reader: (global id, key << 16 |
     low half) each."""
     if tid < taken:
         global_id, key, low_half = selected_entry(
             lds, tid, tid < taken, low_plane_context
         )
         packed = fx.Vector.from_elements([global_id, (key << 16) | low_half], fx.Int32)
-        bo.buffer_store(
-            packed,
-            token_staging_rsrc,
-            2 * (header + first + tid),
-            cache_modifier=cache_modifier,
-        )
-
-
-@traced
-def meta_out(head, num_selected, starts, dst, tid, header: int, cache_modifier: int):
-    """The token's head, num_selected and each rank's first slot into the
-    leading ``header`` entries (`staging_header_entries`) of the staging row
-    ``dst``, under cache policy ``cache_modifier``."""
-    max_logit, argmax, z = head
-    words = [max_logit.bitcast(Int32), argmax, z.bitcast(Int32), num_selected, *starts]
-    words += [Int32(0)] * (2 * header - len(words))
-    if tid == 0:
-        for quad_index in range_constexpr(2 * header // 4):
-            quad = fx.Vector.from_elements(
-                words[4 * quad_index : 4 * quad_index + 4], fx.Int32
-            )
-            bo.buffer_store(quad, dst, 4 * quad_index, cache_modifier=cache_modifier)
+        store_hand_off(access, packed, token_staging_rsrc, 2 * (first + tid))
 
 
 @traced
@@ -306,7 +234,7 @@ def _arrive(counter, slot, tid):
     """This unit's device-scope stores done, then its arrival at the token
     counter ``counter``: the count before it, in every thread (through the LDS
     word ``slot``)."""
-    waitcnt_vm(0)
+    vector_memory_landed()
     gpu.barrier()
     if tid == 0:
         fx.ptr_store(Int32(take(word(counter))), slot)
@@ -314,69 +242,19 @@ def _arrive(counter, slot, tid):
     return uniform(fx.ptr_load(slot))
 
 
-def staged_entry(
-    staging_rsrc,
-    starts,
-    place,
-    tid,
-    mine,
-    limits: TokenLimits,
-    cache_modifier: int = 0,
-):
-    """Entry ``tid`` of the token's n from the gathered staging ``staging_rsrc`` (read
-    under cache policy ``cache_modifier``): at its slot in the token of its rank, the last
-    of the build's ``limits.max_tp_size`` whose first slot (``starts``) is at or
-    below it (a rank taking none has the next one's first slot)."""
-    token_idx, num_tokens, staging_entries_per_token, tp_size = place
-    header = staging_header_entries(limits.max_tp_size)
-    owner = Int32(0)
-    for tp_rank in range_constexpr(1, limits.max_tp_size):
-        owner = ((tp_rank < tp_size) & (tid >= starts[tp_rank])).select(tp_rank, owner)
-    word_offset = (
-        (owner * num_tokens + token_idx) * staging_entries_per_token + header + tid
-    ) * 2
+def staged_entry(token_staging_rsrc, tid, mine, access: HandOffAccess):
+    """Entry ``tid`` of the token's n from its staging entries
+    ``token_staging_rsrc`` (read as ``access`` says)."""
     entry = fx.Vector(
         bo.buffer_load(
-            staging_rsrc,
-            mine.select(word_offset, 0),
+            token_staging_rsrc,
+            mine.select(2 * tid, 0),
             vec_width=2,
             dtype=T.i32,
-            cache_modifier=cache_modifier,
+            cache_modifier=access.cache,
         )
     )
     return entry[0], (entry[1] >> 16) & 0xFFFF, entry[1] & 0xFFFF
-
-
-def rank_starts(before, unit_layout, need, limits: TokenLimits):
-    """Each rank's first slot of the token, ``limits.max_tp_size`` + 1 (past
-    the last rank, the token's num_selected): its first unit's (`unit_first`
-    of ``before``)."""
-    _, shard_bits, num_units = unit_layout
-    return [
-        unit_first(before, fx.min(Int32(rank_index) << shard_bits, num_units), need)[1]
-        for rank_index in range(limits.max_tp_size + 1)
-    ]
-
-
-@traced
-def radix_cut(
-    src_hists, token_idx, unit_layout, reach, cap, lds, lane, tid, max_units: int
-):
-    """A token's (cut, need, (high_digit, low_digit), num_selected) from its
-    units' summed histograms (``src_hists`` the first and second pass's rows,
-    a build's ``max_units`` units): as `select` takes them."""
-    first_pass_rsrc, second_pass_rsrc = src_hists
-    sums = lds.sums.ptr
-    summed_hist(first_pass_rsrc, token_idx, unit_layout, sums, tid, max_units)
-    high_digit, high_need = high_byte_cut(sums, 1, reach, cap, lane)
-    summed_hist(
-        second_pass_rsrc, token_idx, unit_layout, sums + UNIT_HIST_WORDS, tid, max_units
-    )
-    low_got, low_total = radix_digit_of_rank(sums + UNIT_HIST_WORDS, 1, high_need, lane)
-    cut, need, low_digit, num_selected = low_byte_cut(
-        high_digit, high_need, low_got, low_total, reach, cap
-    )
-    return cut, need, (high_digit, low_digit), num_selected
 
 
 def lowest_storable_key(max_logit, temperature):
@@ -402,21 +280,9 @@ def wave_head(stats_rsrc, block, num_local_tiles, temperature, lane):
 
 
 @traced
-def head_out(head, dst, offset, cache_modifier: int):
-    """A block's head words (max_logit, id, Z, 0) at word ``offset`` of the
-    resource ``dst`` (lane 0's), under cache policy ``cache_modifier``."""
-    max_logit, argmax, z = head
-    words = [max_logit.bitcast(Int32), argmax, z.bitcast(Int32), Int32(0)]
-    bo.buffer_store(
-        fx.Vector.from_elements(words, fx.Int32),
-        dst,
-        offset,
-        cache_modifier=cache_modifier,
-    )
-
-
-@traced
 def lds_head_out(head, heads, block):
+    """``head`` (`block_head`'s max, lowest id at it, Z) into block
+    ``block``'s quad of LDS ``heads`` (`lds_heads`)."""
     max_logit, argmax, z = head
     words = [max_logit.bitcast(Int32), argmax, z.bitcast(Int32), Int32(0)]
     fx.ptr_store(fx.Vector.from_elements(words, fx.Int32), heads + 4 * block)
@@ -429,24 +295,6 @@ def lds_heads(heads):
         head_words = fx.Vector(
             fx.ptr_load(heads + 4 * block, result_type=fx.Vector.make_type(4, Int32))
         )
-        return head_words[0], head_words[1], head_words[2]
-
-    return head_of
-
-
-def unit_heads(src, token_idx, unit_layout, blocks_per_unit: int):
-    """`merge_heads`' reader of the token's blocks' heads from its units'
-    first-pass rows (resource ``src``): block ``block_index`` unit
-    ``block_index / blocks_per_unit``'s, its own
-    ``block_index % blocks_per_unit``-th."""
-
-    def head_of(block_index):
-        offset = (
-            unit_word(token_idx, block_index // blocks_per_unit, unit_layout)
-            + BLOCK_HEADS_OFFSET
-            + 4 * (block_index % blocks_per_unit)
-        )
-        head_words = fx.Vector(bo.buffer_load(src, offset, vec_width=4, dtype=T.i32))
         return head_words[0], head_words[1], head_words[2]
 
     return head_of
@@ -491,9 +339,9 @@ def hist_copies(lds_layout, most: int, fewest: int, lds_budget: int = 0) -> int:
 #: CTA a token, its chain of passes and barriers one token's latency, so two
 #: tokens on a CU run each other's under it.
 FUSED_CTAS_PER_CU = 2
-#: A ``fused`` token's run maxima past `ONE_LAUNCH_LIMITS` a segment of this
-#: many keys a thread (`top_k_radix_select.PlaneSegments`): a segment a trip,
-#: its words the most a thread holds, so its registers those of the
+#: A ``fused`` token's run maxima past `MAX_BLOCKS` head blocks a segment of
+#: this many keys a thread (`top_k_radix_select.PlaneSegments`): a segment a
+#: trip, its words the most a thread holds, so its registers those of the
 #: narrowest held build.
 FUSED_SEGMENT_KEYS = 16
 
@@ -503,22 +351,20 @@ def build_stage(
     stage: str,
     int64_out: bool,
     keys_per_thread: int,
-    timeline: bool = False,
-    limits: TokenLimits = ONE_LAUNCH_LIMITS,
+    max_head_blocks: int = MAX_BLOCKS,
 ):
     """The launcher of ``stage`` (`STAGES`), int64 output ids where
     ``int64_out``, ``keys_per_thread`` keys a thread of its first pass (a
     ``split`` unit's shard of the key plane, a ``fused`` token's run maxima,
-    a segment's of them past `ONE_LAUNCH_LIMITS`); ``timeline``: the
-    `TIMELINE_STAMPS` stamps a CTA. Its token has at most ``limits``, a
-    ``split`` one's `ONE_LAUNCH_LIMITS`; a ``fused`` token past them merges
+    a segment's of them past `MAX_BLOCKS` head blocks). Its token has at
+    most ``max_head_blocks`` head blocks (`head_block_limit`), a ``split``
+    one `MAX_BLOCKS` (`fits_one_launch`); a ``fused`` token past them merges
     its heads and reads its run maxima a segment a trip
     (`top_k_radix_select.PlaneSegments`)."""
     assert stage in STAGES, stage
     assert keys_per_thread > 0 and keys_per_thread % 8 == 0, (stage, keys_per_thread)
-    assert stage == "fused" or limits == ONE_LAUNCH_LIMITS, (stage, limits)
-    is_segmented = limits != ONE_LAUNCH_LIMITS
-    header = staging_header_entries(limits.max_tp_size)
+    assert stage == "fused" or max_head_blocks == MAX_BLOCKS, (stage, max_head_blocks)
+    is_segmented = max_head_blocks != MAX_BLOCKS
     blocks_per_unit = keys_per_thread // 8
     # the LDS a stage counts in: the radix passes' and top-p's histograms (a
     # split unit's two passes straight into their partial histograms), in
@@ -539,7 +385,7 @@ def build_stage(
     is_split = stage == "split"
     kept_words = 2 * MAX_UNITS * 256 if is_split else 4
     sums_words = 2 * UNIT_HIST_WORDS if is_split else 4
-    counts_words = 2 * limits.max_units if is_split else 4
+    counts_words = 2 * MAX_UNITS if is_split else 4
 
     lanes, waves = wave_of(None), cta_waves()
 
@@ -553,21 +399,18 @@ def build_stage(
             ids: fx.Array[Int32, THREADS, 16]
             keys: fx.Array[Int32, THREADS, 16]
             sums: fx.Array[Int32, sums_words, 16]
-            cnt: fx.Array[Int32, counts_words, 16]
+            unit_counts: fx.Array[Int32, counts_words, 16]
             kept: fx.Array[Int32, kept_words, 16]
-            heads: fx.Array[Int32, 4 * limits.max_head_blocks, 16]
+            heads: fx.Array[Int32, 4 * max_head_blocks, 16]
             # a split launch's count before its unit's arrival, read by
             # every thread (`_arrive`)
             arrival: fx.Array[Int32, 4, 16]
-            # last: every other field at one offset with and without a
-            # timeline
-            tls: fx.Array[Int64, TIMELINE_STAMPS if timeline else 1, 16]
 
         return LdsLayout
 
     copies = hist_copies(lds_layout, most, fewest, lds_budget)
     LdsLayout = lds_layout(copies)
-    name = q_sample_symbol(stage, int64_out, keys_per_thread, limits, timeline)
+    name = q_sample_symbol(stage, int64_out, keys_per_thread, max_head_blocks)
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def kernel(
@@ -577,12 +420,8 @@ def build_stage(
         stats: Int64,
         num_local_tiles: Int32,
         run_max_keys: Int64,
-        tp_size: Int32,
-        tp_rank: Int32,
-        num_tokens: Int32,
         shard_bits: Int32,
         staging: Int64,
-        stage_output: Int64,
         counts: Int64,
         temperatures: Int64,
         top_k: Int64,
@@ -599,7 +438,6 @@ def build_stage(
         noise_offset: Int64,
         vocab_size: Int32,
         vocab_start: Int32,
-        stamps: Int64,
     ):
         token_idx = fx.block_idx.x
         plane_shard = uniform(fx.block_idx.y)
@@ -607,12 +445,6 @@ def build_stage(
         lane = tid % lanes
         wave = uniform_below(tid // lanes, waves)
         lds = fx.SharedAllocator().allocate(LdsLayout).peek()
-        tls = lds.tls.ptr
-        stamp_begin(timeline, tls, tid, TIMELINE_STAMPS)
-
-        def mark(k: int):
-            stamp(timeline, tls, tid, k)
-
         # the first pass's keys first, nothing they wait on: a split unit's
         # shard of the key plane, a fused token's run maxima (a segment a
         # trip of each pass where they are too many to hold)
@@ -647,17 +479,11 @@ def build_stage(
             # the passes' token sums, added into as the units' words come in
             clear_words(lds.sums.ptr, 2 * UNIT_HIST_WORDS, tid)
 
-        num_units = tp_size << shard_bits
-        unit = (tp_rank << shard_bits) + plane_shard
-        # a split token's staging entries (gathered, every rank's), and its
-        # rank's own of the token
-        staging_entries_per_token = header + num_q_candidates
-        staging_rsrc = rsrc(
-            staging, tp_size * num_tokens * staging_entries_per_token * 8
-        )
+        num_units = 1 << shard_bits
+        # a split token's staging entries
         token_staging_rsrc = rsrc(
-            stage_output + Int64(token_idx) * Int64(staging_entries_per_token) * 8,
-            staging_entries_per_token * 8,
+            staging + Int64(token_idx) * Int64(num_q_candidates) * 8,
+            num_q_candidates * 8,
         )
 
         top_k_limit = ld_inv_i32(top_k + Int64(token_idx) * 4)
@@ -689,14 +515,14 @@ def build_stage(
             lds.heads.ptr,
             lane,
             wave,
-            limits.max_head_blocks,
+            max_head_blocks,
         )
         # the LDS cleared above before any wave counts into it: past the
         # head's loads, which this barrier waits behind
         gpu.barrier()
         if const_expr(stage == "split"):
             # the block of the wave's first id
-            block = wave * (lanes * keys_per_thread) // (8 * THREADS)
+            block = wave * (lanes * keys_per_thread) // BLOCK_IDS
             max_logit_bits = lds_heads(lds.heads.ptr)(
                 plane_shard * blocks_per_unit + block
             )[0]
@@ -704,10 +530,9 @@ def build_stage(
                 max_logit_bits.bitcast(Float32), temperature
             )
         sampled = (q_base >= 0) & (temperature > Float32(SAMPLER_EPS))
-        mark(1)
 
         low_plane_context = (low_plane, token_idx, plane_ids, vocab_start)
-        outs = (
+        q_row_stores = (
             step_row_stores(
                 (q_ids, q_probs, q_meta, num_q_candidates),
                 out,
@@ -723,14 +548,14 @@ def build_stage(
             noise_offset + Int64(token_idx) * Int64(vocab_size),
             top_p,
         )
-        finish_context = (lane, wave, lds, tid, mark)
+        finish_context = (lane, wave, lds, tid)
         if const_expr(stage == "fused"):
             max_logit, argmax, z = merge_heads(
                 lds_heads(lds.heads.ptr),
                 num_token_blocks,
                 temperature,
                 lane,
-                limits.max_head_blocks,
+                max_head_blocks,
             )
             token_context = (max_logit, z, temperature, argmax, q_base, token_idx)
             if sampled & is_finite(max_logit):
@@ -739,7 +564,7 @@ def build_stage(
                 # largest keys of their ids; then 4 and 5
                 reach = lowest_storable_key(max_logit, temperature)
                 high_pass(words, reach, radix, lane, tid)
-                run_context = (lane, wave, lds, keys_per_thread * tid, mark)
+                run_context = (lane, wave, lds, keys_per_thread * tid)
                 num_runs = select_top_n(words, reach, cap, radix, run_context)
                 # past the run plane's end where the thread holds no run:
                 # its keys read 0, below reach
@@ -750,7 +575,7 @@ def build_stage(
                     key_plane, token_idx, plane_ids, Int32(0), RUN_IDS, run
                 )
                 high_pass(run_words, reach, radix, lane, tid)
-                id_context = (lane, wave, lds, vocab_start + run * RUN_IDS, mark)
+                id_context = (lane, wave, lds, vocab_start + run * RUN_IDS)
                 num_selected = select_top_n(run_words, reach, cap, radix, id_context)
                 entry = selected_entry(lds, tid, tid < num_selected, low_plane_context)
                 weigh_cut_store_and_sample(
@@ -758,13 +583,13 @@ def build_stage(
                     num_selected,
                     token_context,
                     sampling_inputs,
-                    outs,
+                    q_row_stores,
                     int64_out,
                     finish_context,
                 )
             else:
                 # 2. a deterministic token
-                store_point_mass(argmax, q_base, outs, int64_out, tid)
+                store_point_mass(argmax, q_base, q_row_stores, int64_out, tid)
         elif const_expr(stage == "split"):
             # the token's units hand each pass's histograms over as
             # arrival-count words past the token's counter (`hist_arrive`),
@@ -778,7 +603,6 @@ def build_stage(
                 wave,
                 lds,
                 vocab_start + first + keys_per_thread * tid,
-                mark,
             )
             if sampled:
                 counter = counts + Int64(token_idx) * (ARRIVAL_TOKEN_WORDS * 4)
@@ -791,18 +615,15 @@ def build_stage(
                 kept = lds.kept.ptr
                 sums = lds.sums.ptr
                 count_parts(words, at_or_above(wave_reach), 1, parts_high, copies, lane)
-                hist_arrive(parts_high, copies, arrivals, unit, tid, PART_STRIDE)
-                mark(HANDOFF_STAMPS[0][0])
+                hist_arrive(parts_high, copies, arrivals, plane_shard, tid, PART_STRIDE)
                 # the merge while the units' words are in flight
                 token_head = merge_heads(heads, num_token_blocks, temperature, lane)
                 arrived_unit_hists(arrivals_rsrc, 0, num_units, kept, sums, lane, wave)
-                mark(HANDOFF_STAMPS[0][1])
                 live = is_finite(token_head[0])
                 num_selected = Int32(0)
                 if live:
                     reach = lowest_storable_key(token_head[0], temperature)
                     high_digit, high_need = high_byte_cut(sums, 1, reach, cap, lane)
-                    mark(2)
                     span_start, span = low_span(high_digit, reach)
                     count_parts(
                         words, within(span_start, span), 0, parts_low, copies, lane
@@ -812,11 +633,10 @@ def build_stage(
                         parts_low,
                         copies,
                         second_pass_arrivals,
-                        unit,
+                        plane_shard,
                         tid,
                         PART_STRIDE,
                     )
-                    mark(HANDOFF_STAMPS[1][0])
                     second_pass_kept = kept + MAX_UNITS * 256
                     second_pass_sums = sums + UNIT_HIST_WORDS
                     arrived_unit_hists(
@@ -828,20 +648,17 @@ def build_stage(
                         lane,
                         wave,
                     )
-                    mark(HANDOFF_STAMPS[1][1])
                     low_got, low_total = radix_digit_of_rank(
                         second_pass_sums, 1, high_need, lane
                     )
                     cut, need, low_digit, num_selected = low_byte_cut(
                         high_digit, high_need, low_got, low_total, reach, cap
                     )
-                    mark(3)
                     split = (
                         kept_unit_hists(kept, lane),
                         num_units,
                         (high_digit, low_digit),
-                        unit,
-                        MAX_UNITS,
+                        plane_shard,
                     )
                     taken, first_slot, _ = write_selected_slots(
                         words, cut, need, select_context, split
@@ -853,27 +670,16 @@ def build_stage(
                         first_slot,
                         low_plane_context,
                         token_staging_rsrc,
-                        header,
-                        CM_DEV,
+                        WITHIN_LAUNCH,
                     )
                 if _arrive(counter, lds.arrival.ptr, tid) == num_units - 1:
                     token_max_logit, token_argmax, token_z = token_head
                     if live:
-                        place = (
-                            token_idx,
-                            num_tokens,
-                            staging_entries_per_token,
-                            Int32(1),
-                        )
-                        starts = [Int32(0)] * limits.max_tp_size
                         staged = staged_entry(
-                            staging_rsrc,
-                            starts,
-                            place,
+                            token_staging_rsrc,
                             tid,
                             tid < num_selected,
-                            limits,
-                            CM_DEV,
+                            WITHIN_LAUNCH,
                         )
                         weigh_cut_store_and_sample(
                             staged,
@@ -887,31 +693,28 @@ def build_stage(
                                 token_idx,
                             ),
                             sampling_inputs,
-                            outs,
+                            q_row_stores,
                             int64_out,
                             finish_context,
                         )
                     else:
-                        store_point_mass(token_argmax, q_base, outs, int64_out, tid)
-                    # past the sampling: nothing of the token waits on these
+                        store_point_mass(
+                            token_argmax, q_base, q_row_stores, int64_out, tid
+                        )
+                    # past the sampling: nothing of the token waits on these;
+                    # the counter's next reader the next launch
                     if tid == 0:
                         bo.buffer_store(
-                            Int32(0), rsrc(counter, 4), 0, cache_modifier=CM_DEV
+                            Int32(0),
+                            rsrc(counter, 4),
+                            0,
+                            cache_modifier=ACROSS_LAUNCHES.cache,
                         )
                     clear_arrival_words(arrivals_rsrc, 2, num_units, lane, wave)
             elif plane_shard == 0:
                 # 2. a deterministic token
                 greedy_head = merge_heads(heads, num_token_blocks, temperature, lane)
-                store_point_mass(greedy_head[1], q_base, outs, int64_out, tid)
-        mark(TIMELINE_STAMPS - 1)
-        stamp_flush(
-            timeline,
-            tls,
-            stamps,
-            tid,
-            (token_idx << shard_bits) + plane_shard,
-            TIMELINE_STAMPS,
-        )
+                store_point_mass(greedy_head[1], q_base, q_row_stores, int64_out, tid)
 
     @launcher(name)
     def launch(
@@ -921,12 +724,9 @@ def build_stage(
         stats: Int64,
         num_local_tiles: Int32,
         run_max_keys: Int64,
-        tp_size: Int32,
-        tp_rank: Int32,
         num_tokens: Int32,
         shard_bits: Int32,
         staging: Int64,
-        stage_output: Int64,
         counts: Int64,
         temperatures: Int64,
         top_k: Int64,
@@ -943,7 +743,6 @@ def build_stage(
         noise_offset: Int64,
         vocab_size: Int32,
         vocab_start: Int32,
-        stamps: Int64,
         stream: fx.Stream = _CURRENT_STREAM,
     ):
         kernel(
@@ -953,12 +752,8 @@ def build_stage(
             stats,
             num_local_tiles,
             run_max_keys,
-            tp_size,
-            tp_rank,
-            num_tokens,
             shard_bits,
             staging,
-            stage_output,
             counts,
             temperatures,
             top_k,
@@ -975,7 +770,6 @@ def build_stage(
             noise_offset,
             vocab_size,
             vocab_start,
-            stamps,
         ).launch(grid=(num_tokens, 1 << shard_bits, 1), block=(THREADS,), stream=stream)
 
     return launch

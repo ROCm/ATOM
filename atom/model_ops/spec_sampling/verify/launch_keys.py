@@ -11,8 +11,9 @@ field means one parameter across them: ``slots_per_req``, ``num_tiles`` /
 ``num_vocab_shards`` / ``vocab_shard_size`` a token's (`LogitShards`),
 ``logit_format`` the logits' element format (`LogitFormat`), ``filtered`` /
 ``has_per_req_top_k`` / ``has_per_req_top_p``, ``num_q_candidates`` the q
-store's, ``index_entry_words`` the words of an input id, ``timeline`` the
-timeline stamps.
+store's, ``index_entry_words`` the words of an input id, ``slices_per_tile``
+the waves a tile of the tile statistics, ``block_verification`` the chain's
+block rule.
 
 The step arguments: each launch's `launch_replay.StepArg` names one, and
 `ratio_verify` resolves every one of them once a step (`StepValues`: a
@@ -62,14 +63,14 @@ def renorm_symbol(
     filtered: bool,
     has_per_req_top_k: bool,
     has_per_req_top_p: bool,
-    id_words: int,
+    num_index_entry_words: int,
     fmt: LogitFormat,
 ) -> str:
     """`top_k_top_p_renorm_from_tile_stats`' build."""
     return kernel_symbol(
         "top_k_top_p_renorm",
         slots_per_req=slots_per_req,
-        num_tiles=geometry.tiles,
+        num_tiles=geometry.num_tiles,
         num_vocab_shards=geometry.num_vocab_shards,
         vocab_shard_size=geometry.vocab_shard_size,
         logit_format=fmt.name,
@@ -77,39 +78,37 @@ def renorm_symbol(
         filtered=filtered,
         has_per_req_top_k=has_per_req_top_k,
         has_per_req_top_p=has_per_req_top_p,
-        index_entry_words=id_words,
+        index_entry_words=num_index_entry_words,
     )
 
 
 def chain_speculative_sampling_symbol(
     slots_per_req: int,
-    num_vocab_shards: int,
-    vocab_shard_size: int,
+    geometry: LogitShards,
     num_q_candidates: int,
     block_verification: bool,
-    timeline: bool,
     fmt: LogitFormat,
     filtered: bool,
     has_per_req_top_k: bool,
     has_per_req_top_p: bool,
-    id_words: int,
+    num_index_entry_words: int,
 ) -> str:
     """`chain_speculative_sampling_from_renorm`'s build; filtered, its
-    helpers' floor counts and finish (``filtered`` .. ``index_entry_words``
-    the renorm's, `renorm_symbol`; 0 unfiltered)."""
+    helpers' floor counts and finish (``filtered`` ..
+    ``num_index_entry_words`` the renorm's, `renorm_symbol`; 0
+    unfiltered)."""
     return kernel_symbol(
         "chain_speculative_sampling",
         slots_per_req=slots_per_req,
-        num_vocab_shards=num_vocab_shards,
-        vocab_shard_size=vocab_shard_size,
+        num_vocab_shards=geometry.num_vocab_shards,
+        vocab_shard_size=geometry.vocab_shard_size,
         logit_format=fmt.name,
         num_q_candidates=num_q_candidates,
         block_verification=block_verification,
-        timeline=timeline,
         filtered=filtered,
         has_per_req_top_k=has_per_req_top_k,
         has_per_req_top_p=has_per_req_top_p,
-        index_entry_words=id_words,
+        index_entry_words=num_index_entry_words,
     )
 
 
