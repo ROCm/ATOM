@@ -26,6 +26,9 @@ from atom.model_engine.prefill_order import (
 )
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 
+# The real `Config` always has `parallel_config`; the test stand-in carries it.
+_ONE_RANK = types.SimpleNamespace(data_parallel_size=1)
+
 
 def _sched(budget, *, age_s=0.0, reserve=0, blocks=2000, max_len=4096, **config):
     with mock.patch.multiple(
@@ -40,7 +43,7 @@ def _sched(budget, *, age_s=0.0, reserve=0, blocks=2000, max_len=4096, **config)
                 kv_cache_block_size=4,
                 max_model_len=max_len,
                 enable_chunked_prefill=True,
-                **{"enable_rapidserve": False, **config},
+                **{"enable_rapidserve": False, "parallel_config": _ONE_RANK, **config},
             )
         )
 
@@ -391,7 +394,9 @@ def _choose(age_s, reserve, **config):
     ):
         return choose_prefill_order(
             types.SimpleNamespace(kv_connector=object()),
-            MockConfig(enable_rapidserve=False, **config),
+            MockConfig(
+                enable_rapidserve=False, **{"parallel_config": _ONE_RANK, **config}
+            ),
         )
 
 

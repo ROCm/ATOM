@@ -515,9 +515,7 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
         )
 
         pd_role = disaggregated_kv_role(config)
-        dp_size = getattr(
-            getattr(config, "parallel_config", None), "data_parallel_size", 1
-        )
+        dp_size = config.parallel_config.data_parallel_size
         if config.enable_rapidserve:
             # Neither of the schedulers its engines run asks an order.
             refusal = "--enable-rapidserve"
