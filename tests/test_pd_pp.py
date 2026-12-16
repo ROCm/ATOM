@@ -2998,7 +2998,6 @@ def test_only_kimi_slot_backends_build_mla_staging(monkeypatch):
         block_tensor_views=[_DeviceView() for _ in roles],
     )
     monkeypatch.delenv("ATOM_PD_MLA_STAGING", raising=False)
-    monkeypatch.delenv("ATOM_GLM5_KPOOL", raising=False)
     for kimi in (True, False):
         # The reserve the connector's __init__ takes, from the producer config.
         config = SimpleNamespace(
@@ -3203,7 +3202,6 @@ def test_kimi_decode_offers_its_mla_landing(monkeypatch, spent):
     from atom.kv_transfer.disaggregation.types import INDEX_CACHE_ROLE, MLA_KV_ROLE
 
     monkeypatch.delenv("ATOM_PD_MLA_LANDING", raising=False)
-    monkeypatch.delenv("ATOM_GLM5_KPOOL", raising=False)
     nic = _PtrNic()
     mla = _kimi_receiver(nic)
     if spent:
@@ -3303,7 +3301,6 @@ def test_only_kimi_slot_backends_build_mla_landing(monkeypatch):
     from atom.kv_transfer.disaggregation.types import INDEX_CACHE_ROLE, MLA_KV_ROLE
 
     monkeypatch.delenv("ATOM_PD_MLA_LANDING", raising=False)
-    monkeypatch.delenv("ATOM_GLM5_KPOOL", raising=False)
     decode = SimpleNamespace(
         kv_transfer_config={"kv_connector": "mooncake", "kv_role": "kv_consumer"},
         decode_context_parallel_size=8,

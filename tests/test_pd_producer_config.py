@@ -17,8 +17,8 @@ from atom.kv_transfer.disaggregation.pd_producer import (
 from atom.kv_transfer.disaggregation.staging_config import (
     kimi_mla_admitted,
     kimi_mla_landing_configured,
-    kimi_mla_staging_reserve_bytes,
     mla_landing_configured,
+    mla_rows_staged,
     mla_staging_reserve_bytes,
     staging_reserve_bytes,
 )
@@ -188,24 +188,18 @@ def _kimi_config(workers, *, role="kv_producer", dcp=1, **hf):
 
 def test_kimi_reserves_only_a_row_pool(monkeypatch):
     monkeypatch.delenv("ATOM_PD_MLA_STAGING", raising=False)
-    monkeypatch.delenv("ATOM_GLM5_KPOOL", raising=False)
-    # The rows take plain MLA's 8 MiB per send worker through Kimi's own gate;
-    # the KDA state goes direct and reserves nothing.
-    assert mla_staging_reserve_bytes(_kimi_config(16)) == 0
-    assert kimi_mla_staging_reserve_bytes(_kimi_config(128)) == 256 << 20
+    # The rows take plain MLA's 8 MiB per send worker through the same
+    # reserve; the KDA state goes direct and reserves nothing.
+    assert mla_staging_reserve_bytes(_kimi_config(16)) == 128 << 20
+    assert mla_staging_reserve_bytes(_kimi_config(128)) == 256 << 20
     assert staging_reserve_bytes(_kimi_config(16)) == 128 << 20
 
 
 @pytest.mark.parametrize(
-    "hf, kpool_env, admitted",
+    "hf, admitted",
     [
-        ({}, None, True),
-        ({"index_kpool": 1}, None, True),
-        # A pooled indexer caches one key per pool, which PP refuses anyway.
-        ({"index_kpool": 4}, None, False),
-        # ATOM_GLM5_KPOOL=0 keeps one key per token whatever index_kpool says.
-        ({"index_kpool": 4}, "0", True),
-        ({"model_type": "glm5_next_text"}, None, False),
+        ({}, True),
+        ({"model_type": "glm5_next_text"}, False),
         (
             {
                 "model_type": "kimi_k3_vl",
@@ -213,33 +207,26 @@ def test_kimi_reserves_only_a_row_pool(monkeypatch):
                     model_type="kimi_linear", num_attention_heads=64
                 ),
             },
-            None,
             True,
         ),
     ],
 )
-def test_kimi_mla_rows_are_admitted_only_with_a_per_token_indexer(
-    monkeypatch, hf, kpool_env, admitted
-):
+def test_kimi_mla_rows_are_admitted_only_on_kimi_k3(monkeypatch, hf, admitted):
     monkeypatch.delenv("ATOM_PD_MLA_STAGING", raising=False)
     monkeypatch.delenv("ATOM_PD_MLA_LANDING", raising=False)
-    if kpool_env is None:
-        monkeypatch.delenv("ATOM_GLM5_KPOOL", raising=False)
-    else:
-        monkeypatch.setenv("ATOM_GLM5_KPOOL", kpool_env)
     producer = _kimi_config(16, **hf)
     assert kimi_mla_admitted(producer) is admitted
-    assert kimi_mla_staging_reserve_bytes(producer) == (128 << 20 if admitted else 0)
+    # One staging decision: the Kimi gate or plain MLA, never a second reserve.
+    assert mla_rows_staged(producer) is admitted
+    assert mla_staging_reserve_bytes(producer) == (128 << 20 if admitted else 0)
     decode = _kimi_config(1, role="kv_consumer", dcp=8, **hf)
     assert kimi_mla_landing_configured(decode) is admitted
-    # Whatever Kimi admits, the plain MLA gates never take a hybrid.
-    assert mla_staging_reserve_bytes(producer) == 0
+    # The plain MLA landing gate never takes a hybrid.
     assert not mla_landing_configured(decode)
 
 
 def test_kimi_row_staging_needs_a_non_dcp_producer_and_its_switch(monkeypatch):
     monkeypatch.delenv("ATOM_PD_MLA_STAGING", raising=False)
-    monkeypatch.delenv("ATOM_GLM5_KPOOL", raising=False)
     # A DCP prefill writes whole blocks; a decode stages nothing.
     assert staging_reserve_bytes(_kimi_config(16, dcp=8)) == 0
     assert staging_reserve_bytes(_kimi_config(16, role="kv_consumer")) == 0
@@ -249,7 +236,6 @@ def test_kimi_row_staging_needs_a_non_dcp_producer_and_its_switch(monkeypatch):
 
 def test_kimi_landing_pool_needs_a_dcp_decode_and_its_switch(monkeypatch):
     monkeypatch.delenv("ATOM_PD_MLA_LANDING", raising=False)
-    monkeypatch.delenv("ATOM_GLM5_KPOOL", raising=False)
     assert kimi_mla_landing_configured(_kimi_config(1, role="kv_consumer", dcp=8))
     for other in (_kimi_config(1, role="kv_consumer"), _kimi_config(1, dcp=8)):
         assert not kimi_mla_landing_configured(other)
@@ -277,8 +263,7 @@ def test_kv_staging_reserve_covers_the_connector_pool(monkeypatch):
     [
         ({"hf_config": SimpleNamespace()}, {}),
         # DeepSeek-V4 loads through the V3 schema, which defaults kv_lora_rank,
-        # and Kimi's MLA hybrid stages its rows through its own gate
-        # (kimi_mla_staging_reserve_bytes): neither is plain MLA.
+        # but is not plain MLA.
         (
             {
                 "hf_config": SimpleNamespace(
@@ -287,10 +272,6 @@ def test_kv_staging_reserve_covers_the_connector_pool(monkeypatch):
                     kv_lora_rank=512,
                 )
             },
-            {},
-        ),
-        (
-            {"hf_config": SimpleNamespace(model_type="kimi_linear", kv_lora_rank=512)},
             {},
         ),
         ({"decode_context_parallel_size": 4}, {}),
