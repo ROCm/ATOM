@@ -33,6 +33,20 @@ def test_move_from_buffer_supports_free_rider_plan():
     assert weight[0][1, 0].item() == pytest.approx(7.0)
 
 
+def test_move_from_buffer_coalesces_contiguous_runs():
+    temp = [torch.arange(16, dtype=torch.float32).reshape(8, 2)]
+    weight = [torch.full((8, 2), -1.0, dtype=torch.float32)]
+    ptr_before = weight[0].data_ptr()
+    # Two contiguous runs (0..2 -> 0..2 and 4..6 -> 4..6) plus a free-rider (4 -> 7)
+    plan = [(0, 0), (1, 1), (2, 2), (4, 4), (5, 5), (6, 6), (4, 7)]
+    eplb.move_from_buffer(plan, temp, weight)
+    assert weight[0].data_ptr() == ptr_before
+    assert torch.equal(weight[0][0:3], temp[0][0:3])
+    assert torch.equal(weight[0][3], torch.tensor([-1.0, -1.0]))
+    assert torch.equal(weight[0][4:7], temp[0][4:7])
+    assert torch.equal(weight[0][7], temp[0][4])
+
+
 def test_commit_layer_calls_meta_update_after_copy():
     temp = [torch.tensor([[3.0], [4.0]], dtype=torch.float32)]
     weight = [torch.tensor([[0.0], [0.0]], dtype=torch.float32)]

@@ -1389,16 +1389,32 @@ def move_from_buffer(
     for b, w in zip(temp_buffers, expert_weights):
         assert b.shape[0] == num_slots
         assert w.shape[0] == num_slots
+    # Coalesce consecutive (src_slot, dst_slot) pairs into contiguous slice
+    # copies so a full-layer commit issues O(num_tensors) bulk D2D copies
+    # instead of O(num_slots * num_tensors) individual hipMemcpyAsync calls.
+    runs: list[tuple[int, int, int]] = []
+    for src_slot, dst_slot in plan:
+        assert 0 <= src_slot < num_slots
+        assert 0 <= dst_slot < num_slots
+        if (
+            runs
+            and src_slot == runs[-1][0] + runs[-1][2]
+            and dst_slot == runs[-1][1] + runs[-1][2]
+        ):
+            s0, d0, length = runs[-1]
+            runs[-1] = (s0, d0, length + 1)
+        else:
+            runs.append((src_slot, dst_slot, 1))
     stream_ctx = (
         torch.cuda.stream(cuda_stream) if cuda_stream is not None else nullcontext()
     )
     with stream_ctx:
-        for src_slot, dst_slot in plan:
-            assert 0 <= src_slot < num_slots
-            assert 0 <= dst_slot < num_slots
+        for src_start, dst_start, length in runs:
+            src_end = src_start + length
+            dst_end = dst_start + length
             for b, w in zip(temp_buffers, expert_weights):
                 # Keep fixed tensor addresses for cudagraph compatibility.
-                w[dst_slot].copy_(b[src_slot])
+                w[dst_start:dst_end].copy_(b[src_start:src_end])
 
 
 def commit_layer(
