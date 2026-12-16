@@ -18,7 +18,6 @@ from atom.model_engine.prefix_block_hashes import TokenPrefixChains
 from atom.model_engine.prefix_hash import hash_block_size_for, ship_prompt_hash_chain
 from atom.model_engine.segment_tokenizer import PrefixEncoding, SegmentTokenizer
 from atom.model_engine.sequence import Sequence, leaves_media_on_prefill
-from atom.model_engine.supersede import SUPERSEDE_STATS
 from atom.model_loader.weight_cache import session as weight_session
 from atom.multimodal.registry import get_mrope_input_positions
 from atom.sampling_params import RequiredChannel, SamplingParams
@@ -483,8 +482,6 @@ class LLMEngine:
                 # state pool is -- opposite fixes, so it cannot be folded in.
                 "checkpoints_orphaned",
                 "checkpoints_demoted",
-                # ATOM_SCHED_DROP_SUPERSEDED_CKPT; absent (0) when off.
-                *SUPERSEDE_STATS,
                 "demands_recorded",
                 "demands_declined_no_room",
                 "demands_dropped_at_grid_hit",
@@ -610,7 +607,6 @@ class LLMEngine:
             "checkpoints_evicted",
             "checkpoints_orphaned",
             "checkpoints_demoted",
-            *SUPERSEDE_STATS,
             "demands_recorded",
             "demands_declined_no_room",
             "demands_dropped_at_grid_hit",
