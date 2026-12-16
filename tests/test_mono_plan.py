@@ -179,15 +179,6 @@ def _random_plane(rows, k):
     return plain, pack_ptpc_fp8(plain.view(torch.float8_e4m3fn))
 
 
-def test_pack_ptpc_fp8_is_aiters_preshuffle():
-    # the tests' reference, against the shuffle ATOM's FP8 linears apply
-    shuffle = pytest.importorskip("aiter.ops.shuffle")
-    for rows, k in ((48, 384), (256, 128)):
-        plain, flat = _random_plane(rows, k)
-        aiter = shuffle.shuffle_weight(plain.view(torch.float8_e4m3fn), layout=(16, 16))
-        assert torch.equal(aiter.view(torch.uint8).reshape(-1), flat)
-
-
 @pytest.mark.parametrize("rows, k", [(48, 384), (32, 128), (16, 7168)])
 def test_w8_offset_indexes_the_production_preshuffle(rows, k):
     # every 8-element run, then a GEMV chunk's operands as gemv.w8_chunk_ops
@@ -205,12 +196,6 @@ def test_w8_offset_indexes_the_production_preshuffle(rows, k):
                     col = kcol + 32 * q + 8 * (lane // 16)
                     want = plain[row0 + lane % 16, col : col + 8]
                     assert torch.equal(flat[4 * at : 4 * at + 8], want)
-
-
-def test_gemv_indexes_through_w8_lane_dwords():
-    # what the test above checks is what gemv's FP8 loads call
-    gemv = pytest.importorskip("atom.mono.device.gemv", exc_type=ImportError)
-    assert gemv.w8_lane_dwords is preshuffle.w8_lane_dwords
 
 
 @pytest.mark.parametrize(

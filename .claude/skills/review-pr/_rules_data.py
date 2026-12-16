@@ -215,18 +215,18 @@ gained since the PR branched, still on the old shape, is the finding.
     {
         "id": "K4",
         "category": "K",
-        "title": "A new guard, branch or wiring no CPU-lane test pins** ⚠️",
+        "title": "A new guard, branch or wiring no unit test pins** ⚠️",
         "body": """\
 For each condition the diff adds on a default path (a dispatch, refusal or `getattr`
 default) and each argument a new call site forwards, name the test that FAILS without it:
-in `tests/` but not `tests/plugin/` (`.github/scripts/run_unit_tests.sh` ignores it), not
-behind a module-level `importorskip` of aiter/triton/flydsl, building its state through the
-real constructor or handshake rather than setting a private field. For each field a new
-guard reads, name the production line that writes it (`git grep -n '<field> =' <head>`);
-none, or a constant in every build, means the guard is dead or decided at load. A test
-the PR adds holds to the same lane, and passes alone and in any order (no reliance on a
-module another test imported).
-→ `⚠️ [file]:[line] [guard] — no CPU-lane test fails without it; add one in [CPU-lane file] that goes through [real writer]`
+in the unit suite K13 puts it in (not `tests/plugin/`, which no suite runs), skipped
+nowhere, building its state through the real constructor or handshake rather than
+setting a private field. A condition the CPU suite can reach is pinned there: it runs on
+every PR, forks included. For each field a new guard reads, name the production line
+that writes it (`git grep -n '<field> =' <head>`); none, or a constant in every build,
+means the guard is dead or decided at load. A test the PR adds holds to the same bar,
+and passes alone and in any order (no reliance on a module another test imported).
+→ `⚠️ [file]:[line] [guard] — no unit test fails without it; add one in [suite file] that goes through [real writer]`
 
 """,
     },
@@ -253,7 +253,7 @@ For each test the PR adds or relies on, confirm from the logs that it ran (not s
 where a log shows it; a green job has no log in the run, and its record is what there
 is: it shows the job passed, and whether a given test in it runs is read from the code
 -- its lane and no module-level skip, K4's check -- never a run to ask for (say which
-you read in this ruling's `why`). A test the CPU lane skips by design, or one that
+you read in this ruling's `why`). A test its suite skips by design, or one that
 passes only after another ran, is K4's. GPU numbers, accuracy runs and
 benchmarks the PR posts are the author's report, not a run you read: cite them as
 author-reported, at the SHA they name, and check that SHA is the head, or that
@@ -377,6 +377,66 @@ production scale, a variable bound on some branches only, a fake op's dtype or s
 a non-contiguous kernel input, a captured branch that replays wrong, a twin half
 adapted, a symbol that does not exist) are where such defects are found.
 → `🔴/⚠️ [file]:[line] [what the code does] — at [input] it [wrong output / crash / hang / OOM / lost data] — [fix]`
+
+""",
+    },
+    {
+        "id": "K12",
+        "category": "K",
+        "title": "A lint or format check is silenced instead of passed** ⚠️",
+        "body": """\
+ATOM allows no suppression of black or ruff, with or without a reason comment. List every
+suppression the diff adds: `git diff <base>...<head> | grep -nE '^\\+.*(# noqa|# type:
+ignore|# fmt: (off|skip))'`, and the diff of `pyproject.toml`'s `[tool.ruff]` /
+`[tool.black]` sections for a new ignore, `per-file-ignores` or `exclude` entry. A line
+that is only moved (the same text removed elsewhere in the diff) is not the PR's. Each
+added one is the finding. The fix changes the code so the check passes: delete an import
+nothing uses, make a side-effect import explicit (`importlib.import_module`), use the
+name, restructure the code. The fix never moves the suppression somewhere else.
+Real example: ATOM#4238 kept a `# noqa: UP036` on a Python-version check, with evidence
+that CI's ruff would flag it otherwise, and its maintainer had it removed: the code was
+the thing to change.
+→ `⚠️ [file]:[line] adds [suppression] for [rule] — [change that makes the check pass]`
+
+""",
+    },
+    {
+        "id": "K13",
+        "category": "K",
+        "title": "A test sits in a suite its needs do not put it in, or skips for a missing need** ⚠️",
+        "body": """\
+ATOM's unit tests are three suites, by directory, and a test runs in exactly one:
+- `tests/gpu/`: it runs something on a GPU (a `cuda` tensor, a kernel launch, a graph).
+  `.github/scripts/run_gpu_unit_tests.sh`, in `atom-gpu-unit-test.yaml`.
+- `tests/compile_only/`: it imports or builds with aiter / triton / FlyDSL but runs
+  nothing on a GPU (a trace, a compile, a code object's metadata, AOT).
+  `run_compile_only_unit_tests.sh`, beside the GPU suite with no GPU visible.
+- the rest of `tests/` (`tests/plugin/` aside): neither; aiter is mocked.
+  `run_unit_tests.sh`, in `pre-checks.yaml`.
+For each test file the diff adds or moves, read what its tests call and name the suite
+that gives it: one in a lower suite fails or skips there, one in a higher suite holds a
+GPU runner for nothing. No test skips because a GPU or that stack is missing, nor
+because this aiter / FlyDSL / ROCm lacks a feature. Each of these the diff adds or
+carries into a suite's directory is the finding:
+- `importorskip` of aiter / triton / flydsl or any of their submodules,
+  `skipif(not torch.cuda.is_available())`, a `device_count()` check;
+- a capability probe that skips: `hasattr(aiter..., name)`, an import fallback left
+  `None`, a `*_supported()` / `*_available()` / `*_served()` call, a signature check,
+  a skip reason naming an older aiter, "this build" or "this GPU";
+- an arch probe that skips: `get_gfx()`, `gcnArchName`, the platform FP8 being
+  E4M3FNUZ (gfx942).
+The fix: the test moves to the suite that has its need; an arch-bound test (or case:
+`pytest.param(..., marks=...)`) takes `@pytest.mark.arch(...)` naming the archs the
+capability serves, a multi-GPU one `@pytest.mark.multi_gpu(n)` (`pyproject.toml`
+markers); on those archs the test asserts the capability instead of skipping, so a
+stack that lost it fails. Two tests that each skip where the other runs (an FP8 path
+and its BF16 fallback) are one finding: force the branch under test (monkeypatch the
+decision) or mark each with its arch. A skip for a case the code does not have (a
+parameter combination that cannot occur) is not this rule's. A file whose tests need
+different suites is split, a file each, the shared helpers in a module both import.
+`importorskip` of a library no suite installs (Mooncake, LMCache, vLLM, SGLang) is not
+this rule's.
+→ `⚠️ [file]:[line] [test] needs [GPU / stack / neither] but [sits in suite / skips when it is missing] — move it to [suite] and drop the skip`
 
 ---
 
@@ -862,7 +922,7 @@ ATOM maintainers' rule, 2026-12-01, blocking: code under `atom/` must not leave 
 3. One named exception, `set_compile_cache_dirs`, called only by `compiler_inferface.InductorAdaptor.initialize_cache`: the Inductor / Triton cache dirs are known only once a compile has hashed what it traced, and torch (2.9) takes them only from the environment (`torch._inductor.runtime.cache_dir_utils`, its compile workers' env, its Triton heuristics' `os.getenv`), so neither an entrypoint nor a scope can carry them. A new exception needs the same kind of evidence that no other interface exists; revisit this one when torch grows a config setting.
 A child process gets its environment explicitly — `subprocess`'s `env=`, or for a multiprocessing `spawn` worker through the worker's arguments, applied by that worker's entrypoint setup; where the child reads the value as its interpreter starts, before any entrypoint of its own runs (the diffusion workers' `ATOM_LOG_LEVEL` in `atom/diffusion/engine/core_manager.py`, the API server's `LD_PRELOAD`), the spawn runs inside `scoped_env`, around just the spawn — never by otherwise changing this process before the spawn. Everything else is the defect, in any module other than `process_env.py`: `os.environ[...] = x`, `os.environ.setdefault` / `update` / `pop` / `clear`, `del os.environ[...]`, `os.putenv` / `os.unsetenv` — a hand-rolled save-and-restore around a call included: that is `scoped_env` written a second time, and it goes through `scoped_env`. Why 🔴 rather than a P-style convention: a leaked variable changes what an unrelated library computes later in the same process — another arch, another cache, another compile mode — far from the line that set it, and the failure moves with import and test order, so a serial run can pass because of the leak and a parallel one fail without it.
 Triage reads the path, not the diff's text: a line-by-line scan read a write inside a string as a write and missed one after `//`. Check every added or changed line there that writes the environment — `os.environ[...] =` or any augmented assignment (`+=`, `|=`, ...), `os.environ |=`, `os.environ.setdefault(` / `.update(` / `.pop(` / `.popitem(` / `.clear(`, `del os.environ`, `os.putenv(` / `os.unsetenv(` — and a write through an alias (`env = os.environ`, `from os import environ`) the same; the tree's CPU test `tests/test_process_env_rule.py` enforces this rule on every module.
-Real example (fix not merged yet — on branch `fix/env-writes-entrypoint-only`, no PR number or merged sha at the time of writing; replace this note with them when it lands): `atom/models/deepseek_v41/mono/hi_contract.py`'s `check()` did `os.environ.setdefault("ARCH", "gfx950")` and `os.environ.setdefault("FLYDSL_GPU_ARCH", "gfx950")` and never restored them (lines 52-53 on `origin/main` at `99c4d7da12`). In the unit suite, `test_deepseek_v41_mono_hi_contract` ran before `tests/test_minimax_m3_mono_build_key.py` and `tests/test_minimax_m3_mono_contract.py` in the same process; those two set only `ARCH`, so they passed serially only on the leaked `FLYDSL_GPU_ARCH`, and 34 of their cases failed once the suite ran under pytest-xdist in separate worker processes — found 2026-12-01 while splitting the Pre Checkin unit tests. A sweep of `origin/main` found 43 such writes under `atom/`; the 41 outside `atom/plugin/` are being moved to the two allowed forms on the same branch.
+Real example (fix not merged yet — on branch `fix/env-writes-entrypoint-only`, no PR number or merged sha at the time of writing; replace this note with them when it lands): `atom/models/deepseek_v41/mono/hi_contract.py`'s `check()` did `os.environ.setdefault("ARCH", "gfx950")` and `os.environ.setdefault("FLYDSL_GPU_ARCH", "gfx950")` and never restored them (lines 52-53 on `origin/main` at `99c4d7da12`). In the unit suite, `test_deepseek_v41_mono_hi_contract` ran before `tests/test_minimax_m3_mono_build_key.py` and `tests/test_minimax_m3_mono_contract.py` (both now under `tests/compile_only/`) in the same process; those two set only `ARCH`, so they passed serially only on the leaked `FLYDSL_GPU_ARCH`, and 34 of their cases failed once the suite ran under pytest-xdist in separate worker processes — found 2026-12-01 while splitting the Pre Checkin unit tests. A sweep of `origin/main` found 43 such writes under `atom/`; the 41 outside `atom/plugin/` are being moved to the two allowed forms on the same branch.
 How this instance meets the bar at the top of this file: the defect is in merged ATOM code and its failure was observed on ATOM's own test suite, not carried from aiter or sglang. The "merged fix" half is not met yet, which is why the line above says so, as A3 does for its unmerged commit.
 → `🔴 [file]:[line] writes [VAR] into the process environment and leaves it changed — wrap just the library call in process_env.scoped_env(...), or move it into this process's entrypoint setup; a child gets it through env= or its spawn arguments`
 

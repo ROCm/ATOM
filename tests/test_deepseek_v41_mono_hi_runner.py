@@ -39,9 +39,16 @@ from atom.mono.runtime.consensus import MonoUnsupported
 
 
 @pytest.fixture(scope="module")
-def runner_module():
+def load():
+    """``importlib.import_module`` under the module's ``atom_without_aiter``: the tests above the hi hook's import
+    through it."""
     with atom_without_aiter() as load:
-        yield load("atom.model_engine.model_runner")
+        yield load
+
+
+@pytest.fixture(scope="module")
+def runner_module(load):
+    return load("atom.model_engine.model_runner")
 
 
 class _Logits:
@@ -200,9 +207,8 @@ def test_postprocess_takes_the_verify_and_the_broadcast_ids(
 # ---- the deferrable status wait
 
 
-def test_no_builder_consumes_the_device_verdict_by_default():
-    with atom_without_aiter() as load:
-        backends = load("atom.model_ops.attentions.backends")
+def test_no_builder_consumes_the_device_verdict_by_default(load):
+    backends = load("atom.model_ops.attentions.backends")
     builder = backends.AttentionMetadataBuilder
     assert not builder.consumes_device_verdict(None, None, 6)
 
@@ -300,14 +306,11 @@ class _Event:
         pass
 
 
-def _sampling_hook():
+def _sampling_hook(load):
     """``HiLayers`` with only ``set_head_sampling``'s state, as ``_head_tables`` lays it out: two launches of 6 rows
     (a 2-request split) and one of 12 (a wide head), each block its rows' (T, top_p) then the seed's two words.
     """
-    with (
-        atom_without_aiter() as load
-    ):  # (Triton stubbed with AITER where it is not installed)
-        hr = load("atom.models.deepseek_v41.mono.hi_runner")
+    hr = load("atom.models.deepseek_v41.mono.hi_runner")
     m = object.__new__(hr.HiLayers)
     m.par_blocks, off = {}, 0
     for key, (r0, n) in {(12, 0): (0, 6), (12, 1): (6, 6), (24, 0): (0, 12)}.items():
@@ -328,12 +331,12 @@ def _sampling_hook():
     return m
 
 
-def test_set_head_sampling_fills_persistent_buffers_in_place(monkeypatch):
+def test_set_head_sampling_fills_persistent_buffers_in_place(load, monkeypatch):
     """Request i's (T, top_p) on its rows, into the same host buffers every step (nothing allocated); one staged
     copy when they change, none when they do not; greedy (None) zeroes the rows and keeps the seed words.
     """
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    m = _sampling_hook()
+    m = _sampling_hook(load)
     bufs = (m.par_row_buf, m.par_work, m.par_last, *m.par_ring_np)
     temps = np.asarray([0.7, 0.5], dtype=np.float32)
     top_ps = np.asarray([0.9, 1.0], dtype=np.float32)
@@ -511,13 +514,18 @@ class _Stage(nn.Module):
 
 
 class _DSpark(nn.Module):
-    """The DSpark draft's copies, built: the fused context KV, the stacked KV-tail norms, the noise row."""
+    """The DSpark draft's copies, built: the fused context KV, the stacked KV-tail norms, the noise row. Their
+    rebuild and the row's read are ``DeepseekV41DSpark``'s own, bound here."""
 
-    def __init__(self) -> None:
+    def __init__(self, load) -> None:
         super().__init__()
         self.stages = nn.ModuleList(_Stage(s) for s in range(3))
         self.embed = nn.Embedding(16, 8)
+        self._embed_peer = None  # (no peer embedding bound: the table's own lookup)
         self.config = SimpleNamespace(dspark_noise_token_id=5)
+        real = load("atom.models.deepseek_v41.dspark").DeepseekV41DSpark
+        for name in ("built_copy", "rebuild_weight_copies", "read_noise_row"):
+            object.__setattr__(self, name, types.MethodType(getattr(real, name), self))
         from atom.models.dspark_draft import concat_row_shards
 
         self._context_kv_fused = concat_row_shards(
@@ -557,7 +565,7 @@ def test_atoms_copies_follow_an_update_in_place(hi_load, monkeypatch):
     op.k_weight = nn.Parameter(torch.full((4, 8), 3.0, dtype=BF16), False)
     op.gate_weight = op.q_weight.float() * op.k_weight.float()
     block.engram = op
-    model, draft = nn.ModuleList([block]), _DSpark()
+    model, draft = nn.ModuleList([block]), _DSpark(hi_load)
     copies = [block.hc_attn_fn_packed, op.gate_weight, *draft._context_kv_fused[:2], draft._draft_kv_tail[0],
               draft._noise_row]  # fmt: skip
     addresses = [t.data_ptr() for t in copies]
@@ -595,11 +603,11 @@ def test_a_copy_of_another_type_is_an_error_not_a_skip(hi_load):
     refresh = hi_load(
         "atom.models.deepseek_v41.mono.weight_refresh"
     ).refresh_model_copies
-    draft = _DSpark()
+    draft = _DSpark(hi_load)
     draft._context_kv_fused = tuple(draft._context_kv_fused)
     with pytest.raises(TypeError, match="_context_kv_fused"):
         refresh(None, draft)
-    draft = _DSpark()
+    draft = _DSpark(hi_load)
     draft._context_kv_fused = None  # (not fused at load: nothing to refresh)
     draft._noise_row = None  # (not bound yet)
     assert refresh(None, draft) == ("draft._draft_kv_tail",)

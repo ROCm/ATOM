@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 from dataclasses import dataclass
 
 import numpy as np
@@ -195,3 +197,19 @@ def publish_decoder(cache, step, block_tables, running_bs=None):
         cache, running_bs, capacity, blocks, step.positions.device
     )
     return publish(step, block_tables)
+
+
+def attach_uncompiled_backbone(model):
+    """The runtime model's one compiled graph, built bare and run uncompiled,
+    for a model assembled without its constructor. The runtime reaches AITER,
+    so it is imported here, at call time: a GPU-suite test calls this."""
+    import torch
+
+    from atom.models.deepseek_v41 import runtime
+
+    model.replay = False
+    backbone = runtime._Backbone.__new__(runtime._Backbone)
+    torch.nn.Module.__init__(backbone)
+    backbone.do_not_compile = True
+    backbone.__dict__["owner"] = model
+    model.backbone = backbone
