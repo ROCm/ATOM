@@ -1046,6 +1046,48 @@ class TestStopStringsEndTheAnswer:
         assert reached([], True, "max_tokens")
         assert channel.split(text, stopped=False)[1] == "H"
 
+    def test_a_stop_flushes_what_the_tool_parser_holds(self):
+        """The reader cuts at the stop; the `<` before it, which the tool
+        parser held as a possible opener, still goes out, as it does whole."""
+        from atom.entrypoints.openai.serving_chat import tool_call_openers
+
+        tools = [{"type": "function", "function": {"name": "f", "parameters": {}}}]
+        channel = ReasoningChannel(
+            stops=("x",), tool_openers=tool_call_openers(QwenXmlParser, tools)
+        )
+        chunks = ("a", " <", "x", "more")
+
+        async def run():
+            collector = StreamOutputCollector("req-held")
+            for text in chunks:
+                collector.put_nowait(
+                    {"text": text, "token_ids": [1], "finished": False}
+                )
+            gen = stream_chat_response(
+                request_id="req-held",
+                model="model",
+                stream_collector=collector,
+                seq_id=3,
+                num_prompt_tokens=1,
+                cleanup_stream=lambda *a, **k: None,
+                cleanup_request=lambda *a: None,
+                tools=tools,
+                reasoning=channel,
+                tool_parser_cls=QwenXmlParser,
+            )
+            return [frame async for frame in gen]
+
+        text, reasons = self._deltas(asyncio.run(run()))
+        whole = _build_chat_choice(
+            "".join(chunks),
+            "stop_sequence",
+            tools=tools,
+            reasoning=channel,
+            tool_parser_cls=QwenXmlParser,
+        )
+        assert text["content"] == whole["message"]["content"] == "a <"
+        assert reasons == ["stop"]
+
     def test_non_stream(self):
         channel = ReasoningChannel(starts_open=True, stops=("</block>",))
         choice = _build_chat_choice(

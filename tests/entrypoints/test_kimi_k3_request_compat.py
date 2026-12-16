@@ -458,6 +458,30 @@ def test_chat_stop_strings_go_to_the_answer_reader_not_the_engine(server, monkey
     assert server.sampling[-1].stop_strings is None
     assert server.answer_stops.stops == ("</block>",)
 
+    # An image request reaches the multimodal paths, n=1 and n>1, the same way.
+    async def fake_image(_ids, _media, sampling, _request_id, **kwargs):
+        server.sampling.append(sampling)
+        server.answer_stops = kwargs.get("answer_stops")
+        yield {
+            "text": "hi",
+            "finish_reason": "eos",
+            "num_tokens_input": 4,
+            "num_tokens_output": 1,
+        }
+
+    monkeypatch.setattr(api_server, "generate_async_multimodal", fake_image)
+    monkeypatch.setattr(api_server, "_get_multimodal_processor", lambda: None)
+    monkeypatch.setattr(
+        api_server, "_prepare_multimodal_inputs", lambda *_a: ([1, 2], {})
+    )
+    image = {"type": "image_url", "image_url": {"url": PNG_1X1}}
+    seen = {"role": "user", "content": [image, {"type": "text", "text": "hi"}]}
+    for n in (1, 2):
+        server.answer_stops = None
+        _chat(messages=[seen], stop=["</block>"], n=n)
+        assert server.sampling[-1].stop_strings is None
+        assert server.answer_stops.stops == ("</block>",)
+
 
 def test_chat_render_receives_preserve_flag(server):
     _chat(

@@ -238,7 +238,7 @@ every endpoint, GSM8K, and a concurrency sweep.
   request does.
 * A chat's stop strings end the output where their ids match, in the
   reasoning too, and stay in the text; the OpenAI server's chat matches them
-  on the answer's text only, outside tool calls, and cuts them off (a stop
+  on the answer's text before its first tool call, and cuts them off (a stop
   holding a special token still goes to the engine).
 * DeepSeek V3.2 / V4 render a history tool call's arguments as the JSON
   string their checkpoints' encoders take, on both sides: ATOM's adapter for
