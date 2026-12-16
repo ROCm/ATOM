@@ -370,8 +370,8 @@ def template_sorts_tool_results(
 
     Images are bound in message order, so on such a template (Kimi-K3's and
     DeepSeek-V4.1's encoders) results that carry images and come out of call
-    order would each be rendered with another's image. Any failure answers
-    ``False``: nothing is refused for it.
+    order would each be rendered with another's image unless put in order
+    first. Any failure answers ``False``: results stay as sent.
     """
     arguments = '{"city": "Paris"}' if argument_strings else {"city": "Paris"}
     calls = [

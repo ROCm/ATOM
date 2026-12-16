@@ -55,46 +55,62 @@ def check_chat_images(
     ``user`` messages and to ``tool`` results, on every endpoint.
 
     With ``sorted_results``, the chat template puts a turn's tool results
-    into the order of its calls (``template_sorts_tool_results``): results
-    that carry images must then come in that order, as the images are bound
-    in message order and each would be rendered with another's.
+    into the order of its calls (``template_sorts_tool_results``), while the
+    images are bound in message order: a turn's results that carry images are
+    put into that order first, so each is rendered with its own.
     """
     checked, count = [], 0
-    calls, shown = {}, -1  # the last turn's call ids by position; last imaged
     for message in messages:
         content = message.content
-        extra = message.model_extra or {}
-        if message.role != "tool":
-            shown = -1
-            if message.role == "assistant":
-                ids = (
-                    c.get("id")
-                    for c in extra.get("tool_calls") or ()
-                    if isinstance(c, Mapping)
-                )
-                calls = {i: at for at, i in enumerate(ids) if isinstance(i, str)}
         if isinstance(content, list) and any(map(_is_image, content)):
             if message.role not in ("user", "tool"):
                 raise ValueError(
                     "images are allowed in user messages and tool results only, "
                     f"not in {message.role} messages"
                 )
-            if sorted_results and message.role == "tool":
-                call = extra.get("tool_call_id")
-                at = calls.get(call, shown) if isinstance(call, str) else shown
-                if at < shown:
-                    raise ValueError(
-                        "tool results with images must follow the order of "
-                        "the calls they answer"
-                    )
-                shown = at
             content = [_image_url_part(p) if _is_image(p) else p for p in content]
             count += sum(map(_is_image, content))
             message = message.model_copy(update={"content": content})
         checked.append(message)
     if count > MAX_IMAGES:
         raise ValueError(f"a request may carry at most {MAX_IMAGES} images")
-    return checked
+    return _results_in_call_order(checked) if sorted_results else checked
+
+
+def _results_in_call_order(messages: list[Any]) -> list[Any]:
+    """Each run of tool results that carries an image, in the order of the
+    calls of the turn it follows. A run with an id that is not one of those
+    calls (the client's JSON: any value) is left as sent."""
+    out: list[Any] = []
+    calls: dict[str, int] = {}
+    run: list[Any] = []
+
+    def close() -> None:
+        ids = [(m.model_extra or {}).get("tool_call_id") for m in run]
+        imaged = any(
+            isinstance(m.content, list) and any(map(_is_image, m.content)) for m in run
+        )
+        if imaged and all(isinstance(i, str) and i in calls for i in ids):
+            run.sort(key=lambda m: calls[m.model_extra["tool_call_id"]])
+        out.extend(run)
+        run.clear()
+
+    for message in messages:
+        if message.role == "tool":
+            run.append(message)
+            continue
+        close()
+        calls = {}
+        if message.role == "assistant":
+            ids = (
+                c.get("id")
+                for c in (message.model_extra or {}).get("tool_calls") or ()
+                if isinstance(c, Mapping)
+            )
+            calls = {i: at for at, i in enumerate(ids) if isinstance(i, str)}
+        out.append(message)
+    close()
+    return out
 
 
 def load_chat_images(messages: list[dict]) -> list[dict]:

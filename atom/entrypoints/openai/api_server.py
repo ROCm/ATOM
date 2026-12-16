@@ -4893,8 +4893,8 @@ def _setup_reasoning_and_tools(args) -> None:
     )
     if tool_results_sorted:
         logger.info(
-            "The chat template sorts tool results into call order; imaged "
-            "results sent out of that order are refused."
+            "The chat template sorts tool results into call order; a turn's "
+            "imaged results are put into that order before their images bind."
         )
     required_tool_channel = required_call_channel(tool_call_parser_cls, tokenizer)
 
