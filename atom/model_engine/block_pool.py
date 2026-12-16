@@ -1042,7 +1042,8 @@ class RetainingBlockPool(BlockPool):
 
         Blocks already set aside follow their hash's new claim; one whose hash
         no claim names any more goes back to the *front* of the cached half,
-        the next content spent, not to where its release time would put it
+        the next content spent, stamped no newer than the block it goes in
+        front of (`_put_front`), not to where its release time would put it
         (that needs a sorted insert per block). That fits a claimant that left
         the queue without taking it, but it is also what happens to a request
         still waiting and pushed out of the window (past place 64: a
@@ -1196,12 +1197,18 @@ class RetainingBlockPool(BlockPool):
     def _put_front(self, block_id: int, released: float) -> None:
         """Link `block_id` at the front of `_cached`, moving it there if
         present: the next block spent. A block no claim names any more goes
-        here (`set_retention`), and so does a dead copy (`publish`)."""
+        here (`set_retention`), and so does a dead copy (`publish`).
+
+        Stamped no newer than the block it goes in front of, so `_cached`
+        stays oldest first and `next_reusable_release`, which checkpoint
+        victims are weighed against, is the age of what is spent next."""
         cached = self._cached
         cached.discard(block_id)
-        cached.times[block_id] = released
         nxt, prev, end = cached.next, cached.prev, cached.end
         front = nxt[end]
+        if front != end:
+            released = min(released, cached.times[front])
+        cached.times[block_id] = released
         nxt[end] = block_id
         nxt[block_id] = front
         prev[block_id] = end

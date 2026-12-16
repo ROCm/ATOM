@@ -204,9 +204,9 @@ class TestPoolOrder:
         assert drain(pool) == [12, 11]
         assert pool.next_reusable_release() is None
 
-    def test_set_aside_and_handed_back_blocks_keep_their_release_time(
-        self, monkeypatch
-    ):
+    def test_handed_back_blocks_are_no_newer_than_the_block_behind(self, monkeypatch):
+        """A block handed back to the front of the cached half is stamped no
+        newer than what it goes in front of: the half stays oldest first."""
         from atom.model_engine import block_pool
 
         clock = iter(range(1, 100))
@@ -219,11 +219,38 @@ class TestPoolOrder:
         cached_block(pool, 13)  # released at 3, behind 11
         pool.allocate(pool.pop())  # sets 11's block aside, spends 13's
         pool.set_retention(None)  # both back to the front of the cached half
-        times = []
+        hashes, times = [], []
         while pool.num_free:
             times.append(pool.next_reusable_release())
-            pool.allocate(pool.pop())
-        assert times == [2.0, 1.0]  # set aside first (12's), in front
+            block_id = pool.pop()
+            hashes.append(pool.block(block_id).hash)
+            pool.allocate(block_id)
+        assert hashes == [12, 11]  # set aside first (12's), in front
+        assert times == [1.0, 1.0]
+
+    @pytest.mark.parametrize("path", ["lapsed-claim", "dead-copy"])
+    def test_a_block_moved_to_the_front_reports_the_oldest_time(
+        self, monkeypatch, path
+    ):
+        """`next_reusable_release` is the age of what is spent next, after a
+        lapsed claim or a dead copy jumps to the front."""
+        from atom.model_engine import block_pool
+
+        clock = iter(range(1, 100))
+        monkeypatch.setattr(block_pool, "monotonic", lambda: float(next(clock)))
+        pool = RetainingBlockPool(num_blocks=2 if path == "lapsed-claim" else 3)
+        pool.stamp_release = True
+        cached_block(pool, 50)  # unclaimed, released at 1
+        pool.set_retention({7: 0})
+        moved = cached_block(pool, 7)  # released at 2 straight into the bucket
+        if path == "lapsed-claim":
+            pool.set_retention(None)
+        else:
+            new = pool.pop()
+            pool.allocate(new)
+            pool.publish(new, 7, toks(7))  # the index moves off `moved`
+        assert pool.next_reusable_release() == 1.0
+        assert pool.pop() == moved
 
     def test_clear_index_empties_the_buckets(self):
         pool = RetainingBlockPool(num_blocks=2)
@@ -381,6 +408,34 @@ class TestCheckpointVictim:
         assert store.ensure_free_units(1)
         assert not store.contains(777)
         assert pool.pop() != block
+
+    @pytest.mark.parametrize("path", ["lapsed-claim", "dead-copy"])
+    def test_a_block_moved_to_the_front_does_not_cost_a_newer_image(
+        self, monkeypatch, path
+    ):
+        """As on main, an unclaimed image newer than the oldest free block
+        survives, though a newer block jumped to the front of the cached half
+        (a lapsed claim, a dead copy)."""
+        from atom.model_engine import block_pool, page_unit_checkpoint
+
+        clock = [1.0]
+        monkeypatch.setattr(block_pool, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(page_unit_checkpoint, "monotonic", lambda: clock[0])
+        pool, store = make_store(num_units=5 if path == "lapsed-claim" else 6)
+        cached_block(pool, 50)  # unclaimed, t=1
+        clock[0] = 2.0
+        ready(store, 888)  # unclaimed image, t=2
+        clock[0] = 3.0
+        pool.set_retention({7: 0})
+        cached_block(pool, 7)  # claimed, t=3: into its bucket
+        if path == "lapsed-claim":
+            pool.set_retention({999: 0})  # still on, naming neither
+        else:
+            new = pool.pop()
+            pool.allocate(new)
+            pool.publish(new, 7, toks(7))  # the index moves off the old copy
+        assert store.ensure_free_units(1)
+        assert store.contains(888)
 
     @pytest.mark.parametrize(
         "claims", [{777: 0, 50: 0}, {999: 0}], ids=["same-claim", "both-unclaimed"]
