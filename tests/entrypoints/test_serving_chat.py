@@ -969,6 +969,9 @@ class TestFixedSamplingParams:
             {"presence_penalty": 0},
             {"frequency_penalty": 0},
             {"n": 1},
+            # An explicit null is a field left out: the route serves it.
+            {"n": None},
+            {"presence_penalty": None},
         ],
     )
     def test_the_contract_is_accepted(self, monkeypatch, fields):
