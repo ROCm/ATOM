@@ -2554,6 +2554,101 @@ def test_group_shards_match_unsplit_advantages_and_gradients(
     )
 
 
+def _group_shortfall_worker(rank, init_method):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from atomrl.algorithms.grpo import GRPOAlgorithm
+
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=2,
+        init_method=init_method,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        trainer = _rejection_trainer(False, "grpo", None)
+        trainer._rank, trainer._world_size, trainer._is_distributed = rank, 2, True
+        cfg = trainer.config
+        cfg.num_training_steps = 2
+        cfg.policy.train_global_batch_size = 4
+        cfg.policy.max_response_length = 3
+        cfg.algorithm.grpo.num_generations = 2
+        cfg.algorithm.grpo.num_ppo_epochs = 1
+        cfg.algorithm.grpo.kl_coeff = 0.0
+        cfg.quantization.rollout_correction.rollout_rs = None
+        cfg.val_steps = 0
+        trainer._algorithm = GRPOAlgorithm(cfg)
+
+        def rollout(step, *_):
+            # As filter_groups can after max_num_gen_batches: one group kept
+            # in the first step, then one group per rank.
+            n = 2 if step == 0 else 4
+            ids = torch.arange(1, n * 4 + 1).view(n, 4)
+            scores = torch.tensor([1.0, 0.0, 0.0, 1.0][:n])
+            return (
+                ids,
+                torch.ones_like(ids),
+                [1] * n,
+                scores,
+                ["a"] * n,
+                ["b"] * n,
+                None,
+                {},
+            )
+
+        trainer._collect_rollout_batch = rollout
+        trainer._ref_model = torch.nn.Identity()
+        trainer._compute_log_probs_for_model = lambda model, x, *a, **kw: torch.full(
+            (len(x), 3), -1.0
+        )
+        trainer._optimizer = SimpleNamespace(
+            param_groups=[{"lr": 0.0}], zero_grad=lambda **kw: None, step=lambda: None
+        )
+        trainer._update_lr = lambda step: None
+        trainer._sync_rollout_weights = lambda: None
+        trainer._dynamic_mini_batches = lambda batch, *a: [batch]
+        updates, steps = [], []
+        trainer._train_step = lambda batch, **kw: updates.append(batch) or {"loss": 0.0}
+        trainer.callbacks = [
+            SimpleNamespace(
+                on_train_begin=lambda t: None,
+                on_step_begin=lambda t, s: None,
+                on_step_end=lambda t, s, m: steps.append((s, dict(m))),
+                on_train_end=lambda t: None,
+            )
+        ]
+        trainer.train()
+        assert [s for s, _ in steps] == [0, 1]
+        assert steps[0][1]["train/skipped_group_shortfall"] == 1.0
+        assert "train/skipped_group_shortfall" not in steps[1][1]
+        # Only the second step updates, on this rank's group of two rows.
+        assert len(updates) == 1 and updates[0].batch_size == 2
+    finally:
+        dist.destroy_process_group()
+
+
+def test_a_group_shortfall_skips_the_update_on_every_rank(tmp_path):
+    torch.multiprocessing.spawn(
+        _group_shortfall_worker,
+        args=((tmp_path / "shortfall").as_uri(),),
+        nprocs=2,
+        join=True,
+    )
+
+
+def test_setup_refuses_fewer_groups_than_ranks():
+    trainer = _rejection_trainer(False, "grpo", None)
+    trainer._is_distributed, trainer._world_size = True, 4
+    cfg = trainer.config
+    cfg.policy.model_name = "unused"
+    cfg.policy.train_global_batch_size = 6
+    cfg.algorithm.grpo.num_generations = 2
+    with pytest.raises(ValueError, match="3 prompt group.*4 training ranks"):
+        trainer.setup()
+
+
 @pytest.mark.parametrize("mode", ["seq-mean-token-mean", "token-mean"])
 @pytest.mark.parametrize("epochs", [1, 2])
 def test_non_ray_loss_reporting_is_independent_of_microbatch_size(mode, epochs):

@@ -313,8 +313,9 @@ def _generation_metrics_batch(batch: DataProto, lengths: list[int]) -> DataProto
 def _mask_filtered_dapo_rows(batch: DataProto) -> None:
     """Drop rows DAPO dynamic sampling filtered out from ``response_mask``.
 
-    Policy loss, KL, the global token count and rollout correction then all
-    see the same accepted tokens. Generation lengths stay in the meta.
+    Policy loss, KL and the global token count then see the same accepted
+    tokens. Rollout correction ran before, on the rollout as generated.
+    Generation lengths stay in the meta.
     """
     sample_mask = batch.tensors.get("dapo_sample_mask")
     if sample_mask is None:
@@ -673,6 +674,17 @@ class RLTrainer:
         if self._use_ray_controller:
             self._setup_ray_controller()
             return
+
+        # The rollout is sharded by whole prompt groups, at least one per rank.
+        groups = self.config.policy.train_global_batch_size // max(
+            1, _algo_num_generations(self.config)
+        )
+        if self._is_distributed and groups < self._world_size:
+            raise ValueError(
+                f"policy.train_global_batch_size gives {groups} prompt group(s) "
+                f"per step, fewer than the {self._world_size} training ranks; "
+                "every rank needs at least one complete group."
+            )
 
         quant = {}
         tq = self.config.quantization.training
@@ -4694,6 +4706,34 @@ class RLTrainer:
             # even after filtering, uneven partitioning or microbatching.
             global_batch_size = sequences.size(0)
             _balance_metrics = {}
+            if (
+                self._is_distributed
+                and self._world_size > 1
+                and global_batch_size < num_generations * self._world_size
+            ):
+                # DAPO filter_groups can stop at max_num_gen_batches with fewer
+                # kept groups than ranks. Every rank holds the same broadcast
+                # rollout, so all of them skip this update together.
+                logger.warning(
+                    "[step %d] %d rows hold fewer prompt groups than the %d "
+                    "ranks; skipping the update.",
+                    step,
+                    global_batch_size,
+                    self._world_size,
+                )
+                metrics = {
+                    "train/skipped_group_shortfall": 1.0,
+                    "timing/gen_s": gen_time,
+                    "timing/step_s": time.time() - step_start,
+                }
+                self.last_metrics = metrics
+                for k, v in metrics.items():
+                    self._metrics.update(k, v)
+                self._sync_rollout_weights()
+                for cb in self.callbacks:
+                    cb.on_step_end(self, step, metrics)
+                self._maybe_stop_profile(step)
+                continue
             if self._is_distributed and self._world_size > 1:
                 shard, _balance_metrics = self._rollout_shard(seq_mask, num_generations)
 
