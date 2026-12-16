@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Where every DeepSeek-V4 KV row lives, in rows rather than bytes.
 
@@ -229,7 +230,7 @@ class WindowParams:
 
     `pos` is an absolute token position and the wrap happens here, matching
     `pool_index.window_row` term for term — the two are transcriptions of one
-    formula and `tests/test_pool_index.py` is where they meet.
+    formula and `tests/gpu/test_pool_index.py` is where they meet.
     """
 
     ring_start: int
