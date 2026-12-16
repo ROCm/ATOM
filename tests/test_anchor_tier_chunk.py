@@ -131,3 +131,38 @@ def test_an_unread_tier_chunk_is_logged_as_such(monkeypatch, caplog):
     sched = Scheduler(MockConfig(enable_prefix_caching=True, kv_cache_block_size=4))
     assert sched.block_manager._anchor_chunk_tokens == 0
     assert "could not be read" in caplog.text
+
+
+@pytest.mark.parametrize("chunk_from", ["extra", "env"])
+def test_the_scheduler_floors_to_the_runbook_lmcache_mp_chunk(monkeypatch, chunk_from):
+    """The runbook's LMCache MP config (`lmcache.mp.*` client options beside the
+    chunk), read through LMCache's config with no `state_tier_chunk_tokens`
+    stand-in: the floor engages. LMCache refused those options as overrides
+    before the reader dropped them, and the floor stayed off."""
+    import types
+
+    from test_lmcache_offload_config import stub_lmcache_engine_config
+
+    import atom.utils.forward_context as fc
+
+    stub_lmcache_engine_config(monkeypatch)
+    extra = {"lmcache.mp.host": "tcp://127.0.0.1", "lmcache.mp.port": 5585}
+    if chunk_from == "extra":
+        extra["lmcache.chunk_size"] = 8
+    else:
+        monkeypatch.setenv("LMCACHE_CHUNK_SIZE", "8")
+    stub = types.SimpleNamespace(is_offload=True, make_block_pool=lambda *a, **k: None)
+    monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: stub)
+    monkeypatch.setenv("ATOM_SCHED_ANCHOR_TIER_CHUNK", "1")
+    sched = Scheduler(
+        MockConfig(
+            enable_prefix_caching=True,
+            kv_cache_block_size=4,
+            kv_transfer_config={
+                "kv_connector": "lmcache_mp",
+                "kv_role": "offload",
+                "kv_connector_extra_config": extra,
+            },
+        )
+    )
+    assert sched.block_manager._anchor_chunk_tokens == 8

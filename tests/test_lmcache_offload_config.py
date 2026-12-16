@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import types
 from copy import deepcopy
@@ -710,14 +711,10 @@ def test_v41_persistent_keys_include_the_page_format(monkeypatch, kv_dtype):
         assert (current[name] == previous[name]) is (kv_dtype == "bf16"), name
 
 
-def test_the_state_tier_reads_the_chunk_past_lmcache_mp_transport_options(
-    monkeypatch,
-):
-    """The runbook's LMCache MP config carries `lmcache.mp.*` client options,
-    which are no LMCache storage field. The engine-side readers drop them as
-    the MP deployment does, instead of failing to read the chunk (joint KV
-    load and anchor floor off) and the CPU pool size."""
-    from atom.model_engine import state_offload
+def stub_lmcache_engine_config(monkeypatch):
+    """A minimal `lmcache.v1.config.LMCacheEngineConfig` in `sys.modules`, so
+    `build_lmcache_config` runs without LMCache; `from_env` reads
+    `LMCACHE_CHUNK_SIZE` (default 256)."""
 
     class EngineConfig:
         chunk_size = 256
@@ -733,13 +730,29 @@ def test_the_state_tier_reads_the_chunk_past_lmcache_mp_transport_options(
 
         @classmethod
         def from_env(cls):
-            return cls()
+            cfg = cls()
+            cfg.chunk_size = int(os.environ.get("LMCACHE_CHUNK_SIZE", "256"))
+            return cfg
 
     lmcache_config = types.ModuleType("lmcache.v1.config")
     lmcache_config.LMCacheEngineConfig = EngineConfig
     monkeypatch.setitem(sys.modules, "lmcache", types.ModuleType("lmcache"))
     monkeypatch.setitem(sys.modules, "lmcache.v1", types.ModuleType("lmcache.v1"))
     monkeypatch.setitem(sys.modules, "lmcache.v1.config", lmcache_config)
+
+
+def test_the_state_tier_reads_the_chunk_past_lmcache_mp_transport_options(
+    monkeypatch,
+):
+    """The runbook's LMCache MP config carries `lmcache.mp.*` client options,
+    which are no LMCache storage field. The reader drops them as the MP
+    deployment does instead of failing. `lmcache_mp` hosts no state tier
+    (`_STATE_TIER_BACKENDS`), so BlockManager never calls it there: its one
+    caller under that config is the scheduler's anchor floor
+    (`ATOM_SCHED_ANCHOR_TIER_CHUNK`), which read no chunk and stayed off."""
+    from atom.model_engine import state_offload
+
+    stub_lmcache_engine_config(monkeypatch)
     config = types.SimpleNamespace(
         kv_transfer_config={
             "kv_connector": "lmcache_mp",

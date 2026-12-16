@@ -623,8 +623,9 @@ def _lmcache_engine_config(config):
     # the offload SUB-connector, not the composite: passing the composite read
     # a zero chunk grid. Unwrapped as `state_tier_capability` unwraps it. The
     # MP connector's `lmcache.mp.*` transport options are dropped, as its
-    # deployment drops them: LMCache refuses them as overrides, which zeroed
-    # the chunk (joint KV load off) and the CPU pool size.
+    # deployment drops them: LMCache refuses them as overrides. `lmcache_mp`
+    # hosts no state tier, so its one reader here is the scheduler's anchor
+    # floor (`ATOM_SCHED_ANCHOR_TIER_CHUNK`), which read no chunk and stayed off.
     return build_lmcache_config(
         storage_kv_transfer_config(_offload_connector(config)[1])
     )
