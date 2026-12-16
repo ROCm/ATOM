@@ -37,7 +37,7 @@ use dashmap::{mapref::entry::Entry, DashMap};
 use super::{
     dp_sticky::{prefill_load, prompt_tokens},
     utils::PeriodicTask,
-    LoadBalancingPolicy, RouteDecision, SelectWorkerInfo,
+    KvTiers, LoadBalancingPolicy, RouteDecision, SelectWorkerInfo,
 };
 use crate::{
     config::{SessionKeys, SessionParentMode, SessionSettings},
@@ -853,6 +853,10 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         self.inner.reset();
     }
 
+    fn set_kv_tiers(&self, tiers: &KvTiers) {
+        self.inner.set_kv_tiers(tiers);
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -1281,6 +1285,10 @@ mod tests {
             self.record("reset");
         }
 
+        fn set_kv_tiers(&self, _tiers: &KvTiers) {
+            self.record("set_kv_tiers");
+        }
+
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
@@ -1373,6 +1381,8 @@ mod tests {
         policy.wants_tokens();
         policy.update_loads(&HashMap::new());
         policy.reset();
+        let index = Arc::new(crate::kv_events::KvEventMonitor::start().unwrap());
+        policy.set_kv_tiers(&KvTiers::new(index, None, Default::default()));
 
         assert_eq!(
             *inner.calls.lock(),
@@ -1386,6 +1396,7 @@ mod tests {
                 "wants_tokens",
                 "update_loads",
                 "reset",
+                "set_kv_tiers",
             ]
         );
         assert_eq!(policy.name(), "profiled");
