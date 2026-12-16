@@ -1,0 +1,16 @@
+{
+ "image": "rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261216",
+ "digest": "sha256:314af4d93d12cdaa00b7dea7ec47fe56a8f455e19b94b4dd6f282c741b138217",
+ "base_image": "rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261212",
+ "atom": {
+  "commit": "cb55b491b587d3661be6c9ee14299445ffc9ec19",
+  "date": "2026-12-16",
+  "title": "[atomrl] Keep rollout statistics and estimators on accepted tokens (#4523)"
+ },
+ "aiter": {
+  "commit": "a99c3807cd986b2ee6b6d08d4c1fc3032d9d4a7a",
+  "date": "2026-12-16",
+  "title": "[ASM] feat(mla): publish the fused DeepSeek V4.1 prefill API (#9557)"
+ },
+ "dependency_changes": []
+}

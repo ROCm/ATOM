@@ -1,0 +1,15 @@
+aiter tuned tables 6bc089a6bc1a029db3e294f96d0f35e1308fe637 -> a99c3807cd986b2ee6b6d08d4c1fc3032d9d4a7a, files: all
+
+== a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm: 1262 rows on gfx1250 / 256 (old 1262)
+  file                                                         added removed changed us-only
+  dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv         0       0       1       0
+    changed ('672', '32768', '1280', '32x32', '256', 'gfx1250') kernelName: flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm4_cn2 -> flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm3_cn2
+
+== bf16_tuned_gemm: 1342 rows on gfx1250 / 256 (old 1339)
+  file                                                         added removed changed us-only
+  dsv41_bf16_tuned_gemm.csv                                        3       0       0       0
+
+== tuned_grouped_fmoe: 637 rows on gfx1250 / 256 (old 637)
+  grouped-MoE picks: 0 changed, 0 from another file, 0 newly answered
+
+TUNED TABLES CHANGED (see above)
