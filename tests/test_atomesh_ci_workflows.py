@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """What the ATOMesh workflows run on a pull request."""
 
@@ -9,11 +10,11 @@ import re
 import shutil
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import yaml
 from atomesh_workflow_helpers import github_expressions
+from wait_helpers import WAIT_S, wait_until
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 
@@ -210,11 +211,9 @@ def test_every_accuracy_case_reaches_the_dashboard_with_its_models_threshold(
         )
 
 
-def _read_when_written(path, timeout=10):
-    deadline = time.monotonic() + timeout
-    while not (path.exists() and path.read_text()):
-        assert time.monotonic() < deadline, f"nothing written to {path}"
-        time.sleep(0.05)
+def _read_when_written(path):
+    """A server's log, which the stub may write after the launcher returns."""
+    wait_until(lambda: path.exists() and path.read_text(), f"a write to {path}")
     return path.read_text()
 
 
@@ -512,12 +511,29 @@ def test_the_unit_test_scope_matches_the_push_paths():
 def test_the_unit_test_scope_follows_the_changed_files(tmp_path):
     scope = _jobs("atomesh-mocker-benchmark.yaml")["unit-test-scope"]["steps"][0]
     gh = tmp_path / "gh"
-    # Answers the step's two gh api calls through the step's own --jq.
+    # Answers the step's two gh api calls through the step's own --jq where
+    # the host has jq; without it, as those two queries print, and a query it
+    # does not know fails the step.
     gh.write_text(
-        "#!/bin/sh\n"
-        'case "$*" in */files*) body="$FILES_JSON" ;; *) body="$PULL_JSON" ;; esac\n'
-        'while [ "$1" != "--jq" ]; do shift; done\n'
-        'printf "%s" "$body" | jq -r "$2"\n'
+        f"#!{sys.executable}\n"
+        "import json, os, shutil, subprocess, sys\n"
+        "args = sys.argv[1:]\n"
+        "query = args[args.index('--jq') + 1]\n"
+        "url = next(arg for arg in args if arg.startswith('repos/'))\n"
+        "raw = os.environ['FILES_JSON' if url.endswith('/files') else 'PULL_JSON']\n"
+        "body = json.loads(raw)\n"
+        "if shutil.which('jq'):\n"
+        "    sys.exit(subprocess.run(['jq', '-r', query], input=raw, text=True)"
+        ".returncode)\n"
+        "elif query == '.draft':\n"
+        "    print(json.dumps(body['draft']))\n"
+        "elif query == '.[] | .filename, (.previous_filename // empty)':\n"
+        "    for entry in body:\n"
+        "        print(entry['filename'])\n"
+        "        if entry.get('previous_filename'):\n"
+        "            print(entry['previous_filename'])\n"
+        "else:\n"
+        "    sys.exit(f'gh stub: no answer for --jq {query!r}')\n"
     )
     gh.chmod(0o755)
     mesh = {"filename": "atom/mesh/src/lib.rs"}
@@ -544,7 +560,9 @@ def test_the_unit_test_scope_follows_the_changed_files(tmp_path):
             "PULL_JSON": json.dumps({"draft": draft}),
             "FILES_JSON": json.dumps(files),
         }
-        subprocess.run(["bash", "-c", scope["run"]], env=env, check=True, timeout=10)
+        subprocess.run(
+            ["bash", "-c", scope["run"]], env=env, check=True, timeout=WAIT_S
+        )
         lines = output.read_text().splitlines()
         assert f"should_run={should_run}" in lines, (pr_number, draft, files)
 

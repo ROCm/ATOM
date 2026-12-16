@@ -49,9 +49,12 @@ def _takes_weight_updates(atom_config) -> bool:
     changes address, and no shape or dtype check can notice -- the server goes
     on answering, wrongly.
 
-    Invalidating the copies from `weight_updater` is the real fix. Until that
-    lands with numerics behind it, the two features are kept apart so they can
-    never silently combine.
+    Invalidating the copies from `weight_updater` is the real fix. Until a
+    model's mono path does that with numerics behind it, the two features are
+    kept apart so they can never silently combine: a model whose mono path
+    re-derives its copies after a sync (DeepSeek-V4.1 gfx950, through
+    `after_weight_update`) passes ``refuse_weight_updates=False`` to
+    ``common_refusals``.
 
     Resolving the qualname is free in a live deployment: `engine_core` has
     already imported that class to construct the runner. A name that will not
@@ -97,6 +100,8 @@ def common_refusals(
     *,
     refuse_tr_hybrid: bool = True,
     refuse_decode_cp: bool = True,
+    refuse_prefill_tbo: bool = True,
+    refuse_weight_updates: bool = True,
 ) -> list[tuple[bool, str]]:
     """``(holds, why not)`` of the conditions every mono model needs: ``dims``
     (the model's ``Dims``) shards at this TP, which is one of ``supported_tp``,
@@ -121,7 +126,25 @@ def common_refusals(
     (its attention layers stay on the production path, which handles the
     split) or are written for that split and refuse any other themselves
     (the shared DSA indexer, ``dsa_indexer.bind``) passes
-    ``refuse_decode_cp=False``."""
+    ``refuse_decode_cp=False``.
+
+    ``refuse_prefill_tbo`` keeps prefill-only TBO refused. That splits only
+    prefill steps of the target model, which every mono dispatcher declines,
+    and never the drafter. But ``model_runner`` wraps the model in
+    ``UBatchWrapper`` before it installs mono, so a dispatcher that wraps the
+    model calls ``UBatchWrapper.forward`` on the steps it declines, and that
+    takes ``(input_ids, positions)`` only: Kimi-K3's, Qwen3.8's and the
+    gfx1250 DeepSeek-V4.1's dispatchers pass ``intermediate_tensors`` /
+    ``inputs_embeds`` too, and the DSA indexer's does on every step.
+    MiniMax-M3 routes inside the model, under ``UBatchWrapper`` (its
+    ``install_mono_decode`` returns the model), so it passes
+    ``refuse_prefill_tbo=False``.
+
+    ``refuse_weight_updates`` likewise: a runner that takes rollout weight
+    updates (``_takes_weight_updates``). A model whose mono path re-derives
+    what it caches after a sync and audits its weight pointers at bind
+    (DeepSeek-V4.1 gfx950, ``deepseek_v41/mono/weight_refresh``) passes
+    ``refuse_weight_updates=False``."""
     tp = atom_config.tensor_parallel_size
     dpa = dp_attention_ranks(atom_config)
     if dpa not in (0, *supported_dpa):
@@ -151,10 +174,11 @@ def common_refusals(
         ),
         (pcp_group_size_of(atom_config) == 1, "prefill CP or Ulysses SP"),
         *peer_memory_refusals(atom_config),
-        (not (atom_config.enable_tbo or atom_config.enable_tbo_decode), "TBO"),
+        (not atom_config.enable_tbo_decode, "decode TBO"),
+        (not (refuse_prefill_tbo and atom_config.enable_tbo), "prefill TBO"),
         (not (is_vllm() or is_sglang()), "plugin mode"),
         (
-            not _takes_weight_updates(atom_config),
+            not refuse_weight_updates or not _takes_weight_updates(atom_config),
             "rollout weight updates (mono caches copies a sync cannot reach)",
         ),
         # `model_runner.py` wraps the model -- and the drafter, which K3 mono

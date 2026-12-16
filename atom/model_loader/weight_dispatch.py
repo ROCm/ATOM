@@ -32,6 +32,9 @@ from atom.model_loader.weight_names import extract_expert_target_and_id
 # Unquantized storage dtypes: between two of these a copy is a precision change,
 # not a format conversion.
 _PLAIN_FLOAT_DTYPES = frozenset({torch.float32, torch.bfloat16, torch.float16})
+# Where a load leaves a parameter's (runtime name, checkpoint name), for its
+# messages: no part of the weights.
+LOAD_NAMES_ATTR = "_atom_load_names"
 
 logger = logging.getLogger("atom")
 
@@ -99,6 +102,8 @@ class WeightDispatcher:
         # drafter block in two separate passes.
         self._is_fused_expert = False
         self._fused_expert_params_mapping: Sequence[tuple] = ()
+        # Parameter id -> name, built on the first `weight_loader_fanout`.
+        self._param_names: dict[int, str] | None = None
 
     def dispatch(self, orig_ckpt_name: str, name: str, tensor: torch.Tensor) -> None:
         if not self._dispatch_packed(orig_ckpt_name, name, tensor):
@@ -305,7 +310,7 @@ class WeightDispatcher:
         # by arithmetic. Carry both names on the parameter instead. Each
         # parameter is dispatched by a single task, so this is safe to write
         # here and read from the worker.
-        param._atom_load_names = (param_name, orig_ckpt_name)
+        setattr(param, LOAD_NAMES_ATTR, (param_name, orig_ckpt_name))
         return param
 
     def _note_precision_change(
@@ -320,3 +325,11 @@ class WeightDispatcher:
 
     def _record(self, param_name: str) -> None:
         self.loaded_weights_record.add(self.prefix + param_name)
+        # Parameters that `param_name`'s weight_loader writes as well: loaded,
+        # though no checkpoint tensor names them.
+        param = self.params_dict.get(param_name)
+        fanout = getattr(param, "weight_loader_fanout", ())
+        if fanout and self._param_names is None:
+            self._param_names = {id(p): n for n, p in self.params_dict.items()}
+        for p in fanout:
+            self.loaded_weights_record.add(self.prefix + self._param_names[id(p)])

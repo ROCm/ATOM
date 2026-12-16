@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: MIT
-"""Which requests the sparse decode runs, under the MXFP4 index cache and the others,
-and that scorer's buffers (CPU; the scorer itself is in
-test_minimax_m3_mxfp4_index.py)."""
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""Which requests the sparse decode runs, under the MXFP4 index cache and the others
+(CPU; the scorer's buffers are in
+tests/compile_only/test_minimax_m3_mxfp4_decode_batch.py, the caller-owned output
+of the MXFP4 sparse decode in tests/gpu/test_minimax_m3_mxfp4_decode_batch.py, the
+scorer itself in
+tests/gpu/test_minimax_m3_mxfp4_index.py)."""
 
 import types
 
@@ -23,53 +28,6 @@ def mod(load):
     return load("atom.model_ops.attentions.aiter_attention")
 
 
-@pytest.mark.parametrize("max_bs", [16, 15])
-@pytest.mark.parametrize("tbo_decode", [False, True])
-def test_the_scorer_buffers_are_one_workspace_and_a_map_per_decode_ubatch(
-    monkeypatch, tbo_decode, max_bs
-):
-    pytest.importorskip("aiter")
-    from atom.model_ops.minimax_m3.index_buffers import allocate_index_scorers
-
-    capacity_args = []
-    monkeypatch.setattr(
-        "aiter.ops.flydsl.minimax_m3_index_score_work_map_capacity",
-        lambda *args: capacity_args.append(args) or 100,
-        raising=False,
-    )
-    bound, prefill_rows, max_qlen = 64, 40, 8  # max_qlen: speculative; TBO runs q=1
-    config = types.SimpleNamespace(
-        max_model_len=bound * 128,
-        max_num_batched_tokens=prefill_rows,
-        index_cache_dtype="fp4",
-        enable_tbo=True,
-        enable_tbo_decode=tbo_decode,
-    )
-    scorers = allocate_index_scorers(
-        config, "cpu", max_bs=max_bs, max_qlen=max_qlen, num_idx_heads=HEADS
-    )
-    main = scorers[""]
-    # one workspace for every layer, as tall as the larger of decode rows / a chunk
-    cap = HEADS * max(max_bs * max_qlen, prefill_rows) * bound
-    assert main.scores.capacity == cap and main.max_block == bound
-    assert capacity_args[0] == (max_bs, bound, max_qlen, HEADS)
-    if not tbo_decode:  # `enable_tbo` alone is the prefill split: no decode ubatch
-        assert set(scorers) == {""} and len(capacity_args) == 1
-        return
-    first = max_bs // 2  # an odd batch: the second ubatch takes the extra request
-    assert [a[0] for a in capacity_args[1:]] == [first, max_bs - first]
-    ub = [scorers[n] for n in ("ub0_", "ub1_")]
-    # the workspace is the step's (one compute stream); each ubatch has its own map
-    assert all(u.scores is main.scores for u in ub)
-    assert len({u.work_map.data_ptr() for u in (*ub, main)}) == 3
-    # another index cache allocates none: `"" in scorers` is the MXFP4 switch
-    config.index_cache_dtype = "fp8"
-    assert (
-        allocate_index_scorers(config, "cpu", max_bs=4, max_qlen=1, num_idx_heads=1)
-        == {}
-    )
-
-
 @pytest.mark.parametrize(
     "phase,indexer_cp", [("decode", False), ("decode", True), ("prefill", False)]
 )
@@ -78,21 +36,21 @@ def test_the_scorer_buffers_are_one_workspace_and_a_map_per_decode_ubatch(
     [("fp4", "fp4", False), ("fp8", "fp4", False), ("fp8", "fp8", False)]
     + [("fp8", "fp4", True), ("fp8", "fp8", True)],
 )
-@pytest.mark.parametrize("q_rows", [6, 12])  # exactly the metadata's rows / a DP pad
+@pytest.mark.parametrize("q_rows", [6, 12])  # exactly the metadata's rows / padded
 def test_the_sparse_attention_runs_only_the_rows_the_metadata_covers(
     load, monkeypatch, phase, indexer_cp, kv, index, fp8_out, q_rows
 ):
-    """A decode (under indexer CP too) with any index cache, and a prefill with the
-    MXFP4 index, give the scorer, selector and attention the rows the metadata covers;
-    the pad rows past them are never read and the output is zero there. Another index
-    cache's prefill keeps every row. An FP8 output (an FP8 KV only) goes whole to its
-    own PA, which writes its pad rows, and is what the impl returns."""
+    """A decode (under indexer CP too) and a prefill, with any index cache, give the
+    scorer, selector and attention the rows the metadata covers; the pad rows past them
+    (a DP decode's, a prefill's token-graph bucket) are never read and the output is
+    zero there. An FP8 output (an FP8 KV only) goes whole to its own PA, which writes
+    its pad rows, and is what the impl returns."""
     attention_mha = load("atom.model_ops.attention_mha")
     index_topk = load("atom.model_ops.minimax_m3.index_topk")
     sparse_attn = load("atom.model_ops.minimax_m3.sparse_attn")
 
     batch, mq, heads = 3, 2, 1
-    rows = batch * mq if index == "fp4" or phase == "decode" else q_rows
+    rows = batch * mq
     seen = {}
 
     def topk(idx_q, cache, block_table, *a, **kw):
@@ -224,39 +182,6 @@ def test_the_decode_row_rule_and_the_mxfp4_split_step(
     else:
         assert seen[0]["seq_lens"].shape[0] == want
         assert seen[0]["block_table"].shape[0] == want
-
-
-@pytest.mark.parametrize("planned", [True, False])
-def test_the_caller_can_own_the_output(monkeypatch, planned):
-    """`out=` is written in place and returned, planned or plan-free, in the caller's
-    buffer (the pad rows past it untouched); another dtype is refused."""
-    pytest.importorskip("aiter")
-    from atom.model_ops.minimax_m3 import sparse_attn_mxfp4 as m
-
-    def pa_decode(out, q, *a, **kw):
-        out.copy_(torch.arange(out.shape[0], dtype=out.dtype).view(-1, 1, 1))
-
-    monkeypatch.setattr(m, "pa_decode", pa_decode)
-    monkeypatch.setattr(m, "get_recommended_splits", lambda *_a: 1)
-    monkeypatch.setattr(m, "_FLYDSL_PLAN_MAX_BATCH", 4)  # 3 segments of 5 rows
-    monkeypatch.setattr(m, "_flydsl_prepare_explicit_plan", lambda **kw: None)
-    monkeypatch.setattr(m, "_flydsl_plan_scratch", lambda *a: (None, None, None))
-    rows, hkv, heads = 5, 2, 4
-    k = torch.zeros(3, hkv, 8704, dtype=torch.uint8)
-    q = torch.zeros(rows, heads, 128, dtype=torch.float8_e4m3fn)
-    bt = torch.zeros(rows * hkv, 2, dtype=torch.int32)
-    ctx = torch.ones(rows * hkv, dtype=torch.int32)
-    buf = torch.full((rows + 2, heads, 128), -1.0, dtype=torch.bfloat16)  # 2 pad rows
-    args = (q, k, k, bt, ctx, hkv, 1.0, torch.bfloat16)
-    got = m.sparse_pa_mxfp4(*args, planned=planned, out=buf[:rows])
-    assert got.data_ptr() == buf.data_ptr() and got.shape == q.shape
-    per_pair = got.view(rows * hkv, heads // hkv, 128)[:, 0, 0]
-    # each segment's call numbers its own rows from 0, the plan-free one all of them
-    want = [i % 4 for i in range(rows * hkv)] if planned else list(range(rows * hkv))
-    assert per_pair.tolist() == [float(w) for w in want]
-    assert (buf[rows:] == -1).all()
-    with pytest.raises(ValueError, match="out must be"):
-        m.sparse_pa_mxfp4(*args, out=torch.empty(q.shape, dtype=torch.float32))
 
 
 @pytest.mark.parametrize(

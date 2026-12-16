@@ -12,6 +12,7 @@ and split-K decode with a separate merge step.
 
 import functools
 from dataclasses import dataclass, replace
+from typing import NamedTuple
 
 import aiter
 import torch
@@ -20,6 +21,7 @@ import torch
 # which couples to vLLM internals. ATOM imports triton directly everywhere else.
 import triton
 import triton.language as tl
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.attention import pa_fwd_asm_supports_arch
 
 from atom.model_ops.minimax_m3.geometry import SPARSE_BLOCK_SIZE
@@ -29,6 +31,7 @@ from atom.model_ops.minimax_m3.index_topk import (
     flydsl_ops,
 )
 from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import prefill_row_positions
+from atom.utils.forward_context import get_forward_context
 
 # Page-16 SHUFFLE layout for the AITER paged-attention path. The KV
 # cache is allocated with physical page size 16 (the ASM kernel page), and each
@@ -107,6 +110,30 @@ class MiniMaxM3SparseMetadata:
     index_scorer: IndexScoreBuffers | None = None
     """The FP4 (MXFP4 or NVFP4) index scorer's record for this step; None for any other
     index cache and on an empty batch (the scorer then refuses)."""
+    qkv_chain: bool = False
+    """This step's chain-eligible sparse layers may run the QKV front chain
+    (`minimax_m3/qkv_chain.py`): decided once per step here, True on a decode step
+    that is not a drafter's warmup pass, False on prefill."""
+
+
+def qkv_chain_step() -> bool:
+    """This forward may take the QKV chain: its sparse metadata's per-step flag
+    (`MiniMaxM3SparseMetadata.qkv_chain`, decode) and no token graph recording or
+    replaying (a replay re-runs the captured quantizer but not the hand-off to the
+    attention, an eager region). Set after the metadata is built, so read here."""
+    fctx = get_forward_context()
+    md = getattr(fctx.attn_metadata, "sparse_attention_metadata", None)
+    return md is not None and md.qkv_chain and fctx.tr_graph is None
+
+
+class QkvChainCodes(NamedTuple):
+    """What a sparse layer's qkv front hands its attention impl when it takes the
+    QKV chain: the quantized activation and the qkv weight the chain's GEMM reads."""
+
+    codes: torch.Tensor  # [m, K] e4m3, row-major
+    scales: torch.Tensor  # [m, K / 32] e8m0
+    weight: torch.Tensor  # the (16, 16)-preshuffled qkv weight
+    weight_scale: torch.Tensor  # its scale in the chain's layout (`chain_weight_scale`)
 
 
 def make_sparse_prefill_metadata(
@@ -181,6 +208,7 @@ def make_sparse_decode_metadata(
     max_query_len: int = 1,
     n_valid_column_per_row_out: torch.Tensor | None = None,
     index_scorer: IndexScoreBuffers | None = None,
+    qkv_chain: bool = True,
 ) -> MiniMaxM3SparseMetadata:
     """``index_scorer`` is the builder's FP4 (MXFP4 or NVFP4) index scorer record (None
     for any other index cache): the step's work map is built into its capacity buffer here, once, at
@@ -189,7 +217,9 @@ def make_sparse_decode_metadata(
     (``num_idx_heads``, this rank's, times the world). ``seq_lens`` and
     ``block_table`` must be the requests whose rows the scorer, selector and attention
     run (pad requests: length 0): the map and ``n_valid_column_per_row`` both follow
-    that batch.
+    that batch. ``qkv_chain`` is the step's QKV chain decision
+    (`MiniMaxM3SparseMetadata.qkv_chain`); a warmup pass, whose attention is skipped,
+    passes False.
     """
     decode = MiniMaxM3SparseDecodeMetadata(
         seq_lens=seq_lens, block_table=block_table, max_query_len=max_query_len
@@ -227,6 +257,7 @@ def make_sparse_decode_metadata(
             out=n_valid_column_per_row_out,
         ),
         index_scorer=step_scorer,
+        qkv_chain=qkv_chain,
     )
 
 
@@ -263,10 +294,15 @@ def _gluon_one_pass_max_rows(device_index: int | None) -> int:
     return max(1, cus * get_occupancy() // get_recommended_splits(1, 1))
 
 
-# The maskless fp8 kernel returns NaN for gqa=16 when the context needs exactly
-# 16 pages with a partial tail (241..255 tokens); gqa=8 is correct there, and
-# two 8-head queries of one request are the same arithmetic over the same KV.
-# Unconditional: the trigger is a sparse_ctx value, and reading it costs a sync.
+# pa_fwd_asm puts one row on each grid-y slot; one launch of 65536 rows runs on
+# gfx950 and 131072 fails to launch, so larger selections go in slices.
+_ASM_MAX_ROWS = 1 << 16
+
+# The GQA-16 kernel and that slice cap were measured on gfx950 only. Elsewhere
+# (gfx942) a GQA-16 row keeps the earlier route: two 8-head queries of one request,
+# the same arithmetic over the same KV, because the maskless fp8 GQA-16 kernel once
+# returned NaN for a context of exactly 16 pages with a partial tail (241..255).
+_ASM_GQA16_ARCHS = ("gfx950",)
 _ASM_NAN_GROUP = 16
 _ASM_SPLIT = 2
 
@@ -277,7 +313,6 @@ _ASM_SPLIT_KERNELS = {
     torch.bfloat16: "_ZN5aiter40pa_bf16_pertokenFp8_gqa8_1tg_4w_mtp_msk0E",
     torch.float16: "_ZN5aiter40pa_fp16_pertokenFp8_gqa8_1tg_4w_mtp_msk0E",
 }
-
 
 # Every request contributes two queries, so the indptr is 2 * arange. Allocated
 # once past any batch (1 MiB) and narrowed per call: narrow raises where a slice
@@ -330,30 +365,43 @@ def _sparse_pa_ran_on_asm(
     ):
         return False
 
-    kernel_name = _ASM_SPLIT_KERNELS.get(q.dtype) if group == _ASM_NAN_GROUP else None
-    qo_indptr, max_qlen = None, 1
-    if kernel_name:
+    pages, pbs = k_cache.shape[0], k_scale.shape[-1]
+    k_scale = k_scale.view(pages, 1, pbs)
+    v_scale = v_scale.view(pages, 1, pbs)
+    split_kernel = (
+        _ASM_SPLIT_KERNELS.get(q.dtype)
+        if group == _ASM_NAN_GROUP and get_gfx_runtime() not in _ASM_GQA16_ARCHS
+        else None
+    )
+    if split_kernel:
         # Rows 2b/2b+1 are request b's head halves -- the kernel's own
         # q[b*qlen + i] layout, so one block-table row still serves both.
-        qo_indptr = _split_indptr(q.device).narrow(0, 0, rows + 1)
-        q = q.view(rows * _ASM_SPLIT, group // _ASM_SPLIT, head_dim)
-        out = out.view(q.shape)
-        max_qlen = _ASM_SPLIT
-
-    pages, pbs = k_cache.shape[0], k_scale.shape[-1]
-    run_pa_fwd_asm(
-        q=q,
-        k_cache=k_cache,
-        v_cache=v_cache,
-        block_tables=sparse_bt,
-        context_lens=sparse_ctx,
-        k_scale=k_scale.view(pages, 1, pbs),
-        v_scale=v_scale.view(pages, 1, pbs),
-        out=out,
-        qo_indptr=qo_indptr,
-        max_qlen=max_qlen,
-        kernel_name=kernel_name,
-    )
+        run_pa_fwd_asm(
+            q=q.view(rows * _ASM_SPLIT, group // _ASM_SPLIT, head_dim),
+            k_cache=k_cache,
+            v_cache=v_cache,
+            block_tables=sparse_bt,
+            context_lens=sparse_ctx,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            out=out.view(rows * _ASM_SPLIT, group // _ASM_SPLIT, head_dim),
+            qo_indptr=_split_indptr(q.device).narrow(0, 0, rows + 1),
+            max_qlen=_ASM_SPLIT,
+            kernel_name=split_kernel,
+        )
+        return True
+    for start in range(0, rows, _ASM_MAX_ROWS):
+        end = min(start + _ASM_MAX_ROWS, rows)
+        run_pa_fwd_asm(
+            q=q[start:end],
+            k_cache=k_cache,
+            v_cache=v_cache,
+            block_tables=sparse_bt[start:end],
+            context_lens=sparse_ctx[start:end],
+            k_scale=k_scale,
+            v_scale=v_scale,
+            out=out[start:end],
+        )
     return True
 
 

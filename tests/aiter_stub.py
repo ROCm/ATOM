@@ -15,7 +15,41 @@ from enum import Enum
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
 import torch
+
+
+def _gpu_stack_import_error() -> Exception | None:
+    """What importing aiter and triton raises here, or None. Under an open
+    `stubbed_external_kernel_modules` they import as its stand-ins, which are
+    no installed stack: a nested `atom_without_aiter` then opens its own."""
+    if any(isinstance(f, _ExternalModuleFinder) for f in sys.meta_path):
+        return ImportError("aiter and triton are this process's stand-ins")
+    try:
+        importlib.import_module("aiter")
+        importlib.import_module("triton")
+    except Exception as e:  # noqa: BLE001 - any failure here means no stack
+        return e
+    return None
+
+
+def gpu_stack_missing() -> str | None:
+    """Why the aiter/triton GPU stack cannot run a kernel here, or None where
+    it can: aiter and triton import AND a GPU is visible.
+
+    `import aiter` alone does not answer it: an AITER build on a host with no
+    GPU (a compile-only host, `HIP_VISIBLE_DEVICES=`) still imports, its arch
+    probe deferred, and the submodule that binds a kernel then fails on the
+    missing device. It lives here, not in conftest, because this module is
+    also imported outside pytest (a test's subprocess imports
+    `tests.aiter_stub`), where there is no conftest to import from.
+    """
+    error = _gpu_stack_import_error()
+    if error is not None:
+        return f"needs the aiter/triton stack, absent here: {error}"
+    if not torch.cuda.is_available():
+        return "needs a GPU: aiter probes the arch of one"
+    return None
 
 
 def importable(name: str) -> bool:
@@ -81,7 +115,10 @@ def _lazy_aiter_names_kept():
     process, so a first read under a stand-in -- `QuantType.No` while a test's
     fake `aiter` is installed -- would serve the stand-in's object to every
     later test, and a test that needs the real one would pass or fail by
-    whichever file ran first in its process.
+    whichever file ran first in its process. The other way round as well: a
+    name resolved before against the real AITER is resolved again inside, so
+    the modules a test imports under the stub and `atom.quant_spec` hand out
+    the same `aiter` objects.
     """
     quant_spec = importlib.import_module("atom.quant_spec")
     resolved = {
@@ -89,6 +126,8 @@ def _lazy_aiter_names_kept():
         for lazy in vars(quant_spec).values()
         if isinstance(lazy, quant_spec._LazyAiterAttr)
     }
+    for lazy in resolved:
+        lazy._value = None
     try:
         yield
     finally:
@@ -363,16 +402,80 @@ def atom_without_aiter():
     no GPU still imports, because its arch probe is deferred, and the
     submodule that binds a kernel then fails on the missing device. An ATOM
     module whose import chain reaches that submodule needs the stand-ins
-    there too. `gpu_stack_import` in tests/conftest.py draws the same line.
+    there too: the line `gpu_stack_missing` draws.
+
+    Such a host (AITER installed, no GPU) skips instead: ATOM modules
+    imported earlier in the process are bound to the real AITER's enums and
+    dtypes, and the stand-ins would hand the modules imported here another
+    AITER's, so a test would pass or fail by what its process imported
+    first. The CPU job, with no AITER at all, runs these under the stand-ins.
     """
-    try:
-        import aiter  # noqa: F401
-    except ImportError:
-        usable = False
-    else:
-        usable = torch.cuda.is_available()
-    if usable:
+    missing = gpu_stack_missing()
+    if missing is None:
         yield importlib.import_module
+    elif _gpu_stack_import_error() is None:
+        pytest.skip(
+            f"AITER is installed but cannot run here ({missing}); the CPU job "
+            "without AITER runs this under the stand-ins",
+            allow_module_level=True,
+        )
     else:
         with atom_under_stubs() as load:
             yield load
+
+
+def _binds_flydsl_stand_in(module) -> bool:
+    """Whether ``module`` holds a FlyDSL stand-in (a `flydsl` module served by
+    `_FlydslFinder`, or a name read from one)."""
+    for value in vars(module).values():
+        if isinstance(value, MagicMock):
+            return True
+        if isinstance(value, types.ModuleType) and (
+            value.__name__ == "flydsl" or value.__name__.startswith("flydsl.")
+        ):
+            return True
+    return False
+
+
+class _FlydslFinder(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "flydsl" or fullname.startswith("flydsl."):
+            return importlib.util.spec_from_loader(
+                fullname, _ExternalModuleLoader(), is_package=True
+            )
+        return None
+
+
+@contextmanager
+def stubbed_flydsl():
+    """Serve `flydsl` imports from MagicMock stand-ins where FlyDSL is not
+    installed (the CPU job), for modules that only import FlyDSL kernels; a host
+    with FlyDSL keeps it. The stand-ins are dropped again afterwards, and so is
+    every ATOM or AITER module first imported under them (a consumer bound to
+    a stand-in, e.g. an AITER FlyDSL kernel module an ATOM module imports), with
+    its binding on its parent package, as `atom_under_stubs` does: on a host
+    whose real AITER imports ATOM directly, nothing else would drop them, and a
+    later import would reuse them and hide a missing FlyDSL."""
+    if importlib.util.find_spec("flydsl") is not None:
+        yield
+        return
+    before = set(sys.modules)
+    finder = _FlydslFinder()
+    sys.meta_path.insert(0, finder)
+    try:
+        yield
+    finally:
+        sys.meta_path.remove(finder)
+        for name in list(sys.modules):
+            top = name.split(".")[0]
+            if name in before or top not in ("flydsl", "atom", "aiter"):
+                continue
+            # An AITER module only when it bound a stand-in: dropping the rest
+            # would re-import real AITER modules (and re-register their ops).
+            if top == "aiter" and not _binds_flydsl_stand_in(sys.modules[name]):
+                continue
+            module = sys.modules.pop(name)
+            parent_name, _, child = name.rpartition(".")
+            parent = sys.modules.get(parent_name)
+            if parent is not None and getattr(parent, child, None) is module:
+                delattr(parent, child)

@@ -32,6 +32,8 @@ def test_atom_engine_rpcs_and_their_streaming():
         ("GetModelInfo", False, False),
         ("GetServerInfo", False, False),
         ("HealthCheck", False, False),
+        ("Session", True, True),
+        ("PrepareStructuredOutput", False, False),
     ]
 
 
@@ -71,3 +73,29 @@ def test_structured_output_carries_message_declared_tools_apart():
     decoded = atom_grpc_pb2.StructuredOutput.FromString(chat.SerializeToString())
     assert decoded.HasField("message_tools_json")
     assert not decoded.HasField("tools_json")
+
+
+def _shape(field):
+    return field.type, field.message_type, field.is_repeated, field.has_presence
+
+
+def test_prepare_structured_output_takes_the_session_s_fields_and_answers_engine_v1():
+    service = atom_grpc_pb2.DESCRIPTOR.services_by_name["AtomEngine"]
+    method = service.methods_by_name["PrepareStructuredOutput"]
+    # The chat's StructuredOutput, and the request fields that decide whether its
+    # grammar can run, as a Session's RequestSpec carries them.
+    fields = method.input_type.fields_by_name
+    generate = atom_grpc_pb2.GenerateRequest.DESCRIPTOR.fields_by_name
+    for name in (
+        "structured_output",
+        "stop_token_sequences",
+        "kv_transfer_params_json",
+    ):
+        assert _shape(fields[name]) == _shape(generate[name]), name
+    assert fields["sampling"].message_type is engine_v1_pb2.SamplingParams.DESCRIPTOR
+    # Either the derived engine_v1 fields or the HTTP chat route's refusal.
+    answer = method.output_type.oneofs_by_name["response"]
+    assert {f.name: f.message_type for f in answer.fields} == {
+        "sampling": engine_v1_pb2.SamplingParams.DESCRIPTOR,
+        "error": atom_grpc_pb2.GenerateError.DESCRIPTOR,
+    }

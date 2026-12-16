@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """CSA2 model projections; cache storage and sparse kernels have separate owners."""
 
 import logging
@@ -29,13 +31,14 @@ from atom.model_ops.attentions.deepseek_v41.fp8_attention import (
     fused_attention_available,
     fused_sparse_attn_v41_paged_2src,
     sparse_attn_v41_paged_2src,
+    sparse_attn_v41_paged_2src_bf16,
 )
 from atom.model_ops.attentions.deepseek_v41.packed_attention import (
     packed_decode,
     packed_prefill,
 )
 from atom.model_ops.attentions.deepseek_v41.score_planner import score_layout
-from atom.model_ops.blockscale_kernels.quantization import AMAX_FLOOR, FP8_DTYPE
+from atom.model_ops.blockscale_kernels.quantization import AMAX_FLOOR_VALUE, FP8_DTYPE
 from atom.model_ops.deepseek_v41.compressor import Compressor
 from atom.model_ops.deepseek_v41.paged_scoring import (
     quantize_query_fp4,
@@ -338,7 +341,7 @@ class Attention(nn.Module):
             self.qk_norm = DualRMSNormBF16(self.q_norm, self.kv_norm, name)
         else:
             self.qk_norm = DualRMSNormMXFP8(
-                self.q_norm, self.kv_norm, name, amax_floor=AMAX_FLOOR.value
+                self.q_norm, self.kv_norm, name, amax_floor=AMAX_FLOOR_VALUE
             )
         # wo_a: grouped LoRA, FP8 + 32x32 e8m0 block scale in the checkpoint.
         # Allocated as a quantized ColumnParallelLinear so both tensors load
@@ -597,6 +600,11 @@ class Attention(nn.Module):
         """The indexer as a TR-graph break: its bands follow the context."""
         if not step.requests:  # a dummy prefill on a token graph
             return
+        if step.indexer is not None:  # the standalone indexer serves the step
+            if compressed:
+                torch.cuda.current_stream().wait_stream(self.compress_stream)
+            if step.indexer.run(self.indexer, hidden, qr, qr_scale, cache, step, rope):
+                return
         projected = self.indexer.project(hidden, qr, qr_scale, cache, step, rope)
         if compressed:
             torch.cuda.current_stream().wait_stream(self.compress_stream)
@@ -789,11 +797,14 @@ class Attention(nn.Module):
                 "out": out,
                 "out_scale": out_scale,
             }
-        elif a8w4 or cache.kv_fp8:
+        elif query_fp8 is not None:
             attend = sparse_attn_v41_paged_2src
             attending = tuple(part.flatten(0, 1) for part in query_fp8)
             if a8w4:
                 kwargs["pool_scale_dtype"] = torch.float8_e4m3fn
+        elif cache.kv_fp8:
+            attend = sparse_attn_v41_paged_2src_bf16
+            attending = flat_query
         else:
             attend = packed_prefill if cache.packed else sparse_attn_v4_paged_2src
             attending = flat_query
@@ -811,12 +822,25 @@ class Attention(nn.Module):
             else:
                 # The window, this step's rows included, is read through the
                 # ring: the second source, beside the selection in the pool.
+                ring = cache.ring_view(self.spec.layer_id)
+                if fused and queries is None:
+                    kwargs["tail_plan"] = cache.tail_plan(
+                        step,
+                        self.spec.ratio,
+                        flat_query,
+                        pool,
+                        ring,
+                        prefix,
+                        prefix_indptr,
+                        second,
+                        second_indptr,
+                    )
                 output = attend(
                     attending,
                     pool,
                     prefix,
                     prefix_indptr,
-                    cache.ring_view(self.spec.layer_id),
+                    ring,
                     second,
                     second_indptr,
                     self.attn_sink,

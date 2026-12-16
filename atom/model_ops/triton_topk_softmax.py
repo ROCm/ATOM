@@ -1,16 +1,25 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Renormalized softmax top-k routing, one Triton program per token,
-bit-identical to AITER's ``topk_softmax`` (with ``renormalize=True``) except
-on rows with NaN logits.
+bit-identical to AITER's ``topk_softmax`` (with ``renormalize=True``).
 
 When ``renormalize=False`` the softmax denominator is the sum over all N
-experts, not just the K winners.  This is used by Qwen3.5 / Qwen3-Next."""
+experts, not just the K winners.  This is used by Qwen3.5 / Qwen3-Next. The
+ids then match AITER's and the weights agree within the fp32 rounding of the
+denominator: AITER sums the winners and then the rest, this kernel every
+expert at once."""
 
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra.hip import libdevice
+
+
+@triton.jit
+def _flush_positive_subnormal(value):
+    # Integer classification also works when FP comparisons flush their inputs.
+    return tl.where(value.to(tl.uint32, bitcast=True) < 0x00800000, 0.0, value)
 
 
 @triton.jit
@@ -32,19 +41,20 @@ def _topk_softmax_kernel(
     row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, E)
     x = tl.load(logits_ptr + row * stride_l + offs).to(tl.float32)
+    # A NaN logit counts as -inf, as AITER loads it.
+    nan = (x.to(tl.int32, bitcast=True) & 0x7FFFFFFF) > 0x7F800000
+    x = tl.where(nan, float("-inf"), x)
     # High word: the float bits made order-preserving as int32 (-0.0 folded
     # into +0.0, which compare equal). Low word: E - 1 - index, so equal
     # values resolve to the lowest expert id.
     bits = x.to(tl.int32, bitcast=True)
     b = tl.where(x == 0.0, 0, bits)
+    b = b ^ ((b >> 31) & 0x7FFFFFFF)
     low = (E - 1 - offs).to(tl.int64)
-    # AITER picks with `>` and clears each pick to -inf: once the finite
-    # logits run out the lowest index at -inf (cleared or not) is picked
-    # again. A NaN sorts below -inf, so it is picked only from a row of NaNs.
-    nan = (bits & 0x7FFFFFFF) > 0x7F800000
-    b = tl.where(nan, -2147483648, b ^ ((b >> 31) & 0x7FFFFFFF))
     key = b.to(tl.int64) * 4294967296 + low
-    cleared = -2139095041 * 4294967296 + low  # -inf's high word
+    # A pick is cleared below -inf, so once the finite logits run out the
+    # -inf experts left are picked in index order: k distinct ids.
+    cleared = -2147483648 * 4294967296 + low
     kk = tl.arange(0, KP)
     wv = tl.zeros((KP,), dtype=tl.float32)
     iv = tl.zeros((KP,), dtype=tl.int32)
@@ -64,19 +74,24 @@ def _topk_softmax_kernel(
     if RENORMALIZE:
         wv = wv * (1.0 / total)
     else:
-        ex = libdevice.exp(x - row_max)
-        full_denom = tl.sum(tl.where(nan, 0.0, ex), axis=0)
+        full_denom = tl.sum(libdevice.exp(x - row_max), axis=0)
         wv = wv * (1.0 / full_denom)
+    # A row with no finite logit routes nowhere: weight 0 on its k ids.
+    wv = tl.where(row_max == float("-inf"), 0.0, wv)
     if HAS_NUM_VALID_ROWS:
         pad = row >= tl.load(num_valid_rows_ptr)
         wv = tl.where(pad, 0.0, wv)
         iv = tl.where(pad, -1, iv)
+    # AITER builds module_moe_asm with flush-to-zero on every architecture.
+    wv = _flush_positive_subnormal(wv)
     tl.store(w_ptr + row * stride_w + kk, wv, mask=kk < K)
     tl.store(ids_ptr + row * stride_i + kk, iv, mask=kk < K)
     if NSH > 0:
         sh = tl.arange(0, NSH)
         lg = tl.load(logits_ptr + row * stride_l + E + sh).to(tl.float32)
-        tl.store(w_ptr + row * stride_w + K + sh, 1.0 / (1.0 + libdevice.exp(-lg)))
+        score = 1.0 / (1.0 + libdevice.exp(-lg))
+        score = _flush_positive_subnormal(score)
+        tl.store(w_ptr + row * stride_w + K + sh, score)
 
 
 def triton_topk_softmax(
@@ -93,11 +108,12 @@ def triton_topk_softmax(
     k = `topk_ids.shape[1]` and the shared columns sigmoid-scored.
 
     When *renormalize* is False the softmax denominator covers all N experts,
-    not just the K winners.
+    not just the K winners; the ids match AITER's and the weights agree within
+    the fp32 rounding of that sum.
 
-    A NaN logit is picked only from a row of NaNs. AITER can also pick a NaN
-    that is the first element of one of its vector loads (every 16th expert,
-    32nd at 512 experts), so rows with NaNs may differ from it."""
+    A NaN logit counts as -inf (ROCm/aiter#8385): a row short of finite
+    logits fills its last slots with the lowest -inf ids left, at weight 0, so
+    its k ids stay distinct; a row with none gets weight 0 on all k."""
     tokens, width = gating_output.shape
     k = topk_ids.shape[1]
     assert (

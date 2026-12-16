@@ -65,6 +65,7 @@ def test_postprocess_samples_nothing_without_a_request(monkeypatch):
     runner.device = torch.device("cpu")
     runner.sampler = lambda logits, *args, **kwargs: logits.argmax(-1)
     runner._served = None
+    runner._settle_outputs = None
     runner.forward_done_event = types.SimpleNamespace(record=lambda stream=None: None)
     sampled = {}
     runner.tokenID_processor = types.SimpleNamespace(

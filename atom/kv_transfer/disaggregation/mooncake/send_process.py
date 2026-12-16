@@ -2,7 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """P->D send process (``ATOM_PD_SEND_PROCESS``): a Mooncake producer stage's send path,
-unchanged, in a process of its own over one HIP IPC mapping of the stage's paged pool.
+unchanged, in a process of its own over one HIP IPC mapping of the stage's paged pool,
+and of its slot regions (a DSpark draft ring) where it has them.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ import queue
 import threading
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -47,7 +48,9 @@ STATE_KEYS = (
     "protocol", "ib_devices", "_side_channel_port", "num_blocks", "block_len",
     "_per_block_bytes_list", "_block_region_roles", "_block_head_major_runs",
     "_block_unit_specs", "_block_region_consumer_indices", "_fp4_index_layout",
-    "_kv_staging_reserve", "_num_send_workers", "_cuda_device",
+    "_kv_staging_reserve", "_num_send_workers", "_cuda_device", "_transfers_state",
+    "_has_slot_regions", "_slot_region_consumer_indices", "_slot_region_tp_segments",
+    "_slot_region_tp_replicated",
 )  # fmt: skip
 
 
@@ -77,12 +80,29 @@ class SendProcessSpec:
     # (region, byte offset from the pool allocation's base, view shape)
     views: list[tuple[int, int, tuple[int, ...]]]
     label: str
+    # Per slot region: (its allocation's IPC handle, byte offset from that
+    # allocation's base, total bytes, bytes a slot)
+    slots: list[tuple[bytes, int, int, int]] = field(default_factory=list)
+    num_slots: int = 0
 
 
-def export_views(views: dict[int, torch.Tensor]) -> tuple[bytes, list]:
+def _ipc_handle(base: int, handles: dict[int, bytes]) -> bytes:
+    """``base``'s IPC handle, asked of HIP once per allocation: the send process
+    maps a handle once (`_open`), so every region of one allocation must name it
+    by the same bytes."""
+    from atom.mono.runtime.hip_ipc import get_ipc_handle
+
+    if base not in handles:
+        handles[base] = get_ipc_handle(base)
+    return handles[base]
+
+
+def export_views(
+    views: dict[int, torch.Tensor], handles: dict[int, bytes] | None = None
+) -> tuple[bytes, list]:
     """The IPC handle of the one allocation every view lies in, and each view's
-    place in it."""
-    from atom.mono.runtime.hip_ipc import get_allocation_base, get_ipc_handle
+    place in it; ``handles`` keeps one handle per allocation across exports."""
+    from atom.mono.runtime.hip_ipc import get_allocation_base
 
     ends = [(v.data_ptr(), v.data_ptr() + v.numel() - 1) for v in views.values()]
     bases = {get_allocation_base(p) for end in ends for p in end}
@@ -95,15 +115,51 @@ def export_views(views: dict[int, torch.Tensor]) -> tuple[bytes, list]:
     placed = [
         (i, v.data_ptr() - base, tuple(v.shape)) for i, v in sorted(views.items())
     ]
-    return get_ipc_handle(base), placed
+    return _ipc_handle(base, {} if handles is None else handles), placed
 
 
-def start(stage, views: dict[int, torch.Tensor]) -> StageLink:
-    """Spawn ``stage``'s send process over ``views`` and wait until it serves."""
-    handle, placed = export_views(views)
+def export_slot_regions(
+    regions, handles: dict[int, bytes] | None = None
+) -> list[tuple[bytes, int, int, int]]:
+    """Each slot region as (its allocation's IPC handle, offset, total, unit bytes)."""
+    from atom.mono.runtime.hip_ipc import get_allocation_base
+
+    handles = {} if handles is None else handles
+    placed = []
+    for r in regions:
+        base = get_allocation_base(r.base_addr)
+        if get_allocation_base(r.base_addr + r.total_bytes - 1) != base:
+            raise RuntimeError(
+                "ATOM_PD_SEND_PROCESS needs each slot region inside one allocation"
+            )
+        placed.append(
+            (
+                _ipc_handle(base, handles),
+                r.base_addr - base,
+                r.total_bytes,
+                r.unit_bytes,
+            )
+        )
+    return placed
+
+
+def start(
+    stage, views: dict[int, torch.Tensor], slot_regions=(), num_slots: int = 0
+) -> StageLink:
+    """Spawn ``stage``'s send process over ``views`` and its ``slot_regions``, and
+    wait until it serves."""
+    handles: dict[int, bytes] = {}
+    handle, placed = export_views(views, handles)
     state = {key: getattr(stage, key) for key in STATE_KEYS}
     return StageLink(
-        SendProcessSpec(state, handle, placed, f"pd-send-pp{stage.pp_rank}")
+        SendProcessSpec(
+            state,
+            handle,
+            placed,
+            f"pd-send-pp{stage.pp_rank}",
+            export_slot_regions(slot_regions, handles),
+            num_slots,
+        )
     )
 
 
@@ -235,10 +291,11 @@ def stage_class():
             return None
 
         def _register_and_serve(self, tt) -> None:
-            """Hand the stage's P->D sends to its send process; staged pages only."""
+            """Hand the stage's P->D sends to its send process: staged pages, and
+            slot regions (a draft ring) written in place."""
             views = dict(enumerate(tt.block_tensor_views))
             if (
-                self._has_slot_regions
+                tt.staging_region is not None
                 or tt.swa_block_regions
                 or tt.index_staging_region is not None
                 or not views
@@ -249,12 +306,16 @@ def stage_class():
                 )
             ):
                 raise RuntimeError(
-                    "ATOM_PD_SEND_PROCESS sends staged PAGE regions only: no slot, "
-                    "window or index staging regions"
+                    "ATOM_PD_SEND_PROCESS sends staged PAGE regions and slot "
+                    "regions only: no slot staging, window or index staging regions"
                 )
-            self._send_process = start(self, views)
+            self._send_process = start(self, views, tt.slot_regions, tt.num_slots)
 
         def record_kv_cache_ready(self, req_ids: list) -> None:
+            # Warmup forwards run before register_kv_caches starts the process
+            # (the KV pool's provider creates this connector early): nothing to send.
+            if self._send_process is None:
+                return
             if req_ids:
                 # Its relay thread waits on it, then tells the send process.
                 event = torch.cuda.Event(blocking=True)
@@ -315,7 +376,9 @@ def _connector_class():
         process: its own engine and staging, the stage's KV through views."""
 
         @classmethod
-        def create(cls, state: dict, views: dict, done) -> SendProcessConnector:
+        def create(
+            cls, state: dict, views: dict, done, slots=(), num_slots: int = 0
+        ) -> SendProcessConnector:
             self = object.__new__(cls)  # no TP / DP group in this process
             self.is_producer, self.is_consumer = True, False
             self._init_transfer_state()
@@ -329,18 +392,30 @@ def _connector_class():
             self._block_regions = list(
                 zip(self.kv_caches_base_addr, self._per_block_bytes_list)
             )
+            # (address here, total bytes, bytes a slot) per slot region.
+            self._slot_spans = [
+                mc.KVTransferRegion(addr, total, unit) for addr, total, unit in slots
+            ]
+            self._slot_regions = [(r.base_addr, r.unit_bytes) for r in self._slot_spans]
+            self._num_slots = num_slots
             return self
 
         def serve(self) -> threading.Thread:
-            """Engine, staging (its only registered memory), warm gathers, listener."""
+            """Engine, staging and slot regions (its only registered memory), warm
+            gathers, listener."""
             self._init_transfer_engine(",".join(self.ib_devices))
             device = next(iter(self._kv_source_views.values())).device
             staging = self._alloc_kv_staging(STAGING_SLOT_BYTES, device)
-            sizes = self._rdma_chunk_sizes(staging.total_bytes, staging.unit_bytes)
-            ptrs = (staging.base_addr + np.cumsum([0, *sizes[:-1]])).tolist()
+            ptrs, sizes = [], []
+            for r in (staging, *self._slot_spans):
+                chunks = self._rdma_chunk_sizes(r.total_bytes, r.unit_bytes)
+                ptrs += (r.base_addr + np.cumsum([0, *chunks[:-1]])).tolist()
+                sizes += chunks
             if self.transfer_engine.batch_register_memory(ptrs, sizes) != 0:
-                raise RuntimeError("the send process could not register its staging")
-            self._local_metadata = self._make_local_metadata(num_slots=0)
+                raise RuntimeError(
+                    "the send process could not register its staging and slot regions"
+                )
+            self._local_metadata = self._make_local_metadata(num_slots=self._num_slots)
             self._warm_gathers()
             # Recorded behind the warm-up gathers, so they ran before this serves.
             self._ready_event = _completed_event(device)
@@ -399,13 +474,16 @@ def _connector_class():
         def _rdma_write(
             self, target, src_addrs, dst_addrs, sizes, req_id, label, **kwargs
         ):
-            low = self._kv_staging.data_ptr()
-            high = low + self._kv_staging.numel()
-            if src_addrs and (
-                min(src_addrs) < low
-                or max(s + n for s, n in zip(src_addrs, sizes)) > high
+            spans = [
+                (self._kv_staging.data_ptr(), self._kv_staging.numel()),
+                *((r.base_addr, r.total_bytes) for r in self._slot_spans),
+            ]
+            if not all(
+                any(lo <= s and s + n <= lo + size for lo, size in spans)
+                for s, n in zip(src_addrs, sizes)
             ):
-                # The KV is registered with no NIC here: only staged slots go out.
+                # The paged KV is registered with no NIC here: only staged slots
+                # and slot regions go out.
                 raise RuntimeError(f"{label} write for {req_id} is not from staging")
             return super()._rdma_write(
                 target, src_addrs, dst_addrs, sizes, req_id, label, **kwargs
@@ -429,11 +507,28 @@ def _completed_event(device: torch.device):
     return event
 
 
-def _open_views(spec: SendProcessSpec) -> dict[int, torch.Tensor]:
-    """The stage's staged KV views, over one IPC mapping of its paged pool."""
+def _open(handle: bytes, opened: dict[bytes, int]) -> int:
+    """``handle``'s base here, mapped once per process."""
     from atom.mono.runtime.hip_ipc import open_ipc_handle
 
-    base = open_ipc_handle(spec.pool_handle)
+    if handle not in opened:
+        opened[handle] = open_ipc_handle(handle)
+    return opened[handle]
+
+
+def _open_slot_regions(spec: SendProcessSpec, opened: dict[bytes, int]) -> list:
+    """The stage's slot regions as (address here, total bytes, bytes a slot)."""
+    return [
+        (_open(handle, opened) + offset, total, unit)
+        for handle, offset, total, unit in spec.slots
+    ]
+
+
+def _open_views(
+    spec: SendProcessSpec, opened: dict[bytes, int] | None = None
+) -> dict[int, torch.Tensor]:
+    """The stage's staged KV views, over one IPC mapping of its paged pool."""
+    base = _open(spec.pool_handle, {} if opened is None else opened)
     device = torch.device("cuda", spec.state["_cuda_device"])
     return {
         region: _device_view(base + offset, shape, device)
@@ -474,9 +569,14 @@ def child_main(spec: SendProcessSpec, from_stage, to_stage) -> None:
     started = time.monotonic()
     try:
         torch.cuda.set_device(spec.state["_cuda_device"])
-        views = _open_views(spec)
+        opened: dict[bytes, int] = {}
+        views = _open_views(spec, opened)
         connector = _connector_class().create(
-            spec.state, views, lambda tid: report(DONE, [tid])
+            spec.state,
+            views,
+            lambda tid: report(DONE, [tid]),
+            _open_slot_regions(spec, opened),
+            spec.num_slots,
         )
         listener = connector.serve()
     except BaseException as exc:

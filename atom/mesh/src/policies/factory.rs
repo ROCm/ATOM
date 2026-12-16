@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use super::{
-    AgenticConfig, AgenticCost, AgenticPolicy, CacheAwareConfig, CacheAwarePolicy, DpStickyPolicy,
-    LoadBalancingPolicy, PowerOfTwoPolicy, PrefixHashConfig, PrefixHashPolicy, RandomPolicy,
-    RoundRobinPolicy,
+    AgenticConfig, AgenticCost, AgenticPolicy, CacheAwareConfig, CacheAwarePolicy, DpStickyConfig,
+    LeastLoadPolicy, LoadBalancingPolicy, PowerOfTwoPolicy, PrefixHashConfig, PrefixHashPolicy,
+    RandomPolicy, RoundRobinPolicy, SessionAffinityPolicy,
 };
 use crate::config::PolicyConfig;
 
@@ -13,12 +13,30 @@ use crate::config::PolicyConfig;
 pub struct PolicyFactory;
 
 impl PolicyFactory {
+    /// Create the policy of a PD prefill pool. As [`Self::create_from_config`],
+    /// except that `dp_sticky` asks for the routing text to size prompts that
+    /// come without tokens.
+    pub fn create_prefill_from_config(config: &PolicyConfig) -> Arc<dyn LoadBalancingPolicy> {
+        match config {
+            PolicyConfig::DpSticky {
+                request_token_equivalent,
+                rebalance_factor,
+                rebalance_slack,
+            } => Arc::new(SessionAffinityPolicy::dp_sticky_prefill(DpStickyConfig {
+                request_token_equivalent: *request_token_equivalent,
+                rebalance_factor: *rebalance_factor,
+                rebalance_slack: *rebalance_slack,
+            })),
+            other => Self::create_from_config(other),
+        }
+    }
+
     /// Create a policy from configuration
     pub fn create_from_config(config: &PolicyConfig) -> Arc<dyn LoadBalancingPolicy> {
         match config {
             PolicyConfig::Random => Arc::new(RandomPolicy::new()),
             PolicyConfig::RoundRobin => Arc::new(RoundRobinPolicy::new()),
-            PolicyConfig::DpSticky => Arc::new(DpStickyPolicy::new()),
+            PolicyConfig::DpSticky { .. } => Arc::new(SessionAffinityPolicy::dp_sticky()),
             PolicyConfig::PowerOfTwo { .. } => Arc::new(PowerOfTwoPolicy::new()),
             PolicyConfig::CacheAware {
                 cache_threshold,
@@ -57,6 +75,9 @@ impl PolicyFactory {
                 eviction_interval_secs: *eviction_interval_secs,
                 max_tree_size: *max_tree_size,
             })),
+            PolicyConfig::LeastLoad {
+                request_token_equivalent,
+            } => Arc::new(LeastLoadPolicy::new(*request_token_equivalent)),
         }
     }
 
@@ -65,11 +86,13 @@ impl PolicyFactory {
         match name.to_lowercase().as_str() {
             "random" => Some(Arc::new(RandomPolicy::new())),
             "round_robin" | "roundrobin" => Some(Arc::new(RoundRobinPolicy::new())),
-            "dp_sticky" | "dpsticky" => Some(Arc::new(DpStickyPolicy::new())),
+            "dp_sticky" | "dpsticky" => Some(Arc::new(SessionAffinityPolicy::dp_sticky())),
             "power_of_two" | "poweroftwo" => Some(Arc::new(PowerOfTwoPolicy::new())),
             "cache_aware" | "cacheaware" => Some(Arc::new(CacheAwarePolicy::new())),
             "prefix_hash" | "prefixhash" => Some(Arc::new(PrefixHashPolicy::with_defaults())),
             "agentic" => Some(Arc::new(AgenticPolicy::default())),
+            // No least_load: it places PD decode only (`config::policy_pools`), and the
+            // worker-label path refuses it before reaching here.
             _ => None,
         }
     }
@@ -79,6 +102,16 @@ impl PolicyFactory {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_a_prefill_dp_sticky_asks_for_request_text() {
+        let dp_sticky = PolicyConfig::dp_sticky();
+        assert!(PolicyFactory::create_prefill_from_config(&dp_sticky).needs_request_text());
+        assert!(!PolicyFactory::create_from_config(&dp_sticky).needs_request_text());
+        let prefill = PolicyFactory::create_prefill_from_config(&PolicyConfig::RoundRobin);
+        assert_eq!(prefill.name(), "round_robin");
+        assert!(!prefill.needs_request_text());
+    }
+
     #[tokio::test]
     async fn test_create_from_config() {
         let policy = PolicyFactory::create_from_config(&PolicyConfig::Random);
@@ -87,7 +120,7 @@ mod tests {
         let policy = PolicyFactory::create_from_config(&PolicyConfig::RoundRobin);
         assert_eq!(policy.name(), "round_robin");
 
-        let policy = PolicyFactory::create_from_config(&PolicyConfig::DpSticky);
+        let policy = PolicyFactory::create_from_config(&PolicyConfig::dp_sticky());
         assert_eq!(policy.name(), "dp_sticky");
 
         let policy = PolicyFactory::create_from_config(&PolicyConfig::PowerOfTwo {
@@ -117,6 +150,7 @@ mod tests {
         assert!(PolicyFactory::create_by_name("PowerOfTwo").is_some());
         assert!(PolicyFactory::create_by_name("cache_aware").is_some());
         assert!(PolicyFactory::create_by_name("CacheAware").is_some());
+        assert!(PolicyFactory::create_by_name("least_load").is_none());
         assert!(PolicyFactory::create_by_name("unknown").is_none());
     }
 
@@ -150,7 +184,7 @@ mod tests {
         let configs = vec![
             ("random", PolicyConfig::Random),
             ("round_robin", PolicyConfig::RoundRobin),
-            ("dp_sticky", PolicyConfig::DpSticky),
+            ("dp_sticky", PolicyConfig::dp_sticky()),
             (
                 "power_of_two",
                 PolicyConfig::PowerOfTwo {
@@ -180,6 +214,12 @@ mod tests {
                     request_token_equivalent: 512,
                     eviction_interval_secs: 60,
                     max_tree_size: 500,
+                },
+            ),
+            (
+                "least_load",
+                PolicyConfig::LeastLoad {
+                    request_token_equivalent: 512,
                 },
             ),
         ];

@@ -71,6 +71,16 @@ class AtomEngineStub(object):
                 request_serializer=atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.HealthCheckRequest.SerializeToString,
                 response_deserializer=atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.HealthCheckResponse.FromString,
                 _registered_method=True)
+        self.Session = channel.stream_stream(
+                '/atom.grpc.v1.AtomEngine/Session',
+                request_serializer=atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.Frames.SerializeToString,
+                response_deserializer=atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.Frames.FromString,
+                _registered_method=True)
+        self.PrepareStructuredOutput = channel.unary_unary(
+                '/atom.grpc.v1.AtomEngine/PrepareStructuredOutput',
+                request_serializer=atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.PrepareStructuredOutputRequest.SerializeToString,
+                response_deserializer=atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.PrepareStructuredOutputResponse.FromString,
+                _registered_method=True)
 
 
 class AtomEngineServicer(object):
@@ -88,7 +98,11 @@ class AtomEngineServicer(object):
     def Generate(self, request, context):
         """Streaming: chunks of the ids made since the last chunk (one per engine step
         while the client keeps up), then a complete. Not streaming: one complete per
-        sibling. An error, when there is one, is the last message.
+        sibling. An error, when there is one, is the last message. An unstreamed prefill
+        asked for an early handoff (kv_transfer_params.early_handoff) answers twice: a
+        chunk with its handoff (kv_transfer_params_json) once P's scheduler schedules the
+        prefill, then its complete, or an error, when the prefill ends. The Session answers such
+        a request the same way; a streamed Generate takes no early handoff.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -121,6 +135,27 @@ class AtomEngineServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def Session(self, request_iterator, context):
+        """Many requests on one stream: each Frames is one engine_v1 message. A client's
+        seq_ids lie below 2^24, 1 << _SEQ_ID_SHIFT (frontend_workers.py), which SEQ_IDS
+        in atom/mesh/src/routers/grpc/engine/atom/session.rs must equal. A client that
+        leaves 4096 messages unread ends its Session with RESOURCE_EXHAUSTED.
+        Packed int lists (engine_v1's Value.int_list_value) go only to a side that
+        reads them: the server says it does in server_info_json's `packed_int_lists`,
+        the client in the call's `atom-packed-int-lists: 1` metadata.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def PrepareStructuredOutput(self, request, context):
+        """The structured-output fields of a chat sent over the Session, derived as the
+        HTTP chat route derives them; the request's SamplingParams takes them.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_AtomEngineServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -148,6 +183,16 @@ def add_AtomEngineServicer_to_server(servicer, server):
                     servicer.HealthCheck,
                     request_deserializer=atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.HealthCheckRequest.FromString,
                     response_serializer=atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.HealthCheckResponse.SerializeToString,
+            ),
+            'Session': grpc.stream_stream_rpc_method_handler(
+                    servicer.Session,
+                    request_deserializer=atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.Frames.FromString,
+                    response_serializer=atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.Frames.SerializeToString,
+            ),
+            'PrepareStructuredOutput': grpc.unary_unary_rpc_method_handler(
+                    servicer.PrepareStructuredOutput,
+                    request_deserializer=atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.PrepareStructuredOutputRequest.FromString,
+                    response_serializer=atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.PrepareStructuredOutputResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -294,6 +339,60 @@ class AtomEngine(object):
             '/atom.grpc.v1.AtomEngine/HealthCheck',
             atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.HealthCheckRequest.SerializeToString,
             atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.HealthCheckResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def Session(request_iterator,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.stream_stream(
+            request_iterator,
+            target,
+            '/atom.grpc.v1.AtomEngine/Session',
+            atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.Frames.SerializeToString,
+            atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.Frames.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def PrepareStructuredOutput(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/atom.grpc.v1.AtomEngine/PrepareStructuredOutput',
+            atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.PrepareStructuredOutputRequest.SerializeToString,
+            atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.PrepareStructuredOutputResponse.FromString,
             options,
             channel_credentials,
             insecure,

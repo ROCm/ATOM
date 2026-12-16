@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """DeepSeek-V4.1 DSpark pieces of the SGLang plugin that are not SGLang models.
 
 Target side (`V41DSparkTargetSurface`): what SGLang's ``DSparkWorkerV2`` reads
@@ -24,6 +26,7 @@ from typing import Any
 
 import torch
 
+from atom.models.deepseek_v41.bounded_replay import check_replay_taps
 from atom.plugin.sglang.deepseek_v41_bridge import (
     V41_DSPARK_DRAFT_TOKENS,
     _is_target_verify,
@@ -124,15 +127,7 @@ class V41DSparkTargetSurface:
             raise RuntimeError(
                 "DeepSeek-V4.1 DSpark taps asked for before the draft was attached"
             )
-        late = _replay_late_start(wrapper.model)
-        if late is not None and min(ids) < late:
-            # A replay runs layers before `late` on every row (and layer
-            # late - 1 outside its module): the taps would disagree on rows.
-            raise ValueError(
-                f"DeepSeek-V4.1 DSpark taps {ids} under decoder SWA bounded "
-                f"replay must all be decoder layers >= {late}; set "
-                "ATOM_SGLANG_V41_DECODER_REPLAY=0"
-            )
+        check_replay_taps(wrapper.model, ids)
         from atom.spec_decode.drafter import install_aux_taps
 
         # The draft's own spec, as native's drafter installs it (input taps;
@@ -269,30 +264,29 @@ class V41DSparkTargetSurface:
             # Zero rows, as every non-tail row of a replay's aux.
             return hidden_states.new_zeros(rows, self.aux_width)
         if plan is None:
-            aux = self.take_aux(rows)
+            aux = taps = self.take_aux(rows)
         else:
             if _is_target_verify(mode):
                 raise RuntimeError("DeepSeek-V4.1 DSpark verify ran a bounded replay")
-            aux = tail_aux_to_forward_rows(
-                self.take_aux(int(plan.tail.running_tokens)), plan, rows
-            )
-        # Native's drafter call: under a replay it takes `aux[plan.tail_rows]`
-        # and writes them under the tail's step, so only the rows above are
-        # read; the rest are zero (no draft block reads them). ATOM takes the
-        # taps as a sequence (`DSparkDraftModel.write_context_kv`); this one
-        # block is them already joined, as a PP relay hands them, which ATOM
-        # projects as is (FP8 `main_proj`: `quantize_fp8` of the block; BF16:
-        # the block itself).
-        self.draft.write_context_kv([aux], positions)
+            taps = self.take_aux(int(plan.tail.running_tokens))
+            aux = tail_aux_to_forward_rows(taps, plan, rows)
+        # Native's drafter call, on the taps as their layers ran: the draft
+        # addresses them by that step (`BatchStep.decoder_step`), its
+        # positions included. ATOM takes the taps as a sequence
+        # (`DSparkDraftModel.write_context_kv`); this one block is them
+        # already joined, as a PP relay hands them, which ATOM projects as is
+        # (FP8 `main_proj`: `quantize_fp8` of the block; BF16: the block
+        # itself).
+        self.draft.write_context_kv([taps], positions)
         return aux
 
 
 def tail_aux_to_forward_rows(tail_aux, plan, rows: int) -> torch.Tensor:
     """A replay's aux block ``[tail width, F]`` (the late-layer taps ran on
-    the tail alone) as the forward's ``[rows, F]``: each real tail row moved
-    to its forward row (``plan.tail_rows[:plan.filled]``), as native's
-    ``DeepseekV41RuntimeModel._move_aux_rows`` moves its capture buffers.
-    Every other row is zero: the forward computed no aux for it."""
+    the tail alone) as the forward's ``[rows, F]``, the rows SGLang's logits
+    processor takes: each real tail row moved to its forward row
+    (``plan.tail_rows[:plan.filled]``). Every other row is zero: the forward
+    computed no aux for it."""
     width = int(plan.tail.running_tokens)
     if tail_aux.dim() != 2 or int(tail_aux.shape[0]) != width:
         raise RuntimeError(
@@ -309,12 +303,6 @@ def tail_aux_to_forward_rows(tail_aux, plan, rows: int) -> torch.Tensor:
     if filled:
         aux[plan.tail_rows[:filled]] = tail_aux[:filled]
     return aux
-
-
-def _replay_late_start(model) -> int | None:
-    """The first layer a replay runs on the tail alone (`_LateLayers`), or
-    None where the runtime model does not replay."""
-    return int(model.late.first) if model.replay else None
 
 
 def install_v41_dspark_target_surface(wrapper) -> V41DSparkTargetSurface:

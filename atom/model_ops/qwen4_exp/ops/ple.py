@@ -645,3 +645,125 @@ def dilated_causal_conv1d(
             triton.next_power_of_2(capacity),
         )
     return output
+
+
+@triton.jit
+def _write_ple_checkpoints_kernel(
+    ids,
+    normalized,
+    ngram,
+    conv,
+    starts,
+    rows,
+    slots,
+    offsets,
+    ids_stride,
+    norm_stride_token,
+    norm_stride_channel,
+    ngram_stride_slot,
+    ngram_stride_pos,
+    conv_stride_slot,
+    conv_stride_channel,
+    conv_stride_pos,
+    CHANNELS: tl.constexpr,
+    NGRAM: tl.constexpr,
+    HISTORY: tl.constexpr,
+    BLOCK: tl.constexpr,
+    WINDOW: tl.constexpr,
+):
+    target = tl.program_id(0)
+    channel_block = tl.program_id(1)
+    row = tl.load(rows + target)
+    slot = tl.load(slots + target)
+    end = tl.load(starts + row) + tl.load(offsets + target)
+    if channel_block == 0:
+        positions = tl.arange(0, WINDOW)
+        tokens = tl.load(
+            ids + (end - NGRAM + positions) * ids_stride, positions < NGRAM, 0
+        )
+        tl.store(
+            ngram + slot * ngram_stride_slot + positions * ngram_stride_pos,
+            tokens,
+            positions < NGRAM,
+        )
+    channels = channel_block * BLOCK + tl.arange(0, BLOCK)
+    history = tl.arange(0, WINDOW)
+    values = tl.load(
+        normalized
+        + (end - HISTORY + history[None, :]) * norm_stride_token
+        + channels[:, None] * norm_stride_channel,
+        (channels[:, None] < CHANNELS) & (history[None, :] < HISTORY),
+        0,
+    )
+    tl.store(
+        conv
+        + slot * conv_stride_slot
+        + channels[:, None] * conv_stride_channel
+        + history[None, :] * conv_stride_pos,
+        values,
+        (channels[:, None] < CHANNELS) & (history[None, :] < HISTORY),
+    )
+
+
+def write_ple_checkpoint_windows(
+    input_ids: torch.Tensor,
+    normalized: torch.Tensor,
+    ngram_state: torch.Tensor,
+    conv_state: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    rows: torch.Tensor,
+    slots: torch.Tensor,
+    offs: torch.Tensor,
+    *,
+    history_width: int,
+    conv_state_len: int,
+) -> None:
+    """Store both PLE windows a forward ending at each target would leave.
+
+    A target is `(row, slot, off)`: the state checkpoint at token `off` of
+    batch row `row`'s slice of this step, filed in state slot `slot`, the same
+    triples the GDN state checkpoints of the step are written from. The
+    n-gram window is the `history_width` token ids before the target and the
+    convolution window the `conv_state_len` rows of the convolution input
+    (`normalized`) before it. Both land oldest first at positions
+    `[0, width)` of the slot, where `advance_ngram_state` and
+    `dilated_causal_conv1d` read a resumed prefill's history.
+
+    Both windows are sliced out of this step's tokens, so every target needs
+    `max(history_width, conv_state_len)` tokens of its row before it; the
+    scheduler only reserves such positions (`midstep_min_offset`).
+    """
+    width = int(history_width)
+    history = int(conv_state_len)
+    if normalized.ndim != 2 or normalized.shape[1] != conv_state.shape[1]:
+        raise ValueError("PLE checkpoint convolution width mismatch")
+    if width <= 0 or history <= 0 or max(width, history) > 64:
+        raise ValueError("PLE checkpoint history must fit one prefix block")
+    if ngram_state.shape[1] < width or conv_state.shape[2] < history:
+        raise ValueError("PLE checkpoint pool is narrower than model history")
+    if rows.numel() == 0:
+        return
+    ids = input_ids.reshape(-1)
+    _write_ple_checkpoints_kernel[(rows.numel(), triton.cdiv(normalized.shape[1], 32))](
+        ids,
+        normalized,
+        ngram_state,
+        conv_state,
+        query_start_loc,
+        rows,
+        slots,
+        offs,
+        ids.stride(0),
+        normalized.stride(0),
+        normalized.stride(1),
+        ngram_state.stride(0),
+        ngram_state.stride(1),
+        conv_state.stride(0),
+        conv_state.stride(1),
+        conv_state.stride(2),
+        normalized.shape[1],
+        width,
+        history,
+        32,
+        triton.next_power_of_2(max(width, history)),
+    )
