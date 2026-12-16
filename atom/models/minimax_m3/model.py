@@ -707,6 +707,21 @@ def _register_ep_combine_tail() -> None:
 
 
 
+@contextlib.contextmanager
+def _tail_route_ids(topk_ids: torch.Tensor):
+    """Name the routed call's top-k ids to the MoE tail launch (`moe_tail_ar.route_ids`),
+    where that launch is registered; nothing otherwise."""
+    try:
+        from atom.models.minimax_m3.mono.gfx1250 import moe_tail_ar
+    except ImportError:
+        moe_tail_ar = None
+    if moe_tail_ar is None or not moe_tail_ar.LAUNCH_REGISTERED:
+        yield
+        return
+    with moe_tail_ar.route_ids(topk_ids):
+        yield
+
+
 def _register_deferred_tail_launch() -> None:
     """gfx1250: GEMM2 + the deferred tail + the all-reduce in one launch (mono/gfx1250/moe_tail_ar); elsewhere,
     or without its kernels, the tail stays in the all-reduce as before (logged once)."""
@@ -1471,7 +1486,9 @@ class MiniMaxM3MoE(nn.Module):
         routing = (front.topk_weights, front.topk_ids)
 
         def route_and_experts(x: torch.Tensor) -> torch.Tensor:
-            with moe_router_quant_rows(front.topk_ids, rows):
+            with moe_router_quant_rows(front.topk_ids, rows), _tail_route_ids(
+                front.topk_ids
+            ):
                 return self.experts.forward_impl(x, None, routing=routing)
 
         from atom.models.minimax_m3.launch_a_kernels.mf import shared_down_registry

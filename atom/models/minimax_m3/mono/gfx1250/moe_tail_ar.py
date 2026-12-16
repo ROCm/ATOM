@@ -14,7 +14,9 @@ inbox addresses as this process maps them, the counter address, ``max_rows * 768
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import threading
 
 import torch
 
@@ -270,6 +272,24 @@ class KeptGemm2:
         )  # fmt: skip
 
 
+# The route of the grouped MoE call in flight, for an aiter whose GEMM1 does not hand it over (`tp_gather` None:
+# the route / quant launch ahead of GEMM1 wrote `topids_to_rows`, one 16-row m-tile an expert as the launch
+# needs): the caller that routed the call names its top-k ids here.
+_ROUTE = threading.local()
+
+
+@contextlib.contextmanager
+def route_ids(topk_ids: torch.Tensor):
+    """Inside: a grouped MoE call routed by ``topk_ids`` (int32 [rows, 4]) may hold its GEMM2 back for the
+    tail launch (``keep_gemm2``) although aiter passes no ``tp_gather``. Eager code only (inside a custom op)."""
+    prev = getattr(_ROUTE, "ids", None)
+    _ROUTE.ids = topk_ids
+    try:
+        yield
+    finally:
+        _ROUTE.ids = prev
+
+
 _DECLINED: set = set()
 
 
@@ -287,8 +307,9 @@ def keep_gemm2(args, kw, tp_gather, tokens: int) -> KeptGemm2 | None:
     """Called by the grouped MoE in place of its GEMM2 launch (``flydsl_grouped_gemm_a8w4_masked(*args, **kw)``):
     a ``KeptGemm2`` when the launch can move into the all-reduce that takes this call's deferred tail, else None
     (the caller launches GEMM2 as usual). Shapes, dtypes and the defer scope only: every rank decides the same."""
-    if not ENABLED or tp_gather is None or tokens != ROWS:
-        if ENABLED and tp_gather is not None:
+    ids = tp_gather["topk_ids"] if tp_gather is not None else getattr(_ROUTE, "ids", None)
+    if not ENABLED or ids is None or tokens != ROWS:
+        if ENABLED and ids is not None:
             _declined("keep_gemm2", f"{tokens} rows")
         return None
     from aiter.ops.flydsl.moe_deferred_tail import _defer_scope
@@ -296,7 +317,6 @@ def keep_gemm2(args, kw, tp_gather, tokens: int) -> KeptGemm2 | None:
     if _defer_scope() is None:
         _declined("keep_gemm2", "no defer scope")
         return None  # nobody will take the tail: the gather-reduce launch reads GEMM2's rows right away
-    ids = tp_gather["topk_ids"]
     plain = (
         kw.get("stage1_act", 0) == 0 and kw.get("tile_m") == LY.TILE_M and kw.get("bias") is None
         and kw.get("stage2_scatter") is None and kw.get("shared_fold") is None and not kw.get("out_is_f16")
