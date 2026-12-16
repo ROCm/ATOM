@@ -1241,6 +1241,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # "first": the join in front of the one launch (GEMM2 behind it). "none":
     # no join in a recorded decode graph; the launch waits for the addend's
     # rows itself (the data is its own flag), the step's last layer joins.
+    # "none" is for 1-user experiments only: at 16 users one decode step sat
+    # in that wait until its bound ran out (257.6 s) in 2 of 2 runs (none in
+    # a 1-user run); the model logs a warning when it is set.
     "ATOM_M3_MOE_TAIL_JOIN": lambda: (
         os.getenv("ATOM_M3_MOE_TAIL_JOIN", "ar").strip().lower() or "ar"
     ),
