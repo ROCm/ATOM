@@ -51,6 +51,27 @@ from atomrl.lumen.modules.attention_megatron import (
 )
 from atomrl.lumen.modules.attention_mla import LumenDotProductAttentionMLA
 
+try:
+    from megatron.training.utils import get_batch_on_this_cp_rank
+except ImportError:
+    # Newer Megatron moved batch partitioning to core and requires the CP group.
+    import logging
+
+    logging.getLogger(__name__).debug(
+        "Batch partitioning unavailable in megatron.training.utils, using megatron.core.utils"
+    )
+
+    from megatron.core import parallel_state
+    from megatron.core.utils import get_batch_on_this_cp_rank as _partition_batch
+
+    def get_batch_on_this_cp_rank(batch):
+        return _partition_batch(
+            batch,
+            is_hybrid_cp=False,
+            cp_group=parallel_state.get_context_parallel_group(),
+        )
+
+
 stimer = StragglerDetector()
 
 # Megatron's get_model can build the TransformerConfig before any builder runs.
@@ -1106,6 +1127,14 @@ def make_lumen_model_provider(
 
             shrink_frozen_weights_to_fp8(model)
 
+        # LumenConfig.enable can replace the experts. Hook the final modules
+        # before Megatron wraps the returned model in DDP.
+        apply_model_build(
+            config=model.config,
+            args=args,
+            model=model,
+            names={"moe_training"},
+        )
         return model
 
     return model_provider
