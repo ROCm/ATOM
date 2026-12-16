@@ -2538,6 +2538,9 @@ _POST_FAILED = _PostFailed()
 # region mode: MiniMax-M3's SHUFFLE fp8 scale planes and its indexer keys, on a
 # stage holding sparse layers. Its bf16, fp4 and nvfp4 caches leave other sets.
 _REGION_MHA_FIELDS = frozenset({"k_scale", "v_scale", "index"})
+# Its indexer keys as run: fp8 (gfx950's e4m3fn, gfx942's e4m3fnuz). The
+# bf16, MXFP4 and NVFP4 index caches carry the same field names.
+_REGION_INDEX_DTYPES = frozenset({"torch.float8_e4m3fn", "torch.float8_e4m3fnuz"})
 
 
 def _unit_field(spec: Any) -> str | None:
@@ -2557,7 +2560,8 @@ def _moves_as_regions(kv_caches: dict[str, Any], transfer_tensors: Any) -> bool:
     SHUFFLE scales, a GDN hybrid's fp8 scales, a sparse MLA indexer cache.
     Region mode has been run for MHA only on MiniMax-M3's layout, so an all-MHA
     pool moves as regions when what K and V leave is exactly
-    ``_REGION_MHA_FIELDS`` of the target's ``mha`` pool (a draft model's planes
+    ``_REGION_MHA_FIELDS`` of the target's ``mha`` pool, its indexer keys in
+    ``_REGION_INDEX_DTYPES`` (a draft model's planes
     are named apart, so M3 with an fp8 draft is refused); any other pool is
     refused, as region mode moves no
     per-request state and MLA keeps the per-layer path. A pool with no paged
@@ -2574,7 +2578,11 @@ def _moves_as_regions(kv_caches: dict[str, Any], transfer_tensors: Any) -> bool:
         t.data_ptr() for c in paged for t in (c.k_cache, c.v_cache) if t is not None
     }
     unmoved = [
-        (p.region.semantic_role or f"region {i}", _unit_field(p.unit_spec))
+        (
+            p.region.semantic_role or f"region {i}",
+            _unit_field(p.unit_spec),
+            getattr(p.unit_spec, "dtype", None),
+        )
         for i, p in enumerate(transfer_tensors.pages)
         if p.region.base_addr not in moved
     ]
@@ -2586,11 +2594,19 @@ def _moves_as_regions(kv_caches: dict[str, Any], transfer_tensors: Any) -> bool:
             f"e.g. {unmoved[0][0]}: a model with MLA layers or per-request state "
             "moves layer by layer, which carries only K and V"
         )
-    fields = {field for _, field in unmoved}
+    fields = {field for _, field, _ in unmoved}
     if fields == _REGION_MHA_FIELDS:
-        return True
+        index = sorted({str(d) for _, f, d in unmoved if f == "index"})
+        if set(index) <= _REGION_INDEX_DTYPES:
+            return True
+        raise NotImplementedError(
+            f"MoRIIO cannot move this model's indexer keys stored as {index}: "
+            "region mode has been run on MiniMax-M3 only with fp8 indexer keys. "
+            "Serve it with --index-cache-dtype fp8, or validate this layout over "
+            "moriio_mode=write and admit it in _moves_as_regions"
+        )
     role = next(
-        (role for role, field in unmoved if field not in _REGION_MHA_FIELDS),
+        (role for role, field, _ in unmoved if field not in _REGION_MHA_FIELDS),
         unmoved[0][0],
     )
     # A draft must share the target's KV dtype, and an indexer cache outlives

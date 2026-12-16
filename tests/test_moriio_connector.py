@@ -1742,14 +1742,18 @@ class MovesAsRegionsTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        (fields,) = [
-            n
-            for n in ast.parse(CONNECTOR.read_text()).body
-            if ast.unparse(n).startswith("_REGION_MHA_FIELDS = ")
-        ]
+        def constant(name):
+            (node,) = [
+                n
+                for n in ast.parse(CONNECTOR.read_text()).body
+                if ast.unparse(n).startswith(f"{name} = ")
+            ]
+            return frozenset(ast.literal_eval(node.value.args[0]))
+
         namespace = {
             "Any": object,
-            "_REGION_MHA_FIELDS": frozenset(ast.literal_eval(fields.value.args[0])),
+            "_REGION_MHA_FIELDS": constant("_REGION_MHA_FIELDS"),
+            "_REGION_INDEX_DTYPES": constant("_REGION_INDEX_DTYPES"),
             "_unit_field": load_function(CONNECTOR, "_unit_field", {"Any": object}),
         }
         cls.regions = staticmethod(
@@ -1768,10 +1772,11 @@ class MovesAsRegionsTest(unittest.TestCase):
         return types.SimpleNamespace(k_cache=tensor(k), v_cache=tensor(v), **extra)
 
     @staticmethod
-    def tensors(*addrs, **fields):
+    def tensors(*addrs, index_dtype="torch.float8_e4m3fn", **fields):
         """PAGE units at `addrs`, with no unit spec, then at each of `fields`'
         addresses with that `PageUnitSpec.field` in the `mha` namespace, e.g.
-        `index=[500]`, or in another one, e.g. `**{"draft.k_scale": [700]}`."""
+        `index=[500]`, or in another one, e.g. `**{"draft.k_scale": [700]}`.
+        Index units are stored as `index_dtype`, the others as fp32."""
         import types
 
         def page(addr, field=None):
@@ -1783,7 +1788,11 @@ class MovesAsRegionsTest(unittest.TestCase):
                 unit_spec=(
                     None
                     if field is None
-                    else types.SimpleNamespace(namespace=namespace or "mha", field=name)
+                    else types.SimpleNamespace(
+                        namespace=namespace or "mha",
+                        field=name,
+                        dtype=index_dtype if name == "index" else "torch.float32",
+                    )
                 ),
             )
 
@@ -1818,6 +1827,27 @@ class MovesAsRegionsTest(unittest.TestCase):
             NotImplementedError, r"plane_600.*--kv_cache_dtype fp8"
         ):
             self.regions(caches, self.tensors(100, 200, index=[600]))
+
+    def test_m3_layout_with_other_index_dtypes_is_refused(self):
+        # --index-cache-dtype bf16 / fp4 / nvfp4 keep the field names.
+        caches = {"l0": self.cache(100, 200)}
+        for dtype in ("torch.bfloat16", "torch.uint8"):
+            tensors = self.tensors(
+                100, 200, k_scale=[501], v_scale=[502], index=[600], index_dtype=dtype
+            )
+            with self.assertRaisesRegex(
+                NotImplementedError, rf"'{dtype}'.*--index-cache-dtype fp8"
+            ):
+                self.regions(caches, tensors)
+        tensors = self.tensors(
+            100,
+            200,
+            k_scale=[501],
+            v_scale=[502],
+            index=[600],
+            index_dtype="torch.float8_e4m3fnuz",
+        )
+        self.assertTrue(self.regions(caches, tensors))
 
     def test_a_draft_models_scale_planes_beside_m3_fields_are_refused(self):
         # M3 with an fp8 Eagle3 draft: the draft's planes share the field names.
@@ -1872,10 +1902,10 @@ class MovesAsRegionsTest(unittest.TestCase):
         geometry = {"layers": 4, "num_kv_heads": 1, "head_dim": 128, "block_size": 128}
         index_rows = 3
 
-        def pool_pages(namespace, kv_dtype, indexed, caches):
+        def pool_pages(namespace, kv_dtype, index_dtype, caches):
             extra = (
                 (EntryField("index", index_rows, (128 * 128,), torch.uint8),)
-                if indexed
+                if index_dtype
                 else ()
             )
             pool = MhaKvPool(**geometry, kv_dtype=kv_dtype, extra_fields=extra)
@@ -1890,30 +1920,32 @@ class MovesAsRegionsTest(unittest.TestCase):
                 namespace,
                 layers=list(range(geometry["layers"])),
                 extra=(
-                    {"index": (list(range(1, 1 + index_rows)), 128, fp8)}
-                    if indexed
+                    {"index": (list(range(1, 1 + index_rows)), 128, index_dtype)}
+                    if index_dtype
                     else None
                 ),
             )
 
-        def route(kv_dtype, indexed, draft_dtype=None):
+        def route(kv_dtype, index_dtype, draft_dtype=None):
             caches = {}
-            pages = pool_pages("mha", kv_dtype, indexed, caches)
+            pages = pool_pages("mha", kv_dtype, index_dtype, caches)
             if draft_dtype is not None:
-                pages += pool_pages("draft", draft_dtype, False, caches)
+                pages += pool_pages("draft", draft_dtype, None, caches)
             return self.regions(caches, KVTransferTensors(pages=pages))
 
-        self.assertTrue(route(fp8, indexed=True))
+        self.assertTrue(route(fp8, index_dtype=fp8))
         with self.assertRaisesRegex(NotImplementedError, "k_scale"):
-            route(fp8, indexed=False)
+            route(fp8, index_dtype=None)
         with self.assertRaisesRegex(
             NotImplementedError, r"\['index'\].*--kv_cache_dtype fp8"
         ):
-            route(torch.bfloat16, indexed=True)
-        self.assertFalse(route(torch.bfloat16, indexed=False))
-        self.assertTrue(route(fp8, indexed=True, draft_dtype=torch.bfloat16))
+            route(torch.bfloat16, index_dtype=torch.bfloat16)
+        self.assertFalse(route(torch.bfloat16, index_dtype=None))
+        self.assertTrue(route(fp8, index_dtype=fp8, draft_dtype=torch.bfloat16))
+        with self.assertRaisesRegex(NotImplementedError, "--index-cache-dtype fp8"):
+            route(fp8, index_dtype=torch.uint8)
         with self.assertRaisesRegex(NotImplementedError, r"'draft\.k_scale'"):
-            route(fp8, indexed=True, draft_dtype=fp8)
+            route(fp8, index_dtype=fp8, draft_dtype=fp8)
 
     def test_mha_whose_pages_are_its_k_and_v_keeps_the_block_path(self):
         caches = {"l0": self.cache(100, 200), "l1": self.cache(300, 400)}
