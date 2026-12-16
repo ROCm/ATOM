@@ -163,7 +163,9 @@ class CriticWorker(BaseWorker):
         _batch = batch
 
         def loss_fn(model_output: dict, data: dict) -> tuple:
-            values = model_output.get("values") or model_output.get("log_probs")
+            values = model_output.get("values")
+            if values is None:
+                values = model_output.get("log_probs")
             if values is None:
                 raise RuntimeError("Critic model output has no 'values' key")
 
@@ -176,9 +178,9 @@ class CriticWorker(BaseWorker):
             else:
                 old_values = values.detach()
 
-            mask = _batch.tensors.get("response_mask") or _batch.tensors.get(
-                "attention_mask"
-            )
+            mask = _batch.tensors.get("response_mask")
+            if mask is None:
+                mask = _batch.tensors.get("attention_mask")
             if mask is not None:
                 mask = mask.to(values.device).float()
 
