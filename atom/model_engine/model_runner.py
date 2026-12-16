@@ -767,6 +767,13 @@ class tokenIDProcessor:
                 zeros = np.zeros(0 if prev is None else prev.total_seqs_num, np.int32)
                 self.prev_rejected_num, self.prev_bonus_num = zeros, zeros.copy()
                 self.spec_status_owed = True
+            elif req_trace.ON:
+                waited = time.perf_counter()
+                self.prev_rejected_num, self.prev_bonus_num = self.recv_spec_status()
+                # The host's wait on the GPU for the previous verify's status
+                # (`rfwd.swait`), and when it ended (`rfwd.tail`).
+                self._rt_swait_end = time.perf_counter()
+                self._rt_swait_ms = (self._rt_swait_end - waited) * 1e3
             else:
                 self.prev_rejected_num, self.prev_bonus_num = self.recv_spec_status()
         self._status_locs = locs
@@ -4599,6 +4606,8 @@ class ModelRunner:
         )
         if rt:
             rt_prep = time.perf_counter()
+            rt_events = self._rt_gpu_events()
+            rt_events[0].record()
         hidden_states = self.run_model(input_ids, batch)
         # The status this step deferred (`prepare_model`), after the launch.
         if self.spec_status_deferred:
@@ -4637,6 +4646,8 @@ class ModelRunner:
         # Every KV write of this forward is enqueued; sampling is not needed.
         self._kv_after_forward()
         if pp_non_last or self._is_pure_middle_chunk(batch):
+            if rt:
+                rt_events[1].record()  # keeps the idle ring in step
             # This return skips `postprocess`, hence propose() and the DP
             # collectives it carries. Run it for those and drop the ids.
             if will_align_draft:
@@ -4691,6 +4702,9 @@ class ModelRunner:
         self._record_forward_vars_event()
         self._record_kv_cache_ready(batch)
         if rt:
+            rt_events[1].record()
+            processor = self.tokenID_processor
+            swait_end = getattr(processor, "_rt_swait_end", 0.0)
             # Host time of the runner's forward, in ms: inputs, the model's
             # launch (or graph replay), the draft K/V, and head + sampling +
             # verify + propose + the output hand-off (it waits on the GPU).
@@ -4703,12 +4717,53 @@ class ModelRunner:
                 run=(rt_run - rt_prep) * 1e3,
                 draft=(rt_draft - rt_run) * 1e3,
                 post=(time.perf_counter() - rt_draft) * 1e3,
-                wait=getattr(self, "_rt_wait_ms", 0.0),
+                wait=getattr(processor, "_rt_wait_ms", 0.0),
                 recv=getattr(self, "_rt_recv_ms", 0.0),
+                swait=getattr(processor, "_rt_swait_ms", 0.0),
+                tail=(rt_prep - swait_end) * 1e3 if swait_end > rt else 0.0,
+                gidle=self._rt_gpu_idle(),
             )
-            self._rt_wait_ms = 0.0
+            processor._rt_wait_ms = 0.0
+            processor._rt_swait_ms = 0.0
+            processor._rt_swait_end = 0.0
             self._rt_recv_ms = 0.0
         return fwd_output
+
+    def _rt_gpu_events(self) -> tuple:
+        """ATOM_REQ_TRACE only: this forward's (start, end) timing events on
+        the compute stream, from a ring of three pairs (a pair is read one
+        forward after it is recorded, `_rt_gpu_idle`)."""
+        ring = getattr(self, "_rt_ev_ring", None)
+        if ring is None:
+            ring = self._rt_ev_ring = [
+                (
+                    torch.cuda.Event(enable_timing=True),
+                    torch.cuda.Event(enable_timing=True),
+                )
+                for _ in range(3)
+            ]
+            self._rt_ev_idx = 0
+        self._rt_ev_idx = (self._rt_ev_idx + 1) % len(ring)
+        return ring[self._rt_ev_idx]
+
+    def _rt_gpu_idle(self) -> float:
+        """ATOM_REQ_TRACE only: the compute stream's ms between the end of
+        the forward two back and the start of the previous one's model (its
+        inputs' uploads included), i.e. GPU time spent waiting on the host.
+        One forward late, as that start has surely executed by now; -1 when
+        unknown (first forwards, or a pair not yet executed)."""
+        ring = self._rt_ev_ring
+        n = len(ring)
+        prev_start = ring[(self._rt_ev_idx - 1) % n][0]
+        older_end = ring[(self._rt_ev_idx - 2) % n][1]
+        seen = getattr(self, "_rt_ev_seen", 0)
+        self._rt_ev_seen = seen + 1
+        try:
+            if seen < 2 or not (older_end.query() and prev_start.query()):
+                return -1.0
+            return older_end.elapsed_time(prev_start)
+        except RuntimeError:  # an event never recorded
+            return -1.0
 
     def _take_prev_output(self) -> ScheduledBatchOutput | None:
         """The previous step's deferred output as a step result, or None when
