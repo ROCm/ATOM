@@ -39,7 +39,6 @@ from atom.structured_output.dsml_grammar import (
     _LITERALS,
     _MIN_GRAMMAR_CHARS,
     _NAME_MAPS,
-    _refs,
 )
 from atom.structured_output.schema import UnsupportedSchema
 
@@ -157,7 +156,16 @@ def _resolve(schema, root: dict):
     return schema
 
 
-def _localize(schema: dict, root: dict) -> dict:
+def _spend(budget: list[int], chars: int) -> None:
+    """Take ``chars`` from the tools' grammar budget, refusing past it."""
+    budget[0] -= chars
+    if budget[0] < 0:
+        raise UnsupportedSchema(
+            "Unsupported tool parameters schema: it expands to too large a grammar"
+        )
+
+
+def _localize(schema: dict, root: dict, budget: list[int]) -> dict:
     """Make ``schema``'s refs into the parameters' own structure resolve where
     it is compiled on its own, where ``#`` would name the value instead.
 
@@ -165,8 +173,9 @@ def _localize(schema: dict, root: dict) -> dict:
     way) and the ref pointed at the copy; refs into ``$defs`` /
     ``definitions`` already resolve, as those are carried. Unresolvable refs
     are left for the compiler to report. As SGLang's ``_localize_root_refs``.
+    One copy a target, however many refs spell it; each counts on ``budget``.
     """
-    names: dict = {}
+    names: dict = {}  # id(target) -> its name under $defs
     pending = []
     taken = set(schema.get("$defs") or ())
 
@@ -187,23 +196,24 @@ def _localize(schema: dict, root: dict) -> dict:
         if (
             isinstance(ref, str)
             and not ref.startswith(("#/$defs/", "#/definitions/"))
-            and _pointer(ref, root) is not None
+            and (target := _pointer(ref, root)) is not None
         ):
-            if ref not in names:
+            if id(target) not in names:
+                _spend(budget, len(json.dumps(target)))
                 i = len(names)
                 while f"root_ref_{i}" in taken:
                     i += 1
-                names[ref] = f"root_ref_{i}"
-                taken.add(names[ref])
-                pending.append(ref)
-            out["$ref"] = f"#/$defs/{names[ref]}"
+                names[id(target)] = f"root_ref_{i}"
+                taken.add(names[id(target)])
+                pending.append(target)
+            out["$ref"] = f"#/$defs/{names[id(target)]}"
         return out
 
     out = rewrite(schema)
     hoisted = {}
     while pending:
-        ref = pending.pop()
-        hoisted[names[ref]] = rewrite(_pointer(ref, root))
+        target = pending.pop()
+        hoisted[names[id(target)]] = rewrite(target)
     if hoisted:
         out["$defs"] = {**(out.get("$defs") or {}), **hoisted}
     return out
@@ -237,25 +247,37 @@ def _kinds(schema: dict) -> list[str] | None:
 
 def _reached(schema, root: dict, carried: dict) -> dict:
     """``carried`` (the root's ``$defs`` / ``definitions``) cut to the
-    definitions ``schema``'s refs reach, directly or through other refs: a
-    lexeme carries those, not every one."""
+    definitions ``schema``'s refs reach, directly or through other refs (``#``
+    included): a lexeme carries those, not every one. Each node is read once."""
     reached = {container: {} for container in carried}
-    pending, seen = [schema], set()
-    while pending:
-        for ref in _refs(pending.pop()):
-            if ref in seen or not ref.startswith("#/"):
-                continue
-            seen.add(ref)
-            path = _segments(ref)
-            defs = carried.get(path[0])
+    stack, seen = [schema], set()
+    while stack:
+        node = stack.pop()
+        if isinstance(node, list):
+            stack.extend(node)
+            continue
+        if not isinstance(node, dict) or id(node) in seen:
+            continue
+        seen.add(id(node))
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#"):
+            path = _segments(ref) if ref.startswith("#/") else []
+            defs = carried.get(path[0]) if path else None
             if len(path) > 1 and isinstance(defs, dict) and path[1] in defs:
                 reached[path[0]][path[1]] = defs[path[1]]
             if (target := _pointer(ref, root)) is not None:
-                pending.append(target)
+                stack.append(target)
+        for key, value in node.items():
+            if key in _NAME_MAPS and isinstance(value, dict):
+                stack.extend(value.values())
+            elif key not in _LITERALS:
+                stack.append(value)
     return reached
 
 
-def _variant(target: dict, kind: str, root: dict, carried: dict) -> str | None:
+def _variant(
+    target: dict, kind: str, root: dict, carried: dict, budget: list[int]
+) -> str | None:
     """``type="T"<|sep|>VALUE`` for the values of type ``kind``, or None if
     the schema admits none of them."""
     xtml = "number" if kind == "integer" else kind
@@ -278,10 +300,10 @@ def _variant(target: dict, kind: str, root: dict, carried: dict) -> str | None:
     if literals is not None:
         json_schema.pop("const", None)
         json_schema["enum"] = literals
-    return f"{head} %json {json.dumps(_localize(json_schema, root))}"
+    return f"{head} %json {json.dumps(_localize(json_schema, root, budget))}"
 
 
-def _value(schema, root: dict, carried: dict) -> str:
+def _value(schema, root: dict, carried: dict, budget: list[int]) -> str:
     """The rule for ``type="T"<|sep|>VALUE`` of one argument: one alternative
     per type the schema allows. ``root`` is the parameters schema and
     ``carried`` its own ``$defs`` / ``definitions``, so a ``$ref`` inside a
@@ -295,7 +317,7 @@ def _value(schema, root: dict, carried: dict) -> str:
     if kinds is None:
         types = " | ".join(_lit(t) for t in XTML_TYPES)
         return f"({types}) {_lit(Q)} <|sep|> TEXT?"
-    variants = [v for k in kinds if (v := _variant(target, k, root, carried))]
+    variants = [v for k in kinds if (v := _variant(target, k, root, carried, budget))]
     if not variants:
         raise ValueError("A tool argument schema admits no value")
     return variants[0] if len(variants) == 1 else f"({' | '.join(variants)})"
@@ -348,11 +370,7 @@ def _call_rules(index: int, function: dict, budget: list[int]) -> tuple[str, lis
     rules = []
 
     def spend(text: str) -> None:  # each argument carries the definitions it reaches
-        budget[0] -= len(text)
-        if budget[0] < 0:
-            raise UnsupportedSchema(
-                "Unsupported tool parameters schema: it expands to too large a grammar"
-            )
+        _spend(budget, len(text))
         rules.append(text)
 
     # <|open|>argument key="K" type="T"<|sep|>VALUE<|close|>argument<|sep|>
@@ -362,12 +380,14 @@ def _call_rules(index: int, function: dict, budget: list[int]) -> tuple[str, lis
         schema = props.get(key, extra if isinstance(extra, dict) else {})
         head = f'argument key="{_attr(key)}" type="'
         spend(
-            f"{names[key]}: <|open|> {_lit(head)} {_value(schema, root, carried)} "
+            f"{names[key]}: <|open|> {_lit(head)} {_value(schema, root, carried, budget)} "
             f"{_close('argument')}"
         )
     optional = [names[k] for k in props if k not in required]
     if extra is not False:  # undeclared keys, never a declared one
-        undeclared = _value(extra if isinstance(extra, dict) else {}, root, carried)
+        undeclared = _value(
+            extra if isinstance(extra, dict) else {}, root, carried, budget
+        )
         spend(
             f"{rule}_arg_extra: <|open|> {_lit('argument key=' + Q)} "
             f"/{_key_except([_attr(k) for k in names])}/ {_lit(Q + ' type=' + Q)} "

@@ -4,6 +4,7 @@
 """Kimi-K3 tool calls held to their schemas by the structured-output grammar."""
 
 import asyncio
+import itertools
 import json
 import re
 from types import SimpleNamespace as NS
@@ -306,6 +307,42 @@ def test_an_argument_carries_only_the_definitions_it_reaches():
     good = HEAD + arg("o", '{"b": 3}', "object") + END_CALL
     assert feed(matcher([tool(params)]), good)
     assert not feed(matcher([tool(params)]), HEAD + arg("o", '{"b": "x"}', "object"))
+
+
+def test_a_definition_reached_through_the_root_is_carried():
+    """``#`` is a ref too: the root it copies refers to ``#/$defs/Id``."""
+    params = {
+        "type": "object",
+        "properties": {
+            "id": {"$ref": "#/$defs/Id"},
+            "node": {"type": "object", "properties": {"next": {"$ref": "#"}}},
+        },
+        "$defs": {"Id": {"type": "integer"}},
+    }
+    good = HEAD + arg("node", '{"next": {"id": 3}}', "object") + END_CALL
+    assert feed(matcher([tool(params)]), good)
+    bad = HEAD + arg("node", '{"next": {"id": "x"}}', "object")
+    assert not feed(matcher([tool(params)]), bad)
+
+
+def test_one_copy_of_a_target_however_many_refs_spell_it():
+    """Percent-encoded spellings of one path are one target: copied once, not
+    once a spelling (2187 copies of it would pass the grammar's limit)."""
+    spellings = [
+        "#/" + "".join(parts) + "kkk"
+        for parts in itertools.product(("k", "%6b", "%6B"), repeat=7)
+    ]
+    params = {
+        "type": "object",
+        "properties": {
+            "a": {"type": "object", "x-a": [{"$ref": r} for r in spellings]}
+        },
+        "kkkkkkkkkk": {"description": "MARK " + "x" * 2000},
+    }
+    fmt = validation.tool_call_grammar_format(
+        KimiK3Parser, [tool(params)], "auto", True
+    )
+    assert json.loads(fmt)["grammar"].count("MARK") == 1
 
 
 @pytest.mark.parametrize(
