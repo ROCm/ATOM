@@ -6,8 +6,8 @@ uses one system or the other.
 
 | | |
 |---|---|
-| New switch | `LumenConfig(sdpa_route=...)`, `args.lumen_sdpa_route`, `LUMEN_SDPA_ROUTE` |
-| Old switches | `hf_attn_patch` and the options built on it, the RL engine's `LUMEN_DISABLE_HF_ATTN_PATCH`, perf-veomni's `sdpa_efficient` / `attn_triton_fwd` entries |
+| New switch | `LumenConfig(sdpa_route=...)`, `args.lumen_sdpa_route`, `LUMEN_SDPA_ROUTE`, perf-veomni's `LUMEN_PATCH=...,sdpa_route=<route>` |
+| Old switches | `hf_attn_patch` and the options built on it, the RL engine's `LUMEN_DISABLE_HF_ATTN_PATCH` |
 | Code | [`atomrl/lumen/sdpa_switches.py`](../atomrl/lumen/sdpa_switches.py), [`atomrl/lumen/config.py`](../atomrl/lumen/config.py) |
 | Tests | [`tests/unit/test_lumen_sdpa_switches.py`](../tests/unit/test_lumen_sdpa_switches.py) |
 
@@ -18,8 +18,7 @@ uses one system or the other.
 - Otherwise the old switches decide.
 - An old switch set together with the new switch is a `ValueError`, even when both
   name the same route. Old switches are: `hf_attn_patch` given as `True` or `False`
-  (not given is `None`), perf-veomni's `sdpa_efficient` / `attn_triton_fwd` entries, and
-  the RL engine's `LUMEN_DISABLE_HF_ATTN_PATCH=1`.
+  (not given is `None`) and the RL engine's `LUMEN_DISABLE_HF_ATTN_PATCH=1`.
 
 `LumenConfig.sdpa_route_source` tells which decided: `sdpa_route`, `env`, `legacy`
 (old switches) or `default` (nothing set; `torch`).
@@ -29,7 +28,6 @@ The errors:
 ```text
 LUMEN_SDPA_ROUTE=lumen and hf_attn_patch=False: use either the sdpa_route switch or the old switches, not both; unset LUMEN_SDPA_ROUTE, or stop passing hf_attn_patch (DeepSpeed --hf-attn-patch / --no-hf-attn-patch, qwen3 --aiter-attn and SDDD quantization.training.hf_attn_patch always pass it)
 sdpa_route='lumen' and hf_attn_patch=True: use either the sdpa_route switch or the old switches, not both; pass only one of sdpa_route and hf_attn_patch
-LUMEN_SDPA_ROUTE=lumen and perf-veomni LUMEN_PATCH entries (torch_efficient): use either the sdpa_route switch or the old switches, not both; unset LUMEN_SDPA_ROUTE, or drop sdpa_efficient / attn_triton_fwd from LUMEN_PATCH
 LUMEN_SDPA_ROUTE=torch and LUMEN_DISABLE_HF_ATTN_PATCH=1: use either the sdpa_route switch or the old switches, not both; unset LUMEN_DISABLE_HF_ATTN_PATCH (the GRPO / DAPO images set it with ENV), or unset LUMEN_SDPA_ROUTE
 ```
 
@@ -41,7 +39,6 @@ Entry points where setting `LUMEN_SDPA_ROUTE` is therefore an error:
 | qwen3 / qwen3-30b FSDP examples | `hf_attn_patch=args.aiter_attn` is always passed | unset `LUMEN_SDPA_ROUTE` |
 | SDDD (spec-distill) | `quantization.training.hf_attn_patch` is passed as a bool | unset `LUMEN_SDPA_ROUTE` |
 | RL engine in the GRPO / DAPO images | `ENV LUMEN_DISABLE_HF_ATTN_PATCH=1` | unset one of the two variables |
-| perf-veomni with `sdpa_efficient` / `attn_triton_fwd` | the entries are old switches | unset `LUMEN_SDPA_ROUTE` or drop the entries |
 
 ## The new switch
 
@@ -50,6 +47,7 @@ Entry points where setting `LUMEN_SDPA_ROUTE` is therefore an error:
 | `LumenConfig(sdpa_route=...)` | `torch`, `torch_efficient`, `triton_fwd`, `lumen` (case-insensitive; blank is not set) | `None` |
 | `args.lumen_sdpa_route`, read by `LumenConfig.from_args` (no parser defines a flag for it yet) | same | — |
 | `LUMEN_SDPA_ROUTE` | same; any other value is a `ValueError` | — |
+| perf-veomni `LUMEN_PATCH=...,sdpa_route=<route>` ([`ladder.sh`](../lumen/examples/perf-veomni/ladder.sh): L4 `torch_efficient`, L5 and up `triton_fwd`) | same; passed as `LumenConfig(sdpa_route=...)` | — |
 
 An explicit `sdpa_route` wins over `LUMEN_SDPA_ROUTE`. In the RL engine
 `LUMEN_SDPA_ROUTE` takes only `torch` or `lumen` and decides both the patch installed
@@ -87,8 +85,7 @@ flowchart TD
 
 ## The old switches
 
-They behave as they always did; nothing about them changed except the refusal of
-`hf_attn_patch` with `sdpa_efficient` (below) and the dit fields being gone.
+They behave exactly as before.
 
 | Spelling | Value | Route |
 |---|---|---|
@@ -100,13 +97,8 @@ They behave as they always did; nothing about them changed except the refusal of
 | SDDD `quantization.training.hf_attn_patch` (spec-distill builds a `LumenConfig` only when `lumen_norm`, `lumen_linear` or `hf_attn_patch` is on) | `true` / `false` | `lumen` / `torch` |
 | RL engine `LUMEN_DISABLE_HF_ATTN_PATCH` | `1` | `torch` |
 | | anything else, or not set | `lumen` |
-| perf-veomni `LUMEN_PATCH` | neither entry | `torch` (not an old switch) |
-| | `sdpa_efficient` | `torch_efficient` |
-| | `sdpa_efficient,attn_triton_fwd` | `triton_fwd` |
-| | `attn_triton_fwd` alone | refused: `attn_triton_fwd` keeps the efficient backward |
 
-`hf_attn_patch=True` together with `sdpa_efficient` (Lumen attention with flash off) is
-refused. With only old switches, `enable()` logs no route line.
+With only old switches, `enable()` logs no route line.
 
 ```mermaid
 flowchart TD
@@ -120,25 +112,24 @@ flowchart TD
     SD -->|false| T
     RL["RL LUMEN_DISABLE_HF_ATTN_PATCH"] -->|"=1"| T
     RL -->|"otherwise"| L
-    PV["perf-veomni LUMEN_PATCH"] -->|"sdpa_efficient"| TE["torch_efficient"]
-    PV -->|"sdpa_efficient,attn_triton_fwd"| TR["triton_fwd"]
-    PV -->|"neither"| T
 ```
 
 The routes are the ones in the table under [The new switch](#the-new-switch).
 
 ## Migrating from the dit switches
 
-`LumenConfig.dit_sdpa_efficient` and `LumenConfig.dit_sdpa_triton_forward`, and the
+`LumenConfig.dit_sdpa_efficient` and `LumenConfig.dit_sdpa_triton_forward`, the
 `from_args` attributes `args.lumen_dit_sdpa_efficient` /
-`args.lumen_dit_sdpa_triton_forward`, are gone:
+`args.lumen_dit_sdpa_triton_forward`, and perf-veomni's `sdpa_efficient` /
+`attn_triton_fwd` entries are gone:
 
 | Before | Now |
 |---|---|
 | `LumenConfig(dit_sdpa_efficient=True)` | `LumenConfig(sdpa_route="torch_efficient")` |
 | `LumenConfig(dit_sdpa_efficient=True, dit_sdpa_triton_forward=True)` | `LumenConfig(sdpa_route="triton_fwd")` |
 | `args.lumen_dit_sdpa_efficient` / `args.lumen_dit_sdpa_triton_forward` | `args.lumen_sdpa_route` |
-| perf-veomni `LUMEN_PATCH=...,sdpa_efficient[,attn_triton_fwd]` | unchanged |
+| perf-veomni `LUMEN_PATCH=...,sdpa_efficient` | `LUMEN_PATCH=...,sdpa_route=torch_efficient` |
+| perf-veomni `LUMEN_PATCH=...,sdpa_efficient,attn_triton_fwd` | `LUMEN_PATCH=...,sdpa_route=triton_fwd` |
 
 Passing the removed names is an error that names the `sdpa_route` to use: `TypeError`
 from the constructor, `ValueError` from `LumenConfig.from_dict` and from `from_args`
@@ -148,7 +139,16 @@ from the constructor, `ValueError` from `LumenConfig.from_dict` and from `from_a
 dit_sdpa_efficient: removed, use sdpa_route="torch_efficient" instead (dit_sdpa_efficient is sdpa_route="torch_efficient"; with dit_sdpa_triton_forward, sdpa_route="triton_fwd")
 ```
 
-`hf_attn_patch=True` with `dit_sdpa_efficient=True` has no replacement: no caller used it.
+perf-veomni stops on the old entries with the same advice, for example:
+
+```text
+[lumen] LUMEN_PATCH entries ['sdpa_efficient', 'attn_triton_fwd'] were removed; use sdpa_route=triton_fwd (sdpa_efficient is sdpa_route=torch_efficient; with attn_triton_fwd, sdpa_route=triton_fwd)
+```
+
+Dispatch is the same as before: `sdpa_route=torch_efficient` and `sdpa_route=triton_fwd`
+call the same functions and kernels as the entries they replace, and `enable()` adds the
+route line. `hf_attn_patch=True` with `dit_sdpa_efficient=True` has no replacement: no
+caller used it, and it is a mix of the two systems.
 
 ## Kernel switches
 
