@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """CPU checks of where `FusedRoute` takes a layer's routing and where
-`FusedMoE` uses it. The kernel itself: test_fused_route_gpu.py."""
+`FusedMoE` uses it. The kernel itself: tests/gpu/model_ops/test_fused_route.py."""
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock
