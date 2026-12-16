@@ -495,6 +495,25 @@ class ShortestFirstAdmission(ArrivalOrder):
         return reserve
 
 
+def _transfers_kv_between_instances(config: Config) -> bool:
+    """Whether a P/D transfer connector is configured, by its name and whatever
+    its role (a `kv_both` Mooncake or MoRIIO node is one too), alone or in a
+    MultiConnector; a missing name is the default backend."""
+    from atom.kv_transfer.disaggregation.factory import (
+        _DEFAULT_BACKEND,
+        PD_TRANSFER_BACKENDS,
+    )
+
+    cfg = config.kv_transfer_config
+    if not isinstance(cfg, dict) or not cfg:
+        return False
+    entries = [cfg, *(e for e in cfg.get("connectors") or () if isinstance(e, dict))]
+    return any(
+        str(e.get("kv_connector") or _DEFAULT_BACKEND).lower() in PD_TRANSFER_BACKENDS
+        for e in entries
+    )
+
+
 def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
     """The order `sched` gives prefill out in: `ShortFirstOrder` with
     ATOM_PREFILL_SHORT_FIRST_ROWS set, `ShortestFirstAdmission` with
@@ -510,11 +529,7 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
         # Refused where it has not been run: it was measured only with DP=1
         # and an offload connector (whose tier resumes and parked remote-KV
         # requests the sort and the reserve handle).
-        from atom.kv_transfer.disaggregation.pd_producer import (
-            disaggregated_kv_role,
-        )
-
-        pd_role = disaggregated_kv_role(config)
+        pd_transfer = _transfers_kv_between_instances(config)
         dp_size = config.parallel_config.data_parallel_size
         if config.enable_rapidserve:
             # Neither of the schedulers its engines run asks an order.
@@ -528,8 +543,8 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
             refusal = "data parallelism (DP > 1)"
         elif config.enable_mixed_prefill_decode:
             refusal = "--enable-mixed-prefill-decode"
-        elif pd_role is not None:
-            refusal = f"prefill/decode disaggregation ({pd_role})"
+        elif pd_transfer:
+            refusal = "prefill/decode disaggregation (a P/D transfer connector)"
         else:
             return ShortestFirstAdmission(age_s, reserve_tokens)
         raise ValueError(

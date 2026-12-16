@@ -128,6 +128,19 @@ class TestShortestFirst:
         _arrange(sched)
         assert list(sched.waiting) == [mid, long_seq, short]
 
+    def test_a_parked_request_that_owns_blocks_still_stays_behind(self, seq_factory):
+        """A request parked for its load holds its blocks: it stays behind, not
+        with the tier resumes in front."""
+        from atom.model_engine.sequence import SequenceStatus
+
+        sched = _sched(4096, age_s=60.0)
+        long_seq, mid, short = _three(seq_factory)
+        _add(sched, (long_seq, mid, short))
+        short.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+        short.block_table = [0]
+        _arrange(sched)
+        assert list(sched.waiting) == [mid, long_seq, short]
+
     def test_aborted_requests_sort_first_to_be_reclaimed(self, seq_factory):
         from atom.model_engine.sequence import SequenceStatus
 
@@ -439,6 +452,22 @@ def test_runs_with_an_offload_connector(age_s, reserve):
         ),
         (  # no name: the default backend, moriio
             {"kv_transfer_config": {"kv_role": "kv_producer"}},
+            "prefill/decode disaggregation",
+        ),
+        (  # kv_both: Mooncake builds a consumer for any role but kv_producer
+            {"kv_transfer_config": {"kv_connector": "mooncake", "kv_role": "kv_both"}},
+            "prefill/decode disaggregation",
+        ),
+        (
+            {
+                "kv_transfer_config": {
+                    "kv_connector": "Multi",
+                    "connectors": [
+                        {"kv_connector": "MoRIIO", "kv_role": "kv_both"},
+                        {"kv_connector": "lmcache_mp", "kv_role": "offload"},
+                    ],
+                }
+            },
             "prefill/decode disaggregation",
         ),
         (
