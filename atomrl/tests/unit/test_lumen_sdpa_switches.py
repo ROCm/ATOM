@@ -25,7 +25,8 @@ from atomrl.lumen.config import LumenConfig
 
 from atomrl.lumen import sdpa_switches as sw
 
-# main 1eed915de, recorded with recording stand-ins for the hf_patch entry points:
+# main (recorded on 1eed915de, the same on feab9d729) with recording stand-ins for
+# the hf_patch entry points:
 # (hf_attn_patch, dit_sdpa_efficient, dit_sdpa_triton_forward), each None when not
 # passed -> ((hf_attn_patch, dit_sdpa_efficient, dit_sdpa_triton_forward,
 # has_any_features) after construction, hf_patch calls of enable()), or the error.
@@ -297,6 +298,26 @@ def test_hf_attn_patch_wins_over_the_environment(hooks, monkeypatch, value):
     assert _outcome(hooks, hf_attn_patch=True) == MAIN[(True, None, None)]
 
 
+@pytest.mark.parametrize(
+    "build, change, combo",
+    [
+        ({}, {"hf_attn_patch": True}, (True, None, None)),
+        ({"hf_attn_patch": True}, {"hf_attn_patch": False}, (False, None, None)),
+        ({}, {"sdpa": "triton_fwd"}, (None, True, True)),
+        ({"sdpa": "lumen"}, {"sdpa": None}, (None, None, None)),
+    ],
+)
+def test_fields_changed_after_construction_decide(hooks, build, change, combo):
+    # main read hf_attn_patch (and the dit fields) in enable(), not at construction.
+    hooks.calls.clear()
+    cfg = LumenConfig(scaling="none", **build)
+    for name, value in change.items():
+        setattr(cfg, name, value)
+    assert (*_route(cfg), cfg.has_any_features) == MAIN[combo][0]
+    cfg.enable(torch.nn.Identity())
+    assert tuple(hooks.calls) == MAIN[combo][1]
+
+
 def test_explicit_sdpa_wins_over_the_environment(hooks, monkeypatch):
     monkeypatch.setenv(sw.ENV_SDPA, "lumen")
     assert _outcome(hooks, sdpa="torch") == MAIN[EQUIVALENT["torch"]]
@@ -370,6 +391,11 @@ def test_explicit_sdpa_logs_mains_summary(hooks, caplog, value):
         ),
         ({}, "torch", f"sdpa=torch (env {sw.ENV_SDPA})"),
         ({}, "triton_fwd", f"sdpa=triton_fwd (env {sw.ENV_SDPA})"),
+        (
+            {"sdpa": "torch_efficient"},
+            "lumen",
+            f"sdpa=torch_efficient (explicit; {sw.ENV_SDPA}=lumen ignored)",
+        ),
     ],
 )
 def test_environment_logs_its_source(hooks, caplog, monkeypatch, kwargs, env, line):
@@ -447,7 +473,7 @@ def test_attn_backend_is_mains():
     "patches, combo",
     [
         # lumen/examples/perf-veomni/train_dit_lumen.py: LUMEN_PATCH entries
-        # sdpa_efficient / attn_triton_fwd (ladder.sh L3, L4, L5+), which main passed
+        # sdpa_efficient / attn_triton_fwd (ladder.sh L4, L5+), which main passed
         # as dit_sdpa_efficient / dit_sdpa_triton_forward.
         ((), (None, False, False)),
         (("sdpa_efficient",), (None, True, False)),

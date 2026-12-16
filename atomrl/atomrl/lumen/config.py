@@ -255,13 +255,21 @@ class LumenConfig:
     use_8bit_adam: bool = False
 
     def __post_init__(self):
-        sdpa, source = sdpa_switches.resolve(self.sdpa, self.hf_attn_patch)
-        # The route enable() installs. The fields keep what was passed: a derived
-        # value written back would read as explicit when dataclasses.replace
+        # Fails early on a bad or contradictory value. Only an explicit value is
+        # kept: a derived one would read as explicit when dataclasses.replace
         # reruns this.
-        self._sdpa = sdpa
-        self._sdpa_source = source
-        self.sdpa = sdpa if source == sdpa_switches.SOURCE_EXPLICIT else None
+        sdpa, source = sdpa_switches.resolve(self.sdpa, self.hf_attn_patch)
+        explicit = source.startswith(sdpa_switches.SOURCE_EXPLICIT)
+        self.sdpa = sdpa if explicit else None
+
+    @property
+    def _sdpa(self) -> str:
+        """The SDPA route, from the fields as they are now (as main read them in enable())."""
+        return sdpa_switches.resolve(self.sdpa, self.hf_attn_patch)[0]
+
+    @property
+    def _sdpa_source(self) -> str:
+        return sdpa_switches.resolve(self.sdpa, self.hf_attn_patch)[1]
 
     # -----------------------------------------------------------------------
     # Derived properties
@@ -370,8 +378,9 @@ class LumenConfig:
                 "dispatcher modes and cannot be enabled together"
             )
 
-        if self._sdpa_source not in ("", sdpa_switches.SOURCE_EXPLICIT):
-            _rank0_print(f"> Lumen SDPA: sdpa={self._sdpa} ({self._sdpa_source})")
+        sdpa, source = sdpa_switches.resolve(self.sdpa, self.hf_attn_patch)
+        if source not in ("", sdpa_switches.SOURCE_EXPLICIT):
+            _rank0_print(f"> Lumen SDPA: sdpa={sdpa} ({source})")
 
         # 0a. FP8 param storage (replaces weight.data with FP8, freezes)
         fp8pm_mgr = None
@@ -387,7 +396,7 @@ class LumenConfig:
             self._patch_norms(model)
 
         # 1b. Attention patching (monkey-patch F.scaled_dot_product_attention)
-        if self._sdpa == "lumen":
+        if sdpa == "lumen":
             self._patch_sdpa()
 
         # 1c. HuggingFace RoPE patching. Megatron models rotate through the
@@ -409,11 +418,11 @@ class LumenConfig:
         if self.aiter_conv:
             self._patch_conv(model)
 
-        if self._sdpa in ("torch_efficient", "triton_fwd"):
+        if sdpa in ("torch_efficient", "triton_fwd"):
             from atomrl.lumen.ops.attention.hf_patch import prefer_efficient_backend
 
             prefer_efficient_backend()
-        if self._sdpa == "triton_fwd":
+        if sdpa == "triton_fwd":
             from atomrl.lumen.ops.attention.hf_patch import install_triton_forward
 
             install_triton_forward()

@@ -88,15 +88,18 @@ def resolve(
 ) -> tuple[str, str]:
     """``(value, source)`` for ``LumenConfig``.
 
-    ``source`` is ``SOURCE_EXPLICIT``, ``""`` when ``hf_attn_patch`` or the default
-    decides, or a text naming ``LUMEN_SDPA``; only the last is logged.
+    ``source`` starts with ``SOURCE_EXPLICIT`` for an explicit value, is ``""`` when
+    ``hf_attn_patch`` or the default decides, and names ``LUMEN_SDPA`` whenever
+    that is set; it is logged only then.
     """
     sdpa = normalize(sdpa)
     env = env_sdpa(environ=environ)
     if sdpa is not None:
         if hf_attn_patch and sdpa != "lumen":
             raise ValueError(f"sdpa={sdpa!r} conflicts with hf_attn_patch=True")
-        return sdpa, SOURCE_EXPLICIT
+        if env is None or env == sdpa:
+            return sdpa, SOURCE_EXPLICIT
+        return sdpa, f"{SOURCE_EXPLICIT}; {ENV_SDPA}={env} ignored"
     if hf_attn_patch:
         if env is None:
             return "lumen", ""
