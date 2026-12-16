@@ -1001,6 +1001,11 @@ class Scheduler:
     # on to keep what was running (see `preempt_running`); an image decode leg
     # whose media its prefill kept cannot, and is finished instead.
     can_recompute_prompts = True
+    # Whether admission runs through `_schedule`, which refreshes the waiting
+    # window queue-aware eviction orders by (`WaitingRetention.refresh`). A
+    # subclass that admits elsewhere sets False, and then gets a plain pool
+    # whatever `ATOM_SCHED_RETAIN_WAITING_PREFIX` says.
+    uses_waiting_retention = True
     pd_admission: PdAdmissionController | None = None
     # Who gets the prefill tokens of a step first (`prefill_order.py`); chosen
     # once in `__init__`.
@@ -1059,11 +1064,32 @@ class Scheduler:
 
         self.kv_connector = get_kvconnector("scheduler", config)
         self.prefill_order = choose_prefill_order(self, config)
+        # Queue-aware eviction (`queue_retention.py`), decided here alone: the
+        # block manager builds a `RetainingBlockPool` iff `retain` and no
+        # connector supplies the pool, and the window runs iff it did.
+        wanted = bool(
+            envs.ATOM_SCHED_RETAIN_WAITING_PREFIX and config.enable_prefix_caching
+        )
+        retain = wanted and self.uses_waiting_retention
         self.block_manager = BlockManager(
             config,
             state_runtime=state_runtime,
             kv_connector=self.kv_connector,
+            retain_waiting_prefix=retain,
         )
+        self.waiting_retention = None
+        if isinstance(self.block_manager.kv, RetainingBlockPool):
+            self.waiting_retention = WaitingRetention(self.block_manager)
+        elif wanted:
+            logger.warning(
+                "ATOM_SCHED_RETAIN_WAITING_PREFIX: %s; queue-aware eviction is off",
+                (
+                    f"the connector's block pool "
+                    f"({type(self.block_manager.kv).__name__}) orders no claims"
+                    if retain
+                    else f"{type(self).__name__} admits outside the scheduling pass"
+                ),
+            )
         self.stages_state_on_finish = self.block_manager.num_state_transfer_slots > 0
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
@@ -1362,21 +1388,6 @@ class Scheduler:
         # seq id -> when `has_forward_work` first saw it blocked on a tier lookup
         # (ATOM_DP_IDLE_WHEN_BLOCKED). Bounded by the waiting queue.
         self._forward_blocked_since: dict[int, float] = {}
-        # Queue-aware eviction (`queue_retention.py`); None with it off, and
-        # with a pool that orders no claims (one a connector provides).
-        self.waiting_retention = None
-        if (
-            envs.ATOM_SCHED_RETAIN_WAITING_PREFIX
-            and self.block_manager.enable_prefix_caching
-        ):
-            if isinstance(self.block_manager.kv, RetainingBlockPool):
-                self.waiting_retention = WaitingRetention(self.block_manager)
-            else:
-                logger.warning(
-                    "ATOM_SCHED_RETAIN_WAITING_PREFIX: the connector's block pool "
-                    "(%s) orders no claims; queue-aware eviction is off",
-                    type(self.block_manager.kv).__name__,
-                )
         # (seq id, prompt tokens reused) of requests `share_cache` routing placed
         # on an estimated prefix, for the CoreManager (`_note_dp_reuse`).
         self.dp_reuse_reports: list[tuple] = []
@@ -7436,6 +7447,8 @@ class DecodeScheduler(Scheduler):
     # Its `_schedule` decodes every running seq and `DecodeEngineCore` has no
     # idle flush, so a held seq would gain nothing and could not be preempted.
     holds_inflight_budget = False
+    # It admits through `allocate_waiting`, which never refreshes the window.
+    uses_waiting_retention = False
 
     def abort_request(self, req_id: int) -> bool:
         # RapidServe does not drain the standard scheduler's rejection queue.
@@ -7473,14 +7486,6 @@ class DecodeScheduler(Scheduler):
             config,
             state_runtime=state_runtime,
         )
-        if self.waiting_retention is not None:
-            # Its `_schedule` admits through `allocate_waiting`, which never
-            # refreshes the window: say so instead of keeping an empty one.
-            logger.warning(
-                "ATOM_SCHED_RETAIN_WAITING_PREFIX does nothing on a RapidServe "
-                "decode engine; queue-aware eviction is off"
-            )
-            self.waiting_retention = None
         # seq_id → Sequence; blocks allocated, BlockAssignment sent, awaiting PrefillDone.
         self.prefill_waiting: dict[int, Sequence] = {}
         self.prefill_done: deque[Sequence] = deque()

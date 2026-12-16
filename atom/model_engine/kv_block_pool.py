@@ -305,9 +305,9 @@ def make_block_pool(
 ) -> KVBlockPool:
     """The scheduler-side pool: the connector's if it provides one, else ATOM's.
 
-    `retain_waiting_prefix` builds ATOM's as a `RetainingBlockPool`
-    (`ATOM_SCHED_RETAIN_WAITING_PREFIX`); a connector's pool orders no claims,
-    and the scheduler then runs no retention."""
+    `retain_waiting_prefix` (decided in `Scheduler.__init__`) builds ATOM's
+    as a `RetainingBlockPool`; a connector's pool orders no claims, and the
+    scheduler then runs no retention."""
     if kv_connector is not None:
         pool = kv_connector.make_block_pool(
             config,

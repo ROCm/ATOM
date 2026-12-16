@@ -4,13 +4,14 @@
 """Queue-aware eviction (`ATOM_SCHED_RETAIN_WAITING_PREFIX`).
 
 Under FIFO admission plain LRU spends the queue head's prefix first: it was
-released longest ago, and it is the one needed next. A `Scheduler` with the
-switch on builds one `WaitingRetention` and hands it `waiting` once a tick
-(`refresh`); it names, to the block manager's pool, the cached content the head
-of the queue will claim (`RetainingBlockPool.set_retention`, `update_retention`), so
-content no waiting request names goes first and the named content goes from
-the back of the queue forward. Order only: no block is pinned, so no fit check
-changes. With the switch off the scheduler builds none.
+released longest ago, and it is the one needed next. A `Scheduler` whose block
+manager built a `RetainingBlockPool` (decided once, in `Scheduler.__init__`)
+builds one `WaitingRetention` and hands it `waiting` once a tick (`refresh`);
+it names, to that pool, the cached content the head of the queue will claim
+(`RetainingBlockPool.set_retention`, `update_retention`), so content no waiting
+request names goes first and the named content goes from the back of the queue
+forward. Order only: no block is pinned, so no fit check changes. Any other
+scheduler builds none.
 """
 
 from __future__ import annotations
@@ -67,8 +68,7 @@ class WaitingRetention:
         # The window: seq id -> (claim key, full prompt chain), in queue order;
         # each named hash's claim (the pool gets a copy and the changes); and,
         # for each hash more than one of them names, every claimant's key,
-        # sorted. Kept here, not read back from the pool: a pool that orders
-        # no claims (UMBP) keeps none.
+        # sorted.
         self._window: dict[int, tuple[float, list[int]]] = {}
         self._claim: dict[int, float] = {}
         self._more: dict[int, list[float]] = {}

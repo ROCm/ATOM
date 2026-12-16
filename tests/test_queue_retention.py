@@ -28,12 +28,6 @@ from atom.model_engine.scheduler import Scheduler
 from atom.model_engine.sequence import SequenceStatus
 
 
-@pytest.fixture(autouse=True)
-def switch_on(monkeypatch):
-    """A `BlockManager` builds the retaining pool only with the switch on."""
-    monkeypatch.setenv("ATOM_SCHED_RETAIN_WAITING_PREFIX", "1")
-
-
 def toks(*ids: int) -> array.array:
     return array.array("i", ids)
 
@@ -407,13 +401,14 @@ class TestCheckpointVictim:
         assert (pool.pop() == block) != image_older
 
 
-def prefix_bm(num_blocks=8):
+def prefix_bm(num_blocks=8, retain=True):
     return BlockManager(
         MockConfig(
             enable_prefix_caching=True,
             kv_cache_block_size=4,
             num_kvcache_blocks=num_blocks,
-        )
+        ),
+        retain_waiting_prefix=retain,
     )
 
 
@@ -586,13 +581,14 @@ class TestScheduler:
 
 
 def test_off_runs_the_plain_pool_and_store(monkeypatch):
-    """#4372 K6: with the switch off the pool is `BlockPool` itself and the
-    checkpoint store never reads claims, so neither pays for retention."""
-    monkeypatch.setenv("ATOM_SCHED_RETAIN_WAITING_PREFIX", "0")
-    assert type(prefix_bm().kv) is BlockPool
+    """#4372 K6: with retention off the pool is `BlockPool` itself and the
+    checkpoint store never reads claims, so neither pays for retention. The
+    block manager does not read the switch: the scheduler decides (#4372
+    review)."""
+    monkeypatch.setenv("ATOM_SCHED_RETAIN_WAITING_PREFIX", "1")
+    assert type(prefix_bm(retain=False).kv) is BlockPool
     _, store = make_store(pool_cls=BlockPool)
     assert store.retaining is False
-    monkeypatch.setenv("ATOM_SCHED_RETAIN_WAITING_PREFIX", "1")
     assert type(prefix_bm().kv) is RetainingBlockPool
     assert make_store()[1].retaining is True
 
@@ -895,7 +891,9 @@ def test_a_connectors_pool_runs_no_retention(monkeypatch, caplog):
 
 
 def test_a_rapidserve_decode_engine_runs_no_retention(monkeypatch, caplog):
-    """Its `_schedule` never refreshes the window: no window, and a warning."""
+    """It admits through `allocate_waiting`, which never refreshes the window:
+    a plain pool (so the PAGE store keeps main's victims), no window, and a
+    warning."""
     from atom.model_engine.scheduler import DecodeScheduler
 
     monkeypatch.setenv("ATOM_SCHED_RETAIN_WAITING_PREFIX", "1")
@@ -903,8 +901,9 @@ def test_a_rapidserve_decode_engine_runs_no_retention(monkeypatch, caplog):
         MockConfig(enable_prefix_caching=True, enable_rapidserve=True),
         disagg_cu_shm_name="",
     )
+    assert type(sched.block_manager.kv) is BlockPool
     assert sched.waiting_retention is None
-    assert "RapidServe decode engine" in caplog.text
+    assert "DecodeScheduler admits outside the scheduling pass" in caplog.text
 
 
 def test_slru_sets_a_claimed_protected_block_aside():

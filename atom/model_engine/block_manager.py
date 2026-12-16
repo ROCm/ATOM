@@ -238,6 +238,7 @@ class BlockManager:
         *,
         state_runtime: StateRuntime = DEFAULT_STATE_RUNTIME,
         kv_connector: Any = None,
+        retain_waiting_prefix: bool = False,
     ):
         self._min_load_tokens = config.offload_min_load_tokens
         # Asked whether a P/D receive brings a request's state whole.
@@ -314,9 +315,8 @@ class BlockManager:
             on_remap=self._note_index_change,
             reserve_null_block=state_runtime.checkpoint_spec is not None,
             kv_connector=kv_connector,
-            # Same condition as the scheduler's `waiting_retention`.
-            retain_waiting_prefix=envs.ATOM_SCHED_RETAIN_WAITING_PREFIX
-            and self.enable_prefix_caching,
+            # Decided by the scheduler (`Scheduler.__init__`).
+            retain_waiting_prefix=retain_waiting_prefix,
         )
         # Sequences whose prompt chain a content-sharing pool was already asked
         # for (`_fetch_shared_prefix`), by the seed it was asked under.

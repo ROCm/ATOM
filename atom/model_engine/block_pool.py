@@ -839,8 +839,9 @@ class BlockPool(KVBlockPool):
 class RetainingBlockPool(BlockPool):
     """`BlockPool` with queue-aware retention (`ATOM_SCHED_RETAIN_WAITING_PREFIX`).
 
-    Built only with the switch on (`make_block_pool`), so a pool with it off
-    runs `BlockPool`'s per-block paths as they are. Each path that takes a
+    Built only when the scheduler turns retention on (`Scheduler.__init__`,
+    `make_block_pool`), so a pool with it off runs `BlockPool`'s per-block
+    paths as they are. Each path that takes a
     free block or frees one keeps the buckets below up to date around
     `BlockPool`'s own; `_take_free` and `free_many` repeat its inlined loops
     with the set-aside test added.
