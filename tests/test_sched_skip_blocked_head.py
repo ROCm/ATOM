@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""ATOM_SCHED_SKIP_HBM_SHORT: a waiting request whose KV does not fit HBM yet
+"""ATOM_SCHED_SKIP_BLOCKED_HEAD: a waiting request whose KV does not fit HBM yet
 keeps its place at the head while requests behind it that fit are admitted."""
 
 import pytest
@@ -18,8 +18,8 @@ def _seq(n):
 
 
 def _setup(monkeypatch, on, max_s="10"):
-    monkeypatch.setenv("ATOM_SCHED_SKIP_HBM_SHORT", "1" if on else "0")
-    monkeypatch.setenv("ATOM_SCHED_SKIP_HBM_SHORT_MAX_S", max_s)
+    monkeypatch.setenv("ATOM_SCHED_SKIP_BLOCKED_HEAD", "1" if on else "0")
+    monkeypatch.setenv("ATOM_SCHED_SKIP_BLOCKED_HEAD_MAX_S", max_s)
     # 10 blocks of 4 tokens; a running 32-token prompt holds 8 of them, so a
     # 16-token prompt does not fit now and a 4-token one does.
     sched = Scheduler(MockConfig(num_kvcache_blocks=10))
@@ -52,13 +52,13 @@ def test_on_a_request_behind_an_hbm_short_head_is_admitted(monkeypatch):
     assert _scheduled_ids(sched) == {small.id}
     # The short one keeps its place at the head.
     assert sched.waiting[0].id == big.id
-    assert big.id in sched._hbm_short_since
+    assert big.id in sched._blocked_head_since
 
 
 def test_past_its_window_the_short_request_blocks_again(monkeypatch):
     sched, big, small = _setup(monkeypatch, on=True, max_s="5")
     # Walked past since t=100; at t=200 it is 100 s past a 5 s window.
-    sched._hbm_short_since[big.id] = 100.0
+    sched._blocked_head_since[big.id] = 100.0
     monkeypatch.setattr(scheduler_mod.time, "monotonic", lambda: 200.0)
     assert _scheduled_ids(sched) == set()
     assert [s.id for s in sched.waiting] == [big.id, small.id]
@@ -66,11 +66,11 @@ def test_past_its_window_the_short_request_blocks_again(monkeypatch):
 
 def test_the_tracked_map_drops_stale_entries(monkeypatch):
     sched, big, _small = _setup(monkeypatch, on=True)
-    monkeypatch.setattr(scheduler_mod, "_HBM_SHORT_TRACKED", 2)
+    monkeypatch.setattr(scheduler_mod, "_BLOCKED_HEAD_TRACKED", 2)
     monkeypatch.setattr(scheduler_mod.time, "monotonic", lambda: 1000.0)
-    sched._hbm_short_since = {-1: 0.0, -2: 0.0}
-    assert sched._walk_past_hbm_short(big)
-    assert sched._hbm_short_since == {big.id: 1000.0}
+    sched._blocked_head_since = {-1: 0.0, -2: 0.0}
+    assert sched._walk_past_blocked_head(big)
+    assert sched._blocked_head_since == {big.id: 1000.0}
 
 
 @pytest.mark.parametrize("on", [False, True])
@@ -82,3 +82,39 @@ def test_the_prefillable_probe_reaches_as_far_as_admission(monkeypatch, on):
     if probe is None:
         pytest.skip("no prefillable-work probe in this tree")
     assert bool(probe()) == on
+
+
+def _budget_setup(monkeypatch, on):
+    """A 20-token prompt, then a 24-token one that must prefill whole (atomic),
+    then an 8-token one, under a 32-token step budget: after the first the
+    atomic one does not fit what is left (defer `prefill_budget`), the
+    8-token one does."""
+    monkeypatch.setenv("ATOM_SCHED_SKIP_BLOCKED_HEAD", "1" if on else "0")
+    sched = Scheduler(MockConfig(num_kvcache_blocks=64, max_num_batched_tokens=32))
+    first, big, small = _seq(20), _seq(24), _seq(8)
+    monkeypatch.setattr(sched, "_requires_atomic_prefill", lambda seq: seq is big)
+    for seq in (first, big, small):
+        sched.add(seq)
+    return sched, first, big, small
+
+
+def test_off_a_head_over_the_budget_blocks_the_queue(monkeypatch):
+    sched, first, big, small = _budget_setup(monkeypatch, on=False)
+    assert _scheduled_ids(sched) == {first.id}
+    assert [s.id for s in sched.waiting] == [big.id, small.id]
+
+
+def test_on_a_request_behind_a_head_over_the_budget_is_admitted(monkeypatch):
+    sched, first, big, small = _budget_setup(monkeypatch, on=True)
+    assert _scheduled_ids(sched) == {first.id, small.id}
+    assert [s.id for s in sched.waiting] == [big.id]
+    assert big.id in sched._blocked_head_since
+
+
+def test_admission_ends_the_walked_past_window(monkeypatch):
+    sched, _first, big, _small = _budget_setup(monkeypatch, on=True)
+    _scheduled_ids(sched)
+    assert big.id in sched._blocked_head_since
+    # The next step's budget fits it whole: admitted, its window ends.
+    assert big.id in _scheduled_ids(sched)
+    assert big.id not in sched._blocked_head_since

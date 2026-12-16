@@ -290,16 +290,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # receive, and its first decode once the receive lands) are not held by
     # the prefill delayer: neither runs a prefill forward.
     # Phase 2 admission: a waiting request whose KV does not fit HBM yet
-    # (defer `hbm_probe` / `receive_hbm_room`) keeps its place at the head and
+    # (defer `hbm_probe` / `receive_hbm_room`), or whose chunk does not fit the
+    # rest of the step's prefill budget (`prefill_budget` / `resume_budget`),
+    # keeps its place at the head and
     # is walked past, like a tier lookup in flight (`prefix_waiters`, the same
     # bypass bound), so requests behind it that fit are admitted instead of the
     # whole queue waiting. Off by default.
-    "ATOM_SCHED_SKIP_HBM_SHORT": lambda: _flag_env("ATOM_SCHED_SKIP_HBM_SHORT", "0"),
-    # Seconds a request may be walked past for want of HBM before it blocks
+    "ATOM_SCHED_SKIP_BLOCKED_HEAD": lambda: _flag_env(
+        "ATOM_SCHED_SKIP_BLOCKED_HEAD", "0"
+    ),
+    # Seconds a request may be walked past (from the first pass) before it blocks
     # the queue again, as without the skip: requests that fit cannot keep a
     # large one out for good.
-    "ATOM_SCHED_SKIP_HBM_SHORT_MAX_S": lambda: _finite_float_env(
-        "ATOM_SCHED_SKIP_HBM_SHORT_MAX_S", 10.0, allow_zero=True
+    "ATOM_SCHED_SKIP_BLOCKED_HEAD_MAX_S": lambda: _finite_float_env(
+        "ATOM_SCHED_SKIP_BLOCKED_HEAD_MAX_S", 10.0, allow_zero=True
     ),
     "ATOM_PD_RECV_BYPASS_DELAYER": lambda: _flag_env(
         "ATOM_PD_RECV_BYPASS_DELAYER", "1"

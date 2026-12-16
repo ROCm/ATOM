@@ -81,8 +81,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("atom")
 
-#: Requests `Scheduler._hbm_short_since` tracks before it drops stale entries.
-_HBM_SHORT_TRACKED = 4096
+#: Requests `Scheduler._blocked_head_since` tracks before it drops stale entries.
+_BLOCKED_HEAD_TRACKED = 4096
 
 _DYNAMIC_CHUNKING_SUPPLY_WINDOW = 16
 
@@ -1217,8 +1217,8 @@ class Scheduler:
 
         self._num_parked_remote_kv: int = 0
         # seq id -> monotonic of the first pass Phase 2 walked past it for want
-        # of HBM (`_walk_past_hbm_short`, ATOM_SCHED_SKIP_HBM_SHORT).
-        self._hbm_short_since: dict[int, float] = {}
+        # of HBM (`_walk_past_blocked_head`, ATOM_SCHED_SKIP_BLOCKED_HEAD).
+        self._blocked_head_since: dict[int, float] = {}
 
         # Under PP the head keeps several batches in flight, so schedule() must
         # advance chunked-prefill progress itself rather than defer it to
@@ -2037,38 +2037,40 @@ class Scheduler:
             # walk is memoised across ticks.
             if self.block_manager.can_allocate_memoized(seq) >= 0:
                 return True
-            if not self._hbm_short_skippable(seq, time.monotonic()):
+            if not self._blocked_head_skippable(seq, time.monotonic()):
                 return False
-            # Phase 2 walks past it (`_walk_past_hbm_short`), so this probe does.
+            # Phase 2 walks past it (`_walk_past_blocked_head`), so this probe does.
             lookup_skips -= 1
             if lookup_skips < 0:
                 break
         return False
 
-    def _hbm_short_skippable(self, seq: Sequence, now: float) -> bool:
-        """Whether a request short of HBM may still be walked past
-        (ATOM_SCHED_SKIP_HBM_SHORT), for at most
-        ATOM_SCHED_SKIP_HBM_SHORT_MAX_S from the first pass that did."""
-        if not envs.ATOM_SCHED_SKIP_HBM_SHORT:
+    def _blocked_head_skippable(self, seq: Sequence, now: float) -> bool:
+        """Whether a waiting request Phase 2 cannot admit this pass -- its KV
+        does not fit HBM yet, or its chunk does not fit what is left of the
+        step's prefill budget -- may still be walked past
+        (ATOM_SCHED_SKIP_BLOCKED_HEAD), for at most
+        ATOM_SCHED_SKIP_BLOCKED_HEAD_MAX_S from the first pass that did."""
+        if not envs.ATOM_SCHED_SKIP_BLOCKED_HEAD:
             return False
-        since = self._hbm_short_since.get(seq.id, now)
-        return now - since <= envs.ATOM_SCHED_SKIP_HBM_SHORT_MAX_S
+        since = self._blocked_head_since.get(seq.id, now)
+        return now - since <= envs.ATOM_SCHED_SKIP_BLOCKED_HEAD_MAX_S
 
-    def _walk_past_hbm_short(self, seq: Sequence) -> bool:
+    def _walk_past_blocked_head(self, seq: Sequence) -> bool:
         """Phase 2's answer for a request whose KV does not fit HBM yet: True
         to keep its place among `prefix_waiters` and admit what follows (the
         lookup bypass bound applies), False to block the queue on it as
         before. Starts its window on the first pass."""
         now = time.monotonic()
-        if not self._hbm_short_skippable(seq, now):
+        if not self._blocked_head_skippable(seq, now):
             return False
-        if len(self._hbm_short_since) >= _HBM_SHORT_TRACKED:
+        if len(self._blocked_head_since) >= _BLOCKED_HEAD_TRACKED:
             # Requests aborted while short never clear their entry.
-            horizon = now - 2 * envs.ATOM_SCHED_SKIP_HBM_SHORT_MAX_S
-            self._hbm_short_since = {
-                k: v for k, v in self._hbm_short_since.items() if v >= horizon
+            horizon = now - 2 * envs.ATOM_SCHED_SKIP_BLOCKED_HEAD_MAX_S
+            self._blocked_head_since = {
+                k: v for k, v in self._blocked_head_since.items() if v >= horizon
             }
-        self._hbm_short_since.setdefault(seq.id, now)
+        self._blocked_head_since.setdefault(seq.id, now)
         return True
 
     def _prefix_bypass_limit(self) -> int:
@@ -3348,6 +3350,9 @@ class Scheduler:
                     seq, start, chunk, seq.num_cached_tokens
                 ):
                     req_trace.defer(seq, "resume_budget")
+                    if self._walk_past_blocked_head(seq):
+                        prefix_waiters.append(seq)
+                        continue
                     self.waiting.appendleft(seq)
                     break
                 self._resume_prefill(seq, start, hit=replayed)
@@ -3397,7 +3402,7 @@ class Scheduler:
             num_cached_blocks = hbm_probe.num_cached_blocks
             if num_cached_blocks < 0:
                 req_trace.defer(seq, "hbm_probe")
-                if self._walk_past_hbm_short(seq):
+                if self._walk_past_blocked_head(seq):
                     prefix_waiters.append(seq)
                     continue
                 self.waiting.appendleft(seq)
@@ -3413,13 +3418,12 @@ class Scheduler:
                 # part of the hit takes private pages for it.
                 if not self._lower_hbm_hit_for_receive(seq, hbm_probe):
                     req_trace.defer(seq, "receive_hbm_room")
-                    if self._walk_past_hbm_short(seq):
+                    if self._walk_past_blocked_head(seq):
                         prefix_waiters.append(seq)
                         continue
                     self.waiting.appendleft(seq)
                     break
                 num_cached_blocks = hbm_probe.num_cached_blocks
-            self._hbm_short_since.pop(seq.id, None)
             if (
                 seq.replay_kv_load
                 and not needs_remote_load
@@ -3480,6 +3484,11 @@ class Scheduler:
                 or self._waits_below_resume(seq, start, chunk, resume)
             ):
                 req_trace.defer(seq, "prefill_budget")
+                if self._walk_past_blocked_head(seq):
+                    # The rest of this step's budget may fit a smaller
+                    # request behind it; it keeps its place for the next.
+                    prefix_waiters.append(seq)
+                    continue
                 self.waiting.appendleft(seq)
                 break
             # Before the allocation commits the probe's joint boundary: a
@@ -4962,6 +4971,8 @@ class Scheduler:
         self._tick_cost += self._chunk_cost(seq.num_cached_tokens, chunk)
         num_batched_tokens += chunk
         req_trace.ev(seq, "sched_prefill", chunk=chunk, cached=seq.num_cached_tokens)
+        # Admitted: its walked-past window (ATOM_SCHED_SKIP_BLOCKED_HEAD) ends.
+        self._blocked_head_since.pop(seq.id, None)
         seq.status = SequenceStatus.RUNNING
         seq.type = SequenceType.PREFILL
         self.running.append(seq)
@@ -5549,6 +5560,7 @@ class Scheduler:
         skipped_waiting_requests.append(seq)
         seq.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
         self._count_inflight_load(seq)
+        self._blocked_head_since.pop(seq.id, None)
         req_trace.ev(
             seq, "park", parked=self._num_parked_remote_kv, running=len(self.running)
         )
