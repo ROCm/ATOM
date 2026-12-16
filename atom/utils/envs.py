@@ -1818,7 +1818,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # waits for the GPU) off the step path a save is submitted on. Producer
     # fences are reused without the transfer thread too, and finished
     # transfers' futures (the server's imported completion event, the fence)
-    # and replaced fences are dropped only while the GPU is idle.
+    # and replaced fences are dropped at step boundaries where the GPU is idle
+    # (up to 8 a boundary), and at any boundary once more than 8192 are held.
     "ATOM_OFFLOAD_ASYNC_PREFILL_SAVE": lambda: _flag_env(
         "ATOM_OFFLOAD_ASYNC_PREFILL_SAVE"
     ),

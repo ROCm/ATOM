@@ -833,18 +833,20 @@ class LMCacheMPConnector(KVConnectorBase):
         fences from its ring, inside the next submission, which runs before
         the next forward is enqueued -- the GPU idles while that forward is
         prepared. Held here, the last reference goes while the stream is idle,
-        `_HELD_IDLE_BATCH` a step boundary; one LMCache still holds stays for a
-        later boundary rather than be destroyed in its next submission.
+        `_HELD_IDLE_BATCH` a step boundary, or at any boundary past
+        `_RETURNED_FUTURES_CAP` held; one LMCache still holds stays for a later
+        boundary rather than be destroyed in its next submission.
         """
         held = self._held
         if not held:
             return
+        # Past the cap any boundary drops back to it: on a busy stream those
+        # destroys land on the step path again, but what is held stays bounded.
+        over = len(held) - _RETURNED_FUTURES_CAP
         if torch.cuda.current_stream().query():
-            budget = _HELD_IDLE_BATCH
-        elif len(held) > _RETURNED_FUTURES_CAP:
-            # A never-idle stream drops back to the cap: those destroys land on
-            # the step path again, but what is held stays bounded.
-            budget = len(held) - _RETURNED_FUTURES_CAP
+            budget = max(_HELD_IDLE_BATCH, over)
+        elif over > 0:
+            budget = over
         else:
             return
         for _ in range(len(held)):
@@ -917,8 +919,9 @@ class LMCacheMPConnector(KVConnectorBase):
     ) -> None:
         """Report what `_poll_entries` found terminal; called with `_lock` held.
 
-        ``retire`` takes each finished future, for a polling transfer thread
-        to hand back; without it the caller, the forward thread, drops them.
+        ``retire`` takes each finished future: a polling transfer thread hands
+        them back, the forward thread holds them (`_hold`, with
+        ATOM_OFFLOAD_ASYNC_PREFILL_SAVE) or, without it, drops them.
         """
         for operation_id, pending, result in terminal_saves:
             self._pending_saves.pop(operation_id, None)
