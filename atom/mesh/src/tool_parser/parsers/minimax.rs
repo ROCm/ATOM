@@ -581,7 +581,10 @@ impl ToolParser for MiniMaxParser {
 
 #[cfg(test)]
 mod tests {
-    use super::{MiniMaxParser, MINIMAX_NS};
+    use super::{
+        parse_elements, MiniMaxParser, ELEMENT_END_START, ELEMENT_START, MAX_ELEMENT_DEPTH,
+        MINIMAX_NS,
+    };
     use crate::tool_parser::traits::ToolParser;
     use openai_protocol::common::{Function, Tool};
     use serde_json::json;
@@ -1206,6 +1209,31 @@ mod tests {
         );
     }
 
+    /// A schema with `additionalProperties` and no `type` is an object too.
+    #[tokio::test]
+    async fn a_schema_with_only_additional_properties_is_an_object() {
+        let tools = one_tool(json!({"type": "object", "properties": {
+            "limits": {"additionalProperties": {"type": "integer"}}
+        }}));
+        let output = m3(&[
+            "",
+            "<tool_call>",
+            r#"<invoke name="f">"#,
+            "<limits>",
+            "<cpu>4",
+            "</cpu>",
+            "<mem>16",
+            "</mem>",
+            "</limits>",
+            "</invoke>",
+            "</tool_call>",
+        ]);
+        assert_eq!(
+            complete_args(&output, &tools).await,
+            json!({"limits": {"cpu": 4, "mem": 16}})
+        );
+    }
+
     #[tokio::test]
     async fn a_nested_leaf_without_schema_stays_text() {
         let output = m3(&[
@@ -1305,25 +1333,40 @@ mod tests {
         );
     }
 
-    /// A parameter nested past the depth limit is dropped, as vLLM drops it.
+    /// `depth` well-formed nested `<a>` elements around `x`.
+    fn nested_elements(depth: usize) -> String {
+        let open = format!("{ELEMENT_START}a>");
+        let close = format!("{ELEMENT_END_START}a>");
+        format!("{}x{}", open.repeat(depth), close.repeat(depth))
+    }
+
+    /// Elements nest down to `MAX_ELEMENT_DEPTH`; one level more is dropped, as
+    /// vLLM drops it, instead of recursing once more per level.
+    #[test]
+    fn nesting_is_read_to_the_depth_limit_and_dropped_past_it() {
+        assert_eq!(parse_elements(&nested_elements(MAX_ELEMENT_DEPTH)).len(), 1);
+        assert!(parse_elements(&nested_elements(MAX_ELEMENT_DEPTH + 1)).is_empty());
+    }
+
+    /// A parameter nested past the depth limit is dropped; the call keeps the rest.
     #[tokio::test]
     async fn a_too_deep_parameter_is_dropped() {
-        let depth = 130;
-        let mut parts = vec![
-            "",
-            "<tool_call>",
-            r#"<invoke name="f">"#,
-            "<city>Paris",
-            "</city>",
-        ];
-        parts.extend(vec!["<a>"; depth]);
-        parts.push("x");
-        parts.extend(vec!["</a>"; depth]);
-        parts.extend(["</invoke>", "</tool_call>"]);
-        assert_eq!(
-            complete_args(&m3(&parts), &[]).await,
-            json!({"city": "Paris"})
+        let output = format!(
+            "{}{}",
+            m3(&[
+                "",
+                "<tool_call>",
+                r#"<invoke name="f">"#,
+                "<city>Paris",
+                "</city>"
+            ]),
+            m3(&[
+                &nested_elements(MAX_ELEMENT_DEPTH + 2),
+                "</invoke>",
+                "</tool_call>",
+            ])
         );
+        assert_eq!(complete_args(&output, &[]).await, json!({"city": "Paris"}));
     }
 
     #[test]

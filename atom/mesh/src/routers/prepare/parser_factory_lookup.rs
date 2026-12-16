@@ -122,7 +122,7 @@ mod tests {
 
         let factory = ReasoningParserFactory::new();
         crate::reasoning::register(&factory);
-        for model in ["minimax-m3", "MiniMax-M3"] {
+        for model in ["minimax-m3", "MiniMax-M3", "minimax_m3"] {
             assert!(check_reasoning_parser_availability(&factory, None, model));
             let mut parser = create_reasoning_parser(&factory, None, model).unwrap();
             assert_eq!(parser.model_type(), crate::reasoning::MINIMAX_M3);
