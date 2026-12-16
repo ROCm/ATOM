@@ -748,7 +748,9 @@ def _register_deferred_tail_launch() -> None:
         )
         return
     if register_deferred_tail_launch():
+        from atom.model_ops import moe as _moe_ops
         from atom.models.minimax_m3.mono.gfx1250 import moe_tail_ar
+
 
         # where the launch stands against the shared expert's side stream
         join = envs.ATOM_M3_MOE_TAIL_JOIN
@@ -758,6 +760,12 @@ def _register_deferred_tail_launch() -> None:
             )
         moe_tail_ar.JOIN_FIRST_OK = join == "first"
         moe_tail_ar.ADDEND_POLL = join == "none"
+        if join != "ar":
+            # the fused-router path names its top-k ids to the launch (this aiter's
+            # GEMM1 hands no route over): only where a tail behind the shared
+            # expert's stream can take the held-back GEMM2 at all ('ar': it cannot,
+            # and a GEMM2 held back for nothing would launch behind the join)
+            _moe_ops.set_routed_ids_scope(_tail_route_ids)
         if join != "ar":
             _log_once(
                 "moe_tail_join",
