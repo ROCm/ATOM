@@ -41,12 +41,20 @@ from megatron.core.utils import StragglerDetector, get_attr_wrapped_model
 from megatron.training import get_args, get_timers, print_rank_0
 from megatron.training.arguments import core_transformer_config_from_args
 
+from atomrl.lumen.models.megatron_cuda_graph import (
+    allow_attention_graphs_with_ep_overlap,
+    enable_attention_cuda_graphs,
+    wants_attention_cuda_graph,
+)
 from atomrl.lumen.modules.attention_megatron import (
     LumenDotProductAttention,
 )
 from atomrl.lumen.modules.attention_mla import LumenDotProductAttentionMLA
 
 stimer = StragglerDetector()
+
+# Megatron's get_model can build the TransformerConfig before any builder runs.
+allow_attention_graphs_with_ep_overlap()
 
 
 # Backward-compatible re-exports (implementations live in patch registry).
@@ -296,6 +304,8 @@ def lumen_gpt_builder(
         names=GPT_LOCAL_MODEL_PATCHES,
     )
 
+    if wants_attention_cuda_graph(args):
+        enable_attention_cuda_graphs(model, config)
     return model
 
 
@@ -397,6 +407,8 @@ def lumen_gpt_builder_with_spec(
         names=GPT_LUMEN_MODEL_PATCHES,
     )
 
+    if wants_attention_cuda_graph(args):
+        enable_attention_cuda_graphs(model, config)
     return model
 
 

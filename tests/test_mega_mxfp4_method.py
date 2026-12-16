@@ -280,9 +280,6 @@ def test_mega_rejects_the_legacy_shared_expert_fusion(monkeypatch):
 
 
 def test_mega_backend_uses_global_dispatch_width(monkeypatch):
-    pytest.importorskip(
-        "triton", reason="MegaMoE imports its Triton row-zeroing kernel"
-    )
     from atom.model_ops.fused_moe import flydsl_mega_experts as mega_module
 
     captured = {}
@@ -324,7 +321,7 @@ def test_mega_backend_uses_global_dispatch_width(monkeypatch):
 
 def _m31_experts(monkeypatch):
     """The experts layer MiniMax-M3.1's MoE block builds, its FusedMoE recorded."""
-    m3 = pytest.importorskip("atom.models.minimax_m3.model")
+    import atom.models.minimax_m3.model as m3
 
     class Experts(torch.nn.Module):
         def __init__(self, **kwargs):
@@ -363,9 +360,6 @@ def _mega_layer(**attrs):
 def _mega_method(monkeypatch, layer, a_quant_dtype=None):
     """A MegaMxfp4MoEMethod after the real init_prepare_finalize on `layer`,
     recording the inherited apply (Mega's step) and any all2all kernel build."""
-    pytest.importorskip(
-        "triton", reason="MegaMoE imports its Triton row-zeroing kernel"
-    )
     from atom.model_ops.fused_moe import flydsl_mega_experts as mega_module
 
     state = SimpleNamespace(mega=[], prepared=0)
@@ -395,9 +389,6 @@ def _mega_method(monkeypatch, layer, a_quant_dtype=None):
 
 
 def test_m31_mega_combines_over_a_bf16_wire_with_swiglu_oai(monkeypatch):
-    pytest.importorskip(
-        "triton", reason="MegaMoE imports its Triton row-zeroing kernel"
-    )
     from atom.model_ops.fused_moe import flydsl_mega_experts as mega_module
 
     experts = _m31_experts(monkeypatch)
@@ -447,7 +438,8 @@ def _m31_vl_config():
 def test_m31_mega_takes_the_checkpoints_mxfp4_activations():
     """M3.1's experts get the text_config, so the declared activation dtype
     comes from the root config: Mega builds a4w4."""
-    m3 = pytest.importorskip("atom.models.minimax_m3.model")
+    import atom.models.minimax_m3.model as m3
+
     root = _m31_vl_config()
     layer_config = m3._get_text_config(root)
     assert not hasattr(layer_config, "quantization_config")

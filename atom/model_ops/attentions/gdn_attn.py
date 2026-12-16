@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 import functools
 import logging
@@ -675,7 +676,7 @@ class GDNStateMixin(PoolRowsMixin):
           * the conv checkpoint is the `conv_kernel - 1` window the prefill
             conv kernel resumes from.
         `tests/test_gdn_midstep_checkpoints.py` covers the scheduler side on
-        this fork transfer; `tests/test_gdn_midstep_state_gpu.py` shows a slice
+        this fork transfer; `tests/gpu/test_gdn_midstep_state.py` shows a slice
         of `h` is bit-exact against a forward stopped there.
 
         Exact at any state dtype. The recurrence runs in fp32 and `h` narrows

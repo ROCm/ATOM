@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # Unit tests for CoreManager DP request load-balancing (engine_core_mgr).
 #
 # These exercise the pure routing/bookkeeping helpers in isolation via
@@ -14,6 +16,7 @@ from threading import Event, Lock, Thread
 
 import pytest
 from conftest import with_min_load
+from wait_helpers import WAIT_S
 
 from atom.model_engine.dp_routing.backlog import BacklogLedger
 from atom.model_engine.engine_core_mgr import (
@@ -602,8 +605,8 @@ def test_decode_bookkeeping_does_not_wait_for_an_unrelated_router_lock():
     with mgr._lb_lock:
         worker = Thread(target=receive_decode_token)
         worker.start()
-        progressed_while_router_locked = completed.wait(timeout=2)
-    worker.join(timeout=2)
+        progressed_while_router_locked = completed.wait(timeout=WAIT_S)
+    worker.join(timeout=WAIT_S)
     assert progressed_while_router_locked
     assert sum(mgr._rank_reqs) == 1
     assert sum(mgr._rank_tokens) == 0
@@ -630,7 +633,7 @@ def test_concurrent_store_dispatch_accounts_in_socket_send_order():
         order.append(("send", sid))
         if sid == "first":
             first_sent.set()
-            assert second_started.wait(2)
+            assert second_started.wait(WAIT_S)
             # Give the concurrent caller a chance to send while the first
             # caller has not returned to its bookkeeping yet.
             time.sleep(0.02)
@@ -645,7 +648,7 @@ def test_concurrent_store_dispatch_accounts_in_socket_send_order():
     mgr._backlog.note_sent = account
 
     def second():
-        assert first_sent.wait(2)
+        assert first_sent.wait(WAIT_S)
         second_started.set()
         mgr._dispatch_to_dp_ranks([_FakeSeq("second", 20, data_parallel_rank=0)])
 
@@ -654,8 +657,8 @@ def test_concurrent_store_dispatch_accounts_in_socket_send_order():
             mgr._dispatch_to_dp_ranks, [_FakeSeq("first", 10, data_parallel_rank=0)]
         )
         b = pool.submit(second)
-        a.result(timeout=5)
-        b.result(timeout=5)
+        a.result(timeout=WAIT_S)
+        b.result(timeout=WAIT_S)
     assert order == [
         ("send", "first"),
         ("account", "first"),

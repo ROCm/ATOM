@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 from __future__ import annotations
 
 import importlib.util
-import time
 import uuid
 from pathlib import Path
 
 import pytest
+from wait_helpers import wait_until
 
 from atom.kv_transfer.offload.hybrid.dsv4.codec import (
     DSV4CheckpointHeader,
@@ -71,37 +72,22 @@ class _CPUBytesConnector:
             self.retrieved.append(memory_obj.tensor.reshape(-1).detach().cpu().clone())
 
 
-def _wait_for_disk_chunks(
-    engine,
-    tokens: list[int],
-    disk_path: Path,
-    *,
-    timeout_s: float = 5.0,
-) -> list[Path]:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        files = list(disk_path.rglob("*.pt"))
-        if len(files) == 2 and engine.lookup(
-            tokens, search_range=["LocalDiskBackend"]
-        ) == len(tokens):
-            return files
-        time.sleep(0.01)
+def _wait_for_disk_chunks(engine, tokens: list[int], disk_path: Path) -> list[Path]:
+    wait_until(
+        lambda: len(list(disk_path.rglob("*.pt"))) == 2
+        and engine.lookup(tokens, search_range=["LocalDiskBackend"]) == len(tokens),
+        "both chunks written to the local disk",
+    )
     return list(disk_path.rglob("*.pt"))
 
 
 def _wait_for_disk_sidecar(
-    store: DSV4CheckpointStore,
-    key: DSV4CheckpointKey,
-    disk_path: Path,
-    *,
-    timeout_s: float = 5.0,
+    store: DSV4CheckpointStore, key: DSV4CheckpointKey, disk_path: Path
 ) -> list[Path]:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        files = list(disk_path.rglob("*.pt"))
-        if files and store.contains(key):
-            return files
-        time.sleep(0.01)
+    wait_until(
+        lambda: any(disk_path.rglob("*.pt")) and store.contains(key),
+        "the sidecar written to the local disk",
+    )
     return list(disk_path.rglob("*.pt"))
 
 

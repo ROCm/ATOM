@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """`DraftQStaging`: what lossless draft staging writes into each row.
 
 What staging owes the kernels: every row the captured block head runs names a
 destination (a slot its own request owns, or -1), every verifying request names
 the rows its drafts were drawn into (or -1), and the draft's temperature and
 greedy mask and filters follow the target's. Numpy only, so this runs in the
-CPU unit job; `tests/test_spec_lossless_staging.py` covers the proposer wiring
+CPU unit suite; `tests/gpu/test_spec_lossless_staging.py` covers the proposer wiring
 around it.
 """
 
