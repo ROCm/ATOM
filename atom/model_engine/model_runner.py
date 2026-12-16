@@ -1041,6 +1041,12 @@ class ModelRunner:
 
         set_graph_marker_enabled(self.mark_trace)
         set_current_atom_config(config)
+        # This worker's records (rfwd, p_rdma, store_put) carry its DP rank
+        # and PP stage, as the engine core's do; `rank` is the TP rank.
+        req_trace.set_context(
+            dp=getattr(config.parallel_config, "data_parallel_rank", 0) or 0,
+            pp=getattr(config.parallel_config, "pipeline_parallel_rank", 0) or 0,
+        )
         hf_config = config.hf_config
         self.block_size = config.kv_cache_block_size
         self.kv_cache_dtype = config.kv_cache_dtype

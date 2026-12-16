@@ -308,6 +308,29 @@ def xfer_table(reqs, xfers, t0, t1):
     return [(k, v) for k, v in rows.items() if v]
 
 
+def _group_rows(peers, pid, step):
+    """(max, sum) decode rows over `pid`'s DP peers in `step`: each peer's
+    step ending nearest to it, within the step's own duration (at least 5
+    ms); None when a peer has none there, or `pid` has no peers."""
+    if pid not in peers or len(peers) < 2:
+        return None
+    tol = max(step["dur"], 0.005)
+    rows = [step.get("n_dec", 0)]
+    for other, (ends, ndec) in peers.items():
+        if other == pid:
+            continue
+        i = bisect.bisect_left(ends, step["t"])
+        best = min(
+            (j for j in (i - 1, i) if 0 <= j < len(ends)),
+            key=lambda j: abs(ends[j] - step["t"]),
+            default=None,
+        )
+        if best is None or abs(ends[best] - step["t"]) > tol:
+            return None
+        rows.append(ndec[best])
+    return max(rows), sum(rows)
+
+
 def step_report(reqs, steps, t0, t1):
     """Forward duration per process, by batch shape and by KV receives in
     flight on that process (D requests between park and kv_done)."""
@@ -318,6 +341,17 @@ def step_report(reqs, steps, t0, t1):
             if end is not None:
                 recv_iv[q.key[0]].append((q.first["park"], end))
     out = ["\n## Forward steps per process (dur in ms)"]
+    # DP peers step together: a step's time follows the group's rows, not
+    # this rank's. Index every decoding process's steps by end time, to read
+    # the rows its peers ran in the same step (`_group_rows`).
+    peers = {
+        pid: (
+            [s["t"] for s in sorted(ss, key=lambda s: s["t"])],
+            [s.get("n_dec", 0) for s in sorted(ss, key=lambda s: s["t"])],
+        )
+        for pid, ss in steps.items()
+        if any(s.get("n_dec", 0) for s in ss)
+    }
     for pid, ss in sorted(steps.items()):
         ss = [s for s in ss if t0 <= s["t"] <= t1]
         if not ss:
@@ -339,6 +373,10 @@ def step_report(reqs, steps, t0, t1):
         # (decode rows bucket) -> receive open? -> durations: the receive
         # effect at a like batch size.
         paired = collections.defaultdict(lambda: ([], []))
+        # The same at like GROUP rows (max and sum over the DP peers' steps):
+        # receives arrive when the whole group is busier, so a per-rank
+        # bucket charges them the group's larger batch.
+        grouped = collections.defaultdict(lambda: ([], []))
 
         stall = []
         for s in ss:
@@ -358,6 +396,11 @@ def step_report(reqs, steps, t0, t1):
                 paired[min(nb // 8 * 8, 64)][1 if n_open > 0 else 0].append(
                     s["dur"] * 1e3
                 )
+                grows = _group_rows(peers, pid, s)
+                if grows is not None:
+                    grouped[(grows[0] // 4, grows[1] // 16)][
+                        1 if n_open > 0 else 0
+                    ].append(s["dur"] * 1e3)
             if s["dur"] * 1e3 > 2 * med:
                 stall.append((s, n_open))
         for name, grp in (("by receives in flight", buckets), ("by batch kind", shape)):
@@ -378,6 +421,19 @@ def step_report(reqs, steps, t0, t1):
             out.append(
                 "   decode step at like batch (rows), no receive -> receive open: "
                 + " | ".join(rows)
+            )
+        # Matched on group rows: each bucket's on-off difference, weighted by
+        # its smaller side.
+        diff = weight = 0.0
+        for off, on in grouped.values():
+            if len(off) >= 5 and len(on) >= 5:
+                w = min(len(off), len(on))
+                diff += w * (sum(on) / len(on) - sum(off) / len(off))
+                weight += w
+        if weight:
+            out.append(
+                "   receive open vs not at like group rows (DP peers' max, sum):"
+                f" {diff / weight:+.2f} ms (matched weight {weight:.0f})"
             )
         if stall:
             with_rcv = sum(1 for _, n in stall if n > 0)
