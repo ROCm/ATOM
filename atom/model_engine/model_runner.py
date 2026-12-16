@@ -2256,16 +2256,36 @@ class ModelRunner:
         # geometry (hidden*dtype*layers*k), not a magic constant. Under-reserve is
         # safe: capture re-checks live free mem per bucket and skips oversized.
         hybrid_decode = self._tr_hybrid_active()
-        prefill_only = (
+        budget_prefill = (
             self.attn_metadata_builder.budget_prefill_token_graphs
             and not self.config.disagg_is_decode
         )
         prefill_overhead = 0
-        if hybrid_decode or prefill_only:
-            if prefill_only:
-                # FULL decode uses the activation estimate below.
-                all_shapes = sorted(self._prefill_token_graph_sizes())
-            else:
+        if hybrid_decode or budget_prefill:
+            per_token_bytes = self._token_graph_bytes_per_token()
+            budget = self.config.gpu_memory_utilization * torch.cuda.mem_get_info()[1]
+            target_reserve = 0.15 * budget
+            if budget_prefill:
+                # Descending prefill captures reuse the largest bucket's pool.
+                # Give optional graphs at most one measured warmup activation
+                # peak. Capture checks the actual free memory on every peer.
+                largest = max(
+                    (
+                        n
+                        for n in self._prefill_token_graph_sizes()
+                        if per_token_bytes * n <= target_reserve
+                    ),
+                    default=0,
+                )
+                prefill_overhead = min(int(per_token_bytes * largest), activation_bytes)
+                logger.info(
+                    "Optional prefill graph allowance: largest budgeted width=%d "
+                    "warmup activation=%.2f GiB reserve=%.2f GiB",
+                    largest,
+                    activation_bytes / (1 << 30),
+                    prefill_overhead / (1 << 30),
+                )
+            if hybrid_decode:
                 cap_sizes = self.config.compilation_config.cudagraph_capture_sizes or [
                     self.config.max_num_seqs
                 ]
@@ -2294,34 +2314,27 @@ class ModelRunner:
                 ):
                     _dp_cap = envs.ATOM_TOKEN_GRAPH_DP_MAX_TOKENS
                     all_shapes = [s for s in all_shapes if s <= _dp_cap]
-            per_token_bytes = self._token_graph_bytes_per_token()
-            # Cap the reserved buckets at a fraction of the KV budget so a huge
-            # capture list can't starve KV. Use the utilization budget (not raw
-            # total) as the reference — it tracks the configured memory envelope.
-            budget = self.config.gpu_memory_utilization * torch.cuda.mem_get_info()[1]
-            target_reserve = 0.15 * budget
-            captured = []
-            acc = 0
-            for running_tokens in all_shapes:
-                if (prefill_only or captured) and per_token_bytes * (
-                    acc + running_tokens
-                ) > target_reserve:
-                    break
-                captured.append(running_tokens)
-                acc += running_tokens
-            overhead = int(per_token_bytes * acc)
-            logger.info(
-                "TR_HYBRID cudagraph mem estimate: n_shapes=%d/%d Σtok=%d "
-                "per_token=%.3fMB -> overhead=%.2fGB",
-                len(captured),
-                len(all_shapes),
-                acc,
-                per_token_bytes / (1 << 20),
-                overhead / (1 << 30),
-            )
-            if hybrid_decode:
-                return overhead
-            prefill_overhead = overhead
+                captured = []
+                acc = 0
+                for running_tokens in all_shapes:
+                    if (
+                        captured
+                        and per_token_bytes * (acc + running_tokens) > target_reserve
+                    ):
+                        break
+                    captured.append(running_tokens)
+                    acc += running_tokens
+                overhead = int(per_token_bytes * acc)
+                logger.info(
+                    "TR_HYBRID cudagraph mem estimate: n_shapes=%d/%d Σtok=%d "
+                    "per_token=%.3fMB -> overhead=%.2fGB",
+                    len(captured),
+                    len(all_shapes),
+                    acc,
+                    per_token_bytes / (1 << 20),
+                    overhead / (1 << 30),
+                )
+                return overhead + prefill_overhead
         overhead = activation_bytes * 0.2
         # DSpark RAGGED captures one graph set PER q-bucket, so scale by the
         # number of captured buckets (the pool grows ~linearly with bucket
