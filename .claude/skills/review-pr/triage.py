@@ -328,7 +328,7 @@ FAMILIES = (
     # Family K (_rules_data K): REVIEW.md's checklist, asked of every PR that changes
     # anything but prose (a tests-only one too); a prose-only PR gets TEXT_ONLY's rows
     # instead (derive). Whether each check applies is the reviewer's.
-    Family("review-md", "K1 K2 K3 K4 K5 K6 K7 K8 K9 K10 K11", types=EVERY),
+    Family("review-md", "K1 K2 K3 K4 K5 K6 K7 K8 K9 K10 K11 K12 K13", types=EVERY),
 )
 
 
