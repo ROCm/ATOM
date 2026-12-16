@@ -88,8 +88,10 @@ def _response_mask_from_batch(batch: DataProto) -> Tensor | None:
 
 def _last_token_indices(attention_mask: Tensor) -> Tensor:
     """Return index of the last valid token per row (0-based)."""
-    lengths = attention_mask.long().sum(dim=-1)
-    return torch.clamp(lengths - 1, min=0)
+    # Prompt positions, left padding and filtered tokens can precede the
+    # response. Counts alone cannot locate its terminal reward.
+    columns = torch.arange(attention_mask.size(-1), device=attention_mask.device)
+    return torch.where(attention_mask.bool(), columns, 0).amax(dim=-1)
 
 
 def _scalar_rewards_to_token_rewards(rewards: Tensor, attention_mask: Tensor) -> Tensor:
@@ -101,8 +103,10 @@ def _scalar_rewards_to_token_rewards(rewards: Tensor, attention_mask: Tensor) ->
         rewards = rewards.squeeze(-1)
     out = torch.zeros(b, t, device=device, dtype=dtype)
     rows = torch.arange(b, device=device)
+    if t == 0:
+        return out
     last = _last_token_indices(attention_mask)
-    out[rows, last] = rewards.to(dtype=dtype)
+    out[rows, last] = rewards.masked_fill(~attention_mask.bool().any(dim=-1), 0)
     return out
 
 
@@ -113,22 +117,24 @@ def _gae_returns(
     gamma: float,
     lam: float,
 ) -> tuple[Tensor, Tensor]:
-    """Vectorized GAE-Lambda advantages and TD(lambda) returns."""
-    m = attention_mask.to(dtype=values.dtype)
-    next_values = torch.roll(values, shifts=-1, dims=-1)
-    lengths = attention_mask.long().sum(dim=-1)
-    batch_idx = torch.arange(values.shape[0], device=values.device)
-    next_values[batch_idx, lengths - 1] = 0.0
-
-    delta = token_rewards + gamma * next_values * m - values
-    b, seq = delta.shape
-    adv = torch.zeros_like(delta)
-    last_gae = torch.zeros(b, device=values.device, dtype=values.dtype)
+    """GAE-Lambda over valid response tokens, with zero terminal bootstrap."""
+    valid = attention_mask.bool()
+    b, seq = values.shape
+    next_value = values.new_zeros(b)
+    next_adv = values.new_zeros(b)
+    adv = torch.zeros_like(
+        token_rewards, dtype=torch.promote_types(values.dtype, token_rewards.dtype)
+    )
     for t in range(seq - 1, -1, -1):
-        last_gae = delta[:, t] + gamma * lam * m[:, t] * last_gae
-        adv[:, t] = last_gae
-    returns = adv + values
-    return adv * m, returns * m
+        # Prompt, padding and filtered columns neither contribute value nor
+        # advance the discount. The final valid token has no successor.
+        keep = valid[:, t]
+        value = values[:, t]
+        delta = token_rewards[:, t] + gamma * next_value - value
+        next_adv = torch.where(keep, delta + gamma * lam * next_adv, next_adv)
+        next_value = torch.where(keep, value, next_value)
+        adv[:, t] = torch.where(keep, next_adv, 0.0)
+    return adv, (adv + values).masked_fill(~valid, 0)
 
 
 def _apply_overlong_shaping(
@@ -380,16 +386,14 @@ def compute_reinforce_plus_plus_advantage(
 
     gamma = float(config.algorithm.ppo.discount)
 
-    # Scatter scalar rewards to last response token
-    token_rewards = _scalar_rewards_to_token_rewards(rewards, response_mask)
-
-    # Compute discounted returns by reverse iteration over response tokens
-    b, t = token_rewards.shape
-    returns = torch.zeros_like(token_rewards)
-    running = torch.zeros(b, device=token_rewards.device, dtype=token_rewards.dtype)
-    for step in range(t - 1, -1, -1):
-        running = token_rewards[:, step] + gamma * running * response_mask_f[:, step]
-        returns[:, step] = running
+    # Start with the terminal reward. A hole in the response (e.g. a
+    # filtered log-prob) neither receives a return nor advances the discount.
+    returns = rewards.new_zeros(response_mask.shape)
+    running = rewards
+    for step in range(response_mask.size(1) - 1, -1, -1):
+        valid = response_mask[:, step]
+        returns[:, step] = torch.where(valid, running, 0.0)
+        running = torch.where(valid, gamma * running, running)
 
     # Apply masked whitening (zero-mean, unit-var within response_mask)
     advantages = _masked_whiten(returns, response_mask_f, shift_mean=True)
@@ -643,19 +647,28 @@ def compute_remax_advantage(batch: DataProto, config: AtomRLConfig) -> DataProto
     """ReMax with reward baseline subtraction.
     (verl/trainer/ppo/core_algos.py L732-765, arxiv 2310.10505)
     """
-    rewards = _get_token_level_rewards(batch)
+    rewards = batch.tensors["rewards"]
     mask = _response_mask_from_batch(batch)
-    mask_f = mask.float() if mask is not None else torch.ones_like(rewards)
-
-    baselines = batch.tensors.get("reward_baselines")
-    if baselines is None:
-        baselines = torch.zeros(rewards.shape[0], device=rewards.device)
-    if baselines.dim() > 1:
-        baselines = baselines.squeeze(-1)
+    if rewards.dim() == 1:
+        rewards = rewards.unsqueeze(-1)
+    if mask is None:
+        mask = torch.ones_like(rewards, dtype=torch.bool)
+    else:
+        # Preserve the promotion from multiplying by the float response mask.
+        rewards = rewards.to(torch.promote_types(rewards.dtype, torch.float32))
 
     with torch.no_grad():
-        returns = (rewards * mask_f).flip(dims=[-1]).cumsum(dim=-1).flip(dims=[-1])
-        advantages = returns - baselines.unsqueeze(-1) * mask_f
+        # A scalar terminal reward contributes to every valid token, even
+        # when the rollout guard removed tokens inside the response.
+        if rewards.size(-1) == 1:
+            returns = rewards.expand_as(mask)
+        else:
+            valid_rewards = rewards.masked_fill(~mask, 0)
+            returns = valid_rewards.flip(-1).cumsum(-1).flip(-1)
+        returns = returns.masked_fill(~mask, 0)
+        baselines = batch.tensors.get("reward_baselines")
+        adjusted = returns if baselines is None else returns - baselines.reshape(-1, 1)
+        advantages = adjusted.masked_fill(~mask, 0)
 
     batch.tensors["advantages"] = advantages
     batch.tensors["returns"] = returns

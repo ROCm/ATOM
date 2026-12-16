@@ -114,11 +114,19 @@ class BaseEngine:
 
     def get_per_tensor_param(
         self,
+        **kwargs,
     ) -> tuple[Generator[tuple[str, torch.Tensor], None, None], dict | None]:
-        """Yield ``(name, tensor)`` pairs and an optional peft config dict."""
+        """Yield ``(name, tensor)`` pairs and an optional peft config dict.
+
+        Pipeline exporters can use sink_rank or consumer_ranks to avoid
+        forwarding stages to ranks that will only drain the iterator.
+        Other engines ignore these hints."""
         raise NotImplementedError
 
     _export_sizes: tuple[int, int] | None = None
+
+    def release_runtime_caches(self) -> None:
+        """Drop optional engine caches before the actor releases device memory."""
 
     def largest_export_tensor_bytes(self, keep_fp32: bool = False) -> int:
         """Bytes of the largest tensor ``get_per_tensor_param`` hands out, FP32

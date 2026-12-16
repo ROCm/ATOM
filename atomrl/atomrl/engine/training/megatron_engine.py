@@ -560,6 +560,11 @@ class _FusedTokenLogProb(torch.autograd.Function):
 class MegatronEngine(BaseEngine):
     """Megatron-Core GPTModel engine (Qwen3 dense/MoE, BF16, TP/PP/EP/DP)."""
 
+    def release_runtime_caches(self) -> None:
+        from atomrl.engine.training.megatron_base_engine import drop_rope_tables
+
+        drop_rope_tables()
+
     def largest_export_tensor_bytes(self, keep_fp32: bool = False) -> int:
         return self._recorded_export_tensor_bytes(keep_fp32)
 

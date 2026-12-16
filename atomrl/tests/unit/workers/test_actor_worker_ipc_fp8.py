@@ -63,6 +63,7 @@ def worker(monkeypatch):
     ]
     w = object.__new__(AtomActorWorker)
     w.rank = 0
+    w.world_size = 1
     w.config = SimpleNamespace()
     # main's double-buffered IPC sender accumulates into this; the real worker sets
     # it in __init__, which this fake bypasses.

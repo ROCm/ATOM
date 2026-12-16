@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import functools
 import gc
 import logging
 import os
@@ -113,6 +114,14 @@ def _whole_tensors(params):
 
     for name, param in params:
         yield name, param.full_tensor() if isinstance(param, DTensor) else param
+
+
+@functools.lru_cache(maxsize=1)
+def _warn_vram_fallback() -> None:
+    logger.warning(
+        "Cannot read driver VRAM usage. Falling back to mem_get_info, which "
+        "can report memory as free before the driver has cleared it."
+    )
 
 
 class AtomActorWorker(BaseWorker):
@@ -360,6 +369,36 @@ class AtomActorWorker(BaseWorker):
                         if is_dataclass(meg_cfg)
                         else dict(vars(meg_cfg))
                     )
+            native = backend in ("megatron_native", "megatron-native")
+            if not native:
+                ignored = [
+                    name
+                    for name in (
+                        "release_grads_between_updates",
+                        "skip_nonfinite_grad",
+                        "mask_nonfinite_rollout_logprobs",
+                        "ddp_bucket_size",
+                        "apply_rope_fusion",
+                        "bias_activation_fusion",
+                    )
+                    if meg_cfg.get(name)
+                ]
+                if ignored:
+                    logger.warning(
+                        "Ignoring %s for %s. These settings require megatron_native.",
+                        ", ".join(ignored),
+                        backend,
+                    )
+            overlap = meg_cfg.get("overlap_grad_reduce", False)
+            # Only native defers DDP synchronization until the last backward.
+            # Other loops can start reduction before all microbatches contribute.
+            if overlap and not native:
+                logger.warning(
+                    "Ignoring overlap_grad_reduce for %s: only megatron_native "
+                    "synchronizes on the last backward.",
+                    backend,
+                )
+                overlap = False
             r3_cfg = get_nested_config(self.config, "moe", "r3", default={}) or {}
             if not isinstance(r3_cfg, dict):
                 from dataclasses import asdict, is_dataclass
@@ -489,7 +528,22 @@ class AtomActorWorker(BaseWorker):
                 "use_distributed_optimizer": meg_cfg.get(
                     "use_distributed_optimizer", False
                 ),
-                "grad_reduce_in_fp32": meg_cfg.get("grad_reduce_in_fp32", False),
+                # Native has always reduced in FP32, even for a partial config.
+                "grad_reduce_in_fp32": meg_cfg.get("grad_reduce_in_fp32", native),
+                "reference_weights_on_cpu": meg_cfg.get(
+                    "reference_weights_on_cpu", False
+                ),
+                "release_grads_between_updates": meg_cfg.get(
+                    "release_grads_between_updates", False
+                ),
+                "skip_nonfinite_grad": meg_cfg.get("skip_nonfinite_grad", False),
+                "mask_nonfinite_rollout_logprobs": meg_cfg.get(
+                    "mask_nonfinite_rollout_logprobs", False
+                ),
+                "ddp_bucket_size": meg_cfg.get("ddp_bucket_size"),
+                "overlap_grad_reduce": overlap,
+                "apply_rope_fusion": meg_cfg.get("apply_rope_fusion", False),
+                "bias_activation_fusion": meg_cfg.get("bias_activation_fusion", False),
                 "attention_softmax_in_fp32": meg_cfg.get(
                     "attention_softmax_in_fp32", False
                 ),
@@ -840,7 +894,19 @@ class AtomActorWorker(BaseWorker):
             torch.cuda.reset_peak_memory_stats()
         return True
 
-    def free_cached_memory(self) -> dict[str, float]:
+    def atom_export_size(self) -> int | None:
+        """Bound the ATOM sender bucket without consuming the export."""
+        try:
+            return self._engine.largest_export_tensor_bytes(
+                os.environ.get("ATOMRL_SYNC_FP32") == "1"
+            )
+        except (NotImplementedError, RuntimeError):
+            # Without a size bound, wait for the complete allocator release.
+            return None
+
+    def free_cached_memory(
+        self, need_free_bytes: float | None = None, drain: bool = False
+    ) -> dict[str, float]:
         """Give the allocator's unused cached segments back to the driver.
 
         FSDP2 sharding frees the pre-shard full-precision weights, but they stay
@@ -848,16 +914,126 @@ class AtomActorWorker(BaseWorker):
         ``empty_cache()``. A colocated rollout engine that budgets its KV cache
         from ``mem_get_info`` sees that cache as occupied, so it has to be
         returned before the engine is created.
+
+        By default this waits until the driver has cleared all of it. With
+        ``need_free_bytes`` it returns as soon as the device has that much free
+        -- what the rollout allocates next -- and leaves the rest clearing;
+        ``drain`` then waits until the driver has cleared everything released
+        since, before an allocation that needs it all.
         """
         if not torch.cuda.is_available():
             return {"reserved_before_bytes": 0.0, "reserved_after_bytes": 0.0}
         before = float(torch.cuda.memory_reserved())
+        used_before = self._device_vram_used()
+        free_before, total = (float(x) for x in torch.cuda.mem_get_info())
+        if used_before is not None and not drain:
+            self._vram_count_offset = used_before - (total - free_before)
+        if self._engine is not None:
+            self._engine.release_runtime_caches()
         gc.collect()
         torch.cuda.empty_cache()
+        after = float(torch.cuda.memory_reserved())
+        if drain and getattr(self, "_vram_count_offset", None) is not None:
+            wait_s, timed_out = self._wait_until_cleared(free_before, before - after)
+        elif after >= before and not drain:
+            # There are no newly released segments to wait for. A KV wake
+            # still drains earlier releases, even if this call freed nothing.
+            wait_s, timed_out = 0.0, False
+        else:
+            wait_s, timed_out = self._wait_until_free(
+                used_before, free_before, before - after, need_free_bytes
+            )
         return {
             "reserved_before_bytes": before,
-            "reserved_after_bytes": float(torch.cuda.memory_reserved()),
+            "reserved_after_bytes": after,
+            "free_wait_s": wait_s,
+            "free_wait_timed_out": timed_out,
         }
+
+    @staticmethod
+    @functools.lru_cache(maxsize=16)
+    def _vram_counter_path(device: int) -> str:
+        p = torch.cuda.get_device_properties(device)
+        bdf = f"{p.pci_domain_id:04x}:{p.pci_bus_id:02x}:{p.pci_device_id:02x}.0"
+        return f"/sys/bus/pci/devices/{bdf}/mem_info_vram_used"
+
+    @staticmethod
+    def _device_vram_used() -> float | None:
+        """Read the current count each time. Only the PCI path is stable."""
+        try:
+            path = AtomActorWorker._vram_counter_path(torch.cuda.current_device())
+            with open(path) as f:
+                return float(f.read())
+        except (AttributeError, OSError, RuntimeError, ValueError):
+            return None
+
+    @classmethod
+    def _wait_until_free(
+        cls,
+        used_before: float | None,
+        free_before: float,
+        released: float,
+        need_free_bytes: float | None = None,
+        timeout_s: float = 30.0,
+    ) -> tuple[float, bool]:
+        """Wait until the driver counts the ``released`` bytes as free again,
+        or, given ``need_free_bytes``, until the device has that much free.
+
+        The runtime can report free memory before the driver finishes
+        clearing it. Allocating rollout weights too early can evict peer-mapped
+        RCCL buffers and stall subsequent collectives.
+        """
+
+        def freed() -> bool:
+            used = cls._device_vram_used()
+            if used is not None and used_before is not None:
+                if (
+                    need_free_bytes is not None
+                    and torch.cuda.mem_get_info()[1] - used >= need_free_bytes
+                ):
+                    return True
+                return used <= used_before - released + (2 << 30)
+            _warn_vram_fallback()
+            free, total = torch.cuda.mem_get_info()
+            target = min(total, free_before + released - (1 << 30))
+            if need_free_bytes is not None:
+                target = min(target, need_free_bytes)
+            return free >= target
+
+        start = time.monotonic()
+        while not freed():
+            elapsed = time.monotonic() - start
+            if elapsed >= timeout_s:
+                return elapsed, True
+            time.sleep(0.1)
+        return time.monotonic() - start, False
+
+    def _wait_until_cleared(
+        self, free_before: float, released: float, timeout_s: float = 30.0
+    ) -> tuple[float, bool]:
+        """Wait until the driver has cleared everything this device released.
+
+        The runtime counts released memory free at once and the driver's used
+        count drops only as it clears it. The gap
+        between the two, beyond the one measured before the last release, is
+        what is still being cleared.
+        """
+
+        def cleared() -> bool:
+            used = self._device_vram_used()
+            free, total = torch.cuda.mem_get_info()
+            if used is None:
+                _warn_vram_fallback()
+                return free >= min(total, free_before + released - (1 << 30))
+            return used - (total - free) <= self._vram_count_offset + (1 << 30)
+
+        start = time.monotonic()
+        while not cleared():
+            elapsed = time.monotonic() - start
+            if elapsed >= timeout_s:
+                return elapsed, True
+            time.sleep(0.05)
+        return time.monotonic() - start, False
 
     def get_memory_stats(self) -> dict[str, float]:
         """Return current-step peak memory counters for this actor rank."""
@@ -1088,9 +1264,15 @@ class AtomActorWorker(BaseWorker):
         # exp() of a log-ratio: clamp so a pathological sequence cannot turn the
         # whole metric into inf and hide the rest.
         w = torch.exp(delta.clamp(-10.0, 10.0))
-        seq_delta = delta.sum(dim=-1).clamp(-10.0, 10.0)
-        w_seq = torch.exp(seq_delta)
-        n_seq = float(delta.shape[0])
+        # FSDP2 pads uneven microbatch counts with fully masked rows. They
+        # contribute neither a sequence observation nor a squared deviation.
+        valid_seq = mask.bool().any(dim=-1)
+        seq_delta = delta.sum(dim=-1).masked_fill(~valid_seq, 0.0)
+        w_seq = torch.exp(seq_delta.clamp(-10.0, 10.0))
+        # Read the total and count together to keep one device synchronization.
+        seq_sum, n_seq = torch.stack(
+            ((w_seq - 1.0).square().sum(), valid_seq.sum())
+        ).tolist()
         return {
             # mean |delta|: the magnitude that the signed mean cancels away
             "mismatch_abs_sum": float(delta.abs().sum()),
@@ -1099,7 +1281,7 @@ class AtomActorWorker(BaseWorker):
             # second moment of the token-level IS weight: predicts gradient variance
             "mismatch_chi2_tok_sum": float((((w - 1.0) ** 2) * mask).sum()),
             # same at sequence level, where TIS actually clips
-            "mismatch_chi2_seq_sum": float(((w_seq - 1.0) ** 2).sum()),
+            "mismatch_chi2_seq_sum": seq_sum,
             "mismatch_seq_n": n_seq,
             # tail mass: the population driving the divergence (expert flips)
             "mismatch_tail_sum": float(((delta.abs() > 0.1).float() * mask).sum()),
@@ -1148,9 +1330,10 @@ class AtomActorWorker(BaseWorker):
     def rdma_preflight(self, interface: str, hca: str) -> dict[str, Any]:
         from pathlib import Path
 
+        from atomrl.utils.ib_devices import ib_devices_matching
+
         uverbs = sorted(Path("/dev/infiniband").glob("uverbs*"))
-        hca_path = Path("/sys/class/infiniband") / hca
-        if not uverbs or not hca_path.exists():
+        if not uverbs or not ib_devices_matching(hca):
             raise RuntimeError(
                 f"RDMA unavailable in actor container: uverbs={uverbs}, hca={hca}"
             )
@@ -1218,14 +1401,23 @@ class AtomActorWorker(BaseWorker):
             raise RuntimeError("init_model() must be called before RDMA weight sync")
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
-        params, _ = self._engine.get_per_tensor_param()
+        # Only rank zero sends, so only it needs the whole model: an engine that
+        # streams it across PP stages (megatron_native) sends the stages there
+        # alone instead of to every rank.
+        params, _ = self._engine.get_per_tensor_param(sink_rank=0)
         params = _whole_tensors(params)
         if self.rank != 0:
-            # Consume the conversion iterator on every rank: Megatron's TP/EP
-            # collectives and FSDP2's all-gathers run as it advances.
+            # All ranks must participate in TP/EP gathers and FSDP2 all-gathers.
             for _ in params:
                 pass
             return {"writer": False}
+        return self._broadcast_weights_rdma(
+            params, version, bucket_size_mb, fp8_quantize, integrity_check
+        )
+
+    def _broadcast_weights_rdma(
+        self, params, version, bucket_size_mb, fp8_quantize, integrity_check
+    ) -> dict[str, Any]:
 
         group = getattr(self, "_rdma_weight_group", None)
         if group is None:
@@ -1638,7 +1830,9 @@ class AtomActorWorker(BaseWorker):
         -- the same order VLLMReplicaManager used to build the engine's
         ``CUDA_VISIBLE_DEVICES``, so each actor talks to the worker sitting on
         its own GPU. Every worker receives the full tensors; vLLM's weight
-        loaders take their own slice.
+        loaders take their own slice. An ATOM replica has only the rank-0 socket
+        and copies each bucket to its other GPUs, so there only local rank 0
+        sends.
 
         Returns a dict of sync-only timing and peak-memory metrics. The trainer
         aggregates the max across ranks.
@@ -1658,20 +1852,23 @@ class AtomActorWorker(BaseWorker):
         )
 
         job_id = ray.get_runtime_context().get_job_id()
-        rollout_tp = max(
-            1,
-            int(
+        is_atom = (
+            str(
                 get_nested_config(
-                    self.config,
-                    "policy",
-                    "generation",
-                    "vllm_cfg",
-                    "tensor_parallel_size",
-                    default=1,
+                    self.config, "policy", "generation_backend", default=""
                 )
-                or 1
-            ),
+            ).lower()
+            == "atom"
         )
+        section = "atom_cfg" if is_atom else "vllm_cfg"
+        path = ("policy", "generation", section)
+        tp = get_nested_config(self.config, *path, "tensor_parallel_size", default=1)
+        if is_atom:
+            # The replica manager applies engine_kwargs last.
+            tp = get_nested_config(
+                self.config, *path, "engine_kwargs", "tensor_parallel_size", default=tp
+            )
+        rollout_tp = max(1, int(tp or 1))
         replica_rank = self.rank // rollout_tp
         local_rank = self.rank % rollout_tp
         handle = (
@@ -1696,28 +1893,46 @@ class AtomActorWorker(BaseWorker):
             # The training-peak cache is already back: the trainer calls
             # free_cached_memory on every actor before this send.
 
-        is_atom = (
-            str(
-                get_nested_config(
-                    self.config,
-                    "policy",
-                    "generation_backend",
-                    default="",
-                )
-                or ""
-            )
-            == "atom"
-        )
         # Expert stacks load as one copy per stack instead of vLLM's per-expert
         # loader; only vLLM's receiver understands the stacked names.
         stack_experts = (
             not is_atom
             and os.environ.get("ATOMRL_WEIGHT_SYNC_STACK_EXPERTS", "1") != "0"
         )
+        # An ATOM replica only reads the export on its first rank.
+        consumers = (
+            frozenset(range(0, self.world_size, rollout_tp)) if is_atom else None
+        )
         params, _ = self._engine.get_per_tensor_param(
-            stack_experts=stack_experts, stage_on_gpu=False
+            stack_experts=stack_experts, stage_on_gpu=False, consumer_ranks=consumers
         )
         gather_s = 0.0
+
+        def _gather_ipc_tensor(param):
+            # CPU-offloaded shards must reach the mesh device on every rank,
+            # including those that only participate in the all-gather.
+            if not isinstance(param, DTensor):
+                return param
+            if param.device.type != param.device_mesh.device_type:
+                param = param.to("cuda", non_blocking=True)
+            return param.full_tensor()
+
+        if is_atom and local_rank != 0:
+            # ATOM listens on its replica's rank-0 socket only and copies each
+            # bucket to the replica's other GPUs itself. The export still has to
+            # be drained: its gathers are collectives the sending rank waits on.
+            t0 = time.perf_counter()
+            for _name, param in params:
+                _gather_ipc_tensor(param)
+            gather_s = time.perf_counter() - t0
+            peak = torch.cuda.max_memory_allocated() if torch.cuda.is_available() else 0
+            return {
+                "gather_s": gather_s,
+                "send_s": 0.0,
+                "total_s": gather_s,
+                "peak_alloc_gb": peak / gb,
+                "peak_extra_gb": max(0.0, peak - alloc0) / gb,
+            }
 
         def _gen():
             nonlocal gather_s
@@ -1728,13 +1943,7 @@ class AtomActorWorker(BaseWorker):
                     name, param = next(it)
                 except StopIteration:
                     break
-                if isinstance(param, DTensor):
-                    if param.device.type != param.device_mesh.device_type:
-                        param = param.to("cuda", non_blocking=True)
-                    full = param.full_tensor()
-                else:
-                    full = param
-                full = full.detach()
+                full = _gather_ipc_tensor(param).detach()
                 if full.dtype == torch.float32 and not keep_fp32:
                     full = full.to(torch.bfloat16)
                 if not full.is_cuda:
