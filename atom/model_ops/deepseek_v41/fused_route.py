@@ -21,7 +21,7 @@ After the gate GEMM, a V4.1 MoE layer routes in up to three launches:
 row helper the separate kernels run too (`triton_mm_topk._route_scores` and
 `_v4_topk`, `eplb._eplb_map_ids`, `shared_expert_dispatch._to_dispatch_ids`);
 ids, weights and load counts are bit for bit those of the three launches
-(tests/model_ops/test_fused_route_gpu.py).
+(tests/gpu/model_ops/test_fused_route.py).
 
 V4.1 only: 384 experts, in the tie order of aiter's wave64 kernel.
 `FusedRoute.for_layer` builds one where the layer's routing is the one the
