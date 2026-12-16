@@ -353,8 +353,8 @@ class MoRIIOConnector(KVConnectorBase):
         ``self.num_k_chunks`` marks the K/V boundary.
 
         A backend with no per-layer block caches (DeepSeek-V4) publishes its
-        storage only as ``transfer_tensors`` regions, and an MHA pool whose PAGE
-        regions reach beyond its K and V (MiniMax-M3) would lose the rest; both
+        storage only as ``transfer_tensors`` regions, and MiniMax-M3's MHA pool,
+        whose PAGE regions reach beyond its K and V, would lose the rest; both
         are registered as regions instead, see :meth:`_register_regions`. Any
         other pool with such a region is refused, see :func:`_moves_as_regions`.
         """
@@ -2534,17 +2534,23 @@ class _PostFailed:
 
 _POST_FAILED = _PostFailed()
 
+# The `PageUnitSpec.field`s beside K and V of the one MHA pool run over MoRIIO
+# region mode: MiniMax-M3's SHUFFLE fp8 scale planes and its indexer keys.
+_REGION_MHA_FIELDS = frozenset({"k_scale", "v_scale", "index"})
+
 
 def _moves_as_regions(kv_caches: dict[str, Any], transfer_tensors: Any) -> bool:
     """Whether the pool registers as regions rather than layer by layer.
 
     The per-layer path moves each paged layer's K and V, and per-request state
     by slot, so a PAGE region that starts at no layer's K or V would be left
-    behind: MiniMax-M3's fp8 scales and indexer keys, a GDN hybrid's fp8
-    scales, a sparse MLA indexer cache. An all-MHA pool then moves as regions;
-    any other pool is refused, as region mode moves no per-request state and
-    MLA keeps the per-layer path. A pool with no paged layers has only its
-    regions.
+    behind: MiniMax-M3's fp8 scales and indexer keys, a plain fp8 MHA model's
+    SHUFFLE scales, a GDN hybrid's fp8 scales, a sparse MLA indexer cache.
+    Region mode has been run for MHA only on MiniMax-M3's layout, so an all-MHA
+    pool moves as regions when what K and V leave is exactly
+    `_REGION_MHA_FIELDS`; any other pool is refused, as region mode moves no
+    per-request state and MLA keeps the per-layer path. A pool with no paged
+    layers has only its regions.
     """
     paged = [
         c for c in kv_caches.values() if not getattr(c, "per_request_state", False)
@@ -2557,18 +2563,32 @@ def _moves_as_regions(kv_caches: dict[str, Any], transfer_tensors: Any) -> bool:
         t.data_ptr() for c in paged for t in (c.k_cache, c.v_cache) if t is not None
     }
     unmoved = [
-        r.semantic_role or f"region {i}"
-        for i, r in enumerate(transfer_tensors.block_regions)
-        if r.base_addr not in moved
+        (p.region.semantic_role or f"region {i}", getattr(p.unit_spec, "field", None))
+        for i, p in enumerate(transfer_tensors.pages)
+        if p.region.base_addr not in moved
     ]
     if not unmoved:
         return False
-    if len(paged) == len(kv_caches) and all(c.v_cache is not None for c in paged):
+    if len(paged) != len(kv_caches) or any(c.v_cache is None for c in paged):
+        raise NotImplementedError(
+            f"MoRIIO cannot move {len(unmoved)} of this model's PAGE regions, "
+            f"e.g. {unmoved[0][0]}: a model with MLA layers or per-request state "
+            "moves layer by layer, which carries only K and V"
+        )
+    fields = {field for _, field in unmoved}
+    if fields == _REGION_MHA_FIELDS:
         return True
+    role = next(
+        (role for role, field in unmoved if field not in _REGION_MHA_FIELDS),
+        unmoved[0][0],
+    )
     raise NotImplementedError(
         f"MoRIIO cannot move {len(unmoved)} of this model's PAGE regions, e.g. "
-        f"{unmoved[0]}: a model with MLA layers or per-request state moves "
-        "layer by layer, which carries only K and V"
+        f"{role} (fields {sorted(map(str, fields))}): layer by layer carries "
+        "only K and V, and region mode has been run for MHA only on "
+        f"MiniMax-M3's {sorted(_REGION_MHA_FIELDS)}. Serve a KV cache without "
+        "them (e.g. --kv_cache_dtype bf16), or validate this layout over "
+        "moriio_mode=write and admit it in _moves_as_regions"
     )
 
 

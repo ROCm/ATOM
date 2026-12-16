@@ -305,6 +305,13 @@ class ConnectorSourceTest(unittest.TestCase):
         self.assertLess(route, body.index("self._register_regions(transfer_tensors)"))
         self.assertLess(route, body.index("chunk_tensor_for_rdma("))
 
+    def test_a_read_mode_consumer_refuses_regions_before_registering(self):
+        body = self.segment("_register_regions")
+        # A MiniMax-M3 decode left at the default read mode stops at startup.
+        refusal = body.index('self.transfer_mode != "write"')
+        self.assertIn("moriio_mode=write", body[refusal:])
+        self.assertLess(refusal, body.index("register_local_buffer("))
+
     def test_state_is_checked_before_any_block_is_written(self):
         body = self.segment("_write_blocks")
         self.assertLess(
@@ -1735,8 +1742,16 @@ class MovesAsRegionsTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        (fields,) = [
+            n
+            for n in ast.parse(CONNECTOR.read_text()).body
+            if ast.unparse(n).startswith("_REGION_MHA_FIELDS = ")
+        ]
+        namespace = {"Any": object}
+        code = compile(ast.Module([fields], []), str(CONNECTOR), "exec")
+        exec(code, namespace)  # noqa: S102
         cls.regions = staticmethod(
-            load_function(CONNECTOR, "_moves_as_regions", {"Any": object})
+            load_function(CONNECTOR, "_moves_as_regions", namespace)
         )
 
     @staticmethod
@@ -1751,19 +1766,62 @@ class MovesAsRegionsTest(unittest.TestCase):
         return types.SimpleNamespace(k_cache=tensor(k), v_cache=tensor(v), **extra)
 
     @staticmethod
-    def tensors(*addrs):
+    def tensors(*addrs, **fields):
+        """PAGE units at `addrs`, with no unit spec, then at each of `fields`'
+        addresses with that `PageUnitSpec.field`, e.g. `index=[500]`."""
         import types
 
-        return types.SimpleNamespace(
-            block_regions=tuple(
-                types.SimpleNamespace(base_addr=a, semantic_role=f"plane_{a}")
-                for a in addrs
+        def page(addr, field=None):
+            return types.SimpleNamespace(
+                region=types.SimpleNamespace(
+                    base_addr=addr, semantic_role=f"plane_{addr}"
+                ),
+                unit_spec=None if field is None else types.SimpleNamespace(field=field),
             )
+
+        return types.SimpleNamespace(
+            pages=tuple(page(a) for a in addrs)
+            + tuple(page(a, f) for f, at in fields.items() for a in at)
         )
 
-    def test_mha_with_scale_and_index_planes_moves_as_regions(self):
+    def test_minimax_m3_layout_moves_as_regions(self):
+        # Two layers' K and V, their fp8 scales, one sparse layer's indexer keys.
         caches = {"l0": self.cache(100, 200), "l1": self.cache(300, 400)}
-        self.assertTrue(self.regions(caches, self.tensors(100, 200, 300, 400, 500)))
+        tensors = self.tensors(
+            100, 200, 300, 400, k_scale=[501, 503], v_scale=[502, 504], index=[600]
+        )
+        self.assertTrue(self.regions(caches, tensors))
+
+    def test_plain_fp8_mha_scale_planes_are_refused_with_the_remedy(self):
+        # Any other fp8 SHUFFLE pool: region mode was never run on it.
+        caches = {"l0": self.cache(100, 200), "l1": self.cache(300, 400)}
+        tensors = self.tensors(
+            100, 200, 300, 400, k_scale=[501, 503], v_scale=[502, 504]
+        )
+        with self.assertRaisesRegex(
+            NotImplementedError, r"plane_501.*--kv_cache_dtype bf16.*moriio_mode=write"
+        ):
+            self.regions(caches, tensors)
+
+    def test_mha_indexer_keys_without_scale_planes_are_refused(self):
+        caches = {"l0": self.cache(100, 200)}
+        with self.assertRaisesRegex(NotImplementedError, "plane_600"):
+            self.regions(caches, self.tensors(100, 200, index=[600]))
+
+    def test_mha_with_an_unknown_plane_beside_m3_fields_is_refused(self):
+        caches = {"l0": self.cache(100, 200)}
+        tensors = self.tensors(100, 200, 700, k_scale=[501], v_scale=[502], index=[600])
+        with self.assertRaisesRegex(NotImplementedError, "plane_700"):
+            self.regions(caches, tensors)
+
+    def test_second_mha_geometry_with_scale_planes_is_refused(self):
+        # MiMo-V2-Flash: two head counts in one block space, each with scales.
+        caches = {"full": self.cache(100, 200), "swa": self.cache(300, 400)}
+        tensors = self.tensors(
+            100, 200, 300, 400, k_scale=[501, 503], v_scale=[502, 504]
+        )
+        with self.assertRaises(NotImplementedError):
+            self.regions(caches, tensors)
 
     def test_mha_whose_pages_are_its_k_and_v_keeps_the_block_path(self):
         caches = {"l0": self.cache(100, 200), "l1": self.cache(300, 400)}
@@ -1777,6 +1835,8 @@ class MovesAsRegionsTest(unittest.TestCase):
         caches = {"l0": self.cache(100, None)}
         with self.assertRaisesRegex(NotImplementedError, "plane_500"):
             self.regions(caches, self.tensors(100, 500))
+        with self.assertRaisesRegex(NotImplementedError, "MLA layers"):
+            self.regions(caches, self.tensors(100, 500, index=[500]))
 
     def test_per_request_state_beside_kv_pages_keeps_the_block_path(self):
         caches = {
