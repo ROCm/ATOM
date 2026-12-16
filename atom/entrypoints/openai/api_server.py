@@ -170,6 +170,7 @@ from .serving_anthropic import (
 )
 from .serving_chat import (
     MAX_STOP_CHARS,
+    _tool_parser_for_request,
     build_chat_response,
     build_chat_response_multi,
     normalize_chat_tools,
@@ -312,12 +313,13 @@ def delivered_text(token_ids) -> str:
     return synthetic_token_text * len(token_ids)
 
 
-def stops_on_the_answer(channel: ReasoningChannel, sampling_params, tools):
+def stops_on_the_answer(channel: ReasoningChannel, sampling_params, parser_cls):
     """``channel`` reading the client's stop strings on the answer's text,
     taken off ``sampling_params`` so the engine does not match them over the
-    whole output, reasoning included. A stop holding a special token stays
-    with the engine: decoding hides that token from the text. After any
-    structured-output check, which refuses a schema with stops."""
+    whole output, reasoning included, up to where ``parser_cls``, the tool
+    parser the route runs, takes the stream. A stop holding a special token
+    stays with the engine: decoding hides that token from the text. After
+    any structured-output check, which refuses a schema with stops."""
     stops = sampling_params.stop_strings
     if not stops:
         return channel
@@ -335,7 +337,7 @@ def stops_on_the_answer(channel: ReasoningChannel, sampling_params, tools):
     return replace(
         channel,
         stops=tuple(s for s in stops if s not in hidden),
-        tool_openers=tool_call_openers(tool_call_parser_cls, tools),
+        tool_openers=tool_call_openers(parser_cls),
     )
 
 
@@ -3043,7 +3045,11 @@ async def _chat_completions(
             _reasoning, schema, bool(strict_schemas)
         )
         # Stop strings end the answer, not the reasoning.
-        _reasoning = stops_on_the_answer(_reasoning, sampling_params, request.tools)
+        _reasoning = stops_on_the_answer(
+            _reasoning,
+            sampling_params,
+            _tool_parser_for_request(tool_call_parser_cls, request.tools),
+        )
 
         # Streaming
         if request.stream:
@@ -3715,7 +3721,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
         channel = stops_on_the_answer(
             reasoning_channel(starts_in_reasoning, template_kwargs=merged_kwargs),
             sampling_params,
-            anthropic_to_openai_tools(request.tools),
+            tool_call_parser_cls,  # the parser this route runs, tools or not
         )
 
         if request.stream:
@@ -4163,7 +4169,9 @@ async def responses_create(raw_request: Request):
 
         _reasoning = structured_response_channel(_reasoning, schema)
         # Stop strings end the answer, not the reasoning.
-        _reasoning = stops_on_the_answer(_reasoning, sampling_params, openai_tools)
+        _reasoning = stops_on_the_answer(
+            _reasoning, sampling_params, tool_call_parser_cls
+        )
 
         if request.stream:
             seq_id, stream_collector, input_tokens = await setup_streaming_request(

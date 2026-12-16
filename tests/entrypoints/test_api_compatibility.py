@@ -1214,12 +1214,16 @@ def test_stop_strings_end_the_answer_on_messages_and_responses(
     before the first one, the request ends there and the engine is not given
     the stops."""
     from atom.entrypoints.openai.reasoning import ReasoningChannel
+    from atom.entrypoints.openai.tool_parser.qwen3_tool_parser import QwenXmlParser
 
     monkeypatch.setattr(
         api_server,
         "reasoning_channel",
         lambda *a, **k: ReasoningChannel(starts_open=True),
     )
+    # These routes run their tool parser with or without tools: the stops end
+    # where it takes the stream.
+    monkeypatch.setattr(api_server, "tool_call_parser_cls", QwenXmlParser)
     seen = {}
     output = "say </block>.</think><block>no</block> tail"
 
@@ -1279,5 +1283,6 @@ def test_stop_strings_end_the_answer_on_messages_and_responses(
             )
             ending = [result["status"]]
         assert seen["engine"] is None and seen["reader"].stops == ("</block>",)
+        assert "<tool_call>" in seen["reader"].tool_openers
     assert text == "<block>no"
     assert ending == (["stop_sequence"] if "messages" in path else ["completed"])

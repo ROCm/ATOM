@@ -1078,7 +1078,7 @@ class TestStopStringsEndTheAnswer:
 
         tools = [{"type": "function", "function": {"name": "f", "parameters": {}}}]
         channel = ReasoningChannel(
-            stops=("x",), tool_openers=tool_call_openers(QwenXmlParser, tools)
+            stops=("x",), tool_openers=tool_call_openers(QwenXmlParser)
         )
         chunks = ("a", " <", "x", "more")
 

@@ -102,12 +102,11 @@ def _tool_parser_for_request(parser_cls, tools):
     return parser_cls if consumes_channel_framing else None
 
 
-def tool_call_openers(parser_cls, tools) -> tuple[str, ...]:
-    """The markers that hand this request's stream to its tool parser."""
-    parser = _tool_parser_for_request(parser_cls, tools)
-    if parser is None:
+def tool_call_openers(parser_cls) -> tuple[str, ...]:
+    """The markers that hand a stream to the tool parser ``parser_cls``."""
+    if parser_cls is None:
         return ()
-    return tuple(m for m in parser.START_MARKERS if parser.opens_region(m))
+    return tuple(m for m in parser_cls.START_MARKERS if parser_cls.opens_region(m))
 
 
 # The answer's last characters are held for as long as a stop could be, and
