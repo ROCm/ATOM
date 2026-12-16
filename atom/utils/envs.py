@@ -324,9 +324,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Queue-aware eviction (off by default): a free cached KV block or a PAGE
     # state checkpoint whose hash is in a waiting request's prompt chain is spent only
     # after every other evictable one, and then from the request furthest back
-    # in the queue first. Under FIFO admission plain LRU evicts the queue head's
-    # prefix first -- it was released longest ago -- which is exactly the one
-    # needed next. Order only: nothing is pinned, so admission fit is unchanged.
+    # in the queue first (a checkpoint store's many-block take can still reach
+    # claimed blocks while an unclaimed image survives, as on main). Under FIFO
+    # admission plain LRU evicts the queue head's prefix first -- it was
+    # released longest ago -- which is exactly the one needed next. Order only:
+    # nothing is pinned, so admission fit is unchanged.
     "ATOM_SCHED_RETAIN_WAITING_PREFIX": lambda: _flag_env(
         "ATOM_SCHED_RETAIN_WAITING_PREFIX", "0"
     ),
