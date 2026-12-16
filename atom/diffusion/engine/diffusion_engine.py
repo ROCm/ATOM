@@ -9,6 +9,7 @@ immediately. One job in flight per replica -- the resident DiT plus activations
 own the GPU -- and admission *rejects* past the queue cap rather than queueing.
 """
 
+import contextlib
 import logging
 import queue
 import threading
@@ -101,11 +102,9 @@ class DiffusionEngine:
         outputs = getattr(self.manager, "outputs", None)
         if outputs is None:
             return
-        try:
+        # A failed wake-up only costs the existing polling delay.
+        with contextlib.suppress(queue.Full):
             outputs.put_nowait(_WAKE)
-        except Exception:  # noqa: BLE001, S110
-            # A failed wake-up only costs the existing polling delay.
-            pass
 
     def get(self, job_id: str) -> DiffusionJob | None:
         with self._lock:

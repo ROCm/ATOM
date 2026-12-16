@@ -123,8 +123,10 @@ def route_vae_attention_to_aiter(vae) -> bool:
         return True
     try:
         from aiter import flash_attn_func
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("aiter flash_attn_func unavailable (%s); VAE keeps SDPA", exc)
+    except Exception as exc:
+        logger.warning(
+            "aiter flash_attn_func unavailable (%s); VAE keeps SDPA", exc, exc_info=True
+        )
         return False
     seen: set = set()
 

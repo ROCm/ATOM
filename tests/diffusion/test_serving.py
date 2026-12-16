@@ -853,3 +853,11 @@ def test_submit_wakes_the_dispatch_loop(monkeypatch):
         assert engine.manager.sent[0].job_id == job.job_id
     finally:
         engine.close()
+
+
+def test_a_full_output_queue_does_not_stop_a_submit():
+    engine = make_engine()
+    engine.manager.outputs = queue.Queue(maxsize=1)
+    engine.manager.outputs.put_nowait(object())
+    job = engine.submit(make_job())
+    assert engine.get(job.job_id) is job

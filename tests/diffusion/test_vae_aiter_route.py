@@ -6,6 +6,7 @@
 aiter, and that every other call reaches the checkpoint's own function with
 its arguments unchanged."""
 
+import logging
 import sys
 import types
 
@@ -122,3 +123,24 @@ def test_without_an_attention_module_the_vae_keeps_its_own():
 
     Lonely.__module__ = "no_such_h3_vae.model"
     assert route_vae_attention_to_aiter(Lonely()) is False
+
+
+def test_unimportable_aiter_keeps_sdpa_and_logs_the_traceback(bundle, monkeypatch):
+    vae, attention, _ = bundle
+    original = attention.flash_attn
+    monkeypatch.setitem(sys.modules, "aiter", None)
+    records = []
+    handler = logging.Handler(logging.WARNING)
+    handler.emit = records.append
+    log = logging.getLogger(route_vae_attention_to_aiter.__module__)
+    log.addHandler(handler)
+    try:
+        assert route_vae_attention_to_aiter(vae) is False
+    finally:
+        log.removeHandler(handler)
+    assert attention.flash_attn is original
+    assert [
+        r
+        for r in records
+        if "flash_attn_func unavailable" in r.getMessage() and r.exc_info
+    ]
