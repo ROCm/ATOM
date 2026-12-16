@@ -256,7 +256,7 @@ def test_prefill_capture_only_warms_and_records_admitted_buckets(
     runner = SimpleNamespace(
         rank=1,
         attn_metadata_builder=SimpleNamespace(
-            budget_prefill_token_graphs=True,
+            guard_prefill_token_graphs=True,
             build_for_token_graph_capture=lambda rows: (rows,),
         ),
         _prefill_token_graph_sizes=lambda: [1024, 256],
