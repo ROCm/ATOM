@@ -628,3 +628,15 @@ def test_multimodal_chat_keeps_tool_call_arguments(server, monkeypatch):
     call = {"id": "c1", "type": "function", "function": {"name": "f", "arguments": raw}}
     _chat(messages=[*_history(call), image])
     assert seen[1]["tool_calls"][0]["function"]["arguments"] == raw
+
+
+def test_chat_stop_strings_with_a_schema_are_still_refused(server):
+    """The structured-output check reads the stops before the route moves
+    them off the engine's parameters: a schema with a stop stays a 400."""
+    schema = {"type": "json_schema", "json_schema": {"name": "o", "schema": {}}}
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as refused:
+        _chat(messages=[USER], stop=["}"], response_format=schema)
+    assert refused.value.status_code == 400
+    assert "custom stop strings" in refused.value.detail
