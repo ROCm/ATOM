@@ -335,7 +335,11 @@ def test_a_scaled_transparent_page_reads_as_composited_first():
     the others' white) it reads as the page composited first. Whether the
     transparency is a palette's, a gray or bilevel key, or an alpha band,
     near zero or at it."""
-    from atom.multimodal.media.image import over_white as _rgb
+
+    def _rgb(rgba):  # over white
+        white = Image.new("RGB", rgba.size, (255, 255, 255))
+        white.paste(rgba, mask=rgba)
+        return white
 
     page = Image.new("P", (100, 9000), 0)  # 0 transparent, over blue; 1 black
     page.putpalette([0, 128, 255, 0, 0, 0])

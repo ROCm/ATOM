@@ -443,10 +443,10 @@ def test_kimi_rendered_prompt_reports_required_conversation_before_loading():
 
 
 def test_transparency_is_put_over_white():
-    """A transparent pixel is white, whether alpha is a band or a palette's,
-    an 8-bit gray or bilevel key: dropping the alpha would show the color
-    under it. A 16-bit key is not one, as for the HF processors; an RGB image
-    is handed on as is."""
+    """A transparent pixel whose color is gone (zero) is white, whether alpha
+    is a band or a palette's, an 8-bit gray or bilevel key: dropping the alpha
+    would show black. A kept color shows, as the references show it. A 16-bit
+    key is not one, as for the HF processors; an RGB image is handed on as is."""
     from PIL import Image
 
     from atom.multimodal.media.image import over_white
@@ -477,6 +477,13 @@ def test_transparency_is_put_over_white():
     ):
         out = over_white(image)
         assert (out.mode, out.tobytes()) == ("RGB", white(ink)), image.mode
+    # The color under the transparent pixels kept (not all zero): the alpha
+    # is dropped, as the reference processors do.
+    kept = page("RGBA", (200, 200, 200, 0), (*red, 255))
+    assert over_white(kept).tobytes() == kept.convert("RGB").tobytes()
+    keyed = page("P", 0, 1, transparency=0)
+    keyed.putpalette([90, 90, 90, *red])
+    assert over_white(keyed).tobytes() == keyed.convert("RGB").tobytes()
     deep = page("I;16", 0, 0, transparency=0)
     assert over_white(deep).tobytes() == deep.convert("RGB").tobytes()
     rgb = page("RGB", 0, red)
