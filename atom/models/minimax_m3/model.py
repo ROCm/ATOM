@@ -1547,6 +1547,39 @@ class MiniMaxM3MoE(nn.Module):
         mine = front.shared[:rows].contiguous()
         s_bits = int((mine.view(torch.int16) != ref.contiguous().view(torch.int16)).sum())
         s_max = float((mine.float() - ref.float()).abs().max())
+        # production's fused router launch on the same rows: its routes in ITS order
+        # (the gather sums a row's routes in route order)
+        try:
+            from atom.model_ops import moe as _moe_ops
+
+            split_k = _moe_ops._router_split_k(
+                rows,
+                self.gate.weight.shape[0],
+                hidden_states.shape[1],
+                str(torch.bfloat16),
+                str(torch.bfloat16),
+            )
+            fr = _moe_ops._flydsl_moe_router_topk(
+                hidden_states,
+                self.gate.weight,
+                self.experts.e_score_correction_bias,
+                self.experts.top_k,
+                split_k,
+                need_renorm=self.experts.renormalize,
+                routed_scaling_factor=1.0,
+                num_valid_rows=_moe_ops.pass_scheduled_tokens_gpu(rows),
+            )
+            f_ids = fr[1][:rows].to(torch.int64)
+            f_w = fr[0][:rows].float().contiguous()
+            m_w = front.topk_weights[:rows].float().contiguous()
+            fused = (
+                f"fused router: ids differing in order {int((ids != f_ids).sum())} of "
+                f"{ids.numel()}, weights in order differing "
+                f"{int((m_w.view(torch.int32) != f_w.view(torch.int32)).sum())}, "
+                f"row 0 ids mine {front.topk_ids[0].tolist()} fused {fr[1][0].tolist()}"
+            )
+        except Exception as e:  # noqa: BLE001 - diagnostic only
+            fused = f"fused router: not compared ({type(e).__name__}: {e})"
         # the whole MoE output, the tail written at once on both paths
         tail_in_ar, self._tail_in_ar = self._tail_in_ar, False
         try:
@@ -1572,7 +1605,7 @@ class MiniMaxM3MoE(nn.Module):
             f"route weights differing {w_bits} (max abs {w_max:.3e}, ref dtype {w_ref.dtype}); "
             f"shared output words differing {s_bits} of {mine.numel()} (max abs {s_max:.3e}); "
             f"MoE output words differing {o_bits} of {out_mine.numel()} in {o_rows} rows "
-            f"(max abs {o_max:.3e})"
+            f"(max abs {o_max:.3e}); {fused}"
         )
 
     def _tap_to_next_ar(self, output: torch.Tensor) -> torch.Tensor:
