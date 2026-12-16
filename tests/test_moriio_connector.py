@@ -1833,18 +1833,15 @@ class MovesAsRegionsTest(unittest.TestCase):
     def test_real_pools_route_by_the_fields_they_publish(self):
         # The scale planes are named by MhaKvPool.transfer_pages, not by this
         # file, so renaming one fails here instead of refusing M3 at startup.
-        try:
-            import torch
-
-            import atom.kv_transfer.disaggregation.page_region  # noqa: F401
-            from atom.kv_transfer.disaggregation.types import KVTransferTensors
-            from atom.model_ops.attentions.mha_kv_pool import MhaKvPool
-            from atom.model_ops.attentions.pool_layout.entry_arena import EntryField
-
-            fp8 = torch.float8_e4m3fnuz
-        except (ImportError, AttributeError) as e:
-            self.skipTest(f"needs torch with fp8 and atom's imports: {e}")
         import types
+
+        import torch
+
+        from atom.kv_transfer.disaggregation.types import KVTransferTensors
+        from atom.model_ops.attentions.mha_kv_pool import MhaKvPool
+        from atom.model_ops.attentions.pool_layout.entry_arena import EntryField
+
+        fp8 = torch.float8_e4m3fnuz
 
         geometry = {"layers": 4, "num_kv_heads": 1, "head_dim": 128, "block_size": 128}
         index_rows = 3
