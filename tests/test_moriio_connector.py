@@ -1804,8 +1804,11 @@ class MovesAsRegionsTest(unittest.TestCase):
             self.regions(caches, tensors)
 
     def test_mha_indexer_keys_without_scale_planes_are_refused(self):
+        # MiniMax-M3 at bf16: its indexer cache stays, so bf16 is no remedy.
         caches = {"l0": self.cache(100, 200)}
-        with self.assertRaisesRegex(NotImplementedError, "plane_600"):
+        with self.assertRaisesRegex(
+            NotImplementedError, r"plane_600.*--kv_cache_dtype fp8"
+        ):
             self.regions(caches, self.tensors(100, 200, index=[600]))
 
     def test_mha_with_an_unknown_plane_beside_m3_fields_is_refused(self):
@@ -1822,6 +1825,62 @@ class MovesAsRegionsTest(unittest.TestCase):
         )
         with self.assertRaises(NotImplementedError):
             self.regions(caches, tensors)
+
+    def test_the_indexer_field_is_the_name_the_backend_declares(self):
+        source = (ROOT / "atom/model_ops/attentions/aiter_attention.py").read_text()
+        self.assertIn('EntryField("index", spec.rows', source)
+
+    def test_real_pools_route_by_the_fields_they_publish(self):
+        # The scale planes are named by MhaKvPool.transfer_pages, not by this
+        # file, so renaming one fails here instead of refusing M3 at startup.
+        try:
+            import torch
+
+            import atom.kv_transfer.disaggregation.page_region  # noqa: F401
+            from atom.kv_transfer.disaggregation.types import KVTransferTensors
+            from atom.model_ops.attentions.mha_kv_pool import MhaKvPool
+            from atom.model_ops.attentions.pool_layout.entry_arena import EntryField
+
+            fp8 = torch.float8_e4m3fnuz
+        except (ImportError, AttributeError) as e:
+            self.skipTest(f"needs torch with fp8 and atom's imports: {e}")
+        import types
+
+        geometry = {"layers": 4, "num_kv_heads": 1, "head_dim": 128, "block_size": 128}
+        index_rows = 3
+
+        def route(kv_dtype, indexed):
+            extra = (
+                (EntryField("index", index_rows, (128 * 128,), torch.uint8),)
+                if indexed
+                else ()
+            )
+            pool = MhaKvPool(**geometry, kv_dtype=kv_dtype, extra_fields=extra)
+            pool.allocate(2, "cpu")
+            caches = {}
+            for layer in range(geometry["layers"]):
+                k, v = pool.kv_views(layer)
+                caches[f"l{layer}"] = types.SimpleNamespace(k_cache=k, v_cache=v)
+            pages = pool.transfer_pages(
+                "mha",
+                "attn",
+                layers=list(range(geometry["layers"])),
+                extra=(
+                    {"index": (list(range(1, 1 + index_rows)), 128, fp8)}
+                    if indexed
+                    else None
+                ),
+            )
+            return self.regions(caches, KVTransferTensors(pages=pages))
+
+        self.assertTrue(route(fp8, indexed=True))
+        with self.assertRaisesRegex(NotImplementedError, "k_scale"):
+            route(fp8, indexed=False)
+        with self.assertRaisesRegex(
+            NotImplementedError, r"\['index'\].*--kv_cache_dtype fp8"
+        ):
+            route(torch.bfloat16, indexed=True)
+        self.assertFalse(route(torch.bfloat16, indexed=False))
 
     def test_mha_whose_pages_are_its_k_and_v_keeps_the_block_path(self):
         caches = {"l0": self.cache(100, 200), "l1": self.cache(300, 400)}

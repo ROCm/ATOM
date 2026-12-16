@@ -353,8 +353,8 @@ class MoRIIOConnector(KVConnectorBase):
         ``self.num_k_chunks`` marks the K/V boundary.
 
         A backend with no per-layer block caches (DeepSeek-V4) publishes its
-        storage only as ``transfer_tensors`` regions, and MiniMax-M3's MHA pool,
-        whose PAGE regions reach beyond its K and V, would lose the rest; both
+        storage only as ``transfer_tensors`` regions, and MiniMax-M3's fp8 MHA
+        pool, whose PAGE regions reach beyond its K and V, would lose the rest; both
         are registered as regions instead, see :meth:`_register_regions`. Any
         other pool with such a region is refused, see :func:`_moves_as_regions`.
         """
@@ -2535,7 +2535,8 @@ class _PostFailed:
 _POST_FAILED = _PostFailed()
 
 # The `PageUnitSpec.field`s beside K and V of the one MHA pool run over MoRIIO
-# region mode: MiniMax-M3's SHUFFLE fp8 scale planes and its indexer keys.
+# region mode: MiniMax-M3's SHUFFLE fp8 scale planes and its indexer keys, on a
+# stage holding sparse layers. Its bf16, fp4 and nvfp4 caches leave other sets.
 _REGION_MHA_FIELDS = frozenset({"k_scale", "v_scale", "index"})
 
 
@@ -2548,7 +2549,7 @@ def _moves_as_regions(kv_caches: dict[str, Any], transfer_tensors: Any) -> bool:
     SHUFFLE scales, a GDN hybrid's fp8 scales, a sparse MLA indexer cache.
     Region mode has been run for MHA only on MiniMax-M3's layout, so an all-MHA
     pool moves as regions when what K and V leave is exactly
-    `_REGION_MHA_FIELDS`; any other pool is refused, as region mode moves no
+    ``_REGION_MHA_FIELDS``; any other pool is refused, as region mode moves no
     per-request state and MLA keeps the per-layer path. A pool with no paged
     layers has only its regions.
     """
@@ -2582,13 +2583,20 @@ def _moves_as_regions(kv_caches: dict[str, Any], transfer_tensors: Any) -> bool:
         (role for role, field in unmoved if field not in _REGION_MHA_FIELDS),
         unmoved[0][0],
     )
+    # An indexer cache outlives any --kv_cache_dtype, so only an fp8 cache helps.
+    remedy = (
+        "Serve MiniMax-M3 with --kv_cache_dtype fp8 and sparse layers on every "
+        "pipeline stage"
+        if "index" in fields and fields <= _REGION_MHA_FIELDS
+        else "Serve a KV cache without them (e.g. --kv_cache_dtype bf16)"
+    )
     raise NotImplementedError(
         f"MoRIIO cannot move {len(unmoved)} of this model's PAGE regions, e.g. "
         f"{role} (fields {sorted(map(str, fields))}): layer by layer carries "
         "only K and V, and region mode has been run for MHA only on "
-        f"MiniMax-M3's {sorted(_REGION_MHA_FIELDS)}. Serve a KV cache without "
-        "them (e.g. --kv_cache_dtype bf16), or validate this layout over "
-        "moriio_mode=write and admit it in _moves_as_regions"
+        f"MiniMax-M3's fp8 layout {sorted(_REGION_MHA_FIELDS)}. {remedy}, or "
+        "validate this layout over moriio_mode=write and admit it in "
+        "_moves_as_regions"
     )
 
 
