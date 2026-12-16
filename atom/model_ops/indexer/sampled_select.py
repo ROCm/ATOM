@@ -28,12 +28,14 @@ from atom.utils.tbo.ubatching import tbo_active
 # The bands it takes (MI355X, k=2048, aiter 641abec0c, 200 shapes: planes of
 # 64K-256K columns, 320-2048 rows, rows ending at a share of the plane or partly
 # short): from a 128K plane and 0.6 full -- the rows' ends summed over rows x
-# width -- the stable sampled select took 0.53-0.89x of the one-block kernel's
+# width -- the stable sampled select took 0.52-0.89x of the one-block kernel's
 # time. On 64K-96K planes, or emptier bands, it took up to 1.6x; its time has a
 # floor set by the pitch.
 MIN_ROWS = 320
 MIN_WIDTH = 131072
 MIN_FILL = 0.6
+# The widest plane measured; wider ones keep the one-block kernel.
+MAX_WIDTH = 262144
 # The tallest band it takes: what the scratch below is held for. Taller bands
 # keep the one-block kernel (a DCP8 prefill of 16384 tokens gives each rank
 # 2048 rows).
@@ -70,17 +72,21 @@ def _supports(rows: int, pitch: int, k: int, device: int, scratch: int) -> bool:
 
 def takes(scores: torch.Tensor, k: int, fill: float | None = None) -> bool:
     """Whether `stable_sampled_topk` serves this band: tall (up to the
-    MAX_ROWS the scratch is held for), wide, full (`fill`, when known), a shape
+    MAX_ROWS the scratch is held for), wide (up to the widest plane measured),
+    full (`fill`, when known), a shape
     the sampled kernels take within that scratch, eager (DSA prefill indexing
     runs eager; the sampled path was not validated under graph capture), and
     outside TBO, whose two ubatch threads would share the one scratch."""
     rows, width = scores.shape
+    if not (
+        MIN_ROWS <= rows <= MAX_ROWS
+        and MIN_WIDTH <= width <= MAX_WIDTH
+        and (fill is None or fill >= MIN_FILL)
+    ):
+        return False
     held = _held.get(scores.device)
     return (
-        MIN_ROWS <= rows <= MAX_ROWS
-        and width >= MIN_WIDTH
-        and (fill is None or fill >= MIN_FILL)
-        and held is not None
+        held is not None
         and not torch.cuda.is_current_stream_capturing()
         and not tbo_active()
         and _supports(rows, scores.stride(0), k, scores.get_device(), held[1].numel())

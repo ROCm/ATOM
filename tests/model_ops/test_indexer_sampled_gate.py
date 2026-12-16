@@ -53,8 +53,12 @@ def test_takes_reads_the_band_fill(sampled_select):
     assert sampled_select.takes(plane, 2048, fill=0.6)
     assert sampled_select.takes(plane, 2048, fill=1.0)
     assert sampled_select.takes(plane, 2048)  # unknown: the plane alone
-    narrower = torch.empty(1).expand(512, 131071)
-    assert not sampled_select.takes(narrower, 2048, fill=1.0)
+    for width in (131071, sampled_select.MAX_WIDTH + 1):
+        plane = torch.empty(1).expand(512, width)
+        assert not sampled_select.takes(plane, 2048, fill=1.0)
+    assert sampled_select.takes(
+        torch.empty(1).expand(512, sampled_select.MAX_WIDTH), 2048
+    )
 
 
 def plane(rows):
@@ -135,10 +139,40 @@ def test_reserve_holds_starts_and_scratch_the_select_uses(mods, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "stable,next_n,sampled", [(True, 1, True), (False, 1, False), (True, 2, False)]
+    "tp,max_model_len,held",
+    [(8, 200000, 200000), (8, 1048576, 262144), (1, 262144, None), (8, 131071, None)],
+)
+def test_builder_holds_the_scratch_only_where_a_band_can_take_it(
+    mods, monkeypatch, tp, max_model_len, held
+):
+    """A stable top-k (TP > 1) over a plane the gate can take."""
+    calls = []
+    monkeypatch.setattr(
+        mods.sampled_select, "reserve", lambda *args: calls.append(args)
+    )
+    monkeypatch.setattr(mods.aiter_mla, "aligned_spans", lambda n: n)
+    builder = SimpleNamespace(
+        device="cuda:3",
+        index_topk=2048,
+        model_runner=SimpleNamespace(
+            config=SimpleNamespace(tensor_parallel_size=tp, max_model_len=max_model_len)
+        ),
+    )
+    mods.aiter_mla.AiterMLAMetadataBuilder._reserve_sampled_topk(builder)
+    assert calls == ([("cuda:3", held, 2048)] if held else [])
+
+
+@pytest.mark.parametrize(
+    "asked,stable,next_n,sampled",
+    [
+        (True, True, 1, True),
+        (False, True, 1, False),
+        (True, False, 1, False),
+        (True, True, 2, False),
+    ],
 )
 def test_score_topk_asks_for_the_sampled_select_only_for_stable_one_row_items(
-    mods, monkeypatch, stable, next_n, sampled
+    mods, monkeypatch, asked, stable, next_n, sampled
 ):
     """A TP=1 prefill (not stable) and multi-token items keep the one-block
     kernel whatever the caller asks."""
@@ -160,7 +194,7 @@ def test_score_topk_asks_for_the_sampled_select_only_for_stable_one_row_items(
         topk=2048,
         stable=stable,
         out=torch.zeros(4, 2048, dtype=torch.int32),
-        sampled_topk=True,
+        sampled_topk=asked,
     )
     assert [args[-1] for args in seen] == [sampled]
 
@@ -243,15 +277,17 @@ def test_builder_records_each_band_fill_off_the_host_bounds(mods, monkeypatch):
         SimpleNamespace(of=lambda rows, rank, world: (rows, rank, world)),
     )
     monkeypatch.setattr(mods.sampled_select, "MIN_WIDTH", 128)
+    monkeypatch.setattr(mods.sampled_select, "MAX_WIDTH", 1024)
     builder = SimpleNamespace(
         index_kpool=1,
         _indexer_fp4=True,
         dcp_rank=1,
         dcp_world_size=2,
         model_runner=SimpleNamespace(
+            config=SimpleNamespace(tensor_parallel_size=8),
             forward_vars={
                 "index_row_ends": SimpleNamespace(np=host, gpu=torch.from_numpy(host))
-            }
+            },
         ),
         _prefill_fp4_rows=fp4_rows,
     )
@@ -264,7 +300,11 @@ def test_builder_records_each_band_fill_off_the_host_bounds(mods, monkeypatch):
         (128 + 64 + 1) / (3 * 128),
         (3 + 30) / (2 * 128),
     )
-    # A plane narrower than the gate takes records none.
-    monkeypatch.setattr(mods.sampled_select, "MIN_WIDTH", 129)
-    finish(builder, metadata, 2, staged, 0, "")
-    assert metadata.index_rows.band_fills is None
+    # A plane the gate never takes, or a top-k that is not stable (TP=1),
+    # records none.
+    for tp, min_width, max_width in ((8, 129, 1024), (8, 64, 127), (1, 128, 1024)):
+        builder.model_runner.config.tensor_parallel_size = tp
+        monkeypatch.setattr(mods.sampled_select, "MIN_WIDTH", min_width)
+        monkeypatch.setattr(mods.sampled_select, "MAX_WIDTH", max_width)
+        finish(builder, metadata, 2, staged, 0, "")
+        assert metadata.index_rows.band_fills is None
