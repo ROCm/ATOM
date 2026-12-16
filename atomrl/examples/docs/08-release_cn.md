@@ -98,7 +98,8 @@ AITER 提交。ATOM、AtomRL 和 Lumen 来自当前检出的代码，MORI 由底
   判断这个变量是否生效要看 `chi2_token`。ATOM 自身的修复尚未进入所钉的提交，进了即可去掉。
 
 两项对早于相应字段的 ATOM 构建都是空操作。
-具体的报错形态与原因见 [`release/VALIDATION.md`](../../release/VALIDATION.md)。
+`ATOM_FORCE_ATTN_TRITON` 的报错形态与原因见 [`release/VALIDATION.md`](../../release/VALIDATION.md)；
+`cudagraph_mode=FULL` 的失败见 [`atom_ray_server.py`](../../atomrl/engine/inference/atom_ray_server.py) 中 `_pin_cudagraph_mode` 的说明。
 
 sleep **不再钉**，跟随 ATOM 自己的默认，即释放 rollout 的权重、图和 KV 池。
 AtomRL 原先在这里强制 `sleep_keeps_memory_resident=true`，该 pin 已于 2026-09-16

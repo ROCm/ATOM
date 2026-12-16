@@ -88,3 +88,13 @@ def test_release_uses_pinned_aiter_with_system_triton(tmp_path):
     runs = [line for line in recipe.splitlines() if line.startswith("RUN ")]
     (layer,) = [run for run in runs if install in run]
     assert "export AITER_USE_SYSTEM_TRITON=1;" in layer.split(install)[0]
+
+
+def test_every_aiter_install_keeps_the_base_triton():
+    docker = Path(__file__).resolve().parents[2] / "docker"
+    install = 'pip install --no-build-isolation --no-deps -e "${AITER_DIR}"'
+    for name in ("Dockerfile.release", "Dockerfile.dev", "Dockerfile.lumen"):
+        recipe = (docker / name).read_text().replace("\\\n", " ")
+        runs = [line for line in recipe.splitlines() if line.startswith("RUN ")]
+        (layer,) = [run for run in runs if install in run]
+        assert "export AITER_USE_SYSTEM_TRITON=1;" in layer.split(install)[0], name
