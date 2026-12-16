@@ -5,9 +5,11 @@
 """The DSpark window ring (`atom/spec_decode/dspark_window_ring.py`).
 
 The ring's arithmetic runs on CPU: geometry, which rows a forward writes, a
-midstep image's window, the block read's per-row tables, and the planner the
-Kimi builder owns (staging, midstep plans, slot copies, plane order). A
-simulation drives a request's whole life through those functions -- chunked
+midstep image's window and the planner the Kimi builder owns (staging,
+midstep plans, slot copies, plane order); the block read's per-row tables
+run as `tests/dspark_ring_reference.py`'s torch chain, which the fused kernel
+matches bit for bit (tests/gpu/test_dspark_fused_prep.py). A simulation
+drives a request's whole life through those functions -- chunked
 prefill with an interior checkpoint, decode with rejected drafts and block
 rows, a restore into another slot, slot reuse -- and checks that every block
 row reads exactly the keys the speculators mask gives it, and never another
@@ -576,9 +578,9 @@ def test_a_staged_step_writes_the_ring_through_the_kv_builder(monkeypatch):
     kvb = object.__new__(draft_kv.DraftRingKvBuilder)
     kvb.model_runner = runner
     monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self, *a, **k: self)
-    # The tag write's Triton kernel, which the layer-0 bind sets, needs a GPU;
-    # its reference writes the same values (tests/gpu/test_dspark_fused_prep.py).
-    kvb._write_ring_tags = ring_ref.write_ring_tags
+    # The tag write's Triton kernel needs a GPU; its reference writes the same
+    # values (tests/gpu/test_dspark_fused_prep.py).
+    monkeypatch.setattr(draft_kv, "_ring_tag_writer", lambda: ring_ref.write_ring_tags)
 
     def write(positions, scheduled_bs):
         n = len(positions)

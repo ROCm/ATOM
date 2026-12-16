@@ -1,6 +1,6 @@
 import logging
 from dataclasses import dataclass
-from functools import partial
+from functools import cache, partial
 
 import numpy as np
 import torch
@@ -416,6 +416,15 @@ class DraftKvBuilder(PoolRowsMixin):
         )
 
 
+@cache
+def _ring_tag_writer():
+    """`dspark_fused_prep.write_ring_tags`, imported once: it needs Triton,
+    which this module does not."""
+    from atom.spec_decode.dspark_fused_prep import write_ring_tags
+
+    return write_ring_tags
+
+
 class DraftRingKvBuilder(DraftKvBuilder):
     """A sliding-window draft whose KV lives in the window ring
     (`dspark_window_ring`), which the target's builder allocates in its state
@@ -471,12 +480,8 @@ class DraftRingKvBuilder(DraftKvBuilder):
             # Load the context tag write's kernel now: no warmup or capture
             # pass writes context, so the first request would pay it. One row
             # with no slot: only the dump element is written.
-            from atom.spec_decode.dspark_fused_prep import write_ring_tags
-
             one = torch.full((1,), -1, dtype=torch.int64, device=kv.device)
-            write_ring_tags(runner.dspark_ring_tag_store, one, one + 1)
-            # Bound here, not imported on every `write_context`.
-            self._write_ring_tags = write_ring_tags
+            _ring_tag_writer()(runner.dspark_ring_tag_store, one, one + 1)
         k_cache, v_cache = self.ring.kv_page_view(kv, layer)
         check_cache = getattr(module, "check_cache", None)
         if check_cache is not None:
@@ -539,7 +544,7 @@ class DraftRingKvBuilder(DraftKvBuilder):
             positions = positions.index_select(0, idx_d)
         with record_function(f"draft_kv_ring[bs={scheduled_bs} tok={num_rows}]"):
             model.write_context_kv(taps, positions, slots)
-            self._write_ring_tags(runner.dspark_ring_tag_store, slots, positions)
+            _ring_tag_writer()(runner.dspark_ring_tag_store, slots, positions)
 
     def prepare_block(
         self, model, anchor_positions, block_positions, slots, scheduled_bs: int
