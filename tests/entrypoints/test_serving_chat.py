@@ -1148,12 +1148,14 @@ class TestToolParametersWithUnendingRecursion:
         assert time.perf_counter() - start < 2
 
     @pytest.mark.parametrize(
-        "width, refused", [(100, True), (6000, True), (20000, False)]
+        "width, leaf, refused",
+        [(100, {}, True), (6000, {}, True), (20000, 0, False)],
     )
-    def test_the_last_walk_counts_against_the_budget(self, width, refused):
+    def test_the_last_walk_counts_against_the_budget(self, width, leaf, refused):
         # The loop is the last child the walk takes: past the budget, admitted.
-        # A leaf costs its take and its evaluation, not the keys it lacks.
-        leaves = {f"p{i}": {"type": "string"} for i in range(width)}
+        # A schema leaf costs its take and its evaluation, not the keys it
+        # lacks; a non-schema leaf costs its take.
+        leaves = {f"p{i}": dict(leaf) if leaf == {} else leaf for i in range(width)}
         properties = {"loop": _ref("Loop"), **leaves}
         parameters = {**_obj(**properties), "$defs": {"Loop": _LOOP}}
         if refused:

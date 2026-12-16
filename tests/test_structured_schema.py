@@ -5,6 +5,7 @@ import itertools
 import json
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -538,3 +539,11 @@ def test_canonical_tool_parameters_drops_what_contradicts_itself(schema, canonic
 )
 def test_canonical_tool_parameters_keeps_what_holds_together(schema):
     assert normalization.canonical_tool_parameters(schema) == schema
+
+
+def test_canonical_tool_parameters_reads_each_type_once():
+    # 5,000 duplicate types against 5,000 values none matches took seconds.
+    schema = {"type": ["string"] * 5000, "enum": list(range(5000))}
+    start = time.perf_counter()
+    assert normalization.canonical_tool_parameters(schema) == {"type": schema["type"]}
+    assert time.perf_counter() - start < 1

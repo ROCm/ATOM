@@ -349,6 +349,8 @@ def canonical_tool_parameters(schema):
         and all(k in (*_TYPES, "integer") for k in kinds)
     ):
         checker = Draft202012Validator.TYPE_CHECKER
+        # Each value is checked against each distinct type once (at most 7).
+        kinds = dict.fromkeys(kinds)
         kept = [v for v in out["enum"] if any(checker.is_type(v, k) for k in kinds)]
         if kept:
             out["enum"] = kept
