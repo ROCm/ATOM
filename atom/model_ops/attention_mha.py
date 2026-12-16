@@ -1723,8 +1723,6 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             not envs.ATOM_M3_AQ
             or self.indexer_cp_group is None
             or self.num_idx_heads != 4
-            # a sharded index cache (not on this branch) is not the launch's layout
-            or getattr(self, "index_shard", (0, 1))[1] != 1
         ):
             return None
         try:
@@ -1734,6 +1732,11 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         sm = self._sparse_metadata(get_forward_context())
         decode_md = getattr(sm, "decode", None)
         if decode_md is None or getattr(sm, "prefill", None) is not None:
+            return None
+        if getattr(decode_md, "index_block_table", None) is not None:
+            # a sharded index cache (M3.1 DCP, `index_shards`): the launch writes
+            # the index keys at ``slot_mapping`` and scores the K/V block table,
+            # not the rank's own index pages
             return None
         if getattr(sm, "index_local", False):
             # a step that scores its own head only (indexer CP gated by context
@@ -1908,7 +1911,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 _minimax_m3_cos_sin_cache(self.rotary_emb, q),
                 position,
                 slot_mapping,
-                slot_mapping,  # the index keys' slots: the same mapping on this branch
+                # the index keys' slots: ``slot_mapping`` itself here, as a sharded
+                # index cache never takes this launch (`_aq1_decode`)
+                index_slot_mapping,
                 k_cache,
                 v_cache,
                 k_scale,

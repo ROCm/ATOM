@@ -2339,6 +2339,7 @@ def index_local_unsupported_reason(
     cudagraph_mode: CUDAGraphMode | None,
     dp_size: int,
     index_cache_dtype: str | None,
+    index_cache_shards: int = 1,
 ) -> str | None:
     """Why the indexer-CP gate (``indexer_cp_local_min_ctx``) cannot run here, or
     None. Pure for the reason ``indexer_cp_unsupported_reason`` is.
@@ -2346,11 +2347,18 @@ def index_local_unsupported_reason(
     A TP-local step replays decode request graphs recorded in local mode, so the
     runner must record them (FULL whole-forward graphs: not eager, not
     TR_HYBRID, as ``ModelRunner._tr_hybrid_active`` reads the mode); under DP a
-    replica's ranks would agree but v1 does not cover it; and an FP4 scorer
+    replica's ranks would agree but v1 does not cover it; an FP4 scorer
     record (``fp4`` / ``nvfp4`` index) is the CP shard's, which the TP selector
-    cannot take."""
+    cannot take; and a sharded index cache (MiniMax-M3.1's DCP,
+    ``index_cache_shards`` > 1) holds a rank's own blocks only, while a TP-local
+    step scores every block from the rank's own pages."""
     if not indexer_cp:
         return "indexer CP is off (the gate picks between CP and TP-local)"
+    if index_cache_shards > 1:
+        return (
+            f"the index cache is sharded over {index_cache_shards} ranks "
+            "(--decode-context-parallel-size): a rank holds its own blocks only"
+        )
     if enforce_eager:
         return "--enforce-eager (no decode graphs to record a local set of)"
     if cudagraph_mode is not None and cudagraph_mode.uses_tr_hybrid():
@@ -3773,6 +3781,7 @@ class Config:
                 self.compilation_config.cudagraph_mode,
                 self.parallel_config.data_parallel_size,
                 self.index_cache_dtype,
+                self.index_cache_shards,
             )
             if gate_off is not None:
                 logger.warning(

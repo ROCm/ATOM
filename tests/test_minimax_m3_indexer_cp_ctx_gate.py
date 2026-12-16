@@ -173,6 +173,9 @@ def test_a_step_goes_local_exactly_where_its_graph_was_recorded(cap):
         ((True, False, None, 2, "v4g_fp4"), "data_parallel_size 2"),
         ((True, False, None, 1, "fp4"), "fp4"),
         ((True, False, None, 1, "nvfp4"), "nvfp4"),
+        # M3.1 DCP shards the index cache: a rank holds its own blocks only
+        ((True, False, None, 1, "v4g_fp4", 1), None),
+        ((True, False, None, 1, "v4g_fp4", 4), "sharded over 4 ranks"),
     ],
 )
 def test_where_the_gate_can_run(args, expected):
