@@ -193,3 +193,30 @@ def test_a_tail_past_the_late_window_is_still_cut():
     bm = _bm(4)  # tail 8 > 4
     _resumed, anchor, forwards, stored = _run_turn(bm, list(range(100, 300)))
     assert anchor and stored and forwards == 2
+
+
+def test_a_draft_rank_logs_the_ring_geometry(caplog):
+    """The boot line both sides of a P/D pair are gated on."""
+    from types import SimpleNamespace
+
+    from atom.spec_decode import draft_window_state as dws
+
+    window = DraftWindow(**M31, extra_blocks=2)
+    builder = object.__new__(dws.DraftWindowStateBuilder)
+    builder._make_pool = object()  # a stage holding the draft
+
+    def base_init(self, model_runner, make_pool, block_size, kv_scale):
+        self._make_pool = make_pool
+
+    runner = SimpleNamespace(config=SimpleNamespace(decode_context_parallel_size=1))
+    original = dws.DraftKvBuilder.__init__
+    dws.DraftKvBuilder.__init__ = base_init
+    try:
+        with caplog.at_level("INFO", logger="atom"):
+            dws.DraftWindowStateBuilder.__init__(builder, runner, object(), window)
+    finally:
+        dws.DraftKvBuilder.__init__ = original
+    assert (
+        "draft window ring: window 4096 read_page 16 lookahead 14 block 128 "
+        "ring_blocks 35 extra_blocks 2 late_anchor_tokens 370"
+    ) in caplog.text
