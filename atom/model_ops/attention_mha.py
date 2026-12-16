@@ -1789,8 +1789,12 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             # the launch's bounded waits count in a word of this module's
             timeouts = _aq_timeouts(device)
         emit = self._nvfp4_emit_kwargs()
+        # the page count's key: `pages_per_block` here, `emit_pages_per_block` on
+        # the branch the launch was written on
+        pages = emit.get("emit_pages_per_block", emit.get("pages_per_block"))
         if (
             not emit["emit_sparse_block_table"]
+            or pages is None
             or aq_exchange_supported(
                 self.num_idx_heads,
                 self.indexer_cp_world,
@@ -1799,7 +1803,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 num_tokens,
                 mailbox.max_rows,
                 mailbox.MAX_TOPK,
-                emit["emit_pages_per_block"],
+                pages,
             )
             is not None
         ):
@@ -1814,7 +1818,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             topk=self.topk,
             init_blocks=self.init_blocks,
             local_keep=self.local_blocks,
-            pages_per_block=emit["emit_pages_per_block"],
+            pages_per_block=pages,
             indices=torch.empty(
                 (1, num_tokens, self.topk), dtype=torch.int32, device=device
             ),
