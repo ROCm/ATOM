@@ -55,6 +55,7 @@ from atom.utils.forward_context import (
 )
 from atom.utils.tbo import NUM_TBO_UBATCHES
 
+from .a8w4_attention import configured_a8w4_attention
 from .cache import PagedAttentionCache
 from .checkpoints import StateCopies
 from .metadata import (
@@ -205,6 +206,18 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 self.max_num_batched_tokens,
             )
             self.add_step_planner(score_planner)
+        # Producer-side SWA window fusion, TP or DP attention, decoder bounded
+        # replay on or off. It covers FP8 KV and A8W4 (FP4 KV) attention and was
+        # measured on gfx950 alone; every other configuration keeps the plain
+        # snapshot and deferred commit.
+        fp8 = self.geometry.kv_dtype == "fp8"
+        self._prefill_window_fusion = (
+            model_runner.config.plugin_config is None
+            and not model_runner.config.disagg_is_decode
+            and not model_runner.config.enable_tbo
+            and envs._runs_on_gfx950()
+            and (fp8 or configured_a8w4_attention(model_runner.config, self.device))
+        )
         # Prefill TBO microbatches publish their steps into `ub{i}_` copies of
         # the step buffers, owned by the runner like every other builder's
         # (V4, MLA, MHA): one set per microbatch. Reuse is fenced twice. The
@@ -482,6 +495,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             max_tokens=self.max_num_batched_tokens,
             workspace=self.score_workspace,
             prefill_window_staging=self._prefill_window_staging,
+            fuse_norm_prefill=self._prefill_window_fusion,
             allocate_backing=memory.allocate if memory.single_allocation else None,
         )
         self.copies = StateCopies(
@@ -717,6 +731,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 max_tokens=running_tokens,
                 workspace=self.score_workspace,
                 prefill_window_staging=self._prefill_window_staging,
+                fuse_norm_prefill=self._prefill_window_fusion,
             )
             if batch.is_dummy_run
             else self.cache
@@ -855,6 +870,9 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             start_histories=histories,
             publication_group=group,
             query_prefix_ready=True,
+        )
+        step.prefill_window_fusion = (
+            self._prefill_window_fusion and is_prefill and not tentative
         )
         step.request_resumes = resumes
         ubatch_slices = ubatch_slices or ()
