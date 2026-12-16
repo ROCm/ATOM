@@ -39,9 +39,16 @@ from atom.mono.runtime.consensus import MonoUnsupported
 
 
 @pytest.fixture(scope="module")
-def runner_module():
+def load():
+    """``importlib.import_module`` under the module's ``atom_without_aiter``: the tests above the hi hook's import
+    through it."""
     with atom_without_aiter() as load:
-        yield load("atom.model_engine.model_runner")
+        yield load
+
+
+@pytest.fixture(scope="module")
+def runner_module(load):
+    return load("atom.model_engine.model_runner")
 
 
 class _Logits:
@@ -200,9 +207,8 @@ def test_postprocess_takes_the_verify_and_the_broadcast_ids(
 # ---- the deferrable status wait
 
 
-def test_no_builder_consumes_the_device_verdict_by_default():
-    with atom_without_aiter() as load:
-        backends = load("atom.model_ops.attentions.backends")
+def test_no_builder_consumes_the_device_verdict_by_default(load):
+    backends = load("atom.model_ops.attentions.backends")
     builder = backends.AttentionMetadataBuilder
     assert not builder.consumes_device_verdict(None, None, 6)
 
@@ -300,14 +306,11 @@ class _Event:
         pass
 
 
-def _sampling_hook():
+def _sampling_hook(load):
     """``HiLayers`` with only ``set_head_sampling``'s state, as ``_head_tables`` lays it out: two launches of 6 rows
     (a 2-request split) and one of 12 (a wide head), each block its rows' (T, top_p) then the seed's two words.
     """
-    with (
-        atom_without_aiter() as load
-    ):  # (Triton stubbed with AITER where it is not installed)
-        hr = load("atom.models.deepseek_v41.mono.hi_runner")
+    hr = load("atom.models.deepseek_v41.mono.hi_runner")
     m = object.__new__(hr.HiLayers)
     m.par_blocks, off = {}, 0
     for key, (r0, n) in {(12, 0): (0, 6), (12, 1): (6, 6), (24, 0): (0, 12)}.items():
@@ -328,12 +331,12 @@ def _sampling_hook():
     return m
 
 
-def test_set_head_sampling_fills_persistent_buffers_in_place(monkeypatch):
+def test_set_head_sampling_fills_persistent_buffers_in_place(load, monkeypatch):
     """Request i's (T, top_p) on its rows, into the same host buffers every step (nothing allocated); one staged
     copy when they change, none when they do not; greedy (None) zeroes the rows and keeps the seed words.
     """
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    m = _sampling_hook()
+    m = _sampling_hook(load)
     bufs = (m.par_row_buf, m.par_work, m.par_last, *m.par_ring_np)
     temps = np.asarray([0.7, 0.5], dtype=np.float32)
     top_ps = np.asarray([0.9, 1.0], dtype=np.float32)

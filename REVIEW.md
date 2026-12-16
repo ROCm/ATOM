@@ -32,13 +32,22 @@ names its item).
 - **The squash text**: it lies or tells history. A squash merge writes the PR title and
   body to main (repo setting `PR_TITLE` / `PR_BODY`), so status, review history,
   `[skip ci]`, and claims false at head land on main. (K1)
-- **Tests**: they guard nothing. A new guard or wiring that no CPU-lane test fails
-  without, a test the CPU lane skips, a test that passes only after another one ran, or a
+- **Tests**: they guard nothing. A new guard or wiring that no unit test fails
+  without, a test its suite skips, a test that passes only after another one ran, or a
   test that sets private state instead of going through the production writer. (K4;
   whether it ran at this head is K5)
+- **Test placement**: a test sits in a suite its needs do not put it in. ATOM's unit tests
+  are three suites by directory: `tests/gpu/` (needs a GPU), `tests/compile_only/` (needs
+  aiter / triton / FlyDSL, no GPU), the rest of `tests/` (neither). No test skips because
+  a GPU or that stack is missing, or because this aiter / FlyDSL / ROCm or this GPU lacks
+  a feature: an arch-bound test takes the `arch` marker and asserts the capability. (K13)
 - **Callers**: it breaks code that landed after the PR branched. A name or signature the
   PR changes or removes is still used on the base it merges into -- its branch's current
   tip (a stacked PR's base is another branch; a fork's `origin` is the fork). (K3)
+- **Lint and format**: it silences a check instead of passing it. ATOM allows no
+  suppression: no new `# noqa`, `# type: ignore`, `# fmt: off` / `# fmt: skip`, or
+  `pyproject.toml` ignore entry, with or without a reason. The code changes until black
+  and ruff pass on it. (K12)
 
 ## How findings are written
 
@@ -61,7 +70,8 @@ names its item).
   (`📝 Pre-existing:`) is a defect already on main; it never decides the verdict. A
   sibling of the defect a PR fixes, left unfixed, is the PR's: its fix is incomplete
   (K8).
-- Formatting and naming taste are not findings: black and ruff run in CI.
+- Formatting and naming taste are not findings: black and ruff run in CI. A
+  suppression that keeps them from flagging a line is a finding. (K12)
 - The review's first line is its verdict with a count (`Review: ⚠️ NEEDS WORK — 2
   Important, 1 Nit`), including when there is nothing to fix (`0 Important, 0 Nit`).
 

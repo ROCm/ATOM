@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # Tests for LayerQuantConfig, QuantizationConfig, and the
 # parser registry (atom/config.py + atom/quant_spec.py).
 #
@@ -441,7 +443,7 @@ class TestModelOptParser:
         validate_nvfp4_online_target(converted, experts)
 
     # `validate_nvfp4_global_scales` inspects tensor values, so it is covered in
-    # tests/test_nvfp4_loading.py instead -- the `torch` this copy of
+    # tests/gpu/test_nvfp4_loading.py instead -- the `torch` this copy of
     # quant_spec closed over is a MagicMock, and every check would pass.
 
     def test_nvfp4_rejects_non_16_group_size(self):
