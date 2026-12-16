@@ -166,7 +166,6 @@ def _ring_case(T=5, R=W + 64, rows=1, page=E):
         "slots": torch.zeros(rows, T, **i64),
         "tags": store[:R].view(1, R),
         "store": store,
-        "page": page,
         "tb": torch.zeros(rows * T, window_table_cols(W, page), **i32),
         "ln": torch.zeros(rows * T, **i32),
     }
@@ -175,11 +174,13 @@ def _ring_case(T=5, R=W + 64, rows=1, page=E):
 @pytest.mark.parametrize(
     "case, match",
     [
-        ({"R": W + 3}, "ring of"),  # shorter than W + T - 1
+        ({"R": W}, "ring of"),  # whole pages, shorter than W + T - 1
         ({"R": W + 65}, "ring of"),  # not a whole number of pages
         ({"tags": "offset"}, "head of tag_store"),
         ({"tags": "whole store"}, "head of tag_store"),  # no dump element
+        ({"tags": "strided", "R": 2 * (W + 64)}, "head of tag_store"),
         ({"tb": "strided"}, "row_tables and row_lens"),
+        ({"ln": "strided"}, "row_tables and row_lens"),
     ],
 )
 def test_ring_block_launch_refuses_a_ring_or_buffers_it_cannot_serve(case, match):
@@ -190,8 +191,12 @@ def test_ring_block_launch_refuses_a_ring_or_buffers_it_cannot_serve(case, match
     elif case.get("tags") == "whole store":
         c["store"] = c["store"][:R]
         c["tags"] = c["store"].view(1, R)
+    elif case.get("tags") == "strided":  # two slots of R / 2, read across
+        c["tags"] = c["store"][:R].view(R // 2, 2).t()
     if case.get("tb") == "strided":
         c["tb"] = c["tb"].t().contiguous().t()
+    if case.get("ln") == "strided":
+        c["ln"] = torch.zeros(2 * c["ln"].numel(), **i32)[::2]
     with pytest.raises(ValueError, match=match):
         ring_block_launch(5, c["tags"], c["store"], W, E, c["tb"], c["ln"])
 
