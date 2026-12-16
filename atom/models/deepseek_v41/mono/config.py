@@ -134,6 +134,15 @@ def config_refusal(atom_config, *, supported_dpa=SUPPORTED_DPA) -> str | None:
                 "records no expert load)"
             ),
         ),
+        # EPLB on the draft's MoE layers moves the draft's experts between
+        # slots; the mono draft MoE routes to them in load order
+        (
+            not (
+                atom_config.eplb_enable
+                and getattr(atom_config.eplb_config, "include_draft_layers", False)
+            ),
+            "EPLB on the draft's MoE layers (eplb include_draft_layers)",
+        ),
         # a runner that takes weight updates also sleeps: unless the weights
         # and the KV pool stay resident (with graphs), a sleep reallocates
         # both under the addresses the mono launches hold

@@ -1943,6 +1943,11 @@ class EPLBConfig:
     #               swaps across ranks from the live placement on the load
     #               since the start, then frozen for good once none gains
     placement_policy: str = "naive"
+    # Also place the drafter's MoE layers (DSpark / MTP), on their own load
+    # window and the same schedule: a permutation of the draft's experts over
+    # its slots (the draft keeps no redundant slots), each rebalance of the
+    # target re-placing them too (`DraftPlacement`).
+    include_draft_layers: bool = False
 
     def __post_init__(self):
         self.load_window_size = int(self.load_window_size)
@@ -1979,6 +1984,11 @@ class EPLBConfig:
         assert (
             self.placement_policy != "swap" or self.num_redundant_experts == 0
         ), "eplb.placement_policy 'swap' needs num_redundant_experts == 0"
+        if not isinstance(self.include_draft_layers, bool):
+            raise TypeError(
+                "eplb.include_draft_layers must be true or false, got "
+                f"{self.include_draft_layers!r}"
+            )
 
     @classmethod
     def from_dict(cls, cfg: dict | None) -> "EPLBConfig":

@@ -1012,6 +1012,10 @@ class EngineArgs:
                 "dp_size == ep_size; swaps experts across ranks on prefill and "
                 "decode load since the start, frozen for good once none "
                 "gains).\n"
+                '  - "include_draft_layers": bool (default false), also '
+                "place the drafter's MoE layers (DSpark / MTP) on their own "
+                "load, by the same schedule: a permutation of the draft's "
+                "experts over its slots, no redundant ones.\n"
                 "Example:\n"
                 """  '{"num_redundant_experts": 8, "placement_policy": """
                 """"biased"}'"""
