@@ -44,7 +44,9 @@ from atom.utils.custom_register import direct_register_custom_op
 
 logger = logging.getLogger("atom")
 
-KERNEL = "mf"  # launch_a_kernels.<KERNEL>: mf (MoE front, Stage O otherwise), stage_o, paop / atta (lose in TP4)
+# launch_a_kernels.<KERNEL>: mf (MoE front, Stage O otherwise), stage_o, paop / atta (lose in TP4);
+# ATOM_M3_LAUNCH_A_KERNEL names another one (the A/B arm of the kernels)
+KERNEL = envs.ATOM_M3_LAUNCH_A_KERNEL
 FALLBACK = "stage_o"  # served when KERNEL's aiter files are missing
 ROWS = 8  # one request of DSpark K=7
 HIDDEN = 6144

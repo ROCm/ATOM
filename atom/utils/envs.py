@@ -1209,6 +1209,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # launch (aiter `flydsl_aq1`) on the steps it serves. Default on; "0" keeps
     # production's two launches (the A/B arm of the launch alone).
     "ATOM_M3_AQ": lambda: _flag_env("ATOM_M3_AQ", "1"),
+    # The kernel behind the MiniMax-M3 launch-A seam (a module of
+    # `atom/models/minimax_m3/launch_a_kernels`): "mf" (default), "stage_o".
+    "ATOM_M3_LAUNCH_A_KERNEL": lambda: (
+        os.getenv("ATOM_M3_LAUNCH_A_KERNEL", "mf").strip() or "mf"
+    ),
     # MiniMax-M3 NVFP4 sparse decode on gfx1250: merge the top-k window's
     # partitions inside the paged attention (workgroup clusters, or one CTA a
     # row whose wave groups split the pages) instead of the separate PS reduce
