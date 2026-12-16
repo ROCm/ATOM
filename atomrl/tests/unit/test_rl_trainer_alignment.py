@@ -4,10 +4,12 @@
 
 from __future__ import annotations
 
+import ast
 import inspect
 import logging
 import math
 import sys
+import textwrap
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -1391,11 +1393,17 @@ def test_local_data_metrics_see_the_generation_before_training(monkeypatch):
 
 
 def test_the_local_step_reduces_its_metrics_over_the_ranks_keys() -> None:
-    """The helper has a two-process test; this pins that the step uses it."""
-    source = inspect.getsource(RLTrainer.train)
-    assert '_all_reduce_rank_metrics(metrics, self._device, skip=("entropy",))' in (
-        source
-    )
+    """The helper has a two-process test; this pins that the step calls it."""
+    tree = ast.parse(textwrap.dedent(inspect.getsource(RLTrainer.train)))
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and getattr(node.func, "id", None) == "_all_reduce_rank_metrics"
+    ]
+    assert len(calls) == 1
+    (skip,) = calls[0].keywords
+    assert skip.arg == "skip" and ast.literal_eval(skip.value) == ("entropy",)
 
 
 @pytest.mark.parametrize("estimator", ["grpo", "dapo"])
@@ -1526,6 +1534,14 @@ def test_reward_kl_penalty_leaves_out_fully_rejected_responses():
     assert metrics["actor/reward_kl_penalty"] == pytest.approx(0.25)
     assert seen == [pytest.approx(0.25)]
     # At its target KL the adaptive coefficient stays where it was.
+    assert ctrl.value == pytest.approx(0.1)
+
+    # With every response rejected there is no KL: no update, no metric.
+    seen.clear()
+    batch.tensors["response_mask"] = torch.zeros(2, 2, dtype=torch.long)
+    _, metrics = apply_kl_penalty(batch, ctrl)
+    assert seen == []
+    assert "actor/reward_kl_penalty" not in metrics
     assert ctrl.value == pytest.approx(0.1)
 
 

@@ -182,19 +182,21 @@ def apply_kl_penalty(
 
     # Average over the responses that kept a token: one that rejection
     # emptied has no KL, and counting it as 0 would understate the KL.
-    kept = (response_mask_f.sum(-1) > 0).sum().clamp(min=1)
-    current_kl = masked_mean(kld, mask=response_mask_f, axis=-1).sum() / kept
-    current_kl = current_kl.item()
-
-    batch_size = old_log_probs.shape[0]
-    kl_ctrl.update(current_kl=current_kl, n_steps=batch_size)
+    total, kept = torch.stack(
+        [
+            masked_mean(kld, mask=response_mask_f, axis=-1).sum(),
+            (response_mask_f.sum(-1) > 0).sum().to(kld.dtype),
+        ]
+    ).tolist()
 
     batch.tensors["rewards"] = token_level_rewards
     batch.tensors["token_level_scores"] = token_rewards
     batch.meta["kl_penalty_applied"] = True
 
-    metrics = {
-        "actor/reward_kl_penalty": current_kl,
-        "actor/reward_kl_penalty_coeff": beta,
-    }
+    metrics = {"actor/reward_kl_penalty_coeff": beta}
+    # With every response rejected there is no KL to steer by or to report.
+    if kept:
+        current_kl = total / kept
+        kl_ctrl.update(current_kl=current_kl, n_steps=old_log_probs.shape[0])
+        metrics["actor/reward_kl_penalty"] = current_kl
     return batch, metrics
