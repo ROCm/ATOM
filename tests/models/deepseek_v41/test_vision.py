@@ -64,10 +64,13 @@ def test_transparency_is_put_over_white():
     palette.putpalette([0, 0, 0, 200, 30, 30])
     palette.paste(1, (8, 8, 40, 30))
     palette.info["transparency"] = 0
+    paletted = Image.new("PA", (64, 48), (0, 0))  # a palette with alpha
+    paletted.putpalette([0, 0, 0, 200, 30, 30])
+    paletted.paste((1, 255), (8, 8, 40, 30))
     white = Image.new("RGB", (64, 48), (255, 255, 255))
     white.paste((200, 30, 30), (8, 8, 40, 30))
     expected = preprocess_image(white, vision)[0]
-    for image in (rgba, palette):
+    for image in (rgba, rgba.convert("RGBa"), palette, paletted):
         torch.testing.assert_close(
             preprocess_image(image, vision)[0], expected, rtol=0, atol=0
         )
