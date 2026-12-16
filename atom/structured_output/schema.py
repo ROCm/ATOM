@@ -104,10 +104,10 @@ def check_schema_safety(schema):
     visit(schema, resolver)
 
 
-# What the recursion check's fixpoint may do for one request, over all of its
-# tools and rounds: a unit for each schema it evaluates and each list entry it
-# reads there. The walk collecting $refs is not charged: it reads each schema
-# once, linear in the tools' size.
+# What the recursion check may do for one request, over all of its tools: a unit
+# for each schema the fixpoint evaluates, each list entry it reads there, and
+# each child the last walk takes. The walk collecting $refs is not charged: it
+# reads each schema once, linear in the tools' size.
 _RECURSION_BUDGET = 1 << 14
 # The lists the check reads entry by entry.
 _READ_LISTS = ("type", "required", "allOf", "anyOf", "oneOf", "prefixItems")
@@ -221,25 +221,39 @@ def _unending_recursion(schema, budget):
         if not new:
             break
         done |= new
+    # A path is its parent's path and the segments below it, joined only for
+    # the refusal: built eagerly, each copied its parent's text.
     memo, seen, pending = {}, set(), [(schema, "#")]
     while pending:
-        node, where = pending.pop()
+        node, path = pending.pop()
+        budget[0] -= 1
+        if budget[0] < 0:
+            raise _BudgetSpent
         if not isinstance(node, dict) or id(node) in seen:
             continue
         seen.add(id(node))
         if not finite(node, done, memo):
-            return where
+            return _path_text(path)
         if isinstance(node.get("$ref"), str):
             pending.append((targets[node["$ref"]], node["$ref"]))
         for name, child in _dict(node, "properties").items():
-            pending.append((child, f"{where}/properties/{name}"))
+            pending.append((child, (path, "properties", name)))
         for key in ("items", "additionalProperties"):
-            pending.append((node.get(key), f"{where}/{key}"))
+            pending.append((node.get(key), (path, key)))
         for key in ("prefixItems", "allOf", "anyOf", "oneOf"):
             for i, child in enumerate(_list(node, key)):
                 if key in ("allOf", "prefixItems") or finite(child, done, memo):
-                    pending.append((child, f"{where}/{key}/{i}"))
+                    pending.append((child, (path, key, i)))
     return None
+
+
+def _path_text(path):
+    """``#/a/b`` for a path `_unending_recursion` built as linked segments."""
+    links = []
+    while isinstance(path, tuple):
+        links.append(path[1:])
+        path = path[0]
+    return "/".join([path, *(str(s) for link in reversed(links) for s in link)])
 
 
 def _finite_instance(node, done, memo, targets, finite):

@@ -9,6 +9,7 @@ import inspect
 import json
 import pathlib
 import time
+import tracemalloc
 
 import pytest
 
@@ -956,6 +957,12 @@ _UNENDING = {
         {"a/b c~": _obj(["n"], n={"$ref": "#/$defs/a~1b%20c~0"})},
         {"$ref": "#/$defs/a~1b%20c~0"},
     ),
+    # Only a nested $id rebases refs; one at the root does not.
+    "root_id": {
+        **_obj(node=_ref("N")),
+        "$id": "https://example.com/t",
+        "$defs": {"N": _obj(["next"], next=_ref("N"))},
+    },
     # The fragment is percent-decoded first: `%2F` is the pointer's `/`.
     "percent_encoded_pointer": _needs(
         {"Loop": _obj(["n"], n={"$ref": "#%2F$defs%2FLoop"})},
@@ -1019,6 +1026,13 @@ _ENDING = {
     ),
     "one_of_null_escape": _needs(
         {"N": {"oneOf": [_obj(["next"], next=_ref("N")), {"type": "null"}]}}, _ref("N")
+    ),
+    # A literal ends the loop: a typeless schema's `1` is not an object.
+    "enum_ends_a_typeless_loop": _needs(
+        {"N": {"enum": [1], **_obj(["next"], typed=False, next=_ref("N"))}}, _ref("N")
+    ),
+    "const_ends_a_typeless_loop": _needs(
+        {"N": {"const": 1, **_obj(["next"], typed=False, next=_ref("N"))}}, _ref("N")
     ),
     # A nested $id rebases the refs below it, which the check does not read.
     "nested_id": {
@@ -1128,6 +1142,45 @@ class TestToolParametersWithUnendingRecursion:
         else:
             assert not refused  # past it, admitted
         assert time.perf_counter() - start < 2
+
+    @pytest.mark.parametrize("width, refused", [(100, True), (20000, False)])
+    def test_the_last_walk_counts_against_the_budget(self, width, refused):
+        # The loop is the last child the walk takes: past the budget, admitted.
+        properties = {"loop": _ref("Loop"), **{f"p{i}": 0 for i in range(width)}}
+        parameters = {**_obj(**properties), "$defs": {"Loop": _LOOP}}
+        if refused:
+            with pytest.raises(ValueError, match="'#/properties/loop'"):
+                validate_tool_list(self._tools(parameters))
+        else:
+            validate_tool_list(self._tools(parameters))
+
+    @pytest.mark.parametrize("loop", [False, True])
+    def test_long_paths_are_joined_only_for_the_refusal(self, loop):
+        # 100 levels of 1,000-character names over 1,000 properties: a path
+        # text built for each child held 100 MB.
+        bottom = _obj(**{f"p{i}": 0 for i in range(1000)})
+        if loop:
+            bottom["properties"]["loop"] = _ref("Loop")
+        node = bottom
+        for depth in range(100):
+            node = _obj(**{f"n{depth}".ljust(1000, "x"): node})
+        parameters = _obj(c=node, r=_ref("A"))  # the ref: the last walk runs
+        parameters["$defs"] = {"Loop": _LOOP, "A": _STR}
+        tracemalloc.start()
+        try:
+            validate_tool_list(self._tools(parameters))
+            refused = None
+        except ValueError as exc:
+            refused = str(exc)
+        finally:
+            peak = tracemalloc.get_traced_memory()[1]
+            tracemalloc.stop()
+        assert peak < 16 << 20
+        if loop:
+            assert refused is not None and "/properties/loop'" in refused
+            assert refused.count("/properties/") == 102
+        else:
+            assert refused is None
 
     def test_too_deep_to_decide_is_admitted_not_a_server_error(self):
         value = _ref("A")
