@@ -20,7 +20,11 @@ import torch
 
 
 def _gpu_stack_import_error() -> Exception | None:
-    """What importing aiter and triton raises here, or None."""
+    """What importing aiter and triton raises here, or None. Under an open
+    `stubbed_external_kernel_modules` they import as its stand-ins, which are
+    no installed stack: a nested `atom_without_aiter` then opens its own."""
+    if any(isinstance(f, _ExternalModuleFinder) for f in sys.meta_path):
+        return ImportError("aiter and triton are this process's stand-ins")
     try:
         importlib.import_module("aiter")
         importlib.import_module("triton")
