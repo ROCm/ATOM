@@ -80,8 +80,8 @@ def load_chat_images(messages: list[dict], *, keep_alpha: bool = True) -> list[d
     """``messages`` with each image part's source checked, fetched and
     decoded into an ``image`` part: the model's processor never reads a
     client's source itself. Blocking: run off the event loop. Without
-    ``keep_alpha`` (a processor that drops it), an image scaled down is put
-    in RGB first, as ``over_white`` would after (registry.keeps_alpha)."""
+    ``keep_alpha`` (a processor that drops it), a transparent image scaled
+    down goes through ``over_white`` first (registry.keeps_alpha)."""
     count = sum(
         _is_image(part)
         for message in messages

@@ -49,16 +49,19 @@ def transparent(image: Image.Image) -> bool:
 
 def color_kept(rgba: Image.Image) -> bool:
     """Whether an RGBA image keeps a color (not all zero) under its fully
-    transparent pixels; most tools save zero there. Read a band of about a
-    megapixel at a time, so no full-size copy is made."""
+    transparent pixels; most tools save zero there. Read a tile of at most
+    a megapixel at a time, so no full-size copy is made."""
     import numpy as np
 
     width, height = rgba.size
-    step = max(1, (1 << 20) // max(width, 1))
-    for top in range(0, height, step):
-        rows = np.asarray(rgba.crop((0, top, width, min(top + step, height))))
-        if rows[..., :3][rows[..., 3] == 0].any():
-            return True
+    wide = min(width, 1 << 20)
+    tall = max(1, (1 << 20) // wide)
+    for top in range(0, height, tall):
+        for left in range(0, width, wide):
+            box = (left, top, min(left + wide, width), min(top + tall, height))
+            tile = np.asarray(rgba.crop(box))
+            if tile[..., :3][tile[..., 3] == 0].any():
+                return True
     return False
 
 

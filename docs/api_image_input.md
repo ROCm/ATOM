@@ -39,8 +39,9 @@ rules is HTTP 400 before generation.
   color was kept, it sees it, scaled or not, as its reference processor,
   which drops the alpha, shows it. An RGB or 16-bit
   color key is ignored, as the references ignore it. Kimi-K3 composites
-  transparency over its own chessboard. A scaled image keeps its alpha as
-  Pillow scales it, premultiplied.
+  transparency over its own chessboard, and its scaled images keep their
+  alpha as Pillow scales it, premultiplied; for the others a transparent
+  image is read as above before it is scaled.
 - **Roles.** Images belong to `user` messages; in any other message they are
   refused.
 
