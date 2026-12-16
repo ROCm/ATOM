@@ -111,9 +111,16 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     }
 
     /// Whether `worker` can take the request `info` describes within its capacity.
-    /// The session layer keeps a session on its worker only while it can.
+    /// The session layer moves a session, or places a child on its parent's worker,
+    /// only to a worker that can.
     fn has_room(&self, _worker: &dyn Worker, _info: &SelectWorkerInfo<'_>) -> bool {
         true
+    }
+
+    /// Whether the worker a session is bound to keeps the request: the session layer's
+    /// bar to stay, which a policy may set above `has_room`'s bar to enter.
+    fn has_room_to_stay(&self, worker: &dyn Worker, info: &SelectWorkerInfo<'_>) -> bool {
+        self.has_room(worker, info)
     }
 
     /// Called when a request is sent to `worker` in `pool`, not when the worker
