@@ -6,20 +6,23 @@
 fetches the other slices from its peers before the layer runs.
 
 At startup each engine exports its slices over CUDA IPC and maps its peers'
-(`init_dwdp_runtime`, one collective on the DP group's CPU group). Every MoE
-layer then runs once on a staging slot holding the layer's whole expert table
-in global order -- the peers' slices, its own slice and its fused shared
-expert -- which the copy streams filled while the layers before it ran
-(`dwdp_experts`): two slots, the copies of the layer two runs on issued once a
-layer lets go of its slot, one stream per peer so the copies land on all the
-links at once. The pass is then the unsharded expert pass, with no mask and no
-expert map: an EP mask over a partial table does not map ids the same way on
-every aiter MoE path.
+(`init_dwdp_runtime`, one collective on the DP group's CPU group), then binds
+each target MoE layer's expert pass (`FusedMoE.expert_pass`) to
+`DWDPRuntime.run`. Every MoE layer then runs once on a staging slot holding
+the layer's whole expert table in global order -- the peers' slices, its own
+slice and its fused shared expert -- which the copy streams filled while the
+layers before it ran: two slots, the copies of the layer two runs on issued
+once a layer lets go of its slot, one stream per peer so the copies land on
+all the links at once. The pass is then the unsharded expert pass, with no
+mask and no expert map: an EP mask over a partial table does not map ids the
+same way on every aiter MoE path.
 """
 
 from __future__ import annotations
 
 import logging
+import re
+from functools import partial
 
 import torch
 
@@ -43,46 +46,64 @@ SLOTS = 2
 # Forwards between two lines of the prefetch-stall log (ATOM_DWDP_STATS).
 STATS_EVERY = 50
 
-_RUNTIME: DWDPRuntime | None = None
-# The target model's DWDP MoE layers in construction order, which is the order
-# they run in: a model wrapper need not expose them through `modules()`.
-# Sealed once the target is built: a MoE layer built after it (a
-# drafter's) would hold only its own slice with nothing staging the rest, so
-# it is refused as it is built.
-_LAYERS: list = []
-_SEALED = False
+# The decoder layer a MoE layer's prefix names (`model.layers.<i>.mlp.experts`).
+_LAYER_INDEX = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 
 
-def register_dwdp_layer(layer) -> None:
-    if _SEALED:
-        raise ValueError(
-            "--enable-dwdp: a MoE layer was built after the target model (a "
-            "drafter's?); only the target's MoE layers are staged"
-        )
-    _LAYERS.append(layer)
+def _moe_layers(model) -> list:
+    """`model`'s FusedMoE layers, in module order. By the attribute every
+    FusedMoE sets, not `isinstance`: `FusedMoE` is the plugin-mode lazy
+    wrapper, a subclass the built layers are not instances of."""
+    return [m for m in model.modules() if hasattr(m, "expert_pass")]
 
 
-def seal_dwdp_layers() -> None:
-    """The target model is built: a MoE layer built later is refused."""
-    global _SEALED
-    _SEALED = True
+def staged_layers(runner) -> list:
+    """The target model's MoE layers in the order they run: by the decoder
+    layer index each prefix names. A drafter's MoE layer is refused: it would
+    hold one EP slice with nothing staging the rest."""
+    layers = _moe_layers(runner.model)
+    # Read plainly: called before the drafter is built, this fails rather
+    # than skip the check.
+    drafter = runner.drafter if runner.config.speculative_config else None
+    if drafter is not None:
+        target = set(map(id, layers))
+        own = [m for m in _moe_layers(drafter.model) if id(m) not in target]
+        if own:
+            raise ValueError(
+                f"--enable-dwdp: the drafter's MoE layer {own[0].prefix} would "
+                "hold one EP slice with nothing staging the rest; only the "
+                "target's MoE layers are staged"
+            )
+    if not layers:
+        raise ValueError("--enable-dwdp: the model has no MoE layer to shard")
+
+    def index(layer) -> int:
+        found = _LAYER_INDEX.search(layer.prefix)
+        if found is None:
+            raise ValueError(
+                f"--enable-dwdp: MoE layer {layer.prefix!r} names no decoder "
+                "layer, so where it runs in the forward is unknown"
+            )
+        return int(found.group(1))
+
+    return sorted(layers, key=index)
 
 
 def _open_here(rebuild, args, device: torch.device) -> torch.Tensor:
-    """Rebuild a peer's IPC tensor on `device` instead of the GPU it lives on."""
-    import inspect
-
-    names = list(inspect.signature(rebuild).parameters)
-    if "storage_device" not in names:
-        raise RuntimeError(
-            "--enable-dwdp: torch's CUDA IPC rebuild takes no storage_device "
-            f"(parameters {names}); peer slices cannot be mapped on this GPU"
-        )
-    args = list(args)
-    args[names.index("storage_device")] = device.index
-    t = rebuild(*args)
+    """Rebuild a peer's IPC tensor on `device` instead of the GPU it lives on:
+    `reduce_tensor` returns torch's `rebuild_cuda_tensor` with its arguments
+    in parameter order, the 7th its `storage_device`, the GPU the storage's
+    IPC handle is opened on."""
+    tensor_cls, size, stride, offset, storage_cls, dtype, _, *rest = args
+    t = rebuild(
+        tensor_cls, size, stride, offset, storage_cls, dtype, device.index, *rest
+    )
     if t.device != device:
-        raise RuntimeError(f"DWDP peer slice opened on {t.device}, not {device}")
+        raise RuntimeError(
+            f"--enable-dwdp: a peer's expert slice opened on {t.device}, not "
+            f"{device}; torch's rebuild_cuda_tensor no longer takes "
+            "storage_device 7th"
+        )
     return t
 
 
@@ -129,10 +150,9 @@ def staged_names(layers) -> list[str]:
     for layer in layers[1:]:
         if layout(layer) != first:
             raise ValueError(
-                f"--enable-dwdp: MoE layer {getattr(layer, 'prefix', '?')} holds "
-                f"expert tensors {layout(layer)}, "
-                f"{getattr(layers[0], 'prefix', 'the first')} {first}; DWDP "
-                "stages one layout for every layer"
+                f"--enable-dwdp: MoE layer {layer.prefix} holds expert tensors "
+                f"{layout(layer)}, {layers[0].prefix} {first}; DWDP stages one "
+                "layout for every layer"
             )
     return list(first)
 
@@ -144,12 +164,11 @@ def check_validated(layers) -> None:
     from atom.model_ops.moe import Mxfp4MoEMethod
 
     for layer in layers:
-        method = getattr(layer, "quant_method", None)
-        if type(method) is not Mxfp4MoEMethod:
-            name = "no quant method" if method is None else type(method).__name__
+        if type(layer.quant_method) is not Mxfp4MoEMethod:
             raise TypeError(
-                f"--enable-dwdp: MoE layer {getattr(layer, 'prefix', '?')} uses "
-                f"{name}; DWDP is validated with MXFP4 experts only"
+                f"--enable-dwdp: MoE layer {layer.prefix} uses "
+                f"{type(layer.quant_method).__name__}; DWDP is validated with "
+                "MXFP4 experts only"
             )
 
 
@@ -231,10 +250,9 @@ class DWDPRuntime:
         # This rank's routed slice of every layer (its fused shared expert,
         # the table's tail, stays home), shared with the peers.
         own = []
-        for i, layer in enumerate(layers):
+        for layer in layers:
             if layer.local_num_experts != self.local_experts:
                 raise ValueError("DWDP shares one staging layout across MoE layers")
-            layer._dwdp_index = i
             own.append([reduce_tensor(self._routed(layer, n)) for n in self.names])
         handles = [None] * world
         torch.distributed.all_gather_object(handles, own, group=group)
@@ -275,7 +293,6 @@ class DWDPRuntime:
             p: torch.cuda.Stream(device=device, priority=-1) for p in self.order
         }
         self.ready = [{p: torch.cuda.Event() for p in self.order} for _ in range(SLOTS)]
-        # This rank's slice and shared tail, copied on the issuing stream.
         self.local_ready = [torch.cuda.Event() for _ in range(SLOTS)]
         self.consumed = [torch.cuda.Event() for _ in range(SLOTS)]
         self.schedule = SlotSchedule(len(layers))
@@ -332,7 +349,9 @@ class DWDPRuntime:
     def issue(self, i: int, s: int) -> None:
         """Fill slot `s` with layer `i`'s table once its last user let go: the
         peers' slices over their streams, this rank's slice and shared tail on
-        the compute stream."""
+        the issuing (compute) stream. Every stream first waits for
+        `consumed[s]`. The local copy stays in line with the compute: on its
+        own stream it overlaps the expert GEMMs and slowed cold prefill ~9%."""
         layer = self.layers[i]
         for src, first, count in self.rows:
             if src < 0 or src == self.rank:
@@ -364,13 +383,9 @@ class DWDPRuntime:
         # consumed by the next forward, which need not be on this stream.
         self.local_ready[s].record(compute)
 
-    def run(self, layer, fn, /, *args, **kwargs):
-        i = getattr(layer, "_dwdp_index", None)
-        if i is None:
-            raise RuntimeError(
-                "--enable-dwdp: a MoE layer outside the target model ran (a "
-                "drafter's?); only the target's layers are staged"
-            )
+    def run(self, i: int, layer, fn, /, *args, **kwargs):
+        """`fn(*args, **kwargs)`, layer `i`'s expert pass, on its whole staged
+        table. Bound per layer by `init_dwdp_runtime`."""
         s, loads = self.schedule.before(i)
         for j, t in loads:
             self.issue(j, t)
@@ -404,18 +419,21 @@ class DWDPRuntime:
 
     def verify(self, group) -> None:
         """Stage every layer once and check each block of the slot against
-        its owner's slice (sums of the bytes), before serving."""
+        its owner's slice, and the shared tail against this rank's own (sums
+        of the bytes), before serving."""
+
+        def byte_sum(t: torch.Tensor) -> int:
+            return t.view(torch.uint8).sum(dtype=torch.int64).item()
+
         own = [
-            [
-                self._routed(layer, n).view(torch.uint8).sum(dtype=torch.int64).item()
-                for n in self.names
-            ]
+            [byte_sum(self._routed(layer, n)) for n in self.names]
             for layer in self.layers
         ]
         sums = [None] * self.world
         torch.distributed.all_gather_object(sums, own, group=group)
+        tail = self.per_rank * self.world
         bad = 0
-        for i in range(len(self.layers)):
+        for i, layer in enumerate(self.layers):
             s = i % SLOTS
             self.schedule.forget()
             self.schedule.claim(i, s)
@@ -423,17 +441,16 @@ class DWDPRuntime:
             compute = torch.cuda.current_stream()
             for p in self.order:
                 compute.wait_event(self.ready[s][p])
+            compute.wait_event(self.local_ready[s])
             for k, n in enumerate(self.names):
                 rows = self._rows(n)
+                slot, width = self.slots[s][n], self.per_rank * rows
                 for p in range(self.world):
-                    got = (
-                        self.slots[s][n]
-                        .narrow(0, p * self.per_rank * rows, self.per_rank * rows)
-                        .view(torch.uint8)
-                        .sum(dtype=torch.int64)
-                        .item()
-                    )
-                    bad += got != sums[p][i][k]
+                    bad += byte_sum(slot.narrow(0, p * width, width)) != sums[p][i][k]
+                if self.shared:
+                    count = self.shared * rows
+                    staged = byte_sum(slot.narrow(0, tail * rows, count))
+                    bad += staged != byte_sum(getattr(layer, n).narrow(0, width, count))
             self.consumed[s].record(compute)
         self.schedule.forget()
         logger.info("DWDP verify: rank %d, %d mismatched blocks", self.rank, bad)
@@ -456,28 +473,28 @@ class DWDPRuntime:
         self.waits.clear()
 
 
-def init_dwdp_runtime(device: torch.device) -> None:
-    """Export this engine's expert slices, map its peers', and allocate the
-    staging slots: before the warmup's memory profile, so the KV budget
-    counts them. Every DP engine calls it at the same point of its startup."""
+def init_dwdp_runtime(runner) -> DWDPRuntime:
+    """Export this engine's expert slices, map its peers', allocate the
+    staging slots and bind every target MoE layer's expert pass to the staged
+    one: once the model and its drafter are built, before the warmup's memory
+    profile, so the KV budget counts the slots. Every DP engine calls it at
+    the same point of its startup."""
     from aiter.dist.parallel_state import get_dp_group
 
-    global _RUNTIME
-    layers = list(_LAYERS)
-    if not layers:
-        raise ValueError("--enable-dwdp: the model has no MoE layer to shard")
+    layers = staged_layers(runner)
+    for layer in layers:
+        if layer.expert_pass != layer._run_experts:
+            raise RuntimeError(
+                f"--enable-dwdp: MoE layer {layer.prefix}'s expert pass is "
+                "already rebound; the runtime is initialized once"
+            )
     group = get_dp_group()
-    _RUNTIME = DWDPRuntime(
-        layers, group.rank_in_group, group.world_size, device, group.cpu_group
+    runtime = DWDPRuntime(
+        layers, group.rank_in_group, group.world_size, runner.device, group.cpu_group
     )
+    for i, layer in enumerate(layers):
+        layer.expert_pass = partial(runtime.run, i, layer, layer.expert_pass)
     torch.cuda.synchronize()
     if envs.ATOM_DWDP_VERIFY:
-        _RUNTIME.verify(group.cpu_group)
-
-
-def dwdp_experts(layer, fn, /, *args, **kwargs):
-    """`fn(*args, **kwargs)` (the layer's expert pass) on its whole staged
-    expert table."""
-    if _RUNTIME is None:
-        raise RuntimeError("DWDP runtime not initialized")
-    return _RUNTIME.run(layer, fn, *args, **kwargs)
+        runtime.verify(group.cpu_group)
+    return runtime

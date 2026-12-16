@@ -385,7 +385,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     )
     or 32768,
     # --enable-dwdp: after mapping the peers' expert slices, stage every layer
-    # once and check each block against its owner's (byte sums) before serving.
+    # once and check each block against its owner's, the shared tail too (byte
+    # sums), before serving.
     "ATOM_DWDP_VERIFY": lambda: os.getenv("ATOM_DWDP_VERIFY", "0") == "1",
     # --enable-dwdp: time the compute stream's waits on the expert copies and
     # log them every 50 forwards (two events per MoE layer run).

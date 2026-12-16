@@ -62,7 +62,7 @@ from atom.kv_transfer.disaggregation import (
 )
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
-from atom.model_engine.capabilities import forward_dp_size
+from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
@@ -1131,11 +1131,6 @@ class ModelRunner:
         )
 
         self.model = get_model(config, self.device, self._build_and_load_model)
-        if config.enable_dwdp:
-            # The target's MoE layers are all built; a drafter's are not staged.
-            from atom.model_ops.fused_moe.dwdp import seal_dwdp_layers
-
-            seal_dwdp_layers()
         # After weight processing, before warmup and capture. Here rather than in
         # the loader so a runner that builds its model differently still sets it.
         from atom.model_ops.fused_moe.sp_mega_moe import initialize_sp_mega_moe
@@ -1248,8 +1243,10 @@ class ModelRunner:
         if config.enable_dwdp:
             from atom.model_ops.fused_moe.dwdp import init_dwdp_runtime
 
-            # Before warmup's memory profile, so the KV budget counts staging.
-            init_dwdp_runtime(self.device)
+            # Once the target and drafter are built (it binds the target's MoE
+            # layers, refuses a drafter's); before warmup's memory profile, so
+            # the KV budget counts the staging.
+            init_dwdp_runtime(self)
         # Weights as loaded and processed, before warmup or cudagraph capture
         # run any kernel: the reference every later point is compared with.
         # Written by every rank itself, so pipeline stages are covered too.
@@ -1736,9 +1733,7 @@ class ModelRunner:
 
     def _warmup_dp_size(self) -> int:
         """Engines that step together; a DWDP engine profiles alone."""
-        if getattr(self.config, "enable_dwdp", False):
-            return 1
-        return get_dp_group().world_size
+        return get_dp_group().world_size if dp_lockstep(self.config) else 1
 
     def warmup_max_tokens(self) -> int:
         """Tokens one warmup forward carries: the activation peak KV sizing allows."""

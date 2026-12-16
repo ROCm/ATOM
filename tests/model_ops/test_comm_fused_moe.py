@@ -145,6 +145,8 @@ def _new_fused_moe(modules):
     layer = object.__new__(modules.moe.FusedMoE.__mro__[1])
     torch.nn.Module.__init__(layer)
     layer.custom_routing_function = None
+    # What `FusedMoE.__init__` binds.
+    layer.expert_pass = layer._run_experts
     return layer
 
 
@@ -1073,7 +1075,6 @@ def _recording_fused_moe(monkeypatch, atom_modules, *, dp_world):
             pcp_merge=False,
             dp_logical_ratio=1,
             use_all2all_kernels=True,
-            dwdp=False,
         ),
         "global_num_experts": 16,
         "expert_map": None,
@@ -1300,6 +1301,7 @@ def _moe_parallel(monkeypatch, atom_modules, *, tp, dp, ep, dp_logical=0):
         moe_ep_flatten_tp_across_dp=False,
         enable_expert_parallel=ep,
         dp_logical_size=dp_logical,
+        enable_dwdp=False,
     )
     return moe.FusedMoEParallelConfig.make(tp, dp, config)
 

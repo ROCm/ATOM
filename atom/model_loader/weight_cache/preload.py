@@ -193,8 +193,8 @@ def unsupported(config) -> list[str]:
     communicators (sequence parallelism builds on them), a server builds
     its model without its weights (--fake-eplb makes a tensor from one), and
     streaming online quantization swaps parameters the daemon's diff holds.
-    DWDP shares its expert slices over CUDA IPC itself, and registers every
-    MoE layer built, a discarded meta build's included.
+    DWDP exports its expert slices to its peers over CUDA IPC, and torch
+    exports only its own allocator's blocks, not memory mapped from a daemon.
     Asked by a launch's main process, and by a daemon of the launch it is
     started as."""
     default_runner = "atom.model_engine.model_runner.ModelRunner"

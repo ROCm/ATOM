@@ -28,7 +28,11 @@ from atom.config import Config
 from atom.distributed.kv_events import offset_endpoint
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
-from atom.model_engine.capabilities import WEIGHT_RELOAD_FEATURE, pcp_group_size_of
+from atom.model_engine.capabilities import (
+    WEIGHT_RELOAD_FEATURE,
+    pcp_group_size_of,
+    peers_share_memory,
+)
 from atom.model_engine.collective_rpc import (
     COLLECTIVE_RPC_CMD,
     DISCARD_WEIGHT_SYNC_CMD,
@@ -381,9 +385,7 @@ class CoreManager:
         self.label = label
         self._closed = False  # Track whether already closed
         self._engine_failed = Event()
-        # A DWDP engine reads its peers' expert weights every layer, so one
-        # engine's death stops them all.
-        self._stop_all_on_rank_death = getattr(config, "enable_dwdp", False)
+        self._stop_all_on_rank_death = peers_share_memory(config)
         self.local_engine_count = local_engine_count
         self.global_engine_count = (
             local_engine_count if global_engine_count is None else global_engine_count
@@ -2784,22 +2786,23 @@ class CoreManager:
                 )
 
     def _on_engine_rank_dead(self, dp_rank: int) -> None:
-        """Mark the manager unhealthy, then stop the dead rank -- or, under
-        DWDP, every rank, since the survivors hold the dead one's experts."""
+        """Mark the manager unhealthy, then stop the dead rank -- or, where the
+        engines read each other's memory (`peers_share_memory`), every rank."""
         self._engine_failed.set()
         if not self._stop_all_on_rank_death:
             self._shutdown_engine_core_rank(dp_rank)
             return
         logger.error(
-            f"{self.label}: DP rank {dp_rank} died; --enable-dwdp stops every "
-            f"engine, as each reads the others' experts"
+            f"{self.label}: DP rank {dp_rank} died; stopping every engine, as "
+            f"each reads the others' memory"
         )
         for rank in range(len(self.input_sockets)):
             self._shutdown_engine_core_rank(rank)
 
     def _start_rank_death_watch(self) -> None:
-        """Under DWDP, also catch an EngineCore that dies without sending
-        SHUTDOWN (e.g. SIGKILL) by waiting on the processes themselves."""
+        """Where one death stops every engine, also catch an EngineCore that
+        dies without sending SHUTDOWN (e.g. SIGKILL) by waiting on the
+        processes themselves."""
         if not self._stop_all_on_rank_death:
             return
         sentinels = {

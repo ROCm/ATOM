@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 import torch
 from aiter_stub import atom_without_aiter, stubbed_aiter
-from conftest import atom_config_double
+from conftest import MockConfig, atom_config_double
 
 from atom.config import Config
 from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
@@ -61,6 +61,15 @@ def _pc(dp=4, local=None):
 
 
 _PRODUCER = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
+
+
+def _spec(dspark=True, draft="DSparkMiniMaxDraftModel"):
+    """A speculative config whose draft has the normalized architecture
+    `draft` (M3.1's dense DSpark draft by default)."""
+    return types.SimpleNamespace(
+        use_dspark=lambda: dspark,
+        draft_model_hf_config=types.SimpleNamespace(architectures=[draft]),
+    )
 
 
 def _dwdp(**overrides):
@@ -112,14 +121,28 @@ def test_a_small_token_budget_is_flagged(caplog):
     assert "--max-num-batched-tokens 16384" in caplog.text
 
 
-def test_a_producer_may_carry_a_dspark_drafter():
+@pytest.mark.parametrize(
+    "draft",
+    [
+        "DSparkMiniMaxDraftModel",
+        "K3DSparkModel",
+        "K3DSparkGQAModel",
+        "K3DSparkGQASWAModel",
+    ],
+)
+def test_a_producer_may_carry_a_dense_dspark_drafter(draft):
     """It only writes the draft's context KV for the decode side."""
     Config._init_dwdp(
-        _dwdp(
-            kv_transfer_config=_PRODUCER,
-            speculative_config=types.SimpleNamespace(use_dspark=lambda: True),
-        )
+        _dwdp(kv_transfer_config=_PRODUCER, speculative_config=_spec(draft=draft))
     )
+
+
+@pytest.mark.parametrize("draft", ["DeepseekV4DSparkModel", "DeepseekV41DSparkModel"])
+def test_a_dspark_drafter_with_moe_layers_is_refused(draft):
+    """A draft MoE layer would hold one EP slice with nothing staging the
+    rest: refused before anything is loaded."""
+    with pytest.raises(ValueError, match=f"DSpark draft {draft} has MoE layers"):
+        Config._init_dwdp(_dwdp(speculative_config=_spec(draft=draft)))
 
 
 @pytest.mark.parametrize(
@@ -133,27 +156,21 @@ def test_a_producer_may_carry_a_dspark_drafter():
         ({"prefill_context_parallel_size": 2}, "PCP"),
         ({"decode_context_parallel_size": 2}, "DCP"),
         ({"sequence_parallel_size": 2}, "SP"),
+        ({"speculative_config": _spec(dspark=False)}, "speculative"),
         (
-            {"speculative_config": types.SimpleNamespace(use_dspark=lambda: False)},
-            "speculative",
-        ),
-        (
-            {
-                "speculative_config": types.SimpleNamespace(use_dspark=lambda: True),
-                "kv_transfer_config": None,
-            },
+            {"speculative_config": _spec(), "kv_transfer_config": None},
             "kv_producer",
         ),
         (
             {
-                "speculative_config": types.SimpleNamespace(use_dspark=lambda: False),
+                "speculative_config": _spec(dspark=False),
                 "kv_transfer_config": _PRODUCER,
             },
             "DSpark",
         ),
         (
             {
-                "speculative_config": types.SimpleNamespace(use_dspark=lambda: True),
+                "speculative_config": _spec(),
                 "kv_transfer_config": _PRODUCER,
                 "dspark": types.SimpleNamespace(draft_window_state=True),
             },
@@ -234,9 +251,6 @@ def test_only_mxfp4_experts_are_staged(monkeypatch, modules):
     for cls in (moe.Fp8MoEMethod, moe.UnquantizedFusedMoEMethod, mega):
         with pytest.raises(TypeError, match=f"layers.1.experts uses {cls.__name__}"):
             dwdp.check_validated([mxfp4[0], layer(cls, "layers.1.experts")])
-    bare = types.SimpleNamespace(prefix="layers.1.experts")
-    with pytest.raises(TypeError, match="uses no quant method"):
-        dwdp.check_validated([mxfp4[0], bare])
     # The runtime checks before it shares anything with its peers.
     with pytest.raises(TypeError, match="uses Fp8MoEMethod"):
         dwdp.DWDPRuntime(
@@ -632,39 +646,108 @@ def test_a_forward_cut_short_loads_in_place():
     assert (s, loads) == (0, [(0, 0), (1, 1)])
 
 
-def test_a_moe_layer_built_after_the_target_is_refused(monkeypatch):
-    """A drafter's MoE layer would hold one slice with nothing staging the
-    rest: refused at load time, not at its first forward."""
+class _Moe(torch.nn.Module):
+    """A MoE layer as `staged_layers` sees it: the `expert_pass` every
+    FusedMoE binds, and its prefix."""
+
+    def __init__(self, prefix):
+        super().__init__()
+        self.prefix = prefix
+        self.expert_pass = None
+
+
+def _model(*prefixes):
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList(_Moe(p) for p in prefixes)
+    return model
+
+
+def _runner(model, *drafter):
+    """A runner as `staged_layers` reads it; with a drafter, a speculative
+    config and the drafter built, as `ModelRunner.__init__` leaves them."""
+    runner = types.SimpleNamespace(
+        model=model,
+        config=types.SimpleNamespace(speculative_config=object() if drafter else None),
+    )
+    if drafter:
+        (runner.drafter,) = drafter
+    return runner
+
+
+def test_the_target_layers_are_staged_in_the_order_they_run():
+    """By the decoder layer each prefix names, not by module order (layers.10
+    runs after layers.9); modules without an expert pass are not staged."""
     from atom.model_ops.fused_moe import dwdp
 
-    monkeypatch.setattr(dwdp, "_LAYERS", [])
-    monkeypatch.setattr(dwdp, "_SEALED", False)
-    target = object()
-    dwdp.register_dwdp_layer(target)
-    dwdp.seal_dwdp_layers()
-    with pytest.raises(ValueError, match="after the target model"):
-        dwdp.register_dwdp_layer(object())
-    assert dwdp._LAYERS == [target]
+    model = _model(
+        "model.layers.10.mlp.experts",
+        "model.layers.2.mlp.experts",
+        "model.layers.9.block_sparse_moe.experts",
+    )
+    model.norm = torch.nn.LayerNorm(4)
+    staged = dwdp.staged_layers(_runner(model))
+    assert [m.prefix.split(".")[2] for m in staged] == ["2", "9", "10"]
+    with pytest.raises(ValueError, match="names no decoder layer"):
+        dwdp.staged_layers(_runner(_model("model.mlp.experts")))
+    with pytest.raises(ValueError, match="no MoE layer"):
+        dwdp.staged_layers(_runner(torch.nn.Linear(2, 2)))
+
+
+def test_a_drafter_moe_layer_is_refused_and_a_shared_one_is_not():
+    """A drafter's own MoE layer would hold one EP slice with nothing staging
+    the rest (the config-time refusal's backstop); a module the draft shares
+    with the target is the target's, staged once."""
+    from atom.model_ops.fused_moe import dwdp
+
+    target = _model("model.layers.0.mlp.experts", "model.layers.1.mlp.experts")
+    dense = types.SimpleNamespace(model=torch.nn.Linear(2, 2))
+    shares = types.SimpleNamespace(model=torch.nn.ModuleList([target.layers[1]]))
+    for drafter in ((), (dense,), (shares,)):
+        assert dwdp.staged_layers(_runner(target, *drafter)) == list(target.layers)
+    moe = types.SimpleNamespace(model=_model("mtp.layers.0.ffn.experts"))
+    with pytest.raises(ValueError, match="drafter's MoE layer mtp.layers.0"):
+        dwdp.staged_layers(_runner(target, moe))
+
+
+def test_staging_before_the_drafter_is_built_fails_loudly():
+    """With a speculative config the runner must have built its drafter
+    first: the drafter check is never skipped for want of one."""
+    from atom.model_ops.fused_moe import dwdp
+
+    runner = _runner(_model("model.layers.0.mlp.experts"))
+    runner.config.speculative_config = object()
+    with pytest.raises(AttributeError, match="drafter"):
+        dwdp.staged_layers(runner)
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_the_runner_seals_the_target_before_building_the_drafter(
+def test_the_runner_starts_the_runtime_on_its_built_model_before_warmup(
     monkeypatch, modules, enabled
 ):
-    """`ModelRunner.__init__` seals the DWDP layer registry after the target
-    is built and before the drafter is, and only under `--enable-dwdp`."""
+    """`ModelRunner.__init__` hands itself to `init_dwdp_runtime` (which walks
+    `runner.model` and `runner.drafter`) once the model is built and before
+    the warmup's memory profile, and only under `--enable-dwdp`."""
     from unittest.mock import Mock
 
     from atom.model_engine import model_setup
+    from atom.model_ops.attentions.deepseek_v4_attn import (
+        DeepseekV4AttentionMetadataBuilder as Builder,
+    )
     from atom.model_ops.fused_moe import dwdp, sp_mega_moe
     from atom.utils import debug_helper
 
     mr = modules[0]
     monkeypatch.setenv("ATOM_PP_IPC", "0")
     events = []
+    model = torch.nn.Identity()
 
-    class DrafterReached(Exception):
+    class WarmupReached(Exception):
         pass
+
+    def builder(runner=None, *, model_runner=None):
+        obj = Builder.__new__(Builder)
+        obj.model_runner = model_runner
+        return obj
 
     cfg = types.SimpleNamespace(
         hf_config=types.SimpleNamespace(
@@ -680,7 +763,7 @@ def test_the_runner_seals_the_target_before_building_the_drafter(
             data_parallel_rank_local=0, data_parallel_size=1
         ),
         torch_profiler_dir=None,
-        speculative_config=types.SimpleNamespace(num_speculative_tokens=1),
+        speculative_config=None,
         max_num_batched_tokens=8,
         max_num_seqs=4,
         max_model_len=16,
@@ -689,25 +772,37 @@ def test_the_runner_seals_the_target_before_building_the_drafter(
         enable_dwdp=enabled,
         enable_mixed_prefill_decode=False,
     )
-    monkeypatch.setattr(dwdp, "seal_dwdp_layers", lambda: events.append("seal"))
+
+    def init_runtime(runner):
+        events.append("dwdp")
+        assert runner.model is model
+
+    monkeypatch.setattr(dwdp, "init_dwdp_runtime", init_runtime)
     monkeypatch.setattr(mr, "set_current_atom_config", lambda _: None)
     monkeypatch.setattr(mr, "DynamicChunkingWorker", lambda _: None)
     monkeypatch.setattr(mr, "attn_family", lambda _: None)
     monkeypatch.setattr(mr, "has_mla_indexer", lambda _: False)
-    monkeypatch.setattr(mr, "get_attn_backend", lambda _: None)
+    monkeypatch.setattr(
+        mr,
+        "get_attn_backend",
+        lambda _: types.SimpleNamespace(get_builder_cls=lambda: builder),
+    )
     monkeypatch.setattr(mr, "init_exit_handler", lambda _: None)
     monkeypatch.setattr(mr, "tokenIDProcessor", lambda *a: None)
     monkeypatch.setattr(mr, "sampler_from_config", lambda _: None)
-    monkeypatch.setattr(
-        mr, "get_pp_group", lambda: types.SimpleNamespace(is_last_rank=True)
-    )
     monkeypatch.setattr(model_setup, "support_model_arch_dict", {"test": "test"})
     monkeypatch.setattr(model_setup, "resolve_obj_by_qualname", lambda _: object)
+    monkeypatch.setattr(mr, "sp_is_enabled", lambda: False)
+    monkeypatch.setattr(mr, "mono_decode_installers", {})
+    monkeypatch.setattr(mr.PPAuxRelay, "build", lambda *a: None)
+    monkeypatch.setattr(mr, "initialize_eplb_runtime", lambda _: None)
     monkeypatch.setattr(sp_mega_moe, "initialize_sp_mega_moe", lambda *a: None)
     monkeypatch.setattr(debug_helper, "install_block_forward_hooks", lambda _: 0)
     monkeypatch.setattr(debug_helper, "maybe_dump_weights_and_exit", lambda _: None)
     monkeypatch.setattr(torch, "set_default_dtype", lambda _: None)
     monkeypatch.setattr(torch, "set_default_device", lambda _: None)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda *a: None)
+    monkeypatch.setattr(torch.cuda, "Event", lambda *a: None)
 
     class Runner(mr.ModelRunner):
         def _setup_device_and_distributed(self, *args):
@@ -715,15 +810,156 @@ def test_the_runner_seals_the_target_before_building_the_drafter(
 
         def _build_and_load_model(self, config, model_class, device):
             events.append("model")
-            return torch.nn.Identity()
+            return model
 
-        def _build_and_load_drafter(self):
-            events.append("drafter")
-            raise DrafterReached
+        def allocate_forward_vars(self):
+            self.forward_vars = {"mtp_k": 0}
 
-    with pytest.raises(DrafterReached):
+        def _arm_lossless(self, _):
+            pass
+
+        def _state_pool_names(self):
+            return []
+
+        def _refuse_unrelayed_pp_taps(self, _):
+            pass
+
+        def _init_forward_vars_ring(self):
+            self._fv_ring = [self.forward_vars]
+            self._fv_idx = 0
+
+        def _init_h2d_publication(self):
+            self.h2d_groups = {}
+            self.h2d_owner = object()
+
+        def _maybe_warmup(self):
+            events.append("warmup")
+            raise WarmupReached
+
+    with pytest.raises(WarmupReached):
         Runner(0, cfg)
-    assert events == (["model", "seal", "drafter"] if enabled else ["model", "drafter"])
+    assert events == ["model", *(["dwdp"] if enabled else []), "warmup"]
+
+
+class _Stop(Exception):
+    """Raised by a stand-in the constructor calls: it ran that far."""
+
+
+@pytest.mark.parametrize("dwdp,width", [(False, 4), (True, 1)])
+def test_a_dwdp_runner_sizes_its_running_tokens_for_itself(
+    monkeypatch, modules, dwdp, width
+):
+    """Through the real `ModelRunner.__init__`: the per-DP-rank running-token
+    table every forward settles is one entry wide on an engine that steps
+    alone."""
+    mr = modules[0]
+    monkeypatch.setenv("ATOM_PP_IPC", "0")
+    cfg = types.SimpleNamespace(
+        hf_config=types.SimpleNamespace(
+            model_type="deepseek_v4", architectures=["test"]
+        ),
+        kv_cache_block_size=4,
+        kv_cache_dtype="bf16",
+        enforce_eager=True,
+        tensor_parallel_size=1,
+        tp_world_size=1,
+        parallel_config=types.SimpleNamespace(
+            data_parallel_rank_local=0, data_parallel_size=4
+        ),
+        torch_profiler_dir=None,
+        enable_dwdp=dwdp,
+    )
+
+    def sized(runner):
+        raise _Stop(runner.running_tokens_per_dp_rank.shape)
+
+    monkeypatch.setattr(mr, "set_current_atom_config", lambda _: None)
+    monkeypatch.setattr(mr, "DynamicChunkingWorker", lambda _: None)
+    monkeypatch.setattr(mr, "attn_family", lambda _: None)
+    monkeypatch.setattr(mr, "has_mla_indexer", lambda _: False)
+    monkeypatch.setattr(mr, "get_attn_backend", lambda _: None)
+    # The first call after the table is sized.
+    monkeypatch.setattr(mr, "init_exit_handler", sized)
+
+    class Runner(mr.ModelRunner):
+        def _setup_device_and_distributed(self, *args):
+            self.device = torch.device("cpu")
+
+    with pytest.raises(_Stop) as stopped:
+        Runner(0, cfg)
+    assert stopped.value.args[0] == (width,)
+
+
+def _engine_core(monkeypatch, **overrides):
+    """The real `EngineCore.__init__` on a DP-4 config, its runners, threads
+    and DP group stubbed. Returns the engine and whether it built a prefill
+    delayer."""
+    cls = ec.EngineCore
+    delayers = []
+    monkeypatch.setattr(
+        ec.threading, "Thread", lambda **k: types.SimpleNamespace(start=lambda: None)
+    )
+    monkeypatch.setattr(
+        ec, "init_exit_handler", lambda core: setattr(core, "_finalizer", lambda: None)
+    )
+    monkeypatch.setattr(cls, "_init_data_parallel", lambda *a: None)
+    monkeypatch.setattr(cls, "_post_model_load_hook", lambda *a: None)
+    monkeypatch.setattr(ec.StateRuntime, "from_wire", lambda wire: None)
+
+    def call(name, *a, **k):
+        if name == "get_num_blocks":
+            return {"num_kvcache_blocks": 10, "state_runtime": None}
+        return True
+
+    monkeypatch.setattr(
+        ec, "AsyncIOProcManager", lambda *a, **k: types.SimpleNamespace(call_func=call)
+    )
+    monkeypatch.setattr(ec, "Scheduler", lambda *a, **k: None)
+    monkeypatch.setattr(ec, "EngineUtilityHandler", lambda *a, **k: None)
+    monkeypatch.setattr(ec.tracing, "initialize", lambda: None)
+    monkeypatch.setattr(cls, "_freeze_after_startup", lambda *a: None)
+    monkeypatch.setattr(cls, "_send_ready_signal", lambda *a: None)
+
+    def delayer(self, config, cpu_group=None):
+        delayers.append(config)
+
+    monkeypatch.setattr(cls, "_init_prefill_delayer", delayer)
+    values = {
+        "parallel_config": types.SimpleNamespace(
+            control_address="unused", data_parallel_size=4
+        ),
+        "tp_world_size": 1,
+        "is_multinode_tp": False,
+        "pcp_group_size": 1,
+        "runner_qualname": "unused",
+        "weight_sync_runner": False,
+        "enforce_eager": True,
+        "disagg_is_decode": False,
+        "kv_transfer_config": None,
+        "dp_load_balance": "round_robin",
+    }
+    values.update(overrides)
+    return cls(MockConfig(**values), "unused", "unused"), bool(delayers)
+
+
+@pytest.mark.parametrize("dwdp", [False, True])
+def test_a_dwdp_engine_core_reports_its_backlog(monkeypatch, dwdp):
+    """Through the real `EngineCore.__init__`: under `share_cache` routing a
+    DP engine that steps alone reports its prefill backlog from the plain
+    loop; a lockstep one leaves it to `DPEngineCoreProc`."""
+    core, _ = _engine_core(monkeypatch, enable_dwdp=dwdp, dp_load_balance="share_cache")
+    assert core._report_backlog is dwdp
+
+
+@pytest.mark.parametrize("dwdp", [False, True])
+def test_a_dwdp_engine_core_paces_its_own_prefills(monkeypatch, dwdp):
+    """Through the real `EngineCore.__init__`: the plain engine's prefill
+    interval gate is for engines that step alone, which a DWDP engine is
+    whatever its DP size; a lockstep DP engine's delayer is
+    `DPEngineCoreProc`'s."""
+    monkeypatch.setenv("ATOM_PREFILL_DECODE_INTERVAL", "1")
+    _, paced = _engine_core(monkeypatch, enable_dwdp=dwdp)
+    assert paced is dwdp
 
 
 @pytest.mark.parametrize(
@@ -817,14 +1053,13 @@ def _moe_layer_on_rank_1_of_4(monkeypatch, moe, dwdp, n_shared=0):
 
 
 @pytest.mark.parametrize("dwdp", [False, True])
-def test_a_dwdp_moe_layer_registers_as_it_is_built(monkeypatch, modules, dwdp):
-    """Construction is the only registration: the runtime stages the layers
-    `register_dwdp_layer` saw, each holding its own EP slice."""
+def test_a_moe_layer_is_built_with_its_own_expert_pass(monkeypatch, modules, dwdp):
+    """Construction binds the layer's own pass, DWDP or not: only the runtime
+    rebinds it (`init_dwdp_runtime`), to the target's layers. A DWDP layer
+    holds its own EP slice."""
     moe = modules[2]
-    registered = []
-    monkeypatch.setattr(moe, "register_dwdp_layer", registered.append)
     layer = _moe_layer_on_rank_1_of_4(monkeypatch, moe, dwdp)
-    assert registered == ([layer] if dwdp else [])
+    assert layer.expert_pass == layer._run_experts
     if dwdp:
         assert layer.local_num_experts == 2
 
@@ -839,7 +1074,6 @@ def test_a_dwdp_rank_sizes_its_legacy_shared_expert_for_all_its_rows(
     is sized by EP; a DWDP rank runs it alone on every row, sized by its TP."""
     moe = modules[2]
     seen = []
-    monkeypatch.setattr(moe, "register_dwdp_layer", lambda layer: None)
     monkeypatch.setattr(moe, "init_aiter_topK_meta_data", lambda **kw: seen.append(kw))
     monkeypatch.setattr(moe, "is_rocm_aiter_fuse_routed_scaling_factor", lambda: True)
     layer = _moe_layer_on_rank_1_of_4(monkeypatch, moe, dwdp, n_shared=1)
@@ -917,7 +1151,8 @@ def test_a_per_expert_input_scale_covers_the_whole_staged_table(monkeypatch):
 
 def _moe_layer(**tensors):
     return types.SimpleNamespace(
-        **{n: torch.empty(*s, dtype=d) for n, (s, d) in tensors.items()}
+        prefix="layers.0.experts",
+        **{n: torch.empty(*s, dtype=d) for n, (s, d) in tensors.items()},
     )
 
 

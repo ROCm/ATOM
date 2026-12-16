@@ -865,14 +865,14 @@ def test_dp_moe_original_schedule_preserves_outputs(
     layer = SimpleNamespace(
         dp_size=2,
         moe_parallel_config=SimpleNamespace(
-            use_all2all_kernels=False, dp_logical_ratio=1, pcp_merge=False, dwdp=False
+            use_all2all_kernels=False, dp_logical_ratio=1, pcp_merge=False
         ),
         quant_method=SimpleNamespace(
             select_experts=select_experts, routed_rows_wire=None
         ),
         # The real routing, before the gather: `select_experts` above.
         _route=lambda *args: moe.FusedMoE._route(layer, *args),
-        _run_experts=lambda hidden, weights, ids, x_scale, gathered, **kw: (
+        expert_pass=lambda hidden, weights, ids, x_scale, gathered, **kw: (
             experts(x=hidden, topk_weights=weights, topk_ids=ids)
         ),
         reduce_results=False,

@@ -11,6 +11,7 @@ ATOM (AiTer Optimized Model) supports three parallelism strategies for distribut
 | Sequence Parallel (SP) | `-sp N` / `--sequence-parallel-size N` | Split each batch's tokens across GPUs (Ulysses; `-tp 1`, `-pp 1`, DP1, no EP / TBO / speculative decoding / KV transfer / RapidServe / image input, MHA with heads divisible across the ranks; validated only on MiniMax-M3 MXFP4 at SP4; KV replication, i.e. fewer KV heads than SP ranks, untested) | NCCL All-to-All, AllGather/ReduceScatter |
 | Expert Parallel (EP) | `--enable-expert-parallel` | Distribute MoE experts across GPUs | MORI All-to-All |
 | DP Attention | `--enable-dp-attention` | Flatten DP into TP for MoE layers | NCCL AllGather/ReduceScatter |
+| Distributed Weight DP (DWDP) | `--enable-dwdp` with `-dp N` | Each DP engine keeps 1/N of every MoE layer's routed experts and copies the rest from its peers before the layer runs; the engines step alone, with no collective in the forward. Needs `--enforce-eager`, `-tp 1`, every engine on one node, gfx950 with MXFP4 experts, and a P/D prefill instance (`kv_role` `kv_producer`, optionally with a dense DSpark drafter) or `ATOM_DWDP_AGGREGATED=1`; `--max-num-batched-tokens` of at least 65536 recommended | CUDA IPC peer copies; Gloo once at startup |
 
 **Common configurations:**
 
@@ -78,10 +79,11 @@ Data Parallelism runs multiple independent engine replicas, each handling a subs
 When `data_parallel_size > 1`, `EngineCore.run_engine()` instantiates a `DPEngineCoreProc` instead of a plain `EngineCore`. The exception is `--enable-dwdp`: its engines never run a collective together, so each is a plain `EngineCore` that steps on its own (`dp_lockstep` in `atom/model_engine/capabilities.py`).
 
 ```python
-# atom/model_engine/engine_core.py
+# atom/model_engine/engine_core.py (simplified)
 @staticmethod
 def run_engine(config, input_address, output_address):
-    if config.parallel_config.data_parallel_size > 1:
+    # data_parallel_size > 1, except under --enable-dwdp
+    if dp_lockstep(config):
         engine = DPEngineCoreProc(config, input_address, output_address)
     else:
         engine = EngineCore(config, input_address, output_address)

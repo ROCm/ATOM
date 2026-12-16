@@ -2466,6 +2466,19 @@ def _aiter_has_tp_small_moe() -> bool:
 # the peers' experts (12-08, M3.1-Flash on MI355X: 32K prompts at MNBT 32K left
 # 0.36 s of waiting per forward, MNBT 64K under 25 ms).
 DWDP_MIN_BATCHED_TOKENS = 65536
+# The DSpark drafts DWDP takes, by their normalized architecture: those whose
+# layers have no MoE (a dense MLP each). A draft MoE layer would hold one EP
+# slice with nothing staging the rest; DeepSeek-V4 / V4.1's DSpark blocks are
+# MoE. Deliberately not `_STANDALONE_DSPARK_ARCHS`, though the same today: a
+# standalone draft with MoE layers added there must stay refused here.
+DWDP_DENSE_DSPARK_DRAFTS = frozenset(
+    {
+        "DSparkMiniMaxDraftModel",
+        "K3DSparkModel",
+        "K3DSparkGQAModel",
+        "K3DSparkGQASWAModel",
+    }
+)
 
 
 def _dwdp_gfx() -> str:
@@ -2945,6 +2958,7 @@ class Config:
         dspark_producer = (
             spec is not None and role == "kv_producer" and spec.use_dspark()
         )
+        draft = spec.draft_model_hf_config.architectures[0] if dspark_producer else None
         checks = (
             (dp < 2, f"--data-parallel-size {dp}: DWDP needs at least 2 engines"),
             (self.tensor_parallel_size != 1, "--tensor-parallel-size must be 1"),
@@ -2967,6 +2981,14 @@ class Config:
             (
                 dspark_producer and self.dspark.draft_window_state,
                 "--dspark-config draft_window_state is not supported",
+            ),
+            (
+                dspark_producer and draft not in DWDP_DENSE_DSPARK_DRAFTS,
+                (
+                    f"the DSpark draft {draft} has MoE layers, or is not known "
+                    "to have none; supported drafts: "
+                    f"{', '.join(sorted(DWDP_DENSE_DSPARK_DRAFTS))}"
+                ),
             ),
             (self.eplb_enable, "EPLB is not supported"),
             (self.enable_tbo or self.enable_tbo_decode, "TBO is not supported"),

@@ -931,6 +931,7 @@ def _proposer_with_graph_bs(
         # What `set_forward_context` reads; the warm goes through it.
         parallel_config=types.SimpleNamespace(data_parallel_size=1),
         compilation_config=types.SimpleNamespace(static_forward_context={}),
+        enable_dwdp=False,
     )
     p.device = torch.device("cpu")
     p.mtp_k = mtp_k
@@ -1157,7 +1158,8 @@ def _bare_drafter(dp_size):
     drafter.config = types.SimpleNamespace(
         parallel_config=types.SimpleNamespace(
             data_parallel_size=dp_size, data_parallel_rank=0
-        )
+        ),
+        enable_dwdp=False,
     )
     drafter.runner = types.SimpleNamespace(
         running_tokens_per_dp_rank=np.zeros(dp_size, dtype=np.int32)

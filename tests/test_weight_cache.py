@@ -2408,8 +2408,8 @@ def test_a_launch_the_cache_does_not_serve_loads_from_disk(launch, monkeypatch):
 
 
 def test_a_dwdp_launch_loads_from_disk():
-    """DWDP shares its expert slices over CUDA IPC itself, and the meta build
-    a daemon is checked with would register its MoE layers for staging."""
+    """DWDP exports its expert slices to its peers over CUDA IPC; torch does
+    not export a slice mapped from a daemon's memory."""
     assert preload.unsupported(_launch_config(enable_dwdp=True)) == ["--enable-dwdp"]
 
 

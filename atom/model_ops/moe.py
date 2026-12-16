@@ -7,7 +7,7 @@ from abc import abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
-from functools import cache, lru_cache, partial
+from functools import cache, lru_cache
 
 import torch
 from aiter import ActivationType, QuantType, dtypes, get_hip_quant, topk_gating
@@ -51,7 +51,6 @@ from atom.model_ops.fused_moe.config import (
     mxfp4_w4a8_moe_quant_config,
     mxfp4_w4a16_moe_quant_config,
 )
-from atom.model_ops.fused_moe.dwdp import dwdp_experts, register_dwdp_layer
 from atom.model_ops.fused_moe.expert_layout import (
     MoEExpertLayout,
     SharedExpertMode,
@@ -356,7 +355,7 @@ class FusedMoEParallelConfig:
 
         dp_size = dp_size_
         dp_rank = get_dp_group().rank_in_group if dp_size > 1 else 0
-        if getattr(parallel_config, "enable_dwdp", False):
+        if parallel_config.enable_dwdp:
             # Each DP engine owns the EP slice dp_rank of every layer's routed
             # experts and runs every expert on its own rows.
             return FusedMoEParallelConfig(
@@ -1695,12 +1694,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         # migration. The Triton forward paths bypass that routing flow, and their
         # weight layout is not migration-safe, so EPLB must use the standard path
         # even when no redundant experts are configured.
-        # DWDP swaps only the expert tensors for a staged whole table: the
-        # Triton paths read their own prepared layouts and an EP expert map.
-        atom_config = get_current_atom_config()
-        if getattr(atom_config, "eplb_enable", False) or getattr(
-            atom_config, "enable_dwdp", False
-        ):
+        if getattr(get_current_atom_config(), "eplb_enable", False):
             self.use_triton = False
             self.use_triton_decode = False
             self.use_triton_ep = False
@@ -3979,8 +3973,9 @@ class FusedMoE(torch.nn.Module):
         self.moe_parallel_config = FusedMoEParallelConfig.make(
             tp_size, dp_size, atom_config
         )
-        if self.moe_parallel_config.dwdp:
-            register_dwdp_layer(self)
+        # The routed experts' pass the forward runs; DWDP rebinds it to run on
+        # the staged expert table (`fused_moe/dwdp.py`).
+        self.expert_pass = self._run_experts
         # Attached by `initialize_sp_mega_moe` under -sp --moe-backend mega.
         self.sp_mega_moe = None
         self._comm_fused_moe = None
@@ -6405,11 +6400,7 @@ class FusedMoE(torch.nn.Module):
             hidden_states, topk_weights, topk_ids, *scale = out
             x_scale = scale[0] if scale else None
 
-        # DWDP: the whole table, staged from the peers' slices and this rank's.
-        expert_pass = self._run_experts
-        if self.moe_parallel_config.dwdp:
-            expert_pass = partial(dwdp_experts, self, expert_pass)
-        final_hidden_states = expert_pass(
+        final_hidden_states = self.expert_pass(
             hidden_states,
             topk_weights,
             topk_ids,
@@ -6489,7 +6480,7 @@ class FusedMoE(torch.nn.Module):
 
         # The stand-in copies make the rows the logical group's, as a gather
         # would.
-        final_hidden_states = self._run_experts(
+        final_hidden_states = self.expert_pass(
             hidden_states,
             topk_weights,
             topk_ids,
