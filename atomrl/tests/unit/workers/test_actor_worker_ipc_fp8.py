@@ -27,9 +27,11 @@ class _Sender:
     """Captures the (name, tensor) stream instead of putting it on a socket."""
 
     captured: typing.ClassVar[list[tuple[str, torch.Tensor]]] = []
+    last_kwargs: typing.ClassVar[dict] = {}
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs
+        _Sender.last_kwargs = kwargs
         # main folds the real sender's counters into the returned timing dict.
         self.stats: dict[str, float] = {}
         _Sender.captured = []
@@ -95,3 +97,26 @@ def test_ipc_send_stays_bf16_by_default(worker) -> None:
 
     assert sent["model.layers.0.self_attn.q_proj.weight"].dtype == torch.bfloat16
     assert not any(name.endswith("_scale_inv") for name in sent)
+
+
+def test_atom_ipc_sends_cpu_offload_weights_after_sizing_bucket(worker, monkeypatch):
+    from atomrl.engine.training.fsdp_engine import FSDP2Engine
+
+    engine = FSDP2Engine(
+        model_config={}, engine_config={"param_offload": True}, optimizer_config={}
+    )
+    engine.module = torch.nn.Linear(2, 2, bias=False)
+    worker._engine = engine
+    worker.config = {"policy": {"generation_backend": "atom"}}
+    monkeypatch.setattr(
+        FSDP2Engine, "uses_fsdp2_cpu_offload_policy", property(lambda self: True)
+    )
+
+    worker.update_weights_ipc_send()
+
+    assert engine.module.weight.device.type == "cpu"
+    assert len(_Sender.captured) == 1
+    name, sent = _Sender.captured[0]
+    assert name == "weight"
+    assert sent.is_cuda
+    torch.testing.assert_close(sent.cpu(), engine.module.weight.to(sent.dtype))

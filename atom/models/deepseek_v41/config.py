@@ -431,14 +431,23 @@ def validate_runtime_config(config):
             # in-process offload read SLOT codecs this runtime does not publish.
             # P/D with CPU offload composes one Mooncake leg and one offload tier.
             # A shared UMBP L1 pool (`umbp_pool`) moves PAGEs and replays STATE,
-            # like the Store; it provides the pool, so it stands alone.
+            # like the Store; it provides the pool, so it stands alone. The UMBP
+            # offload tier (`umbp_offload`, which `umbp_pool` at share_ratio 0
+            # resolves to) stores PAGEs like the Store and likewise stands alone.
             (
-                "KV transfer other than lmcache_mp, mooncake_store, mooncake or "
+                "KV transfer other than lmcache_mp, mooncake_store, mooncake, "
                 "umbp_pool (multi: mooncake plus one offload tier)"
             ),
             names is None
             or any(
-                name not in ("lmcache_mp", "mooncake", "mooncake_store", "umbp_pool")
+                name
+                not in (
+                    "lmcache_mp",
+                    "mooncake",
+                    "mooncake_store",
+                    "umbp_offload",
+                    "umbp_pool",
+                )
                 for name in names
             )
             or (
@@ -466,6 +475,16 @@ def validate_runtime_config(config):
             # copies state instead and the Store's PAGE-only load is unsound.
             "Mooncake Store without encoder SWA bounded replay",
             "mooncake_store" in (names or ())
+            and not config.enable_encoder_swa_bounded_replay,
+        ),
+        (
+            # The UMBP offload tier stores PAGEs like the Store, so the same
+            # holds; `names` already names the tier a share_ratio of 0 resolves to.
+            (
+                "the UMBP offload (umbp_pool with share_ratio=0) "
+                "without encoder SWA bounded replay"
+            ),
+            "umbp_offload" in (names or ())
             and not config.enable_encoder_swa_bounded_replay,
         ),
         (

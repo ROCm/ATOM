@@ -1,22 +1,35 @@
-//! With `--kv-events`, the KV event stream of each worker rank is followed from its
-//! registration to its removal, at the endpoint the worker reports for the rank at
-//! `/kv_event_sources` (ROCm/ATOM#3275), and the rank reads meanwhile the store it
-//! reports offloading to.
+//! With `--kv-events`, the KV event stream of each worker registered by rank (and of a
+//! worker of one rank) is followed from its registration to its removal, at the endpoint
+//! the worker reports for the rank: at `/kv_event_sources` (ROCm/ATOM#3275), or, an ATOM
+//! gRPC worker, in its GetServerInfo. The rank reads meanwhile the store it reports
+//! offloading to. A worker of several ranks that is registered as one worker (its pool is
+//! left out of `--dp-aware-pools`, or the router is not DP-aware) has none of them
+//! followed: one worker follows one rank.
+
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use tracing::warn;
+use tracing::{info, warn};
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use crate::{
+    app_context::AppContext,
     core::{
         steps::workflow_data::{LocalWorkerWorkflowData, WorkerRemovalWorkflowData},
-        ConnectionMode,
+        ConnectionMode, Worker,
     },
-    kv_events::source,
+    kv_events::{source, KvEventSource},
+    routers::grpc::engine::atom::{pair::atom_client, server_info_within},
 };
 
-/// Follows every rank just registered, and predicts the prompts routed to every worker. A
-/// worker whose sources cannot be read still serves.
+/// How long an ATOM gRPC worker's sources may take to read: `source::fetch`'s limit over
+/// HTTP. Inside the step's own timeout, so that a worker that does not answer is named
+/// in the step's warning and not cut off by the workflow.
+const GRPC_SOURCES_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Follows the rank of every worker just registered (none for a worker of several ranks
+/// registered as one), and predicts the prompts routed to every worker. A worker whose
+/// sources cannot be read still serves.
 pub struct FollowKvEventsStep;
 
 #[async_trait]
@@ -41,22 +54,25 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
         for worker in workers {
             monitor.register(worker.url());
         }
-        let Some(first) = workers
-            .first()
-            .filter(|worker| matches!(worker.connection_mode(), ConnectionMode::Http))
-        else {
+        let Some(first) = workers.first() else {
             return Ok(StepResult::Skip);
         };
-        let api_key = first.api_key().as_deref();
-        let sources = source::fetch(&app_context.client, first.base_url(), api_key)
-            .await
-            .map_err(|message| {
-                warn!(worker = first.base_url(), error = %message, "Cannot read KV event sources");
-                WorkflowError::StepFailed {
-                    step_id: StepId::new("follow_kv_events"),
-                    message,
-                }
-            })?;
+        // Every rank of an instance registers together: the first one's answer is theirs.
+        let Some(sources) = read_sources(app_context, first).await else {
+            info!(
+                worker = first.base_url(),
+                runtime = %first.metadata().runtime_type,
+                "KV events are not followed: over gRPC only an ATOM worker reports its sources"
+            );
+            return Ok(StepResult::Skip);
+        };
+        let sources = sources.map_err(|message| {
+            warn!(worker = first.base_url(), error = %message, "Cannot read KV event sources");
+            WorkflowError::StepFailed {
+                step_id: StepId::new("follow_kv_events"),
+                message,
+            }
+        })?;
         // The answer is all the ranks read now: a store it leaves out is no longer theirs.
         if let Some(storage) = &app_context.kv_storage {
             for worker in workers {
@@ -76,6 +92,17 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
             let source = match worker.dp_rank().filter(|_| worker.is_dp_aware()) {
                 Some(rank) => sources.get_key_value(&(rank as u32)),
                 None if sources.len() == 1 => sources.first_key_value(),
+                // Not DP-aware under a DP-aware router: its pool is left out on purpose.
+                None if app_context.router_config.dp_aware => {
+                    info!(
+                        worker = worker.url(),
+                        ranks = sources.len(),
+                        "A worker kept as one worker (--dp-aware-pools leaves its pool out) \
+                         reports several ranks: one worker follows one rank's KV events, \
+                         so none of them is followed"
+                    );
+                    continue;
+                }
                 None => {
                     warn!(
                         worker = worker.url(),
@@ -104,6 +131,42 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
         }
         Ok(StepResult::Success)
     }
+}
+
+/// Every rank's source as `worker`'s instance reports them: at `/kv_event_sources` over
+/// HTTP, in its GetServerInfo over ATOM's gRPC. None for another gRPC worker, whose
+/// service reports none.
+pub(super) async fn read_sources(
+    app_context: &AppContext,
+    worker: &Arc<dyn Worker>,
+) -> Option<Result<BTreeMap<u32, KvEventSource>, String>> {
+    match worker.connection_mode() {
+        ConnectionMode::Http => {
+            let api_key = worker.api_key().as_deref();
+            Some(source::fetch(&app_context.client, worker.base_url(), api_key).await)
+        }
+        ConnectionMode::Grpc { .. } if worker.is_atom() => Some(atom_grpc_sources(worker).await),
+        ConnectionMode::Grpc { .. } => None,
+    }
+}
+
+/// The `/kv_event_sources` body in an ATOM gRPC worker's GetServerInfo, asked over the
+/// worker's own client within its health timeout, and `GRPC_SOURCES_DEADLINE` at most.
+async fn atom_grpc_sources(
+    worker: &Arc<dyn Worker>,
+) -> Result<BTreeMap<u32, KvEventSource>, String> {
+    let url = worker.base_url();
+    let health = Duration::from_secs(worker.metadata().health_config.timeout_secs);
+    let deadline = health.min(GRPC_SOURCES_DEADLINE);
+    let connect = async {
+        let client = atom_client(worker).await;
+        client.ok_or_else(|| "its gRPC client could not connect".to_string())
+    };
+    let info = server_info_within(connect, deadline)
+        .await
+        .map_err(|e| format!("{url}: {e}"))?;
+    source::from_body(&info.kv_event_sources_json, url)
+        .map_err(|e| format!("{url}: GetServerInfo's kv_event_sources_json: {e}"))
 }
 
 pub struct StopFollowingKvEventsStep;

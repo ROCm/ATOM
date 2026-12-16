@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Qwen3.8-Flash-Next sequence-parallel HC streams, on CPU with simulated TP ranks."""
+# Copyright (c) 2026 ATOM Project Contributors
+"""Qwen3.8-Flash-Next sequence-parallel HC streams, on CPU with simulated TP ranks.
+
+The real QSA token selection, row-sharded on the GPU, is
+tests/gpu/test_qwen4_exp_sequence_parallel.py."""
 
 import itertools
-import threading
-from concurrent.futures import ThreadPoolExecutor
 from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
+from qwen4_exp_sequence_parallel_helpers import simulated_ranks
 
 qwen4_exp = qwen4_exp_mtp = tp_rows = None
 
@@ -25,74 +28,11 @@ def _qwen_models():
         yield
 
 
-class _Collectives:
-    """In-process TP group: one thread per rank, collectives meet at a barrier."""
-
-    def __init__(self, world: int) -> None:
-        self.world = world
-        self.barrier = threading.Barrier(world, timeout=30)
-        self.slots = [None] * world
-
-    def _exchange(self, rank: int, x: torch.Tensor) -> list[torch.Tensor]:
-        self.slots[rank] = x
-        self.barrier.wait()
-        inputs = list(self.slots)
-        self.barrier.wait()
-        return inputs
-
-    def group(self, rank: int):
-        """aiter's GroupCoordinator for `rank`; SP must ask for its custom
-        collectives."""
-
-        def all_gather(x, use_custom=False, dim=0):
-            assert use_custom and dim == 0 and x.is_contiguous()
-            return torch.cat(self._exchange(rank, x))
-
-        def reduce_scatter_tensor(x, use_custom=True, dim=0):
-            assert use_custom and dim == 0 and x.shape[0] % self.world == 0
-            total = torch.stack(self._exchange(rank, x)).sum(0)
-            return total.chunk(self.world)[rank].clone()
-
-        return SimpleNamespace(
-            all_gather=all_gather,
-            reduce_scatter_tensor=reduce_scatter_tensor,
-            device_communicator=SimpleNamespace(
-                ca_comm=SimpleNamespace(
-                    disabled=False,
-                    should_custom_ag=lambda x: True,
-                    should_custom_rs=lambda x, dim: True,
-                )
-            ),
-        )
-
-
 @pytest.fixture
 def ranks(monkeypatch):
     """`ranks(world, fn)` runs `fn(rank)` on `world` simulated TP ranks; outside
     `ranks` the TP world size is 1."""
-    monkeypatch.setenv("ATOM_USE_CUSTOM_ALL_GATHER", "1")
-    local = threading.local()
-    monkeypatch.setattr(tp_rows, "get_tp_group", lambda: local.group)
-    monkeypatch.setattr(qwen4_exp, "get_tensor_model_parallel_rank", lambda: local.rank)
-    monkeypatch.setattr(
-        qwen4_exp,
-        "get_tensor_model_parallel_world_size",
-        lambda: getattr(local, "world", 1),
-    )
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-
-    def run(world, fn):
-        collectives = _Collectives(world)
-
-        def on_rank(rank):
-            local.rank, local.world = rank, world
-            local.group = collectives.group(rank)
-            return fn(rank)
-
-        with ThreadPoolExecutor(world) as pool:
-            return list(pool.map(on_rank, range(world)))
-
-    return run
+    return simulated_ranks(monkeypatch, qwen4_exp, tp_rows)
 
 
 @pytest.mark.parametrize("trailing", [(6,), (3, 4)], ids=["2d", "3d"])
@@ -648,141 +588,3 @@ def test_drafter_forward_matches_unsharded(ranks, monkeypatch, world, tokens):
         torch.testing.assert_close(out, expected)
         # Both sub-layers ran on all rows and took the sharded path.
         assert seen == [("attn", tokens, True), ("mlp", tokens, True)]
-
-
-def _indexer_layer(qsa_attention, device, pages, block, ratio):
-    """A QSA layer with the real indexer norm / RoPE / caches; the packed
-    projection output is supplied directly as `hidden`."""
-    from atom.model_ops.layernorm import GemmaRMSNorm
-
-    config = SimpleNamespace(
-        head_dim=256,
-        max_position_embeddings=8192,
-        rope_parameters={
-            "rope_type": "default",
-            "rope_theta": 10000000.0,
-            "partial_rotary_factor": 0.25,
-            "mrope_section": [11, 11, 10],
-            "mrope_interleaved": True,
-        },
-    )
-    indexer = qsa_attention.Qwen4ExpIndexer.__new__(qsa_attention.Qwen4ExpIndexer)
-    torch.nn.Module.__init__(indexer)
-    indexer.index_n_heads, indexer.index_kv_heads, indexer.index_head_dim = 4, 1, 128
-    indexer.token_topk, indexer.compress_ratio = 2048, ratio
-    indexer.rotary_emb = qsa_attention.build_qwen4_exp_rope(config, 128).to(device)
-    indexer.q_layernorm = GemmaRMSNorm(128).to(device=device, dtype=torch.bfloat16)
-    indexer.k_layernorm = GemmaRMSNorm(128).to(device=device, dtype=torch.bfloat16)
-    indexer.index_qk_proj = lambda hidden, otype: hidden
-    return SimpleNamespace(
-        indexer=indexer,
-        raw_key_cache=torch.zeros(
-            pages, block, 1, 128, device=device, dtype=torch.bfloat16
-        ),
-        compressed_key_cache=torch.zeros(
-            pages, block // ratio, 1, 128, device=device, dtype=torch.bfloat16
-        ),
-        compressed_key_scale=None,
-        rope_position_cache=None,
-    )
-
-
-def _clone_caches(layer):
-    return SimpleNamespace(
-        **{
-            **vars(layer),
-            "raw_key_cache": layer.raw_key_cache.clone(),
-            "compressed_key_cache": layer.compressed_key_cache.clone(),
-        }
-    )
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
-@pytest.mark.parametrize("is_prefill", [False, True], ids=["triton", "flydsl"])
-@pytest.mark.parametrize("world", [2, 4, 8])
-@torch.inference_mode()
-def test_select_tokens_row_sharded_matches_replicated(
-    ranks, monkeypatch, world, is_prefill
-):
-    """The real `Qwen4ExpAttention._select_tokens(rows=...)`: each rank scores
-    only its own query rows of a prefixed + fresh 1500-row prefill batch and
-    all-gathers the groups; every rank must end with the replicated
-    selection and the same index caches. `is_prefill` turns on the FlyDSL
-    scorer serving prefill uses (gfx942)."""
-    from atom.model_ops.qwen4_exp import qsa_attention
-    from atom.model_ops.qwen4_exp.ops.qsa import qsa_compressed_slots
-
-    if is_prefill:
-        pytest.importorskip("flydsl")
-        from aiter.jit.utils.chip_info import get_gfx_runtime
-
-        if get_gfx_runtime() != "gfx942":
-            pytest.skip("the FlyDSL index scorer is built for gfx942")
-    monkeypatch.setattr(
-        qsa_attention,
-        "get_forward_context",
-        lambda: SimpleNamespace(
-            context=SimpleNamespace(is_draft=False, is_prefill=is_prefill)
-        ),
-    )
-    device, block, ratio = "cuda", 64, 4
-    gen = torch.Generator(device=device).manual_seed(17)
-    seq_lens = (4200, 300)
-    pages_per_req = [-(-s // block) for s in seq_lens]
-    width = max(pages_per_req)
-    pool = torch.randperm(sum(pages_per_req) + width, device=device, generator=gen)
-    tables = pool[: 2 * width].view(2, width).to(torch.int32)
-    base = _indexer_layer(qsa_attention, device, pool.numel(), block, ratio)
-
-    def batch(chunks):
-        """chunks: (request, first position, count) -> hidden, positions, qsa."""
-        logical = torch.cat(
-            [torch.arange(s, s + n, device=device) for _, s, n in chunks]
-        )
-        requests = torch.cat(
-            [
-                torch.full((n,), r, dtype=torch.int32, device=device)
-                for r, _, n in chunks
-            ]
-        )
-        slots = tables[requests.long(), logical // block].long() * block + (
-            logical % block
-        )
-        compressed = torch.empty_like(slots)
-        qsa_compressed_slots(slots, logical, ratio, compressed)
-        lengths = torch.zeros(2, dtype=torch.int32, device=device)
-        for r, s, n in chunks:
-            lengths[r] = s + n
-        qsa = SimpleNamespace(
-            block_tables=tables,
-            token_to_req=requests,
-            logical_positions=logical,
-            slot_mapping=slots,
-            compressed_slot_mapping=compressed,
-            seq_lens=lengths,
-            max_seq_len=int(lengths.max()),
-        )
-        hidden = torch.randn(
-            logical.numel(), 640, device=device, dtype=torch.bfloat16, generator=gen
-        )
-        return hidden, logical[None].expand(3, -1), qsa
-
-    select = qsa_attention.Qwen4ExpAttention._select_tokens
-    # Prefix of request 0, replicated, fills the caches.
-    select(base, *batch([(0, 0, 3000)]))
-    # Prefixed chunk of request 0 plus a fresh request 1: 1500 rows.
-    hidden, positions, qsa = batch([(0, 3000, 1200), (1, 0, 300)])
-    reference = _clone_caches(base)
-    expected = select(reference, hidden, positions, qsa)
-
-    def on_rank(rank):
-        layer = _clone_caches(base)
-        rows = qwen4_exp._SequenceParallel(hidden.shape[0], world, rank)
-        selected = select(layer, hidden, positions, qsa, rows=rows)
-        torch.cuda.synchronize()
-        return selected, layer
-
-    for selected, layer in ranks(world, on_rank):
-        assert torch.equal(selected, expected)
-        for name in ("raw_key_cache", "compressed_key_cache"):
-            assert torch.equal(getattr(layer, name), getattr(reference, name))

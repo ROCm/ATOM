@@ -656,7 +656,7 @@ def test_bf16_v41_keeps_the_namespace_hybrid_gave_it(monkeypatch):
     Window and candidate-block fields do not change this PAGE format.
     Quantized V4.1 has a separate namespace for its source planes.
     """
-    assert offcfg.PAGE_LAYOUT_VERSION == 3
+    assert offcfg.PAGE_LAYOUT_VERSION == 4
 
     def namespace(model_type, **fields):
         config = _config()
