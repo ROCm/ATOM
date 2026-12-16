@@ -180,9 +180,14 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     }
 
     /// Hands the policy the KV tiers of its router: the KV event index, the stores the
-    /// workers read and what a token of each tier counts for. Called once a policy, when
-    /// the router's context is built or the policy is created after it; a policy that
-    /// places by the tiers keeps what it reads of them.
+    /// workers read and what a token of each tier counts for. A policy that places by the
+    /// tiers keeps what it reads of them.
+    ///
+    /// The registry calls this when the router's context is built, for a policy it takes
+    /// after that, and again each time it gives a policy it already holds to a new model.
+    /// So it can be called more than once on the same policy, always with the router's one
+    /// set of tiers, and the first call stands: `cache_aware` and `agentic` keep what
+    /// they took from it and ignore the later ones.
     fn set_kv_tiers(&self, _tiers: &KvTiers) {
         // Default: no-op for policies that do not place by the KV tiers
     }
