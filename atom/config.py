@@ -1964,11 +1964,26 @@ class DCPConfig:
     # attention, KV geometry and MoE stay TP. Requires
     # decode_context_parallel_size == 1 -- see indexer_cp_unsupported_reason.
     indexer_dcp_only: bool = False
+    # The indexer-CP gate (`index_local_step`): a decode step of at most
+    # `indexer_cp_local_max_bs` requests whose longest context is below
+    # `indexer_cp_local_min_ctx` tokens runs the TP-local indexer on graphs
+    # recorded for it. 0: CP on every step. ATOM_M3_INDEXER_CP_MIN_CTX /
+    # ATOM_M3_INDEXER_CP_LOCAL_MAX_BS override.
+    indexer_cp_local_min_ctx: int = 0
+    indexer_cp_local_max_bs: int = 2
 
     def __post_init__(self):
         self.interleave_size = int(self.interleave_size)
         assert self.interleave_size >= 1, "dcp.interleave_size must be >= 1"
         self.indexer_dcp_only = bool(self.indexer_dcp_only)
+        self.indexer_cp_local_min_ctx = int(self.indexer_cp_local_min_ctx)
+        self.indexer_cp_local_max_bs = int(self.indexer_cp_local_max_bs)
+        assert (
+            self.indexer_cp_local_min_ctx >= 0
+        ), "dcp.indexer_cp_local_min_ctx must be >= 0"
+        assert (
+            self.indexer_cp_local_max_bs >= 1
+        ), "dcp.indexer_cp_local_max_bs must be >= 1"
         self.enable_query_replication = bool(self.enable_query_replication)
         self.enable_project_before_merge = bool(self.enable_project_before_merge)
         self.comm_backend = str(self.comm_backend)
@@ -2315,6 +2330,38 @@ def indexer_cp_unsupported_reason(
         # discipline deadlock. The exchange runs in decode top-k only, so
         # prefill-only TBO keeps it.
         return "decode TBO (two-batch overlap)"
+    return None
+
+
+def index_local_unsupported_reason(
+    indexer_cp: bool,
+    enforce_eager: bool,
+    cudagraph_mode: CUDAGraphMode | None,
+    dp_size: int,
+    index_cache_dtype: str | None,
+) -> str | None:
+    """Why the indexer-CP gate (``indexer_cp_local_min_ctx``) cannot run here, or
+    None. Pure for the reason ``indexer_cp_unsupported_reason`` is.
+
+    A TP-local step replays decode request graphs recorded in local mode, so the
+    runner must record them (FULL whole-forward graphs: not eager, not
+    TR_HYBRID, as ``ModelRunner._tr_hybrid_active`` reads the mode); under DP a
+    replica's ranks would agree but v1 does not cover it; and an FP4 scorer
+    record (``fp4`` / ``nvfp4`` index) is the CP shard's, which the TP selector
+    cannot take."""
+    if not indexer_cp:
+        return "indexer CP is off (the gate picks between CP and TP-local)"
+    if enforce_eager:
+        return "--enforce-eager (no decode graphs to record a local set of)"
+    if cudagraph_mode is not None and cudagraph_mode.uses_tr_hybrid():
+        return f"--cudagraph-mode {cudagraph_mode.name} (no FULL decode graphs)"
+    if dp_size > 1:
+        return f"data_parallel_size {dp_size} > 1"
+    if index_cache_dtype in FP4_CACHE_DTYPES:
+        return (
+            f"--index-cache-dtype {index_cache_dtype} (its scorer record is the "
+            "CP shard's; a TP-local step would need its own)"
+        )
     return None
 
 
@@ -3633,6 +3680,36 @@ class Config:
             raise ValueError(
                 "--index-cache-dtype nvfp4 is supported by MiniMax-M3 only"
             )
+        # The indexer-CP gate, here once the CP flag and the index cache are
+        # settled: workers read the main process's answer off the config.
+        dcp = self.dcp_config
+        if envs.ATOM_M3_INDEXER_CP_MIN_CTX is not None:
+            dcp.indexer_cp_local_min_ctx = envs.ATOM_M3_INDEXER_CP_MIN_CTX
+        if envs.ATOM_M3_INDEXER_CP_LOCAL_MAX_BS is not None:
+            dcp.indexer_cp_local_max_bs = envs.ATOM_M3_INDEXER_CP_LOCAL_MAX_BS
+        if dcp.indexer_cp_local_min_ctx:
+            gate_off = index_local_unsupported_reason(
+                dcp.indexer_dcp_only,
+                self.enforce_eager,
+                self.compilation_config.cudagraph_mode,
+                self.parallel_config.data_parallel_size,
+                self.index_cache_dtype,
+            )
+            if gate_off is not None:
+                logger.warning(
+                    "indexer CP gate (indexer_cp_local_min_ctx=%d) disabled: %s.",
+                    dcp.indexer_cp_local_min_ctx,
+                    gate_off,
+                )
+                dcp.indexer_cp_local_min_ctx = 0
+            else:
+                logger.info(
+                    "indexer CP gate enabled: a decode step of at most %d requests "
+                    "whose longest context is below %d tokens runs the TP-local "
+                    "indexer.",
+                    dcp.indexer_cp_local_max_bs,
+                    dcp.indexer_cp_local_min_ctx,
+                )
         if self.speculative_config is not None:
             from atom.spec_decode.draft_kv import draft_owns_kv_pool
 

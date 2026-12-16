@@ -936,6 +936,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # occupancy in the block scorer, winning above ~1M batch*context tokens and
     # losing below. Unset leaves the config field alone.
     "ATOM_M3_INDEXER_CP": lambda: os.getenv("ATOM_M3_INDEXER_CP"),
+    # The indexer-CP gate, as ops overrides for dcp_config: a decode step of at
+    # most LOCAL_MAX_BS requests whose longest context is below MIN_CTX tokens
+    # runs the TP-local indexer on decode graphs recorded for it
+    # (`index_local_step`). Unset leaves the config fields (0: CP on every
+    # step, today's kernels and graphs; 2).
+    "ATOM_M3_INDEXER_CP_MIN_CTX": lambda: _optional_int_env(
+        "ATOM_M3_INDEXER_CP_MIN_CTX", min_value=0
+    ),
+    "ATOM_M3_INDEXER_CP_LOCAL_MAX_BS": lambda: _optional_int_env(
+        "ATOM_M3_INDEXER_CP_LOCAL_MAX_BS", min_value=1
+    ),
+    # Validation only: every gated step, all TP ranks agree on the step's mode
+    # over the CPU group before it launches, and raise instead of hanging.
+    "ATOM_M3_INDEXER_CP_AGREE_CHECK": lambda: _flag_env(
+        "ATOM_M3_INDEXER_CP_AGREE_CHECK"
+    ),
     # MiniMax-M3 sequence-parallel prefill (atom/models/minimax_m3/sp_prefill.py),
     # in ATOM's own engine (not the vLLM / SGLang plugins) under pure TP only (no
     # PP / DP / PCP): from ATOM_M3_SP_MIN_TOKENS tokens (each TBO micro-batch from

@@ -1220,6 +1220,10 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
     # shifted on the device (`consumes_device_verdict`, asked once a step before
     # the metadata; read and cleared by `finish_decode`).
     _device_verdict_step = False
+    # The step's MiniMax-M3 indexer mode (`ForwardMode.index_local`), which the
+    # runner sets before the step's metadata and each capture build while the
+    # indexer-CP gate is on; `finish_decode` and the capture build carry it.
+    index_local = False
 
     def consumes_device_verdict(self, batch: ScheduledBatch, max_seqlen_q: int) -> bool:
         """A verify window (``max_seqlen_q`` > 1) on a step the runner allows
@@ -1346,6 +1350,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                     if attn_metadata.ubatches is not None
                     else self._index_scorers.get("")
                 ),
+                index_local=self.index_local,
             )
 
     def finish_ubatch(
@@ -1480,6 +1485,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 index_scorer=(
                     None if decode_ubatch_slices else self._index_scorers.get("")
                 ),
+                index_local=self.index_local,
             )
 
         positions = var["positions"].copy_to_gpu(scheduled_tokens)

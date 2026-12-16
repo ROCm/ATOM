@@ -136,6 +136,11 @@ from atom.model_ops.eplb import (
     with_eplb_forward_monitor,
 )
 from atom.model_ops.indexer.schedule import skips_index_topk
+from atom.model_ops.minimax_m3.decode_score_policy import (
+    INDEX_LOCAL_PHASE,
+    index_local_capture_sizes,
+    index_local_step,
+)
 from atom.model_ops.rejection_sampler import RejectionSampler
 from atom.model_ops.required_channel import DeviceChannel
 from atom.model_ops.sampler import SAMPLER_EPS, sampler_from_config
@@ -1046,6 +1051,10 @@ class ModelRunner:
     _dv_decode_steps = 0
     _dv_device_steps = 0
     _dv_reported = False
+    # The MiniMax-M3 indexer-CP gate (`_gate_index_local`): (min context, most
+    # requests, ATOM_M3_INDEXER_CP_AGREE_CHECK), set by `capture_cudagraph`
+    # once it recorded the local decode graphs; None keeps CP on every step.
+    _index_local_gate: tuple[int, int, bool] | None = None
 
     def __init__(self, rank: int, config: Config):
         # This process was spawned: it loads the extensions (ATOM_EXTENSIONS) itself.
@@ -3097,6 +3106,39 @@ class ModelRunner:
             )
         return replace(forward_mode, ubatch_slices=ubatch_slices, pcp_groups=pcp_groups)
 
+    def _gate_index_local(
+        self, forward_mode: ForwardMode, batch: ScheduledBatch
+    ) -> ForwardMode:
+        """``forward_mode`` with the step's MiniMax-M3 indexer mode
+        (`index_local_step`), handed to the builder for the step's decode
+        metadata; unchanged, the builder untouched, while the gate is off.
+
+        Every TP rank must take the same mode (a CP rank beside a local peer
+        spins in the candidate mailbox), so it reads only the broadcast batch,
+        the settled shape and the graphs every rank recorded alike."""
+        if self._index_local_gate is None:
+            return forward_mode
+        min_ctx, local_max_bs, agree_check = self._index_local_gate
+        local = index_local_step(
+            min_ctx=min_ctx,
+            local_max_bs=local_max_bs,
+            is_prefill=forward_mode.is_prefill,
+            num_prefill=batch.total_seqs_num_prefill,
+            use_cudagraph=forward_mode.use_cudagraph,
+            running_bs=forward_mode.running_bs,
+            context_lens=batch.context_lens,
+            has_local_graph=lambda: self.req_graph.has(
+                request_bucket(forward_mode.running_bs, forward_mode.max_seqlen_q),
+                phase=INDEX_LOCAL_PHASE,
+            ),
+        )
+        if agree_check:
+            from atom.distributed.indexer_cp import check_index_local_agrees
+
+            check_index_local_agrees(local)
+        self.attn_metadata_builder.index_local = local
+        return replace(forward_mode, index_local=True) if local else forward_mode
+
     def _dspark_apply_q_bucket(self, batch: ScheduledBatch) -> int | None:
         """Shrink this decode step's verify length to one CUDA-graph bucket q,
         and return it -- or None when nothing shrank and the step keeps the
@@ -3487,6 +3529,7 @@ class ModelRunner:
             greedy_verify=self._dp_picks_vote(batch),
         )
         forward_mode = self._cut_ubatches(forward_mode, batch)
+        forward_mode = self._gate_index_local(forward_mode, batch)
         # The step's DP sync, identical on every rank, for readers after the
         # forward (the EPLB forward monitor: its prefill OR and token row; the
         # LM head: whether every rank takes the picks exchange).
@@ -4024,7 +4067,9 @@ class ModelRunner:
                 self.req_graph.replay(
                     key=request_bucket(
                         running_bs, forward_context.attn_metadata.max_seqlen_q
-                    )
+                    ),
+                    # the indexer-CP gate's local recording (`_gate_index_local`)
+                    phase=INDEX_LOCAL_PHASE if forward_mode.index_local else None,
                 )
                 # Drafter aux buffers (if any) refresh on replay: their in-place
                 # copy ops were captured into the graph.
@@ -5645,6 +5690,23 @@ class ModelRunner:
                 full_q_len,
             )
 
+        # The MiniMax-M3 indexer-CP gate: the ladder's sizes of at most
+        # `indexer_cp_local_max_bs` requests are recorded again, after the CP
+        # set, under the "index_local" phase with the TP-local indexer
+        # (`_gate_index_local`). No local pass while the gate is off (min
+        # context 0): the passes are today's.
+        dcp = self.config.dcp_config
+        self._index_local_gate = None
+        index_local_sizes = index_local_capture_sizes(
+            [] if tr_hybrid else self.capture_sizes,
+            dcp.indexer_cp_local_min_ctx,
+            dcp.indexer_cp_local_max_bs,
+        )
+        capture_passes = [(False, q, self.capture_sizes) for q in q_buckets]
+        if index_local_sizes:
+            capture_passes += [(True, q, index_local_sizes) for q in q_buckets]
+        index_local_start = None
+
         self.h2d_owner.begin()
         self.attn_metadata_builder.blank_cache_write_targets()
         self.h2d_owner.finish()
@@ -5678,15 +5740,18 @@ class ModelRunner:
             return self._build_capture(stage_and_build, *args, **kwargs)
 
         with pause_gc(), graph_capture(), self.capture_profiler as prof:
-            for max_q_len in q_buckets:
-                capture_range = (
-                    tqdm.tqdm(self.capture_sizes)
-                    if self.rank == 0
-                    else self.capture_sizes
-                )
+            for index_local, max_q_len, sizes in capture_passes:
+                if index_local and index_local_start is None:
+                    index_local_start = time.time()
+                    # the local passes' metadata (`finish_decode`'s too)
+                    self.attn_metadata_builder.index_local = True
+                capture_range = tqdm.tqdm(sizes) if self.rank == 0 else sizes
                 for bs in capture_range:
                     if self.rank == 0:
-                        capture_range.set_description(f"Capturing {bs=}, {max_q_len=}")
+                        capture_range.set_description(
+                            f"Capturing {bs=}, {max_q_len=}"
+                            + (" index_local" if index_local else "")
+                        )
 
                     # The bucket's rows, which every DP rank records alike.
                     running_tokens = bs * max_q_len
@@ -5699,7 +5764,9 @@ class ModelRunner:
                     # after the skip above so a skipped bs never claims a file;
                     # its handful of Python statements just fold into the next
                     # iteration's window.
-                    self._capture_trace_tag = f"bs_{bs}_q_{max_q_len}"
+                    self._capture_trace_tag = f"bs_{bs}_q_{max_q_len}" + (
+                        "_index_local" if index_local else ""
+                    )
                     # A bucket that splits is recorded split at the bucket
                     # (`ForwardMode.decode_ubatch_slices`).
                     ubatch_slices = self._bucket_ubatches(bs, max_q_len)
@@ -5780,7 +5847,9 @@ class ModelRunner:
 
                         self.h2d_owner.check_sealed()
                         self.req_graph.record(
-                            full_forward, key=request_bucket(bs, max_q_len)
+                            full_forward,
+                            key=request_bucket(bs, max_q_len),
+                            phase=INDEX_LOCAL_PHASE if index_local else None,
                         )
                     torch.cuda.synchronize()
                     # After the sync: the warmup forward's kernels must have
@@ -5789,6 +5858,32 @@ class ModelRunner:
                     if prof is not None:
                         prof.step()
                         self._capture_trace_tag = None
+            if index_local_start is not None:
+                self.attn_metadata_builder.index_local = False
+                self._index_local_gate = (
+                    dcp.indexer_cp_local_min_ctx,
+                    dcp.indexer_cp_local_max_bs,
+                    envs.ATOM_M3_INDEXER_CP_AGREE_CHECK,
+                )
+                if self.rank == 0:
+                    logger.info(
+                        "indexer CP gate: %d index_local decode graphs (bs %s, q "
+                        "buckets %s) recorded in %.2f seconds; a decode step of at "
+                        "most %d requests whose longest context is below %d tokens "
+                        "replays them%s",
+                        len(index_local_sizes) * len(q_buckets),
+                        index_local_sizes,
+                        q_buckets,
+                        time.time() - index_local_start,
+                        dcp.indexer_cp_local_max_bs,
+                        dcp.indexer_cp_local_min_ctx,
+                        (
+                            " (ATOM_M3_INDEXER_CP_AGREE_CHECK: the TP ranks agree "
+                            "on every gated step)"
+                            if envs.ATOM_M3_INDEXER_CP_AGREE_CHECK
+                            else ""
+                        ),
+                    )
             # Inside the `with`: graph_capture() arms the custom all-reduce for
             # capture and pause_gc() keeps the collector from aborting one. The
             # drafter gets the capture builder already bound to this backend's

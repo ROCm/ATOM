@@ -1,8 +1,8 @@
 """MiniMax-M3 indexer context-parallel FP4 block scorer for gfx1250 (FlyDSL).
 
-Drop-in for ``indexer_context_parallel._context_score`` on the FP4 index cache
-with ``fill_dead_slots=False``: the same [heads, tokens, local] FP32 scores, bit
-for bit (slots past a request's live blocks are left unwritten, as there).
+Drop-in for ``indexer_context_parallel._context_score`` on the FP4 index cache:
+the same [heads, tokens, local] FP32 scores, bit for bit (slots past a request's
+live blocks are left unwritten, as there).
 
 Math -- the Triton scorer's ``nvfp4_scaled_dot`` + ``nvfp4_block_max``, same
 instructions, operand roles and accumulation order: per 16-key tile one
@@ -574,8 +574,8 @@ def cp_scores_fp4(
     ring=CP_FLYDSL_RING,
 ):
     """Fill ``scores`` [heads, tokens, ceil(blocks / world)] FP32 like
-    ``_context_score`` with ``fill_dead_slots=False`` (slots past a request's
-    live blocks are left unwritten). Inputs as `indexer_context_scores`
+    ``_context_score`` (slots past a request's live blocks are left
+    unwritten). Inputs as `indexer_context_scores`
     validates them; ``supported`` must hold."""
     tokens, heads, _ = idx_q.shape
     if tokens == 0:

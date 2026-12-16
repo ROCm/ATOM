@@ -116,6 +116,10 @@ class MiniMaxM3SparseMetadata:
     """This step's chain-eligible sparse layers may run the QKV front chain
     (`minimax_m3/qkv_chain.py`): decided once per step here, True on a decode step
     that is not a drafter's warmup pass, False on prefill."""
+    index_local: bool = False
+    """This decode step's sparse layers run the TP-local indexer under indexer CP:
+    the rank's own head, every block, no candidate exchange (`index_local_step`,
+    `ForwardMode.index_local`); False on prefill and a drafter's mid-step."""
 
 
 def qkv_chain_step() -> bool:
@@ -211,6 +215,7 @@ def make_sparse_decode_metadata(
     n_valid_column_per_row_out: torch.Tensor | None = None,
     index_scorer: IndexScoreBuffers | None = None,
     qkv_chain: bool = True,
+    index_local: bool = False,
 ) -> MiniMaxM3SparseMetadata:
     """``index_scorer`` is the builder's FP4 (MXFP4 or NVFP4) index scorer record (None
     for any other index cache): the step's work map is built into its capacity buffer here, once, at
@@ -221,7 +226,8 @@ def make_sparse_decode_metadata(
     run (pad requests: length 0): the map and ``n_valid_column_per_row`` both follow
     that batch. ``qkv_chain`` is the step's QKV chain decision
     (`MiniMaxM3SparseMetadata.qkv_chain`); a warmup pass, whose attention is skipped,
-    passes False.
+    passes False. ``index_local`` is the step's indexer mode
+    (`MiniMaxM3SparseMetadata.index_local`).
     """
     decode = MiniMaxM3SparseDecodeMetadata(
         seq_lens=seq_lens, block_table=block_table, max_query_len=max_query_len
@@ -260,6 +266,7 @@ def make_sparse_decode_metadata(
         ),
         index_scorer=step_scorer,
         qkv_chain=qkv_chain,
+        index_local=index_local,
     )
 
 

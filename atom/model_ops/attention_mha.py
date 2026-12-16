@@ -2308,6 +2308,8 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             max_seq_len,
             # index_q_shape already separates CP (T,4,128) from TP (T,1,128),
             # but the arm is what decides the value's meaning; keep it explicit.
+            # A CP layer's TP-local step keys (T,4,128) too, taken before its
+            # head slice: its mode tells it apart ("decode_local").
             self.indexer_cp_group is not None,
         )
 
@@ -2770,9 +2772,15 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         decode_md = sparse_metadata.decode
         assert decode_md is not None, "sparse decode metadata missing"
         max_query_len = getattr(decode_md, "max_query_len", 1)
+        # Under indexer CP, the step's mode (`index_local_step`, one for every
+        # rank): a TP-local step scores this rank's own head over every block,
+        # with no candidate exchange.
+        index_local = self.indexer_cp_group is not None and getattr(
+            sparse_metadata, "index_local", False
+        )
 
         topk_key = self._topk_cache_key(
-            "decode",
+            "decode_local" if index_local else "decode",
             index_q,
             decode_md.block_table,
             decode_md.seq_lens,
@@ -2803,6 +2811,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             if index_q is None:
                 raise RuntimeError("MiniMax-M3 index cache miss on a skip-index layer")
             index_q = index_q[:rows]
+            if index_local:
+                # head r of the replicated projection, as prefill reads it
+                index_q = index_q[:, self.indexer_cp_rank : self.indexer_cp_rank + 1]
             if self._fused_verify_topk(index_q, max_query_len):
                 # gfx950, the NVFP4 pool: the attention reads top-k ids only.
                 from atom.model_ops.minimax_m3.nvfp4_kernels.nvfp4 import Nvfp4Cache
@@ -2861,7 +2872,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                     fused_scores = minimax_m3_index_score_decode(*index_args)
                 fused_select = True
                 sparse_bt = sparse_ctx = None
-            elif self.indexer_cp_group is not None:
+            elif self.indexer_cp_group is not None and not index_local:
                 selected = self._cp_index_topk_decode(
                     index_q,
                     decode_md.block_table,
