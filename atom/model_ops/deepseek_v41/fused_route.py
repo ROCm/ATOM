@@ -325,6 +325,215 @@ class FusedRoute:
             HAS_NUM_VALID=num_valid is not None,
             MAP=tables is not None,
             RECORD=tables is not None and tables.load is not None,
+            RECORD_GATED=tables is not None
+            and tables.load is not None
+            and tables.record_on is not None,
             num_warps=1,
         )
         return out_w, out_ids
+
+
+# Widest step `PlacedTopk` takes. Its load record is one atomic a selected slot
+# (aiter's kernel runs a row a wave), which queue on hot experts while EPLB
+# learns: past the decode widths (MI355X, 384 experts: 7.5 vs 7.0 us at 1024
+# rows with the record on) the separate launches, whose record histograms a
+# block first, are cheaper. Once EPLB is frozen the record is off and the one
+# launch is the cheaper at every width.
+PLACED_MAX_ROWS = 1024
+
+
+class PlacedTopk:
+    """`layer`'s routes for a step where EPLB places the layer, by aiter's
+    `sqrtsoftplus_topk` with the layer's placement (`ExpertPlacement`): one
+    launch that selects the logical experts, as `topk_gating` does, and writes
+    their physical slots and records their load, as `eplb._eplb_route` does
+    after it -- the same ids, weights and counts, without the second launch.
+
+    For the steps `FusedRoute` does not take (more than its `MAX_ROWS` rows,
+    redundant experts) where the layer's routing is plain: sqrtsoftplus with a
+    selection bias, renormalized top-k, no shared expert in the routed call and
+    nothing to widen (`to_dispatch_space` the identity), aiter's shapes (384
+    experts top-6, 128 top-3) on gfx950. `__call__` returns None for a step it
+    does not take: EPLB does not place the layer (yet), the rows are not
+    aiter's kernel's, or the owner's routing is not plain this step."""
+
+    def __init__(
+        self,
+        layer,
+        bias: torch.Tensor,
+        routed_scaling_factor: float,
+        applies: Callable[[], bool] | None = None,
+    ):
+        self.layer = layer
+        self.bias = bias
+        self.routed_scale = float(routed_scaling_factor)
+        self.applies = applies
+        self.top_k = int(layer.top_k)
+        self.num_experts = int(layer.expert_layout.num_routed)
+        self._always_on: torch.Tensor | None = None
+
+    @staticmethod
+    def unsupported_reason(layer) -> str | None:
+        """Why `layer`'s routing is not the one `PlacedTopk` takes, or None.
+        Static: the layer's configuration only."""
+        from atom.model_ops.moe import Mxfp4MoEMethod
+
+        layout = layer.expert_layout
+        checks = (
+            ("aiter placement", lambda: _aiter_placement() is not None),
+            # `Mxfp4MoEMethod.place_experts`: the EPLB map and record, then
+            # `to_dispatch_space`, the identity without a dispatch remap.
+            ("mxfp4 method", lambda: isinstance(layer.quant_method, Mxfp4MoEMethod)),
+            (
+                "no shared expert in the routed call",
+                lambda: not layout.shared_is_routed
+                and not layout.uses_dispatch_remap
+                and layer.num_fused_shared_experts == 0,
+            ),
+            ("sqrtsoftplus", lambda: layer.scoring_func == "sqrtsoftplus"),
+            ("renormalize", lambda: bool(layer.renormalize)),
+            ("no grouped top-k", lambda: not layer.use_grouped_topk),
+            ("no balance logits", lambda: layer.balance_router_logits is None),
+            (
+                "no router weight on input",
+                lambda: not layer.apply_router_weight_on_input,
+            ),
+            (
+                "aiter shape",
+                lambda: (int(layout.num_routed), int(layer.top_k))
+                in ((384, 6), (128, 3)),
+            ),
+        )
+        for name, ok in checks:
+            if not ok():
+                return name
+        return None
+
+    @classmethod
+    def for_layer(
+        cls,
+        layer,
+        bias: torch.Tensor | None,
+        routed_scaling_factor: float,
+        applies: Callable[[], bool] | None = None,
+    ) -> "PlacedTopk | None":
+        """One where `layer`'s routing is the one taken and its owner routes by
+        a bias, else None."""
+        if bias is None or cls.unsupported_reason(layer) is not None:
+            return None
+        return cls(layer, bias, routed_scaling_factor, applies)
+
+    def _placement(self, tables, device):
+        ExpertPlacement = _aiter_placement()[0]
+        from atom.model_ops.eplb import _replica_spread
+
+        record_on = tables.record_on
+        if tables.load is not None and record_on is None:
+            # Tables without a record flag record whenever they have a buffer.
+            if self._always_on is None or self._always_on.device != device:
+                self._always_on = torch.ones(1, dtype=torch.int32, device=device)
+            record_on = self._always_on
+        dp_size, dp_rank = _replica_spread(False)
+        return ExpertPlacement(
+            dispatch=tables.dispatch,
+            replica_count=tables.cnt,
+            replicas=tables.l2p,
+            load=tables.load,
+            record_on=record_on if tables.load is not None else None,
+            dp_size=int(dp_size),
+            dp_rank=int(dp_rank),
+        )
+
+    def __call__(
+        self, router_logits: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """`(weights, ids)` on the physical experts, or None for a step it does
+        not take."""
+        if self.applies is not None and not self.applies():
+            return None
+        if (
+            router_logits.dim() != 2
+            or router_logits.shape[1] != self.num_experts
+            or router_logits.shape[0] > PLACED_MAX_ROWS
+        ):
+            return None
+        from atom.model_ops.eplb import eplb_route_tables
+        from atom.utils.forward_context import pass_scheduled_tokens_gpu
+
+        device = router_logits.device
+        tables = eplb_route_tables(self.layer, device)
+        if tables is None or tables.num_logical != self.num_experts:
+            return None
+        _, placement_supported, topk_supported, sqrtsoftplus_topk = _aiter_placement()
+        rows = router_logits.shape[0]
+        ids = torch.empty((rows, self.top_k), dtype=torch.int32, device=device)
+        weights = torch.empty((rows, self.top_k), dtype=torch.float32, device=device)
+        num_valid = pass_scheduled_tokens_gpu(rows)
+        placement = self._placement(tables, device)
+        if not (
+            topk_supported(
+                weights,
+                ids,
+                router_logits,
+                self.bias,
+                True,
+                self.routed_scale,
+                "sqrtsoftplus",
+                0,
+                num_valid,
+            )
+            and placement_supported(placement, router_logits)
+        ):
+            return None
+        sqrtsoftplus_topk(
+            weights,
+            ids,
+            router_logits,
+            self.bias,
+            True,
+            self.routed_scale,
+            num_valid,
+            placement,
+        )
+        return weights, ids
+
+
+def _aiter_placement():
+    """aiter's placed `sqrtsoftplus_topk` (`ExpertPlacement`,
+    `expert_placement_supported`, `sqrtsoftplus_topk_supported`,
+    `sqrtsoftplus_topk`), or None where the installed aiter has none."""
+    try:
+        from aiter.ops.flydsl.sqrtsoftplus_topk import (
+            ExpertPlacement,
+            expert_placement_supported,
+            sqrtsoftplus_topk,
+            sqrtsoftplus_topk_supported,
+        )
+    except ImportError:
+        return None
+    return (
+        ExpertPlacement,
+        expert_placement_supported,
+        sqrtsoftplus_topk_supported,
+        sqrtsoftplus_topk,
+    )
+
+
+def first_route(*routes):
+    """A layer's `fused_route` that asks `routes` (None ones skipped) in turn and
+    takes the first that routes the step, or None where none is given."""
+    routes = tuple(r for r in routes if r is not None)
+    if not routes:
+        return None
+    if len(routes) == 1:
+        return routes[0]
+
+    def route(router_logits):
+        for r in routes:
+            out = r(router_logits)
+            if out is not None:
+                return out
+        return None
+
+    route.routes = routes
+    return route

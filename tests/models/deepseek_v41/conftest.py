@@ -12,7 +12,7 @@ import torch
 from conftest import atom_config_double
 
 from atom.config import use_custom_atom_config
-from atom.model_ops.deepseek_v41.fused_route import FusedRoute
+from atom.model_ops.deepseek_v41.fused_route import FusedRoute, PlacedTopk
 
 from .reference import load_reference
 
@@ -150,6 +150,7 @@ def unallocated_moe(monkeypatch, engine_config):
     # the one-launch routing kernel reads the experts' FusedMoE layout, which
     # the recorder's unallocated experts do not have: no layer routes by it
     monkeypatch.setattr(FusedRoute, "for_layer", staticmethod(lambda *a, **k: None))
+    monkeypatch.setattr(PlacedTopk, "for_layer", staticmethod(lambda *a, **k: None))
 
     hf = get_hf_config(str(FIXTURES))
     hf.engram_layer_ids = ()
