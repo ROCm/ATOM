@@ -135,8 +135,11 @@ class CriticWorker(BaseWorker):
                 torch.zeros(batch["input_ids"].shape[0], batch["input_ids"].shape[1]),
             )
 
+        # The values join the caller's batch: keep them on its device, where its
+        # rewards and masks are, so GAE and the metrics do not mix devices.
+        values = values.detach().to(batch["input_ids"].device)
         return DataProto(
-            tensors={"values": values.detach().cpu(), "input_ids": batch["input_ids"]},
+            tensors={"values": values, "input_ids": batch["input_ids"]},
             meta=dict(batch.meta),
         )
 
