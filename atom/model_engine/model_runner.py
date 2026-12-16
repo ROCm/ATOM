@@ -114,10 +114,11 @@ from atom.model_engine.token_logprobs import (
 )
 from atom.model_loader.weight_cache.client import (
     daemon_load_extra,
+    disk_drafter_refusal,
     load_drafter_from_cache,
     load_from_cache,
 )
-from atom.model_loader.weight_cache.export import has_post_load, run_post_load_hooks
+from atom.model_loader.weight_cache.export import post_load_refusal, run_post_load_hooks
 from atom.model_loader.weight_utils import params_on_meta
 from atom.model_ops.attentions.pool_layout.entry_arena import plan_regions
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import (
@@ -4112,33 +4113,26 @@ class ModelRunner:
 
     def other_weights_refusal(self) -> str | None:
         """Why this rank could not go on once the weights it maps hold other
-        values (None: it could), the same on every rank of the launch: a
-        write in place leaves what is kept of the checkpoint or made of the
-        weights elsewhere (mono kernels' copies, an attention backend's own
-        tables, what a post-load hook made). Not asked of a drafter: the
-        daemon writes no other values for a launch that has one."""
+        values (None: it could), the same on every rank: mono kernels' copies,
+        a post-load hook not declared in place, a drafter it read from disk."""
         if envs.ATOM_MONO_ENABLE:
             return (
                 "mono kernels may serve, and keep copies of the weights "
                 "(ATOM_MONO_ENABLE=0 serves without them)"
             )
-        if self.attn_metadata_builder.keeps_checkpoint_state:
-            return (
-                "its attention backend keeps tables it read from the "
-                "checkpoint: a load leaves them"
-            )
-        if any(has_post_load(mod) for mod in self.model.modules()):
-            return (
-                "a module keeps what its post_load hook made of the weights: "
-                "a load leaves it"
-            )
-        return None
+        why = post_load_refusal(self.model)
+        if why is None and hasattr(self, "drafter"):
+            why = post_load_refusal(self.drafter.model)
+        return why or disk_drafter_refusal()
 
     def weights_changed(self) -> None:
         """A weight cache daemon wrote other values into the weights, the
-        experts where a load leaves them: EPLB, if on, starts again from that
-        placement (collective on the EP group)."""
+        drafter's too: EPLB, if on, starts again from a load's placement
+        (collective on the EP group, the last write), then post_load runs."""
         reset_eplb_placement()
+        run_post_load_hooks(self.model)
+        if hasattr(self, "drafter"):
+            run_post_load_hooks(self.drafter.model)
 
     def undo_weight_changes(self) -> list[str]:
         """A weight cache daemon's `restore`: undo what this rank's components
