@@ -890,6 +890,17 @@ def test_a_pd_tp_wider_than_the_drafts_kv_heads_is_refused(
     ) == refused
 
 
+@pytest.mark.parametrize("tp", [4, 8, 16])
+def test_a_pd_dep_decode_keeps_the_window_at_any_tp(tp):
+    """DP attention runs each engine at TP1 with every draft head, so a DEP8
+    decode takes the producer's ring whole; only `-tp` is still 8 when the
+    config is checked."""
+    config = _transferring(PRODUCER)
+    config.tensor_parallel_size = tp
+    config.enable_dp_attention = True
+    assert dw.draft_window_refusal(config) is None
+
+
 def test_the_config_refuses_a_window_it_cannot_keep_at_startup():
     from atom.config import DSparkConfig
 

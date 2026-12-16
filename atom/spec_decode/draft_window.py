@@ -192,9 +192,17 @@ def draft_window_refusal(config: Any) -> str | None:
         not KVConnectorFactory.is_offload_backend(name)
         for name, _ in KVConnectorFactory.leaf_connectors(config) or ()
     )
-    if transfers and config.tensor_parallel_size > heads:
+    # DP attention (DEP) runs every engine at TP1 (`engine_core_mgr` rewrites
+    # `tensor_parallel_size` after this check): each rank holds every draft head
+    # and takes the producer's ring whole.
+    tp = (
+        1
+        if getattr(config, "enable_dp_attention", False)
+        else config.tensor_parallel_size
+    )
+    if transfers and tp > heads:
         return (
-            f"TP {config.tensor_parallel_size} replicates the draft's {heads} KV "
+            f"TP {tp} replicates the draft's {heads} KV "
             "heads, which the ring's P/D slot transfer does not describe"
         )
     return None
