@@ -111,9 +111,9 @@ R_XB = R_STEPS * 2 * 16 * 16  # 12288 B of x B fragments a split
 # shared gate_up (gemm_a8w8_mx32_t16x32x512_..._sk4_fsk) and down (batched_gemm_a8w8_mx32_t16x64x128_..._sk1)
 S_INTER = 768
 # The shared gate_up's K splits: production's kernel for this GEMM decides the sum order this launch must repeat.
-# 8 = ``gemm_a8w8_mx32_stream ... wn1_wk8_sk1`` (8 K waves of contiguous 768-wide ranges, a 6-step chain each from
-# zero, partials summed in wave order): aiter's choice at 8 rows on the 12-08 rebase. 4 = ``gemm_a8w8 mx32 sk4
-# fsk`` (4 splits of 12 steps), the kernel this launch was first written against.
+# 4 = ``gemm_a8w8 mx32 sk4 fsk`` (4 splits of 12 steps), the kernel this launch was written against. 8 =
+# ``gemm_a8w8_mx32_stream ... wn1_wk8_sk1`` (8 K waves of contiguous 768-wide ranges, a 6-step chain each from
+# zero, partials summed in wave order): aiter's choice at 8 rows on the 12-08 rebase.
 S_SPLIT = envs.ATOM_M3_MF_GATE_UP_SPLIT
 assert S_SPLIT in (4, 8), f"mf: gate_up K splits {S_SPLIT}"
 S_CHUNK = HIDDEN // S_SPLIT  # 768 (1536 at 4 splits)

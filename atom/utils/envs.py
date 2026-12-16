@@ -1219,10 +1219,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # launches (and the MoE front then runs the shared down itself).
     "ATOM_M3_MOE_TAIL_LAUNCH": lambda: _flag_env("ATOM_M3_MOE_TAIL_LAUNCH", "1"),
     # MiniMax-M3 MoE front launch (`mf`): the K splits of its shared gate_up, i.e.
-    # the sum order of the production kernel it stands in for. 8 (default): the
-    # stream kernel's 8 K waves (the 12-08 rebase's aiter); 4: split-K 4.
+    # the sum order of the production kernel it stands in for. 4 (default):
+    # split-K 4; 8: the stream kernel's 8 K waves (the 12-08 rebase's aiter runs
+    # the shared gate_up that way at 8 rows). Measured on that stack: the same
+    # greedy text at 4 and at 8, and 8 costs 3.5 us more a call.
     "ATOM_M3_MF_GATE_UP_SPLIT": lambda: int(
-        os.getenv("ATOM_M3_MF_GATE_UP_SPLIT", "8").strip() or "8"
+        os.getenv("ATOM_M3_MF_GATE_UP_SPLIT", "4").strip() or "4"
     ),
     # Diagnostic: on eager calls, compare the MoE front launch's routes and shared
     # output with production's kernels on the same rows and log the counts.
