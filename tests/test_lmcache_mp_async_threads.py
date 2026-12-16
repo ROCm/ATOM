@@ -739,6 +739,18 @@ def test_a_held_decode_save_never_blocks_preemption():
     assert str(seq.id) not in mp._save_tracker  # no save reads freed blocks
 
 
+def test_the_vllm_plugin_keeps_the_decode_save_switch_off(monkeypatch):
+    """The plugin's requests (`SeqView`) carry no ATOM status or leave reason:
+    its MP scheduler leaves the switch off rather than read them."""
+    plugin = pytest.importorskip("atom.plugin.vllm.kv_transfer.plugin_schedulers")
+    monkeypatch.setenv("OFFLOAD_MP_DEFER_DECODE_SAVE", "1")
+    monkeypatch.setattr(
+        mp_scheduler, "_make_scheduler_adapter", lambda *a, **k: _Adapter(_Client(0))
+    )
+    assert mp_scheduler.LMCacheMPConnectorScheduler(_config())._hold_decode_saves
+    assert not plugin.PluginMPScheduler(_config())._hold_decode_saves
+
+
 def test_note_is_ignored_when_same_step_saves_are_off():
     sched = _same_step_scheduler()
     sched._same_step_save = False

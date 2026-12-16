@@ -302,6 +302,8 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
 
     def release_stalled_save(self, seq: Any) -> None:
         super().release_stalled_save(seq)
+        if not self._hold_decode_saves:
+            return
         # `preempt` marks the request WAITING, then frees its blocks: drop the
         # held save before the save loop could read them.
         sid = str(seq.id)
