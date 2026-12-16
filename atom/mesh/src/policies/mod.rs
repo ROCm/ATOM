@@ -36,7 +36,7 @@ pub use round_robin::RoundRobinPolicy;
 pub use session_affinity::SessionAffinityPolicy;
 #[cfg(test)]
 pub(crate) use tiers::testing as store_testing;
-pub(crate) use tiers::KvTiers;
+pub use tiers::KvTiers;
 pub use tree::PrefixMatchResult;
 
 pub use crate::kv_tiers::TierWeights;
@@ -176,6 +176,14 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     /// This is useful for policies that maintain state (e.g., round-robin counters).
     fn reset(&self) {
         // Default: no-op for stateless policies
+    }
+
+    /// Hands the policy the KV tiers of its router: the KV event index, the stores the
+    /// workers read and what a token of each tier counts for. Called once a policy, when
+    /// the router's context is built or the policy is created after it; a policy that
+    /// places by the tiers keeps what it reads of them.
+    fn set_kv_tiers(&self, _tiers: &KvTiers) {
+        // Default: no-op for policies that do not place by the KV tiers
     }
 
     /// Get as Any for downcasting

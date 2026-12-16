@@ -10,8 +10,8 @@ use dashmap::DashMap;
 use rand::{seq::IteratorRandom, Rng};
 
 use super::{
-    get_healthy_worker_indices, normalize_model_key, tree::Tree, utils::PeriodicTask,
-    LoadBalancingPolicy, RouteDecision, SelectWorkerInfo, NO_HEALTHY_WORKERS,
+    get_healthy_worker_indices, normalize_model_key, tiers::KvTiers, tree::Tree,
+    utils::PeriodicTask, LoadBalancingPolicy, RouteDecision, SelectWorkerInfo, NO_HEALTHY_WORKERS,
 };
 use crate::{core::Worker, kv_index::PrefixMatchProvider, kv_tiers::TieredHit};
 
@@ -188,11 +188,6 @@ impl AgenticPolicy {
         }
     }
 
-    /// Credits cache hits from the KV event index from now on.
-    pub(crate) fn set_kv_events(&self, provider: Arc<dyn PrefixMatchProvider>) {
-        let _ = self.kv_events.set(provider);
-    }
-
     /// Forgets a removed worker's text in every tree.
     pub(crate) fn remove_worker_by_url(&self, url: &str) {
         for tree in self.trees.iter() {
@@ -358,6 +353,12 @@ impl LoadBalancingPolicy for AgenticPolicy {
         true
     }
 
+    /// Credits cache hits from the KV event index from now on: of the tiers the policy
+    /// keeps the index alone.
+    fn set_kv_tiers(&self, tiers: &KvTiers) {
+        let _ = self.kv_events.set(tiers.index());
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -368,7 +369,7 @@ mod tests {
     use rand::{rngs::StdRng, SeedableRng};
 
     use super::*;
-    use crate::core::BasicWorkerBuilder;
+    use crate::{core::BasicWorkerBuilder, kv_tiers::TierWeights};
 
     fn candidate(index: usize, cached: Option<usize>, queued: usize, requests: usize) -> Candidate {
         Candidate {
@@ -528,7 +529,7 @@ mod tests {
         };
         let policy = AgenticPolicy::new(config);
         if let Some(index) = index {
-            policy.set_kv_events(index.clone());
+            policy.set_kv_tiers(&KvTiers::new(index.clone(), None, TierWeights::default()));
         }
         policy
     }

@@ -67,10 +67,11 @@ impl PolicyRegistry {
         }
     }
 
-    /// Lets every cache-aware policy, the ones created later included, place requests by
-    /// the KV tiers: the KV event index, the stores the workers read, and what a token of
-    /// each tier counts for. Whoever creates a policy, the registry or the PD routers, it
-    /// takes the tiers here, so one router has one set of weights.
+    /// Hands every policy, the ones created later included, the KV tiers: the KV event
+    /// index, the stores the workers read, and what a token of each tier counts for.
+    /// Whoever creates a policy, the registry or the PD routers, it takes the tiers here,
+    /// so one router has one set of weights; what a policy reads of them is its own
+    /// (`LoadBalancingPolicy::set_kv_tiers`).
     pub(crate) fn set_kv_tiers(&self, tiers: KvTiers) {
         let _ = self.kv_tiers.set(tiers);
         for (_, policy) in self.pd_policies() {
@@ -83,15 +84,8 @@ impl PolicyRegistry {
     }
 
     fn hand_kv_tiers(&self, policy: &Arc<dyn LoadBalancingPolicy>) {
-        let Some(tiers) = self.kv_tiers.get() else {
-            return;
-        };
-        let policy = policy.as_any();
-        if let Some(cache_aware) = policy.downcast_ref::<CacheAwarePolicy>() {
-            cache_aware.set_kv_tiers(tiers.clone());
-        } else if let Some(agentic) = policy.downcast_ref::<AgenticPolicy>() {
-            // The agentic policy counts a worker's device cache alone: the index.
-            agentic.set_kv_events(tiers.index());
+        if let Some(tiers) = self.kv_tiers.get() {
+            policy.set_kv_tiers(tiers);
         }
     }
 

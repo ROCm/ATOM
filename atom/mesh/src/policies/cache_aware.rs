@@ -58,11 +58,6 @@
     Maximum characters each worker may hold in a tree. Above it, that worker's
     LRU leaves are evicted during the next eviction cycle.
 
-    With --kv-events, what a token a worker's engine takes from a tier below its
-    device cache counts for in the match rate held against cache_threshold is not
-    in this config: it is the weights of the KvTiers the policy is handed
-    (--kv-storage-weight, a float, 0.0 to 1.0). At 0 a tier is not asked.
-
     With --kv-events, a request the router can tokenize goes to the worker whose
     device cache, as its KV events show, holds the largest share of its tokens,
     if that share is above cache_threshold. With --kv-storage-weight above 0, a
@@ -196,12 +191,6 @@ impl CacheAwarePolicy {
             kv_tiers: OnceLock::new(),
             _eviction_task: eviction_task,
         }
-    }
-
-    /// Places requests the router can tokenize by the KV tiers from now on: the KV event
-    /// index, and the stores the workers read.
-    pub(crate) fn set_kv_tiers(&self, tiers: KvTiers) {
-        let _ = self.kv_tiers.set(tiers);
     }
 
     /// What the KV tiers below a worker's device cache count for here: the weights of the
@@ -553,6 +542,12 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         self.kv_tiers.get().is_some()
     }
 
+    /// Places requests the router can tokenize by the KV tiers from now on: the KV event
+    /// index, and the stores the workers read.
+    fn set_kv_tiers(&self, tiers: &KvTiers) {
+        let _ = self.kv_tiers.set(tiers.clone());
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -884,7 +879,7 @@ mod tests {
         });
         policy.init_workers(&workers);
         let routed = Arc::new(Routed::default());
-        policy.set_kv_tiers(KvTiers::new(routed.clone(), None, TierWeights::default()));
+        policy.set_kv_tiers(&KvTiers::new(routed.clone(), None, TierWeights::default()));
         let tokens: Vec<u32> = (0..100).collect();
         let info = SelectWorkerInfo {
             request_text: Some("hello world"),
@@ -930,7 +925,7 @@ mod tests {
             });
             policy.init_workers(&workers);
             if let Some(hits) = hits {
-                policy.set_kv_tiers(index(Hits(hits)));
+                policy.set_kv_tiers(&index(Hits(hits)));
             }
             policy
         };
@@ -1042,7 +1037,7 @@ mod tests {
             let policy = over(&workers);
             let hits = Hits(URLS.into_iter().zip(devices).collect());
             let weights = TierWeights { stored: weight };
-            policy.set_kv_tiers(KvTiers::new(Arc::new(hits), Some(stores), weights));
+            policy.set_kv_tiers(&KvTiers::new(Arc::new(hits), Some(stores), weights));
             let (selected, decision) = policy.select_with_decision(&workers, &info).await;
             let got = (decision.branch == "kv_affinity").then(|| {
                 let match_rate = decision.match_ratio.unwrap();
