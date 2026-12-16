@@ -746,6 +746,9 @@ UNREADABLE = [
     {"required": 5},
     {"properties": {"a": {"properties": []}}},  # at any depth
     {"anyOf": {"type": "object"}},
+    {"properties": {"a": {"type": "string", "pattern": 5}}},
+    {"$schema": 5},
+    {"$id": 5},
 ]
 
 
@@ -792,6 +795,29 @@ def test_a_route_can_refuse_a_k3_response_format(monkeypatch):
 
 
 STRICT_WRITE = {**WRITE, "function": {**WRITE["function"], "strict": True}}
+
+
+def test_tools_only_messages_declare_need_no_dsml_parser_unless_strict():
+    """Beside a response format, a message's own tools ask nothing of a parser
+    that holds no calls (Qwen's), unless one is strict."""
+    from atom.entrypoints.openai.tool_parser.qwen3_tool_parser import QwenXmlParser
+
+    params = _params()
+    asyncio.run(
+        validation.configure_request(
+            _recorder([]),
+            None,
+            OFFLOAD,
+            params,
+            '{"type":"object"}',
+            ReasoningChannel(),
+            parser_cls=QwenXmlParser,
+            tools=None,
+            all_tools=[WRITE],
+            tool_choice="auto",
+        )
+    )
+    assert params.json_schema == '{"type":"object"}'
 
 
 def test_a_framed_reply_reads_no_strict_flag_of_its_own():

@@ -120,7 +120,9 @@ def strict_tool_schemas(tools):
     for tool in tools or ():
         parameters = strict_parameters(tool["function"])
         if parameters is not None:
-            schemas[qualified_tool_name(tool)] = parameters
+            # The first declaration of a name, the top-level one, is the one
+            # every prompt shows.
+            schemas.setdefault(qualified_tool_name(tool), parameters)
     return schemas
 
 
@@ -701,8 +703,6 @@ def tool_call_grammar_format(
         return None  # only function tools have a parameter schema to hold to
     from atom.entrypoints.openai.tool_parser.tool_parser import qualified_tool_name
 
-    from .schema import check_schema_safety
-
     chosen, required = selected_tools(tools, tool_choice) if tools else ([], False)
     functions = [tool.get("function", tool) for tool in chosen]
     if any(
@@ -713,16 +713,7 @@ def tool_call_grammar_format(
         # cannot carry the qualified identity the request selects tools by.
         return None
     for function in functions:
-        parameters = function.get("parameters") or {}
-        if not isinstance(parameters, dict):  # `true`, say: no object to read
-            raise ValueError(  # noqa: TRY004  (the client's schema: a 400)
-                "Unsupported tool parameters schema: not an object"
-            )
-        # The same checks a response schema passes (#2862): a schema llguidance
-        # would accept but cannot match within its budget fails the request at
-        # decode time, after the client was told it succeeded. They also refuse
-        # the shapes the grammar cannot read, such as `"properties": []`.
-        check_schema_safety(parameters)
+        _check_grammar_parameters(function.get("parameters") or {})
     grammar = parser_cls.tool_call_grammar(
         functions,
         required=required,
@@ -732,6 +723,39 @@ def tool_call_grammar_format(
     if grammar is None:
         return None
     return json.dumps({"kind": "lark", "grammar": grammar})
+
+
+def _check_grammar_parameters(parameters):
+    """A tool's parameters pass the checks a response schema does (#2862): the
+    2020-12 meta-schema, then the safety walk. A schema llguidance would
+    accept but cannot match within its budget would fail the request at decode
+    time, after the client was told it succeeded; one in a shape the grammar
+    cannot read (`"properties": []`, `"pattern": 5`) is refused here."""
+    if not isinstance(parameters, dict):  # `true`, say: no object to read
+        raise ValueError(  # noqa: TRY004  (the client's schema: a 400)
+            "Unsupported tool parameters schema: not an object"
+        )
+    text = json.dumps(parameters, sort_keys=True)
+    check = _checked_grammar_parameters
+    if len(text) > _CACHED_SCHEMA_CHARS:
+        check = check.__wrapped__
+    check(text)
+
+
+@lru_cache(maxsize=256)
+def _checked_grammar_parameters(text):
+    """``text``'s parameters checked (``ValueError`` if not), once a distinct
+    tool: an agent sends the same tools with every request."""
+    from jsonschema import Draft202012Validator, SchemaError
+
+    from .schema import check_schema_safety
+
+    parameters = json.loads(text)
+    try:
+        Draft202012Validator.check_schema(parameters, format_checker=None)
+    except SchemaError as exc:
+        raise ValueError(f"Unsupported tool parameters schema: {exc.message}") from exc
+    check_schema_safety(parameters)
 
 
 def framed_answer_format(parser_cls, schema, tools, tool_choice, channel):
@@ -878,11 +902,9 @@ async def configure_request(
     else:
         # Strict tools are held to their schemas wherever the request declares
         # them, its messages included; no other parser than DSML can.
+        strict_tools = tools if all_tools is None or not strict_schemas else all_tools
         tool_format = structured_tool_format(
-            parser_cls,
-            tools if all_tools is None else all_tools,
-            tool_choice,
-            strict_schemas,
+            parser_cls, strict_tools, tool_choice, strict_schemas
         )
         reasoning_end = structured_reasoning_marker(channel, tokenizer)
     sampling_params.json_schema = schema
