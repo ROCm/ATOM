@@ -174,8 +174,8 @@ def test_wave_fallback_skips_capacity_and_passes_flush_resources(
     c = layer_case(modules, monkeypatch, verify=verify)
     # 3 padded requests x 2 local heads exceed two waves of 2 CUs.
     monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: 2)
-    c.attn.fused_kda_lean_geometry = (2, 2)
-    c.attn._init_fused_kda_decode(16)
+    c.attn.fused_kda_lean_measured = (2, 2, 16, 8)
+    c.attn._init_fused_kda_decode(16, 8)
 
     def no_capacity_check(cache):
         pytest.fail("wave-rejected steps must skip pool qualification")
@@ -340,7 +340,7 @@ def test_unsupported_steps_execute_existing_path(modules, monkeypatch, reason):
     elif reason == "activation":
         c.attn.activation = "relu"
     # These mutations represent loaded configuration, before serving starts.
-    c.attn._init_fused_kda_decode(16)
+    c.attn._init_fused_kda_decode(16, 8)
     out = c.attn._forward_impl(c.hidden)
     assert not c.calls.fused and len(c.calls.conv) == len(c.calls.split) == 1
     torch.testing.assert_close(out, torch.full_like(out, 3))
@@ -356,8 +356,8 @@ def test_unsupported_steps_execute_existing_path(modules, monkeypatch, reason):
 def test_fused_launch_is_lean_past_one_program_a_cu(modules, monkeypatch, cus, lean):
     c = layer_case(modules, monkeypatch, verify=True)
     monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: cus)
-    c.attn.fused_kda_lean_geometry = (2, cus)
-    c.attn._init_fused_kda_decode(16)
+    c.attn.fused_kda_lean_measured = (2, cus, 16, 8)
+    c.attn._init_fused_kda_decode(16, 8)
     c.attn._forward_impl(c.hidden)
     ((_, kw),) = c.calls.fused
     assert kw["LEAN"] is lean
@@ -371,8 +371,8 @@ def test_a_second_wave_below_the_lean_floor_keeps_the_split_path(
     c = layer_case(modules, monkeypatch, verify=True)
     # 6 programs: past one wave, below fused_kda_lean_from
     monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: cus)
-    c.attn.fused_kda_lean_geometry = (2, cus)
-    c.attn._init_fused_kda_decode(16)
+    c.attn.fused_kda_lean_measured = (2, cus, 16, 8)
+    c.attn._init_fused_kda_decode(16, 8)
     c.attn._forward_impl(c.hidden)
     assert not c.calls.fused and len(c.calls.split) == 1
 
@@ -381,8 +381,8 @@ def test_glm_keeps_the_one_wave_guard(modules, monkeypatch):
     c = layer_case(modules, monkeypatch, verify=True, glm=True)
     # 6 programs on 3 CUs: a second wave Kimi takes lean (2 a CU), GLM not.
     monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: 3)
-    c.attn.fused_kda_lean_geometry = (2, 3)
-    c.attn._init_fused_kda_decode(16)
+    c.attn.fused_kda_lean_measured = (2, 3, 16, 8)
+    c.attn._init_fused_kda_decode(16, 8)
     c.attn._forward_impl(c.hidden)
     assert not c.calls.fused and len(c.calls.split) == 1
 
@@ -394,12 +394,12 @@ def test_route_is_logged_once_after_pool_qualification(
 ):
     c = layer_case(modules, monkeypatch, verify=True)
     c.attn.tp_size, c.attn.tp_rank = 2, rank
-    c.attn.fused_kda_lean_geometry = (2, 6)
+    c.attn.fused_kda_lean_measured = (2, 6, 16, 8)
     if case == "wave":
         # 3 padded requests x 2 local heads exceed two waves of 2 CUs: never
         # qualified.
         monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: 2)
-        c.attn.fused_kda_lean_geometry = (2, 2)
+        c.attn.fused_kda_lean_measured = (2, 2, 16, 8)
     elif case == "quant":
         # An FP8 f_b_proj (TP4 x PP2 DSpark) never takes the fused kernel.
         c.attn.f_b_proj.quant_type = modules.kimi.QuantType.per_Token
@@ -412,7 +412,7 @@ def test_route_is_logged_once_after_pool_qualification(
         with caplog.at_level("INFO", logger="atom"):
             # A second layer with the same geometry does not log again.
             for _ in range(2):
-                c.attn._init_fused_kda_decode(16)
+                c.attn._init_fused_kda_decode(16, 8)
                 out = c.attn._forward_impl(c.hidden)
         fused = case == "fused"
         assert len(c.calls.fused) == (2 if fused else 0)
@@ -559,37 +559,47 @@ def test_tp8_on_mi355x_admits_36_to_42_requests_to_the_second_wave(
     c = layer_case(modules, monkeypatch, verify=True)
     c.attn.num_local_heads = 12  # 96 KDA heads / TP8
     monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: 256)
-    c.attn._init_fused_kda_decode(16)
+    c.attn._init_fused_kda_decode(16, 6)  # the default record cache, K5
     # one wave up to 21; 22-35 split; 36-42 lean
     assert c.attn._fused_kda_max_seqs == 42
     assert c.attn._fused_kda_lean_min_seqs == 36
 
 
 @pytest.mark.parametrize(
-    "heads, cus, records, max_seqs",
+    "heads, cus, records, rows, max_seqs",
     [
-        (12, 256, 16, 42),  # TP8 on MI355X, the default record cache: two waves
-        (24, 256, 16, 10),  # TP4: one wave
-        (12, 304, 16, 25),  # another CU count: one wave
-        (12, 256, 17, 21),  # a longer record cache than measured: one wave
+        (12, 256, 16, 6, 42),  # TP8 on MI355X, 16 records, K5: two waves
+        (24, 256, 16, 6, 10),  # TP4: one wave
+        (12, 304, 16, 6, 25),  # another CU count: one wave
+        (12, 256, 32, 6, 21),  # a longer record cache: one wave
+        (12, 256, 16, 5, 21),  # a K4 verify window: one wave
     ],
 )
-def test_the_second_wave_takes_only_the_measured_geometry(
-    modules, monkeypatch, heads, cus, records, max_seqs
+def test_the_second_wave_takes_only_the_measured_setup(
+    modules, monkeypatch, heads, cus, records, rows, max_seqs
 ):
     c = layer_case(modules, monkeypatch, verify=True)
     c.attn.num_local_heads = heads
     monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: cus)
-    c.attn._init_fused_kda_decode(records)
+    c.attn._init_fused_kda_decode(records, rows)
     assert c.attn._fused_kda_max_seqs == max_seqs
 
 
-@pytest.mark.parametrize("records, max_seqs", [(16, 3), (32, 1)])  # two waves, one
-def test_the_forward_hands_the_gate_its_record_cache(
-    modules, monkeypatch, records, max_seqs
+@pytest.mark.parametrize(
+    "records, rows, measured_rows, max_seqs",
+    [
+        (16, 8, 8, 3),  # the measured setup: two waves
+        (16, 7, 7, 3),
+        (32, 8, 8, 1),  # a longer record cache: one wave
+        (16, 8, 7, 1),  # a wider verify window: one wave
+    ],
+)
+def test_the_forward_hands_the_gate_its_records_and_rows(
+    modules, monkeypatch, records, rows, measured_rows, max_seqs
 ):
     c = layer_case(modules, monkeypatch, verify=True)
-    c.attn.fused_kda_lean_geometry = (2, 3)  # 2 local heads on 3 CUs
+    c.meta.replayssm_max_query_len = rows
+    c.attn.fused_kda_lean_measured = (2, 3, 16, measured_rows)  # 2 heads, 3 CUs
     monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: 3)
     for name in ("replay_buf_k", "replay_buf_u", "replay_buf_g"):
         buf = getattr(c.cache, name)
