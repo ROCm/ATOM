@@ -22,6 +22,7 @@ with atom_under_stubs() as load:
     stub_aiter_mla = load("atom.model_ops.attentions.aiter_mla")
     stub_attention_mla = load("atom.model_ops.attention_mla")
     stub_dcp_ops = load("atom.model_ops.dcp_ops")
+    stub_head_groups = load("atom.model_ops.attentions.sparse_mla_head_groups")
 
 WORK = (
     "work_meta_data",
@@ -39,9 +40,7 @@ BUILD = {
     "_set_mla_persistent_worker_buffers_sparse_mtp",
     "_with_fallback",
     "_sparse_dcp_fallback_set",
-    "_head_split_work_buffer_sizes",
-    "_split_groups",
-    "_decode_head_groups",
+    "_head_split_sizes",
     "_sparse_mtp_work_buffer_sizes",
 }
 DECODE = {
@@ -87,13 +86,21 @@ def runtime():
     ns["_template_floor"] = lambda *a: ns["_native_template_floor"](*a)
     # Contract tests use small fake geometries; the measured floor has its own test.
     ns["sparse_dcp_decode_template_min_rows"] = lambda *a: 1
-    split_native = stub_aiter_mla._split_heads_native.__wrapped__
     ns.update(
-        SPLIT_HEADS=stub_aiter_mla.SPLIT_HEADS,
+        SPLIT_HEADS=stub_head_groups.SPLIT_HEADS,
         _widest_work_buffers=stub_aiter_mla._widest_work_buffers,
-        _split_heads_native=types.FunctionType(split_native.__code__, ns),
-        logger=stub_aiter_mla.logger,
+        logger=stub_head_groups.logger,
     )
+    split = vars(stub_head_groups.DecodeHeadSplit)
+    split_methods = methods(
+        stub_head_groups.DecodeHeadSplit,
+        {"__init__", "work_buffer_sizes", "bind", "groups_for", "rows"},
+        ns,
+    )
+    split_methods["for_template"] = classmethod(
+        types.FunctionType(split["for_template"].__func__.__code__, ns)
+    )
+    ns["DecodeHeadSplit"] = type("DecodeHeadSplit", (), split_methods)
     ns["Builder"] = type(
         "Builder", (), methods(stub_aiter_mla.AiterMLAMetadataBuilder, BUILD, ns)
     )
@@ -193,9 +200,14 @@ def setup(
         dtype_kv=dtype,
         index_topk_out=8,
         kv_shuffled=False,
-        decode_head_split=head_split,
-        _head_split_logged=set(),
+        decode_head_split=None,
     )
+    # Like production (max_num_batched_tokens long), room for split rows too.
+    units = torch.arange(max(rows + 2, 256) * 8 + 1, dtype=torch.int32, device=device)
+    if head_split:
+        builder.decode_head_split = ns["DecodeHeadSplit"].for_template(
+            heads, dtype, dtype, units.numel() - 1
+        )
     mtp_sizes = sizes
     if sizes is None:
         sizes = builder._persistent_work_buffer_sizes(allocation_q)
@@ -214,8 +226,6 @@ def setup(
         sizes[1][0] + 256, dtype=sizes[1][1], device=device
     )
     ptr = torch.arange(rows + 1, dtype=torch.int32, device=device)
-    # Like production (max_num_batched_tokens long), room for split rows too.
-    units = torch.arange(max(rows + 2, 256) * 8 + 1, dtype=torch.int32, device=device)
     for name, value in {
         "cu_seqlens_q": ptr,
         "sparse_cu_seqlens_q": units,
@@ -228,6 +238,10 @@ def setup(
     builder.model_runner = SimpleNamespace(forward_vars=var)
     # What __init__ does right after it publishes the buffers.
     builder.sparse_dcp_fallback = builder._sparse_dcp_fallback_set()
+    if builder.decode_head_split is not None:
+        builder.decode_head_split.bind(
+            var["sparse_cu_seqlens_q"].gpu, var["sparse_kv_last_page_lens"].gpu
+        )
     md = SimpleNamespace(
         max_seqlen_q=max_q,
         causal=True,
@@ -664,7 +678,7 @@ def test_head_split_plans_16_head_rows_once_and_decodes_whole_rows(runtime, max_
     assert heads == 16 and torch.equal(kvptr, torch.arange(65))
     assert kw["max_split_per_batch"] == 1
     assert md.sparse_dcp_decode_plan[:2] == (16, 64)
-    assert md.sparse_dcp_decode_plan[5][0] == 4
+    assert md.sparse_dcp_decode_plan[5].groups == 4
     prefix = "sparse_mtp_" if max_q > 1 else ""
     assert getattr(md, prefix + "work_indptr").numel() == 513
     launches = _decode_all_owners(runtime, md, layer, 16, 64)
@@ -684,7 +698,9 @@ def test_head_split_replay_at_fewer_rows_than_captured(runtime):
     builder, md, layer = setup(runtime, 32, 4, head_split=True, allocation_q=4)
     # A graph captured at 32 verify rows replays 24: the split still holds.
     md.__dict__.update(builder._set_mla_persistent_worker_buffers_sparse_mtp(24, 32))
-    assert md.sparse_dcp_decode_plan[0] == 24 and md.sparse_dcp_decode_plan[5][0] == 4
+    assert (
+        md.sparse_dcp_decode_plan[0] == 24 and md.sparse_dcp_decode_plan[5].groups == 4
+    )
     assert int(md.sparse_mtp_work_indptr[-1]) == 24 * 4
     torch.manual_seed(5)
     q, kv = torch.randn(32, 64, 8).bfloat16(), torch.randn(97, 1, 8).bfloat16()
@@ -724,7 +740,8 @@ def test_head_split_fits_one_workgroup_a_row_at_the_captured_width(
 @pytest.mark.parametrize("heads", [16, 40, 64])
 def test_head_split_needs_whole_16_head_rows(runtime, heads):
     builder, _, _ = setup(runtime, 16, heads=heads, head_split=True)
-    assert builder._split_groups(heads) == {64: 4}.get(heads, 1)
+    split = builder.decode_head_split
+    assert (split and split.groups) == {64: 4}.get(heads)
 
 
 def test_head_split_logs_each_planned_width_once(runtime, caplog):

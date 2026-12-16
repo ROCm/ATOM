@@ -3123,7 +3123,7 @@ class MLAAttention(nn.Module):
                 ), f"sparse DCP decode consumer differs from its template {plan[:4]}"
                 self._template_geometry_checked = True
             if rows <= q.shape[0]:
-                groups = 1 if split is None else split[0]
+                groups = 1 if split is None else split.groups
                 # Shared layers read the preceding owner's indptr; patch anyway.
                 patch_work_kv_ranges(
                     buffers[2], buffers[1], kvptr, rows * groups, groups
@@ -3354,18 +3354,14 @@ class MLAAttention(nn.Module):
                     work_prefix="sparse_mtp_" if is_sparse_mtp else "",
                 )
                 if template is not None and template[5] is not None:
-                    # The template planned each row's heads as `groups` rows of
-                    # heads // groups; its work items carry each row's keys.
-                    groups, unit_qptr, unit_last = template[5]
-                    split_rows = B * groups
-                    assert (
-                        split_rows < unit_qptr.numel()
-                    ), f"{split_rows} head-split rows exceed the unit indptr"
-                    kernel_q = q.view(split_rows, -1, q.shape[-1])
-                    kernel_o = o.view(split_rows, -1, o.shape[-1])
-                    paged_cu_seqlens_q = unit_qptr[: split_rows + 1]
-                    paged_kv_indptr = paged_cu_seqlens_q
-                    paged_kv_last_page_lens = unit_last[:split_rows]
+                    # The template planned each row as 16-head rows (`DecodeHeadSplit`).
+                    (
+                        kernel_q,
+                        kernel_o,
+                        paged_cu_seqlens_q,
+                        paged_kv_indptr,
+                        paged_kv_last_page_lens,
+                    ) = template[5].rows(q, o)
 
             if not use_persistent_mode:
                 work_meta_data = None

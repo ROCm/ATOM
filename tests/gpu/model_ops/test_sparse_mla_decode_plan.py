@@ -180,11 +180,12 @@ def test_head_split_and_no_reduce_against_whole_rows(
     ns = {
         "Builder": aiter_mla.AiterMLAMetadataBuilder,
         "Attention": attention_mla.MLAAttention,
+        "DecodeHeadSplit": aiter_mla.DecodeHeadSplit,
     }
     _, whole, layer = setup(ns, rows, max_q, dtype, "cuda", heads=heads)
     _, split, _ = setup(ns, rows, max_q, dtype, "cuda", heads=heads, head_split=True)
     assert whole.sparse_dcp_decode_plan[5] is None
-    assert split.sparse_dcp_decode_plan[5][0] == heads // 16
+    assert split.sparse_dcp_decode_plan[5].groups == heads // 16
     prefix = "sparse_mtp_" if max_q > 1 else ""
     assert int(getattr(split, prefix + "work_indptr")[-1]) == rows * heads // 16
     torch.manual_seed(94)

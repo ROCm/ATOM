@@ -66,6 +66,7 @@ from atom.model_ops.attentions.sparse_mla_head_groups import (
     HEADS as HEAD_GROUP_HEADS,
 )
 from atom.model_ops.attentions.sparse_mla_head_groups import (
+    DecodeHeadSplit,
     SparsePrefillHeadGroups,
     sparse_prefill_kv_granularity,
 )
@@ -205,19 +206,6 @@ def _native_template_floor(heads, dtype_q, dtype_kv):
 
 # Fixed per geometry: ask AITER once, not on every decode step.
 _template_floor = functools.cache(_native_template_floor)
-
-# A decode template's head split plans each query row as rows of this many
-# heads: AITER's 16-head persistent kernel returns a valid LSE.
-SPLIT_HEADS = 16
-
-
-@functools.cache
-def _split_heads_native(dtype_q, dtype_kv) -> bool:
-    """Whether AITER's 16-head persistent decode is native for the dtypes."""
-    support = get_mla_decode_shape_support(
-        SPLIT_HEADS, 1, dtype_q, dtype_kv, persistent=True, return_lse=True, page_size=1
-    )
-    return support.supported is True and bool(support.native)
 
 
 def _widest_work_buffers(*plans):
@@ -691,11 +679,6 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             and dcp_persistent
             and self.block_size == 1
         )
-        # Read once: the work buffers below are sized for it.
-        self.decode_head_split = (
-            self.sparse_dcp_metadata_rebuild and envs.ATOM_MLA_DCP_DECODE_HEAD_SPLIT
-        )
-        self._head_split_logged = set()
         self._sparse_prefill_work_view_cache = {}
         self._dcp_sparse_prefill_mode = self._resolve_dcp_sparse_prefill_mode(
             config.kv_cache_dtype
@@ -716,6 +699,21 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             )
         else:
             self.persistent_num_heads = self.padded_num_attention_heads
+        # Read once: the work buffers below are sized for it. Only a whole-row
+        # template geometry splits.
+        self.decode_head_split = None
+        if (
+            self.sparse_dcp_metadata_rebuild
+            and envs.ATOM_MLA_DCP_DECODE_HEAD_SPLIT
+            and _template_floor(self.persistent_num_heads, self.dtype_q, self.dtype_kv)
+            is not None
+        ):
+            self.decode_head_split = DecodeHeadSplit.for_template(
+                self.persistent_num_heads,
+                self.dtype_q,
+                self.dtype_kv,
+                self.max_num_batched_tokens,
+            )
 
         nonps_args = (
             self.dcp_world_size,
@@ -983,6 +981,11 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 big = max((t for t in sets if t is not None), key=torch.numel)
                 mla_metadata[f"sparse_dcp_fallback_{name}"] = torch.empty_like(big)
         self.model_runner.forward_vars.update(mla_metadata)
+        if self.decode_head_split is not None:
+            self.decode_head_split.bind(
+                mla_metadata["sparse_cu_seqlens_q"].gpu,
+                mla_metadata["sparse_kv_last_page_lens"].gpu,
+            )
         self.sparse_dcp_fallback = self._sparse_dcp_fallback_set()
 
         # Chunked-context workspaces for the prefill has_cached path. Sized
@@ -1169,7 +1172,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 **_mla_seg_meta_kwargs(),
             )
 
-        plans = [sizes(max_q_len), self._head_split_work_buffer_sizes(self.max_bs)]
+        plans = [sizes(max_q_len), self._head_split_sizes(self.max_bs)]
         if self.sparse_dcp_metadata_rebuild:
             # An intermediate capture width can have higher occupancy than either
             # endpoint. Reserve every buffer for the configured query-width range.
@@ -1198,26 +1201,12 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 fast_mode=True,
                 **_mla_seg_meta_kwargs(),
             ),
-            self._head_split_work_buffer_sizes(rows),
+            self._head_split_sizes(rows),
         )
 
-    def _head_split_work_buffer_sizes(self, rows: int):
-        """The work buffers a head-split template over up to ``rows`` query rows
-        fills (`_decode_head_groups`), else None. AITER reserves a 16-head row
-        as many reduce tiles as a whole one, so the split needs about
-        heads // 16 times the whole rows' reduce maps."""
-        groups = self._split_groups(self.persistent_num_heads)
-        if groups == 1:
-            return None
-        return get_mla_metadata_info_v1(
-            min(rows * groups, 256),
-            1,
-            SPLIT_HEADS,
-            self.dtype_q,
-            self.dtype_kv,
-            is_sparse=True,
-            fast_mode=True,
-        )
+    def _head_split_sizes(self, rows: int):
+        split = self.decode_head_split
+        return None if split is None else split.work_buffer_sizes(rows)
 
     def _active_work_indptr(self, work_indptr, heads, max_q_len):
         # AITER launches one worker per entry minus one. Only sparse DCP sizes
@@ -1255,46 +1244,14 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             or work_indptr.numel() < groups + 1
         ):
             return None
+        split = self.decode_head_split
         return (
             rows,
             heads,
             self.dtype_q,
             self.dtype_kv,
-            self._decode_head_groups(width, heads),
+            1 if split is None or split.heads != heads else split.groups_for(width),
         )
-
-    def _split_groups(self, heads: int) -> int:
-        """16-head rows a query row of ``heads`` heads splits into under
-        ATOM_MLA_DCP_DECODE_HEAD_SPLIT, else 1: only a whole-row template
-        geometry splits, onto a native 16-head kernel."""
-        groups, rest = divmod(heads, SPLIT_HEADS)
-        if not (self.decode_head_split and groups > 1 and rest == 0):
-            return 1
-        dtypes_qkv = (self.dtype_q, self.dtype_kv)
-        native = _template_floor(heads, *dtypes_qkv) is not None
-        return groups if native and _split_heads_native(*dtypes_qkv) else 1
-
-    def _decode_head_groups(self, width: int, heads: int) -> int:
-        """Head groups a whole-row template plans each query row as: the
-        `_split_groups` while ``width`` rows of them still fit one workgroup a
-        row, else 1. A decode row costs one workgroup whatever the batch, so a
-        small batch spreads over that many times the CUs."""
-        groups = self._split_groups(heads)
-        if groups == 1:
-            return 1
-        cap = min(256, _decode_groups(SPLIT_HEADS, 1, self.dtype_q, self.dtype_kv))
-        unit_rows = self.model_runner.forward_vars["sparse_cu_seqlens_q"].gpu.numel()
-        if not (width * groups <= cap and width * groups < unit_rows):
-            return 1
-        if width not in self._head_split_logged:
-            self._head_split_logged.add(width)
-            logger.info(
-                "MLA decode head split: %d rows planned as %d rows of %d heads",
-                width,
-                width * groups,
-                SPLIT_HEADS,
-            )
-        return groups
 
     def _sparse_dcp_fallback_set(self):
         """The preallocated set a consumer with fewer query rows than the
@@ -1315,15 +1272,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         if plan is None:
             return None
         *geometry, groups = plan
-        split = None
-        if groups > 1:
-            var = self.model_runner.forward_vars
-            # The split rows' unit q / page CSR, as the builder planned them.
-            split = (
-                groups,
-                var["sparse_cu_seqlens_q"].gpu,
-                var["sparse_kv_last_page_lens"].gpu,
-            )
+        split = self.decode_head_split if groups > 1 else None
         return (*geometry, self.sparse_dcp_fallback, split)
 
     def _set_mla_persistent_worker_buffers_sparse_mtp(
