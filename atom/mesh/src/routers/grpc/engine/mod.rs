@@ -227,33 +227,30 @@ impl TokenSource for HoldingLoads {
     }
 }
 
-/// The answer of the ATOM worker that computed the prompt: the cached tokens its
-/// Complete reports are recorded once against the hit ratio the routing expected of
-/// that worker, as the HTTP routers reconcile a response's usage.
-struct Reconciling {
-    handle: TokenHandle,
+/// The answer to a prompt an ATOM worker computed: the cached tokens its Complete reports
+/// are recorded once against the hit ratio the routing expected where the prompt ran,
+/// as the HTTP routers reconcile a response's usage. Made of ATOM's answers alone, where
+/// each is built: a single worker's in `dispatch_one`, a pair's in `AtomPairs::dispatch`.
+pub(crate) struct Reconciling<S> {
+    answer: S,
     /// The pool that computed the prompt and the routing's estimate, until recorded.
     pending: Option<(&'static str, Option<f64>)>,
 }
 
-impl Reconciling {
-    /// `handle`, recording what `worker` reports it reused of the prompt, where it does:
-    /// an ATOM worker reports it in every answer. Called while the attempt's estimate
-    /// can be read (`route_trace::estimate`).
-    fn of(worker: &Arc<dyn Worker>, handle: TokenHandle) -> TokenHandle {
-        if !worker.is_atom() {
-            return handle;
-        }
-        let pending = Some((worker.worker_type().as_str(), route_trace::estimate()));
-        TokenHandle::new(Self { handle, pending })
+impl<S> Reconciling<S> {
+    /// `answer`, to a prompt `pool` computed. Made once the request has gone out, while
+    /// the attempt's estimate can be read (`route_trace::estimate`).
+    pub(crate) fn of(pool: &'static str, answer: S) -> Self {
+        let pending = Some((pool, route_trace::estimate()));
+        Self { answer, pending }
     }
 }
 
-impl Stream for Reconciling {
+impl<S: TokenSource> Stream for Reconciling<S> {
     type Item = Result<TokenChunk, EngineError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let item = Pin::new(&mut self.handle).poll_next(cx);
+        let item = Pin::new(&mut self.answer).poll_next(cx);
         if let Poll::Ready(Some(Ok(TokenChunk::Complete { usage, meta, .. }))) = &item {
             // Once: a request sampling n above 1 completes once a sibling, for one prompt.
             if let Some((pool, estimate)) = self.pending.take() {
@@ -265,9 +262,9 @@ impl Stream for Reconciling {
     }
 }
 
-impl TokenSource for Reconciling {
+impl<S: TokenSource> TokenSource for Reconciling<S> {
     fn mark_completed(&mut self) {
-        self.handle.mark_completed();
+        self.answer.mark_completed();
     }
 }
 
@@ -359,10 +356,10 @@ impl GrpcEngine {
         };
         let (prefill_load, loads) = loads.take_prefill();
         let handle = match placement {
-            PlacementPlan::Single { worker, .. } => self
-                .dispatch_one(worker, payload, ProtoErrorRole::Worker, ctx)
-                .await
-                .map(|handle| Reconciling::of(worker, handle)),
+            PlacementPlan::Single { worker, .. } => {
+                self.dispatch_one(worker, payload, ProtoErrorRole::Worker, ctx)
+                    .await
+            }
             PlacementPlan::Pair {
                 prefill, decode, ..
             } => {
@@ -447,7 +444,9 @@ impl GrpcEngine {
                     Err(e) => Err(e),
                 };
                 let stream = opened.inspect_err(|e| ctx.failed(worker, e))?;
-                return Ok(TokenHandle::new(stream));
+                // This worker computed the prompt: an ATOM pair's legs go through `AtomPairs`.
+                let pool = worker.worker_type().as_str();
+                return Ok(TokenHandle::new(Reconciling::of(pool, stream)));
             }
         };
 

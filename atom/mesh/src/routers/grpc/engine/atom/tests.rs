@@ -1478,18 +1478,24 @@ mod pairs {
         assert_eq!(kv(&first(&d))["remote_host"], json!("10.0.0.1"));
     }
 
+    /// `response`, a Complete, reporting `cached` of its `prompt` prompt tokens reused.
+    fn reporting(mut response: GenerateResponse, prompt: u32, cached: u32) -> GenerateResponse {
+        if let Some(generate_response::Response::Complete(complete)) = &mut response.response {
+            (complete.prompt_tokens, complete.cached_tokens) = (prompt, cached);
+        }
+        response
+    }
+
     #[tokio::test]
-    async fn a_pair_counts_both_legs_and_reconciles_what_prefill_reports_cached() {
+    async fn a_pair_counts_both_legs_and_reconciles_the_cached_tokens_its_answer_reports() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let _recorder = metrics::set_default_local_recorder(&recorder);
-        // P reused 40 of its 100 prompt tokens; D reports another count of its own.
-        let mut p_done = prefill_done(json!({"remote_host": "10.0.0.1"}));
-        if let Some(generate_response::Response::Complete(complete)) = &mut p_done.response {
-            (complete.prompt_tokens, complete.cached_tokens) = (100, 40);
-        }
+        // The answer, D's, says 40 of the 100 prompt tokens were reused; P's own Complete
+        // says another count, which is not the one recorded.
+        let p_done = reporting(prefill_done(json!({"remote_host": "10.0.0.1"})), 100, 7);
         let (_, p_url) = instance(vec![vec![p_done]], false, prefill_info(2, None)).await;
-        let d_script = vec![vec![complete(&[21], "eos")]];
+        let d_script = vec![vec![reporting(complete(&[21], "eos"), 100, 40)]];
         let (_, d_url) = instance(d_script, false, None).await;
         let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
         let response = finish(start(router(&[pw, dw]).await, false)).await;
@@ -1515,7 +1521,8 @@ mod pairs {
         ];
         let rendered = handle.render();
         assert_samples(&rendered, &lines);
-        // D's own count is not the prompt pool's, and round robin estimates nothing.
+        // The count is recorded on the pool that computed the prompt, and round robin
+        // estimates nothing.
         assert!(!rendered.contains(r#"pool="decode",kind="#), "{rendered}");
         assert!(
             !rendered.contains("mesh_route_cache_estimate_tokens_total"),
@@ -1524,16 +1531,13 @@ mod pairs {
     }
 
     #[tokio::test]
-    async fn a_pair_s_estimate_reaches_what_prefill_reports_through_the_pipeline() {
+    async fn a_pair_s_estimate_reaches_the_count_its_answer_reports_through_the_pipeline() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let _recorder = metrics::set_default_local_recorder(&recorder);
-        let mut p_done = prefill_done(json!({"remote_host": "10.0.0.1"}));
-        if let Some(generate_response::Response::Complete(complete)) = &mut p_done.response {
-            (complete.prompt_tokens, complete.cached_tokens) = (100, 40);
-        }
+        let p_done = reporting(prefill_done(json!({"remote_host": "10.0.0.1"})), 100, 7);
         let (_, p_url) = instance(vec![vec![p_done]], false, prefill_info(2, None)).await;
-        let d_script = vec![vec![complete(&[21], "eos")]];
+        let d_script = vec![vec![reporting(complete(&[21], "eos"), 100, 40)]];
         let (_, d_url) = instance(d_script, false, None).await;
         let workers = [worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode)];
         // The prefill policy expects half the prompt cached where it places it.
@@ -1555,19 +1559,17 @@ mod pairs {
     }
 
     #[tokio::test]
-    async fn an_early_handoff_prefill_is_counted_once_and_reconciled_when_it_ends() {
+    async fn an_early_handoff_pair_is_counted_once_and_reconciled_from_its_answer() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let _recorder = metrics::set_default_local_recorder(&recorder);
-        // P answers its handoff, then ends: its Complete reports 40 of 100 tokens reused.
+        // P answers its handoff, then ends with a Complete that says nothing was reused,
+        // as an early handoff's does; the answer, D's, says 40 of 100 tokens were.
         let answer = json!({"chunked_transfer": true, "transfer_id": "early-1", "dp_rank": 0});
-        let mut p_done = prefill_done(json!({}));
-        if let Some(generate_response::Response::Complete(complete)) = &mut p_done.response {
-            (complete.prompt_tokens, complete.cached_tokens) = (100, 40);
-        }
+        let p_done = reporting(prefill_done(json!({})), 100, 0);
         let p_script = vec![vec![handoff(answer), p_done]];
         let (_, p_url) = instance(p_script, false, early_prefill_info()).await;
-        let d_script = vec![vec![complete(&[21], "eos")]];
+        let d_script = vec![vec![reporting(complete(&[21], "eos"), 100, 40)]];
         let (_, d_url) = instance(d_script, false, decode_info(true)).await;
         let workers = [worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode)];
         // The prefill policy expects half the prompt cached where it places it.
@@ -1576,15 +1578,6 @@ mod pairs {
         assert_eq!(response.status(), StatusCode::OK);
         to_bytes(response.into_body(), usize::MAX).await.unwrap();
 
-        // The prefill's end is read by the task that follows it, after the handoff.
-        let reconciled = async {
-            while !handle.render().contains(r#"kind="actual""#) {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        };
-        timeout(HANG, reconciled)
-            .await
-            .expect("the prefill's end was not reconciled with its estimate");
         let estimate = |kind: &str, value: u64| {
             let name = "mesh_route_cache_estimate_tokens_total";
             format!(r#"{name}{{pool="prefill",kind="{kind}"}} {value}"#)
