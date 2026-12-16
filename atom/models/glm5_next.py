@@ -497,7 +497,7 @@ class Glm5NextKDAAttention(KimiKDAAttention):
     """
 
     # Past one wave the fused KDA kernel is unmeasured for GLM.
-    fused_kda_waves = 1
+    fused_kda_lean_measured = None
 
     def __init__(self, atom_config: Config, quant_config, prefix: str = "") -> None:
         super().__init__(atom_config, quant_config, prefix=prefix)

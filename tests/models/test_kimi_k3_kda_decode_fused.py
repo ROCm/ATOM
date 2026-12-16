@@ -379,9 +379,10 @@ def test_a_second_wave_below_the_lean_floor_keeps_the_split_path(
 
 def test_glm_keeps_the_one_wave_guard(modules, monkeypatch):
     c = layer_case(modules, monkeypatch, verify=True, glm=True)
-    # 6 programs on 3 CUs: a second wave Kimi takes lean (2 a CU), GLM not.
+    # 6 programs on 3 CUs: a second wave Kimi takes lean (2 a CU) in its
+    # measured setup; GLM has none.
     monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: 3)
-    c.attn.fused_kda_lean_measured = (2, 3, 16, 8, torch.float32)
+    assert c.attn.fused_kda_lean_measured is None
     c.attn._init_fused_kda_decode(16, 8, torch.float32)
     c.attn._forward_impl(c.hidden)
     assert not c.calls.fused and len(c.calls.split) == 1
@@ -561,6 +562,7 @@ def test_tp8_on_mi355x_admits_36_to_42_requests_to_the_second_wave(
     monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: 256)
     c.attn._init_fused_kda_decode(16, 6, torch.float32)  # the default record cache, K5
     # one wave up to 21; 22-35 split; 36-42 lean
+    assert c.attn._fused_kda_one_wave == 21
     assert c.attn._fused_kda_max_seqs == 42
     assert c.attn._fused_kda_lean_min_seqs == 36
 
