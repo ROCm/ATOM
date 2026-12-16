@@ -2146,18 +2146,31 @@ class EPLBManager:
         # every rebalance (or adopt the symmetric buffer owned by MoRIIO FABRIC
         # / MoRI CCO so we never double-allocate).
         if self.communicator_name in ("mori_io_fabric", "symm_mem", "mori_cco"):
+            lazy_recv_buf: list[list[torch.Tensor]] = []
+
+            def _alloc_fallback_recv() -> list[torch.Tensor]:
+                if not lazy_recv_buf:
+                    lazy_recv_buf.append(
+                        [
+                            torch.empty_like(w)
+                            for w in self._expert_weights_of_layer[first_id]
+                        ]
+                    )
+                return lazy_recv_buf[0]
+
             self._communicator = create_eplb_communicator(
                 backend=self.communicator_name,
                 cpu_group=self._eplb_worker_cpu_group,
                 rank=self._ep_rank,
                 world_size=ep_size,
                 expert_weights_of_layer=self._expert_weights_of_layer,
+                recv_buffer_factory=_alloc_fallback_recv,
             )
-            assert (
-                self._communicator is not None
-                and self._communicator.owned_expert_buffer is not None
-            )
-            self._reusable_temp_buffers = self._communicator.owned_expert_buffer
+            assert self._communicator is not None
+            if self._communicator.owned_expert_buffer is not None:
+                self._reusable_temp_buffers = self._communicator.owned_expert_buffer
+            else:
+                self._reusable_temp_buffers = _alloc_fallback_recv()
         else:
             self._reusable_temp_buffers = [
                 torch.empty_like(w) for w in self._expert_weights_of_layer[first_id]

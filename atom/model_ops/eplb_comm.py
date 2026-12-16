@@ -20,15 +20,20 @@ Design notes (aligned with vLLM's ``SymmMemEplbCommunicator`` and
   Gloo collectives on the same communicator.
 
 Supported backends:
-  - ``mori_io_fabric`` (alias ``symm_mem``): MoRIIO ``BackendType.FABRIC`` over
+  - ``symm_mem``: automatic MoRI symmetric-memory selector — prefers
+    ``mori_cco`` on a single node (lowest latency, 1x layer buffer, zero send
+    staging), falling back to ``mori_io_fabric`` then ``mori_io_rdma``; across
+    nodes tries ``mori_io_fabric`` (Helios UALoE scale-up fabric) then
+    ``mori_io_rdma`` (IB/RoCE).
+  - ``mori_cco``: MoRI CCO symmetric window (``alloc_mem`` +
+    ``register_window`` + ``DevCommHandle`` flat LSA VA) direct peer GPU
+    pointer P2P ``copy_(non_blocking=True)`` (intra-node).
+  - ``mori_io_fabric``: MoRIIO ``BackendType.FABRIC`` over
     ``mori.io.fabric_alloc`` VMM buffers (intra-node XGMI & cross-node Helios
     UALoE scale-up fabric). Sender-push via ``session.batch_write``.
   - ``mori_io_rdma``: MoRIIO ``BackendType.RDMA`` zero-copy receiver-initiated
     ``session.batch_read`` directly from peers' registered live expert weights
     into the local staging buffer (IB/RoCE across nodes).
-  - ``mori_cco``: MoRI CCO symmetric window (``alloc_mem`` +
-    ``register_window`` + ``Window.lsa_ptr``) direct peer GPU pointer P2P
-    ``copy_(non_blocking=True)`` on the hardware copy engine (intra-node).
 """
 
 from __future__ import annotations
@@ -1057,6 +1062,115 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
 # ---------------------------------------------------------------------------
 
 
+def _probe_all_ranks_ok(cpu_group: Any, local_ok: bool) -> bool:
+    """Return True iff every rank in ``cpu_group`` reports ``local_ok=True``."""
+    err = int(not local_ok)
+    if cpu_group is None:
+        return err == 0
+    flag = torch.tensor([err], dtype=torch.int32, device="cpu")
+    torch.distributed.all_reduce(flag, group=cpu_group)
+    return int(flag[0].item()) == 0
+
+
+def _auto_select_symm_mem_communicator(
+    *,
+    cpu_group: Any,
+    rank: int,
+    world_size: int,
+    expert_weights_of_layer: dict[int, list[torch.Tensor]],
+    recv_buffer: Sequence[torch.Tensor] | None = None,
+    recv_buffer_factory: Callable[[], list[torch.Tensor]] | None = None,
+    cco_comm: Any = None,
+    mori_io_module: Any = None,
+    mori_cco_module: Any = None,
+) -> EplbCommunicator:
+    """Auto-select the fastest available MoRI symmetric-memory backend in
+    lockstep across all EP ranks:
+      - Single node: ``mori_cco`` -> ``mori_io_fabric`` -> ``mori_io_rdma``
+      - Multi-node:  ``mori_io_fabric`` -> ``mori_io_rdma``
+    """
+    hosts: list[Any] = [None] * int(world_size)
+    torch.distributed.all_gather_object(hosts, socket.gethostname(), group=cpu_group)
+    is_single_node = len(set(hosts)) == 1
+    candidates = (
+        ("mori_cco", "mori_io_fabric", "mori_io_rdma")
+        if is_single_node
+        else ("mori_io_fabric", "mori_io_rdma")
+    )
+
+    first_layer = expert_weights_of_layer[min(expert_weights_of_layer)]
+    errors: list[str] = []
+    for cand in candidates:
+        comm: EplbCommunicator | None = None
+        local_exc: BaseException | None = None
+        try:
+            if cand == "mori_cco":
+                comm = MoriCcoSymmMemEplbCommunicator(
+                    cpu_group=cpu_group,
+                    rank=rank,
+                    world_size=world_size,
+                    template_layer=first_layer,
+                    cco_comm=cco_comm,
+                    mori_cco_module=mori_cco_module,
+                )
+            elif cand == "mori_io_fabric":
+                comm = MoriIoFabricEplbCommunicator(
+                    cpu_group=cpu_group,
+                    rank=rank,
+                    world_size=world_size,
+                    template_layer=first_layer,
+                    mori_io_module=mori_io_module,
+                )
+            elif cand == "mori_io_rdma":
+                rb = recv_buffer
+                if rb is None and recv_buffer_factory is not None:
+                    rb = recv_buffer_factory()
+                if rb is None:
+                    raise ValueError("mori_io_rdma requires pre-allocated recv_buffer")
+                comm = MoriIoRdmaEplbCommunicator(
+                    cpu_group=cpu_group,
+                    rank=rank,
+                    world_size=world_size,
+                    expert_weights_of_layer=expert_weights_of_layer,
+                    recv_buffer=rb,
+                    mori_io_module=mori_io_module,
+                )
+        except Exception as exc:  # noqa: BLE001 - intentional backend probe fallback
+            local_exc = exc
+
+        if _probe_all_ranks_ok(cpu_group, local_exc is None and comm is not None):
+            assert comm is not None
+            logger.info(
+                "EPLB communicator='symm_mem' auto-selected %s "
+                "(single_node=%s, rank=%d/%d)",
+                cand,
+                is_single_node,
+                rank,
+                world_size,
+            )
+            return comm
+
+        if comm is not None:
+            with contextlib.suppress(Exception):
+                comm.close()
+        reason = (
+            f"{type(local_exc).__name__}: {local_exc}"
+            if local_exc is not None
+            else "failed on peer rank"
+        )
+        errors.append(f"{cand}: {reason}")
+        logger.warning(
+            "EPLB communicator='symm_mem' probe %s unavailable (%s); trying next fallback",
+            cand,
+            reason,
+        )
+
+    raise RuntimeError(
+        f"EPLB communicator='symm_mem' found no usable MoRI backend "
+        f"(single_node={is_single_node}): " + "; ".join(errors)
+    )
+
+
 def create_eplb_communicator(
     *,
     backend: str,
@@ -1065,6 +1179,7 @@ def create_eplb_communicator(
     world_size: int,
     expert_weights_of_layer: dict[int, list[torch.Tensor]],
     recv_buffer: Sequence[torch.Tensor] | None = None,
+    recv_buffer_factory: Callable[[], list[torch.Tensor]] | None = None,
     cco_comm: Any = None,
     mori_io_module: Any = None,
     mori_cco_module: Any = None,
@@ -1079,7 +1194,19 @@ def create_eplb_communicator(
         return None
 
     first_layer = expert_weights_of_layer[min(expert_weights_of_layer)]
-    if name in ("mori_io_fabric", "symm_mem"):
+    if name == "symm_mem":
+        return _auto_select_symm_mem_communicator(
+            cpu_group=cpu_group,
+            rank=rank,
+            world_size=world_size,
+            expert_weights_of_layer=expert_weights_of_layer,
+            recv_buffer=recv_buffer,
+            recv_buffer_factory=recv_buffer_factory,
+            cco_comm=cco_comm,
+            mori_io_module=mori_io_module,
+            mori_cco_module=mori_cco_module,
+        )
+    if name == "mori_io_fabric":
         return MoriIoFabricEplbCommunicator(
             cpu_group=cpu_group,
             rank=rank,
@@ -1088,14 +1215,17 @@ def create_eplb_communicator(
             mori_io_module=mori_io_module,
         )
     if name == "mori_io_rdma":
-        if recv_buffer is None:
+        rb = recv_buffer
+        if rb is None and recv_buffer_factory is not None:
+            rb = recv_buffer_factory()
+        if rb is None:
             raise ValueError("mori_io_rdma requires pre-allocated recv_buffer")
         return MoriIoRdmaEplbCommunicator(
             cpu_group=cpu_group,
             rank=rank,
             world_size=world_size,
             expert_weights_of_layer=expert_weights_of_layer,
-            recv_buffer=recv_buffer,
+            recv_buffer=rb,
             mori_io_module=mori_io_module,
         )
     if name == "mori_cco":

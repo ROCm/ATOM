@@ -1955,13 +1955,16 @@ class EPLBConfig:
     # Expert weight migration transport backend:
     #   "rccl"           -> torch.distributed batch_isend_irecv on a dedicated
     #                       RCCL migration group (default, synchronous only)
+    #   "symm_mem"       -> automatic MoRI symmetric-memory selection:
+    #                       single-node: mori_cco -> mori_io_fabric -> mori_io_rdma;
+    #                       multi-node:  mori_io_fabric -> mori_io_rdma
+    #   "mori_cco"       -> MoRI CCO symmetric window (DevCommHandle flat LSA VA
+    #                       direct peer copy on copy engine, intra-node)
     #   "mori_io_fabric" -> MoRIIO BackendType.FABRIC over fabric_alloc
     #                       symmetric VMM buffers (intra-node & cross-node
-    #                       Helios scale-up fabric; alias: "symm_mem")
+    #                       Helios scale-up fabric)
     #   "mori_io_rdma"   -> MoRIIO BackendType.RDMA zero-copy receiver-initiated
     #                       batch_read (IB/RoCE across nodes)
-    #   "mori_cco"       -> MoRI CCO symmetric window (Window.lsa_ptr direct
-    #                       peer copy on copy engine, intra-node)
     communicator: str = "rccl"
     # Run expert weight transfers on a background thread/stream (one layer per
     # step) and commit in-place on the main thread. Requires a non-RCCL

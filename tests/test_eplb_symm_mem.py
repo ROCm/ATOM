@@ -458,7 +458,7 @@ def test_mori_io_fabric_symm_mem_multirank_end_to_end(monkeypatch):
 
     def _make_comm(rank, weights, rank_tls):
         comm = eplb_comm.create_eplb_communicator(
-            backend="symm_mem",
+            backend="mori_io_fabric",
             cpu_group=group,
             rank=rank,
             world_size=world_size,
@@ -883,3 +883,121 @@ def test_eplb_config_communicator_and_async_validation():
     # Unknown communicator is rejected.
     with pytest.raises(AssertionError, match="eplb.communicator"):
         EPLBConfig(communicator="bogus_backend")
+
+
+def test_symm_mem_auto_selection_single_and_multinode(monkeypatch):
+    """Verify ``communicator='symm_mem'`` auto-selection (Option A):
+    - Single node: prefers ``mori_cco`` when available.
+    - Multi-node with fabric handles: skips ``mori_cco``, picks ``mori_io_fabric``.
+    - Multi-node without fabric handles: falls back to ``mori_io_rdma`` via lazy
+      ``recv_buffer_factory``.
+    """
+    world_size = 2
+
+    def _run_case(
+        *,
+        host_fn,
+        has_fabric: bool,
+        with_cco: bool,
+        expected_cls: type,
+    ) -> None:
+        group = _FakeCpuGroup(world_size)
+        mori_world = _FakeMoriIoWorld(has_fabric=has_fabric)
+        cco_world = _FakeCcoWorld(world_size) if with_cco else None
+        rank_tls = threading.local()
+        _install_fake_dist(monkeypatch, group, rank_tls)
+        monkeypatch.setattr(
+            eplb_comm.socket,
+            "gethostname",
+            lambda: host_fn(rank_tls.rank),
+        )
+        monkeypatch.setattr(eplb_comm, "_get_local_ip", lambda: "127.0.0.1")
+
+        class _FakeCcoMod:
+            class Communicator:
+                @staticmethod
+                def get_unique_id() -> bytes:
+                    return b"uid-auto"
+
+                @staticmethod
+                def init(ws: int, rank: int, uid: bytes, *, per_rank_vmm: int):
+                    assert cco_world is not None
+                    inner = cco_world.make_comm(rank)
+
+                    class _W:
+                        def alloc_mem(self, nbytes: int):
+                            return inner.alloc_mem(nbytes)
+
+                        def register_window(self, ptr: int, size: int):
+                            return inner.register_window(ptr, size)
+
+                        def barrier(self):
+                            pass
+
+                        def destroy(self):
+                            pass
+
+                    return _W()
+
+        chosen: list[Any] = [None] * world_size
+        errors: list[BaseException] = []
+
+        def _worker(rank: int) -> None:
+            rank_tls.rank = rank
+            try:
+                w = [torch.zeros((2, 8), dtype=torch.float32)]
+                mori_world.register_external_tensor(w[0])
+
+                def _make_rb() -> list[torch.Tensor]:
+                    rb = [torch.zeros_like(w[0])]
+                    mori_world.register_external_tensor(rb[0])
+                    return rb
+
+                comm = eplb_comm.create_eplb_communicator(
+                    backend="symm_mem",
+                    cpu_group=group,
+                    rank=rank,
+                    world_size=world_size,
+                    expert_weights_of_layer={0: w},
+                    recv_buffer_factory=_make_rb,
+                    mori_io_module=mori_world,
+                    mori_cco_module=_FakeCcoMod if with_cco else None,
+                )
+                chosen[rank] = comm
+                assert comm is not None
+                comm.close()
+            except Exception as exc:  # noqa: BLE001 - collect worker failures
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=_worker, args=(r,)) for r in range(world_size)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not errors, errors
+        for r in range(world_size):
+            assert isinstance(chosen[r], expected_cls)
+
+    # 1. Single node + CCO available -> MoriCcoSymmMemEplbCommunicator
+    _run_case(
+        host_fn=lambda _r: "node-0",
+        has_fabric=True,
+        with_cco=True,
+        expected_cls=eplb_comm.MoriCcoSymmMemEplbCommunicator,
+    )
+    # 2. Multi-node + fabric handle -> MoriIoFabricEplbCommunicator
+    _run_case(
+        host_fn=lambda r: f"node-{r}",
+        has_fabric=True,
+        with_cco=True,
+        expected_cls=eplb_comm.MoriIoFabricEplbCommunicator,
+    )
+    # 3. Multi-node + no fabric handle -> MoriIoRdmaEplbCommunicator
+    _run_case(
+        host_fn=lambda r: f"node-{r}",
+        has_fabric=False,
+        with_cco=False,
+        expected_cls=eplb_comm.MoriIoRdmaEplbCommunicator,
+    )
