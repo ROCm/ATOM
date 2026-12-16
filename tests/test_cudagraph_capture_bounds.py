@@ -324,9 +324,10 @@ def test_a_decode_instance_records_no_prefill_graphs(
     events = []
     runner._record_tr_graphs = lambda: events.append("token")
     runner._record_prefill_req_graphs = lambda: events.append("request")
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty"))
     runner._record_prefill_graphs()
-    assert events == (["token", "request"] if records else [])
+    # Either way the eager cache is released, as main does on every instance.
+    assert events == (["token", "request"] if records else []) + ["empty"]
 
 
 @pytest.mark.parametrize("tr_hybrid", [False, True])

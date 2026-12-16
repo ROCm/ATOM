@@ -5588,11 +5588,10 @@ class ModelRunner:
     def _record_prefill_graphs(self) -> None:
         """Record what a prefill replays: the model's token graphs, then the
         layers it runs per request bucket (`_records_prefill_graphs`)."""
-        if not self._records_prefill_graphs():
-            return
-        if self.attn_metadata_builder.supports_token_graph:
-            self._record_tr_graphs()
-        self._record_prefill_req_graphs()
+        if self._records_prefill_graphs():
+            if self.attn_metadata_builder.supports_token_graph:
+                self._record_tr_graphs()
+            self._record_prefill_req_graphs()
         reset_forward_context()
         # The recording forwards' eager halves cached activations outside the
         # graphs' pool; nothing holds them now.
