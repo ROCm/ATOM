@@ -1361,6 +1361,43 @@ def test_scatter_uses_accepted_tokens_before_kl(rollout, scores, returns, estima
         trainer.train()
 
 
+def test_local_data_metrics_see_the_generation_before_training(monkeypatch):
+    from atomrl.algorithms.grpo import GRPOAlgorithm
+    from atomrl.trainer import metric_utils
+
+    # The middle token is rejected; the metrics must still see all 3 tokens.
+    trainer = _rejection_trainer(False, "grpo", torch.tensor([[-1.0, -3.0, -1.0]]))
+    trainer.config.algorithm.grpo.num_generations = 1
+    algo = GRPOAlgorithm(trainer.config)
+    seen = []
+
+    def advantages(batch):
+        seen.append("advantages")
+        return algo.compute_advantages(batch)
+
+    class Checked(Exception):
+        pass
+
+    def data_metrics(batch, use_critic):
+        assert seen == ["advantages"]
+        assert batch["response_mask"].tolist() == [[1, 0, 1]]
+        assert batch["response_length"].tolist() == [3.0]
+        raise Checked
+
+    trainer._algorithm = SimpleNamespace(compute_advantages=advantages)
+    monkeypatch.setattr(metric_utils, "compute_data_metrics", data_metrics)
+    with pytest.raises(Checked):
+        trainer.train()
+
+
+def test_the_local_step_reduces_its_metrics_over_the_ranks_keys() -> None:
+    """The helper has a two-process test; this pins that the step uses it."""
+    source = inspect.getsource(RLTrainer.train)
+    assert '_all_reduce_rank_metrics(metrics, self._device, skip=("entropy",))' in (
+        source
+    )
+
+
 @pytest.mark.parametrize("estimator", ["grpo", "dapo"])
 def test_group_scores_after_kl_and_terminal_rejection(estimator):
     from atomrl.algorithms.grpo import GRPOAlgorithm

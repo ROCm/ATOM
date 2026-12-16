@@ -221,6 +221,10 @@ def compute_rollout_rejection_mask(
 
     response_mask_bool = response_mask.bool()
     seq_valid = response_mask_bool.any(dim=-1)
+    if not seq_valid.any():
+        # Nothing to reject and no fraction defined; reporting 0 would pull
+        # down the ranks' average of a shard that has response tokens.
+        return response_mask, {}
     combined_mask = torch.ones_like(response_mask, dtype=log_ratio.dtype)
     metrics: dict[str, float] = {}
 
@@ -515,11 +519,11 @@ def compute_offpolicy_metrics(
     """Compute off-policy diagnostics: KL, PPL, chi-squared divergence."""
     metrics: dict[str, Any] = {}
 
-    # Empty rows have no likelihood or sequence ratio. Keep the existing
-    # zero-valued token KL metrics when the entire batch is masked.
+    # Empty rows have no likelihood or sequence ratio, and a shard without a
+    # response token defines none of these metrics.
     valid_rows = response_mask.bool().any(dim=-1)
     if not valid_rows.any():
-        return {} if rollout_log_prob is None else {"kl": 0.0, "k3_kl": 0.0}
+        return {}
 
     mean_lp_train = _masked_mean(old_log_prob, response_mask, axis=-1)[valid_rows]
     training_ppl = torch.exp(-mean_lp_train).mean()

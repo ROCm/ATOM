@@ -207,8 +207,19 @@ def test_offpolicy_metrics_omit_undefined_empty_diagnostics() -> None:
     old = torch.zeros(2, 1)
     empty = torch.zeros_like(old)
     assert compute_offpolicy_metrics(old, None, empty) == {}
-    metrics = compute_offpolicy_metrics(old, old, empty)
-    assert metrics == {"kl": 0.0, "k3_kl": 0.0}
+    assert compute_offpolicy_metrics(old, old, empty) == {}
+
+
+@pytest.mark.parametrize("rs", ["token_k1", "seq_sum_k1", "token_k1,seq_sum_k1"])
+def test_a_shard_without_response_tokens_reports_no_rejection(rs) -> None:
+    from atomrl.algorithms.rollout_correction import compute_rollout_rejection_mask
+
+    empty = torch.zeros(2, 3)
+    kept, metrics = compute_rollout_rejection_mask(
+        torch.full((2, 3), -5.0), empty, rollout_rs=rs, rollout_rs_threshold=2.0
+    )
+    assert metrics == {}
+    assert torch.count_nonzero(kept) == 0
 
 
 @pytest.mark.parametrize("length", [256, 2048])

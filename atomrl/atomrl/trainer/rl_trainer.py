@@ -142,7 +142,8 @@ def _all_reduce_rank_metrics(
     dist.all_gather_object(names, sorted(metrics))
     keys = sorted(set().union(*names) - set(skip))
     # Every rank stacks the same sorted keys into one tensor per reduction:
-    # three collectives and three host reads, however many metrics a step logs.
+    # after the key exchange, three collectives and three host reads, however
+    # many metrics a step logs.
     for suffix, op, empty in (
         ("/max", dist.ReduceOp.MAX, float("-inf")),
         ("/min", dist.ReduceOp.MIN, float("inf")),
