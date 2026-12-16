@@ -404,14 +404,27 @@ def test_not_with_short_first_rows(age_s, reserve):
     [
         ({"enable_rapidserve": True}, "--enable-rapidserve"),
         ({"scheduler_delay_factor": 0.5}, "--scheduler-delay-factor"),
+        ({"enable_mixed_prefill_decode": True}, "--enable-mixed-prefill-decode"),
     ],
 )
 def test_refuses_a_server_the_order_is_not_for(age_s, reserve, config, what):
-    """RapidServe's schedulers ask no order, and with a delay factor Phase 2
-    may admit nobody of those the reserve was left for: the server does not
-    start with either switch set. Off, neither is looked at."""
-    with pytest.raises(ValueError, match=f"do not apply with {what}"):
+    """RapidServe's schedulers ask no order, with a delay factor Phase 2 may
+    admit nobody of those the reserve was left for, and mixed prefill-decode
+    was never run with it: the server does not start with either switch set,
+    and the message names the switches set. Off, none is looked at."""
+    name = (
+        "ATOM_SCHED_SHORTEST_FIRST_AGE_S"
+        if age_s
+        else "ATOM_SCHED_PARTIAL_RESERVE_TOKENS"
+    )
+    with pytest.raises(ValueError, match=f"^{name} does not apply with {what};"):
         _sched(4096, age_s=age_s, reserve=reserve, **config)
+    with pytest.raises(
+        ValueError,
+        match="^ATOM_SCHED_SHORTEST_FIRST_AGE_S and ATOM_SCHED_PARTIAL_RESERVE_TOKENS "
+        f"do not apply with {what}; unset them$",
+    ):
+        _sched(4096, age_s=3.0, reserve=128, **config)
     assert _sched(4096, **config).prefill_order is ARRIVAL_ORDER
 
 
@@ -457,7 +470,6 @@ def test_runs_with_an_offload_connector(age_s, reserve):
             {"parallel_config": types.SimpleNamespace(data_parallel_size=2)},
             "DP > 1",
         ),
-        ({"enable_mixed_prefill_decode": True}, "--enable-mixed-prefill-decode"),
         (
             {"kv_transfer_config": {"kv_connector": "mooncake"}},
             "prefill/decode disaggregation",
@@ -538,8 +550,8 @@ def test_runs_with_an_offload_connector(age_s, reserve):
     ],
 )
 def test_refuses_what_was_not_measured(age_s, reserve, setting, what):
-    """DP (the sort runs before the delayer reads the queue), mixed
-    prefill-decode and P/D disaggregation (classified by connector name) were
-    never run with the order."""
+    """DP (the sort runs before the delayer reads the queue) and P/D
+    disaggregation (classified by connector name) were never run with the
+    order."""
     with pytest.raises(ValueError, match=what):
         _choose(age_s, reserve, **setting)

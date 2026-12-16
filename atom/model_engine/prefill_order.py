@@ -509,9 +509,31 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
     rows = envs.ATOM_PREFILL_SHORT_FIRST_ROWS
     age_s = envs.ATOM_SCHED_SHORTEST_FIRST_AGE_S
     reserve_tokens = envs.ATOM_SCHED_PARTIAL_RESERVE_TOKENS
-    if rows == 0:
-        if age_s <= 0 and reserve_tokens <= 0:
-            return ARRIVAL_ORDER
+    switches = [
+        name
+        for name, value in (
+            ("ATOM_PREFILL_SHORT_FIRST_ROWS", rows),
+            ("ATOM_SCHED_SHORTEST_FIRST_AGE_S", age_s),
+            ("ATOM_SCHED_PARTIAL_RESERVE_TOKENS", reserve_tokens),
+        )
+        if value
+    ]
+    if not switches:
+        return ARRIVAL_ORDER
+    if config.enable_rapidserve:
+        # Both of its engines build a `Scheduler` first; neither of the
+        # schedulers they run (`PrefillScheduler`, `DecodeScheduler`) asks an
+        # order.
+        refusal = "--enable-rapidserve"
+    elif config.scheduler_delay_factor > 0:
+        # Phase 2 then admits on a clock of its own: no order has been run
+        # with it, and the reserve would be left for a Phase 2 it holds.
+        refusal = "--scheduler-delay-factor"
+    elif config.enable_mixed_prefill_decode:
+        # A step's prefill then shares its forward with the decodes: no order
+        # has been written or run for it.
+        refusal = "--enable-mixed-prefill-decode"
+    elif rows == 0:
         # Refused where it has not been run: it was measured only with DP=1
         # and an offload connector (whose tier resumes and parked remote-KV
         # requests the sort and the reserve handle).
@@ -520,70 +542,45 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
             KVConnectorFactory,
         )
 
-        # The factory's own walk (any role, `multi` at any depth); a config it
-        # cannot walk (None) is the factory's error, raised building it.
-        pd_transfer = any(
-            name in PD_TRANSFER_BACKENDS
-            for name, _ in KVConnectorFactory.leaf_connectors(config) or ()
-        )
-        dp_size = config.parallel_config.data_parallel_size
-        if config.enable_rapidserve:
-            # Neither of the schedulers its engines run asks an order.
-            refusal = "--enable-rapidserve"
-        elif config.scheduler_delay_factor > 0:
-            # `resume` would reserve for a Phase 2 the delay may hold.
-            refusal = "--scheduler-delay-factor"
-        elif dp_size > 1:
+        if config.parallel_config.data_parallel_size > 1:
             # The sort runs before the delayer reads the queue, so it would
             # change what a rank reports to the group.
             refusal = "data parallelism (DP > 1)"
-        elif config.enable_mixed_prefill_decode:
-            refusal = "--enable-mixed-prefill-decode"
-        elif pd_transfer:
+        # The factory's own walk (any role, `multi` at any depth); a config it
+        # cannot walk (None) is the factory's error, raised building it.
+        elif any(
+            name in PD_TRANSFER_BACKENDS
+            for name, _ in KVConnectorFactory.leaf_connectors(config) or ()
+        ):
             refusal = "prefill/decode disaggregation (a P/D transfer connector)"
         else:
             return ShortestFirstAdmission(age_s, reserve_tokens)
-        raise ValueError(
-            "ATOM_SCHED_SHORTEST_FIRST_AGE_S and ATOM_SCHED_PARTIAL_RESERVE_TOKENS "
-            f"do not apply with {refusal}; unset them"
-        )
-    if age_s > 0 or reserve_tokens > 0:
-        # The short-first order splits the step between waiting requests and
-        # partials by its own rules and bounds a long prompt's wait its own
-        # way; mixed with these two, neither bound holds.
-        raise ValueError(
-            "ATOM_SCHED_SHORTEST_FIRST_AGE_S and "
-            "ATOM_SCHED_PARTIAL_RESERVE_TOKENS do not apply with "
-            "ATOM_PREFILL_SHORT_FIRST_ROWS; unset one"
-        )
-    long_rows = envs.ATOM_PREFILL_SHORT_FIRST_LONG_ROWS
-    if not 0 < long_rows < sched.max_num_batched_tokens:
-        raise ValueError(
-            "ATOM_PREFILL_SHORT_FIRST_LONG_ROWS must be positive and below "
-            f"--max-num-batched-tokens ({sched.max_num_batched_tokens}); "
-            f"got {long_rows}"
-        )
-    if sched.kv_connector is not None:
+    else:
+        if age_s > 0 or reserve_tokens > 0:
+            # The short-first order splits the step between waiting requests
+            # and partials by its own rules and bounds a long prompt's wait its
+            # own way; mixed with these two, neither bound holds.
+            raise ValueError(
+                "ATOM_SCHED_SHORTEST_FIRST_AGE_S and "
+                "ATOM_SCHED_PARTIAL_RESERVE_TOKENS do not apply with "
+                "ATOM_PREFILL_SHORT_FIRST_ROWS; unset one"
+            )
+        long_rows = envs.ATOM_PREFILL_SHORT_FIRST_LONG_ROWS
+        if not 0 < long_rows < sched.max_num_batched_tokens:
+            raise ValueError(
+                "ATOM_PREFILL_SHORT_FIRST_LONG_ROWS must be positive and below "
+                f"--max-num-batched-tokens ({sched.max_num_batched_tokens}); "
+                f"got {long_rows}"
+            )
+        if sched.kv_connector is None:
+            return ShortFirstOrder(
+                rows, long_rows, envs.ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS
+            )
         # A connector parks, promotes and re-queues requests in `waiting` by
         # its own rules; this order has not been written for them.
         refusal = "a KV connector (prefill/decode disaggregation, KV offload)"
-    elif config.enable_rapidserve:
-        # Both of its engines build a `Scheduler` first; neither of the
-        # schedulers they run (`PrefillScheduler`, `DecodeScheduler`) asks an
-        # order.
-        refusal = "--enable-rapidserve"
-    elif config.scheduler_delay_factor > 0:
-        # Phase 2 then admits on a clock of its own: the order has not been
-        # run with it.
-        refusal = "--scheduler-delay-factor"
-    elif config.enable_mixed_prefill_decode:
-        # A step's prefill then shares its forward with the decodes: the
-        # order has not been written or run for it.
-        refusal = "--enable-mixed-prefill-decode"
-    else:
-        refusal = None
-    if refusal is not None:
-        raise ValueError(
-            f"ATOM_PREFILL_SHORT_FIRST_ROWS does not apply with {refusal}; unset it"
-        )
-    return ShortFirstOrder(rows, long_rows, envs.ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS)
+    one = len(switches) == 1
+    raise ValueError(
+        f"{' and '.join(switches)} {'does' if one else 'do'} not apply with "
+        f"{refusal}; unset {'it' if one else 'them'}"
+    )
