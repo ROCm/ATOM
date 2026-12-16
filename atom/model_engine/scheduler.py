@@ -1370,6 +1370,26 @@ class Scheduler:
             and not self.prefill_delayer.is_local
         )
 
+    def _receive_bypasses_delayer(self) -> bool:
+        """Whether this scheduler admits remote KV receives while the prefill
+        delayer holds prefill (ATOM_PD_RECV_BYPASS_DELAYER): a P/D decode
+        instance. Admitting a receive allocates and parks; a landed receive
+        goes to its first decode. Neither runs a prefill forward, so the
+        delayer's cross-DP prefill lockstep is untouched."""
+        return bool(
+            envs.ATOM_PD_RECV_BYPASS_DELAYER
+            and self.kv_connector is not None
+            and not self._connector_flag("is_producer")
+            and not self._connector_flag("is_offload")
+        )
+
+    @staticmethod
+    def _is_remote_receive(seq: Sequence) -> bool:
+        """A P/D consumer request whose prompt was prefilled remotely."""
+        return seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS or bool(
+            (seq.kv_transfer_params or {}).get("do_remote_prefill")
+        )
+
     def set_prefill_delayer(self, delayer: PrefillDelayer | None) -> None:
         self.prefill_delayer = delayer
         self._local_prefill_coalescing = delayer is not None and delayer.is_local
@@ -3014,6 +3034,10 @@ class Scheduler:
             prefill_cost = 0.0
         self._arrived_requests = 0
         delayer_allows = decision.allow
+        # Held by the delayer, a P/D decode instance still admits remote KV
+        # receives and their first decodes (`_receive_bypasses_delayer`); a
+        # local prefill waits as before.
+        receives_only = not delayer_allows and self._receive_bypasses_delayer()
 
         yield_decode = self._should_yield_decode_to_group_prefill(decision)
 
@@ -3072,7 +3096,7 @@ class Scheduler:
         # but bound nothing: they are not waiting on a lookup).
         early_waiting = 0
         while (
-            delayer_allows
+            (delayer_allows or receives_only)
             and (self.delay_factor <= 0 or self._passed_delay(time.time()))
             and self.waiting
             and num_seqs_prefill < self.max_num_seqs
@@ -3134,6 +3158,13 @@ class Scheduler:
                 self._finish_rejected_waiting(
                     seq, reason=f"unschedulable: {unschedulable}"
                 )
+                continue
+
+            if receives_only and not self._is_remote_receive(seq):
+                # A local prefill: it keeps its place until the delayer allows.
+                req_trace.defer(seq, "prefill_delayer")
+                prefix_waiters.append(seq)
+                early_waiting += 1
                 continue
 
             if len(self.running) >= self.max_num_seqs:
@@ -3198,6 +3229,13 @@ class Scheduler:
 
             if remote_ready_for_decode:
                 self._schedule_first_decode_after_remote_kv(seq)
+                continue
+
+            if receives_only and not needs_remote_load:
+                # A failed receive's recompute is a local prefill.
+                req_trace.defer(seq, "prefill_delayer")
+                prefix_waiters.append(seq)
+                early_waiting += 1
                 continue
 
             # Without a load, every way on from here prefills locally: no
