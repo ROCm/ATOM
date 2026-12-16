@@ -207,6 +207,29 @@ def test_the_k3_scheduler_hosts_the_state_face_and_both_save_gates(cluster):
         scheduler.close()
 
 
+def test_the_k3_scheduler_lets_a_finished_requests_state_slot_go_early(cluster):
+    """A store's image is read from the coordinator's PAGE units, not from the
+    request's slot, so the slot need not wait out the KV save queue (the Store
+    is slow, the slots few). Only with a checkpoint coordinator behind it, and
+    only for a request that has per-request state."""
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
+    try:
+        stateful = SimpleNamespace(has_per_req_cache=True)
+        stateless = SimpleNamespace(has_per_req_cache=False)
+        assert not scheduler.can_partially_deallocate_state(stateful), "unbound"
+        scheduler._block_manager = SimpleNamespace(paged_state_checkpoints=None)
+        assert not scheduler.can_partially_deallocate_state(stateful), "no PAGE ckpt"
+        scheduler._block_manager = SimpleNamespace(paged_state_checkpoints=object())
+        assert scheduler.can_partially_deallocate_state(stateful)
+        assert not scheduler.can_partially_deallocate_state(stateless)
+        # The KV blocks are still held whole: the Store state tier has not run
+        # early block release, only this.
+        assert not scheduler._early_release
+        assert scheduler.protected_block_ids(stateful) is None
+    finally:
+        scheduler.close()
+
+
 def test_the_k3_scheduler_takes_the_stores_source_safe_reports(cluster):
     """The Store's worker reports every saved chunk on the source-safe channel,
     early release or not: the K3 face forwards it, never answers unhandled."""

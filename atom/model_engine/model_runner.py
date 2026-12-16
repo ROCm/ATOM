@@ -1034,6 +1034,23 @@ class ModelRunner:
         set_graph_marker_enabled(self.mark_trace)
         set_current_atom_config(config)
         hf_config = config.hf_config
+        # Model-scoped aiter bf16 tuned-config resolution: no-op unless
+        # aiter/configs/model_configs/models/<family>/ exists.
+        try:
+            from atom.model_engine.aiter_model_scope import (
+                apply_model_scope as _apply_aiter_model_scope,
+            )
+
+            self._aiter_model_scope = _apply_aiter_model_scope(hf_config)
+        except Exception as _scope_exc:  # noqa: BLE001 - hook must not raise
+            logger.warning(
+                "[aiter-model-scope] hook failed (legacy tables kept): %s",
+                _scope_exc,
+            )
+            self._aiter_model_scope = {
+                "applied": False,
+                "reason": "hook_error",
+            }
         self.block_size = config.kv_cache_block_size
         self.kv_cache_dtype = config.kv_cache_dtype
         self.enforce_eager = config.enforce_eager
@@ -2258,8 +2275,12 @@ class ModelRunner:
             spec.pool is Pool.STATE for spec in draft.sub_pool_specs()
         ):
             return None
+        # The target's SWA pool (Muse Spark's hybrid layout) is a STATE class too, but no request owns an
+        # entry of it (`_state_pool_names`).
+        from atom.model_engine.swa_window import SWA_POOL_CLASS
+
         if any(
-            spec.pool is Pool.STATE
+            spec.pool is Pool.STATE and spec.name != SWA_POOL_CLASS
             for spec in self.attn_metadata_builder.sub_pool_specs()
         ):
             raise RuntimeError(
@@ -2281,7 +2302,15 @@ class ModelRunner:
         refuses a model whose `model_type` is missing from the per-req-cache
         set, the other refuses P/D for it.
         """
-        return [s.name for s in self._sub_pool_specs() if s.pool is Pool.STATE]
+        # The hybrid-KV SWA pool (swa_window.SWA_POOL_CLASS) is sized as a STATE class but is not a per-request slot: requests do not own
+        # an entry of it, the scheduler's SwaWindowManager hands pages out (so no `per_req_cache_model_types` entry is wanted).
+        from atom.model_engine.swa_window import SWA_POOL_CLASS
+
+        return [
+            s.name
+            for s in self._sub_pool_specs()
+            if s.pool is Pool.STATE and s.name != SWA_POOL_CLASS
+        ]
 
     def _estimate_cudagraph_overhead(self):
         """Estimate GPU memory consumed by CUDA graph capture.
@@ -2715,6 +2744,25 @@ class ModelRunner:
         self._bind_state_transfer_slots(config)
         state_runtime = self._state_runtime_for_plan(plan)
         self.state_runtime = state_runtime
+        # The window checkpoint's geometry, sized from the declarations: the scheduler's BlockManager and this runner's builder both read it
+        from atom.model_engine.swa_window import SWA_POOL_CLASS
+
+        window_spec = (
+            self.attn_metadata_builder.swa_window_checkpoint_spec()
+            if plan.entries.get(SWA_POOL_CLASS)
+            and hasattr(self.attn_metadata_builder, "swa_window_checkpoint_spec")
+            else None
+        )
+        config.swa_window_checkpoint_spec = window_spec
+        if window_spec is not None:
+            logger.info(
+                "SWA window checkpoint: a %d-block window is %d B = %d units of %d B in the paged pool, layout=%s",
+                self.attn_metadata_builder.swa_window_blocks(),
+                window_spec.image_bytes,
+                window_spec.units_per_checkpoint,
+                window_spec.page_unit_bytes,
+                window_spec.layout_id,
+            )
         checkpoint_spec = state_runtime.checkpoint_spec
         if checkpoint_spec is not None:
             logger.info(
@@ -2806,6 +2854,9 @@ class ModelRunner:
             "pool_entries_per_req": dict(plan.entries_per_req),
             "state_transfer_slots": config.state_transfer_slots,
             "state_runtime": state_runtime.to_wire(),
+            "swa_window_checkpoint": (
+                None if window_spec is None else window_spec.to_wire()
+            ),
             "keeps_request_state": self._keeps_request_state(),
         }
 
@@ -3385,6 +3436,18 @@ class ModelRunner:
 
         # Check on CPU whether all requests are greedy, by the kernels' own test
         all_greedy = is_greedy(batch.temperatures).all()
+        if (
+            getattr(batch, "req_ids", None)
+            and not getattr(batch, "is_dummy_run", False)
+            and not getattr(self, "_muse_greedy_logged", False)
+        ):
+            logger.info(
+                "Muse greedy worker rank=%s all_greedy=%s temperatures=%s",
+                self.rank,
+                bool(all_greedy),
+                batch.temperatures.tolist(),
+            )
+            self._muse_greedy_logged = True
 
         # Check on CPU whether any fan-out sibling needs per-token random noise.
         # Missing attribute (e.g. dummy runs, older callers) -> False.

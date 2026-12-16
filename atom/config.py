@@ -1379,6 +1379,7 @@ _STANDALONE_DSPARK_ARCHS: frozenset[str] = frozenset(
         "DSparkMiniMaxDraftModel",
         "K3DSparkGQAModel",
         "K3DSparkGQASWAModel",
+        "DFlash2DraftModel",
     }
 )
 # Where the standalone drafts name each field ATOM reads, in lookup order:
@@ -1865,10 +1866,13 @@ class DSparkConfig:
         graphs at warmup). Without an explicit profile, use the synthetic stub.
       - calibration_profile: JSON file containing model/runtime-bound SPS and
         STS measurements. Takes precedence over automatic calibration.
-      - draft_window_state: keep a sliding-window draft's KV (MiniMax-M3.1's)
-        as one ring per request, held as per-request state, instead of pages
-        beside the target's (`atom/spec_decode/draft_window.py`). Both sides of
-        a P/D pair set it.
+      - draft_window_state: keep a sliding-window draft's KV (MiniMax-M3.1's,
+        Muse Spark's) as one ring per request, held as per-request state,
+        instead of pages beside the target's (`atom/spec_decode/draft_window.py`).
+        Both sides of a P/D pair set it. Unset, Muse Spark's draft keeps its ring
+        wherever nothing refuses it (P/D, LMCache and pipeline parallelism under
+        an offload tier do; the Mooncake Store moves the ring) and MiniMax-M3.1's
+        keeps pages; false keeps pages for either.
     """
 
     confidence_schedule: bool = False
@@ -1881,7 +1885,7 @@ class DSparkConfig:
     # Native V4.1 draft attention: fp8 reads MXFP8 windows with OPUS A8W8;
     # auto retains the existing BF16 path, independently of target CSA precision.
     draft_kv_dtype: str = "auto"
-    draft_window_state: bool = False
+    draft_window_state: bool | None = None
 
     def __post_init__(self):
         if self.draft_kv_dtype not in ("auto", "fp8"):
@@ -2542,6 +2546,19 @@ class Config:
     # (models/deepseek_v41/bounded_replay.py). On by default;
     # --no-decoder-swa-bounded-replay turns it off. No effect on other models.
     enable_decoder_swa_bounded_replay: bool = True
+    # Muse Spark hybrid KV: the sliding-window layers keep only their window in a small second pool (atom/model_engine/swa_window.py).
+    # On by default where it applies (swa_hybrid_reason says why not); --no-muse-swa-hybrid-kv forces the single-pool layout.
+    muse_swa_hybrid_kv: bool = True
+    # With that layout, the unified pool: the windows a finished request leaves for its conversation's next turn are kept as checkpoints in the paged
+    # pool (PAGE units that compete with the prefix cache's blocks in one LRU) instead of as retained tails the SWA pool is sized for; the SWA pool then
+    # only serves the running requests (model_engine/swa_window_checkpoint.py). On by default where the hybrid layout applies; --no-swa-window-checkpoint keeps retained tails.
+    swa_window_checkpoint: bool = True
+    # With that checkpoint and the Mooncake Store offload, the SWA tails the Store keeps beside the KV chunks are read out of the window images in the paged pool
+    # (kv_transfer/offload/muse_swa.py) instead of out of window pages the SWA pool keeps pinned for each save: the pool then reserves no holds. On with the
+    # checkpoint; --no-swa-tail-from-image keeps the held windows. No effect without --swa-window-checkpoint.
+    swa_tail_from_image: bool = True
+    # `PagedStateCheckpointSpec` of those checkpoints: the runner sizes it, `EngineCore` carries it to the scheduler (None: no checkpoints).
+    swa_window_checkpoint_spec: Any = None
     # The fewest rows the forward that finishes a prompt runs: one that resumes
     # closer to the prompt's end starts that much earlier, recomputing rows
     # the cache already holds (`BlockManager.replay_start`). Set by the model,
@@ -3472,6 +3489,11 @@ class Config:
         elif isinstance(self.kv_transfer_config, dict):
             _check_connector_settings(self.kv_transfer_config)
         self.dspark.validate_draft_window(self)
+        from atom.spec_decode.draft_window import ring_checkpoint_interval
+
+        self.state_checkpoint_interval_tokens = ring_checkpoint_interval(
+            self, self.state_checkpoint_interval_tokens
+        )
         # after the CLI's JSON string ("{}" when unset) is parsed: the string
         # itself is truthy
         self.mono_poll_sleep_units = _resolve_mono_poll_sleep_units(
@@ -3850,6 +3872,15 @@ class Config:
                 spec.draft_kv_dtype != self.kv_cache_dtype
                 and self.kv_transfer_config
                 and not (is_m3 and draft_owns_kv_pool(self) and draft_dtype_moves(self))
+                and not (
+                    "DFlash2DraftModel"
+                    in getattr(spec.draft_model_hf_config, "architectures", ())
+                    and self.kv_cache_dtype == "fp8"
+                    and spec.draft_kv_dtype == "bf16"
+                    and draft_owns_kv_pool(self)
+                    and self.kv_transfer_config.get("kv_connector") == "mooncake_store"
+                    and self.kv_transfer_config.get("kv_role") == "offload"
+                )
             ):
                 # Not verified: no other KV connector or offload path (save,
                 # restore, P/D transfer) has run with a draft whose dtype differs
@@ -4484,6 +4515,7 @@ class Config:
         # graphs (early + late layers) instead of one; both compile under the
         # `backbone` tag, so the flag must key the artifacts.
         factors.append(getattr(self, "enable_decoder_swa_bounded_replay", True))
+        factors.append(getattr(self, "muse_swa_hybrid_kv", True))
         # The resolved layout changes traced Q-scale shapes and compressor
         # writes in both V4 and V4.1. Hash the same snapshot their caches use.
         if self.index_cache_layout is not None:

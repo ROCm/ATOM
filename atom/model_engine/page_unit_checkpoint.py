@@ -278,6 +278,7 @@ class PageUnitCheckpointStore:
         pool: BlockPool,
         spec: PagedStateCheckpointSpec,
         offload_sink: bool = False,
+        owner_kind: str = "state-checkpoint",
     ):
         self.pool = pool
         pool.stamp_release = True
@@ -289,6 +290,10 @@ class PageUnitCheckpointStore:
             self._next_victim = self._next_victim_by_claim
             self._colder_victim = self._colder_victim_by_claim
         self.spec = spec
+        # What the pool's raw-unit table calls the owner of this store's images, so that two stores over one pool never share an owner key.
+        self.owner_kind = owner_kind
+        # Other stores over the same pool: their READY images are units this one may spend too, coldest first (`share_pool`).
+        self.peers: tuple[PageUnitCheckpointStore, ...] = ()
         # Whether anything downstream can carry a store. False leaves the
         # offload queue permanently empty and takes no pins, which is what a
         # deployment with no CPU tier must cost: a pin nobody releases would
@@ -445,6 +450,11 @@ class PageUnitCheckpointStore:
             shortfall -= len(self.records[checkpoint_id].unit_ids)
             if shortfall <= 0:
                 return True
+        for peer in self.peers:
+            for checkpoint_id in peer._evictable():
+                shortfall -= len(peer.records[checkpoint_id].unit_ids)
+                if shortfall <= 0:
+                    return True
         return False
 
     def ensure_free_units(self, count: int) -> bool:
@@ -468,10 +478,14 @@ class PageUnitCheckpointStore:
         """
         free = self.pool.num_free
         if count <= free:  # the steady state, before the generic checks
-            if count <= free - self.pool.num_reusable_free or self._colder_victim() < 0:
+            if count <= free - self.pool.num_reusable_free:
+                return True
+            if not self.peers and self._colder_victim() < 0:
                 return True
         elif not self.has_available_units(count):
             return False
+        if self.peers:
+            return self._ensure_free_units_shared(count)
         while True:
             if self.pool.num_free >= count:
                 if self.pool.num_free - self.pool.num_reusable_free >= count:
@@ -484,6 +498,49 @@ class PageUnitCheckpointStore:
                 if victim < 0:
                     return False
             self._evict(victim)
+
+    def _coldest_of_all(self, before: float | None = None):
+        """`(store, checkpoint id)` of the READY image, in this store or a peer's, that was used longest ago; None if none is spendable (or,
+        with `before`, none was used before that time)."""
+        best = None
+        for store in (self, *self.peers):
+            checkpoint_id = store._next_victim()
+            if checkpoint_id < 0:
+                continue
+            used = store._lru[checkpoint_id]
+            if (before is None or used < before) and (best is None or used < best[0]):
+                best = (used, store, checkpoint_id)
+        return None if best is None else (best[1], best[2])
+
+    def _ensure_free_units_shared(self, count: int) -> bool:
+        """`ensure_free_units` over this store and its peers: the images of all of them compete, with the cached blocks, in one LRU."""
+        pool = self.pool
+        while True:
+            if pool.num_free >= count:
+                if pool.num_free - pool.num_reusable_free >= count:
+                    return True
+                released = pool.next_reusable_release()
+                victim = (
+                    None if released is None else self._coldest_of_all(before=released)
+                )
+                if victim is None:
+                    return True
+            else:
+                victim = self._coldest_of_all()
+                if victim is None:
+                    return False
+            store, checkpoint_id = victim
+            store._evict(checkpoint_id)
+
+    def share_pool(self, *others: PageUnitCheckpointStore) -> None:
+        """Let this store and `others`, which sit over the same pool, spend one another's images: a unit one of them is short of may be had
+        by evicting the coldest image of any of them, or a cached block that is colder still.
+        """
+        stores = (self, *others)
+        for store in stores:
+            if store.pool is not self.pool:
+                raise ValueError("stores that share units must share the pool")
+            store.peers = tuple(o for o in stores if o is not store)
 
     def _colder_victim(self) -> int:
         """The checkpoint last used before the next cached block was released,
@@ -584,7 +641,7 @@ class PageUnitCheckpointStore:
             return None
 
         checkpoint_id = self._new_identity()
-        owner = ("state-checkpoint", checkpoint_id)
+        owner = (self.owner_kind, checkpoint_id)
         unit_ids = self.pool.reserve_units(needed, owner)
         if unit_ids is None:
             return None
@@ -711,7 +768,7 @@ class PageUnitCheckpointStore:
             self.pool.release_units(unit_ids, owner)
             return False
         checkpoint_id = self._new_identity()
-        self.pool.rekey_units(unit_ids, owner, ("state-checkpoint", checkpoint_id))
+        self.pool.rekey_units(unit_ids, owner, (self.owner_kind, checkpoint_id))
         record = CheckpointRecord(
             prefix_hash=int(prefix_hash),
             unit_ids=tuple(unit_ids),
@@ -1108,7 +1165,7 @@ class PageUnitCheckpointStore:
             del self.hash_to_checkpoint[record.prefix_hash]
         if self._pending_by_hash.get(record.prefix_hash) == checkpoint_id:
             del self._pending_by_hash[record.prefix_hash]
-        self.pool.release_units(record.unit_ids, ("state-checkpoint", checkpoint_id))
+        self.pool.release_units(record.unit_ids, (self.owner_kind, checkpoint_id))
 
 
 class PagedStateCheckpointCoordinator:
@@ -1419,6 +1476,16 @@ class PagedStateCheckpointCoordinator:
             for key in [k for k in filed if k[0] == seq_id]:
                 del filed[key]
         self.store.cancel_queued_restore(seq.state_slot)
+
+    def has_pending(self, seq: Sequence) -> bool:
+        """Whether a checkpoint of `seq` is yet to be drained into a batch.
+
+        Its copy will read `seq`'s state slot there, so the slot has to stay.
+        """
+        seq_id = id(seq)
+        return any(
+            k[0] == seq_id for filed in (self._pending, self._staged) for k in filed
+        )
 
     def restore_queued_for(self, dst_slot: int) -> bool:
         """Whether a queued restore will write `dst_slot` on the next batch.

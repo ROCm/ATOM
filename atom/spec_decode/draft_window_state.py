@@ -118,10 +118,10 @@ class DraftWindowStateBuilder(DraftKvBuilder):
             pool.block_size if m.page_tokens is None else m.page_tokens
             for m in self.pool_rows[DRAFT_KV_ROWS]
         }
-        if pages != {self.window.read_page}:
+        if pages != {self.window.read_pages}:
             raise ValueError(
                 f"the draft reads its window from {sorted(pages)}-token pages; "
-                f"its ring is sized for {self.window.read_page}"
+                f"its ring is sized for {self.window.read_pages}"
             )
         if pool.block_size != runner.block_size:
             raise ValueError(
