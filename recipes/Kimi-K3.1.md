@@ -186,8 +186,9 @@ What was checked, on each of the eight decode ranks:
 
 Transfer cost: the DSA index pages are gathered onto each decode rank's shard
 before they are written. By default (`ATOM_PD_MLA_STAGING=1`) the MLA rows are
-gathered into the KV staging pool and written as a few descriptors per stage
-and decode rank instead of one per token. The pool takes 8 MiB per send worker
-(128 MiB at the default 16) from each Kimi prefill GPU's KV budget;
-`ATOM_PD_MLA_STAGING=0` turns staging off and gives the memory back. The KDA
-state is written direct.
+gathered into the KV staging pool and written as one descriptor per run of
+adjacent destination pages, per MLA region and staging slot, instead of one
+per token. The count still grows with the prompt, but far slower. The pool
+takes 8 MiB per send worker (128 MiB at the default 16) from each Kimi
+prefill GPU's KV budget; `ATOM_PD_MLA_STAGING=0` turns staging off and gives
+the memory back. The KDA state is written direct.

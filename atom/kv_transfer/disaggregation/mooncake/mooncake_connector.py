@@ -3857,11 +3857,7 @@ class MooncakeConnector(KVConnectorBase):
                 request_data, src_block_ids, dst_block_ids
             )
             sharded_runs = sharded_plan.token_runs(dst_block_ids)
-            # Without the ready event the gather could read KV still being
-            # written, so such a request keeps the per-token path.
-            stages_token_units = (
-                self._kv_staging is not None and kv_cache_ready_event is not None
-            )
+            stages_token_units = self._stages_token_units(kv_cache_ready_event)
             stages_sharded_index = self._stages_sharded_index(interleave)
 
         staged_regions: list[tuple[int, int, int]] = []
@@ -3917,9 +3913,7 @@ class MooncakeConnector(KVConnectorBase):
                     logger.error("[PRODUCER] block transfer failed for req %s", req_id)
                     return False
                 continue
-            if stages_token_units and region_idx in self._kv_source_views:
-                # Validate only: _make_staging_plan addresses its tokens.
-                self._dcp_token_unit(region_idx, bpb)
+            if self._stages_token_region(stages_token_units, region_idx, bpb):
                 staged_token_regions.append(region_idx)
                 continue
             if not batch.add(
@@ -3943,24 +3937,19 @@ class MooncakeConnector(KVConnectorBase):
                 batch.count,
                 batch.nbytes,
             )
-        if staged_token_regions:
-            plan = self._make_staging_plan(
-                request_data,
-                src_block_ids,
-                dst_block_ids,
-                cmap,
-                staged_token_regions,
-                token_ownership=sharded_plan,
-            )
-            if not self._execute_staged_transfer(
-                request_data,
-                target,
-                plan,
-                req_id,
-                kv_cache_ready_event,
-                engine=engine,
-            ):
-                return False
+        if staged_token_regions and not self._send_staged_rows(
+            request_data,
+            target,
+            src_block_ids,
+            dst_block_ids,
+            cmap,
+            staged_token_regions,
+            sharded_plan,
+            req_id,
+            kv_cache_ready_event,
+            engine=engine,
+        ):
+            return False
         return self._execute_staged_index_regions(
             target,
             sharded_plan,
@@ -3970,6 +3959,58 @@ class MooncakeConnector(KVConnectorBase):
             kv_cache_ready_event,
             engine=engine,
             deadline=deadline,
+        )
+
+    def _stages_token_units(self, kv_cache_ready_event) -> bool:
+        """Whether an unsharded producer stages token rows for a DCP consumer.
+
+        Without the ready event the gather could read KV still being written,
+        so such a request keeps the per-token path. Both the block-only and
+        the slot path ask this, then ``_stages_token_region`` per region.
+        """
+        return self._kv_staging is not None and kv_cache_ready_event is not None
+
+    def _stages_token_region(self, stages: bool, region_idx: int, bpb: int) -> bool:
+        """Whether a staging request stages ``region_idx``'s token rows.
+
+        Validates the row unit only: ``_make_staging_plan`` addresses them.
+        """
+        if not (stages and region_idx in self._kv_source_views):
+            return False
+        self._dcp_token_unit(region_idx, bpb)
+        return True
+
+    def _send_staged_rows(
+        self,
+        request_data: dict,
+        target: str,
+        src_block_ids: list[int],
+        dst_block_ids: list[int],
+        cmap: list[int],
+        regions: list[int],
+        ownership: DCPShardPlan | None,
+        req_id: str,
+        kv_cache_ready_event: torch.cuda.Event | None,
+        *,
+        consumer_addrs: list[int] | None = None,
+        engine=None,
+    ) -> bool:
+        """Plan and push the token rows of ``regions`` through the staging pool."""
+        return self._execute_staged_transfer(
+            request_data,
+            target,
+            self._make_staging_plan(
+                request_data,
+                src_block_ids,
+                dst_block_ids,
+                cmap,
+                regions,
+                token_ownership=ownership,
+                consumer_addrs=consumer_addrs,
+            ),
+            req_id,
+            kv_cache_ready_event,
+            engine=engine,
         )
 
     def _stages_sharded_index(self, interleave: int) -> bool:
@@ -4585,11 +4626,7 @@ class MooncakeConnector(KVConnectorBase):
             stages_sharded_index = self._stages_sharded_index(
                 request_data.get("consumer_dcp_interleave", 1)
             )
-            # As on the block-only path: without the ready event the gather
-            # could read KV still being written, so the rows go per token.
-            stages_token_units = (
-                self._kv_staging is not None and kv_cache_ready_event is not None
-            )
+            stages_token_units = self._stages_token_units(kv_cache_ready_event)
         staged_index_regions: list[tuple[int, int, int]] = []
         staged_token_regions: list[int] = []
         deadline = request_data.get("_deadline")
@@ -4635,9 +4672,7 @@ class MooncakeConnector(KVConnectorBase):
             ):
                 staged_index_regions.append((region_idx, dst_base, bpb))
                 continue
-            elif stages_token_units and region_idx in self._kv_source_views:
-                # Validate only: _make_staging_plan addresses its tokens.
-                self._dcp_token_unit(region_idx, bpb)
+            elif self._stages_token_region(stages_token_units, region_idx, bpb):
                 staged_token_regions.append(region_idx)
                 continue
             else:
@@ -4697,20 +4732,17 @@ class MooncakeConnector(KVConnectorBase):
             return False
         # MLA rows, then index pages, then KDA state (direct): all before
         # write-done.
-        if staged_token_regions and not self._execute_staged_transfer(
+        if staged_token_regions and not self._send_staged_rows(
             request_data,
             target,
-            self._make_staging_plan(
-                request_data,
-                src_block_ids,
-                dst_block_ids,
-                block_cmap,
-                staged_token_regions,
-                token_ownership=sharded_plan,
-                consumer_addrs=consumer_block_addrs,
-            ),
+            src_block_ids,
+            dst_block_ids,
+            block_cmap,
+            staged_token_regions,
+            sharded_plan,
             req_id,
             kv_cache_ready_event,
+            consumer_addrs=consumer_block_addrs,
             engine=engine,
         ):
             return False
