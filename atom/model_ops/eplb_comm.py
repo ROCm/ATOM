@@ -46,6 +46,7 @@ import time
 import uuid
 import warnings
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -195,9 +196,34 @@ class EplbCommunicator(ABC):
 
     @property
     def owned_expert_buffer(self) -> list[torch.Tensor] | None:
-        """Backend-allocated symmetric receive buffer, or ``None`` to use the
-        manager's standard ``_reusable_temp_buffers``."""
+        """Backend-allocated symmetric receive buffer (slot 0), or ``None`` to
+        use the manager's standard ``_reusable_temp_buffers``."""
         return None
+
+    @property
+    def owned_expert_buffers(self) -> list[list[torch.Tensor]] | None:
+        """All backend-allocated receive buffer slots (for multi-buffer async
+        pipelining), or ``None`` if buffers are managed externally."""
+        buf0 = self.owned_expert_buffer
+        return [buf0] if buf0 is not None else None
+
+    @property
+    def num_recv_buffers(self) -> int:
+        """Number of independent receive buffer slots supported by this
+        communicator (1 for sync/single-buffer, >=2 for ring-buffer async)."""
+        return 1
+
+    @property
+    def active_buffer_slot(self) -> int:
+        """Currently selected receive buffer slot for the next ``execute()``."""
+        return int(getattr(self, "_active_slot", 0))
+
+    def set_buffer_slot(self, slot: int) -> None:
+        """Select which receive buffer slot ``execute()`` writes into."""
+        n = self.num_recv_buffers
+        if not (0 <= slot < n):
+            raise ValueError(f"buffer slot {slot} out of range [0, {n})")
+        self._active_slot = int(slot)
 
     def set_stream(self, stream: torch.cuda.Stream | None) -> None:
         self._stream = stream
@@ -272,6 +298,7 @@ class MoriIoFabricEplbCommunicator(EplbCommunicator):
         rank: int,
         world_size: int,
         template_layer: Sequence[torch.Tensor],
+        num_buffers: int = 1,
         fabric_num_streams: int = 16,
         fabric_num_events: int = 16,
         local_ip: str | None = None,
@@ -279,6 +306,8 @@ class MoriIoFabricEplbCommunicator(EplbCommunicator):
     ) -> None:
         if not template_layer:
             raise ValueError("MoriIoFabricEplbCommunicator requires non-empty layer")
+        if int(num_buffers) < 1:
+            raise ValueError(f"num_buffers must be >= 1, got {num_buffers}")
 
         if mori_io_module is None:
             import mori.io as mori_io_module  # type: ignore[import-not-found]
@@ -287,6 +316,8 @@ class MoriIoFabricEplbCommunicator(EplbCommunicator):
         self._cpu_group = cpu_group
         self._rank = int(rank)
         self._world_size = int(world_size)
+        self._num_buffers = int(num_buffers)
+        self._active_slot = 0
         self._stream: torch.cuda.Stream | None = None
 
         device = template_layer[0].device
@@ -300,20 +331,29 @@ class MoriIoFabricEplbCommunicator(EplbCommunicator):
         self._offsets, self._layer_bytes = _compute_layer_slab_layout(template_layer)
         self._tensor_row_bytes = [t.nbytes // int(t.shape[0]) for t in template_layer]
         self._num_local_experts = int(template_layer[0].shape[0])
-        self._total_bytes = 2 * self._layer_bytes
+        self._send_base_offset = self._num_buffers * self._layer_bytes
+        self._total_bytes = (self._num_buffers + 1) * self._layer_bytes
 
-        # Allocate one contiguous fabric-exportable buffer: [recv | send].
+        # Allocate one contiguous fabric-exportable buffer:
+        #   [recv_0 | ... | recv_{N-1} | send_staging]
         self._owner, self._flat_u8 = self._alloc_fabric_buffer(
             self._total_bytes, device, self._device_id
         )
-        self._recv_buffer = _slice_layer_views(
-            self._flat_u8, template_layer, self._offsets, base_offset=0
-        )
+        self._recv_buffers = [
+            _slice_layer_views(
+                self._flat_u8,
+                template_layer,
+                self._offsets,
+                base_offset=s * self._layer_bytes,
+            )
+            for s in range(self._num_buffers)
+        ]
+        self._recv_buffer = self._recv_buffers[0]
         self._send_staging = _slice_layer_views(
             self._flat_u8,
             template_layer,
             self._offsets,
-            base_offset=self._layer_bytes,
+            base_offset=self._send_base_offset,
         )
 
         # Build MoRIIO IOEngine with BackendType.FABRIC only.
@@ -422,7 +462,15 @@ class MoriIoFabricEplbCommunicator(EplbCommunicator):
 
     @property
     def owned_expert_buffer(self) -> list[torch.Tensor]:
-        return self._recv_buffer
+        return self._recv_buffers[0]
+
+    @property
+    def owned_expert_buffers(self) -> list[list[torch.Tensor]]:
+        return self._recv_buffers
+
+    @property
+    def num_recv_buffers(self) -> int:
+        return self._num_buffers
 
     def set_transfer_context(
         self,
@@ -480,14 +528,15 @@ class MoriIoFabricEplbCommunicator(EplbCommunicator):
         _cpu_barrier(self._cpu_group)
 
         # 3. Group writes per dst_rank and issue one batch_write per peer.
+        recv_base = self._active_slot * self._layer_bytes
         per_peer: dict[int, tuple[list[int], list[int], list[int]]] = {}
         for _src_tensors, dst_rank, dst_slot, src_slot in sends:
             l_offs, r_offs, sizes = per_peer.setdefault(dst_rank, ([], [], []))
             for t_idx, (t_off, row_bytes) in enumerate(
                 zip(self._offsets, self._tensor_row_bytes)
             ):
-                local_off = self._layer_bytes + t_off + src_slot * row_bytes
-                remote_off = t_off + dst_slot * row_bytes
+                local_off = self._send_base_offset + t_off + src_slot * row_bytes
+                remote_off = recv_base + t_off + dst_slot * row_bytes
                 l_offs.append(local_off)
                 r_offs.append(remote_off)
                 sizes.append(row_bytes)
@@ -540,7 +589,8 @@ class MoriIoRdmaEplbCommunicator(EplbCommunicator):
         rank: int,
         world_size: int,
         expert_weights_of_layer: dict[int, list[torch.Tensor]],
-        recv_buffer: Sequence[torch.Tensor],
+        recv_buffer: Sequence[torch.Tensor] | None = None,
+        recv_buffers: Sequence[Sequence[torch.Tensor]] | None = None,
         qp_per_transfer: int = 4,
         num_worker_threads: int = 4,
         local_ip: str | None = None,
@@ -548,9 +598,17 @@ class MoriIoRdmaEplbCommunicator(EplbCommunicator):
     ) -> None:
         if not expert_weights_of_layer:
             raise ValueError("MoriIoRdmaEplbCommunicator requires non-empty weights")
-        if not recv_buffer:
+        if recv_buffers is not None:
+            buf_slots = [list(b) for b in recv_buffers]
+        elif recv_buffer is not None:
+            buf_slots = [list(recv_buffer)]
+        else:
             raise ValueError(
-                "MoriIoRdmaEplbCommunicator requires non-empty recv_buffer"
+                "MoriIoRdmaEplbCommunicator requires non-empty recv_buffer(s)"
+            )
+        if not buf_slots or not buf_slots[0]:
+            raise ValueError(
+                "MoriIoRdmaEplbCommunicator requires non-empty recv_buffer(s)"
             )
 
         if mori_io_module is None:
@@ -561,10 +619,13 @@ class MoriIoRdmaEplbCommunicator(EplbCommunicator):
         self._rank = int(rank)
         self._world_size = int(world_size)
         self._stream: torch.cuda.Stream | None = None
-        self._recv_buffer = list(recv_buffer)
-        self._num_local_experts = int(recv_buffer[0].shape[0])
+        self._recv_buffers = buf_slots
+        self._recv_buffer = self._recv_buffers[0]
+        self._num_buffers = len(self._recv_buffers)
+        self._active_slot = 0
+        self._num_local_experts = int(self._recv_buffer[0].shape[0])
 
-        device = recv_buffer[0].device
+        device = self._recv_buffer[0].device
         self._device_id = (
             int(device.index)
             if device.index is not None
@@ -586,26 +647,31 @@ class MoriIoRdmaEplbCommunicator(EplbCommunicator):
         )
         self._engine.create_backend(self._mori_io.BackendType.RDMA, rdma_cfg)
 
-        # Register local receive buffer tensors.
-        self._local_recv_descs: list[Any] = []
+        # Register local receive buffer tensors for each ring-buffer slot.
+        self._local_recv_descs_by_slot: list[list[Any]] = []
         self._tensor_row_bytes: list[int] = []
-        for t in self._recv_buffer:
-            if not t.is_contiguous():
-                raise RuntimeError(
-                    "MoriIoRdmaEplb recv_buffer tensor must be contiguous"
+        for s_idx, slot_buf in enumerate(self._recv_buffers):
+            slot_descs: list[Any] = []
+            for t in slot_buf:
+                if not t.is_contiguous():
+                    raise RuntimeError(
+                        "MoriIoRdmaEplb recv_buffer tensor must be contiguous"
+                    )
+                desc = self._engine.register_memory(
+                    t.data_ptr(),
+                    t.nbytes,
+                    self._device_id,
+                    self._mori_io.MemoryLocationType.GPU,
                 )
-            desc = self._engine.register_memory(
-                t.data_ptr(),
-                t.nbytes,
-                self._device_id,
-                self._mori_io.MemoryLocationType.GPU,
-            )
-            if desc is None:
-                raise RuntimeError(
-                    "MoRIIO RDMA register_memory(recv_buffer) returned None"
-                )
-            self._local_recv_descs.append(desc)
-            self._tensor_row_bytes.append(t.nbytes // self._num_local_experts)
+                if desc is None:
+                    raise RuntimeError(
+                        "MoRIIO RDMA register_memory(recv_buffer) returned None"
+                    )
+                slot_descs.append(desc)
+                if s_idx == 0:
+                    self._tensor_row_bytes.append(t.nbytes // self._num_local_experts)
+            self._local_recv_descs_by_slot.append(slot_descs)
+        self._local_recv_descs = self._local_recv_descs_by_slot[0]
 
         # Register all layers' live expert weight tensors.
         self._local_weight_descs: dict[tuple[int, int], Any] = {}
@@ -657,20 +723,25 @@ class MoriIoRdmaEplbCommunicator(EplbCommunicator):
                 )
             self._remote_weight_descs[peer] = unpacked
 
-        # Lazily cached sessions keyed by (src_rank, layer_id, t_idx).
-        self._sessions: dict[tuple[int, int, int], Any] = {}
+        # Lazily cached sessions keyed by (slot, src_rank, layer_id, t_idx).
+        self._sessions: dict[tuple[int, int, int, int], Any] = {}
         self._layer_id: int | None = None
         self._src_slots_by_rank: Sequence[dict[int, int]] = []
         # (src_rank, logical_expert_id, dst_slot)
         self._recvs: list[tuple[int, int, int]] = []
         logger.info(
             "Initialized EPLB communicator: MoriIoRdmaEplbCommunicator "
-            "(rank=%d/%d, layers=%d, tensors_per_layer=%d)",
+            "(rank=%d/%d, layers=%d, tensors_per_layer=%d, slots=%d)",
             self._rank,
             self._world_size,
             len(expert_weights_of_layer),
             len(self._recv_buffer),
+            self._num_buffers,
         )
+
+    @property
+    def num_recv_buffers(self) -> int:
+        return self._num_buffers
 
     def set_transfer_context(
         self,
@@ -715,18 +786,18 @@ class MoriIoRdmaEplbCommunicator(EplbCommunicator):
     ) -> None:
         self._recvs.append((int(src_rank), int(logical_expert_id), int(dst_slot)))
 
-    def _get_session(self, src_rank: int, layer_id: int, t_idx: int) -> Any:
-        key = (src_rank, layer_id, t_idx)
+    def _get_session(self, slot: int, src_rank: int, layer_id: int, t_idx: int) -> Any:
+        key = (slot, src_rank, layer_id, t_idx)
         sess = self._sessions.get(key)
         if sess is None:
             remote_desc, _ = self._remote_weight_descs[src_rank][(layer_id, t_idx)]
             sess = self._engine.create_session(
-                self._local_recv_descs[t_idx], remote_desc
+                self._local_recv_descs_by_slot[slot][t_idx], remote_desc
             )
             if sess is None:
                 raise RuntimeError(
                     f"MoRIIO RDMA create_session failed: rank {self._rank} <- "
-                    f"{src_rank} (layer={layer_id}, t={t_idx})"
+                    f"{src_rank} (slot={slot}, layer={layer_id}, t={t_idx})"
                 )
             self._sessions[key] = sess
         return sess
@@ -763,8 +834,9 @@ class MoriIoRdmaEplbCommunicator(EplbCommunicator):
                     r_offs.append(src_slot * remote_stride)
                     sizes.append(row_bytes)
 
+            slot = self._active_slot
             for (src_rank, t_idx), (l_offs, r_offs, sizes) in grouped.items():
-                sess = self._get_session(src_rank, layer_id, t_idx)
+                sess = self._get_session(slot, src_rank, layer_id, t_idx)
                 uid = self._engine.allocate_transfer_uid()
                 status = sess.batch_read(l_offs, r_offs, sizes, uid)
                 statuses.append((src_rank, t_idx, status))
@@ -876,15 +948,20 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
         rank: int,
         world_size: int,
         template_layer: Sequence[torch.Tensor],
+        num_buffers: int = 1,
         cco_comm: Any = None,
         mori_cco_module: Any = None,
     ) -> None:
         if not template_layer:
             raise ValueError("MoriCcoSymmMemEplbCommunicator requires non-empty layer")
+        if int(num_buffers) < 1:
+            raise ValueError(f"num_buffers must be >= 1, got {num_buffers}")
 
         self._cpu_group = cpu_group
         self._rank = int(rank)
         self._world_size = int(world_size)
+        self._num_buffers = int(num_buffers)
+        self._active_slot = 0
         self._stream: torch.cuda.Stream | None = None
         device = template_layer[0].device
         self._device = device
@@ -902,7 +979,8 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
             )
 
         self._offsets, self._layer_bytes = _compute_layer_slab_layout(template_layer)
-        self._alloc_bytes = _round_up(self._layer_bytes, _CCO_ALLOC_GRANULARITY)
+        self._total_bytes = self._num_buffers * self._layer_bytes
+        self._alloc_bytes = _round_up(self._total_bytes, _CCO_ALLOC_GRANULARITY)
 
         if cco_comm is None:
             if mori_cco_module is None:
@@ -937,14 +1015,11 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
 
         # Resolve peer LSA pointers (or direct peer tensors in unit tests).
         self._peer_owners: list[_ExternalPtrOwner] = []
-        self._peer_buffers: list[list[torch.Tensor]] = []
+        peer_flats: list[torch.Tensor] = []
         if hasattr(self._window, "get_peer_tensor"):
             # Test / high-level hook returning a uint8 tensor directly.
             for r in range(self._world_size):
-                peer_flat = self._window.get_peer_tensor(r)
-                self._peer_buffers.append(
-                    _slice_layer_views(peer_flat, template_layer, self._offsets)
-                )
+                peer_flats.append(self._window.get_peer_tensor(r))
         else:
             peer_ptrs, self._dev_comm = _resolve_cco_lsa_ptrs(
                 self._cco_comm,
@@ -959,23 +1034,38 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
                         f"mori.cco peer LSA pointer for rank {r} is NULL "
                         f"on rank {self._rank}"
                     )
-                owner = _ExternalPtrOwner(ptr, self._layer_bytes, free_fn=None)
+                owner = _ExternalPtrOwner(ptr, self._total_bytes, free_fn=None)
                 self._peer_owners.append(owner)
-                peer_flat = torch.as_tensor(owner, device=device)
-                self._peer_buffers.append(
-                    _slice_layer_views(peer_flat, template_layer, self._offsets)
-                )
+                peer_flats.append(torch.as_tensor(owner, device=device))
 
-        self._recv_buffer = self._peer_buffers[self._rank]
+        # Slice N independent ring-buffer slots out of the single CCO window.
+        self._peer_buffers_by_slot: list[list[list[torch.Tensor]]] = [
+            [
+                _slice_layer_views(
+                    peer_flats[r],
+                    template_layer,
+                    self._offsets,
+                    base_offset=s * self._layer_bytes,
+                )
+                for r in range(self._world_size)
+            ]
+            for s in range(self._num_buffers)
+        ]
+        self._peer_buffers = self._peer_buffers_by_slot[0]
+        self._recv_buffers = [
+            self._peer_buffers_by_slot[s][self._rank] for s in range(self._num_buffers)
+        ]
+        self._recv_buffer = self._recv_buffers[0]
         self._recv_rows_by_rank: Sequence[dict[int, int]] = []
         # (src_tensors, dst_rank, dst_slot)
         self._sends: list[tuple[list[torch.Tensor], int, int]] = []
         logger.info(
             "Initialized EPLB communicator: MoriCcoSymmMemEplbCommunicator "
-            "(rank=%d/%d, layer=%.1f MiB, vmm=%.1f MiB)",
+            "(rank=%d/%d, layer=%.1f MiB, slots=%d, vmm=%.1f MiB)",
             self._rank,
             self._world_size,
             self._layer_bytes / (1 << 20),
+            self._num_buffers,
             self._alloc_bytes / (1 << 20),
         )
 
@@ -985,7 +1075,15 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
 
     @property
     def owned_expert_buffer(self) -> list[torch.Tensor]:
-        return self._recv_buffer
+        return self._recv_buffers[0]
+
+    @property
+    def owned_expert_buffers(self) -> list[list[torch.Tensor]]:
+        return self._recv_buffers
+
+    @property
+    def num_recv_buffers(self) -> int:
+        return self._num_buffers
 
     def set_transfer_context(
         self,
@@ -1023,15 +1121,16 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
     def execute(self) -> None:
         sends = self._sends
         self._sends = []
+        peer_buffers = self._peer_buffers_by_slot[self._active_slot]
         with _stream_ctx(self._stream):
-            # 1. Every peer's receive buffer is free to overwrite.
+            # 1. Every peer's active receive buffer slot is free to overwrite.
             with torch.profiler.record_function("eplb.cco.pre_barrier"):
                 _sync_stream(self._stream)
                 _cpu_barrier(self._cpu_group)
             # 2. Direct P2P copy via copy engine (dtype-agnostic uint8 view).
             with torch.profiler.record_function("eplb.cco.p2p_copy"):
                 for src_tensors, dst_rank, dst_slot in sends:
-                    for src_t, peer_t in zip(src_tensors, self._peer_buffers[dst_rank]):
+                    for src_t, peer_t in zip(src_tensors, peer_buffers[dst_rank]):
                         _as_flat_u8(peer_t[dst_slot]).copy_(
                             _as_flat_u8(src_t), non_blocking=True
                         )
@@ -1041,6 +1140,7 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
                 _cpu_barrier(self._cpu_group)
 
     def close(self) -> None:
+        self._peer_buffers_by_slot.clear()
         self._peer_buffers.clear()
         self._peer_owners.clear()
         if self._owns_comm and self._cco_comm is not None:
@@ -1081,8 +1181,11 @@ def _auto_select_symm_mem_communicator(
     rank: int,
     world_size: int,
     expert_weights_of_layer: dict[int, list[torch.Tensor]],
+    num_buffers: int = 1,
     recv_buffer: Sequence[torch.Tensor] | None = None,
+    recv_buffers: Sequence[Sequence[torch.Tensor]] | None = None,
     recv_buffer_factory: Callable[[], list[torch.Tensor]] | None = None,
+    recv_buffers_factory: Callable[[], list[list[torch.Tensor]]] | None = None,
     cco_comm: Any = None,
     mori_io_module: Any = None,
     mori_cco_module: Any = None,
@@ -1113,6 +1216,7 @@ def _auto_select_symm_mem_communicator(
                     rank=rank,
                     world_size=world_size,
                     template_layer=first_layer,
+                    num_buffers=num_buffers,
                     cco_comm=cco_comm,
                     mori_cco_module=mori_cco_module,
                 )
@@ -1122,13 +1226,17 @@ def _auto_select_symm_mem_communicator(
                     rank=rank,
                     world_size=world_size,
                     template_layer=first_layer,
+                    num_buffers=num_buffers,
                     mori_io_module=mori_io_module,
                 )
             elif cand == "mori_io_rdma":
+                rbs = recv_buffers
+                if rbs is None and recv_buffers_factory is not None:
+                    rbs = recv_buffers_factory()
                 rb = recv_buffer
-                if rb is None and recv_buffer_factory is not None:
+                if rbs is None and rb is None and recv_buffer_factory is not None:
                     rb = recv_buffer_factory()
-                if rb is None:
+                if rbs is None and rb is None:
                     raise ValueError("mori_io_rdma requires pre-allocated recv_buffer")
                 comm = MoriIoRdmaEplbCommunicator(
                     cpu_group=cpu_group,
@@ -1136,6 +1244,7 @@ def _auto_select_symm_mem_communicator(
                     world_size=world_size,
                     expert_weights_of_layer=expert_weights_of_layer,
                     recv_buffer=rb,
+                    recv_buffers=rbs,
                     mori_io_module=mori_io_module,
                 )
         except Exception as exc:  # noqa: BLE001 - intentional backend probe fallback
@@ -1145,9 +1254,10 @@ def _auto_select_symm_mem_communicator(
             assert comm is not None
             logger.info(
                 "EPLB communicator='symm_mem' auto-selected %s "
-                "(single_node=%s, rank=%d/%d)",
+                "(single_node=%s, slots=%d, rank=%d/%d)",
                 cand,
                 is_single_node,
+                comm.num_recv_buffers,
                 rank,
                 world_size,
             )
@@ -1181,8 +1291,11 @@ def create_eplb_communicator(
     rank: int,
     world_size: int,
     expert_weights_of_layer: dict[int, list[torch.Tensor]],
+    num_buffers: int = 1,
     recv_buffer: Sequence[torch.Tensor] | None = None,
+    recv_buffers: Sequence[Sequence[torch.Tensor]] | None = None,
     recv_buffer_factory: Callable[[], list[torch.Tensor]] | None = None,
+    recv_buffers_factory: Callable[[], list[list[torch.Tensor]]] | None = None,
     cco_comm: Any = None,
     mori_io_module: Any = None,
     mori_cco_module: Any = None,
@@ -1203,8 +1316,11 @@ def create_eplb_communicator(
             rank=rank,
             world_size=world_size,
             expert_weights_of_layer=expert_weights_of_layer,
+            num_buffers=num_buffers,
             recv_buffer=recv_buffer,
+            recv_buffers=recv_buffers,
             recv_buffer_factory=recv_buffer_factory,
+            recv_buffers_factory=recv_buffers_factory,
             cco_comm=cco_comm,
             mori_io_module=mori_io_module,
             mori_cco_module=mori_cco_module,
@@ -1215,13 +1331,17 @@ def create_eplb_communicator(
             rank=rank,
             world_size=world_size,
             template_layer=first_layer,
+            num_buffers=num_buffers,
             mori_io_module=mori_io_module,
         )
     if name == "mori_io_rdma":
+        rbs = recv_buffers
+        if rbs is None and recv_buffers_factory is not None:
+            rbs = recv_buffers_factory()
         rb = recv_buffer
-        if rb is None and recv_buffer_factory is not None:
+        if rbs is None and rb is None and recv_buffer_factory is not None:
             rb = recv_buffer_factory()
-        if rb is None:
+        if rbs is None and rb is None:
             raise ValueError("mori_io_rdma requires pre-allocated recv_buffer")
         return MoriIoRdmaEplbCommunicator(
             cpu_group=cpu_group,
@@ -1229,6 +1349,7 @@ def create_eplb_communicator(
             world_size=world_size,
             expert_weights_of_layer=expert_weights_of_layer,
             recv_buffer=rb,
+            recv_buffers=rbs,
             mori_io_module=mori_io_module,
         )
     if name == "mori_cco":
@@ -1237,6 +1358,7 @@ def create_eplb_communicator(
             rank=rank,
             world_size=world_size,
             template_layer=first_layer,
+            num_buffers=num_buffers,
             cco_comm=cco_comm,
             mori_cco_module=mori_cco_module,
         )
@@ -1287,6 +1409,7 @@ class PendingLayerCommit:
     is_first: bool
     is_last: bool
     all_layer_ids: list[int]
+    buffer_slot: int = 0
 
 
 @dataclass
@@ -1300,23 +1423,31 @@ class _AsyncRebalanceJob:
 
 
 class AsyncEplbWorker:
-    """Dedicated background thread that transfers one MoE layer per step into
-    the shared receive buffer while the main thread keeps running decode/prefill.
+    """Dedicated background thread that pipelines MoE layer transfers across
+    an N-slot ring receive buffer (default 2-slot ping-pong) while the main
+    thread keeps running decode/prefill.
 
     Synchronization protocol (deadlock-free with cooperative MegaMoE):
       1. Main thread calls ``submit(job)`` once per rebalance cycle.
-      2. Background thread runs ``transfer_fn(layer_id, ..., bg_stream)`` on its
-         own stream (which runs MoRIIO/MoRI CCO + Gloo barriers on
-         ``worker_cpu_group``), synchronizes ``bg_stream``, publishes
-         ``pending_commit``, and blocks on ``consumed_event.wait(bg_stream)``.
+      2. For each layer ``idx`` targeting ring slot ``s = idx % num_buffers``:
+           - Background thread waits only on ``slot_consumed[s]`` (the commit
+             of layer ``idx - num_buffers``), eliminating inter-layer bubbles
+             whenever ``num_buffers >= 2``.
+           - Calls ``communicator.set_buffer_slot(s)`` and runs
+             ``transfer_fn(layer_id, ..., bg_stream)`` on its own stream
+             (MoRIIO/MoRI CCO + Gloo barriers on ``worker_cpu_group``),
+             synchronizes ``bg_stream``, and appends ``PendingLayerCommit`` to
+             the FIFO ``pending_queue``.
       3. On each forward pass end, main thread calls
          ``try_consume_ready(main_cpu_group, commit_fn)``:
            - One tiny 2-int32 CPU ``all_reduce`` on ``main_cpu_group`` ensures
-             every EP rank commits the exact same layer on the exact same step.
-           - ``commit_fn(pending)`` copies locally from ``recv_buffer`` into
-             live weights (fixed address, HIP-graph safe) and updates live
-             routing maps, then records ``pending.consumed_event`` to release
-             the background worker for the next layer.
+             every EP rank commits the exact same FIFO head layer on the exact
+             same step.
+           - ``commit_fn(pending)`` copies locally from
+             ``recv_buffers[pending.buffer_slot]`` into live weights (fixed
+             address, HIP-graph safe) and updates live routing maps, then
+             records ``pending.consumed_event`` to release ``pending.buffer_slot``
+             for the background worker.
     """
 
     def __init__(
@@ -1328,19 +1459,25 @@ class AsyncEplbWorker:
         self._device = device
         self._use_cuda = device.type == "cuda" and torch.cuda.is_available()
         self._communicator = communicator
+        self._num_buffers = max(1, int(communicator.num_recv_buffers))
 
         self._lock = threading.Lock()
         self._job_ready = threading.Event()
         self._stop_requested = False
         self._current_job: _AsyncRebalanceJob | None = None
         self._in_progress: bool = False
-        self._pending_commit: PendingLayerCommit | None = None
+        self._pending_queue: deque[PendingLayerCommit] = deque()
+        self._slot_consumed: list[CpuGpuEvent | None] = [None] * self._num_buffers
         self._error: BaseException | None = None
 
         self._thread = threading.Thread(
             target=self._run, name="atom-eplb-async-worker", daemon=True
         )
         self._thread.start()
+
+    @property
+    def num_buffers(self) -> int:
+        return self._num_buffers
 
     @property
     def in_progress(self) -> bool:
@@ -1362,6 +1499,10 @@ class AsyncEplbWorker:
     ) -> None:
         if not layer_ids:
             return
+        if len(set(layer_ids)) != len(layer_ids):
+            raise ValueError(
+                f"AsyncEplbWorker.submit requires distinct layer_ids, got {layer_ids}"
+            )
         if self._error is not None:
             raise RuntimeError("AsyncEplbWorker previously failed") from self._error
         with self._lock:
@@ -1405,6 +1546,22 @@ class AsyncEplbWorker:
                 for idx, layer_id in enumerate(job.layer_ids):
                     if self._stop_requested:
                         return
+                    slot = idx % self._num_buffers
+                    prev_consumed = self._slot_consumed[slot]
+                    if prev_consumed is not None:
+                        with torch.profiler.record_function(
+                            f"eplb.bg.wait_slot_{slot}"
+                        ):
+                            prev_consumed.wait(stream=bg_stream)
+                            # Host-issued DMA/RDMA writes (MoRIIO) are not
+                            # stream-ordered; synchronize bg_stream so
+                            # main-thread move_from_buffer on this slot is
+                            # guaranteed done on GPU before overwriting it.
+                            _sync_stream(bg_stream)
+                        self._slot_consumed[slot] = None
+                    if self._stop_requested:
+                        return
+                    self._communicator.set_buffer_slot(slot)
                     with torch.profiler.record_function(
                         f"eplb.bg.transfer_layer_{layer_id}"
                     ):
@@ -1413,6 +1570,7 @@ class AsyncEplbWorker:
                         )
                         _sync_stream(bg_stream)
                     consumed = CpuGpuEvent(use_cuda=self._use_cuda)
+                    self._slot_consumed[slot] = consumed
                     pending = PendingLayerCommit(
                         layer_id=layer_id,
                         copy_plan=copy_plan,
@@ -1421,17 +1579,10 @@ class AsyncEplbWorker:
                         is_first=(idx == 0),
                         is_last=(idx == total - 1),
                         all_layer_ids=job.layer_ids,
+                        buffer_slot=slot,
                     )
-                    self._pending_commit = pending
-                    with torch.profiler.record_function(
-                        f"eplb.bg.wait_consumed_{layer_id}"
-                    ):
-                        consumed.wait(stream=bg_stream)
-                        # Host-issued DMA/RDMA writes (MoRIIO) are not stream-ordered;
-                        # synchronize bg_stream so main-thread move_from_buffer is
-                        # guaranteed done on the GPU before the next layer overwrites
-                        # recv_buffer.
-                        _sync_stream(bg_stream)
+                    with self._lock:
+                        self._pending_queue.append(pending)
             except BaseException as exc:
                 self._error = exc
                 self._in_progress = False
@@ -1440,7 +1591,8 @@ class AsyncEplbWorker:
 
     def _all_ranks_ready(self, main_cpu_group: Any) -> bool:
         has_err = int(self._error is not None)
-        not_ready = int(self._pending_commit is None)
+        with self._lock:
+            not_ready = int(len(self._pending_queue) == 0)
         if main_cpu_group is not None:
             flags = torch.tensor([has_err, not_ready], dtype=torch.int32, device="cpu")
             torch.distributed.all_reduce(flags, group=main_cpu_group)
@@ -1458,8 +1610,8 @@ class AsyncEplbWorker:
         main_cpu_group: Any,
         commit_fn: Callable[[PendingLayerCommit], None],
     ) -> bool:
-        """If all EP ranks have a transferred layer ready, commit it in lockstep
-        on the main thread and release the background worker for the next layer.
+        """If all EP ranks have a transferred layer ready, commit the FIFO head
+        in lockstep on the main thread and release its buffer slot.
 
         Returns ``True`` if a layer was committed on this call.
         """
@@ -1468,16 +1620,16 @@ class AsyncEplbWorker:
         with torch.profiler.record_function("eplb.main.poll_ready"):
             if not self._all_ranks_ready(main_cpu_group):
                 return False
-        pending = self._pending_commit
-        assert pending is not None
+        with self._lock:
+            pending = self._pending_queue.popleft()
         with torch.profiler.record_function(
             f"eplb.main.commit_layer_{pending.layer_id}"
         ):
             commit_fn(pending)
-            if pending.is_last:
-                self._in_progress = False
-            self._pending_commit = None
             pending.consumed_event.record()
+            if pending.is_last:
+                with self._lock:
+                    self._in_progress = False
         return True
 
     def drain(
@@ -1500,9 +1652,14 @@ class AsyncEplbWorker:
 
     def close(self) -> None:
         self._stop_requested = True
-        pending = self._pending_commit
-        if pending is not None:
+        with self._lock:
+            queued = list(self._pending_queue)
+            self._pending_queue.clear()
+        for pending in queued:
             pending.consumed_event.record()
+        for ev in self._slot_consumed:
+            if ev is not None:
+                ev.record()
         self._job_ready.set()
         if self._thread.is_alive():
             self._thread.join(timeout=2.0)

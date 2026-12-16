@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -1001,3 +1002,377 @@ def test_symm_mem_auto_selection_single_and_multinode(monkeypatch):
         with_cco=False,
         expected_cls=eplb_comm.MoriIoRdmaEplbCommunicator,
     )
+
+
+def test_async_eplb_worker_double_buffer_slow_consumer(monkeypatch):
+    """Slow main-thread consumer with 2-slot ping-pong ring buffer:
+    - Background pipelines layer 1 into slot 1 before layer 0 is committed.
+    - Background blocks before overwriting slot 0 for layer 2 until layer 0
+      has been committed (zero data corruption under slow consumer).
+    """
+    world_size = 2
+    worker_group = _FakeCpuGroup(world_size)
+    main_group = _FakeCpuGroup(world_size)
+    rank_tls = threading.local()
+
+    def _all_reduce(tensor: torch.Tensor, op: Any = None, group: Any = None) -> None:
+        assert group is not None
+        group.all_reduce(tensor)
+
+    def _barrier(group: Any = None) -> None:
+        assert group is not None
+        group.barrier()
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", _all_reduce)
+    monkeypatch.setattr(torch.distributed, "barrier", _barrier)
+
+    num_layers = 6
+    errors: list[BaseException] = []
+    events_by_rank: list[list[tuple[str, int, int]]] = [[] for _ in range(world_size)]
+    committed_slots_by_rank: list[list[int]] = [[] for _ in range(world_size)]
+
+    class _RingComm(eplb_comm.EplbCommunicator):
+        def __init__(self) -> None:
+            self._active_slot = 0
+            self._slots = [
+                [torch.full((2, 4), -1, dtype=torch.int32)] for _ in range(2)
+            ]
+
+        @property
+        def num_recv_buffers(self) -> int:
+            return 2
+
+        @property
+        def owned_expert_buffer(self) -> list[torch.Tensor]:
+            return self._slots[0]
+
+        @property
+        def owned_expert_buffers(self) -> list[list[torch.Tensor]]:
+            return self._slots
+
+        def add_send(self, *args):
+            pass
+
+        def add_recv(self, *args):
+            pass
+
+        def execute(self):
+            pass
+
+    def _run_rank(rank: int) -> None:
+        rank_tls.rank = rank
+        comm = _RingComm()
+        worker = eplb_comm.AsyncEplbWorker(
+            device=torch.device("cpu"), communicator=comm
+        )
+        ev_lock = threading.Lock()
+        try:
+
+            def _transfer(layer_id, old_m, new_m, stream):
+                rank_tls.rank = rank
+                slot = comm.active_buffer_slot
+                # Cross-rank pre-barrier mirrors real communicator fences.
+                eplb_comm._cpu_barrier(worker_group)
+                comm.owned_expert_buffers[slot][0].fill_(rank * 100 + layer_id)
+                eplb_comm._cpu_barrier(worker_group)
+                with ev_lock:
+                    events_by_rank[rank].append(("prod", layer_id, slot))
+                return [(0, 0), (1, 1)]
+
+            worker.submit(
+                layer_ids=list(range(num_layers)),
+                old_meta="old",
+                new_meta="new",
+                transfer_fn=_transfer,
+            )
+
+            # Deliberately stall consumer so background fills both slots (0 & 1)
+            # and must block before touching slot 0 for layer 2.
+            time.sleep(0.05)
+
+            def _commit(pending: eplb_comm.PendingLayerCommit) -> None:
+                # Slow commit: verify slot contents remain untouched throughout.
+                expected = rank * 100 + pending.layer_id
+                buf = comm.owned_expert_buffers[pending.buffer_slot][0]
+                assert torch.all(buf == expected), (
+                    f"rank={rank} layer={pending.layer_id} slot={pending.buffer_slot} "
+                    f"corrupted before commit: got {buf[0, 0].item()} != {expected}"
+                )
+                time.sleep(0.015)
+                assert torch.all(buf == expected), (
+                    f"rank={rank} layer={pending.layer_id} slot={pending.buffer_slot} "
+                    f"overwritten DURING commit!"
+                )
+                with ev_lock:
+                    events_by_rank[rank].append(
+                        ("cons", pending.layer_id, pending.buffer_slot)
+                    )
+                committed_slots_by_rank[rank].append(pending.buffer_slot)
+
+            count = worker.drain(main_group, _commit, poll_interval_s=0.001)
+            assert count == num_layers
+            assert not worker.in_progress
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            worker.close()
+
+    threads = [threading.Thread(target=_run_rank, args=(r,)) for r in range(world_size)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, errors
+
+    for r in range(world_size):
+        assert committed_slots_by_rank[r] == [0, 1, 0, 1, 0, 1]
+        evs = events_by_rank[r]
+        # Layer 1 (slot 1) was produced BEFORE layer 0 (slot 0) was consumed!
+        assert evs.index(("prod", 1, 1)) < evs.index(("cons", 0, 0))
+        # Layer 2 (slot 0) was NOT produced until AFTER layer 0 (slot 0) was consumed!
+        assert evs.index(("cons", 0, 0)) < evs.index(("prod", 2, 0))
+        # Same backpressure invariant for every slot reuse.
+        assert evs.index(("cons", 1, 1)) < evs.index(("prod", 3, 1))
+        assert evs.index(("cons", 2, 0)) < evs.index(("prod", 4, 0))
+        assert evs.index(("cons", 3, 1)) < evs.index(("prod", 5, 1))
+
+
+def test_async_eplb_worker_double_buffer_fast_consumer_and_back_to_back(monkeypatch):
+    """Fast main-thread consumer with asymmetric rank transfer speeds and
+    back-to-back rebalances (odd then even layer counts)."""
+    world_size = 2
+    worker_group = _FakeCpuGroup(world_size)
+    main_group = _FakeCpuGroup(world_size)
+    rank_tls = threading.local()
+
+    def _all_reduce(tensor: torch.Tensor, op: Any = None, group: Any = None) -> None:
+        assert group is not None
+        group.all_reduce(tensor)
+
+    def _barrier(group: Any = None) -> None:
+        assert group is not None
+        group.barrier()
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", _all_reduce)
+    monkeypatch.setattr(torch.distributed, "barrier", _barrier)
+
+    errors: list[BaseException] = []
+    committed_by_rank: list[list[tuple[int, int, int]]] = [
+        [] for _ in range(world_size)
+    ]
+    empty_polls_by_rank: list[int] = [0] * world_size
+
+    class _RingComm(eplb_comm.EplbCommunicator):
+        def __init__(self) -> None:
+            self._active_slot = 0
+            self._slots = [
+                [torch.full((2, 4), -1, dtype=torch.int32)] for _ in range(2)
+            ]
+
+        @property
+        def num_recv_buffers(self) -> int:
+            return 2
+
+        @property
+        def owned_expert_buffer(self) -> list[torch.Tensor]:
+            return self._slots[0]
+
+        @property
+        def owned_expert_buffers(self) -> list[list[torch.Tensor]]:
+            return self._slots
+
+        def add_send(self, *args):
+            pass
+
+        def add_recv(self, *args):
+            pass
+
+        def execute(self):
+            pass
+
+    def _run_rank(rank: int) -> None:
+        rank_tls.rank = rank
+        comm = _RingComm()
+        worker = eplb_comm.AsyncEplbWorker(
+            device=torch.device("cpu"), communicator=comm
+        )
+        try:
+            for reb_idx, layer_ids in enumerate(([0, 1, 2, 3, 4], [0, 1, 2, 3])):
+
+                def _transfer(layer_id, old_m, new_m, stream, _reb=reb_idx):
+                    rank_tls.rank = rank
+                    slot = comm.active_buffer_slot
+                    # Skewed rank speeds: rank 1 is 5x slower than rank 0.
+                    time.sleep(0.002 if rank == 0 else 0.010)
+                    eplb_comm._cpu_barrier(worker_group)
+                    comm.owned_expert_buffers[slot][0].fill_(
+                        _reb * 1000 + rank * 100 + layer_id
+                    )
+                    eplb_comm._cpu_barrier(worker_group)
+                    return [(0, 0), (1, 1)]
+
+                worker.submit(
+                    layer_ids=list(layer_ids),
+                    old_meta="old",
+                    new_meta="new",
+                    transfer_fn=_transfer,
+                )
+
+                # Aggressive fast polling (many empty polls expected).
+                def _commit(pending: eplb_comm.PendingLayerCommit, _reb=reb_idx):
+                    expected = _reb * 1000 + rank * 100 + pending.layer_id
+                    buf = comm.owned_expert_buffers[pending.buffer_slot][0]
+                    assert torch.all(buf == expected)
+                    committed_by_rank[rank].append(
+                        (_reb, pending.layer_id, pending.buffer_slot)
+                    )
+
+                committed = 0
+                while worker.in_progress or worker.error is not None:
+                    if worker.try_consume_ready(main_group, _commit):
+                        committed += 1
+                    else:
+                        empty_polls_by_rank[rank] += 1
+                        time.sleep(0.0005)
+                assert committed == len(layer_ids)
+                assert not worker.in_progress
+                # Extra idle poll after completion must be a safe no-op.
+                assert not worker.try_consume_ready(main_group, _commit)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            worker.close()
+
+    threads = [threading.Thread(target=_run_rank, args=(r,)) for r in range(world_size)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, errors
+
+    expected_seq = [
+        (0, 0, 0),
+        (0, 1, 1),
+        (0, 2, 0),
+        (0, 3, 1),
+        (0, 4, 0),
+        (1, 0, 0),
+        (1, 1, 1),
+        (1, 2, 0),
+        (1, 3, 1),
+    ]
+    assert committed_by_rank == [expected_seq, expected_seq]
+    assert all(p > 0 for p in empty_polls_by_rank)
+
+
+@pytest.mark.parametrize("backend", ("mori_cco", "mori_io_fabric", "mori_io_rdma"))
+def test_mori_backends_double_buffer_slot_isolation(monkeypatch, backend):
+    """Verify all three MoRI communicators isolate ring-buffer slots 0 and 1 so
+    writing layer B into slot 1 never disturbs uncommitted layer A in slot 0."""
+    world_size = 2
+    group = _FakeCpuGroup(world_size)
+    rank_tls = threading.local()
+    _install_fake_dist(monkeypatch, group, rank_tls)
+    mori_world = _FakeMoriIoWorld(has_fabric=True)
+    cco_world = _FakeCcoWorld(world_size)
+    errors: list[BaseException] = []
+
+    def _worker(rank: int) -> None:
+        rank_tls.rank = rank
+        try:
+            # Two layers with distinct values per (layer, rank, slot).
+            w0 = [
+                torch.tensor(
+                    [[rank * 10 + 1, rank * 10 + 2], [rank * 10 + 3, rank * 10 + 4]],
+                    dtype=torch.float32,
+                )
+            ]
+            w1 = [
+                torch.tensor(
+                    [
+                        [rank * 10 + 51, rank * 10 + 52],
+                        [rank * 10 + 53, rank * 10 + 54],
+                    ],
+                    dtype=torch.float32,
+                )
+            ]
+            weights_by_layer = {0: w0, 1: w1}
+            for w in (w0[0], w1[0]):
+                mori_world.register_external_tensor(w)
+
+            if backend == "mori_cco":
+                comm = eplb_comm.MoriCcoSymmMemEplbCommunicator(
+                    cpu_group=group,
+                    rank=rank,
+                    world_size=world_size,
+                    template_layer=w0,
+                    num_buffers=2,
+                    cco_comm=cco_world.make_comm(rank),
+                )
+                slots = comm.owned_expert_buffers
+            elif backend == "mori_io_fabric":
+                comm = eplb_comm.MoriIoFabricEplbCommunicator(
+                    cpu_group=group,
+                    rank=rank,
+                    world_size=world_size,
+                    template_layer=w0,
+                    num_buffers=2,
+                    mori_io_module=mori_world,
+                )
+                slots = comm.owned_expert_buffers
+            else:
+                slots = [
+                    [torch.zeros_like(w0[0])],
+                    [torch.zeros_like(w0[0])],
+                ]
+                for s in slots:
+                    mori_world.register_external_tensor(s[0])
+                comm = eplb_comm.MoriIoRdmaEplbCommunicator(
+                    cpu_group=group,
+                    rank=rank,
+                    world_size=world_size,
+                    expert_weights_of_layer=weights_by_layer,
+                    recv_buffers=slots,
+                    mori_io_module=mori_world,
+                )
+
+            assert comm.num_recv_buffers == 2
+            peer = 1 - rank
+
+            # Transfer layer 0 into slot 0 (rank 0 <-> rank 1 swap slot 0).
+            comm.set_buffer_slot(0)
+            comm.set_transfer_context(
+                layer_id=0,
+                old_p2l_layer=[0, 1, 2, 3],
+                recv_rows_by_rank=[{2: 0}, {0: 0}],
+            )
+            comm.add_send([w0[0][0]], peer, rank * 2, 0)
+            comm.add_recv([slots[0][0][0]], peer, peer * 2, 0)
+            comm.execute()
+
+            # Immediately transfer layer 1 into slot 1 BEFORE reading slot 0!
+            comm.set_buffer_slot(1)
+            comm.set_transfer_context(
+                layer_id=1,
+                old_p2l_layer=[0, 1, 2, 3],
+                recv_rows_by_rank=[{2: 0}, {0: 0}],
+            )
+            comm.add_send([w1[0][0]], peer, rank * 2, 0)
+            comm.add_recv([slots[1][0][0]], peer, peer * 2, 0)
+            comm.execute()
+
+            # Both slots must hold exact isolated data for their respective layers.
+            exp0 = torch.tensor([peer * 10 + 1, peer * 10 + 2], dtype=torch.float32)
+            exp1 = torch.tensor([peer * 10 + 51, peer * 10 + 52], dtype=torch.float32)
+            assert torch.equal(slots[0][0][0], exp0), f"{backend} slot0 mismatch"
+            assert torch.equal(slots[1][0][0], exp1), f"{backend} slot1 mismatch"
+            comm.close()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(r,)) for r in range(world_size)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, (backend, errors)

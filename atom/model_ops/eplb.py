@@ -1951,6 +1951,7 @@ class EPLBManager:
         self._moe_layers: dict[int, Any] = {}
         self._expert_weights_of_layer: dict[int, list[torch.Tensor]] = {}
         self._reusable_temp_buffers: list[torch.Tensor] | None = None
+        self._temp_buffer_slots: list[list[torch.Tensor]] = []
         self._expert_map_tails: dict[int, torch.Tensor] = {}
         self._commit_listeners: list[Callable[[int], None]] = []
         self._move_listeners: list[tuple[Callable, Callable]] = []
@@ -2204,21 +2205,26 @@ class EPLBManager:
             ) from exc
         self._check_decode_stats_group(len(ep_global_ranks))
 
-        # Pre-allocate ONE layer's temp buffers, reused across every layer and
-        # every rebalance (or adopt the symmetric buffer owned by MoRIIO FABRIC
-        # / MoRI CCO so we never double-allocate).
+        # Pre-allocate staging temp buffers (1 slot for sync; 2-slot ping-pong
+        # ring buffer for async to overlap background layer i+1 transfer with
+        # main-thread layer i commit), or adopt the symmetric buffer slots owned
+        # by MoRIIO FABRIC / MoRI CCO so we never double-allocate.
+        num_recv_buffers = 2 if self.use_async else 1
         if self.communicator_name in ("mori_io_fabric", "symm_mem", "mori_cco"):
-            lazy_recv_buf: list[list[torch.Tensor]] = []
+            lazy_recv_slots: list[list[list[torch.Tensor]]] = []
 
-            def _alloc_fallback_recv() -> list[torch.Tensor]:
-                if not lazy_recv_buf:
-                    lazy_recv_buf.append(
+            def _alloc_fallback_recv_slots() -> list[list[torch.Tensor]]:
+                if not lazy_recv_slots:
+                    lazy_recv_slots.append(
                         [
-                            torch.empty_like(w)
-                            for w in self._expert_weights_of_layer[first_id]
+                            [
+                                torch.empty_like(w)
+                                for w in self._expert_weights_of_layer[first_id]
+                            ]
+                            for _ in range(num_recv_buffers)
                         ]
                     )
-                return lazy_recv_buf[0]
+                return lazy_recv_slots[0]
 
             self._communicator = create_eplb_communicator(
                 backend=self.communicator_name,
@@ -2226,17 +2232,21 @@ class EPLBManager:
                 rank=self._ep_rank,
                 world_size=ep_size,
                 expert_weights_of_layer=self._expert_weights_of_layer,
-                recv_buffer_factory=_alloc_fallback_recv,
+                num_buffers=num_recv_buffers,
+                recv_buffers_factory=_alloc_fallback_recv_slots,
             )
             assert self._communicator is not None
-            if self._communicator.owned_expert_buffer is not None:
-                self._reusable_temp_buffers = self._communicator.owned_expert_buffer
+            if self._communicator.owned_expert_buffers is not None:
+                self._temp_buffer_slots = self._communicator.owned_expert_buffers
             else:
-                self._reusable_temp_buffers = _alloc_fallback_recv()
+                self._temp_buffer_slots = _alloc_fallback_recv_slots()
+            self._reusable_temp_buffers = self._temp_buffer_slots[0]
         else:
-            self._reusable_temp_buffers = [
-                torch.empty_like(w) for w in self._expert_weights_of_layer[first_id]
+            self._temp_buffer_slots = [
+                [torch.empty_like(w) for w in self._expert_weights_of_layer[first_id]]
+                for _ in range(num_recv_buffers)
             ]
+            self._reusable_temp_buffers = self._temp_buffer_slots[0]
             if self.communicator_name != "rccl":
                 self._communicator = create_eplb_communicator(
                     backend=self.communicator_name,
@@ -2244,7 +2254,8 @@ class EPLBManager:
                     rank=self._ep_rank,
                     world_size=ep_size,
                     expert_weights_of_layer=self._expert_weights_of_layer,
-                    recv_buffer=self._reusable_temp_buffers,
+                    num_buffers=num_recv_buffers,
+                    recv_buffers=self._temp_buffer_slots,
                 )
 
         try:
@@ -2334,6 +2345,8 @@ class EPLBManager:
         after the last (``initial``: see `add_move_listener`)."""
         if check_expert_map and self.live_metadata is not None:
             self.live_metadata.assert_expert_map_unchanged(new_meta, layer_ids)
+        if self._communicator is not None:
+            self._communicator.set_buffer_slot(0)
         heard = self._move_listeners
         if heard:
             layers = {i: self._moe_layers[i] for i in layer_ids}
@@ -2953,13 +2966,18 @@ class EPLBManager:
     def _commit_async_layer(self, pending: PendingLayerCommit) -> None:
         """Main-thread lockstep commit for one background-transferred layer."""
         assert self.live_metadata is not None
-        assert self._reusable_temp_buffers is not None
+        slot_buf = (
+            self._temp_buffer_slots[pending.buffer_slot]
+            if self._temp_buffer_slots
+            else self._reusable_temp_buffers
+        )
+        assert slot_buf is not None
         layer_id = pending.layer_id
         t0 = time.perf_counter()
         self.policy.before_layers_commit([layer_id])
         commit_layer(
             plan=pending.copy_plan,
-            temp_buffers=self._reusable_temp_buffers,
+            temp_buffers=slot_buf,
             expert_weights=self._expert_weights_of_layer[layer_id],
             live_meta=self.live_metadata,
             new_meta=pending.new_meta,
@@ -3066,12 +3084,22 @@ class EPLBManager:
                 bg_stream: torch.cuda.Stream | None,
             ) -> BufferCopyPlan:
                 t_tr0 = time.perf_counter()
+                slot = (
+                    self._communicator.active_buffer_slot
+                    if self._communicator is not None
+                    else 0
+                )
+                slot_buf = (
+                    self._temp_buffer_slots[slot]
+                    if self._temp_buffer_slots
+                    else self._reusable_temp_buffers
+                )
                 plans = migrate_experts_chunk(
                     layer_ids=[layer_id],
                     old_meta=old_m,
                     new_meta=new_m,
                     expert_weights_of_layer=self._expert_weights_of_layer,
-                    temp_buffers=self._reusable_temp_buffers,
+                    temp_buffers=slot_buf,
                     ep_group=None,
                     nnodes=self._nnodes,
                     rank=self._ep_rank,
