@@ -9,9 +9,11 @@ shard, the longest first, each to the shard with the least time so far
 unit_test_file_durations.json, which .github/scripts/unit_test_durations.py
 writes from a run's JUnit reports (--file-durations-json); a file the table
 does not list counts as the table's median. The files split are every test
-file under tests/ on disk, so every process of a run (each pytest-xdist
-worker) computes the same assignment before collecting, and collects only
-its shard's files (tests/conftest.py, pytest_ignore_collect).
+file of the CPU suite on disk -- under tests/, outside the paths
+.github/scripts/run_unit_tests.sh ignores (NOT_CPU_SUITE) -- so every process
+of a run (each pytest-xdist worker) computes the same assignment before
+collecting, and collects only its shard's files (tests/conftest.py,
+pytest_ignore_collect).
 """
 
 import fnmatch
@@ -23,6 +25,14 @@ from pathlib import Path
 
 SHARD_ENV = "UNIT_TEST_SHARD"
 FILE_DURATIONS = Path(__file__).with_name("unit_test_file_durations.json")
+# The paths run_unit_tests.sh passes to --ignore: the GPU and compile-only
+# suites, and what no suite runs.
+NOT_CPU_SUITE = (
+    Path("tests/gpu"),
+    Path("tests/compile_only"),
+    Path("tests/plugin"),
+    Path("tests/entrypoints/test_openai_server.py"),
+)
 
 
 def requested_shard() -> tuple[int, int] | None:
@@ -61,11 +71,15 @@ def is_test_file(name: str, patterns: tuple[str, ...]) -> bool:
 
 
 def suite_files(root: Path, patterns: tuple[str, ...]) -> list[str]:
-    """Every test file under root/tests, relative to root."""
+    """Every test file of the CPU suite (under root/tests, outside
+    NOT_CPU_SUITE), relative to root."""
     return sorted(
         path.relative_to(root).as_posix()
         for path in (root / "tests").rglob("*.py")
         if is_test_file(path.name, patterns)
+        and not any(
+            path.relative_to(root).is_relative_to(ignored) for ignored in NOT_CPU_SUITE
+        )
     )
 
 

@@ -130,8 +130,8 @@ impl fmt::Display for ServerInfoError {
     }
 }
 
-/// GetServerInfo on the client `connect` yields, connecting and reading within the
-/// worker's health timeout `deadline`: discovery's and a pair's alike.
+/// GetServerInfo on the client `connect` yields, connecting and reading within
+/// `deadline`: discovery's, a pair's and the KV event sources' alike.
 pub(crate) async fn server_info_within(
     connect: impl Future<Output = Result<AtomClient, String>>,
     deadline: Duration,
