@@ -7,11 +7,6 @@ resumed row, and a padded one."""
 
 import pytest
 import torch
-from aiter_stub import atom_without_aiter
-
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="aiter's tile conv needs a GPU"
-)
 
 
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
@@ -20,8 +15,8 @@ def test_the_tiles_match_the_row_kernel(state_dtype):
         causal_conv1d_split_qkv_triton_tile_fn as tile,
     )
 
-    with atom_without_aiter() as load:
-        cc = load("atom.model_ops.mamba_ops.causal_conv1d")
+    from atom.model_ops.mamba_ops import causal_conv1d as cc
+
     torch.manual_seed(0)
     dev, kd, lens, pad = "cuda", 1536, [300, 1025, 7], 64
     dim, t = 3 * kd, sum(lens)

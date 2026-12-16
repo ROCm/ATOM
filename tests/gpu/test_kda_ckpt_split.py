@@ -7,14 +7,8 @@ with the tail off)."""
 
 from types import SimpleNamespace
 
-import pytest
 import torch
-from aiter_stub import atom_without_aiter
 from test_kda_ckpt_split import heads_only, step
-
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="FlashKDA needs a GPU"
-)
 
 
 def rel(got, want):
@@ -27,9 +21,10 @@ def test_a_prompt_end_anchor_split_leaves_what_the_heads_leave(monkeypatch):
     """A fresh 300-token row beside a resumed 1025-token row anchored at 1024:
     one two-row FlashKDA block, then the 1-token tail on the token recurrence
     (the shipped `TAIL_RECURRENT_MAX`)."""
-    with atom_without_aiter() as load:
-        model = load("atom.models.kimi_k3.model")
-        builder = load("atom.model_ops.attentions.kimi_mla_gdn_attn")
+    # Imported here: both reach AITER's Triton kernels, which probe the GPU's arch.
+    import atom.model_ops.attentions.kimi_mla_gdn_attn as builder
+    from atom.models.kimi_k3 import model
+
     torch.manual_seed(0)
     dev, H, K, D, slots = "cuda", 4, 128, 16, [2, 3]
     scheduled, cached = [300, 1025], [0, 4096]
