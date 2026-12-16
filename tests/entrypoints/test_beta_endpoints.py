@@ -1158,7 +1158,15 @@ def test_strict_tools_are_a_beta_feature(structured, handler, tool_choice, stric
         with pytest.raises(HTTPException) as exc:
             _chat(handler, declaring, tool_choice=tool_choice)
         assert exc.value.status_code == 400
-        assert "not only in a message" in str(exc.value.detail)
+        assert "not in a message" in str(exc.value.detail)
+        # A strict namesake of a top-level tool that is not strict, likewise.
+        plain = {
+            **STRICT_TOOL,
+            "function": {**STRICT_TOOL["function"], "strict": False},
+        }
+        with pytest.raises(HTTPException) as exc:
+            _chat(handler, declaring, tools=[plain], tool_choice=tool_choice)
+        assert exc.value.status_code == 400
     else:
         _chat(handler, declaring, tool_choice=tool_choice)
         assert structured.configured == [{}]

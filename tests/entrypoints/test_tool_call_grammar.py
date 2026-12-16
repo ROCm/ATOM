@@ -748,6 +748,7 @@ UNREADABLE = [
     {"anyOf": {"type": "object"}},
     {"properties": {"a": {"type": "string", "pattern": 5}}},
     {"$schema": 5},
+    {"$id": 5},  # read on making the root a resource
     {"properties": {"a": {"$id": 5}}},
     # A reference into a literal is read as a schema too.
     {"type": "object", "const": {"pattern": 5}, "$ref": "#/const"},

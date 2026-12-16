@@ -2839,14 +2839,15 @@ async def _chat_completions(
             else:
                 # Nothing to check but how `strict` is spelled.
                 strict_schemas = strict_tool_schemas(tools)
-            # A strict tool is held where the reply's calls are parsed: among
-            # the top-level tools. One only a message declares is refused, not
-            # held where no parser reads its calls (DSML) or not held (K3).
-            top_level = declared_tool_names(request.tools)
-            if any(name not in top_level for name in strict_schemas):
+            # A strict tool is held where the reply's calls are parsed and the
+            # prompt shows it: among the top-level tools. One a message declares
+            # (a namesake of a top-level tool too) is refused, not held where
+            # no parser reads its calls (DSML) or not held (K3).
+            declared = len(request.tools or ())
+            if any(tool["function"].get("strict") is True for tool in tools[declared:]):
                 raise ValueError(
                     "strict function tools must be declared in the request's "
-                    "tools, not only in a message's"
+                    "tools, not in a message's"
                 )
         if assistant_prefix is not None and (schema is not None or strict_schemas):
             # The grammar constrains the reply from its first token, and a
