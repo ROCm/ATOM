@@ -30,7 +30,7 @@ def _load(modules, monkeypatch, hf_config):
         method="dspark",
         model="draft-checkpoint",
         draft_model_hf_config=hf_config,
-        use_dspark_with_draft=lambda: False,
+        standalone_checkpoint=lambda: False,
     )
     seen = []
 
