@@ -712,22 +712,23 @@ def tool_call_grammar_format(
         # The prompt shows a function's own name, not its namespace, so a call
         # cannot carry the qualified identity the request selects tools by.
         return None
-    try:
-        for function in functions:
-            # The same checks a response schema passes (#2862): a schema
-            # llguidance would accept but cannot match within its budget fails
-            # the request at decode time, after the client was told it succeeded.
-            check_schema_safety(function.get("parameters") or {})
-        grammar = parser_cls.tool_call_grammar(
-            functions,
-            required=required,
-            starts_in_reasoning=starts_in_reasoning,
-            answer=answer,
-        )
-    except (AttributeError, TypeError) as exc:
-        # Client parameters the grammar cannot read, such as `"properties": []`:
-        # refused like an unsafe schema, not a 500.
-        raise ValueError(f"Unsupported tool parameters schema: {exc}") from exc
+    for function in functions:
+        parameters = function.get("parameters") or {}
+        if not isinstance(parameters, dict):  # `true`, say: no object to read
+            raise ValueError(  # noqa: TRY004  (the client's schema: a 400)
+                "Unsupported tool parameters schema: not an object"
+            )
+        # The same checks a response schema passes (#2862): a schema llguidance
+        # would accept but cannot match within its budget fails the request at
+        # decode time, after the client was told it succeeded. They also refuse
+        # the shapes the grammar cannot read, such as `"properties": []`.
+        check_schema_safety(parameters)
+    grammar = parser_cls.tool_call_grammar(
+        functions,
+        required=required,
+        starts_in_reasoning=starts_in_reasoning,
+        answer=answer,
+    )
     if grammar is None:
         return None
     return json.dumps({"kind": "lark", "grammar": grammar})
@@ -740,14 +741,6 @@ def framed_answer_format(parser_cls, schema, tools, tool_choice, channel):
     from .dsml_grammar import json_lexeme
     from .schema import normalize_schema
 
-    if any(
-        isinstance(tool, dict) and (tool.get("function") or {}).get("strict") is True
-        for tool in tools or ()
-    ):
-        # Wherever it is declared: the K3 grammar does not hold a strict schema.
-        raise ValueError(
-            "Strict function tools are not supported on framed reasoning channels"
-        )
     # Normalized as `compile_json_schema` normalizes an answer of its own.
     answer = json_lexeme(normalize_schema(json.loads(schema)))
     fmt = tool_call_grammar_format(
@@ -883,8 +876,13 @@ async def configure_request(
         )
         reasoning_end = ""
     else:
+        # Strict tools are held to their schemas wherever the request declares
+        # them, its messages included; no other parser than DSML can.
         tool_format = structured_tool_format(
-            parser_cls, tools, tool_choice, strict_schemas
+            parser_cls,
+            tools if all_tools is None else all_tools,
+            tool_choice,
+            strict_schemas,
         )
         reasoning_end = structured_reasoning_marker(channel, tokenizer)
     sampling_params.json_schema = schema

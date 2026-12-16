@@ -1150,6 +1150,15 @@ def test_strict_tools_are_a_beta_feature(structured, handler, tool_choice, stric
     assert structured.validated == (
         [(expected, frozenset({"weather"}))] if strict else []
     )
+    # A tool only a message declares (Kimi-K3's dynamic tools) is decided, and
+    # its calls checked, alike.
+    structured.configured.clear()
+    structured.validated.clear()
+    _chat(handler, [{**USER, "tools": [STRICT_TOOL]}], tool_choice=tool_choice)
+    assert structured.configured == [expected]
+    assert structured.validated == (
+        [(expected, frozenset({"weather"}))] if strict else []
+    )
 
 
 PATTERN_PARAMETERS = {

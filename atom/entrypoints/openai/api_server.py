@@ -2826,11 +2826,12 @@ async def _chat_completions(
                 app.state.logprob_codec = logprob_codec
 
         schema = schema_from_format(request.response_format)
-        # Strict function tools are a beta feature; /v1 keeps ignoring `strict`
-        # (but for K3's response format: `framed_answer_format`).
+        # Strict function tools are a beta feature; /v1 keeps ignoring `strict`.
+        # Decided here once, over every tool the request declares (its
+        # messages' too), for every check downstream.
         strict_schemas = {}
         if beta and request.tool_choice != "none":
-            tools = request.tools or ()
+            tools = request_tools(request)
             if any(tool["function"].get("strict") is True for tool in tools):
                 # Off the event loop: a new tool's meta-schema check takes
                 # milliseconds.
@@ -3007,7 +3008,10 @@ async def _chat_completions(
                 # Also a tool-call grammar: its decode error ends the stream
                 # with an error event, not a truncated success.
                 gen = validate_chat_stream(
-                    gen, schema, strict_schemas, declared_tool_names(request.tools)
+                    gen,
+                    schema,
+                    strict_schemas,
+                    declared_tool_names(request_tools(request)),
                 )
             return StreamingResponse(
                 _client_stream(gen, request_id),
@@ -3137,7 +3141,7 @@ async def _chat_completions(
                     strict_schemas,
                     choice["message"].get("tool_calls"),
                     choice.get("finish_reason"),
-                    declared_tool_names(request.tools),
+                    declared_tool_names(request_tools(request)),
                 )
         _log_request_model("response", request_id, resp)
         # Bypass FastAPI's recursive conversion of the token ID list.

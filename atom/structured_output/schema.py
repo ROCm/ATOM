@@ -84,6 +84,17 @@ def check_schema_safety(schema):
             except Exception as exc:
                 raise ValueError("Cannot resolve local JSON Schema reference") from exc
             visit(resolved.contents, resolved.resolver)
+        # The shapes this walk reads by name: another is the client's error.
+        for keys, kind, name in (
+            (_MAPS, dict, "an object"),
+            (_ARRAYS, list, "an array"),
+        ):
+            for key in keys:
+                if not isinstance(value.get(key, kind()), kind):
+                    # ValueError, not TypeError: the client's schema, a 400.
+                    raise ValueError(  # noqa: TRY004
+                        f"Unsupported JSON Schema: `{key}` must be {name}"
+                    )
         if "pattern" in value:
             _regex(value["pattern"])
         for pattern in value.get("patternProperties", {}):

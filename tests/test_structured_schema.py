@@ -282,6 +282,22 @@ def test_escaped_local_pointer_is_checked(ref):
         check_schema_safety(schema)
 
 
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"properties": []},
+        {"properties": {"a": {"$defs": [1]}}},
+        {"anyOf": {"type": "object"}},
+        {"items": {"prefixItems": "a"}},
+    ],
+)
+def test_a_keyword_the_walk_reads_in_another_shape_is_the_clients_error(schema):
+    """A map or list keyword holding something else is refused as a schema,
+    at any depth, not a crash in the walk."""
+    with pytest.raises(ValueError, match="Unsupported JSON Schema"):
+        check_schema_safety(schema)
+
+
 def test_literal_reference_text_without_schema_reference_is_data():
     value = {"$ref": "https://example.invalid/literal"}
     schema = {"const": value}

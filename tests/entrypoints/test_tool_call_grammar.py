@@ -740,12 +740,20 @@ def test_strict_tools_on_k3_are_still_refused():
     assert params.json_schema is None
 
 
-UNREADABLE = [True, {"type": "object", "properties": []}, {"required": 5}]
+UNREADABLE = [
+    True,
+    {"type": "object", "properties": []},
+    {"required": 5},
+    {"properties": {"a": {"properties": []}}},  # at any depth
+    {"anyOf": {"type": "object"}},
+]
 
 
 @pytest.mark.parametrize("parameters", UNREADABLE)
 def test_tool_parameters_the_grammar_cannot_read_are_a_400(parameters):
-    with pytest.raises(ValueError, match="Unsupported tool parameters"):
+    with pytest.raises(
+        ValueError, match="^Unsupported (tool parameters schema|JSON Schema)"
+    ):
         validation.framed_answer_format(
             KimiK3Parser,
             '{"type":"object"}',
@@ -783,13 +791,41 @@ def test_a_route_can_refuse_a_k3_response_format(monkeypatch):
         )
 
 
-def test_a_strict_tool_its_messages_declare_is_refused_on_k3():
-    strict = {**WRITE, "function": {**WRITE["function"], "strict": True}}
-    with pytest.raises(ValueError, match="Strict function tools"):
-        validation.framed_answer_format(
-            KimiK3Parser,
-            '{"type":"object"}',
-            [strict],
-            "auto",
-            ReasoningChannel(K3_DIALECT, True),
+STRICT_WRITE = {**WRITE, "function": {**WRITE["function"], "strict": True}}
+
+
+def test_a_framed_reply_reads_no_strict_flag_of_its_own():
+    """Which tools are strict is the route's call (/beta only): the framed
+    grammar holds a tool marked strict as any other."""
+    fmt = validation.framed_answer_format(
+        KimiK3Parser,
+        '{"type":"object"}',
+        [STRICT_WRITE],
+        "auto",
+        ReasoningChannel(K3_DIALECT, True),
+    )
+    assert 'call tool=\\"write\\"' in json.loads(fmt)["grammar"]
+
+
+@pytest.mark.parametrize("schema", [None, '{"type":"object"}'])
+def test_a_strict_tool_its_messages_declare_is_refused_on_k3(schema):
+    """A strict tool only a message declares is held as a top-level one: K3
+    cannot, so it is refused, with or without a response format."""
+    params = _params()
+    with pytest.raises(ValueError, match="DSML"):
+        asyncio.run(
+            validation.configure_request(
+                _recorder([]),
+                None,
+                OFFLOAD,
+                params,
+                schema,
+                ReasoningChannel(K3_DIALECT, True),
+                parser_cls=KimiK3Parser,
+                tools=None,
+                all_tools=[STRICT_WRITE],
+                tool_choice="auto",
+                strict_schemas={"write": WRITE["function"]["parameters"]},
+            )
         )
+    assert params.json_schema is None

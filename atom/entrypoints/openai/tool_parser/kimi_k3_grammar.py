@@ -250,6 +250,10 @@ def _call_rules(index: int, function: dict) -> tuple[str, list[str]]:
     props = params.get("properties") or {}
     carried = {k: root[k] for k in ("$defs", "definitions") if k in root}
     extra = params.get("additionalProperties", True)
+    if not isinstance(params.get("required") or [], list):
+        raise ValueError(  # noqa: TRY004  (the client's schema: a 400)
+            "Unsupported tool parameters schema: `required` must be an array"
+        )
     required = list(
         dict.fromkeys(k for k in params.get("required") or () if isinstance(k, str))
     )
