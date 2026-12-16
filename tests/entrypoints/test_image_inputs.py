@@ -194,8 +194,31 @@ def test_imaged_tool_results_take_the_order_the_template_renders():
         turn, result("b", _image(PNG)), shown, result("a"), render=merging
     ) == ["assistant", "a", "user", "b"]
 
-    for render in (failing, dropping):  # left as sent
-        assert order(*swapped, render=render) == ["assistant", "b", "a"]
+    # A render that fails is the request's error; one showing no imaged message
+    # leaves it as sent, the placeholder count refusing it where it is bound.
+    with pytest.raises(ValueError, match="own render reports it"):
+        order(*swapped, render=failing)
+    assert order(*swapped, render=dropping) == ["assistant", "b", "a"]
+
+    def hiding(messages):  # leaves out a result for a call the turn did not make
+        return sorting(
+            [
+                m
+                for m in messages
+                if m.role != "tool" or m.model_extra["tool_call_id"] in "abc"
+            ]
+        )
+
+    # A text-only result the template does not show binds nothing: the others
+    # still take its order.
+    stray = ChatMessage(role="tool", tool_call_id="x", content="no image")
+    assert order(*swapped, stray, render=hiding) == ["assistant", "a", "b", "x"]
+    assert order(*swapped[:2], stray, swapped[2], render=hiding) == [
+        "assistant",
+        "a",
+        "x",
+        "b",
+    ]
 
     def reversing(messages):  # an order no move of the results can match
         tools = [m for m in messages if m.role == "tool"][::-1]

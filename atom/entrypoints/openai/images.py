@@ -13,7 +13,6 @@ import functools
 import http.client
 import io
 import ipaddress
-import logging
 import socket
 import threading
 import time
@@ -104,23 +103,20 @@ def tool_images_in_render_order(
     at = [i for i, m in enumerate(messages) if m.role == "tool" or imaged(m)]
     nonce = uuid.uuid4().hex  # cannot be in the request's own text
 
-    def marked(ms: list[Any], who: list[int]) -> str | None:
+    def marked(ms: list[Any], who: list[int]) -> str:
         copy = list(ms)
         for i, j in zip(at, who):
             copy[i] = ms[i].model_copy(update={"content": f"<{nonce} {j}>"})
-        try:
-            return render(copy)
-        except Exception:  # the request's own render reports it
-            logging.getLogger(__name__).debug("Image order render", exc_info=True)
-            return None
+        return render(copy)
 
     text = marked(messages, list(range(len(at))))
-    places = (
-        [-1] if text is None else [text.find(f"<{nonce} {j}>") for j in range(len(at))]
-    )
-    if min(places) < 0:  # a message the template does not show binds nothing
+    places = [text.find(f"<{nonce} {j}>") for j in range(len(at))]
+    # An imaged message the template does not show leaves a placeholder count
+    # the builders refuse; a text-only one it does not show binds nothing.
+    if any(p < 0 and imaged(messages[i]) for p, i in zip(places, at)):
         return messages
-    tools = [k for k, i in enumerate(at) if messages[i].role == "tool"]
+    shown = [k for k, p in enumerate(places) if p >= 0]
+    tools = [k for k in shown if messages[at[k]].role == "tool"]
     who = list(range(len(at)))
     for k, j in zip(tools, sorted(tools, key=places.__getitem__)):
         who[k] = j
