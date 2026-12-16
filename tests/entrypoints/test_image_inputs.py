@@ -338,15 +338,25 @@ def test_scaling_keeps_the_color_under_a_transparent_pixel():
     page = Image.new("P", (100, 9000), 0)  # 0 white and transparent, 1 black
     page.putpalette([255, 255, 255, 0, 0, 0])
     keyed = Image.new("RGB", (100, 9000), (255, 255, 255))  # white the key
+    gray = Image.new("L", (100, 9000), 255)  # a gray key
+    clear = Image.new("LA", (100, 9000), (255, 0))  # gray with alpha
     for y in range(0, 9000, 7):
         page.paste(1, (0, y, 100, y + 1))
         keyed.paste((0, 0, 0), (0, y, 100, y + 1))
-    for source, transparency in ((page, 0), (keyed, (255, 255, 255))):
+        gray.paste(0, (0, y, 100, y + 1))
+        clear.paste((0, 255), (0, y, 100, y + 1))
+    for source, transparency in (
+        (page, 0),
+        (keyed, (255, 255, 255)),
+        (gray, 255),
+        (clear, None),
+    ):
         out = io.BytesIO()
-        source.save(out, format="PNG", transparency=transparency)
+        kwargs = {} if transparency is None else {"transparency": transparency}
+        source.save(out, format="PNG", **kwargs)
         for detail in ("low", "high"):
             [image] = _load(_image(_data_url(out.getvalue()), detail=detail))
-            assert image.mode == "RGBA", (source.mode, detail)
+            assert image.mode == ("LA" if source.mode == "LA" else "RGBA"), detail
             assert image.getchannel("A").getextrema()[0] < 255  # still transparent
             column = [image.convert("RGB").getpixel((0, y)) for y in range(64)]
             # White between the rules (at 512 px, rows of white blend with a rule).

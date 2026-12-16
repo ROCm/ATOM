@@ -314,6 +314,8 @@ def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
             image.putalpha(alpha)
         else:
             image.thumbnail((fit, fit))
+            # A 16-bit image's color key no longer marks the pixels it did.
+            image.info.pop("transparency", None)
     return image
 
 
