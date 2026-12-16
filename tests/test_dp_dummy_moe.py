@@ -15,6 +15,7 @@ import pytest
 import torch
 
 from atom.model_engine.scheduler import ScheduledBatch
+from atom.observability import req_trace
 from atom.model_engine.sequence import Sequence
 
 
@@ -32,6 +33,7 @@ def _method(owner, name):
         "np": np,
         "torch": torch,
         "ScheduledBatch": ScheduledBatch,
+        "req_trace": req_trace,
     }
     exec(  # noqa: S102 -- execute the repository method without its GPU imports
         compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"),
