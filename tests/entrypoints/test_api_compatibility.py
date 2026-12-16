@@ -1231,8 +1231,10 @@ def test_image_inputs_take_the_template_order_where_it_sorts(monkeypatch, sorts)
     monkeypatch.setattr(api_server, "load_chat_images", load)
     turn = ChatMessage(role="assistant", content="", tool_calls=calls)
     with pytest.raises(RuntimeError, match="bound"):
+        # A kwarg named as `apply_chat_template`'s own arguments is not passed on.
+        kwargs = {"thinking": True, "tokenizer": "x", "custom_encoder": "y"}
         api_server._prepare_multimodal_inputs(
-            [turn, result("b"), result("a")], {"thinking": True}, ["tools"]
+            [turn, result("b"), result("a")], kwargs, ["tools"]
         )
     assert bound == (["a", "b"] if sorts else ["b", "a"])
     expected = {"tools": ["tools"], "preserve_tool_call_arguments": True}

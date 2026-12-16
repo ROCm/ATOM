@@ -882,7 +882,13 @@ def _prepare_multimodal_inputs(
                 tokenizer,
                 custom_message_encoder,
                 **{
-                    **chat_template_kwargs,
+                    # A client's kwarg named as a positional one would make the
+                    # call itself fail: the template does not read those.
+                    **{
+                        k: v
+                        for k, v in chat_template_kwargs.items()
+                        if k not in ("tokenizer", "custom_encoder", "messages")
+                    },
                     "tools": tools,
                     "preserve_tool_call_arguments": preserve_tool_call_arguments,
                 },

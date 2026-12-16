@@ -13,6 +13,7 @@ import functools
 import http.client
 import io
 import ipaddress
+import re
 import socket
 import threading
 import time
@@ -110,7 +111,11 @@ def tool_images_in_render_order(
         return render(copy)
 
     text = marked(messages, list(range(len(at))))
-    places = [text.find(f"<{nonce} {j}>") for j in range(len(at))]
+    places = [-1] * len(at)
+    for found in re.finditer(f"<{nonce} ([0-9]+)>", text):  # one pass, not one a marker
+        j = int(found[1])
+        if places[j] < 0:
+            places[j] = found.start()
     # An imaged message the template does not show leaves a placeholder count
     # the builders refuse; a text-only one it does not show binds nothing.
     if any(p < 0 and imaged(messages[i]) for p, i in zip(places, at)):
