@@ -13,7 +13,7 @@ Then the wiring: a real ``AiterMLAMetadataBuilder`` (``prepare_decode``,
 ``build_for_cudagraph_capture``) publishes the plan, and a real
 ``MLAAttention._forward_decode`` runs it off the builder's metadata.
 
-Needs a gfx950 GPU; skipped otherwise.
+The opus flat-row kernel is gfx950-only.
 """
 
 from __future__ import annotations
@@ -22,31 +22,25 @@ import logging
 import math
 from types import SimpleNamespace
 
+import aiter
 import numpy as np
 import pytest
 import torch
-
-aiter = pytest.importorskip("aiter")
-if not torch.cuda.is_available():
-    pytest.skip("needs a GPU", allow_module_level=True)
-
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.opus import mla_flat
-
-if get_gfx() != "gfx950":
-    pytest.skip("opus flat-row decode is gfx950-only", allow_module_level=True)
+from opus_mla_helpers import _layer
 
 from atom.model_ops import attention_mla, opus_mla
 from atom.utils.tbo import cut_decode_ubatches
-from tests.test_h2d_attention_publication import (
+from tests.gpu.test_h2d_attention_publication import (
     decode_batch,
     finish,
     make_runner,
     publish_query_prefix,
     start_decode,
 )
-from tests.test_opus_mla_dispatch import _layer
+
+pytestmark = pytest.mark.arch("gfx950")
 
 DEV = torch.device("cuda", 0)
 DIM, DV = mla_flat.KV_DIM, 512

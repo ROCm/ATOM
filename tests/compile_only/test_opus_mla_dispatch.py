@@ -4,10 +4,10 @@
 """Which decodes run the opus flat-row MLA kernel (``ATOM_OPUS_MLA``), and what
 ATOM hands aiter's decoder.
 
-A recording decoder stands in for ``OpusMlaFlatDecode``, so no kernel runs; the
-modules import aiter, so the file skips where it is absent. The builder's real
-``prepare_decode`` / ``build_for_cudagraph_capture`` and the kernel itself are
-in tests/model_ops/test_opus_mla_gpu.py.
+A recording decoder stands in for ``OpusMlaFlatDecode``, so no kernel runs and
+no GPU is needed. The builder's real ``prepare_decode`` /
+``build_for_cudagraph_capture`` and the kernel itself are in
+tests/gpu/model_ops/test_opus_mla_gpu.py.
 """
 
 from __future__ import annotations
@@ -18,10 +18,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-
-pytest.importorskip("aiter")
-
 from aiter.ops.opus import mla_flat
+from opus_mla_helpers import HEADS, RANK, ROPE, _layer
 
 from atom.model_ops import attention_mla, opus_mla
 from atom.utils.forward_context import AttentionMetaData
@@ -273,7 +271,7 @@ def test_decode_passes_the_decoder_its_arguments(fake_decoder):
 
 # ---- the step's metadata, and the layer's decode call
 
-HEADS, RANK, ROPE, Q_LEN, BS = 16, 512, 64, 4, 3
+Q_LEN, BS = 4, 3
 
 
 def test_metadata_declares_no_plan():
@@ -306,33 +304,6 @@ def test_plan_serves_only_the_decode_it_was_built_for():
 
     fits, past = cache((1 << 32) - 1), cache(1 << 32)
     assert plan.serves(q, fits, Q_LEN, True) and not plan.serves(q, past, Q_LEN, True)
-
-
-def _layer(dcp_world_size=1, heads=HEADS, device="cpu"):
-    # Only the decode portion, as tests/model_ops/test_mla_sparse_mtp_plan_rows.
-    layer = attention_mla.MLAAttention.__new__(attention_mla.MLAAttention)
-    torch.nn.Module.__init__(layer)
-    layer.num_heads = heads
-    layer.head_pad = 0
-    layer.dcp_world_size = dcp_world_size
-    layer.dcp_rank = dcp_world_size - 1
-    layer.use_seg_mla = False
-    layer.use_triton_mla = False
-    layer.kv_shuffled = False
-    layer.is_sparse_mla = False
-    layer.kv_lora_rank = RANK
-    layer.qk_rope_head_dim = ROPE
-    layer.scale = (RANK + ROPE) ** -0.5
-    layer.dtype = torch.bfloat16
-    layer._q_scale = torch.ones(1, device=device)
-    layer._k_scale = torch.ones(1, device=device)
-    layer._dpa_persistent_supported = True
-    layer.dcp_persistent_supported = True
-    layer.sparse_dcp_metadata_rebuild = False
-    layer._pad_decode_query_heads = lambda q: q
-    layer._restore_decode_query_heads = lambda o, heads: o
-    layer._v_up_proj_and_o_proj = lambda o: o
-    return layer
 
 
 def _metadata(plan):
