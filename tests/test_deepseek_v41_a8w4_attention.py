@@ -11,6 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from aiter_stub import atom_under_stubs
 
 ROOT = Path(__file__).resolve().parents[1]
 OPS = "atom/model_ops/attentions/deepseek_v41/"
@@ -122,7 +123,6 @@ def test_fused_attention_probes_raw_bf16_q(api):
 
 
 def test_fused_probe_reuses_identical_metadata_but_rechecks_row_limit(api):
-    envs = api["envs"]
     probe = api["get_mla_sparse_prefill_v41_backend"]
     probe.side_effect = lambda device, shape, **kwargs: (
         "asm"
@@ -147,10 +147,67 @@ def test_fused_probe_reuses_identical_metadata_but_rechecks_row_limit(api):
     rope.cos_cache = rope.cos_cache.float()
     assert not supports(device, (65535, 64, 512), scale, rope)
     assert probe.call_count == 5
-    envs.ATOM_DSV41_A8W4_ATTN = "off"
     rope.cos_cache = rope.cos_cache.bfloat16()
-    assert not supports(device, (65535, 64, 512), scale, rope)
+    assert supports(device, (65535, 64, 512), scale, rope)
     assert probe.call_count == 5
+
+
+@pytest.mark.parametrize(
+    "a8w4_mode,norm_rope,expected",
+    [
+        ("auto", None, (True, True)),
+        ("auto", "0", (True, False)),
+        ("off", None, (False, False)),
+    ],
+)
+def test_attention_binds_fused_a8w4_flags_at_construction(
+    monkeypatch, a8w4_mode, norm_rope, expected
+):
+    monkeypatch.setenv("ATOM_DSV41_A8W4_ATTN", a8w4_mode)
+    if norm_rope is None:
+        monkeypatch.delenv("ATOM_DSV41_A8W4_NORM_ROPE", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_DSV41_A8W4_NORM_ROPE", norm_rope)
+    with atom_under_stubs() as load, monkeypatch.context() as patch:
+        attention = load("atom.models.deepseek_v41.attention")
+        config_module = load("atom.models.deepseek_v41.config")
+        linear = load("atom.model_ops.linear")
+        layernorm = load("atom.model_ops.layernorm")
+        group = SimpleNamespace(rank_in_group=0, world_size=1)
+        for module in (attention, linear):
+            patch.setattr(module, "get_tp_group", lambda: group)
+        patch.setattr(layernorm, "get_tensor_model_parallel_world_size", lambda: 1)
+        patch.setattr(attention, "fused_attention_available", lambda *args: True)
+        probe = Mock(return_value=True)
+        patch.setattr(attention, "supports_fused_a8w4_attention", probe)
+        config = SimpleNamespace(
+            head_dim=512,
+            o_lora_rank=32,
+            num_attention_heads=64,
+            o_groups=8,
+            hidden_size=32,
+            q_lora_rank=32,
+            rms_norm_eps=1e-6,
+            fp4ptpc=False,
+        )
+        spec = config_module.LayerAttentionSpec(
+            layer_id=0, ratio=0, mode=config_module.AttentionMode.WINDOW
+        )
+        layer = attention.Attention(config, spec)
+        assert layer.fused_attn
+        # Fusion policy belongs to the constructed layer, even if a later
+        # environment read would see the opposite mode.
+        patch.setenv("ATOM_DSV41_A8W4_ATTN", "off" if a8w4_mode == "auto" else "auto")
+        hidden = torch.empty(1, 2, config.hidden_size)
+        cache = SimpleNamespace(packed=True, window_fp8=True)
+        rope = object()
+        assert layer._a8w4_fusions(hidden, cache, rope, None) == expected
+        if expected[0]:
+            probe.assert_called_once_with(
+                hidden.device, (2, 64, 512), layer.softmax_scale, rope
+            )
+        else:
+            probe.assert_not_called()
 
 
 def test_non_asm_a8w4_keeps_working_with_the_legacy_probe_signature(api):

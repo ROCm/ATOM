@@ -360,8 +360,13 @@ class Attention(nn.Module):
         # Fusion produces MXFP8 Q latents and eight-head output groups.
         # Per-token and BF16 projections need their original norm/output path.
         # AITER owns kernel support; the forward checks device/RoPE metadata.
-        self._fused_a8w4 = self.groups * 8 == self.heads and not self.wo_a.runs_bf16
-        fused_norm = self._fused_a8w4 and isinstance(self.qk_norm, DualRMSNormMXFP8)
+        grouped_quantized_out = (
+            self.groups * 8 == self.heads and not self.wo_a.runs_bf16
+        )
+        self._fused_a8w4 = grouped_quantized_out and envs.ATOM_DSV41_A8W4_ATTN != "off"
+        fused_norm = grouped_quantized_out and isinstance(
+            self.qk_norm, DualRMSNormMXFP8
+        )
         self.fused_attn = fused_norm and fused_attention_available(
             self.heads, self.head_dim
         )

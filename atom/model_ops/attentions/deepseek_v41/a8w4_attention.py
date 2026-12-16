@@ -42,7 +42,7 @@ def supports_a8w4_attention(query, softmax_scale):
 
 def supports_fused_a8w4_attention(device, q_shape, softmax_scale, rope):
     """Check the raw-Q, quantized-output ASM interface."""
-    return envs.ATOM_DSV41_A8W4_ATTN != "off" and _fused_a8w4_supported(
+    return _fused_a8w4_supported(
         device,
         q_shape,
         softmax_scale,
