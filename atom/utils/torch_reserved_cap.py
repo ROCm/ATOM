@@ -15,43 +15,58 @@ unused blocks and retries (an OOM error, not a hang, if live tensors alone pass 
 
 import logging
 
+from atom.utils import envs
+
 logger = logging.getLogger("atom")
 
 GIB = 1 << 30
 
 
 def cap_fraction(
-    total: int, free: int, reserved: int, headroom: int, room: int = 0
+    total: int,
+    free: int,
+    reserved: int,
+    headroom: int,
+    room: int = 0,
+    cached: int = 0,
 ) -> float | None:
     """The allocator fraction that leaves `headroom` bytes free beside the memory
     outside torch now (``total - free - reserved``), or None when the cap would
-    not leave torch `room` bytes (the profiled activation peak) above what it has
-    reserved already, or when no peak was profiled (`room` 0)."""
+    not leave torch the profiled activation peak (`room`) above what it has
+    reserved, less the free eager cache it already holds for it (`cached`), or
+    when no peak was profiled (`room` 0)."""
     outside = max(total - free - reserved, 0)
     cap = total - outside - headroom
-    if room <= 0 or cap < reserved + room:
+    if room <= 0 or cap < reserved + max(room - cached, 0):
         return None
     return cap / total
 
 
-def apply(headroom_gib: float, device=None, room: int = 0) -> float | None:
+def apply(
+    headroom_gib: float, device=None, room: int = 0, cached: int = 0
+) -> float | None:
     """Set the fraction for `headroom_gib` (0: off); return it, or None.
-    `room`: bytes torch must still be able to grow by (the activation peak)."""
+    `room`: the activation peak torch must still fit; `cached`: free eager cache
+    torch already holds for it (a primed mixed prefill-decode cache)."""
     if headroom_gib <= 0:
         return None
     import torch
 
     free, total = torch.cuda.mem_get_info(device)
     reserved = torch.cuda.memory_reserved(device)
-    fraction = cap_fraction(total, free, reserved, int(headroom_gib * GIB), room)
+    fraction = cap_fraction(
+        total, free, reserved, int(headroom_gib * GIB), room, cached
+    )
     if fraction is None:
         # A capture rerun (e.g. after a rollout wake) must not keep an older cap.
         torch.cuda.set_per_process_memory_fraction(1.0, device)
         logger.warning(
-            "ATOM_TORCH_CAP_HEADROOM_GIB=%g: no cap (torch reserved %.2f GiB, free %.2f GiB; "
-            "profiled activation peak %.2f GiB, 0 = none profiled)",
+            "ATOM_TORCH_CAP_HEADROOM_GIB=%g: no cap (torch reserved %.2f GiB, %.2f GiB of it "
+            "primed eager cache, free %.2f GiB; profiled activation peak %.2f GiB, 0 = none "
+            "profiled)",
             headroom_gib,
             reserved / GIB,
+            cached / GIB,
             free / GIB,
             room / GIB,
         )
@@ -67,3 +82,17 @@ def apply(headroom_gib: float, device=None, room: int = 0) -> float | None:
         (total - free - reserved) / GIB,
     )
     return fraction
+
+
+def lift(device=None) -> None:
+    """Lift a cap an earlier capture set (the switch on): no cap while capturing."""
+    if envs.ATOM_TORCH_CAP_HEADROOM_GIB > 0:
+        import torch
+
+        torch.cuda.set_per_process_memory_fraction(1.0, device)
+
+
+def warn_unapplied(why: str) -> None:
+    """Say so when the switch is set in a process that never applies it."""
+    if envs.ATOM_TORCH_CAP_HEADROOM_GIB > 0:
+        logger.warning("ATOM_TORCH_CAP_HEADROOM_GIB is set, but %s: no torch cap", why)

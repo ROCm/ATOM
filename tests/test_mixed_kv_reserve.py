@@ -3,12 +3,10 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Mixed startup profiling uses actual token/query/sequence limits."""
 
-import ast
 import gc
 import math
 import weakref
 from contextlib import contextmanager, nullcontext
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -100,7 +98,7 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
 
     def empty_cache():
         events.append("empty")
-        memory["reserved"] = memory["allocated"]
+        memory["reserved"] = memory["allocated"] + 3  # holes it cannot release
 
     monkeypatch.setattr(cuda, "empty_cache", empty_cache)
     monkeypatch.setattr(
@@ -140,7 +138,7 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
     def forward(batch):
         # Only KV-initialization leftovers are cleared, before the first step.
         # Every later priming step must retain the preceding steps' cache.
-        assert memory["reserved"] == 100 + len(observed)
+        assert memory["reserved"] == 103 + len(observed)
         assert runner.gpu_forward_metrics is None
         assert runner._dynamic_chunking._calibrator is None
         assert runner.pool_plan.paged_entries == 54513
@@ -165,7 +163,9 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
             expected = [(16376, 1, 8), (12296, 511, 8), *expected[:-1], (0, 512, 8)]
         assert observed == expected
         assert all(p + d * q <= 16384 for p, d, q in observed)
-    assert memory["reserved"] == 100 + len(observed)
+    assert memory["reserved"] == 103 + len(observed)
+    # What priming left cached; the KV-init leftovers empty_cache dropped are not
+    assert runner.primed_cache_bytes == (0 if fail_forward else len(observed))
     assert events[0] == "empty" and events.count("empty") == 1
     assert pool.data_ptr() == original_ptr and not pool.any()
     assert runner.gpu_forward_metrics is original_metrics
@@ -531,6 +531,8 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
     runner.use_mrope = runner.mark_trace = False
     runner.verify_head = None
     runner.running_tokens_per_dp_rank = np.zeros(1, dtype=np.int32)
+    runner.profiled_activation_bytes = 7
+    runner.primed_cache_bytes = 6
     runner._bucket_ubatches = lambda *args: None
     runner._build_capture = lambda build, *args, **kwargs: build(*args, **kwargs)
     runner._tr_hybrid_active = lambda: False
@@ -553,8 +555,18 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
     monkeypatch.setattr(runner_module, "reset_forward_context", lambda: None)
     monkeypatch.setenv("ATOM_DIAG_DIR", "unused" if diagnostics else "")
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (64, 128))
-    for name in ("memory_reserved", "memory_allocated"):
-        monkeypatch.setattr(torch.cuda, name, lambda: 0)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda: 10)
+    allocated = iter([4])  # then 5: capture keeps 1 byte of the primed cache live
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda: next(allocated, 5))
+    caps = []
+    monkeypatch.setattr(
+        runner_module.torch_reserved_cap, "lift", lambda: caps.append("lift")
+    )
+    monkeypatch.setattr(
+        runner_module.torch_reserved_cap,
+        "apply",
+        lambda headroom, room=0, cached=0: caps.append((room, cached)),
+    )
     monkeypatch.setattr(region_graph, "graph_pool", lambda: (1, 2))
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
@@ -587,6 +599,9 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
 
     runner.capture_cudagraph()
     runner.warmup_kv_cache.assert_called_once_with()
+    # The torch cap, lifted while capturing, then set: the profiled peak, less
+    # the primed cache capture left free.
+    assert caps == ["lift", (7, 5 if primed else 0)]
     if primed:
         assert events == ["begin", "end", "begin", "draft", "end", "prefill"]
     else:
@@ -622,7 +637,9 @@ def test_release_eager_cache_restores_nested_scope_on_error(monkeypatch, runner_
 
 
 @pytest.mark.parametrize("eager", [False, True])
-def test_engine_startup_runs_cache_hook_without_graphs(monkeypatch, eager):
+def test_engine_startup_runs_cache_hook_without_graphs(monkeypatch, caplog, eager):
+    # Set, the torch cap warns where no capture will apply it.
+    monkeypatch.setenv("ATOM_TORCH_CAP_HEADROOM_GIB", "6")
     with atom_without_aiter() as load:
         core = load("atom.model_engine.engine_core")
         calls = []
@@ -667,8 +684,9 @@ def test_engine_startup_runs_cache_hook_without_graphs(monkeypatch, eager):
             raise Initialized
 
         monkeypatch.setattr(core, "ask_what_runners_cannot_take", done)
-        with pytest.raises(Initialized):
+        with pytest.raises(Initialized), caplog.at_level("WARNING", logger="atom"):
             core.EngineCore(config, "unused", "unused")
+        assert any("no torch cap" in r.message for r in caplog.records) is eager
         assert calls == [
             "get_num_blocks",
             "allocate_kv_cache",
@@ -1560,26 +1578,10 @@ def test_the_torch_cap_gets_the_profiled_activation_peak(monkeypatch, runner_mod
     monkeypatch.setattr(
         runner_module.torch_reserved_cap,
         "apply",
-        lambda headroom, device=None, room=0: seen.append((headroom, room)),
+        lambda headroom, device=None, room=0, cached=0: seen.append(
+            (headroom, room, cached)
+        ),
     )
     monkeypatch.setenv("ATOM_TORCH_CAP_HEADROOM_GIB", "6")
-    runner._cap_torch_allocator()
-    assert seen == [(6.0, 12 << 30)]
-
-
-def test_graph_capture_ends_by_capping_torch():
-    """`capture_cudagraph` (start-up, and a rollout wake's recapture) calls
-    the cap: without the call the switch is off, silently."""
-    path = Path(__file__).parents[1] / "atom/model_engine/model_runner.py"
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    (capture,) = [
-        n
-        for n in ast.walk(tree)
-        if isinstance(n, ast.FunctionDef) and n.name == "capture_cudagraph"
-    ]
-    assert any(
-        isinstance(n, ast.Call)
-        and isinstance(n.func, ast.Attribute)
-        and n.func.attr == "_cap_torch_allocator"
-        for n in ast.walk(capture)
-    )
+    runner._cap_torch_allocator(5 << 30)
+    assert seen == [(6.0, 12 << 30, 5 << 30)]

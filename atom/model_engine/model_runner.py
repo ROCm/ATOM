@@ -1050,6 +1050,9 @@ class ModelRunner:
         # Decode request buckets `capture_cudagraph` records; None until it
         # has (and whenever it never does).
         self.req_graph: ReqGraph | None = None
+        # The activation peak `get_num_blocks` profiled, for the torch cap;
+        # 0: none profiled (a RapidServe decode runner returns before it).
+        self.profiled_activation_bytes = 0
         # Whether it recorded every bucket that splits (`decode_bucket_splits`)
         # as a TBO graph, so a decode the DP group splits replays
         # (`ForwardMode.decide`).
@@ -5106,6 +5109,9 @@ class ModelRunner:
         # all-to-all. No-op unless the flag is on.
         from atom.distributed.indexer_cp import warmup_exchange
 
+        # A recapture (rollout wake) must not run under the previous cap:
+        # inside a capture the allocator cannot free its cache and retry.
+        torch_reserved_cap.lift()
         full_q_len = self.drafter.mtp_k + 1 if hasattr(self, "drafter") else 1
         warmup_exchange(self.device, self.config.max_num_seqs * full_q_len)
         sp_mega_moe = getattr(self, "sp_mega_moe", None)
@@ -5492,17 +5498,24 @@ class ModelRunner:
                 f"{(usage_ratio - self.config.gpu_memory_utilization):.1%}. "
                 f"Consider reducing gpu_memory_utilization."
             )
-        self._cap_torch_allocator()
+        # Capture retains the primed cache; what it did not keep live stays
+        # free for the activation peak the cap must leave room for.
+        primed_cache = (
+            max(self.primed_cache_bytes - _alloc_bytes, 0) if cache_primed else 0
+        )
+        self._cap_torch_allocator(primed_cache)
 
         return time.time() - start_time, self.capture_sizes, _pool_bytes
 
-    def _cap_torch_allocator(self) -> float | None:
+    def _cap_torch_allocator(self, primed_cache: int = 0) -> float | None:
         """`ATOM_TORCH_CAP_HEADROOM_GIB` once the graphs are captured: the cap
         must leave torch room for the activation peak `get_num_blocks`
-        profiled (none profiled: 0, no cap)."""
+        profiled (none profiled: 0, no cap), less the primed eager cache torch
+        already holds for it."""
         return torch_reserved_cap.apply(
             envs.ATOM_TORCH_CAP_HEADROOM_GIB,
-            room=getattr(self, "profiled_activation_bytes", 0),
+            room=self.profiled_activation_bytes,
+            cached=primed_cache,
         )
 
     def warmup_kv_cache(self) -> bool:
