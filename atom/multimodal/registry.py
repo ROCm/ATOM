@@ -40,8 +40,9 @@ _MULTIMODAL_ARCH_TO_INPUT_BUILDER: dict[str, str] = {
 }
 
 # Architectures whose processor composites transparency itself (Kimi-K3, over
-# a chessboard after its own resize). Every other builder is handed images
-# over white (`over_white`): its processor would drop the alpha.
+# a chessboard after its own resize). Every other builder is handed images in
+# RGB through `over_white`, scaled ones before they are scaled: its processor
+# would drop the alpha.
 _MULTIMODAL_ARCH_KEEPS_ALPHA = frozenset({"KimiK3ForConditionalGeneration"})
 
 # Architectures whose checkpoint ships its own processor rather than one

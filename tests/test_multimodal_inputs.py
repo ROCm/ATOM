@@ -137,7 +137,7 @@ def test_image_sources_produce_the_same_image(tmp_path, source_kind, image_modul
     inputs = normalize_multimodal_data({"image": sources[source_kind]})
     media = load_multimodal_data(inputs, MediaLoader())
     loaded = media["image"][0]
-    # The decoded mode is kept: color conversion is the processor's.
+    # The loader keeps the decoded mode: color conversion comes later.
     assert loaded.mode == "RGBA"
     assert loaded.size == (2, 3)
     assert loaded.getpixel((0, 0)) == (10, 20, 30, 128)

@@ -40,17 +40,25 @@ def load_image(data: ImageItem, connector: MediaConnector) -> Image.Image:
     return image
 
 
-def transparent_color_kept(rgba: Image.Image) -> bool:
-    """Whether an RGBA or LA image keeps a color (any not zero) under its
-    fully transparent pixels: most tools save zero there."""
-    from PIL import Image as PILImage
+def transparent(image: Image.Image) -> bool:
+    """Whether ``image`` has an alpha band or a transparent color that counts
+    (a palette's, an 8-bit gray or bilevel key)."""
+    keyed = "transparency" in image.info and image.mode in ("1", "L", "P")
+    return keyed or image.mode in ("RGBA", "LA", "PA", "RGBa")
 
-    color = rgba.convert(rgba.mode[:-1])
-    clear = rgba.getchannel("A").point(lambda a: 255 if a == 0 else 0)
-    return (
-        PILImage.composite(color, PILImage.new(color.mode, color.size), clear).getbbox()
-        is not None
-    )
+
+def color_kept(rgba: Image.Image) -> bool:
+    """Whether an RGBA image keeps a color (not all zero) under its fully
+    transparent pixels; most tools save zero there. A few rows at a time:
+    no full-size copy but the array view."""
+    import numpy as np
+
+    pixels = np.asarray(rgba)
+    for top in range(0, pixels.shape[0], 256):
+        rows = pixels[top : top + 256]
+        if rows[..., :3][rows[..., 3] == 0].any():
+            return True
+    return False
 
 
 def over_white(image: Image.Image) -> Image.Image:
@@ -59,17 +67,17 @@ def over_white(image: Image.Image) -> Image.Image:
     ``convert("RGB")``, as is DeepSeek-V4.1's reference). Where the color
     under its fully transparent pixels is gone (all zero, as most tools save
     it), its transparency goes over white: dropping the alpha would show
-    black there. Where that color was kept (scaling keeps it too), the alpha
-    is dropped, as the references do. A transparent color counts where scaling keeps it
-    (``images._decode``): a palette's, an 8-bit gray or bilevel key; not an
+    black there. Where that color was kept, the alpha is dropped, as the
+    references do. An image scaled down for such a processor comes through
+    here before it is scaled (``images._decode``). A transparent color counts
+    where scaling keeps it: a palette's, an 8-bit gray or bilevel key; not an
     RGB one, which Kimi-K3 ignores too, nor a 16-bit one, which Kimi-K3
     applies unscaled."""
     from PIL import Image as PILImage
 
-    keyed = "transparency" in image.info and image.mode in ("1", "L", "P")
-    if image.mode in ("RGBA", "LA", "PA", "RGBa") or keyed:
+    if transparent(image):
         rgba = image.convert("RGBA")
-        if transparent_color_kept(rgba):
+        if color_kept(rgba):
             return rgba.convert("RGB")  # the color under the transparency shows
         white = PILImage.new("RGB", rgba.size, (255, 255, 255))
         white.paste(rgba, mask=rgba)  # the alpha band blends, as alpha_composite would

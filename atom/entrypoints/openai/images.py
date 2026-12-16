@@ -76,10 +76,12 @@ def check_chat_images(
     return checked
 
 
-def load_chat_images(messages: list[dict]) -> list[dict]:
+def load_chat_images(messages: list[dict], *, keep_alpha: bool = True) -> list[dict]:
     """``messages`` with each image part's source checked, fetched and
     decoded into an ``image`` part: the model's processor never reads a
-    client's source itself. Blocking: run off the event loop."""
+    client's source itself. Blocking: run off the event loop. Without
+    ``keep_alpha`` (a processor that drops it), an image scaled down is put
+    in RGB first, as ``over_white`` would after (registry.keeps_alpha)."""
     count = sum(
         _is_image(part)
         for message in messages
@@ -111,7 +113,7 @@ def load_chat_images(messages: list[dict]) -> list[dict]:
                 f"a request's images are limited to "
                 f"{MAX_REQUEST_IMAGE_BYTES >> 20} MiB together"
             )
-        return _decode(data, source.get("detail"), side, admit)
+        return _decode(data, source.get("detail"), side, admit, keep_alpha)
 
     loaded = []
     for message in messages:
@@ -258,7 +260,9 @@ def _shut(sock: socket.socket) -> None:
         pass  # closed already
 
 
-def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
+def _decode(
+    data: bytes, detail: str | None, side: int, admit: Callable, keep_alpha: bool = True
+) -> Any:
     """The image in its own mode, as the media loader returns one, unless it
     is scaled: color conversion comes later (``over_white``, or Kimi-K3's
     processor), which may use the alpha channel. A side longer than ``side`` is scaled down to it, keeping the
@@ -266,7 +270,7 @@ def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
     it held when such a side was refused."""
     from PIL import Image
 
-    from atom.multimodal.media.image import transparent_color_kept
+    from atom.multimodal.media.image import color_kept, transparent
 
     many = f" from {MANY_IMAGES} images a request on" if side < MAX_SIDE else ""
     too_large = f"an image is at most {side * side} pixels ({side}x{side}){many}"
@@ -303,22 +307,20 @@ def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
         # 16-bit one: only Kimi-K3 applies it, to values clipped to 8 bits.
         if "transparency" in image.info and image.mode in ("1", "L", "P"):
             image = image.convert("RGBA")
+        if not keep_alpha and transparent(image):
+            rgba = image if image.mode == "RGBA" else image.convert("RGBA")
+            if color_kept(rgba):
+                # The processor drops the alpha and shows the color under it
+                # (over_white): scale that, not premultiplied colors, which
+                # turn it to ink under thin rules. Where it is zero,
+                # over_white puts the scaled image over white, as it would
+                # the image unscaled.
+                image = rgba.convert("RGB")
         elif image.mode in ("1", "P") or image.mode.startswith("I;16"):
             image = image.convert({"1": "L", "P": "RGB"}.get(image.mode, "I"))
         # Alpha scales premultiplied, as a processor compositing it after its
         # own resize reads it (Kimi-K3, over a chessboard).
-        kept = image.mode in ("RGBA", "LA") and transparent_color_kept(image)
-        color = image.convert(image.mode[:-1]) if kept else None
         image.thumbnail((fit, fit))
-        if color is not None:
-            # Premultiplied scaling zeroes the color under a pixel transparent
-            # through and through; it was kept, and is what a processor that
-            # drops the alpha shows (over_white): refill it, scaled alone.
-            alpha = image.getchannel("A")
-            color.thumbnail((fit, fit))
-            image = image.convert(color.mode)
-            image.paste(color, mask=alpha.point(lambda a: 255 if a == 0 else 0))
-            image.putalpha(alpha)
         # A color key (RGB, 16-bit) no longer marks the pixels it did.
         # shortcut: Kimi-K3 loses a scaled 16-bit page's key; send keyed
         # 16-bit images through RGBA if one shows up.

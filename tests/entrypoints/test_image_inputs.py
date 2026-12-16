@@ -50,8 +50,10 @@ def _user(*parts):
     return ChatMessage(role="user", content=[*parts, QUESTION])
 
 
-def _load(*parts):
-    [message] = images.load_chat_images([{"role": "user", "content": list(parts)}])
+def _load(*parts, keep_alpha=True):
+    [message] = images.load_chat_images(
+        [{"role": "user", "content": list(parts)}], keep_alpha=keep_alpha
+    )
     return [part["image"] for part in message["content"]]
 
 
@@ -377,27 +379,29 @@ def test_a_scaled_transparent_page_reads_as_composited_first():
             assert max(abs(a - b) for a, b in pairs) <= 2, case
 
 
-@pytest.mark.parametrize(
-    "ground, read", [((40, 40, 40), (40, 40, 40)), ((0, 0, 0), (255, 255, 255))]
-)
-def test_a_scaled_page_keeps_the_color_under_its_transparency(ground, read):
-    """A keyed page at `detail: low`: where its transparent color was kept,
-    a processor that drops the alpha still reads it once scaled, as at
-    `high`; where it is zero, the page reads over white either way."""
-    from PIL import ImageDraw
-
+@pytest.mark.parametrize("ground", [(0, 128, 255), (40, 40, 40), (0, 0, 0)])
+def test_a_page_scaled_for_a_processor_that_drops_alpha_reads_as_unscaled(ground):
+    """For DeepSeek-V4.1, Qwen and MiniMax-M3 (which drop the alpha) a scaled
+    transparent page reads, through over_white, as the unscaled page read
+    and scaled: its kept color, not turned to ink under thin rules by a
+    premultiplied scaling, or white where that color is zero."""
     from atom.multimodal.media.image import over_white
 
-    page = Image.new("P", (1000, 800), 0)
-    page.putpalette([*ground, 255, 255, 255])
-    ImageDraw.Draw(page).rectangle((100, 300, 900, 500), fill=1)  # white text
+    page = Image.new("P", (100, 9000), 0)  # 0 transparent, over `ground`; 1 black
+    page.putpalette([*ground, 0, 0, 0])
+    for y in range(0, 9000, 7):
+        page.paste(1, (0, y, 100, y + 1))
     out = io.BytesIO()
     page.save(out, format="PNG", transparency=0)
-    for detail in ("low", "high"):
-        [image] = _load(_image(_data_url(out.getvalue()), detail=detail))
-        shown = over_white(image)
-        assert shown.getpixel((0, 0)) == read, detail
-        assert shown.getpixel((shown.width // 2, shown.height // 2)) == (255, 255, 255)
+    opened = Image.open(io.BytesIO(out.getvalue()))
+    for detail, fit in (("low", 512), ("high", 8192)):
+        part = _image(_data_url(out.getvalue()), detail=detail)
+        [image] = _load(part, keep_alpha=False)
+        expected = over_white(opened)
+        expected.thumbnail((fit, fit))
+        assert image.size == expected.size, detail
+        pairs = zip(over_white(image).tobytes(), expected.tobytes())
+        assert max(abs(a - b) for a, b in pairs) <= 2, detail
 
 
 def test_an_rgb_color_key_is_dropped_on_scaling():
@@ -918,6 +922,37 @@ def test_a_file_part_reaches_the_image_path(monkeypatch):
         asyncio.run(api_server.chat_completions(request, None))
     assert reached.value.detail == "reached the image path"
     assert seen == ["image_url", "text"]
+
+
+@pytest.mark.parametrize(
+    "architecture, keep_alpha",
+    [
+        ("KimiK3ForConditionalGeneration", True),
+        ("Qwen3_5ForConditionalGeneration", False),
+    ],
+)
+def test_images_keep_their_alpha_only_for_a_processor_that_reads_it(
+    monkeypatch, architecture, keep_alpha
+):
+    """The loader is told whether the builder's processor keeps the alpha,
+    so it scales an image for one that drops it as that processor reads it."""
+    from types import SimpleNamespace
+
+    seen = {}
+
+    def load(messages, **kwargs):
+        seen.update(kwargs)
+        return messages
+
+    config = SimpleNamespace(hf_config=SimpleNamespace(architectures=[architecture]))
+    monkeypatch.setattr(api_server, "load_chat_images", load)
+    monkeypatch.setattr(api_server, "_get_engine_config", lambda: config)
+    monkeypatch.setattr(api_server, "_get_multimodal_processor", lambda: object())
+    monkeypatch.setattr(
+        api_server, "prepare_multimodal_inputs", lambda *a, **k: ([], {})
+    )
+    api_server._prepare_multimodal_inputs([ChatMessage(role="user", content="hi")], {})
+    assert seen == {"keep_alpha": keep_alpha}
 
 
 def test_the_chat_api_refuses_a_server_path_before_any_work(monkeypatch):
