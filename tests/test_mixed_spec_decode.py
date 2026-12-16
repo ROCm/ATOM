@@ -126,6 +126,7 @@ def test_prepare_model_builds_and_passes_mixed_verify_metadata(monkeypatch):
         num_spec_step=K,
         is_dummy_run=False,
         next_token_ids=None,
+        has_prefill=True,
         total_tokens_num=16,
         total_tokens_num_prefill=8,
         total_tokens_num_decode=8,
@@ -178,7 +179,7 @@ def test_prepare_model_builds_and_passes_mixed_verify_metadata(monkeypatch):
     metadata = _mixed_metadata()
     runner.attn_metadata_builder = SimpleNamespace(
         step_needs_eager=lambda b: True,
-        token_graph_mixed_only=True,
+        can_start_prefill_graph=lambda b: b.is_mixed,
         prepare_query_metadata=lambda *a: {},
         consumes_device_verdict=lambda *a: False,
         settles_spec_status=lambda *a: False,

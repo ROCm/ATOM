@@ -92,7 +92,7 @@ class DPSyncResult:
     max_seqlen_q_across_dp: int | None = None
     # DP-MAX of the requests whose prompt a rank's prefill finishes this step.
     max_final_requests_across_dp: int = 0
-    any_rank_is_mixed: bool = False
+    any_rank_can_start_prefill_graph: bool = False
 
     @property
     def any_rank_has_prefill(self) -> bool:
@@ -109,7 +109,7 @@ def sync_dp_metadata(
     tbo_on: bool,
     running_tokens_per_dp_rank: np.ndarray,
     needs_eager: bool = False,
-    is_mixed: bool = False,
+    prefill_graph_eligible: bool = True,
     final_requests: int = 0,
     local_meets_min_tokens: bool = False,
     local_can_split: bool = False,
@@ -131,7 +131,7 @@ def sync_dp_metadata(
 
       row 0 : scheduled_tokens         -> scheduled_tokens_per_dp_rank
       row 1 : scheduled_bs             -> max_bs_across_dp (MAX)
-      row 2 : decode (0), pure prefill (1), or native mixed batch (2)
+      row 2 : decode (0), prefill eligible to start a graph (1), or participating prefill (2)
       row 3 : needs_eager (0/1)        -> any_rank_needs_eager (OR)
       row 4 : final_requests           -> max_final_requests_across_dp (MAX)
       row 5 : meets_min_tokens (0/1)   -> OR  -> any rank reached the min-token bar [TBO only]
@@ -174,7 +174,7 @@ def sync_dp_metadata(
     local = torch.zeros(n_fields, dtype=torch.int32, device="cpu")
     local[0] = scheduled_tokens
     local[1] = scheduled_bs
-    local[2] = 2 if is_mixed else int(is_prefill)
+    local[2] = (1 if prefill_graph_eligible else 2) if is_prefill else 0
     local[3] = 1 if needs_eager else 0
     local[4] = final_requests
     if tbo_on:
@@ -207,7 +207,7 @@ def sync_dp_metadata(
             scheduled_tokens_per_dp_rank[~idle].min(), 2 if tbo_on else 1
         )
         running_tokens_per_dp_rank[idle] = running_tokens
-        prefill = sync[2].any()
+        prefill = sync[2].max()  # Idle ranks join a peer's phase and eligibility.
         sync[2][idle] = prefill
         if tbo_on:
             sync[5][idle] = 0
@@ -239,7 +239,7 @@ def sync_dp_metadata(
         scheduled_tokens_per_dp_rank=scheduled_tokens_per_dp_rank,
         max_bs_across_dp=max_bs_across_dp,
         prefill_across_dp=tuple(bool(p) for p in phases),
-        any_rank_is_mixed=2 in phases,
+        any_rank_can_start_prefill_graph=1 in phases,
         any_rank_needs_eager=any_rank_needs_eager,
         tbo_collective_active=tbo_collective_active,
         ub_tokens_across_dp=ub_tokens_across_dp,

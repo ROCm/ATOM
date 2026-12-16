@@ -186,22 +186,6 @@ def test_prepare_mixed_calls_both_halves_with_their_real_signatures(
         1,
     )
     assert positions.tolist() == [*range(p_tokens), *range(n_d)]
-    if padding:
-        from atom.model_engine.model_runner import ModelRunner
-
-        runner = SimpleNamespace(
-            forward_vars={
-                "input_ids": SimpleNamespace(gpu=torch.ones(running)),
-                "positions": SimpleNamespace(gpu=torch.full((running,), -42)),
-            }
-        )
-        ids, model_positions = ModelRunner._padded_inputs(
-            runner,
-            SimpleNamespace(scheduled_tokens=scheduled, running_tokens=running),
-            positions,
-        )
-        assert model_positions.tolist() == [*positions.tolist(), *([0] * padding)]
-        assert ids.tolist() == [1] * scheduled + [0] * padding
     assert merged.is_mixed
     assert (merged.num_prefill_tokens, merged.num_decode_tokens) == (p_tokens, n_d)
     assert merged.cu_seqlens_q.tolist() == [0, 8, 16, 17, 18, 19]

@@ -116,8 +116,12 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
     #: The builder holding the per-request state when this one does not: a
     #: draft's, set by `ModelRunner` once every builder exists.
     state_owner = None
-    # Some recordings cover only steps with a native mixed batch on a DP rank.
-    token_graph_mixed_only = False
+    # Whether TR_HYBRID should record token graphs for the decode phase.
+    supports_decode_token_graph = True
+
+    def can_start_prefill_graph(self, batch: ScheduledBatch) -> bool:
+        """Whether this prefill can select a token bucket for its DP group."""
+        return True
 
     @abstractmethod
     def __init__(self, block_size: int) -> None:

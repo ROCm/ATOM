@@ -2256,63 +2256,57 @@ class ModelRunner:
         # geometry (hidden*dtype*layers*k), not a magic constant. Under-reserve is
         # safe: capture re-checks live free mem per bucket and skips oversized.
         hybrid_decode = self._tr_hybrid_active()
-        mixed_only = (
-            self.attn_metadata_builder.token_graph_mixed_only
+        prefill_only = (
+            not self.attn_metadata_builder.supports_decode_token_graph
             and self.attn_metadata_builder.supports_token_graph
             and not self.config.disagg_is_decode
         )
-        mixed_overhead = 0
-        if hybrid_decode or mixed_only:
-            cap_sizes = self.config.compilation_config.cudagraph_capture_sizes or [
-                self.config.max_num_seqs
-            ]
-            # Captured running_tokens shapes are bs * q. The capture loop uses
-            # full_q_len = mtp_k+1 for ANY spec-decode drafter (plain MTP or
-            # DSpark), and q=1 for non-spec. Mirror that here or the estimate
-            # under-counts Σtok by a factor of q (plain MTP q=4 -> 4x under ->
-            # pool est 8.5GB vs actual 33GB -> OOM). DSpark additionally captures
-            # multiple q-buckets, so fold its whole bucket set in.
-            if hasattr(self, "drafter"):
-                full_q = self.drafter.mtp_k + 1
-                q_buckets = self._dspark_capture_q_buckets(full_q)
+        prefill_overhead = 0
+        if hybrid_decode or prefill_only:
+            if prefill_only:
+                # FULL decode uses the activation estimate below.
+                all_shapes = sorted(self._prefill_token_graph_sizes())
             else:
-                q_buckets = [1]
+                cap_sizes = self.config.compilation_config.cudagraph_capture_sizes or [
+                    self.config.max_num_seqs
+                ]
+                # Captured running_tokens shapes are bs * q. The capture loop uses
+                # full_q_len = mtp_k+1 for ANY spec-decode drafter (plain MTP or
+                # DSpark), and q=1 for non-spec. Mirror that here or the estimate
+                # under-counts Σtok by a factor of q (plain MTP q=4 -> 4x under ->
+                # pool est 8.5GB vs actual 33GB -> OOM). DSpark additionally captures
+                # multiple q-buckets, so fold its whole bucket set in.
+                if hasattr(self, "drafter"):
+                    full_q = self.drafter.mtp_k + 1
+                    q_buckets = self._dspark_capture_q_buckets(full_q)
+                else:
+                    q_buckets = [1]
+                all_shapes = sorted({bs * q for bs in cap_sizes for q in q_buckets})
+                # Mirror the capture-loop token-budget skip: a bucket over
+                # `max_num_batched_tokens` is not schedulable and is not captured,
+                # so reserving for it would only shrink KV.
+                all_shapes = [
+                    s for s in all_shapes if s <= self.config.max_num_batched_tokens
+                ]
+                # Mirror the capture-loop DP+spec running_tokens cap (see capture_cudagraph)
+                # so the reservation only counts buckets we actually capture.
+                if self.config.parallel_config.data_parallel_size > 1 and hasattr(
+                    self, "drafter"
+                ):
+                    _dp_cap = envs.ATOM_TOKEN_GRAPH_DP_MAX_TOKENS
+                    all_shapes = [s for s in all_shapes if s <= _dp_cap]
             per_token_bytes = self._token_graph_bytes_per_token()
-            dp_size = self.config.parallel_config.data_parallel_size
             # Cap the reserved buckets at a fraction of the KV budget so a huge
             # capture list can't starve KV. Use the utilization budget (not raw
             # total) as the reference — it tracks the configured memory envelope.
             budget = self.config.gpu_memory_utilization * torch.cuda.mem_get_info()[1]
             target_reserve = 0.15 * budget
-            all_shapes = sorted({bs * q for bs in cap_sizes for q in q_buckets})
-            if mixed_only:
-                all_shapes = []  # Whole-forward decode graphs are budgeted below.
-            # Mirror the capture-loop token-budget skip: a bucket over
-            # `max_num_batched_tokens` is not schedulable and is not captured,
-            # so reserving for it would only shrink KV.
-            all_shapes = [
-                s for s in all_shapes if s <= self.config.max_num_batched_tokens
-            ]
-            # Mirror the capture-loop DP+spec running_tokens cap (see capture_cudagraph)
-            # so the reservation only counts buckets we actually capture.
-            if dp_size > 1 and hasattr(self, "drafter"):
-                _dp_cap = envs.ATOM_TOKEN_GRAPH_DP_MAX_TOKENS
-                all_shapes = [s for s in all_shapes if s <= _dp_cap]
-            if (
-                self.config.enable_mixed_prefill_decode
-                and self.attn_metadata_builder.supports_token_graph
-                and not self.config.disagg_is_decode
-            ):
-                # Prefill buckets include long prompts even under DP+spec.
-                # Widths in both sets are recorded once per phase.
-                all_shapes = sorted(all_shapes + self._prefill_token_graph_sizes())
             captured = []
             acc = 0
             for running_tokens in all_shapes:
-                if (
-                    captured
-                    and per_token_bytes * (acc + running_tokens) > target_reserve
-                ):
+                if (prefill_only or captured) and per_token_bytes * (
+                    acc + running_tokens
+                ) > target_reserve:
                     break
                 captured.append(running_tokens)
                 acc += running_tokens
@@ -2328,7 +2322,7 @@ class ModelRunner:
             )
             if hybrid_decode:
                 return overhead
-            mixed_overhead = overhead
+            prefill_overhead = overhead
         overhead = activation_bytes * 0.2
         # DSpark RAGGED captures one graph set PER q-bucket, so scale by the
         # number of captured buckets (the pool grows ~linearly with bucket
@@ -2348,7 +2342,7 @@ class ModelRunner:
                 activation_bytes / (1 << 30),
                 overhead / (1 << 30),
             )
-        return int(overhead) + mixed_overhead
+        return int(overhead) + prefill_overhead
 
     def freeze_gc_heap(self) -> int:
         """RPC target: freeze this worker's startup heap. Pauses here reached
@@ -3495,7 +3489,10 @@ class ModelRunner:
             graph_shapes=self._producer_graph_shapes(),
             tbo_decode=self.config.enable_tbo_decode,
             tbo_decode_graphs=self.tbo_decode_graphs,
-            token_graph_mixed_only=self.attn_metadata_builder.token_graph_mixed_only,
+            prefill_graph_eligible=(
+                batch.has_prefill
+                and self.attn_metadata_builder.can_start_prefill_graph(batch)
+            ),
         )
         forward_mode = self._cut_ubatches(forward_mode, batch)
         # The step's DP sync, identical on every rank, for readers after the
@@ -5057,15 +5054,12 @@ class ModelRunner:
         whole-forward graph, which the runner then does not build."""
         if self.enforce_eager:
             return False
-        # V4's mixed recording breaks at live attention. Every all-decode
-        # step still uses the native whole-forward request graph.
-        if (
-            self.config.enable_mixed_prefill_decode
-            and self.attn_metadata_builder.token_graph_mixed_only
-        ):
-            return False
         mode = getattr(self.config.compilation_config, "cudagraph_mode", None)
-        return mode is not None and mode.uses_tr_hybrid()
+        return (
+            mode is not None
+            and mode.uses_tr_hybrid()
+            and self.attn_metadata_builder.supports_decode_token_graph
+        )
 
     def _dspark_capture_q_buckets(self, full_q: int) -> list[int]:
         """DSpark query-length buckets to capture graphs for (paper Phase 2).
@@ -5147,7 +5141,7 @@ class ModelRunner:
             if len(group.ranks) > 1:
                 free = group_min(free, group.cpu_group)
         need = slope * running_tokens * 1.25 + (4 << 30)
-        if (free >> 30) < (int(need) >> 30):
+        if free < need:
             if self.rank == 0:
                 logger.info(
                     "TR_HYBRID skip running_tokens=%d: free=%.1fGB < need=%.1fGB",
@@ -5593,7 +5587,7 @@ class ModelRunner:
         # buffer, which the first recording sizes (`TokenGraph`).
         sizes = self._prefill_token_graph_sizes()
         for running_tokens in sizes:
-            if self.config.enable_mixed_prefill_decode and self._skip_token_bucket(
+            if not builder.supports_decode_token_graph and self._skip_token_bucket(
                 sp_local_len(running_tokens), prefill=True
             ):
                 continue

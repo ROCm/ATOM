@@ -108,7 +108,7 @@ def _runner(runner_module, monkeypatch, batch, *, builder_defers=False):
     )
     builder = SimpleNamespace(
         step_needs_eager=lambda b: False,
-        token_graph_mixed_only=False,
+        can_start_prefill_graph=lambda b: True,
         query_lengths=lambda *a: None,
         prepare_query_metadata=lambda *a: {},
         consumes_device_verdict=mock.Mock(return_value=builder_defers),

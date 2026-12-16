@@ -592,7 +592,15 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
     # gather / reduce-scatter is scheduled while the other ubatch computes
     # instead of waiting for the compute queue to drain.
     tbo_comm_stream_priority = -1
-    token_graph_mixed_only = True
+
+    @property
+    def supports_decode_token_graph(self) -> bool:
+        return not self.model_runner.config.enable_mixed_prefill_decode
+
+    def can_start_prefill_graph(self, batch: ScheduledBatch) -> bool:
+        # The recorded attention region supports mixed groups. A pure prefill
+        # may join a peer's replay but cannot initiate one.
+        return batch.is_mixed
 
     @property
     def supports_token_graph(self) -> bool:

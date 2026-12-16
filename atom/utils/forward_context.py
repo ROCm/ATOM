@@ -224,7 +224,7 @@ class ForwardMode:
         graph_shapes: Container[tuple[int, int]] | None = None,
         tbo_decode: bool = False,
         tbo_decode_graphs: bool = False,
-        token_graph_mixed_only: bool = False,
+        prefill_graph_eligible: bool = True,
     ) -> "ForwardMode":
         """Run the step's DP collective and settle its shape from the result.
 
@@ -256,7 +256,7 @@ class ForwardMode:
             scheduled_tokens=scheduled_tokens,
             scheduled_bs=scheduled_bs,
             is_prefill=is_prefill,
-            is_mixed=token_graph_mixed_only and batch.is_mixed,
+            prefill_graph_eligible=prefill_graph_eligible,
             tbo_on=tbo_on,
             running_tokens_per_dp_rank=running_tokens_per_dp_rank,
             needs_eager=step_needs_eager,
@@ -362,9 +362,7 @@ class ForwardMode:
             max_seqlen_q=max_seqlen_q,
         )
         token_graph = cls._pad_to_token_graph(
-            graphable and (not token_graph_mixed_only or sync.any_rank_is_mixed),
-            sync,
-            running_tokens_per_dp_rank,
+            graphable, sync, running_tokens_per_dp_rank
         )
         if token_graph:
             running_tokens = token_graph
@@ -403,7 +401,7 @@ class ForwardMode:
         still runs the decode it scheduled.
         """
         running = running_tokens_per_dp_rank
-        if not graphable or not any(sync.prefill_across_dp):
+        if not graphable or not sync.any_rank_can_start_prefill_graph:
             return 0
         group = region_graph.TokenGraph.bucket(int(running.max()), "prefill")
         if group is None:

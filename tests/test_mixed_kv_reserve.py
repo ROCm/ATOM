@@ -1456,7 +1456,7 @@ def _budgeted_runner(
     runner.attn_metadata_builder = SimpleNamespace(
         state_owner=None,
         state_transfer_slots=lambda: state_transfer_slots,
-        token_graph_mixed_only=True,
+        supports_decode_token_graph=False,
         supports_token_graph=record_mixed,
         state_transfer=lambda: (
             StateTransfer.copy("test-layout")
@@ -1518,6 +1518,23 @@ def test_mixed_profile_is_not_charged_to_graph_pools(
     assert result["num_kvcache_blocks"] == (57 if record_mixed else 60)
     assert profile.call_count == 1
     assert sum("Memory budget:" in r.message for r in caplog.records) == 1
+
+
+def test_optional_prefill_bucket_cannot_take_the_entire_kv_budget(
+    monkeypatch, runner_module
+):
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=False,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+        record_mixed=True,
+    )
+    # The estimate is 32 GiB against a 27 GiB graph reserve. A sole
+    # optional prefill width must leave the FULL-only KV capacity available.
+    runner._prefill_token_graph_sizes = lambda: [64]
+    assert runner.get_num_blocks()["num_kvcache_blocks"] == 60
 
 
 def test_get_num_blocks_checks_the_connector_reserve_on_the_agreed_free(
