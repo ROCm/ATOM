@@ -181,6 +181,19 @@ def test_imaged_tool_results_take_the_order_the_template_renders():
     def dropping(_messages):
         return ""
 
+    def merging(messages):  # DeepSeek-V4.1: a turn's user text first, then results
+        users = [m for m in messages[1:] if m.role == "user"]
+        return (
+            sorting(messages[:1] + users)
+            + "".join(m.content for m in users if isinstance(m.content, str))
+            + sorting([m for m in messages if m.role == "tool"])
+        )
+
+    shown = ChatMessage(role="user", content=[_image(PNG), QUESTION])
+    assert order(
+        turn, result("b", _image(PNG)), shown, result("a"), render=merging
+    ) == ["assistant", "a", "user", "b"]
+
     for render in (failing, dropping):  # left as sent
         assert order(*swapped, render=render) == ["assistant", "b", "a"]
 
