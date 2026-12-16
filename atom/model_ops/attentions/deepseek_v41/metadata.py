@@ -87,15 +87,19 @@ class BatchStep:
     # Keep this across begin_forward: only its live views depend on the step.
     prefill_window_staging: torch.Tensor | None = None
     # A bounded-replay forward's `ReplayPlan` (`models.deepseek_v41.
-    # bounded_replay`): the rows its decoder ran on, for what else reads the
-    # decoder's rows after it (the DSpark draft's window). None where the
-    # forward did not replay.
+    # bounded_replay`): the rows its decoder ran on (`decoder_step`). None
+    # where the forward did not replay.
     replay: object | None = None
     # The `ReplayPlan` a replaying prefill's decoder would run, as the backend
     # published it (`DeepseekV41MetadataBuilder._publish_decoder`): one set of
     # addresses for every such step. None where no replay can run.
     decoder: object | None = None
+    # The forward's standalone indexer (`deepseek_v41.mono.indexer.MonoIndexer`)
+    # where it serves this step's selecting layers, set for that forward by the
+    # wrapper that routed the step (`MonoIndexerModel`); None: the native one.
+    indexer: object | None = None
     indptrs: dict[int, tuple] = field(default_factory=dict)
+    tail_plans: dict | None = None
     # A8W4 separates CSA/SWA even when the same step also uses the BF16
     # adapter (for example, an ASM query shape outside its supported range).
     a8w4_indptrs: dict[int, tuple] = field(default_factory=dict)
@@ -180,6 +184,14 @@ class BatchStep:
     @property
     def running_tokens(self):
         return self.positions.numel()
+
+    @property
+    def decoder_step(self) -> "BatchStep":
+        """The step the decoder's layers ran this forward: a bounded replay's
+        tail, else this step. Its requests' rows (``[0, scheduled_tokens)``)
+        are the rows those layers' DSpark taps hold, which the draft's window
+        takes after the forward."""
+        return self if self.replay is None else self.replay.tail
 
     @property
     def scheduled_bs(self):

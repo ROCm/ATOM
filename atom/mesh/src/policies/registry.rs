@@ -207,6 +207,15 @@ impl PolicyRegistry {
 
     /// Create a policy from a type string (delegates to PolicyFactory)
     fn create_policy_from_type(&self, policy_type: &str) -> Arc<dyn LoadBalancingPolicy> {
+        // A worker's policy label places a regular pool.
+        let (pools, why) = crate::config::policy_pools(policy_type);
+        if !pools.contains(&"regular") {
+            warn!(
+                "Policy '{}' {why}; a worker label cannot select it, using default",
+                policy_type
+            );
+            return Arc::clone(&self.default_policy);
+        }
         PolicyFactory::create_by_name(policy_type).unwrap_or_else(|| {
             warn!("Unknown policy type '{}', using default", policy_type);
             Arc::clone(&self.default_policy)
@@ -264,42 +273,54 @@ impl PolicyRegistry {
 
     /// Get the prefill policy for PD mode, or default if not set (lock-free)
     pub fn get_prefill_policy(&self) -> Arc<dyn LoadBalancingPolicy> {
-        self.prefill_policy
-            .get()
-            .map(Arc::clone)
-            .unwrap_or_else(|| self.get_default_policy())
+        self.policy_for(&WorkerType::Prefill {
+            bootstrap_port: None,
+        })
     }
 
     /// Get the decode policy for PD mode, or default if not set (lock-free)
     pub fn get_decode_policy(&self) -> Arc<dyn LoadBalancingPolicy> {
-        self.decode_policy
-            .get()
-            .map(Arc::clone)
-            .unwrap_or_else(|| self.get_default_policy())
+        self.policy_for(&WorkerType::Decode)
     }
 
     /// Get the encode policy for PD mode, or default if not set (lock-free)
     pub fn get_encode_policy(&self) -> Arc<dyn LoadBalancingPolicy> {
-        self.encode_policy
-            .get()
+        self.policy_for(&WorkerType::Encode)
+    }
+
+    /// The policy that selects a worker of `worker_type`: its PD pool's when set,
+    /// else the default (lock-free)
+    pub fn policy_for(&self, worker_type: &WorkerType) -> Arc<dyn LoadBalancingPolicy> {
+        self.pd_slot(worker_type)
+            .and_then(|slot| slot.get())
             .map(Arc::clone)
             .unwrap_or_else(|| self.get_default_policy())
+    }
+
+    /// The slot of a PD pool's policy; a regular worker has none
+    fn pd_slot(&self, worker_type: &WorkerType) -> Option<&OnceLock<Arc<dyn LoadBalancingPolicy>>> {
+        match worker_type {
+            WorkerType::Prefill { .. } => Some(&*self.prefill_policy),
+            WorkerType::Decode => Some(&*self.decode_policy),
+            WorkerType::Encode => Some(&*self.encode_policy),
+            WorkerType::Regular => None,
+        }
     }
 
     /// Each PD pool with the policy set for it: prefill, decode, then encode (lock-free)
     fn pd_policies(&self) -> impl Iterator<Item = (WorkerType, &Arc<dyn LoadBalancingPolicy>)> {
         [
-            (
-                WorkerType::Prefill {
-                    bootstrap_port: None,
-                },
-                &self.prefill_policy,
-            ),
-            (WorkerType::Decode, &self.decode_policy),
-            (WorkerType::Encode, &self.encode_policy),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+            WorkerType::Decode,
+            WorkerType::Encode,
         ]
         .into_iter()
-        .filter_map(|(pool, policy)| Some((pool, policy.get()?)))
+        .filter_map(|pool| {
+            let policy = self.pd_slot(&pool)?.get()?;
+            Some((pool, policy))
+        })
     }
 
     /// Get all PowerOfTwo policies that need load updates (lock-free)
@@ -602,6 +623,19 @@ mod tests {
         // Unknown policy type should fall back to default
         let policy = registry.on_worker_added("model", Some("nonexistent_policy"));
         assert_eq!(policy.name(), "round_robin"); // Falls back to default
+    }
+
+    #[tokio::test]
+    async fn a_label_for_a_policy_that_cannot_place_regular_uses_the_default() {
+        let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        assert_eq!(
+            registry.on_worker_added("m1", Some("least_load")).name(),
+            "round_robin"
+        );
+        assert_eq!(
+            registry.on_worker_added("m2", Some("agentic")).name(),
+            "agentic"
+        );
     }
 
     use crate::policies::CacheAwareConfig;

@@ -13,13 +13,33 @@ import inspect
 from dataclasses import dataclass
 
 
-def _python_params(fn) -> tuple[str, ...]:
-    """Parameter names of a ``@flyc.kernel`` / ``@flyc.jit`` object's Python
+def python_signature(fn) -> inspect.Signature:
+    """The signature of a ``@flyc.kernel`` / ``@flyc.jit`` object's Python
     function (FlyDSL keeps it as ``_func`` / ``func``)."""
     py = getattr(fn, "func", None) or getattr(fn, "_func", None)
     if py is None:
         raise TypeError(f"no Python function behind {fn!r}")
-    return tuple(inspect.signature(py).parameters)
+    return inspect.signature(py)
+
+
+def kernarg_fields(signature: inspect.Signature) -> dict[str, tuple[int, bool]]:
+    """Each parameter's (byte offset in the kernel's argument segment, wide):
+    from its annotation, an ``Int64`` 8 bytes (wide), an ``Int32`` 4, each
+    aligned to its size, in order (``kernargs.kernarg_load``)."""
+    out, at = {}, 0
+    for name, param in signature.parameters.items():
+        size = {"Int64": 8, "Int32": 4}[
+            getattr(param.annotation, "__name__", param.annotation)
+        ]
+        at = -(-at // size) * size
+        out[name] = (at, size == 8)
+        at += size
+    return out
+
+
+def _python_params(fn) -> tuple[str, ...]:
+    """Parameter names of ``python_signature``'s."""
+    return tuple(python_signature(fn).parameters)
 
 
 @dataclass(frozen=True)

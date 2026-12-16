@@ -743,6 +743,7 @@ def dspark_markov_block_argmax_tp(
     tp_group,
     packed: torch.Tensor,
     use_custom: bool = True,
+    persistent=None,
 ) -> None:
     """The greedy Markov block over a TP-sharded vocab: ``out[:, k]`` is
     `dspark_markov_argmax_tp` of position ``k`` chained from ``anchor_ids``,
@@ -762,6 +763,9 @@ def dspark_markov_block_argmax_tp(
         out:         [B, T] int32 or int64, where the ids land.
         packed:      `markov_block_packed(T, max_rows)`, kept across blocks;
                      only the atomic fold reads it.
+        persistent:  a `dspark_markov_persistent.MarkovPersistent` of the
+                     group, or None: where it fits the block, the whole block
+                     is its one launch per rank (the same ids).
 
     No ``W1[prev]`` rows come back: a confidence head needs the per-position
     `dspark_markov_argmax_tp` with ``embed_out``, which is why DeepSeek-V4.1's
@@ -769,6 +773,9 @@ def dspark_markov_block_argmax_tp(
     """
     num_rows, num_draft, _ = base_logits.shape
     if num_rows == 0:
+        return
+    if persistent is not None and persistent.fits(base_logits, markov_w2):
+        persistent.run(base_logits, anchor_ids, markov_w1, markov_w2, out, vocab_start)
         return
     if markov_atomic_fits(num_rows):
         _markov_block_atomic(

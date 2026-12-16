@@ -21,9 +21,9 @@ from atom.mono.device.ops import (
     CM_SYS,
     ballot,
     launcher,
-    load_ptr64,
     rsrc,
 )
+from atom.mono.device.ranks import peer_bases
 from atom.mono.dsa_indexer.build import local_step_symbol
 from atom.mono.dsa_indexer.kernel import scratch_layout
 from atom.mono.dsa_indexer.selection_plan import SHORT_VERIFY_CTX, short_flag_count
@@ -75,8 +75,9 @@ def build(rows, qlen, world, compact, debug=False):
         local = ballot(large) == 0
         first, stride = bid * THREADS + tid, BLOCKS * THREADS
         if ~local:
+            bases = peer_bases(peers, world)
             epoch = _ld64(rsrc(state), EPOCH) + 1
-            _zero(load_ptr64(peers, rank), peer_size, first, stride, CM_SYS)
+            _zero(bases[rank], peer_size, first, stride, CM_SYS)
             rocdl.s_waitcnt(vmcnt=0)
             gpu.barrier()
             if (bid != 0) & (tid == 0):
@@ -89,7 +90,7 @@ def build(rows, qlen, world, compact, debug=False):
             if (bid == 0) & (tid < 64):
                 # every such step zeroed the peer data above
                 fence_step(
-                    peers, peer_size, rank, state, epoch, world, debug, zeroed=True
+                    bases, peer_size, rank, state, epoch, world, debug, zeroed=True
                 )
         if local:
             _zero(scratch, fx.Int64(prefix), first, stride)

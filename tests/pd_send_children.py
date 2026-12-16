@@ -41,7 +41,7 @@ def echo(spec, from_stage, to_stage):
             return
 
 
-def _block(spec):
+def _block(spec, *_):
     with open(os.environ[MARKER], "w") as f:
         f.write(str(os.getpid()))
     time.sleep(600)

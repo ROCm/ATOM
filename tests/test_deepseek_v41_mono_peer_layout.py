@@ -13,8 +13,6 @@ from types import SimpleNamespace
 import pytest
 from aiter_stub import _drop, atom_without_aiter
 
-pytest.importorskip("flydsl")
-
 # (tp, ep, moe_tp): TP2 / TP4 / TP8, TP8 with expert parallel, DEP4 / DEP8
 # expert parallel and with the MoE TP over the DP ranks
 DEPLOYMENTS = [

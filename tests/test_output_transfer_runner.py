@@ -103,6 +103,7 @@ def test_postprocess_submits_prefill_or_final_broadcast_counts(
         drafter=SimpleNamespace(lossless=None),
         forward_done_event=mock.Mock(),
         _served=None,
+        _settle_outputs=None,
         structured_output=None,
         _pp_last_async_out=False,
     )
@@ -180,6 +181,7 @@ def test_a_filtered_batch_reaches_one_law_for_every_draw(
         rejection_sampler=SimpleNamespace(forward=mock.Mock(side_effect=_Reached)),
         drafter=drafter,
         _served=None,
+        _settle_outputs=None,
         structured_output=None,
     )
     runner.sampler.sample_verification_tokens = mock.Mock(

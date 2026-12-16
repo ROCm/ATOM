@@ -17,7 +17,7 @@ import weakref
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
-from threading import Event, Lock, RLock, Thread, local
+from threading import TIMEOUT_MAX, Event, Lock, RLock, Thread, local
 from typing import Any
 
 import zmq
@@ -44,6 +44,7 @@ from atom.model_engine.dp_routing.policies import (
     SessionPolicy,
     ShareCachePolicy,
 )
+from atom.model_engine.dp_routing.prefix_owner import session_policy
 from atom.model_engine.dp_routing.prefix_spread import PrefixSpreadRouter
 from atom.model_engine.dp_routing.route import (
     PREFIX_LABELS,
@@ -61,15 +62,17 @@ from atom.model_engine.dp_routing.topology import (
 )
 from atom.model_engine.engine_core_protocol import EngineCoreRequestType
 from atom.model_engine.engine_utility import (
+    DRAIN_EXCLUSIVE_UTILITY_CMDS,
     FIRE_AND_FORGET_UTILITY_CMDS,
     PAUSE_GENERATION_CMD,
     RECEIVE_WEIGHTS_RDMA_CMD,
+    RESUME_GENERATION_CMD,
     WEIGHT_UPDATE_UTILITY_CMDS,
     completes_weight_sync,
     kv_change,
 )
 from atom.model_engine.prefix_hash import hash_block_size_for, take_shipped_chains
-from atom.model_engine.request import RequestOutput
+from atom.model_engine.request import RequestOutput, server_abort
 from atom.model_engine.sequence import Sequence
 from atom.observability import tracing
 from atom.structured_output import is_structured
@@ -192,18 +195,20 @@ def kv_event_sources(config) -> dict[str, dict[str, Any]]:
     """Where each engine on this node publishes KV events (`/kv_event_sources`),
     keyed by the global DP rank its publisher binds for: the endpoint after the
     per-rank offset (a wildcard host stays a wildcard), the topic, the tokens
-    per hashed block, the replay endpoint, offset alike, when replay is on, and
-    the Mooncake Store the ranks offload to, if any. Empty with events off or
-    the null publisher."""
+    per hashed block, the replay endpoint, offset alike, when replay is on, the
+    Mooncake Store the ranks offload to, if any, and the shared UMBP pool their
+    blocks live in, if any. Empty with events off or the null publisher."""
     events = config.kv_events_config
     if not events.enable or events.publisher == "null":
         return {}
     from atom.kv_transfer.offload.report import offload_report
+    from atom.kv_transfer.pool.umbp.report import kv_pool_report
 
     block_size = hash_block_size_for(
         config.kv_cache_block_size, config.decode_context_parallel_size
     )
     offload = offload_report(config)
+    kv_pool = kv_pool_report(config)
     sources = {}
     for rank, _ in iter_dp_rank_assignments(config):
         source = {
@@ -215,6 +220,8 @@ def kv_event_sources(config) -> dict[str, dict[str, Any]]:
             source["replay_endpoint"] = offset_endpoint(events.replay_endpoint, rank)
         if offload is not None:
             source["offload"] = offload
+        if kv_pool is not None:
+            source["kv_pool"] = kv_pool
         sources[str(rank)] = source
     return sources
 
@@ -296,6 +303,19 @@ def engine_config(
     return rank_config
 
 
+def launch_ranks(config: Config) -> list[tuple[int, Config]]:
+    """(rank, its engine's Config) of every rank process a launch runs on
+    this node, in the order CoreManager lays them out. Rewrites ``config``
+    as that does (DP attention): give it a copy to keep."""
+    engines = layout_engines(config)
+    span = config.tp_world_size * config.pcp_group_size
+    return [
+        (rank, engine_config(config, dp, local))
+        for dp, local in engines
+        for rank in range(span)
+    ]
+
+
 def _add_frame(seqs: list[Sequence]) -> bytes:
     """An ADD request for an engine that admits `seqs` with a BlockManager:
     their shipped prompt chains, if any, ride third (`take_shipped_chains`)."""
@@ -313,6 +333,9 @@ class CoreManager:
     _bp_depth = 0
     # No prefix router, and so no backlog ledger, unless __init__ builds one.
     _prefix_router = None
+    # What `_get_dp_policy` builds its session policy with; chosen at startup
+    # (`dp_routing/prefix_owner.py`).
+    _session_policy = SessionPolicy
     _backlog = None
     # No session moves unless a pool-sharing connector sets a margin.
     _session_migrate_margin = None
@@ -323,6 +346,8 @@ class CoreManager:
     # `add_request` records the dispatched DP rank on each request
     # (`Sequence.pd_routed_dp_rank`), which ATOM_PD_EARLY_HANDOFF relies on.
     reports_dp_rank = True
+    # `drained()` is defined for single-stage serving, not the P/D pair.
+    supports_drain = True
 
     def _init_shared_state(
         self,
@@ -368,6 +393,11 @@ class CoreManager:
         # position on a shared queue, where a late or unasked-for reply became
         # the next caller's answer.
         self._rpc_router = RpcResponseRouter()
+        # One drain at a time (`drained()`): held across close, poll, body, and resume.
+        self._drain_lock = Lock()
+        # One `dp_sync` command at a time (`broadcast_utility_command_sync`): each DP
+        # engine holds one, and every engine must hold the same.
+        self._dp_sync_lock = Lock()
         self.structured_request_prepare = None
         # Held across every bucket plus FINISH/abort. RLock lets the sender's
         # outer session call the same synchronous command method per bucket.
@@ -450,6 +480,13 @@ class CoreManager:
         # lockstep step time the request adds). Created only when
         # this manager actually routes between eligible DP ranks.
         self._prefix_router = self._build_prefix_router(config)
+        self._session_policy = session_policy(
+            config,
+            session_affinity=self._dp_session_affinity_enabled,
+            routable_engines=self._routable_engine_count,
+            load_reqs=lambda: self._rank_reqs,
+            label=label,
+        )
         sharing = KVConnectorFactory.pool_sharing(config)
         self._session_migrate_margin = (
             sharing.get("session_migrate_margin") if sharing else None
@@ -584,6 +621,7 @@ class CoreManager:
     def __init__(self, config: Config):
         pp_size = config.pipeline_parallel_size
         self.pp_size = pp_size
+        self._pd = disaggregated_kv_role(config) is not None  # a P/D connector node
         pc = config.parallel_config
         multinode = pc.is_multinode_dp
         if multinode and pp_size > 1:
@@ -988,7 +1026,9 @@ class CoreManager:
                         # is ever built for them. An online client is still
                         # holding a callback and would wait forever, so the
                         # terminal output it is owed has to be raised here.
-                        # Anything already delivered through STREAM has had its
+                        # A request the server ended itself (`server_abort`)
+                        # may have streamed, and gets its terminal output here
+                        # too. Anything else delivered through STREAM has had its
                         # callback popped by then (STREAM is enqueued ahead of
                         # the finished-seq list and this socket is FIFO), so a
                         # normal completion finds nothing to do below.
@@ -1798,7 +1838,7 @@ class CoreManager:
                 # along: the ranks share their pools, and a margin was set.
                 margin = self._session_migrate_margin
                 migrate = margin is not None
-                policy = SessionPolicy(
+                policy = self._session_policy(
                     self._select_dp_rank_locked,
                     self._select_new_session_rank_locked,
                     self._dp_session_owners,
@@ -1862,11 +1902,12 @@ class CoreManager:
         self._seq_load[seq.id] = (dp_rank, req_cost, tok_cost)
 
     def _deliver_terminal_output(self, seq) -> bool:
-        """Give an online client the terminal output for a seq that never streamed.
+        """Give an online client the terminal output no STREAM chunk carried.
 
         A sequence the scheduler rejected before it ran produced no tokens and
-        no STREAM chunk, so nothing has answered the client yet. Synthesises the
-        finished `RequestOutput` the normal path would have built in
+        no STREAM chunk, so nothing has answered the client yet; one the server
+        ended itself (`server_abort`) may have streamed, and ends here too.
+        Synthesises the finished `RequestOutput` the normal path would have built in
         `postprocess`, carrying `leave_reason` as the finish reason so the
         response says why it ended rather than closing empty.
 
@@ -1898,9 +1939,12 @@ class CoreManager:
                 exc_info=True,
             )
             return False
-        logger.info(
-            "%s: seq %s returned without running: %s", self.label, seq.id, reason
-        )
+        # A stop counts the ones it ends; those a closed stop ends later, as
+        # they come, are not logged.
+        if server_abort(reason) is None:
+            logger.info(
+                "%s: seq %s returned without running: %s", self.label, seq.id, reason
+            )
         return True
 
     # Two releases. `_release_load` undoes a seq's per-rank charge only;
@@ -2276,10 +2320,32 @@ class CoreManager:
                 f"finishes or aborts them"
             )
 
+    def _refuse_unowned_drain_cmd(self, cmd: str, args: dict, dispatch_token) -> None:
+        """``mode="drain"`` closes and reopens admission: only `drained()`, whose round
+        trips carry the dispatch token, pairs the two."""
+        if (
+            cmd in (PAUSE_GENERATION_CMD, RESUME_GENERATION_CMD)
+            and args.get("mode") == "drain"
+            and dispatch_token is not self._weight_sync_dispatch_token
+        ):
+            raise ValueError(
+                f"{self.label}: {cmd}(mode='drain') is only used "
+                f"through CoreManager.drained()"
+            )
+
     def broadcast_utility_command(
         self, cmd: str, *, _dispatch_token=None, _ranks=None, **kwargs
     ):
         self._refuse_unowned_weight_sync_cmd(cmd, _dispatch_token)
+        self._refuse_unowned_drain_cmd(cmd, kwargs, _dispatch_token)
+        if (
+            kwargs.get("dp_sync")
+            and _dispatch_token is not self._weight_sync_dispatch_token
+        ):
+            raise ValueError(
+                f"{cmd!r} with dp_sync goes through broadcast_utility_command_sync "
+                "(it names the command and bounds it, one at a time)"
+            )
         payload = {"cmd": cmd, **kwargs}
         # Serialize once and reuse for all ranks (optimization: avoid repeated pickle.dumps)
         serialized_payload = pickle.dumps((EngineCoreRequestType.UTILITY, payload))
@@ -2352,6 +2418,10 @@ class CoreManager:
         """Run *cmd* on every engine and return their replies in DP order.
 
         Raises if an engine reports an error or does not answer in time.
+
+        ``dp_sync=True``: every DP engine holds the command until all do and then runs
+        it in the same round of its loop, for a command that runs collectives across
+        the DP engines. Not for weight updates or KV changes.
         """
         owns_sync = getattr(self._weight_sync_context, "active", False)
         if cmd == FINISH_WEIGHT_SYNC_CMD:
@@ -2382,6 +2452,44 @@ class CoreManager:
                 f"answers, so waiting on it could only time out. Send it with "
                 f"broadcast_utility_command instead."
             )
+        # No token: a caller of this method is not `drained()`.
+        self._refuse_unowned_drain_cmd(cmd, kwargs, None)
+        if "_ranks" in kwargs:
+            raise ValueError(f"{self.label}: {cmd!r} goes to every engine")
+        if self._drain_lock.locked() and cmd in DRAIN_EXCLUSIVE_UTILITY_CMDS:
+            raise RuntimeError(f"{self.label}: cannot run {cmd!r}: a drain is active")
+        if kwargs.get("dp_sync"):
+            if cmd in WEIGHT_UPDATE_UTILITY_CMDS:
+                raise ValueError(
+                    f"{self.label}: dp_sync=True is not supported for weight update {cmd!r}"
+                )
+            if kv_change(cmd, kwargs) is not None:
+                raise ValueError(
+                    f"{self.label}: dp_sync=True is not supported for KV-changing {cmd!r}"
+                )
+            timeout = checked_timeout(timeout)
+            if timeout <= 0:
+                raise ValueError(f"{self.label}: dp_sync needs a timeout above 0")
+            # The next dp_sync command waits for this one to end or time out, within
+            # its own timeout. A wait that uses it up raises RuntimeError, before
+            # anything is sent: only an engine that was sent the command and did not
+            # answer is a TimeoutError.
+            wait_start = time.monotonic()
+            acquire_timeout = min(max(timeout, 0.0), TIMEOUT_MAX)
+            if not self._dp_sync_lock.acquire(timeout=acquire_timeout):
+                raise RuntimeError(
+                    f"{self.label}: timed out waiting for previous dp_sync command"
+                )
+            try:
+                remaining = timeout - (time.monotonic() - wait_start)
+                if remaining <= 0:
+                    raise RuntimeError(
+                        f"{self.label}: no timeout budget left after waiting for "
+                        f"previous dp_sync command"
+                    )
+                return self._broadcast_and_wait(cmd, remaining, **kwargs)
+            finally:
+                self._dp_sync_lock.release()
         if cmd in WEIGHT_UPDATE_UTILITY_CMDS:
             self._refuse_what_an_engine_cannot_take(cmd, owns_sync)
             # Re-entrant, so the weight_sync_session() a bucket belongs to
@@ -2389,6 +2497,81 @@ class CoreManager:
             with self._weight_sync_lock:
                 return self._sync_weight_update(cmd, timeout, owns_sync, kwargs)
         return self._broadcast_and_wait(cmd, timeout, **kwargs)
+
+    @contextmanager
+    def drained(self, timeout: float = 300.0):
+        """Run the body with every engine drained: the running requests have finished and the
+        ones that arrive meanwhile wait (held, not rejected) until the scope ends, on exit or
+        exception. Raises ``RuntimeError`` when a drain is active, the deployment is P/D or
+        pipeline parallel (not supported), or an engine is held (paused, weights offloaded,
+        a weight sync), and ``TimeoutError`` at *timeout*: admission is open again on every
+        engine that had closed it. If the resume itself fails (an engine does not answer),
+        that is what is raised, and the engines it did not reach keep admission closed
+        until the next ``drained()`` scope ends.
+        """
+        if not self.supports_drain or self.pp_size > 1 or self._pd:
+            raise RuntimeError(f"{self.label}: a drain needs neither P/D nor PP")
+        if not self._drain_lock.acquire(blocking=False):
+            raise RuntimeError(f"{self.label}: a drain is already active")
+        deadline = time.monotonic() + timeout
+        # Every engine that ever accepted `mode="drain"` on any poll: reopened on exit
+        # even if a later poll is refused (e.g. a keep pause or weight sync arrived mid-drain).
+        closed: set[int] = set()
+        total_engines: int | None = None
+        unknown = False
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                # ``mode="drain"`` is idempotent: sending it again asks whether they have
+                # drained. Floor the per-poll RPC timeout so a near-deadline poll does not
+                # masquerade as a transport hang ("no reply from DP rank"). Mark `unknown`
+                # before sending so even KeyboardInterrupt mid-poll reopens every rank.
+                unknown = True
+                replies = self._broadcast_and_wait(
+                    PAUSE_GENERATION_CMD,
+                    max(remaining, 1.0),
+                    mode="drain",
+                )
+                unknown = False
+                total_engines = len(replies)
+                closed.update(i for i, r in enumerate(replies) if "refused" not in r)
+                refused = [r["refused"] for r in replies if "refused" in r]
+                if refused:
+                    raise RuntimeError(f"{self.label}: {refused[0]}")
+                if all(r["drained"] for r in replies):
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"{self.label}: the running requests did not finish"
+                    )
+                time.sleep(min(0.05, remaining))
+            yield
+        finally:
+            try:
+                if unknown or closed:
+                    ranks = (
+                        None
+                        if unknown
+                        or (total_engines is not None and len(closed) == total_engines)
+                        else sorted(closed)
+                    )
+                    try:
+                        self._broadcast_and_wait(
+                            RESUME_GENERATION_CMD,
+                            300.0,
+                            mode="drain",
+                            _ranks=ranks,
+                        )
+                    except BaseException:
+                        logger.error(
+                            f"{self.label}: the drain's resume failed on engines "
+                            f"{'(all)' if ranks is None else ranks}: admission may "
+                            f"still be closed there (a later drained() scope reopens it)"
+                        )
+                        raise
+            finally:
+                self._drain_lock.release()
 
     def _refuse_what_an_engine_cannot_take(self, cmd: str, in_session: bool) -> None:
         """Refuse a reload some engine's runners cannot take, before any
@@ -2453,12 +2636,15 @@ class CoreManager:
             return [range(1), range(1, engine_count)]
         return [range(engine_count)]
 
-    def _broadcast_and_wait(self, cmd: str, timeout: float, **kwargs):
+    def _broadcast_and_wait(
+        self, cmd: str, timeout: float, _ranks: list[int] | None = None, **kwargs
+    ):
         """The round trip behind broadcast_utility_command_sync, unchecked.
 
         That method has already refused what its caller may not send, and for
         an update has taken the session lock and named the update's sync. The
-        only other caller is the FINISH below, which runs under that lock.
+        other callers are the FINISH below, which runs under that lock, and
+        `drained()`, whose pause and resume name the engines (*_ranks*).
         """
         timeout = checked_timeout(timeout)
         request_id = uuid.uuid4().hex
@@ -2468,7 +2654,7 @@ class CoreManager:
         sent: list[int] = []
         unsent: list[int] = []
         with self._rpc_router.register(request_id) as replies:
-            phases = self._utility_phases(cmd, kwargs)
+            phases = self._utility_phases(cmd, kwargs) if _ranks is None else [_ranks]
             for index, ranks in enumerate(phases):
                 if sent and time.monotonic() >= deadline:
                     # The phase before answered, but past the deadline: the
@@ -2541,7 +2727,8 @@ class CoreManager:
             raise RuntimeError(
                 f"{self.label}: utility command {cmd!r} failed on {len(failed)} "
                 f"of {len(responses)} engine(s): "
-                + "; ".join(str(r["error"]) for r in failed)
+                # What several engines say alike is said once.
+                + "; ".join(dict.fromkeys(str(r["error"]) for r in failed))
             )
         if completes_weight_sync(cmd, kwargs):
             try:
@@ -2703,6 +2890,7 @@ class DisaggCoreManager(CoreManager):
 
     # Its `add_request` fans out to both halves and records no DP rank.
     reports_dp_rank = False
+    supports_drain = False
 
     def _build_prefix_router(self, config) -> None:
         """The prefill/decode pair fans out requests; neither engine is a DP target."""

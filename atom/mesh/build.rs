@@ -54,7 +54,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=Cargo.toml");
 
     // Set version info environment variables
-    let version = read_cargo_version().unwrap_or_else(|_| DEFAULT_VERSION.to_string());
+    // A wheel build names the version it is published as, which for a build
+    // between releases is not Cargo.toml's (`0.2.0.dev202612070701`).
+    println!("cargo:rerun-if-env-changed=ATOMESH_RELEASE_VERSION");
+    let version = std::env::var("ATOMESH_RELEASE_VERSION")
+        .ok()
+        .filter(|version| !version.is_empty())
+        .or_else(|| read_cargo_version().ok())
+        .unwrap_or_else(|| DEFAULT_VERSION.to_string());
     let target = std::env::var("TARGET").unwrap_or_else(|_| get_rustc_host().unwrap_or_default());
     let profile = std::env::var("PROFILE").unwrap_or_default();
 

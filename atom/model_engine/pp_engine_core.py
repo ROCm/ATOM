@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # Pipeline-parallel EngineCore: one per PP stage.
 # Head (stage 0) owns the Scheduler; downstream stages are stateless executors.
 # Hidden states move over NCCL (pp_comm.py) or HIP IPC (pp_ipc.py); batch
@@ -43,6 +45,9 @@ def pp_max_inflight(pp_size: int, ipc_boundary: bool = False) -> int:
 
 
 class PPEngineCoreProc(EngineCore):
+    # Its own stage loops run no step hooks.
+    runs_step_hooks = False
+
     def __init__(self, config, input_address, output_address):
         pc = config.parallel_config
         self.pp_rank = pc.pipeline_parallel_rank

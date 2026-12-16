@@ -30,6 +30,7 @@ use self::{events::EventRegistry, py_bridge::BridgeDispatcher};
 use crate::{
     app_context::AppContext,
     core::{
+        model_profile::ModelProfile,
         placement::{
             traits::PdPlanner,
             types::{PlacementError, PlacementPlan, RequestDescriptor},
@@ -44,16 +45,17 @@ use crate::{
         generate::GenerateRequest,
     },
     routers::{
+        atom_worker::{session_ids, unserved},
         comm::error::{self, IngressError},
         grpc::{
             completion_adapter::{
                 completion_to_generate, wrap_generate_response_as_completion,
                 wrap_streaming_generate_as_completion,
             },
-            pipeline::{AtomOutput, Pipeline},
+            pipeline::Pipeline,
         },
         ingress::InferenceEnvelope,
-        prepare::{generation_payload::GenerationPayload, inference::ParsedInference},
+        prepare::inference::ParsedInference,
         RouterTrait,
     },
 };
@@ -141,53 +143,6 @@ pub(crate) struct RequestExtras {
     /// The chat's body as JSON, for `TokenBridge.submit` to check its tool
     /// calls against the grammar (`checks_tool_call_grammar`).
     pub chat_json: Option<String>,
-}
-
-/// The session headers, in the OpenAI server's order of preference.
-const SESSION_HEADERS: [&str; 3] = ["x-dynamo-session-id", "x-session-id", "x-correlation-id"];
-const PARENT_SESSION_HEADER: &str = "x-dynamo-parent-session-id";
-
-/// A request's DP session and parent session ids from its headers.
-pub(crate) fn session_ids(headers: &HeaderMap) -> (Option<String>, Option<String>) {
-    let header = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .filter(|v| !v.is_empty())
-            .map(str::to_string)
-    };
-    (
-        SESSION_HEADERS.iter().find_map(|name| header(name)),
-        header(PARENT_SESSION_HEADER),
-    )
-}
-
-/// Why an ATOM worker cannot serve `payload`, over the bridge or gRPC alike, rather
-/// than drop what it asks for.
-pub(crate) fn unserved(payload: &GenerationPayload) -> Option<&'static str> {
-    let logprob = &payload.logprob;
-    let refused = [
-        (
-            logprob.return_logprob
-                || logprob.logprob_start_len >= 0
-                || logprob.top_logprobs_num > 0
-                || !logprob.token_ids_logprob.is_empty(),
-            "logprobs are not served by ATOM workers yet",
-        ),
-        (
-            (payload.stop.stop_token_ids.as_ref()).is_some_and(|ids| !ids.is_empty()),
-            "stop_token_ids is not supported by ATOM workers",
-        ),
-        (
-            payload.tool_constraints.is_some(),
-            "tool_choice that constrains the output is not supported by ATOM workers yet",
-        ),
-        (
-            payload.return_hidden_states,
-            "return_hidden_states is not supported by ATOM workers",
-        ),
-    ];
-    (refused.into_iter()).find_map(|(refuse, reason)| refuse.then_some(reason))
 }
 
 impl RequestExtras {
@@ -291,6 +246,10 @@ impl AtomBridgeRouter {
                 .model_id(runtime.served_model_name.clone())
                 .build(),
         );
+        // The served model's profile, which no worker registers: read as ATOM's servers read it.
+        let profile = ModelProfile::bridge(ctx, runtime.end_token_ids.clone());
+        ctx.model_profiles
+            .insert(&runtime.served_model_name, profile);
         let pipeline = Pipeline::with_injected(
             Arc::new(LocalPlanner { worker }),
             Arc::new(BridgeDispatcher::new(
@@ -298,8 +257,7 @@ impl AtomBridgeRouter {
                 Arc::clone(&runtime.registry),
             )),
             metrics_labels::BACKEND_REGULAR,
-        )
-        .reading_output_as_atom(AtomOutput::new(runtime.end_token_ids.clone()));
+        );
         Ok(Self {
             runtime,
             pipeline,
@@ -592,6 +550,7 @@ impl RouterTrait for AtomBridgeRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routers::prepare::generation_payload::GenerationPayload;
 
     fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
         let mut map = HeaderMap::new();

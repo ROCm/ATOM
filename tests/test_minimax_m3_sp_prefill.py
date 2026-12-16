@@ -60,10 +60,12 @@ def lin(native=True, dtype=FP8, runs_bf16=False):
     )
 
 
-def layer(moe=False, **kw):
+def layer(moe=False, tp_mega=False, **kw):
     attn = NS(qkv_proj=lin(**kw), o_proj=lin(**kw), attn=NS(per_token_fp8_out=False))
     out = NS(self_attn=attn, is_moe_layer=moe)
-    if not moe:
+    if moe:
+        out.block_sparse_moe = NS(tp_mega=tp_mega)
+    else:
         out.mlp = NS(gate_up_proj=lin(**kw))
     return out
 
@@ -83,6 +85,8 @@ def test_sp_support_is_known_from_the_linears_before_the_weights_load(sp):
         assert not sp._native_mxfp8(not_native)
     assert sp._layer_supports_sp(layer()) and sp._layer_supports_sp(layer(moe=True))
     assert not sp._layer_supports_sp(layer(native=False))
+    # TP MegaMoE layers run SP steps on SP-prefill MegaMoE (or a TP-partial path).
+    assert sp._layer_supports_sp(layer(moe=True, tp_mega=True))
     per_token = layer()
     per_token.self_attn.attn.per_token_fp8_out = True
     assert not sp._layer_supports_sp(per_token)
@@ -188,6 +192,7 @@ class Layer(torch.nn.Module):
         super().__init__()
         self.self_attn = Attention(i, **attention_kw)
         self.is_moe_layer = True
+        self.block_sparse_moe = types.SimpleNamespace(tp_mega=False)
 
 
 class M3(torch.nn.Module):
@@ -428,7 +433,11 @@ def chain_limits(monkeypatch):
 
 
 def chain_moe_of(hidden, topk):
-    return NS(experts=NS(w2_weight=NS(shape=(256, hidden, 384)), top_k=topk))
+    return NS(
+        experts=NS(w2_weight=NS(shape=(256, hidden, 384)), top_k=topk),
+        tp_mega=False,
+        tp_mega_backend=None,
+    )
 
 
 # Which steps run SP, and their token shards
@@ -608,7 +617,11 @@ def test_aux_hidden_state_takes_sp_gathered_output(sp, load, monkeypatch):
         m3, "tensor_model_parallel_all_reduce", lambda x: reduced.append(x) or 4 * x
     )
     full, h, r = torch.ones(3, 2), torch.ones(3, 2), torch.full((3, 2), 2.0)
-    aux = m3.MiniMaxM3DecoderLayer.aux_hidden_state
+    tp_layer = types.SimpleNamespace(is_moe_layer=False)
+
+    def aux(output):
+        return m3.MiniMaxM3DecoderLayer.aux_hidden_state(tp_layer, output)
+
     assert aux(sp.GatheredLayerOutput((full, None))) is full
     assert reduced == []
     torch.testing.assert_close(aux((h, r)), 4 * h + r)
@@ -756,6 +769,9 @@ class Mlp:
 class Moe:
     """Softmax-gated `Mlp` slices: a TP partial, as `MiniMaxM3MoE` returns it."""
 
+    tp_mega = False  # `MiniMaxM3MoE` sets it: not TP MegaMoE here
+    tp_mega_backend = None
+
     def __init__(self, gate, experts):
         self.gate, self.experts = gate, experts
 
@@ -786,6 +802,8 @@ class ChainMoe:
     routed_scaling_factor = 2.5
     fuse_shared_experts = False
     combine = None  # set by `replicas`
+    tp_mega = False
+    tp_mega_backend = None
 
     def __init__(self, gate, experts, shared_experts, kernel):
         self.gate, self.mlps, self.shared_experts = (
@@ -939,7 +957,7 @@ def replicas(kinds, aux_layers, kernel=None):
                 end_layer=len(layers),
                 aux_hidden_state_layers=aux_layers,
                 norm=final_norm,
-                sp_state=NS(chain=tuple(kind == "chain" for kind in kinds)),
+                sp_state=NS(chain=tuple(kind == "chain" for kind in kinds), mega=None),
             )
         )
     return models

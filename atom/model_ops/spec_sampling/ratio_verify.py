@@ -133,6 +133,23 @@ def _sanitize_q(q):
 
 
 @triton.jit
+def _residual_of(weighted_p, q):
+    """``relu(weighted_p - q)``, with a difference within fp32 rounding of
+    ``weighted_p`` counted as 0.
+
+    p here is recomputed as ``exp(l - max) * inv_z`` (and scaled by w), not
+    the value the drafter stored as q, so where p == q in exact arithmetic it
+    can still come out an ulp or two above q. Left as is, that one-ulp
+    residual is the only positive key of the race and takes every draw,
+    where a residual with no mass must fall back to p (the pick kernel).
+    4 ulp of fp32 covers exp, the inv_z multiply and the weight multiply;
+    the reference's own rounding band (`_P_RTOL`) is wider, so a residual
+    zeroed here is one it already counts as undecided."""
+    diff = weighted_p - q
+    return tl.where(diff > 4.76837158203125e-07 * weighted_p, diff, 0.0)
+
+
+@triton.jit
 def _rejecting_row_of(residual_row_ptr, q_row_base_ptr, req_idx):
     """``(row, q_base, has_q)`` of one request: the draft row it rejected at
     (-1 if none, or greedy), its q row base, and whether that rejection has a
@@ -262,7 +279,7 @@ def _block_residual_mass(
             FILTER,
         )
         stored_p += tl.sum(p, axis=0)
-        on_stored += tl.sum(tl.where(mask, tl.maximum(weight * p - q, 0.0), 0.0))
+        on_stored += tl.sum(tl.where(mask, _residual_of(weight * p, q), 0.0))
     return on_stored + weight * tl.maximum(1.0 - stored_p, 0.0)
 
 
@@ -525,7 +542,7 @@ def _target_p_tile(
     return p
 
 
-@triton.jit(do_not_specialize=["batch_size", "q_width", "residual_seed"])
+@triton.jit(do_not_specialize=["batch_size", "q_width", "residual_seed", "num_tokens"])
 def _ratio_residual_race_kernel(
     residual_row_ptr,  # [batch_size] int32, the rejecting row, or -1
     cu_num_draft_tokens_ptr,  # [batch_size]
@@ -546,6 +563,10 @@ def _ratio_residual_race_kernel(
     logits_row_stride,
     q_width,
     residual_seed,
+    # [n_tiles, num_tokens] fp32: each tile's max raw logit, the stats
+    # pass's (`ratio_target_p`), whose tiles are these.
+    part_amax_val_ptr,
+    num_tokens,
     BLOCK_V: tl.constexpr,
     BLOCK_Q: tl.constexpr,
     SEARCH_STEPS: tl.constexpr,
@@ -559,59 +580,77 @@ def _ratio_residual_race_kernel(
     q is read from the rejecting row of the sparse store itself: its stored
     ids ascend, so two binary searches find the span inside this tile, and
     only that span is read, ``BLOCK_Q`` entries at a time; q is 0 on every
-    other lane."""
+    other lane.
+
+    Under ``FILTER``, a tile whose max logit is below the row's floor has
+    p_f == 0 throughout, so with a finite w >= 0 every residual is +0 and
+    every key +0: the race's answer is (0, the tile's first id), written
+    without reading the tile -- the same bits the full race writes."""
     req_idx = tl.program_id(0)
     tile = tl.program_id(1)
     row, q_base, has_q = _rejecting_row_of(residual_row_ptr, q_row_base_ptr, req_idx)
     if row >= 0:
-        temp = tl.load(temperatures_ptr + req_idx).to(tl.float32)
         tile_lo = tile * BLOCK_V
-        offs = tile_lo + tl.arange(0, BLOCK_V)
-        vmask = offs < vocab_size
-        p = _target_p_tile(
-            logits_ptr,
-            row,
-            logits_row_stride,
-            offs,
-            vmask,
-            temp,
-            tl.load(row_max_ptr + row),
-            tl.load(row_inv_z_ptr + row),
-            row_floor_ptr,
-            FILTER,
-        )
-        q = tl.zeros((BLOCK_V,), dtype=tl.float32)
-        if has_q:
-            if req_idx == 0:
-                start_idx = 0
-            else:
-                start_idx = tl.load(cu_num_draft_tokens_ptr + req_idx - 1)
-            q_row = (q_base + row - start_idx).to(tl.int64)
-            n = tl.minimum(tl.maximum(tl.load(q_meta_ptr + q_row * 2), 0), q_width)
-            row_ids = q_ids_ptr + q_row * q_width
-            first = _count_below(row_ids, n, tile_lo, SEARCH_STEPS)
-            last = _count_below(row_ids, n, tile_lo + BLOCK_V, SEARCH_STEPS)
-            for start in range(first, last, BLOCK_Q):
-                e = start + tl.arange(0, BLOCK_Q)
-                inside = e < last
-                ids = tl.load(row_ids + e, mask=inside, other=-1)
-                probs = tl.load(
-                    q_probs_ptr + q_row * q_width + e, mask=inside, other=0.0
-                )
-                # Stored ids are distinct, so each lane takes at most one.
-                hit = inside[:, None] & (ids[:, None] == offs[None, :])
-                q += tl.sum(tl.where(hit, probs[:, None], 0.0), axis=0)
-        # So the residual falls back toward p rather than inheriting garbage.
-        q = _sanitize_q(q)
-        # w is 1 under the token rule, and the block rule's w_tau after a block.
-        residual = tl.maximum(tl.load(residual_weight_ptr + req_idx) * p - q, 0.0)
-        key = race_key(
-            residual, residual_seed, row.to(tl.int64) * vocab_size, offs, vmask
-        )
-        best, best_id = argmax_lowest_id(key, offs, vmask, 2147483647)
         part = tile * batch_size + req_idx
-        tl.store(part_key_ptr + part, best)
-        tl.store(part_idx_ptr + part, best_id)
+        empty = False
+        if FILTER:
+            w = tl.load(residual_weight_ptr + req_idx)
+            tile_max = tl.load(part_amax_val_ptr + tile * num_tokens + row)
+            empty = (
+                (tile_max < tl.load(row_floor_ptr + row))
+                & (w >= 0.0)
+                & (w < float("inf"))
+            )
+        if empty:
+            tl.store(part_key_ptr + part, 0.0)
+            tl.store(part_idx_ptr + part, tile_lo)
+        else:
+            temp = tl.load(temperatures_ptr + req_idx).to(tl.float32)
+            offs = tile_lo + tl.arange(0, BLOCK_V)
+            vmask = offs < vocab_size
+            p = _target_p_tile(
+                logits_ptr,
+                row,
+                logits_row_stride,
+                offs,
+                vmask,
+                temp,
+                tl.load(row_max_ptr + row),
+                tl.load(row_inv_z_ptr + row),
+                row_floor_ptr,
+                FILTER,
+            )
+            q = tl.zeros((BLOCK_V,), dtype=tl.float32)
+            if has_q:
+                if req_idx == 0:
+                    start_idx = 0
+                else:
+                    start_idx = tl.load(cu_num_draft_tokens_ptr + req_idx - 1)
+                q_row = (q_base + row - start_idx).to(tl.int64)
+                n = tl.minimum(tl.maximum(tl.load(q_meta_ptr + q_row * 2), 0), q_width)
+                row_ids = q_ids_ptr + q_row * q_width
+                first = _count_below(row_ids, n, tile_lo, SEARCH_STEPS)
+                last = _count_below(row_ids, n, tile_lo + BLOCK_V, SEARCH_STEPS)
+                for start in range(first, last, BLOCK_Q):
+                    e = start + tl.arange(0, BLOCK_Q)
+                    inside = e < last
+                    ids = tl.load(row_ids + e, mask=inside, other=-1)
+                    probs = tl.load(
+                        q_probs_ptr + q_row * q_width + e, mask=inside, other=0.0
+                    )
+                    # Stored ids are distinct, so each lane takes at most one.
+                    hit = inside[:, None] & (ids[:, None] == offs[None, :])
+                    q += tl.sum(tl.where(hit, probs[:, None], 0.0), axis=0)
+            # So the residual falls back toward p rather than inheriting garbage.
+            q = _sanitize_q(q)
+            # w is 1 under the token rule, and the block rule's w_tau after a block.
+            residual = _residual_of(tl.load(residual_weight_ptr + req_idx) * p, q)
+            key = race_key(
+                residual, residual_seed, row.to(tl.int64) * vocab_size, offs, vmask
+            )
+            best, best_id = argmax_lowest_id(key, offs, vmask, 2147483647)
+            tl.store(part_key_ptr + part, best)
+            tl.store(part_idx_ptr + part, best_id)
 
 
 @triton.jit(do_not_specialize=["batch_size", "num_spec_steps", "residual_seed"])
@@ -797,6 +836,8 @@ def _ratio_sample(
         stride,
         q_width,
         _RATIO_RESIDUAL_KEY | ratio.step,
+        target.part_amax_val,
+        num_tokens,
         BLOCK_V=_RATIO_BLOCK_V,
         BLOCK_Q=_RATIO_RACE_BLOCK_Q,
         SEARCH_STEPS=q_width.bit_length(),
