@@ -2540,6 +2540,14 @@ _POST_FAILED = _PostFailed()
 _REGION_MHA_FIELDS = frozenset({"k_scale", "v_scale", "index"})
 
 
+def _unit_field(spec: Any) -> str | None:
+    """A PAGE unit's field, named with its namespace outside the target's
+    ``mha`` pool, so a draft model's scale planes never pass for M3's."""
+    if spec is None:
+        return None
+    return spec.field if spec.namespace == "mha" else f"{spec.namespace}.{spec.field}"
+
+
 def _moves_as_regions(kv_caches: dict[str, Any], transfer_tensors: Any) -> bool:
     """Whether the pool registers as regions rather than layer by layer.
 
@@ -2549,7 +2557,9 @@ def _moves_as_regions(kv_caches: dict[str, Any], transfer_tensors: Any) -> bool:
     SHUFFLE scales, a GDN hybrid's fp8 scales, a sparse MLA indexer cache.
     Region mode has been run for MHA only on MiniMax-M3's layout, so an all-MHA
     pool moves as regions when what K and V leave is exactly
-    ``_REGION_MHA_FIELDS``; any other pool is refused, as region mode moves no
+    ``_REGION_MHA_FIELDS`` of the target's ``mha`` pool (a draft model's planes
+    are named apart, so M3 with an fp8 draft is refused); any other pool is
+    refused, as region mode moves no
     per-request state and MLA keeps the per-layer path. A pool with no paged
     layers has only its regions.
     """
@@ -2564,7 +2574,7 @@ def _moves_as_regions(kv_caches: dict[str, Any], transfer_tensors: Any) -> bool:
         t.data_ptr() for c in paged for t in (c.k_cache, c.v_cache) if t is not None
     }
     unmoved = [
-        (p.region.semantic_role or f"region {i}", getattr(p.unit_spec, "field", None))
+        (p.region.semantic_role or f"region {i}", _unit_field(p.unit_spec))
         for i, p in enumerate(transfer_tensors.pages)
         if p.region.base_addr not in moved
     ]
