@@ -196,7 +196,7 @@ def test_ring_block_launch_refuses_a_ring_or_buffers_it_cannot_serve(case, match
     if case.get("tb") == "strided":
         c["tb"] = c["tb"].t().contiguous().t()
     if case.get("ln") == "strided":
-        c["ln"] = torch.zeros(2 * c["ln"].numel(), **i32)[::2]
+        c["ln"] = torch.zeros(2 * c["ln"].numel(), dtype=torch.int32, device=DEV)[::2]
     with pytest.raises(ValueError, match=match):
         ring_block_launch(5, c["tags"], c["store"], W, E, c["tb"], c["ln"])
 
