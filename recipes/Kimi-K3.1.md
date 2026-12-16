@@ -12,12 +12,12 @@ Native ATOM path for the original Kimi-K3.1 checkpoint
 - MLA KV is BF16 (`--kv_cache_dtype bf16`; FP8 in the validated P/D topology
   below). MLA K/V projections stay BF16; the absorbed BMM weights are FP8
   unless `ATOM_MLA_ABSORB_BF16=1` keeps them BF16.
-- The DSA index cache must be FP8: pass `--index-cache-dtype fp8`. Left unset it
-  follows the KV cache dtype (BF16), which the NoPE index writer does not
-  support. `fp4` is rejected while the model is built unless
-  `--index-cache-layout mfma` is passed, and then works only without a cache
-  transfer connector or with `lmcache_mp`. FP8 applies to the
-  indexer's Q/K activations for MQA scoring, not to weights.
+- Pass `--index-cache-dtype fp8` for the DSA index cache. Left unset it follows
+  the KV cache dtype (BF16), which the NoPE index writer does not support.
+  `fp4` is rejected while the model is built unless `--index-cache-layout
+  mfma` is passed, and then works only without a cache transfer connector or
+  with `lmcache_mp`. FP8 applies to the indexer's Q/K activations for MQA
+  scoring, not to weights.
 
 ## Model wiring
 
