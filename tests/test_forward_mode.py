@@ -82,7 +82,12 @@ def _decide(batch=None, captured_tokens=None, **kw):
 
 
 def _fake_sync(
-    monkeypatch, *, peer_tokens, peer_bs, peer_prefill=False, peer_needs_eager=False,
+    monkeypatch,
+    *,
+    peer_tokens,
+    peer_bs,
+    peer_prefill=False,
+    peer_needs_eager=False,
     peer_mixed=False,
 ):
     """One peer rank differing from ours, without a real DP group."""
@@ -115,17 +120,23 @@ def test_native_mixed_graph_across_dp(
     monkeypatch, local, peer, expected_token, expected_request
 ):
     seqs, tokens, prompts = {
-        "prefill": (2, 10, 10), "decode": (2, 2, 0),
-        "mixed": (2, 10, 9), "idle": (0, 0, 0),
+        "prefill": (2, 10, 10),
+        "decode": (2, 2, 0),
+        "mixed": (2, 10, 9),
+        "idle": (0, 0, 0),
     }[local]
     _fake_sync(
-        monkeypatch, peer_bs=2, peer_tokens=2 if peer == "decode" else 10,
-        peer_prefill=peer == "prefill", peer_mixed=peer == "mixed",
+        monkeypatch,
+        peer_bs=2,
+        peer_tokens=2 if peer == "decode" else 10,
+        peer_prefill=peer == "prefill",
+        peer_mixed=peer == "mixed",
     )
     with mock.patch.object(TokenGraph, "bucket", return_value=16):
         mode = _decide(
             _batch(seqs=seqs, tokens=tokens, prefill_tokens=prompts),
-            dp_size=2, token_graph_mixed_only=True,
+            dp_size=2,
+            token_graph_mixed_only=True,
         )
     assert mode.prefill_token_graph is expected_token
     assert mode.use_cudagraph is expected_request
