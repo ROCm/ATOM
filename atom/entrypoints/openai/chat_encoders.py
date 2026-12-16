@@ -399,8 +399,14 @@ def template_sorts_tool_results(
         text = apply_chat_template(
             tokenizer, custom_encoder, messages, tools=PROBE_TOOLS
         )
-    except Exception:  # answering False refuses nothing
-        logger.debug("Tool-result order probe failed", exc_info=True)
+    except (*_PROBE_REFUSALS, NotImplementedError):
+        return False  # a template without tool turns has no order to keep
+    except Exception:  # answering False leaves results as sent
+        logger.warning(
+            "The chat template failed on a tool-result order probe; imaged tool "
+            "results stay as sent.",
+            exc_info=True,
+        )
         return False
     first, second = text.find(_RESULT_FIRST), text.find(_RESULT_SECOND)
     return 0 <= first < second

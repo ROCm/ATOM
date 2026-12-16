@@ -511,8 +511,8 @@ class TestToolCallArgumentStrings:
 
 
 class TestTemplateSortsToolResults:
-    """Whether imaged tool results sent out of call order must be refused is
-    the template's to say: one that sorts them would swap their images."""
+    """Whether imaged tool results must be put in the template's order is the
+    template's to say: one that sorts them would swap their images."""
 
     @staticmethod
     def _tokenizer(sort):
@@ -530,7 +530,7 @@ class TestTemplateSortsToolResults:
     def test_a_template_that_keeps_their_order_does_not(self):
         assert not template_sorts_tool_results(self._tokenizer(sort=False))
 
-    def test_a_template_that_fails_refuses_nothing(self):
+    def test_a_template_that_fails_leaves_results_as_sent(self):
         def fail(*_args, **_kwargs):
             raise ValueError("no tools here")
 

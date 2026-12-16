@@ -1212,8 +1212,8 @@ def test_nonstream_chat_rejects_stream_options_before_generation(server):
 def test_every_image_check_knows_whether_the_template_sorts_results(
     server, monkeypatch, path, body
 ):
-    """The order refusal is the template's to call: each route hands the
-    startup answer to the one image check."""
+    """Whether imaged tool results take the template's order is its call:
+    each route hands the template to the one image check where it sorts."""
     seen = []
 
     def check(messages, *, render):
