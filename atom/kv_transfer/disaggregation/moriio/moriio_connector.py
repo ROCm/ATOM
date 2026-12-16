@@ -2593,13 +2593,17 @@ def _moves_as_regions(kv_caches: dict[str, Any], transfer_tensors: Any) -> bool:
         (role for role, field in unmoved if field not in _REGION_MHA_FIELDS),
         unmoved[0][0],
     )
-    # An indexer cache outlives any --kv_cache_dtype, so only an fp8 cache helps.
-    remedy = (
-        "Serve MiniMax-M3 with --kv_cache_dtype fp8 and sparse layers on every "
-        "pipeline stage"
-        if "index" in fields and fields <= _REGION_MHA_FIELDS
-        else "Serve a KV cache without them (e.g. --kv_cache_dtype bf16)"
-    )
+    # A draft must share the target's KV dtype, and an indexer cache outlives
+    # any --kv_cache_dtype, so neither is fixed by changing the dtype.
+    if any(field and "." in field for field in fields):
+        remedy = "Serve it without a speculative draft, or over another connector"
+    elif "index" in fields:
+        remedy = (
+            "Serve MiniMax-M3 with --kv_cache_dtype fp8 and sparse layers on "
+            "every pipeline stage"
+        )
+    else:
+        remedy = "Serve a KV cache without them (e.g. --kv_cache_dtype bf16)"
     raise NotImplementedError(
         f"MoRIIO cannot move {len(unmoved)} of this model's PAGE regions, e.g. "
         f"{role} (fields {sorted(map(str, fields))}): layer by layer carries "

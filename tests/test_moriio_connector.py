@@ -1832,8 +1832,10 @@ class MovesAsRegionsTest(unittest.TestCase):
             index=[600],
             **{"draft.k_scale": [701], "draft.v_scale": [702]},
         )
-        with self.assertRaisesRegex(NotImplementedError, r"'draft\.k_scale'"):
+        with self.assertRaisesRegex(NotImplementedError, r"'draft\.k_scale'") as e:
             self.regions(caches, tensors)
+        self.assertIn("without a speculative draft", str(e.exception))
+        self.assertNotIn("--kv_cache_dtype", str(e.exception))
 
     def test_mha_with_an_unknown_plane_beside_m3_fields_is_refused(self):
         caches = {"l0": self.cache(100, 200)}
