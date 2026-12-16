@@ -225,17 +225,24 @@ def little(reqs, role, t0, t1, milestones):
     )
 
 
-def defer_breakdown(reqs, t0, t1):
-    """D admission wait (queued -> park / sched) split by the last defer
-    reason in force; time before any defer is 'not_reached' (queued behind
-    others the loop never got to, or between passes)."""
+def defer_breakdown(reqs, t0, t1, role="D"):
+    """Admission wait split by the last defer reason in force: on D queued ->
+    park / first decode, on P queued -> first prefill chunk. Time before any
+    defer is 'not_reached' (queued behind others the loop never got to, or
+    between passes). Also the number of defer records per reason (a request
+    is recorded again only when its reason changes)."""
     tot = collections.Counter()
     hits = collections.Counter()
+    records = collections.Counter()
     n = 0
     for q in reqs.values():
-        if q.role != "D" or not in_window(q, t0, t1) or "queued" not in q.first:
+        if q.role != role or not in_window(q, t0, t1) or "queued" not in q.first:
             continue
-        end = q.first.get("park", q.first.get("sched_decode"))
+        end = (
+            q.first.get("park", q.first.get("sched_decode"))
+            if role == "D"
+            else q.first.get("sched_prefill")
+        )
         if end is None:
             continue
         n += 1
@@ -244,6 +251,7 @@ def defer_breakdown(reqs, t0, t1):
         for td, reason in q.defers:
             if td > end:
                 break
+            records[reason] += 1
             tot[cur] += max(0.0, td - t)
             cur, t = reason, td
             seen.add(reason)
@@ -252,12 +260,15 @@ def defer_breakdown(reqs, t0, t1):
             hits[r] += 1
     if not n:
         return ""
-    out = [f"\n## D admission wait by defer reason ({n} requests)"]
-    out.append(f"{'reason':<22}{'mean s/req':>12}{'share':>8}{'reqs hit':>10}")
+    out = [f"\n## {role} admission wait by defer reason ({n} requests)"]
+    out.append(
+        f"{'reason':<22}{'mean s/req':>12}{'share':>8}{'reqs hit':>10}{'records':>9}"
+    )
     total = sum(tot.values()) or 1.0
     for reason, s in tot.most_common():
         out.append(
             f"{reason:<22}{s / n:>12.3f}{s / total:>8.1%}{hits.get(reason, 0):>10}"
+            f"{records.get(reason, 0):>9}"
         )
     return "\n".join(out)
 
@@ -509,7 +520,8 @@ def report(dirs, skip_s, tail_s, top):
         if rows:
             out.append(fmt_table(rows, w, f"{role} stages (s)"))
             out.append(little(reqs, role, t0, t1, ms))
-    out.append(defer_breakdown(reqs, t0, t1))
+    out.append(defer_breakdown(reqs, t0, t1, "D"))
+    out.append(defer_breakdown(reqs, t0, t1, "P"))
     xr = xfer_table(reqs, xfers, t0, t1)
     if xr:
         out.append(fmt_table(xr, w, "P/D transfer legs (s)"))
