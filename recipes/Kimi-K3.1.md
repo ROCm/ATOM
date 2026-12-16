@@ -38,6 +38,10 @@ Native ATOM path for the original Kimi-K3.1 checkpoint
 Validated with AITER `main` at `dbaffe23ed` plus
 [ROCm/aiter#7067](https://github.com/ROCm/aiter/pull/7067). K3.1 relies on:
 
+- With FP8 KV under DCP (see Launch), the fused BF16 BMM, RoPE and KV-cache
+  MLA decode op of [ROCm/aiter#7458](https://github.com/ROCm/aiter/pull/7458),
+  on AITER `main` since 2026-11-17 (measured at `4891e69e1`).
+
 - Custom all-reduce summing ranks in a fixed order on every reduce path
   (#6954), so a token's sum does not depend on its row offset or the receiving
   rank.

@@ -30,7 +30,7 @@ OP = "aiter.ops.triton.fusions.fused_bf16_bmm_cat_quant_pad_mla"
 
 @pytest.fixture
 def kernel(monkeypatch):
-    """AITER's op as `NopeQTail.prepare` imports it, recording launches."""
+    """AITER's op as `NopeQTail.__init__` imports it, recording launches."""
     launches = []
 
     def op(*args, **kwargs):
