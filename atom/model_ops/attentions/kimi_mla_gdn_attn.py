@@ -924,11 +924,11 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
 
     @property
     def prefill_token_graph_sizes(self) -> tuple[int, ...] | None:
-        """A sparse model's (Kimi-K3.1): 256, 512, then every 256 rows to
-        1536. Past that a graph saves a prefill little (4% to 9% at 2049 and
-        2304 new rows, TP8 + DCP8) for KV it costs: each bucket's graphs, and
-        a pool that grows with the largest (`_prefill_token_graph_overhead`).
-        None for a dense one: the default."""
+        """A sparse model's (Kimi-K3.1): 256, 512, then every 256 rows from
+        1024 to 1536. Past that a graph saves a prefill little (4% to 9% at
+        2049 and 2304 new rows, TP8 + DCP8) for KV it costs: each bucket's
+        graphs, and a pool that grows with the largest
+        (`_prefill_token_graph_overhead`). None for a dense one: the default."""
         return (256, 512, 1024, 1280, 1536) if self.is_sparse else None
 
     @property
