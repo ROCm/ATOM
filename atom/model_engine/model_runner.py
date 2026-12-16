@@ -956,6 +956,9 @@ def _profile_runner_stage(method):
                 f" prefill={batch.total_seqs_num_prefill}"
                 f" decode={batch.total_seqs_num_decode}"
             )
+            dump = getattr(self, "ep_load_dump", None)
+            if dump is not None and not batch.is_dummy_run:
+                stage_label += f" ep_load_id={dump.forward_id}"
         with record_function(stage_label):
             return method(self, *args, **kwargs)
 
@@ -1238,6 +1241,13 @@ class ModelRunner:
             # Before warmup's memory profile, so the KV budget counts them.
             self.attn_metadata_builder.build_mixed_prefill_banks()
         self.forward_done_event = torch.cuda.Event()
+        self.ep_load_dump = None
+        if envs.ATOM_EP_LOAD_DUMP_DIR:
+            from atom.model_ops.ep_load import EPLoadDump
+
+            self.ep_load_dump = EPLoadDump(
+                envs.ATOM_EP_LOAD_DUMP_DIR, self.model, config
+            )
         initialize_eplb_runtime(self)
         # Weights as loaded and processed, before warmup or cudagraph capture
         # run any kernel: the reference every later point is compared with.
@@ -1517,6 +1527,8 @@ class ModelRunner:
         if not self.still_running:
             return
         self.still_running = False
+        if getattr(self, "ep_load_dump", None) is not None:
+            self.ep_load_dump.close()
         self.vision_embeddings.clear()
         if self.structured_compile_executor is not None:
             self.structured_compile_executor.shutdown(wait=True, cancel_futures=True)
@@ -4578,7 +4590,12 @@ class ModelRunner:
         prepare_token_constraints(
             self, batch, get_forward_context().spec_decode_metadata
         )
+        dump = getattr(self, "ep_load_dump", None)
+        if dump is not None:
+            dump.counts.zero_()
         hidden_states = self.run_model(input_ids, batch)
+        if dump is not None and not batch.is_dummy_run:
+            dump.submit(batch)
         # The status this step deferred (`prepare_model`), after the launch.
         if self.spec_status_deferred:
             self.tokenID_processor.take_deferred_spec_status()

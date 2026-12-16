@@ -317,6 +317,53 @@ combine knob as a quality/throughput tradeoff.
 | **ATOM_MORI_COMBINE_QUANT** | str | `none` | Combine-side codec passed into the MoRI config. `none` returns bf16; `fp8_blockwise` selects `EpCombineIntraNodeKernel_*_fp8bwq_*`; MoRI also accepts `fp8_direct_cast`. |
 | **ATOM_MORI_V1_LL** | bool | 0 (false) | With `--all2all-backend low-latency`, run MoRI as vLLM's `mori_low_latency` does. Across nodes it uses `InterNodeV1LL`, launched at the geometry its handle was built with (no per-call block/warp override); aiter sizes that from `MORI_EP_BLOCK_NUM`, `MORI_EP_RDMA_BLOCK_NUM` and `MORI_EP_WARP_PER_BLOCK`, and vLLM uses 64 / 32 / 8 on gfx950. Within a node it uses the `IntraNode` kernel, as high-throughput does. Off keeps aiter's mapping, which picks `AsyncLL` within a node. |
 
+## EP expert load dump
+
+Set `ATOM_EP_LOAD_DUMP_DIR` to a fresh directory before starting the server.
+The default is empty (off). Use this to check routing skew on plain expert
+parallelism with replicated router inputs and fixed expert ownership.
+Collection works independently of the torch profiler and leaves routing and
+expert placement unchanged.
+
+```bash
+export ATOM_EP_LOAD_DUMP_DIR="$(mktemp -d)"
+# Launch the server with --enable-expert-parallel and your usual TP settings.
+# After the workload, run either command from the ATOM checkout.
+python tools/analyze_ep_load.py "$ATOM_EP_LOAD_DUMP_DIR" > load.csv
+python tools/analyze_ep_load.py "$ATOM_EP_LOAD_DUMP_DIR" --trace-dir "$TRACE_DIR" > timed.csv
+```
+
+Each EP worker writes `rank_<rank>-<pid>.jsonl`. The first line lists the EP
+rank, group size and ordered layers. Each layer lists its checkpoint
+`layer_id`, routed `top_k` and global `expert_ids` in local slot order. Each
+subsequent line is one target forward, starting at `forward_id=0`. The
+`prefill` and `decode` fields count requests. `tokens` counts scheduled rows,
+including speculative verification rows. `counts[i][j]` counts assignments to
+expert `layers[i].expert_ids[j]`. Dummy forwards, graph padding, shared columns
+and draft passes are excluded.
+
+The CSV gives each rank's routed rows, active experts, busiest expert and
+peak expert load. `max_over_mean` divides the busiest rank's load by the
+rank mean for this forward and layer. A value of 1 means equal load. The
+analyzer checks the route total against `tokens * top_k` for each layer.
+
+For timing, point `--trace-dir` at the same run's torch profiler directory
+with one Chrome trace (`.json` or `.json.gz`) per available `rank_N/`.
+`ATOM::forward` carries the matching `ep_load_id`. The analyzer follows
+launch correlations, including graph launches, and uses the counter kernels
+in layer order as boundaries. `kernel_us` sums matching GPU durations in
+each interval. The default regex targets MoE GEMMs. Use `--kernel REGEX`
+to select a particular kernel family. Untraced rows have empty timing
+fields. A missing layer marker fails the join.
+
+This diagnostic targets the standard model runner and FusedMoE with
+one ordered visit per layer, including Muse Spark's preselected routes.
+DP dispatch, pipeline parallelism, PCP merge and dynamic EPLB are outside
+its scope. Enabling it adds one counting kernel per routed layer, one
+asynchronous copy per target forward and a bounded background file writer.
+A slow disk can stall the runner when both buffers are busy. Use an
+uninstrumented run for baseline performance.
+
 ## EPLB
 
 Applies with `--enable-eplb`; the schedule itself is set by `--eplb-config`

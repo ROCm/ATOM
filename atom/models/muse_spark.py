@@ -325,6 +325,8 @@ class MuseSparkMoE(nn.Module):
             custom_routing_function=_slot_routing,
             config=config,
         )
+        # One token has top_k slots. Count before expanding it into top-1 rows.
+        self.experts.ep_load_external_top_k = self.top_k
         unsupported = _slot_moe_unsupported(self.experts, atom_config)
         if unsupported:
             raise NotImplementedError(unsupported)
@@ -345,6 +347,8 @@ class MuseSparkMoE(nn.Module):
             self.multiplier,
             self.route_scale,
         )
+        if self.experts.ep_load is not None:
+            self.experts.ep_load(ids)
         h = self.pre_expert_norm(self.pre_expert_proj(x)).to(x.dtype)
         slots = h.repeat_interleave(self.top_k, dim=0)
         y = self.experts(slots, ids.reshape(-1, 1).float())
