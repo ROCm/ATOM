@@ -1,16 +1,15 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Selection and fallbacks of the NoPE decode q tail (ATOM_MLA_DECODE_QTAIL)
-and of the BF16 V up-projection's decode tile. The kernels themselves run in
-tests/gpu/model_ops/test_mla_decode_qtail.py."""
+"""Selection and fallbacks of the NoPE decode q tail (ATOM_MLA_DECODE_QTAIL).
+The kernel itself runs in tests/gpu/model_ops/test_mla_decode_qtail.py."""
 
 import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
-from aiter_stub import atom_under_stubs, stubbed_aiter
+from aiter_stub import stubbed_aiter
 
 from atom.utils import envs
 
@@ -23,9 +22,6 @@ with stubbed_aiter(
     "aiter.ops.triton.utils._triton",
 ):
     from atom.model_ops.mla_fused import q_out_writer as W
-
-with atom_under_stubs() as load:
-    stub_attention_mla = load("atom.model_ops.attention_mla")
 
 FP8 = torch.float8_e4m3fn
 T, H, P, PE, L = 5, 96, 128, 64, 512
@@ -148,25 +144,3 @@ def test_any_other_step_keeps_the_default_path(kernel, case):
         cache_dtype=torch.bfloat16 if case == "bf16_cache" else FP8,
     )
     assert out is None and not kernel
-
-
-@pytest.mark.parametrize(
-    "rows,gfx950,tuned,expected",
-    [(1, True, False, True), (128, True, False, True), (129, True, False, False)]
-    + [(16, False, False, False), (16, True, True, False)],
-)
-def test_v_up_decode_tile(monkeypatch, rows, gfx950, tuned, expected):
-    asked = []
-
-    def config(name, m, n, k, B):
-        asked.append((name, m, n, k, B))
-        return {}, tuned
-
-    monkeypatch.setattr(stub_attention_mla, "_runs_on_gfx950", lambda: gfx950)
-    monkeypatch.setattr(stub_attention_mla, "get_gemm_config", config)
-    x = torch.empty(H, rows, L, dtype=torch.bfloat16)
-    tile = stub_attention_mla._v_up_bf16_bmm_config(x, torch.empty(H, 128, L))
-    assert (tile is not None) == expected
-    if expected:
-        assert tile["SPLITK_BLOCK_SIZE"] == L and tile["NUM_KSPLIT"] == 1
-        assert asked == [("BATCHED_GEMM-A16W16", rows, 128, L, H)]

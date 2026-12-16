@@ -1264,9 +1264,14 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
 
     def _split_groups(self, heads: int) -> int:
         """16-head rows a query row of ``heads`` heads splits into under
-        ATOM_MLA_DCP_DECODE_HEAD_SPLIT, else 1."""
+        ATOM_MLA_DCP_DECODE_HEAD_SPLIT, else 1: only a whole-row template
+        geometry splits, onto a native 16-head kernel."""
         groups, rest = divmod(heads, SPLIT_HEADS)
-        return groups if self.decode_head_split and groups > 1 and rest == 0 else 1
+        if not (self.decode_head_split and groups > 1 and rest == 0):
+            return 1
+        dtypes_qkv = (self.dtype_q, self.dtype_kv)
+        native = _template_floor(heads, *dtypes_qkv) is not None
+        return groups if native and _split_heads_native(*dtypes_qkv) else 1
 
     def _decode_head_groups(self, width: int, heads: int) -> int:
         """Head groups a whole-row template plans each query row as: the
@@ -1274,7 +1279,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         row, else 1. A decode row costs one workgroup whatever the batch, so a
         small batch spreads over that many times the CUs."""
         groups = self._split_groups(heads)
-        if groups == 1 or not _split_heads_native(self.dtype_q, self.dtype_kv):
+        if groups == 1:
             return 1
         cap = min(256, _decode_groups(SPLIT_HEADS, 1, self.dtype_q, self.dtype_kv))
         unit_rows = self.model_runner.forward_vars["sparse_cu_seqlens_q"].gpu.numel()

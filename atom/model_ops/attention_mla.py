@@ -211,36 +211,6 @@ from aiter.ops.triton.gemm.batched.batched_gemm_bf16 import (  # isort: skip
     # memory-faults, so route BF16 absorb through this Triton kernel instead.
     batched_gemm_bf16 as _aiter_triton_bf16_bmm,
 )
-from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config  # isort: skip
-
-# The BF16 V up-projection at decode row counts on gfx950. Where AITER has no
-# tuned entry for the shape (most head counts) it falls back to a 128x128x32
-# tile; this one also walks K in one slice and in order: bit-identical output.
-_V_UP_DECODE_BMM_CONFIG = {
-    "BLOCK_SIZE_M": 32,
-    "BLOCK_SIZE_N": 64,
-    "BLOCK_SIZE_K": 128,
-    "GROUP_SIZE_M": 1,
-    "num_warps": 4,
-    "num_stages": 2,
-    "waves_per_eu": 2,
-    "matrix_instr_nonkdim": 16,
-    "cache_modifier": None,
-    "NUM_KSPLIT": 1,
-}
-_V_UP_DECODE_MAX_ROWS = 128
-
-
-def _v_up_bf16_bmm_config(x: torch.Tensor, w_v: torch.Tensor) -> dict | None:
-    """The BF16 V up-projection's tile for ``x`` (heads, rows, kv_lora_rank)
-    against ``w_v`` (heads, v_head_dim, kv_lora_rank); None leaves it to AITER."""
-    heads, rows, k = x.shape
-    if rows > _V_UP_DECODE_MAX_ROWS or not _runs_on_gfx950():
-        return None
-    if get_gemm_config("BATCHED_GEMM-A16W16", rows, w_v.shape[1], k, B=heads)[1]:
-        return None  # AITER's tuned entry stands.
-    return {**_V_UP_DECODE_BMM_CONFIG, "SPLITK_BLOCK_SIZE": k}
-
 
 concat_and_cache_mla = mark_trace(
     concat_and_cache_mla, prefix="kv_cache", torch_compile=False
@@ -2001,9 +1971,7 @@ class MLAAttention(nn.Module):
             # X @ W^T with W (B,N,K): x (N,B,L) @ W_V (N,V,L)^T -> (N,B,V),
             # stored through output strides into a contiguous (B,N,V) buffer so
             # the (B, N*V) view o_proj takes needs no transpose copy.
-            _aiter_triton_bf16_bmm(
-                x, W_V, YQ=output.transpose(0, 1), config=_v_up_bf16_bmm_config(x, W_V)
-            )
+            _aiter_triton_bf16_bmm(x, W_V, YQ=output.transpose(0, 1))
         else:
             _aiter_triton_fp8_bmm(
                 x, W_V, W_V_scale, group_size=128, YQ=output, transpose_bm=True
@@ -4101,8 +4069,8 @@ class MLAAttention(nn.Module):
                 and context.is_prefill
                 and self._absorb_into_q_out(kv_cache, attn_metadata.dtype_q)
             )
-            # Sparse prefill: no decode q writer, which needs shuffled KV, and
-            # sparse MLA refuses shuffled KV.
+            # Sparse prefill: decode q writers run only from decode_q_out, on
+            # decode steps.
             if absorb_into_q_out:
                 q_nope, q_rope = self._q_proj_and_k_up_proj(
                     q, x_scale=q_scale, group=use_qrep, k_up_proj=False

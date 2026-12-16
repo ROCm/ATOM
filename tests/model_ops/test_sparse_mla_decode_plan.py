@@ -13,6 +13,8 @@ import pytest
 import torch
 from aiter_stub import atom_under_stubs
 
+from atom.utils import envs
+
 # The real modules, under the stand-ins unless already imported (a GPU host may
 # return its real ones); tests only rebind their functions or monkeypatch them.
 with atom_under_stubs() as load:
@@ -642,8 +644,17 @@ def _decode_all_owners(runtime, md, layer, rows, heads):
     return list(runtime["launches"])
 
 
+def test_head_split_flag_default_off(monkeypatch):
+    monkeypatch.delenv("ATOM_MLA_DCP_DECODE_HEAD_SPLIT", raising=False)
+    assert envs.ATOM_MLA_DCP_DECODE_HEAD_SPLIT is False
+    monkeypatch.setenv("ATOM_MLA_DCP_DECODE_HEAD_SPLIT", "1")
+    assert envs.ATOM_MLA_DCP_DECODE_HEAD_SPLIT is True
+
+
 @pytest.mark.parametrize("max_q", [1, 8])
 def test_head_split_plans_16_head_rows_once_and_decodes_whole_rows(runtime, max_q):
+    # The 16-head kernel has its own workgroup count; the plan publishes it.
+    runtime["get_mla_decode_fwd_max_splits"] = lambda h, *_: 512 if h == 16 else 256
     _, md, layer = setup(runtime, 16, max_q, head_split=True)
     heads, kvptr, kw = runtime["calls"][0][:3]
     # 64 heads a row: four rows of 16, each a unit row with its own workgroup.
@@ -651,6 +662,8 @@ def test_head_split_plans_16_head_rows_once_and_decodes_whole_rows(runtime, max_
     assert kw["max_split_per_batch"] == 1
     assert md.sparse_dcp_decode_plan[:2] == (16, 64)
     assert md.sparse_dcp_decode_plan[5][0] == 4
+    prefix = "sparse_mtp_" if max_q > 1 else ""
+    assert getattr(md, prefix + "work_indptr").numel() == 513
     launches = _decode_all_owners(runtime, md, layer, 16, 64)
     assert launches == [((64, 16, 8), False)] * 6
     assert len(runtime["calls"]) == 1
@@ -662,6 +675,25 @@ def test_head_split_is_off_by_default(runtime):
     launches = _decode_all_owners(runtime, md, layer, 16, 64)
     # The whole-row template has no split rows: no reduce launch.
     assert launches == [((16, 64, 8), False)] * 6
+
+
+def test_head_split_replay_at_fewer_rows_than_captured(runtime):
+    builder, md, layer = setup(runtime, 32, 4, head_split=True, allocation_q=4)
+    # A graph captured at 32 verify rows replays 24: the split still holds.
+    md.__dict__.update(builder._set_mla_persistent_worker_buffers_sparse_mtp(24, 32))
+    assert md.sparse_dcp_decode_plan[0] == 24 and md.sparse_dcp_decode_plan[5][0] == 4
+    assert int(md.sparse_mtp_work_indptr[-1]) == 24 * 4
+    torch.manual_seed(5)
+    q, kv = torch.randn(32, 64, 8).bfloat16(), torch.randn(97, 1, 8).bfloat16()
+    live = selection(md, 32, 2)[:24] > 0
+    runtime["launches"].clear()
+    out, lse = layer._forward_decode(q, kv, md, return_lse=True)
+    assert runtime["launches"] == [((128, 16, 8), False)]
+    expected, expected_lse = reference(q, kv, md, 4, layer.scale)
+    torch.testing.assert_close(
+        out[:24][live], expected[:24][live].bfloat16(), atol=0.016, rtol=0.01
+    )
+    torch.testing.assert_close(lse[:24][live], expected_lse[:24][live])
 
 
 def test_rebuilt_plans_keep_the_reduce(runtime):

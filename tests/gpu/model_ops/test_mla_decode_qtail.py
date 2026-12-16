@@ -2,18 +2,14 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """The NoPE decode q tail (ATOM_MLA_DECODE_QTAIL) against the two-kernel path it
-replaces, and the BF16 V up-projection's decode tile against AITER's own
-choice. Selection and fallbacks are checked on CPU in
+replaces. Selection and fallbacks are checked on CPU in
 tests/test_mla_decode_qtail.py."""
-
-import math
 
 import pytest
 import torch
 from aiter import dtypes, fused_qk_rope_concat_and_cache_mla
 from aiter.ops.triton.gemm.batched.batched_gemm_bf16 import batched_gemm_bf16
 
-from atom.model_ops import attention_mla
 from atom.model_ops.mla_fused.decode_qtail import mla_decode_qtail
 from atom.model_ops.rotary_embedding import NoPositionalRotaryEmbedding
 
@@ -45,7 +41,10 @@ def test_qtail_matches_bmm_rope_path(tokens, q_scale):
     slots = torch.randperm(4 * tokens, device="cuda")[:tokens]
     positions = 131072 + torch.arange(tokens, device="cuda")
     slots[positions % 8 != 0] = -1
-    rope = NoPositionalRotaryEmbedding(PE, PE, 140000, 10000.0).cuda()
+    # BF16 tables, as the model builds them (the default dtype is BF16 there).
+    rope = NoPositionalRotaryEmbedding(
+        PE, PE, 140000, 10000.0, dtype=torch.bfloat16
+    ).cuda()
     qs = torch.tensor([q_scale], device="cuda")
     ks = torch.ones(1, device="cuda")
 
@@ -126,29 +125,3 @@ def test_qtail_saturates_out_of_range_values(tokens):
     assert torch.equal(
         cache[:, 0, LORA:].float(), torch.full((tokens, PE), fp8_max, device="cuda")
     )
-
-
-# The DCP group's heads under QREP + PBM (Kimi-K3.1 96, DeepSeek-V3.2 128) and
-# one rank's (16): 512 latent, 128 V dims, one row per query token.
-@pytest.mark.parametrize("heads", [16, 96, 128])
-@pytest.mark.parametrize("rows", [1, 20, 35, 60, 96, 128, 129])
-def test_v_up_decode_tile_matches_aiters_choice_bit_for_bit(heads, rows):
-    g = torch.Generator(device="cuda").manual_seed(rows)
-    o = torch.randn(rows, heads, LORA, device="cuda", generator=g)
-    x = o.to(torch.bfloat16).transpose(0, 1)
-    w_v = 0.05 * torch.randn(heads, 128, LORA, device="cuda", generator=g)
-    w_v = w_v.to(torch.bfloat16)
-    tile = attention_mla._v_up_bf16_bmm_config(x, w_v)
-    if rows > 128:
-        assert tile is None
-    outs = []
-    for config in (None, tile):
-        out = torch.full(
-            (rows, heads, 128), math.nan, device="cuda", dtype=torch.bfloat16
-        )
-        attention_mla._aiter_triton_bf16_bmm(
-            x, w_v, YQ=out.transpose(0, 1), config=config
-        )
-        outs.append(out)
-    assert torch.isfinite(outs[1]).all()
-    assert torch.equal(outs[0].view(torch.int16), outs[1].view(torch.int16))
