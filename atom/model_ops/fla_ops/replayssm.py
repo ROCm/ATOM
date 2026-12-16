@@ -2192,6 +2192,8 @@ def _replayssm_kda_fused_kernel(
     o_kq = tl.arange(0, 4)[:, None] * KQ + tl.arange(0, KQ)[None, :]
 
     # ---- 1. everything read from a buffer this program also writes --------
+    # (but the checkpoint under LEAN: read after phase 3, and on a flush
+    # rewritten only after that read)
     ch = i_hv * K + o_k
     p_win = conv_state + coord_in * stride_conv_slot + (n_acc - 1) * stride_conv_pos
     p_win += ch * stride_conv_dim

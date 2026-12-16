@@ -1414,7 +1414,7 @@ class KimiKDAAttention(nn.Module):
     # Fused KDA decode/verify takes up to two waves of programs (one per padded
     # request x local head) before the split path; past one wave it launches
     # lean (two programs a CU). 43 requests at TP8 (a third wave) lost to the
-    # split path (fused / split 1.018 per call, MI355X, K5).
+    # split path.
     fused_kda_waves = 2
     # ... but the second wave pays only from this many programs a CU: on
     # MI355X at TP8 (K5, 128K, 3 paired rounds) the decode step was slower
@@ -1422,6 +1422,10 @@ class KimiKDAAttention(nn.Module):
     # 32 (1.5), and faster at 36 and 40 (1.69, 1.88). Between one wave and
     # this (22-35 requests at TP8), steps keep the split path.
     fused_kda_lean_from = 1.65
+    # The one geometry the second wave was measured in, (local heads, CUs):
+    # TP8 on MI355X. Elsewhere, or with a record cache the lean launch spills
+    # (more than 32 records, `replayssm_kda_fused_update`), steps keep one wave.
+    fused_kda_lean_geometry = (12, 256)
 
     @property
     def mamba_type(self) -> str:
@@ -1645,8 +1649,9 @@ class KimiKDAAttention(nn.Module):
         ).contiguous()
         self._in_proj_fused = True
 
-    def _init_fused_kda_decode(self) -> None:
-        """Cache device/model constants once after normal or cached-weight loading."""
+    def _init_fused_kda_decode(self, records: int) -> None:
+        """Cache device/model constants once after normal or cached-weight
+        loading; ``records`` is the ReplaySSM record cache's length."""
         supported = (
             get_gfx_runtime() == "gfx950"
             and self.head_dim == 128
@@ -1667,9 +1672,10 @@ class KimiKDAAttention(nn.Module):
         self._fused_kda_lean_min_seqs = math.ceil(
             self.fused_kda_lean_from * num_cus / self.num_local_heads
         )
-        self._fused_kda_max_seqs = (
-            self.fused_kda_waves * num_cus // self.num_local_heads
-        )
+        geometry = (self.num_local_heads, num_cus)
+        measured = geometry == self.fused_kda_lean_geometry and records <= 32
+        waves = self.fused_kda_waves if measured else 1
+        self._fused_kda_max_seqs = waves * num_cus // self.num_local_heads
         self._fused_kda_pool = None
 
     def _fused_kda_query_capacity(self, cache) -> int:
@@ -1852,7 +1858,7 @@ class KimiKDAAttention(nn.Module):
         num_seqs = 0
         if kda_metadata.num_prefills == 0 and getattr(kda_metadata, "replayssm", False):
             if self._fused_kda_max_seqs is None:
-                self._init_fused_kda_decode()
+                self._init_fused_kda_decode(cache.replay_buf_k.shape[2])
             if self._fused_kda_max_seqs > 0:
                 num_seqs = kda_metadata.num_decodes or kda_metadata.num_spec_decodes
                 past_one_wave = num_seqs * nlh > self._fused_kda_cus
