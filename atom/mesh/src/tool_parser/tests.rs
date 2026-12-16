@@ -915,3 +915,28 @@ fn v41_mapping_precedes_v4_family() {
         );
     }
 }
+
+/// Each format's `call_openers` hold where its parser finds a call: the answer's stops
+/// (`render::answer_stops`) end there, and the text before it bypasses the parser.
+#[tokio::test]
+async fn call_openers_hold_where_each_parser_finds_a_call() {
+    let factory = ParserFactory::new();
+    for (name, call) in [
+        ("qwen", "<tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n</tool_call>"),
+        ("qwen_xml", "<tool_call>\n<function=f>\n</function>\n</tool_call>"),
+        ("glm", "<tool_call>f\n</tool_call>"),
+        ("kimi", "<|tool_calls_section_begin|><|tool_call_begin|>functions.f:0<|tool_call_argument_begin|>{}<|tool_call_end|><|tool_calls_section_end|>"),
+        ("kimi_k3", "<|open|>tools<|sep|><|open|>call tool=\"f\" index=\"0\"<|sep|>{}<|close|>call<|sep|><|close|>tools<|sep|>"),
+        ("minimax", "]<]minimax[>[<tool_call>]<]minimax[>[<invoke name=\"f\">]<]minimax[>[</invoke>]<]minimax[>[</tool_call>"),
+        ("dsml", "<｜DSML｜tool_calls><｜DSML｜invoke name=\"f\"></｜DSML｜invoke></｜DSML｜tool_calls>"),
+        ("dsml_v41", "<｜DSML｜ calls><｜DSML｜ invoke name=\"f\"></｜DSML｜ invoke></｜DSML｜ calls>"),
+    ] {
+        let parser = factory.registry().create_parser(name).unwrap();
+        let reply = format!("Sure. {call}");
+        assert!(parser.has_tool_markers(&reply), "{name}");
+        let opens = (parser.call_openers().iter()).filter_map(|o| reply.find(o.as_str())).min();
+        assert_eq!(opens, Some("Sure. ".len()), "{name}");
+    }
+    let passthrough = factory.registry().create_parser("passthrough").unwrap();
+    assert!(passthrough.call_openers().is_empty());
+}

@@ -240,6 +240,10 @@ every endpoint, GSM8K, and a concurrency sweep.
   not.
 * `/v1/completions` requires `model` in the body, as the mesh's typed
   request does.
+* An unstreamed chat with `n` above 1 whose answers reach a stop runs each to
+  its end before the router cuts it; the OpenAI server aborts each at its
+  stop. A reply ended at a stop has no `ttft_s` / `tpot_s` / `latency_s` or
+  cached-token count in its usage.
 * DeepSeek V3.2 / V4 render a history tool call's arguments as the JSON
   string their checkpoints' encoders take, on both sides: ATOM's adapter for
   these encoders (`preserve_tool_call_arguments`) hands them over undecoded.

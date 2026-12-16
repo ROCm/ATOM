@@ -62,6 +62,10 @@ pub(crate) async fn tool_openers(
 /// cuts it at its start, as a generation would have stopped there whatever the chunking. A
 /// stop counts only if it ends before a tool call's opener begins, and none is read past one;
 /// the last characters that could still begin a stop or an opener are held until they cannot.
+///
+/// What it lets out comes in two parts: the answer before any call, sent as it is, and the
+/// text from a call's opener on, the tool parser's. Where no stop is read, or no opener is
+/// known, it is all the latter, so the tool parser reads the reply as it would without stops.
 #[derive(Debug, Default)]
 pub(crate) struct AnswerStops {
     stops: Vec<String>,
@@ -70,6 +74,9 @@ pub(crate) struct AnswerStops {
     /// The stop that cut the answer.
     pub matched: Option<String>,
 }
+
+/// The answer sent as it is, and the text for the tool parser.
+pub(crate) type Out = (String, String);
 
 impl AnswerStops {
     /// `openers`: the tool parser's (`ToolParser::call_openers`), where the request has tools.
@@ -86,13 +93,13 @@ impl AnswerStops {
         !self.stops.is_empty() && self.matched.is_none()
     }
 
-    /// The text of `piece` that can go out now.
-    pub(crate) fn feed(&mut self, piece: &str) -> String {
+    /// What of `piece` can go out now.
+    pub(crate) fn feed(&mut self, piece: &str) -> Out {
         if self.matched.is_some() {
-            return String::new();
+            return Out::default();
         }
         if self.stops.is_empty() {
-            return piece.to_string();
+            return (String::new(), piece.to_string());
         }
         self.held.push_str(piece);
         self.decide(false)
@@ -100,14 +107,41 @@ impl AnswerStops {
 
     /// The end of the answer, or of a part of it a reasoning block follows: what is held
     /// could begin no stop or opener any more.
-    pub(crate) fn flush(&mut self) -> String {
+    pub(crate) fn flush(&mut self) -> Out {
         if self.held.is_empty() {
-            return String::new();
+            return Out::default();
         }
         self.decide(true)
     }
 
-    fn decide(&mut self, last: bool) -> String {
+    /// One piece of the reply as the reasoning parser read it: its answer `normal`, whether
+    /// it held reasoning, and whether it ends in reasoning. The answer precedes the reasoning
+    /// a piece enters and follows the one it leaves, and no stop spans the reasoning. Also
+    /// whether the reasoning came before any stop, and so goes out.
+    pub(crate) fn read(&mut self, normal: &str, reasoned: bool, in_reasoning: bool) -> (Out, bool) {
+        let mut out = Out::default();
+        let mut add = |(answer, call): Out| {
+            out.0 += &answer;
+            out.1 += &call;
+        };
+        let kept = if in_reasoning {
+            add(self.feed(normal));
+            if reasoned {
+                add(self.flush());
+            }
+            self.matched.is_none()
+        } else {
+            if reasoned {
+                add(self.flush());
+            }
+            let kept = self.matched.is_none();
+            add(self.feed(normal));
+            kept
+        };
+        (out, kept)
+    }
+
+    fn decide(&mut self, last: bool) -> Out {
         let text = std::mem::take(&mut self.held);
         let call = (self.openers.iter())
             .filter_map(|opener| text.find(opener.as_str()))
@@ -125,13 +159,14 @@ impl AnswerStops {
             .min();
         if let Some((_, at, stop)) = first {
             self.matched = Some(stop.clone());
-            return text[..at].to_string();
+            return self.answer(&text[..at]);
         }
-        if call.is_some() {
+        if let Some(call) = call {
             self.stops.clear(); // the tool parser's from here
+            return (text[..call].to_string(), text[call..].to_string());
         }
-        if call.is_some() || last {
-            return text;
+        if last {
+            return self.answer(&text);
         }
         // The last characters that could begin a stop, the longest one's length less one.
         let longest = self
@@ -145,7 +180,15 @@ impl AnswerStops {
             Some(back) => (text[..lim].char_indices().rev().nth(back)).map_or(0, |(at, _)| at),
         };
         self.held = text[keep..].to_string();
-        text[..keep].to_string()
+        self.answer(&text[..keep])
+    }
+
+    /// `text`, answer before any call: sent as it is where the openers tell a call apart.
+    fn answer(&self, text: &str) -> Out {
+        match self.openers.is_empty() {
+            true => (String::new(), text.to_string()),
+            false => (text.to_string(), String::new()),
+        }
     }
 }
 
@@ -163,8 +206,8 @@ mod tests {
     fn read(stops: &[&str], chunks: &[&str]) -> (String, Option<String>) {
         let stops: Vec<String> = stops.iter().map(|s| s.to_string()).collect();
         let mut cut = AnswerStops::new(&stops, Vec::new());
-        let mut out: String = chunks.iter().map(|c| cut.feed(c)).collect();
-        out += &cut.flush();
+        let mut out: String = chunks.iter().map(|c| cut.feed(c).1).collect();
+        out += &cut.flush().1;
         (out, cut.matched)
     }
 
@@ -211,39 +254,76 @@ mod tests {
         let opened = |stops: &[&str], chunks: &[&str]| {
             let stops: Vec<String> = stops.iter().map(|s| s.to_string()).collect();
             let mut cut = AnswerStops::new(&stops, vec!["<tool_call>".to_string()]);
-            let mut out: String = chunks.iter().map(|c| cut.feed(c)).collect();
-            out += &cut.flush();
-            (out, cut.matched)
+            let (mut answer, mut call) = (String::new(), String::new());
+            let mut outs: Vec<Out> = chunks.iter().map(|c| cut.feed(c)).collect();
+            outs.push(cut.flush());
+            for out in outs {
+                answer += &out.0;
+                call += &out.1;
+            }
+            (answer, call, cut.matched)
         };
         let call = "<tool_call>{\"city\": \"Paris\"}</tool_call>";
         // Before the opener a stop cuts, the call with it, whatever the chunking.
         for chunks in [&["Look: END ", call][..], &[&format!("Look: END {call}")]] {
-            assert_eq!(
-                opened(&["END"], chunks),
-                ("Look: ".into(), Some("END".into()))
-            );
+            let cut = ("Look: ".into(), String::new(), Some("END".into()));
+            assert_eq!(opened(&["END"], chunks), cut);
         }
-        // Past it none is read; one reaching into it is not either.
-        let whole = format!("Look: {call} after");
+        // Past it none is read; one reaching into it is not either. The call from its
+        // opener on is the tool parser's.
+        let after = format!("{call} after");
+        let whole = format!("Look: {after}");
+        let split = [
+            "Look: <tool",
+            "_call>{\"city\": \"Paris\"}</tool_call> after",
+        ];
         for stop in ["Paris", "after", ": <", "<"] {
-            for chunks in [
-                &[
-                    "Look: <tool",
-                    "_call>{\"city\": \"Paris\"}</tool_call> after",
-                ][..],
-                &[&whole],
-            ] {
+            for chunks in [&split[..], &[&whole]] {
+                let read = opened(&[stop], chunks);
                 assert_eq!(
-                    opened(&[stop], chunks),
-                    (whole.clone(), None),
+                    read,
+                    ("Look: ".into(), after.clone(), None),
                     "{stop} {chunks:?}"
                 );
             }
         }
         // A held opener's beginning that ends the answer is answer text.
+        let cut = ("Done ".into(), String::new(), Some("<".into()));
+        assert_eq!(opened(&["<"], &["Done <"]), cut);
+    }
+
+    #[test]
+    fn a_stop_does_not_span_a_reasoning_block() {
+        let stops = ["</block>".to_string(), "END".to_string()];
+        let answer = |cut: &mut AnswerStops, normal, reasoned, in_reasoning| {
+            let ((_, text), kept) = cut.read(normal, reasoned, in_reasoning);
+            (text, kept)
+        };
+        // Answer, then a piece entering reasoning, then one leaving it: no stop spans it.
+        let mut cut = AnswerStops::new(&stops, Vec::new());
+        let mut text = answer(&mut cut, "a </bl", false, false).0;
+        text += &answer(&mut cut, "", true, true).0;
+        assert_eq!(text, "a </bl");
+        text += &answer(&mut cut, "ock> b", true, false).0;
+        text += &cut.flush().1;
+        assert_eq!((text.as_str(), cut.matched), ("a </block> b", None));
+        // One piece holding the answer and the reasoning it enters: the answer ends there.
+        let mut cut = AnswerStops::new(&stops, Vec::new());
         assert_eq!(
-            opened(&["<"], &["Done <"]),
-            ("Done ".into(), Some("<".into()))
+            answer(&mut cut, "a </bl", true, true),
+            ("a </bl".into(), true)
+        );
+        // A stop in the answer before the reasoning: the reasoning after it does not go out.
+        let mut cut = AnswerStops::new(&stops, Vec::new());
+        assert_eq!(
+            answer(&mut cut, "a END b", true, true),
+            ("a ".into(), false)
+        );
+        // A stop in the answer after the reasoning a piece leaves: the reasoning goes out.
+        let mut cut = AnswerStops::new(&stops, Vec::new());
+        assert_eq!(
+            answer(&mut cut, "a END b", true, false),
+            ("a ".into(), true)
         );
     }
 }

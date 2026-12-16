@@ -1910,6 +1910,14 @@ mod i_atom_structured_output {
             assert_eq!(ctx.answer_stops, answer);
             let engine = engine.into_iter().map(String::from).collect();
             assert_eq!(payload.stop.stop, Some(StringOrArray::Array(engine)));
+            // Read on the answer, an unstreamed reply's tokens are streamed to read them
+            // as they come; n above 1 is answered whole.
+            assert_eq!(payload.stream, !ctx.answer_stops.is_empty());
+            let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                              "stop": stops(), "n": 2});
+            let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+            let prepared = prepare_chat(Arc::new(request), None, Some("m".into()), &app);
+            assert!(!prepared.unwrap().0.stream);
             // Read on the answer, they are capped as ATOM's HTTP chat caps them.
             let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
                               "stop": ["x".repeat(1025)]});

@@ -255,7 +255,10 @@ pub fn prepare_chat_with(
         answer_stops = answer;
         payload.stop.stop = (!engine.is_empty()).then_some(StringOrArray::Array(engine));
         // Its tokens as they come, so that an unstreamed reply ends at its answer's stop
-        // (`chat_aggregator::read_to_answer_stop`); n above 1 is answered whole.
+        // (`chat_aggregator::read_to_answer_stop`).
+        // shortcut: n above 1 is answered whole (neither the bridge nor a Session streams
+        // it), so its replies run to their end before each is cut; abort each at its stop
+        // if that costs too much.
         payload.stream |= !answer_stops.is_empty() && payload.sampling.n <= 1;
     }
 

@@ -491,8 +491,17 @@ impl ToolParser for DsmlParser {
         text.contains(self.block_open.as_str())
     }
 
+    /// The sentinel, which starts a call here, and ATOM's marker-less section and invoke
+    /// openers (`START_MARKERS` of its DSML parsers).
     fn call_openers(&self) -> Vec<String> {
-        vec![self.block_open.clone()]
+        let openers = [
+            "<｜DSML｜",
+            "<invoke name=",
+            "<tool_calls>",
+            "<tool_call>",
+            "<calls>",
+        ];
+        openers.map(String::from).to_vec()
     }
 
     fn get_unstreamed_tool_args(&self) -> Option<Vec<ToolCallItem>> {

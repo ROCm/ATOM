@@ -186,8 +186,16 @@ async fn run_chat_stream(
                 }
                 completion_tokens += token_ids.len() as u32;
 
-                let (chunk_text, _stopped) = process_chunk_tokens(&mut stop_decoder, &token_ids);
-                if chunk_text.is_empty() {
+                // While stops are read, a token at a time: a chunk of several may hold answer
+                // text beside a reasoning block, which no stop spans.
+                let by_token = answer.reads() && reasoning_parser_available;
+                let pieces: Vec<String> = match by_token {
+                    true => (token_ids.iter())
+                        .map(|id| process_chunk_tokens(&mut stop_decoder, &[*id]).0)
+                        .collect(),
+                    false => vec![process_chunk_tokens(&mut stop_decoder, &token_ids).0],
+                };
+                if pieces.iter().all(String::is_empty) {
                     continue;
                 }
 
@@ -202,48 +210,41 @@ async fn run_chat_stream(
                     is_first = false;
                 }
 
-                let mut delta = chunk_text;
-
-                let in_reasoning = if reasoning_parser_available {
-                    let (normal_text, reasoning_chunk, in_reasoning) = process_reasoning_stream(
-                        &delta,
-                        &mut reasoning_parser,
-                        ctx.reasoning_parser_factory.as_ref(),
-                        ctx.configured_reasoning_parser.as_deref(),
-                        ctx.prompt_opener.as_deref(),
-                        literal_answer,
-                        request_id,
-                        model,
-                        created,
-                        system_fingerprint.as_deref(),
-                    )
-                    .await;
-                    if let Some(c) = reasoning_chunk {
-                        // A stop does not span the reasoning: held answer text goes first.
-                        let held = answer.flush();
-                        if !held.is_empty() {
-                            let chunk = ChatCompletionStreamResponse::builder(request_id, model)
-                                .created(created)
-                                .add_choice_content(INDEX, "assistant", held)
-                                .maybe_system_fingerprint(system_fingerprint.clone())
-                                .build();
-                            format_sse_chunk_into(&mut sse_buffer, &chunk, null_usage);
-                            send_bytes(tx, &sse_buffer, "content chunk")?;
-                        }
-                        if answer.matched.is_some() {
-                            break; // ended at a stop: dropping the stream aborts the call
-                        }
+                // The answer through the stops (`answer_stops`), before the tool parser reads
+                // it: what goes out as it is, and what the tool parser reads.
+                let (mut text, mut delta) = (String::new(), String::new());
+                let mut in_reasoning = false;
+                for piece in pieces {
+                    let (normal, reasoning_chunk) = if reasoning_parser_available {
+                        let (normal, reasoning_chunk, now_in) = process_reasoning_stream(
+                            &piece,
+                            &mut reasoning_parser,
+                            ctx.reasoning_parser_factory.as_ref(),
+                            ctx.configured_reasoning_parser.as_deref(),
+                            ctx.prompt_opener.as_deref(),
+                            literal_answer,
+                            request_id,
+                            model,
+                            created,
+                            system_fingerprint.as_deref(),
+                        )
+                        .await;
+                        in_reasoning = now_in;
+                        (normal, reasoning_chunk)
+                    } else {
+                        (piece, None)
+                    };
+                    let ((answer_text, parsed), kept) =
+                        answer.read(&normal, reasoning_chunk.is_some(), in_reasoning);
+                    text += &answer_text;
+                    delta += &parsed;
+                    if let (Some(c), true) = (reasoning_chunk, kept) {
                         format_sse_chunk_into(&mut sse_buffer, &c, null_usage);
                         send_bytes(tx, &sse_buffer, "reasoning chunk")?;
                     }
-                    delta = normal_text;
-                    in_reasoning
-                } else {
-                    false
-                };
-                // The answer through the stops, before the tool parser reads it.
-                if !in_reasoning {
-                    delta = answer.feed(&delta);
+                    if answer.matched.is_some() {
+                        break;
+                    }
                 }
 
                 let tool_choice_enabled =
@@ -253,6 +254,15 @@ async fn run_chat_stream(
                     && tools.is_some()
                     && (tool_parser_available || used_json_schema)
                 {
+                    if !text.is_empty() {
+                        let chunk = ChatCompletionStreamResponse::builder(request_id, model)
+                            .created(created)
+                            .add_choice_content(INDEX, "assistant", text)
+                            .maybe_system_fingerprint(system_fingerprint.clone())
+                            .build();
+                        format_sse_chunk_into(&mut sse_buffer, &chunk, null_usage);
+                        send_bytes(tx, &sse_buffer, "content chunk")?;
+                    }
                     let tool_chunks = if is_specific_function {
                         process_specific_function_stream(
                             &delta,
@@ -292,6 +302,7 @@ async fn run_chat_stream(
                     continue;
                 }
 
+                let delta = text + &delta;
                 if !delta.is_empty() {
                     let chat_logprobs = logprobs
                         .as_ref()
@@ -317,11 +328,12 @@ async fn run_chat_stream(
             } => {
                 let flushed = match stop_decoder.flush() {
                     SequenceDecoderOutput::Text(text) => answer.feed(&text),
-                    _ => String::new(),
+                    _ => Default::default(),
                 };
                 // The answer has ended: what was held could begin no stop.
                 {
-                    let text = flushed + &answer.flush();
+                    let held = answer.flush();
+                    let text = flushed.0 + &flushed.1 + &held.0 + &held.1;
                     if !text.is_empty() {
                         let chunk = ChatCompletionStreamResponse::builder(request_id, model)
                             .created(created)

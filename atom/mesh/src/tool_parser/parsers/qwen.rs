@@ -519,7 +519,11 @@ mod coder {
         }
 
         fn call_openers(&self) -> Vec<String> {
-            vec![self.tool_call_start_token.to_string()]
+            // ATOM's Qwen3 parser's, `<function=` among them.
+            vec![
+                self.tool_call_start_token.to_string(),
+                "<function=".to_string(),
+            ]
         }
 
         fn get_unstreamed_tool_args(&self) -> Option<Vec<ToolCallItem>> {
@@ -866,7 +870,7 @@ mod json {
         }
 
         fn call_openers(&self) -> Vec<String> {
-            vec!["<tool_call>".to_string()]
+            vec!["<tool_call>".to_string(), "<function=".to_string()]
         }
 
         fn get_unstreamed_tool_args(&self) -> Option<Vec<crate::tool_parser::types::ToolCallItem>> {

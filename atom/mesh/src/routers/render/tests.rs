@@ -4366,6 +4366,13 @@ mod h_atom_native_tool_calls {
                 "auto",
                 Some("No call."),
             ),
+            // The text before the stop goes out whole, though it ends as an opener begins.
+            (
+                format!("Hello world <END {CALL}"),
+                "END",
+                "auto",
+                Some("Hello world <"),
+            ),
             (format!("Look: {CALL}"), "Paris", "auto", None),
             (format!("Calling\n{CALL}"), "\n<", "auto", None),
             (format!("Calling{CALL}"), "<", "auto", None),
@@ -4709,6 +4716,11 @@ mod answer_stops_chat {
         assert_eq!(read.content.trim(), "<block>no </bl");
         assert_eq!((read.finish, read.matched), ("stop".into(), Value::Null));
         assert!(read.completed);
+        // Unstreamed, its tokens came in steps to the end, which, untimed, is timed here.
+        let read = unstreamed(ctx(false), steps(&reply, FinishReason::Stop)).await;
+        assert_eq!(read.content.trim(), "<block>no </bl");
+        assert!(read.usage["latency_s"].is_number(), "{}", read.usage);
+        assert!(read.completed);
     }
 
     #[tokio::test]
@@ -4761,7 +4773,8 @@ mod answer_stops_chat {
     }
 
     /// A stop does not span a reasoning block in the answer (Kimi-K3 reopening its think
-    /// channel): the answer held before it goes out first.
+    /// channel), whatever the chunking: the answer held before it goes out first, and one
+    /// before it still ends the reply there.
     #[tokio::test]
     async fn a_stop_does_not_span_a_reasoning_block() {
         use crate::tokenizer::huggingface::HuggingFaceTokenizer;
@@ -4771,20 +4784,58 @@ mod answer_stops_chat {
         let path = dir.path().join("tokenizer.json");
         let tokenizer: Arc<dyn Tokenizer> =
             Arc::new(HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap());
-        let reply = "a </bl<|open|>think<|sep|>r<|close|>think<|sep|>ock> b";
-        let ids = tokenizer.encode(reply, false).unwrap().token_ids().to_vec();
-        let mut ctx = ctx(true);
-        ctx.stop_decoder = create_stop_decoder(&tokenizer, None, None, true, false);
-        ctx.tokenizer = tokenizer;
-        let reasoning = test_mocks::reasoning_parser_factory();
-        crate::reasoning::register(&reasoning);
-        ctx.reasoning_parser_factory = Some(reasoning);
-        ctx.configured_reasoning_parser = Some("kimi_k3".to_string());
-        let read = streamed(ctx, steps(&ids, FinishReason::Stop)).await;
-        assert_eq!(
-            (read.content.as_str(), read.reasoning.as_str()),
-            ("a </block> b", "r")
-        );
-        assert_eq!(read.matched, Value::Null);
+        let think = "<|open|>think<|sep|>r<|close|>think<|sep|>";
+        for (reply, stop, content, matched, streams) in [
+            (
+                format!("a </bl{think}ock> b"),
+                "</block>",
+                "a </block> b",
+                Value::Null,
+                &[true][..],
+            ),
+            (
+                format!("a END{think} b"),
+                "END",
+                "a",
+                "END".into(),
+                &[true, false],
+            ),
+        ] {
+            let ids = tokenizer
+                .encode(&reply, false)
+                .unwrap()
+                .token_ids()
+                .to_vec();
+            for (&stream, step) in streams
+                .iter()
+                .flat_map(|s| [(s, 1), (s, 4), (s, ids.len())])
+            {
+                let mut ctx = ctx(stream);
+                ctx.stop_decoder = create_stop_decoder(&tokenizer, None, None, true, false);
+                ctx.tokenizer = Arc::clone(&tokenizer);
+                ctx.answer_stops = vec![stop.to_string()];
+                let reasoning = test_mocks::reasoning_parser_factory();
+                crate::reasoning::register(&reasoning);
+                ctx.reasoning_parser_factory = Some(reasoning);
+                ctx.configured_reasoning_parser = Some("kimi_k3".to_string());
+                let mut items: Vec<ScriptedItem> = (ids.chunks(step))
+                    .map(|ids| {
+                        ScriptedItem::Ok(TokenChunk::Partial {
+                            token_ids: ids.to_vec(),
+                            logprobs: None,
+                        })
+                    })
+                    .collect();
+                items.push(ScriptedItem::Ok(complete(Vec::new(), FinishReason::Stop)));
+                let read = match stream {
+                    true => streamed(ctx, items).await,
+                    false => unstreamed(ctx, items).await,
+                };
+                let case = format!("{reply:?} streamed={stream} step={step}");
+                assert_eq!(read.content.trim(), content, "{case}");
+                assert_eq!(read.matched, matched, "{case}");
+                assert_eq!(read.completed, matched.is_null(), "{case}");
+            }
+        }
     }
 }

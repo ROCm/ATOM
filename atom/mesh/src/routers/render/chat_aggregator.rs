@@ -1,7 +1,7 @@
 //! Aggregate a `TokenHandle<TokenChunk>` into a non-streaming
 //! `ChatCompletionResponse`.
 
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, sync::Arc, time::Instant};
 
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
@@ -34,7 +34,9 @@ use crate::{
             logprob_conversion::token_logprobs_to_chat,
         },
         token_handle::{
-            token_chunk::{FinishReason, MatchedStop, TokenChunk, Usage as ChunkUsage, WorkerMeta},
+            token_chunk::{
+                FinishReason, MatchedStop, SeqTiming, TokenChunk, Usage as ChunkUsage, WorkerMeta,
+            },
             token_handle::TokenHandle,
         },
     },
@@ -229,40 +231,47 @@ async fn read_to_answer_stop(
             .is_some_and(|f| check_reasoning_parser_availability(f, reasoning, model));
     let mut parser = None;
     let (mut ids, mut completes) = (Vec::new(), Vec::new());
+    let (mut first_at, mut last_at) = (None, None);
     while let Some(item) = stream.next().await {
         match item.map_err(Response::from)? {
             TokenChunk::Partial { token_ids, .. } => {
                 ids.extend_from_slice(&token_ids);
+                let now = Instant::now();
+                first_at.get_or_insert(now);
+                last_at = Some(now);
                 if !answer.reads() {
                     continue;
                 }
-                let (text, _) = process_chunk_tokens(&mut decoder, &token_ids);
-                let (normal, in_reasoning) = if reads_reasoning {
-                    let opener = ctx.prompt_opener.as_deref();
-                    let (normal, reasoned, in_reasoning) = process_reasoning_stream(
-                        &text,
-                        &mut parser,
-                        reasoning_factory,
-                        reasoning,
-                        opener,
-                        literal_answer,
-                        &ctx.request_id,
-                        model,
-                        ctx.created,
-                        None,
-                    )
-                    .await;
-                    if reasoned.is_some() {
-                        answer.flush(); // a stop does not span the reasoning
+                // A token at a time, as the streamed chat reads it while stops are read.
+                for id in token_ids {
+                    let (text, _) = process_chunk_tokens(&mut decoder, &[id]);
+                    let (normal, reasoned, in_reasoning) = if reads_reasoning {
+                        let (normal, reasoned, in_reasoning) = process_reasoning_stream(
+                            &text,
+                            &mut parser,
+                            reasoning_factory,
+                            reasoning,
+                            ctx.prompt_opener.as_deref(),
+                            literal_answer,
+                            &ctx.request_id,
+                            model,
+                            ctx.created,
+                            None,
+                        )
+                        .await;
+                        (normal, reasoned.is_some(), in_reasoning)
+                    } else {
+                        (text, false, false)
+                    };
+                    answer.read(&normal, reasoned, in_reasoning);
+                    if answer.matched.is_some() {
+                        break;
                     }
-                    (normal, in_reasoning)
-                } else {
-                    (text, false)
-                };
-                if !in_reasoning {
-                    answer.feed(&normal);
                 }
                 if answer.matched.is_some() {
+                    // shortcut: no worker meta arrives after a cut, so ATOM's usage fields
+                    // (cached tokens, timings) are left out, as streamed; carry them on
+                    // Partial chunks if clients need them.
                     let completion_tokens = ids.len() as u32;
                     let prompt_tokens = ctx.prompt_tokens;
                     return Ok(vec![TokenChunk::Complete {
@@ -290,10 +299,24 @@ async fn read_to_answer_stop(
                 usage,
                 logprobs,
                 input_logprobs,
-                meta,
+                mut meta,
             } => {
-                if token_ids.is_empty() {
-                    token_ids = std::mem::take(&mut ids); // a streamed reply's ends with none
+                if token_ids.is_empty() && !ids.is_empty() {
+                    // Streamed for its stops: its ids came in steps, and a Generate's end is
+                    // untimed, so it is timed here, as the bridge times its steps.
+                    if meta
+                        .timing
+                        .is_none_or(|timing| timing == SeqTiming::default())
+                    {
+                        let since = |at: Instant| at.duration_since(ctx.started).as_secs_f64();
+                        let steps = (ids.len() - 1).max(1) as f64;
+                        meta.timing = first_at.zip(last_at).map(|(first, last)| SeqTiming {
+                            ttft: since(first),
+                            tpot: last.duration_since(first).as_secs_f64() / steps,
+                            latency: since(Instant::now()),
+                        });
+                    }
+                    token_ids = std::mem::take(&mut ids);
                 }
                 completes.push(TokenChunk::Complete {
                     token_ids,
@@ -406,7 +429,8 @@ async fn process_choice(
         let tools = &chat_request.tools;
         let openers = tool_openers(tools, tool_parser_factory, configured_tool_parser, model);
         let mut answer = AnswerStops::new(answer_stops, openers.await);
-        let cut = answer.feed(&processed_text) + &answer.flush();
+        let ((before, after), (held, _)) = (answer.feed(&processed_text), answer.flush());
+        let cut = before + &after + &held;
         if let Some(stop) = answer.matched {
             processed_text = cut;
             answer_stop = Some(stop);

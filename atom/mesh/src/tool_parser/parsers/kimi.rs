@@ -339,7 +339,8 @@ mod k2 {
         }
 
         fn call_openers(&self) -> Vec<String> {
-            vec!["<|tool_calls_section_begin|>".to_string()]
+            let openers = ["<|tool_calls_section_begin|>", "<|tool_call_begin|>"];
+            openers.map(String::from).to_vec()
         }
 
         fn get_unstreamed_tool_args(&self) -> Option<Vec<ToolCallItem>> {
@@ -777,8 +778,10 @@ mod k3 {
             self.tools_open_re.is_match(text)
         }
 
+        /// ATOM's `KimiK3ToolParser` region markers: the tools channel, or a call.
         fn call_openers(&self) -> Vec<String> {
-            vec!["<|open|>tools<|sep|>".to_string()]
+            let openers = ["<|open|>tools<|sep|>", "<|open|>call tool=\""];
+            openers.map(String::from).to_vec()
         }
 
         fn reset(&mut self) {

@@ -459,8 +459,10 @@ impl ToolParser for MiniMaxParser {
         text.contains(MINIMAX_NS)
     }
 
+    /// The namespace token, or a call without it, as ATOM's MiniMax parser reads them.
     fn call_openers(&self) -> Vec<String> {
-        vec![MINIMAX_NS.to_string()]
+        let openers = [MINIMAX_NS, self.tool_call_start_token, "<invoke name=\""];
+        openers.map(String::from).to_vec()
     }
 
     fn get_unstreamed_tool_args(&self) -> Option<Vec<ToolCallItem>> {

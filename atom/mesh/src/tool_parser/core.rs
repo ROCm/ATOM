@@ -123,8 +123,10 @@ pub trait ToolParser: Send + Sync {
     /// Check if text contains tool calls in this parser's format
     fn has_tool_markers(&self, text: &str) -> bool;
 
-    /// The literals `has_tool_markers` finds a call by: the answer's text ends at the first,
-    /// and a chat's stops are not read past it (`render::answer_stops`).
+    /// The literals a call may begin with, in this parser or in ATOM's for this format: the
+    /// answer's text ends at the first, a chat's stops are not read past it, and the text
+    /// before it is sent as it is (`render::answer_stops`). None: no stop sends text past
+    /// this parser.
     fn call_openers(&self) -> Vec<String> {
         Vec::new()
     }
