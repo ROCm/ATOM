@@ -443,8 +443,8 @@ class NativeStateLMCacheMPConnectorScheduler(LMCacheMPConnectorScheduler):
         if (
             not self._save_pending_ckpt
             or self._page_only
-            or not getattr(seq, "has_per_req_cache", False)
-            or getattr(seq, "leave_reason", "") in ("", "aborted")
+            or not seq.has_per_req_cache
+            or seq.leave_reason in ("", "aborted")
         ):
             return False
         entry = self._save_tracker.get(str(seq.id))
