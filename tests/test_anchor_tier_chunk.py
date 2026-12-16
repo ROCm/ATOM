@@ -10,6 +10,7 @@ floor, where the scheduler reads the tier's chunk, and main's grid contract
 with the floor in place of the joint load's.
 """
 
+import pytest
 from conftest import MockConfig
 from test_state_checkpoint import TestPromptEndAnchorTemplateMargin as _GridBase
 
@@ -73,6 +74,25 @@ class TestAnchorOnTierChunk:
         monkeypatch.setenv("ATOM_SCHED_ANCHOR_TIER_CHUNK", "0")
         off = Scheduler(MockConfig(enable_prefix_caching=True, kv_cache_block_size=4))
         assert off.block_manager._anchor_chunk_tokens == 0
+
+    @pytest.mark.parametrize("pd", [True, False])
+    def test_no_floor_without_an_offload_connector(self, monkeypatch, pd):
+        """A P/D connector (`is_offload` False), or none at all, keeps the
+        anchors where they are, even with a tier chunk in config."""
+        import types
+
+        import atom.utils.forward_context as fc
+        from atom.model_engine import state_offload
+
+        stub = types.SimpleNamespace(
+            is_offload=False, make_block_pool=lambda *a, **k: None
+        )
+        stub = stub if pd else None
+        monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: stub)
+        monkeypatch.setattr(state_offload, "state_tier_chunk_tokens", lambda c: 8)
+        monkeypatch.setenv("ATOM_SCHED_ANCHOR_TIER_CHUNK", "1")
+        sched = Scheduler(MockConfig(enable_prefix_caching=True, kv_cache_block_size=4))
+        assert sched.block_manager._anchor_chunk_tokens == 0
 
 
 class TestTierChunkFloorsTheDemandToo(_GridBase):

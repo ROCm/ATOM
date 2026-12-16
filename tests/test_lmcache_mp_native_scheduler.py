@@ -1484,6 +1484,21 @@ def test_an_unaligned_or_aborted_pending_checkpoint_is_not_waited_for(monkeypatc
     assert scheduler.should_defer_free(other) is False
 
 
+def test_another_request_under_the_same_id_is_not_held(monkeypatch):
+    """The save tracker names the request object it tracks: another request
+    under the same id (a resubmitted id) is not held for that one's store."""
+    monkeypatch.setenv("ATOM_SCHED_SAVE_PENDING_CKPT", "1")
+    scheduler, checkpoints, _ = make_scheduler(monkeypatch)
+    tracked = sequence()
+    checkpoint(scheduler, checkpoints, tracked, 16, ready=False)
+    scheduler.update_state_after_alloc(tracked)
+    other = sequence()  # same id and prompt, another request object
+    other.leave_reason = "stop"
+    assert scheduler.should_defer_free(other) is False
+    tracked.leave_reason = "stop"
+    assert scheduler.should_defer_free(tracked) is True
+
+
 def _one_token_beside_a_decode(monkeypatch):
     """An engine in deferred-output mode, the anchor written mid-forward
     (Kimi-K3), with a decoding request and a one-token request added."""

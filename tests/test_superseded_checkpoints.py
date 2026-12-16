@@ -330,6 +330,44 @@ def test_an_image_with_an_offload_store_in_flight_is_left_alone_until_it_settles
     assert all(r.prefix_hash != 11 for r in c.store.records.values())
 
 
+def test_a_settle_waits_for_every_dispatched_store_of_the_image():
+    """`_hash_in_flight` dispatches one store of an image at a time. Should two
+    ever be dispatched, the first one's report must not supersede the image
+    the second is still reading."""
+    c = coordinator()
+    chain = [10, 11, 12, 13]
+    drop_superseded(c, lambda s: chain)
+    land(c, seq(), 11)
+    cid = c.store.lookup(11)
+    first, _ = c.store._pin_offload_source(cid, timeout_reclaimable=False)
+    second, _ = c.store._pin_offload_source(cid, timeout_reclaimable=False)
+    land(c, seq(), 13)  # 11 is held back for its stores
+    c.store.release_offload_store_source(first)
+    c.store.settle_offload_store(first)
+    assert c.store.contains(11)  # the second store still reads it
+    c.store.release_offload_store_source(second)
+    c.store.settle_offload_store(second)
+    assert not c.store.contains(11)
+    assert c.checkpoint_fates()["checkpoints_superseded_after_offload"] == 1
+
+
+def test_a_settle_leaves_an_image_its_hash_no_longer_names():
+    """The settle supersedes the held-back image only while the index still
+    files it under its hash, so it never drops an entry naming another image."""
+    c = coordinator()
+    chain = [10, 11, 12, 13]
+    drop_superseded(c, lambda s: chain)
+    land(c, seq(), 11)
+    op, _ = c.store.acquire_checkpoint_source(11)
+    land(c, seq(), 13)  # 11 is held back for its store
+    newer = c.store.lookup(13)
+    c.store.hash_to_checkpoint[11] = newer  # the index moved on under the policy
+    c.store.release_offload_store_source(op)
+    c.store.settle_offload_store(op)
+    assert c.store.hash_to_checkpoint[11] == newer
+    assert c.checkpoint_fates()["checkpoints_superseded_after_offload"] == 0
+
+
 def test_a_reclaimed_offload_pin_drops_the_pending_supersede():
     c = coordinator()
     chain = [10, 11, 12, 13]
