@@ -21,6 +21,9 @@ logger = logging.getLogger(__name__)
 class CriticWorker(BaseWorker):
     """Computes V(s_t) using an LLM backbone + value head via Engine abstraction."""
 
+    # Set by the first fallback to log-probs, so its warning shows once per process.
+    _no_value_head_warned = False
+
     def __init__(
         self, rank: int, world_size: int, config: dict[str, Any] | None = None
     ) -> None:
@@ -82,6 +85,17 @@ class CriticWorker(BaseWorker):
             "CriticWorker: initialized %s engine for value model.", backend_key
         )
 
+    def _warn_no_value_head(self) -> None:
+        """Warn, once per process, that the critic's values are log-probs."""
+        if CriticWorker._no_value_head_warned:
+            return
+        CriticWorker._no_value_head_warned = True
+        logger.warning(
+            "Critic engine has no value head (its output has no 'values'): the "
+            "critic uses the model's token log-probs as its values, so PPO's GAE "
+            "advantages and value loss do not come from a learned value function."
+        )
+
     def _build_engine_config(
         self,
         backend: str,
@@ -128,6 +142,7 @@ class CriticWorker(BaseWorker):
         elif "values" in output:
             values = output["values"]
         else:
+            self._warn_no_value_head()
             # Fallback: if the engine returns logits, take the last hidden state projected to scalar
             # This handles the case where we're using a language_model engine
             values = output.get("model_output", {}).get(
@@ -165,6 +180,7 @@ class CriticWorker(BaseWorker):
         def loss_fn(model_output: dict, data: dict) -> tuple:
             values = model_output.get("values")
             if values is None:
+                self._warn_no_value_head()
                 values = model_output.get("log_probs")
             if values is None:
                 raise RuntimeError("Critic model output has no 'values' key")
