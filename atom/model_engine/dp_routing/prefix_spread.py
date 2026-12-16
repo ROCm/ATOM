@@ -401,6 +401,34 @@ class PrefixSpreadRouter:
         )
         return Route(rank, "explicit_total", credit, loaded)
 
+    # -- index only (session affinity with ATOM_DP_SESSION_PREFIX_OWNER_TOKENS) --
+
+    def confirmed_hits(self, seq: Any, n_ranks: int) -> dict[int, int]:
+        """Longest prefix of `seq`'s prompt this index lists on each rank from
+        a prefill that has completed. Read-only.
+
+        The router's record, not the rank's cache. The index is an LRU with a
+        token budget, kept on the router side, and hears nothing of a rank's
+        KV evictions: a rank may no longer hold what it is listed with, and
+        the request then prefills what it was routed for. Unlike `_rank_hits`
+        it lists no prefix that is still being prefilled: a session that moves
+        for one stays on that rank for good, so it moves only for a prefill
+        that finished."""
+        hits: dict[int, int] = {}
+        path = self._path(seq.prompt_hash_chain)
+        # Every ancestor on the same rank, completed prefills only.
+        for _edge, hit, continuous in self._continuous_local_path(
+            path, range(n_ranks), include_pending=False
+        ):
+            for rank in continuous:
+                hits[rank] = hit
+        return hits
+
+    def record(self, seq: Any, rank: int) -> None:
+        """Index `seq` on `rank`, where another policy placed it: its prefix
+        becomes that rank's once its prefill completes (`prefill_complete`)."""
+        self._record(seq.prompt_hash_chain, rank, seq.id, 0)
+
     def _credit(self, seq, rank, hits, owner, path, in_tier=None):
         local = hits.get(rank, 0)
         if rank == owner or not self.tier.loads:

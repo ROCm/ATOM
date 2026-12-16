@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Fast CPU-only test of Fix A backpressure dispatch (ATOM_DP_DISPATCH_DEPTH).
 
 Builds a bare CoreManager via __new__ (same pattern as tests/test_dp_load_balance.py),
@@ -16,6 +19,7 @@ from threading import Lock
 from types import SimpleNamespace
 
 import pytest
+from wait_helpers import WAIT_S
 
 from atom.config import KVEventsConfig
 from atom.model_engine.engine_core_mgr import CoreManager
@@ -286,7 +290,7 @@ def test_concurrent_add_and_refill_dispatches_once():
 
     def release_loop():
         try:
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + WAIT_S
             while time.monotonic() < deadline:
                 sid = None
                 with mgr._lb_lock:
