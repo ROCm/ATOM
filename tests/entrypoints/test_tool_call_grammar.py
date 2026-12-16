@@ -799,6 +799,30 @@ def test_loose_tool_parameters_the_grammar_can_read_are_held(parameters, grammar
     assert _configure(params, _recorder([]), tools=[tool(parameters)])
 
 
+HUGE = 10**309  # a JSON integer past float's range
+
+
+@pytest.mark.parametrize(
+    "value", [{"type": "integer", "enum": [HUGE]}, {"const": HUGE}]
+)
+def test_an_integer_past_float_range_is_a_400_or_left_free(value, grammar_on):
+    """The grammar compiler cannot hold such a literal: preparation refuses
+    it, a 400 beside a response format, calls left free without one."""
+    tools = [tool({"type": "object", "properties": {"n": value}})]
+    with pytest.raises(ValueError, match="number out of range"):
+        answer_matcher({"type": "object"}, tools)
+
+    def prepare(params, *args):
+        compiler = guidance.GrammarCompiler(
+            guidance.grammar_tokenizer(TOKENIZER, VOCAB, [EOS])
+        )
+        compiler.compile_json_schema(params.json_schema, params.structured_tool_format)
+
+    params = _params()
+    assert not _configure(params, NS(prepare_structured_request=prepare), tools=tools)
+    assert params.json_schema is None
+
+
 def test_a_route_can_refuse_a_k3_response_format(monkeypatch):
     from atom.entrypoints.openai import api_server
 

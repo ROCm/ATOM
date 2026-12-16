@@ -154,7 +154,9 @@ def _is_kind(value, kind: str) -> bool:
     if isinstance(value, bool) or value is None:
         return kind == ("boolean" if isinstance(value, bool) else "null")
     if isinstance(value, (int, float)):
-        return kind == "number" or (kind == "integer" and float(value).is_integer())
+        # Not float(value): a JSON integer past float's range overflows it.
+        whole = isinstance(value, int) or value.is_integer()
+        return kind == "number" or (kind == "integer" and whole)
     return kind == {str: "string", list: "array", dict: "object"}.get(type(value))
 
 
