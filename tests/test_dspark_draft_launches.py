@@ -1,0 +1,129 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""The MiniMax-M3.1 DSpark draft layer as two launches (`dspark_draft_mono`, C4
+decode round 1) without a GPU: which blocks and layers the launches serve (the
+rest keep the production layers) and the k5 context they accept."""
+
+import ctypes
+import sys
+import types
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from atom.model_ops import dspark_draft_mono as mono
+
+
+def _fake_module(monkeypatch, name, **attrs):
+    mod = types.ModuleType(name)
+    for k, v in attrs.items():
+        setattr(mod, k, v)
+    monkeypatch.setitem(sys.modules, name, mod)
+
+
+@pytest.fixture
+def env(monkeypatch):
+    """gfx1250 TP4 with a k5 context laid out as aiter lays it out."""
+    e = SimpleNamespace(tp=4, gfx="gfx1250", rank=2, ctr_off=0)
+    hidden = mono.HIDDEN
+    max_rows = 256
+    slot = max_rows * (hidden // 8)
+    inbox = [0x10000000 * (i + 1) for i in range(4)]
+
+    def group():
+        ctr = inbox[e.rank] + 3 * 4 * slot * 16 + e.ctr_off
+        e.raw = (ctypes.c_uint64 * 8)(e.rank, max_rows, slot, *inbox, ctr)
+        ca = SimpleNamespace(_k5_ctx=ctypes.addressof(e.raw))
+        return SimpleNamespace(
+            device_communicator=SimpleNamespace(ca_comm=ca), rank_in_group=e.rank
+        )
+
+    _fake_module(
+        monkeypatch,
+        "aiter.dist.parallel_state",
+        get_tp_group=group,
+        get_tensor_model_parallel_world_size=lambda: e.tp,
+    )
+    _fake_module(
+        monkeypatch, "aiter.jit.utils.chip_info", get_gfx_runtime=lambda: e.gfx
+    )
+    monkeypatch.setattr(mono, "_info", None)
+    monkeypatch.setenv("ATOM_DSPARK_DRAFT_LAUNCHES", "1")
+    return e
+
+
+def _lin(n, k):
+    return SimpleNamespace(
+        native_a8_group_rows=1,
+        weight=SimpleNamespace(
+            is_shuffled=True, dtype=torch.float8_e4m3fn, shape=(n, k)
+        ),
+        weight_scale=SimpleNamespace(shape=(n, k // 32)),
+        bias=None,
+    )
+
+
+def _layer(heads=16, kv_heads=1):
+    attn = SimpleNamespace(
+        num_heads=heads,
+        num_kv_heads=kv_heads,
+        head_dim=128,
+        rotary_emb=SimpleNamespace(rotary_dim=64),
+        qkv_proj=_lin(mono.QSIZE + 256, mono.HIDDEN),
+        o_proj=_lin(mono.HIDDEN, mono.QSIZE),
+    )
+    mlp = SimpleNamespace(
+        gate_up_proj=_lin(2 * mono.INTER, mono.HIDDEN),
+        down_proj=_lin(mono.HIDDEN, mono.INTER),
+        swiglu_limit=7.0,
+    )
+    return SimpleNamespace(self_attn=attn, mlp=mlp)
+
+
+def _cache():
+    k16 = torch.zeros(4, 1, 8, 16, 16).to(torch.float8_e4m3fn)
+    v16 = torch.zeros(4, 1, 1, 128, 16).to(torch.float8_e4m3fn)
+    return k16, v16, torch.zeros(4, 1, 16), torch.zeros(4, 1, 16)
+
+
+def test_the_measured_block_is_served(env):
+    assert mono.usable(_layer(), 8, _cache())
+    assert mono.usable(_layer(), 1, _cache())
+
+
+@pytest.mark.parametrize("rows", [0, 9, 16])
+def test_other_row_counts_keep_production(env, rows):
+    assert not mono.usable(_layer(), rows, _cache())
+
+
+@pytest.mark.parametrize("field, value", [("tp", 8), ("tp", 2), ("gfx", "gfx950")])
+def test_other_deployments_keep_production(env, field, value):
+    setattr(env, field, value)
+    assert not mono.usable(_layer(), 8, _cache())
+
+
+def test_other_layer_shapes_or_no_cache_keep_production(env):
+    assert not mono.usable(_layer(heads=32, kv_heads=2), 8, _cache())
+    assert not mono.usable(_layer(), 8, None)
+    bf16 = tuple(t.to(torch.bfloat16) if i < 2 else t for i, t in enumerate(_cache()))
+    assert not mono.usable(_layer(), 8, bf16)
+
+
+def test_the_flag_off_keeps_production(env, monkeypatch):
+    monkeypatch.setenv("ATOM_DSPARK_DRAFT_LAUNCHES", "0")
+    assert not mono.usable(_layer(), 8, _cache())
+
+
+def test_another_k5_layout_keeps_production(env):
+    env.ctr_off = 64
+    assert mono._k5_info() is None
+    assert not mono.usable(_layer(), 8, _cache())
+
+
+def test_the_k5_context_is_read_once(env):
+    _inbox, _ctr, slot, rank, max_rows = mono._k5_info()
+    assert (rank, max_rows, slot) == (2, 256, 256 * (mono.HIDDEN // 8))
+    env.rank = 1  # a later change of the context is not re-read
+    assert mono._k5_info()[3] == 2

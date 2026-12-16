@@ -161,6 +161,7 @@ from atom.utils import (
     CpuGpuBuffer,
     envs,
     get_hf_text_config,
+    hip_copy,
     init_exit_handler,
     resolve_obj_by_qualname,
     worker_process_name,
@@ -223,6 +224,10 @@ MONO_VERIFY_HEAD = "atom.mono.lm_head.head.bind_verify_head"
 # copied to the host (`_defer_pp_last_output`).
 PP_OUTPUT_PENDING = "PP_OUTPUT_PENDING"
 
+# Decode steps between two `device verdict:` coverage lines
+# (`ModelRunner._note_device_verdict`): ~90 s at a 9 ms step.
+_DV_REPORT_STEPS = 10000
+
 
 def split_rows_graph_ladder(sizes, step: int, max_bs: int) -> list[int]:
     """Capture ladder for SP, which splits a batch's rows over ranks: one batch
@@ -277,6 +282,15 @@ class TokenLocations(NamedTuple):
 
 
 class tokenIDProcessor:
+    # `_ids_pinned_view`'s ring, set by `__init__` (None: a processor built
+    # without it copies with `Tensor.to`).
+    _ids_pinned_ring = None
+
+    # Early output / device verdict (see `clean`); class defaults too, for
+    # processors built without `__init__`.
+    _early_taken: tuple | None = None
+    prev_spec_counts_gpu: torch.Tensor | None = None
+
     def __init__(
         self,
         runner: "ModelRunner",
@@ -336,6 +350,9 @@ class tokenIDProcessor:
         # at a fixed address (a drafter's own buffer) its next writer waits on
         # the copy's own event instead (`await_draft_ids_copy`).
         self.async_copy_stream = torch.cuda.Stream(runner.device)
+        # `send_to_cpu_async`'s pinned destinations (`_ids_pinned_view`).
+        self._ids_pinned_ring: list[torch.Tensor | None] = [None] * 8
+        self._ids_pinned_next = 0
         self.zero_spec_counts = torch.zeros(
             2 * self._output_request_capacity, dtype=torch.int32, device=device
         )
@@ -352,7 +369,13 @@ class tokenIDProcessor:
         copy_done = copy_done or torch.cuda.Event()
         with torch.cuda.stream(self.async_copy_stream):
             data_ready.wait(stream=self.async_copy_stream)
-            cpu_tensor = gpu_tensor.to("cpu", non_blocking=True)
+            cpu_tensor = self._ids_pinned_view(gpu_tensor, len(cpu_tensor_handle))
+            if cpu_tensor is not None:
+                hip_copy.copy_async(
+                    cpu_tensor, gpu_tensor, hip_copy.D2H, self.async_copy_stream
+                )
+            else:
+                cpu_tensor = gpu_tensor.to("cpu", non_blocking=True)
             cpu_logprobs = (
                 gpu_logprobs.to("cpu", non_blocking=True)
                 if gpu_logprobs is not None
@@ -363,6 +386,30 @@ class tokenIDProcessor:
         # them until recv_async_output has waited on copy_done.
         cpu_tensor_handle.append((cpu_tensor, copy_done, (gpu_tensor, gpu_logprobs)))
         self.logprobs_cpu.append(cpu_logprobs)
+
+    def _ids_pinned_view(self, gpu_tensor: torch.Tensor, pending: int):
+        """A pinned destination for ``gpu_tensor`` from a ring of persistent
+        slots, for one plain memcpy (`hip_copy`), or None (the caller copies
+        with `Tensor.to`). An entry is received, its copy waited on and its ids
+        read out one step later (deferred output), so ``pending`` stays far
+        inside the ring; a slot is rewritten only ``len(ring)`` sends later."""
+        ring = self._ids_pinned_ring
+        if (
+            ring is None
+            or pending >= len(ring) - 1
+            or not gpu_tensor.is_cuda
+            or not gpu_tensor.is_contiguous()
+        ):
+            return None
+        i = self._ids_pinned_next
+        self._ids_pinned_next = (i + 1) % len(ring)
+        n = gpu_tensor.numel()
+        buf = ring[i]
+        if buf is None or buf.numel() < n or buf.dtype != gpu_tensor.dtype:
+            buf = ring[i] = torch.empty(
+                max(n, 1024), dtype=gpu_tensor.dtype, device="cpu", pin_memory=True
+            )
+        return buf[:n].view(gpu_tensor.shape)
 
     def recv_async_output(self, cpu_tensor_handle) -> torch.Tensor:
         if not cpu_tensor_handle:
@@ -472,6 +519,14 @@ class tokenIDProcessor:
         # (`prepare_input_ids`' `defer_spec_status`), owed until
         # `take_deferred_spec_status`.
         self.spec_status_owed = False
+        # Early output: the previous step's (ids, logprobs, drafts), received
+        # by `take_deferred_output` and consumed by this step's
+        # `prepare_sampled_ids` / `prepare_draft_ids`.
+        self._early_taken = None
+        # The previous producing step's verdict counts on the device ([bonus,
+        # rejected] x its requests), which a builder that consumes the device
+        # verdict shifts the next step's metadata by.
+        self.prev_spec_counts_gpu = None
 
     def verify_ctx_lens(
         self, context_lens: np.ndarray, num_rejected: np.ndarray | None = None
@@ -536,14 +591,33 @@ class tokenIDProcessor:
             )
             return ret, logprobs_map
 
-        token_ids = self.recv_async_output(self.token_ids_cpu)
-        logprobs = self.recv_logprobs()
+        early = self._early_taken
+        if early is None:
+            token_ids = self.recv_async_output(self.token_ids_cpu)
+            logprobs = self.recv_logprobs()
         self.send_to_cpu_async(
             sampled_token_ids,
             self.token_ids_cpu,
             sync_event,
             gpu_logprobs=sampled_logprobs,
         )
+        if early is not None:
+            # Early output: `take_deferred_output` already received the
+            # previous step's ids (and set `prev_req_ids`); only this step's
+            # copy above is left. Its drafts are still held for
+            # `prepare_draft_ids`.
+            token_id_dict, logprobs_map = early[0], early[1]
+        else:
+            token_id_dict, logprobs_map = self._unpack_prev_outputs(token_ids, logprobs)
+
+        self.prev_batch = batch
+        self.prev_token_ids = sampled_token_ids
+        self.prev_channel_states = channel_states
+        return token_id_dict, logprobs_map
+
+    def _unpack_prev_outputs(self, token_ids, logprobs):
+        """`prev_batch`'s received ids (and logprobs) keyed by its request ids;
+        sets `prev_req_ids`. Empty before the first sampled forward."""
         token_id_dict = {}
         logprobs_map = None
         self.prev_req_ids = None
@@ -564,15 +638,32 @@ class tokenIDProcessor:
                     token_id_dict,
                     self.prev_batch.return_logprobs,
                 )
-        else:
-            # first time, no previous tokens
-            token_ids = {}
-            logprobs_map = None
-
-        self.prev_batch = batch
-        self.prev_token_ids = sampled_token_ids
-        self.prev_channel_states = channel_states
         return token_id_dict, logprobs_map
+
+    def take_deferred_output(
+        self,
+    ) -> tuple[dict[int, tuple[int, ...]], dict | None, np.ndarray]:
+        """Early output: the receive halves of `prepare_sampled_ids` and
+        `prepare_draft_ids`, run as soon as this step's target graph is
+        launched rather than after its sampling and drafting.
+
+        Everything a deferred step reports belongs to the PREVIOUS step: its
+        ids and logprobs (one D2H, waited on before the entry is popped, as
+        `recv_async_output` always does), its drafts (the draft D2H queue's
+        oldest entry) and its verify counts (already taken). The same FIFO
+        entries are taken, in the same order, as the late path takes them;
+        only the moment moves. This step's own copies are still enqueued by
+        `prepare_sampled_ids` / `prepare_draft_ids`, unchanged.
+        """
+        assert self.is_deferred_out and self._early_taken is None
+        token_ids = self.recv_async_output(self.token_ids_cpu)
+        logprobs = self.recv_logprobs()
+        token_id_dict, logprobs_map = self._unpack_prev_outputs(token_ids, logprobs)
+        drafts = self.recv_draft_token_ids()
+        if self.prev_req_ids is None:
+            drafts = np.array([], dtype=np.int32)
+        self._early_taken = (token_id_dict, logprobs_map, drafts)
+        return self._early_taken
 
     def get_token_locations(
         self, batch: ScheduledBatch, row_offset: int = 0
@@ -838,6 +929,13 @@ class tokenIDProcessor:
         else:
             self.draft_token_ids = draft_token_ids
             self.pre_num_decode_token_per_seq = self.num_spec_tokens + 1
+            early = self._early_taken
+            if early is not None:
+                # Received by `take_deferred_output`; this step's drafts still
+                # go down below, behind the previous step's.
+                self._early_taken = None
+                self.send_draft_token_ids_to_cpu(draft_token_ids)
+                return early[2]
             token_ids = self.recv_draft_token_ids()
             self.send_draft_token_ids_to_cpu(draft_token_ids)
             ret = (
@@ -931,6 +1029,23 @@ class ModelRunner:
     # allocator (`KVConnectorFactory.allocate_kv_pool`), which the allocation
     # cross-check in `allocate_kv_cache` cannot see.
     _kv_pool_outside_torch_bytes: int = 0
+    # Whether this step may take the previous verify's verdict on the device
+    # (`_device_verdict_eligible`); the builder decides
+    # (`AttentionMetadataBuilder.consumes_device_verdict`).
+    device_verdict_eligible = False
+    # Rank 0's channel to send a decode step's output before the step returns
+    # (`_early_output_step`); set by the worker process.
+    early_output_sink = None
+    # `ATOM_M3_DEVICE_VERDICT` / `ATOM_DSPARK_EARLY_OUTPUT`, read at `__init__`:
+    # the device verdict off, on one engine only, or on a DP group too.
+    _device_verdict_on = False
+    _device_verdict_dp = False
+    _early_output_on = False
+    # Decode steps since the last device-verdict report, and how many of them
+    # took the verdict on the device (`_note_device_verdict`).
+    _dv_decode_steps = 0
+    _dv_device_steps = 0
+    _dv_reported = False
 
     def __init__(self, rank: int, config: Config):
         # This process was spawned: it loads the extensions (ATOM_EXTENSIONS) itself.
@@ -962,6 +1077,19 @@ class ModelRunner:
         self.tp_world_size = config.tp_world_size
         self.rank = rank
         self.label = f"Model Runner{rank}/{self.tp_world_size}"
+        # Rank 0's channel to send a decode step's output before the step
+        # returns (`_early_output_step`); set by the worker process, None on
+        # the other ranks.
+        self.early_output_sink = None
+        # Read once, alike on every rank (one environment): whether a deferred
+        # DSpark decode may take the previous verdict on the device
+        # (`_device_verdict_eligible`) and send its output early
+        # (`_early_output_step`). The device verdict by default on one engine
+        # only, the C4 decode it was measured on; a DP group asks for it.
+        device_verdict = envs.ATOM_M3_DEVICE_VERDICT
+        self._device_verdict_on = device_verdict is not False
+        self._device_verdict_dp = device_verdict is True
+        self._early_output_on = envs.ATOM_DSPARK_EARLY_OUTPUT
         # Where the paged pool's bytes come from, resolved on first use
         # (`_kv_pool_memory`).
         self._kv_pool_memory_provider = None
@@ -3400,6 +3528,12 @@ class ModelRunner:
             spec_decode_indices = self.drafter.prepare_spec_decode_indices(
                 lens, cu_end, token_group
             )
+        # `ATOM_M3_DEVICE_VERDICT` (getattr: a runner built without `__init__`
+        # may lack it; off, nothing below changes).
+        device_verdict_on = getattr(self, "_device_verdict_on", False)
+        self.device_verdict_eligible = (
+            device_verdict_on and self._device_verdict_eligible(batch, forward_mode)
+        )
         # A step built without the previous verify's host-side status takes it
         # after the target's launch (`forward`): a pure prefill, or a decode
         # whose builder advances from the previous verdict on the device.
@@ -3411,6 +3545,10 @@ class ModelRunner:
         consumes_verdict = self.attn_metadata_builder.consumes_device_verdict(
             batch, forward_mode.max_seqlen_q
         )
+        if device_verdict_on:
+            self._note_device_verdict(
+                batch, consumes_verdict, forward_mode.max_seqlen_q
+            )
         self.spec_status_deferred = (
             forward_mode.is_prefill and not batch.is_mixed
         ) or consumes_verdict
@@ -4422,6 +4560,11 @@ class ModelRunner:
                 self.tokenID_processor.spec_status_queue.send(
                     spec_counts, ready=self.forward_done_event
                 )
+                # A builder that consumes the device verdict shifts the next
+                # step by these: the same tensor the queue above copies (and
+                # holds until the next step receives it), held here too so the
+                # allocator keeps it until that step's shift has read it.
+                self.tokenID_processor.prev_spec_counts_gpu = spec_counts
                 self.tokenID_processor.prev_token_ids = next_token_ids
                 # A producer that skips propose keeps the bookkeeping above:
                 # its next step reads `prev_token_ids` like any other's.
@@ -4682,6 +4825,20 @@ class ModelRunner:
         # The status this step deferred (`prepare_model`), after the launch.
         if self.spec_status_deferred:
             self.tokenID_processor.take_deferred_spec_status()
+        early_taken = early_published = False
+        # `ATOM_DSPARK_EARLY_OUTPUT` (getattr: a runner built without
+        # `__init__` may lack it).
+        if getattr(self, "_early_output_on", False) and self._early_output_step(batch):
+            # Early output: what this step reports is the previous step's, and
+            # it is all in now. Rank 0 sends it while the GPU runs the target,
+            # so the engine core schedules the next step while this one
+            # samples and drafts. Every rank takes the same queue entries, so
+            # their D2H FIFOs stay in step.
+            early_output = self._deferred_output()
+            early_taken = True
+            if self.early_output_sink is not None:
+                self.early_output_sink(early_output)
+                early_published = True
         self._settle_target_pcp_split()
         # The drafter reads the relayed aux from here on (draft K/V, propose).
         self._finish_pp_aux()
@@ -4765,11 +4922,155 @@ class ModelRunner:
             needs_independent_noise=needs_independent_noise,
         )
 
+        if early_taken:
+            # Consumed by `prepare_draft_ids`; never carried into a next step.
+            self.tokenID_processor._early_taken = None
         reset_forward_context()
         self._join_draft_kv()
         self._record_forward_vars_event()
         self._record_kv_cache_ready(batch)
+        if early_published:
+            # The engine already has this step's output; a second one would be
+            # read as the answer to its next call.
+            return None
         return fwd_output
+
+    def _single_group(self) -> bool:
+        """One engine, one stage, no PCP / SP: the deployment the early output
+        is written for. A DP group mirrors dummy forwards, PP moves the drafter
+        to the last stage, and PCP / SP redo the draft inputs across ranks --
+        each keeps the original step. (The device verdict also runs under DP:
+        `_verdict_group`.)"""
+        pc = self.config.parallel_config
+        return pc.data_parallel_size == 1 and self._verdict_group()
+
+    def _verdict_group(self) -> bool:
+        """The deployments the device verdict is written for: one engine, or a
+        DP-attention group. Under DP each rank verifies and shifts its own
+        requests; the group agrees only on widths (`ForwardMode.decide`), and
+        the shift reads the per-request spans, so a rank padded to the group's
+        bucket shifts its own rows and leaves the pad. A rank with nothing
+        scheduled runs a dummy step, which takes the verdict on time; the step
+        after it carries no request over the dummy, so it shifts nothing. Not
+        PP, which does not defer output, nor PCP / SP, whose ranks redo the
+        draft inputs across ranks."""
+        return (
+            self.config.pipeline_parallel_size == 1
+            and get_pcp_world_size() == 1
+            and not sp_is_enabled()
+        )
+
+    def _device_verdict_eligible(self, batch: ScheduledBatch, forward_mode) -> bool:
+        """The engine's side of taking the previous verdict on the device
+        (`ATOM_M3_DEVICE_VERDICT`): a pure decode that carries requests over
+        from a previous sampled step of this deferred block drafter's runner
+        (DSpark: its proposer reads the step's positions on the device only),
+        replayed from a whole-forward decode graph (whose grids do not read the
+        host's lengths), no micro-batches, one engine (`_single_group`), or a
+        DP-attention group where ``ATOM_M3_DEVICE_VERDICT=1`` asks for it
+        (`_verdict_group`). The device holds the counts of the one status the
+        host would receive (`spec_status_queue.pending` is that one), so both
+        shift a request by the same verdict. The builder adds what its
+        metadata needs (`consumes_device_verdict`)."""
+        if not self._device_verdict_on:
+            return False
+        if not (self._device_verdict_dp or self._single_group()):
+            return False
+        tp = self.tokenID_processor
+        return bool(
+            tp.is_deferred_out
+            and getattr(getattr(self, "drafter", None), "is_block_drafter", False)
+            and not batch.is_dummy_run
+            and batch.total_seqs_num_prefill == 0
+            and batch.total_seqs_num_decode > 0
+            and not getattr(batch, "structured_requests", None)
+            and forward_mode.use_cudagraph
+            and forward_mode.ubatch_slices is None
+            and not self._tr_hybrid_active()
+            and tp.prev_batch is not None
+            and tp.prev_spec_counts_gpu is not None
+            and tp.spec_status_queue.pending == 1
+            and self._verdict_group()
+        )
+
+    def _note_device_verdict(
+        self, batch: ScheduledBatch, consumed: bool, max_seqlen_q: int
+    ) -> None:
+        """Log, under `ATOM_M3_DEVICE_VERDICT`, the first decode step that took
+        the previous verdict on the device, then every `_DV_REPORT_STEPS`
+        decode steps how many of them did: the line a validation greps for
+        (`device verdict:`), tagged with the DP rank: under DP attention every
+        rank's runner is `Model Runner0/1`."""
+        if batch.is_dummy_run or batch.total_seqs_num_decode == 0:
+            return
+        self._dv_decode_steps += 1
+        self._dv_device_steps += int(consumed)
+        dp_rank = getattr(self.config.parallel_config, "data_parallel_rank", 0)
+        if consumed and not self._dv_reported:
+            self._dv_reported = True
+            logger.info(
+                "%s dp%d: device verdict: on -- the first decode step laid out at "
+                "the reservation and shifted on the device (%d requests, q=%d)",
+                self.label,
+                dp_rank,
+                batch.total_seqs_num_decode,
+                max_seqlen_q,
+            )
+        if self._dv_decode_steps >= _DV_REPORT_STEPS:
+            logger.info(
+                "%s dp%d: device verdict: %d of the last %d decode steps",
+                self.label,
+                dp_rank,
+                self._dv_device_steps,
+                self._dv_decode_steps,
+            )
+            self._dv_decode_steps = self._dv_device_steps = 0
+
+    def _early_output_step(self, batch: ScheduledBatch) -> bool:
+        """This step sends its output early (`ATOM_DSPARK_EARLY_OUTPUT`): a
+        pure decode of a deferred-output block drafter's runner (DSpark),
+        nothing in it whose output this step itself decides (token
+        constraints' errors), no KV connector (it may act on a finished
+        request as soon as the engine sees it), no step override (whose ids
+        are settled just before they leave, `postprocess`), one engine /
+        stage / PCP group."""
+        if not self._early_output_on:
+            return False
+        tp = self.tokenID_processor
+        return bool(
+            tp.is_deferred_out
+            and getattr(getattr(self, "drafter", None), "is_block_drafter", False)
+            and not batch.is_dummy_run
+            and batch.total_seqs_num_prefill == 0
+            and batch.total_seqs_num_decode > 0
+            and not getattr(batch, "structured_requests", None)
+            and getattr(self, "_settle_outputs", None) is None
+            and get_kvconnector() is None
+            and self._single_group()
+        )
+
+    def _deferred_output(self) -> ScheduledBatchOutput:
+        """This decode step's `ScheduledBatchOutput`, built before its
+        sampling: exactly the fields `postprocess` reports on the deferred
+        drafter path, every one of them the previous step's."""
+        tp = self.tokenID_processor
+        token_id_dict, logprobs_map, draft_token_ids = tp.take_deferred_output()
+        verify_scheduler = getattr(self.drafter, "verify_scheduler", None)
+        return ScheduledBatchOutput(
+            req_ids=list(token_id_dict),
+            token_ids=list(token_id_dict.values()),
+            draft_token_ids=draft_token_ids,
+            is_deferred_out=True,
+            num_rejected=tp.prev_rejected_num,
+            num_bonus=tp.prev_bonus_num,
+            logprobs=logprobs_map,
+            dspark_ell=(
+                verify_scheduler.ell_nonblocking()
+                if verify_scheduler is not None
+                else None
+            ),
+            constraint_errors=constraint_errors(self),
+        )
 
     @staticmethod
     def _is_pure_middle_chunk(batch) -> bool:

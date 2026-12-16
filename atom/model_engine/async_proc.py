@@ -234,7 +234,25 @@ class AsyncIOProc:
             threading.Thread(
                 target=self.recv_side_kv, args=(side_kv_addr,), daemon=True
             ).start()
+        self._bind_early_output_sink()
         self.busy_loop()
+
+    def _bind_early_output_sink(self) -> None:
+        """Early output (`ATOM_DSPARK_EARLY_OUTPUT`): give the runner of the
+        rank that answers (the one with the primary channel) a way to send a
+        forward's output before the forward returns.
+
+        The primary channel's own sender: the forward runs on this (main)
+        thread, the one every other send on it comes from, so there is no
+        second socket or thread to order against. At most one forward is
+        outstanding, and its early-sent output is the only reply the manager
+        gets for it (the forward then returns None, which `busy_loop` does not
+        send)."""
+        if self.primary_output is None or not envs.ATOM_DSPARK_EARLY_OUTPUT:
+            return
+        for runner in self.runners:
+            if hasattr(runner, "early_output_sink"):
+                runner.early_output_sink = self.primary_output.send
 
     def exit(self):
         if not getattr(self, "still_running", True):

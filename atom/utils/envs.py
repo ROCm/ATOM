@@ -1135,6 +1135,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # drafter declares the write collective-free and no KV connector fences the
     # forward's writes (`after_forward`). Default off for A/B.
     "ATOM_DSPARK_CTX_KV_OVERLAP": lambda: _flag_env("ATOM_DSPARK_CTX_KV_OVERLAP"),
+    # MiniMax-M3.1 DSpark draft layers as two launches each around the production
+    # paged attention (C4 round 1, `atom/model_ops/dspark_draft_mono.py`): qkv +
+    # q/k norm + RoPE + K/V cache write, then gate_up + SwiGLU-OAI + down + the
+    # k5 all-reduce + residual + the next layer's norm. gfx1250, TP4, blocks of
+    # 1..8 rows, the draft's all-reduces folded into its norms; anything else
+    # keeps production. Default on; "0" keeps production.
+    "ATOM_DSPARK_DRAFT_LAUNCHES": lambda: _flag_env("ATOM_DSPARK_DRAFT_LAUNCHES", "1"),
     # MiniMax-M3.1 DSpark draft: sample the block off each rank's vocab shard of
     # the LM head, exchanging (max, id) per position instead of all-gathering the
     # [B * T, V] logits, where `_sharded_markov_sample` allows it. Same ids.
@@ -1147,6 +1154,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSPARK_LOCAL_MARKOV_BLOCK": lambda: _flag_env(
         "ATOM_DSPARK_LOCAL_MARKOV_BLOCK", "1"
     ),
+    # A deferred DSpark decode on the Aiter MHA builder (MiniMax-M3.1) takes the
+    # previous verify's verdict on the device: the runner builds the step's
+    # metadata at the reservation without waiting for the rejected counts, and
+    # one launch shifts it by them (`atom/model_ops/spec_decode_shift.py`,
+    # `AiterAttentionMetadataBuilder.consumes_device_verdict`). Unset: one
+    # engine only (no DP, PP, PCP / SP), the C4 decode it was measured on; "1":
+    # a DP-attention group too; "0": off (the host waits for the verdict).
+    "ATOM_M3_DEVICE_VERDICT": lambda: _optional_flag_env("ATOM_M3_DEVICE_VERDICT"),
+    # A deferred DSpark decode of one engine (no DP, PP, PCP / SP, KV connector)
+    # sends the previous step's output once its target is launched, before its
+    # sampling and drafting (`ModelRunner._early_output_step`). Default on;
+    # "0" sends it at the end of the step.
+    "ATOM_DSPARK_EARLY_OUTPUT": lambda: _flag_env("ATOM_DSPARK_EARLY_OUTPUT", "1"),
     "ATOM_SAMPLER_SPLIT_V_MAX_ROWS": lambda: int(
         os.getenv("ATOM_SAMPLER_SPLIT_V_MAX_ROWS", "256")
     ),
@@ -1171,6 +1191,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # decode-shaped mxfp8_decode_gemm for the token counts it serves; anything else
     # keeps the linear's tuned GEMM. Opt-in for A/B.
     "ATOM_M3_FAST_OPROJ": lambda: _flag_env("ATOM_M3_FAST_OPROJ"),
+    # Stage O (C4 decode, gfx1250 TP4, round 1): a MoE layer whose sparse PA writes
+    # the fast o_proj's MXFP8 input runs o_proj + the post-attention k5 all-reduce
+    # + residual + Gemma RMSNorm as one launch (aiter `flydsl_oproj_ar`) on the
+    # steps production takes the k5 Gluon-order all-reduce for (1..32 rows), with
+    # production's bits; every other call keeps production's path
+    # (`atom/models/minimax_m3/launch_a.py`). Default on; "0" keeps production.
+    "ATOM_M3_STAGE_O": lambda: _flag_env("ATOM_M3_STAGE_O", "1"),
     # MiniMax-M3 NVFP4 sparse decode on gfx1250: merge the top-k window's
     # partitions inside the paged attention (workgroup clusters, or one CTA a
     # row whose wave groups split the pages) instead of the separate PS reduce

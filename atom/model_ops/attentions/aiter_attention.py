@@ -1216,6 +1216,65 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             positions = var["positions"].gpu[:running_tokens]
         return attn_metadata, positions
 
+    # Whether this step's decode metadata is laid out at the reservation and
+    # shifted on the device (`consumes_device_verdict`, asked once a step before
+    # the metadata; read and cleared by `finish_decode`).
+    _device_verdict_step = False
+
+    def consumes_device_verdict(self, batch: ScheduledBatch, max_seqlen_q: int) -> bool:
+        """A verify window (``max_seqlen_q`` > 1) on a step the runner allows
+        (`ModelRunner._device_verdict_eligible`, `ATOM_M3_DEVICE_VERDICT`), with
+        this class's own decode metadata: everything `stage_decode` derives
+        from the verdict -- context lengths, positions, slot mapping,
+        ``kv_indptr`` -- `spec_decode_shift` redoes on the device. A subclass
+        with its own decode metadata (or M-RoPE positions) keeps the host-side
+        wait, and so does a step whose per-request state another builder
+        stages from the host positions (`state_owner`: a draft window kept as
+        state, `DraftWindowStateBuilder.stage_step`), which would read them at
+        the reservation."""
+        cls = type(self)
+        consumes = bool(
+            max_seqlen_q > 1
+            and getattr(self.model_runner, "device_verdict_eligible", False)
+            and cls.stage_decode is AiterAttentionMetadataBuilder.stage_decode
+            and cls.finish_decode is AiterAttentionMetadataBuilder.finish_decode
+            and not self.model_runner.use_mrope
+            and self.state_owner is None
+        )
+        self._device_verdict_step = consumes
+        return consumes
+
+    def _shift_to_device_verdict(
+        self, attn_metadata, scheduled_bs: int, running_bs: int, max_seqlen_q: int
+    ) -> None:
+        """The previous verdict's rejected counts, taken off the uploaded
+        metadata on the device before anything below reads it."""
+        tp = self.model_runner.tokenID_processor
+        locs = tp._status_locs
+        if not tp.spec_status_owed or locs is None or len(locs.deferred_curr) == 0:
+            return
+        from atom.model_ops.spec_decode_shift import shift_decode_metadata
+
+        var = self.model_runner.forward_vars
+        shift_decode_metadata(
+            decode_src=tp.decode_src.gpu,
+            rejected=tp.prev_spec_counts_gpu[1],
+            cu_seqlens_q=var["cu_seqlens_q"].gpu,
+            block_tables=attn_metadata.block_tables,
+            context_lens=attn_metadata.context_lens,
+            positions=var["positions"].gpu,
+            slot_mapping=attn_metadata.slot_mapping,
+            kv_indptr=attn_metadata.kv_indptr,
+            bs=scheduled_bs,
+            running_bs=running_bs,
+            # The builder's widest verify, not this step's: one compiled tile
+            # for every DSpark q bucket.
+            max_q=max(max_seqlen_q, int(var["max_qlen"])),
+            max_bs=self.max_bs,
+            page_size=self.model_runner.block_size,
+            kv_block_size=self.block_size,
+        )
+
     def finish_decode(
         self,
         batch: ScheduledBatch,
@@ -1224,6 +1283,13 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         running_tokens: int,
         max_seqlen_q: int,
     ) -> None:
+        if self._device_verdict_step:
+            # Device verdict (`consumes_device_verdict`): the lengths were laid
+            # out at the reservation. One step's answer, taken once.
+            self._device_verdict_step = False
+            self._shift_to_device_verdict(
+                attn_metadata, batch.total_seqs_num_decode, running_bs, max_seqlen_q
+            )
         super().finish_decode(
             batch, attn_metadata, running_bs, running_tokens, max_seqlen_q
         )

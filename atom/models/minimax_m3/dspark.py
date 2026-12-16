@@ -70,6 +70,7 @@ from torch import nn
 
 from atom.config import QuantizationConfig
 from atom.distributed.ulysses_sp import sp_is_enabled
+from atom.model_ops import dspark_draft_mono
 from atom.model_ops.blockscale import native_quant_linear
 from atom.model_ops.dspark_markov_argmax import (
     dspark_markov_block_argmax_local,
@@ -107,6 +108,7 @@ from atom.models.dspark_draft import (
     DSparkDraftModel,
     DSparkGQADecoderLayer,
     KVCacheBinding,
+    _pre_norm,
     concat_row_shards,
     draft_quant_config,
     linear_out,
@@ -641,6 +643,58 @@ class M3DSparkDecoderLayer(DSparkGQADecoderLayer):
         self.input_layernorm.fused_allreduce = False
         self.post_attention_layernorm.fused_allreduce = False
 
+    def forward_launches(
+        self, positions, hidden_states, residual, normed, next_norm, next_mxfp8
+    ):
+        """`forward` as two launches around the production paged attention where
+        they serve the block (`dspark_draft_mono`): qkv + q / k norm + RoPE + K/V
+        cache write, then -- after production's o_proj and post-attention AR +
+        norm -- the MLP + all-reduce + residual + ``next_norm`` (the next layer's
+        input norm, MXFP8 with ``next_mxfp8``, or the draft's final norm). Only
+        on a folded draft (`agree_draft_fold`): every all-reduce is a norm's.
+
+        ``normed``: ``(x, x_scale, residual)`` when the previous layer's launch
+        already all-reduced and normed this layer's input. Returns ``(hidden,
+        residual, normed)``: ``normed`` set when the MLP launch ran (the next
+        layer's input, or the final normed hidden); else ``hidden`` is this
+        layer's TP-partial MLP output, as `forward` returns it."""
+        if normed is not None:
+            x, x_scale, residual = normed
+        else:
+            x, x_scale, residual = _pre_norm(
+                self.input_layernorm, hidden_states, residual
+            )
+        attn = self.self_attn
+        rows = x.shape[0]
+        cache = attn._bound_cache()
+        q = None
+        if x_scale is not None and dspark_draft_mono.usable(self, rows, cache):
+            md = get_forward_context().attn_metadata
+            q = dspark_draft_mono.pre_launch(
+                attn, x, x_scale, positions, md.slot_mapping, cache
+            )
+        if q is None:
+            h = (
+                attn(positions, x)
+                if x_scale is None
+                else attn(positions, x, x_scale=x_scale)
+            )
+        else:
+            o = attn._block_attention_paged(
+                q.view(rows, -1), get_forward_context().attn_metadata, cache
+            )
+            h = linear_out(attn.o_proj(o))
+        x, x_scale, residual = _pre_norm(self.post_attention_layernorm, h, residual)
+        out = None
+        if q is not None and x_scale is not None:
+            out = dspark_draft_mono.mlp_launch(
+                x, x_scale, self.mlp, residual, next_norm, next_mxfp8
+            )
+        if out is not None:
+            return None, out[2], out
+        h = self.mlp(x) if x_scale is None else self.mlp(x, x_scale=x_scale)
+        return h, residual, None
+
 
 class MiniMaxM3DSpark(DSparkDraftModel):
     """Top-level standalone DSpark draft for MiniMax-M3.1 (GQA backbone +
@@ -757,6 +811,34 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         # the whole block in one launch (`_alloc_markov_block`, which keeps
         # one per block length), or None
         self._mk_persistent = None
+
+    def block_backbone(self, input_ids, positions, num_draft):
+        """The base block (embed, the layers, ``final_norm``); on a folded
+        draft (`agree_draft_fold`: every all-reduce a norm's) each layer as
+        two launches where they serve the block (`forward_launches`,
+        `dspark_draft_mono.usable`: gfx1250, TP4, 1..8 rows)."""
+        if not (
+            self.final_norm.fused_allreduce
+            and envs.ATOM_DSPARK_DRAFT_LAUNCHES
+            and 0 < input_ids.shape[0] * num_draft <= dspark_draft_mono.MAX_ROWS
+        ):
+            return super().block_backbone(input_ids, positions, num_draft)
+        hidden = self.embed_block(input_ids, num_draft)
+        positions = self.rope_positions(positions)
+        residual = normed = None
+        n = len(self.layers)
+        for i, layer in enumerate(self.layers):
+            last = i + 1 == n
+            next_norm = self.final_norm if last else self.layers[i + 1].input_layernorm
+            # the next layer's input norm writes its qkv's MXFP8 input
+            next_mxfp8 = not last and bool(getattr(next_norm, "mxfp8_quant", False))
+            hidden, residual, normed = layer.forward_launches(
+                positions, hidden, residual, normed, next_norm, next_mxfp8
+            )
+        if normed is not None:
+            return normed[0]
+        hidden, _ = self.final_norm(hidden, residual)
+        return hidden
 
     def _context_kv_weight(self):
         """The K/V rows of every context layer's qkv_proj as one MXFP8 weight
@@ -1016,6 +1098,8 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         )
         attn_metadata.dspark_bt16_rows = self._bt16_rows[:rows]
         attn_metadata.dspark_ctx_rows = self._ctx_rows[:rows]
+        # outside the captured block: the draft launches' bounded waits
+        dspark_draft_mono.poll_errors()
 
     def embed_block(self, input_ids, num_draft):
         """The base block embedding, each row's id chosen in the lookup kernel
@@ -1107,6 +1191,8 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         )  # fmt: skip
         attn_metadata.dspark_bt16_rows = rows_bt
         attn_metadata.dspark_ctx_rows = rows_len
+        # outside the captured block: the draft launches' bounded waits
+        dspark_draft_mono.poll_errors()
 
     @staticmethod
     def emits_confidence(confidence_head, dspark_config) -> bool:
