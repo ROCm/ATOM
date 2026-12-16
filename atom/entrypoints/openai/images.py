@@ -260,8 +260,8 @@ def _shut(sock: socket.socket) -> None:
 
 def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
     """The image in its own mode, as the media loader returns one, unless it
-    is scaled: color conversion is the processor's, which may use the alpha
-    channel. A side longer than ``side`` is scaled down to it, keeping the
+    is scaled: color conversion comes later (``over_white``, or Kimi-K3's
+    processor), which may use the alpha channel. A side longer than ``side`` is scaled down to it, keeping the
     aspect ratio; the image holds at most ``side`` squared pixels, the most
     it held when such a side was refused."""
     from PIL import Image

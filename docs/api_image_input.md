@@ -19,8 +19,8 @@ rules is HTTP 400 before generation.
   is no Files API, so a `file_id` is refused.
 - **Formats.** JPEG, PNG, GIF (its first frame) and WebP, recognised from the
   bytes rather than the type a data URL declares or a server sends. The image
-  keeps its own mode, unless it is scaled (below); color conversion is the
-  processor's.
+  keeps its own mode, unless it is scaled (below); color conversion comes
+  after loading (Transparency, below).
 - **Size.** An image is at most 32 MiB, base64 or fetched, and a request's
   images at most 64 MiB together, and a request carries at most 600 images.
   An image with a side longer than 8192 px, or 4096 px from 15 images a

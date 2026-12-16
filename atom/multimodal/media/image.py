@@ -16,9 +16,10 @@ if TYPE_CHECKING:
 def load_image(data: ImageItem, connector: MediaConnector) -> Image.Image:
     """Decode an image and return it in its decoded mode.
 
-    Color conversion is left to the model's processor: converting here would
-    drop the alpha channel and palette transparency before a processor that
-    handles them sees the image.
+    Color conversion is left for later (``over_white`` in
+    ``prepare_multimodal_inputs``, or the model's processor): converting here
+    would drop the alpha channel and palette transparency before a processor
+    that handles them sees the image.
     """
     from PIL import Image
 

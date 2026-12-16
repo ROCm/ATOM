@@ -509,3 +509,7 @@ def test_every_builder_but_kimi_reads_transparency_over_white(monkeypatch):
     read = {a: (i.mode, i.getpixel((0, 0))) for a, i in zip(architectures, seen)}
     assert read.pop("KimiK3ForConditionalGeneration") == ("RGBA", (0, 0, 0, 0))
     assert set(read.values()) == {("RGB", (255, 255, 255))}
+    # A rendered prompt, which only the fallback takes, too.
+    seen.clear()
+    prepare_multimodal_inputs(config(), None, "<|image_pad|>", {"image": clear})
+    assert (seen[0].mode, seen[0].getpixel((0, 0))) == ("RGB", (255, 255, 255))
