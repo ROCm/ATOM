@@ -78,7 +78,7 @@ from atom.models.dspark_draft import (
 from atom.models.qwen3 import Qwen3MLP
 from atom.spec_decode.draft_kv import DraftKvPoolSpec, draft_kv_dtype
 from atom.spec_decode.drafter import AuxCaptureSpec
-from atom.spec_decode.dspark_fused_prep import saturate_kv
+from atom.spec_decode.dspark_fused_prep import saturate_kv, saturate_kv_block
 from atom.spec_decode.dspark_window_ring import dspark_window_ring
 from atom.utils.forward_context import get_forward_context
 
@@ -126,6 +126,7 @@ class KimiK3DSparkGQAAttention(nn.Module):
         self.num_kv_heads = self.qkv_proj.num_kv_heads
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
+        self._saturate_block = saturate_kv_block(self.kv_size)
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
             self.hidden_size,
@@ -202,7 +203,8 @@ class KimiK3DSparkGQAAttention(nn.Module):
             # an out-of-range value into NaN, which a context row -- written
             # once -- would carry for the request's life. Saturate, as the read
             # does for q.
-            k, v = saturate_kv(k, v, torch.finfo(k_cache.dtype).max)
+            fmax = torch.finfo(k_cache.dtype).max
+            k, v = saturate_kv(k, v, fmax, self._saturate_block)
         aiter.reshape_and_cache_flash(
             k.view(-1, self.num_kv_heads, self.head_dim),
             v.view(-1, self.num_kv_heads, self.head_dim),

@@ -114,18 +114,57 @@ def _ring_block_kernel(
     )
 
 
-def ring_block_meta(
-    row_slots: torch.Tensor,  # [bs] state slot, -1 for none
-    anchors: torch.Tensor,  # [bs] each request's last context position
-    block_positions: torch.Tensor,  # [bs, T]
-    slots: torch.Tensor,  # [bs, T] int64 out
-    scheduled_bs: int,
+def ring_block_launch(
+    block_rows: int,
     tags: torch.Tensor,  # [state slots, R] int32, the head of tag_store
     tag_store: torch.Tensor,  # tags' flat storage, one dump element past them
     window: int,
     page_tokens: int,
     row_tables: torch.Tensor,  # [>= bs * T, NCOL] int32 out
     row_lens: torch.Tensor,  # [>= bs * T] int32 out
+) -> dict:
+    """`ring_block_meta`'s launch constants for one read over one ring,
+    decided once where the read first meets the ring: the ring's size against
+    the window and the page, the tag store's layout and the read's own
+    buffers, all fixed for the deployment."""
+    R = tags.shape[1]
+    if R < window + block_rows - 1 or R % page_tokens:
+        raise ValueError(
+            f"ring of {R} tokens under window {window}, {block_rows} block rows "
+            f"and pages of {page_tokens}"
+        )
+    if (
+        tags.data_ptr() != tag_store.data_ptr()
+        or not tags.is_contiguous()
+        or tag_store.numel() <= tags.numel()
+    ):
+        raise ValueError("tags must be the contiguous head of tag_store, dump after")
+    if not (row_tables.is_contiguous() and row_lens.is_contiguous()):
+        raise ValueError("row_tables and row_lens must be contiguous")
+    ncol = row_tables.shape[1]
+    return {
+        "T": block_rows,
+        "R": R,
+        "W": window,
+        "E": page_tokens,
+        "PAGES": R // page_tokens,
+        "NCOL": ncol,
+        "BLOCK_T": triton.next_power_of_2(block_rows),
+        "BLOCK_W": triton.next_power_of_2(max(window - 1, 1)),
+        "BLOCK_C": triton.next_power_of_2(ncol),
+    }
+
+
+def ring_block_meta(
+    row_slots: torch.Tensor,  # [bs] int32, -1 for none
+    anchors: torch.Tensor,  # [bs] int64
+    block_positions: torch.Tensor,  # [bs, T]
+    slots: torch.Tensor,  # [bs, T] int64 out
+    scheduled_bs: int,
+    tag_store: torch.Tensor,
+    row_tables: torch.Tensor,
+    row_lens: torch.Tensor,
+    launch: dict,  # `ring_block_launch`'s, for this ring and these buffers
 ) -> None:
     """The block pass's ring metadata in one launch: the block rows' ring
     slots (-1 for pad and slotless rows) and their tags cleared, then each
@@ -141,39 +180,26 @@ def ring_block_meta(
     one key.
     """
     bs, T = block_positions.shape
-    R = tags.shape[1]
-    ncol = row_tables.shape[1]
     # The kernel indexes without bounds checks, where the torch chain raised.
     if (
-        row_slots.shape != (bs,)
+        T != launch["T"]
+        or row_slots.shape != (bs,)
         or anchors.shape != (bs,)
         or slots.shape != (bs, T)
         or row_tables.shape[0] < bs * T
         or row_lens.shape[0] < bs * T
     ):
         raise ValueError(
-            f"ring block of {bs} x {T}: row_slots {tuple(row_slots.shape)}, anchors "
-            f"{tuple(anchors.shape)}, slots {tuple(slots.shape)}, row_tables "
-            f"{tuple(row_tables.shape)}, row_lens {tuple(row_lens.shape)}"
+            f"ring block of {bs} x {T} ({launch['T']} rows launched): row_slots "
+            f"{tuple(row_slots.shape)}, anchors {tuple(anchors.shape)}, slots "
+            f"{tuple(slots.shape)}, row_tables {tuple(row_tables.shape)}, "
+            f"row_lens {tuple(row_lens.shape)}"
         )
-    if R < window + T - 1 or R % page_tokens:
-        raise ValueError(
-            f"ring of {R} tokens under window {window}, {T} block rows and "
-            f"pages of {page_tokens}"
-        )
-    if (
-        tags.data_ptr() != tag_store.data_ptr()
-        or not tags.is_contiguous()
-        or tag_store.numel() <= tags.numel()
-    ):
-        raise ValueError("tags must be the contiguous head of tag_store, dump after")
     for name, x in (
         ("row_slots", row_slots),
         ("anchors", anchors),
         ("block_positions", block_positions),
         ("slots", slots),
-        ("row_tables", row_tables),
-        ("row_lens", row_lens),
     ):
         if not x.is_contiguous():
             raise ValueError(f"{name} must be contiguous")
@@ -189,15 +215,7 @@ def ring_block_meta(
         row_lens,
         scheduled_bs,
         tag_store.shape[0] - 1,
-        T=T,
-        R=R,
-        W=window,
-        E=page_tokens,
-        PAGES=R // page_tokens,
-        NCOL=ncol,
-        BLOCK_T=triton.next_power_of_2(T),
-        BLOCK_W=triton.next_power_of_2(max(window - 1, 1)),
-        BLOCK_C=triton.next_power_of_2(ncol),
+        **launch,
     )
 
 
@@ -222,7 +240,7 @@ def write_ring_tags(
         )
     if n:
         # One block size, so a new prefill length never compiles mid-serve.
-        _ring_tag_write_kernel[(triton.cdiv(n, 1024),)](
+        _ring_tag_write_kernel[(-(-n // 1024),)](
             tag_store,
             slots.contiguous(),
             positions.contiguous(),
@@ -277,13 +295,22 @@ def _rows(x: torch.Tensor) -> torch.Tensor:
     return x2
 
 
+def saturate_kv_block(width: int) -> int:
+    """`saturate_kv`'s block for K / V rows up to ``width`` wide: decided once,
+    where the layer is built."""
+    return triton.next_power_of_2(width)
+
+
 def saturate_kv(
-    k: torch.Tensor, v: torch.Tensor, fmax: float
+    k: torch.Tensor, v: torch.Tensor, fmax: float, block: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``k.clamp(-fmax, fmax), v.clamp(-fmax, fmax)`` in one launch, into new
     contiguous tensors of their shapes. Both must view as rows of unit stride
-    (a split of the qkv projection does)."""
+    (a split of the qkv projection does), at most ``block``
+    (`saturate_kv_block`) wide."""
     k2, v2 = _rows(k), _rows(v)
+    if max(k2.shape[1], v2.shape[1]) > block:
+        raise ValueError(f"K / V rows of {k2.shape[1]} / {v2.shape[1]} past {block}")
     ko = torch.empty(k.shape, dtype=k.dtype, device=k.device)
     vo = torch.empty(v.shape, dtype=v.dtype, device=v.device)
     rows = max(k2.shape[0], v2.shape[0])
@@ -300,6 +327,6 @@ def saturate_kv(
             k2.stride(0),
             v2.stride(0),
             float(fmax),
-            BLOCK=triton.next_power_of_2(max(k2.shape[1], v2.shape[1])),
+            BLOCK=block,
         )
     return ko, vo

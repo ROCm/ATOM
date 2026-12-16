@@ -15,7 +15,6 @@ request's. The read itself (aiter `unified_attention` over the ring's pages)
 and the cache store are in tests/gpu/test_dspark_window_ring.py.
 """
 
-import sys
 import types
 
 import dspark_ring_reference as ring_ref
@@ -577,13 +576,9 @@ def test_a_staged_step_writes_the_ring_through_the_kv_builder(monkeypatch):
     kvb = object.__new__(draft_kv.DraftRingKvBuilder)
     kvb.model_runner = runner
     monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self, *a, **k: self)
-    # The tag write's Triton kernel needs a GPU; its reference writes the same
-    # values (tests/gpu/test_dspark_fused_prep.py).
-    monkeypatch.setitem(
-        sys.modules,
-        "atom.spec_decode.dspark_fused_prep",
-        types.SimpleNamespace(write_ring_tags=ring_ref.write_ring_tags),
-    )
+    # The tag write's Triton kernel, which the layer-0 bind sets, needs a GPU;
+    # its reference writes the same values (tests/gpu/test_dspark_fused_prep.py).
+    kvb._write_ring_tags = ring_ref.write_ring_tags
 
     def write(positions, scheduled_bs):
         n = len(positions)

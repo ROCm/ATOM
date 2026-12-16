@@ -475,6 +475,8 @@ class DraftRingKvBuilder(DraftKvBuilder):
 
             one = torch.full((1,), -1, dtype=torch.int64, device=kv.device)
             write_ring_tags(runner.dspark_ring_tag_store, one, one + 1)
+            # Bound here, not imported on every `write_context`.
+            self._write_ring_tags = write_ring_tags
         k_cache, v_cache = self.ring.kv_page_view(kv, layer)
         check_cache = getattr(module, "check_cache", None)
         if check_cache is not None:
@@ -537,9 +539,7 @@ class DraftRingKvBuilder(DraftKvBuilder):
             positions = positions.index_select(0, idx_d)
         with record_function(f"draft_kv_ring[bs={scheduled_bs} tok={num_rows}]"):
             model.write_context_kv(taps, positions, slots)
-            from atom.spec_decode.dspark_fused_prep import write_ring_tags
-
-            write_ring_tags(runner.dspark_ring_tag_store, slots, positions)
+            self._write_ring_tags(runner.dspark_ring_tag_store, slots, positions)
 
     def prepare_block(
         self, model, anchor_positions, block_positions, slots, scheduled_bs: int
