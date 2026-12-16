@@ -1912,6 +1912,33 @@ def test_probe_stops_at_a_seq_waiting_for_an_inflight_prefix():
     assert consumer.id in sched._inflight_prefix_wait
 
 
+def test_the_delayer_sees_the_waiting_queue(seq_factory):
+    """The busy decode interval (ATOM_PREFILL_DECODE_INTERVAL_BUSY) reads the
+    queue length on the arming tick."""
+    seen = []
+
+    class _SpyDelayer(_LocalDelayer):
+        def should_allow_prefill(self, prefillable, pending_tokens, **kwargs):
+            seen.append(kwargs)
+            return super().should_allow_prefill(prefillable, pending_tokens)
+
+    sched = Scheduler(
+        MockConfig(num_kvcache_blocks=100, max_model_len=128, max_num_seqs=4)
+    )
+    part = seq_factory(list(range(100, 120)))  # a partial: not in the queue
+    sched.add(part)
+    sched.schedule()
+    part.num_cached_tokens = 8
+    part.is_partial_prefill = True
+    sched._partial_prefill_count = 1
+    sched.set_prefill_delayer(_SpyDelayer())
+    for i in range(3):
+        sched.add(seq_factory(list(range(10 * i, 10 * i + 8))))
+    sched.schedule()
+    assert seen[-1]["waiting_requests"] == 4
+    assert seen[-1]["queued_requests"] == 3
+
+
 class _RampDelayer(PrefillDelayer):
     """A cross-DP delayer in its initial ramp that records what the scheduler
     reports each tick and holds prefill: a PrefillDelayer whose __init__ is
