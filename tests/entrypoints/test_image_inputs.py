@@ -157,7 +157,7 @@ def test_imaged_tool_results_take_the_order_the_template_renders():
 
     swapped = [turn, result("b", _image(PNG)), result("a", _image(PNG))]
     assert order(*swapped) == ["assistant", "a", "b"]
-    # Only results with images move, among their own places.
+    # Tool results move among their own places; other messages stay put.
     note = ChatMessage(role="system", content="s")
     assert order(turn, result("b", _image(PNG)), note, result("a", _image(PNG))) == [
         "assistant",
