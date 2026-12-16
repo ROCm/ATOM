@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Independent draft masks, ragged positions and the draft heads' checkpoint names.
+"""Independent draft masks and the V4.1 draft heads on the CPU lane.
 
-The module-level imports are plain torch, so a CPU-only runner checks the
-masks; the draft model and the cached RoPE reach AITER, and their tests skip
-where the GPU stack cannot run. The one case that needed a Triton kernel is
-`test_draft_attention.py`.
+The draft model's own layers and the cached RoPE reach AITER: their tests
+(noise row, checkpoint names, taps, block heads, ragged RoPE positions) are in
+tests/gpu/models/deepseek_v41/test_dspark.py. The one case that needed a
+Triton kernel is `tests/gpu/models/deepseek_v41/test_draft_attention.py`.
 """
 
 from types import SimpleNamespace
@@ -14,45 +14,16 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from conftest import require_gpu_stack
 
-from atom.model_ops.deepseek_v41.draft_block import draft_step, rotate_rows
-from atom.models.deepseek_v4_dspark import DSparkConfidenceHead, DSparkMarkovHead
-
-
-def _rope():
-    """The cached RoPE is an AITER kernel; the block mask above is not."""
-    require_gpu_stack("aiter", reason="the cached RoPE is an AITER kernel")
-    from atom.model_ops.deepseek_v41.rotary import RotaryEmbedding
-
-    return RotaryEmbedding
+from atom.model_ops.deepseek_v41.draft_block import draft_step
+from atom.models.deepseek_v4_dspark import DSparkMarkovHead
 
 
-def _draft_module():
-    """The draft model builds ATOM layers, which reach AITER."""
-    require_gpu_stack("aiter", reason="the draft model builds AITER-backed layers")
-    from atom.models.deepseek_v41 import dspark
-
-    return dspark
-
-
-def _draft_model():
-    return _draft_module().DeepseekV41DSpark
-
-
-def _draft_sharing(embed, noise_token_id=2):
-    model = _draft_model()
-    draft = model.__new__(model)
-    torch.nn.Module.__init__(draft)
-    draft.config = SimpleNamespace(dspark_noise_token_id=noise_token_id)
-    draft.share_with_target(SimpleNamespace(embed=embed, head=torch.nn.Identity()))
-    return draft
-
-
-def _sharded_embedding(fill, dtype):
+def _sharded_embedding(fill, dtype, VocabParallelEmbedding=None):
     """A rank's `VocabParallelEmbedding` (rows 2 and 3 of 4 over TP 2) whose
     module forward -- the custom all-reduce -- must never run."""
-    from atom.model_ops.embed_head import VocabParallelEmbedding
+    if VocabParallelEmbedding is None:
+        from atom.model_ops.embed_head import VocabParallelEmbedding
 
     embed = VocabParallelEmbedding.__new__(VocabParallelEmbedding)
     torch.nn.Module.__init__(embed)
@@ -63,98 +34,6 @@ def _sharded_embedding(fill, dtype):
     )
     embed.forward = Mock(side_effect=AssertionError("custom all-reduce"))
     return embed
-
-
-def test_noise_row_binds_once_and_rebinds_with_a_new_target(monkeypatch):
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    embed = torch.nn.Embedding.from_pretrained(torch.full((4, 8), 3.0))
-    forward = Mock(wraps=embed.forward)
-    monkeypatch.setattr(embed, "forward", forward)
-    draft = _draft_sharing(embed)
-
-    row = draft._noise_embedding()
-    torch.testing.assert_close(row, torch.full((8,), 3.0))
-    assert not row.requires_grad
-    assert draft._noise_embedding() is row
-    forward.assert_called_once()
-    assert draft._embed_peer is None
-
-    draft.share_with_target(
-        SimpleNamespace(
-            embed=torch.nn.Embedding.from_pretrained(torch.full((4, 8), 5.0)),
-            head=torch.nn.Identity(),
-        )
-    )
-    torch.testing.assert_close(draft._noise_embedding(), torch.full((8,), 5.0))
-
-
-def test_noise_row_is_not_bound_under_graph_capture(monkeypatch):
-    capturing = [True]
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
-    draft = _draft_sharing(torch.nn.Embedding.from_pretrained(torch.ones(4, 8)))
-    with pytest.raises(RuntimeError, match="not under graph capture"):
-        draft._noise_embedding()
-    capturing[0] = False
-    torch.testing.assert_close(draft._noise_embedding(), torch.ones(8))
-
-
-def test_sharded_noise_row_reads_the_owner_shard(monkeypatch):
-    dspark = _draft_module()
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    tp = SimpleNamespace(cpu_group=object(), device_group=object())
-    monkeypatch.setattr(dspark, "get_tp_group", lambda: tp)
-    embed = _sharded_embedding(4.0, torch.bfloat16)
-
-    def read(ids, out):
-        assert ids.tolist() == [3]
-        return out.fill_(7.0)
-
-    peer = Mock(side_effect=read)
-    bind = Mock(return_value=peer)
-    monkeypatch.setattr(dspark, "shared_peer_embedding", bind)
-    draft = _draft_sharing(embed, noise_token_id=3)
-
-    torch.testing.assert_close(
-        draft._noise_embedding(), torch.full((8,), 7.0, dtype=torch.bfloat16)
-    )
-    bind.assert_called_once_with(embed, tp.cpu_group)
-    assert draft._embed_peer is peer
-
-
-@pytest.mark.parametrize("refusal", ["unmapped", "fp32"])
-def test_sharded_noise_row_falls_back_to_nccl(monkeypatch, refusal):
-    dspark = _draft_module()
-    MonoUnsupported = dspark.MonoUnsupported
-
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    tp = SimpleNamespace(cpu_group=object(), device_group=object())
-    monkeypatch.setattr(dspark, "get_tp_group", lambda: tp)
-    monkeypatch.setattr(
-        dspark,
-        "shared_peer_embedding",
-        Mock(side_effect=MonoUnsupported("no IPC")),
-    )
-    dtype = torch.float32 if refusal == "fp32" else torch.bfloat16
-    embed = _sharded_embedding(4.0, dtype)
-
-    def lookup(ids, weight, start, end):
-        assert (start, end) == (2, 4)
-        return weight[ids - start].clone()
-
-    reduced = []
-    monkeypatch.setattr(dspark, "masked_embedding", lookup)
-    monkeypatch.setattr(
-        dspark.dist, "all_reduce", lambda t, group: reduced.append(group)
-    )
-    draft = _draft_sharing(embed, noise_token_id=3)
-
-    torch.testing.assert_close(
-        draft._noise_embedding(), torch.full((8,), 4.0, dtype=dtype)
-    )
-    assert reduced == [tp.device_group]
-    assert draft._embed_peer is None
-    if refusal == "fp32":
-        dspark.shared_peer_embedding.assert_not_called()
 
 
 def test_block_mask_keeps_all_draft_rows_and_only_the_visible_window():
@@ -173,210 +52,6 @@ def test_block_mask_keeps_all_draft_rows_and_only_the_visible_window():
     )
 
 
-@pytest.mark.parametrize("inverse", [False, True])
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_rope_ragged_request_positions(device, inverse):
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("ROCm GPU required")
-    torch.manual_seed(711)
-    rope = _rope()(64, 256, base=10000).to(device)
-    positions = torch.tensor(
-        [[2, 3, 4, 5, 6], [126, 127, 128, 129, 130]], device=device
-    )
-    hidden = torch.randn(2, 5, 8, 512, dtype=torch.bfloat16, device=device)
-    expected = torch.cat(
-        [
-            rope(hidden[i : i + 1].clone(), positions[i], inverse=inverse)
-            for i in range(2)
-        ]
-    )
-    actual = rotate_rows(rope, hidden.clone(), positions, inverse=inverse)
-    assert torch.equal(actual, expected)
-
-
-def test_draft_head_names_and_width_match_the_v41_checkpoint():
-    """What belongs to V4.1 here is the naming, not the arithmetic.
-
-    The Markov tables ship under this checkpoint's own names while the shared
-    V4 head calls them `markov_w1` / `markov_w2`, so the rename is checked
-    against the destination's real parameters rather than against a copy of
-    itself. The confidence projection consumes the concatenation, which is what
-    makes the checkpoint's row `[1, hidden + rank]` wide. Both heads' math is
-    V4's and is covered by `tests/test_dspark.py`.
-    """
-    hidden, rank, vocab = 64, 32, 128
-    renamed = _draft_model().weights_mapper.apply_list(
-        [f"mtp.2.markov_head.{name}.weight" for name in ("embed", "head")]
-    )
-    assert renamed == [
-        "mtp.2.markov_head.markov_w1.weight",
-        "mtp.2.markov_head.markov_w2.weight",
-    ]
-    markov = DSparkMarkovHead(vocab, rank)
-    assert {f"mtp.2.markov_head.{name}" for name in markov.state_dict()} == set(renamed)
-    assert DSparkConfidenceHead(hidden, rank).proj.weight.shape == (1, hidden + rank)
-
-
-def test_the_input_tap_pays_the_post_the_block_ahead_of_it_still_owes():
-    """A tap is a pre-hook, so it sees the state before the block folds.
-
-    Since the FFN post became owed rather than applied, `residual` at a block
-    boundary is by definition the value before it -- one whole sublayer behind
-    what the draft is meant to condition on. Nothing about the shape gives that
-    away, so the feature would just be quietly wrong and cost acceptance.
-
-    The owed post here is the identity combination over four streams of ones
-    with an output of twos, which settles to threes: a tap reading raw sees
-    ones, and no tolerance hides the difference. The second state is the
-    control -- with nothing owed, settling must not move the value, or this is
-    testing `settle` rather than the tap.
-    """
-    draft = _draft_model()
-    from atom.model_ops.deepseek_v41.mhc import SinglePassHCState
-
-    tokens, hc, hidden = 2, 4, 8
-    pre_mix = torch.zeros(tokens, hc, dtype=torch.float32)
-    pre_mix[..., 0] = 1
-    owed = SinglePassHCState(
-        torch.ones(tokens, hc, hidden),
-        pre_mix,
-        torch.full((tokens, hidden), 2.0),
-        torch.ones(tokens, hc, dtype=torch.float32),
-        torch.eye(hc, dtype=torch.float32).expand(tokens, hc, hc).contiguous(),
-    )
-    settled = SinglePassHCState(torch.ones(tokens, hc, hidden), pre_mix)
-
-    assert torch.equal(
-        draft._target_layer_input((owed,), None), torch.full((tokens, hidden), 3.0)
-    )
-    assert torch.equal(
-        draft._target_layer_input((settled,), None), torch.ones(tokens, hidden)
-    )
-
-
-@pytest.mark.parametrize("runs_bf16", [True, False])
-def test_project_context_projects_only_the_kv_rows_of_a_bf16_wqkv_a(runs_bf16):
-    """A BF16 `wqkv_a` projects only its KV rows; an FP8 one projects both
-    halves and drops the query."""
-    from types import SimpleNamespace
-    from unittest.mock import Mock
-
-    require_gpu_stack("aiter", reason="the draft attention builds AITER layers")
-    from atom.models.deepseek_v41.dspark import DraftAttention
-
-    attention = object.__new__(DraftAttention)
-    torch.nn.Module.__init__(attention)
-    hidden, kv = torch.randn(3, 8), torch.randn(3, 4)
-    attention.wqkv_a = SimpleNamespace(runs_bf16=runs_bf16)
-    attention._wkv_shard = Mock(return_value=kv)
-    attention.project_qkv = Mock(return_value=(torch.randn(3, 2), kv))
-    attention.kv_norm = lambda x: 2 * x
-    attention.context_keys = Mock(return_value="keys")
-    assert attention.project_context(hidden, "positions", "rope") == "keys"
-    assert attention._wkv_shard.call_count == int(runs_bf16)
-    assert attention.project_qkv.call_count == int(not runs_bf16)
-    assert torch.equal(attention.context_keys.call_args.args[0], 2 * kv)
-
-
-def test_a_bf16_main_proj_takes_the_joined_taps_unquantized():
-    """Where `main_proj` runs in BF16 (no group32 FP8 GEMM), the taps reach it
-    joined and unquantized."""
-    from types import SimpleNamespace
-    from unittest.mock import Mock
-
-    model_cls = _draft_model()
-    model = object.__new__(model_cls)
-    torch.nn.Module.__init__(model)
-    main_proj = Mock(runs_bf16=True, return_value="projected")
-    model.mtp = [SimpleNamespace(main_proj=main_proj)]
-    taps = [torch.randn(3, 4, dtype=torch.bfloat16) for _ in range(3)]
-    assert model._project_taps(taps) == "projected"
-    (x,), kwargs = main_proj.call_args
-    assert torch.equal(x, torch.cat(taps, dim=-1)[None]) and not kwargs
-
-
-def test_lossless_sampling_arms_with_block_verification():
-    """V4.1 samples its block through the bound `draft_sampling`, so lossless
-    sampling may arm, and verifies a sampled request's drafts as one block."""
-    cls = _draft_model()
-    assert cls.supports_lossless_draft and cls.lossless_block_verify
-
-
-@pytest.mark.parametrize("sharded", [False, True])
-@pytest.mark.parametrize("greedy", [False, True])
-@pytest.mark.parametrize("bound", [False, True])
-def test_the_block_head_takes_the_sampled_block_only_when_bound(bound, greedy, sharded):
-    """The sampled block where `draft_sampling` is bound and the pass is not
-    the greedy capture; otherwise the greedy block, sharded or not."""
-    cls = _draft_model()
-    model = SimpleNamespace(
-        draft_sampling="bound" if bound else None,
-        _sharded_markov_sample=lambda: sharded,
-        _dp_markov_sample_pad=lambda *a: None,
-        _head_and_sample_q=lambda *a: "sampled",
-        _head_and_sample_sharded=lambda *a: "greedy-sharded",
-        _lean_head_ok=lambda: False,
-        _head_and_sample=lambda *a: "greedy",
-    )
-    got = cls.head_and_sample(model, ("normed", "hc"), "anchors", 5, greedy=greedy)
-    if bound and not greedy:
-        assert got == "sampled"
-    else:
-        assert got == ("greedy-sharded" if sharded else "greedy")
-
-
-@pytest.mark.parametrize("sharded", [False, True])
-def test_the_sampled_block_feeds_the_confidence_head_its_w1_rows(monkeypatch, sharded):
-    """The sampled op hands back ids only; the confidence head still reads
-    W1[x_{k-1}] of the anchor and the drafts before each position. Sharded,
-    the block keeps this rank's slice of the head and names its shard."""
-    cls = _draft_model()
-    from atom.models.deepseek_v41 import dspark as v41_dspark
-
-    B, T, V, r, dim = 2, 3, 16, 4, 8
-    markov = DSparkMarkovHead(V, r)
-    seen = {}
-
-    def sample_block(base_logits, anchors, sampling, shard=None):
-        seen["block"] = (tuple(base_logits.shape), sampling, shard)
-        return torch.tensor([[1, 2, 3], [4, 5, 6]])
-
-    def confidence(hidden, embeds):
-        seen["embeds"] = embeds
-        return torch.zeros(B, T)
-
-    monkeypatch.setattr(markov, "sample_block", sample_block)
-    group = SimpleNamespace(world_size=2)
-    monkeypatch.setattr(v41_dspark, "get_tp_group", lambda: group)
-    monkeypatch.setattr(
-        v41_dspark.tgemm, "mm", lambda x, w: torch.zeros(x.shape[0], w.shape[0])
-    )
-    head = SimpleNamespace(
-        get_logits=lambda x: torch.zeros(x.shape[0], V),
-        weight=torch.zeros(V // 2, dim),
-        vocab_start_idx=V // 2,
-    )
-    model = SimpleNamespace(
-        head=head,
-        mtp=[SimpleNamespace(markov_head=markov, confidence_head=confidence)],
-        draft_sampling="bound",
-        _sharded_markov_sample=lambda: sharded,
-    )
-    ids, _ = cls._head_and_sample_q(
-        model, torch.zeros(B * T, dim), torch.zeros(B, T, dim), torch.tensor([7, 8])
-    )
-    assert torch.equal(ids, torch.tensor([[1, 2, 3], [4, 5, 6]]))
-    shape, sampling, shard = seen["block"]
-    assert sampling == "bound"
-    if sharded:
-        assert shape == (B, T, V // 2)
-        assert (shard.start, shard.group) == (V // 2, group)
-    else:
-        assert shape == (B, T, V) and shard is None
-    prev = torch.tensor([[7, 1, 2], [8, 4, 5]])
-    assert torch.equal(seen["embeds"], markov.markov_w1(prev))
-
-
 @pytest.fixture(scope="module")
 def cpu_draft():
     """The V4.1 draft module and the LM head's, importable on the CPU lane
@@ -388,6 +63,8 @@ def cpu_draft():
             dspark=load("atom.models.deepseek_v41.dspark"),
             embed_head=load("atom.model_ops.embed_head"),
             forward_context=load("atom.utils.forward_context"),
+            weight_refresh=load("atom.models.deepseek_v41.mono.weight_refresh"),
+            export=load("atom.model_loader.weight_cache.export"),
         )
 
 
@@ -668,3 +345,178 @@ def test_the_fused_prologue_reads_a_local_table_only(cpu_draft, case):
     model = _prologue_model(**case)
     assert cls._fused_prologue_ok(model) == (not case)
     assert not cls._fused_prologue_ok(SimpleNamespace(embed=None, head=object()))
+
+
+def _draft_of_two_stages(dspark, embed):
+    """A draft as far as its first-use copies read it: two stages' KV shards
+    and norms, and the target's embedding."""
+    draft = dspark.DeepseekV41DSpark.__new__(dspark.DeepseekV41DSpark)
+    torch.nn.Module.__init__(draft)
+    draft.config = SimpleNamespace(dspark_noise_token_id=2)
+    draft.rope = SimpleNamespace(rope_dim=8)
+    draft.mtp = []
+    for _ in range(2):
+        norm = dspark.RMSNorm.__new__(dspark.RMSNorm)
+        torch.nn.Module.__init__(norm)
+        norm.weight = torch.nn.Parameter(torch.ones(32), requires_grad=False)
+        norm.eps = 1e-6
+        shard = SimpleNamespace(
+            native_a8_group_rows=1,
+            input_size=4,
+            output_size=32,
+            runs_bf16=False,
+            bias=None,
+            weight=torch.ones(32, 4),
+            weight_scale=torch.ones(32, 1),
+        )
+        attn = SimpleNamespace(wkv_shard=shard, kv_norm=norm)
+        draft.mtp.append(SimpleNamespace(attn=attn))
+    draft.share_with_target(SimpleNamespace(embed=embed, head=torch.nn.Identity()))
+    return draft
+
+
+def test_post_load_makes_the_first_use_copies_again_where_they_are(
+    cpu_draft, monkeypatch
+):
+    """The fused context KV, the stacked KV-tail norms and the noise row stay
+    the same tensors with the new values; before first use the hook does nothing."""
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    embed = torch.nn.Embedding.from_pretrained(torch.ones(4, 8))
+    lookup = Mock(wraps=embed.forward)
+    monkeypatch.setattr(embed, "forward", lookup)
+    draft = _draft_of_two_stages(cpu_draft.dspark, embed)
+
+    draft.post_load()
+    assert not {"_context_kv_fused", "_draft_kv_tail"} & set(draft.__dict__)
+    assert draft._noise_row is None and not draft._embedding_bound
+    lookup.assert_not_called()
+
+    with torch.inference_mode():  # first use is inside a forward
+        fused = draft._context_kv_fusion()
+        tail = draft._draft_kv_tail_fusion()
+        row = draft._noise_embedding()
+    copies = (fused.weight, fused.weight_scale, tail[0], row)
+    for value in (3.0, 5.0):  # written in place, as a daemon's load writes
+        embed.weight.data.fill_(value)
+        for attn in draft.context_layers:
+            attn.wkv_shard.weight.fill_(value)
+            attn.wkv_shard.weight_scale.fill_(value + 1)
+            attn.kv_norm.weight.data.fill_(value + 2)
+        draft.post_load()
+        assert draft._context_kv_fusion() is fused
+        assert draft._draft_kv_tail_fusion() is tail
+        assert draft._noise_embedding() is row
+        for copy, new in zip(copies, (value, value + 1, value + 2, value)):
+            assert torch.equal(copy, torch.full_like(copy, new))
+
+
+def test_the_draft_says_its_post_load_runs_again_in_place(cpu_draft):
+    """What lets a launch with this draft take a weight cache `load`
+    (`post_load_refusal`): the hook above rewrites the copies where they are."""
+    embed = torch.nn.Embedding.from_pretrained(torch.ones(4, 8))
+    draft = _draft_of_two_stages(cpu_draft.dspark, embed)
+    assert cpu_draft.export.post_load_refusal(draft) is None
+
+
+def test_post_load_refuses_a_copy_it_would_leave_as_it_was(cpu_draft, monkeypatch):
+    """A fused context KV whose shards fuse no more, or a copy of another type
+    than first use builds, would stay the old weights': an error, no skip."""
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    embed = torch.nn.Embedding.from_pretrained(torch.ones(4, 8))
+    draft = _draft_of_two_stages(cpu_draft.dspark, embed)
+    with torch.inference_mode():
+        fused = draft._context_kv_fusion()
+    shard = draft.context_layers[0].wkv_shard
+    shard.runs_bf16 = True
+    with pytest.raises(RuntimeError, match="fuses nothing now"):
+        draft.post_load()
+    shard.runs_bf16 = False
+    draft._context_kv_fused = tuple(fused)
+    with pytest.raises(TypeError, match="_context_kv_fused: tuple, not the ConcatRows"):
+        draft.post_load()
+
+
+def test_monos_weight_update_makes_the_copies_again_through_the_draft(
+    cpu_draft, monkeypatch
+):
+    """Mono's in-place weight update makes a built draft's copies again through
+    the draft's own rebuild; the noise row waits for the next step."""
+    refresh = cpu_draft.weight_refresh
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    embed = torch.nn.Embedding.from_pretrained(torch.ones(4, 8))
+    draft = _draft_of_two_stages(cpu_draft.dspark, embed)
+    # Before first use: nothing is built, so nothing is made again or marked.
+    assert refresh.refresh_model_copies(None, draft) == ()
+    assert refresh.refresh_pending_noise_rows() == 0
+
+    with torch.inference_mode():  # first use is inside a forward
+        fused = draft._context_kv_fusion()
+        tail = draft._draft_kv_tail_fusion()
+        row = draft._noise_embedding()
+    embed.weight.data.fill_(3.0)
+    for attn in draft.context_layers:
+        attn.wkv_shard.weight.fill_(3.0)
+        attn.wkv_shard.weight_scale.fill_(4.0)
+        attn.kv_norm.weight.data.fill_(5.0)
+    assert refresh.refresh_model_copies(None, draft) == (
+        "draft._context_kv_fused",
+        "draft._draft_kv_tail",
+        "draft._noise_row (next step)",
+    )
+    assert draft._context_kv_fusion() is fused
+    assert draft._draft_kv_tail_fusion() is tail
+    for copy, new in ((fused.weight, 3.0), (fused.weight_scale, 4.0), (tail[0], 5.0)):
+        assert torch.equal(copy, torch.full_like(copy, new))
+    # The row's source may lie in another rank's shard: the update only marks
+    # it, and the next step's host side reads it again.
+    assert torch.equal(row, torch.ones_like(row))
+    assert refresh.refresh_pending_noise_rows() == 1
+    assert draft._noise_embedding() is row
+    assert torch.equal(row, torch.full_like(row, 3.0))
+    assert refresh.refresh_pending_noise_rows() == 0
+
+    shard = draft.context_layers[0].wkv_shard
+    shard.runs_bf16 = True
+    with pytest.raises(RuntimeError, match="fuses nothing now"):
+        refresh.refresh_model_copies(None, draft)
+    shard.runs_bf16 = False
+    draft._context_kv_fused = tuple(fused)
+    with pytest.raises(TypeError, match="_context_kv_fused: tuple, not the ConcatRows"):
+        refresh.refresh_model_copies(None, draft)
+
+
+@pytest.mark.parametrize("peer", [True, False])
+def test_post_load_reads_a_sharded_noise_row_again_the_way_it_was_bound(
+    cpu_draft, monkeypatch, peer
+):
+    """Through the peer embedding where one was bound, else the masked lookup
+    summed over the TP group; never the module's forward."""
+    dspark = cpu_draft.dspark
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    tp = SimpleNamespace(cpu_group=object(), device_group=object())
+    monkeypatch.setattr(dspark, "get_tp_group", lambda: tp)
+    embed = _sharded_embedding(
+        4.0, torch.bfloat16, cpu_draft.embed_head.VocabParallelEmbedding
+    )
+    reads = []
+
+    def read(ids, out):
+        reads.append("peer")
+        return out.copy_(embed.weight[ids - 2])
+
+    bind = Mock(return_value=read)
+    if not peer:
+        bind = Mock(side_effect=dspark.MonoUnsupported("no IPC"))
+    monkeypatch.setattr(dspark, "shared_peer_embedding", bind)
+    monkeypatch.setattr(
+        dspark, "masked_embedding", lambda ids, w, start, end: w[ids - start].clone()
+    )
+    monkeypatch.setattr(dspark.dist, "all_reduce", lambda t, group: reads.append(group))
+    draft = _draft_of_two_stages(dspark, embed)
+    with torch.inference_mode():
+        row = draft._noise_embedding()
+    embed.weight.data.fill_(9.0)
+    draft.post_load()
+    assert draft._noise_embedding() is row
+    assert torch.equal(row, torch.full_like(row, 9.0))
+    assert reads == (["peer"] * 2 if peer else [tp.device_group] * 2)

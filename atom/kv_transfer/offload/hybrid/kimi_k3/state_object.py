@@ -19,6 +19,8 @@ from typing import Any
 
 import torch
 
+from atom.kv_transfer.offload.metadata import opaque_record_format, opaque_record_shape
+
 logger = logging.getLogger("atom")
 
 
@@ -63,8 +65,9 @@ def _local_cpu_lru(storage_manager):
 class StateByteCodec:
     """Pack/unpack one entry's state and move it through `storage_manager`.
 
-    An opaque flat uint8 blob: the x-packed / strided / multi-plane state
-    layouts cannot be expressed in LMCache's token-major model at all.
+    One opaque ``EC_TD`` record of shape ``(1, nbytes)`` whose bytes are read
+    flat: the x-packed / strided / multi-plane state layouts cannot be
+    expressed in LMCache's token-major model at all.
 
     The two directions read different things by design: a store gathers the
     checkpoint's PAGE units (`page_unit_views`, where #2045 keeps the image), a
@@ -357,17 +360,13 @@ class StateByteCodec:
         return None
 
     def _allocate(self, nbytes: int) -> Any:
-        from lmcache.v1.memory_management import MemoryFormat
-
-        # `fmt` is inert (shape/dtype force a flat blob); passed only because
-        # `MixedMemoryAllocator.allocate` rejects anything outside its tensor
-        # formats. `busy_loop=False` because this is a *store*: LMCache warns
+        # `busy_loop=False` because this is a *store*: LMCache warns
         # busy_loop "should only be used for retrieve" (concurrent stores
         # deadlock), yet defaults it True -- under which a full pool spins
         # forever instead of returning the None this caller handles.
         return self._storage.allocate(
-            torch.Size([nbytes]),
+            opaque_record_shape(nbytes),
             torch.uint8,
-            fmt=MemoryFormat.KV_2LTD,
+            fmt=opaque_record_format(),
             busy_loop=False,
         )
