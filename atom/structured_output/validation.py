@@ -716,21 +716,29 @@ def tool_call_grammar_format(
         return None
     from .schema import UnsupportedSchema, check_schema_safety
 
-    for function in functions:
-        parameters = function.get("parameters") or {}
-        if not isinstance(parameters, dict):  # `true`, say: no object to read
-            raise UnsupportedSchema("Unsupported tool parameters schema: not an object")
-        # The same checks a response schema passes (#2862): a schema llguidance
-        # would accept but cannot match within its budget fails the request at
-        # decode time, after the client was told it succeeded. They also refuse
-        # a keyword in a shape they or the grammar read it in by name.
-        check_schema_safety(parameters)
-    grammar = parser_cls.tool_call_grammar(
-        functions,
-        required=required,
-        starts_in_reasoning=starts_in_reasoning,
-        answer=answer,
-    )
+    try:
+        for function in functions:
+            parameters = function.get("parameters") or {}
+            if not isinstance(parameters, dict):  # `true`, say: no object to read
+                raise UnsupportedSchema(
+                    "Unsupported tool parameters schema: not an object"
+                )
+            # The same checks a response schema passes (#2862): a schema
+            # llguidance would accept but cannot match within its budget fails
+            # the request at decode time, after the client was told it
+            # succeeded. They also refuse a keyword in a shape they or the
+            # grammar read it in by name.
+            check_schema_safety(parameters)
+        grammar = parser_cls.tool_call_grammar(
+            functions,
+            required=required,
+            starts_in_reasoning=starts_in_reasoning,
+            answer=answer,
+        )
+    except RecursionError as exc:  # the walks recurse per level of the schema
+        raise UnsupportedSchema(
+            "Unsupported tool parameters schema: nested too deep"
+        ) from exc
     if grammar is None:
         return None
     return json.dumps({"kind": "lark", "grammar": grammar})

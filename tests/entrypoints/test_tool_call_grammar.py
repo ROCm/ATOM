@@ -794,6 +794,15 @@ UNREADABLE = [
         "definitions": {"Q": {"$id": "http://e/x", "y": {}}},
         "y": {"type": "number", "$defs": 5},
     },
+    # Nested past Python's recursion limit: in a keyword no check reads, and
+    # in the ones the safety walk reads.
+    {
+        "type": "object",
+        "properties": {
+            "a": {"type": "object", "x-meta": json.loads("[" * 3000 + "]" * 3000)}
+        },
+    },
+    json.loads('{"properties":{"a":' * 1500 + "{}" + "}}" * 1500),
 ]
 
 
