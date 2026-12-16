@@ -15,7 +15,7 @@ import pytest
 import torch
 from aiter_stub import atom_without_aiter
 
-ub = pytest.importorskip("atom.utils.tbo.ubatching")
+import atom.utils.tbo.ubatching as ub
 
 TP = 4
 EPS = 1e-6

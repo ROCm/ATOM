@@ -68,6 +68,13 @@ from atomrl.engine.training.moe_expert_placement import (
     install_router_hooks,
     read_load_file,
 )
+from atomrl.lumen.patches.builders import apply_model_build, moe
+
+# Preserve the original engine helpers for callers that install a single option.
+_cast_expert_probs = moe.cast_expert_probs
+_freeze_moe_router = moe.freeze_moe_router
+_skip_frozen_router_wgrad = moe.skip_frozen_router_wgrad
+_sort_router_topk = moe.sort_router_topk
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("ATOMRL_LOGGING_LEVEL", "INFO"))
@@ -101,129 +108,6 @@ def _te_attention_kwargs(ec, spec) -> dict:
     from megatron.core.transformer.enums import AttnBackend
 
     return {"attention_backend": AttnBackend[name]}
-
-
-def _freeze_moe_router(module: torch.nn.Module) -> None:
-    """Keep every MoE router at its initial weights (NeMo-RL's GRPO default).
-
-    Called before the DDP wrap, so a frozen router gets no grad buffer and no
-    optimizer state; the weight export still sends it.
-    """
-    frozen = [p for n, p in module.named_parameters() if ".mlp.router." in n]
-    if not frozen:
-        raise ValueError("freeze_moe_router: the model has no MoE router")
-    for p in frozen:
-        p.requires_grad_(False)
-
-
-def _skip_frozen_router_wgrad() -> None:
-    """Have Megatron's router gating skip the weight gradient of a frozen router.
-
-    ``RouterGatingLinearFunction.backward`` returns a weight gradient whether the
-    weight wants one or not, and autograd discards it for a frozen router. With
-    ``moe_router_dtype: fp64`` it is an fp64 GEMM reducing over every token of the
-    micro batch, the slowest op of the router: 1.9 ms per Qwen3-30B-A3B layer per
-    16k tokens on MI355X, against 0.35 ms for the forward. The input gradient is
-    computed by the same ops as before, so the backward is bit for bit the same.
-    """
-    from megatron.core.transformer.moe import moe_utils
-
-    fn = moe_utils.RouterGatingLinearFunction
-    if getattr(fn, "_atomrl_frozen_wgrad", False):
-        return
-    full = fn.backward
-
-    def backward(ctx, grad_output):
-        if ctx.needs_input_grad[1]:
-            return full(ctx, grad_output)
-        inp, weight, bias = ctx.saved_tensors
-        grad = grad_output.view(-1, grad_output.shape[-1])
-        if moe_utils.te_general_gemm is not None and ctx.router_dtype != torch.float64:
-            grad_input = moe_utils.te_general_gemm(
-                weight.to(ctx.router_dtype),
-                grad,
-                ctx.router_dtype,
-                layout="NN",
-                grad=True,
-            )[0]
-        else:
-            grad_input = torch.mm(grad, weight.to(ctx.router_dtype))
-        grad_bias = None
-        if bias is not None and ctx.needs_input_grad[2]:
-            grad_bias = grad.sum(dim=0).to(ctx.weight_dtype)
-        return grad_input.to(ctx.input_dtype).view(*inp.shape), None, grad_bias, None
-
-    fn.backward = staticmethod(backward)
-    fn._atomrl_full_backward = full
-    fn._atomrl_frozen_wgrad = True
-
-
-def _cast_expert_probs(module: torch.nn.Module, dtype: str) -> None:
-    """Hand the MoE experts fp32 routing probabilities from an fp64 router.
-
-    With ``moe_router_dtype: fp64`` the probabilities reach the experts in fp64, so
-    the probability-weighted activation (``swiglu(y) * probs``) and its backward run
-    in fp64 over the whole permuted activation: 5.5 ms per Qwen3-30B-A3B layer per
-    16k tokens on MI355X, against 3.0 ms with fp32 probabilities. The router's
-    logits, softmax and top-k stay fp64; only the weighting changes, which moves
-    about 4e-6 of the bf16 activations by one ulp.
-    """
-    if dtype != "fp32":
-        raise ValueError(
-            f"moe_expert_probs_dtype: only 'fp32' is supported, got {dtype!r}"
-        )
-    experts = [m for n, m in module.named_modules() if n.endswith(".mlp.experts")]
-    if not experts:
-        raise ValueError("moe_expert_probs_dtype: the model has no MoE experts")
-
-    def cast(_module, args, kwargs):
-        probs = args[2] if len(args) > 2 else kwargs.get("permuted_probs")
-        if probs is None or probs.dtype != torch.float64:
-            return None
-        if len(args) > 2:
-            return (*args[:2], probs.float(), *args[3:]), kwargs
-        return args, {**kwargs, "permuted_probs": probs.float()}
-
-    for m in experts:
-        if not getattr(m, "_atomrl_fp32_probs", False):
-            m.register_forward_pre_hook(cast, with_kwargs=True)
-            m._atomrl_fp32_probs = True
-    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
-        # print, not logger: Ray forwards worker stdout, not log records.
-        print(
-            f"[MegatronNativeEngine] {len(experts)} MoE expert modules take fp32 "
-            "routing probabilities (moe_expert_probs_dtype: fp32)",
-            flush=True,
-        )
-
-
-def _sort_router_topk() -> None:
-    """Have Megatron's router sort its top-k in no-grad forwards too.
-
-    ``topk_routing_with_score_function`` asks ``torch.topk`` for sorted output
-    only when grad is enabled. Unsorted, ROCm returns a token's top-k in an
-    order that varies from run to run, and the softmax over them sums in that
-    order, so the routing probabilities of a log-prob or reference forward
-    change in their last bits between two identical calls; MoE amplifies that
-    (Qwen3-30B-A3B: 85% of token log-probs differ, by 0.03 on average). Under
-    ``enable_grad`` nothing here records a graph: the logits of a no-grad
-    forward do not require grad.
-    """
-    from megatron.core.transformer.moe import router
-
-    fn = router.topk_routing_with_score_function
-    if getattr(fn, "_atomrl_sorted_topk", False):
-        return
-
-    def sorted_topk_routing(*args, **kwargs):
-        if torch.is_grad_enabled():
-            return fn(*args, **kwargs)
-        with torch.enable_grad():
-            return fn(*args, **kwargs)
-
-    sorted_topk_routing._atomrl_sorted_topk = True
-    sorted_topk_routing._atomrl_unsorted = fn
-    router.topk_routing_with_score_function = sorted_topk_routing
 
 
 def _allow_rocm_te_recipes() -> None:
@@ -780,10 +664,6 @@ class MegatronNativeEngine(MegatronBaseEngine):
             ec, tfcfg, ep
         )
         self._expert_load_dump = ec.get("moe_expert_load_dump") or None
-        if ec.get("moe_router_sorted_topk"):
-            if not self._is_moe:
-                raise ValueError("moe_router_sorted_topk needs a MoE model")
-            _sort_router_topk()
 
         if not self._caps.supports_hf_bridge:
             # DSv4 weights come from a torch_dist checkpoint converted offline
@@ -902,10 +782,15 @@ class MegatronNativeEngine(MegatronBaseEngine):
         # optimizer. On the 27B DSv4 slice that is the difference between the
         # bf16 weights alone and another ~330 GB of fp32 master + Adam moments,
         # i.e. between fitting on one GPU and not.
-        # The routing probabilities' dtype changes every forward, a forward-only
-        # engine's included.
-        if ec.get("moe_expert_probs_dtype"):
-            _cast_expert_probs(self.module, str(ec["moe_expert_probs_dtype"]))
+        # Reference forwards share routing precision and top-k with training.
+        # Freeze trainable gates before DDP allocates their gradient buffers.
+        apply_model_build(
+            config=tfcfg,
+            args=ec,
+            model=self.module,
+            is_moe=self._is_moe,
+            names={"moe_training"},
+        )
         if not bool(ec.get("build_optimizer", True)):
             self._ddp = None
             self.optimizer = None
@@ -944,9 +829,6 @@ class MegatronNativeEngine(MegatronBaseEngine):
             average_in_collective=True,
             bucket_size=(int(_bucket) if _bucket else None),
         )
-        if bool(ec.get("freeze_moe_router", False)):
-            _freeze_moe_router(self.module)
-            _skip_frozen_router_wgrad()
         self._ddp = DDP(config=tfcfg, ddp_config=ddp_cfg, module=self.module)
 
         opt_kwargs = {}

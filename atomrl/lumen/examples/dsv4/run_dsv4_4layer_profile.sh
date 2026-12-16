@@ -53,26 +53,10 @@ LUMEN_PROF_START="${LUMEN_PROF_START:-3}"
 LUMEN_PROF_END="${LUMEN_PROF_END:-5}"
 LUMEN_PROF_STOP_AFTER="${LUMEN_PROF_STOP_AFTER:-${LUMEN_PROF_END}}"
 
-USE_BOOTSTRAP=0
-BOOTSTRAP_MOUNT="${BOOTSTRAP_DIR}"
-if [[ "${IMAGE}" == "lumen/tests:latest" || "${IMAGE}" == "lumen/dsv4-lumen:mi308x" ]]; then
-    USE_BOOTSTRAP=1
-    if [[ "${IMAGE}" == "lumen/dsv4-lumen:mi308x" ]]; then
-        BOOTSTRAP_MOUNT=""
-    elif [[ ! -f "${BOOTSTRAP_DIR}/.ready" ]]; then
-        echo "[prepare] bootstrap missing — running prepare_bootstrap.sh"
-        bash "${SCRIPT_DIR}/prepare_bootstrap.sh"
-    fi
-fi
-
-if ! docker image inspect "${IMAGE}" &>/dev/null; then
-    if [[ "${IMAGE}" == "lumen/dsv4-lumen:mi308x" ]]; then
-        bash "${SCRIPT_DIR}/build_dsv4_lumen_image.sh"
-    else
-        echo "[ERROR] Image not found: ${IMAGE}"
-        exit 1
-    fi
-fi
+# shellcheck source=examples/dsv4/dsv4_docker_common.sh
+source "${SCRIPT_DIR}/dsv4_docker_common.sh"
+dsv4_docker_bootstrap_setup
+dsv4_docker_ensure_image
 
 if ! ls /dev/kfd &>/dev/null; then
     echo "[ERROR] /dev/kfd not found — ROCm device not accessible."
@@ -106,9 +90,7 @@ fi
 if [[ -d "${MILES_DIR}" ]]; then
     DOCKER_MOUNTS+=(-v "${MILES_DIR}:/workspace/miles")
 fi
-if [[ "${USE_BOOTSTRAP}" -eq 1 && -n "${BOOTSTRAP_MOUNT}" ]]; then
-    DOCKER_MOUNTS+=(-v "${BOOTSTRAP_MOUNT}:/bootstrap:ro")
-fi
+dsv4_docker_append_pretrain_mounts
 
 DOCKER_ENV=(
     -e LUMEN_DIR=/workspace/Lumen

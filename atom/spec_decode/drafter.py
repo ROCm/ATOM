@@ -789,7 +789,7 @@ class Drafter(abc.ABC):
         from atom.models.deepseek_v41.config import draft_load_config
 
         spec = self.speculative_config
-        standalone_ckpt = spec.method == "eagle3" or spec.use_dspark_with_draft()
+        standalone_ckpt = spec.standalone_checkpoint()
         return load_model(
             self.model,
             spec.model if standalone_ckpt else self.config.model,

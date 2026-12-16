@@ -1608,6 +1608,11 @@ class SpeculativeConfig:
         cfg = self.draft_model_hf_config
         return bool(getattr(cfg, "dspark_with_draft", False))
 
+    def standalone_checkpoint(self) -> bool:
+        """Whether the draft's weights are a checkpoint of their own (an Eagle3
+        head, a DSpark draft given with --draft-model), not inside the target's."""
+        return self.method == "eagle3" or self.use_dspark_with_draft()
+
     def _resolve_synthetic_acceptance(self) -> None:
         """Validate the forced-acceptance knobs and resolve to per-position rates.
 
@@ -2278,7 +2283,7 @@ def indexer_cp_unsupported_reason(
     # Speculative decoding is deliberately NOT rejected. The whole chain takes
     # max_query_len as a runtime argument and validates against it --
     # indexer_context_scores, local_candidate_keys, merge_candidate_keys --
-    # and ``tests/model_ops/test_indexer_cp_parity.py`` pins torch.equal against
+    # and ``tests/gpu/model_ops/test_indexer_cp_parity.py`` pins torch.equal against
     # the native kernel at both qlen 1 and qlen 4 (EAGLE3 with 3 draft tokens).
     #
     # Rejecting it is also a throughput loss, though NOT for the reason an

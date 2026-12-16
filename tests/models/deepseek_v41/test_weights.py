@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-import itertools
+"""The V4.1 checkpoint schema, reader and shard maps. The model's packed-module
+rules, whose model module builds AITER-backed layers, are checked in
+tests/gpu/models/deepseek_v41/test_weights.py."""
+
 import json
 import os
 from types import SimpleNamespace
@@ -9,7 +12,6 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from conftest import require_gpu_stack
 from safetensors.torch import save_file
 
 from atom.config import get_hf_config
@@ -574,39 +576,6 @@ def test_real_engram_native_rows(schema):
             assert table._tensor.device.type == "cpu"
 
 
-def test_packed_rules_claim_exactly_their_own_checkpoint_tensors(schema):
-    """Every fusion rule is a substring match, so state which names it takes.
-
-    `attn.wkv` and `attn.compressor.wkv` differ only in what sits between
-    `attn.` and `.wkv`, and `attn.wq_a` differs from `attn.wq_b` in one
-    character. The loader takes the first rule whose key is a substring and
-    stops looking, so a rule that reaches one tensor too far does not fail --
-    it loads that tensor into the wrong half of a fused parameter.
-    """
-    require_gpu_stack("aiter", reason="the model module builds AITER-backed layers")
-    from atom.models.deepseek_v41.model import DeepseekV41ForCausalLM
-
-    rules = DeepseekV41ForCausalLM.packed_modules_mapping
-    claims = {key: {name for name in schema if key in name} for key in rules}
-    for left, right in itertools.combinations(rules, 2):
-        assert not claims[left] & claims[right], (left, right)
-    for key, names in claims.items():
-        assert names, key
-        # The key must land on a whole module path, not inside one: every name
-        # it claims has to end with the key plus one tensor suffix.
-        for name in names:
-            assert name.rsplit(".", 1)[0].endswith(key), (key, name)
-    # `layers.{i}.attn.wq_a` and `attn.wkv` for the 40 backbone layers and the
-    # 3 draft stages, weight and scale each.
-    assert len(claims["attn.wq_a"]) == len(claims["attn.wkv"]) == 86
-    # The two near misses, named rather than left to a set that came out empty:
-    # the compressor's own BF16 `wkv` (no scale), and the query's second half.
-    assert "layers.2.attn.compressor.wkv.weight" in schema
-    assert "layers.2.attn.compressor.wkv.weight" not in claims["attn.wkv"]
-    assert "layers.2.attn.wq_b.weight" in schema
-    assert "layers.2.attn.wq_b.weight" not in claims["attn.wq_a"]
-
-
 def test_converted_draft_schema_follows_the_checkpoint():
     """A checkpoint that converted the draft's linears too (`fp4ptpc_draft`) has
     them per-channel; everything else, `wo_a` and the backbone included, is as
@@ -690,17 +659,3 @@ def test_draft_linears_converted_resolves_a_hub_id(tmp_path, monkeypatch):
 
     monkeypatch.setattr(weight_utils, "snapshot_download", not_downloaded)
     assert not draft_linears_converted("org/converted")
-
-
-@pytest.mark.parametrize("fused", [True, False])
-def test_draft_expert_mapping_covers_a_fused_shared_expert(fused):
-    require_gpu_stack("aiter", reason="the draft module builds AITER-backed layers")
-    from atom.models.deepseek_v41.dspark import DeepseekV41DSpark
-
-    draft = SimpleNamespace(
-        config=SimpleNamespace(dspark_n_routed_experts=128, n_shared_experts=1),
-        disable_fused_shared_loading=not fused,
-    )
-    mapping = DeepseekV41DSpark.get_expert_mapping(draft)
-    expert_ids = {expert_id for _, _, expert_id, _ in mapping}
-    assert expert_ids == set(range(129 if fused else 128))
