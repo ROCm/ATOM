@@ -537,3 +537,19 @@ class TestTemplateSortsToolResults:
         assert not template_sorts_tool_results(
             SimpleNamespace(apply_chat_template=fail)
         )
+
+    def test_the_arguments_go_in_the_form_requests_carry(self):
+        """A template that takes only string arguments (as Kimi-K3's
+        renders them) answers when asked with strings, not with a mapping."""
+        sorting = self._tokenizer(sort=True)
+
+        def strings_only(messages, **kwargs):
+            for message in messages:
+                for call in message.get("tool_calls") or ():
+                    if not isinstance(call["function"]["arguments"], str):
+                        raise TypeError("arguments must be a string")
+            return sorting.apply_chat_template(messages, **kwargs)
+
+        tokenizer = SimpleNamespace(apply_chat_template=strings_only)
+        assert template_sorts_tool_results(tokenizer, argument_strings=True)
+        assert not template_sorts_tool_results(tokenizer, argument_strings=False)
