@@ -31,7 +31,18 @@ def _extra_config(config: Any) -> dict[str, Any]:
 
 def _storage_kv_transfer_config(config: Any) -> dict[str, Any]:
     """Remove MP transport-only options before LMCache storage parsing."""
-    return offcfg.storage_kv_transfer_config(getattr(config, "kv_transfer_config", {}))
+
+    kvc = dict(getattr(config, "kv_transfer_config", {}) or {})
+    extra = {
+        key: value
+        for key, value in offcfg.connector_extras(kvc).items()
+        if not (isinstance(key, str) and key.startswith("lmcache.mp."))
+    }
+    if "kv_connector_extra_config" in kvc:
+        kvc["kv_connector_extra_config"] = extra
+    else:
+        kvc = extra
+    return kvc
 
 
 def require_chunk_matches_server(adapter: Any, config: Any) -> None:
