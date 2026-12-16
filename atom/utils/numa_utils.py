@@ -3,7 +3,7 @@
 # Copyright (c) 2024-2025 ATOM Project Contributors
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""NUMA binding for GPU worker processes.
+"""CPU placement for GPU worker processes: NUMA binding and the ATen thread cap.
 
 Pin each GPU worker to the CPU cores and preferred memory of its GPU's local
 NUMA node: the node sysfs gives the PCI address HIP reports for the worker's
@@ -14,8 +14,10 @@ derived from an ordinal. A GPU sysfs names no node for is left unbound, with
 the reason; an explicit per-device node list overrides the lookup.
 
 Public entry points: :func:`numa_bind_to_node` and :func:`cap_worker_threads`,
-called once at worker start. Knobs live in :mod:`atom.utils.envs`
-(``ATOM_NUMA_BIND``, ``ATOM_NUMA_NODE``).
+called once at worker start. The binding's knobs live in :mod:`atom.utils.envs`
+(``ATOM_NUMA_BIND``, ``ATOM_NUMA_NODE``). The thread cap runs whether or not
+the worker is bound; the launcher's ``OMP_NUM_THREADS`` / ``MKL_NUM_THREADS``
+override it.
 """
 
 import ctypes
