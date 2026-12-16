@@ -73,7 +73,9 @@ def test_an_update_casts_the_fp8_weights_afresh():
 
 
 @pytest.mark.parametrize("fails", [False, True])
-def test_an_update_gives_the_fp8_weight_copies_back(fails):
+def test_an_update_keeps_the_fp8_weight_copies(fails):
+    # With the rollout on other workers nothing else can use that memory, so
+    # the next forward refills the copies rather than allocating them again.
     eng = _engine(MegatronNativeEngine)
 
     def update(batch):
@@ -87,7 +89,17 @@ def test_an_update_gives_the_fp8_weight_copies_back(fails):
             eng.engine_update_policy(_EmptyBatch())
     else:
         eng.engine_update_policy(_EmptyBatch())
-    assert [m._fp8_workspaces for m in eng.module.layers] == [{}, {}]
+    assert all(m._fp8_workspaces for m in eng.module.layers)
+
+
+@pytest.mark.parametrize("fp8", ["e4m3", None])
+def test_giving_memory_back_drops_the_fp8_weight_copies(fp8):
+    # The actor gives memory back before a colocated rollout takes it.
+    eng = _engine(MegatronNativeEngine)
+    eng._tfcfg.fp8 = fp8
+    eng.release_runtime_caches()
+    kept = [bool(m._fp8_workspaces) for m in eng.module.layers]
+    assert kept == [fp8 is None] * 2
 
 
 def test_bf16_update_skips_fp8_workspace_traversal(monkeypatch):

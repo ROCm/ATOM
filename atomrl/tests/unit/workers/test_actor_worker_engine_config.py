@@ -853,10 +853,17 @@ def test_native_initialization_and_grad_lifetime(
     assert grads.untyped_storage().nbytes() == 0
     assert engine.engine_update_policy(False) == 42
     assert grads.untyped_storage().nbytes() == 0
-    assert bool(model._fp8_workspaces) == (fp8 is None)
+    assert model._fp8_workspaces
     with pytest.raises(RuntimeError, match="update failed"):
         engine.engine_update_policy(True)
     assert grads.untyped_storage().nbytes() == 0
+    # The FP8 copies go only when the actor gives memory back to a rollout.
+    assert model._fp8_workspaces
+    core(
+        ".models.common.embeddings.rotary_pos_embedding",
+        RotaryEmbedding=type("RotaryEmbedding", (), {}),
+    )
+    engine.release_runtime_caches()
     assert bool(model._fp8_workspaces) == (fp8 is None)
 
 

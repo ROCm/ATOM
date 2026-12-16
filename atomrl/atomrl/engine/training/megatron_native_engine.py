@@ -2234,14 +2234,20 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 f"See _dsv4_check_topology. TP / PP / EP / DP are available."
             )
 
+    def release_runtime_caches(self) -> None:
+        # The actor calls this to give memory to a colocated rollout (before each
+        # CUDA IPC weight sync), not after an update, so a run whose rollout is
+        # on other workers keeps TE's FP8 copies between updates.
+        super().release_runtime_caches()
+        if self._tfcfg.fp8:
+            self.release_fp8_weight_caches()
+
     def engine_update_policy(self, batch):
         self.restore_grad_buffers()
         try:
             return self._update_policy(batch)
         finally:
             self.release_grad_buffers()
-            if self._tfcfg.fp8:
-                self.release_fp8_weight_caches()
 
     def _update_policy(self, batch):
         if self._spec.pre_forward_check is not None:
