@@ -1548,19 +1548,20 @@ def install_router_bwd_bf16():
         weight_bf16 = (
             weight if weight.dtype == torch.bfloat16 else weight.to(torch.bfloat16)
         )
-        inp_bf16 = inp if inp.dtype == torch.bfloat16 else inp.to(torch.bfloat16)
         grad_input = te_general_gemm(
             weight_bf16, grad_bf16, torch.float32, layout="NN", grad=True
         )[0]
-        grad_weight = te_general_gemm(
-            inp_bf16, grad_bf16, torch.float32, layout="NT", grad=True
-        )[0]
+        grad_weight = None
+        if ctx.needs_input_grad[1]:
+            grad_weight = te_general_gemm(
+                inp.to(torch.bfloat16), grad_bf16, torch.float32, layout="NT", grad=True
+            )[0].to(ctx.weight_dtype)
         grad_bias = (
             grad_output.sum(dim=0).to(ctx.weight_dtype) if bias is not None else None
         )
         return (
             grad_input.to(ctx.input_dtype).view(inp_shape),
-            grad_weight.to(ctx.weight_dtype),
+            grad_weight,
             grad_bias,
             None,
         )
@@ -1740,11 +1741,11 @@ def install_all():
     Must be called **before** ``GPTModel`` / ``TransformerBlock`` is imported.
     Safe to call multiple times (each installer is idempotent).
 
-    Delegates to :func:`atomrl.lumen.patches.apply_patches` for the IMPORT phase.
+    Delegates to the runtime entry point for the IMPORT phase.
     """
-    from atomrl.lumen.patches import apply_patches
+    from atomrl.lumen.patches.runtime import apply_import_patches
 
-    apply_patches(PatchPhase.IMPORT, default_only=True)
+    apply_import_patches()
 
     # SDMA DP gradient all-reduce (replaces NCCL when --use-sdma is set)
     # Disabled: the sdma_dp_grad_reduce module was never committed on this

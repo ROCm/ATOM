@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from atomrl.lumen.models.utils import safe_add_argument
+from atomrl.lumen.patches.builders.megatron_args import add_moe_training_args
 from atomrl.lumen.patches.registry import PatchPhase, register_patch
 
 
@@ -71,6 +72,7 @@ def mutate_dsv4_spec_config(config, args) -> None:
 )
 def _register_dsv4_pretrain_args(parser):
     """Register DSV4-specific Megatron CLI flags."""
+    add_moe_training_args(parser)
     group = parser.add_argument_group(title="dsv4 pretrain")
     safe_add_argument(
         group,

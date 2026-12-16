@@ -146,7 +146,12 @@ cancellation, slot reuse, output limits and stop/EOS inside accepted blocks.
 Restore and accepted-prefix assertions must remain enabled.
 
 Automated coverage lives in `tests/models/deepseek_v41/` and
-`tests/attentions/deepseek_v41/`. Request-state checks are separate from
+`tests/attentions/deepseek_v41/` (the CPU suite), in their compile-only
+counterparts under `tests/compile_only/`, which hold the tests that reach
+AITER or Triton but no GPU (`.github/scripts/run_compile_only_unit_tests.sh`),
+and in their GPU-suite counterparts `tests/gpu/models/deepseek_v41/` and
+`tests/gpu/attentions/deepseek_v41/`, which hold the tests that need a GPU
+(`.github/scripts/run_gpu_unit_tests.sh`). Request-state checks are separate from
 generation-quality and throughput evaluation.
 
 ## Current limitations

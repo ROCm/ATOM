@@ -28,7 +28,7 @@ from atomrl.lumen.models.dsv4.megatron.training_config import (
     enable_dsv4_linear_fp8,
 )
 from atomrl.lumen.ops.dsv4.packed import cu_seqlens_from_position_ids
-from atomrl.lumen.patches.builders import apply_config_build
+from atomrl.lumen.patches.builders import apply_config_build, apply_model_build
 from atomrl.lumen.patches.builders.dsv4 import add_dsv4_pretrain_args
 
 __all__ = [
@@ -238,6 +238,7 @@ def dsv4_gpt_builder(
         vp_stage=vp_stage,
         pg_collection=pg_collection,
     )
+    apply_model_build(config=config, args=args, model=model, names={"moe_training"})
     if args.mtp_num_layers and getattr(args, "dsv4_node_local_checkpoint", False):
         from atomrl.lumen.models.dsv4.megatron.mtp import (
             checkpoint_dsv4_mtp_embedding_on_its_stage,

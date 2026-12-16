@@ -242,10 +242,9 @@ def model(monkeypatch):
     """`atom.models.minimax_m3.model`. Under the AITER stand-ins its mono decode
     import (FlyDSL kernels) does not load, so a stand-in `MonoDecode` takes its
     place there; the fused-norm wiring tested here never reaches it."""
-    if not torch.cuda.is_available():
-        dispatch = types.ModuleType("atom.models.minimax_m3.mono.dispatch")
-        dispatch.MonoDecode = type("MonoDecode", (), {})
-        monkeypatch.setitem(sys.modules, dispatch.__name__, dispatch)
+    dispatch = types.ModuleType("atom.models.minimax_m3.mono.dispatch")
+    dispatch.MonoDecode = type("MonoDecode", (), {})
+    monkeypatch.setitem(sys.modules, dispatch.__name__, dispatch)
     with atom_without_aiter() as load:
         yield load("atom.models.minimax_m3.model")
 
