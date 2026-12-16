@@ -1594,12 +1594,6 @@ def _herd_routing(layer: torch.nn.Module) -> bool:
     return layer.scoring_func == "sqrtsoftplus"
 
 
-# Whether aiter's supports_stage2_overrides takes the inputs fused_moe_prepare_stage2
-# returns (ROCm/aiter#9320); False once it raised for them, so route rows stop
-# preparing stage 2s that run summed.
-_AITER_STAGE2_INPUTS = [True]
-
-
 class Mxfp4MoEMethod(FusedMoEMethodBase):
     apply_takes_out = True
 
@@ -2325,7 +2319,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         reduced = routes.view(-1)[: m * h].view(m, h)
         if (
             not allow_routes
-            or not _AITER_STAGE2_INPUTS[0]
             or self.fused_experts is not None
             or self.use_triton
             or self.fp8_activations
@@ -2377,21 +2370,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             bias2=layer.w2_bias,
             **self.fused_moe_extra_args(layer, layer.activation),
         )
-        try:
-            per_slot = supports_stage2_overrides(inputs)
-        except AttributeError as e:
-            # An aiter before ROCm/aiter#9320 asks this of a MOEMetadata only:
-            # no per-slot stage 2 there. Later calls skip the prepare and take
-            # `apply` above; this one runs its prepared stage 2 summed.
-            _AITER_STAGE2_INPUTS[0] = False
-            per_slot = False
-            logger.warning(
-                "MoE route rows off for this process: aiter's "
-                "supports_stage2_overrides takes no prepared stage-2 inputs "
-                "(ROCm/aiter#9320) (%s); MoE layers hand on their summed output",
-                e,
-            )
-        if per_slot:
+        if supports_stage2_overrides(inputs):
             fused_moe_run_stage2(inputs, out=routes, per_slot=True)
             return True
         fused_moe_run_stage2(inputs, out=reduced)

@@ -225,37 +225,27 @@ def test_the_moe_route_mode_reaches_the_next_norm(padded_m, monkeypatch, m, ran_
 @pytest.fixture
 def stage2_api(monkeypatch):
     """atom.model_ops.moe with aiter's public two-stage MoE API stubbed: the
-    stage 2 records how it ran; ``api.per_slot`` is what aiter offers, None an
-    aiter before ROCm/aiter#9320 (its check reads a MOEMetadata's fields)."""
+    stage 2 records how it ran; ``api.per_slot`` is what aiter offers."""
     with atom_without_aiter() as load:
         moe = load("atom.model_ops.moe")
         fused_moe = sys.modules["aiter.fused_moe"]
         api = SimpleNamespace(moe=moe, per_slot=True, prepared=[], runs=[])
 
-        def supports(inputs):
-            if api.per_slot is None:
-                raise AttributeError(
-                    "'MoeStage2Inputs' object has no attribute 'run_1stage'"
-                )
-            return api.per_slot
-
-        monkeypatch.setattr(moe, "_AITER_STAGE2_INPUTS", [True])
         for name, fn in {
             "fused_moe_prepare_stage2": lambda x, *a, **kw: api.prepared.append(
                 {"hidden_states": x, **kw}
             )
             or "inputs",
-            "supports_stage2_overrides": supports,
+            "supports_stage2_overrides": lambda inputs: api.per_slot,
             "fused_moe_run_stage2": lambda inputs, **kw: api.runs.append((inputs, kw)),
         }.items():
             monkeypatch.setattr(fused_moe, name, fn)
         yield api
 
 
-@pytest.mark.parametrize("per_slot", [True, False, None])
+@pytest.mark.parametrize("per_slot", [True, False])
 def test_route_rows_run_aiters_per_slot_stage2_where_it_offers_it(stage2_api, per_slot):
-    """With `apply`'s method-specific arguments: a Situv2 layer's betas too. An
-    aiter without per-slot inputs (None) gets the summed stage 2, no error."""
+    """With `apply`'s method-specific arguments: a Situv2 layer's betas too."""
     from aiter import ActivationType
     from aiter.ops.flydsl.moe_common import GateMode
 
@@ -292,7 +282,7 @@ def test_route_rows_run_aiters_per_slot_stage2_where_it_offers_it(stage2_api, pe
     used = api.moe.Mxfp4MoEMethod.apply_route_rows(
         method, layer, x, None, None, None, None, None, routes, True
     )
-    assert used is bool(per_slot)
+    assert used is per_slot
     ((prepared,),) = [api.prepared]
     assert (prepared["gate_mode"], prepared["swiglu_limit"]) == (
         GateMode.SEPARATED.value,
@@ -306,68 +296,6 @@ def test_route_rows_run_aiters_per_slot_stage2_where_it_offers_it(stage2_api, pe
     else:
         assert kw.keys() == {"out"} and kw["out"].shape == (m, h)
         assert kw["out"].data_ptr() == routes.data_ptr()
-
-
-def test_an_aiter_without_per_slot_inputs_is_asked_once(stage2_api, caplog):
-    """Where aiter's supports_stage2_overrides cannot take prepared inputs (an
-    aiter before ROCm/aiter#9320), the first call learns it and runs its
-    prepared stage 2 summed and says so once; later calls skip the prepare and
-    take `apply`."""
-    api = stage2_api
-    api.per_slot = None
-    m, h = 3, 5
-    seen = []
-
-    def apply(layer, x, *args, out=None, **kwargs):
-        seen.append(out)
-        return out
-
-    method = SimpleNamespace(
-        quant_type=None,
-        is_guinterleave=False,
-        fused_experts=None,
-        use_triton=False,
-        fp8_activations=False,
-        apply=apply,
-        fused_moe_extra_args=lambda layer, activation: {},
-    )
-    layer = SimpleNamespace(
-        w13_weight=None,
-        w2_weight=None,
-        w13_weight_scale=None,
-        w2_weight_scale=None,
-        w13_input_scale=None,
-        w2_input_scale=None,
-        w13_bias=None,
-        w2_bias=None,
-        expert_mask=None,
-        activation=None,
-        global_num_experts=4,
-        expert_map=None,
-        apply_router_weight_on_input=False,
-    )
-    with caplog.at_level(logging.WARNING, logger="atom"):
-        for _ in range(2):
-            routes = torch.zeros(m, 4, h)
-            used = api.moe.Mxfp4MoEMethod.apply_route_rows(
-                method,
-                layer,
-                torch.zeros(m, h),
-                None,
-                None,
-                None,
-                None,
-                None,
-                routes,
-                True,
-            )
-            assert used is False
-    assert len(api.prepared) == 1 and len(api.runs) == 1
-    assert [r.message.startswith("MoE route rows off") for r in caplog.records] == [
-        True
-    ]
-    ((out,),) = [seen]
-    assert out.data_ptr() == routes.data_ptr() and out.shape == (m, h)
 
 
 @pytest.mark.parametrize("own_tensor", [False, True])
