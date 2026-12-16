@@ -726,6 +726,9 @@ def _forward(
     )
     # A8W4's backend, chosen once here, as core's forward does once its query
     # exists; `_use_a8w4_attention` reads only that query's shape and device.
+    # A replay never has more rows than were captured, and AITER's eligibility
+    # holds as the rows shrink ("asm" bounds the row count above, "opus" does
+    # not read it), so this choice stays valid on every replay.
     backend = None
     if not fused:
         shape_only = torch.empty((), device=hidden.device).expand(
