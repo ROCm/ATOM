@@ -294,11 +294,13 @@ def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
     fit = LOW_DETAIL_SIDE if detail == "low" else side
     if max(image.size) > fit:
         # Pillow resizes no 16-bit mode, and `1` and `P` only by dropping
-        # rows: a scanned page's thin lines would vanish. A palette keeps its
-        # transparency only where it has one.
-        if image.mode in ("1", "P") or image.mode.startswith("I;16"):
-            alpha = "RGBA" if "transparency" in image.info else "RGB"
-            image = image.convert({"1": "L", "P": alpha}.get(image.mode, "I"))
+        # rows: a scanned page's thin lines would vanish. A transparent color
+        # (a palette's, or a color key's) becomes alpha first: scaled, the key
+        # would no longer match the pixels it marked.
+        if "transparency" in image.info and image.mode in ("1", "L", "P", "RGB"):
+            image = image.convert("RGBA")
+        elif image.mode in ("1", "P") or image.mode.startswith("I;16"):
+            image = image.convert({"1": "L", "P": "RGB"}.get(image.mode, "I"))
         image.thumbnail((fit, fit))
     return image
 

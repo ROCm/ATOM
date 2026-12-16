@@ -346,6 +346,17 @@ def test_a_transparent_page_keeps_a_white_background_for_deepseek_v41():
     rgb = _rgb(image)
     assert rgb.getpixel((45, 3)) == (255, 255, 255)  # the background
     assert min(rgb.getpixel((45, y))[0] for y in range(14)) < 128  # a rule
+    # A color key (RGB with a transparent color) likewise: red rules on black,
+    # the black transparent, at low detail and past the side limit.
+    keyed = Image.new("RGB", (100, 9000))
+    for y in range(0, 9000, 7):
+        keyed.paste((255, 0, 0), (0, y, 100, y + 1))
+    out = io.BytesIO()
+    keyed.save(out, format="PNG", transparency=(0, 0, 0))
+    for detail in ("low", "high"):
+        [image] = _load(_image(_data_url(out.getvalue()), detail=detail))
+        rgb = _rgb(image)
+        assert min(rgb.getpixel((x, 3))[1] for x in range(rgb.width)) > 128, detail
 
 
 def test_an_image_at_the_many_images_limit_loads_as_sent():
