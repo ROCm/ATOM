@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import logging
 import types
 from itertools import pairwise
 from types import SimpleNamespace
@@ -91,6 +92,7 @@ def runtime():
         SPLIT_HEADS=stub_aiter_mla.SPLIT_HEADS,
         _widest_work_buffers=stub_aiter_mla._widest_work_buffers,
         _split_heads_native=types.FunctionType(split_native.__code__, ns),
+        logger=stub_aiter_mla.logger,
     )
     ns["Builder"] = type(
         "Builder", (), methods(stub_aiter_mla.AiterMLAMetadataBuilder, BUILD, ns)
@@ -192,6 +194,7 @@ def setup(
         index_topk_out=8,
         kv_shuffled=False,
         decode_head_split=head_split,
+        _head_split_logged=set(),
     )
     mtp_sizes = sizes
     if sizes is None:
@@ -722,6 +725,16 @@ def test_head_split_fits_one_workgroup_a_row_at_the_captured_width(
 def test_head_split_needs_whole_16_head_rows(runtime, heads):
     builder, _, _ = setup(runtime, 16, heads=heads, head_split=True)
     assert builder._split_groups(heads) == {64: 4}.get(heads, 1)
+
+
+def test_head_split_logs_each_planned_width_once(runtime, caplog):
+    builder, _, _ = setup(runtime, 16, head_split=True)
+    with caplog.at_level(logging.INFO, logger="atom"):
+        for _ in range(2):
+            builder._sparse_dcp_decode_plan(16, 64, torch.empty(257))
+    assert [r.getMessage() for r in caplog.records] == [
+        "MLA decode head split: 16 rows planned as 64 rows of 16 heads"
+    ]
 
 
 def test_head_split_needs_a_native_16_head_kernel(runtime):

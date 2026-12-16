@@ -695,6 +695,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         self.decode_head_split = (
             self.sparse_dcp_metadata_rebuild and envs.ATOM_MLA_DCP_DECODE_HEAD_SPLIT
         )
+        self._head_split_logged = set()
         self._sparse_prefill_work_view_cache = {}
         self._dcp_sparse_prefill_mode = self._resolve_dcp_sparse_prefill_mode(
             config.kv_cache_dtype
@@ -1283,7 +1284,17 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             return 1
         cap = min(256, _decode_groups(SPLIT_HEADS, 1, self.dtype_q, self.dtype_kv))
         unit_rows = self.model_runner.forward_vars["sparse_cu_seqlens_q"].gpu.numel()
-        return groups if width * groups <= cap and width * groups < unit_rows else 1
+        if not (width * groups <= cap and width * groups < unit_rows):
+            return 1
+        if width not in self._head_split_logged:
+            self._head_split_logged.add(width)
+            logger.info(
+                "MLA decode head split: %d rows planned as %d rows of %d heads",
+                width,
+                width * groups,
+                SPLIT_HEADS,
+            )
+        return groups
 
     def _sparse_dcp_fallback_set(self):
         """The preallocated set a consumer with fewer query rows than the

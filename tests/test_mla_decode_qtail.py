@@ -116,12 +116,20 @@ def _step(layer, use_qrep=True, slots=T, cache_dtype=FP8):
     )
 
 
-def test_eligible_step_writes_q_out_and_cache_in_one_launch(kernel):
+def test_eligible_step_writes_q_out_and_cache_in_one_launch(
+    kernel, monkeypatch, caplog
+):
+    monkeypatch.setattr(W.NopeQTail, "_logged", False)
     layer = _layer()
-    out = _step(layer)
+    with caplog.at_level("INFO", logger="atom"):
+        out = _step(layer)
+        _step(layer)
+    assert [r.getMessage() for r in caplog.records] == [
+        "MLA decode q tail: q_out and the KV rows in one kernel"
+    ]
     assert out.rope_cache_done and out.q_nope is None and out.q_rope is None
     assert out.q_out.shape == (T, H, L + PE) and out.q_out.dtype == FP8
-    (args,) = kernel
+    args = kernel[0]
     q_nope, q_pe, w_k, q_out, *_, slots, q_scale, k_scale = args
     assert q_nope.shape == (T, H, P) and q_pe.shape == (T, H, PE)
     assert w_k is layer.W_K_qrep and q_out is out.q_out

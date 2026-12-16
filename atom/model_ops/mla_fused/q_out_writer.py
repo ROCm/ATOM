@@ -211,6 +211,8 @@ class NopeQTail:
     absorb into an FP8 q_out (`MLAAttention._absorb_into_q_out`) returns None
     and keeps the default path."""
 
+    _logged = False
+
     @staticmethod
     def eligible(layer, q, kv_cache, attn_metadata, use_qrep) -> bool:
         return (
@@ -238,6 +240,9 @@ class NopeQTail:
             return None
         from atom.model_ops.mla_fused.decode_qtail import mla_decode_qtail
 
+        if not NopeQTail._logged:
+            NopeQTail._logged = True
+            logger.info("MLA decode q tail: q_out and the KV rows in one kernel")
         q_nope, q_pe = layer._q_proj_and_k_up_proj(
             q, x_scale=q_scale, group=True, k_up_proj=False
         )
