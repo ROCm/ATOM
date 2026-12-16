@@ -90,6 +90,7 @@ if _HAS_TRITON:
         R,
         dp_size,
         dp_rank,
+        record_on_ptr,  # [1] int32: record only while != 0 (RECORD_GATED only)
         N: tl.constexpr,
         NP: tl.constexpr,  # next_pow2(N) (512 for the 384 experts)
         TOP_K: tl.constexpr,
@@ -98,6 +99,7 @@ if _HAS_TRITON:
         HAS_NUM_VALID: tl.constexpr,
         MAP: tl.constexpr,
         RECORD: tl.constexpr,
+        RECORD_GATED: tl.constexpr,
     ):
         row = tl.program_id(0)
         e = tl.arange(0, NP)
@@ -137,9 +139,13 @@ if _HAS_TRITON:
                 dp_rank,
             )
         if RECORD:
+            record_on = 1
+            if RECORD_GATED:
+                # Off once EPLB is frozen (`ExpertLoadMonitor.set_recording`).
+                record_on = tl.load(record_on_ptr)
             # A plain count: nothing in this launch reads it back, so no
             # ordering (the default acq_rel would fence the stores below).
-            rec = is_routed & (phys >= 0) & (phys < num_physical)
+            rec = is_routed & (phys >= 0) & (phys < num_physical) & (record_on != 0)
             tl.atomic_add(
                 load_ptr + tl.where(rec, phys, 0),
                 tl.full((OUT_P,), 1, tl.int32),
@@ -310,6 +316,7 @@ class FusedRoute:
             tables.num_replicas if tables else 1,
             int(dp_size),
             int(dp_rank),
+            tables.record_on if tables else None,
             N=self.num_experts,
             NP=self.experts_p2,
             TOP_K=self.top_k,

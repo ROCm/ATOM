@@ -1415,6 +1415,11 @@ class ExpertLoadMonitor:
         self._expert_load_window: torch.Tensor | None = None
         self._logged_first_record: bool = False
         self._logged_logical_without_metadata: bool = False
+        # Whether the routes record their load (`set_recording`), and the same
+        # on device ([1] int32): the route kernels read it at run time, so a
+        # captured graph follows it.
+        self._recording: bool = True
+        self._record_on: torch.Tensor | None = None
         self._load_group: Any | None = None
         # ATOM_EPLB_DECODE_STATS: commit every real pass that ran tokens,
         # decode included, not only pure-prefill ones.
@@ -1477,6 +1482,9 @@ class ExpertLoadMonitor:
         self._num_layers = num_layers
         self._num_physical = num_physical
         self._device = device
+        self._record_on = torch.full(
+            (1,), int(self._recording), dtype=torch.int32, device=device
+        )
 
     def initialize_for_metadata(self, meta: ExpertLocationMetadata) -> None:
         """Preallocate fixed-address load tensors for all EPLB layers of the
@@ -1510,8 +1518,33 @@ class ExpertLoadMonitor:
             f"capacity=({self._num_layers}, {self._num_physical})."
         )
 
+    @property
+    def recording(self) -> bool:
+        return self._recording
+
+    def set_recording(self, on: bool) -> None:
+        """Switch the per-route load record on or off. Off once nothing reads
+        the counts again (rebalancing stopped): the route kernels then only map
+        (they read the flag on device, captured graphs included), and the
+        per-pass zero and window commit stop too. On again when the statistics
+        start over."""
+        on = bool(on)
+        if on == self._recording:
+            return
+        self._recording = on
+        if self._record_on is not None:
+            self._record_on.fill_(int(on))
+        if on and self._cur_pass_count is not None:
+            # Off, no pass zeroed it: start the next pass from zero.
+            self._cur_pass_count.zero_()
+
+    def record_flag(self) -> torch.Tensor | None:
+        """The device flag ([1] int32, fixed address) the route kernels read
+        before they record, or None before initialization."""
+        return self._record_on
+
     def on_forward_start(self) -> None:
-        if not self.enabled or self._cur_pass_count is None:
+        if not self.enabled or self._cur_pass_count is None or not self._recording:
             return
         self._cur_pass_count.zero_()
 
@@ -1540,7 +1573,7 @@ class ExpertLoadMonitor:
     def record(
         self, *, layer_id: int, topk_physical: torch.Tensor, num_physical: int
     ) -> None:
-        if not self.enabled or layer_id < 0:
+        if not self.enabled or layer_id < 0 or not self._recording:
             return
         self._validate_record_shape(
             layer_id=layer_id,
@@ -1589,6 +1622,7 @@ class ExpertLoadMonitor:
         if (
             not self.enabled
             or is_dummy_run
+            or not self._recording
             or self._cur_pass_count is None
             or self._expert_load_window is None
         ):
@@ -2575,9 +2609,11 @@ class EPLBManager:
 
     def _reset_load_statistics(self) -> None:
         """Drop every placement's load window and its policy's own
-        statistics, which the policy reads through its placement now live."""
+        statistics, which the policy reads through its placement now live;
+        the routes record the load again."""
         for p in self.placements:
             p.monitor.reset()
+            p.monitor.set_recording(True)
             p.policy.stop(p.monitor)
             p.policy.start(p.monitor, p.meta)
 
@@ -2805,10 +2841,12 @@ class EPLBManager:
 
     def _stop_placement(self, p: ExpertPlacement, reason: str) -> None:
         """``p``'s policy has nothing more to place (``reason``): its
-        statistics are read no more, and the whole schedule stops unless
-        another placement still needs points."""
+        statistics are read no more (its routes stop recording them), and
+        the whole schedule stops unless another placement still needs
+        points."""
         p.stop_reason = reason
         p.policy.stop(p.monitor)
+        p.monitor.set_recording(False)
         if self._schedule_done():
             self._stop_rebalancing(reason)
             return
@@ -2826,6 +2864,8 @@ class EPLBManager:
             if p.stop_reason is None:
                 p.stop_reason = reason
                 p.policy.stop(p.monitor)
+            # No plan reads the load again: the routes stop recording it.
+            p.monitor.set_recording(False)
         logger.info(
             "EPLB stopped after %d rebalances (%s); the current expert "
             "placement is kept from now on",
@@ -3449,12 +3489,14 @@ if _EPLB_HAS_TRITON:
         shared_weight,
         dp_size,  # a row's replica-spread index is row * dp_size + dp_rank
         dp_rank,
+        record_on_ptr,  # [1] int32: record only while != 0 (RECORD_GATED only)
         BLOCK: tl.constexpr,
         TOP_K: tl.constexpr,
         NUM_SHARED: tl.constexpr,  # shared columns appended after the routed
         MAP: tl.constexpr,  # logical -> physical (EPLB owns the layer)
         RECORD: tl.constexpr,
         NUM_BINS: tl.constexpr,  # next_pow2(num_physical + 1); last bins hold oob
+        RECORD_GATED: tl.constexpr,  # read record_on_ptr at run time
     ):
         width = TOP_K + NUM_SHARED
         pid = tl.program_id(0)
@@ -3491,14 +3533,19 @@ if _EPLB_HAS_TRITON:
             )
         tl.store(out_ids_ptr + offs, phys, mask=mask)
         if RECORD:
-            # Histogram-aggregated: one atomic per distinct slot a block saw.
-            # Out-of-range / masked-off lanes go to the sentinel bin
-            # (== num_physical), which the store below never touches.
-            in_range = mask & (phys >= 0) & (phys < num_physical)
-            bin_idx = tl.where(in_range, phys, num_physical).to(tl.int32)
-            hist = tl.histogram(bin_idx, NUM_BINS)
-            bins = tl.arange(0, NUM_BINS)
-            tl.atomic_add(load_ptr + bins, hist, mask=bins < num_physical)
+            record_on = 1
+            if RECORD_GATED:
+                # Off once EPLB is frozen (`set_recording`): map only.
+                record_on = tl.load(record_on_ptr)
+            if record_on != 0:
+                # Histogram-aggregated: one atomic per distinct slot a block
+                # saw. Out-of-range / masked-off lanes go to the sentinel bin
+                # (== num_physical), which the store below never touches.
+                in_range = mask & (phys >= 0) & (phys < num_physical)
+                bin_idx = tl.where(in_range, phys, num_physical).to(tl.int32)
+                hist = tl.histogram(bin_idx, NUM_BINS)
+                bins = tl.arange(0, NUM_BINS)
+                tl.atomic_add(load_ptr + bins, hist, mask=bins < num_physical)
 
 
 def eplb_map_and_record_fused(
@@ -3560,6 +3607,9 @@ class EplbRouteTables:
     id_delta: int
     num_physical: int
     num_replicas: int
+    # [1] int32 the kernels read before they record (`ExpertLoadMonitor.
+    # set_recording`); None: record whenever `load` is set.
+    record_on: torch.Tensor | None = None
 
 
 def eplb_route_tables(layer: Any, device: torch.device) -> EplbRouteTables | None:
@@ -3592,8 +3642,10 @@ def _route_tables(
     # Record buffer (== the placement window's _cur_pass_count[layer_id]);
     # None disables it. The placement is fixed for the server's lifetime, so
     # RECORD is a compile-time constexpr -> cudagraph capture fixes it, no
-    # per-step host branch.
+    # per-step host branch; the device flag `record_on` turns the record off
+    # at run time once the placement is frozen (`set_recording`).
     load = placement.monitor.pass_count_buffer(layer_id, num_physical)
+    record_on = placement.monitor.record_flag() if load is not None else None
     return EplbRouteTables(
         dispatch=dispatch,
         l2p=l2p,
@@ -3603,6 +3655,7 @@ def _route_tables(
         id_delta=num_physical - num_logical,
         num_physical=num_physical,
         num_replicas=int(l2p.shape[-1]),
+        record_on=record_on,
     )
 
 
@@ -3644,14 +3697,15 @@ def _eplb_route(
     tables = (
         _route_tables(placement, layer.layer_id, topk_ids.device) if owned else None
     )
-    dispatch = l2p = cnt = load_buf = None
+    dispatch = l2p = cnt = load_buf = record_on = None
     num_logical = id_delta = num_physical = num_replicas = 0
     if tables is not None:
-        dispatch, l2p, cnt, load_buf = (
+        dispatch, l2p, cnt, load_buf, record_on = (
             tables.dispatch,
             tables.l2p,
             tables.cnt,
             tables.load,
+            tables.record_on,
         )
         num_logical, id_delta = tables.num_logical, tables.id_delta
         num_physical, num_replicas = tables.num_physical, tables.num_replicas
@@ -3677,6 +3731,7 @@ def _eplb_route(
         shared_base,
         shared_weight,
         *_replica_spread(gathered),
+        record_on,
         BLOCK=256,
         TOP_K=top_k,
         NUM_SHARED=num_shared,
@@ -3684,5 +3739,6 @@ def _eplb_route(
         RECORD=record,
         # next_pow2(num_physical + 1): the last bins hold out-of-range lanes.
         NUM_BINS=1 << num_physical.bit_length() if record else 1,
+        RECORD_GATED=record and record_on is not None,
     )
     return out_w, out_ids

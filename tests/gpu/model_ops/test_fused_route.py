@@ -108,12 +108,14 @@ def _reference(layer, bias, logits, num_valid, tables, dp):
             0,
             0.0,
             *dp,
+            None,
             BLOCK=256,
             TOP_K=TOP_K,
             NUM_SHARED=0,
             MAP=True,
             RECORD=record,
             NUM_BINS=1 << tables.num_physical.bit_length() if record else 1,
+            RECORD_GATED=False,
         )
     if not layer.num_fused_shared_experts:
         # No shared expert in the routed call: `to_dispatch_space` is the
