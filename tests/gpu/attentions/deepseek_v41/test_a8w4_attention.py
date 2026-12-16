@@ -43,12 +43,10 @@ def nvfp4(planes):
 
 def make_case(heads, decode, ratio=2, *, cache_dtype="fp4"):
     query = torch.empty(1, 4, heads, 512, device="cuda", dtype=torch.bfloat16)
-    # `run_case` drives the MXFP8-Q contract, which AITER serves with OPUS.
-    if (
-        cache_dtype == "fp4"
-        and a8w4_attention_backend(query, 512**-0.5, False) != "opus"
-    ):
-        pytest.skip("This AITER/device combination has no OPUS A8W4 backend")
+    if cache_dtype == "fp4":
+        # `run_case` drives the MXFP8-Q contract, which AITER serves with OPUS.
+        backend = a8w4_attention_backend(query, 512**-0.5, False)
+        assert backend == "opus", "no AITER OPUS A8W4 backend"
     torch.manual_seed(7407 + heads + ratio)
     geo = V41PoolGeometry(
         1,
@@ -193,13 +191,10 @@ def test_a8w4_matches_dequantized_attention(heads, decode, ratio, splits):
 
 @pytest.mark.parametrize("dp", [False, True])
 @pytest.mark.parametrize("heads", [64, 128])
+@pytest.mark.arch("gfx950")  # AITER's OPUS A8W4 backend
 def test_gfx950_nvfp4_kv_selects_opus_a8w4(heads, dp, monkeypatch):
-    from aiter.jit.utils.chip_info import get_gfx_runtime
-
     from atom.models.deepseek_v41.attention import Attention
 
-    if not torch.cuda.is_available() or get_gfx_runtime() != "gfx950":
-        pytest.skip("This regression exercises gfx950 OPUS attention")
     monkeypatch.setenv("ATOM_DSV41_A8W4_ATTN", "auto")
     config = SimpleNamespace(
         kv_cache_dtype="fp4",
