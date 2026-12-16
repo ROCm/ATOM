@@ -296,6 +296,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # is walked past, like a tier lookup in flight (`prefix_waiters`, the same
     # bypass bound), so requests behind it that fit are admitted instead of the
     # whole queue waiting. Off by default.
+    # PP head: while at least ..._MIN_INFLIGHT batches are in flight, hold a
+    # launch whose queued prefill is under ..._TOKENS for up to ..._MAX_MS so
+    # small requests share one step. Off by default; never holds a pipeline
+    # short of that depth.
+    "ATOM_PP_COALESCE_SMALL": lambda: _flag_env("ATOM_PP_COALESCE_SMALL", "0"),
+    "ATOM_PP_COALESCE_MIN_INFLIGHT": lambda: int(
+        os.getenv("ATOM_PP_COALESCE_MIN_INFLIGHT", "4")
+    ),
+    "ATOM_PP_COALESCE_TOKENS": lambda: int(
+        os.getenv("ATOM_PP_COALESCE_TOKENS", "2048")
+    ),
+    "ATOM_PP_COALESCE_MAX_MS": lambda: float(
+        os.getenv("ATOM_PP_COALESCE_MAX_MS", "10")
+    ),
     "ATOM_SCHED_SKIP_BLOCKED_HEAD": lambda: _flag_env(
         "ATOM_SCHED_SKIP_BLOCKED_HEAD", "0"
     ),

@@ -190,9 +190,39 @@ class PPEngineCoreProc(EngineCore):
                 f"{len(self._in_flight)} batch(es) still in the pipeline"
             )
 
+    def _holds_small_launch(self) -> bool:
+        """ATOM_PP_COALESCE_SMALL: hold the next launch while the pipeline is
+        already busy (at least ATOM_PP_COALESCE_MIN_INFLIGHT batches in
+        flight, so no stage idles for it) and the prefill work queued would
+        make a small step (under ATOM_PP_COALESCE_TOKENS), for at most
+        ATOM_PP_COALESCE_MAX_MS from the first held pass, so more requests can
+        join it. Never holds with the pipeline short of that depth."""
+        if not envs.ATOM_PP_COALESCE_SMALL:
+            return False
+        if len(self._in_flight) < envs.ATOM_PP_COALESCE_MIN_INFLIGHT:
+            self._coalesce_since = None
+            return False
+        sched = self.scheduler
+        pending = (
+            sched._waiting_new_token_count() + sched._partial_prefill_remaining_tokens()
+        )
+        if pending == 0 or pending >= envs.ATOM_PP_COALESCE_TOKENS:
+            self._coalesce_since = None
+            return False
+        now = time.monotonic()
+        since = getattr(self, "_coalesce_since", None)
+        if since is None:
+            self._coalesce_since = since = now
+        if (now - since) * 1e3 >= envs.ATOM_PP_COALESCE_MAX_MS:
+            self._coalesce_since = None
+            return False
+        return True
+
     def _pp_head_step(self):
         launched = 0
         while len(self._in_flight) < self.pp_max_inflight:
+            if self._holds_small_launch():
+                break
             result = self.scheduler.schedule()
 
             rejected = self.scheduler.take_rejected()
