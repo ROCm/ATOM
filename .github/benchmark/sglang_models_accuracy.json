@@ -307,7 +307,7 @@
     "model_name": "MI308 Qwen3.5-35B-A3B-PTPC-FP8 TP1 DFlash",
     "model_path": "sammysun0711/Qwen3.5-35B-A3B-PTPC-FP8",
     "extraArgs": "--trust-remote-code --reasoning-parser qwen3 --tool-call-parser qwen3_coder --chunked-prefill-size 32768 --max-prefill-tokens 32768 --attention-backend aiter --kv-cache-dtype fp8_e4m3 --tensor-parallel-size 1 --mem-fraction-static 0.7 --max-running-requests 32 --cuda-graph-max-bs-decode 32 --watchdog-timeout 1200 --mamba-radix-cache-strategy extra_buffer --page-size 64 --speculative-algorithm DFLASH --speculative-num-draft-tokens 16 --speculative-draft-attention-backend triton --speculative-draft-model-path z-lab/Qwen3.5-35B-A3B-DFlash",
-    "env_vars": "SGLANG_DEFAULT_SERVER_ARGS=\nSGLANG_EXTERNAL_MODEL_PACKAGE=atom.plugin.sglang.models\nATOM_ENABLE_QK_NORM_ROPE_CACHE_QUANT_FUSION=0\nSGLANG_USE_AITER=1\nAITER_MOE_PADDING_SIZE=64\nSGLANG_USE_IPC_POOL_HANDLE_CACHE=1\nTVM_FFI_DISABLE_TORCH_C_DLPACK=1\nAITER_QUICK_REDUCE_QUANTIZATION=INT6\nAITER_BYPASS_TUNE_CONFIG=1\nSGLANG_USE_AITER_UNIFIED_ATTN=1",
+    "env_vars": "SGLANG_DEFAULT_SERVER_ARGS=\nSGLANG_EXTERNAL_MODEL_PACKAGE=atom.plugin.sglang.models\nATOM_ENABLE_QK_NORM_ROPE_CACHE_QUANT_FUSION=0\nSGLANG_USE_AITER=1\nAITER_MOE_PADDING_SIZE=64\nSGLANG_USE_IPC_POOL_HANDLE_CACHE=1\nTVM_FFI_DISABLE_TORCH_C_DLPACK=1\nAITER_QUICK_REDUCE_QUANTIZATION=INT6\nAITER_BYPASS_TUNE_CONFIG=1\nSGLANG_USE_AITER_UNIFIED_ATTN=1\nSGLANG_OPT_USE_AITER_SILU_MUL=1",
     "runner": "atom-mi308-8gpu-plugins-accuracy",
     "test_level": "nightly",
     "lm_eval_num_fewshot": 5,
@@ -321,7 +321,7 @@
     "mtp_accept_threshold": 0,
     "accuracy_baseline": null,
     "accuracy_baseline_model": "sammysun0711/Qwen3.5-35B-A3B-PTPC-FP8",
-    "_baseline_note": "MI308 SGLang-ATOM Qwen3.5-35B-A3B-PTPC-FP8 TP1 DFlash. GSM8K on the first 200 examples, 5-shot chat, max 16384 generated tokens; bar is 97% of the 0.97 reference. DFLASH speculative decoding; the acceptance gate is 0, so it only requires the acceptance metrics to be reported."
+    "_baseline_note": "MI308 SGLang-ATOM Qwen3.5-35B-A3B-PTPC-FP8 TP1 DFlash. GSM8K on the first 200 examples, 5-shot chat, max 16384 generated tokens; bar is 97% of the 0.97 reference. DFLASH speculative decoding; the acceptance gate is 0, so it only requires the acceptance metrics to be reported. SGLANG_OPT_USE_AITER_SILU_MUL=1 routes the SGLang DFlash draft MLP to aiter: the sglang-latest image builds sgl-kernel for gfx950 only, and its silu_and_mul segfaults on gfx942."
   },
   {
     "model_name": "MI308 DeepSeek-V4-Flash",
