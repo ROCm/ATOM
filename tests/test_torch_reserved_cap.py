@@ -108,6 +108,10 @@ def test_apply_counts_the_primed_cache(monkeypatch):
         torch.cuda, "mem_get_info", lambda device=None: (30 * GIB, 288 * GIB)
     )
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: 232 * GIB)
+    allocated = {"now": 222 * GIB}  # 10 GiB free in torch's cache
+    monkeypatch.setattr(
+        torch.cuda, "memory_allocated", lambda device=None: allocated["now"]
+    )
     monkeypatch.setattr(
         torch.cuda,
         "set_per_process_memory_fraction",
@@ -115,6 +119,9 @@ def test_apply_counts_the_primed_cache(monkeypatch):
     )
     f = torch_reserved_cap.apply(24.0, room=10 * GIB, cached=10 * GIB)
     assert seen == [f] and f * 288 * GIB == pytest.approx(238 * GIB)
+    # Most of that cache taken since priming: it no longer counts.
+    allocated["now"] = 230 * GIB
+    assert torch_reserved_cap.apply(24.0, room=10 * GIB, cached=10 * GIB) is None
 
 
 @pytest.mark.parametrize("headroom, warned", [(None, False), ("6", True)])

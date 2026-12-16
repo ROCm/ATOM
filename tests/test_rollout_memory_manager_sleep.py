@@ -78,6 +78,7 @@ class _Runner(MemoryManagerMixin):
         # pass less to stand in for a peer holding memory at wake time.
         self._available_blocks = available_blocks
         self.sizings = 0
+        self.caps = 0
 
     def _get_models_with_kv(self):
         return [self.model]
@@ -92,6 +93,9 @@ class _Runner(MemoryManagerMixin):
 
     def capture_cudagraph(self):
         self.captures += 1
+
+    def _cap_torch_allocator(self):
+        self.caps += 1
 
 
 @pytest.fixture(autouse=True)
@@ -205,6 +209,22 @@ def test_default_wake_recaptures_the_graphs_it_released():
 
     assert runner.captures == 1
     assert not hasattr(runner, "_graphs_backup_keys")
+
+
+def test_a_failed_recapture_sets_the_torch_cap_again():
+    """The capture lifted the cap; the eager fallback must not serve without it."""
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+
+    def fail():
+        raise RuntimeError("out of memory in capture")
+
+    runner.capture_cudagraph = fail
+    runner.release_memory()
+    runner.resume_memory()
+    _report_weights_on_device(runner)
+    runner._recapture_cudagraphs_if_needed()
+
+    assert runner.enforce_eager and runner.caps == 1
 
 
 def test_a_wake_allocates_the_size_it_slept_at_however_little_is_free():
