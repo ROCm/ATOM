@@ -99,7 +99,7 @@ def _check_refs_resolve_from_root(root) -> None:
     ``$id`` they resolve against it instead (as the safety check reads them),
     reaching another node: refused. In a literal only where a ref points into
     it: other literals are data, never read as a schema."""
-    pointed = set()  # every prefix of every local ref's path
+    pointed: dict = {}  # the local refs' paths, as a trie of segments
     stack = [root]
     while stack:  # not recursive: keywords no check reads may nest deep
         node = stack.pop()
@@ -108,15 +108,18 @@ def _check_refs_resolve_from_root(root) -> None:
         elif isinstance(node, dict):
             ref = node.get("$ref")
             if isinstance(ref, str) and ref.startswith("#/"):
-                path = tuple(_segments(ref))
-                pointed.update(path[:n] for n in range(1, len(path) + 1))
+                at = pointed
+                for part in _segments(ref):
+                    at = at.setdefault(part, {})
             stack.extend(node.values())
-    stack = [(root, (), False)]
+    # Each node with the trie under its path: None where no ref reaches below.
+    stack = [(root, pointed, False)]
     while stack:
-        node, path, rebased = stack.pop()
+        node, at, rebased = stack.pop()
         if isinstance(node, list):
             stack.extend(
-                (item, (*path, str(i)), rebased) for i, item in enumerate(node)
+                (item, at.get(str(i)) if at else None, rebased)
+                for i, item in enumerate(node)
             )
         elif isinstance(node, dict):
             rebased = rebased or (node is not root and "$id" in node)
@@ -126,13 +129,15 @@ def _check_refs_resolve_from_root(root) -> None:
                     "Unsupported tool parameters schema: a `$ref` under a nested `$id`"
                 )
             for key, value in node.items():
+                below = at.get(key) if at else None
                 if key in _NAME_MAPS and isinstance(value, dict):
                     # Its keys are names, not keywords.
                     stack.extend(
-                        (v, (*path, key, name), rebased) for name, v in value.items()
+                        (v, below.get(name) if below else None, rebased)
+                        for name, v in value.items()
                     )
-                elif key not in _LITERALS or (*path, key) in pointed:
-                    stack.append((value, (*path, key), rebased))
+                elif key not in _LITERALS or below is not None:
+                    stack.append((value, below, rebased))
 
 
 def _resolve(schema, root: dict):

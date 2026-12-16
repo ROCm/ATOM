@@ -858,6 +858,8 @@ def test_tool_parameters_the_grammar_cannot_read_stay_unconstrained(
                 },
             },
         },
+        # A ref 200000 segments long: its walk is linear in that, not quadratic.
+        {"type": "object", "x-a": {"$ref": "#/" + "/" * 200000}},
         # A keyword no check reads, nested past Python's recursion limit.
         {"type": "object", "x-meta": json.loads("[" * 3000 + "]" * 3000)},
     ],
