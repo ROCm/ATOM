@@ -957,6 +957,37 @@ _UNENDING = {
         {"a/b c~": _obj(["n"], n={"$ref": "#/$defs/a~1b%20c~0"})},
         {"$ref": "#/$defs/a~1b%20c~0"},
     ),
+    # A loop the parameters can do without is still refused wherever the
+    # last walk reaches it.
+    "loop_via_items": {
+        **_obj(xs={"type": "array", "items": _ref("Loop")}),
+        "$defs": {"Loop": _LOOP},
+    },
+    "loop_via_prefix_items": {
+        **_obj(xs={"type": "array", "prefixItems": [_ref("Loop")]}),
+        "$defs": {"Loop": _LOOP},
+    },
+    "loop_via_additional_properties": {
+        **_obj(),
+        "additionalProperties": _ref("Loop"),
+        "$defs": {"Loop": _LOOP},
+    },
+    "loop_via_all_of": {
+        "allOf": [_obj(node=_ref("Loop"))],
+        "$defs": {"Loop": _LOOP},
+    },
+    "loop_via_a_finite_any_of_branch": {
+        "anyOf": [_obj(node=_ref("Loop")), {"type": "null"}],
+        "$defs": {"Loop": _LOOP},
+    },
+    "loop_via_a_finite_one_of_branch": {
+        "oneOf": [_obj(node=_ref("Loop")), {"type": "null"}],
+        "$defs": {"Loop": _LOOP},
+    },
+    "loop_via_a_ref_target": {
+        **_obj(node=_ref("Wrap")),
+        "$defs": {"Wrap": _obj(inner=_ref("Loop")), "Loop": _LOOP},
+    },
     # Only a nested $id rebases refs; one at the root does not.
     "root_id": {
         **_obj(node=_ref("N")),
