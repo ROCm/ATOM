@@ -47,7 +47,6 @@ from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Int32, Int64, T
 
 from atom.models.deepseek_v41.mono import attention_plan as aplan
-from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.config import WOA_WARM_MAX_SHARE
 from atom.models.deepseek_v41.mono.kernels import attn_pre as k1
 from atom.models.deepseek_v41.mono.kernels import mla_rowgroup_stage
@@ -109,9 +108,6 @@ from atom.models.deepseek_v41.mono.kernels.dims import (
     Dims,
 )
 from atom.models.deepseek_v41.mono.kernels.index_score import (
-    PER_THREAD as SEL_PER_THREAD,
-)
-from atom.models.deepseek_v41.mono.kernels.index_score import (
     SEL_RADIX_WORDS,
     run_indexer,
 )
@@ -161,6 +157,8 @@ from atom.mono.device.ring_gemv import (
 from atom.mono.device.select import lds_topk_words
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.mono.device.sync import preg, publish
+from atom.mono.dsa_indexer import plan as ip
+from atom.mono.dsa_indexer.score import PER_THREAD as SEL_PER_THREAD
 from atom.mono.plan.build_key import key_tuple, parallel_tag
 from atom.mono.plan.execution import (
     BLOCKS,
@@ -216,7 +214,7 @@ _CURRENT_STREAM = fx.Stream(None)
 class AttnPostBuild:
     tokens: int
     # the indexer's largest column bound (max_model_len): its mailbox regions and
-    # merge levels (``index_plan``); 0 builds no indexer
+    # merge levels (``dsa_indexer.plan``); 0 builds no indexer
     index_bound_max: int = 0
     # the index plane is FP4: its scorer is ``index_score_fp4`` (``iqs``,
     # ``pscale`` and the FULL layers' task plan ``iplan``)
@@ -240,7 +238,7 @@ class AttnPostBuild:
     # scratch's calibration word that picks a CTA's copy is the ``numa_word``
     # argument, measured at run time
     numa: str = ""
-    # the attention's keys include a selection (its first ``index_plan.TOPK``
+    # the attention's keys include a selection (its first ``plan.TOPK``
     # slots, ``attention_plan.selection_slots``); False: window keys alone,
     # every slot the window's (the DSpark draft: window and block)
     attn_sel: bool = True
@@ -293,7 +291,7 @@ class AttnPostBuild:
     @property
     def index_split(self) -> bool:
         """The FULL layers' long rows split over the TP ranks
-        (``index_plan.row_shares``; ``index_score.stage_imerge``): the FP4
+        (``plan.row_shares``; ``index_score.stage_imerge``): the FP4
         plane's walk plan carries the shares, a token-parallel launch selects
         its own rows instead."""
         return (
@@ -306,8 +304,8 @@ class AttnPostBuild:
     @property
     def index_prefilter(self) -> bool:
         """A FULL row past ``TOPK`` blocks ranks only its ``TOPK`` best
-        blocks' rows (``index_plan.prefilters``; ``index_score.run_indexer``)
-        on a step that prefilters (``index_plan.prefilter_step``, in the
+        blocks' rows (``plan.prefilters``; ``index_score.run_indexer``)
+        on a step that prefilters (``plan.prefilter_step``, in the
         step's plan), else every row the whole-row tree's: the FP4 plane's
         scorer writes its block keys on such a step. DP attention's builds
         (TP 1), whose step plan covers every row a rank selects (the word is

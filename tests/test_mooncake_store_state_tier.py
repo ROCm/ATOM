@@ -35,6 +35,7 @@ from test_mooncake_store_offload import (  # noqa: F401  # fixtures
     aiter_arch,
     cluster,
 )
+from wait_helpers import WAIT_S, wait_until
 
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.types import (
@@ -500,7 +501,7 @@ def test_a_steps_touches_ask_the_store_once(k3_worker):
     touches = [StateTouchId(h, i) for i, h in enumerate((1, 2, 3))]
     asked = sum(1 for call in store.calls if call[0] == "exists")
     worker._touch_states(SimpleNamespace(state_touches=touches))
-    worker._touch_inflight[1].result(timeout=5)
+    worker._touch_inflight[1].result(timeout=WAIT_S)
     assert sum(1 for call in store.calls if call[0] == "exists") == asked + 1
     assert _touch_verdicts(worker) == dict(zip(touches, (True, True, False)))
 
@@ -515,7 +516,7 @@ def test_a_hung_store_master_never_holds_the_step_thread(k3_worker, monkeypatch)
 
     def touch_many(hashes):
         asked.append(list(hashes))
-        master.wait(timeout=10)
+        master.wait(timeout=WAIT_S)
         return [TouchResult.PRESENT] * len(hashes)
 
     monkeypatch.setattr(codec, "touch_many", touch_many)
@@ -524,9 +525,9 @@ def test_a_hung_store_master_never_holds_the_step_thread(k3_worker, monkeypatch)
     worker._touch_states(SimpleNamespace(state_touches=[second, third]))
     assert _touch_verdicts(worker) == {}  # the step went on without a verdict
     master.set()
-    worker._touch_inflight[1].result(timeout=5)
+    worker._touch_inflight[1].result(timeout=WAIT_S)
     assert _touch_verdicts(worker) == {first: True}
-    worker._touch_inflight[1].result(timeout=5)
+    worker._touch_inflight[1].result(timeout=WAIT_S)
     assert _touch_verdicts(worker) == {second: True, third: True}
     assert asked == [[1], [2, 3]]
 
@@ -538,7 +539,7 @@ def test_a_hung_master_holds_one_queued_touch_per_hash(k3_worker, monkeypatch):
     master = threading.Event()
 
     def touch_many(hashes):
-        master.wait(timeout=10)
+        master.wait(timeout=WAIT_S)
         return [TouchResult.PRESENT] * len(hashes)
 
     monkeypatch.setattr(worker._state_tier.codec, "touch_many", touch_many)
@@ -555,19 +556,20 @@ def test_closing_under_a_hung_touch_returns_and_keeps_the_client_open(
     k3_worker, monkeypatch
 ):
     worker, _backend, store = k3_worker()
-    inside, master = threading.Event(), threading.Event()
+    inside, master, returned = threading.Event(), threading.Event(), threading.Event()
 
     def touch_many(hashes):
         inside.set()
-        master.wait(timeout=10)
+        master.wait(timeout=WAIT_S)
+        returned.set()
         return [TouchResult.PRESENT] * len(hashes)
 
     monkeypatch.setattr(worker._state_tier.codec, "touch_many", touch_many)
     worker._touch_states(SimpleNamespace(state_touches=[StateTouchId(1, 1)]))
-    assert inside.wait(timeout=5)
-    started = time.monotonic()
+    assert inside.wait(timeout=WAIT_S)
     worker.close()
-    assert time.monotonic() - started < 2 and not store.closed
+    # close() came back while the touch was still hung on the master.
+    assert not returned.is_set() and not store.closed
     assert worker._taint_marker is None  # the worker's own users stopped first
     master.set()
 
@@ -575,7 +577,7 @@ def test_closing_under_a_hung_touch_returns_and_keeps_the_client_open(
 def test_closing_after_a_finished_touch_closes_the_client(k3_worker):
     worker, _backend, store = k3_worker()
     worker._touch_states(SimpleNamespace(state_touches=[StateTouchId(1, 1)]))
-    worker._touch_inflight[1].result(timeout=5)
+    worker._touch_inflight[1].result(timeout=WAIT_S)
     worker.close()
     assert store.closed
 
@@ -600,7 +602,7 @@ def test_only_an_absent_answer_drops_an_image(k3_worker, monkeypatch):
     touch = StateTouchId(1, 1)
     worker._touch_states(SimpleNamespace(state_touches=[touch]))
     with pytest.raises(RuntimeError):
-        worker._touch_inflight[1].result(timeout=5)
+        worker._touch_inflight[1].result(timeout=WAIT_S)
     assert _touch_verdicts(worker) == {touch: True}
 
 
@@ -660,8 +662,15 @@ def test_a_store_waiting_past_its_deadline_for_a_lane_returns_it_unread(
     lanes = [codec._take_lane() for _ in range(store_k3.STATE_LANES)]
     packed = []
     monkeypatch.setattr(codec._staged, "pack_units", lambda *a: packed.append(a))
-    threading.Timer(0.2, lambda: [codec._free.put(lane) for lane in lanes]).start()
-    assert not codec.put(1, [0, 1], deadline=time.monotonic() + 0.05)
+    deadline = time.monotonic() + 0.05
+
+    def free_past_the_deadline():
+        wait_until(lambda: time.monotonic() > deadline, "the deadline passed")
+        for lane in lanes:
+            codec._free.put(lane)
+
+    threading.Thread(target=free_past_the_deadline, daemon=True).start()
+    assert not codec.put(1, [0, 1], deadline=deadline)
     assert not packed and not any(call[0] == "put" for call in store.calls)
     assert codec._free.qsize() == store_k3.STATE_LANES
 
@@ -805,10 +814,10 @@ def _pushing_loader(cluster, worker, load):
 
 
 def _wait_kv_terminal(worker, pusher, completion):
-    deadline = time.monotonic() + 30
-    while not pusher.sent and completion not in worker._done_load:
-        assert time.monotonic() < deadline, "the KV leg never reported"
-        time.sleep(0.01)
+    wait_until(
+        lambda: pusher.sent or completion in worker._done_load,
+        "the KV leg's report",
+    )
 
 
 def _poll(worker, rounds):
@@ -819,6 +828,22 @@ def _poll(worker, rounds):
         failed |= out.failed_loading
         time.sleep(0.01)
     return done, failed
+
+
+def _poll_until_reported(worker, operation):
+    """`_poll` until `operation` is reported, then `_poll` on to catch a second
+    report of it."""
+    done, failed = set(), set()
+
+    def reported():
+        out = worker.get_finished()
+        done.update(out.finished_loading)
+        failed.update(out.failed_loading)
+        return operation in done | failed
+
+    wait_until(reported, f"{operation}'s report")
+    later_done, later_failed = _poll(worker, 10)
+    return done | later_done, failed | later_failed
 
 
 def test_a_kv_only_load_terminal_is_pushed_to_the_pp_head(cluster, k3_worker):
@@ -862,7 +887,7 @@ def test_a_joint_loads_kv_terminal_waits_on_the_poll_for_its_state_leg(
     assert load.load_operation not in done | failed
     gate.set()
     worker._state_tier.drain()
-    done, failed = _poll(worker, 40)
+    done, failed = _poll_until_reported(worker, load.load_operation)
     assert pusher.sent == []
     if state_ok:
         assert load.load_operation in done and load.load_operation not in failed
@@ -900,7 +925,7 @@ def test_a_park_waits_for_a_state_get_that_outlasts_its_window(
     assert worker._joint_park.waits_for(load.load_operation)
     gate.set()
     worker._state_tier.drain()
-    done, failed = _poll(worker, 40)
+    done, failed = _poll_until_reported(worker, load.load_operation)
     assert load.load_operation in failed and load.load_operation not in done
     assert pusher.sent == [] and worker._state_tier.loads_unreported() == set()
 

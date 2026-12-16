@@ -247,7 +247,7 @@ asked for and refuses any other. The `why` names what THIS PR changed in that fi
 what breaks if it is wrong (the backbone checks below): "core
 file, large blast radius" is true of every PR ever opened against it and says nothing.
 A status is your worksheet, never on the card: a `GAP` that matters is a finding (K4
-for a guard no CPU-lane test pins, K5 for evidence the run lacks), which the readers
+for a guard no unit test pins, K5 for evidence the run lacks), which the readers
 vote on.
 
 **What the tiers mean.** Tier 1 runs on every forward pass whatever the model, or is a

@@ -119,9 +119,12 @@ MoE pattern: FusedMoE + shared_experts both use `reduce_results=False`, parent d
 
 ## Testing Patterns
 
-- Test location: `tests/` directory at repo root
+- Test location: three suites. `tests/gpu/` holds every test that needs a GPU;
+  `tests/compile_only/` every test that needs the GPU stack (AITER, Triton,
+  FlyDSL, MoRI) but no GPU; both mirror `tests/`, and the rest of `tests/` runs on
+  a CPU without them. No suite skips for a missing GPU or GPU stack (`CLAUDE.md`,
+  Build & Test)
 - Framework: pytest
-- No GPU needed: tests mock AITER and `torch.cuda`
 - Naming: `test_<module>.py` (e.g., `test_scheduler.py`, `test_block_manager.py`)
 - Smoke test: `python -m atom.examples.simple_inference --model <path> --kv_cache_dtype fp8`
 - Accuracy: `lm_eval` with gsm8k (CI threshold != actual baseline)

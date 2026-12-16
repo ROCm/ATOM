@@ -526,7 +526,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # zero-copy view of it -- which is only valid where the two preshuffles agree
     # byte-for-byte. They agree only for the gate/up interleaved layout, which
     # the MXFP4 MoE always uses on gfx1250, and the prep asserts it.
-    # tests/test_mxfp4_triton_moe_decode.py runs both real preps and compares.
+    # tests/gpu/test_mxfp4_triton_moe_decode.py runs both real preps and compares.
     #
     # Arms under EP as well as TP, at both EP entry points -- the modular-kernel
     # (transport) path and the local no-transport one build the same views.
@@ -920,6 +920,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # until ROCm/aiter#7967), any other keeps ATOM's mono path; "1": on, or an
     # error naming why not; "0": off.
     "ATOM_DSV41_MONO_HI": lambda: os.getenv("ATOM_DSV41_MONO_HI", "auto"),
+    # The standalone FP4 indexer on ordinary gfx950 V4.1 decode: on by default
+    # for TP2/4/8 and attention DP2/4/8 (DP selections stay local to each
+    # attention rank); an installed HI and its per-step fallback keep their
+    # indexer. Set 0 for the native indexer.
+    "ATOM_DSV41_MONO_INDEXER": lambda: os.getenv("ATOM_DSV41_MONO_INDEXER", "1") == "1",
     # Token-bucket TR graphs for prefill (`atom/utils/region_graph.py`): the
     # comma-separated token counts to record. A prefill longer than the largest
     # runs eagerly; empty records none. The default tops out at 3072 because
