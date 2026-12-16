@@ -53,6 +53,7 @@ def over_white(image: Image.Image) -> Image.Image:
     keyed = "transparency" in image.info and image.mode in ("1", "L", "P")
     if image.mode in ("RGBA", "LA", "PA", "RGBa") or keyed:
         rgba = image.convert("RGBA")
-        white = PILImage.new("RGBA", rgba.size, (255, 255, 255, 255))
-        return PILImage.alpha_composite(white, rgba).convert("RGB")
-    return image.convert("RGB")
+        white = PILImage.new("RGB", rgba.size, (255, 255, 255))
+        white.paste(rgba, mask=rgba)  # the alpha band blends, as alpha_composite would
+        return white
+    return image if image.mode == "RGB" else image.convert("RGB")
