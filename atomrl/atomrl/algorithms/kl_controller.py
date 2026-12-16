@@ -173,6 +173,8 @@ def apply_kl_penalty(
         if mask_for_scatter is None:
             mask_for_scatter = response_mask
         token_rewards = _scalar_rewards_to_token_rewards(rewards, mask_for_scatter)
+        # A response with no accepted token has nowhere to carry its score.
+        batch.tensors["sequence_scores"] = rewards.to(dtype=torch.float32)
     else:
         token_rewards = rewards.to(dtype=torch.float32)
 

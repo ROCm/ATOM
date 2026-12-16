@@ -228,3 +228,15 @@ def test_small_sequence_extrema_match_untruncated_training_weights(length):
     assert weights.min().item() > 0
     assert metrics["rollout_corr/rollout_is_min"] == weights.min().item()
     assert metrics["rollout_corr/rollout_is_max"] == weights.max().item()
+
+
+@pytest.mark.parametrize("level", ["token", "sequence"])
+def test_weights_for_a_shard_without_response_tokens(level) -> None:
+    from atomrl.algorithms.rollout_correction import compute_rollout_correction_weights
+
+    ratios = torch.full((2, 3), -0.5)
+    weights, metrics = compute_rollout_correction_weights(
+        ratios, torch.zeros_like(ratios), rollout_is=level
+    )
+    assert metrics == {}
+    assert weights.shape == ratios.shape and not weights.any()

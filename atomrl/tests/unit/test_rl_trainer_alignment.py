@@ -1108,9 +1108,7 @@ def test_empty_responses_do_not_change_weight_metrics(level, last) -> None:
     assert metrics == pytest.approx(expected)
 
 
-@pytest.mark.parametrize("backend", ["megatron_native", "fsdp2"])
-@pytest.mark.parametrize("guard", [True, False])
-def test_generation_metrics_survive_finite_rejection(backend, guard):
+def test_generation_metrics_survive_rejection():
     from atomrl.algorithms.rollout_correction import (
         RolloutCorrectionConfig,
         compute_rollout_correction_and_add_to_batch,
@@ -1119,8 +1117,6 @@ def test_generation_metrics_survive_finite_rejection(backend, guard):
 
     trainer = _force_on_policy_trainer()
     trainer.config.algorithm.force_on_policy_ratio = False
-    trainer.config.policy.training_backend = backend
-    trainer.config.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs = guard
     trainer._critic_worker = None
     trainer._actor_dp_size = 1
     batch = DataProto(
@@ -1150,7 +1146,6 @@ def test_generation_metrics_follow_balanced_rows() -> None:
     from atomrl.core.protocol import DataProto
 
     trainer = _force_on_policy_trainer()
-    trainer.config.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs = True
     trainer._critic_worker = None
     trainer._actor_dp_size = 2
     prompt_lengths = [6, 6, 2, 2]
@@ -1189,22 +1184,6 @@ def test_ess_for_uniform_small_weights(level):
         ratios, torch.ones_like(ratios), rollout_is=level
     )
     assert metrics["rollout_is_eff_sample_size"] == pytest.approx(1.0)
-
-
-def test_position_buckets_keep_original_token_indices_after_filtering() -> None:
-    generated = torch.ones(1, 129, dtype=torch.long)
-    valid = generated.clone()
-    valid[0, 0] = 0
-    rollout = torch.zeros(1, 129)
-    rollout[0, 0] = float("nan")
-    rollout[0, -1] = 0.5
-    got = RLTrainer._mismatch_by_response_position(
-        torch.zeros(1, 130), rollout, valid, generation_mask=generated
-    )
-    assert got["rollout_corr/pos_0_127/tokens"] == 127
-    assert got["rollout_corr/pos_0_127/abs_diff"] == 0.0
-    assert got["rollout_corr/pos_128_511/tokens"] == 1
-    assert got["rollout_corr/pos_128_511/abs_diff"] == 0.5
 
 
 def _fsdp_mismatch(mask, log_ratios):
@@ -1415,3 +1394,79 @@ def test_group_scores_after_kl_and_terminal_rejection(estimator):
     )
     torch.testing.assert_close(actual["advantages"], expected["advantages"])
     torch.testing.assert_close(actual["rewards"], shaped)
+
+
+@pytest.mark.parametrize("estimator", ["grpo", "dapo"])
+def test_a_fully_rejected_response_keeps_its_group_score_under_kl(estimator):
+    from atomrl.algorithms.grpo import GRPOAlgorithm
+    from atomrl.algorithms.kl_controller import FixedKLController, apply_kl_penalty
+    from atomrl.core.config import AtomRLConfig
+    from atomrl.core.protocol import DataProto
+
+    cfg = AtomRLConfig()
+    cfg.algorithm.adv_estimator = estimator
+    cfg.algorithm.grpo.num_generations = 2
+    cfg.algorithm.dapo.num_generations = 2
+    # Response 0 lost every token to rejection; equal log-probs cost no KL.
+    mask = torch.tensor([[0, 0, 0], [1, 1, 1]])
+    batch = DataProto(
+        tensors={
+            "rewards": torch.tensor([1.0, 1.0]),
+            "response_mask": mask,
+            "old_log_probs": torch.full((2, 3), -1.0),
+            "ref_log_probs": torch.full((2, 3), -1.0),
+        },
+        meta={"response_lengths": [3, 3]},
+    )
+    batch, _ = apply_kl_penalty(batch, FixedKLController(0.1))
+    algo = GRPOAlgorithm(cfg)
+    actual = algo.compute_advantages(batch)
+    expected = algo.compute_advantages(
+        DataProto(
+            tensors={"rewards": torch.tensor([1.0, 1.0]), "response_mask": mask},
+            meta={"response_lengths": [3, 3]},
+        )
+    )
+    torch.testing.assert_close(actual["advantages"], expected["advantages"])
+
+
+def _reduce_rank_metrics(rank, init_method):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=2,
+        init_method=init_method,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        if rank == 0:
+            metrics = {"a": 1.0, "x/max": 3.0, "x/min": 1.0, "only0": 5.0}
+        else:
+            # This rank's rows define fewer metrics, and in another order.
+            metrics = {"x/min": 0.0, "entropy": 9.0, "a": 3.0, "x/max": 2.0}
+        rl_trainer._all_reduce_rank_metrics(
+            metrics, torch.device("cpu"), skip=("entropy",)
+        )
+        expected = {"a": 2.0, "x/max": 3.0, "x/min": 0.0, "only0": 5.0}
+        if rank == 1:
+            expected["entropy"] = 9.0
+        assert metrics == expected
+        # The next collective still pairs with its counterpart on every rank.
+        t = torch.tensor([float(rank)])
+        dist.all_reduce(t)
+        assert t.item() == 1.0
+    finally:
+        dist.destroy_process_group()
+
+
+def test_ranks_reduce_metrics_that_only_some_of_them_report(tmp_path):
+    torch.multiprocessing.spawn(
+        _reduce_rank_metrics,
+        args=(f"file://{tmp_path / 'rendezvous'}",),
+        nprocs=2,
+        join=True,
+    )

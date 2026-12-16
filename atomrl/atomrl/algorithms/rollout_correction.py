@@ -390,7 +390,7 @@ def compute_rollout_correction_weights(
         rollout_is_seq_reduction,
     )
 
-    # Masking non-finite rollout log-probs can remove every response token.
+    # A shard can hold no response token (every response empty or masked).
     # Neither the weight extrema nor the effective sample size is defined then.
     mask_count = response_mask.sum(dtype=torch.float64).item()
     if mask_count == 0:

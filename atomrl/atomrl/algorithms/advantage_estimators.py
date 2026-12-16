@@ -167,9 +167,15 @@ def _sequence_rewards(batch: DataProto) -> Tensor:
     rewards = batch.tensors["rewards"]
     if rewards.ndim == 2 and batch.meta.get("kl_penalty_applied"):
         mask = _response_mask_from_batch(batch)
-        if mask is not None:
-            rewards = rewards.masked_fill(~mask, 0)
-        return rewards.sum(-1)
+        if mask is None:
+            return rewards.sum(-1)
+        summed = rewards.masked_fill(~mask, 0).sum(-1)
+        scores = batch.tensors.get("sequence_scores")
+        if scores is None:
+            return summed
+        # With no accepted token there is no KL cost and no token holding the
+        # score, so the response keeps its score, as it does without KL.
+        return torch.where(mask.any(-1), summed, scores.to(summed.dtype))
     return rewards.squeeze(-1) if rewards.ndim > 1 else rewards
 
 
