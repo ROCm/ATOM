@@ -1432,3 +1432,33 @@ def test_drop_rope_tables_empties_megatrons_rope_cache(monkeypatch):
     assert info().currsize >= 2
     drop_rope_tables()
     assert info().currsize == 0
+
+
+def test_drop_rope_tables_empties_yarn_rope_cache(monkeypatch):
+    # MLA models (DeepSeek-V3, Kimi-K2) build YarnRotaryEmbedding, whose
+    # forward carries its own LRU cache, separate from the base class's.
+    yarn_mod = pytest.importorskip(
+        "megatron.core.models.common.embeddings.yarn_rotary_pos_embedding"
+    )
+    from atomrl.engine.training.megatron_base_engine import drop_rope_tables
+
+    # The real table is built on the GPU (also in __init__); the cache is
+    # what is tested.
+    monkeypatch.setattr(
+        yarn_mod.YarnRotaryEmbedding,
+        "get_emb",
+        lambda self, n, offset=0: (torch.zeros(n, 1, 1, 8), 1.0),
+    )
+    rope = yarn_mod.YarnRotaryEmbedding(
+        kv_channels=8,
+        rotary_percent=1.0,
+        use_cpu_initialization=True,
+        scaling_factor=4.0,
+        original_max_position_embeddings=16,
+    )
+    for n in (4, 8):
+        rope(n)
+    info = yarn_mod.YarnRotaryEmbedding.forward.cache_info
+    assert info().currsize >= 2
+    drop_rope_tables()
+    assert info().currsize == 0

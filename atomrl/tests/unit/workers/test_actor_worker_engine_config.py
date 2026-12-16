@@ -860,8 +860,10 @@ def test_actor_releases_engine_caches_before_allocator_cleanup(monkeypatch):
 
     calls = []
     worker = object.__new__(AtomActorWorker)
-    rotary = SimpleNamespace(
-        forward=SimpleNamespace(cache_clear=lambda: calls.append("rope"))
+    rotary = type(
+        "RotaryEmbedding",
+        (),
+        {"forward": SimpleNamespace(cache_clear=lambda: calls.append("rope"))},
     )
     monkeypatch.setitem(
         sys.modules,

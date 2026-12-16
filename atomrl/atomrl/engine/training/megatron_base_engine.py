@@ -273,11 +273,13 @@ def check_main_params_match_model(
 
 
 def drop_rope_tables() -> None:
-    """Empty Megatron's per-length RoPE table cache before giving memory back.
+    """Empty Megatron's per-length RoPE table caches before giving memory back.
 
     Dynamic microbatches populate Megatron's per-length LRU cache. A small
     live table can pin an entire allocator segment after training. Clearing
     the cache releases it and the next forward recomputes the same table.
+    Subclasses such as YarnRotaryEmbedding (MLA models) cache their own
+    ``forward``, so every loaded RotaryEmbedding class is cleared.
     """
     try:
         from megatron.core.models.common.embeddings.rotary_pos_embedding import (
@@ -285,9 +287,16 @@ def drop_rope_tables() -> None:
         )
     except ImportError:
         return
-    clear = getattr(RotaryEmbedding.forward, "cache_clear", None)
-    if clear is not None:
-        clear()
+    todo, seen = [RotaryEmbedding], set()
+    while todo:
+        cls = todo.pop()
+        if cls in seen:
+            continue
+        seen.add(cls)
+        todo.extend(cls.__subclasses__())
+        clear = getattr(vars(cls).get("forward"), "cache_clear", None)
+        if clear is not None:
+            clear()
 
 
 class MegatronBaseEngine(BaseEngine):
