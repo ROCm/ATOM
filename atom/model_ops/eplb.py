@@ -840,7 +840,47 @@ class ExpertLocationMetadata:
             max_num_replicas=num_redundant + 1,
         )
 
-    def update(self, other: ExpertLocationMetadata, layer_ids: list[int]) -> None:
+    def assert_expert_map_unchanged(
+        self,
+        other: ExpertLocationMetadata,
+        layer_ids: list[int] | None = None,
+    ) -> None:
+        """Verify per-rank slot ownership (`expert_map`) did not drift.
+
+        ``expert_map`` lives on the model device, so ``torch.equal`` performs a
+        D2H sync on the active stream. Callers committing one layer at a time
+        (especially async EPLB) should call this once per rebalance at plan
+        time and pass ``check_expert_map=False`` to ``update()`` to avoid
+        draining the main compute stream on every layer commit.
+        """
+        if layer_ids is None:
+            matches = torch.equal(self.expert_map, other.expert_map)
+        elif not layer_ids:
+            return
+        elif len(layer_ids) == 1:
+            lid = layer_ids[0]
+            matches = torch.equal(self.expert_map[lid], other.expert_map[lid])
+        elif (
+            len(layer_ids) == self.num_layers and len(set(layer_ids)) == self.num_layers
+        ):
+            matches = torch.equal(self.expert_map, other.expert_map)
+        else:
+            matches = torch.equal(
+                self.expert_map[layer_ids], other.expert_map[layer_ids]
+            )
+        assert matches, (
+            "expert_map changed across rebalance, but slot ownership is "
+            "assumed invariant. Placement likely became dynamic -- re-enable "
+            "the layer expert_map/mask refresh and commit expert_map here."
+        )
+
+    def update(
+        self,
+        other: ExpertLocationMetadata,
+        layer_ids: list[int],
+        *,
+        check_expert_map: bool = True,
+    ) -> None:
         """In-place atomic commit of the placement-dependent maps for the given
         layers (module-E §5).
 
@@ -866,12 +906,9 @@ class ExpertLocationMetadata:
         assert self.physical_to_logical_map.shape == other.physical_to_logical_map.shape
         assert self.logical_to_physical_map.shape == other.logical_to_physical_map.shape
         assert self.ep_rank == other.ep_rank, "per-rank maps must be same rank"
+        if check_expert_map:
+            self.assert_expert_map_unchanged(other, layer_ids)
         for layer_id in layer_ids:
-            assert torch.equal(self.expert_map[layer_id], other.expert_map[layer_id]), (
-                "expert_map changed across rebalance, but slot ownership is "
-                "assumed invariant. Placement likely became dynamic -- re-enable "
-                "the layer expert_map/mask refresh and commit expert_map here."
-            )
             self.physical_to_logical_map[layer_id].copy_(
                 other.physical_to_logical_map[layer_id]
             )
@@ -1372,6 +1409,8 @@ def commit_layer(
     new_meta: Any,
     layer_id: int,
     cuda_stream: torch.cuda.Stream | None = None,
+    *,
+    check_expert_map: bool = True,
 ) -> None:
     """Module-E single-layer atomic commit: temp->weight then metadata update."""
     stream_ctx = (
@@ -1380,7 +1419,10 @@ def commit_layer(
     with stream_ctx:
         move_from_buffer(plan, temp_buffers, expert_weights, cuda_stream=None)
         # Metadata owns in-place update of all coupled maps for this layer.
-        live_meta.update(new_meta, [layer_id])
+        if check_expert_map:
+            live_meta.update(new_meta, [layer_id])
+        else:
+            live_meta.update(new_meta, [layer_id], check_expert_map=False)
 
 
 def commit_experts_chunk(
@@ -1392,6 +1434,7 @@ def commit_experts_chunk(
     live_meta: Any,
     new_meta: Any,
     cuda_stream: torch.cuda.Stream | None = None,
+    check_expert_map: bool = True,
 ) -> None:
     """Module-E explicit chunk orchestration driven by upper-layer plans."""
     for layer_id in layer_ids:
@@ -1405,6 +1448,7 @@ def commit_experts_chunk(
             new_meta=new_meta,
             layer_id=layer_id,
             cuda_stream=cuda_stream,
+            check_expert_map=check_expert_map,
         )
 
 
@@ -1422,6 +1466,7 @@ def migrate_and_commit_chunk(
     p2p_batch_chunk_size: int | None = None,
     cuda_stream: torch.cuda.Stream | None = None,
     communicator: EplbCommunicator | None = None,
+    check_expert_map: bool = True,
 ) -> None:
     """Explicit upper-layer orchestration: per-layer D migrate -> E commit.
 
@@ -1453,6 +1498,7 @@ def migrate_and_commit_chunk(
             live_meta=live_meta,
             new_meta=new_meta,
             cuda_stream=cuda_stream,
+            check_expert_map=check_expert_map,
         )
 
 
@@ -2258,10 +2304,20 @@ class EPLBManager:
         logger.info("EPLB starts from the placement given: %d layers", len(kept))
         return kept
 
-    def _move(self, layer_ids: list[int], old_meta, new_meta, initial=False) -> None:
+    def _move(
+        self,
+        layer_ids: list[int],
+        old_meta,
+        new_meta,
+        initial=False,
+        *,
+        check_expert_map: bool = True,
+    ) -> None:
         """Migrate and commit these layers' experts, a layer at a time, its
         commit listeners after each; the move listeners before the first and
         after the last (``initial``: see `add_move_listener`)."""
+        if check_expert_map and self.live_metadata is not None:
+            self.live_metadata.assert_expert_map_unchanged(new_meta, layer_ids)
         heard = self._move_listeners
         if heard:
             layers = {i: self._moe_layers[i] for i in layer_ids}
@@ -2281,6 +2337,7 @@ class EPLBManager:
                 p2p_batch_chunk_size=self._p2p_batch_chunk_size,
                 cuda_stream=None,
                 communicator=self._communicator,
+                check_expert_map=False,
             )
             self._committed(layer_id)
         if heard:
@@ -2892,6 +2949,7 @@ class EPLBManager:
             new_meta=pending.new_meta,
             layer_id=layer_id,
             cuda_stream=None,
+            check_expert_map=False,
         )
         commit_ms = (time.perf_counter() - t0) * 1e3
         self._committed(layer_id)
@@ -2941,6 +2999,10 @@ class EPLBManager:
         """
 
         assert self.live_metadata is not None
+        # Verify slot-ownership invariance once per rebalance instead of inside
+        # each per-layer commit_layer() call (which would trigger a D2H
+        # torch.equal sync and drain the main compute stream after every layer).
+        self.live_metadata.assert_expert_map_unchanged(new_meta, layer_ids)
         _rc = self._rebalance_count
         _ep_rank = self.live_metadata.ep_rank
         if self._async_worker is not None and self._communicator is not None:
@@ -3037,7 +3099,7 @@ class EPLBManager:
             # at init) across every layer/rebalance — no serving-time alloc, no
             # OOM spike. Each layer's migrate+commit finishes before the next
             # reuses them. Same approach as vllm's shared weights_buffer.
-            self._move(chunk, self.live_metadata, new_meta)
+            self._move(chunk, self.live_metadata, new_meta, check_expert_map=False)
             _chunk_ms = (time.perf_counter() - _tc) * 1000.0
             logger.info(
                 "EPLB rebalance #%d ep_rank=%d chunk %d/%d layers=%s migrate=%.1fms",
