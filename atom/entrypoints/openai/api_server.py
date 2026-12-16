@@ -2826,7 +2826,8 @@ async def _chat_completions(
                 app.state.logprob_codec = logprob_codec
 
         schema = schema_from_format(request.response_format)
-        # Strict function tools are a beta feature; /v1 keeps ignoring `strict`.
+        # Strict function tools are a beta feature; /v1 keeps ignoring `strict`
+        # (but for K3's response format: `framed_answer_format`).
         strict_schemas = {}
         if beta and request.tool_choice != "none":
             tools = request.tools or ()
