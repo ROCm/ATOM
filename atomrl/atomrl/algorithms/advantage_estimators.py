@@ -166,9 +166,8 @@ def _sequence_rewards(batch: DataProto) -> Tensor:
     """Group estimators need one score per response, including its KL cost."""
     rewards = batch.tensors["rewards"]
     if rewards.ndim == 2 and batch.meta.get("kl_penalty_applied"):
+        # apply_kl_penalty, the only setter of the flag, requires a mask.
         mask = _response_mask_from_batch(batch)
-        if mask is None:
-            return rewards.sum(-1)
         summed = rewards.masked_fill(~mask, 0).sum(-1)
         scores = batch.tensors.get("sequence_scores")
         if scores is None:
@@ -483,17 +482,6 @@ def _get_group_index(batch: DataProto, config: AtomRLConfig) -> np.ndarray:
     return np.arange(bs) // g
 
 
-def _get_token_level_rewards(batch: DataProto) -> Tensor:
-    """Get token-level rewards from batch, handling scalar vs token-level."""
-    rewards = batch.tensors["rewards"]
-    mask = _response_mask_from_batch(batch)
-    if rewards.dim() == 1 or (rewards.dim() == 2 and rewards.shape[-1] == 1):
-        return _scalar_rewards_to_token_rewards(
-            rewards.squeeze(-1) if rewards.dim() == 2 else rewards, mask
-        )
-    return rewards
-
-
 # ---------------------------------------------------------------------------
 # New estimators  (verl/trainer/ppo/core_algos.py L334-865)
 # ---------------------------------------------------------------------------
@@ -539,36 +527,21 @@ def compute_gdpo_advantage(batch: DataProto, config: AtomRLConfig) -> DataProto:
     g = cfg.num_generations
 
     mask = _response_mask_from_batch(batch)
-    mask_f = (
-        mask.float()
-        if mask is not None
-        else (
-            torch.ones_like(rewards).unsqueeze(-1)
-            if rewards.dim() == 1
-            else torch.ones_like(rewards)
-        )
-    )
 
-    token_rewards = _get_token_level_rewards(batch)
-    score_list = [token_rewards]
-
-    adv_sum = None
-    for scores in score_list:
-        s = scores.sum(dim=-1) if scores.dim() > 1 else scores
-        grouped = s.view(-1, g)
-        mean = grouped.mean(dim=1, keepdim=True)
-        std = grouped.std(dim=1, unbiased=False, keepdim=True).clamp_min(1e-8)
-        normed = ((grouped - mean) / std).reshape(-1)
-        if mask is not None and mask.dim() > 1:
-            normed_tok = normed.unsqueeze(-1) * mask_f
-        else:
-            normed_tok = normed
-        adv_sum = normed_tok if adv_sum is None else adv_sum + normed_tok
+    # _sequence_rewards keeps the score of a response with no accepted token;
+    # its scattered token rewards would sum to 0 and shift its group's stats.
+    s = rewards.sum(dim=-1) if rewards.dim() > 1 else rewards
+    grouped = s.view(-1, g)
+    mean = grouped.mean(dim=1, keepdim=True)
+    std = grouped.std(dim=1, unbiased=False, keepdim=True).clamp_min(1e-8)
+    normed = ((grouped - mean) / std).reshape(-1)
 
     if mask is not None and mask.dim() > 1:
-        advantages = _masked_whiten(adv_sum, mask_f, shift_mean=True) * mask_f
+        mask_f = mask.float()
+        advantages = normed.unsqueeze(-1) * mask_f
+        advantages = _masked_whiten(advantages, mask_f, shift_mean=True) * mask_f
     else:
-        advantages = adv_sum
+        advantages = normed
     batch.tensors["advantages"] = advantages
     return batch
 

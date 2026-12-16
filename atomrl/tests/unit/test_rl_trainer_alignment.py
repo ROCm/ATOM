@@ -1430,6 +1430,160 @@ def test_a_fully_rejected_response_keeps_its_group_score_under_kl(estimator):
     torch.testing.assert_close(actual["advantages"], expected["advantages"])
 
 
+@pytest.mark.parametrize("kl", [False, True])
+def test_gdpo_keeps_the_score_of_a_fully_rejected_response(kl):
+    from atomrl.algorithms.grpo import GRPOAlgorithm
+    from atomrl.algorithms.kl_controller import FixedKLController, apply_kl_penalty
+    from atomrl.core.config import AtomRLConfig
+    from atomrl.core.protocol import DataProto
+
+    cfg = AtomRLConfig()
+    cfg.algorithm.adv_estimator = "gdpo"
+    cfg.algorithm.grpo.num_generations = 2
+    # Groups scored [1, 1] and [1, 0]. Response 0 lost every token to
+    # rejection; equal log-probs cost no KL.
+    batch = DataProto(
+        tensors={
+            "rewards": torch.tensor([1.0, 1.0, 1.0, 0.0]),
+            "response_mask": torch.tensor([[0, 0], [1, 1], [1, 1], [1, 1]]),
+            "old_log_probs": torch.full((4, 2), -1.0),
+            "ref_log_probs": torch.full((4, 2), -1.0),
+        },
+        meta={"response_lengths": [2] * 4},
+    )
+    if kl:
+        batch, _ = apply_kl_penalty(batch, FixedKLController(0.1))
+    advantages = GRPOAlgorithm(cfg).compute_advantages(batch)["advantages"]
+    # Group one normalizes to [0, 0] and group two to [1, -1]. Whitening the
+    # kept tokens [0, 0, 1, 1, -1, -1] (mean 0, sample std sqrt(0.8)) gives
+    # 0 and +-sqrt(1.25). Scoring response 0 as 0 would make group one
+    # [-1, 1] and give response 1 a positive advantage.
+    a = math.sqrt(1.25)
+    torch.testing.assert_close(
+        advantages, torch.tensor([[0.0, 0.0], [0.0, 0.0], [a, a], [-a, -a]])
+    )
+
+
+def test_reward_kl_penalty_leaves_out_fully_rejected_responses():
+    from atomrl.algorithms.kl_controller import AdaptiveKLController, apply_kl_penalty
+    from atomrl.core.protocol import DataProto
+
+    seen = []
+
+    class Recording(AdaptiveKLController):
+        def update(self, current_kl, n_steps):
+            seen.append(current_kl)
+            super().update(current_kl, n_steps)
+
+    # Rejection emptied response 0; response 1 kept two tokens of KL 0.25.
+    batch = DataProto(
+        tensors={
+            "rewards": torch.tensor([1.0, 0.0]),
+            "response_mask": torch.tensor([[0, 0], [1, 1]]),
+            "old_log_probs": torch.full((2, 2), -1.0),
+            "ref_log_probs": torch.full((2, 2), -1.25),
+        }
+    )
+    ctrl = Recording(0.1, target_kl=0.25, horizon=10)
+    _, metrics = apply_kl_penalty(batch, ctrl)
+    assert metrics["actor/reward_kl_penalty"] == pytest.approx(0.25)
+    assert seen == [pytest.approx(0.25)]
+    # At its target KL the adaptive coefficient stays where it was.
+    assert ctrl.value == pytest.approx(0.1)
+
+
+def test_data_metrics_keep_a_fully_rejected_responses_score_under_kl():
+    from atomrl.algorithms.kl_controller import FixedKLController, apply_kl_penalty
+    from atomrl.core.protocol import DataProto
+    from atomrl.trainer.metric_utils import compute_data_metrics
+
+    # Response 0, scored 1, lost every token to rejection. Response 1, scored
+    # 0.5, pays a KL penalty of 0.1 * 0.5 at each of its two tokens.
+    batch = DataProto(
+        tensors={
+            "attention_mask": torch.ones(2, 3),
+            "rewards": torch.tensor([1.0, 0.5]),
+            "response_mask": torch.tensor([[0, 0], [1, 1]]),
+            "old_log_probs": torch.full((2, 2), -1.0),
+            "ref_log_probs": torch.full((2, 2), -1.5),
+        },
+        meta={"response_lengths": [2, 2]},
+    )
+    batch, _ = apply_kl_penalty(batch, FixedKLController(0.1))
+    view = rl_trainer._generation_metrics_batch(batch, [2, 2])
+    metrics = compute_data_metrics(view, use_critic=False)
+    assert metrics["critic/score/mean"] == pytest.approx((1.0 + 0.5) / 2)
+    assert metrics["critic/score/max"] == pytest.approx(1.0)
+    assert metrics["critic/rewards/mean"] == pytest.approx((1.0 + 0.4) / 2)
+    assert metrics["critic/rewards/max"] == pytest.approx(1.0)
+    assert batch["token_level_scores"].tolist() == [[0.0, 0.0], [0.0, 0.5]]
+
+
+@pytest.mark.parametrize(
+    "baselines, advantages",
+    [
+        (None, [[1.0, 0.0, 1.0], [0.0] * 3, [3.0, 3.0, 0.0]]),
+        ([0.5, 1.0, 4.0], [[0.5, 0.0, 0.5], [0.0] * 3, [-1.0, -1.0, 0.0]]),
+    ],
+)
+def test_remax_spreads_a_scalar_reward_over_the_accepted_tokens(baselines, advantages):
+    from atomrl.algorithms.advantage_estimators import compute_remax_advantage
+    from atomrl.core.config import AtomRLConfig
+    from atomrl.core.protocol import DataProto
+
+    # No KL in the reward. Row 0 lost its middle token, row 1 every token.
+    tensors = {
+        "rewards": torch.tensor([1.0, 2.0, 3.0]),
+        "response_mask": torch.tensor([[1, 0, 1], [0, 0, 0], [1, 1, 0]]),
+    }
+    if baselines is not None:
+        tensors["reward_baselines"] = torch.tensor(baselines)
+    out = compute_remax_advantage(DataProto(tensors=tensors), AtomRLConfig())
+    # Each accepted token returns its response's reward, less its baseline.
+    assert out["returns"].tolist() == [[1.0, 0.0, 1.0], [0.0] * 3, [3.0, 3.0, 0.0]]
+    assert out["advantages"].tolist() == advantages
+
+
+def test_scalar_rewards_on_a_zero_width_mask_have_no_token_to_land_on():
+    from atomrl.algorithms.advantage_estimators import (
+        _scalar_rewards_to_token_rewards,
+    )
+
+    mask = torch.zeros(2, 0, dtype=torch.bool)
+    out = _scalar_rewards_to_token_rewards(torch.tensor([1.0, 2.0]), mask)
+    assert out.shape == (2, 0)
+
+
+def test_group_scores_after_kl_on_token_level_rewards():
+    from atomrl.algorithms.grpo import GRPOAlgorithm
+    from atomrl.algorithms.kl_controller import FixedKLController, apply_kl_penalty
+    from atomrl.core.config import AtomRLConfig
+    from atomrl.core.protocol import DataProto
+
+    cfg = AtomRLConfig()
+    cfg.algorithm.adv_estimator = "rloo_vectorized"
+    cfg.algorithm.grpo.num_generations = 2
+    mask = torch.tensor([[1, 1, 0], [1, 1, 1]])
+    batch = DataProto(
+        tensors={
+            # Token rewards carry no separate score; a rejected token's is dropped.
+            "rewards": torch.tensor([[0.0, 1.0, 5.0], [0.0, 0.0, -1.0]]),
+            "response_mask": mask,
+            "old_log_probs": torch.full((2, 3), -1.0),
+            "ref_log_probs": torch.full((2, 3), -1.5),
+        },
+        meta={"response_lengths": [3, 3]},
+    )
+    batch, _ = apply_kl_penalty(batch, FixedKLController(0.1))
+    assert "sequence_scores" not in batch.tensors
+    advantages = GRPOAlgorithm(cfg).compute_advantages(batch)["advantages"]
+    # Each pays 0.05 of KL per accepted token: 1 - 0.1 = 0.9 and
+    # -1 - 0.15 = -1.15. Leave-one-out with two responses gives +-2.05.
+    torch.testing.assert_close(
+        advantages, torch.tensor([[2.05, 2.05, 0.0], [-2.05, -2.05, -2.05]])
+    )
+
+
 def _reduce_rank_metrics(rank, init_method):
     from datetime import timedelta
 
@@ -1455,6 +1609,25 @@ def _reduce_rank_metrics(rank, init_method):
         if rank == 1:
             expected["entropy"] = 9.0
         assert metrics == expected
+
+        from atomrl.core.protocol import DataProto
+        from atomrl.trainer.metric_utils import compute_data_metrics
+
+        # Rejection emptied every response on rank 1, which so defines no
+        # advantage or return: the step takes rank 0's rather than a NaN.
+        mask = torch.ones(1, 2) if rank == 0 else torch.zeros(1, 2)
+        batch = DataProto(
+            tensors={
+                "response_mask": mask,
+                "rewards": torch.ones(1),
+                "advantages": torch.tensor([2.0]),
+            }
+        )
+        data = compute_data_metrics(batch, use_critic=False)
+        rl_trainer._all_reduce_rank_metrics(data, torch.device("cpu"))
+        for stat in ("mean", "max", "min"):
+            assert data[f"critic/advantages/{stat}"] == 2.0
+            assert data[f"critic/returns/{stat}"] == 2.0
         # The next collective still pairs with its counterpart on every rank.
         t = torch.tensor([float(rank)])
         dist.all_reduce(t)

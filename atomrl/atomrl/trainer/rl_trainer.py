@@ -32,6 +32,7 @@ from typing import Any
 import torch
 
 import atomrl.algorithms  # noqa: F401  — populate ALGORITHM_REGISTRY
+from atomrl.algorithms.advantage_estimators import _sequence_rewards
 from atomrl.controller import (
     DispatchMode,
     RayCluster,
@@ -114,14 +115,17 @@ def _generation_metrics_batch(batch: DataProto, lengths: list[int]) -> DataProto
     generated = attention.new_tensor(
         batch.meta.get("response_lengths", lengths), dtype=torch.float
     )
-    return DataProto(
-        tensors={
-            **batch.tensors,
-            "prompt_length": (attention.sum(-1) - generated).clamp_min(0),
-            "response_length": generated,
-        },
-        meta=batch.meta.copy(),
-    )
+    tensors = {
+        **batch.tensors,
+        "prompt_length": (attention.sum(-1) - generated).clamp_min(0),
+        "response_length": generated,
+    }
+    if "sequence_scores" in batch.tensors:
+        # KL shaping leaves a fully rejected response no token to hold its
+        # score; log the score and reward the estimators give it instead.
+        tensors["token_level_scores"] = batch.tensors["sequence_scores"]
+        tensors["rewards"] = _sequence_rewards(batch)
+    return DataProto(tensors=tensors, meta=batch.meta.copy())
 
 
 def _all_reduce_rank_metrics(
@@ -136,24 +140,32 @@ def _all_reduce_rank_metrics(
     dist = torch.distributed
     names: list = [None] * dist.get_world_size()
     dist.all_gather_object(names, sorted(metrics))
-    for k in sorted(set().union(*names) - set(skip)):
-        have = k in metrics
-        if k.endswith(("/max", "/min")):
-            top = k.endswith("/max")
-            empty = float("-inf") if top else float("inf")
+    keys = sorted(set().union(*names) - set(skip))
+    # Every rank stacks the same sorted keys into one tensor per reduction:
+    # three collectives and three host reads, however many metrics a step logs.
+    for suffix, op, empty in (
+        ("/max", dist.ReduceOp.MAX, float("-inf")),
+        ("/min", dist.ReduceOp.MIN, float("inf")),
+    ):
+        group = [k for k in keys if k.endswith(suffix)]
+        if group:
             t = torch.tensor(
-                metrics[k] if have else empty, dtype=torch.float64, device=device
-            )
-            dist.all_reduce(t, op=dist.ReduceOp.MAX if top else dist.ReduceOp.MIN)
-            metrics[k] = float(t.item())
-        else:
-            t = torch.tensor(
-                [metrics[k] if have else 0.0, float(have)],
+                [metrics.get(k, empty) for k in group],
                 dtype=torch.float64,
                 device=device,
             )
-            dist.all_reduce(t, op=dist.ReduceOp.SUM)
-            metrics[k] = float(t[0].item() / t[1].item())
+            dist.all_reduce(t, op=op)
+            metrics.update(zip(group, t.tolist()))
+    means = [k for k in keys if not k.endswith(("/max", "/min"))]
+    if means:
+        t = torch.tensor(
+            [[metrics[k], 1.0] if k in metrics else [0.0, 0.0] for k in means],
+            dtype=torch.float64,
+            device=device,
+        )
+        dist.all_reduce(t, op=dist.ReduceOp.SUM)
+        for k, (total, count) in zip(means, t.tolist()):
+            metrics[k] = total / count
 
 
 def _insight_ids(first_group: int, rows: int, per_group: int) -> dict[str, list[int]]:
