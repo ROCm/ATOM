@@ -49,6 +49,7 @@ def _extract(class_name: str, method: str):
         "DPSyncGate": DPSyncGate,
         "logger": SimpleNamespace(info=lambda *a, **k: None, exception=lambda *a: None),
         "tracing": SimpleNamespace(shutdown=lambda: None),
+        "req_trace": SimpleNamespace(ON=False),
         "time": SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda _: None),
         "HELD_POLL_S": 0.0,
         "yield_gil": lambda: None,

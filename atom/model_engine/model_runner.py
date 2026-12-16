@@ -4586,11 +4586,11 @@ class ModelRunner:
         if rt:
             rt_prep = time.perf_counter()
         hidden_states = self.run_model(input_ids, batch)
-        if rt:
-            rt_run = time.perf_counter()
         # The status this step deferred (`prepare_model`), after the launch.
         if self.spec_status_deferred:
             self.tokenID_processor.take_deferred_spec_status()
+        if rt:
+            rt_run = time.perf_counter()
         self._settle_target_pcp_split()
         # The drafter reads the relayed aux from here on (draft K/V, propose).
         self._finish_pp_aux()
