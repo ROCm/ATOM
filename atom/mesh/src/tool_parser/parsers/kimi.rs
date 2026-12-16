@@ -338,6 +338,10 @@ mod k2 {
             text.contains("<|tool_calls_section_begin|>")
         }
 
+        fn call_openers(&self) -> Vec<String> {
+            vec!["<|tool_calls_section_begin|>".to_string()]
+        }
+
         fn get_unstreamed_tool_args(&self) -> Option<Vec<ToolCallItem>> {
             helpers::get_unstreamed_args(&self.prev_tool_call_arr, &self.streamed_args_for_tool)
         }
@@ -771,6 +775,10 @@ mod k3 {
 
         fn has_tool_markers(&self, text: &str) -> bool {
             self.tools_open_re.is_match(text)
+        }
+
+        fn call_openers(&self) -> Vec<String> {
+            vec!["<|open|>tools<|sep|>".to_string()]
         }
 
         fn reset(&mut self) {

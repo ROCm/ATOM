@@ -27,7 +27,7 @@ use crate::{
             tool_constraints::{generate_tool_call_id, get_history_tool_calls_count},
         },
         render::{
-            answer_stops::AnswerStops,
+            answer_stops::{tool_openers, AnswerStops},
             atom_usage::{self, AtomUsage},
             chat_reading::{read_piece, uses_json_schema},
             logprob_conversion::token_logprobs_to_chat,
@@ -152,7 +152,13 @@ async fn run_chat_stream(
     let mut has_tool_call = false;
 
     let mut stop_decoder = ctx.stop_decoder;
-    let mut answer = AnswerStops::new(&ctx.answer_stops);
+    let openers = if ctx.answer_stops.is_empty() {
+        Vec::new()
+    } else {
+        let factory = ctx.tool_parser_factory.as_ref();
+        tool_openers(tools, factory, ctx.configured_tool_parser.as_deref(), model).await
+    };
+    let mut answer = AnswerStops::new(&ctx.answer_stops, openers);
 
     let mut reasoning_parser: Option<Arc<tokio::sync::Mutex<Box<dyn ReasoningParser>>>> = None;
     let mut tool_parser: Option<Arc<tokio::sync::Mutex<Box<dyn ToolParser>>>> = None;
@@ -224,6 +230,9 @@ async fn run_chat_stream(
                             format_sse_chunk_into(&mut sse_buffer, &chunk, null_usage);
                             send_bytes(tx, &sse_buffer, "content chunk")?;
                         }
+                        if answer.matched.is_some() {
+                            break; // ended at a stop: dropping the stream aborts the call
+                        }
                         format_sse_chunk_into(&mut sse_buffer, &c, null_usage);
                         send_bytes(tx, &sse_buffer, "reasoning chunk")?;
                     }
@@ -232,6 +241,10 @@ async fn run_chat_stream(
                 } else {
                     false
                 };
+                // The answer through the stops, before the tool parser reads it.
+                if !in_reasoning {
+                    delta = answer.feed(&delta);
+                }
 
                 let tool_choice_enabled =
                     !matches!(tool_choice, Some(ToolChoice::Value(ToolChoiceValue::None)));
@@ -241,7 +254,6 @@ async fn run_chat_stream(
                     && (tool_parser_available || used_json_schema)
                 {
                     let tool_chunks = if is_specific_function {
-                        answer.end(); // the whole answer is the call: no stop is read in it
                         process_specific_function_stream(
                             &delta,
                             &mut has_tool_call,
@@ -266,7 +278,6 @@ async fn run_chat_stream(
                             system_fingerprint.as_deref(),
                             history_tool_calls_count,
                             used_json_schema,
-                            &mut answer,
                         )
                         .await
                     };
@@ -281,9 +292,6 @@ async fn run_chat_stream(
                     continue;
                 }
 
-                if !in_reasoning {
-                    delta = answer.feed(&delta);
-                }
                 if !delta.is_empty() {
                     let chat_logprobs = logprobs
                         .as_ref()
@@ -346,6 +354,8 @@ async fn run_chat_stream(
     if let Some(stop) = answer.matched.take() {
         finish_reason_str = Some("stop".to_string());
         matched_stop_value = Some(Value::String(stop));
+        // shortcut: no worker meta arrives after a cut, so ATOM's usage fields (cached
+        // tokens, timings) are left out; carry them on Partial chunks if clients need them.
         if cut {
             prompt_tokens = ctx.prompt_tokens;
         }
@@ -467,7 +477,7 @@ pub(super) fn process_chunk_tokens(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn process_reasoning_stream(
+pub(super) async fn process_reasoning_stream(
     delta: &str,
     reasoning_parser: &mut Option<Arc<tokio::sync::Mutex<Box<dyn ReasoningParser>>>>,
     factory: Option<&ReasoningParserFactory>,
@@ -583,7 +593,6 @@ async fn process_tool_calls_stream(
     system_fingerprint: Option<&str>,
     history_tool_calls_count: usize,
     use_json_parser: bool,
-    answer: &mut AnswerStops,
 ) -> Vec<ChatCompletionStreamResponse> {
     let mut chunks = Vec::new();
     if tool_parser.is_none() {
@@ -609,11 +618,6 @@ async fn process_tool_calls_stream(
     let mut parser = parser_arc.lock().await;
     match parser.parse_incremental(delta, tools).await {
         Ok(StreamingParseResult { normal_text, calls }) => {
-            // The answer's text through the stops; a call is read past none of them.
-            let mut normal_text = answer.feed(&normal_text);
-            if !calls.is_empty() {
-                normal_text += &answer.end();
-            }
             if !normal_text.is_empty() {
                 chunks.push(
                     ChatCompletionStreamResponse::builder(request_id, model)
@@ -622,9 +626,6 @@ async fn process_tool_calls_stream(
                         .maybe_system_fingerprint(system_fingerprint.map(|s| s.to_string()))
                         .build(),
                 );
-            }
-            if answer.matched.is_some() {
-                return chunks; // what followed the stop, a call included, is not sent
             }
             for item in calls {
                 *has_tool_call = true;

@@ -348,6 +348,10 @@ impl ToolParser for Glm4MoeParser {
         text.contains(self.bot_token)
     }
 
+    fn call_openers(&self) -> Vec<String> {
+        vec![self.bot_token.to_string()]
+    }
+
     fn get_unstreamed_tool_args(&self) -> Option<Vec<ToolCallItem>> {
         helpers::get_unstreamed_args(&self.prev_tool_call_arr, &self.streamed_args_for_tool)
     }

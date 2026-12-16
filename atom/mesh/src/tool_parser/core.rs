@@ -123,6 +123,12 @@ pub trait ToolParser: Send + Sync {
     /// Check if text contains tool calls in this parser's format
     fn has_tool_markers(&self, text: &str) -> bool;
 
+    /// The literals `has_tool_markers` finds a call by: the answer's text ends at the first,
+    /// and a chat's stops are not read past it (`render::answer_stops`).
+    fn call_openers(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Optionally expose a token-aware parser implementation.
     /// Default returns `None`, meaning the parser only supports text input.
     fn as_token_parser(&self) -> Option<&dyn TokenToolParser> {

@@ -518,6 +518,10 @@ mod coder {
             text.contains(self.tool_call_start_token)
         }
 
+        fn call_openers(&self) -> Vec<String> {
+            vec![self.tool_call_start_token.to_string()]
+        }
+
         fn get_unstreamed_tool_args(&self) -> Option<Vec<ToolCallItem>> {
             helpers::get_unstreamed_args(&self.prev_tool_call_arr, &self.streamed_args_for_tool)
         }
@@ -859,6 +863,10 @@ mod json {
 
         fn has_tool_markers(&self, text: &str) -> bool {
             text.contains("<tool_call>")
+        }
+
+        fn call_openers(&self) -> Vec<String> {
+            vec!["<tool_call>".to_string()]
         }
 
         fn get_unstreamed_tool_args(&self) -> Option<Vec<crate::tool_parser::types::ToolCallItem>> {

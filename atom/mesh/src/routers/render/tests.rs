@@ -4346,32 +4346,51 @@ mod h_atom_native_tool_calls {
         }
     }
 
-    /// A stop is read on the answer up to a call and not in it, as ATOM's HTTP chat reads
-    /// it: before the call it cuts the reply, call included; in the call's arguments it is
-    /// not read. Unary and streamed alike.
+    /// A stop is read on the answer before a call's opener begins and not past it, as ATOM's
+    /// HTTP chat reads it (`ReasoningFilter._decide`): before, it cuts the reply, call
+    /// included, and ends the call; one reaching into the opener, in the call, after it or
+    /// with `tool_choice` none is not read. Streamed and not, whatever the chunking.
     #[tokio::test]
-    async fn a_stop_ends_the_answer_before_a_call_and_not_in_it() {
-        for (stop, content, called) in [("END", "No call.", false), ("Paris", "Look:", true)] {
-            for streamed in [false, true] {
-                let reply = format!("{content} END {CALL}");
-                let ids = tokenizer()
-                    .encode(&reply, false)
-                    .unwrap()
-                    .token_ids()
-                    .to_vec();
-                let mut chunks: Vec<_> = Vec::new();
-                if streamed {
-                    chunks.extend(ids.chunks(4).map(|ids| {
-                        Ok(TokenChunk::Partial {
+    async fn a_stop_counts_before_a_call_s_opener_only() {
+        use std::sync::atomic::Ordering;
+
+        use crate::routers::token_handle::test_support::{
+            scripted_with_mark_completed, ScriptedItem,
+        };
+
+        let cases = [
+            // reply, stop, tool_choice, the stop that cuts it
+            (
+                format!("No call. END {CALL}"),
+                "END",
+                "auto",
+                Some("No call."),
+            ),
+            (format!("Look: {CALL}"), "Paris", "auto", None),
+            (format!("Calling\n{CALL}"), "\n<", "auto", None),
+            (format!("Calling{CALL}"), "<", "auto", None),
+            (format!("Look: {CALL} END after"), "END", "auto", None),
+            (format!("Look: {CALL}"), "Paris", "none", None),
+        ];
+        for (reply, stop, choice, cut) in cases {
+            let ids = tokenizer()
+                .encode(&reply, false)
+                .unwrap()
+                .token_ids()
+                .to_vec();
+            // Whole (one Complete), or streamed in steps of 4 or all at once.
+            for (streamed, step) in [(false, 0), (false, 4), (true, 4), (true, ids.len())] {
+                let mut items: Vec<ScriptedItem> = Vec::new();
+                if step > 0 {
+                    items.extend(ids.chunks(step).map(|ids| {
+                        ScriptedItem::Ok(TokenChunk::Partial {
                             token_ids: ids.to_vec(),
                             logprobs: None,
                         })
                     }));
                 }
-                let mut ctx = ctx(streamed, json!("auto"));
-                ctx.answer_stops = vec![stop.to_string()];
-                chunks.push(Ok(TokenChunk::Complete {
-                    token_ids: if streamed { Vec::new() } else { ids },
+                items.push(ScriptedItem::Ok(TokenChunk::Complete {
+                    token_ids: if step > 0 { Vec::new() } else { ids.clone() },
                     finish_reason: FinishReason::Stop,
                     matched_stop: None,
                     usage: Usage::default(),
@@ -4379,11 +4398,13 @@ mod h_atom_native_tool_calls {
                     input_logprobs: None,
                     meta: WorkerMeta::default(),
                 }));
-                let stream = synthetic_single_stream(chunks);
-                let (text, finish, calls) = if streamed {
+                let (stream, completed, _) = scripted_with_mark_completed(items);
+                let mut ctx = ctx(streamed, json!(choice));
+                ctx.answer_stops = vec![stop.to_string()];
+                let (text, matched, calls) = if streamed {
                     let resp = chat_streaming::process(stream, ctx, "regular");
                     let body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
-                    let (mut text, mut finish, mut calls) = (String::new(), Value::Null, 0);
+                    let (mut text, mut matched, mut calls) = (String::new(), Value::Null, 0);
                     for event in String::from_utf8_lossy(&body).lines() {
                         let Some(Ok(event)) = event
                             .strip_prefix("data: ")
@@ -4399,10 +4420,10 @@ mod h_atom_native_tool_calls {
                             .filter(|c| c["function"]["name"].is_string())
                             .count();
                         if !choice["finish_reason"].is_null() {
-                            finish = choice["finish_reason"].clone();
+                            matched = choice["matched_stop"].clone();
                         }
                     }
-                    (text, finish, calls)
+                    (text, matched, calls)
                 } else {
                     let resp = chat_aggregator::process(stream, ctx).await;
                     let body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
@@ -4412,18 +4433,22 @@ mod h_atom_native_tool_calls {
                     let calls = choice["message"]["tool_calls"]
                         .as_array()
                         .map_or(0, Vec::len);
-                    (text.to_string(), choice["finish_reason"].clone(), calls)
+                    (text.to_string(), choice["matched_stop"].clone(), calls)
                 };
-                let case = format!("{stop} streamed={streamed}");
-                if called {
-                    assert_eq!(calls, 1, "{case}");
-                    assert_eq!(finish, "tool_calls", "{case}");
-                    // The text before the call is the parser's (it may hold some back).
-                    assert!(text.starts_with("Look: EN"), "{case}: {text:?}");
-                } else {
-                    assert_eq!(calls, 0, "{case}");
-                    assert_eq!(finish, "stop", "{case}");
-                    assert_eq!(text.trim(), content, "{case}");
+                let case =
+                    format!("{reply:?} stop {stop:?} {choice} streamed={streamed} step={step}");
+                match cut {
+                    Some(content) => {
+                        assert_eq!((text.trim(), calls), (content, 0), "{case}");
+                        assert_eq!(matched, stop, "{case}");
+                        // Ended at the stop, the call is dropped unmarked, which aborts it.
+                        assert_eq!(completed.load(Ordering::SeqCst), step == 0, "{case}");
+                    }
+                    None => {
+                        assert_eq!(matched, Value::Null, "{case}: {text:?}");
+                        assert_eq!(calls, usize::from(choice == "auto"), "{case}: {text:?}");
+                        assert!(completed.load(Ordering::SeqCst), "{case}");
+                    }
                 }
             }
         }
@@ -4505,7 +4530,7 @@ mod answer_stops_chat {
     use axum::body::to_bytes;
     use serde_json::Value;
 
-    use crate::protocols::chat::ChatCompletionRequest;
+    use crate::protocols::{chat::ChatCompletionRequest, common::StreamOptions};
     use crate::routers::prepare::response_context::{ProtocolRequest, ResponseContext};
     use crate::routers::prepare::stop_decoder_builder::create_stop_decoder;
     use crate::routers::render::{chat_aggregator, chat_streaming};
@@ -4521,6 +4546,7 @@ mod answer_stops_chat {
     const END_THINK: u32 = 504;
     const NO: u32 = 505;
     const TAIL: u32 = 506;
+    const OPEN_STOP: u32 = 507;
     const REPLY: [u32; 7] = [SAY, STOP, DOT, END_THINK, NO, STOP, TAIL];
 
     fn ctx(stream: bool) -> ResponseContext {
@@ -4531,6 +4557,7 @@ mod answer_stops_chat {
             ("</think>", END_THINK),
             ("<block>no", NO),
             ("tail", TAIL),
+            ("</bl", OPEN_STOP),
         ]));
         let stop_decoder = create_stop_decoder(&tokenizer, None, None, true, false);
         let req = ChatCompletionRequest {
@@ -4582,50 +4609,106 @@ mod answer_stops_chat {
         }
     }
 
-    #[tokio::test]
-    async fn a_streamed_reply_ends_at_the_answers_stop() {
-        let mut items: Vec<ScriptedItem> = REPLY
-            .iter()
-            .map(|&id| {
-                ScriptedItem::Ok(TokenChunk::Partial {
-                    token_ids: vec![id],
-                    logprobs: None,
-                })
-            })
-            .collect();
-        items.push(ScriptedItem::Ok(complete(
-            REPLY.to_vec(),
-            FinishReason::Stop,
-        )));
-        let (stream, completed, _dropped) = scripted_with_mark_completed(items);
-        let resp = chat_streaming::process(stream, ctx(true), "regular");
+    /// The streamed reply's text, the content cut at the stop, how it ended, its usage's
+    /// prompt and whether its call was marked completed (not aborted).
+    async fn streamed(ctx: ResponseContext, items: Vec<ScriptedItem>) -> Read {
+        let (stream, completed, _) = scripted_with_mark_completed(items);
+        let resp = chat_streaming::process(stream, ctx, "regular");
         let body = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
-        let (mut reasoning, mut content, mut finish, mut matched, mut prompt) =
-            (String::new(), String::new(), None, None, None);
+        let mut read = Read::default();
         for data in std::str::from_utf8(&body).unwrap().split("data: ") {
             let Ok(v) = serde_json::from_str::<Value>(data.trim()) else {
                 continue;
             };
             if let Some(choice) = v["choices"].get(0) {
                 let delta = &choice["delta"];
-                reasoning += delta["reasoning_content"].as_str().unwrap_or("");
-                content += delta["content"].as_str().unwrap_or("");
+                read.reasoning += delta["reasoning_content"].as_str().unwrap_or("");
+                read.content += delta["content"].as_str().unwrap_or("");
                 if !choice["finish_reason"].is_null() {
-                    finish = Some(choice["finish_reason"].clone());
-                    matched = Some(choice["matched_stop"].clone());
+                    read.finish = choice["finish_reason"].clone();
+                    read.matched = choice["matched_stop"].clone();
                 }
             }
             if !v["usage"].is_null() {
-                prompt = Some(v["usage"]["prompt_tokens"].clone());
+                read.usage = v["usage"].clone();
             }
         }
-        assert!(reasoning.contains("</block>"), "{reasoning:?}");
-        assert_eq!(content.trim(), "<block>no");
-        assert_eq!(finish, Some(Value::from("stop")));
-        assert_eq!(matched, Some(Value::from("</block>")));
-        assert!(prompt.is_none() || prompt == Some(Value::from(9)));
-        // Ended before the engine did: dropped unmarked, which aborts the call.
-        assert!(!completed.load(Ordering::SeqCst));
+        read.completed = completed.load(Ordering::SeqCst);
+        read
+    }
+
+    async fn unstreamed(ctx: ResponseContext, items: Vec<ScriptedItem>) -> Read {
+        let (stream, completed, _) = scripted_with_mark_completed(items);
+        let resp = chat_aggregator::process(stream, ctx).await;
+        let body = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let choice = &v["choices"][0];
+        let message = &choice["message"];
+        Read {
+            reasoning: message["reasoning_content"].as_str().unwrap_or("").into(),
+            content: message["content"].as_str().unwrap_or("").into(),
+            finish: choice["finish_reason"].clone(),
+            matched: choice["matched_stop"].clone(),
+            usage: v["usage"].clone(),
+            completed: completed.load(Ordering::SeqCst),
+        }
+    }
+
+    #[derive(Default)]
+    struct Read {
+        reasoning: String,
+        content: String,
+        finish: Value,
+        matched: Value,
+        usage: Value,
+        completed: bool,
+    }
+
+    /// One step a token, then the engine's end.
+    fn steps(ids: &[u32], finish_reason: FinishReason) -> Vec<ScriptedItem> {
+        let partial = |&id| {
+            ScriptedItem::Ok(TokenChunk::Partial {
+                token_ids: vec![id],
+                logprobs: None,
+            })
+        };
+        let mut items: Vec<ScriptedItem> = ids.iter().map(partial).collect();
+        items.push(ScriptedItem::Ok(complete(Vec::new(), finish_reason)));
+        items
+    }
+
+    #[tokio::test]
+    async fn a_streamed_reply_ends_at_the_answers_stop() {
+        let mut ctx = ctx(true);
+        let ProtocolRequest::Chat(req) = &ctx.original else {
+            unreachable!()
+        };
+        let mut req = (**req).clone();
+        req.stream_options = Some(StreamOptions {
+            include_usage: Some(true),
+        });
+        ctx.original = ProtocolRequest::Chat(Arc::new(req));
+        let read = streamed(ctx, steps(&REPLY, FinishReason::Stop)).await;
+        assert!(read.reasoning.contains("</block>"), "{:?}", read.reasoning);
+        assert_eq!(read.content.trim(), "<block>no");
+        assert_eq!(
+            (read.finish, read.matched),
+            ("stop".into(), "</block>".into())
+        );
+        // Ended before the engine did: the prompt's length, and dropped unmarked, which
+        // aborts the call.
+        assert_eq!(read.usage["prompt_tokens"], 9);
+        assert!(!read.completed);
+    }
+
+    /// The text held back for a stop that never comes goes out at the reply's end.
+    #[tokio::test]
+    async fn a_streamed_reply_its_stop_never_reaches_goes_out_whole() {
+        let reply = [SAY, STOP, DOT, END_THINK, NO, OPEN_STOP];
+        let read = streamed(ctx(true), steps(&reply, FinishReason::Stop)).await;
+        assert_eq!(read.content.trim(), "<block>no </bl");
+        assert_eq!((read.finish, read.matched), ("stop".into(), Value::Null));
+        assert!(read.completed);
     }
 
     #[tokio::test]
@@ -4634,19 +4717,35 @@ mod answer_stops_chat {
             REPLY.to_vec(),
             FinishReason::Length,
         ))];
-        let (stream, _, _) = scripted_with_mark_completed(items);
-        let resp = chat_aggregator::process(stream, ctx(false)).await;
-        let body = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
-        let v: Value = serde_json::from_slice(&body).unwrap();
-        let choice = &v["choices"][0];
-        let message = &choice["message"];
-        assert!(message["reasoning_content"]
-            .as_str()
-            .unwrap()
-            .contains("</block>"));
-        assert_eq!(message["content"].as_str().unwrap().trim(), "<block>no");
-        assert_eq!(choice["finish_reason"], "stop");
-        assert_eq!(choice["matched_stop"], "</block>");
+        let read = unstreamed(ctx(false), items).await;
+        assert!(read.reasoning.contains("</block>"), "{:?}", read.reasoning);
+        assert_eq!(read.content.trim(), "<block>no");
+        assert_eq!(
+            (read.finish, read.matched),
+            ("stop".into(), "</block>".into())
+        );
+    }
+
+    /// Unstreamed, the reply's tokens are read as they come: it ends at the answer's stop,
+    /// its call aborted there and its usage what it generated, as streamed.
+    #[tokio::test]
+    async fn an_unstreamed_reply_ends_at_the_answers_stop() {
+        let mut reply = REPLY.to_vec();
+        reply.extend([TAIL; 50]);
+        let read = unstreamed(ctx(false), steps(&reply, FinishReason::Length)).await;
+        assert_eq!(read.content.trim(), "<block>no");
+        assert_eq!(
+            (read.finish, read.matched),
+            ("stop".into(), "</block>".into())
+        );
+        assert_eq!(
+            (
+                read.usage["prompt_tokens"].clone(),
+                read.usage["completion_tokens"].clone()
+            ),
+            (9.into(), 6.into())
+        );
+        assert!(!read.completed);
     }
 
     #[tokio::test]
@@ -4657,11 +4756,35 @@ mod answer_stops_chat {
             REPLY.to_vec(),
             FinishReason::Stop,
         ))];
-        let (stream, _, _) = scripted_with_mark_completed(items);
-        let resp = chat_aggregator::process(stream, ctx).await;
-        let body = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
-        let v: Value = serde_json::from_slice(&body).unwrap();
-        let content = v["choices"][0]["message"]["content"].as_str().unwrap();
-        assert!(content.contains("tail"), "{content:?}");
+        let read = unstreamed(ctx, items).await;
+        assert!(read.content.contains("tail"), "{:?}", read.content);
+    }
+
+    /// A stop does not span a reasoning block in the answer (Kimi-K3 reopening its think
+    /// channel): the answer held before it goes out first.
+    #[tokio::test]
+    async fn a_stop_does_not_span_a_reasoning_block() {
+        use crate::tokenizer::huggingface::HuggingFaceTokenizer;
+
+        let dir =
+            test_mocks::tokenizer::byte_level_tokenizer_dir(&[], false, serde_json::json!({}));
+        let path = dir.path().join("tokenizer.json");
+        let tokenizer: Arc<dyn Tokenizer> =
+            Arc::new(HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap());
+        let reply = "a </bl<|open|>think<|sep|>r<|close|>think<|sep|>ock> b";
+        let ids = tokenizer.encode(reply, false).unwrap().token_ids().to_vec();
+        let mut ctx = ctx(true);
+        ctx.stop_decoder = create_stop_decoder(&tokenizer, None, None, true, false);
+        ctx.tokenizer = tokenizer;
+        let reasoning = test_mocks::reasoning_parser_factory();
+        crate::reasoning::register(&reasoning);
+        ctx.reasoning_parser_factory = Some(reasoning);
+        ctx.configured_reasoning_parser = Some("kimi_k3".to_string());
+        let read = streamed(ctx, steps(&ids, FinishReason::Stop)).await;
+        assert_eq!(
+            (read.content.as_str(), read.reasoning.as_str()),
+            ("a </block> b", "r")
+        );
+        assert_eq!(read.matched, Value::Null);
     }
 }

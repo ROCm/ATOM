@@ -384,7 +384,8 @@ python -m atom.entrypoints.openai_server --model <model> --server-port 8000 --gr
 ```
 
 atomesh renders and tokenizes each chat and sends ATOM token ids, the stop strings as
-token ids and the chat's structured-output fields; ATOM P/D pairs keep ATOM's relay or
+token ids (a chat's that its answer can show it reads on the answer itself, as ATOM's
+HTTP chat does) and the chat's structured-output fields; ATOM P/D pairs keep ATOM's relay or
 chunked KV transfer. Image, video, audio and embedding input is refused for ATOM
 workers, as is `/v1/responses`. Each request is one Generate call; with
 `--atom-grpc-session`, the requests to an instance share one Session stream instead,

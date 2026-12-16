@@ -23,7 +23,8 @@ pub struct ReplyDialect {
     /// (`ignore_eos`); read where stops are not cut.
     pub end_token_ids: Vec<u32>,
     /// The text is cut at the request's stops; else the worker ends where a stop's ids
-    /// match and returns all of it.
+    /// match and returns all of it, and a chat's stops its answer can show are read on the
+    /// answer by the router instead (`render::answer_stops`).
     pub cut_at_stops: bool,
     /// Special tokens are skipped whatever the request asks.
     pub force_skip_special: bool,

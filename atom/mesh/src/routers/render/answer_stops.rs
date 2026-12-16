@@ -5,7 +5,14 @@
 //! reply as ATOM's servers do (`ReplyDialect::cut_at_stops` off) it takes the stops a decoded
 //! answer can show off the request (`answer_side`) and reads them here.
 
-use crate::tokenizer::traits::Tokenizer;
+use crate::{
+    protocols::common::Tool,
+    tokenizer::traits::Tokenizer,
+    tool_parser::{
+        registry::{check_tool_parser_availability, get_tool_parser},
+        ParserFactory as ToolParserFactory,
+    },
+};
 
 /// The stops of `stops` the answer's text can show, and those it cannot, which stay with the
 /// engine: decoding skips special tokens, so a stop holding one never appears in the text
@@ -29,78 +36,124 @@ pub(crate) fn answer_side(
         .partition(shows)
 }
 
-/// The answer's text through the stops: the stop that ends first cuts it at its start, as a
-/// generation would have stopped there whatever the chunking; the last characters that could
-/// still begin one are held until they cannot.
+/// Where the answer's text ends for the stops: the openers of the tool parser that reads the
+/// reply (`ToolParser::call_openers`), where the chat declares tools, as ATOM's chat takes
+/// them from the parser it runs (`_tool_parser_for_request`).
+pub(crate) async fn tool_openers(
+    tools: &Option<Vec<Tool>>,
+    factory: Option<&ToolParserFactory>,
+    configured: Option<&str>,
+    model: &str,
+) -> Vec<String> {
+    match factory {
+        Some(factory)
+            if tools.as_ref().is_some_and(|tools| !tools.is_empty())
+                && check_tool_parser_availability(factory, configured, model) =>
+        {
+            let parser = get_tool_parser(factory, configured, model);
+            let openers = parser.lock().await.call_openers();
+            openers
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The answer's text through the stops (`ReasoningFilter._decide`): the stop that ends first
+/// cuts it at its start, as a generation would have stopped there whatever the chunking. A
+/// stop counts only if it ends before a tool call's opener begins, and none is read past one;
+/// the last characters that could still begin a stop or an opener are held until they cannot.
 #[derive(Debug, Default)]
 pub(crate) struct AnswerStops {
     stops: Vec<String>,
+    openers: Vec<String>,
     held: String,
     /// The stop that cut the answer.
     pub matched: Option<String>,
 }
 
 impl AnswerStops {
-    pub(crate) fn new(stops: &[String]) -> Self {
+    /// `openers`: the tool parser's (`ToolParser::call_openers`), where the request has tools.
+    pub(crate) fn new(stops: &[String], openers: Vec<String>) -> Self {
         Self {
             stops: stops.iter().filter(|s| !s.is_empty()).cloned().collect(),
+            openers,
             ..Self::default()
         }
     }
 
-    /// Reads stops at all: some were asked for and none has cut yet.
-    pub(crate) fn active(&self) -> bool {
+    /// Still reads stops: some were asked for, no opener has come and none has cut.
+    pub(crate) fn reads(&self) -> bool {
         !self.stops.is_empty() && self.matched.is_none()
-    }
-
-    /// No stop is read past here (a tool call has begun): what is held goes out.
-    pub(crate) fn end(&mut self) -> String {
-        self.stops.clear();
-        std::mem::take(&mut self.held)
     }
 
     /// The text of `piece` that can go out now.
     pub(crate) fn feed(&mut self, piece: &str) -> String {
-        if !self.active() {
-            return if self.matched.is_some() {
-                String::new()
-            } else {
-                piece.to_string()
-            };
+        if self.matched.is_some() {
+            return String::new();
         }
-        let text = std::mem::take(&mut self.held) + piece;
-        let first = self
-            .stops
-            .iter()
+        if self.stops.is_empty() {
+            return piece.to_string();
+        }
+        self.held.push_str(piece);
+        self.decide(false)
+    }
+
+    /// The end of the answer, or of a part of it a reasoning block follows: what is held
+    /// could begin no stop or opener any more.
+    pub(crate) fn flush(&mut self) -> String {
+        if self.held.is_empty() {
+            return String::new();
+        }
+        self.decide(true)
+    }
+
+    fn decide(&mut self, last: bool) -> String {
+        let text = std::mem::take(&mut self.held);
+        let call = (self.openers.iter())
+            .filter_map(|opener| text.find(opener.as_str()))
+            .min();
+        let mut lim = call.unwrap_or(text.len());
+        if call.is_none() && !last {
+            lim -= opener_prefix_len(&text, &self.openers);
+        }
+        let first = (self.stops.iter())
             .filter_map(|stop| {
                 text.find(stop.as_str())
                     .map(|at| (at + stop.len(), at, stop))
             })
+            .filter(|(end, _, _)| *end <= lim)
             .min();
         if let Some((_, at, stop)) = first {
             self.matched = Some(stop.clone());
             return text[..at].to_string();
         }
+        if call.is_some() {
+            self.stops.clear(); // the tool parser's from here
+        }
+        if call.is_some() || last {
+            return text;
+        }
+        // The last characters that could begin a stop, the longest one's length less one.
         let longest = self
             .stops
             .iter()
             .map(|s| s.chars().count())
             .max()
-            .unwrap_or(1);
-        let keep = text
-            .char_indices()
-            .rev()
-            .nth(longest.saturating_sub(2))
-            .map_or(0, |(at, _)| at);
-        let keep = if longest > 1 { keep } else { text.len() };
+            .unwrap_or(0);
+        let keep = match longest.checked_sub(2) {
+            None => lim,
+            Some(back) => (text[..lim].char_indices().rev().nth(back)).map_or(0, |(at, _)| at),
+        };
         self.held = text[keep..].to_string();
         text[..keep].to_string()
     }
+}
 
-    /// The end of the answer: what is held could begin no stop.
-    pub(crate) fn flush(&mut self) -> String {
-        std::mem::take(&mut self.held)
-    }
+/// The longest end of `text` that begins one of `openers` without being it.
+fn opener_prefix_len(text: &str, openers: &[String]) -> usize {
+    (text.char_indices().map(|(at, _)| &text[at..]))
+        .find(|end| (openers.iter()).any(|o| o.len() > end.len() && o.starts_with(end)))
+        .map_or(0, str::len)
 }
 
 #[cfg(test)]
@@ -109,7 +162,7 @@ mod tests {
 
     fn read(stops: &[&str], chunks: &[&str]) -> (String, Option<String>) {
         let stops: Vec<String> = stops.iter().map(|s| s.to_string()).collect();
-        let mut cut = AnswerStops::new(&stops);
+        let mut cut = AnswerStops::new(&stops, Vec::new());
         let mut out: String = chunks.iter().map(|c| cut.feed(c)).collect();
         out += &cut.flush();
         (out, cut.matched)
@@ -154,11 +207,43 @@ mod tests {
     }
 
     #[test]
-    fn after_the_end_no_stop_is_read() {
-        let mut cut = AnswerStops::new(&["<".to_string()]);
-        assert_eq!(cut.feed("a"), "a");
-        assert_eq!(cut.end(), "");
-        assert_eq!(cut.feed("<tool_call>"), "<tool_call>");
-        assert_eq!(cut.matched, None);
+    fn a_stop_counts_only_before_a_tool_call() {
+        let opened = |stops: &[&str], chunks: &[&str]| {
+            let stops: Vec<String> = stops.iter().map(|s| s.to_string()).collect();
+            let mut cut = AnswerStops::new(&stops, vec!["<tool_call>".to_string()]);
+            let mut out: String = chunks.iter().map(|c| cut.feed(c)).collect();
+            out += &cut.flush();
+            (out, cut.matched)
+        };
+        let call = "<tool_call>{\"city\": \"Paris\"}</tool_call>";
+        // Before the opener a stop cuts, the call with it, whatever the chunking.
+        for chunks in [&["Look: END ", call][..], &[&format!("Look: END {call}")]] {
+            assert_eq!(
+                opened(&["END"], chunks),
+                ("Look: ".into(), Some("END".into()))
+            );
+        }
+        // Past it none is read; one reaching into it is not either.
+        let whole = format!("Look: {call} after");
+        for stop in ["Paris", "after", ": <", "<"] {
+            for chunks in [
+                &[
+                    "Look: <tool",
+                    "_call>{\"city\": \"Paris\"}</tool_call> after",
+                ][..],
+                &[&whole],
+            ] {
+                assert_eq!(
+                    opened(&[stop], chunks),
+                    (whole.clone(), None),
+                    "{stop} {chunks:?}"
+                );
+            }
+        }
+        // A held opener's beginning that ends the answer is answer text.
+        assert_eq!(
+            opened(&["<"], &["Done <"]),
+            ("Done ".into(), Some("<".into()))
+        );
     }
 }

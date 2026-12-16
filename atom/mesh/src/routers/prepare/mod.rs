@@ -254,6 +254,9 @@ pub fn prepare_chat_with(
         let (answer, engine) = answer_side(stops, &*tokenizer);
         answer_stops = answer;
         payload.stop.stop = (!engine.is_empty()).then_some(StringOrArray::Array(engine));
+        // Its tokens as they come, so that an unstreamed reply ends at its answer's stop
+        // (`chat_aggregator::read_to_answer_stop`); n above 1 is answered whole.
+        payload.stream |= !answer_stops.is_empty() && payload.sampling.n <= 1;
     }
 
     let created = std::time::SystemTime::now()

@@ -491,6 +491,10 @@ impl ToolParser for DsmlParser {
         text.contains(self.block_open.as_str())
     }
 
+    fn call_openers(&self) -> Vec<String> {
+        vec![self.block_open.clone()]
+    }
+
     fn get_unstreamed_tool_args(&self) -> Option<Vec<ToolCallItem>> {
         helpers::get_unstreamed_args(&self.prev_tool_call_arr, &self.streamed_args_for_tool)
     }
