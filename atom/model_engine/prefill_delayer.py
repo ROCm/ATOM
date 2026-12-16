@@ -232,6 +232,15 @@ def _ema(avg: float, sample: float) -> float:
 # the throughput optimum falls below the floor, so such a backlog runs at the
 # floor's cadence and the product rule only stretches the cycle where that
 # buys interactivity.
+# Where the floor's cadence admits less prefill work than the load brings
+# (a single TP engine whose prompts miss the cache: MiniMax-M3.1 TP4 at c128,
+# a 32K pass ~200 ms against 39 decode steps of ~8-14 ms), a sustained backlog
+# never drains at the floor: the queue grows until every closed-loop client
+# waits, and throughput falls to the floor's admission rate (c128: 56K against
+# 128K tok/s/GPU with the interval policy, TTFT p50 58 s).
+# ATOM_PREFILL_ADAPTIVE_BACKLOG_NO_FLOOR=1 (backlog_no_floor) lets the
+# throughput rule decide a sustained backlog's cycle alone: the floor then
+# bounds only the product rule. Off by default (the floor binds both).
 #
 # Lockstep: every term of the rule is a reduced (group) value, so every rank
 # decides alike; no rank-local estimate enters the decision (one that did
@@ -535,6 +544,7 @@ class PrefillDelayer:
         "_stat_hold_decode_interval",
         "_stat_log_every",
         "admit_policy",
+        "backlog_no_floor",
         "cpu_group",
         "dp_size",
         "kv_high_watermark",
@@ -567,6 +577,7 @@ class PrefillDelayer:
         cost_gate: bool = False,
         clock=time.perf_counter,
         admit_policy: str = "interval",
+        backlog_no_floor: bool = False,
     ):
         if dp_size > 1 and cpu_group is None:
             raise ValueError("Cross-DP prefill coalescing requires a CPU group")
@@ -624,6 +635,9 @@ class PrefillDelayer:
             )
             prefill_decode_interval = 0
         self.prefill_decode_interval = prefill_decode_interval
+        # adaptive only: a sustained backlog's cycle is the throughput rule's
+        # alone, not held to _FLOOR_TICKS (module-level comment)
+        self.backlog_no_floor = bool(backlog_no_floor) and admit_policy == "adaptive"
         # Initial ramp: while admission's own probe on every rank counts a fresh
         # request into a free seq slot and fills target_fill of a prefill chunk
         # (or the batch budget cannot take the next request; partials alone never
@@ -779,6 +793,7 @@ class PrefillDelayer:
             f"prefill_decode_interval={prefill_decode_interval} "
             f"cost_gate={self._cost_gate} "
             f"admit_policy={admit_policy!r}"
+            + (" backlog_no_floor=True" if self.backlog_no_floor else "")
         )
 
     @staticmethod
@@ -1409,7 +1424,8 @@ class PrefillDelayer:
         - sustained backlog (this pass and the one before left waiting
           requests behind): admission capacity binds, so FIRE once
           sum_t W_t*T_d >= C*B -- every held decision costs each waiting
-          request a whole decode step (the throughput rule);
+          request a whole decode step (the throughput rule); with
+          backlog_no_floor the floor does not hold this rule back;
         - otherwise FIRE once sum_t W_t*T0 >= C*(B + W) (the product rule)."""
         at = self._adapt_at
         w_eff, t0_sum, c_sum, fitted, backlog_n, td_sum = reduced[
@@ -1427,10 +1443,12 @@ class PrefillDelayer:
         c = c_sum / fitted
         self._adapt_regret += w_eff * t0
         self._adapt_regret_td += w_eff * td_sum / fitted
-        if self._hold_ticks + 1 < _FLOOR_TICKS:
+        sustained_backlog = backlog_n > 0 and self._adapt_backlog_prev
+        floored = not (sustained_backlog and self.backlog_no_floor)
+        if floored and self._hold_ticks + 1 < _FLOOR_TICKS:
             self._adapt_thr_last = (t0, c, 0.0, g_running_dec)
             return self._adapt_hold(g_pending)
-        if backlog_n > 0 and self._adapt_backlog_prev:
+        if sustained_backlog:
             thr = c * g_running_dec
             self._adapt_thr_last = (t0, c, thr, g_running_dec)
             if self._adapt_regret_td >= thr:

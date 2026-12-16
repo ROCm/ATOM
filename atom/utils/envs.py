@@ -2194,6 +2194,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # once the group has no decode. A release whose forward also decodes (mixed
     # batching) arms no interval, as no mixed forward does: intended.
     "ATOM_PREFILL_INITIAL_RAMP": lambda: _flag_env("ATOM_PREFILL_INITIAL_RAMP"),
+    # --prefill-admit-policy adaptive only (off by default, "1" enables): under a
+    # sustained backlog the throughput rule alone decides the cycle, without the
+    # 40-decision floor; the floor then bounds only the product rule
+    # (`PrefillDelayer._adapt_decide`, the module-level comment of
+    # prefill_delayer.py).
+    "ATOM_PREFILL_ADAPTIVE_BACKLOG_NO_FLOOR": lambda: _flag_env(
+        "ATOM_PREFILL_ADAPTIVE_BACKLOG_NO_FLOOR"
+    ),
     # Order of the waiting queue at prefill admission (`Scheduler._order_waiting`).
     # "fcfs": arrival order. "cached_first": the fewest prompt tokens left to
     # compute (prompt minus the HBM prefix hit or the offload tier's known
