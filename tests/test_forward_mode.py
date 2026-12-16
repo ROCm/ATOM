@@ -87,7 +87,7 @@ def _fake_sync(
     peer_bs,
     peer_prefill=False,
     peer_needs_eager=False,
-    peer_mixed=False,
+    peer_graph_eligible=True,
 ):
     """One peer rank differing from ours, without a real DP group."""
     import atom.utils.tbo.ubatching as ub
@@ -96,7 +96,7 @@ def _fake_sync(
         out_list[0].copy_(local)
         peer = local.clone()
         peer[0], peer[1] = peer_tokens, peer_bs
-        peer[2] = 1 if peer_prefill else 0
+        peer[2] = (1 if peer_graph_eligible else 2) if peer_prefill else 0
         peer[3] = 1 if peer_needs_eager else 0
         out_list[1].copy_(peer)
 
@@ -113,6 +113,7 @@ def _fake_sync(
         ("mixed", "decode", True, False),
         ("decode", "mixed", True, False),
         ("idle", "mixed", True, False),
+        ("idle", "prefill", False, False),
     ],
 )
 def test_native_mixed_graph_across_dp(
@@ -128,14 +129,14 @@ def test_native_mixed_graph_across_dp(
         monkeypatch,
         peer_bs=2,
         peer_tokens=2 if peer == "decode" else 10,
-        peer_prefill=peer == "prefill",
-        peer_mixed=peer == "mixed",
+        peer_prefill=peer != "decode",
+        peer_graph_eligible=peer == "mixed",
     )
     with mock.patch.object(TokenGraph, "bucket", return_value=16):
         mode = _decide(
             _batch(seqs=seqs, tokens=tokens, prefill_tokens=prompts),
             dp_size=2,
-            token_graph_mixed_only=True,
+            prefill_graph_eligible=local == "mixed",
         )
     assert mode.prefill_token_graph is expected_token
     assert mode.use_cudagraph is expected_request
@@ -595,6 +596,7 @@ def _graph_sync(across, prefill, tbo=False, eager=False):
         tbo_collective_active=tbo,
         ub_tokens_across_dp=None,
         prefill_across_dp=tuple(bool(p) for p in prefill),
+        any_rank_can_start_prefill_graph=any(prefill),
     )
 
 

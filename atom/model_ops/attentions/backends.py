@@ -120,10 +120,12 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
     #: The builder holding the per-request state when this one does not: a
     #: draft's, set by `ModelRunner` once every builder exists.
     state_owner = None
+    # Whether TR_HYBRID should record token graphs for the decode phase.
+    supports_decode_token_graph = True
 
-    def recapture_block_reason(self) -> str | None:
-        """Return a reason if this builder's state cannot be recaptured in place."""
-        return None
+    def can_start_prefill_graph(self, batch: ScheduledBatch) -> bool:
+        """Whether this prefill can select a token bucket for its DP group."""
+        return True
 
     @abstractmethod
     def __init__(self, block_size: int) -> None:

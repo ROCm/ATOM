@@ -174,7 +174,7 @@ def test_sp_token_graphs_are_bucketed_by_step_rows(monkeypatch, load, model_runn
 def test_token_buckets_match_on_peers_with_different_free_memory(
     monkeypatch, model_runner, prefill, axis
 ):
-    free_bytes = [40 << 30, 7 << 30]
+    free_bytes = [40 << 30, (15 << 30) // 2]
     for name in ("tp", "dp", "pcp"):
         size = len(free_bytes) if name == axis else 1
         group = SimpleNamespace(
@@ -217,6 +217,58 @@ def test_token_buckets_match_on_peers_with_different_free_memory(
 
     assert kept == [[512, 256], [512, 256]]
     assert reductions == [axis] * 6
+
+
+@pytest.mark.parametrize("prefill", [True, False])
+def test_token_bucket_checks_free_bytes_at_the_threshold(
+    model_runner, monkeypatch, prefill
+):
+    group = SimpleNamespace(ranks=[0])
+    for name in ("tp", "dp", "pcp"):
+        monkeypatch.setattr(model_runner, f"get_{name}_group", lambda: group)
+    runner = SimpleNamespace(
+        rank=0,
+        config=SimpleNamespace(
+            parallel_config=SimpleNamespace(data_parallel_size=1),
+            hf_config=SimpleNamespace(hidden_size=4096),
+        ),
+    )
+    rows = 256
+    need = 600 * 4096 * rows * 5 // 4 + (4 << 30)
+    for free in (need - 1, need):
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (free, 80 << 30))
+        assert model_runner.ModelRunner._skip_token_bucket(
+            runner, rows, prefill=prefill
+        ) is (free < need)
+
+
+def test_prefill_capture_only_warms_and_records_admitted_buckets(
+    monkeypatch, model_runner
+):
+    votes, forwards, widths = [], [], []
+
+    def skip(rows, *, prefill):
+        votes.append((rows, prefill))
+        return rows > 256
+
+    runner = SimpleNamespace(
+        rank=1,
+        attn_metadata_builder=SimpleNamespace(
+            supports_decode_token_graph=False,
+            build_for_token_graph_capture=lambda rows: (rows,),
+        ),
+        _prefill_token_graph_sizes=lambda: [1024, 256],
+        _skip_token_bucket=skip,
+        running_tokens_per_dp_rank=SimpleNamespace(fill=widths.append),
+        _build_capture=lambda build, rows: build(rows),
+        _run_capture_prefill=lambda rows, mode: forwards.append((rows, mode)),
+    )
+    monkeypatch.setattr(model_runner, "sp_local_len", lambda rows: rows)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    model_runner.ModelRunner._record_tr_graphs(runner)
+    assert votes == [(1024, True), (256, True)]
+    assert widths == [256]
+    assert forwards == [(256, None), (256, "record")]
 
 
 def test_simulated_tp_on_one_gpu_uses_local_memory(monkeypatch, model_runner):

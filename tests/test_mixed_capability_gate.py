@@ -376,6 +376,7 @@ def test_v4_mixed_accepts_graph_modes_and_advertises_token_buckets(mode, buckets
     cfg = _FakeConfig(hf=_v4_hf(), cudagraph_mode=CUDAGraphMode[mode])
     cfg._validate_mixed_prefill_decode()
     with atom_without_aiter():
+        from atom.model_engine.model_runner import ModelRunner
         from atom.model_ops.attentions.deepseek_v4_attn import (
             DeepseekV4AttentionMetadataBuilder,
         )
@@ -383,10 +384,19 @@ def test_v4_mixed_accepts_graph_modes_and_advertises_token_buckets(mode, buckets
         builder = DeepseekV4AttentionMetadataBuilder.__new__(
             DeepseekV4AttentionMetadataBuilder
         )
-        builder.model_runner = SimpleNamespace(config=cfg)
+        runner = SimpleNamespace(
+            config=cfg, enforce_eager=False, attn_metadata_builder=builder
+        )
+        builder.model_runner = runner
         assert builder.supports_token_graph is buckets
+        assert not builder.supports_decode_token_graph
+        assert not ModelRunner._tr_hybrid_active(runner)
+        assert builder.can_start_prefill_graph(SimpleNamespace(is_mixed=True))
+        assert not builder.can_start_prefill_graph(SimpleNamespace(is_mixed=False))
         cfg.enable_mixed_prefill_decode = False
         assert not builder.supports_token_graph
+        assert builder.supports_decode_token_graph
+        assert ModelRunner._tr_hybrid_active(runner) is buckets
 
 
 def test_mixed_rejects_eplb_until_loads_can_exclude_decode_rows():
