@@ -540,8 +540,8 @@ loads on <code class="docutils literal notranslate"><span class="pre">install_al
 </thead>
 <tbody>
 <tr class="row-even"><td><p><strong>SOURCE</strong></p></td>
-<td class="text-right"><p>21</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">source/dsv4.py</span></code> (12), <code class="docutils literal notranslate"><span class="pre">source/rocm.py</span></code> (2), <code class="docutils literal notranslate"><span class="pre">source/llama.py</span></code> (3), <code class="docutils literal notranslate"><span class="pre">source/llama_lora.py</span></code> (4)</p></td>
+<td class="text-right"><p>22</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">source/dsv4.py</span></code> (13), <code class="docutils literal notranslate"><span class="pre">source/rocm.py</span></code> (2), <code class="docutils literal notranslate"><span class="pre">source/llama.py</span></code> (3), <code class="docutils literal notranslate"><span class="pre">source/llama_lora.py</span></code> (4)</p></td>
 </tr>
 <tr class="row-odd"><td><p><strong>IMPORT</strong></p></td>
 <td class="text-right"><p>20</p></td>
@@ -564,7 +564,7 @@ loads on <code class="docutils literal notranslate"><span class="pre">install_al
 <td><p><code class="docutils literal notranslate"><span class="pre">training/megatron_hooks.py</span></code></p></td>
 </tr>
 <tr class="row-even"><td><p><strong>Total</strong></p></td>
-<td class="text-right"><p><strong>66</strong></p></td>
+<td class="text-right"><p><strong>67</strong></p></td>
 <td><p></p></td>
 </tr>
 </tbody>
@@ -762,19 +762,25 @@ Applied by: <code class="docutils literal notranslate"><span class="pre">prepare
 <td><p>—</p></td>
 <td><p>mHC expand/collapse hooks in TransformerBlock</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">dsv4_transformer_layer</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">dsv4_mtp</span></code></p></td>
+<td><p>dsv4, hc, megatron</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">dsv4_transformer_block</span></code></p></td>
+<td><p>—</p></td>
+<td><p>Pass the decoder’s mHC state to the DSV4 MTP layer</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">dsv4_transformer_layer</span></code></p></td>
 <td><p>dsv4, hc, megatron</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">dsv4_transformer_config</span></code></p></td>
 <td><p>—</p></td>
 <td><p>Per-layer HC params; mHC pre/post around attention and MLP</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">dsv4_eav_specs</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">dsv4_eav_specs</span></code></p></td>
 <td><p>dsv4, attention, megatron</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">dsv4_transformer_config</span></code></p></td>
 <td><p>—</p></td>
 <td><p>Add <code class="docutils literal notranslate"><span class="pre">dsv4</span></code> branch to experimental attention variant specs</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">tp_layers_condition_init</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">tp_layers_condition_init</span></code></p></td>
 <td><p>dsv4, tp, megatron, rocm</p></td>
 <td><p>—</p></td>
 <td><p>—</p></td>
