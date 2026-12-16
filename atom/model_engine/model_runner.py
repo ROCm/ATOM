@@ -406,7 +406,15 @@ class tokenIDProcessor:
         if not cpu_tensor_handle:
             return torch.empty(0, dtype=torch.int32, device="cpu")
         cpu_tensor, copy_done, _ = cpu_tensor_handle[0]
-        copy_done.synchronize()
+        if req_trace.ON:
+            waited = time.perf_counter()
+            copy_done.synchronize()
+            # The host's wait on the GPU for the previous step's ids.
+            self._rt_wait_ms = getattr(self, "_rt_wait_ms", 0.0) + (
+                (time.perf_counter() - waited) * 1e3
+            )
+        else:
+            copy_done.synchronize()
         # Pop only after the wait: the pop drops the GPU sources, and the
         # allocator may reuse them once the copy has completed.
         cpu_tensor_handle.pop(0)
@@ -4689,7 +4697,9 @@ class ModelRunner:
                 run=(rt_run - rt_prep) * 1e3,
                 draft=(rt_draft - rt_run) * 1e3,
                 post=(time.perf_counter() - rt_draft) * 1e3,
+                wait=getattr(self, "_rt_wait_ms", 0.0),
             )
+            self._rt_wait_ms = 0.0
         return fwd_output
 
     def _take_prev_output(self) -> ScheduledBatchOutput | None:
