@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+// Copyright (c) 2026 ATOM Project Contributors
 // gfx942 delayed mHC seam for prefill-sized row counts, the HIP half of mhc_rows_gfx942.py. Based on an unpublished
 // AMD gfx942 kernel by a co-author of this change: one wave per row reads 1 KB contiguous per instruction, where the
 // split-K Triton seam reads 64-128 B per row per instruction.

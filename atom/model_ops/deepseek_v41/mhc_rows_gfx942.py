@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """gfx942 delayed mHC seam for prefill row counts (off: ATOM_DSV41_MHC_ROWS=0
 or ATOM_DSV41_MHC_BACKEND=triton).
 

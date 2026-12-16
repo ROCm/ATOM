@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The gfx942 rows seam (mhc_rows_gfx942.py) on CPU with the kernels stubbed:
 when it applies, that v41_mhc_pre_delayed hands it the seam, the hi/lo split
 after an in-place weight update, and the private code-object cache. Its outputs

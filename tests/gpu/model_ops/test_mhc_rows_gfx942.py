@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The gfx942 rows seam (mhc_rows_gfx942.py) against the Triton seam on a gfx942
 GPU, at the model's hidden size: as built, after an in-place weight update
 (eager and on a replayed CUDA graph), and on two devices in one process."""
