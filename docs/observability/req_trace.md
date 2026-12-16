@@ -65,6 +65,8 @@ One JSON object per line:
 | `p_wreq` (`chunked`) | P KV worker (write listener) | P received D's write request |
 | `p_sent` | P KV worker / send process | every write of the transfer finished |
 | `step` (`dur`, `n_pre`, `tok_pre`, `n_dec`, `tok`, `waiting`, `running`, `inflight`) | engine core (every PP stage) | one forward call and its duration |
+| `stepx` (`sched`, `conn`, `poll`, `post`, `sync`) | engine core, after a step's postprocess | host ms of the step outside the forward call: `schedule()`, the connector RPC, the KV progress poll, postprocess + output, and the DP state sync before it |
+| `rfwd` (`rank`, `rows`, `prep`, `run`, `draft`, `post`) | model runner worker | host ms inside the runner's forward: inputs, model launch / graph replay, draft K/V, head + sampling + verify + propose + output hand-off (waits on the GPU) |
 | `core_gap` / `mgr_gap` / `http_gap` (`gap`) | engine core output / API process receive / SSE frame | a request's consecutive stream outputs at that layer were `gap` s apart (>= `ATOM_REQ_TRACE_GAP_MS`) |
 | `outs` (`core`, `mgr`, `http`) | each process, every flush | stream outputs seen per layer since the last record |
 

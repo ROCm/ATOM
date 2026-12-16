@@ -152,6 +152,7 @@ from atom.model_ops.verify_ids import IdVerifiers
 from atom.models.registry import mono_decode_installers
 from atom.mono.lm_head.serves import deployment_refusal as mono_head_refusal
 from atom.mono.runtime.step_override import StepOverrideModel
+from atom.observability import req_trace
 from atom.sampling_params import RequiredChannel
 from atom.spec_decode.drafter import Drafter
 from atom.spec_decode.pp_aux_relay import PPAuxRelay
@@ -4567,6 +4568,7 @@ class ModelRunner:
         # buffers. Excluding them here leaves no event between a dummy and the
         # following real forward, allowing that real forward's CPU writes to
         # race the dummy's still-pending H2D copies.
+        rt = time.perf_counter() if req_trace.ON else 0.0
         self._advance_forward_vars()
         self._gate_staging_reuse()
         (
@@ -4581,7 +4583,11 @@ class ModelRunner:
         prepare_token_constraints(
             self, batch, get_forward_context().spec_decode_metadata
         )
+        if rt:
+            rt_prep = time.perf_counter()
         hidden_states = self.run_model(input_ids, batch)
+        if rt:
+            rt_run = time.perf_counter()
         # The status this step deferred (`prepare_model`), after the launch.
         if self.spec_status_deferred:
             self.tokenID_processor.take_deferred_spec_status()
@@ -4654,6 +4660,8 @@ class ModelRunner:
                 draft_token_ids=None,
             )
 
+        if rt:
+            rt_draft = time.perf_counter()
         fwd_output = self.postprocess(
             batch,
             temperatures,
@@ -4668,6 +4676,20 @@ class ModelRunner:
         reset_forward_context()
         self._record_forward_vars_event()
         self._record_kv_cache_ready(batch)
+        if rt:
+            # Host time of the runner's forward, in ms: inputs, the model's
+            # launch (or graph replay), the draft K/V, and head + sampling +
+            # verify + propose + the output hand-off (it waits on the GPU).
+            req_trace.ev_seq_id(
+                None,
+                "rfwd",
+                rank=self.rank,
+                rows=int(batch.total_seqs_num),
+                prep=(rt_prep - rt) * 1e3,
+                run=(rt_run - rt_prep) * 1e3,
+                draft=(rt_draft - rt_run) * 1e3,
+                post=(time.perf_counter() - rt_draft) * 1e3,
+            )
         return fwd_output
 
     def _take_prev_output(self) -> ScheduledBatchOutput | None:

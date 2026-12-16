@@ -791,7 +791,10 @@ class EngineCore:
             self._wake_event.clear()
         for hook in self.step_hooks:
             hook.before_schedule()
+        rt = time.monotonic() if req_trace.ON else 0.0
         result = self.scheduler.schedule()
+        if rt:
+            rt_sched = time.monotonic()
 
         # Surface admit-rejected seqs (those `_unschedulable_reason` flags in
         # the scheduler) through the same finished-seq path as normal seqs.
@@ -821,6 +824,8 @@ class EngineCore:
             self.runner_mgr.call_func(
                 "process_kvconnector_output", scheduled_batch.connector_meta_output
             )
+        if rt:
+            rt_conn = time.monotonic()
 
         # Run the model forward pass if there are actual sequences
         has_seqs = len(scheduled_batch.req_ids) > 0
@@ -854,7 +859,11 @@ class EngineCore:
                 )
 
         # Aggregate KV transfer status from all workers (only when PD disaggregation is active)
+        if rt:
+            rt_fwd = time.monotonic()
         kv_progress = self._poll_kv_transfer_progress()
+        if rt:
+            rt_poll = time.monotonic()
 
         if not has_seqs:
             logger.debug("%s: Empty scheduled batch, skipping postprocess", self.label)
@@ -865,6 +874,18 @@ class EngineCore:
             return False
 
         self._postprocess(seqs.values(), fwd_out, scheduled_batch)
+        if rt:
+            # Host time of this step outside the forward call, in ms.
+            req_trace.ev_seq_id(
+                None,
+                "stepx",
+                sched=(rt_sched - rt) * 1e3,
+                conn=(rt_conn - rt_sched) * 1e3,
+                poll=(rt_poll - rt_fwd) * 1e3,
+                post=(time.monotonic() - rt_poll) * 1e3,
+                sync=getattr(self, "_rt_sync_ms", 0.0),
+            )
+            self._rt_sync_ms = 0.0
         return True
 
     def _wait_for_kv_progress(self) -> None:
@@ -1468,6 +1489,7 @@ class DPEngineCoreProc(EngineCore):
                         local_hidden = (
                             not local_unfinished and not self.scheduler.is_finished()
                         )
+                    rt_sync = time.monotonic() if req_trace.ON else 0.0
                     (
                         global_has_unfinished,
                         global_shutdown,
@@ -1476,6 +1498,8 @@ class DPEngineCoreProc(EngineCore):
                     ) = self._sync_dp_state(
                         local_unfinished, shutdown, local_held, local_hidden
                     )
+                    if req_trace.ON:
+                        self._rt_sync_ms = (time.monotonic() - rt_sync) * 1e3
                     if gate is not None:
                         gate.synced(global_has_unfinished, global_shutdown, global_held)
                     if command_due:

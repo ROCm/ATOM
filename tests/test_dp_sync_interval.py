@@ -203,6 +203,7 @@ def _run(
                 info=lambda *a: None, warning=lambda *a: None, exception=lambda *a: None
             ),
             "tracing": SimpleNamespace(shutdown=lambda: None),
+            "req_trace": SimpleNamespace(ON=False),
             # `EngineCore.hold_round` is a sleep: an event here.
             "super": lambda e=engine: SimpleNamespace(
                 hold_round=lambda: e.events.append(("held", e.tick))
