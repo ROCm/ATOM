@@ -589,6 +589,22 @@ def _csa_num_splits(tokens: int, head_blocks: int, avg_keys: float) -> int:
     return next((s for s in _SPLIT_COUNTS if s <= min(want, cap)), 1)
 
 
+def _csa_combine_config(tokens, heads, splits, dtype, prefix_slots, extend_slots):
+    """Use 128 instead of eight combine programs per MI308X TP4 decode row."""
+    if (
+        1 <= tokens <= 8
+        and heads == 16
+        and splits == 20
+        and dtype == torch.bfloat16
+        and prefix_slots == tokens * 512
+        and extend_slots == tokens * 128
+        and _cu_count() == 80
+        and get_gfx() == "gfx942"
+    ):
+        return 1, 1
+    return _BLOCK_H, 2
+
+
 def _sparse_attn_v4_paged_2src_triton(
     q: torch.Tensor,
     unified_kv: torch.Tensor,
@@ -694,8 +710,16 @@ def _sparse_attn_v4_paged_2src_triton(
             num_warps=num_warps,
             num_stages=num_stages,
         )
+        combine_heads, combine_warps = _csa_combine_config(
+            T,
+            H,
+            num_splits,
+            q.dtype,
+            kv_indices_prefix.numel(),
+            kv_indices_extend.numel(),
+        )
         _sparse_attn_v4_split_combine_kernel[
-            (T, head_blocks, triton.cdiv(block_d, _COMBINE_BLOCK_DC))
+            (T, triton.cdiv(H, combine_heads), triton.cdiv(block_d, _COMBINE_BLOCK_DC))
         ](
             part_acc,
             part_ml,
@@ -706,10 +730,10 @@ def _sparse_attn_v4_paged_2src_triton(
             out.stride(2),
             H,
             NUM_SPLITS=num_splits,
-            BLOCK_H=block_h,
+            BLOCK_H=combine_heads,
             BLOCK_D=block_d,
             BLOCK_DC=_COMBINE_BLOCK_DC,
-            num_warps=2,
+            num_warps=combine_warps,
         )
         return out
     if use_csa_fast_kernel:
