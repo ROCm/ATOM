@@ -379,6 +379,21 @@ def test_a_definition_named_by_its_anchor_is_carried():
     assert not feed(matcher([tool(params)]), HEAD + arg("a", '{"v": "x"}', "object"))
 
 
+def test_a_dynamic_ref_carries_every_definition():
+    """A `$dynamicRef` resolves by its dynamic anchor, not a path."""
+    params = {
+        "type": "object",
+        "properties": {
+            "a": {"type": "object", "properties": {"v": {"$dynamicRef": "#node"}}}
+        },
+        "$defs": {"N": {"$dynamicAnchor": "node", "description": "DYNAMIC-DEF"}},
+    }
+    fmt = validation.tool_call_grammar_format(
+        KimiK3Parser, [tool(params)], "auto", True
+    )
+    assert "DYNAMIC-DEF" in json.loads(fmt)["grammar"]
+
+
 def test_one_copy_of_a_target_however_many_refs_spell_it():
     """Percent-encoded spellings of one path are one target: copied once, not
     once a spelling (2187 copies of it would pass the grammar's limit)."""
@@ -1104,6 +1119,22 @@ def test_an_integer_past_float_range_is_a_400_or_left_free(value, grammar_on):
     params = _params()
     assert not _configure(params, COMPILING, tools=tools)
     assert params.json_schema is None
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        '{"type":"boolean","$ref":"#","not":{"const":true}}',
+        '{"type":"array","items":{"type":"boolean"},"uniqueItems":true,"$ref":"#"}',
+    ],
+)
+def test_an_answer_that_refers_to_itself_is_a_400(schema):
+    """Normalizing checks values against the schema, which follows its `$ref`
+    to itself without end: a 400, as the worker's compile gives other models."""
+    with pytest.raises(ValueError, match="recurses past"):
+        validation.framed_answer_format(
+            KimiK3Parser, schema, [WRITE], "auto", ReasoningChannel(K3_DIALECT, True)
+        )
 
 
 def test_an_answer_bound_past_float_range_is_a_400():

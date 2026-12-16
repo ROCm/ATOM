@@ -761,10 +761,15 @@ def framed_answer_format(parser_cls, schema, tools, tool_choice, channel):
     free, the response channel holding ``schema``'s JSON, calls as
     :func:`tool_call_grammar_format` holds them."""
     from .dsml_grammar import json_lexeme
-    from .schema import normalize_schema
+    from .schema import UnsupportedSchema, normalize_schema
 
     # Normalized as `compile_json_schema` normalizes an answer of its own.
-    answer = json_lexeme(normalize_schema(json.loads(schema)))
+    try:
+        answer = json_lexeme(normalize_schema(json.loads(schema)))
+    except RecursionError as exc:  # values checked through a ref to itself, say
+        raise UnsupportedSchema(
+            "Unsupported JSON Schema: it recurses past what can be read"
+        ) from exc
     fmt = tool_call_grammar_format(
         parser_cls, tools, tool_choice, channel.starts_open, answer
     )
