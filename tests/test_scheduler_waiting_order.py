@@ -121,9 +121,9 @@ class TestShortestFirst:
         sched = _sched(4096, age_s=60.0)
         long_seq, mid, short = _three(seq_factory)
         _add(sched, (long_seq, mid, short))
-        long_seq.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+        short.status = SequenceStatus.WAITING_FOR_REMOTE_KVS  # shortest, yet last
         _arrange(sched)
-        assert list(sched.waiting) == [short, mid, long_seq]
+        assert list(sched.waiting) == [mid, long_seq, short]
 
     def test_aborted_requests_sort_first_to_be_reclaimed(self, seq_factory):
         from atom.model_engine.sequence import SequenceStatus
@@ -285,6 +285,11 @@ class TestPartialReserveCount:
         sched._head_waits_on_tier_lookup = lambda seq: seq is a
         assert _reserve(sched, BUDGET) == 40
 
+    def test_heads_that_exactly_fill_the_reserve_are_counted(self, seq_factory):
+        sched = _reserve_sched(128)
+        _partial_running(sched, seq_factory, 64, 64)
+        assert _reserve(sched, BUDGET) == 128
+
     def test_parked_heads_skipped_only_as_far_as_phase_2_walks(self, seq_factory):
         sched = _reserve_sched(200)
         *_, c = _partial_running(sched, seq_factory, 64, 64, 40)
@@ -323,9 +328,10 @@ class TestPartialReserveCount:
 
     def test_stops_at_an_in_flight_prefix_wait(self, seq_factory):
         sched = _reserve_sched(200)
-        _partial_running(sched, seq_factory, 64, 40)
+        a, _ = _partial_running(sched, seq_factory, 64, 40)
         sched._local_prefill_coalescing = True
-        sched._waits_for_inflight_prefix = lambda seq, cached: True
+        sched._waits_for_inflight_prefix = lambda seq, cached: seq is a
+        # The 40 behind the waiting head is not counted either.
         assert _reserve(sched, BUDGET) == 0
 
     def test_stops_at_the_remote_kv_slots(self, seq_factory):
