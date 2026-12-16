@@ -1261,6 +1261,20 @@ def test_a_streamed_strict_reply_is_validated_and_read_literally(
         frozenset({"weather"}),
     )
     assert seen["reasoning"].literal_answer
+    # A strict tool a message declares beside a top-level one: calls may name both.
+    other = {"type": "function", "function": {"name": "other", "parameters": {}}}
+    request = BetaChatCompletionRequest(
+        model="m",
+        messages=[{**USER, "tools": [STRICT_TOOL]}],
+        tools=[other],
+        stream=True,
+    )
+    asyncio.run(api_server.beta_chat_completions(request, None))
+    assert seen["validated"] == (
+        None,
+        {"weather": STRICT_PARAMETERS},
+        frozenset({"weather", "other"}),
+    )
 
 
 def test_strict_tools_alone_reach_the_grammar_setup(monkeypatch):
