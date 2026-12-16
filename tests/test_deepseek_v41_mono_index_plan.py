@@ -3,16 +3,16 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """I3 (DESIGN_v3 4.9) for the V4.1 mono indexer: for any token bound, every
 mailbox cell a stage polls is one its producer writes this step. The functions
-under test are the ones the kernel calls (``mono/index_plan.py``)."""
+under test are the ones the kernel calls (``mono/dsa_indexer/plan.py``). The
+device walk plan's check against the host plan is in
+tests/gpu/test_deepseek_v41_mono_index_plan.py."""
 
 import random
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
-import torch
 
-from atom.models.deepseek_v41.mono import index_plan as ip
+from atom.mono.dsa_indexer import plan as ip
 
 EDGES = [0, 1, 2, ip.CHUNK - 1, ip.CHUNK, ip.CHUNK + 1, ip.TOPK - 1, ip.TOPK,
          ip.TOPK + 1, ip.SEG - 1, ip.SEG, ip.SEG + 1, 2 * ip.SEG - 1, 2 * ip.SEG,
@@ -292,7 +292,7 @@ def walked_cells(bounds, owners, tasks):
     """Every (token, chunk) the FP4 score stage writes, a task's chunks for
     each of its tokens as the kernel runs them (``index_score_fp4``)."""
     lead, span, ch0, ch1 = np.asarray(tasks, dtype=np.int64).reshape(-1, 4).T
-    assert ((1 <= span) & (span <= ip.WALK_ROWS) & (ch0 < ch1)).all(), tasks
+    assert ((1 <= span) & (span <= ip.NARROW_WALK_ROWS) & (ch0 < ch1)).all(), tasks
     task, row = spread(span, lead)
     owners, inside = np.asarray(owners), row < len(owners)
     assert (owners[row[inside]] == owners[lead[task[inside]]]).all()
@@ -318,7 +318,7 @@ def walk_tasks(bounds, owners):
     plan = np.full((CTAS, 4), -9, dtype=np.int32)
     ip.fill_walk_plan(
         np.asarray(bounds, dtype=np.int32),
-        ip.walk_pieces(np.asarray(owners, dtype=np.int32)),
+        ip.walk_pieces(np.asarray(owners, dtype=np.int32), ip.NARROW_WALK_ROWS),
         plan,
     )
     live = int(np.argmin(plan[:, 1] > 0)) if (plan[:, 1] == 0).any() else CTAS
@@ -346,7 +346,7 @@ def test_walk_tasks_take_the_narrowest_width_that_fits():
     # exactly; the old ceil(total / (ctas - pieces)) gave 5 (205 tasks)
     tasks = walk_tasks([1024 * ip.CHUNK] * 6, [7] * 6)
     assert len(tasks) == CTAS and {ch1 - ch0 for *_, ch0, ch1 in tasks} == {4}
-    # runs longer than WALK_ROWS split into pieces of at most WALK_ROWS
+    # runs longer than NARROW_WALK_ROWS split into pieces of at most that
     tasks = walk_tasks([2 * ip.CHUNK * 64] * 9, [1] * 9)
     assert sorted({(lead, span) for lead, span, *_ in tasks}) == [(0, 6), (6, 3)]
     # nothing to score: no task
@@ -370,78 +370,6 @@ def test_reindex_split_covers_each_tokens_chunks_once(tokens):
     assert min(ch1 - ch0 for ch0, ch1 in ranges) >= 4
 
 
-def device_step(rng, rows, position_max):
-    """(owners, positions) of a decode step ``rows`` wide: requests of 1..9
-    adjacent rows (a run past WALK_ROWS splits) at random positions, then pad
-    rows (batch id -1, position 0)."""
-    owners, positions, request = [], [], 0
-    while len(owners) < rows - rng.randrange(0, 4):
-        length = min(rng.randrange(1, 10), rows - len(owners))
-        start = rng.randrange(0, position_max)
-        owners += [request] * length
-        positions += range(start, start + length)
-        request += 1
-    pad = rows - len(owners)
-    return owners + [-1] * pad, positions + [0] * pad
-
-
-@pytest.mark.parametrize("position_max", [ip.TOPK, 64 * ip.CHUNK, 1 << 20])
-def test_device_walk_plan_is_the_host_plan(position_max):
-    """``step_meta``'s plan, the one the FP4 score stage reads, is
-    ``fill_walk_plan``'s: every row, past the last task included."""
-    if not torch.cuda.is_available():
-        pytest.skip("GPU required")
-    from atom.models.deepseek_v41.mono.step_meta import KMETA, write_step_meta
-
-    rng = random.Random(position_max)
-    ratios = (1, 2)
-    for rows in [1, 6, 7, 24, 47, 48] * 10:
-        owners, positions = device_step(rng, rows, position_max)
-        step = SimpleNamespace(
-            batch_ids=torch.tensor(owners, dtype=torch.int32, device="cuda"),
-            positions=torch.tensor(positions, dtype=torch.int64, device="cuda"),
-            slots=torch.zeros(rows, dtype=torch.int32, device="cuda"),
-            block_tables=torch.zeros(rows, 4, dtype=torch.int32, device="cuda"),
-        )
-        plans = {
-            r: torch.full((CTAS + rows, 4), -9, dtype=torch.int32, device="cuda")
-            for r in ratios
-        }
-        # a token-parallel step's rank plans its own rows (TP 4: rank 1's);
-        # another splits its long FULL rows over TP 8 (a random rank's share)
-        tok_par = rows % 4 == 0 and rng.random() < 0.5
-        lo, n = (rows // 4, rows // 4) if tok_par else (0, rows)
-        tp, rank = (1, 0) if tok_par else (8, rng.randrange(8))
-        write_step_meta(
-            step,
-            SimpleNamespace(window_size=128),
-            SimpleNamespace(slot_rows=256, ring_slots=134),
-            torch.empty(rows, dtype=torch.int32, device="cuda"),
-            torch.empty(rows, KMETA, dtype=torch.int32, device="cuda"),
-            plans,
-            (lo, n),
-            tp,
-            rank,
-        )
-        for ratio, plan in plans.items():
-            bounds = ((np.asarray(positions) + 1) // ratio)[lo : lo + n]
-            mine = np.asarray(owners, dtype=np.int32)[lo : lo + n]
-            shares = ip.row_shares(bounds, mine, tp, ratio, rank)
-            expected = np.full((CTAS + rows, 4), -9, dtype=np.int32)
-            ip.fill_walk_plan(bounds, ip.walk_pieces(mine), expected[:CTAS], shares[:2])
-            expected[:CTAS][expected[:CTAS, 1] > 0, 0] += lo
-            prefilter = ip.prefilter_step(bounds, CTAS)
-            ip.fill_shares(shares, expected, lo, CTAS, prefilter)
-            got = plan.cpu().numpy()[: CTAS + lo + n]
-            assert got.tolist() == expected[: CTAS + lo + n].tolist(), (
-                ratio,
-                owners,
-                positions,
-                tp,
-                rank,
-            )
-
-
 def long_requests(rng, rows_each=6, requests=4, bound_max=1 << 20):
     """(bounds, owners): requests of ``rows_each`` rows, their bounds rising
     by one a row, from short to past SPLIT_FROM."""
@@ -457,7 +385,7 @@ def long_requests(rng, rows_each=6, requests=4, bound_max=1 << 20):
 def test_row_shares_partition_every_row(tp):
     """A split row's shares, in rank order, tile its columns in column order
     (the kernel's merge relies on it); a whole row's every rank holds whole
-    (``index_plan.row_shares``)."""
+    (``plan.row_shares``)."""
     rng = random.Random(tp)
     for _ in range(200):
         bounds, owners = long_requests(rng)
@@ -496,7 +424,8 @@ def test_split_walk_tasks_write_each_share_once(tp):
         for rank in range(tp):
             first, cols, _ = ip.row_shares(bounds, owners, tp, 2, rank)
             plan = np.full((CTAS, 4), -9, dtype=np.int32)
-            ip.fill_walk_plan(bounds, ip.walk_pieces(owners), plan, (first, cols))
+            pieces = ip.walk_pieces(owners, walk_rows=ip.NARROW_WALK_ROWS)
+            ip.fill_walk_plan(bounds, pieces, plan, (first, cols))
             live = int(np.argmin(plan[:, 1] > 0)) if (plan[:, 1] == 0).any() else CTAS
             tasks = [tuple(row) for row in plan[:live].tolist()]
             mine = (first[t] <= ch * ip.CHUNK) & (ch * ip.CHUNK < first[t] + cols[t])
@@ -523,7 +452,7 @@ def test_merged_shares_select_the_unsplit_top_k():
         for _ in range(12):
             bound = int(rng.integers(ip.SPLIT_FROM + 1, 1 << 19))
             if not ip.row_shares([bound], [0], tp, 2, 0)[2][0]:
-                continue  # a split would add a level (``index_plan.split_gains``)
+                continue  # a split would add a level (``plan.split_gains``)
             # few distinct values: ties everywhere
             scores = rng.integers(0, 40, bound).astype(np.float32)
             whole = stable_top(scores, list(range(bound)), ip.TOPK)
@@ -638,7 +567,7 @@ def test_prefiltered_rows_select_the_whole_top_k(bound):
     bound the lowest key, is the top-TOPK of every column -- the same ids,
     ties, NaN, the infinities and -0 / +0 included
     (``index_score._select_within_blocks``; a prefiltering row,
-    ``index_plan.prefilters``, has that many blocks)."""
+    ``plan.prefilters``, has that many blocks)."""
     rng = np.random.default_rng(bound)
     vals = np.array([np.nan, -np.nan, np.inf, -np.inf, 0.0, -0.0, 1.0, -1.0, 3.0],
                     dtype=np.float32)  # fmt: skip

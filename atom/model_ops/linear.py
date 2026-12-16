@@ -69,11 +69,13 @@ def _triton_gemm_default_for_arch() -> bool:
     """Whether this GPU defaults to Triton GEMM when ATOM_USE_TRITON_GEMM is unset."""
     global _TRITON_GEMM_ARCH_DEFAULT
     if _TRITON_GEMM_ARCH_DEFAULT is None:
+        import subprocess
+
         try:
             from aiter.jit.utils.chip_info import get_gfx_runtime
 
             _TRITON_GEMM_ARCH_DEFAULT = get_gfx_runtime() in _TRITON_GEMM_DEFAULT_ARCHS
-        except Exception:  # noqa: BLE001
+        except (ImportError, OSError, RuntimeError, subprocess.SubprocessError):
             _TRITON_GEMM_ARCH_DEFAULT = False
     return _TRITON_GEMM_ARCH_DEFAULT
 

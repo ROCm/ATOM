@@ -477,7 +477,6 @@ def test_triton_shuffle_pa_supports_decode_four_arch_and_guards(monkeypatch):
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm GPU required")
 @pytest.mark.parametrize("kv_dtype", ["auto", "fp8"])
 def test_vllm_plugin_gfx1201_routes_to_triton_pa_and_matches_ref(monkeypatch, kv_dtype):
     """Verify gfx1201 plugin routing matches unified_attention (BF16) and FP32 SDPA (FP8)."""

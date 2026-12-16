@@ -1059,11 +1059,13 @@ def _is_rdna4_fused_norm_arch() -> bool:
         if _GEMMA_RMSNORM_HIP_SUPPORTED is None:
             _gemma_rmsnorm_hip_supported()
         if _IS_RDNA4_FUSED_NORM_ARCH is None:
+            import subprocess
+
             try:
                 from aiter.jit.utils.chip_info import get_gfx_runtime
 
                 _IS_RDNA4_FUSED_NORM_ARCH = get_gfx_runtime() in _RDNA4_FUSED_NORM_ARCHS
-            except Exception:  # noqa: BLE001
+            except (ImportError, OSError, RuntimeError, subprocess.SubprocessError):
                 _IS_RDNA4_FUSED_NORM_ARCH = False
     return _IS_RDNA4_FUSED_NORM_ARCH
 

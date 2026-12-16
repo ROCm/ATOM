@@ -170,6 +170,8 @@ def is_validated_amd_wave32() -> bool:
     """Return True iff the active GPU is a validated AMD RDNA4 Wave32 device."""
     global _IS_VALIDATED_AMD_WAVE32
     if _IS_VALIDATED_AMD_WAVE32 is None:
+        import subprocess
+
         try:
             if not is_amd:
                 _IS_VALIDATED_AMD_WAVE32 = False
@@ -186,7 +188,7 @@ def is_validated_amd_wave32() -> bool:
                     _IS_VALIDATED_AMD_WAVE32 = (
                         torch.cuda.get_device_properties(dev).warp_size == 32
                     )
-        except Exception:  # noqa: BLE001
+        except (ImportError, OSError, RuntimeError, subprocess.SubprocessError):
             _IS_VALIDATED_AMD_WAVE32 = False
     return _IS_VALIDATED_AMD_WAVE32
 
