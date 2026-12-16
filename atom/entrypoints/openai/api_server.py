@@ -700,14 +700,46 @@ def _coerce_n(requested_n: int | None, temperature: float | None) -> int:
     return n
 
 
+#: Model types whose generation routes (completions, chat, messages and
+#: responses) run greedy: ``temperature=0.0`` and, on the routes that take ``n``,
+#: one choice, as the outputs would otherwise be identical siblings.
+_GREEDY_MODEL_TYPES = frozenset({"muse_spark", "muse_spark_text"})
+_greedy_sampling_logged = False
+
+
+def _serves_greedy_sampling() -> bool:
+    """Whether the served model runs its generation routes greedy."""
+    config = _get_engine_config()
+    hf_config = getattr(config, "hf_config", None)
+    return getattr(hf_config, "model_type", None) in _GREEDY_MODEL_TYPES
+
+
+def _admitted_temperature(requested: float | None) -> float | None:
+    """The temperature a generation route admits a request with: the one it
+    asked for, or 0.0 where the served model runs greedy. Every route that builds
+    SamplingParams takes its temperature through here."""
+    global _greedy_sampling_logged
+    if not _serves_greedy_sampling():
+        return requested
+    if not _greedy_sampling_logged:
+        logger.info(
+            "greedy sampling backend: completions, chat, messages and responses "
+            "run at temperature=0.0"
+        )
+        _greedy_sampling_logged = True
+    return 0.0
+
+
 def request_sampling_params(
     request: ChatCompletionRequest | CompletionRequest, **chat_fields
 ) -> SamplingParams:
     """The SamplingParams the completions and chat routes admit `request` with: its
     sampling fields, with the request model's defaults, and its effective n.
+    A model in ``_GREEDY_MODEL_TYPES`` runs greedy (``temperature=0.0``).
     `chat_fields` are the ones only the chat route sets."""
+    temperature = _admitted_temperature(request.temperature)
     return _build_sampling_params(
-        temperature=request.temperature,
+        temperature=temperature,
         # 0 (only /beta/completions takes it) is answered without the engine.
         max_tokens=max(request.get_max_tokens(), 1),
         max_tokens_is_default=not any(
@@ -718,7 +750,7 @@ def request_sampling_params(
         ignore_eos=request.ignore_eos,
         top_k=request.top_k,
         top_p=request.top_p,
-        n=_coerce_n(request.n, request.temperature),
+        n=_coerce_n(request.n, temperature),
         **chat_fields,
     )
 
@@ -3583,7 +3615,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
             model_top_k = DEFAULT_TOP_K
 
         sampling_params = _build_sampling_params(
-            temperature=(
+            temperature=_admitted_temperature(
                 request.temperature
                 if request.temperature is not None
                 else model_temperature
@@ -4027,7 +4059,7 @@ async def responses_create(raw_request: Request):
             else DEFAULT_MAX_OUTPUT_TOKENS
         )
         sampling_params = _build_sampling_params(
-            temperature=(
+            temperature=_admitted_temperature(
                 request.temperature
                 if request.temperature is not None
                 else model_temperature

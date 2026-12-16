@@ -18,6 +18,10 @@ with atom_without_aiter() as _load, stubbed_flydsl():
     head = _load("atom.mono.lm_head.head")
     serves = _load("atom.mono.lm_head.serves")
 
+# The measured TP4 shards: MiniMax-M3.1 [50016, 6144] and Muse-Spark-Open
+# [50512, 8192].
+MEASURED_SHAPES = [(50016, 6144), (50512, 8192)]
+
 
 @pytest.fixture
 def bound_rows(monkeypatch):
@@ -53,12 +57,14 @@ def bound_rows(monkeypatch):
     return ask
 
 
-def test_the_measured_shape_is_capped_at_its_crossover(bound_rows):
-    assert bound_rows(128) == 32
+@pytest.mark.parametrize("shape", MEASURED_SHAPES)
+def test_the_measured_shape_is_capped_at_its_crossover(bound_rows, shape):
+    assert bound_rows(128, shape=shape) == 32
 
 
-def test_a_cap_wider_than_the_runner_changes_nothing(bound_rows):
-    assert bound_rows(16) == 16
+@pytest.mark.parametrize("shape", MEASURED_SHAPES)
+def test_a_cap_wider_than_the_runner_changes_nothing(bound_rows, shape):
+    assert bound_rows(16, shape=shape) == 16
 
 
 @pytest.mark.parametrize(
@@ -70,6 +76,11 @@ def test_a_cap_wider_than_the_runner_changes_nothing(bound_rows):
         # the measured shard at another TP size (a 100032-row vocab at TP2):
         # the TP field of the key alone decides
         (2, (50016, 6144), 8),
+        (8, (25256, 8192), 8),
+        (2, (101024, 8192), 8),
+        (4, (50512, 8192), 4),
+        # the Muse shard at another TP size (a 101024-row vocab at TP2)
+        (2, (50512, 8192), 8),
     ],
 )
 def test_an_unmeasured_shape_keeps_the_runner_width(bound_rows, tp, shape, rq):
@@ -79,6 +90,23 @@ def test_an_unmeasured_shape_keeps_the_runner_width(bound_rows, tp, shape, rq):
     assert bound_rows(128, tp=tp, shape=shape, rq=rq) == 128
 
 
-def test_a_cap_below_one_request_keeps_the_fallback(bound_rows, monkeypatch):
-    monkeypatch.setitem(serves.MEASURED_MAX_ROWS, (4, 50016, 6144, 8), 4)
-    assert bound_rows(128) is None
+@pytest.mark.parametrize(
+    "shape, key",
+    [
+        ((50016, 6144), (4, 50016, 6144, 8)),
+        ((50512, 8192), (4, 50512, 8192, 8)),
+    ],
+)
+def test_a_cap_below_one_request_keeps_the_fallback(
+    bound_rows, monkeypatch, shape, key
+):
+    monkeypatch.setitem(serves.MEASURED_MAX_ROWS, key, 4)
+    assert bound_rows(128, shape=shape) is None
+
+
+def test_both_measured_shapes_are_capped():
+    """The measured MiniMax-M3.1 and Muse-Spark-Open TP4 shards are both
+    capped at 32 rows (8 rows a request); another TP size is not."""
+    assert serves.measured_max_rows(4, 50016, 6144, 8) == 32
+    assert serves.measured_max_rows(4, 50512, 8192, 8) == 32
+    assert serves.measured_max_rows(8, 25256, 8192, 8) is None
