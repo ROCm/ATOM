@@ -121,7 +121,7 @@ def _enable_lumen(model):
     config = LumenConfig(
         scaling="none",
         lumen_linear="linear" in _PATCH,
-        sdpa=sdpa_switches.from_dit_switches(
+        sdpa_route=sdpa_switches.from_dit_switches(
             "sdpa_efficient" in _PATCH, "attn_triton_fwd" in _PATCH
         ),
         diffusers_rmsnorm_fuse="rmsnorm_fuse" in _PATCH,

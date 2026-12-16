@@ -90,7 +90,7 @@ _ARG_MAP: dict[str, tuple[str, ...]] = {
     "attn_backend": ("lumen_attn_backend",),
     "attn_quant_type": ("lumen_fp8_quant_type",),
     "lumen_norm": ("lumen_norm",),
-    "sdpa": ("lumen_sdpa",),
+    "sdpa_route": ("lumen_sdpa_route",),
     "hf_attn_patch": ("hf_attn_patch",),
     "lumen_linear": ("lumen_linear",),
     "aiter_conv": ("lumen_aiter_conv", "aiter_conv"),
@@ -193,10 +193,11 @@ class LumenConfig:
     lumen_norm: bool = False
 
     # -- Tier 2: Attention patching --
-    # sdpa: torch | torch_efficient | triton_fwd | lumen (see sdpa_switches).
-    # None: hf_attn_patch=True means lumen, else LUMEN_SDPA, else torch.
-    sdpa: str | None = None
-    hf_attn_patch: bool = False
+    # sdpa_route: torch | torch_efficient | triton_fwd | lumen (see sdpa_switches).
+    # hf_attn_patch: None when not given; True / False decide as on main, and
+    # LUMEN_SDPA_ROUTE then does not apply. sdpa_route_source says which decided.
+    sdpa_route: str | None = None
+    hf_attn_patch: bool | None = None
 
     # -- Tier 2: Linear GEMM patching (BF16) --
     lumen_linear: bool = False
@@ -255,21 +256,18 @@ class LumenConfig:
     use_8bit_adam: bool = False
 
     def __post_init__(self):
-        # Fails early on a bad or contradictory value. Only an explicit value is
-        # kept: a derived one would read as explicit when dataclasses.replace
-        # reruns this.
-        sdpa, source = sdpa_switches.resolve(self.sdpa, self.hf_attn_patch)
-        explicit = source.startswith(sdpa_switches.SOURCE_EXPLICIT)
-        self.sdpa = sdpa if explicit else None
+        # Fails early on a bad or contradictory value; enable() resolves again.
+        self.sdpa_route = sdpa_switches.normalize(self.sdpa_route)
+        self._resolve()
+
+    def _resolve(self) -> sdpa_switches.Resolved:
+        # From the fields as they are now: main read hf_attn_patch in enable().
+        return sdpa_switches.resolve(self.sdpa_route, self.hf_attn_patch)
 
     @property
-    def _sdpa(self) -> str:
-        """The SDPA route, from the fields as they are now (as main read them in enable())."""
-        return sdpa_switches.resolve(self.sdpa, self.hf_attn_patch)[0]
-
-    @property
-    def _sdpa_source(self) -> str:
-        return sdpa_switches.resolve(self.sdpa, self.hf_attn_patch)[1]
+    def sdpa_route_source(self) -> str:
+        """What decided the SDPA route: ``legacy``, ``sdpa``, ``env`` or ``default``."""
+        return self._resolve().source
 
     # -----------------------------------------------------------------------
     # Derived properties
@@ -321,7 +319,7 @@ class LumenConfig:
         return (
             self.quant_config.is_quantized
             or self.lumen_norm
-            or self._sdpa != "torch"
+            or self._resolve().route != "torch"
             or self.lumen_linear
             or self.aiter_conv
             or self.diffusers_rmsnorm_fuse
@@ -378,9 +376,11 @@ class LumenConfig:
                 "dispatcher modes and cannot be enabled together"
             )
 
-        sdpa, source = sdpa_switches.resolve(self.sdpa, self.hf_attn_patch)
-        if source not in ("", sdpa_switches.SOURCE_EXPLICIT):
-            _rank0_print(f"> Lumen SDPA: sdpa={sdpa} ({source})")
+        resolved = self._resolve()
+        sdpa = resolved.route
+        line = sdpa_switches.log_line(resolved, self.sdpa_route, self.hf_attn_patch)
+        if line:
+            _rank0_print(line)
 
         # 0a. FP8 param storage (replaces weight.data with FP8, freezes)
         fp8pm_mgr = None
@@ -1086,13 +1086,14 @@ class LumenConfig:
             parts.append(f"fp8_attn={self.fp8_attn}")
         if self.lumen_norm:
             parts.append("lumen_norm")
-        if self._sdpa == "lumen":
+        route = self._resolve().route
+        if route == "lumen":
             parts.append("hf_attn_patch")
         if self.lumen_linear:
             parts.append("lumen_linear")
         if self.aiter_conv:
             parts.append("aiter_conv")
-        parts.extend(sdpa_switches.SUMMARY_NAMES[self._sdpa])
+        parts.extend(sdpa_switches.SUMMARY_NAMES[route])
         if self.diffusers_rmsnorm_fuse:
             parts.append("diffusers_rmsnorm_fuse")
         if self.sonic_moe:

@@ -14,7 +14,7 @@ from typing import Any
 import torch
 from torch import nn
 
-from atomrl.lumen.sdpa_switches import rl_lumen_route
+from atomrl.lumen.sdpa_switches import RL_ROUTES, env_route, rl_lumen_route
 from atomrl.moe.router_precision import enable_fp32_moe_router
 
 logger = logging.getLogger(__name__)
@@ -246,7 +246,7 @@ def _load_hf_model(
     # batches (e.g. the Ray controller path, which does not pack) its backward
     # can fault on ROCm. Allow opting out to fall back to pure torch SDPA,
     # matching the vanilla verl BF16 baseline.
-    # LUMEN_SDPA=torch|lumen, when set, decides instead (rl_lumen_route).
+    # LUMEN_SDPA_ROUTE=torch|lumen, when set, decides instead (rl_lumen_route).
     if not rl_lumen_route():
         logger.info(
             "[rank %d] HF attention patch disabled; using pure torch SDPA.", rank
@@ -357,9 +357,11 @@ def _apply_lumen_fp8(model: nn.Module, quant_config: dict[str, Any]) -> nn.Modul
     # padded/packed attention layout (garbage logits -> exploding grad_norm /
     # rollout_corr/kl). Keep FP8 *linear* + norm while leaving attention to
     # the native forward unless the user explicitly opts into Lumen attention.
-    # Outside the try below, which logs and swallows errors: a bad LUMEN_SDPA
-    # must fail even for models that did not come from _load_hf_model.
+    # Outside the try below, which logs and swallows errors: a bad
+    # LUMEN_SDPA_ROUTE must fail even for models that did not come from
+    # _load_hf_model.
     hf_attn_patch = rl_lumen_route()
+    route_from_env = env_route(RL_ROUTES) is not None
     try:
         from atomrl.lumen.config import LumenConfig
 
@@ -371,6 +373,10 @@ def _apply_lumen_fp8(model: nn.Module, quant_config: dict[str, Any]) -> nn.Modul
             "hf_attn_patch": hf_attn_patch,
             "fp8_weight_cache": quant_config.get("fp8_weight_cache", False),
         }
+        if route_from_env:
+            # An explicit hf_attn_patch would make LumenConfig ignore (and log
+            # as ignored) the LUMEN_SDPA_ROUTE that decided it.
+            del kwargs["hf_attn_patch"]
         if lumen_rollout:
             kwargs["rollout"] = lumen_rollout
         if fp8_enabled:
