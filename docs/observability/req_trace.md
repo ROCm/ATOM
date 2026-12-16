@@ -103,12 +103,17 @@ It prints:
    decode vs with prefill rows) and by the number of KV receives open on that
    process during the step, plus the steps slower than twice the median
    (stalls) and how many of them overlapped a receive or had prefill rows.
+6. **P prefill breakdown**: per request the queue (excluding the Store
+   load), the Store load, the prefill span and the time to its send done;
+   per PP stage its busy share and the gaps between its steps (bubbles), and
+   how many requests and tokens each prefill forward packs (a prefill `step`
+   carries its rows' `ids` and `ntok`).
 6. **Stream output stalls by layer**: stalls of 100 ms or more where outputs
    leave the engine core, reach the API process and leave as SSE frames, per
    1k outputs. A stall first seen at a layer arose between it and the layer
    before; one the client sees but no layer does arose past the API server
    (the router).
-7. **Slowest requests**: per request, every event's offset from its first one.
+8. **Slowest requests**: per request, every event's offset from its first one.
 
 `--compare` prints the stage means and p90s of two runs side by side.
 

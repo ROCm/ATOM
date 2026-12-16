@@ -151,20 +151,20 @@ def _step(batch: Any, fwd_start: float, **fields: Any) -> None:
     (``fwd_start`` is the time.monotonic() taken before the call)."""
     try:
         dur = time.monotonic() - fwd_start
-        _put(
-            "step",
-            None,
-            "",
-            "",
-            {
-                "dur": dur,
-                "n_pre": int(getattr(batch, "total_seqs_num_prefill", 0) or 0),
-                "tok_pre": int(getattr(batch, "total_tokens_num_prefill", 0) or 0),
-                "n_dec": int(getattr(batch, "total_seqs_num_decode", 0) or 0),
-                "tok": int(getattr(batch, "total_tokens_num", 0) or 0),
-                **fields,
-            },
-        )
+        rec = {
+            "dur": dur,
+            "n_pre": int(getattr(batch, "total_seqs_num_prefill", 0) or 0),
+            "tok_pre": int(getattr(batch, "total_tokens_num_prefill", 0) or 0),
+            "n_dec": int(getattr(batch, "total_seqs_num_decode", 0) or 0),
+            "tok": int(getattr(batch, "total_tokens_num", 0) or 0),
+            **fields,
+        }
+        if rec["n_pre"]:
+            # A prefill step names its rows, so a request's chunks can be
+            # attributed to the forwards that ran them (packing per forward).
+            rec["ids"] = list(getattr(batch, "req_ids", ()))
+            rec["ntok"] = [int(n) for n in getattr(batch, "num_scheduled_tokens", ())]
+        _put("step", None, "", "", rec)
     except Exception:  # noqa: BLE001 - tracing must never fail the engine
         _state["errors"] += 1
 

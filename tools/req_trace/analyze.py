@@ -412,6 +412,65 @@ def output_gaps(outs, t0, t1, big_s=0.1):
     return "\n".join(out)
 
 
+def prefill_report(reqs, steps, t0, t1):
+    """P side: per request queue / Store load / prefill span and the forwards
+    that ran its chunks; per forward how many requests and tokens it packs;
+    per PP stage its busy share and the idle gaps (bubbles) between steps."""
+    pre = [
+        q
+        for q in reqs.values()
+        if q.role == "P" and in_window(q, t0, t1) and "sched_prefill" in q.first
+    ]
+    if not pre:
+        return ""
+    out = ["\n## P prefill breakdown (s)"]
+    rows = collections.OrderedDict(
+        (k, [])
+        for k in ("queue (excl. Store)", "Store load", "prefill span", "to send done")
+    )
+    for q in pre:
+        store = (
+            q.first["tier_done"] - q.first["park"]
+            if "park" in q.first and "tier_done" in q.first
+            else 0.0
+        )
+        rows["queue (excl. Store)"].append(
+            q.first["sched_prefill"] - q.first["queued"] - store
+        )
+        if store:
+            rows["Store load"].append(store)
+        if "prefill_done" in q.first:
+            rows["prefill span"].append(
+                q.first["prefill_done"] - q.first["sched_prefill"]
+            )
+        if "send_done" in q.first and "prefill_done" in q.first:
+            rows["to send done"].append(q.first["send_done"] - q.first["prefill_done"])
+    for k, v in rows.items():
+        if v:
+            out.append(
+                f"{k:<22} n {len(v):>6} mean {sum(v) / len(v):.3f} p50 {pct(v, 50):.3f}"
+                f" p90 {pct(v, 90):.3f}"
+            )
+    for pid, ss in sorted(steps.items()):
+        ss = sorted((x for x in ss if t0 <= x["t"] <= t1), key=lambda x: x["t"])
+        if not ss or not any(x.get("n_pre") for x in ss):
+            continue
+        span = ss[-1]["t"] - ss[0]["t"] or 1.0
+        busy = sum(x["dur"] for x in ss)
+        gaps = [(b["t"] - b["dur"]) - a["t"] for a, b in itertools.pairwise(ss)]
+        packed = [x for x in ss if x.get("n_pre")]
+        nreq = [x["n_pre"] for x in packed]
+        ntok = [x["tok_pre"] for x in packed]
+        out.append(
+            f"pid {pid} pp{ss[0].get('pp', 0)}: {len(ss)} steps, busy {busy / span:.1%},"
+            f" gap mean {sum(gaps) / max(len(gaps), 1) * 1e3:.2f} ms"
+            f" p90 {pct(gaps, 90) * 1e3:.2f} ms | per prefill forward: requests"
+            f" mean {sum(nreq) / len(nreq):.2f} p90 {pct(nreq, 90)}, tokens mean"
+            f" {sum(ntok) / len(ntok):.0f} p90 {pct(ntok, 90)}"
+        )
+    return "\n".join(out)
+
+
 def top_n(reqs, n, t0, t1, role="D"):
     rows = []
     for q in reqs.values():
@@ -456,6 +515,7 @@ def report(dirs, skip_s, tail_s, top):
         out.append(fmt_table(xr, w, "P/D transfer legs (s)"))
     out.append(step_report(reqs, steps, t0, t1))
     out.append(output_gaps(outs, t0, t1))
+    out.append(prefill_report(reqs, steps, t0, t1))
     if top:
         out.append(top_n(reqs, top, t0, t1, "D"))
     return "\n".join(x for x in out if x)
