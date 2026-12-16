@@ -23,13 +23,23 @@ from test_mooncake_store_state_tier import (  # noqa: F401  # fixtures
 
 from atom.kv_transfer.offload.mooncake_store import state_tier as store_k3
 from atom.model_engine import state_offload as state_offload_mod
-from atom.model_engine.block_manager import BlockManager
+from atom.model_engine.block_pool import BlockPool
+from atom.model_engine.page_unit_checkpoint import (
+    PagedStateCheckpointCoordinator,
+    PagedStateCheckpointSpec,
+)
 from atom.model_engine.state_offload import StateOffloadIndex
+
+
+@pytest.fixture
+def drop_on(monkeypatch):
+    monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "1")
+
 
 # --- index ---------------------------------------------------------------------
 
 
-def test_a_landed_load_is_remembered_once_per_request():
+def test_a_landed_load_is_remembered_once_per_request(drop_on):
     index = StateOffloadIndex()
     index.note_stored(7)
     assert index.request_load("r1", 7)
@@ -43,7 +53,7 @@ def test_a_landed_load_is_remembered_once_per_request():
     assert index.take_resumed_from("r2") == -1
 
 
-def test_the_resumed_map_is_bounded(monkeypatch):
+def test_the_resumed_map_is_bounded(drop_on, monkeypatch):
     monkeypatch.setattr(state_offload_mod, "_RESUMED_FROM_CAP", 2)
     index = StateOffloadIndex()
     for i in range(4):
@@ -85,62 +95,56 @@ def test_a_connector_without_removes_drops_them():
     assert index.stats()["removes_sent"] == 0
 
 
-# --- block manager --------------------------------------------------------------
+# --- release (on_release) ------------------------------------------------------
 
 
-class _Checkpoints:
-    def __init__(self, shared=()):
-        self.shared = set(shared)
-
-    def restored_more_than_once(self, h):
-        return h in self.shared
+def _shared(*hashes):
+    return lambda h: h in hashes
 
 
-def _manager(shared=()):
-    manager = object.__new__(BlockManager)
-    manager.state_offload = StateOffloadIndex()
-    manager.paged_state_checkpoints = _Checkpoints(shared)
-    return manager
+def _resumed_from_tier(index, h=3, req_id="r1"):
+    index.note_stored(h)
+    assert index.request_load(req_id, h)
+    index.complete_load(req_id)
 
 
-def _seq(req_id="r1"):
-    return SimpleNamespace(id=req_id)
-
-
-@pytest.fixture
-def drop_on(monkeypatch):
-    monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "1")
+def _published(index):
+    connector = _Connector()
+    index.publish_removes(connector)
+    return connector.removes
 
 
 def test_off_by_default(monkeypatch):
     monkeypatch.delenv("ATOM_STORE_STATE_DROP_SUPERSEDED", raising=False)
-    manager = _manager()
-    index = manager.state_offload
-    index.note_stored(3)
-    assert index.request_load("r1", 3)
-    index.complete_load("r1")
-    manager._drop_superseded_tier_image(_seq(), -1, (9,))
-    assert index.could_serve(3)
+    index = StateOffloadIndex()
+    _resumed_from_tier(index)
+    # Off, a landed load is not even remembered.
+    assert index.take_resumed_from("r1") == -1
+    index.note_stored(9)
+    index.on_release("r1", -1, (9,), _shared())
+    assert index.could_serve(3) and _published(index) == []
 
 
-def test_a_tier_resume_with_a_newer_image_drops_the_old_one(drop_on):
-    manager = _manager()
-    index = manager.state_offload
-    index.note_stored(3)
-    assert index.request_load("r1", 3)
-    index.complete_load("r1")
-    manager._drop_superseded_tier_image(_seq(), -1, (9,))
+def test_a_tier_resume_drops_the_old_image_once_the_newer_is_in_the_tier(
+    drop_on,
+):
+    index = StateOffloadIndex()
+    _resumed_from_tier(index)
+    index.on_release("r1", -1, (9,), _shared())
+    # The newer image is in HBM only: the old one stays the tier's fallback.
+    assert index.could_serve(3) and _published(index) == []
+    index.note_stored(9)
     assert not index.could_serve(3)
-    connector = _Connector()
-    index.publish_removes(connector)
-    assert connector.removes == [[3]]
+    assert _published(index) == [[3]]
 
 
-def test_an_hbm_resume_with_a_newer_image_drops_the_old_one(drop_on):
-    manager = _manager()
-    manager.state_offload.note_stored(4)
-    manager._drop_superseded_tier_image(_seq(), 4, (4, 9))
-    assert not manager.state_offload.could_serve(4)
+def test_a_newer_image_already_in_the_tier_drops_the_old_one_at_once(drop_on):
+    index = StateOffloadIndex()
+    index.note_stored(4)
+    index.note_stored(9)
+    index.on_release("r1", 4, (4, 9), _shared())
+    assert not index.could_serve(4) and index.could_serve(9)
+    assert _published(index) == [[4]]
 
 
 @pytest.mark.parametrize(
@@ -155,13 +159,38 @@ def test_an_hbm_resume_with_a_newer_image_drops_the_old_one(drop_on):
 def test_nothing_is_dropped_without_a_superseding_image(
     drop_on, resumed, stored, shared
 ):
-    manager = _manager(shared)
-    manager.state_offload.note_stored(4)
-    manager._drop_superseded_tier_image(_seq(), resumed, stored)
-    assert manager.state_offload.could_serve(4)
-    connector = _Connector()
-    manager.state_offload.publish_removes(connector)
-    assert connector.removes == []
+    index = StateOffloadIndex()
+    index.note_stored(4)
+    index.note_stored(9)
+    index.on_release("r1", resumed, stored, _shared(*shared))
+    assert index.could_serve(4) and _published(index) == []
+
+
+def test_the_superseded_map_is_bounded(drop_on, monkeypatch):
+    monkeypatch.setattr(state_offload_mod, "_RESUMED_FROM_CAP", 2)
+    index = StateOffloadIndex()
+    for i in range(3):
+        index.note_stored(i)
+        index.on_release(f"r{i}", i, (100 + i,), _shared())
+    index.note_stored(100)  # its entry was the oldest, trimmed
+    index.note_stored(102)
+    assert _published(index) == [[2]]
+
+
+def test_a_coordinator_record_restored_twice_is_shared():
+    c = PagedStateCheckpointCoordinator(
+        BlockPool(9),
+        PagedStateCheckpointSpec(10, 50, "drop-layout", image_bytes=25),
+        enabled=True,
+    )
+    assert c.store.begin_store(101, src_slot=7) is not None
+    c.complete_previous_batch()
+    assert not c.restored_more_than_once(101)
+    assert c.store.begin_restore(101, dst_slot=1) is not None
+    assert not c.restored_more_than_once(101)
+    assert c.store.begin_restore(101, dst_slot=2) is not None
+    assert c.restored_more_than_once(101)
+    assert not c.restored_more_than_once(202)  # not in HBM
 
 
 # --- store -----------------------------------------------------------------------
@@ -198,3 +227,14 @@ def test_a_worker_removes_its_part_of_a_superseded_image(k3_worker):
 
 def test_a_stage_without_state_removes_nothing():
     assert store_k3.NullStateCodec().remove_many([1, 2]) == 0
+
+
+def test_a_remove_inside_the_store_keeps_the_client_open(k3_worker):
+    from concurrent.futures import Future
+
+    worker, _backend, _store = k3_worker()
+    pending = Future()
+    worker._remove_inflight = pending
+    assert not worker._store_calls_done()
+    pending.set_result(0)
+    assert worker._store_calls_done()

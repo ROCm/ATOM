@@ -272,6 +272,32 @@ def test_on_removes_the_orphans_past_a_truncated_hit(monkeypatch, clock):
     assert len(pool0.asked("remove")) == 1 and len(pool1.asked("remove")) == 1
 
 
+def test_on_waits_the_full_grace_before_removing(monkeypatch, clock):
+    lookup = _lookup(monkeypatch, on=True)
+    _hole_at_2(lookup)
+    assert lookup.lookup(_seq(48)) == 2 * CHUNK
+    clock.now += scheduler_mod._COEVICT_HOLE_GRACE_S - 0.1
+    assert lookup.lookup(_seq(48)) == 2 * CHUNK
+    assert all(p.client.asked("remove") == [] for p in lookup._pools)
+    clock.now += 0.1
+    assert lookup.lookup(_seq(48)) == 2 * CHUNK
+    assert all(len(p.client.asked("remove")) == 1 for p in lookup._pools)
+
+
+def test_on_a_hole_unseen_for_long_starts_its_grace_again(monkeypatch, clock):
+    lookup = _lookup(monkeypatch, on=True)
+    _hole_at_2(lookup)
+    assert lookup.lookup(_seq(48)) == 2 * CHUNK
+    # Unseen past the stale window: a fresh put may be under way, so this
+    # sighting is a first one, not a ripe one.
+    clock.now += scheduler_mod._COEVICT_HOLE_STALE_S + 1.0
+    assert lookup.lookup(_seq(48)) == 2 * CHUNK
+    assert all(p.client.asked("remove") == [] for p in lookup._pools)
+    clock.now += scheduler_mod._COEVICT_HOLE_GRACE_S
+    assert lookup.lookup(_seq(48)) == 2 * CHUNK
+    assert all(len(p.client.asked("remove")) == 1 for p in lookup._pools)
+
+
 def test_on_never_removes_at_or_below_the_hit(monkeypatch, clock):
     lookup = _lookup(monkeypatch, on=True)
     _store(lookup, 0, 0, range(6))

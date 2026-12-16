@@ -714,7 +714,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Mooncake Store state tier: when a request that resumed from a state image
     # leaves a newer image of its own, remove the one it resumed from from the
-    # Store (non-force: a key another reader holds a lease on stays). The
+    # Store once the newer image is in it (non-force: a key another reader holds a lease on stays). The
     # superseded image is what a later turn of the same conversation no longer
     # needs; leaving it costs Store capacity the KV chunks could use. A sibling
     # that still wanted it rebuilds the window instead. Off by default.

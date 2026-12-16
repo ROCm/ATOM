@@ -31,7 +31,8 @@ _TIER_VERIFIED_MAX_S = 60.0
 
 #: A hash voted on every scheduling pass is touched at most this often.
 _TIER_TOUCH_INTERVAL_S = 0.5
-#: Requests whose landed state load `StateOffloadIndex` remembers at once.
+#: Requests whose landed state load `StateOffloadIndex` remembers at once, and
+#: superseded images waiting for their successor's store to land.
 _RESUMED_FROM_CAP = 1 << 14
 
 
@@ -127,10 +128,12 @@ class StateOffloadIndex:
         self.touch_misses = 0
         self.loads_deferred_for_verify = 0
         self.verify_holds_expired = 0
-        # req_id -> hash, for loads that landed: the image the request resumed
-        # from, taken at its release (`take_resumed_from`) to drop that image
-        # once the request leaves a newer one (`want_remove`).
+        # ATOM_STORE_STATE_DROP_SUPERSEDED (`on_release`). req_id -> hash, for
+        # loads that landed while it is on: the image the request resumed from.
         self._resumed_from: dict = {}
+        # newer hash -> the image it supersedes, until the newer one's store
+        # lands (`note_stored`): the old image stays the fallback till then.
+        self._supersedes: OrderedDict[int, int] = OrderedDict()
         self._remove_wanted: list[int] = []
         self.removes_sent = 0
 
@@ -149,6 +152,9 @@ class StateOffloadIndex:
         self._hash_lru.pop(h, None)
         self._hash_lru[h] = None
         self._mark_verified(h)
+        old_image = self._supersedes.pop(h, None)
+        if old_image is not None:
+            self.want_remove(old_image)
         while len(self._hash_lru) > self._hash_cap:
             old, _ = self._hash_lru.popitem(last=False)
             self.hashes.discard(old)
@@ -331,11 +337,12 @@ class StateOffloadIndex:
         """
         h = self.pending_loads.pop(req_id, None)
         if h is not None:
-            self._resumed_from[req_id] = h
-            # A load that settles after its request was released is never
-            # taken; keep the map bounded (insertion order: oldest first).
-            if len(self._resumed_from) > _RESUMED_FROM_CAP:
-                del self._resumed_from[next(iter(self._resumed_from))]
+            if envs.ATOM_STORE_STATE_DROP_SUPERSEDED:
+                self._resumed_from[req_id] = h
+                # A load that settles after its request was released is never
+                # taken; keep the map bounded (insertion order: oldest first).
+                if len(self._resumed_from) > _RESUMED_FROM_CAP:
+                    del self._resumed_from[next(iter(self._resumed_from))]
             self.loads_completed += 1
             # The codec's `get` made this image its youngest; keep the same
             # order so the cap trims what the codec will trim.
@@ -368,6 +375,37 @@ class StateOffloadIndex:
     def take_resumed_from(self, req_id) -> int:
         """The image `req_id`'s load landed from, once, or -1."""
         return self._resumed_from.pop(req_id, -1)
+
+    def on_release(self, req_id, resumed: int, stored, is_shared) -> None:
+        """`req_id` is released: with `ATOM_STORE_STATE_DROP_SUPERSEDED`,
+        remove from the tier the image it resumed from once it left a newer
+        one. The next turn of its conversation resumes from the newer image,
+        and the old one only holds tier capacity the KV chunks could use.
+
+        `resumed` is the HBM image it resumed from (-1: none, then the tier
+        load that landed for it, if any); `stored` the images it left in HBM;
+        `is_shared(h)` whether HBM saw `h` restored by more than one request,
+        a shared prefix that stays. The old image goes once a newer one is in
+        the tier (now, or when its store lands), so a resume always has one of
+        the two. A sibling that still wanted a removed image rebuilds the state
+        or recomputes, never reads wrong bytes: the hash leaves the index first.
+        """
+        if not envs.ATOM_STORE_STATE_DROP_SUPERSEDED:
+            return
+        loaded = self.take_resumed_from(req_id)
+        if resumed == -1:
+            resumed = loaded
+        newer = [int(h) for h in stored if h != resumed]
+        if resumed == -1 or not newer or is_shared(resumed):
+            return
+        if any(h in self.hashes for h in newer):
+            self.want_remove(resumed)
+            return
+        for h in newer:
+            self._supersedes[h] = int(resumed)
+            self._supersedes.move_to_end(h)
+        while len(self._supersedes) > _RESUMED_FROM_CAP:
+            self._supersedes.popitem(last=False)
 
     def want_remove(self, h: int) -> None:
         """`h` is superseded: stop voting for it and have every holder remove

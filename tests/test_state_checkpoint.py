@@ -1547,6 +1547,9 @@ class TestPagedCopyCheckpoint:
         def want_touch(self, h):
             pass
 
+        def on_release(self, req_id, resumed, stored, is_shared):
+            pass
+
         def request_load(self, req_id, h):
             if h not in self.hashes:
                 return False
@@ -5169,6 +5172,9 @@ class TestPagedAllocateAimsTheStateLegAtTheJointBoundary:
             return self.can_load and h in self.hashes
 
         def want_touch(self, h):
+            pass
+
+        def on_release(self, req_id, resumed, stored, is_shared):
             pass
 
         def request_load(self, req_id, h):

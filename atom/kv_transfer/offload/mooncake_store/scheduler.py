@@ -73,6 +73,8 @@ _MAX_OFFERS_PER_BATCH = 64
 # that chunk is not a hole; a premature removal costs only a re-put by the next
 # prefill of the prefix, which checks each rank's chunks again before it puts.
 _COEVICT_HOLE_GRACE_S = 5.0
+# A hole not seen by any lookup for longer than this is treated as new again.
+_COEVICT_HOLE_STALE_S = 60.0
 # Holes remembered for that grace, oldest dropped first.
 _COEVICT_HOLES_CAP = 4096
 # Orphan removals queued at once on the removal worker; more are skipped.
@@ -170,8 +172,8 @@ class _StoreLookup(StoreLookupBase):
         self._coevict = bool(envs.ATOM_STORE_COEVICT_ORPHANS)
         self._coevict_lock = threading.Lock()
         self._coevict_executor: DaemonExecutor | None = None
-        # Hole key -> time.monotonic() it was first seen truncating a hit.
-        self._holes: OrderedDict[str, float] = OrderedDict()
+        # Hole key -> (first, last) time.monotonic() it was seen truncating a hit.
+        self._holes: OrderedDict[str, tuple[float, float]] = OrderedDict()
         self._probe_warned = False
         self._next_coevict_warning_at = 0.0
         # Orphan objects removed, refused or failed, and skipped (queue full).
@@ -412,7 +414,13 @@ class _StoreLookup(StoreLookupBase):
         with self._coevict_lock:
             ripe = True
             for hole in holes:
-                first = self._holes.setdefault(hole, now)
+                first, last = self._holes.get(hole, (now, now))
+                if now - last > _COEVICT_HOLE_STALE_S:
+                    # Not seen for a while: a fresh put may be under way since,
+                    # so the grace starts again.
+                    first = now
+                self._holes[hole] = (first, now)
+                self._holes.move_to_end(hole)
                 ripe = ripe and now - first >= _COEVICT_HOLE_GRACE_S
             while len(self._holes) > _COEVICT_HOLES_CAP:
                 self._holes.popitem(last=False)
@@ -446,7 +454,8 @@ class _StoreLookup(StoreLookupBase):
             if client is None:
                 raise RuntimeError("the pool's client is closed")
             codes = client.remove_many(orphans, force=False)
-        except Exception as exc:  # noqa: BLE001  # best effort
+        # pybind maps C++ exceptions to RuntimeError (or ValueError, OSError).
+        except (RuntimeError, ValueError, OSError) as exc:  # counted, logged below
             codes, failure = None, exc
         removed = sum(1 for code in codes or () if code == 0)
         failed = len(orphans) - removed

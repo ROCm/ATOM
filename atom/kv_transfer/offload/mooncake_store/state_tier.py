@@ -385,6 +385,9 @@ class MooncakeStoreStateConnector(
         self._touch_inflight: tuple[list, Future] | None = None
         self.state_images_removed = 0
         self._warned_remove_failure = False
+        # The last remove batch sent to the touch thread: like a touch, one
+        # still inside the Store keeps the client open (`_stop_client_users`).
+        self._remove_inflight: Future | None = None
 
     def close(self) -> None:
         self._touch_executor.shutdown()
@@ -405,19 +408,25 @@ class MooncakeStoreStateConnector(
         # The engine's window on the Store, past every load's deadline.
         return self._store_cfg.save_abandon_timeout_s
 
-    def _stop_client_users(self) -> bool:
-        # A touch still inside `exists` keeps the client open.
+    def _store_calls_done(self) -> bool:
+        # A touch still inside `exists`, or a remove batch still inside the
+        # Store, keeps the client open. Both run on the one touch thread.
         inflight = self._touch_inflight
-        return super()._stop_client_users() and (inflight is None or inflight[1].done())
+        remove = self._remove_inflight
+        return (inflight is None or inflight[1].done()) and (
+            remove is None or remove.done()
+        )
+
+    def _stop_client_users(self) -> bool:
+        return super()._stop_client_users() and self._store_calls_done()
 
     def _client_kept_open(self) -> None:
-        inflight = self._touch_inflight
-        if inflight is None or inflight[1].done():
+        if self._store_calls_done():
             super()._client_kept_open()
             return
         logger.warning(
-            "Mooncake Store state tier: a touch is still inside the Store; the "
-            "Store client stays open"
+            "Mooncake Store state tier: a touch or remove is still inside the "
+            "Store; the Store client stays open"
         )
 
     def _pushes_load_terminal(self, completion) -> bool:
@@ -454,9 +463,14 @@ class MooncakeStoreStateConnector(
             return
         codec = self._state_tier.codec
         future = self._touch_executor.submit(codec.remove_many, list(removes))
+        if future is None:  # executor shut down: the Store's eviction takes them
+            return
+        self._remove_inflight = future
         future.add_done_callback(self._note_removes)
 
     def _note_removes(self, future) -> None:
+        if future.cancelled():  # the tier closed before the batch ran
+            return
         try:
             self.state_images_removed += future.result()
         except Exception:
