@@ -580,6 +580,28 @@ class TestScheduler:
         assert not isinstance(sched.block_manager.kv, RetainingBlockPool)
         assert sched.waiting_retention is None
 
+    def test_no_prefix_caching_runs_no_retention(self, monkeypatch):
+        """The switch needs prefix caching: without it nothing is hashed, so
+        there is nothing to claim."""
+        monkeypatch.setenv("ATOM_SCHED_RETAIN_WAITING_PREFIX", "1")
+        sched = Scheduler(
+            MockConfig(enable_prefix_caching=False, kv_cache_block_size=4)
+        )
+        assert type(sched.block_manager.kv) is BlockPool
+        assert sched.waiting_retention is None
+
+    def test_the_window_names_the_first_64_waiting(self, monkeypatch, seq_factory):
+        """Only the head `_RETAIN_WAITING_DEPTH` (64) waiting requests are
+        named; the 65th's prefix is not claimed."""
+        sched = self._sched(monkeypatch, on=True)
+        seqs = [seq_factory([1000 + 8 * i + t for t in range(5)]) for i in range(65)]
+        sched.waiting_retention.refresh(seqs)
+        assert sched.waiting_retention._signature == tuple(s.id for s in seqs[:64])
+        named = set(sched.block_manager.kv.retention)
+        bm = sched.block_manager
+        assert set(bm.full_prompt_chain(seqs[63])) <= named
+        assert not set(bm.full_prompt_chain(seqs[64])) & named
+
 
 def test_off_runs_the_plain_pool_and_store(monkeypatch):
     """#4372 K6: with retention off the pool is `BlockPool` itself and the
