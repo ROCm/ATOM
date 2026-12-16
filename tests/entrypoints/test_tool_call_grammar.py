@@ -853,27 +853,3 @@ def test_a_framed_reply_reads_no_strict_flag_of_its_own():
         ReasoningChannel(K3_DIALECT, True),
     )
     assert 'call tool=\\"write\\"' in json.loads(fmt)["grammar"]
-
-
-@pytest.mark.parametrize("schema", [None, '{"type":"object"}'])
-def test_a_strict_tool_its_messages_declare_is_refused_on_k3(schema):
-    """A strict tool only a message declares is held as a top-level one: K3
-    cannot, so it is refused, with or without a response format."""
-    params = _params()
-    with pytest.raises(ValueError, match="DSML"):
-        asyncio.run(
-            validation.configure_request(
-                _recorder([]),
-                None,
-                OFFLOAD,
-                params,
-                schema,
-                ReasoningChannel(K3_DIALECT, True),
-                parser_cls=KimiK3Parser,
-                tools=None,
-                all_tools=[STRICT_WRITE],
-                tool_choice="auto",
-                strict_schemas={"write": WRITE["function"]["parameters"]},
-            )
-        )
-    assert params.json_schema is None

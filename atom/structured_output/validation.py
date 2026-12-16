@@ -878,11 +878,8 @@ async def configure_request(
         )
         reasoning_end = ""
     else:
-        # Strict tools are held to their schemas wherever the request declares
-        # them, its messages included; no other parser than DSML can.
-        strict_tools = tools if all_tools is None or not strict_schemas else all_tools
         tool_format = structured_tool_format(
-            parser_cls, strict_tools, tool_choice, strict_schemas
+            parser_cls, tools, tool_choice, strict_schemas
         )
         reasoning_end = structured_reasoning_marker(channel, tokenizer)
     sampling_params.json_schema = schema

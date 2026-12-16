@@ -230,8 +230,9 @@ remain separate tasks.
 
 On `/beta/chat/completions`, a function with `"strict": true` has its
 arguments constrained by its `parameters` schema, with or without
-`response_format`, wherever the request declares it (Kimi-K3's message tools
-included). `/v1/chat/completions` keeps ignoring `strict`.
+`response_format`. It must be a top-level tool, where the reply's calls are
+parsed: one only a message declares (Kimi-K3's dynamic tools) is refused with
+HTTP 400. `/v1/chat/completions` keeps ignoring `strict`.
 
 Strict tools are constrained decoding, so a request with them is refused with
 HTTP 400 with any tool parser other than DSML (Kimi-K3's included), and
