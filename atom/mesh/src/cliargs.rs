@@ -230,7 +230,7 @@ pub struct CliArgs {
     #[arg(
         long,
         default_value = "cache_aware",
-        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic"],
+        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "least_load"],
         help_heading = "Routing Policy"
     )]
     pub policy: String,
@@ -263,8 +263,8 @@ pub struct CliArgs {
     #[arg(long, default_value_t = 1.25, help_heading = "Routing Policy")]
     pub prefix_hash_load_factor: f64,
 
-    /// Tokens the agentic and dp_sticky (prefill) policies charge per in-flight
-    /// request; keep it equal to the engine's ATOM_DP_LB_REQ_EQUIV
+    /// Tokens the agentic, dp_sticky (prefill) and least_load policies charge per
+    /// in-flight request; keep it equal to the engine's ATOM_DP_LB_REQ_EQUIV
     #[arg(long, default_value_t = crate::policies::DEFAULT_REQUEST_TOKEN_EQUIVALENT, help_heading = "Routing Policy")]
     pub agentic_request_token_equivalent: u64,
 
@@ -286,7 +286,23 @@ pub struct CliArgs {
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     pub dp_aware: bool,
 
-    /// Follow the KV cache events each worker reports at /kv_event_sources (ATOM),
+    /// With --dp-aware, the pools whose DP ranks the router addresses (comma-separated:
+    /// regular, prefill, decode, encode; default every pool). An engine of a pool left out
+    /// stays one worker and places requests on its own ranks (its --dp-load-balance):
+    /// with --kv-events, such an engine of several ranks has none of them followed (one worker
+    /// follows one rank; an engine of a single rank still is). idx2idx rank mapping needs
+    /// the prefill and the decode pool. On the vLLM backend, a prefill engine of several
+    /// ranks left out pairs as it does without --dp-aware: decode is given rank 0's engine id
+    #[arg(
+        long,
+        value_delimiter = ',',
+        requires = "dp_aware",
+        help_heading = "Routing Policy"
+    )]
+    pub dp_aware_pools: Vec<String>,
+
+    /// Follow the KV cache events each worker reports at /kv_event_sources (ATOM; an
+    /// ATOM gRPC worker reports them in GetServerInfo),
     /// replaying missed batches from engines that keep them
     /// (ATOM_KV_EVENTS_REPLAY_ENDPOINT); /kv_events/sources shows every subscription
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
@@ -321,7 +337,7 @@ pub struct CliArgs {
     /// Specific policy for prefill nodes in PD mode
     #[arg(
         long,
-        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic"],
+        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "least_load"],
         help_heading = "PD Disaggregation"
     )]
     pub prefill_policy: Option<String>,
@@ -329,7 +345,7 @@ pub struct CliArgs {
     /// Specific policy for decode nodes in PD mode
     #[arg(
         long,
-        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic"],
+        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "least_load"],
         help_heading = "PD Disaggregation"
     )]
     pub decode_policy: Option<String>,
@@ -643,6 +659,9 @@ impl CliArgs {
                 eviction_interval_secs: self.eviction_interval,
                 max_tree_size: self.max_tree_size,
             },
+            "least_load" => PolicyConfig::LeastLoad {
+                request_token_equivalent: self.agentic_request_token_equivalent,
+            },
             _ => PolicyConfig::RoundRobin,
         }
     }
@@ -804,6 +823,7 @@ impl CliArgs {
             .maybe_reasoning_parser(self.reasoning_parser.as_ref())
             .maybe_tool_call_parser(self.tool_call_parser.as_ref())
             .dp_aware(self.dp_aware)
+            .dp_aware_pools(self.dp_aware_pools.clone())
             .kv_events(self.kv_events)
             .mooncake_admin_port(self.mooncake_admin_port)
             .kv_storage_deadline_ms(self.kv_storage_deadline_ms)
@@ -896,6 +916,60 @@ mod tests {
         for rate in ["-1", "2", "NaN"] {
             assert!(parse(rate).is_err(), "{rate} was accepted");
         }
+    }
+
+    #[test]
+    fn dp_aware_pools_name_pools_and_need_dp_aware() {
+        let parse = |args: &[&str]| {
+            CliArgs::try_parse_from(args).map(|args| args.to_router_config(Vec::new()))
+        };
+        let pools = |args: &[&str]| parse(args).unwrap().unwrap().dp_aware_pools;
+        assert!(parse(&["atomesh", "--dp-aware-pools", "prefill"]).is_err());
+        // An unknown pool name is the validator's to reject (one list of names).
+        assert!(
+            parse(&["atomesh", "--dp-aware", "--dp-aware-pools", "ranks"])
+                .unwrap()
+                .is_err()
+        );
+        assert!(pools(&["atomesh", "--dp-aware"]).is_empty());
+        assert!(CliArgs::default().dp_aware_pools.is_empty());
+        assert_eq!(
+            pools(&[
+                "atomesh",
+                "--dp-aware",
+                "--dp-aware-pools",
+                "prefill,encode"
+            ]),
+            ["prefill", "encode"]
+        );
+        // In P/D mode idx2idx maps a prefill rank to a decode rank: it needs both pools
+        // addressed. Regular mode pairs nothing and takes the policy as it is.
+        let idx2idx = |pd: bool, pools: &str| {
+            let mut args = vec![
+                "atomesh",
+                "--backend",
+                "atom",
+                "--dp-aware",
+                "--atom-pd-rank-mapping-policy",
+                "idx2idx",
+                "--dp-aware-pools",
+                pools,
+            ];
+            if pd {
+                args.extend(["--pd-disaggregation", "--decode", "http://d:8000"]);
+            }
+            let prefill = if pd {
+                vec![("http://p:8000".to_string(), None)]
+            } else {
+                Vec::new()
+            };
+            let args = CliArgs::try_parse_from(args).unwrap();
+            args.to_router_config(prefill)
+        };
+        assert!(idx2idx(true, "prefill").is_err());
+        assert!(idx2idx(true, "decode,encode").is_err());
+        assert!(idx2idx(true, "prefill,decode").is_ok());
+        assert!(idx2idx(false, "regular").is_ok());
     }
 
     #[test]
@@ -1230,6 +1304,7 @@ impl Default for CliArgs {
             dp_sticky_rebalance_factor: None,
             dp_sticky_rebalance_slack: 0,
             dp_aware: false,
+            dp_aware_pools: Vec::new(),
             kv_events: false,
             mooncake_admin_port: 9003,
             kv_storage_deadline_ms: 3,
