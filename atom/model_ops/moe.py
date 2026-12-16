@@ -567,6 +567,11 @@ def _select_logical(
 
 
 class FusedMoEMethodBase(QuantizeMethodBase):
+    apply_takes_out = False
+    # Whether apply() hands a strided `x` straight to AITER's fused_moe; see
+    # `FusedMoE.takes_views` for the layer as a whole.
+    takes_views = False
+
     # Set by a method that fixes OCP E4M3 bytes up to E4M3FNUZ after loading.
     need_normalize_e4m3fn_to_e4m3fnuz: bool = False
 
@@ -1590,6 +1595,17 @@ def _herd_routing(layer: torch.nn.Module) -> bool:
 
 
 class Mxfp4MoEMethod(FusedMoEMethodBase):
+    apply_takes_out = True
+
+    @property
+    def takes_views(self) -> bool:
+        # Only the direct fused_moe call; Triton and modular kernels read x densely.
+        return (
+            self.fused_experts is None
+            and not self.use_triton
+            and not self.use_triton_ep
+        )
+
     def __init__(self, quant_config: LayerQuantConfig, moe: FusedMoEConfig):
         super().__init__(moe)
         self.quant_config = quant_config
@@ -2295,6 +2311,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         scheduled_tokens_gpu: torch.Tensor | None = None,
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # ATOM_USE_TRITON_MOE_DECODE splits the two kernels by phase: the weights
         # sit in the FlyDSL layout, so prefill falls through to the FlyDSL tail
@@ -2613,6 +2630,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 # writes the output in the model dtype, not x's.
                 a1_scale = x_scale
                 moe_extra_args["dtype"] = self.moe.in_dtype
+            if out is not None:
+                moe_extra_args["output"] = out
             return fused_moe(
                 x,
                 layer.w13_weight,
@@ -3782,6 +3801,49 @@ moe_forward_op = direct_register_custom_op(
 )
 
 
+def moe_forward_into_output_fake(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    layer_name: str,
+    out: torch.Tensor,
+) -> None:
+    if (
+        out.shape != hidden_states.shape
+        or out.dtype != hidden_states.dtype
+        or out.device != hidden_states.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError(
+            "MoE output must match the input shape, dtype and device and be contiguous"
+        )
+
+
+def moe_forward_into_output(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    layer_name: str,
+    out: torch.Tensor,
+) -> None:
+    moe_forward_into_output_fake(hidden_states, router_logits, layer_name, out)
+    if any(torch._C._overlaps(out, x) for x in (hidden_states, router_logits)):
+        raise ValueError("MoE output must not share input storage")
+    config = get_current_atom_config()
+    layer = config.compilation_config.static_forward_context[layer_name]
+    result = layer.forward_impl(hidden_states, router_logits, out=out)
+    if result is not out:
+        out.copy_(result)
+
+
+moe_forward_into_output_op = direct_register_custom_op(
+    op_name="moe_forward_into_output",
+    op_func=moe_forward_into_output,
+    # Marking a read-only input view mutated makes AOT copy its owning tensor.
+    mutates_args=["out"],
+    fake_impl=moe_forward_into_output_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
 @FusedMoEDecoratorForPluginMode
 class FusedMoE(torch.nn.Module):
     """FusedMoE layer for MoE models.
@@ -4875,6 +4937,18 @@ class FusedMoE(torch.nn.Module):
             self.dp_size > 1
             and not self.moe_parallel_config.use_all2all_kernels
             and get_current_atom_config().enable_dp_attention
+        )
+
+    @property
+    def takes_views(self) -> bool:
+        """Whether a caller may pass a strided row view: the method hands it to
+        AITER as is, and no DP/PCP gather or SP MegaMoE reads it first (those
+        read `numel()` contiguous elements from `data_ptr()`)."""
+        return (
+            self.quant_method.takes_views
+            and self.sp_mega_moe is None
+            and not self.gathers_dp_rows
+            and not self.moe_parallel_config.pcp_merge
         )
 
     def _load_per_tensor_weight_scale(
@@ -6017,12 +6091,23 @@ class FusedMoE(torch.nn.Module):
             router_logits.dtype
         )
 
-    def forward(self, hidden_states: torch.Tensor, router_logits: torch.Tensor):
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        out: torch.Tensor | None = None,
+    ):
         # The custom op is an opaque boundary for torch.compile and for
         # TorchDispatchMode (FakeTensorMode, make_fx); eager calls skip it.
+        router_logits = self._routing_logits(hidden_states, router_logits)
+        if out is not None:
+            moe_forward_into_output_op(
+                hidden_states, router_logits, self.layer_name, out
+            )
+            return out
         return moe_forward_op(
             hidden_states,
-            self._routing_logits(hidden_states, router_logits),
+            router_logits,
             self.layer_name,
         )
 
@@ -6142,6 +6227,7 @@ class FusedMoE(torch.nn.Module):
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
         placed: bool = False,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The experts on the routed rows (`x_scale`: they are in the method's
         `routed_rows_wire` already), still on logical experts: placed on the
@@ -6193,6 +6279,8 @@ class FusedMoE(torch.nn.Module):
             if shared_add is None
             else {"shared_add": shared_add, "shared_ready": shared_ready}
         )
+        if out is not None and not split and self.quant_method.apply_takes_out:
+            shared_kwargs["out"] = out
         output = self.quant_method.apply(
             layer=self,
             x=hidden_states,
@@ -6320,6 +6408,7 @@ class FusedMoE(torch.nn.Module):
         router_logits: torch.Tensor,
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
+        out: torch.Tensor | None = None,
     ):
         """`shared_add` / `shared_ready`: see `forward_maybe_comm_fused`."""
         assert self.quant_method is not None
@@ -6353,6 +6442,7 @@ class FusedMoE(torch.nn.Module):
                 repeat_rows(t, dp_repeat)
                 for t in (hidden_states, topk_weights, topk_ids)
             )
+            out = None
 
         # The stand-in copies make the rows the logical group's, as a gather
         # would.
@@ -6364,6 +6454,7 @@ class FusedMoE(torch.nn.Module):
             shared_add=shared_add,
             shared_ready=shared_ready,
             placed=placed,
+            out=out,
         )
 
         if dp_repeat > 1:

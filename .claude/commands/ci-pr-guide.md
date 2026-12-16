@@ -5,10 +5,15 @@
 ```bash
 black .              # code formatting
 ruff check .         # lint
-python -m pytest tests/   # unit tests (no GPU needed)
+bash .github/scripts/run_unit_tests.sh      # CPU unit suite: tests/ outside tests/gpu, tests/compile_only, tests/plugin and test_openai_server.py (no GPU)
+bash .github/scripts/run_compile_only_unit_tests.sh  # compile-only unit suite: tests/compile_only (the AITER stack, no GPU visible)
+bash .github/scripts/run_gpu_unit_tests.sh  # GPU unit suite: tests/gpu (on a GPU host)
 ```
 
 CI enforces black + ruff in the `pre-checks` stage — failure skips all downstream jobs.
+The CPU unit suite runs in `pre-checks` too; the GPU unit suite runs in
+`.github/workflows/atom-gpu-unit-test.yaml` (its `multi_gpu` tests are not run by CI
+for now: `run_gpu_unit_tests.sh multi_gpu` runs them by hand).
 
 ## CI Pipeline
 
@@ -52,7 +57,7 @@ PR/Push → pre-checks (black + ruff)
 ## PR Submission Checklist
 
 1. [ ] `black .` and `ruff check .` pass
-2. [ ] `python -m pytest tests/` passes
+2. [ ] The CPU unit suite passes (`run_unit_tests.sh`), and on a GPU host the compile-only and GPU unit suites (`run_compile_only_unit_tests.sh`, `run_gpu_unit_tests.sh`) for any change under `tests/compile_only`, `tests/gpu` or the code they drive
 3. [ ] If model changes: confirm no `@support_torch_compile` decorated files were modified
 4. [ ] If new model: CI matrix entry added
 5. [ ] If accuracy-related changes: local `lm_eval` GSM8K validation done

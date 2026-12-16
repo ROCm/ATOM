@@ -1,17 +1,22 @@
 # SPDX-License-Identifier: MIT
-"""Exercise real client I/O and shell exit traps, without a GPU or model."""
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""Exercise real client I/O and the bundle owner (`results run`), without a
+GPU or model."""
 
 import asyncio
 import json
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from wait_helpers import WAIT_S, wait_until
 
 from atom.benchmarks.results.io import iter_jsonl, read_json
 from atom.benchmarks.results.records import RequestRecorder
@@ -128,81 +133,125 @@ def test_aiperf_failure_after_export_is_not_reported_as_success(tmp_path):
         env=env,
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=WAIT_S,
         check=False,
     )
     assert (output / "profile_export_aiperf.json").is_file()
     assert result.returncode == 17, result.stderr
 
 
-@pytest.mark.parametrize("code", [17, 143])
-def test_exit_trap_preserves_failure(tmp_path, code):
-    command = f"""set -euo pipefail
-source .github/scripts/benchmark_bundle.sh
-BENCH_CMD=(false)
-start_benchmark_bundle
-exit {code}
-"""
-    result = subprocess.run(
-        ["bash", "-c", command],
+def owner(tmp_path, phase):
+    """`results run` (the bundle owner) over the phase `bash -c phase`."""
+    work = tmp_path / "evidence"
+    return [
+        sys.executable,
+        "-m",
+        "atom.benchmarks.results",
+        "run",
+        "--kind=random",
+        "--model=fixture",
+        "--concurrency=1",
+        f"--work={work}",
+        f"--output={tmp_path / 'bundle'}",
+        "--server-url=http://localhost:1/metrics",
+        f"--records={work / 'requests.jsonl'}",
+        f"--client-log={tmp_path / 'client.log'}",
+        f"--harness-summary={tmp_path / 'result.json'}",
+        "--",
+        "bash",
+        "-c",
+        phase,
+    ]
+
+
+def run_owner(tmp_path, phase):
+    return subprocess.run(
+        owner(tmp_path, phase),
         cwd=ROOT,
         env=lifecycle_env(tmp_path),
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=WAIT_S,
         check=False,
     )
+
+
+@pytest.mark.parametrize("code", [17, 143])
+def test_a_failing_phase_is_packaged_with_its_status(tmp_path, code):
+    result = run_owner(tmp_path, f"exit {code}")
     assert result.returncode == code, result.stderr
     validation = read_json(tmp_path / "bundle/validation.json")
     assert validation["exit_code"] == code
     assert not validation["measurement_valid"]
 
 
-def test_signal_stops_client_then_packages(tmp_path):
-    command = """set -euo pipefail
-source .github/scripts/benchmark_bundle.sh
-BENCH_CMD=(false)
-start_benchmark_bundle
-set -m
-sleep 60 &
-CLIENT_PID=$!
-set +m
-printf '%s' "$CLIENT_PID" > "$ATOM_BUNDLE_WORK/client.pid"
-wait "$CLIENT_PID"
-"""
+def test_a_phase_that_gives_up_leaves_its_client_to_the_owner(tmp_path):
+    # As after a failed drain: the phase exits, its client still running.
+    marker = tmp_path / "evidence/client.pid"
+    result = run_owner(tmp_path, f'sleep 60 & printf %s $! > "{marker}"; exit 4')
+    assert result.returncode == 4, result.stderr
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(marker.read_text()), 0)
+    assert read_json(tmp_path / "bundle/validation.json")["exit_code"] == 4
+
+
+def _signalled_run(tmp_path, phase, signalled_once):
+    """Start the owner over `phase`, SIGTERM it once `signalled_once()` holds;
+    return its exit status and stderr."""
     process = subprocess.Popen(
-        ["bash", "-c", command],
+        owner(tmp_path, phase),
         cwd=ROOT,
         env=lifecycle_env(tmp_path),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
-    marker = tmp_path / "evidence/client.pid"
     try:
-        deadline = time.monotonic() + 10
-        while not marker.exists() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert marker.exists()
-        pid = int(marker.read_text())
+        wait_until(signalled_once, "the phase to get there")
         process.send_signal(signal.SIGTERM)
-        _, stderr = process.communicate(timeout=15)
-        assert process.returncode == 143, stderr
-        with pytest.raises(ProcessLookupError):
-            os.kill(pid, 0)
-        assert read_json(tmp_path / "bundle/validation.json")["exit_code"] == 143
+        _, stderr = process.communicate(timeout=WAIT_S)
+        return process.returncode, stderr
     finally:
         if process.poll() is None:
             process.kill()
             process.communicate()
 
 
+def test_signal_stops_client_then_packages(tmp_path):
+    marker = tmp_path / "evidence/client.pid"
+    # The redirection creates the file before printf writes the pid.
+    rc, stderr = _signalled_run(
+        tmp_path,
+        f'sleep 60 & printf %s $! > "{marker}"; wait',
+        lambda: marker.exists() and marker.read_text(),
+    )
+    assert rc == 143, stderr
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(marker.read_text()), 0)
+    assert read_json(tmp_path / "bundle/validation.json")["exit_code"] == 143
+
+
+@pytest.mark.parametrize("attempt", range(5))
+def test_a_signal_as_the_client_forks_is_packaged_once_as_the_signal(tmp_path, attempt):
+    # The signal lands while the phase forks its client, before the fork
+    # execs: what used to let a forked shell run the bundle's EXIT trap, and
+    # package exit code 0 ahead of its parent.
+    started = tmp_path / "evidence/started"
+    rc, stderr = _signalled_run(
+        tmp_path,
+        f': > "{started}"; while :; do sleep 60 & done',
+        started.exists,
+    )
+    assert rc == 143, stderr
+    assert read_json(tmp_path / "bundle/validation.json")["exit_code"] == 143
+
+
 @pytest.mark.parametrize("code", [0, 17])
 def test_client_exit_stops_scraping_before_drain(tmp_path, code):
     # Run the actual client subprocess block without launching a model. An
     # idle collector represents /metrics traffic that prevents a quiet log.
-    script = (ROOT / ".github/scripts/atom_test.sh").read_text()
-    client = script.rsplit("  set -m\n  (\n", 1)[1].split("  ) &", 1)[0]
+    script = (ROOT / ".github/scripts/benchmark_phase.sh").read_text()
+    client = script.split("\n(\n", 1)[1].split("\n) &", 1)[0]
     command = (
         """sleep 60 &
 ATOM_BUNDLE_COLLECTOR_PID=$!
@@ -233,7 +282,7 @@ exit "$client_rc"
         ],
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=WAIT_S,
         check=False,
     )
     assert result.returncode == code, result.stderr

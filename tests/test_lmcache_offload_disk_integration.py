@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 from __future__ import annotations
 
 import importlib.util
-import time
 import uuid
 from pathlib import Path
 
 import pytest
+from wait_helpers import wait_until
 
 from atom.kv_transfer.offload.hybrid.dsv4.codec import (
     DSV4CheckpointHeader,
@@ -17,7 +18,10 @@ from atom.kv_transfer.offload.hybrid.dsv4.codec import (
     decode_checkpoint,
     encode_checkpoint,
 )
-from atom.kv_transfer.offload.metadata import ATOMRawBytesLMCacheMetadata
+from atom.kv_transfer.offload.metadata import (
+    ATOMRawBytesLMCacheMetadata,
+    opaque_record_format,
+)
 
 torch = pytest.importorskip(
     "torch",
@@ -29,7 +33,6 @@ _LMCACHE_AVAILABLE = importlib.util.find_spec("lmcache") is not None
 if _LMCACHE_AVAILABLE:
     from lmcache.v1.cache_engine import LMCacheEngineBuilder
     from lmcache.v1.config import LMCacheEngineConfig
-    from lmcache.v1.memory_management import MemoryFormat
     from lmcache.v1.metadata import LMCacheMetadata
 
 pytestmark = pytest.mark.skipif(
@@ -58,7 +61,7 @@ class _CPUBytesConnector:
                 .remainder(256)
                 .to(torch.uint8)
             )
-            memory_obj.tensor.copy_(payload)
+            memory_obj.tensor.reshape(-1).copy_(payload)
             self.expected.append(payload.clone())
 
     def batched_to_gpu(self, memory_objs, starts, ends, **kwargs) -> None:
@@ -66,40 +69,25 @@ class _CPUBytesConnector:
         self.retrieved = []
         for memory_obj in memory_objs:
             assert memory_obj.tensor is not None
-            self.retrieved.append(memory_obj.tensor.detach().cpu().clone())
+            self.retrieved.append(memory_obj.tensor.reshape(-1).detach().cpu().clone())
 
 
-def _wait_for_disk_chunks(
-    engine,
-    tokens: list[int],
-    disk_path: Path,
-    *,
-    timeout_s: float = 5.0,
-) -> list[Path]:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        files = list(disk_path.rglob("*.pt"))
-        if len(files) == 2 and engine.lookup(
-            tokens, search_range=["LocalDiskBackend"]
-        ) == len(tokens):
-            return files
-        time.sleep(0.01)
+def _wait_for_disk_chunks(engine, tokens: list[int], disk_path: Path) -> list[Path]:
+    wait_until(
+        lambda: len(list(disk_path.rglob("*.pt"))) == 2
+        and engine.lookup(tokens, search_range=["LocalDiskBackend"]) == len(tokens),
+        "both chunks written to the local disk",
+    )
     return list(disk_path.rglob("*.pt"))
 
 
 def _wait_for_disk_sidecar(
-    store: DSV4CheckpointStore,
-    key: DSV4CheckpointKey,
-    disk_path: Path,
-    *,
-    timeout_s: float = 5.0,
+    store: DSV4CheckpointStore, key: DSV4CheckpointKey, disk_path: Path
 ) -> list[Path]:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        files = list(disk_path.rglob("*.pt"))
-        if files and store.contains(key):
-            return files
-        time.sleep(0.01)
+    wait_until(
+        lambda: any(disk_path.rglob("*.pt")) and store.contains(key),
+        "the sidecar written to the local disk",
+    )
     return list(disk_path.rglob("*.pt"))
 
 
@@ -144,7 +132,7 @@ def test_lmcache_local_disk_round_trip_without_cpu_hot_cache(tmp_path: Path):
         lambda obj, source: obj,
     )
     try:
-        engine.fmt = MemoryFormat.KV_2LTD
+        engine.fmt = opaque_record_format()
         engine.post_init()
         assert engine.storage_manager is not None
         assert "LocalDiskBackend" in engine.storage_manager.list_backends()
@@ -214,7 +202,7 @@ def test_slot_sidecar_aos1_round_trip_through_real_lmcache_disk(tmp_path: Path):
     )
 
     try:
-        engine.fmt = MemoryFormat.KV_2LTD
+        engine.fmt = opaque_record_format()
         engine.post_init()
         assert engine.storage_manager is not None
         assert "LocalDiskBackend" in engine.storage_manager.list_backends()

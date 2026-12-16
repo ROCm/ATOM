@@ -338,6 +338,41 @@ def _seq_log_ratio(
     return lr_sum
 
 
+def rollout_is_weights(
+    log_ratio: Tensor,
+    response_mask: Tensor,
+    rollout_is: str = "token",
+    rollout_is_threshold: str | float = 2.0,
+    rollout_is_seq_reduction: str = "sum",
+) -> tuple[Tensor, Tensor]:
+    """Truncated importance-sampling weights ``exp(log_ratio)`` and the raw ones
+    before truncation, both masked; no metrics, so cheap enough to call per row."""
+    valid_levels = {"token", "sequence"}
+    if rollout_is not in valid_levels:
+        raise ValueError(
+            f"Invalid rollout_is: {rollout_is}. Must be one of {valid_levels}."
+        )
+
+    threshold_upper, threshold_lower = _parse_rollout_is_threshold(rollout_is_threshold)
+
+    if rollout_is == "token":
+        log_ratio_safe = torch.clamp(log_ratio, min=-SAFETY_BOUND, max=SAFETY_BOUND)
+        raw_weights = torch.exp(log_ratio_safe)
+    else:  # sequence
+        lr_sum = _seq_log_ratio(log_ratio, response_mask, rollout_is_seq_reduction)
+        lr_sum_safe = torch.clamp(lr_sum, min=-SAFETY_BOUND, max=SAFETY_BOUND)
+        raw_weights = torch.exp(lr_sum_safe).expand_as(log_ratio)
+
+    raw_weights = raw_weights * response_mask
+
+    if threshold_lower is None:
+        is_weights = raw_weights.clamp(max=threshold_upper)
+    else:
+        kept = (raw_weights >= threshold_lower) & (raw_weights <= threshold_upper)
+        is_weights = torch.where(kept, raw_weights, torch.zeros_like(raw_weights))
+    return is_weights, raw_weights
+
+
 def compute_rollout_correction_weights(
     log_ratio: Tensor,
     response_mask: Tensor,
@@ -350,30 +385,14 @@ def compute_rollout_correction_weights(
 
     Returns (is_weights [B, T], metrics).
     """
-    valid_levels = {"token", "sequence"}
-    if rollout_is not in valid_levels:
-        raise ValueError(
-            f"Invalid rollout_is: {rollout_is}. Must be one of {valid_levels}."
-        )
-
     threshold_upper, threshold_lower = _parse_rollout_is_threshold(rollout_is_threshold)
-    use_icepop = threshold_lower is not None
-
-    if rollout_is == "token":
-        log_ratio_safe = torch.clamp(log_ratio, min=-SAFETY_BOUND, max=SAFETY_BOUND)
-        raw_weights = torch.exp(log_ratio_safe)
-    else:  # sequence
-        lr_sum = _seq_log_ratio(log_ratio, response_mask, rollout_is_seq_reduction)
-        lr_sum_safe = torch.clamp(lr_sum, min=-SAFETY_BOUND, max=SAFETY_BOUND)
-        raw_weights = torch.exp(lr_sum_safe).expand_as(log_ratio)
-
-    raw_weights = raw_weights * response_mask
-
-    if not use_icepop:
-        is_weights = raw_weights.clamp(max=threshold_upper)
-    else:
-        kept = (raw_weights >= threshold_lower) & (raw_weights <= threshold_upper)
-        is_weights = torch.where(kept, raw_weights, torch.zeros_like(raw_weights))
+    is_weights, raw_weights = rollout_is_weights(
+        log_ratio,
+        response_mask,
+        rollout_is,
+        rollout_is_threshold,
+        rollout_is_seq_reduction,
+    )
 
     # Metrics
     metrics: dict[str, float] = {}
@@ -455,7 +474,7 @@ def compute_rollout_correction_weights(
             (raw_seq_mean < th_lower_eff2).float().mean().item()
         )
 
-    if use_icepop:
+    if threshold_lower is not None:
         oob = (raw_weights < threshold_lower) | (raw_weights > threshold_upper)
         metrics["rollout_is_oob_ratio"] = _masked_mean(
             oob.float(), response_mask
@@ -625,6 +644,27 @@ def _resolve_rollout_correction_config(config: Any) -> RolloutCorrectionConfig:
     raise TypeError(f"Expected RolloutCorrectionConfig, got {type(config)!r}")
 
 
+def fill_unreported_log_probs(
+    rollout_lp: Tensor, own_lp: Tensor, mask: Tensor
+) -> tuple[Tensor, Tensor]:
+    """Take ``own_lp`` at the response positions the engine never reported.
+
+    ``rollout_log_probs`` is zero-initialised and then filled per reported
+    token, so an exact 0.0 inside the response mask is ambiguous: either the
+    engine never reported that position, or the token was so certain that
+    log p underflowed to 0. Reading an unreported position literally means
+    probability 1, the largest value possible, which skews the IS ratio;
+    substituting the trainer's own value makes the ratio 1. For a genuinely
+    saturated token ``own_lp`` is ~0 there too, so the substitution costs
+    nothing.
+
+    Returns:
+        The filled log-probs and the mask of the positions filled.
+    """
+    unreported = (rollout_lp == 0.0) & (mask > 0)
+    return torch.where(unreported, own_lp, rollout_lp), unreported
+
+
 def _clean_batch_logprobs(
     batch: DataProto,
 ) -> tuple[Tensor, Tensor, Tensor, str]:
@@ -654,27 +694,20 @@ def _clean_batch_logprobs(
         mask[..., :width],
     )
 
-    # ``rollout_log_probs`` is zero-initialised and then filled per reported
-    # token, so an exact 0.0 inside the response mask is ambiguous: either the
-    # engine never reported that position, or the token was so certain that
-    # log p underflowed to 0. Reading an unreported position literally means
-    # probability 1, the largest value possible, which saturates the IS ratio;
-    # substituting the trainer's own value makes the ratio 1. For a genuinely
-    # saturated token ``old_log_probs`` is ~0 there too, so the substitution
-    # costs nothing. The logged mean tells the two apart.
+    # The logged mean tells a reporting gap from a certain token.
     #
     # A score-centering head settles it: ``_attach_score_centering_head`` refuses a
     # batch with any response position the sampler did not report, so with a head
     # every 0.0 is real, and SC reads it as q_y next to that head -- substituting it
     # would move SC's IS weight off the sampler's value.
     if "rollout_topk_logprobs" in batch.tensors:
-        unreported = torch.zeros_like(mask_w, dtype=torch.bool)
+        filled, unreported = roll_w, torch.zeros_like(mask_w, dtype=torch.bool)
     else:
-        unreported = (roll_w == 0.0) & (mask_w > 0)
+        filled, unreported = fill_unreported_log_probs(roll_w, old_w, mask_w)
     n_unreported = int(unreported.sum())
     if n_unreported:
         subst_mean = float(old_w[unreported].mean())
-        roll_w = torch.where(unreported, old_w, roll_w)
+        roll_w = filled
         patched = rollout_lp.clone()
         patched[..., :width] = roll_w
         batch.tensors["rollout_log_probs"] = patched

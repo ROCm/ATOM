@@ -6,9 +6,29 @@ ATOM is a lightweight LLM inference engine built on AITER GPU kernels for the AM
 
 ```bash
 pip install -e .                          # editable install
-python -m pytest tests/                   # all tests (no GPU needed — mocks AITER and torch.cuda)
+bash .github/scripts/run_unit_tests.sh     # CPU suite: tests/ outside tests/gpu, tests/compile_only, tests/plugin and test_openai_server.py (no GPU, no AITER)
+bash .github/scripts/run_compile_only_unit_tests.sh  # compile-only suite: tests/compile_only, no GPU visible (needs the AITER stack)
+bash .github/scripts/run_gpu_unit_tests.sh # GPU suite: tests/gpu, one GPU per worker (needs GPUs and the AITER stack)
+bash .github/scripts/run_gpu_unit_tests.sh multi_gpu  # the multi_gpu(n) tests; not run by CI for now
 black . && ruff check .                   # format + lint (CI enforced)
 ```
+
+A unit test lives in exactly one suite: one that needs a GPU goes under
+`tests/gpu/`; one that needs the GPU stack (AITER, Triton, FlyDSL, MoRI) but
+no GPU -- a kernel built and checked, none launched -- under
+`tests/compile_only/`; both mirror `tests/`, and everything else stays in
+`tests/`. Outside all three: `tests/plugin/` (the SGLang / vLLM / RTP-LLM
+plugin tests) and `tests/entrypoints/test_openai_server.py` (a live server),
+which no CI job runs (`run_unit_tests.sh` says why). On the hosts each suite
+is for -- the CPU suite on one without the GPU stack, the compile-only suite
+with the stack and no GPU visible, the GPU suite with a GPU and the stack --
+none skips a test for a missing GPU or GPU stack: a GPU test in the CPU suite
+fails there, `tests/compile_only/conftest.py` fails its suite where the stack
+is missing or a GPU is visible, and `tests/gpu/conftest.py` fails the GPU
+suite on a host without a GPU or the stack. (A CPU-suite test run on a host
+with AITER is in none of these: there `aiter_stub.atom_without_aiter` skips
+rather than mix the real AITER with its stand-ins.) A test that needs several
+GPUs in one process is marked `multi_gpu(n)`.
 
 ## Running
 
@@ -114,7 +134,11 @@ Key entry points:
   the model plan's `kernels(step)` -> the build keys, each built, compiled and
   gated on every rank on the step's first `prepare`, then a read-only
   `StepLaunchers` the forward looks each key up in; `kernels(step)` raising
-  anything but `MonoUnsupported` raises on every rank), the routing wrapper's
+  anything but `MonoUnsupported` raises on every rank; a step taken instead
+  from an `aot_preload.AotPreloader` where one holds its keys: built from the
+  model's install by CPU child processes into aiter's FlyDSL AOT cache and
+  gated there, the model supplying its `AotKernels` -- cache name, sources,
+  entry key, builder, ABI, as V4.1's `indexer_aot`), the routing wrapper's
   lazy runner (`route`), debug wait reports, kernel argument tables, compile-only
   builds and their traced hand-offs (`compile.trace` / `compile.check_traced`),
   the refusals every model shares (`deployment`), a built kernel's code
@@ -160,7 +184,8 @@ Key entry points:
   deployment runs in its `build_plan.py` (MiniMax-M3, `M3Plan`; DeepSeek-V4.1 and
   Kimi-K3, both wrapped after load through
   `models.registry.mono_decode_installers`; V4.1's per-step cell decisions live in
-  `deepseek_v41/mono/{index,attention,moe}_plan.py`, each called by both the
+  `atom/mono/dsa_indexer/plan.py` (the indexer's, shared with the standalone
+  indexer) and `deepseek_v41/mono/{attention,moe}_plan.py`, each called by both the
   kernel and its CPU I3 test; its dual-copy regions in `numa_plan.py`; every
   build key a runner deploys in `build_plan.py` (`StepPlan`, made from the
   loaded model or from the HF config, so a harness builds the runner's keys;
@@ -222,7 +247,13 @@ Key entry points:
   through the selected KV slots; any model with the V3.2-style `Indexer`, keyed and
   named by the layer's `IndexerShape`, `plan.unsupported` the shapes it is not
   written for); the bf16 GEMV it shares with K1 / K2 is
-  `atom/mono/device/gemv.py`. GLM-5.2's single `kernels/kernel.py` covers the
+  `atom/mono/device/gemv.py`. The same package holds DeepSeek-V4.1's indexer
+  (q projection, FP4 MFMA scoring, Top-512; a long request's keys split over the
+  TP ranks): one standalone launch a selecting layer on the decode steps its
+  whole-layer kernels do not take (`ATOM_DSV41_MONO_INDEXER`, on by default for
+  the FP4 MFMA index cache: TP2/4/8 up to 384 rows, DP attention 2/4/8 up to 192
+  a rank; host side `deepseek_v41/mono/indexer*.py`), and the plan and query
+  pieces V4.1's whole-layer kernels score with. GLM-5.2's single `kernels/kernel.py` covers the
   whole layer, `kernels/op.py` is its host wrapper, and `kernels/geometry.py` /
   `kernels/geometry_config.py` hold its launch geometry and its own `LayerConfig`.
   What is NOT GLM-5.2's sits in `atom/mono/`: the storage vocabulary and host-side

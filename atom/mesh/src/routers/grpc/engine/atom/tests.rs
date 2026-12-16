@@ -812,6 +812,7 @@ async fn an_atom_pair_is_refused_before_any_call() {
         prefill_policy: "random",
         decode_policy: "random",
         prefill_tokens: 0,
+        decode_tokens: None,
     };
     let result = GrpcEngine::new()
         .dispatch(
@@ -1616,6 +1617,7 @@ mod pairs {
                 prefill_policy: "random",
                 decode_policy: "random",
                 prefill_tokens: 0,
+                decode_tokens: None,
             };
             let refused = engine
                 .dispatch(
@@ -1682,6 +1684,7 @@ mod pairs {
             prefill_policy: "random",
             decode_policy: "random",
             prefill_tokens: 0,
+            decode_tokens: None,
         };
         let dual = engine
             .dispatch(
@@ -1699,6 +1702,7 @@ mod pairs {
             prefill_policy: "random",
             decode_policy: "random",
             prefill_tokens: 0,
+            decode_tokens: None,
         };
         let run = tokio::spawn(async move {
             let handle = engine
