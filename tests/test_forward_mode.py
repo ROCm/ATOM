@@ -81,7 +81,13 @@ def _decide(batch=None, captured_tokens=None, **kw):
 
 
 def _fake_sync(
-    monkeypatch, *, peer_tokens, peer_bs, peer_prefill=False, peer_needs_eager=False
+    monkeypatch,
+    *,
+    peer_tokens,
+    peer_bs,
+    peer_prefill=False,
+    peer_needs_eager=False,
+    peer_mixed=False,
 ):
     """One peer rank differing from ours, without a real DP group."""
     import atom.utils.tbo.ubatching as ub
@@ -96,6 +102,45 @@ def _fake_sync(
 
     monkeypatch.setattr(torch.distributed, "all_gather", fake_all_gather)
     return ub
+
+
+@pytest.mark.parametrize(
+    "local,peer,expected_token,expected_request",
+    [
+        ("prefill", "prefill", False, False),
+        ("prefill", "decode", False, False),
+        ("decode", "decode", False, True),
+        ("mixed", "decode", True, False),
+        ("decode", "mixed", True, False),
+        ("idle", "mixed", True, False),
+    ],
+)
+def test_native_mixed_graph_across_dp(
+    monkeypatch, local, peer, expected_token, expected_request
+):
+    seqs, tokens, prompts = {
+        "prefill": (2, 10, 10),
+        "decode": (2, 2, 0),
+        "mixed": (2, 10, 9),
+        "idle": (0, 0, 0),
+    }[local]
+    _fake_sync(
+        monkeypatch,
+        peer_bs=2,
+        peer_tokens=2 if peer == "decode" else 10,
+        peer_prefill=peer == "prefill",
+        peer_mixed=peer == "mixed",
+    )
+    with mock.patch.object(TokenGraph, "bucket", return_value=16):
+        mode = _decide(
+            _batch(seqs=seqs, tokens=tokens, prefill_tokens=prompts),
+            dp_size=2,
+            token_graph_mixed_only=True,
+        )
+    assert mode.prefill_token_graph is expected_token
+    assert mode.use_cudagraph is expected_request
+    if expected_token:
+        assert mode.running_tokens == 16
 
 
 # --------------------------------------------------------------------------- #
