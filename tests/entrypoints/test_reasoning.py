@@ -881,8 +881,10 @@ class TestStopStringsEndTheAnswerNotTheReasoning:
             (
                 "<think></think>",
                 ("<tool_call>",),
-                "x</think>Sure<tool_call>\n<function=f>\n<parameter=a>\nx re. <\n"
-                "</parameter>\n</function>\n</tool_call>",
+                (
+                    "x</think>Sure<tool_call>\n<function=f>\n<parameter=a>\nx re. <\n"
+                    "</parameter>\n</function>\n</tool_call>"
+                ),
             ),
         ],
         ids=["k3", "qwen"],
