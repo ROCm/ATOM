@@ -1209,6 +1209,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # launch (aiter `flydsl_aq1`) on the steps it serves. Default on; "0" keeps
     # production's two launches (the A/B arm of the launch alone).
     "ATOM_M3_AQ": lambda: _flag_env("ATOM_M3_AQ", "1"),
+    # ... and the indexer-CP candidate exchange inside that launch (the full AQ),
+    # where the launch and the candidate mailbox serve it. Default on; "0" keeps
+    # the exchange launch behind the AQ1 launch.
+    "ATOM_M3_AQ_EXCHANGE": lambda: _flag_env("ATOM_M3_AQ_EXCHANGE", "1"),
     # MiniMax-M3 gfx1250 TP4 decode: the routed GEMM2, its deferred tail and the
     # all-reduce that takes it as one launch (`mono/gfx1250/moe_tail_ar`), where
     # this aiter's GEMM2 builder serves it. Default on; "0" keeps production's

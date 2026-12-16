@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
+import inspect
 from functools import cache
 from typing import TYPE_CHECKING
 
@@ -1464,6 +1465,19 @@ def _step_stage(stage: torch.Tensor, num_tokens: int, page_dim: int) -> torch.Te
     return stage[: -(-num_tokens // stage.shape[page_dim])]
 
 
+# The full AQ launch's count of bounded waits that gave up, a word a device, where
+# the candidate mailbox keeps none (`SparseMHAPagedAttentionImpl._aq_exchange`).
+_AQ_TIMEOUTS: dict = {}
+
+
+def _aq_timeouts(device) -> torch.Tensor:
+    key = device.index if device.index is not None else torch.cuda.current_device()
+    word = _AQ_TIMEOUTS.get(key)
+    if word is None:
+        word = _AQ_TIMEOUTS[key] = torch.zeros(1, dtype=torch.int32, device=device)
+    return word
+
+
 class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
     """MiniMax-M3 sparse attention as a first-class ``PagedAttentionImpl``.
 
@@ -1756,15 +1770,24 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         except ImportError:
             return None
         mailbox = candidate_mailbox()
-        if (
-            mailbox is None
-            # the launch speaks the mailbox protocol that counts its bounded waits
-            # (`timeouts`); another mailbox keeps the exchange launch of its own
-            or not hasattr(mailbox, "timeouts")
-            or not self.kv_nvfp4
-            or not mailbox.fits(num_tokens, self.topk)
-        ):
+        if mailbox is None or not self.kv_nvfp4 or not envs.ATOM_M3_AQ_EXCHANGE:
             return None
+        # One wire protocol (2 banks, `(bank * world + rank) * max_rows + row`
+        # slots of 64 keys, call tags, the send / recv call counters); the
+        # mailboxes differ in their fit test's arguments and in whether they count
+        # bounded waits.
+        fit = (
+            (num_tokens, self.topk)
+            if len(inspect.signature(mailbox.fits).parameters) == 2
+            else (self.indexer_cp_world, num_tokens, self.topk)
+        )
+        if not mailbox.fits(*fit):
+            return None
+        timeouts = getattr(mailbox, "timeouts", None)
+        if timeouts is None:
+            # a mailbox whose own exchange waits without a bound keeps no count:
+            # the launch's bounded waits count in a word of this module's
+            timeouts = _aq_timeouts(device)
         emit = self._nvfp4_emit_kwargs()
         if (
             not emit["emit_sparse_block_table"]
@@ -1785,7 +1808,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             peers=mailbox.peers,
             send_calls=mailbox.send_calls,
             recv_calls=mailbox.recv_calls,
-            timeouts=mailbox.timeouts,
+            timeouts=timeouts,
             max_rows=mailbox.max_rows,
             slot_keys=mailbox.MAX_TOPK,
             topk=self.topk,
