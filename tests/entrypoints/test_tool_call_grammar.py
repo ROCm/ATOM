@@ -722,7 +722,7 @@ def test_a_required_call_may_name_a_tool_its_messages_declare(choice, monkeypatc
 
 def test_strict_tools_on_k3_are_still_refused():
     params = _params()
-    with pytest.raises(ValueError, match="DSML"):
+    with pytest.raises(ValueError, match="^Strict function tools require a DSML"):
         asyncio.run(
             validation.configure_request(
                 _recorder([]),

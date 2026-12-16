@@ -83,6 +83,8 @@ def structured_tool_format(parser_cls, tools, tool_choice, strict_schemas=None):
     from atom.entrypoints.openai.tool_parser.tool_parser import qualified_tool_name
 
     if parser_cls is None or not issubclass(parser_cls, DsmlParser):
+        if strict_schemas:  # a K3 response format with tools is served
+            raise ValueError("Strict function tools require a DSML tool parser")
         raise ValueError("Structured output with tools requires a DSML tool parser")
     chosen, required = selected_tools(tools, tool_choice)
     names = [qualified_tool_name(tool) for tool in chosen]
