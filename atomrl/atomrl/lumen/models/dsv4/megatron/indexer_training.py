@@ -356,6 +356,10 @@ def freeze_for_dsv4_csa_mode(model) -> list[str]:
 
 
 def _require_grad_hook(_module, _inputs, output):
-    if isinstance(output, torch.Tensor) and not output.requires_grad:
+    if not isinstance(output, torch.Tensor):
+        raise TypeError(
+            f"DSV4 indexer warmup requires embedding output to be a Tensor, got {type(output).__name__}"
+        )
+    if not output.requires_grad:
         return output.requires_grad_()
     return output

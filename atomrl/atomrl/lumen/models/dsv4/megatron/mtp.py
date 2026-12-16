@@ -333,6 +333,9 @@ def dsv4_lr_decay_start_samples(args) -> float | None:
     if args.lr_warmup_fraction is not None:
         warmup_steps = args.lr_warmup_fraction * decay_steps
     if args.lr_decay_style == "WSD":
+        if wsd_decay_steps is None:
+            unit = "samples" if args.train_samples is not None else "iters"
+            raise ValueError(f"WSD requires --lr-wsd-decay-{unit}")
         return decay_steps - wsd_decay_steps
     return warmup_steps
 

@@ -566,3 +566,12 @@ def test_warmup_freezing_makes_the_embedding_output_require_grad(dsv4):
         not model.embedding.weight.requires_grad and model.indexer.weight.requires_grad
     )
     assert model.embedding(torch.tensor([1, 2])).requires_grad
+
+
+def test_warmup_rejects_non_tensor_embedding_output(dsv4):
+    model = torch.nn.Module()
+    model.config = SimpleNamespace(dsv4_csa_mode="warmup")
+    model.embedding = torch.nn.Identity()
+    dsv4.training.freeze_for_dsv4_csa_mode(model)
+    with pytest.raises(TypeError, match="embedding.*Tensor.*tuple"):
+        model.embedding((torch.ones(1),))

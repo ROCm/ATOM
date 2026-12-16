@@ -132,7 +132,8 @@ def dsv4_forward_step(data_iterator, model, return_schedule_plan: bool = False):
         config = get_attr_wrapped_model(model, "config")
         if config.dsv4_sample_isolation:
             if position_ids is None:
-                # Middle pipeline stages: only the sample boundaries.
+                # On middle stages without MTP, get_batch returns before advancing
+                # the iterator. Read this microbatch once for its sample boundaries.
                 position_ids = next(data_iterator)["position_ids"].cuda(
                     non_blocking=True
                 )

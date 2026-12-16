@@ -652,6 +652,22 @@ def test_mtp_loss_weight_follows_the_lr_schedule(mtp, overrides, step_weights):
         assert mtp.dsv4_mtp_loss_scaling_factor(args) == weight, step
 
 
+@pytest.mark.parametrize(
+    ("train_samples", "flag"),
+    [(None, "--lr-wsd-decay-iters"), (25600, "--lr-wsd-decay-samples")],
+)
+def test_mtp_wsd_requires_decay_window(mtp, train_samples, flag):
+    args = _schedule_args(
+        lr_decay_style="WSD",
+        train_samples=train_samples,
+        lr_decay_samples=None,
+        lr_wsd_decay_samples=None,
+        lr_warmup_samples=2560,
+    )
+    with pytest.raises(ValueError, match=flag):
+        mtp.dsv4_mtp_loss_scaling_factor(args)
+
+
 class _MTPStage(torch.nn.Module):
     """A pipeline stage's GPTModel as far as its checkpoint goes: the word embedding, tied as
     Megatron ties the MTP stage's copy, and a parameter of its own."""
