@@ -647,6 +647,85 @@ def test_a_moe_layer_built_after_the_target_is_refused(monkeypatch):
     assert dwdp._LAYERS == [target]
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_the_runner_seals_the_target_before_building_the_drafter(
+    monkeypatch, modules, enabled
+):
+    """`ModelRunner.__init__` seals the DWDP layer registry after the target
+    is built and before the drafter is, and only under `--enable-dwdp`."""
+    from unittest.mock import Mock
+
+    from atom.model_engine import model_setup
+    from atom.model_ops.fused_moe import dwdp, sp_mega_moe
+    from atom.utils import debug_helper
+
+    mr = modules[0]
+    monkeypatch.setenv("ATOM_PP_IPC", "0")
+    events = []
+
+    class DrafterReached(Exception):
+        pass
+
+    cfg = types.SimpleNamespace(
+        hf_config=types.SimpleNamespace(
+            model_type="deepseek_v4", architectures=["test"]
+        ),
+        kv_cache_block_size=4,
+        kv_cache_dtype="bf16",
+        enforce_eager=True,
+        tensor_parallel_size=1,
+        tp_world_size=1,
+        torch_dtype=torch.bfloat16,
+        parallel_config=types.SimpleNamespace(
+            data_parallel_rank_local=0, data_parallel_size=1
+        ),
+        torch_profiler_dir=None,
+        speculative_config=types.SimpleNamespace(num_speculative_tokens=1),
+        max_num_batched_tokens=8,
+        max_num_seqs=4,
+        max_model_len=16,
+        quant_config=Mock(),
+        enable_tbo=False,
+        enable_dwdp=enabled,
+        enable_mixed_prefill_decode=False,
+    )
+    monkeypatch.setattr(dwdp, "seal_dwdp_layers", lambda: events.append("seal"))
+    monkeypatch.setattr(mr, "set_current_atom_config", lambda _: None)
+    monkeypatch.setattr(mr, "DynamicChunkingWorker", lambda _: None)
+    monkeypatch.setattr(mr, "attn_family", lambda _: None)
+    monkeypatch.setattr(mr, "has_mla_indexer", lambda _: False)
+    monkeypatch.setattr(mr, "get_attn_backend", lambda _: None)
+    monkeypatch.setattr(mr, "init_exit_handler", lambda _: None)
+    monkeypatch.setattr(mr, "tokenIDProcessor", lambda *a: None)
+    monkeypatch.setattr(mr, "sampler_from_config", lambda _: None)
+    monkeypatch.setattr(
+        mr, "get_pp_group", lambda: types.SimpleNamespace(is_last_rank=True)
+    )
+    monkeypatch.setattr(model_setup, "support_model_arch_dict", {"test": "test"})
+    monkeypatch.setattr(model_setup, "resolve_obj_by_qualname", lambda _: object)
+    monkeypatch.setattr(sp_mega_moe, "initialize_sp_mega_moe", lambda *a: None)
+    monkeypatch.setattr(debug_helper, "install_block_forward_hooks", lambda _: 0)
+    monkeypatch.setattr(debug_helper, "maybe_dump_weights_and_exit", lambda _: None)
+    monkeypatch.setattr(torch, "set_default_dtype", lambda _: None)
+    monkeypatch.setattr(torch, "set_default_device", lambda _: None)
+
+    class Runner(mr.ModelRunner):
+        def _setup_device_and_distributed(self, *args):
+            self.device = torch.device("cpu")
+
+        def _build_and_load_model(self, config, model_class, device):
+            events.append("model")
+            return torch.nn.Identity()
+
+        def _build_and_load_drafter(self):
+            events.append("drafter")
+            raise DrafterReached
+
+    with pytest.raises(DrafterReached):
+        Runner(0, cfg)
+    assert events == (["model", "seal", "drafter"] if enabled else ["model", "drafter"])
+
+
 @pytest.mark.parametrize(
     "routed,world,local,shared",
     [(128, 4, 33, 1), (128, 8, 16, 0), (256, 4, 65, 1)],

@@ -24,6 +24,7 @@ import unittest
 import uuid
 from types import SimpleNamespace
 
+import pytest
 import zmq
 
 from atom.config import KVEventsConfig
@@ -273,6 +274,92 @@ class RankDeathTest(unittest.TestCase):
         self.assertFalse(
             [t for t in threading.enumerate() if t.name.endswith("-rank-death")]
         )
+
+
+class _FakeEngineProcess:
+    def __init__(self, rank):
+        self.sentinel = rank
+
+    def start(self):
+        pass
+
+    def is_alive(self):
+        return True
+
+
+class _FakeSocket:
+    def recv_multipart(self):
+        return [b"identity", b""]
+
+    def close(self, linger=None):
+        pass
+
+
+@pytest.mark.parametrize("enable_dwdp", [False, True])
+def test_launch_starts_the_rank_death_watch_only_under_dwdp(monkeypatch, enable_dwdp):
+    """`CoreManager.__init__` arms the process watch once its engines are up;
+    the watch starts a thread under DWDP only."""
+    import torch
+
+    from atom.model_engine import engine_core_mgr as ecm
+
+    started = []
+
+    class FakeThread:
+        def __init__(self, *args, name=None, **kwargs):
+            self.name = name
+
+        def start(self):
+            started.append(self.name)
+
+    def launch(config, dp_rank, local_dp_rank, addresses=None):
+        url = f"inproc://launch-{dp_rank}"
+        addresses = dict.fromkeys(
+            ("input_address", "output_address", "control_address"), url
+        )
+        return _FakeEngineProcess(dp_rank), addresses, local_dp_rank
+
+    monkeypatch.setattr(
+        torch.multiprocessing, "get_start_method", lambda allow_none=False: "spawn"
+    )
+    monkeypatch.setattr(ecm, "disaggregated_kv_role", lambda config: None)
+    monkeypatch.setattr(ecm, "layout_engines", lambda config: [(0, 0), (1, 1)])
+    monkeypatch.setattr(ecm, "engine_config", lambda config, *ranks: config)
+    monkeypatch.setattr(ecm, "launch_engine_core", launch)
+    monkeypatch.setattr(ecm, "make_zmq_socket", lambda *a, **kw: _FakeSocket())
+    monkeypatch.setattr(ecm, "Thread", FakeThread)
+    monkeypatch.setattr(
+        CoreManager, "_start_distributed_store", lambda self, config, **kw: None
+    )
+    monkeypatch.setattr(CoreManager, "_wait_for_all_ready_signals", lambda self: None)
+    monkeypatch.setattr(
+        CoreManager,
+        "_create_output_thread",
+        lambda self, *a: SimpleNamespace(start=lambda: None),
+    )
+    config = SimpleNamespace(
+        pipeline_parallel_size=1,
+        parallel_config=SimpleNamespace(is_multinode_dp=False, data_parallel_size=2),
+        enable_dp_attention=False,
+        is_multinode_tp=False,
+        dp_load_balance="round_robin",
+        tp_world_size=1,
+        prefill_context_parallel_size=1,
+        keep_finished_outputs=False,
+        asyncio_mode=False,
+        kv_events_config=KVEventsConfig(),
+        max_num_seqs=4,
+        enable_dwdp=enable_dwdp,
+    )
+    mgr = CoreManager(config)
+    try:
+        assert len(mgr.engine_core_processes) == 2
+        assert [n for n in started if n.endswith("-rank-death")] == (
+            ["Engine Core Mgr-rank-death"] if enable_dwdp else []
+        )
+    finally:
+        mgr._finalizer.detach()
+        mgr.ctx.term()
 
 
 class SharedInitialiserIsTheOnlyPathTest(unittest.TestCase):
