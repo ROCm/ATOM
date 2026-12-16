@@ -10,11 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
-pytest.importorskip("triton")
-fast_launch = pytest.importorskip(
-    "aiter.ops.triton.utils.fast_launch", exc_type=ImportError
-)
+from aiter.ops.triton.utils import fast_launch
 
 
 def _bitwise_equal(a, b):
@@ -42,9 +38,6 @@ def _plain_vs_cached(run, *launches):
     assert _bitwise_equal(second, ref)
 
 
-gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
-
-
 def _randn(*shape, dtype=torch.bfloat16, offset=0, scale=1.0, seed=0, device="cuda"):
     gen = torch.Generator(device=device).manual_seed(seed)
     numel = 1
@@ -68,7 +61,6 @@ _CONV_DIM = 2 * _K_DIM + _V_DIM
 
 @pytest.fixture
 def gdn():
-    pytest.importorskip("aiter.dist.parallel_state", exc_type=ImportError)
     from atom.model_ops import attention_gdn
     from atom.model_ops.fla_ops import l2norm
     from atom.model_ops.mamba_ops import causal_conv1d
@@ -137,7 +129,6 @@ def _gating_inputs(tokens, offset=0, device="cuda"):
     return params[0], ba[:, _V_HEADS:], ba[:, :_V_HEADS], params[1]
 
 
-@gpu
 @pytest.mark.parametrize("offset", [0, 1], ids=["aligned", "misaligned"])
 @pytest.mark.parametrize("tokens", [2112, 2096, 16, 2111, 3, 1])
 @torch.inference_mode()
@@ -154,7 +145,6 @@ def test_l2norm_and_gating_match_plain_triton_bitwise(gdn, tokens, offset):
     )
 
 
-@gpu
 @pytest.mark.parametrize("initial", [True, False], ids=["resume", "fresh"])
 @pytest.mark.parametrize("native_layout", [False, True], ids=["sglang", "native"])
 @pytest.mark.parametrize("offset", [0, 1], ids=["aligned", "misaligned"])
@@ -184,7 +174,6 @@ def test_causal_conv1d_matches_plain_triton_bitwise(
     )
 
 
-@gpu
 @torch.inference_mode()
 def test_gating_and_l2norm_replay_in_a_cuda_graph(gdn):
     """`fused_gdn_gating` also runs in the decode graph."""
@@ -204,7 +193,6 @@ def test_gating_and_l2norm_replay_in_a_cuda_graph(gdn):
 
 @pytest.fixture
 def gated():
-    pytest.importorskip("aiter.ops.enum", exc_type=ImportError)
     from atom.model_ops.qwen4_exp.ops import gated
 
     return gated
@@ -232,7 +220,6 @@ def _mul_quant_inputs(tokens, offset=0, device="cuda"):
     return x, gate, _FP8
 
 
-@gpu
 @pytest.mark.parametrize("offset", [0, 1], ids=["aligned", "misaligned"])
 @pytest.mark.parametrize("tokens", [2112, 1056, 1024, 1025, 16, 3, 1])
 @torch.inference_mode()
@@ -263,7 +250,6 @@ def _mul_inputs(tokens, per_row, offset=0, device="cuda"):
     return x, logits[:, _ROUTED_EXPERTS:], routed
 
 
-@gpu
 @pytest.mark.parametrize("per_row", [False, True], ids=["qsa", "shared_expert"])
 @pytest.mark.parametrize("offset", [0, 1], ids=["aligned", "misaligned"])
 @pytest.mark.parametrize("tokens", [2112, 2096, 16, 3, 1])
@@ -281,7 +267,6 @@ def test_sigmoid_mul_matches_plain_triton_bitwise(gated, tokens, offset, per_row
 
 @pytest.fixture
 def qsa():
-    pytest.importorskip("aiter.ops.topk", exc_type=ImportError)
     from atom.model_ops.qwen4_exp.ops import qsa
 
     return qsa
@@ -412,7 +397,6 @@ def _qsa_helper_runs(qsa, tokens, offset=0, device="cuda"):
     }
 
 
-@gpu
 @pytest.mark.parametrize("offset", [0, 1], ids=["aligned", "misaligned"])
 @pytest.mark.parametrize("tokens", [2112, 1056, 2096, 16, 2111, 3, 1])
 @torch.inference_mode()
@@ -421,7 +405,6 @@ def test_qsa_helpers_match_plain_triton_bitwise(qsa, tokens, offset):
         _plain_vs_cached(run, (getattr(qsa, attr), getattr(qsa, _KERNELS[attr])))
 
 
-@gpu
 @torch.inference_mode()
 def test_qsa_helpers_replay_in_a_cuda_graph(qsa):
     """mRoPE and the cache writes also run in the decode graph."""
@@ -493,7 +476,6 @@ def _attend(qsa, b, q):
     return [out]
 
 
-@gpu
 @pytest.mark.parametrize("offset", [0, 1], ids=["aligned", "misaligned"])
 @pytest.mark.parametrize("tokens", [2096, 1056, 2111, 300, 256, 16, 3, 1])
 @torch.inference_mode()
@@ -520,7 +502,6 @@ def test_qsa_scoring_and_attention_match_plain_triton_bitwise(qsa, tokens, offse
 
 @pytest.fixture
 def layernorm():
-    pytest.importorskip("aiter.ops.triton.fused_add_rmsnorm_pad", exc_type=ImportError)
     from atom.model_ops import layernorm
 
     return layernorm
@@ -536,7 +517,6 @@ def _qk_norm_inputs(tokens, offset=0, device="cuda"):
     return q, k, *weights, 1e-6
 
 
-@gpu
 @pytest.mark.parametrize("weightless_q", [False, True])
 @pytest.mark.parametrize("offset", [0, 1], ids=["aligned", "misaligned"])
 @pytest.mark.parametrize("tokens", [2112, 2096, 683, 682, 16, 3, 1])
@@ -562,7 +542,6 @@ def test_fused_qk_norm_matches_plain_triton_bitwise(
 
 @pytest.fixture
 def hc():
-    pytest.importorskip("aiter.ops.enum", exc_type=ImportError)
     from atom.model_ops.qwen4_exp.ops import gated, hc_fused
 
     return SimpleNamespace(gated=gated, hc_fused=hc_fused)
@@ -604,7 +583,6 @@ def _hc_launches(hc, t, combine, quant_dtype):
     return (h, normed), tail
 
 
-@gpu
 @pytest.mark.parametrize("offset", [0, 1], ids=["aligned", "misaligned"])
 @pytest.mark.parametrize("combine", [True, False])
 @pytest.mark.parametrize("m", [2112, 1056, 1050, 256, 16, 3])
@@ -633,7 +611,6 @@ def test_hc_launches_match_plain_triton_bitwise(hc, m, combine, offset):
     )
 
 
-@gpu
 @torch.inference_mode()
 def test_hc_launches_replay_in_a_cuda_graph(hc):
     t = _hc_inputs(1056, seed=11)
