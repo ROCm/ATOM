@@ -7,9 +7,11 @@ keep their meaning; diffusion code reads none of them from os.environ."""
 
 import ast
 import pathlib
+import types
 
 import pytest
 
+from atom.diffusion import attention
 from atom.utils import envs
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -23,7 +25,8 @@ OFF_BY_DEFAULT = (
 )
 ON_BY_DEFAULT = ("ATOM_DIFFUSION_ATTN_PAD_DROP", "ATOM_DIFFUSION_FLYDSL_STRIDED")
 X264 = ("ATOM_DIFFUSION_X264_PRESET", "ATOM_DIFFUSION_X264_CRF")
-SWITCHES = OFF_BY_DEFAULT + ON_BY_DEFAULT + X264
+ATTN_BACKEND = "ATOM_DIFFUSION_ATTN_BACKEND"
+SWITCHES = OFF_BY_DEFAULT + ON_BY_DEFAULT + X264 + (ATTN_BACKEND,)
 # Every switch but the request-contract one turns on for "1" alone.
 ONLY_1_ENABLES = OFF_BY_DEFAULT[1:] + ON_BY_DEFAULT
 
@@ -116,3 +119,32 @@ def test_diffusion_code_reads_no_switch_from_os_environ():
             if name in SWITCHES
         ]
     assert found == []
+
+
+def test_attn_backend_passes_through_and_empty_is_unset(monkeypatch):
+    assert envs.ATOM_DIFFUSION_ATTN_BACKEND is None
+    monkeypatch.setenv(ATTN_BACKEND, " FlyDSL ")
+    assert envs.ATOM_DIFFUSION_ATTN_BACKEND == " FlyDSL "
+    monkeypatch.setenv(ATTN_BACKEND, "")
+    assert envs.ATOM_DIFFUSION_ATTN_BACKEND is None
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (None, "asm"),
+        (" FlyDSL ", "flydsl"),
+        ("ASM1250", "asm1250"),
+        ("triton", "triton"),
+    ],
+)
+def test_attention_backend_is_resolved_from_the_registry(monkeypatch, value, expected):
+    registry = types.SimpleNamespace(**{ATTN_BACKEND: value})
+    monkeypatch.setattr(attention, "envs", registry)
+    assert attention.resolve_attention_backend().value == expected
+
+
+def test_unknown_attention_backend_still_fails(monkeypatch):
+    monkeypatch.setenv(ATTN_BACKEND, "cudnn")
+    with pytest.raises(ValueError, match="unknown attention backend 'cudnn'"):
+        attention.resolve_attention_backend()

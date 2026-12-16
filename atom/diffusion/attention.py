@@ -16,7 +16,6 @@ more accurate; a run comparing pixels against sglang must select ``triton``.
 """
 
 import itertools
-import os
 from enum import Enum
 
 import torch
@@ -49,7 +48,7 @@ def resolve_attention_backend(
 ) -> AttentionBackend:
     """Resolve an explicit choice, else ``$ATOM_DIFFUSION_ATTN_BACKEND``, else ASM."""
     if backend is None:
-        backend = os.environ.get(ATTENTION_BACKEND_ENV) or None
+        backend = getattr(envs, ATTENTION_BACKEND_ENV)
     if backend is None:
         return DEFAULT_ATTENTION_BACKEND
     if isinstance(backend, AttentionBackend):

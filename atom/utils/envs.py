@@ -1956,6 +1956,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DIFFUSION_X264_PRESET": lambda: os.getenv("ATOM_DIFFUSION_X264_PRESET")
     or None,
     "ATOM_DIFFUSION_X264_CRF": lambda: os.getenv("ATOM_DIFFUSION_X264_CRF") or None,
+    # The diffusion model's packed varlen attention backend when none is given;
+    # process_env sets it for the workers from --attn-backend.
+    "ATOM_DIFFUSION_ATTN_BACKEND": lambda: os.getenv("ATOM_DIFFUSION_ATTN_BACKEND")
+    or None,
     # The explicit gfx1250 attention backends (asm1250, flydsl): leave the
     # trailing alignment segment out of the call, and give FlyDSL the packed-QKV
     # views without a contiguous copy.
