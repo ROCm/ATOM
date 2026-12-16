@@ -747,7 +747,38 @@ def _register_deferred_tail_launch() -> None:
             warn=True,
         )
         return
-    register_deferred_tail_launch()
+    if register_deferred_tail_launch():
+        from atom.model_ops import moe as _moe_ops
+        from atom.models.minimax_m3.mono.gfx1250 import moe_tail_ar
+
+
+        # where the launch stands against the shared expert's side stream
+        join = envs.ATOM_M3_MOE_TAIL_JOIN
+        if join not in ("ar", "first", "none"):
+            raise ValueError(
+                f"ATOM_M3_MOE_TAIL_JOIN={join!r}: expected 'ar', 'first' or 'none'"
+            )
+        moe_tail_ar.JOIN_FIRST_OK = join == "first"
+        moe_tail_ar.ADDEND_POLL = join == "none"
+        if join != "ar":
+            # the fused-router path names its top-k ids to the launch (an aiter, or a
+            # step, whose GEMM1 hands no route over): only where a tail behind the shared
+            # expert's stream can take the held-back GEMM2 at all ('ar': it cannot,
+            # and a GEMM2 held back for nothing is only issued later, from the
+            # all-reduce call)
+            _moe_ops.set_routed_ids_scope(_tail_route_ids)
+        if join != "ar":
+            _log_once(
+                "moe_tail_join",
+                "MiniMax-M3: the one-launch MoE tail "
+                + (
+                    "runs behind the shared expert's stream join"
+                    if join == "first"
+                    else "polls the shared expert's rows itself in recorded "
+                    "decode graphs (no stream join in front of it)"
+                )
+                + f" (ATOM_M3_MOE_TAIL_JOIN={join})",
+            )
 
 class MiniMaxM3MoE(nn.Module):
     """MiniMax-M3 routed MoE for MXFP4 checkpoints."""
