@@ -937,6 +937,18 @@ async fn call_openers_hold_where_each_parser_finds_a_call() {
         let opens = (parser.call_openers().iter()).filter_map(|o| reply.find(o.as_str())).min();
         assert_eq!(opens, Some("Sure. ".len()), "{name}");
     }
+    // Each DSML dialect has its own: V4.1 opens no call with V4's section names.
+    let v41 = factory.registry().create_parser("dsml_v41").unwrap();
+    let prose = "Wrap it in <tool_call> or <tool_calls> tags. END";
+    assert!(v41
+        .call_openers()
+        .iter()
+        .all(|o| !prose.contains(o.as_str())));
+    let v4 = factory.registry().create_parser("dsml").unwrap();
+    assert!(v4
+        .call_openers()
+        .iter()
+        .all(|o| !"Use <calls>. END".contains(o.as_str())));
     let passthrough = factory.registry().create_parser("passthrough").unwrap();
     assert!(passthrough.call_openers().is_empty());
 }
