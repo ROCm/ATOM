@@ -1034,6 +1034,10 @@ _ENDING = {
     "const_ends_a_typeless_loop": _needs(
         {"N": {"const": 1, **_obj(["next"], typed=False, next=_ref("N"))}}, _ref("N")
     ),
+    # A ref past 4 KiB reads as unresolved (decoding megabytes took seconds).
+    "ref_past_4_kib": _needs(
+        {"L" * 5000: _obj(["n"], n=_ref("L" * 5000))}, _ref("L" * 5000)
+    ),
     # A nested $id rebases the refs below it, which the check does not read.
     "nested_id": {
         **_obj(["n"], n=_ref("Node")),
@@ -1143,10 +1147,14 @@ class TestToolParametersWithUnendingRecursion:
             assert not refused  # past it, admitted
         assert time.perf_counter() - start < 2
 
-    @pytest.mark.parametrize("width, refused", [(100, True), (20000, False)])
+    @pytest.mark.parametrize(
+        "width, refused", [(100, True), (6000, True), (20000, False)]
+    )
     def test_the_last_walk_counts_against_the_budget(self, width, refused):
         # The loop is the last child the walk takes: past the budget, admitted.
-        properties = {"loop": _ref("Loop"), **{f"p{i}": 0 for i in range(width)}}
+        # A leaf costs its take and its evaluation, not the keys it lacks.
+        leaves = {f"p{i}": {"type": "string"} for i in range(width)}
+        properties = {"loop": _ref("Loop"), **leaves}
         parameters = {**_obj(**properties), "$defs": {"Loop": _LOOP}}
         if refused:
             with pytest.raises(ValueError, match="'#/properties/loop'"):
@@ -1177,8 +1185,9 @@ class TestToolParametersWithUnendingRecursion:
             tracemalloc.stop()
         assert peak < 16 << 20
         if loop:
-            assert refused is not None and "/properties/loop'" in refused
-            assert refused.count("/properties/") == 102
+            # The path is joined and cut to 1 KiB for the refusal.
+            assert refused is not None and "'#/properties/c/properties/n99x" in refused
+            assert len(refused) < 2048 and refused.count("...'") == 1
         else:
             assert refused is None
 

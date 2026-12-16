@@ -124,8 +124,8 @@ def recursion_budget():
 
 def _pointer(ref, root):
     """What a local ``$ref`` (``#`` or ``#/a/b``) names in ``root``, or None."""
-    if not isinstance(ref, str) or not ref.startswith("#"):
-        return None
+    if not isinstance(ref, str) or not ref.startswith("#") or len(ref) > 4096:
+        return None  # shortcut: a longer ref reads as unresolved, so as ending
     # RFC 6901 section 6: the fragment is percent-decoded before it is read
     # as a pointer, so `#%2F$defs%2FN` is `#/$defs/N`.
     pointer = unquote(ref[1:])
@@ -153,7 +153,8 @@ def check_schema_terminates(schema, budget=None):
     cycle can fail this: an object needs its required, declared properties,
     an array its first ``minItems`` items; any other value is finite. Other
     contradictions (``minLength`` above ``maxLength``) are not refused, and a
-    ``$ref`` to an ``$anchor`` or through an array index reads as ending.
+    ``$ref`` to an ``$anchor``, through an array index or past 4 KiB reads as
+    ending.
     ``budget`` (`recursion_budget`) is shared by the request's schemas.
     """
     budget = recursion_budget() if budget is None else budget
@@ -222,7 +223,7 @@ def _unending_recursion(schema, budget):
             break
         done |= new
     # A path is its parent's path and the segments below it, joined only for
-    # the refusal: built eagerly, each copied its parent's text.
+    # the refusal, so a push costs the same at any depth.
     memo, seen, pending = {}, set(), [(schema, "#")]
     while pending:
         node, path = pending.pop()
@@ -239,7 +240,8 @@ def _unending_recursion(schema, budget):
         for name, child in _dict(node, "properties").items():
             pending.append((child, (path, "properties", name)))
         for key in ("items", "additionalProperties"):
-            pending.append((node.get(key), (path, key)))
+            if key in node:
+                pending.append((node[key], (path, key)))
         for key in ("prefixItems", "allOf", "anyOf", "oneOf"):
             for i, child in enumerate(_list(node, key)):
                 if key in ("allOf", "prefixItems") or finite(child, done, memo):
@@ -253,7 +255,8 @@ def _path_text(path):
     while isinstance(path, tuple):
         links.append(path[1:])
         path = path[0]
-    return "/".join([path, *(str(s) for link in reversed(links) for s in link)])
+    text = "/".join([path, *(str(s) for link in reversed(links) for s in link)])
+    return text if len(text) <= 1024 else text[:1021] + "..."
 
 
 def _finite_instance(node, done, memo, targets, finite):

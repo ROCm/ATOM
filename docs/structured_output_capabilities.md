@@ -221,24 +221,25 @@ remain separate tasks.
 
 ## Tool parameter schemas
 
-Every endpoint that takes tools (Chat, Responses, Messages and the gRPC
-server's chat) refuses with a 400 a function whose `parameters` reach a
-subschema that its `$ref` recursion leaves without a finite value, as walle,
-the validator the Kimi Vendor Verifier checks servers against, does: even
-where the parameters have a finite value, such as a loop behind an optional
-property. Every schema reachable from the root through `properties`, `items`,
-`prefixItems`, `additionalProperties`, `allOf` and `$ref` must have a finite
-value, where an object needs its required, declared properties and an array
-its first `minItems` items; of `anyOf` / `oneOf` branches, one must. Like
-walle, a typeless schema with `properties` or `required` is read as an
-object, and one with `items`, `prefixItems` or `minItems` as an array. Other
-contradictions are not refused. A `$ref` to an `$anchor` or through an array
-index is read as ending. A schema with a nested `$id` (which rebases its
-references), or nested past Python's recursion limit, is admitted, as is
-everything after the check has spent 16,384 units on a request's tools (a
-schema evaluated, a list entry read there, or a child taken by the walk that
-finds the refusal; the walk that collects each tool's `$ref`s reads each
-schema once and is not counted).
+The Python server's endpoints that take tools (Chat, Responses, Messages and
+the gRPC server's chat; not the atomesh Rust frontend) refuse with a 400 a
+function whose `parameters` reach a subschema that its `$ref` recursion leaves
+without a finite value, as walle, the validator the Kimi Vendor Verifier
+checks servers against, does: even where the parameters have a finite value,
+such as a loop behind an optional property. Every schema reachable from the
+root through `properties`, `items`, `prefixItems`, `additionalProperties`,
+`allOf` and `$ref` must have a finite value, where an object needs its
+required, declared properties and an array its first `minItems` items; of
+`anyOf` / `oneOf` branches, one must. Like walle, a typeless schema with
+`properties` or `required` is read as an object, and one with `items`,
+`prefixItems` or `minItems` as an array. Other contradictions are not refused.
+A `$ref` to an `$anchor`, through an array index or longer than 4 KiB is read
+as ending. A schema with a nested `$id` (which rebases its references), or
+nested past Python's recursion limit, is admitted, as is everything after the
+check has spent 16,384 units on a request's tools (a schema evaluated, a list
+entry read there, or a child taken by the walk that finds the refusal; the
+walk that collects each tool's `$ref`s reads each schema once and is not
+counted).
 
 Under `ATOM_TOOL_CALL_GRAMMAR=1`, a self-contradicting schema is held to
 walle's reading of it: a `required` name that `additionalProperties: false`
