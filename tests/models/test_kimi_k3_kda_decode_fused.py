@@ -587,20 +587,21 @@ def test_the_second_wave_takes_only_the_measured_setup(
 
 
 @pytest.mark.parametrize(
-    "records, rows, measured_rows, measured_pool, max_seqs",
+    "records, rows, pool, measured_rows, measured_pool, max_seqs",
     [
-        (16, 8, 8, torch.float32, 3),  # the measured setup: two waves
-        (16, 7, 7, torch.float32, 3),
-        (32, 8, 8, torch.float32, 1),  # a longer record cache: one wave
-        (16, 8, 7, torch.float32, 1),  # a wider verify window: one wave
-        (16, 8, 8, torch.float16, 1),  # another state pool dtype: one wave
+        (16, 8, torch.float32, 8, torch.float32, 3),  # the measured setup: two waves
+        (16, 7, torch.float16, 7, torch.float16, 3),
+        (32, 8, torch.float32, 8, torch.float32, 1),  # a longer record cache
+        (16, 8, torch.float32, 7, torch.float32, 1),  # a wider verify window
+        (16, 8, torch.float32, 8, torch.float16, 1),  # another state pool dtype
     ],
 )
 def test_the_forward_hands_the_gate_its_setup(
-    modules, monkeypatch, records, rows, measured_rows, measured_pool, max_seqs
+    modules, monkeypatch, records, rows, pool, measured_rows, measured_pool, max_seqs
 ):
-    c = layer_case(modules, monkeypatch, verify=True)  # an fp32 state pool
+    c = layer_case(modules, monkeypatch, verify=True)
     c.meta.replayssm_max_query_len = rows
+    c.cache.v_cache = c.cache.v_cache.to(pool)
     # 2 heads on 3 CUs
     c.attn.fused_kda_lean_measured = (2, 3, 16, measured_rows, measured_pool)
     monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: 3)
