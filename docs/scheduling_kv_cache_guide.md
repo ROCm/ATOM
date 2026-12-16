@@ -119,11 +119,16 @@ chunks of the long prompts in progress, then the waiting queue. Under a mixed
 load a short request then waits a step for every long prompt ahead of it.
 
 The scheduler asks one object for that order, chosen when it is built
-(`atom/model_engine/prefill_order.py`): `ArrivalOrder`, or with
-`ATOM_PREFILL_SHORT_FIRST_ROWS=N` (0 = off) `ShortFirstOrder`. It asks twice a
-step, before it admits from the waiting queue and after. The object orders one
+(`atom/model_engine/prefill_order.py`): `ArrivalOrder`; with
+`ATOM_PREFILL_SHORT_FIRST_ROWS=N` (0 = off) `ShortFirstOrder`, described here;
+or, with `ATOM_SCHED_SHORTEST_FIRST_AGE_S` or `ATOM_SCHED_PARTIAL_RESERVE_TOKENS`,
+`ShortestFirstAdmission` (see their rows in `environment_variables.md`). It asks each
+step, before it admits from the waiting queue and after. `ShortFirstOrder` orders one
 rank's requests inside a step the group has already agreed on; the delayer's
-decision, the cost target and the long-prefill cap are untouched. The order is:
+decision, the cost target and the long-prefill cap are untouched.
+(`ShortestFirstAdmission` sorts `waiting` earlier, before the delayer reads the
+queue; it was measured only at DP=1 with an offload connector, and startup refuses
+DP > 1, mixed prefill-decode and P/D with it.) `ShortFirstOrder`'s order is:
 
 1. a preemption victim until it is admitted again, and a request that
    `ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS` steps have overtaken (the starvation
@@ -145,8 +150,10 @@ cannot be admitted now. A step overtakes a request when it gives prefill to a
 later arrival and none to the request, so a queue of short requests alone
 never reaches the bound, and a long prompt that reaches it goes ahead of the
 short ones until its prefill is done. A server with a KV connector, with
-`--enable-rapidserve`, with `--scheduler-delay-factor` or with
-`--enable-mixed-prefill-decode` does not start with the switch set.
+`--enable-rapidserve`, with `--scheduler-delay-factor`, with
+`--enable-mixed-prefill-decode`, or with `ATOM_SCHED_SHORTEST_FIRST_AGE_S` or
+`ATOM_SCHED_PARTIAL_RESERVE_TOKENS` (the waiting-queue order and partial
+reserve that do run with a KV connector) does not start with the switch set.
 
 `docs/environment_variables.md` lists these switches and
 `ATOM_DP_SESSION_PREFIX_OWNER_TOKENS`, which places a new session on the rank
@@ -178,7 +185,7 @@ The scheduler fully deallocates the victim's blocks and re-prefills it from `wai
 
 **Parked partial prefills** follow the same rule. `_park_ready_offload_partial_prefills` moves a running sequence that the connector asks to park for a load (`should_park_partial_prefill_for_load`, e.g. a partial prefill that has reached a handoff boundary with a load pending) back to `waiting` as `WAITING_FOR_REMOTE_KVS`. It is inserted at `_behind_settled_resumes()` (parked requests keep their relative order), which is behind the leading settled resumes only when the connector is an offload tier and index 0 otherwise, instead of always at the front, so that they do not hide a settled resume from the admission probe, which reads only the first few queue entries.
 
-Settled resumes are promoted ahead of other waiters once, when a load completes or fails (`_prioritize_ready_remote_kv_requests`). Event-free ticks do not re-sort `waiting`; `preempt` and parking are the paths that insert at the head, and they queue behind the resumes.
+Settled resumes are promoted ahead of other waiters once, when a load completes or fails (`_prioritize_ready_remote_kv_requests`). Event-free ticks do not re-sort `waiting` (except `ATOM_SCHED_SHORTEST_FIRST_AGE_S`, whose sort runs every tick and keeps parked loads behind); `preempt` and parking are the paths that insert at the head, and they queue behind the resumes.
 
 **Placeholder stripping:** When speculative decoding is active (`mtp_k > 0`) or deferred output is on (the default unless PP, or a P/D producer with recurrent state without `ATOM_PD_PRODUCER_DEFER_OUTPUT=1`, turns it off), `postprocess()` appends placeholder tokens (EOS) to running sequences to reserve KV cache slots for the next step (see section 5.6). If a sequence is preempted before those placeholders are consumed, they must be removed so that re-prefill starts from the correct token history. The strip count is `seq.num_placeholder_tokens`, the width `postprocess()` recorded when it appended them (bounded by the generated tokens actually present). The method deletes that many trailing entries from both `seq.token_ids` and `seq.output_tokens` and decrements `seq.num_tokens` accordingly.
 
@@ -564,8 +571,10 @@ already in use, and the fit. `allocate` claims the block ids the seq's last
 walk found, unless the index changed under them.
 
 The probes that run every tick (the delayer's head check and probe, the DP
-chunk-cost estimate, and with `ATOM_PREFILL_SHORT_FIRST_ROWS` the prefill
-order's walk of the waiting queue) call `can_allocate_memoized`. It reuses a seq's walk until
+chunk-cost estimate, with `ATOM_PREFILL_SHORT_FIRST_ROWS` the prefill
+order's walk of the waiting queue, with `ATOM_SCHED_SHORTEST_FIRST_AGE_S` the
+shortest-first sort, and with `ATOM_SCHED_PARTIAL_RESERVE_TOKENS` the
+partial-reserve count) call `can_allocate_memoized`. It reuses a seq's walk until
 a hash the walk read leaves the index or is remapped, or the hash at its first
 miss is published (`ATOM_PREFIX_WALK_MEMO` lists every trigger), and runs the
 same evaluation on every call, so it returns what `can_allocate` would. `allocate` revalidates only the ids it claims.

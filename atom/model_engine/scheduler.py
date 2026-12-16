@@ -2937,6 +2937,9 @@ class Scheduler:
         )
         if self.enable_mixed_prefill_decode:
             self.block_manager.reserved_decode_blocks = limits.reserved_decode_blocks
+        # The prefill order's arrangement of `waiting`: before the remote-KV
+        # pass, so a settled resume still moves ahead.
+        self.prefill_order.arrange_waiting(self)
         self._prioritize_ready_remote_kv_requests()
         self._park_ready_offload_partial_prefills()
         # Reclaim aborted heads even when decode protection vetoes Phase 2.
@@ -5273,8 +5276,9 @@ class Scheduler:
         or FIRE), wherever the request waits; its load leaves with this tick's
         batch (`build_connector_meta`) or the idle-dispatch path. Nothing else
         moves earlier:
-          - the request stays where it is in `waiting`, and Phase 2 reaches it
-            in arrival order (`_prioritize_ready_remote_kv_requests` moves a
+          - the request stays where it is in `waiting` (unless
+            `ATOM_SCHED_SHORTEST_FIRST_AGE_S` re-sorts the queue each tick), and
+            Phase 2 reaches it in that order (`_prioritize_ready_remote_kv_requests` moves a
             finished load up only when the head is blocked, a load in flight
             does not push it to the tail);
           - it is not prefillable while its load is in flight (`_still_loading`),
@@ -6800,7 +6804,9 @@ class Scheduler:
 
         With neither trigger the method returns without copying `waiting`: a
         settled early load behind a head that can run keeps its arrival
-        position, and nothing is re-sorted on those ticks. The other ways a
+        position, and nothing is re-sorted on those ticks (save by
+        `ATOM_SCHED_SHORTEST_FIRST_AGE_S`, whose sort runs before this pass and
+        keeps a parked load behind). The other ways a
         blocker gets ahead of a resume are `preempt` and parking
         (`_park_ready_offload_partial_prefills`), which both queue behind them.
         A P/D-only receive is only reordered here; admission resolves it before
@@ -6929,8 +6935,9 @@ class Scheduler:
 
         self.running = keep_running
         if parked:
-            # Not in front of a settled resume: event-free ticks never re-rank,
-            # so four parked loads there would hide it from admission probes.
+            # Not in front of a settled resume: event-free ticks never re-rank
+            # (shortest-first keeps parked loads behind too), so four parked
+            # loads there would hide it from admission probes.
             pos = self._behind_settled_resumes()
             for offset, seq in enumerate(parked):
                 self.waiting.insert(pos + offset, seq)

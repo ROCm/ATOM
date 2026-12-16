@@ -4,15 +4,20 @@
 """Who gets the prefill tokens of a step first.
 
 A `Scheduler` chooses one order object when it is built (`choose_prefill_order`)
-and calls it twice in `Scheduler._schedule`: for Phase 1 (`resume`), the partial
+and calls it three times in `Scheduler._schedule`: to arrange `waiting` before
+the remote-KV pass (`arrange_waiting`); for Phase 1 (`resume`), the partial
 prefills in progress, before Phase 2 admits from `waiting`; and once Phase 2 is
-done (`after_admission`). Those two calls, and what the order sets for the
-Phase 2 between them (`held`, `phase2_heads`), are all the scheduler knows of
-it.
+done (`after_admission`). Those calls, and what the order sets for the Phase 2
+between them (`held`, `phase2_heads`), are all the scheduler knows of it.
 
-`ArrivalOrder`, the default, resumes the partial prefills in the order they run
-in, ahead of every waiting request, bounds Phase 2 by nothing and keeps no
-state.
+`ArrivalOrder`, the default, leaves `waiting` as it stands, resumes the partial
+prefills in the order they run in, ahead of every waiting request, bounds
+Phase 2 by nothing and keeps no state.
+
+`ShortestFirstAdmission` (ATOM_SCHED_SHORTEST_FIRST_AGE_S,
+ATOM_SCHED_PARTIAL_RESERVE_TOKENS) sorts the head of `waiting` shortest prefill
+first and leaves part of Phase 1's budget to the waiting requests; unlike the
+order below it runs with a KV connector.
 
 `ShortFirstOrder` (ATOM_PREFILL_SHORT_FIRST_ROWS) puts the requests with little
 prefill left ahead of the long prompts, inside a step the DP group has already
@@ -24,6 +29,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import time
 from typing import TYPE_CHECKING
 
 from atom.model_engine.sequence import Sequence, SequenceStatus
@@ -42,6 +48,10 @@ class ArrivalOrder:
     held = 0
     # Heads of `waiting` that Phase 2 may take in the step.
     phase2_heads: float = math.inf
+
+    def arrange_waiting(self, sched: Scheduler) -> None:
+        """Order `waiting` for the step, before the remote-KV pass. Arrival
+        order leaves it as it stands."""
 
     def resume(
         self,
@@ -335,13 +345,223 @@ class ShortFirstOrder(ArrivalOrder):
         return len(front) + len(short)
 
 
+class ShortestFirstAdmission(ArrivalOrder):
+    """Shortest prefill first in `waiting` (`age_s`, ATOM_SCHED_SHORTEST_FIRST_AGE_S)
+    and a reserve of the budget running chunked prefills leave to the waiting
+    requests (`reserve_tokens`, ATOM_SCHED_PARTIAL_RESERVE_TOKENS); 0 turns
+    either off. Partials still go first, in the order they run in."""
+
+    # How far into `waiting` the sort looks; the rest keeps its order.
+    depth = 64
+
+    def __init__(self, age_s: float, reserve_tokens: int) -> None:
+        self.age_s = age_s
+        self.reserve_tokens = reserve_tokens
+
+    def arrange_waiting(self, sched: Scheduler) -> None:
+        """Reorder the head of `waiting` shortest prefill first.
+
+        Four groups, in this order, each keeping its queue order: requests
+        that own blocks (a tier resume: moving them back would hold their
+        blocks longer), requests that have waited at least the age cap or
+        carry no arrival stamp (so no request starves), the rest by the
+        prefill tokens they would compute -- the prompt past the memoised HBM
+        prefix probe, or the whole prompt when the probe refuses --, then
+        requests parked for a remote/tier load, behind as Phase 2 left them.
+        Only the first `depth` entries are ordered. Admission rules are
+        unchanged.
+        """
+        age = self.age_s
+        if age <= 0 or len(sched.waiting) < 2:
+            return
+        depth = min(len(sched.waiting), self.depth)
+        head = list(itertools.islice(sched.waiting, depth))
+        now = time.time()
+        owned, aged, rest, loading = [], [], [], []
+        for seq in head:
+            if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
+                loading.append(seq)
+            elif seq.block_table:
+                owned.append(seq)
+            elif seq.arrive_time <= 0 or now - seq.arrive_time >= age:
+                aged.append(seq)
+            else:
+                rest.append(seq)
+
+        def new_tokens(seq: Sequence) -> int:
+            if seq.status == SequenceStatus.ABORTED:
+                return 0
+            cached_blocks = sched.block_manager.can_allocate_memoized(seq)
+            if cached_blocks < 0:
+                return seq.num_tokens
+            return max(
+                0, seq.num_tokens - cached_blocks * sched.block_manager.hash_block_size
+            )
+
+        ordered = (
+            owned
+            + aged
+            + (sorted(rest, key=new_tokens) if len(rest) > 1 else rest)
+            + loading
+        )
+        if ordered == head:
+            return
+        for _ in range(depth):
+            sched.waiting.popleft()
+        sched.waiting.extendleft(reversed(ordered))
+
+    def resume(
+        self,
+        sched: Scheduler,
+        scheduled_seqs: dict[int, Sequence],
+        num_scheduled_tokens: list[int],
+        num_seqs_prefill: int,
+        num_batched_tokens: int,
+        budget: int,
+    ) -> tuple[int, int]:
+        """As in arrival order, on the `budget` less the reserve."""
+        if sched._partial_prefill_count > 0:
+            budget -= self.reserve(sched, budget)
+        return super().resume(
+            sched,
+            scheduled_seqs,
+            num_scheduled_tokens,
+            num_seqs_prefill,
+            num_batched_tokens,
+            budget,
+        )
+
+    def reserve(self, sched: Scheduler, budget: int) -> int:
+        """Tokens of this step's prefill `budget` running chunked prefills leave
+        to waiting requests, so a long prefill does not hold short requests
+        behind it until its last chunk: the whole prefill of the waiting heads,
+        in order, while it fits the reserve -- a head that would not finish in
+        it, or that the long-prefill cap would cut (a tier resume is never
+        cut), ends the count, as it would only become one more partial. Heads
+        Phase 2 walks past this step are not counted: up to its bypass limit,
+        one with a tier load coming or a pending lookup or shared prefix
+        (P/D, whose admission gate Phase 2 also walks past, is refused at
+        startup). The count stops where
+        admission's probe stops (an allocation refusal, the remote-KV slots,
+        an in-flight prefix wait). 0 when off, when no slot is free, or when
+        the partials would be left less than one aligned chunk unit. Probes
+        without recording."""
+        cap = self.reserve_tokens
+        slots = sched.max_num_seqs - len(sched.running)
+        if cap <= 0 or slots <= 0 or not sched.waiting:
+            return 0
+        need = 0
+        bm = sched.block_manager
+        bypass = sched._prefix_bypass_limit()  # how far Phase 2 walks past parked heads
+        for seq in sched._waiting_prefills():
+            if slots <= 0:
+                break
+            tier_waiter = sched._tier_waiter_resume(seq)
+            if tier_waiter is not None:
+                resume, start = tier_waiter
+            else:
+                if bm.shared_prefix_pending(seq) or sched._head_waits_on_tier_lookup(
+                    seq
+                ):
+                    bypass -= 1
+                    if bypass < 0:
+                        break
+                    continue
+                cached_blocks = bm.can_allocate_memoized(seq)
+                if cached_blocks < 0 or slots <= sched._num_parked_remote_kv:
+                    break
+                resume = cached_blocks * bm.hash_block_size
+                if seq.offload_joint.kv_prefix_tokens > resume:
+                    continue  # Phase 2 loads it from the tier first
+                if (
+                    sched._local_prefill_coalescing
+                    and sched._waits_for_inflight_prefix(seq, resume)
+                ):
+                    break
+                start = bm.replay_start(seq, resume, hit=True)
+            # The whole prefill, not one long-prefill-capped chunk.
+            tokens = max(0, seq.num_tokens - start)
+            if need + tokens > cap or (
+                tier_waiter is None  # Phase 2 resumes a tier load uncapped
+                and sched._new_prefill_tokens(seq, start, resume) < tokens
+            ):
+                break
+            need += tokens
+            slots -= 1
+        reserve = need
+        # A partial's chunk is floored onto the grid: less room starves it.
+        if budget - reserve < sched._chunk_alignment():
+            return 0
+        return reserve
+
+
+def _transfers_kv_between_instances(config: Config) -> bool:
+    """Whether a P/D transfer connector is configured, by its name and whatever
+    its role (a `kv_both` Mooncake or MoRIIO node is one too), alone or in a
+    MultiConnector; a missing name is the default backend."""
+    from atom.kv_transfer.disaggregation.factory import (
+        _DEFAULT_BACKEND,
+        PD_TRANSFER_BACKENDS,
+    )
+
+    cfg = config.kv_transfer_config
+    if not isinstance(cfg, dict) or not cfg:
+        return False
+    entries = [cfg, *(e for e in cfg.get("connectors") or () if isinstance(e, dict))]
+    return any(
+        # Normalised as the connector factory normalises names.
+        str(e.get("kv_connector") or _DEFAULT_BACKEND).strip().casefold()
+        in PD_TRANSFER_BACKENDS
+        for e in entries
+    )
+
+
 def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
     """The order `sched` gives prefill out in: `ShortFirstOrder` with
-    ATOM_PREFILL_SHORT_FIRST_ROWS set, `ARRIVAL_ORDER` otherwise. Refuses at
-    startup a setting that cannot work, and a server the order is not for."""
+    ATOM_PREFILL_SHORT_FIRST_ROWS set, `ShortestFirstAdmission` with
+    ATOM_SCHED_SHORTEST_FIRST_AGE_S or ATOM_SCHED_PARTIAL_RESERVE_TOKENS set,
+    `ARRIVAL_ORDER` otherwise. Refuses at startup a setting that cannot work,
+    and a server the order is not for."""
     rows = envs.ATOM_PREFILL_SHORT_FIRST_ROWS
+    age_s = envs.ATOM_SCHED_SHORTEST_FIRST_AGE_S
+    reserve_tokens = envs.ATOM_SCHED_PARTIAL_RESERVE_TOKENS
     if rows == 0:
-        return ARRIVAL_ORDER
+        if age_s <= 0 and reserve_tokens <= 0:
+            return ARRIVAL_ORDER
+        # Refused where it has not been run: it was measured only with DP=1
+        # and an offload connector (whose tier resumes and parked remote-KV
+        # requests the sort and the reserve handle).
+        pd_transfer = _transfers_kv_between_instances(config)
+        dp_size = config.parallel_config.data_parallel_size
+        if config.enable_rapidserve:
+            # Neither of the schedulers its engines run asks an order.
+            refusal = "--enable-rapidserve"
+        elif config.scheduler_delay_factor > 0:
+            # `resume` would reserve for a Phase 2 the delay may hold.
+            refusal = "--scheduler-delay-factor"
+        elif dp_size > 1:
+            # The sort runs before the delayer reads the queue, so it would
+            # change what a rank reports to the group.
+            refusal = "data parallelism (DP > 1)"
+        elif config.enable_mixed_prefill_decode:
+            refusal = "--enable-mixed-prefill-decode"
+        elif pd_transfer:
+            refusal = "prefill/decode disaggregation (a P/D transfer connector)"
+        else:
+            return ShortestFirstAdmission(age_s, reserve_tokens)
+        raise ValueError(
+            "ATOM_SCHED_SHORTEST_FIRST_AGE_S and ATOM_SCHED_PARTIAL_RESERVE_TOKENS "
+            f"do not apply with {refusal}; unset them"
+        )
+    if age_s > 0 or reserve_tokens > 0:
+        # The short-first order splits the step between waiting requests and
+        # partials by its own rules and bounds a long prompt's wait its own
+        # way; mixed with these two, neither bound holds.
+        raise ValueError(
+            "ATOM_SCHED_SHORTEST_FIRST_AGE_S and "
+            "ATOM_SCHED_PARTIAL_RESERVE_TOKENS do not apply with "
+            "ATOM_PREFILL_SHORT_FIRST_ROWS; unset one"
+        )
     long_rows = envs.ATOM_PREFILL_SHORT_FIRST_LONG_ROWS
     if not 0 < long_rows < sched.max_num_batched_tokens:
         raise ValueError(
