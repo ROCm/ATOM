@@ -216,7 +216,7 @@ Summed across DP ranks by `LLMEngine.get_metrics_statistics()`.
 
 | Metric | Type / unit | Definition |
 | --- | --- | --- |
-| `atom:dp_affinity_new` | Counter | New sticky DP sessions assigned to a load-aware cache owner. |
+| `atom:dp_affinity_new` | Counter | New sticky DP sessions assigned to a load-aware cache owner, or with `ATOM_DP_SESSION_PREFIX_OWNER_TOKENS` to the rank that holds their prefix. |
 | `atom:dp_affinity_owner_hit` | Counter | Requests routed to an existing session cache owner. |
 | `atom:dp_affinity_spill` | Counter | Existing sessions moved off their cache owner; strict affinity keeps this at 0. |
 | `atom:dp_affinity_parent_ignored` | Counter | New child sessions placed independently instead of inheriting a parent owner. |

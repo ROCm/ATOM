@@ -33,6 +33,8 @@ from atomrl.core.config import AtomRLConfig
 from atomrl.core.protocol import DataProto
 from atomrl.core.registry import ALGORITHM_REGISTRY
 from atomrl.trainer.callbacks import Callback, LoggingCallback
+from atomrl.trainer.option_paths import TrainerPath, check_setup
+from atomrl.utils.fsdp_utils import clip_fsdp_model_grad_norm_
 
 logger = logging.getLogger(__name__)
 
@@ -190,6 +192,7 @@ class OPDTrainer:
     """
 
     def __init__(self, config: AtomRLConfig) -> None:
+        check_setup(config, TrainerPath("opd"))
         self.config = config
         self.global_step: int = 0
         self.last_metrics: dict[str, float] = {}
@@ -241,32 +244,21 @@ class OPDTrainer:
 
         # ---- Student (actor) model ----
         logger.info("[rank %d] Building student model: %s", self._rank, model_name)
-        self._student_model = FSDP2Backend.build_model(model_name)
         quant: dict[str, Any] = {}
         tq = self.config.quantization.training
         if tq.fp8:
             quant["fp8"] = tq.fp8
         quant["fp8_weight_cache"] = tq.fp8_weight_cache
-        self._student_model = FSDP2Backend.apply_lumen_optimizations(
-            self._student_model, quant
+        fsdp_cfg = {"enabled": self._is_distributed}
+        configured_fsdp = self.config.policy.training.fsdp_cfg
+        if configured_fsdp:
+            fsdp_cfg.update(configured_fsdp)
+        # The shared _load_hf_model enables non-reentrant gradient checkpointing
+        # before Lumen transforms and FSDP2 wrapping on every rank.
+        self._student_model = FSDP2Backend.build_sharded_model(
+            model_name, {}, fsdp_cfg, quant
         )
-        if hasattr(self._student_model, "gradient_checkpointing_enable"):
-            self._student_model.gradient_checkpointing_enable(
-                gradient_checkpointing_kwargs={"use_reentrant": False},
-            )
-
-        if self._is_distributed:
-            fsdp_cfg: dict[str, Any] = {"enabled": True}
-            if (
-                hasattr(self.config.policy, "training")
-                and hasattr(self.config.policy.training, "fsdp_cfg")
-                and self.config.policy.training.fsdp_cfg
-            ):
-                fsdp_cfg.update(self.config.policy.training.fsdp_cfg)
-            self._student_model = FSDP2Backend.apply_fsdp2(
-                self._student_model, fsdp_cfg
-            )
-        else:
+        if not self._is_distributed or not fsdp_cfg.get("enabled", True):
             self._student_model.to(self._device)
 
         self._optimizer = torch.optim.AdamW(
@@ -759,8 +751,8 @@ class OPDTrainer:
                         metrics_accum[k] = metrics_accum.get(k, 0.0) + v
                 step_count += 1
 
-            grad_norm = torch.nn.utils.clip_grad_norm_(
-                self._student_model.parameters(),
+            grad_norm = clip_fsdp_model_grad_norm_(
+                self._student_model,
                 max_norm=self.config.policy.max_grad_norm,
             )
             self._optimizer.step()

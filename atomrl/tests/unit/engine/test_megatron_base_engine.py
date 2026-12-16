@@ -7,8 +7,10 @@
 from __future__ import annotations
 
 import inspect
+import math
 import os
 import sys
+from contextlib import contextmanager
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -24,6 +26,7 @@ except ModuleNotFoundError:
 
 import atomrl.engine.training  # noqa: F401 - populate EngineRegistry
 from atomrl.algorithms.loss_functions import asymmetric_clip_loss
+from atomrl.algorithms.rollout_correction import rollout_is_weights
 from atomrl.core.config import OptimizerConfig
 from atomrl.core.protocol import DataProto
 from atomrl.engine.training import megatron_engine, megatron_lumen_dsv4_engine
@@ -33,6 +36,9 @@ from atomrl.engine.training.megatron_base_engine import (
     moe_dispatcher_kwargs,
 )
 from atomrl.engine.training.megatron_native_engine import MegatronNativeEngine
+from atomrl.insight.api import markers
+from atomrl.insight.api.stages import STAGE_OLD_LOG_PROB, STAGE_REF
+from atomrl.trainer.rl_trainer import RLTrainer
 from atomrl.workers.actor_worker import AtomActorWorker
 
 
@@ -280,6 +286,433 @@ def test_row_policy_loss_aligns_token_indexed_response_mask_after_left_padding()
     assert token_log_probs.grad[0, 2].item() != 0.0
 
 
+# One left-padded row: shifted-token columns of width 6, the real block starts
+# at column 2, its first transition is prompt and the next three are response.
+_TRAIN_LP = torch.tensor([[-0.7, -1.2, -0.3, -2.0]])
+_ON_POLICY_ROW = {
+    "response_mask": torch.tensor([[0, 0, 0, 1, 1, 1]]),
+    "advantages": torch.tensor([0.8]),
+    "rollout_log_probs": torch.tensor([[0.0, 0.0, -0.9, -1.1, -0.2, -2.3]]),
+}
+
+
+def _grpo_row_loss(tensors, token_lp, *, force, token_ent=None, in_loss_is=None, **cfg):
+    cfg = {"force_on_policy_ratio": force, "clip_ratio_high": 0.2, **cfg}
+    return object.__new__(MegatronBaseEngine)._row_policy_loss(
+        tensors,
+        r=0,
+        start=2,
+        token_lp=token_lp,
+        algo_name="grpo",
+        cfg_fn=lambda name, default: cfg.get(name, default),
+        bnt=3,
+        dp=1,
+        loss_agg_mode="token-mean",
+        global_batch_size=1,
+        token_ent=token_ent,
+        in_loss_is=in_loss_is,
+    )
+
+
+_IN_LOSS_IS = {"rollout_is": "token", "rollout_is_threshold": "1e9"}
+
+
+def test_force_on_policy_ratio_forms_rollout_is_weights_in_the_loss() -> None:
+    """NeMo-RL's force_on_policy_ratio with IS correction: weights
+    exp(train_logp.detach() - rollout_logp) from the training forward equal the
+    ones the controller forms from a separate old-log-prob pass."""
+    old = torch.cat([torch.zeros(1, 2), _TRAIN_LP], dim=1)
+    ris, _ = rollout_is_weights(
+        old - _ON_POLICY_ROW["rollout_log_probs"],
+        _ON_POLICY_ROW["response_mask"].float(),
+        **_IN_LOSS_IS,
+    )
+    two_pass_lp = _TRAIN_LP.clone().requires_grad_(True)
+    loss_a, _ = _grpo_row_loss(
+        {**_ON_POLICY_ROW, "old_log_probs": old, "rollout_is_weights": ris},
+        two_pass_lp,
+        force=False,
+    )
+    loss_a.backward()
+
+    reuse_lp = _TRAIN_LP.clone().requires_grad_(True)
+    loss_b, stats = _grpo_row_loss(
+        _ON_POLICY_ROW, reuse_lp, force=True, in_loss_is=_IN_LOSS_IS
+    )
+    loss_b.backward()
+
+    unweighted, _ = _grpo_row_loss(
+        _ON_POLICY_ROW, _TRAIN_LP.clone().requires_grad_(True), force=True
+    )
+    assert not torch.allclose(unweighted.detach(), loss_b.detach())
+    assert torch.allclose(loss_a.detach(), loss_b.detach(), rtol=1e-6)
+    assert torch.allclose(two_pass_lp.grad, reuse_lp.grad, rtol=1e-6)
+    assert stats["ris_tok"] == 3.0
+    assert stats["ris_sum"] == pytest.approx(float(ris[0, 3:].sum()), rel=1e-6)
+
+
+def test_in_loss_rollout_is_fills_positions_the_rollout_did_not_report() -> None:
+    """A response position the engine never reported is 0.0 in
+    rollout_log_probs. Read literally, it weights the token by its own
+    probability. As in the trainer-side correction, the forward's own log-prob
+    stands in, so the loss, the gradient, the IS weights and the rollout KL
+    equal those of a rollout that reported the policy's value there. The fill
+    is reported, and token_mult_prob_error still reads the 0.0 as reported,
+    as the controller's does."""
+    gap = _ON_POLICY_ROW["rollout_log_probs"].clone()
+    gap[0, 4] = 0.0
+    filled = gap.clone()
+    filled[0, 4] = _TRAIN_LP[0, 2]
+    runs = []
+    for rollout in (gap, filled):
+        lp = _TRAIN_LP.clone().requires_grad_(True)
+        loss, stats = _grpo_row_loss(
+            {**_ON_POLICY_ROW, "rollout_log_probs": rollout},
+            lp,
+            force=True,
+            in_loss_is=_IN_LOSS_IS,
+        )
+        loss.backward()
+        runs.append((loss.detach(), lp.grad, stats))
+    (loss_gap, grad_gap, stats_gap), (loss_filled, grad_filled, stats_filled) = runs
+    assert torch.equal(loss_gap, loss_filled)
+    assert torch.equal(grad_gap, grad_filled)
+    for key in ("ris_sum", "rc_kl_sum"):
+        assert stats_gap[key] == stats_filled[key], key
+    assert stats_gap["tmpe_sum"] > stats_filled["tmpe_sum"]
+    assert (stats_gap["unrep_sum"], stats_gap["unrep_tok"]) == (1.0, 3.0)
+    assert stats_gap["unreplp_tok"] == 1.0
+    assert stats_gap["unreplp_sum"] == pytest.approx(float(_TRAIN_LP[0, 2]))
+    assert (stats_filled["unrep_sum"], stats_filled["unreplp_tok"]) == (0.0, 0.0)
+    controller = RLTrainer._token_mult_prob_error(
+        torch.cat([torch.zeros(1, 2), _TRAIN_LP], dim=1),
+        gap,
+        _ON_POLICY_ROW["response_mask"],
+    )["rollout_corr/token_mult_prob_error"]
+    assert stats_gap["tmpe_sum"] / stats_gap["tmpe_tok"] == pytest.approx(
+        controller, rel=1e-6
+    )
+
+
+def test_without_in_loss_is_the_rollout_kl_is_left_unfilled() -> None:
+    """main fills unreported positions only where its correction forms the IS
+    weights; without in-loss IS the force path leaves the rollout as reported."""
+    gap = _ON_POLICY_ROW["rollout_log_probs"].clone()
+    gap[0, 4] = 0.0
+    row = {**_ON_POLICY_ROW, "rollout_log_probs": gap}
+    _, forced = _grpo_row_loss(row, _TRAIN_LP.clone().requires_grad_(True), force=True)
+    old = torch.cat([torch.zeros(1, 2), _TRAIN_LP], dim=1)
+    _, plain = _grpo_row_loss(
+        {**row, "old_log_probs": old},
+        _TRAIN_LP.clone().requires_grad_(True),
+        force=False,
+    )
+    assert forced["rc_kl_sum"] == plain["rc_kl_sum"]
+    assert forced["unrep_tok"] == 0.0
+
+
+def test_token_mult_prob_error_ignores_a_masked_position_however_far_off() -> None:
+    """exp(|gap|) overflows float32 above ~88.7 and inf * 0 is NaN, so a
+    prompt position must not reach the exp; the controller indexes by the mask."""
+    lp = _TRAIN_LP.clone()
+    lp[0, 0] = -90.0
+    rollout = _ON_POLICY_ROW["rollout_log_probs"].clone()
+    rollout[0, 2] = 0.0
+    _, stats = _grpo_row_loss(
+        {**_ON_POLICY_ROW, "rollout_log_probs": rollout},
+        lp.clone().requires_grad_(True),
+        force=True,
+    )
+    expected = RLTrainer._token_mult_prob_error(
+        torch.cat([torch.zeros(1, 2), lp], dim=1),
+        rollout,
+        _ON_POLICY_ROW["response_mask"],
+    )["rollout_corr/token_mult_prob_error"]
+    assert math.isfinite(stats["tmpe_sum"])
+    assert stats["tmpe_sum"] / stats["tmpe_tok"] == pytest.approx(expected, rel=1e-6)
+
+
+def test_in_loss_rollout_is_without_rollout_log_probs_is_an_error() -> None:
+    """Asked for IS and given no rollout log-probs, the loss used to run
+    uncorrected and say nothing."""
+    row = {k: v for k, v in _ON_POLICY_ROW.items() if k != "rollout_log_probs"}
+    with pytest.raises(RuntimeError, match="rollout_log_probs"):
+        _grpo_row_loss(
+            row,
+            _TRAIN_LP.clone().requires_grad_(True),
+            force=True,
+            in_loss_is=_IN_LOSS_IS,
+        )
+
+
+def test_row_policy_loss_adds_the_reference_kl_under_the_global_token_count() -> None:
+    """kl_coeff * k3 KL, normalized by the batch's token count (bnt=3) as the
+    PG term is, and its per-token mean reported for the controller."""
+    old = torch.cat([torch.zeros(1, 2), _TRAIN_LP], dim=1)
+    ref = torch.tensor([[0.0, 0.0, -0.5, -1.0, -0.6, -1.5]])
+    base = {**_ON_POLICY_ROW, "old_log_probs": old, "ref_log_probs": ref}
+    plain, _ = _grpo_row_loss(base, _TRAIN_LP.clone(), force=False)
+    with_kl, stats = _grpo_row_loss(
+        base, _TRAIN_LP.clone(), force=False, kl_coeff=0.01, kl_penalty="k3"
+    )
+    logr = ref[:, 3:] - _TRAIN_LP[:, 1:]
+    k3 = torch.exp(logr) - 1 - logr
+    # A difference of two float32 losses: relative error ~1e-5.
+    assert float(with_kl - plain) == pytest.approx(0.01 * float(k3.sum()) / 3, rel=1e-4)
+    assert stats["refkl_tok"] == 3.0
+    assert stats["refkl_sum"] == pytest.approx(float(k3.sum()), rel=1e-6)
+
+
+def test_dapo_reduces_the_reference_kl_as_its_policy_loss() -> None:
+    """DAPO's policy loss is a token mean whatever loss_agg_mode says, so its
+    reference KL is one too; it used to follow loss_agg_mode."""
+    old = torch.cat([torch.zeros(1, 2), _TRAIN_LP], dim=1)
+    ref = torch.tensor([[0.0, 0.0, -0.5, -1.0, -0.6, -1.5]])
+    row = {**_ON_POLICY_ROW, "old_log_probs": old, "ref_log_probs": ref}
+    cfg = {"kl_coeff": 0.01, "kl_penalty": "k3"}
+
+    def dapo_loss(mode):
+        loss, _ = object.__new__(MegatronBaseEngine)._row_policy_loss(
+            row,
+            r=0,
+            start=2,
+            token_lp=_TRAIN_LP.clone(),
+            algo_name="dapo",
+            cfg_fn=lambda name, default: cfg.get(name, default),
+            bnt=10,
+            dp=1,
+            loss_agg_mode=mode,
+            global_batch_size=2,
+            token_ent=None,
+            in_loss_is=None,
+        )
+        return loss
+
+    assert torch.equal(dapo_loss("seq-mean-token-mean"), dapo_loss("token-mean"))
+
+
+def test_the_reference_kl_defaults_to_the_configs_estimator() -> None:
+    """Without ``kl_penalty`` the loss forms the estimator the config defaults
+    to; it used to fall back to k3 while the config's default is kl."""
+    from atomrl.core.config import AtomRLConfig
+
+    old = torch.cat([torch.zeros(1, 2), _TRAIN_LP], dim=1)
+    ref = torch.tensor([[0.0, 0.0, -0.5, -1.0, -0.6, -1.5]])
+    base = {**_ON_POLICY_ROW, "old_log_probs": old, "ref_log_probs": ref}
+    unset, _ = _grpo_row_loss(base, _TRAIN_LP.clone(), force=False, kl_coeff=0.01)
+    configured, _ = _grpo_row_loss(
+        base,
+        _TRAIN_LP.clone(),
+        force=False,
+        kl_coeff=0.01,
+        kl_penalty=AtomRLConfig().algorithm.kl_penalty,
+    )
+    assert torch.equal(unset, configured)
+
+
+def test_reference_weights_swap_in_and_back_bit_for_bit() -> None:
+    engine = object.__new__(MegatronBaseEngine)
+    engine.module = torch.nn.Linear(4, 3)
+    initial = {k: v.clone() for k, v in engine.module.state_dict().items()}
+    engine.snapshot_reference_weights()
+    with torch.no_grad():
+        for p in engine.module.parameters():
+            p.add_(torch.randn_like(p))
+    trained = {k: v.clone() for k, v in engine.module.state_dict().items()}
+    storage = [p.data_ptr() for p in engine.module.parameters()]
+
+    with engine.reference_weights():
+        for k, v in engine.module.state_dict().items():
+            assert torch.equal(v, initial[k])
+    for k, v in engine.module.state_dict().items():
+        assert torch.equal(v, trained[k])
+    assert [p.data_ptr() for p in engine.module.parameters()] == storage
+    with engine.reference_weights():
+        for k, v in engine.module.state_dict().items():
+            assert torch.equal(v, initial[k])
+
+
+def test_reference_weights_carry_the_routers_expert_bias() -> None:
+    """With moe_router_enable_expert_bias (DeepSeek's noaux_tc) the router's
+    bias is a buffer that moves every step and the top-k reads, so the
+    reference has to keep the initial one; other buffers stay as they are."""
+    engine = object.__new__(MegatronBaseEngine)
+    engine.module = torch.nn.Module()
+    engine.module.mlp = torch.nn.Module()
+    engine.module.mlp.router = torch.nn.Linear(3, 4, bias=False)
+    engine.module.mlp.router.register_buffer("expert_bias", torch.zeros(4))
+    engine.module.register_buffer("rope_cache", torch.ones(2))
+    initial = {k: v.clone() for k, v in engine.module.state_dict().items()}
+    engine.snapshot_reference_weights()
+    with torch.no_grad():
+        engine.module.mlp.router.weight.add_(1.0)
+        engine.module.mlp.router.expert_bias.add_(torch.arange(4.0))
+        engine.module.rope_cache.mul_(2.0)
+    trained = {k: v.clone() for k, v in engine.module.state_dict().items()}
+
+    with engine.reference_weights():
+        state = engine.module.state_dict()
+        assert torch.equal(state["mlp.router.weight"], initial["mlp.router.weight"])
+        assert torch.equal(
+            state["mlp.router.expert_bias"], initial["mlp.router.expert_bias"]
+        )
+        assert torch.equal(state["rope_cache"], trained["rope_cache"])
+    for k, v in engine.module.state_dict().items():
+        assert torch.equal(v, trained[k])
+
+
+def test_reference_forward_needs_a_snapshot() -> None:
+    engine = object.__new__(MegatronBaseEngine)
+    engine.module = torch.nn.Linear(2, 2)
+    with (
+        pytest.raises(RuntimeError, match="snapshot_reference_weights"),
+        engine.reference_weights(),
+    ):
+        pass
+
+
+def test_overlap_param_gather_is_refused_at_the_snapshot() -> None:
+    """At setup, not after the first rollout: the reference forward would
+    otherwise fail only once a whole rollout had been spent."""
+    engine = object.__new__(MegatronBaseEngine)
+    engine.module = torch.nn.Linear(2, 2)
+    engine._overlap_param_gather = True
+    with pytest.raises(NotImplementedError, match="overlap_param_gather"):
+        engine.snapshot_reference_weights()
+
+
+def test_the_in_actor_reference_forward_is_its_own_stage(monkeypatch) -> None:
+    """With ``controller.ray.ref_in_actor`` the trainer's reference request runs
+    under the reference weights and an annotation backend records it as
+    ``rl.stage.ref``; the policy request stays ``rl.stage.old_log_prob``."""
+    seen, regions = [], []
+
+    class _Engine:
+        in_reference = False
+
+        def engine_compute_log_probs(self, batch):
+            seen.append(self.in_reference)
+            return DataProto(tensors={"log_probs": torch.zeros(1, 2)})
+
+        @contextmanager
+        def reference_weights(self):
+            self.in_reference = True
+            try:
+                yield
+            finally:
+                self.in_reference = False
+
+    class _Backend:
+        def push(self, name):
+            regions.append(name)
+
+        def pop(self):
+            pass
+
+    class _ActorGroup:
+        num_workers = 1
+
+        def __init__(self, actor):
+            self.actor = actor
+
+        def dispatch_and_call(self, method, data, **_kwargs):
+            return getattr(self.actor, method)(data)
+
+    module = ModuleType("ref_in_actor_annotations")
+    module.create_backend = _Backend
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setenv(markers.ANNOTATIONS_ENV, module.__name__)
+    actor = object.__new__(AtomActorWorker)
+    actor._engine = _Engine()
+    trainer = object.__new__(RLTrainer)
+    trainer._device = torch.device("cpu")
+    role = SimpleNamespace(dispatch_mode="dp_compute_proto", lazy_dispatch_key=None)
+    trainer.config = SimpleNamespace(
+        policy=SimpleNamespace(
+            generation=SimpleNamespace(vllm_cfg=SimpleNamespace(temperature=1.0)),
+            max_token_len_per_gpu=4096,
+        ),
+        controller=SimpleNamespace(ray=SimpleNamespace(actor=role, ref=role)),
+    )
+    ids = torch.ones(1, 3, dtype=torch.long)
+    markers.reset_backend()
+    try:
+        for reference in (True, False):
+            trainer._compute_log_probs_with_worker_group(
+                _ActorGroup(actor), ids, role="actor", reference=reference
+            )
+    finally:
+        markers.reset_backend()
+    assert seen == [True, False]
+    assert regions == [STAGE_REF, STAGE_OLD_LOG_PROB]
+
+
+def test_force_on_policy_ratio_matches_a_separate_old_log_prob_pass() -> None:
+    """Old log-probs from a separate pass over the same weights equal the
+    training forward's; taking them detached from that forward instead must not
+    change the loss or the gradient."""
+    two_pass_lp = _TRAIN_LP.clone().requires_grad_(True)
+    old = torch.cat([torch.zeros(1, 2), _TRAIN_LP], dim=1)
+    loss_a, stats_a = _grpo_row_loss(
+        {**_ON_POLICY_ROW, "old_log_probs": old}, two_pass_lp, force=False
+    )
+    loss_a.backward()
+
+    reuse_lp = _TRAIN_LP.clone().requires_grad_(True)
+    loss_b, stats_b = _grpo_row_loss(_ON_POLICY_ROW, reuse_lp, force=True)
+    loss_b.backward()
+
+    assert torch.equal(loss_a.detach(), loss_b.detach())
+    assert torch.equal(two_pass_lp.grad, reuse_lp.grad)
+    assert stats_b["ppo_kl_sum"] == 0.0
+    assert stats_a["tmpe_tok"] == 0.0
+
+
+def test_force_on_policy_ratio_reports_what_the_skipped_pass_did() -> None:
+    """token_mult_prob_error and entropy move into the training forward with the
+    controller's definitions."""
+    entropy = torch.tensor([[0.5, 1.0, 1.5, 2.0]])
+    _, stats = _grpo_row_loss(
+        _ON_POLICY_ROW,
+        _TRAIN_LP.clone().requires_grad_(True),
+        force=True,
+        token_ent=entropy,
+    )
+    old = torch.cat([torch.zeros(1, 2), _TRAIN_LP], dim=1)
+    expected = RLTrainer._token_mult_prob_error(
+        old,
+        _ON_POLICY_ROW["rollout_log_probs"],
+        _ON_POLICY_ROW["response_mask"],
+    )["rollout_corr/token_mult_prob_error"]
+
+    assert stats["tmpe_tok"] == 3.0
+    assert stats["tmpe_sum"] / stats["tmpe_tok"] == pytest.approx(expected, rel=1e-6)
+    assert stats["ent_sum"] / stats["ent_tok"] == pytest.approx(1.5)
+
+
+def test_the_force_path_entropy_is_taken_at_the_sampling_temperature() -> None:
+    """The old-log-prob pass reports the entropy of softmax(logits / T); with
+    force_on_policy_ratio the training forward reports it instead, from the raw
+    logits the packed and per-row paths hold, so it divides by the same T."""
+    engine = object.__new__(MegatronBaseEngine)
+    engine._logprob_chunk_size = 0
+    logits = torch.randn(4, 7)
+    targets = torch.randint(0, 7, (4,))
+    _, want = engine._logprob_entropy_nograd(logits, targets, True, 2.0)
+    assert torch.allclose(engine._row_entropy_nograd(logits, targets, 2.0)[0], want)
+    calls = inspect.getsource(MegatronBaseEngine.engine_update_policy).split(
+        "self._row_entropy_nograd("
+    )[1:]
+    assert len(calls) == 2
+    assert all("temperature" in call.split("if force_on_policy")[0] for call in calls)
+
+
+def test_row_policy_loss_still_needs_old_log_probs_without_the_flag() -> None:
+    assert _grpo_row_loss(
+        _ON_POLICY_ROW, _TRAIN_LP.clone().requires_grad_(True), force=False
+    ) == (None, None)
+
+
 def test_native_pp_grpo_passes_sequence_normalization_under_dp_cp(
     monkeypatch,
 ) -> None:
@@ -401,11 +834,12 @@ def test_actor_optimizer_config_propagates_optimizer_type() -> None:
     actor = AtomActorWorker(rank=0, world_size=1, config={})
 
     config = actor._build_optimizer_config(
-        {"optimizer_type": "sgd", "sgd_momentum": 0.0}
+        {"optimizer_type": "sgd", "sgd_momentum": 0.0, "lr_warmup_init": 3e-8}
     )
 
     assert config["optimizer_type"] == "sgd"
     assert config["sgd_momentum"] == 0.0
+    assert config["lr_warmup_init"] == 3e-8
 
     # The same dict is what the FSDP2 engine builds its OptimizerConfig from, so
     # every key in it has to be a field on that dataclass.

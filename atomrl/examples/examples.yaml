@@ -11,7 +11,7 @@ images:
   # and published. The checkout running the examples is mounted over the copy
   # of AtomRL inside, so code changes need no rebuild.
   release:
-    ref: rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.3-261119
+    ref: rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125
     atomrl_mount: /opt/atomrl/ATOM/atomrl
     atom_mount: /opt/atomrl/ATOM
     env: {RL_ROOT: /opt/atomrl}
