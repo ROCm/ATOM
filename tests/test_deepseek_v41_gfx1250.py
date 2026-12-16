@@ -6,7 +6,8 @@
 - its kernel's per-step arithmetic (kernels/index_plan.py, moe_plan.py) and counter / LDS layout (layout.py), run on
   Python ints through a plain-integer stand-in for FlyDSL's traced Int32 (no FlyDSL, no aiter needed).
 The gfx950 mono dispatch routing to it (needs aiter) and its step kernel traced through FlyDSL are checked in
-tests/gpu/test_deepseek_v41_gfx1250.py; the served deployment (`atom_config`) and the gate stand-down both modules'
+tests/gpu/test_deepseek_v41_gfx1250.py, its per-step sampling columns (written through Triton) in
+tests/compile_only/test_deepseek_v41_gfx1250.py; the served deployment (`atom_config`) and the gate stand-down both modules'
 `cpu` fixtures apply are in tests/deepseek_v41_gfx1250_deployment.py.
 """
 
@@ -18,7 +19,6 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
-import numpy as np
 import pytest
 import torch
 from aiter_stub import importable
@@ -26,7 +26,7 @@ from deepseek_v41_gfx1250_deployment import atom_config, stand_down_device_gate
 from torch import nn
 
 from atom.models.deepseek_v41.mono import gfx1250
-from atom.models.deepseek_v41.mono.gfx1250 import config, dispatch, inputs
+from atom.models.deepseek_v41.mono.gfx1250 import config, dispatch
 from atom.models.deepseek_v41.mono.gfx1250 import device_query as gate_query
 from atom.models.deepseek_v41.mono.gfx1250.poll_watch import (
     OutputGuard,
@@ -34,7 +34,6 @@ from atom.models.deepseek_v41.mono.gfx1250.poll_watch import (
     StepTimeout,
 )
 from atom.models.deepseek_v41.mono.kernels.dims import Dims
-from atom.sampling_params import SAMPLER_EPS, is_greedy
 
 # the device gate, before the fixture `cpu` stands it down for the deployment tests (they must not depend on the GPU they run on)
 real_device_refusal = config.device_refusal
@@ -319,31 +318,6 @@ def test_lossless_sampling_keeps_the_model(monkeypatch):
     inner = nn.Linear(1, 1)
     drafter = NS(lossless=object())
     assert dispatch.install_single_step(inner, atom_config(), drafter) is inner
-
-
-def test_sampling_columns_take_the_runners_greedy_test_and_clamp():
-    """A request's greedy flag is `is_greedy`, and a sampled one's inverse
-    temperature is the fp32 reciprocal of ModelRunner's clamp, on both sides
-    of `SAMPLER_EPS`; greedy requests and rows past the batch read 1."""
-    eps = np.float32(SAMPLER_EPS)
-    temps = np.array(
-        [0.0, 1e-12, eps, np.nextafter(eps, np.float32(1)), 1e-7, 0.7], np.float32
-    )
-    top_ps = np.full(len(temps), 0.9, np.float32)
-    sp = inputs.static_sampling_columns(temps, top_ps)
-    rows = len(temps) * config.ROWS_PER_REQ
-    clamped = np.maximum(temps, eps).astype(np.float32)
-    greedy = is_greedy(temps)
-    assert greedy.tolist() == [True, True, True, False, False, False]
-    inv_t = np.where(greedy, np.float32(1), np.float32(1) / clamped)
-    per_row = np.repeat(np.arange(len(temps)), config.ROWS_PER_REQ)
-    assert np.array_equal(sp[:rows, 0], inv_t[per_row])
-    assert np.array_equal(sp[:rows, 4], inv_t[per_row])
-    assert np.array_equal(sp[:rows, 1], np.where(greedy, 1.0, top_ps)[per_row])
-    assert np.array_equal(sp.view(np.int32)[:rows, 3], greedy[per_row])
-    assert (sp[rows:, [0, 1, 4]] == 1).all() and (
-        sp.view(np.int32)[rows:, 3] == 1
-    ).all()
 
 
 class _Runner:

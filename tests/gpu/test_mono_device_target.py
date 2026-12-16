@@ -16,17 +16,11 @@ of both exists, and is held to the same result:
   for bit to the integer product.
 """
 
-import pytest
-
-pytest.importorskip("aiter")
-pytest.importorskip("flydsl")
-torch = pytest.importorskip("torch")
-if not torch.cuda.is_available():
-    pytest.skip("needs a GPU", allow_module_level=True)
-
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import numpy as np
+import pytest
+import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import rocdl
 from flydsl.expr.typing import Int32, Int64, T

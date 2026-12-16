@@ -13,9 +13,6 @@ from typing import NamedTuple
 
 import pytest
 
-pytest.importorskip("aiter")
-pytest.importorskip("flydsl")
-
 from atom.model_ops.spec_sampling import hand_off
 from atom.model_ops.spec_sampling.hand_off import (
     ACROSS_LAUNCHES,

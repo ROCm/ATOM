@@ -10,7 +10,8 @@ temperature."""
 import pytest
 import torch
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+from atom.model_ops.sampler import Sampler
+from atom.sampling_params import SAMPLER_EPS
 
 #: Samples a sampled token is checked over.
 SAMPLES = 3000
@@ -30,9 +31,6 @@ def _masked_logits(vocab_size, allowed_sets, generator):
 
 @pytest.mark.parametrize("vocab_size", [4099, 129280])
 def test_picks_on_masked_tokens_keep_to_the_allowed_ids(vocab_size):
-    from atom.model_ops.sampler import Sampler
-    from atom.sampling_params import SAMPLER_EPS
-
     g = torch.Generator().manual_seed(vocab_size)
     # Two requests, two drafts each: tokens 0 1 | 2 (bonus), 3 4 | 5 (bonus).
     allowed = [

@@ -9,9 +9,7 @@ forever, so a capture is refused and takes no set."""
 import pytest
 import torch
 
-pending_floor_queue = pytest.importorskip(
-    "atom.model_ops.spec_sampling.verify.pending_floor_queue"
-)
+from atom.model_ops.spec_sampling.verify import pending_floor_queue
 
 
 def test_each_launch_takes_the_set_the_last_one_zeroed(monkeypatch):

@@ -7,8 +7,6 @@ GPU."""
 
 import pytest
 
-pytest.importorskip("aiter", reason="launch_replay reads aiter's launch internals")
-
 from atom.mono.runtime import launch_replay
 
 step = launch_replay.StepArg

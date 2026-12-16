@@ -9,16 +9,10 @@ shifted right by ``174 - frac_bits - exponent`` clamped to [0, 63], which is
 (the two-word path, the production 40 and a row past 2**22 ids' fewer),
 32 itself, and below it (one word)."""
 
-import pytest
-
-pytest.importorskip("aiter")
-pytest.importorskip("flydsl")
-torch = pytest.importorskip("torch")
-if not torch.cuda.is_available():
-    pytest.skip("needs a GPU", allow_module_level=True)
-
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+import pytest
+import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr.typing import Int32, Int64
 

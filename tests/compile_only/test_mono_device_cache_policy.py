@@ -9,9 +9,6 @@ and a target of no family is refused."""
 
 import pytest
 
-pytest.importorskip("aiter")
-pytest.importorskip("flydsl")
-
 from atom.mono.device import ops, target
 from atom.mono.device.target import CachePolicy
 

@@ -808,7 +808,7 @@ def test_mixed_logprobs_score_prefill_and_ragged_decode_rows(monkeypatch, pp_siz
                 [[1] * 4, [2] * 4, [0, 1, 2, 3], [4, 5, 0, 0]], device="cuda"
             )
             values, _, _ = gather_token_logprobs(
-                logits, ids, batch, rows=batch.logprob_rows
+                logits.unsqueeze(1), ids, batch, rows=batch.logprob_rows
             )
             model_rows = torch.tensor(
                 [[0] * 4, [1] * 4, [2, 3, 4, 5], [6, 7, 7, 7]], device="cuda"

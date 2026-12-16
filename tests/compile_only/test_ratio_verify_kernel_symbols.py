@@ -13,8 +13,6 @@ import itertools
 import pytest
 import torch
 
-pytest.importorskip("triton")
-
 from atom.model_ops.spec_sampling.sampling_filter import request_filters
 from atom.model_ops.spec_sampling.sparse_q_store import num_q_candidates_for
 from atom.model_ops.spec_sampling.verify import softmax_tile_stats_from_logits as stats

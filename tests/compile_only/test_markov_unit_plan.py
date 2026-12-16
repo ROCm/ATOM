@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""The sampled DSpark Markov op's host plans on the CPU: a token's shards
+"""The sampled DSpark Markov op's host plans without a GPU: a token's shards
 (`unit_plan.least_shard_bits`, `unit_plan.shard_bits`) and the planes
 launch's grid (`markov_logits_and_tile_stats.cta_grid`), over the drafters'
 vocabularies, TP sizes and token counts on MI355X's CUs and MI300X's."""
 
 import pytest
 import torch
-from conftest import gpu_stack_import
 
+from atom.model_ops.spec_sampling.draft import markov_logits_and_tile_stats as planes
 from atom.model_ops.spec_sampling.draft.unit_plan import (
     BLOCK_IDS,
     MAX_KEYS,
@@ -19,10 +19,6 @@ from atom.model_ops.spec_sampling.draft.unit_plan import (
     shard_bits,
 )
 from atom.model_ops.spec_sampling.verify.layout import logit_format
-
-planes = gpu_stack_import(
-    "atom.model_ops.spec_sampling.draft.markov_logits_and_tile_stats"
-)
 
 #: (vocab_size, markov_rank): DeepSeek-V4.1's, Kimi-K3's, Kimi-K3.1's drafters.
 CONFIGS = ((129280, 256), (163840, 256), (163840, 512))

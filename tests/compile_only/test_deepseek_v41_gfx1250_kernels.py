@@ -1,16 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""The gfx1250 DeepSeek-V4.1 step kernel's FlyDSL modules on the CPU (no GPU; skipped without FlyDSL): the pointer
-tables' ABI the kernel reads in wide runs at its entry, and the step kernel traced compile-only on several threads
-at once."""
+"""The gfx1250 DeepSeek-V4.1 step kernel's FlyDSL modules without a GPU: the pointer tables' ABI the kernel reads in
+wide runs at its entry, and the step kernel traced compile-only on several threads at once.
+"""
 
 import threading
 from concurrent.futures import ThreadPoolExecutor
-
-import pytest
-
-pytest.importorskip("flydsl")
 
 from atom.models.deepseek_v41.mono.gfx1250 import config
 from atom.models.deepseek_v41.mono.gfx1250.kernels import device as hx

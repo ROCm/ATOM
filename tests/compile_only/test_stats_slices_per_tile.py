@@ -9,8 +9,6 @@ without a GPU; and how many bounds a batch hands over
 import pytest
 import torch
 
-pytest.importorskip("triton")
-
 from atom.model_ops.spec_sampling.sampling_filter import request_filters
 from atom.model_ops.spec_sampling.verify import (
     softmax_tile_stats_from_logits as stats,

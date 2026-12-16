@@ -8,8 +8,6 @@ GPU."""
 import pytest
 import torch
 
-pytest.importorskip("aiter", reason="ratio_verify reads aiter's launch internals")
-
 from atom.model_ops.spec_sampling.sampling_filter import request_filters
 from atom.model_ops.spec_sampling.verify import ratio_verify as rv
 

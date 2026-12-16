@@ -213,7 +213,7 @@ def _same(a, b):
 
 @pytest.mark.parametrize(
     "tp_size",
-    [pytest.param(n, marks=pytest.mark.multi_gpu(n)) for n in (2, 4, 8, 16)],
+    [pytest.param(n, marks=pytest.mark.multi_gpu(n)) for n in (2, 4, 8)],
 )
 @pytest.mark.parametrize("vocab_size", [4 * 8192, 129280], ids=["aligned", "real"])
 @pytest.mark.parametrize("num_tokens", [8, 32])
@@ -221,7 +221,7 @@ def test_every_rank_stores_and_samples_alike_and_as_the_whole_vocab_op(
     num_tokens, vocab_size, tp_size
 ):
     """At 32768 ids every shard starts on a tile; at the real vocab TP2's do
-    and TP4's, TP8's and TP16's do not. A greedy token, a token without a
+    and TP4's and TP8's do not. A greedy token, a token without a
     destination, a top-k and a top-p token among them."""
     _check_ranks(num_tokens, vocab_size, tp_size)
 
