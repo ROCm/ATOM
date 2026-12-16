@@ -147,8 +147,9 @@ term, truncating prompts or responses, changing the batch or the staleness,
 - Dense Qwen3-8B fits one GPU: TP2 + SP trains 2.4x slower than TP1 x DP (223 s
   against 93 s), TP2 x PP4 slower still (NeMo-RL's B3 / B4 layouts: about 2,700 and
   2,300 tokens/s/GPU against about 6,300, pre-alignment).
-- Cross-node fp32 gradient reduction does not overlap compute (about 3.8 s, 2% of
-  B1's step).
+- With the default settings, cross-node fp32 gradient reduction does not overlap
+  compute (about 3.8 s, 2% of B1's step). On `megatron_native`,
+  `overlap_grad_reduce: true` starts it during the last backward.
 
 ## Correctness Notes
 
