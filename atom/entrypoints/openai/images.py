@@ -281,9 +281,10 @@ def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
         )
     width, height = image.size
     if width * height > side * side:
+        many = f" from {MANY_IMAGES} images a request on" if side < MAX_SIDE else ""
         raise ValueError(
-            f"an image is at most {side * side / 10**6:.1f} megapixels, "
-            f"got {width}x{height}"
+            f"an image is at most {side * side} pixels ({side}x{side}){many}, "
+            f"got {width}x{height} ({width * height})"
         )
     admit(image)
     try:

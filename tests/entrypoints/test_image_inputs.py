@@ -294,9 +294,12 @@ def test_a_phones_multi_picture_jpeg_loads():
 def test_a_scaled_image_holds_at_most_a_side_squared_pixels():
     """As many pixels as the largest image accepted when a longer side was
     refused: scaling does not raise what one image may decode to."""
-    with pytest.raises(ValueError, match="at most 67.1 megapixels"):
+    with pytest.raises(ValueError, match=r"at most 67108864 pixels \(8192x8192\), got"):
         _load(_image(_data_url(_png_header(8193, 8193))))
-    with pytest.raises(ValueError, match="at most 16.8 megapixels"):
+    with pytest.raises(
+        ValueError,
+        match=r"16777216 pixels \(4096x4096\) from 15 images .* \(16781312\)",
+    ):
         _load(_image(_data_url(_png_header(4097, 4096))), *[_image(PNG)] * 14)
 
 
