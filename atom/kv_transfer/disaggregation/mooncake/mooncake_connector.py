@@ -862,7 +862,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
                         seq, "prefix_cache_hit_tokens", 0
                     ),
                 }
-                if draft_rows_from := self._block_manager.draft_rows_from(seq):
+                if draft_rows_from := self._draft_rows_from(seq):
                     params["prefill_handoff"]["draft_rows_from"] = draft_rows_from
             # Cancellation must drain active reads before dropping the claim.
             if aborted or str(seq.id) in self._awaiting_send:
@@ -937,7 +937,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             "prefix_cache_hit_tokens": getattr(seq, "prefix_cache_hit_tokens", 0),
         }
         if self.is_producer and (
-            draft_rows_from := self._block_manager.draft_rows_from(seq)
+            draft_rows_from := self._draft_rows_from(seq)
         ):
             # The decode marks its blocks below V (`register_received_prefix`).
             seq.kv_transfer_params_output["draft_rows_from"] = draft_rows_from
@@ -1137,6 +1137,12 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         if source is not None:
             self._pending_early_answers.pop(source.id, None)
         return source
+
+    def _draft_rows_from(self, seq: Any) -> int:
+        """V, the end of the producer's highest block a load left without draft
+        rows; 0 before a block manager is bound (nothing is marked then)."""
+        bm = self._block_manager
+        return bm.draft_rows_from(seq) if bm is not None else 0
 
     def bind_block_manager(self, block_manager: Any) -> None:
         """Bound the rule by what the allocator can actually hand out: its
