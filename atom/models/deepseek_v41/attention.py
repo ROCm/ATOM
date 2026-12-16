@@ -645,10 +645,9 @@ class Attention(nn.Module):
         query = self.wq_b(qr, x_scale=qr_scale).unflatten(
             -1, (self.heads, self.head_dim)
         )
-        # Chosen here, once; every later step of the forward is told. A replay
-        # never has more rows than were captured, and AITER's eligibility holds
-        # as the rows shrink ("asm" bounds the row count above, "opus" does not
-        # read it), so this choice stays valid on every replay.
+        # Chosen here, once; every later step of the forward is told. An eager
+        # region replays with the `query` it recorded, so no later lookup would
+        # see other rows than this one.
         backend = None if fused else self._use_a8w4_attention(query, cache)
         prepared = (
             None

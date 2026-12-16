@@ -725,12 +725,13 @@ def _forward(
         else torch.Size((*hidden.shape[:-2], queries.rows.numel()))
     )
     # A8W4's backend, chosen once here, as core's forward does once its query
-    # exists; `_use_a8w4_attention` reads only that query's shape and device.
+    # exists; `_use_a8w4_attention` reads only that query's shape and device,
+    # and only a packed cache can run A8W4, so no other builds one.
     # A replay never has more rows than were captured, and AITER's eligibility
     # holds as the rows shrink ("asm" bounds the row count above, "opus" does
     # not read it), so this choice stays valid on every replay.
     backend = None
-    if not fused:
+    if not fused and cache.packed:
         shape_only = torch.empty((), device=hidden.device).expand(
             *leading_shape, self.heads, self.head_dim
         )

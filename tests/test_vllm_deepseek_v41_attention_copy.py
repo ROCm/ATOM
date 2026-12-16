@@ -75,9 +75,11 @@ def test_plugin_forward_passes_fused_quant_into_capture_break(
 
     class Attention:
         _use_fused_attention = staticmethod(lambda *args: False)
-        _use_a8w4_attention = staticmethod(lambda *args: None)
         heads = 2
         head_dim = 16
+
+        def _use_a8w4_attention(self, query, cache):
+            pytest.fail("only a packed cache can run A8W4")
 
         def _atom_v41_attend_block(
             self,
@@ -116,7 +118,7 @@ def test_plugin_forward_passes_fused_quant_into_capture_break(
     )
     scale = torch.empty(1, 2, 1, dtype=torch.uint8) if fused_quant else None
     positions = object()
-    cache = SimpleNamespace(rope_positions=Mock(return_value=positions))
+    cache = SimpleNamespace(rope_positions=Mock(return_value=positions), packed=False)
     queries = (
         SimpleNamespace(rows=torch.arange(2), positions=object())
         if bounded_queries
@@ -154,9 +156,11 @@ def test_plugin_forward_carries_mx_scale_across_the_break_as_bytes(
 
     class Attention:
         _use_fused_attention = staticmethod(lambda *args: False)
-        _use_a8w4_attention = staticmethod(lambda *args: None)
         heads = 2
         head_dim = 16
+
+        def _use_a8w4_attention(self, query, cache):
+            pytest.fail("only a packed cache can run A8W4")
 
         def _atom_v41_attend_block(self, *args, **kwargs):
             calls.append((args, kwargs))
@@ -166,7 +170,7 @@ def test_plugin_forward_carries_mx_scale_across_the_break_as_bytes(
     hidden = torch.empty(1, 2, 32, dtype=torch.bfloat16)
     hidden_fp8 = torch.empty_like(hidden, dtype=torch.float8_e4m3fn)
     scale = torch.empty(1, 2, 1, dtype=torch.float8_e8m0fnu)
-    cache = SimpleNamespace(rope_positions=Mock(return_value=object()))
+    cache = SimpleNamespace(rope_positions=Mock(return_value=object()), packed=False)
 
     plugin_attention._forward(
         attention, hidden, scale, cache, object(), object(), None, hidden_fp8=hidden_fp8
@@ -218,7 +222,7 @@ def test_plugin_forward_sends_asm_a8w4_through_the_quantized_output(
     attention._project_out = Mock()
     attention._project_quantized_out = Mock(return_value=object())
     hidden = torch.empty(1, 2, 32, dtype=torch.bfloat16)
-    cache = SimpleNamespace(rope_positions=Mock())
+    cache = SimpleNamespace(rope_positions=Mock(), packed=True)
     queries = SimpleNamespace(rows=torch.arange(2)) if bounded_queries else None
 
     output = plugin_attention._forward(
