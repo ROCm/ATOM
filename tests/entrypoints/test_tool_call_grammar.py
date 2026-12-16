@@ -783,6 +783,17 @@ UNREADABLE = [
         "properties": {"v": {"$id": "http://example.com/v", "$ref": "#/x", "x": {}}},
         "x": {"type": "number", "$defs": 5},
     },
+    # The same, in a literal a ref points into.
+    {
+        "type": "object",
+        "properties": {
+            "v": {"$ref": "#/default"},
+            "w": {"$ref": "#/default/properties/A"},
+        },
+        "default": {"properties": {"A": {"$id": "http://e/x", "$ref": "#/y"}}},
+        "definitions": {"Q": {"$id": "http://e/x", "y": {}}},
+        "y": {"type": "number", "$defs": 5},
+    },
 ]
 
 
@@ -824,6 +835,8 @@ def test_tool_parameters_the_grammar_cannot_read_stay_unconstrained(
                 "v": {"$id": "http://example.com/v", "type": "string"},
             },
         },
+        # A keyword no check reads, nested past Python's recursion limit.
+        {"type": "object", "x-meta": json.loads("[" * 3000 + "]" * 3000)},
     ],
 )
 def test_loose_tool_parameters_the_grammar_can_read_are_held(parameters, grammar_on):

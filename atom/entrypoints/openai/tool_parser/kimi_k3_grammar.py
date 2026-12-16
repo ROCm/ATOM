@@ -87,27 +87,25 @@ def _pointer(ref, root: dict):
     return node
 
 
-def _check_refs_resolve_from_root(node, top: bool = True, rebased: bool = False):
+def _check_refs_resolve_from_root(root) -> None:
     """Refs are followed here from the parameters' root; under a nested
     ``$id`` they resolve against it instead (as the safety check reads them),
-    reaching another node: refused."""
-    if isinstance(node, list):
-        for item in node:
-            _check_refs_resolve_from_root(item, False, rebased)
-        return
-    if not isinstance(node, dict):
-        return
-    rebased = rebased or (not top and "$id" in node)
-    if rebased and "$ref" in node:
-        raise UnsupportedSchema(
-            "Unsupported tool parameters schema: a `$ref` under a nested `$id`"
-        )
-    for key, value in node.items():
-        if key in _LITERALS:  # data, not a schema
-            continue
-        if key in _NAME_MAPS and isinstance(value, dict):
-            value = list(value.values())  # its keys are names, not keywords
-        _check_refs_resolve_from_root(value, False, rebased)
+    reaching another node: refused. Literals too, as a ref may point into one."""
+    stack = [(root, False)]
+    while stack:  # not recursive: keywords no check reads may nest deep
+        node, rebased = stack.pop()
+        if isinstance(node, list):
+            stack.extend((item, rebased) for item in node)
+        elif isinstance(node, dict):
+            rebased = rebased or (node is not root and "$id" in node)
+            if rebased and "$ref" in node:
+                raise UnsupportedSchema(
+                    "Unsupported tool parameters schema: a `$ref` under a nested `$id`"
+                )
+            for key, value in node.items():
+                if key in _NAME_MAPS and isinstance(value, dict):
+                    value = list(value.values())  # its keys are names, not keywords
+                stack.append((value, rebased))
 
 
 def _resolve(schema, root: dict):
