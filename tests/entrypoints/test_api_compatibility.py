@@ -1197,30 +1197,45 @@ def test_nonstream_chat_rejects_stream_options_before_generation(server):
     assert server.templates == []
 
 
-@pytest.mark.parametrize(
-    "path, body",
-    [
-        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
-        (
-            "/v1/messages",
-            {"max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]},
-        ),
-        ("/v1/responses", {"input": "hi"}),
-    ],
-    ids=["chat", "messages", "responses"],
-)
-def test_every_image_check_knows_whether_the_template_sorts_results(
-    server, monkeypatch, path, body
-):
-    """Whether imaged tool results take the template's order is its call:
-    each route hands the template to the one image check where it sorts."""
+@pytest.mark.parametrize("sorts", [True, False])
+def test_image_inputs_take_the_template_order_where_it_sorts(monkeypatch, sorts):
+    """Every route binds images in `_prepare_multimodal_inputs`, off the
+    event loop: there the template's order is applied, where it sorts."""
+    from atom.entrypoints.openai.protocol import ChatMessage
+
+    calls = [{"id": i, "type": "function", "function": {"name": "f"}} for i in "ab"]
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,x"}}
+
+    def result(call):
+        return ChatMessage(role="tool", tool_call_id=call, content=[image])
+
     seen = []
 
-    def check(messages, *, render):
-        seen.append(render is not None)
-        raise ValueError("checked")
+    def sorting(_tokenizer, _encoder, messages, **kwargs):
+        seen.append(kwargs)  # rendered as the request is
+        tools = sorted(
+            (m for m in messages if m.role == "tool"),
+            key=lambda m: m.model_extra["tool_call_id"],
+        )
+        return "".join(m.content for m in tools)
 
-    monkeypatch.setattr(api_server, "check_chat_images", check)
-    monkeypatch.setattr(api_server, "tool_results_sorted", True)
-    response = post(path, {"model": "renamed-model", **body})
-    assert response.status_code == 400 and seen == [True]
+    bound = []
+
+    def load(messages):
+        bound.extend(m.get("tool_call_id") for m in messages if m["role"] == "tool")
+        raise RuntimeError("bound")
+
+    monkeypatch.setattr(api_server, "tool_results_sorted", sorts)
+    monkeypatch.setattr(api_server, "preserve_tool_call_arguments", True)
+    monkeypatch.setattr(api_server, "apply_chat_template", sorting)
+    monkeypatch.setattr(api_server, "load_chat_images", load)
+    turn = ChatMessage(role="assistant", content="", tool_calls=calls)
+    with pytest.raises(RuntimeError, match="bound"):
+        api_server._prepare_multimodal_inputs(
+            [turn, result("b"), result("a")], {"thinking": True}, ["tools"]
+        )
+    assert bound == (["a", "b"] if sorts else ["b", "a"])
+    expected = {"tools": ["tools"], "preserve_tool_call_arguments": True}
+    assert all(kw == {**expected, "thinking": True} for kw in seen) and (
+        bool(seen) == sorts
+    )

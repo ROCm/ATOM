@@ -35,9 +35,9 @@ rules is HTTP 400 before generation.
   template places a tool result's images: one with no slot for them answers
   400, its image count not matching its placeholders. Where the template sorts
   a turn's tool results into the order of its calls (Kimi-K3, DeepSeek-V4.1),
-  results that carry images are put in the order the template renders them,
-  read from a render of the request, so each keeps its image: the images are
-  bound in message order.
+  the messages that carry images are put in the order the template renders
+  them, read from a render of the request, so each keeps its image: the images
+  are bound in message order.
 
 Whether a deployment serves images at all is the model's to say:
 DeepSeek-V4.1 refuses them under DSpark and DP attention.

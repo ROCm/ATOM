@@ -111,7 +111,7 @@ from .chat_encoders import (
     template_takes_mid_system,
 )
 from .fim import FimFormat, resolve_fim_format
-from .images import check_chat_images, load_chat_images
+from .images import check_chat_images, load_chat_images, tool_images_in_render_order
 from .logprobs import LogprobCollector, TokenBytes
 from .metrics_setup import create_metrics_exporter
 from .prefix_completion import continue_prompt, take_assistant_prefix
@@ -311,20 +311,6 @@ def delivered_text(token_ids) -> str:
     if synthetic_token_text is None:
         return decoded
     return synthetic_token_text * len(token_ids)
-
-
-def _tool_image_render(tools):
-    """The chat template, for `check_chat_images` to read the order it puts
-    tool results in; None where it keeps them as sent."""
-    if not tool_results_sorted:
-        return None
-    return partial(
-        apply_chat_template,
-        tokenizer,
-        custom_message_encoder,
-        tools=tools,
-        preserve_tool_call_arguments=preserve_tool_call_arguments,
-    )
 
 
 def reasoning_channel(
@@ -887,6 +873,19 @@ def _prepare_multimodal_inputs(
     chat_template_kwargs: dict[str, Any],
     tools: Any = None,
 ) -> tuple[list[int], dict[str, Any]]:
+    if tool_results_sorted:
+        # The template moves tool results; the images are bound in order.
+        messages = tool_images_in_render_order(
+            messages,
+            partial(
+                apply_chat_template,
+                tokenizer,
+                custom_message_encoder,
+                tools=tools,
+                preserve_tool_call_arguments=preserve_tool_call_arguments,
+                **chat_template_kwargs,
+            ),
+        )
     # The images arrive decoded: the processor's media loader reads any
     # source it is given, server paths included.
     conversation, media = parse_chat_messages(
@@ -2779,9 +2778,7 @@ async def _chat_completions(
         validate_chat_request(request)
         # Before any work: an image's source, form and place are the client's
         # to get right, and nothing is fetched until they are.
-        messages = check_chat_images(
-            request.get_messages(), render=_tool_image_render(request.tools)
-        )
+        messages = check_chat_images(request.get_messages())
         assistant_prefix = None
         if beta:
             messages, assistant_prefix = take_assistant_prefix(
@@ -3542,10 +3539,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
         # Apply chat template
         from .protocol import ChatMessage
 
-        messages = check_chat_images(
-            [ChatMessage(**m) for m in openai_messages],
-            render=_tool_image_render(anthropic_to_openai_tools(request.tools)),
-        )
+        messages = check_chat_images([ChatMessage(**m) for m in openai_messages])
 
         merged_kwargs = dict(default_chat_template_kwargs)
         # The request's `thinking` was dropped on the floor here, so the model
@@ -3994,10 +3988,7 @@ async def responses_create(raw_request: Request):
         validate_history_tool_calls(openai_messages)
         from .protocol import ChatMessage
 
-        messages = check_chat_images(
-            [ChatMessage(**m) for m in openai_messages],
-            render=_tool_image_render(openai_tools),
-        )
+        messages = check_chat_images([ChatMessage(**m) for m in openai_messages])
 
         merged_kwargs = dict(default_chat_template_kwargs)
         if isinstance(request.tool_choice, str):

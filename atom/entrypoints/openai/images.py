@@ -18,6 +18,7 @@ import socket
 import threading
 import time
 import urllib.request
+import uuid
 from base64 import b64decode
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -44,9 +45,7 @@ NO_FILES_API = "file references are not supported: this server has no Files API"
 _IMAGE_PARTS = frozenset({"image_url", "image", "file"})
 
 
-def check_chat_images(
-    messages: Sequence[Any], *, render: Callable[[list], str] | None = None
-) -> list[Any]:
+def check_chat_images(messages: Sequence[Any]) -> list[Any]:
     """``messages`` with each image part in its ``image_url`` form, checked
     before anything is fetched.
 
@@ -54,10 +53,6 @@ def check_chat_images(
     processor-style ``{"type": "image", "image": source}`` part is a source
     like any other, so it cannot name a server path either. Images belong to
     ``user`` messages and to ``tool`` results, on every endpoint.
-
-    ``render`` is the chat template, given where it reorders tool results
-    (``template_sorts_tool_results``): the images are bound in message order,
-    so the results that carry them are put in the order it renders them.
     """
     checked, count = [], 0
     for message in messages:
@@ -74,45 +69,58 @@ def check_chat_images(
         checked.append(message)
     if count > MAX_IMAGES:
         raise ValueError(f"a request may carry at most {MAX_IMAGES} images")
-    return _results_as_rendered(checked, render) if render else checked
+    return checked
 
 
-def _results_as_rendered(messages: list[Any], render: Callable) -> list[Any]:
-    """The tool results that carry images, moved among their own places into
-    the order ``render`` puts them in: the template's own answer, read from a
-    render with each such result's content a marker, and kept only if the
-    moved messages render in their new order too."""
-    at = [
-        i
-        for i, m in enumerate(messages)
-        if m.role == "tool"
-        and isinstance(m.content, list)
-        and any(map(_is_image, m.content))
-    ]
+def tool_images_in_render_order(
+    messages: list[Any], render: Callable[[list], str]
+) -> list[Any]:
+    """``messages`` with those that carry images moved among their own places
+    into the order ``render``, a chat template that sorts a turn's tool
+    results into call order (``template_sorts_tool_results``), shows them in:
+    the images are bound in message order. Read from a render with each such
+    message's content a marker; kept only if the moved messages render the
+    very same text, so the prompt is unchanged; otherwise, as sent.
 
-    def rendered_order(ms: list[Any]) -> list[int] | None:
-        marked = list(ms)
-        for k, i in enumerate(at):
-            marked[i] = ms[i].model_copy(update={"content": f"<tool image {k}>"})
+    Renders only when a turn (what follows one call-making assistant message)
+    holds an imaged tool result and another imaged message.
+    """
+    at, turns, tools, turn = [], [], set(), -1
+    for i, m in enumerate(messages):
+        if m.role == "assistant" and (m.model_extra or {}).get("tool_calls"):
+            turn = i
+        elif isinstance(m.content, list) and any(map(_is_image, m.content)):
+            at.append(i)
+            turns.append(turn)
+            if m.role == "tool":
+                tools.add(turn)
+    if not any(turns.count(t) > 1 for t in tools):
+        return messages
+    nonce = uuid.uuid4().hex  # cannot be in the request's own text
+
+    def marked(ms: list[Any], who: list[int]) -> str | None:
+        copy = list(ms)
+        for i, j in zip(at, who):
+            copy[i] = ms[i].model_copy(update={"content": f"<{nonce} {j}>"})
         try:
-            text = render(marked)
+            return render(copy)
         except Exception:  # the request's own render reports it
-            logging.getLogger(__name__).debug("Tool image order", exc_info=True)
+            logging.getLogger(__name__).debug("Image order render", exc_info=True)
             return None
-        places = [text.find(f"<tool image {k}>") for k in range(len(at))]
-        # A result the template does not show binds nothing: leave as sent.
-        return (
-            None if min(places) < 0 else sorted(range(len(at)), key=places.__getitem__)
-        )
 
-    if len(at) < 2 or (order := rendered_order(messages)) is None:
+    text = marked(messages, list(range(len(at))))
+    places = (
+        [-1] if text is None else [text.find(f"<{nonce} {j}>") for j in range(len(at))]
+    )
+    if min(places) < 0:  # an image the template does not show binds nothing
+        return messages
+    order = sorted(range(len(at)), key=places.__getitem__)
+    if order == sorted(order):
         return messages
     out = list(messages)
-    for i, k in zip(at, order):
-        out[i] = messages[at[k]]
-    if out != messages and rendered_order(out) != list(range(len(at))):
-        return messages
-    return out
+    for i, j in zip(at, order):
+        out[i] = messages[at[j]]
+    return out if marked(out, order) == text else messages
 
 
 def load_chat_images(messages: list[dict]) -> list[dict]:
