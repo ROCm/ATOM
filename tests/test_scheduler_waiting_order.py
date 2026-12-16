@@ -178,6 +178,35 @@ class TestShortestFirst:
         # 600 tokens with 150 cached 4-token blocks compute 0.
         assert list(sched.waiting) == [long_seq, short, mid]
 
+    def test_a_replayed_hit_sorts_by_the_tokens_the_reserve_counts(
+        self, seq_factory, monkeypatch
+    ):
+        """A model with per-request state starts a hit's forward below the hit
+        (`BlockManager.replay_start`); the sort ranks a head by the tokens it
+        would compute from there, as the reserve counts them."""
+        sched = _sched(4096, age_s=60.0, reserve=4096, enable_prefix_caching=True)
+        bm = sched.block_manager
+        prefix = list(range(100, 136))  # 9 blocks of 4
+        first = seq_factory(prefix)
+        bm.allocate(first, 0)
+        bm.hash_blocks(first, len(prefix))
+        bm.deallocate(first)
+        hot = seq_factory(prefix + [500, 501, 502, 503])  # 4 past the hit
+        fresh = seq_factory(list(range(2000, 2006)))  # 6
+        hot.arrive_time = fresh.arrive_time = time.time()
+        _add(sched, (fresh, hot))
+        # Pure attention: the forward starts at the hit.
+        _arrange(sched)
+        assert list(sched.waiting) == [hot, fresh]
+        assert _reserve(sched, 4096) == 4 + 6
+        # The hit replays two blocks: 12 tokens from 28.
+        monkeypatch.setattr(
+            bm, "replay_start", lambda seq, start, *, hit: max(start - 8 * hit, 0)
+        )
+        assert _reserve(sched, 4096) == 12 + 6
+        _arrange(sched)
+        assert list(sched.waiting) == [fresh, hot]
+
     def test_only_the_head_is_ordered(self, seq_factory):
         sched = _sched(4096, age_s=60.0)
         sched.prefill_order.depth = 2

@@ -37,6 +37,7 @@ from atom.utils import envs
 
 if TYPE_CHECKING:
     from atom.config import Config
+    from atom.model_engine.block_manager import BlockManager
     from atom.model_engine.scheduler import Scheduler
 
 
@@ -101,6 +102,13 @@ def _arrival(seq: Sequence) -> tuple[float, int]:
     """When `seq` arrived. Its id is not that: every frontend worker numbers
     its own requests. It only orders two requests whose clocks tie."""
     return seq.arrive_time, seq.id
+
+
+def _hit_prefill_tokens(bm: BlockManager, seq: Sequence, resume: int) -> int:
+    """Tokens a waiting `seq` whose HBM prefix hit ends at `resume` would
+    compute: from where Phase 2 starts its forward, below the hit when a
+    model's per-request state replays some of it (`replay_start`)."""
+    return max(0, seq.num_tokens - bm.replay_start(seq, resume, hit=True))
 
 
 class ShortFirstOrder(ArrivalOrder):
@@ -325,15 +333,14 @@ class ShortFirstOrder(ArrivalOrder):
             if cached_blocks < 0:
                 break
             self._waited.append((seq, seq.num_forwards))
-            # Where its forward will start, as Phase 2 sizes it: a replayed
-            # hit starts below itself, and those rows are work left too.
-            start = bm.replay_start(seq, cached_blocks * hbs, hit=True)
             # Waiting after a batch it has been in: `Scheduler.preempt` put it
             # back.
             if seq.num_forwards or self._aged(seq.id):
                 front.append(seq)
                 moved = moved or bool(short or late)
-            elif seq.num_tokens - start <= self.rows:
+            # A replayed hit starts below itself, and those rows are work left
+            # too.
+            elif _hit_prefill_tokens(bm, seq, cached_blocks * hbs) <= self.rows:
                 short.append(seq)
                 moved = moved or bool(late)
             else:
@@ -368,10 +375,11 @@ class ShortestFirstAdmission(ArrivalOrder):
         ahead would take the KV they need) with the requests that have waited
         at least the age cap or carry no arrival stamp (so no request
         starves), the rest by the prefill tokens they would compute -- the
-        prompt past the memoised HBM prefix probe, or the whole prompt when
-        the probe refuses --, then requests parked for a remote/tier load,
-        behind as Phase 2 left them. Only the first `depth` entries are
-        ordered. Admission rules are unchanged.
+        prompt from where Phase 2 starts past the memoised HBM prefix probe,
+        as the reserve counts it, or the whole prompt when the probe refuses
+        --, then requests parked for a remote/tier load, behind as Phase 2
+        left them. Only the first `depth` entries are ordered. Admission
+        rules are unchanged.
         """
         age = self.age_s
         if age <= 0 or len(sched.waiting) < 2:
@@ -393,15 +401,15 @@ class ShortestFirstAdmission(ArrivalOrder):
             else:
                 rest.append(seq)
 
+        bm = sched.block_manager
+
         def new_tokens(seq: Sequence) -> int:
             if seq.status == SequenceStatus.ABORTED:
                 return 0
-            cached_blocks = sched.block_manager.can_allocate_memoized(seq)
+            cached_blocks = bm.can_allocate_memoized(seq)
             if cached_blocks < 0:
                 return seq.num_tokens
-            return max(
-                0, seq.num_tokens - cached_blocks * sched.block_manager.hash_block_size
-            )
+            return _hit_prefill_tokens(bm, seq, cached_blocks * bm.hash_block_size)
 
         ordered = (
             owned
@@ -463,7 +471,8 @@ class ShortestFirstAdmission(ArrivalOrder):
                 break
             tier_waiter = sched._tier_waiter_resume(seq)
             if tier_waiter is not None:
-                resume, start = tier_waiter
+                # From where the load left it; Phase 2 resumes it uncapped.
+                tokens = max(0, seq.num_tokens - tier_waiter[1])
             else:
                 if bm.shared_prefix_pending(seq) or sched._head_waits_on_tier_lookup(
                     seq
@@ -483,13 +492,12 @@ class ShortestFirstAdmission(ArrivalOrder):
                     and sched._waits_for_inflight_prefix(seq, resume)
                 ):
                     break
-                start = bm.replay_start(seq, resume, hit=True)
+                # The long-prefill cap would cut it: one more partial.
+                if sched._new_prefill_tokens(seq, resume) < seq.num_tokens - resume:
+                    break
+                tokens = _hit_prefill_tokens(bm, seq, resume)
             # The whole prefill, not one long-prefill-capped chunk.
-            tokens = max(0, seq.num_tokens - start)
-            if need + tokens > cap or (
-                tier_waiter is None  # Phase 2 resumes a tier load uncapped
-                and sched._new_prefill_tokens(seq, start, resume) < tokens
-            ):
+            if need + tokens > cap:
                 break
             need += tokens
             slots -= 1
