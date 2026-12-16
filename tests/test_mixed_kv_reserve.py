@@ -1456,8 +1456,7 @@ def _budgeted_runner(
     runner.attn_metadata_builder = SimpleNamespace(
         state_owner=None,
         state_transfer_slots=lambda: state_transfer_slots,
-        supports_decode_token_graph=False,
-        supports_token_graph=record_mixed,
+        budget_prefill_token_graphs=record_mixed,
         state_transfer=lambda: (
             StateTransfer.copy("test-layout")
             if paged_state

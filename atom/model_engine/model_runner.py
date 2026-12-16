@@ -2257,8 +2257,7 @@ class ModelRunner:
         # safe: capture re-checks live free mem per bucket and skips oversized.
         hybrid_decode = self._tr_hybrid_active()
         prefill_only = (
-            not self.attn_metadata_builder.supports_decode_token_graph
-            and self.attn_metadata_builder.supports_token_graph
+            self.attn_metadata_builder.budget_prefill_token_graphs
             and not self.config.disagg_is_decode
         )
         prefill_overhead = 0
@@ -3737,15 +3736,19 @@ class ModelRunner:
         scheduled = forward_mode.scheduled_tokens
         running = forward_mode.running_tokens
         ids = self.forward_vars["input_ids"].gpu[:running]
-        if positions is None:
-            positions = (
+        if positions is None or positions.shape[-1] != running:
+            bank = (
                 self._mrope_positions_view(running)
                 if self.use_mrope
                 else self.forward_vars["positions"].gpu[:running]
             )
-        elif positions.shape[-1] != running:
-            assert positions.shape[-1] == scheduled
-            positions = torch.nn.functional.pad(positions, (0, running - scheduled))
+            if positions is None or positions.is_set_to(bank[..., :scheduled]):
+                positions = bank
+            else:
+                # The builder supplied a separate position tensor. The
+                # drafter keeps its live view while the target gets padding.
+                assert positions.shape[-1] == scheduled
+                positions = torch.nn.functional.pad(positions, (0, running - scheduled))
         assert ids.shape[0] == running and positions.shape[-1] == running
         if running > scheduled:
             # The builders publish `positions` (and the MRoPE plane) out to
@@ -3834,12 +3837,7 @@ class ModelRunner:
             # still replay a token graph (`ForwardMode.token_graph`).
             with record_function(label):
                 if forward_mode.running_tokens > forward_mode.scheduled_tokens:
-                    # Keep the mixed step's combined positions in the context
-                    # for the drafter. Pad only the model's graph input.
-                    input_ids, positions = self._padded_inputs(
-                        forward_mode,
-                        positions if batch is not None and batch.is_mixed else None,
-                    )
+                    input_ids, positions = self._padded_inputs(forward_mode, positions)
                 # The multimodal runtime owns request leases and span scatter.
                 # Only the first PP stage embeds tokens; later stages receive
                 # hidden states.
@@ -5587,7 +5585,7 @@ class ModelRunner:
         # buffer, which the first recording sizes (`TokenGraph`).
         sizes = self._prefill_token_graph_sizes()
         for running_tokens in sizes:
-            if not builder.supports_decode_token_graph and self._skip_token_bucket(
+            if builder.budget_prefill_token_graphs and self._skip_token_bucket(
                 sp_local_len(running_tokens), prefill=True
             ):
                 continue

@@ -603,6 +603,10 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         return batch.is_mixed
 
     @property
+    def budget_prefill_token_graphs(self) -> bool:
+        return self.supports_token_graph
+
+    @property
     def supports_token_graph(self) -> bool:
         # The mixed-capable model breaks its recording at the whole attention.
         # Each replay runs that region against its own live segment metadata.

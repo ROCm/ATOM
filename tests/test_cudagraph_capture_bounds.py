@@ -236,7 +236,9 @@ def test_token_bucket_checks_free_bytes_at_the_threshold(
     rows = 256
     need = 600 * 4096 * rows * 5 // 4 + (4 << 30)
     for free in (need - 1, need):
-        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (free, 80 << 30))
+        monkeypatch.setattr(
+            torch.cuda, "mem_get_info", lambda available=free: (available, 80 << 30)
+        )
         assert model_runner.ModelRunner._skip_token_bucket(
             runner, rows, prefill=prefill
         ) is (free < need)
@@ -254,7 +256,7 @@ def test_prefill_capture_only_warms_and_records_admitted_buckets(
     runner = SimpleNamespace(
         rank=1,
         attn_metadata_builder=SimpleNamespace(
-            supports_decode_token_graph=False,
+            budget_prefill_token_graphs=True,
             build_for_token_graph_capture=lambda rows: (rows,),
         ),
         _prefill_token_graph_sizes=lambda: [1024, 256],

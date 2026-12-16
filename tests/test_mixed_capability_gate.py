@@ -389,12 +389,14 @@ def test_v4_mixed_accepts_graph_modes_and_advertises_token_buckets(mode, buckets
         )
         builder.model_runner = runner
         assert builder.supports_token_graph is buckets
+        assert builder.budget_prefill_token_graphs is buckets
         assert not builder.supports_decode_token_graph
         assert not ModelRunner._tr_hybrid_active(runner)
         assert builder.can_start_prefill_graph(SimpleNamespace(is_mixed=True))
         assert not builder.can_start_prefill_graph(SimpleNamespace(is_mixed=False))
         cfg.enable_mixed_prefill_decode = False
         assert not builder.supports_token_graph
+        assert not builder.budget_prefill_token_graphs
         assert builder.supports_decode_token_graph
         assert ModelRunner._tr_hybrid_active(runner) is buckets
 

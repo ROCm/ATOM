@@ -25,7 +25,10 @@ def modules():
         )
 
 
-def test_run_model_pads_the_mixed_positions_only_for_the_target(monkeypatch, modules):
+@pytest.mark.parametrize("mixed", [False, True])
+def test_run_model_pads_builder_positions_only_for_the_target(
+    monkeypatch, modules, mixed
+):
     runner_module = modules.runner
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
     runner.config = SimpleNamespace(prefill_context_parallel_size=1)
@@ -40,7 +43,7 @@ def test_run_model_pads_the_mixed_positions_only_for_the_target(monkeypatch, mod
     }
     positions = torch.tensor([0, 1, 87])  # one prompt and a running decode
     batch = SimpleNamespace(
-        is_mixed=True,
+        is_mixed=mixed,
         is_dummy_run=False,
         total_tokens_num=3,
         context_lens=np.array([2, 88]),

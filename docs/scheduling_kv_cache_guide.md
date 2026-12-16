@@ -1065,9 +1065,11 @@ free blocks intended for eager forwards. Native `ReqGraph` and `DraftGraph`
 captures retain this cache in a scoped capture mode; native prefill recording
 also keeps it. Direct model-owned `torch.cuda.graph` captures are outside this
 retention scope.
-There is no additional post-capture warmup, persistent mixed attention
-workspace, or change to capture behavior with mixed disabled. Eager mode
-performs the same priming without graph capture. Synthetic request history
+Priming finishes before capture and uses temporary mixed attention workspace.
+With mixed scheduling disabled, ordinary decode still follows its configured
+graph policy. Token-bucket admission compares the byte requirement with the
+minimum available across participating peers. Eager mode performs the same
+priming. Synthetic request history
 and writes into KV/state are cleared in place. If the serving pool cannot back
 all synthetic layouts, all ranks skip priming together and log the constraint.
 Skipped priming uses ordinary cache-clearing capture behavior. Cache retention

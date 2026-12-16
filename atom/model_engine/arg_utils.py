@@ -440,9 +440,7 @@ class EngineArgs:
             "(default, existing behavior). TR_HYBRID = a token graph per token "
             "bucket, breaking only where a launch depends on host data, which "
             "runs eagerly or as a request graph; recorded at any --level. "
-            "FULL_AND_TR_HYBRID follows TR_HYBRID. With native V4 mixed "
-            "batching both use token graphs only on mixed steps and keep "
-            "whole-forward request graphs for pure decode.",
+            "FULL_AND_TR_HYBRID is recorded as TR_HYBRID.",
         )
         parser.add_argument(
             "--load_dummy",

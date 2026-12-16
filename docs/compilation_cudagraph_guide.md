@@ -208,29 +208,17 @@ list(range(1, 9)) + [i for i in range(16, cuda_graph_sizes[0] + 1, 16)]
 
 ### Graph replay in run_model()
 
-During inference, `ModelRunner.run_model()` decides whether to use eager execution or graph replay:
+For native V4 with mixed scheduling in a hybrid mode, the DP group settles its path before the model forward. The following pseudocode shows the routing for a non-speculative step.
 
 ```python
-def run_model(self, input_ids):
-    forward_context = get_forward_context()
-    context = forward_context.context
-    bs = context.batch_size
-    is_prefill = context.is_prefill
-    positions = context.positions
-
-    if is_prefill or self.enforce_eager or bs > self.capture_sizes[-1]:
-        # Eager path: prefills, enforce_eager mode, or oversized batches
-        hidden_states = self.model(input_ids, positions)
-    else:
-        # Graph replay path: decode batches within captured range
-        graph_key = request_bucket(
-            context.running_bs, forward_context.attn_metadata.max_seqlen_q
-        )
-        self._decode_graph(graph_key)()  # ReqGraph.replay
-        num_tokens = context.batch_size * max_q_len
-        hidden_states = self.forward_vars["outputs"][:num_tokens]
-
-    return hidden_states
+if group_needs_eager:
+    run_eager()
+elif any_rank_has_local_mixed_batch and fitting_prefill_bucket:
+    replay_token_graph_with_live_attention(fitting_prefill_bucket)
+elif all_ranks_decode and fitting_request_bucket:
+    replay_full_decode(fitting_request_bucket)
+else:
+    run_eager()
 ```
 
 A decode graph records the forward alone: the head (a verify head's ids or
@@ -238,11 +226,7 @@ the logits, `ModelRunner.run_lm_head`) runs after it, eagerly, on the forward's
 stream, so a model whose head is not graph-safe (a sampling launch, a head
 with its own peer buffers) still replays its forward from a graph.
 
-Key decisions:
-- **Prefill**: Always eager (variable sequence lengths make CUDA graphs impractical).
-- **Decode with bs <= max captured size**: Replay the pre-captured graph.
-- **Decode with bs > max captured size**: Fall back to eager execution.
-- **enforce_eager=True**: Always eager, regardless of batch size.
+In native V4 mixed scheduling, a prefill-only rank can join a peer that locally scheduled both prefill and decode. A group containing only separate prefill-only and decode-only ranks runs eagerly. A mixed group beyond its largest recorded token width also runs eagerly.
 
 ## Piecewise compilation
 
@@ -340,7 +324,7 @@ A recording serves prefill and decode steps of its token count alike, so a decod
 
 Every recording (`TokenGraph.record`, and through it `ReqGraph` and `DraftGraph`) first waits out the NCCL watchdog (`atom/distributed/nccl_watchdog.py:drain_nccl_works`). A collective recorded into the graph joins its NCCL stream into the capture, and a watchdog poll of an eager collective still pending on that stream fails with `hipErrorCapturedEvent` and invalidates the capture; `torch.cuda.synchronize()` alone does not prevent it.
 
-aiter's custom collectives keep their registered (direct-read) capture path inside token graphs, as under FULL: each recorded collective reads its peers' inputs at the addresses the recording gave them, which a segment's pool holds fixed, and the kernels' closing barrier keeps a rank from overwriting an input before every peer has read it. A recording's collectives are thus sized by its bucket, so under DP attention every rank of a step some rank prefills -- a rank with no request, which runs the group's prefill phase, included, and without the prefill delayer or under mixed scheduling a decoding rank too -- replays the prefill bucket holding the group's largest row count (`ForwardMode._pad_to_token_graph`); ranks on different buckets, or one running eagerly beside a replay, would hang. A decoding rank keys its lookup under the prefill phase (`region_graph._phase`) and runs its own decode in the attention regions. The copy-in path the removed PIECEWISE mode forced cost one device-to-device copy per collective (about 0.9 ms per DeepSeek-V4-Flash DP decode step).
+aiter's custom collectives keep their direct-read path inside token graphs. Each recorded collective reads peer inputs at fixed addresses and closes with a barrier before those inputs can be overwritten. All participating DP ranks therefore replay the same token width. `ForwardMode._pad_to_token_graph` selects a bucket that fits the largest live rank once an eligible rank starts replay. With native V4 mixed scheduling, a rank must locally schedule both prefill and decode to start it. Prefill-only, decode-only and idle ranks can join that replay. A decode-only rank reads the prefill graph under `region_graph._phase` and performs live decode attention between its recorded segments. The former PIECEWISE path copied each collective input on device, adding about 0.9 ms to a DeepSeek-V4-Flash DP decode step.
 
 ## Compiler backend
 
