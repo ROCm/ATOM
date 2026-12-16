@@ -343,6 +343,23 @@ def test_many_refs_to_one_list_read_it_once():
     assert time.monotonic() - start < 10
 
 
+def test_a_type_list_is_read_once_a_type():
+    """100000 repeats of one type in an argument's `type` list: one variant,
+    its definitions read once (1e10 steps a repeat at a time)."""
+    params = {
+        "type": "object",
+        "properties": {"a": {"type": ["null"] * 100_000, "x-r": {"$ref": "#/x"}}},
+        "x": {"type": "string"},
+    }
+    start = time.monotonic()
+    fmt = validation.tool_call_grammar_format(
+        KimiK3Parser, [tool(params)], "auto", True
+    )
+    assert time.monotonic() - start < 10
+    assert feed(matcher([tool(params)]), HEAD + arg("a", "null", "null") + END_CALL)
+    assert len(fmt) < 10_000
+
+
 def test_one_copy_of_a_target_however_many_refs_spell_it():
     """Percent-encoded spellings of one path are one target: copied once, not
     once a spelling (2187 copies of it would pass the grammar's limit)."""
@@ -880,6 +897,13 @@ UNREADABLE = [
     json.loads('{"properties":{"a":' * 1500 + "{}" + "}}" * 1500),
     # Each argument carries the definitions it reaches: a grammar past the
     # DSML grammar's limit is refused, not built on the event loop.
+    # 3000 arguments over one 400-ref chain: each hop counts on the limit.
+    {
+        "type": "object",
+        "properties": {f"a{i}": {"$ref": "#/c/0"} for i in range(3000)},
+        "c": {str(j): {"$ref": f"#/c/{j + 1}"} for j in range(400)}
+        | {"400": {"type": "integer"}},
+    },
     # The optional arguments repeat between the required ones in all 24
     # orders: 4 required and 1000 optional would write some 2 M characters.
     {

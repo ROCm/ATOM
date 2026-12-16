@@ -145,11 +145,13 @@ def _check_refs_resolve_from_root(root) -> None:
                     stack.append((value, below, rebased))
 
 
-def _resolve(schema, root: dict):
-    """Follow local ``$ref``s against the parameters schema ``root``."""
+def _resolve(schema, root: dict, budget: list[int]):
+    """Follow local ``$ref``s against the parameters schema ``root``, each hop
+    counted on ``budget`` (arguments may share a long chain)."""
     seen = set()
     while isinstance(schema, dict) and isinstance(schema.get("$ref"), str):
         ref = schema["$ref"]
+        _spend(budget, len(ref), kind=1)
         if ref in seen or not isinstance(_pointer(ref, root), dict):
             return {}
         seen.add(ref)
@@ -159,8 +161,9 @@ def _resolve(schema, root: dict):
 
 def _spend(budget: list[int], chars: int, kind: int = 0) -> None:
     """Take ``chars`` from the tools' grammar budget, refusing past it: kind 0
-    the grammar's text, kind 1 the targets copied on the way (bounded alike, so
-    a body cannot make the builder copy past what its grammar may hold)."""
+    the grammar's text, kind 1 the work on the way, targets copied and refs
+    followed (bounded alike, so a body cannot make the builder work past what
+    its grammar may hold)."""
     budget[kind] -= chars
     if budget[kind] < 0:
         raise UnsupportedSchema(
@@ -239,7 +242,7 @@ def _kinds(schema: dict) -> list[str] | None:
     if isinstance(kind, str):
         return [kind]
     if isinstance(kind, list):
-        return [k for k in kind if isinstance(k, str)]
+        return list(dict.fromkeys(k for k in kind if isinstance(k, str)))
     literals = [schema["const"]] if "const" in schema else schema.get("enum")
     if isinstance(literals, list):
         # A number literal covers the integers.
@@ -279,7 +282,7 @@ def _reached(schema, root: dict, carried: dict) -> dict:
 
 
 def _variant(
-    target: dict, kind: str, root: dict, carried: dict, budget: list[int]
+    target: dict, kind: str, root: dict, reached: dict, budget: list[int]
 ) -> str | None:
     """``type="T"<|sep|>VALUE`` for the values of type ``kind``, or None if
     the schema admits none of them."""
@@ -299,7 +302,7 @@ def _variant(
         if not words:  # only the empty string
             return head
         return f"{head} ({' | '.join(words)}){'?' if '' in literals else ''}"
-    json_schema = {**target, "type": kind, **_reached(target, root, carried)}
+    json_schema = {**target, "type": kind, **reached}
     if literals is not None:
         json_schema.pop("const", None)
         json_schema["enum"] = literals
@@ -311,7 +314,7 @@ def _value(schema, root: dict, carried: dict, budget: list[int]) -> str:
     per type the schema allows. ``root`` is the parameters schema and
     ``carried`` its own ``$defs`` / ``definitions``, so a ``$ref`` inside a
     typed value still resolves where it is compiled on its own."""
-    target = _resolve(schema, root)
+    target = _resolve(schema, root, budget)
     if isinstance(target, dict) and not isinstance(target.get("enum", []), list):
         raise UnsupportedSchema(
             "Unsupported tool parameters schema: `enum` must be an array"
@@ -320,7 +323,9 @@ def _value(schema, root: dict, carried: dict, budget: list[int]) -> str:
     if kinds is None:
         types = " | ".join(_lit(t) for t in XTML_TYPES)
         return f"({types}) {_lit(Q)} <|sep|> TEXT?"
-    variants = [v for k in kinds if (v := _variant(target, k, root, carried, budget))]
+    # The definitions a JSON value's lexeme carries, read once for all its types.
+    reached = _reached(target, root, carried) if set(kinds) - {"string"} else {}
+    variants = [v for k in kinds if (v := _variant(target, k, root, reached, budget))]
     if not variants:
         raise ValueError("A tool argument schema admits no value")
     return variants[0] if len(variants) == 1 else f"({' | '.join(variants)})"
@@ -356,7 +361,7 @@ def _key_except(words: list[str]) -> str:
 def _call_rules(index: int, function: dict, budget: list[int]) -> tuple[str, list[str]]:
     root = function.get("parameters") or {}
     _check_refs_resolve_from_root(root)
-    params = _resolve(root, root)  # parameters may be a `$ref` themselves
+    params = _resolve(root, root, budget)  # parameters may be a `$ref` themselves
     if params is not root and set(root) - ROOT_REF_KEYS:
         raise ValueError("Tool parameters combine a $ref with other keywords")
     props = params.get("properties") or {}
