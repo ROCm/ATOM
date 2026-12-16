@@ -602,9 +602,8 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         # may join a peer's replay but cannot initiate one.
         return batch.is_mixed
 
-    @property
-    def budget_prefill_token_graphs(self) -> bool:
-        return self.supports_token_graph
+    # Optional mixed graphs use the memory left after KV and FULL capture.
+    guard_prefill_token_graphs = True
 
     @property
     def supports_token_graph(self) -> bool:

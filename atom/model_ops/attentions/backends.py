@@ -118,9 +118,8 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
     state_owner = None
     # Whether TR_HYBRID should record token graphs for the decode phase.
     supports_decode_token_graph = True
-    # Optional prefill recordings that budget KV headroom and check free HBM
-    # before capturing each width. Other prefill builders keep their policy.
-    budget_prefill_token_graphs = False
+    # Whether prefill capture checks the memory available to every peer.
+    guard_prefill_token_graphs = False
 
     def can_start_prefill_graph(self, batch: ScheduledBatch) -> bool:
         """Whether this prefill can select a token bucket for its DP group."""

@@ -1456,7 +1456,7 @@ def _budgeted_runner(
     runner.attn_metadata_builder = SimpleNamespace(
         state_owner=None,
         state_transfer_slots=lambda: state_transfer_slots,
-        budget_prefill_token_graphs=record_mixed,
+        guard_prefill_token_graphs=record_mixed,
         state_transfer=lambda: (
             StateTransfer.copy("test-layout")
             if paged_state
@@ -1513,27 +1513,29 @@ def test_mixed_profile_is_not_charged_to_graph_pools(
         result = runner.get_num_blocks()
     # 180 GiB budget - 112 live - 2 non-torch - 1.6 graphs - 4 safety.
     assert result["keeps_request_state"] is keeps_request_state
-    # Widths 4 and 2 share the 2 GiB pool for width 4.
-    assert result["num_kvcache_blocks"] == (58 if record_mixed else 60)
+    # Optional recordings use only the headroom left after KV allocation.
+    assert result["num_kvcache_blocks"] == 60
     assert profile.call_count == 1
     assert sum("Memory budget:" in r.message for r in caplog.records) == 1
 
 
-@pytest.mark.parametrize("widths, blocks", [([2, 1], 59), ([8], 58), ([64], 60)])
-def test_optional_prefill_budget_obeys_shared_peak_and_kv_limit(
-    monkeypatch, runner_module, widths, blocks
+@pytest.mark.parametrize("widths", [[], [2, 1], [8], [64]])
+def test_optional_graph_sizes_preserve_kv_near_the_state_floor(
+    monkeypatch, runner_module, widths
 ):
     runner, _ = _budgeted_runner(
         monkeypatch,
         runner_module,
-        paged_state=False,
+        paged_state=True,
         daemon_extra_gib=0,
-        keeps_request_state=False,
-        record_mixed=True,
+        keeps_request_state=True,
+        record_mixed=bool(widths),
     )
-    # 0.5 GiB per row, a 2 GiB warmup peak and a 27 GiB optional ceiling.
+    # Leave room for the mandatory request slots, the null page and one
+    # usable PAGE entry. A graph reservation here could prevent serving.
+    runner.config.gpu_memory_utilization = 0.61
     runner._prefill_token_graph_sizes = lambda: widths
-    assert runner.get_num_blocks()["num_kvcache_blocks"] == blocks
+    assert runner.get_num_blocks()["num_kvcache_blocks"] == 2
 
 
 def test_get_num_blocks_checks_the_connector_reserve_on_the_agreed_free(
