@@ -278,14 +278,21 @@ class _FakeCcoWorld:
                 assert t is not None
                 return t
 
+        class _AllocMem:
+            def __init__(self, buf: torch.Tensor) -> None:
+                self._buf = buf
+                self.ptr = int(buf.data_ptr())
+                self.size = int(buf.nbytes)
+
         class _Comm:
-            def alloc_mem(self, nbytes: int) -> torch.Tensor:
+            def alloc_mem(self, nbytes: int) -> _AllocMem:
                 buf = torch.zeros(nbytes, dtype=torch.uint8)
                 with world._lock:
                     world._peer_tensors[rank] = buf
-                return buf
+                return _AllocMem(buf)
 
-            def register_window(self, buf: torch.Tensor) -> _Window:
+            def register_window(self, ptr: int, size: int) -> _Window:
+                assert ptr > 0 and size > 0
                 world._barrier.wait()
                 return _Window()
 
@@ -599,8 +606,8 @@ def test_mori_cco_standalone_init_and_destroy(monkeypatch):
                     def alloc_mem(self, nbytes: int):
                         return inner.alloc_mem(nbytes)
 
-                    def register_window(self, buf):
-                        return inner.register_window(buf)
+                    def register_window(self, ptr: int, size: int):
+                        return inner.register_window(ptr, size)
 
                     def barrier(self):
                         rec["barrier"] += 1

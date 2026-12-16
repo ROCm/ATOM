@@ -787,18 +787,43 @@ class MoriIoRdmaEplbCommunicator(EplbCommunicator):
 
 
 def _resolve_cco_lsa_ptrs(
+    cco_comm: Any,
     window: Any,
+    local_ptr: int,
     world_size: int,
     device: torch.device,
-) -> list[int]:
+) -> tuple[list[int], Any]:
     """Resolve every peer rank's direct P2P base pointer for a MoRI CCO window.
 
-    Uses host-side ``window.lsa_ptr(rank, 0)`` if exposed by the installed mori
-    wheel, otherwise falls back to a tiny 1-wave FlyDSL kernel (identical to
-    ``aiter/ops/flydsl/kernels/moonep_symmetric.py``).
+    Returns ``(peer_ptrs, dev_comm_handle)`` where ``dev_comm_handle`` (if
+    created) must stay alive for the lifetime of the communicator.
+
+    Resolution order:
+      1. ``window.lsa_ptr(rank, 0)`` if exposed directly by the wheel.
+      2. ``cco_comm.create_dev_comm()`` flat LSA VA geometry
+         (``flat_base + rank * per_rank_size + local_offset``), the standard
+         host-side API in ``mori.cco.Communicator``.
+      3. 1-wave FlyDSL fallback querying ``mori.cco.device.flydsl.Window``.
     """
     if hasattr(window, "lsa_ptr"):
-        return [int(window.lsa_ptr(r, 0)) for r in range(world_size)]
+        return [int(window.lsa_ptr(r, 0)) for r in range(world_size)], None
+
+    if hasattr(cco_comm, "create_dev_comm"):
+        dev_comm = cco_comm.create_dev_comm()
+        flat_base = int(dev_comm.flat_base)
+        per_rank_size = int(dev_comm.per_rank_size)
+        lsa_rank = int(dev_comm.lsa_rank)
+        lsa_size = int(dev_comm.lsa_size)
+        if lsa_size < world_size:
+            raise RuntimeError(
+                f"mori.cco lsa_size={lsa_size} < world_size={world_size}; "
+                "all EP ranks must share one intra-node LSA P2P domain"
+            )
+        local_off = int(local_ptr) - (flat_base + lsa_rank * per_rank_size)
+        peer_ptrs = [
+            flat_base + r * per_rank_size + local_off for r in range(world_size)
+        ]
+        return peer_ptrs, dev_comm
 
     import flydsl.compiler as flyc
     import flydsl.expr as fx
@@ -821,7 +846,7 @@ def _resolve_cco_lsa_ptrs(
     handle_val = int(getattr(window, "handle", window))
     _launch(fx.Int64(handle_val), fx.Int64(addr_out.data_ptr()))
     torch.cuda.synchronize(device)
-    return [int(x) for x in addr_out.cpu().tolist()]
+    return [int(x) for x in addr_out.cpu().tolist()], None
 
 
 class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
@@ -896,7 +921,14 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
 
         # Collective symmetric buffer allocation + window registration.
         self._local_raw = self._cco_comm.alloc_mem(self._alloc_bytes)
-        self._window = self._cco_comm.register_window(self._local_raw)
+        local_ptr = (
+            int(self._local_raw.ptr)
+            if hasattr(self._local_raw, "ptr")
+            else int(self._local_raw.data_ptr())
+        )
+        local_size = int(getattr(self._local_raw, "size", self._alloc_bytes))
+        self._window = self._cco_comm.register_window(local_ptr, local_size)
+        self._dev_comm: Any = None
 
         # Resolve peer LSA pointers (or direct peer tensors in unit tests).
         self._peer_owners: list[_ExternalPtrOwner] = []
@@ -909,11 +941,17 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
                     _slice_layer_views(peer_flat, template_layer, self._offsets)
                 )
         else:
-            peer_ptrs = _resolve_cco_lsa_ptrs(self._window, self._world_size, device)
+            peer_ptrs, self._dev_comm = _resolve_cco_lsa_ptrs(
+                self._cco_comm,
+                self._window,
+                local_ptr,
+                self._world_size,
+                device,
+            )
             for r, ptr in enumerate(peer_ptrs):
                 if not ptr:
                     raise RuntimeError(
-                        f"mori.cco Window.lsa_ptr({r}, 0) returned NULL "
+                        f"mori.cco peer LSA pointer for rank {r} is NULL "
                         f"on rank {self._rank}"
                     )
                 owner = _ExternalPtrOwner(ptr, self._layer_bytes, free_fn=None)
@@ -997,13 +1035,21 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
     def close(self) -> None:
         self._peer_buffers.clear()
         self._peer_owners.clear()
-        self._window = None
-        self._local_raw = None
         if self._owns_comm and self._cco_comm is not None:
             comm = self._cco_comm
             self._cco_comm = None
+            self._dev_comm = None
+            self._window = None
+            self._local_raw = None
             with contextlib.suppress(Exception):
                 comm.destroy()
+        else:
+            for attr in ("_dev_comm", "_window", "_local_raw"):
+                res = getattr(self, attr, None)
+                setattr(self, attr, None)
+                if res is not None and hasattr(res, "close"):
+                    with contextlib.suppress(Exception):
+                        res.close()
 
 
 # ---------------------------------------------------------------------------
