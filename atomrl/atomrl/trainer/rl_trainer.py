@@ -32,6 +32,7 @@ from typing import Any
 import torch
 
 import atomrl.algorithms  # noqa: F401  — populate ALGORITHM_REGISTRY
+from atomrl.algorithms.advantage_estimators import _sequence_rewards
 from atomrl.controller import (
     DispatchMode,
     RayCluster,
@@ -104,6 +105,68 @@ _INSIGHT_LENGTH_EDGES = (
     32768,
     65536,
 )
+
+
+def _generation_metrics_batch(batch: DataProto, lengths: list[int]) -> DataProto:
+    """Use actual generation lengths without modifying the training tensors."""
+    if not lengths:
+        return batch
+    attention = batch.tensors["attention_mask"]
+    generated = attention.new_tensor(
+        batch.meta.get("response_lengths", lengths), dtype=torch.float
+    )
+    tensors = {
+        **batch.tensors,
+        "prompt_length": (attention.sum(-1) - generated).clamp_min(0),
+        "response_length": generated,
+    }
+    if "sequence_scores" in batch.tensors:
+        # KL shaping leaves a fully rejected response no token to hold its
+        # score; log the score and reward the estimators give it instead.
+        tensors["token_level_scores"] = batch.tensors["sequence_scores"]
+        tensors["rewards"] = _sequence_rewards(batch)
+    return DataProto(tensors=tensors, meta=batch.meta.copy())
+
+
+def _all_reduce_rank_metrics(
+    metrics: dict[str, float], device, *, skip: tuple[str, ...] = ()
+) -> None:
+    """Reduce each rank's metrics in place: ``/max`` and ``/min`` keys by max
+    and min, every other key by its mean over the ranks that report it.
+
+    A rank leaves out a metric its rows do not define (every response empty
+    or rejected), so the ranks first agree on the union of their keys and
+    each issues the same collectives in the same order."""
+    dist = torch.distributed
+    names: list = [None] * dist.get_world_size()
+    dist.all_gather_object(names, sorted(metrics))
+    keys = sorted(set().union(*names) - set(skip))
+    # Every rank stacks the same sorted keys into one tensor per reduction:
+    # after the key exchange, three collectives and three host reads, however
+    # many metrics a step logs.
+    for suffix, op, empty in (
+        ("/max", dist.ReduceOp.MAX, float("-inf")),
+        ("/min", dist.ReduceOp.MIN, float("inf")),
+    ):
+        group = [k for k in keys if k.endswith(suffix)]
+        if group:
+            t = torch.tensor(
+                [metrics.get(k, empty) for k in group],
+                dtype=torch.float64,
+                device=device,
+            )
+            dist.all_reduce(t, op=op)
+            metrics.update(zip(group, t.tolist()))
+    means = [k for k in keys if not k.endswith(("/max", "/min"))]
+    if means:
+        t = torch.tensor(
+            [[metrics[k], 1.0] if k in metrics else [0.0, 0.0] for k in means],
+            dtype=torch.float64,
+            device=device,
+        )
+        dist.all_reduce(t, op=dist.ReduceOp.SUM)
+        for k, (total, count) in zip(means, t.tolist()):
+            metrics[k] = total / count
 
 
 def _insight_ids(first_group: int, rows: int, per_group: int) -> dict[str, list[int]]:
@@ -4595,26 +4658,10 @@ class RLTrainer:
                 ragged=rollout_ragged,
             )
 
-            # --- KL penalty in reward (verl/trainer/ppo/ray_trainer.py L1546-1553) ---
-            kl_metrics = {}
-            if self._kl_ctrl is not None:
-                from atomrl.algorithms.kl_controller import (
-                    apply_kl_penalty as _apply_kl,
-                )
-
-                batch, kl_metrics = _apply_kl(
-                    batch,
-                    kl_ctrl=self._kl_ctrl,
-                    kl_penalty_type=self.config.algorithm.kl_penalty,
-                )
-
             # --- Critic: compute values (needed for GAE) ---
             if self._critic_worker is not None:
                 values_out = self._critic_worker.compute_values(batch)
                 batch.tensors["values"] = values_out.tensors["values"]
-
-            batch = self._algorithm.compute_advantages(batch)
-            batch = apply_rollout_correction(batch, self.config)
 
             # --- Same-group dump (env-gated, first step only) ---
             # On the SAME sequences, capture: rollout_log_probs (sampling H(q)),
@@ -4689,6 +4736,40 @@ class RLTrainer:
                 batch, _rc_metrics = compute_rollout_correction_and_add_to_batch(
                     batch, _rc_cfg
                 )
+
+            # Scatter scalar rewards only after rejection. Otherwise a rejected
+            # last token takes the terminal score with it during KL shaping.
+            # --- KL penalty in reward (verl/trainer/ppo/ray_trainer.py L1546-1553) ---
+            kl_metrics = {}
+            if self._kl_ctrl is not None:
+                from atomrl.algorithms.kl_controller import (
+                    apply_kl_penalty as _apply_kl,
+                )
+
+                batch, kl_metrics = _apply_kl(
+                    batch,
+                    kl_ctrl=self._kl_ctrl,
+                    kl_penalty_type=self.config.algorithm.kl_penalty,
+                )
+
+            # Legacy correction scales the resulting advantages.
+            batch = self._algorithm.compute_advantages(batch)
+            batch = apply_rollout_correction(batch, self.config)
+
+            # Measure the generation before PPO reshuffles the training rows.
+            from atomrl.trainer.metric_utils import compute_data_metrics
+
+            try:
+                data_view = _generation_metrics_batch(batch, response_lengths)
+                data_view.meta["max_response_length"] = int(
+                    self.config.policy.max_response_length
+                )
+                _data_m = compute_data_metrics(
+                    data_view, use_critic=self._critic_worker is not None
+                )
+                del data_view
+            except (RuntimeError, ValueError):
+                _data_m = {}
 
             # --- Seqlen balanced partitioning ---
             # (verl/utils/seqlen_balancing.py, verl/trainer/ppo/ray_trainer.py L1098-1165)
@@ -4976,19 +5057,7 @@ class RLTrainer:
             if _balance_metrics:
                 metrics.update(_balance_metrics)
 
-            # Comprehensive data metrics (verl/trainer/ppo/metric_utils.py L89-268)
-            try:
-                from atomrl.trainer.metric_utils import compute_data_metrics
-
-                batch.meta["max_response_length"] = int(
-                    self.config.policy.max_response_length
-                )
-                _data_m = compute_data_metrics(
-                    batch, use_critic=self._critic_worker is not None
-                )
-                metrics.update(_data_m)
-            except (RuntimeError, ValueError):
-                pass
+            metrics.update(_data_m)
 
             metrics["seq/max_len"] = int(sequences.shape[1])
             metrics["seq/mean_response_len"] = float(
@@ -5013,20 +5082,8 @@ class RLTrainer:
                 torch.distributed.all_reduce(_et, op=torch.distributed.ReduceOp.SUM)
                 if float(_et[1].item()) > 0:
                     metrics["entropy"] = float(_et[0].item() / _et[1].item())
-                for k in list(metrics.keys()):
-                    if k == "entropy":
-                        continue  # already reduced (token-weighted) above
-                    if k.endswith("/max"):
-                        op = torch.distributed.ReduceOp.MAX
-                    elif k.endswith("/min"):
-                        op = torch.distributed.ReduceOp.MIN
-                    else:
-                        op = torch.distributed.ReduceOp.AVG
-                    t = torch.tensor(
-                        metrics[k], dtype=torch.float64, device=self._device
-                    )
-                    torch.distributed.all_reduce(t, op=op)
-                    metrics[k] = float(t.item())
+                # entropy is already reduced (token-weighted) above.
+                _all_reduce_rank_metrics(metrics, self._device, skip=("entropy",))
 
             # Validation
             val_steps = getattr(self.config, "val_steps", 0)
@@ -5439,6 +5496,7 @@ class RLTrainer:
             compute_timing_metrics,
         )
 
+        batch = _generation_metrics_batch(batch, response_lengths)
         batch.meta["max_prompt_length"] = self._max_prompt_length()
         batch.meta["max_response_length"] = int(self.config.policy.max_response_length)
         metrics.update(
@@ -5902,9 +5960,6 @@ class RLTrainer:
 
             adv_t0 = time.time()
             self.observer.mark_stage(insight_stages.STAGE_ADV, step=step)
-            batch = self._algorithm.compute_advantages(batch)
-            batch = apply_rollout_correction(batch, self.config)
-
             # --- Extended rollout correction: IS weights + RS (Ray path) ---
             _rc_metrics_ray = {}
             _position_mismatch_metrics = {}
@@ -5957,6 +6012,10 @@ class RLTrainer:
                 _position_mismatch_metrics.update(
                     self._token_mult_prob_error(old_log_probs, _rlp_ray, response_mask)
                 )
+            # Diagnostics above use the original positions. Estimators must
+            # see the same accepted tokens as the policy loss.
+            batch = self._algorithm.compute_advantages(batch)
+            batch = apply_rollout_correction(batch, self.config)
             adv_time = time.time() - adv_t0
             self._insight_span(insight_stages.STAGE_ADV, adv_t0, adv_time, step)
 
