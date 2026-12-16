@@ -691,6 +691,23 @@ def connector_integer(
     return _strict_integer(name, value, minimum=minimum)
 
 
+def storage_kv_transfer_config(kv_transfer_config: Any) -> dict[str, Any]:
+    """`kv_transfer_config` without the LMCache MP connector's transport-only
+    ``lmcache.mp.*`` options: they configure the client, are no LMCache
+    storage field, and `apply_extra_overrides` refuses them."""
+    kvc = dict(kv_transfer_config or {})
+    extra = {
+        key: value
+        for key, value in connector_extras(kvc).items()
+        if not (isinstance(key, str) and key.startswith("lmcache.mp."))
+    }
+    if "kv_connector_extra_config" in kvc:
+        kvc["kv_connector_extra_config"] = extra
+    else:
+        kvc = extra
+    return kvc
+
+
 def lmcache_chunk_tokens(kv_transfer_config: Mapping[str, Any] | None) -> int:
     """The LMCache chunk the connector is configured for, in tokens: the
     ``lmcache.chunk_size`` extra, else ``LMCACHE_CHUNK_SIZE`` (`envs`), else

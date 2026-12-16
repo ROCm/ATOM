@@ -614,12 +614,20 @@ def state_tier_cpu_bytes() -> int:
 def _lmcache_engine_config(config):
     """The LMCache config this engine's offload connector builds; raises when
     LMCache or its config cannot be read."""
-    from atom.kv_transfer.offload.config import build_lmcache_config
+    from atom.kv_transfer.offload.config import (
+        build_lmcache_config,
+        storage_kv_transfer_config,
+    )
 
     # Under `multi` the lmcache.* keys (chunk_size, offload_layout) live on
     # the offload SUB-connector, not the composite: passing the composite read
-    # a zero chunk grid. Unwrapped as `state_tier_capability` unwraps it.
-    return build_lmcache_config(_offload_connector(config)[1])
+    # a zero chunk grid. Unwrapped as `state_tier_capability` unwraps it. The
+    # MP connector's `lmcache.mp.*` transport options are dropped, as its
+    # deployment drops them: LMCache refuses them as overrides, which zeroed
+    # the chunk (joint KV load off) and the CPU pool size.
+    return build_lmcache_config(
+        storage_kv_transfer_config(_offload_connector(config)[1])
+    )
 
 
 def _offload_connector(config) -> tuple[str | None, dict, str]:

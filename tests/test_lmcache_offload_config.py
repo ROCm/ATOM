@@ -708,3 +708,49 @@ def test_v41_persistent_keys_include_the_page_format(monkeypatch, kv_dtype):
     # PAGE-only replay has no checkpoint identity to separate versions.
     for name in current:
         assert (current[name] == previous[name]) is (kv_dtype == "bf16"), name
+
+
+def test_the_state_tier_reads_the_chunk_past_lmcache_mp_transport_options(
+    monkeypatch,
+):
+    """The runbook's LMCache MP config carries `lmcache.mp.*` client options,
+    which are no LMCache storage field. The engine-side readers drop them as
+    the MP deployment does, instead of failing to read the chunk (joint KV
+    load and anchor floor off) and the CPU pool size."""
+    from atom.model_engine import state_offload
+
+    class EngineConfig:
+        chunk_size = 256
+        max_local_cpu_size = 5.0
+        local_disk = None
+        max_local_disk_size = 0.0
+        lookup_server_worker_ids = None
+        enable_async_loading = False
+        enable_p2p = False
+        enable_pd = False
+        cache_policy = "LRU"
+        use_gds = False
+
+        @classmethod
+        def from_env(cls):
+            return cls()
+
+    lmcache_config = types.ModuleType("lmcache.v1.config")
+    lmcache_config.LMCacheEngineConfig = EngineConfig
+    monkeypatch.setitem(sys.modules, "lmcache", types.ModuleType("lmcache"))
+    monkeypatch.setitem(sys.modules, "lmcache.v1", types.ModuleType("lmcache.v1"))
+    monkeypatch.setitem(sys.modules, "lmcache.v1.config", lmcache_config)
+    config = types.SimpleNamespace(
+        kv_transfer_config={
+            "kv_connector": "lmcache_mp",
+            "kv_role": "offload",
+            "kv_connector_extra_config": {
+                "lmcache.mp.host": "tcp://127.0.0.1",
+                "lmcache.mp.port": 5585,
+                "lmcache.chunk_size": 1024,
+                "lmcache.max_local_cpu_size": 1600,
+            },
+        }
+    )
+    assert state_offload.state_tier_chunk_tokens(config) == 1024
+    assert state_offload._lmcache_engine_config(config).max_local_cpu_size == 1600
