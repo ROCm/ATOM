@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
-"""Run atom-test.yaml's `GPU host health check` step against rocm-smi tables CI
-hosts printed, through a stand-in rocm-smi, without GPUs.
+"""Run .github/scripts/gpu_host_health_check.sh, the first thing the
+atom-test and GPU unit-test jobs run, against rocm-smi tables CI hosts
+printed, through a stand-in rocm-smi, without GPUs.
 
 The tables are real: a healthy host, a host with one GPU whose SMU does not
 answer (every job on it hung on that GPU), and a host whose GPUs all lack a
@@ -20,6 +22,13 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ".github/scripts/gpu_host_health_check.sh"
+CHECKOUT_DIR = ".gpu-host-health"
+# (workflow, job): the jobs that check their GPU host with this script.
+GPU_JOBS = (
+    ("atom-test.yaml", "atom-test"),
+    ("atom-gpu-unit-test.yaml", "gpu-unit-tests"),
+)
 
 HEADER = """\
 ============================================= ROCm System Management Interface =============================================
@@ -64,15 +73,21 @@ UNIQUE_IDS = "".join(f"GPU[{i}]\t\t: Unique ID: 0x{i:016x}\n" for i in range(8))
 
 
 class GpuHostHealthCheckTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        workflow = yaml.safe_load(
-            (ROOT / ".github/workflows/atom-test.yaml").read_text()
-        )
-        steps = workflow["jobs"]["atom-test"]["steps"]
-        # It runs before anything else touches the host.
-        assert steps[0].get("id") == "gpu_host_health", steps[0].get("name")
-        cls.script = steps[0]["run"]
+    def test_each_checking_job_checks_the_host_before_anything_else(self):
+        # Nothing but the script's own checkout, into a directory of its own,
+        # comes before it: the workspace may still hold the last job's
+        # root-owned files, which only a later step removes.
+        for workflow_file, job in GPU_JOBS:
+            with self.subTest(workflow=workflow_file):
+                workflow = yaml.safe_load(
+                    (ROOT / ".github/workflows" / workflow_file).read_text()
+                )
+                checkout, check = workflow["jobs"][job]["steps"][:2]
+                self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
+                self.assertEqual(checkout["with"]["path"], CHECKOUT_DIR)
+                self.assertEqual(checkout["with"]["sparse-checkout"], SCRIPT)
+                self.assertEqual(check["run"], f"bash {CHECKOUT_DIR}/{SCRIPT}")
+                self.assertEqual(checkout.get("if"), check.get("if"))
 
     def run_step(self, table=None, *, smi_exit=0):
         """Run the step with a stand-in rocm-smi printing ``table``; None: no
@@ -97,11 +112,12 @@ class GpuHostHealthCheckTest(unittest.TestCase):
                 )
                 smi.chmod(smi.stat().st_mode | stat.S_IEXEC)
             env = dict(os.environ, PATH=str(bin_dir), RUNNER_NAME="runner-under-test")
-            # GitHub runs `run:` with `bash -e {0}`.
+            # As the workflows run it: `bash <script>`, the script's own shell
+            # options (no -e) in force.
             bash = shutil.which("bash")
             # The exit code is what each test asserts on.
             return subprocess.run(
-                [bash, "-e", "-c", self.script],
+                [bash, str(ROOT / SCRIPT)],
                 check=False,
                 env=env,
                 capture_output=True,

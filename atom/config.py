@@ -2278,7 +2278,7 @@ def indexer_cp_unsupported_reason(
     # Speculative decoding is deliberately NOT rejected. The whole chain takes
     # max_query_len as a runtime argument and validates against it --
     # indexer_context_scores, local_candidate_keys, merge_candidate_keys --
-    # and ``tests/model_ops/test_indexer_cp_parity.py`` pins torch.equal against
+    # and ``tests/gpu/model_ops/test_indexer_cp_parity.py`` pins torch.equal against
     # the native kernel at both qlen 1 and qlen 4 (EAGLE3 with 3 draft tokens).
     #
     # Rejecting it is also a throughput loss, though NOT for the reason an
