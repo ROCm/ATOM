@@ -183,6 +183,73 @@ class TestMegatronImportModuleLocation:
         assert "fused_layer_norm" in names
         assert "mmap_checkpoint" in names
 
+    @pytest.mark.parametrize("wrapped", [False, True])
+    def test_checkpoint_guard_preserves_mtp_replica(self, monkeypatch, wrapped):
+        patches = _load_megatron_import()
+        prefix = "model."
+        key = prefix + "embedding.word_embeddings.weight"
+        bias = prefix + "output_layer.bias"
+        metadata = {"dp_cp_group": object()}
+        calls = []
+
+        class MegatronModule:
+            def sharded_state_dict(self, prefix, offsets, meta):
+                assert meta is metadata and offsets == ()
+                return {
+                    key: types.SimpleNamespace(replica_id=(0, 0, 0)),
+                    bias: types.SimpleNamespace(allow_shape_mismatch=False),
+                }
+
+        class LanguageModule(MegatronModule):
+            pre_process = share_embeddings_and_output_weights = False
+            post_process = mtp_process = True
+            tp_group = object()
+            embedding = types.SimpleNamespace(
+                word_embeddings=types.SimpleNamespace(weight=object())
+            )
+
+            def sharded_state_dict(self, prefix, offsets, meta):
+                calls.append("native")
+                state = super().sharded_state_dict(prefix, offsets, meta)
+                state[key].replica_id = (1, 0, 0)
+                state[bias].allow_shape_mismatch = True
+                return state
+
+        def tie(state, weight, name, *, tp_group, dp_cp_group):
+            assert weight is LanguageModule.embedding.word_embeddings.weight
+            assert tp_group is LanguageModule.tp_group
+            assert dp_cp_group is metadata["dp_cp_group"]
+            state[name].replica_id = (1, 0, 0)
+            calls.append("wrapped")
+
+        lm = types.SimpleNamespace(
+            LanguageModule=LanguageModule,
+            ensure_metadata_has_dp_cp_group=lambda meta: meta,
+            tie_word_embeddings_state_dict=tie,
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "megatron.core.models.common.language_module",
+            types.SimpleNamespace(language_module=lm),
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "megatron.core.transformer.module",
+            types.SimpleNamespace(MegatronModule=MegatronModule),
+        )
+        patches.install_language_module_checkpoint_guard()
+        installed = LanguageModule.sharded_state_dict
+        patches.install_language_module_checkpoint_guard()
+        assert LanguageModule.sharded_state_dict is installed
+        stage = LanguageModule()
+        stage.output_layer = (
+            types.SimpleNamespace(base_layer=object()) if wrapped else object()
+        )
+        state = stage.sharded_state_dict(prefix, (), metadata)
+        assert state[key].replica_id == (1, 0, 0)
+        assert state[bias].allow_shape_mismatch
+        assert calls == ["wrapped" if wrapped else "native"]
+
     def test_mmap_checkpoint_does_not_replace_global_torch_load(self, monkeypatch):
         import io
 

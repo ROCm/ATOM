@@ -34,6 +34,7 @@ __all__ = [
     "DSV4_SWIGLU_LIMIT",
     "apply_dsv4_training_config",
     "check_dsv4_sample_isolation_args",
+    "dsv4_fp8_dtype",
     "enable_dsv4_linear_fp8",
     "select_dsv4_fp8_linears",
 ]
@@ -187,6 +188,21 @@ def _check_csa_mode(config, csa_mode: str, coeff: float) -> None:
                 )
 
 
+def dsv4_fp8_dtype():
+    """Reject incompatible hardware before allocating model weights."""
+    import torch
+
+    from atomrl.lumen.quantize.config import _get_float8_e4m3
+
+    dtype = _get_float8_e4m3()
+    if dtype != torch.float8_e4m3fn:
+        raise RuntimeError(
+            f"DSV4 FP8 requires OCP float8_e4m3fn for checkpoint and rollout parity; "
+            f"this GPU uses {dtype}. Use BF16 (LUMEN_DSV4_LINEAR_FP8=0) on gfx94x."
+        )
+    return dtype
+
+
 def enable_dsv4_linear_fp8(model) -> list[str]:
     """Switch the DSV4 linears of ``model`` (or a list of model chunks) to FP8.
 
@@ -194,8 +210,6 @@ def enable_dsv4_linear_fp8(model) -> list[str]:
     :data:`DSV4_FP8_LINEAR_NAMES` nor in :data:`DSV4_BF16_LINEAR_NAMES` (so a new linear
     is never quantized by accident) or if nothing was switched.
     """
-    import torch
-
     from atomrl.lumen.models.dsv4.megatron.layers import LumenDuplicatedLinear
     from atomrl.lumen.modules.grouped_linear import LumenGroupedLinear
     from atomrl.lumen.modules.parallel_linear import (
@@ -207,7 +221,6 @@ def enable_dsv4_linear_fp8(model) -> list[str]:
         set_blockwise2d_weight_pow2_scale,
     )
     from atomrl.lumen.quantize import QuantConfig, ScalingManager
-    from atomrl.lumen.quantize.config import _get_float8_e4m3
 
     linear_types = (
         LumenColumnParallelLinear,
@@ -225,12 +238,7 @@ def enable_dsv4_linear_fp8(model) -> list[str]:
             "DSV4 FP8 was requested but the model has no DSV4 linear to switch"
         )
 
-    fp8_dtype = _get_float8_e4m3()
-    if fp8_dtype != torch.float8_e4m3fn:
-        raise RuntimeError(
-            f"DSV4 FP8 checkpoints and rollout use OCP float8_e4m3fn; this GPU quantizes to {fp8_dtype}"
-        )
-
+    fp8_dtype = dsv4_fp8_dtype()
     set_blockwise2d_weight_pow2_scale(True)
     # Reuse weights across microbatches and recomputes: FP8 plus scales for
     # the linears, rounded BF16 for wo_a, which runs a BF16 einsum.

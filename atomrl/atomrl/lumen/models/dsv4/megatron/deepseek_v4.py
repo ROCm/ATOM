@@ -435,7 +435,7 @@ class DeepSeekV4Attention(MegatronModule):
             o, lse = _sparse_attn_fn(
                 q, kv, attn_sink, topk_idxs, self.softmax_scale, return_lse=True
             )
-            kl, coverage = dsv4_indexer_loss(
+            kl, kl_sum, coverage = dsv4_indexer_loss(
                 q=q,
                 kv_compress=kv_compress,
                 lse=lse,
@@ -466,8 +466,15 @@ class DeepSeekV4Attention(MegatronModule):
 
         output = einops.rearrange(x, "b s d -> s b d")
         if indexer_kl:
+            # finalize_model_grads divides by the global token count in per-token mode.
+            per_token = getattr(self.config, "calculate_per_token_loss", False)
             output = attach_indexer_loss(
-                output, kl, self.indexer_loss_coeff, self.layer_id, coverage
+                output,
+                kl,
+                self.indexer_loss_coeff,
+                self.layer_id,
+                coverage,
+                kl_sum=kl_sum if per_token else None,
             )
 
         if self.sequence_parallel:

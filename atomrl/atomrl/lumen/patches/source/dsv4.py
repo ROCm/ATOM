@@ -870,6 +870,35 @@ def patch_dsv4_hash_routing(megatron_root: str) -> bool:
         )""",
             1,
         )
+        # The MTP shift mask is for statistics only. Dropless all-to-all can allocate
+        # for exactly tokens * topk assignments, including the zero-filled positions.
+        content = content.replace(
+            "        self._routing_mode_initialized = False\n        self.enable_expert_bias = False",
+            """        self._routing_mode_initialized = False
+        self.dsv4_mtp = self.is_mtp_layer and getattr(self.config, "dsv4_mode", False)
+        self.enable_expert_bias = False""",
+            1,
+        )
+        content = content.replace(
+            """        if padding_mask is not None:
+            valid_mask = (~padding_mask).unsqueeze(-1)""",
+            """        if padding_mask is not None and not self.dsv4_mtp:
+            valid_mask = (~padding_mask).unsqueeze(-1)""",
+            1,
+        )
+        # The bias counter ANDs a [tokens, experts] map with the flattened mask.
+        content = content.replace(
+            "                    routing_map = routing_map & (~padding_mask)",
+            """                    valid = ~padding_mask
+                    routing_map = routing_map & (valid.reshape(-1, 1) if self.dsv4_mtp else valid)""",
+            1,
+        )
+        # A pack of single-token samples has zero valid assignments and zero scores.
+        content = content.replace(
+            "total_num_tokens=total_num_tokens,",
+            "total_num_tokens=total_num_tokens.clamp_min(1) "
+            "if self.dsv4_mtp and with_padding_mask else total_num_tokens,",
+        )
         content = content.replace(
             "        probs, routing_map = self.routing(logits, padding_mask=padding_mask)",
             """        probs, routing_map = self.routing(
@@ -1196,14 +1225,9 @@ def patch_transformer_layer(megatron_root: str) -> bool:
         content = f.read()
     original = content
 
-    # Add per-layer HC params after self.mlp assignment in __init__
-    # Find a stable anchor point — after the mlp is built
-    if "dsv4_mode" not in content and "self.mlp = build_module" in content:
-        # Find the class __init__ and add HC params
-        # Look for the end of __init__ where self.mlp is assigned
-        anchor = "        self.bias_dropout_add_exec_handler = torch.enable_grad"
-        if anchor in content:
-            hc_layer = """
+    # Older patches already added dsv4_mode and all six parameters, but left
+    # both factors at zero. Match that exact block, not the other mHC hooks.
+    hc_params = """
         # DSV4 Hyper-Connection per-layer params
         if getattr(self.config, 'dsv4_mode', False):
             import torch.nn as nn
@@ -1219,6 +1243,8 @@ def patch_transformer_layer(megatron_root: str) -> bool:
             for p in [self.hc_attn_fn, self.hc_attn_base, self.hc_attn_scale,
                        self.hc_ffn_fn, self.hc_ffn_base, self.hc_ffn_scale]:
                 p._keep_fp32 = True
+"""
+    hc_init = """\
             # Random init as Megatron-LM's mHC: the mix is scale * (x . fn) + base, so zero fn and
             # zero scale give each other a zero gradient and would never leave zero. fn is
             # Xavier-uniform, scale the gating factor (Megatron's mhc_init_gating_factor, 0.01 by
@@ -1229,9 +1255,13 @@ def patch_transformer_layer(megatron_root: str) -> bool:
                                   (self.hc_ffn_fn, self.hc_ffn_scale)):
                     nn.init.xavier_uniform_(fn)
                     scale.fill_(gate)
-
 """
-            content = content.replace(anchor, hc_layer + anchor)
+    anchor = "        self.bias_dropout_add_exec_handler = torch.enable_grad"
+    hc_layer = hc_params + hc_init + "\n"
+    if hc_params + "\n" in content:
+        content = content.replace(hc_params + "\n", hc_layer, 1)
+    elif "self.hc_attn_fn =" not in content and "self.mlp = build_module" in content:
+        content = content.replace(anchor, hc_layer + anchor, 1)
 
     # Lumen's DSV4 attention returns a tensor, while Megatron BDA expects
     # the standard (output, bias) pair.

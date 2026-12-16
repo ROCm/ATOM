@@ -206,13 +206,14 @@ def fake_quant_kv_latent(
 
 def fake_quant_per_vector(
     x: torch.Tensor,
+    out_dtype: torch.dtype | None = None,
     *,
     pow2_scale: bool = True,
     amax_floor: float = AMAX_FLOOR,
     flush_negative: bool = False,
 ) -> torch.Tensor:
     """Round ``x`` through E4M3 with one scale over its whole last dim, amax floored at
-    ``amax_floor``.
+    ``amax_floor``. An optional ``out_dtype`` casts only after fake quantization.
 
     ``pow2_scale=False`` is ATOM's FP8 indexer query: the scale is amax * fl(1/448), and
     the values are multiplied by its fp32 reciprocal.
@@ -229,4 +230,5 @@ def fake_quant_per_vector(
         rounded = _round_to_e4m3(
             values, scale, inv_scale=1.0 / scale, flush_negative=flush_negative
         )
-    return _straight_through(x, rounded)
+    out = _straight_through(x, rounded)
+    return out if out_dtype is None else out.to(out_dtype)

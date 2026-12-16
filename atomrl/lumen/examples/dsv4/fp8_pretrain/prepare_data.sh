@@ -19,10 +19,15 @@ case ${1:-} in
 build)
   : "${IMAGE:?set IMAGE}" "${CKPT_DIR:?set CKPT_DIR}"
   [ -f "${RAW_DAPO:-}" ] || { echo "set RAW_DAPO to the DAPO-Math-17k parquet file" >&2; exit 1; }
+  # shellcheck source=pretrain_common.sh
+  source "$SCRIPT_DIR/pretrain_common.sh"
+  megatron_docker_args
   mkdir -p "$SHARED_DATA"
-  docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp "${megatron_args[@]}" \
     -v "$(dirname "$RAW_DAPO"):/raw:ro" -v "$CKPT_DIR:/model:ro" -v "$SCRIPT_DIR:/scripts:ro" -v "$SHARED_DATA:/data" \
-    --entrypoint python3 "$IMAGE" /scripts/build_pretrain_data.py \
+    --entrypoint bash "$IMAGE" -c \
+    'export PYTHONPATH="${MEGATRON_PATH:-/workspace/Megatron-LM}${PYTHONPATH:+:$PYTHONPATH}"
+     exec python3 -B /scripts/build_pretrain_data.py "$@"' _ \
     --parquet "/raw/$(basename "$RAW_DAPO")" --tokenizer /model --out /data
   (cd "$SHARED_DATA" && sha256sum "${FILES[@]}" > SHA256SUMS)
   cat "$SHARED_DATA/SHA256SUMS"

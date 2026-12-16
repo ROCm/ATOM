@@ -43,7 +43,10 @@ def sparse_attn_ref(q, kv, attn_sink, topk_idxs, sm_scale=None, return_lse=False
     scale = sm_scale if sm_scale is not None else d**-0.5
     idx = topk_idxs.long()
     valid = idx >= 0
-    rows = kv[torch.arange(b)[:, None, None], idx.clamp(min=0)].float()
+    # Cast before gathering so backward accumulates repeated KV indices in FP32.
+    rows = kv.float()[
+        torch.arange(b, device=idx.device)[:, None, None], idx.clamp(min=0)
+    ]
     scores = torch.einsum("bshd,bskd->bshk", q.float(), rows) * scale
     scores = scores.masked_fill(~valid[:, :, None, :], float("-inf"))
     sink = attn_sink.float().view(1, 1, h, 1).expand(b, s, h, 1)

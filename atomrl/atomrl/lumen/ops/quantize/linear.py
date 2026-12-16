@@ -31,6 +31,7 @@ import functools
 import logging as _logging
 import os
 import threading
+from collections import OrderedDict
 
 import torch
 from torch.autograd.function import once_differentiable
@@ -1066,31 +1067,64 @@ def _blockscale_gemm_backend() -> str:
     return "gluon" if get_arch() == "gfx950" else "triton"
 
 
-@functools.lru_cache(maxsize=1)
-def _warn_gluon_blockscale_fallback(reason: str) -> None:
-    _logger.warning(
-        "Gluon blockscale GEMM failed to compile (%s); using the Triton kernel. "
-        "Set LUMEN_BLOCKSCALE_BACKEND=triton to skip the Gluon attempt.",
-        reason,
+# A failed JIT is not cached by Triton. Remember only input metadata, not
+# tensors or exceptions, and bound the cache for variable sequence lengths.
+_gluon_blockscale_failures: OrderedDict[tuple, None] = OrderedDict()
+_gluon_blockscale_incompatible = False
+
+
+def _gluon_blockscale_key(a, w, scale_a, scale_w):
+    return a.device, tuple(
+        (t.shape, t.stride(), t.dtype) for t in (a, w, scale_a, scale_w)
     )
+
+
+def _record_gluon_failure(exc, a, w, scale_a, scale_w):
+    global _gluon_blockscale_incompatible
+    # Triton wraps the actual compile error at the outer JIT call site.
+    cause = exc.__cause__ or exc
+    reason = getattr(cause, "error_message", None) or str(cause)
+    # An incompatible Gluon layout API affects every expert token count.
+    # A shape-specific static_assert (e.g. BLOCK_K), on the other hand, does not.
+    incompatible = (
+        "PaddedSharedLayout" in reason and "unexpected keyword argument" in reason
+    )
+    if incompatible or not _gluon_blockscale_failures:
+        _logger.warning(
+            "Gluon blockscale GEMM failed to compile for %s x %s (%s); "
+            "using Triton for %s. Set LUMEN_BLOCKSCALE_BACKEND=triton to skip Gluon.",
+            tuple(a.shape),
+            tuple(w.shape),
+            reason,
+            "this process" if incompatible else "affected shapes",
+        )
+    if incompatible:
+        _gluon_blockscale_incompatible = True
+        return
+    _gluon_blockscale_failures[_gluon_blockscale_key(a, w, scale_a, scale_w)] = None
+    if len(_gluon_blockscale_failures) > 256:
+        _gluon_blockscale_failures.popitem(last=False)
 
 
 def _gemm_blockscale_triton(a_fp8, w_fp8, scale_a, scale_w):
     from aiter.ops.triton.gemm.basic.gemm_a8w8_blockscale import gemm_a8w8_blockscale
 
     backend = _blockscale_gemm_backend()
-    if backend == "gluon":
+    if backend == "gluon" and not _gluon_blockscale_incompatible:
         from triton.compiler.errors import CompilationError
 
-        try:
-            # The Gluon kernel assumes the weight's native row-major layout; the
-            # column-major copy below is only for the Triton kernel's N-axis bug.
-            return gemm_a8w8_blockscale(a_fp8, w_fp8, scale_a, scale_w, backend=backend)
-        except CompilationError as exc:
-            # Some AITER builds bake Gluon layouts for BLOCK_K=128 and fail to
-            # compile the config picked for other shapes. Runtime errors are
-            # not caught here.
-            _warn_gluon_blockscale_fallback(str(exc).strip().splitlines()[-1])
+        if (
+            not _gluon_blockscale_failures
+            or _gluon_blockscale_key(a_fp8, w_fp8, scale_a, scale_w)
+            not in _gluon_blockscale_failures
+        ):
+            try:
+                # Only the Triton kernel needs the column-major workaround.
+                return gemm_a8w8_blockscale(
+                    a_fp8, w_fp8, scale_a, scale_w, backend=backend
+                )
+            except CompilationError as exc:
+                _record_gluon_failure(exc, a_fp8, w_fp8, scale_a, scale_w)
     return gemm_a8w8_blockscale(
         a_fp8,
         _column_major(w_fp8),

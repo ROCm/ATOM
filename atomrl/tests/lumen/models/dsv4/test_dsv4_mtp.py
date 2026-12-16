@@ -384,6 +384,188 @@ def test_mtp_shifts_within_packed_samples(mtp, pg_collection):
     mtp_mod.MTPLossLoggingHelper.tracker.clear()
 
 
+@pytest.fixture
+def mtp_router(tmp_path, monkeypatch):
+    """Run the source-patched router without modifying the installed Megatron tree."""
+    from atomrl.lumen.patches.source.dsv4 import (
+        patch_dsv4_hash_routing,
+        patch_moe_sqrtsoftplus,
+    )
+    from megatron.core import jit
+    from megatron.core.transformer.moe import moe_utils
+
+    core = tmp_path / "megatron/core"
+    for name in (
+        "models/gpt/gpt_model.py",
+        "transformer/transformer_config.py",
+        "transformer/transformer_block.py",
+        "transformer/transformer_layer.py",
+        "transformer/moe/moe_layer.py",
+        "transformer/moe/moe_utils.py",
+        "transformer/moe/router.py",
+    ):
+        path = core / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((Path(mtp_mod.__file__).parents[1] / name).read_bytes())
+    patch_moe_sqrtsoftplus(str(tmp_path))
+    patch_dsv4_hash_routing(str(tmp_path))
+    assert not patch_dsv4_hash_routing(str(tmp_path))
+
+    monkeypatch.setattr(jit, "jit_fuser", lambda f: f)
+    moe = core / "transformer/moe"
+    utils = _load(moe_utils.__name__, moe / "moe_utils.py")
+    monkeypatch.setitem(sys.modules, moe_utils.__name__, utils)
+    router = _load("_mtp_router", moe / "router.py")
+    return router.TopKRouter, utils.get_moe_layer_wise_logging_tracker()
+
+
+@pytest.mark.parametrize(
+    ("ends", "recompute"),
+    [
+        (None, False),
+        (None, True),
+        ([3, 4, SEQ], False),
+        ([3, 4, SEQ], True),
+        (list(range(1, SEQ + 1)), False),
+    ],
+)
+def test_mtp_router_ignores_shift_padding(
+    mtp, mtp_router, pg_collection, monkeypatch, ends, recompute
+):
+    from megatron.core.packed_seq_params import PackedSeqParams
+    from megatron.core.tensor_parallel import random as rng
+
+    torch.manual_seed(7)
+    config = _config(
+        num_moe_experts=4,
+        moe_ffn_hidden_size=HIDDEN,
+        moe_router_topk=2,
+        moe_router_load_balancing_type="seq_aux_loss",
+        moe_aux_loss_coeff=0.01,
+    )
+    config.dsv4_n_hash_layers = 1
+    config.moe_router_score_function = "sqrtsoftplus"
+    config.moe_router_enable_expert_bias = True
+    config.moe_router_freeze_gate = False
+    if recompute:
+        monkeypatch.setattr(
+            rng, "_get_all_rng_states", lambda: (torch.get_rng_state(),)
+        )
+        monkeypatch.setattr(rng, "_set_all_rng_states", torch.set_rng_state)
+        config.recompute_granularity = "full"
+        config.recompute_method = "uniform"
+        config.recompute_num_layers = 1
+
+    b, packed = BSZ, None
+    valid = torch.ones(SEQ, dtype=torch.bool)
+    if ends is not None:
+        b = 1
+        cu = torch.tensor([0, *ends], dtype=torch.int32)
+        packed = PackedSeqParams(qkv_format="thd", cu_seqlens_q=cu, cu_seqlens_kv=cu)
+    valid[torch.tensor(ends or [SEQ]) - 1] = False
+    block = mtp_mod.MultiTokenPredictionBlock(
+        config=config,
+        spec=mtp.get_dsv4_mtp_block_spec(config, _decoder_spec()),
+        pg_collection=pg_collection,
+    )
+    router_cls, tracker = mtp_router
+    router = router_cls(config, pg_collection, is_mtp_layer=True, layer_number=1)
+    routed = []
+
+    def route(hidden_states, *, padding_mask, **kwargs):
+        # MoELayer transposes [b, s] before routing. Take logits from one mHC stream.
+        logits = hidden_states[:, :, 0, :4].contiguous()
+        probs, assignments = router.routing(logits, padding_mask=padding_mask.T)
+        assert (assignments.sum(-1) == 2).all()  # Dropless dispatch stays fixed-size.
+        if torch.is_grad_enabled():
+            logits.retain_grad()
+            routed.append(logits)
+        return hidden_states + 0 * probs.sum(), None
+
+    monkeypatch.setattr(block.layers[0].mtp_model_layer, "forward", route)
+    out = block(
+        input_ids=torch.zeros(b, SEQ, dtype=torch.long),  # Real zeros must count.
+        position_ids=None,
+        hidden_states=torch.randn(SEQ, b, HIDDEN),
+        attention_mask=None,
+        packed_seq_params=packed,
+        embedding=_Embedding(),
+        extra_block_kwargs={"dsv4_hc_state": torch.randn(SEQ, b, HC, HIDDEN)},
+    )
+    (out * 0).sum().backward()  # Only the router's auxiliary loss contributes.
+
+    # Reference: remove the shifted-out rows before counting and normalizing.
+    (logits,) = routed
+    ref = logits.detach().requires_grad_()
+    scores = F.softplus(ref[valid]).sqrt()
+    chosen = torch.zeros_like(scores).scatter(-1, scores.topk(2).indices, 1.0)
+    counts = chosen.sum(0)
+    probs = scores / scores.sum(-1, keepdim=True)
+    loss = (counts * probs.sum(0)).sum() * 4 / (2 * b * max(1, len(scores)) ** 2)
+    (config.moe_aux_loss_coeff * loss).backward()
+    torch.testing.assert_close(router.local_tokens_per_expert, counts.sum(0))
+    torch.testing.assert_close(tracker["seq_load_balancing_loss"]["values"][-1], loss)
+    torch.testing.assert_close(logits.grad, ref.grad, rtol=1e-4, atol=1e-9)
+
+
+@pytest.mark.parametrize(("dsv4_mode", "is_mtp"), [(False, True), (True, False)])
+def test_other_routers_still_exclude_padding_from_dispatch(
+    mtp_router, pg_collection, dsv4_mode, is_mtp
+):
+    config = _config(num_moe_experts=4, moe_ffn_hidden_size=HIDDEN, moe_router_topk=2)
+    config.dsv4_mode = dsv4_mode
+    config.dsv4_n_hash_layers = 0
+    config.moe_router_freeze_gate = False
+    router_cls, _ = mtp_router
+    router = router_cls(config, pg_collection, is_mtp_layer=is_mtp, layer_number=1)
+    logits = torch.randn(SEQ, BSZ, 4)
+    padding = torch.zeros(SEQ, BSZ, dtype=torch.bool)
+    padding[-1] = True
+    _, full = router.routing(logits, padding_mask=None)
+    _, masked = router.routing(logits, padding_mask=padding)
+    assert torch.equal(masked, full & ~padding.reshape(-1, 1))
+
+
+def test_mtp_recompute_preserves_packed_boundaries_per_microbatch(
+    mtp, pg_collection, monkeypatch
+):
+    from megatron.core.packed_seq_params import PackedSeqParams
+    from megatron.core.tensor_parallel import random as rng
+
+    # Run Megatron's checkpoint and backward with just the CPU RNG state.
+    monkeypatch.setattr(rng, "_get_all_rng_states", lambda: (torch.get_rng_state(),))
+    monkeypatch.setattr(rng, "_set_all_rng_states", torch.set_rng_state)
+    config = _config(
+        recompute_granularity="full", recompute_method="uniform", recompute_num_layers=1
+    )
+    layer = mtp_mod.MultiTokenPredictionBlock(
+        config=config,
+        spec=mtp.get_dsv4_mtp_block_spec(config, _decoder_spec()),
+        pg_collection=pg_collection,
+    ).layers[0]
+    seen = []
+
+    def forward(hidden_states, *, attention_mask, packed_seq_params):
+        assert attention_mask is None
+        boundary = packed_seq_params.cu_seqlens_q[1].item()
+        seen.append((torch.is_grad_enabled(), boundary))
+        return hidden_states * boundary
+
+    def run(x, boundary):
+        cu = torch.tensor([0, boundary, SEQ], dtype=torch.int32)
+        packed = PackedSeqParams(qkv_format="thd", cu_seqlens_q=cu, cu_seqlens_kv=cu)
+        return layer._checkpointed_forward(
+            forward, hidden_states=x, attention_mask=None, packed_seq_params=packed
+        )
+
+    x, y = torch.ones((), requires_grad=True), torch.ones((), requires_grad=True)
+    first, second = run(x, 3), run(y, 5)
+    second.backward()
+    first.backward()
+    assert seen == [(False, 3), (False, 5), (True, 5), (True, 3)]
+    assert (x.grad.item(), y.grad.item()) == (3, 5)
+
+
 def test_mtp_layer_needs_the_decoder_hc_state(mtp, pg_collection):
     config = _config()
     block = mtp_mod.MultiTokenPredictionBlock(
@@ -441,15 +623,26 @@ def _schedule_args(**overrides):
         ({"lr_decay_style": "WSD", "lr_wsd_decay_iters": 30}, {70: 0.3, 71: 0.1}),
         ({"lr_decay_style": "constant"}, {1: 0.3, 100: 0.3}),
         ({"dsv4_mtp_loss_scaling_factor_after_lr_decay": None}, {1: 0.3, 100: 0.3}),
+        # update_train_iters has already populated train_iters from train_samples.
         (
             {
-                "train_iters": None,
                 "train_samples": 25600,
+                "lr_warmup_iters": 0,
                 "lr_decay_samples": None,
                 "lr_wsd_decay_samples": None,
                 "lr_warmup_samples": 2560,
             },
             {10: 0.3, 11: 0.1},
+        ),
+        (
+            {
+                "lr_decay_style": "WSD",
+                "train_samples": 25600,
+                "lr_decay_samples": 23040,
+                "lr_wsd_decay_samples": 5120,
+                "lr_warmup_samples": 2560,
+            },
+            {70: 0.3, 71: 0.1},
         ),
     ],
 )

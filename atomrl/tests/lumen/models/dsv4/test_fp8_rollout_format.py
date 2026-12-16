@@ -454,6 +454,53 @@ def test_atom_indexer_query_matches_atom(seed):
     assert not torch.equal(out, fq.fake_quant_per_vector(x))
 
 
+@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
+def test_indexer_query_rope_before_hadamard(dsv4, pg_collection, monkeypatch, fp8):
+    """Exercise the training forward at the RoPE/quantization rounding boundary."""
+    from .dsv4_attention_cpu import attention_config
+
+    config = attention_config("sparse", 0.0)
+    config.lumen_dsv4_linear_fp8 = fp8
+    indexer = dsv4.attention.V4Indexer(config, pg_collection)
+    module = sys.modules[type(indexer).__module__]
+    rotate = Mock(wraps=module.rotate_activation)
+    monkeypatch.setattr(module, "rotate_activation", rotate)
+    monkeypatch.setattr(indexer.linear_wq_b, "forward", lambda x: (x, None))
+
+    q = torch.zeros(8, 2, 2, 128, dtype=torch.bfloat16)
+    q[..., 0] = 1
+    q[:, :, 0, 64] = 255 / 256
+    q[:, :, 1, 64:66] = torch.tensor([1.0, -0.5])
+    q.requires_grad_()
+    indexer(q.new_zeros(8, 2, config.hidden_size), q.flatten(2))
+    actual = rotate.call_args.args[0]
+
+    # The first pair has unit frequency. Only ATOM's FP8 query uses BF16
+    # cos/sin caches and carries the FP32 rotation straight into E4M3.
+    angle = torch.arange(8, dtype=torch.float32).view(-1, 1, 1)
+    cos, sin = angle.cos(), angle.sin()
+    if fp8:
+        cos, sin = cos.bfloat16().float(), sin.bfloat16().float()
+    x, y = q.detach()[..., 64:66].float().unbind(-1)
+    ref = q.detach().float()
+    ref[..., 64] = x * cos - y * sin
+    ref[..., 65] = x * sin + y * cos
+    if fp8:
+        # At position 7 an intermediate BF16 write gives 320 instead of 352.
+        assert _atom_indexer_query(ref.bfloat16())[7, 0, 0, 64] == 320 * _INV_448
+        ref = _atom_indexer_query(ref)
+        assert ref[7, 0, 0, 64] == 352 * _INV_448
+    torch.testing.assert_close(actual, ref.bfloat16(), atol=0, rtol=0)
+
+    # The quantizer's STE passes the gradient through the rotation.
+    actual[..., [0, 64, 65]].sum().backward()
+    grad = torch.zeros_like(q)
+    grad[..., 0] = 1
+    grad[..., 64] = cos + sin
+    grad[..., 65] = cos - sin
+    torch.testing.assert_close(q.grad, grad, atol=0, rtol=0)
+
+
 def _with_flushed_negatives(x, group):
     """Make the second value of each row a value whose scaled form lands in (-2^-8, -2^-10),
     which rounds to a negative FP8 subnormal unless flushed."""

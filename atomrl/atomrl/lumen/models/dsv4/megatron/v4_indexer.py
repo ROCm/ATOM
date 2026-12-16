@@ -141,14 +141,20 @@ class V4Indexer(MegatronModule):
             )
         else:
             freqs_cis = freqs_cis[layout.positions]
-        q = q.clone()
+
+        # ATOM's quantize_query(round_rope=False) reads BF16 cos/sin but
+        # keeps the in-place RoPE result in FP32 until the E4M3 cast.
+        if self.use_fp8_qat:
+            freqs_cis = torch.view_as_complex(
+                torch.view_as_real(freqs_cis).bfloat16().float()
+            )
+        q = q.to(torch.float32, copy=True) if self.use_fp8_qat else q.clone()
         q = einops.rearrange(q, "s b ... -> b s ...")
         apply_rotary_emb(q[..., -rd:], freqs_cis)
         q = einops.rearrange(q, "b s ... -> s b ...")
 
         if self.use_fp8_qat:
-            # ATOM's FP8 indexer query has a float scale.
-            q = fake_quant_per_vector(q, pow2_scale=False)
+            q = fake_quant_per_vector(q, torch.bfloat16, pow2_scale=False)
         q = rotate_activation(q)
 
         k = self.compressor(x, layout=layout)

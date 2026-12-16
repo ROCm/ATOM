@@ -100,6 +100,9 @@ if [ "${SAMPLE_ISOLATION:-0}" = 1 ]; then
   PRETRAIN_ARGS+=(--reset-attention-mask --reset-position-ids --eod-mask-loss --no-create-attention-mask-in-dataloader)
 fi
 # run_pretrain.sh mounts the node's checkpoint directories at /ckpt and /load.
+if [ "${NNODES:-4}" -gt 1 ] && { [ "${SAVE:-0}" = 1 ] || [ -n "${LOAD_RUN:-}" ]; }; then
+  PRETRAIN_ARGS+=(--dsv4-node-local-checkpoint)
+fi
 if [ "${SAVE:-0}" = 1 ]; then
   PRETRAIN_ARGS+=(--save /ckpt --save-interval "$STEPS" --no-save-optim --no-save-rng)
 fi

@@ -24,6 +24,7 @@ from atomrl.lumen.models.dsv4.megatron.indexer_training import (
 from atomrl.lumen.models.dsv4.megatron.training_config import (
     apply_dsv4_training_config,
     check_dsv4_sample_isolation_args,
+    dsv4_fp8_dtype,
     enable_dsv4_linear_fp8,
 )
 from atomrl.lumen.ops.dsv4.packed import cu_seqlens_from_position_ids
@@ -115,7 +116,7 @@ def dsv4_forward_step(data_iterator, model, return_schedule_plan: bool = False):
 
     With sample isolation the sample boundaries go to the attention as packed sequences.
     """
-    from megatron.core.utils import get_attr_wrapped_model
+    from megatron.core.utils import get_attr_wrapped_model, unwrap_model
     from megatron.training import get_timers
     from pretrain_gpt import get_batch, loss_func, stimer
 
@@ -141,9 +142,11 @@ def dsv4_forward_step(data_iterator, model, return_schedule_plan: bool = False):
     if args.mtp_num_layers:
         from atomrl.lumen.models.dsv4.megatron.mtp import dsv4_mtp_loss_scaling_factor
 
-        # Megatron advances consumed_train_samples between training steps, so
-        # every microbatch and virtual pipeline chunk in a step writes the same value.
-        config.mtp_loss_scaling_factor = dsv4_mtp_loss_scaling_factor(args)
+        # Wrappers share the first virtual chunk's config. process_mtp_loss
+        # reads the GPTModel's own config on the chunk that actually owns MTP.
+        chunk = unwrap_model(model)
+        if chunk.mtp_process:
+            chunk.config.mtp_loss_scaling_factor = dsv4_mtp_loss_scaling_factor(args)
     if config.dsa_indexer_loss_coeff:
         set_dsv4_indexer_loss_scale(config)
 
@@ -178,7 +181,8 @@ def dsv4_transformer_config_from_args(args, config=None):
         freeze_router_gate=getattr(args, "moe_router_freeze_gate", False),
         freeze_expert_bias=getattr(args, "freeze_e_score_correction_bias", False),
         vocab_size=args.vocab_size,
-        csa_mode=args.dsv4_csa_mode,
+        # The HF converter shares this builder but not the pretrain CLI.
+        csa_mode=getattr(args, "dsv4_csa_mode", "sparse"),
         indexer_loss_coeff=args.dsa_indexer_loss_coeff,
         sample_isolation=args.reset_attention_mask,
     )
@@ -234,7 +238,7 @@ def dsv4_gpt_builder(
         vp_stage=vp_stage,
         pg_collection=pg_collection,
     )
-    if args.mtp_num_layers:
+    if args.mtp_num_layers and getattr(args, "dsv4_node_local_checkpoint", False):
         from atomrl.lumen.models.dsv4.megatron.mtp import (
             checkpoint_dsv4_mtp_embedding_on_its_stage,
         )
@@ -253,6 +257,8 @@ def dsv4_model_provider(
     pg_collection=None,
 ):
     """Build GPTModel via ``dsv4_gpt_builder`` + optional Lumen FP8 and hash table init."""
+    if dsv4_linear_fp8_enabled():
+        dsv4_fp8_dtype()
     model = megatron_model_provider(
         gpt_builder,
         pre_process=pre_process,
@@ -261,23 +267,10 @@ def dsv4_model_provider(
         config=config,
         pg_collection=pg_collection,
     )
-    if model.config.lumen_dsv4_linear_fp8:
-        enable_dsv4_linear_fp8(model)
-
-    args = get_args()
-    tid2eid_ckpt = getattr(args, "dsv4_tid2eid_checkpoint", None)
-    if tid2eid_ckpt:
-        loaded = load_dsv4_tid2eid(model, tid2eid_ckpt)
-        print_rank_0(
-            f"> DSV4: loaded tid2eid for {loaded} hash layers from {tid2eid_ckpt}"
-        )
-    elif args.load is None and _hash_routers(model):
-        raise ValueError(
-            "DSV4 hash layers need tid2eid: pass --dsv4-tid2eid-checkpoint when training "
-            "from random init (the table is the checkpoint's fixed token->expert map)"
-        )
-
+    _init_hash_routing(model, get_args())
     config = model.config
+    if config.lumen_dsv4_linear_fp8:
+        enable_dsv4_linear_fp8(model)
     frozen = freeze_for_dsv4_csa_mode(model)
     if frozen:
         print_rank_0(
@@ -285,6 +278,28 @@ def dsv4_model_provider(
         )
     install_dsv4_indexer_loss_logging(config.num_layers + (config.mtp_num_layers or 0))
     return model
+
+
+def _init_hash_routing(model, args):
+    if not _hash_routers(model):
+        return
+    # get_batch supplies input IDs only to the first stage and the MTP stage.
+    if not model.pre_process and not model.mtp_process:
+        raise ValueError(
+            "DSV4 hash routing needs input IDs on this pipeline stage. Place all "
+            "hash layers on the first stage (--decoder-first-pipeline-num-layers)."
+        )
+    checkpoint = getattr(args, "dsv4_tid2eid_checkpoint", None)
+    if checkpoint:
+        loaded = load_dsv4_tid2eid(model, checkpoint)
+        print_rank_0(
+            f"> DSV4: loaded tid2eid for {loaded} hash layers from {checkpoint}"
+        )
+    elif args.load is None and getattr(args, "pretrained_checkpoint", None) is None:
+        raise ValueError(
+            "DSV4 hash layers need tid2eid: pass --dsv4-tid2eid-checkpoint when training "
+            "from random init (the table is the checkpoint's fixed token->expert map)"
+        )
 
 
 def _hash_routers(model) -> list:
@@ -306,11 +321,20 @@ def load_dsv4_tid2eid(model, checkpoint_dir: str) -> int:
     import torch
     from safetensors import safe_open
 
-    with open(os.path.join(checkpoint_dir, "model.safetensors.index.json")) as fh:
-        weight_map = json.load(fh)["weight_map"]
+    index = os.path.join(checkpoint_dir, "model.safetensors.index.json")
+    if os.path.isfile(index):
+        with open(index) as fh:
+            weight_map = json.load(fh)["weight_map"]
+    else:
+        filename = "model.safetensors"
+        with safe_open(os.path.join(checkpoint_dir, filename), framework="pt") as f:
+            weight_map = dict.fromkeys(f.keys(), filename)
     loaded = 0
     for name, router in _hash_routers(model):
-        key = f"layers.{router.layer_number - 1}.ffn.gate.tid2eid"
+        layer = router.layer_number - 1
+        key = f"layers.{layer}.ffn.gate.tid2eid"
+        if key not in weight_map:
+            key = f"model.layers.{layer}.mlp.topk.tid2eid"
         if key not in weight_map:
             raise KeyError(f"{key} (for {name}) not in {checkpoint_dir}")
         with safe_open(

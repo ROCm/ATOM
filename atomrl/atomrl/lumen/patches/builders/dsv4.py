@@ -123,6 +123,13 @@ def _register_dsv4_pretrain_args(parser):
     )
     safe_add_argument(
         group,
+        "--dsv4-node-local-checkpoint",
+        action="store_true",
+        help="Store the MTP embedding on its own stage for node-local shards. "
+        "Keep the same pipeline layout when loading. Leave unset on shared storage.",
+    )
+    safe_add_argument(
+        group,
         "--dsv4-mtp-loss-scaling-factor-after-lr-decay",
         type=float,
         default=None,

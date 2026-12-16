@@ -139,7 +139,7 @@ def test_kl_and_indexer_grads_match_autograd(selected, chunk, monkeypatch):
     target = target / target.sum(-1, keepdim=True).clamp(min=1e-30)
 
     scores = it.indexer_scores(q, k, w, cu_ks, cu_ke)
-    kl = it.indexer_kl(scores, target, rows, has_rows)
+    kl, kl_sum = it.indexer_kl(scores, target, rows, has_rows)
     grads = torch.autograd.grad(kl, (q, k, w))
 
     ref_scores = _naive_scores(q, k, w, cu_ke)
@@ -148,6 +148,7 @@ def test_kl_and_indexer_grads_match_autograd(selected, chunk, monkeypatch):
 
     torch.testing.assert_close(scores, ref_scores, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(kl, ref_kl, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(kl_sum, ref_kl * has_rows.sum())
     for got, ref in zip(grads, ref_grads):
         torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-6)
 
@@ -181,6 +182,25 @@ def test_logger_metrics_average_layers_with_an_indexer_only():
         and "indexer top-k coverage/layer 3" not in metrics
     )
     assert it.DSV4IndexerLossLogger.metrics(torch.zeros(4, 4)) == {}
+
+
+@pytest.mark.parametrize("num_layers", [1, 3])
+def test_reinstall_resets_indexer_metrics(dsv4, logger, monkeypatch, num_layers):
+    from megatron.core.transformer.experimental_attention_variant import dsa
+
+    helper = dsa.DSAIndexerLossLoggingHelper
+    # Restore Megatron's original callback after the installer replaces it.
+    monkeypatch.setattr(helper, "track_indexer_metrics", None)
+    install = dsv4.training.install_dsv4_indexer_loss_logging
+    install(1)
+    logger.save(0, torch.tensor(0.25), torch.tensor(0.75))
+
+    install(num_layers)
+    assert helper.track_indexer_metrics is logger.track
+    logger.save(num_layers - 1, torch.tensor(0.5), None)
+    expected = torch.zeros(num_layers, 4)
+    expected[-1, :2] = torch.tensor([0.5, 1.0])
+    torch.testing.assert_close(logger.values, expected)
 
 
 # ------------------------------------------------------------ attention module
@@ -275,6 +295,26 @@ def test_indexer_grads_scale_with_the_coefficient_and_the_loss_scale(
         )
 
 
+def test_per_token_backward_uses_kl_sum_but_logs_mean(dsv4, pg_collection, logger):
+    def run(per_token):
+        logger.values = None
+        attn = _attention(dsv4, pg_collection, "warmup", 0.1)
+        attn.config.calculate_per_token_loss = per_token
+        _run(attn)
+        return _grads(attn, indexer=True), logger.values
+
+    mean_grads, mean_log = run(False)
+    sum_grads, sum_log = run(True)
+    torch.testing.assert_close(sum_log, mean_log)
+    # Each sample's first three tokens have no complete C4 row.
+    count = BSZ * (SEQ - 3)
+    assert sum_grads
+    for name, grad in sum_grads.items():
+        expected = mean_grads[name].float()
+        error = (grad.float() / count - expected).norm()
+        assert error <= 0.03 * expected.norm(), name
+
+
 def test_warmup_logs_coverage(dsv4, pg_collection, logger, monkeypatch):
     monkeypatch.setattr(dsv4.training, "DSV4_INDEXER_COVERAGE_MIN_POSITION", 16)
     _run(_attention(dsv4, pg_collection, "warmup", 0.1))
@@ -314,7 +354,9 @@ def test_sparse_picks_the_same_rows_with_and_without_grad(
 
 
 @pytest.mark.parametrize("chunked", ["1", "0"], ids=["chunked", "aiter"])
-def test_no_grad_scorer_follows_the_env(dsv4, pg_collection, monkeypatch, chunked):
+def test_no_grad_scorer_follows_the_env(
+    dsv4, pg_collection, logger, monkeypatch, chunked
+):
     """Without LUMEN_DSV4_INDEXER_CHUNKED=1 the no-grad forward scores with aiter's
     ``indexer_fwd``, as main does; the KL's forward scores by chunks either way."""
     monkeypatch.setenv("LUMEN_DSV4_INDEXER_CHUNKED", chunked)
@@ -408,7 +450,12 @@ def test_aiter_lse_matches_reference():
     ref_out, ref_lse = sparse_attn_ref(q, kv, sink, idx, scale, return_lse=True)
     torch.testing.assert_close(lse, ref_lse, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(out.float(), ref_out.float(), rtol=2e-2, atol=2e-2)
-    grad = torch.randn_like(out)
+    grad = torch.randn(
+        out.shape,
+        dtype=out.dtype,
+        device=out.device,
+        generator=torch.Generator(device=out.device).manual_seed(0),
+    )
     got = torch.autograd.grad(out, (q, kv, sink), grad)
     ref = torch.autograd.grad(ref_out, (q, kv, sink), grad)
     for a, b in zip(got, ref):
@@ -441,7 +488,7 @@ def test_kl_time_and_memory_at_4k(selected):
     )
     start.record()
     scores = it.indexer_scores(iq, ik, w, ks, ke)
-    kl, _ = it.dsv4_indexer_loss(
+    kl, _, _ = it.dsv4_indexer_loss(
         q=q,
         kv_compress=kv[:, s:],
         lse=lse,

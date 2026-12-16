@@ -112,6 +112,11 @@ class DeepSeekV4MTPLayer(MultiTokenPredictionLayer):
             layer_number=self.layer_number,
             is_mtp_layer=True,
         )
+        # Megatron's MTP wrapper does not forward a padding mask. Build it at the
+        # transformer call, including on recompute, from this microbatch's boundaries.
+        self.mtp_model_layer.register_forward_pre_hook(
+            self._mask_shift_padding, with_kwargs=True
+        )
         self.final_layernorm = build_module(
             submodules.layer_norm,
             config=config,
@@ -126,6 +131,22 @@ class DeepSeekV4MTPLayer(MultiTokenPredictionLayer):
 
         self.hc_util = DeepSeekV4HyperConnectionUtil(config)
         self.hc_head_params = HCHeadParams(config)
+
+    def _mask_shift_padding(self, layer, args, kwargs):
+        """Mark only the positions zero-filled by ``roll_tensor``; zero is also a token."""
+        hidden = args[0] if args else kwargs["hidden_states"]
+        s, b = hidden.shape[:2]
+        padding = hidden.new_zeros((b, s), dtype=torch.bool)
+        packed = kwargs.get("packed_seq_params")
+        if packed is not None:
+            # DSV4 sample isolation requires TP=CP=1.
+            padding[:, packed.cu_seqlens_q[1:] - 1] = True
+        elif self.cp_group is None or self.cp_group.rank() == 0:
+            # CP rank zero owns the mirrored tail; SP splits it in sequence order.
+            tp = layer.pg_collection.tp if self.sequence_parallel else None
+            if tp is None or tp.rank() == tp.size() - 1:
+                padding[:, -1] = True
+        kwargs["padding_mask"] = padding
 
     def _get_embeddings(
         self, input_ids, position_ids, embedding, hidden_states, packed_seq_params=None
@@ -171,7 +192,8 @@ class DeepSeekV4MTPLayer(MultiTokenPredictionLayer):
         which takes tensors only: with sample isolation ``packed_seq_params`` is a
         ``PackedSeqParams`` and the forward failed. The decoder's own recompute binds such
         arguments in a closure; do the same here, rebuilding the call by name so no
-        positional argument shifts.
+        positional argument shifts. Each call captures its own microbatch's packed
+        parameters by reference. Keep the sample boundaries unchanged through backward.
         """
         bound = {
             k: v for k, v in kwargs.items() if v is not None and not torch.is_tensor(v)
@@ -294,7 +316,13 @@ def dsv4_lr_decay_start_samples(args) -> float | None:
     """
     if args.lr_decay_style == "constant":
         return None
-    if args.train_iters:
+    # Megatron fills in train_iters for sample-based training before the first
+    # forward. Only train_samples still identifies the scheduler's original unit.
+    if args.train_samples is not None:
+        decay_steps = args.lr_decay_samples or args.train_samples
+        wsd_decay_steps = args.lr_wsd_decay_samples
+        warmup_steps = args.lr_warmup_samples
+    else:
         decay_steps = (args.lr_decay_iters or args.train_iters) * args.global_batch_size
         wsd_decay_steps = (
             args.lr_wsd_decay_iters * args.global_batch_size
@@ -302,10 +330,6 @@ def dsv4_lr_decay_start_samples(args) -> float | None:
             else None
         )
         warmup_steps = args.lr_warmup_iters * args.global_batch_size
-    else:
-        decay_steps = args.lr_decay_samples or args.train_samples
-        wsd_decay_steps = args.lr_wsd_decay_samples
-        warmup_steps = args.lr_warmup_samples
     if args.lr_warmup_fraction is not None:
         warmup_steps = args.lr_warmup_fraction * decay_steps
     if args.lr_decay_style == "WSD":

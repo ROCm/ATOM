@@ -151,12 +151,14 @@ def _scores_on_rows(index_scores, rows):
     return torch.where(valid, picked, torch.full_like(picked, _NO_ROW_SCORE))
 
 
-def indexer_kl(index_scores, target, rows, has_rows) -> torch.Tensor:
-    """Mean over tokens with rows of KL(target || softmax of the indexer scores on ``rows``)."""
+def indexer_kl(
+    index_scores, target, rows, has_rows
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Mean and sum of the KL over tokens with visible compressed rows."""
     logp = torch.log_softmax(_scores_on_rows(index_scores, rows), dim=-1)
     kl = (torch.xlogy(target, target) - target * logp).sum(-1)
-    kl = torch.where(has_rows, kl, torch.zeros_like(kl))
-    return kl.sum() / has_rows.sum().clamp(min=1)
+    total = torch.where(has_rows, kl, torch.zeros_like(kl)).sum()
+    return total / has_rows.sum().clamp(min=1), total
 
 
 @torch.no_grad()
@@ -182,14 +184,14 @@ def dsv4_indexer_loss(
     q_positions,
     coverage_topk=None,
 ):
-    """KL of one C4 layer and, with ``coverage_topk``, the indexer's top-k coverage.
+    """Return the C4 layer's mean KL, summed KL and optional top-k coverage.
 
     ``compress_topk_idxs [b,s,R]`` are the attention's compressed-row indices (offset by
     ``offset`` into the concatenated KV, ``-1`` for none).
     """
     rows = torch.where(compress_topk_idxs >= 0, compress_topk_idxs - offset, -1)
     target, has_rows = indexer_kl_target(q, kv_compress, lse, rows, scale)
-    kl = indexer_kl(index_scores, target, rows, has_rows)
+    kl, kl_sum = indexer_kl(index_scores, target, rows, has_rows)
     coverage = None
     if coverage_topk:
         tokens = has_rows & (
@@ -198,7 +200,7 @@ def dsv4_indexer_loss(
         coverage = indexer_topk_coverage(
             index_scores, target, rows, tokens, coverage_topk
         )
-    return kl, coverage
+    return kl, kl_sum, coverage
 
 
 class DSV4IndexerLossLogger:
@@ -206,6 +208,9 @@ class DSV4IndexerLossLogger:
 
     Replaces Megatron's ``DSAIndexerLossLoggingHelper.track_indexer_metrics``, which
     averages over every layer, also those without an indexer.
+
+    Megatron's logging callback is process-wide and receives no model. All pipeline
+    chunks in this process share the counters for one logical training model.
     """
 
     num_layers: int = 0
@@ -293,6 +298,7 @@ def install_dsv4_indexer_loss_logging(num_layers: int) -> None:
     from megatron.core.transformer.experimental_attention_variant import dsa
 
     DSV4IndexerLossLogger.num_layers = num_layers
+    DSV4IndexerLossLogger.values = None
     dsa.DSAIndexerLossLoggingHelper.track_indexer_metrics = staticmethod(
         DSV4IndexerLossLogger.track
     )
@@ -312,14 +318,17 @@ def set_dsv4_indexer_loss_scale(config) -> None:
     DSAIndexerLossAutoScaler.set_loss_scale(scale)
 
 
-def attach_indexer_loss(output, kl, coeff: float, layer_id: int, coverage=None):
-    """Log the layer's KL and make ``coeff * kl`` part of the backward of ``output``."""
+def attach_indexer_loss(
+    output, kl, coeff: float, layer_id: int, coverage=None, *, kl_sum=None
+):
+    """Log the mean KL, even when Megatron normalizes summed losses by global token count."""
     from megatron.core.transformer.experimental_attention_variant.dsa import (
         DSAIndexerLossAutoScaler,
     )
 
     DSV4IndexerLossLogger.save(layer_id, kl, coverage)
-    return DSAIndexerLossAutoScaler.apply(output, kl * coeff)
+    loss = kl if kl_sum is None else kl_sum
+    return DSAIndexerLossAutoScaler.apply(output, loss * coeff)
 
 
 def _is_indexer_param(name: str) -> bool:

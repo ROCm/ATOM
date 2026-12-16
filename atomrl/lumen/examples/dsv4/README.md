@@ -24,6 +24,10 @@ Load a pretrained checkpoint → update nearly all weights with **GRPO policy lo
 | `MBS` | `1` | micro-batch |
 
 Pretrain-only scripts (`run_dsv4_*pretrain*`) still default to `GBS=8`, `SEQ_LEN=2048`, which differs from finetune.
+Random initialization (`LOAD_CKPT=0`) reads only the fixed hash-routing tables from
+`$MODEL_DIR/$MODEL_NAME`; keep that Hugging Face directory even with `SKIP_PREPARE=1`.
+Use BF16 on MI300X/MI308X (gfx94x). The checkpoint-aligned FP8 recipe requires OCP E4M3,
+not the native FNUZ format of these GPUs.
 
 **[DSV4-Flash BF16 and FP8 pretraining](fp8_pretrain/README.md)**: prepare DAPO-Math-17k and train from random
 initialization on four nodes with eight GPUs each, in BF16 or FP8. The recipe also covers continuing

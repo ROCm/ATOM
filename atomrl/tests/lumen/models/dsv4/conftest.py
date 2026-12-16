@@ -43,8 +43,8 @@ def pg_collection():
 
 
 @pytest.fixture
-def logger(dsv4):
+def logger(dsv4, monkeypatch):
     log = dsv4.training.DSV4IndexerLossLogger
-    log.num_layers, log.values = 1, None
-    yield log
-    log.values = None
+    monkeypatch.setattr(log, "num_layers", 1)
+    monkeypatch.setattr(log, "values", None)
+    return log
