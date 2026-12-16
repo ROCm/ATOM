@@ -235,7 +235,7 @@ impl ConfigValidator {
 
     fn validate_policy(policy: &PolicyConfig) -> ConfigResult<()> {
         match policy {
-            PolicyConfig::Random | PolicyConfig::RoundRobin => {}
+            PolicyConfig::Random | PolicyConfig::RoundRobin | PolicyConfig::DpSession => {}
             PolicyConfig::DpSticky {
                 rebalance_factor: Some(factor),
                 ..
