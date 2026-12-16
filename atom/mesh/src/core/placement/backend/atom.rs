@@ -302,6 +302,7 @@ impl BackendAdapter for AtomAdapter {
         PdProfile {
             flow: PdFlow::PullAfterPrefill,
             owns_worker_request_id: false,
+            prefill_answers_usage: false,
         }
     }
 
