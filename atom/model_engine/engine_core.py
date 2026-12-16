@@ -1526,7 +1526,7 @@ class DPEngineCoreProc(EngineCore):
                     # so they turn READY (reusable, evictable, storable to the
                     # CPU tier) instead of staying COPYING with their pins
                     # (`BlockManager.complete_previous_checkpoint_batch`).
-                    self.scheduler.block_manager.complete_previous_checkpoint_batch()
+                    self._complete_last_checkpoint_copies()
                     blocked = idle_when_blocked and bool(self.scheduler.waiting)
                     if self.has_pending_kv_work() or blocked:
                         # Local RPCs only. Anything that reaches schedule()

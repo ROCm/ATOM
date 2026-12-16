@@ -77,6 +77,9 @@ class _Engine:
     _report_backlog = False
     _idle_when_blocked = False
     _dp_group_hidden_work = False
+    _complete_last_checkpoint_copies = _extract(
+        "EngineCore", "_complete_last_checkpoint_copies"
+    )[0]
 
     def __init__(self, schedule, interval_steps=INTERVAL_STEPS):
         self._schedule = list(schedule)
@@ -286,11 +289,8 @@ def test_an_idle_pass_with_kv_work_completes_the_last_checkpoint_copies():
     a `schedule()` would complete them otherwise, and none runs until the
     next request."""
     calls = []
-    complete, _ = _extract("EngineCore", "_complete_last_checkpoint_copies")
 
     class _Pending(_Engine):
-        _complete_last_checkpoint_copies = complete
-
         def has_pending_kv_work(self):
             return self._state is IDLE
 
@@ -308,22 +308,21 @@ def test_an_idle_pass_with_kv_work_completes_the_last_checkpoint_copies():
     assert calls == ["complete", "drain"] * 2
 
 
-def test_an_engine_without_a_block_manager_completes_nothing():
+@pytest.mark.parametrize("class_name", ["EngineCore", "DPEngineCoreProc"])
+def test_an_engine_without_a_block_manager_completes_nothing(class_name):
     """RapidServe's prefill scheduler has no block manager: the idle pass
-    with KV work pending only drains."""
+    with KV work pending only drains, on both loops (each completes through
+    `_complete_last_checkpoint_copies`)."""
     calls = []
-    complete, _ = _extract("EngineCore", "_complete_last_checkpoint_copies")
 
     class _Pending(_Engine):
-        _complete_last_checkpoint_copies = complete
-
         def has_pending_kv_work(self):
             return self._state is IDLE
 
         def _advance_idle_kv_transfer(self):
             calls.append("drain")
 
-    loop, scope = _extract("EngineCore", "busy_loop")
+    loop, scope = _extract(class_name, "busy_loop")
     engine = _Pending([(0.0, WORK), (1.0, IDLE)])
     engine.scheduler.block_manager = None
     scope["time"].monotonic = engine.now
