@@ -34,6 +34,7 @@ from atom.distributed.dcp_utils import get_dcp_group
 from atom.utils import forward_context
 from atom.utils.region_graph import eager_region
 
+from . import sampled_select
 from .layout import MFMA, NATURAL
 from .rows import IndexCache, IndexRows
 
@@ -184,10 +185,6 @@ def _score_paged(
     sampled=False,
 ):
     """Paged rows, band by band into the plane, each band top-k'd at once."""
-    if sampled:
-        # Imported here: only a sampled prefill step reaches aiter's sampled
-        # top-k.
-        from . import sampled_select
     workspace = rows.workspace
     # Without a workspace (rows cut to the logits budget alone), one band's
     # plane for the call, a short band a prefix of it.

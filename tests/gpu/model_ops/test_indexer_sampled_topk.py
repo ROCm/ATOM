@@ -23,22 +23,29 @@ def _permute_scales(scale):
 
 
 @pytest.mark.parametrize(
-    "ctx,new,taken",
+    "ctx,new,taken,short",
     [
-        (90112, 512, True),
-        (65536, 320, True),
-        (90112, 256, False),
-        (60000, 512, False),
+        (131072, 512, True, False),
+        (130752, 320, True, False),
+        # Half the rows end in the first 2048 columns (fewer than k: -1 tails),
+        # as a fresh prompt batched with a long cached request.
+        (131072, 512, True, True),
+        (131072, 256, False, False),
+        (120000, 512, False, False),
     ],
 )
 @pytest.mark.arch("gfx950")  # gfx950 OPUS layout
-def test_sampled_prefill_topk_keeps_the_one_block_ids(monkeypatch, ctx, new, taken):
+def test_sampled_prefill_topk_keeps_the_one_block_ids(
+    monkeypatch, ctx, new, taken, short
+):
     from atom.model_ops.indexer import sampled_select, score
     from atom.model_ops.indexer.query import quantize_query
 
-    assert sampled_select._STABLE, "aiter's sampled top-k lost its stable mode"
     torch.manual_seed(907)
     dev, heads, page, topk = "cuda", 32, 64, 2048
+    # The builder holds the select's scratch before the memory profile.
+    monkeypatch.setattr(sampled_select, "_held", {})
+    sampled_select.reserve(dev, 262144, topk)
     width = ctx + new
     pages = -(-width // page)
     q = torch.randn(new, heads, 128, device=dev).bfloat16()
@@ -64,9 +71,11 @@ def test_sampled_prefill_topk_keeps_the_one_block_ids(monkeypatch, ctx, new, tak
     table = torch.arange(pages, dtype=torch.int32, device=dev)[None]
     starts = torch.tensor([0, new], dtype=torch.int32, device=dev)
     ends = torch.arange(ctx + 1, width + 1, dtype=torch.int32, device=dev)
+    if short:
+        ends[: new // 2] = 1 + torch.arange(new // 2, device=dev) * 4
     weights = torch.randn(new, heads, dtype=torch.bfloat16, device=dev)
 
-    def select(**switch):
+    def select(stable=True, **switch):
         rows = rows_module.fp4_rows(
             ends,
             width,
@@ -85,7 +94,7 @@ def test_sampled_prefill_topk_keeps_the_one_block_ids(monkeypatch, ctx, new, tak
             rows,
             topk=topk,
             weight_scale=0.125,
-            stable=True,
+            stable=stable,
             out=out,
             **switch,
         )
@@ -105,3 +114,9 @@ def test_sampled_prefill_topk_keeps_the_one_block_ids(monkeypatch, ctx, new, tak
     torch.cuda.synchronize()
     assert calls == ([(new, width)] if taken else [])
     assert torch.equal(got, ref)
+    if short:
+        assert (got[: new // 2, -1] == -1).all()
+    # A prefill that is not stable (TP=1) keeps the one-block kernel.
+    calls.clear()
+    select(stable=False, sampled_topk=True)
+    assert not calls

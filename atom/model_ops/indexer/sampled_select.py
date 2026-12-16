@@ -14,67 +14,77 @@ NaNs (as if above +inf), the sampled selector ranks them last. Index logits
 are finite.
 """
 
-import inspect
 from functools import lru_cache
 
 import torch
-
-try:
-    from aiter.ops.topk import top_k_per_row_prefill_sampled, topk_sampled_supports
-except ImportError:  # an aiter without the sampled kernels
-    top_k_per_row_prefill_sampled = topk_sampled_supports = None
-
-# The smallest band it takes (MI355X, k=2048, causal rows, aiter 479bba3b0):
-# from 320 rows over 64K columns up, the stable sampled select took 0.52-0.84x
-# of the one-block kernel's time; at 256 rows it was 0.92-1.04x up to 96K
-# columns. Narrower bands were not measured. Its time has a floor set by the
-# pitch, so a band must also be full: its row ends summed over rows x width.
-# Over 64K-128K planes and 320-2048 rows, bands at most 0.12 full took
-# 0.79-1.46x (rows all in the first 4K columns: up to 2.0x); from 0.23 full,
-# 0.52-1.11x, the top end on a 64K plane of 320-512 rows, a quarter to three
-# quarters of them short.
-MIN_ROWS = 320
-MIN_WIDTH = 65536
-MIN_FILL = 0.2
-
-# The stable emit needs aiter's `stable` sampled mode; an aiter without it
-# keeps the one-block kernel.
-_STABLE = (
-    top_k_per_row_prefill_sampled is not None
-    and "stable" in inspect.signature(top_k_per_row_prefill_sampled).parameters
+from aiter.ops.topk import (
+    top_k_per_row_prefill_sampled,
+    topk_sampled_supports,
+    topk_sampled_workspace_size,
 )
 
-_zero_starts: dict[torch.device, torch.Tensor] = {}
+from atom.utils.tbo.ubatching import tbo_active
+
+# The bands it takes (MI355X, k=2048, aiter 641abec0c, 200 shapes: planes of
+# 64K-256K columns, 320-2048 rows, rows ending at a share of the plane or partly
+# short): from a 128K plane and 0.6 full -- the rows' ends summed over rows x
+# width -- the stable sampled select took 0.53-0.89x of the one-block kernel's
+# time. On 64K-96K planes, or emptier bands, it took up to 1.6x; its time has a
+# floor set by the pitch.
+MIN_ROWS = 320
+MIN_WIDTH = 131072
+MIN_FILL = 0.6
+# The tallest band it takes: what the scratch below is held for. Taller bands
+# keep the one-block kernel (a DCP8 prefill of 16384 tokens gives each rank
+# 2048 rows).
+MAX_ROWS = 2048
+
+# Per device, held from before the memory profile (which runs no indexer
+# top-k): zero row starts and aiter's scratch for MAX_ROWS rows.
+_held: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def reserve(device, max_width: int, k: int) -> None:
+    """Hold the zero row starts and aiter's scratch for a band of MAX_ROWS rows
+    over a plane up to `max_width` columns (the attention builder calls it with
+    its other step buffers). A band needing more scratch keeps the one-block
+    kernel. Nothing is held on a GPU the sampled kernels do not serve."""
+    starts = torch.zeros(MAX_ROWS, dtype=torch.int32, device=device)
+    if not topk_sampled_supports(MAX_ROWS, MIN_WIDTH, k, starts.get_device()):
+        return
+    scratch = torch.empty(
+        topk_sampled_workspace_size(MAX_ROWS, max_width, k),
+        dtype=torch.uint8,
+        device=device,
+    )
+    _held[starts.device] = starts, scratch
 
 
 @lru_cache(maxsize=1024)
-def _supports(rows: int, pitch: int, k: int, device: int) -> bool:
-    return bool(topk_sampled_supports(rows, pitch, k, device))
-
-
-def takes(scores: torch.Tensor, k: int, fill: float | None = None) -> bool:
-    """Whether `stable_sampled_topk` serves this band: tall, wide, full
-    (`fill`, when known), a shape the sampled kernels take, and eager (DSA
-    prefill indexing runs eager; the sampled path was not validated under
-    graph capture)."""
-    rows, width = scores.shape
+def _supports(rows: int, pitch: int, k: int, device: int, scratch: int) -> bool:
     return (
-        _STABLE
-        and rows >= MIN_ROWS
-        and width >= MIN_WIDTH
-        and (fill is None or fill >= MIN_FILL)
-        and not torch.cuda.is_current_stream_capturing()
-        and _supports(rows, scores.stride(0), k, scores.get_device())
+        bool(topk_sampled_supports(rows, pitch, k, device))
+        and topk_sampled_workspace_size(rows, pitch, k) <= scratch
     )
 
 
-def _starts(rows: int, device: torch.device) -> torch.Tensor:
-    zeros = _zero_starts.get(device)
-    if zeros is None or zeros.numel() < rows:
-        zeros = _zero_starts[device] = torch.zeros(
-            max(rows, 4096), dtype=torch.int32, device=device
-        )
-    return zeros[:rows]
+def takes(scores: torch.Tensor, k: int, fill: float | None = None) -> bool:
+    """Whether `stable_sampled_topk` serves this band: tall (up to the
+    MAX_ROWS the scratch is held for), wide, full (`fill`, when known), a shape
+    the sampled kernels take within that scratch, eager (DSA prefill indexing
+    runs eager; the sampled path was not validated under graph capture), and
+    outside TBO, whose two ubatch threads would share the one scratch."""
+    rows, width = scores.shape
+    held = _held.get(scores.device)
+    return (
+        MIN_ROWS <= rows <= MAX_ROWS
+        and width >= MIN_WIDTH
+        and (fill is None or fill >= MIN_FILL)
+        and held is not None
+        and not torch.cuda.is_current_stream_capturing()
+        and not tbo_active()
+        and _supports(rows, scores.stride(0), k, scores.get_device(), held[1].numel())
+    )
 
 
 def stable_sampled_topk(scores, row_ends, out, k):
@@ -82,9 +92,10 @@ def stable_sampled_topk(scores, row_ends, out, k):
     column, ascending, -1 past a short row -- `top_k_per_row_decode(next_n=1,
     stable=True)`'s ids. `takes(scores, k)` first."""
     rows = scores.shape[0]
+    starts, scratch = _held[scores.device]
     top_k_per_row_prefill_sampled(
         scores,
-        _starts(rows, scores.device),
+        starts[:rows],
         row_ends,
         out,
         None,
@@ -92,6 +103,7 @@ def stable_sampled_topk(scores, row_ends, out, k):
         scores.stride(0),
         1,
         k=k,
+        workspace=scratch,
         ragged=True,
         stable=True,
     )

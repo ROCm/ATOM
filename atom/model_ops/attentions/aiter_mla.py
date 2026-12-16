@@ -84,6 +84,7 @@ from atom.model_ops.indexer import (
     fp4_rows,
     fp8_rows,
     packed_concat_rows,
+    sampled_select,
 )
 from atom.model_ops.indexer.layout import MFMA, fp4_scale_byte
 from atom.model_ops.indexer.schedule import any_layer_skips_index_topk
@@ -792,6 +793,13 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 **i32_kwargs,
             )
         if self._indexer_fp4:
+            # What the sampled prefill top-k uses, held before the memory
+            # profile like the step buffers here.
+            sampled_select.reserve(
+                self.device,
+                int(aligned_spans(self.model_runner.config.max_model_len)),
+                self.index_topk,
+            )
             # The FP4 prefill's rows grouped by request -- under PCP the rows
             # this rank owns, the padding rows one more group.
             mla_metadata["index_query_start_loc"] = CpuGpuBuffer(
@@ -3506,15 +3514,17 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         )
         # How full each band is, off the host bounds just uploaded: the top-k
         # keeps a band of short rows in a wide plane on the one-block kernel
-        # (`sampled_select.takes`).
-        host = var[f"{prefix}index_row_ends"].np[:rows]
-        attn_metadata.index_rows = index_rows._replace(
-            band_fills=tuple(
-                int(host[first:end].sum(dtype=np.int64))
-                / ((end - first) * index_rows.width)
-                for first, end in index_rows.bands
+        # (`sampled_select.takes`). A narrower plane never takes it.
+        if index_rows.width >= sampled_select.MIN_WIDTH:
+            host = var[f"{prefix}index_row_ends"].np[:rows]
+            index_rows = index_rows._replace(
+                band_fills=tuple(
+                    int(host[first:end].sum(dtype=np.int64))
+                    / ((end - first) * index_rows.width)
+                    for first, end in index_rows.bands
+                )
             )
-        )
+        attn_metadata.index_rows = index_rows
 
     def _prefill_fp4_rows(
         self,
