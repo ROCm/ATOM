@@ -136,6 +136,10 @@ def _correction_count(key: str, metrics: dict[str, float]) -> float:
     return metrics.get("rollout_corr/_tokens", 1.0)
 
 
+# Reduced over the whole rollout when computed, so identical on every rank.
+_GLOBAL_STEP_METRICS = frozenset({"actor/reward_kl_penalty"})
+
+
 class _StepMetrics:
     """Collect correction moments and reduce the non-Ray training step."""
 
@@ -177,7 +181,8 @@ class _StepMetrics:
         )
         # Share row counts and the new-key flag with entropy's existing SUM.
         # A missing key requires no rediscovery; zero presence suppresses it.
-        new_keys = metrics.keys() - {"entropy"} - set(self.keys)
+        # Pooling an already global value could only perturb it.
+        new_keys = metrics.keys() - {"entropy", *_GLOBAL_STEP_METRICS} - set(self.keys)
         state = torch.tensor(
             [entropy_sum, entropy_tokens, bool(new_keys), active],
             dtype=torch.float64,
@@ -214,7 +219,6 @@ class _StepMetrics:
                 "seq/mean_response_len",
                 "reward/mean",
                 "reward/accuracy",
-                "actor/reward_kl_penalty",
             ):
                 weight = rows
             elif key.startswith(("critic/score/", "critic/rewards/")):

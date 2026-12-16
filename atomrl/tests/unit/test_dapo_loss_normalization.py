@@ -61,16 +61,19 @@ def test_both_engines_route_through_the_shared_reduction():
     The bug existed because each engine had its own inline reduction and they
     disagreed. If a future edit inlines one again, this fails.
 
-    The worker and Megatron engine share the same reduction helper.
+    The worker and Megatron engine share the same reduction helper; Megatron
+    reaches it through _reported_row_loss, as its pipeline paths do.
     """
     import inspect
 
     from atomrl.engine.training import megatron_base_engine
     from atomrl.workers import actor_worker
 
-    for mod, fn in (
-        (megatron_base_engine, "engine_update_policy"),
-        (actor_worker, "update_policy"),
+    helper = inspect.getsource(megatron_base_engine._reported_row_loss)
+    assert "reduce_reported_loss" in helper
+    for mod, fn, reduction in (
+        (megatron_base_engine, "engine_update_policy", "_reported_row_loss"),
+        (actor_worker, "update_policy", "reduce_reported_loss"),
     ):
         cls = next(
             o
@@ -78,7 +81,7 @@ def test_both_engines_route_through_the_shared_reduction():
             if hasattr(o, fn) and o.__module__ == mod.__name__
         )
         src = inspect.getsource(getattr(cls, fn))
-        assert "reduce_reported_loss" in src, f"{mod.__name__}.{fn} bypasses it"
+        assert reduction in src, f"{mod.__name__}.{fn} bypasses it"
         # SFT is the one branch that legitimately averages (see the test below);
         # drop it, and nothing that remains may divide by a unit count.
         rl = re.sub(
@@ -287,3 +290,60 @@ def test_reported_row_loss_retains_local_denominators():
         assert _reported_row_loss(0.0, 0, algorithm, 0, "token-mean") == 0.0
     assert _reported_row_loss(4.0, 2, "grpo", None, "seq-mean-token-sum") == 4.0
     assert _reported_row_loss(4.0, 2, "ppo", 3, "token-mean") == 2.0
+
+
+@pytest.mark.parametrize(
+    "algorithm,batch_num_tokens", [("ppo", None), ("grpo", None), ("dapo", 2)]
+)
+def test_dense_megatron_reports_like_the_pipeline(
+    monkeypatch, algorithm, batch_num_tokens
+):
+    # Dense pp=1 cp=1 native runs train through the base engine's row loop.
+    from types import MethodType, SimpleNamespace
+
+    from atomrl.core.protocol import DataProto
+    from atomrl.engine.training.megatron_base_engine import MegatronBaseEngine
+
+    to = torch.Tensor.to
+
+    def on_cpu(t, *args, **kwargs):
+        if args and args[0] == "cuda":
+            return t
+        return to(t, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", on_cpu)
+    value = torch.tensor(0.0, requires_grad=True)
+    engine = SimpleNamespace(
+        _requantize_fp8_weights=lambda: None,
+        get_data_parallel_size=lambda: 1,
+        module=SimpleNamespace(train=lambda: None),
+        _ddp=SimpleNamespace(zero_grad_buffer=lambda: None),
+        optimizer=SimpleNamespace(zero_grad=lambda: None),
+        _real_block=lambda am: (0, 2),
+        _dynamic_batch=False,
+        _forward_logits=lambda ids, model, upcast: value.expand(2, 1),
+        _token_logprob_train=lambda logits, ids, **kwargs: (logits, None),
+        _optimizer_step=lambda: 0.0,
+        _sched_step=lambda: 0.0,
+    )
+    engine._row_policy_loss = MethodType(MegatronBaseEngine._row_policy_loss, engine)
+    batch = DataProto(
+        tensors={
+            "input_ids": torch.ones(2, 2, dtype=torch.long),
+            "advantages": torch.ones(2),
+            "response_mask": torch.ones(2, 1),
+            "old_log_probs": torch.zeros(2, 1),
+        },
+        meta={
+            "algorithm": algorithm,
+            "dp_size": 1,
+            "global_batch_size": 2,
+            "batch_num_tokens": batch_num_tokens,
+        },
+    )
+    metrics = MegatronBaseEngine.engine_update_policy(engine, batch)
+    # Each row's objective is -1 over its own token, or -1/2 over the batch's two.
+    assert value.grad.item() == pytest.approx(
+        -2.0 if batch_num_tokens is None else -1.0
+    )
+    assert metrics["loss"] == pytest.approx(-1.0)

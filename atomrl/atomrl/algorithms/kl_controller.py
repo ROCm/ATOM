@@ -189,10 +189,9 @@ def apply_kl_penalty(
         ]
     )
     batch_size = old_log_probs.shape[0]
-    if batch.meta.get("balanced_data_parallel") and isinstance(
-        kl_ctrl, AdaptiveKLController
-    ):
-        # Advance each replica once by the full rollout, including empty responses.
+    if batch.meta.get("balanced_data_parallel"):
+        # Every rank reports the KL of the full rollout, whatever the
+        # controller, and an adaptive one advances once by all its responses.
         batch_size = batch.meta["global_batch_size"]
         kl_sums = kl_sums.double()
         torch.distributed.all_reduce(kl_sums)

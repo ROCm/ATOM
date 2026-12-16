@@ -1364,7 +1364,6 @@ def _distributed_rollout_metrics_worker(rank, init_method):
         dist.destroy_process_group()
 
 
-@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
 def test_distributed_rollout_metrics_allow_missing_ess(tmp_path) -> None:
     torch.multiprocessing.spawn(
         _distributed_rollout_metrics_worker,
@@ -1746,7 +1745,6 @@ def _non_ray_publication_worker(rank, init_method, reject, lengths, group_size):
         dist.destroy_process_group()
 
 
-@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
 @pytest.mark.parametrize(
     "lengths, reject, group_size",
     [
@@ -2091,6 +2089,95 @@ def test_ranks_reduce_metrics_that_only_some_of_them_report(tmp_path):
     )
 
 
+def _sharded_reward_kl_worker(rank, init_method):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from atomrl.algorithms.kl_controller import FixedKLController, apply_kl_penalty
+    from atomrl.core.protocol import DataProto
+
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=2,
+        init_method=init_method,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        # Rank 0 keeps one of two responses, with KL 1; rank 1 keeps four with KL 0.
+        mask = torch.tensor([[1.0], [0.0]]) if rank == 0 else torch.ones(4, 1)
+        batch = DataProto(
+            tensors={
+                "response_mask": mask,
+                "old_log_probs": torch.full_like(mask, float(rank == 0)),
+                "ref_log_probs": torch.zeros_like(mask),
+                "rewards": torch.zeros(len(mask)),
+            },
+            meta={"balanced_data_parallel": True, "global_batch_size": 6},
+        )
+        _, metrics = apply_kl_penalty(batch, FixedKLController(0.1), "kl")
+        assert metrics["actor/reward_kl_penalty"] == 0.2
+        # Pooling by rows (2 and 4) would give 0.20000000000000004.
+        rl_trainer._StepMetrics(True, torch.device("cpu")).reduce(
+            metrics, 0.0, 0.0, generation_lengths=mask[:, 0].int().tolist()
+        )
+        assert metrics["actor/reward_kl_penalty"] == 0.2
+    finally:
+        dist.destroy_process_group()
+
+
+def test_fixed_kl_controller_reports_the_rollout_reward_kl(tmp_path):
+    torch.multiprocessing.spawn(
+        _sharded_reward_kl_worker,
+        args=((tmp_path / "kl").as_uri(),),
+        nprocs=2,
+        join=True,
+    )
+
+
+def _sparse_whitening_worker(rank, init_method, lengths):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from atomrl.algorithms.advantage_estimators import (
+        compute_reinforce_plus_plus_advantage,
+    )
+    from atomrl.core.config import AtomRLConfig
+    from atomrl.core.protocol import DataProto
+
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=2,
+        init_method=init_method,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        mask = torch.arange(2) < torch.tensor(lengths[2 * rank : 2 * rank + 2])[:, None]
+        batch = DataProto(
+            tensors={"response_mask": mask, "rewards": torch.full((2,), 3.0)},
+            meta={"balanced_data_parallel": True, "global_batch_size": 4},
+        )
+        advantages = compute_reinforce_plus_plus_advantage(batch, AtomRLConfig())[
+            "advantages"
+        ]
+        # Under two valid tokens in the whole rollout there is no variance:
+        # the returns pass through instead of becoming NaN.
+        torch.testing.assert_close(advantages, mask.float() * 3.0)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("lengths", [[1, 0, 0, 0], [0, 0, 0, 0]])
+def test_sharded_whitening_leaves_a_single_token_unscaled(tmp_path, lengths):
+    torch.multiprocessing.spawn(
+        _sparse_whitening_worker,
+        args=((tmp_path / "whiten").as_uri(), lengths),
+        nprocs=2,
+        join=True,
+    )
+
+
 def _check_balanced_statistics(rank, init_method, level, balance):
     from datetime import timedelta
 
@@ -2190,7 +2277,6 @@ def _check_balanced_statistics(rank, init_method, level, balance):
         dist.destroy_process_group()
 
 
-@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
 @pytest.mark.parametrize("balance", [True, False])
 @pytest.mark.parametrize("level", ["token", "sequence"])
 def test_balanced_shards_match_unsharded_training_statistics(tmp_path, level, balance):
@@ -2369,7 +2455,6 @@ def _balanced_group_worker(rank, init_method, estimator, balance, rows):
         dist.destroy_process_group()
 
 
-@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
 @pytest.mark.parametrize(
     "estimator,balance,rows",
     [

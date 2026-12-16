@@ -1082,10 +1082,11 @@ class MegatronBaseEngine(BaseEngine):
         grad_norm = self._optimizer_step()
         lr = self._sched_step()
         metrics = {
-            # ``loss_accum`` is the sum over rows, each already globally
-            # normalized by agg_loss. See reduce_reported_loss for why this must
-            # not be divided by the row count.
-            "loss": reduce_reported_loss(loss_accum),
+            # Sum rows normalized by the batch's tokens, average rows normalized
+            # on their own, as the pipeline paths report.
+            "loss": _reported_row_loss(
+                loss_accum, n_rows, algo_name, bnt, loss_agg_mode
+            ),
             "lr": lr,
             "grad_norm": grad_norm,
         }
