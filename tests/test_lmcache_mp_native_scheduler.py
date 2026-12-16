@@ -1474,3 +1474,33 @@ def test_held_decode_saves_never_pin_their_requests(monkeypatch):
     assert scheduler.should_defer_free(second) is True  # in flight
     scheduler.release_stalled_save(second)
     assert "2" in scheduler._save_tracker
+
+
+def test_dropping_a_held_save_cleans_up_only_its_own_lifecycle(monkeypatch):
+    """Preempting a holder whose earlier save failed drops its retry record
+    with the held save; releasing a stale request object leaves the tracker
+    entry of a newer request under the same id alone."""
+    monkeypatch.setenv("OFFLOAD_MP_DEFER_DECODE_SAVE", "1")
+    scheduler, checkpoints, _ = make_scheduler(monkeypatch)
+    seq = sequence(request_id=1, count=24, computed=16)
+    checkpoint(scheduler, checkpoints, seq, 16)
+    scheduler.update_state_after_alloc(seq)
+    seq.status = SequenceStatus.RUNNING
+    [request] = scheduler.build_connector_meta().requests  # a prefill save
+    terminal(scheduler, request.save_operation, succeeded=False)
+    assert scheduler._failed_save_retries["1"][0] is seq
+    seq.num_cached_tokens = 24  # decoding now: its save is held
+    assert scheduler.build_connector_meta().requests == []
+    assert scheduler.should_defer_free(seq) is False
+
+    seq.status = SequenceStatus.WAITING  # as `Scheduler.preempt`
+    scheduler.release_stalled_save(seq)
+    assert "1" not in scheduler._save_tracker
+    assert "1" not in scheduler._failed_save_retries
+
+    newer = sequence(request_id=1, count=16, computed=16, token_offset=100)
+    checkpoint(scheduler, checkpoints, newer, 16)
+    scheduler.update_state_after_alloc(newer)  # the same id, a new request
+    seq.num_cached_tokens = 24
+    scheduler.release_stalled_save(seq)  # the stale object again
+    assert scheduler._save_tracker["1"][0] is newer

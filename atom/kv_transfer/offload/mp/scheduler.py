@@ -56,6 +56,10 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
     # `note_scheduled_tokens`). A subclass whose save reads more than the
     # PAGE blocks that forward writes turns it off.
     _supports_same_step_save = True
+    # OFFLOAD_MP_DEFER_DECODE_SAVE needs ATOM's own `Sequence` (its status and
+    # leave reason); decided once in `__init__`, off for stand-ins without it.
+    _supports_defer_decode_save = True
+    _hold_decode_saves = False
 
     def __init__(
         self, config: Any, *, checkpoint_spec: Any = None, images: bool = True
@@ -127,6 +131,15 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
         self._step_compute_end: dict[str, int] = {}
         # sids whose save frontier this step's forward extended.
         self._step_extended: set[str] = set()
+        self._hold_decode_saves = bool(
+            envs.OFFLOAD_MP_DEFER_DECODE_SAVE and self._supports_defer_decode_save
+        )
+        if envs.OFFLOAD_MP_DEFER_DECODE_SAVE and not self._hold_decode_saves:
+            logger.info(
+                "LMCache MP: OFFLOAD_MP_DEFER_DECODE_SAVE is off for %s (its "
+                "requests are not ATOM sequences)",
+                type(self).__name__,
+            )
         if envs.OFFLOAD_MP_SAVE_SAME_STEP and not self._same_step_save:
             logger.info(
                 "LMCache MP same-step saves are off for %s (pipeline parallel "
@@ -260,9 +273,9 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
 
     def _holds(self, seq: Any, status: Any) -> bool:
         """Whether the save loop holds back `seq`'s save while it is in `status`."""
-        return bool(
-            envs.OFFLOAD_MP_DEFER_DECODE_SAVE
-            and getattr(seq, "status", None) == status
+        return (
+            self._hold_decode_saves
+            and seq.status == status
             # Held only once earlier forwards computed the prompt: a same-step
             # save of the last chunk that goes out in its own step is not.
             and super()._save_computed_tokens(seq) >= int(seq.num_prompt_tokens)
@@ -274,12 +287,9 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
         source-safe."""
         return (
             self._holds(seq, status)
-            and not getattr(seq, "leave_reason", "")
+            and not seq.leave_reason
             and not self._has_active_load(seq)
-            and not any(
-                owner is seq
-                for owner in self.__dict__.get("_save_operation_owner", {}).values()
-            )
+            and not any(owner is seq for owner in self._save_operation_owner.values())
         )
 
     def should_defer_free(self, seq: Any) -> bool:

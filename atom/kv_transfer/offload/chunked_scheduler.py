@@ -761,8 +761,9 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         return True
 
     def _defer_decode_save(self, seq) -> bool:
-        """Whether a request whose prompt is computed holds its save back for
-        now; a tier that does emits it once the request finishes (late save)."""
+        """Whether a request holds its save back for now (it decides when the
+        prompt counts as computed); a tier that does emits it once the request
+        finishes (late save)."""
         return False
 
     def _new_load_operation(self, seq) -> LoadOperationId:
@@ -1051,7 +1052,7 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
             aligned = self._save_frontier(seq)
             if aligned <= saved:
                 continue
-            if is_last_prefill and self._defer_decode_save(seq):
+            if self._defer_decode_save(seq):
                 continue
             logger.debug(
                 "[OFFLOAD-SAVE-EMIT] seq=%s computed=%d num_prompt=%d aligned=%d saved=%d",

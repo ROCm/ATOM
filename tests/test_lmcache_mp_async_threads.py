@@ -672,11 +672,11 @@ def test_idle_build_does_not_reuse_the_previous_steps_note():
     assert _saves(sched.build_connector_meta()) == []
 
 
-def test_deferred_decode_save_leaves_a_same_step_prefill_save_alone(monkeypatch):
+def test_deferred_decode_save_leaves_a_same_step_prefill_save_alone():
     """`OFFLOAD_MP_DEFER_DECODE_SAVE` holds the save of a request whose prompt
     earlier forwards computed, not the same-step save of its last chunk."""
-    monkeypatch.setenv("OFFLOAD_MP_DEFER_DECODE_SAVE", "1")
     sched = _same_step_scheduler()
+    sched._hold_decode_saves = True  # what `__init__` sets with the switch on
     seq = _prefill_seq()
     seq.status = SequenceStatus.RUNNING
     sched.update_state_after_alloc(seq)
@@ -694,7 +694,7 @@ def test_deferred_decode_save_leaves_a_same_step_prefill_save_alone(monkeypatch)
     assert sched._perf_counters["save_deferred_steps"] == 1
 
 
-def test_a_held_decode_save_never_blocks_preemption(monkeypatch):
+def test_a_held_decode_save_never_blocks_preemption():
     """A request holding its save (`OFFLOAD_MP_DEFER_DECODE_SAVE`) whose next
     decode needs a block the pool lacks is preempted, not refused every step
     (an engine hang); the held save goes with its blocks."""
@@ -705,9 +705,9 @@ def test_a_held_decode_save_never_blocks_preemption(monkeypatch):
     from atom.model_engine.scheduler import Scheduler
     from atom.model_engine.sequence import Sequence
 
-    monkeypatch.setenv("OFFLOAD_MP_DEFER_DECODE_SAVE", "1")
     mp = _same_step_scheduler()
     mp._same_step_save = False
+    mp._hold_decode_saves = True  # what `__init__` sets with the switch on
     shell = mp_connector.LMCacheMPConnectorScheduler.__new__(
         mp_connector.LMCacheMPConnectorScheduler
     )
