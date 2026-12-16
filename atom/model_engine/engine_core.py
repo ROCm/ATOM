@@ -43,7 +43,7 @@ from atom.model_engine.sequence import (
     new_block_table,
 )
 from atom.model_engine.state_runtime import StateRuntime
-from atom.observability import tracing
+from atom.observability import req_trace, tracing
 from atom.structured_output import is_structured
 from atom.utils import (
     engine_process_name,
@@ -359,6 +359,10 @@ class EngineCore:
         # KV cache allocated, graphs captured, BlockPool built: everything this
         # process holds for its lifetime exists, and the next thing is traffic.
         tracing.initialize()
+        req_trace.set_context(
+            dp=getattr(config.parallel_config, "data_parallel_rank", 0) or 0,
+            pp=getattr(config.parallel_config, "pipeline_parallel_rank", 0) or 0,
+        )
         self._freeze_after_startup()
 
         self._send_ready_signal()
@@ -828,6 +832,13 @@ class EngineCore:
             fwd_out = self.runner_mgr.call_func(
                 "forward", scheduled_batch, wait_out=True
             )
+            if req_trace.ON:
+                req_trace.step(
+                    scheduled_batch,
+                    fwd_start,
+                    waiting=len(self.scheduler.waiting),
+                    running=len(self.scheduler.running),
+                )
             for hook in self.step_hooks:
                 hook.on_forward_done(time.monotonic() - fwd_start)
             if (
@@ -1183,6 +1194,9 @@ class EngineCore:
                     if request_type == EngineCoreRequestType.ADD:
                         attach_shipped_chains(reqs, *chains)
                         tracing.enqueue_many(reqs, received_at=received_at)
+                        if req_trace.ON:
+                            for req in reqs:
+                                req_trace.ev(req, "recv")
                         for req in reqs:
                             SchedulerMetrics.enqueue(req, received_at=received_at)
                         req_ids = [req.id for req in reqs]

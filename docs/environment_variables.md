@@ -13,6 +13,14 @@ The standard `OTEL_SERVICE_NAME` and `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`
 variables configure service identity and delivery. See [tracing setup and
 limitations](observability/README.md).
 
+## Request stage trace
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| **ATOM_REQ_TRACE** | bool | false | `1` writes one JSON line per request stage event (queued, scheduled, deferred and why, KV wait / landed, prefill done, first token, finish, P/D transfer) from every engine process. Off installs nothing. Read at import; restart to change. See [request stage trace](observability/req_trace.md). |
+| **ATOM_REQ_TRACE_DIR** | str | `/tmp/atom_req_trace` | Directory of the `req_<pid>.jsonl` files. |
+| **ATOM_REQ_TRACE_FLUSH_S** | float | `2` | Seconds between writes of the buffered records (also written at exit). |
+
 ## DeepSeek FP4 index scoring
 
 | Variable | Type | Default | Description |

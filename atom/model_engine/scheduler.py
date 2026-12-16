@@ -70,7 +70,7 @@ from atom.model_engine.state_runtime import (
     StateMaintenanceOps,
     StateRuntime,
 )
-from atom.observability import tracing
+from atom.observability import req_trace, tracing
 from atom.sampling_params import RequiredChannel
 from atom.structured_output import StructuredRequest, is_structured
 from atom.utils import envs, get_hf_text_config
@@ -2354,6 +2354,7 @@ class Scheduler:
         if self.caps_handoff_output:
             self._cap_handoff_output(seq)
         tracing.enqueue(seq)
+        req_trace.ev(seq, "queued")
         self.metrics.enqueue(seq)
         self._warn_if_unschedulable(seq)
         self._register_connector_admission(seq)
@@ -2363,6 +2364,7 @@ class Scheduler:
     def extend(self, seqs: list[Sequence]):
         tracing.enqueue_many(seqs)
         for seq in seqs:
+            req_trace.ev(seq, "queued")
             if self.caps_handoff_output:
                 self._cap_handoff_output(seq)
             self.metrics.enqueue(seq)
@@ -3086,6 +3088,7 @@ class Scheduler:
                     head.id in self._early_load.entries and self._still_loading(head)
                 ):
                     if prefix_bypass_left == 0:
+                        req_trace.defer(head, "bypass_limit")
                         break
                     prefix_bypass_left -= 1
             seq = self.waiting.popleft()
@@ -3108,6 +3111,7 @@ class Scheduler:
                 continue
 
             if self._held_back(seq):
+                req_trace.defer(seq, "held_back")
                 prefix_waiters.append(seq)  # keeps its place, bounds nothing
                 early_waiting += 1
                 continue
@@ -3133,10 +3137,12 @@ class Scheduler:
                 continue
 
             if len(self.running) >= self.max_num_seqs:
+                req_trace.defer(seq, "running_full")
                 self.waiting.appendleft(seq)
                 break
 
             if seq.id in self._early_load.entries and self._still_loading(seq):
+                req_trace.defer(seq, "early_load")
                 # Its early load is in flight: nothing to prefill yet. Keep its
                 # place in line (the tail would let later arrivals pass it once
                 # it lands) and let the requests behind it go first.
@@ -3147,11 +3153,13 @@ class Scheduler:
             # Its prefix is still being copied in from another rank's pool:
             # admitting it now would recompute what is about to land.
             if self.block_manager.shared_prefix_pending(seq):
+                req_trace.defer(seq, "shared_prefix")
                 prefix_waiters.append(seq)
                 continue
 
             admission_ready = getattr(self.kv_connector, "admission_ready", None)
             if callable(admission_ready) and not admission_ready(seq):
+                req_trace.defer(seq, "connector_not_ready")
                 # D may reserve a later request first. Unready P requests own no
                 # source blocks and must not block those that already have D space.
                 skipped_waiting_requests.append(seq)
@@ -3180,6 +3188,7 @@ class Scheduler:
                 and self.kv_connector is not None
                 and self.kv_connector.lookup_pending(seq)
             ):
+                req_trace.defer(seq, "lookup_pending")
                 prefix_waiters.append(seq)
                 continue
             needs_remote_load = self._query_connector_prefill_match(
@@ -3261,6 +3270,7 @@ class Scheduler:
                 if chunk is None or self._waits_below_resume(
                     seq, start, chunk, seq.num_cached_tokens
                 ):
+                    req_trace.defer(seq, "resume_budget")
                     self.waiting.appendleft(seq)
                     break
                 self._resume_prefill(seq, start, hit=replayed)
@@ -3298,6 +3308,7 @@ class Scheduler:
                 needs_remote_load
                 and len(self.running) + self._num_parked_remote_kv >= self.max_num_seqs
             ):
+                req_trace.defer(seq, "parked_full")
                 self.waiting.appendleft(seq)
                 break
 
@@ -3308,6 +3319,7 @@ class Scheduler:
             hbm_probe = self._reprobe_after_tier_answer(seq, hbm_probe, probed_tier_kv)
             num_cached_blocks = hbm_probe.num_cached_blocks
             if num_cached_blocks < 0:
+                req_trace.defer(seq, "hbm_probe")
                 self.waiting.appendleft(seq)
                 break
             if (
@@ -3320,6 +3332,7 @@ class Scheduler:
                 # Before the budget and `pd_admission`: a receive that rewrites
                 # part of the hit takes private pages for it.
                 if not self._lower_hbm_hit_for_receive(seq, hbm_probe):
+                    req_trace.defer(seq, "receive_hbm_room")
                     self.waiting.appendleft(seq)
                     break
                 num_cached_blocks = hbm_probe.num_cached_blocks
@@ -3331,6 +3344,7 @@ class Scheduler:
                 # A replay that loads its KV first parks for that load like any
                 # remote load (`needs_remote_load` knew only the state-carrying
                 # hit), so it needs a parked slot too.
+                req_trace.defer(seq, "replay_parked_full")
                 self.waiting.appendleft(seq)
                 break
 
@@ -3381,6 +3395,7 @@ class Scheduler:
                 or (atomic_prefill and chunk < num_new_tokens)
                 or self._waits_below_resume(seq, start, chunk, resume)
             ):
+                req_trace.defer(seq, "prefill_budget")
                 self.waiting.appendleft(seq)
                 break
             # Before the allocation commits the probe's joint boundary: a
@@ -3391,6 +3406,7 @@ class Scheduler:
                     seq, hbm_probe, running=self.running
                 )
                 if not admitted:
+                    req_trace.defer(seq, "pd_admission")
                     self.waiting.appendleft(seq)
                     break
 
@@ -3411,6 +3427,7 @@ class Scheduler:
                 # hit hash moved to a block missing draft rows since the probe.
                 # Return the seq to waiting for a clean recompute once the pool
                 # has room, and stop admitting this pass.
+                req_trace.defer(seq, "alloc_failed")
                 self.waiting.appendleft(seq)
                 break
 
@@ -3426,6 +3443,7 @@ class Scheduler:
                 # remote-load capacity check run before `allocate`.
                 self._decline_lookup_detach(seq)
                 self.block_manager.deallocate(seq)
+                req_trace.defer(seq, "detach_declined")
                 self.waiting.appendleft(seq)
                 break
 
@@ -3447,6 +3465,7 @@ class Scheduler:
                     # clean recompute instead of parking a load into shared
                     # blocks.
                     self._take_back_admission(seq)
+                    req_trace.defer(seq, "state_leg")
                     self.waiting.appendleft(seq)
                     break
                 self._park_for_remote_load(seq, skipped_waiting_requests)
@@ -3488,6 +3507,7 @@ class Scheduler:
                         disowned = self.block_manager.disown_claimed_prefix(seq)
                     if not disowned:
                         self._take_back_admission(seq)
+                        req_trace.defer(seq, "joint_disown")
                         self.waiting.appendleft(seq)
                         break
                     seq.num_cached_tokens = 0
@@ -3546,6 +3566,7 @@ class Scheduler:
             ):
                 # A replayed hit that cannot pass its hit this step waits too.
                 self._take_back_admission(seq)
+                req_trace.defer(seq, "resume_wait")
                 self.waiting.appendleft(seq)
                 break
 
@@ -3563,6 +3584,17 @@ class Scheduler:
             self._commit_calibration_arm()
             self._inflight_prefix_wait.pop(seq.id, None)
 
+        if req_trace.ON and self.waiting:
+            # The loop's own conditions stopped admission: the head waits on them.
+            for reason, stopped in (
+                ("prefill_delayer", not delayer_allows),
+                ("batch_seqs", num_seqs_prefill >= self.max_num_seqs),
+                ("token_budget", num_batched_tokens >= prefill_budget),
+                ("tick_cost", self._tick_cost >= self._tick_cost_limit),
+            ):
+                if stopped:
+                    req_trace.defer(self.waiting[0], reason)
+                    break
         # Admission is complete; decode spends the pages protected above.
         self.block_manager.reserved_decode_blocks = 0
         if skipped_waiting_requests:
@@ -4065,6 +4097,7 @@ class Scheduler:
         prefilled elsewhere and is marked where its receive resolves."""
         seq.prefill_completed = True
         tracing.prefill_complete(seq)
+        req_trace.ev(seq, "prefill_done")
 
     def _finish_rejected_waiting(self, seq: Sequence, reason: str = "aborted") -> None:
         """Finish a waiting request that is aborted, unschedulable or ended by
@@ -4082,6 +4115,7 @@ class Scheduler:
         seq.leave_reason = reason
         seq.multimodal_data = None
         tracing.finish(seq, reason=reason)
+        req_trace.ev(seq, "finish", reason=str(reason))
         self._rejected.append(seq)
         if not has_inflight_load:
             # A lookup can pin CPU KV before HBM allocation succeeds.
@@ -4421,6 +4455,7 @@ class Scheduler:
         # Received suffix blocks and the producer's inherited API hit are not
         # local hits. Record before appending the producer's first output token.
         self._record_cache_reuse(seq)
+        req_trace.ev(seq, "sched_decode")
         seq.status = SequenceStatus.RUNNING
         seq.is_first_decode = True
         first_token_id = (seq.kv_transfer_params or {}).get("first_token_id")
@@ -4842,6 +4877,7 @@ class Scheduler:
         self._note_dp_reuse(seq)
         self._tick_cost += self._chunk_cost(seq.num_cached_tokens, chunk)
         num_batched_tokens += chunk
+        req_trace.ev(seq, "sched_prefill", chunk=chunk, cached=seq.num_cached_tokens)
         seq.status = SequenceStatus.RUNNING
         seq.type = SequenceType.PREFILL
         self.running.append(seq)
@@ -5429,6 +5465,9 @@ class Scheduler:
         skipped_waiting_requests.append(seq)
         seq.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
         self._count_inflight_load(seq)
+        req_trace.ev(
+            seq, "park", parked=self._num_parked_remote_kv, running=len(self.running)
+        )
 
     def _count_inflight_load(self, seq: Sequence) -> None:
         if not getattr(seq, "_counted_as_inflight_load", False):
@@ -6356,6 +6395,7 @@ class Scheduler:
             if num_tokens - seq.num_prompt_tokens >= 1 and seq.first_token_time == 0.0:
                 seq.first_token_time = time.time()
                 tracing.first_token(seq)
+                req_trace.ev(seq, "first_tok")
 
             # Counted here, not from `len(token_ids)` above: `new_tokens` is
             # what reaches RequestOutput, and it differs from the forward's
@@ -6550,6 +6590,7 @@ class Scheduler:
 
     def _mark_finished(self, seq, reason, num_tokens):
         tracing.finish(seq, reason=reason, num_tokens=num_tokens)
+        req_trace.ev(seq, "finish", reason=str(reason), ntok=num_tokens)
         # Set the reason before the connector decides whether to claim the
         # source blocks. This runs exactly once, including early cancellation
         # without sampled output and requests without a stream queue.
@@ -6667,6 +6708,7 @@ class Scheduler:
             return False
 
         logger.debug("KV transfer finished for seq %s, ready for scheduling.", seq.id)
+        req_trace.ev(seq, "kv_landed")
 
         # Hash received prompt blocks into prefix cache so the next turn
         # transfers only the delta. Decode never runs prefill forward, so
@@ -6917,6 +6959,7 @@ class Scheduler:
             logger.debug("Finished recving KV transfer for request %s", req_id)
             if self._finish_aborted_load_cleanup(req_id):
                 continue
+            req_trace.ev_seq_id(req_id, "kv_done")
             if self.pd_admission is not None:
                 self.pd_admission.received(req_id)
             if metrics := getattr(self, "metrics", None):
@@ -6936,6 +6979,7 @@ class Scheduler:
         # They cannot be confused: a KV load is refused for any sequence with a
         # per-request cache, and a state load exists only for such a sequence.
         for req_id in kv_connector_output.finished_loading or ():
+            req_trace.ev_seq_id(req_id, "tier_done")
             if metrics := getattr(self, "metrics", None):
                 metrics.finish_kv_wait(req_id, succeeded=False)
             assert is_offload, "Only offload connector should update loading KV status"
@@ -6981,6 +7025,7 @@ class Scheduler:
                 self.kv_connector.is_producer
             ), "Only producer should free blocks after sending KV"
             logger.debug("Finished sending KV transfer for request %s", req_id)
+            req_trace.ev_seq_id(req_id, "send_done")
             # Before asking, not after: the release below queries the connector.
             self._connector_send_finished(req_id)
             seq = self._deferred_sequence(req_id)
@@ -7224,12 +7269,14 @@ class PrefillScheduler:
 
     def add(self, seq: Sequence):
         tracing.enqueue(seq)
+        req_trace.ev(seq, "queued")
         self.metrics.enqueue(seq)
         self.waiting.append(seq)
 
     def extend(self, seqs: list):
         tracing.enqueue_many(seqs)
         for seq in seqs:
+            req_trace.ev(seq, "queued")
             self.metrics.enqueue(seq)
         self.waiting.extend(seqs)
 

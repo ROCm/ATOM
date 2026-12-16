@@ -219,6 +219,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_ENABLE_OTEL_TRACE": lambda: os.getenv("ATOM_ENABLE_OTEL_TRACE", "0").lower()
     in {"1", "true"},
     "ATOM_TRACE_VERSION": lambda: os.getenv("ATOM_TRACE_VERSION", "unknown"),
+    # Per-request stage timestamps (atom/observability/req_trace.py): off by
+    # default, and nothing is installed when off.
+    "ATOM_REQ_TRACE": lambda: os.getenv("ATOM_REQ_TRACE", "0") == "1",
+    "ATOM_REQ_TRACE_DIR": lambda: os.getenv(
+        "ATOM_REQ_TRACE_DIR", "/tmp/atom_req_trace"
+    ),
+    "ATOM_REQ_TRACE_FLUSH_S": lambda: float(os.getenv("ATOM_REQ_TRACE_FLUSH_S", "2")),
     # Opt-in single-HCA engine pool: "auto" or explicit comma-separated HCAs.
     "ATOM_MOONCAKE_MATCHED_RAILS": lambda: os.getenv("ATOM_MOONCAKE_MATCHED_RAILS", ""),
     # Mooncake HCAs this server's engines register on, comma-separated. Unset =

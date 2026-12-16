@@ -28,7 +28,7 @@ from atom.model_engine.engine_core import (
     yield_gil,
 )
 from atom.model_engine.scheduler import ScheduledBatch
-from atom.observability import tracing
+from atom.observability import req_trace, tracing
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -231,7 +231,16 @@ class PPEngineCoreProc(EngineCore):
             self.pp_transport.send_metadata(scheduled_batch)
             tracing.record_forward(scheduled_batch, seqs)
             self.scheduler.metrics.record_forward(scheduled_batch, seqs)
+            fwd_start = time.monotonic()
             self.runner_mgr.call_func("forward", scheduled_batch, wait_out=True)
+            if req_trace.ON:
+                req_trace.step(
+                    scheduled_batch,
+                    fwd_start,
+                    waiting=len(self.scheduler.waiting),
+                    running=len(self.scheduler.running),
+                    inflight=len(self._in_flight),
+                )
             self.scheduler.mark_pp_inflight(scheduled_batch)
             self._in_flight.append((scheduled_batch, seqs, needs_output))
             launched += 1

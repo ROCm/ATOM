@@ -28,6 +28,7 @@ from atom.kv_transfer.disaggregation.pd_producer import (
     producer_chunked_transfer,
 )
 from atom.kv_transfer.disaggregation.staging_config import minimax_page_staging
+from atom.observability import req_trace
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -494,6 +495,7 @@ def _connector_class():
             self._ready.drop(transfer_id)
 
         def _mark_done_sending(self, transfer_id) -> None:
+            req_trace.ev_xfer(transfer_id, "p_sent")
             self._done(transfer_id)
 
     return SendProcessConnector

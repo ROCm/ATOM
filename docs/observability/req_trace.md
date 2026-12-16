@@ -1,0 +1,115 @@
+# Request stage trace (`ATOM_REQ_TRACE`)
+
+One flag tells you where requests spend their time inside the engine: how long
+each request waited in the scheduler queue and why, how long its KV transfer
+took, when it was first scheduled, and how long each forward step ran. Use it
+whenever throughput or TTFT is off and you need to know which stage holds
+requests.
+
+- **Off by default.** With the flag off every hook is a no-op function bound at
+  import: nothing is installed, no file is opened, no thread runs.
+- **Timestamps only.** No hook changes a scheduling decision. A hook that fails
+  is swallowed (and counted in `req_trace._state["errors"]`).
+- **Model-agnostic.** The hooks live in the scheduler, the engine cores and the
+  Mooncake P/D connector, not in any model.
+
+## Turning it on
+
+```bash
+export ATOM_REQ_TRACE=1
+export ATOM_REQ_TRACE_DIR=/tmp/atom_req_trace   # default; one file per process
+export ATOM_REQ_TRACE_FLUSH_S=2                 # default write interval
+```
+
+Set it on every P and D server. Each engine process writes
+`$ATOM_REQ_TRACE_DIR/req_<pid>.jsonl` from a background thread (also at exit).
+Collect every node's directory into one place before analysing.
+
+Cost when on: one dict appended to an in-memory deque per event (a few per
+request per stage, one per forward step). JSON encoding and file writes happen
+in the writer thread.
+
+## Record format
+
+One JSON object per line:
+
+| field | meaning |
+|-------|---------|
+| `t` | wall clock, `time.time()` |
+| `pid` | emitting process |
+| `ev` | event name (below) |
+| `seq` | engine sequence id (unique within a process); `null` for KV-worker and step events |
+| `req` | external request id, when the request carries one |
+| `xfer` | P/D `transfer_id`: joins a prefill's records with its decode's |
+| `dp`, `pp` | DP rank and PP stage of the emitting engine core |
+| others | per-event fields |
+
+## Events
+
+| event | where | meaning |
+|-------|-------|---------|
+| `recv` | engine core input thread | the request reached the engine core |
+| `queued` | `Scheduler.add` / `extend` | entered the waiting queue |
+| `defer` (`reason`) | scheduler waiting loop | passed over this pass, and why; written only when the reason changes |
+| `sched_prefill` (`chunk`, `cached`) | scheduler | a prefill chunk scheduled (the first one ends the queue wait) |
+| `park` (`parked`, `running`) | D scheduler | allocated and parked for its remote KV |
+| `kv_done` | D scheduler | the connector reported the receive complete (all workers) |
+| `kv_landed` | D scheduler | the receive was picked up by a scheduling pass |
+| `sched_decode` | D scheduler | first decode scheduled after the receive |
+| `tier_done` | scheduler | an offload-tier load completed |
+| `prefill_done` | scheduler | the prompt's last prefill chunk completed |
+| `first_tok` | scheduler postprocess | first output token |
+| `finish` (`reason`, `ntok`) | scheduler | request finished |
+| `send_done` | P scheduler | the connector reported every KV send done |
+| `d_wreq` (`stage`) | D KV worker | write request queued to a P stage |
+| `p_wreq` (`chunked`) | P KV worker (write listener) | P received D's write request |
+| `p_sent` | P KV worker / send process | every write of the transfer finished |
+| `step` (`dur`, `n_pre`, `tok_pre`, `n_dec`, `tok`, `waiting`, `running`, `inflight`) | engine core (PP head on P) | one forward call and its duration |
+
+Defer reasons: `running_full`, `parked_full`, `replay_parked_full` (seat caps),
+`prefill_budget`, `resume_budget`, `resume_wait`, `token_budget`, `batch_seqs`,
+`tick_cost`, `prefill_delayer`, `bypass_limit` (batch / loop limits),
+`pd_admission`, `connector_not_ready`, `receive_hbm_room`, `hbm_probe`,
+`alloc_failed`, `detach_declined`, `state_leg`, `joint_disown` (KV room and P/D
+admission), `lookup_pending`, `early_load`, `held_back`, `shared_prefix`
+(waiting on a lookup or load). A request queued behind the head is not
+examined in that pass and gets no record; the analyser reports that time as
+`not_reached`.
+
+## Analysing
+
+```bash
+python tools/req_trace/analyze.py /path/to/traces [more dirs] --skip-s 120 --tail-s 30 --top 10
+python tools/req_trace/analyze.py --compare runA_traces runB_traces --skip-s 120
+```
+
+It prints:
+
+1. **Stage tables** for D (decode instance) and P (prefill or local): each stage
+   between two consecutive milestones with n, mean, p50, p90, p99 and `L`,
+   the mean number of requests in that stage (Little's law: total stage time /
+   window). The stage with the largest `L` is where requests accumulate.
+2. **Little's law check** per role: throughput X, mean latency W and L = X*W.
+3. **D admission wait by defer reason**: the queued -> park time split by the
+   reason in force.
+4. **P/D transfer legs** joined by transfer id: D park -> D write request ->
+   P sees it -> P's last write -> D's receive completes.
+5. **Forward steps** per process: duration percentiles, by batch kind (pure
+   decode vs with prefill rows) and by the number of KV receives open on that
+   process during the step, plus the steps slower than twice the median
+   (stalls) and how many of them overlapped a receive or had prefill rows.
+6. **Slowest requests**: per request, every event's offset from its first one.
+
+`--compare` prints the stage means and p90s of two runs side by side.
+
+## Known gaps
+
+- **The router / mesh is not traced.** The time from the client to the engine
+  core (router queueing, the P -> router -> D hand-off) is outside these
+  records. Compare the client's TTFT with D's `recv` -> `first_tok` to bound it.
+- **Clocks.** P and D legs on different nodes compare wall clocks; cross-node
+  legs (`d_wreq -> p_wreq`, `p_sent -> kv_done`) carry the nodes' clock offset.
+- **PP stages.** Only the PP head schedules, so request events come from the
+  head; a non-head stage's step timing is not recorded here.
+- **Step duration** is the engine's forward call. With asynchronous scheduling it
+  is the time the call blocked, not the GPU time.

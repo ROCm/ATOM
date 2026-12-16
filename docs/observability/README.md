@@ -126,3 +126,9 @@ The review fixes after `072ef555` have CPU regression coverage, including PP
 phase accounting, but have not been rerun on a GPU. The MI325 performance
 measurements linked above apply to the earlier measured implementation; they
 are not a performance result for this revision. PP remains GPU-unqualified.
+
+## Request stage trace
+
+For per-request stage timestamps from one flag, see
+[req_trace.md](req_trace.md) (`ATOM_REQ_TRACE`, analysed by
+`tools/req_trace/analyze.py`).

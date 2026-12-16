@@ -113,6 +113,7 @@ from atom.kv_transfer.disaggregation.types import (
 from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.model_engine.state_runtime import NONE as NO_STATE_TRANSFER
 from atom.models.utils import get_pp_indices
+from atom.observability import req_trace
 from atom.utils import envs, get_open_port, make_zmq_path, mooncake_hca, zmq_socket_ctx
 from atom.utils.network import get_ip
 from atom.utils.pci_topology import gpu_pci_bdf
@@ -2287,6 +2288,7 @@ class MooncakeConnector(KVConnectorBase):
 
     def _mark_done_sending(self, transfer_id: TransferId) -> None:
         """Every write of ``transfer_id`` is done; caller holds ``_completion_lock``."""
+        req_trace.ev_xfer(transfer_id, "p_sent")
         self.done_sending.add(transfer_id)
 
     def _drop_completed_prefill(self, transfer_id: TransferId) -> None:
@@ -2645,6 +2647,7 @@ class MooncakeConnector(KVConnectorBase):
                         [MSG_WRITE_REQUEST, stage_requests.get(stage, write_request)],
                     )
                 )
+                req_trace.ev_xfer(meta.transfer_id, "d_wreq", stage=stage)
                 logger.debug(
                     "[CONSUMER] write_request queued for req %s (transfer_id=%s) "
                     "to stage %d/%d at %s, off=%d, dst_block_ids=%s",
@@ -3014,6 +3017,11 @@ class MooncakeConnector(KVConnectorBase):
 
                     elif msg_type == MSG_WRITE_REQUEST:
                         request_data = msgpack.loads(parts[2])
+                        req_trace.ev_xfer(
+                            request_data.get("transfer_id"),
+                            "p_wreq",
+                            chunked=bool(request_data.get("chunked_transfer")),
+                        )
                         if not request_data.get("chunked_transfer"):
                             request_data["_deadline"] = (
                                 time.monotonic() + PD_TRANSFER_DEADLINE_S
