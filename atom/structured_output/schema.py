@@ -148,9 +148,10 @@ def check_schema_terminates(schema, budget=None):
     The rule of walle, the tool-schema validator the Kimi Vendor Verifier
     holds servers to (``TraverseAndCheckRefs`` and ``checkRefTermination`` in
     MoonshotAI/walle ``validator.go`` at 1c465b9), never stricter: every
-    schema reached from the root through ``properties`` (unless ``required``
-    is an empty list), ``items`` and ``anyOf`` branches that can end must
-    have a finite instance. Only a ``$ref`` cycle can fail this: a ``type``
+    ``$ref`` reached from the root through ``properties`` (unless ``required``
+    is an empty list; not a property named ``$defs`` or
+    ``additionalProperties``), ``items`` and ``anyOf`` branches that can end
+    must name a schema with a finite instance. Only a ``$ref`` cycle can fail this: a ``type``
     besides object and array ends a schema first, an object needs its
     required, declared properties, an array with a positive ``minItems`` its
     ``items``, and of ``anyOf`` branches one must end; any other value is
@@ -226,20 +227,24 @@ def _unending_recursion(schema, budget):
         done |= new
     # A path is its parent's path and the segments below it, joined only for
     # the refusal, so a push costs the same at any depth.
-    memo, seen, pending = {}, set(), [(schema, "#")]
+    memo, pending = {}, [(schema, "#")]
     while pending:
         node, path = pending.pop()
         budget[0] -= 1
         if budget[0] < 0:
             raise _BudgetSpent
-        if not isinstance(node, dict) or id(node) in seen:
+        if not isinstance(node, dict):
             continue
-        seen.add(id(node))
-        if not finite(node, done, memo):
+        # As walle, a schema is checked where a `$ref` names it.
+        ref = node.get("$ref")
+        target = targets.get(ref) if isinstance(ref, str) else None
+        if isinstance(target, dict) and id(target) not in done:
             return _path_text(path)
         if node.get("required") != []:  # walle leaves these properties unchecked
             for name, child in _dict(node, "properties").items():
-                pending.append((child, (path, "properties", name)))
+                # walle's walk skips these names wherever they stand
+                if name not in ("$defs", "additionalProperties"):
+                    pending.append((child, (path, "properties", name)))
         if "items" in node:
             pending.append((node["items"], (path, "items")))
         for i, child in enumerate(_list(node, "anyOf")):

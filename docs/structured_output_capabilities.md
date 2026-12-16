@@ -223,14 +223,15 @@ remain separate tasks.
 
 The Python server's endpoints that take tools (Chat, Responses, Messages and
 the gRPC server's chat; not the atomesh Rust frontend) refuse with a 400 a
-function whose `parameters` reach a schema that its `$ref` recursion leaves
-without a finite value, by the rule of walle, the validator the Kimi Vendor
-Verifier checks servers against (`TraverseAndCheckRefs` and
+function whose `parameters` reach a `$ref` naming a schema that recursion
+leaves without a finite value, by the rule of walle, the validator the Kimi
+Vendor Verifier checks servers against (`TraverseAndCheckRefs` and
 `checkRefTermination` in MoonshotAI/walle `validator.go` at `1c465b9`), and
 never more strictly: even where the parameters have a finite value, such as a
-loop behind an optional property. Every schema reached from the root through
-`properties` (unless `required` is an empty list), `items` and `anyOf`
-branches that can end must have a finite value, where a `type` besides
+loop behind an optional property. Every `$ref` reached from the root through
+`properties` (unless `required` is an empty list; not a property named `$defs`
+or `additionalProperties`, which walle skips), `items` and `anyOf` branches
+that can end must name a schema with a finite value, where a `type` besides
 `object` and `array` ends a schema whatever else it says, an object needs its
 required, declared properties, an array with a positive `minItems` its
 `items`, and of `anyOf` branches one must end; `allOf`, `oneOf`, `prefixItems`
