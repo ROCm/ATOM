@@ -372,7 +372,13 @@ fn rl_flags_parse_to_defaults_and_require_the_key() {
         let error = args(missing).unwrap_err().to_string();
         assert!(error.contains("--rl-api-key"), "{missing:?}: {error}");
     }
-    for key in ["secret-key ", " secret-key", "secret-key\t"] {
+    for key in [
+        "secret-key ",
+        " secret-key",
+        "secret-key\t",
+        "secret-key-clé",
+        "secret-key\u{1}",
+    ] {
         let error = args(&["--rl-api-key", key]).unwrap_err().to_string();
         assert!(error.contains("--rl-api-key"), "{key:?}: {error}");
         assert!(

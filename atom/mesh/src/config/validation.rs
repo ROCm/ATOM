@@ -171,6 +171,13 @@ impl ConfigValidator {
                 reason: "--rl-api-key has leading or trailing whitespace".to_string(),
             });
         }
+        // A header value outside visible ASCII reads as no token at all
+        // (`HeaderValue::to_str`), so such a key could never match either.
+        if key.bytes().any(|b| !(0x20..=0x7e).contains(&b)) {
+            return Err(ConfigError::ValidationFailed {
+                reason: "--rl-api-key has a byte outside visible ASCII".to_string(),
+            });
+        }
         Ok(())
     }
 

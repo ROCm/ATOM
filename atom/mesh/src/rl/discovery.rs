@@ -32,7 +32,7 @@ pub struct RlWorkerInfo {
     /// gRPC one.
     pub engine: String,
     pub model_id: String,
-    /// `regular`, `prefill` or `decode`.
+    /// `regular`, `prefill`, `decode` or `encode`.
     pub worker_type: String,
     /// `http` or `grpc`.
     pub connection_mode: String,
