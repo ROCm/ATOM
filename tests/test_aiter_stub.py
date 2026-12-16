@@ -89,20 +89,12 @@ def test_a_module_served_under_a_second_name_is_no_stand_in(monkeypatch, tmp_pat
     assert _stand_ins_left(before) == []
 
 
-def test_a_submodule_an_extension_module_made_is_no_stand_in():
-    """FlyDSL's MLIR bindings register ``ir`` and its siblings from their
-    shared object (no spec, no file): installed code, not a stand-in."""
-    pytest.importorskip("flydsl._mlir.ir")
-    ir = sys.modules["flydsl._mlir._mlir_libs._mlir.ir"]
-    assert vars(ir).get("__spec__") is None
-    assert not _is_stand_in(ir)
-
-
 def test_a_submodule_of_an_extension_submodule_is_no_stand_in(monkeypatch):
     """The bindings nest (Triton's ``_C.libtriton.amd.passes.ttgpuir``): a
     submodule of an extension module's submodule is installed code too, and
     only where each parent up to the extension holds it. ``torch._C`` stands
-    for the extension: torch's bindings are always a shared object."""
+    for the extension: torch's bindings are always a shared object. FlyDSL's
+    own extension module is checked in tests/compile_only/test_aiter_stub.py."""
     built = types.ModuleType(f"{torch._C.__name__}.built")
     nested = types.ModuleType(f"{built.__name__}.nested")
     del built.__spec__, nested.__spec__  # as ``def_submodule`` makes them

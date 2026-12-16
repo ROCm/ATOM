@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """Scheduler churn on a running batch of block tables, shared by the GPU and
-the CPU row-plan tests (`test_block_table_row_plan.py`,
+the CPU row-plan tests (`gpu/test_block_table_row_plan.py`,
 `test_block_table_row_plan_cpu.py`)."""
 
 import numpy as np

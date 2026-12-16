@@ -12,15 +12,15 @@
 - `draft_rope_kwargs`, the drafts' shared rope arguments, and the Kimi-K3 MLA
   draft's
 
-Kept apart from `test_dspark.py`, which skips whole without aiter, so these
-run on the CPU-only CI job.
+Kept apart from `tests/gpu/test_dspark.py`, which needs aiter, so these run on
+the CPU-only CI job; the drafts that import aiter at load are checked against
+the same base in tests/gpu/test_dspark_draft.py.
 """
 
 import types
 
 import pytest
 from aiter_stub import atom_without_aiter
-from conftest import gpu_stack_import
 
 
 @pytest.fixture
@@ -29,8 +29,6 @@ def host_staging(monkeypatch):
     GPU: unpinned buffers and an event that has nothing to wait for."""
     import torch
 
-    if torch.cuda.is_available():
-        return
     zeros = torch.zeros
 
     def unpinned(*args, pin_memory=False, **kwargs):
@@ -295,19 +293,11 @@ def test_the_draft_fans_its_slots_out_to_every_context_layer(monkeypatch):
     assert len(calls) == 2 and all(c is slots for c in calls)
 
 
-@pytest.mark.parametrize(
-    "module, layer",
-    [
-        ("atom.models.dspark_draft", "DSparkGQADecoderLayer"),
-        ("atom.models.kimi_k3_dspark", "K3DSparkDecoderLayer"),
-    ],
-)
-def test_the_draft_layer_writes_at_the_slots_it_is_handed(module, layer):
+def check_the_layer_writes_at_the_slots_it_is_handed(layer_cls):
     """No read of the target's `slot_mapping` on the way down: the slots come
     from `compute_draft_kv` alone."""
     import torch
 
-    layer_cls = getattr(gpu_stack_import(module), layer)
     seen = {}
     stub = types.SimpleNamespace(
         self_attn=types.SimpleNamespace(
@@ -317,6 +307,19 @@ def test_the_draft_layer_writes_at_the_slots_it_is_handed(module, layer):
     slots = torch.arange(4)
     layer_cls.write_context_kv(stub, torch.zeros(4, 8), torch.arange(4), slots)
     assert seen["slots"] is slots
+
+
+@pytest.mark.parametrize(
+    "module, layer",
+    [("atom.models.dspark_draft", "DSparkGQADecoderLayer")],
+)
+def test_the_draft_layer_writes_at_the_slots_it_is_handed(module, layer):
+    """The shared GQA layer; Kimi-K3 DSpark's is tests/gpu/test_dspark_draft.py's."""
+    import importlib
+
+    check_the_layer_writes_at_the_slots_it_is_handed(
+        getattr(importlib.import_module(module), layer)
+    )
 
 
 # ---- the default block backbone ---------------------------------------------
@@ -397,31 +400,15 @@ def _clamp_at_the_rope_row(self, positions):
     return positions.clamp(max=self._rope_max_row)
 
 
-def _gqa_rope_positions():
-    mod = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
-    return mod.KimiK3DSparkGQA.rope_positions
-
-
-@pytest.mark.parametrize(
-    "hook, old_body",
-    [
-        pytest.param(
-            lambda: None, _old_k3_mla_and_m3_block_backbone, id="k3_mla_and_m3"
-        ),
-        pytest.param(
-            lambda: _clamp_at_the_rope_row, _old_gqa_block_backbone, id="clamp_hook"
-        ),
-        pytest.param(_gqa_rope_positions, _old_gqa_block_backbone, id="k3_gqa"),
-    ],
-)
-def test_the_default_block_backbone_is_each_drafts_old_body(hook, old_body):
+def check_the_default_block_backbone(rope_positions, old_body):
     """Op for op and bit for bit: the same calls on the same inputs in the same
-    order, and the same output, as the per-draft body it replaces."""
+    order, and the same output, as the per-draft body it replaces. The draft
+    is `_backbone_stub` with `rope_positions` as its hook (None: no hook)."""
     import torch
 
     torch.manual_seed(0)
     ops = []
-    draft = _backbone_stub(hook(), ops)
+    draft = _backbone_stub(rope_positions, ops)
     bs, T = 3, 4
     input_ids = torch.randint(0, 12, (bs,))
     positions = torch.randint(0, 40, (bs * T,))
@@ -441,18 +428,20 @@ def test_the_default_block_backbone_is_each_drafts_old_body(hook, old_body):
 
 
 @pytest.mark.parametrize(
-    "module, cls",
+    "hook, old_body",
     [
-        ("atom.models.kimi_k3_dspark", "KimiK3DSpark"),
-        ("atom.models.kimi_k3_dspark_gqa", "KimiK3DSparkGQA"),
-        ("atom.models.minimax_m3.dspark", "MiniMaxM3DSpark"),
+        pytest.param(
+            lambda: None, _old_k3_mla_and_m3_block_backbone, id="k3_mla_and_m3"
+        ),
+        pytest.param(
+            lambda: _clamp_at_the_rope_row, _old_gqa_block_backbone, id="clamp_hook"
+        ),
     ],
 )
-def test_the_standalone_drafts_run_the_default_block_backbone(module, cls):
-    from atom.models.dspark_draft import DSparkDraftModel
-
-    draft_cls = getattr(gpu_stack_import(module), cls)
-    assert draft_cls.block_backbone is DSparkDraftModel.block_backbone
+def test_the_default_block_backbone_is_each_drafts_old_body(hook, old_body):
+    """The default backbone against each draft's old body; Kimi-K3 DSpark
+    GQA's own rope hook is tests/gpu/test_dspark_draft.py's."""
+    check_the_default_block_backbone(hook(), old_body)
 
 
 def test_init_block_fields_reads_the_shared_fields_off_the_config():
