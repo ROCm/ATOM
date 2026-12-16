@@ -45,7 +45,7 @@ PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 CORE_PREPARE_DIGEST = "be867dc7c7620cf8"
 # Native decode can share AITER tail plans on its step. The vLLM capture break
 # does not own those CSR buffers and continues to use ordinary fused dispatch.
-CORE_FORWARD_DIGEST = "9f58f5e3c8e2b1f0"
+CORE_FORWARD_DIGEST = "b0f634a86c7b45df"
 
 
 @pytest.fixture

@@ -434,6 +434,7 @@ def test_native_and_plugin_use_same_sources_and_commit_order(
         ring_view=Mock(return_value=ring),
         write_window=Mock(side_effect=lambda *args: events.append("commit")),
         rope_positions=Mock(return_value=object()),
+        tail_plan=Mock(),
     )
     model = SimpleNamespace(
         heads=64,
@@ -516,6 +517,8 @@ def test_native_and_plugin_use_same_sources_and_commit_order(
         # The query rows are not rotated or quantized beforehand.
         cache.query_fp8.assert_not_called()
         cache.rotate_query.assert_not_called()
+        # The shared decode tail plan is the fused FP8 kernel's, not this entry's.
+        cache.tail_plan.assert_not_called()
     elif a8w4:
         assert args[1] is csa and args[4] is (ring if decode else staged)
         assert args[0][0].data_ptr() == q8[0].data_ptr()

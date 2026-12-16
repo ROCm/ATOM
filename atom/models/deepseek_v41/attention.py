@@ -848,7 +848,9 @@ class Attention(nn.Module):
                 # The window, this step's rows included, is read through the
                 # ring: the second source, beside the selection in the pool.
                 ring = cache.ring_view(self.spec.layer_id)
-                if fused and queries is None:
+                # The shared plan is the fused FP8 kernel's; the A8W4 ASM
+                # entry takes none.
+                if fused and not a8w4 and queries is None:
                     kwargs["tail_plan"] = cache.tail_plan(
                         step,
                         self.spec.ratio,
