@@ -237,9 +237,10 @@ every endpoint, GSM8K, and a concurrency sweep.
 * `/v1/completions` requires `model` in the body, as the mesh's typed
   request does.
 * A chat's stop strings end the output where their ids match, in the
-  reasoning too, and stay in the text; the OpenAI server's chat matches them
-  on the answer's text before its first tool call, and cuts them off (a stop
-  holding a special token still goes to the engine).
+  reasoning too, and stay in the text; the OpenAI server (Chat Completions,
+  Messages, Responses) matches them on the answer's text before its first
+  tool call, and cuts them off (a stop holding a special token still goes to
+  the engine).
 * DeepSeek V3.2 / V4 render a history tool call's arguments as the JSON
   string their checkpoints' encoders take, on both sides: ATOM's adapter for
   these encoders (`preserve_tool_call_arguments`) hands them over undecoded.

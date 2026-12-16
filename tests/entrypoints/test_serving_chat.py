@@ -1027,19 +1027,23 @@ class TestStopStringsEndTheAnswer:
         assert reasons == ["stop"]
         assert (7, True) in cleaned  # the engine seq is aborted at the stop
 
-    def test_stop_strings_are_bounded(self):
-        from atom.entrypoints.openai.protocol import ChatCompletionRequest
-        from atom.entrypoints.openai.serving_chat import (
-            MAX_STOP_CHARS,
-            validate_chat_request,
-        )
+    def test_stop_strings_are_bounded(self, monkeypatch):
+        from types import SimpleNamespace
 
-        user = [{"role": "user", "content": "hi"}]
+        from atom.entrypoints.openai.serving_chat import MAX_STOP_CHARS
+        from atom.sampling_params import SamplingParams
+
+        monkeypatch.setattr(
+            api_server, "tokenizer", SimpleNamespace(encode=lambda *_a, **_k: [1])
+        )
         stop = ["a" * MAX_STOP_CHARS]
-        validate_chat_request(ChatCompletionRequest(messages=user, stop=stop))
+        channel = api_server.stops_on_the_answer(
+            ReasoningChannel(), SamplingParams(stop_strings=stop), None
+        )
+        assert channel.stops == tuple(stop)
         with pytest.raises(ValueError, match="stop strings are at most"):
-            validate_chat_request(
-                ChatCompletionRequest(messages=user, stop=[*stop, "b"])
+            api_server.stops_on_the_answer(
+                ReasoningChannel(), SamplingParams(stop_strings=[*stop, "b"]), None
             )
 
     def test_a_stop_completed_by_the_last_flush_ends_with_stop(self, monkeypatch):

@@ -234,10 +234,6 @@ def validate_chat_request(request: ChatCompletionRequest) -> None:
     Raises ``ValueError`` (surfaced as HTTP 400) on malformed input so the
     engine is never handed a request the chat template cannot render.
     """
-    if sum(map(len, request.stop or ())) > MAX_STOP_CHARS:
-        raise ValueError(
-            f"stop strings are at most {MAX_STOP_CHARS} characters together"
-        )
     if request.top_logprobs is not None and not request.logprobs:
         raise ValueError("top_logprobs requires logprobs=true")
     validate_stream_options(request.stream, request.stream_options)
