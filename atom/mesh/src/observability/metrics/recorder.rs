@@ -489,6 +489,15 @@ impl MeshMetrics {
 
     /// Record a session request dispatched to a different worker than the
     /// previous one: rebind, expired or rank_mapping.
+    /// Prompt tokens of a session request a load rebalance moved.
+    pub fn record_session_rebalance_tokens(policy: &'static str, tokens: u64) {
+        counter!(
+            names::SESSION_REBALANCE_PROMPT_TOKENS_TOTAL,
+            "policy" => policy
+        )
+        .increment(tokens);
+    }
+
     pub fn record_session_worker_change(pool: &'static str, reason: &'static str) {
         counter!(
             names::SESSION_WORKER_CHANGE_TOTAL,

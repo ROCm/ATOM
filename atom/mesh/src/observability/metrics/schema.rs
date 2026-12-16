@@ -280,6 +280,8 @@ pub mod names {
     pub const ROUTE_SELECTED_WORKER_ACTIVE_REQUESTS: &str =
         "mesh_route_selected_worker_active_requests";
     pub const SESSION_WORKER_CHANGE_TOTAL: &str = "mesh_session_worker_change_total";
+    pub const SESSION_REBALANCE_PROMPT_TOKENS_TOTAL: &str =
+        "mesh_session_rebalance_prompt_tokens_total";
     pub const SELECTED_DP_RANK_TOTAL: &str = "mesh_selected_dp_rank_total";
     pub const ROUTE_CACHE_TOKENS_TOTAL: &str = "mesh_route_cache_tokens_total";
     pub const ROUTE_CACHE_ESTIMATE_TOKENS_TOTAL: &str = "mesh_route_cache_estimate_tokens_total";
@@ -515,6 +517,12 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
         name: names::SESSION_WORKER_CHANGE_TOTAL,
         kind: MetricKind::Counter,
         help: "Session requests dispatched to a different worker (URL and DP rank) than the previous request, by pool, reason (rebind/expired/rank_mapping)",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::SESSION_REBALANCE_PROMPT_TOKENS_TOTAL,
+        kind: MetricKind::Counter,
+        help: "Prompt tokens of session requests moved by a load rebalance, by policy: the prefix the old worker's cache held, sent or recomputed again",
         status: MetricStatus::Active,
     },
     MetricSpec {

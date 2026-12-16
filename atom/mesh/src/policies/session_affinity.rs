@@ -293,6 +293,17 @@ pub(crate) struct SessionProfile {
     pub inherit_parent: bool,
     /// A PD prefill pool's charging and rebalancing; `None` elsewhere.
     pub prefill: Option<PrefillProfile>,
+    /// Decode-load migration (`ATOM_MESH_DP_STICKY_MIGRATE_GAP`); `None` off.
+    pub decode: Option<DecodeProfile>,
+}
+
+/// When a session moves by in-flight request load: an established session
+/// moves at its next request when its worker carries at least `gap` in-flight
+/// requests more than the least-loaded worker a move may pick. The move costs
+/// the session the prefix its worker's cache held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DecodeProfile {
+    pub gap: usize,
 }
 
 /// How the table charges and moves sessions in a PD prefill pool: a placement
@@ -399,6 +410,22 @@ impl SessionAffinityPolicy {
         index: usize,
         avoid: &[WorkerIdentity],
     ) -> bool {
+        if let Some(decode) = self.profile.decode {
+            // Inherited sessions too: a parent's fan-out lands its subagents on
+            // one worker, which is where decode load piles up.
+            let candidates: Vec<usize> =
+                excluding(workers, avoid).unwrap_or_else(|| (0..workers.len()).collect());
+            let Some(least) = candidates
+                .into_iter()
+                .map(|candidate| &workers[candidate])
+                .filter(|worker| worker.is_available())
+                .map(|worker| worker.load())
+                .min()
+            else {
+                return false;
+            };
+            return workers[index].load() >= least + decode.gap;
+        }
         let Some(prefill) = self.profile.prefill else {
             return false;
         };
@@ -520,10 +547,11 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         let prompt = self.profile.prefill.and_then(|_| prompt_tokens(info));
         // Read before a hit forgets them: a rebalance measures against, and moves
         // away from, the workers the session failed on since its last hit.
-        let rebalances = self
-            .profile
-            .prefill
-            .is_some_and(|prefill| prefill.rebalance_factor.is_some());
+        let rebalances = self.profile.decode.is_some()
+            || self
+                .profile
+                .prefill
+                .is_some_and(|prefill| prefill.rebalance_factor.is_some());
         let avoided = if rebalances {
             self.table.avoided(key)
         } else {
@@ -538,17 +566,27 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         let _assign_guard = self.assign_lock.lock().await;
         match self.table.lookup(key, workers, now) {
             Lookup::Hit(index) if self.should_rebalance(key, workers, index, &avoided) => {
-                self.place(
-                    key,
-                    workers,
-                    info,
-                    now,
-                    AFFINITY_REBALANCE,
-                    &avoided,
-                    prompt,
-                    Some(index),
-                )
-                .await
+                let placed = self
+                    .place(
+                        key,
+                        workers,
+                        info,
+                        now,
+                        AFFINITY_REBALANCE,
+                        &avoided,
+                        prompt,
+                        Some(index),
+                    )
+                    .await;
+                if placed.0.is_some_and(|selected| selected != index) {
+                    if let Some(tokens) = prompt_tokens(info) {
+                        MeshMetrics::record_session_rebalance_tokens(
+                            self.profile.name,
+                            tokens as u64,
+                        );
+                    }
+                }
+                placed
             }
             Lookup::Hit(index) => self.hit(key, index, prompt),
             Lookup::Miss { result, avoid } => {
@@ -753,6 +791,7 @@ mod tests {
                     result_as_branch: true,
                     inherit_parent,
                     prefill: None,
+                    decode: None,
                 },
             );
             let parent = request("parent", None);
@@ -786,6 +825,7 @@ mod tests {
                 result_as_branch: false,
                 inherit_parent: false,
                 prefill: None,
+                decode: None,
             },
         );
         let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://w:8000").build());
