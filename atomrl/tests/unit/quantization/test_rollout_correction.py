@@ -8,6 +8,9 @@ import math
 
 import pytest
 import torch
+from atomrl.algorithms.rollout_correction import (
+    compute_rollout_correction_and_add_to_batch,
+)
 from atomrl.core.config import RolloutCorrectionConfig
 from atomrl.core.protocol import DataProto
 from atomrl.quantization.rollout_correction import (
@@ -99,3 +102,23 @@ def test_apply_rollout_correction_on_dataproto() -> None:
     disabled = RolloutCorrectionConfig(enabled=False)
     passthrough = apply_rollout_correction(batch, disabled)
     assert passthrough is batch
+
+
+def test_trainer_side_is_fills_positions_the_rollout_did_not_report() -> None:
+    """An exact 0.0 inside the response mask takes old_log_probs, so its IS
+    weight is 1; a 0.0 outside the mask stays."""
+    batch = DataProto(
+        tensors={
+            "old_log_probs": torch.tensor([[-0.5, -0.4, -0.3]]),
+            "rollout_log_probs": torch.tensor([[0.0, 0.0, -0.1]]),
+            "response_mask": torch.tensor([[0, 1, 1]]),
+        }
+    )
+    rcfg = RolloutCorrectionConfig(rollout_is="token", rollout_is_threshold="1e9")
+    batch, _ = compute_rollout_correction_and_add_to_batch(batch, rcfg)
+    assert torch.equal(
+        batch.tensors["rollout_log_probs"], torch.tensor([[0.0, -0.4, -0.1]])
+    )
+    weights = batch.tensors["rollout_is_weights"]
+    assert weights[0, 1].item() == pytest.approx(1.0)
+    assert weights[0, 2].item() == pytest.approx(math.exp(-0.2), rel=1e-6)

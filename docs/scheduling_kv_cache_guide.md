@@ -112,6 +112,47 @@ def _passed_delay(self, now: float) -> bool:
 
 A new prefill is scheduled only when the earliest waiting request has waited longer than `delay_factor * last_prompt_latency`, or when there are no running decode requests.
 
+### Short requests first (opt-in)
+
+By default a prefill step goes to a rank's requests in arrival order: the next
+chunks of the long prompts in progress, then the waiting queue. Under a mixed
+load a short request then waits a step for every long prompt ahead of it.
+
+The scheduler asks one object for that order, chosen when it is built
+(`atom/model_engine/prefill_order.py`): `ArrivalOrder`, or with
+`ATOM_PREFILL_SHORT_FIRST_ROWS=N` (0 = off) `ShortFirstOrder`. It asks twice a
+step, before it admits from the waiting queue and after. The object orders one
+rank's requests inside a step the group has already agreed on; the delayer's
+decision, the cost target and the long-prefill cap are untouched. The order is:
+
+1. a preemption victim until it is admitted again, and a request that
+   `ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS` steps have overtaken (the starvation
+   bound, 0 = none) until its prefill is done;
+2. the requests with at most `N` new tokens left after prefix reuse;
+3. the long prompts. With a request of the two groups above waiting,
+   admission runs first, for the requests of those two groups only and inside
+   the step less `ATOM_PREFILL_SHORT_FIRST_LONG_ROWS` tokens and their cost,
+   and the long prompts in progress then take whatever it left of the step:
+   what admission will take is not predicted. A long prompt still waiting is
+   not admitted in such a step, so it gets its first chunk after the ones in
+   progress, as in arrival order. With nobody of the two groups above
+   waiting, the long prompts in progress go first and admission takes every
+   request it can, as in arrival order. The held tokens come out of the
+   step's token budget and cost target, never on top.
+
+Arrival order holds inside each group and nothing overtakes a request that
+cannot be admitted now. A step overtakes a request when it gives prefill to a
+later arrival and none to the request, so a queue of short requests alone
+never reaches the bound, and a long prompt that reaches it goes ahead of the
+short ones until its prefill is done. A server with a KV connector, with
+`--enable-rapidserve`, with `--scheduler-delay-factor` or with
+`--enable-mixed-prefill-decode` does not start with the switch set.
+
+`docs/environment_variables.md` lists these switches and
+`ATOM_DP_SESSION_PREFIX_OWNER_TOKENS`, which places a new session on the rank
+whose completed prefills cover the longest prefix of its prompt
+(`atom/model_engine/dp_routing/prefix_owner.py`).
+
 ### Preemption
 
 When a decode step cannot extend a sequence's KV cache, the scheduler scans the running queue from the tail for a preemptable request. Connector-pinned requests are skipped. If no queued victim can release space, the current decode may preempt itself. With mixed scheduling, a settled waiting KV owner is considered before a running victim only when it arrived no earlier than that victim. Waiting owners are ordered by arrival time, with waiting-tail order breaking ties. If there is no running victim, the comparison uses the current decode before it preempts itself. In-flight transfers and protected waiting owners remain excluded. Mixed prefill admission and continuation preserve the decode page reservation; insufficient capacity skips their execution without blocking transfer completion or changing surviving requests' queue order.
@@ -139,7 +180,7 @@ The scheduler fully deallocates the victim's blocks and re-prefills it from `wai
 
 Settled resumes are promoted ahead of other waiters once, when a load completes or fails (`_prioritize_ready_remote_kv_requests`). Event-free ticks do not re-sort `waiting`; `preempt` and parking are the paths that insert at the head, and they queue behind the resumes.
 
-**Placeholder stripping:** When speculative decoding is active (`mtp_k > 0`) or deferred output is on (the default unless PP, or a P/D producer with recurrent state, turns it off), `postprocess()` appends placeholder tokens (EOS) to running sequences to reserve KV cache slots for the next step (see section 5.6). If a sequence is preempted before those placeholders are consumed, they must be removed so that re-prefill starts from the correct token history. The strip count is `seq.num_placeholder_tokens`, the width `postprocess()` recorded when it appended them (bounded by the generated tokens actually present). The method deletes that many trailing entries from both `seq.token_ids` and `seq.output_tokens` and decrements `seq.num_tokens` accordingly.
+**Placeholder stripping:** When speculative decoding is active (`mtp_k > 0`) or deferred output is on (the default unless PP, or a P/D producer with recurrent state without `ATOM_PD_PRODUCER_DEFER_OUTPUT=1`, turns it off), `postprocess()` appends placeholder tokens (EOS) to running sequences to reserve KV cache slots for the next step (see section 5.6). If a sequence is preempted before those placeholders are consumed, they must be removed so that re-prefill starts from the correct token history. The strip count is `seq.num_placeholder_tokens`, the width `postprocess()` recorded when it appended them (bounded by the generated tokens actually present). The method deletes that many trailing entries from both `seq.token_ids` and `seq.output_tokens` and decrements `seq.num_tokens` accordingly.
 
 **Speculative state reset:** After stripping, the sequence's speculative decoding state is fully cleared: `num_rejected`, `num_bonus_tokens` and `num_placeholder_tokens` are zeroed, and `spec_token_ids` is set to an empty array. This ensures the sequence re-enters the scheduling pipeline with a clean state — no stale draft predictions or acceptance metadata carry over across preemption.
 
@@ -260,12 +301,17 @@ class Block:
         self.block_id = block_id   # Unique integer ID
         self.ref_count = 0         # Number of sequences referencing this block
         self.hash = -1             # xxhash64 digest for prefix caching (-1 = unhashed)
-        self.token_ids = []        # Token IDs stored in this block
+        self.token_bytes = b""     # int32 bytes of the tokens this block holds
 ```
 
+The tokens are kept as `bytes`, not as an `array("i")`: the cyclic GC does not
+track a bytes object, so the per-block token record of a reused pool adds
+nothing to a gen-2 collection.
+
 Methods:
-- `update(hash, token_ids)` — Sets the block's hash and token content.
-- `reset()` — Sets `ref_count = 1`, `hash = -1`, `token_ids = []` (used on fresh allocation).
+- `update(hash, token_ids)` — Sets the block's hash and stores the tokens (an `array("i")` slice or its bytes) as int32 bytes (`pack_tokens`).
+- `reset()` — Sets `ref_count = 1`, `hash = -1`, `token_bytes = b""` (used on fresh allocation).
+- `token_ids` (property) — A fresh `array("i")` decoded from `token_bytes`, for readers that want token ids; hit checks compare `token_bytes` directly.
 
 ### BlockManager initialization
 
@@ -313,7 +359,7 @@ class BlockManager:
         )
 ```
 
-The block pool is pre-allocated at startup. [`BlockPool`](../atom/model_engine/block_pool.py) holds the blocks, their ref counts, a free list (a deque for O(1) pop/push plus a set for membership, since a cache hit can claim an id the queue still lists) and the content-hash index.
+The block pool is pre-allocated at startup. [`BlockPool`](../atom/model_engine/block_pool.py) holds the blocks, their ref counts, a free list (a heap of ids holding no content, a `ReleaseOrder` linked list of cached ids in release order for O(1) append/remove/pop, and a set for membership) and the content-hash index.
 
 `BlockManager` holds one, for the compressed KV. The sliding window used to hold a second — see **Sliding window: a ring, not a pool** below for why it no longer does.
 
@@ -355,7 +401,7 @@ The state class costs no paged blocks at admission time: sizing reserves every S
 
 ### State checkpoints (stateful-attention prefix caching)
 
-Neither the GDN recurrent state nor the V4 compressor ring can be rebuilt from cached KV blocks — the cache holds the compressor's *output*, the state is its rolling *input* window. So for a stateful model a prefix-cache hit is only resumable at a boundary where some earlier request saved its state, and `can_allocate` gates on that as a third shrink, chained after the SWA one:
+Neither the GDN recurrent state nor the V4 compressor ring can be rebuilt from cached KV blocks — the cache holds the compressor's *output*, the state is its rolling *input* window. So for a stateful model a prefix-cache hit is only resumable at a boundary where some earlier request saved its state (unless the hit is replayed instead, below; the DSpark draft ring's offload boundary may also be rebuilt, below, which these target states never are), and `can_allocate` gates on that as a third shrink, chained after the SWA one:
 
 ```
 for cache in state_caches:                        # to a fixpoint, not in series
@@ -384,6 +430,8 @@ Index order in the vacant half is not a fairness choice. Allocating lowest-first
 
 **Two ways to keep one.** How a group reaches the index is the backend's `StateTransfer`, declared by `AttentionMetadataBuilder.state_transfer()`, and it decides *where* that backend may checkpoint.
 
+The builder that declares the state, its transfer and its image bytes is the target's attention backend, or a draft's when the draft holds the state: MiniMax-M3.1's DSpark window under `--dspark-config` `draft_window_state` (`AttentionMetadataBuilder.state_owner`, read through `ModelRunner.state_builder`).
+
 After pool sizing, the runner combines that capability with the optional `PagedStateCheckpointSpec` in one validated `StateRuntime`. COPY requires a spec with the same versioned layout id; FORK and NONE forbid one. The nested runtime wire payload is reconstructed once in `EngineCore` and passed explicitly through the scheduler to `BlockManager`, so neither `Config` nor downstream constructors can observe an invalid transfer/spec combination.
 
 *Fork* (`StateTransfer.fork(n)`, GDN). At a rung the request hands its group to the index and takes a fresh one; for exactly one forward it then reads the handed-over group and writes the new one (`non_spec_state_indices_in_tensor` / `non_spec_state_indices_tensor`). A checkpointed group is never written again, which is what makes it safe to share. Resuming is the same move in reverse. The cost is that the *next* forward is bound: it has to leave the replacement self-contained, which takes `n` committed tokens.
@@ -395,6 +443,8 @@ After pool sizing, the runner combines that capability with the optional `PagedS
 Independently of the transfer, a model may ask that the forward finishing a prompt run at least `Config.min_final_prefill_rows` rows (DeepSeek-V4.1's decoder bounded replay); `replay_start` moves a resume closer to the prompt's end back onto the hash-block grid to give it them, on a resume that keeps its state too (a later chunk, a checkpoint hit). A forward that backs off counts its long-prefill cap from where it resumed, and waits rather than end at or below that point (`Scheduler._waits_below_resume`; a DeepSeek-V4 bounded replay excepted, below).
 
 *Bounded replay* (DeepSeek-V4 under `ATOM_DSV4_STATE_REPLAY=1`, with its copy transfer). A V4 window is local: layer l's window at H depends only on layer l-1 over the last W positions, so recomputing `Config.state_replay_tokens` = `W + (L-1)(W-1)` tokens below a hit, with the compressed history read from the cache, rebuilds every layer's window exactly. `can_allocate` keeps a hit that reaches past the nearest checkpoint by more than that (`_replay_hit`, `Sequence.replays_hit`) and restores nothing; `replay_start` starts the forward that far below it, and the forward is a `Replay` as above, so nothing below `until` is written, published or checkpointed. Unlike V4.1's, it may span forwards: a forward picking up where one inside it ended continues it (`_resume_prefill`, keeping `until` and `Replay.start`, below which no window row is read), and admission does not hold it back for a step that can pass the hit, which a budget narrower than the replay never gives. By the hit the replay has rebuilt the state whole, so the prompt-end anchor or a rung may land right on it (`scheduler._cut_floor`): a prompt sent again, whose anchor is its hit, restores instead of replaying again. A replayed hit records no demand, which would cost every replay admission a forward and a checkpoint write for a branch at that exact hit; such a branch replays again. The rows a replay recomputes are reported as reuse lost for want of a checkpoint, not as a hit (`prefix_cache_hit_tokens`, the cache stats). Under LMCache MP offload (the one KV connector a replay runs beside) a replay may end past the HBM prefix, at the PAGE KV LMCache holds: the request parks while that KV alone is loaded (`Sequence.replay_kv_load`), then resumes as a replayed hit below it, or below the HBM hit if the load did not run.
+
+*Rebuilt boundary* (a per-request state that holds only a request's trailing positions: the DSpark draft's window ring under `--dspark-config '{"draft_window_state": true}'`, which its state provider declares as a `StateRebuild`, `Config.state_rebuild`; None for every other config). Such a state is not the request's history: it holds the last `StateRebuild.tokens` positions (the ring's `ring_tokens`), and a prefill writes them from the target's hidden states row by row, so a forward starting at least that far before the prompt's end has written all of it by that end, with no image restored. An offload joint boundary (`BlockManager._joint_kv_boundary`) takes such a boundary in place of the furthest rung when it reaches further: `_rebuild_boundary` is the furthest boundary on the joint chunk grid that is `StateRebuild.tokens` or more before the end and past the blocks the HBM hit still holds, so every block the forward writes is the request's own. The request loads the tier's KV up to it and resumes there on a fresh state slot: the resume hash is none, the state leg is the forward itself (`OffloadJointRecord.rebuilds_state`), and the joint funnel and the `joint kv:` log line count it as `state_rebuilt`. Until the forward has passed the boundary plus `StateRebuild.resume_read_tokens` (the rows a resume from a checkpoint reads back: the draft's window), a resume would still read the fresh slot's previous occupant's rows, so no checkpoint is cut or kept below that point (`OffloadJointRecord.state_floor`, which `checkpoint_cut` and `checkpointers_at` read through `BlockManager.state_floor`); a cut may land on it. The floor outlives the boundary when the load lands and goes with it everywhere else (`drop_boundary`, `reset_joint`). A target's own state (`STATE_MODEL_TYPES`: GDN, KDA, the V4 compressor ring) is the request's history and is never rebuilt this way.
 
 An image holds part of a slot, not all of it (`PagedStateCheckpointSpec.image_bytes`, sized from `AttentionMetadataBuilder.checkpoint_image_bytes`). A resumer starts at the boundary the checkpoint was taken on, and a compressor that pools `ratio` tokens with no overlap begins its first pool exactly there — so every row it reads is one it writes, and the checkpoint owes it nothing. DeepSeek-V4's HCA state is 52% of a slot and entirely dead on that argument, which is what `EntryField.in_checkpoint=False` declares; the sliding windows next to it are a sliding window, so every row a window position reaches is carried. The rows *between* them are not: a class interleaves its layers' windows so one index formula can serve every layer of it, and the rows that construction skips are reachable by no `(layer, position)` pair at all, so nothing writes or reads them (`UnifiedPoolGeometry.entry_row_runs`). Leaving them out costs 17.3% of the entry on the DSpark configuration and makes the image no longer a subsequence of the slot's rows — which is why a reader at the wrong version would gather every window row shifted. Both rules are named in `layout_id` (`nocopy=`, `entry=packed`) and fenced by its version, because two workers disagreeing about either would read one image at two layouts. It holds only while every ratio the model declares divides the quantity a checkpoint is aligned to -- `kv_cache_block_size * decode_context_parallel_size`, not `block_size` -- which `_assert_ratios_divide_the_alignment` enforces at startup against `hf_config.compress_ratios`. Nothing downstream has to cooperate, which is what makes a decode boundary checkpointable at all — see below. The bytes still need a forward to move them, so `checkpoint` records the intent and keeps the record invisible in `COPYING` state. When the next real batch is built, `BlockManager.take_state_maintenance_ops` is the only drain: it returns one typed `StateMaintenanceOps` containing Active Slot relocations, checkpoint stores and checkpoint restores. `ScheduledBatch.state_maintenance_ops` carries that bundle, and `AttentionMetadataBuilder.build` issues every operation on the compute stream before the forward — one place every execution path passes through exactly once per batch. An empty batch does not drain the bundle. Publishing the checkpoint only after its store has ridden a real batch stops a resumer claiming bytes that do not exist yet.
 
@@ -437,8 +487,7 @@ Called when a sequence finishes or is preempted:
 
 ```python
 def deallocate(self, seq: Sequence):
-    for block_id in reversed(seq.block_table):
-        self.kv.free(block_id)
+    self.kv.free_many(reversed(seq.block_table))
     seq.num_cached_tokens = 0
     # ... checkpoint intents that describe this slot's bytes die with it:
     # `forget_pending` for a queued PAGE store, `cancel_midstep` for a
@@ -515,7 +564,8 @@ already in use, and the fit. `allocate` claims the block ids the seq's last
 walk found, unless the index changed under them.
 
 The probes that run every tick (the delayer's head check and probe, the DP
-chunk-cost estimate) call `can_allocate_memoized`. It reuses a seq's walk until
+chunk-cost estimate, and with `ATOM_PREFILL_SHORT_FIRST_ROWS` the prefill
+order's walk of the waiting queue) call `can_allocate_memoized`. It reuses a seq's walk until
 a hash the walk read leaves the index or is remapped, or the hash at its first
 miss is published (`ATOM_PREFIX_WALK_MEMO` lists every trigger), and runs the
 same evaluation on every call, so it returns what `can_allocate` would. `allocate` revalidates only the ids it claims.
@@ -571,7 +621,7 @@ Blocks form a hash chain: each block's hash incorporates the previous block's ha
 1. **Hit:** claims the block ids that walk found (`kv.claim_many`), unless the index changed since. Otherwise it looks each block's hash up again (`kv.lookup(h)`, -1 on a miss).
 2. **Miss (or first miss in chain):** once a block misses, all later blocks miss too (the hash is chained). Fresh blocks come from the free list.
 
-Hash collisions: by default (`ATOM_PREFIX_FAST_WALK=1`) the walk compares tokens only on the last hit block (`kv.block(block_id).token_ids == token_ids`), and every block if that one differs. A collision on an interior block alone is not caught, and the request reuses another prompt's KV. `ATOM_PREFIX_FAST_WALK=0` compares every hit block's tokens.
+Hash collisions: by default (`ATOM_PREFIX_FAST_WALK=1`) the walk compares tokens only on the last hit block (`kv.block(block_id).token_bytes == token_ids.tobytes()`), and every block if that one differs. A collision on an interior block alone is not caught, and the request reuses another prompt's KV. `ATOM_PREFIX_FAST_WALK=0` compares every hit block's tokens.
 
 ### Reference counting
 
@@ -865,7 +915,10 @@ Expert parallelism alone does not enable EPLB.
 
 With mixed scheduling, `--cudagraph-mode TR_HYBRID` or
 `FULL_AND_TR_HYBRID` records prefill token buckets from `ATOM_TOKEN_GRAPH_SIZES`.
-Mixed steps that fit a bucket replay its dense and MoE regions. Attention runs
+Pure decode keeps its FULL whole-forward graphs. Pure prefill runs eagerly.
+A DP group can replay the dense and MoE regions when at least one rank
+locally schedules both prefill and decode and the largest rank fits an
+available bucket. Every participating rank uses that bucket. Attention runs
 eagerly on each replay using the current prefill and decode segments, compressor
 plans and cache slots. Padding fills the model's token bucket after the last decode
 token and is excluded from both attention segments. Steps above the largest
@@ -963,18 +1016,32 @@ head TP size 1, a sharded `ATOM_DP_LM_HEAD_MODE`, and a vocabulary divisible
 by a DP group larger than one. Enabling DPA alone does not select that head.
 The decode request count is bounded by both the sequence limit and the per-engine
 `max_num_batched_tokens` divided by the full verification width (K+1 with DSpark,
-1 without speculation). Allocator caches are retained across the sampled shapes.
+1 without speculation). Each phase retains allocator cache across its own sampled shapes.
+With or without DPA, bounded intermediate mixed and decode layouts also
+contribute to the live and non-PyTorch peaks. All workspace layouts run at
+short context. Intermediate layouts with prefill also run at long context:
+their context-sized paged-index metadata remains live during the decode
+segment. The maximum layouts run at long context in a separate cold-cache
+pass that measures retained priming cache. Intermediate pure-decode probes
+run only at short context; their transient workspace does not scale with
+history length.
 
 Old history can share a read-only zero page during this allocation profile;
 current writes use private pages and state slots. Temporary KV bindings are
-released before allocating the serving pool. The budget uses the measured
-allocation/cache high-water mark with temporary KV subtracted, along with
+released before allocating the serving pool. The budget takes the larger of
+the measured live peak and the cache retained by a separate cold-cache run
+of the same ordered shapes used for serving priming, with temporary KV subtracted.
+It also includes
 the non-PyTorch and safety allowances. The graph estimate is saved from
 ordinary warmup before the eager mixed sweep; mixed workspace is counted
 once, without increasing graph-pool estimates. The sweep returns its peak
 and non-PyTorch usage to a single final KV budget calculation. There is no fixed
 5% mixed reserve. The sampled peak is configuration-dependent; it does not
-prove that every future allocator fragmentation pattern is bounded.
+prove that every future allocator fragmentation pattern is bounded. The graph
+pool is separate from the retained eager cache; its existing estimate remains
+an estimate, not a measured upper bound. Retained eager blocks cannot supply
+the graph pool during capture, so capture-time headroom still needs validation
+for the configured graph buckets and memory utilization.
 
 With multiple DP ranks, warmup also forwards a maximum schedulable pure decode
 batch before KV sizing, even with mixed disabled. Dummy decode does not access
@@ -987,3 +1054,29 @@ DP (`-dp N -tp 1`), not only `--enable-dp-attention`.
 The decode shape uses the scheduler's full per-engine token and sequence bounds,
 not the DP-divided prefill warmup budget. P/D producers use one token per request
 without verification, even when a drafter is configured.
+
+After allocating serving KV, mixed startup discards free cache left by KV
+initialization, matching the profile's cold-cache priming pass. It then primes
+the allocator on that pool before recording graphs, retaining the cache between
+priming steps and through capture. It covers the largest prefill and decode segments,
+including full-width DP-unified pure decode and both full-width and q=1 mixed
+verification under DSpark. KV is allocated first so long-lived KV tensors do not split the large
+free blocks intended for eager forwards. Native `ReqGraph` and `DraftGraph`
+captures retain this cache in a scoped capture mode; native prefill recording
+also keeps it. Direct model-owned `torch.cuda.graph` captures are outside this
+retention scope.
+There is no additional post-capture warmup, persistent mixed attention
+workspace, or change to capture behavior with mixed disabled. Eager mode
+performs the same priming without graph capture. Synthetic request history
+and writes into KV/state are cleared in place. If the serving pool cannot back
+all synthetic layouts, all ranks skip priming together and log the constraint.
+Skipped priming uses ordinary cache-clearing capture behavior. Cache retention
+is selected by successful priming, rather than by the mixed flag alone.
+Rollout wake repeats priming when released graphs are recaptured: sleep may
+have released serving KV and allocator cache. This adds the same synthetic
+forward work to wake as to startup.
+
+The workspace probes' cache high-water mark is reported separately: that history
+is discarded, while the measured priming cache is included in the budget. The
+largest-first ordering is a warmup policy, not a guarantee that every possible
+request history will run without cache growth or allocation retries.

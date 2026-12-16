@@ -92,6 +92,7 @@ class DPSyncResult:
     max_seqlen_q_across_dp: int | None = None
     # DP-MAX of the requests whose prompt a rank's prefill finishes this step.
     max_final_requests_across_dp: int = 0
+    any_rank_is_mixed: bool = False
 
     @property
     def any_rank_has_prefill(self) -> bool:
@@ -108,6 +109,7 @@ def sync_dp_metadata(
     tbo_on: bool,
     running_tokens_per_dp_rank: np.ndarray,
     needs_eager: bool = False,
+    is_mixed: bool = False,
     final_requests: int = 0,
     local_meets_min_tokens: bool = False,
     local_can_split: bool = False,
@@ -129,7 +131,7 @@ def sync_dp_metadata(
 
       row 0 : scheduled_tokens         -> scheduled_tokens_per_dp_rank
       row 1 : scheduled_bs             -> max_bs_across_dp (MAX)
-      row 2 : is_prefill (0/1)         -> prefill_across_dp, any_rank_has_prefill (OR)
+      row 2 : decode (0), pure prefill (1), or native mixed batch (2)
       row 3 : needs_eager (0/1)        -> any_rank_needs_eager (OR)
       row 4 : final_requests           -> max_final_requests_across_dp (MAX)
       row 5 : meets_min_tokens (0/1)   -> OR  -> any rank reached the min-token bar [TBO only]
@@ -172,7 +174,7 @@ def sync_dp_metadata(
     local = torch.zeros(n_fields, dtype=torch.int32, device="cpu")
     local[0] = scheduled_tokens
     local[1] = scheduled_bs
-    local[2] = 1 if is_prefill else 0
+    local[2] = 2 if is_mixed else int(is_prefill)
     local[3] = 1 if needs_eager else 0
     local[4] = final_requests
     if tbo_on:
@@ -232,10 +234,12 @@ def sync_dp_metadata(
     if dspark_on:
         max_seqlen_q_across_dp = int(sync[tbo_fields + 0].max())
 
+    phases = sync[2].tolist()
     return DPSyncResult(
         scheduled_tokens_per_dp_rank=scheduled_tokens_per_dp_rank,
         max_bs_across_dp=max_bs_across_dp,
-        prefill_across_dp=tuple(bool(p) for p in sync[2].tolist()),
+        prefill_across_dp=tuple(bool(p) for p in phases),
+        any_rank_is_mixed=2 in phases,
         any_rank_needs_eager=any_rank_needs_eager,
         tbo_collective_active=tbo_collective_active,
         ub_tokens_across_dp=ub_tokens_across_dp,
@@ -536,6 +540,21 @@ def tbo_on_comm(fn: Callable, *args, hold: bool = True):
     tbo_switch_to_compute_sync()
     if hold:
         _tbo_mark_used_on_compute(out)
+    return out
+
+
+def tbo_exclusive(fn: Callable, *args):
+    """`fn(*args)` with nothing else of this TBO step beside it, for a
+    persistent kernel that needs the whole GPU (MegaMoE); no yield inside."""
+    if not tbo_active():
+        return fn(*args)
+    ctx = _get_current_tbo_context()
+    compute, comm = ctx.compute_stream, ctx.comm_stream
+    if torch.cuda.current_stream() != compute:
+        raise RuntimeError("tbo_exclusive: called off the compute stream")
+    compute.wait_stream(comm)
+    out = fn(*args)
+    comm.wait_stream(compute)
     return out
 
 

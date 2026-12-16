@@ -42,6 +42,7 @@ def _batch(*, seqs, tokens=None, prefill_tokens=0, q=1):
         total_tokens_num_decode=0 if prefill_tokens else total,
         num_scheduled_tokens=np.full(seqs, q, dtype=np.int32),
         has_prefill=bool(prefill_tokens),
+        is_mixed=0 < prefill_tokens < total,
         # Not a real ScheduledBatch field any more -- kept so `_decide` can pass
         # this stub's per-seq length the way `prepare_model` passes the shrink's.
         max_seqlen_q=q,
@@ -81,7 +82,8 @@ def _decide(batch=None, captured_tokens=None, **kw):
 
 
 def _fake_sync(
-    monkeypatch, *, peer_tokens, peer_bs, peer_prefill=False, peer_needs_eager=False
+    monkeypatch, *, peer_tokens, peer_bs, peer_prefill=False, peer_needs_eager=False,
+    peer_mixed=False,
 ):
     """One peer rank differing from ours, without a real DP group."""
     import atom.utils.tbo.ubatching as ub
@@ -90,12 +92,45 @@ def _fake_sync(
         out_list[0].copy_(local)
         peer = local.clone()
         peer[0], peer[1] = peer_tokens, peer_bs
-        peer[2] = 1 if peer_prefill else 0
+        peer[2] = 2 if peer_mixed else int(peer_prefill)
         peer[3] = 1 if peer_needs_eager else 0
         out_list[1].copy_(peer)
 
     monkeypatch.setattr(torch.distributed, "all_gather", fake_all_gather)
     return ub
+
+
+@pytest.mark.parametrize(
+    "local,peer,expected_token,expected_request",
+    [
+        ("prefill", "prefill", False, False),
+        ("prefill", "decode", False, False),
+        ("decode", "decode", False, True),
+        ("mixed", "decode", True, False),
+        ("decode", "mixed", True, False),
+        ("idle", "mixed", True, False),
+    ],
+)
+def test_native_mixed_graph_across_dp(
+    monkeypatch, local, peer, expected_token, expected_request
+):
+    seqs, tokens, prompts = {
+        "prefill": (2, 10, 10), "decode": (2, 2, 0),
+        "mixed": (2, 10, 9), "idle": (0, 0, 0),
+    }[local]
+    _fake_sync(
+        monkeypatch, peer_bs=2, peer_tokens=2 if peer == "decode" else 10,
+        peer_prefill=peer == "prefill", peer_mixed=peer == "mixed",
+    )
+    with mock.patch.object(TokenGraph, "bucket", return_value=16):
+        mode = _decide(
+            _batch(seqs=seqs, tokens=tokens, prefill_tokens=prompts),
+            dp_size=2, token_graph_mixed_only=True,
+        )
+    assert mode.prefill_token_graph is expected_token
+    assert mode.use_cudagraph is expected_request
+    if expected_token:
+        assert mode.running_tokens == 16
 
 
 # --------------------------------------------------------------------------- #

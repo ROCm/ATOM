@@ -15,7 +15,6 @@ weight loading, tensor parallelism, AITER kernels, KV cache integration, MTP
 spec decode, torch.compile, server) land in PR2-PR6.
 """
 
-import json
 import logging
 import math
 import os
@@ -66,7 +65,7 @@ from atom.distributed.pcp_utils import (
     pcp_round_robin_split,
 )
 from atom.model_loader.loader import WeightsMapper
-from atom.model_loader.weight_utils import local_model_dir
+from atom.model_loader.weight_utils import local_model_dir, safetensors_weight_map
 
 # Side-effect import: registers `torch.ops.aiter.maybe_dual_stream_forward`
 # (shared with deepseek_v2) and `torch.ops.aiter.indexer_score_topk` (V4-only).
@@ -580,14 +579,11 @@ def _wo_a_is_bf16_on_disk(model_path):
     model_path = local_model_dir(model_path)
     if not model_path or not os.path.isdir(model_path):
         return False
-    idx_path = os.path.join(model_path, "model.safetensors.index.json")
-    if not os.path.isfile(idx_path):
-        return False
+    # The shard index, or the shard headers of a snapshot that lacks it:
+    # answering "no" there would build FP8+scale params for a BF16 wo_a.
     try:
-        with open(idx_path) as f:
-            idx = json.load(f)
-        wmap = idx.get("weight_map", {})
-    except Exception:  # noqa: BLE001 -- a probe: any unreadable index means "no"
+        wmap = safetensors_weight_map(model_path)
+    except Exception:  # noqa: BLE001 -- a probe: an unreadable checkpoint means "no"
         return False
     probe = "layers.0.attn.wo_a.weight"
     if probe not in wmap:
@@ -3322,6 +3318,7 @@ class MoE(nn.Module):
         self,
         x: torch.Tensor,  # [num_tokens, dim]
         shared_partial: torch.Tensor | None = None,
+        router_logits: torch.Tensor | None = None,
         before_stage2_for_rows=None,
         before_shared_add=None,
         stage2_stream: torch.cuda.Stream | None = None,
@@ -3333,10 +3330,14 @@ class MoE(nn.Module):
         `DeepseekV4ForCausalLM.forward` stashes it on
         `forward_context.context.input_ids` before each forward, and
         `_hash_topk` (FusedMoE's custom_routing_function) reads it there.
+        ``router_logits``: `self.router_logits(x)` already issued by the
+        caller (the dual-stream path issues it ahead of its fork).
         """
+        if router_logits is None:
+            router_logits = self.router_logits(x)
         return self.experts.forward_maybe_comm_fused(
             x,
-            self.router_logits(x),
+            router_logits,
             shared_partial,
             before_stage2_for_rows=before_stage2_for_rows,
             before_shared_add=before_shared_add,
@@ -3375,16 +3376,21 @@ class MoE(nn.Module):
         x: torch.Tensor,  # [num_tokens, dim]
         shared: torch.Tensor,  # [num_tokens, dim]
         shared_ready: torch.cuda.Event,
+        router_logits: torch.Tensor | None = None,
     ) -> torch.Tensor:  # [num_tokens, dim]
         """Routed pass whose combine adds `shared` once `shared_ready` fires.
 
         Shared by the single- and dual-stream paths; only the stream the
         caller recorded `shared_ready` on differs. Comm-fused steps never take
         this path (`combine_accepts_shared` excludes them), so a complete
-        result here is an error.
+        result here is an error. ``router_logits``: see
+        `routed_expert_forward`.
         """
         routed, is_complete = self.routed_expert_forward(
-            x, shared_partial=shared, shared_ready=shared_ready
+            x,
+            shared_partial=shared,
+            shared_ready=shared_ready,
+            router_logits=router_logits,
         )
         if is_complete:
             raise RuntimeError("a comm-fused step reached the shared-in-combine path")
@@ -3444,20 +3450,30 @@ class MoE(nn.Module):
         x: torch.Tensor,  # [num_tokens, dim]
     ) -> torch.Tensor:  # [num_tokens, dim]
         """Run shared_experts on `alt_stream` in parallel with routed_experts
-        on the current stream. Mirrors V2's pattern. Both reads of `x` are
-        independent; main stream waits on alt_stream's completion before
-        combining, unless the routed combine adds the shared output itself
-        (`FusedMoE.combine_accepts_shared`): then only the combine waits for it.
+        on the current stream, the routed chain captured first (as in V2 and
+        Kimi-K3). Both reads of `x` are independent; main stream waits on
+        alt_stream's completion before combining, unless the routed combine adds
+        the shared output itself (`FusedMoE.combine_accepts_shared`): then only
+        the combine waits for it.
         """
         routed_stream = torch.cuda.current_stream(x.device)
         self.alt_stream.wait_stream(routed_stream)
         if self.experts.combine_accepts_shared(x.shape[0]):
+            # The router GEMM is issued on the routed stream BEFORE the shared
+            # expert. Under graph replay the fork's first-captured branch keeps
+            # the launch stream: shared-first put the routed chain (router,
+            # top-k, dispatch, expert GEMMs) on a side stream and had the launch
+            # stream wait for it at the combine (one extra cross-stream wakeup
+            # per layer). Same kernels on the same inputs; only capture order.
+            router_logits = self.router_logits(x)
             with torch.cuda.stream(self.alt_stream):
                 shared = self.shared_experts.forward(x)
                 shared_ready = torch.cuda.Event()
                 shared_ready.record(self.alt_stream)
             shared.record_stream(routed_stream)
-            return self._routed_with_shared_in_combine(x, shared, shared_ready)
+            return self._routed_with_shared_in_combine(
+                x, shared, shared_ready, router_logits=router_logits
+            )
         shared_produced = False
         shared_waited = False
 

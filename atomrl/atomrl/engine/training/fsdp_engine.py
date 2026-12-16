@@ -44,9 +44,15 @@ from atomrl.core.config import (
     HFModelConfig,
     OptimizerConfig,
 )
-from atomrl.engine.training.base_engine import BaseEngine, BaseEngineCtx, EngineRegistry
+from atomrl.engine.training.base_engine import (
+    BaseEngine,
+    BaseEngineCtx,
+    EngineRegistry,
+    _sent_itemsize,
+)
 from atomrl.engine.training.fsdp_backend import FSDP2Backend
 from atomrl.utils.fsdp_utils import (
+    _clip_cpu_sharded_grad_norm_,
     fsdp2_clip_grad_norm_,
     load_fsdp_model_to_gpu,
     load_fsdp_optimizer,
@@ -106,7 +112,6 @@ class FSDP2Engine(BaseEngine):
         self.mode: str | None = None
         self.rank = dist.get_rank() if dist.is_initialized() else 0
 
-        self._is_offload_param = self.engine_config.param_offload
         self._is_offload_optimizer = self.engine_config.optimizer_offload
         self._is_lora = (
             self.model_config.lora.enabled and self.model_config.lora.rank > 0
@@ -118,7 +123,14 @@ class FSDP2Engine(BaseEngine):
 
     @property
     def is_param_offload_enabled(self) -> bool:
-        return self._is_offload_param
+        # Without a process group the backend returns an unsharded model.
+        return (
+            self.engine_config.param_offload and not self.uses_fsdp2_cpu_offload_policy
+        )
+
+    @property
+    def uses_fsdp2_cpu_offload_policy(self) -> bool:
+        return bool(getattr(self.module, "_atomrl_cpu_offload_policy", False))
 
     @property
     def is_optimizer_offload_enabled(self) -> bool:
@@ -129,22 +141,21 @@ class FSDP2Engine(BaseEngine):
         self._build_model_optimizer()
         self.to(
             device="cpu",
-            model=self._is_offload_param,
+            model=self.is_param_offload_enabled,
             optimizer=self._is_offload_optimizer,
-            grad=self._is_offload_param,
+            grad=self.is_param_offload_enabled,
         )
 
     def _build_model_optimizer(self) -> None:
         training_cfg = self._make_backend_config()
-
-        module = FSDP2Backend.build_model(self.model_name, training_cfg)
-        module = FSDP2Backend.apply_lumen_optimizations(module, self.quant_config)
-
-        if self._is_lora:
-            module = self._build_lora_module(module)
-
         fsdp_cfg = self._make_fsdp_config()
-        module = FSDP2Backend.apply_fsdp2(module, fsdp_cfg)
+        module = FSDP2Backend.build_sharded_model(
+            self.model_name,
+            training_cfg,
+            fsdp_cfg,
+            self.quant_config,
+            model_transform=self._build_lora_module if self._is_lora else None,
+        )
 
         self.module = module
 
@@ -389,6 +400,9 @@ class FSDP2Engine(BaseEngine):
             loss = torch.tensor(0.0, device=device)
             metrics = {}
 
+        # The score-centering head ([mb, S-1, k]) is only needed by the loss;
+        # keeping it in the per-step outputs would hold it for every micro.
+        model_output.pop("head_log_probs", None)
         meta = {
             "model_output": model_output,
             "loss": loss.detach().item(),
@@ -403,6 +417,11 @@ class FSDP2Engine(BaseEngine):
         micro_batch: dict[str, Any],
     ) -> dict[str, torch.Tensor]:
         """Compute log_probs (and optionally entropy / sum-pi-squared) from logits."""
+        if micro_batch.get("rollout_topk_ids") is not None:
+            raise NotImplementedError(
+                "score_centering is wired for the packed forward only "
+                "(use_packed_forward, the Ray actor default)"
+            )
         shift_logits = logits[:, :-1].contiguous()
         shift_labels = input_ids[:, 1:].contiguous()
 
@@ -434,6 +453,8 @@ class FSDP2Engine(BaseEngine):
         code expects. Applies verl's ``logits.div_(temperature)`` convention.
         """
         from atomrl.engine.training.packing import (
+            pack_shifted,
+            packed_selected_log_probs,
             packed_token_entropy,
             packed_token_log_probs,
             unpack_log_probs,
@@ -442,17 +463,43 @@ class FSDP2Engine(BaseEngine):
         logits = logits.squeeze(0)  # (total_tokens, V)
         S = int(micro_batch.get("_padded_seq_len", micro_batch["input_ids"].shape[1]))
         temperature = float(micro_batch.get("temperature", 1.0) or 1.0)
-
-        flat_lp = packed_token_log_probs(
-            logits,
-            packed.input_ids.squeeze(0),
-            packed.cu_seqlens,
-            temperature=temperature,
-        )
-        log_probs = unpack_log_probs(flat_lp, packed.cu_seqlens, packed.seq_lens, S)
-        result: dict[str, torch.Tensor] = {"log_probs": log_probs}
-
         meta = micro_batch.get("meta", {}) if isinstance(micro_batch, dict) else {}
+
+        head_ids = micro_batch.get("rollout_topk_ids")
+        result: dict[str, torch.Tensor] = {}
+        if head_ids is not None:
+            # Score centering: score [y, H] against one log-sum-exp per row.
+            # Not the fused CE path -- its in-place backward overwrites the
+            # logits buffer this op re-reads.
+            flat_head_ids = pack_shifted(head_ids.to(logits.device), packed.seq_lens)
+            flat_lp, flat_head = packed_selected_log_probs(
+                logits,
+                packed.input_ids.squeeze(0),
+                packed.cu_seqlens,
+                flat_head_ids,
+                # A Hugging Face head is never vocab-sharded.
+                vocab_size=None,
+                temperature=temperature,
+                chunk_rows=int(micro_batch.get("sc_chunk_rows", 4096) or 4096),
+            )
+            result["head_log_probs"] = unpack_log_probs(
+                flat_head,
+                packed.cu_seqlens,
+                packed.seq_lens,
+                S,
+            )
+        else:
+            flat_lp = packed_token_log_probs(
+                logits,
+                packed.input_ids.squeeze(0),
+                packed.cu_seqlens,
+                temperature=temperature,
+                # The entropy below reads the same logits.
+                consume_logits=not meta.get("calculate_entropy", False),
+            )
+        log_probs = unpack_log_probs(flat_lp, packed.cu_seqlens, packed.seq_lens, S)
+        result["log_probs"] = log_probs
+
         if meta.get("calculate_entropy", False):
             flat_ent = packed_token_entropy(
                 logits.detach(),
@@ -609,12 +656,22 @@ class FSDP2Engine(BaseEngine):
         assert self.module is not None
         clip = self.optimizer_config.clip_grad
 
-        try:
-            grad_norm = fsdp2_clip_grad_norm_(self.module.parameters(), max_norm=clip)
-        except RuntimeError:
-            grad_norm = torch.nn.utils.clip_grad_norm_(
-                self.module.parameters(), max_norm=clip
+        if self.uses_fsdp2_cpu_offload_policy:
+            grad_norm = _clip_cpu_sharded_grad_norm_(
+                self.module,
+                clip,
+                torch.device("cuda", torch.cuda.current_device()),
+                self.get_data_parallel_group(),
             )
+        else:
+            try:
+                grad_norm = fsdp2_clip_grad_norm_(
+                    self.module.parameters(), max_norm=clip
+                )
+            except RuntimeError:
+                grad_norm = torch.nn.utils.clip_grad_norm_(
+                    self.module.parameters(), max_norm=clip
+                )
 
         if isinstance(grad_norm, DTensor):
             grad_norm = grad_norm.full_tensor()
@@ -648,15 +705,23 @@ class FSDP2Engine(BaseEngine):
         if self.module is None:
             return
         if device in ("cuda", "gpu"):
-            if model:
+            if model and not self.uses_fsdp2_cpu_offload_policy:
                 load_fsdp_model_to_gpu(self.module)
-            if optimizer and self.optimizer is not None:
+            if (
+                optimizer
+                and self.optimizer is not None
+                and not self.uses_fsdp2_cpu_offload_policy
+            ):
                 load_fsdp_optimizer(self.optimizer, device)
             gc.collect()
         elif device == "cpu":
-            if model:
+            if model and not self.uses_fsdp2_cpu_offload_policy:
                 offload_fsdp_model_to_cpu(self.module)
-            if optimizer and self.optimizer is not None:
+            if (
+                optimizer
+                and self.optimizer is not None
+                and not self.uses_fsdp2_cpu_offload_policy
+            ):
                 offload_fsdp_optimizer(self.optimizer)
 
     # ------------------------------------------------------------------
@@ -671,7 +736,7 @@ class FSDP2Engine(BaseEngine):
         **kwargs: Any,
     ) -> None:
         assert self.module is not None
-        if self._is_offload_param:
+        if self.is_param_offload_enabled:
             load_fsdp_model_to_gpu(self.module)
 
         state = {
@@ -691,12 +756,12 @@ class FSDP2Engine(BaseEngine):
         if dist.is_initialized():
             dist.barrier()
 
-        if self._is_offload_param:
+        if self.is_param_offload_enabled:
             offload_fsdp_model_to_cpu(self.module)
 
     def load_checkpoint(self, local_path: str, **kwargs: Any) -> None:
         assert self.module is not None
-        if self._is_offload_param:
+        if self.is_param_offload_enabled:
             load_fsdp_model_to_gpu(self.module)
 
         rank = self.rank
@@ -715,7 +780,7 @@ class FSDP2Engine(BaseEngine):
         if dist.is_initialized():
             dist.barrier()
 
-        if self._is_offload_param:
+        if self.is_param_offload_enabled:
             offload_fsdp_model_to_cpu(self.module)
         if self._is_offload_optimizer and self.optimizer is not None:
             offload_fsdp_optimizer(self.optimizer)
@@ -724,11 +789,37 @@ class FSDP2Engine(BaseEngine):
     # Weight sync
     # ------------------------------------------------------------------
 
-    def get_per_tensor_param(self, **kwargs):
+    def largest_export_tensor_bytes(self, keep_fp32: bool = False) -> int:
+        return max(
+            (
+                t.numel() * _sent_itemsize(t.dtype, keep_fp32)
+                for t in self.module.state_dict().values()
+            ),
+            default=0,
+        )
+
+    def get_per_tensor_param(self, *, stage_on_gpu: bool = True, **kwargs):
+        """Return named tensors and adapter metadata.
+
+        With FSDP2 CPU offload, GPU staging yields a single-pass iterator
+        to stage one shard at a time. IPC sizes buckets separately via
+        largest_export_tensor_bytes() and passes stage_on_gpu=False to
+        stage CPU shards in the sender.
+        """
         assert self.module is not None
+        if self.uses_fsdp2_cpu_offload_policy:
+            params = self.module.state_dict().items()
+            if not stage_on_gpu:
+                return params, None
+            device = torch.device("cuda", torch.cuda.current_device())
+            # Stage one shard at a time for GPU-mesh collectives. The training
+            # parameter and its optimizer state stay on the CPU.
+            return (
+                (name, param.to(device, non_blocking=True)) for name, param in params
+            ), None
         load_fsdp_model_to_gpu(self.module)
         params = self.module.state_dict()
-        if self._is_offload_param:
+        if self.is_param_offload_enabled:
             offload_fsdp_model_to_cpu(self.module)
         return params.items(), None
 

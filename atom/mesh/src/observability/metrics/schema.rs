@@ -198,11 +198,19 @@ pub mod labels {
     pub const WORKER_HTTP: &str = "http";
     pub const WORKER_GRPC: &str = "grpc";
 
+    // Why a request with media fell back from E/P/D to PD
+    pub const ENCODE_FALLBACK_NO_WORKER: &str = "no_worker";
+    pub const ENCODE_FALLBACK_ERROR: &str = "error";
+    pub const ENCODE_FALLBACK_TIMEOUT: &str = "timeout";
+    pub const ENCODE_FALLBACK_NO_PARAMS: &str = "no_params";
+
     // Routing decisions
     pub const AFFINITY_HIT: &str = "hit";
     pub const AFFINITY_NEW: &str = "new";
+    pub const AFFINITY_INHERIT: &str = "inherit";
     pub const AFFINITY_REBIND: &str = "rebind";
     pub const AFFINITY_EXPIRED: &str = "expired";
+    pub const AFFINITY_REBALANCE: &str = "rebalance";
     pub const WORKER_CHANGE_RANK_MAPPING: &str = "rank_mapping";
     pub const DP_RANK_NONE: &str = "none";
     pub const CACHE_PROMPT: &str = "prompt";
@@ -258,6 +266,7 @@ pub mod names {
     pub const WORKER_CONNECTIONS_ACTIVE: &str = "mesh_worker_connections_active";
     pub const WORKER_REQUESTS_ACTIVE: &str = "mesh_worker_requests_active";
     pub const WORKER_PREFILL_TOKENS: &str = "mesh_worker_prefill_tokens";
+    pub const WORKER_DECODE_KV_TOKENS: &str = "mesh_worker_decode_kv_tokens";
     pub const WORKER_HEALTH: &str = "mesh_worker_health";
     pub const WORKER_HEALTH_CHECKS_TOTAL: &str = "mesh_worker_health_checks_total";
     pub const WORKER_SELECTION_TOTAL: &str = "mesh_worker_selection_total";
@@ -287,6 +296,7 @@ pub mod names {
     pub const WORKER_RETRIES_TOTAL: &str = "mesh_worker_retries_total";
     pub const WORKER_RETRIES_EXHAUSTED_TOTAL: &str = "mesh_worker_retries_exhausted_total";
     pub const WORKER_RETRY_BACKOFF_SECONDS: &str = "mesh_worker_retry_backoff_seconds";
+    pub const ENCODE_FALLBACKS_TOTAL: &str = "mesh_encode_fallbacks_total";
 
     pub const DISCOVERY_REGISTRATIONS_TOTAL: &str = "mesh_discovery_registrations_total";
     pub const DISCOVERY_DEREGISTRATIONS_TOTAL: &str = "mesh_discovery_deregistrations_total";
@@ -437,6 +447,12 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
         status: MetricStatus::Active,
     },
     MetricSpec {
+        name: names::WORKER_DECODE_KV_TOKENS,
+        kind: MetricKind::Gauge,
+        help: "Prompt tokens charged to a decode worker (url@rank) from placement until its decode response finishes, whatever the decode policy; only requests the router tokenized are charged: gRPC PD tokenizes every request, HTTP PD only when the prefill or decode policy uses tokens (so it stays 0 there under round_robin on both pools)",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
         name: names::WORKER_HEALTH,
         kind: MetricKind::Gauge,
         help: "Worker health status (1=healthy, 0=unhealthy)",
@@ -578,6 +594,12 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
         name: names::WORKER_RETRIES_EXHAUSTED_TOTAL,
         kind: MetricKind::Counter,
         help: "Requests that exhausted all retries by worker_type and endpoint",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::ENCODE_FALLBACKS_TOTAL,
+        kind: MetricKind::Counter,
+        help: "Requests with media whose prefill encoded the media itself, by reason",
         status: MetricStatus::Active,
     },
     MetricSpec {

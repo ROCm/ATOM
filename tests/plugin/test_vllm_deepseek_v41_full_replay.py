@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """GPU-only V4.1 metadata publication -> real compression graph regressions.
 
 Run this file explicitly in a ROCm environment, with GPU visibility/resource
@@ -400,8 +402,8 @@ def test_profile_to_serving_full_graph_rebinds_real_engram_and_cache(
     from atom.plugin.vllm import req_id_passthrough_patch as passthrough
     from atom.plugin.vllm.deepseek_v4_prefix_patch import _mark_v4_proxy_cache_mode
     from atom.utils.forward_context import get_forward_context
+    from tests.gpu.model_ops.engram.test_overlap import make_staging
     from tests.model_ops.engram.test_hash_bounds import build, tiny_config
-    from tests.model_ops.engram.test_overlap import make_staging
 
     mapping = build(tiny_config())
     total = _CAPACITY * width

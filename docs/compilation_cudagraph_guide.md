@@ -95,9 +95,12 @@ This is useful for prefill/decode disaggregated (P/D) setups where decode latenc
 
 ### FULL_AND_TR_HYBRID (value: (FULL, TR_HYBRID))
 
-A tuple mode that the native runner records exactly as `TR_HYBRID`
-(`ModelRunner._tr_hybrid_active` asks `uses_tr_hybrid()`): decode batches
-replay token graphs as well, and no full decode graph is captured.
+The native runner handles this mode the same way as `TR_HYBRID`. With
+DeepSeek-V4 mixed scheduling enabled, pure decode uses the FULL whole-forward
+request graphs and pure prefill runs eagerly. A DP group can replay a prefill
+token bucket when at least one rank has a native mixed batch and every rank
+can use the same recorded width. Other native TR_HYBRID configurations keep
+their existing decode token-graph path.
 
 ### Helper methods
 
@@ -337,7 +340,7 @@ A recording serves prefill and decode steps of its token count alike, so a decod
 
 Every recording (`TokenGraph.record`, and through it `ReqGraph` and `DraftGraph`) first waits out the NCCL watchdog (`atom/distributed/nccl_watchdog.py:drain_nccl_works`). A collective recorded into the graph joins its NCCL stream into the capture, and a watchdog poll of an eager collective still pending on that stream fails with `hipErrorCapturedEvent` and invalidates the capture; `torch.cuda.synchronize()` alone does not prevent it.
 
-aiter's custom collectives keep their registered (direct-read) capture path inside token graphs, as under FULL: each recorded collective reads its peers' inputs at the addresses the recording gave them, which a segment's pool holds fixed, and the kernels' closing barrier keeps a rank from overwriting an input before every peer has read it. A recording's collectives are thus sized by its bucket, so under DP attention every rank of a step some rank prefills -- a rank with no request, which runs the group's prefill phase, included, and without the prefill delayer a decoding rank too -- replays the prefill bucket holding the group's largest row count (`ForwardMode._pad_to_token_graph`); ranks on different buckets, or one running eagerly beside a replay, would hang. A decoding rank keys its lookup under the prefill phase (`region_graph._phase`) and runs its own decode in the attention regions. The copy-in path the removed PIECEWISE mode forced cost one device-to-device copy per collective (about 0.9 ms per DeepSeek-V4-Flash DP decode step).
+aiter's custom collectives keep their registered (direct-read) capture path inside token graphs, as under FULL: each recorded collective reads its peers' inputs at the addresses the recording gave them, which a segment's pool holds fixed, and the kernels' closing barrier keeps a rank from overwriting an input before every peer has read it. A recording's collectives are thus sized by its bucket, so under DP attention every rank of a step some rank prefills -- a rank with no request, which runs the group's prefill phase, included, and without the prefill delayer or under mixed scheduling a decoding rank too -- replays the prefill bucket holding the group's largest row count (`ForwardMode._pad_to_token_graph`); ranks on different buckets, or one running eagerly beside a replay, would hang. A decoding rank keys its lookup under the prefill phase (`region_graph._phase`) and runs its own decode in the attention regions. The copy-in path the removed PIECEWISE mode forced cost one device-to-device copy per collective (about 0.9 ms per DeepSeek-V4-Flash DP decode step).
 
 ## Compiler backend
 

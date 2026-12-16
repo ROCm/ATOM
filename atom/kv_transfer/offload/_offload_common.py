@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """Shared machinery for ATOM's dense and hybrid offload families.
 
@@ -212,14 +213,16 @@ def build_offload_engine(
 
     ``gpu_connector_factory(cfg, meta)`` builds the LMCache
     ``GPUConnectorInterface`` once the validated chunk size and uint8 metadata
-    exist. Returns ``(engine, cfg, meta)``. The metadata forces uint8 shapes;
-    ``fmt`` is a tensor-accepting ``MemoryFormat`` purely to satisfy the
-    LocalCPU allocator.
+    exist. Returns ``(engine, cfg, meta)``. Each uint8 object is one opaque
+    ``EC_TD`` record with shape ``(1, nbytes)``, so allocation, eviction and
+    cleanup agree on its record dimension. Request token coverage is separate.
     """
     from lmcache.v1.cache_engine import LMCacheEngineBuilder
-    from lmcache.v1.memory_management import MemoryFormat
 
-    from atom.kv_transfer.offload.metadata import ATOMRawBytesLMCacheMetadata
+    from atom.kv_transfer.offload.metadata import (
+        ATOMRawBytesLMCacheMetadata,
+        opaque_record_format,
+    )
 
     if cfg is None:
         cfg = offcfg.build_lmcache_config(getattr(config, "kv_transfer_config", None))
@@ -234,19 +237,19 @@ def build_offload_engine(
     engine = LMCacheEngineBuilder.get_or_create(
         engine_id, cfg, meta, gpu_connector, lambda t, s: None, lambda o, s: o
     )
-    engine.fmt = MemoryFormat.KV_2LTD
+    engine.fmt = opaque_record_format()
     engine.post_init()
     return engine, cfg, meta
 
 
 class LoadExecutor(ThreadPoolExecutor):
     """The load pool: every job rings the KV progress doorbell when it ends
-    (`ATOM_OFFLOAD_LOAD_EVENT_WAIT`; a plain pool otherwise).
+    (where the worker's engine serves one, `progress_doorbell.connect`; a plain
+    pool otherwise).
 
     A load job records its terminal result (`_done_load` / `_failed_load`)
     before it returns, so the ring follows the record; `get_finished` rearms
-    the doorbell before it drains them. With no doorbell installed
-    (`progress_doorbell.install`) the ring is a no-op.
+    the doorbell before it drains them.
     """
 
     def submit(self, fn, /, *args, **kwargs):
@@ -311,9 +314,12 @@ class OffloadWorkerMixin:
         self._save_executor = ThreadPoolExecutor(
             max_workers=n_save, thread_name_prefix=f"{thread_name_prefix}-save"
         )
-        load_pool = (
-            LoadExecutor if envs.ATOM_OFFLOAD_LOAD_EVENT_WAIT else ThreadPoolExecutor
-        )
+        # The engine decided whether rings are consumed (`progress_doorbell.serve`):
+        # its channel's address, or None.
+        if progress_doorbell.connect(config.kv_progress_doorbell_addr):
+            load_pool = LoadExecutor
+        else:
+            load_pool = ThreadPoolExecutor
         self._load_executor = load_pool(
             max_workers=n_load, thread_name_prefix=f"{thread_name_prefix}-load"
         )

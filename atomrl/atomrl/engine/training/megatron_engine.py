@@ -24,7 +24,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
@@ -35,8 +35,8 @@ import torch.nn.functional as F
 
 from atomrl.algorithms.loss_functions import (
     asymmetric_clip_loss,
-    kl_penalty,
     policy_gradient_loss,
+    reference_kl_penalty,
 )
 from atomrl.core.protocol import DataProto
 from atomrl.core.types import AlgorithmName
@@ -49,6 +49,8 @@ from atomrl.engine.training.bridges.gpt import (
 )
 from atomrl.engine.training.megatron_base_engine import (
     _response_mask_is_token_indexed,
+    check_main_params_match_model,
+    force_gloo_dp_zero_gather,
     moe_dispatcher_kwargs,
 )
 
@@ -558,6 +560,9 @@ class _FusedTokenLogProb(torch.autograd.Function):
 class MegatronEngine(BaseEngine):
     """Megatron-Core GPTModel engine (Qwen3 dense/MoE, BF16, TP/PP/EP/DP)."""
 
+    def largest_export_tensor_bytes(self, keep_fp32: bool = False) -> int:
+        return self._recorded_export_tensor_bytes(keep_fp32)
+
     def __init__(
         self, model_config, engine_config, optimizer_config, model_name: str = ""
     ):
@@ -871,6 +876,7 @@ class MegatronEngine(BaseEngine):
             num_experts,
         )
         hf_state = load_hf_safetensors(self.model_name)
+        self._record_export_sizes(hf_state)
         meg_state = hf_to_megatron(
             hf_state,
             self._dims,
@@ -1980,6 +1986,7 @@ class MegatronEngine(BaseEngine):
                     packed.input_ids.squeeze(0),
                     packed.cu_seqlens,
                     temperature=temperature,
+                    consume_logits=not want_ent,  # the entropy reads them too
                 )
                 chunk_lp = unpack_log_probs(
                     flat_lp,
@@ -2278,6 +2285,75 @@ class MegatronEngine(BaseEngine):
             )
         return metrics
 
+    @staticmethod
+    def _row_policy_loss(
+        algo_name: str,
+        cfg_fn: Callable[[str, Any], Any],
+        token_lp: torch.Tensor,
+        old_lp: torch.Tensor,
+        adv: torch.Tensor,
+        *,
+        mask: torch.Tensor | None,
+        rollout_is_weights: torch.Tensor | None,
+        ref_lp: torch.Tensor | None,
+        batch_num_tokens: int | None,
+        dp_size: int,
+        loss_agg_mode: str,
+        global_batch_size: int | None,
+    ) -> torch.Tensor:
+        """One row's loss in each of this engine's update loops: the
+        algorithm's policy-gradient loss on its grad-carrying ``token_lp``,
+        plus the reference KL (``reference_kl_penalty``)."""
+        if algo_name == AlgorithmName.DAPO.value:
+            loss = asymmetric_clip_loss(
+                token_lp,
+                old_lp,
+                adv,
+                float(cfg_fn("clip_ratio_low", 0.2)),
+                float(cfg_fn("clip_ratio_high", 0.28)),
+                mask=mask,
+                clip_ratio_c=float(cfg_fn("clip_ratio_c", 0.0)),
+                batch_num_tokens=batch_num_tokens,
+                dp_size=dp_size,
+                rollout_is_weights=rollout_is_weights,
+            )
+        elif algo_name == AlgorithmName.GRPO.value:
+            loss = asymmetric_clip_loss(
+                token_lp,
+                old_lp,
+                adv,
+                float(cfg_fn("clip_ratio", 0.2)),
+                float(cfg_fn("clip_ratio_high", 0.28)),
+                mask=mask,
+                batch_num_tokens=batch_num_tokens,
+                dp_size=dp_size,
+                loss_agg_mode=loss_agg_mode,
+                global_batch_size=global_batch_size,
+                rollout_is_weights=rollout_is_weights,
+            )
+        else:
+            loss = policy_gradient_loss(
+                token_lp,
+                old_lp,
+                adv,
+                float(cfg_fn("clip_ratio", 0.2)),
+                mask=mask,
+            )
+        ref_kl = reference_kl_penalty(
+            algo_name,
+            cfg_fn,
+            token_lp,
+            ref_lp,
+            mask=mask,
+            loss_agg_mode=loss_agg_mode,
+            dp_size=dp_size,
+            batch_num_tokens=batch_num_tokens,
+            global_batch_size=global_batch_size,
+        )
+        if ref_kl is not None:
+            loss = loss + ref_kl.coeff * ref_kl.value
+        return loss
+
     def _engine_update_policy_rowwise(
         self,
         seqs,
@@ -2361,44 +2437,20 @@ class MegatronEngine(BaseEngine):
             ref_lp = ref_lp0[..., :Le] if ref_lp0 is not None else None
             rlp = rlp0[..., :Le] if rlp0 is not None else None
 
-            if algo_name == AlgorithmName.DAPO.value:
-                loss = asymmetric_clip_loss(
-                    token_lp,
-                    old_lp,
-                    adv,
-                    float(_cfg("clip_ratio_low", 0.2)),
-                    float(_cfg("clip_ratio_high", 0.28)),
-                    mask=mask,
-                    clip_ratio_c=float(_cfg("clip_ratio_c", 0.0)),
-                    batch_num_tokens=bnt,
-                    dp_size=dp,
-                    rollout_is_weights=ris,
-                )
-            elif algo_name == AlgorithmName.GRPO.value:
-                loss = asymmetric_clip_loss(
-                    token_lp,
-                    old_lp,
-                    adv,
-                    float(_cfg("clip_ratio", 0.2)),
-                    float(_cfg("clip_ratio_high", 0.28)),
-                    mask=mask,
-                    batch_num_tokens=bnt,
-                    dp_size=dp,
-                    loss_agg_mode=loss_agg_mode,
-                    global_batch_size=global_batch_size,
-                    rollout_is_weights=ris,
-                )
-            else:
-                loss = policy_gradient_loss(
-                    token_lp,
-                    old_lp,
-                    adv,
-                    float(_cfg("clip_ratio", 0.2)),
-                    mask=mask,
-                )
-            kl_c = float(_cfg("kl_coeff", 0.0))
-            if kl_c > 0.0 and ref_lp is not None:
-                loss = loss + kl_c * kl_penalty(token_lp, ref_lp, mask=mask)
+            loss = self._row_policy_loss(
+                algo_name,
+                _cfg,
+                token_lp,
+                old_lp,
+                adv,
+                mask=mask,
+                rollout_is_weights=ris,
+                ref_lp=ref_lp,
+                batch_num_tokens=bnt,
+                dp_size=dp,
+                loss_agg_mode=loss_agg_mode,
+                global_batch_size=global_batch_size,
+            )
 
             loss.backward()
             loss_accum += float(loss.detach())
@@ -2543,6 +2595,7 @@ class MegatronEngine(BaseEngine):
                 packed.input_ids.squeeze(0),
                 packed.cu_seqlens,
                 temperature=temperature,
+                consume_logits=True,  # nothing reads the logits afterwards
             )
             token_log_probs = unpack_log_probs(
                 flat_lp,
@@ -2608,44 +2661,20 @@ class MegatronEngine(BaseEngine):
                 ref_lp = ref_lp0[..., :Le] if ref_lp0 is not None else None
                 rlp = rlp0[..., :Le] if rlp0 is not None else None
 
-                if algo_name == AlgorithmName.DAPO.value:
-                    row_loss = asymmetric_clip_loss(
-                        row_lp_t,
-                        old_lp,
-                        adv,
-                        float(_cfg("clip_ratio_low", 0.2)),
-                        float(_cfg("clip_ratio_high", 0.28)),
-                        mask=mask,
-                        clip_ratio_c=float(_cfg("clip_ratio_c", 0.0)),
-                        batch_num_tokens=bnt,
-                        dp_size=dp,
-                        rollout_is_weights=ris,
-                    )
-                elif algo_name == AlgorithmName.GRPO.value:
-                    row_loss = asymmetric_clip_loss(
-                        row_lp_t,
-                        old_lp,
-                        adv,
-                        float(_cfg("clip_ratio", 0.2)),
-                        float(_cfg("clip_ratio_high", 0.28)),
-                        mask=mask,
-                        batch_num_tokens=bnt,
-                        dp_size=dp,
-                        loss_agg_mode=loss_agg_mode,
-                        global_batch_size=global_batch_size,
-                        rollout_is_weights=ris,
-                    )
-                else:
-                    row_loss = policy_gradient_loss(
-                        row_lp_t,
-                        old_lp,
-                        adv,
-                        float(_cfg("clip_ratio", 0.2)),
-                        mask=mask,
-                    )
-                kl_c = float(_cfg("kl_coeff", 0.0))
-                if kl_c > 0.0 and ref_lp is not None:
-                    row_loss = row_loss + kl_c * kl_penalty(row_lp_t, ref_lp, mask=mask)
+                row_loss = self._row_policy_loss(
+                    algo_name,
+                    _cfg,
+                    row_lp_t,
+                    old_lp,
+                    adv,
+                    mask=mask,
+                    rollout_is_weights=ris,
+                    ref_lp=ref_lp,
+                    batch_num_tokens=bnt,
+                    dp_size=dp,
+                    loss_agg_mode=loss_agg_mode,
+                    global_batch_size=global_batch_size,
+                )
 
                 chunk_loss = chunk_loss + row_loss
                 loss_accum += float(row_loss.detach())
@@ -2830,44 +2859,20 @@ class MegatronEngine(BaseEngine):
             ref_lp = ref_lp0[..., :Le] if ref_lp0 is not None else None
             rlp = rlp0[..., :Le] if rlp0 is not None else None
 
-            if algo_name == AlgorithmName.DAPO.value:
-                loss = asymmetric_clip_loss(
-                    token_lp,
-                    old_lp,
-                    adv,
-                    float(_cfg("clip_ratio_low", 0.2)),
-                    float(_cfg("clip_ratio_high", 0.28)),
-                    mask=mask,
-                    clip_ratio_c=float(_cfg("clip_ratio_c", 0.0)),
-                    batch_num_tokens=bnt,
-                    dp_size=dp,
-                    rollout_is_weights=ris,
-                )
-            elif algo_name == AlgorithmName.GRPO.value:
-                loss = asymmetric_clip_loss(
-                    token_lp,
-                    old_lp,
-                    adv,
-                    float(_cfg("clip_ratio", 0.2)),
-                    float(_cfg("clip_ratio_high", 0.28)),
-                    mask=mask,
-                    batch_num_tokens=bnt,
-                    dp_size=dp,
-                    loss_agg_mode=loss_agg_mode,
-                    global_batch_size=global_batch_size,
-                    rollout_is_weights=ris,
-                )
-            else:
-                loss = policy_gradient_loss(
-                    token_lp,
-                    old_lp,
-                    adv,
-                    float(_cfg("clip_ratio", 0.2)),
-                    mask=mask,
-                )
-            kl_c = float(_cfg("kl_coeff", 0.0))
-            if kl_c > 0.0 and ref_lp is not None:
-                loss = loss + kl_c * kl_penalty(token_lp, ref_lp, mask=mask)
+            loss = self._row_policy_loss(
+                algo_name,
+                _cfg,
+                token_lp,
+                old_lp,
+                adv,
+                mask=mask,
+                rollout_is_weights=ris,
+                ref_lp=ref_lp,
+                batch_num_tokens=bnt,
+                dp_size=dp,
+                loss_agg_mode=loss_agg_mode,
+                global_batch_size=global_batch_size,
+            )
 
             loss_accum[0] += float(loss.detach())
             n_rows[0] += 1
@@ -3234,6 +3239,7 @@ class MegatronEngine(BaseEngine):
         """
         import megatron.core.dist_checkpointing as dc
 
+        force_gloo_dp_zero_gather(self.optimizer)
         state = self._dist_sharded_state_dict(is_loading=False)
         state["global_step"] = int(global_step)
         if self.lr_scheduler is not None:
@@ -3338,9 +3344,14 @@ class MegatronEngine(BaseEngine):
                 rank,
                 local_path,
             )
+        step = int(loaded.get("global_step", 0))
+        del loaded  # the loaded state is a full CPU copy of the checkpoint
+        check_main_params_match_model(
+            self.optimizer, rank, f"after loading {local_path}"
+        )
         if dist.is_initialized():
             dist.barrier()
-        return int(loaded.get("global_step", 0))
+        return step
 
 
 @EngineRegistry.register(model_type="language_model", backend="megatron")

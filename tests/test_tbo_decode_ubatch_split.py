@@ -1,21 +1,23 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A TBO decode step's micro-batches are cut by request, as its graphs are
 recorded (`cut_decode_ubatches`): each takes half the bucket's requests and
 half its running tokens, the same on every step of the bucket, so a recording
 replays any of them, and its requests' tokens -- packed however this rank
 scheduled them -- are gathered into that half and scattered back
-(`decode_ubatch_token_order`)."""
+(`decode_ubatch_token_order`). A recording replayed on a GPU:
+`gpu.test_tbo_decode_ubatch_split`."""
 
 import types
 
 import numpy as np
 import pytest
 import torch
+from tbo_decode_ubatch_split_helpers import forward_vars, split_decode_metadata
 
 from atom.config import Config
-from atom.utils import CpuGpuBuffer
-from atom.utils.forward_context import Context, ForwardContext, get_forward_context
-from atom.utils.tbo import ubatch_wrapper as wrapper_module
+from atom.utils.forward_context import Context, ForwardContext
 from atom.utils.tbo.ubatch_splitting import (
     cut_decode_ubatches,
     decode_ubatch_token_order,
@@ -79,107 +81,12 @@ def test_decode_tbo_makes_every_bucket_past_two_even():
     assert Config.capture_sizes.fget(config) == [1, 2, 3, 4, 5, 7, 16]
 
 
-def _forward_vars(running_tokens, device):
-    return {
-        "ubatch_token_order": CpuGpuBuffer(
-            running_tokens,
-            dtype=torch.int64,
-            device=device,
-            pin_memory=device != "cpu",
-        ),
-        "ubatch_scheduled_tokens": CpuGpuBuffer(
-            2, dtype=torch.int32, device=device, pin_memory=device != "cpu"
-        ),
-    }
-
-
-def _split_decode_metadata(var, slices, scheduled_tokens):
-    """A split decode's step metadata as the TBO wrapper receives it: the
-    token order and each micro-batch's scheduled tokens `prepare_query_metadata`
-    staged, handed over on the metadata (`_attach_decode_ubatch_order`)."""
-    decode_ubatch_token_order(slices, scheduled_tokens, var["ubatch_token_order"].np)
-    var["ubatch_scheduled_tokens"].np[:] = [s.scheduled_tokens for s in slices]
-    for name in ("ubatch_token_order", "ubatch_scheduled_tokens"):
-        var[name].gpu.copy_(var[name].cpu)
-    scheduled = var["ubatch_scheduled_tokens"].gpu
-    return types.SimpleNamespace(
-        ubatch_token_order=var["ubatch_token_order"].gpu[: slices[-1].token_slice.stop],
-        ubatches=[
-            types.SimpleNamespace(scheduled_tokens_gpu=scheduled[i : i + 1])
-            for i in range(len(slices))
-        ],
-    )
-
-
-class _TokenWise(torch.nn.Module):
-    """A model computing each of its pass's scheduled tokens on its own, its
-    other tokens zero, from the device count a recording replays."""
-
-    def forward(self, input_ids, positions):
-        scheduled = get_forward_context().context.scheduled_tokens_gpu
-        tokens = torch.arange(input_ids.shape[0], device=input_ids.device)
-        out = (input_ids * 1000 + positions).to(torch.float32)
-        return torch.where(tokens < scheduled, out, 0.0)[:, None]
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-def test_a_split_step_replays_its_recording_like_the_whole_step(monkeypatch):
-    """One recording of the bucket serves steps whose requests are packed
-    differently: each returns what the unsplit step does, token for token."""
-    running_bs, running_tokens = 4, 20
-    var = _forward_vars(running_tokens, "cuda")
-    builder = types.SimpleNamespace(
-        ubatch_forward=lambda metadata: torch.cuda.stream(torch.cuda.current_stream()),
-    )
-    wrapper = UBatchWrapper(_TokenWise(), builder)
-    input_ids = torch.zeros(running_tokens, dtype=torch.int64, device="cuda")
-    positions = torch.zeros_like(input_ids)
-    current = {}
-    monkeypatch.setattr(wrapper_module, "get_forward_context", lambda: current["ctx"])
-
-    def step(lengths):
-        slices = cut_decode_ubatches(running_bs, running_tokens, lengths)
-        scheduled_tokens = int(lengths.sum())
-        current["ctx"] = ForwardContext(
-            attn_metadata=_split_decode_metadata(var, slices, scheduled_tokens),
-            context=Context(
-                positions=None,
-                scheduled_bs=len(lengths),
-                scheduled_tokens=scheduled_tokens,
-                running_bs=running_bs,
-                running_tokens=running_tokens,
-            ),
-            ubatch_slices=slices,
-        )
-        input_ids.copy_(torch.randint(1, 100, (running_tokens,)))
-        positions.copy_(torch.randint(0, 999, (running_tokens,)))
-        return scheduled_tokens
-
-    step(np.array([5, 5, 5, 5]))
-    wrapper(input_ids, positions)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        recorded = wrapper(input_ids, positions)
-    for lengths in (
-        np.array([3, 3, 3]),
-        np.array([1, 5, 2, 5]),
-        np.array([5, 5, 5, 5]),
-    ):
-        scheduled = step(lengths)
-        eager = wrapper(input_ids, positions)
-        graph.replay()
-        whole = (input_ids * 1000 + positions).to(torch.float32)[:, None]
-        whole[scheduled:] = 0.0
-        torch.testing.assert_close(eager, whole, rtol=0, atol=0)
-        torch.testing.assert_close(recorded, whole, rtol=0, atol=0)
-
-
 def test_micro_batch_contexts_read_their_tokens_and_counts_in_order():
     """A micro-batch's positions are its own tokens' and its scheduled count is
     its own requests', both off the step's token order; scratch is laid out
     end to end, so two in flight never share it."""
     slices = cut_decode_ubatches(4, 12, np.array([2, 1, 3]))
-    metadata = _split_decode_metadata(_forward_vars(12, "cpu"), slices, 6)
+    metadata = split_decode_metadata(forward_vars(12, "cpu"), slices, 6)
     order = metadata.ubatch_token_order
     wrapper = UBatchWrapper(torch.nn.Identity(), types.SimpleNamespace())
     positions = torch.arange(12, dtype=torch.int64)

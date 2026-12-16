@@ -10,7 +10,7 @@ Atomesh can also run in an **ATOM standalone** mode. In this mode, Python owns t
 - **Regular mode**: Single-pool routing as a performance baseline
 - **Dual protocol**: HTTP and gRPC through a shared reliability layer
 - **gRPC pipeline**: Rust-side tokenization, reasoning parsing, and tool-call execution for high throughput
-- **Load balancing**: Random, round-robin, cache-aware (prefix tree), power-of-two, and prefix-hash strategies, with DP-aware scheduling where applicable
+- **Load balancing**: Random, round-robin, cache-aware (prefix tree), power-of-two, prefix-hash, and PD-decode least-load strategies, with DP-aware scheduling where applicable
 - **Reliability**: Retries with exponential backoff, per-worker circuit breakers, rate limiting, and request queuing
 - **Observability**: 40+ Prometheus metrics and structured logging
 - **Multi-backend**: SGLang worker backend
@@ -69,6 +69,35 @@ listing it; accepting an unknown JSON field does not establish rank-routing supp
 
 ## Installation
 
+### Install the wheel
+
+Releases of Atomesh are on the [ATOM releases page](https://github.com/ROCm/ATOM/releases),
+under tags of their own, `atomesh-v<version>`. The wheel is the `atomesh`
+executable alone, with no Python dependency: installing it into another
+server's image (vLLM's, SGLang's) changes no other package there.
+
+```bash
+pip install atomesh==<version> --no-index \
+  --find-links https://github.com/ROCm/ATOM/releases/expanded_assets/atomesh-v<version>
+atomesh --version    # atomesh <version> (<commit>)
+```
+
+- One wheel, `atomesh-<version>-py3-none-manylinux_2_34_x86_64.whl`, for every
+  Python 3: the executable links no libpython, so it runs beside any Python, or
+  none. Linux x86_64, glibc 2.34 or later (Ubuntu 22.04's is 2.35).
+- `--no-index` keeps pip to the release page. To pin the files as well, pass the
+  hashes in the release's `SHA256SUMS` with `--require-hashes`.
+- A build of a commit between releases is `<version>.dev<the commit's minute, UTC>`,
+  published as a pre-release.
+- The wheel is the router: every default feature but `python`, the token bridge
+  of ATOM standalone (`USE_ATOMESH_ENTRYPOINTS=1`). That is `libmesh.so`'s to
+  serve, which is built with ATOM (below), not shipped here; `atomesh launch`
+  routes to ATOM, vLLM and SGLang workers alike.
+- A maintainer publishes with the `ATOMesh Release Package` workflow
+  (`.github/workflows/atomesh-release.yaml`): `release_type` `release` for the
+  version in `Cargo.toml`, `dev` for any other commit. A published version is
+  never replaced; bump `Cargo.toml` after a release.
+
 ### Prerequisites
 
 - **Rust and Cargo**
@@ -97,7 +126,16 @@ cargo build --release
 
 # Release build with optional Envoy ext-proc support
 cargo build --release --features ext-proc
+
+# The router alone, as the wheel is built: no token bridge, no libpython
+cargo build --release --no-default-features --features grpc-client --bin atomesh
 ```
+
+The `python` feature, on by default, is ATOM standalone's token bridge
+(`routers::atom_bridge`) and the `atomesh_runner` module Python starts Atomesh
+through. Its pyo3 links libpython into `libmesh.so` and into `atomesh`, which
+then start only where that CPython's `libpython3.X.so.1.0` is found. Code
+outside those two modules compiles without it; CI checks that it does.
 
 Default builds exclude ext-proc code, its protobuf generation step, and the
 `--ext-proc*` CLI options. Enabling the Cargo feature makes those options
@@ -239,6 +277,13 @@ one that sends to them:
 Startup waits for encode workers like prefill and decode, and `/workers`
 counts them as `encode_count`.
 
+For an image chat request, prefill waits at most `--encode-timeout-secs`
+(default 30) for an encode worker, then encodes the media itself.
+
+Start each prefill ATOM server with `--accept-ec-transfer-params`. Without it,
+prefill drops the encode worker's `ec_transfer_params` and runs its own vision
+tower, so every request is encoded twice and E/P/D serves like PD.
+
 With `--backend atom`, `--atom-pd-concurrent` (default off) sends a relay-mode
 `/v1/chat/completions` request to decode while prefill runs, as a two-line body
 on `/v1/pd/late_kv/chat/completions`: the request, then prefill's
@@ -246,6 +291,61 @@ on `/v1/pd/late_kv/chat/completions`: the request, then prefill's
 decode that answers 404 gets the serial relay's request instead (logged once).
 A prefill failure aborts decode's body before the second line, so decode
 enqueues nothing.
+
+For native vLLM MoRI-IO READ, select `--backend vllm --vllm-kv-connector moriio-read`
+with `--pd-disaggregation --prefill http://P:8000 --decode http://D:8000`.
+Configure both workers with `MoRIIOConnector`, `read_mode: true`, empty `proxy_ip`,
+and distinct routable handshake/notify listeners. This mode uses static URLs,
+equal TP and DP=1; it does not query Mooncake bootstrap or implement ZMQ discovery.
+The default vLLM connector remains Mooncake.
+
+READ runs prefill non-streaming for one token, then validates and relays its
+`kv_transfer_params` to decode along with the original generation request. The
+worker contract is [vLLM 4fab5a0's explicit READ metadata](https://github.com/vllm-project/vllm/blob/4fab5a07475822c6eaa971dceb2e2220d0446808/vllm/distributed/kv_transfer/kv_connector/v1/moriio/moriio_connector.py):
+grouped block IDs, peer engine/address/ports, TP and DP metadata, actual rank
+ownership, and the matching transfer ID. Unknown metadata fields are preserved.
+Missing or invalid metadata fails before decode with `502`
+(`prefill_missing_kv_transfer_params` or `invalid_kv_transfer_params`), with no
+local-prefill fallback. Each request must contain one prompt and request one
+completion, without `prompt_embeds`; other requests get `400 unsupported_request`
+in READ and WRITE.
+The router assigns both worker request IDs (body and `X-Request-ID`) from its
+transfer ID; session-affinity headers still follow the incoming request.
+
+Deploy one router with static workers and no automatic restart. Verify all workers'
+health and matching READ/TP configuration before sending traffic; the HTTP API
+does not expose the decoder's connector configuration. Worker images must implement
+the linked metadata and abort contract. The router never fabricates a transport
+ACK: vLLM handles consumer abort notifications and producer deferred release.
+Size producer `defer_timeout` to cover decoder admission plus transfer under load.
+Real RDMA, KV layout, offload and speculative decoding require GPU validation.
+
+For native vLLM **MoRI-IO WRITE**, use `--vllm-kv-connector moriio-write` and
+provide `--vllm-moriio-peers` as a JSON array covering every configured HTTP
+worker. Each entry supplies its exact advertised MoRI host, base handshake and
+notify ports, TP size and node-local DP size (a pair with a worker missing from
+them is refused with `500 unsupported_topology`):
+
+```sh
+atomesh launch --backend vllm --pd-disaggregation \
+  --prefill http://p:8000 --decode http://d:8000 \
+  --vllm-kv-connector moriio-write \
+  --vllm-moriio-peers '[{"url":"http://p:8000","host":"p","handshake_port":6300,"notify_port":6400,"tp_size":1,"dp_size":1},{"url":"http://d:8000","host":"d","handshake_port":6308,"notify_port":6408,"tp_size":1,"dp_size":4}]'
+```
+
+Both workers must use `read_mode: false` and an empty `proxy_ip`. Each HTTP
+worker must own a single-node DP pool; prefill DP must be 1 and P/D TP sizes must
+match. Decode uses its native internal DP load balancing; leave `--dp-aware`
+disabled. Use allocator-provided ports, including space for every PP/TP/DP
+rank, and a worker version supporting PP producers (vLLM #64693) when using PP.
+
+WRITE starts both HTTP legs concurrently with explicit peer metadata and a
+shared router-owned transfer ID. Decode allocates its blocks and reports its
+actual DP rank to prefill; the producer writes KV and the worker completion
+protocol waits for all PP stages. The router does not wait for READ metadata in
+the prefill response or synthesize completion ACKs. Original decode generation,
+tools and streaming fields are preserved. Static workers must remain on the
+declared listeners throughout a run; automatic worker restart is unsupported.
 
 Messages and Responses have no PD adapter: in PD mode `/v1/messages` and
 `/v1/responses` return `501 unsupported_api_topology`. Serve them from regular
@@ -269,6 +369,34 @@ USE_ATOMESH_ENTRYPOINTS=1 python -m atom.entrypoints.openai_server mesh-only \
 
 Supported reasoning parsers: `deepseek-r1`, `qwen3`, `qwen3-thinking`, `kimi`, `glm45`, `glm47`, `step3`, `minimax`.  
 Supported tool parsers: `json`, `python`, `xml`.
+
+#### ATOM gRPC workers
+
+An ATOM instance started with `--grpc-port` serves its own gRPC service,
+`atom.grpc.v1.AtomEngine` (`atom/entrypoints/grpc/atom_grpc.proto`). atomesh detects it
+without a runtime flag (probing SGLang, then vLLM, then ATOM) and reads its model,
+tokenizer path, chat template, default template kwargs and reasoning markers from
+GetModelInfo; with `--dp-aware`, its DP size from GetServerInfo; with `--kv-events`,
+where each of its ranks publishes KV events, also from GetServerInfo (an instance of
+several ranks is followed rank by rank when registered with `--dp-aware`, as over HTTP).
+An SGLang or vLLM gRPC worker reports no KV event sources over gRPC: it registers, is not
+followed, and the log says so.
+
+```bash
+python -m atom.entrypoints.openai_server --model <model> --server-port 8000 --grpc-port 31001
+./target/release/atomesh launch --worker-urls grpc://worker1:31001
+```
+
+atomesh renders and tokenizes each chat and sends ATOM token ids, the stop strings as
+token ids and the chat's structured-output fields; ATOM P/D pairs keep ATOM's relay or
+chunked KV transfer. Image, video, audio and embedding input is refused for ATOM
+workers, as is `/v1/responses`. Each request is one Generate call; with
+`--atom-grpc-session`, the requests to an instance share one Session stream instead,
+one message per engine step; one sampling `n` above 1 keeps its Generate call, which ATOM
+serves and its Session refuses. Over a Session, atomesh also hashes each prompt's prefix
+block chain for an instance that asks for it: one started with
+`ATOM_GRPC_ROUTER_PREFIX_HASH=1`, which is off by default and for an instance whose gRPC
+port only atomesh can reach (see `docs/environment_variables.md`).
 
 ## Architecture
 
@@ -307,6 +435,7 @@ Supported tool parsers: `json`, `python`, `xml`.
 | `power_of_two` | Chooses the lighter of two randomly sampled workers |
 | `prefix_hash` | Consistent prefix hashing |
 | `agentic` | Prefill and regular pools. Lowest prefill cost: queued prefill tokens, plus the prompt tokens the worker's GPU cache does not hold (from `--kv-events`, or a text tree for requests the index cannot match), plus `--agentic-request-token-equivalent` (512) per in-flight request. See [agentic routing](docs/agentic_cost.md) |
+| `least_load` | PD decode only. Lowest outstanding cost at `url@rank`: the prompt tokens charged to its decode (`mesh_worker_decode_kv_tokens`, from placement until the decode response ends; it uses tokens, so the router tokenizes each request it can), plus `--agentic-request-token-equivalent` (512, shared with `agentic`) per in-flight request. While this request or a healthy candidate's in-flight request has no token count, the choice compares in-flight counts. With prompts far longer than 512 tokens the choice is by tokens alone, which on a DP decode pool leaves the ranks' in-flight request counts apart (ITL +3.1 to 3.6% at AgentX C512 against the engine's own `least_requests` balancer) |
 
 In PD mode, use `--prefill-policy`, `--decode-policy` and `--encode-policy` for per-mode overrides.
 

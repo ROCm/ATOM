@@ -173,14 +173,17 @@ _M3_CONFIG = SimpleNamespace(
 )
 
 
-def _m3_layer(m, monkeypatch, native_mxfp8):
-    """`M3DSparkDecoderLayer` through its own `__init__` at TP 1, on a native
-    1x32 FP8 checkpoint config or an unquantized one. Only the TP size and the
-    rope (which build no linear or norm) are stood in."""
-    group = SimpleNamespace(world_size=1, rank_in_group=0)
+def _m3_layer(m, monkeypatch, native_mxfp8, tp=1, first=True, arch="gfx950", pull=True):
+    """`M3DSparkDecoderLayer` through its own `__init__` at TP ``tp`` (rank 0),
+    on a native 1x32 FP8 checkpoint config or an unquantized one. Only the TP
+    size, the arch, aiter's pull MXFP8 probe and the rope (which build no
+    linear or norm) are stood in."""
+    group = SimpleNamespace(world_size=tp, rank_in_group=0)
     monkeypatch.setattr(m.linear, "get_tp_group", lambda: group)
-    for mod in (m.m3, m.m3_mlp):
-        monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: 1)
+    for mod in (m.m3, m.m3_mlp, m.layernorm):
+        monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: tp)
+    monkeypatch.setattr(m.layernorm, "get_gfx_runtime", lambda: arch)
+    monkeypatch.setattr(m.layernorm, "_aiter_pull_mxfp8", lambda: pull)
     monkeypatch.setattr(m.m3, "get_rope", lambda *a, **k: torch.nn.Identity())
     qc = None
     if native_mxfp8:
@@ -192,7 +195,7 @@ def _m3_layer(m, monkeypatch, native_mxfp8):
         )
     atom_config = SimpleNamespace(kv_cache_dtype="fp8", kv_transfer_config={})
     return m.m3.M3DSparkDecoderLayer(
-        atom_config, _M3_CONFIG, qc, layer_num=0, prefix="layers.0"
+        atom_config, _M3_CONFIG, qc, layer_num=0, prefix="layers.0", first=first
     )
 
 
@@ -296,3 +299,100 @@ def test_shards_that_one_gemm_cannot_serve_do_not_concatenate(m, kw):
     # a shard that is not native A8, runs bf16 or has a bias: not even alone
     if {"runs_bf16", "bias"} & kw.keys() or kw.get("native_a8_group_rows", 1) is None:
         assert m.draft.concat_row_shards([other, other]) is None
+
+
+@pytest.mark.parametrize(
+    "tp, arch, pull, folds",
+    [
+        (4, "gfx950", True, True),  # pull MXFP8 at TP4
+        (4, "gfx950", False, False),  # an aiter without it
+        (2, "gfx950", True, False),  # the pull schedule is TP4 only
+        (4, "gfx1250", True, False),  # not measured there
+        (4, "gfx942", True, False),
+        (1, "gfx950", True, False),  # nothing to reduce
+    ],
+)
+@pytest.mark.parametrize("first", [True, False])
+def test_the_m31_draft_layer_folds_its_all_reduces_where_aiter_serves_mxfp8(
+    m, monkeypatch, tp, arch, pull, folds, first
+):
+    layer = _m3_layer(
+        m, monkeypatch, native_mxfp8=True, tp=tp, first=first, arch=arch, pull=pull
+    )
+    assert layer.fused_ar == folds
+    assert layer.self_attn.o_proj.reduce_results == (not folds)
+    assert layer.mlp.down_proj.reduce_results == (not folds)
+    # the first layer's input is the replicated block embedding: nothing to fold
+    assert layer.input_layernorm.fused_allreduce == (folds and not first)
+    assert layer.post_attention_layernorm.fused_allreduce == folds
+    for norm in (layer.input_layernorm, layer.post_attention_layernorm):
+        assert norm.mxfp8_quant
+
+
+def test_an_unquantized_m31_draft_layer_never_folds(m, monkeypatch):
+    layer = _m3_layer(m, monkeypatch, native_mxfp8=False, tp=4)
+    assert not layer.fused_ar
+    assert layer.mlp.down_proj.reduce_results
+
+
+def test_the_mxfp8_fold_refuses_where_aiter_does_not_serve_it(m, monkeypatch):
+    monkeypatch.setattr(m.layernorm, "get_tensor_model_parallel_world_size", lambda: 4)
+    monkeypatch.setattr(m.layernorm, "get_gfx_runtime", lambda: "gfx942")
+    with pytest.raises(ValueError, match="fused_ar_mxfp8_served"):
+        _norm(m, "per_1x32", mxfp8_out=True, fused_allreduce=True)
+
+
+def test_the_folded_mxfp8_norm_returns_the_fused_ops_outputs_in_order(m, monkeypatch):
+    """`GemmaRMSNorm(fused_allreduce=True, mxfp8_out=True)` runs aiter's AR +
+    Gemma RMSNorm + MXFP8 op on its input, residual and raw weight, and hands
+    on `(values, scales, None, residual_out)`: the fused-quant contract
+    `_pre_norm` unpacks."""
+    monkeypatch.setattr(m.layernorm, "get_tensor_model_parallel_world_size", lambda: 4)
+    monkeypatch.setattr(m.layernorm, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(m.layernorm, "_aiter_pull_mxfp8", lambda: True)
+    norm = _norm(m, "per_1x32", mxfp8_out=True, fused_allreduce=True)
+    assert norm.fused_allreduce and norm.mxfp8_quant
+    x, residual = torch.randn(3, 64), torch.randn(3, 64)
+    q, s, res = torch.zeros(3, 64), torch.ones(3, 2), torch.full((3, 64), 2.0)
+    seen = []
+
+    def fused(hidden, resid, n, quant_type, quant_dtype):
+        seen.append((hidden, resid, n, quant_type, quant_dtype))
+        return q, s, res
+
+    monkeypatch.setattr(m.layernorm, "fused_allreduce_gemma_rms_norm_quant", fused)
+    out = norm(x, residual)
+    assert len(out) == 4
+    assert out[0] is q and out[1] is s and out[2] is None and out[3] is res
+    ((hidden, resid, n, quant_type, quant_dtype),) = seen
+    assert hidden is x and resid is residual and n is norm
+    assert (quant_type, quant_dtype) == ("per_1x32", E4M3)
+    # what the draft layer takes from it
+    a, a_scale, r = m.draft._pre_norm(norm, x, residual)
+    assert a is q and a_scale is s and r is res
+
+
+@pytest.mark.parametrize(
+    "folds, want",
+    [
+        ((True, True, True), True),
+        ((False, False), False),
+        ((True, False, True), False),  # disagreement: everyone unfolds
+        ((), False),
+    ],
+)
+def test_the_draft_folds_its_final_norm_only_where_every_layer_folds(
+    m, monkeypatch, folds, want
+):
+    layers = [
+        _m3_layer(m, monkeypatch, native_mxfp8=True, tp=4, first=i == 0, pull=f)
+        for i, f in enumerate(folds)
+    ]
+    assert [layer.fused_ar for layer in layers] == list(folds)
+    assert m.m3.agree_draft_fold(layers) == want
+    for i, layer in enumerate(layers):
+        assert layer.fused_ar == want
+        assert layer.self_attn.o_proj.reduce_results == (not want)
+        assert layer.mlp.down_proj.reduce_results == (not want)
+        assert layer.input_layernorm.fused_allreduce == (want and i > 0)
+        assert layer.post_attention_layernorm.fused_allreduce == want

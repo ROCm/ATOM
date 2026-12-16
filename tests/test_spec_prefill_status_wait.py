@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """When a step takes the previous forward's speculative status.
 
 An output prefill carries no request over, so nothing before its launch reads
@@ -33,7 +34,6 @@ def runner_module():
 @pytest.fixture(scope="module")
 def device_round():
     """`mono/round/device_round.py` loaded by path, as the mono host tests do."""
-    pytest.importorskip("triton")
     path = (
         Path(__file__).resolve().parents[1]
         / "atom/models/deepseek_v41/mono/round/device_round.py"
@@ -108,6 +108,7 @@ def _runner(runner_module, monkeypatch, batch, *, builder_defers=False):
     )
     builder = SimpleNamespace(
         step_needs_eager=lambda b: False,
+        token_graph_mixed_only=False,
         query_lengths=lambda *a: None,
         prepare_query_metadata=lambda *a: {},
         consumes_device_verdict=mock.Mock(return_value=builder_defers),

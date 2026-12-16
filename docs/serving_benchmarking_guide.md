@@ -47,6 +47,10 @@ clients (curl, OpenAI SDK, lm-eval) work without modification.
 | `POST` | `/start_profile` | Start torch profiler on the engine |
 | `POST` | `/stop_profile` | Stop torch profiler and flush traces |
 | `POST` | `/offload/lookups` | Turn an `lmcache_mp` tier's lookups for new requests on or off (`{"enabled": bool}`) |
+| `POST` | `/model_weight/load` | Write another checkpoint of the model into the weights a weight cache daemon holds (`{"model_path": ...}`; see [Weight cache](weight_cache.md)) |
+| `POST` | `/model_weight/stop` | Stop the servers that have those weights until a `load` or a `restore` |
+| `POST` | `/model_weight/restore` | Give those weights back as their load left them |
+| `GET`  | `/model_weight/status` | What the weight cache daemon holds |
 
 ### Request models
 
