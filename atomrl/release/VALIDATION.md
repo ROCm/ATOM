@@ -15,7 +15,11 @@ tier. The current suite also includes cases added after the 261125 results.
 ## Current release
 
 The release recipe uses the dependencies from
-`rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261209b` (image ID `dce01c330c81`).
+`rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261209b` (image ID `dce01c330c81`),
+with AITER moved from that image's `b50e5d39` to `9afd8548`. AITER `9afd8548`
+includes ROCm/aiter#9702, which masks the ragged blockscale scale prefetches
+whose out-of-bounds reads crashed DAPO examples 3 and 4 on gfx950. The
+recipe's AITER step updates the inherited checkout in place when the SHA differs.
 Building from a checkout installs that checkout's ATOM, AtomRL and Lumen sources.
 When building from a `git archive` export, set `ATOM_COMMIT` to the exported
 revision so the image records its source.
@@ -32,7 +36,7 @@ SHA-256 hashes of the installed Triton `RECORD` text after CRLF to LF conversion
 (`72760d267bda4564e8f6f83c17bb900ee97395c853ea4b4e5268696bc14f8e17`).
 On 2026-12-15, a CPU-only container started from 261209b ran the two
 AITER pip commands from `docker/Dockerfile.release` in this change, with
-`AITER_USE_SYSTEM_TRITON=1` and the pinned checkout already present.
+`AITER_USE_SYSTEM_TRITON=1` and the then-pinned checkout `b50e5d39` already present.
 The installer reported that it kept the system Triton. Before and after the
 editable install, the version and normalized hash matched the base above.
 The raw `RECORD` SHA-256 was unchanged as well
@@ -49,9 +53,33 @@ The quickstart also passed. Both checks used the AtomRL sources from the
 `--image release=rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261209b`
 to `examples/run.sh`. Use `--atomrl-src` to match the source revision.
 
-The judged examples were not rerun with AITER `b50e5d39`. Their references
-come from the 261125 runs with AITER `c813348a`, and example 4's `k3_kl` has
-moved with the AITER revision before (see the notes below).
+### Results
+
+On 2026-12-16, DAPO examples 1–7 and 9 were judged on 8 MI355X GPUs with the
+261209b image after its AITER checkout was moved to `9afd8548` the way
+`docker/Dockerfile.release` does it; Triton 3.9.0 and torch 2.10.0 stayed those
+of the image. All eight pass, one run each. ATOM came from the image
+(`05d76146e`, no `--atom-src`) and AtomRL from this change (`--atomrl-src`)
+on main with ROCm/ATOM#4523.
+
+| Example | Verdict | `k3_kl` | Reference | Δ | Wall clock |
+|---|---|---|---|---|---|
+| 1 DAPO Qwen3-8B, vLLM BF16 | PASS | 0.00119 | 0.00110 ±30% | +8.3% | 4.1 min |
+| 2 DAPO Qwen3-8B, vLLM FP8 rollout | PASS | 0.00473 | 0.00481 ±30% | −1.7% | 2.8 min |
+| 3 DAPO Qwen3-8B, FP8 end to end | PASS | 0.00367 | 0.00410 ±35% | −10.4% | 2.9 min |
+| 4 DAPO Qwen3-8B, ATOM FP8 | PASS | 0.00284 | 0.00399 ±50% | −28.9% | 12.6 min |
+| 5 DAPO Qwen3-8B, ATOM BF16 | PASS | 0.00119 | 0.000954 ±50% | +24.9% | 9.1 min |
+| 6 DAPO Qwen3-30B-A3B, vLLM | PASS | 0.00153 | 0.00144 ±50% | +6.3% | 8.1 min |
+| 7 DAPO Qwen3-30B-A3B, Megatron EP=8 | PASS | 0.00176 | 0.00161 ±50% | +9.2% | 7.8 min |
+| 9 DAPO Qwen3-30B-A3B, ATOM | PASS | 0.00153 | 0.00153 ±50% | −0.2% | 17.3 min |
+
+With the image's AITER `b50e5d39`, example 9's step-1 `k3_kl` was 0.00234 and
+0.00236 in two runs, above its band; those runs used this change before its
+rebase onto main.
+Example 8 needs two nodes and was not run; neither were the
+fully async, SDDD and quick-start examples. The references come from the 261125
+runs with AITER `c813348a`, and example 4's `k3_kl` has moved with the AITER
+revision before (see the notes below).
 
 ## Previous release: 261125
 
@@ -311,6 +339,7 @@ position 0 and 36.0–44.2 in total.
 
 | Date | Image | Change | Result |
 |---|---|---|---|
+| 2026-12-16 | `atomrl:…-261209b` with AITER `9afd8548` (local) | AITER `9afd8548` (ROCm/aiter#9702) on the 261209b image | DAPO examples 1–7 and 9: 8 / 8 PASS |
 | 2026-11-26 | `atomrl:…-261125` (local build) | flash-attention 2.8.3 and `ATOM_COMMIT` added to the first build; GRPO two-node launcher and config changes, the RDMA reload check, example 7's entropy band; Megatron native keeps TE's fused attention | 16 / 16 PASS (example 7 again on the final image) |
 | 2026-11-25 | `atomrl:…-261125` (local build) | Base `vllm-v0.31.0-nightly_20261119` (ROCm 7.2.4, vLLM 0.31), AITER `c813348a`, megatron-core 0.18.2; four recipe fixes (base pin, `MORI_SHA`, entrypoint, megatron-core) | 13 / 16 PASS (first build); example 7 entropy; GRPO two-node: no `flash_attn`, `expandable_segments`, AITER custom all-gather |
 | 2026-11-19 | `atomrl:…-261119` (published) | AITER `2037a7711` (ROCm/aiter#7640) and flydsl 0.5.0; ATOM with ROCm/ATOM#3058 baked in, so the ATOM two-node examples need no `--atom-src` | 16 / 16 PASS |

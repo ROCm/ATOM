@@ -21,7 +21,7 @@ bash examples/run.sh prepare 1        # 模型与数据，只需一次（§8.4.3
 bash examples/run.sh 1                # 跑例子 1，并按 §8.5.1 自动判定
 ```
 
-示例默认使用 261125。第 8.4.2 节还说明了如何用当前检出的代码和 261209b 的依赖在本地构建镜像。换例子只改最后那个数字。`bash examples/run.sh suite --tier t1` 依次跑完全部八个。
+示例默认使用 261125。第 8.4.2 节还说明了如何用当前检出的代码和 261209b 的依赖（AITER 升至 `9afd8548`）在本地构建镜像。换例子只改最后那个数字。`bash examples/run.sh suite --tier t1` 依次跑完全部八个。
 `examples/run.sh` 是本仓库所有示例共用的启动器，完整说明见
 [harness/README.md](../harness/README.md)。
 
@@ -67,8 +67,9 @@ docker run --rm --entrypoint /bin/bash rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.
 ATOM 来自镜像，可通过 `--atom-src` 指定其他检出版本。
 
 新构建采用
-[`release/versions.env`](../../release/versions.env) 中固定的 261209b 底座镜像和
-AITER 提交。ATOM、AtomRL 和 Lumen 来自当前检出的代码，MORI 由底座镜像提供。
+[`release/versions.env`](../../release/versions.env) 中固定的 261209b 依赖，其中 AITER
+升至 `9afd8548`（ROCm/aiter#9702），构建时就地更新底座镜像中的 AITER 检出。
+ATOM、AtomRL 和 Lumen 来自当前检出的代码，MORI 由底座镜像提供。
 
 **使用默认 261125 镜像时的组件来源**
 
@@ -267,7 +268,7 @@ rocm-smi --showmeminfo vram | grep -i used      # 宿主机上直接可用
 docker pull rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125
 ```
 
-本地构建使用当前检出的代码和 [`release/versions.env`](../../release/versions.env) 中固定的 261209b 依赖。
+本地构建使用当前检出的代码和 [`release/versions.env`](../../release/versions.env) 中固定的依赖，即 261209b 的依赖，其中 AITER 升至 `9afd8548`。
 
 ```bash
 git clone -b main https://github.com/ROCm/ATOM.git
