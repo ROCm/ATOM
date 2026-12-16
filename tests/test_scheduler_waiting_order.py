@@ -463,7 +463,7 @@ def test_runs_with_an_offload_connector(age_s, reserve):
                 "kv_transfer_config": {
                     "kv_connector": "Multi",
                     "connectors": [
-                        {"kv_connector": "MoRIIO", "kv_role": "kv_both"},
+                        {"kv_connector": " MoRIIO ", "kv_role": "kv_both"},
                         {"kv_connector": "lmcache_mp", "kv_role": "offload"},
                     ],
                 }

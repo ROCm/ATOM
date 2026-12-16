@@ -509,7 +509,9 @@ def _transfers_kv_between_instances(config: Config) -> bool:
         return False
     entries = [cfg, *(e for e in cfg.get("connectors") or () if isinstance(e, dict))]
     return any(
-        str(e.get("kv_connector") or _DEFAULT_BACKEND).lower() in PD_TRANSFER_BACKENDS
+        # Normalised as the connector factory normalises names.
+        str(e.get("kv_connector") or _DEFAULT_BACKEND).strip().casefold()
+        in PD_TRANSFER_BACKENDS
         for e in entries
     )
 
