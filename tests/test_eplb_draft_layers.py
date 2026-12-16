@@ -9,6 +9,7 @@
 
 import os
 import socket
+import sys
 import types
 
 import pytest
@@ -412,3 +413,212 @@ def test_migration_over_ep4_keeps_the_draft_moe_output(tmp_path):
         _ep_worker, args=(_free_port(), str(tmp_path)), nprocs=EP, join=True
     )
     assert [(tmp_path / f"r{r}").read_text() for r in range(EP)] == ["ok"] * EP
+
+
+# --- the runtime wiring: bind_runtime_owner / initialize_eplb_runtime ------
+
+TARGET_IDS = (0, 1)
+
+
+def _target_layer(layer_id):
+    return types.SimpleNamespace(
+        layer_id=layer_id,
+        use_ep=True,
+        w13_weight=torch.zeros(4, 4),
+        w2_weight=torch.zeros(4, 4),
+        global_num_experts=4,
+        num_redundant_experts=0,
+        num_expert_group=1,
+        ep_size=1,
+        ep_rank=0,
+        gathers_dp_rows=False,
+    )
+
+
+def _modules(layers):
+    return types.SimpleNamespace(modules=lambda: list(layers))
+
+
+def _owner(drafter_layers=None, target=None):
+    owner = types.SimpleNamespace(
+        model=_modules(target or [_target_layer(i) for i in TARGET_IDS])
+    )
+    if drafter_layers is not None:
+        owner.drafter = types.SimpleNamespace(model=_modules(drafter_layers))
+    return owner
+
+
+@pytest.fixture
+def runtime(monkeypatch):
+    """One-rank EP group and DP group (the same ranks), the collectives
+    faked, and the ATOM config EPLB reads; ``runtime(flag)`` sets
+    include_draft_layers and returns the config. The manager singleton is
+    fresh per test."""
+    group = types.SimpleNamespace(device_group=[0], world_size=1, rank_in_group=0)
+    groups = types.ModuleType("aiter.dist.parallel_state")
+    groups.get_ep_group = lambda: group
+    groups.get_dp_group = lambda: group
+    monkeypatch.setitem(sys.modules, "aiter.dist.parallel_state", groups)
+    monkeypatch.setattr(torch.distributed, "get_process_group_ranks", list)
+    monkeypatch.setattr(torch.distributed, "new_group", lambda ranks: object())
+    monkeypatch.setattr(torch.distributed, "barrier", lambda *a, **k: None)
+    monkeypatch.setattr(eplb, "_MANAGER", None)
+    monkeypatch.setattr(eplb, "_MONITOR", None)
+    cfg = types.SimpleNamespace(
+        eplb_enable=True,
+        enable_dp_attention=True,
+        eplb_config=types.SimpleNamespace(
+            load_window_size=2,
+            rebalance_interval=4,
+            rebalance_min_balancedness=2.0,
+            rebalance_balancedness_agg="min",
+            placement_policy="naive",
+            rebalance_layers_per_chunk=64,
+            p2p_batch_chunk_size=32,
+            include_draft_layers=False,
+        ),
+    )
+    monkeypatch.setattr(eplb, "get_current_atom_config", lambda: cfg)
+
+    def configure(flag):
+        cfg.eplb_config.include_draft_layers = flag
+        return cfg
+
+    return configure
+
+
+@pytest.mark.parametrize("flag", [False, True])
+def test_initialize_places_the_draft_layers_only_when_asked(runtime, flag):
+    runtime(flag)
+    draft = [_draft_layer(i) for i in DRAFT_IDS]
+    manager = eplb.initialize_eplb_runtime(_owner(draft))
+    assert manager is not None and manager.live_metadata is not None
+    tables = eplb.eplb_route_tables(draft[0], torch.device("cpu"))
+    topk = torch.tensor([[3, 7]], dtype=torch.int32)
+    if not flag:
+        assert manager.draft is None
+        assert tables is None
+        assert eplb.eplb_map_logical_to_physical(draft[0], topk) is topk
+        return
+    assert isinstance(manager.draft, eplb.DraftPlacement)
+    assert manager.draft.layer_ids == list(DRAFT_IDS)
+    assert manager.draft.owns(draft[0]) and manager.draft.owns(draft[1])
+    # The draft layer routes and records by the draft placement, a target
+    # layer by the target's.
+    assert tables is not None and tables.num_logical == NUM_EXPERTS
+    assert tables.load.data_ptr() == (
+        manager.draft.monitor._cur_pass_count[DRAFT_IDS[0]].data_ptr()
+    )
+    target = manager._moe_layers[TARGET_IDS[0]]
+    assert eplb.eplb_route_tables(target, torch.device("cpu")).num_logical == 4
+
+
+def test_initialize_refuses_a_runner_without_a_drafter(runtime):
+    runtime(True)
+    with pytest.raises(RuntimeError, match="no drafter model"):
+        eplb.initialize_eplb_runtime(_owner(None))
+
+
+def test_initialize_refuses_a_drafter_without_ep_moe_layers(runtime):
+    runtime(True)
+    dense = types.SimpleNamespace(layer_id=DRAFT_IDS[0], use_ep=False)
+    with pytest.raises(RuntimeError, match="no EP MoE layers"):
+        eplb.initialize_eplb_runtime(_owner([dense]))
+
+
+def test_initialize_refuses_draft_layers_with_redundant_slots(runtime):
+    runtime(True)
+    layer = _draft_layer(DRAFT_IDS[0])
+    layer.num_redundant_experts = 4
+    with pytest.raises(RuntimeError, match="permutation"):
+        eplb.initialize_eplb_runtime(_owner([layer]))
+
+
+def test_initialize_refuses_draft_ids_of_target_layers(runtime):
+    runtime(True)
+    clash = _draft_layer(TARGET_IDS[1])
+    with pytest.raises(RuntimeError, match="apart from the target's EPLB layers"):
+        eplb.initialize_eplb_runtime(_owner([clash]))
+
+
+def _load_draft_window(manager, steps=3):
+    """Hot experts 7 and 3 on every draft layer, committed as real passes."""
+    mon = manager.draft.monitor
+    for _ in range(steps):
+        mon.on_forward_start()
+        for layer_id in manager.draft.layer_ids:
+            mon.record(
+                layer_id=layer_id,
+                topk_physical=torch.tensor([[7, 7, 7, 3, 3, 1]], dtype=torch.int32),
+                num_physical=NUM_EXPERTS,
+            )
+        mon.on_forward_end(False, True, 6)
+
+
+def test_draft_moves_are_told_to_the_move_listeners(runtime):
+    runtime(True)
+    heard = []
+    eplb.add_eplb_move_listener(
+        lambda layers: heard.append(("before", sorted(layers))),
+        lambda layers, rows, initial: heard.append(
+            ("after", sorted(layers), sorted(rows), initial)
+        ),
+    )
+    manager = eplb.initialize_eplb_runtime(_owner([_draft_layer(i) for i in DRAFT_IDS]))
+    _load_draft_window(manager)
+    for _ in manager.draft.rebalance(1):
+        pass
+    ids = list(DRAFT_IDS)
+    assert ("before", ids) in heard and ("after", ids, ids, False) in heard
+    heard.clear()
+    manager.restore_placement()
+    assert heard == [("before", ids), ("after", ids, ids, True)]
+
+
+def test_the_draft_starts_from_the_placement_given(runtime):
+    runtime(True)
+    row = list(reversed(range(NUM_EXPERTS)))
+    # A target layer's row in the same placement is the target's business.
+    eplb.set_eplb_draft_start_placement(
+        {DRAFT_IDS[0]: row, TARGET_IDS[0]: [0, 1, 2, 3]}
+    )
+    manager = eplb.initialize_eplb_runtime(_owner([_draft_layer(i) for i in DRAFT_IDS]))
+    meta = manager.draft.meta
+    assert meta.physical_to_logical_map[DRAFT_IDS[0]].tolist() == row
+    assert meta.logical_to_physical_map[DRAFT_IDS[0], :, 0].tolist() == row
+    assert meta.physical_to_logical_map[DRAFT_IDS[1]].tolist() == list(
+        range(NUM_EXPERTS)
+    )
+    with pytest.raises(RuntimeError, match="not a permutation"):
+        manager.draft._placed({DRAFT_IDS[0]: [0] * NUM_EXPERTS})
+
+
+def test_max_rebalances_counts_the_draft_placements(runtime, monkeypatch):
+    cfg = runtime(True)
+    # The target's gate always skips: its own count never moves.
+    cfg.eplb_config.rebalance_min_balancedness = 0.0
+    monkeypatch.setenv("ATOM_EPLB_MAX_REBALANCES", "1")
+    manager = eplb.initialize_eplb_runtime(_owner([_draft_layer(i) for i in DRAFT_IDS]))
+    for _ in range(3):
+        _load_draft_window(manager)
+        for _ in manager._rebalance():
+            pass
+    assert manager.draft.rebalance_count == 1
+    assert manager.rebalance_count == 0
+    # Starting again (a load wrote the weights) counts from zero.
+    manager.reset_placement()
+    assert manager.draft.rebalance_count == 0
+
+
+def test_arming_drops_the_draft_window_too(runtime, monkeypatch):
+    runtime(True)
+    monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", "1")
+    monkeypatch.setenv("ATOM_EPLB_DECODE_ARM_FORWARDS", "2")
+    manager = eplb.initialize_eplb_runtime(_owner([_draft_layer(i) for i in DRAFT_IDS]))
+    _load_draft_window(manager)
+    assert manager.draft.monitor._filled > 0 and not manager.armed
+    for _ in range(2):
+        manager.on_forward_pass_end(False, None, dp_group_tokens=8)
+    assert manager.armed
+    assert manager.draft.monitor._filled == 0
+    assert int(manager.draft.monitor._expert_load_window.sum()) == 0

@@ -651,6 +651,18 @@ def test_the_manager_checks_and_starts_the_policy_at_init(monkeypatch, dp_ranks)
     monkeypatch.setattr(torch.distributed, "get_process_group_ranks", list)
     monkeypatch.setattr(torch.distributed, "new_group", lambda ranks: object())
     monkeypatch.setattr(torch.distributed, "barrier", lambda *a, **k: None)
+    # The EPLB config the runtime reads (no draft layers placed).
+    monkeypatch.setattr(
+        eplb,
+        "get_current_atom_config",
+        lambda: types.SimpleNamespace(
+            eplb_config=types.SimpleNamespace(
+                include_draft_layers=False,
+                rebalance_layers_per_chunk=64,
+                p2p_batch_chunk_size=32,
+            )
+        ),
+    )
     layers = [
         types.SimpleNamespace(
             layer_id=i,

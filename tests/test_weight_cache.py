@@ -1979,11 +1979,14 @@ class _Conn:
 def loop(client, monkeypatch):
     """One rank's client with the daemon replaced: ``reasons`` is why this
     rank cannot use the weights of its launch's daemon (`_config`)."""
-    calls = SimpleNamespace(reasons=[], stopped=0, built={}, conns=[], eplb=[])
+    calls = SimpleNamespace(
+        reasons=[], stopped=0, built={}, conns=[], eplb=[], draft_eplb=[]
+    )
     # EPLB, as a load from the daemon tells it: what it was told.
     told = SimpleNamespace(
         add_eplb_move_listener=lambda *listener: calls.eplb.append(listener),
         set_eplb_start_placement=calls.eplb.append,
+        set_eplb_draft_start_placement=calls.draft_eplb.append,
     )
     monkeypatch.setitem(sys.modules, "atom.model_ops.eplb", told)
     payload = {
@@ -2079,6 +2082,18 @@ def test_drafter_comes_from_the_daemon_the_model_came_from(loop, client, monkeyp
     assert drafter.attached == (target, {"mtp.0.w"})
     # The one the daemon holds: a `load` writes it too.
     assert client.disk_drafter_refusal() is None
+    # EPLB's draft moves (include_draft_layers) are told to the daemon at the
+    # drafter's place, and its draft layers start where the daemon has them.
+    moving, _ = loop.eplb[0]
+    sent = []
+    monkeypatch.setattr(client, "_send", lambda sock, said: sent.append(said))
+    moving({43: drafter.model})
+    assert sent == [{"moving": {43: client.DRAFT_PLACE}}]
+    assert loop.draft_eplb == [loop.eplb[1]]
+    # A module the daemon does not hold (a drafter read from disk) is not told.
+    sent.clear()
+    moving({44: torch.nn.Linear(1, 1)})
+    assert sent == []
     # Taken once: a later drafter has nothing to map (a disk load follows).
     assert client.load_drafter_from_cache(config, cpu, None, target, rank=0) is None
     # One built differently loads from disk, after unregistering its meta build.
@@ -4057,12 +4072,29 @@ def test_what_eplb_makes_of_the_expert_slots_is_in_the_key(tmp_path, monkeypatch
     # A rank holds that many slots more.
     none, two = (
         _key(
-            tmp_path, monkeypatch, eplb_config=SimpleNamespace(num_redundant_experts=n)
+            tmp_path,
+            monkeypatch,
+            eplb_config=SimpleNamespace(
+                num_redundant_experts=n, include_draft_layers=False
+            ),
         )
         for n in (0, 2)
     )
     name = "options.eplb_config.num_redundant_experts"
     assert key._diff_key(none, two) == [f"{name}: daemon=0 client=2"]
+    # Its servers move the drafter's experts too: a drafter held moved.
+    off, on = (
+        _key(
+            tmp_path,
+            monkeypatch,
+            eplb_config=SimpleNamespace(
+                num_redundant_experts=0, include_draft_layers=flag
+            ),
+        )
+        for flag in (False, True)
+    )
+    name = "options.eplb_config.include_draft_layers"
+    assert key._diff_key(off, on) == [f"{name}: daemon=False client=True"]
 
 
 def _two_gpu_daemon(daemons, name):

@@ -59,6 +59,18 @@ class _Held:
 
 def _manager(eplb, monkeypatch):
     """A manager and the layers it migrates: (manager, migrated)."""
+    # The EPLB config the runtime reads (no draft layers placed).
+    monkeypatch.setattr(
+        eplb,
+        "get_current_atom_config",
+        lambda: SimpleNamespace(
+            eplb_config=SimpleNamespace(
+                include_draft_layers=False,
+                rebalance_layers_per_chunk=64,
+                p2p_batch_chunk_size=32,
+            )
+        ),
+    )
     manager = eplb.EPLBManager(
         enabled=True,
         monitor=eplb.ExpertLoadMonitor(enabled=True, window_size=2),

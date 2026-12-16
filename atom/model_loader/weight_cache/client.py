@@ -22,6 +22,7 @@ from torch import nn
 
 from atom.distributed.group_agreement import group_agree
 from atom.model_loader.weight_cache.export import (
+    DRAFT_PLACE,
     _leftover_meta,
     _run_prepare_finalize,
     apply_export,
@@ -67,6 +68,8 @@ _load_extra = 0
 _disk_drafter: str | None = None
 # The connection this process's model came over, open while it lives.
 _daemon: socket.socket | None = None
+# What tells that daemon where EPLB moves the experts (`_follow_experts`).
+_experts: _Experts | None = None
 
 
 class _Experts:
@@ -82,8 +85,22 @@ class _Experts:
         # logical}. A layer not in it is as a load leaves it.
         self.placement = {int(layer): row for layer, row in placement.items()}
 
+    def follow_drafter(self, drafter: nn.Module) -> None:
+        """The daemon's drafter is mapped here too: its modules are known by
+        their place under DRAFT_PLACE, as the daemon names them."""
+        for name, m in drafter.named_modules():
+            self._places[id(m)] = f"{DRAFT_PLACE}.{name}" if name else DRAFT_PLACE
+
     def _tell(self, what: str, layers: dict, **more) -> None:
-        at = {i: self._places[id(m)] for i, m in layers.items()}
+        # Only modules mapped from the daemon: a drafter read from disk here
+        # moves its own memory, which the daemon does not hold.
+        at = {
+            i: self._places[id(m)] for i, m in layers.items() if id(m) in self._places
+        }
+        if not at:
+            return
+        if "rows" in more:
+            more["rows"] = {i: r for i, r in more["rows"].items() if i in at}
         with contextlib.suppress(OSError):  # the daemon has gone: nobody to tell
             _send(self._sock, {what: at, **more})
 
@@ -105,9 +122,23 @@ def _follow_experts(sock: socket.socket, model: nn.Module, placement: dict) -> N
     # Not at import: this module also loads without aiter.
     from atom.model_ops.eplb import add_eplb_move_listener, set_eplb_start_placement
 
+    global _experts
     experts = _Experts(sock, model, placement)
     add_eplb_move_listener(experts.moving, experts.moved)
     set_eplb_start_placement(experts.placement)
+    _experts = experts
+
+
+def _follow_drafter(drafter: nn.Module) -> None:
+    """The drafter mapped from the daemon whose model `_follow_experts`
+    follows: EPLB's draft moves (``include_draft_layers``) are told to it as
+    the model's, and its draft layers start where the launch before left them."""
+    from atom.model_ops.eplb import set_eplb_draft_start_placement
+
+    if _experts is None:
+        return
+    _experts.follow_drafter(drafter)
+    set_eplb_draft_start_placement(_experts.placement)
 
 
 def disk_drafter_refusal() -> str | None:
@@ -514,6 +545,8 @@ def load_drafter_from_cache(config, device, runner, target, *, rank: int):
             f"daemon's cannot be used here:\n  {_detail(e.reasons)}"
         )
         return None
+    # Before EPLB's runtime starts, as the model's.
+    _follow_drafter(drafter.model)
     logger.info(
         f"{_TAG} {me.label}: drafter from the cache, mapped "
         f"{mapped / (1 << 30):.2f} GiB in {time.perf_counter() - t0:.2f}s"
