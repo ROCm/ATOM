@@ -19,14 +19,15 @@ from megatron.core.config import set_experimental_flag
 from megatron.core.num_microbatches_calculator import init_num_microbatches_calculator
 from megatron.training.global_vars import set_args
 from megatron.training.tokenizer.tokenizer import _vocab_size_with_padding
-from transformers import AutoConfig
-from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
 
 logger = logging.getLogger(__name__)
 _HF_ALIASES_REGISTERED: set[str] = set()
 
 
 def register_hf_config_aliases() -> None:
+    from transformers import AutoConfig
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
+
     if "deepseek_v4" in _HF_ALIASES_REGISTERED:
         return
     module = importlib.import_module(
@@ -140,14 +141,9 @@ def init_megatron_for_convert(args) -> None:
 
 def get_convert_model_provider(args):
     del args
-    from atomrl.lumen.models.dsv4.megatron.pretrain import (
-        dsv4_gpt_builder,
-        dsv4_model_provider,
-    )
+    from atomrl.lumen.models.dsv4.megatron.pretrain import dsv4_gpt_builder
     from model_provider import model_provider as megatron_model_provider
 
-    return partial(
-        dsv4_model_provider,
-        megatron_model_provider,
-        dsv4_gpt_builder,
-    )
+    # Bridge populates every weight, including tid2eid, after get_model returns.
+    # Do not run the training provider's random-init checks or freeze parameters.
+    return partial(megatron_model_provider, dsv4_gpt_builder)
