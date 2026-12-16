@@ -23,6 +23,14 @@ from atomrl.core.registry import ALGORITHM_REGISTRY
 from atomrl.core.types import AlgorithmName
 
 
+def _response_mask(batch: DataProto) -> Tensor | None:
+    if "response_mask" in batch.tensors:
+        return batch.tensors["response_mask"].to(dtype=torch.bool)
+    if "attention_mask" in batch.tensors:
+        return batch.tensors["attention_mask"].to(dtype=torch.bool)
+    return None
+
+
 class PPOAlgorithm(BaseAlgorithm):
     """Standard PPO with clipped surrogate, optional KL to reference, and value loss."""
 
@@ -37,7 +45,9 @@ class PPOAlgorithm(BaseAlgorithm):
         adv = batch.tensors["advantages"]
         values = batch.tensors["values"]
         rets = batch.tensors["returns"]
-        mask = batch.tensors.get("attention_mask")
+        # The log-probs, advantages, values and returns are response-aligned
+        # ([B, S-1]); attention_mask is [B, S].
+        mask = _response_mask(batch)
         if mask is None:
             mask_t = torch.ones_like(adv)
         else:
