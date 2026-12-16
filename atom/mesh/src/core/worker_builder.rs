@@ -14,6 +14,9 @@ use crate::{
 /// Builder for creating BasicWorker instances with fluent API
 pub struct BasicWorkerBuilder {
     url: String,
+    /// The URL of the worker's instance, where `url` names more than the instance (a DP
+    /// rank, `base@rank`): the bootstrap host is the instance's.
+    instance_url: Option<String>,
     api_key: Option<String>,
     worker_type: WorkerType,
     connection_mode: ConnectionMode,
@@ -34,6 +37,7 @@ impl BasicWorkerBuilder {
     pub fn new(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
+            instance_url: None,
             api_key: None,
             worker_type: WorkerType::Regular,
             connection_mode: ConnectionMode::Http,
@@ -54,6 +58,7 @@ impl BasicWorkerBuilder {
     pub fn new_with_type(url: impl Into<String>, worker_type: WorkerType) -> Self {
         Self {
             url: url.into(),
+            instance_url: None,
             api_key: None,
             worker_type,
             connection_mode: ConnectionMode::Http,
@@ -163,15 +168,16 @@ impl BasicWorkerBuilder {
 
         use tokio::sync::OnceCell;
 
-        let bootstrap_host = match url::Url::parse(&self.url) {
+        let instance_url = self.instance_url.as_deref().unwrap_or(&self.url);
+        let bootstrap_host = match url::Url::parse(instance_url) {
             Ok(parsed) => parsed.host_str().unwrap_or("localhost").to_string(),
-            Err(_) if !self.url.contains("://") => {
-                match url::Url::parse(&format!("http://{}", self.url)) {
+            Err(_) if !instance_url.contains("://") => {
+                match url::Url::parse(&format!("http://{}", instance_url)) {
                     Ok(parsed) => parsed.host_str().unwrap_or("localhost").to_string(),
                     Err(_) => {
                         tracing::warn!(
                             "Failed to parse URL '{}', defaulting to localhost",
-                            self.url
+                            instance_url
                         );
                         "localhost".to_string()
                     }
@@ -180,7 +186,7 @@ impl BasicWorkerBuilder {
             Err(_) => {
                 tracing::warn!(
                     "Failed to parse URL '{}', defaulting to localhost",
-                    self.url
+                    instance_url
                 );
                 "localhost".to_string()
             }
@@ -415,6 +421,8 @@ impl DPAwareWorkerBuilder {
             .labels(self.labels)
             .health_config(self.health_config)
             .circuit_breaker_config(self.circuit_breaker_config);
+        // The worker's URL parses to the rank as its host: its instance is at the base URL.
+        builder.instance_url = Some(self.base_url.clone());
 
         if let Some(client) = self.grpc_client {
             builder = builder.grpc_client(client);
@@ -723,6 +731,21 @@ mod tests {
         // triggering the !contains("://") fallback which prepends http://
         let worker = BasicWorkerBuilder::new("192.168.1.1:8000").build();
         assert_eq!(worker.metadata().bootstrap_host, "192.168.1.1");
+    }
+
+    /// A DP-aware worker's bootstrap host is its instance's: the worker's own URL
+    /// (`base@rank`) parses to the rank as its host.
+    #[test]
+    fn test_dp_aware_worker_bootstrap_host_is_its_instances() {
+        for (base_url, host) in [
+            ("http://h:8000", "h"),
+            ("grpc://10.1.2.3:9000", "10.1.2.3"),
+            ("http://[fd00::1]:8000", "[fd00::1]"),
+        ] {
+            let worker = DPAwareWorkerBuilder::new(base_url, 3, 4).build();
+            assert_eq!(worker.url(), format!("{base_url}@3"));
+            assert_eq!(worker.bootstrap_host(), host, "{base_url}");
+        }
     }
 
     #[test]
