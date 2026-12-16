@@ -94,8 +94,8 @@ _LAST_LOOK_WAIT_S = 0.001
 _RETURNED_FUTURES_CAP = 8192
 _RETURNED_FUTURES_BATCH = 64
 # ATOM_OFFLOAD_ASYNC_PREFILL_SAVE: held objects dropped per step boundary while
-# the stream is idle. Each destroy costs ~2.3 ms of host time, so a request
-# arriving at an idle engine waits for at most this many.
+# the stream is idle. Each destroy costs ~2.3 ms of host time, so below the held
+# cap a request arriving at an idle engine waits for at most this many.
 _HELD_IDLE_BATCH = 8
 
 
