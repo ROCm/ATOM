@@ -90,10 +90,12 @@ def plan_image_grid(width: int, height: int, args):
 
 
 def _rgb(image: Image.Image) -> Image.Image:
-    """``image`` in RGB, its transparency over white as HF's ``convert_to_rgb``
-    puts it: dropping the alpha would show the color under transparent pixels,
-    which scaling (premultiplied) leaves black."""
-    if image.mode in ("RGBA", "LA", "PA", "RGBa", "La") or "transparency" in image.info:
+    """``image`` in RGB, its transparency over white: dropping the alpha would
+    show the color under transparent pixels, which scaling (premultiplied)
+    leaves black. A transparent color is read as Kimi-K3 reads it: a palette's,
+    a gray or bilevel key; not an RGB key."""
+    keyed = "transparency" in image.info and image.mode in ("1", "L", "P")
+    if image.mode in ("RGBA", "LA", "PA", "RGBa") or keyed:
         rgba = image.convert("RGBA")
         white = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
         return Image.alpha_composite(white, rgba).convert("RGB")

@@ -333,29 +333,30 @@ def test_a_scaled_transparent_page_reads_right_composited_or_not():
     """Scaled, a transparent page keeps its alpha as Pillow scales it,
     premultiplied: composited after the scaling (Kimi-K3's chessboard, or
     DeepSeek-V4.1's white) it reads as the page composited first. A pixel
-    transparent through and through, which premultiplied scaling leaves
+    left transparent through and through, which premultiplied scaling turns
     black, keeps the color under it for a processor that drops the alpha.
-    Whether the transparency is a palette's, a color key's or an alpha band."""
+    Whether the transparency is a palette's, a gray or bilevel key, or an
+    alpha band, near zero or at it."""
     from atom.models.deepseek_v41.image_processing import _rgb
 
-    page = Image.new("P", (100, 9000), 0)  # 0 white and transparent, 1 black
-    page.putpalette([255, 255, 255, 0, 0, 0])
-    keyed = Image.new("RGB", (100, 9000), (255, 255, 255))  # white the key
-    gray = Image.new("L", (100, 9000), 255)  # a gray key
+    page = Image.new("P", (100, 9000), 0)  # 0 transparent, over blue; 1 black
+    page.putpalette([0, 128, 255, 0, 0, 0])
+    gray = Image.new("L", (100, 9000), 200)  # a gray key
     bilevel = Image.new("1", (100, 9000), 1)  # a bilevel key
-    clear = Image.new("LA", (100, 9000), (255, 0))  # gray with alpha
+    clear = Image.new("LA", (100, 9000), (200, 0))  # gray with alpha
+    faint = Image.new("RGBA", (100, 9000), (0, 128, 255, 1))  # nearly clear
     for y in range(0, 9000, 7):
         page.paste(1, (0, y, 100, y + 1))
-        keyed.paste((0, 0, 0), (0, y, 100, y + 1))
         gray.paste(0, (0, y, 100, y + 1))
         bilevel.paste(0, (0, y, 100, y + 1))
         clear.paste((0, 255), (0, y, 100, y + 1))
-    for source, transparency in (
-        (page, 0),
-        (keyed, (255, 255, 255)),
-        (gray, 255),
-        (bilevel, 1),
-        (clear, None),
+        faint.paste((0, 0, 0, 255), (0, y, 100, y + 1))
+    for source, transparency, under in (
+        (page, 0, (0, 128, 255)),
+        (gray, 200, (200, 200, 200)),
+        (bilevel, 1, (255, 255, 255)),
+        (clear, None, (200, 200, 200)),
+        (faint, None, (0, 128, 255)),
     ):
         out = io.BytesIO()
         kwargs = {} if transparency is None else {"transparency": transparency}
@@ -371,11 +372,25 @@ def test_a_scaled_transparent_page_reads_right_composited_or_not():
             composited = _rgb(image.convert("RGBA"))
             assert composited.size == expected.size, case
             pairs = zip(composited.tobytes(), expected.tobytes())
-            diff = max(abs(a - b) for a, b in pairs)
-            assert diff <= 2, case  # composited after scaling as before it
-            if detail == "high":  # rows still transparent through and through
-                column = [image.convert("RGB").getpixel((0, y)) for y in range(16)]
-                assert max(column) == (255, 255, 255), case  # not black
+            assert max(abs(a - b) for a, b in pairs) <= 2, case
+            if detail == "high":  # rows transparent through and through
+                rgb, alpha = image.convert("RGB"), image.getchannel("A")
+                clear_rows = [y for y in range(16) if alpha.getpixel((0, y)) == 0]
+                assert clear_rows, case
+                # The color under it, but where scaling alone blends in a rule.
+                for y in clear_rows:
+                    got = rgb.getpixel((0, y))
+                    assert max(abs(a - b) for a, b in zip(got, under)) <= 16, case
+
+
+def test_an_rgb_color_key_is_dropped_on_scaling():
+    """No processor applies an RGB color key (Kimi-K3, HF), so a scaled image
+    reads as unscaled: RGB, its key gone with the pixels it marked."""
+    page = Image.new("RGB", (100, 9000), (255, 255, 255))
+    out = io.BytesIO()
+    page.save(out, format="PNG", transparency=(255, 255, 255))
+    [image] = _load(_image(_data_url(out.getvalue())))
+    assert image.mode == "RGB" and "transparency" not in image.info
 
 
 def test_an_image_at_the_many_images_limit_loads_as_sent():

@@ -295,24 +295,25 @@ def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
     if max(image.size) > fit:
         # Pillow resizes no 16-bit mode, and `1` and `P` only by dropping
         # rows: a scanned page's thin lines would vanish. A transparent color
-        # (a palette's, or a color key's) becomes alpha first: scaled, the key
-        # would no longer match the pixels it marked.
-        if "transparency" in image.info and image.mode in ("1", "L", "P", "RGB"):
+        # (a palette's, a gray or bilevel key) becomes alpha first: scaled, the
+        # key would no longer match the pixels it marked. An RGB color key is
+        # one no processor applies (Kimi-K3, HF), so it is dropped instead.
+        if "transparency" in image.info and image.mode in ("1", "L", "P"):
             image = image.convert("RGBA")
         elif image.mode in ("1", "P") or image.mode.startswith("I;16"):
             image = image.convert({"1": "L", "P": "RGB"}.get(image.mode, "I"))
         if image.mode in ("RGBA", "LA"):
             base = image.mode[:-1] if image.mode == "LA" else "RGB"
-            clear = image.getchannel("A").getextrema()[0] == 0
-            color = image.convert(base) if clear else None
+            opaque = image.getchannel("A").getextrema()[0] == 255
+            color = None if opaque else image.convert(base)
             # Alpha premultiplied, as a processor compositing it after its own
             # resize reads it (Kimi-K3, over a chessboard).
             image.thumbnail((fit, fit))
-            if color is not None:
+            alpha = image.getchannel("A")
+            if color is not None and alpha.getextrema()[0] == 0:
                 # A pixel transparent through and through comes out black: it
                 # takes the color under it, scaled alone, for a processor that
                 # drops the alpha (HF's `convert_to_rgb`).
-                alpha = image.getchannel("A")
                 color.thumbnail((fit, fit))
                 scaled = image.convert(base)
                 scaled.paste(color, mask=alpha.point(lambda a: 255 if a == 0 else 0))
@@ -320,7 +321,7 @@ def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
                 image = scaled
         else:
             image.thumbnail((fit, fit))
-            # A 16-bit image's color key no longer marks the pixels it did.
+            # A color key (RGB, 16-bit) no longer marks the pixels it did.
             image.info.pop("transparency", None)
     return image
 
