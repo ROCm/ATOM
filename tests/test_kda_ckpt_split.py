@@ -424,3 +424,72 @@ def test_the_split_leaves_what_the_heads_leave(case, monkeypatch, k3, cpu_writer
     untouched = [s for s in range(8) if s not in written]
     torch.testing.assert_close(left["1"][1][untouched], pool0[untouched])
     torch.testing.assert_close(left["1"][2][untouched], conv0[untouched])
+
+
+@pytest.mark.parametrize("ends", [False, True], ids=["no-checkpoint", "end-targets"])
+def test_the_paged_route_leaves_what_mains_leaves(ends, monkeypatch, k3, cpu_writer):
+    """A step with no interior checkpoint: route paged (the recurrence reads
+    and writes the pool's slots) against main's gathered state, through the
+    eager `_settle_prefill` and the token-graph `_prefill_recurrence`."""
+    scheduled, cached, slots = [5, 9], [3, 0], [2, 3]
+    targets = [(0, 6, 5, 1, 2), (1, 7, 9, 1, 3)] if ends else []
+    g = torch.Generator().manual_seed(1)
+    H, K, D = 1, 2, 4
+    T = sum(scheduled)
+    q, k, v, gate = (torch.randn(1, T, H, K, generator=g) for _ in range(4))
+    beta = torch.randn(1, T, H, generator=g)
+    x = torch.randn(T, D, generator=g)
+    pool0 = torch.randn(8, H, K, K, generator=g)
+    conv0 = torch.randn(8, D, 4, generator=g)
+    has = torch.tensor([True, False])
+    batch = step(scheduled, cached=cached, slots=slots)
+
+    layer = object.__new__(k3.model.KimiKDAAttention)
+    torch.nn.Module.__init__(layer)
+    layer.A_log = layer.dt_bias = None
+    layer._kda_gate_lower_bound = -5.0
+    layer._chunk_kda = recurrence
+    layer.num_local_heads, layer.head_dim = H, K
+    # `_prefill_recurrence`'s conv and main's gather, as torch.
+    layer._conv = lambda *a: (q[0].flatten(1), k[0].flatten(1), v[0].flatten(1))
+
+    def gathered(pool, idx, has):
+        return pool[idx] * has.view(-1, 1, 1, 1)
+
+    monkeypatch.setattr(
+        sys.modules["atom.model_ops.kimi_k3"], "gather_kda_initial_state", gathered
+    )
+
+    left = {}
+    for route in ("main", "paged"):
+        off_main = route == "paged"
+        with monkeypatch.context() as patch:
+            ckpt, _ = call_builder(k3, targets, batch, patch, off_main=off_main)
+        assert (ckpt is None) != ends
+        meta = SimpleNamespace(
+            non_spec_state_indices_tensor=torch.tensor(slots, dtype=torch.int32),
+            non_spec_state_indices_in_tensor=None,
+            non_spec_query_start_loc=torch.tensor([0, 5, T], dtype=torch.int32),
+            has_initial_state=has,
+            has_state_fork=False,
+            ssm_checkpoints=ckpt,
+            ssm_conv_state_len=3,
+        )
+        meta.kda_route = k3.builder._KimiMLAGDNCommon._kda_route(
+            SimpleNamespace(_kda_off_main=off_main), meta
+        )
+        assert meta.kda_route == route
+        pool, conv = pool0.clone(), conv0.clone()
+        initial = gathered(pool, torch.tensor(slots), has) if route == "main" else None
+        out = layer._settle_prefill(q, k, v, gate, beta, initial, meta, x, conv, pool)
+        replay_pool = pool0.clone()
+        replay = layer._prefill_recurrence(
+            x, gate, beta, meta, conv0.clone(), replay_pool
+        )
+        left[route] = (out, pool, conv, replay, replay_pool)
+
+    for name, main, paged in zip(
+        ("out", "pool", "conv", "replay", "replay pool"), left["main"], left["paged"]
+    ):
+        torch.testing.assert_close(paged, main, rtol=0, atol=0, msg=name)
+    assert not torch.equal(left["paged"][1][slots], pool0[slots])

@@ -35,6 +35,11 @@ from typing import NamedTuple
 
 import torch
 
+from atom.model_ops.fla_ops.fused_sigmoid_gating import (
+    fused_sigmoid_gating_delta_rule_update,
+)
+from atom.model_ops.fla_ops.state_checkpoint import write_state_checkpoints
+
 #: Longest block (per row) that runs on the token recurrence. Measured on
 #: MI355X (Kimi-K3.1, TP8): a FlashKDA call costs 22-24 us whatever the block
 #: length, the token recurrence 10.5 us at 1 token, 21.1 at 8, 33.2 at 16; so
@@ -216,11 +221,6 @@ def run_checkpoint_split(
     A block's checkpoints are written before the next block runs: that block
     moves the same runtime slots past them.
     """
-    from atom.model_ops.fla_ops.fused_sigmoid_gating import (
-        fused_sigmoid_gating_delta_rule_update,
-    )
-    from atom.model_ops.fla_ops.state_checkpoint import write_state_checkpoints
-
     out = torch.empty_like(v)
     beta = beta.float()  # once for every block
     query_start_loc = kda_metadata.non_spec_query_start_loc

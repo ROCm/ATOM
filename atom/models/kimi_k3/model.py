@@ -44,6 +44,7 @@ from atom.model_ops.fla_ops.replayssm import (
     replayssm_sigmoid_gating_delta_rule,
 )
 from atom.model_ops.fla_ops.state_checkpoint import write_state_checkpoints
+from atom.model_ops.kimi_k3.kda_ckpt_split import run_checkpoint_split
 from atom.model_ops.layernorm import RMSNorm
 from atom.model_ops.linear import (
     ColumnParallelLinear,
@@ -1836,8 +1837,6 @@ class KimiKDAAttention(nn.Module):
         None off main's path (``kda_route`` paged or split), else the gathered
         initial states."""
         if kda_metadata.kda_route == "split":
-            from atom.model_ops.kimi_k3.kda_ckpt_split import run_checkpoint_split
-
             return run_checkpoint_split(
                 self,
                 q,

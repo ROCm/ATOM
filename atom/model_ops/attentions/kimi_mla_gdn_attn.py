@@ -151,11 +151,14 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
 
     @functools.cached_property
     def _kda_off_main(self) -> bool:
-        """Whether Kimi-K3's prefill may leave main's path: the tile conv and
-        FlashKDA on the fp32 state pool. Measured on Kimi-K3.1 only, so
-        GLM-5.3-Flash keeps main's path."""
+        """Whether Kimi-K3.1's prefill may leave main's path: the tile conv and
+        FlashKDA on the fp32 state pool. Measured on Kimi-K3.1 only (its MLA
+        layers carry a DSA indexer), so Kimi-K3 and GLM-5.3-Flash keep main's
+        path."""
+        runner = self.model_runner
         return (
-            self.model_runner.hf_text_config.model_type == "kimi_linear"
+            runner.hf_text_config.model_type == "kimi_linear"
+            and runner.has_mla_indexer
             and self._state_dtypes()[1] == torch.float32
         )
 
