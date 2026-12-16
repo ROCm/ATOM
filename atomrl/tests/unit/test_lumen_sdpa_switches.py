@@ -127,10 +127,9 @@ def _kwargs(combo):
     """Main's switches ``combo`` in this tree's spelling."""
     hf, efficient, triton_forward = combo
     kwargs = {} if hf is None else {"hf_attn_patch": hf}
-    if efficient is not None or triton_forward is not None:
-        kwargs["sdpa_route"] = sw.from_dit_switches(
-            bool(efficient), bool(triton_forward)
-        )
+    route = sw.from_dit_switches(bool(efficient), bool(triton_forward))
+    if route is not None:
+        kwargs["sdpa_route"] = route
     return kwargs
 
 
@@ -181,38 +180,17 @@ def test_routes_equal_mains_switches(hooks, value):
     assert _outcome(hooks, sdpa_route=value) == MAIN[EQUIVALENT[value]]
 
 
-@pytest.mark.parametrize(
-    "hf_attn_patch, value",
-    [
-        (True, "lumen"),
-        (False, "torch"),
-        (False, "torch_efficient"),
-        (False, "triton_fwd"),
-    ],
-)
-def test_route_agreeing_with_hf_attn_patch_is_accepted(hooks, hf_attn_patch, value):
-    cfg = LumenConfig(scaling="none", sdpa_route=value, hf_attn_patch=hf_attn_patch)
-    assert cfg.sdpa_route_source == sw.SOURCE_SDPA
-    assert (
-        _outcome(hooks, sdpa_route=value, hf_attn_patch=hf_attn_patch)
-        == MAIN[EQUIVALENT[value]]
-    )
+@pytest.mark.parametrize("value", sw.ROUTES)
+@pytest.mark.parametrize("on", [True, False])
+def test_route_with_hf_attn_patch_is_refused_even_when_they_agree(value, on):
+    with pytest.raises(ValueError, match="not both"):
+        LumenConfig(scaling="none", sdpa_route=value, hf_attn_patch=on)
 
 
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {"sdpa_route": "torch", "hf_attn_patch": True},
-        {"sdpa_route": "torch_efficient", "hf_attn_patch": True},
-        {"sdpa_route": "triton_fwd", "hf_attn_patch": True},
-        {"sdpa_route": "lumen", "hf_attn_patch": False},
-        {"sdpa_route": "flash"},
-        {"sdpa_route": "dit"},
-    ],
-)
-def test_contradictions_and_unknown_values_are_refused(kwargs):
+@pytest.mark.parametrize("value", ["flash", "dit"])
+def test_unknown_routes_are_refused(value):
     with pytest.raises(ValueError):
-        LumenConfig(scaling="none", **kwargs)
+        LumenConfig(scaling="none", sdpa_route=value)
 
 
 def test_triton_forward_without_efficient_is_refused_with_mains_text():
@@ -222,6 +200,13 @@ def test_triton_forward_without_efficient_is_refused_with_mains_text():
         "dit_sdpa_triton_forward requires dit_sdpa_efficient so its "
         "forward uses the matching efficient backward"
     )
+
+
+def test_legacy_routes():
+    assert sw.from_dit_switches(False, False) is None
+    assert isinstance(sw.from_dit_switches(True, False), sw.LegacyRoute)
+    with pytest.raises(ValueError):
+        sw.LegacyRoute("bogus")
 
 
 def test_constructor_parameters():
@@ -246,8 +231,8 @@ def test_hf_attn_patch_defaults_to_not_given():
         ({}, sw.SOURCE_DEFAULT),
         ({"hf_attn_patch": True}, sw.SOURCE_LEGACY),
         ({"hf_attn_patch": False}, sw.SOURCE_LEGACY),
-        ({"sdpa_route": "torch"}, sw.SOURCE_SDPA),
-        ({"sdpa_route": "lumen", "hf_attn_patch": True}, sw.SOURCE_SDPA),
+        ({"sdpa_route": sw.from_dit_switches(True, True)}, sw.SOURCE_LEGACY),
+        ({"sdpa_route": "torch"}, sw.SOURCE_SDPA_ROUTE),
     ],
 )
 def test_sdpa_route_source(kwargs, source):
@@ -338,6 +323,13 @@ def test_fields_changed_after_construction_decide(hooks, build, change, combo):
     assert tuple(hooks.calls) == MAIN[combo][1]
 
 
+def test_mixing_after_construction_is_refused_at_enable(hooks):
+    cfg = LumenConfig(scaling="none", sdpa_route="lumen")
+    cfg.hf_attn_patch = True
+    with pytest.raises(ValueError, match="not both"):
+        cfg.enable(torch.nn.Identity())
+
+
 # --- LUMEN_SDPA_ROUTE ------------------------------------------------------------------
 
 
@@ -349,56 +341,55 @@ def test_environment_decides_when_nothing_is_given(hooks, monkeypatch, value):
 
 
 @pytest.mark.parametrize("value", sw.ROUTES)
-@pytest.mark.parametrize("on", [True, False])
-def test_explicit_hf_attn_patch_ignores_the_environment(hooks, monkeypatch, value, on):
-    # True or False: main's spelling decides, as on main.
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"hf_attn_patch": True},
+        {"hf_attn_patch": False},
+        {"sdpa_route": sw.from_dit_switches(True, False)},
+        {"sdpa_route": sw.from_dit_switches(True, True)},
+    ],
+)
+def test_environment_with_an_old_switch_is_refused(monkeypatch, value, kwargs):
     monkeypatch.setenv(sw.ENV_ROUTE, value)
-    assert LumenConfig(scaling="none", hf_attn_patch=on).sdpa_route_source == (
-        sw.SOURCE_LEGACY
-    )
-    assert _outcome(hooks, hf_attn_patch=on) == MAIN[(on, None, None)]
+    with pytest.raises(ValueError, match=f"not both.*unset {sw.ENV_ROUTE}"):
+        LumenConfig(scaling="none", **kwargs)
+
+
+def test_mixed_error_names_what_to_drop(monkeypatch):
+    monkeypatch.setenv(sw.ENV_ROUTE, "lumen")
+    with pytest.raises(ValueError) as exc:
+        LumenConfig(scaling="none", hf_attn_patch=False)
+    assert str(exc.value).startswith(f"{sw.ENV_ROUTE}=lumen and hf_attn_patch=False")
+    assert f"unset {sw.ENV_ROUTE}, or stop passing hf_attn_patch" in str(exc.value)
+    with pytest.raises(ValueError) as exc:
+        LumenConfig(scaling="none", sdpa_route="lumen", hf_attn_patch=True)
+    assert "pass only one of sdpa_route and hf_attn_patch" in str(exc.value)
+    with pytest.raises(ValueError) as exc:
+        LumenConfig(scaling="none", sdpa_route=sw.from_dit_switches(True, False))
+    assert "drop sdpa_efficient / attn_triton_fwd from LUMEN_PATCH" in str(exc.value)
 
 
 def test_explicit_route_wins_over_the_environment(hooks, monkeypatch):
     monkeypatch.setenv(sw.ENV_ROUTE, "lumen")
+    cfg = LumenConfig(scaling="none", sdpa_route="torch")
+    assert cfg.sdpa_route_source == sw.SOURCE_SDPA_ROUTE
     assert _outcome(hooks, sdpa_route="torch") == MAIN[EQUIVALENT["torch"]]
 
 
 def test_empty_environment_value_is_unset(hooks, monkeypatch):
     monkeypatch.setenv(sw.ENV_ROUTE, " ")
-    assert LumenConfig(scaling="none").sdpa_route_source == sw.SOURCE_DEFAULT
+    assert LumenConfig(scaling="none", hf_attn_patch=True).sdpa_route_source == (
+        sw.SOURCE_LEGACY
+    )
     assert _outcome(hooks) == MAIN[(None, None, None)]
 
 
-def test_bad_environment_value_is_refused_where_it_decides(monkeypatch):
+@pytest.mark.parametrize("kwargs", [{}, {"sdpa_route": "torch"}])
+def test_bad_environment_value_is_refused(monkeypatch, kwargs):
     monkeypatch.setenv(sw.ENV_ROUTE, "dit")
     with pytest.raises(ValueError, match=sw.ENV_ROUTE):
-        LumenConfig(scaling="none")
-
-
-@pytest.mark.parametrize(
-    "kwargs, combo",
-    [
-        ({"hf_attn_patch": True}, (True, None, None)),
-        ({"hf_attn_patch": False}, (False, None, None)),
-        ({"sdpa_route": sw.from_dit_switches(True, False)}, (None, True, False)),
-        ({"sdpa_route": "torch_efficient"}, (None, True, None)),
-    ],
-)
-def test_bad_environment_value_is_not_read_where_it_does_not_apply(
-    hooks, caplog, monkeypatch, kwargs, combo
-):
-    monkeypatch.setenv(sw.ENV_ROUTE, "dit")
-    with caplog.at_level(logging.INFO, logger="atomrl.lumen.config"):
-        assert _outcome(hooks, **kwargs) == MAIN[combo]
-    assert len(_lines(caplog, f"{sw.ENV_ROUTE}=dit ignored")) == 1
-
-
-def test_legacy_route_values_are_checked():
-    with pytest.raises(ValueError):
-        sw.LegacyRoute("bogus")
-    with pytest.raises(ValueError):
-        sw.LegacyRoute("LUMEN")
+        LumenConfig(scaling="none", **kwargs)
 
 
 @pytest.mark.parametrize("value", sw.ROUTES)
@@ -411,22 +402,11 @@ def test_environment_value_is_not_stored(monkeypatch, value):
     assert again._resolve().route == value
 
 
-def test_replace_after_environment_takes_an_explicit_value(monkeypatch):
-    # Megatron replaces the from_args config; a route set afterwards is not a conflict.
-    monkeypatch.setenv(sw.ENV_ROUTE, "lumen")
-    cfg = dataclasses.replace(LumenConfig(scaling="none"), sdpa_route="torch_efficient")
-    assert cfg._resolve().route == "torch_efficient"
-
-
 # --- Logging ---------------------------------------------------------------------------
 
 
 def _lines(caplog, text):
     return [r.message for r in caplog.records if text in r.message]
-
-
-def _route_line(route):
-    return f"> Lumen SDPA route: sdpa_route={route} (explicit)"
 
 
 @pytest.mark.parametrize(
@@ -438,73 +418,18 @@ def test_logs_are_mains(hooks, caplog, combo):
     assert [r.message for r in caplog.records] == [_main_summary(combo)]
 
 
-@pytest.mark.parametrize("on", [None, True, False])
-def test_main_spellings_log_exactly_as_on_main(hooks, caplog, on):
-    kwargs = {} if on is None else {"hf_attn_patch": on}
-    with caplog.at_level(logging.INFO, logger="atomrl.lumen.config"):
-        LumenConfig(scaling="none", **kwargs).enable(torch.nn.Identity())
-    assert [r.message for r in caplog.records] == [_main_summary((on, None, None))]
-
-
 @pytest.mark.parametrize("value", sw.ROUTES)
 def test_explicit_route_logs_its_source_and_mains_summary(hooks, caplog, value):
     with caplog.at_level(logging.INFO, logger="atomrl.lumen.config"):
         LumenConfig(scaling="none", sdpa_route=value).enable(torch.nn.Identity())
-    assert _lines(caplog, "Lumen SDPA route") == [_route_line(value)]
+    assert _lines(caplog, "Lumen SDPA route") == [
+        f"> Lumen SDPA route: sdpa_route={value} (explicit)"
+    ]
     assert _lines(caplog, "LumenConfig enabled") == [_main_summary(EQUIVALENT[value])]
 
 
-@pytest.mark.parametrize(
-    "kwargs, env, line",
-    [
-        ({}, "torch", f"sdpa_route=torch (env {sw.ENV_ROUTE})"),
-        ({}, "triton_fwd", f"sdpa_route=triton_fwd (env {sw.ENV_ROUTE})"),
-        (
-            {"hf_attn_patch": False},
-            "lumen",
-            f"{sw.ENV_ROUTE}=lumen ignored (legacy hf_attn_patch=False)",
-        ),
-        (
-            {"hf_attn_patch": True},
-            "torch",
-            f"{sw.ENV_ROUTE}=torch ignored (legacy hf_attn_patch=True)",
-        ),
-        (
-            {"sdpa_route": "torch_efficient"},
-            "lumen",
-            f"sdpa_route=torch_efficient (explicit; {sw.ENV_ROUTE}=lumen ignored)",
-        ),
-        ({"sdpa_route": "lumen"}, "lumen", "sdpa_route=lumen (explicit)"),
-    ],
-)
-def test_environment_logs_its_source(hooks, caplog, monkeypatch, kwargs, env, line):
-    monkeypatch.setenv(sw.ENV_ROUTE, env)
-    with caplog.at_level(logging.INFO, logger="atomrl.lumen.config"):
-        LumenConfig(scaling="none", **kwargs).enable(torch.nn.Identity())
-    assert _lines(caplog, "Lumen SDPA route") == [f"> Lumen SDPA route: {line}"]
-
-
-@pytest.mark.parametrize(
-    "kwargs, env",
-    [
-        ({"hf_attn_patch": True}, "lumen"),
-        ({"hf_attn_patch": False}, "torch"),
-        ({"sdpa_route": sw.from_dit_switches(True, True)}, "triton_fwd"),
-    ],
-)
-def test_environment_equal_to_the_legacy_route_logs_nothing(
-    hooks, caplog, monkeypatch, kwargs, env
-):
-    monkeypatch.setenv(sw.ENV_ROUTE, env)
-    with caplog.at_level(logging.INFO, logger="atomrl.lumen.config"):
-        LumenConfig(scaling="none", **kwargs).enable(torch.nn.Identity())
-    assert _lines(caplog, "Lumen SDPA route") == []
-
-
 @pytest.mark.parametrize("value", sw.ROUTES)
-def test_replace_after_environment_logs_the_environment(
-    hooks, caplog, monkeypatch, value
-):
+def test_environment_logs_its_source(hooks, caplog, monkeypatch, value):
     monkeypatch.setenv(sw.ENV_ROUTE, value)
     cfg = dataclasses.replace(LumenConfig(scaling="none"), lora_rank=0)
     with caplog.at_level(logging.INFO, logger="atomrl.lumen.config"):
@@ -527,7 +452,6 @@ def test_replace_after_environment_logs_the_environment(
         ({"lumen_sdpa_route": "lumen"}, (True, None, None)),
         ({"lumen_sdpa_route": "torch_efficient"}, (None, True, None)),
         ({"lumen_sdpa_route": "triton_fwd"}, (None, True, True)),
-        ({"lumen_sdpa_route": "lumen", "hf_attn_patch": True}, (True, None, None)),
         ({"lumen_sdpa_route": ""}, (None, None, None)),
         # FSDP and Megatron parsers have none of these attributes
         ({"lumen_attn_backend": "aiter_asm_fp8"}, (None, None, None)),
@@ -548,18 +472,18 @@ def test_from_args(hooks, args, combo, megatron):
 
 
 @pytest.mark.parametrize("on", [True, False])
-def test_from_args_passes_an_explicit_hf_attn_patch(monkeypatch, on):
-    monkeypatch.setenv(sw.ENV_ROUTE, "torch_efficient")
-    cfg = LumenConfig.from_args(types.SimpleNamespace(hf_attn_patch=on))
-    assert cfg.hf_attn_patch is on
-    assert cfg.sdpa_route_source == sw.SOURCE_LEGACY
-    assert cfg._resolve().route == ("lumen" if on else "torch")
+def test_deepspeed_from_args_with_the_environment_is_refused(monkeypatch, on):
+    # DeepSpeed's parser always sets hf_attn_patch, so it is an old-switch entry point.
+    monkeypatch.setenv(sw.ENV_ROUTE, "lumen")
+    with pytest.raises(ValueError, match=f"unset {sw.ENV_ROUTE}"):
+        LumenConfig.from_args(types.SimpleNamespace(hf_attn_patch=on))
 
 
-def test_from_args_refuses_contradictions():
-    with pytest.raises(ValueError):
+@pytest.mark.parametrize("on", [True, False])
+def test_from_args_refuses_both_switches(on):
+    with pytest.raises(ValueError, match="not both"):
         LumenConfig.from_args(
-            types.SimpleNamespace(lumen_sdpa_route="torch", hf_attn_patch=True)
+            types.SimpleNamespace(lumen_sdpa_route="lumen", hf_attn_patch=on)
         )
 
 
@@ -586,7 +510,7 @@ def test_attn_backend_is_mains():
         (("attn_triton_fwd",), (None, False, True)),
     ],
 )
-def test_perf_veomni_entries(hooks, patches, combo):
+def test_perf_veomni_entries(hooks, caplog, patches, combo):
     hooks.calls.clear()
     try:
         route = sw.from_dit_switches(
@@ -595,27 +519,15 @@ def test_perf_veomni_entries(hooks, patches, combo):
     except ValueError:
         assert MAIN[combo] == ("error", "ValueError")
         return
-    assert _outcome(hooks, sdpa_route=route) == MAIN[combo]
-
-
-@pytest.mark.parametrize("patches", [(), ("sdpa_efficient",)])
-@pytest.mark.parametrize("env", ["lumen", "triton_fwd"])
-def test_perf_veomni_entries_ignore_the_environment(
-    hooks, caplog, monkeypatch, patches, env
-):
-    # main passed dit_sdpa_efficient / dit_sdpa_triton_forward explicitly (True or
-    # False), so these are main's spelling.
-    monkeypatch.setenv(sw.ENV_ROUTE, env)
-    route = sw.from_dit_switches("sdpa_efficient" in patches, False)
-    cfg = LumenConfig(scaling="none", sdpa_route=route)
-    assert cfg.sdpa_route_source == sw.SOURCE_LEGACY
-    combo = (None, "sdpa_efficient" in patches, False)
-    hooks.calls.clear()
     with caplog.at_level(logging.INFO, logger="atomrl.lumen.config"):
-        cfg.enable(torch.nn.Identity())
-    assert tuple(hooks.calls) == MAIN[combo][1]
-    line = f"> Lumen SDPA route: {sw.ENV_ROUTE}={env} ignored (legacy dit switches={route})"
-    assert _lines(caplog, "Lumen SDPA route") == [line]
+        assert _outcome(hooks, sdpa_route=route) == MAIN[combo]
+    assert _lines(caplog, "Lumen SDPA route") == []
+
+
+def test_perf_veomni_without_entries_takes_the_environment(hooks, monkeypatch):
+    monkeypatch.setenv(sw.ENV_ROUTE, "triton_fwd")
+    route = sw.from_dit_switches(False, False)
+    assert _outcome(hooks, sdpa_route=route) == MAIN[EQUIVALENT["triton_fwd"]]
 
 
 def test_perf_veomni_script_spells_sdpa_route():
@@ -631,15 +543,18 @@ def test_perf_veomni_script_spells_sdpa_route():
 
 
 @pytest.mark.parametrize("on", [True, False])
-@pytest.mark.parametrize("env", [None, "lumen", "torch"])
-def test_spec_distill_and_qwen3_examples(hooks, monkeypatch, on, env):
+def test_spec_distill_and_qwen3_examples(hooks, on):
     # spec_distill_trainer passes bool(quantization.training.hf_attn_patch); the
-    # qwen3 FSDP examples pass hf_attn_patch=args.aiter_attn (store_true). Both are
-    # explicit, so LUMEN_SDPA_ROUTE does not apply.
-    if env is not None:
-        monkeypatch.setenv(sw.ENV_ROUTE, env)
+    # qwen3 FSDP examples pass hf_attn_patch=args.aiter_attn (store_true).
     kwargs = {"lumen_norm": False, "lumen_linear": False, "hf_attn_patch": on}
     assert _outcome(hooks, **kwargs) == MAIN[(on, None, None)]
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_spec_distill_and_qwen3_with_the_environment_are_refused(monkeypatch, on):
+    monkeypatch.setenv(sw.ENV_ROUTE, "torch")
+    with pytest.raises(ValueError, match="not both"):
+        LumenConfig(scaling="none", lumen_norm=False, hf_attn_patch=on)
 
 
 # --- AtomRL's FSDP engine --------------------------------------------------------------
@@ -670,7 +585,6 @@ def test_rl_route_is_mains_without_the_environment(env):
     [
         ({sw.ENV_ROUTE: "torch"}, False),
         ({sw.ENV_ROUTE: "lumen"}, True),
-        ({sw.ENV_ROUTE: "torch", sw.ENV_DISABLE_HF_ATTN_PATCH: "1"}, False),
         ({sw.ENV_ROUTE: "torch", sw.ENV_DISABLE_HF_ATTN_PATCH: "0"}, False),
         ({sw.ENV_ROUTE: "lumen", sw.ENV_DISABLE_HF_ATTN_PATCH: "0"}, True),
     ],
@@ -683,6 +597,7 @@ def test_rl_route_with_the_environment(env, lumen):
     "env",
     [
         {sw.ENV_ROUTE: "lumen", sw.ENV_DISABLE_HF_ATTN_PATCH: "1"},
+        {sw.ENV_ROUTE: "torch", sw.ENV_DISABLE_HF_ATTN_PATCH: "1"},
         {sw.ENV_ROUTE: "triton_fwd"},
         {sw.ENV_ROUTE: "torch_efficient"},
     ],
@@ -690,6 +605,14 @@ def test_rl_route_with_the_environment(env, lumen):
 def test_rl_route_refuses(env):
     with pytest.raises(ValueError):
         sw.rl_lumen_route(env)
+
+
+def test_rl_mixed_error_names_what_to_unset():
+    env = {sw.ENV_ROUTE: "torch", sw.ENV_DISABLE_HF_ATTN_PATCH: "1"}
+    with pytest.raises(ValueError, match="not both") as exc:
+        sw.rl_lumen_route(env)
+    assert f"unset {sw.ENV_DISABLE_HF_ATTN_PATCH}" in str(exc.value)
+    assert f"unset {sw.ENV_ROUTE}" in str(exc.value)
 
 
 class _StopLoading(Exception):
@@ -747,12 +670,13 @@ def test_rl_lumen_config_matches_main(monkeypatch, env, fp8):
 RL_ROUTE_ENVS = [
     ({sw.ENV_ROUTE: "torch"}, False),
     ({sw.ENV_ROUTE: "lumen"}, True),
-    ({sw.ENV_ROUTE: "torch", sw.ENV_DISABLE_HF_ATTN_PATCH: "1"}, False),
+    ({sw.ENV_ROUTE: "torch", sw.ENV_DISABLE_HF_ATTN_PATCH: "0"}, False),
     ({sw.ENV_ROUTE: "lumen", sw.ENV_DISABLE_HF_ATTN_PATCH: "0"}, True),
 ]
 
 RL_REFUSED_ENVS = [
     {sw.ENV_ROUTE: "lumen", sw.ENV_DISABLE_HF_ATTN_PATCH: "1"},
+    {sw.ENV_ROUTE: "torch", sw.ENV_DISABLE_HF_ATTN_PATCH: "1"},
     {sw.ENV_ROUTE: "triton_fwd"},
     {sw.ENV_ROUTE: "torch_efficient"},
     {sw.ENV_ROUTE: "bogus"},

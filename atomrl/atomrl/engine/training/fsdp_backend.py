@@ -374,8 +374,8 @@ def _apply_lumen_fp8(model: nn.Module, quant_config: dict[str, Any]) -> nn.Modul
             "fp8_weight_cache": quant_config.get("fp8_weight_cache", False),
         }
         if route_from_env:
-            # An explicit hf_attn_patch would make LumenConfig ignore (and log
-            # as ignored) the LUMEN_SDPA_ROUTE that decided it.
+            # LUMEN_SDPA_ROUTE decided; LumenConfig refuses it together with an
+            # explicit hf_attn_patch, so let it read the variable itself.
             del kwargs["hf_attn_patch"]
         if lumen_rollout:
             kwargs["rollout"] = lumen_rollout

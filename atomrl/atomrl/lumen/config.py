@@ -194,8 +194,9 @@ class LumenConfig:
 
     # -- Tier 2: Attention patching --
     # sdpa_route: torch | torch_efficient | triton_fwd | lumen (see sdpa_switches).
-    # hf_attn_patch: None when not given. True / False decide on their own, and
-    # LUMEN_SDPA_ROUTE then does not apply. sdpa_route_source says which decided.
+    # hf_attn_patch: None when not given. sdpa_route / LUMEN_SDPA_ROUTE and the old
+    # switches (hf_attn_patch True / False) are alternatives; sdpa_route_source
+    # says which decided.
     sdpa_route: str | None = None
     hf_attn_patch: bool | None = None
 
@@ -266,7 +267,7 @@ class LumenConfig:
 
     @property
     def sdpa_route_source(self) -> str:
-        """What decided the SDPA route: ``legacy``, ``sdpa``, ``env`` or ``default``."""
+        """What decided the SDPA route: ``sdpa_route``, ``env``, ``legacy`` or ``default``."""
         return self._resolve().source
 
     # -----------------------------------------------------------------------
@@ -378,7 +379,7 @@ class LumenConfig:
 
         resolved = self._resolve()
         sdpa = resolved.route
-        line = sdpa_switches.log_line(resolved, self.sdpa_route, self.hf_attn_patch)
+        line = sdpa_switches.log_line(resolved)
         if line:
             _rank0_print(line)
 
