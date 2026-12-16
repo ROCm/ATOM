@@ -898,8 +898,10 @@ class RetainingBlockPool(BlockPool):
         cached = self._cached
         if cached:
             front = cached.first()
-            if front in self._free and self._moved_front.get(front) == (
-                cached.times[front]
+            if (
+                front in self._free
+                and self.blocks[front].hash != -1
+                and self._moved_front.get(front) == cached.times[front]
             ):
                 return 0.0
         released = super().next_reusable_release()
