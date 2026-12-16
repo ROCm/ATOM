@@ -14,7 +14,9 @@ Native ATOM path for the original Kimi-K3.1 checkpoint
   unless `ATOM_MLA_ABSORB_BF16=1` keeps them BF16.
 - The DSA index cache must be FP8: pass `--index-cache-dtype fp8`. Left unset it
   follows the KV cache dtype (BF16), which the NoPE index writer does not
-  support; `fp4` is rejected while the model is built. FP8 applies to the
+  support. `fp4` is rejected while the model is built unless
+  `--index-cache-layout mfma` is passed, and then works only without a cache
+  transfer connector or with `lmcache_mp`. FP8 applies to the
   indexer's Q/K activations for MQA scoring, not to weights.
 
 ## Model wiring
@@ -35,11 +37,12 @@ Native ATOM path for the original Kimi-K3.1 checkpoint
 
 ## AITER requirements
 
-Validated with AITER `main` at `dbaffe23ed` plus
-[ROCm/aiter#7067](https://github.com/ROCm/aiter/pull/7067); the FP8-KV DCP
-decode switches under Launch were measured at AITER `main` `4891e69e1`, which
-holds [ROCm/aiter#7171](https://github.com/ROCm/aiter/pull/7171) and
-[ROCm/aiter#7458](https://github.com/ROCm/aiter/pull/7458). K3.1 relies on:
+Needs AITER `main` with [ROCm/aiter#7171](https://github.com/ROCm/aiter/pull/7171)
+(the MLA absorb op ATOM imports) and, for the FP8-KV DCP decode switches under
+Launch, [ROCm/aiter#7458](https://github.com/ROCm/aiter/pull/7458); those
+switches were measured at `4891e69e1`. The results under Validated scope
+before them were taken at `dbaffe23ed` plus
+[ROCm/aiter#7067](https://github.com/ROCm/aiter/pull/7067). K3.1 relies on:
 
 - With FP8 KV under DCP (see Launch), the fused BF16 BMM, RoPE and KV-cache
   MLA decode op of ROCm/aiter#7458.
@@ -133,7 +136,7 @@ Only that configuration has been validated: TP8 with DCP8,
 `--kv_cache_dtype bf16`, `--index-cache-dtype fp8`, CUDA graphs on, with mono
 on or off, and with the DSpark drafter and ReplaySSM above, plus the P/D
 topology in the next section. Also run: TP8 with DCP8, `--kv_cache_dtype fp8`,
-FP4 index cache, mono on, the released DSpark drafter at 4 draft tokens, with
+`--index-cache-dtype fp4 --index-cache-layout mfma`, mono on, the released DSpark drafter at 4 draft tokens, with
 `ATOM_MLA_ABSORB_BF16=1` and `ATOM_MLA_DCP_DECODE_HEAD_SPLIT=1`: GSM8K 5-shot
 strict-match 97.12% (1319 questions, 8 concurrent), against 97.88% and 97.04%
 on two runs of main.
