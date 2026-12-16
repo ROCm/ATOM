@@ -810,6 +810,40 @@ The server must be started with `--torch-profiler-dir` or with
 `ATOM_TORCH_PROFILER_DIR` set for these endpoints to produce traces.
 For large traces, set `ATOM_PROFILER_TIMEOUT` higher before starting the server.
 
+### EngineCore and ModelRunner timeline
+
+ATOM's native EngineCore records CPU phases alongside the existing ModelRunner
+CPU and GPU traces. The stop response includes the EngineCore file as
+`engine_trace` for each profiled engine. With `ATOM_DP_SYNC_INTERVAL` above
+one, engines handle the control commands on synchronization rounds. Compare
+time ranges inside the capture when aligning multiple DP ranks.
+
+The EngineCore phases are its methods, wrapped only while a capture runs and
+named `ATOM::engine/<path>` after the method (for example
+`ATOM::engine/scheduler.schedule`, `ATOM::engine/_sync_dp_state`, and
+`ATOM::engine/runner_mgr.call_func/forward`). The traced list is
+`TRACED_METHODS` in `atom/profiler/engine.py`.
+
+Every rank writes its own trace; the clock anchors the merger aligns on are in
+each trace's `atom_profiler` metadata. To merge, run the merger on the trace
+directory, then open the generated `.json.gz` in Perfetto. In a TP group, allow the
+other Runner ranks to finish exporting after TP rank 0 replies.
+
+```bash
+python tools/merge_engine_runner_traces.py ./profiler_traces --summary
+```
+
+The merger writes one timeline per ModelRunner: its EngineCore and that runner, as
+`<runner dir>_<capture>.json.gz`, with a track group named
+after each trace's directory (`engine` or `dp<N>_engine` for EngineCore, `rank_<N>`
+or `dp<N>_tp<M>` for the runner). Ranks are never merged with each other. Add
+`--window START_MS LENGTH_MS` to crop relative to the EngineCore start anchor. The
+optional summary measures
+each interval from one completed forward step to the next. GPU idle time uses
+the union of the runner's observed kernels, GPU copies, and GPU memory sets.
+Phase overlaps are inclusive. `runner_mgr.outputs_queue.get` is the wait
+for an RPC reply: worker execution and synchronization alongside IPC.
+
 ### Programmatic profiling
 
 ```python

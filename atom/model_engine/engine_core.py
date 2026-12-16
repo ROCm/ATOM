@@ -44,6 +44,7 @@ from atom.model_engine.sequence import (
 )
 from atom.model_engine.state_runtime import StateRuntime
 from atom.observability import tracing
+from atom.profiler.engine import engine_profiler_session
 from atom.structured_output import is_structured
 from atom.utils import (
     engine_process_name,
@@ -353,6 +354,7 @@ class EngineCore:
             label=self.label,
             scheduler=self.scheduler,
             unavailable=unavailable,
+            profiler_session=engine_profiler_session(self, config),
         )
         self._weight_syncs_unavailable = unavailable
 
