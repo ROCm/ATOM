@@ -506,6 +506,12 @@ class PolicyConfig:
     wsd_decay_style: str = "cosine"
     balance_batch: bool = False  # seqlen-balanced partitioning across DP ranks
 
+    def __post_init__(self) -> None:
+        # Spell the backend as the engine registry does, so every check of it,
+        # score centering's among them, accepts Megatron-Native or FSDP2 alike.
+        backend = getattr(self.training_backend, "value", self.training_backend)
+        self.training_backend = str(backend).lower().replace("-", "_")
+
 
 @dataclass
 class GRPOConfig:

@@ -1004,6 +1004,52 @@ def test_native_override_is_not_ignored_by_other_trainers(trainer, field):
     check_setup(cfg, TrainerPath("rl", megatron_native=True, rollout="ray_http"))
 
 
+@pytest.mark.parametrize(
+    ("given", "spelled"),
+    [
+        ("Megatron_Native", "megatron_native"),
+        ("megatron-native", "megatron_native"),
+        ("FSDP2", "fsdp2"),
+    ],
+)
+def test_the_training_backend_is_spelled_one_way(given, spelled):
+    from dataclasses import replace
+
+    from atomrl.algorithms.score_centering import validate_score_centering
+    from atomrl.core.config import AtomRLConfig, PolicyConfig, ScoreCenteringConfig
+    from atomrl.core.types import TrainingBackend
+
+    assert PolicyConfig(training_backend=given).training_backend == spelled
+    assert (
+        PolicyConfig(training_backend=TrainingBackend.MEGATRON_NATIVE).training_backend
+        == "megatron_native"
+    )
+    cfg = AtomRLConfig()
+    cfg.algorithm.name = "dapo"
+    cfg.policy.generation_backend = "vllm"
+    cfg.policy.generation.vllm_cfg.calculate_log_probs = True
+    cfg.policy.generation.vllm_cfg.transport = "ray_http"
+    cfg.controller.ray.enabled = True
+    cfg.algorithm.score_centering = ScoreCenteringConfig(enabled=True)
+    cfg.policy = replace(cfg.policy, training_backend=given)
+    validate_score_centering(cfg)
+
+
+def test_rollout_log_prob_masking_is_refused_with_score_centering():
+    from atomrl.core.config import AtomRLConfig, ScoreCenteringConfig
+    from atomrl.trainer.option_paths import TrainerPath, check_setup
+
+    cfg = AtomRLConfig()
+    cfg.policy.training_backend = "megatron_native"
+    cfg.controller.ray.enabled = True
+    cfg.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs = True
+    path = TrainerPath("rl", megatron_native=True, rollout="ray_http")
+    check_setup(cfg, path)
+    cfg.algorithm.score_centering = ScoreCenteringConfig(enabled=True)
+    with pytest.raises(ValueError, match="score_centering.enabled=false"):
+        check_setup(cfg, path)
+
+
 def test_cpu_reference_requires_in_actor_placement():
     from atomrl.core.config import AtomRLConfig
     from atomrl.trainer.option_paths import TrainerPath, check_setup

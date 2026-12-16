@@ -159,21 +159,3 @@ def test_support_replay_guards(replay, top_k, top_p, match) -> None:
     cfg.policy.generation.vllm_cfg.top_p = top_p
     with pytest.raises(ValueError, match=match):
         validate_score_centering(cfg)
-
-
-@pytest.mark.parametrize("backend", ["Megatron_Native", "megatron-native", "FSDP2"])
-def test_training_backend_is_matched_as_the_trainer_matches_it(backend) -> None:
-    cfg = _sc_config()
-    cfg.policy.training_backend = backend
-    validate_score_centering(cfg)
-
-
-def test_native_rollout_log_prob_masking_is_refused() -> None:
-    """The mask drops a token but keeps its sampler head, which the head checks
-    and the score-centering loss still read."""
-    cfg = _sc_config()
-    cfg.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs = True
-    with pytest.raises(ValueError, match="mask_nonfinite_rollout_logprobs"):
-        validate_score_centering(cfg)
-    cfg.policy.training_backend = "fsdp2"  # ignores the option
-    validate_score_centering(cfg)

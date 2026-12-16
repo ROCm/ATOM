@@ -108,6 +108,13 @@ OPTIONS: dict[str, Option] = {
         lambda cfg, path: cfg.controller.ray.ref_in_actor,
         "controller.ray.ref_in_actor=true to hold the actor's reference snapshot on the host",
     ),
+    "policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs with score centering": Option(
+        lambda cfg: cfg.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs
+        and cfg.algorithm.score_centering.enabled,
+        _never,
+        "algorithm.score_centering.enabled=false: the mask drops a token but keeps "
+        "its sampler head, which score centering still reads",
+    ),
     "policy.lr_warmup_init": Option(
         lambda cfg: cfg.policy.lr_warmup_init != 0.0,
         _megatron_native,
