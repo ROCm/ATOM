@@ -1705,7 +1705,8 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         step of one request with ``num_tokens`` query rows, the CP indexer with
         four index heads on FP4 keys; else None."""
         if (
-            self.indexer_cp_group is None
+            not envs.ATOM_M3_AQ
+            or self.indexer_cp_group is None
             or self.num_idx_heads != 4
             # a sharded index cache (not on this branch) is not the launch's layout
             or getattr(self, "index_shard", (0, 1))[1] != 1

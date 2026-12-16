@@ -96,7 +96,12 @@ TLW = 8  # timeline words a workgroup (tl builds): 0 entry, 1-7 role stamps (see
 
 
 def _attr(text):
-    return ir.Attribute.parse(text)
+    """A ROCDL enum attribute, in the spelling this FlyDSL parses (0.5.x: ``#rocdl.kind<value>``)."""
+    try:
+        return ir.Attribute.parse(text)
+    except Exception:  # noqa: BLE001 - MLIRError: the other spelling of the same attribute
+        kind, value = text[len("#rocdl<") : -1].split(" ", 1)
+        return ir.Attribute.parse(f"#rocdl.{kind}<{value}>")
 
 
 def _wmma(a, b, c, sa, sb, row_a, row_b):

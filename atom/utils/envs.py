@@ -1205,6 +1205,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # production's bits; every other call keeps production's path
     # (`atom/models/minimax_m3/launch_a.py`). Default on; "0" keeps production.
     "ATOM_M3_STAGE_O": lambda: _flag_env("ATOM_M3_STAGE_O", "1"),
+    # MiniMax-M3 gfx1250 decode: the QKV chain and its indexer-CP scores as one
+    # launch (aiter `flydsl_aq1`) on the steps it serves. Default on; "0" keeps
+    # production's two launches (the A/B arm of the launch alone).
+    "ATOM_M3_AQ": lambda: _flag_env("ATOM_M3_AQ", "1"),
     # MiniMax-M3 NVFP4 sparse decode on gfx1250: merge the top-k window's
     # partitions inside the paged attention (workgroup clusters, or one CTA a
     # row whose wave groups split the pages) instead of the separate PS reduce
