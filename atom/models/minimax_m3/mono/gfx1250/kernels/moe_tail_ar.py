@@ -14,7 +14,8 @@ One launch, three roles, 256 threads a workgroup, no cluster and no in-launch co
   body (``build_gemm_a8w4_tdm_task``, explicit tile, unchanged arithmetic) of m-tile ``m`` (= one expert: an
   expert has at most 8 rows) and column tile ``c``. Its (expert, valid rows) come from the route itself (top-k ids
   + ``topids_to_rows``, one load round) instead of the tile map's dependent lookups. Its bf16 rows go to the
-  grouped output at device scope with no store drain behind them, 0xffff half-words rewritten to 0x7fff.
+  grouped output at device scope with no store drain behind them, 0xffff half-words rewritten to 0x7fff
+  (where the builder stores C through buffer stores; see ``C_LDS_STORE``).
 * the tile workgroups of m < 8 then gather token ``m``'s packs of column tile ``c`` (64 packs: 2 waves): each
   lane polls the four route rows' packs it needs (device scope, ``s_sleep 1``, count-bounded) until none holds
   the 0xffff sentinel -- the data is its own flag, k5's inbox rule applied to the grouped output, which this
@@ -36,6 +37,7 @@ in a GEMM2 row or in this rank's own gathered row is read here as 0x7fff.
 """
 
 import contextlib
+import inspect
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -62,6 +64,20 @@ BUFS = LY.BUFS
 WAVE = LY.WAVE
 SCOPE_DEV = 2 << 3  # gfx12 CPol SCOPE field: device (past the per-XCD L2)
 SCOPE_SYS = 3 << 3  # system: what a peer's IPC-mapped memory needs
+# The GEMM2 tile's bf16 C store, by the aiter builder at hand:
+# * a builder with ``c_lds_store``: the C tile off input stage 0, written by LDS read-back + buffer stores, which
+#   ``flagged_c_stores`` sends out at device scope with 0xffff half-words rewritten to 0x7fff;
+# * a builder without it stores C by TDM only: that store at device scope (``c_cache_modifier``). Nothing rewrites
+#   its values, so a 0xffff half-word in a GEMM2 row (a NaN) holds that row's gather to its poll bound and counts
+#   in the error counter; the row then goes on as the NaN it is.
+_G2_PARAMS = inspect.signature(_tdm.build_gemm_a8w4_tdm_task).parameters
+C_LDS_STORE = "c_lds_store" in _G2_PARAMS
+if C_LDS_STORE:
+    _C_STORE_KW = {"c_stage_apart": 1, "c_lds_store": 1}
+elif "c_cache_modifier" in _G2_PARAMS:
+    _C_STORE_KW = {"c_cache_modifier": 2 << 3}
+else:
+    raise ImportError("moe_tail_ar: this aiter's GEMM2 tile builder has no device-scope C store")
 SENT_LO = 0x7FFF7FFF
 SENT_HI = -0x7FFF8000  # 0x80008000 as int32
 TLW = 8  # timeline words a workgroup
@@ -326,10 +342,7 @@ def launch_moe_tail_ar(
         raw_drain=1,
         # the role branch puts a branch right after a TDM issue (the gfx1250 hazard tdm_snop avoids)
         tdm_snop=1,
-        # the C tile off input stage 0 and written by LDS read-back + buffer stores (the shared-fold
-        # launcher's settings: a TDM store can read LDS bytes older than the workgroup's ds_stores)
-        c_stage_apart=1,
-        c_lds_store=1,
+        **_C_STORE_KW,
     )
     if block != RWAVES * WAVE:
         raise ValueError(f"moe_tail_ar: GEMM2 tile of {block} threads, need {RWAVES * WAVE} (n_warp 8)")
@@ -846,6 +859,6 @@ def launch_moe_tail_ar(
 
 
 launch_moe_tail_ar.compile_hints["llvm_options"] = dict(_tdm.launch_gemm_a8w4_tdm.compile_hints["llvm_options"])
-if _tdm.SUPPORT_EXPLICIT_VGPR_PARTITION:
+if getattr(_tdm, "SUPPORT_EXPLICIT_VGPR_PARTITION", False):
     launch_moe_tail_ar.compile_hints["waves_per_eu"] = 1
     launch_moe_tail_ar.compile_hints["maxnreg"] = 1024
