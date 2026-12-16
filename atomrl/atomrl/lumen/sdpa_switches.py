@@ -63,6 +63,7 @@ SUMMARY_NAMES = {
     "lumen": (),
 }
 
+
 class Resolved(NamedTuple):
     route: str
     source: str
@@ -171,7 +172,8 @@ def rl_lumen_route(environ: Mapping[str, str] | None = None) -> bool:
         raise ValueError(
             f"{ENV_ROUTE}={value} and {ENV_DISABLE_HF_ATTN_PATCH}=1: use either the "
             "sdpa_route switch or the old switches, not both; unset "
-            f"{ENV_DISABLE_HF_ATTN_PATCH} (the GRPO / DAPO images set it with ENV), "
+            f"{ENV_DISABLE_HF_ATTN_PATCH} (the GRPO / DAPO images set it with ENV, "
+            "and run_grpo.sh / run_grpo_dsv4.sh / run_dapo.sh export it), "
             f"or unset {ENV_ROUTE}"
         )
     return value == "lumen"

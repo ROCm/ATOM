@@ -365,7 +365,7 @@ dx ". $EX/env.sh && RUN_NAME=<name> RUN_SUFFIX=r1 LUMEN_PATCH=<patches> \
 | Wan | L7 = best with Lumen | `vae_bf16,vae_conv_video,conv_pad_in_kernel,sdpa_route=triton_fwd,local_adamw` | as B4 |
 | Embedding | L3 = best with Lumen | `vae_bf16,vae_conv_video,conv_pad_in_kernel` | as B4 |
 
-The levels in between add one `LUMEN_PATCH` entry at a time, in the order of §2.1. For the offline workflow,
+The levels in between add one `LUMEN_PATCH` entry at a time, in the order of §2.1 (L5 replaces `sdpa_route=torch_efficient` with `sdpa_route=triton_fwd`). For the offline workflow,
 generate the embeddings with `--train.training_task offline_embedding --data.offline_embedding_save_dir <dir>`, then
 train with `--train.training_task offline_training --data.train_path <dir>`. Training loads no VAE, so it takes no
 VAE patch; Qwen also needs `qwen_offline_fix`.

@@ -28,17 +28,20 @@ The errors:
 ```text
 LUMEN_SDPA_ROUTE=lumen and hf_attn_patch=False: use either the sdpa_route switch or the old switches, not both; unset LUMEN_SDPA_ROUTE, or stop passing hf_attn_patch (DeepSpeed --hf-attn-patch / --no-hf-attn-patch, qwen3 --aiter-attn and SDDD quantization.training.hf_attn_patch always pass it)
 sdpa_route='lumen' and hf_attn_patch=True: use either the sdpa_route switch or the old switches, not both; pass only one of sdpa_route and hf_attn_patch
-LUMEN_SDPA_ROUTE=torch and LUMEN_DISABLE_HF_ATTN_PATCH=1: use either the sdpa_route switch or the old switches, not both; unset LUMEN_DISABLE_HF_ATTN_PATCH (the GRPO / DAPO images set it with ENV), or unset LUMEN_SDPA_ROUTE
+LUMEN_SDPA_ROUTE=torch and LUMEN_DISABLE_HF_ATTN_PATCH=1: use either the sdpa_route switch or the old switches, not both; unset LUMEN_DISABLE_HF_ATTN_PATCH (the GRPO / DAPO images set it with ENV, and run_grpo.sh / run_grpo_dsv4.sh / run_dapo.sh export it), or unset LUMEN_SDPA_ROUTE
 ```
 
-Entry points where setting `LUMEN_SDPA_ROUTE` is therefore an error:
+Entry points where setting `LUMEN_SDPA_ROUTE` is therefore an error (when they build a
+`LumenConfig` at all: SDDD only with `lumen_norm`, `lumen_linear` or `hf_attn_patch` on,
+the qwen3-30b pretraining only with some Lumen feature on; otherwise the variable has
+no effect there):
 
 | Entry point | Why | Fix |
 |---|---|---|
 | DeepSpeed llama2 / llama31 pretraining | the parser always sets `hf_attn_patch` (`--hf-attn-patch` / `--no-hf-attn-patch`) | unset `LUMEN_SDPA_ROUTE` |
 | qwen3 / qwen3-30b FSDP examples | `hf_attn_patch=args.aiter_attn` is always passed | unset `LUMEN_SDPA_ROUTE` |
 | SDDD (spec-distill) | `quantization.training.hf_attn_patch` is passed as a bool | unset `LUMEN_SDPA_ROUTE` |
-| RL engine in the GRPO / DAPO images | `ENV LUMEN_DISABLE_HF_ATTN_PATCH=1` | unset one of the two variables |
+| RL engine in the GRPO / DAPO images and scripts | `ENV LUMEN_DISABLE_HF_ATTN_PATCH=1` in the images; `run_grpo.sh`, `run_grpo_dsv4.sh` and `run_dapo.sh` export it too | unset one of the two variables (edit the script for the second) |
 
 ## The new switch
 
@@ -49,7 +52,8 @@ Entry points where setting `LUMEN_SDPA_ROUTE` is therefore an error:
 | `LUMEN_SDPA_ROUTE` | same; any other value is a `ValueError` | — |
 | perf-veomni `LUMEN_PATCH=...,sdpa_route=<route>` ([`ladder.sh`](../lumen/examples/perf-veomni/ladder.sh): L4 `torch_efficient`, L5 and up `triton_fwd`) | same; passed as `LumenConfig(sdpa_route=...)` | — |
 
-An explicit `sdpa_route` wins over `LUMEN_SDPA_ROUTE`. In the RL engine
+An explicit `sdpa_route` wins over `LUMEN_SDPA_ROUTE`; a set `LUMEN_SDPA_ROUTE` is
+still checked and an invalid value is an error. In the RL engine
 `LUMEN_SDPA_ROUTE` takes only `torch` or `lumen` and decides both the patch installed
 when the model loads and `LumenConfig`.
 

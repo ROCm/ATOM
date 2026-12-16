@@ -391,7 +391,7 @@ def _install_hook():
     }
     removed = [name for name in _REMOVED_ENTRIES if name in _PATCH]
     if removed:
-        use = ",".join(_REMOVED_ENTRIES[name] for name in removed[-1:])
+        use = _REMOVED_ENTRIES[removed[-1]]
         raise SystemExit(
             f"[lumen] LUMEN_PATCH entries {removed} were removed; use {use} "
             "(sdpa_efficient is sdpa_route=torch_efficient; with attn_triton_fwd, "
@@ -399,13 +399,14 @@ def _install_hook():
         )
     if len(_SDPA_ROUTES) > 1:
         raise SystemExit(f"[lumen] more than one sdpa_route= entry: {_SDPA_ROUTES}")
-    if _SDPA_ROUTE is not None:
-        from atomrl.lumen.sdpa_switches import ROUTES
+    if _SDPA_ROUTES:
+        from atomrl.lumen.sdpa_switches import normalize
 
-        if _SDPA_ROUTE not in ROUTES:
-            raise SystemExit(
-                f"[lumen] sdpa_route={_SDPA_ROUTE} is not one of {', '.join(ROUTES)}"
-            )
+        global _SDPA_ROUTE
+        try:
+            _SDPA_ROUTE = normalize(_SDPA_ROUTES[0])
+        except ValueError as exc:
+            raise SystemExit(f"[lumen] {exc}") from None
     unknown = {p for p in _PATCH if not p.startswith(_SDPA_ROUTE_ENTRY)} - known
     if unknown:
         raise SystemExit(f"[lumen] unknown LUMEN_PATCH entries: {sorted(unknown)}")

@@ -25,8 +25,7 @@ from atomrl.lumen.config import LumenConfig
 
 from atomrl.lumen import sdpa_switches as sw
 
-# main (recorded on 1eed915de, the same on feab9d729) with recording stand-ins for
-# the hf_patch entry points:
+# main, recorded with recording stand-ins for the hf_patch entry points:
 # (hf_attn_patch, dit_sdpa_efficient, dit_sdpa_triton_forward), each None when not
 # passed -> ((hf_attn_patch, dit_sdpa_efficient, dit_sdpa_triton_forward,
 # has_any_features) after construction, hf_patch calls of enable()), or the error.
@@ -509,6 +508,69 @@ def test_perf_veomni_passes_its_sdpa_route_entry():
     assert '"sdpa_efficient": "sdpa_route=torch_efficient"' in text
     assert '"attn_triton_fwd": "sdpa_route=triton_fwd"' in text
     assert not any(name + "=" in text for name in sw.REMOVED_FIELDS)
+
+
+def _run_perf_veomni(monkeypatch, hooks, patch):
+    """Import train_dit_lumen with LUMEN_PATCH=patch and build a stand-in model."""
+    import importlib
+    import pathlib
+
+    here = pathlib.Path(__file__).resolve().parents[2] / "lumen/examples/perf-veomni"
+    if not (here / "train_dit_lumen.py").exists():
+        pytest.skip("perf-veomni example not in this checkout")
+
+    class DiTTrainer:
+        def _build_model(self):
+            pass
+
+    for name in ("veomni", "veomni.trainer"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    trainer = types.ModuleType("veomni.trainer.dit_trainer")
+    trainer.DiTTrainer = DiTTrainer
+    monkeypatch.setitem(sys.modules, trainer.__name__, trainer)
+    hooks.stats = dict
+    monkeypatch.setenv("LUMEN_PATCH", patch)
+    monkeypatch.delenv("LUMEN_TIME_VAE", raising=False)
+    monkeypatch.delenv("LUMEN_BATCH_HASH", raising=False)
+    monkeypatch.syspath_prepend(str(here))
+    monkeypatch.delitem(sys.modules, "train_dit_lumen", raising=False)
+    module = importlib.import_module("train_dit_lumen")
+    hooks.calls.clear()
+    module._install_hook()
+    model = torch.nn.Sequential(torch.nn.Linear(2, 2))
+    DiTTrainer._build_model(
+        types.SimpleNamespace(base=types.SimpleNamespace(model=model))
+    )
+    return tuple(hooks.calls)
+
+
+@pytest.mark.parametrize(
+    "patch, combo",
+    [
+        # ladder.sh L4 / L5 against main's sdpa_efficient / sdpa_efficient,attn_triton_fwd
+        ("sdpa_route=torch_efficient", (None, True, None)),
+        ("sdpa_route=triton_fwd", (None, True, True)),
+        ("sdpa_route=TRITON_FWD", (None, True, True)),
+        ("sdpa_route=torch", (None, None, None)),
+    ],
+)
+def test_perf_veomni_entries_dispatch_as_mains(monkeypatch, hooks, patch, combo):
+    assert _run_perf_veomni(monkeypatch, hooks, patch) == MAIN[combo][1]
+
+
+@pytest.mark.parametrize(
+    "patch, message",
+    [
+        ("sdpa_efficient", "use sdpa_route=torch_efficient"),
+        ("sdpa_efficient,attn_triton_fwd", "use sdpa_route=triton_fwd"),
+        ("attn_triton_fwd", "use sdpa_route=triton_fwd"),
+        ("sdpa_route=torch,sdpa_route=lumen", "more than one sdpa_route= entry"),
+        ("sdpa_route=flash", "is not one of"),
+    ],
+)
+def test_perf_veomni_refuses_old_and_bad_entries(monkeypatch, hooks, patch, message):
+    with pytest.raises(SystemExit, match=message):
+        _run_perf_veomni(monkeypatch, hooks, patch)
 
 
 def test_perf_veomni_ladder_uses_sdpa_route():

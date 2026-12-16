@@ -337,7 +337,7 @@ dx ". $EX/env.sh && RUN_NAME=<名字> RUN_SUFFIX=r1 LUMEN_PATCH=<补丁> \
 | Wan | L7 = Lumen 最优 | `vae_bf16,vae_conv_video,conv_pad_in_kernel,sdpa_route=triton_fwd,local_adamw` | 同 B4 |
 | 嵌入 | L3 = Lumen 最优 | `vae_bf16,vae_conv_video,conv_pad_in_kernel` | 同 B4 |
 
-中间各级按 §2.1 的顺序每次加一个 `LUMEN_PATCH` 项。离线工作流：先用 `--train.training_task offline_embedding
+中间各级按 §2.1 的顺序每次加一个 `LUMEN_PATCH` 项（L5 把 `sdpa_route=torch_efficient` 换成 `sdpa_route=triton_fwd`）。离线工作流：先用 `--train.training_task offline_embedding
 --data.offline_embedding_save_dir <目录>` 生成嵌入，再用 `--train.training_task offline_training --data.train_path
 <目录>` 训练；训练时不加 VAE 补丁（不加载 VAE），Qwen 另加 `qwen_offline_fix`。
 
