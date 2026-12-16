@@ -103,3 +103,41 @@ def test_train_step_falls_back_to_shifted_attention_mask(output_key: str) -> Non
     assert expected != pytest.approx(loss(t["attention_mask"][:, :-1]))
     assert engine.losses == [pytest.approx(expected)]
     assert metrics["critic_loss"] == pytest.approx(expected)
+
+
+class _NarrowTrainEngine(_TrainEngine):
+    """Gives values one column narrower than the returns."""
+
+    def train_batch(self, data: dict, loss_fn) -> dict:
+        values = _VALUES[:, :3].clone().requires_grad_(True)
+        loss, metrics = loss_fn({self.output_key: values}, data)
+        self.losses.append(float(loss.detach()))
+        return {"loss": float(loss.detach()), "metrics": metrics}
+
+
+def test_train_step_cuts_the_mask_like_the_values() -> None:
+    # Values narrower than the returns keep their first columns; the mask must
+    # keep the same columns, not its last ones.
+    worker = CriticWorker(rank=0, world_size=1, config={})
+    worker._engine = engine = _NarrowTrainEngine("values")
+    worker._device = torch.device("cpu")
+    batch = _batch()
+    t = batch.tensors
+
+    metrics = worker.train_step(batch)
+
+    def loss(mask: torch.Tensor) -> float:
+        return float(
+            value_loss(
+                _VALUES[:, :3],
+                t["values"][:, :3],
+                t["returns"][:, :3],
+                0.2,
+                mask=mask.float(),
+            )
+        )
+
+    expected = loss(t["response_mask"][:, :3])
+    assert expected != pytest.approx(loss(t["response_mask"][:, -3:]))
+    assert engine.losses == [pytest.approx(expected)]
+    assert metrics["critic_loss"] == pytest.approx(expected)

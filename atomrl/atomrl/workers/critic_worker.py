@@ -205,7 +205,7 @@ class CriticWorker(BaseWorker):
             returns = returns[..., :min_len]
             old_values = old_values[..., :min_len]
             if mask is not None:
-                mask = mask[..., -min_len:]
+                mask = mask[..., :min_len]
 
             vf_loss = value_loss(values, old_values, returns, clip_ratio, mask=mask)
             return vf_loss, {"critic_loss": float(vf_loss.detach())}
