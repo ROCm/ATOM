@@ -1747,9 +1747,10 @@ class MovesAsRegionsTest(unittest.TestCase):
             for n in ast.parse(CONNECTOR.read_text()).body
             if ast.unparse(n).startswith("_REGION_MHA_FIELDS = ")
         ]
-        namespace = {"Any": object}
-        code = compile(ast.Module([fields], []), str(CONNECTOR), "exec")
-        exec(code, namespace)  # noqa: S102
+        namespace = {
+            "Any": object,
+            "_REGION_MHA_FIELDS": frozenset(ast.literal_eval(fields.value.args[0])),
+        }
         cls.regions = staticmethod(
             load_function(CONNECTOR, "_moves_as_regions", namespace)
         )
