@@ -798,11 +798,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MLA_DCP_DECODE_HEAD_SPLIT": lambda: _flag_env(
         "ATOM_MLA_DCP_DECODE_HEAD_SPLIT", "0"
     ),
-    # MLA decode of a NoPE layer under QREP (BF16 absorb, FP8 q and KV, gfx950):
-    # one kernel absorbs W_K into the FP8 q_out, stores the identity-rope half
-    # and writes the step's K. The NoPE half rounds once (fp32 -> FP8) instead
-    # of through BF16. Off by default.
-    "ATOM_MLA_DECODE_QTAIL": lambda: _flag_env("ATOM_MLA_DECODE_QTAIL", "0"),
     # GLM-5.2 (glm_moe_dsa): enable the fused indexer qk-rope + fp8-quant + kv-cache
     # kernel (indexer_qk_rope_quant_and_cache), same path DeepSeek-V3.2 uses. GLM's
     # indexer dims (index_head_dim=128, qk_rope_head_dim=64, per_1x128, neox rope) are

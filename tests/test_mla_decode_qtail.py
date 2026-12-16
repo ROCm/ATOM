@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Selection and fallbacks of the NoPE decode q tail (ATOM_MLA_DECODE_QTAIL).
-The kernel itself runs in tests/gpu/model_ops/test_mla_decode_qtail.py."""
+"""Selection and fallbacks of the NoPE decode q tail (`NopeQTail`), which hands
+a QREP decode's query and KV write to AITER's
+fused_bf16_bmm_rope_cat_quant_pad_cache_mla. The GPU byte comparison with the
+default path is tests/gpu/model_ops/test_mla_nope_q_tail.py."""
 
 import sys
 from types import SimpleNamespace
@@ -10,8 +12,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 from aiter_stub import stubbed_aiter
-
-from atom.utils import envs
 
 with stubbed_aiter(
     "aiter.ops",
@@ -25,35 +25,31 @@ with stubbed_aiter(
 
 FP8 = torch.float8_e4m3fn
 T, H, P, PE, L = 5, 96, 128, 64, 512
-
-
-def test_flag_default_off(monkeypatch):
-    monkeypatch.delenv("ATOM_MLA_DECODE_QTAIL", raising=False)
-    assert envs.ATOM_MLA_DECODE_QTAIL is False
-    monkeypatch.setenv("ATOM_MLA_DECODE_QTAIL", "1")
-    assert envs.ATOM_MLA_DECODE_QTAIL is True
-
-
-def test_kernel_dims():
-    assert W.nope_q_tail_dims_supported(128, 64, 512)
-    assert W.nope_q_tail_dims_supported(64, 32, 256)
-    for dims in ((192, 64, 512), (128, 48, 512), (128, 64, 576), (128, 64, 64)):
-        assert not W.nope_q_tail_dims_supported(*dims)
+OP = "aiter.ops.triton.fusions.fused_bf16_bmm_cat_quant_pad_mla"
 
 
 @pytest.fixture
 def kernel(monkeypatch):
-    """The kernel module as `NopeQTail.prepare` imports it, recording launches."""
+    """AITER's op as `NopeQTail.prepare` imports it, recording launches."""
     launches = []
-    module = SimpleNamespace(mla_decode_qtail=lambda *a: launches.append(a))
-    monkeypatch.setitem(sys.modules, "atom.model_ops.mla_fused.decode_qtail", module)
+
+    def op(*args, **kwargs):
+        launches.append((args, kwargs))
+        return kwargs["out"]
+
+    module = SimpleNamespace(fused_bf16_bmm_rope_cat_quant_pad_cache_mla=op)
+    monkeypatch.setitem(sys.modules, OP, module)
     return launches
 
 
 def _layer(**over):
     nope = W.NoPositionalRotaryEmbedding
+    rope = nope.__new__(nope)
+    rope.__dict__.update(
+        cos_sin_row=torch.ones(1, PE, dtype=torch.bfloat16), is_neox_style=True
+    )
     layer = SimpleNamespace(
-        rotary_emb=nope.__new__(nope),
+        rotary_emb=rope,
         qrep_enabled=True,
         kv_shuffled=False,
         use_seg_mla=False,
@@ -78,22 +74,17 @@ def _layer(**over):
         ({"qrep_enabled": False}, False),
         ({"kv_shuffled": True}, False),
         ({"use_seg_mla": True}, False),
-        ({"qk_nope_head_dim": 192}, False),
+        ({"qk_rope_head_dim": 48}, False),
+        ({"qk_rope_head_dim": 1}, False),
     ],
 )
 def test_selected_only_for_a_supported_nope_qrep_layer(monkeypatch, change, selected):
-    monkeypatch.setenv("ATOM_MLA_DECODE_QTAIL", "1")
     monkeypatch.setenv("ATOM_MLA_KV_SHUFFLED", "0")
     writer = W.select_decode_q_writer(_layer(**change))
     assert isinstance(writer, W.NopeQTail) == selected
 
 
-def test_flag_off_keeps_the_default_writer(monkeypatch):
-    monkeypatch.delenv("ATOM_MLA_DECODE_QTAIL", raising=False)
-    assert W.select_decode_q_writer(_layer()) is None
-
-
-def _step(layer, use_qrep=True, slots=T, cache_dtype=FP8):
+def _step(layer, use_qrep=True, slots=T, positions=T, cache_dtype=FP8):
     def project(x, **kw):
         assert kw == {"x_scale": "scale", "group": True, "k_up_proj": False}
         q = torch.randn(T, H, P + PE, dtype=torch.bfloat16)
@@ -107,10 +98,10 @@ def _step(layer, use_qrep=True, slots=T, cache_dtype=FP8):
         layer,
         q=torch.empty(T, 7),
         q_scale="scale",
-        k_nope=torch.empty(T, L, dtype=torch.bfloat16),
-        k_rope=torch.empty(T, PE, dtype=torch.bfloat16),
-        positions=None,
-        kv_cache=torch.empty(64, 1, L + PE, dtype=cache_dtype),
+        k_nope=torch.empty(T, 1, L, dtype=torch.bfloat16),
+        k_rope=torch.empty(T, 1, PE, dtype=torch.bfloat16),
+        positions=torch.arange(positions),
+        kv_cache=torch.empty(64, L + PE, dtype=cache_dtype),
         attn_metadata=md,
         use_qrep=use_qrep,
     )
@@ -129,16 +120,20 @@ def test_eligible_step_writes_q_out_and_cache_in_one_launch(
     ]
     assert out.rope_cache_done and out.q_nope is None and out.q_rope is None
     assert out.q_out.shape == (T, H, L + PE) and out.q_out.dtype == FP8
-    args = kernel[0]
-    q_nope, q_pe, w_k, q_out, *_, slots, q_scale, k_scale = args
-    assert q_nope.shape == (T, H, P) and q_pe.shape == (T, H, PE)
-    assert w_k is layer.W_K_qrep and q_out is out.q_out
+    args, kwargs = kernel[0]
+    q_nope, w_uk_t, q_pe, q_scale, kv_c, k_pe, cache, slots, k_scale = args[:9]
+    positions, table, neox = args[9:]
+    assert q_nope.shape == (H, T, P) and w_uk_t.shape == (H, P, L)
+    assert w_uk_t.data_ptr() == layer.W_K_qrep.data_ptr()
+    assert q_pe.shape == (T, H, PE) and kv_c.shape == (T, L) and k_pe.shape == (T, PE)
+    assert cache.shape == (64, 1, L + PE) and slots.numel() == T == positions.numel()
     assert q_scale is layer._q_scale and k_scale is layer._k_scale
-    assert slots.numel() == T
+    assert table is layer.rotary_emb.cos_sin_row and neox is True
+    assert kwargs == {"out": out.q_out}
 
 
 @pytest.mark.parametrize(
-    "case", ["no_qrep", "no_absorb", "head_pad", "bf16_cache", "slots"]
+    "case", ["no_qrep", "no_absorb", "head_pad", "bf16_cache", "slots", "positions"]
 )
 def test_any_other_step_keeps_the_default_path(kernel, case):
     layer = _layer(
@@ -149,6 +144,15 @@ def test_any_other_step_keeps_the_default_path(kernel, case):
         layer,
         use_qrep=case != "no_qrep",
         slots=T + 3 if case == "slots" else T,
+        positions=T + 1 if case == "positions" else T,
         cache_dtype=torch.bfloat16 if case == "bf16_cache" else FP8,
     )
     assert out is None and not kernel
+
+
+def test_the_identity_row_is_one_bf16_cos_sin_row():
+    rope = W.NoPositionalRotaryEmbedding(PE, PE, 16, 10000.0)
+    row = rope.cos_sin_row
+    assert row.dtype == torch.bfloat16 and row.shape == (1, PE)
+    assert torch.equal(row[0, : PE // 2], torch.ones(PE // 2, dtype=torch.bfloat16))
+    assert torch.equal(row[0, PE // 2 :], torch.zeros(PE // 2, dtype=torch.bfloat16))

@@ -94,14 +94,12 @@ python -m atom.entrypoints.openai_server \
   (`flydsl_dcp_topk_merge`) for decode. KDA keeps the complete token sequence
   on every rank.
 - With DCP and an FP8 KV cache (`--kv_cache_dtype fp8`), set
-  `ATOM_MLA_ABSORB_BF16=1` (BF16 W_K/W_V absorb weights),
-  `ATOM_MLA_DCP_DECODE_HEAD_SPLIT=1` and `ATOM_MLA_DECODE_QTAIL=1`: the MLA
-  layers' decode attention plans small batches as 16-head rows, and their
-  query absorb, quantization and K write run as one kernel (the q tail needs
-  the BF16 absorb). Measured one switch at a time on MI355X at DCP8 with 4
-  draft tokens: the split saves 0.27 to 0.39 ms a step at 4 to 6 requests, the
-  q tail 0.15 ms at 1 request and 0.31 to 0.43 ms at 4 to 12; at 8 and 24
-  requests neither was faster beyond noise. Both change rounding.
+  `ATOM_MLA_ABSORB_BF16=1` (BF16 W_K/W_V absorb weights): the MLA layers'
+  decode query absorb, quantization and K write then run as one AITER kernel
+  (bit-identical). Also set `ATOM_MLA_DCP_DECODE_HEAD_SPLIT=1`: their decode
+  attention plans small batches as 16-head rows (changes rounding). On MI355X
+  at DCP8 with 4 draft tokens the split saved 0.27 to 0.39 ms a step at 4 to
+  6 requests; at 8 and 24 it was not faster beyond noise.
 - Local prefix caching (`--enable_prefix_caching`) reuses KDA's PAGE-backed
   state checkpoints. MLA and index keys share scheduler block identity, and a
   hit requires a restorable recurrent checkpoint.
