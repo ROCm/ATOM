@@ -699,21 +699,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             )
         else:
             self.persistent_num_heads = self.padded_num_attention_heads
-        # Read once: the work buffers below are sized for it. Only a whole-row
-        # template geometry splits.
-        self.decode_head_split = None
-        if (
-            self.sparse_dcp_metadata_rebuild
-            and envs.ATOM_MLA_DCP_DECODE_HEAD_SPLIT
-            and _template_floor(self.persistent_num_heads, self.dtype_q, self.dtype_kv)
-            is not None
-        ):
-            self.decode_head_split = DecodeHeadSplit.for_template(
-                self.persistent_num_heads,
-                self.dtype_q,
-                self.dtype_kv,
-                self.max_num_batched_tokens,
-            )
+        # Read once: the work buffers below are sized for it.
+        self.decode_head_split = self._make_decode_head_split()
 
         nonps_args = (
             self.dcp_world_size,
@@ -981,11 +968,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 big = max((t for t in sets if t is not None), key=torch.numel)
                 mla_metadata[f"sparse_dcp_fallback_{name}"] = torch.empty_like(big)
         self.model_runner.forward_vars.update(mla_metadata)
-        if self.decode_head_split is not None:
-            self.decode_head_split.bind(
-                mla_metadata["sparse_cu_seqlens_q"].gpu,
-                mla_metadata["sparse_kv_last_page_lens"].gpu,
-            )
+        self._bind_decode_head_split()
         self.sparse_dcp_fallback = self._sparse_dcp_fallback_set()
 
         # Chunked-context workspaces for the prefill has_cached path. Sized
@@ -1203,6 +1186,32 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             ),
             self._head_split_sizes(rows),
         )
+
+    def _make_decode_head_split(self):
+        """ATOM_MLA_DCP_DECODE_HEAD_SPLIT's `DecodeHeadSplit` of the decode
+        template's geometry, else None: only a whole-row template geometry
+        (sparse DCP, a measured template floor) splits."""
+        if not (
+            self.sparse_dcp_metadata_rebuild
+            and envs.ATOM_MLA_DCP_DECODE_HEAD_SPLIT
+            and _template_floor(self.persistent_num_heads, self.dtype_q, self.dtype_kv)
+            is not None
+        ):
+            return None
+        return DecodeHeadSplit.for_template(
+            self.persistent_num_heads,
+            self.dtype_q,
+            self.dtype_kv,
+            self.max_num_batched_tokens,
+        )
+
+    def _bind_decode_head_split(self):
+        """Give the split the unit q / page CSR, once the buffers exist."""
+        if self.decode_head_split is not None:
+            var = self.model_runner.forward_vars
+            self.decode_head_split.bind(
+                var["sparse_cu_seqlens_q"].gpu, var["sparse_kv_last_page_lens"].gpu
+            )
 
     def _head_split_sizes(self, rows: int):
         split = self.decode_head_split

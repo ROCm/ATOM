@@ -6,9 +6,11 @@
 from __future__ import annotations
 
 import logging
+import os
 import types
 from itertools import pairwise
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
@@ -41,6 +43,8 @@ BUILD = {
     "_with_fallback",
     "_sparse_dcp_fallback_set",
     "_head_split_sizes",
+    "_make_decode_head_split",
+    "_bind_decode_head_split",
     "_sparse_mtp_work_buffer_sizes",
 }
 DECODE = {
@@ -73,7 +77,9 @@ def runtime():
         "PERSISTENT_WORK_BUFFERS": WORK,
         "_MLA_SPLIT_BUDGET_AUTO": -1,
         "_mla_seg_meta_kwargs": dict,
-        "envs": SimpleNamespace(ATOM_MLA_PAGE_SIZE=1),
+        "envs": SimpleNamespace(
+            ATOM_MLA_PAGE_SIZE=1, ATOM_MLA_DCP_DECODE_HEAD_SPLIT=False
+        ),
         "triton": SimpleNamespace(next_power_of_2=lambda n: 1 << (n - 1).bit_length()),
     }
     ns["get_mla_decode_shape_support"] = lambda *a, **kw: SimpleNamespace(
@@ -200,14 +206,15 @@ def setup(
         dtype_kv=dtype,
         index_topk_out=8,
         kv_shuffled=False,
-        decode_head_split=None,
     )
     # Like production (max_num_batched_tokens long), room for split rows too.
     units = torch.arange(max(rows + 2, 256) * 8 + 1, dtype=torch.int32, device=device)
-    if head_split:
-        builder.decode_head_split = ns["DecodeHeadSplit"].for_template(
-            heads, dtype, dtype, units.numel() - 1
-        )
+    builder.max_num_batched_tokens = units.numel() - 1
+    flag = {"ATOM_MLA_DCP_DECODE_HEAD_SPLIT": "1" if head_split else "0"}
+    if "envs" in ns:  # the CPU stand-ins
+        ns["envs"].ATOM_MLA_DCP_DECODE_HEAD_SPLIT = head_split
+    with mock.patch.dict(os.environ, flag):  # the real builder (GPU tests)
+        builder.decode_head_split = builder._make_decode_head_split()
     mtp_sizes = sizes
     if sizes is None:
         sizes = builder._persistent_work_buffer_sizes(allocation_q)
@@ -237,11 +244,8 @@ def setup(
         var[name] = SimpleNamespace(gpu=value)
     builder.model_runner = SimpleNamespace(forward_vars=var)
     # What __init__ does right after it publishes the buffers.
+    builder._bind_decode_head_split()
     builder.sparse_dcp_fallback = builder._sparse_dcp_fallback_set()
-    if builder.decode_head_split is not None:
-        builder.decode_head_split.bind(
-            var["sparse_cu_seqlens_q"].gpu, var["sparse_kv_last_page_lens"].gpu
-        )
     md = SimpleNamespace(
         max_seqlen_q=max_q,
         causal=True,
@@ -666,6 +670,21 @@ def test_head_split_flag_default_off(monkeypatch):
     assert envs.ATOM_MLA_DCP_DECODE_HEAD_SPLIT is False
     monkeypatch.setenv("ATOM_MLA_DCP_DECODE_HEAD_SPLIT", "1")
     assert envs.ATOM_MLA_DCP_DECODE_HEAD_SPLIT is True
+
+
+@pytest.mark.parametrize("flag", [False, True])
+def test_builder_makes_and_binds_the_split_only_under_its_flag(runtime, flag):
+    builder, _, _ = setup(runtime, 16, head_split=flag)
+    split = builder.decode_head_split
+    if not flag:
+        assert split is None
+        return
+    var = builder.model_runner.forward_vars
+    assert split.groups == 4 and split.qptr is var["sparse_cu_seqlens_q"].gpu
+    assert split.last is var["sparse_kv_last_page_lens"].gpu
+    # Off the rebuild (no whole-row template), the flag splits nothing.
+    builder.sparse_dcp_metadata_rebuild = False
+    assert builder._make_decode_head_split() is None
 
 
 @pytest.mark.parametrize("max_q", [1, 8])
