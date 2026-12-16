@@ -326,6 +326,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SCHED_KEEP_NOT_READY_PLACE": lambda: _flag_env(
         "ATOM_SCHED_KEEP_NOT_READY_PLACE", "0"
     ),
+    # A DSpark draft window kept as per-request state (`draft_window_state`):
+    # this many extra ring blocks, so the prompt-end anchor checkpoint can be
+    # taken from the forward that runs past it to the prompt's end, instead of
+    # cutting the prefill onto the anchor and running the tail as a forward of
+    # its own (`BlockManager.late_anchor_tokens`). 0 keeps the ring and the cut.
+    # Changes the ring's geometry: set it alike on P and D.
+    "ATOM_DRAFT_RING_LATE_ANCHOR_BLOCKS": lambda: max(
+        0, _int_env("ATOM_DRAFT_RING_LATE_ANCHOR_BLOCKS", 0)
+    ),
     "ATOM_PD_RECV_BYPASS_DELAYER": lambda: _flag_env(
         "ATOM_PD_RECV_BYPASS_DELAYER", "1"
     ),

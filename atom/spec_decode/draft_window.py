@@ -8,13 +8,14 @@ logical block j of slot s at entry `1 + s * ring_blocks + j % ring_blocks`
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import ceil
 from typing import Any
 
 import numpy as np
 
 from atom.model_engine.per_request_state import StateRebuild
+from atom.utils import envs
 
 # Draft architectures whose block pass reads its window from a known page:
 # the MiniMax-M3.1 draft starts a row's keys on a 16-token ASM page, the
@@ -31,6 +32,8 @@ class DraftWindow:
     read_page: int  # a row's read starts on this page, up to page - 1 earlier
     lookahead: int  # rows past the anchor a step writes (block, verify)
     block_size: int  # tokens per ring entry, the scheduler's block
+    # Entries past what a reader takes (ATOM_DRAFT_RING_LATE_ANCHOR_BLOCKS).
+    extra_blocks: int = 0
 
     @property
     def read_tokens(self) -> int:
@@ -41,7 +44,21 @@ class DraftWindow:
     @property
     def ring_blocks(self) -> int:
         """Entries a request's ring holds: what a reader takes."""
-        return ceil(self.read_tokens / self.block_size)
+        return ceil(self.read_tokens / self.block_size) + self.extra_blocks
+
+    @property
+    def late_anchor_tokens(self) -> int:
+        """How far past a checkpoint position A a forward may run with the ring
+        still holding every row a resume from A reads. A resume reads `window`
+        rows back from A (`state_rebuild`); a forward ending at E has written
+        rows up to E + `lookahead` (its block and verify rows), each over the
+        row `ring_tokens` earlier. So the ring at E holds `[A - window, A)`
+        whole while `E - A <= ring_tokens - window - lookahead`; the rows it
+        holds past A are rewritten by the resume before any read reaches them.
+        0 without extra blocks: only a forward ending on A takes it."""
+        if not self.extra_blocks:
+            return 0
+        return max(0, self.ring_tokens - self.window - self.lookahead)
 
     @property
     def ring_tokens(self) -> int:
@@ -137,7 +154,8 @@ def draft_window(config: Any) -> DraftWindow | None:
     window = windowed_draft(config)
     if window is None or not config.dspark.draft_window_state:
         return None
-    return window
+    extra = envs.ATOM_DRAFT_RING_LATE_ANCHOR_BLOCKS
+    return replace(window, extra_blocks=extra) if extra else window
 
 
 def state_rebuild(config: Any) -> StateRebuild:
@@ -147,7 +165,11 @@ def state_rebuild(config: Any) -> StateRebuild:
     `window` rows back, a checkpoint sitting on a block boundary, which is on
     the `read_page` grid."""
     window = draft_window(config)
-    return StateRebuild(tokens=window.ring_tokens, resume_read_tokens=window.window)
+    return StateRebuild(
+        tokens=window.ring_tokens,
+        resume_read_tokens=window.window,
+        late_anchor_tokens=window.late_anchor_tokens,
+    )
 
 
 def draft_window_refusal(config: Any) -> str | None:
