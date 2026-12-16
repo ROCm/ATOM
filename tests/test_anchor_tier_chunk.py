@@ -128,12 +128,12 @@ def test_an_unread_tier_chunk_is_logged_as_such(monkeypatch, caplog):
     assert "could not be read" in caplog.text
 
 
-def mp_config(extra, multi=False):
+def mp_config(extra, multi=False, role="offload"):
     """A `MockConfig` on an `lmcache_mp` offload connector, alone or as the
     offload sub of `multi[moriio producer, lmcache_mp]`."""
     mp = {
         "kv_connector": "lmcache_mp",
-        "kv_role": "offload",
+        "kv_role": role,
         "kv_connector_extra_config": extra,
     }
     if multi:
@@ -148,10 +148,18 @@ def mp_config(extra, multi=False):
 
 # Not multi with LMCACHE_CHUNK_SIZE: LMCache's own config read that env right.
 @pytest.mark.parametrize(
-    "chunk_from, multi", [("extra", False), ("env", False), ("extra", True)]
+    "chunk_from, multi, role",
+    [
+        ("extra", False, "offload"),
+        ("env", False, "offload"),
+        ("extra", True, "offload"),
+        # Save-only: it saves on the same grid.
+        ("extra", False, "kv_producer"),
+        ("extra", True, "kv_producer"),
+    ],
 )
 def test_the_scheduler_floors_to_the_runbook_lmcache_mp_chunk(
-    monkeypatch, chunk_from, multi
+    monkeypatch, chunk_from, multi, role
 ):
     """The runbook's LMCache MP config (`lmcache.mp.*` client options beside the
     chunk), alone or beside a MoRIIO producer, with no stand-in for the reader:
@@ -170,7 +178,7 @@ def test_the_scheduler_floors_to_the_runbook_lmcache_mp_chunk(
     stub = types.SimpleNamespace(is_offload=True, make_block_pool=lambda *a, **k: None)
     monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: stub)
     monkeypatch.setenv("ATOM_SCHED_ANCHOR_TIER_CHUNK", "1")
-    sched = Scheduler(mp_config(extra, multi=multi))
+    sched = Scheduler(mp_config(extra, multi=multi, role=role))
     assert sched.block_manager._anchor_chunk_tokens == 8
 
 

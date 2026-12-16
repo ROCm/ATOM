@@ -437,13 +437,12 @@ class KVConnectorFactory:
         """The configured offload tier's transfer chunk in tokens, from its
         registered `chunk_tokens` hook and `config` alone (`multi` unwrapped);
         0 without an offload leaf or a hook. DP routing (`offload_tier`) and
-        the scheduler's anchor floor read the tier's grid here."""
+        the scheduler's anchor floor read the tier's grid here. Any role: a
+        save-only (`kv_producer`) tier saves on the same grid; `offload_tier`
+        checks the loading roles itself."""
         for name, sub in cls.leaf_connectors(config) or ():
-            role = (getattr(sub, "kv_transfer_config", None) or {}).get(
-                "kv_role", "offload"
-            )
             hook = cls._chunk_tokens.get(name)
-            if hook and cls.is_offload_backend(name) and role in ("offload", "kv_both"):
+            if hook and cls.is_offload_backend(name):
                 module, _, attr = hook.partition(":")
                 return getattr(importlib.import_module(module), attr)(
                     sub.kv_transfer_config
