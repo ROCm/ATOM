@@ -771,6 +771,41 @@ def test_the_answer_reads_back_as_the_json(opened):
     validation.validate_output(schema, content, "stop")
 
 
+def test_the_k3_grammar_is_built_off_the_event_loop(monkeypatch, grammar_on):
+    """The client's schemas are normalized, walked and copied: not on the
+    loop that serves every other stream."""
+    on_loop = []
+
+    def spying(build):
+        def spy(*args):
+            try:
+                asyncio.get_running_loop()
+                on_loop.append(True)
+            except RuntimeError:
+                on_loop.append(False)
+            return build(*args)
+
+        return spy
+
+    for name in ("framed_answer_format", "tool_call_grammar_format"):
+        monkeypatch.setattr(validation, name, spying(getattr(validation, name)))
+    asyncio.run(
+        validation.configure_request(
+            _recorder([]),
+            None,
+            OFFLOAD,
+            _params(),
+            '{"type":"object"}',
+            ReasoningChannel(K3_DIALECT, True),
+            parser_cls=KimiK3Parser,
+            tools=[WRITE],
+            tool_choice="auto",
+        )
+    )
+    assert _configure(_params(), _recorder([]))
+    assert on_loop and not any(on_loop)
+
+
 def test_configure_request_holds_the_k3_answer():
     calls = []
     params = _params()

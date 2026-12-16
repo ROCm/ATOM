@@ -816,8 +816,13 @@ async def configure_tool_call_grammar(
     reasoning_end = sampling_params.structured_reasoning_end
     fmt = None
     try:
-        fmt = tool_call_grammar_format(
-            parser_cls, tools, tool_choice, bool(getattr(channel, "starts_open", False))
+        # Off the event loop: the client's schemas are walked and copied.
+        fmt = await asyncio.to_thread(
+            tool_call_grammar_format,
+            parser_cls,
+            tools,
+            tool_choice,
+            bool(getattr(channel, "starts_open", False)),
         )
         if fmt is None or fmt in _uncompilable_tool_grammars:
             return False
@@ -888,8 +893,10 @@ async def configure_request(
         custom_stops=custom_stops,
     )
     if schema is not None and not strict_schemas and framed_reasoning(channel):
-        # The grammar spells the reasoning and response frames out itself.
-        tool_format = framed_answer_format(
+        # The grammar spells the reasoning and response frames out itself. Off
+        # the event loop: the answer is normalized and the schemas walked.
+        tool_format = await asyncio.to_thread(
+            framed_answer_format,
             parser_cls,
             schema,
             tools if all_tools is None else all_tools,
