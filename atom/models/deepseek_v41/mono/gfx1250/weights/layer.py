@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The step kernel's per-layer weights (``buffers``: WEIGHT entries of a layer-table row, ``kernels/step.py`` LKEYS),
 from a loaded V4.1 ``Block`` (target ``layers.i`` or draft ``mtp.j``), in the layout the kernel reads:
 
@@ -12,8 +13,7 @@ from a loaded V4.1 ``Block`` (target ``layers.i`` or draft ``mtp.j``), in the la
   weight [384][5120] (bf16), ``gbias`` its score-correction bias (f32);
 - ``a*``: the attention front that ENDS layer i, i.e. layer i + 1's ``hc_attn_*`` and ``attn_norm`` (the last layer of a
   segment: the model's final collapse + norm, only ``anw`` read: ``model.norm`` / the draft's ``norm``).
-
-Kept apart from ``runner.py`` so a CPU test can build a row from a module stub."""
+"""
 
 import torch
 
