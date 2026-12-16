@@ -152,6 +152,8 @@ impl EndpointRouter {
             headers: Some(&request.headers),
             stream: input.stream,
             media_count: input.media_count,
+            // Not prepared here: a shadow policy is asked with the live policies' inputs.
+            shadow: Default::default(),
         };
         let plan = planner.plan(&descriptor).await.map_err(|e| {
             ProcessingError::from(crate::routers::comm::error::IngressError::placement(

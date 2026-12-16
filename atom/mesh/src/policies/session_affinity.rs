@@ -115,8 +115,9 @@ impl SessionTable {
     /// A hit when the session is not idle for too long, no request failed
     /// since it was placed, and its worker is usable; a hit forgets the
     /// workers the session failed on. Otherwise the session result and the
-    /// workers to avoid when placing it again.
-    fn lookup(&self, key: &str, workers: &[Arc<dyn Worker>], now: Instant) -> Lookup {
+    /// workers to avoid when placing it again. Without `commit` a hit leaves
+    /// the binding as it found it.
+    fn lookup(&self, key: &str, workers: &[Arc<dyn Worker>], now: Instant, commit: bool) -> Lookup {
         let Some(mut assignment) = self.assignments.get_mut(key) else {
             return Lookup::Miss {
                 result: AFFINITY_NEW,
@@ -138,8 +139,10 @@ impl SessionTable {
                 avoid: assignment.avoid.clone(),
             };
         };
-        assignment.last_access = now;
-        assignment.avoid.clear();
+        if commit {
+            assignment.last_access = now;
+            assignment.avoid.clear();
+        }
         Lookup::Hit(index)
     }
 
@@ -224,6 +227,19 @@ impl SessionTable {
         moved.then_some(reason)
     }
 
+    /// For a table that follows another policy's placements: a request of `key`
+    /// was sent to `worker`. The binding moves there when DP rank mapping sent
+    /// the request elsewhere than selected.
+    fn follow_dispatch(&self, key: &str, worker: WorkerIdentity) {
+        if let Some(mut entry) = self.assignments.get_mut(key) {
+            entry.reassigned = None;
+            if entry.worker != worker {
+                entry.worker = worker.clone();
+            }
+            entry.dispatched = Some(worker);
+        }
+    }
+
     /// Live sessions bound to each of `workers`, in their order.
     fn counts_for(&self, workers: &[Arc<dyn Worker>], now: Instant) -> Vec<usize> {
         let mut live: HashMap<WorkerIdentity, usize> = HashMap::new();
@@ -245,15 +261,18 @@ impl SessionTable {
     /// Prompt tokens to charge a hit of `key` whose prompt is `prompt`: what the
     /// prompt grew by since the session's last request (0 when it is the same
     /// length), or the whole prompt when it shrank (the prefix cache may not
-    /// hold it), or when the session has no recorded prompt. Records `prompt`.
-    fn hit_charge(&self, key: &str, prompt: Option<usize>) -> Option<usize> {
+    /// hold it), or when the session has no recorded prompt. Records `prompt`
+    /// with `commit`.
+    fn hit_charge(&self, key: &str, prompt: Option<usize>, commit: bool) -> Option<usize> {
         let prompt = prompt?;
         let mut entry = self.assignments.get_mut(key)?;
         let charge = match entry.prompt_tokens {
             Some(previous) if prompt >= previous => prompt - previous,
             _ => prompt,
         };
-        entry.prompt_tokens = Some(prompt);
+        if commit {
+            entry.prompt_tokens = Some(prompt);
+        }
         Some(charge)
     }
 
@@ -276,6 +295,11 @@ impl SessionTable {
         if let Some(mut entry) = self.assignments.get_mut(key) {
             entry.last_access = when;
         }
+    }
+
+    #[cfg(test)]
+    fn last_access(&self, key: &str) -> Option<Instant> {
+        self.assignments.get(key).map(|entry| entry.last_access)
     }
 }
 
@@ -344,6 +368,11 @@ impl SessionAffinityPolicy {
         self.table.set_last_access(key, when);
     }
 
+    #[cfg(test)]
+    pub(crate) fn last_access(&self, key: &str) -> Option<Instant> {
+        self.table.last_access(key)
+    }
+
     /// The table key for a request.
     fn binding_key<'a>(&self, headers: Option<&'a http::HeaderMap>) -> Option<&'a str> {
         extract_sticky_routing_key(headers)
@@ -379,10 +408,11 @@ impl SessionAffinityPolicy {
         key: &str,
         index: usize,
         prompt: Option<usize>,
+        commit: bool,
     ) -> (Option<usize>, RouteDecision) {
         let mut decision = RouteDecision::branch(AFFINITY_HIT);
         if self.profile.prefill.is_some() {
-            decision.prefill_tokens = self.table.hit_charge(key, prompt);
+            decision.prefill_tokens = self.table.hit_charge(key, prompt, commit);
         }
         (Some(index), decision)
     }
@@ -425,9 +455,24 @@ impl SessionAffinityPolicy {
         load(&workers[index]) as f64 > least as f64 * factor + prefill.rebalance_slack as f64
     }
 
+    /// The inner policy's selection, committed only with `commit`.
+    async fn inner_select(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+        commit: bool,
+    ) -> (Option<usize>, RouteDecision) {
+        if commit {
+            self.inner.select_with_decision(workers, info).await
+        } else {
+            self.inner.evaluate(workers, info).await
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     /// Places `key` with the inner policy, away from the workers in `avoid`
-    /// while another one is healthy. Caller holds `assign_lock`.
+    /// while another one is healthy, and with `commit` binds it there; the
+    /// caller then holds `assign_lock`.
     async fn place(
         &self,
         key: &str,
@@ -438,6 +483,7 @@ impl SessionAffinityPolicy {
         avoid: &[WorkerIdentity],
         prompt: Option<usize>,
         bound: Option<usize>,
+        commit: bool,
     ) -> (Option<usize>, RouteDecision) {
         let keep = excluding(workers, avoid);
         let others: Option<Vec<_>> = keep
@@ -449,7 +495,7 @@ impl SessionAffinityPolicy {
             session_counts: Some(&counts),
             ..info.clone()
         };
-        let (selected, decision) = self.inner.select_with_decision(candidates, &placing).await;
+        let (selected, decision) = self.inner_select(candidates, &placing, commit).await;
         let selected = selected.map(|index| keep.as_ref().map_or(index, |keep| keep[index]));
         let Some(selected) = selected else {
             return (None, decision);
@@ -462,16 +508,12 @@ impl SessionAffinityPolicy {
             if let Some(sink) = info.candidates {
                 sink.take();
             }
-            return self.hit(key, selected, prompt);
+            return self.hit(key, selected, prompt, commit);
         }
-        self.table.bind(
-            key,
-            WorkerIdentity::from_worker(&workers[selected]),
-            now,
-            result,
-            false,
-            prompt,
-        );
+        if commit {
+            let worker = WorkerIdentity::from_worker(&workers[selected]);
+            self.table.bind(key, worker, now, result, false, prompt);
+        }
         let decision = if self.profile.result_as_branch {
             RouteDecision {
                 prefill_tokens: decision.prefill_tokens,
@@ -505,21 +547,24 @@ fn available_index(workers: &[Arc<dyn Worker>], identity: &WorkerIdentity) -> Op
     })
 }
 
-#[async_trait]
-impl LoadBalancingPolicy for SessionAffinityPolicy {
+impl SessionAffinityPolicy {
     /// A hit reports `hit`. An inherited new session reports `inherit`. Any
     /// other placement reports the inner policy's decision, or the session
     /// result (`new`, `rebind`, `expired`, `rebalance`) when the profile asks
     /// for it, as `dp_sticky`'s does. A rebalance whose pick is the bound
     /// worker reports `hit`. A request without a session key is the inner
     /// policy's alone.
-    async fn select_with_decision(
+    ///
+    /// Only with `commit` does the table change: a hit refreshed, a prompt
+    /// recorded, a session bound. Without it the table is read as it is.
+    async fn select(
         &self,
         workers: &[Arc<dyn Worker>],
         info: &SelectWorkerInfo<'_>,
+        commit: bool,
     ) -> (Option<usize>, RouteDecision) {
         let Some(key) = self.binding_key(info.headers) else {
-            return self.inner.select_with_decision(workers, info).await;
+            return self.inner_select(workers, info, commit).await;
         };
         let now = Instant::now();
         let prompt = self.profile.prefill.and_then(|_| prompt_tokens(info));
@@ -534,14 +579,18 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         } else {
             Vec::new()
         };
-        if let Lookup::Hit(index) = self.table.lookup(key, workers, now) {
+        if let Lookup::Hit(index) = self.table.lookup(key, workers, now, commit) {
             if !self.should_rebalance(key, workers, index, &avoided) {
-                return self.hit(key, index, prompt);
+                return self.hit(key, index, prompt, commit);
             }
         }
 
-        let _assign_guard = self.assign_lock.lock().await;
-        match self.table.lookup(key, workers, now) {
+        // An evaluation binds nothing, so it has nothing to serialize.
+        let _assign_guard = match commit {
+            true => Some(self.assign_lock.lock().await),
+            false => None,
+        };
+        match self.table.lookup(key, workers, now, commit) {
             Lookup::Hit(index) if self.should_rebalance(key, workers, index, &avoided) => {
                 self.place(
                     key,
@@ -552,30 +601,49 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
                     &avoided,
                     prompt,
                     Some(index),
+                    commit,
                 )
                 .await
             }
-            Lookup::Hit(index) => self.hit(key, index, prompt),
+            Lookup::Hit(index) => self.hit(key, index, prompt, commit),
             Lookup::Miss { result, avoid } => {
                 if result == AFFINITY_NEW && self.profile.inherit_parent {
                     if let Some(index) = self.parent_index(info.headers, workers, now) {
-                        self.table.bind(
-                            key,
-                            WorkerIdentity::from_worker(&workers[index]),
-                            now,
-                            AFFINITY_NEW,
-                            true,
-                            prompt,
-                        );
+                        if commit {
+                            let worker = WorkerIdentity::from_worker(&workers[index]);
+                            self.table
+                                .bind(key, worker, now, AFFINITY_NEW, true, prompt);
+                        }
                         let mut decision = RouteDecision::branch(AFFINITY_INHERIT);
                         decision.prefill_tokens = prompt;
                         return (Some(index), decision);
                     }
                 }
-                self.place(key, workers, info, now, result, &avoid, prompt, None)
-                    .await
+                self.place(
+                    key, workers, info, now, result, &avoid, prompt, None, commit,
+                )
+                .await
             }
         }
+    }
+}
+
+#[async_trait]
+impl LoadBalancingPolicy for SessionAffinityPolicy {
+    async fn select_with_decision(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+    ) -> (Option<usize>, RouteDecision) {
+        self.select(workers, info, true).await
+    }
+
+    async fn evaluate(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+    ) -> (Option<usize>, RouteDecision) {
+        self.select(workers, info, false).await
     }
 
     fn on_request_complete(&self, worker_url: &str, success: bool) {
@@ -597,6 +665,58 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
             .record_dispatch(key, WorkerIdentity::from_worker(worker))
         {
             MeshMetrics::record_session_worker_change(pool, reason);
+        }
+    }
+
+    /// The session is bound where the live policy placed it, as by a placement
+    /// of the table's own: a request that stays on the session's worker is a
+    /// hit, which refreshes the session and forgets the workers it failed on;
+    /// any other binds the session to the selected worker and keeps them.
+    fn follow_selection(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+        selected: usize,
+    ) {
+        self.inner.follow_selection(workers, info, selected);
+        let (Some(key), Some(worker)) = (self.binding_key(info.headers), workers.get(selected))
+        else {
+            return;
+        };
+        let now = Instant::now();
+        let prompt = self.profile.prefill.and_then(|_| prompt_tokens(info));
+        match self
+            .table
+            .lookup(key, std::slice::from_ref(worker), now, true)
+        {
+            Lookup::Hit(_) => {
+                self.table.hit_charge(key, prompt, true);
+            }
+            Lookup::Miss { result, .. } => {
+                // On its parent's worker, a new session counts as inherited.
+                let parent = extract_parent_session_id(info.headers)
+                    .and_then(|parent| self.table.bound_index(parent, workers, now));
+                let inherited = result == AFFINITY_NEW
+                    && self.profile.inherit_parent
+                    && parent == Some(selected);
+                let worker = WorkerIdentity::from_worker(worker);
+                self.table.bind(key, worker, now, result, inherited, prompt);
+            }
+        }
+    }
+
+    /// The session follows its request to the worker it was sent to. No worker
+    /// change is counted: the live policy's sessions are not this table's.
+    fn follow_dispatch(
+        &self,
+        pool: &'static str,
+        headers: Option<&http::HeaderMap>,
+        worker: &Arc<dyn Worker>,
+    ) {
+        self.inner.follow_dispatch(pool, headers, worker);
+        if let Some(key) = self.binding_key(headers) {
+            self.table
+                .follow_dispatch(key, WorkerIdentity::from_worker(worker));
         }
     }
 
@@ -676,6 +796,18 @@ mod tests {
             )
         }
 
+        async fn evaluate(
+            &self,
+            workers: &[Arc<dyn Worker>],
+            _info: &SelectWorkerInfo<'_>,
+        ) -> (Option<usize>, RouteDecision) {
+            self.record("evaluate");
+            (
+                (!workers.is_empty()).then_some(0),
+                RouteDecision::branch("inner"),
+            )
+        }
+
         fn on_request_complete(&self, _worker_url: &str, _success: bool) {
             self.record("on_request_complete");
         }
@@ -695,6 +827,24 @@ mod tests {
             _worker: &Arc<dyn Worker>,
         ) {
             self.record("on_dispatch_failed");
+        }
+
+        fn follow_selection(
+            &self,
+            _workers: &[Arc<dyn Worker>],
+            _info: &SelectWorkerInfo<'_>,
+            _selected: usize,
+        ) {
+            self.record("follow_selection");
+        }
+
+        fn follow_dispatch(
+            &self,
+            _pool: &'static str,
+            _headers: Option<&http::HeaderMap>,
+            _worker: &Arc<dyn Worker>,
+        ) {
+            self.record("follow_dispatch");
         }
 
         fn name(&self) -> &'static str {
@@ -807,6 +957,11 @@ mod tests {
         policy.on_request_complete(worker.url(), true);
         policy.on_dispatch("regular", Some(&headers), &worker);
         policy.on_dispatch_failed(Some(&headers), &worker);
+        // The failed session is placed again, read-only: by the inner evaluation.
+        let (evaluated, decision) = policy.evaluate(&workers, &info).await;
+        assert_eq!((evaluated, decision.branch), (Some(0), "inner"));
+        policy.follow_selection(&workers, &info, 0);
+        policy.follow_dispatch("regular", Some(&headers), &worker);
         policy.needs_request_text();
         policy.needs_tokens();
         policy.wants_tokens();
@@ -820,6 +975,9 @@ mod tests {
                 "on_request_complete",
                 "on_dispatch",
                 "on_dispatch_failed",
+                "evaluate",
+                "follow_selection",
+                "follow_dispatch",
                 "needs_request_text",
                 "needs_tokens",
                 "wants_tokens",

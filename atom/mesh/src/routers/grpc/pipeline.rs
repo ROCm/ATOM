@@ -295,6 +295,8 @@ impl Pipeline {
             // Image routing keys are HTTP chat only: this path routes on
             // the text and tokens alone.
             media_count: 0,
+            // Every request comes with its text and tokens, which a shadow policy reads.
+            shadow: Default::default(),
         };
         self.planner
             .plan(&descriptor)

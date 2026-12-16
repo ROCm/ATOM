@@ -30,7 +30,7 @@ use crate::{
     },
     kv_index::block_hashes,
     observability::decision_record::{self, Capture, HashScheme, PromptBlocks},
-    policies::{LoadBalancingPolicy, PolicyRegistry},
+    policies::{LoadBalancingPolicy, PolicyRegistry, ShadowInputs},
     protocols::chat::ChatCompletionRequest,
     routers::{
         comm::error::{IngressError, MeshLocalError},
@@ -332,6 +332,8 @@ pub(crate) struct PreparedPlacement {
     pub request: InferenceEnvelope,
     pub metadata: InferenceMetadata,
     pub tokens: Option<Vec<u32>>,
+    /// What the prefill pool's shadow policy is told of `tokens`.
+    pub shadow: ShadowInputs,
     pub planner: DefaultPlanner,
 }
 
@@ -560,6 +562,8 @@ impl InferenceEnvelope {
             return Ok((self, routed));
         }
         let (needs_text, tokens) = routing.admit(&self.metadata)?;
+        // No job for the decision record alone: the request does not wait for a
+        // preparation thread on its account.
         if !needs_text && tokens == Tokens::Unused {
             let metadata = self.metadata.execution_metadata();
             return Ok((self, (metadata, None)));
@@ -588,6 +592,7 @@ impl InferenceEnvelope {
         let candidates = routing.candidates(&metadata, request.parsed.requires_state_domain())?;
         Ok(PreparedPlacement {
             planner: routing.planner(candidates, policies),
+            shadow: routing.shadow_inputs(metadata.model.as_deref()),
             request,
             metadata,
             tokens,
@@ -709,6 +714,47 @@ impl IngressRouting {
             };
             [policy.clone(), policy]
         };
+        Self::requirements_of(&policies)
+    }
+
+    /// What the prefill pool's shadow policy would be prepared were it the pool's
+    /// policy; none without a shadow policy.
+    fn shadow_requirements(&self) -> Option<(bool, Tokens)> {
+        let registry = &self.policy_registry;
+        let shadow = registry.get_shadow_prefill_policy().filter(|_| self.pd)?;
+        Some(Self::requirements_of(&[
+            shadow,
+            registry.get_decode_policy(),
+        ]))
+    }
+
+    /// What the prefill pool's shadow policy is told of a request of `model` whose
+    /// tokens were prepared for the live policies. Nothing is prepared for the shadow
+    /// alone: it is asked with the live policies' text and tokens, and without the
+    /// tokens where they are encoded another way than it routes by them (`prefix_hash`
+    /// alone routes by tokens without the tokenizer's special tokens).
+    fn shadow_inputs(&self, model: Option<&str>) -> ShadowInputs {
+        // Encoded with the special tokens, without them, or not at all.
+        let encoding = |tokens: Tokens| match tokens {
+            Tokens::Unused => None,
+            Tokens::Wanted => Some(true),
+            Tokens::Needed { wanted } => Some(wanted),
+        };
+        let Some(shadow) = self
+            .shadow_requirements()
+            .and_then(|(_, tokens)| encoding(tokens))
+        else {
+            return ShadowInputs::default();
+        };
+        let live = encoding(self.requirements(model).1);
+        ShadowInputs {
+            other_encoding: live.is_some_and(|live| live != shadow),
+        }
+    }
+
+    /// Whether the policies of a request's pools need its text, and what they do with
+    /// its tokens.
+    fn requirements_of(policies: &[Arc<dyn LoadBalancingPolicy>; 2]) -> (bool, Tokens) {
         let any = |uses: fn(&dyn LoadBalancingPolicy) -> bool| {
             policies.iter().any(|policy| uses(policy.as_ref()))
         };

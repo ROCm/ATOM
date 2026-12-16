@@ -3,7 +3,7 @@ use std::sync::Arc;
 use http::HeaderMap;
 use thiserror::Error;
 
-use crate::core::Worker;
+use crate::{core::Worker, policies::ShadowInputs};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
@@ -21,6 +21,8 @@ pub struct RequestDescriptor<'a> {
     pub stream: bool,
     /// Media items in the request, as ingress counted them.
     pub media_count: usize,
+    /// What ingress tells the prefill pool's shadow policy of `tokens`.
+    pub shadow: ShadowInputs,
 }
 
 impl RequestDescriptor<'_> {

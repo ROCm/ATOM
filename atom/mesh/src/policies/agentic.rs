@@ -204,15 +204,16 @@ impl AgenticPolicy {
         }
     }
 
-    fn tree(&self, worker: &dyn Worker) -> Arc<Tree> {
+    /// The text tree of `worker`'s model, which `create` makes if there is none yet.
+    fn tree(&self, worker: &dyn Worker, create: bool) -> Option<Arc<Tree>> {
         let key = normalize_model_key(worker.model_id());
         if let Some(tree) = self.trees.get(key) {
-            return tree.clone();
+            return Some(tree.clone());
         }
-        self.trees
-            .entry(key.to_string())
-            .or_insert_with(|| Arc::new(Tree::new()))
-            .clone()
+        create.then(|| {
+            let tree = self.trees.entry(key.to_string());
+            tree.or_insert_with(|| Arc::new(Tree::new())).clone()
+        })
     }
 }
 
@@ -230,16 +231,18 @@ fn estimated_tokens(bytes: usize) -> usize {
 /// Each worker's hit in `tree`: the healthy candidate holding the longest text match
 /// holds the prompt's tokens in proportion to the text it matched, and every other
 /// worker none. The routing text omits `tools` and `tool_calls`, so a byte estimate of
-/// the match would not be in the prompt's units.
+/// the match would not be in the prompt's units. Only with `refresh` may the match
+/// refresh the holder's timestamp in the tree.
 fn text_hits(
     tree: &Tree,
     text: &str,
     prompt_tokens: usize,
     workers: &[Arc<dyn Worker>],
     healthy: &[usize],
+    refresh: bool,
 ) -> Vec<Option<usize>> {
     let candidates: Vec<&str> = healthy.iter().map(|&idx| workers[idx].url()).collect();
-    let matched = tree.prefix_match_among(text, &candidates);
+    let matched = tree.prefix_match_among(text, &candidates, refresh);
     let cached = if matched.input_char_count == 0 {
         0
     } else {
@@ -254,12 +257,16 @@ fn text_hits(
         .collect()
 }
 
-#[async_trait]
-impl LoadBalancingPolicy for AgenticPolicy {
-    async fn select_with_decision(
+impl AgenticPolicy {
+    /// The lowest-cost healthy worker. Only with `commit` is the selection kept: the
+    /// prompt predicted on the worker in the KV event index, its text learned by the
+    /// tree, the worker's processed count. Without it nothing is written, and a
+    /// model without a tree yet is credited nothing, as by an empty one.
+    fn select(
         &self,
         workers: &[Arc<dyn Worker>],
         info: &SelectWorkerInfo<'_>,
+        commit: bool,
     ) -> (Option<usize>, RouteDecision) {
         let healthy = get_healthy_worker_indices(workers);
         if healthy.is_empty() {
@@ -279,7 +286,7 @@ impl LoadBalancingPolicy for AgenticPolicy {
             .zip(provider)
             .map(|(tokens, provider)| provider.match_exact(tokens, workers))
             .filter(|(hits, _)| healthy.iter().any(|&idx| hits[idx].is_some()));
-        let tree = text.map(|_| self.tree(workers[healthy[0]].as_ref()));
+        let tree = text.and_then(|_| self.tree(workers[healthy[0]].as_ref(), commit));
         let (source, hits, exact) = match (index_hits, text.zip(tree.as_deref())) {
             (Some((hits, exact)), _) => (
                 Hits::Index,
@@ -290,7 +297,14 @@ impl LoadBalancingPolicy for AgenticPolicy {
             ),
             (None, Some((text, tree))) => (
                 Hits::Text,
-                text_hits(tree, text, prompt_tokens, workers, &healthy),
+                text_hits(tree, text, prompt_tokens, workers, &healthy, commit),
+                ExactHits::default(),
+            ),
+            // An evaluation makes no tree: one that is not there yet holds nothing,
+            // and the branch is the one a selection would report.
+            (None, None) if text.is_some() => (
+                Hits::Text,
+                vec![Some(0); workers.len()],
                 ExactHits::default(),
             ),
             (None, None) => (
@@ -331,13 +345,15 @@ impl LoadBalancingPolicy for AgenticPolicy {
             sink.set(candidates.iter().map(weighed).collect());
         }
         let selected = workers[selection.worker_index].as_ref();
-        if let (Some(tokens), Some(provider)) = (matchable, provider) {
-            provider.on_routed(tokens, selected);
+        if commit {
+            if let (Some(tokens), Some(provider)) = (matchable, provider) {
+                provider.on_routed(tokens, selected);
+            }
+            if let (Some(text), Some(tree)) = (text, &tree) {
+                tree.insert(text, selected.url());
+            }
+            selected.increment_processed();
         }
-        if let (Some(text), Some(tree)) = (text, &tree) {
-            tree.insert(text, selected.url());
-        }
-        selected.increment_processed();
 
         let longest = candidates
             .iter()
@@ -383,8 +399,44 @@ impl LoadBalancingPolicy for AgenticPolicy {
             estimated_hit_ratio,
             prefill_tokens: Some(selection.uncached_tokens),
             miss,
+            shadow: None,
         };
         (Some(selection.worker_index), decision)
+    }
+}
+
+#[async_trait]
+impl LoadBalancingPolicy for AgenticPolicy {
+    async fn select_with_decision(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+    ) -> (Option<usize>, RouteDecision) {
+        self.select(workers, info, true)
+    }
+
+    async fn evaluate(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+    ) -> (Option<usize>, RouteDecision) {
+        self.select(workers, info, false)
+    }
+
+    /// The text tree learns the request on the selected worker, as by a selection of
+    /// its own. Nothing is predicted in the KV event index.
+    fn follow_selection(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+        selected: usize,
+    ) {
+        let text = info.request_text.filter(|text| !text.is_empty());
+        if let (Some(text), Some(worker)) = (text, workers.get(selected)) {
+            if let Some(tree) = self.tree(worker.as_ref(), true) {
+                tree.insert(text, worker.url());
+            }
+        }
     }
 
     fn name(&self) -> &'static str {
@@ -624,6 +676,107 @@ mod tests {
         workers[1].set_healthy(false);
         let none = (None, NO_HEALTHY_WORKERS, None, None);
         assert_eq!(decide(&policy, &workers, &info).await, none);
+    }
+
+    async fn evaluated(
+        p: &AgenticPolicy,
+        w: &[Arc<dyn Worker>],
+        i: &SelectWorkerInfo<'_>,
+    ) -> Outcome {
+        let (selected, d) = p.evaluate(w, i).await;
+        (selected, d.branch, d.estimated_hit_ratio, d.prefill_tokens)
+    }
+
+    #[tokio::test]
+    async fn an_evaluation_leaves_the_tree_the_index_and_the_workers_as_they_are() {
+        let workers = workers();
+        // b is the cheaper, so no cost ties.
+        workers[0].increment_load();
+        let text = "x".repeat(400);
+        let longer = format!("{text}{}", "y".repeat(400));
+        let no_tokens = |text| SelectWorkerInfo {
+            request_text: Some(text),
+            ..Default::default()
+        };
+
+        // Asked again and again the prompt stays unknown, and the model gets no tree:
+        // the evaluation answers as a selection would of the empty tree it makes.
+        let policy = agentic(512, None);
+        let unknown = (Some(1), "text_miss", None, Some(100));
+        for _ in 0..3 {
+            assert_eq!(
+                evaluated(&policy, &workers, &no_tokens(&text)).await,
+                unknown
+            );
+        }
+        assert!(policy.trees.is_empty());
+
+        // A selection teaches the tree. Evaluations of the next turn read it and add
+        // nothing: the selection after them finds the first turn's half, not the whole.
+        // Their matches take no epoch of the tree either, as a match that may refresh
+        // the holder's timestamp does.
+        let first = (Some(1), "text_miss", None, Some(100));
+        assert_eq!(decide(&policy, &workers, &no_tokens(&text)).await, first);
+        let tree = policy.trees.iter().next().unwrap().value().clone();
+        let epochs = tree.epochs();
+        let next = (Some(1), "text_hit", Some(0.5), Some(100));
+        for _ in 0..3 {
+            assert_eq!(
+                evaluated(&policy, &workers, &no_tokens(&longer)).await,
+                next
+            );
+        }
+        assert_eq!(tree.epochs(), epochs);
+        assert_eq!(decide(&policy, &workers, &no_tokens(&longer)).await, next);
+        assert!(tree.epochs() > epochs);
+
+        // By the index: nothing is predicted, and no tree is made for the text.
+        let index = index(vec![(A, 96), (B, 0)]);
+        let policy = agentic(512, Some(&index));
+        let tokens: Vec<u32> = (0..100).collect();
+        let info = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            request_text: Some(&text),
+            ..Default::default()
+        };
+        let relocate = (Some(1), "relocate", Some(0.0), Some(100));
+        for _ in 0..3 {
+            assert_eq!(evaluated(&policy, &workers, &info).await, relocate);
+        }
+        assert!(index.routed.lock().unwrap().is_empty());
+        assert!(policy.trees.is_empty());
+
+        // The two selections are all the workers counted.
+        let processed: Vec<_> = workers.iter().map(|w| w.processed_requests()).collect();
+        assert_eq!(processed, [0, 2]);
+    }
+
+    #[tokio::test]
+    async fn a_followed_selection_teaches_the_tree_and_nothing_else() {
+        let workers = workers();
+        let index = index(vec![]);
+        let policy = agentic(512, Some(&index));
+        let text = "x".repeat(400);
+        let longer = format!("{text}{}", "y".repeat(400));
+        let tokens: Vec<u32> = (0..100).collect();
+        let placed = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            request_text: Some(&text),
+            ..Default::default()
+        };
+
+        // The live policy sent the prompt to a: the next turn finds it there.
+        policy.follow_selection(&workers, &placed, 0);
+        let next = SelectWorkerInfo {
+            request_text: Some(&longer),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluated(&policy, &workers, &next).await,
+            (Some(0), "text_hit", Some(0.5), Some(100))
+        );
+        assert!(index.routed.lock().unwrap().is_empty());
+        assert!(workers.iter().all(|w| w.processed_requests() == 0));
     }
 
     #[tokio::test]

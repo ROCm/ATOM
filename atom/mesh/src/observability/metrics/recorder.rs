@@ -481,6 +481,28 @@ impl MeshMetrics {
         .increment(1);
     }
 
+    /// Record how a pool's shadow policy picked beside one selection of the live
+    /// policy: `agreed`, `other_target`, `no_pick` or `single_candidate`.
+    pub fn record_route_shadow(pool: &'static str, outcome: &'static str) {
+        counter!(
+            names::ROUTE_SHADOW_TOTAL,
+            "pool" => pool,
+            "outcome" => outcome
+        )
+        .increment(1);
+    }
+
+    /// Record a selection beside which a pool's shadow policy was asked without an
+    /// `input` it routes by (`tokens` or `text`): the live policies had none for it.
+    pub fn record_route_shadow_unprepared(pool: &'static str, input: &'static str) {
+        counter!(
+            names::ROUTE_SHADOW_UNPREPARED_TOTAL,
+            "pool" => pool,
+            "input" => input
+        )
+        .increment(1);
+    }
+
     /// Record the prefix match ratio a policy found for its best candidate.
     pub fn record_route_prefix_match_ratio(pool: &'static str, policy: &'static str, ratio: f64) {
         histogram!(

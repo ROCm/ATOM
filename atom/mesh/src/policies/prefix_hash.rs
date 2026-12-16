@@ -238,6 +238,16 @@ impl LoadBalancingPolicy for PrefixHashPolicy {
         (result, RouteDecision::branch(branch.as_str()))
     }
 
+    /// The selection, without the deprecated branch counter.
+    async fn evaluate(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+    ) -> (Option<usize>, RouteDecision) {
+        let (result, branch) = self.select_worker_impl(workers, info);
+        (result, RouteDecision::branch(branch.as_str()))
+    }
+
     fn name(&self) -> &'static str {
         "prefix_hash"
     }
@@ -344,6 +354,40 @@ mod tests {
         let (result2, _) = policy.select_worker_impl(&workers, &info2);
 
         assert_eq!(result1, result2, "Same prefix should route to same worker");
+    }
+
+    #[tokio::test]
+    async fn test_evaluation_selects_alike_and_counts_no_branch() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let policy = PrefixHashPolicy::with_defaults();
+        let workers = create_workers(&["http://w1:8000", "http://w2:8000"]);
+        workers[0].increment_load();
+        let tokens = [1u32, 2, 3];
+        let info = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        let counted = || {
+            handle
+                .render()
+                .contains("mesh_prefix_hash_policy_branch_total")
+        };
+
+        // Without a ring: the least loaded.
+        let (evaluated, decision) = policy.evaluate(&workers, &info).await;
+        assert_eq!(
+            (evaluated, decision.branch),
+            (Some(1), "fallback_least_load")
+        );
+        assert!(!counted());
+        let (selected, decision) = policy.select_with_decision(&workers, &info).await;
+        assert_eq!(
+            (selected, decision.branch),
+            (Some(1), "fallback_least_load")
+        );
+        assert!(counted());
     }
 
     #[test]
