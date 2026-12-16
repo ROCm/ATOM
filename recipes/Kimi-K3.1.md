@@ -93,6 +93,12 @@ python -m atom.entrypoints.openai_server \
   index-key exchange for prefill and the score-only candidate merge
   (`flydsl_dcp_topk_merge`) for decode. KDA keeps the complete token sequence
   on every rank.
+- With DCP and an FP8 KV cache (`--kv_cache_dtype fp8`), set
+  `ATOM_MLA_DCP_DECODE_HEAD_SPLIT=1` and `ATOM_MLA_DECODE_QTAIL=1`: the MLA
+  layers' decode attention plans small batches as 16-head rows, and their
+  query absorb, quantization and K write run as one kernel. On MI355X at DCP8
+  with 4 draft tokens this saves about 0.5 ms a step at 4 to 8 requests and
+  0.1 to 0.25 ms elsewhere. Both change rounding.
 - Local prefix caching (`--enable_prefix_caching`) reuses KDA's PAGE-backed
   state checkpoints. MLA and index keys share scheduler block identity, and a
   hit requires a restorable recurrent checkpoint.
