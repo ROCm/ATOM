@@ -1844,6 +1844,54 @@ def test_non_ray_train_publishes_pooled_metrics(tmp_path, lengths, reject, group
     )
 
 
+@pytest.mark.parametrize("epochs, microbatches", [(1, 2), (2, 3)])
+def test_non_ray_train_logs_the_critic_loss_it_returns(epochs, microbatches):
+    trainer = _rejection_trainer(False, "grpo", None)
+    cfg = trainer.config
+    cfg.algorithm.grpo.num_generations = 1
+    cfg.algorithm.grpo.num_ppo_epochs = epochs
+    cfg.quantization.rollout_correction.rollout_rs = None
+    cfg.val_steps = 0
+    values = torch.zeros(1, 3)
+
+    def with_advantages(batch):
+        batch.tensors["advantages"] = torch.zeros_like(values)
+        batch.tensors["returns"] = torch.ones_like(values)
+        return batch
+
+    critic_steps = []
+
+    def critic_step(batch):
+        critic_steps.append(batch.batch_size)
+        return {"critic_loss": 0.75}
+
+    trainer._algorithm = SimpleNamespace(compute_advantages=with_advantages)
+    trainer._critic_worker = SimpleNamespace(
+        compute_values=lambda batch: SimpleNamespace(tensors={"values": values}),
+        train_step=critic_step,
+        cleanup=lambda: None,
+    )
+    trainer._optimizer = SimpleNamespace(
+        param_groups=[{"lr": 0.0}], zero_grad=lambda **kw: None, step=lambda: None
+    )
+    trainer._update_lr = lambda step: None
+    trainer._sync_rollout_weights = lambda: None
+    actor_steps = []
+    trainer._dynamic_mini_batches = lambda batch, *a: [batch] * microbatches
+
+    def actor_step(batch, **kwargs):
+        actor_steps.append(batch.batch_size)
+        return {"loss": 0.5}
+
+    trainer._train_step = actor_step
+    trainer.train()
+    assert len(actor_steps) == epochs * microbatches
+    assert critic_steps == [1]
+    # The critic trains once per step on the whole batch; the actor's
+    # microbatch count must not divide what it reports.
+    assert trainer.last_metrics["critic_loss"] == pytest.approx(0.75)
+
+
 @pytest.mark.parametrize("balance", [False, True])
 @pytest.mark.parametrize("rows", [2, 5])
 def test_balance_requires_complete_groups_on_each_rank(rows, balance):

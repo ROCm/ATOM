@@ -5201,12 +5201,12 @@ class RLTrainer:
             self._log_gpu_mem("post_train", step)
 
             # --- Critic: update value network ---
+            critic_metrics: dict[str, float] = {}
             if self._critic_worker is not None:
                 for _critic_epoch in range(
                     getattr(self.config.critic, "num_critic_epochs", 1)
                 ):
                     critic_metrics = self._critic_worker.train_step(batch)
-                metrics_accum.update(critic_metrics)
 
             if nan_param_count > 0 and self._rank == 0:
                 logger.warning(
@@ -5229,6 +5229,8 @@ class RLTrainer:
                 k: v / (_ppo_epochs if k in loss_keys else denom)
                 for k, v in metrics_accum.items()
             }
+            # The critic reports its step's values, not one per actor microbatch.
+            metrics.update(critic_metrics)
             # verl-aligned GLOBAL token-mean entropy: aggregate the raw token-weighted
             # sum / token count across mini-batches (sum/tok), NOT a simple average of
             # per-mini-batch means. The simple average is biased because mini-batches
