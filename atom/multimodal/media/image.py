@@ -46,8 +46,9 @@ def over_white(image: Image.Image) -> Image.Image:
     that shows the color under a transparent pixel, and on a scaled image,
     whose partly transparent pixels carry their opaque content's color, dark
     blots. This departs from those references for transparent images only.
-    A transparent color is read as Kimi-K3 reads it: a palette's, an 8-bit
-    gray or bilevel key; not an RGB or 16-bit one."""
+    A transparent color counts where scaling keeps it (``images._decode``):
+    a palette's, an 8-bit gray or bilevel key; not an RGB one, which Kimi-K3
+    ignores too, nor a 16-bit one, which Kimi-K3 applies unscaled."""
     from PIL import Image as PILImage
 
     keyed = "transparency" in image.info and image.mode in ("1", "L", "P")
