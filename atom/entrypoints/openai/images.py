@@ -75,27 +75,33 @@ def check_chat_images(messages: Sequence[Any]) -> list[Any]:
 def tool_images_in_render_order(
     messages: list[Any], render: Callable[[list], str]
 ) -> list[Any]:
-    """``messages`` with those that carry images moved among their own places
-    into the order ``render``, a chat template that sorts a turn's tool
-    results into call order (``template_sorts_tool_results``), shows them in:
-    the images are bound in message order. Read from a render with each such
-    message's content a marker; kept only if the moved messages render the
-    very same text, so the prompt is unchanged; otherwise, as sent.
+    """``messages`` with the tool results moved among their own places into
+    the order ``render``, a chat template that sorts a turn's results into
+    call order (``template_sorts_tool_results``), shows them in, so the
+    images, bound in message order, meet their own results. Read from a
+    render with each tool result's content, and each imaged message's, a
+    marker. A move is kept only if the moved messages render the very same
+    text; images the template still places in another order than sent are
+    refused, not bound to the wrong messages.
 
     Renders only when a turn (what follows one call-making assistant message)
     holds an imaged tool result and another imaged message.
     """
-    at, turns, tools, turn = [], [], set(), -1
-    for i, m in enumerate(messages):
+
+    def imaged(m: Any) -> bool:
+        return isinstance(m.content, list) and any(map(_is_image, m.content))
+
+    turns, with_tool, turn = [], set(), -1
+    for m in messages:
         if m.role == "assistant" and (m.model_extra or {}).get("tool_calls"):
-            turn = i
-        elif isinstance(m.content, list) and any(map(_is_image, m.content)):
-            at.append(i)
-            turns.append(turn)
+            turn = m
+        elif imaged(m):
+            turns.append(id(turn))
             if m.role == "tool":
-                tools.add(turn)
-    if not any(turns.count(t) > 1 for t in tools):
+                with_tool.add(id(turn))
+    if not any(turns.count(t) > 1 for t in with_tool):
         return messages
+    at = [i for i, m in enumerate(messages) if m.role == "tool" or imaged(m)]
     nonce = uuid.uuid4().hex  # cannot be in the request's own text
 
     def marked(ms: list[Any], who: list[int]) -> str | None:
@@ -112,15 +118,25 @@ def tool_images_in_render_order(
     places = (
         [-1] if text is None else [text.find(f"<{nonce} {j}>") for j in range(len(at))]
     )
-    if min(places) < 0:  # an image the template does not show binds nothing
+    if min(places) < 0:  # a message the template does not show binds nothing
         return messages
-    order = sorted(range(len(at)), key=places.__getitem__)
-    if order == sorted(order):
-        return messages
+    tools = [k for k, i in enumerate(at) if messages[i].role == "tool"]
+    who = list(range(len(at)))
+    for k, j in zip(tools, sorted(tools, key=places.__getitem__)):
+        who[k] = j
     out = list(messages)
-    for i, j in zip(at, order):
+    for i, j in zip(at, who):
         out[i] = messages[at[j]]
-    return out if marked(out, order) == text else messages
+    if who != list(range(len(at))) and marked(out, who) != text:
+        out, who = messages, list(range(len(at)))
+    bound = [j for i, j in zip(at, who) if imaged(out[i])]
+    if bound != sorted(bound, key=places.__getitem__):
+        raise ValueError(
+            "this model's chat template places these images in another order "
+            "than they were sent; send each turn's tool results in the order "
+            "of its calls, and images in user messages after them"
+        )
+    return out
 
 
 def load_chat_images(messages: list[dict]) -> list[dict]:

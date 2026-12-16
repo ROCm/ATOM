@@ -881,9 +881,11 @@ def _prepare_multimodal_inputs(
                 apply_chat_template,
                 tokenizer,
                 custom_message_encoder,
-                tools=tools,
-                preserve_tool_call_arguments=preserve_tool_call_arguments,
-                **chat_template_kwargs,
+                **{
+                    **chat_template_kwargs,
+                    "tools": tools,
+                    "preserve_tool_call_arguments": preserve_tool_call_arguments,
+                },
             ),
         )
     # The images arrive decoded: the processor's media loader reads any

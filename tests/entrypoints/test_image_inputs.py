@@ -181,12 +181,15 @@ def test_imaged_tool_results_take_the_order_the_template_renders():
     def dropping(_messages):
         return ""
 
-    def reversing(messages):  # an order no move can match
+    for render in (failing, dropping):  # left as sent
+        assert order(*swapped, render=render) == ["assistant", "b", "a"]
+
+    def reversing(messages):  # an order no move of the results can match
         tools = [m for m in messages if m.role == "tool"][::-1]
         return "".join(m.content for m in tools if isinstance(m.content, str))
 
-    for render in (failing, dropping, reversing):  # left as sent
-        assert order(*swapped, render=render) == ["assistant", "b", "a"]
+    with pytest.raises(ValueError, match="another order than they were sent"):
+        order(*swapped, render=reversing)
 
 
 def test_a_request_carries_at_most_600_images():
