@@ -2162,6 +2162,67 @@ def test_ranks_reduce_metrics_that_only_some_of_them_report(tmp_path):
     )
 
 
+def _explained_variance_worker(rank, init_method):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from atomrl.core.protocol import DataProto
+    from atomrl.trainer.metric_utils import compute_data_metrics
+
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=2,
+        init_method=init_method,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        g = torch.Generator().manual_seed(0)
+        returns = torch.randn(4, 3, generator=g)
+        # The critic fits rank 0's rows well and rank 1's badly, so the mean of
+        # the two ranks' ratios is far from the ratio of the whole rollout.
+        noise = torch.tensor([0.1, 0.1, 2.0, 2.0])[:, None]
+        values = returns + noise * torch.randn(4, 3, generator=g)
+        mask = torch.tensor([[1, 1, 1], [1, 0, 0], [1, 1, 0], [1, 1, 1]])
+
+        def data(rows, meta):
+            return DataProto(
+                tensors={
+                    "response_mask": mask[rows].float(),
+                    "rewards": torch.ones(len(mask[rows])),
+                    "advantages": returns[rows],
+                    "returns": returns[rows],
+                    "values": values[rows],
+                },
+                meta=meta,
+            )
+
+        expected = compute_data_metrics(data(slice(None), {}))
+        shard = slice(2 * rank, 2 * rank + 2)
+        metrics = compute_data_metrics(data(shard, {"balanced_data_parallel": True}))
+        assert metrics["critic/vf_explained_var"] != pytest.approx(
+            expected["critic/vf_explained_var"], rel=1e-2
+        )
+        rl_trainer._StepMetrics(True, torch.device("cpu")).reduce(
+            metrics, 0.0, 0.0, loss_tokens=int(mask[shard].sum())
+        )
+        assert metrics["critic/vf_explained_var"] == pytest.approx(
+            expected["critic/vf_explained_var"], rel=1e-5
+        )
+        assert not [key for key in metrics if key.startswith("critic/_")]
+    finally:
+        dist.destroy_process_group()
+
+
+def test_sharded_explained_variance_matches_the_rollout(tmp_path):
+    torch.multiprocessing.spawn(
+        _explained_variance_worker,
+        args=((tmp_path / "vf").as_uri(),),
+        nprocs=2,
+        join=True,
+    )
+
+
 def _sharded_reward_kl_worker(rank, init_method):
     from datetime import timedelta
 

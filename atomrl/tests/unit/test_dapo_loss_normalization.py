@@ -281,6 +281,111 @@ def test_legacy_megatron_reports_the_objective(monkeypatch, algorithm):
     assert metrics["loss"] == pytest.approx(-1.0)
 
 
+def _legacy_engine(monkeypatch):
+    """A MegatronEngine whose rows lose 0.25 and 0.5, with CUDA, packing and
+    Megatron's pipeline schedule replaced by host stand-ins."""
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    from atomrl.engine.training import packing
+
+    make, to = torch.tensor, torch.Tensor.to
+
+    def on_cpu(t, *args, **kwargs):
+        return t if args and args[0] == "cuda" else to(t, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", on_cpu)
+    monkeypatch.setattr(torch, "tensor", lambda *a, device=None, **kw: make(*a, **kw))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(
+        packing,
+        "pack_sequences",
+        lambda ids, mask, tp_align: SimpleNamespace(
+            input_ids=ids.reshape(1, -1), cu_seqlens=None, seq_lens=mask.sum(-1)
+        ),
+    )
+    monkeypatch.setattr(packing, "packed_token_log_probs", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        packing,
+        "unpack_log_probs",
+        lambda lp, cu, lens, S: torch.zeros(len(lens), S - 1),
+    )
+
+    def schedule(*, forward_step_func, data_iterator, num_microbatches, **_):
+        def model(input_ids, **_):
+            return torch.zeros(input_ids.shape[1], 1, 4, requires_grad=True)
+
+        for _ in range(num_microbatches):
+            output, loss_func = forward_step_func(data_iterator, model)
+            loss_func(output)[0].backward()
+
+    schedules = ModuleType("megatron.core.pipeline_parallel.schedules")
+    schedules.get_forward_backward_func = lambda: schedule
+    pipeline = ModuleType("megatron.core.pipeline_parallel")
+    pipeline.schedules = schedules
+    state = ModuleType("megatron.core.parallel_state")
+    state.is_pipeline_last_stage = lambda: True
+    core = ModuleType("megatron.core")
+    core.parallel_state, core.pipeline_parallel = state, pipeline
+    megatron = ModuleType("megatron")
+    megatron.core = core
+    for module in (megatron, core, pipeline, schedules, state):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    losses = iter([0.25, 0.5])
+    return SimpleNamespace(
+        _tp_size=1,
+        _tfcfg=SimpleNamespace(timers=None),
+        module=SimpleNamespace(train=lambda: None),
+        _ddp=SimpleNamespace(zero_grad_buffer=lambda: None),
+        optimizer=SimpleNamespace(zero_grad=lambda: None),
+        _optimizer_step=lambda: 0.0,
+        _sched_step=lambda: 0.0,
+        _validate_r3_runtime_capabilities=lambda: None,
+        _r3_routes=lambda batch: None,
+        _equalize_chunk_count=lambda chunks: chunks,
+        _forward_logits_packed=lambda packed, model: None,
+        _real_block=lambda am: (0, int(am.sum())),
+        _token_logprob_train=lambda logits, ids: logits[:, 0],
+        _row_policy_loss=lambda *a, **kw: make(next(losses), requires_grad=True),
+    )
+
+
+@pytest.mark.parametrize("path", ["packed", "pp"])
+@pytest.mark.parametrize(
+    "algorithm,batch_num_tokens,reported",
+    [("dapo", 4, 0.75), ("dapo", None, 0.375), ("grpo", None, 0.375)],
+)
+def test_legacy_megatron_paths_report_row_losses(
+    monkeypatch, path, algorithm, batch_num_tokens, reported
+):
+    from atomrl.engine.training.megatron_engine import MegatronEngine
+
+    engine = _legacy_engine(monkeypatch)
+    seqs = torch.ones(2, 3, dtype=torch.long)
+    data = {
+        "old_log_probs": torch.zeros(2, 2),
+        "response_mask": torch.ones(2, 2),
+        "advantages": torch.ones(2),
+    }
+    head = (engine, None, seqs, seqs.clone(), 2, 3, algorithm, 1.0, batch_num_tokens)
+
+    def cfg(key, default):
+        return default
+
+    if path == "packed":
+        metrics = MegatronEngine._engine_update_policy_packed(
+            *head, 1, cfg, data, {}, "token-mean", 2
+        )
+    else:
+        metrics = MegatronEngine._engine_update_policy_pp(
+            *head, 1, cfg, data, "token-mean", 2
+        )
+    # Rows normalized by the batch's tokens add up; rows normalized on their own
+    # average.
+    assert metrics["loss"] == pytest.approx(reported)
+
+
 def test_reported_row_loss_retains_local_denominators():
     from atomrl.engine.training.megatron_base_engine import _reported_row_loss
 

@@ -236,7 +236,7 @@ class _StepMetrics:
                 or key == "response/aborted_ratio"
             ):
                 weight = rows
-            elif key.startswith("rollout_corr/_"):
+            elif key.startswith(("rollout_corr/_", "critic/_")):
                 weight = 1.0
             else:
                 weight = _correction_count(key, metrics)
@@ -258,7 +258,7 @@ class _StepMetrics:
         for key, (value, weight, present) in zip(self.keys, packed.tolist()):
             if not present:
                 continue
-            if key.startswith("rollout_corr/_"):
+            if key.startswith(("rollout_corr/_", "critic/_")):
                 moments[key.split("/", 1)[1]] = value
                 metrics.pop(key, None)
             elif not weight and key.startswith("critic/"):
@@ -287,6 +287,13 @@ class _StepMetrics:
             metrics["rollout_corr/rollout_is_seq_std"] = (
                 math.sqrt(max(0.0, centered) / (n - 1)) if n > 1 else 0.0
             )
+        if moments.get("_vf_n", 0) > 1:
+            n = moments["_vf_n"]
+            var_r, var_d = (
+                (moments[f"_vf_{k}2"] - moments[f"_vf_{k}"] ** 2 / n) / (n - 1)
+                for k in "rd"
+            )
+            metrics["critic/vf_explained_var"] = 1.0 - var_d / (var_r + 1e-5)
 
 
 def _generation_metrics_batch(batch: DataProto, lengths: list[int]) -> DataProto:

@@ -201,3 +201,22 @@ def test_pp_update_policy_scores_at_the_sampling_temperature(sc, monkeypatch) ->
     w = _model()
     metrics = _pp_engine(w, monkeypatch)._pp_update_policy(_batch(w, sc))
     _assert_scored_at_t(metrics, sc)
+
+
+@pytest.mark.parametrize("batch_tokens", [False, True], ids=["row", "batch"])
+def test_pp_update_policy_reports_the_dense_loss(batch_tokens, monkeypatch) -> None:
+    # Pipeline-forward, PP/CP > 1 and MoE native runs report as the dense loop:
+    # the sum of rows normalized by the batch's tokens, else their mean.
+    w = _model()
+
+    def batch():
+        b = _batch(w, sc=False)
+        b.tensors["advantages"] = torch.tensor([1.0, 0.5])
+        if batch_tokens:
+            b.meta["batch_num_tokens"] = int(b.tensors["response_mask"].sum())
+        return b
+
+    pp = _pp_engine(w, monkeypatch)._pp_update_policy(batch())["loss"]
+    dense = _base_engine(w, dynamic=False).engine_update_policy(batch())["loss"]
+    assert dense < 0
+    assert pp == pytest.approx(dense, rel=1e-5)

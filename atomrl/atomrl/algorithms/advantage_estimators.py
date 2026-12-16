@@ -92,6 +92,10 @@ def _masked_whiten(
     return centered / std.clamp(min=1e-8) * mask.float()
 
 
+def _sharded(batch: DataProto) -> bool:
+    return bool(batch.meta.get("balanced_data_parallel"))
+
+
 def _response_mask_from_batch(batch: DataProto) -> Tensor | None:
     """Return ``response_mask`` if available, else fall back to ``attention_mask``."""
     if "response_mask" in batch.tensors:
@@ -429,12 +433,7 @@ def compute_reinforce_plus_plus_advantage(
         returns[:, step] = torch.where(valid, running, 0.0)
 
     # Apply masked whitening (zero-mean, unit-var within response_mask)
-    advantages = _masked_whiten(
-        returns,
-        response_mask_f,
-        shift_mean=True,
-        distributed=batch.meta.get("balanced_data_parallel", False),
-    )
+    advantages = _masked_whiten(returns, response_mask_f, distributed=_sharded(batch))
 
     batch.tensors["advantages"] = advantages
     logger.debug(
@@ -485,10 +484,7 @@ def compute_rloo_advantage(batch: DataProto, config: AtomRLConfig) -> DataProto:
     # Expand [B] -> [B, T] using response_mask
     adv_tokens = adv_flat.unsqueeze(-1) * response_mask_f
     advantages = _masked_whiten(
-        adv_tokens,
-        response_mask_f,
-        shift_mean=True,
-        distributed=batch.meta.get("balanced_data_parallel", False),
+        adv_tokens, response_mask_f, distributed=_sharded(batch)
     )
 
     batch.tensors["advantages"] = advantages
@@ -570,13 +566,7 @@ def compute_gdpo_advantage(batch: DataProto, config: AtomRLConfig) -> DataProto:
         mask_f = mask.float()
         advantages = normed.unsqueeze(-1) * mask_f
         advantages = (
-            _masked_whiten(
-                advantages,
-                mask_f,
-                shift_mean=True,
-                distributed=batch.meta.get("balanced_data_parallel", False),
-            )
-            * mask_f
+            _masked_whiten(advantages, mask_f, distributed=_sharded(batch)) * mask_f
         )
     else:
         advantages = normed
@@ -649,15 +639,7 @@ def compute_reinforce_pp_baseline_advantage(
 
         if mask_f is not None and mask_f.dim() > 1:
             adv = scores.unsqueeze(-1).expand_as(mask_f) * mask_f
-            adv = (
-                _masked_whiten(
-                    adv,
-                    mask_f,
-                    shift_mean=True,
-                    distributed=batch.meta.get("balanced_data_parallel", False),
-                )
-                * mask_f
-            )
+            adv = _masked_whiten(adv, mask_f, distributed=_sharded(batch)) * mask_f
         else:
             adv = scores
 
