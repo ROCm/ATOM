@@ -913,6 +913,29 @@ class TestStopStringsEndTheAnswerNotTheReasoning:
         assert streamed.startswith("Sure") and "x re. <" in streamed
         assert not filt.hit_stop
 
+    @pytest.mark.parametrize("chunk", [1, 999])
+    def test_a_stop_does_not_span_a_reasoning_block(self, chunk):
+        """Answer text held as a stop's start goes out before the reasoning
+        after it: the two halves of `ab` are not one answer's text."""
+        dialect, _ = resolve_dialect("<think></think>")
+        channel = ReasoningChannel(dialect=dialect, stops=("ab",))
+        text = "a<think>r</think>b"
+        filt = channel.stream()
+        out = [
+            e
+            for i in range(0, len(text), chunk)
+            for e in filt.process(text[i : i + chunk])
+        ]
+        out += filt.flush(stopped=True)
+        assert "".join(x for k, x in out if k == "content") == "ab"
+        assert not filt.hit_stop
+        assert channel.split(text, stopped=True) == ("r", "ab")
+
+    def test_an_empty_stop_is_no_stop(self):
+        """As the engine drops one (it would match at once)."""
+        channel = ReasoningChannel(stops=("",))
+        assert channel.split("answer", stopped=True) == (None, "answer")
+
     def test_the_stop_that_ends_first_cuts_whatever_the_chunking(self):
         channel = ReasoningChannel(stops=("abcdef", "cd"))
         for chunks in (["x abcdef"], ["x abcd", "ef"], list("x abcdef")):
