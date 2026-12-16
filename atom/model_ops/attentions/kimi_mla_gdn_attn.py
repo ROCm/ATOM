@@ -490,8 +490,9 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         """Whether a checkpoint inside a prefill forward is written in it.
 
         `chunk_kimi_delta_attn` returns only the final state, so K3's forward
-        re-runs each interior target's head instead (`_checkpoint_targets`);
-        GLM-5.3's linear attention writes none. Without it the scheduler cuts
+        re-runs each interior target's head instead (`_checkpoint_targets`),
+        or, on Kimi-K3.1's fp32 pool, cuts the recurrence at it
+        (`kda_ckpt_split`); GLM-5.3's linear attention writes none. Without it the scheduler cuts
         the prefill at every checkpoint, and a prompt pays a second step for
         its prompt-end anchor. Not under PP: the scratch slot is handed back two
         scheduler passes after its forward, which no midstep path has checked
