@@ -29,11 +29,14 @@ logger = logging.getLogger(__name__)
 _SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mhc_rows_gfx942.hip")
 _HC = 4
 _MIX = 24
+# The one hidden size the kernels, the GEMM orientation below and the tests
+# were measured and checked at (DeepSeek-V4.1-Flash); others keep the backend.
+_HIDDEN = 5120
 # __launch_bounds__ of every kernel in mhc_rows_gfx942.hip
 _BLOCK = 256
 # Below this many rows (decode, short chunks) the Triton seam is as fast.
 _MIN_ROWS = 1024
-# hipBLASLt on MI308X, K = 20480: N padded to 64 wins below this many rows,
+# hipBLASLt on MI308X, K = 4 * _HIDDEN = 20480: N padded to 64 wins below this many rows,
 # the transposed product (fn rows as M) above it.
 _TRANSPOSED_MIN_ROWS = 12288
 
@@ -115,14 +118,14 @@ def applies(
     rows, hc_mult, hidden = residual.view(
         -1, residual.shape[-2], residual.shape[-1]
     ).shape
+    # the shape tests first: decode calls stop here without reading the env
+    if rows < _MIN_ROWS or hc_mult != _HC or hidden != _HIDDEN:
+        return False
     if (
         not envs.ATOM_DSV41_MHC_ROWS
         or envs.ATOM_DSV41_MHC_BACKEND == "triton"
-        or rows < _MIN_ROWS
         or w_preshuffle_bf16
         or fuse_quant
-        or hc_mult != _HC
-        or hidden % 512
         or residual.dtype != torch.bfloat16
         or not residual.is_contiguous()
         or residual.data_ptr() % 16

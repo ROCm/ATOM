@@ -409,8 +409,7 @@ def expand_residual(sublayer_output, residual, post_mix, combination):
     it. `aiter.mhc_post` is the same expression as one ROCm op, and it is the
     one V4 and vLLM's ROCm V4.1 both call here, where aiter says it runs
     (`mhc_post_supported`, asked through `_aiter_serves`; an aiter without that
-    query is gated on hc_mult 4 and hidden % 256 == 0 and >= 768, as before it,
-    minus the 256 and 512 that aiter's tile check rejects). That is also what
+    query takes the body below). That is also what
     keeps the small-hidden reference tests, which demand bit-exactness against
     the pinned model, on the body below.
     """
@@ -443,12 +442,8 @@ def _aiter_serves(hidden_size: int, hc_mult: int, dtype: torch.dtype, reduce: bo
         if mhc_post_reduce is None or mhc_post_reduce_supported is None:
             return False
         return bool(mhc_post_reduce_supported(hidden_size, hc_mult, dtype))
-    if mhc_post is None:
+    if mhc_post is None or mhc_post_supported is None:
         return False
-    if mhc_post_supported is None:
-        # aiter before the query: the gate ATOM used for the launch then, and
-        # below 768 that aiter's tile check throws, so those take the torch body.
-        return hc_mult == 4 and hidden_size % 256 == 0 and hidden_size >= 768
     return bool(mhc_post_supported(hidden_size, hc_mult, dtype))
 
 

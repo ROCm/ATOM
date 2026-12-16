@@ -4,6 +4,7 @@
 import ctypes
 import hashlib
 import os
+import stat
 import subprocess
 import tempfile
 
@@ -76,11 +77,27 @@ class Hip:
         )
 
 
+def _cache_dir():
+    """This user's code-object cache under the temp dir, private to them: a
+    directory another account owns, or one others can write to, could hold a
+    code object planted for this process to load, so it is refused (OSError:
+    the caller keeps its other backend)."""
+    path = os.path.join(tempfile.gettempdir(), f"atom_hip_cache_{os.getuid()}")
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    st = os.lstat(path)
+    if (
+        not stat.S_ISDIR(st.st_mode)
+        or st.st_uid != os.getuid()
+        or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    ):
+        raise OSError(f"{path} is not a directory private to this user")
+    return path
+
+
 def _code_object(src, flags):
     with open(src, "rb") as f:
         digest = hashlib.sha256(f.read() + " ".join(flags).encode()).hexdigest()[:16]
-    cache_dir = os.path.join(tempfile.gettempdir(), "atom_hip_cache")
-    os.makedirs(cache_dir, exist_ok=True)
+    cache_dir = _cache_dir()
     name = os.path.splitext(os.path.basename(src))[0]
     co = os.path.join(cache_dir, f"{name}_{digest}.co")
     if not os.path.exists(co):

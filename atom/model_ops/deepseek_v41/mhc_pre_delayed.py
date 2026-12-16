@@ -9,7 +9,9 @@ pre-mix and the sublayer's input RMSNorm. HIP uses one compute kernel on gfx950
 and gfx1250. On gfx942, seams with a post pass the FP32 weight to mega_mhc,
 which runs AITER's ASM seam and RMSNorm wherever
 mhc_fused_post_pre_delayed_asm_supported holds (H=5120); seams without a post
-stay on Triton. ATOM_DSV41_MHC_BACKEND=triton forces Triton everywhere.
+stay on Triton. Ahead of both, prefill seams (at least 1024 rows, H=5120) run
+on ATOM's rows seam (mhc_rows_gfx942; off with ATOM_DSV41_MHC_ROWS=0).
+ATOM_DSV41_MHC_BACKEND=triton forces Triton everywhere.
 
 The norm is the sublayer's own. Attention can request HIP's fused MXFP8
 output alongside BF16 for its other readers, and FFN for its shared expert.
@@ -55,7 +57,8 @@ def _row_major_scale_options():
 def use_asm_seam(hc_mult: int, hidden: int) -> bool:
     """Whether a seam with a post passes the FP32 weight to mega_mhc for AITER's
     gfx942 ASM seam: wherever AITER supports it, unless
-    ATOM_DSV41_MHC_BACKEND=triton."""
+    ATOM_DSV41_MHC_BACKEND=triton. A seam the rows seam takes (mhc_rows_gfx942,
+    prefill row counts) never asks."""
     return envs.ATOM_DSV41_MHC_BACKEND != "triton" and (
         mhc_fused_post_pre_delayed_asm_supported(hidden, hc_mult)
     )
@@ -116,8 +119,9 @@ def pre_delayed(
     Returns `(residual, normed_input, next_pre_mix, post_mix, combination)`.
     `residual` is the caller's own tensor when no post was requested.
     `hc_fn` is a HIP BF16 hi/lo pack when `w_preshuffle_bf16=True`,
-    or the original FP32 weight otherwise (Triton, or gfx942's ASM seam for
-    seams with a post, see `use_asm_seam`).
+    or the original FP32 weight otherwise (Triton, gfx942's rows seam for
+    prefill row counts, see `mhc_rows_gfx942.applies`, or gfx942's ASM seam for
+    other seams with a post, see `use_asm_seam`).
     With `fuse_quant`, `normed_input` is `(bf16, fp8, e8m0_scale)` with
     row-major scales; it needs the HIP backend and `fuse_quant_supported()`.
     """

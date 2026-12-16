@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: MIT
-"""The gfx942 rows seam (mhc_rows_gfx942.py): when it applies and that
-v41_mhc_pre_delayed hands it the seam, on CPU with the kernels stubbed; and its
-outputs against the Triton seam on a gfx942 GPU."""
+"""The gfx942 rows seam (mhc_rows_gfx942.py) on CPU with the kernels stubbed:
+when it applies, that v41_mhc_pre_delayed hands it the seam, the hi/lo split
+after an in-place weight update, and the private code-object cache. Its outputs
+against the Triton seam on a gfx942 GPU: tests/gpu/model_ops/."""
 
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
 
-ROWS_MIN, HC, MIX = 1024, 4, 24
+ROWS_MIN, HC, MIX, HIDDEN = 1024, 4, 24, 5120
 
 
 @pytest.fixture(scope="module")
@@ -26,10 +27,10 @@ def _common():
     }
 
 
-def _applies_case(rows, hidden):
+def _applies_case(rows=ROWS_MIN, hidden=HIDDEN, hc=HC):
     return {
-        "residual": torch.zeros(rows, HC, hidden, dtype=torch.bfloat16),
-        "hc_fn": torch.zeros(MIX, HC * hidden),
+        "residual": torch.zeros(rows, hc, hidden, dtype=torch.bfloat16),
+        "hc_fn": torch.zeros(MIX, hc * hidden),
         "norm_weight": torch.ones(hidden, dtype=torch.bfloat16),
         "sublayer_output": torch.zeros(rows, hidden, dtype=torch.bfloat16),
         "w_preshuffle_bf16": False,
@@ -37,36 +38,120 @@ def _applies_case(rows, hidden):
     }
 
 
+def _misaligned(shape, dtype):
+    """Contiguous, but one element past a 16-byte boundary."""
+    n = 1
+    for d in shape:
+        n *= d
+    return torch.zeros(n + 8, dtype=dtype)[1 : n + 1].view(shape)
+
+
+def _with(**changes):
+    def change(case):
+        case.update(changes)
+        return case
+
+    return change
+
+
+def _sized(**size):
+    return lambda case: _applies_case(**size)
+
+
+# name -> (change to the default case, expected)
+_APPLIES = {
+    "default": (_with(), True),
+    "no post": (_with(sublayer_output=None), True),  # a seam without a post
+    "fp32 norm": (_with(norm_weight=torch.ones(HIDDEN)), True),
+    "decode rows": (_sized(rows=ROWS_MIN - 1), False),
+    "hc_mult 3": (_sized(hc=3), False),
+    # only H=5120 is measured and checked; other sizes keep the backend
+    "hidden 4096": (_sized(hidden=4096), False),
+    "hidden 7168": (_sized(hidden=7168), False),
+    "packed bf16 fn": (_with(w_preshuffle_bf16=True), False),  # HIP backend
+    "fuse_quant": (_with(fuse_quant=True), False),
+    "fp32 residual": (_with(residual=torch.zeros(ROWS_MIN, HC, HIDDEN)), False),
+    "strided residual": (
+        _with(
+            residual=torch.zeros(HC, ROWS_MIN, HIDDEN, dtype=torch.bfloat16).transpose(
+                0, 1
+            )
+        ),
+        False,
+    ),
+    "misaligned residual": (
+        _with(residual=_misaligned((ROWS_MIN, HC, HIDDEN), torch.bfloat16)),
+        False,
+    ),
+    "bf16 fn": (_with(hc_fn=torch.zeros(MIX, HC * HIDDEN).bfloat16()), False),
+    "fn shape": (_with(hc_fn=torch.zeros(MIX + 1, HC * HIDDEN)), False),
+    "strided fn": (_with(hc_fn=torch.zeros(HC * HIDDEN, MIX).t()), False),
+    "fp16 norm": (_with(norm_weight=torch.ones(HIDDEN).half()), False),
+    "strided norm": (
+        _with(norm_weight=torch.ones(2 * HIDDEN, dtype=torch.bfloat16)[::2]),
+        False,
+    ),
+    "misaligned norm": (
+        _with(norm_weight=_misaligned((HIDDEN,), torch.bfloat16)),
+        False,
+    ),
+    "strided sublayer": (
+        _with(
+            sublayer_output=torch.zeros(ROWS_MIN, HIDDEN, 2, dtype=torch.bfloat16)[
+                ..., 0
+            ]
+        ),
+        False,
+    ),
+    "misaligned sublayer": (
+        _with(sublayer_output=_misaligned((ROWS_MIN, HIDDEN), torch.bfloat16)),
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize("name", list(_APPLIES))
+def test_rows_seam_applies(name, monkeypatch, mhc):
+    """applies() for each input it accepts or refuses, with the arch probe and
+    the hipcc build stubbed."""
+    rows_mod = mhc.mhc_rows_gfx942
+    monkeypatch.setenv("ATOM_DSV41_MHC_ROWS", "1")
+    monkeypatch.setenv("ATOM_DSV41_MHC_BACKEND", "auto")
+    monkeypatch.setattr(rows_mod, "_arch_ok", lambda: True)
+    monkeypatch.setattr(rows_mod, "_kernels", lambda device: (object(), {}))
+    change, expected = _APPLIES[name]
+    assert rows_mod.applies(**change(_applies_case())) is expected
+
+
 @pytest.mark.parametrize(
-    "change, expected",
+    "env, backend, arch_ok, kernels",
     [
-        ({}, True),
-        ({"env": "0"}, False),  # ATOM_DSV41_MHC_ROWS=0 keeps the backend
-        ({"backend": "triton"}, False),  # forces Triton, gfx942 included
-        ({"rows": ROWS_MIN - 1}, False),  # decode and short chunks
-        ({"hidden": 768}, False),  # hidden not a multiple of 512
-        ({"w_preshuffle_bf16": True}, False),  # packed BF16 fn: HIP backend
-        ({"fuse_quant": True}, False),
-        ({"fn_dtype": torch.bfloat16}, False),  # the GEMM splits an FP32 fn
-        ({"sublayer_output": None}, True),  # a seam without a post
-        ({"kernels": None}, False),  # hipcc failed: the backend decides
+        ("0", "auto", True, (object(), {})),  # ATOM_DSV41_MHC_ROWS=0
+        ("1", "triton", True, (object(), {})),  # forces Triton, gfx942 included
+        ("1", "auto", False, (object(), {})),  # not gfx942
+        ("1", "auto", True, None),  # hipcc failed: the backend decides
     ],
 )
-def test_rows_seam_applies(change, expected, monkeypatch, mhc):
-    """applies() with the arch probe and the hipcc build stubbed."""
+def test_rows_seam_off(env, backend, arch_ok, kernels, monkeypatch, mhc):
+    """The switches, the arch and a failed build each keep the backend."""
     rows_mod = mhc.mhc_rows_gfx942
-    monkeypatch.setenv("ATOM_DSV41_MHC_ROWS", change.get("env", "1"))
-    monkeypatch.setenv("ATOM_DSV41_MHC_BACKEND", change.get("backend", "auto"))
-    monkeypatch.setattr(rows_mod, "_arch_ok", lambda: True)
-    kernels = change.get("kernels", (object(), {}))
+    monkeypatch.setenv("ATOM_DSV41_MHC_ROWS", env)
+    monkeypatch.setenv("ATOM_DSV41_MHC_BACKEND", backend)
+    monkeypatch.setattr(rows_mod, "_arch_ok", lambda: arch_ok)
     monkeypatch.setattr(rows_mod, "_kernels", lambda device: kernels)
-    case = _applies_case(change.get("rows", ROWS_MIN), change.get("hidden", 512))
-    for key in ("w_preshuffle_bf16", "fuse_quant", "sublayer_output"):
-        if key in change:
-            case[key] = change[key]
-    if "fn_dtype" in change:
-        case["hc_fn"] = case["hc_fn"].to(change["fn_dtype"])
-    assert rows_mod.applies(**case) is expected
+    assert rows_mod.applies(**_applies_case()) is False
+
+
+def test_decode_rows_read_no_env(monkeypatch, mhc):
+    """A decode-size seam is refused on its shape, before any env read."""
+    rows_mod = mhc.mhc_rows_gfx942
+
+    class NoEnv:
+        def __getattr__(self, name):
+            raise AssertionError(f"read {name}")
+
+    monkeypatch.setattr(rows_mod, "envs", NoEnv())
+    assert rows_mod.applies(**_applies_case(rows=1)) is False
 
 
 def test_hilo_follows_in_place_weight_update(mhc):
@@ -147,145 +232,18 @@ def test_seam_takes_rows_path_when_it_applies(with_post, monkeypatch, request, m
     assert [tuple(t.shape) for t in out] == shapes
 
 
-def _gfx942_rows_ready():
-    if not torch.cuda.is_available():
-        return False
-    try:
-        from atom.model_ops.deepseek_v41 import mhc_rows_gfx942 as rows_mod
+def test_code_object_cache_is_private(tmp_path, monkeypatch):
+    """The code-object cache is a per-user directory under the temp dir, made
+    0700; one that others can write to is refused rather than loaded from."""
+    import os
+    import stat
 
-        return (
-            rows_mod._arch_ok()
-            and rows_mod._kernels(torch.cuda.current_device()) is not None
-        )
-    except ImportError:
-        return False
+    from atom.model_ops import hip_gfx942
 
-
-@pytest.mark.skipif(not _gfx942_rows_ready(), reason="gfx942 rows seam kernels")
-@pytest.mark.parametrize("with_post", [True, False])
-@pytest.mark.parametrize("rows", [ROWS_MIN, 12288])  # both GEMM orientations
-def test_rows_seam_matches_triton_seam(rows, with_post, monkeypatch, request):
-    """The rows seam against the Triton seam at the model's hidden size. Same
-    math in another order, so BF16 outputs may differ by an ULP, the gates
-    barely."""
-    from atom.model_ops.deepseek_v41 import mhc_pre_delayed as mhc
-
-    request.addfinalizer(mhc.use_asm_seam.cache_clear)
-    args, post_kw = _gpu_case(rows, with_post, "cuda")
-    residual, fn, norm_weight = args[0], args[2], args[5]
-
-    monkeypatch.setenv("ATOM_DSV41_MHC_ROWS", "1")
-    monkeypatch.setenv("ATOM_DSV41_MHC_BACKEND", "auto")
-    assert mhc.mhc_rows_gfx942.applies(
-        residual, fn, norm_weight, post_kw.get("sublayer_output"), False, False
-    )
-    got = mhc.v41_mhc_pre_delayed(*args, **_common(), **post_kw)
-    monkeypatch.setenv("ATOM_DSV41_MHC_BACKEND", "triton")
-    mhc.use_asm_seam.cache_clear()
-    assert not mhc.mhc_rows_gfx942.applies(
-        residual, fn, norm_weight, post_kw.get("sublayer_output"), False, False
-    )
-    want = mhc.v41_mhc_pre_delayed(*args, **_common(), **post_kw)
-    _assert_seams_close(got, want, with_post)
-
-
-@pytest.mark.skipif(not _gfx942_rows_ready(), reason="gfx942 rows seam kernels")
-@pytest.mark.parametrize("graph", [False, True])
-def test_rows_seam_follows_in_place_weight_update(graph, monkeypatch, request):
-    """hc_fn rewritten through .data.copy_(), as the weight loader and
-    WeightUpdater do: the next call, or the next replay of a graph captured
-    before the update, uses the new weights."""
-    from atom.model_ops.deepseek_v41 import mhc_pre_delayed as mhc
-
-    request.addfinalizer(mhc.use_asm_seam.cache_clear)
-    args, post_kw = _gpu_case(ROWS_MIN, True, "cuda")
-    fn = torch.nn.Parameter(args[2], requires_grad=False)
-    args = (*args[:2], fn, *args[3:])
-    monkeypatch.setenv("ATOM_DSV41_MHC_ROWS", "1")
-    monkeypatch.setenv("ATOM_DSV41_MHC_BACKEND", "auto")
-    mhc.use_asm_seam.cache_clear()
-    assert mhc.mhc_rows_gfx942.applies(
-        args[0], fn, args[5], post_kw["sublayer_output"], False, False
-    )
-
-    def seam():
-        return mhc.v41_mhc_pre_delayed(*args, **_common(), **post_kw)
-
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        got = seam()  # warm-up, and the old weights' result
-    torch.cuda.current_stream().wait_stream(stream)
-    if graph:
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g, stream=stream):
-            got = seam()
-    fn.data.copy_(torch.randn_like(fn) * 0.01)
-    if graph:
-        g.replay()
-    else:
-        got = seam()
-    torch.cuda.synchronize()
-
-    monkeypatch.setenv("ATOM_DSV41_MHC_BACKEND", "triton")
-    mhc.use_asm_seam.cache_clear()
-    _assert_seams_close(got, seam(), True)
-
-
-@pytest.mark.skipif(
-    not _gfx942_rows_ready() or torch.cuda.device_count() < 2,
-    reason="two gfx942 GPUs",
-)
-def test_rows_seam_on_two_devices_in_one_process(monkeypatch, request):
-    """Each device launches its own module handles, whichever device is
-    current: the seam on cuda:1 runs while cuda:0 is current."""
-    from atom.model_ops.deepseek_v41 import mhc_pre_delayed as mhc
-
-    request.addfinalizer(mhc.use_asm_seam.cache_clear)
-    monkeypatch.setenv("ATOM_DSV41_MHC_ROWS", "1")
-    torch.cuda.set_device(0)
-    for dev in ("cuda:0", "cuda:1"):
-        args, post_kw = _gpu_case(ROWS_MIN, True, dev)
-        monkeypatch.setenv("ATOM_DSV41_MHC_BACKEND", "auto")
-        mhc.use_asm_seam.cache_clear()
-        assert mhc.mhc_rows_gfx942.applies(
-            args[0], args[2], args[5], post_kw["sublayer_output"], False, False
-        )
-        got = mhc.v41_mhc_pre_delayed(*args, **_common(), **post_kw)
-        monkeypatch.setenv("ATOM_DSV41_MHC_BACKEND", "triton")
-        mhc.use_asm_seam.cache_clear()
-        with torch.cuda.device(dev):
-            want = mhc.v41_mhc_pre_delayed(*args, **_common(), **post_kw)
-        _assert_seams_close(got, want, True)
-
-
-def _gpu_case(rows, with_post, dev):
-    """Seam inputs at the model's hidden size: (args, post keyword args)."""
-    torch.manual_seed(7)
-    hidden = 5120
-    residual = torch.randn(1, rows, HC, hidden, device=dev).bfloat16()
-    pre = torch.softmax(torch.randn(1, rows, HC, device=dev), -1)
-    fn = torch.randn(MIX, HC * hidden, device=dev) * 0.01
-    scale = torch.rand(3, device=dev) + 0.5
-    base = torch.randn(MIX, device=dev) * 0.2
-    norm_weight = (1 + 0.1 * torch.randn(hidden, device=dev)).bfloat16()
-    post_kw = (
-        {
-            "sublayer_output": torch.randn(1, rows, hidden, device=dev).bfloat16(),
-            "post_mix": torch.rand(1, rows, HC, device=dev) * 2,
-            "combination": torch.softmax(torch.randn(1, rows, HC, HC, device=dev), -1),
-        }
-        if with_post
-        else {}
-    )
-    return (residual, pre, fn, scale, base, norm_weight), post_kw
-
-
-def _assert_seams_close(got, want, with_post):
-    """Same math in another order, so BF16 outputs may differ by an ULP, the
-    gates barely."""
-    n_bf16 = 2 if with_post else 1  # new residual (with a post) and normed
-    for g, w in zip(got[:n_bf16], want[:n_bf16]):
-        torch.testing.assert_close(g, w, rtol=2**-7, atol=2**-7)
-    for g, w in zip(got[n_bf16:], want[n_bf16:]):
-        torch.testing.assert_close(g, w, rtol=1e-3, atol=1e-4)
+    monkeypatch.setattr(hip_gfx942.tempfile, "gettempdir", lambda: str(tmp_path))
+    path = hip_gfx942._cache_dir()
+    assert path == str(tmp_path / f"atom_hip_cache_{os.getuid()}")
+    assert stat.S_IMODE(os.stat(path).st_mode) & 0o077 == 0
+    os.chmod(path, 0o777)
+    with pytest.raises(OSError):
+        hip_gfx942._cache_dir()
