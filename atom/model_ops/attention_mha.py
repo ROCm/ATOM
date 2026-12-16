@@ -1707,7 +1707,8 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         if (
             self.indexer_cp_group is None
             or self.num_idx_heads != 4
-            or self.index_shard[1] != 1
+            # a sharded index cache (not on this branch) is not the launch's layout
+            or getattr(self, "index_shard", (0, 1))[1] != 1
         ):
             return None
         try:
@@ -1717,6 +1718,10 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         sm = self._sparse_metadata(get_forward_context())
         decode_md = getattr(sm, "decode", None)
         if decode_md is None or getattr(sm, "prefill", None) is not None:
+            return None
+        if getattr(sm, "index_local", False):
+            # a step that scores its own head only (indexer CP gated by context
+            # length): the launch computes the CP scores, so production's chain runs
             return None
         seq_lens, block_table = decode_md.seq_lens, decode_md.block_table
         if (
@@ -1752,6 +1757,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         mailbox = candidate_mailbox()
         if (
             mailbox is None
+            # the launch speaks the mailbox protocol that counts its bounded waits
+            # (`timeouts`); another mailbox keeps the exchange launch of its own
+            or not hasattr(mailbox, "timeouts")
             or not self.kv_nvfp4
             or not mailbox.fits(num_tokens, self.topk)
         ):
