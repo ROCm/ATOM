@@ -184,6 +184,8 @@ def _dict(node, key):
 
 def _unending_recursion(schema, budget):
     """Where ``check_schema_terminates`` refuses ``schema``, or None."""
+    if budget[0] < 0:
+        return None  # the request's budget is spent: not even read; admitted
     targets, pending, seen = {}, [schema], set()
     while pending:  # every local $ref at a schema position, and its target
         node = pending.pop()
@@ -276,10 +278,9 @@ def _finite_instance(node, done, memo, targets, finite):
         return True
     if not isinstance(kinds, list):
         # walle reads a typeless shape as its type (object first); here each
-        # shape is an alternative, so one that ends is enough. (`required`
-        # without `properties` names nothing to end.)
+        # shape is an alternative, so one that ends is enough.
         shapes = (
-            ("object", ("properties", "additionalProperties")),
+            ("object", ("properties", "required", "additionalProperties")),
             ("array", ("items", "prefixItems", "minItems", "maxItems")),
         )
         kinds = [kind for kind, keys in shapes if any(k in node for k in keys)]

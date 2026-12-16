@@ -1052,6 +1052,9 @@ _ENDING = {
     "typeless_items_shape_ends_an_object_loop": _needs(
         {"L": {**_obj(["n"], typed=False, n=_ref("L")), "items": _STR}}, _ref("L")
     ),
+    "typeless_required_shape_ends_an_array_loop": _needs(
+        {"L": {"required": ["x"], "minItems": 1, "items": _ref("L")}}, _ref("L")
+    ),
     "typeless_min_items_shape_ends_an_object_loop": _needs(
         {"L": {**_obj(["n"], typed=False, n=_ref("L")), "minItems": 1}}, _ref("L")
     ),
@@ -1192,6 +1195,20 @@ class TestToolParametersWithUnendingRecursion:
         ]
         with pytest.raises(ValueError, match=r"^tools\[4\]"):
             validate_tool_list(tools)
+
+    def test_a_spent_budget_reads_no_further_schema(self):
+        class Unread(dict):
+            def get(self, *args):
+                raise AssertionError("read after the request's budget was spent")
+
+            __getitem__ = __contains__ = get
+
+        tools = self._tools(self._past_the_budget())
+        unread = Unread({"$ref": "#"})
+        tools.append(
+            {"type": "function", "function": {"name": "u", "parameters": unread}}
+        )
+        validate_tool_list(tools)
 
     def test_too_large_to_decide_is_admitted_at_a_bounded_cost(self):
         validate_tool_list(self._tools(self._past_the_budget()))
