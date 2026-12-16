@@ -34,6 +34,8 @@ from aiter import dtypes
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from atom.model_ops.blockscale_kernels.quantization import AMAX_FLOOR_VALUE
+
 
 @gluon.jit
 def _rmsnorm_gated_e8m0_kernel(
@@ -52,6 +54,7 @@ def _rmsnorm_gated_e8m0_kernel(
     stride_s_head,
     HEADS: gl.constexpr,
     FP8_MAX: gl.constexpr,
+    AMAX_FLOOR: gl.constexpr,
     NUM_XCDS: gl.constexpr,
 ):
     layout: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [1, 1], [1, 0])
@@ -88,10 +91,10 @@ def _rmsnorm_gated_e8m0_kernel(
     y = bits.to(gl.float32, bitcast=True).to(x_ptr.dtype.element_ty).to(gl.float32)
 
     # blockscale_kernels.quantization.fp8_e8m0_group_scale, which Gluon cannot
-    # call: RoundUp of max(amax, 1e-10) / FP8_MAX capped at 254, and a multiply
+    # call: RoundUp of max(amax, AMAX_FLOOR) / FP8_MAX capped at 254, and a multiply
     # by 2**(127 - code) (code 254: the subnormal 2**-127). No clamp: an Inf
     # stays Inf and casts to NaN of its sign, as aiter's convert does.
-    amax = gl.maximum(gl.max(gl.max(gl.abs(y), axis=1), axis=0), 1e-10)
+    amax = gl.maximum(gl.max(gl.max(gl.abs(y), axis=1), axis=0), AMAX_FLOOR)
     bits = (amax * (1.0 / FP8_MAX)).to(gl.uint32, bitcast=True)
     code = gl.minimum((bits >> 23) + ((bits & 0x7FFFFF) != 0).to(gl.uint32), 254)
     mult = ((254 - code) << 23) + (code == 254).to(gl.uint32) * 0x400000
@@ -142,6 +145,7 @@ def rmsnorm_gated_e8m0(
             t if col_major else 1,
             HEADS=heads,
             FP8_MAX=float(torch.finfo(quant_dtype).max),
+            AMAX_FLOOR=AMAX_FLOOR_VALUE,
             NUM_XCDS=_num_xcds(),
             num_warps=1,
         )
