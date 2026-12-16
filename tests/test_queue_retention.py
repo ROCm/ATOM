@@ -57,6 +57,15 @@ def drain(pool: BlockPool) -> list[int]:
     return order
 
 
+def spend(pool: BlockPool) -> list[int]:
+    """Block ids in the order the pool spends them."""
+    order = []
+    while pool.num_free:
+        order.append(pool.pop())
+        pool.allocate(order[-1])
+    return order
+
+
 class TestPoolOrder:
     def test_off_is_plain_lru(self):
         pool = RetainingBlockPool(num_blocks=4)
@@ -96,6 +105,46 @@ class TestPoolOrder:
         assert pool.num_free == 3
         assert pool.num_reusable_free == 3
         assert drain(pool) == [50, 51, 7]
+
+    @pytest.mark.parametrize("route", ["free", "free_many", "set_aside"])
+    def test_a_dead_copy_is_spent_before_unclaimed_content(self, route):
+        """`hash_blocks` publishes without dedup, so the index ends on the
+        second copy and the first is dead: claimed or not, no hit can reach
+        it. It is never set aside: it goes in LRU order, as on main, and
+        the checkpoint store weighs it as unclaimed (`next_reusable_rank`)."""
+        pool = RetainingBlockPool(num_blocks=3)
+        copies = []
+        for _ in range(2):
+            copies.append(pool.pop())
+            pool.allocate(copies[-1])
+            pool.publish(copies[-1], 7, toks(7))
+        dead, indexed = copies
+        assert pool.lookup(7) == indexed
+        if route != "set_aside":
+            pool.set_retention({7: 0})
+        if route == "free_many":
+            pool.free_many(copies)
+        else:
+            for block_id in copies:
+                pool.free(block_id)
+        if route == "set_aside":  # both reached the cached half unclaimed
+            pool.set_retention({7: 0})
+        assert pool.next_reusable_rank() is None
+        other = cached_block(pool, 50)  # unclaimed, released after both
+        assert spend(pool) == [dead, other, indexed]
+
+    def test_a_set_aside_copy_the_index_moves_off_is_spent_first(self):
+        """A recompute whose walk stopped short republishes a hash whose
+        copy is set aside: that copy is dead now, and leaves its bucket."""
+        pool = RetainingBlockPool(num_blocks=3)
+        pool.set_retention({7: 0})
+        old = cached_block(pool, 7)  # straight into the bucket
+        new = pool.pop()
+        pool.allocate(new)
+        pool.publish(new, 7, toks(7))
+        other = cached_block(pool, 50)
+        pool.free(new)  # the indexed copy: into the bucket
+        assert spend(pool) == [old, other, new]
 
     def test_rerank_and_release(self):
         pool = RetainingBlockPool(num_blocks=4)
@@ -440,6 +489,32 @@ class TestBlockManager:
         big = seq_factory(list(range(100, 132)))  # exactly the whole pool
         assert bm.can_allocate(big) >= 0
 
+    def test_a_loaded_duplicate_is_not_set_aside(self, seq_factory):
+        """A tier load whose blocks are already indexed annotates its copies
+        with `Block.update` alone (`publish_loaded_prefix`, the LMCache MP
+        path): freed under a claim, they go in LRU order, not into a bucket
+        behind live content."""
+        bm = prefix_bm(num_blocks=8)
+        prompt = list(range(1, 10))  # 2 full blocks of 4
+        canonical = seq_factory(prompt)
+        bm.allocate(canonical)
+        bm.hash_blocks(canonical, canonical.num_tokens)
+        loaded = seq_factory(prompt)
+        bm.allocate(loaded)  # fresh blocks, as a load past the HBM hit gets
+        assert bm.publish_loaded_prefix(loaded, start_token=0, end_token=8) == 8
+        dups, canon = list(loaded.block_table[:2]), list(canonical.block_table[:2])
+        assert [bm.kv.lookup(bm.kv.block(b).hash) for b in dups] == canon
+        WaitingRetention(bm).set_heads([seq_factory(prompt)])
+        bm.deallocate(loaded)
+        bm.deallocate(canonical)
+        other = seq_factory([50, 51, 52, 53, 54])
+        bm.allocate(other)
+        bm.hash_blocks(other, other.num_tokens)
+        unclaimed = other.block_table[0]
+        bm.deallocate(other)  # released last
+        pos = {b: i for i, b in enumerate(spend(bm.kv))}
+        assert max(pos[b] for b in dups) < pos[unclaimed] < min(pos[b] for b in canon)
+
 
 class TestScheduler:
     def _sched(self, monkeypatch, on: bool):
@@ -530,14 +605,14 @@ def claimants(ret) -> dict[float, int]:
 
 def peek_release(pool: BlockPool) -> float | None:
     """`next_reusable_release` without setting anything aside: the first live
-    unclaimed block of the cached halves, else the first block of the highest
-    claim once the claimed ones in front were set aside."""
+    unclaimed block (or dead copy) of the cached halves, else the first block
+    of the highest claim once the claimed ones in front were set aside."""
     claim, first = pool.retention, {}
     for order in (pool._cached, pool._protected):
         for block_id, released in order.items():
             h = pool.block(block_id).hash
             if block_id in pool._free and h != -1:
-                if h not in claim:
+                if h not in claim or pool.lookup(h) != block_id:
                     return released
                 first.setdefault(claim[h], released)
     for key, bucket in pool._retained.items():
@@ -564,7 +639,8 @@ def pool_state(ret) -> tuple:
 
 def check_aside(pool: BlockPool) -> None:
     """Set-aside bookkeeping: every bucket in set-aside order under its hash's
-    claim, and the number and hash maps naming exactly the set-aside blocks."""
+    claim, each block the copy indexed, and the number and hash maps naming
+    exactly the set-aside blocks."""
     key_of, no_of = pool._retained_rank_of, pool._aside_no
     for key, bucket in pool._retained.items():
         assert bucket
@@ -572,13 +648,14 @@ def check_aside(pool: BlockPool) -> None:
         assert numbers == sorted(numbers)
         for b in bucket:
             assert key_of[b] == key == pool.retention[pool.block(b).hash]
+            assert pool.lookup(pool.block(b).hash) == b
             assert (
                 b in pool._free and b not in pool._cached and b not in pool._protected
             )
     listed = [b for ids in pool._aside_of_hash.values() for b in ids]
     assert sorted(listed) == sorted(key_of) == sorted(no_of)
     for h, ids in pool._aside_of_hash.items():
-        assert all(pool.block(b).hash == h for b in ids)
+        assert [pool.block(b).hash for b in ids] == [h]
 
 
 class TestIncrementalRetention:

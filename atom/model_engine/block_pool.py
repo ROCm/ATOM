@@ -847,13 +847,20 @@ class RetainingBlockPool(BlockPool):
 
     `set_retention` (off while empty) maps content hash -> claim key of the
     waiting request expected to claim it, keys growing along the queue
-    (`WaitingRetention.set_heads`). A free cached block under such a hash is
-    set aside into `_retained[key]` when the cached half reaches it, and is
-    spent only once `_cached` and `_protected` hold nothing else: highest key
-    (the request served last) first; within a claim, set aside first, spent
-    first. Nothing is pinned -- a retained block is still free -- so fit
-    checks and `num_free` do not change, only which content goes first. A
-    bucket keeps each block's release time, as `_cached` does.
+    (`WaitingRetention.set_heads`). A free cached block under such a hash, if
+    it is the copy the index points at, is set aside into `_retained[key]`
+    when the cached half reaches it, and is spent only once `_cached` and
+    `_protected` hold nothing else: highest key (the request served last)
+    first; within a claim, set aside first, spent first. Nothing is pinned --
+    a retained block is still free -- so fit checks and `num_free` do not
+    change, only which content goes first. A bucket keeps each block's
+    release time, as `_cached` does.
+
+    A copy of a hash the index does not point at (`hash_blocks` publishes
+    without dedup, a loaded prefix annotates its duplicate with `Block.update`)
+    is dead: no hit can claim it, so it is never set aside. Freed, it takes the
+    plain path; set aside when the index moves off it (`publish`), it goes to
+    the front of `_cached`. So a bucket holds one block per hash.
     """
 
     def __init__(self, *args, **kwargs):
@@ -863,7 +870,7 @@ class RetainingBlockPool(BlockPool):
         self._retained_rank_of: dict[int, float] = {}
         # Each retained block's set-aside number (a bucket is in this order,
         # so where a block lands does not depend on the order claims changed
-        # in), and the retained blocks under each hash, so a changed claim
+        # in), and the retained block under each hash, so a changed claim
         # moves its own blocks without a scan. A block's hash cannot change
         # while it is set aside: only a held block is published.
         self._aside_no: dict[int, int] = {}
@@ -911,6 +918,15 @@ class RetainingBlockPool(BlockPool):
         if self._retained_rank_of:
             self._drop_retained(block_id)
 
+    def publish(self, block_id: int, h: int, token_ids: array.array | bytes) -> None:
+        """`BlockPool.publish`; a set-aside copy of `h` the index moves off is
+        dead, and goes to the front of `_cached` (spent first)."""
+        super().publish(block_id, h, token_ids)
+        aside = self._aside_of_hash.get(h)
+        if aside:  # the published block is held, so this is the old copy
+            (dead,) = aside
+            self._put_front(dead, self._drop_retained(dead))
+
     def _take_free(self) -> int:
         """`BlockPool._take_free`, repeated with the set-aside added: a claimed
         block the cached halves reach goes to its bucket, and the buckets are
@@ -949,7 +965,8 @@ class RetainingBlockPool(BlockPool):
 
     def free(self, block_id: int) -> None:
         """`BlockPool.free`, except that the last share of a block a waiting
-        request claims goes straight into its bucket."""
+        request claims, the copy indexed under its hash, goes straight into
+        its bucket."""
         block = self.blocks[block_id]
         retain = self._retain_rank
         if (
@@ -957,6 +974,7 @@ class RetainingBlockPool(BlockPool):
             and block.ref_count == 1
             and block.hash != -1
             and block.hash in retain
+            and self._hash_to_block_id.get(block.hash) == block_id
             and block_id not in self._raw_unit_owner
         ):
             block.ref_count = 0
@@ -969,8 +987,10 @@ class RetainingBlockPool(BlockPool):
 
     def free_many(self, block_ids: Iterable[int]) -> None:
         """`BlockPool.free_many`, repeated with one more test: a block a
-        waiting request claims goes through `free`, into its bucket."""
+        waiting request claims, the copy indexed, goes through `free`, into
+        its bucket."""
         blocks, reused, free = self.blocks, self._reused, self.free
+        indexed = self._hash_to_block_id.get
         slru = self.cache_policy == "slru"
         unuse, add_free = self._used.remove, self._free.add
         cached = self._cached
@@ -985,7 +1005,11 @@ class RetainingBlockPool(BlockPool):
                     block.ref_count != 1
                     or block.hash == -1
                     or (slru and block_id in reused)
-                    or (retain and block.hash in retain)
+                    or (
+                        retain
+                        and block.hash in retain
+                        and indexed(block.hash) == block_id
+                    )
                 ):
                     free(block_id)
                     continue
@@ -1110,9 +1134,11 @@ class RetainingBlockPool(BlockPool):
                 container.discard(block_id)
 
     def _set_aside(self, block_id: int, released: float) -> bool:
-        """Move a free cached block the queue claims into its claim's bucket."""
-        key = self._retain_rank.get(self.blocks[block_id].hash)
-        if key is None:
+        """Move a free cached block the queue claims, the copy indexed, into
+        its claim's bucket."""
+        h = self.blocks[block_id].hash
+        key = self._retain_rank.get(h)
+        if key is None or self._hash_to_block_id.get(h) != block_id:
             return False
         self._put_retained(block_id, key, released)
         return True
@@ -1145,7 +1171,7 @@ class RetainingBlockPool(BlockPool):
         del self._aside_no[block_id]
         h = self.blocks[block_id].hash
         ids = self._aside_of_hash[h]
-        ids.remove(block_id)  # one id in the usual case: the one indexed
+        ids.remove(block_id)  # exactly one: the copy indexed
         if not ids:
             del self._aside_of_hash[h]
 
