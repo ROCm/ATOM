@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Chat image input: what a client may send, and how the server loads it."""
 
@@ -20,6 +21,7 @@ import zlib
 
 import pytest
 from fastapi import HTTPException
+from wait_helpers import WAIT_S, wait_until
 
 from atom.entrypoints.openai import api_server, images
 from atom.entrypoints.openai.protocol import ChatCompletionRequest, ChatMessage
@@ -372,6 +374,52 @@ def _redirect(location):
     return write
 
 
+_DRIP_S = 0.2
+
+
+def _drip(head, drop):
+    """`head`, then `drop` every `_DRIP_S` for at least `WAIT_S`: far past any
+    download deadline a test sets, however loaded the host. A timeout each
+    byte resets never fires on it, so only the whole download's deadline
+    ends it before the drip does: the event says the client cut it short.
+
+    Not the elapsed time: the download names any failure past its deadline
+    a timeout, so the message alone cannot tell the two apart."""
+    cut = threading.Event()
+
+    def write(handler):
+        try:
+            handler.wfile.write(head)
+            for _ in range(int(WAIT_S / _DRIP_S)):
+                handler.wfile.write(drop)
+                handler.wfile.flush()
+                time.sleep(_DRIP_S)
+        except OSError:
+            cut.set()  # the client gave up, as it should
+
+    return write, cut
+
+
+class _TimeoutRecorder(socket.socket):
+    """A socket that keeps each timeout it is given: the last one before the
+    TLS handshake is the time the handshake gets."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.timeouts = []
+
+    @classmethod
+    def connected(cls, address, timeout):
+        sock = cls(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect(address)
+        return sock
+
+    def settimeout(self, value):
+        self.timeouts.append(value)
+        super().settimeout(value)
+
+
 def _self_signed(cert_pem, key_pem):
     """A certificate for `public.test`, made for the test: with the openssl
     command, or `cryptography` where there is no such command."""
@@ -536,26 +584,28 @@ def test_no_proxy_is_used(server, names, monkeypatch):
 
 
 def test_a_url_stops_at_32_mib_while_it_streams(server, names, monkeypatch):
-    """Not once it is all in memory: here a body that never ends."""
+    """Not once it is all in memory: here a body 64 times the limit."""
     routes, port = server
+    cut = threading.Event()
 
-    def endless(handler):
+    def big(handler):
+        # Far past what the sockets buffer: only a client that stops reading
+        # leaves it unwritten. One that reads it all and checks the size at
+        # the end raises the same error, so the message cannot tell them apart.
         try:
             handler.wfile.write(b"HTTP/1.0 200 OK\r\n\r\n")
-            for _ in range(200):
+            for _ in range(64 * 16):
                 handler.wfile.write(b"x" * 65536)
-                handler.wfile.flush()
-                time.sleep(0.02)
+            handler.wfile.flush()
         except OSError:
-            pass  # the client gave up, as it should
+            cut.set()  # the client gave up, as it should
 
-    routes["/big.png"] = endless
+    routes["/big.png"] = big
     monkeypatch.setattr(images, "MAX_IMAGE_BYTES", 1 << 20)
-    monkeypatch.setattr(images, "DOWNLOAD_SECONDS", 2)
-    started = time.monotonic()
+    monkeypatch.setattr(images, "DOWNLOAD_SECONDS", WAIT_S)
     with pytest.raises(ValueError, match="an image is at most"):
         _load(_image(f"http://public.test:{port}/big.png"))
-    assert time.monotonic() - started < 1.5
+    wait_until(cut.is_set, "the download to cut the body short")
 
 
 @pytest.mark.parametrize("phase", ["headers", "chunk size", "body"])
@@ -563,59 +613,34 @@ def test_one_deadline_holds_the_whole_download(server, names, monkeypatch, phase
     """A server dripping bytes holds no phase past it: each byte would reset
     a socket's own timeout."""
     routes, port = server
+    # One header line, growing: a new line each drop would pass http.client's
+    # limit of 100 headers and end the drip before any deadline.
     head = {
-        "headers": b"HTTP/1.1 200 OK\r\n",
+        "headers": b"HTTP/1.1 200 OK\r\nX-Slow: ",
         "chunk size": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
         "body": b"HTTP/1.0 200 OK\r\n\r\n",
     }[phase]
-    drop = (
-        b"X-Slow: 1\r\n"
-        if phase == "headers"
-        else b"0" if phase == "chunk size" else b"x"
-    )
+    drop = b"1" if phase == "headers" else b"0" if phase == "chunk size" else b"x"
 
-    def drip(handler):
-        try:
-            handler.wfile.write(head)
-            for _ in range(20):
-                handler.wfile.write(drop)
-                handler.wfile.flush()
-                time.sleep(0.2)
-        except OSError:
-            pass  # the client gave up, as it should
-
-    routes["/slow.png"] = drip
+    routes["/slow.png"], cut = _drip(head, drop)
     monkeypatch.setattr(images, "DOWNLOAD_SECONDS", 1)
-    started = time.monotonic()
     with pytest.raises(ValueError, match="within 1 s"):
         _load(_image(f"http://public.test:{port}/slow.png"))
-    assert time.monotonic() - started < 3
+    wait_until(cut.is_set, "the download to cut the drip short")
 
 
 def test_the_deadline_holds_over_tls(tls_server, names, monkeypatch):
     """The timer shuts the TLS socket itself: wrapping detached the plain one,
     and each byte would reset the socket's own timeout."""
     routes, port = tls_server
-
-    def drip(handler):
-        try:
-            handler.wfile.write(b"HTTP/1.0 200 OK\r\n\r\n")
-            for _ in range(20):
-                handler.wfile.write(b"x")
-                handler.wfile.flush()
-                time.sleep(0.2)
-        except OSError:
-            pass  # the client gave up, as it should
-
-    routes["/slow.png"] = drip
+    routes["/slow.png"], cut = _drip(b"HTTP/1.0 200 OK\r\n\r\n", b"x")
     routes["/a.png"] = _serve(_encoded())
     [image] = _load(_image(f"https://public.test:{port}/a.png"))  # TLS works
     assert image.size == (4, 3)
     monkeypatch.setattr(images, "DOWNLOAD_SECONDS", 1)
-    started = time.monotonic()
     with pytest.raises(ValueError, match="within 1 s"):
         _load(_image(f"https://public.test:{port}/slow.png"))
-    assert time.monotonic() - started < 3
+    wait_until(cut.is_set, "the download to cut the drip short")
 
 
 def test_a_redirects_body_is_not_read(server, names, monkeypatch):
@@ -627,7 +652,7 @@ def test_a_redirects_body_is_not_read(server, names, monkeypatch):
     def endless(handler):
         try:
             handler.wfile.write(b"HTTP/1.0 302 Found\r\nLocation: /a.png\r\n\r\n")
-            for _ in range(200):
+            while True:
                 handler.wfile.write(b"x" * 65536)
                 handler.wfile.flush()
                 time.sleep(0.02)
@@ -635,10 +660,11 @@ def test_a_redirects_body_is_not_read(server, names, monkeypatch):
             pass  # the client moved on, as it should
 
     routes["/endless"] = endless
-    monkeypatch.setattr(images, "DOWNLOAD_SECONDS", 2)
-    started = time.monotonic()
+    # A download reading the redirect's body never follows it: the deadline
+    # ends it, and no image loads.
+    monkeypatch.setattr(images, "DOWNLOAD_SECONDS", WAIT_S)
     [image] = _load(_image(f"http://public.test:{port}/endless"))
-    assert image.size == (4, 3) and time.monotonic() - started < 1.5
+    assert image.size == (4, 3)
 
 
 def test_a_slow_connect_leaves_the_tls_handshake_only_what_is_left(names, monkeypatch):
@@ -646,21 +672,22 @@ def test_a_slow_connect_leaves_the_tls_handshake_only_what_is_left(names, monkey
     time left, not the whole deadline again."""
     silent = socket.create_server(("127.0.0.1", 0))  # accepts, never answers
     port = silent.getsockname()[1]
-    connect = socket.create_connection
+    connected = []
 
-    def slow_connect(*args, **kwargs):
+    def slow_connect(address, timeout, *_args):
         time.sleep(1.5)
-        return connect(*args, **kwargs)
+        connected.append(_TimeoutRecorder.connected(address, timeout))
+        return connected[-1]
 
     monkeypatch.setattr(images.socket, "create_connection", slow_connect)
     monkeypatch.setattr(images, "DOWNLOAD_SECONDS", 2)
-    started = time.monotonic()
     try:
         with pytest.raises(ValueError, match="within 2 s"):
             _load(_image(f"https://public.test:{port}/a.png"))
     finally:
         silent.close()
-    assert time.monotonic() - started < 2.8
+    [sock] = connected
+    assert sock.timeouts[-1] <= 2 - 1.5
 
 
 def test_private_urls_by_default_and_when_allowed(server, monkeypatch):
@@ -720,14 +747,21 @@ def test_a_proxy_tunnel_leaves_the_handshake_only_what_is_left(server, monkeypat
     monkeypatch.setenv("https_proxy", f"http://127.0.0.1:{port}")
     monkeypatch.setenv("ATOM_IMAGE_URL_ALLOW_PRIVATE", "1")
     monkeypatch.setattr(images, "DOWNLOAD_SECONDS", 2)
+    connected = []
+
+    def connect(address, timeout, *_args):
+        connected.append(_TimeoutRecorder.connected(address, timeout))
+        return connected[-1]
+
+    monkeypatch.setattr(images.socket, "create_connection", connect)
     images._trusting_opener.cache_clear()
-    started = time.monotonic()
     try:
         with pytest.raises(ValueError, match="within 2 s"):
             _load(_image("https://images.invalid/a.png"))
     finally:
         images._trusting_opener.cache_clear()
-    assert time.monotonic() - started < 2.8
+    [sock] = connected
+    assert sock.timeouts[-1] <= 2 - 1.5
 
 
 def test_allowed_urls_go_through_the_system_proxy(server, monkeypatch):

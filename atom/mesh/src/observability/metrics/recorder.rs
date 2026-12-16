@@ -438,8 +438,8 @@ impl MeshMetrics {
     }
 
     /// Record one session-affinity decision.
-    /// `result` is hit, new, rebind, or expired.
-    /// `scope` is regular, prefill, or decode, so the two PD tables stay separate.
+    /// `result` is hit, new, rebind, expired, inherit or rebalance.
+    /// `scope` is the pool, so the PD tables stay separate.
     pub fn record_session_affinity(result: &'static str, scope: &'static str) {
         counter!(
             names::SESSION_AFFINITY_TOTAL,
@@ -449,12 +449,12 @@ impl MeshMetrics {
         .increment(1);
     }
 
-    /// Set the number of bindings a session table holds.
-    pub fn set_session_affinity_entries(scope: &'static str, entries: usize) {
-        gauge!(names::SESSION_AFFINITY_ENTRIES, "scope" => scope).set(entries as f64);
+    /// Add a session table's change in bindings to its scope's total.
+    pub fn add_session_affinity_entries(scope: &'static str, delta: f64) {
+        gauge!(names::SESSION_AFFINITY_ENTRIES, "scope" => scope).increment(delta);
     }
 
-    /// Record bindings dropped because a session table was full.
+    /// Record bindings a sweep dropped because a session table was full.
     pub fn record_session_affinity_evictions(scope: &'static str, evicted: usize) {
         counter!(names::SESSION_AFFINITY_EVICTED_TOTAL, "scope" => scope).increment(evicted as u64);
     }
@@ -577,6 +577,16 @@ impl MeshMetrics {
         .set(count as f64);
     }
 
+    /// Set prompt tokens charged to a worker's decode until its response finishes.
+    pub fn set_worker_decode_kv_tokens(worker: &str, tokens: usize) {
+        let worker_interned = intern_string(worker);
+        gauge!(
+            names::WORKER_DECODE_KV_TOKENS,
+            "worker" => worker_interned
+        )
+        .set(tokens as f64);
+    }
+
     /// Set in-flight prefill tokens per worker.
     pub fn set_worker_prefill_tokens(worker: &str, tokens: usize) {
         let worker_interned = intern_string(worker);
@@ -668,6 +678,11 @@ impl MeshMetrics {
             "endpoint" => endpoint
         )
         .increment(1);
+    }
+
+    /// Record a request with media that fell back from E/P/D to PD.
+    pub fn record_encode_fallback(reason: &'static str) {
+        counter!(names::ENCODE_FALLBACKS_TOTAL, "reason" => reason).increment(1);
     }
 
     /// Record retries exhausted.
@@ -794,6 +809,7 @@ impl MeshMetrics {
         gauge!(names::WORKER_CB_CONSECUTIVE_SUCCESSES, "worker" => Arc::clone(&worker)).set(0.0);
         gauge!(names::WORKER_REQUESTS_ACTIVE, "worker" => Arc::clone(&worker)).set(0.0);
         gauge!(names::WORKER_PREFILL_TOKENS, "worker" => Arc::clone(&worker)).set(0.0);
+        gauge!(names::WORKER_DECODE_KV_TOKENS, "worker" => Arc::clone(&worker)).set(0.0);
 
         // Zero for these metrics have special valid meaning, so mark removed
         // workers with -1 until metrics-rs supports deleting label sets.

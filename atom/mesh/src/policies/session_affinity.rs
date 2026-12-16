@@ -1,11 +1,25 @@
 //! Session table around a load-balancing policy.
 //!
-//! The inner policy places a session's first request, reading the live session
-//! counts the table passes in when it needs them. Later requests stay on that worker until the idle TTL expires,
+//! The inner policy places a session's first request, reading the per-worker
+//! binding counts the table passes in when it needs them (an idle binding
+//! counts until the sweeper drops it). Later requests stay on that worker until the idle TTL expires,
 //! the worker is unusable or not a candidate (another DP rank under idx2idx), or
 //! a request of the session fails on its bound worker. Under ATOM PD idx2idx
 //! rank mapping, a failed prefill also releases the decode binding, although
 //! the decode was never sent.
+//!
+//! With [`SessionProfile::inherit_parent`], the inner policy does not place
+//! every first request: a new session whose `X-Dynamo-Parent-Session-ID` names
+//! a session bound to a usable candidate goes to that worker instead
+//! (`inherit`), so an agent's subagents reuse its prefix cache, unless that
+//! worker holds more session bindings than the fewest any usable candidate holds
+//! plus a slack of `max(1, 10% of the mean)`; then the inner policy places it
+//! as `new`.
+//!
+//! With a [`SessionProfile::prefill`] rebalance factor, an established session
+//! that was not inherited is also placed again (`rebalance`) when its worker's
+//! prefill load exceeds the least load among the workers it may move to times
+//! the factor, plus the slack.
 //!
 //! `hard` always returns the bound worker. `soft` does too, unless the
 //! composition's profile lets the inner policy move a session
@@ -14,22 +28,32 @@
 use std::{
     borrow::Cow,
     collections::HashMap,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
 use dashmap::{mapref::entry::Entry, DashMap};
 
-use super::{LoadBalancingPolicy, RouteDecision, SelectWorkerInfo};
+use super::{
+    dp_sticky::{prefill_load, prompt_tokens},
+    utils::PeriodicTask,
+    LoadBalancingPolicy, RouteDecision, SelectWorkerInfo,
+};
 use crate::{
-    config::{SessionAffinityConfig, SessionAffinityMode, SessionAffinityPool, SessionParentMode},
+    config::{
+        SessionAffinityMode, SessionAffinityPool, SessionKeys, SessionParentMode, SessionSettings,
+    },
     core::Worker,
     kv_index::PrefixMatchProvider,
     observability::metrics::{
         metrics_labels::{
-            AFFINITY_EXPIRED, AFFINITY_HIT, AFFINITY_NEW, AFFINITY_REBIND,
-            WORKER_CHANGE_RANK_MAPPING,
+            AFFINITY_EXPIRED, AFFINITY_HIT, AFFINITY_INHERIT, AFFINITY_NEW, AFFINITY_REBALANCE,
+            AFFINITY_REBIND, WORKER_CHANGE_RANK_MAPPING, WORKER_DECODE, WORKER_ENCODE,
+            WORKER_PREFILL, WORKER_REGULAR,
         },
         MeshMetrics,
     },
@@ -50,22 +74,26 @@ pub(crate) enum SessionAffinityScope {
     Regular,
     Prefill,
     Decode,
+    Encode,
 }
 
 impl SessionAffinityScope {
     fn as_str(self) -> &'static str {
         match self {
-            Self::Regular => "regular",
-            Self::Prefill => "prefill",
-            Self::Decode => "decode",
+            Self::Regular => WORKER_REGULAR,
+            Self::Prefill => WORKER_PREFILL,
+            Self::Decode => WORKER_DECODE,
+            Self::Encode => WORKER_ENCODE,
         }
     }
 
-    pub(crate) fn pool(self) -> SessionAffinityPool {
+    /// The pool `--session-affinity-pools` names for this scope; encode has none.
+    pub(crate) fn pool(self) -> Option<SessionAffinityPool> {
         match self {
-            Self::Regular => SessionAffinityPool::Regular,
-            Self::Prefill => SessionAffinityPool::Prefill,
-            Self::Decode => SessionAffinityPool::Decode,
+            Self::Regular => Some(SessionAffinityPool::Regular),
+            Self::Prefill => Some(SessionAffinityPool::Prefill),
+            Self::Decode => Some(SessionAffinityPool::Decode),
+            Self::Encode => None,
         }
     }
 }
@@ -98,6 +126,11 @@ struct StickyAssignment {
     /// Workers the session's requests failed on since its last hit. Placing
     /// it again leaves them out while another worker is healthy.
     avoid: Vec<WorkerIdentity>,
+    /// The session was placed on its parent session's worker.
+    inherited: bool,
+    /// Prompt tokens of the session's last request, when a prefill profile
+    /// sizes prompts.
+    prompt_tokens: Option<usize>,
 }
 
 /// What the table holds for a session when a request arrives.
@@ -116,6 +149,10 @@ enum Lookup {
 /// sweep.
 pub(crate) struct SessionTable {
     ttl: Duration,
+    scope: SessionAffinityScope,
+    /// Bindings this table last added to `mesh_session_affinity_entries`, which
+    /// sums the tables of a scope.
+    reported: AtomicUsize,
     assignments: DashMap<String, StickyAssignment>,
     /// Bindings each worker holds, kept with `assignments` so placing a session
     /// does not scan the table. An idle binding counts until a sweep drops it.
@@ -123,9 +160,11 @@ pub(crate) struct SessionTable {
 }
 
 impl SessionTable {
-    fn new(ttl: Duration) -> Self {
+    fn new(ttl: Duration, scope: SessionAffinityScope) -> Self {
         Self {
             ttl,
+            scope,
+            reported: AtomicUsize::new(0),
             assignments: DashMap::new(),
             counts: std::sync::Mutex::default(),
         }
@@ -166,10 +205,29 @@ impl SessionTable {
         Lookup::Hit(index)
     }
 
+    /// The usable worker index `key` is bound to, without touching the
+    /// binding: not idle for too long, no request failed since it was placed,
+    /// and its worker is among `workers` and usable.
+    fn bound_index(&self, key: &str, workers: &[Arc<dyn Worker>], now: Instant) -> Option<usize> {
+        let assignment = self.assignments.get(key)?;
+        if self.is_expired(&assignment, now) || assignment.failed {
+            return None;
+        }
+        available_index(workers, &assignment.worker)
+    }
+
     /// Bind `key` to `worker` as `result`. A rebound session keeps where its
     /// last request was sent, so the next dispatch can tell whether the worker
     /// changed.
-    fn bind(&self, key: &str, worker: WorkerIdentity, now: Instant, result: &'static str) {
+    fn bind(
+        &self,
+        key: &str,
+        worker: WorkerIdentity,
+        now: Instant,
+        result: &'static str,
+        inherited: bool,
+        prompt_tokens: Option<usize>,
+    ) {
         let reassigned = (result != AFFINITY_NEW).then_some(result);
         // The entry's shard lock is held while the count changes, so a sweep
         // cannot drop the binding in between.
@@ -185,6 +243,8 @@ impl SessionTable {
                 entry.last_access = now;
                 entry.reassigned = reassigned;
                 entry.failed = false;
+                entry.inherited = inherited;
+                entry.prompt_tokens = prompt_tokens;
             }
             Entry::Vacant(entry) => {
                 *self.counts().entry(worker.clone()).or_insert(0) += 1;
@@ -195,6 +255,8 @@ impl SessionTable {
                     reassigned,
                     failed: false,
                     avoid: Vec::new(),
+                    inherited,
+                    prompt_tokens,
                 });
             }
         }
@@ -223,14 +285,20 @@ impl SessionTable {
             .collect()
     }
 
-    /// Drop the bindings `remove` selects. Counts change after the shards are
-    /// released, so the count lock is never taken before a shard lock.
+    /// Drop the bindings `remove` selects. Removals are tallied per worker and
+    /// subtracted after the shards are released, so the count lock is never
+    /// taken before a shard lock and is held for one update per worker.
     fn remove_where(&self, mut remove: impl FnMut(&String, &StickyAssignment) -> bool) {
-        let mut removed = Vec::new();
+        let mut removed: HashMap<WorkerIdentity, usize> = HashMap::new();
         self.assignments.retain(|key, assignment| {
             let drop = remove(key, assignment);
             if drop {
-                removed.push(assignment.worker.clone());
+                match removed.get_mut(&assignment.worker) {
+                    Some(count) => *count += 1,
+                    None => {
+                        removed.insert(assignment.worker.clone(), 1);
+                    }
+                }
             }
             !drop
         });
@@ -238,14 +306,19 @@ impl SessionTable {
             return;
         }
         let mut counts = self.counts();
-        for worker in &removed {
-            uncount(&mut counts, worker);
+        for (worker, removed) in removed {
+            if let Some(count) = counts.get_mut(&worker) {
+                *count -= removed;
+                if *count == 0 {
+                    counts.remove(&worker);
+                }
+            }
         }
     }
 
-    /// Drop the least recently used bindings, other than `keep`, until at most
-    /// `target` remain. Returns how many were dropped.
-    fn evict_least_recent(&self, target: usize, keep: &str) -> usize {
+    /// Drop the least recently used bindings until at most `target` remain.
+    /// Returns how many were dropped.
+    fn evict_least_recent(&self, target: usize) -> usize {
         let excess = self.assignments.len().saturating_sub(target);
         if excess == 0 {
             return 0;
@@ -253,7 +326,6 @@ impl SessionTable {
         let mut ages: Vec<Instant> = self
             .assignments
             .iter()
-            .filter(|entry| entry.key() != keep)
             .map(|entry| entry.last_access)
             .collect();
         if ages.is_empty() {
@@ -262,8 +334,8 @@ impl SessionTable {
         let nth = excess.min(ages.len()) - 1;
         let cutoff = *ages.select_nth_unstable(nth).1;
         let mut evicted = 0;
-        self.remove_where(|key, assignment| {
-            let evict = evicted < excess && assignment.last_access <= cutoff && key != keep;
+        self.remove_where(|_, assignment| {
+            let evict = evicted < excess && assignment.last_access <= cutoff;
             evicted += usize::from(evict);
             evict
         });
@@ -307,14 +379,75 @@ impl SessionTable {
         moved.then_some(reason)
     }
 
-    /// Drop idle bindings. `keep` is left in place so the request being routed
-    /// can still tell a new session from an expired one.
-    fn retain_live(&self, now: Instant, keep: Option<&str>) {
+    /// Drop idle bindings.
+    fn retain_live(&self, now: Instant) {
         let ttl = self.ttl;
-        self.remove_where(|key, assignment| {
-            keep != Some(key.as_str())
-                && now.saturating_duration_since(assignment.last_access) > ttl
+        self.remove_where(|_, assignment| {
+            now.saturating_duration_since(assignment.last_access) > ttl
         });
+    }
+
+    /// Drop idle bindings, then, past `max_entries`, the least recently used
+    /// bindings down to 90% of `max_entries`, so a full table does not evict on
+    /// every sweep; report the size.
+    /// Runs on the sweeper thread, off the request path. Returns how many
+    /// bindings were evicted, idle ones not counted.
+    fn maintain(&self, now: Instant, max_entries: usize) -> usize {
+        self.retain_live(now);
+        let evicted = if self.len() > max_entries {
+            self.evict_least_recent(max_entries - max_entries / 10)
+        } else {
+            0
+        };
+        if evicted > 0 {
+            MeshMetrics::record_session_affinity_evictions(self.scope.as_str(), evicted);
+        }
+        let len = self.len();
+        let previous = self.reported.swap(len, Ordering::Relaxed);
+        MeshMetrics::add_session_affinity_entries(
+            self.scope.as_str(),
+            len as f64 - previous as f64,
+        );
+        evicted
+    }
+
+    /// Prompt tokens to charge a hit of `key` whose prompt is `prompt`: what the
+    /// prompt grew by since the session's last request (0 when it is the same
+    /// length), or the whole prompt when it shrank (the prefix cache may not
+    /// hold it), or when the session has no recorded prompt. Records `prompt`.
+    fn hit_charge(&self, key: &str, prompt: Option<usize>) -> Option<usize> {
+        let prompt = prompt?;
+        let mut entry = self.assignments.get_mut(key)?;
+        let charge = match entry.prompt_tokens {
+            Some(previous) if prompt >= previous => prompt - previous,
+            _ => prompt,
+        };
+        entry.prompt_tokens = Some(prompt);
+        Some(charge)
+    }
+
+    /// The workers `key` failed on since its last hit, before a hit clears them.
+    fn avoided(&self, key: &str) -> Vec<WorkerIdentity> {
+        self.assignments
+            .get(key)
+            .map(|entry| entry.avoid.clone())
+            .unwrap_or_default()
+    }
+
+    fn is_inherited(&self, key: &str) -> bool {
+        self.assignments
+            .get(key)
+            .is_some_and(|entry| entry.inherited)
+    }
+
+    /// The per-worker counts match a recount of the bindings.
+    #[cfg(test)]
+    fn assert_counts(&self) {
+        let mut recount = HashMap::new();
+        for entry in self.assignments.iter() {
+            *recount.entry(entry.worker.clone()).or_insert(0) += 1;
+        }
+        assert_eq!(*self.counts(), recount);
     }
 
     #[cfg(test)]
@@ -325,15 +458,42 @@ impl SessionTable {
     }
 }
 
+impl Drop for SessionTable {
+    fn drop(&mut self) {
+        let reported = *self.reported.get_mut();
+        if reported > 0 {
+            MeshMetrics::add_session_affinity_entries(self.scope.as_str(), -(reported as f64));
+        }
+    }
+}
+
 /// What a composition of the session layer and an inner policy is: the name
 /// it reports, whether a placement reports the session result (`new`,
-/// `rebind`, `expired`) instead of the inner policy's branch, and whether soft
-/// mode lets the inner policy move a session off its bound worker.
+/// `rebind`, `expired`) instead of the inner policy's branch, whether a new
+/// session may inherit its parent session's worker (`inherit`), and whether
+/// soft mode lets the inner policy move a session off its bound worker.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SessionProfile {
     pub name: &'static str,
     pub result_as_branch: bool,
+    /// A new session whose `X-Dynamo-Parent-Session-ID` names a session bound
+    /// to a usable candidate goes to that worker, reported as `inherit`, while
+    /// the worker is within the binding-count bound (see the module docs).
+    pub inherit_parent: bool,
+    /// A PD prefill pool's charging and rebalancing; `None` elsewhere.
+    pub prefill: Option<PrefillProfile>,
     pub moves_sessions: bool,
+}
+
+/// How the table charges and moves sessions in a PD prefill pool: a placement
+/// charges the request's prompt, a hit only its growth since the session's
+/// last request, and with a rebalance factor a session that was not inherited
+/// moves when its worker's prefill load exceeds `least * factor + slack`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PrefillProfile {
+    pub request_token_equivalent: u64,
+    pub rebalance_factor: Option<f64>,
+    pub rebalance_slack: u64,
 }
 
 fn uncount(counts: &mut HashMap<WorkerIdentity, usize>, worker: &WorkerIdentity) {
@@ -346,28 +506,32 @@ fn uncount(counts: &mut HashMap<WorkerIdentity, usize>, worker: &WorkerIdentity)
 }
 
 pub struct SessionAffinityPolicy {
-    config: SessionAffinityConfig,
+    /// Drops idle bindings and keeps the table within `max_entries`, off the
+    /// request path. Declared before `table` so it stops first and the table
+    /// is dropped, taking its bindings out of the entries gauge, on the
+    /// dropping thread.
+    _sweeper: PeriodicTask,
+    keys: SessionKeys,
+    mode: SessionAffinityMode,
     profile: SessionProfile,
-    table: SessionTable,
+    table: Arc<SessionTable>,
     /// Places a session without a usable binding, and every request without a
     /// session key.
     inner: Arc<dyn LoadBalancingPolicy>,
-    scope: SessionAffinityScope,
     /// Serializes count -> choose -> insert for a session without a usable
     /// binding, so a burst of new sessions does not land on one worker and the
     /// inner policy's pick is the one that is bound.
     assign_lock: tokio::sync::Mutex<()>,
-    last_sweep: std::sync::Mutex<Instant>,
 }
 
 impl std::fmt::Debug for SessionAffinityPolicy {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("SessionAffinityPolicy")
-            .field("config", &self.config)
+            .field("keys", &self.keys)
             .field("profile", &self.profile)
             .field("inner", &self.inner.name())
-            .field("scope", &self.scope)
+            .field("scope", &self.table.scope)
             .finish_non_exhaustive()
     }
 }
@@ -376,7 +540,7 @@ impl SessionAffinityPolicy {
     /// The session table around another routing policy, reporting its name and
     /// branches. Soft mode moves a session only when `moves_sessions`.
     pub(crate) fn around_scoped(
-        config: SessionAffinityConfig,
+        settings: SessionSettings,
         inner: Arc<dyn LoadBalancingPolicy>,
         scope: SessionAffinityScope,
         moves_sessions: bool,
@@ -384,42 +548,52 @@ impl SessionAffinityPolicy {
         let profile = SessionProfile {
             name: inner.name(),
             result_as_branch: false,
+            inherit_parent: false,
+            prefill: None,
             moves_sessions,
         };
-        Self::new(config, inner, scope, profile)
+        Self::new(settings, inner, scope, profile)
     }
 
+    /// With session affinity off (`settings.keys` is `None`) the table keys on
+    /// [`SessionKeys::legacy`].
     pub(crate) fn new(
-        config: SessionAffinityConfig,
+        settings: SessionSettings,
         inner: Arc<dyn LoadBalancingPolicy>,
         scope: SessionAffinityScope,
         profile: SessionProfile,
     ) -> Self {
-        if config.mode == SessionAffinityMode::Soft && !profile.moves_sessions {
+        if settings.mode == SessionAffinityMode::Soft && !profile.moves_sessions {
             tracing::warn!(
                 policy = profile.name,
                 scope = scope.as_str(),
                 "session-affinity mode is soft, but this policy keeps the bound worker; only cache_aware moves sessions"
             );
         }
+        let ttl = Duration::from_secs(settings.ttl_secs);
+        let table = Arc::new(SessionTable::new(ttl, scope));
+        let interval = SWEEP_INTERVAL.min(ttl).as_secs().max(1);
+        let sweeper = {
+            let table = Arc::clone(&table);
+            let max_entries = settings.max_entries;
+            PeriodicTask::spawn(interval, "session-affinity-sweeper", move || {
+                table.maintain(Instant::now(), max_entries);
+            })
+        };
         Self {
-            table: SessionTable::new(Duration::from_secs(config.ttl_secs)),
-            config,
+            _sweeper: sweeper,
+            table,
+            keys: settings.keys.unwrap_or_else(SessionKeys::legacy),
+            mode: settings.mode,
             profile,
             inner,
-            scope,
             assign_lock: tokio::sync::Mutex::new(()),
-            last_sweep: std::sync::Mutex::new(
-                Instant::now()
-                    .checked_sub(SWEEP_INTERVAL)
-                    .unwrap_or_else(Instant::now),
-            ),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn scope_label(&self) -> &'static str {
-        self.scope.as_str()
+        self.table.scope.as_str()
     }
 
     #[cfg(test)]
@@ -430,8 +604,8 @@ impl SessionAffinityPolicy {
     /// The table key for a request: borrowed from its headers, except a parent
     /// group key, which is built.
     fn binding_key<'a>(&self, headers: Option<&'a http::HeaderMap>) -> Option<Cow<'a, str>> {
-        let session = extract_first_header(headers, &self.config.session_id_headers);
-        match self.config.parent_mode {
+        let session = extract_first_header(headers, &self.keys.headers);
+        match self.keys.parent_mode {
             SessionParentMode::Group => extract_header_value(headers, PARENT_SESSION_HEADER)
                 .map(|parent_id| Cow::Owned(format!("{PARENT_KEY_PREFIX}{parent_id}")))
                 .or(session.map(Cow::Borrowed)),
@@ -439,69 +613,84 @@ impl SessionAffinityPolicy {
         }
     }
 
-    /// Counts a hit and routes the request to its bound worker.
-    fn served(&self, index: usize) -> (Option<usize>, RouteDecision) {
-        MeshMetrics::record_session_affinity(AFFINITY_HIT, self.scope.as_str());
-        (Some(index), RouteDecision::branch(AFFINITY_HIT))
+    /// The worker of a new session's parent session, when the parent is bound
+    /// to a usable candidate that is within the binding-count bound: at most
+    /// the fewest session bindings any usable candidate holds, plus
+    /// `max(1, 10% of their mean)`. A self-referencing parent finds none: a new
+    /// session is not bound yet while the caller holds `assign_lock`.
+    fn parent_index(
+        &self,
+        headers: Option<&http::HeaderMap>,
+        workers: &[Arc<dyn Worker>],
+        now: Instant,
+    ) -> Option<usize> {
+        let parent = extract_header_value(headers, PARENT_SESSION_HEADER)?;
+        let index = self.table.bound_index(parent, workers, now)?;
+        let counts = self.table.counts_for(workers, None);
+        let usable: Vec<usize> = (0..workers.len())
+            .filter(|&candidate| workers[candidate].is_available())
+            .map(|candidate| counts[candidate])
+            .collect();
+        let fewest = usable.iter().copied().min()?;
+        let mean = usable.iter().sum::<usize>() as f64 / usable.len() as f64;
+        let slack = (0.1 * mean).max(1.0);
+        (counts[index] as f64 <= fewest as f64 + slack).then_some(index)
     }
 
-    fn allows_soft_move(&self) -> bool {
-        self.config.mode == SessionAffinityMode::Soft && self.profile.moves_sessions
-    }
-
-    /// Binds `key` to `workers[index]` as `result` and counts it. Caller holds
-    /// `assign_lock`.
-    fn record(
+    /// A hit on `workers[index]`, charged the prompt's growth in a prefill pool.
+    fn hit(
         &self,
         key: &str,
         index: usize,
+        prompt: Option<usize>,
+    ) -> (Option<usize>, RouteDecision) {
+        MeshMetrics::record_session_affinity(AFFINITY_HIT, self.table.scope.as_str());
+        let mut decision = RouteDecision::branch(AFFINITY_HIT);
+        if self.profile.prefill.is_some() {
+            decision.prefill_tokens = self.table.hit_charge(key, prompt);
+        }
+        (Some(index), decision)
+    }
+
+    /// Whether an established session bound to `workers[index]` moves: only
+    /// with a prefill rebalance factor, only a session that was not inherited,
+    /// and only when its worker's prefill load exceeds the least load among the
+    /// workers a move may pick (usable, and outside `avoid` unless every usable
+    /// worker is in it) times the factor, plus the slack.
+    fn should_rebalance(
+        &self,
+        key: &str,
         workers: &[Arc<dyn Worker>],
-        now: Instant,
-        result: &'static str,
-    ) {
-        self.table.bind(
-            key,
-            WorkerIdentity::from_worker(&workers[index]),
-            now,
-            result,
-        );
-        if result == AFFINITY_NEW {
-            self.enforce_capacity(now, key);
+        index: usize,
+        avoid: &[WorkerIdentity],
+    ) -> bool {
+        let Some(prefill) = self.profile.prefill else {
+            return false;
+        };
+        let Some(factor) = prefill.rebalance_factor else {
+            return false;
+        };
+        if self.table.is_inherited(key) {
+            return false;
         }
-        MeshMetrics::record_session_affinity(result, self.scope.as_str());
+        let load = |worker: &Arc<dyn Worker>| {
+            prefill_load(worker.as_ref(), prefill.request_token_equivalent)
+        };
+        let candidates: Vec<usize> =
+            excluding(workers, avoid).unwrap_or_else(|| (0..workers.len()).collect());
+        let Some(least) = candidates
+            .into_iter()
+            .map(|candidate| &workers[candidate])
+            .filter(|worker| worker.is_available())
+            .map(load)
+            .min()
+        else {
+            return false;
+        };
+        load(&workers[index]) as f64 > least as f64 * factor + prefill.rebalance_slack as f64
     }
 
-    fn maybe_sweep(&self, now: Instant, keep: Option<&str>) {
-        let interval = SWEEP_INTERVAL.min(self.table.ttl);
-        let mut last = self
-            .last_sweep
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if now.saturating_duration_since(*last) < interval {
-            return;
-        }
-        *last = now;
-        drop(last);
-        self.table.retain_live(now, keep);
-        MeshMetrics::set_session_affinity_entries(self.scope.as_str(), self.table.len());
-    }
-
-    /// Keeps the table within `max_entries`: idle bindings go first, then the
-    /// least recently used tenth, so a full table does not evict on every new
-    /// session. Caller holds `assign_lock`.
-    fn enforce_capacity(&self, now: Instant, keep: &str) {
-        let max = self.config.max_entries;
-        if self.table.len() <= max {
-            return;
-        }
-        self.table.retain_live(now, Some(keep));
-        let evicted = self.table.evict_least_recent(max - max / 10, keep);
-        if evicted > 0 {
-            MeshMetrics::record_session_affinity_evictions(self.scope.as_str(), evicted);
-        }
-        MeshMetrics::set_session_affinity_entries(self.scope.as_str(), self.table.len());
-    }
-
+    #[allow(clippy::too_many_arguments)]
     /// Places `key` with the inner policy, away from the workers in `avoid`
     /// while another one is healthy. Caller holds `assign_lock`.
     async fn place(
@@ -512,6 +701,8 @@ impl SessionAffinityPolicy {
         now: Instant,
         result: &'static str,
         avoid: &[WorkerIdentity],
+        prompt: Option<usize>,
+        bound: Option<usize>,
     ) -> (Option<usize>, RouteDecision) {
         let keep = excluding(workers, avoid);
         let others: Option<Vec<_>> = keep
@@ -528,36 +719,67 @@ impl SessionAffinityPolicy {
         let Some(selected) = selected else {
             return (None, decision);
         };
-        self.record(key, selected, workers, now, result);
+        // A rebalance whose pick is the bound worker is no move: the session
+        // stays, charged as a hit.
+        if bound == Some(selected) {
+            return self.hit(key, selected, prompt);
+        }
+        self.table.bind(
+            key,
+            WorkerIdentity::from_worker(&workers[selected]),
+            now,
+            result,
+            false,
+            prompt,
+        );
+        MeshMetrics::record_session_affinity(result, self.table.scope.as_str());
         let decision = if self.profile.result_as_branch {
-            RouteDecision::branch(result)
+            RouteDecision {
+                prefill_tokens: decision.prefill_tokens,
+                ..RouteDecision::branch(result)
+            }
         } else {
             decision
         };
         (Some(selected), decision)
     }
 
-    /// Soft mode: the inner policy sees the bound worker `hit` as
+    fn allows_soft_move(&self) -> bool {
+        self.mode == SessionAffinityMode::Soft && self.profile.moves_sessions
+    }
+
+    /// Soft mode: the inner policy sees the bound worker `bound` as
     /// `preferred_worker` and may pick another, which rebinds the session.
     async fn commit_soft_move(
         &self,
         key: &str,
-        hit: usize,
+        bound: usize,
         workers: &[Arc<dyn Worker>],
         info: &SelectWorkerInfo<'_>,
         now: Instant,
+        prompt: Option<usize>,
     ) -> (Option<usize>, RouteDecision) {
-        let mut delegated = info.clone();
-        delegated.preferred_worker = Some(hit);
+        let delegated = SelectWorkerInfo {
+            preferred_worker: Some(bound),
+            ..info.clone()
+        };
         let (chosen, decision) = self.inner.select_with_decision(workers, &delegated).await;
         let Some(chosen) = chosen else {
             return (None, decision);
         };
-        if chosen == hit {
-            return self.served(hit);
+        if chosen == bound {
+            return self.hit(key, bound, prompt);
         }
         let _assign_guard = self.assign_lock.lock().await;
-        self.record(key, chosen, workers, now, AFFINITY_REBIND);
+        self.table.bind(
+            key,
+            WorkerIdentity::from_worker(&workers[chosen]),
+            now,
+            AFFINITY_REBIND,
+            false,
+            prompt,
+        );
+        MeshMetrics::record_session_affinity(AFFINITY_REBIND, self.table.scope.as_str());
         (Some(chosen), decision)
     }
 }
@@ -585,10 +807,13 @@ fn available_index(workers: &[Arc<dyn Worker>], identity: &WorkerIdentity) -> Op
 
 #[async_trait]
 impl LoadBalancingPolicy for SessionAffinityPolicy {
-    /// A hit reports `hit`. A placement reports the inner policy's decision, or
-    /// the session result (`new`, `rebind`, `expired`) when the profile asks
-    /// for it, as `dp_sticky`'s does. A request without a session key is the
-    /// inner policy's alone.
+    /// A hit reports `hit`. An inherited new session reports `inherit`. Any
+    /// other placement reports the inner policy's decision, or the session
+    /// result (`new`, `rebind`, `expired`, `rebalance`) when the profile asks
+    /// for it, as `dp_sticky`'s does. A rebalance whose pick is the bound
+    /// worker reports `hit`. A request without a session key is the inner
+    /// policy's alone. In soft mode a session the inner policy moves reports
+    /// its decision.
     async fn select_with_decision(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -598,20 +823,68 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
             return self.inner.select_with_decision(workers, info).await;
         };
         let now = Instant::now();
-        self.maybe_sweep(now, Some(&*key));
+        let prompt = self.profile.prefill.and_then(|_| prompt_tokens(info));
+        // Read before a hit forgets them: a rebalance measures against, and moves
+        // away from, the workers the session failed on since its last hit.
+        let rebalances = self
+            .profile
+            .prefill
+            .is_some_and(|prefill| prefill.rebalance_factor.is_some());
+        let avoided = if rebalances {
+            self.table.avoided(&key)
+        } else {
+            Vec::new()
+        };
         if let Lookup::Hit(index) = self.table.lookup(&key, workers, now) {
-            if self.allows_soft_move() {
-                return self.commit_soft_move(&key, index, workers, info, now).await;
+            if !self.should_rebalance(&key, workers, index, &avoided) {
+                if self.allows_soft_move() {
+                    return self
+                        .commit_soft_move(&key, index, workers, info, now, prompt)
+                        .await;
+                }
+                self.inner.on_session_hit(workers, info, index);
+                return self.hit(&key, index, prompt);
             }
-            self.inner.on_session_hit(workers, info, index);
-            return self.served(index);
         }
 
         let _assign_guard = self.assign_lock.lock().await;
         match self.table.lookup(&key, workers, now) {
-            Lookup::Hit(index) => self.served(index),
+            Lookup::Hit(index) if self.should_rebalance(&key, workers, index, &avoided) => {
+                self.place(
+                    &key,
+                    workers,
+                    info,
+                    now,
+                    AFFINITY_REBALANCE,
+                    &avoided,
+                    prompt,
+                    Some(index),
+                )
+                .await
+            }
+            Lookup::Hit(index) => self.hit(&key, index, prompt),
             Lookup::Miss { result, avoid } => {
-                self.place(&key, workers, info, now, result, &avoid).await
+                if result == AFFINITY_NEW && self.profile.inherit_parent {
+                    if let Some(index) = self.parent_index(info.headers, workers, now) {
+                        self.table.bind(
+                            &key,
+                            WorkerIdentity::from_worker(&workers[index]),
+                            now,
+                            AFFINITY_NEW,
+                            true,
+                            prompt,
+                        );
+                        MeshMetrics::record_session_affinity(
+                            AFFINITY_INHERIT,
+                            self.table.scope.as_str(),
+                        );
+                        let mut decision = RouteDecision::branch(AFFINITY_INHERIT);
+                        decision.prefill_tokens = prompt;
+                        return (Some(index), decision);
+                    }
+                }
+                self.place(&key, workers, info, now, result, &avoid, prompt, None)
+                    .await
             }
         }
     }
@@ -701,12 +974,12 @@ mod tests {
     use super::*;
     use crate::policies::dp_sticky::NO_SESSION;
     use crate::{
-        config::{SessionAffinityMode, SessionParentMode},
+        config::{SessionAffinityConfig, SessionParentMode},
         core::{BasicWorkerBuilder, WorkerType},
     };
 
     fn dp_sticky(config: SessionAffinityConfig) -> SessionAffinityPolicy {
-        SessionAffinityPolicy::dp_sticky_scoped(config, SessionAffinityScope::Regular)
+        SessionAffinityPolicy::dp_sticky_scoped(config.settings(), SessionAffinityScope::Regular)
     }
 
     fn workers() -> Vec<Arc<dyn Worker>> {
@@ -807,13 +1080,13 @@ mod tests {
         let idle = Instant::now() - Duration::from_secs(31);
         policy.set_last_access("session-a", idle);
         policy.set_last_access("session-b", idle);
-        *policy.last_sweep.lock().unwrap() = idle;
 
-        // The sweep keeps session-a's binding for the request being routed.
+        // Before a sweep an idle session is `expired`; after one it is `new`.
         assert_eq!(
             route(&policy, &workers, &session_a).await.1,
             AFFINITY_EXPIRED
         );
+        assert_eq!(policy.table.maintain(Instant::now(), usize::MAX), 0);
         assert!(bound(&policy, "session-a"));
         assert!(!bound(&policy, "session-b"));
         assert_eq!(route(&policy, &workers, &session_b).await.1, AFFINITY_NEW);
@@ -831,9 +1104,7 @@ mod tests {
         policy.select_worker(workers, &info(&session_a)).await;
         let idle = Instant::now() - Duration::from_secs(31);
         policy.set_last_access("session-a", idle);
-        *policy.last_sweep.lock().unwrap() = idle;
-        let session_b = header_map(&[("x-session-id", "session-b")]);
-        route(&policy, workers, &session_b).await;
+        policy.table.maintain(Instant::now(), usize::MAX);
         assert!(!bound(&policy, "session-a"));
 
         // session-a returns to the same worker, then its request from before
@@ -852,9 +1123,12 @@ mod tests {
 
     #[tokio::test]
     async fn group_mode_shares_one_binding_across_a_parents_children() {
+        // The first child inherits the parent's worker either way; with groups
+        // the second child shares that binding, without them it is a session of
+        // its own, past the inheritance bound.
         for (parent_mode, second_child) in [
-            (SessionParentMode::Group, Some(1)),
-            (SessionParentMode::Independent, Some(0)),
+            (SessionParentMode::Group, Some(0)),
+            (SessionParentMode::Independent, Some(1)),
         ] {
             let policy = dp_sticky(SessionAffinityConfig {
                 parent_mode,
@@ -870,7 +1144,7 @@ mod tests {
             // The parent session keeps its own binding in both modes.
             let parent = header_map(&[("x-dynamo-session-id", "root")]);
             assert_eq!(route(&policy, &workers, &parent).await.0, Some(0));
-            assert_eq!(route(&policy, &workers, &child("child-a")).await.0, Some(1));
+            assert_eq!(route(&policy, &workers, &child("child-a")).await.0, Some(0));
             assert_eq!(
                 route(&policy, &workers, &child("child-b")).await.0,
                 second_child,
@@ -906,28 +1180,40 @@ mod tests {
 
     #[test]
     fn session_counts_follow_binds_rebinds_sweeps_and_evictions() {
-        let table = SessionTable::new(Duration::from_secs(30));
+        let table = SessionTable::new(Duration::from_secs(30), SessionAffinityScope::Regular);
         let workers = workers();
         let identity = |index: usize| WorkerIdentity::from_worker(&workers[index]);
         let now = Instant::now();
-        table.bind("a", identity(0), now, AFFINITY_NEW);
-        table.bind("b", identity(0), now, AFFINITY_NEW);
-        table.bind("c", identity(1), now, AFFINITY_NEW);
+        table.bind("a", identity(0), now, AFFINITY_NEW, false, None);
+        table.bind("b", identity(0), now, AFFINITY_NEW, false, None);
+        table.bind("c", identity(1), now, AFFINITY_NEW, false, None);
         assert_eq!(table.counts_for(&workers, None), [2, 1]);
+        table.assert_counts();
 
-        table.bind("b", identity(1), now, AFFINITY_REBIND);
+        table.bind("b", identity(1), now, AFFINITY_REBIND, false, None);
         assert_eq!(table.counts_for(&workers, None), [1, 2]);
+        table.assert_counts();
 
         let idle = now - Duration::from_secs(60);
         table.set_last_access("a", idle);
-        table.retain_live(now, None);
+        table.retain_live(now);
         assert_eq!(table.counts_for(&workers, None), [0, 2]);
+        table.assert_counts();
 
         table.set_last_access("c", idle);
-        assert_eq!(table.evict_least_recent(1, "b"), 1);
+        assert_eq!(table.evict_least_recent(1), 1);
         assert_eq!(table.counts_for(&workers, None), [0, 1]);
+        table.assert_counts();
         // A session placed again does not count its own binding.
         assert_eq!(table.counts_for(&workers, Some("b")), [0, 0]);
+
+        // One sweep drops two bindings of one worker.
+        table.bind("d", identity(0), idle, AFFINITY_NEW, false, None);
+        table.bind("e", identity(0), idle, AFFINITY_NEW, false, None);
+        assert_eq!(table.counts_for(&workers, None), [2, 1]);
+        table.retain_live(now);
+        assert_eq!(table.counts_for(&workers, None), [0, 1]);
+        table.assert_counts();
     }
 
     #[tokio::test]
@@ -945,14 +1231,16 @@ mod tests {
             route(&policy, &workers, &header_map(&[("x-session-id", session)])).await;
         }
         policy.set_last_access("session-a", Instant::now() - Duration::from_secs(10));
-
         route(
             &policy,
             &workers,
             &header_map(&[("x-session-id", "session-c")]),
         )
         .await;
+        // The table may exceed its bound until the sweep.
+        assert_eq!(policy.table.len(), 3);
 
+        assert_eq!(policy.table.maintain(Instant::now(), 2), 1);
         assert!(!bound(&policy, "session-a"));
         assert!(bound(&policy, "session-b"));
         assert!(bound(&policy, "session-c"));
@@ -964,6 +1252,69 @@ mod tests {
         assert!(
             rendered.contains(r#"mesh_session_affinity_entries{scope="regular"} 2"#),
             "{rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_table_drops_idle_bindings_before_evicting() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let policy = dp_sticky(SessionAffinityConfig {
+            ttl_secs: 30,
+            max_entries: 2,
+            ..SessionAffinityConfig::default()
+        });
+        let workers = workers();
+        for session in ["session-a", "session-b", "session-c"] {
+            route(&policy, &workers, &header_map(&[("x-session-id", session)])).await;
+        }
+        policy.set_last_access("session-b", Instant::now() - Duration::from_secs(31));
+
+        assert_eq!(policy.table.maintain(Instant::now(), 2), 0);
+        assert!(bound(&policy, "session-a"));
+        assert!(!bound(&policy, "session-b"));
+        assert!(bound(&policy, "session-c"));
+        let rendered = handle.render();
+        assert!(
+            !rendered.contains("mesh_session_affinity_evicted_total"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(r#"mesh_session_affinity_entries{scope="regular"} 2"#),
+            "{rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_entries_gauge_sums_the_tables_of_a_scope() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let workers = workers();
+        let first = dp_sticky(SessionAffinityConfig::default());
+        let second = dp_sticky(SessionAffinityConfig::default());
+        for (policy, sessions) in [(&first, &["a", "b"][..]), (&second, &["c"][..])] {
+            for session in sessions {
+                route(policy, &workers, &header_map(&[("x-session-id", session)])).await;
+            }
+            policy.table.maintain(Instant::now(), usize::MAX);
+        }
+        let gauge = |handle: &metrics_exporter_prometheus::PrometheusHandle| {
+            handle
+                .render()
+                .contains(r#"mesh_session_affinity_entries{scope="regular"} 3"#)
+        };
+        assert!(gauge(&handle), "{}", handle.render());
+
+        // A dropped table takes its bindings out of the sum.
+        drop(first);
+        assert!(
+            handle
+                .render()
+                .contains(r#"mesh_session_affinity_entries{scope="regular"} 1"#),
+            "{}",
+            handle.render()
         );
     }
 
@@ -983,7 +1334,12 @@ mod tests {
         config: SessionAffinityConfig,
         inner: Arc<dyn LoadBalancingPolicy>,
     ) -> SessionAffinityPolicy {
-        SessionAffinityPolicy::around_scoped(config, inner, SessionAffinityScope::Regular, true)
+        SessionAffinityPolicy::around_scoped(
+            config.settings(),
+            inner,
+            SessionAffinityScope::Regular,
+            true,
+        )
     }
 
     #[derive(Debug)]
@@ -1175,7 +1531,7 @@ mod tests {
 
     #[tokio::test]
     async fn wrapped_cache_aware_keeps_its_name_and_gets_kv_events() {
-        let policy = crate::policies::PolicyFactory::create_in(
+        let policy = crate::policies::PolicyFactory::create_from_config(
             &crate::config::PolicyConfig::CacheAware {
                 cache_threshold: 0.5,
                 balance_abs_threshold: 32,
@@ -1186,7 +1542,8 @@ mod tests {
             &SessionAffinityConfig {
                 pools: vec![SessionAffinityPool::Regular],
                 ..SessionAffinityConfig::default()
-            },
+            }
+            .settings(),
             SessionAffinityScope::Regular,
         );
         assert_eq!(policy.name(), "cache_aware");
@@ -1256,6 +1613,50 @@ mod tests {
         // The moved request's failure releases the session.
         policy.on_dispatch_failed(Some(&headers), &workers[1]);
         assert!(released(&policy, "session-1"));
+    }
+
+    /// Counts the prompts reported as routed.
+    #[derive(Debug, Default)]
+    struct CountRouted(AtomicUsize);
+
+    impl PrefixMatchProvider for CountRouted {
+        fn match_workers(&self, _tokens: &[u32], workers: &[Arc<dyn Worker>]) -> Vec<Option<u32>> {
+            vec![None; workers.len()]
+        }
+
+        fn on_routed(&self, _tokens: &[u32], _worker: &dyn Worker) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pinned_cache_aware_turn_reaches_the_kv_event_index() {
+        for mode in [SessionAffinityMode::Hard, SessionAffinityMode::Soft] {
+            let cache_aware = Arc::new(crate::policies::CacheAwarePolicy::new());
+            let routed = Arc::new(CountRouted::default());
+            cache_aware.set_kv_events(routed.clone());
+            let workers = workers();
+            cache_aware.init_workers(&workers);
+            let policy = around(
+                SessionAffinityConfig {
+                    mode,
+                    ..SessionAffinityConfig::default()
+                },
+                cache_aware,
+            );
+            let headers = header_map(&[("x-session-id", "session-1")]);
+            let tokens = [1, 2, 3];
+            let info = SelectWorkerInfo {
+                headers: Some(&headers),
+                tokens: Some(&tokens),
+                ..Default::default()
+            };
+            policy.select_worker(&workers, &info).await;
+            let placed = routed.0.load(Ordering::Relaxed);
+            let (_, decision) = policy.select_with_decision(&workers, &info).await;
+            assert_eq!(decision.branch, AFFINITY_HIT, "{mode:?}");
+            assert_eq!(routed.0.load(Ordering::Relaxed), placed + 1, "{mode:?}");
+        }
     }
 
     #[derive(Debug)]
@@ -1358,18 +1759,73 @@ mod tests {
         }
     }
 
+    /// Parent inheritance is opt-in per profile: without it, a new session's
+    /// parent header is ignored and the inner policy places it.
+    #[tokio::test]
+    async fn parent_inheritance_follows_the_profile() {
+        let workers: Vec<Arc<dyn Worker>> = ["http://a:8000", "http://b:8000"]
+            .into_iter()
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .collect();
+        let request = |session: &str, parent: Option<&str>| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert("x-session-id", session.parse().unwrap());
+            if let Some(parent) = parent {
+                headers.insert(
+                    crate::routers::comm::header_utils::PARENT_SESSION_HEADER,
+                    parent.parse().unwrap(),
+                );
+            }
+            headers
+        };
+        for (inherit_parent, child_worker, child_branch) in
+            [(true, 0, "inherit"), (false, 1, "new")]
+        {
+            let policy = SessionAffinityPolicy::new(
+                SessionSettings::default(),
+                Arc::new(crate::policies::dp_sticky::LeastSessionsPolicy),
+                SessionAffinityScope::Regular,
+                SessionProfile {
+                    name: "profiled",
+                    result_as_branch: true,
+                    inherit_parent,
+                    prefill: None,
+                    moves_sessions: false,
+                },
+            );
+            let parent = request("parent", None);
+            let info = SelectWorkerInfo {
+                headers: Some(&parent),
+                ..Default::default()
+            };
+            assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
+            let child = request("child", Some("parent"));
+            let info = SelectWorkerInfo {
+                headers: Some(&child),
+                ..Default::default()
+            };
+            let (selected, decision) = policy.select_with_decision(&workers, &info).await;
+            assert_eq!(
+                (selected, decision.branch),
+                (Some(child_worker), child_branch)
+            );
+        }
+    }
+
     /// The layer forwards every hook of the trait to its inner policy except
     /// `name`, which the profile supplies, and `as_any`, which is the layer's.
     #[tokio::test]
     async fn the_session_layer_forwards_every_hook_to_its_inner_policy() {
         let inner = Arc::new(Recording::default());
         let policy = SessionAffinityPolicy::new(
-            SessionAffinityConfig::default(),
+            SessionSettings::default(),
             inner.clone(),
             SessionAffinityScope::Regular,
             SessionProfile {
                 name: "profiled",
                 result_as_branch: false,
+                inherit_parent: false,
+                prefill: None,
                 moves_sessions: false,
             },
         );

@@ -414,11 +414,10 @@ def test_symmetric_dcp_keeps_incremental_transfer():
     assert seq.kv_transfer_params["src_block_skip_factor"] == 1
 
 
-def test_per_request_state_keeps_the_dcp_block_ratio_on_a_full_transfer():
-    # Kimi-K3 from a PP prefill (dcp=1) to a DCP decode. Its KDA state rules
-    # out a block-only delta, so the transfer is full -- but the producer still
-    # pairs dcp_size source blocks with each destination block, and rejects
-    # the transfer outright if told the ratio is one.
+def test_per_request_state_keeps_its_delta_at_the_dcp_block_ratio():
+    # Kimi-K3 from a PP prefill (dcp=1) to a DCP decode. Its KDA state moves
+    # whole as a slot, so the blocks the decode holds are skipped; the producer
+    # pairs dcp_size source blocks with each destination block.
     mc = pytest.importorskip(
         "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
     )
@@ -430,7 +429,7 @@ def test_per_request_state_keeps_the_dcp_block_ratio_on_a_full_transfer():
 
     sched.update_state_after_alloc(seq)
 
-    assert seq.kv_transfer_params["num_computed_blocks"] == 0
+    assert seq.kv_transfer_params["num_computed_blocks"] == 2
     assert seq.kv_transfer_params["src_block_skip_factor"] == 4
 
 
@@ -885,6 +884,10 @@ def _queue_only_consumer():
     conn._write_request_error = None
     conn._verified_producers = set()
     conn._has_slot_regions = False
+    conn._slot_region_tp_segments = None
+    conn._slot_region_tp_replicated = None
+    conn._transfers_state = False
+    conn.tp_size = 1
     conn._staging_slots = mc.SlotPool()
     return mc, conn
 
@@ -1057,6 +1060,106 @@ def test_nothing_is_posted_after_close_returns(monkeypatch):
     assert result == {"more": False}
 
 
+def test_consumer_refuses_a_producer_moving_no_state(monkeypatch):
+    """A decode moving per-request state facing a prefill that moves none (a
+    draft's window kept as state on one side only): refused on first contact,
+    before any write request goes out."""
+    mc, conn = _queue_only_consumer()
+    conn.__dict__.update(
+        _has_slot_regions=True,
+        _slot_regions=[(0, 4096)],
+        _transfers_state=True,
+        _decoder=mc.msgspec.msgpack.Decoder(mc.MooncakeAgentMetadata),
+    )
+    producer = mc.MooncakeAgentMetadata(
+        engine_id="p", rpc_port=1, transfers_state=False
+    )
+    sock = MagicMock()
+    sock.poll.return_value = 1
+    sock.recv_multipart.return_value = [b"", mc.msgspec.msgpack.encode(producer)]
+    conn.zmq_context = MagicMock()
+    conn.zmq_context.socket.return_value = sock
+    sent = []
+    conn._send_on_socket = lambda addr, parts: sent.append(parts)
+    monkeypatch.setattr(mc.torch.cuda, "synchronize", lambda *a: None)
+    conn._enqueue_write_requests([("tcp://p:1", [b"r0"])])
+    assert not conn._post_queued_write_requests()
+    assert sent == []
+    assert "moves no per-request state" in str(conn._write_request_error)
+
+    # A producer that predates the field says nothing either way: not compared.
+    _, legacy = _queue_only_consumer()
+    legacy.__dict__.update(
+        _has_slot_regions=True,
+        _slot_regions=[(0, 4096)],
+        _transfers_state=True,
+        _decoder=conn._decoder,
+        zmq_context=conn.zmq_context,
+        _send_on_socket=conn._send_on_socket,
+    )
+    sock.recv_multipart.return_value = [
+        b"",
+        mc.msgspec.msgpack.encode(mc.MooncakeAgentMetadata(engine_id="p", rpc_port=1)),
+    ]
+    assert mc.MooncakeAgentMetadata(engine_id="p", rpc_port=1).transfers_state is None
+    legacy._enqueue_write_requests([("tcp://p:1", [b"r1"])])
+    assert legacy._post_queued_write_requests()
+    assert sent == [[b"r1"]]
+
+
+def test_a_pair_agrees_on_moving_state_not_on_how_each_side_keeps_it():
+    """Checkpoint policy and TP shard are each side's own: a KDA prefill at TP1
+    with paged checkpoints and a TP4 decode without, or a V4.1 side replaying
+    against one copying, move the same live slots."""
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    from atom.model_engine.state_runtime import StateTransfer
+
+    def side(transfer):
+        return SimpleNamespace(
+            state_backend=SimpleNamespace(state_transfer=lambda: transfer)
+        )
+
+    moving = [
+        StateTransfer.copy("kda-paged-state-v1:tp=1"),
+        StateTransfer.fork(1),
+        StateTransfer.replay(),
+        StateTransfer.copy("dsv41-state"),
+    ]
+    assert all(mc.transfers_state(side(t)) for t in moving)
+    assert not mc.transfers_state(side(StateTransfer.none()))
+    assert not mc.transfers_state(SimpleNamespace(state_backend=None))
+
+
+def test_a_consumer_holding_no_state_asks_no_producer():
+    """Without slot regions a consumer fetches no producer metadata, as on main."""
+    _mc, conn = _queue_only_consumer()
+    conn.zmq_context = MagicMock()
+    conn._verify_producer("tcp://p:1")
+    conn.zmq_context.socket.assert_not_called()
+
+
+@pytest.mark.parametrize("slots", [True, False], ids=["with-slots", "without"])
+def test_a_producer_publishes_whether_it_moves_state(slots):
+    """Both metadata branches carry it: a stage holding a state slot publishes
+    slot regions, a stage without one does not."""
+    _mc, conn = _queue_only_consumer()
+    conn.__dict__.update(
+        engine_id="p",
+        rpc_port=1,
+        kv_caches_base_addr=[0],
+        num_blocks=4,
+        block_len=8,
+        _has_slot_regions=slots,
+        _block_regions=[(0, 64)],
+        _slot_regions=[(1024, 4096)],
+        _transfers_state=True,
+    )
+    meta = conn._make_local_metadata(0)
+    assert meta.has_slot_regions == slots and meta.transfers_state
+
+
 def test_consumer_refuses_a_producer_with_other_slot_sizes(monkeypatch):
     """Checked once, on first contact, before any write request goes out."""
     mc, conn = _queue_only_consumer()
@@ -1096,6 +1199,92 @@ def test_consumer_refuses_a_producer_with_other_slot_sizes(monkeypatch):
         assert conn2._post_queued_write_requests()
     assert sent == [[b"r0"], [b"r1"]]
     assert sock.send_multipart.call_count == 2
+
+    # A TP4 consumer of a head-split slot takes a quarter of a TP1 producer's.
+    sock.recv_multipart.return_value = [
+        b"",
+        mc.msgspec.msgpack.encode(
+            mc.MooncakeAgentMetadata(
+                engine_id="p",
+                rpc_port=1,
+                has_slot_regions=True,
+                slot_bps=[8192],
+                tp_size=1,
+            )
+        ),
+    ]
+    _, conn3 = _queue_only_consumer()
+    conn3.__dict__.update(
+        _has_slot_regions=True,
+        _slot_regions=[(0, 2048)],
+        _slot_region_tp_segments=[(2048,)],
+        _slot_region_tp_replicated=[False],
+        tp_size=4,
+        _decoder=conn._decoder,
+        zmq_context=conn.zmq_context,
+        _send_on_socket=lambda addr, parts: sent.append(parts),
+    )
+    conn3._enqueue_write_requests([("tcp://p:1", [b"r2"])])
+    assert conn3._post_queued_write_requests()
+    assert sent[-1] == [b"r2"]
+
+    # From a TP2 producer the split slot is refused before any write: receives
+    # pair ranks round robin, which matches a split slot's owner only at TP1.
+    sock.recv_multipart.return_value = [
+        b"",
+        mc.msgspec.msgpack.encode(
+            mc.MooncakeAgentMetadata(
+                engine_id="p",
+                rpc_port=1,
+                has_slot_regions=True,
+                slot_bps=[4096],
+                tp_size=2,
+            )
+        ),
+    ]
+    _, conn4 = _queue_only_consumer()
+    conn4.__dict__.update(
+        _has_slot_regions=True,
+        _slot_regions=[(0, 2048)],
+        _slot_region_tp_segments=[(2048,)],
+        _slot_region_tp_replicated=[False],
+        tp_size=4,
+        _decoder=conn._decoder,
+        zmq_context=conn.zmq_context,
+        _send_on_socket=lambda addr, parts: sent.append(parts),
+    )
+    conn4._enqueue_write_requests([("tcp://p:1", [b"r3"])])
+    assert not conn4._post_queued_write_requests()
+    assert sent[-1] == [b"r2"]
+    assert "only from a TP1 producer" in str(conn4._write_request_error)
+
+    # A PP-stage producer, whose region count differs, is refused alike.
+    sock.recv_multipart.return_value = [
+        b"",
+        mc.msgspec.msgpack.encode(
+            mc.MooncakeAgentMetadata(
+                engine_id="p",
+                rpc_port=1,
+                has_slot_regions=True,
+                slot_bps=[4096, 4096],
+                tp_size=2,
+            )
+        ),
+    ]
+    _, conn5 = _queue_only_consumer()
+    conn5.__dict__.update(
+        {k: conn4.__dict__[k] for k in ("_has_slot_regions", "_slot_regions")},
+        _slot_region_tp_segments=[(2048,)],
+        _slot_region_tp_replicated=[False],
+        tp_size=4,
+        _decoder=conn._decoder,
+        zmq_context=conn.zmq_context,
+        _send_on_socket=lambda addr, parts: sent.append(parts),
+    )
+    conn5._enqueue_write_requests([("tcp://p:1", [b"r4"])])
+    assert not conn5._post_queued_write_requests()
+    assert sent[-1] == [b"r2"]
+    assert "only from a TP1 producer" in str(conn5._write_request_error)
 
 
 def test_mooncake_tcp_disables_rdma_device_even_when_configured():
@@ -1427,8 +1616,8 @@ def _make_transfer_connector(prefill_data, captured):
     conn.done_sending = set()
     conn._wait_for_prefill_data = lambda _transfer_id: dict(prefill_data)
     conn._execute_block_slot_transfer = (
-        lambda request, target, src, dst, data, req_id, *, engine=None: captured.append(
-            (request, target, src, dst, data, req_id, engine)
+        lambda request, target, src, dst, data, req_id, *, engine=None, **kw: (
+            captured.append((request, target, src, dst, data, req_id, engine, kw))
         )
         or True
     )
@@ -1473,6 +1662,22 @@ def test_tp_transfer_uses_final_source_slot_after_checkpoint_move():
     assert captured[0][6] is conn.transfer_engine
 
 
+def test_slot_transfer_gets_the_prefill_kv_ready_event():
+    """The staged index gather waits on this event; `_execute_transfer` must
+    hand the slot path the one recorded for the prefill."""
+    captured = []
+    conn = _make_transfer_connector(
+        {"block_ids": [3], "slot_index": 7, "swa_block_ids": [7]}, captured
+    )
+    ready = object()
+    conn._kv_cache_ready_events["prefill-1"] = ready
+
+    conn._execute_transfer(_stateful_write_request())
+
+    assert len(captured) == 1
+    assert captured[0][7]["kv_cache_ready_event"] is ready
+
+
 @pytest.mark.parametrize("invalid_slot", [-1, None, "invalid"])
 def test_stateful_transfer_without_final_source_slot_fails_closed(caplog, invalid_slot):
     captured = []
@@ -1487,19 +1692,20 @@ def test_stateful_transfer_without_final_source_slot_fails_closed(caplog, invali
 
 
 @pytest.mark.parametrize("pp_rank", [0, 1])
-def test_only_a_pp_stage_past_0_drops_its_producer_entry_once_served(pp_rank):
+def test_only_a_pp_stage_past_0_frees_its_ready_event_once_served(pp_rank):
     captured = []
     conn = _make_transfer_connector({}, captured)
     conn.pp_size = 2
     conn.pp_rank = pp_rank
-    conn._completed_prefills["prefill-1"] = {"block_ids": [3], "slot_index": 7}
+    conn._kv_cache_ready_events["prefill-1"] = MagicMock()
 
     conn._execute_transfer(_stateful_write_request(src_block_ids=[3]))
 
     assert len(captured) == 1
-    # Stage 0 keeps its entry for the release, which only it receives.
-    assert ("prefill-1" in conn._completed_prefills) == (pp_rank == 0)
-    assert conn.done_sending == set()
+    assert captured[0][4]["slot_index"] == 7  # the consumer's src_slot_index
+    # Stage 0 keeps its event for the release, which only it receives.
+    assert ("prefill-1" in conn._kv_cache_ready_events) == (pp_rank == 0)
+    assert conn._completed_prefills == {} and conn.done_sending == set()
 
 
 @pytest.mark.parametrize(
@@ -2550,6 +2756,110 @@ def test_a_tp_split_the_state_cannot_take_is_refused(
     assert not nic.mem[_DST_MLA[0] : _DST_SLOT[0]].any()
 
 
+@pytest.fixture
+def _no_cuda_stream(monkeypatch):
+    """The staging stream is a mock: entering it is a no-op here."""
+    from contextlib import nullcontext
+
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    monkeypatch.setattr(mc.torch.cuda, "stream", lambda _s: nullcontext())
+
+
+def _sparse_pp_stage(mc, index_src=1 << 20):
+    """A PP stage of a sparse hybrid (Kimi-K3.1): one MLA and one index region
+    at a 16-token block, the peer's second MLA row and second index layer."""
+    from atom.kv_transfer.disaggregation.types import INDEX_CACHE_ROLE, MLA_KV_ROLE
+
+    writes = []
+    connector = _pp_stage_connector(mc, _ByteNic())
+    connector.block_size = 16
+    connector._block_regions = [(0, 16 * 576), (index_src, 16 * 144)]
+    connector._per_block_bytes_list = [16 * 576, 16 * 144]
+    connector._block_region_roles = [MLA_KV_ROLE, INDEX_CACHE_ROLE]
+    connector._block_head_major_runs = [None, None]
+    connector._block_region_consumer_indices = [1, 3]
+    connector._index_staging_chunk_pages = 256
+    connector._prepare_sharded_index = MagicMock(return_value="gather")
+    connector._gather_sharded_index = MagicMock()
+    connector._send_worker_stream = MagicMock()
+    connector._execute_staged_index_layer_chunk = MagicMock(return_value=True)
+    connector._rdma_write = lambda _t, src, dst, sizes, *_a, **_k: (
+        writes.extend(zip(src, dst, sizes)) or True
+    )
+    request = _dcp_tp_request()
+    request["consumer_block_base_addrs"] = [1 << 22, 2 << 22, 3 << 22, 4 << 22]
+    request["consumer_block_bpb"] = [16 * 576, 16 * 576, 16 * 144, 16 * 144]
+    request["consumer_region_roles"] = [MLA_KV_ROLE] * 2 + [INDEX_CACHE_ROLE] * 2
+    return connector, request, writes
+
+
+def test_slot_transfer_gathers_index_pages_onto_the_dcp_plan(_no_cuda_stream):
+    """A stateful model's PP stage sends through the slot path: its MLA tokens
+    relayout per token, its preshuffled index pages, which split below one
+    16-row tile, go through the staged gather once the prefill is ready."""
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    index_src = 1 << 20
+    connector, request, writes = _sparse_pp_stage(mc, index_src)
+    ready = object()
+    # The write's deadline bounds the staged gather too.
+    request["_deadline"] = deadline = time.monotonic() + 3600
+
+    assert mc.MooncakeConnector._execute_block_slot_transfer(
+        connector,
+        request,
+        "consumer:1234",
+        [0, 1, 2, 3],
+        [1, 2],
+        {"slot_index": 5},
+        "req-1",
+        kv_cache_ready_event=ready,
+    )
+
+    connector._send_worker_stream().wait_event.assert_called_once_with(ready)
+    connector._execute_staged_index_layer_chunk.assert_called_once_with(
+        "consumer:1234",
+        1,
+        4 << 22,
+        16 * 144,
+        [1, 2],
+        "req-1",
+        "gather",
+        engine=None,
+        deadline=deadline,
+    )
+    # DCP rank 1 of 2 owns the 32 odd tokens of the 64-token prompt.
+    mla = [w for w in writes if 2 << 22 <= w[1] < 3 << 22]
+    assert len(mla) == 32 and all(size == 576 for _, _, size in mla)
+    assert not any(index_src <= src < 2 * index_src for src, _, _ in writes)
+
+
+def test_index_regions_without_staging_name_the_backend_opt_out():
+    """A pooled index opts out of staging; the refusal says so, not misconfig."""
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    connector, _, _ = _sparse_pp_stage(mc)
+    connector._prepare_sharded_index = connector._gather_sharded_index = None
+
+    with pytest.raises(RuntimeError, match=r"index regions \[1\].*no index staging"):
+        connector._stages_sharded_index(1)
+
+
+def test_slot_transfer_refuses_index_staging_without_a_ready_event(_no_cuda_stream):
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    connector, request, _ = _sparse_pp_stage(mc)
+
+    with pytest.raises(RuntimeError, match="ready event"):
+        _run_slot_transfer(mc, connector, request)
+    connector._execute_staged_index_layer_chunk.assert_not_called()
+
+
 def test_dcp_index_staging_waits_for_request_ready_event(monkeypatch):
     mc = pytest.importorskip(
         "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
@@ -2979,7 +3289,7 @@ def test_concurrent_pd_requests_keep_their_selected_engine(has_slot_data, matche
         conn._rail_pool = SimpleNamespace(get=engines.__getitem__)
     barrier = threading.Barrier(2)
 
-    def transfer(data, target, *_args, engine=None):
+    def transfer(data, target, *_args, engine=None, **_):
         # Both selections must finish before either write. Mutating the
         # connector's shared engine here would send a request on the wrong rail.
         barrier.wait(timeout=10)
@@ -3096,3 +3406,42 @@ def test_staged_index_write_preserves_selected_engine(monkeypatch):
     )
     staging_stream.synchronize.assert_called_once()
     conn._index_staging_slots.release.assert_called_once_with(3)
+
+
+def test_mooncake_refuses_per_request_state_it_cannot_move():
+    """GDN/KDA state moves only through slot regions: a model whose backend
+    publishes none is refused at registration, before any receive."""
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    from atom.kv_transfer.disaggregation.types import (
+        KVTransferRegion,
+        KVTransferTensors,
+        PageRegion,
+    )
+
+    pages = [PageRegion(KVTransferRegion(1 << 20, 64, 16))]
+    transfer = KVTransferTensors(pages=pages, slot_regions=[], num_slots=0)
+    conn = object.__new__(mc.MooncakeConnector)
+    state = SimpleNamespace(per_request_state=True)
+    with pytest.raises(NotImplementedError, match="moriio"):
+        conn.register_kv_caches({"gdn": state}, transfer_tensors=transfer)
+
+
+def test_a_tp1_producer_slot_is_the_head_split_regions_k_times_wider():
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    mine = [1146880, 1146880, 64]
+    segments = [(32768,) * 35, (32768,) * 35, (64,)]
+    replicated = [False, False, True]
+    assert mc.producer_slot_bps(mine, segments, replicated, 4, 1) == [
+        4587520,
+        4587520,
+        64,
+    ]
+    assert mc.producer_slot_bps(mine, segments, replicated, 4, 4) == mine
+    assert mc.producer_slot_bps(mine, None, None, 4, 1) == mine
+    # A producer that predates the field publishes no TP: read as equal.
+    assert mc.MooncakeAgentMetadata(engine_id="p", rpc_port=1).tp_size is None
+    assert mc.producer_slot_bps(mine, segments, replicated, 4, None) == mine

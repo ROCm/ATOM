@@ -3,7 +3,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::{ConfigError, ConfigResult};
-use crate::core::{prepare_pool::PoolConfig, runtime::default_prepare_workers, ConnectionMode};
+use crate::core::{
+    prepare_pool::PoolConfig, runtime::default_prepare_workers, ConnectionMode, WorkerType,
+};
 
 /// Backend runtime type for inference workers.
 /// Determines PD-disaggregation protocol (SGLang dual-dispatch+bootstrap vs vLLM Mooncake kv_transfer_params).
@@ -16,6 +18,47 @@ pub enum BackendType {
     Vllm,
     #[serde(rename = "atom")]
     Atom,
+}
+
+/// Native vLLM HTTP P/D wire protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum VllmKvConnector {
+    #[default]
+    Mooncake,
+    MoriioRead,
+    MoriioWrite,
+}
+
+impl VllmKvConnector {
+    pub fn is_moriio(self) -> bool {
+        matches!(self, Self::MoriioRead | Self::MoriioWrite)
+    }
+}
+
+/// Exact native MoRI endpoints for one HTTP worker with a node-local DP pool.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VllmMoriioPeer {
+    pub url: String,
+    pub host: String,
+    pub handshake_port: u16,
+    pub notify_port: u16,
+    pub tp_size: usize,
+    pub dp_size: usize,
+}
+
+impl std::str::FromStr for VllmKvConnector {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "mooncake" => Ok(Self::Mooncake),
+            "moriio-read" => Ok(Self::MoriioRead),
+            "moriio-write" => Ok(Self::MoriioWrite),
+            other => Err(format!("unsupported vLLM KV connector: {other}")),
+        }
+    }
 }
 
 /// How the ATOM PD router pairs prefill and decode DP ranks.
@@ -56,10 +99,15 @@ impl std::str::FromStr for AtomPdRankMappingPolicy {
 /// Idle time before a session binding is eligible for a new placement.
 pub const DEFAULT_SESSION_AFFINITY_TTL_SECS: u64 = 120 * 60;
 
-/// Comma-separated session headers. The first non-empty value wins.
-/// `x-correlation-id` is not a session key: this router treats it as a per-request id.
-pub const DEFAULT_SESSION_ID_HEADERS: &str =
-    "x-dynamo-session-id,x-session-id,x-smg-routing-key,x-session-affinity";
+/// Session headers, in order. The first non-empty value wins. Workers receive
+/// all of them. `x-correlation-id` is not a session key: this router treats it
+/// as a per-request id.
+pub const DEFAULT_SESSION_ID_HEADERS: [&str; 4] = [
+    "x-dynamo-session-id",
+    "x-session-id",
+    "x-smg-routing-key",
+    "x-session-affinity",
+];
 
 /// Most bindings one session table holds. A key that is not stable per session,
 /// such as a per-request value, would otherwise grow the table for a whole TTL.
@@ -110,12 +158,58 @@ pub enum SessionParentMode {
     Group,
 }
 
+/// What keys a request's session: the headers checked in order, and how a
+/// parent session groups its children.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionKeys {
+    pub headers: Vec<String>,
+    pub parent_mode: SessionParentMode,
+}
+
+impl SessionKeys {
+    /// What `dp_sticky` keys on with session affinity off, as it did before
+    /// session affinity: `x-session-id` only, without parent groups.
+    pub fn legacy() -> Self {
+        Self {
+            headers: vec!["x-session-id".to_string()],
+            parent_mode: SessionParentMode::Independent,
+        }
+    }
+}
+
+/// Session affinity as the policies get it, resolved once from the config by
+/// [`RouterConfig::session_settings`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSettings {
+    /// `None` when session affinity is off; `dp_sticky` then keys on
+    /// [`SessionKeys::legacy`].
+    pub keys: Option<SessionKeys>,
+    pub ttl_secs: u64,
+    pub max_entries: usize,
+    pub mode: SessionAffinityMode,
+    /// Pools whose policy, other than `dp_sticky`, also gets the session table.
+    pub pools: Vec<SessionAffinityPool>,
+}
+
+impl SessionSettings {
+    /// Whether a policy other than `dp_sticky` in `pool` gets the session table.
+    pub fn wraps(&self, pool: SessionAffinityPool) -> bool {
+        self.keys.is_some() && self.pools.contains(&pool)
+    }
+}
+
+impl Default for SessionSettings {
+    fn default() -> Self {
+        SessionAffinityConfig::default().settings()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionAffinityConfig {
     /// Headers checked in order for a session key. An empty list turns session
-    /// affinity off for every policy but `dp_sticky`, which then keys on
-    /// `x-session-id` only.
+    /// affinity off, parent groups and the table around other policies
+    /// included.
     pub session_id_headers: Vec<String>,
     pub ttl_secs: u64,
     pub max_entries: usize,
@@ -129,10 +223,7 @@ pub struct SessionAffinityConfig {
 impl Default for SessionAffinityConfig {
     fn default() -> Self {
         Self {
-            session_id_headers: DEFAULT_SESSION_ID_HEADERS
-                .split(',')
-                .map(str::to_string)
-                .collect(),
+            session_id_headers: DEFAULT_SESSION_ID_HEADERS.map(str::to_string).to_vec(),
             ttl_secs: DEFAULT_SESSION_AFFINITY_TTL_SECS,
             max_entries: DEFAULT_SESSION_AFFINITY_MAX_ENTRIES,
             mode: SessionAffinityMode::Hard,
@@ -143,13 +234,19 @@ impl Default for SessionAffinityConfig {
 }
 
 impl SessionAffinityConfig {
-    pub fn is_enabled(&self) -> bool {
-        !self.session_id_headers.is_empty()
-    }
-
-    /// Whether a policy other than `dp_sticky` in `pool` gets the session table.
-    pub fn wraps(&self, pool: SessionAffinityPool) -> bool {
-        self.is_enabled() && self.pools.contains(&pool)
+    /// These settings, with session affinity off when the header list is empty.
+    /// Use [`RouterConfig::session_settings`], which also turns it off for gRPC.
+    pub fn settings(&self) -> SessionSettings {
+        SessionSettings {
+            keys: (!self.session_id_headers.is_empty()).then(|| SessionKeys {
+                headers: self.session_id_headers.clone(),
+                parent_mode: self.parent_mode,
+            }),
+            ttl_secs: self.ttl_secs,
+            max_entries: self.max_entries,
+            mode: self.mode,
+            pools: self.pools.clone(),
+        }
     }
 
     /// Reject settings that would expire every request, bound nothing, or name a
@@ -198,18 +295,27 @@ pub struct RouterConfig {
     #[serde(default)]
     pub backend: BackendType,
     #[serde(default)]
+    pub vllm_kv_connector: VllmKvConnector,
+    #[serde(default)]
+    pub vllm_moriio_peers: Vec<VllmMoriioPeer>,
+    #[serde(default)]
     pub connection_mode: ConnectionMode,
     #[serde(default)]
     pub atom_standalone: bool,
     #[serde(default)]
     pub atom_pd_rank_mapping_policy: AtomPdRankMappingPolicy,
+    /// Send each request to an ATOM gRPC worker over its instance's Session, but one
+    /// sampling `n` above 1, which keeps its Generate call.
+    #[serde(default)]
+    pub atom_grpc_session: bool,
     /// ATOM PD relay: open D's leg together with P's and send P's KV metadata
     /// late (`--atom-pd-concurrent`; D needs `ATOM_PD_LATE_KV=1`).
     #[serde(default)]
     pub atom_pd_concurrent: bool,
 
     pub policy: PolicyConfig,
-    /// Session table layered on every policy. Prefill and decode each get a table.
+    /// Session table settings for `dp_sticky`, and for other policies in the
+    /// pools `pools` lists. Each pool gets its own table.
     #[serde(default)]
     pub session_affinity: SessionAffinityConfig,
     pub host: String,
@@ -219,7 +325,13 @@ pub struct RouterConfig {
     pub worker_startup_timeout_secs: u64,
     pub worker_startup_check_interval_secs: u64,
     pub dp_aware: bool,
-    /// Follow the KV cache events each worker reports at `/kv_event_sources`.
+    /// With `dp_aware`, the pools (`WorkerType::as_str`) whose workers are registered
+    /// as their DP ranks; empty: every pool. A worker of a pool left out stays one
+    /// worker, and its engine places each request on a rank.
+    #[serde(default)]
+    pub dp_aware_pools: Vec<String>,
+    /// Follow the KV cache events each worker reports at `/kv_event_sources`, or, an
+    /// ATOM gRPC worker, in its GetServerInfo.
     #[serde(default)]
     pub kv_events: bool,
     /// The admin port of each master of the Mooncake Store a worker offloads to.
@@ -451,13 +563,26 @@ pub enum RoutingMode {
 }
 
 /// Encode workers of PD mode: each runs a request's vision encoder ahead of prefill
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EncodeConfig {
     #[serde(default)]
     pub urls: Vec<String>,
     /// Falls back to the main policy when unset
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<PolicyConfig>,
+    /// How long P waits for E before encoding the media itself
+    #[serde(default = "default_encode_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+impl Default for EncodeConfig {
+    fn default() -> Self {
+        Self {
+            urls: Vec::new(),
+            policy: None,
+            timeout_secs: default_encode_timeout_secs(),
+        }
+    }
 }
 
 impl EncodeConfig {
@@ -516,6 +641,15 @@ impl RoutingMode {
             _ => main_policy,
         }
     }
+
+    /// How long P waits for E in PD mode before encoding the media itself
+    pub fn encode_timeout(&self) -> Duration {
+        let secs = match self {
+            RoutingMode::PrefillDecode { encode, .. } => encode.timeout_secs,
+            _ => default_encode_timeout_secs(),
+        };
+        Duration::from_secs(secs)
+    }
 }
 
 /// Policy configuration for routing
@@ -529,9 +663,23 @@ pub enum PolicyConfig {
     RoundRobin,
 
     /// Session-affinity policy for data-parallel workers.
-    /// Requests with the same session key are routed to the same healthy worker.
+    /// Requests with the same session key are routed to the same healthy worker;
+    /// a new prefill session goes to the worker with the least prefill load.
     #[serde(rename = "dp_sticky")]
-    DpSticky,
+    DpSticky {
+        /// Prefill load of one in-flight request, in tokens (default: 512)
+        #[serde(default = "default_request_token_equivalent")]
+        request_token_equivalent: u64,
+        /// Move an established, not inherited prefill session at its next request
+        /// when its worker's prefill load exceeds `least load * factor + slack`
+        /// (default: unset, never)
+        #[serde(default)]
+        rebalance_factor: Option<f64>,
+        /// Prefill tokens a session's worker may carry above `least load * factor`
+        /// before the session moves (default: 0)
+        #[serde(default)]
+        rebalance_slack: u64,
+    },
 
     #[serde(rename = "cache_aware")]
     CacheAware {
@@ -578,6 +726,16 @@ pub enum PolicyConfig {
         #[serde(default = "default_agentic_max_tree_size")]
         max_tree_size: usize,
     },
+
+    /// Lowest outstanding decode cost at `url@rank`: prompt tokens charged to its
+    /// decode plus one request-equivalent per in-flight request.
+    #[serde(rename = "least_load")]
+    LeastLoad {
+        /// Cost of one in-flight request, in tokens. Same default as `agentic`
+        /// and the engine's `ATOM_DP_LB_REQ_EQUIV`.
+        #[serde(default = "default_request_token_equivalent")]
+        request_token_equivalent: u64,
+    },
 }
 
 fn default_request_token_equivalent() -> u64 {
@@ -603,16 +761,45 @@ fn default_load_factor() -> f64 {
 }
 
 impl PolicyConfig {
+    /// `dp_sticky` with its defaults: load-aware prefill placement, no rebalancing.
+    pub fn dp_sticky() -> Self {
+        let defaults = crate::policies::DpStickyConfig::default();
+        PolicyConfig::DpSticky {
+            request_token_equivalent: defaults.request_token_equivalent,
+            rebalance_factor: defaults.rebalance_factor,
+            rebalance_slack: defaults.rebalance_slack,
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             PolicyConfig::Random => "random",
             PolicyConfig::RoundRobin => "round_robin",
-            PolicyConfig::DpSticky => "dp_sticky",
+            PolicyConfig::DpSticky { .. } => "dp_sticky",
             PolicyConfig::CacheAware { .. } => "cache_aware",
             PolicyConfig::PowerOfTwo { .. } => "power_of_two",
             PolicyConfig::PrefixHash { .. } => "prefix_hash",
             PolicyConfig::Agentic { .. } => "agentic",
+            PolicyConfig::LeastLoad { .. } => "least_load",
         }
+    }
+
+    /// The pools this policy can place; see [`policy_pools`].
+    pub fn pools(&self) -> (&'static [&'static str], &'static str) {
+        policy_pools(self.name())
+    }
+}
+
+/// The pools (`regular`, `prefill`, `decode`, `encode`) the policy named `name` can
+/// place, and why it cannot place the others. Config validation and the worker-label
+/// path both read it.
+pub fn policy_pools(name: &str) -> (&'static [&'static str], &'static str) {
+    match name {
+        // Decode has no prefill charge, so agentic would pin long sessions to it.
+        "agentic" => (&["regular", "prefill", "encode"], "places prefill only"),
+        // Its cost is the PD decode charge, which no other pool carries.
+        "least_load" => (&["decode"], "places PD decode only"),
+        _ => (&["regular", "prefill", "decode", "encode"], ""),
     }
 }
 
@@ -709,6 +896,10 @@ fn default_mooncake_admin_port() -> u16 {
     9003
 }
 
+fn default_encode_timeout_secs() -> u64 {
+    30
+}
+
 fn default_kv_storage_deadline_ms() -> u64 {
     3
 }
@@ -724,6 +915,8 @@ impl Default for RouterConfig {
                 worker_urls: vec![],
             },
             backend: BackendType::Sglang,
+            vllm_kv_connector: VllmKvConnector::Mooncake,
+            vllm_moriio_peers: Vec::new(),
             policy: PolicyConfig::Random,
             session_affinity: SessionAffinityConfig::default(),
             host: "0.0.0.0".to_string(),
@@ -733,6 +926,7 @@ impl Default for RouterConfig {
             worker_startup_timeout_secs: 1800, // 30 minutes for large model loading
             worker_startup_check_interval_secs: 30,
             dp_aware: false,
+            dp_aware_pools: Vec::new(),
             kv_events: false,
             mooncake_admin_port: default_mooncake_admin_port(),
             kv_storage_deadline_ms: default_kv_storage_deadline_ms(),
@@ -754,6 +948,7 @@ impl Default for RouterConfig {
             connection_mode: ConnectionMode::Http,
             atom_standalone: false,
             atom_pd_rank_mapping_policy: AtomPdRankMappingPolicy::None,
+            atom_grpc_session: false,
             atom_pd_concurrent: false,
             model_path: None,
             tokenizer_path: None,
@@ -766,20 +961,55 @@ impl Default for RouterConfig {
 }
 
 impl RouterConfig {
-    /// Session affinity as the policies get it. gRPC workers do not support it:
-    /// the gRPC pipeline reports no dispatch or failure to the policies, so a
-    /// binding could never be released. There the session headers and parent
-    /// groups are off, and `dp_sticky` keys on `x-session-id` as it did before
-    /// session affinity; the TTL and table size still bound its table.
-    pub fn effective_session_affinity(&self) -> SessionAffinityConfig {
+    /// Session affinity as every policy gets it; the one place that decides
+    /// whether it is on. It is off with an empty header list, and with gRPC
+    /// workers: the gRPC pipeline reports no dispatch or failure to the
+    /// policies, so a binding could never be released. Off, `dp_sticky` keys on
+    /// [`SessionKeys::legacy`]; the TTL and table size still bound its table.
+    pub fn session_settings(&self) -> SessionSettings {
+        let mut settings = self.session_affinity.settings();
         if matches!(self.connection_mode, ConnectionMode::Grpc { .. }) {
-            return SessionAffinityConfig {
-                session_id_headers: Vec::new(),
-                parent_mode: SessionParentMode::Independent,
-                ..self.session_affinity.clone()
-            };
+            settings.keys = None;
         }
-        self.session_affinity.clone()
+        settings
+    }
+
+    /// Whether a worker of `worker_type` is registered as its DP ranks
+    /// (`url@rank`): under `dp_aware`, the workers of every pool, or of the
+    /// pools `dp_aware_pools` names.
+    pub fn addresses_dp_ranks(&self, worker_type: &WorkerType) -> bool {
+        self.dp_aware
+            && (self.dp_aware_pools.is_empty()
+                || (self.dp_aware_pools.iter()).any(|pool| pool == worker_type.as_str()))
+    }
+
+    /// What to tell the operator when `dp_aware_pools` names no pool this routing
+    /// mode starts workers in: no worker it starts with is addressed by DP rank,
+    /// as if `dp_aware` were off. Not an error, because workers of any pool can
+    /// be added through the worker API later. The server logs it at start-up,
+    /// once logging is up (validation runs before that).
+    pub fn dp_aware_pools_warning(&self) -> Option<String> {
+        if !self.dp_aware || self.dp_aware_pools.is_empty() {
+            return None;
+        }
+        // The pools the mode starts workers in: encode only with encode workers.
+        let prefill = WorkerType::Prefill {
+            bootstrap_port: None,
+        };
+        let pools: &[WorkerType] = match &self.mode {
+            RoutingMode::Regular { .. } => &[WorkerType::Regular],
+            RoutingMode::PrefillDecode { encode, .. } if encode.urls.is_empty() => {
+                &[prefill, WorkerType::Decode]
+            }
+            RoutingMode::PrefillDecode { .. } => &[prefill, WorkerType::Decode, WorkerType::Encode],
+        };
+        (!pools.iter().any(|pool| self.addresses_dp_ranks(pool))).then(|| {
+            format!(
+                "--dp-aware-pools {} names no pool of this routing mode: no worker the \
+                 router starts with is addressed by DP rank",
+                self.dp_aware_pools.join(",")
+            )
+        })
     }
 
     /// Preparation settings, with the legacy ext-proc options filling unset
@@ -841,15 +1071,20 @@ impl RouterConfig {
         })
     }
 
-    /// Whether the HTTP PD router's and ext-proc's planners select decode first and
-    /// prefill on the decode's DP rank: the ATOM backend with idx2idx rank mapping. gRPC
-    /// PD does not map ranks.
+    /// Whether the planner of the router that runs selects decode first and prefill on
+    /// the decode's DP rank. Over HTTP (the PD router and ext-proc): the ATOM backend with
+    /// idx2idx rank mapping. Over gRPC: idx2idx rank mapping alone, as the gRPC PD router
+    /// detects each worker's runtime instead of reading `--backend`; `AtomPairs` then
+    /// moves an ATOM pair's prefill to that rank.
     pub fn prefill_on_decode_rank(&self) -> bool {
-        matches!(self.backend, BackendType::Atom)
-            && matches!(
-                self.atom_pd_rank_mapping_policy,
-                AtomPdRankMappingPolicy::Idx2Idx
-            )
+        let idx2idx = matches!(
+            self.atom_pd_rank_mapping_policy,
+            AtomPdRankMappingPolicy::Idx2Idx
+        );
+        match self.connection_mode {
+            ConnectionMode::Grpc { .. } => idx2idx,
+            ConnectionMode::Http => idx2idx && matches!(self.backend, BackendType::Atom),
+        }
     }
 
     /// Whether the HTTP PD router dispatches an ATOM relay's decode leg
@@ -908,8 +1143,11 @@ impl RouterConfig {
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_atom_with_idx2idx_plans_prefill_on_the_decode_rank() {
+    /// `prefill_on_decode_rank` under `connection_mode`, for every backend and rank mapping.
+    fn plans_prefill_on_the_decode_rank(
+        connection_mode: ConnectionMode,
+    ) -> Vec<(BackendType, AtomPdRankMappingPolicy, bool)> {
+        let mut plans = Vec::new();
         for backend in [BackendType::Sglang, BackendType::Vllm, BackendType::Atom] {
             for mapping in [
                 AtomPdRankMappingPolicy::None,
@@ -918,18 +1156,109 @@ mod tests {
                 let config = RouterConfig {
                     backend,
                     atom_pd_rank_mapping_policy: mapping,
+                    connection_mode: connection_mode.clone(),
                     ..Default::default()
                 };
-                assert_eq!(
-                    config.prefill_on_decode_rank(),
-                    matches!(
-                        (backend, mapping),
-                        (BackendType::Atom, AtomPdRankMappingPolicy::Idx2Idx)
-                    ),
-                    "{backend:?} {mapping}"
-                );
+                plans.push((backend, mapping, config.prefill_on_decode_rank()));
             }
         }
+        plans
+    }
+
+    #[test]
+    fn over_http_only_atom_with_idx2idx_plans_prefill_on_the_decode_rank() {
+        for (backend, mapping, plans) in plans_prefill_on_the_decode_rank(ConnectionMode::Http) {
+            let atom_idx2idx = matches!(
+                (backend, mapping),
+                (BackendType::Atom, AtomPdRankMappingPolicy::Idx2Idx)
+            );
+            assert_eq!(plans, atom_idx2idx, "{backend:?} {mapping}");
+        }
+    }
+
+    #[test]
+    fn over_grpc_idx2idx_plans_prefill_on_the_decode_rank_for_every_backend() {
+        let grpc = ConnectionMode::Grpc { port: None };
+        for (backend, mapping, plans) in plans_prefill_on_the_decode_rank(grpc) {
+            let idx2idx = mapping == AtomPdRankMappingPolicy::Idx2Idx;
+            assert_eq!(plans, idx2idx, "{backend:?} {mapping}");
+        }
+    }
+
+    #[test]
+    fn dp_ranks_are_addressed_on_the_named_pools() {
+        let config = |dp_aware, pools: &[&str]| RouterConfig {
+            dp_aware,
+            dp_aware_pools: pools.iter().map(|pool| pool.to_string()).collect(),
+            ..Default::default()
+        };
+        let prefill = WorkerType::Prefill {
+            bootstrap_port: None,
+        };
+        let types = [
+            WorkerType::Regular,
+            prefill,
+            WorkerType::Decode,
+            WorkerType::Encode,
+        ];
+        for worker_type in &types {
+            assert!(config(true, &[]).addresses_dp_ranks(worker_type));
+            assert!(!config(false, &[]).addresses_dp_ranks(worker_type));
+            assert!(!config(false, &["prefill"]).addresses_dp_ranks(worker_type));
+            assert_eq!(
+                config(true, &["prefill", "encode"]).addresses_dp_ranks(worker_type),
+                matches!(worker_type, WorkerType::Prefill { .. } | WorkerType::Encode),
+                "{worker_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pool_list_that_names_no_pool_of_the_mode_is_a_warning() {
+        let pd = RoutingMode::PrefillDecode {
+            prefill_urls: vec![("http://p:8000".to_string(), None)],
+            decode_urls: vec!["http://d:8000".to_string()],
+            prefill_policy: None,
+            decode_policy: None,
+            encode: Default::default(),
+        };
+        let regular = RoutingMode::Regular {
+            worker_urls: vec!["http://w:8000".to_string()],
+        };
+        let warning = |mode: &RoutingMode, dp_aware, pools: &[&str]| {
+            let config = RouterConfig {
+                mode: mode.clone(),
+                // Encode workers need the ATOM backend.
+                backend: BackendType::Atom,
+                dp_aware,
+                dp_aware_pools: pools.iter().map(|pool| pool.to_string()).collect(),
+                ..Default::default()
+            };
+            // Never an error: workers of any pool can be added later.
+            assert_eq!(
+                config.validate().map_err(|e| e.to_string()),
+                Ok(()),
+                "{pools:?}"
+            );
+            config.dp_aware_pools_warning()
+        };
+        let message = warning(&regular, true, &["prefill", "decode"]).unwrap();
+        assert!(
+            message.contains("--dp-aware-pools prefill,decode names no pool"),
+            "{message}"
+        );
+        assert!(warning(&pd, true, &["regular"]).is_some());
+        assert_eq!(warning(&regular, true, &["regular", "prefill"]), None);
+        // Encode is a pool of the mode only where it starts encode workers.
+        assert!(warning(&pd, true, &["encode"]).is_some());
+        let mut pd_encode = pd.clone();
+        if let RoutingMode::PrefillDecode { encode, .. } = &mut pd_encode {
+            encode.urls = vec!["http://e:8000".to_string()];
+        }
+        assert_eq!(warning(&pd_encode, true, &["encode"]), None);
+        assert_eq!(warning(&pd, true, &["decode", "encode"]), None);
+        assert_eq!(warning(&regular, true, &[]), None);
+        assert_eq!(warning(&regular, false, &[]), None);
     }
 
     #[test]
@@ -1015,23 +1344,41 @@ mod tests {
     }
 
     #[test]
-    fn grpc_workers_turn_session_affinity_off() {
-        let http = RouterConfig::default();
-        assert_eq!(http.effective_session_affinity(), http.session_affinity);
-
-        let grpc = RouterConfig {
-            connection_mode: ConnectionMode::Grpc { port: None },
-            session_affinity: SessionAffinityConfig {
-                ttl_secs: 60,
-                parent_mode: SessionParentMode::Group,
-                ..SessionAffinityConfig::default()
-            },
+    fn session_keys_are_resolved_per_mode() {
+        let grouped = SessionAffinityConfig {
+            ttl_secs: 60,
+            parent_mode: SessionParentMode::Group,
+            ..SessionAffinityConfig::default()
+        };
+        let config = |connection_mode, session_affinity| RouterConfig {
+            connection_mode,
+            session_affinity,
             ..RouterConfig::default()
         };
-        let effective = grpc.effective_session_affinity();
-        assert!(!effective.is_enabled());
-        assert_eq!(effective.parent_mode, SessionParentMode::Independent);
-        assert_eq!(effective.ttl_secs, 60);
+        let off = SessionAffinityConfig {
+            session_id_headers: Vec::new(),
+            ..grouped.clone()
+        };
+        for (name, config, keys) in [
+            (
+                "http",
+                config(ConnectionMode::Http, grouped.clone()),
+                Some(SessionKeys {
+                    headers: DEFAULT_SESSION_ID_HEADERS.map(str::to_string).to_vec(),
+                    parent_mode: SessionParentMode::Group,
+                }),
+            ),
+            (
+                "grpc",
+                config(ConnectionMode::Grpc { port: None }, grouped.clone()),
+                None,
+            ),
+            ("off", config(ConnectionMode::Http, off), None),
+        ] {
+            let settings = config.session_settings();
+            assert_eq!(settings.keys, keys, "{name}");
+            assert_eq!(settings.ttl_secs, 60, "{name}");
+        }
     }
 
     #[test]
@@ -1174,7 +1521,7 @@ mod tests {
     fn test_policy_config_name() {
         assert_eq!(PolicyConfig::Random.name(), "random");
         assert_eq!(PolicyConfig::RoundRobin.name(), "round_robin");
-        assert_eq!(PolicyConfig::DpSticky.name(), "dp_sticky");
+        assert_eq!(PolicyConfig::dp_sticky().name(), "dp_sticky");
 
         let cache_aware = PolicyConfig::CacheAware {
             cache_threshold: 0.8,
@@ -1208,9 +1555,15 @@ mod tests {
         let json = serde_json::to_string(&random).unwrap();
         assert_eq!(json, r#"{"type":"random"}"#);
 
-        let dp_sticky = PolicyConfig::DpSticky;
+        let dp_sticky = PolicyConfig::dp_sticky();
         let json = serde_json::to_string(&dp_sticky).unwrap();
-        assert_eq!(json, r#"{"type":"dp_sticky"}"#);
+        assert_eq!(
+            json,
+            r#"{"type":"dp_sticky","request_token_equivalent":512,"rebalance_factor":null,"rebalance_slack":0}"#
+        );
+        // A config written before dp_sticky had settings takes their defaults.
+        let parsed: PolicyConfig = serde_json::from_str(r#"{"type":"dp_sticky"}"#).unwrap();
+        assert_eq!(format!("{parsed:?}"), format!("{dp_sticky:?}"));
 
         let cache_aware = PolicyConfig::CacheAware {
             cache_threshold: 0.8,

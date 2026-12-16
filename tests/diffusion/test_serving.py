@@ -9,6 +9,8 @@ lifecycle.
 
 import os
 import pickle
+import queue
+from types import SimpleNamespace
 
 import pytest
 
@@ -296,6 +298,31 @@ def test_workers_start_with_the_log_level_and_get_their_rendezvous(monkeypatch):
     assert [level for level, _ in spawn.started] == ["DEBUG", "DEBUG"]
     assert [args[-2:] for _, args in spawn.started] == [("192.0.2.1", "29511")] * 2
     assert os.environ["ATOM_LOG_LEVEL"] == "INFO"
+
+
+def _manager_awaiting(outputs, ready_timeout_s):
+    """A DiffusionCoreManager with only what _await_ready reads, its workers
+    alive and *outputs* already on its queue."""
+    manager = object.__new__(core_manager.DiffusionCoreManager)
+    manager.config = SimpleNamespace(num_gpus=len(outputs) or 2)
+    manager.ready_timeout_s = ready_timeout_s
+    manager.outputs = queue.Queue()
+    for output in outputs:
+        manager.outputs.put(output)
+    manager._assert_workers_alive = lambda: None
+    return manager
+
+
+def test_a_ready_that_arrived_by_the_deadline_counts_after_it():
+    """Every rank reported READY in time; the manager reaching the queue only
+    after the deadline is not a rank that failed to start."""
+    ready = [EngineOutput(type=OutputType.READY, rank=r) for r in range(2)]
+    _manager_awaiting(ready, ready_timeout_s=0.0)._await_ready()
+
+
+def test_no_ready_by_the_deadline_is_a_timeout():
+    with pytest.raises(TimeoutError, match=r"ranks \[0, 1\]"):
+        _manager_awaiting([], ready_timeout_s=0.0)._await_ready()
 
 
 def test_a_worker_sets_its_rendezvous_and_attention_backend(monkeypatch):

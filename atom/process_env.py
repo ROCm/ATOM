@@ -29,6 +29,7 @@ write is AITER's, not ATOM's, which is why the rule's scan does not list it.
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -36,14 +37,24 @@ from contextlib import contextmanager
 from atom.metrics.prometheus import metrics_directory
 from atom.mono import polling_env
 
-# The launch an ATOM_PRELOAD=1 API server names for its processes, which they
-# start a weight cache daemon from (atom.model_loader.weight_cache.preload).
-PRELOAD_LAUNCH_ENV = "ATOM_PRELOAD_LAUNCH"
+logger = logging.getLogger("atom")
+
 # A diffusion worker's packed attention backend
 # (atom.diffusion.attention.resolve_attention_backend).
 DIFFUSION_ATTENTION_BACKEND_ENV = "ATOM_DIFFUSION_ATTN_BACKEND"
 # prometheus_client's multiprocess storage, read when it is imported.
 _METRICS_DIR_ENV = "PROMETHEUS_MULTIPROC_DIR"
+# How ROCr's thunk backs host memory a GPU maps, read once, as a process opens
+# the GPU (``gpu_worker_env``).
+_HOST_MEMORY_ENV = "HSA_USERPTR_FOR_PAGED_MEM"
+# The size, in MiB, from which HIP copies between pageable host memory and a
+# GPU (either direction) by registering the caller's own pages rather than
+# through its staging buffer, read once, as a process opens the GPU
+# (``pageable_copy_env``).
+_PINNED_MIN_XFER_ENV = "GPU_PINNED_MIN_XFER_SIZE"
+# 4 TiB: larger than any single copy. vLLM's ROCm platform sets the same value
+# (vllm-project/vllm#56343).
+_PINNED_MIN_XFER_NEVER = str(4 * 1024 * 1024)
 
 
 def _apply(values: Mapping[str, str | None]) -> None:
@@ -71,6 +82,68 @@ def scoped_env(**values: str | None) -> Iterator[None]:
         _apply(before)
 
 
+def pageable_copy_env() -> dict[str, str]:
+    """What a process that copies checkpoint weights to a GPU starts with,
+    for ``scoped_env`` around its spawn (part of ``gpu_worker_env``; alone
+    around the weight cache daemon's rank processes). Under the vLLM and
+    SGLang plugins the host sets the same value itself.
+
+    ``GPU_PINNED_MIN_XFER_SIZE`` past any copy's size unless the launcher set
+    it: HIP then copies between pageable host memory and the GPU, in either
+    direction, through its own staging buffer (a CPU memcpy through
+    ``hipHostMalloc`` memory, 1 MiB at a time, and the GPU copy), for the
+    process's whole life, not only while it loads. At ROCm 7.2's default
+    (1 MiB; ``1`` restores it there) a larger copy registers the caller's
+    pages with the driver instead and the GPU reads or writes them in place.
+    A loader's pages are a safetensors file's mapping, private and
+    writable, registered one tensor at a time from 16 threads a rank. KFD
+    faults a writable mapping's pages for write as it pins them, which breaks
+    copy-on-write: every page is copied out of the page cache into anonymous
+    memory during the pin (ROCm/rocm-systems#15545), about doubling the host
+    memory of the weights copied that way while the kernel reclaims the page
+    cache to fit a checkpoint larger than RAM. Each registration is also a
+    userptr range KFD evicts the process's queues for whenever the kernel
+    touches it: vLLM measured its load at 232 s with and 108 s without
+    (vllm-project/vllm#56343). It is the one copy path on which ATOM's CI has
+    found a weight wrong on the GPU right after load with the file intact (a
+    few NaN in one bf16 tensor on one rank, #4274's checksums; never in a
+    tensor that goes through ``ExpertStagingPool``'s pinned buffers); what on
+    it loses the bytes is not known. A workaround, to revisit once ROCm pins
+    the source of a host-to-device copy read-only (rocm-systems#15545 and its
+    KFD change), where the pinned path is the faster one. Torch's pinned
+    tensors are ``hipHostMalloc`` memory and are copied in place either way."""
+    return {
+        _PINNED_MIN_XFER_ENV: os.environ.get(
+            _PINNED_MIN_XFER_ENV, _PINNED_MIN_XFER_NEVER
+        )
+    }
+
+
+def gpu_worker_env() -> dict[str, str]:
+    """What a GPU worker (a model runner, a diffusion rank) starts with, for
+    ``scoped_env`` around its spawn: values its interpreter reads as it
+    starts -- AITER opens the GPU on import, before the worker's own setup
+    (``setup_model_runner_process``, ``setup_diffusion_worker_process``):
+    ``pageable_copy_env`` and the host memory backing below.
+
+    ``HSA_USERPTR_FOR_PAGED_MEM=0`` unless the launcher set it: ROCr's thunk
+    then backs the host memory a GPU maps (``hipHostMalloc``: torch's pinned
+    tensors, HIP's staging buffers, ROCr's kernel arguments) with GTT buffers
+    the driver owns rather than the process's own pages (userptr). The kernel
+    migrates those pages whenever it compacts memory or collapses huge pages,
+    and every migration evicts all of the process's GPU queues until KFD has
+    re-validated the range: decode steps stall for 0.1-0.4 s at a time while
+    compaction runs (seconds where a large table lives there: Engram's,
+    ``atom/model_ops/engram/host_memory.py``). Nothing migrates GTT pages.
+    The thunk allocates them on one GPU, not on the NUMA node of the GPU that
+    reads them, and they count against TTM's limit (half the RAM); a launcher
+    that wants userptr memory sets the variable itself."""
+    return {
+        _HOST_MEMORY_ENV: os.environ.get(_HOST_MEMORY_ENV, "0"),
+        **pageable_copy_env(),
+    }
+
+
 def setup_api_server_metrics() -> None:
     """The API server's entrypoints, before anything imports
     prometheus_client: its multiprocess storage, a directory this process
@@ -80,13 +153,6 @@ def setup_api_server_metrics() -> None:
         os.environ[_METRICS_DIR_ENV] = metrics_directory()
 
 
-def setup_api_server_launch(preload_launch: str | None) -> None:
-    """The API server's main under ATOM_PRELOAD=server, before it starts any
-    process: the launch its runners start a weight cache daemon from
-    (``preload.record_launch``); None: the launch goes without the cache."""
-    _apply({PRELOAD_LAUNCH_ENV: preload_launch})
-
-
 def setup_model_runner_process(
     *,
     master_addr: str,
@@ -94,11 +160,13 @@ def setup_model_runner_process(
     quick_reduce_int4: bool,
     gluon_fused_ar: bool,
     mono_poll_sleep_units: int | None,
+    fly_ar_pull: bool = False,
 ) -> None:
     """A model runner worker (``AsyncIOProc``), before it builds its runner:
     torch.distributed's rendezvous, AITER's all-reduce options, which its
     communicators read when they are built (INT4 quick reduce; the Gluon
-    fused all-reduce), and the Mono mailbox retry spacing, which
+    fused all-reduce; the FlyDSL pull all-reduce unless ``AITER_FLY_AR_PULL`` is
+    set), and the Mono mailbox retry spacing, which
     ``atom.mono.polling`` reads once, when the runner's model code imports it
     (``Config.mono_poll_sleep_units``; None: as inherited)."""
     os.environ["MASTER_ADDR"] = master_addr
@@ -107,12 +175,16 @@ def setup_model_runner_process(
         os.environ["AITER_QUICK_REDUCE_QUANTIZATION"] = "INT4"
     if gluon_fused_ar:
         os.environ["AITER_GLUON_FUSED_AR"] = "1"
+    if fly_ar_pull and "AITER_FLY_AR_PULL" not in os.environ:
+        logger.debug("MiniMax-M3 TP4 gfx950: AITER_FLY_AR_PULL=1 by default")
+        os.environ["AITER_FLY_AR_PULL"] = "1"
     if mono_poll_sleep_units is not None:
         os.environ[polling_env.ENV] = str(mono_poll_sleep_units)
 
 
 def setup_weight_cache_rank_process(*, master_addr: str, master_port: str) -> None:
-    """A weight cache daemon's rank process, before it joins its group:
+    """A weight cache daemon's rank process (one that holds a GPU's weights,
+    or writes them for a `load`), before it joins its group:
     torch.distributed's rendezvous, as a model runner's."""
     os.environ["MASTER_ADDR"] = master_addr
     os.environ["MASTER_PORT"] = master_port

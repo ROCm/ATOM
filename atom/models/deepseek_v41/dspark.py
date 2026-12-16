@@ -45,13 +45,21 @@ from atom.model_ops.layernorm import RMSNorm, rmsnorm2d_fwd_
 from atom.model_ops.linear import ReplicatedLinear
 from atom.model_ops.moe import FusedMoE
 from atom.model_ops.peer_embedding import PeerEmbedding, shared_peer_embedding
+from atom.model_ops.topK import (
+    is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config,
+)
 from atom.models.deepseek_v4 import make_v4_quant_config
 from atom.models.deepseek_v4_dspark import (
     DSparkConfidenceHead,
     DSparkMarkovHead,
     _DSparkInner,
 )
-from atom.models.dspark_draft import DSparkDraftModel, VocabShard
+from atom.models.dspark_draft import (
+    ConcatRows,
+    DSparkDraftModel,
+    VocabShard,
+    concat_row_shards,
+)
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.spec_decode.drafter import AuxCaptureSpec
 from atom.utils import envs
@@ -177,6 +185,26 @@ class DraftAttention(Attention):
         return self._project_out(output, rope, step.positions)
 
 
+def draft_eplb_slots(moe_quant_config, prefix: str) -> bool:
+    """Whether the MoE of the draft layer at ``prefix`` is built under EPLB
+    (``enable_eplb``).
+
+    EPLB never places a draft layer (`_eplb_owns_layer`). Without a fused
+    shared expert it then takes no redundant slots: they would only widen its
+    expert layout (the draft's routed experts + R physical experts, 128 + R on
+    V4.1-Flash) off the layout MegaMoE's fused routes serve. A fused shared
+    expert (e.g. ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4) keeps EPLB's layout, where
+    it is a routed expert (`SharedExpertMode.EPLB_ROUTED`): built off EPLB it
+    would be a LOCAL_REPLICA, which MegaMoE's MoRI dispatch outside the compact
+    plan refuses (`refuse_unsupported_local_replica`). The same fusion gate as
+    the layer's FusedMoE decides."""
+    return is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
+        moe_quant_config,
+        shared_expert_prefix=f"{prefix}.ffn.shared_experts",
+        routed_expert_prefix=f"{prefix}.ffn.experts",
+    )
+
+
 class DraftBlock(Block):
     attention_cls = DraftAttention
 
@@ -196,6 +224,9 @@ class DraftBlock(Block):
             prefix=prefix,
             moe_quant_config=moe_quant_config,
             alt_stream=alt_stream,
+            # No redundant slots unless the shared expert is fused
+            # (`draft_eplb_slots`).
+            enable_eplb=draft_eplb_slots(moe_quant_config, prefix),
         )
         if stage == 0:
             self.main_proj = ReplicatedLinear(
@@ -394,6 +425,14 @@ class DeepseekV41DSpark(DSparkDraftModel):
                 )
             except MonoUnsupported as why:
                 logger.warning("V4.1 DSpark: peer embedding off: %s", why)
+        self._noise_row = self.read_noise_row()
+        self._embedding_bound = True
+
+    def read_noise_row(self) -> torch.Tensor:
+        """The noise token's embedding row, read as `_bind_embedding` resolved
+        it: the peer embedding where one was bound, else a sharded table's
+        masked lookup summed over the TP group, else the table's own lookup."""
+        embed = self.embed
         ids = torch.full(
             (1,),
             self.config.dspark_noise_token_id,
@@ -404,15 +443,62 @@ class DeepseekV41DSpark(DSparkDraftModel):
             row = self._embed_peer(
                 ids, embed.weight.new_empty(1, embed.weight.shape[1])
             )
-        elif sharded:
+        elif isinstance(embed, VocabParallelEmbedding) and embed.tp_size > 1:
             row = masked_embedding(
                 ids, embed.weight, embed.vocab_start_idx, embed.vocab_end_idx
             )
             dist.all_reduce(row, group=get_tp_group().device_group)
         else:
             row = embed(ids)
-        self._noise_row = row.flatten()
-        self._embedding_bound = True
+        return row.flatten()
+
+    def built_copy(self, name: str, kind):
+        """The copy ``name`` first use made of the weights (a ``kind``), None
+        where it is not built; any other value would be left stale: an error."""
+        copy = self.__dict__.get(name)
+        if copy is None:
+            return None
+        if not isinstance(copy, kind):
+            raise TypeError(
+                f"draft.{name}: {type(copy).__name__}, not the {kind.__name__} "
+                "a write of the weights makes again; it would stay as it was"
+            )
+        return copy
+
+    def rebuild_weight_copies(self) -> list[str]:
+        """Make again, in the same memory (a captured graph reads them there),
+        the fused context KV and the stacked KV-tail norms where first use built
+        them; -> those made again. Call under inference mode (inference tensors)."""
+        done = []
+        fused = self.built_copy("_context_kv_fused", ConcatRows)
+        if fused is not None:
+            fresh = concat_row_shards([a.wkv_shard for a in self.context_layers])
+            if fresh is None:
+                raise RuntimeError(
+                    "draft._context_kv_fused: fused on first use, but "
+                    "concat_row_shards fuses nothing now"
+                )
+            fused.weight.copy_(fresh.weight)
+            fused.weight_scale.copy_(fresh.weight_scale)
+            done.append("_context_kv_fused")
+        tail = self.built_copy("_draft_kv_tail", tuple)
+        if tail is not None:
+            norms = [a.kv_norm.weight for a in self.context_layers]
+            tail[0].copy_(torch.stack(norms))
+            done.append("_draft_kv_tail")
+        return done
+
+    # The hook rewrites the draft's copies where they are, so a weight cache
+    # `load` may run it again (`post_load_refusal`).
+    post_load_in_place = True
+
+    @torch.inference_mode()
+    def post_load(self) -> None:
+        """Make again, in the same memory, what the draft made of the weights
+        on first use, and its noise row; at a load none of it is built yet."""
+        self.rebuild_weight_copies()
+        if self._noise_row is not None:
+            self._noise_row.copy_(self.read_noise_row())
 
     def target_aux_capture_spec(self, layer_ids, hidden_size, _target_layers=None):
         # Published taps (37, 38, 39) have no Engram. A block pre-hook at an
@@ -420,18 +506,27 @@ class DeepseekV41DSpark(DSparkDraftModel):
         if set(layer_ids).intersection(self.config.engram_layer_ids):
             raise ValueError("V4.1 DSpark input taps cannot precede Engram injection")
         return AuxCaptureSpec(
-            layer_ids, hidden_size, self._target_layer_input, capture="input"
+            layer_ids,
+            hidden_size,
+            self._target_layer_input,
+            capture="input",
+            writes_into=True,
         )
 
     @staticmethod
-    def _target_layer_input(inputs, block):
+    def _target_layer_input(inputs, block, out_for=None):
         # Settled, because a pre-hook runs before the fold: the block ahead of
         # this one leaves its FFN post owed, and `residual` is by definition
         # the value before it. The block still pays that post into its own pre;
         # the tap reads it with the mean (`stream_mean`), in one launch where
-        # `post_reduce_supported` holds, without writing the settled residual.
+        # `post_reduce_supported` holds, without writing the settled residual,
+        # and writes the capture's own rows when the hook offers them (`out_for`).
         state = inputs[0]
-        return state.stream_mean().reshape(-1, state.residual.shape[-1])
+        hidden = state.residual.shape[-1]
+        out = None
+        if out_for is not None:
+            out = out_for(state.residual.shape[:-2].numel())
+        return state.stream_mean(out=out).reshape(-1, hidden)
 
     def project_context(self, taps):
         """`main_norm(main_proj(concat(taps)))` as `[1, N, hidden]`."""
@@ -463,24 +558,22 @@ class DeepseekV41DSpark(DSparkDraftModel):
         forward = get_forward_context()
         if forward.context.is_dummy_run:
             return
+        # A window is addressed by the step the taps' layers ran, its
+        # positions included: the caller's positions and slots go unused.
+        del positions, slot_mapping
         metadata = forward.attn_metadata
-        cache, step = metadata.cache, metadata.step
-        plan = step.replay
-        if plan is not None:
-            # A replayed forward ran the decoder, whose rows these come from,
-            # on its tail alone: the draft's window takes the same rows.
-            if not plan.tail.requests:
-                return
-            rows, step = plan.tail_rows, plan.tail
-            taps, positions = [tap[rows] for tap in taps], positions[rows]
-        # The forward's own width, padding included, because that is what the
-        # target just ran and what these buffers therefore hold. A padding row
-        # belongs to a zero-length request in `cu_seqlens_q`, so it is
-        # projected and then written nowhere. The rows are cut here, as views,
-        # and `project_context` takes every row it is given.
-        tokens = step.running_tokens
-        taps = [tap[:tokens] for tap in taps]
-        positions = positions[:tokens][None]
+        cache, step = metadata.cache, metadata.step.decoder_step
+        # Its requests' rows, each request's last window among them: past
+        # them every row is padding, which no window write takes. Cut here,
+        # as views; `project_context` takes every row it is given.
+        rows = step.scheduled_tokens
+        if not rows:
+            return
+        short = [tuple(tap.shape) for tap in taps if tap.shape[0] < rows]
+        if short:
+            raise ValueError(f"DSpark taps {short} hold fewer than {rows} rows")
+        taps = [tap[:rows] for tap in taps]
+        positions = step.positions[:rows][None]
         layers = self.context_layers
         fused = self._context_kv_fusion()
         if fused is None:
@@ -588,40 +681,9 @@ class DeepseekV41DSpark(DSparkDraftModel):
         if any(getattr(a, "wkv_shard", None) is None for a in layers):
             self._context_kv_fused = None
             return None
-        shards = [a.wkv_shard for a in layers]
-        # One GEMM needs one layout. A (16, 16)-preshuffled weight permutes
-        # only within 16-row groups, so stages that share it concatenate into
-        # one in that layout.
-        layouts = {
-            (
-                s.native_a8_group_rows,
-                s.input_size,
-                s.output_size,
-                getattr(s.weight, "is_shuffled", False),
-            )
-            for s in shards
-        }
-        (group_rows, _, width, preshuffled), *others = layouts
-        # BF16 shards have no FP8 weights to fuse: per-stage path.
-        bf16 = any(s.runs_bf16 for s in shards)
-        if (
-            others
-            or group_rows is None
-            or bf16
-            or any(s.bias is not None for s in shards)
-        ):
-            fused = None
-        else:
-            weight = torch.cat([s.weight for s in shards])
-            # the concatenation is a new tensor in the stages' layout: it
-            # carries their layout flag, as every loaded weight does
-            weight.is_shuffled = preshuffled
-            fused = (
-                weight,
-                torch.cat([s.weight_scale for s in shards]),
-                group_rows,
-                width,
-            )
+        # One GEMM needs one layout (`concat_row_shards`); BF16 shards have no
+        # FP8 weights to fuse: per-stage path.
+        fused = concat_row_shards([a.wkv_shard for a in layers])
         self._context_kv_fused = fused
         return fused
 

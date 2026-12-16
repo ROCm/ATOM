@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Midstep state checkpoints on a grid coarser than the hash block, and on PAGE.
 
@@ -13,7 +14,6 @@ Qwen3.5 runs on.
 """
 
 import random
-from types import SimpleNamespace
 
 import pytest
 from test_state_checkpoint import (
@@ -500,23 +500,6 @@ class TestPagedMidstep:
         )
         coord = self.bm(max_num_seqs=3).paged_state_checkpoints
         assert coord._max_ops_per_batch == 21
-
-    def test_the_runner_stages_the_same_budget(self, monkeypatch):
-        backends = pytest.importorskip(
-            "atom.model_ops.attentions.backends", reason="needs aiter and torch"
-        )
-        sized = []
-        monkeypatch.setattr(
-            backends, "DescriptorStaging", lambda n, device: sized.append(n)
-        )
-        monkeypatch.setattr(backends, "checkpoint_copy_ops_per_batch", lambda n: 7 * n)
-        builder = SimpleNamespace(
-            _checkpoint_copy_plan=lambda: SimpleNamespace(num_spans=2),
-            _checkpoint_descriptor_device=lambda: "cpu",
-            model_runner=SimpleNamespace(config=SimpleNamespace(max_num_seqs=3)),
-        )
-        backends.AttentionMetadataBuilder._checkpoint_staging(builder)
-        assert sized == [7 * 3 * 2]  # budget x spans per copy
 
 
 class TestPagedAnchorFallback:

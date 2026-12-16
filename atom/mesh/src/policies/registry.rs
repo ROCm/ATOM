@@ -11,7 +11,7 @@ use tracing::{debug, info, warn};
 /// When the last worker of a model is removed, the policy mapping is cleaned up.
 use super::{session_affinity::SessionAffinityScope, LoadBalancingPolicy, PolicyFactory};
 use crate::{
-    config::{PolicyConfig, SessionAffinityConfig},
+    config::{PolicyConfig, SessionSettings},
     core::{Worker, WorkerRegistry, WorkerType},
     kv_index::PrefixMatchProvider,
 };
@@ -30,7 +30,7 @@ pub struct PolicyRegistry {
 
     /// Session table settings for every `dp_sticky` this registry creates,
     /// including one picked by a worker hint.
-    session_affinity: SessionAffinityConfig,
+    session_affinity: SessionSettings,
 
     /// Prefill policy for PD mode (set once at startup, lock-free reads via OnceLock)
     prefill_policy: Arc<OnceLock<Arc<dyn LoadBalancingPolicy>>>,
@@ -48,16 +48,16 @@ pub struct PolicyRegistry {
 impl PolicyRegistry {
     /// Create a new PolicyRegistry with a default policy
     pub fn new(default_policy_config: PolicyConfig) -> Self {
-        Self::with_session_affinity(default_policy_config, SessionAffinityConfig::default())
+        Self::with_session_affinity(default_policy_config, SessionSettings::default())
     }
 
     /// Create a registry whose policies share these session-affinity settings.
     /// Each policy still gets its own session table.
     pub fn with_session_affinity(
         default_policy_config: PolicyConfig,
-        session_affinity: SessionAffinityConfig,
+        session_affinity: SessionSettings,
     ) -> Self {
-        let default_policy = PolicyFactory::create_in(
+        let default_policy = PolicyFactory::create_from_config(
             &default_policy_config,
             &session_affinity,
             SessionAffinityScope::Regular,
@@ -210,24 +210,29 @@ impl PolicyRegistry {
 
     /// Create a policy from a type string (delegates to PolicyFactory)
     fn create_policy_from_type(&self, policy_type: &str) -> Arc<dyn LoadBalancingPolicy> {
-        PolicyFactory::create_by_name_with(policy_type, &self.session_affinity).unwrap_or_else(
-            || {
-                warn!("Unknown policy type '{}', using default", policy_type);
-                Arc::clone(&self.default_policy)
-            },
-        )
+        // A worker's policy label places a regular pool.
+        let (pools, why) = crate::config::policy_pools(policy_type);
+        if !pools.contains(&"regular") {
+            warn!(
+                "Policy '{}' {why}; a worker label cannot select it, using default",
+                policy_type
+            );
+            return Arc::clone(&self.default_policy);
+        }
+        PolicyFactory::create_by_name(policy_type, &self.session_affinity).unwrap_or_else(|| {
+            warn!("Unknown policy type '{}', using default", policy_type);
+            Arc::clone(&self.default_policy)
+        })
     }
 
-    pub fn create_prefill_policy(&self, config: &PolicyConfig) -> Arc<dyn LoadBalancingPolicy> {
-        PolicyFactory::create_in(
-            config,
-            &self.session_affinity,
-            SessionAffinityScope::Prefill,
-        )
-    }
-
-    pub fn create_decode_policy(&self, config: &PolicyConfig) -> Arc<dyn LoadBalancingPolicy> {
-        PolicyFactory::create_in(config, &self.session_affinity, SessionAffinityScope::Decode)
+    /// The policy of a pool: a `dp_sticky` gets its own session table in
+    /// `scope`.
+    pub(crate) fn create_pool_policy(
+        &self,
+        config: &PolicyConfig,
+        scope: SessionAffinityScope,
+    ) -> Arc<dyn LoadBalancingPolicy> {
+        PolicyFactory::create_from_config(config, &self.session_affinity, scope)
     }
 
     /// Get current model->policy mappings (for debugging/monitoring)
@@ -276,42 +281,54 @@ impl PolicyRegistry {
 
     /// Get the prefill policy for PD mode, or default if not set (lock-free)
     pub fn get_prefill_policy(&self) -> Arc<dyn LoadBalancingPolicy> {
-        self.prefill_policy
-            .get()
-            .map(Arc::clone)
-            .unwrap_or_else(|| self.get_default_policy())
+        self.policy_for(&WorkerType::Prefill {
+            bootstrap_port: None,
+        })
     }
 
     /// Get the decode policy for PD mode, or default if not set (lock-free)
     pub fn get_decode_policy(&self) -> Arc<dyn LoadBalancingPolicy> {
-        self.decode_policy
-            .get()
-            .map(Arc::clone)
-            .unwrap_or_else(|| self.get_default_policy())
+        self.policy_for(&WorkerType::Decode)
     }
 
     /// Get the encode policy for PD mode, or default if not set (lock-free)
     pub fn get_encode_policy(&self) -> Arc<dyn LoadBalancingPolicy> {
-        self.encode_policy
-            .get()
+        self.policy_for(&WorkerType::Encode)
+    }
+
+    /// The policy that selects a worker of `worker_type`: its PD pool's when set,
+    /// else the default (lock-free)
+    pub fn policy_for(&self, worker_type: &WorkerType) -> Arc<dyn LoadBalancingPolicy> {
+        self.pd_slot(worker_type)
+            .and_then(|slot| slot.get())
             .map(Arc::clone)
             .unwrap_or_else(|| self.get_default_policy())
+    }
+
+    /// The slot of a PD pool's policy; a regular worker has none
+    fn pd_slot(&self, worker_type: &WorkerType) -> Option<&OnceLock<Arc<dyn LoadBalancingPolicy>>> {
+        match worker_type {
+            WorkerType::Prefill { .. } => Some(&*self.prefill_policy),
+            WorkerType::Decode => Some(&*self.decode_policy),
+            WorkerType::Encode => Some(&*self.encode_policy),
+            WorkerType::Regular => None,
+        }
     }
 
     /// Each PD pool with the policy set for it: prefill, decode, then encode (lock-free)
     fn pd_policies(&self) -> impl Iterator<Item = (WorkerType, &Arc<dyn LoadBalancingPolicy>)> {
         [
-            (
-                WorkerType::Prefill {
-                    bootstrap_port: None,
-                },
-                &self.prefill_policy,
-            ),
-            (WorkerType::Decode, &self.decode_policy),
-            (WorkerType::Encode, &self.encode_policy),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+            WorkerType::Decode,
+            WorkerType::Encode,
         ]
         .into_iter()
-        .filter_map(|(pool, policy)| Some((pool, policy.get()?)))
+        .filter_map(|pool| {
+            let policy = self.pd_slot(&pool)?.get()?;
+            Some((pool, policy))
+        })
     }
 
     /// Get all PowerOfTwo policies that need load updates (lock-free)
@@ -614,6 +631,19 @@ mod tests {
         assert_eq!(policy.name(), "round_robin"); // Falls back to default
     }
 
+    #[tokio::test]
+    async fn a_label_for_a_policy_that_cannot_place_regular_uses_the_default() {
+        let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        assert_eq!(
+            registry.on_worker_added("m1", Some("least_load")).name(),
+            "round_robin"
+        );
+        assert_eq!(
+            registry.on_worker_added("m2", Some("agentic")).name(),
+            "agentic"
+        );
+    }
+
     use crate::policies::{AgenticPolicy, CacheAwareConfig, CacheAwarePolicy};
 
     #[derive(Debug)]
@@ -642,10 +672,11 @@ mod tests {
                 eviction_interval_secs: 0,
                 max_tree_size: 100,
             },
-            SessionAffinityConfig {
+            crate::config::SessionAffinityConfig {
                 pools: vec![crate::config::SessionAffinityPool::Regular],
-                ..SessionAffinityConfig::default()
-            },
+                ..Default::default()
+            }
+            .settings(),
         );
         registry.set_prefill_policy(cache_aware());
         registry.set_kv_events(Arc::new(NoHits));

@@ -18,6 +18,7 @@ from aiter_stub import atom_without_aiter
 def m():
     with atom_without_aiter() as load:
         yield SimpleNamespace(
+            load=load,  # for a test's module under the same stand-ins
             qkv_chain=load("atom.model_ops.minimax_m3.qkv_chain"),
             sparse_attn=load("atom.model_ops.minimax_m3.sparse_attn"),
             attention_mha=load("atom.model_ops.attention_mha"),
@@ -157,6 +158,7 @@ def _layer(m, chain=True):
     layer.qkv_chain_scale = torch.full((1,), 3.0)
     layer.qkv_chain_eligible = chain
     layer.qkv_front_name = "L.self_attn"
+    layer.attn_qout = False  # as __init__ sets it
     return layer
 
 
@@ -185,20 +187,42 @@ def test_qkv_front_off_a_chain_step_runs_the_linear(monkeypatch, m):
     assert seen == [x] and layer.attn.impl.parked == []
 
 
-@pytest.mark.parametrize("compiling, scaled", [(True, False), (False, True)])
-def test_qkv_front_while_compiling_or_prequantized_runs_the_linear_unasked(
-    monkeypatch, m, compiling, scaled
-):
-    """Compiled code (traced once, it serves every step) holds no chain, and a
-    pre-quantized input keeps its linear: neither even asks the step."""
+@pytest.mark.parametrize("scaled", [False, True])
+def test_qkv_front_while_compiling_runs_the_linear_unasked(monkeypatch, m, scaled):
+    """Compiled code (traced once, it serves every step) holds no chain: it does
+    not even ask the step, pre-quantized input or not."""
     layer = _layer(m)
     asked = []
     layer._takes_chain = lambda rows: asked.append(rows) or True
-    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: compiling)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     x, x_scale = torch.zeros(3, 8), (torch.ones(1) if scaled else None)
     assert torch.equal(layer.qkv_front(x, x_scale=x_scale), torch.ones(3, 16))
     assert layer.qkv_proj.calls == [(x, x_scale)] and asked == []
     assert layer.attn.impl.parked == []
+
+
+def test_qkv_front_parks_a_prequantized_input_as_it_is(monkeypatch, m):
+    """The fused AR + RMSNorm's MXFP8 (the bytes `quant_activation` writes) is
+    parked unchanged on a chain step: no second quant, no linear."""
+    layer = _layer(m)
+    layer._takes_chain = lambda rows: rows == 5
+    layer._quant_activation = lambda x: pytest.fail("quantized twice")
+    codes, scales = torch.zeros(5, 8), torch.zeros(5, 1)
+    out = layer.qkv_front(codes, x_scale=scales)
+    assert out.shape == (5, 16)
+    assert layer.qkv_proj.calls == []
+    (parked,) = layer.attn.impl.parked
+    assert parked.codes is codes and parked.scales is scales
+    assert parked.weight is layer.qkv_proj.weight
+    assert parked.weight_scale is layer.qkv_chain_scale
+
+
+def test_qkv_front_off_a_chain_step_hands_a_prequantized_input_to_the_linear(m):
+    layer = _layer(m)
+    layer._takes_chain = lambda rows: False
+    x, x_scale = torch.zeros(3, 8), torch.ones(3, 1)
+    assert torch.equal(layer.qkv_front(x, x_scale=x_scale), torch.ones(3, 16))
+    assert layer.qkv_proj.calls == [(x, x_scale)] and layer.attn.impl.parked == []
 
 
 @pytest.mark.parametrize("x_scale", [None, torch.ones(1)])
@@ -288,6 +312,8 @@ def _m3_model(m, rows=None):
     model = object.__new__(m.model.MiniMaxM3Model)
     torch.nn.Module.__init__(model)
     model._qkv_chain_rows = rows
+    model.norm_input_reduced = False
+    model.norm_tp_small_block = None
     return model
 
 
@@ -305,7 +331,9 @@ def test_the_model_forward_calls_every_layer_as_main_does(monkeypatch, m):
         lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
     )
     monkeypatch.setattr(
-        m.model, "fused_allreduce_gemma_rms_norm", lambda h, r, norm: (h, r)
+        m.model,
+        "fused_allreduce_gemma_rms_norm",
+        lambda h, r, norm, reduced=False: (h, r),
     )
     calls = []
 
@@ -333,10 +361,14 @@ def test_the_decoder_layer_calls_its_attention_as_main_does(monkeypatch, m):
 
     layer.self_attn = attn
     attn.qkv_proj = None
+    layer.tp1 = False  # the generic forward, not `_forward_tp1`
     layer.is_moe_layer = True
     layer.block_sparse_moe = lambda h: h
+    layer.prev_tp_small_block = None
     layer.input_layernorm = lambda h: h
     layer.post_attention_layernorm = None
+    # The construction-time MXFP8 gates (`_fused_ar_mxfp8`), off: both norms bf16.
+    layer.input_ar_mxfp8 = layer.post_attention_ar_mxfp8 = False
     monkeypatch.setattr(m.model, "_linear_consumes_per_token_fp8", lambda lin: False)
     monkeypatch.setattr(
         m.model, "fused_allreduce_gemma_rms_norm", lambda h, r, norm: (h, r)
@@ -409,29 +441,28 @@ def test_only_a_captured_chain_decode_step_runs_the_eager_forward(
 
 
 @pytest.mark.parametrize("eager", [False, True])
-def test_the_compile_wrapper_runs_the_eager_forward_where_the_model_asks(eager):
-    with atom_without_aiter() as load:
-        decorators = load("atom.utils.decorators")
+def test_the_compile_wrapper_runs_the_eager_forward_where_the_model_asks(m, eager):
+    decorators = m.load("atom.utils.decorators")
 
-        class Toy(torch.nn.Module):
-            def forward(self, x: torch.Tensor):
-                return "eager"
+    class Toy(torch.nn.Module):
+        def forward(self, x: torch.Tensor):
+            return "eager"
 
-            def runs_eager(self, x):
-                return eager
+        def runs_eager(self, x):
+            return eager
 
-        Toy = decorators._support_torch_compile(Toy, {"x": 0})
-        toy = object.__new__(Toy)
-        torch.nn.Module.__init__(toy)
-        toy.do_not_compile = False
-        toy.compiled_codes = [object()]
-        toy.use_custom_dispatcher = True
-        toy.dispatch_to_code = lambda i: pytest.fail("the compiled code ran")
-        if eager:
-            assert toy(torch.zeros(2)) == "eager"
-        else:
-            with pytest.raises(pytest.fail.Exception, match="compiled code ran"):
-                toy(torch.zeros(2))
+    Toy = decorators._support_torch_compile(Toy, {"x": 0})
+    toy = object.__new__(Toy)
+    torch.nn.Module.__init__(toy)
+    toy.do_not_compile = False
+    toy.compiled_codes = [object()]
+    toy.use_custom_dispatcher = True
+    toy.dispatch_to_code = lambda i: pytest.fail("the compiled code ran")
+    if eager:
+        assert toy(torch.zeros(2)) == "eager"
+    else:
+        with pytest.raises(pytest.fail.Exception, match="compiled code ran"):
+            toy(torch.zeros(2))
 
 
 @pytest.mark.parametrize("dummy", [False, True])
@@ -514,19 +545,18 @@ def test_run_post_load_hooks_runs_children_before_their_parent(m):
 def test_the_sglang_sparse_forward_keeps_mains_signature(m):
     """SGLang replaces the sparse attention's forward (no QKV chain under a plugin
     host); the decoder layer calls it exactly as it calls ATOM's."""
-    with atom_without_aiter() as load:
-        sglang_m3 = load("atom.plugin.sglang.models.minimax_m3")
-        fwd = sglang_m3._sparse_forward_native_for_sglang
-        assert "qkv_chain" not in inspect.signature(fwd).parameters
-        layer = _layer(m, chain=False)
-        layer.attn = lambda q, k, v, positions, qkv: q
-        layer.o_proj = lambda x: x
-        out = fwd(
-            layer,
-            positions=torch.zeros(2),
-            hidden_states=torch.zeros(2, 8),
-            hidden_states_scale=None,
-        )
+    sglang_m3 = m.load("atom.plugin.sglang.models.minimax_m3")
+    fwd = sglang_m3._sparse_forward_native_for_sglang
+    assert "qkv_chain" not in inspect.signature(fwd).parameters
+    layer = _layer(m, chain=False)
+    layer.attn = lambda q, k, v, positions, qkv: q
+    layer.o_proj = lambda x: x
+    out = fwd(
+        layer,
+        positions=torch.zeros(2),
+        hidden_states=torch.zeros(2, 8),
+        hidden_states_scale=None,
+    )
     assert out.shape == (2, 8) and len(layer.qkv_proj.calls) == 1
 
 

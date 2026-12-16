@@ -13,6 +13,7 @@ mod agentic;
 mod cache_aware;
 mod dp_sticky;
 mod factory;
+mod least_load;
 mod power_of_two;
 mod prefix_hash;
 mod random;
@@ -23,14 +24,24 @@ pub mod tree;
 pub(crate) mod utils;
 pub use agentic::{AgenticConfig, AgenticCost, AgenticPolicy};
 pub use cache_aware::CacheAwarePolicy;
+pub use dp_sticky::DpStickyConfig;
 pub use factory::PolicyFactory;
+pub use least_load::LeastLoadPolicy;
 pub use power_of_two::PowerOfTwoPolicy;
 pub use prefix_hash::{PrefixHashConfig, PrefixHashPolicy};
 pub use random::RandomPolicy;
 pub use registry::PolicyRegistry;
 pub use round_robin::RoundRobinPolicy;
 pub use session_affinity::SessionAffinityPolicy;
+pub(crate) use session_affinity::SessionAffinityScope;
 pub use tree::PrefixMatchResult;
+
+/// Tokens one in-flight request counts as in a worker's load, for the policies
+/// that weigh load in tokens (`agentic`, `dp_sticky` prefill). Equal to the
+/// engine's default `ATOM_DP_LB_REQ_EQUIV`.
+pub const DEFAULT_REQUEST_TOKEN_EQUIVALENT: u64 = 512;
+/// Text bytes standing in for one token when a request's tokens are unknown.
+pub(crate) const TEXT_BYTES_PER_TOKEN: usize = 4;
 
 /// Branch for selections that found no healthy candidate.
 pub const NO_HEALTHY_WORKERS: &str = "no_healthy_workers";
@@ -246,7 +257,8 @@ pub struct SelectWorkerInfo<'a> {
     pub tokens: Option<&'a [u32]>,
     /// HTTP headers for header-based routing policies
     pub headers: Option<&'a http::HeaderMap>,
-    /// Live sessions bound to each of the candidate workers, in their order.
+    /// Session bindings each of the candidate workers holds, in their order; an
+    /// idle binding counts until the sweeper drops it.
     /// Set by the session layer when it places a session.
     pub session_counts: Option<&'a [usize]>,
     /// Bound worker index supplied by session affinity in soft mode.

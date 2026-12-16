@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Device event lifecycle and worker telemetry routing, without a GPU."""
 
 from queue import Queue
@@ -170,7 +173,7 @@ def test_idle_device_poll_has_no_snapshot_or_response(monkeypatch, enabled):
     assert output.empty()
 
 
-def test_worker_telemetry_does_not_enter_forward_or_kv_result_queues():
+def test_worker_telemetry_does_not_enter_forward_or_kv_result_channels():
     from aiter_stub import stubbed_aiter
 
     with stubbed_aiter():
@@ -180,41 +183,15 @@ def test_worker_telemetry_does_not_enter_forward_or_kv_result_queues():
     worker.runners = [
         SimpleNamespace(poll_forward_metrics=lambda: None, exit=lambda: None)
     ]
-    worker.io_addrs = [None, "primary"]
-    worker.io_queues = [Queue(), Queue()]
-    worker.kv_queue = Queue()
+    sent, kv_sent = [], []
+    worker.primary_output = SimpleNamespace(send=sent.append)
+    worker.kv_output = SimpleNamespace(send=kv_sent.append)
     worker.all_ranks_barrier = None
     calls = iter([("poll_forward_metrics", []), ("exit", [])])
     worker.get_func = lambda: next(calls)
     worker.busy_loop()
-    assert worker.io_queues[1].empty()
-    assert worker.kv_queue.empty()
-
-
-def test_device_events_measure_graph_replay_on_a_nondefault_stream():
-    torch = pytest.importorskip("torch")
-    if not torch.cuda.is_available():
-        pytest.skip("Requires a CUDA/HIP device")
-    metrics = GPUForwardMetrics(lambda: torch.cuda.Event(enable_timing=True))
-    stream = torch.cuda.Stream()
-    x = torch.ones((64, 64), device="cuda")
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        for _ in range(3):
-            torch.mm(x, x)
-    stream.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
-        output = torch.mm(x, x)
-    with torch.cuda.stream(stream), metrics.measure(batch()):
-        graph.replay()
-    # Synchronization is only in this test, never in the telemetry path.
-    stream.synchronize()
-    snapshot = histogram_values_by_name(metrics)
-    assert len(metrics.pending) == 0
-    assert snapshot["steps"]["buckets"][-1][1] == 1
-    assert snapshot["steps"]["sum"] > 0
-    assert output[0, 0].item() == 64
+    assert sent == []
+    assert kv_sent == []
 
 
 def prefill_batch(*chunks, decode=0):

@@ -21,7 +21,6 @@ import pickle
 import queue
 import threading
 import time
-from contextlib import nullcontext
 from typing import Self
 
 import zmq
@@ -34,7 +33,7 @@ from atom.diffusion.engine.protocol import (
     OutputType,
     RequestType,
 )
-from atom.process_env import scoped_env
+from atom.process_env import gpu_worker_env, scoped_env
 from atom.utils import get_open_port, get_open_zmq_ipc_path, make_zmq_socket
 
 logger = logging.getLogger(__name__)
@@ -95,11 +94,13 @@ class DiffusionCoreManager:
         context = mp.get_context("spawn")
         # A worker configures its atom logger as it imports atom.utils, before
         # its entrypoint runs: the level is in its environment from the start.
+        # It also opens the GPU through AITER/HIP as it starts, so it gets the
+        # model runner workers' GPU environment.
+        worker_env = gpu_worker_env()
         log_level = self.config.log_level
-        worker_env = (
-            nullcontext() if log_level is None else scoped_env(ATOM_LOG_LEVEL=log_level)
-        )
-        with worker_env:
+        if log_level is not None:
+            worker_env["ATOM_LOG_LEVEL"] = log_level
+        with scoped_env(**worker_env):
             for rank in range(self.config.num_gpus):
                 process = context.Process(
                     target=DiffusionEngineCore.run_worker,
@@ -125,15 +126,17 @@ class DiffusionCoreManager:
         deadline = time.monotonic() + self.ready_timeout_s
         while pending:
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(
-                    f"ranks {sorted(pending)} did not become ready within "
-                    f"{self.ready_timeout_s:.0f}s"
-                )
+            # Past the deadline the get no longer waits, but an output already
+            # queued is still taken; only an empty queue is a timeout.
             try:
-                output = self.outputs.get(timeout=min(remaining, 5.0))
+                output = self.outputs.get(timeout=max(0.0, min(remaining, 5.0)))
             except queue.Empty:
                 self._assert_workers_alive()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"ranks {sorted(pending)} did not become ready within "
+                        f"{self.ready_timeout_s:.0f}s"
+                    ) from None
                 continue
             if output.type is OutputType.READY:
                 pending.discard(output.rank)

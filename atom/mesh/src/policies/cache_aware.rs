@@ -86,21 +86,17 @@ use crate::{
     kv_index::PrefixMatchProvider,
 };
 
-/// Prefill and decode workers hold entirely different cache state for the same
-/// model: P owns the prompt prefix, D owns the generated suffix. Sharing one
-/// radix tree between them makes a P hit look like a D hit and routes on
-/// fiction, so each pool gets its own tree. Mirrors SGLang Model Gateway.
-fn pool_tag(worker_type: &WorkerType) -> &'static str {
-    worker_type.as_str()
-}
-
 fn make_tree_key(pool: &str, model: &str) -> String {
     format!("{}::{}", pool, model)
 }
 
+/// Prefill and decode workers hold entirely different cache state for the same
+/// model: P owns the prompt prefix, D owns the generated suffix. Sharing one
+/// radix tree between them makes a P hit look like a D hit and routes on
+/// fiction, so each pool gets its own tree. Mirrors SGLang Model Gateway.
 fn tree_key_for_worker(worker: &dyn Worker) -> String {
     make_tree_key(
-        pool_tag(worker.worker_type()),
+        worker.worker_type().as_str(),
         normalize_model_key(worker.model_id()),
     )
 }
@@ -241,10 +237,7 @@ impl CacheAwarePolicy {
         // This URL-only API has no WorkerType, so it seeds the regular pool.
         // It must still use the namespaced key: a raw model_id would build a
         // tree that select_worker never looks up, silently disabling affinity.
-        let tree_key = make_tree_key(
-            pool_tag(&WorkerType::Regular),
-            normalize_model_key(model_id),
-        );
+        let tree_key = make_tree_key(WorkerType::Regular.as_str(), normalize_model_key(model_id));
         let tree = self
             .trees
             .entry(tree_key)
@@ -447,6 +440,7 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
                 if let (Some(text), Some(tree)) = (request_text, tree) {
                     tree.insert(text, workers[preferred].url());
                 }
+                self.routed(info, workers[preferred].as_ref());
                 workers[preferred].increment_processed();
                 return (Some(preferred), RouteDecision::branch("session_preferred"));
             }
@@ -584,14 +578,15 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         CacheAwarePolicy::set_kv_events(self, provider);
     }
 
-    /// A pinned turn grows the session's prefix on its worker; the tree learns it
-    /// as it would from its own placement.
+    /// A pinned turn grows the session's prefix on its worker; the tree and the
+    /// KV event index learn it as they would from its own placement.
     fn on_session_hit(
         &self,
         workers: &[Arc<dyn Worker>],
         info: &SelectWorkerInfo<'_>,
         index: usize,
     ) {
+        self.routed(info, workers[index].as_ref());
         let Some(text) = info.request_text else {
             return;
         };
