@@ -127,6 +127,33 @@ on (`estimated`) against what the ranks reported (`actual`), by branch, and
 With `--pull-lanes`, the lanes are looked at in their turn, and a lane moves up
 by the tokens its request is charged.
 
+### Preload
+
+An engine starts a request's load from the store when the request reaches it:
+it looks the prefix up at once and loads it while the request waits in the
+rank's own queue. A request that waits in the router's queue for its rank's
+room has nothing loading for it, and its load starts only once the rank has
+room: when the ranks are behind, every load then sits between the grant and
+the prefill.
+
+`--pull-preload` grants such a request ahead of the room. A waiting request
+goes to its best rank at once, with branch `preload`, when all of these hold:
+
+| | |
+| --- | --- |
+| The rank has no room | With room it is granted as above. |
+| It loads at least `--pull-preload-min-tokens` (4096) there | `loaded` of the cost above: a request that reuses the rank's own cache, or computes its prompt, has no load to start. |
+| The rank pulls and has a slot | `want_requests`, less the requests granted since. |
+| The rank has fewer than `--pull-preload-requests` (4) such requests it has not started to prefill | A request counts from its grant until its rank reports its reuse (`ATOM_KV_EVENTS_REUSE`), which it does when the prefill starts; without the reports, until the prefill ends. |
+
+It is then a granted request like any other: charged to the rank, counted
+against its room and in its `ahead` for the requests behind it. The engine
+loads its prefix on the ticks before its turn (the early tier load; with
+`ATOM_OFFLOAD_MIDFORWARD_LOAD=1` on a prefill instance, also while a forward
+runs). What it gives up is the late binding of that request: it no longer goes
+to whichever rank is free after `--pull-affinity-max-wait-ms`.
+`mesh_pull_preload_requests` shows the requests so held on each worker.
+
 ## A worker that does not pull
 
 A worker whose instance has no Session that pulls is bounded by a window
@@ -148,6 +175,9 @@ Session opens with it.
 | `--pull-load-cost` | 0.2 | With affinity: what a prompt token loaded from the store costs, in tokens computed. 0 counts a load as free, as `share_cache` does. |
 | `--pull-scan` | 64 | With affinity: the waiting requests looked at for a grant, the oldest of each lane. |
 | `--pull-affinity-max-wait-ms` | 1000 | With affinity: how long a request waits for the rank it is best on. |
+| `--pull-preload` | off | With affinity: a request that loads its prefix from the store goes to its best rank ahead of the rank's room: [preload](#preload). |
+| `--pull-preload-min-tokens` | 4096 | With preload: the fewest tokens such a request loads there. |
+| `--pull-preload-requests` | 4 | With preload: the most such requests a rank has not started to prefill. |
 
 The router does not retry either answer: the request would queue again behind
 those that came since. A client that goes away while its request waits frees

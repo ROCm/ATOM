@@ -526,6 +526,22 @@ pub struct PullAffinity {
     /// (default: 512)
     #[serde(default = "default_share_cache_store_min_load_tokens")]
     pub store_min_load_tokens: usize,
+    /// A waiting request that loads its prefix from the store goes to its best rank
+    /// ahead of the rank's room, and loads while it waits there (default: none, off)
+    #[serde(default)]
+    pub preload: Option<PullPreload>,
+}
+
+/// Which waiting requests `pull` grants a rank ahead of its room, to load their prefix
+/// from the store
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct PullPreload {
+    /// Fewest tokens such a request loads from the store on that rank (default: 4096)
+    #[serde(default = "default_pull_preload_min_tokens")]
+    pub min_tokens: usize,
+    /// Most such requests a rank has not started to prefill (default: 4)
+    #[serde(default = "default_pull_preload_requests")]
+    pub requests: usize,
 }
 
 /// Policy configuration for routing
@@ -675,6 +691,14 @@ fn default_pull_load_cost() -> f64 {
 
 fn default_pull_scan() -> usize {
     crate::policies::AffinityConfig::default().scan
+}
+
+fn default_pull_preload_min_tokens() -> usize {
+    crate::policies::PreloadConfig::default().min_tokens
+}
+
+fn default_pull_preload_requests() -> usize {
+    crate::policies::PreloadConfig::default().requests
 }
 
 fn default_pull_affinity_max_wait_ms() -> u64 {

@@ -3,8 +3,8 @@ use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use crate::{
     config::{
         AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigError, ConfigResult,
-        EncodeConfig, HealthCheckConfig, MetricsConfig, PolicyConfig, PullAffinity, RetryConfig,
-        RouterConfig, RoutingMode, ShareCacheBacklog, TokenizerCacheConfig,
+        EncodeConfig, HealthCheckConfig, MetricsConfig, PolicyConfig, PullAffinity, PullPreload,
+        RetryConfig, RouterConfig, RoutingMode, ShareCacheBacklog, TokenizerCacheConfig,
     },
     core::ConnectionMode,
     observability::metrics::PrometheusConfig,
@@ -342,6 +342,27 @@ pub struct CliArgs {
     /// before it goes to any rank with room, in milliseconds
     #[arg(long, default_value_t = 1000, help_heading = "Routing Policy")]
     pub pull_affinity_max_wait_ms: u64,
+
+    /// With --pull-affinity: a waiting request that loads its prefix from the store is
+    /// granted its best rank ahead of the rank's room, while the rank has a slot for
+    /// it, so that the engine loads the prefix while the request waits there for the
+    /// steps ahead of it
+    #[arg(
+        long,
+        default_value_t = false,
+        requires = "pull_affinity",
+        help_heading = "Routing Policy"
+    )]
+    pub pull_preload: bool,
+
+    /// With --pull-preload: the fewest tokens such a request loads from the store on
+    /// that rank
+    #[arg(long, default_value_t = 4096, help_heading = "Routing Policy")]
+    pub pull_preload_min_tokens: usize,
+
+    /// With --pull-preload: the most such requests a rank has not started to prefill
+    #[arg(long, default_value_t = 4, help_heading = "Routing Policy")]
+    pub pull_preload_requests: usize,
 
     /// Enable data parallelism aware scheduling
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
@@ -737,6 +758,10 @@ impl CliArgs {
                         max_wait_ms: self.pull_affinity_max_wait_ms,
                         store_chunk_tokens: self.share_cache_store_chunk_tokens,
                         store_min_load_tokens: self.share_cache_store_min_load_tokens,
+                        preload: self.pull_preload.then_some(PullPreload {
+                            min_tokens: self.pull_preload_min_tokens,
+                            requests: self.pull_preload_requests,
+                        }),
                     })
                 }),
             },
@@ -1384,7 +1409,8 @@ mod tests {
                      --pull-queue-size 64 --pull-queue-timeout-ms 500 \
                      --pull-fallback-window-tokens 8192 --pull-lanes 16384,65536 \
                      --pull-affinity --pull-load-cost 0.5 --pull-scan 16 \
-                     --pull-affinity-max-wait-ms 250 --share-cache-store-chunk-tokens 128";
+                     --pull-affinity-max-wait-ms 250 --share-cache-store-chunk-tokens 128 \
+                     --pull-preload --pull-preload-min-tokens 2048 --pull-preload-requests 2";
         let cli = Cli::try_parse_from(flags.split_whitespace());
         let args = cli.expect("pull is a prefill policy").router_args;
         let expected = PolicyConfig::Pull {
@@ -1398,6 +1424,10 @@ mod tests {
                 max_wait_ms: 250,
                 store_chunk_tokens: 128,
                 store_min_load_tokens: 512,
+                preload: Some(PullPreload {
+                    min_tokens: 2048,
+                    requests: 2,
+                }),
             })),
         };
         let parsed = args.parse_policy(args.prefill_policy.as_deref().unwrap());
@@ -1427,6 +1457,13 @@ mod tests {
             u128::from(defaults.pull_affinity_max_wait_ms),
             affinity.max_wait.as_millis()
         );
+        let preload = crate::policies::PreloadConfig::default();
+        assert!(!defaults.pull_preload && affinity.preload.is_none());
+        assert_eq!(defaults.pull_preload_min_tokens, preload.min_tokens);
+        assert_eq!(defaults.pull_preload_requests, preload.requests);
+        // It is a way affinity grants.
+        let alone = ["atomesh", "--prefill-policy", "pull", "--pull-preload"];
+        assert!(Cli::try_parse_from(alone).is_err());
     }
 }
 
@@ -1463,6 +1500,9 @@ impl Default for CliArgs {
             pull_load_cost: 0.2,
             pull_scan: 64,
             pull_affinity_max_wait_ms: 1000,
+            pull_preload: false,
+            pull_preload_min_tokens: 4096,
+            pull_preload_requests: 4,
             dp_aware: false,
             dp_aware_pools: Vec::new(),
             kv_events: false,

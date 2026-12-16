@@ -296,6 +296,7 @@ pub mod names {
     pub const PULL_REUSE_REPORTS_TOTAL: &str = "mesh_pull_reuse_reports_total";
     pub const PULL_REUSE_TOKENS_TOTAL: &str = "mesh_pull_reuse_tokens_total";
     pub const PULL_RAISED_TOKENS_TOTAL: &str = "mesh_pull_raised_tokens_total";
+    pub const PULL_PRELOAD_REQUESTS: &str = "mesh_pull_preload_requests";
 
     pub const WORKER_CB_STATE: &str = "mesh_worker_cb_state";
     pub const WORKER_CB_TRANSITIONS_TOTAL: &str = "mesh_worker_cb_transitions_total";
@@ -584,13 +585,19 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
     MetricSpec {
         name: names::PULL_QUEUE_WAIT_DURATION_SECONDS,
         kind: MetricKind::Histogram,
-        help: "Time a request waited in the pull policy's queue before a worker took it, by branch (pulled: a rank that says what it can take; window: a worker bounded by the fallback window)",
+        help: "Time a request waited in the pull policy's queue before a worker took it, by branch (pulled: a rank that says what it can take; window: a worker bounded by the fallback window; preload: a rank granted it ahead of its room, to load its prefix from the store)",
         status: MetricStatus::Active,
     },
     MetricSpec {
         name: names::PULL_RANK_TOKENS,
         kind: MetricKind::Gauge,
         help: "Prefill tokens of a rank as the pull policy last read them on its instance's Session, by worker (base URL), dp_rank, part (want: what the rank said it can take; granted: granted to it since, which its figures do not count yet; backlog: what it said it has not computed)",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::PULL_PRELOAD_REQUESTS,
+        kind: MetricKind::Gauge,
+        help: "Requests the pull policy granted a worker (url@rank) ahead of its room with --pull-preload that the worker has not started to prefill",
         status: MetricStatus::Active,
     },
     MetricSpec {

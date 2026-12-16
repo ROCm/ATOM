@@ -948,6 +948,126 @@ async fn affinity_corrects_its_record_and_the_charge_when_a_rank_reused_less() {
     assert_eq!(counted(&workers), [(0, 0), (0, 0)]);
 }
 
+// -- preload -----------------------------------------------------------------------------
+
+/// Affinity that grants a request that loads 4096 tokens ahead of its rank's room,
+/// `requests` of them at most on a rank.
+fn preloading(requests: usize) -> AffinityConfig {
+    AffinityConfig {
+        preload: Some(PreloadConfig {
+            min_tokens: 4096,
+            requests,
+        }),
+        ..patient()
+    }
+}
+
+/// Two ranks of P that pull and report their reuse, and the prompts of `prompts`
+/// (seed, length) prefilled on rank 0, which the store has since.
+async fn stored(
+    config: AffinityConfig,
+    prompts: &[(u32, u32)],
+) -> (
+    Arc<PullPolicy>,
+    Arc<Reports>,
+    Vec<Arc<dyn Worker>>,
+    PullLink,
+) {
+    let policy = policy(affine(config));
+    let reports = Arc::new(Reports::default());
+    policy.set_kv_events(reports.clone());
+    let workers = ranks(P, 2);
+    let link = PullLink::open(policy.board(), P);
+    link.read(0, [(0, said(100_000, 8, 0)), (1, said(0, 8, 0))]);
+    for &(seed, length) in prompts {
+        let (decided, lease) = pick(&policy, &workers, &tokens(seed, length)).await;
+        assert_eq!((decided.0, decided.1), (Some(0), "cold"));
+        drop(lease.inspect(RouteLease::prefill_complete));
+    }
+    (policy, reports, workers, link)
+}
+
+#[tokio::test]
+async fn preload_grants_a_request_that_loads_its_prefix_ahead_of_its_rank_s_room() {
+    let (policy, _reports, workers, link) = stored(preloading(1), &[(1, 8192), (2, 8192)]).await;
+    // No rank has room. Rank 0 holds both prefixes and has much ahead; rank 1 would
+    // load them: 100 + 256 + 8192 / 5 there, against 50 000 + 256.
+    link.read(0, [(0, said(0, 8, 50_000)), (1, said(0, 8, 100))]);
+    let (decided, first) = pick(&policy, &workers, &tokens(1, 8448)).await;
+    assert_eq!(
+        (decided.0, decided.1, decided.2),
+        (Some(1), "preload", Some(256))
+    );
+    let first = first.unwrap();
+    assert_eq!(first.cached_tokens(), Some(8192));
+    // It counts on the rank as any granted request does.
+    assert_eq!(counted(&workers), [(0, 0), (1, 256)]);
+    assert_eq!(
+        policy.board().room(P, Some(1), Instant::now()),
+        open(-256, 7, 356)
+    );
+    // One at a time on a rank: the next waits until the rank has prefilled the first.
+    let waiting = picking(&policy, &workers, tokens(2, 8448));
+    settle().await;
+    assert!(!waiting.is_finished());
+    first.prefill_complete();
+    let (decided, _second) = picked(waiting).await;
+    assert_eq!(
+        (decided.0, decided.1, decided.2),
+        (Some(1), "preload", Some(256))
+    );
+}
+
+#[tokio::test]
+async fn preload_counts_a_request_until_its_rank_reports_it_started() {
+    let (policy, reports, workers, link) = stored(preloading(1), &[(1, 8192), (2, 8192)]).await;
+    let figures = [(0, said(0, 8, 50_000)), (1, said(0, 8, 100))];
+    link.read(0, figures);
+    let (decided, first) = pick(&policy, &workers, &tokens(1, 8448)).await;
+    assert_eq!((decided.0, decided.1), (Some(1), "preload"));
+    first.as_ref().unwrap().sent("first");
+    let waiting = picking(&policy, &workers, tokens(2, 8448));
+    settle().await;
+    assert!(!waiting.is_finished());
+    // The rank started the first's prefill, on the prefix it loaded.
+    reports.reused(&workers[1], "first", 8192);
+    link.read(0, figures);
+    let (decided, _second) = picked(waiting).await;
+    assert_eq!((decided.0, decided.1), (Some(1), "preload"));
+    assert_eq!(counted(&workers), [(0, 0), (2, 512)]);
+}
+
+#[tokio::test]
+async fn preload_leaves_in_the_queue_what_has_no_load_to_start_or_no_slot() {
+    let (policy, _reports, workers, link) = stored(preloading(4), &[(1, 8192), (3, 2048)]).await;
+    // The rank that holds the prefix is the best and has no room: nothing to load.
+    link.read(0, [(0, said(0, 8, 100)), (1, said(0, 8, 100))]);
+    let held = picking(&policy, &workers, tokens(1, 8448));
+    settle().await;
+    assert!(!held.is_finished());
+    // With rank 0 that far behind it is best on rank 1, which loads its prefix and has
+    // no slot for it. Behind it, a load under --pull-preload-min-tokens.
+    link.read(0, [(0, said(0, 8, 50_000)), (1, said(0, 0, 100))]);
+    let small = picking(&policy, &workers, tokens(3, 2304));
+    settle().await;
+    assert!(!held.is_finished() && !small.is_finished());
+    // Slots: the first goes, and the small load still waits for room.
+    link.read(0, [(0, said(0, 8, 50_000)), (1, said(0, 2, 100))]);
+    let (decided, _lease) = picked(held).await;
+    assert_eq!(
+        (decided.0, decided.1, decided.2),
+        (Some(1), "preload", Some(256))
+    );
+    settle().await;
+    assert!(!small.is_finished());
+    link.read(0, [(0, said(0, 8, 50_000)), (1, said(10_000, 8, 100))]);
+    let (decided, _lease) = picked(small).await;
+    assert_eq!(
+        (decided.0, decided.1, decided.2),
+        (Some(1), "hit", Some(256))
+    );
+}
+
 #[tokio::test]
 async fn affinity_forgets_a_removed_worker() {
     let policy = policy(affine(patient()));

@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 use super::{
     AffinityConfig, AgenticConfig, AgenticCost, AgenticPolicy, CacheAwareConfig, CacheAwarePolicy,
     DpStickyConfig, LoadBalancingPolicy, PowerOfTwoPolicy, PrefixHashConfig, PrefixHashPolicy,
-    PullConfig, PullPolicy, RandomPolicy, RoundRobinPolicy, SessionAffinityPolicy,
+    PreloadConfig, PullConfig, PullPolicy, RandomPolicy, RoundRobinPolicy, SessionAffinityPolicy,
     ShareCacheConfig, ShareCachePolicy, TierProfile,
 };
 use crate::config::PolicyConfig;
@@ -106,6 +106,10 @@ impl PolicyFactory {
                         affinity.store_chunk_tokens,
                         affinity.store_min_load_tokens,
                     ),
+                    preload: affinity.preload.map(|preload| PreloadConfig {
+                        min_tokens: preload.min_tokens,
+                        requests: preload.requests,
+                    }),
                     ..AffinityConfig::default()
                 }),
             })),

@@ -251,6 +251,13 @@ impl ConfigValidator {
                         "pull_scan",
                         affinity.as_ref().map_or(1, |affinity| affinity.scan as u64),
                     ),
+                    (
+                        "pull_preload_requests",
+                        affinity
+                            .as_ref()
+                            .and_then(|affinity| affinity.preload)
+                            .map_or(1, |preload| preload.requests as u64),
+                    ),
                 ] {
                     if value == 0 {
                         return Err(ConfigError::InvalidValue {
@@ -1196,6 +1203,7 @@ mod tests {
                 max_wait_ms: 1000,
                 store_chunk_tokens: 256,
                 store_min_load_tokens: 512,
+                preload: None,
             })),
         };
         let laned = |queue_size, lanes: &[u64]| affine(queue_size, lanes, 0.2, 64);
@@ -1225,6 +1233,19 @@ mod tests {
             let error = pd(PolicyConfig::Random, Some(pull), None).unwrap_err();
             assert!(error.to_string().contains(field), "{error}");
         }
+        let preloading = |requests| {
+            let mut pull = affine(4096, &[], 0.2, 64);
+            if let PolicyConfig::Pull { affinity, .. } = &mut pull {
+                affinity.as_mut().unwrap().preload = Some(PullPreload {
+                    min_tokens: 4096,
+                    requests,
+                });
+            }
+            pd(PolicyConfig::Random, Some(pull), None)
+        };
+        assert!(preloading(4).is_ok());
+        let error = preloading(0).unwrap_err().to_string();
+        assert!(error.contains("pull_preload_requests"), "{error}");
     }
 
     #[test]
