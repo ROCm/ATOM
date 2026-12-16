@@ -176,3 +176,24 @@ def test_each_ring_slot_records_and_replays_its_own_bucket(monkeypatch):
     assert got == ("replayed", ("variant", 1))
     TokenGraph._live.discard(owner.__dict__["_token_graph"])
     TokenGraph._sizes.clear()
+
+
+def test_req_trace_marks_a_replayed_prefill_and_names_its_requests():
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        runner = load("atom.model_engine.model_runner")
+        mode = types.SimpleNamespace(running_tokens=256)
+        replay = types.SimpleNamespace(
+            tr_graph="replay", context=types.SimpleNamespace(forward_mode=mode)
+        )
+        eager = types.SimpleNamespace(
+            tr_graph=None, context=types.SimpleNamespace(forward_mode=mode)
+        )
+        assert runner._replayed_bucket(replay) == 256
+        assert runner._replayed_bucket(eager) == 0
+        assert runner._replayed_bucket(types.SimpleNamespace()) == 0
+        prefill = types.SimpleNamespace(total_seqs_num_prefill=2, req_ids=("a", "b"))
+        assert runner._prefill_ids(prefill) == ["a", "b"]
+        decode = types.SimpleNamespace(total_seqs_num_prefill=0, req_ids=("a",))
+        assert runner._prefill_ids(decode) is None

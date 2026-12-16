@@ -1013,6 +1013,23 @@ def _any_greedy(batch: ScheduledBatch, all_greedy: bool) -> bool:
 PP_PREFILL_TOKEN_GRAPH_SIZES = (64, 128, 192, 256, 384, 512, 768, 1024, 1280, 1536)
 
 
+def _replayed_bucket(fc) -> int:
+    """ATOM_REQ_TRACE `rfwd.tg`: the prefill token-graph bucket (rows) the
+    step replayed, 0 when it ran eagerly."""
+    mode = getattr(getattr(fc, "context", None), "forward_mode", None)
+    if getattr(fc, "tr_graph", None) != "replay" or mode is None:
+        return 0
+    return int(mode.running_tokens)
+
+
+def _prefill_ids(batch) -> list | None:
+    """ATOM_REQ_TRACE `rfwd.ids`: a prefill step's request ids, so a request's
+    chunks can be told replayed (`rfwd.tg`) or eager; None otherwise."""
+    if not getattr(batch, "total_seqs_num_prefill", 0):
+        return None
+    return list(getattr(batch, "req_ids", ()))
+
+
 def _owned_pp_output(model_output):
     """A PP stage's outputs as its send may keep them: cloned on the
     forward's stream when a token graph replayed, whose outputs lie in
@@ -4746,6 +4763,8 @@ class ModelRunner:
             needs_independent_noise=needs_independent_noise,
         )
 
+        if rt:
+            rt_tg = _replayed_bucket(get_forward_context())
         reset_forward_context()
         self._record_forward_vars_event()
         self._record_kv_cache_ready(batch)
@@ -4770,6 +4789,8 @@ class ModelRunner:
                 swait=getattr(processor, "_rt_swait_ms", 0.0),
                 tail=(rt_prep - swait_end) * 1e3 if swait_end > rt else 0.0,
                 gidle=self._rt_gpu_idle(),
+                tg=rt_tg,
+                ids=_prefill_ids(batch),
             )
             processor._rt_wait_ms = 0.0
             processor._rt_swait_ms = 0.0
