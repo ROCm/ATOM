@@ -71,7 +71,7 @@ when the model loads and `LumenConfig`.
 ```mermaid
 flowchart TD
     S{"sdpa_route given?"} -->|yes| V["sdpa_route"]
-    S -->|no| E["LUMEN_SDPA_ROUTE"]
+    S -->|no| E["&nbsp;&nbsp;&nbsp;&nbsp;LUMEN_SDPA_ROUTE&nbsp;&nbsp;&nbsp;&nbsp;"]
     V --> R{"route"}
     E --> R
     R -->|torch| T["PyTorch SDPA"]
@@ -79,11 +79,11 @@ flowchart TD
     R -->|triton_fwd| Q{"no mask, no dropout, not causal, no GQA,<br/>4-D BF16, head dim 128, equal heads,<br/>at least 1024 tokens, CUDA?"}
     Q -->|yes| TR["AITER Triton forward<br/>+ PyTorch efficient backward"]
     Q -->|no| TE
-    R -->|lumen| LB{"LUMEN_ATTN_BACKEND"}
+    R -->|lumen| LB{"&nbsp;&nbsp;&nbsp;&nbsp;LUMEN_ATTN_BACKEND&nbsp;&nbsp;&nbsp;&nbsp;"}
     LB -->|"auto / csrc / aiter_csrc"| K1["AITER csrc path"]
-    LB -->|"triton / aiter_triton"| K2["AttentionTritonFunction"]
+    LB -->|"triton / aiter_triton"| K2["&nbsp;&nbsp;&nbsp;&nbsp;AttentionTritonFunction&nbsp;&nbsp;&nbsp;&nbsp;"]
     LB -->|"opus / aiter_opus"| K3["OPUS forward + csrc backward"]
-    K1 --> P["LUMEN_ATTN_KERNEL_BACKEND:<br/>kernel probe order"]
+    K1 --> P["&nbsp;&nbsp;&nbsp;&nbsp;LUMEN_ATTN_KERNEL_BACKEND:&nbsp;&nbsp;&nbsp;&nbsp;<br/>&nbsp;&nbsp;&nbsp;&nbsp;kernel probe order&nbsp;&nbsp;&nbsp;&nbsp;"]
     K2 --> P
 ```
 
@@ -106,15 +106,15 @@ With only old switches, `enable()` logs no route line.
 
 ```mermaid
 flowchart TD
-    H["LumenConfig(hf_attn_patch=...)"] -->|True| L["lumen"]
+    H["&nbsp;&nbsp;&nbsp;&nbsp;LumenConfig(hf_attn_patch=...)&nbsp;&nbsp;&nbsp;&nbsp;"] -->|True| L["lumen"]
     H -->|False| T["torch"]
-    DS["DeepSpeed --hf-attn-patch / --no-hf-attn-patch"] -->|on| L
+    DS["&nbsp;&nbsp;&nbsp;&nbsp;DeepSpeed --hf-attn-patch / --no-hf-attn-patch&nbsp;&nbsp;&nbsp;&nbsp;"] -->|on| L
     DS -->|off| T
     QW["qwen3 --aiter-attn"] -->|on| L
     QW -->|off| T
-    SD["SDDD quantization.training.hf_attn_patch"] -->|true| L
+    SD["&nbsp;&nbsp;&nbsp;&nbsp;SDDD quantization.training.hf_attn_patch&nbsp;&nbsp;&nbsp;&nbsp;"] -->|true| L
     SD -->|false| T
-    RL["RL LUMEN_DISABLE_HF_ATTN_PATCH"] -->|"=1"| T
+    RL["&nbsp;&nbsp;&nbsp;&nbsp;RL LUMEN_DISABLE_HF_ATTN_PATCH&nbsp;&nbsp;&nbsp;&nbsp;"] -->|"=1"| T
     RL -->|"otherwise"| L
 ```
 
