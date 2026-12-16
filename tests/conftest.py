@@ -27,7 +27,16 @@ from unittest.mock import NonCallableMock
 import pytest
 import torch
 import unit_test_shard
-from aiter_stub import gpu_stack_missing
+from torch.overrides import _get_current_function_mode_stack
+
+# Checks shared by a CPU-suite test file and its tests/gpu twin live in these
+# modules; their asserts report their operands as a test module's do.
+pytest.register_assert_rewrite(
+    "pd_mla_helpers",
+    "qwen4_exp_sequence_parallel_helpers",
+    "rdma_weight_stream_multiprocess_harness",
+    "structured_output_helpers",
+)
 
 # ── 1. Resolve ATOM root and ensure it's on sys.path ──────────────────────
 
@@ -50,44 +59,6 @@ from atom.sampling_params import SamplingParams
 from atom.utils.region_graph import ReqGraph
 
 # ── 3. MockConfig ──────────────────────────────────────────────────────────
-
-
-def require_gpu_stack(*packages: str, reason: str | None = None):
-    """Skip unless the aiter/triton GPU stack runs here (`gpu_stack_missing`);
-    at a test module's top level it skips the module. Then each of
-    `packages` is `pytest.importorskip`ed, and the last one returned.
-    `reason`, what needs them, heads either skip's line."""
-    # A skip reports the caller's line: one per test file, which pytest-xdist
-    # does not fold into another file's skip of the same message.
-    __tracebackhide__ = True
-    missing = gpu_stack_missing()
-    if missing is not None:
-        pytest.skip(
-            f"{reason}: {missing}" if reason else missing, allow_module_level=True
-        )
-    imported = None
-    for name in packages:
-        imported = pytest.importorskip(name, reason=reason)
-    return imported
-
-
-def gpu_stack_import(name):
-    """Import an atom module that may need the aiter/triton GPU stack.
-
-    Tries the import first, so a module that imports fine without the stack
-    still runs on the CPU-only CI runner. A failure is turned into a skip
-    where `gpu_stack_missing` says the stack cannot run here (no aiter /
-    triton, or no GPU for aiter's arch probe). At a test module's top level it
-    skips the module. On a GPU host any import error FAILS.
-    """
-    __tracebackhide__ = True  # as in `require_gpu_stack`
-    try:
-        return importlib.import_module(name)
-    except Exception:
-        missing = gpu_stack_missing()
-        if missing is None:
-            raise
-        pytest.skip(f"{name} {missing}", allow_module_level=True)
 
 
 class _MockHFConfig:
@@ -712,6 +683,23 @@ def kernel_stand_ins_stay_in_their_module(request):
     yield
     left = _stand_ins_left(before)
     assert not left, _leftover_message(f"the tests of {request.node.nodeid}", left)
+
+
+@pytest.fixture(autouse=True)
+def torch_function_modes_stay_in_their_test(request):
+    """Fail the test that ends with a torch function mode it entered still
+    active -- a default device (`torch.set_default_device`, which pushes one
+    even to set `cpu` back), a `torch.device` entered and never exited: every
+    later test in its process runs under it, and a mode re-dispatches each
+    tensor method it sees (a test patching `Tensor.cpu` then counts it twice).
+    Enter `with torch.device(...)` instead; it pops on exit."""
+    before = _get_current_function_mode_stack()
+    yield
+    after = _get_current_function_mode_stack()
+    assert [id(m) for m in after] == [id(m) for m in before], (
+        f"{request.node.nodeid} left torch function modes behind: "
+        f"{after[len(before):] or after}"
+    )
 
 
 # ── 6. CI shards ───────────────────────────────────────────────────────────
