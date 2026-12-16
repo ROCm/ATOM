@@ -1852,12 +1852,15 @@ def test_mixed_profile_is_not_charged_to_graph_pools(
     # 180 GiB budget - 112 live - 2 non-torch - 1.6 graphs - 4 safety.
     assert result["num_kvcache_blocks"] == 60
     assert result["keeps_request_state"] is keeps_request_state
+    # Widths 4 and 2 share the 2 GiB pool for width 4.
+    assert result["num_kvcache_blocks"] == (58 if record_mixed else 60)
     assert profile.call_count == 1
     assert sum("Memory budget:" in r.message for r in caplog.records) == 1
 
 
-def test_optional_prefill_bucket_cannot_take_the_entire_kv_budget(
-    monkeypatch, runner_module
+@pytest.mark.parametrize("widths, blocks", [([2, 1], 59), ([8], 58), ([64], 60)])
+def test_optional_prefill_budget_obeys_shared_peak_and_kv_limit(
+    monkeypatch, runner_module, widths, blocks
 ):
     runner, _ = _budgeted_runner(
         monkeypatch,
@@ -1867,10 +1870,9 @@ def test_optional_prefill_bucket_cannot_take_the_entire_kv_budget(
         keeps_request_state=False,
         record_mixed=True,
     )
-    # The estimate is 32 GiB against a 27 GiB graph reserve. A sole
-    # optional prefill width must leave the FULL-only KV capacity available.
-    runner._prefill_token_graph_sizes = lambda: [64]
-    assert runner.get_num_blocks()["num_kvcache_blocks"] == 60
+    # 0.5 GiB per row, a 2 GiB warmup peak and a 27 GiB optional ceiling.
+    runner._prefill_token_graph_sizes = lambda: widths
+    assert runner.get_num_blocks()["num_kvcache_blocks"] == blocks
 
 
 def test_get_num_blocks_checks_the_connector_reserve_on_the_agreed_free(
