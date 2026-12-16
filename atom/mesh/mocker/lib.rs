@@ -6,12 +6,25 @@
 //! fixture schemas, virtual requests, replay stores, virtual backend workers,
 //! golden response assertions, and full harness execution.
 
+pub mod agentx_chains;
 pub mod app_helpers;
 pub mod cache_model;
 #[cfg(test)]
 mod cache_routing_tests;
+pub mod chat;
+pub mod replay;
+#[cfg(test)]
+mod replay_tests;
+pub mod run_dir;
+#[cfg(test)]
+mod run_dir_tests;
+pub mod scenario;
 pub mod service_model;
 pub mod test_harness;
+pub mod trace;
+pub mod trace_gen;
+pub mod trace_import;
+pub mod trace_stat;
 pub mod virtual_workers;
 
 pub use test_harness::{TestHarness, TestHarnessResult};
