@@ -6,9 +6,8 @@
 
 Runs on CPU. ``LumenConfig.enable`` is driven with recording stand-ins for the
 hf_patch entry points (the real module needs AITER); hf_patch itself is unchanged.
-Main's ``dit_sdpa_efficient`` / ``dit_sdpa_triton_forward`` are spelled here as
-perf-veomni now spells them (``sdpa_switches.from_dit_switches``); main's
-``hf_attn_patch`` is passed as is.
+Main's ``dit_sdpa_efficient`` / ``dit_sdpa_triton_forward`` are spelled here with
+``sdpa_route``, as perf-veomni now does; main's ``hf_attn_patch`` is passed as is.
 """
 
 from __future__ import annotations
@@ -78,9 +77,9 @@ MAIN = {
     ),
 }
 
-# The one difference from main: hf_attn_patch=True together with
-# dit_sdpa_efficient=True (sdpa_route torch_efficient / triton_fwd) is refused.
-REFUSED_HERE = {c for c in MAIN if c[0] and c[1]}
+# main's dit switches are now spelled with sdpa_route, so with an explicit
+# hf_attn_patch they mix the two switch systems and are refused.
+REFUSED_HERE = {c for c in MAIN if c[0] is not None and (c[1] or c[2])}
 
 # sdpa_route value -> main's switches it equals (a MAIN key).
 EQUIVALENT = {
@@ -127,9 +126,10 @@ def _kwargs(combo):
     """Main's switches ``combo`` in this tree's spelling."""
     hf, efficient, triton_forward = combo
     kwargs = {} if hf is None else {"hf_attn_patch": hf}
-    route = sw.from_dit_switches(bool(efficient), bool(triton_forward))
-    if route is not None:
-        kwargs["sdpa_route"] = route
+    if triton_forward:
+        kwargs["sdpa_route"] = "triton_fwd"
+    elif efficient:
+        kwargs["sdpa_route"] = "torch_efficient"
     return kwargs
 
 
@@ -168,7 +168,11 @@ def _main_summary(combo):
 # --- LumenConfig ----------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("combo", list(MAIN))
+# dit_sdpa_triton_forward without dit_sdpa_efficient has no sdpa_route spelling.
+REPRESENTABLE = [c for c in MAIN if not (c[2] and not c[1])]
+
+
+@pytest.mark.parametrize("combo", REPRESENTABLE)
 def test_main_switches_dispatch_as_on_main(hooks, combo):
     # No warnings either: _outcome turns any warning into an error.
     expected = ("error", "ValueError") if combo in REFUSED_HERE else MAIN[combo]
@@ -193,22 +197,6 @@ def test_unknown_routes_are_refused(value):
         LumenConfig(scaling="none", sdpa_route=value)
 
 
-def test_triton_forward_without_efficient_is_refused_with_mains_text():
-    with pytest.raises(ValueError) as exc:
-        sw.from_dit_switches(False, True)
-    assert str(exc.value) == (
-        "dit_sdpa_triton_forward requires dit_sdpa_efficient so its "
-        "forward uses the matching efficient backward"
-    )
-
-
-def test_legacy_routes():
-    assert sw.from_dit_switches(False, False) is None
-    assert isinstance(sw.from_dit_switches(True, False), sw.LegacyRoute)
-    with pytest.raises(ValueError):
-        sw.LegacyRoute("bogus")
-
-
 def test_constructor_parameters():
     # spec_distill_trainer passes hf_attn_patch only if LumenConfig takes it.
     params = inspect.signature(LumenConfig.__init__).parameters
@@ -231,7 +219,6 @@ def test_hf_attn_patch_defaults_to_not_given():
         ({}, sw.SOURCE_DEFAULT),
         ({"hf_attn_patch": True}, sw.SOURCE_LEGACY),
         ({"hf_attn_patch": False}, sw.SOURCE_LEGACY),
-        ({"sdpa_route": sw.from_dit_switches(True, True)}, sw.SOURCE_LEGACY),
         ({"sdpa_route": "torch"}, sw.SOURCE_SDPA_ROUTE),
     ],
 )
@@ -346,8 +333,6 @@ def test_environment_decides_when_nothing_is_given(hooks, monkeypatch, value):
     [
         {"hf_attn_patch": True},
         {"hf_attn_patch": False},
-        {"sdpa_route": sw.from_dit_switches(True, False)},
-        {"sdpa_route": sw.from_dit_switches(True, True)},
     ],
 )
 def test_environment_with_an_old_switch_is_refused(monkeypatch, value, kwargs):
@@ -365,9 +350,6 @@ def test_mixed_error_names_what_to_drop(monkeypatch):
     with pytest.raises(ValueError) as exc:
         LumenConfig(scaling="none", sdpa_route="lumen", hf_attn_patch=True)
     assert "pass only one of sdpa_route and hf_attn_patch" in str(exc.value)
-    with pytest.raises(ValueError) as exc:
-        LumenConfig(scaling="none", sdpa_route=sw.from_dit_switches(True, False))
-    assert "drop sdpa_efficient / attn_triton_fwd from LUMEN_PATCH" in str(exc.value)
 
 
 def test_explicit_route_wins_over_the_environment(hooks, monkeypatch):
@@ -410,12 +392,19 @@ def _lines(caplog, text):
 
 
 @pytest.mark.parametrize(
-    "combo", [c for c in MAIN if c not in REFUSED_HERE and MAIN[c][0] != "error"]
+    "combo",
+    [c for c in REPRESENTABLE if c not in REFUSED_HERE and MAIN[c][0] != "error"],
 )
 def test_logs_are_mains(hooks, caplog, combo):
+    kwargs = _kwargs(combo)
     with caplog.at_level(logging.INFO, logger="atomrl.lumen.config"):
-        LumenConfig(scaling="none", **_kwargs(combo)).enable(torch.nn.Identity())
-    assert [r.message for r in caplog.records] == [_main_summary(combo)]
+        LumenConfig(scaling="none", **kwargs).enable(torch.nn.Identity())
+    # sdpa_route (here: main's dit switches) adds its source line before the summary.
+    expected = [_main_summary(combo)]
+    if "sdpa_route" in kwargs:
+        route = kwargs["sdpa_route"]
+        expected.insert(0, f"> Lumen SDPA route: sdpa_route={route} (explicit)")
+    assert [r.message for r in caplog.records] == expected
 
 
 @pytest.mark.parametrize("value", sw.ROUTES)
@@ -498,48 +487,34 @@ def test_attn_backend_is_mains():
 # --- Callers that build LumenConfig directly -------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "patches, combo",
-    [
-        # lumen/examples/perf-veomni/train_dit_lumen.py: LUMEN_PATCH entries
-        # sdpa_efficient / attn_triton_fwd (ladder.sh L4, L5+), which main passed
-        # as dit_sdpa_efficient / dit_sdpa_triton_forward.
-        ((), (None, False, False)),
-        (("sdpa_efficient",), (None, True, False)),
-        (("sdpa_efficient", "attn_triton_fwd"), (None, True, True)),
-        (("attn_triton_fwd",), (None, False, True)),
-    ],
-)
-def test_perf_veomni_entries(hooks, caplog, patches, combo):
-    hooks.calls.clear()
-    try:
-        route = sw.from_dit_switches(
-            "sdpa_efficient" in patches, "attn_triton_fwd" in patches
-        )
-    except ValueError:
-        assert MAIN[combo] == ("error", "ValueError")
-        return
-    with caplog.at_level(logging.INFO, logger="atomrl.lumen.config"):
-        assert _outcome(hooks, sdpa_route=route) == MAIN[combo]
-    assert _lines(caplog, "Lumen SDPA route") == []
-
-
-def test_perf_veomni_without_entries_takes_the_environment(hooks, monkeypatch):
-    monkeypatch.setenv(sw.ENV_ROUTE, "triton_fwd")
-    route = sw.from_dit_switches(False, False)
-    assert _outcome(hooks, sdpa_route=route) == MAIN[EQUIVALENT["triton_fwd"]]
-
-
-def test_perf_veomni_script_spells_sdpa_route():
+def _perf_veomni_file(name):
     import pathlib
 
-    root = pathlib.Path(__file__).resolve().parents[2]
-    script = root / "lumen/examples/perf-veomni/train_dit_lumen.py"
-    if not script.exists():
+    path = (
+        pathlib.Path(__file__).resolve().parents[2]
+        / "lumen/examples/perf-veomni"
+        / name
+    )
+    if not path.exists():
         pytest.skip("perf-veomni example not in this checkout")
-    text = script.read_text()
-    assert "sdpa_route=sdpa_switches.from_dit_switches(" in text
+    return path.read_text()
+
+
+def test_perf_veomni_passes_its_sdpa_route_entry():
+    # LUMEN_PATCH=...,sdpa_route=torch_efficient (L4) / sdpa_route=triton_fwd (L5+),
+    # main's sdpa_efficient / sdpa_efficient,attn_triton_fwd; the dispatch is
+    # test_routes_equal_mains_switches.
+    text = _perf_veomni_file("train_dit_lumen.py")
+    assert "sdpa_route=_SDPA_ROUTE," in text
+    assert '"sdpa_efficient": "sdpa_route=torch_efficient"' in text
+    assert '"attn_triton_fwd": "sdpa_route=triton_fwd"' in text
     assert not any(name + "=" in text for name in sw.REMOVED_FIELDS)
+
+
+def test_perf_veomni_ladder_uses_sdpa_route():
+    text = _perf_veomni_file("ladder.sh")
+    assert "sdpa_efficient" not in text and "attn_triton_fwd" not in text
+    assert "sdpa_route=torch_efficient" in text and "sdpa_route=triton_fwd" in text
 
 
 @pytest.mark.parametrize("on", [True, False])

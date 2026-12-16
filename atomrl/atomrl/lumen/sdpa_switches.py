@@ -15,9 +15,8 @@ The new switch and the old ones are alternatives (``LumenConfig.sdpa_route_sourc
 * ``sdpa_route`` / ``env``: an explicit ``sdpa_route`` (which wins) or
   ``LUMEN_SDPA_ROUTE`` is set. Any old switch given as well is a ``ValueError``,
   even one meaning the same route.
-* ``legacy``: otherwise an old switch decides: ``hf_attn_patch`` (``True`` or
-  ``False``; ``None`` is not given) or a route from the former dit switches
-  (``from_dit_switches``, perf-veomni's entries).
+* ``legacy``: otherwise ``hf_attn_patch`` decides when given (``True`` is ``lumen``,
+  ``False`` is ``torch``; ``None`` is not given).
 * ``default``: ``torch``.
 
 The former ``LumenConfig`` fields ``dit_sdpa_efficient`` / ``dit_sdpa_triton_forward``
@@ -64,26 +63,6 @@ SUMMARY_NAMES = {
     "lumen": (),
 }
 
-TRITON_FORWARD_NEEDS_EFFICIENT = (
-    "dit_sdpa_triton_forward requires dit_sdpa_efficient so its "
-    "forward uses the matching efficient backward"
-)
-
-
-class LegacyRoute(str):
-    """A route spelled with the former dit switches (see ``from_dit_switches``).
-
-    An old switch, like ``hf_attn_patch``: source ``legacy``, no source line, and
-    refused together with ``LUMEN_SDPA_ROUTE``. The marker does not survive a text
-    round trip (``str()``, JSON, YAML); the value then reads as ``sdpa_route``.
-    """
-
-    def __new__(cls, value: str):
-        if value not in ROUTES:
-            raise ValueError(f"sdpa_route={value!r} is not one of {', '.join(ROUTES)}")
-        return super().__new__(cls, value)
-
-
 class Resolved(NamedTuple):
     route: str
     source: str
@@ -93,8 +72,6 @@ def normalize(
     value: str | None, choices: tuple[str, ...] = ROUTES, name: str = "sdpa_route"
 ) -> str | None:
     """``value`` stripped and lower-cased; ``None`` or blank is unset."""
-    if isinstance(value, LegacyRoute):
-        return value
     if value is None or not str(value).strip():
         return None
     out = str(value).strip().lower()
@@ -118,51 +95,34 @@ def resolve(
     environ: Mapping[str, str] | None = None,
 ) -> Resolved:
     """The route for ``sdpa_route`` / ``hf_attn_patch`` as given (``None``: not given)."""
-    route = normalize(sdpa_route)
-    legacy_route = route if isinstance(route, LegacyRoute) else None
-    explicit = None if legacy_route is not None else route
+    explicit = normalize(sdpa_route)
     env = env_route(environ=environ)
     if explicit is not None or env is not None:
-        if hf_attn_patch is not None or legacy_route is not None:
-            raise ValueError(_mixed(explicit, env, hf_attn_patch, legacy_route))
+        if hf_attn_patch is not None:
+            raise ValueError(_mixed(explicit, env, hf_attn_patch))
         if explicit is not None:
             return Resolved(explicit, SOURCE_SDPA_ROUTE)
         return Resolved(env, SOURCE_ENV)
-    if legacy_route is not None:
-        # hf_attn_patch together with the flash-off routes is refused.
-        if hf_attn_patch and legacy_route != "torch":
-            raise ValueError(
-                f"hf_attn_patch={hf_attn_patch!r} and perf-veomni LUMEN_PATCH "
-                f"entries ({legacy_route!s}): Lumen attention with flash off is "
-                "not supported; drop one of them"
-            )
-        return Resolved("lumen" if hf_attn_patch else str(legacy_route), SOURCE_LEGACY)
     if hf_attn_patch is not None:
         return Resolved("lumen" if hf_attn_patch else "torch", SOURCE_LEGACY)
     return Resolved("torch", SOURCE_DEFAULT)
 
 
-def _mixed(
-    explicit: str | None,
-    env: str | None,
-    hf_attn_patch: bool | None,
-    legacy_route: str | None,
-) -> str:
-    new = f"sdpa_route={explicit!r}" if explicit is not None else f"{ENV_ROUTE}={env}"
-    if hf_attn_patch is not None:
-        old = f"hf_attn_patch={hf_attn_patch!r}"
-        if explicit is not None:
-            fix = "pass only one of sdpa_route and hf_attn_patch"
-        else:
-            fix = (
-                f"unset {ENV_ROUTE}, or stop passing hf_attn_patch (DeepSpeed "
-                "--hf-attn-patch / --no-hf-attn-patch, qwen3 --aiter-attn and SDDD "
-                "quantization.training.hf_attn_patch always pass it)"
-            )
+def _mixed(explicit: str | None, env: str | None, hf_attn_patch: bool) -> str:
+    if explicit is not None:
+        new = f"sdpa_route={explicit!r}"
+        fix = "pass only one of sdpa_route and hf_attn_patch"
     else:
-        old = f"perf-veomni LUMEN_PATCH entries ({legacy_route!s})"
-        fix = f"unset {ENV_ROUTE}, or drop sdpa_efficient / attn_triton_fwd from LUMEN_PATCH"
-    return f"{new} and {old}: use either the sdpa_route switch or the old switches, not both; {fix}"
+        new = f"{ENV_ROUTE}={env}"
+        fix = (
+            f"unset {ENV_ROUTE}, or stop passing hf_attn_patch (DeepSpeed "
+            "--hf-attn-patch / --no-hf-attn-patch, qwen3 --aiter-attn and SDDD "
+            "quantization.training.hf_attn_patch always pass it)"
+        )
+    return (
+        f"{new} and hf_attn_patch={hf_attn_patch!r}: use either the sdpa_route "
+        f"switch or the old switches, not both; {fix}"
+    )
 
 
 def log_line(resolved: Resolved) -> str | None:
@@ -173,18 +133,6 @@ def log_line(resolved: Resolved) -> str | None:
     if source == SOURCE_ENV:
         return f"> Lumen SDPA route: sdpa_route={route} (env {ENV_ROUTE})"
     return None
-
-
-def from_dit_switches(efficient: bool, triton_forward: bool) -> LegacyRoute | None:
-    """The ``sdpa_route`` for the former ``dit_sdpa_efficient`` / ``dit_sdpa_triton_forward`` pair.
-
-    Marked as an old switch (``LegacyRoute``); ``None`` (not given) when both are off.
-    """
-    if triton_forward and not efficient:
-        raise ValueError(TRITON_FORWARD_NEEDS_EFFICIENT)
-    if triton_forward:
-        return LegacyRoute("triton_fwd")
-    return LegacyRoute("torch_efficient") if efficient else None
 
 
 def removed_message(given: Mapping[str, Any], names: Mapping[str, str]) -> str:

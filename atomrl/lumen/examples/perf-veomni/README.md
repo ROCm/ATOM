@@ -55,8 +55,8 @@ Mann-Whitney 秩和检验（每步样本跨重复池化）；散布 = 3 次重�
 | B3 | `--train.accelerator.fsdp_config.reshard_after_forward false` | **0.971 s** | 0.6% | −7.1% | 8e-7 | 108.9 GB |
 | L1 | `vae_bf16`：VAE 以 BF16 运行 | 0.889 s | 0.6% | −8.4% | 5e-7 | 108.7 GB |
 | L2 | `vae_conv`：VAE 卷积走 aiter FlyDSL | 0.881 s | 1.4% | −0.9%，小于散布，不计 | 7e-4 | 108.8 GB |
-| L4 | `sdpa_efficient`：attention 反向走 aiter 融合 `fmha_bwd` | 0.771 s | 3.0% | −12.5% | 3e-8 | 108.8 GB |
-| L5 | `attn_triton_fwd`：DiT attention 前向走 aiter Triton | 0.742 s | 0.8% | −3.8% | 4e-7 | 108.8 GB |
+| L4 | `sdpa_route=torch_efficient`：attention 反向走 aiter 融合 `fmha_bwd` | 0.771 s | 3.0% | −12.5% | 3e-8 | 108.8 GB |
+| L5 | `sdpa_route=triton_fwd`：DiT attention 前向走 aiter Triton | 0.742 s | 0.8% | −3.8% | 4e-7 | 108.8 GB |
 | L6 | `rmsnorm_fuse`：RMSNorm 前向融合为 1 个 kernel | 0.702 s | 2.2% | −5.3% | 4e-7 | 100.4 GB |
 | L7 | `local_adamw`：AdamW 在本地分片上执行 | **0.680 s** | 2.7% | −3.1% | 3e-6 | 100.4 GB |
 
@@ -71,8 +71,8 @@ Mann-Whitney 秩和检验（每步样本跨重复池化）；散布 = 3 次重�
 | L1 | `vae_bf16` | 1.633 s | 0.3% | −38.5% | 3e-9 | 70.7 GB |
 | L2 | `vae_conv_video`：含 T>1 与 feature cache 的卷积 | 1.535 s | 1.0% | −6.0% | 3e-9 | 70.9 GB |
 | L3 | `conv_pad_in_kernel`：因果卷积的 padding 交给 kernel | 1.495 s | 0.4% | −2.6% | 3e-9 | 70.9 GB |
-| L4 | `sdpa_efficient` | 1.215 s | 0.9% | −18.8% | 8e-7 | 70.9 GB |
-| L5 | `attn_triton_fwd` | 1.170 s | 1.0% | −3.7% | 6e-6 | 70.9 GB |
+| L4 | `sdpa_route=torch_efficient` | 1.215 s | 0.9% | −18.8% | 8e-7 | 70.9 GB |
+| L5 | `sdpa_route=triton_fwd` | 1.170 s | 1.0% | −3.7% | 6e-6 | 70.9 GB |
 | L7 | `local_adamw` | **1.160 s** | 1.5% | −0.8%，小于散布，不计 | 4e-3 | 70.9 GB |
 
 **Wan2.1 视频嵌入**（`offline_embedding` 只跑 VAE 与文本编码器，没有 DiT、反向和优化器）
@@ -118,9 +118,9 @@ Mann-Whitney 秩和检验（每步样本跨重复池化）；散布 = 3 次重�
 | L2 FlyDSL 卷积 | Qwen | CK BF16 卷积约 12.8 ms → `conv3d_implicit` 22 次 3.95 ms + 转置 0.69 ms |
 | | Wan | CK BF16 卷积 460 次 187.9 ms + 转置约 48 ms → `conv3d_implicit` 525 次 146.5 ms + 转置 19.2 ms |
 | L3 padding 交给 kernel | Wan | `aten::pad` 拷贝与填充 1131 次 40.7 ms → 295 次 6.6 ms；`conv3d_implicit` 146.5 → 140.7 ms（L3 专用调优表，§2.5） |
-| L4 `sdpa_efficient` | Qwen | AOTriton `bwd_kernel_dk_dv` + `bwd_kernel_dq` 202.8 ms → aiter `fmha_bwd_hd128_bf16_a32` + postprocess 77.2 ms |
+| L4 `sdpa_route=torch_efficient` | Qwen | AOTriton `bwd_kernel_dk_dv` + `bwd_kernel_dq` 202.8 ms → aiter `fmha_bwd_hd128_bf16_a32` + postprocess 77.2 ms |
 | | Wan | 同上 607.7 ms → 313.9 ms |
-| L5 `attn_triton_fwd` | Qwen | `attn_fwd` 61 次 72.2 ms → 1 次 7.8 ms（剩下的是 VAE）；aiter Triton `_attn_fwd` 60 次 23.5 ms |
+| L5 `sdpa_route=triton_fwd` | Qwen | `attn_fwd` 61 次 72.2 ms → 1 次 7.8 ms（剩下的是 VAE）；aiter Triton `_attn_fwd` 60 次 23.5 ms |
 | | Wan | `attn_fwd` 81 次 170.3 ms → 21 次 20.4 ms；Triton `_attn_fwd` 60 次 87.1 ms |
 | L6 `rmsnorm_fuse` | Qwen | 逐元素与归约 kernel 每步少 120–240 次调用，新增 1 个 Triton 融合 kernel（120 次 2.3 ms）；GPU 合计 −48.5 ms |
 | L7 `local_adamw` | Qwen | kernel 无变化（主机侧优化）；优化器阶段主机开销 44.5 → 6.4 ms |
@@ -143,9 +143,9 @@ Mann-Whitney 秩和检验（每步样本跨重复池化）；散布 = 3 次重�
 | | L3 `conv_pad_in_kernel` | Wan VAE latent 与预 pad 路径逐位相同（81×368×544）；同一轮训练中 L2 与 L3 的 loss 10/10 步相同 |
 | | L7 `local_adamw` | 在确定性的 B3 上，loss 与 grad_norm 10/10 步与 stock AdamW 逐位相同 |
 | **确定地改变数值** | L1 `vae_bf16` + L2 FlyDSL 卷积 | 对 FP32 encode 的 SNR：Qwen 50.4 dB（原生 BF16 为 50.3 dB），Wan 50.7 dB（原生 BF16 为 50.4 dB）；各自的 3 次重复逐位一致 |
-| | L5 `attn_triton_fwd` | 输出与 dQ/dK/dV 对 FP32 为 52.9/52.5/52.6/52.6 dB，与 efficient 后端完全相同；LSE 误差 1.9e-6 |
+| | L5 `sdpa_route=triton_fwd` | 输出与 dQ/dK/dV 对 FP32 为 52.9/52.5/52.6/52.6 dB，与 efficient 后端完全相同；LSE 误差 1.9e-6 |
 | | L6 `rmsnorm_fuse` | 对 FP32 为 55.6 dB，原实现为 52.6 dB（中间结果保持 FP32，更准） |
-| **引入非确定性** | L4 `sdpa_efficient` | 融合反向用 FP32 原子累加 dQ（kernel 名中的 `a32`）；Qwen 同配置的重复间 loss 最大相差 0.66%，而 A0–L2 各级的重复间为 0 |
+| **引入非确定性** | L4 `sdpa_route=torch_efficient` | 融合反向用 FP32 原子累加 dQ（kernel 名中的 `a32`）；Qwen 同配置的重复间 loss 最大相差 0.66%，而 A0–L2 各级的重复间为 0 |
 
 Wan 的 loss 本身不可复现（示例原样的配置在重复间就最多相差 1.4%），所以 Wan 的数值判定只用 latent
 逐位比较、SNR 和输入数据哈希，不看 loss。
@@ -333,8 +333,8 @@ dx ". $EX/env.sh && RUN_NAME=<名字> RUN_SUFFIX=r1 LUMEN_PATCH=<补丁> \
 | Qwen | B3 = 配置最优 | （空） | B2 + `--train.accelerator.fsdp_config.reshard_after_forward false` |
 | Wan | B4 = 配置最优 | （空） | B2 + `--data.dataloader.num_workers 2 --data.dataloader.pin_memory true` |
 | 嵌入 | B4 = 配置最优 | （空） | B1 + 数据加载两项 |
-| Qwen | L7 = Lumen 最优 | `vae_bf16,vae_conv,sdpa_efficient,attn_triton_fwd,rmsnorm_fuse,local_adamw` | 同 B3 |
-| Wan | L7 = Lumen 最优 | `vae_bf16,vae_conv_video,conv_pad_in_kernel,sdpa_efficient,attn_triton_fwd,local_adamw` | 同 B4 |
+| Qwen | L7 = Lumen 最优 | `vae_bf16,vae_conv,sdpa_route=triton_fwd,rmsnorm_fuse,local_adamw` | 同 B3 |
+| Wan | L7 = Lumen 最优 | `vae_bf16,vae_conv_video,conv_pad_in_kernel,sdpa_route=triton_fwd,local_adamw` | 同 B4 |
 | 嵌入 | L3 = Lumen 最优 | `vae_bf16,vae_conv_video,conv_pad_in_kernel` | 同 B4 |
 
 中间各级按 §2.1 的顺序每次加一个 `LUMEN_PATCH` 项。离线工作流：先用 `--train.training_task offline_embedding
@@ -348,8 +348,8 @@ dx ". $EX/env.sh && RUN_NAME=<名字> RUN_SUFFIX=r1 LUMEN_PATCH=<补丁> \
 | `vae_bf16` | 冻结的 VAE 以 BF16 运行，`encode()` 出口把 latent 转回 FP32 | `train_dit_lumen.py` |
 | `vae_conv` / `vae_conv_video` | VAE 卷积走 Lumen 的 AITER-backed Conv2d/Conv3d 路径；前者用于图像（T=1 精确转 conv2d），后者还覆盖 T>1 与 feature cache | `lumen_vae_conv.py`、`atomrl.lumen.ops.conv` |
 | `conv_pad_in_kernel` | 因果卷积不再先 `F.pad` 拷贝整块，改由 kernel 用掩码处理对称 padding | `lumen_vae_conv.py` |
-| `sdpa_efficient` | 关闭 SDPA 的 flash 后端；在 ROCm 上反向改走 aiter 融合 `fmha_bwd`。**引入非确定性** | `atomrl.lumen.ops.attention.hf_patch` |
-| `attn_triton_fwd` | 仅对 DiT 的 attention（无 mask、非因果、BF16、head_dim 128）改用 aiter Triton 前向，反向仍用 efficient；需同时加 `sdpa_efficient` | `atomrl.lumen.ops.attention.hf_patch` |
+| `sdpa_route=torch_efficient` | 关闭 SDPA 的 flash 后端；在 ROCm 上反向改走 aiter 融合 `fmha_bwd`。**引入非确定性** | `atomrl.lumen.ops.attention.hf_patch` |
+| `sdpa_route=triton_fwd` | 仅对 DiT 的 attention（无 mask、非因果、BF16、head_dim 128）改用 aiter Triton 前向，反向仍用 efficient，flash 后端同样关闭（即包含 `sdpa_route=torch_efficient` 的效果） | `atomrl.lumen.ops.attention.hf_patch` |
 | `rmsnorm_fuse` | diffusers `RMSNorm` 的前向经 `torch.compile` 融合；只处理带权重的 RMSNorm，从不碰 LayerNorm | `atomrl.lumen.ops.normalization.rmsnorm` |
 | `local_adamw` | fused AdamW 直接在 FSDP2 本地分片上执行，绕过 DTensor 分发；结果逐位一致 | `atomrl.lumen.quantize.local_adamw` |
 | `qwen_offline_fix` | 修复 VeOmni `573848a` 的缺陷：Qwen-Image `offline_training` 在未加载 VAE 时读取 `self.vae.config` 导致首步崩溃；应由上游修复 | `veomni_patches/qwen_offline.py` |
