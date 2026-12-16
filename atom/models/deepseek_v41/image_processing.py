@@ -90,10 +90,12 @@ def plan_image_grid(width: int, height: int, args):
 
 
 def _rgb(image: Image.Image) -> Image.Image:
-    """``image`` in RGB, its transparency over white: dropping the alpha would
-    show the color under transparent pixels, which scaling (premultiplied)
-    leaves black. A transparent color is read as Kimi-K3 reads it: a palette's,
-    a gray or bilevel key; not an RGB key."""
+    """``image`` in RGB, its transparency over white. The released reference
+    drops the alpha (``convert("RGB")``), showing the color under a transparent
+    pixel, and on a scaled image, whose partly transparent pixels carry their
+    opaque content's color, thicker dark edges: this departs from it for
+    transparent images only. A transparent color is read as Kimi-K3 reads it:
+    a palette's, a gray or bilevel key; not an RGB key."""
     keyed = "transparency" in image.info and image.mode in ("1", "L", "P")
     if image.mode in ("RGBA", "LA", "PA", "RGBa") or keyed:
         rgba = image.convert("RGBA")
