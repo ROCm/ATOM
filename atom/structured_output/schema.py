@@ -276,9 +276,10 @@ def _finite_instance(node, done, memo, targets, finite):
         return True
     if not isinstance(kinds, list):
         # walle reads a typeless shape as its type (object first); here each
-        # shape is an alternative, so one that ends is enough.
+        # shape is an alternative, so one that ends is enough. (`required`
+        # without `properties` names nothing to end.)
         shapes = (
-            ("object", ("properties", "required", "additionalProperties")),
+            ("object", ("properties", "additionalProperties")),
             ("array", ("items", "prefixItems", "minItems", "maxItems")),
         )
         kinds = [kind for kind, keys in shapes if any(k in node for k in keys)]

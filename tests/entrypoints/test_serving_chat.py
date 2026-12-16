@@ -1052,6 +1052,12 @@ _ENDING = {
     "typeless_items_shape_ends_an_object_loop": _needs(
         {"L": {**_obj(["n"], typed=False, n=_ref("L")), "items": _STR}}, _ref("L")
     ),
+    "typeless_min_items_shape_ends_an_object_loop": _needs(
+        {"L": {**_obj(["n"], typed=False, n=_ref("L")), "minItems": 1}}, _ref("L")
+    ),
+    "typeless_max_items_shape_ends_an_object_loop": _needs(
+        {"L": {**_obj(["n"], typed=False, n=_ref("L")), "maxItems": 1}}, _ref("L")
+    ),
     "typeless_prefix_items_shape_ends_an_object_loop": _needs(
         {"L": {**_obj(["n"], typed=False, n=_ref("L")), "prefixItems": [_STR]}},
         _ref("L"),
