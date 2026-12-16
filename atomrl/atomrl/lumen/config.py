@@ -26,6 +26,7 @@ Usage::
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 from dataclasses import dataclass, field, fields
@@ -93,8 +94,6 @@ _ARG_MAP: dict[str, tuple[str, ...]] = {
     "hf_attn_patch": ("hf_attn_patch",),
     "lumen_linear": ("lumen_linear",),
     "aiter_conv": ("lumen_aiter_conv", "aiter_conv"),
-    "dit_sdpa_efficient": ("lumen_dit_sdpa_efficient",),
-    "dit_sdpa_triton_forward": ("lumen_dit_sdpa_triton_forward",),
     "diffusers_rmsnorm_fuse": ("lumen_diffusers_rmsnorm_fuse",),
     "local_shard_adamw": ("lumen_local_shard_adamw",),
     "sonic_moe": ("lumen_sonic_moe",),
@@ -194,8 +193,8 @@ class LumenConfig:
     lumen_norm: bool = False
 
     # -- Tier 2: Attention patching --
-    # sdpa: torch | torch_efficient | triton_fwd | lumen; sets hf_attn_patch /
-    # dit_sdpa_* (see sdpa_switches). None: those fields, then LUMEN_SDPA.
+    # sdpa: torch | torch_efficient | triton_fwd | lumen (see sdpa_switches).
+    # None: hf_attn_patch=True means lumen, else LUMEN_SDPA, else torch.
     sdpa: str | None = None
     hf_attn_patch: bool = False
 
@@ -205,9 +204,7 @@ class LumenConfig:
     # -- Tier 2: Conv2d/Conv3d (AITER forward, PyTorch backward) --
     aiter_conv: bool = False
 
-    # -- Tier 2: Diffusion-model attention and norm routing --
-    dit_sdpa_efficient: bool = False
-    dit_sdpa_triton_forward: bool = False
+    # -- Tier 2: Diffusion-model norm routing --
     diffusers_rmsnorm_fuse: bool = False
 
     # -- Tier 3: FSDP2 local-shard optimizer fast path --
@@ -258,22 +255,13 @@ class LumenConfig:
     use_8bit_adam: bool = False
 
     def __post_init__(self):
-        sdpa, source = sdpa_switches.resolve(
-            self.sdpa,
-            self.hf_attn_patch,
-            self.dit_sdpa_efficient,
-            self.dit_sdpa_triton_forward,
-        )
+        sdpa, source = sdpa_switches.resolve(self.sdpa, self.hf_attn_patch)
+        # The route enable() installs. The fields keep what was passed: a derived
+        # value written back would read as explicit when dataclasses.replace
+        # reruns this.
+        self._sdpa = sdpa
         self._sdpa_source = source
-        # Only an explicit value is kept: a value from LUMEN_SDPA written back
-        # would read as explicit when dataclasses.replace reruns this.
         self.sdpa = sdpa if source == sdpa_switches.SOURCE_EXPLICIT else None
-        if sdpa is not None:
-            (
-                self.hf_attn_patch,
-                self.dit_sdpa_efficient,
-                self.dit_sdpa_triton_forward,
-            ) = sdpa_switches.SWITCHES[sdpa]
 
     # -----------------------------------------------------------------------
     # Derived properties
@@ -325,11 +313,9 @@ class LumenConfig:
         return (
             self.quant_config.is_quantized
             or self.lumen_norm
-            or self.hf_attn_patch
+            or self._sdpa != "torch"
             or self.lumen_linear
             or self.aiter_conv
-            or self.dit_sdpa_efficient
-            or self.dit_sdpa_triton_forward
             or self.diffusers_rmsnorm_fuse
             or self.local_shard_adamw
             or self.sonic_moe
@@ -378,25 +364,14 @@ class LumenConfig:
                 "which requires BF16/FP32 masters. Disable fp8_param_manager; "
                 "MXFP4 already caches packed FP4 weights per master-weight version."
             )
-        if self.dit_sdpa_triton_forward and not self.dit_sdpa_efficient:
-            raise ValueError(
-                "dit_sdpa_triton_forward requires dit_sdpa_efficient so its "
-                "forward uses the matching efficient backward"
-            )
-
         if self.moe_dispatch_overlap and self.moe_global_expert_layout:
             raise ValueError(
                 "moe_dispatch_overlap and moe_global_expert_layout are alternate "
                 "dispatcher modes and cannot be enabled together"
             )
 
-        if self._sdpa_source:
-            sdpa = sdpa_switches.implied(
-                self.hf_attn_patch,
-                self.dit_sdpa_efficient,
-                self.dit_sdpa_triton_forward,
-            )
-            _rank0_print(f"> Lumen SDPA: sdpa={sdpa or 'torch'} ({self._sdpa_source})")
+        if self._sdpa_source not in ("", sdpa_switches.SOURCE_EXPLICIT):
+            _rank0_print(f"> Lumen SDPA: sdpa={self._sdpa} ({self._sdpa_source})")
 
         # 0a. FP8 param storage (replaces weight.data with FP8, freezes)
         fp8pm_mgr = None
@@ -412,7 +387,7 @@ class LumenConfig:
             self._patch_norms(model)
 
         # 1b. Attention patching (monkey-patch F.scaled_dot_product_attention)
-        if self.hf_attn_patch:
+        if self._sdpa == "lumen":
             self._patch_sdpa()
 
         # 1c. HuggingFace RoPE patching. Megatron models rotate through the
@@ -434,11 +409,11 @@ class LumenConfig:
         if self.aiter_conv:
             self._patch_conv(model)
 
-        if self.dit_sdpa_efficient:
+        if self._sdpa in ("torch_efficient", "triton_fwd"):
             from atomrl.lumen.ops.attention.hf_patch import prefer_efficient_backend
 
             prefer_efficient_backend()
-        if self.dit_sdpa_triton_forward:
+        if self._sdpa == "triton_fwd":
             from atomrl.lumen.ops.attention.hf_patch import install_triton_forward
 
             install_triton_forward()
@@ -1102,16 +1077,13 @@ class LumenConfig:
             parts.append(f"fp8_attn={self.fp8_attn}")
         if self.lumen_norm:
             parts.append("lumen_norm")
-        if self.hf_attn_patch:
+        if self._sdpa == "lumen":
             parts.append("hf_attn_patch")
         if self.lumen_linear:
             parts.append("lumen_linear")
         if self.aiter_conv:
             parts.append("aiter_conv")
-        if self.dit_sdpa_efficient:
-            parts.append("dit_sdpa_efficient")
-        if self.dit_sdpa_triton_forward:
-            parts.append("dit_sdpa_triton_forward")
+        parts.extend(sdpa_switches.SUMMARY_NAMES[self._sdpa])
         if self.diffusers_rmsnorm_fuse:
             parts.append("diffusers_rmsnorm_fuse")
         if self.sonic_moe:
@@ -1165,6 +1137,16 @@ class LumenConfig:
 
         check_linear_quant_exclusive(linear_fp8_enabled, linear_fp4_enabled)
 
+        removed = {
+            name: getattr(args, name)
+            for name in sdpa_switches.REMOVED_ARGS
+            if getattr(args, name, None) is not None
+        }
+        if removed:
+            raise ValueError(
+                sdpa_switches.removed_message(removed, sdpa_switches.REMOVED_ARGS)
+            )
+
         kwargs: dict = {}
         for field_name, arg_names in _ARG_MAP.items():
             for arg_name in arg_names:
@@ -1190,6 +1172,23 @@ class LumenConfig:
     @classmethod
     def from_dict(cls, d: dict) -> LumenConfig:
         """Build from a plain dict (e.g. YAML / JSON config)."""
+        removed = {name: name for name in sdpa_switches.REMOVED_FIELDS}
+        if any(name in d for name in removed):
+            raise ValueError(sdpa_switches.removed_message(d, removed))
         known = {f.name for f in fields(cls)}
         filtered = {k: v for k, v in d.items() if k in known}
         return cls(**filtered)
+
+
+_dataclass_init = LumenConfig.__init__
+
+
+@functools.wraps(_dataclass_init)
+def _init(self, *args, **kwargs):
+    removed = {name: name for name in sdpa_switches.REMOVED_FIELDS}
+    if any(name in kwargs for name in removed):
+        raise TypeError(sdpa_switches.removed_message(kwargs, removed))
+    _dataclass_init(self, *args, **kwargs)
+
+
+LumenConfig.__init__ = _init

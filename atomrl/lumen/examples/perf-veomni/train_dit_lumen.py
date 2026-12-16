@@ -115,12 +115,15 @@ def _enable_lumen(model):
     from atomrl.lumen.config import LumenConfig
     from torch import nn
 
+    from atomrl.lumen import sdpa_switches
+
     n_linear = sum(1 for m in model.modules() if isinstance(m, nn.Linear))
     config = LumenConfig(
         scaling="none",
         lumen_linear="linear" in _PATCH,
-        dit_sdpa_efficient="sdpa_efficient" in _PATCH,
-        dit_sdpa_triton_forward="attn_triton_fwd" in _PATCH,
+        sdpa=sdpa_switches.from_dit_switches(
+            "sdpa_efficient" in _PATCH, "attn_triton_fwd" in _PATCH
+        ),
         diffusers_rmsnorm_fuse="rmsnorm_fuse" in _PATCH,
         local_shard_adamw="local_adamw" in _PATCH,
     )

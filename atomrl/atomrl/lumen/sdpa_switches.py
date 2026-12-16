@@ -2,23 +2,20 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""The ``sdpa`` switch: one name for the existing SDPA routes.
+"""The ``sdpa`` switch: which route ``F.scaled_dot_product_attention`` takes.
 
-``sdpa`` takes one of four values, each equal to a combination of the existing
-switches, which keep working unchanged:
-
-* ``torch``: PyTorch SDPA (no switch on).
-* ``torch_efficient``: PyTorch SDPA with the flash backend off
-  (``dit_sdpa_efficient=True``).
+* ``torch``: PyTorch SDPA (the default).
+* ``torch_efficient``: PyTorch SDPA with the flash backend off.
 * ``triton_fwd``: qualifying calls on AITER's Triton forward with PyTorch's
-  efficient backward, the rest on PyTorch SDPA with flash off
-  (``dit_sdpa_efficient=True`` and ``dit_sdpa_triton_forward=True``).
-* ``lumen``: every call on Lumen attention (``hf_attn_patch=True``).
+  efficient backward, the rest on PyTorch SDPA with flash off.
+* ``lumen``: every call on Lumen attention.
 
-``LumenConfig`` turns a value into those switches and then runs exactly the code
-path they always ran. An explicit value wins; setting ``sdpa`` together with an
-existing switch that spells another value is an error. ``LUMEN_SDPA`` applies only
-when neither is set: it never overrides an existing switch that is on.
+``hf_attn_patch=True`` (and the spellings built on it) means ``lumen``. An explicit
+``sdpa`` wins; ``sdpa`` together with ``hf_attn_patch=True`` meaning another value
+is an error. ``LUMEN_SDPA`` applies only when neither is set.
+
+The former ``LumenConfig`` fields ``dit_sdpa_efficient`` / ``dit_sdpa_triton_forward``
+(and ``args.lumen_dit_sdpa_*``) are refused with the equivalent ``sdpa`` value.
 
 Pure Python, so the RL engine can import it without AITER.
 """
@@ -27,6 +24,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
+from typing import Any
 
 SDPA_VALUES = ("torch", "torch_efficient", "triton_fwd", "lumen")
 # AtomRL's FSDP engine installs only the Lumen route (or nothing).
@@ -35,19 +33,31 @@ RL_SDPA_VALUES = ("torch", "lumen")
 ENV_SDPA = "LUMEN_SDPA"
 ENV_DISABLE_HF_ATTN_PATCH = "LUMEN_DISABLE_HF_ATTN_PATCH"
 
-# sdpa value -> (hf_attn_patch, dit_sdpa_efficient, dit_sdpa_triton_forward)
-SWITCHES = {
-    "torch": (False, False, False),
-    "torch_efficient": (False, True, False),
-    "triton_fwd": (False, True, True),
-    "lumen": (True, False, False),
-}
-
-# implied() for switch combinations that no single value spells.
-UNNAMED = "unnamed"
-
 SOURCE_EXPLICIT = "explicit"
 SOURCE_ENV = f"env {ENV_SDPA}"
+
+DIT_EFFICIENT = "dit_sdpa_efficient"
+DIT_TRITON_FORWARD = "dit_sdpa_triton_forward"
+REMOVED_FIELDS = (DIT_EFFICIENT, DIT_TRITON_FORWARD)
+# from_args attribute -> removed field
+REMOVED_ARGS = {
+    "lumen_dit_sdpa_efficient": DIT_EFFICIENT,
+    "lumen_dit_sdpa_triton_forward": DIT_TRITON_FORWARD,
+}
+
+# The names LumenConfig's enable() summary prints for each value; these are the
+# former field names, so the summary reads as it always did.
+SUMMARY_NAMES = {
+    "torch": (),
+    "torch_efficient": (DIT_EFFICIENT,),
+    "triton_fwd": (DIT_EFFICIENT, DIT_TRITON_FORWARD),
+    "lumen": (),
+}
+
+TRITON_FORWARD_NEEDS_EFFICIENT = (
+    "dit_sdpa_triton_forward requires dit_sdpa_efficient so its "
+    "forward uses the matching efficient backward"
+)
 
 
 def normalize(
@@ -71,54 +81,63 @@ def env_sdpa(
     return normalize(raw, choices, ENV_SDPA)
 
 
-def implied(
-    hf_attn_patch: bool, dit_sdpa_efficient: bool, dit_sdpa_triton_forward: bool
-) -> str | None:
-    """The ``sdpa`` value the existing switches spell, ``None`` when none is on.
-
-    Returns ``UNNAMED`` for combinations no single value spells (for instance
-    ``hf_attn_patch`` together with ``dit_sdpa_efficient``).
-    """
-    on = (bool(hf_attn_patch), bool(dit_sdpa_efficient), bool(dit_sdpa_triton_forward))
-    if not any(on):
-        return None
-    for value, switches in SWITCHES.items():
-        if switches == on:
-            return value
-    return UNNAMED
-
-
 def resolve(
     sdpa: str | None,
     hf_attn_patch: bool,
-    dit_sdpa_efficient: bool,
-    dit_sdpa_triton_forward: bool,
     environ: Mapping[str, str] | None = None,
-) -> tuple[str | None, str]:
-    """``(sdpa, source)`` for ``LumenConfig``.
+) -> tuple[str, str]:
+    """``(value, source)`` for ``LumenConfig``.
 
-    ``sdpa`` is the value whose switches to apply, ``None`` to leave the existing
-    switches as they are. ``source`` is what to log, ``""`` for nothing: it is
-    empty whenever neither ``sdpa`` nor ``LUMEN_SDPA`` is set.
+    ``source`` is ``SOURCE_EXPLICIT``, ``""`` when ``hf_attn_patch`` or the default
+    decides, or a text naming ``LUMEN_SDPA``; only the last is logged.
     """
     sdpa = normalize(sdpa)
     env = env_sdpa(environ=environ)
-    current = implied(hf_attn_patch, dit_sdpa_efficient, dit_sdpa_triton_forward)
     if sdpa is not None:
-        if current is not None and current != sdpa:
-            raise ValueError(
-                f"sdpa={sdpa!r} conflicts with hf_attn_patch={hf_attn_patch!r}, "
-                f"dit_sdpa_efficient={dit_sdpa_efficient!r}, "
-                f"dit_sdpa_triton_forward={dit_sdpa_triton_forward!r}"
-            )
+        if hf_attn_patch and sdpa != "lumen":
+            raise ValueError(f"sdpa={sdpa!r} conflicts with hf_attn_patch=True")
         return sdpa, SOURCE_EXPLICIT
-    if env is None:
-        return None, ""
-    if current is None:
+    if hf_attn_patch:
+        if env is None:
+            return "lumen", ""
+        if env == "lumen":
+            return "lumen", SOURCE_ENV
+        return "lumen", f"hf_attn_patch; {ENV_SDPA}={env} ignored"
+    if env is not None:
         return env, SOURCE_ENV
-    if current == env:
-        return None, SOURCE_ENV
-    return None, f"existing switches; {ENV_SDPA}={env} ignored"
+    return "torch", ""
+
+
+def from_dit_switches(efficient: bool, triton_forward: bool) -> str | None:
+    """The ``sdpa`` value for the former ``dit_sdpa_efficient`` / ``dit_sdpa_triton_forward`` pair.
+
+    ``None`` (sdpa unset) when both are off, as the pair never overrode anything then.
+    """
+    if triton_forward and not efficient:
+        raise ValueError(TRITON_FORWARD_NEEDS_EFFICIENT)
+    if triton_forward:
+        return "triton_fwd"
+    return "torch_efficient" if efficient else None
+
+
+def removed_message(given: Mapping[str, Any], names: Mapping[str, str]) -> str:
+    """Why the former dit switches in ``given`` are refused, with the ``sdpa`` to use.
+
+    ``names`` maps each spelling found in ``given`` to the field it stood for.
+    """
+    values = {names[k]: bool(v) for k, v in given.items() if k in names}
+    if values.get(DIT_TRITON_FORWARD):
+        use = 'sdpa="triton_fwd"'
+    elif values.get(DIT_EFFICIENT):
+        use = 'sdpa="torch_efficient"'
+    else:
+        use = 'sdpa="torch" (the default)'
+    spelled = ", ".join(sorted(k for k in given if k in names))
+    return (
+        f"{spelled}: removed, use {use} instead "
+        '(dit_sdpa_efficient is sdpa="torch_efficient"; with '
+        'dit_sdpa_triton_forward, sdpa="triton_fwd")'
+    )
 
 
 def rl_lumen_route(environ: Mapping[str, str] | None = None) -> bool:

@@ -57,11 +57,7 @@ def test_triton_forward_routes_dit_attention_only():
     from atomrl.lumen.config import LumenConfig
     from atomrl.lumen.ops.attention import hf_patch as sdpa
 
-    LumenConfig(
-        scaling="none",
-        dit_sdpa_efficient=True,
-        dit_sdpa_triton_forward=True,
-    ).enable(torch.nn.Identity())
+    LumenConfig(scaling="none", sdpa="triton_fwd").enable(torch.nn.Identity())
     try:
         torch.manual_seed(0)
         q, k, v = (
