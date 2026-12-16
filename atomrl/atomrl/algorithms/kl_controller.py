@@ -144,9 +144,9 @@ def apply_kl_penalty(
     Returns ``(batch, kl_metrics)``.
     (verl/trainer/ppo/ray_trainer.py L76-115)
     """
-    response_mask = batch.tensors.get("response_mask")
-    if response_mask is None:
-        response_mask = batch.tensors.get("attention_mask")
+    from atomrl.algorithms.advantage_estimators import aligned_response_mask
+
+    response_mask = aligned_response_mask(batch.tensors)
     if response_mask is None:
         raise KeyError("apply_kl_penalty requires 'response_mask' or 'attention_mask'.")
     response_mask_f = response_mask.to(dtype=torch.float32)

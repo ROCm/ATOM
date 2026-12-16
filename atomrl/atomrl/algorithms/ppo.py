@@ -12,6 +12,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from atomrl.algorithms.advantage_estimators import _response_mask_from_batch
 from atomrl.algorithms.base_algorithm import BaseAlgorithm
 from atomrl.algorithms.loss_functions import (
     policy_gradient_loss,
@@ -21,17 +22,6 @@ from atomrl.algorithms.loss_functions import (
 from atomrl.core.protocol import DataProto
 from atomrl.core.registry import ALGORITHM_REGISTRY
 from atomrl.core.types import AlgorithmName
-
-
-def _response_mask(batch: DataProto, width: int) -> Tensor | None:
-    if "response_mask" in batch.tensors:
-        return batch.tensors["response_mask"].to(dtype=torch.bool)
-    if "attention_mask" in batch.tensors:
-        # attention_mask is [B, S]; the response tensors are [B, S-1] and their
-        # column t is token t + 1. Keep the last ``width`` columns: this drops
-        # column 0, and leaves a mask already of that width as it is.
-        return batch.tensors["attention_mask"][:, -width:].to(dtype=torch.bool)
-    return None
 
 
 class PPOAlgorithm(BaseAlgorithm):
@@ -50,7 +40,7 @@ class PPOAlgorithm(BaseAlgorithm):
         rets = batch.tensors["returns"]
         # The log-probs, advantages, values and returns are response-aligned
         # ([B, S-1]); attention_mask is [B, S].
-        mask = _response_mask(batch, adv.shape[-1])
+        mask = _response_mask_from_batch(batch, adv.shape[-1])
         if mask is None:
             mask_t = torch.ones_like(adv)
         else:

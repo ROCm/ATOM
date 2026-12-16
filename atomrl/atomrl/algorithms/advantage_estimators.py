@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 import numpy as np
 import torch
@@ -77,13 +77,39 @@ def _masked_whiten(values: Tensor, mask: Tensor, shift_mean: bool = True) -> Ten
     return (values - mean) / std * mask.float()
 
 
-def _response_mask_from_batch(batch: DataProto) -> Tensor | None:
-    """Return ``response_mask`` if available, else fall back to ``attention_mask``."""
-    if "response_mask" in batch.tensors:
-        return batch.tensors["response_mask"].to(dtype=torch.bool)
-    if "attention_mask" in batch.tensors:
-        return batch.tensors["attention_mask"].to(dtype=torch.bool)
-    return None
+# Response-aligned tensors whose width the attention mask fallback aligns to.
+_RESPONSE_TENSORS = ("log_probs", "old_log_probs", "ref_log_probs", "values")
+
+
+def aligned_response_mask(
+    tensors: Mapping[str, Tensor], width: int | None = None
+) -> Tensor | None:
+    """Return ``response_mask`` if present, else the aligned ``attention_mask``.
+
+    The attention mask is ``[B, S]``; the response tensors (log-probs,
+    advantages, values, returns) are ``[B, S-1]``, and their column t is token
+    t + 1. The fallback keeps the attention mask's last ``width`` columns, which
+    drops column 0; a mask already ``width`` wide is returned as it is. ``width``
+    defaults to that of the batch's log-probs or values; with neither, the
+    attention mask is returned whole. The dtype is left to the caller.
+    """
+    if "response_mask" in tensors:
+        return tensors["response_mask"]
+    mask = tensors.get("attention_mask")
+    if mask is None:
+        return None
+    if width is None:
+        widths = (tensors[k].shape[-1] for k in _RESPONSE_TENSORS if k in tensors)
+        width = next(widths, mask.shape[-1])
+    return mask[..., -width:]
+
+
+def _response_mask_from_batch(
+    batch: DataProto, width: int | None = None
+) -> Tensor | None:
+    """Return the boolean response mask of ``aligned_response_mask``."""
+    mask = aligned_response_mask(batch.tensors, width)
+    return None if mask is None else mask.to(dtype=torch.bool)
 
 
 def _last_token_indices(attention_mask: Tensor) -> Tensor:
@@ -342,7 +368,7 @@ def compute_gae_advantage(batch: DataProto, config: AtomRLConfig) -> DataProto:
 
     values = batch.tensors["values"]
     # Prefer response_mask, fall back to attention_mask
-    mask = _response_mask_from_batch(batch)
+    mask = _response_mask_from_batch(batch, values.shape[-1])
     if mask is None:
         raise KeyError("GAE requires 'response_mask' or 'attention_mask' for masking.")
     mask_f = mask.to(dtype=torch.float32)

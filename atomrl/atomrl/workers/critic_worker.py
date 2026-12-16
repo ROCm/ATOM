@@ -167,6 +167,7 @@ class CriticWorker(BaseWorker):
         if "returns" not in batch.tensors:
             raise KeyError("critic train_step requires 'returns' tensor")
 
+        from atomrl.algorithms.advantage_estimators import aligned_response_mask
         from atomrl.algorithms.loss_functions import value_loss
 
         clip_ratio = float(
@@ -194,9 +195,7 @@ class CriticWorker(BaseWorker):
             else:
                 old_values = values.detach()
 
-            mask = _batch.tensors.get("response_mask")
-            if mask is None:
-                mask = _batch.tensors.get("attention_mask")
+            mask = aligned_response_mask(_batch.tensors, returns.shape[-1])
             if mask is not None:
                 mask = mask.to(values.device).float()
 
@@ -206,8 +205,6 @@ class CriticWorker(BaseWorker):
             returns = returns[..., :min_len]
             old_values = old_values[..., :min_len]
             if mask is not None:
-                # The returns are response-aligned: column t is token t + 1. A
-                # [B, S] attention mask loses column 0, not its last one.
                 mask = mask[..., -min_len:]
 
             vf_loss = value_loss(values, old_values, returns, clip_ratio, mask=mask)
