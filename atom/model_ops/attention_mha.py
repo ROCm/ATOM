@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
+import inspect
 from functools import cache
 from typing import TYPE_CHECKING
 
@@ -1464,6 +1465,19 @@ def _step_stage(stage: torch.Tensor, num_tokens: int, page_dim: int) -> torch.Te
     return stage[: -(-num_tokens // stage.shape[page_dim])]
 
 
+# The full AQ launch's count of bounded waits that gave up, a word a device, where
+# the candidate mailbox keeps none (`SparseMHAPagedAttentionImpl._aq_exchange`).
+_AQ_TIMEOUTS: dict = {}
+
+
+def _aq_timeouts(device) -> torch.Tensor:
+    key = device.index if device.index is not None else torch.cuda.current_device()
+    word = _AQ_TIMEOUTS.get(key)
+    if word is None:
+        word = _AQ_TIMEOUTS[key] = torch.zeros(1, dtype=torch.int32, device=device)
+    return word
+
+
 class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
     """MiniMax-M3 sparse attention as a first-class ``PagedAttentionImpl``.
 
@@ -1699,6 +1713,121 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             q, k, v, position=position, q_scale=q_scale, qkv=qkv, **kwargs
         )
 
+    def _aq1_decode(self, num_tokens):
+        """(decode metadata, max_seq_len) when this step's QKV chain and its
+        indexer-CP scores can run as one launch (aiter ``flydsl_aq1``): a decode
+        step of one request with ``num_tokens`` query rows, the CP indexer with
+        four index heads on FP4 keys; else None."""
+        if (
+            not envs.ATOM_M3_AQ
+            or self.indexer_cp_group is None
+            or self.num_idx_heads != 4
+            # a sharded index cache (not on this branch) is not the launch's layout
+            or getattr(self, "index_shard", (0, 1))[1] != 1
+        ):
+            return None
+        try:
+            from atom.models.minimax_m3.mono.gfx1250.aq import aq1_supported
+        except ImportError:
+            return None
+        sm = self._sparse_metadata(get_forward_context())
+        decode_md = getattr(sm, "decode", None)
+        if decode_md is None or getattr(sm, "prefill", None) is not None:
+            return None
+        if getattr(sm, "index_local", False):
+            # a step that scores its own head only (indexer CP gated by context
+            # length): the launch computes the CP scores, so production's chain runs
+            return None
+        seq_lens, block_table = decode_md.seq_lens, decode_md.block_table
+        if (
+            seq_lens.dtype != torch.int32
+            or block_table.dtype != torch.int32
+            or block_table.stride(1) != 1
+            or not envs.ATOM_M3_CP_SCORE_FLYDSL
+            or self.index_cache.dtype != torch.uint8
+            or aq1_supported(
+                num_tokens,
+                self.num_idx_heads,
+                seq_lens.numel(),
+                getattr(decode_md, "max_query_len", 1),
+                self.num_idx_heads,
+            )
+            is not None
+        ):
+            return None
+        return decode_md, int(sm.max_seq_len)
+
+    def _aq_exchange(self, num_tokens, max_seq_len, device):
+        """The mailbox and output buffers of the full AQ (aiter ``flydsl_aq1``
+        with ``exchange``: _cp_index_topk_decode's candidate exchange inside the
+        AQ1 launch) when it takes this call: the one-launch exchange's mailbox,
+        the NVFP4 page-128 table (one page a block); else None. Every rank takes
+        the same path: it depends on the shape only."""
+        from atom.distributed.indexer_cp import candidate_mailbox
+
+        try:
+            from atom.models.minimax_m3.mono.gfx1250.aq import aq_exchange_supported
+        except ImportError:
+            return None
+        mailbox = candidate_mailbox()
+        if mailbox is None or not self.kv_nvfp4 or not envs.ATOM_M3_AQ_EXCHANGE:
+            return None
+        # One wire protocol (2 banks, `(bank * world + rank) * max_rows + row`
+        # slots of 64 keys, call tags, the send / recv call counters); the
+        # mailboxes differ in their fit test's arguments and in whether they count
+        # bounded waits.
+        fit = (
+            (num_tokens, self.topk)
+            if len(inspect.signature(mailbox.fits).parameters) == 2
+            else (self.indexer_cp_world, num_tokens, self.topk)
+        )
+        if not mailbox.fits(*fit):
+            return None
+        timeouts = getattr(mailbox, "timeouts", None)
+        if timeouts is None:
+            # a mailbox whose own exchange waits without a bound keeps no count:
+            # the launch's bounded waits count in a word of this module's
+            timeouts = _aq_timeouts(device)
+        emit = self._nvfp4_emit_kwargs()
+        # the page count's key: `pages_per_block` here, `emit_pages_per_block` on
+        # the branch the launch was written on
+        pages = emit.get("emit_pages_per_block", emit.get("pages_per_block"))
+        if (
+            not emit["emit_sparse_block_table"]
+            or pages is None
+            or aq_exchange_supported(
+                self.num_idx_heads,
+                self.indexer_cp_world,
+                self.topk,
+                max_seq_len,
+                num_tokens,
+                mailbox.max_rows,
+                mailbox.MAX_TOPK,
+                pages,
+            )
+            is not None
+        ):
+            return None
+        return dict(
+            peers=mailbox.peers,
+            send_calls=mailbox.send_calls,
+            recv_calls=mailbox.recv_calls,
+            timeouts=timeouts,
+            max_rows=mailbox.max_rows,
+            slot_keys=mailbox.MAX_TOPK,
+            topk=self.topk,
+            init_blocks=self.init_blocks,
+            local_keep=self.local_blocks,
+            pages_per_block=pages,
+            indices=torch.empty(
+                (1, num_tokens, self.topk), dtype=torch.int32, device=device
+            ),
+            sparse_bt=torch.empty(
+                (num_tokens, self.topk), dtype=torch.int32, device=device
+            ),
+            sparse_ctx=torch.empty((num_tokens,), dtype=torch.int32, device=device),
+        )
+
     def _fused_qkv_chain(self, x, x_scale, q, position, k_cache, v_cache, k_scale,
                          v_scale, slot_mapping):  # fmt: skip
         """The QKV GEMM + norm / RoPE + NVFP4 K/V and index inserts in one aiter
@@ -1709,6 +1838,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             mxfp8_qkv_norm_rope_nvfp4_insert,
         )
 
+        self._aq1_scores = None
         linear = self.fused_qkv_linear[0]
         num_tokens = x.shape[0]
         if not (
@@ -1745,6 +1875,76 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         index_q = torch.empty(
             (num_tokens, self.index_q_size), dtype=torch.bfloat16, device=x.device
         )
+        aq1 = self._aq1_decode(num_tokens)
+        if aq1 is not None:
+            # One request's decode step under the indexer CP: the chain and this
+            # rank's index scores in one launch (aiter flydsl_aq1, the same bytes);
+            # _cp_index_topk_decode takes the scores instead of launching the scorer.
+            from atom.models.minimax_m3.mono.gfx1250.aq import flydsl_aq1
+
+            decode_md, max_seq_len = aq1
+            # full AQ: the candidate exchange in the same launch (its selection
+            # replaces the scores)
+            exchange = self._aq_exchange(num_tokens, max_seq_len, x.device)
+            scores = None
+            if exchange is None:
+                blocks = -(-max_seq_len // 128)
+                local = -(-blocks // self.indexer_cp_world)
+                scores = torch.empty(
+                    (self.num_idx_heads, num_tokens, local),
+                    dtype=torch.float32,
+                    device=x.device,
+                )
+            flydsl_aq1(
+                x,
+                x_scale.view(torch.float8_e8m0fnu),
+                linear.weight,
+                linear.weight_scale,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                self.index_q_norm.weight,
+                self.index_k_norm.weight,
+                _minimax_m3_cos_sin_cache(self.rotary_emb, q),
+                position,
+                slot_mapping,
+                slot_mapping,  # the index keys' slots: the same mapping on this branch
+                k_cache,
+                v_cache,
+                k_scale,
+                v_scale,
+                self.index_cache,
+                self.index_scale,
+                q_out,
+                index_q,
+                self.q_norm.variance_epsilon,
+                num_index_heads=self.num_idx_heads,
+                block_table=decode_md.block_table,
+                seq_lens=decode_md.seq_lens,
+                max_seq_len=max_seq_len,
+                rank=self.indexer_cp_rank,
+                world=self.indexer_cp_world,
+                max_query_len=num_tokens,
+                sm_scale=self.scale,
+                scores=scores,
+                exchange=exchange,
+            )
+            self._aq1_scores = (
+                index_q.data_ptr(),
+                decode_md.block_table.data_ptr(),
+                decode_md.seq_lens.data_ptr(),
+                scores,
+                None
+                if exchange is None
+                else (
+                    exchange["pages_per_block"],
+                    (
+                        exchange["indices"],
+                        exchange["sparse_bt"],
+                        exchange["sparse_ctx"],
+                    ),
+                ),
+            )
+            return q_out, index_q
         mxfp8_qkv_norm_rope_nvfp4_insert(
             x,
             x_scale.view(torch.float8_e8m0fnu),
@@ -2636,7 +2836,23 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         )
 
         global_blocks = block_table.shape[1]
-        if index_scorer is not None:
+        aq1, self._aq1_scores = getattr(self, "_aq1_scores", None), None
+        scores = None
+        if aq1 is not None and aq1[:3] == (
+            index_q.data_ptr(),
+            block_table.data_ptr(),
+            seq_lens.data_ptr(),
+        ):
+            # this layer's QKV chain launch computed the scores already (AQ1),
+            # or ran the whole exchange (full AQ: its selection, this table)
+            if aq1[4] is not None and aq1[4][0] == self._nvfp4_emit_kwargs().get(
+                "pages_per_block"
+            ):
+                return aq1[4][1]
+            scores = aq1[3]
+        if scores is not None:
+            pass  # the AQ1 launch's scores
+        elif index_scorer is not None:
             scores = indexer_context_scores_fp4(
                 index_q,
                 self.index_cache,

@@ -642,6 +642,14 @@ class Drafter(abc.ABC):
             ),
         )
         self._captures_aux = True
+        # A target whose layers can leave a tap to the all-reduce that consumes
+        # the layer's output (MiniMax-M3 at decode sizes) takes the buffers the
+        # hooks above bind.
+        rows_hook = _descend_wrappers(
+            target_model, lambda m: getattr(m, "set_aux_hidden_state_rows", None)
+        )
+        if rows_hook is not None:
+            rows_hook(tuple(spec.layer_ids), tuple(self._aux_buffers))
         logger.info(
             f"{type(self).__name__} aux capture on target layers: {spec.layer_ids}"
         )

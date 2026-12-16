@@ -1221,6 +1221,39 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # production's bits; every other call keeps production's path
     # (`atom/models/minimax_m3/launch_a.py`). Default on; "0" keeps production.
     "ATOM_M3_STAGE_O": lambda: _flag_env("ATOM_M3_STAGE_O", "1"),
+    # MiniMax-M3 gfx1250 decode: the QKV chain and its indexer-CP scores as one
+    # launch (aiter `flydsl_aq1`) on the steps it serves. Default off: on the
+    # 12-08 rebase stack the launch alone measured 0.045 ms a step slower at 8
+    # rows (the paged attention behind it slows down); "1" turns it on.
+    "ATOM_M3_AQ": lambda: _flag_env("ATOM_M3_AQ", "0"),
+    # ... and the indexer-CP candidate exchange inside that launch (the full AQ),
+    # where the launch and the candidate mailbox serve it. Default on; "0" keeps
+    # the exchange launch behind the AQ1 launch.
+    "ATOM_M3_AQ_EXCHANGE": lambda: _flag_env("ATOM_M3_AQ_EXCHANGE", "1"),
+    # MiniMax-M3 gfx1250 TP4 decode: the routed GEMM2, its deferred tail and the
+    # all-reduce that takes it as one launch (`mono/gfx1250/moe_tail_ar`), where
+    # this aiter's GEMM2 builder serves it. Default on; "0" keeps production's
+    # launches (and the MoE front then runs the shared down itself).
+    "ATOM_M3_MOE_TAIL_LAUNCH": lambda: _flag_env("ATOM_M3_MOE_TAIL_LAUNCH", "1"),
+    # MiniMax-M3 MoE front launch (`mf`): the K splits of its shared gate_up, i.e.
+    # the sum order of the production kernel it stands in for. 4 (default):
+    # split-K 4; 8: the stream kernel's 8 K waves (the 12-08 rebase's aiter runs
+    # the shared gate_up that way at 8 rows). Measured on that stack: the same
+    # greedy text at 4 and at 8, and 8 costs 3.5 us more a call.
+    "ATOM_M3_MF_GATE_UP_SPLIT": lambda: int(
+        os.getenv("ATOM_M3_MF_GATE_UP_SPLIT", "4").strip() or "4"
+    ),
+    # Diagnostic: on eager calls, compare the MoE front launch's routes and shared
+    # output with production's kernels on the same rows and log the counts.
+    "ATOM_M3_MF_CHECK": lambda: _flag_env("ATOM_M3_MF_CHECK"),
+    # The kernel behind the MiniMax-M3 launch-A seam (a module of
+    # `atom/models/minimax_m3/launch_a_kernels`): "stage_o" (default: o_proj +
+    # all-reduce + norm, production's bytes) or "mf" (the MoE front: + router +
+    # shared expert; on the 12-08 rebase stack its greedy text differs from
+    # production's and it wins only with the MoE tail launch behind it).
+    "ATOM_M3_LAUNCH_A_KERNEL": lambda: (
+        os.getenv("ATOM_M3_LAUNCH_A_KERNEL", "stage_o").strip() or "stage_o"
+    ),
     # MiniMax-M3 NVFP4 sparse decode on gfx1250: merge the top-k window's
     # partitions inside the paged attention (workgroup clusters, or one CTA a
     # row whose wave groups split the pages) instead of the separate PS reduce

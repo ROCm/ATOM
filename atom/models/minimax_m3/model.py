@@ -104,6 +104,7 @@ from atom.models.minimax_m3.index_schedule import (
 from atom.models.minimax_m3.index_schedule import (
     sparse_attention_layer_ids as _sparse_attention_layer_ids,
 )
+from atom.models.minimax_m3 import dense_mf
 from atom.models.minimax_m3.mono.dispatch import MonoDecode
 from atom.models.utils import (
     IntermediateTensors,
@@ -128,6 +129,12 @@ logger = logging.getLogger("atom")
 # next all-reduce (the k5 one-shot kernel's default row cap; larger calls would only
 # run the deferred launch in front of another AR path).
 _TAIL_IN_AR_MAX_ROWS = 256
+# DSpark taps through the next all-reduce's residual output up to this many rows: the Gluon
+# one-shot / k5 Gluon-order range, whose residual output rounds the rank sum to bf16 first, and far
+# below the sequence-parallel AR range (ATOM_M3_PREFILL_SP_AR, > 32 MiB), where the residual is whole
+# on every rank (aiter sp_allreduce_add_residual: "the residual_out the next replicated AR + norm
+# would write")
+_TAP_VIA_AR_MAX_ROWS = 128
 _logged_once: set[str] = set()
 # Diagnostic: join the shared-expert stream before the routed MoE (see dual_stream_moe_forward).
 _EARLY_JOIN = os.environ.get("ATOM_MINIMAX_M3_MOE_EARLY_JOIN", "0") == "1"
@@ -699,6 +706,49 @@ def _register_ep_combine_tail() -> None:
     register_ep_combine_tail()
 
 
+
+@contextlib.contextmanager
+def _tail_route_ids(topk_ids: torch.Tensor):
+    """Name the routed call's top-k ids to the MoE tail launch (`moe_tail_ar.route_ids`),
+    where that launch is registered; nothing otherwise."""
+    try:
+        from atom.models.minimax_m3.mono.gfx1250 import moe_tail_ar
+    except ImportError:
+        moe_tail_ar = None
+    if moe_tail_ar is None or not moe_tail_ar.LAUNCH_REGISTERED:
+        yield
+        return
+    with moe_tail_ar.route_ids(topk_ids):
+        yield
+
+
+def _register_deferred_tail_launch() -> None:
+    """gfx1250: GEMM2 + the deferred tail + the all-reduce in one launch (mono/gfx1250/moe_tail_ar); elsewhere,
+    or without its kernels, the tail stays in the all-reduce as before (logged once)."""
+    if not envs.ATOM_M3_MOE_TAIL_LAUNCH:
+        _log_once(
+            "moe_tail_launch",
+            "MiniMax-M3: the one-launch MoE tail is switched off (ATOM_M3_MOE_TAIL_LAUNCH=0)",
+        )
+        return
+    try:
+        from atom.models.minimax_m3.mono.gfx1250.moe_tail_ar import (
+            register_deferred_tail_launch,
+        )
+
+        # the launch is built on aiter's grouped GEMM2 builder: an aiter whose
+        # builder it was not written for must decline here, not at the first call
+        import atom.models.minimax_m3.mono.gfx1250.kernels.moe_tail_ar  # noqa: F401
+    except (ImportError, AttributeError) as e:
+        _log_once(
+            "moe_tail_launch",
+            f"MiniMax-M3: the one-launch MoE tail is not available ({e}); "
+            "GEMM2 and the tail all-reduce run as separate launches",
+            warn=True,
+        )
+        return
+    register_deferred_tail_launch()
+
 class MiniMaxM3MoE(nn.Module):
     """MiniMax-M3 routed MoE for MXFP4 checkpoints."""
 
@@ -827,6 +877,9 @@ class MiniMaxM3MoE(nn.Module):
         if self._glue_epilogue is not None and getattr(self.experts, "use_ep", False):
             # EP decode: the glue epilogue's scale + add go into MegaMoE's combine launch
             _register_ep_combine_tail()
+        if self._tail_in_ar:
+            # gfx1250 TP4 decode: GEMM2 + this tail + the all-reduce in one launch (mono/gfx1250/moe_tail_ar)
+            _register_deferred_tail_launch()
         self._owner_layer = None
         # ATOM_MINIMAX_M3_EP_TAIL_NORM: set by the model when the next layer's input
         # norm can take this layer's EP combine tail (`_defer_ep_tail_now`), and the
@@ -1252,7 +1305,13 @@ class MiniMaxM3MoE(nn.Module):
         if _nn_module._global_forward_hooks or _nn_module._global_forward_pre_hooks:
             return False
         owner = self._owner_layer() if self._owner_layer is not None else None
-        if owner is None or owner._forward_hooks:
+        if owner is None:
+            return False
+        if owner._forward_hooks and not (
+            len(owner._forward_hooks) == 1 and owner.tap_via_next_ar(hidden_states.shape[0])
+        ):
+            # a reader of this layer's output besides the next all-reduce; the layer's own DSpark
+            # tap is not one when the next all-reduce writes it (tap_via_next_ar)
             return False
         nxt = getattr(owner, "_next_layer", None)
         nxt = nxt() if nxt is not None else None
@@ -1296,6 +1355,7 @@ class MiniMaxM3MoE(nn.Module):
         shared_output: torch.Tensor | None,
         before_add=None,
         launch_shared=None,
+        route_and_experts=None,
     ) -> torch.Tensor:
         """`_scale_routed(routed) + shared_output` with the scale and the add in
         the routed MoE's gather-reduce when aiter takes the epilogue; `before_add`
@@ -1306,7 +1366,10 @@ class MiniMaxM3MoE(nn.Module):
         launches the shared MLP and returns its output; it runs right after the
         router launch (or after the routed MoE when no router hook ran).
         ATOM_MINIMAX_M3_MOE_TAIL_IN_AR: the gather-reduce may be deferred into
-        the all-reduce that reads the returned (then unwritten) tensor."""
+        the all-reduce that reads the returned (then unwritten) tensor.
+        `route_and_experts`: the routed branch in place of `_route_and_experts`."""
+        if route_and_experts is None:
+            route_and_experts = self._route_and_experts
         defer = getattr(self, "_tail_in_ar", False) and self._defer_tail_now(
             hidden_states
         )
@@ -1337,7 +1400,7 @@ class MiniMaxM3MoE(nn.Module):
 
                     stack.enter_context(moe_after_router_hook(_after_router))
                 scope = stack.enter_context(_moe_defer_tail()) if defer else None
-                routed_output = self._route_and_experts(hidden_states)
+                routed_output = route_and_experts(hidden_states)
             if scope is not None and scope.deferred is None:
                 _log_once(
                     f"nodefer_{hidden_states.shape[0]}",
@@ -1385,6 +1448,17 @@ class MiniMaxM3MoE(nn.Module):
         hidden_states: torch.Tensor,
         shared_in: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
+        out = self._single_stream_moe_forward(hidden_states, shared_in)
+        if getattr(self, "_use_dual_stream", False):
+            # reached through the dual-stream op only (eager): its DSpark tap as there
+            out = self._tap_to_next_ar(out)
+        return out
+
+    def _single_stream_moe_forward(
+        self,
+        hidden_states: torch.Tensor,
+        shared_in: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         orig_shape = hidden_states.shape
         hidden_states = hidden_states.view(-1, orig_shape[-1])
         if _fused_shared_serves(self, hidden_states):
@@ -1397,14 +1471,191 @@ class MiniMaxM3MoE(nn.Module):
             )
         return self._forward(hidden_states, shared_in).view(orig_shape)
 
+    def _front_moe_forward(self, hidden_states: torch.Tensor, front) -> torch.Tensor:
+        """One stream, after the layer's MoE-front launch (launch A ``mf``): it routed
+        `hidden_states` (its own output), wrote their MXFP4 rows and ran the shared
+        expert. The routed experts take its routes and rows; its shared output is the
+        gather's addend with no join, so the deferred tail may run in the next
+        all-reduce's launch (aiter ``moe_tail_ar``). Production's bits."""
+        from aiter.ops.flydsl.grouped_moe_gfx1250 import (
+            MoeRouterQuantRows,
+            moe_router_quant_rows,
+        )
+
+        rows = MoeRouterQuantRows(front.xq, front.xs)
+        routing = (front.topk_weights, front.topk_ids)
+
+        def route_and_experts(x: torch.Tensor) -> torch.Tensor:
+            with moe_router_quant_rows(front.topk_ids, rows), _tail_route_ids(
+                front.topk_ids
+            ):
+                return self.experts.forward_impl(x, None, routing=routing)
+
+        from atom.models.minimax_m3.launch_a_kernels.mf import shared_down_registry
+
+        before_add = None
+        if front.shared.data_ptr() in shared_down_registry():
+            # The launch ran router + gate_up only; the shared down runs in P6's tail
+            # launch, which drops this `before` unrun. Every other reader of the addend
+            # runs it first: production's down into the addend (same bytes).
+            down = self.shared_experts.down_proj
+
+            def before_add():
+                front.shared.copy_(
+                    down(
+                        front.h.view(down.weight.dtype),
+                        x_scale=front.hs.view(torch.float8_e8m0fnu),
+                    )
+                )
+
+        if envs.ATOM_M3_MF_CHECK:
+            self._mf_check(hidden_states, front, before_add, route_and_experts)
+        return self._routed_plus_shared(
+            hidden_states,
+            front.shared,
+            before_add=before_add,
+            route_and_experts=route_and_experts,
+        )
+
+    def _mf_check(
+        self, hidden_states: torch.Tensor, front, before_add, route_and_experts
+    ) -> None:
+        """ATOM_M3_MF_CHECK (diagnostic, eager calls only, twice a layer): the front
+        launch's routes and shared output against production's kernels on the same
+        rows (the router GEMM + `select_experts`; the shared MLP), then the whole
+        MoE output of the front's routed path against production's (its fused
+        router and experts), both with the tail written at once; logged."""
+        if torch.cuda.is_current_stream_capturing() or getattr(self, "_mf_checks", 0) >= 2:
+            return
+        self._mf_checks = getattr(self, "_mf_checks", 0) + 1
+        rows = hidden_states.shape[0]
+        w_ref, ids_ref = self.experts.quant_method.select_experts(
+            self.experts, hidden_states, self.gate(hidden_states)
+        )
+        ids = front.topk_ids[:rows].to(torch.int64)
+        ids_ref = ids_ref[:rows].to(torch.int64)
+        o1, o2 = ids.argsort(dim=1), ids_ref.argsort(dim=1)
+        w = front.topk_weights[:rows].float().gather(1, o1).contiguous()
+        w_ref32 = w_ref[:rows].float().gather(1, o2).contiguous()
+        id_diff = int((ids.gather(1, o1) != ids_ref.gather(1, o2)).sum())
+        order_diff = int((ids != ids_ref).sum())
+        w_bits = int((w.view(torch.int32) != w_ref32.view(torch.int32)).sum())
+        w_max = float((w - w_ref32).abs().max())
+        if before_add is not None:
+            before_add()  # router + gate_up only: production's down on the launch's h
+        ref = _shared_mlp(self.shared_experts, hidden_states, None)
+        mine = front.shared[:rows].contiguous()
+        s_bits = int((mine.view(torch.int16) != ref.contiguous().view(torch.int16)).sum())
+        s_max = float((mine.float() - ref.float()).abs().max())
+        # production's fused router launch on the same rows: its routes in ITS order
+        # (the gather sums a row's routes in route order)
+        try:
+            from atom.model_ops import moe as _moe_ops
+
+            split_k = _moe_ops._router_split_k(
+                rows,
+                self.gate.weight.shape[0],
+                hidden_states.shape[1],
+                str(torch.bfloat16),
+                str(torch.bfloat16),
+            )
+            fr = _moe_ops._flydsl_moe_router_topk(
+                hidden_states,
+                self.gate.weight,
+                self.experts.e_score_correction_bias,
+                self.experts.top_k,
+                split_k,
+                need_renorm=self.experts.renormalize,
+                routed_scaling_factor=1.0,
+                num_valid_rows=_moe_ops.pass_scheduled_tokens_gpu(rows),
+            )
+            f_ids = fr[1][:rows].to(torch.int64)
+            f_w = fr[0][:rows].float().contiguous()
+            m_w = front.topk_weights[:rows].float().contiguous()
+            fused = (
+                f"fused router: ids differing in order {int((ids != f_ids).sum())} of "
+                f"{ids.numel()}, weights in order differing "
+                f"{int((m_w.view(torch.int32) != f_w.view(torch.int32)).sum())}, "
+                f"row 0 ids mine {front.topk_ids[0].tolist()} fused {fr[1][0].tolist()}"
+            )
+        except Exception as e:  # noqa: BLE001 - diagnostic only
+            fused = f"fused router: not compared ({type(e).__name__}: {e})"
+        # the whole MoE output, the tail written at once on both paths
+        tail_in_ar, self._tail_in_ar = self._tail_in_ar, False
+        try:
+            out_mine = self._routed_plus_shared(
+                hidden_states, front.shared, route_and_experts=route_and_experts
+            ).clone()
+            out_ref = self._routed_plus_shared(hidden_states, ref).clone()
+        finally:
+            self._tail_in_ar = tail_in_ar
+        o_bits = int(
+            (out_mine.contiguous().view(torch.int16) != out_ref.contiguous().view(torch.int16)).sum()
+        )
+        o_max = float((out_mine.float() - out_ref.float()).abs().max())
+        o_rows = int(
+            (out_mine.contiguous().view(torch.int16) != out_ref.contiguous().view(torch.int16))
+            .any(dim=-1)
+            .sum()
+        )
+        logging.getLogger("atom").warning(
+            f"MiniMax-M3 MoE front check ({getattr(self, 'prefix', '?')}, {rows} rows, "
+            f"down {'production' if before_add is not None else 'in launch'}): "
+            f"route ids differing {id_diff} of {ids.numel()} (in order {order_diff}), "
+            f"route weights differing {w_bits} (max abs {w_max:.3e}, ref dtype {w_ref.dtype}); "
+            f"shared output words differing {s_bits} of {mine.numel()} (max abs {s_max:.3e}); "
+            f"MoE output words differing {o_bits} of {out_mine.numel()} in {o_rows} rows "
+            f"(max abs {o_max:.3e}); {fused}"
+        )
+
+    def _tap_to_next_ar(self, output: torch.Tensor) -> torch.Tensor:
+        """DSpark tap on this layer (``MiniMaxM3DecoderLayer.tap_via_next_ar``): the tap is
+        the residual stream after the layer, which the all-reduce consuming ``output`` (the
+        next layer's input AR + norm, or the final norm's) computes as its residual output.
+        Hand it the tap buffer rows the drafter's hook would have written."""
+        owner = self._owner_layer() if self._owner_layer is not None else None
+        if owner is None or not owner.tap_via_next_ar(output.shape[0]):
+            return output
+        from aiter.ops.flydsl.moe_deferred_tail import register_residual_tap
+        from atom.utils.forward_context import get_forward_context
+
+        ctx = get_forward_context().context
+        tokens = ctx.ubatch_token_order
+        if tokens is None:
+            offset = ctx.ubatch_token_offset
+            tokens = slice(offset, offset + output.shape[0])
+        register_residual_tap(output, owner._tap_buf, tokens)
+        _log_once(
+            "tap_via_ar",
+            "MiniMax-M3: DSpark taps written by the next all-reduce's residual output "
+            f"(first at {output.shape[0]} rows)",
+        )
+        return output
+
     def dual_stream_moe_forward(
         self,
         hidden_states: torch.Tensor,
         shared_in: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Overlap the independent shared MLP with the routed MoE branch."""
+        """``_dual_stream_moe_forward``, then this layer's DSpark tap handed to the next
+        all-reduce (``_tap_to_next_ar``) on every path."""
+        return self._tap_to_next_ar(
+            self._dual_stream_moe_forward(hidden_states, shared_in)
+        )
+
+    def _dual_stream_moe_forward(
+        self,
+        hidden_states: torch.Tensor,
+        shared_in: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Overlap the independent shared MLP with the routed MoE branch (or,
+        with the shared fold, run it inside the routed MoE's launches; or, after
+        the layer's MoE-front launch, on one stream)."""
         orig_shape = hidden_states.shape
         hidden_states = hidden_states.view(-1, orig_shape[-1])
+        front = launch_a.take_moe_front(self, hidden_states)
+        if front is not None:
+            return self._front_moe_forward(hidden_states, front).view(orig_shape)
         if _fused_shared_serves(self, hidden_states):
             # ATOM_M3_MEGA_FUSED_SHARED: no second stream, the shared expert is MegaMoE's
             return self._fused_shared_forward(hidden_states, shared_in).view(orig_shape)
@@ -2432,6 +2683,9 @@ class MiniMaxM3DecoderLayer(nn.Module):
         # ATOM_MINIMAX_M3_EP_TAIL_NORM: the input norm takes the previous MoE layer's
         # deferred EP combine tail (`minimax_m3_ep_tail_input_norm`); set by the model
         self._ep_tail_norm = False
+        # DSpark tap buffer of this layer (MiniMaxM3Model.set_aux_hidden_state_rows), or None
+        self._tap_buf = None
+        self._tap_idx = -1
         attn_cls = (
             MiniMaxM3SparseAttention
             if layer_num in _sparse_attention_layer_ids(config)
@@ -2492,6 +2746,9 @@ class MiniMaxM3DecoderLayer(nn.Module):
         # construction, so the traced forward keeps one branch; the op picks the
         # fused launch or the production calls per step.
         self.launch_a_seam = launch_a.bind(self, prefix)
+        # DMF (C4 decode, gfx1250 TP4): a dense layer's post-attention op
+        # (`dense_mf.minimax_m3_dense_tail`: o_proj + AR + norm + MLP as one launch), or None.
+        self.dense_seam = None if self.is_moe_layer else dense_mf.bind(self, prefix)
 
     def _attn_tail(
         self,
@@ -2736,6 +2993,23 @@ class MiniMaxM3DecoderLayer(nn.Module):
             if aux_hidden_state is not None:
                 return hidden_states, residual, aux_hidden_state
             return hidden_states, residual
+        if self.dense_seam is not None:
+            # a dense layer: o_proj, the AR + norm and the MLP below, here inside the seam's op
+            attn_output, attn_scale = self.self_attn.attend_mxfp8(
+                positions, hidden_states, hidden_states_scale
+            )
+            hidden_states, residual = torch.ops.aiter.minimax_m3_dense_tail(
+                attn_output,
+                attn_scale,
+                residual,
+                self.post_attention_layernorm.weight,
+                self.post_attention_layernorm.variance_epsilon,
+                self.dense_seam,
+                dense_mf.TAIL_AR_NORM,
+            )
+            if aux_hidden_state is not None:
+                return hidden_states, residual, aux_hidden_state
+            return hidden_states, residual
         hidden_states = self.self_attn(
             positions=positions,
             hidden_states=hidden_states,
@@ -2819,6 +3093,20 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 launch_a.TAIL_SP_AR_NORM,
             )
             return self.block_sparse_moe(hidden_states), residual
+        if self.dense_seam is not None:
+            # a dense layer: o_proj, the (sequence-parallel) AR + norm and the MLP below, in the seam's op
+            attn_output, attn_scale = self.self_attn.attend_mxfp8(
+                positions, hidden_states, hidden_states_scale
+            )
+            return torch.ops.aiter.minimax_m3_dense_tail(
+                attn_output,
+                attn_scale,
+                residual,
+                self.post_attention_layernorm.weight,
+                self.post_attention_layernorm.variance_epsilon,
+                self.dense_seam,
+                dense_mf.TAIL_SP_AR_NORM,
+            )
         hidden_states = self.self_attn(
             positions=positions,
             hidden_states=hidden_states,
@@ -2847,6 +3135,22 @@ class MiniMaxM3DecoderLayer(nn.Module):
         ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
         return ffn(hidden_states), residual
 
+    def tap_via_next_ar(self, rows: int) -> bool:
+        """Whether this layer's DSpark tap is written by the all-reduce that consumes its
+        output, not by the drafter's hook: a MoE layer on the one-stream MoE path whose
+        routed tail may go to that all-reduce (decode sizes). The tap is the residual
+        stream after the layer, i.e. that all-reduce's residual output: the same bits
+        (the all-reduce's bf16 rank-order sum, then the fp32 residual add, as the hook's
+        all-reduce + add), so the layer's tail can be deferred into it (P6)."""
+        moe = self.block_sparse_moe if self.is_moe_layer else None
+        return bool(
+            self._tap_buf is not None
+            and moe is not None
+            and getattr(moe, "_tail_in_ar", False)
+            and getattr(moe, "_use_dual_stream", False)
+            and rows <= _TAP_VIA_AR_MAX_ROWS
+        )
+
     def aux_hidden_state(self, output: tuple) -> torch.Tensor:
         """This layer's output as a DSpark draft reads it: the residual stream
         after the layer, ``hidden + residual``.
@@ -2857,13 +3161,32 @@ class MiniMaxM3DecoderLayer(nn.Module):
         target forward, only when a DSpark drafter taps this layer (and not
         for a TP MegaMoE layer: a tapped layer's block runs no TP-partial
         step, `MiniMaxM3MoE.tp_small_rows`).
+
+        A layer bound to a tap buffer (``set_aux_hidden_state_rows``) decides per call,
+        inside an op (``minimax_m3_dspark_tap_value``): the compiled forward traces the
+        drafter's hook once (at a prefill size) and then runs without guards, so a
+        size test here would be fixed at trace time. At decode sizes
+        (``tap_via_next_ar``) the all-reduce that consumes this layer's output writes
+        the tap rows after the hook, and the layer's tail stays deferred into it.
         """
         if isinstance(output, sp_prefill.GatheredLayerOutput):
             return output[0]
         hidden_states, residual = output[0], output[1]
         if isinstance(hidden_states, tuple):  # a tp1_prefill MoE layer's pair
             hidden_states = tp1_prefill.materialize(*hidden_states)
-        reduced = self.is_moe_layer and self.block_sparse_moe.tp_mega
+        reduced = bool(self.is_moe_layer and self.block_sparse_moe.tp_mega)
+        if self._tap_buf is not None and not reduced:
+            return torch.ops.aiter.minimax_m3_dspark_tap_value(
+                hidden_states, residual, self._tap_idx
+            )
+        return self._aux_value(hidden_states, residual, reduced)
+
+    @staticmethod
+    def _aux_value(
+        hidden_states: torch.Tensor, residual: torch.Tensor, reduced: bool = False
+    ) -> torch.Tensor:
+        """``hidden + residual`` with ``hidden`` all-reduced (``aux_hidden_state``);
+        ``reduced``: ``hidden`` is already the whole sum (a TP MegaMoE layer)."""
         if get_tensor_model_parallel_world_size() > 1 and not reduced:
             if MiniMaxM3Model.sp_ar_enabled:
                 # The residual may be sequence-parallel (prefill sizes): the op
@@ -2925,6 +3248,41 @@ direct_register_custom_op(
     fake_impl=_minimax_m3_ep_tail_input_norm_fake,
     # takes the MoE op's output tensor itself (a deferred tail is found by its storage)
     tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+# Decoder layers bound to a DSpark tap buffer, by layer index (MiniMaxM3Model.set_aux_hidden_state_rows)
+_TAP_LAYERS: dict = {}
+
+
+def minimax_m3_dspark_tap_value(
+    hidden_states: torch.Tensor, residual: torch.Tensor, layer_idx: int
+) -> torch.Tensor:
+    """The value the drafter's hook writes for tapped layer ``layer_idx``, decided per call.
+
+    At decode sizes (``tap_via_next_ar``), the all-reduce that consumes ``hidden_states`` writes
+    the tap rows itself (``MiniMaxM3MoE._tap_to_next_ar``). That all-reduce runs after the hook,
+    in stream order, so the hook's copy of this placeholder is overwritten. ``hidden_states``
+    (possibly a deferred MoE tail, written by that all-reduce) is not read. Otherwise this is
+    ``MiniMaxM3DecoderLayer._aux_value``, as the hook computed it before."""
+    ref = _TAP_LAYERS.get(layer_idx)
+    layer = ref() if ref is not None else None
+    if layer is not None and layer.tap_via_next_ar(hidden_states.shape[0]):
+        return torch.empty_like(hidden_states)
+    return MiniMaxM3DecoderLayer._aux_value(hidden_states, residual)
+
+
+def _minimax_m3_dspark_tap_value_fake(
+    hidden_states: torch.Tensor, residual: torch.Tensor, layer_idx: int
+) -> torch.Tensor:
+    return torch.empty_like(hidden_states)
+
+
+direct_register_custom_op(
+    op_name="minimax_m3_dspark_tap_value",
+    op_func=minimax_m3_dspark_tap_value,
+    mutates_args=(),
+    fake_impl=_minimax_m3_dspark_tap_value_fake,
 )
 
 
@@ -3039,6 +3397,18 @@ class MiniMaxM3Model(nn.Module):
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
+
+    def set_aux_hidden_state_rows(self, layer_ids, buffers) -> None:
+        """The drafter's tap buffers (spec decode ``arm_aux_capture``): a MoE layer's tap
+        then goes through the next all-reduce at decode sizes
+        (``MiniMaxM3DecoderLayer.tap_via_next_ar``)."""
+        for lid, buf in zip(layer_ids, buffers):
+            if 0 <= lid < len(self.layers):
+                layer = self.layers[lid]
+                if isinstance(layer, MiniMaxM3DecoderLayer) and layer.is_moe_layer and buf.numel():
+                    layer._tap_buf = buf
+                    layer._tap_idx = lid
+                    _TAP_LAYERS[lid] = weakref.ref(layer)
 
     def _bind_ep_tail_norm(self) -> None:
         """ATOM_MINIMAX_M3_EP_TAIL_NORM: pair every EP MoE layer whose combine tail
