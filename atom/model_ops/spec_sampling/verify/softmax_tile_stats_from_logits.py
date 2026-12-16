@@ -4,8 +4,9 @@
 """Softmax statistics of each tile of the logits (`ratio_verify`'s first
 launch, its one read of the logits), a FlyDSL kernel.
 
-One slice a tile (`LANES_PER_SLICE` lanes: a wave64, two wave32s), `SLICES_PER_CTA`
-consecutive tiles of a slot's token logits a CTA, the token's logits read
+A tile's runs split over `slices_per_tile` slices (`LANES_PER_SLICE` lanes: a
+wave64, two wave32s), the CTA's `SLICES_PER_CTA` slices over consecutive tiles
+of a slot's token logits, the token's logits read
 straight from the step's logits (`logits.slot_span_and_logits_base`), no
 gathered copy. A token's logits lie as `logits.LogitShards` says (whole, or
 the vocab shards the pure-DP head's exchange left), its tiles cut per shard
@@ -25,10 +26,11 @@ tile (a slot's tile) it leaves:
 
 Greedy tokens leave the max and its id only.
 
-The read is bound by its instructions, not its bytes, so a tile's wave owns
-it whole: its max is one wave reduction, the sum is taken against it with
-no rescale, and the window is counted into the wave's own LDS bins, with no
-barrier anywhere. A lane's ids of a 16-bit format (bf16, fp16) are handled
+The read is bound by its instructions, not its bytes, so a tile stays within
+its waves: a tile of one wave takes its max in one wave reduction, the sum
+against it with no rescale and the window into the wave's own LDS bins, with
+no barrier; a tile of several waves (a wave32 slice, or one shared over
+slices) meets twice in LDS (`_tile_results`). A lane's ids of a 16-bit format (bf16, fp16) are handled
 as pairs, a word each, their order keys (`pair_keys`) and extremes by
 packed 16-bit instructions (`halves`); fp32 ids a word each, their 32-bit
 keys one an id. The lowest id at the max is found by the run (a ballot),

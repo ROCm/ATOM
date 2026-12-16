@@ -16,8 +16,8 @@
   outcome and its sample (`residual_inverse_cdf_sampling`, over
   `residual_mass`).
 - `logits`: a token's logits as shards and tiles, in its logit format.
-- `layout`: the verify's sizes, its scratch regions, its floor routes and
-  logit formats, importable without the GPU compiler.
+- `layout`: the verify's sizes, its scratch regions, the chain launch's grid
+  and the logit formats, importable without the GPU compiler.
 - `launch_keys`: the launches' build keys, kernel symbols and step
   arguments, importable without the GPU compiler.
 """

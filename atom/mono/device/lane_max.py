@@ -20,7 +20,9 @@ block, the arguments or a ``uniform()`` value).
   the integer moves fold.
 - ``lane_max_i64``: a signed Int64, its two words moved apart (the lane
   moves are 32-bit).
-- ``block_amax``: ``lane_amax`` over the CTA's waves.
+- ``block_folds``: waves' values (any of the above, a wave's) folded over
+  the CTA's waves through LDS, one barrier;
+- ``block_amax``: ``lane_amax`` over the CTA's waves (``block_folds``).
 
 The whole-wave Int32 / amax / Float32 forms rotate each 16-lane row by 8, 4,
 2 and 1 lanes (DPP ``row_ror``, on both widths), then cross the rows by the
@@ -168,16 +170,34 @@ def lane_max_i64(v, width: int | None = None, wave_size: int | None = None):
 
 
 @traced
+def block_folds(wave_values, folds, lane, wave, red, waves: int = WAVES):
+    """Each of ``wave_values`` (a wave's, alike in its lanes: a ``lane_max``
+    / ``lane_min`` / ``lane_amax``) folded by its op of ``folds`` (``fx.max``
+    / ``fx.min``) over the CTA's ``waves`` waves (a mono CTA's by default),
+    in wave order, into every thread: lane 0 puts its wave's values in
+    ``red`` (``len(wave_values) * waves`` words of their types, value i's
+    from word ``i * waves``), then one barrier. ``red`` must be clear of a
+    previous use's readers: a barrier past them, the caller's."""
+    if lane == 0:
+        for i in range_constexpr(len(wave_values)):
+            fx.ptr_store(wave_values[i], red + (i * waves + wave))
+    gpu.barrier()
+    folded = []
+    for i in range_constexpr(len(wave_values)):
+        t = fx.ptr_load(red + i * waves)
+        for w in range_constexpr(1, waves):
+            t = folds[i](t, fx.ptr_load(red + (i * waves + w)))
+        folded.append(t)
+    return folded
+
+
+@traced
 def block_amax(v, lane, wave, red, waves: int = WAVES, wave_size: int | None = None):
     """``lane_amax`` of v over the CTA's ``waves`` waves (a mono CTA's by
-    default); ``red`` needs ``waves`` words."""
+    default, `block_folds`), barriers before and after: ``red`` (``waves``
+    words) free again on return."""
     wv = lane_amax(v, wave_size=wave_size)
     gpu.barrier()
-    if lane == 0:
-        fx.ptr_store(wv, red + wave)
-    gpu.barrier()
-    t = fx.ptr_load(red + 0)
-    for w in range_constexpr(1, waves):
-        t = fx.max(t, fx.ptr_load(red + w))
+    (t,) = block_folds([wv], [fx.max], lane, wave, red, waves)
     gpu.barrier()
     return t

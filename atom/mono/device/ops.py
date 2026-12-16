@@ -715,20 +715,31 @@ _ROW_BCAST_STEPS = ((0x142, 0xA), (0x143, 0xC))
 _QUAD_PERM_SAME_LANE = 0xE4
 
 
+def _moved_words(v, move):
+    """``move`` (a lane move of an Int32) applied to each 32-bit word of a
+    Float64 ``v``: its two words by the same move, joined again."""
+    lo, hi = i64_words(v.bitcast(fx.Int64))
+    return i64_of(move(lo), move(hi)).bitcast(fx.Float64)
+
+
 def wave_prefix_dpp(v, op=_add, wave_size: int | None = None):
     """Inclusive prefix ``op`` (sum by default; ``fx.max`` of values >= 0) of an
-    Int32 or Float32 over the wave's lanes in lane order: DPP row shifts within
-    16-lane rows, then the rows joined -- a wave64 by the row broadcasts 15 and
-    31 (gfx9; six DPP steps, no exchange and select a step as
+    Int32, Float32 or Float64 over the wave's lanes in lane order: DPP row
+    shifts within 16-lane rows, then the rows joined -- a wave64 by the row
+    broadcasts 15 and 31 (gfx9; six DPP steps, no exchange and select a step as
     ``wave_incl_scan``), a wave32 by lane 15 through a v_permlanex16 and a DPP
-    move into row 1 alone (gfx12 has no row broadcast). A lane shifted in from
-    outside its row reads 0 (+0.0)."""
+    move into row 1 alone (gfx12 has no row broadcast). A Float64's two words
+    take each move alike. A lane shifted in from outside its row reads 0
+    (+0.0)."""
     wave_size = wave_of(wave_size)
     assert wave_size in SUPPORTED_WAVE_SIZES, wave_size
+    is_f64 = isinstance(v, fx.Float64)
     is_f = isinstance(v, fx.Float32)
-    v = v if is_f else fx.Int32(v)
+    v = v if is_f or is_f64 else fx.Int32(v)
 
     def step(v, bits_of_moved):
+        if is_f64:
+            return op(v, _moved_words(v, bits_of_moved))
         bits = v.bitcast(fx.Int32) if is_f else v
         moved = bits_of_moved(bits)
         return op(v, moved.bitcast(fx.Float32) if is_f else moved)
@@ -762,11 +773,29 @@ def wave_incl_scan(v, lane, lanes: int | None = None, wave_size: int | None = No
     return v
 
 
+def _wave_incl_prefix(v, lane, wave_size: int):
+    """The whole wave's inclusive prefix sum of ``v``: an Int32's by
+    `wave_incl_scan`, a Float64's by `wave_prefix_dpp` (DPP moves of both
+    words: no per-step lane select whose masks a loop around the scan
+    would hoist and keep live)."""
+    if isinstance(v, fx.Float64):
+        return wave_prefix_dpp(v, wave_size=wave_size)
+    return wave_incl_scan(v, lane, wave_size=wave_size)
+
+
+def _additive_identity(v):
+    """The 0 a sum of ``v``'s type starts from: -0.0 for a Float64 (x + -0.0
+    is x for every x, +0.0 included, so an add of it folds away), else an
+    Int32 0."""
+    return fx.Float64(-0.0) if isinstance(v, fx.Float64) else fx.Int32(0)
+
+
 def block_excl_scan(
     v, lane, wave, buf, waves: int = WAVES, wave_size: int | None = None
 ):
     """(exclusive prefix of v over the CTA in thread order, CTA total); ``buf``
-    needs ``waves`` words, the CTA's waves (a mono CTA's by default)."""
+    needs ``waves`` words of v's type, the CTA's waves (a mono CTA's by
+    default)."""
     return block_excl_scans([v], lane, wave, buf, waves, wave_size)[0]
 
 
@@ -774,10 +803,15 @@ def block_excl_scan(
 def block_excl_scans(
     vs, lane, wave, buf, waves: int = WAVES, wave_size: int | None = None
 ):
-    """`block_excl_scan` of each Int32 of ``vs`` at once, one pair of
-    barriers for all; ``buf`` needs ``len(vs) * waves`` words."""
+    """`block_excl_scan` of each of ``vs`` at once (Int32 or Float64, a
+    wave's prefix by `_wave_incl_prefix`; the exclusive prefix is the
+    inclusive one less the thread's own, exact for Float64 sums that are,
+    e.g. on a fixed grid, else within their rounding), one pair of barriers
+    for all: the first keeps a wave's total off ``buf`` until every wave has
+    read the words a previous use left there, the second hands the totals
+    over. ``buf`` needs ``len(vs) * waves`` words of their type."""
     wave_size = wave_of(wave_size)
-    incl = [wave_incl_scan(v, lane, wave_size=wave_size) for v in vs]
+    incl = [_wave_incl_prefix(v, lane, wave_size) for v in vs]
     gpu.barrier()
     if lane == wave_size - 1:
         for i in range_constexpr(len(vs)):
@@ -785,11 +819,13 @@ def block_excl_scans(
     gpu.barrier()
     scans = []
     for i in range_constexpr(len(vs)):
-        off = fx.Int32(0)
-        tot = fx.Int32(0)
+        # a wave's total masked out as +0.0, an inline constant (-0.0's high
+        # word would take a register); only the start is the identity
+        off = tot = _additive_identity(vs[i])
+        zero = fx.Float64(0.0) if isinstance(vs[i], fx.Float64) else fx.Int32(0)
         for w in range_constexpr(waves):
             cnt = fx.ptr_load(buf + (i * waves + w))
-            off = off + (w < wave).select(cnt, 0)
+            off = off + (w < wave).select(cnt, zero)
             tot = tot + cnt
         scans.append((incl[i] - vs[i] + off, tot))
     return scans

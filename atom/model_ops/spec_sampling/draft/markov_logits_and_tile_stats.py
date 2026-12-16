@@ -122,10 +122,11 @@ from atom.mono.device.ops import (
     traced,
     uniform,
     uniform_below,
+    vector_memory_landed,
     wave_of,
     xshfl,
 )
-from atom.mono.device.pointers import g_ld_words, raw, scalar_load, waitcnt_vm
+from atom.mono.device.pointers import g_ld_words, raw, scalar_load
 from atom.mono.runtime.abi import kernarg_fields, python_signature
 from atom.mono.runtime.code_objects import compute_units
 
@@ -1738,7 +1739,7 @@ def _build(
             operands = _streamed_operands(
                 w1, w2, w2_rows, vocab_start + tile_first_id, tables
             )
-        waitcnt_vm(_w2_loads_past_copies(markov_rank, layout))
+        vector_memory_landed(_w2_loads_past_copies(markov_rank, layout))
         ordered_barrier()
 
         # the first group: its GEMV on every path into the loop, so no path
@@ -1762,9 +1763,9 @@ def _build(
                 # past the first trip, the stores of the epilogue issued
                 # behind them, if this wave's tile stored any
                 if tile_live & (fx.Int32(trip) > 0):
-                    waitcnt_vm(EPILOGUE_VMEM_OPS + int(has_run_maxima))
+                    vector_memory_landed(EPILOGUE_VMEM_OPS + int(has_run_maxima))
                 else:
-                    waitcnt_vm(0)
+                    vector_memory_landed(0)
                 ordered_barrier()
                 copy_next(next_group)
                 carried = yield gemv_beside_epilogue(
@@ -1789,9 +1790,9 @@ def _build(
                 # landed: only the last group's stores, if this wave's tile
                 # stored any, are issued behind them
                 if tile_live:
-                    waitcnt_vm(EPILOGUE_VMEM_OPS + int(has_run_maxima))
+                    vector_memory_landed(EPILOGUE_VMEM_OPS + int(has_run_maxima))
                 else:
-                    waitcnt_vm(0)
+                    vector_memory_landed(0)
                 ordered_barrier()
                 copy_next(group)
                 if tile_live:

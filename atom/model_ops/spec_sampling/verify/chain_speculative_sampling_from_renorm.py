@@ -133,12 +133,11 @@ from atom.model_ops.spec_sampling.verify.residual_inverse_cdf_sampling import (
     sample_residual_or_bonus_token,
 )
 from atom.model_ops.spec_sampling.verify.residual_mass import (
-    cta_grid_sum,
+    cta_residual_sums,
     readlane_f64,
     relu,
     residual_f32,
-    residual_on_grid,
-    store_wave_grid_sums,
+    round_down_to_residual_grid,
 )
 from atom.mono.device.lane_max import lane_max, lane_min
 from atom.mono.device.ops import (
@@ -405,27 +404,25 @@ def _slot_batch(lds, state, batch, slot_values, ctx):
     loaded, slot_indices, place = batch
     weight_at_slot, q_candidate_count, p_f_on_q_candidates = slot_values
     tid, lane, wave, q_entries_per_thread, positions, num_draft_slots = ctx
-    residual_sums = []
+    gaps = []
     for i in range_constexpr(len(slot_indices)):
         j = slot_indices[i]
-        _, slot_q, slot_p_at = loaded[i]
-        w_prev = slot_at(weight_at_slot, j - 1)
-        count = slot_at(q_candidate_count, j)
-        own = Float64(0.0)
-        for e in range_constexpr(q_entries_per_thread):
-            gap = residual_on_grid(
-                w_prev, slot_p_at[e], q_or_zero_if_invalid(slot_q[e])
-            )
-            own = own + (tid * q_entries_per_thread + e < count).select(
-                gap, Float64(0.0)
-            )
-        residual_sums.append(own)
-    store_wave_grid_sums(lds.block_residual_sums.ptr, place, residual_sums, lane, wave)
-    for i in range_constexpr(len(slot_indices)):
-        j = slot_indices[i]
-        draft_residual_on_q_candidates = cta_grid_sum(
-            lds.block_residual_sums.ptr, place + i
+        _, gap = mask_q_candidates_past_count(
+            loaded[i], slot_at(q_candidate_count, j), tid, q_entries_per_thread
         )
+        w_prev = slot_at(weight_at_slot, j - 1)
+        gaps.append(lambda e, gap=gap, w_prev=w_prev: gap(w_prev, e))
+    residual_sums = cta_residual_sums(
+        lds.block_residual_sums.ptr,
+        place,
+        gaps,
+        q_entries_per_thread,
+        lane,
+        wave,
+    )
+    for i in range_constexpr(len(slot_indices)):
+        j = slot_indices[i]
+        draft_residual_on_q_candidates = residual_sums[i]
         p_off_q_candidates = relu(Float32(1.0) - slot_at(p_f_on_q_candidates, j))
         mass = fmath.fma(
             slot_at(weight_at_slot, j - 1),
@@ -638,16 +635,23 @@ def mask_q_candidates_past_count(
 ):
     """The sample position's q row entries below its ``count`` (`NO_ID` / 0
     past it, a q that is not a probability 0, `q_or_zero_if_invalid`):
-    ``(ids, residual)``, ``residual(w, e)`` entry e's fp32 ``relu(w p_f -
-    q)``."""
+    ``(ids, gap)``, ``gap(w, e)`` entry e's ``relu(w p_f - q)`` on the
+    residual grid (`round_down_to_residual_grid`), 0 past the count: q
+    there +inf, ``relu(w p - inf)`` 0 whatever ``w p``, so the count is
+    taken here and no lane mask lives on to the sums)."""
     slot_ids, slot_q, slot_p_at = q_candidate_row
-    ids, q, p_at_ids = [], [], []
+    ids, q = [], []
     for e in range_constexpr(q_entries_per_thread):
         in_count = tid * q_entries_per_thread + e < count
         ids.append(in_count.select(slot_ids[e], Int32(NO_ID)))
-        q.append(in_count.select(q_or_zero_if_invalid(slot_q[e]), Float32(0.0)))
-        p_at_ids.append(in_count.select(slot_p_at[e], Float32(0.0)))
-    return ids, lambda w, e: residual_f32(w, p_at_ids[e], q[e])
+        q.append(
+            in_count.select(q_or_zero_if_invalid(slot_q[e]), Float32(float("inf")))
+        )
+
+    def gap(w, e):
+        return round_down_to_residual_grid(residual_f32(w, slot_p_at[e], q[e]))
+
+    return ids, gap
 
 
 @traced
@@ -1082,7 +1086,7 @@ def _build(
             num_block_residual_sum_words(slots_per_req, q_entries_per_thread),
             16,
         ]
-        wave_totals: fx.Array[Int64, num_waves, 16]
+        wave_totals: fx.Array[Float64, num_waves, 16]
         wave_residual_sums: fx.Array[Int64, num_waves, 16]
         first_last: fx.Array[Int32, 2 * num_waves, 16]
         candidate_bitmap: fx.Array[Int32, num_bitmap_words, 16]

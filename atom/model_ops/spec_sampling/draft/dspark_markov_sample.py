@@ -15,7 +15,7 @@ costs acceptance, never exactness (`NUM_Q_CANDIDATES`).
 
 The sampling's host side: which form a batch's tokens take, the buffers each
 form hands over, and each form's arguments. A token runs in one CTA (``fused``) or
-split over units -- C shards of each TP rank's plane row (`shard_bits`: at
+split over units -- C shards of its plane row on one GPU (`shard_bits`: at
 least as many as hold the token's keys, `MAX_KEYS` a thread), a CTA a unit.
 On one GPU a split token is one launch of `q_select_and_sample` (``split``)
 where its units fit one (`fits_one_launch`) and are all resident

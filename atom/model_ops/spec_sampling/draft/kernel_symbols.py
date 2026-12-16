@@ -10,9 +10,8 @@ carries, ``tp`` as `build_key.parallel_tag` spells it."""
 from atom.mono.plan.build_key import kernel_symbol
 
 #: `q_select_and_sample`'s launch forms on one GPU: a token split over units
-#: whose units it holds at once (``split``), else a CTA a token
-#: (``fused``); over TP ranks, `markov_sample_across_ranks`
-#: (`unit_plan.shard_bits`).
+#: (`unit_plan.shard_bits`) whose units it holds at once (``split``), else a
+#: CTA a token (``fused``); over TP ranks, `markov_sample_across_ranks`.
 STAGES = ("fused", "split")
 
 

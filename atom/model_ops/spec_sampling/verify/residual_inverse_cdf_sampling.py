@@ -45,39 +45,37 @@ from atom.model_ops.spec_sampling.verify.logits import (
     unpack_logit_bits,
 )
 from atom.model_ops.spec_sampling.verify.residual_mass import (
-    block_exclusive_prefix_f64,
-    cta_grid_sum,
+    cta_residual_sums,
     readlane_f64,
     relu,
-    round_down_to_residual_grid,
-    store_wave_grid_sums,
-    wave_inclusive_prefix_f64,
 )
-from atom.mono.device.lane_max import lane_max, lane_min
-from atom.mono.device.ops import hw_exp2, traced, uniform, wave_of
+from atom.mono.device.lane_max import block_folds, lane_max, lane_min
+from atom.mono.device.ops import (
+    block_excl_scan,
+    hw_exp2,
+    traced,
+    uniform,
+    wave_of,
+    wave_prefix_dpp,
+)
 
 # A thread's `IDS_PER_THREAD` stored-id bits lie in one word of the tile's
 # bitmap.
 assert 32 % IDS_PER_THREAD == 0, IDS_PER_THREAD
 
 
-@traced
 def _block_min_first_max_last(first_last_ptr, first, last, lane, wave):
     """The CTA's ``(min first, max last)`` of each thread's ``first`` /
-    ``last``; ``first_last_ptr`` needs 2 `cta_waves` words."""
-    num_waves = cta_waves(wave_of(None))
-    wave_first = lane_min(first)
-    wave_last = lane_max(last)
-    if lane == 0:
-        fx.ptr_store(wave_first, first_last_ptr + wave)
-        fx.ptr_store(wave_last, first_last_ptr + num_waves + wave)
-    gpu.barrier()
-    first = fx.ptr_load(first_last_ptr)
-    last = fx.ptr_load(first_last_ptr + num_waves)
-    for v in range_constexpr(1, num_waves):
-        first = fx.min(first, fx.ptr_load(first_last_ptr + v))
-        last = fx.max(last, fx.ptr_load(first_last_ptr + num_waves + v))
-    return first, last
+    ``last`` (`lane_max.block_folds`); ``first_last_ptr`` needs 2
+    `cta_waves` words."""
+    return block_folds(
+        [lane_min(first), lane_max(last)],
+        [fx.min, fx.max],
+        lane,
+        wave,
+        first_last_ptr,
+        cta_waves(wave_of(None)),
+    )
 
 
 def _inverse_cdf_id(first_passing, last_with_mass):
@@ -91,34 +89,22 @@ def _inverse_cdf_id(first_passing, last_with_mass):
 
 
 @traced
-def _sum_residual_on_q_candidates(lds, residual, weight, ctx):
-    """The sample position's residual mass ``relu(w p_f - q)`` over its
-    stored ids (``residual`` as `mask_q_candidates_past_count` gives it), on
-    the residual grid over the CTA; ``lds.wave_residual_sums`` holds the
-    waves' sums."""
-    lane, wave, q_entries_per_thread = ctx
-    own = Float64(0.0)
-    for e in range_constexpr(q_entries_per_thread):
-        own = own + round_down_to_residual_grid(residual(weight, e))
-    store_wave_grid_sums(lds.wave_residual_sums.ptr, 0, [own], lane, wave)
-    return cta_grid_sum(lds.wave_residual_sums.ptr, 0)
-
-
-@traced
 def _inverse_cdf_on_q_candidates(lds, q_candidates, weight, target_mass, ctx):
     """The pick among the sample position's stored ids (`_inverse_cdf_id`;
     ``q_candidates`` as `mask_q_candidates_past_count` leaves them) by the
     running sums of their residual ``relu(w p_f - q)`` in entry order, on the
     residual grid the sample's mass on them was summed on: the target lands
     among them exactly where it lies below that mass."""
-    ids, residual = q_candidates
+    ids, gap = q_candidates
     lane, wave, q_entries_per_thread = ctx
     gaps = []
     own = Float64(0.0)
     for e in range_constexpr(q_entries_per_thread):
-        gaps.append(round_down_to_residual_grid(residual(weight, e)))
+        gaps.append(gap(weight, e))
         own = own + gaps[e]
-    run = block_exclusive_prefix_f64(lds.wave_totals.ptr, own, lane, wave)
+    run, _ = block_excl_scan(
+        own, lane, wave, lds.wave_totals.ptr, cta_waves(wave_of(None))
+    )
     first = Int32(NO_ID)
     last = Int32(-1)
     passes = []
@@ -138,7 +124,7 @@ def _group_prefix(masses):
     tile order: a group's wave prefix past the groups' totals before it."""
     cums = []
     for g, mass in enumerate(masses):
-        cum = wave_inclusive_prefix_f64(mass)
+        cum = wave_prefix_dpp(mass)
         if g > 0:
             cum = cum + readlane_f64(cums[g - 1], wave_of(None) - 1)
         cums.append(cum)
@@ -312,8 +298,8 @@ def _inverse_cdf_in_tile(lds, token_logits, tile, target_mass, q_candidates, ctx
     thread_mass = Float64(0.0)
     for i in range_constexpr(IDS_PER_THREAD):
         thread_mass = thread_mass + Float64(masses[i])
-    mass_before_thread = block_exclusive_prefix_f64(
-        lds.wave_totals.ptr, thread_mass, lane, wave
+    mass_before_thread, _ = block_excl_scan(
+        thread_mass, lane, wave, lds.wave_totals.ptr, cta_waves(wave_of(None))
     )
     first_at, last_at = _first_passing_and_last_with_mass(
         masses, mass_before_thread, thread_mass, target_mass
@@ -341,8 +327,8 @@ def sample_residual_or_bonus_token(
     ``residual_on_q_candidates``, is the block rule's where it
     ``residual_on_q_candidates_summed`` it (past the first position), else
     summed here over the sample position's token
-    (`_sum_residual_on_q_candidates`); either is a sum of the same grid
-    values."""
+    (`cta_residual_sums`, as the block rule sums it); either is a sum of the
+    same grid values."""
     (
         p_f_on_q_candidates,
         row_max,
@@ -355,15 +341,20 @@ def sample_residual_or_bonus_token(
     (
         survivor_mass,
         survivor_mass_on_q_candidates,
-        (ids, residual, count),
+        (ids, gap, count),
         token_logits,
     ) = q_candidates
     tid, lane, wave, q_entries_per_thread, geometry, fmt = ctx
     weight = accept_weight
     has_q_candidates = count > 0
     if ~residual_on_q_candidates_summed:
-        residual_on_q_candidates = _sum_residual_on_q_candidates(
-            lds, residual, weight, (lane, wave, q_entries_per_thread)
+        (residual_on_q_candidates,) = cta_residual_sums(
+            lds.wave_residual_sums.ptr,
+            0,
+            [lambda e: gap(weight, e)],
+            q_entries_per_thread,
+            lane,
+            wave,
         )
     p_f_on_q_candidates_or_zero = has_q_candidates.select(
         p_f_on_q_candidates, Float32(0.0)
@@ -400,7 +391,7 @@ def sample_residual_or_bonus_token(
         if has_q_candidates:
             sampled_id = _inverse_cdf_on_q_candidates(
                 lds,
-                (ids, residual),
+                (ids, gap),
                 weight,
                 target_mass,
                 (lane, wave, q_entries_per_thread),

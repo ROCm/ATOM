@@ -84,7 +84,7 @@ from atom.model_ops.spec_sampling.verify.pending_floor_queue import (
     queue_words,
     store_pending,
 )
-from atom.mono.device.lane_max import lane_max
+from atom.mono.device.lane_max import block_folds, lane_max
 from atom.mono.device.ops import (
     ballot,
     block_excl_scans,
@@ -299,13 +299,10 @@ def find_floor_bin(top, top_k, top_p, z, coarse_bin, red, ctx, vocab_size: int):
     m_at = join_mass_limbs([scans[1 + p][0] for p in range(_MASS_LIMBS)], limb_bits)
     bounds = filter_bounds(top_k, top_p, z, mass_frac_bits(vocab_size))
     alive = survives(n_at, m_at, bounds) & (tid * KEYS_PER_BIN <= top)
-    floor_bin = lane_max(alive.select(tid, Int32(0)))
+    wave_floor_bin = lane_max(alive.select(tid, Int32(0)))
+    # every wave past its reads of the scans' totals in ``red``
     gpu.barrier()
-    if lane == 0:
-        fx.ptr_store(floor_bin, red + wave)
-    gpu.barrier()
-    for w in range_constexpr(num_waves):
-        floor_bin = fx.max(floor_bin, fx.ptr_load(red + w))
+    (floor_bin,) = block_folds([wave_floor_bin], [fx.max], lane, wave, red, num_waves)
     return uniform(floor_bin), n_at, m_at
 
 

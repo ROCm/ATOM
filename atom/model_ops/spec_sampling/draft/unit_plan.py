@@ -3,7 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """A sampled DSpark Markov token's units on the host, apart from the kernels
 so a host without the GPU compiler reaches them: a CTA's threads and keys,
-a unit's histogram and the shards a rank's plane of a token splits over
+a unit's histogram and the shards a token's one-GPU plane splits over
 (`shard_bits`)."""
 
 THREADS = 1024
