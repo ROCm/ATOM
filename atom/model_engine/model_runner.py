@@ -5112,6 +5112,9 @@ class ModelRunner:
         # A recapture (rollout wake) must not run under the previous cap:
         # inside a capture the allocator cannot free its cache and retry.
         torch_reserved_cap.lift()
+        # Set by this capture's priming; a capture failing before it must not
+        # leave the last one's for the cap (a failed recapture sets it).
+        self.primed_cache_bytes = 0
         full_q_len = self.drafter.mtp_k + 1 if hasattr(self, "drafter") else 1
         warmup_exchange(self.device, self.config.max_num_seqs * full_q_len)
         sp_mega_moe = getattr(self, "sp_mega_moe", None)

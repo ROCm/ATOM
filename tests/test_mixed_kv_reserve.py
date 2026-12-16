@@ -499,6 +499,25 @@ def test_capture_priming_does_not_replay_released_decode_buckets(
         runner.capture_cudagraph()
 
 
+def test_a_capture_forgets_an_earlier_primed_cache(monkeypatch, runner_module):
+    """A capture that fails before priming leaves no primed cache from the
+    last one for the cap a failed recapture sets again."""
+    from atom.distributed import indexer_cp
+
+    runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner.device, runner.config = "cpu", SimpleNamespace(max_num_seqs=1)
+    runner.primed_cache_bytes = 99
+    monkeypatch.setattr(runner_module.torch_reserved_cap, "lift", lambda: None)
+
+    def fail(*args):
+        raise RuntimeError("capture failed")
+
+    monkeypatch.setattr(indexer_cp, "warmup_exchange", fail)
+    with pytest.raises(RuntimeError, match="capture failed"):
+        runner.capture_cudagraph()
+    assert runner.primed_cache_bytes == 0
+
+
 @pytest.mark.parametrize("primed", [False, True])
 @pytest.mark.parametrize("diagnostics", [False, True])
 def test_capture_uses_priming_result_for_request_and_prefill_cache(
@@ -532,12 +551,16 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
     runner.verify_head = None
     runner.running_tokens_per_dp_rank = np.zeros(1, dtype=np.int32)
     runner.profiled_activation_bytes = 7
-    runner.primed_cache_bytes = 6
     runner._bucket_ubatches = lambda *args: None
     runner._build_capture = lambda build, *args, **kwargs: build(*args, **kwargs)
     runner._tr_hybrid_active = lambda: False
     runner.start_capture_profiler = lambda: None
-    runner.warmup_kv_cache = Mock(return_value=primed)
+
+    def warm():  # as warmup_mixed_cache: what it primed, 0 when it skips
+        runner.primed_cache_bytes = 6 if primed else 0
+        return primed
+
+    runner.warmup_kv_cache = Mock(side_effect=warm)
     runner._dspark_capture_q_buckets = lambda _: [1]
     runner.h2d_owner = Mock()
     runner.attn_metadata_builder = SimpleNamespace(

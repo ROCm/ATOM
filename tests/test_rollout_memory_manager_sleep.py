@@ -21,6 +21,7 @@ batch, and prefill holds its token buckets. Each is asked separately below,
 because a gate they shared is what left the others behind.
 """
 
+import types
 from types import SimpleNamespace
 
 import pytest
@@ -78,7 +79,8 @@ class _Runner(MemoryManagerMixin):
         # pass less to stand in for a peer holding memory at wake time.
         self._available_blocks = available_blocks
         self.sizings = 0
-        self.caps = 0
+        self.caps = []
+        self.primed_cache_bytes = 0
 
     def _get_models_with_kv(self):
         return [self.model]
@@ -94,8 +96,8 @@ class _Runner(MemoryManagerMixin):
     def capture_cudagraph(self):
         self.captures += 1
 
-    def _cap_torch_allocator(self):
-        self.caps += 1
+    def _cap_torch_allocator(self, primed_cache=0):
+        self.caps.append(primed_cache)
 
 
 @pytest.fixture(autouse=True)
@@ -211,11 +213,28 @@ def test_default_wake_recaptures_the_graphs_it_released():
     assert not hasattr(runner, "_graphs_backup_keys")
 
 
-def test_a_failed_recapture_sets_the_torch_cap_again():
-    """The capture lifted the cap; the eager fallback must not serve without it."""
+def test_a_failed_recapture_sets_the_torch_cap_again(monkeypatch):
+    """The capture lifted the cap; the eager fallback must not serve without
+    it, and counts the cache the failed capture primed toward the peak."""
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        runner_module = load("atom.model_engine.model_runner")
     runner = _Runner(enforce_eager=False, keep_resident=False)
+    runner.profiled_activation_bytes = 7
+    applied = []
+    monkeypatch.setattr(
+        runner_module.torch_reserved_cap,
+        "apply",
+        lambda headroom, room=0, cached=0: applied.append((room, cached)),
+    )
+    # The real method, on this stand-in
+    runner._cap_torch_allocator = types.MethodType(
+        runner_module.ModelRunner._cap_torch_allocator, runner
+    )
 
     def fail():
+        runner.primed_cache_bytes = 5  # primed, then the capture failed
         raise RuntimeError("out of memory in capture")
 
     runner.capture_cudagraph = fail
@@ -224,7 +243,7 @@ def test_a_failed_recapture_sets_the_torch_cap_again():
     _report_weights_on_device(runner)
     runner._recapture_cudagraphs_if_needed()
 
-    assert runner.enforce_eager and runner.caps == 1
+    assert runner.enforce_eager and applied == [(7, 5)]
 
 
 def test_a_wake_allocates_the_size_it_slept_at_however_little_is_free():
