@@ -404,6 +404,29 @@ def test_a_page_scaled_for_a_processor_that_drops_alpha_reads_as_unscaled(ground
         assert max(abs(a - b) for a, b in pairs) <= 2, detail
 
 
+def test_a_zeroed_page_scaled_for_a_processor_that_drops_alpha_reads_white():
+    """Bright dots on a zeroed transparent page: scaling can leave a color
+    under a pixel it makes fully transparent, so the page is read (over white)
+    before it is scaled, not after."""
+    import numpy as np
+
+    from atom.multimodal.media.image import over_white
+
+    rng = np.random.default_rng(1)
+    pixels = np.zeros((1735, 1828, 4), np.uint8)
+    ys, xs = rng.integers(0, 1735, 5000), rng.integers(0, 1828, 5000)
+    pixels[ys, xs, :3] = rng.integers(0, 256, (5000, 3))
+    pixels[ys, xs, 3] = rng.integers(1, 256, 5000)
+    page = Image.fromarray(pixels, "RGBA")
+    out = io.BytesIO()
+    page.save(out, format="PNG")
+    [image] = _load(_image(_data_url(out.getvalue()), detail="low"), keep_alpha=False)
+    expected = over_white(page)
+    expected.thumbnail((512, 512))
+    pairs = zip(over_white(image).tobytes(), expected.tobytes())
+    assert max(abs(a - b) for a, b in pairs) <= 2
+
+
 def test_an_rgb_color_key_is_dropped_on_scaling():
     """No processor applies an RGB color key (Kimi-K3, HF), so a scaled image
     reads as unscaled: RGB, its key gone with the pixels it marked."""

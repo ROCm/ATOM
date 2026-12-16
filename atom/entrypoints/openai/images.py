@@ -270,7 +270,7 @@ def _decode(
     it held when such a side was refused."""
     from PIL import Image
 
-    from atom.multimodal.media.image import color_kept, transparent
+    from atom.multimodal.media.image import over_white, transparent
 
     many = f" from {MANY_IMAGES} images a request on" if side < MAX_SIDE else ""
     too_large = f"an image is at most {side * side} pixels ({side}x{side}){many}"
@@ -305,18 +305,15 @@ def _decode(
         # key would no longer match the pixels it marked. An RGB key, which no
         # processor applies (Kimi-K3, HF), is dropped instead, and so is a
         # 16-bit one: only Kimi-K3 applies it, to values clipped to 8 bits.
-        if "transparency" in image.info and image.mode in ("1", "L", "P"):
-            image = image.convert("RGBA")
         if not keep_alpha and transparent(image):
-            rgba = image if image.mode == "RGBA" else image.convert("RGBA")
-            if color_kept(rgba):
-                # The processor drops the alpha and shows the color under it
-                # (over_white): scale that, not premultiplied colors, which
-                # turn it to ink under thin rules. Where it is zero,
-                # over_white puts the scaled image over white, as it would
-                # the image unscaled.
-                image = rgba.convert("RGB")
-        elif image.mode in ("1", "P") or image.mode.startswith("I;16"):
+            # The processor drops the alpha: scale what it reads unscaled
+            # (over_white decides on the source; premultiplied scaling turns
+            # a kept color to ink under thin rules, and can leave a color
+            # under a pixel it makes fully transparent).
+            image = over_white(image)
+        elif "transparency" in image.info and image.mode in ("1", "L", "P"):
+            image = image.convert("RGBA")
+        if image.mode in ("1", "P") or image.mode.startswith("I;16"):
             image = image.convert({"1": "L", "P": "RGB"}.get(image.mode, "I"))
         # Alpha scales premultiplied, as a processor compositing it after its
         # own resize reads it (Kimi-K3, over a chessboard).

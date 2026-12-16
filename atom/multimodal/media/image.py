@@ -49,13 +49,14 @@ def transparent(image: Image.Image) -> bool:
 
 def color_kept(rgba: Image.Image) -> bool:
     """Whether an RGBA image keeps a color (not all zero) under its fully
-    transparent pixels; most tools save zero there. A few rows at a time:
-    no full-size copy but the array view."""
+    transparent pixels; most tools save zero there. Read a band of about a
+    megapixel at a time, so no full-size copy is made."""
     import numpy as np
 
-    pixels = np.asarray(rgba)
-    for top in range(0, pixels.shape[0], 256):
-        rows = pixels[top : top + 256]
+    width, height = rgba.size
+    step = max(1, (1 << 20) // max(width, 1))
+    for top in range(0, height, step):
+        rows = np.asarray(rgba.crop((0, top, width, min(top + step, height))))
         if rows[..., :3][rows[..., 3] == 0].any():
             return True
     return False
@@ -69,7 +70,8 @@ def over_white(image: Image.Image) -> Image.Image:
     it), its transparency goes over white: dropping the alpha would show
     black there. Where that color was kept, the alpha is dropped, as the
     references do. An image scaled down for such a processor comes through
-    here before it is scaled (``images._decode``). A transparent color counts
+    here before it is scaled (``images._decode``): scaling can leave a color
+    under a pixel it makes fully transparent. A transparent color counts
     where scaling keeps it: a palette's, an 8-bit gray or bilevel key; not an
     RGB one, which Kimi-K3 ignores too, nor a 16-bit one, which Kimi-K3
     applies unscaled."""
