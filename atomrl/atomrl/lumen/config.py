@@ -194,7 +194,7 @@ class LumenConfig:
 
     # -- Tier 2: Attention patching --
     # sdpa_route: torch | torch_efficient | triton_fwd | lumen (see sdpa_switches).
-    # hf_attn_patch: None when not given; True / False decide as on main, and
+    # hf_attn_patch: None when not given. True / False decide on their own, and
     # LUMEN_SDPA_ROUTE then does not apply. sdpa_route_source says which decided.
     sdpa_route: str | None = None
     hf_attn_patch: bool | None = None
@@ -261,7 +261,7 @@ class LumenConfig:
         self._resolve()
 
     def _resolve(self) -> sdpa_switches.Resolved:
-        # From the fields as they are now: main read hf_attn_patch in enable().
+        # From the fields as they are now, so changing them before enable() counts.
         return sdpa_switches.resolve(self.sdpa_route, self.hf_attn_patch)
 
     @property
@@ -1182,9 +1182,10 @@ class LumenConfig:
     @classmethod
     def from_dict(cls, d: dict) -> LumenConfig:
         """Build from a plain dict (e.g. YAML / JSON config)."""
-        removed = {name: name for name in sdpa_switches.REMOVED_FIELDS}
-        if any(name in d for name in removed):
-            raise ValueError(sdpa_switches.removed_message(d, removed))
+        if any(name in d for name in sdpa_switches.REMOVED_KEYS):
+            raise ValueError(
+                sdpa_switches.removed_message(d, sdpa_switches.REMOVED_KEYS)
+            )
         known = {f.name for f in fields(cls)}
         filtered = {k: v for k, v in d.items() if k in known}
         return cls(**filtered)
@@ -1195,9 +1196,10 @@ _dataclass_init = LumenConfig.__init__
 
 @functools.wraps(_dataclass_init)
 def _init(self, *args, **kwargs):
-    removed = {name: name for name in sdpa_switches.REMOVED_FIELDS}
-    if any(name in kwargs for name in removed):
-        raise TypeError(sdpa_switches.removed_message(kwargs, removed))
+    if any(name in kwargs for name in sdpa_switches.REMOVED_KEYS):
+        raise TypeError(
+            sdpa_switches.removed_message(kwargs, sdpa_switches.REMOVED_KEYS)
+        )
     _dataclass_init(self, *args, **kwargs)
 
 

@@ -15,9 +15,10 @@ Where the route comes from (``LumenConfig.sdpa_route_source``):
 * ``sdpa``: an explicit ``sdpa_route``. Together with an explicit ``hf_attn_patch``
   it must agree (``True`` is ``lumen``; ``False`` is anything else).
 * ``legacy``: an explicit ``hf_attn_patch`` (``True`` or ``False``), or a route
-  from the former dit switches (``from_dit_switches``), exactly as on main;
-  ``LUMEN_SDPA_ROUTE`` does not apply.
-* ``env``: ``LUMEN_SDPA_ROUTE``, when neither is set.
+  from the former dit switches (``from_dit_switches``). ``hf_attn_patch=True`` is
+  ``lumen``, otherwise the dit route (``torch`` if none); ``LUMEN_SDPA_ROUTE`` is
+  neither applied nor validated.
+* ``env``: ``LUMEN_SDPA_ROUTE``, when neither is set (validated only then).
 * ``default``: ``torch``.
 
 The former ``LumenConfig`` fields ``dit_sdpa_efficient`` / ``dit_sdpa_triton_forward``
@@ -47,6 +48,8 @@ SOURCE_DEFAULT = "default"
 DIT_EFFICIENT = "dit_sdpa_efficient"
 DIT_TRITON_FORWARD = "dit_sdpa_triton_forward"
 REMOVED_FIELDS = (DIT_EFFICIENT, DIT_TRITON_FORWARD)
+# constructor / from_dict key -> removed field
+REMOVED_KEYS = {name: name for name in REMOVED_FIELDS}
 # from_args attribute -> removed field
 REMOVED_ARGS = {
     "lumen_dit_sdpa_efficient": DIT_EFFICIENT,
@@ -54,7 +57,7 @@ REMOVED_ARGS = {
 }
 
 # The dit names LumenConfig's enable() summary prints for each route (it prints
-# hf_attn_patch for lumen at its own place); main printed these switch names.
+# hf_attn_patch for lumen at its own place), so the summary keeps the switch names.
 SUMMARY_NAMES = {
     "torch": (),
     "torch_efficient": (DIT_EFFICIENT,),
@@ -71,9 +74,15 @@ TRITON_FORWARD_NEEDS_EFFICIENT = (
 class LegacyRoute(str):
     """A route spelled with the former dit switches (see ``from_dit_switches``).
 
-    It counts as main's spelling: source ``legacy``, no source line, and
-    ``LUMEN_SDPA_ROUTE`` does not apply.
+    Resolved like ``hf_attn_patch``: source ``legacy``, no source line, and
+    ``LUMEN_SDPA_ROUTE`` does not apply. The marker does not survive a text round
+    trip (``str()``, JSON, YAML); the value then reads as an explicit route.
     """
+
+    def __new__(cls, value: str):
+        if value not in ROUTES:
+            raise ValueError(f"sdpa_route={value!r} is not one of {', '.join(ROUTES)}")
+        return super().__new__(cls, value)
 
 
 class Resolved(NamedTuple):
@@ -113,33 +122,42 @@ def resolve(
 ) -> Resolved:
     """The route for an explicit ``sdpa_route`` / ``hf_attn_patch`` (``None``: not given)."""
     route = normalize(sdpa_route)
-    env = env_route(environ=environ)
+    environ = os.environ if environ is None else environ
     if isinstance(route, LegacyRoute):
-        # main: hf_attn_patch installs Lumen; dit_sdpa_efficient alongside it
-        # (torch_efficient / triton_fwd) is the one combination refused here.
+        # hf_attn_patch together with the flash-off routes is refused.
         if hf_attn_patch and route != "torch":
             raise ValueError(
                 f"hf_attn_patch={hf_attn_patch!r} conflicts with "
                 f"sdpa_route={str(route)!r}"
             )
-        return Resolved("lumen" if hf_attn_patch else str(route), SOURCE_LEGACY, env)
+        resolved = "lumen" if hf_attn_patch else str(route)
+        return Resolved(resolved, SOURCE_LEGACY, _ignored(environ, resolved))
     if route is not None:
         if hf_attn_patch is not None and bool(hf_attn_patch) != (route == "lumen"):
             raise ValueError(
                 f"sdpa_route={route!r} conflicts with hf_attn_patch={hf_attn_patch!r}"
             )
-        return Resolved(route, SOURCE_SDPA, None if env in (None, route) else env)
+        return Resolved(route, SOURCE_SDPA, _ignored(environ, route))
     if hf_attn_patch is not None:
-        return Resolved("lumen" if hf_attn_patch else "torch", SOURCE_LEGACY, env)
+        resolved = "lumen" if hf_attn_patch else "torch"
+        return Resolved(resolved, SOURCE_LEGACY, _ignored(environ, resolved))
+    env = env_route(environ=environ)
     if env is not None:
         return Resolved(env, SOURCE_ENV)
     return Resolved("torch", SOURCE_DEFAULT)
 
 
+def _ignored(environ: Mapping[str, str], route: str) -> str | None:
+    """``LUMEN_SDPA_ROUTE`` as set, when it differs from ``route``; not validated."""
+    raw = (environ.get(ENV_ROUTE) or "").strip()
+    return raw if raw and raw.lower() != route else None
+
+
 def log_line(
     resolved: Resolved, sdpa_route: str | None, hf_attn_patch: bool | None
 ) -> str | None:
-    """``LumenConfig.enable()``'s source line; ``None`` when only main's spelling is in play."""
+    """``LumenConfig.enable()``'s source line; ``None`` for ``hf_attn_patch`` or the
+    dit switches alone, and for the default."""
     route, source, ignored = resolved
     if source == SOURCE_SDPA:
         tail = f"; {ENV_ROUTE}={ignored} ignored" if ignored else ""
@@ -162,7 +180,7 @@ def log_line(
 def from_dit_switches(efficient: bool, triton_forward: bool) -> LegacyRoute:
     """The ``sdpa_route`` for the former ``dit_sdpa_efficient`` / ``dit_sdpa_triton_forward`` pair.
 
-    Marked as main's spelling (``LegacyRoute``): both were given, if only as False.
+    Marked as ``LegacyRoute``: the pair counts as given, even when both are False.
     """
     if triton_forward and not efficient:
         raise ValueError(TRITON_FORWARD_NEEDS_EFFICIENT)

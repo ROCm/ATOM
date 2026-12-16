@@ -370,20 +370,35 @@ def test_empty_environment_value_is_unset(hooks, monkeypatch):
     assert _outcome(hooks) == MAIN[(None, None, None)]
 
 
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {},
-        {"hf_attn_patch": True},
-        {"hf_attn_patch": False},
-        {"sdpa_route": "torch"},
-        {"sdpa_route": "torch_efficient"},
-    ],
-)
-def test_bad_environment_value_is_refused(monkeypatch, kwargs):
+def test_bad_environment_value_is_refused_where_it_decides(monkeypatch):
     monkeypatch.setenv(sw.ENV_ROUTE, "dit")
     with pytest.raises(ValueError, match=sw.ENV_ROUTE):
-        LumenConfig(scaling="none", **kwargs)
+        LumenConfig(scaling="none")
+
+
+@pytest.mark.parametrize(
+    "kwargs, combo",
+    [
+        ({"hf_attn_patch": True}, (True, None, None)),
+        ({"hf_attn_patch": False}, (False, None, None)),
+        ({"sdpa_route": sw.from_dit_switches(True, False)}, (None, True, False)),
+        ({"sdpa_route": "torch_efficient"}, (None, True, None)),
+    ],
+)
+def test_bad_environment_value_is_not_read_where_it_does_not_apply(
+    hooks, caplog, monkeypatch, kwargs, combo
+):
+    monkeypatch.setenv(sw.ENV_ROUTE, "dit")
+    with caplog.at_level(logging.INFO, logger="atomrl.lumen.config"):
+        assert _outcome(hooks, **kwargs) == MAIN[combo]
+    assert len(_lines(caplog, f"{sw.ENV_ROUTE}=dit ignored")) == 1
+
+
+def test_legacy_route_values_are_checked():
+    with pytest.raises(ValueError):
+        sw.LegacyRoute("bogus")
+    with pytest.raises(ValueError):
+        sw.LegacyRoute("LUMEN")
 
 
 @pytest.mark.parametrize("value", sw.ROUTES)
@@ -455,11 +470,6 @@ def test_explicit_route_logs_its_source_and_mains_summary(hooks, caplog, value):
             f"{sw.ENV_ROUTE}=torch ignored (legacy hf_attn_patch=True)",
         ),
         (
-            {"hf_attn_patch": True},
-            "lumen",
-            f"{sw.ENV_ROUTE}=lumen ignored (legacy hf_attn_patch=True)",
-        ),
-        (
             {"sdpa_route": "torch_efficient"},
             "lumen",
             f"sdpa_route=torch_efficient (explicit; {sw.ENV_ROUTE}=lumen ignored)",
@@ -472,6 +482,23 @@ def test_environment_logs_its_source(hooks, caplog, monkeypatch, kwargs, env, li
     with caplog.at_level(logging.INFO, logger="atomrl.lumen.config"):
         LumenConfig(scaling="none", **kwargs).enable(torch.nn.Identity())
     assert _lines(caplog, "Lumen SDPA route") == [f"> Lumen SDPA route: {line}"]
+
+
+@pytest.mark.parametrize(
+    "kwargs, env",
+    [
+        ({"hf_attn_patch": True}, "lumen"),
+        ({"hf_attn_patch": False}, "torch"),
+        ({"sdpa_route": sw.from_dit_switches(True, True)}, "triton_fwd"),
+    ],
+)
+def test_environment_equal_to_the_legacy_route_logs_nothing(
+    hooks, caplog, monkeypatch, kwargs, env
+):
+    monkeypatch.setenv(sw.ENV_ROUTE, env)
+    with caplog.at_level(logging.INFO, logger="atomrl.lumen.config"):
+        LumenConfig(scaling="none", **kwargs).enable(torch.nn.Identity())
+    assert _lines(caplog, "Lumen SDPA route") == []
 
 
 @pytest.mark.parametrize("value", sw.ROUTES)
