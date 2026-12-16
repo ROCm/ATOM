@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-# Copyright (c) 2024-2026 ATOM Project Contributors
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The window-ring DSpark draft's per-step prep in a few launches.
 
 At small batch the released Kimi-K3.1 draft's per-step bookkeeping ran as
@@ -16,7 +16,8 @@ ahead, so their GPU time is the cost:
   write: one a layer instead of two.
 
 Integer arithmetic and a clamp: every value written is the torch chain's
-(`tests/dspark_ring_reference.py`) bit for bit (`tests/gpu/test_dspark_fused_prep.py`).
+(`tests/dspark_ring_reference.py`) bit for bit, a NaN's payload aside
+(`tests/gpu/test_dspark_fused_prep.py`).
 """
 
 from __future__ import annotations

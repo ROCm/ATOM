@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """`dspark_fused_prep` writes what the torch chains it replaced write, bit for
-bit: the block pass's ring metadata against `dspark_ring_reference`, the
-context tag write against its `index_copy_`, the K/V saturation against two
-clamps."""
+bit, a NaN's payload aside: the block pass's ring metadata against
+`dspark_ring_reference`, the context tag write against its `index_copy_`, the
+K/V saturation against two clamps (NaN where they give NaN)."""
 
 from __future__ import annotations
 
