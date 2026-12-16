@@ -1224,6 +1224,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_M3_MF_GATE_UP_SPLIT": lambda: int(
         os.getenv("ATOM_M3_MF_GATE_UP_SPLIT", "8").strip() or "8"
     ),
+    # Diagnostic: on eager calls, compare the MoE front launch's routes and shared
+    # output with production's kernels on the same rows and log the counts.
+    "ATOM_M3_MF_CHECK": lambda: _flag_env("ATOM_M3_MF_CHECK"),
     # The kernel behind the MiniMax-M3 launch-A seam (a module of
     # `atom/models/minimax_m3/launch_a_kernels`): "mf" (default), "stage_o".
     "ATOM_M3_LAUNCH_A_KERNEL": lambda: (
