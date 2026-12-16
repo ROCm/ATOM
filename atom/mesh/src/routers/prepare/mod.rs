@@ -12,12 +12,15 @@ use crate::{
     app_context::AppContext,
     protocols::{
         chat::ChatCompletionRequest,
-        common::{InputIds, StringOrArray},
+        common::{InputIds, ResponseFormat, StringOrArray},
         generate::GenerateRequest,
     },
-    routers::comm::error,
+    routers::{comm::error, render::answer_stops::answer_side},
     tokenizer::{registry::TokenizerRegistry, traits::Tokenizer},
 };
+
+/// The characters a chat's stops read on its answer hold together, at most.
+const MAX_STOP_CHARS: usize = 1024;
 
 pub(crate) mod capabilities;
 pub(crate) mod chat_render;
@@ -215,7 +218,8 @@ pub fn prepare_chat_with(
     );
 
     let request_id = format!("chatcmpl-{}", Uuid::new_v4());
-    let payload = build_chat_payload(
+    let prompt_tokens = token_ids.len() as u32;
+    let mut payload = build_chat_payload(
         request_id.clone(),
         &req,
         &body_ref,
@@ -224,6 +228,33 @@ pub fn prepare_chat_with(
         tool_constraints,
         structured_output,
     );
+
+    // Where the worker returns all it generated (ATOM's), the stops the answer can show are
+    // read on it (`render::answer_stops`), not matched by the engine over the reasoning too.
+    // With a JSON response format they stay with the worker, whose grammar refuses them, as
+    // ATOM's HTTP chat refuses a schema with stops.
+    // shortcut: under ATOM_TOOL_CALL_GRAMMAR (default off) the worker then builds the tool
+    // grammar ATOM's HTTP chat leaves off for a chat with stops; tell it of them if that changes.
+    let json_output = matches!(
+        req.response_format,
+        Some(ResponseFormat::JsonObject | ResponseFormat::JsonSchema { .. })
+    );
+    let mut answer_stops = Vec::new();
+    let stop = payload.stop.stop.as_ref();
+    if let (false, false, Some(stop)) = (dialect.cut_at_stops, json_output, stop) {
+        let stops = match stop {
+            StringOrArray::String(s) => std::slice::from_ref(s),
+            StringOrArray::Array(v) => v.as_slice(),
+        };
+        // As ATOM's HTTP chat caps them (`MAX_STOP_CHARS`): each token is read against them.
+        if stops.iter().map(|s| s.chars().count()).sum::<usize>() > MAX_STOP_CHARS {
+            let message = format!("stop strings are at most {MAX_STOP_CHARS} characters together");
+            return Err(error::bad_request("invalid_request", message));
+        }
+        let (answer, engine) = answer_side(stops, &*tokenizer);
+        answer_stops = answer;
+        payload.stop.stop = (!engine.is_empty()).then_some(StringOrArray::Array(engine));
+    }
 
     let created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -248,6 +279,8 @@ pub fn prepare_chat_with(
             .or_else(|| dialect.reasoning.parser_name.clone()),
         prompt_opener,
         dialect,
+        answer_stops,
+        prompt_tokens,
     };
 
     Ok((payload, ctx))
@@ -311,6 +344,8 @@ pub fn prepare_generate(
         configured_reasoning_parser: components.configured_reasoning_parser.clone(),
         prompt_opener: None,
         dialect,
+        answer_stops: Vec::new(),
+        prompt_tokens: 0,
     };
 
     Ok((payload, ctx))

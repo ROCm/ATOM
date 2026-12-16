@@ -27,6 +27,7 @@ use crate::{
             tool_constraints::{generate_tool_call_id, get_history_tool_calls_count},
         },
         render::{
+            answer_stops::AnswerStops,
             atom_usage::{self, AtomUsage},
             chat_reading::{read_piece, uses_json_schema},
             logprob_conversion::token_logprobs_to_chat,
@@ -151,6 +152,7 @@ async fn run_chat_stream(
     let mut has_tool_call = false;
 
     let mut stop_decoder = ctx.stop_decoder;
+    let mut answer = AnswerStops::new(&ctx.answer_stops);
 
     let mut reasoning_parser: Option<Arc<tokio::sync::Mutex<Box<dyn ReasoningParser>>>> = None;
     let mut tool_parser: Option<Arc<tokio::sync::Mutex<Box<dyn ToolParser>>>> = None;
@@ -211,6 +213,17 @@ async fn run_chat_stream(
                     )
                     .await;
                     if let Some(c) = reasoning_chunk {
+                        // A stop does not span the reasoning: held answer text goes first.
+                        let held = answer.flush();
+                        if !held.is_empty() {
+                            let chunk = ChatCompletionStreamResponse::builder(request_id, model)
+                                .created(created)
+                                .add_choice_content(INDEX, "assistant", held)
+                                .maybe_system_fingerprint(system_fingerprint.clone())
+                                .build();
+                            format_sse_chunk_into(&mut sse_buffer, &chunk, null_usage);
+                            send_bytes(tx, &sse_buffer, "content chunk")?;
+                        }
                         format_sse_chunk_into(&mut sse_buffer, &c, null_usage);
                         send_bytes(tx, &sse_buffer, "reasoning chunk")?;
                     }
@@ -228,6 +241,7 @@ async fn run_chat_stream(
                     && (tool_parser_available || used_json_schema)
                 {
                     let tool_chunks = if is_specific_function {
+                        answer.end(); // the whole answer is the call: no stop is read in it
                         process_specific_function_stream(
                             &delta,
                             &mut has_tool_call,
@@ -252,6 +266,7 @@ async fn run_chat_stream(
                             system_fingerprint.as_deref(),
                             history_tool_calls_count,
                             used_json_schema,
+                            &mut answer,
                         )
                         .await
                     };
@@ -260,9 +275,15 @@ async fn run_chat_stream(
                         format_sse_chunk_into(&mut sse_buffer, &c, null_usage);
                         send_bytes(tx, &sse_buffer, "tool call chunk")?;
                     }
+                    if answer.matched.is_some() {
+                        break; // ended at a stop: dropping the stream aborts the call
+                    }
                     continue;
                 }
 
+                if !in_reasoning {
+                    delta = answer.feed(&delta);
+                }
                 if !delta.is_empty() {
                     let chat_logprobs = logprobs
                         .as_ref()
@@ -275,6 +296,9 @@ async fn run_chat_stream(
                     format_sse_chunk_into(&mut sse_buffer, &content_chunk, null_usage);
                     send_bytes(tx, &sse_buffer, "content chunk")?;
                 }
+                if answer.matched.is_some() {
+                    break; // ended at a stop: dropping the stream aborts the call
+                }
             }
             TokenChunk::Complete {
                 finish_reason,
@@ -283,7 +307,13 @@ async fn run_chat_stream(
                 meta,
                 ..
             } => {
-                if let SequenceDecoderOutput::Text(text) = stop_decoder.flush() {
+                let flushed = match stop_decoder.flush() {
+                    SequenceDecoderOutput::Text(text) => answer.feed(&text),
+                    _ => String::new(),
+                };
+                // The answer has ended: what was held could begin no stop.
+                {
+                    let text = flushed + &answer.flush();
                     if !text.is_empty() {
                         let chunk = ChatCompletionStreamResponse::builder(request_id, model)
                             .created(created)
@@ -310,7 +340,19 @@ async fn run_chat_stream(
         }
     }
 
-    if let Some(parser) = &tool_parser {
+    // Ended at a stop before the engine did: the call is aborted when the stream drops.
+    let stopped = answer.matched.is_some();
+    let cut = stopped && finish_reason_str.is_none();
+    if let Some(stop) = answer.matched.take() {
+        finish_reason_str = Some("stop".to_string());
+        matched_stop_value = Some(Value::String(stop));
+        if cut {
+            prompt_tokens = ctx.prompt_tokens;
+        }
+    }
+
+    // After a stop no call went out (stops end where one begins): none has args left.
+    if let Some(parser) = tool_parser.as_ref().filter(|_| !stopped) {
         let guard = parser.lock().await;
         if let Some(unstreamed) = guard.get_unstreamed_tool_args() {
             for item in unstreamed {
@@ -381,7 +423,9 @@ async fn run_chat_stream(
             .map_err(|_| "send usage".to_string())?;
     }
 
-    stream.mark_completed();
+    if !cut {
+        stream.mark_completed();
+    }
 
     MeshMetrics::record_streaming_metrics(StreamingMetricsParams {
         router_type: metrics_labels::ROUTER_GRPC,
@@ -539,6 +583,7 @@ async fn process_tool_calls_stream(
     system_fingerprint: Option<&str>,
     history_tool_calls_count: usize,
     use_json_parser: bool,
+    answer: &mut AnswerStops,
 ) -> Vec<ChatCompletionStreamResponse> {
     let mut chunks = Vec::new();
     if tool_parser.is_none() {
@@ -564,6 +609,11 @@ async fn process_tool_calls_stream(
     let mut parser = parser_arc.lock().await;
     match parser.parse_incremental(delta, tools).await {
         Ok(StreamingParseResult { normal_text, calls }) => {
+            // The answer's text through the stops; a call is read past none of them.
+            let mut normal_text = answer.feed(&normal_text);
+            if !calls.is_empty() {
+                normal_text += &answer.end();
+            }
             if !normal_text.is_empty() {
                 chunks.push(
                     ChatCompletionStreamResponse::builder(request_id, model)
@@ -572,6 +622,9 @@ async fn process_tool_calls_stream(
                         .maybe_system_fingerprint(system_fingerprint.map(|s| s.to_string()))
                         .build(),
                 );
+            }
+            if answer.matched.is_some() {
+                return chunks; // what followed the stop, a call included, is not sent
             }
             for item in calls {
                 *has_tool_call = true;

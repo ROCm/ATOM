@@ -83,8 +83,12 @@ the bottleneck.
   servicer (#3673) and `TokenBridge` call one implementation.
 * **Output read as the OpenAI server reads it** (`ModelProfile::bridge`, its
   `ReplyDialect`).
-  Stop strings go to the engine, which ends the output where their ids
-  match; the text is not cut at them again. The
+  A chat's stop strings are read on the answer's text before its first tool
+  call, never in the reasoning, and cut off with what follows
+  (`render::answer_stops`), as the OpenAI server reads them; a stop holding
+  a special token, a chat's with a JSON response format (refused, as there)
+  and a completion's go to the engine, which ends the output where their
+  ids match, and the text is not cut at them again. The
   model's end-of-sequence ids are left out of the text (the tiktoken
   decoder ignores `skip_special_tokens`).
 * **One model.** The router loads the model's tokenizer (`--model-path` is
@@ -236,11 +240,8 @@ every endpoint, GSM8K, and a concurrency sweep.
   not.
 * `/v1/completions` requires `model` in the body, as the mesh's typed
   request does.
-* A chat's stop strings end the output where their ids match, in the
-  reasoning too, and stay in the text; the OpenAI server (Chat Completions,
-  Messages, Responses) matches them on the answer's text before its first
-  tool call, and cuts them off (a stop holding a special token still goes to
-  the engine).
+* A non-streamed chat whose answer reaches a stop runs to the engine's own
+  end before the router cuts it; the OpenAI server aborts it at the stop.
 * DeepSeek V3.2 / V4 render a history tool call's arguments as the JSON
   string their checkpoints' encoders take, on both sides: ATOM's adapter for
   these encoders (`preserve_tool_call_arguments`) hands them over undecoded.

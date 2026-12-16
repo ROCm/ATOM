@@ -27,6 +27,7 @@ use crate::{
             },
         },
         render::{
+            answer_stops::AnswerStops,
             atom_usage::{self, AtomUsage},
             chat_reading::{read_piece, uses_json_schema},
             logprob_conversion::token_logprobs_to_chat,
@@ -140,6 +141,7 @@ async fn aggregate(
             ctx.prompt_opener.as_deref(),
             &ctx.dialect,
             literal_answer,
+            &ctx.answer_stops,
         )
         .await;
         match res {
@@ -201,6 +203,7 @@ async fn process_choice(
     prompt_opener: Option<&str>,
     dialect: &ReplyDialect,
     literal_answer: bool,
+    answer_stops: &[String],
 ) -> Result<ChatChoice, String> {
     let (token_ids, finish_reason, matched_stop, logprobs) = match complete {
         TokenChunk::Complete {
@@ -266,11 +269,37 @@ async fn process_choice(
         &chat_request.tool_choice,
         Some(ToolChoice::Value(ToolChoiceValue::None))
     );
+    let tools_read = tool_choice_enabled && chat_request.tools.is_some();
+    let used_json_schema = uses_json_schema(&chat_request.tool_choice, dialect.forced_tool_choice);
 
-    if tool_choice_enabled && chat_request.tools.is_some() {
-        let used_json_schema =
-            uses_json_schema(&chat_request.tool_choice, dialect.forced_tool_choice);
+    // The answer through the stops, as the streamed reply reads it (`answer_stops`): cut
+    // before the first, unless a tool call began before it ends, where stops end.
+    // shortcut: the engine runs to its own end and the whole reply is cut here, where ATOM's
+    // HTTP chat aborts a non-streamed one at the stop (`answer_stop_check`); watch the tokens
+    // as they arrive if replies running past their stop cost too much.
+    let mut answer_stop = None;
+    if !answer_stops.is_empty() && !(tools_read && used_json_schema) {
+        let mut answer = AnswerStops::new(answer_stops);
+        let cut = answer.feed(&processed_text) + &answer.flush();
+        if let Some(stop) = answer.matched {
+            let reach = &processed_text[..cut.len() + stop.len()];
+            let past_call = tools_read
+                && tool_available
+                && starts_tool_call(
+                    tool_parser_factory,
+                    configured_tool_parser,
+                    &chat_request.model,
+                    reach,
+                )
+                .await;
+            if !past_call {
+                processed_text = cut;
+                answer_stop = Some(stop);
+            }
+        }
+    }
 
+    if tools_read {
         if used_json_schema {
             (tool_calls, processed_text) = parse_json_schema_response(
                 &processed_text,
@@ -293,7 +322,10 @@ async fn process_choice(
         }
     }
 
-    let finish_reason_str = finish_reason_to_str(finish_reason);
+    let finish_reason_str = match answer_stop {
+        Some(_) => "stop",
+        None => finish_reason_to_str(finish_reason),
+    };
     // A reply that called a tool and stopped ends in `tool_calls`; one cut at
     // its length keeps `length`, as the streamed reply does.
     let final_finish_reason = if tool_calls.is_some() && finish_reason_str == "stop" {
@@ -302,9 +334,11 @@ async fn process_choice(
         finish_reason_str
     };
 
-    let matched_stop_value = matched_stop.as_ref().map(|ms| match ms {
-        MatchedStop::Str(s) => Value::String(s.clone()),
-        MatchedStop::TokenId(t) => Value::Number(serde_json::Number::from(*t)),
+    let matched_stop_value = answer_stop.map(Value::String).or_else(|| {
+        matched_stop.as_ref().map(|ms| match ms {
+            MatchedStop::Str(s) => Value::String(s.clone()),
+            MatchedStop::TokenId(t) => Value::Number(serde_json::Number::from(*t)),
+        })
     });
 
     let chat_logprobs = logprobs.map(|lp| token_logprobs_to_chat(lp, tokenizer));
@@ -402,6 +436,21 @@ async fn split_reasoning(
         normal.trim().to_string(),
         reasoning.to_string(),
     ))
+}
+
+/// Does `text` hold the start of a tool call, as the tool parser reads it?
+async fn starts_tool_call(
+    factory: Option<&ToolParserFactory>,
+    configured: Option<&str>,
+    model: &str,
+    text: &str,
+) -> bool {
+    let Some(factory) = factory else {
+        return false;
+    };
+    let pooled = get_tool_parser(factory, configured, model);
+    let parser = pooled.lock().await;
+    parser.has_tool_markers(text)
 }
 
 async fn parse_tool_calls(

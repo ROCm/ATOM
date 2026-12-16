@@ -118,9 +118,9 @@ impl ModelProfile {
 }
 
 /// How ATOM's servers read a reply, the bridge's and its gRPC workers' alike: no stop cut
-/// (ATOM ends where a stop's ids match and returns it all; its HTTP chat instead reads
-/// stops on the answer and cuts there), special tokens skipped and end-of-sequence ids
-/// hidden, shaped as its HTTP chat shapes it.
+/// by the decoder (ATOM ends where a stop's ids match and returns it all; a chat's stops
+/// are read on its answer instead, as its HTTP chat reads them, `render::answer_stops`),
+/// special tokens skipped and end-of-sequence ids hidden, shaped as its HTTP chat shapes it.
 fn atom_servers(end_token_ids: Vec<u32>, reasoning: ReasoningSpec) -> ReplyDialect {
     ReplyDialect {
         end_token_ids,

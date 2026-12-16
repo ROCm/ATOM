@@ -52,6 +52,10 @@ pub struct ResponseContext {
     pub started: Instant,
     /// How the reply is read and shaped, its model's profile's.
     pub dialect: Arc<ReplyDialect>,
+    /// A chat's stops the router reads on the answer instead of the engine
+    /// (`render::answer_stops`), and its prompt's length, for the usage of a reply they end.
+    pub answer_stops: Vec<String>,
+    pub prompt_tokens: u32,
 }
 
 impl ResponseContext {
