@@ -51,6 +51,7 @@ def _layer(**over):
     layer = SimpleNamespace(
         rotary_emb=rope,
         qrep_enabled=True,
+        kv_cache_dtype="fp8",
         kv_shuffled=False,
         use_seg_mla=False,
         qk_nope_head_dim=P,
@@ -76,11 +77,21 @@ def _layer(**over):
         ({"use_seg_mla": True}, False),
         ({"qk_rope_head_dim": 48}, False),
         ({"qk_rope_head_dim": 1}, False),
+        ({"kv_cache_dtype": "auto"}, False),
+        ("no_bf16_absorb", False),
+        ("fp4_bmm", False),
     ],
 )
-def test_selected_only_for_a_supported_nope_qrep_layer(monkeypatch, change, selected):
+def test_selected_only_for_a_supported_nope_qrep_layer(
+    kernel, monkeypatch, change, selected
+):
     monkeypatch.setenv("ATOM_MLA_KV_SHUFFLED", "0")
-    writer = W.select_decode_q_writer(_layer(**change))
+    monkeypatch.setenv(
+        "ATOM_MLA_ABSORB_BF16", "0" if change == "no_bf16_absorb" else "1"
+    )
+    monkeypatch.setenv("ATOM_USE_TRITON_MXFP4_BMM", "1" if change == "fp4_bmm" else "0")
+    layer = _layer(**change) if isinstance(change, dict) else _layer()
+    writer = W.select_decode_q_writer(layer)
     assert isinstance(writer, W.NopeQTail) == selected
 
 

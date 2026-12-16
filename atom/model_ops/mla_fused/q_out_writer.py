@@ -210,6 +210,13 @@ class NopeQTail:
 
     _logged = False
 
+    def __init__(self):
+        from aiter.ops.triton.fusions.fused_bf16_bmm_cat_quant_pad_mla import (
+            fused_bf16_bmm_rope_cat_quant_pad_cache_mla,
+        )
+
+        self._op = fused_bf16_bmm_rope_cat_quant_pad_cache_mla
+
     @staticmethod
     def eligible(layer, q, positions, kv_cache, attn_metadata, use_qrep) -> bool:
         return (
@@ -236,10 +243,6 @@ class NopeQTail:
     ):
         if not self.eligible(layer, q, positions, kv_cache, attn_metadata, use_qrep):
             return None
-        from aiter.ops.triton.fusions.fused_bf16_bmm_cat_quant_pad_mla import (
-            fused_bf16_bmm_rope_cat_quant_pad_cache_mla,
-        )
-
         if not NopeQTail._logged:
             NopeQTail._logged = True
             logger.info("MLA decode q tail: q_out and the KV rows in one kernel")
@@ -252,7 +255,7 @@ class NopeQTail:
             dtype=attn_metadata.dtype_q,
             device=q.device,
         )
-        fused_bf16_bmm_rope_cat_quant_pad_cache_mla(
+        self._op(
             q_nope.transpose(0, 1),
             layer.W_K_qrep.transpose(1, 2),
             q_pe,
@@ -278,6 +281,11 @@ def select_decode_q_writer(layer):
     if (
         layer.qrep_enabled
         and isinstance(layer.rotary_emb, NoPositionalRotaryEmbedding)
+        # The fixed half of `MLAAttention._absorb_into_q_out`: a BF16 absorb
+        # into an FP8 q_out over an FP8 cache.
+        and envs.ATOM_MLA_ABSORB_BF16
+        and not envs.ATOM_USE_TRITON_MXFP4_BMM
+        and layer.kv_cache_dtype == "fp8"
         and not layer.kv_shuffled
         and not layer.use_seg_mla
         # AITER's op takes a power-of-two rope width of at least 2.
