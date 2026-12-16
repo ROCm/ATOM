@@ -141,11 +141,10 @@ def _accum_sc(acc: dict[str, float], sc_stats: dict[str, float]) -> None:
 # force_on_policy_ratio what the skipped old-log-prob pass would report, the
 # in-loss importance weights, and the response positions those weights found
 # unreported (their share, and the mean log-prob filled in, which is ~0 for a
-# token that really was certain); with a reference policy its KL; and with
-# mask_nonfinite_rollout_logprobs the response tokens dropped for a non-finite
-# rollout log-prob. Returned as pairs because the controller averages each key
-# over workers, which keeps sum / count exact.
-_ROW_STAT_NAMES = ("tmpe", "ent", "ris", "refkl", "unrep", "unreplp", "nflp")
+# token that really was certain); with a reference policy its KL. Returned as
+# pairs because the controller averages each key over workers, which keeps
+# sum / count exact.
+_ROW_STAT_NAMES = ("tmpe", "ent", "ris", "refkl", "unrep", "unreplp")
 _ON_POLICY_STATS = tuple(f"{n}_{p}" for n in _ROW_STAT_NAMES for p in ("sum", "tok"))
 
 
@@ -668,20 +667,6 @@ class MegatronBaseEngine(BaseEngine):
         ris = ris[..., :Le] if ris is not None else None
         ref_lp = ref_lp0[..., :Le] if ref_lp0 is not None else None
         rlp = rlp0[..., :Le] if rlp0 is not None else None
-        n_nonfinite = n_resp = 0.0
-        if rlp is not None and self._engine_flag("mask_nonfinite_rollout_logprobs"):
-            # A NaN survives rollout_is_weights' clamp and its multiply by the
-            # mask, so one such token would make the row's loss, and the update,
-            # NaN: drop the token and give it a finite stand-in.
-            bad = ~torch.isfinite(rlp)
-            resp = (
-                mask if mask is not None else torch.ones_like(rlp, dtype=torch.float32)
-            )
-            n_resp = float(resp.sum())
-            if bool(bad.any()):
-                n_nonfinite = float((bad.float() * resp).sum())
-                mask = resp * (~bad).float()
-                rlp = torch.where(bad, old_lp.detach().to(rlp.dtype), rlp)
         rlp_reported = rlp
         unreported = None
         if force_on_policy and in_loss_is and rlp is not None and q_head0 is None:
@@ -808,9 +793,6 @@ class MegatronBaseEngine(BaseEngine):
                     ent = token_ent[..., :Le].to(dev).float()
                     stats["ent_sum"] = float((ent * mask).sum())
                     stats["ent_tok"] = tok
-                if n_resp:
-                    stats["nflp_sum"] = n_nonfinite
-                    stats["nflp_tok"] = n_resp
         return loss, stats
 
     def _engine_flag(self, name: str) -> bool:
@@ -829,10 +811,7 @@ class MegatronBaseEngine(BaseEngine):
     # ---- gradient buffers released between updates ----
     def _grad_buffer_tensors(self) -> list:
         ddp = self._ddp
-        bufs = list(getattr(ddp, "buffers", None) or []) + list(
-            getattr(ddp, "expert_parallel_buffers", None) or []
-        )
-        return [b.grad_data for b in bufs if getattr(b, "grad_data", None) is not None]
+        return [b.grad_data for b in (*ddp.buffers, *ddp.expert_parallel_buffers)]
 
     def release_grad_buffers(self) -> None:
         """Give the DDP gradient buffers' memory back between updates
@@ -1292,6 +1271,7 @@ class MegatronBaseEngine(BaseEngine):
             "num_tokens": token_accum,
             "lr": lr,
             "grad_norm": grad_norm,
+            **self._skip_metrics(),
         }
 
     def _nan_scan(self, losses) -> None:
@@ -1351,7 +1331,7 @@ class MegatronBaseEngine(BaseEngine):
 
         finalize_model_grads([self._ddp])
         update_successful, grad_norm, _num_zeros = self._step_optimizer()
-        if not update_successful:
+        if not update_successful and not self._update_skipped:
             logger.warning("optimizer.step reported update_successful=False")
         return float(grad_norm) if grad_norm is not None else 0.0
 
@@ -1359,12 +1339,6 @@ class MegatronBaseEngine(BaseEngine):
         """Whether every rank's gradients are finite: the DDP gradient buffers
         after the reduce, before the optimizer copies them into its main grads."""
         grads = self._grad_buffer_tensors()
-        if not grads and getattr(self, "module", None) is not None:
-            for p in self.module.parameters():
-                g = getattr(p, "main_grad", None)
-                g = p.grad if g is None else g
-                if g is not None:
-                    grads.append(g)
         bad = any(not bool(torch.isfinite(g).all()) for g in grads)
         dev = grads[0].device if grads else torch.device("cpu")
         flag = torch.tensor(float(bad), device=dev)

@@ -562,9 +562,11 @@ class MegatronNativeEngine(MegatronBaseEngine):
             recompute_kwargs["recompute_num_layers"] = int(
                 ec.get("recompute_num_layers") or 1
             )
-        # Fused kernels for the same arithmetic, as NeMo-RL's Megatron defaults set
-        # them: TE's fused RoPE and Megatron's fused SwiGLU. Off unless asked, so a
-        # run that does not set them builds the config it did before.
+        # Fused kernels, as NeMo-RL's Megatron defaults set them: TE's fused RoPE
+        # and Megatron's fused SwiGLU. Their rounding can differ from the unfused
+        # path (on ROCm apex runs fused RoPE on AITER at lower precision). Off
+        # unless asked, so a run that does not set them builds the config it did
+        # before.
         fusion_kwargs: dict = {
             key: True
             for key in ("apply_rope_fusion", "bias_activation_fusion")
@@ -2411,7 +2413,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
         self._nan_scan(losses)
         update_successful, grad_norm, _ = self._step_optimizer()
         _mem_diag_end("update+optstep")
-        if not update_successful:
+        if not update_successful and not self._update_skipped:
             logger.warning("PP optimizer.step reported update_successful=False")
         lr = self._sched_step()
         gn = float(grad_norm) if grad_norm is not None else 0.0

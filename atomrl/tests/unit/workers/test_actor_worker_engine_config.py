@@ -750,7 +750,11 @@ def test_native_initialization_and_grad_lifetime(
     grads = torch.ones(4)
 
     def ddp(**kwargs):
-        return SimpleNamespace(buffers=[SimpleNamespace(grad_data=grads)], **kwargs)
+        return SimpleNamespace(
+            buffers=[SimpleNamespace(grad_data=grads)],
+            expert_parallel_buffers=[],
+            **kwargs,
+        )
 
     core(
         ".distributed",

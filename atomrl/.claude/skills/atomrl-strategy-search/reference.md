@@ -10,7 +10,7 @@ against the code before relying on it after an upgrade.
 |---|---|---|
 | `algorithm.force_on_policy_ratio` | false | Old log-probs from the training forward, one forward less. Megatron native only; works with rollout IS (`token` / `sequence`, weights formed in the loss), refused with `rollout_is_batch_normalize`, rollout RS and `bypass_mode`. Use it only where the reference does |
 | `algorithm.grpo.kl_coeff`, `algorithm.kl_penalty` | 0, `kl` | KL to the initial model; `k3` is NeMo-RL's. Adds a reference forward per step |
-| `controller.ray.ref_in_actor` | false | Reference forward through the actors' own model with the initial weights swapped in, on the GPU; no reference workers |
+| `controller.ray.ref_in_actor` | false | Reference forward through the actors' own model with the initial weights swapped in, held on the GPU (or in pinned host memory with `policy.training.megatron_cfg.reference_weights_on_cpu`); no reference workers |
 | `algorithm.adv_estimator` | from `algorithm.name` | `grpo_leave_one_out` is NeMo-RL's GRPO advantage |
 | `policy.training.megatron_cfg.moe_permute_fusion` | false | Fused MoE permute / sort / unpermute (NeMo-RL's default); MoE training about 9% faster |
 | `megatron_cfg.{tensor,pipeline,context,expert}_model_parallel_size` | 1 | No VPP. A MoE with TP > 1 turns sequence parallel on. EP ranks are consecutive, so EP stays inside a node |
@@ -29,8 +29,7 @@ misspelled key under `engine_kwargs` is dropped silently.
 
 For `megatron_native`, set `policy.training.megatron_cfg.grad_reduce_in_fp32`
 (default `true`) and `overlap_grad_reduce` (default `false`) in YAML.
-Only the native engine supports gradient reduction overlap. Its engine option
-`overlap_param_gather` also enables gradient reduction overlap.
+Only the native engine supports gradient reduction overlap.
 
 ## Reading A Step
 

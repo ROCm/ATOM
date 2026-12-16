@@ -303,14 +303,9 @@ _ON_POLICY_ROW = {
 }
 
 
-def _grpo_row_loss(
-    tensors, token_lp, *, force, token_ent=None, in_loss_is=None, engine=None, **cfg
-):
+def _grpo_row_loss(tensors, token_lp, *, force, token_ent=None, in_loss_is=None, **cfg):
     cfg = {"force_on_policy_ratio": force, "clip_ratio_high": 0.2, **cfg}
-    if engine is None:
-        engine = object.__new__(MegatronBaseEngine)
-        engine.engine_config = {}
-    return engine._row_policy_loss(
+    return object.__new__(MegatronBaseEngine)._row_policy_loss(
         tensors,
         r=0,
         start=2,
@@ -484,9 +479,7 @@ def test_dapo_reduces_the_reference_kl_as_its_policy_loss() -> None:
     cfg = {"kl_coeff": 0.01, "kl_penalty": "k3"}
 
     def dapo_loss(mode):
-        engine = object.__new__(MegatronBaseEngine)
-        engine.engine_config = {}
-        loss, _ = engine._row_policy_loss(
+        loss, _ = object.__new__(MegatronBaseEngine)._row_policy_loss(
             row,
             r=0,
             start=2,
@@ -689,6 +682,26 @@ def test_a_nonfinite_gradient_skips_the_update_and_holds_the_schedule() -> None:
     assert engine._nonfinite_updates_skipped == 2
 
 
+def test_a_skipped_update_is_not_reported_as_a_failed_step(monkeypatch, caplog):
+    monkeypatch.setitem(
+        sys.modules,
+        "megatron.core.distributed",
+        SimpleNamespace(finalize_model_grads=lambda ddps: None),
+    )
+    engine, _, _ = _stepping_engine(True, torch.tensor([float("nan")]))
+    with caplog.at_level("WARNING"):
+        assert math.isnan(engine._optimizer_step())
+    assert "update skipped" in caplog.text
+    assert "update_successful=False" not in caplog.text
+
+    caplog.clear()
+    engine.optimizer.step = lambda: (False, 0.5, 0)
+    engine._ddp.buffers[0].grad_data = torch.tensor([0.5])
+    with caplog.at_level("WARNING"):
+        engine._optimizer_step()
+    assert "update_successful=False" in caplog.text
+
+
 def _distributed_gradient_guard(rank, init_method):
     from datetime import timedelta
 
@@ -734,7 +747,7 @@ def test_without_the_option_a_nonfinite_gradient_is_applied() -> None:
 
 
 @pytest.mark.parametrize("last", [True, False])
-def test_the_pipeline_update_steps_through_the_guard(monkeypatch, last):
+def test_the_pipeline_update_steps_through_the_guard(monkeypatch, caplog, last):
     grad = torch.zeros(1)
     base, steps, sched = _stepping_engine(True, grad)
     engine = object.__new__(MegatronNativeEngine)
@@ -766,7 +779,9 @@ def test_the_pipeline_update_steps_through_the_guard(monkeypatch, last):
     batch = SimpleNamespace(
         batch_size=1, meta={}, tensors={"input_ids": torch.ones(1, 2)}
     )
-    assert engine._pp_update_policy(batch)["nonfinite_update_skipped"] == 1.0
+    with caplog.at_level("WARNING"):
+        assert engine._pp_update_policy(batch)["nonfinite_update_skipped"] == 1.0
+    assert "update_successful=False" not in caplog.text
     assert (steps, sched) == ([], [])
     assert engine._pp_update_policy(batch)["nonfinite_update_skipped"] == 0.0
     assert (steps, sched) == ([1], [1])
@@ -923,81 +938,6 @@ def test_row_policy_loss_still_needs_old_log_probs_without_the_flag() -> None:
     assert _grpo_row_loss(
         _ON_POLICY_ROW, _TRAIN_LP.clone().requires_grad_(True), force=False
     ) == (None, None)
-
-
-# Two of the three response tokens carry a non-finite rollout log-prob.
-_NONFINITE_ROW = {
-    **_ON_POLICY_ROW,
-    "rollout_log_probs": torch.tensor(
-        [[0.0, 0.0, -0.9, float("nan"), -0.2, float("-inf")]]
-    ),
-}
-
-
-def _masking_engine(on: bool):
-    engine = object.__new__(MegatronBaseEngine)
-    engine.engine_config = {"mask_nonfinite_rollout_logprobs": on}
-    return engine
-
-
-def test_a_nan_rollout_log_prob_makes_the_row_loss_nan_without_the_option() -> None:
-    loss, _ = _grpo_row_loss(
-        _NONFINITE_ROW,
-        _TRAIN_LP.clone().requires_grad_(True),
-        force=True,
-        in_loss_is=_IN_LOSS_IS,
-        engine=_masking_engine(False),
-    )
-    assert torch.isnan(loss)
-
-
-def test_nonfinite_rollout_log_probs_are_dropped_from_the_row_and_counted() -> None:
-    """The loss, its gradient, the importance weight and token_mult_prob_error
-    are those of the row with only its finite response token."""
-    lp = _TRAIN_LP.clone().requires_grad_(True)
-    loss, stats = _grpo_row_loss(
-        _NONFINITE_ROW,
-        lp,
-        force=True,
-        in_loss_is=_IN_LOSS_IS,
-        engine=_masking_engine(True),
-    )
-    loss.backward()
-
-    only = {**_ON_POLICY_ROW, "response_mask": torch.tensor([[0, 0, 0, 0, 1, 0]])}
-    ref_lp = _TRAIN_LP.clone().requires_grad_(True)
-    ref_loss, ref_stats = _grpo_row_loss(
-        only, ref_lp, force=True, in_loss_is=_IN_LOSS_IS
-    )
-    ref_loss.backward()
-
-    assert torch.isfinite(loss)
-    assert torch.equal(loss.detach(), ref_loss.detach())
-    assert torch.equal(lp.grad, ref_lp.grad)
-    assert (stats["nflp_sum"], stats["nflp_tok"]) == (2.0, 3.0)
-    for key in ("ris", "tmpe"):
-        assert stats[f"{key}_tok"] == ref_stats[f"{key}_tok"] == 1.0
-        assert stats[f"{key}_sum"] == pytest.approx(ref_stats[f"{key}_sum"], rel=1e-6)
-
-
-def test_finite_rollout_log_probs_are_counted_but_left_alone() -> None:
-    lp = _TRAIN_LP.clone().requires_grad_(True)
-    loss, stats = _grpo_row_loss(
-        _ON_POLICY_ROW,
-        lp,
-        force=True,
-        in_loss_is=_IN_LOSS_IS,
-        engine=_masking_engine(True),
-    )
-    plain, plain_stats = _grpo_row_loss(
-        _ON_POLICY_ROW,
-        _TRAIN_LP.clone().requires_grad_(True),
-        force=True,
-        in_loss_is=_IN_LOSS_IS,
-    )
-    assert torch.equal(loss.detach(), plain.detach())
-    assert (stats["nflp_sum"], stats["nflp_tok"]) == (0.0, 3.0)
-    assert plain_stats["nflp_tok"] == 0.0
 
 
 def test_native_pp_grpo_passes_sequence_normalization_under_dp_cp(
@@ -1473,3 +1413,22 @@ def test_dense_optimizer_checks_expert_grads_and_restores_both_buffers(monkeypat
     assert engine._optimizer_step() == 0.5
     engine._sched_step()
     assert (len(reduced), steps, sched) == (2, [1], [1])
+
+
+def test_drop_rope_tables_empties_megatrons_rope_cache(monkeypatch):
+    rope_mod = pytest.importorskip(
+        "megatron.core.models.common.embeddings.rotary_pos_embedding"
+    )
+    from atomrl.engine.training.megatron_base_engine import drop_rope_tables
+
+    rope = rope_mod.RotaryEmbedding(
+        kv_channels=8, rotary_percent=1.0, use_cpu_initialization=True
+    )
+    # The real table moves to the GPU on first use; the cache is what is tested.
+    monkeypatch.setattr(rope, "get_emb", lambda n, offset=0: torch.zeros(n, 1, 1, 8))
+    for n in (4, 8):
+        rope(n)
+    info = rope_mod.RotaryEmbedding.forward.cache_info
+    assert info().currsize >= 2
+    drop_rope_tables()
+    assert info().currsize == 0

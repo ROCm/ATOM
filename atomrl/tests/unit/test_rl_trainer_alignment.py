@@ -881,21 +881,32 @@ def test_native_masks_bad_rollout_before_is_and_token_count(mode, backend) -> No
         old = rollout
     elif mode == "force":
         old = None
+    kept, old_lp, rollout_lp, metrics = trainer._mask_nonfinite_rollout_logprobs(
+        mask, old, rollout
+    )
+    assert mask.tolist() == [[0, 1, 1, 1]]  # the caller's mask is not changed
+    assert kept.tolist() == [[0, 1, 0, 1]]
+    assert torch.isfinite(rollout_lp).all()
+    assert metrics == {
+        "rollout_corr/nonfinite_rollout_logprob_frac": pytest.approx(1 / 3)
+    }
+    if mode == "bypass":
+        assert old_lp is rollout_lp
+    else:
+        assert old_lp is old
     batch = trainer._rollout_batch_tensors(
         sequences=torch.ones(1, 5, dtype=torch.long),
         seq_mask=torch.ones(1, 5),
         prompt_lengths=[2],
-        response_mask=mask,
-        old_log_probs=old,
+        response_mask=kept,
+        old_log_probs=old_lp,
         ref_log_probs=None,
         rewards=torch.ones(1),
-        rollout_lp=rollout,
+        rollout_lp=rollout_lp,
         rollout_ragged={},
     )
-    assert mask.sum() == 3  # original denominator for the dropped-token metric
     updated = batch["response_mask"]
-    assert updated.tolist() == [[0, 1, 0, 1]]
-    assert int(updated.sum()) == 2
+    assert updated is kept
     assert torch.isfinite(batch["rollout_log_probs"]).all()
     if old is not None:
         ratio = batch["old_log_probs"] - batch["rollout_log_probs"]
@@ -903,6 +914,22 @@ def test_native_masks_bad_rollout_before_is_and_token_count(mode, backend) -> No
             ratio, updated, "sequence" if mode == "sequence" else "token"
         )
         assert weights.tolist() == [[0, 1, 0, 1]]
+
+
+@pytest.mark.parametrize(
+    ("backend", "on"), [("fsdp2", True), ("megatron_native", False)]
+)
+def test_rollout_log_probs_are_left_alone_without_native_masking(backend, on):
+    trainer = _force_on_policy_trainer()
+    trainer.config.policy.training_backend = backend
+    trainer.config.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs = on
+    mask = torch.tensor([[1, 1]])
+    rollout = torch.tensor([[float("nan"), -1.0]])
+    kept, old_lp, rollout_lp, metrics = trainer._mask_nonfinite_rollout_logprobs(
+        mask, rollout, rollout
+    )
+    assert (kept, old_lp, rollout_lp, metrics) == (mask, rollout, rollout, {})
+    assert kept is mask and old_lp is rollout and rollout_lp is rollout
 
 
 @pytest.mark.parametrize(

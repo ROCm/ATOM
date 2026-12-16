@@ -442,10 +442,21 @@ def validate_score_centering(cfg: AtomRLConfig) -> None:
         f"policy.generation_backend={pol.generation_backend!r}; v1 captures the "
         f"sampler head from {_SUPPORTED_GENERATION_BACKENDS} only (ATOM is phase P6)",
     )
+    backend = str(pol.training_backend).lower().replace("-", "_")
     need(
-        str(pol.training_backend) in _SUPPORTED_TRAINING_BACKENDS,
+        backend in _SUPPORTED_TRAINING_BACKENDS,
         f"policy.training_backend={pol.training_backend!r}; the score-centering loss "
         f"is wired for {_SUPPORTED_TRAINING_BACKENDS} only",
+    )
+    need(
+        not (
+            backend == "megatron_native"
+            and pol.training.megatron_cfg.mask_nonfinite_rollout_logprobs
+        ),
+        "policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs drops a token "
+        "whose rollout log-prob is not finite but keeps its sampler head, which "
+        "the head checks and the score-centering loss still read; turn one of "
+        "them off",
     )
     need(
         name in _SUPPORTED_ALGORITHMS,

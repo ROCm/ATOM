@@ -1533,25 +1533,48 @@ class RLTrainer:
         if ref_log_probs is not None:
             tensors["ref_log_probs"] = ref_log_probs
         if rollout_lp is not None:
-            if (
-                self._megatron_native
-                and self.config.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs
-            ):
-                # Sequence IS reduces a whole row before the actor sees it.
-                # Remove bad tokens here so both IS and the global token count
-                # see the same mask. Bypass mode aliases old and rollout LPs.
-                bad = ~torch.isfinite(rollout_lp)
-                response_mask = response_mask.masked_fill(bad, 0)
-                tensors["response_mask"] = response_mask
-                clean_lp = rollout_lp.masked_fill(bad, 0.0)
-                if old_log_probs is rollout_lp:
-                    tensors["old_log_probs"] = clean_lp
-                rollout_lp = clean_lp
             tensors["rollout_log_probs"] = rollout_lp
         self._attach_score_centering_head(
             tensors, rollout_ragged, seq_mask, prompt_lengths, response_mask
         )
         return tensors
+
+    def _mask_nonfinite_rollout_logprobs(
+        self,
+        response_mask: torch.Tensor,
+        old_log_probs: torch.Tensor | None,
+        rollout_lp: torch.Tensor | None,
+    ) -> tuple[
+        torch.Tensor, torch.Tensor | None, torch.Tensor | None, dict[str, float]
+    ]:
+        """With ``mask_nonfinite_rollout_logprobs`` (megatron_native), drop the
+        response tokens whose rollout log-prob is not finite and give them a
+        finite stand-in, before the batch is built: sequence IS reduces a whole
+        row and the loss divides by the global token count, so both must see
+        the same mask. Bypass mode aliases old and rollout log-probs, so the
+        alias is replaced too. Returns the response mask and the old and
+        rollout log-probs the step trains on, and the share of response tokens
+        dropped as a metric."""
+        meg = self.config.policy.training.megatron_cfg
+        if (
+            rollout_lp is None
+            or not self._megatron_native
+            or not meg.mask_nonfinite_rollout_logprobs
+        ):
+            return response_mask, old_log_probs, rollout_lp, {}
+        bad = ~torch.isfinite(rollout_lp)
+        kept = response_mask.masked_fill(bad, 0)
+        clean = rollout_lp.masked_fill(bad, 0.0)
+        if old_log_probs is rollout_lp:
+            old_log_probs = clean
+        count = response_mask.sum()
+        dropped = float((count - kept.sum()) / count.clamp_min(1))
+        return (
+            kept,
+            old_log_probs,
+            clean,
+            {"rollout_corr/nonfinite_rollout_logprob_frac": dropped},
+        )
 
     def _attach_score_centering_head(
         self,
@@ -6135,6 +6158,14 @@ class RLTrainer:
                 for i in range(response_mask.shape[0])
             ]
 
+            (
+                response_mask,
+                old_log_probs,
+                rollout_lp,
+                nonfinite_metrics,
+            ) = self._mask_nonfinite_rollout_logprobs(
+                response_mask, old_log_probs, rollout_lp
+            )
             tensors = self._rollout_batch_tensors(
                 sequences=sequences,
                 seq_mask=seq_mask,
@@ -6146,14 +6177,6 @@ class RLTrainer:
                 rollout_lp=rollout_lp,
                 rollout_ragged=rollout_ragged,
             )
-            dropped_fraction = None
-            if tensors["response_mask"] is not response_mask:
-                count = response_mask.sum()
-                response_mask = tensors["response_mask"]
-                dropped_fraction = float(
-                    (count - response_mask.sum()) / count.clamp_min(1)
-                )
-                old_log_probs = tensors.get("old_log_probs")
             batch = DataProto(
                 tensors=tensors,
                 meta={
@@ -6321,17 +6344,12 @@ class RLTrainer:
                 ("refkl", "ref_kl"),
                 ("unrep", "rollout_corr/unreported_frac"),
                 ("unreplp", "rollout_corr/unreported_logp_mean"),
-                ("nflp", "rollout_corr/nonfinite_rollout_logprob_frac"),
             ):
                 _s = metrics.pop(f"{_src}_sum", None)
                 _t = metrics.pop(f"{_src}_tok", None)
                 if _s is not None and _t:
                     metrics[_dst] = _s / _t
-            if dropped_fraction is not None:
-                # The actor only sees sanitized log-probs on this path.
-                metrics["rollout_corr/nonfinite_rollout_logprob_frac"] = (
-                    dropped_fraction
-                )
+            metrics.update(nonfinite_metrics)
             self._finalize_score_centering_metrics(metrics)
             self._finalize_mismatch_metrics(metrics)
 

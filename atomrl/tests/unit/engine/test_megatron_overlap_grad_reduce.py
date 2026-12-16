@@ -139,6 +139,26 @@ def test_without_overlap_nothing_is_held(monkeypatch):
     assert eng.backwards == [False, False]
 
 
+def test_sft_update_reports_a_skipped_update(monkeypatch):
+    real = torch.tensor
+    # The global token count is a device tensor; these fakes need none.
+    monkeypatch.setattr(
+        torch, "tensor", lambda data, *a, device=None, **k: real(data, *a, **k)
+    )
+    eng = _engine(monkeypatch, overlap=False, bins=[])
+    eng.engine_config = {"skip_nonfinite_grad": True}
+    eng._update_skipped = True
+    eng.get_data_parallel_group = lambda: None
+    batch = SimpleNamespace(
+        meta={"dp_size": 1},
+        tensors={
+            "input_ids": torch.ones(1, 1, dtype=torch.long),
+            "loss_mask": torch.ones(1, 1),
+        },
+    )
+    assert eng._engine_update_sft(batch)["nonfinite_update_skipped"] == 1.0
+
+
 def test_sft_refuses_overlap(monkeypatch):
     eng = _engine(monkeypatch, overlap=True, bins=[])
     with pytest.raises(NotImplementedError, match="overlap_grad_reduce"):
