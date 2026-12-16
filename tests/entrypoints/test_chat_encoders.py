@@ -538,6 +538,18 @@ class TestTemplateSortsToolResults:
             SimpleNamespace(apply_chat_template=fail)
         )
 
+    def test_a_template_that_breaks_leaves_results_as_sent_and_says_so(self, caplog):
+        """Not a template's refusal of tool turns: a bug in it, logged."""
+
+        def broken(*_args, **_kwargs):
+            raise RuntimeError("template bug")
+
+        with caplog.at_level("WARNING"):
+            assert not template_sorts_tool_results(
+                SimpleNamespace(apply_chat_template=broken)
+            )
+        assert "tool-result order probe" in caplog.text
+
     def test_the_arguments_go_in_the_form_requests_carry(self):
         """A template that takes only string arguments (as Kimi-K3's
         renders them) answers when asked with strings, not with a mapping."""

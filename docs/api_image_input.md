@@ -45,9 +45,8 @@ DeepSeek-V4.1 refuses them under DSpark and DP attention.
 
 ## Responses and Messages
 
-`/v1/responses` and `/v1/messages` take images where DeepSeek's contract has
-them, translate them to the parts above, and check and load them the same
-way.
+`/v1/responses` and `/v1/messages` take images in the places below,
+translate them to the parts above, and check and load them the same way.
 
 | Endpoint | Image | Where |
 |---|---|---|
