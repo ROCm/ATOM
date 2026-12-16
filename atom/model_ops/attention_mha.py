@@ -1879,7 +1879,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 _minimax_m3_cos_sin_cache(self.rotary_emb, q),
                 position,
                 slot_mapping,
-                index_slot_mapping,
+                slot_mapping,  # the index keys' slots: the same mapping on this branch
                 k_cache,
                 v_cache,
                 k_scale,
@@ -2815,7 +2815,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         ):
             # this layer's QKV chain launch computed the scores already (AQ1),
             # or ran the whole exchange (full AQ: its selection, this table)
-            if aq1[4] is not None and aq1[4][0] == pages_per_block:
+            if aq1[4] is not None and aq1[4][0] == self._nvfp4_emit_kwargs().get(
+                "pages_per_block"
+            ):
                 return aq1[4][1]
             scores = aq1[3]
         if scores is not None:
