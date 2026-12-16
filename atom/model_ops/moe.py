@@ -255,6 +255,29 @@ def moe_after_router_hook(fn: Callable[[], None]):
         _AFTER_ROUTER_TLS.fn = prev
 
 
+# A model's scope around the routed experts of a fused-router call, given the call's
+# top-k ids (int32 [rows, top_k]): a context manager factory, or None. MiniMax-M3 names
+# the ids to its one-launch MoE tail there (its GEMM2 hold-back needs the route).
+_ROUTED_IDS_SCOPE = None
+
+
+def set_routed_ids_scope(scope) -> None:
+    """Install (or, with None, remove) the scope `forward_impl_fused_router` opens
+    around the routed experts with the router's top-k ids."""
+    global _ROUTED_IDS_SCOPE
+    _ROUTED_IDS_SCOPE = scope
+
+
+@contextlib.contextmanager
+def _routed_ids_scope(topk_ids: torch.Tensor):
+    scope = _ROUTED_IDS_SCOPE
+    if scope is None:
+        yield
+        return
+    with scope(topk_ids):
+        yield
+
+
 def _run_after_router_hook() -> None:
     fn = getattr(_AFTER_ROUTER_TLS, "fn", None)
     if fn is not None:
@@ -6106,13 +6129,14 @@ class FusedMoE(torch.nn.Module):
         # ATOM_MINIMAX_M3_MOE_ROUTED_FIRST: the caller's launches that follow the router
         # (moe_after_router_hook), captured after it
         _run_after_router_hook()
-        if quant_rows is not None:
-            with _moe_router_quant_rows(routing[1], quant_rows):
+        with _routed_ids_scope(routing[1]):
+            if quant_rows is not None:
+                with _moe_router_quant_rows(routing[1], quant_rows):
+                    return self.forward_impl(hidden_states, None, routing=routing)
+            if group_counts is None:
                 return self.forward_impl(hidden_states, None, routing=routing)
-        if group_counts is None:
-            return self.forward_impl(hidden_states, None, routing=routing)
-        with _moe_route_group_counts(routing[1], group_counts):
-            return self.forward_impl(hidden_states, None, routing=routing)
+            with _moe_route_group_counts(routing[1], group_counts):
+                return self.forward_impl(hidden_states, None, routing=routing)
 
     def forward(self, hidden_states: torch.Tensor, router_logits: torch.Tensor):
         # The custom op is an opaque boundary for torch.compile and for
