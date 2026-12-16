@@ -1265,6 +1265,34 @@ class Scheduler:
         bind_block_manager = getattr(self.kv_connector, "bind_block_manager", None)
         if callable(bind_block_manager):
             bind_block_manager(self.block_manager)
+        if (
+            envs.ATOM_SCHED_ANCHOR_TIER_CHUNK
+            and self.block_manager is not None
+            and self._connector_flag("is_offload")
+        ):
+            # The tier's chunk from config, as the joint load reads it.
+            from atom.model_engine.state_offload import state_tier_chunk_tokens
+
+            tier_chunk = state_tier_chunk_tokens(self.config)
+            if self.block_manager.align_anchor_to_tier_chunk(tier_chunk):
+                logger.info(
+                    "prompt-end checkpoints floored to the CPU tier's %d-token "
+                    "chunk (ATOM_SCHED_ANCHOR_TIER_CHUNK)",
+                    tier_chunk,
+                )
+            elif tier_chunk <= 0:
+                # `state_tier_chunk_tokens` already logged why it could not read it.
+                logger.warning(
+                    "ATOM_SCHED_ANCHOR_TIER_CHUNK: the offload tier's chunk could "
+                    "not be read; anchors stay where they are"
+                )
+            else:
+                logger.warning(
+                    "ATOM_SCHED_ANCHOR_TIER_CHUNK: the offload tier's chunk (%d "
+                    "tokens) is not a coarser multiple of the hash block; "
+                    "anchors stay where they are",
+                    tier_chunk,
+                )
 
         from atom.distributed.kv_events import (
             EventPublisher as _EventPublisher,

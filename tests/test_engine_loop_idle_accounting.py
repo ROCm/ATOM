@@ -277,3 +277,56 @@ def test_time_mode_loops_leave_the_origin_alone(class_name):
     """The default path: every deployment that never sets the step interval."""
     engine = _run(class_name, BURST_IDLE_BURST, interval_steps=0)
     assert engine.stats._throughput_last_log_time == 0.0
+
+
+def test_an_idle_pass_with_kv_work_completes_the_last_checkpoint_copies():
+    """The base loop, idle with KV work pending (a save waiting on a store the
+    last forward began, `ATOM_SCHED_SAVE_PENDING_CKPT`): the last batch's
+    checkpoint copies complete before the idle drain, as on the DP loop. Only
+    a `schedule()` would complete them otherwise, and none runs until the
+    next request."""
+    calls = []
+    complete, _ = _extract("EngineCore", "_complete_last_checkpoint_copies")
+
+    class _Pending(_Engine):
+        _complete_last_checkpoint_copies = complete
+
+        def has_pending_kv_work(self):
+            return self._state is IDLE
+
+        def _advance_idle_kv_transfer(self):
+            calls.append("drain")
+
+    loop, scope = _extract("EngineCore", "busy_loop")
+    engine = _Pending([(0.0, WORK), (1.0, IDLE), (2.0, IDLE)])
+    engine.scheduler.block_manager.complete_previous_checkpoint_batch = (
+        lambda: calls.append("complete")
+    )
+    scope["time"].monotonic = engine.now
+    with pytest.raises(StopIteration):
+        loop(engine)
+    assert calls == ["complete", "drain"] * 2
+
+
+def test_an_engine_without_a_block_manager_completes_nothing():
+    """RapidServe's prefill scheduler has no block manager: the idle pass
+    with KV work pending only drains."""
+    calls = []
+    complete, _ = _extract("EngineCore", "_complete_last_checkpoint_copies")
+
+    class _Pending(_Engine):
+        _complete_last_checkpoint_copies = complete
+
+        def has_pending_kv_work(self):
+            return self._state is IDLE
+
+        def _advance_idle_kv_transfer(self):
+            calls.append("drain")
+
+    loop, scope = _extract("EngineCore", "busy_loop")
+    engine = _Pending([(0.0, WORK), (1.0, IDLE)])
+    engine.scheduler.block_manager = None
+    scope["time"].monotonic = engine.now
+    with pytest.raises(StopIteration):
+        loop(engine)
+    assert calls == ["drain"]
