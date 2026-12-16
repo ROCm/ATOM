@@ -226,3 +226,64 @@ def test_ragged_masks_still_normalize_globally():
         assert (
             abs(got - want) < 1e-5
         ), f"DP={dp} on a ragged batch reports {got:.6f}, expected {want:.6f}"
+
+
+@pytest.mark.parametrize("algorithm", ["dapo", "grpo"])
+def test_legacy_megatron_reports_the_objective(monkeypatch, algorithm):
+    from types import SimpleNamespace
+
+    from atomrl.engine.training.megatron_engine import MegatronEngine
+
+    # Only replace the CUDA/model boundary. Keep the actual row losses and backward.
+    to = torch.Tensor.to
+
+    def on_cpu(t, *args, **kwargs):
+        if args and args[0] == "cuda":
+            return t
+        return to(t, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", on_cpu)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    seqs = torch.ones(2, 2, dtype=torch.long)
+    data = {
+        "input_ids": seqs,
+        "advantages": torch.ones(2),
+        "response_mask": torch.ones(2, 1),
+        "old_log_probs": torch.zeros(2, 1),
+    }
+    value = torch.tensor(0.0, requires_grad=True)
+    engine = SimpleNamespace(
+        _real_block=lambda am: (0, 2),
+        _ddp=None,
+        _forward_logits=lambda ids, model: value.expand(2, 1),
+        _token_logprob_train=lambda logits, ids: logits,
+        _row_policy_loss=MegatronEngine._row_policy_loss,
+    )
+    metrics = MegatronEngine._engine_update_policy_rowwise(
+        engine,
+        seqs,
+        seqs,
+        2,
+        2,
+        algorithm,
+        1.0,
+        2,
+        1,
+        lambda key, default: default,
+        data,
+        "token-mean",
+        2,
+    )
+    assert value.grad.item() == pytest.approx(-1.0)
+    assert metrics["loss"] == pytest.approx(-1.0)
+
+
+def test_reported_row_loss_retains_local_denominators():
+    from atomrl.engine.training.megatron_base_engine import _reported_row_loss
+
+    for algorithm in ("grpo", "dapo"):
+        assert _reported_row_loss(4.0, 2, algorithm, None, "token-mean") == 2.0
+        assert _reported_row_loss(4.0, 2, algorithm, 3, "token-mean") == 4.0
+        assert _reported_row_loss(0.0, 0, algorithm, 0, "token-mean") == 0.0
+    assert _reported_row_loss(4.0, 2, "grpo", None, "seq-mean-token-sum") == 4.0
+    assert _reported_row_loss(4.0, 2, "ppo", 3, "token-mean") == 2.0

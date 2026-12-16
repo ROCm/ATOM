@@ -42,6 +42,25 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("ATOMRL_LOGGING_LEVEL", "INFO"))
 
 
+def _reported_row_loss(
+    total: float,
+    rows: int,
+    algorithm: str,
+    batch_num_tokens: int | None,
+    loss_agg_mode: str,
+) -> float:
+    """Sum contributions with a batch denominator, average local row objectives."""
+    if algorithm in (AlgorithmName.GRPO.value, AlgorithmName.DAPO.value) and (
+        batch_num_tokens is not None
+        or (
+            algorithm == AlgorithmName.GRPO.value
+            and loss_agg_mode.startswith("seq-mean-")
+        )
+    ):
+        return reduce_reported_loss(total)
+    return total / max(1, rows)
+
+
 def _response_mask_is_token_indexed(tensors: dict[str, torch.Tensor]) -> bool:
     """Whether response_mask uses token columns [S], rather than log-prob columns [S-1]."""
     response_mask = tensors.get("response_mask")
