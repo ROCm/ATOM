@@ -51,6 +51,7 @@ RUN set -eux; \
     fi; \
     flydsl_site="$(python -c 'import site; print(site.getsitepackages()[0])')"; \
     find "${flydsl_site}" -maxdepth 1 -iname 'flydsl*' -exec rm -rf {} +; \
+    export AITER_USE_SYSTEM_TRITON=1; \
     pip install -r "${AITER_DIR}/requirements.txt"; \
     pip install --no-build-isolation --no-deps -e "${AITER_DIR}"
 

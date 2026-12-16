@@ -49,6 +49,10 @@ The quickstart also passed. Both checks used the AtomRL sources from the
 `--image release=rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261209b`
 to `examples/run.sh`. Use `--atomrl-src` to match the source revision.
 
+The judged examples were not rerun with AITER `b50e5d39`. Their references
+come from the 261125 runs with AITER `c813348a`, and example 4's `k3_kl` has
+moved with the AITER revision before (see the notes below).
+
 ## Previous release: 261125
 
 | | |

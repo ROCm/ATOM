@@ -108,9 +108,11 @@ inherit**:
   the variable is working by `chi2_token`. ATOM's own fix is not in the pinned commit
   yet; drop this once it is.
 
-Both are inert on ATOM builds that predate the corresponding field. What the failures
-look like and why is in
-[`release/VALIDATION.md`](../../release/VALIDATION.md).
+Both are inert on ATOM builds that predate the corresponding field. What the
+`ATOM_FORCE_ATTN_TRITON` failure looks like and why is in
+[`release/VALIDATION.md`](../../release/VALIDATION.md); the `cudagraph_mode=FULL`
+failure is described with `_pin_cudagraph_mode` in
+[`atom_ray_server.py`](../../atomrl/engine/inference/atom_ray_server.py).
 
 Sleep is **not** pinned: it follows ATOM's own default, which releases the rollout's
 weights, graphs and KV pool. AtomRL used to force `sleep_keeps_memory_resident=true`
