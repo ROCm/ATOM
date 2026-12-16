@@ -7,6 +7,7 @@ import asyncio
 import itertools
 import json
 import re
+import time
 from types import SimpleNamespace as NS
 
 import pytest
@@ -323,6 +324,23 @@ def test_a_definition_reached_through_the_root_is_carried():
     assert feed(matcher([tool(params)]), good)
     bad = HEAD + arg("node", '{"next": {"id": "x"}}', "object")
     assert not feed(matcher([tool(params)]), bad)
+
+
+def test_many_refs_to_one_list_read_it_once():
+    """20000 refs to one 20000-item list: each node is read once, not once a
+    ref (4e8 steps on the event loop)."""
+    params = {
+        "type": "object",
+        "properties": {
+            "a": {"type": "object", "x-r": [{"$ref": "#/x"} for _ in range(20000)]}
+        },
+        "x": [0] * 20000,
+    }
+    start = time.monotonic()
+    assert validation.tool_call_grammar_format(
+        KimiK3Parser, [tool(params)], "auto", True
+    )
+    assert time.monotonic() - start < 10
 
 
 def test_one_copy_of_a_target_however_many_refs_spell_it():
@@ -862,6 +880,14 @@ UNREADABLE = [
     json.loads('{"properties":{"a":' * 1500 + "{}" + "}}" * 1500),
     # Each argument carries the definitions it reaches: a grammar past the
     # DSML grammar's limit is refused, not built on the event loop.
+    # The optional arguments repeat between the required ones in all 24
+    # orders: 4 required and 1000 optional would write some 2 M characters.
+    {
+        "type": "object",
+        "properties": {f"p{i}": {"type": "string"} for i in range(1004)},
+        "required": ["p0", "p1", "p2", "p3"],
+        "additionalProperties": False,
+    },
     {
         "type": "object",
         "properties": {

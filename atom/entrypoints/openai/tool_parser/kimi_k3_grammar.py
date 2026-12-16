@@ -32,6 +32,7 @@ so the structure cannot be bypassed through a text rule.
 
 import itertools
 import json
+import math
 import re
 from urllib.parse import unquote
 
@@ -255,12 +256,12 @@ def _reached(schema, root: dict, carried: dict) -> dict:
     stack, seen = [schema], set()
     while stack:
         node = stack.pop()
+        if not isinstance(node, (dict, list)) or id(node) in seen:
+            continue
+        seen.add(id(node))  # a list too: many refs may reach one
         if isinstance(node, list):
             stack.extend(node)
             continue
-        if not isinstance(node, dict) or id(node) in seen:
-            continue
-        seen.add(id(node))
         ref = node.get("$ref")
         if isinstance(ref, str) and ref.startswith("#"):
             path = _segments(ref) if ref.startswith("#/") else []
@@ -404,6 +405,13 @@ def _call_rules(index: int, function: dict, budget: list[int]) -> tuple[str, lis
             parts += [names[key], any_optional]
         return " ".join(p for p in parts if p)
 
+    # The optional arguments repeat between every two required ones, in every
+    # order: counted before they are written, as they can dwarf the rest.
+    n_orders = (
+        math.factorial(len(required)) if len(required) <= MAX_PERMUTED_REQUIRED else 1
+    )
+    repeated = n_orders * (len(required) + 1) * len(any_optional)
+    _spend(budget, repeated)
     if not required:
         arguments = any_optional
     elif len(required) <= MAX_PERMUTED_REQUIRED:
@@ -413,10 +421,12 @@ def _call_rules(index: int, function: dict, budget: list[int]) -> tuple[str, lis
         arguments = ordered(required)
     # <|open|>call tool="NAME" index="N"<|sep|>ARGUMENTS<|close|>call<|sep|>
     head = f'call tool="{_attr(function["name"])}" index="'
-    rules.append(
+    call = (
         f"{rule}: <|open|> {_lit(head)} /[0-9]+/ {_lit(Q)} <|sep|> {arguments} "
         f"{_close('call')}"
     )
+    _spend(budget, len(call) - repeated)
+    rules.append(call)
     return rule, rules
 
 
