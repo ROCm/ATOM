@@ -237,7 +237,9 @@ class AsyncLLMEngine(LLMEngine):
 
         Args:
             aux_layer_ids: Layer indices to capture (e.g. ``[1, 15, 28]``).
-            mooncake_config: Dict passed to ``EagleMooncakeStore.__init__``.
+            mooncake_config: Dict with ``store_qualname``, the dotted path of
+                the callable that builds the store, and the connection
+                parameters that callable takes.
         """
         self.core_mgr.broadcast_utility_command_sync(
             "configure_hidden_states",

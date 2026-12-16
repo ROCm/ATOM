@@ -10,6 +10,7 @@ import threading
 from types import SimpleNamespace
 
 import pytest
+from wait_helpers import WAIT_S, until
 
 from atom import SamplingParams
 from atom.entrypoints.openai import api_server
@@ -36,7 +37,7 @@ class Engine:
 
     def fanout(self, prompt, params, *, stream_callbacks, **kwargs):
         self.entered.set()
-        self.release.wait(10)
+        assert self.release.wait(WAIT_S), "the test never released preprocessing"
         seqs = []
         for _ in stream_callbacks:
             seq = SimpleNamespace(
@@ -56,14 +57,6 @@ async def _call(name, params):
             return
     else:
         await call
-
-
-async def _until(condition):
-    for _ in range(500):
-        if condition():
-            return
-        await asyncio.sleep(0.01)
-    raise AssertionError("condition never held")
 
 
 CALLS = [
@@ -91,16 +84,18 @@ def engine(monkeypatch):
 def test_a_call_cancelled_while_preprocessing_leaves_no_seq(engine, name, n):
     async def run():
         call = asyncio.create_task(_call(name, SamplingParams(n=n, temperature=1.0)))
-        await _until(engine.entered.is_set)
+        await until(engine.entered.is_set, "preprocessing to start")
         call.cancel()
         with pytest.raises(asyncio.CancelledError):
             await call
         engine.release.set()  # preprocessing goes on, past the cancel
-        await _until(lambda: len(engine.made) == n)
-        await asyncio.sleep(0.05)  # its done callback
+        await until(lambda: len(engine.made) == n, "preprocessing to make the seqs")
+        await until(
+            lambda: engine.io_processor.requests == {},
+            "the cancelled preprocessing's done callback to drop its seqs",
+        )
 
     asyncio.run(run())
-    assert engine.io_processor.requests == {}
 
 
 @pytest.mark.parametrize("name, n", CALLS)

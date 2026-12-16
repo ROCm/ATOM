@@ -1418,7 +1418,7 @@ mod tests {
             shared: 1.0,
             ..Default::default()
         };
-        policy.set_kv_tiers(KvTiers::new(monitor.clone(), None, weights));
+        policy.set_kv_tiers(&KvTiers::new(monitor.clone(), None, weights));
         let info = SelectWorkerInfo {
             tokens: Some(&prompt),
             ..Default::default()
