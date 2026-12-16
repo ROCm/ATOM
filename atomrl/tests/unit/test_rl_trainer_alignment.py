@@ -1017,3 +1017,401 @@ def test_a_group_whose_prompt_fills_the_sequence_never_reaches_a_server() -> Non
     assert groups.finish(handle) is not None
     assert [r["token_ids"] for r in assembled] == [[], []]
     assert [r["prompt_token_ids"] for r in assembled] == [[1] * 6] * 2
+
+
+def test_gae_bootstrap_uses_the_last_shifted_response_column():
+    from atomrl.algorithms.advantage_estimators import _gae_returns
+
+    # The final valid token has no successor. A nonzero next value must
+    # still bootstrap the preceding token despite two leading prompt slots.
+    mask = torch.tensor([[0, 0, 1, 1, 0]], dtype=torch.bool)
+    rewards = torch.tensor([[0.0, 0.0, 0.0, 1.0, 0.0]])
+    values = torch.tensor([[0.0, 0.0, 0.25, 0.5, 10.0]])
+    adv, returns = _gae_returns(rewards, values, mask, gamma=1.0, lam=0.0)
+    assert returns.tolist() == [[0.0, 0.0, 0.5, 1.0, 0.0]]
+    assert adv.tolist() == [[0.0, 0.0, 0.25, 0.5, 0.0]]
+
+
+@pytest.mark.parametrize("gamma,lam", [(1.0, 1.0), (0.5, 0.75)])
+def test_gae_only_bootstraps_from_valid_response_tokens(gamma, lam):
+    from atomrl.algorithms.advantage_estimators import _gae_returns
+
+    mask = torch.tensor([[0, 1, 0, 1, 0], [0] * 5], dtype=torch.bool)
+    rewards = torch.tensor([[0.0, 0.0, 0.0, 1.0, 0.0], [0.0] * 5])
+    values = torch.tensor([[1.0, 0.25, 8.0, 0.5, 10.0], [1.0] * 5])
+    adv, returns = _gae_returns(rewards, values, mask, gamma=gamma, lam=lam)
+    first = gamma * 0.5 + gamma * lam * 0.5
+    assert returns.tolist() == [[0.0, first, 0.0, 1.0, 0.0], [0.0] * 5]
+    assert adv.tolist() == [[0.0, first - 0.25, 0.0, 0.5, 0.0], [0.0] * 5]
+
+
+def test_remax_terminal_reward_after_kl_with_shifted_mask():
+    from atomrl.algorithms.grpo import GRPOAlgorithm
+    from atomrl.algorithms.kl_controller import FixedKLController, apply_kl_penalty
+    from atomrl.core.protocol import DataProto
+
+    trainer = _force_on_policy_trainer(**{"algorithm.force_on_policy_ratio": False})
+    trainer._use_ray_controller = False
+    cfg = trainer.config
+    cfg.policy.training_backend = "fsdp2"
+    cfg.algorithm.name = "grpo"
+    cfg.algorithm.adv_estimator = "remax"
+    cfg.algorithm.use_kl_in_reward = True
+    cfg.algorithm.grpo.kl_coeff = 0.1
+    ids = torch.ones(3, 5, dtype=torch.long)
+    mask = trainer._build_response_mask(ids, torch.ones_like(ids), [3, 1, 5])
+    mask[1, 2] = 0
+    logp = torch.full((3, 4), -1.0)
+    batch = DataProto(
+        tensors={
+            "response_mask": mask,
+            "old_log_probs": logp,
+            "ref_log_probs": logp.clone(),
+            "rewards": torch.tensor([1.0, 2.0, 3.0]),
+        }
+    )
+    batch, _ = apply_kl_penalty(
+        batch, kl_ctrl=FixedKLController(0.1), kl_penalty_type=cfg.algorithm.kl_penalty
+    )
+    assert batch["token_level_scores"].tolist() == [
+        [0.0, 0.0, 0.0, 1.0],
+        [0.0, 0.0, 0.0, 2.0],
+        [0.0] * 4,
+    ]
+    result = GRPOAlgorithm(cfg).compute_advantages(batch)
+    assert result["advantages"].tolist() == [
+        [0.0, 0.0, 1.0, 1.0],
+        [2.0, 2.0, 0.0, 2.0],
+        [0.0] * 4,
+    ]
+
+
+@pytest.mark.parametrize("level", ["token", "sequence"])
+@pytest.mark.parametrize("last", [-1.5, -3.0])
+def test_empty_responses_do_not_change_weight_metrics(level, last) -> None:
+    from atomrl.algorithms.rollout_correction import compute_rollout_correction_weights
+
+    # The first row has no valid tokens. The other keeps a non-unit weight or
+    # is rejected by IcePop, which still counts as a real response.
+    mask = torch.tensor([[0, 0], [0, 1]])
+    ratios = torch.tensor([[0.0, -1.0], [0.0, -1.0 - last]])
+
+    def compute(ratio, valid):
+        return compute_rollout_correction_weights(
+            ratio, valid, rollout_is=level, rollout_is_threshold="0.5_2.0"
+        )
+
+    weights, metrics = compute(ratios, mask)
+    reference, expected = compute(ratios[1:], mask[1:])
+    assert torch.equal(weights[1:], reference)
+    assert torch.count_nonzero(weights[0]) == 0
+    assert metrics == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("backend", ["megatron_native", "fsdp2"])
+@pytest.mark.parametrize("guard", [True, False])
+def test_generation_metrics_survive_finite_rejection(backend, guard):
+    from atomrl.algorithms.rollout_correction import (
+        RolloutCorrectionConfig,
+        compute_rollout_correction_and_add_to_batch,
+    )
+    from atomrl.core.protocol import DataProto
+
+    trainer = _force_on_policy_trainer()
+    trainer.config.algorithm.force_on_policy_ratio = False
+    trainer.config.policy.training_backend = backend
+    trainer.config.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs = guard
+    trainer._critic_worker = None
+    trainer._actor_dp_size = 1
+    batch = DataProto(
+        tensors={
+            "attention_mask": torch.ones(1, 3),
+            "response_mask": torch.ones(1, 2),
+            "old_log_probs": torch.tensor([[-1.0, -1.0]]),
+            "rollout_log_probs": torch.tensor([[-3.0, -3.0]]),
+            "rewards": torch.ones(1),
+        },
+        meta={"response_lengths": [2]},
+    )
+    batch, _ = compute_rollout_correction_and_add_to_batch(
+        batch, RolloutCorrectionConfig(rollout_rs="token_k1", rollout_rs_threshold="2")
+    )
+    assert not batch["response_mask"].any()
+    metrics = {}
+    trainer._add_verl_metrics(metrics, batch, {"gen": 1.0}, [1], [2])
+    assert metrics["response_length/mean"] == 2
+    assert metrics["prompt_length/mean"] == 1
+    assert metrics["response/aborted_ratio"] == 0
+    assert metrics["timing_per_token_ms/gen"] == 500
+    assert not batch["response_mask"].any()
+
+
+def test_generation_metrics_follow_balanced_rows() -> None:
+    from atomrl.core.protocol import DataProto
+
+    trainer = _force_on_policy_trainer()
+    trainer.config.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs = True
+    trainer._critic_worker = None
+    trainer._actor_dp_size = 2
+    prompt_lengths = [6, 6, 2, 2]
+    response_lengths = [0, 0, 2, 2]
+    batch = DataProto(
+        tensors={
+            "attention_mask": torch.tensor([[1] * 6] * 2 + [[1, 1, 1, 1, 0, 0]] * 2),
+            # One generated response has no tokens left for the loss.
+            "response_mask": torch.tensor([[0] * 5] * 3 + [[0, 1, 1, 0, 0]]),
+            "rewards": torch.tensor([0.0, 0.0, 1.0, 1.0]),
+        },
+        meta={"response_lengths": response_lengths},
+    )
+    trainer._balance_rows_across_workers(batch, 2)
+    assert batch.meta["response_lengths"] == [0, 2, 0, 2]
+    metrics = {}
+    trainer._add_verl_metrics(
+        metrics, batch, {"gen": 1.0}, prompt_lengths, response_lengths
+    )
+
+    assert metrics["critic/rewards/mean"] == 1.0
+    assert metrics["critic/score/mean"] == 1.0
+    assert metrics["response/aborted_ratio"] == 0.5
+    assert metrics["prompt_length/mean"] == 4.0
+    assert metrics["timing_per_token_ms/gen"] == 250.0
+    assert metrics["global_seqlen/max"] == 6.0
+    assert batch["response_mask"].sum().item() == 2
+
+
+@pytest.mark.parametrize("level", ["token", "sequence"])
+def test_ess_for_uniform_small_weights(level):
+    from atomrl.algorithms.rollout_correction import compute_rollout_correction_weights
+
+    ratios = torch.full((3, 2), -20.0)
+    _, metrics = compute_rollout_correction_weights(
+        ratios, torch.ones_like(ratios), rollout_is=level
+    )
+    assert metrics["rollout_is_eff_sample_size"] == pytest.approx(1.0)
+
+
+def test_position_buckets_keep_original_token_indices_after_filtering() -> None:
+    generated = torch.ones(1, 129, dtype=torch.long)
+    valid = generated.clone()
+    valid[0, 0] = 0
+    rollout = torch.zeros(1, 129)
+    rollout[0, 0] = float("nan")
+    rollout[0, -1] = 0.5
+    got = RLTrainer._mismatch_by_response_position(
+        torch.zeros(1, 130), rollout, valid, generation_mask=generated
+    )
+    assert got["rollout_corr/pos_0_127/tokens"] == 127
+    assert got["rollout_corr/pos_0_127/abs_diff"] == 0.0
+    assert got["rollout_corr/pos_128_511/tokens"] == 1
+    assert got["rollout_corr/pos_128_511/abs_diff"] == 0.5
+
+
+def _fsdp_mismatch(mask, log_ratios):
+    from atomrl.workers.actor_worker import AtomActorWorker
+
+    worker = object.__new__(AtomActorWorker)
+    worker._pol_meta = {"batch_num_tokens": max(1, int(mask.sum()))}
+    log_probs = torch.full_like(mask, -2.0)
+    _, metrics = worker._policy_loss_fn(
+        {"log_probs": log_probs},
+        {
+            "old_log_probs": log_probs,
+            "rollout_log_probs": log_probs + log_ratios,
+            "advantages": torch.ones(mask.shape[0]),
+            "response_mask": mask,
+        },
+    )
+    return {k: v for k, v in metrics.items() if k.startswith("mismatch_")}
+
+
+def test_fsdp_mismatch_excludes_empty_rows_but_counts_unit_ratios() -> None:
+    # One empty row and two valid ratios (2 and 1) give (1 + 0) / 2.
+    mask = torch.tensor([[0.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
+    log_ratios = torch.tensor([[1.0, 1.0], [1.0, math.log(2)], [0.0, 0.0]])
+    metrics = _fsdp_mismatch(mask, log_ratios)
+    RLTrainer._finalize_mismatch_metrics(metrics)
+    assert metrics["mismatch/chi2_seq"] == pytest.approx(0.5)
+    assert metrics["mismatch/chi2_token"] == pytest.approx(1 / 3)
+
+
+def test_fsdp_mismatch_ignores_a_padding_microbatch() -> None:
+    real = _fsdp_mismatch(torch.ones(1, 1), math.log(2))
+    pad = _fsdp_mismatch(torch.zeros(1, 1), math.log(2))
+    # The worker averages each metric across micros before finalization.
+    metrics = {k: (real[k] + pad[k]) / 2 for k in real}
+    RLTrainer._finalize_mismatch_metrics(metrics)
+    assert metrics["mismatch/chi2_seq"] == pytest.approx(1.0)
+    assert metrics["mismatch/chi2_token"] == pytest.approx(1.0)
+
+
+def test_fsdp_mismatch_omits_empty_batch() -> None:
+    metrics = _fsdp_mismatch(torch.zeros(2, 3), math.log(2))
+    assert metrics["mismatch_chi2_seq_sum"] == 0
+    assert metrics["mismatch_seq_n"] == 0
+    RLTrainer._finalize_mismatch_metrics(metrics)
+    assert metrics == {}
+
+
+def _rejection_trainer(ray, estimator, rollout):
+    from atomrl.core.config import AtomRLConfig
+
+    cfg = AtomRLConfig()
+    cfg.num_training_steps = 1
+    cfg.controller.ray.enabled = ray
+    cfg.policy.training_backend = "megatron_native" if ray else "fsdp2"
+    cfg.algorithm.name = "grpo"
+    cfg.algorithm.adv_estimator = estimator
+    cfg.algorithm.ppo.discount = 0.5
+    cfg.algorithm.force_on_policy_ratio = False
+    cfg.weight_sync.enabled = False
+    rc = cfg.quantization.rollout_correction
+    rc.rollout_rs = "token_k1"
+    rc.rollout_rs_threshold = "2"
+    trainer = RLTrainer(cfg)
+    trainer._use_ray_controller = ray
+    trainer._device = torch.device("cpu")
+    trainer._log_gpu_mem = lambda *args: None
+    trainer._actor_wg = SimpleNamespace(num_workers=1, execute_all_sync=lambda op: [])
+    trainer._ray_use_atom = ray
+    trainer._ray_vllm_engine = SimpleNamespace(sleep=lambda: None)
+    trainer._actor_model = torch.nn.Identity()
+    trainer._actor_dp_size = 1
+    trainer._resume_step = 0
+    trainer._rank = 0
+    trainer._use_atom = False
+    seq = torch.ones(1, 4, dtype=torch.long)
+    old = torch.full((1, 3), -1.0)
+    trainer._collect_rollout_batch = lambda *_: (
+        seq,
+        seq.clone(),
+        [1],
+        torch.ones(1),
+        ["answer"],
+        ["target"],
+        rollout,
+        {},
+    )
+    trainer._compute_log_probs_for_model = lambda *a, **kw: old
+    trainer._compute_log_probs_with_worker_group = lambda *a, **kw: (old, None)
+    return trainer
+
+
+@pytest.mark.parametrize("ray", [True, False])
+def test_finite_rejection_precedes_discounting_and_whitening(ray):
+    from atomrl.algorithms.grpo import GRPOAlgorithm
+    from atomrl.core.protocol import DataProto
+
+    trainer = _rejection_trainer(
+        ray, "reinforce_plus_plus", torch.tensor([[-1.0, -3.0, -1.0]])
+    )
+    cfg = trainer.config
+    algo = GRPOAlgorithm(cfg)
+    compact = DataProto(
+        tensors={"response_mask": torch.ones(1, 2), "rewards": torch.ones(1)}
+    )
+    expected = algo.compute_advantages(compact)["advantages"]
+
+    class Checked(Exception):
+        pass
+
+    def check(batch):
+        out = algo.compute_advantages(batch)
+        torch.testing.assert_close(out["advantages"][:, [0, 2]], expected)
+        assert out["advantages"][0, 1] == 0
+        assert out["response_mask"].tolist() == [[1, 0, 1]]
+        assert out.meta["response_lengths"] == [3]
+        raise Checked
+
+    trainer._algorithm = SimpleNamespace(compute_advantages=check)
+    with pytest.raises(Checked):
+        trainer.train()
+
+
+@pytest.mark.parametrize(
+    "rollout, scores, returns",
+    [
+        ([-1.0, -1.0, -3.0], [0, 1, 0], [0.90, 0.95, 0]),
+        ([-1.0, -3.0, -1.0], [0, 0, 1], [0.90, 0, 0.95]),
+        ([-3.0, -3.0, -3.0], [0, 0, 0], [0, 0, 0]),
+        ([-1.0, -1.0, -1.0], [0, 0, 1], [0.85, 0.90, 0.95]),
+    ],
+)
+@pytest.mark.parametrize("estimator", ["remax", "reinforce_plus_plus"])
+def test_scatter_uses_accepted_tokens_before_kl(rollout, scores, returns, estimator):
+    from atomrl.algorithms.grpo import GRPOAlgorithm
+    from atomrl.algorithms.kl_controller import FixedKLController
+
+    trainer = _rejection_trainer(False, estimator, torch.tensor([rollout]))
+    cfg = trainer.config
+    cfg.algorithm.use_kl_in_reward = True
+    cfg.algorithm.grpo.kl_coeff = 0.1
+    cfg.algorithm.kl_penalty = "kl"
+    trainer._kl_ctrl = FixedKLController(0.1)
+    trainer._ref_model = torch.nn.Identity()
+    trainer._compute_log_probs_for_model = lambda model, *a, **kw: torch.full(
+        (1, 3), -1.5 if model is trainer._ref_model else -1.0
+    )
+
+    class Checked(Exception):
+        pass
+
+    def check(batch):
+        out = GRPOAlgorithm(cfg).compute_advantages(batch)
+        if estimator == "remax":
+            torch.testing.assert_close(
+                out["returns"], torch.tensor([returns], dtype=torch.float)
+            )
+        else:
+            # Compact discounted rewards include a 0.05 KL penalty per token.
+            mask = out["response_mask"].bool()
+            n = int(mask.sum())
+            expected = torch.zeros_like(out["advantages"])
+            if n:
+                compact = torch.tensor([0.1625, 0.425, 0.95][-n:])
+                if n > 1:
+                    compact = (compact - compact.mean()) / compact.std()
+                expected[mask] = compact
+            torch.testing.assert_close(out["advantages"], expected)
+        assert out["token_level_scores"].tolist() == [scores]
+        assert out.meta["response_lengths"] == [3]
+        raise Checked
+
+    trainer._algorithm = SimpleNamespace(compute_advantages=check)
+    with pytest.raises(Checked):
+        trainer.train()
+
+
+@pytest.mark.parametrize("estimator", ["grpo", "dapo"])
+def test_group_scores_after_kl_and_terminal_rejection(estimator):
+    from atomrl.algorithms.grpo import GRPOAlgorithm
+    from atomrl.algorithms.kl_controller import FixedKLController, apply_kl_penalty
+    from atomrl.core.config import AtomRLConfig
+    from atomrl.core.protocol import DataProto
+
+    cfg = AtomRLConfig()
+    cfg.algorithm.adv_estimator = estimator
+    cfg.algorithm.grpo.num_generations = 2
+    cfg.algorithm.dapo.num_generations = 2
+    mask = torch.tensor([[1, 1, 0], [1, 1, 1]])
+    batch = DataProto(
+        tensors={
+            "rewards": torch.tensor([1.0, -1.0]),
+            "response_mask": mask,
+            "old_log_probs": torch.full((2, 3), -1.0),
+            "ref_log_probs": torch.full((2, 3), -1.5),
+        },
+        meta={"response_lengths": [3, 3]},
+    )
+    batch, _ = apply_kl_penalty(batch, FixedKLController(0.1))
+    shaped = batch["rewards"].clone()
+    algo = GRPOAlgorithm(cfg)
+    actual = algo.compute_advantages(batch)
+    expected = algo.compute_advantages(
+        DataProto(
+            tensors={"rewards": torch.tensor([0.9, -1.15]), "response_mask": mask},
+            meta={"response_lengths": [3, 3]},
+        )
+    )
+    torch.testing.assert_close(actual["advantages"], expected["advantages"])
+    torch.testing.assert_close(actual["rewards"], shaped)
