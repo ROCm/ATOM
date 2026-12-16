@@ -54,7 +54,8 @@ def apply(
 
     free, total = torch.cuda.mem_get_info(device)
     reserved = torch.cuda.memory_reserved(device)
-    # No more than torch holds free now: a cache since taken counts for nothing.
+    # Never more than all free bytes in torch's cache now (every pool, holes
+    # included): a bound, not the primed cache's exact remainder.
     cached = min(cached, reserved - torch.cuda.memory_allocated(device))
     fraction = cap_fraction(
         total, free, reserved, int(headroom_gib * GIB), room, cached
