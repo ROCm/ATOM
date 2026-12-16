@@ -4,7 +4,7 @@
 """CPU checks for the DP greedy argmax head, with external kernels stubbed.
 
 The real head exchange runs without AITER or a GPU. The
-exchange's pack boundary uses a CPU reference; test_lm_head_argmax.py covers
+exchange's pack boundary uses a CPU reference; tests/gpu/test_lm_head_argmax.py covers
 the actual Triton kernel separately. Startup and request admission are in
 test_dp_main_argmax_init.py, the sampler bypass in
 test_token_constraint_wiring.py.
