@@ -59,12 +59,17 @@ class SupersedePolicy:
         # stores queued before it begin after it, and a re-admission that
         # resumes from this image does not queue it again.
         self._anchor_hash: WeakKeyDictionary = WeakKeyDictionary()
-        # Checkpoint id -> the prompt-chain hashes in front of its boundary,
-        # filed when its store begins. Once it is READY, every other READY
-        # prompt-end anchor under one of those hashes is released
+        # Checkpoint id -> (its request's chain positions, cut): the
+        # prompt-chain hashes at positions below the cut, in front of its
+        # boundary, filed when its store begins. Once it is READY, every other
+        # READY prompt-end anchor under one of those hashes is released
         # (`_release_superseded`). `_anchors` holds the ids filed as a request's
         # prompt-end anchor; rungs and forks are kept.
-        self._supersedes: dict[int, frozenset[int]] = {}
+        self._supersedes: dict[int, tuple[dict[int, int], int]] = {}
+        # seq -> (its chain list, that list's length, hash -> first position),
+        # built once per chain so a begun store reads its cut without
+        # `chain.index` or a prefix copy; rebuilt if the list changes.
+        self._positions: WeakKeyDictionary = WeakKeyDictionary()
         self._anchors: set[int] = set()
         self.superseded = 0
         # Of those, pinned (restore or offload in flight) when superseded:
@@ -110,32 +115,39 @@ class SupersedePolicy:
         supersedes nothing: the next turn may re-render the response and fall
         back to the prompt-end anchor."""
         chain = self.chain_of(seq)
-        if h not in chain:
+        cached = self._positions.get(seq)
+        if cached is None or cached[0] is not chain or cached[1] != len(chain):
+            # Reversed, so a repeated hash keeps its first position (`chain.index`).
+            pos = dict(zip(reversed(chain), range(len(chain) - 1, -1, -1)))
+            cached = self._positions[seq] = (chain, len(chain), pos)
+        pos = cached[2]
+        cut = pos.get(h, -1)
+        if cut < 0:
             return
-        cut = chain.index(h)
         # The hash its anchor store was queued under: a midstep anchor is filed
         # where the forward's grid snapped it, which `anchor_of` (the unsnapped
         # `checkpoint_end_pos`) does not name.
         own = self._anchor_hash.get(seq, -1)
         if own < 0:
             own = self.anchor_of(seq)
-        if own in chain:  # a rung past its own anchor must not release that anchor
-            cut = min(cut, chain.index(own))
-        self.note_supersedes(h, frozenset(chain[:cut]), anchor)
+        # A rung past its own anchor must not release that anchor.
+        cut = min(cut, pos.get(own, cut))
+        self.note_supersedes(h, pos, cut, anchor)
 
     def note_supersedes(
-        self, prefix_hash: int, hashes: frozenset[int], anchor: bool
+        self, prefix_hash: int, pos: dict[int, int], cut: int, anchor: bool
     ) -> None:
         """File the interior prompt-chain hashes a store being made at
-        `prefix_hash` supersedes, acted on once that store is READY, and
-        whether the image is a prompt-end anchor (the only kind released)."""
+        `prefix_hash` supersedes (those `pos` places below `cut`), acted on
+        once that store is READY, and whether the image is a prompt-end
+        anchor (the only kind released)."""
         checkpoint_id = self.store._pending_by_hash.get(prefix_hash, -1)
         if checkpoint_id < 0:
             return
         if anchor:
             self._anchors.add(checkpoint_id)
-        if hashes:
-            self._supersedes[checkpoint_id] = hashes
+        if cut:
+            self._supersedes[checkpoint_id] = (pos, cut)
 
     # -------------------------------- store -------------------------------- #
     def on_adopted(self, checkpoint_id: int) -> None:
@@ -156,8 +168,11 @@ class SupersedePolicy:
         if superseded:
             self._release_superseded(superseded, checkpoint_id)
 
-    def _release_superseded(self, hashes: frozenset[int], keep: int) -> None:
-        """Release READY prompt-end anchors filed under `hashes`.
+    def _release_superseded(
+        self, superseded: tuple[dict[int, int], int], keep: int
+    ) -> None:
+        """Release READY prompt-end anchors filed under a hash `pos` places
+        below `cut` (`superseded`).
 
         Each such image is an earlier turn's anchor at an interior boundary of
         a prompt whose own, deeper image just landed: a resume along that
@@ -176,12 +191,13 @@ class SupersedePolicy:
         record this changed. One pinned only by a restore is unindexed now and
         its units come back when the restore pin drops (as `unindex` does).
         """
+        pos, cut = superseded
         hit = False
         offloading = {pin.checkpoint_id for pin in self.store._offload_pins.values()}
         for prefix_hash, checkpoint_id in list(self.store.hash_to_checkpoint.items()):
             if (
                 checkpoint_id == keep
-                or prefix_hash not in hashes
+                or pos.get(prefix_hash, cut) >= cut
                 or checkpoint_id not in self._anchors
             ):
                 continue
