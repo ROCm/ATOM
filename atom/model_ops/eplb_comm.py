@@ -1025,17 +1025,20 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
         self._sends = []
         with _stream_ctx(self._stream):
             # 1. Every peer's receive buffer is free to overwrite.
-            _sync_stream(self._stream)
-            _cpu_barrier(self._cpu_group)
+            with torch.profiler.record_function("eplb.cco.pre_barrier"):
+                _sync_stream(self._stream)
+                _cpu_barrier(self._cpu_group)
             # 2. Direct P2P copy via copy engine (dtype-agnostic uint8 view).
-            for src_tensors, dst_rank, dst_slot in sends:
-                for src_t, peer_t in zip(src_tensors, self._peer_buffers[dst_rank]):
-                    _as_flat_u8(peer_t[dst_slot]).copy_(
-                        _as_flat_u8(src_t), non_blocking=True
-                    )
+            with torch.profiler.record_function("eplb.cco.p2p_copy"):
+                for src_tensors, dst_rank, dst_slot in sends:
+                    for src_t, peer_t in zip(src_tensors, self._peer_buffers[dst_rank]):
+                        _as_flat_u8(peer_t[dst_slot]).copy_(
+                            _as_flat_u8(src_t), non_blocking=True
+                        )
             # 3. Every push has landed in its receiver's buffer.
-            _sync_stream(self._stream)
-            _cpu_barrier(self._cpu_group)
+            with torch.profiler.record_function("eplb.cco.post_barrier"):
+                _sync_stream(self._stream)
+                _cpu_barrier(self._cpu_group)
 
     def close(self) -> None:
         self._peer_buffers.clear()
@@ -1402,10 +1405,13 @@ class AsyncEplbWorker:
                 for idx, layer_id in enumerate(job.layer_ids):
                     if self._stop_requested:
                         return
-                    copy_plan = job.transfer_fn(
-                        layer_id, job.old_meta, job.new_meta, bg_stream
-                    )
-                    _sync_stream(bg_stream)
+                    with torch.profiler.record_function(
+                        f"eplb.bg.transfer_layer_{layer_id}"
+                    ):
+                        copy_plan = job.transfer_fn(
+                            layer_id, job.old_meta, job.new_meta, bg_stream
+                        )
+                        _sync_stream(bg_stream)
                     consumed = CpuGpuEvent(use_cuda=self._use_cuda)
                     pending = PendingLayerCommit(
                         layer_id=layer_id,
@@ -1417,12 +1423,15 @@ class AsyncEplbWorker:
                         all_layer_ids=job.layer_ids,
                     )
                     self._pending_commit = pending
-                    consumed.wait(stream=bg_stream)
-                    # Host-issued DMA/RDMA writes (MoRIIO) are not stream-ordered;
-                    # synchronize bg_stream so main-thread move_from_buffer is
-                    # guaranteed done on the GPU before the next layer overwrites
-                    # recv_buffer.
-                    _sync_stream(bg_stream)
+                    with torch.profiler.record_function(
+                        f"eplb.bg.wait_consumed_{layer_id}"
+                    ):
+                        consumed.wait(stream=bg_stream)
+                        # Host-issued DMA/RDMA writes (MoRIIO) are not stream-ordered;
+                        # synchronize bg_stream so main-thread move_from_buffer is
+                        # guaranteed done on the GPU before the next layer overwrites
+                        # recv_buffer.
+                        _sync_stream(bg_stream)
             except BaseException as exc:
                 self._error = exc
                 self._in_progress = False
@@ -1456,15 +1465,19 @@ class AsyncEplbWorker:
         """
         if not self._in_progress and self._error is None:
             return False
-        if not self._all_ranks_ready(main_cpu_group):
-            return False
+        with torch.profiler.record_function("eplb.main.poll_ready"):
+            if not self._all_ranks_ready(main_cpu_group):
+                return False
         pending = self._pending_commit
         assert pending is not None
-        commit_fn(pending)
-        if pending.is_last:
-            self._in_progress = False
-        self._pending_commit = None
-        pending.consumed_event.record()
+        with torch.profiler.record_function(
+            f"eplb.main.commit_layer_{pending.layer_id}"
+        ):
+            commit_fn(pending)
+            if pending.is_last:
+                self._in_progress = False
+            self._pending_commit = None
+            pending.consumed_event.record()
         return True
 
     def drain(

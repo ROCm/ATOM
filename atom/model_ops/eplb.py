@@ -2882,6 +2882,7 @@ class EPLBManager:
         assert self.live_metadata is not None
         assert self._reusable_temp_buffers is not None
         layer_id = pending.layer_id
+        t0 = time.perf_counter()
         self.policy.before_layers_commit([layer_id])
         commit_layer(
             plan=pending.copy_plan,
@@ -2892,7 +2893,31 @@ class EPLBManager:
             layer_id=layer_id,
             cuda_stream=None,
         )
+        commit_ms = (time.perf_counter() - t0) * 1e3
         self._committed(layer_id)
+        stats = getattr(self, "_async_rebalance_stats", None)
+        if stats is not None:
+            stats["commit_ms"].append(commit_ms)
+            stats["moved_slots"] += len(pending.copy_plan)
+            if pending.is_last:
+                t_list = stats["transfer_ms"]
+                c_list = stats["commit_ms"]
+                wall_ms = (time.perf_counter() - stats["t_start"]) * 1e3
+                logger.info(
+                    "EPLB async rebalance #%d ep_rank=%d DONE: committed %d layers "
+                    "(moved_slots=%d, bg_transfer_avg=%.2fms, bg_transfer_max=%.2fms, "
+                    "main_commit_avg=%.2fms, main_commit_max=%.2fms, wall=%.1fms)",
+                    stats["rebalance_id"],
+                    self.live_metadata.ep_rank,
+                    len(c_list),
+                    stats["moved_slots"],
+                    sum(t_list) / max(len(t_list), 1),
+                    max(t_list) if t_list else 0.0,
+                    sum(c_list) / max(len(c_list), 1),
+                    max(c_list) if c_list else 0.0,
+                    wall_ms,
+                )
+                self._async_rebalance_stats = None
         if pending.is_last and self._move_listeners:
             layers = {i: self._moe_layers[i] for i in pending.all_layer_ids}
             p2l = self.live_metadata.physical_to_logical_map
@@ -2947,12 +2972,22 @@ class EPLBManager:
                 },
             )()
 
+            stats: dict[str, Any] = {
+                "rebalance_id": _rc,
+                "t_start": time.perf_counter(),
+                "transfer_ms": [],
+                "commit_ms": [],
+                "moved_slots": 0,
+            }
+            self._async_rebalance_stats = stats
+
             def _transfer_one(
                 layer_id: int,
                 old_m: Any,
                 new_m: Any,
                 bg_stream: torch.cuda.Stream | None,
             ) -> BufferCopyPlan:
+                t_tr0 = time.perf_counter()
                 plans = migrate_experts_chunk(
                     layer_ids=[layer_id],
                     old_meta=old_m,
@@ -2966,6 +3001,7 @@ class EPLBManager:
                     cuda_stream=bg_stream,
                     communicator=self._communicator,
                 )
+                stats["transfer_ms"].append((time.perf_counter() - t_tr0) * 1e3)
                 return plans[layer_id]
 
             self._async_worker.submit(
