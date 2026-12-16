@@ -255,11 +255,9 @@ def _tp_gate(
     **builder,
 ):
     """`tp_indexer_qsplit_world` for one deployment. It imports the TP group,
-    PCP and the P/D role at call time, so they are stood in there; below TP 2
-    the TP group is not read at all."""
+    PCP and the P/D role at call time, so they are stood in there."""
 
     def tp_group():
-        assert tp > 1, "a TP-1 run reads no TP group"
         return SimpleNamespace(device_group="tp")
 
     monkeypatch.setitem(

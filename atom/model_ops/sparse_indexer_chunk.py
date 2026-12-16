@@ -213,7 +213,10 @@ def tp_indexer_qsplit_world(
     the deployment's TP width (and its device group's), DP attention, TBO,
     PCP and P/D role. The builder supplies what is its own: the split's
     switch, whether it scores through gfx1250 OPUS, and the DCP width as it
-    reads it. Below TP 2 no split is possible and the TP group is not read."""
+    reads it. Below TP 2 no split is possible and it returns 1. It reads the
+    TP width through aiter's TP group, so it needs an initialized TP group
+    at any TP; a test that builds a builder without one stands in for this
+    helper."""
     from aiter.dist.parallel_state import (
         get_tensor_model_parallel_world_size,
         get_tp_group,
