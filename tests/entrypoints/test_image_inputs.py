@@ -329,14 +329,12 @@ def test_a_bilevel_or_palette_image_is_scaled_smoothly(mode, transparent, scaled
     assert len(set(column)) > 2  # every rule leaves a trace, none is dropped
 
 
-def test_a_scaled_transparent_page_reads_right_composited_or_not():
+def test_a_scaled_transparent_page_reads_as_composited_first():
     """Scaled, a transparent page keeps its alpha as Pillow scales it,
     premultiplied: composited after the scaling (Kimi-K3's chessboard, or
-    DeepSeek-V4.1's white) it reads as the page composited first. A pixel
-    left transparent through and through, which premultiplied scaling turns
-    black, keeps the color under it for a processor that drops the alpha.
-    Whether the transparency is a palette's, a gray or bilevel key, or an
-    alpha band, near zero or at it."""
+    the others' white) it reads as the page composited first. Whether the
+    transparency is a palette's, a gray or bilevel key, or an alpha band,
+    near zero or at it."""
     from atom.multimodal.media.image import over_white as _rgb
 
     page = Image.new("P", (100, 9000), 0)  # 0 transparent, over blue; 1 black
@@ -351,12 +349,12 @@ def test_a_scaled_transparent_page_reads_right_composited_or_not():
         bilevel.paste(0, (0, y, 100, y + 1))
         clear.paste((0, 255), (0, y, 100, y + 1))
         faint.paste((0, 0, 0, 255), (0, y, 100, y + 1))
-    for source, transparency, under in (
-        (page, 0, (0, 128, 255)),
-        (gray, 200, (200, 200, 200)),
-        (bilevel, 1, (255, 255, 255)),
-        (clear, None, (200, 200, 200)),
-        (faint, None, (0, 128, 255)),
+    for source, transparency in (
+        (page, 0),
+        (gray, 200),
+        (bilevel, 1),
+        (clear, None),
+        (faint, None),
     ):
         out = io.BytesIO()
         kwargs = {} if transparency is None else {"transparency": transparency}
@@ -373,14 +371,6 @@ def test_a_scaled_transparent_page_reads_right_composited_or_not():
             assert composited.size == expected.size, case
             pairs = zip(composited.tobytes(), expected.tobytes())
             assert max(abs(a - b) for a, b in pairs) <= 2, case
-            if detail == "high":  # rows transparent through and through
-                rgb, alpha = image.convert("RGB"), image.getchannel("A")
-                clear_rows = [y for y in range(16) if alpha.getpixel((0, y)) == 0]
-                assert clear_rows, case
-                # The color under it, but where scaling alone blends in a rule.
-                for y in clear_rows:
-                    got = rgb.getpixel((0, y))
-                    assert max(abs(a - b) for a, b in zip(got, under)) <= 16, case
 
 
 def test_an_rgb_color_key_is_dropped_on_scaling():

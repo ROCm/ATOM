@@ -303,29 +303,13 @@ def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
             image = image.convert("RGBA")
         elif image.mode in ("1", "P") or image.mode.startswith("I;16"):
             image = image.convert({"1": "L", "P": "RGB"}.get(image.mode, "I"))
-        if image.mode in ("RGBA", "LA"):
-            base = image.mode[:-1] if image.mode == "LA" else "RGB"
-            opaque = image.getchannel("A").getextrema()[0] == 255
-            color = None if opaque else image.convert(base)
-            # Alpha premultiplied, as a processor compositing it after its own
-            # resize reads it (Kimi-K3, over a chessboard).
-            image.thumbnail((fit, fit))
-            alpha = image.getchannel("A")
-            if color is not None and alpha.getextrema()[0] == 0:
-                # A pixel transparent through and through comes out black: it
-                # takes the color under it, scaled alone, for a processor that
-                # drops the alpha (HF's `convert_to_rgb`).
-                color.thumbnail((fit, fit))
-                scaled = image.convert(base)
-                scaled.paste(color, mask=alpha.point(lambda a: 255 if a == 0 else 0))
-                scaled.putalpha(alpha)
-                image = scaled
-        else:
-            image.thumbnail((fit, fit))
-            # A color key (RGB, 16-bit) no longer marks the pixels it did.
-            # shortcut: Kimi-K3 loses a scaled 16-bit page's key; send keyed
-            # 16-bit images through RGBA if one shows up.
-            image.info.pop("transparency", None)
+        # Alpha scales premultiplied, as a processor compositing it after its
+        # own resize reads it (Kimi-K3, over a chessboard).
+        image.thumbnail((fit, fit))
+        # A color key (RGB, 16-bit) no longer marks the pixels it did.
+        # shortcut: Kimi-K3 loses a scaled 16-bit page's key; send keyed
+        # 16-bit images through RGBA if one shows up.
+        image.info.pop("transparency", None)
     return image
 
 
