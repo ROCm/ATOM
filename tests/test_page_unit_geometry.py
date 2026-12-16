@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """Where a checkpoint image's bytes land in the MLA paged pool.
 
@@ -10,10 +11,11 @@ arithmetic over the runner's KV pool, so they live in
 members reach neither aiter nor the rest of atom -- and are tested here,
 directly, on the non-GPU runner.
 
-This is deliberately split out of `test_kda_checkpoint_slot_copy.py`: that file
-`importorskip`s the K3/GDN builder modules (they import aiter at load), so on a
-CI runner without aiter the *whole* module is skipped, and these PAGE-unit tests
--- the ones that decide where every checkpoint byte goes -- never ran there. The
+This is deliberately split out of `tests/gpu/test_kda_checkpoint_slot_copy.py`:
+that file imports the K3/GDN builder modules (they import aiter at load), so it
+runs only in the GPU suite, and these PAGE-unit tests -- the ones that decide
+where every checkpoint byte goes -- belong in the CPU suite, which every change
+runs. The
 builder mixes `PageUnitGeometryMixin` in over `GDNStateMixin`, so what runs here
 is the shipped arithmetic.
 """
