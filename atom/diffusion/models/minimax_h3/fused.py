@@ -20,17 +20,13 @@ is rounded to BF16 here too):
       [T, F] round trip.
 
 Enabled by ATOM_H3_FUSED_ELEMENTWISE=1 (CUDA/HIP bf16 tensors only), read once at
-import; aiter and Triton are imported only then. An op whose kernel cannot be
-imported stays unfused, and a warning says so once.
+import. Triton and aiter's op are imported only then, and without either the
+import fails, so a model asked to use the fused ops does not load unfused.
 """
-
-import logging
 
 import torch
 
 from atom.utils import envs
-
-logger = logging.getLogger(__name__)
 
 _ENABLED = envs.ATOM_H3_FUSED_ELEMENTWISE
 
@@ -39,58 +35,37 @@ def enabled_for(t: torch.Tensor) -> bool:
     return _ENABLED and t.device.type == "cuda" and t.dtype is torch.bfloat16
 
 
-def _import_gated_residual():
-    try:
-        from aiter.ops.triton.fusions.fused_indexed_gated_residual import (
-            fused_indexed_gated_residual,
-        )
-    except ImportError as exc:
-        logger.warning(
-            "ATOM_H3_FUSED_ELEMENTWISE=1, but aiter's fused_indexed_gated_residual "
-            "cannot be imported (%s); the DiT gated residual stays unfused",
-            exc,
-        )
-        return None
-    return fused_indexed_gated_residual
-
-
-_gated_residual = _import_gated_residual() if _ENABLED else None
-
-_silu_mul_kernel = None
 if _ENABLED:
     try:
         import triton
         import triton.language as tl
-    except ImportError as exc:
-        logger.warning(
-            "ATOM_H3_FUSED_ELEMENTWISE=1, but Triton cannot be imported (%s); "
-            "the DiT SiLU-multiply stays unfused",
-            exc,
+        from aiter.ops.triton.fusions.fused_indexed_gated_residual import (
+            fused_indexed_gated_residual,
         )
-    else:
+    except ImportError as exc:
+        raise ImportError(
+            "ATOM_H3_FUSED_ELEMENTWISE=1 needs Triton and aiter's "
+            f"fused_indexed_gated_residual, and importing them failed: {exc}"
+        ) from exc
 
-        @triton.jit
-        def _silu_mul_kernel(
-            H, OUT, n_cols, stride_h, stride_out, BLOCK_N: tl.constexpr
-        ):
-            row = tl.program_id(0).to(tl.int64)
-            cols = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
-            mask = cols < n_cols
-            g = tl.load(H + row * stride_h + cols, mask=mask, other=0.0).to(tl.float32)
-            u = tl.load(H + row * stride_h + n_cols + cols, mask=mask, other=0.0).to(
-                tl.float32
-            )
-            s = (
-                (g / (1.0 + tl.exp(-g))).to(tl.bfloat16).to(tl.float32)
-            )  # eager: bf16 silu
-            tl.store(OUT + row * stride_out + cols, (s * u).to(tl.bfloat16), mask=mask)
+    @triton.jit
+    def _silu_mul_kernel(H, OUT, n_cols, stride_h, stride_out, BLOCK_N: tl.constexpr):
+        row = tl.program_id(0).to(tl.int64)
+        cols = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask = cols < n_cols
+        g = tl.load(H + row * stride_h + cols, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(H + row * stride_h + n_cols + cols, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        s = (g / (1.0 + tl.exp(-g))).to(tl.bfloat16).to(tl.float32)  # eager: bf16 silu
+        tl.store(OUT + row * stride_out + cols, (s * u).to(tl.bfloat16), mask=mask)
 
 
 def modulate_gate(
     x: torch.Tensor, gate: torch.Tensor, other: torch.Tensor, indices: torch.Tensor
 ) -> torch.Tensor:
     """``x + gate[indices] * other`` in one aiter kernel; [T, H] bf16 in and out."""
-    return _gated_residual(
+    return fused_indexed_gated_residual(
         residual=x if x.stride(-1) == 1 else x.contiguous(),
         x=other if other.stride(-1) == 1 else other.contiguous(),
         gate=gate if gate.stride(-1) == 1 else gate.contiguous(),
@@ -110,11 +85,3 @@ def silu_mul(hidden: torch.Tensor) -> torch.Tensor:
         hidden, out, f, hidden.stride(0), out.stride(0), BLOCK_N=block
     )
     return out
-
-
-def gated_residual_available() -> bool:
-    return _gated_residual is not None
-
-
-def silu_mul_available() -> bool:
-    return _silu_mul_kernel is not None

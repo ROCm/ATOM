@@ -395,7 +395,7 @@ hardware, model configuration, and quality requirements:
 | Setting | Effect |
 | --- | --- |
 | `ATOM_H3_TEXT_ENCODER_RESIDENT=1` | Keep encoder weights on the device across requests when memory permits. |
-| `ATOM_H3_FUSED_ELEMENTWISE=1` | Fuse the gated residual (aiter `fused_indexed_gated_residual`) and SiLU-multiply (Triton), retaining BF16 storage rounding points; SiLU uses Triton exponential arithmetic. A kernel that cannot be imported leaves its op unfused, with a warning. |
+| `ATOM_H3_FUSED_ELEMENTWISE=1` | Fuse the gated residual (aiter `fused_indexed_gated_residual`) and SiLU-multiply (Triton), retaining BF16 storage rounding points; SiLU uses Triton exponential arithmetic. Needs Triton and that aiter op; without them the model does not load. |
 | `ATOM_H3_SYNC_FREE_LOOP=1` | Prepare timestep/layout tensors before denoising and read the accumulated finite check at the end. |
 | `ATOM_H3_VAE_AITER_ATTN=1` | Route supported unmasked BF16 video-VAE attention through AITER. |
 | `ATOM_DIFFUSION_FLYDSL_STRIDED=0` | Force contiguous Q/K/V copies for FlyDSL; strided views are enabled by default for this explicit backend. |

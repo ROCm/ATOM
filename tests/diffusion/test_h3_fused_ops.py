@@ -3,12 +3,11 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 """ATOM_H3_FUSED_ELEMENTWISE: the gated residual goes to aiter's
-fused_indexed_gated_residual with the eager rounding point, the DiT block
-dispatches to it, and a kernel that cannot be imported keeps its op unfused
-with a warning instead of falling back silently."""
+fused_indexed_gated_residual with the eager rounding point and the DiT block
+dispatches to it; with the switch on, a missing Triton or aiter op fails the
+import with an error naming the switch; with it off, neither is imported."""
 
 import importlib
-import logging
 import sys
 import types
 
@@ -22,22 +21,32 @@ AITER_OP = "aiter.ops.triton.fusions.fused_indexed_gated_residual"
 BF16 = torch.bfloat16
 
 
-class _Warnings(logging.Handler):
-    def __init__(self):
-        super().__init__(logging.WARNING)
-        self.messages = []
+def _fake_triton(mp):
+    """Enough of triton for fused.py to define its kernel; nothing launches it here."""
+    triton = types.ModuleType("triton")
+    language = types.ModuleType("triton.language")
+    language.constexpr = int
+    triton.language = language
+    triton.jit = lambda fn: fn
+    mp.setitem(sys.modules, "triton", triton)
+    mp.setitem(sys.modules, "triton.language", language)
 
-    def emit(self, record):
-        self.messages.append(record.getMessage())
 
-
-@pytest.fixture
-def warnings_logged():
-    handler = _Warnings()
-    log = logging.getLogger(fused.__name__)
-    log.addHandler(handler)
-    yield handler.messages
-    log.removeHandler(handler)
+def _fake_aiter_op(mp, op):
+    parent = None
+    for name in (
+        "aiter",
+        "aiter.ops",
+        "aiter.ops.triton",
+        "aiter.ops.triton.fusions",
+        AITER_OP,
+    ):
+        module = types.ModuleType(name)
+        if parent is not None:
+            setattr(parent, name.rsplit(".", 1)[1], module)
+        mp.setitem(sys.modules, name, module)
+        parent = module
+    parent.fused_indexed_gated_residual = op
 
 
 @pytest.fixture
@@ -45,26 +54,15 @@ def load_fused():
     """Re-import fused.py under a given switch and import outcome; restore it after."""
     mp = pytest.MonkeyPatch()
 
-    def load(enabled, gated_residual=None, triton_importable=False):
+    def load(enabled, gated_residual=None, triton=True):
         mp.setenv(SWITCH, "1" if enabled else "0")
         if gated_residual is None:
             mp.setitem(sys.modules, AITER_OP, None)
         else:
-            parent = None
-            for name in (
-                "aiter",
-                "aiter.ops",
-                "aiter.ops.triton",
-                "aiter.ops.triton.fusions",
-                AITER_OP,
-            ):
-                module = types.ModuleType(name)
-                if parent is not None:
-                    setattr(parent, name.rsplit(".", 1)[1], module)
-                mp.setitem(sys.modules, name, module)
-                parent = module
-            parent.fused_indexed_gated_residual = gated_residual
-        if not triton_importable:
+            _fake_aiter_op(mp, gated_residual)
+        if triton:
+            _fake_triton(mp)
+        else:
             mp.setitem(sys.modules, "triton", None)
             mp.setitem(sys.modules, "triton.language", None)
         module = importlib.reload(fused)
@@ -119,32 +117,27 @@ def test_dit_block_dispatches_the_gated_residual_to_aiter(load_fused):
     assert torch.equal(out, (x + gate.index_select(0, idx) * other).to(BF16))
 
 
-def test_unimportable_gated_residual_warns_once_and_stays_eager(
-    load_fused, warnings_logged
-):
-    mod = load_fused(True, None)
-    assert not mod.gated_residual_available()
+def test_switch_on_without_the_aiter_op_fails_the_import(load_fused):
+    with pytest.raises(
+        ImportError, match=f"{SWITCH}=1 needs Triton and aiter's"
+    ) as info:
+        load_fused(True, None)
+    assert "fused_indexed_gated_residual" in str(info.value)
+    assert isinstance(info.value.__cause__, ImportError)
+
+
+def test_switch_on_without_triton_fails_the_import(load_fused):
+    with pytest.raises(ImportError, match=f"{SWITCH}=1 needs Triton") as info:
+        load_fused(True, _RecordingGatedResidual(), triton=False)
+    assert "triton" in str(info.value.__cause__)
+
+
+def test_switch_off_imports_neither_and_stays_eager(load_fused):
+    # Neither aiter's op nor Triton can be imported: loading succeeds only if neither is tried.
+    load_fused(False, None, triton=False)
     x, gate, other, idx = _operands()
-    for _ in range(3):
-        out = dit._modulate_gate(x, gate, other, idx, dtype=BF16)
+    out = dit._modulate_gate(x, gate, other, idx, dtype=BF16)
     assert torch.equal(out, (x + gate.index_select(0, idx) * other).to(BF16))
-    hits = [m for m in warnings_logged if "fused_indexed_gated_residual" in m]
-    assert len(hits) == 1 and SWITCH in hits[0]
-
-
-def test_unimportable_triton_warns_and_keeps_silu_mul_eager(
-    load_fused, warnings_logged
-):
-    mod = load_fused(True, _RecordingGatedResidual())
-    assert mod.gated_residual_available() and not mod.silu_mul_available()
     hidden = torch.randn(4, 16, generator=torch.Generator().manual_seed(3)).to(BF16)
-    gate, up = hidden.chunk(2, dim=-1)
-    assert torch.equal(dit._silu_mul(hidden), torch.nn.functional.silu(gate) * up)
-    assert [m for m in warnings_logged if "Triton" in m and SWITCH in m]
-
-
-def test_switch_off_loads_neither_kernel_and_warns_nothing(load_fused, warnings_logged):
-    # aiter's op is importable and Triton is not: an import attempt of either would show.
-    mod = load_fused(False, _RecordingGatedResidual())
-    assert not mod.gated_residual_available() and not mod.silu_mul_available()
-    assert warnings_logged == []
+    g, up = hidden.chunk(2, dim=-1)
+    assert torch.equal(dit._silu_mul(hidden), torch.nn.functional.silu(g) * up)
