@@ -46,16 +46,17 @@ def schema_from_format(fmt, *, responses=False):
     schema = spec["schema"]
     from jsonschema import Draft202012Validator, SchemaError
 
+    from .schema import UnsupportedSchema, check_schema_safety
+
     try:
         # Regex syntax is checked by the bounded RE2 compiler below, not re.compile.
         Draft202012Validator.check_schema(schema, format_checker=None)
+        check_schema_safety(schema)
+        return json.dumps(schema, ensure_ascii=False)
     except SchemaError as exc:
         raise ValueError(f"Invalid JSON Schema: {exc.message}") from exc
-
-    from .schema import check_schema_safety
-
-    check_schema_safety(schema)
-    return json.dumps(schema, ensure_ascii=False)
+    except RecursionError as exc:  # the checks recurse per level of the schema
+        raise UnsupportedSchema("Unsupported JSON Schema: nested too deep") from exc
 
 
 def selected_tools(tools, tool_choice):
