@@ -156,10 +156,12 @@ def _resolve(schema, root: dict):
     return schema
 
 
-def _spend(budget: list[int], chars: int) -> None:
-    """Take ``chars`` from the tools' grammar budget, refusing past it."""
-    budget[0] -= chars
-    if budget[0] < 0:
+def _spend(budget: list[int], chars: int, kind: int = 0) -> None:
+    """Take ``chars`` from the tools' grammar budget, refusing past it: kind 0
+    the grammar's text, kind 1 the targets copied on the way (bounded alike, so
+    a body cannot make the builder copy past what its grammar may hold)."""
+    budget[kind] -= chars
+    if budget[kind] < 0:
         raise UnsupportedSchema(
             "Unsupported tool parameters schema: it expands to too large a grammar"
         )
@@ -199,7 +201,7 @@ def _localize(schema: dict, root: dict, budget: list[int]) -> dict:
             and (target := _pointer(ref, root)) is not None
         ):
             if id(target) not in names:
-                _spend(budget, len(json.dumps(target)))
+                _spend(budget, len(json.dumps(target)), kind=1)
                 i = len(names)
                 while f"root_ref_{i}" in taken:
                     i += 1
@@ -438,7 +440,7 @@ def build_tool_call_grammar(
     """
     calls, rules = [], []
     # As the DSML grammar's: past this, the tools' grammar is refused.
-    budget = [max(_MIN_GRAMMAR_CHARS, 2 * len(json.dumps(functions)))]
+    budget = [max(_MIN_GRAMMAR_CHARS, 2 * len(json.dumps(functions)))] * 2
     for i, function in enumerate(functions):
         rule, call_rules = _call_rules(i, function, budget)
         calls.append(rule)

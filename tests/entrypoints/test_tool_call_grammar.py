@@ -931,6 +931,22 @@ def test_tool_parameters_the_grammar_cannot_read_stay_unconstrained(
             "type": "object",
             "properties": {"a": {"type": "string"}},
         },
+        # About 900 K characters of grammar, under the 1 MiB limit: a copied
+        # target counts once, not again in the text that carries it.
+        {
+            "type": "object",
+            "properties": {
+                "big": {"type": "object", "description": "x" * 300_000},
+                "a": {
+                    "type": "object",
+                    "properties": {"v": {"$ref": "#/properties/big"}},
+                },
+                "b": {
+                    "type": "object",
+                    "properties": {"v": {"$ref": "#/properties/big"}},
+                },
+            },
+        },
         # A ref 200000 segments long: its walk is linear in that, not quadratic.
         {"type": "object", "x-a": {"$ref": "#/" + "/" * 200000}},
         # A keyword no check reads, nested past Python's recursion limit.
