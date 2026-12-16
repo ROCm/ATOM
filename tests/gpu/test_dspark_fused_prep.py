@@ -210,6 +210,9 @@ def test_ring_block_launch_refuses_a_ring_or_buffers_it_cannot_serve(case, match
         ("tb", "ring block of 2 x 5"),  # a table short of the block's rows
         ("ln", "ring block of 2 x 5"),
         ("T", "ring block of 2 x 4"),  # not the rows the launch was decided for
+        ("strided row_slots", "row_slots must be contiguous"),
+        ("strided anchors", "anchors must be contiguous"),
+        ("strided positions", "block_positions must be contiguous"),
         ("strided slots", "slots must be contiguous"),
     ],
 )
@@ -224,8 +227,12 @@ def test_ring_block_meta_refuses_rows_it_cannot_serve(bad, match):
         c[bad] = c[bad][:-1]
     elif bad == "T":
         c["positions"], c["slots"] = c["positions"][:, :4], c["slots"][:, :4]
-    else:
-        c["slots"] = c["slots"].t().contiguous().t()
+    elif bad in ("strided row_slots", "strided anchors"):  # 1-D, stride 2
+        name = bad.split()[1]
+        c[name] = torch.zeros(4, dtype=c[name].dtype, device=DEV)[::2]
+    else:  # 2-D, column-major
+        name = {"strided positions": "positions", "strided slots": "slots"}[bad]
+        c[name] = c[name].t().contiguous().t()
     with pytest.raises(ValueError, match=match):
         ring_block_meta(
             c["row_slots"],
