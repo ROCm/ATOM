@@ -130,44 +130,53 @@ def test_images_belong_to_user_messages_and_tool_results(role):
     assert checked.content == [_image(PNG)]
 
 
-def test_imaged_tool_results_take_call_order_where_the_template_sorts():
-    """Images bind in message order; K3's and DeepSeek-V4.1's encoders sort a
-    turn's results into call order, which would swap two results' images.
-    There, the results are put into call order first; a template that
-    renders them as sent (Qwen, MiniMax-M3) gets them as sent."""
-    calls = [{"id": i, "type": "function", "function": {"name": "f"}} for i in "abc"]
-    turn = ChatMessage(role="assistant", content="", tool_calls=calls[:2])
-    later = ChatMessage(role="assistant", content="", tool_calls=calls[2:])
+def test_imaged_tool_results_take_the_order_the_template_renders():
+    """Images bind in message order; K3's and DeepSeek-V4.1's templates sort
+    a turn's results into call order, which would swap two results' images.
+    Given the template, the results that carry images are put in the order
+    it renders them, read from one render; without it, as sent."""
+    calls = [{"id": i, "type": "function", "function": {"name": "f"}} for i in "ab"]
+    turn = ChatMessage(role="assistant", content="", tool_calls=calls)
 
     def result(call, *parts):
         return ChatMessage(role="tool", tool_call_id=call, content=[*parts, QUESTION])
 
-    def order(*messages, sorted_results=True):
-        checked = images.check_chat_images(
-            list(messages), sorted_results=sorted_results
+    def sorting(messages):  # renders a run's results by call id
+        tools = sorted(
+            (m for m in messages if m.role == "tool"),
+            key=lambda m: str(m.model_extra["tool_call_id"]),
         )
+        return "".join(m.content for m in tools if isinstance(m.content, str))
+
+    def order(*messages, render=sorting):
+        checked = images.check_chat_images(list(messages), render=render)
         return [(m.model_extra or {}).get("tool_call_id", m.role) for m in checked]
 
     swapped = [turn, result("b", _image(PNG)), result("a", _image(PNG))]
-    assert order(*swapped, sorted_results=False) == ["assistant", "b", "a"]
+    assert order(*swapped, render=None) == ["assistant", "b", "a"]
     assert order(*swapped) == ["assistant", "a", "b"]
-    # Each turn is ordered on its own.
-    assert order(*swapped, later, result("c", _image(PNG))) == [
+    # Only results with images move, among their own places.
+    note = ChatMessage(role="system", content="s")
+    assert order(turn, result("b", _image(PNG)), note, result("a", _image(PNG))) == [
         "assistant",
         "a",
+        "system",
         "b",
-        "assistant",
-        "c",
     ]
-    # Text-only results are rendered alike either way: left as sent.
     assert order(turn, result("b"), result("a")) == ["assistant", "b", "a"]
-    # An id that is not one of the turn's calls leaves its run as sent.
-    odd = [{**calls[0], "id": ["a"]}]
-    assert order(
-        ChatMessage(role="assistant", content="", tool_calls=odd),
-        result(["a"], _image(PNG)),
-        result("z", _image(PNG)),
-    ) == ["assistant", ["a"], "z"]
+
+    def failing(_messages):
+        raise ValueError("the request's own render reports it")
+
+    def dropping(_messages):
+        return "<tool image 1>"
+
+    def reversing(messages):  # an order no move can match
+        tools = [m for m in messages if m.role == "tool"][::-1]
+        return "".join(m.content for m in tools if isinstance(m.content, str))
+
+    for render in (failing, dropping, reversing):  # left as sent
+        assert order(*swapped, render=render) == ["assistant", "b", "a"]
 
 
 def test_a_request_carries_at_most_600_images():

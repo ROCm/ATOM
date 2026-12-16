@@ -313,6 +313,20 @@ def delivered_text(token_ids) -> str:
     return synthetic_token_text * len(token_ids)
 
 
+def _tool_image_render(tools):
+    """The chat template, for `check_chat_images` to read the order it puts
+    tool results in; None where it keeps them as sent."""
+    if not tool_results_sorted:
+        return None
+    return partial(
+        apply_chat_template,
+        tokenizer,
+        custom_message_encoder,
+        tools=tools,
+        preserve_tool_call_arguments=preserve_tool_call_arguments,
+    )
+
+
 def reasoning_channel(
     prompt_opens: bool, *, template_kwargs: dict[str, Any] | None
 ) -> ReasoningChannel:
@@ -2766,7 +2780,7 @@ async def _chat_completions(
         # Before any work: an image's source, form and place are the client's
         # to get right, and nothing is fetched until they are.
         messages = check_chat_images(
-            request.get_messages(), sorted_results=tool_results_sorted
+            request.get_messages(), render=_tool_image_render(request.tools)
         )
         assistant_prefix = None
         if beta:
@@ -3530,7 +3544,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
 
         messages = check_chat_images(
             [ChatMessage(**m) for m in openai_messages],
-            sorted_results=tool_results_sorted,
+            render=_tool_image_render(anthropic_to_openai_tools(request.tools)),
         )
 
         merged_kwargs = dict(default_chat_template_kwargs)
@@ -3982,7 +3996,7 @@ async def responses_create(raw_request: Request):
 
         messages = check_chat_images(
             [ChatMessage(**m) for m in openai_messages],
-            sorted_results=tool_results_sorted,
+            render=_tool_image_render(openai_tools),
         )
 
         merged_kwargs = dict(default_chat_template_kwargs)
@@ -4893,8 +4907,8 @@ def _setup_reasoning_and_tools(args) -> None:
     )
     if tool_results_sorted:
         logger.info(
-            "The chat template sorts tool results into call order; a turn's "
-            "imaged results are put into that order before their images bind."
+            "The chat template sorts tool results into call order; imaged "
+            "results are put in its render order before their images bind."
         )
     required_tool_channel = required_call_channel(tool_call_parser_cls, tokenizer)
 

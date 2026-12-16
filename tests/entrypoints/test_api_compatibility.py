@@ -1216,8 +1216,8 @@ def test_every_image_check_knows_whether_the_template_sorts_results(
     startup answer to the one image check."""
     seen = []
 
-    def check(messages, *, sorted_results):
-        seen.append(sorted_results)
+    def check(messages, *, render):
+        seen.append(render is not None)
         raise ValueError("checked")
 
     monkeypatch.setattr(api_server, "check_chat_images", check)

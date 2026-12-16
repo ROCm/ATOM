@@ -13,6 +13,7 @@ import functools
 import http.client
 import io
 import ipaddress
+import logging
 import socket
 import threading
 import time
@@ -44,7 +45,7 @@ _IMAGE_PARTS = frozenset({"image_url", "image", "file"})
 
 
 def check_chat_images(
-    messages: Sequence[Any], *, sorted_results: bool = False
+    messages: Sequence[Any], *, render: Callable[[list], str] | None = None
 ) -> list[Any]:
     """``messages`` with each image part in its ``image_url`` form, checked
     before anything is fetched.
@@ -54,10 +55,9 @@ def check_chat_images(
     like any other, so it cannot name a server path either. Images belong to
     ``user`` messages and to ``tool`` results, on every endpoint.
 
-    With ``sorted_results``, the chat template puts a turn's tool results
-    into the order of its calls (``template_sorts_tool_results``), while the
-    images are bound in message order: a turn's results that carry images are
-    put into that order first, so each is rendered with its own.
+    ``render`` is the chat template, given where it reorders tool results
+    (``template_sorts_tool_results``): the images are bound in message order,
+    so the results that carry them are put in the order it renders them.
     """
     checked, count = [], 0
     for message in messages:
@@ -74,42 +74,44 @@ def check_chat_images(
         checked.append(message)
     if count > MAX_IMAGES:
         raise ValueError(f"a request may carry at most {MAX_IMAGES} images")
-    return _results_in_call_order(checked) if sorted_results else checked
+    return _results_as_rendered(checked, render) if render else checked
 
 
-def _results_in_call_order(messages: list[Any]) -> list[Any]:
-    """Each run of tool results that carries an image, in the order of the
-    calls of the turn it follows. A run with an id that is not one of those
-    calls (the client's JSON: any value) is left as sent."""
-    out: list[Any] = []
-    calls: dict[str, int] = {}
-    run: list[Any] = []
+def _results_as_rendered(messages: list[Any], render: Callable) -> list[Any]:
+    """The tool results that carry images, moved among their own places into
+    the order ``render`` puts them in: the template's own answer, read from a
+    render with each such result's content a marker, and kept only if the
+    moved messages render in their new order too."""
+    at = [
+        i
+        for i, m in enumerate(messages)
+        if m.role == "tool"
+        and isinstance(m.content, list)
+        and any(map(_is_image, m.content))
+    ]
 
-    def close() -> None:
-        ids = [(m.model_extra or {}).get("tool_call_id") for m in run]
-        imaged = any(
-            isinstance(m.content, list) and any(map(_is_image, m.content)) for m in run
+    def rendered_order(ms: list[Any]) -> list[int] | None:
+        marked = list(ms)
+        for k, i in enumerate(at):
+            marked[i] = ms[i].model_copy(update={"content": f"<tool image {k}>"})
+        try:
+            text = render(marked)
+        except Exception:  # the request's own render reports it
+            logging.getLogger(__name__).debug("Tool image order", exc_info=True)
+            return None
+        places = [text.find(f"<tool image {k}>") for k in range(len(at))]
+        # A result the template does not show binds nothing: leave as sent.
+        return (
+            None if min(places) < 0 else sorted(range(len(at)), key=places.__getitem__)
         )
-        if imaged and all(isinstance(i, str) and i in calls for i in ids):
-            run.sort(key=lambda m: calls[m.model_extra["tool_call_id"]])
-        out.extend(run)
-        run.clear()
 
-    for message in messages:
-        if message.role == "tool":
-            run.append(message)
-            continue
-        close()
-        calls = {}
-        if message.role == "assistant":
-            ids = (
-                c.get("id")
-                for c in (message.model_extra or {}).get("tool_calls") or ()
-                if isinstance(c, Mapping)
-            )
-            calls = {i: at for at, i in enumerate(ids) if isinstance(i, str)}
-        out.append(message)
-    close()
+    if len(at) < 2 or (order := rendered_order(messages)) is None:
+        return messages
+    out = list(messages)
+    for i, k in zip(at, order):
+        out[i] = messages[at[k]]
+    if out != messages and rendered_order(out) != list(range(len(at))):
+        return messages
     return out
 
 
