@@ -301,7 +301,19 @@ def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
             image = image.convert("RGBA")
         elif image.mode in ("1", "P") or image.mode.startswith("I;16"):
             image = image.convert({"1": "L", "P": "RGB"}.get(image.mode, "I"))
-        image.thumbnail((fit, fit))
+        if image.mode in ("RGBA", "LA"):
+            # Pillow scales alpha premultiplied, which leaves a transparent
+            # pixel black: a processor that drops the alpha (HF's
+            # `convert_to_rgb`, DeepSeek-V4.1's) would show it so. The color
+            # and the alpha are scaled apart, the color under a transparent
+            # pixel kept, as unscaled.
+            alpha = image.getchannel("A")
+            image = image.convert(image.mode[:-1] if image.mode == "LA" else "RGB")
+            image.thumbnail((fit, fit))
+            alpha.thumbnail((fit, fit))
+            image.putalpha(alpha)
+        else:
+            image.thumbnail((fit, fit))
     return image
 
 

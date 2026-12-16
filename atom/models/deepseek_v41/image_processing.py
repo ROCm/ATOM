@@ -89,21 +89,10 @@ def plan_image_grid(width: int, height: int, args):
     )
 
 
-def _rgb(image: Image.Image) -> Image.Image:
-    """``image`` in RGB, its transparency over white as HF's ``convert_to_rgb``
-    puts it: dropping the alpha would show the color under transparent pixels,
-    which scaling (premultiplied) leaves black."""
-    if image.mode in ("RGBA", "LA", "PA", "RGBa", "La") or "transparency" in image.info:
-        rgba = image.convert("RGBA")
-        white = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-        return Image.alpha_composite(white, rgba).convert("RGB")
-    return image.convert("RGB")
-
-
 def preprocess_image(image: Image.Image, args):
     """Load and transform one image record into ViT patches."""
     p = args.patch_size
-    image = _rgb(image)
+    image = image.convert("RGB")
     n_llm_h, n_llm_w, best_height, best_width = plan_image_grid(
         image.width, image.height, args
     )

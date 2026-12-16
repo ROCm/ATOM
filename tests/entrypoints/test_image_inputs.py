@@ -329,34 +329,29 @@ def test_a_bilevel_or_palette_image_is_scaled_smoothly(mode, transparent, scaled
     assert len(set(column)) > 2  # every rule leaves a trace, none is dropped
 
 
-def test_a_transparent_page_keeps_a_white_background_for_deepseek_v41():
-    """Scaling with alpha is premultiplied, so a fully transparent pixel comes
-    out black; DeepSeek-V4.1's preprocessing puts it over white, as HF's
-    `convert_to_rgb` does, instead of dropping the alpha."""
-    from atom.models.deepseek_v41.image_processing import _rgb
-
-    page = Image.new("P", (100, 9000), 0)  # 0 transparent, 1 black
+def test_scaling_keeps_the_color_under_a_transparent_pixel():
+    """Pillow scales alpha premultiplied, which leaves a transparent pixel
+    black: a processor that drops the alpha (HF's `convert_to_rgb`,
+    DeepSeek-V4.1's) would show a transparent page's background black and lose
+    its black text. Scaled, the color under a transparent pixel is kept, as
+    unscaled; whether a palette's transparent color or an RGB color key."""
+    page = Image.new("P", (100, 9000), 0)  # 0 white and transparent, 1 black
     page.putpalette([255, 255, 255, 0, 0, 0])
+    keyed = Image.new("RGB", (100, 9000), (255, 255, 255))  # white the key
     for y in range(0, 9000, 7):
         page.paste(1, (0, y, 100, y + 1))
-    out = io.BytesIO()
-    page.save(out, format="PNG", transparency=0)
-    [image] = _load(_image(_data_url(out.getvalue())))
-    assert image.mode == "RGBA" and image.getpixel((45, 3))[3] == 0
-    rgb = _rgb(image)
-    assert rgb.getpixel((45, 3)) == (255, 255, 255)  # the background
-    assert min(rgb.getpixel((45, y))[0] for y in range(14)) < 128  # a rule
-    # A color key (RGB with a transparent color) likewise: red rules on black,
-    # the black transparent, at low detail and past the side limit.
-    keyed = Image.new("RGB", (100, 9000))
-    for y in range(0, 9000, 7):
-        keyed.paste((255, 0, 0), (0, y, 100, y + 1))
-    out = io.BytesIO()
-    keyed.save(out, format="PNG", transparency=(0, 0, 0))
-    for detail in ("low", "high"):
-        [image] = _load(_image(_data_url(out.getvalue()), detail=detail))
-        rgb = _rgb(image)
-        assert min(rgb.getpixel((x, 3))[1] for x in range(rgb.width)) > 128, detail
+        keyed.paste((0, 0, 0), (0, y, 100, y + 1))
+    for source, transparency in ((page, 0), (keyed, (255, 255, 255))):
+        out = io.BytesIO()
+        source.save(out, format="PNG", transparency=transparency)
+        for detail in ("low", "high"):
+            [image] = _load(_image(_data_url(out.getvalue()), detail=detail))
+            assert image.mode == "RGBA", (source.mode, detail)
+            assert image.getchannel("A").getextrema()[0] < 255  # still transparent
+            column = [image.convert("RGB").getpixel((0, y)) for y in range(64)]
+            # White between the rules (at 512 px, rows of white blend with a rule).
+            assert max(column)[0] >= 200, (source.mode, detail)  # not black
+            assert min(column)[0] < 255, (source.mode, detail)  # a rule left a trace
 
 
 def test_an_image_at_the_many_images_limit_loads_as_sent():
