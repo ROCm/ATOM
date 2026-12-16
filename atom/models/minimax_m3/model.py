@@ -779,6 +779,20 @@ def _register_deferred_tail_launch() -> None:
                 )
                 + f" (ATOM_M3_MOE_TAIL_JOIN={join})",
             )
+        if join == "none":
+            # Measured: at 16 users one decode step (1 request x 8 rows) sat in the
+            # launch's wait until its bound ran out (257.6 s), in 2 of 2 runs at the
+            # same point of the benchmark; a 1-user run of 48,627 steps had none. The
+            # launch waits inside its kernel for rows that another stream of the same
+            # GPU writes, and nothing orders that writer in front of it. The trigger
+            # is not isolated.
+            logger.warning(
+                "ATOM_M3_MOE_TAIL_JOIN=none is for 1-user experiments only: the MoE "
+                "tail launch waits in its kernel for the shared expert's rows from "
+                "another stream of the same GPU, and at 16 users one decode step "
+                "stalled for the wait's whole bound (257.6 s) in 2 of 2 runs. Use "
+                "the default ('ar') for anything else."
+            )
 
 class MiniMaxM3MoE(nn.Module):
     """MiniMax-M3 routed MoE for MXFP4 checkpoints."""
