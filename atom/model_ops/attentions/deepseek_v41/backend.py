@@ -721,7 +721,8 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             if batch.is_dummy_run or not batch.replaying
             else self._replay_layout(batch.replaying, spans)
         )
-        # Fabricated requests get private scratch.
+        # Fabricated requests get private scratch. It fuses like serving does,
+        # so the warm-up and chunk-fit forwards compile and time the fused kernels.
         cache = (
             PagedAttentionCache(
                 self.geometry,

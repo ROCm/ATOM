@@ -144,3 +144,118 @@ def test_zero_floor_resume_publishes_cached_boundaries_only_when_fused(device, f
     # A decode step keeps the zeros.
     step = publish([3, 0], [16, 0], decode=True)
     assert not step.swa_replay_start.any() and not step.swa_cached_until.any()
+
+
+def _handoff_builder(flag):
+    from atom.model_ops.attentions.deepseek_v41.backend import (
+        DeepseekV41MetadataBuilder,
+    )
+    from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
+    from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
+    from tests.attentions.deepseek_v41.helpers import metadata_buffers, metadata_builder
+
+    geo = V41PoolGeometry(
+        1, (), 32, 4, 512, 32, kv_dtype="fp8", speculative_tokens=2, layer_ratios=(0,)
+    )
+    builder = metadata_builder(DeepseekV41MetadataBuilder)
+    builder.geometry, builder.device, builder.block_size = geo, "cpu", 32
+    builder.max_bs = 4
+    builder.score_workspace = None
+    builder._prefill_window_staging = None
+    builder._prefill_window_fusion = flag
+    builder.cache = PagedAttentionCache(
+        geo, 4, 4, "cpu", max_tokens=8, fuse_norm_prefill=flag
+    )
+    builder.model_runner = SimpleNamespace(
+        forward_vars=metadata_buffers(4, 8, 2, "cpu", geo)
+    )
+    return builder
+
+
+@pytest.mark.parametrize("flag", [False, True])
+@pytest.mark.parametrize("phase", ["prefill", "decode", "verify", "dummy_prefill"])
+def test_builder_hands_the_fusion_policy_to_its_steps(flag, phase):
+    """The policy flag reaches `BatchStep.prefill_window_fusion` through the
+    builder's own step production, for prefill steps alone."""
+    builder = _handoff_builder(flag)
+    is_prefill = phase in ("prefill", "dummy_prefill")
+    length = {"prefill": 2, "dummy_prefill": 2, "decode": 1, "verify": 3}[phase]
+    count = 2
+    batch = SimpleNamespace(
+        is_dummy_run=phase == "dummy_prefill",
+        is_final_chunk=None,
+        replaying={},
+        state_slots_committed=[] if phase == "dummy_prefill" else list(range(count)),
+        req_ids=(-1,) * count if phase == "dummy_prefill" else tuple(range(count)),
+        num_scheduled_tokens=(length,) * count,
+        context_lens=(8 + length,) * count,
+        block_tables=((0, 1),) * count,
+        total_seqs_num=count,
+        total_tokens_num=count * length,
+    )
+    counts = builder.prepare_query_metadata(
+        np.asarray((length,) * count, dtype=np.int32), count, 8
+    )
+    for name, width in counts.items():
+        builder.model_runner.forward_vars[name].copy_to_gpu(width)
+    metadata, _ = builder._prepare(
+        batch,
+        count,
+        8,
+        is_prefill=is_prefill,
+        tentative=phase == "verify",
+        max_q_len=None if is_prefill else length,
+    )
+    step = metadata.step
+    assert step.decode is (not is_prefill)
+    # A dummy prefill runs on a private scratch cache, built with the same flag.
+    assert metadata.cache._fuse_norm_prefill is flag
+    assert step.prefill_window_fusion is (flag and is_prefill)
+
+
+@pytest.mark.parametrize("flag", [False, True])
+def test_decoder_tail_step_stays_unfused(flag):
+    """A bounded-replay tail records in a request graph and is built apart from
+    the forward's step: it keeps the deferred commit whatever the policy says."""
+    from atom.model_ops.attentions.deepseek_v41.backend import (
+        DECODER_ROWS,
+        DeepseekV41MetadataBuilder,
+    )
+    from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
+    from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
+    from tests.attentions.deepseek_v41.helpers import metadata_buffers, metadata_builder
+
+    geom = V41PoolGeometry(2, (), 32, 128, 512, 32, kv_dtype="fp8", layer_ratios=(0, 0))
+    builder = metadata_builder(DeepseekV41MetadataBuilder)
+    builder.geometry, builder.device, builder.block_size = geom, "cpu", 32
+    builder.max_bs, builder.max_num_batched_tokens = 8, 256
+    builder._decoder_replays = True
+    builder._prefill_window_fusion = flag
+    buffers = metadata_buffers(8, 256, 16, "cpu", geom)
+    builder.model_runner = SimpleNamespace(forward_vars=buffers)
+    buffers.update(
+        builder._step_buffer_copies(DECODER_ROWS, builder._step_buffer_names())
+        | builder._decoder_layout_buffers()
+    )
+    builder.cache = PagedAttentionCache(
+        geom, 16, 8, "cpu", max_tokens=256, fuse_norm_prefill=flag
+    )
+    lengths = (128, 128)
+    batch = SimpleNamespace(
+        is_dummy_run=False,
+        is_final_chunk=np.ones(2, dtype=np.bool_),
+        replaying={},
+        state_slots_committed=[1, 0],
+        req_ids=(0, 1),
+        num_scheduled_tokens=lengths,
+        context_lens=tuple(32 + x for x in lengths),
+        block_tables=(tuple(range(16)),) * 2,
+        total_seqs_num=2,
+        total_tokens_num=256,
+    )
+    counts = builder.prepare_query_metadata(np.array(lengths, dtype=np.int32), 2, 256)
+    for name, width in counts.items():
+        buffers[name].copy_to_gpu(width)
+    meta, _ = builder._prepare(batch, 2, 256, is_prefill=True)
+    assert meta.step.prefill_window_fusion is flag
+    assert meta.step.decoder.tail.prefill_window_fusion is False
