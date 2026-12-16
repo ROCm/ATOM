@@ -312,6 +312,11 @@ class FusedMoEConfig:
     in_dtype: torch.dtype | str | None = None
     # activation quant type -- to differentiate triton aiter mxfp4 kernels
     a_quant_dtype: torch.dtype | str | None = None
+    # The activation dtype the checkpoint declares, from the root config when
+    # the layer was built from a sub-config without one (a VL wrapper's
+    # text_config). Only MegaMoE reads it; the other methods keep a_quant_dtype,
+    # which reads the layer's own config.
+    checkpoint_a_quant_dtype: str | None = None
     # MXFP4 experts take MXFP8 activations (A8W4) at every token count rather
     # than aiter's per-arch default (A4W4 on gfx950's separated gate/up layout).
     # aiter has A8W4 kernels only for interleaved gate/up rows, so this also

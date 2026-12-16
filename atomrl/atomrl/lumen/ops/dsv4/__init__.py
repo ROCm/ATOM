@@ -5,7 +5,7 @@
 """Stateless DeepSeek-V4 operation wrappers and helpers.
 
 Exports are resolved lazily so importing this package does not load optional
-GPU kernels or the TileKernels-backed QAT implementation.
+GPU kernels.
 """
 
 from importlib import import_module
@@ -13,8 +13,10 @@ from importlib import import_module
 _EXPORTS = {
     "all_gather_cp": "cp_utils",
     "apply_rotary_emb": "rope",
-    "fp8_simulate": "qat",
-    "fp8_simulate_qat": "qat",
+    "fake_quant_groups": "fp8_fake_quant",
+    "fake_quant_kv_latent": "fp8_fake_quant",
+    "fake_quant_per_vector": "fp8_fake_quant",
+    "fake_quant_weight_blockwise": "fp8_fake_quant",
     "get_batched_indexer_bwd": "indexer",
     "get_batched_indexer_fwd": "indexer",
     "get_compress_topk_idxs_cp": "cp_utils",
@@ -35,8 +37,10 @@ _EXPORTS = {
 __all__ = [
     "all_gather_cp",
     "apply_rotary_emb",
-    "fp8_simulate",
-    "fp8_simulate_qat",
+    "fake_quant_groups",
+    "fake_quant_kv_latent",
+    "fake_quant_per_vector",
+    "fake_quant_weight_blockwise",
     "get_batched_indexer_bwd",
     "get_batched_indexer_fwd",
     "get_compress_topk_idxs_cp",

@@ -124,8 +124,9 @@ class KVBlockPool(ABC):
         """How many of the first `n` of `block_ids` (distinct) are held."""
 
     @abstractmethod
-    def publish(self, block_id: int, h: int, token_ids: array.array) -> None:
-        """Index `block_id` under the content hash of the tokens it now holds."""
+    def publish(self, block_id: int, h: int, token_ids: array.array | bytes) -> None:
+        """Index `block_id` under the content hash of the tokens it now holds:
+        an `array("i")` slice or its int32 bytes, kept as `Block.token_bytes`."""
 
     @abstractmethod
     def clear_index(self) -> None:
@@ -158,6 +159,11 @@ class KVBlockPool(ABC):
     @abstractmethod
     def free(self, block_id: int) -> None:
         """Drop one share of `block_id`."""
+
+    def free_many(self, block_ids: Iterable[int]) -> None:
+        """`free` each of `block_ids`, in order."""
+        for block_id in block_ids:
+            self.free(block_id)
 
     # ------------------------------ raw units ------------------------------ #
     @abstractmethod
@@ -209,9 +215,12 @@ class KVBlockPool(ABC):
         """Whether a background copy for `owner` is still in flight."""
         return False
 
-    def poll_fetches(self) -> None:
+    def poll_fetches(self) -> list[tuple[Hashable, list[int]]]:
         """Index what finished background copies brought in. Once per
-        scheduling pass, before any prefix walk."""
+        scheduling pass, before any prefix walk. For each owner whose copy
+        finished: which of the hashes it asked for are now indexed, by their
+        position among them."""
+        return []
 
     def take_block_copies(self) -> tuple[tuple[int, int], ...]:
         """Whole-block copies (source id, destination id) the batch being
