@@ -556,21 +556,24 @@ loads on <code class="docutils literal notranslate"><span class="pre">install_al
 <td><p><code class="docutils literal notranslate"><span class="pre">builders/dsv4.py</span></code>, <code class="docutils literal notranslate"><span class="pre">builders/llama.py</span></code></p></td>
 </tr>
 <tr class="row-even"><td><p><strong>MODEL_BUILD</strong></p></td>
-<td class="text-right"><p>11</p></td>
+<td class="text-right"><p>12</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">builders/dsv4.py</span></code>, <code class="docutils literal notranslate"><span class="pre">builders/megatron_model.py</span></code></p></td>
 </tr>
 <tr class="row-odd"><td><p><strong>TRAINING</strong></p></td>
-<td class="text-right"><p>4</p></td>
+<td class="text-right"><p>6</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">training/megatron_hooks.py</span></code></p></td>
 </tr>
 <tr class="row-even"><td><p><strong>Total</strong></p></td>
-<td class="text-right"><p><strong>63</strong></p></td>
+<td class="text-right"><p><strong>66</strong></p></td>
 <td><p></p></td>
 </tr>
 </tbody>
 </table>
 </div>
-<p>IMPORT patches: <strong>14 default-on</strong>, <strong>2 opt-in</strong> (<code class="docutils literal notranslate"><span class="pre">split_along_dim</span></code>, <code class="docutils literal notranslate"><span class="pre">cross_entropy</span></code>).</p>
+<p>The default IMPORT selection contains 18 patches. Nine of those require an
+explicit environment flag to run. The fused router can be disabled with
+<code class="docutils literal notranslate"><span class="pre">LUMEN_MOE_FUSED_ROUTER=0</span></code>. Two other patches, <code class="docutils literal notranslate"><span class="pre">split_along_dim</span></code> and
+<code class="docutils literal notranslate"><span class="pre">cross_entropy</span></code>, are outside the default selection.</p>
 </section>
 </section>
 <hr class="docutils" />
@@ -603,7 +606,7 @@ loads on <code class="docutils literal notranslate"><span class="pre">install_al
 </tr>
 <tr class="row-even"><td><p><strong>MODEL_BUILD</strong></p></td>
 <td><p>During spec / model construction</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">get_dsv4_spec</span></code>, <code class="docutils literal notranslate"><span class="pre">lumen_gpt_builder</span></code>, <code class="docutils literal notranslate"><span class="pre">apply_lora</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">get_dsv4_spec</span></code>, <code class="docutils literal notranslate"><span class="pre">dsv4_gpt_builder</span></code>, <code class="docutils literal notranslate"><span class="pre">lumen_gpt_builder</span></code>, <code class="docutils literal notranslate"><span class="pre">apply_lora</span></code></p></td>
 </tr>
 <tr class="row-odd"><td><p><strong>TRAINING</strong></p></td>
 <td><p>Training loop hooks</p></td>
@@ -669,8 +672,8 @@ python3<span class="w"> </span>-m<span class="w"> </span>atomrl.lumen.patches<sp
 <td><p><code class="docutils literal notranslate"><span class="pre">install_cross_entropy()</span></code></p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">dsv4_gpt_builder()</span></code></p></td>
-<td><p>CONFIG_BUILD</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">{dsv4,</span> <span class="pre">builder}</span></code></p></td>
+<td><p>CONFIG_BUILD before the spec, MODEL_BUILD after GPTModel construction</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">{dsv4,</span> <span class="pre">builder}</span></code>, then <code class="docutils literal notranslate"><span class="pre">names={&quot;moe_training&quot;}</span></code></p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">get_dsv4_spec()</span></code></p></td>
 <td><p>CONFIG_BUILD + MODEL_BUILD</p></td>
@@ -943,7 +946,7 @@ Applied by: <code class="docutils literal notranslate"><span class="pre">run_lor
 <hr class="docutils" />
 <section id="import-patches-megatron-runtime-monkey-patches">
 <h2>IMPORT patches (Megatron runtime monkey-patches)<a class="headerlink" href="#import-patches-megatron-runtime-monkey-patches" title="Link to this heading">¶</a></h2>
-<p>Module: <code class="docutils literal notranslate"><span class="pre">lumen/patches/runtime/megatron_import.py</span></code>
+<p>Modules: <code class="docutils literal notranslate"><span class="pre">lumen/patches/runtime/megatron_import.py</span></code> and <code class="docutils literal notranslate"><span class="pre">lumen/patches/runtime/moe_fused_router.py</span></code>
 Re-export: <code class="docutils literal notranslate"><span class="pre">lumen/models/megatron_patches.py</span></code>
 Applied by: <code class="docutils literal notranslate"><span class="pre">install_all()</span></code> on <code class="docutils literal notranslate"><span class="pre">import</span> <span class="pre">atomrl.lumen.models.megatron</span></code></p>
 <div class="table-wrapper colwidths-auto docutils container">
@@ -984,7 +987,7 @@ Applied by: <code class="docutils literal notranslate"><span class="pre">install
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">moe_fused_router</span></code></p></td>
 <td><p>core, moe, megatron</p></td>
 <td><p>yes</p></td>
-<td><p>—</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">LUMEN_MOE_FUSED_ROUTER=0</span></code> disables</p></td>
 <td><p>Lumen fused MoE router top-k and aux-loss ops in <code class="docutils literal notranslate"><span class="pre">moe_utils</span></code></p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">swiglu_fp8</span></code></p></td>
@@ -1105,6 +1108,18 @@ checkpoint quant, embedding/output dequant hooks).</p>
 <td><p>—</p></td>
 <td><p>Optimizer post-step hook for FP8 param gather / weight quant once</p></td>
 </tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">mxfp4_weight_cache_hook</span></code></p></td>
+<td><p>mxfp4, training, megatron</p></td>
+<td><p>no</p></td>
+<td><p>—</p></td>
+<td><p>Invalidate cached MXFP4 weights after each optimizer step</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">gc_freeze_hook</span></code></p></td>
+<td><p>training, megatron</p></td>
+<td><p>no</p></td>
+<td><p>—</p></td>
+<td><p>Freeze long-lived Python objects after warmup to reduce garbage collection pauses</p></td>
+</tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">fp8_param_storage_hook</span></code></p></td>
 <td><p>fp8, training, megatron</p></td>
 <td><p>no</p></td>
@@ -1130,12 +1145,13 @@ checkpoint quant, embedding/output dequant hooks).</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">atomrl.lumen.patches</span><span class="w"> </span><span class="kn">import</span> <span class="n">apply_training_patches</span>
 
 <span class="c1"># LLaMA 3.1 pretrain</span>
-<span class="n">apply_training_patches</span><span class="p">(</span><span class="n">names</span><span class="o">=</span><span class="p">{</span><span class="s2">"fp8_param_gather_hook"</span><span class="p">})</span>
+<span class="n">apply_training_patches</span><span class="p">(</span><span class="n">names</span><span class="o">=</span><span class="p">{</span><span class="s2">"fp8_param_gather_hook"</span><span class="p">,</span> <span class="s2">"mxfp4_weight_cache_hook"</span><span class="p">})</span>
 
-<span class="c1"># LLaMA 2 LoRA finetune (all hooks; dependency order is automatic)</span>
+<span class="c1"># LLaMA 2 LoRA fine-tuning</span>
 <span class="n">apply_training_patches</span><span class="p">(</span>
     <span class="n">names</span><span class="o">=</span><span class="p">{</span>
         <span class="s2">"fp8_param_gather_hook"</span><span class="p">,</span>
+        <span class="s2">"mxfp4_weight_cache_hook"</span><span class="p">,</span>
         <span class="s2">"fp8_param_storage_hook"</span><span class="p">,</span>
         <span class="s2">"hip_graphs_hook"</span><span class="p">,</span>
         <span class="s2">"val_loss_early_stop_hook"</span><span class="p">,</span>
@@ -1213,55 +1229,61 @@ checkpoint quant, embedding/output dequant hooks).</p>
 </tr>
 </thead>
 <tbody>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">core_attention_spec</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">moe_training</span></code></p></td>
+<td><p>MODEL_BUILD</p></td>
+<td><p>megatron, lumen, builder, model, moe</p></td>
+<td><p>Shared provider, DSV4 builder and native AtomRL engine, by name</p></td>
+<td><p>Apply the opt-in routing options after constructing the model</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">core_attention_spec</span></code></p></td>
 <td><p>MODEL_BUILD</p></td>
 <td><p>megatron, lumen, builder, spec</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">lumen_gpt_builder</span></code> (local spec)</p></td>
 <td><p>Inject <code class="docutils literal notranslate"><span class="pre">LumenDotProductAttention</span></code> into layer spec</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">norms_in_spec</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">norms_in_spec</span></code></p></td>
 <td><p>MODEL_BUILD</p></td>
 <td><p>megatron, lumen, builder, spec</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">lumen_gpt_builder</span></code> (local spec)</p></td>
 <td><p>Inject Lumen norm factories into layer spec; the Q/K norms are left to <code class="docutils literal notranslate"><span class="pre">qk_rmsnorm</span></code> when <code class="docutils literal notranslate"><span class="pre">LUMEN_QK_RMSNORM=1</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">mla_attention_spec</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">mla_attention_spec</span></code></p></td>
 <td><p>MODEL_BUILD</p></td>
 <td><p>megatron, lumen, builder, spec, mla</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">lumen_gpt_builder_with_spec</span></code></p></td>
 <td><p>Inject <code class="docutils literal notranslate"><span class="pre">LumenDotProductAttentionMLA</span></code> when <code class="docutils literal notranslate"><span class="pre">--multi-latent-attention</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">model_norms</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">model_norms</span></code></p></td>
 <td><p>MODEL_BUILD</p></td>
 <td><p>megatron, lumen, builder, model</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">lumen_gpt_builder</span></code></p></td>
 <td><p>Replace built norms when <code class="docutils literal notranslate"><span class="pre">--lumen-rmsnorm</span></code> / <code class="docutils literal notranslate"><span class="pre">--lumen-norm</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">fused_swiglu_mlp</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">fused_swiglu_mlp</span></code></p></td>
 <td><p>MODEL_BUILD</p></td>
 <td><p>megatron, lumen, builder, model, mlp</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">lumen_gpt_builder_with_spec</span></code></p></td>
 <td><p>AITER fused SwiGLU when <code class="docutils literal notranslate"><span class="pre">--lumen-fused-mlp</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">qk_rmsnorm</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">qk_rmsnorm</span></code></p></td>
 <td><p>MODEL_BUILD</p></td>
 <td><p>megatron, lumen, builder, model</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">lumen_gpt_builder</span></code>, <code class="docutils literal notranslate"><span class="pre">lumen_gpt_builder_with_spec</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">LUMEN_QK_RMSNORM=1</span></code>: Lumen Triton RMSNorm on the Q norm; K keeps Megatron’s module</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">legacy_input_norm_ckpt</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">legacy_input_norm_ckpt</span></code></p></td>
 <td><p>MODEL_BUILD</p></td>
 <td><p>megatron, lumen, builder, model, checkpoint</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">lumen_gpt_builder</span></code> (local spec)</p></td>
 <td><p>Load fused TE <code class="docutils literal notranslate"><span class="pre">linear_qkv.layer_norm_weight</span></code> keys into <code class="docutils literal notranslate"><span class="pre">input_layernorm.weight</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">parity_dump</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">parity_dump</span></code></p></td>
 <td><p>MODEL_BUILD</p></td>
 <td><p>megatron, lumen, builder, model, debug</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">lumen_gpt_builder</span></code> (local spec)</p></td>
 <td><p>Dump layer-0 activations on rank 0 when <code class="docutils literal notranslate"><span class="pre">QWEN_PARITY_DUMP_DIR</span></code> is set</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">lora_layernorm_linear</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">lora_layernorm_linear</span></code></p></td>
 <td><p>MODEL_BUILD</p></td>
 <td><p>lora, lumen, megatron, model</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">apply_lora</span></code></p></td>
@@ -1270,6 +1292,51 @@ checkpoint quant, embedding/output dequant hooks).</p>
 </tbody>
 </table>
 </div>
+</section>
+<section id="moe-training">
+<h3>MoE training<a class="headerlink" href="#moe-training" title="Link to this heading">¶</a></h3>
+<p>The <code class="docutils literal notranslate"><span class="pre">moe_training</span></code> MODEL_BUILD patch is opt-in. The shared Megatron model
+provider applies it after Lumen has replaced any expert modules. The DSV4
+builder and the native AtomRL engine apply it before DDP. All three use
+the same implementation in <code class="docutils literal notranslate"><span class="pre">patches/builders/moe.py</span></code>.</p>
+<div class="table-wrapper colwidths-auto docutils container">
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Megatron CLI</p></th>
+<th class="head"><p>AtomRL <code class="docutils literal notranslate"><span class="pre">megatron_cfg</span></code></p></th>
+<th class="head"><p>Default</p></th>
+<th class="head"><p>Effect</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--freeze-moe-router</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">freeze_moe_router</span></code></p></td>
+<td><p>false</p></td>
+<td><p>Freeze router parameters and skip their weight gradient while keeping the input gradient.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--moe-expert-probs-dtype</span> <span class="pre">fp32</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">moe_expert_probs_dtype</span></code></p></td>
+<td><p>unset</p></td>
+<td><p>Cast fp64 probabilities only as they enter the experts. Router logits, softmax and top-k retain their configured precision.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--moe-router-sorted-topk</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">moe_router_sorted_topk</span></code></p></td>
+<td><p>false</p></td>
+<td><p>Use training order for Megatron’s unfused top-k in no-grad forwards.</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>The probability hook belongs to the expert module. The gating backward
+and top-k wrappers install once per process. Trainable gates keep their
+weight gradients. AtomRL forward-only engines honor the probability and
+top-k options and skip freezing. DSV4’s existing <code class="docutils literal notranslate"><span class="pre">--moe-router-freeze-gate</span></code>
+source option remains independent.</p>
+<p><code class="docutils literal notranslate"><span class="pre">models/moe_expert_placement.py</span></code> shares routed-token counts and the
+load-balancing algorithm. <code class="docutils literal notranslate"><span class="pre">balanced_placement</span></code> returns the expert in
+each slot. Qwen3 uses its inverse for runtime dispatch. The existing
+<code class="docutils literal notranslate"><span class="pre">LUMEN_EXPERT_REMAP</span></code> workflow uses the first batch. AtomRL retains its
+load file, weight mapping, export and checkpoint rules.</p>
 </section>
 <section id="dsv4-builder-lumen-patches-builders-dsv4-py">
 <span id="dsv4-builder-lumenpatchesbuildersdsv4py"></span><h3>DSV4 builder (<code class="docutils literal notranslate"><span class="pre">lumen/patches/builders/dsv4.py</span></code>)<a class="headerlink" href="#dsv4-builder-lumen-patches-builders-dsv4-py" title="Link to this heading">¶</a></h3>
@@ -1548,6 +1615,7 @@ is separate from the Megatron training patch registry.</p>
 <li><a class="reference internal" href="#shared-megatron-args-lumen-patches-builders-megatron-args-py">Shared Megatron ARGS (<code class="docutils literal notranslate"><span class="pre">lumen/patches/builders/megatron_args.py</span></code>)</a></li>
 <li><a class="reference internal" href="#llama-builder-lumen-patches-builders-llama-py">LLaMA builder (<code class="docutils literal notranslate"><span class="pre">lumen/patches/builders/llama.py</span></code>)</a></li>
 <li><a class="reference internal" href="#generic-gpt-model-build-lumen-patches-builders-megatron-model-py">Generic GPT MODEL_BUILD (<code class="docutils literal notranslate"><span class="pre">lumen/patches/builders/megatron_model.py</span></code>)</a></li>
+<li><a class="reference internal" href="#moe-training">MoE training</a></li>
 <li><a class="reference internal" href="#dsv4-builder-lumen-patches-builders-dsv4-py">DSV4 builder (<code class="docutils literal notranslate"><span class="pre">lumen/patches/builders/dsv4.py</span></code>)</a></li>
 </ul>
 </li>
