@@ -19,7 +19,7 @@ from atomrl.lumen.models.dsv4.megatron.fp8 import (
     dsv4_linear_fp8_enabled,
     enable_fp8_for_dsv4_model,
 )
-from atomrl.lumen.patches.builders import apply_config_build
+from atomrl.lumen.patches.builders import apply_config_build, apply_model_build
 from atomrl.lumen.patches.builders.dsv4 import add_dsv4_pretrain_args
 
 __all__ = [
@@ -146,6 +146,7 @@ def dsv4_gpt_builder(
         vp_stage=vp_stage,
         pg_collection=pg_collection,
     )
+    apply_model_build(config=config, args=args, model=model, names={"moe_training"})
     return model
 
 
