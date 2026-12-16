@@ -111,6 +111,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_minimax_m3_model_without_a_configured_parser_reads_mm_think() {
+        // The fallback names `minimax_m3`: before it is registered, an M3 model has no
+        // reasoning parser, though the crate's `minimax` pattern matches the name.
+        let unregistered = ReasoningParserFactory::new();
+        assert!(!check_reasoning_parser_availability(
+            &unregistered,
+            None,
+            "MiniMax-M3"
+        ));
+
         let factory = ReasoningParserFactory::new();
         crate::reasoning::register(&factory);
         for model in ["minimax-m3", "MiniMax-M3"] {
@@ -118,6 +127,17 @@ mod tests {
             let mut parser = create_reasoning_parser(&factory, None, model).unwrap();
             assert_eq!(parser.model_type(), crate::reasoning::MINIMAX_M3);
             let r = parser
+                .detect_and_parse_reasoning("<mm:think>17*23=391.</mm:think>391")
+                .unwrap();
+            assert_eq!(
+                (r.reasoning_text.as_str(), r.normal_text.as_str()),
+                ("17*23=391.", "391")
+            );
+            // The pooled parser, which non-streaming chats split with, takes it too.
+            let pooled = get_reasoning_parser(&factory, None, model);
+            let mut pooled = pooled.lock().await;
+            assert_eq!(pooled.model_type(), crate::reasoning::MINIMAX_M3);
+            let r = pooled
                 .detect_and_parse_reasoning("<mm:think>17*23=391.</mm:think>391")
                 .unwrap();
             assert_eq!(
