@@ -76,12 +76,15 @@ class _GateArgs(ctypes.Structure):
 
 
 @cache
-def _kernels():
-    """(hip, {name: function}), or None when the module cannot be built or loaded."""
+def _kernels(device):
+    """(hip, {name: function}) loaded on CUDA device index `device`, or None when
+    the module cannot be built or loaded. HIP module handles belong to the
+    device they were loaded on, so each device loads its own."""
     names = ("mhc_rows_gfx942_post", "mhc_rows_gfx942_nopost", "mhc_gates_rows_gfx942")
     try:
         # the post-mix keeps separate multiplies and adds, as the Triton seam stores it
-        return hip_gfx942.load(_SRC, names, ("-ffp-contract=off",))
+        with torch.cuda.device(device):
+            return hip_gfx942.load(_SRC, names, ("-ffp-contract=off",))
     except (OSError, subprocess.CalledProcessError, RuntimeError) as e:
         logger.warning(
             "gfx942 mHC rows seam unavailable, keeping the Triton seam: %s", e
@@ -97,15 +100,13 @@ def _arch_ok():
 
 
 def _hilo(fn):
-    """[64, 4H] bf16: fn's hi rows, lo rows and zero rows, cached on the weight."""
-    cached = getattr(fn, "_atom_gfx942_hilo", None)
-    if cached is not None and cached[0] == fn._version:
-        return cached[1]
+    """[64, 4H] bf16: fn's hi rows, lo rows and zero rows. Built on every call,
+    not cached: weight loading and updates write fn in place through `.data`,
+    which changes neither its version nor its address, and a captured graph
+    then rebuilds it from fn's current values on each replay."""
     hi = fn.to(torch.bfloat16)
     pad = hi.new_zeros(64 - 2 * fn.shape[0], fn.shape[1])
-    hilo = torch.cat([hi, (fn - hi.float()).to(torch.bfloat16), pad], 0).contiguous()
-    fn._atom_gfx942_hilo = (fn._version, hilo)
-    return hilo
+    return torch.cat([hi, (fn - hi.float()).to(torch.bfloat16), pad], 0)
 
 
 def applies(
@@ -131,17 +132,13 @@ def applies(
         or norm_weight.dtype not in (torch.bfloat16, torch.float32)
         or not norm_weight.is_contiguous()
         or norm_weight.data_ptr() % 16
-        or (
-            torch.cuda.is_current_stream_capturing()
-            and getattr(hc_fn, "_atom_gfx942_hilo", None) is None
-        )
     ):
         return False
     if sublayer_output is not None:
         flat = sublayer_output.reshape(rows, hidden)
         if flat.stride(1) != 1 or flat.stride(0) % 8 or flat.data_ptr() % 16:
             return False
-    return _arch_ok() and _kernels() is not None
+    return _arch_ok() and _kernels(residual.device.index) is not None
 
 
 def pre_delayed_rows(
@@ -163,7 +160,7 @@ def pre_delayed_rows(
 ):
     """`(new_residual, normed, pre, post, comb)` of the seam; new_residual is
     `residual` itself when no post is owed. Shapes as the Triton seam's."""
-    hip, fns = _kernels()
+    hip, fns = _kernels(residual.device.index)
     hc_mult, hidden = residual.shape[-2:]
     flat = residual.view(-1, hc_mult, hidden)
     rows = flat.shape[0]
@@ -198,7 +195,11 @@ def pre_delayed_rows(
     )
     kernel = "mhc_rows_gfx942_post" if with_post else "mhc_rows_gfx942_nopost"
     rows_per_block = _BLOCK // 64  # one wave per row
-    hip.launch(fns[kernel], (rows + rows_per_block - 1) // rows_per_block, _BLOCK, args)
+    # on residual's device: its module handles, context and current stream
+    with torch.cuda.device(dev):
+        hip.launch(
+            fns[kernel], (rows + rows_per_block - 1) // rows_per_block, _BLOCK, args
+        )
 
     copies = new_residual.view(rows, hc_mult * hidden)
     hilo = _hilo(hc_fn)
@@ -233,7 +234,8 @@ def pre_delayed_rows(
         post_mult,
     )
     # one thread per row
-    hip.launch(
-        fns["mhc_gates_rows_gfx942"], (rows + _BLOCK - 1) // _BLOCK, _BLOCK, gargs
-    )
+    with torch.cuda.device(dev):
+        hip.launch(
+            fns["mhc_gates_rows_gfx942"], (rows + _BLOCK - 1) // _BLOCK, _BLOCK, gargs
+        )
     return new_residual.view_as(residual), normed, pre, post, comb

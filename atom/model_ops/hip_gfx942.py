@@ -94,8 +94,9 @@ def _code_object(src, flags):
 
 
 def load(src, names, flags=()):
-    """`(hip, {name: function})` for the kernels `names` in HIP source `src`.
-    Raises OSError, CalledProcessError or RuntimeError when it cannot build or load."""
+    """`(hip, {name: function})` for the kernels `names` in HIP source `src`,
+    loaded on the current device: launch them only under that device. Raises
+    OSError, CalledProcessError or RuntimeError when it cannot build or load."""
     hip = Hip()
     module = ctypes.c_void_p()
     hip.check(
