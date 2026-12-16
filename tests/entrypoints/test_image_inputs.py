@@ -225,8 +225,11 @@ def _png_header(width, height):
 
 
 def test_a_huge_image_is_refused_from_its_header():
-    """Pillow refuses a 20000x20000 header on opening."""
-    with pytest.raises(ValueError, match="image too large"):
+    """Pillow refuses a 20000x20000 header on opening: the client reads the
+    server's limit, not Pillow's."""
+    with pytest.raises(
+        ValueError, match=r"^an image is at most 67108864 pixels \(8192x8192\)$"
+    ):
         _load(_image(_data_url(_png_header(20000, 20000))))
 
 
@@ -303,13 +306,19 @@ def test_a_scaled_image_holds_at_most_a_side_squared_pixels():
         _load(_image(_data_url(_png_header(4097, 4096))), *[_image(PNG)] * 14)
 
 
-@pytest.mark.parametrize("mode, scaled", [("1", "L"), ("P", "RGBA")])
-def test_a_bilevel_or_palette_image_is_scaled_smoothly(mode, scaled):
+@pytest.mark.parametrize(
+    "mode, transparent, scaled",
+    [("1", False, "L"), ("P", False, "RGB"), ("P", True, "RGBA")],
+)
+def test_a_bilevel_or_palette_image_is_scaled_smoothly(mode, transparent, scaled):
     """Pillow scales `1` and `P` by dropping rows, so a scanned page's
-    one-pixel rules would vanish: they are scaled as gray or RGBA."""
+    one-pixel rules would vanish: they are scaled as gray, or RGB (RGBA if the
+    palette has a transparent color)."""
     page = Image.new(mode, (100, 9000), 1 if mode == "1" else 0)
     if mode == "P":
         page.putpalette([255, 255, 255, 0, 0, 0])  # 0 white, 1 black
+        if transparent:
+            page.info["transparency"] = 0
     for y in range(0, 9000, 7):
         page.paste(0 if mode == "1" else 1, (0, y, 100, y + 1))
     out = io.BytesIO()
@@ -318,6 +327,33 @@ def test_a_bilevel_or_palette_image_is_scaled_smoothly(mode, scaled):
     assert image.mode == scaled and image.size == (91, 8192)
     column = [image.getpixel((45, y)) for y in range(image.height)]
     assert len(set(column)) > 2  # every rule leaves a trace, none is dropped
+
+
+def test_a_transparent_page_keeps_a_white_background_for_deepseek_v41():
+    """Scaling with alpha is premultiplied, so a fully transparent pixel comes
+    out black; DeepSeek-V4.1's preprocessing puts it over white, as HF's
+    `convert_to_rgb` does, instead of dropping the alpha."""
+    from atom.models.deepseek_v41.image_processing import _rgb
+
+    page = Image.new("P", (100, 9000), 0)  # 0 transparent, 1 black
+    page.putpalette([255, 255, 255, 0, 0, 0])
+    for y in range(0, 9000, 7):
+        page.paste(1, (0, y, 100, y + 1))
+    out = io.BytesIO()
+    page.save(out, format="PNG", transparency=0)
+    [image] = _load(_image(_data_url(out.getvalue())))
+    assert image.mode == "RGBA" and image.getpixel((45, 3))[3] == 0
+    rgb = _rgb(image)
+    assert rgb.getpixel((45, 3)) == (255, 255, 255)  # the background
+    assert min(rgb.getpixel((45, y))[0] for y in range(14)) < 128  # a rule
+
+
+def test_an_image_at_the_many_images_limit_loads_as_sent():
+    """4096x4096 from 15 images on is the most allowed: not refused, and not
+    scaled or converted."""
+    big = _encoded(size=(4096, 4096), mode="1")
+    loaded = _load(_image(_data_url(big)), *[_image(PNG)] * 14)
+    assert (loaded[0].size, loaded[0].mode) == ((4096, 4096), "1")
 
 
 def test_low_detail_takes_a_16_bit_image():

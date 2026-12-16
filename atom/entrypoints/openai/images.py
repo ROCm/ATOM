@@ -266,12 +266,14 @@ def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
     it held when such a side was refused."""
     from PIL import Image
 
+    many = f" from {MANY_IMAGES} images a request on" if side < MAX_SIDE else ""
+    too_large = f"an image is at most {side * side} pixels ({side}x{side}){many}"
     # Pillow fails on bad data with more than OSError (SyntaxError, IndexError,
     # struct.error, ...): any of it is the client's data, not a server error.
     try:
         image = Image.open(io.BytesIO(data))
     except Image.DecompressionBombError as exc:  # too large to even open
-        raise ValueError(f"image too large: {exc}") from exc
+        raise ValueError(too_large) from exc
     except Exception as exc:
         raise ValueError("invalid image data") from exc
     if image.format not in FORMATS:
@@ -281,11 +283,7 @@ def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
         )
     width, height = image.size
     if width * height > side * side:
-        many = f" from {MANY_IMAGES} images a request on" if side < MAX_SIDE else ""
-        raise ValueError(
-            f"an image is at most {side * side} pixels ({side}x{side}){many}, "
-            f"got {width}x{height} ({width * height})"
-        )
+        raise ValueError(f"{too_large}, got {width}x{height} ({width * height})")
     admit(image)
     try:
         # Decode now, so bad data fails here rather than in the processor. An
@@ -296,9 +294,11 @@ def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
     fit = LOW_DETAIL_SIDE if detail == "low" else side
     if max(image.size) > fit:
         # Pillow resizes no 16-bit mode, and `1` and `P` only by dropping
-        # rows: a scanned page's thin lines would vanish.
+        # rows: a scanned page's thin lines would vanish. A palette keeps its
+        # transparency only where it has one.
         if image.mode in ("1", "P") or image.mode.startswith("I;16"):
-            image = image.convert({"1": "L", "P": "RGBA"}.get(image.mode, "I"))
+            alpha = "RGBA" if "transparency" in image.info else "RGB"
+            image = image.convert({"1": "L", "P": alpha}.get(image.mode, "I"))
         image.thumbnail((fit, fit))
     return image
 
