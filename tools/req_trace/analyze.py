@@ -51,6 +51,9 @@ D_MILESTONES = [
 P_MILESTONES = [
     "recv",
     "queued",
+    "park",
+    "tier_done",
+    "kv_landed",
     "sched_prefill",
     "prefill_done",
     "first_tok",
@@ -92,7 +95,12 @@ class Req:
 
     @property
     def role(self) -> str:
-        if "park" in self.first or "sched_decode" in self.first:
+        # A decode instance's request is scheduled straight to decode after
+        # its receive; a prefill (or local) request prefills, even when it
+        # parked first for an offload-tier load.
+        if "sched_decode" in self.first or (
+            "kv_done" in self.first and "sched_prefill" not in self.first
+        ):
             return "D"
         return "P"
 
@@ -101,10 +109,14 @@ def build(recs: list[dict]):
     reqs: dict[tuple, Req] = {}
     xfers: dict[str, dict] = collections.defaultdict(dict)
     steps: dict[int, list] = collections.defaultdict(list)
+    outs: list[dict] = []
     for r in recs:
         ev = r.get("ev")
         if ev == "step":
             steps[r["pid"]].append(r)
+            continue
+        if ev == "outs" or ev.endswith("_gap"):
+            outs.append(r)
             continue
         if r.get("seq") is None:
             if r.get("xfer"):
@@ -124,7 +136,7 @@ def build(recs: list[dict]):
         q.dp = r.get("dp", 0)
         if ev == "defer":
             q.defers.append((r["t"], r.get("reason", "?")))
-    return reqs, xfers, steps
+    return reqs, xfers, steps, outs
 
 
 def pct(xs: list[float], p: float) -> float:
@@ -290,7 +302,7 @@ def step_report(reqs, steps, t0, t1):
     flight on that process (D requests between park and kv_done)."""
     recv_iv = collections.defaultdict(list)  # pid -> [(start, end)]
     for q in reqs.values():
-        if "park" in q.first:
+        if q.role == "D" and "park" in q.first:
             end = q.first.get("kv_done", q.first.get("kv_landed"))
             if end is not None:
                 recv_iv[q.key[0]].append((q.first["park"], end))
@@ -313,6 +325,9 @@ def step_report(reqs, steps, t0, t1):
         ends = sorted(b for _, b in iv)
         buckets = collections.defaultdict(list)
         shape = collections.defaultdict(list)
+        # (decode rows bucket) -> receive open? -> durations: the receive
+        # effect at a like batch size.
+        paired = collections.defaultdict(lambda: ([], []))
 
         stall = []
         for s in ss:
@@ -327,6 +342,11 @@ def step_report(reqs, steps, t0, t1):
             buckets[key].append(s["dur"] * 1e3)
             kind = "decode" if s.get("n_pre", 0) == 0 else "mixed/prefill"
             shape[kind].append(s["dur"] * 1e3)
+            if kind == "decode":
+                nb = s.get("n_dec", 0)
+                paired[min(nb // 8 * 8, 64)][1 if n_open > 0 else 0].append(
+                    s["dur"] * 1e3
+                )
             if s["dur"] * 1e3 > 2 * med:
                 stall.append((s, n_open))
         for name, grp in (("by receives in flight", buckets), ("by batch kind", shape)):
@@ -335,6 +355,19 @@ def step_report(reqs, steps, t0, t1):
                 for k, v in sorted(grp.items())
             ]
             out.append(f"   {name}: " + " | ".join(parts))
+        rows = []
+        for nb, (off, on) in sorted(paired.items()):
+            if len(off) >= 20 and len(on) >= 20:
+                mo, mn = sum(off) / len(off), sum(on) / len(on)
+                rows.append(
+                    f"{nb}-{nb + 7}: {mo:.2f}->{mn:.2f} ({(mn / mo - 1) * 100:+.0f}%,"
+                    f" n {len(off)}/{len(on)})"
+                )
+        if rows:
+            out.append(
+                "   decode step at like batch (rows), no receive -> receive open: "
+                + " | ".join(rows)
+            )
         if stall:
             with_rcv = sum(1 for _, n in stall if n > 0)
             with_pre = sum(1 for s, _ in stall if s.get("n_pre", 0) > 0)
@@ -344,6 +377,38 @@ def step_report(reqs, steps, t0, t1):
                 f" {lost / 1e3:.1f} s over p50; with a receive open {with_rcv},"
                 f" with prefill rows {with_pre}"
             )
+    return "\n".join(out)
+
+
+def output_gaps(outs, t0, t1, big_s=0.1):
+    """Stream-output stalls by layer: where a request's outputs leave the
+    engine core (core), reach the API process (mgr), leave as SSE (http).
+    A stall that first appears at a layer arose between it and the one
+    before; one absent at every layer arose past the API server."""
+    n = collections.Counter()
+    gaps = collections.defaultdict(list)
+    for r in outs:
+        if not t0 <= r["t"] <= t1:
+            continue
+        if r["ev"] == "outs":
+            for k, v in r.items():
+                if k in ("core", "mgr", "http"):
+                    n[k] += v
+        else:
+            gaps[r["ev"][: -len("_gap")]].append(r["gap"])
+    if not n and not gaps:
+        return ""
+    out = [f"\n## Stream output stalls by layer (>= {big_s * 1e3:.0f} ms)"]
+    out.append(
+        f"{'layer':<8}{'outputs':>10}{'stalls':>8}{'per 1k':>8}{'stall s':>9}{'max s':>8}"
+    )
+    for layer in ("core", "mgr", "http"):
+        g = [x for x in gaps.get(layer, []) if x >= big_s]
+        tot = n.get(layer, 0)
+        out.append(
+            f"{layer:<8}{tot:>10}{len(g):>8}{(len(g) / tot * 1e3 if tot else 0):>8.2f}"
+            f"{sum(g):>9.1f}{(max(g) if g else 0):>8.2f}"
+        )
     return "\n".join(out)
 
 
@@ -371,7 +436,7 @@ def report(dirs, skip_s, tail_s, top):
     recs = load(dirs)
     if not recs:
         return f"no req_*.jsonl records under {dirs}"
-    reqs, xfers, steps = build(recs)
+    reqs, xfers, steps, outs = build(recs)
     t0, t1 = window_of(recs, skip_s, tail_s)
     w = t1 - t0
     out = [
@@ -390,6 +455,7 @@ def report(dirs, skip_s, tail_s, top):
     if xr:
         out.append(fmt_table(xr, w, "P/D transfer legs (s)"))
     out.append(step_report(reqs, steps, t0, t1))
+    out.append(output_gaps(outs, t0, t1))
     if top:
         out.append(top_n(reqs, top, t0, t1, "D"))
     return "\n".join(x for x in out if x)
@@ -400,7 +466,7 @@ def compare(a_dir, b_dir, skip_s, tail_s):
     loaded = []
     for d in (a_dir, b_dir):
         recs = load([d])
-        reqs, _, _ = build(recs)
+        reqs, _, _, _ = build(recs)
         t0, t1 = window_of(recs, skip_s, tail_s)
         loaded.append((reqs, t0, t1))
     for role, ms in (("D", D_MILESTONES), ("P", P_MILESTONES)):

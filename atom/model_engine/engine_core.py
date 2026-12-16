@@ -896,12 +896,18 @@ class EngineCore:
         try:
             while not self.stream_output_queue.empty():
                 stream_outputs = self.stream_output_queue.get_nowait()
+                if req_trace.ON:
+                    for seq_id, _ in stream_outputs:
+                        req_trace.out("core", seq_id, seq_id)
                 # Send stream outputs as intermediate results
                 self.output_queue.put_nowait(("STREAM", stream_outputs))
         except queue.Empty:
             pass
 
         if finished_seqs:
+            if req_trace.ON:
+                for seq in finished_seqs:
+                    req_trace.out_done("core", seq.id)
             self._release_request_resources(finished_seqs)
             self.output_queue.put_nowait(finished_seqs)
         # A chance for the sender before a switch interval (`yield_gil`).

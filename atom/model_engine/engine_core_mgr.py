@@ -73,7 +73,7 @@ from atom.model_engine.engine_utility import (
 from atom.model_engine.prefix_hash import hash_block_size_for, take_shipped_chains
 from atom.model_engine.request import RequestOutput, server_abort
 from atom.model_engine.sequence import Sequence
-from atom.observability import tracing
+from atom.observability import req_trace, tracing
 from atom.structured_output import is_structured
 from atom.utils import (
     envs,
@@ -942,6 +942,10 @@ class CoreManager:
                         # once per step rather than twice per chunk.
                         dbg = logger.isEnabledFor(logging.DEBUG)
                         for seq_id, request_output in stream_outputs:
+                            if req_trace.ON:
+                                req_trace.out("mgr", (dp_rank, seq_id), seq_id)
+                                if request_output.finished:
+                                    req_trace.out_done("mgr", (dp_rank, seq_id))
                             # A sampled token means this sequence's prompt
                             # prefill has completed. Keep the request count
                             # charged for decode pressure, but stop advertising

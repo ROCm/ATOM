@@ -226,6 +226,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "ATOM_REQ_TRACE_DIR", "/tmp/atom_req_trace"
     ),
     "ATOM_REQ_TRACE_FLUSH_S": lambda: float(os.getenv("ATOM_REQ_TRACE_FLUSH_S", "2")),
+    "ATOM_REQ_TRACE_GAP_MS": lambda: float(os.getenv("ATOM_REQ_TRACE_GAP_MS", "50")),
     # Opt-in single-HCA engine pool: "auto" or explicit comma-separated HCAs.
     "ATOM_MOONCAKE_MATCHED_RAILS": lambda: os.getenv("ATOM_MOONCAKE_MATCHED_RAILS", ""),
     # Mooncake HCAs this server's engines register on, comma-separated. Unset =

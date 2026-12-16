@@ -34,6 +34,9 @@ from atom.utils import envs
 ON: bool = envs.ATOM_REQ_TRACE
 _DIR = envs.ATOM_REQ_TRACE_DIR
 _FLUSH_S = envs.ATOM_REQ_TRACE_FLUSH_S if ON else 2.0
+_GAP_S = envs.ATOM_REQ_TRACE_GAP_MS / 1e3 if ON else 0.05
+# (layer, request key) -> time of its last output at that layer
+_last_out: dict = {}
 _ctx: dict[str, int] = {"dp": 0, "pp": 0}
 _queue: collections.deque = collections.deque(maxlen=1 << 22)
 _state: dict[str, Any] = {"thread": None, "file": None, "errors": 0}
@@ -75,6 +78,12 @@ def _loop() -> None:
     while True:
         time.sleep(_FLUSH_S)
         try:
+            if _counts:
+                # Outputs seen per layer since the last record: the
+                # denominator of the gap counts.
+                counts = dict(_counts)
+                _counts.clear()
+                _put("outs", None, "", "", counts)
             flush()
         except Exception:  # noqa: BLE001 - tracing must never fail the engine
             _state["errors"] += 1
@@ -175,6 +184,31 @@ def _defer(seq: Any, reason: str | None) -> None:
     _ev(seq, "defer", reason=reason)
 
 
+def _out(layer: str, key: Any, seq_id: Any = None, req: Any = "") -> None:
+    """A request's stream output passing `layer`: records `<layer>_gap` when
+    it follows the request's previous output there by ATOM_REQ_TRACE_GAP_MS
+    or more, and counts the output (`<layer>_n` in the periodic `outs`)."""
+    try:
+        now = time.time()
+        k = (layer, key)
+        prev = _last_out.get(k)
+        if prev is None and len(_last_out) > 200_000:
+            _last_out.clear()  # streams that ended without out_done
+        _last_out[k] = now
+        _counts[layer] = _counts.get(layer, 0) + 1
+        if prev is not None and now - prev >= _GAP_S:
+            _put(f"{layer}_gap", seq_id, req, "", {"gap": now - prev})
+    except Exception:  # noqa: BLE001 - tracing must never fail the engine
+        _state["errors"] += 1
+
+
+def _out_done(layer: str, key: Any) -> None:
+    _last_out.pop((layer, key), None)
+
+
+_counts: dict[str, int] = {}
+
+
 def _noop(*_a: Any, **_k: Any) -> None:
     return None
 
@@ -185,6 +219,8 @@ ev_seq_id = _ev_seq_id if ON else _noop
 ev_xfer = _ev_xfer if ON else _noop
 step = _step if ON else _noop
 defer = _defer if ON else _noop
+out = _out if ON else _noop
+out_done = _out_done if ON else _noop
 
 __all__ = [
     "ON",
@@ -194,6 +230,8 @@ __all__ = [
     "ev_seq_id",
     "ev_xfer",
     "flush",
+    "out",
+    "out_done",
     "set_context",
     "step",
 ]

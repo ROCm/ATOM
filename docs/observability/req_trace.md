@@ -64,7 +64,9 @@ One JSON object per line:
 | `d_wreq` (`stage`) | D KV worker | write request queued to a P stage |
 | `p_wreq` (`chunked`) | P KV worker (write listener) | P received D's write request |
 | `p_sent` | P KV worker / send process | every write of the transfer finished |
-| `step` (`dur`, `n_pre`, `tok_pre`, `n_dec`, `tok`, `waiting`, `running`, `inflight`) | engine core (PP head on P) | one forward call and its duration |
+| `step` (`dur`, `n_pre`, `tok_pre`, `n_dec`, `tok`, `waiting`, `running`, `inflight`) | engine core (every PP stage) | one forward call and its duration |
+| `core_gap` / `mgr_gap` / `http_gap` (`gap`) | engine core output / API process receive / SSE frame | a request's consecutive stream outputs at that layer were `gap` s apart (>= `ATOM_REQ_TRACE_GAP_MS`) |
+| `outs` (`core`, `mgr`, `http`) | each process, every flush | stream outputs seen per layer since the last record |
 
 Defer reasons: `running_full`, `parked_full`, `replay_parked_full` (seat caps),
 `prefill_budget`, `resume_budget`, `resume_wait`, `token_budget`, `batch_seqs`,
@@ -98,7 +100,12 @@ It prints:
    decode vs with prefill rows) and by the number of KV receives open on that
    process during the step, plus the steps slower than twice the median
    (stalls) and how many of them overlapped a receive or had prefill rows.
-6. **Slowest requests**: per request, every event's offset from its first one.
+6. **Stream output stalls by layer**: stalls of 100 ms or more where outputs
+   leave the engine core, reach the API process and leave as SSE frames, per
+   1k outputs. A stall first seen at a layer arose between it and the layer
+   before; one the client sees but no layer does arose past the API server
+   (the router).
+7. **Slowest requests**: per request, every event's offset from its first one.
 
 `--compare` prints the stage means and p90s of two runs side by side.
 
@@ -110,6 +117,6 @@ It prints:
 - **Clocks.** P and D legs on different nodes compare wall clocks; cross-node
   legs (`d_wreq -> p_wreq`, `p_sent -> kv_done`) carry the nodes' clock offset.
 - **PP stages.** Only the PP head schedules, so request events come from the
-  head; a non-head stage's step timing is not recorded here.
+  head; every stage records its `step`s.
 - **Step duration** is the engine's forward call. With asynchronous scheduling it
   is the time the call blocked, not the GPU time.

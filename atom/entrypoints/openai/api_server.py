@@ -70,6 +70,7 @@ from atom.model_engine.sequence import leaves_media_on_prefill, new_token_ids
 from atom.model_loader.weight_cache import session as weight_session
 from atom.multimodal.processing import prepare_multimodal_inputs
 from atom.multimodal.registry import get_native_multimodal_processor
+from atom.observability import req_trace
 from atom.observability.tracing import TraceMiddleware, set_request_id
 from atom.observability.tracing import initialize as initialize_tracing
 from atom.observability.tracing import shutdown as shutdown_tracing
@@ -598,7 +599,9 @@ async def _client_stream(
             try:
                 chunk = await it.__anext__()
             except StopAsyncIteration:
+                req_trace.out_done("http", request_id)
                 return
+        req_trace.out("http", request_id, None, request_id)
         delivered = True
         # Parse each complete local frame once for both logging and TTFT.
         # After first output (or a terminal event), logging alone needs parsing.

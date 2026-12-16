@@ -20,6 +20,7 @@ limitations](observability/README.md).
 | **ATOM_REQ_TRACE** | bool | false | `1` writes one JSON line per request stage event (queued, scheduled, deferred and why, KV wait / landed, prefill done, first token, finish, P/D transfer) from every engine process. Off installs nothing. Read at import; restart to change. See [request stage trace](observability/req_trace.md). |
 | **ATOM_REQ_TRACE_DIR** | str | `/tmp/atom_req_trace` | Directory of the `req_<pid>.jsonl` files. |
 | **ATOM_REQ_TRACE_FLUSH_S** | float | `2` | Seconds between writes of the buffered records (also written at exit). |
+| **ATOM_REQ_TRACE_GAP_MS** | float | `50` | Output-path stalls: a request's consecutive stream outputs further apart than this are recorded where they leave the engine core (`core_gap`), arrive in the API process (`mgr_gap`) and leave as SSE frames (`http_gap`). |
 
 ## DeepSeek FP4 index scoring
 

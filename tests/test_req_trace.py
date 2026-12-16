@@ -190,3 +190,26 @@ def test_analyzer_compare(tmp_path):
     b = _synthetic(tmp_path / "b" if (tmp_path / "b").mkdir() is None else None)
     out = analyze.compare(str(a), str(b), 0, 0)
     assert "queued->park" in out and "0.0%" in out
+
+
+def test_output_gaps_by_layer(traced, tmp_path, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(traced.time, "time", lambda: clock[0])
+    for dt in (0.01, 0.01, 0.30, 0.01):  # one 300 ms stall
+        clock[0] += dt
+        traced.out("core", 7, 7)
+        traced.out("http", "r-7", None, "r-7")
+    traced.out_done("core", 7)
+    clock[0] += 5.0
+    traced.out("core", 7, 7)  # after out_done: a new stream, no gap
+    recs = records(tmp_path)
+    gaps = [r for r in recs if r["ev"].endswith("_gap")]
+    assert [(r["ev"], round(r["gap"], 2)) for r in gaps] == [
+        ("core_gap", 0.3),
+        ("http_gap", 0.3),
+    ]
+    assert gaps[1]["req"] == "r-7"
+    recs.append({"t": clock[0], "ev": "outs", "core": 5, "http": 4, "pid": 1})
+    text = analyze.output_gaps(recs, 0, 1e12)
+    core = next(ln for ln in text.splitlines() if ln.startswith("core"))
+    assert core.split()[1:3] == ["5", "1"]
