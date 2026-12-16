@@ -1423,9 +1423,10 @@ class KimiKDAAttention(nn.Module):
     # this (22-35 requests at TP8), steps keep the split path.
     fused_kda_lean_from = 1.65
     # The one setup the second wave was measured in, (local heads, CUs,
-    # ReplaySSM records, verify rows): TP8 on MI355X, the default record cache,
-    # a K5 drafter. Anywhere else steps keep one wave.
-    fused_kda_lean_measured = (12, 256, 16, 6)
+    # ReplaySSM records, verify rows, state pool dtype): TP8 on MI355X, the
+    # default record cache and fp32 pool, a K5 drafter. Anywhere else steps
+    # keep one wave.
+    fused_kda_lean_measured = (12, 256, 16, 6, torch.float32)
 
     @property
     def mamba_type(self) -> str:
@@ -1649,10 +1650,12 @@ class KimiKDAAttention(nn.Module):
         ).contiguous()
         self._in_proj_fused = True
 
-    def _init_fused_kda_decode(self, records: int, rows: int) -> None:
+    def _init_fused_kda_decode(
+        self, records: int, rows: int, state_dtype: torch.dtype
+    ) -> None:
         """Cache device/model constants once after normal or cached-weight
         loading; ``records`` is the ReplaySSM record cache's length, ``rows``
-        a verify window's."""
+        a verify window's, ``state_dtype`` the KDA state pool's."""
         supported = (
             get_gfx_runtime() == "gfx950"
             and self.head_dim == 128
@@ -1673,7 +1676,7 @@ class KimiKDAAttention(nn.Module):
         self._fused_kda_lean_min_seqs = math.ceil(
             self.fused_kda_lean_from * num_cus / self.num_local_heads
         )
-        setup = (self.num_local_heads, num_cus, records, rows)
+        setup = (self.num_local_heads, num_cus, records, rows, state_dtype)
         waves = self.fused_kda_waves if setup == self.fused_kda_lean_measured else 1
         self._fused_kda_max_seqs = waves * num_cus // self.num_local_heads
         self._fused_kda_pool = None
@@ -1859,7 +1862,9 @@ class KimiKDAAttention(nn.Module):
         if kda_metadata.num_prefills == 0 and getattr(kda_metadata, "replayssm", False):
             if self._fused_kda_max_seqs is None:
                 self._init_fused_kda_decode(
-                    cache.replay_buf_k.shape[2], kda_metadata.replayssm_max_query_len
+                    cache.replay_buf_k.shape[2],
+                    kda_metadata.replayssm_max_query_len,
+                    cache.v_cache.dtype,
                 )
             if self._fused_kda_max_seqs > 0:
                 num_seqs = kda_metadata.num_decodes or kda_metadata.num_spec_decodes
