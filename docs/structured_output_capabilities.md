@@ -173,7 +173,7 @@ response text to validate; subsequent text answers remain constrained. With the
 Kimi-K3 parser the same holds inside its channels: the response before calls
 may be empty, a reply without calls must be the JSON, and calls follow the K3
 tool-call grammar (which may admit an argument its schema forbids); strict
-function tools are rejected there. Other tool parser formats, pipeline parallelism, P/D handoff,
+function tools are rejected there on `/beta` (below). Other tool parser formats, pipeline parallelism, P/D handoff,
 multimodal input, custom stop strings, and `ignore_eos` remain unsupported with
 constraints. Synthetic forced acceptance is also rejected. No image
 implementation is included.

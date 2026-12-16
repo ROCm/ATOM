@@ -798,6 +798,16 @@ def test_auto_tools_with_a_response_format_answer_or_call():
     assert feed(m, CALL) and m.accept_token(EOS)
 
 
+def test_tool_choice_none_with_a_response_format_answers_only():
+    """`tool_choice` none drops the tools: the reply is the JSON, no call."""
+    m = answer_matcher(WEATHER, [WRITE], "none")
+    assert feed(m, "plan" + THINK_END + RESPONSE + ANSWER + RESPONSE_END)
+    assert not allowed(m, OPEN)
+    m = answer_matcher(WEATHER, [WRITE], "none")
+    assert feed(m, "plan" + THINK_END + RESPONSE)
+    assert not allowed(m, CLOSE)  # no empty response before a call
+
+
 def test_a_parser_without_a_message_grammar_is_refused():
     channel = ReasoningChannel(K3_DIALECT, True)
     with pytest.raises(ValueError, match="framed reasoning channels"):
