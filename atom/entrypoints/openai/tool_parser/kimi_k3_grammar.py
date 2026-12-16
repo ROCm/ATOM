@@ -72,6 +72,14 @@ def _attr(value) -> str:
     return str(value).replace("&", "&amp;").replace('"', "&quot;")
 
 
+def _segments(ref: str) -> list[str]:
+    """The path of a local ``#/a/b`` ref: a URI fragment, as it resolves."""
+    return [
+        part.replace("~1", "/").replace("~0", "~")
+        for part in unquote(ref[2:]).split("/")
+    ]
+
+
 def _pointer(ref, root: dict):
     """The target of a local ``$ref`` (``#`` or ``#/a/b``) in ``root``, or None."""
     if ref == "#":
@@ -79,8 +87,7 @@ def _pointer(ref, root: dict):
     if not isinstance(ref, str) or not ref.startswith("#/"):
         return None
     node = root
-    for part in unquote(ref[2:]).split("/"):  # a URI fragment, as it resolves
-        part = part.replace("~1", "/").replace("~0", "~")
+    for part in _segments(ref):
         if not isinstance(node, dict) or part not in node:
             return None
         node = node[part]
@@ -90,22 +97,42 @@ def _pointer(ref, root: dict):
 def _check_refs_resolve_from_root(root) -> None:
     """Refs are followed here from the parameters' root; under a nested
     ``$id`` they resolve against it instead (as the safety check reads them),
-    reaching another node: refused. Literals too, as a ref may point into one."""
-    stack = [(root, False)]
+    reaching another node: refused. In a literal only where a ref points into
+    it: other literals are data, never read as a schema."""
+    pointed = set()  # every prefix of every local ref's path
+    stack = [root]
     while stack:  # not recursive: keywords no check reads may nest deep
-        node, rebased = stack.pop()
+        node = stack.pop()
         if isinstance(node, list):
-            stack.extend((item, rebased) for item in node)
+            stack.extend(node)
+        elif isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/"):
+                path = tuple(_segments(ref))
+                pointed.update(path[:n] for n in range(1, len(path) + 1))
+            stack.extend(node.values())
+    stack = [(root, (), False)]
+    while stack:
+        node, path, rebased = stack.pop()
+        if isinstance(node, list):
+            stack.extend(
+                (item, (*path, str(i)), rebased) for i, item in enumerate(node)
+            )
         elif isinstance(node, dict):
             rebased = rebased or (node is not root and "$id" in node)
-            if rebased and "$ref" in node:
+            ref = node.get("$ref")
+            if rebased and isinstance(ref, str) and ref.startswith("#"):
                 raise UnsupportedSchema(
                     "Unsupported tool parameters schema: a `$ref` under a nested `$id`"
                 )
             for key, value in node.items():
                 if key in _NAME_MAPS and isinstance(value, dict):
-                    value = list(value.values())  # its keys are names, not keywords
-                stack.append((value, rebased))
+                    # Its keys are names, not keywords.
+                    stack.extend(
+                        (v, (*path, key, name), rebased) for name, v in value.items()
+                    )
+                elif key not in _LITERALS or (*path, key) in pointed:
+                    stack.append((value, (*path, key), rebased))
 
 
 def _resolve(schema, root: dict):

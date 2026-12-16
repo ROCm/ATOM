@@ -844,6 +844,20 @@ def test_tool_parameters_the_grammar_cannot_read_stay_unconstrained(
                 "v": {"$id": "http://example.com/v", "type": "string"},
             },
         },
+        # A literal no ref points into is data: a MongoDB DBRef, say.
+        {
+            "type": "object",
+            "properties": {
+                "user": {
+                    "type": "object",
+                    "examples": [{"$ref": "users", "$id": "5f"}],
+                },
+                "doc": {
+                    "type": "object",
+                    "default": {"$id": "https://e/s", "items": {"$ref": "#/$defs/a"}},
+                },
+            },
+        },
         # A keyword no check reads, nested past Python's recursion limit.
         {"type": "object", "x-meta": json.loads("[" * 3000 + "]" * 3000)},
     ],
