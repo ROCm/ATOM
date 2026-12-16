@@ -329,39 +329,53 @@ def test_a_bilevel_or_palette_image_is_scaled_smoothly(mode, transparent, scaled
     assert len(set(column)) > 2  # every rule leaves a trace, none is dropped
 
 
-def test_scaling_keeps_the_color_under_a_transparent_pixel():
-    """Pillow scales alpha premultiplied, which leaves a transparent pixel
-    black: a processor that drops the alpha (HF's `convert_to_rgb`,
-    DeepSeek-V4.1's) would show a transparent page's background black and lose
-    its black text. Scaled, the color under a transparent pixel is kept, as
-    unscaled; whether a palette's transparent color or an RGB color key."""
+def test_a_scaled_transparent_page_reads_right_composited_or_not():
+    """Scaled, a transparent page keeps its alpha as Pillow scales it,
+    premultiplied: composited after the scaling (Kimi-K3's chessboard, or
+    DeepSeek-V4.1's white) it reads as the page composited first. A pixel
+    transparent through and through, which premultiplied scaling leaves
+    black, keeps the color under it for a processor that drops the alpha.
+    Whether the transparency is a palette's, a color key's or an alpha band."""
+    from atom.models.deepseek_v41.image_processing import _rgb
+
     page = Image.new("P", (100, 9000), 0)  # 0 white and transparent, 1 black
     page.putpalette([255, 255, 255, 0, 0, 0])
     keyed = Image.new("RGB", (100, 9000), (255, 255, 255))  # white the key
     gray = Image.new("L", (100, 9000), 255)  # a gray key
+    bilevel = Image.new("1", (100, 9000), 1)  # a bilevel key
     clear = Image.new("LA", (100, 9000), (255, 0))  # gray with alpha
     for y in range(0, 9000, 7):
         page.paste(1, (0, y, 100, y + 1))
         keyed.paste((0, 0, 0), (0, y, 100, y + 1))
         gray.paste(0, (0, y, 100, y + 1))
+        bilevel.paste(0, (0, y, 100, y + 1))
         clear.paste((0, 255), (0, y, 100, y + 1))
     for source, transparency in (
         (page, 0),
         (keyed, (255, 255, 255)),
         (gray, 255),
+        (bilevel, 1),
         (clear, None),
     ):
         out = io.BytesIO()
         kwargs = {} if transparency is None else {"transparency": transparency}
         source.save(out, format="PNG", **kwargs)
-        for detail in ("low", "high"):
+        opened = Image.open(io.BytesIO(out.getvalue())).convert("RGBA")
+        first = _rgb(opened)  # over white, then scaled
+        for detail, fit in (("low", 512), ("high", 8192)):
+            case = (source.mode, detail)
             [image] = _load(_image(_data_url(out.getvalue()), detail=detail))
-            assert image.mode == ("LA" if source.mode == "LA" else "RGBA"), detail
-            assert image.getchannel("A").getextrema()[0] < 255  # still transparent
-            column = [image.convert("RGB").getpixel((0, y)) for y in range(64)]
-            # White between the rules (at 512 px, rows of white blend with a rule).
-            assert max(column)[0] >= 200, (source.mode, detail)  # not black
-            assert min(column)[0] < 255, (source.mode, detail)  # a rule left a trace
+            assert image.mode == ("LA" if source.mode == "LA" else "RGBA"), case
+            expected = first.copy()
+            expected.thumbnail((fit, fit))
+            composited = _rgb(image.convert("RGBA"))
+            assert composited.size == expected.size, case
+            pairs = zip(composited.tobytes(), expected.tobytes())
+            diff = max(abs(a - b) for a, b in pairs)
+            assert diff <= 2, case  # composited after scaling as before it
+            if detail == "high":  # rows still transparent through and through
+                column = [image.convert("RGB").getpixel((0, y)) for y in range(16)]
+                assert max(column) == (255, 255, 255), case  # not black
 
 
 def test_an_image_at_the_many_images_limit_loads_as_sent():
@@ -373,11 +387,14 @@ def test_an_image_at_the_many_images_limit_loads_as_sent():
 
 
 def test_low_detail_takes_a_16_bit_image():
-    """A depth map or a scan: Pillow resizes no 16-bit mode as it stands."""
-    out = io.BytesIO()
-    Image.new("I;16", (2048, 1024), 1000).save(out, format="PNG")
-    [low] = _load(_image(_data_url(out.getvalue()), detail="low"))
-    assert low.size == (512, 256)
+    """A depth map or a scan: Pillow resizes no 16-bit mode as it stands. A
+    color key it had marks no scaled pixel any more, and is dropped."""
+    for transparency in (None, 1000):
+        out = io.BytesIO()
+        kwargs = {} if transparency is None else {"transparency": transparency}
+        Image.new("I;16", (2048, 1024), 1000).save(out, format="PNG", **kwargs)
+        [low] = _load(_image(_data_url(out.getvalue()), detail="low"))
+        assert low.size == (512, 256) and "transparency" not in low.info
 
 
 # URLs: public addresses only, every redirect included.

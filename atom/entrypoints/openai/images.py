@@ -302,16 +302,22 @@ def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
         elif image.mode in ("1", "P") or image.mode.startswith("I;16"):
             image = image.convert({"1": "L", "P": "RGB"}.get(image.mode, "I"))
         if image.mode in ("RGBA", "LA"):
-            # Pillow scales alpha premultiplied, which leaves a transparent
-            # pixel black: a processor that drops the alpha (HF's
-            # `convert_to_rgb`, DeepSeek-V4.1's) would show it so. The color
-            # and the alpha are scaled apart, the color under a transparent
-            # pixel kept, as unscaled.
-            alpha = image.getchannel("A")
-            image = image.convert(image.mode[:-1] if image.mode == "LA" else "RGB")
+            base = image.mode[:-1] if image.mode == "LA" else "RGB"
+            clear = image.getchannel("A").getextrema()[0] == 0
+            color = image.convert(base) if clear else None
+            # Alpha premultiplied, as a processor compositing it after its own
+            # resize reads it (Kimi-K3, over a chessboard).
             image.thumbnail((fit, fit))
-            alpha.thumbnail((fit, fit))
-            image.putalpha(alpha)
+            if color is not None:
+                # A pixel transparent through and through comes out black: it
+                # takes the color under it, scaled alone, for a processor that
+                # drops the alpha (HF's `convert_to_rgb`).
+                alpha = image.getchannel("A")
+                color.thumbnail((fit, fit))
+                scaled = image.convert(base)
+                scaled.paste(color, mask=alpha.point(lambda a: 255 if a == 0 else 0))
+                scaled.putalpha(alpha)
+                image = scaled
         else:
             image.thumbnail((fit, fit))
             # A 16-bit image's color key no longer marks the pixels it did.

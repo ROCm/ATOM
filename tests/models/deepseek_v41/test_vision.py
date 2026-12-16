@@ -53,6 +53,26 @@ def configs():
     return config, vision, args
 
 
+def test_transparency_is_put_over_white():
+    """A transparent pixel is white to the model, whether alpha is a band or a
+    palette's transparent color: dropping the alpha would show the color under
+    it, black where scaling left a pixel transparent through and through."""
+    _, vision, _ = configs()
+    rgba = Image.new("RGBA", (64, 48), (0, 0, 0, 0))
+    rgba.paste((200, 30, 30, 255), (8, 8, 40, 30))
+    palette = Image.new("P", (64, 48), 0)
+    palette.putpalette([0, 0, 0, 200, 30, 30])
+    palette.paste(1, (8, 8, 40, 30))
+    palette.info["transparency"] = 0
+    white = Image.new("RGB", (64, 48), (255, 255, 255))
+    white.paste((200, 30, 30), (8, 8, 40, 30))
+    expected = preprocess_image(white, vision)[0]
+    for image in (rgba, palette):
+        torch.testing.assert_close(
+            preprocess_image(image, vision)[0], expected, rtol=0, atol=0
+        )
+
+
 @pytest.mark.parametrize(
     "size", [(1, 1), (31, 517), (4000, 40), (400, 900), (999, 701), (2500, 2500)]
 )
