@@ -1802,19 +1802,52 @@ def test_colocation_group_serves_the_manager_contract():
         atom_service.ColocationWorkerGroup([])
 
 
-def _verl_sanitizer():
+def _verl_engine_function(name):
     source = (PROJECT_ROOT / "atomrl" / "plugin" / "verl" / "register.py").read_text(
         encoding="utf-8"
     )
     function = next(
         node
         for node in ast.walk(ast.parse(source))
-        if isinstance(node, ast.FunctionDef) and node.name == "_sanitize_verl_data"
+        if isinstance(node, ast.FunctionDef) and node.name == name
     )
     function.decorator_list = []
     namespace = {"logger": logging.getLogger("t"), "_packed_forward_warning_emitted": True}
     exec(compile(ast.Module(body=[function], type_ignores=[]), "s", "exec"), namespace)
-    return namespace["_sanitize_verl_data"]
+    return namespace[name]
+
+
+def _verl_sanitizer():
+    return _verl_engine_function("_sanitize_verl_data")
+
+
+def test_verl_engine_right_pads_jagged_inputs():
+    import torch
+
+    ids = torch.nested.nested_tensor(
+        [torch.tensor([5, 6, 7]), torch.tensor([8, 9])], layout=torch.jagged
+    )
+    plain = _verl_sanitizer()({"input_ids": ids, "use_dynamic_bsz": False})
+
+    assert plain["input_ids"].tolist() == [[5, 6, 7], [8, 9, 0]]
+    assert plain["attention_mask"].tolist() == [[1, 1, 1], [1, 1, 0]]
+    assert plain["position_ids"].tolist() == [[0, 1, 2], [0, 1, 2]]
+    assert plain["_row_index"].tolist() == [0, 1]
+
+
+def test_verl_engine_returns_outputs_in_verl_jagged_layout():
+    import torch
+
+    to_nested = _verl_engine_function("_padded_to_nested")
+    log_probs = torch.tensor([[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]])
+
+    nested = to_nested({"log_probs": log_probs, "aux": 1.0}, torch.tensor([3, 2]))
+
+    assert nested["aux"] == 1.0
+    assert nested["log_probs"].offsets().tolist() == [0, 3, 5]
+    assert nested["log_probs"].values().tolist() == pytest.approx([0.1, 0.2, 0.3, 0.4, 0.5])
+    with pytest.raises(RuntimeError, match="3 rows"):
+        to_nested({"log_probs": torch.zeros(3, 3)}, torch.tensor([3, 2]))
 
 
 @pytest.mark.parametrize("dynamic", [True, False])

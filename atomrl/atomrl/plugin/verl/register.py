@@ -365,12 +365,10 @@ def _make_engine_classes():
             # Convert to plain dict — AtomRL engine expects dict, and
             # we avoid TensorDict's NonTensorData/boolean conversion issues
             plain = {}
-            has_nested = False
             for k in list(data.keys()):
                 v = data[k]
                 if isinstance(v, torch.Tensor):
                     if v.is_nested:
-                        has_nested = True
                         plain[k] = torch.nested.to_padded_tensor(v, 0)
                     else:
                         plain[k] = v
@@ -378,6 +376,21 @@ def _make_engine_classes():
                     plain[k] = v.data
                 else:
                     plain[k] = v
+
+            # verl 0.10 sends no-padding batches: input_ids is a jagged
+            # prompt+response tensor. Right-pad it; causal attention never lets
+            # a real token see the trailing padding.
+            input_ids = data["input_ids"] if "input_ids" in data.keys() else None
+            if isinstance(input_ids, torch.Tensor) and input_ids.is_nested:
+                lengths = input_ids.offsets().diff()
+                padded = plain["input_ids"]
+                positions = torch.arange(padded.shape[1], device=padded.device)
+                plain["attention_mask"] = (
+                    positions.unsqueeze(0) < lengths.to(padded.device).unsqueeze(1)
+                ).long()
+                plain["position_ids"] = positions.unsqueeze(0).expand(padded.shape[0], -1)
+            if isinstance(plain.get("input_ids"), torch.Tensor):
+                plain["_row_index"] = torch.arange(plain["input_ids"].shape[0])
 
             global _packed_forward_warning_emitted
             if plain.get("use_packed_forward") and not _packed_forward_warning_emitted:
@@ -420,20 +433,6 @@ def _make_engine_classes():
                 if am is not None and isinstance(am, torch.Tensor):
                     plain["batch_num_tokens"] = int(am.sum().item())
 
-            # Reconstruct input_ids from prompts+responses
-            if has_nested:
-                prompts = plain.get("prompts")
-                responses = plain.get("responses")
-                if prompts is not None and responses is not None:
-                    new_ids = torch.cat([prompts, responses], dim=1)
-                    plain["input_ids"] = new_ids
-                    seq_len = new_ids.shape[1]
-                    plain["position_ids"] = (
-                        torch.arange(seq_len, device=new_ids.device)
-                        .unsqueeze(0)
-                        .expand(new_ids.shape[0], -1)
-                    )
-
             return plain
 
         @staticmethod
@@ -450,127 +449,91 @@ def _make_engine_classes():
                 pass
 
         @staticmethod
-        def _flatten_output(output, original_data):
-            """Convert padded [B, S-1] outputs to flat [total_nnz] for verl.
+        def _sequence_lengths(verl_data):
+            input_ids = verl_data["input_ids"]
+            if input_ids.is_nested:
+                return input_ids.offsets().diff()
+            return verl_data["attention_mask"].sum(dim=1)
 
-            Uses the original TensorDict (with NestedTensor prompts/responses)
-            to compute per-sequence lengths that match verl's expectations.
+        @staticmethod
+        def _padded_to_nested(model_output, lengths):
+            """Turn padded ``[B, S-1]`` per-token outputs into verl's jagged layout.
+
+            Position ``t`` of a padded row scores token ``t + 1``; verl's jagged
+            outputs use the same shift with a trailing slot per sequence.
             """
             import torch
 
+            nested = {}
+            for key, value in model_output.items():
+                if not isinstance(value, torch.Tensor) or value.dim() < 2:
+                    nested[key] = value
+                    continue
+                if value.shape[0] != len(lengths):
+                    raise RuntimeError(
+                        f"AtomRL returned {value.shape[0]} rows of {key!r} for "
+                        f"{len(lengths)} verl sequences"
+                    )
+                padded = torch.nn.functional.pad(value, (0, 1), value=0.0)
+                values = torch.cat(
+                    [padded[i, : int(n)] for i, n in enumerate(lengths)], dim=0
+                )
+                offsets = torch.zeros(len(lengths) + 1, dtype=torch.long)
+                offsets[1:] = torch.as_tensor(lengths).cpu().long().cumsum(0)
+                nested[key] = torch.nested.nested_tensor_from_jagged(
+                    values, offsets.to(values.device)
+                )
+            return nested
+
+        @classmethod
+        def _flatten_output(cls, output, original_data):
             if not isinstance(output, dict):
                 return output
-            mo = output.get("model_output", {})
-            if not isinstance(mo, dict):
-                return output
-
-            def require_original_field(name: str):
-                if name not in original_data:
-                    raise KeyError(
-                        f"verl original_data is missing required field {name!r}"
-                    )
-                return original_data[name]
-
-            # Compute per-sequence actual lengths from original data
-            require_original_field("prompts")
-            require_original_field("responses")
-            # Get total_nnz from original NestedTensor input_ids
-            input_ids_orig = original_data.get("input_ids")
-            if input_ids_orig is not None and input_ids_orig.is_nested:
-                total_nnz = input_ids_orig.values().shape[0]
-                seq_lens = input_ids_orig.offsets().diff()
-            else:
-                am = require_original_field("attention_mask")
-                seq_lens = am.sum(dim=1)
-                total_nnz = int(seq_lens.sum().item())
-
-            for key in ("log_probs", "entropy", "sum_pi_squared"):
-                val = mo.get(key)
-                if val is None or not isinstance(val, torch.Tensor):
-                    continue
-                if val.dim() < 2:
-                    continue
-                # val is [B, S-1] padded; pad to [B, S] then extract per-seq
-                padded = torch.nn.functional.pad(val, (0, 1), value=0.0)
-                parts = []
-                for i in range(val.shape[0]):
-                    slen = int(seq_lens[i])
-                    parts.append(padded[i, :slen])
-                result = torch.cat(parts, dim=0)
-
-                logger.debug(
-                    "flattened %s from padded=%s to flat=%s "
-                    "(seq_lens=%s, total_nnz=%d)",
-                    key,
-                    tuple(val.shape),
-                    tuple(result.shape),
-                    seq_lens.tolist(),
-                    total_nnz,
+            model_output = output.get("model_output")
+            if isinstance(model_output, dict):
+                output["model_output"] = cls._padded_to_nested(
+                    model_output, cls._sequence_lengths(original_data)
                 )
-                mo[key] = result
-
             return output
 
-        @staticmethod
-        def _pad_to_flat(tensor, seq_lens):
-            """Convert padded [B, S] tensor to flat [total_nnz] using seq_lens."""
-            import torch
+        def _wrap_loss_function(self, loss_function, original_data):
+            """Run verl's loss on the verl rows behind each AtomRL micro-batch.
 
-            if (
-                tensor is None
-                or not isinstance(tensor, torch.Tensor)
-                or tensor.dim() < 2
-            ):
-                return tensor
-            if tensor.shape[0] != len(seq_lens):
-                return tensor
-            parts = []
-            for i in range(tensor.shape[0]):
-                slen = min(int(seq_lens[i]), tensor.shape[1])
-                parts.append(tensor[i, :slen])
-            return torch.cat(parts, dim=0)
-
-        def _wrap_loss_function(self, loss_function):
-            """Wrap loss_function so ppo_loss sees flat [total_nnz] tensors."""
-            import torch
-
+            AtomRL splits the padded batch itself; ``_row_index`` maps every
+            micro-batch back to verl's jagged TensorDict, which verl's losses
+            read prompts, responses, and masks from.
+            """
             if loss_function is None:
-                return loss_function
-            pad_to_flat = self._pad_to_flat
+                return None
+            from verl.utils import tensordict_utils as tu
 
             def _wrapped(model_output, data, **kwargs):
-                # Compute seq_lens for this micro-batch from attention_mask
-                am = data.get("attention_mask")
-                if am is not None and isinstance(am, torch.Tensor) and am.dim() == 2:
-                    mb_seq_lens = am.sum(dim=1)
-                else:
-                    return loss_function(model_output=model_output, data=data, **kwargs)
-
-                # Flatten model_output tensors (log_probs, entropy)
-                if isinstance(model_output, dict):
-                    for key in list(model_output.keys()):
-                        model_output[key] = pad_to_flat(model_output[key], mb_seq_lens)
-
-                # Convert plain dict back to TensorDict for ppo_loss
-                # (ppo_loss calls data.select().to_padded_tensor())
-                if isinstance(data, dict) and not hasattr(data, "select"):
-                    from tensordict import NonTensorData as NTD
-                    from tensordict import TensorDict as TD
-
-                    td_items = {}
-                    B = int(mb_seq_lens.shape[0])
-                    # Use CUDA device — model_output tensors are on GPU
-                    device = torch.device("cuda")
-                    for k, v in data.items():
-                        if isinstance(v, torch.Tensor):
-                            td_items[k] = v.to(device)
-                        else:
-                            td_items[k] = NTD(v)
-                    data = TD(td_items, batch_size=[B], device=device)
-
-                return loss_function(model_output=model_output, data=data, **kwargs)
+                rows = data["_row_index"].cpu()
+                verl_batch = tu.index_select_tensor_dict(original_data, rows)
+                nested = self._padded_to_nested(
+                    model_output, self._sequence_lengths(verl_batch)
+                )
+                device = next(
+                    v.device for v in nested.values() if hasattr(v, "device")
+                )
+                loss, metrics = loss_function(
+                    model_output=nested, data=verl_batch.to(device), **kwargs
+                )
+                if data.get("_padding_micro_batch"):
+                    loss = loss * 0.0
+                return loss, metrics
 
             return _wrapped
+
+        def _with_wrapped_loss(self, args, kwargs, original_data):
+            if args:
+                args = (self._wrap_loss_function(args[0], original_data), *args[1:])
+            elif "loss_function" in kwargs:
+                kwargs = dict(kwargs)
+                kwargs["loss_function"] = self._wrap_loss_function(
+                    kwargs["loss_function"], original_data
+                )
+            return args, kwargs
 
         @staticmethod
         def _sanitize_metrics(output):
@@ -632,16 +595,7 @@ def _make_engine_classes():
         def train_batch(self, data, *args, **kwargs):
             plain = self._sanitize_verl_data(data)
             self._restore_standard_attention()
-
-            # Wrap loss_function to flatten padded → flat for ppo_loss
-            if args:
-                args = list(args)
-                args[0] = self._wrap_loss_function(args[0])
-            elif "loss_function" in kwargs:
-                kwargs["loss_function"] = self._wrap_loss_function(
-                    kwargs["loss_function"]
-                )
-
+            args, kwargs = self._with_wrapped_loss(args, kwargs, data)
             output = self._inner.train_batch(plain, *args, **kwargs)
             output = self._sanitize_metrics(output)
             return self._flatten_output(output, data)
@@ -649,13 +603,17 @@ def _make_engine_classes():
         def infer_batch(self, data, *args, **kwargs):
             plain = self._sanitize_verl_data(data)
             self._restore_standard_attention()
+            args, kwargs = self._with_wrapped_loss(args, kwargs, data)
             output = self._inner.infer_batch(plain, *args, **kwargs)
+            output = self._sanitize_metrics(output)
             return self._flatten_output(output, data)
 
         def forward_backward_batch(self, data, *args, **kwargs):
             plain = self._sanitize_verl_data(data)
             self._restore_standard_attention()
+            args, kwargs = self._with_wrapped_loss(args, kwargs, data)
             output = self._inner.forward_backward_batch(plain, *args, **kwargs)
+            output = self._sanitize_metrics(output)
             return self._flatten_output(output, data)
 
         def get_per_tensor_param_shard(self, **kwargs):
