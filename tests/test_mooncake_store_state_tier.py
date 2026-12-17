@@ -1476,3 +1476,40 @@ def test_a_refused_remove_thread_is_logged_once_and_never_leaves_the_step(
             worker._touch_states(SimpleNamespace(state_touches=[], state_removes=[1]))
     assert caplog.text.count("no thread for state-image removals") == 1
     assert worker._removes_closed and worker._remove_executor is None
+
+
+def _stats_ready_worker(k3_worker, monkeypatch):
+    worker, _backend, _store = k3_worker()
+    # The fixture builds no KV pool or rank; the line needs both.
+    monkeypatch.setattr(
+        worker,
+        "_pool",
+        SimpleNamespace(quarantined=lambda kind: 0, close=lambda: None),
+        raising=False,
+    )
+    monkeypatch.setattr(worker, "_rank", 0, raising=False)
+    worker._next_stats_log_at = 0.0
+    return worker
+
+
+def test_no_removal_stats_line_while_the_counters_are_zero(
+    k3_worker, caplog, monkeypatch
+):
+    import logging
+
+    worker = _stats_ready_worker(k3_worker, monkeypatch)
+    with caplog.at_level(logging.INFO, logger="atom"):
+        worker._maybe_log_store_stats()
+    assert "[OFFLOAD-STORE-STATS] rank=0 puts=" in caplog.text  # the base line
+    assert "state_images_removed=" not in caplog.text
+
+
+def test_the_removal_stats_line_keeps_the_base_cadence(k3_worker, caplog, monkeypatch):
+    import logging
+
+    worker = _stats_ready_worker(k3_worker, monkeypatch)
+    worker.state_images_removed = 1
+    with caplog.at_level(logging.INFO, logger="atom"):
+        worker._maybe_log_store_stats()
+        worker._maybe_log_store_stats()  # within the interval
+    assert caplog.text.count("state_images_removed=1") == 1

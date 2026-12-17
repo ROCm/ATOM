@@ -405,6 +405,24 @@ def test_on_a_hole_repaired_in_a_lookup_whose_lease_failed_starts_over(
     assert all(p.client.asked("remove") == [] for p in lookup._pools)
 
 
+def test_on_a_refused_removal_thread_keeps_the_hit_and_warns_once(
+    monkeypatch, clock, caplog
+):
+    lookup = _lookup(monkeypatch, on=True)
+    _hole_at_2(lookup)
+
+    def refuse(name, limit=None):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(scheduler_mod, "DaemonExecutor", refuse)
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        for _ in range(3):
+            assert lookup.lookup(_seq(48)) == 2 * CHUNK
+            clock.now += scheduler_mod._COEVICT_HOLE_GRACE_S
+    assert caplog.text.count("no thread for orphan removal") == 1
+    assert lookup.orphan_remove_skipped > 0 and lookup.orphan_removed == 0
+
+
 def test_on_a_full_removal_queue_counts_the_orphans_skipped(monkeypatch, clock):
     lookup = _lookup(monkeypatch, on=True)
     _hole_at_2(lookup)

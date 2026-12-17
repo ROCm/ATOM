@@ -175,6 +175,7 @@ class _StoreLookup(StoreLookupBase):
         self._coevict = bool(envs.ATOM_STORE_COEVICT_ORPHANS)
         self._coevict_lock = threading.Lock()
         self._coevict_executor: DaemonExecutor | None = None
+        self._coevict_refused = False
         # Hole key -> (first, last) time.monotonic() it was seen truncating a hit.
         self._holes: OrderedDict[str, tuple[float, float]] = OrderedDict()
         self._probe_warned = False
@@ -453,11 +454,25 @@ class _StoreLookup(StoreLookupBase):
                 return
             for hole in holes:
                 self._holes.pop(hole, None)
-            if self._coevict_executor is None:
-                self._coevict_executor = DaemonExecutor(
-                    "mooncake-store-coevict", limit=_COEVICT_QUEUE_LIMIT
-                )
             executor = self._coevict_executor
+            if executor is None and not self._coevict_refused:
+                try:
+                    executor = self._coevict_executor = DaemonExecutor(
+                        "mooncake-store-coevict", limit=_COEVICT_QUEUE_LIMIT
+                    )
+                except RuntimeError:
+                    # The OS refused the thread (a thread or pids limit). The
+                    # lookup still returns its hit; orphans are only counted
+                    # as skipped from now on.
+                    self._coevict_refused = True
+                    logger.warning(
+                        "Mooncake Store offload: no thread for orphan removal; "
+                        "orphans are left to the Store's eviction from now on",
+                        exc_info=True,
+                    )
+            if executor is None:
+                self.orphan_remove_skipped += sum(len(o) for _, o in work)
+                return
         for pool, orphans in work:
             if executor.submit(self._remove_orphans, pool, orphans) is None:
                 with self._coevict_lock:
