@@ -27,6 +27,7 @@ def register_backends(factory) -> None:
         # another rank hands over comes without it, but a hit never resumes
         # without one: the state gate keeps a hit only up to a boundary whose
         # checkpoint image this rank holds (raw PAGE units, in this pool's
-        # UMBP part at a share ratio of 1).
+        # UMBP part at a share ratio of 1), and past it a copied prefix
+        # resumes on a ring its prefill rebuilds (`BlockManager._pool_rebuild`).
         keeps_draft_window_state=True,
     )

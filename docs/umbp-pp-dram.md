@@ -62,6 +62,15 @@ Mooncake Store's state tier does, without a worker half of its own:
   issued (`UmbpPoolMemory.writes_issued`, `fences_pipeline_progress`): what the
   head decided in pass P takes effect outside only once every stage has issued
   batch P, at any pipeline depth.
+- A copied prefix past the last image resumes on a rebuilt ring, the rebuild
+  rung of the Mooncake Store's joint load: the furthest hash-block boundary
+  `StateRebuild.tokens` (4,224 for M3.1) or more before the prompt's end and
+  past the blocks held before the copy, on a fresh slot, with no checkpoint
+  below the floor `StateRebuild.resume_read_tokens` past it
+  (`BlockManager._pool_rebuild`). The ask stops at that rung, or at an image
+  held past it (`_pool_ask_end`): a linear conversation copies no decode tail
+  the decode published, and its demand rung counts only the blocks held before
+  the copy, as the Store's counts only the HBM walk.
 - The checkpoint store weighs its images against the cached blocks of both
   parts (`next_reusable_release`): the UMBP part answers with its least
   recently released cached block, which is UMBP's eviction order
