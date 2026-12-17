@@ -37,7 +37,7 @@ use dashmap::{mapref::entry::Entry, DashMap};
 use super::{
     dp_sticky::{prefill_load, prompt_tokens},
     utils::PeriodicTask,
-    KvTiers, LoadBalancingPolicy, RouteDecision, SelectWorkerInfo,
+    KvTiers, LoadBalancingPolicy, RouteDecision, SampledLoads, SelectWorkerInfo,
 };
 use crate::{
     config::{SessionKeys, SessionParentMode, SessionSettings},
@@ -845,7 +845,7 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         self.inner.wants_tokens()
     }
 
-    fn update_loads(&self, loads: &HashMap<String, isize>) {
+    fn update_loads(&self, loads: &SampledLoads) {
         self.inner.update_loads(loads);
     }
 
@@ -1277,7 +1277,7 @@ mod tests {
             false
         }
 
-        fn update_loads(&self, _loads: &HashMap<String, isize>) {
+        fn update_loads(&self, _loads: &SampledLoads) {
             self.record("update_loads");
         }
 
@@ -1379,7 +1379,7 @@ mod tests {
         policy.needs_request_text();
         policy.needs_tokens();
         policy.wants_tokens();
-        policy.update_loads(&HashMap::new());
+        policy.update_loads(&SampledLoads::default());
         policy.reset();
         let index = Arc::new(crate::kv_events::KvEventMonitor::start().unwrap());
         policy.set_kv_tiers(&KvTiers::new(index, None, Default::default()));
