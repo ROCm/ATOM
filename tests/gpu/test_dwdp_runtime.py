@@ -260,6 +260,9 @@ def test_a_load_issued_on_another_stream_is_waited_for(monkeypatch):
     waited = _record_waits(monkeypatch)
     for slot in rt.slots:
         slot["w13_weight"].data.fill_(-1)
+    # The fill runs on the default stream, unordered with the copy streams:
+    # let it land first, or a late fill overwrites a peer's copied slice.
+    torch.cuda.synchronize()
     issuing, running = torch.cuda.Stream(), torch.cuda.Stream()
     rt.schedule.claim(0, 0)
     for stream in (issuing, rt.streams[rt.order[0]]):
