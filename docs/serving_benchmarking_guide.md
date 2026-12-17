@@ -58,7 +58,8 @@ clients (curl, OpenAI SDK, lm-eval) work without modification.
 `POST /recapture` (`LLMEngine.recapture`, gated behind `ATOM_ENABLE_RECAPTURE=1` on the HTTP
 server so production deployments keep the route closed with `404` by default) is for when what
 a graph replays has to be read again with nothing else changed: the runner changed what it
-calls, the weights were rewritten in place, an operator wants the graphs refreshed, or a
+calls, an operator wants the graphs refreshed, weights were updated through the weight-sync
+lifecycle (which invalidates external KV tiers before rewriting weights), or a
 capture failed and has to be retried. With `ATOM_ENABLE_RECAPTURE=1`, each rank also calls
 `aiter.dist.parallel_state.set_custom_all_reduce_recapture()` once before its first capture so
 custom all-reduce uses the copy-in capture path and exports no IPC graph buffers across rounds.

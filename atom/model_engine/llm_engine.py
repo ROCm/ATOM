@@ -344,10 +344,11 @@ class LLMEngine:
         ended on a rank or a peer (``"wedged"``, `/health` is unhealthy and the hold is
         **not** lifted), or no capture can succeed in this process.
 
-        Raises ``RuntimeError`` with the reason, nothing changed, when an engine cannot
-        (held already, pipeline parallelism, a P/D instance), a rank is not ready to
-        capture, or a restart is required already, and ``TimeoutError`` when the drain
-        missed its deadline (nothing changed).
+        Raises ``RuntimeError`` with the reason (no graph dropped; held waiting
+        requests whose KV was reclaimed before preflight may recompute) when an engine
+        cannot (held already, pipeline parallelism, a P/D instance), a rank is not
+        ready to capture, or a restart is required already, and ``TimeoutError`` when
+        the drain missed its deadline (nothing changed).
         """
         if "wedged" in self.graph_faults():
             raise RuntimeError(
@@ -362,9 +363,7 @@ class LLMEngine:
             # Every DP engine runs it in the same round of its loop: the capture runs the
             # model's collectives. `capture_timeout` is the command's timeout: each engine
             # gives its ranks what is left of it (a little less than this wait,
-            # `engine_budget`), so a stuck rank is answered for, not waited out. A reply
-            # that is an error (a refusal) raises, and so does a wait for an earlier
-            # `dp_sync` command (nothing sent).
+            # `engine_budget`), so a stuck rank is answered for, not waited out.
             try:
                 replies = self.core_mgr.broadcast_utility_command_sync(
                     RECAPTURE_CMD,
@@ -388,11 +387,22 @@ class LLMEngine:
                     }
                     for i in range(self._engine_count())
                 ]
-            if any(e["status"] == "wedged" for e in engines):
+            if any(e["status"] == "wedged" or e["restart_required"] for e in engines):
                 # The engines are stuck inside the capture: leaving the scope would reopen
                 # admission on them. It is not left, and not dropped (that closes the
                 # generator behind it): the hold stays and the process is restarted.
                 self._wedged_scope = scope.pop_all()
+            elif any(e["status"] == "refused" for e in engines):
+                reasons = "; ".join(
+                    sorted(
+                        {
+                            e["error"]
+                            for e in engines
+                            if e["status"] == "refused" and e.get("error")
+                        }
+                    )
+                )
+                raise RuntimeError(reasons or "recapture refused")
         return {
             "recaptured": all(e["status"] == "ok" for e in engines),
             "restart_required": any(e["restart_required"] for e in engines),

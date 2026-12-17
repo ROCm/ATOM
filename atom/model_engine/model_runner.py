@@ -5080,7 +5080,15 @@ class ModelRunner:
         self._capture_voter.vote()
 
     def _check_can_recapture(self) -> None:
-        """Preflight device responsiveness and VRAM headroom before dropping graphs."""
+        """Preflight device responsiveness, lifecycle residency, and VRAM headroom
+        before dropping graphs."""
+        if getattr(self, "kv_cache", None) is None:
+            raise RuntimeError("KV cache is not bound (e.g. engine is sleeping)")
+        h2d = getattr(self, "h2d_owner", None)
+        if h2d is not None and h2d._state == "failed":
+            raise RuntimeError(
+                "H2D publication owner is in failed state; restart required"
+            )
         free = torch.cuda.mem_get_info()[0]
         needed = self._graph_pool_bytes * 5 // 4
         if free + self._graph_pool_bytes < needed:
@@ -5090,8 +5098,11 @@ class ModelRunner:
                 f"{needed / (1 << 30):.2f} GiB needed)"
             )
         mono = getattr(self.attn_metadata_builder, "_mono_session", None)
-        if mono is not None and mono.live_started:
-            raise RuntimeError("retire/reset live requests before recapturing V4 Mono")
+        if mono is not None:
+            raise RuntimeError(
+                "V4 Mono session owns private draft graph state; recapture is not "
+                "supported while V4 Mono is active"
+            )
 
     def _reset_failed_capture(self, error: Exception) -> None:
         """Degrade to eager and clear partial capture state after a failed recapture."""
@@ -5104,6 +5115,7 @@ class ModelRunner:
         release_cudagraphs(self)
         self.req_graph = None
         self.capture_sizes.sort()
+        self.capture_sizes_np = np.asarray([0], dtype=np.int32)
         reset_forward_context()
         self.attn_metadata_builder.reset_cache_after_capture()
         torch.cuda.empty_cache()
@@ -5113,7 +5125,8 @@ class ModelRunner:
 
         World ranks vote on preflight (``"refused"`` drops nothing) and at every
         collective checkpoint in `capture_cudagraph`; any failure degrades all
-        ranks to eager (``"failed"``) so a later call can retry.
+        ranks to eager (``"failed"``) so a later call can retry unless cleanup
+        leaves a terminal fault (e.g. a failed H2D publication owner).
         """
         started = time.perf_counter()
         from atom.rollout.memory_manager import release_cudagraphs
@@ -5125,59 +5138,70 @@ class ModelRunner:
         dropped = False
         self._capture_voter = voter
         try:
-            eager, graphs = group_max_each(
-                (int(self.enforce_eager), int(not self.enforce_eager)),
-                voter.group,
-            )
-            if not graphs:
-                return {
-                    "status": "ok",
-                    "graphs": "eager",
-                    "capture_s": 0.0,
-                    "error": None,
-                }
             try:
-                if eager:
-                    raise RuntimeError("some ranks run eager and others have graphs")
-                if blocked:
-                    raise RuntimeError(blocked)
-                self._check_can_recapture()
-            except Exception as exc:  # noqa: BLE001 - told to the other ranks
-                voter.failure = exc
-            if not group_agree(voter.failure is None, voter.group):
-                raise voter.failure or RuntimeError("a peer rank cannot capture")
-            dropped = True
-            with voter.failure_told():
-                torch.cuda.synchronize()
-                release_cudagraphs(self)
-                torch.cuda.empty_cache()
-                self.graphs_failed = None
-                self.graphs_off = self.enforce_eager
-                if not self._ca_recapture_configured:
-                    logger.warning(
-                        f"[{self.rank_name}] ATOM_ENABLE_RECAPTURE was off at boot; "
-                        "switching custom all-reduce to copy-in now (boot-captured "
-                        "IPC buffers stay resident until restart)"
-                    )
-                    set_custom_all_reduce_recapture()
-                    self._ca_recapture_configured = True
-                voter.vote()
-                self.capture_cudagraph(profile=False)
-        except Exception as exc:
-            if dropped:
-                logger.exception(
-                    f"[{self.rank_name}] recapture of the CUDA graphs failed"
+                eager, graphs = group_max_each(
+                    (int(self.enforce_eager), int(not self.enforce_eager)),
+                    voter.group,
                 )
-            error = exc
+                if not graphs:
+                    return {
+                        "status": "ok",
+                        "graphs": "eager",
+                        "capture_s": 0.0,
+                        "error": None,
+                    }
+                try:
+                    if eager:
+                        raise RuntimeError(
+                            "some ranks run eager and others have graphs"
+                        )
+                    if blocked:
+                        raise RuntimeError(blocked)
+                    self._check_can_recapture()
+                except Exception as exc:  # noqa: BLE001 - told to the other ranks
+                    voter.failure = exc
+                if not group_agree(voter.failure is None, voter.group):
+                    raise voter.failure or RuntimeError("a peer rank cannot capture")
+                dropped = True
+                with voter.failure_told():
+                    torch.cuda.synchronize()
+                    release_cudagraphs(self)
+                    torch.cuda.empty_cache()
+                    self.graphs_failed = None
+                    self.graphs_off = self.enforce_eager
+                    if not self._ca_recapture_configured:
+                        logger.warning(
+                            f"[{self.rank_name}] ATOM_ENABLE_RECAPTURE was off at boot; "
+                            "switching custom all-reduce to copy-in now (boot-captured "
+                            "IPC buffers stay resident until restart)"
+                        )
+                        set_custom_all_reduce_recapture()
+                        self._ca_recapture_configured = True
+                    voter.vote()
+                    self.capture_cudagraph(profile=False)
+            except Exception as exc:
+                if dropped:
+                    logger.exception(
+                        f"[{self.rank_name}] recapture of the CUDA graphs failed"
+                    )
+                error = exc
+            finally:
+                self._capture_voter = _CaptureVoter(None)
+            if dropped and error is not None:
+                self._reset_failed_capture(error)
         finally:
-            self._capture_voter = _CaptureVoter(None)
-        if dropped and error is not None:
-            self._reset_failed_capture(error)
-        self._graphs_released_for_sleep = marker
+            self._graphs_released_for_sleep = marker
+        h2d = getattr(self, "h2d_owner", None)
+        h2d_failed = dropped and h2d is not None and h2d._state == "failed"
+        status = (
+            "wedged"
+            if h2d_failed
+            else "ok" if error is None else "failed" if dropped else "refused"
+        )
         return {
-            "status": "ok" if error is None else "failed" if dropped else "refused",
+            "status": status,
             "graphs": (
-                "captured" if error is None else "failed" if dropped else "unchanged"
+                "captured" if status == "ok" else "failed" if dropped else "unchanged"
             ),
             "capture_s": time.perf_counter() - started,
             "error": None if error is None else repr(error),
@@ -5278,7 +5302,12 @@ class ModelRunner:
             if group.world_size > 1:
                 free = group_min(free, group.cpu_group)
         need = slope * running_tokens * 1.25 + (4 << 30)
-        if (free >> 30) < (int(need) >> 30):
+        skip = (free >> 30) < (int(need) >> 30)
+        if self._capture_voter.group is not None:
+            # Agree across the full world (including TP) during recapture so no
+            # two TP ranks diverge into different capture-vote sequences.
+            skip = bool(group_max_each((int(skip),), self._capture_voter.group)[0])
+        if skip:
             if self.rank == 0:
                 logger.info(
                     "TR_HYBRID skip running_tokens=%d: free=%.1fGB < need=%.1fGB",
@@ -5941,6 +5970,7 @@ class ModelRunner:
             # A verification step is the forward then its head (`run_lm_head`,
             # outside the graph). Warm step, then timed steps (median for
             # robustness to jitter).
+            self.capture_vote()
             replay()
             self._verify_step_lm_head(hidden)
             torch.cuda.synchronize()

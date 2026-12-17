@@ -1099,6 +1099,12 @@ class EngineUtilityHandler:
         blocked = None
         if self.graphs_fault is not None and self.graphs_fault[0] != "failed":
             blocked = f"restart required: {self.graphs_fault[1]}"
+        elif getattr(self.scheduler, "running", None):
+            blocked = "engine is not drained (requests are still running)"
+        elif getattr(self.engine, "dp_group", None) is not None and not args.get(
+            "dp_sync"
+        ):
+            blocked = "DP recapture requires dp_sync=True"
         else:
             try:
                 # The capture may rewrite the pool: nothing may be left that reads it.
@@ -1118,18 +1124,17 @@ class EngineUtilityHandler:
             replies = [
                 RpcResult(payload.request_id, 0, error=repr(exc), unanswered=True)
             ]
-        # A rank that gave no answer is stuck, or gone: wedged, whatever it was doing. One
-        # that answered with an error failed; one the call was never sent to (no time
-        # left for it) changed nothing.
+        # Only an explicit runner reply proves that cleanup completed safely; any
+        # unanswered, undecodable, or escaping RPC failure leaves the rank's state
+        # unverified and therefore wedged (restart required).
         values = [r.value for r in replies if r.ok]
         statuses = (
             {v["status"] for v in values}
-            | {"wedged" for r in replies if r.unanswered}
             | {"refused" for r in replies if r.refused_before_writing}
             | {
-                "failed"
+                "wedged"
                 for r in replies
-                if not (r.ok or r.unanswered or r.refused_before_writing)
+                if r.unanswered or not (r.ok or r.refused_before_writing)
             }
         )
         status = next(s for s in ("wedged", "refused", "failed", "ok") if s in statuses)
@@ -1141,7 +1146,21 @@ class EngineUtilityHandler:
             or None
         )
         if status == "refused":
-            return self._refuse(RECAPTURE_CMD, args, error)
+            # Return refusal in the structured result envelope rather than a top-level
+            # RPC error so LLMEngine.recapture() sees every DP engine's outcome first
+            # and never drops a peer engine's wedged status.
+            reply = {
+                "cmd": RECAPTURE_CMD,
+                "result": {
+                    "status": "refused",
+                    "graphs": "unchanged",
+                    "capture_s": 0.0,
+                    "error": error,
+                    "restart_required": False,
+                },
+            }
+            self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+            return reply
         # The capture ran the model over the KV pool and an attention builder may have
         # zeroed it (`reset_cache_after_capture`): what the prefix index says is cached
         # is not there any more.

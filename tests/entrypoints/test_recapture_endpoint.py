@@ -6,11 +6,9 @@
 that records what it is asked."""
 
 import pytest
-
-pytest.importorskip("fastapi")
-api_server = pytest.importorskip("atom.entrypoints.openai.api_server")
-
 from fastapi.testclient import TestClient
+
+from atom.entrypoints.openai import api_server
 
 REPORT = {
     "recaptured": True,
@@ -58,10 +56,13 @@ def test_recapture_route_is_404_when_disabled_by_default(monkeypatch):
     fake = _Engine()
     monkeypatch.delenv("ATOM_ENABLE_RECAPTURE", raising=False)
     monkeypatch.setattr(api_server, "engine", fake)
-    reply = TestClient(api_server.app).post("/recapture")
-    assert (
-        reply.status_code == 404 and "ATOM_ENABLE_RECAPTURE" in reply.json()["detail"]
-    )
+    client = TestClient(api_server.app)
+    for kwargs in ({}, {"json": {"timeout": 0}}, {"content": b"{bad json"}):
+        reply = client.post("/recapture", **kwargs)
+        assert (
+            reply.status_code == 404
+            and "ATOM_ENABLE_RECAPTURE" in reply.json()["detail"]
+        )
     assert fake.calls == []
 
 

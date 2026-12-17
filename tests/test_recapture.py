@@ -14,6 +14,7 @@ import time
 import types
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from aiter_stub import atom_under_stubs, stubbed_aiter
@@ -185,7 +186,10 @@ def test_ranks_the_call_was_never_sent_to_changed_nothing():
 
     reply = _recapture(engine, _NeverSent())
 
-    assert "no time left" in reply["error"] and dropped == [], "the index is kept"
+    assert reply["result"]["status"] == "refused"
+    assert (
+        "no time left" in reply["result"]["error"] and dropped == []
+    ), "the index is kept"
 
 
 def test_the_prefix_index_is_dropped_after_a_capture_and_not_after_a_refusal(
@@ -202,7 +206,8 @@ def test_the_prefix_index_is_dropped_after_a_capture_and_not_after_a_refusal(
     reply = _recapture(
         _engine(sched), _Runners(_rank(), _rank("refused", "0.10 GiB free"))
     )
-    assert "refused: 0.10 GiB free" in reply["error"]
+    assert reply["result"]["status"] == "refused"
+    assert "0.10 GiB free" in reply["result"]["error"]
     assert cleared == [1], "nothing ran: nothing to forget"
 
 
@@ -212,8 +217,10 @@ def test_a_rank_that_cannot_capture_refuses_before_anything_is_dropped():
 
     reply = handler._handle_recapture({})
 
-    assert reply["error"] == "refused: 0.10 GiB free"
-    assert reply["refused_before_writing"] is True
+    assert reply["result"]["status"] == "refused"
+    assert reply["result"]["error"] == "0.10 GiB free"
+    assert reply["result"]["graphs"] == "unchanged"
+    assert reply["result"]["restart_required"] is False
     assert handler.graphs_fault is None, "nothing changed"
 
 
@@ -267,16 +274,18 @@ def test_a_rank_that_does_not_answer_in_time_wedges_the_engine_and_says_so_at_on
     assert handler.collect_metrics()["graphs_fault"] == "wedged"
 
 
-def test_a_rank_that_answered_with_an_error_failed_it_did_not_wedge_the_engine():
+def test_an_unverified_rpc_error_reply_wedges_the_engine():
+    # A non-ok RpcResult (escaping cleanup or undecodable reply) does not prove the
+    # rank completed cleanup safely, so the engine must require a restart.
     handler = _handler(
         _engine(_idle()), _Runners(_rank(), None, errors={1: "TP rank 1 exploded"})
     )
 
     result = handler._handle_recapture({})["result"]
 
-    assert result["status"] == "failed" and "exploded" in result["error"]
-    assert result["restart_required"] is False
-    assert handler.graphs_fault[0] == "failed", "the next call tries again"
+    assert result["status"] == "wedged" and "exploded" in result["error"]
+    assert result["restart_required"] is True
+    assert handler.graphs_fault[0] == "wedged"
 
 
 def test_a_runner_rpc_that_raised_got_no_answer_and_wedges_the_engine():
@@ -299,10 +308,30 @@ def test_an_engine_that_needs_a_restart_has_every_rank_refuse_the_next_recapture
 
     reply = handler._handle_recapture({})
 
-    assert "restart required" in reply["error"] and fault[1] in reply["error"]
+    assert reply["result"]["status"] == "refused"
+    assert (
+        "restart required" in reply["result"]["error"]
+        and fault[1] in reply["result"]["error"]
+    )
     # Not refused here alone: the ranks vote it with the others (a peer waits for them).
     assert runners.asked == ["recapture_graphs"]
     assert runners.payloads[0].args == (f"restart required: {fault[1]}",)
+
+
+def test_direct_recapture_without_drain_or_dp_sync_refuses_before_dropping():
+    sched = _idle()
+    sched.running = [object()]
+    runners = _Runners(_rank(), _rank())
+    reply = _recapture(_engine(sched), runners)
+    assert reply["result"]["status"] == "refused"
+    assert "not drained" in reply["result"]["error"]
+
+    eng = _engine(_idle())
+    eng.dp_group = object()
+    runners2 = _Runners(_rank(), _rank())
+    reply2 = _recapture(eng, runners2)
+    assert reply2["result"]["status"] == "refused"
+    assert "dp_sync=True" in reply2["result"]["error"]
 
 
 def test_the_kv_held_waiting_requests_own_is_given_back_before_the_ranks_capture():
@@ -327,7 +356,8 @@ def test_a_request_whose_blocks_cannot_be_given_back_refuses_the_capture_on_ever
 
     reply = _recapture(_engine(sched), runners)
 
-    assert "cannot release the KV" in reply["error"]
+    assert reply["result"]["status"] == "refused"
+    assert "cannot release the KV" in reply["result"]["error"]
     assert runners.payloads[0].args[0].startswith("cannot release the KV")
     assert runners.asked == ["recapture_graphs"], "the ranks vote the refusal"
 
@@ -345,7 +375,8 @@ def test_whatever_keeps_the_engine_from_capturing_is_told_to_its_ranks_not_answe
 
     reply = _recapture(_engine(sched), runners)
 
-    assert "became pinned" in reply["error"]
+    assert reply["result"]["status"] == "refused"
+    assert "became pinned" in reply["result"]["error"]
     assert runners.asked == ["recapture_graphs"], "the ranks vote the refusal"
     assert "became pinned" in runners.payloads[0].args[0]
 
@@ -429,10 +460,12 @@ def _runner(
         _ca_recapture_configured=False,
         _capture_voter=model_runner._CaptureVoter(None),
         _graph_pool_bytes=0,
+        kv_cache=object(),
         sp_mega_moe=None,
         req_graph=_Buckets(1, 2),
         # what a failed capture is cleaned up with
         capture_sizes=[1],
+        capture_sizes_np=np.asarray([1, 2], dtype=np.int32),
         attn_metadata_builder=SimpleNamespace(reset_cache_after_capture=lambda: None),
         fail=fail,
         not_ready=not_ready,
@@ -899,7 +932,8 @@ def test_a_recapture_votes_before_every_pass_that_runs_collectives(
     )
     with pytest.raises(RuntimeError, match="a peer rank failed"):
         model_runner.ModelRunner._record_prefill_req_graphs(runner)
-    assert runner.ran == [], "no pass ran" and world.agree == [True]
+    assert runner.ran == [], "no pass ran"
+    assert world.agree == [True]
 
     # A step that cannot be built raises before the vote (the capture's block tells it).
     world = _World()
@@ -982,9 +1016,8 @@ def _context(bs):
 
 
 def test_the_draft_warmup_votes_only_during_a_recapture(model_runner, monkeypatch):
-    drafter = pytest.importorskip(
-        "atom.spec_decode.drafter", exc_type=ImportError, reason="needs aiter"
-    )
+    with atom_under_stubs() as load:
+        drafter = load("atom.spec_decode.drafter")
 
     def no_vote(*a, **k):
         raise AssertionError("the boot capture runs no collective")
@@ -1286,13 +1319,25 @@ def test_a_rank_says_why_it_cannot_capture_before_anything_is_dropped(
 ):
     gib = 1 << 30
 
-    runner = SimpleNamespace(_graph_pool_bytes=4 * gib, attn_metadata_builder=None)
+    runner = SimpleNamespace(
+        _graph_pool_bytes=4 * gib, kv_cache=object(), attn_metadata_builder=None
+    )
     check = model_runner.ModelRunner._check_can_recapture
     # The old pool (4) goes back first: 2 free + 4 covers the 5 a new one may take.
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (2 * gib, 100 * gib))
     check(runner)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (gib // 2, 100 * gib))
     with pytest.raises(RuntimeError, match="0.50 GiB free"):
+        check(runner)
+
+    # KV-only sleep (kv_cache=None) and poisoned H2D owner both refuse before dropping.
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (80 * gib, 100 * gib))
+    runner.kv_cache = None
+    with pytest.raises(RuntimeError, match="KV cache is not bound"):
+        check(runner)
+    runner.kv_cache = object()
+    runner.h2d_owner = SimpleNamespace(_state="failed")
+    with pytest.raises(RuntimeError, match="H2D publication owner is in failed state"):
         check(runner)
 
 
@@ -1555,15 +1600,80 @@ def test_live_v4_mono_session_refuses_recapture_before_dropping_graphs(
     report = model_runner.ModelRunner.recapture_graphs(runner)
 
     assert report["status"] == "refused"
-    assert "retire/reset live requests before recapturing V4 Mono" in report["error"]
+    assert "V4 Mono" in report["error"]
     assert report["graphs"] == "unchanged"
     assert runner.released == 0 and runner.captures == 0
     assert runner.req_graph is not None
 
-    # Once live requests are retired/reset, recapture proceeds normally.
+    # Even before the first live request, an active V4 Mono session owns private
+    # draft graphs that release_cudagraphs does not retire, so recapture refuses.
     mono.live_started = False
-    ok_report = model_runner.ModelRunner.recapture_graphs(runner)
-    assert ok_report["status"] == "ok" and runner.captures == 1
+    refused_idle = model_runner.ModelRunner.recapture_graphs(runner)
+    assert refused_idle["status"] == "refused" and runner.captures == 0
+
+
+def test_failed_recapture_resets_capture_sizes_np_and_mixed_refusal_wedge_keeps_hold(
+    model_runner, monkeypatch
+):
+    runner = _runner(model_runner, monkeypatch, fail=RuntimeError("capture boom"))
+    runner.capture_sizes_np = np.asarray([1, 2, 4, 8], dtype=np.int32)
+    report = model_runner.ModelRunner.recapture_graphs(runner)
+    assert report["status"] == "failed"
+    assert runner.capture_sizes_np.tolist() == [0]
+
+    # A poisoned H2D owner after a dropped capture must surface as wedged (restart required).
+    runner2 = _runner(model_runner, monkeypatch, fail=RuntimeError("h2d boom"))
+    runner2.h2d_owner = SimpleNamespace(_state="failed")
+    report2 = model_runner.ModelRunner.recapture_graphs(runner2)
+    assert report2["status"] == "wedged"
+
+    # Mixed DP outcome (one engine refused, peer wedged) keeps the drain hold and
+    # returns restart_required=True instead of raising RuntimeError and lifting the hold.
+    refused_reply = {
+        "cmd": RECAPTURE_CMD,
+        "result": {
+            "status": "refused",
+            "graphs": "unchanged",
+            "capture_s": 0.0,
+            "error": "0.10 GiB free",
+            "restart_required": False,
+        },
+    }
+    wedged_reply = _ok(
+        1,
+        status="wedged",
+        graphs="failed",
+        error="timed out",
+        restart_required=True,
+    )
+    mgr = _Mgr(replies=[refused_reply, wedged_reply])
+    eng = _llm(mgr)
+    rep = eng.recapture()
+    assert rep["recaptured"] is False and rep["restart_required"] is True
+    assert eng._wedged_scope is not None
+    assert ("reopen",) not in mgr.log
+
+    # Pure refusal across all DP engines raises RuntimeError and lifts the hold.
+    mgr_ref = _Mgr(replies=[refused_reply, refused_reply])
+    with pytest.raises(RuntimeError, match="0.10 GiB free"):
+        _llm(mgr_ref).recapture()
+    assert mgr_ref.log[-1] == ("reopen",)
+
+
+def test_token_graph_release_graphs_retires_pool_bookkeeping(monkeypatch):
+    from atom.utils import region_graph
+
+    retired = []
+    monkeypatch.setattr(region_graph, "_retire_pool", lambda pool: retired.append(pool))
+    tg = region_graph.TokenGraph()
+    import weakref
+
+    for i in range(3):
+        pool = ("pool", i)
+        tg._pools[pool] = weakref.finalize(tg, region_graph._retire_pool, pool)
+    tg.release_graphs()
+    assert tg._pools == {}
+    assert retired == [("pool", 0), ("pool", 1), ("pool", 2)]
 
 
 # -- F4: Post-vote DP timeout skew must still dispatch to runners ----------------------

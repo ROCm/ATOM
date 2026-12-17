@@ -4579,7 +4579,7 @@ class RecaptureRequest(BaseModel):
 
 
 @_engine_route("/recapture", methods=["POST"])
-async def recapture(request: RecaptureRequest | None = None):
+async def recapture(raw_request: Request):
     """Drain the engines and record their CUDA graphs again over the KV pool they hold
     (``LLMEngine.recapture``). Off (404) unless ``ATOM_ENABLE_RECAPTURE=1``. 200 with the
     report when every engine has its graphs again. 500 with the report otherwise: the
@@ -4591,7 +4591,18 @@ async def recapture(request: RecaptureRequest | None = None):
     """
     if not envs.ATOM_ENABLE_RECAPTURE:
         raise HTTPException(status_code=404, detail="ATOM_ENABLE_RECAPTURE is off")
-    request = request or RecaptureRequest()
+    body = await raw_request.body()
+    if body.strip():
+        try:
+            payload = json.loads(body)
+        except json.JSONDecodeError as e:
+            raise HTTPException(status_code=422, detail=f"invalid JSON: {e}") from e
+        try:
+            request = RecaptureRequest.model_validate(payload)
+        except ValidationError as e:
+            raise HTTPException(status_code=422, detail=e.errors()) from e
+    else:
+        request = RecaptureRequest()
     try:
         report = await asyncio.to_thread(
             engine.recapture, request.timeout, request.capture_timeout
