@@ -1618,7 +1618,8 @@ def test_mega_route_query_asks_for_the_layers_activation(monkeypatch, atom_modul
         {"w2_bias": torch.zeros(4, 8)},
     ],
 )
-def test_mega_refuses_experts_with_biases(atom_modules, bias):
+@pytest.mark.parametrize("internode", [False, True])
+def test_mega_refuses_experts_with_biases(atom_modules, bias, internode):
     """MegaMoE reads no expert bias, so a biased SwiGLU layer (GPT-OSS) is
     refused by ATOM at load instead of running with its biases dropped."""
     import atom.model_ops.fused_moe.flydsl_mega_experts as mega
@@ -1632,12 +1633,16 @@ def test_mega_refuses_experts_with_biases(atom_modules, bias):
     with pytest.raises(
         NotImplementedError, match="mega does not support MoE experts with biases"
     ):
-        mega.MegaFusedExperts(layer, model_dim=16, inter_dim=8, mtpr=256)
+        mega.MegaFusedExperts(
+            layer, model_dim=16, inter_dim=8, mtpr=256, internode=internode
+        )
 
     unbiased = SimpleNamespace(
         prefix=layer.prefix, has_bias=False, w13_bias=None, w2_bias=None
     )
-    mega.MegaFusedExperts(unbiased, model_dim=16, inter_dim=8, mtpr=256)
+    mega.MegaFusedExperts(
+        unbiased, model_dim=16, inter_dim=8, mtpr=256, internode=internode
+    )
 
 
 def test_m31_experts_built_from_the_text_config_take_mega_a4w4(

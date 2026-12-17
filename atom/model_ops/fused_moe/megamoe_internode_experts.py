@@ -101,9 +101,9 @@ def build_internode_weights(layer) -> None:
 
 
 def refuse_unsupported_activation(layer) -> None:
-    """Refuse a layer whose experts gate other than with SiLU before its weights
-    are allocated: MegaMoEInternode is served with the SiLU gating it was run
-    with (DeepSeek-V4.1), as single-node MegaMoE refuses Situv2."""
+    """Refuse, before its MXFP4 weights are allocated, a layer whose experts
+    gate other than with SiLU: MegaMoEInternode is served with the SiLU gating
+    it was run with (DeepSeek-V4.1)."""
     from aiter import ActivationType
 
     if layer.activation != ActivationType.Silu:
@@ -296,8 +296,8 @@ class InternodeMegaMoE:
         rounded_tokens = 1 << (max_tokens - 1).bit_length()
         self._prefill_mtpr = min(_PREFILL_MTPR, max(_DECODE_MTPRS[0], rounded_tokens))
         self._decode_mtprs = tuple(m for m in _DECODE_MTPRS if m < self._prefill_mtpr)
-        # (prefill, decode capacities), built on the first call: a layer's
-        # swiglu_limit reaches this backend only through its calls.
+        # (prefill, decode capacities), built on the first call, where the
+        # layer's expert count and top-k arrive.
         self._instances = None
 
     def forward(

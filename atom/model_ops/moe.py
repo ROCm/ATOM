@@ -2894,8 +2894,8 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         in decode-graph warm-up and serving). Its staged route does not wait
         so, and a layout AITER does not fuse takes only that one. The layout
         is the one ``MegaFusedExperts`` builds its instances for.
-        MegaMoEInternode (``is_internode_mega``) has no staged route: all of
-        its kernels are persistent and wait on the peer ranks."""
+        MegaMoEInternode (``is_internode_mega``) has no staged route: its
+        fused launch is persistent and waits on the peer ranks."""
         if is_internode_mega(get_current_atom_config()):
             return False
         from atom.model_ops.fused_moe.flydsl_mega_experts import (
@@ -2964,7 +2964,9 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         released. On gfx950 these are the bytes the FlyDSL path's shuffle
         writes too (aiter's ``shuffle_weight`` / ``shuffle_scale``, gate / up
         interleaved, 16x16 tiles); on gfx1250 they are not. MegaMoEInternode's
-        layout is its own, so it keeps none for mono decode."""
+        layout is its own, so it keeps none: mono refuses DP attention over 16
+        ranks today, and a mono path that did not must not read these as
+        MegaMoEV2's."""
         if self.internode:
             raise NotImplementedError(
                 "internode MegaMoE keeps no routed-expert copies for mono decode"

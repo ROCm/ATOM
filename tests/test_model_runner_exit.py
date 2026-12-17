@@ -6,6 +6,7 @@ close error must not cut the rest of the teardown short: every close is
 attempted, and the error is raised only after the dist env, the CUDA graphs,
 the KV cache and the model are released."""
 
+import contextlib
 import sys
 from types import SimpleNamespace
 
@@ -27,7 +28,7 @@ def modules():
     [
         (True, "sp_close"),
         (True, "close_mega_operators"),
-        (False, "close_mega_operators"),
+        (False, None),
     ],
 )
 def test_a_failed_megamoe_close_still_releases_everything(
@@ -60,7 +61,12 @@ def test_a_failed_megamoe_close_still_releases_everything(
         sp_mega_moe=SimpleNamespace(close=close("sp_close")) if sp else None,
     )
 
-    with pytest.raises(RuntimeError, match="close failed"):
+    expected = (
+        pytest.raises(RuntimeError, match="close failed")
+        if failing
+        else contextlib.nullcontext()
+    )
+    with expected:
         mr.ModelRunner.exit(runner)
     closes = ["sp_close"] if sp else []
     assert calls == closes + ["close_mega_operators", "destroy", "empty"]

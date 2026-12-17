@@ -3066,10 +3066,10 @@ class Config:
                 ep_size=eff_dp,
                 local_ep_size=eff_local,
             )
-            if not (self.enable_dp_attention or self.moe_ep_flatten_tp_across_dp):
+            if not self.enable_dp_attention:
                 raise ValueError(
-                    "internode MegaMoE requires enable_dp_attention or "
-                    "moe_ep_flatten_tp_across_dp to shard experts across DP ranks"
+                    "internode MegaMoE requires enable_dp_attention to shard "
+                    "experts across DP ranks"
                 )
             if self.enable_tbo or self.enable_tbo_decode:
                 raise ValueError(

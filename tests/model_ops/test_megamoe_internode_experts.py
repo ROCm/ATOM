@@ -637,11 +637,7 @@ def test_compile_hash_changes_with_fake_eplb_on_two_node_mega():
     "overrides,reason",
     [
         (
-            {
-                "tensor_parallel_size": 2,
-                "enable_dp_attention": False,
-                "moe_ep_flatten_tp_across_dp": True,
-            },
+            {"tensor_parallel_size": 2, "enable_dp_attention": False},
             "two-node EP16",
         ),
         (
@@ -649,7 +645,6 @@ def test_compile_hash_changes_with_fake_eplb_on_two_node_mega():
                 "tensor_parallel_size": 8,
                 "parallel_config": _dp(2, 1),
                 "enable_dp_attention": False,
-                "moe_ep_flatten_tp_across_dp": True,
             },
             "two-node EP16",
         ),
@@ -670,23 +665,13 @@ def test_internode_mega_refuses_unsupported_topology_and_overlap(overrides, reas
 
 
 @pytest.mark.parametrize(
-    "tp,dp,local,rank,attention,flatten",
-    [
-        (1, 16, 8, 0, True, False),
-        (1, 16, 8, 0, False, True),
-        (8, 2, 1, 0, True, False),
-        (4, 4, 2, 0, True, False),
-    ],
+    "tp,dp,local,rank",
+    [(1, 16, 8, 0), (8, 2, 1, 0), (4, 4, 2, 0)],
 )
 def test_supported_config_shards_experts_over_all_sixteen_ranks(
-    atom_modules, monkeypatch, tp, dp, local, rank, attention, flatten
+    atom_modules, monkeypatch, tp, dp, local, rank
 ):
-    config = _config(
-        tensor_parallel_size=tp,
-        parallel_config=_dp(dp, local, rank),
-        enable_dp_attention=attention,
-        moe_ep_flatten_tp_across_dp=flatten,
-    )
+    config = _config(tensor_parallel_size=tp, parallel_config=_dp(dp, local, rank))
     Config._init_moe_backend(config)
     assert is_internode_mega(config)
     assignments = engine_core_mgr.layout_engines(config)
