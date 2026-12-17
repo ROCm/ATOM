@@ -5,10 +5,13 @@
 """Tests for DSV4 SOURCE patch registration."""
 
 import importlib
+import inspect
 import sys
 import types
 import typing
 from pathlib import Path
+
+import pytest
 
 if "atomrl.lumen" not in sys.modules:
     _lumen = types.ModuleType("atomrl.lumen")
@@ -53,3 +56,100 @@ class TestDsv4SourcePatches:
         spec = PatchRegistry.get("dsv4_transformer_config")
         assert "dsv4_mode" in spec.config_fields
         assert "dsv4_n_hash_layers" in spec.config_fields
+
+
+_HASH_FILES = (
+    "megatron/core/models/gpt/gpt_model.py",
+    "megatron/core/transformer/transformer_block.py",
+    "megatron/core/transformer/transformer_layer.py",
+    "megatron/core/transformer/moe/moe_layer.py",
+)
+_ROUTER = "megatron/core/transformer/moe/router.py"
+_MOE_UTILS = "megatron/core/transformer/moe/moe_utils.py"
+_FRESH_ROUTER_CALL = """\
+class TopKRouter(Router):
+            scores, routing_map = topk_routing_with_score_function(
+                fused=self.config.moe_router_fusion,
+                router_replay=self.router_replay,
+            )
+"""
+_OLD_ROUTER_CALL = """\
+class TopKRouter(Router):
+            scores, routing_map = topk_routing_with_score_function(
+                fused=self.config.moe_router_fusion,
+                router_replay=self.router_replay,
+                tid2eid=self.tid2eid,
+                input_ids=(
+                    input_ids.reshape(-1)
+                    if self.tid2eid is not None and input_ids is not None
+                    else None
+                ),
+            )
+"""
+_FRESH_SCALING = "    if scaling_factor:\n        probs = probs * scaling_factor\n"
+_OLD_SCALING = "    if scaling_factor and tid2eid is None:\n        probs = probs * scaling_factor\n"
+
+
+def _apply_hash_routing(root: Path, router: str, moe_utils: str) -> tuple[str, str]:
+    for relpath, content in [(p, "") for p in _HASH_FILES] + [
+        (_ROUTER, router),
+        (_MOE_UTILS, moe_utils),
+    ]:
+        (root / relpath).parent.mkdir(parents=True, exist_ok=True)
+        (root / relpath).write_text(content)
+    dsv4.patch_dsv4_hash_routing(str(root))
+    return (root / _ROUTER).read_text(), (root / _MOE_UTILS).read_text()
+
+
+@pytest.mark.parametrize(
+    ("router", "moe_utils"),
+    [(_FRESH_ROUTER_CALL, _FRESH_SCALING), (_OLD_ROUTER_CALL, _OLD_SCALING)],
+    ids=["fresh", "patched-by-earlier-version"],
+)
+def test_hash_routing_flattens_input_ids_sequence_major_and_scales(
+    tmp_path, router, moe_utils
+):
+    router_out, moe_utils_out = _apply_hash_routing(tmp_path, router, moe_utils)
+    # Hidden states reach the router flattened from [s, b, h]; input_ids is [b, s].
+    assert "input_ids.transpose(0, 1).reshape(-1)" in router_out
+    assert "input_ids.reshape(-1)" not in router_out
+    assert moe_utils_out == _FRESH_SCALING
+    assert not dsv4.patch_dsv4_hash_routing(str(tmp_path))
+
+
+def test_hash_layer_probs_are_normalized_and_scaled():
+    """verl ``_hash_routing``: probs = sqrtsoftplus at tid2eid[ids], normalized, * scaling factor."""
+    torch = pytest.importorskip("torch")
+    moe_utils = pytest.importorskip("megatron.core.transformer.moe.moe_utils")
+    route = getattr(moe_utils, "topk_routing_with_score_function", None)
+    if route is None:
+        pytest.skip("moe_utils is replaced by a stub module")
+    if "tid2eid" not in inspect.signature(route).parameters:
+        pytest.skip(
+            "Megatron tree on the path does not carry the DSV4 hash-routing patch"
+        )
+
+    num_experts, topk, scaling = 16, 6, 1.5
+    gen = torch.Generator().manual_seed(0)
+    tid2eid = torch.stack(
+        [torch.randperm(num_experts, generator=gen)[:topk] for _ in range(50)]
+    ).int()
+    input_ids = torch.randint(0, 50, (12,), generator=gen)
+    logits = torch.randn(12, num_experts, generator=gen)
+    probs, routing_map = route(
+        logits,
+        topk,
+        scaling_factor=scaling,
+        score_function="sqrtsoftplus",
+        expert_bias=torch.randn(num_experts, generator=gen),
+        tid2eid=tid2eid,
+        input_ids=input_ids,
+    )
+
+    index = tid2eid[input_ids].long()
+    scores = torch.nn.functional.softplus(logits).sqrt().gather(1, index)
+    expected = torch.zeros_like(logits).scatter(
+        1, index, scores / (scores.sum(-1, keepdim=True) + 1e-20) * scaling
+    )
+    torch.testing.assert_close(probs, expected, rtol=0, atol=0)
+    assert torch.equal(routing_map, expected > 0)
