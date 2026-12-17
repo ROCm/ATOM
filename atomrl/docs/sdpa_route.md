@@ -13,6 +13,20 @@ uses one system or the other.
 | Code | [`atomrl/lumen/sdpa_switches.py`](../atomrl/lumen/sdpa_switches.py), [`atomrl/lumen/config.py`](../atomrl/lumen/config.py) |
 | Tests | [`tests/unit/test_lumen_sdpa_switches.py`](../tests/unit/test_lumen_sdpa_switches.py) |
 
+## Routes at a glance
+
+| Route | Old-switch spelling of the same route | Kernels |
+|---|---|---|
+| `torch` | `hf_attn_patch=False`; DeepSpeed `--no-hf-attn-patch` (or the default, off); qwen3 without `--aiter-attn`; SDDD `hf_attn_patch: false`; RL `LUMEN_DISABLE_HF_ATTN_PATCH=1` | PyTorch SDPA; PyTorch picks flash, mem-efficient or math |
+| `lumen` | `hf_attn_patch=True`; DeepSpeed `--hf-attn-patch`; qwen3 `--aiter-attn`; SDDD `hf_attn_patch: true`; RL with `LUMEN_DISABLE_HF_ATTN_PATCH` not set (or set to anything but `1`) | Lumen attention, forward and backward; `LUMEN_ATTN_BACKEND` picks the kernel family, see [Kernel switches](#kernel-switches) for the probe order |
+| `torch_efficient` | none (it was `dit_sdpa_efficient`, now removed) | PyTorch SDPA with flash off (mem-efficient or math) |
+| `triton_fwd` | none (it was `dit_sdpa_efficient` + `dit_sdpa_triton_forward`, now removed) | Qualifying calls: AITER's Triton forward with PyTorch's efficient backward; others as `torch_efficient` (conditions under [The new switch](#the-new-switch)) |
+
+This lines the two systems up by route; it does not let you mix them: a run uses one
+system, and old and new switches together raise `ValueError`. `hf_attn_patch` not given
+(`None`) is not an old switch; with nothing set the route is `torch`. In the RL engine
+`LUMEN_SDPA_ROUTE` takes only `torch` and `lumen`.
+
 ## One system or the other
 
 - If `sdpa_route` (constructor or `args.lumen_sdpa_route`) or `LUMEN_SDPA_ROUTE` is set,

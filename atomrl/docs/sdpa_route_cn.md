@@ -12,6 +12,19 @@
 | 代码 | [`atomrl/lumen/sdpa_switches.py`](../atomrl/lumen/sdpa_switches.py)、[`atomrl/lumen/config.py`](../atomrl/lumen/config.py) |
 | 测试 | [`tests/unit/test_lumen_sdpa_switches.py`](../tests/unit/test_lumen_sdpa_switches.py) |
 
+## 路由对照
+
+| 路由 | 等价的旧开关写法 | 实际走的 kernel |
+|---|---|---|
+| `torch` | `hf_attn_patch=False`；DeepSpeed `--no-hf-attn-patch`（或默认关）；qwen3 不加 `--aiter-attn`；SDDD `hf_attn_patch: false`；RL `LUMEN_DISABLE_HF_ATTN_PATCH=1` | PyTorch SDPA，flash / mem-efficient / math 由 PyTorch 选 |
+| `lumen` | `hf_attn_patch=True`；DeepSpeed `--hf-attn-patch`；qwen3 `--aiter-attn`；SDDD `hf_attn_patch: true`；RL 不设 `LUMEN_DISABLE_HF_ATTN_PATCH`（或设为 `1` 以外的值） | Lumen attention 的前向和反向；kernel 族由 `LUMEN_ATTN_BACKEND` 选，探测顺序见 [Kernel 开关](#kernel-开关) |
+| `torch_efficient` | 无旧开关写法（原 `dit_sdpa_efficient` 已删除） | PyTorch SDPA，关闭 flash（mem-efficient 或 math） |
+| `triton_fwd` | 无旧开关写法（原 `dit_sdpa_efficient` + `dit_sdpa_triton_forward` 已删除） | 满足条件的调用走 AITER Triton 前向 + PyTorch efficient 反向，其余同 `torch_efficient`（条件见[新开关](#新开关)） |
+
+这是按路由对齐的对照，不是混用许可：一次运行只能用其中一套，新旧开关同时出现会报 `ValueError`。
+不写 `hf_attn_patch`（`None`）不算旧开关；什么都不设时默认走 `torch`。RL 引擎里 `LUMEN_SDPA_ROUTE`
+只接受 `torch` 和 `lumen`。
+
 ## 两套开关二选一
 
 - 设置了 `sdpa_route`（构造参数或 `args.lumen_sdpa_route`）或 `LUMEN_SDPA_ROUTE`，就由新开关决定。
