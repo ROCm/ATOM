@@ -596,7 +596,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Activation x weight format of the MegaMoE (--moe-backend mega) routed
     # experts: auto (the checkpoint's declared expert activation quant: a4w4
     # for MXFP4 activations, else a8w4), a8w4 (MXFP8 activations)
-    # or a4w4 (MXFP4 activations). The MXFP4 expert weights and their MegaMoE
+    # or a4w4 (MXFP4 activations). An explicit a8w4 / a4w4 applies to the
+    # target model's layers only: a speculative draft's (MTP / DSpark) MoE
+    # layers keep the auto format. The MXFP4 expert weights and their MegaMoE
     # layout are the same for every value.
     "ATOM_MEGA_MOE_QUANT": lambda: os.getenv("ATOM_MEGA_MOE_QUANT", "auto")
     .strip()
@@ -739,7 +741,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # buffer-descriptor cap, above which the kernel fails to compile and aborts
     # the process (see atom/model_ops/sparse_indexer_chunk.py).
     # It also sizes the logits workspace (counted in the KV budget) to the larger
-    # of the decode and packed FP8 prefill planes; a lower budget adds launches.
+    # of the decode and prefill planes (packed FP8 prefill rows, or with an FP4
+    # index cache at DCP 1 a step's rows at max_model_len); a lower budget adds
+    # launches.
     "ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB": lambda: int(
         os.getenv("ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB", "2048")
     ),
@@ -910,6 +914,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSV41_A8W4_ATTN": lambda: os.getenv("ATOM_DSV41_A8W4_ATTN", "auto")
     .strip()
     .lower(),
+    # Fold KV RoPE and quantization into the dual norm for fused A8W4.
+    "ATOM_DSV41_A8W4_NORM_ROPE": lambda: _flag_env("ATOM_DSV41_A8W4_NORM_ROPE", "1"),
     # DeepSeek-V4.1 mono decode's high-interactivity (hi) monokernels (the
     # `mono/hi` package, imported only with this on): on the decode steps it
     # serves, every decoder layer, the verify head, the DSpark draft and the

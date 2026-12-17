@@ -161,7 +161,10 @@ class DeepseekV4ForCausalLMNextN(nn.Module):
             set_attn_cls()
             init_aiter_dist(config=self.atom_config)
 
-            self.model = DeepseekV4MTP(config=self.atom_config)
+            from atom.model_ops.fused_moe.config import draft_model_build
+
+            with draft_model_build():
+                self.model = DeepseekV4MTP(config=self.atom_config)
             self.model.atom_config = self.atom_config
             _install_deepseek_v4_mtp_adapters(self.model)
 

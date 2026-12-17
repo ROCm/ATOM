@@ -150,24 +150,35 @@ def get_seqlen_balanced_partitions(
 # ---------------------------------------------------------------------------
 
 
+def contiguous_group_slice(
+    rows: int, group_size: int, rank: int, world_size: int
+) -> slice:
+    """Split complete prompt groups in order, retaining the legacy single-row layout."""
+    if group_size == 1:
+        chunk = rows // world_size
+        return slice(
+            rank * chunk, (rank + 1) * chunk if rank < world_size - 1 else rows
+        )
+    groups = rows // group_size
+    return slice(
+        (rank * groups // world_size) * group_size,
+        ((rank + 1) * groups // world_size) * group_size,
+    )
+
+
 def log_seqlen_unbalance(
     seqlen_list: list[int],
     partitions: list[list[int]],
     prefix: str = "seqlen",
+    group_size: int = 1,
 ) -> dict[str, Any]:
     """Compute before/after imbalance metrics for logging."""
     k = len(partitions)
-    bs = len(seqlen_list) // k
-
-    min_s = max_s = total = 0
-    for off in range(0, len(seqlen_list), bs):
-        cur = sum(seqlen_list[off : off + bs])
-        if off == 0:
-            min_s = max_s = cur
-        else:
-            min_s = min(min_s, cur)
-            max_s = max(max_s, cur)
-        total += cur
+    before = [
+        sum(seqlen_list[contiguous_group_slice(len(seqlen_list), group_size, i, k)])
+        for i in range(k)
+    ]
+    min_s, max_s, total = min(before), max(before), sum(before)
 
     bal = [sum(seqlen_list[i] for i in p) for p in partitions]
     return {
