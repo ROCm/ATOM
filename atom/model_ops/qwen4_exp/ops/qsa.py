@@ -350,20 +350,30 @@ def _kv_splits_heuristic(
     num_cu: int | None = None,
     target_wg_per_cu: float = 4.0,
     max_kv_splits: int = 64,
+    *,
+    is_decode: bool = False,
+    kv_fp8: bool = False,
 ) -> int:
     if topk < 512:
         return 1
     if num_cu is None:
         num_cu = get_cu_num()
     base_ctas = max(1, T * kv_heads)
-    if num_cu == 80 and get_gfx_runtime() == "gfx942" and T > 16 and topk >= 1024:
-        # MI308X (80 CU) decode/verify sweet spot: keep grid >= 640 so
+    if (
+        is_decode
+        and not kv_fp8
+        and num_cu == 80
+        and get_gfx_runtime() == "gfx942"
+        and T > 16
+        and topk >= 1024
+    ):
+        # MI308X (80 CU) BF16 decode/verify sweet spot: keep grid >= 640 so
         # _kernel_config selects num_warps=2 and saturates all 80 CUs across splits.
         if base_ctas <= 64:
-            return min(16, max_kv_splits)
+            return _prev_pow2(min(16, max_kv_splits))
         if base_ctas <= 512:
-            return min(8, max_kv_splits)
-        return min(4, max_kv_splits)
+            return _prev_pow2(min(8, max_kv_splits))
+        return _prev_pow2(min(4, max_kv_splits))
     target_wg = max(1, int(target_wg_per_cu * num_cu))
     if base_ctas >= target_wg:
         return 1
@@ -2465,12 +2475,17 @@ def qsa_sparse_paged_gqa(
 
     group_size = q.shape[1] // k_cache.shape[2]
     block_d = max(16, triton.next_power_of_2(q.shape[2]))
+    is_decode = num_decode_requests is not None
     if kv_splits is None:
         split_rows = q.shape[0]
         if split_rows <= 0:
             raise ValueError("num_decode_requests must be positive")
         kv_splits = _kv_splits_heuristic(
-            split_rows, k_cache.shape[2], logical_indices.shape[1]
+            split_rows,
+            k_cache.shape[2],
+            logical_indices.shape[1],
+            is_decode=is_decode,
+            kv_fp8=kv_fp8,
         )
     if kv_splits < 1 or kv_splits & (kv_splits - 1):
         raise ValueError("kv_splits must be a positive power of two")
@@ -2487,6 +2502,12 @@ def qsa_sparse_paged_gqa(
         return out.zero_()
     target, partial_max, partial_sum, widths = split_k_buffers(out, kv_splits)
     grid_y = k_cache.shape[2] * num_head_groups
+    use_l1_kv = (
+        is_decode
+        and (not kv_fp8)
+        and (get_cu_num() == 80)
+        and (get_gfx_runtime() == "gfx942")
+    )
     _qsa_sparse_paged_gqa_kernel[(q.shape[0], grid_y, kv_splits)](
         q,
         k_cache,
@@ -2535,7 +2556,7 @@ def qsa_sparse_paged_gqa(
         KV_SPLITS=kv_splits,
         SUB_GROUP=sub_group if sub_group < group_size else 0,
         KV_FP8=kv_fp8,
-        USE_L1_KV=(not kv_fp8) and (get_cu_num() == 80) and (get_gfx_runtime() == "gfx942"),
+        USE_L1_KV=use_l1_kv,
         num_warps=num_warps,
         num_stages=num_stages,
         waves_per_eu=waves_per_eu,
