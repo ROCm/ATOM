@@ -83,6 +83,28 @@ RUN --mount=type=cache,target=/root/.cache/pip --mount=type=cache,target=/root/.
     pip-keep-stack "vllm-router==${VLLM_ROUTER_VERSION}" && \
     python -c "import torch; assert torch.version.hip is not None"
 ENV VIME_ROOT=/workspace/vime
+# vime's vLLM pin keeps the serve CLI arguments in vllm.entrypoints.common; the
+# base image's vLLM still has them in vllm.entrypoints.launchers.
+RUN python - <<'PY'
+import importlib.util
+import os
+
+import vllm.entrypoints as entrypoints
+
+if importlib.util.find_spec("vllm.entrypoints.common") is None:
+    root = os.path.join(os.path.dirname(entrypoints.__file__), "common")
+    os.makedirs(root)
+    open(os.path.join(root, "__init__.py"), "w").close()
+    with open(os.path.join(root, "cli_args.py"), "w") as f:
+        f.write(
+            "from vllm.entrypoints.launchers.cli_args import *  # noqa: F401,F403\n"
+            "from vllm.entrypoints.launchers.cli_args import (  # noqa: F401\n"
+            "    FrontendArgs,\n"
+            "    make_arg_parser,\n"
+            "    validate_parsed_serve_args,\n"
+            ")\n"
+        )
+PY
 RUN python -m pytest /workspace/ATOM/atomrl/examples/plugin/test_plugin_adapters.py -q && \
     python /workspace/ATOM/atomrl/examples/plugin/verify_installed_plugin.py vime
 
