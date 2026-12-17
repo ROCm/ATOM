@@ -297,7 +297,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (`ATOM_TOKEN_GRAPH_SIZES`, default `pp_prefill_token_graphs.SIZES`;
     # `PPPrefillTokenGraphs.record`),
     # once per forward_vars ring slot, and replay them on a prefill that fits a
-    # bucket. Request and decode graphs stay off. Off by default.
+    # bucket. Request and decode graphs stay off. Only the architectures in
+    # `registry.pp_prefill_token_graph_archs`; every PP stage records or none.
+    # Refused on RLHF rollout runners. Off by default.
     "ATOM_PP_PREFILL_TOKEN_GRAPH": lambda: _flag_env(
         "ATOM_PP_PREFILL_TOKEN_GRAPH", "0"
     ),

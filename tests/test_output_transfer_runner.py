@@ -591,3 +591,66 @@ def test_a_middle_stage_waits_for_the_relayed_aux_where_it_packs_it(monkeypatch,
     assert runner_module.ModelRunner.run_model(runner, torch.zeros(4)) is None
     aux = ["wait aux", ("pack", "aux in", 4)] if relay else []
     assert seen == ["received", *aux, (out, "aux out" if relay else None)]
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_a_middle_stage_ipc_send_owns_a_replayed_graphs_outputs(monkeypatch, replay):
+    """`run_model` on a middle stage over the IPC boundary with PP prefill token
+    graphs: the step binds its ring slot's recording, and a replayed step's
+    tensors handed to the sender share no storage with the forward's outputs
+    (the next replay writes over the graph pool); an eager step's are the
+    forward's own."""
+    seen = []
+    mode = SimpleNamespace(
+        assert_shape_contract=lambda *args: None,
+        sync=SimpleNamespace(prefill_across_dp=[True]),
+        use_cudagraph=False,
+        running_tokens=4,
+        scheduled_tokens=4,
+        pcp_groups=None,
+    )
+    context = SimpleNamespace(
+        scheduled_bs=1, running_bs=1, is_prefill=True, positions=None, forward_mode=mode
+    )
+    forward = SimpleNamespace(
+        context=context,
+        attn_metadata=None,
+        ubatch_slices=None,
+        tr_graph="replay" if replay else None,
+        token_graph_variant=None,
+    )
+    monkeypatch.setattr(runner_module, "get_forward_context", lambda: forward)
+    tg_module = runner_module.pp_prefill_token_graphs
+    monkeypatch.setattr(tg_module, "get_forward_context", lambda: forward)
+    monkeypatch.setattr(runner_module, "build_run_label", lambda **kwargs: "prefill")
+    stage = SimpleNamespace(world_size=4, is_first_rank=False, is_last_rank=False)
+    monkeypatch.setattr(runner_module, "get_pp_group", lambda: stage)
+    out = tg_module.IntermediateTensors(
+        {"hidden_states": torch.randn(4, 8), "residual": torch.randn(4, 8)}
+    )
+    rx = SimpleNamespace(recv=lambda: ("received", None), finish_aux=lambda: None)
+    runner = SimpleNamespace(
+        config=SimpleNamespace(prefill_context_parallel_size=1),
+        sp_mega_moe=None,
+        _detailed_label_suffix=lambda batch: "",
+        _setup_pp_shared_indexer=lambda: None,
+        _dynamic_chunking=mock.Mock(),
+        model=lambda *args, **kw: out,
+        _pp_ipc=True,
+        _pp_ipc_rx=rx,
+        _pp_ipc_receiver=lambda: rx,
+        _pp_ipc_sender=lambda: SimpleNamespace(send=lambda *sent: seen.append(sent)),
+        pp_aux_relay=None,
+        pp_token_graphs=object(),
+        _fv_idx=1,
+    )
+    assert runner_module.ModelRunner.run_model(runner, torch.zeros(4)) is None
+    assert forward.token_graph_variant == 1
+    ((handed, aux),) = seen
+    assert aux is None
+    if not replay:
+        assert handed is out
+        return
+    for key, tensor in out.tensors.items():
+        assert handed.tensors[key].data_ptr() != tensor.data_ptr()
+        torch.testing.assert_close(handed.tensors[key], tensor)

@@ -22,6 +22,7 @@ import torch
 from aiter.dist.parallel_state import get_pp_group, graph_capture
 
 from atom.distributed.group_agreement import group_agree
+from atom.models.registry import records_pp_prefill_token_graphs
 from atom.models.utils import IntermediateTensors
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context, reset_forward_context
@@ -78,6 +79,13 @@ class PPPrefillTokenGraphs:
         pads alike on each. Returns how many buckets were recorded."""
         runner = self.runner
         if runner.config.disagg_is_decode:
+            return 0
+        if not records_pp_prefill_token_graphs(runner.config):
+            # The same config on every rank: no stage records.
+            logger.info(
+                "ATOM_PP_PREFILL_TOKEN_GRAPH: no run covers this architecture "
+                "yet; prefills stay eager"
+            )
             return 0
         # Every stage records, or none: a stage that pads a prefill to a bucket
         # sends the next one rows a stage without recordings would never pad
