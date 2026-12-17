@@ -971,7 +971,6 @@ class MLAAttention(nn.Module):
         self.use_seg_mla = (not self.use_triton_mla) and envs.ATOM_MLA_PAGE_SIZE > 1
         # Shuffled KV cache; the decode kernel follows use_triton_mla.
         self.kv_shuffled = bool(envs.ATOM_MLA_KV_SHUFFLED)
-        self._decode_q_writer = select_decode_q_writer(self)
         self.use_flydsl_gather_kv_b_proj = bool(envs.ATOM_USE_FLYDSL_GATHER_KV_B_PROJ)
         # Resolved on the first gather, when the weights and cache exist; see
         # `_kv_b_proj_gather`. None = not asked yet.
@@ -1062,6 +1061,7 @@ class MLAAttention(nn.Module):
         self.qrep_enabled = qrep_enabled_for_layer(
             wants_qrep, self.q_proj, self.qrep_num_heads, self.qk_head_dim
         )
+        self._decode_q_writer = select_decode_q_writer(self)
         self.dcp_prefill_qrep = envs.ATOM_DCP_PREFILL_QREP
         # Keyed on type(self), not the MLAAttention base class: subclasses
         # (SGLangATOMGLM52MLAAttention, the vLLM plugin's AttentionForVllmMLA)
@@ -3106,13 +3106,15 @@ class MLAAttention(nn.Module):
     def _sparse_dcp_decode_work_buffers(
         self, attn_metadata, q, kv_buffer, qptr, kvptr, last, work_prefix
     ):
+        """The step's work buffers for q, and the builder's whole-row template
+        (`sparse_dcp_decode_plan`) when they are its, else None."""
         buffers = tuple(
             getattr(attn_metadata, f"{work_prefix}{name}")
             for name in PERSISTENT_WORK_BUFFERS
         )
         plan = attn_metadata.sparse_dcp_decode_plan
         if plan is not None:
-            rows, heads, dtype_q, dtype_kv, fallback = plan
+            rows, heads, dtype_q, dtype_kv, fallback, split = plan
             # The builder qualified this geometry and q is built at its width
             # and dtype; both are fixed, so check once per layer.
             if not self._template_geometry_checked:
@@ -3123,9 +3125,12 @@ class MLAAttention(nn.Module):
                 ), f"sparse DCP decode consumer differs from its template {plan[:4]}"
                 self._template_geometry_checked = True
             if rows <= q.shape[0]:
+                groups = 1 if split is None else split.groups
                 # Shared layers read the preceding owner's indptr; patch anyway.
-                patch_work_kv_ranges(buffers[2], buffers[1], kvptr, rows)
-                return buffers
+                patch_work_kv_ranges(
+                    buffers[2], buffers[1], kvptr, rows * groups, groups
+                )
+                return buffers, plan
             # An unpadded drafter holds fewer rows than the template: rebuild
             # into the step's fallback set and keep the template for later layers.
             buffers = fallback
@@ -3141,7 +3146,7 @@ class MLAAttention(nn.Module):
                 work_prefix=work_prefix,
                 work_buffers=buffers,
             )
-        return buffers
+        return buffers, None
 
     def decode_is_persistent(self) -> bool:
         """Whether this layer's aiter decode runs the persistent kernel over the
@@ -3338,9 +3343,10 @@ class MLAAttention(nn.Module):
             # (max_seqlen_qo=2).
             is_sparse_mtp = self.is_sparse_mla and attn_metadata.max_seqlen_q > 1
 
-            decode_work_buffers = None
+            decode_work_buffers = template = None
+            kernel_q, kernel_o = q, o
             if use_persistent_mode and self.is_sparse_mla and self.dcp_world_size > 1:
-                decode_work_buffers = self._sparse_dcp_decode_work_buffers(
+                decode_work_buffers, template = self._sparse_dcp_decode_work_buffers(
                     attn_metadata,
                     q,
                     kv_buffer,
@@ -3349,6 +3355,15 @@ class MLAAttention(nn.Module):
                     paged_kv_last_page_lens,
                     work_prefix="sparse_mtp_" if is_sparse_mtp else "",
                 )
+                if template is not None and template[5] is not None:
+                    # The template planned each row as 16-head rows (`DecodeHeadSplit`).
+                    (
+                        kernel_q,
+                        kernel_o,
+                        paged_cu_seqlens_q,
+                        paged_kv_indptr,
+                        paged_kv_last_page_lens,
+                    ) = template[5].rows(q, o)
 
             if not use_persistent_mode:
                 work_meta_data = None
@@ -3416,9 +3431,9 @@ class MLAAttention(nn.Module):
 
             seg_kv_buffer_4d = kv_buffer.view(-1, page_size, 1, q.shape[-1])
             _, final_lse = mla_decode_fwd(
-                q,
+                kernel_q,
                 seg_kv_buffer_4d,
-                o,
+                kernel_o,
                 paged_cu_seqlens_q,
                 paged_kv_indptr,
                 paged_kv_indices,
@@ -3442,7 +3457,11 @@ class MLAAttention(nn.Module):
                 cp_world_size=cp_world_size,
                 cp_rank=cp_rank,
                 causal=causal,
+                # The whole-row template keeps every row in one work item.
+                has_partials=template is None,
             )
+            if final_lse is not None and kernel_q is not q:
+                final_lse = final_lse.view(B, q.shape[1])
 
         o = self._restore_decode_query_heads(o, num_heads_q)
         if final_lse is not None:
@@ -4046,8 +4065,8 @@ class MLAAttention(nn.Module):
                 and context.is_prefill
                 and self._absorb_into_q_out(kv_cache, attn_metadata.dtype_q)
             )
-            # Sparse prefill: no decode q writer, which needs shuffled KV, and
-            # sparse MLA refuses shuffled KV.
+            # Sparse prefill: decode q writers run only from decode_q_out, on
+            # decode steps.
             if absorb_into_q_out:
                 q_nope, q_rope = self._q_proj_and_k_up_proj(
                     q, x_scale=q_scale, group=use_qrep, k_up_proj=False

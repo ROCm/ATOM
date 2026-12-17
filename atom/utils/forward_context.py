@@ -735,7 +735,9 @@ class AttentionMetaData:
     reduce_final_map: torch.Tensor | None = None
     reduce_partial_map: torch.Tensor | None = None
     # The step's native whole-row sparse DCP decode or verify template:
-    # (rows, heads, dtype_q, dtype_kv, fallback work buffers), else None.
+    # (rows, heads, dtype_q, dtype_kv, fallback work buffers, head split), else
+    # None. The head split is the `DecodeHeadSplit` whose 16-head rows the
+    # template planned, else None.
     sparse_dcp_decode_plan: tuple | None = None
 
     # The model's decode round's share of this step (`RoundService`): set once

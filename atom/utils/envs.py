@@ -816,6 +816,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DCP_SPARSE_PREFILL_NONPS": lambda: (
         os.getenv("ATOM_DCP_SPARSE_PREFILL_NONPS", "1") == "1"
     ),
+    # DSA models under DCP: a decode step on the whole-row sparse template plans
+    # each query row as heads // 16 rows of 16 heads, so a small batch spreads
+    # over that many times the CUs. Changes accumulation order. Off by default.
+    "ATOM_MLA_DCP_DECODE_HEAD_SPLIT": lambda: _flag_env(
+        "ATOM_MLA_DCP_DECODE_HEAD_SPLIT", "0"
+    ),
     # GLM-5.2 (glm_moe_dsa): enable the fused indexer qk-rope + fp8-quant + kv-cache
     # kernel (indexer_qk_rope_quant_and_cache), same path DeepSeek-V3.2 uses. GLM's
     # indexer dims (index_head_dim=128, qk_rope_head_dim=64, per_1x128, neox rope) are
