@@ -189,7 +189,7 @@ def test_gpu_worker_env_scoped_around_a_spawn(monkeypatch):
 
 @pytest.mark.parametrize("torch_profiler", [False, True])
 def test_model_runner_workers_start_with_gtt_backed_host_memory(
-    monkeypatch, torch_profiler
+    monkeypatch, caplog, torch_profiler
 ):
     monkeypatch.setenv(PROF, "0")
     recorder = _Recorder()
@@ -211,9 +211,12 @@ def test_model_runner_workers_start_with_gtt_backed_host_memory(
     ):
         monkeypatch.setattr(manager_cls, name, lambda *a, **k: None)
     monkeypatch.setattr(manager_cls, "_reply_addr", lambda self, i, host: f"ipc://{i}")
-    manager = manager_cls(
-        None, 2, "pkg.ModelRunner", SimpleNamespace(), torch_profiler=torch_profiler
-    )
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        manager = manager_cls(
+            None, 2, "pkg.ModelRunner", SimpleNamespace(), torch_profiler=torch_profiler
+        )
+    # one warning for the run, not one a worker
+    assert caplog.text.count("torch profiler run") == (1 if torch_profiler else 0)
     try:
         assert recorder.at_start == ["0", "0"]
         assert recorder.xfer_at_start == [XFER_NEVER] * 2
@@ -240,9 +243,7 @@ def test_a_worker_nodes_tp_ranks_start_with_gtt_backed_host_memory(monkeypatch):
         "engine_id": "e",
         "env": {},
         "args": (
-            SimpleNamespace(
-                parallel_config=SimpleNamespace(), torch_profiler_dir=None
-            ),
+            SimpleNamespace(parallel_config=SimpleNamespace(), torch_profiler_dir=None),
         ),
         "handle": None,
         "runner": "pkg.ModelRunner",
