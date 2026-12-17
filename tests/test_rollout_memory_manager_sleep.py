@@ -75,6 +75,7 @@ class _Runner(MemoryManagerMixin):
         self.req_graph = _Buckets(1, 2) if with_graphs else _Buckets()
         self.tokenID_processor = SimpleNamespace(clean=lambda: None)
         self.allocated_blocks = []
+        self.barriers = []
         self.captures = 0
         # What a fresh sizing would come back with, and how often one is asked
         # for. Default equals the startup count so a re-derivation is invisible;
@@ -89,8 +90,9 @@ class _Runner(MemoryManagerMixin):
         self.sizings += 1
         return {"num_kvcache_blocks": self._available_blocks}
 
-    def allocate_kv_cache(self, num_blocks):
+    def allocate_kv_cache(self, num_blocks, barrier=True):
         self.allocated_blocks.append(num_blocks)
+        self.barriers.append(barrier)
         self.kv_cache = torch.zeros(8)
 
     def capture_cudagraph(self):
@@ -226,7 +228,7 @@ def test_private_pools_sleep_and_rebind_without_a_shared_buffer():
         def release_kv_pools(self):
             del runner.pool
 
-    def allocate(blocks):
+    def allocate(blocks, barrier=True):
         runner.pool = torch.ones(blocks)
         runner.model.kv_cache = runner.pool[:3]
         runner.model.state = runner.pool[3:]
@@ -333,7 +335,7 @@ def test_a_wake_that_cannot_allocate_keeps_the_size_for_the_next_one():
     runner = _Runner(enforce_eager=False, keep_resident=False)
     runner.release_memory(tags=["kv_cache"])
 
-    def _oom(num_blocks):
+    def _oom(num_blocks, barrier=True):
         raise torch.cuda.OutOfMemoryError("out of memory")
 
     runner.allocate_kv_cache = _oom
@@ -342,6 +344,56 @@ def test_a_wake_that_cannot_allocate_keeps_the_size_for_the_next_one():
 
     assert runner._kv_cache_num_blocks == 7
     assert runner.kv_cache is None
+
+
+def test_a_wake_that_fails_after_publishing_frees_what_it_built():
+    """A descriptor allocated after the pools were published can OOM too. What
+    was published must go, or the retry needs room for two pools."""
+    import weakref
+
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+    released = []
+    runner.attn_metadata_builder.release_kv_pools = lambda: released.append(True)
+    runner.release_memory(tags=["kv_cache"])
+    built = []
+
+    def _descriptor_oom(num_blocks, barrier=True):
+        runner.kv_cache = torch.zeros(num_blocks)
+        built.append(weakref.ref(runner.kv_cache))
+        raise torch.cuda.OutOfMemoryError("descriptor")
+
+    runner.allocate_kv_cache = _descriptor_oom
+    with pytest.raises(torch.cuda.OutOfMemoryError, match="descriptor"):
+        runner._resume_kv_cache()
+
+    assert built[0]() is None and runner.kv_cache is None
+    assert released == [True, True]
+    assert runner._kv_cache_num_blocks == 7
+
+
+def test_a_wake_another_rank_failed_releases_this_ranks_pool(monkeypatch):
+    """The rank that raised never reaches the allocation's own barrier, so the
+    ranks vote instead; every rank then frees its pool and keeps the size."""
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+    runner.release_memory(tags=["kv_cache"])
+    votes, peer_ok = [], [False]
+    monkeypatch.setattr(
+        memory_manager,
+        "group_agree",
+        lambda ok, group: votes.append(ok) or (ok and peer_ok[0]),
+    )
+
+    with pytest.raises(RuntimeError, match="another rank"):
+        runner.resume_memory(tags=["kv_cache"])
+    assert votes == [True] and runner.barriers == [False]
+    assert runner.kv_cache is None and runner._kv_cache_num_blocks == 7
+    assert runner.captures == 0
+
+    peer_ok[0] = True
+    _report_weights_on_device(runner)
+    runner.resume_memory(tags=["kv_cache"])
+    assert runner.allocated_blocks == [7, 7] and runner.kv_cache is not None
+    assert runner._kv_cache_num_blocks is None and runner.captures == 1
 
 
 def test_a_wake_does_not_size_the_pool_at_all():

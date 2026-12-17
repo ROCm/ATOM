@@ -543,6 +543,42 @@ def test_connector_refuses_only_a_release_that_would_move_kv(eager, resident):
         assert engine._is_engine_held()
 
 
+@pytest.mark.parametrize("resident", [False, True])
+def test_a_sleep_that_would_discard_unreloadable_weights_releases_nothing(resident):
+    """Resumed, discarded weights are allocated, not written, and only a sync
+    that rewrites every parameter lets the engine serve again."""
+    reason = "1 parameter(s) are held in a format a full-precision write cannot produce"
+    sched, seqs = _running(1)
+    sched.config.enforce_eager = not resident
+    sched.config.sleep_keeps_memory_resident = resident
+    runner = _Runners({"weight_reload": reason})
+    rollout = AsyncLLMEngine.__new__(AsyncLLMEngine)
+    rollout.config = sched.config
+    rollout.core_mgr, (engine,) = _wired([sched], [runner])
+    rollout.core_mgr._record_ready_payload(
+        {"weight_syncs_unavailable": runner.unavailable}
+    )
+    if resident:
+        rollout.sleep(level=2)
+        assert [cmd for cmd, _ in runner.calls] == ["release_memory"] * 2
+        return
+
+    with pytest.raises(RuntimeError, match="before releasing anything"):
+        rollout.sleep(level=2)
+    # Sent straight to the engines, each refuses before preempting.
+    for tags in (["weights"], None):
+        with pytest.raises(RuntimeError, match="cannot reload"):
+            rollout.core_mgr.broadcast_utility_command_sync(
+                "release_memory", **({} if tags is None else {"tags": tags})
+            )
+    assert not runner.calls
+    assert list(sched.running) == seqs and not engine._is_engine_held()
+    assert not engine._weight_sync_fenced
+
+    rollout.sleep(level=1)
+    assert [cmd for cmd, _ in runner.calls] == ["release_memory"]
+
+
 def test_a_refused_update_fences_no_engine(monkeypatch):
     """CoreManager answers the refusal with DISCARD on every engine. None of
     them wrote, so all of them keep serving the weights they hold."""

@@ -11,6 +11,7 @@ from atom.model_engine.engine_utility import (
     RECEIVE_WEIGHTS_RDMA_CMD,
     RESUME_GENERATION_CMD,
     WEIGHT_STREAM_TIMEOUT_S,
+    release_frees_memory,
 )
 from atom.model_engine.llm_engine import LLMEngine
 from atom.rollout.weight_sync import (
@@ -132,6 +133,15 @@ class AsyncLLMEngine(LLMEngine):
         """
         logger.info(f"AsyncLLMEngine sleep: level={level}")
 
+        if level >= 2:
+            # Before the KV release too: each engine would refuse only the
+            # weight release, after the pool was gone.
+            reason = self.core_mgr.weight_reload_refusal()
+            if reason is not None and release_frees_memory(self.config):
+                raise RuntimeError(
+                    f"sleep(level={level}) refused before releasing anything: "
+                    f"the runners cannot reload discarded weights: {reason}"
+                )
         if level >= 1:
             # The release clears retained pools itself. A separate clear would
             # destroy the contents even when a connector prevents the release.

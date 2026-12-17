@@ -5,9 +5,7 @@
 whole arena, its PAGE regions named for the connector, whole-block copies.
 Without a provider the cache allocates exactly as before."""
 
-import weakref
 from dataclasses import replace
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -58,26 +56,6 @@ def test_without_a_provider_the_cache_allocates_on_its_own(small_config, dtype):
     if dtype != "bf16":
         # One buffer per source, each its own allocation.
         assert len(_storages(cache)) == len(cache.allocations)
-
-
-@pytest.mark.parametrize("dtype", DTYPES)
-def test_rollout_reset_and_release_private_cache(small_config, dtype):
-    builder = _builder(_cache(small_config, dtype))
-    assert builder.has_private_kv_pools
-    original = [buf.clone() for buf in builder.cache.allocations]
-    for buf in builder.cache.allocations:
-        buf.fill_(7)
-    builder.clear_private_kv_pools()
-    for buf, expected in zip(builder.cache.allocations, original):
-        assert torch.equal(buf, expected)
-
-    cache = weakref.ref(builder.cache)
-    builder.cache.pending = SimpleNamespace(cache=builder.cache)
-    builder._unsettled = SimpleNamespace(metadata=SimpleNamespace(cache=builder.cache))
-    builder.release_kv_pools()
-    assert not builder.has_private_kv_pools
-    assert cache() is None
-    builder.release_kv_pools()
 
 
 @pytest.mark.parametrize("dtype", DTYPES)

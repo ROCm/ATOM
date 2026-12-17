@@ -73,6 +73,16 @@ def memory_tags(args) -> tuple[str, ...]:
     return ("weights", "kv_cache") if tags is None else tuple(tags)
 
 
+def release_frees_memory(config) -> bool:
+    """Whether a release under *config* frees what it names rather than keeping
+    it resident, as the runner's `sleep_keeps_memory_resident` decides, with
+    its defaults."""
+    return bool(
+        getattr(config, "enforce_eager", True)
+        or not getattr(config, "sleep_keeps_memory_resident", False)
+    )
+
+
 def kv_change(cmd: str, args) -> str | None:
     """What *cmd* does to the KV pool: ``"weights"`` if it commits new weights
     (the update's last step clears the KV cache), ``"kv"`` if it zeroes, frees
@@ -509,18 +519,12 @@ class EngineUtilityHandler:
         starts_sync = cmd in WEIGHT_UPDATE_UTILITY_CMDS and not (
             self._continues_weight_sync(cmd, args)
         )
+        if cmd == "release_memory":
+            refusal = self._release_refusal(change, args)
+            if refusal is not None:
+                return refusal
         if change is None and not starts_sync:
             return None
-        if cmd == "release_memory" and change == "kv":
-            # Refuse before preemption: connectors retain views into the pool.
-            # The shared-cache PrefillScheduler has no config or connector.
-            config = getattr(self.scheduler, "config", None)
-            if (
-                config is not None
-                and config.kv_transfer_config
-                and (config.enforce_eager or not config.sleep_keeps_memory_resident)
-            ):
-                return "cannot release KV memory with a KV connector registered"
         args = args if isinstance(args, dict) else {}
         deadline = time.monotonic() + min(
             _KV_QUIESCE_TIMEOUT_S, _remaining_timeout(args, _KV_QUIESCE_TIMEOUT_S)
@@ -532,6 +536,24 @@ class EngineUtilityHandler:
                 engine.prepare_kv_change(weights=change == "weights", deadline=deadline)
         except RuntimeError as exc:
             return str(exc)
+        return None
+
+    def _release_refusal(self, change: str | None, args) -> str | None:
+        """Why a ``release_memory`` with *args* must not free anything, if it
+        must not. Decided before preemption, so a refusal leaves serving as it
+        was."""
+        # The shared-cache PrefillScheduler has no config or connector.
+        config = getattr(self.scheduler, "config", None)
+        if config is None or not release_frees_memory(config):
+            return None
+        # Connectors retain views into the pool.
+        if change == "kv" and config.kv_transfer_config:
+            return "cannot release KV memory with a KV connector registered"
+        # Resumed, discarded weights are allocated, not written, and only a
+        # sync that rewrites every parameter lets the engine serve again.
+        reload_refusal = self._unavailable.get(WEIGHT_RELOAD_FEATURE)
+        if "weights" in memory_tags(args) and reload_refusal is not None:
+            return f"cannot discard weights the runners cannot reload: {reload_refusal}"
         return None
 
     def _refuse(self, cmd: str, args, reason: str) -> dict:

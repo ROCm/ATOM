@@ -860,6 +860,32 @@ def test_failed_state_allocation_releases_indexer(
     assert runner.v4_csa_idx_kv.shape[1] == blocks
 
 
+def test_failed_profile_state_allocation_restores_the_runner(
+    v4_builder_cls, monkeypatch
+):
+    """The state allocation's own rollback has already removed the scratch
+    indexer when the profile scope restores what it bound."""
+    builder = _cpu_pool_builder(v4_builder_cls)
+    runner = builder.model_runner
+    plan = runner.pool_plan
+    plan.with_paged_entries = lambda count: plan
+    before = dict(vars(runner))
+    geometry, blocks = builder.pool_geometry, builder.num_blocks
+
+    def oom(entries):
+        raise torch.OutOfMemoryError("state arena")
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(builder, "_allocate_state_pools", oom)
+    with (
+        pytest.raises(torch.OutOfMemoryError, match="state arena"),
+        builder.temporary_profile_cache(blocks // 2),
+    ):
+        pass
+    assert vars(runner) == before
+    assert builder.pool_geometry is geometry and builder.num_blocks == blocks
+
+
 @pytest.fixture(scope="module")
 def mooncake_page_writer():
     """Run the production descriptor planner with a byte-copy NIC substitute."""

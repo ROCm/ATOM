@@ -2503,8 +2503,8 @@ class CoreManager:
         """Run the body with every engine drained: the running requests have finished and the
         ones that arrive meanwhile wait (held, not rejected) until the scope ends, on exit or
         exception. Raises ``RuntimeError`` when a drain is active, the deployment is P/D or
-        pipeline parallel (not supported), or an engine is held (paused, weights offloaded,
-        a weight sync), and ``TimeoutError`` at *timeout*: admission is open again on every
+        pipeline parallel (not supported), or an engine is held (paused, weights or KV
+        offloaded, a weight sync), and ``TimeoutError`` at *timeout*: admission is open again on every
         engine that had closed it. If the resume itself fails (an engine does not answer),
         that is what is raised, and the engines it did not reach keep admission closed
         until the next ``drained()`` scope ends.
@@ -2573,6 +2573,11 @@ class CoreManager:
             finally:
                 self._drain_lock.release()
 
+    def weight_reload_refusal(self) -> str | None:
+        """Why some engine's runners cannot reload the weights, as they said at
+        startup; None if every engine can or none was asked."""
+        return self._weight_syncs_unavailable.get(WEIGHT_RELOAD_FEATURE)
+
     def _refuse_what_an_engine_cannot_take(self, cmd: str, in_session: bool) -> None:
         """Refuse a reload some engine's runners cannot take, before any
         engine runs it: each engine refuses only what its own cannot, so under
@@ -2581,7 +2586,7 @@ class CoreManager:
         Not a weight stream: its trainer is already broadcasting, so each
         engine takes it in and refuses it there.
         """
-        reason = self._weight_syncs_unavailable.get(WEIGHT_RELOAD_FEATURE)
+        reason = self.weight_reload_refusal()
         if cmd == RECEIVE_WEIGHTS_RDMA_CMD or reason is None:
             return
         if in_session:
