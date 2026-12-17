@@ -160,11 +160,12 @@ class SafetensorsShards:
     """The safetensors shards of the local checkpoint in `directory`, and which
     tensor each one holds.
 
-    The readers built on this class (`safetensors_weight_map`,
+    The readers built on this class (the generic loader's
+    `weight_iterator._weight_files`, `safetensors_weight_map`,
     `unquantized_layer_keys` and the V4.1 `CheckpointReader`) take their choice
-    between the shard index and the shards themselves from it; the generic
-    loader decides that separately (`filter_duplicate_safetensors_files`,
-    `loading_core.verify_shard_files_present`). `index` is the ``weight_map`` of
+    between the shard index and the shards themselves from it;
+    `loading_core.verify_shard_files_present` checks that the shards an index
+    names are on disk. `index` is the ``weight_map`` of
     `model.safetensors.index.json`,
     or None when the checkpoint has none (a hub cache populated by a download
     that skipped it). The shards are the ones the index names, else every
@@ -370,27 +371,6 @@ def set_weight_attrs(
         # we sync the param tensor after its weight loader is called.
         # TODO(woosuk): Remove this hack once we have a better solution.
         setattr(weight, key, value)
-
-
-def filter_duplicate_safetensors_files(
-    hf_weights_files: list[str], hf_folder: str, index_file: str
-) -> list[str]:
-    # model.safetensors.index.json is a mapping from keys in the
-    # torch state_dict to safetensors file holding that weight.
-    index_file_name = os.path.join(hf_folder, index_file)
-    if not os.path.isfile(index_file_name):
-        return hf_weights_files
-
-    # Iterate through the weight_map (weight_name: safetensors files)
-    # to identify weights that we should use.
-    with open(index_file_name) as f:
-        weight_map = json.load(f)["weight_map"]
-    weight_files_in_index = set()
-    for weight_name in weight_map:
-        weight_files_in_index.add(os.path.join(hf_folder, weight_map[weight_name]))
-    # Filter out any fields that are not found in the index file.
-    hf_weights_files = [f for f in hf_weights_files if f in weight_files_in_index]
-    return hf_weights_files
 
 
 def zeroed_like(param: nn.Parameter, device) -> torch.Tensor:

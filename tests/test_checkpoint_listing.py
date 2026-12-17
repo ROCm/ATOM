@@ -9,7 +9,8 @@ succeed (seen: EIO in one of four processes listing one NFS directory at
 once). `glob.glob` and `Path.glob` answer such a listing with no file, so the
 rank it happens to reads no shard, loads nothing and raises nothing; for a
 drafter's checkpoint the server then rejects every draft for as long as it
-runs. The readers below list through `weight_utils.safetensors_file_names`,
+runs. A checkpoint with an index is not listed at all: its index names its
+shards. One without is listed through `weight_utils.safetensors_file_names`,
 which raises, and the probes that ask a checkpoint one question before the
 model is built (which dtype, how many stages) pass that error on rather than
 answer "no": the rank it happens to would build other parameters than its
@@ -18,6 +19,7 @@ peers.
 
 import contextlib
 import errno
+import json
 import os
 from pathlib import Path
 from unittest import mock
@@ -106,6 +108,33 @@ def test_a_listing_that_fails_raises(checkpoint, reader, num_entries_read):
         reader(checkpoint)
     # The listing's own error, not "this checkpoint has no shard".
     assert raised.value.errno == errno.EIO
+
+
+def test_a_checkpoint_with_an_index_is_not_listed(checkpoint):
+    """The index names the shards, so no reader depends on a listing: each
+    answers a directory that cannot be listed as it answers one that can.
+    A ``*.safetensors`` file the index does not name is none of its shards."""
+    directory = Path(checkpoint)
+    weight_map = {
+        f"layers.{number}.weight": shard for number, shard in enumerate(SHARDS)
+    }
+    (directory / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": weight_map})
+    )
+    save_file({"layers.0.weight": torch.ones(2)}, directory / "model.safetensors")
+    shards = [os.path.join(checkpoint, shard) for shard in SHARDS]
+    with listing_fails(checkpoint, None):
+        assert weight_iterator._weight_files(checkpoint) == shards
+        loaded = dict(weight_iterator.safetensors_weights_iterator(checkpoint))
+        in_passes = weight_iterator.indexed_weights_iterator(checkpoint)
+        table = weight_iterator.tensor_table(checkpoint)
+        assert weight_utils.safetensors_weight_map(checkpoint) == weight_map
+    assert sorted(loaded) == sorted(weight_map)
+    assert not loaded["layers.0.weight"].any()  # the indexed shard's, not the copy's
+    assert sorted(name for name, _ in in_passes(checkpoint, False, None)) == sorted(
+        weight_map
+    )
+    assert sorted(table) == sorted(weight_map)
 
 
 def _has_tensor_suffix(directory):

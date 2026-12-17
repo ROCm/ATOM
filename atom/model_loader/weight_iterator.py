@@ -22,12 +22,10 @@ import safetensors
 import safetensors.torch
 import torch
 from tqdm import tqdm
-from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 from atom.model_loader.weight_utils import (
+    SafetensorsShards,
     download_weights_from_hf,
-    filter_duplicate_safetensors_files,
-    safetensors_file_names,
     safetensors_header,
 )
 from atom.utils import envs
@@ -287,10 +285,13 @@ def _shards_worth_reading(
 
 
 def _weight_files(model_name_or_path: str) -> list[str]:
-    """The checkpoint's safetensors files (a hub id is downloaded first).
-    Raises `OSError` where its directory cannot be listed: a rank that takes
-    a failed listing for an empty one loads nothing and serves on the values
-    its parameters were made with."""
+    """The checkpoint's safetensors files (a hub id is downloaded first), as
+    `SafetensorsShards` has them: the shards its index names, else the ones
+    its directory lists, by name. A checkpoint with an index is not listed, so
+    its load does not depend on a listing; one without raises `OSError` where
+    its directory cannot be listed: a rank that takes a failed listing for an
+    empty one loads nothing and serves on the values its parameters were made
+    with."""
     path = (
         model_name_or_path
         if os.path.isdir(model_name_or_path)
@@ -298,11 +299,7 @@ def _weight_files(model_name_or_path: str) -> list[str]:
             model_name_or_path, None, ["*.safetensors"], ignore_patterns=["original/*"]
         )
     )
-    return filter_duplicate_safetensors_files(
-        [os.path.join(path, name) for name in safetensors_file_names(path)],
-        path,
-        SAFE_WEIGHTS_INDEX_NAME,
-    )
+    return [os.path.join(path, shard) for shard in SafetensorsShards(path).shards]
 
 
 def safetensors_weights_iterator(
@@ -334,11 +331,11 @@ def safetensors_weights_iterator(
     # local NVMe: 282-315s without it, 169-207s with it.
     prefetching = envs.ATOM_LOADER_PREFETCH
     if prefetching:
-        # Sort only now, and read in the same order below. The files come in
-        # directory order, which is stable enough within one run but is not a
-        # promise, and the ranks must agree exactly or the stride partition
-        # leaves shards unclaimed. Reading in that same order also keeps the
-        # loader trailing the prefetchers instead of racing ahead of them.
+        # Sorted, and read in the same order below: the ranks must agree
+        # exactly or the stride partition leaves shards unclaimed
+        # (`_weight_files` hands the shards by name; the order is fixed here,
+        # where it matters). Reading in that same order also keeps the loader
+        # trailing the prefetchers instead of racing ahead of them.
         hf_weights_files = sorted(hf_weights_files)
         _start_prefetch(
             hf_weights_files,
