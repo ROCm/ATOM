@@ -104,6 +104,17 @@ def test_one_release_with_two_successors_retires_once():
     assert policy.take_removes() == [4] and policy.images_retired == 1
 
 
+def test_an_image_two_requests_loaded_from_the_store_is_shared():
+    index, policy = _index(verified_for_s=None)
+    index.note_stored(4)
+    for req in ("r1", "r2"):  # HBM had evicted it: both load it from the Store
+        assert index.request_load(req, 4)
+        index.complete_load(req)
+    index.on_release("r1", -1, (9,), _shared())
+    index.note_stored(9)
+    assert index.could_serve(4) and policy.take_removes() == []
+
+
 def test_two_predecessors_of_one_successor_are_both_retired():
     index, policy = _index(verified_for_s=None)
     index.note_stored(4)

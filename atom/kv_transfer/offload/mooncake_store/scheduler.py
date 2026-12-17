@@ -25,6 +25,7 @@ from atom.kv_transfer.offload._offload_common import validated_kv_role
 from atom.kv_transfer.offload.kv_store import scheduler as _store_scheduler
 from atom.kv_transfer.offload.kv_store.scheduler import (  # noqa: F401  # re-exported
     _LOOKUP_STATS_INTERVAL_S,
+    _SAVE_RETRY_MAX_S,
     LOOKUP_BACKOFF_S,
     LOOKUP_RECONNECT_INTERVAL_S,
     LOOKUP_WARNING_INTERVAL_S,
@@ -70,11 +71,13 @@ _LOOKUP_REUSE_S = 1.0
 _MAX_OFFERS_PER_BATCH = 64
 # ATOM_STORE_COEVICT_ORPHANS: seconds a truncating hole must have been seen
 # before the rank objects past it are removed. A slower PP stage still writing
-# that chunk is not a hole; a premature removal costs only a re-put by the next
-# prefill of the prefix, which checks each rank's chunks again before it puts.
-_COEVICT_HOLE_GRACE_S = 5.0
+# that chunk is not a hole: saves put a prompt's chunks tail first, and a failed
+# save is retried after at most `_SAVE_RETRY_MAX_S`, so the grace outlasts that
+# pause plus a put. A premature removal costs only a re-put by the next prefill
+# of the prefix, which checks each rank's chunks again before it puts.
+_COEVICT_HOLE_GRACE_S = _SAVE_RETRY_MAX_S + 5.0
 # A hole not seen by any lookup for longer than this is treated as new again.
-_COEVICT_HOLE_STALE_S = 60.0
+_COEVICT_HOLE_STALE_S = 2 * _COEVICT_HOLE_GRACE_S
 # Holes remembered for that grace, oldest dropped first.
 _COEVICT_HOLES_CAP = 4096
 # Orphan removals queued at once on the removal worker; more are skipped.

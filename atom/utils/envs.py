@@ -714,7 +714,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Mooncake Store state tier: retire the state image a request resumed from
     # once the newer image it left is fresh in the Store, and have every holder
-    # remove it (non-force). Shared prefixes stay. Off by default.
+    # remove it (non-force). An image restored from HBM or loaded from the Store
+    # by more than one request (a shared prefix) stays. Off by default.
     "ATOM_STORE_STATE_DROP_SUPERSEDED": lambda: (
         os.getenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "0") == "1"
     ),

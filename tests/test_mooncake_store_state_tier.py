@@ -264,9 +264,9 @@ def test_state_keys_are_per_worker_and_groups_per_checkpoint():
 # --- images found by key ------------------------------------------------------
 
 
-def _bind_state(scheduler, *, can_load=True, holders=()):
+def _bind_state(scheduler, *, can_load=True, can_store=True, holders=()):
     """Bind `scheduler` to an engine with copy checkpoints and a state index."""
-    index = state_offload.StateOffloadIndex(can_load=can_load)
+    index = state_offload.StateOffloadIndex(can_load=can_load, can_store=can_store)
     spec = SimpleNamespace(layout_id=LAYOUT_ID, pipeline_holders=holders)
     coordinator = SimpleNamespace(store=SimpleNamespace(spec=spec))
     scheduler.bind_block_manager(
@@ -1332,3 +1332,41 @@ def test_a_state_store_drops_its_queued_removal(k3_worker):
     )
     assert list(worker._remove_queue) == [8]
     worker._remove_inflight.set_result([])
+
+
+def test_a_load_only_engine_gets_no_retention_policy(cluster, monkeypatch):
+    monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "1")
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
+    try:
+        index = _bind_state(scheduler, can_store=False)
+        assert index.retention is None and scheduler._superseded is None
+    finally:
+        scheduler.close()
+
+
+def test_a_retired_image_found_by_a_lookup_is_not_adopted(
+    cluster, k3_worker, monkeypatch
+):
+    monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "1")
+    scheduler = store_k3.MooncakeStoreStateScheduler(
+        _k3_config(offload_min_load_tokens=0)
+    )
+    try:
+        index = _bind_state(scheduler)
+        policy = index.retention
+        worker, _backend, _store = k3_worker(namespace=scheduler._namespace)
+        seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+        kv = keys.chunk_keys(
+            scheduler._namespace, 0, 1, prompt_chunk_hashes(seq, CHUNK), 0, 5
+        )
+        cluster.objects.setdefault(MASTER, {}).update(dict.fromkeys(kv, b"kv"))
+        chain = chained_block_hashes(seq.token_ids, BLOCK, 0, 8, -1)
+        assert worker._state_tier.codec.put(chain[7], [0, 1])
+        policy.retired[chain[7]] = None
+        # Asked anyway (the probe's skip set is bypassed) and found present:
+        # the found-image path must still not adopt it.
+        scheduler._lookup_client.backend.image_probe.skip = {}
+        _completed_match(scheduler, seq)
+        assert not index.could_serve(chain[7])
+    finally:
+        scheduler.close()

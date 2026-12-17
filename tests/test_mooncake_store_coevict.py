@@ -329,19 +329,33 @@ def test_on_removes_nothing_while_a_pool_did_not_answer(monkeypatch, clock):
 def test_on_removes_nothing_when_a_pool_erred_on_a_key(monkeypatch, clock):
     lookup = _lookup(monkeypatch, on=True)
     _hole_at_2(lookup)
+    # Rank 1's chunk 2 is in pool 1, which errs on it; pool 0 answers 0, so the
+    # merge calls it absent: a false hole past which rank 1 holds usable chunks.
+    _store(lookup, 1, 1, [2])
     client = lookup._pools[1].client
     probe = client.probe
     client.probe = lambda asked: [
-        store_client.RPC_FAIL if key == _key(5, 1) else code
+        store_client.RPC_FAIL if key == _key(2, 1) else code
         for key, code in zip(asked, probe(asked))
     ]
     for _ in range(2):
         # The erring pool is paused before the lease, which then shortens the
         # hit: what matters here is that nothing is removed on that answer.
         lookup.lookup(_seq(48))
-        clock.now += 1000.0
+        clock.now += scheduler_mod._COEVICT_HOLE_GRACE_S
         for pool in lookup._pools:
             pool.paused_until = 0.0
+    assert all(p.client.asked("remove") == [] for p in lookup._pools)
+
+
+def test_on_a_full_removal_queue_counts_the_orphans_skipped(monkeypatch, clock):
+    lookup = _lookup(monkeypatch, on=True)
+    _hole_at_2(lookup)
+    lookup._coevict_executor = SimpleNamespace(submit=lambda *a: None)  # full
+    assert lookup.lookup(_seq(48)) == 2 * CHUNK
+    clock.now += scheduler_mod._COEVICT_HOLE_GRACE_S
+    assert lookup.lookup(_seq(48)) == 2 * CHUNK
+    assert lookup.orphan_remove_skipped == 7 and lookup.orphan_removed == 0
     assert all(p.client.asked("remove") == [] for p in lookup._pools)
 
 
