@@ -386,6 +386,27 @@ CASES = {
 }
 
 
+# chunk_kimi_delta_attn's keywords on main's route, as main's `_run_kda` sends them.
+MAIN_KEYS = {
+    "q",
+    "k",
+    "v",
+    "g",
+    "beta",
+    "A_log",
+    "dt_bias",
+    "initial_state",
+    "output_final_state",
+    "use_qk_l2norm_in_kernel",
+    "use_gate_in_kernel",
+    "use_beta_sigmoid_in_kernel",
+    "safe_gate",
+    "lower_bound",
+    "cu_seqlens",
+    "state_v_first",
+}
+
+
 def tail_recurrence(calls):
     """A stand-in `fused_sigmoid_gating_delta_rule_update` doing `recurrence`'s
     math: each row starts from `ssm_state_indices_in[row, 0]` and writes its
@@ -434,8 +455,10 @@ def test_the_split_leaves_what_the_heads_leave(case, monkeypatch, k3, cpu_writer
     torch.nn.Module.__init__(layer)
     layer.A_log = layer.dt_bias = None
     layer._kda_gate_lower_bound = -5.0
-    chunk_calls = []
-    layer._chunk_kda = lambda *a, **kw: chunk_calls.append(kw) or recurrence(*a, **kw)
+    chunk_calls = []  # what aiter's chunk_kimi_delta_attn receives
+    layer._chunk_kimi_delta_attn = lambda **kw: chunk_calls.append(kw) or recurrence(
+        **kw
+    )
     layer.num_local_heads, layer.head_dim = H, K
 
     left = {}
@@ -472,6 +495,9 @@ def test_the_split_leaves_what_the_heads_leave(case, monkeypatch, k3, cpu_writer
                 host = kw["cu_seqlens_cpu"]
                 assert host.device.type == "cpu" and host.dtype == torch.int32
                 assert host.tolist() == kw["cu_seqlens"].tolist()
+        else:
+            # Main's route sends main's arguments, none of the paged ones.
+            assert chunk_calls and all(set(kw) == MAIN_KEYS for kw in chunk_calls)
 
     assert tail_calls == ([[0, 5], [0, 4, 8]] if case == "tail-rows" else [])
     for heads, split in zip(left["0"], left["1"]):
@@ -504,7 +530,10 @@ def test_the_paged_route_leaves_what_mains_leaves(ends, monkeypatch, k3, cpu_wri
     torch.nn.Module.__init__(layer)
     layer.A_log = layer.dt_bias = None
     layer._kda_gate_lower_bound = -5.0
-    layer._chunk_kda = recurrence
+    chunk_calls = []  # what aiter's chunk_kimi_delta_attn receives
+    layer._chunk_kimi_delta_attn = lambda **kw: chunk_calls.append(kw) or recurrence(
+        **kw
+    )
     layer.num_local_heads, layer.head_dim = H, K
 
     def gathered(pool, idx, has):
@@ -531,8 +560,15 @@ def test_the_paged_route_leaves_what_mains_leaves(ends, monkeypatch, k3, cpu_wri
         assert meta.kda_route == route
         pool, conv = pool0.clone(), conv0.clone()
         initial = gathered(pool, torch.tensor(slots), has) if route == "main" else None
+        chunk_calls.clear()
         out = layer._settle_prefill(q, k, v, gate, beta, initial, meta, x, conv, pool)
         left[route] = (out, pool, conv)
+        [kw] = chunk_calls
+        if route == "main":
+            assert set(kw) == MAIN_KEYS
+        else:  # the kernels read and write the pool's slots
+            assert kw["state_cache"] is pool and "initial_state" not in kw
+            assert kw["state_indices"].tolist() == slots
 
     for name, main, paged in zip(("out", "pool", "conv"), left["main"], left["paged"]):
         torch.testing.assert_close(paged, main, rtol=0, atol=0, msg=name)

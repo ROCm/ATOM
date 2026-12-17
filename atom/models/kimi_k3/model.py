@@ -11,7 +11,7 @@ the same object hierarchy and skips the vision tower/projector tensors.
 import logging
 import weakref
 from collections.abc import Callable
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from typing import ClassVar
 
 import torch
@@ -1431,15 +1431,9 @@ class KimiKDAAttention(nn.Module):
         self.layer_num = _extract_layer_idx(prefix)
         self.activation = "silu"
         self.base_linear_attention = True
-        # aiter's public prefill ops, bound once: the KDA recurrence and the
-        # token x channel tile conv a step off main's path runs
-        # (`GDNAttentionMetadata.kda_route`).
-        from aiter.ops.triton.gated_delta_net.causal_conv1d_prefill import (
-            causal_conv1d_split_qkv_triton_tile_fn,
-        )
+        # aiter's KDA recurrence, bound once (`_tile_conv` binds on first use).
         from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
 
-        self._tile_conv = causal_conv1d_split_qkv_triton_tile_fn
         self._chunk_kimi_delta_attn = chunk_kimi_delta_attn
 
         # Register under a stable name so the kda_attention_with_output custom op
@@ -1468,7 +1462,8 @@ class KimiKDAAttention(nn.Module):
             prefix=f"{prefix}.in_proj",
         )
         # Keep beta separate so the fused in-proj output width remains the
-        # tile-aligned 4 * local_proj_size. Beta is widened to fp32 in _chunk_kda.
+        # tile-aligned 4 * local_proj_size. Beta is widened to fp32 in _run_kda
+        # and _chunk_kda.
         self.b_proj = ColumnParallelLinear(
             self.hidden_size,
             self.num_heads,
@@ -1508,8 +1503,8 @@ class KimiKDAAttention(nn.Module):
             torch.empty(self.local_proj_size, dtype=control_dtype)
         )
         # Lower bound of the KDA forget gate (Kimi uses -5.0). Consumed by the
-        # fla prefill path (_chunk_kda), the checkpoint split's fp32 tail
-        # recurrence and the fused decode kernel.
+        # fla prefill path (_run_kda, _chunk_kda), the checkpoint split's fp32
+        # tail recurrence and the fused decode kernel.
         self._kda_gate_lower_bound = (
             getattr(config, "linear_attn_config", {}) or {}
         ).get("gate_lower_bound", None)
@@ -1713,37 +1708,8 @@ class KimiKDAAttention(nn.Module):
         cu_seqlens: torch.Tensor | None,
         output_final_state: bool,
     ):
-        return self._chunk_kda(
-            q,
-            k,
-            v,
-            g,
-            beta,
-            initial_state=initial_state,
-            output_final_state=output_final_state,
-            cu_seqlens=cu_seqlens,
-        )
-
-    def _chunk_kda(
-        self,
-        q,
-        k,
-        v,
-        g,
-        beta,
-        *,
-        initial_state=None,
-        output_final_state=False,
-        cu_seqlens=None,
-        cu_seqlens_cpu=None,
-        out=None,
-        state_cache=None,
-        state_indices=None,
-        has_initial_state=None,
-    ):
-        """``chunk_kimi_delta_attn`` with this layer's fixed arguments; the
-        keywords are the per-call ones (states, bounds, ``out``), passed by name
-        (no per-call dict) with aiter's defaults."""
+        # Main's route: main's own call, argument for argument, so Kimi-K3,
+        # GLM-5.3-Flash and the plugins need nothing new from aiter.
         return self._chunk_kimi_delta_attn(
             q=q,
             k=k,
@@ -1758,23 +1724,59 @@ class KimiKDAAttention(nn.Module):
             beta=beta.float(),
             A_log=self.A_log,
             dt_bias=self.dt_bias,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
             use_qk_l2norm_in_kernel=True,
             use_gate_in_kernel=True,
             use_beta_sigmoid_in_kernel=True,
             safe_gate=self._kda_gate_lower_bound is not None,
             lower_bound=self._kda_gate_lower_bound,
+            cu_seqlens=cu_seqlens,
             # V-first state, matching the layout mamba_v_cache holds and the
             # fused decode kernel writes. Without it the state comes back
             # K-first and decode reads it transposed.
             state_v_first=True,
-            initial_state=initial_state,
+        )
+
+    def _chunk_kda(
+        self,
+        q,
+        k,
+        v,
+        g,
+        beta,
+        *,
+        cu_seqlens,
+        out,
+        state_cache,
+        state_indices,
+        has_initial_state,
+        output_final_state=False,
+        cu_seqlens_cpu=None,
+    ):
+        """`_run_kda`'s call off main's route (paged and split): the kernels
+        read and write the pool's slots (ROCm/aiter#9375)."""
+        return self._chunk_kimi_delta_attn(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta.float(),  # fp32, as `_run_kda` explains
+            A_log=self.A_log,
+            dt_bias=self.dt_bias,
             output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=True,
+            use_gate_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
+            safe_gate=self._kda_gate_lower_bound is not None,
+            lower_bound=self._kda_gate_lower_bound,
             cu_seqlens=cu_seqlens,
-            cu_seqlens_cpu=cu_seqlens_cpu,
+            state_v_first=True,
             out=out,
             state_cache=state_cache,
             state_indices=state_indices,
             has_initial_state=has_initial_state,
+            cu_seqlens_cpu=cu_seqlens_cpu,
         )
 
     def _run_kda_paged(self, q, k, v, g, beta, kda_metadata, ssm_state):
@@ -1794,6 +1796,17 @@ class KimiKDAAttention(nn.Module):
             has_initial_state=kda_metadata.has_initial_state,
         )
         return out
+
+    @cached_property
+    def _tile_conv(self):
+        """aiter's token x channel tile conv, for a step off main's path
+        (`GDNAttentionMetadata.kda_route`). Bound on first use, so main's route
+        (Kimi-K3, GLM-5.3-Flash, the plugins) needs nothing new from aiter."""
+        from aiter.ops.triton.gated_delta_net.causal_conv1d_prefill import (
+            causal_conv1d_split_qkv_triton_tile_fn,
+        )
+
+        return causal_conv1d_split_qkv_triton_tile_fn
 
     def _conv(self, mixed_qkv, kda_metadata, conv_state, state_indices_in):
         """A prefill's causal conv, split into q, k, v: aiter's token x channel
@@ -1974,7 +1987,7 @@ class KimiKDAAttention(nn.Module):
         # requires x.stride(1)==1 (feature-contiguous, which the slice preserves).
         mixed_qkv = fused_in[..., : 3 * lp]
         out_gate = fused_in[..., 3 * lp : 4 * lp]
-        # beta is widened to fp32 inside _chunk_kda (see the note there): the KDA
+        # beta is widened to fp32 inside _run_kda (see the note there): the KDA
         # delta-rule write strength must stay fp32 for accuracy.
         beta = fused_in[..., 4 * lp : 4 * lp + nlh].unsqueeze(0)
         # f_a feeds a second GEMM (f_b_proj) and is a column slice of the fused
@@ -2348,7 +2361,7 @@ class KimiKDAAttention(nn.Module):
         # requires x.stride(1)==1 (feature-contiguous, which the slice preserves).
         mixed_qkv = fused_in[..., : 3 * lp]
         out_gate = fused_in[..., 3 * lp : 4 * lp]
-        # beta is widened to fp32 inside _chunk_kda (see the note there): the KDA
+        # beta is widened to fp32 inside _run_kda (see the note there): the KDA
         # delta-rule write strength must stay fp32 for accuracy.
         beta = fused_in[..., 4 * lp : 4 * lp + nlh]
         # f_a feeds a second GEMM (f_b_proj) and is a column slice of the fused

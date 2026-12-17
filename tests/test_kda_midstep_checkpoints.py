@@ -610,6 +610,87 @@ def test_public_forward_reaches_the_prefill_and_checkpoint_writer(
     torch.testing.assert_close(conv, expected_conv, rtol=0, atol=0)
 
 
+def test_a_paged_step_hands_aiter_the_pool_and_gathers_nothing(monkeypatch, k3_modules):
+    """A step routed paged through the public forward: aiter's tile conv, then
+    aiter's recurrence on the pool's slots; no gather, no scatter, no head
+    re-run."""
+    model = k3_modules.model
+    layer = object.__new__(model.KimiKDAAttention)
+    torch.nn.Module.__init__(layer)
+    layer.layer_name, layer.layer_num = "layer_0", 0
+    layer.local_proj_size, layer.num_local_heads, layer.head_dim = 2, 1, 2
+    layer.fuse_f_a_quant, layer.activation, layer.conv_weight = False, "silu", None
+    layer.A_log = layer.dt_bias = None
+    layer._kda_gate_lower_bound = -5.0
+    fused = torch.arange(9 * 13, dtype=torch.float32).reshape(9, 13).bfloat16()[:, :11]
+    layer.in_proj = lambda x, **kw: fused
+    layer.f_b_proj = lambda x: x.new_zeros((len(x), 2))
+    layer.o_norm = lambda x, gate, **kw: x
+    layer.o_proj = lambda x: x
+    pool = torch.full((8, 1, 2, 2), -9.0)
+    conv_storage = torch.full((8, 5, 6), -5.0, dtype=torch.bfloat16)
+    cu = torch.tensor([0, 4, 9], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        num_actual_tokens=9,
+        num_prefills=2,
+        num_decodes=0,
+        num_spec_decodes=0,
+        non_spec_state_indices_tensor=torch.tensor([0, 1]),
+        non_spec_state_indices_in_tensor=None,
+        non_spec_query_start_loc=cu,
+        has_initial_state=torch.tensor([True, False]),
+        kda_route="paged",
+        ssm_checkpoints=None,
+        ssm_conv_state_len=3,
+    )
+    context = SimpleNamespace(
+        tr_graph=None,
+        in_hipgraph=False,
+        attn_metadata=SimpleNamespace(kda_metadata=metadata),
+        kv_cache_data={"layer_0": SimpleNamespace(k_cache=conv_storage, v_cache=pool)},
+    )
+    monkeypatch.setattr(model, "get_forward_context", lambda: context)
+    monkeypatch.setattr(
+        model,
+        "get_current_atom_config",
+        lambda: SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                static_forward_context={"layer_0": layer}
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        torch.ops.aiter, "kda_attention_with_output", model.kda_attention_with_output
+    )
+    layer._tile_conv = lambda x, *a, **kw: x.T.split(2, dim=-1)
+    monkeypatch.setattr(
+        model, "causal_conv1d_fn", lambda *a, **kw: pytest.fail("row conv")
+    )
+    monkeypatch.setattr(
+        k3_modules.initial,
+        "gather_kda_initial_state",
+        lambda *a: pytest.fail("a paged step gathers no state"),
+    )
+    layer._run_kda = lambda *a: pytest.fail("a paged step runs no head re-run")
+    calls = []
+
+    def chunk_kimi_delta_attn(**kw):
+        calls.append(kw)
+        kw["out"].copy_(kw["q"])
+        kw["state_cache"][kw["state_indices"]] = 1.0
+        return kw["out"], None
+
+    layer._chunk_kimi_delta_attn = chunk_kimi_delta_attn
+    output = layer.forward(torch.zeros(11, 2, dtype=torch.bfloat16))
+    [kw] = calls
+    assert kw["state_cache"] is pool and "initial_state" not in kw
+    assert kw["state_indices"].tolist() == [0, 1]
+    assert kw["has_initial_state"].tolist() == [True, False]
+    assert kw["cu_seqlens"] is cu and not kw["output_final_state"]
+    torch.testing.assert_close(output, fused[:, :2], rtol=0, atol=0)
+    assert pool[:2].eq(1).all() and pool[2:].eq(-9).all()
+
+
 @pytest.mark.parametrize(
     "model_type, sparse, ssm_dtype, pp, off",
     [
