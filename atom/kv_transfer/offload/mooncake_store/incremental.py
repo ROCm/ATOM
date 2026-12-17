@@ -44,6 +44,11 @@ Mooncake Store scheduler:
    still DELETING; OBJECT_NOT_FOUND on a retry (evicted meanwhile) ends it
    (``removals_gone``). Until it is issued a removal can be withdrawn (an
    admission taken back; a record pre-writing the chunk keeps it instead).
+   A Store hit a request holds -- its lookup answered, its load not yet
+   reported -- has the read leases of the chunks it will load renewed every
+   `_KEEPALIVE_S` (`_incr_keepalive`), so neither this server's removals nor
+   another prefill server's succeed under a waiting reader; and this server
+   never removes a chunk another of its requests holds that way.
 4. **Ordering.** A per-chunk state map (bounded, oldest forgotten first) owned
    by the scheduler thread: WRITING (a save in flight), STORED, DELETING. A
    delete of a WRITING chunk waits for the write's terminal; a pre-write
@@ -97,6 +102,11 @@ _STATS_INTERVAL_S = 60.0
 _RETRY_BASE_S = 11.0
 _RETRY_MAX_S = 60.0
 _RETRY_LIMIT = 5
+# Seconds between two lease keepalive rounds of the held Store hits: under the
+# 10 s read lease a lookup or renewal grants (master default).
+_KEEPALIVE_S = 4.0
+# A hit held longer than this is dropped from the keepalive.
+_HOLD_MAX_S = 600.0
 
 
 @dataclass(eq=False)
@@ -175,6 +185,14 @@ class StoreIncrementalMixin:
         # Most blocks the pre-writes pinned at once this stats interval.
         self._incr_pinned_peak = 0
         self._incr_next_check = 0.0
+        # Lease keepalive of the Store hits requests hold (`_incr_keepalive`):
+        # the backend's lookups record each hit; the digests they will read,
+        # by holder (None: several), as of the last keepalive round.
+        self._store_lookup.held_hits = OrderedDict()
+        self._incr_next_keepalive = 0.0
+        self._incr_keepalive_busy = False
+        self._incr_keepalive_done: deque = deque()
+        self._incr_held: dict[bytes, str | None] = {}
         self._incr_next_stats = time.monotonic() + _STATS_INTERVAL_S
         self.incremental_stats: Counter = Counter()
         logger.info(
@@ -202,6 +220,7 @@ class StoreIncrementalMixin:
         if self._incremental:
             seq._incr_finished = True
             sid = str(seq.id)
+            self._store_lookup.release_hit(sid)
             load = self._incr_loads.get(sid)
             if load is not None and load[0] is seq:
                 del self._incr_loads[sid]
@@ -228,6 +247,28 @@ class StoreIncrementalMixin:
             self._incr_remove(sid, seq, seq, start, end)
             self._lower_save_floor(sid, seq, start * chunk)
 
+    def _answer_from_tier_hit(self, seq, sid: str, hit: int) -> tuple[int, bool]:
+        answer = super()._answer_from_tier_hit(seq, sid, hit)
+        if self._incremental:
+            spec = self._load_specs.get(sid)
+            if spec is not None:
+                # Remembered hits too: their lookup's lease is long gone.
+                self._store_lookup.hold_hit(sid, seq, int(spec.lmcache_cached_tokens))
+            else:
+                self._store_lookup.release_hit(sid)  # nothing to load
+        return answer
+
+    def _clear_pending_load(self, sid: str) -> None:
+        super()._clear_pending_load(sid)
+        if self._incremental and sid not in self._active_load_operations:
+            self._store_lookup.release_hit(sid)
+
+    def detach_lookup(self, seq, num_hbm_tokens: int) -> bool:
+        detached = super().detach_lookup(seq, num_hbm_tokens)
+        if detached and self._incremental:
+            self._store_lookup.release_hit(str(seq.id))  # it loads nothing
+        return detached
+
     def cancel_preadmission(self, seq) -> None:
         if self._incremental:
             self._incr_withdraw(str(seq.id), seq)
@@ -252,6 +293,8 @@ class StoreIncrementalMixin:
         sid = str(req_id.req_id if isinstance(req_id, LoadOperationId) else req_id)
         load = self._incr_loads.get(sid)
         finished = super().load_finished(req_id)
+        if finished:
+            self._store_lookup.release_hit(sid)  # read: no lease to keep
         if not finished or load is None:
             return finished
         seq, operation, hbm, end = load
@@ -552,11 +595,20 @@ class StoreIncrementalMixin:
                 if digest not in self._incr_after_write:
                     self.incremental_stats["removals_after_write"] += 1
                 self._incr_after_write[digest] = (due, sid, owner)
+            elif self._incr_held_by_other(digest, sid):
+                self.incremental_stats["removals_held"] += 1
             elif current != DELETING:
                 self._incr_set(digest, DELETING)
                 batch.append(digest)
         if batch:
             self._incr_push(_Removal(due=due, sid=sid, owner=owner, digests=batch))
+
+    def _incr_held_by_other(self, digest: bytes, sid: str) -> bool:
+        """Whether a request other than `sid` is about to read `digest` from
+        the Store (a held hit or a load in flight, as of the last keepalive):
+        never removed by this server; that reader removes it after its load."""
+        holder = self._incr_held.get(digest, sid)
+        return holder != sid
 
     def _incr_withdraw(self, sid: str, owner) -> None:
         """Withdraw the removals an admission taken back asked for."""
@@ -617,6 +669,12 @@ class StoreIncrementalMixin:
             ]
             for digest in digests:
                 del self._incr_queued[digest]
+            kept = [d for d in digests if self._incr_held_by_other(d, removal.sid)]
+            if kept:
+                self.incremental_stats["removals_held"] += len(kept)
+                for digest in kept:
+                    self._incr_state.pop(digest, None)
+                digests = [d for d in digests if d not in kept]
             if not digests:
                 continue
             removal.digests = digests
@@ -671,8 +729,61 @@ class StoreIncrementalMixin:
                 )
 
     # -- the step ------------------------------------------------------------
+    def _incr_keepalive(self, now: float) -> None:
+        """Every `_KEEPALIVE_S`, renew the read leases of the chunks every held
+        Store hit will load, ``[hbm, hit)`` (an in-flight load's
+        ``[hbm, transfer_end)``), on every pool in one batch, off this thread.
+
+        The lease a lookup grants (10 s by master default) is shorter than a
+        request may wait for KV blocks; without this an unforced removal --
+        this server's or another's -- succeeds meanwhile and the load's get
+        finds nothing. Holds end when the load reports, the request finishes
+        or no load follows (`_clear_pending_load`), and after `_HOLD_MAX_S`.
+        """
+        while self._incr_keepalive_done:
+            rpcs, keys = self._incr_keepalive_done.popleft()
+            self._incr_keepalive_busy = False
+            self.incremental_stats["lookup_keepalive_rpcs"] += rpcs
+            self.incremental_stats["lookup_keepalive_keys"] += keys
+        if now < self._incr_next_keepalive:
+            return
+        self._incr_next_keepalive = now + _KEEPALIVE_S
+        backend = self._store_lookup
+        chunk = int(self.chunk_size)
+        held: dict[bytes, str | None] = {}
+        keys: list[str] = []
+        for sid, seq, hit, held_at in backend.held_snapshot():
+            if now - held_at > _HOLD_MAX_S or getattr(seq, "_incr_finished", False):
+                backend.release_hit(sid)
+                continue
+            load = self._incr_loads.get(sid)
+            if load is not None and load[0] is seq:
+                start, end = load[2], load[3]
+            else:
+                spec = self._load_specs.get(sid)
+                start = int(spec.hbm_cached_tokens) if spec is not None else 0
+                end = hit
+            first, last = start // chunk, end // chunk
+            if first >= last:
+                continue
+            hashes = prompt_chunk_hashes(seq, chunk)
+            for index in range(first, last):
+                digest = chunk_digest(hashes, index)
+                held[digest] = sid if held.get(digest, sid) == sid else None
+            keys += backend.renew_key_snapshot(seq, first * chunk, last * chunk)
+        self._incr_held = held
+        if not keys or self._incr_keepalive_busy:
+            return
+        keys = list(dict.fromkeys(keys))
+        count = len(keys)
+        self._incr_keepalive_busy = backend.keepalive_async(
+            keys,
+            lambda rpcs: self._incr_keepalive_done.append((rpcs, count)),
+        )
+
     def _incr_tick(self, now: float) -> None:
         self._incr_drain(now)
+        self._incr_keepalive(now)
         self._incr_issue(now)
         if now < self._incr_next_check:
             return

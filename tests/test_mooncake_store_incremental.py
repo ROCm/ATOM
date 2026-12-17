@@ -16,12 +16,14 @@ import itertools
 import math
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 from conftest import MockConfig
 from test_mooncake_store_offload import (  # noqa: F401  # fixtures
     BLOCK,
     CHUNK,
+    _completed_match,
     _config,
     _store,
     aiter_arch,
@@ -931,3 +933,237 @@ def test_a_retry_is_dropped_once_the_chunk_is_written_or_kept(
     scheduler._incr_tick(time.monotonic() + 1000)
     assert len(client.removed) == 1
     assert scheduler.incremental_stats["removals_retried"] == 1
+
+
+# --- two prefill servers on one Store: read-lease keepalive (v16) ------------
+
+
+class LeaseStore:
+    """One Store two schedulers share, with the master's read leases on a fake
+    clock: `batch_is_exist` leases each present key for 10 s, an unforced
+    remove of a leased key is refused (OBJECT_HAS_LEASE), a get of a missing
+    key fails (OBJECT_NOT_FOUND)."""
+
+    LEASE_S = 10.0
+
+    def __init__(self, clock):
+        self.clock = clock
+        self.objects: set[str] = set()
+        self.lease_until: dict[str, float] = {}
+        self.lock = threading.Lock()
+        self.removes: list[tuple[float, list[str], list[int]]] = []
+
+    def client(self):
+        store = self
+
+        class Client:
+            can_probe = True
+
+            def exists(self, keys_):
+                with store.lock:
+                    now = store.clock.now
+                    codes = []
+                    for key in keys_:
+                        present = key in store.objects
+                        if present:
+                            store.lease_until[key] = max(
+                                store.lease_until.get(key, 0.0), now + store.LEASE_S
+                            )
+                        codes.append(int(present))
+                    return codes
+
+            def probe(self, keys_):
+                with store.lock:
+                    return [int(key in store.objects) for key in keys_]
+
+            def remove_many(self, keys_, *, force=False):
+                assert not force
+                with store.lock:
+                    now = store.clock.now
+                    codes = []
+                    for key in keys_:
+                        if key not in store.objects:
+                            codes.append(-704)
+                        elif store.lease_until.get(key, 0.0) > now:
+                            codes.append(-706)
+                        else:
+                            store.objects.discard(key)
+                            codes.append(0)
+                    store.removes.append((now, list(keys_), codes))
+                    return codes
+
+        return Client()
+
+    def get(self, keys_):
+        """A load's all-or-nothing get: 0, or OBJECT_NOT_FOUND."""
+        with self.lock:
+            return 0 if all(key in self.objects for key in keys_) else -704
+
+
+@pytest.fixture
+def fake_clock(monkeypatch):
+    clock = SimpleNamespace(now=1000.0)
+    fake = SimpleNamespace(
+        monotonic=lambda: clock.now,
+        perf_counter=time.perf_counter,
+        sleep=time.sleep,
+        time=time.time,
+    )
+    from atom.kv_transfer.offload.kv_store import scheduler as store_scheduler_mod
+
+    for module in (incremental_mod, scheduler_mod, store_scheduler_mod):
+        monkeypatch.setattr(module, "time", fake)
+    return clock
+
+
+def _pair(store, *, p1_mode="incremental", monkeypatch):
+    """P0 and P1, each with its own HBM pool, on one Store."""
+    servers = []
+    monkeypatch.setenv("ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS", "0")
+    for mode in ("incremental", p1_mode):
+        monkeypatch.setenv("ATOM_STORE_MODE", mode)
+        scheduler, manager, _ = _scheduler(blocks=64)
+        scheduler._min_load_tokens = 0
+        for pool in scheduler._store_lookup._pools:
+            pool.client = store.client()
+        servers.append((scheduler, manager))
+    return servers
+
+
+def _quiet(scheduler):
+    """Wait for this server's background removals and keepalive to report."""
+    if not getattr(scheduler, "_incremental", False):
+        return
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        in_flight = any(
+            state == incremental_mod.DELETING and digest not in scheduler._incr_queued
+            for digest, state in list(scheduler._incr_state.items())
+        )
+        removals = not in_flight or scheduler._incr_done
+        busy = getattr(scheduler, "_incr_keepalive_busy", False)
+        keepalive = not busy or scheduler._incr_keepalive_done
+        if removals and keepalive:
+            return
+        time.sleep(0.002)
+    raise AssertionError("background Store work did not report")
+
+
+def _run_until(clock, until, *schedulers):
+    while clock.now < until:
+        clock.now += 1.0
+        for scheduler in schedulers:
+            scheduler.build_connector_meta()
+            _quiet(scheduler)
+
+
+def _waiting_hit(scheduler, store, tokens):
+    """P1: a request whose lookup found its whole prefix in the Store, still
+    waiting for KV blocks."""
+    seq = Sequence(list(tokens), BLOCK, sampling_params=SamplingParams())
+    store.objects.update(_keys(scheduler, seq, 0, len(tokens) // CHUNK))
+    assert _completed_match(scheduler, seq) == (40, True)
+    return seq
+
+
+def _admit_and_load(scheduler, manager, store, seq):
+    """P1 admits it: the load is dispatched and its get runs at once."""
+    assert manager.allocate(seq, manager.can_allocate(seq))
+    scheduler.update_state_after_alloc(seq)
+    [load] = [r for r in scheduler.build_connector_meta().requests if r.load_spec]
+    spec = load.load_spec
+    code = store.get(
+        _keys(
+            scheduler,
+            seq,
+            spec.hbm_cached_tokens // CHUNK,
+            spec.lmcache_cached_tokens // CHUNK,
+        )
+    )
+    return load, code
+
+
+def _hbm_reuse(scheduler, manager, tokens, hit):
+    """P0: the same prefix is an HBM hit; its chunks' removal is queued."""
+    seq = _computed(manager, tokens)
+    scheduler._hit_save_floors[str(seq.id)] = hit
+    seq.num_cached_tokens = hit
+    scheduler.update_state_after_alloc(seq)
+    return seq
+
+
+def test_another_servers_waiting_hit_survives_our_removal(fake_clock, monkeypatch):
+    """(a) P1 looks up a hit and waits 30 s for KV blocks; P0 HBM-hits the
+    same chunks meanwhile and removes them. The keepalive keeps P1's lease, so
+    P0's removal is refused until P1 loaded, and P1's get succeeds. (b) Once
+    the load reported the keepalive stops and the removal lands."""
+    store = LeaseStore(fake_clock)
+    (p0, m0), (p1, m1) = _pair(store, monkeypatch=monkeypatch)
+    tokens = list(range(48))
+    waiting = _waiting_hit(p1, store, tokens)
+    _hbm_reuse(p0, m0, tokens, 40)
+    _run_until(fake_clock, 1030.0, p0, p1)
+    load, code = _admit_and_load(p1, m1, store, waiting)
+    assert code == 0, "P1's load lost its prefix to P0's removal"
+    assert p1.load_finished(load.load_operation)
+    assert p1.incremental_stats["lookup_keepalive_rpcs"] >= 7
+    assert p1.incremental_stats["lookup_keepalive_keys"] > 0
+    # (b) No keepalive after the load: the removals land once its lease ran out.
+    _run_until(fake_clock, 1031.0, p0, p1)  # a round already sent reports
+    rounds = p1.incremental_stats["lookup_keepalive_rpcs"]
+    _run_until(fake_clock, 1120.0, p0, p1)
+    assert p1.incremental_stats["lookup_keepalive_rpcs"] == rounds
+    assert not set(_keys(p1, waiting, 0, 5)) & store.objects
+    refused_then_removed = [when for when, _keys_, codes in store.removes if 0 in codes]
+    assert refused_then_removed and min(refused_then_removed) > 1030.0
+
+
+def test_a_cancelled_waiter_stops_renewing(fake_clock, monkeypatch):
+    """(c) A waiting request that is aborted no longer holds its hit."""
+    store = LeaseStore(fake_clock)
+    (p0, m0), (p1, _m1) = _pair(store, monkeypatch=monkeypatch)
+    tokens = list(range(48))
+    waiting = _waiting_hit(p1, store, tokens)
+    _hbm_reuse(p0, m0, tokens, 40)
+    _run_until(fake_clock, 1009.0, p0, p1)
+    assert p1._store_lookup.held_snapshot()
+    p1.request_finished(waiting)
+    assert not p1._store_lookup.held_snapshot()
+    _run_until(fake_clock, 1010.0, p0, p1)  # a round already sent reports
+    rounds = p1.incremental_stats["lookup_keepalive_rpcs"]
+    _run_until(fake_clock, 1060.0, p0, p1)
+    assert p1.incremental_stats["lookup_keepalive_rpcs"] == rounds
+    assert not set(_keys(p1, waiting, 0, 5)) & store.objects
+
+
+def test_this_server_never_removes_what_its_own_waiter_will_load(
+    fake_clock, monkeypatch
+):
+    """Same-server guard: a chunk another request of this server holds as a
+    Store hit is not removed by this server; its reader removes it after the
+    load."""
+    store = LeaseStore(fake_clock)
+    (p0, m0), _ = _pair(store, monkeypatch=monkeypatch)
+    tokens = list(range(48))
+    waiting = _waiting_hit(p0, store, tokens)
+    _run_until(fake_clock, 1001.0, p0)  # a keepalive round records the hold
+    _hbm_reuse(p0, m0, tokens, 40)
+    _run_until(fake_clock, 1040.0, p0)
+    assert p0.incremental_stats["removals_held"] == 5
+    assert not store.removes
+    assert set(_keys(p0, waiting, 0, 5)) <= store.objects
+
+
+def test_full_mode_holds_no_hit_and_renews_nothing(fake_clock, monkeypatch):
+    """(d) FULL: no hit is held, no keepalive worker, no keepalive RPC."""
+    store = LeaseStore(fake_clock)
+    _, (p1, m1) = _pair(store, p1_mode="full", monkeypatch=monkeypatch)
+    assert p1._incremental is False
+    waiting = _waiting_hit(p1, store, list(range(48)))
+    _run_until(fake_clock, 1030.0, p1)
+    backend = p1._store_lookup
+    assert backend.held_hits is None
+    assert backend._keepalive_executor is None
+    _load, code = _admit_and_load(p1, m1, store, waiting)
+    assert code == 0  # nobody removed anything: P0 never reused the prefix
+    assert not store.removes
