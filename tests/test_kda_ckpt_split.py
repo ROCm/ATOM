@@ -88,6 +88,21 @@ def test_a_short_resumed_tail_takes_the_token_recurrence(monkeypatch, k3):
     assert [b.tail for b in longer.blocks] == [0, 0]
 
 
+def test_a_short_block_holding_a_fresh_row_stays_on_flash_kda(monkeypatch, k3):
+    """The token recurrence always starts from the row's slot, so a short block
+    takes it only when every row in it resumes a state: a fresh prompt sharing
+    the resumed row's 1-token tail block keeps the block on FlashKDA."""
+    monkeypatch.setattr(k3.split, "TAIL_RECURRENT_MAX", 6)
+    targets = [(0, 7, 1024, 0, 10)]
+    fresh = k3.split.plan_checkpoint_split(targets, step([1025, 4], cached=[4096, 0]))
+    assert blocks(fresh)[1] == (1024, 1029, ((0, 1), (1, 5)), 0)
+    assert fresh.values["split_init"] == [1, 1, 0]
+    assert [b.tail for b in fresh.blocks] == [0, 0]
+    # The same block with both rows resuming takes the recurrence.
+    resumed = k3.split.plan_checkpoint_split(targets, step([1025, 4], cached=[4096, 8]))
+    assert [b.tail for b in resumed.blocks] == [0, 4]
+
+
 def test_a_fresh_row_starts_its_first_block_from_zero(k3):
     plan = k3.split.plan_checkpoint_split([(0, 7, 1024, 0, 10)], step([1025]))
     assert plan.values["split_init"] == [0, 1]

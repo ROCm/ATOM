@@ -646,7 +646,7 @@ def test_a_step_off_mains_route_runs_aiters_tile_conv(route, monkeypatch, k3_mod
     layer = object.__new__(model.KimiKDAAttention)
     layer.local_proj_size, layer.activation, layer.conv_weight = 2, "silu", "w"
     calls = []
-    layer._tile_conv = lambda *a, **kw: calls.append(("tile", a[4], kw)) or "qkv"
+    layer._tile_conv = lambda *a, **kw: calls.append(("tile", a, kw)) or "qkv"
     monkeypatch.setattr(
         model,
         "causal_conv1d_fn",
@@ -658,12 +658,16 @@ def test_a_step_off_mains_route_runs_aiters_tile_conv(route, monkeypatch, k3_mod
         non_spec_state_indices_tensor="slots",
         has_initial_state="has",
     )
-    assert layer._conv(torch.zeros(3, 6), md, "conv", "read") == "qkv"
+    qkv = torch.zeros(3, 6)
+    assert layer._conv(qkv, md, "conv", "read") == "qkv"
     if route == "main":
         assert calls == [("row", "read")]
         return
-    [(kind, cu, kw)] = calls
-    assert (kind, cu) == ("tile", "cu")
+    [(kind, args, kw)] = calls
+    assert kind == "tile"
+    x, *rest = args
+    assert x.shape == (6, 3) and x.data_ptr() == qkv.data_ptr()
+    assert rest == ["w", None, "conv", "cu", 2, 2]
     assert kw == {
         "cache_indices": "slots",
         "has_initial_state": "has",
