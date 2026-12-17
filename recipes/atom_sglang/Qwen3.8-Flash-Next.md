@@ -55,6 +55,16 @@ and other speculative algorithms are rejected. For eager comparison, replace
 the two CUDA graph flags with `--disable-cuda-graph` and add
 `--disable-overlap-schedule`. To serve without MTP, omit the speculative flags.
 
+PLE committed pools retain fixed n-gram and convolution history widths. Verify
+scratch and QSA graph buffers reserve SGLang's maximum supported draft-token
+width, including adaptive candidates, before capture rather than the initial
+step width. A verify that exceeds an already-bound PLE scratch capacity uses
+separate overflow storage outside capture; capture rejects insufficient rows
+or either history window's trailing capacity without replacing captured storage.
+For adaptive variable-width serving, set `ATOM_ENABLE_REPLAYSSM=0`: the existing
+ReplaySSM ring binds a single verify width and rejects width changes after its
+first allocation. PLE's capacity reservation does not change that restriction.
+
 A deterministic smoke request:
 
 ```bash

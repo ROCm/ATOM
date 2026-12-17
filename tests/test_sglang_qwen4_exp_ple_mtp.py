@@ -389,120 +389,169 @@ def test_commit_ple_state_after_mtp_verify_writes_scratch_into_committed_pool(
     ]
 
 
-def test_replayssm_fallback_and_engaged_paths_commit_ple(
-    ple_plugin_modules, monkeypatch
+@pytest.fixture
+def cpu_ple_commit(monkeypatch):
+    """CPU implementation of the GPU window copy, not a call recorder."""
+    ops = ModuleType("atom.model_ops.qwen4_exp.ops.ple")
+
+    def commit(
+        ngram,
+        conv,
+        src,
+        dst,
+        steps,
+        *,
+        history_width,
+        conv_state_len,
+        allow_full_reject=True,
+        dst_ngram_state=None,
+        dst_conv_state=None,
+    ):
+        for source, dest, step in zip(src.tolist(), dst.tolist(), steps.tolist()):
+            if source < 0 or dest < 0 or step < (-1 if allow_full_reject else 0):
+                continue
+            offset = step + 1
+            if offset + history_width <= ngram.shape[1]:
+                dst_ngram_state[dest] = ngram[source, offset : offset + history_width]
+            if offset + conv_state_len <= conv.shape[2]:
+                dst_conv_state[dest] = conv[source, :, offset : offset + conv_state_len]
+
+    ops.commit_ple_spec_state = commit
+    monkeypatch.setitem(sys.modules, "atom.model_ops.qwen4_exp.ops.ple", ops)
+
+
+@pytest.mark.parametrize("engaged", [False, True])
+@pytest.mark.parametrize("stable_rows", [False, True])
+@pytest.mark.parametrize("has_ple", [False, True])
+def test_replayssm_verify_reuses_physical_indices_and_commits_windows(
+    ple_plugin_modules, monkeypatch, cpu_ple_commit, engaged, stable_rows, has_ple
 ):
     bridge = ple_plugin_modules.bridge
-    gdn_replayssm = ple_plugin_modules.gdn_replayssm
+    plugin = ple_plugin_modules.gdn_replayssm
+    translations = []
+    resolves = []
+    hybrid_mod = ModuleType("sglang.srt.layers.attention.hybrid_linear_attn_backend")
+    hybrid_mod.pp_spec_stable_rows_enabled = lambda: stable_rows
 
-    seen = []
-    orig_called = []
-
-    class _FakeHybrid:
+    class Hybrid:
+        # The native fallback resolves IDs once and hands physical IDs to its
+        # PLE post-scatter hook, just as SGLang 0.5.22 does.
         def update_mamba_state_after_mtp_verify(
-            self,
-            last_correct_step_indices,
-            mamba_track_indices,
-            mamba_steps_to_track,
-            model,
-            req_pool_indices=None,
+            self, steps, track, track_steps, model, req_pool_indices=None
         ):
-            orig_called.append(last_correct_step_indices.tolist())
-
-    fake_hybrid_mod = ModuleType(
-        "sglang.srt.layers.attention.hybrid_linear_attn_backend"
-    )
-    fake_hybrid_mod.HybridLinearAttnBackend = _FakeHybrid
-    fake_hybrid_mod.pp_spec_stable_rows_enabled = lambda: False
-    monkeypatch.setitem(
-        sys.modules,
-        "sglang.srt.layers.attention.hybrid_linear_attn_backend",
-        fake_hybrid_mod,
-    )
-    fake_scatter_mod = ModuleType("sglang.kernels.ops.mamba.mamba_state_scatter_triton")
-    fake_scatter_mod.fused_conv_window_scatter_with_mask = lambda *a, **kw: None
-    monkeypatch.setitem(
-        sys.modules,
-        "sglang.kernels.ops.mamba.mamba_state_scatter_triton",
-        fake_scatter_mod,
-    )
-    monkeypatch.setattr(
-        bridge,
-        "commit_ple_state_after_mtp_verify",
-        lambda model, slot_idx, steps, *, track_idx=None, steps_to_track=None, spec_src_idx=None: (
-            seen.append(
-                (
-                    slot_idx.tolist(),
-                    steps.tolist(),
-                    None if track_idx is None else track_idx.tolist(),
-                    None if steps_to_track is None else steps_to_track.tolist(),
-                    None if spec_src_idx is None else spec_src_idx.tolist(),
-                )
+            linear = self.linear_attn_backend
+            physical_track = linear._translate_mamba_indices(track)
+            live = plugin._resolve_live_slot_indices(
+                linear, len(steps), req_pool_indices
             )
-        ),
-    )
+            scatter(gdn_conv, window, live, steps)
+            scatter(gdn_conv, window, physical_track, track_steps)
+            self._update_ple_state_after_mtp_verify(
+                live,
+                steps,
+                physical_track,
+                track_steps,
+                req_pool_indices if stable_rows else None,
+            )
 
-    gdn_replayssm.reset_replay_runtime_for_tests()
-    gdn_replayssm.install_sglang_replayssm_commit()
+        def _update_ple_state_after_mtp_verify(self, *args):
+            pass  # Native sidecar pools are empty for the external ATOM model.
 
-    backend = _FakeHybrid()
+    hybrid_mod.HybridLinearAttnBackend = Hybrid
+    monkeypatch.setitem(sys.modules, hybrid_mod.__name__, hybrid_mod)
+    scatter_mod = ModuleType("sglang.kernels.ops.mamba.mamba_state_scatter_triton")
+    gdn_conv = torch.zeros(32, 1)
+    window = torch.tensor([[[10.0], [11.0], [12.0]], [[20.0], [21.0], [22.0]]])
+
+    def scatter(state, values, destinations, steps):
+        for row, (dest, step) in enumerate(zip(destinations.tolist(), steps.tolist())):
+            if dest >= 0 and step >= 0:
+                state[dest] = values[row, step]
+
+    scatter_mod.fused_conv_window_scatter_with_mask = scatter
+    monkeypatch.setitem(sys.modules, scatter_mod.__name__, scatter_mod)
+
+    def translate(indices):
+        translations.append(indices.tolist())
+        return torch.where(indices < 0, indices, indices + 10)
+
+    def resolve(reqs):
+        resolves.append(reqs.tolist())
+        return reqs + 1
+
+    backend = Hybrid()
     backend.linear_attn_backend = SimpleNamespace(
         forward_metadata=SimpleNamespace(
-            mamba_cache_indices=torch.tensor([4, 2, -1], dtype=torch.int32)
+            mamba_cache_indices=torch.tensor([14, 12], dtype=torch.int32)
         ),
-        _translate_mamba_indices=lambda x: x + 10,
+        _translate_mamba_indices=translate,
         req_to_token_pool=SimpleNamespace(
+            get_mamba_indices=resolve,
             get_speculative_mamba2_params_all_layers=lambda: SimpleNamespace(
-                conv=[], intermediate_conv_window=[]
-            )
+                conv=[gdn_conv], intermediate_conv_window=[window]
+            ),
         ),
     )
+    model = _dummy_model()
+    if has_ple:
+        monkeypatch.setattr(bridge, "_get_qsa_graph_max_tokens_per_req", lambda: 3)
+        conv, ngram = bridge._ensure_ple_states(
+            model, _dummy_atom_config(), num_slots=32, for_verify=True, spec_rows=8
+        )
+        model._atom_ple_conv_spec_state.copy_(
+            torch.arange(12).view(1, 1, 12).expand(8, 16, 12)
+            + torch.arange(8).view(8, 1, 1) * 20
+        )
+        model._atom_ple_ngram_spec_state.copy_(
+            torch.arange(5).view(1, 5).expand(8, 5)
+            + torch.arange(8).view(8, 1) * 20
+            + 100
+        )
+    plugin.reset_replay_runtime_for_tests()
+    plugin.install_sglang_replayssm_commit()
+    rt = plugin.replay_runtime()
+    if engaged:
+        rt.engaged = True
+        rt.write_pos = torch.zeros(32, dtype=torch.int32)
+        rt.max_query_len = 3
+        rt.cache_len = 16
 
-    # 1. Fallback path (ReplaySSM not engaged).
-    backend.update_mamba_state_after_mtp_verify(
-        torch.tensor([2, -1], dtype=torch.int64),
-        torch.tensor([1, 3], dtype=torch.int64),
-        torch.tensor([1, -1], dtype=torch.int64),
-        model=SimpleNamespace(),
-    )
-    assert orig_called == [[2, -1]]
-    assert seen == [([4, 2], [2, -1], [11, 13], [1, -1], None)]
+        def advance(cursor, slots, accepted, *args):
+            cursor[slots.long()] += accepted
 
-    # 2. Engaged ReplaySSM path.
-    rt = gdn_replayssm.replay_runtime()
-    rt.engaged = True
-    rt.write_pos = torch.zeros(16, dtype=torch.int32)
-    rt.max_query_len = 3
-    rt.cache_len = 16
-    monkeypatch.setattr(gdn_replayssm, "replayssm_commit", lambda *a, **kw: None)
-    monkeypatch.setattr(
-        gdn_replayssm, "_materialize_track_states", lambda *a, **kw: None
-    )
+        monkeypatch.setattr(plugin, "replayssm_commit", advance)
     try:
         backend.update_mamba_state_after_mtp_verify(
-            torch.tensor([1, 0], dtype=torch.int64),
-            torch.tensor([2, 5], dtype=torch.int64),
-            torch.tensor([0, -1], dtype=torch.int64),
-            model=SimpleNamespace(),
+            torch.tensor([1, -1]),
+            torch.tensor([6, -1]),
+            torch.tensor([0, -1]),
+            SimpleNamespace(_atom_lm=model),
+            req_pool_indices=torch.tensor([3, 1]) if stable_rows else None,
         )
-        assert len(orig_called) == 1
-        assert seen[-1] == ([4, 2], [1, 0], [12, 15], [0, -1], None)
-
-        # 3. PP stable-row mode forwards `req_pool_indices[:n]` as `spec_src_idx`.
-        fake_hybrid_mod.pp_spec_stable_rows_enabled = lambda: True
-        backend.linear_attn_backend.req_to_token_pool.get_mamba_indices = (
-            lambda reqs: reqs + 100
-        )
-        backend.update_mamba_state_after_mtp_verify(
-            torch.tensor([2, 0], dtype=torch.int64),
-            None,
-            None,
-            model=SimpleNamespace(),
-            req_pool_indices=torch.tensor([7, 3, 0], dtype=torch.int64),
-        )
-        assert seen[-1] == ([117, 113], [2, 0], None, None, [7, 3])
+        expected_translations = [[6, -1], [4, 2]] if stable_rows else [[6, -1]]
+        assert sorted(translations) == sorted(expected_translations)
+        assert resolves == ([[3, 1]] if stable_rows else [])
+        assert gdn_conv[14].item() == 11
+        assert gdn_conv[16].item() == 10
+        assert gdn_conv[12].item() == 0
+        if engaged:
+            assert rt.write_pos[14].item() == 2
+            assert rt.write_pos[12].item() == 0
+        if has_ple:
+            row_offset = 60 if stable_rows else 0
+            assert torch.equal(ngram[14], torch.tensor([102, 103]) + row_offset)
+            assert torch.equal(ngram[12], torch.tensor([120, 121]))
+            assert torch.equal(ngram[16], torch.tensor([101, 102]) + row_offset)
+            assert torch.equal(
+                conv[14, 0], torch.arange(2, 11, dtype=conv.dtype) + row_offset
+            )
+            assert torch.equal(conv[12, 0], torch.arange(20, 29, dtype=conv.dtype))
+            assert torch.equal(
+                conv[16, 0], torch.arange(1, 10, dtype=conv.dtype) + row_offset
+            )
+            assert torch.all(ngram[0] == 99)
     finally:
-        gdn_replayssm.reset_replay_runtime_for_tests()
+        plugin.reset_replay_runtime_for_tests()
 
 
 @pytest.mark.parametrize("verify_width", [1, 3])
@@ -1065,3 +1114,94 @@ def test_decode_radix_tracking_copies_ple_once_at_last_gdn_layer_in_both_branche
         assert ple_calls == [
             (True, True, [3, 7, -1], [10, 11, -1], [True, False, True], 3)
         ]
+
+
+@pytest.mark.parametrize("graph", [False, True])
+@pytest.mark.parametrize("reserve_maximum", [False, True])
+def test_verify_width_3_to_5_same_eight_rows_preserves_both_windows(
+    ple_plugin_modules, monkeypatch, cpu_ple_commit, graph, reserve_maximum
+):
+    """Adaptive maxima reserve width 5 before width-3 capture. A pre-existing
+    width-3 binding instead uses eager overflow or refuses capture, never a
+    silently truncated n-gram or convolution commit at unchanged row count."""
+    bridge = ple_plugin_modules.bridge
+    model = _dummy_model()
+    cfg = _dummy_atom_config()
+    runtime = ModuleType("sglang.srt.runtime_context")
+    runtime.get_spec = lambda: SimpleNamespace(speculative_num_draft_tokens=3)
+    runtime.max_speculative_num_draft_tokens = lambda: 5 if reserve_maximum else 3
+    monkeypatch.setitem(sys.modules, runtime.__name__, runtime)
+    monkeypatch.setattr(bridge, "_use_decode_graph_buffers", lambda fb: graph)
+    monkeypatch.setattr(bridge, "_resolve_ple_req_pool", lambda fb: None)
+    monkeypatch.setattr(bridge, "_ple_state_pool_slots", lambda fb, idx: 16)
+    monkeypatch.setattr(bridge, "_is_capturing", lambda: False)
+    monkeypatch.setattr(bridge, "_get_cuda_graph_max_bs", lambda: 8)
+    monkeypatch.setattr(bridge, "_server_args", lambda: None)
+    monkeypatch.setattr(bridge, "_pp_spec_stable_rows_enabled", lambda: False)
+
+    class VerifyMode:
+        def is_decode_or_idle(self):
+            return False
+
+        def is_extend(self):
+            return True
+
+        def is_target_verify(self):
+            return True
+
+        def is_draft_extend_v2(self):
+            return False
+
+    slots = torch.arange(8, 16, dtype=torch.int32)
+    fb = SimpleNamespace(
+        forward_mode=VerifyMode(),
+        batch_size=8,
+        spec_info=SimpleNamespace(draft_token_num=3),
+    )
+    # Use the real graph-buffer allocator to publish the freeze boundary.
+    bridge._DECODE_GRAPH.allocate_once(
+        max_bs=8, max_tokens=40, max_pages=1, device=torch.device("cpu")
+    )
+    monkeypatch.setattr(
+        bridge,
+        "_linear_static_ple_slots",
+        lambda fb, md: (
+            torch.arange(9, dtype=torch.int32) * fb.spec_info.draft_token_num,
+            slots,
+        ),
+    )
+    first = bridge.build_ple_metadata(
+        cfg, fb, torch.arange(24), model=model, gdn_metadata=None
+    )
+    captured_conv = model._atom_ple_conv_spec_state
+    captured_ngram = model._atom_ple_ngram_spec_state
+    assert first.conv_state_out.shape == (8, 16, 14 if reserve_maximum else 12)
+    assert first.ngram_state_out.shape == (8, 7 if reserve_maximum else 5)
+
+    fb.spec_info.draft_token_num = 5
+    if not reserve_maximum and graph:
+        monkeypatch.setattr(bridge, "_is_capturing", lambda: True)
+        with pytest.raises(RuntimeError, match="speculative scratch too small"):
+            bridge.build_ple_metadata(
+                cfg, fb, torch.arange(40), model=model, gdn_metadata=None
+            )
+        monkeypatch.setattr(bridge, "_is_capturing", lambda: False)
+    wider = bridge.build_ple_metadata(
+        cfg, fb, torch.arange(40), model=model, gdn_metadata=None
+    )
+    assert model._atom_ple_conv_spec_state is captured_conv
+    assert model._atom_ple_ngram_spec_state is captured_ngram
+    assert wider.conv_state_out.shape == (8, 16, 14)
+    assert wider.ngram_state_out.shape == (8, 7)
+    assert (wider.conv_state_out is captured_conv) == reserve_maximum
+    assert (wider.ngram_state_out is captured_ngram) == reserve_maximum
+    wider.conv_state_out.copy_(torch.arange(14).view(1, 1, 14).expand(8, 16, 14))
+    wider.ngram_state_out.copy_(torch.arange(7).view(1, 7).expand(8, 7) + 100)
+    bridge.commit_ple_state_after_mtp_verify(model, slots, torch.full((8,), 4))
+    assert torch.equal(
+        model._atom_ple_conv_state[8:],
+        torch.arange(5, 14, dtype=torch.bfloat16).view(1, 1, 9).expand(8, 16, 9),
+    )
+    assert torch.equal(
+        model._atom_ple_ngram_state[8:], torch.tensor([105, 106]).expand(8, 2)
+    )

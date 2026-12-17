@@ -369,24 +369,22 @@ def _get_qsa_tokens_per_req(forward_batch: Any) -> int:
 
 
 def _resolved_spec_draft_tokens() -> int:
-    """Draft width after SGLang 0.5.20 resolution, or 0 if unpublished."""
-    try:
-        from sglang.srt.runtime_context import get_spec
+    """Maximum supported draft width, including every adaptive runtime state."""
+    from sglang.srt.runtime_context import max_speculative_num_draft_tokens
 
-        spec = get_spec()
-    except Exception:  # noqa: BLE001 - unpublished context or older SGLang
+    try:
+        return int(max_speculative_num_draft_tokens() or 0)
+    except ValueError:  # Runtime configuration has not been published yet.
         return 0
-    return int(getattr(spec, "speculative_num_draft_tokens", 0) or 0)
 
 
 def _get_qsa_graph_max_tokens_per_req() -> int:
-    """Launch-time tokens/req for persistent QSA CUDA-graph buffers.
+    """Serving high-water tokens/req for persistent QSA and PLE buffers.
 
-    TARGET_VERIFY width is ``speculative_num_draft_tokens`` (Flash chain:
-    ``steps+1``). 0.5.20 stores that on ``get_spec()``; the raw server-args
-    record stays unset when the CLI only passes ``--speculative-num-steps``.
-    Sizing the captured buffers from the raw record (width 1) then faults
-    verify capture, 8 vs 24. Fill still uses ``_get_qsa_tokens_per_req``.
+    SGLang's maximum includes all adaptive candidate widths, not only the
+    initial runtime state's ``steps+1``. Reserve it before the first capture;
+    later states may widen at the same batch size. Fill still uses the current
+    batch's ``draft_token_num`` through ``_get_qsa_tokens_per_req``.
     """
     width = _resolved_spec_draft_tokens()
     if width > 0:
@@ -1715,6 +1713,7 @@ def _resolve_ple_verify_scratch(
     model: Any,
     hf: Any,
     needed_rows: int,
+    needed_tokens: int,
     *,
     allow_overflow: bool,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
@@ -1724,21 +1723,35 @@ def _resolve_ple_verify_scratch(
     if conv_state_out is None or ngram_state_out is None:
         return None, None
     target = getattr(model, "_atom_lm", model)
-    if int(conv_state_out.shape[0]) < needed_rows:
+    conv_cols = int(target._atom_ple_conv_history) + needed_tokens
+    ngram_cols = int(target._atom_ple_ngram_width) + needed_tokens
+    if (
+        int(conv_state_out.shape[0]) < needed_rows
+        or int(ngram_state_out.shape[0]) < needed_rows
+        or int(conv_state_out.shape[2]) < conv_cols
+        or int(ngram_state_out.shape[1]) < ngram_cols
+    ):
         if not allow_overflow:
             raise RuntimeError(
                 "Flash PLE speculative scratch too small for CUDA-graph capture: "
-                f"allocated rows={int(conv_state_out.shape[0])}, needed={needed_rows}."
+                f"allocated conv={tuple(conv_state_out.shape)} "
+                f"ngram={tuple(ngram_state_out.shape)}, "
+                f"needed rows={needed_rows} conv_cols={conv_cols} "
+                f"ngram_cols={ngram_cols}."
             )
         eos = getattr(hf, "eos_token_id", 0)
         eos_id = int(eos[0] if isinstance(eos, (list, tuple)) else eos)
         conv_state_out = torch.zeros(
-            (needed_rows, *conv_state_out.shape[1:]),
+            (
+                needed_rows,
+                conv_state_out.shape[1],
+                max(conv_cols, conv_state_out.shape[2]),
+            ),
             dtype=conv_state_out.dtype,
             device=conv_state_out.device,
         )
         ngram_state_out = torch.full(
-            (needed_rows, *ngram_state_out.shape[1:]),
+            (needed_rows, max(ngram_cols, ngram_state_out.shape[1])),
             eos_id,
             dtype=ngram_state_out.dtype,
             device=ngram_state_out.device,
@@ -1870,6 +1883,7 @@ def _build_decode_graph_ple_metadata(
             model,
             _hf_text_config(atom_config),
             max(spec_rows, bs),
+            _get_qsa_tokens_per_req(forward_batch),
             allow_overflow=not _is_capturing(),
         )
     else:
@@ -2039,7 +2053,11 @@ def build_ple_metadata(
 
     if accepted is not None:
         conv_state_out, ngram_state_out = _resolve_ple_verify_scratch(
-            model, hf, max(spec_rows, bs), allow_overflow=True
+            model,
+            hf,
+            max(spec_rows, bs),
+            _get_qsa_tokens_per_req(forward_batch),
+            allow_overflow=True,
         )
     else:
         conv_state_out, ngram_state_out = (None, None)

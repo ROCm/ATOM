@@ -237,6 +237,34 @@ def install_sglang_replayssm_commit() -> None:
     if getattr(HybridLinearAttnBackend, "_atom_replayssm_commit", False):
         return
     original = HybridLinearAttnBackend.update_mamba_state_after_mtp_verify
+    original_ple = HybridLinearAttnBackend._update_ple_state_after_mtp_verify
+
+    def update_ple_state_after_mtp_verify(
+        self,
+        slot_idx,
+        last_correct_step_indices,
+        track_idx,
+        steps_to_track,
+        spec_src_idx=None,
+    ):
+        original_ple(
+            self,
+            slot_idx,
+            last_correct_step_indices,
+            track_idx,
+            steps_to_track,
+            spec_src_idx,
+        )
+        # Native's fallback already resolved physical live/track slots. Reuse
+        # its post-scatter hook rather than translating the caller's IDs again.
+        _commit_ple_after_verify(
+            self._atom_ple_commit_model,
+            slot_idx,
+            last_correct_step_indices,
+            track_idx,
+            steps_to_track,
+            spec_src_idx=spec_src_idx,
+        )
 
     def update_mamba_state_after_mtp_verify(
         self,
@@ -247,22 +275,18 @@ def install_sglang_replayssm_commit() -> None:
         req_pool_indices: torch.Tensor | None = None,
     ) -> None:
         if not _RUNTIME.engaged or _RUNTIME.write_pos is None:
-            original(
-                self,
-                last_correct_step_indices,
-                mamba_track_indices,
-                mamba_steps_to_track,
-                model,
-                req_pool_indices,
-            )
-            _commit_ple_after_verify(
-                self,
-                last_correct_step_indices,
-                mamba_track_indices,
-                mamba_steps_to_track,
-                model,
-                req_pool_indices=req_pool_indices,
-            )
+            self._atom_ple_commit_model = model
+            try:
+                original(
+                    self,
+                    last_correct_step_indices,
+                    mamba_track_indices,
+                    mamba_steps_to_track,
+                    model,
+                    req_pool_indices,
+                )
+            finally:
+                self._atom_ple_commit_model = None
             return
         _commit_accepted(
             self,
@@ -275,6 +299,9 @@ def install_sglang_replayssm_commit() -> None:
 
     HybridLinearAttnBackend.update_mamba_state_after_mtp_verify = (
         update_mamba_state_after_mtp_verify
+    )
+    HybridLinearAttnBackend._update_ple_state_after_mtp_verify = (
+        update_ple_state_after_mtp_verify
     )
     HybridLinearAttnBackend._atom_replayssm_commit = True
 
@@ -314,36 +341,29 @@ def _resolve_live_slot_indices(
 
 
 def _commit_ple_after_verify(
-    backend: Any,
-    last_correct_step_indices: torch.Tensor,
-    mamba_track_indices: torch.Tensor | None,
-    mamba_steps_to_track: torch.Tensor | None,
     model: Any,
+    slot_idx: torch.Tensor,
+    last_correct_step_indices: torch.Tensor,
+    track_idx: torch.Tensor | None,
+    steps_to_track: torch.Tensor | None,
     *,
-    req_pool_indices: torch.Tensor | None = None,
+    spec_src_idx: torch.Tensor | None = None,
 ) -> None:
-    request_number = int(last_correct_step_indices.shape[0])
-    if model is None or request_number == 0:
+    target = getattr(model, "_atom_lm", model)
+    if (
+        getattr(target, "_atom_ple_conv_state", None) is None
+        or getattr(target, "_atom_ple_ngram_state", None) is None
+    ):
         return
     from atom.plugin.sglang.qwen4_exp_bridge import commit_ple_state_after_mtp_verify
 
-    linear = backend.linear_attn_backend
-    slot_idx = _resolve_live_slot_indices(linear, request_number, req_pool_indices)
-    track_idx = _translate_mamba_indices(linear, mamba_track_indices)
-    if track_idx is not None:
-        track_idx = track_idx[:request_number]
-    spec_src_idx = (
-        req_pool_indices[:request_number]
-        if req_pool_indices is not None and _pp_spec_stable_rows_enabled()
-        else None
-    )
     extra_kwargs = {"spec_src_idx": spec_src_idx} if spec_src_idx is not None else {}
     commit_ple_state_after_mtp_verify(
         model,
         slot_idx,
         last_correct_step_indices,
         track_idx=track_idx,
-        steps_to_track=mamba_steps_to_track,
+        steps_to_track=steps_to_track,
         **extra_kwargs,
     )
 
@@ -409,14 +429,24 @@ def _commit_accepted(
                 phys_track_indices,
                 mamba_steps_to_track,
             )
-    _commit_ple_after_verify(
-        backend,
-        last_correct_step_indices,
-        mamba_track_indices,
-        mamba_steps_to_track,
-        model,
-        req_pool_indices=req_pool_indices,
-    )
+    target = getattr(model, "_atom_lm", model)
+    if (
+        getattr(target, "_atom_ple_conv_state", None) is not None
+        and getattr(target, "_atom_ple_ngram_state", None) is not None
+    ):
+        spec_src_idx = (
+            req_pool_indices[:request_number]
+            if req_pool_indices is not None and _pp_spec_stable_rows_enabled()
+            else None
+        )
+        _commit_ple_after_verify(
+            model,
+            slot_idx,
+            last_correct_step_indices,
+            phys_track_indices,
+            mamba_steps_to_track,
+            spec_src_idx=spec_src_idx,
+        )
 
 
 def _materialize_track_states(

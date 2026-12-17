@@ -237,3 +237,148 @@ def test_metadata_checkpoints_preserve_real_ple_forward_and_final_state():
     torch.testing.assert_close(
         checkpoint_metadata.conv_state[1], prefix_metadata.conv_state[2], rtol=0, atol=0
     )
+
+
+@pytest.mark.parametrize("reserve_maximum", [False, True])
+def test_sglang_ple_verify_width_3_to_5_same_rows(reserve_maximum, monkeypatch):
+    """Real PLE writers and commit after an eight-row width-3 graph capture.
+
+    The normal adaptive path reserves width 5 up front. An older width-3
+    binding must keep graph storage stable and use eager overflow at width 5.
+    Both must match the histories of the complete accepted token stream.
+    """
+    from types import SimpleNamespace
+
+    from atom.plugin.sglang import qwen4_exp_bridge as bridge
+
+    model = torch.nn.Linear(1, 1, device=DEV)
+    config = SimpleNamespace(
+        hf_config=SimpleNamespace(
+            hidden_size=CHANNELS,
+            hc_count=1,
+            ngram_size=DILATION,
+            ple_conv_kernel_size=KERNEL,
+            ple_layer_ids=[0],
+            eos_token_id=EOS,
+        ),
+        torch_dtype=torch.bfloat16,
+    )
+
+    class VerifyMode:
+        def is_decode_or_idle(self):
+            return False
+
+        def is_extend(self):
+            return True
+
+        def is_target_verify(self):
+            return True
+
+        def is_draft_extend_v2(self):
+            return False
+
+    monkeypatch.setattr(bridge, "_DECODE_GRAPH", bridge._Qwen4ExpDecodeGraphBuffers())
+    monkeypatch.setattr(
+        bridge, "_get_qsa_graph_max_tokens_per_req", lambda: 5 if reserve_maximum else 3
+    )
+    monkeypatch.setattr(bridge, "_get_cuda_graph_max_bs", lambda: 8)
+    monkeypatch.setattr(bridge, "_server_args", lambda: None)
+    monkeypatch.setattr(bridge, "_resolve_ple_req_pool", lambda fb: None)
+    monkeypatch.setattr(bridge, "_ple_state_pool_slots", lambda fb, idx: 16)
+    monkeypatch.setattr(bridge, "_pp_spec_stable_rows_enabled", lambda: False)
+    monkeypatch.setattr(bridge, "_use_decode_graph_buffers", lambda fb: True)
+    bridge._DECODE_GRAPH.allocate_once(
+        max_bs=8, max_tokens=40, max_pages=1, device=torch.device(DEV)
+    )
+    slots = torch.arange(8, 16, dtype=torch.int32, device=DEV)
+    starts = torch.arange(9, dtype=torch.int32, device=DEV)
+    monkeypatch.setattr(
+        bridge, "_linear_static_ple_slots", lambda fb, md: (starts, slots)
+    )
+    fb = SimpleNamespace(
+        forward_mode=VerifyMode(),
+        batch_size=8,
+        spec_info=SimpleNamespace(draft_token_num=3),
+    )
+    weight = torch.ones(CHANNELS, KERNEL, dtype=torch.bfloat16, device=DEV)
+    all_ids, all_x = [], []
+    captured = None
+    for width in (3, 5):
+        fb.spec_info.draft_token_num = width
+        starts.copy_(torch.arange(9, dtype=torch.int32, device=DEV) * width)
+        ids = (
+            torch.arange(8 * width, dtype=torch.int64, device=DEV).reshape(8, width)
+            + width * 100
+        )
+        x = ids.to(torch.bfloat16).reshape(-1, 1).expand(-1, CHANNELS).contiguous()
+        md = bridge.build_ple_metadata(
+            config,
+            fb,
+            torch.arange(8 * width, device=DEV),
+            model=model,
+            gdn_metadata=None,
+        )
+        if captured is None:
+            captured = (
+                model._atom_ple_conv_spec_state,
+                model._atom_ple_ngram_spec_state,
+            )
+        else:
+            assert model._atom_ple_conv_spec_state is captured[0]
+            assert model._atom_ple_ngram_spec_state is captured[1]
+            assert (md.conv_state_out is captured[0]) == reserve_maximum
+            assert (md.ngram_state_out is captured[1]) == reserve_maximum
+
+        def verify(ids=ids, md=md, x=x):
+            advance_ngram_state(
+                ids.flatten(),
+                md.query_start_loc,
+                md.ngram_state,
+                md.state_indices_in,
+                md.state_indices_out,
+                md.has_initial_state,
+                EOS,
+                history_width=NGRAM,
+                num_accepted_tokens=md.num_accepted_tokens,
+                state_out=md.ngram_state_out,
+            )
+            dilated_causal_conv1d(
+                x,
+                weight,
+                md.conv_state,
+                md.query_start_loc,
+                md.state_indices_in,
+                md.state_indices_out,
+                md.has_initial_state,
+                DILATION,
+                num_accepted_tokens=md.num_accepted_tokens,
+                state_out=md.conv_state_out,
+            )
+
+        # Width 3 is actually captured; width 5 either reuses the reserved
+        # capacity in another capture or takes the non-capturing overflow path.
+        if width == 3 or reserve_maximum:
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                verify()  # compile/warm the real kernels before capture
+            torch.cuda.current_stream().wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                verify()
+            graph.replay()
+        else:
+            verify()
+        bridge.commit_ple_state_after_mtp_verify(
+            model, slots, torch.full((8,), width - 1, dtype=torch.int64, device=DEV)
+        )
+        all_ids.append(ids)
+        all_x.append(x.reshape(8, width, CHANNELS))
+        expected_ids = torch.cat(all_ids, dim=1)[:, -NGRAM:]
+        tokens = torch.cat(all_x, dim=1)
+        expected_conv = torch.cat(
+            (torch.zeros(8, HISTORY, CHANNELS, dtype=x.dtype, device=DEV), tokens),
+            dim=1,
+        )[:, -HISTORY:].transpose(1, 2)
+        assert torch.equal(model._atom_ple_ngram_state[8:], expected_ids)
+        assert torch.equal(model._atom_ple_conv_state[8:], expected_conv)
