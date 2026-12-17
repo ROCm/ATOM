@@ -61,6 +61,7 @@ if [[ "${LOAD_CKPT}" == "1" && -f "${CKPT}/latest_checkpointed_iteration.txt" ]]
     LOAD_ARGS=(--load "${CKPT}" --no-load-optim --no-load-rng)
     echo "[profile] loading checkpoint ${CKPT} (dsv4-hc-mult=${DSV4_HC_MULT})"
 else
+    LOAD_ARGS=(--dsv4-tid2eid-checkpoint "/root/models/${MODEL_NAME}")
     echo "[profile] training from random init (LOAD_CKPT=${LOAD_CKPT})"
 fi
 

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """`atom.utils.pack_rows` on its own terms.
 
@@ -9,7 +11,7 @@ execute it: which rows it clears, which destinations it refuses, and the two
 edges a flat write does not have.
 
 The callers' side -- that each marshal still writes what the per-row loop it
-replaced wrote -- is in `test_block_table_marshal.py`.
+replaced wrote -- is in `tests/gpu/test_block_table_marshal.py`.
 """
 
 from __future__ import annotations

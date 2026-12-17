@@ -6,9 +6,29 @@ ATOM is a lightweight LLM inference engine built on AITER GPU kernels for the AM
 
 ```bash
 pip install -e .                          # editable install
-python -m pytest tests/                   # all tests (no GPU needed — mocks AITER and torch.cuda)
+bash .github/scripts/run_unit_tests.sh     # CPU suite: tests/ outside tests/gpu, tests/compile_only, tests/plugin and test_openai_server.py (no GPU, no AITER)
+bash .github/scripts/run_compile_only_unit_tests.sh  # compile-only suite: tests/compile_only, no GPU visible (needs the AITER stack)
+bash .github/scripts/run_gpu_unit_tests.sh # GPU suite: tests/gpu, one GPU per worker (needs GPUs and the AITER stack)
+bash .github/scripts/run_gpu_unit_tests.sh multi_gpu  # the multi_gpu(n) tests; not run by CI for now
 black . && ruff check .                   # format + lint (CI enforced)
 ```
+
+A unit test lives in exactly one suite: one that needs a GPU goes under
+`tests/gpu/`; one that needs the GPU stack (AITER, Triton, FlyDSL, MoRI) but
+no GPU -- a kernel built and checked, none launched -- under
+`tests/compile_only/`; both mirror `tests/`, and everything else stays in
+`tests/`. Outside all three: `tests/plugin/` (the SGLang / vLLM / RTP-LLM
+plugin tests) and `tests/entrypoints/test_openai_server.py` (a live server),
+which no CI job runs (`run_unit_tests.sh` says why). On the hosts each suite
+is for -- the CPU suite on one without the GPU stack, the compile-only suite
+with the stack and no GPU visible, the GPU suite with a GPU and the stack --
+none skips a test for a missing GPU or GPU stack: a GPU test in the CPU suite
+fails there, `tests/compile_only/conftest.py` fails its suite where the stack
+is missing or a GPU is visible, and `tests/gpu/conftest.py` fails the GPU
+suite on a host without a GPU or the stack. (A CPU-suite test run on a host
+with AITER is in none of these: there `aiter_stub.atom_without_aiter` skips
+rather than mix the real AITER with its stand-ins.) A test that needs several
+GPUs in one process is marked `multi_gpu(n)`.
 
 ## Running
 

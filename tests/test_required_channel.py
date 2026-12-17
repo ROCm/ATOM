@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """`tool_choice="required"` on Kimi-K3: which requests get a `RequiredChannel`,
 what it holds the output to, and how the host keeps each sequence's state.
 
 The GPU half -- masking target rows and carrying the state across a deferred
-step -- is `tests/test_required_channel_mask.py`, which needs Triton.
+step -- is `tests/gpu/test_required_channel_mask.py`, which needs Triton.
 """
 
 import random

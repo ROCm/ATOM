@@ -526,7 +526,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # zero-copy view of it -- which is only valid where the two preshuffles agree
     # byte-for-byte. They agree only for the gate/up interleaved layout, which
     # the MXFP4 MoE always uses on gfx1250, and the prep asserts it.
-    # tests/test_mxfp4_triton_moe_decode.py runs both real preps and compares.
+    # tests/gpu/test_mxfp4_triton_moe_decode.py runs both real preps and compares.
     #
     # Arms under EP as well as TP, at both EP entry points -- the modular-kernel
     # (transport) path and the local no-transport one build the same views.
@@ -1075,6 +1075,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # serial one at verify windows >= ~12 tokens (measured on gfx950), so
     # "auto" keeps practical MTP windows on the serial route.
     "ATOM_REPLAYSSM_ROUTE": lambda: os.getenv("ATOM_REPLAYSSM_ROUTE", "auto").lower(),
+    # Set to 1 to run the SGLang plugin's GDN verify under ReplaySSM (MTP
+    # target-verify) conv, SiLU, q/k/v split and gating in one Triton launch
+    # instead of two: causal_conv1d_update computes the gates in the conv
+    # launch. Read when each GDN layer is built.
+    "ATOM_SGLANG_REPLAYSSM_FUSED_FRONT": lambda: _flag_env(
+        "ATOM_SGLANG_REPLAYSSM_FUSED_FRONT", "0"
+    ),
     # "fp32" | "fp16" | "bf16".  Storage dtype of the KDA temporal state pool,
     # whose per-token traffic dominates KDA decode; the recurrence itself
     # always accumulates in fp32.  fp16 over bf16 when narrowing: the state is

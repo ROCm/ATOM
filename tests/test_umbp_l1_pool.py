@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """The paged pool kept by UMBP, seen from `BlockManager`'s side of the seam.
 
@@ -26,6 +27,7 @@ from collections import OrderedDict
 
 import pytest
 from conftest import MockConfig
+from wait_helpers import wait_until
 
 from atom.kv_transfer.pool.umbp.pool import UmbpL1Pool
 from atom.model_engine import block_manager as bm_module
@@ -315,11 +317,19 @@ def land(bm: BlockManager, seq) -> None:
     """Wait out a background copy `seq`'s first probe started, then index it."""
     if not bm.kv.async_fetch:
         return
-    deadline = time.monotonic() + 10
-    while bm.kv.fetch_pending(seq.id):
-        assert time.monotonic() < deadline, "background fetch never landed"
-        time.sleep(0.001)
-        bm.kv.poll_fetches()
+    _landed(bm.kv, seq.id)
+
+
+def _landed(pool, owner) -> None:
+    """Poll `pool`'s background copies until `owner`'s has landed."""
+
+    def landed():
+        if not pool.fetch_pending(owner):
+            return True
+        pool.poll_fetches()
+        return False
+
+    wait_until(landed, f"{owner}'s background fetch landed")
 
 
 def count_fetches(bm: BlockManager, calls: list) -> None:
@@ -771,11 +781,7 @@ class TestBackgroundFetch:
         return make_pool(l1, "a", 8), make_pool(l1, "b", 8)
 
     def wait(self, pool, owner):
-        deadline = time.monotonic() + 10
-        while pool.fetch_pending(owner):
-            assert time.monotonic() < deadline
-            time.sleep(0.001)
-            pool.poll_fetches()
+        _landed(pool, owner)
 
     def test_a_copy_lands_free_and_indexed(self, pools):
         a, b = pools
