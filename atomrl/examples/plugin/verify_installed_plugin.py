@@ -46,6 +46,9 @@ def verify_cli_framework(framework: str) -> None:
     importlib.import_module(f"{framework}.rollout.base_types")
     reward_module = importlib.import_module(f"{framework}.rollout.rm_hub")
     importlib.import_module(f"{framework}.utils.types")
+    if framework == "vime":
+        # train.py's argument parser imports vllm-router at startup.
+        importlib.import_module("vime.utils.arguments")
     hooks = importlib.import_module(f"atomrl.plugin.{framework}.hooks")
     lifecycle = importlib.import_module(f"atomrl.plugin.{framework}.lifecycle")
 

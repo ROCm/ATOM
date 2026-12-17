@@ -70,6 +70,9 @@ RUN python -m pytest /workspace/ATOM/atomrl/examples/plugin/test_plugin_adapters
 FROM plugin-base AS vime-test
 ARG VIME_REPOSITORY=https://github.com/vllm-project/vime.git
 ARG VIME_REF=a29de73749b3f3a9da521b4db0789c7b73c5b735
+# vime builds vllm-router from source; its argument parser only needs RouterArgs,
+# and ATOM serves the rollouts, so the published wheel is enough here.
+ARG VLLM_ROUTER_VERSION=0.1.18.1
 RUN --mount=type=cache,target=/root/.cache/pip --mount=type=cache,target=/root/.cache/uv \
     git init /workspace/vime && \
     git -C /workspace/vime remote add origin "${VIME_REPOSITORY}" && \
@@ -77,6 +80,7 @@ RUN --mount=type=cache,target=/root/.cache/pip --mount=type=cache,target=/root/.
     git -C /workspace/vime checkout --detach FETCH_HEAD && \
     pip install --no-deps -e /workspace/vime && \
     install-host-requirements /workspace/vime/requirements.txt && \
+    pip-keep-stack "vllm-router==${VLLM_ROUTER_VERSION}" && \
     python -c "import torch; assert torch.version.hip is not None"
 ENV VIME_ROOT=/workspace/vime
 RUN python -m pytest /workspace/ATOM/atomrl/examples/plugin/test_plugin_adapters.py -q && \
