@@ -7,15 +7,16 @@ are the compile-only suite (tests/compile_only), the rest the CPU suite
 (.github/scripts/run_unit_tests.sh). A host missing a GPU or the stack fails
 these tests; nothing here skips for it.
 
-.github/scripts/run_gpu_unit_tests.sh runs the tests not marked `multi_gpu`
-over pytest-xdist workers, one GPU each (the worker's HIP_VISIBLE_DEVICES,
-set where xdist starts it): what CI runs. `run_gpu_unit_tests.sh multi_gpu`
+.github/scripts/run_gpu_unit_tests.sh runs the tests marked neither
+`multi_gpu` nor `exclusive_host` over pytest-xdist workers, one GPU each
+(the worker's HIP_VISIBLE_DEVICES, set where xdist starts it): what CI runs. `run_gpu_unit_tests.sh multi_gpu`
 runs the `multi_gpu(n)` tests in one process that sees every GPU; CI does not
 run them for now. `run_gpu_unit_tests.sh exclusive_host` runs the
 `exclusive_host` tests -- timing that CPU contention skews -- in one process,
 once nothing else runs on the host: CI's step after the parallel suites. The
 `multi_gpu`, `arch` and `exclusive_host` markers are registered in
-pyproject.toml; the scripts select on the last.
+pyproject.toml; the scripts select on `multi_gpu` and `exclusive_host`, and
+this conftest acts on `arch` and `multi_gpu`.
 """
 
 import pytest
