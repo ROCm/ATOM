@@ -129,3 +129,25 @@ def test_config_accepts_the_mori_pull_backend():
     cfg = AtomRLConfig()
     assert cfg.weight_sync.mori_pull.plan == "auto"
     assert cfg.policy.generation.vllm_cfg.enable_expert_parallel is False
+
+
+def _trainer_for_check(sleep: bool):
+    from atomrl.trainer.rl_trainer import RLTrainer
+
+    cfg = AtomRLConfig()
+    cfg.policy.training_backend = "megatron_native"
+    cfg.policy.generation.vllm_cfg.enable_sleep_mode = sleep
+    trainer = object.__new__(RLTrainer)
+    trainer.config = cfg
+    return trainer
+
+
+def test_mori_pull_refuses_a_run_that_sleeps_the_rollout_engine(monkeypatch):
+    monkeypatch.setattr(mori_pull_sync, "require_weight_sync", lambda: None)
+    with pytest.raises(ValueError, match="enable_sleep_mode=false"):
+        _trainer_for_check(True)._check_mori_pull_weight_sync()
+
+
+def test_mori_pull_accepts_a_run_without_sleep(monkeypatch):
+    monkeypatch.setattr(mori_pull_sync, "require_weight_sync", lambda: None)
+    _trainer_for_check(False)._check_mori_pull_weight_sync()

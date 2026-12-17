@@ -19,6 +19,9 @@ the engines do to the weights (fusing, permuting, sharding), and then cached.
 - The Ray controller with the vLLM rollout (`generation_backend: vllm`) and a
   Megatron-native DDP trainer. Startup refuses any other
   `policy.training_backend`; the backend is not wired into the other rollout paths.
+- `policy.generation.vllm_cfg.enable_sleep_mode: false`. The sync reads into weight memory
+  registered once at startup, which a sleeping engine releases; sleeping only helps when the
+  trainer and the rollout share GPUs. Startup refuses a run with sleep mode on.
 - BF16 weights. vLLM's online `fp8_per_block` quantization is supported (vLLM quantizes
   the BF16 tensors the plan delivers); other quantizations are rejected.
 - The plan file is read by path on every rank, so for now `plan_cache_dir` must be on a

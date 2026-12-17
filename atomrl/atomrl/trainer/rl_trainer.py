@@ -1125,6 +1125,18 @@ class RLTrainer:
                 "weight_sync.backend=mori_pull needs "
                 f"policy.training_backend=megatron_native, got {backend!r}"
             )
+        # The loop sleeps the rollout engine after each generation and the sync does not
+        # wake it. Sleep frees (level 2) or offloads (level 1) the weight memory that
+        # mori_pull registered once at startup, so the reads would land in released
+        # pages. Sleeping only pays when trainer and rollout share GPUs, and the
+        # sync is cross-node.
+        if bool(self.config.policy.generation.vllm_cfg.enable_sleep_mode):
+            raise ValueError(
+                "weight_sync.backend=mori_pull needs "
+                "policy.generation.vllm_cfg.enable_sleep_mode=false: the sync reads "
+                "into weight memory registered once at startup, which sleep releases "
+                "(sleep only helps when trainer and rollout share GPUs)"
+            )
 
     def _init_mori_pull_weight_sync(self, mgr, engine_kwargs: dict) -> None:
         """Register trainer sources and vLLM sinks through ``atomrl.mori_pull``."""
