@@ -73,6 +73,9 @@ def _install_disk_update(framework: str) -> None:
             )
             _atom_service.reload_on_rank_zero(str(version_dir))
             dist.barrier()
+            # The host never deletes a version; ATOM holds it on the GPU now.
+            if dist.get_rank() == 0:
+                shutil.rmtree(version_dir, ignore_errors=True)
         if args.offload_train:
             actor_module.destroy_process_groups()
 

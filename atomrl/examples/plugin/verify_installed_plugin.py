@@ -14,6 +14,7 @@ import importlib.metadata
 import importlib.util
 import inspect
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -68,6 +69,17 @@ def verify_cli_framework(framework: str) -> None:
     assert callable(lifecycle.setup_atom_manager)
     assert callable(lifecycle.teardown_atom_manager)
     verify_weight_sync_targets(framework)
+    verify_host_import_hook()
+
+
+def verify_host_import_hook() -> None:
+    """A fresh interpreter, as a Ray worker starts, has the actor patch armed."""
+    probe = (
+        "import sys; from atomrl.plugin._host_import_hook import HostActorFinder; "
+        "assert any(isinstance(f, HostActorFinder) for f in sys.meta_path)"
+    )
+    env = dict(os.environ, ATOMRL_PLUGIN_ROLLOUT="atom")
+    subprocess.run([sys.executable, "-c", probe], check=True, env=env)
 
 
 def _parse_host_module(framework: str, relative: str) -> ast.Module:

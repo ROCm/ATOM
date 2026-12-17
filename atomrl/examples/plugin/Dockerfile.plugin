@@ -26,6 +26,9 @@ RUN --mount=type=cache,target=/root/.cache/pip \
         "tomli>=2.0; python_version < '3.11'"
 ENV PYTHONPATH="/workspace/ATOM/atomrl:${PYTHONPATH:-}" \
     PYTHONDONTWRITEBYTECODE=1
+# Ray binds actor methods when it loads the class, so the Megatron hosts' weight
+# sync is patched in at import time by a hook every interpreter loads.
+RUN python -m atomrl.plugin._host_import_hook
 # Host requirements install against the base runtime, never over it. The base
 # torch wheel declares a triton pin that differs from the installed ROCm triton,
 # so pip cannot resolve anything that depends on torch; uv overrides pin the

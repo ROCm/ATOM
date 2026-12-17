@@ -87,6 +87,7 @@ def test_plugin_docker_sources_require_explicit_revisions():
             dockerfile
         )
     assert 'PYTHONPATH="/workspace/ATOM/atomrl:${PYTHONPATH:-}"' in dockerfile
+    assert "RUN python -m atomrl.plugin._host_import_hook" in dockerfile
     assert "pip install --no-build-isolation --no-deps -e /workspace/ATOM " not in (
         dockerfile
     )
@@ -1673,6 +1674,12 @@ def test_disk_weight_sync_reloads_atom_after_the_host_export(monkeypatch, framew
         atom_service, "reload_on_rank_zero", lambda path: events.append(("reload", path))
     )
     monkeypatch.setattr(torch.distributed, "barrier", lambda: events.append("barrier"))
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(
+        weight_sync.shutil,
+        "rmtree",
+        lambda path, ignore_errors=False: events.append(("remove", str(path))),
+    )
     weight_sync.install(framework)
     weight_sync.install(framework)
 
@@ -1688,15 +1695,77 @@ def test_disk_weight_sync_reloads_atom_after_the_host_export(monkeypatch, framew
     actor.weight_updater = Updater()
     actor.update_weights()
 
+    version_dir = str(Path("/dev/shm/w") / "weight_v000001")
     assert events == [
         ("export", 1),
-        ("reload", str(Path("/dev/shm/w") / "weight_v000001")),
+        ("reload", version_dir),
         "barrier",
+        ("remove", version_dir),
     ]
 
     actor.args.update_weight_transport = "nccl"
     with pytest.raises(RuntimeError, match="update-weight-transport disk"):
         actor.update_weights()
+
+
+def _write_fake_host_package(root, framework):
+    package = root / framework / "backends" / "megatron_utils"
+    package.mkdir(parents=True)
+    for directory in (root / framework, root / framework / "backends", package):
+        (directory / "__init__.py").write_text("", encoding="utf-8")
+    (package / "actor.py").write_text(
+        "class MegatronTrainRayActor:\n"
+        "    def update_weights(self):\n"
+        "        return 'host'\n",
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_host_import_hook_patches_the_actor_before_ray_loads_it(
+    monkeypatch, tmp_path, enabled
+):
+    import_hook = importlib.import_module("atomrl.plugin._host_import_hook")
+    weight_sync = importlib.import_module("atomrl.plugin._weight_sync")
+    _write_fake_host_package(tmp_path, "vime")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
+    for name in [m for m in sys.modules if m == "vime" or m.startswith("vime.")]:
+        monkeypatch.delitem(sys.modules, name)
+    installed = []
+
+    def install(framework):
+        actor_module = sys.modules[f"{framework}.backends.megatron_utils.actor"]
+        actor_module.MegatronTrainRayActor.update_weights = lambda self: "atom"
+        installed.append(framework)
+
+    monkeypatch.setattr(weight_sync, "install", install)
+    if enabled:
+        monkeypatch.setenv("ATOMRL_PLUGIN_ROLLOUT", "atom")
+    else:
+        monkeypatch.delenv("ATOMRL_PLUGIN_ROLLOUT", raising=False)
+
+    import_hook.install()
+    import_hook.install()
+    actor_module = importlib.import_module("vime.backends.megatron_utils.actor")
+
+    hooks = [f for f in sys.meta_path if isinstance(f, import_hook.HostActorFinder)]
+    assert len(hooks) == (1 if enabled else 0)
+    assert installed == (["vime"] if enabled else [])
+    assert actor_module.MegatronTrainRayActor().update_weights() == (
+        "atom" if enabled else "host"
+    )
+
+
+def test_host_import_hook_pth_installs_the_hook_at_startup(tmp_path):
+    import_hook = importlib.import_module("atomrl.plugin._host_import_hook")
+
+    path = import_hook.write_pth(str(tmp_path))
+
+    assert path.name == import_hook.PTH_NAME
+    assert path.read_text(encoding="utf-8") == (
+        "import atomrl.plugin._host_import_hook as _h; _h.install()\n"
+    )
 
 
 def test_miles_weight_sync_exports_hf_and_reloads_atom(monkeypatch, tmp_path):

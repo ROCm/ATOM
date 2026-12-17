@@ -167,6 +167,7 @@ class ServiceManager:
 
 
 _service_manager: ServiceManager | None = None
+_owned_service: Any = None
 
 
 def service_manager() -> ServiceManager:
@@ -226,11 +227,16 @@ def start_from_trainer(
     import ray
     import torch.distributed as dist
 
+    global _owned_service
+
     rank = dist.get_rank()
     infos: list[Any] = [None] * dist.get_world_size()
     dist.all_gather_object(infos, local_colocation_info(rank))
     if rank == 0:
         service = _get_or_create_service()
+        # Ray reclaims a non-detached actor, named or not, once its creator
+        # drops the last handle; the rollout side only looks it up by name.
+        _owned_service = service
         ray.get(
             service.start.remote(
                 model_path,
