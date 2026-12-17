@@ -14,10 +14,10 @@ Native ATOM path for the original Kimi-K3.1 checkpoint
   unless `ATOM_MLA_ABSORB_BF16=1` keeps them BF16.
 - Pass `--index-cache-dtype fp8` for the DSA index cache. Left unset it follows
   the KV cache dtype (BF16), which the NoPE index writer does not support.
-  `fp4` is rejected while the model is built unless `--index-cache-layout
-  mfma` is passed, and then works only without a cache transfer connector or
-  with `lmcache_mp`. FP8 applies to the indexer's Q/K activations for MQA
-  scoring, not to weights.
+  `fp4` needs `--index-cache-layout mfma` and `--block-size 64` (the launch
+  below uses 128); otherwise it is rejected while the model is built. It then
+  works only without a cache transfer connector or with `lmcache_mp`. FP8
+  applies to the indexer's Q/K activations for MQA scoring, not to weights.
 
 ## Model wiring
 
@@ -123,7 +123,8 @@ python -m atom.entrypoints.openai_server \
   state checkpoints. MLA and index keys share scheduler block identity, and a
   hit requires a restorable recurrent checkpoint.
 - With DCP and an FP4 index cache in the MFMA layout (`--index-cache-dtype fp4
-  --index-cache-layout mfma`), set `ATOM_DCP_FP4_INDEX_STAGE_FUSED=1`: each
+  --index-cache-layout mfma`, which needs `--block-size 64`), set
+  `ATOM_DCP_FP4_INDEX_STAGE_FUSED=1`: each
   indexer layer stages a prefill's gathered index keys in two kernels
   (bit-identical). On MI355X at TP8/DCP8 it cut 1.9 ms of GPU kernel time from
   a 128K + 2K-token prefill step, and 0.6 ms from a step without a cached
