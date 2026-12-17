@@ -6,54 +6,76 @@ import pytest
 import torch
 import triton
 
-from atom.model_ops.fla_ops import replayssm
 from atom.model_ops.fla_ops.replayssm import (
     _replay_dot_mode,
     _replayssm_factorized_t4_fwd_kernel,
     _replayssm_fwd_kernel,
     _serial_launch_config,
+    replayssm_flush_wait,
 )
 
+# Exercises the gfx942-specific factorized T<=4 ReplaySSM kernel.
+pytestmark = pytest.mark.arch("gfx942")
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
-@pytest.mark.parametrize("use_qk_l2norm", [False, True])
-@pytest.mark.parametrize("init_write_pos", [0, 12, 25], ids=["empty", "nonflush", "flush"])
-@pytest.mark.parametrize("N, H, HV", [(16, 4, 8), (16, 8, 16)], ids=["nhv128", "nhv256"])
-def test_factorized_t4_matches_serial_kernel(use_qk_l2norm, init_write_pos, N, H, HV):
-    """Compare factorized T<=4 against _replayssm_fwd_kernel across variable T in
-    {1,2,3,4}, PAD_SLOT_ID rows, non-flush and flush steps, and optional QK L2 norm."""
+
+def _run_parity(
+    *,
+    lens: list[int],
+    init_write_pos: int,
+    H: int,
+    HV: int,
+    use_qk_l2norm: bool,
+    g_override: torch.Tensor | None = None,
+    pad_indices: tuple[int, ...] = (),
+):
     torch.manual_seed(42)
     device = "cuda"
     K = V = 128
     CAP = 32
     T_MAX = 4
+    N = len(lens)
 
-    # Mix sequence lengths 1, 2, 3, 4 and include two PAD_SLOT_ID (-1) sequences.
-    lens = [(i % 4) + 1 for i in range(N)]
-    cu_seqlens = torch.tensor([0] + list(torch.cumsum(torch.tensor(lens), 0).tolist()), dtype=torch.int32, device=device)
+    cu_seqlens = torch.tensor(
+        [0] + list(torch.cumsum(torch.tensor(lens), 0).tolist()),
+        dtype=torch.int32,
+        device=device,
+    )
     T_tot = int(cu_seqlens[-1].item())
     num_slots = N + 4
 
     q = torch.randn(1, T_tot, H, K, dtype=torch.bfloat16, device=device) * 0.2
     k = torch.randn(1, T_tot, H, K, dtype=torch.bfloat16, device=device) * 0.2
     v = torch.randn(1, T_tot, HV, V, dtype=torch.bfloat16, device=device) * 0.2
-    g = -torch.rand(1, T_tot, HV, dtype=torch.float32, device=device) * 0.15
+    if g_override is not None:
+        g = g_override.to(device=device, dtype=torch.float32)
+    else:
+        g = -torch.rand(1, T_tot, HV, dtype=torch.float32, device=device) * 0.15
     beta = torch.sigmoid(torch.randn(1, T_tot, HV, dtype=torch.float32, device=device))
 
-    ckpt_ref = torch.randn(num_slots, HV, K, V, dtype=torch.float32, device=device) * 0.05
-    buf_k_ref = torch.randn(num_slots, HV, CAP, K, dtype=torch.bfloat16, device=device) * 0.05
-    buf_u_ref = torch.randn(num_slots, HV, CAP, V, dtype=torch.bfloat16, device=device) * 0.05
-    buf_g_ref = -torch.rand(num_slots, HV, CAP, dtype=torch.float32, device=device) * 0.15
+    ckpt_ref = (
+        torch.randn(num_slots, HV, K, V, dtype=torch.float32, device=device) * 0.05
+    )
+    buf_k_ref = (
+        torch.randn(num_slots, HV, CAP, K, dtype=torch.bfloat16, device=device) * 0.05
+    )
+    buf_u_ref = (
+        torch.randn(num_slots, HV, CAP, V, dtype=torch.bfloat16, device=device) * 0.05
+    )
+    buf_g_ref = (
+        -torch.rand(num_slots, HV, CAP, dtype=torch.float32, device=device) * 0.15
+    )
 
     ckpt_fac = ckpt_ref.clone()
     buf_k_fac = buf_k_ref.clone()
     buf_u_fac = buf_u_ref.clone()
     buf_g_fac = buf_g_ref.clone()
 
-    write_pos = torch.full((num_slots,), init_write_pos, dtype=torch.int32, device=device)
+    write_pos = torch.full(
+        (num_slots,), init_write_pos, dtype=torch.int32, device=device
+    )
     slot_idx = torch.arange(N, dtype=torch.int32, device=device)
-    slot_idx[2] = -1
-    slot_idx[-1] = -1
+    for pad_i in pad_indices:
+        slot_idx[pad_i] = -1
 
     o_fac = torch.full((T_tot, HV, V), 99.0, dtype=torch.bfloat16, device=device)
     o_ref = torch.full((T_tot, HV, V), 99.0, dtype=torch.bfloat16, device=device)
@@ -119,7 +141,7 @@ def test_factorized_t4_matches_serial_kernel(use_qk_l2norm, init_write_pos, N, H
         buf_u=buf_u_ref,
         buf_g=buf_g_ref,
         flush_arrivals=flush_arrivals,
-        WAIT="s_sleep 1",
+        WAIT=replayssm_flush_wait(),
         write_pos=write_pos,
         slot_idx=slot_idx,
         cu_seqlens=cu_seqlens,
@@ -157,13 +179,10 @@ def test_factorized_t4_matches_serial_kernel(use_qk_l2norm, init_write_pos, N, H
     )
 
     torch.testing.assert_close(o_fac, o_ref, atol=1.5e-2, rtol=1.5e-2)
-    # Check PAD_SLOT_ID sequences are exact zeros
-    for pad_i in (2, N - 1):
+    for pad_i in pad_indices:
         b, e = int(cu_seqlens[pad_i].item()), int(cu_seqlens[pad_i + 1].item())
         assert torch.count_nonzero(o_fac[b:e]) == 0
-    # Check flushed checkpoints match when do_flush triggered
     torch.testing.assert_close(ckpt_fac, ckpt_ref, atol=2e-3, rtol=2e-3)
-    # Check written record slots match for active sequences
     do_flush = init_write_pos + 2 * T_MAX > CAP
     base = 0 if do_flush else init_write_pos
     for i in range(N):
@@ -171,6 +190,59 @@ def test_factorized_t4_matches_serial_kernel(use_qk_l2norm, init_write_pos, N, H
         if s < 0:
             continue
         t_len = lens[i]
-        torch.testing.assert_close(buf_u_fac[s, :, base : base + t_len], buf_u_ref[s, :, base : base + t_len], atol=1.5e-2, rtol=1.5e-2)
-        torch.testing.assert_close(buf_k_fac[s, :, base : base + t_len], buf_k_ref[s, :, base : base + t_len], atol=1e-2, rtol=1e-2)
-        torch.testing.assert_close(buf_g_fac[s, :, base : base + t_len], buf_g_ref[s, :, base : base + t_len], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(
+            buf_u_fac[s, :, base : base + t_len],
+            buf_u_ref[s, :, base : base + t_len],
+            atol=1.5e-2,
+            rtol=1.5e-2,
+        )
+        torch.testing.assert_close(
+            buf_k_fac[s, :, base : base + t_len],
+            buf_k_ref[s, :, base : base + t_len],
+            atol=1e-2,
+            rtol=1e-2,
+        )
+        torch.testing.assert_close(
+            buf_g_fac[s, :, base : base + t_len],
+            buf_g_ref[s, :, base : base + t_len],
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+
+@pytest.mark.parametrize("use_qk_l2norm", [False, True])
+@pytest.mark.parametrize(
+    "init_write_pos", [0, 12, 25], ids=["empty", "nonflush", "flush"]
+)
+@pytest.mark.parametrize(
+    "N, H, HV", [(16, 4, 8), (16, 8, 16)], ids=["nhv128", "nhv256"]
+)
+def test_factorized_t4_matches_serial_kernel(use_qk_l2norm, init_write_pos, N, H, HV):
+    """Compare factorized T<=4 against _replayssm_fwd_kernel across variable T in
+    {1,2,3,4}, PAD_SLOT_ID rows, non-flush and flush steps, and optional QK L2 norm."""
+    lens = [(i % 4) + 1 for i in range(N)]
+    _run_parity(
+        lens=lens,
+        init_write_pos=init_write_pos,
+        H=H,
+        HV=HV,
+        use_qk_l2norm=use_qk_l2norm,
+        pad_indices=(2, N - 1),
+    )
+
+
+def test_factorized_t4_large_reset_gate_preserves_interval_decays():
+    """Regression test: a large negative reset gate (-1e8) on token 0 must not erase
+    subsequent interval decays (e20, e30, e31) via FP32 prefix subtraction."""
+    N, H, HV = 16, 4, 8
+    lens = [4] * N
+    pattern = torch.tensor([-1e8, -1.0, -1.0, -1.0], dtype=torch.float32)
+    g = pattern.repeat(N)[:, None].expand(4 * N, HV).contiguous().unsqueeze(0)
+    _run_parity(
+        lens=lens,
+        init_write_pos=0,
+        H=H,
+        HV=HV,
+        use_qk_l2norm=False,
+        g_override=g,
+    )

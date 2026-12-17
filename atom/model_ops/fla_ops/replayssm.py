@@ -1492,14 +1492,62 @@ def _replayssm_factorized_t4_fwd_kernel(
     s0q2 = tl.zeros([BV], dtype=tl.float32)
     s0q3 = tl.zeros([BV], dtype=tl.float32)
 
-    qr0 = _rnorm_qk_vec(q, ((bos + 0) * H + i_h) * K + o_k, mask_k & (0 < T), scale, USE_QK_L2NORM_IN_KERNEL)
-    kr0 = _rnorm_qk_vec(k, ((bos + 0) * H + i_h) * K + o_k, mask_k & (0 < T), 1.0, USE_QK_L2NORM_IN_KERNEL)
-    qr1 = _rnorm_qk_vec(q, ((bos + 1) * H + i_h) * K + o_k, mask_k & (1 < T), scale, USE_QK_L2NORM_IN_KERNEL)
-    kr1 = _rnorm_qk_vec(k, ((bos + 1) * H + i_h) * K + o_k, mask_k & (1 < T), 1.0, USE_QK_L2NORM_IN_KERNEL)
-    qr2 = _rnorm_qk_vec(q, ((bos + 2) * H + i_h) * K + o_k, mask_k & (2 < T), scale, USE_QK_L2NORM_IN_KERNEL)
-    kr2 = _rnorm_qk_vec(k, ((bos + 2) * H + i_h) * K + o_k, mask_k & (2 < T), 1.0, USE_QK_L2NORM_IN_KERNEL)
-    qr3 = _rnorm_qk_vec(q, ((bos + 3) * H + i_h) * K + o_k, mask_k & (3 < T), scale, USE_QK_L2NORM_IN_KERNEL)
-    kr3 = _rnorm_qk_vec(k, ((bos + 3) * H + i_h) * K + o_k, mask_k & (3 < T), 1.0, USE_QK_L2NORM_IN_KERNEL)
+    qr0 = _rnorm_qk_vec(
+        q,
+        ((bos + 0) * H + i_h) * K + o_k,
+        mask_k & (0 < T),
+        scale,
+        USE_QK_L2NORM_IN_KERNEL,
+    )
+    kr0 = _rnorm_qk_vec(
+        k,
+        ((bos + 0) * H + i_h) * K + o_k,
+        mask_k & (0 < T),
+        1.0,
+        USE_QK_L2NORM_IN_KERNEL,
+    )
+    qr1 = _rnorm_qk_vec(
+        q,
+        ((bos + 1) * H + i_h) * K + o_k,
+        mask_k & (1 < T),
+        scale,
+        USE_QK_L2NORM_IN_KERNEL,
+    )
+    kr1 = _rnorm_qk_vec(
+        k,
+        ((bos + 1) * H + i_h) * K + o_k,
+        mask_k & (1 < T),
+        1.0,
+        USE_QK_L2NORM_IN_KERNEL,
+    )
+    qr2 = _rnorm_qk_vec(
+        q,
+        ((bos + 2) * H + i_h) * K + o_k,
+        mask_k & (2 < T),
+        scale,
+        USE_QK_L2NORM_IN_KERNEL,
+    )
+    kr2 = _rnorm_qk_vec(
+        k,
+        ((bos + 2) * H + i_h) * K + o_k,
+        mask_k & (2 < T),
+        1.0,
+        USE_QK_L2NORM_IN_KERNEL,
+    )
+    qr3 = _rnorm_qk_vec(
+        q,
+        ((bos + 3) * H + i_h) * K + o_k,
+        mask_k & (3 < T),
+        scale,
+        USE_QK_L2NORM_IN_KERNEL,
+    )
+    kr3 = _rnorm_qk_vec(
+        k,
+        ((bos + 3) * H + i_h) * K + o_k,
+        mask_k & (3 < T),
+        1.0,
+        USE_QK_L2NORM_IN_KERNEL,
+    )
 
     for k_start in tl.static_range(0, BK, BK_TILE):
         ok = k_start + tl.arange(0, BK_TILE)
@@ -1509,20 +1557,60 @@ def _replayssm_factorized_t4_fwd_kernel(
             mask=mk[:, None] & mask_v[None, :],
             other=0.0,
         ).to(tl.float32)
-        bk0 = tl.load(k + ((bos + 0) * H + i_h) * K + ok, mask=mk & (0 < T), other=0.0).to(tl.float32) * kr0
-        bq0 = tl.load(q + ((bos + 0) * H + i_h) * K + ok, mask=mk & (0 < T), other=0.0).to(tl.float32) * qr0
+        bk0 = (
+            tl.load(
+                k + ((bos + 0) * H + i_h) * K + ok, mask=mk & (0 < T), other=0.0
+            ).to(tl.float32)
+            * kr0
+        )
+        bq0 = (
+            tl.load(
+                q + ((bos + 0) * H + i_h) * K + ok, mask=mk & (0 < T), other=0.0
+            ).to(tl.float32)
+            * qr0
+        )
         s0k0 += tl.sum(b_s * bk0[:, None], 0)
         s0q0 += tl.sum(b_s * bq0[:, None], 0)
-        bk1 = tl.load(k + ((bos + 1) * H + i_h) * K + ok, mask=mk & (1 < T), other=0.0).to(tl.float32) * kr1
-        bq1 = tl.load(q + ((bos + 1) * H + i_h) * K + ok, mask=mk & (1 < T), other=0.0).to(tl.float32) * qr1
+        bk1 = (
+            tl.load(
+                k + ((bos + 1) * H + i_h) * K + ok, mask=mk & (1 < T), other=0.0
+            ).to(tl.float32)
+            * kr1
+        )
+        bq1 = (
+            tl.load(
+                q + ((bos + 1) * H + i_h) * K + ok, mask=mk & (1 < T), other=0.0
+            ).to(tl.float32)
+            * qr1
+        )
         s0k1 += tl.sum(b_s * bk1[:, None], 0)
         s0q1 += tl.sum(b_s * bq1[:, None], 0)
-        bk2 = tl.load(k + ((bos + 2) * H + i_h) * K + ok, mask=mk & (2 < T), other=0.0).to(tl.float32) * kr2
-        bq2 = tl.load(q + ((bos + 2) * H + i_h) * K + ok, mask=mk & (2 < T), other=0.0).to(tl.float32) * qr2
+        bk2 = (
+            tl.load(
+                k + ((bos + 2) * H + i_h) * K + ok, mask=mk & (2 < T), other=0.0
+            ).to(tl.float32)
+            * kr2
+        )
+        bq2 = (
+            tl.load(
+                q + ((bos + 2) * H + i_h) * K + ok, mask=mk & (2 < T), other=0.0
+            ).to(tl.float32)
+            * qr2
+        )
         s0k2 += tl.sum(b_s * bk2[:, None], 0)
         s0q2 += tl.sum(b_s * bq2[:, None], 0)
-        bk3 = tl.load(k + ((bos + 3) * H + i_h) * K + ok, mask=mk & (3 < T), other=0.0).to(tl.float32) * kr3
-        bq3 = tl.load(q + ((bos + 3) * H + i_h) * K + ok, mask=mk & (3 < T), other=0.0).to(tl.float32) * qr3
+        bk3 = (
+            tl.load(
+                k + ((bos + 3) * H + i_h) * K + ok, mask=mk & (3 < T), other=0.0
+            ).to(tl.float32)
+            * kr3
+        )
+        bq3 = (
+            tl.load(
+                q + ((bos + 3) * H + i_h) * K + ok, mask=mk & (3 < T), other=0.0
+            ).to(tl.float32)
+            * qr3
+        )
         s0k3 += tl.sum(b_s * bk3[:, None], 0)
         s0q3 += tl.sum(b_s * bq3[:, None], 0)
 
@@ -1538,15 +1626,26 @@ def _replayssm_factorized_t4_fwd_kernel(
     b_w = tl.where(m_h, exp(c_h - tl.cumsum(b_g1, axis=0)), 0.0)
     b_decay = exp(c_h)
     b_ru = tl.load(
-        buf_u + slot * stride_bufu_slot + o_h[:, None] * stride_bufu_pos + i_hv * stride_bufu_hv + o_v[None, :],
+        buf_u
+        + slot * stride_bufu_slot
+        + o_h[:, None] * stride_bufu_pos
+        + i_hv * stride_bufu_hv
+        + o_v[None, :],
         mask=m_h[:, None] & mask_v[None, :],
         other=0.0,
     ).to(tl.float32)
-    b_rk = tl.load(
-        buf_k + slot * stride_bufk_slot + o_h[:, None] * stride_bufk_pos + i_hv * stride_bufk_hv + o_k[None, :],
-        mask=m_h[:, None] & mask_k[None, :],
-        other=0.0,
-    ).to(tl.float32) * b_w[:, None]
+    b_rk = (
+        tl.load(
+            buf_k
+            + slot * stride_bufk_slot
+            + o_h[:, None] * stride_bufk_pos
+            + i_hv * stride_bufk_hv
+            + o_k[None, :],
+            mask=m_h[:, None] & mask_k[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        * b_w[:, None]
+    )
 
     if do_flush:
         for k_start in tl.static_range(0, BK, BK_TILE):
@@ -1564,14 +1663,22 @@ def _replayssm_factorized_t4_fwd_kernel(
                 w_j = tl.sum(tl.where(o_h == j, b_w, 0.0))
                 rk_j = (
                     tl.load(
-                        buf_k + slot * stride_bufk_slot + j * stride_bufk_pos + i_hv * stride_bufk_hv + ok,
+                        buf_k
+                        + slot * stride_bufk_slot
+                        + j * stride_bufk_pos
+                        + i_hv * stride_bufk_hv
+                        + ok,
                         mask=mk,
                         other=0.0,
                     ).to(tl.float32)
                     * w_j
                 )
                 ru_j = tl.load(
-                    buf_u + slot * stride_bufu_slot + j * stride_bufu_pos + i_hv * stride_bufu_hv + o_v,
+                    buf_u
+                    + slot * stride_bufu_slot
+                    + j * stride_bufu_pos
+                    + i_hv * stride_bufu_hv
+                    + o_v,
                     mask=mask_v,
                     other=0.0,
                 ).to(tl.float32)
@@ -1582,10 +1689,18 @@ def _replayssm_factorized_t4_fwd_kernel(
                 mask=mk[:, None] & mask_v[None, :],
             )
 
-    q0, k0 = _load_qk_vec(q, k, bos, 0, T, H, i_h, K, o_k, mask_k, scale, USE_QK_L2NORM_IN_KERNEL)
-    q1, k1 = _load_qk_vec(q, k, bos, 1, T, H, i_h, K, o_k, mask_k, scale, USE_QK_L2NORM_IN_KERNEL)
-    q2, k2 = _load_qk_vec(q, k, bos, 2, T, H, i_h, K, o_k, mask_k, scale, USE_QK_L2NORM_IN_KERNEL)
-    q3, k3 = _load_qk_vec(q, k, bos, 3, T, H, i_h, K, o_k, mask_k, scale, USE_QK_L2NORM_IN_KERNEL)
+    q0, k0 = _load_qk_vec(
+        q, k, bos, 0, T, H, i_h, K, o_k, mask_k, scale, USE_QK_L2NORM_IN_KERNEL
+    )
+    q1, k1 = _load_qk_vec(
+        q, k, bos, 1, T, H, i_h, K, o_k, mask_k, scale, USE_QK_L2NORM_IN_KERNEL
+    )
+    q2, k2 = _load_qk_vec(
+        q, k, bos, 2, T, H, i_h, K, o_k, mask_k, scale, USE_QK_L2NORM_IN_KERNEL
+    )
+    q3, k3 = _load_qk_vec(
+        q, k, bos, 3, T, H, i_h, K, o_k, mask_k, scale, USE_QK_L2NORM_IN_KERNEL
+    )
 
     rk0 = tl.sum(tl.sum(b_rk * k0[None, :], 1)[:, None] * b_ru, 0)
     rq0 = tl.sum(tl.sum(b_rk * q0[None, :], 1)[:, None] * b_ru, 0)
@@ -1601,14 +1716,40 @@ def _replayssm_factorized_t4_fwd_kernel(
     G0 = g0
     eG0 = exp(G0)
     eCG0 = exp(c_h + G0)
-    v0 = tl.load(v + ((bos + 0) * HV + i_hv) * V + o_v, mask=mask_v, other=0.0).to(tl.float32)
+    v0 = tl.load(v + ((bos + 0) * HV + i_hv) * V + o_v, mask=mask_v, other=0.0).to(
+        tl.float32
+    )
     b0 = tl.load(beta + (bos + 0) * stride_beta_tok + i_hv).to(tl.float32)
     u0 = b0 * (v0 - (eCG0 * s0k0 + eG0 * rk0))
     out0 = eCG0 * s0q0 + eG0 * rq0 + tl.sum(k0 * q0) * u0
-    tl.store(o + ((bos + 0) * HV + i_hv) * V + o_v, out0.to(o.dtype.element_ty), mask=mask_v)
-    tl.store(buf_u + slot * stride_bufu_slot + (base + 0) * stride_bufu_pos + i_hv * stride_bufu_hv + o_v, u0.to(buf_u.dtype.element_ty), mask=mask_v)
-    tl.store(buf_k + slot * stride_bufk_slot + (base + 0) * stride_bufk_pos + i_hv * stride_bufk_hv + o_k, k0.to(buf_k.dtype.element_ty), mask=mask_k)
-    tl.store(buf_g + slot * stride_bufg_slot + (base + 0) * stride_bufg_pos + i_hv * stride_bufg_hv, g0.to(buf_g.dtype.element_ty))
+    tl.store(
+        o + ((bos + 0) * HV + i_hv) * V + o_v, out0.to(o.dtype.element_ty), mask=mask_v
+    )
+    tl.store(
+        buf_u
+        + slot * stride_bufu_slot
+        + (base + 0) * stride_bufu_pos
+        + i_hv * stride_bufu_hv
+        + o_v,
+        u0.to(buf_u.dtype.element_ty),
+        mask=mask_v,
+    )
+    tl.store(
+        buf_k
+        + slot * stride_bufk_slot
+        + (base + 0) * stride_bufk_pos
+        + i_hv * stride_bufk_hv
+        + o_k,
+        k0.to(buf_k.dtype.element_ty),
+        mask=mask_k,
+    )
+    tl.store(
+        buf_g
+        + slot * stride_bufg_slot
+        + (base + 0) * stride_bufg_pos
+        + i_hv * stride_bufg_hv,
+        g0.to(buf_g.dtype.element_ty),
+    )
 
     if T > 1:
         g1 = tl.load(g + (bos + 1) * HV + i_hv).to(tl.float32)
@@ -1616,15 +1757,49 @@ def _replayssm_factorized_t4_fwd_kernel(
         eG1 = exp(G1)
         eCG1 = exp(c_h + G1)
         e10 = exp(g1)
-        v1 = tl.load(v + ((bos + 1) * HV + i_hv) * V + o_v, mask=mask_v, other=0.0).to(tl.float32)
+        v1 = tl.load(v + ((bos + 1) * HV + i_hv) * V + o_v, mask=mask_v, other=0.0).to(
+            tl.float32
+        )
         b1 = tl.load(beta + (bos + 1) * stride_beta_tok + i_hv).to(tl.float32)
         u1 = b1 * (v1 - (eCG1 * s0k1 + eG1 * rk1 + (e10 * tl.sum(k0 * k1)) * u0))
-        out1 = eCG1 * s0q1 + eG1 * rq1 + (e10 * tl.sum(k0 * q1)) * u0 + tl.sum(k1 * q1) * u1
-        tl.store(o + ((bos + 1) * HV + i_hv) * V + o_v, out1.to(o.dtype.element_ty), mask=mask_v)
-        tl.store(buf_u + slot * stride_bufu_slot + (base + 1) * stride_bufu_pos + i_hv * stride_bufu_hv + o_v, u1.to(buf_u.dtype.element_ty), mask=mask_v)
-        tl.store(buf_k + slot * stride_bufk_slot + (base + 1) * stride_bufk_pos + i_hv * stride_bufk_hv + o_k, k1.to(buf_k.dtype.element_ty), mask=mask_k)
-        tl.store(buf_g + slot * stride_bufg_slot + (base + 1) * stride_bufg_pos + i_hv * stride_bufg_hv, g1.to(buf_g.dtype.element_ty))
+        out1 = (
+            eCG1 * s0q1
+            + eG1 * rq1
+            + (e10 * tl.sum(k0 * q1)) * u0
+            + tl.sum(k1 * q1) * u1
+        )
+        tl.store(
+            o + ((bos + 1) * HV + i_hv) * V + o_v,
+            out1.to(o.dtype.element_ty),
+            mask=mask_v,
+        )
+        tl.store(
+            buf_u
+            + slot * stride_bufu_slot
+            + (base + 1) * stride_bufu_pos
+            + i_hv * stride_bufu_hv
+            + o_v,
+            u1.to(buf_u.dtype.element_ty),
+            mask=mask_v,
+        )
+        tl.store(
+            buf_k
+            + slot * stride_bufk_slot
+            + (base + 1) * stride_bufk_pos
+            + i_hv * stride_bufk_hv
+            + o_k,
+            k1.to(buf_k.dtype.element_ty),
+            mask=mask_k,
+        )
+        tl.store(
+            buf_g
+            + slot * stride_bufg_slot
+            + (base + 1) * stride_bufg_pos
+            + i_hv * stride_bufg_hv,
+            g1.to(buf_g.dtype.element_ty),
+        )
     else:
+        g1 = 0.0
         u1 = tl.zeros([BV], dtype=tl.float32)
         G1 = G0
 
@@ -1633,17 +1808,60 @@ def _replayssm_factorized_t4_fwd_kernel(
         G2 = G1 + g2
         eG2 = exp(G2)
         eCG2 = exp(c_h + G2)
-        e20 = exp(G2 - G0)
+        e20 = exp(g1 + g2)
         e21 = exp(g2)
-        v2 = tl.load(v + ((bos + 2) * HV + i_hv) * V + o_v, mask=mask_v, other=0.0).to(tl.float32)
+        v2 = tl.load(v + ((bos + 2) * HV + i_hv) * V + o_v, mask=mask_v, other=0.0).to(
+            tl.float32
+        )
         b2 = tl.load(beta + (bos + 2) * stride_beta_tok + i_hv).to(tl.float32)
-        u2 = b2 * (v2 - (eCG2 * s0k2 + eG2 * rk2 + (e20 * tl.sum(k0 * k2)) * u0 + (e21 * tl.sum(k1 * k2)) * u1))
-        out2 = eCG2 * s0q2 + eG2 * rq2 + (e20 * tl.sum(k0 * q2)) * u0 + (e21 * tl.sum(k1 * q2)) * u1 + tl.sum(k2 * q2) * u2
-        tl.store(o + ((bos + 2) * HV + i_hv) * V + o_v, out2.to(o.dtype.element_ty), mask=mask_v)
-        tl.store(buf_u + slot * stride_bufu_slot + (base + 2) * stride_bufu_pos + i_hv * stride_bufu_hv + o_v, u2.to(buf_u.dtype.element_ty), mask=mask_v)
-        tl.store(buf_k + slot * stride_bufk_slot + (base + 2) * stride_bufk_pos + i_hv * stride_bufk_hv + o_k, k2.to(buf_k.dtype.element_ty), mask=mask_k)
-        tl.store(buf_g + slot * stride_bufg_slot + (base + 2) * stride_bufg_pos + i_hv * stride_bufg_hv, g2.to(buf_g.dtype.element_ty))
+        u2 = b2 * (
+            v2
+            - (
+                eCG2 * s0k2
+                + eG2 * rk2
+                + (e20 * tl.sum(k0 * k2)) * u0
+                + (e21 * tl.sum(k1 * k2)) * u1
+            )
+        )
+        out2 = (
+            eCG2 * s0q2
+            + eG2 * rq2
+            + (e20 * tl.sum(k0 * q2)) * u0
+            + (e21 * tl.sum(k1 * q2)) * u1
+            + tl.sum(k2 * q2) * u2
+        )
+        tl.store(
+            o + ((bos + 2) * HV + i_hv) * V + o_v,
+            out2.to(o.dtype.element_ty),
+            mask=mask_v,
+        )
+        tl.store(
+            buf_u
+            + slot * stride_bufu_slot
+            + (base + 2) * stride_bufu_pos
+            + i_hv * stride_bufu_hv
+            + o_v,
+            u2.to(buf_u.dtype.element_ty),
+            mask=mask_v,
+        )
+        tl.store(
+            buf_k
+            + slot * stride_bufk_slot
+            + (base + 2) * stride_bufk_pos
+            + i_hv * stride_bufk_hv
+            + o_k,
+            k2.to(buf_k.dtype.element_ty),
+            mask=mask_k,
+        )
+        tl.store(
+            buf_g
+            + slot * stride_bufg_slot
+            + (base + 2) * stride_bufg_pos
+            + i_hv * stride_bufg_hv,
+            g2.to(buf_g.dtype.element_ty),
+        )
     else:
+        g2 = 0.0
         u2 = tl.zeros([BV], dtype=tl.float32)
         G2 = G1
 
@@ -1652,17 +1870,61 @@ def _replayssm_factorized_t4_fwd_kernel(
         G3 = G2 + g3
         eG3 = exp(G3)
         eCG3 = exp(c_h + G3)
-        e30 = exp(G3 - G0)
-        e31 = exp(G3 - G1)
+        e30 = exp(g1 + g2 + g3)
+        e31 = exp(g2 + g3)
         e32 = exp(g3)
-        v3 = tl.load(v + ((bos + 3) * HV + i_hv) * V + o_v, mask=mask_v, other=0.0).to(tl.float32)
+        v3 = tl.load(v + ((bos + 3) * HV + i_hv) * V + o_v, mask=mask_v, other=0.0).to(
+            tl.float32
+        )
         b3 = tl.load(beta + (bos + 3) * stride_beta_tok + i_hv).to(tl.float32)
-        u3 = b3 * (v3 - (eCG3 * s0k3 + eG3 * rk3 + (e30 * tl.sum(k0 * k3)) * u0 + (e31 * tl.sum(k1 * k3)) * u1 + (e32 * tl.sum(k2 * k3)) * u2))
-        out3 = eCG3 * s0q3 + eG3 * rq3 + (e30 * tl.sum(k0 * q3)) * u0 + (e31 * tl.sum(k1 * q3)) * u1 + (e32 * tl.sum(k2 * q3)) * u2 + tl.sum(k3 * q3) * u3
-        tl.store(o + ((bos + 3) * HV + i_hv) * V + o_v, out3.to(o.dtype.element_ty), mask=mask_v)
-        tl.store(buf_u + slot * stride_bufu_slot + (base + 3) * stride_bufu_pos + i_hv * stride_bufu_hv + o_v, u3.to(buf_u.dtype.element_ty), mask=mask_v)
-        tl.store(buf_k + slot * stride_bufk_slot + (base + 3) * stride_bufk_pos + i_hv * stride_bufk_hv + o_k, k3.to(buf_k.dtype.element_ty), mask=mask_k)
-        tl.store(buf_g + slot * stride_bufg_slot + (base + 3) * stride_bufg_pos + i_hv * stride_bufg_hv, g3.to(buf_g.dtype.element_ty))
+        u3 = b3 * (
+            v3
+            - (
+                eCG3 * s0k3
+                + eG3 * rk3
+                + (e30 * tl.sum(k0 * k3)) * u0
+                + (e31 * tl.sum(k1 * k3)) * u1
+                + (e32 * tl.sum(k2 * k3)) * u2
+            )
+        )
+        out3 = (
+            eCG3 * s0q3
+            + eG3 * rq3
+            + (e30 * tl.sum(k0 * q3)) * u0
+            + (e31 * tl.sum(k1 * q3)) * u1
+            + (e32 * tl.sum(k2 * q3)) * u2
+            + tl.sum(k3 * q3) * u3
+        )
+        tl.store(
+            o + ((bos + 3) * HV + i_hv) * V + o_v,
+            out3.to(o.dtype.element_ty),
+            mask=mask_v,
+        )
+        tl.store(
+            buf_u
+            + slot * stride_bufu_slot
+            + (base + 3) * stride_bufu_pos
+            + i_hv * stride_bufu_hv
+            + o_v,
+            u3.to(buf_u.dtype.element_ty),
+            mask=mask_v,
+        )
+        tl.store(
+            buf_k
+            + slot * stride_bufk_slot
+            + (base + 3) * stride_bufk_pos
+            + i_hv * stride_bufk_hv
+            + o_k,
+            k3.to(buf_k.dtype.element_ty),
+            mask=mask_k,
+        )
+        tl.store(
+            buf_g
+            + slot * stride_bufg_slot
+            + (base + 3) * stride_bufg_pos
+            + i_hv * stride_bufg_hv,
+            g3.to(buf_g.dtype.element_ty),
+        )
 
 
 def _serial_launch_config(
@@ -1806,6 +2068,7 @@ def replayssm_gated_delta_rule(
 
     if route not in ("auto", "serial", "ut"):
         raise ValueError(f"unknown replayssm route {route!r}; expected auto|serial|ut")
+    requested_route = route
     ut_eligible = (not is_kda) and beta.ndim != v.ndim and max_query_len > 1
     if route == "auto":
         # Measured crossover on gfx950 (MI355X), Qwen3.5-like shape
@@ -1876,7 +2139,8 @@ def replayssm_gated_delta_rule(
         return o
 
     if (
-        get_gfx_runtime() == "gfx942"
+        requested_route == "auto"
+        and get_gfx_runtime() == "gfx942"
         and not is_kda
         and beta.ndim != v.ndim
         and 1 < max_query_len <= 4
