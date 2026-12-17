@@ -367,8 +367,9 @@ def _kv_splits_heuristic(
         and T > 16
         and topk >= 1024
     ):
-        # MI308X (80 CU) BF16 decode/verify sweet spot: keep grid >= 640 so
-        # _kernel_config selects num_warps=2 and saturates all 80 CUs across splits.
+        # MI308X (80 CU) BF16 decode/verify piecewise split-K sweet spot:
+        # saturates 80 CUs across splits and hits grid >= 640 (num_warps=2 in
+        # _kernel_config) for typical verify grids (base_ctas >= 40 / 80 / 160).
         if base_ctas <= 64:
             return _prev_pow2(min(16, max_kv_splits))
         if base_ctas <= 512:
