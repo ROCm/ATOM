@@ -160,6 +160,8 @@ class StateOffloadIndex:
         self.hashes.discard(h)
         self._hash_lru.pop(h, None)
         self._drop_touch_state(h)
+        if self.retention is not None:
+            self.retention.forgotten(h)
 
     def _drop_touch_state(self, h: int) -> None:
         self._touch_wanted.discard(h)

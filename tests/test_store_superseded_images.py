@@ -184,6 +184,17 @@ def test_a_lookup_finding_images_is_no_store_event():
     assert policy.take_removes() == [4]
 
 
+def test_a_forgotten_successor_rediscovered_is_no_evidence():
+    index, policy = _index()
+    index.note_stored(4)
+    index.note_stored(9)  # fresh
+    assert index.request_load("r0", 9)
+    index.fail_load("r0")  # forgotten: gone from the Store
+    index.note_stored(9, found=True)  # a cached lookup answer re-adds it
+    index.on_release("r1", 4, (9,), _shared())
+    assert index.could_serve(4) and policy.take_removes() == []
+
+
 def test_a_retired_image_is_live_again_once_stored_again():
     index, policy = _index()
     index.note_stored(4)

@@ -152,6 +152,11 @@ class SupersededImages:
         while len(self._waiting) > _RETENTION_CAP:
             self._drop_waiting(next(iter(self._waiting)))
 
+    def forgotten(self, h: int) -> None:
+        # Out of the index: earlier residency evidence no longer holds, and a
+        # later discovery (`note_stored(found=True)`) does not restore it.
+        self._fresh.pop(h, None)
+
     def take_removes(self) -> list[int]:
         removes = list(self._pending)
         self._pending.clear()
@@ -527,7 +532,9 @@ class MooncakeStoreStateConnector(
         # out ride the next, up to `_REMOVE_QUEUE_CAP` (the rest are left to
         # the Store's eviction). One still inside the Store keeps the client
         # open (`_stop_client_users`).
-        self._remove_executor = DaemonExecutor("state-remove")
+        # Started on the first removal: most workers never remove anything.
+        self._remove_executor: DaemonExecutor | None = None
+        self._removes_closed = False
         # Guards the queue and the batch out: a finished batch sends the next
         # from the remove thread, so an idle engine still drains the queue.
         self._remove_lock = threading.Lock()
@@ -540,7 +547,11 @@ class MooncakeStoreStateConnector(
 
     def close(self) -> None:
         self._touch_executor.shutdown()
-        self._remove_executor.shutdown()
+        with self._remove_lock:
+            self._removes_closed = True
+            executor = self._remove_executor
+        if executor is not None:
+            executor.shutdown()
         super().close()
 
     def _state_transfer_deadline(self, metadata) -> float:
@@ -629,6 +640,10 @@ class MooncakeStoreStateConnector(
             inflight = self._remove_inflight
             if (inflight is not None and not inflight.done()) or not self._remove_queue:
                 return
+            if self._removes_closed:
+                return
+            if self._remove_executor is None:
+                self._remove_executor = DaemonExecutor("state-remove")
             batch = list(self._remove_queue)
             self._remove_queue.clear()
             future = self._remove_executor.submit(

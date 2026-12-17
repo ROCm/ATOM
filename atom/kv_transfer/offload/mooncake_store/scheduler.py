@@ -332,6 +332,14 @@ class _StoreLookup(StoreLookupBase):
         merged = self._merge(answers)
         if merged is None:
             return None
+        if self._holes:
+            # A remembered hole this probe found present was repaired (before
+            # either pass can return early): if it
+            # opens again, a new save is writing it and its grace starts over.
+            with self._coevict_lock:
+                for key, code in zip(keys, merged):
+                    if code == 1:
+                        self._holes.pop(key, None)
         held, bound = self._rank_prefixes(merged[: len(keys)], chunks)
         probe_hit = min(held)
         if min(bound) != probe_hit:
@@ -365,16 +373,16 @@ class _StoreLookup(StoreLookupBase):
         self._count_lookup(sum(present - probe_hit for present in held))
         # Every configured pool answered every key: a pool not asked, or one
         # that erred on a key, may hold what the merge calls absent.
-        complete = len(pools) == len(self._pools) and all(
-            answer is not None and min(answer, default=0) >= 0 for answer in per_pool
+        # And none is tainted, also not one first found tainted during this
+        # lookup: its answer is synthetic zeros, not absence.
+        complete = (
+            len(pools) == len(self._pools)
+            and not any(pool.tainted for pool in self._pools)
+            and all(
+                answer is not None and min(answer, default=0) >= 0
+                for answer in per_pool
+            )
         )
-        if self._holes:
-            # A remembered hole this probe found present was repaired: if it
-            # opens again, a new save is writing it and its grace starts over.
-            with self._coevict_lock:
-                for key, code in zip(keys, merged):
-                    if code == 1:
-                        self._holes.pop(key, None)
         # Only with the lease-free probe: the leasing fallback just leased
         # every orphan, and an unforced removal of a leased key is refused.
         if use_probe and complete and probe_hit < chunks:

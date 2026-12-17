@@ -1403,3 +1403,13 @@ def test_images_a_lookup_finds_are_no_store_events_for_retention(
         assert not index.could_serve(old) and policy.take_removes() == [old]
     finally:
         scheduler.close()
+
+
+def test_the_remove_thread_starts_only_with_a_removal(k3_worker):
+    worker, _backend, _store = k3_worker()
+    worker._touch_states(SimpleNamespace(state_touches=[], state_removes=[]))
+    assert worker._remove_executor is None
+    worker.close()
+    worker._remove_queue[5] = None
+    worker._send_removes()  # after close: no thread is started
+    assert worker._remove_executor is None

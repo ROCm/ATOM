@@ -367,6 +367,44 @@ def test_on_a_repaired_hole_starts_its_grace_over(monkeypatch, clock):
     assert all(len(p.client.asked("remove")) == 1 for p in lookup._pools)
 
 
+def test_on_a_pool_tainted_during_the_lookup_removes_nothing(monkeypatch, clock):
+    lookup = _lookup(monkeypatch, on=True)
+    _hole_at_2(lookup)
+    _store(lookup, 0, 1, [0, 1, 3, 4, 5])  # pool 0 also holds rank 1's chunks
+    assert lookup.lookup(_seq(48)) == 2 * CHUNK
+    clock.now += scheduler_mod._COEVICT_HOLE_GRACE_S
+    # The marker first appears once the hole is ripe: pool 1 answers zeros,
+    # and the same hole would otherwise be removed past.
+    lookup._pools[1].client.objects.add(keys.STORE_TAINT_KEY)
+    lookup.lookup(_seq(48))
+    assert all(p.client.asked("remove") == [] for p in lookup._pools)
+
+
+def test_on_a_hole_repaired_in_a_lookup_whose_lease_failed_starts_over(
+    monkeypatch, clock
+):
+    lookup = _lookup(monkeypatch, on=True)
+    _hole_at_2(lookup)
+    assert lookup.lookup(_seq(48)) == 2 * CHUNK  # hole first seen
+    clock.now += 20.0
+    _store(lookup, 1, 1, [2])  # repaired; the lease pass then gets no answer
+    for pool in lookup._pools:
+        exists = pool.client.exists
+
+        def no_answer(asked, exists=exists):
+            return [-1 if k == _key(0, 0) else c for k, c in zip(asked, exists(asked))]
+
+        pool.client.exists = no_answer
+    assert lookup.lookup(_seq(48)) is None
+    for pool in lookup._pools:
+        del pool.client.exists  # back to the class method
+        pool.paused_until = 0.0
+    lookup._pools[1].client.objects.discard(_key(2, 1))  # a new save's hole
+    clock.now += scheduler_mod._COEVICT_HOLE_GRACE_S - 19.0
+    assert lookup.lookup(_seq(48)) == 2 * CHUNK
+    assert all(p.client.asked("remove") == [] for p in lookup._pools)
+
+
 def test_on_a_full_removal_queue_counts_the_orphans_skipped(monkeypatch, clock):
     lookup = _lookup(monkeypatch, on=True)
     _hole_at_2(lookup)
