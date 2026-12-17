@@ -514,12 +514,15 @@ ARG INSTALL_MOONCAKE_STORE=1
 # pool of ATOM's mooncake_store connector (MC_STORE_DEVICE_RELAY_DEVICE_SOURCE,
 # default on). With mooncake_store.protocol "hip" and MC_STORE_DEVICE_RELAY_SIZE_MB
 # set on the workers and the DRAM owner, a prefill node reads and writes a decode
-# node's DRAM over UALink (same vPOD) instead of the network.
+# node's DRAM over UALink (same vPOD) instead of the network. With the relay on,
+# the owner pins its Store segments (hipHostRegister) unless
+# MC_STORE_PIN_MEMORY_MAX_BYTES says otherwise; from pageable DRAM the relay
+# moves only a few GB/s.
 # The previous pin, upstream main after v0.3.14, is
 # MOONCAKE_REPO=https://github.com/kvcache-ai/Mooncake.git
 # MOONCAKE_COMMIT=206d6340a8b578f44519ccef90bdbfe8483d0231.
 ARG MOONCAKE_REPO="https://github.com/georgelin0825/Mooncake.git"
-ARG MOONCAKE_COMMIT="9db615f12237c915cb28a4d2fb8ff71621e1eb2a"
+ARG MOONCAKE_COMMIT="aef2902f84606b5f14aaf903cac0e8822b8da0df"
 # nanobind for Mooncake's Python bindings. An older nanobind already in the venv
 # (2.10) is found first and fails the build, so this one is installed explicitly.
 ARG MOONCAKE_NANOBIND_VERSION="2.13.*"
