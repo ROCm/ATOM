@@ -257,6 +257,9 @@ impl AtomPairs {
             let request = prepared.request_mut();
             request.kv_transfer_params_json = Some(kv);
             let streamed = request.stream;
+            // D's request goes out, P's handoff in it: a decode prepared and never sent,
+            // its prefill having failed, is not counted.
+            route_trace::record_dispatch(metrics_labels::WORKER_DECODE, decode);
             open_stream(prepared.start(decode, &decode_client), streamed).await
         };
         tokio::pin!(decode_leg);
