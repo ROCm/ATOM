@@ -118,6 +118,9 @@ struct StickyAssignment {
     /// Prompt tokens of the session's last request, when a prefill profile
     /// sizes prompts.
     prompt_tokens: Option<usize>,
+    /// Prompt tokens of a decode-gap move, counted when that request is sent
+    /// (`record_dispatch`); a request never sent counts nothing.
+    moved_tokens: Option<usize>,
 }
 
 /// What the table holds for a session when a request arrives.
@@ -232,6 +235,7 @@ impl SessionTable {
                 entry.failed = false;
                 entry.inherited = inherited;
                 entry.prompt_tokens = prompt_tokens;
+                entry.moved_tokens = None;
             }
             Entry::Vacant(entry) => {
                 *self.counts().entry(worker.clone()).or_insert(0) += 1;
@@ -244,6 +248,7 @@ impl SessionTable {
                     avoid: Vec::new(),
                     inherited,
                     prompt_tokens,
+                    moved_tokens: None,
                 });
             }
         }
@@ -347,11 +352,24 @@ impl SessionTable {
         }
     }
 
-    /// Record where a request of `key` was sent. Returns
-    /// why the session moved when this worker differs from the one its previous
-    /// request was sent to.
-    fn record_dispatch(&self, key: &str, worker: WorkerIdentity) -> Option<&'static str> {
+    /// A decode-gap move of `key` carries `tokens` prompt tokens, counted
+    /// when the moved request is sent.
+    fn note_moved_tokens(&self, key: &str, tokens: usize) {
+        if let Some(mut entry) = self.assignments.get_mut(key) {
+            entry.moved_tokens = Some(tokens);
+        }
+    }
+
+    /// Record where a request of `key` was sent. Returns why the session moved
+    /// when this worker differs from the one its previous request was sent to,
+    /// and a decode-gap move's prompt tokens, once, when that move is sent.
+    fn record_dispatch(
+        &self,
+        key: &str,
+        worker: WorkerIdentity,
+    ) -> Option<(&'static str, Option<usize>)> {
         let mut entry = self.assignments.get_mut(key)?;
+        let moved_tokens = entry.moved_tokens.take();
         // Without a reassignment, rank mapping moved the pinned session, or another
         // in-flight request of the session took the reassignment.
         let reason = entry
@@ -363,7 +381,7 @@ impl SessionTable {
             .as_ref()
             .is_some_and(|previous| *previous != worker);
         entry.dispatched = Some(worker);
-        moved.then_some(reason)
+        moved.then_some((reason, moved_tokens))
     }
 
     /// Drop idle bindings.
@@ -804,15 +822,13 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
                         Some(index),
                     )
                     .await;
-                // Decode-gap moves only; a prefill rebalance is not this counter's.
+                // Decode-gap moves only; a prefill rebalance is not this
+                // counter's. Counted when the moved request is sent.
                 if self.profile.decode.is_some()
                     && placed.0.is_some_and(|selected| selected != index)
                 {
                     if let Some(tokens) = prompt_tokens(info) {
-                        MeshMetrics::record_session_rebalance_tokens(
-                            self.table.scope.as_str(),
-                            tokens as u64,
-                        );
+                        self.table.note_moved_tokens(&key, tokens);
                     }
                 }
                 placed
@@ -854,11 +870,14 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         let Some(key) = self.binding_key(headers) else {
             return;
         };
-        if let Some(reason) = self
+        if let Some((reason, moved_tokens)) = self
             .table
             .record_dispatch(&key, WorkerIdentity::from_worker(worker))
         {
             MeshMetrics::record_session_worker_change(pool, reason);
+            if let Some(tokens) = moved_tokens {
+                MeshMetrics::record_session_rebalance_tokens(pool, tokens as u64);
+            }
         }
     }
 

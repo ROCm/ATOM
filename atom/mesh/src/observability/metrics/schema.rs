@@ -537,7 +537,7 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
     MetricSpec {
         name: names::SESSION_WORKER_CHANGE_TOTAL,
         kind: MetricKind::Counter,
-        help: "Session requests dispatched to a different worker (URL and DP rank) than the previous request, by pool, reason (rebind/expired/rank_mapping)",
+        help: "Session requests dispatched to a different worker (URL and DP rank) than the previous request, by pool, reason (rebind/expired/rebalance/rank_mapping)",
         status: MetricStatus::Active,
     },
     MetricSpec {

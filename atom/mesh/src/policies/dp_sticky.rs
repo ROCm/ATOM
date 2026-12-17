@@ -417,18 +417,47 @@ mod tests {
         let text = "x".repeat(80);
         assert_eq!(place(&policy, &ranks, &s, &text).await.0, Some(0));
         assert_eq!(place(&policy, &ranks, &s, &text).await.1, "hit");
+        policy.on_dispatch("regular", Some(&s), &ranks[0]);
         add_load(&ranks[0], 2);
         assert_eq!(place(&policy, &ranks, &s, &text).await.1, "rebalance");
-        let rendered = handle.render();
-        let moved: Vec<_> = rendered
-            .lines()
-            .filter(|line| line.starts_with("mesh_session_rebalance_prompt_tokens_total{"))
-            .collect();
-        // 80 bytes of routing text at 4 bytes a token.
+        // Chosen but not yet sent: nothing counted.
+        assert!(rebalance_tokens(&handle.render()).is_empty());
+        policy.on_dispatch("regular", Some(&s), &ranks[1]);
+        // 80 bytes of routing text at 4 bytes a token, counted once.
+        policy.on_dispatch("regular", Some(&s), &ranks[1]);
         assert_eq!(
-            moved,
+            rebalance_tokens(&handle.render()),
             [r#"mesh_session_rebalance_prompt_tokens_total{pool="regular"} 20"#]
         );
+    }
+
+    #[tokio::test]
+    async fn a_migration_never_sent_counts_nothing() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let policy = with_gap(Some(2));
+        let ranks = dp_ranks(2);
+        let s = headers("s");
+        let text = "x".repeat(80);
+        assert_eq!(place(&policy, &ranks, &s, &text).await.0, Some(0));
+        policy.on_dispatch("regular", Some(&s), &ranks[0]);
+        add_load(&ranks[0], 2);
+        // Moved, then its prefill fails before the request is sent: the
+        // binding is released and the next placement is a rebind.
+        assert_eq!(place(&policy, &ranks, &s, &text).await.1, "rebalance");
+        policy.on_dispatch_failed(Some(&s), &ranks[1]);
+        assert_eq!(place(&policy, &ranks, &s, &text).await.1, "rebind");
+        policy.on_dispatch("regular", Some(&s), &ranks[0]);
+        assert!(rebalance_tokens(&handle.render()).is_empty());
+    }
+
+    fn rebalance_tokens(rendered: &str) -> Vec<String> {
+        rendered
+            .lines()
+            .filter(|line| line.starts_with("mesh_session_rebalance_prompt_tokens_total{"))
+            .map(str::to_string)
+            .collect()
     }
 
     #[tokio::test]
@@ -979,6 +1008,8 @@ mod tests {
             worker_changes(&handle.render()),
             [r#"mesh_session_worker_change_total{pool="prefill",reason="rebalance"} 1"#]
         );
+        // A prefill rebalance is not a decode-gap move: no moved tokens.
+        assert!(rebalance_tokens(&handle.render()).is_empty());
     }
 
     #[tokio::test]

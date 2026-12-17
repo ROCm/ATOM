@@ -507,7 +507,7 @@ impl MeshMetrics {
     }
 
     /// Record a session request dispatched to a different worker than the
-    /// previous one: rebind, expired or rank_mapping.
+    /// previous one: rebind, expired, rebalance or rank_mapping.
     pub fn record_session_worker_change(pool: &'static str, reason: &'static str) {
         counter!(
             names::SESSION_WORKER_CHANGE_TOTAL,
