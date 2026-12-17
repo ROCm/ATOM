@@ -329,6 +329,11 @@ class PageUnitCheckpointStore:
         # any real in-flight-plus-waiting count so it only bites a runaway.
         self._offload_backlog_cap = 8192
         self.offload_nominations_dropped = 0
+        # A record-lifecycle policy (`supersede.SupersedePolicy`,
+        # `ATOM_SCHED_DROP_SUPERSEDED_CKPT`) or None: told when a record is
+        # READY, when an offload store of it settles or its pin is reclaimed,
+        # and when the record is released.
+        self.policy = None
         # StateStoreOperationId -> _OffloadPin (checkpoint, when pinned, whether
         # the source units are already back).
         # A store's report carries no request -- by the time one lands its owner
@@ -721,6 +726,8 @@ class PageUnitCheckpointStore:
         self.hash_to_checkpoint[record.prefix_hash] = checkpoint_id
         self._lru[checkpoint_id] = monotonic()
         self._note_change(record.prefix_hash)
+        if self.policy is not None:
+            self.policy.on_adopted(checkpoint_id)
         return True
 
     def complete_inflight(self) -> None:
@@ -745,6 +752,8 @@ class PageUnitCheckpointStore:
             self._note_change(record.prefix_hash)
             self._lru[checkpoint_id] = monotonic()
             self._queue_offload_store(checkpoint_id, record)
+            if self.policy is not None:
+                self.policy.on_ready(checkpoint_id)
 
         restores, self._inflight_restores = self._inflight_restores, []
         for checkpoint_id in restores:
@@ -936,6 +945,8 @@ class PageUnitCheckpointStore:
             return
         if not pin.source_released:
             self._release_offload_pin(pin.checkpoint_id)
+        if self.policy is not None:
+            self.policy.on_offload_settled(pin.checkpoint_id)
 
     def has_offload_pins(self) -> bool:
         """Whether any dispatched store is still awaiting its index report.
@@ -998,6 +1009,8 @@ class PageUnitCheckpointStore:
         for op in stale:
             pin = self._offload_pins.pop(op)
             self.offload_pins_reclaimed += 1
+            if self.policy is not None:
+                self.policy.on_offload_reclaimed(pin.checkpoint_id)
             if pin.source_released:
                 # The gather already drained and the units are back; only the
                 # index report was lost. Nothing to release again -- doing so
@@ -1101,6 +1114,8 @@ class PageUnitCheckpointStore:
         self.evictions += 1
 
     def _release_record(self, checkpoint_id: int) -> None:
+        if self.policy is not None:
+            self.policy.on_release(checkpoint_id)
         record = self.records.pop(checkpoint_id)
         self._note_change(record.prefix_hash)
         self._lru.pop(checkpoint_id, None)
@@ -1128,7 +1143,7 @@ class PagedStateCheckpointCoordinator:
     #
     #   `reserve_midstep`  before the forward, borrow a scratch slot per
     #                      position. The runner copies the interior state in.
-    #   `publish_midstep`  after it, queue `(hash, scratch)` for storing.
+    #   `publish_midstep`  after it, queue `(hash, scratch, seq, anchor)` for storing.
     #   `take_checkpoint_ops`
     #                      while building the next batch, `begin_store` each
     #                      queued scratch, exactly as `checkpoint`'s pending
@@ -1165,8 +1180,9 @@ class PagedStateCheckpointCoordinator:
         # reserves nothing.
         self._scratch = None
         self._max_ops_per_batch = 0
-        # Published `(hash, scratch slot)` not yet begun, oldest first.
-        self._scratch_queued: list[tuple[int, int]] = []
+        # Published `(hash, scratch slot, seq or None, is its prompt-end anchor)`
+        # not yet begun, oldest first.
+        self._scratch_queued: list[tuple] = []
         # Scratch slots whose store rides the batch built last pass.
         self._scratch_issued: list[int] = []
         # The CPU tier beneath this one, or None. Not a member of
@@ -1225,7 +1241,7 @@ class PagedStateCheckpointCoordinator:
         """An unbacked anchor must use the runtime slot when scratch is full."""
         if self._scratch is not None and self._scratch.has_free():
             return False
-        queued = {h for h, _slot in self._scratch_queued}
+        queued = {entry[0] for entry in self._scratch_queued}
         return any(
             pos == seq.midstep_anchor_pos
             and h not in queued
@@ -1245,7 +1261,7 @@ class PagedStateCheckpointCoordinator:
             return []
         if self._scratch is None:
             return []
-        queued = {h for h, _slot in self._scratch_queued}
+        queued = {entry[0] for entry in self._scratch_queued}
         out = []
         if len(positions) > 1:
             positions = sorted(
@@ -1269,10 +1285,13 @@ class PagedStateCheckpointCoordinator:
         `take_checkpoint_ops` and READY one batch after that, the same two
         steps `checkpoint`'s boundaries take.
         """
-        for slot, _pos, h in reservations:
-            self._scratch_queued.append((h, slot))
+        for slot, pos, h in reservations:
+            anchor = seq is not None and pos == seq.midstep_anchor_pos
+            self._scratch_queued.append((h, slot, seq, anchor))
             if seq is not None:
                 self._stored_by.setdefault(id(seq), []).append(h)
+            if anchor and self.store.policy is not None:
+                self.store.policy.note_anchor(seq, h)
 
     def cancel_midstep(self, reservations: list[tuple]) -> None:
         """Hand back scratch slots whose forward never ran."""
@@ -1282,7 +1301,7 @@ class PagedStateCheckpointCoordinator:
     def _take_scratch_stores(self, budget: int) -> None:
         """Begin queued scratch stores, at most `budget` of them."""
         queued, self._scratch_queued = self._scratch_queued, []
-        for i, (h, slot) in enumerate(queued):
+        for i, (h, slot, seq, anchor) in enumerate(queued):
             if budget <= 0:
                 self._scratch_queued = queued[i:]
                 return
@@ -1300,6 +1319,8 @@ class PagedStateCheckpointCoordinator:
             self._scratch_issued.append(slot)
             self.checkpoints_kept += 1
             budget -= 1
+            if seq is not None and self.store.policy is not None:
+                self.store.policy.on_store_begun(seq, h, anchor)
 
     def resumable_hit(
         self,
@@ -1479,6 +1500,8 @@ class PagedStateCheckpointCoordinator:
             if op is None:
                 self.checkpoints_dropped += 1
                 continue
+            if self.store.policy is not None:
+                self.store.policy.on_boundary_store_begun(seq, h)
             if build:
                 scratch = self._scratch.pop()
                 self._scratch_issued.append(scratch)
@@ -1680,6 +1703,8 @@ class PagedStateCheckpointCoordinator:
             "checkpoints_orphaned": self.checkpoints_orphaned,
             "checkpoints_demoted": self.checkpoints_demoted,
         }
+        if self.store.policy is not None:
+            fates.update(self.store.policy.stats())
         # `getattr`, not a direct call: `attach_offload` accepts anything that
         # answers `hashes`, and the tests attach a double that does not carry
         # counters. A missing `stats` means "no numbers to fold", not an error.

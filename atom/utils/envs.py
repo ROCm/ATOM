@@ -345,6 +345,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SCHED_RETAIN_WAITING_PREFIX": lambda: _flag_env(
         "ATOM_SCHED_RETAIN_WAITING_PREFIX", "0"
     ),
+    # Release an earlier turn's PAGE prompt-end anchor once a deeper image on
+    # the same prompt chain is READY, instead of keeping it until the LRU
+    # reaches it. Rungs and decode images are kept. Off by default.
+    "ATOM_SCHED_DROP_SUPERSEDED_CKPT": lambda: _flag_env(
+        "ATOM_SCHED_DROP_SUPERSEDED_CKPT", "0"
+    ),
     # DeepSeek-V4 bounded replay: when the compressed history hits further than
     # the nearest state checkpoint by more than the window's receptive field,
     # keep the whole hit and recompute only that field (W + (L-1)(W-1) tokens)
