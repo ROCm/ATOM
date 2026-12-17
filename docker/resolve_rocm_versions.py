@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Resolve the newest ROCm nightly date that carries a complete, pinned stack.
 
 A nightly line cannot pin its ROCm version: the channel prunes old date-stamped
@@ -52,8 +55,9 @@ def dates_for_sdk(index_url, package, series):
 def dates_for_version(index_url, package, version, series, python_tag):
     """Dates on which <package> ships exactly <version>+rocm<series>.0a<date>.
 
-    Device payload wheels carry no python tag, so the tag filter only applies to
-    the wheels that have one.
+    Every wheel of the stack carries the python tag, the device payloads too
+    (amd_torch_device_gfx950-2.14.0+rocm10.3.0a20261118-cp312-cp312-...); a
+    name without tags is let through rather than refused.
     """
     stem = re.escape(package.replace("-", "_"))
     pat = re.compile(

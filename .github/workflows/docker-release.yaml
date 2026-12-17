@@ -134,6 +134,10 @@ jobs:
     name: Nightly Docker Release
     needs: plan
     runs-on: ${{ inputs.runner || 'linux-atom-mi35x-1' }}
+    # Past the sum of the step limits below (build 300, test 60, vLLM 180,
+    # SGLang 180): GitHub's 360-minute job default would cancel an uncached run
+    # after the native tags are pushed and before the plugin layers.
+    timeout-minutes: 780
     strategy:
       fail-fast: false
       matrix:
@@ -239,8 +243,9 @@ jobs:
               # so torch's own dependency is the only pin that cannot conflict.
               EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} --build-arg ROCM_TRITON_VERSION="
               # rocprofiler-register attaches on torch import and hard-gates the
-              # device-memory queue signals off, so the line that exists to carry
-              # that fix has to turn it off to actually carry it.
+              # device-memory queue signals off, so the image turns it off to
+              # actually carry that fix (profiling turns it back on; see the
+              # dockerfile's note).
               EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} --build-arg ROCPROFILER_REGISTER_ENABLED=0"
               # The pinned RCCL commit carries its own hipMemFabricHandle_st
               # shim, written when HIP had none. ROCm 10.3 defines the type

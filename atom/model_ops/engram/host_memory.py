@@ -966,7 +966,8 @@ def _ipc_export(ptr: int, nbytes: int) -> bytes | None:
     """ROCr's IPC handle of the `hipHostMalloc` block at `ptr`, as bytes for
     the node's other ranks; None where ROCr refuses: a block of the
     process's own pages (userptr) -- a runner started without
-    `process_env.gpu_worker_env` -- which only a GTT buffer is not."""
+    `process_env.gpu_worker_env`, or on ROCm 10, where it leaves the launcher's
+    value -- which only a GTT buffer is not."""
     hsa = _loaded_rocr()
     if hsa is None:
         return None
@@ -1050,7 +1051,8 @@ def _shared_ipc(share: NodeShare, sources, offsets, total, owner, owners):
     """`_shared_copy` in one buffer a node, or None, on every rank alike,
     where it cannot be: its first rank (`owner`; `owners` every node's)
     allocates it -- `hipHostMalloc`, a GTT buffer under
-    `process_env.gpu_worker_env`, whose pages nothing migrates -- and
+    `process_env.gpu_worker_env` below ROCm 10, whose pages nothing
+    migrates -- and
     exports it through ROCr; the node's other ranks attach it on their own
     GPU and hold the tables as device tensors (the kernels read them by
     address alone), while the owner fills it. None where a node's first

@@ -29,6 +29,7 @@ write is AITER's, not ATOM's, which is why the rule's scan does not list it.
 
 from __future__ import annotations
 
+import importlib.metadata
 import logging
 import os
 from collections.abc import Iterator, Mapping
@@ -127,11 +128,19 @@ def pageable_copy_env() -> dict[str, str]:
 
 
 def rocm_major_version() -> int | None:
-    """The major version of the ROCm this process runs on, from
-    ``<ROCM_PATH or /opt/rocm>/.info/version`` (``10.3.0``: 10); None where
-    that file is missing or unreadable. ROCm 10's pip SDK points ``ROCM_PATH``
-    at the wheel's ``_rocm_sdk_devel``; ``/opt/rocm`` is its symlink there.
-    Not ``torch.version.hip``: that is HIP's version (7.18 on ROCm 10.3)."""
+    """The major version of the ROCm this process runs on (``10.3.0``: 10);
+    None where neither source below names one.
+
+    First the pip SDK installed with this interpreter (``rocm-sdk-core``,
+    ``10.3.0a20261118``): where one is, HIP loads from it whatever
+    ``/opt/rocm`` holds. Else ``<ROCM_PATH or /opt/rocm>/.info/version``, an
+    apt install's (ROCm 10's pip SDK image also links ``/opt/rocm`` to the
+    wheel's ``_rocm_sdk_devel``). Not ``torch.version.hip``: that is HIP's
+    version, 7.18 on ROCm 10.3."""
+    try:
+        return int(importlib.metadata.version("rocm-sdk-core").split(".", 1)[0])
+    except (importlib.metadata.PackageNotFoundError, ValueError):
+        pass
     root = os.environ.get("ROCM_PATH") or "/opt/rocm"
     try:
         with open(os.path.join(root, ".info", "version")) as f:
@@ -180,8 +189,9 @@ def gpu_worker_env(*, torch_profiler: bool = False) -> dict[str, str]:
     reads them, and they count against TTM's limit (half the RAM); a launcher
     that wants userptr memory sets the variable itself.
 
-    Not on ROCm 10 and later (``rocm_major_version``), where the variable is
-    left as the launcher had it: there ROCr fails to load any code object
+    Only on a ROCm older than 10 (``rocm_major_version``); on 10 and later,
+    or where the version is unknown, the variable is left as the launcher had
+    it: there ROCr fails to load any code object
     under ``0`` (``Freezing the executable failed:
     HSA_STATUS_ERROR_OUT_OF_RESOURCES``, then ``hipErrorNoBinaryForGpu``, or
     "out of memory" from RCCL's first allocation), seen with ROCm
@@ -192,7 +202,9 @@ def gpu_worker_env(*, torch_profiler: bool = False) -> dict[str, str]:
     host_memory = os.environ.get(_HOST_MEMORY_ENV)
     if host_memory is None:
         major = rocm_major_version()
-        if major is None or major < _GTT_HOST_MEMORY_BROKEN_FROM_ROCM:
+        # Unknown counts as 10: there 0 stops every kernel loading, below 10
+        # its absence costs only the compaction stalls.
+        if major is not None and major < _GTT_HOST_MEMORY_BROKEN_FROM_ROCM:
             host_memory = "0"
     if host_memory is not None:
         env[_HOST_MEMORY_ENV] = host_memory

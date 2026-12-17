@@ -255,8 +255,11 @@ jobs:
           # container is up.
           ROCM_VER=$(docker exec "atom_build_${{ matrix.flavor }}" bash -c 'cat /opt/rocm/.info/version 2>/dev/null' | tr -d '[:space:]')
           if [ -z "${ROCM_VER}" ]; then
+            # ROCm 10's pip SDK names its version in rocm-sdk-core
+            # (10.3.0a20261118 -> 10.3.0). Not torch.version.hip: that is HIP's
+            # own version, 7.18 on ROCm 10.3.
             ROCM_VER=$(docker exec "atom_build_${{ matrix.flavor }}" bash -c \
-              'python3 -c "import torch; print(torch.version.hip or \"\")" 2>/dev/null' | tr -d '[:space:]')
+              'python3 -c "import importlib.metadata as m, re; print(re.match(r\"\d+\.\d+\.\d+\", m.version(\"rocm-sdk-core\")).group())" 2>/dev/null' | tr -d '[:space:]')
           fi
           if [ -z "${ROCM_VER}" ]; then
             echo "ERROR: could not read a ROCm version from ${BUILD_IMAGE}; refusing to build an unlabelled wheel"
@@ -269,6 +272,13 @@ jobs:
           ROCM_VER_FULL="${ROCM_VER}"
           ROCM_VER="$(echo "${ROCM_VER}" | cut -d. -f1,2)"
           echo "Build image ROCm version: ${ROCM_VER_FULL} (wheel segment: rocm${ROCM_VER})"
+          # The one live line is ROCm 10. Refuse another before the build: a
+          # release dispatched while :latest is still a ROCm 7 image would
+          # otherwise build its wheel and fail only at publish.
+          case "${ROCM_VER}" in
+            10.*) ;;
+            *) echo "ERROR: ${BUILD_IMAGE} carries ROCm ${ROCM_VER_FULL}; the ${{ matrix.flavor }} line needs ROCm 10"; exit 1 ;;
+          esac
           echo "rocm_ver_full=${ROCM_VER_FULL}" >> "$GITHUB_OUTPUT"
 
           DATE_STAMP=""

@@ -7,8 +7,8 @@ ARG GPU_ARCH="gfx942;gfx950"
 ARG LMCACHE_WHEEL_IMAGE="rocm/atom-dev:lmcache-v0.5.6.dev139-gf22dec28-rocm-torch210@sha256:deee808c0b7c461459acffc3fafd45c7bc994e886874c18e92a09d3e95ebf98c"
 # ROCm 10 flavor: pass --build-arg BASE_IMAGE=rocm10-base to build the whole
 # image on the pip-installed ROCm 10 SDK below instead of the rocm/pytorch
-# apt image. All ROCm 10 component versions are ARGs so the 10.1 tracking
-# line only changes build-args (see ROCM_INDEX_URL / ROCM_SDK_VERSION).
+# apt image. All ROCm 10 component versions are ARGs, so moving the pin only
+# changes build-args (see ROCM_INDEX_URL / ROCM_SDK_VERSION).
 ARG BASE_IMAGE_ROCM10="ubuntu:24.04"
 
 # ====================================================================
@@ -181,8 +181,12 @@ RUN ln -s ${ROCM_HOME} /opt/rocm
 # are not atomic over PCIe. rocprofiler-register attaches on import of torch, so
 # a torch stack silently loses the optimisation even where DEBUG_CLR_DEV_SIGNALS
 # defaults on -- measured on 10.3.0a20261118: queue signals 0 (profiler tool: 1)
-# by default, 1 once this is 0. The tracking line passes 0 to actually exercise
-# the fix; anything that needs rocprof/kineto overrides it back to 1 at runtime.
+# by default, 1 once this is 0. docker-release.yaml passes 0 so the image
+# carries the fix. Anything that needs rocprof/kineto sets 1 at runtime: an
+# ATOM server with --torch-profiler-dir does it for its own workers
+# (atom/process_env.py torch_profiler_env); under the vLLM / SGLang plugins the
+# host starts the workers, so a profiling user sets it there. At 0 a torch
+# profiler trace silently carries no GPU kernels.
 #
 # "1" and unset behave identically. Never pass an empty value: an empty
 # ROCPROFILER_REGISTER_ENABLED makes device init fail with hipErrorInvalidDevice.

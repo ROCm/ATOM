@@ -121,11 +121,13 @@ def test_gpu_worker_env_keeps_the_launchers_value_on_rocm_10(monkeypatch):
     assert gpu_worker_env() == {VAR: "0", XFER: XFER_NEVER}
 
 
-def test_gpu_worker_env_defaults_to_gtt_where_the_rocm_version_is_unknown(
+def test_gpu_worker_env_leaves_host_memory_alone_where_the_rocm_version_is_unknown(
     monkeypatch,
 ):
+    # 0 would stop a ROCm 10 worker loading any kernel; its absence costs a
+    # ROCm 7 worker only the compaction stalls.
     monkeypatch.setattr(process_env, "rocm_major_version", lambda: None)
-    assert gpu_worker_env() == {VAR: "0", XFER: XFER_NEVER}
+    assert gpu_worker_env() == {XFER: XFER_NEVER}
 
 
 @pytest.mark.parametrize(
@@ -134,13 +136,33 @@ def test_gpu_worker_env_defaults_to_gtt_where_the_rocm_version_is_unknown(
 def test_rocm_major_version_reads_the_rocm_roots_info_file(
     monkeypatch, tmp_path, version, major
 ):
+    _no_pip_sdk(monkeypatch)
     monkeypatch.setenv("ROCM_PATH", _rocm_root(tmp_path, version))
     assert rocm_major_version() == major
 
 
 def test_rocm_major_version_is_none_without_the_info_file(monkeypatch, tmp_path):
+    _no_pip_sdk(monkeypatch)
     monkeypatch.setenv("ROCM_PATH", str(tmp_path))
     assert rocm_major_version() is None
+
+
+def test_rocm_major_version_prefers_the_pip_sdk(monkeypatch, tmp_path):
+    # a venv on ROCm 10's pip SDK over a host whose /opt/rocm is 7.2
+    monkeypatch.setattr(
+        process_env.importlib.metadata,
+        "version",
+        lambda dist: "10.3.0a20261118" if dist == "rocm-sdk-core" else "",
+    )
+    monkeypatch.setenv("ROCM_PATH", _rocm_root(tmp_path, "7.2.4"))
+    assert rocm_major_version() == 10
+
+
+def _no_pip_sdk(monkeypatch):
+    def version(dist):
+        raise process_env.importlib.metadata.PackageNotFoundError(dist)
+
+    monkeypatch.setattr(process_env.importlib.metadata, "version", version)
 
 
 def test_torch_profiler_env_turns_the_images_zero_back_on(monkeypatch, caplog):
