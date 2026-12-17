@@ -777,6 +777,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_TORCH_CAP_HEADROOM_GIB": lambda: float(
         os.getenv("ATOM_TORCH_CAP_HEADROOM_GIB", "0")
     ),
+    # The barrier after the KV cache is built waits on the world CPU (gloo)
+    # group behind a device sync, not on the default device group: that
+    # barrier is the default group's only device collective, so RCCL built a
+    # whole communicator for it (about 2-3 GB a rank, outside the KV budget).
+    # Off by default. Pair with AITER_REUSE_IDENTICAL_COMM_GROUPS=1, which
+    # drops the DCP / EP groups' duplicate communicators when they span the
+    # TP group's ranks.
+    "ATOM_KV_RECLAIM": lambda: _flag_env("ATOM_KV_RECLAIM"),
     # DeepSeek-V4 prefill indexer under plain TP: each TP rank scores and
     # top-ks only every TP-th query row (each against the full key set) and the
     # [rows, topk] results are all-gathered back over TP. The indexer is
