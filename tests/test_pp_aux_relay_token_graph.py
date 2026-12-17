@@ -179,7 +179,7 @@ def test_a_stage_with_no_tap_of_its_own_reserves_nothing_and_relays_its_input(m)
 
 @pytest.mark.parametrize("covered", [True, False])
 def test_the_relay_rows_are_reserved_before_warmup_for_a_covered_architecture(
-    m, covered
+    m, covered, monkeypatch
 ):
     """`reserve_relay` (called right after the relay is built, before the
     warmup compiles the forward): the step's token budget of rows, only for
@@ -193,9 +193,14 @@ def test_the_relay_rows_are_reserved_before_warmup_for_a_covered_architecture(
         if covered
         else types.SimpleNamespace(architectures=["DeepseekV41ForCausalLM"])
     )
+    monkeypatch.setenv("ATOM_PP_PREFILL_TOKEN_GRAPH", "1")
     runner = types.SimpleNamespace(
         config=types.SimpleNamespace(
-            max_num_batched_tokens=8192, torch_dtype=torch.bfloat16, hf_config=hf
+            max_num_batched_tokens=8192,
+            torch_dtype=torch.bfloat16,
+            hf_config=hf,
+            enforce_eager=True,
+            pipeline_parallel_size=2,
         ),
         device="cpu",
     )
