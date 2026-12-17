@@ -66,14 +66,28 @@ RUN set -eux; \
     pip install -r "${AITER_DIR}/requirements.txt"; \
     pip install --no-build-isolation --no-deps -e "${AITER_DIR}"
 
-RUN pip install --upgrade "setuptools>=77,<80" setuptools-scm && \
+# ATOM and AtomRL from this checkout, as separate distributions. The base's
+# PyTorch requires a Triton build the base does not ship, so pip replaces it
+# with a CUDA wheel from PyPI whenever a resolution reaches torch, as
+# Accelerate's does. Ray and OmegaConf are resolved on their own, Accelerate
+# and AtomRL go in without their dependencies, and the comparison at the end
+# fails the build if anything here replaced PyTorch.
+RUN set -eux; \
+    torch_before="$(python -c 'import torch; print(torch.__version__)')"; \
+    pip install --upgrade "setuptools>=77,<80" setuptools-scm; \
     pip install datasets "math_verify[antlr4_13_2]" safetensors \
-      pytest pytest-xdist ruff mypy && \
-    pip install onnxscript && \
-    pip install --no-deps accelerate && \
-    cd /opt/atomrl/ATOM && \
-    pip install --no-build-isolation --no-deps -e . && \
-    LUMEN_BUILD_EXTENSIONS=1 pip install --no-build-isolation -e ./atomrl
+      pytest pytest-xdist ruff mypy; \
+    pip install onnxscript; \
+    pip install "ray[default]>=2.9" "omegaconf>=2.3,<2.4"; \
+    pip install --no-deps "accelerate>=1.16,<2"; \
+    cd /opt/atomrl/ATOM; \
+    pip install --no-build-isolation --no-deps -e .; \
+    LUMEN_BUILD_EXTENSIONS=1 pip install --no-build-isolation --no-deps -e ./atomrl; \
+    torch_after="$(python -c 'import torch; print(torch.__version__)')"; \
+    if [ "${torch_before}" != "${torch_after}" ]; then \
+      echo "FATAL: PyTorch changed: ${torch_before} -> ${torch_after}" >&2; \
+      exit 1; \
+    fi
 
 RUN if [ "${WITH_MEGATRON}" = "1" ]; then \
       pip install --no-deps "megatron-core==${MEGATRON_CORE_VERSION}"; \

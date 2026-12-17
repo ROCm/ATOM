@@ -10,6 +10,13 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
+
 
 def _release_script(tmp_path):
     release = Path(__file__).resolve().parents[2] / "release"
@@ -159,6 +166,34 @@ def test_every_aiter_install_keeps_the_base_triton():
         "docker/Dockerfile.lumen",
         "examples/SDDD/Kimi_K3_SDDD_MI355_ATOM/docker/Dockerfile",
     } <= set(found)
+
+
+@pytest.mark.parametrize(
+    "recipe",
+    [
+        "docker/Dockerfile.release",
+        "docker/Dockerfile.dev",
+        "examples/SDDD/Kimi_K3_SDDD_MI355_ATOM/docker/Dockerfile",
+    ],
+)
+def test_atomrl_install_keeps_the_base_pytorch(recipe):
+    # The atom-dev base's PyTorch requires a Triton build the base does not
+    # ship, so pip swaps in a CUDA wheel from PyPI whenever a resolution
+    # reaches torch. AtomRL therefore goes in without its dependencies, which
+    # the same layer installs: Accelerate, which requires torch, without its
+    # own.
+    atomrl = Path(__file__).resolve().parents[2]
+    with (atomrl / "pyproject.toml").open("rb") as stream:
+        dependencies = tomllib.load(stream)["project"]["dependencies"]
+    text = (atomrl / recipe).read_text().replace("\\\n", " ")
+    runs = [line for line in text.splitlines() if line.startswith("RUN ")]
+    (layer,) = [run for run in runs if "-e ./atomrl" in run]
+    assert "pip install --no-build-isolation --no-deps -e ./atomrl" in layer
+    for dependency in dependencies:
+        spec = f'"{dependency}"'
+        if dependency.startswith("accelerate"):
+            spec = f"--no-deps {spec}"
+        assert spec in layer, dependency
 
 
 def test_every_documented_aiter_install_keeps_the_base_triton():
