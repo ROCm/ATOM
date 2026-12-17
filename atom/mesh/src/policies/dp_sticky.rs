@@ -437,18 +437,23 @@ mod tests {
         let handle = recorder.handle();
         let _recorder = metrics::set_default_local_recorder(&recorder);
         let policy = with_gap(Some(2));
-        let ranks = dp_ranks(2);
+        let ranks = dp_ranks(3);
         let s = headers("s");
         let text = "x".repeat(80);
         assert_eq!(place(&policy, &ranks, &s, &text).await.0, Some(0));
         policy.on_dispatch("regular", Some(&s), &ranks[0]);
         add_load(&ranks[0], 2);
-        // Moved, then its prefill fails before the request is sent: the
-        // binding is released and the next placement is a rebind.
-        assert_eq!(place(&policy, &ranks, &s, &text).await.1, "rebalance");
+        // Moved to rank 1, then its prefill fails before the request is sent:
+        // the binding is released and the next placement is a rebind, to
+        // idle rank 2 (a worker the session never was sent to).
+        let moved = place(&policy, &ranks, &s, &text).await;
+        assert_eq!((moved.0, moved.1), (Some(1), "rebalance"));
         policy.on_dispatch_failed(Some(&s), &ranks[1]);
-        assert_eq!(place(&policy, &ranks, &s, &text).await.1, "rebind");
-        policy.on_dispatch("regular", Some(&s), &ranks[0]);
+        assert_eq!(
+            place(&policy, &ranks, &s, &text).await,
+            (Some(2), "rebind", None)
+        );
+        policy.on_dispatch("regular", Some(&s), &ranks[2]);
         assert!(rebalance_tokens(&handle.render()).is_empty());
     }
 
@@ -470,6 +475,14 @@ mod tests {
         // A is sent first, to rank 0: it does not take B's tokens.
         policy.on_dispatch("regular", Some(&s), &ranks[0]);
         assert!(rebalance_tokens(&handle.render()).is_empty());
+        policy.on_dispatch("regular", Some(&s), &ranks[1]);
+        assert_eq!(
+            rebalance_tokens(&handle.render()),
+            [r#"mesh_session_rebalance_prompt_tokens_total{pool="regular"} 20"#]
+        );
+        // Another late request to rank 0, then one to rank 1: the move was
+        // counted once and is not counted again.
+        policy.on_dispatch("regular", Some(&s), &ranks[0]);
         policy.on_dispatch("regular", Some(&s), &ranks[1]);
         assert_eq!(
             rebalance_tokens(&handle.render()),

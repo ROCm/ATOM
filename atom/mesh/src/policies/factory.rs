@@ -105,10 +105,12 @@ impl PolicyFactory {
     }
 
     /// Create a policy by name (for dynamic loading), a `dp_sticky` with its
-    /// own `affinity` table in the regular scope.
+    /// own `affinity` table in the regular scope and the configured
+    /// `--dp-sticky-migrate-gap`.
     pub(crate) fn create_by_name(
         name: &str,
         affinity: &SessionSettings,
+        migrate_gap: Option<usize>,
     ) -> Option<Arc<dyn LoadBalancingPolicy>> {
         match name.to_lowercase().as_str() {
             "random" => Some(Arc::new(RandomPolicy::new())),
@@ -116,7 +118,7 @@ impl PolicyFactory {
             "dp_sticky" | "dpsticky" => Some(Arc::new(SessionAffinityPolicy::dp_sticky_scoped(
                 affinity.clone(),
                 SessionAffinityScope::Regular,
-                None,
+                migrate_gap,
             ))),
             "power_of_two" | "poweroftwo" => Some(Arc::new(PowerOfTwoPolicy::new())),
             "cache_aware" | "cacheaware" => Some(Arc::new(CacheAwarePolicy::new())),
@@ -142,7 +144,7 @@ mod tests {
     }
 
     fn by_name(name: &str) -> Option<Arc<dyn LoadBalancingPolicy>> {
-        PolicyFactory::create_by_name(name, &SessionSettings::default())
+        PolicyFactory::create_by_name(name, &SessionSettings::default(), None)
     }
 
     #[test]
