@@ -290,6 +290,12 @@ pub struct CliArgs {
     /// the engine's least_requests: the DP ranks of one decode engine step together)
     #[arg(long, default_value_t = LeastLoadOrder::Tokens, help_heading = "Routing Policy")]
     pub least_load_order: LeastLoadOrder,
+    /// dp_sticky in a decode or regular pool: move an established session (inherited
+    /// ones too), at its next request, to the least-loaded worker when its worker
+    /// carries at least this many in-flight requests more. The move costs the
+    /// session's prefix cache. Must be >= 1; unset never moves a session
+    #[arg(long, help_heading = "Routing Policy")]
+    pub dp_sticky_migrate_gap: Option<usize>,
 
     /// Enable data parallelism aware scheduling
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
@@ -683,6 +689,7 @@ impl CliArgs {
                 request_token_equivalent: self.agentic_request_token_equivalent,
                 rebalance_factor: self.dp_sticky_rebalance_factor,
                 rebalance_slack: self.dp_sticky_rebalance_slack,
+                migrate_gap: self.dp_sticky_migrate_gap,
             },
             "cache_aware" => PolicyConfig::CacheAware {
                 cache_threshold: self.cache_threshold,
@@ -1368,6 +1375,7 @@ mod tests {
             request_token_equivalent,
             rebalance_factor,
             rebalance_slack,
+            ..
         } = parse("atomesh --pd-disaggregation --prefill-policy dp_sticky")
         else {
             panic!("dp_sticky");
@@ -1380,6 +1388,7 @@ mod tests {
             request_token_equivalent,
             rebalance_factor,
             rebalance_slack,
+            ..
         } = parse(
             "atomesh --pd-disaggregation --prefill-policy dp_sticky \
              --agentic-request-token-equivalent 256 --dp-sticky-rebalance-factor 2.5 \
@@ -1392,6 +1401,23 @@ mod tests {
             (request_token_equivalent, rebalance_factor, rebalance_slack),
             (256, Some(2.5), 65536)
         );
+    }
+
+    #[test]
+    fn dp_sticky_migrates_only_when_asked() {
+        let gap = |flags: &str| {
+            let cli = Cli::try_parse_from(flags.split_whitespace()).unwrap();
+            match cli.router_args.parse_policy("dp_sticky") {
+                PolicyConfig::DpSticky { migrate_gap, .. } => migrate_gap,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(gap("atomesh --policy dp_sticky"), None);
+        assert_eq!(
+            gap("atomesh --policy dp_sticky --dp-sticky-migrate-gap 4"),
+            Some(4)
+        );
+        assert!(Cli::try_parse_from(["atomesh", "--dp-sticky-migrate-gap", "four"]).is_err());
     }
 
     #[test]
@@ -1465,6 +1491,7 @@ impl Default for CliArgs {
             dp_sticky_rebalance_factor: None,
             dp_sticky_rebalance_slack: 0,
             least_load_order: LeastLoadOrder::Tokens,
+            dp_sticky_migrate_gap: None,
             dp_aware: false,
             dp_aware_pools: Vec::new(),
             kv_events: false,

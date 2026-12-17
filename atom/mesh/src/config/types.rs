@@ -664,6 +664,11 @@ pub enum PolicyConfig {
         /// before the session moves (default: 0)
         #[serde(default)]
         rebalance_slack: u64,
+        /// Move an established decode or regular session at its next request when
+        /// its worker carries at least this many in-flight requests more than the
+        /// least-loaded one (default: unset, never)
+        #[serde(default)]
+        migrate_gap: Option<usize>,
     },
 
     #[serde(rename = "cache_aware")]
@@ -757,6 +762,7 @@ impl PolicyConfig {
             request_token_equivalent: defaults.request_token_equivalent,
             rebalance_factor: defaults.rebalance_factor,
             rebalance_slack: defaults.rebalance_slack,
+            migrate_gap: None,
         }
     }
 
@@ -1596,7 +1602,7 @@ mod tests {
         let json = serde_json::to_string(&dp_sticky).unwrap();
         assert_eq!(
             json,
-            r#"{"type":"dp_sticky","request_token_equivalent":512,"rebalance_factor":null,"rebalance_slack":0}"#
+            r#"{"type":"dp_sticky","request_token_equivalent":512,"rebalance_factor":null,"rebalance_slack":0,"migrate_gap":null}"#
         );
         // A config written before dp_sticky had settings takes their defaults.
         let parsed: PolicyConfig = serde_json::from_str(r#"{"type":"dp_sticky"}"#).unwrap();

@@ -31,6 +31,7 @@ impl PolicyFactory {
                 request_token_equivalent,
                 rebalance_factor,
                 rebalance_slack,
+                migrate_gap,
             } => {
                 let affinity = affinity.clone();
                 if scope == SessionAffinityScope::Prefill {
@@ -43,7 +44,11 @@ impl PolicyFactory {
                         },
                     ));
                 }
-                Arc::new(SessionAffinityPolicy::dp_sticky_scoped(affinity, scope))
+                Arc::new(SessionAffinityPolicy::dp_sticky_scoped(
+                    affinity,
+                    scope,
+                    *migrate_gap,
+                ))
             }
             PolicyConfig::PowerOfTwo { .. } => Arc::new(PowerOfTwoPolicy::new()),
             PolicyConfig::CacheAware {
@@ -105,6 +110,7 @@ impl PolicyFactory {
             "dp_sticky" | "dpsticky" => Some(Arc::new(SessionAffinityPolicy::dp_sticky_scoped(
                 affinity.clone(),
                 SessionAffinityScope::Regular,
+                None,
             ))),
             "power_of_two" | "poweroftwo" => Some(Arc::new(PowerOfTwoPolicy::new())),
             "cache_aware" | "cacheaware" => Some(Arc::new(CacheAwarePolicy::new())),

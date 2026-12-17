@@ -1,11 +1,11 @@
 //! Data-parallel worker routing with session affinity.
 //!
 //! `dp_sticky` is the session table in [`super::session_affinity`] around
-//! [`LeastSessionsPolicy`]. Requests with a session key (the first non-empty
+//! [`LeastInFlightPolicy`]. Requests with a session key (the first non-empty
 //! header of `--session-id-headers`, `x-session-id` when that list is empty)
 //! are pinned to the worker picked for the session's first request: the
-//! healthy worker holding the fewest session bindings, idle ones included until
-//! the sweeper drops them (load breaks ties). Requests without a session key
+//! healthy worker with the fewest in-flight requests, then the fewest session
+//! bindings (idle ones included until the sweeper drops them). Requests without a session key
 //! use minimum-load balancing. A stale mapping is replaced when its worker is
 //! no longer healthy or a candidate (another DP rank under idx2idx), the
 //! session has been idle for too long, or a request of the session failed with
@@ -42,7 +42,7 @@ use super::{
     agentic::{AgenticCost, Candidate},
     get_healthy_worker_indices,
     session_affinity::{
-        PrefillProfile, SessionAffinityPolicy, SessionAffinityScope, SessionProfile,
+        DecodeProfile, PrefillProfile, SessionAffinityPolicy, SessionAffinityScope, SessionProfile,
     },
     LoadBalancingPolicy, RouteDecision, SelectWorkerInfo, DEFAULT_REQUEST_TOKEN_EQUIVALENT,
     NO_HEALTHY_WORKERS, TEXT_BYTES_PER_TOKEN,
@@ -56,6 +56,7 @@ const DP_STICKY: SessionProfile = SessionProfile {
     result_as_branch: true,
     inherit_parent: true,
     prefill: None,
+    decode: None,
 };
 
 /// How `dp_sticky` weighs prefill load in a prefill pool, and when it moves an
@@ -107,16 +108,36 @@ impl SessionAffinityPolicy {
     /// `dp_sticky` with the default settings.
     #[cfg(test)]
     pub(crate) fn dp_sticky() -> Self {
-        Self::dp_sticky_scoped(SessionSettings::default(), SessionAffinityScope::Regular)
+        Self::dp_sticky_scoped(
+            SessionSettings::default(),
+            SessionAffinityScope::Regular,
+            None,
+        )
     }
 
-    /// `dp_sticky`: sessions placed by fewest session bindings, and a placement
-    /// reported as `new`, `rebind` or `expired`. A new session whose parent
-    /// session is bound to a usable candidate goes to the parent's worker
-    /// (`inherit`) while that worker is within the binding-count bound (see the
-    /// `session_affinity` module docs).
-    pub(crate) fn dp_sticky_scoped(settings: SessionSettings, scope: SessionAffinityScope) -> Self {
-        Self::new(settings, Arc::new(LeastSessionsPolicy), scope, DP_STICKY)
+    /// `dp_sticky`: sessions placed by fewest in-flight requests, then fewest
+    /// session bindings ([`LeastInFlightPolicy`]), and a placement reported as
+    /// `new`, `rebind` or `expired`. A new session whose parent session is bound
+    /// to a usable candidate goes to the parent's worker (`inherit`) while that
+    /// worker is within the binding-count bound (see the `session_affinity`
+    /// module docs). With `migrate_gap` (`--dp-sticky-migrate-gap`) an
+    /// established session moves (`rebalance`) at its next request when its
+    /// worker carries at least `migrate_gap` in-flight requests more than the
+    /// least-loaded one; the move costs it the prefix its worker's cache held.
+    pub(crate) fn dp_sticky_scoped(
+        settings: SessionSettings,
+        scope: SessionAffinityScope,
+        migrate_gap: Option<usize>,
+    ) -> Self {
+        Self::new(
+            settings,
+            Arc::new(LeastInFlightPolicy),
+            scope,
+            SessionProfile {
+                decode: migrate_gap.map(|gap| DecodeProfile { gap }),
+                ..DP_STICKY
+            },
+        )
     }
 
     /// [`Self::dp_sticky_prefill_with`] with the default session settings.
@@ -203,16 +224,18 @@ impl LoadBalancingPolicy for LeastPrefillLoadPolicy {
     }
 }
 
-/// `dp_sticky`'s placement: the healthy worker with the fewest session bindings,
-/// then the lowest load. Without session counts, which the session table
-/// passes only when it places a session, the lowest load: a request without a
-/// session key, reported as `no_session`. A placement's branch is the session
-/// layer's.
+/// `dp_sticky`'s placement: the healthy worker with the fewest in-flight
+/// requests ([`Worker::load`]), then the fewest session bindings. Session
+/// sizes differ widely, so a worker's live request count says more about its
+/// decode load than the sessions bound to it. Without session counts, which
+/// the session table passes only when it places a session, the lowest load: a
+/// request without a session key, reported as `no_session`. A placement's
+/// branch is the session layer's.
 #[derive(Debug, Default)]
-pub(crate) struct LeastSessionsPolicy;
+pub(crate) struct LeastInFlightPolicy;
 
 #[async_trait]
-impl LoadBalancingPolicy for LeastSessionsPolicy {
+impl LoadBalancingPolicy for LeastInFlightPolicy {
     async fn select_with_decision(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -222,7 +245,7 @@ impl LoadBalancingPolicy for LeastSessionsPolicy {
         let sessions = |index: usize| counts.and_then(|counts| counts.get(index).copied());
         let selected = get_healthy_worker_indices(workers)
             .into_iter()
-            .min_by_key(|&index| (sessions(index).unwrap_or(0), workers[index].load()));
+            .min_by_key(|&index| (workers[index].load(), sessions(index).unwrap_or(0)));
         let branch = if selected.is_some() {
             NO_SESSION
         } else {
@@ -232,7 +255,7 @@ impl LoadBalancingPolicy for LeastSessionsPolicy {
     }
 
     fn name(&self) -> &'static str {
-        "least_sessions"
+        "least_in_flight"
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -286,6 +309,154 @@ mod tests {
                 - Duration::from_secs(SessionAffinityConfig::default().ttl_secs)
                 - Duration::from_secs(1),
         );
+    }
+
+    fn with_gap(migrate_gap: Option<usize>) -> SessionAffinityPolicy {
+        SessionAffinityPolicy::dp_sticky_scoped(
+            SessionSettings::default(),
+            SessionAffinityScope::Regular,
+            migrate_gap,
+        )
+    }
+
+    #[test]
+    fn request_text_is_extracted_only_for_migration() {
+        assert!(!SessionAffinityPolicy::dp_sticky().needs_request_text());
+        assert!(!with_gap(None).needs_request_text());
+        assert!(with_gap(Some(4)).needs_request_text());
+    }
+
+    #[tokio::test]
+    async fn new_sessions_go_to_the_fewest_in_flight_requests() {
+        let policy = SessionAffinityPolicy::dp_sticky();
+        let workers = dp_workers();
+        // Rank 0 holds no session but two in-flight requests: the fewest
+        // sessions would pick it, the fewest in-flight requests does not.
+        workers[0].increment_load();
+        workers[0].increment_load();
+        let headers = headers("session-1");
+        let info = SelectWorkerInfo {
+            headers: Some(&headers),
+            ..Default::default()
+        };
+        assert_eq!(policy.select_worker(&workers, &info).await, Some(1));
+    }
+
+    fn dp_ranks(n: usize) -> Vec<Arc<dyn Worker>> {
+        (0..n)
+            .map(|rank| {
+                Arc::new(DPAwareWorkerBuilder::new("http://worker:8000", rank, n).build())
+                    as Arc<dyn Worker>
+            })
+            .collect()
+    }
+
+    fn add_load(worker: &Arc<dyn Worker>, requests: usize) {
+        for _ in 0..requests {
+            worker.increment_load();
+        }
+    }
+
+    #[tokio::test]
+    async fn migrate_gap_moves_inherited_sessions_too() {
+        let policy = with_gap(Some(3));
+        let ranks = dp_ranks(2);
+        assert_eq!(place(&policy, &ranks, &headers("p"), "").await.0, Some(0));
+        let child = child_headers("c", "p");
+        assert_eq!(
+            place(&policy, &ranks, &child, "").await,
+            (Some(0), "inherit", None)
+        );
+        // A parent's fan-out piles up on its rank: the subagent moves too.
+        add_load(&ranks[0], 3);
+        assert_eq!(
+            place(&policy, &ranks, &child, "").await,
+            (Some(1), "rebalance", None)
+        );
+    }
+
+    #[tokio::test]
+    async fn migrate_gap_measures_against_the_workers_it_may_move_to() {
+        let policy = with_gap(Some(3));
+        let ranks = dp_ranks(3);
+        let s = headers("s");
+        assert_eq!(place(&policy, &ranks, &s, "").await.0, Some(0));
+        // s fails on rank 0 and is placed again on rank 1, still avoiding rank 0.
+        policy.on_dispatch_failed(Some(&s), &ranks[0]);
+        assert_eq!(
+            place(&policy, &ranks, &s, "").await,
+            (Some(1), "rebind", None)
+        );
+        // Rank 0 is idle but avoided: against rank 2 alone the gap is 1, s stays.
+        add_load(&ranks[1], 3);
+        add_load(&ranks[2], 2);
+        assert_eq!(place(&policy, &ranks, &s, "").await, (Some(1), "hit", None));
+        // The hit cleared the avoided workers: now idle rank 0 takes it.
+        assert_eq!(
+            place(&policy, &ranks, &s, "").await,
+            (Some(0), "rebalance", None)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_migration_counts_the_moved_prompt_tokens_by_pool() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let policy = with_gap(Some(2));
+        let ranks = dp_ranks(2);
+        let s = headers("s");
+        let text = "x".repeat(80);
+        assert_eq!(place(&policy, &ranks, &s, &text).await.0, Some(0));
+        assert_eq!(place(&policy, &ranks, &s, &text).await.1, "hit");
+        add_load(&ranks[0], 2);
+        assert_eq!(place(&policy, &ranks, &s, &text).await.1, "rebalance");
+        let rendered = handle.render();
+        let moved: Vec<_> = rendered
+            .lines()
+            .filter(|line| line.starts_with("mesh_session_rebalance_prompt_tokens_total{"))
+            .collect();
+        // 80 bytes of routing text at 4 bytes a token.
+        assert_eq!(
+            moved,
+            [r#"mesh_session_rebalance_prompt_tokens_total{pool="regular"} 20"#]
+        );
+    }
+
+    #[tokio::test]
+    async fn migrate_gap_moves_a_session_only_at_the_gap() {
+        let policy = with_gap(Some(3));
+        let workers = dp_workers();
+        let headers = headers("session-1");
+        let info = SelectWorkerInfo {
+            headers: Some(&headers),
+            ..Default::default()
+        };
+        assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
+        // Two above the least: below the gap, the session stays.
+        workers[0].increment_load();
+        workers[0].increment_load();
+        assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
+        // Three above: at the gap it moves, and stays on its new worker.
+        workers[0].increment_load();
+        assert_eq!(policy.select_worker(&workers, &info).await, Some(1));
+        assert_eq!(policy.select_worker(&workers, &info).await, Some(1));
+    }
+
+    #[tokio::test]
+    async fn without_a_gap_sessions_never_move_for_load() {
+        let policy = SessionAffinityPolicy::dp_sticky();
+        let workers = dp_workers();
+        let headers = headers("session-1");
+        let info = SelectWorkerInfo {
+            headers: Some(&headers),
+            ..Default::default()
+        };
+        assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
+        for _ in 0..10 {
+            workers[0].increment_load();
+        }
+        assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
     }
 
     #[tokio::test]
