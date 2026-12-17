@@ -388,6 +388,13 @@ def _make_engine_classes():
                 _packed_forward_warning_emitted = True
             plain["use_packed_forward"] = False
 
+            # verl always sends max_token_len_per_gpu and lets use_dynamic_bsz
+            # choose; the AtomRL engine prefers a token budget whenever present.
+            if not plain.get("use_dynamic_bsz", True):
+                plain.pop("max_token_len_per_gpu", None)
+                if plain.get("micro_batch_size_per_gpu"):
+                    plain["micro_batch_size"] = int(plain["micro_batch_size_per_gpu"])
+
             # Build meta dict for AtomRL engine
             meta = {}
             for flag in (

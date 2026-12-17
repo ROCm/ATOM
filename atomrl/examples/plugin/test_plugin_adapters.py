@@ -7,6 +7,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import importlib
+import logging
 import sys
 import threading
 import types
@@ -1799,3 +1800,63 @@ def test_colocation_group_serves_the_manager_contract():
         group.execute_all_sync("init_model")
     with pytest.raises(ValueError):
         atom_service.ColocationWorkerGroup([])
+
+
+def _verl_sanitizer():
+    source = (PROJECT_ROOT / "atomrl" / "plugin" / "verl" / "register.py").read_text(
+        encoding="utf-8"
+    )
+    function = next(
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.FunctionDef) and node.name == "_sanitize_verl_data"
+    )
+    function.decorator_list = []
+    namespace = {"logger": logging.getLogger("t"), "_packed_forward_warning_emitted": True}
+    exec(compile(ast.Module(body=[function], type_ignores=[]), "s", "exec"), namespace)
+    return namespace["_sanitize_verl_data"]
+
+
+@pytest.mark.parametrize("dynamic", [True, False])
+def test_verl_engine_honors_use_dynamic_bsz(dynamic):
+    import torch
+
+    sanitize = _verl_sanitizer()
+    plain = sanitize(
+        {
+            "input_ids": torch.ones(2, 3, dtype=torch.long),
+            "use_dynamic_bsz": dynamic,
+            "max_token_len_per_gpu": 6144,
+            "micro_batch_size_per_gpu": 1,
+        }
+    )
+
+    if dynamic:
+        assert plain["max_token_len_per_gpu"] == 6144
+        assert "micro_batch_size" not in plain
+    else:
+        assert "max_token_len_per_gpu" not in plain
+        assert "max_token_len_per_gpu" not in plain["meta"]
+        assert plain["micro_batch_size"] == 1
+
+
+def test_fsdp_padding_micro_batches_add_no_output_rows():
+    import torch
+
+    from atomrl.engine.training.fsdp_engine import FSDP2Engine
+
+    engine = object.__new__(FSDP2Engine)
+    real = {"input_ids": torch.ones(2, 3)}
+    engine._prepare_micro_batches = lambda data: [
+        real,
+        dict(real, _padding_micro_batch=True),
+    ]
+    engine.forward_step = lambda mb, loss_function, forward_only: (
+        torch.tensor(0.0),
+        {"model_output": {"log_probs": torch.zeros(2, 2)}, "loss": 0.0},
+    )
+
+    output = engine.forward_backward_batch({}, None, forward_only=True)
+
+    assert output["model_output"]["log_probs"].shape == (2, 2)
+    assert output["loss"] == [0.0, 0.0]
