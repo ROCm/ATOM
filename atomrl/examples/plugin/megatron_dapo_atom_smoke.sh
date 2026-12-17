@@ -58,6 +58,9 @@ export ATOMRL_PLUGIN_OVERLONG_BUFFER_LEN=512
 export ATOMRL_PLUGIN_OVERLONG_PENALTY=1.0
 export ATOMRL_PLUGIN_MAX_SAMPLING_ROUNDS=10
 unset CUDA_VISIBLE_DEVICES HIP_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES 2>/dev/null || true
+# The hosts select GPUs by node-local id, so Ray must not narrow
+# HIP_VISIBLE_DEVICES per actor; only miles opts out of it by itself.
+export RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES=1
 
 # The hosts read a flat prompt/label table; AtomRL's prepared parquet nests the
 # answer under reward_model.ground_truth.
