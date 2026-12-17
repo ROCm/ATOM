@@ -427,15 +427,21 @@ class _FakeProj:
         return out
 
 
+@pytest.mark.parametrize("overlap", [True, False])
 @pytest.mark.parametrize("rows_out", [False, True])
 @pytest.mark.parametrize(
     "world,tokens", [(2, 1027), (4, 1027), (4, 5), (2, 6001), (4, 4099)]
 )
-def test_sdma_sub_layer_projections_match_rccl(ranks, world, tokens, rows_out):
+def test_sdma_sub_layer_projections_match_rccl(
+    ranks, monkeypatch, world, tokens, rows_out, overlap
+):
     """Over SDMA the sub-layer's input projection runs on this rank's rows
     before waiting for the peers' (`project_input`), and its output projection
-    is produced chunk by chunk, the peers' rows first (`project_scatter`).
-    Both must equal the RCCL path, padding-only ranks included."""
+    is produced chunk by chunk, the peers' rows first (`project_scatter`),
+    where `projection_overlap` takes it at this row count; otherwise the
+    output projection runs whole before its reduce-scatter. Both must equal
+    the RCCL path, padding-only ranks included."""
+    monkeypatch.setattr(qwen4_exp, "projection_overlap", lambda rows: overlap)
     # A multiple of 8 wide: `project_input` writes in place only where each
     # row range of the output starts 16-byte aligned.
     hidden, width = 6, 8
@@ -472,9 +478,11 @@ def test_sdma_sub_layer_projections_match_rccl(ranks, world, tokens, rows_out):
         # This rank's rows before the wait, the peers' after it; in place
         # into the gathered output where the layer can.
         assert [e[1] for e in events[:wait] if e[0] == "proj"] == ([own] if own else [])
-        first_out = next(i for i, e in enumerate(events) if e[0] == "produce")
-        inputs = [e for e in events[:first_out] if e[0] == "proj"]
-        assert inputs and all(e[2] == rows_out for e in inputs)
+        produced = [i for i, e in enumerate(events) if e[0] == "produce"]
+        assert bool(produced) == overlap
+        if overlap:
+            inputs = [e for e in events[: produced[0]] if e[0] == "proj"]
+            assert inputs and all(e[2] == rows_out for e in inputs)
 
 
 class _ReusingRouter:

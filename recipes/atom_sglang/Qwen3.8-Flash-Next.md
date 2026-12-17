@@ -314,8 +314,9 @@ the compute stream on RCCL. `ATOM_QWEN4_EXP_SP_SDMA=1` runs them on the copy
 engines (mori CCO SDMA) instead, overlapped with the hyper-connections around
 them and with the attention / GDN projections: the input projection starts on
 this rank's rows while the peers' rows land, and the output projection is
-pushed chunk by chunk as it is computed (MI308X, 12k-token prefill: TP2 -12%
-step time, TP4/EP4 -7%). The transport is bf16 (no quantization).
+pushed chunk by chunk as it is computed, from ~3.5k tokens at TP2 (MI308X,
+12k-token prefill: TP2 -12% step time, TP4/EP4 -7%). The transport is bf16
+(no quantization).
 
 ```bash
 # mori ships in the ATOM images; elsewhere add it from the ATOM checkout

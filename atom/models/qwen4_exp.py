@@ -47,6 +47,8 @@ from atom.model_ops.qwen4_exp.qsa_attention import (
 from atom.model_ops.qwen4_exp.sp_sdma import (
     PendingReduceScatter,
     chunk_count,
+    local_routing,
+    projection_overlap,
 )
 from atom.model_ops.topK import (
     is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config,
@@ -850,6 +852,11 @@ class _SequenceParallel(TpRowShard):
         self.sdma = sdma if sdma is not None and sdma.fits(self.chunk) else None
         if self.sdma is not None:
             self.sdma_chunks = chunk_count(self.chunk)
+        # Each SDMA overlap is taken from the row count where it pays.
+        self.overlap_projections = self.sdma is not None and projection_overlap(
+            self.chunk
+        )
+        self.route_locally = self.sdma is not None and local_routing(self.chunk)
         # The all-gather `mix_gather(defer_wait=True)` left for `project_input`.
         self._ag_writer = None
 
@@ -992,7 +999,7 @@ class _SequenceParallel(TpRowShard):
         Over SDMA the projection runs in row chunks, each pushed as soon as it
         is computed (the peers' rows first), so the transfers run under the
         projection of the rest."""
-        if self.sdma is None:
+        if not self.overlap_projections:
             return self.scatter(proj(x, x_scale=x_scale))
 
         def rows(r0: int, r1: int) -> torch.Tensor:
@@ -1136,7 +1143,10 @@ class Qwen4ExpDecoderLayer(nn.Module):
         if sp is not None:
             # The sub-layer's first projection waits for the peers' rows.
             mixed, (hidden_states, raw) = sp.mix_gather(
-                self.attn_hyper_connection, hidden_states, pending, defer_wait=True
+                self.attn_hyper_connection,
+                hidden_states,
+                pending,
+                defer_wait=sp.overlap_projections,
             )
             quantized = None
         elif quant_dtype is None:
@@ -1160,7 +1170,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         if sp is not None:
             # Over SDMA each rank routes its own rows while they are
             # all-gathered; RCCL's blocking all-gather has nothing to overlap.
-            route = self.mlp.sp_router() if sp.sdma is not None else None
+            route = self.mlp.sp_router() if sp.route_locally else None
             mixed, (hidden_states, raw), *routes = sp.mix_gather(
                 self.mlp_hyper_connection, hidden_states, (sub_output, raw), route=route
             )

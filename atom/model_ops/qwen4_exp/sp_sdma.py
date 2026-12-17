@@ -633,3 +633,29 @@ def chunk_count(local_rows: int) -> int:
     longer hides that, so short prefills use one chunk (MI308X, TP2 / TP4,
     2k-12k tokens). Depends on the row count only, so every rank agrees."""
     return max(1, min(4, local_rows // 1500))
+
+
+# Per-rank row counts from which each overlap hides more than it costs. Each
+# adds host work per layer (more, smaller projection calls; the routes' copy
+# and all-gather). A shorter prefill is host-bound: on MI308X at TP2 with MTP
+# its latency stays at ~190 ms from 1.1k to 3k tokens, so there is no exposed
+# transfer to hide and the added launches cost 10-23 ms. From ~3.5k tokens the
+# GPU is the bottleneck and the overlaps win (4k: -17 ms, 12k: -15 ms, 16k:
+# -21 ms). Measured: projections alone -9 ms at 1792 rows, routing alone
+# +12 ms at 1536 rows and -7 ms at 2048 rows a rank.
+PROJECTION_OVERLAP_MIN_ROWS = 1792
+LOCAL_ROUTING_MIN_ROWS = 2048
+
+
+def projection_overlap(local_rows: int) -> bool:
+    """Whether, at `local_rows` rows a rank, the attention / GDN input
+    projection starts on this rank's rows under the all-gather and the output
+    projection is produced chunk by chunk into the reduce-scatter. Depends on
+    the row count only, so every rank agrees."""
+    return local_rows >= PROJECTION_OVERLAP_MIN_ROWS
+
+
+def local_routing(local_rows: int) -> bool:
+    """Whether, at `local_rows` rows a rank, each rank routes its own MoE rows
+    under their all-gather. Depends on the row count only."""
+    return local_rows >= LOCAL_ROUTING_MIN_ROWS
