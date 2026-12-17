@@ -35,9 +35,9 @@ rules is HTTP 400 before generation.
   and `auto` keep it as it is, within the side limit above.
 - **Transparency.** Every model but Kimi-K3 (DeepSeek-V4.1, Qwen,
   MiniMax-M3) sees a transparent image over white where the color under its
-  fully transparent pixels is gone (zero, as most tools save it); where that
-  color was kept, it sees it, scaled or not, as its reference processor,
-  which drops the alpha, shows it. An RGB or 16-bit
+  fully transparent pixels is gone (it has some, all zero, as most tools
+  save them); otherwise it sees the image with its alpha dropped, scaled or
+  not, as its reference processor shows it. An RGB or 16-bit
   color key is ignored, as the references ignore it. Kimi-K3 composites
   transparency over its own chessboard, and its scaled images keep their
   alpha as Pillow scales it, premultiplied; for the others a transparent

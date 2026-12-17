@@ -481,6 +481,9 @@ def test_transparency_is_put_over_white():
     # is dropped, as the reference processors do.
     kept = page("RGBA", (200, 200, 200, 0), (*red, 255))
     assert over_white(kept).tobytes() == kept.convert("RGB").tobytes()
+    # No pixel fully transparent: no color is gone, the alpha is dropped.
+    faint = page("RGBA", (0, 128, 255, 1), (*red, 255))
+    assert over_white(faint).tobytes() == faint.convert("RGB").tobytes()
     keyed = page("P", 0, 1, transparency=0)
     keyed.putpalette([90, 90, 90, *red])
     assert over_white(keyed).tobytes() == keyed.convert("RGB").tobytes()

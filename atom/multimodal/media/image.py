@@ -48,30 +48,34 @@ def transparent(image: Image.Image) -> bool:
 
 
 def color_kept(rgba: Image.Image) -> bool:
-    """Whether an RGBA image keeps a color (not all zero) under its fully
-    transparent pixels; most tools save zero there. Read a tile of at most
-    a megapixel at a time, so no full-size copy is made."""
+    """Whether an RGBA image keeps its color under its transparency: true
+    unless it has fully transparent pixels and every one is zero (gone), as
+    most tools save them. Read a tile of at most a megapixel at a time, so
+    no full-size copy is made."""
     import numpy as np
 
     width, height = rgba.size
     wide = min(width, 1 << 20)
     tall = max(1, (1 << 20) // wide)
+    clear = False
     for top in range(0, height, tall):
         for left in range(0, width, wide):
             box = (left, top, min(left + wide, width), min(top + tall, height))
             tile = np.asarray(rgba.crop(box))
-            if tile[..., :3][tile[..., 3] == 0].any():
+            gone = tile[..., 3] == 0
+            if tile[..., :3][gone].any():
                 return True
-    return False
+            clear = clear or bool(gone.any())
+    return not clear
 
 
 def over_white(image: Image.Image) -> Image.Image:
     """``image`` in RGB for a processor that would otherwise drop the alpha
     (HF's ``convert_to_rgb`` at transformers 5.16 is a plain
     ``convert("RGB")``, as is DeepSeek-V4.1's reference). Where the color
-    under its fully transparent pixels is gone (all zero, as most tools save
-    it), its transparency goes over white: dropping the alpha would show
-    black there. Where that color was kept, the alpha is dropped, as the
+    under its fully transparent pixels is gone (it has some, all zero, as
+    most tools save them), its transparency goes over white: dropping the
+    alpha would show black there. Otherwise the alpha is dropped, as the
     references do. An image scaled down for such a processor comes through
     here before it is scaled (``images._decode``): scaling can leave a color
     under a pixel it makes fully transparent. A transparent color counts
