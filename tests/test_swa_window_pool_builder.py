@@ -34,9 +34,11 @@ with atom_without_aiter() as load:
     aiter_attention = load("atom.model_ops.attentions.aiter_attention")
     triton_mha = load("atom.model_ops.attentions.triton_mha")
     attention_mha = load("atom.model_ops.attention_mha")
+    muse_attention = load("atom.models.muse_spark_ps11")
 Builder = aiter_attention.AiterAttentionMetadataBuilder
 TritonMHAMetadataBuilder = triton_mha.TritonMHAMetadataBuilder
 PagedAttentionImpl = attention_mha.PagedAttentionImpl
+MuseSparkPs11Attention = muse_attention.MuseSparkPs11Attention
 
 GIB = 1 << 30
 
@@ -245,7 +247,7 @@ def test_what_the_pool_declines(model, cfg, reason, caplog):
     assert not any(aiter_attention._is_swa_geometry(g) for g in builder.row_counts())
 
 
-def _muse_spark(cls=PagedAttentionImpl):
+def _muse_spark(cls=MuseSparkPs11Attention):
     """46 sliding layers of 2048 tokens and 16 full-attention ones, 16 KV heads
     of 64 (`muse_spark.py`), all on the Muse paged-attention class."""
     full = set(range(3, 62, 4)) | {61}
@@ -264,6 +266,7 @@ def _muse_spark(cls=PagedAttentionImpl):
 
 def test_a_subclass_that_follows_its_pages_gets_the_window_pool():
     assert not PagedAttentionImpl.follows_swa_window_pool
+    assert MuseSparkPs11Attention.follows_swa_window_pool
     followed = type("Follows", (PagedAttentionImpl,), {"follows_swa_window_pool": True})
     builder = _builder(
         _Model([_layer(0, window=128, cls=followed), _layer(1, window=None)])
@@ -279,12 +282,13 @@ def test_a_subclass_that_follows_its_pages_gets_the_window_pool():
 
 @pytest.mark.parametrize("kv_cache_dtype", ["bf16", "fp8"])
 def test_a_muse_spark_shaped_model_gets_a_window_pool(kv_cache_dtype):
+    cls = MuseSparkPs11Attention if kv_cache_dtype == "fp8" else PagedAttentionImpl
     config = {
         "kv_cache_dtype": kv_cache_dtype,
         "block_size": 256,
         "max_model_len": 32768,
     }
-    builder = _builder(_muse_spark(), **config)
+    builder = _builder(_muse_spark(cls), **config)
     assert builder._swa_pool_decision() == (2048, None)
     counts = builder.row_counts()
     [swa] = [g for g in counts if aiter_attention._is_swa_geometry(g)]
@@ -292,7 +296,7 @@ def test_a_muse_spark_shaped_model_gets_a_window_pool(kv_cache_dtype):
     [full] = [g for g in counts if not aiter_attention._is_swa_geometry(g)]
     assert (full.num_kv_heads, full.head_dim, counts[full]) == (16, 64, 16)
     [paged, window] = builder.sub_pool_specs()
-    off = _builder(_muse_spark(), swa_window_kv_pool=False, **config)
+    off = _builder(_muse_spark(cls), swa_window_kv_pool=False, **config)
     # 62 layers of a block become 16: the same budget buys 3.9x the blocks
     assert page_entry_bytes(off.sub_pool_specs()) == pytest.approx(
         62 / 16 * page_entry_bytes([paged])

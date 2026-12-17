@@ -25,6 +25,7 @@ out below:
 * Logits are an fp32 lm_head times ``output_multiplier``, then a tanh softcap.
 """
 
+import logging
 from typing import ClassVar
 
 import torch
@@ -58,6 +59,7 @@ from atom.models.muse_spark_math import (
     post_expert_combine,
     residual_gate_coeffs,
 )
+from atom.models.muse_spark_ps11 import MuseSparkPs11Attention, use_muse_ps11
 from atom.models.utils import IntermediateTensors, make_layers, maybe_prefix
 from atom.utils import envs
 from atom.utils.decorators import support_torch_compile
@@ -261,6 +263,33 @@ class MuseSparkAttention(nn.Module):
             else None
         )
         sliding = config.layer_types[layer_num] == "sliding_attention"
+        has_rope_tables = (
+            self.rotary_emb is not None
+            and hasattr(self.rotary_emb, "cos_cache")
+            and hasattr(self.rotary_emb, "sin_cache")
+            and self.rotary_emb.cos_cache.dtype == torch.bfloat16
+        )
+        # `--kv-cache-dtype fp8` on gfx1250: the PS11 FP8 cache. The impl takes
+        # the [q | k | v | gate] projection and returns the gated output.
+        self.use_ps11 = use_muse_ps11(atom_config)
+        if self.use_ps11 and not (
+            self.head_dim == 64
+            and atom_config.torch_dtype == torch.bfloat16
+            and atom_config.sequence_parallel_size == 1
+            and (self.rotary_emb is None or has_rope_tables)
+        ):
+            raise ValueError(
+                "Muse Spark's FP8 KV (PS11) needs head_dim 64, BF16 activations, "
+                "BF16 RoPE tables and no sequence parallelism"
+            )
+        attention_kwargs = {}
+        if self.use_ps11:
+            attention_kwargs = {
+                "impl_cls": MuseSparkPs11Attention,
+                "rotary_emb": self.rotary_emb,
+                "muse_q_scale": self.qk_scale,
+                "muse_norm_eps": self.norm_eps,
+            }
         self.attn = Attention(
             self.num_heads,
             self.head_dim,
@@ -269,8 +298,8 @@ class MuseSparkAttention(nn.Module):
             kv_cache_dtype=atom_config.kv_cache_dtype,
             layer_num=layer_num,
             per_layer_sliding_window=config.sliding_window if sliding else None,
-            rotary_emb=None,
             prefix=f"{prefix}.attn",
+            **attention_kwargs,
         )
 
     def process_weights_after_loading(self) -> None:
@@ -316,6 +345,15 @@ class MuseSparkAttention(nn.Module):
             gate = self.gate_proj(x)
         q, k, v = torch.split(qkv, [self.q_size, self.kv_size, self.kv_size], dim=-1)
         dtype = x.dtype
+        if self.use_ps11:
+            # Norms, scale, RoPE, FP8 cache write and the output gate all run in
+            # the attention (`MuseSparkPs11Attention`).
+            qkvg = (
+                projected
+                if self.qkvg_weight is not None
+                else torch.cat((qkv, gate), dim=-1)
+            )
+            return self.o_proj(self.attn(q, k, v, positions, qkv=qkvg))
         q = (self._head_rms(q).to(dtype) * self.qk_scale).contiguous()
         k = self._head_rms(k).to(dtype).contiguous()
         if self.rotary_emb is not None:
@@ -459,6 +497,28 @@ class MuseSparkTextModel(nn.Module):
         self.norm = MuseRMSNorm(
             config.hidden_size, config.rms_norm_eps, gain_center=0.0
         )
+
+        ps11 = [
+            layer.self_attn.attn.impl
+            for layer in self.layers[self.start_layer : self.end_layer]
+            if layer.self_attn.use_ps11
+        ]
+        if ps11:
+            from atom.models.muse_spark_ps11 import ps11_paged_prefill
+
+            sliding = sum(impl.ps11_window >= 0 for impl in ps11)
+            logging.getLogger(__name__).info(
+                "Muse PS11 FP8 attention: %d full + %d sliding layers, block %d, "
+                "prefill %s",
+                len(ps11) - sliding,
+                sliding,
+                atom_config.kv_cache_block_size,
+                (
+                    "paged fmha_fwd_mxfp8_asm"
+                    if ps11_paged_prefill()
+                    else "gather + FlyDSL a8w8"
+                ),
+            )
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
