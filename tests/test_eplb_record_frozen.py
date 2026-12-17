@@ -78,27 +78,53 @@ def test_on_again_starts_from_a_zero_pass():
     assert m.dump_global_physical_load().tolist() == [[0, 1]]
 
 
-def test_route_tables_carry_the_flag(monkeypatch):
-    m = _monitor()
-    meta = types.SimpleNamespace(
+class _Layer(types.SimpleNamespace):
+    """A MoE layer stand-in hashing by identity, as an nn.Module does (EPLB
+    keys its placements by the module)."""
+
+    __hash__ = object.__hash__
+
+
+def _placement(monitor, label=""):
+    p = eplb.ExpertPlacement(monitor, policy=None, label=label)
+    p.meta = types.SimpleNamespace(
         logical_to_rank_dispatch_physical_map=torch.zeros(1, 2, dtype=torch.int32),
         logical_to_physical_map=torch.zeros(1, 2, 1, dtype=torch.int32),
         logical_replica_count=torch.ones(1, 2, dtype=torch.int32),
         num_physical_experts=2,
     )
-    cfg = types.SimpleNamespace(
-        eplb_enable=True, eplb_config=types.SimpleNamespace(load_window_size=2)
-    )
-    monkeypatch.setattr(eplb, "get_live_expert_location_metadata", lambda: meta)
-    monkeypatch.setattr(eplb, "get_current_atom_config", lambda: cfg)
-    monkeypatch.setattr(eplb, "get_expert_load_monitor", lambda **_: m)
-    layer = types.SimpleNamespace(layer_id=0)
+    return p
+
+
+def test_route_tables_carry_the_flag(monkeypatch):
+    m = _monitor()
+    layer = _Layer(layer_id=0)
+    monkeypatch.setattr(eplb, "_PLACED_LAYERS", {layer: _placement(m)})
     tables = eplb.eplb_route_tables(layer, torch.device("cpu"))
     assert tables.load is not None
     # The fixed-address flag itself, so captured graphs follow set_recording.
     assert tables.record_on is m.record_flag()
+    assert tables.recording
     m.set_recording(False)
     assert tables.record_on.tolist() == [0]
+    # The host snapshot is the state when the tables were read.
+    assert not eplb.eplb_route_tables(layer, torch.device("cpu")).recording
+
+
+def test_route_tables_read_their_own_placements_flag(monkeypatch):
+    """A drafter's layers (eplb_config.include_draft_layers) record into
+    their own placement's window: their tables carry that window's flag."""
+    target, draft = _monitor(), _monitor()
+    t_layer, d_layer = _Layer(layer_id=0), _Layer(layer_id=0)
+    monkeypatch.setattr(
+        eplb,
+        "_PLACED_LAYERS",
+        {t_layer: _placement(target), d_layer: _placement(draft, "draft ")},
+    )
+    cpu = torch.device("cpu")
+    assert eplb.eplb_route_tables(t_layer, cpu).record_on is target.record_flag()
+    assert eplb.eplb_route_tables(d_layer, cpu).record_on is draft.record_flag()
+    assert eplb.eplb_route_tables(_Layer(layer_id=0), cpu) is None
 
 
 def _manager(monitor):
@@ -113,7 +139,7 @@ def _manager(monitor):
     mgr._ep_group = object()
     mgr.policy.plan = lambda monitor, ctx: types.SimpleNamespace(layer_ids=[0])
 
-    def _migrate(plan):
+    def _migrate(plan, placement=None):
         return
         yield  # pragma: no cover
 
@@ -166,3 +192,50 @@ def test_start_again_switches_recording_on(monkeypatch):
     mgr._start_again()
     assert not mgr.rebalancing_stopped
     assert m.recording and m.record_flag().tolist() == [1]
+
+
+def _two_placements():
+    """A manager with a target and a draft placement, each on its own window
+    (as `_draft_placement` builds it)."""
+    m = _monitor()
+    mgr = _manager(m)
+    draft = _placement(_monitor(), "draft ")
+    draft.policy = types.SimpleNamespace(
+        stop=lambda monitor: None, start=lambda monitor, meta: None
+    )
+    mgr.placements.append(draft)
+    return mgr, mgr.target, draft
+
+
+def test_a_stopped_placement_stops_only_its_own_record():
+    mgr, target, draft = _two_placements()
+    mgr._stop_placement(draft, "no swap gains")
+    assert not draft.monitor.recording
+    assert draft.monitor.record_flag().tolist() == [0]
+    # The target still places: its routes keep recording.
+    assert target.monitor.recording and not mgr.rebalancing_stopped
+
+
+def test_stopping_the_schedule_stops_every_record():
+    mgr, target, draft = _two_placements()
+    mgr._stop_rebalancing("ATOM_EPLB_MAX_REBALANCES=1 reached")
+    assert mgr.rebalancing_stopped
+    assert not target.monitor.recording and not draft.monitor.recording
+
+
+def test_the_last_placement_to_stop_stops_the_schedule():
+    mgr, target, draft = _two_placements()
+    mgr._stop_placement(draft, "no swap gains")
+    mgr._stop_placement(target, "no swap gains")
+    assert mgr.rebalancing_stopped
+    assert not target.monitor.recording and not draft.monitor.recording
+
+
+def test_start_again_switches_every_record_on():
+    mgr, target, draft = _two_placements()
+    mgr.policy.start = lambda monitor, live: None
+    mgr._disarm = lambda: None
+    mgr._stop_rebalancing("ATOM_EPLB_MAX_REBALANCES=1 reached")
+    mgr._start_again()
+    assert target.monitor.recording and draft.monitor.recording
+    assert draft.monitor.record_flag().tolist() == [1]
