@@ -31,8 +31,10 @@ use crate::core::placement::backend::BackendAdapter;
 use crate::core::placement::PlacementPlan;
 use crate::core::{Worker, WorkerLoadGuard, WorkerRegistry};
 use crate::observability::events::{Event, RequestPDSentEvent};
+use crate::observability::metrics::metrics_labels;
+use crate::observability::route_trace;
 use crate::routers::grpc::engine::worker_client_cache::{get_grpc_client_from_worker, GrpcClient};
-use crate::routers::grpc::engine::DispatchContext;
+use crate::routers::grpc::engine::{DispatchContext, Reconciling};
 use crate::routers::prepare::generation_payload::GenerationPayload;
 use crate::routers::token_handle::engine_error::EngineError;
 use crate::routers::token_handle::token_chunk::TokenChunk;
@@ -179,11 +181,15 @@ impl AtomPairs {
             .inspect_err(|e| {
                 error!(prefill = prefill.url(), decode = decode.url(), error = %e, "ATOM P/D failed")
             })?;
-        Ok(TokenHandle::new(DecodeStream {
+        let answer = DecodeStream {
             stream: opened.stream,
             prefill_end: opened.prefill_end,
             _load: decode_load,
-        }))
+        };
+        // The pair's answer is D's, and the cached tokens it reports are what P reused
+        // of the prompt, as over HTTP.
+        let pool = metrics_labels::WORKER_PREFILL;
+        Ok(TokenHandle::new(Reconciling::of(pool, answer)))
     }
 
     async fn run(
@@ -294,7 +300,8 @@ fn base_url(worker: &Arc<dyn Worker>) -> String {
     worker.base_url().trim_end_matches('/').to_string()
 }
 
-async fn atom_client(worker: &Arc<dyn Worker>) -> Option<AtomClient> {
+/// `worker`'s own client to its ATOM instance, connected on first use.
+pub(crate) async fn atom_client(worker: &Arc<dyn Worker>) -> Option<AtomClient> {
     match get_grpc_client_from_worker(worker).await {
         Ok(GrpcClient::Atom(client)) => Some(client),
         _ => None,
@@ -420,6 +427,9 @@ async fn start_prefill(
     client: &AtomClient,
     request: GenerateRequest,
 ) -> Result<PrefillAnswer, EngineError> {
+    // P's request goes out, to the rank the mapping gave it: counted, and logged for a
+    // sampled request, as the HTTP P/D router does before it sends.
+    route_trace::record_dispatch(metrics_labels::WORKER_PREFILL, prefill);
     let mut stream = calls
         .start(prefill, client, request)
         .await
@@ -478,6 +488,8 @@ async fn open_decode(
     request: GenerateRequest,
 ) -> Result<AtomStream, EngineError> {
     let streamed = request.stream;
+    // D's request goes out: a decode never sent, its prefill having failed, is not counted.
+    route_trace::record_dispatch(metrics_labels::WORKER_DECODE, decode);
     let opened = match calls.start(decode, client, request).await {
         Ok(responses) => AtomStream::start(responses, streamed).await,
         Err(e) => Err(e),

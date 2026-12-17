@@ -226,7 +226,8 @@ class QueryRows:
             replace(self.index, group_indices={}, a8w4_indptrs={}, window_rows=None),
             a8w4=a8w4,
         )
-        return prefix, pptr[self.ptr_rows], extend, eptr[self.ptr_rows]
+        pptr, eptr = _gather_rows(self.ptr_rows, pptr, eptr)
+        return prefix, pptr, extend, eptr
 
 
 @dataclass(frozen=True)
