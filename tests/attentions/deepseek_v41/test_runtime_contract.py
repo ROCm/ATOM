@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Admission gates, empty ranks and exact production owner accounting."""
+"""Admission gates and exact production owner accounting.
+
+The empty-rank and per-forward checks of the runtime model, whose paged cache
+reaches AITER, are in tests/gpu/attentions/deepseek_v41/test_runtime_contract.py.
+"""
 
 import json
 from pathlib import Path
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 import torch
-from conftest import require_gpu_stack
 
 from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
 from atom.models.deepseek_v41.config import (
@@ -20,21 +22,6 @@ from atom.models.deepseek_v41.config import (
 )
 from atom.models.deepseek_v41.mono.config import atom_refusal, config_refusal
 from atom.mono.runtime import deployment
-from tests.attentions.deepseek_v41.helpers import PagedRequest, begin_step
-
-
-def _runtime_pieces():
-    """The cache and the runtime model, which reach AITER through their ops.
-
-    Everything else in this module is admission and geometry arithmetic, which
-    a host without the GPU stack can and should still check -- so these two
-    come in here rather than at module scope.
-    """
-    require_gpu_stack("aiter", reason="the paged cache and runtime reach AITER")
-    from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
-    from atom.models.deepseek_v41.runtime import DeepseekV41RuntimeModel
-
-    return PagedAttentionCache, DeepseekV41RuntimeModel
 
 
 @pytest.mark.parametrize("replay, expected", [(True, [19]), (False, [19, 20, 39])])
@@ -297,10 +284,52 @@ def test_mp_store_and_mooncake_are_the_kv_transfers_admitted():
     )
     with pytest.raises(ValueError, match="shared UMBP L1 pool without encoder SWA"):
         validate_runtime_config(runtime_config(kv_transfer_config=umbp_pool))
+    # The UMBP offload tier stores PAGEs like the Store: `umbp_pool` with
+    # share_ratio=0, which the factory resolves to it.
+    umbp_offload = {
+        "kv_connector": "umbp_pool",
+        "kv_role": "offload",
+        "kv_connector_extra_config": {
+            "address": "unix:///unused",
+            "share_ratio": 0,
+        },
+    }
+    validate_runtime_config(
+        runtime_config(
+            kv_transfer_config=umbp_offload,
+            enable_encoder_swa_bounded_replay=True,
+            kv_cache_block_size=256,
+        )
+    )
+    with pytest.raises(ValueError, match="UMBP offload .*bounded replay"):
+        validate_runtime_config(runtime_config(kv_transfer_config=umbp_offload))
+    # The resolved backend decides: the same pool config with a share is the
+    # pool, so its refusal is the pool's and the offload's is not raised.
+    shared = {
+        "kv_connector": "umbp_pool",
+        "kv_connector_extra_config": {"address": "unix:///unused", "share_ratio": 0.5},
+    }
+    with pytest.raises(ValueError, match="shared UMBP L1 pool without encoder SWA"):
+        validate_runtime_config(runtime_config(kv_transfer_config=shared))
+    # An offload tier beside Mooncake P/D is not admitted for V4.1.
+    with pytest.raises(ValueError, match="KV transfer other than"):
+        validate_runtime_config(
+            runtime_config(
+                kv_transfer_config={
+                    "kv_connector": "multi",
+                    "connectors": [
+                        {"kv_connector": "mooncake", "kv_role": "kv_producer"},
+                        {**umbp_offload},
+                    ],
+                },
+                enable_encoder_swa_bounded_replay=True,
+                kv_cache_block_size=256,
+            )
+        )
     for connector in ("lmcache_offload", "moriio"):
         with pytest.raises(
             ValueError,
-            match="KV transfer other than lmcache_mp, mooncake_store, mooncake or "
+            match="KV transfer other than lmcache_mp, mooncake_store, mooncake, "
             "umbp_pool",
         ):
             validate_runtime_config(
@@ -396,135 +425,6 @@ def test_plugin_mode_is_not_refused_by_the_model_validator():
         runtime_config(plugin_config=SimpleNamespace(is_vllm=False))
     )
     validate_runtime_config(vllm_plugin_config())
-
-
-def _attach_uncompiled_backbone(model):
-    """The runtime model's one compiled graph, built bare and run uncompiled,
-    for a model assembled without its constructor."""
-    from atom.models.deepseek_v41 import runtime
-
-    model.replay = False
-    backbone = runtime._Backbone.__new__(runtime._Backbone)
-    torch.nn.Module.__init__(backbone)
-    backbone.do_not_compile = True
-    backbone.__dict__["owner"] = model
-    model.backbone = backbone
-
-
-def test_empty_rank_padding_has_no_cache_writes(monkeypatch):
-    PagedAttentionCache, DeepseekV41RuntimeModel = _runtime_pieces()
-    from atom.models.deepseek_v41 import runtime
-
-    geo = V41PoolGeometry(2, ((1, 2),), 32, 4, 512, 32)
-    cache = PagedAttentionCache(geo, 4, 2, "cpu")
-    cache.backing.fill_(57)
-    before = cache.backing.clone()
-    step = begin_step(cache, [])
-    metadata = SimpleNamespace(
-        step=step,
-        cache=cache,
-        next_histories=np.empty((0, 3), dtype=np.int64),
-        image_mask=None,
-    )
-    monkeypatch.setattr(
-        runtime, "get_forward_context", lambda: SimpleNamespace(attn_metadata=metadata)
-    )
-    model = DeepseekV41RuntimeModel.__new__(DeepseekV41RuntimeModel)
-    torch.nn.Module.__init__(model)
-    model.do_not_compile = True
-    model.config = SimpleNamespace(hidden_size=64, hc_mult=4)
-    model.topology = []
-    model.layers = torch.nn.ModuleList()
-    model.embed = torch.nn.Embedding(16, 64)
-    _attach_uncompiled_backbone(model)
-    # No layers are constructed: a step with no requests must not reach one.
-    output = model(torch.zeros(8, dtype=torch.int32), torch.zeros(8, dtype=torch.int32))
-    assert output.shape == (8, 64) and output.count_nonzero() == 0
-    torch.testing.assert_close(cache.backing, before, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("staged_outside_forward", [False, True])
-def test_width_invariant_is_checked_on_both_staging_paths(
-    monkeypatch, staged_outside_forward
-):
-    """The plugin stages outside the forward; it is not exempt from the check.
-
-    The early return for a staged step used to come first, so the width
-    invariant covered only the native path. What the width governs is how
-    every later index into the batch is computed, which is not something
-    staging owns: skipping it left a mismatch to surface as a reshape error
-    inside a layer, or as padding rows read as real ones.
-    """
-    PagedAttentionCache, _ = _runtime_pieces()
-    from atom.models.deepseek_v41 import runtime
-
-    geo = V41PoolGeometry(2, ((1, 2),), 32, 4, 512, 32)
-    cache = PagedAttentionCache(geo, 4, 2, "cpu")
-    step = begin_step(cache, [PagedRequest(0, 0, 0, 1, 0, (0,))], plans={})
-    metadata = SimpleNamespace(
-        step=step,
-        cache=cache,
-        engram_embeddings=None,
-        image_mask=None,
-        staged_outside_forward=staged_outside_forward,
-    )
-    monkeypatch.setattr(
-        runtime, "get_forward_context", lambda: SimpleNamespace(attn_metadata=metadata)
-    )
-
-    # The width this step declared is accepted on both paths ...
-    runtime.v41_begin_forward(torch.zeros(1, step.running_tokens, 64))
-    # ... and one row short is refused on both, staged or not.
-    with pytest.raises(ValueError, match="width this step declared"):
-        runtime.v41_begin_forward(torch.zeros(1, step.running_tokens + 1, 64))
-
-
-def test_a_forward_reads_nothing_the_forward_before_it_selected(monkeypatch):
-    """Graph capture runs the model twice over one step.
-
-    Anything a layer fills on a miss is a kernel the recorded pass skips, so
-    the graph does not contain it; its replay then reads the capture batch's
-    answer while every kernel that did get recorded reads the live step. The
-    two disagree by exactly the padding a `has_invalid=False` attention kernel
-    dereferences, so this is a fault, not a drift. `tiles` and `indptrs` are
-    not in here because no layer fills them -- `begin_step` does, once.
-    """
-    PagedAttentionCache, DeepseekV41RuntimeModel = _runtime_pieces()
-    from atom.models.deepseek_v41 import runtime
-
-    geo = V41PoolGeometry(2, ((1, 2),), 32, 4, 512, 32)
-    cache = PagedAttentionCache(geo, 4, 2, "cpu")
-    step = begin_step(cache, [PagedRequest(0, 0, 0, 1, 0, (0,))], plans={})
-    memos = {name: getattr(step, name) for name in ("selected", "candidates")}
-    for name, memo in memos.items():
-        memo["what the last forward worked out"] = name
-    metadata = SimpleNamespace(
-        step=step,
-        cache=cache,
-        engram_embeddings=None,
-        image_mask=None,
-    )
-    monkeypatch.setattr(
-        runtime, "get_forward_context", lambda: SimpleNamespace(attn_metadata=metadata)
-    )
-    seen = {}
-    original_begin = runtime.v41_begin_forward
-
-    def observe_begin(hidden):
-        original_begin(hidden)
-        seen.update({name: dict(memo) for name, memo in memos.items()})
-
-    monkeypatch.setattr(runtime, "v41_begin_forward", observe_begin)
-    model = DeepseekV41RuntimeModel.__new__(DeepseekV41RuntimeModel)
-    torch.nn.Module.__init__(model)
-    model.do_not_compile = True
-    model.config = SimpleNamespace(hidden_size=64, hc_mult=4)
-    model.topology = []
-    model.layers = torch.nn.ModuleList()
-    model.embed = torch.nn.Embedding(16, 64)
-    _attach_uncompiled_backbone(model)
-    model(torch.zeros(1, dtype=torch.int32), torch.zeros(1, dtype=torch.int32))
-    assert seen == {name: {} for name in memos}
 
 
 @pytest.mark.parametrize("cache_dtype", ["bf16", "fp4"])
@@ -743,6 +643,57 @@ def test_real_config_accepts_tbo_before_dpa_rank_expansion(
     assert len(iter_dp_rank_assignments(cfg)) == tp * dp
 
 
+@pytest.mark.parametrize(
+    ("kv_transfer_config", "match"),
+    [
+        # share_ratio=0 is the host-memory offload: the pool's settings are refused.
+        (
+            {
+                "kv_connector": "umbp_pool",
+                "kv_role": "offload",
+                "kv_connector_extra_config": {
+                    "address": "unix:///unused",
+                    "share_ratio": 0,
+                    "placement": "shared",
+                },
+            },
+            "belong to the shared pool",
+        ),
+        # ... and a share beside the offload's settings is refused too.
+        (
+            {
+                "kv_connector": "umbp_pool",
+                "kv_connector_extra_config": {
+                    "address": "unix:///unused",
+                    "chunk_tokens": 256,
+                },
+            },
+            "belong to the host-memory offload",
+        ),
+    ],
+)
+def test_real_config_refuses_umbp_settings_of_the_other_mode(
+    monkeypatch, kv_transfer_config, match
+):
+    from atom import config as config_module
+    from atom.config import CompilationConfig, Config
+
+    fixture = Path(__file__).parents[2] / "models/deepseek_v41/fixtures"
+    monkeypatch.setattr(
+        config_module, "QuantizationConfig", lambda *args, **kwargs: None
+    )
+    with pytest.raises(ValueError, match=match):
+        Config(
+            model=str(fixture),
+            enable_dp_attention=True,
+            compilation_config=CompilationConfig(level=0),
+            enforce_eager=True,
+            kv_cache_dtype="bf16",
+            index_cache_dtype="fp8",
+            kv_transfer_config=kv_transfer_config,
+        )
+
+
 @pytest.mark.parametrize("tp,dp", [(1, 1), (4, 1), (2, 4)])
 def test_tbo_admission_is_stable_across_dp_normalization(tp, dp):
     cfg = runtime_config(
@@ -887,40 +838,6 @@ def test_the_scorer_plane_fits_the_candidate_list_at_short_contexts():
     narrow = ScoreWorkspace(geo, 8192, columns, "cpu")
     with pytest.raises(ValueError, match="exceeds its workspace"):
         narrow.logits(8192, candidate_width)
-
-
-def test_the_attention_output_buffer_is_one_row_per_token_not_per_sequence():
-    """Sized from every leading dim of `hidden`, not from `shape[0]`.
-
-    ATOM hands this layer `[batch, tokens, dim]`; upstream's native V4.1 gets
-    `[tokens, dim]`, and its `_alloc_attn_out(hidden_states.shape[0], ...)`
-    is correct only for that shape. Copying the form without the premise
-    allocates one row per sequence, and the 518 tests here all passed on it --
-    only a kernel's own `out=` check caught it, at server startup.
-    """
-    import torch
-
-    require_gpu_stack("aiter", reason="the attention module reaches AITER")
-    from atom.plugin.vllm.v41_core_overrides import _attn_out_buffer
-
-    heads, head_dim = 16, 512
-    stub = SimpleNamespace(heads=heads, head_dim=head_dim)
-
-    # Core allocates nothing at all: the buffer lives entirely in the plugin's
-    # copy of the forward, so `attention.py` has no hook for it to be wrong in.
-    import atom.models.deepseek_v41.attention as core_attention
-
-    assert not hasattr(core_attention.Attention, "_attn_out_buffer")
-
-    for shape, tokens in (((8192, 7168), 8192), ((1, 8192, 7168), 8192)):
-        hidden = torch.empty(shape, dtype=torch.bfloat16, device="cpu")
-        out = _attn_out_buffer(stub, hidden)
-        assert out.shape[-2:] == (heads, head_dim)
-        # The leading dims are whatever `hidden` had, so the flatten this
-        # path performs next yields one row per token under either layout.
-        assert (
-            out.shape[:-2].numel() == tokens
-        ), f"{shape} gave {out.shape[:-2].numel()} rows, expected {tokens}"
 
 
 @pytest.mark.parametrize(

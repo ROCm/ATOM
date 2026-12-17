@@ -12,7 +12,7 @@ import torch
 from torch import Tensor
 
 from atomrl.algorithms.base_algorithm import BaseAlgorithm
-from atomrl.algorithms.loss_functions import asymmetric_clip_loss, kl_penalty
+from atomrl.algorithms.loss_functions import asymmetric_clip_loss, reference_kl_penalty
 from atomrl.core.protocol import DataProto
 from atomrl.core.registry import ALGORITHM_REGISTRY
 from atomrl.core.types import AlgorithmName
@@ -88,11 +88,20 @@ class GRPOAlgorithm(BaseAlgorithm):
         loss = pg
         metrics: dict[str, Any] = {"loss_pg": float(pg.detach().cpu())}
 
-        kl_c = self._config.algorithm.grpo.kl_coeff
-        if kl_c > 0.0 and "ref_log_probs" in batch.tensors:
-            kl = kl_penalty(logp, batch.tensors["ref_log_probs"], mask=mask)
-            loss = loss + kl_c * kl
-            metrics["kl"] = float(kl.detach().cpu())
+        ref_kl = reference_kl_penalty(
+            self._config.algorithm.name,
+            self._kl_settings,
+            logp,
+            batch.tensors.get("ref_log_probs"),
+            mask=mask,
+            loss_agg_mode=loss_agg_mode,
+            dp_size=dp_size,
+            batch_num_tokens=batch_num_tokens,
+            global_batch_size=global_batch_size,
+        )
+        if ref_kl is not None:
+            loss = loss + ref_kl.coeff * ref_kl.value
+            metrics["kl"] = float(ref_kl.value.detach().cpu())
 
         metrics["loss_total"] = float(loss.detach().cpu())
         return loss, metrics

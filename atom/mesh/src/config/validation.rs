@@ -1,5 +1,5 @@
 use super::*;
-use crate::core::ConnectionMode;
+use crate::core::{ConnectionMode, WorkerType};
 
 /// Configuration validator
 pub(crate) struct ConfigValidator;
@@ -135,6 +135,7 @@ impl ConfigValidator {
         Self::validate_mode(&config.mode)?;
         Self::validate_encode(config)?;
         Self::validate_policy(&config.policy)?;
+        config.session_affinity.validate()?;
         Self::validate_server_settings(config)?;
 
         if let Some(metrics) = &config.metrics {
@@ -235,7 +236,7 @@ impl ConfigValidator {
 
     fn validate_policy(policy: &PolicyConfig) -> ConfigResult<()> {
         match policy {
-            PolicyConfig::Random | PolicyConfig::RoundRobin => {}
+            PolicyConfig::Random | PolicyConfig::RoundRobin | PolicyConfig::LeastLoad { .. } => {}
             PolicyConfig::DpSticky {
                 rebalance_factor: Some(factor),
                 ..
@@ -518,6 +519,35 @@ impl ConfigValidator {
     }
 
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
+        if !config.dp_aware_pools.is_empty() {
+            if !config.dp_aware {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "--dp-aware-pools names the pools --dp-aware addresses by rank: \
+                             set --dp-aware"
+                        .to_string(),
+                });
+            }
+            if let Some(error) =
+                (config.dp_aware_pools.iter()).find_map(|pool| pool.parse::<WorkerType>().err())
+            {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: format!("--dp-aware-pools: {error}"),
+                });
+            }
+            let pd_ranks = config.addresses_dp_ranks(&WorkerType::Decode)
+                && config.addresses_dp_ranks(&WorkerType::Prefill {
+                    bootstrap_port: None,
+                });
+            // Only a P/D planner pairs a prefill with a decode: in regular mode the
+            // mapping policy has no effect, and is accepted as it is without the pools.
+            if config.mode.is_pd_mode() && config.prefill_on_decode_rank() && !pd_ranks {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "--atom-pd-rank-mapping-policy idx2idx maps a prefill rank to a \
+                             decode rank: --dp-aware-pools must name prefill and decode"
+                        .to_string(),
+                });
+            }
+        }
         if config.vllm_kv_connector == VllmKvConnector::MoriioWrite {
             Self::validate_moriio_write_peers(config)?;
         } else if !config.vllm_moriio_peers.is_empty() {
@@ -576,13 +606,32 @@ impl ConfigValidator {
                     }
                 }
 
-                // Decode has no prefill charge, so agentic would pin long sessions to it.
-                if let PolicyConfig::Agentic { .. } = config.mode.get_decode_policy(&config.policy)
-                {
+                // Encode is checked only when configured, so `--policy least_load
+                // --prefill-policy <other>` still runs without encode workers.
+                let encode_in_use = !encode.urls.is_empty() || encode.policy.is_some();
+                for (pool, policy) in [
+                    ("prefill", config.mode.get_prefill_policy(&config.policy)),
+                    ("decode", config.mode.get_decode_policy(&config.policy)),
+                    ("encode", config.mode.get_encode_policy(&config.policy)),
+                ] {
+                    let (pools, why) = policy.pools();
+                    if (pool != "encode" || encode_in_use) && !pools.contains(&pool) {
+                        return Err(ConfigError::IncompatibleConfig {
+                            reason: format!(
+                                "{} {why}; set --{pool}-policy to another policy",
+                                policy.name()
+                            ),
+                        });
+                    }
+                }
+            } else {
+                let (pools, why) = config.policy.pools();
+                if !pools.contains(&"regular") {
                     return Err(ConfigError::IncompatibleConfig {
-                        reason:
-                            "agentic places prefill only; set --decode-policy to another policy"
-                                .to_string(),
+                        reason: format!(
+                            "{} {why}; a regular router cannot use it",
+                            config.policy.name()
+                        ),
                     });
                 }
             }
@@ -987,6 +1036,74 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_dp_aware_pools() {
+        let pd = || RoutingMode::PrefillDecode {
+            prefill_urls: vec![("http://p:8000".into(), None)],
+            decode_urls: vec!["http://d:8000".into()],
+            prefill_policy: None,
+            decode_policy: None,
+            encode: Default::default(),
+        };
+        let validate = |dp_aware, pools: &[&str], mapping| {
+            let config = RouterConfig {
+                mode: pd(),
+                dp_aware,
+                dp_aware_pools: pools.iter().map(|pool| pool.to_string()).collect(),
+                backend: BackendType::Atom,
+                atom_pd_rank_mapping_policy: mapping,
+                ..Default::default()
+            };
+            ConfigValidator::validate_compatibility(&config).map_err(|error| error.to_string())
+        };
+        let (none, idx2idx) = (
+            AtomPdRankMappingPolicy::None,
+            AtomPdRankMappingPolicy::Idx2Idx,
+        );
+        assert!(validate(false, &[], idx2idx).is_ok());
+        assert!(validate(true, &[], idx2idx).is_ok());
+        assert!(validate(true, &["prefill"], none).is_ok());
+        assert!(validate(true, &["decode", "prefill"], idx2idx).is_ok());
+        // A config that does not come through the CLI is held to the same.
+        let error = validate(false, &["prefill"], none).unwrap_err();
+        assert!(error.contains("set --dp-aware"), "{error}");
+        let error = validate(true, &["ranks"], none).unwrap_err();
+        assert!(error.contains("unknown worker type 'ranks'"), "{error}");
+        for pools in [&["prefill"][..], &["decode", "encode"]] {
+            let error = validate(true, pools, idx2idx).unwrap_err();
+            assert!(error.contains("must name prefill and decode"), "{error}");
+        }
+        // Each router's own planner decides whether ranks are mapped: over HTTP only the
+        // ATOM backend's, over gRPC every backend's, as gRPC detects the runtime.
+        let other_backend = |connection_mode, pools: &[&str]| {
+            let config = RouterConfig {
+                mode: pd(),
+                dp_aware: true,
+                dp_aware_pools: pools.iter().map(|pool| pool.to_string()).collect(),
+                connection_mode,
+                atom_pd_rank_mapping_policy: idx2idx,
+                ..Default::default()
+            };
+            assert!(!matches!(config.backend, BackendType::Atom));
+            ConfigValidator::validate_compatibility(&config).map_err(|error| error.to_string())
+        };
+        let grpc = ConnectionMode::Grpc { port: None };
+        assert!(other_backend(ConnectionMode::Http, &["prefill"]).is_ok());
+        assert!(other_backend(grpc.clone(), &["decode", "prefill"]).is_ok());
+        let error = other_backend(grpc, &["prefill"]).unwrap_err();
+        assert!(error.contains("must name prefill and decode"), "{error}");
+        // Regular mode pairs nothing, so the mapping policy is not held to the pools there.
+        let regular = RouterConfig {
+            dp_aware: true,
+            dp_aware_pools: vec!["regular".to_string()],
+            backend: BackendType::Atom,
+            atom_pd_rank_mapping_policy: idx2idx,
+            ..Default::default()
+        };
+        assert!(!regular.mode.is_pd_mode() && regular.prefill_on_decode_rank());
+        assert!(ConfigValidator::validate_compatibility(&regular).is_ok());
+    }
+
+    #[test]
     fn test_validate_agentic_places_prefill_only() {
         let agentic = PolicyConfig::Agentic {
             request_token_equivalent: 512,
@@ -1039,6 +1156,83 @@ mod tests {
                 "{bad}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn test_validate_least_load_places_pd_decode_only() {
+        let least_load = PolicyConfig::LeastLoad {
+            request_token_equivalent: 512,
+        };
+        let regular = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec!["http://worker:8000".to_string()],
+            },
+            least_load.clone(),
+        );
+        let error = ConfigValidator::validate(&regular).unwrap_err().to_string();
+        assert!(
+            error.contains("least_load places PD decode only"),
+            "{error}"
+        );
+
+        let pd = |main: PolicyConfig, prefill, decode| {
+            ConfigValidator::validate(&RouterConfig::new(
+                RoutingMode::PrefillDecode {
+                    prefill_urls: vec![("http://prefill1:8000".to_string(), None)],
+                    decode_urls: vec!["http://decode1:8000".to_string()],
+                    prefill_policy: prefill,
+                    decode_policy: decode,
+                    encode: Default::default(),
+                },
+                main,
+            ))
+        };
+        assert!(pd(
+            PolicyConfig::Random,
+            Some(PolicyConfig::dp_sticky()),
+            Some(least_load.clone())
+        )
+        .is_ok());
+        let prefill_error = pd(PolicyConfig::Random, Some(least_load.clone()), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            prefill_error.contains("set --prefill-policy"),
+            "{prefill_error}"
+        );
+        // No encode configured: least_load as the main policy also falls back to decode.
+        assert!(pd(least_load.clone(), Some(PolicyConfig::Random), None).is_ok());
+        let fallback_error = pd(least_load.clone(), None, None).unwrap_err().to_string();
+        assert!(
+            fallback_error.contains("set --prefill-policy"),
+            "{fallback_error}"
+        );
+
+        let with_encode = |encode_policy| {
+            let mut config = RouterConfig::new(
+                RoutingMode::PrefillDecode {
+                    prefill_urls: vec![("http://prefill1:8000".to_string(), None)],
+                    decode_urls: vec!["http://decode1:8000".to_string()],
+                    prefill_policy: Some(PolicyConfig::Random),
+                    decode_policy: None,
+                    encode: EncodeConfig {
+                        urls: vec!["http://encode1:8000".to_string()],
+                        policy: encode_policy,
+                        ..Default::default()
+                    },
+                },
+                least_load.clone(),
+            );
+            // Only the atom backend's HTTP PD router sends to encode workers.
+            config.backend = BackendType::Atom;
+            ConfigValidator::validate(&config)
+        };
+        let encode_error = with_encode(None).unwrap_err().to_string();
+        assert!(
+            encode_error.contains("set --encode-policy"),
+            "{encode_error}"
+        );
+        assert!(with_encode(Some(PolicyConfig::Random)).is_ok());
     }
 
     #[test]

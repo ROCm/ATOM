@@ -15,6 +15,7 @@ from atom.model_ops.fla_ops import (
 )
 from atom.model_ops.fla_ops.replayssm import replayssm_gated_delta_rule
 from atom.model_ops.mamba_ops.causal_conv1d import (
+    _gdn_gate,
     causal_conv1d_fn,
     causal_conv1d_update,
 )
@@ -48,19 +49,17 @@ def fused_gdn_gating_kernel(
     blk_a = tl.load(a + i_b * stride_a_batch + head_off, mask=mask)
     blk_b = tl.load(b + i_b * stride_b_batch + head_off, mask=mask)
     blk_bias = tl.load(dt_bias + head_off, mask=mask)
-    # If the model is loaded in fp16, without the .float() here, A might be -inf
-    x = blk_a.to(tl.float32) + blk_bias.to(tl.float32)
-    softplus_x = tl.where(
-        beta * x <= threshold, (1 / beta) * tl.log(1 + tl.exp(beta * x)), x
-    )
-    blk_g = -tl.exp(blk_A_log.to(tl.float32)) * softplus_x
-    tl.store(g + out_off, blk_g.to(g.dtype.element_ty), mask=mask)
-    # compute beta_output = sigmoid(b)
-    blk_beta_output = tl.sigmoid(blk_b.to(tl.float32))
-    tl.store(
-        beta_output + out_off,
-        blk_beta_output.to(beta_output.dtype.element_ty),
-        mask=mask,
+    _gdn_gate(
+        g,
+        beta_output,
+        out_off,
+        mask,
+        blk_a,
+        blk_b,
+        blk_A_log,
+        blk_bias,
+        beta,
+        threshold,
     )
 
 

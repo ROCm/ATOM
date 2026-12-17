@@ -54,7 +54,12 @@ from atom.models.deepseek_v4_dspark import (
     DSparkMarkovHead,
     _DSparkInner,
 )
-from atom.models.dspark_draft import DSparkDraftModel, VocabShard, concat_row_shards
+from atom.models.dspark_draft import (
+    ConcatRows,
+    DSparkDraftModel,
+    VocabShard,
+    concat_row_shards,
+)
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.spec_decode.drafter import AuxCaptureSpec
 from atom.utils import envs
@@ -420,6 +425,14 @@ class DeepseekV41DSpark(DSparkDraftModel):
                 )
             except MonoUnsupported as why:
                 logger.warning("V4.1 DSpark: peer embedding off: %s", why)
+        self._noise_row = self.read_noise_row()
+        self._embedding_bound = True
+
+    def read_noise_row(self) -> torch.Tensor:
+        """The noise token's embedding row, read as `_bind_embedding` resolved
+        it: the peer embedding where one was bound, else a sharded table's
+        masked lookup summed over the TP group, else the table's own lookup."""
+        embed = self.embed
         ids = torch.full(
             (1,),
             self.config.dspark_noise_token_id,
@@ -430,15 +443,62 @@ class DeepseekV41DSpark(DSparkDraftModel):
             row = self._embed_peer(
                 ids, embed.weight.new_empty(1, embed.weight.shape[1])
             )
-        elif sharded:
+        elif isinstance(embed, VocabParallelEmbedding) and embed.tp_size > 1:
             row = masked_embedding(
                 ids, embed.weight, embed.vocab_start_idx, embed.vocab_end_idx
             )
             dist.all_reduce(row, group=get_tp_group().device_group)
         else:
             row = embed(ids)
-        self._noise_row = row.flatten()
-        self._embedding_bound = True
+        return row.flatten()
+
+    def built_copy(self, name: str, kind):
+        """The copy ``name`` first use made of the weights (a ``kind``), None
+        where it is not built; any other value would be left stale: an error."""
+        copy = self.__dict__.get(name)
+        if copy is None:
+            return None
+        if not isinstance(copy, kind):
+            raise TypeError(
+                f"draft.{name}: {type(copy).__name__}, not the {kind.__name__} "
+                "a write of the weights makes again; it would stay as it was"
+            )
+        return copy
+
+    def rebuild_weight_copies(self) -> list[str]:
+        """Make again, in the same memory (a captured graph reads them there),
+        the fused context KV and the stacked KV-tail norms where first use built
+        them; -> those made again. Call under inference mode (inference tensors)."""
+        done = []
+        fused = self.built_copy("_context_kv_fused", ConcatRows)
+        if fused is not None:
+            fresh = concat_row_shards([a.wkv_shard for a in self.context_layers])
+            if fresh is None:
+                raise RuntimeError(
+                    "draft._context_kv_fused: fused on first use, but "
+                    "concat_row_shards fuses nothing now"
+                )
+            fused.weight.copy_(fresh.weight)
+            fused.weight_scale.copy_(fresh.weight_scale)
+            done.append("_context_kv_fused")
+        tail = self.built_copy("_draft_kv_tail", tuple)
+        if tail is not None:
+            norms = [a.kv_norm.weight for a in self.context_layers]
+            tail[0].copy_(torch.stack(norms))
+            done.append("_draft_kv_tail")
+        return done
+
+    # The hook rewrites the draft's copies where they are, so a weight cache
+    # `load` may run it again (`post_load_refusal`).
+    post_load_in_place = True
+
+    @torch.inference_mode()
+    def post_load(self) -> None:
+        """Make again, in the same memory, what the draft made of the weights
+        on first use, and its noise row; at a load none of it is built yet."""
+        self.rebuild_weight_copies()
+        if self._noise_row is not None:
+            self._noise_row.copy_(self.read_noise_row())
 
     def target_aux_capture_spec(self, layer_ids, hidden_size, _target_layers=None):
         # Published taps (37, 38, 39) have no Engram. A block pre-hook at an
@@ -446,18 +506,27 @@ class DeepseekV41DSpark(DSparkDraftModel):
         if set(layer_ids).intersection(self.config.engram_layer_ids):
             raise ValueError("V4.1 DSpark input taps cannot precede Engram injection")
         return AuxCaptureSpec(
-            layer_ids, hidden_size, self._target_layer_input, capture="input"
+            layer_ids,
+            hidden_size,
+            self._target_layer_input,
+            capture="input",
+            writes_into=True,
         )
 
     @staticmethod
-    def _target_layer_input(inputs, block):
+    def _target_layer_input(inputs, block, out_for=None):
         # Settled, because a pre-hook runs before the fold: the block ahead of
         # this one leaves its FFN post owed, and `residual` is by definition
         # the value before it. The block still pays that post into its own pre;
         # the tap reads it with the mean (`stream_mean`), in one launch where
-        # `post_reduce_supported` holds, without writing the settled residual.
+        # `post_reduce_supported` holds, without writing the settled residual,
+        # and writes the capture's own rows when the hook offers them (`out_for`).
         state = inputs[0]
-        return state.stream_mean().reshape(-1, state.residual.shape[-1])
+        hidden = state.residual.shape[-1]
+        out = None
+        if out_for is not None:
+            out = out_for(state.residual.shape[:-2].numel())
+        return state.stream_mean(out=out).reshape(-1, hidden)
 
     def project_context(self, taps):
         """`main_norm(main_proj(concat(taps)))` as `[1, N, hidden]`."""
