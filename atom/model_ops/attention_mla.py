@@ -847,7 +847,9 @@ class MLAAttention(nn.Module):
         # main's expression (`torch.cat`, or two copies at the vLLM plugin sites).
         self._prefill_k_cat_arch = kernel_arch()
         # Set by a model whose prefill token graph records up to the attention
-        # core (`records_prefill_split`).
+        # core (`records_prefill_split`), or, on a sparse layer, replays the
+        # attention on a padded bucket's live rows (`base_attention.
+        # _attention_live_rows`).
         self.split_prefill_recording = False
         self.num_heads = num_heads
         self.head_dim = head_dim
@@ -3632,16 +3634,14 @@ class MLAAttention(nn.Module):
         )
 
     def prefill_split_supported(self) -> bool:
-        """Dense, no ``o_proj`` inside, no PCP group of more than one rank (a
-        group of one shards nothing), and the plain ``kv_b_proj`` the eager
+        """Dense, no ``o_proj`` inside, and the plain ``kv_b_proj`` the eager
         prefill uses: under ``ATOM_USE_TRITON_GEMM`` a prefill without a cached
         prefix takes the fused GEMM + split + cat instead, which the recorded
-        head would not. Kimi records no token graphs unless every MLA layer of
-        its own passes (`supports_token_graph`)."""
+        head would not. Kimi records no token graphs unless every dense MLA
+        layer of its own passes, nor under PCP (`supports_token_graph`)."""
         return (
             not self.is_sparse_mla
             and isinstance(self.o_proj, nn.Identity)
-            and not (pcp_is_enabled() and get_pcp_world_size() > 1)
             and not use_triton_gemm()
         )
 

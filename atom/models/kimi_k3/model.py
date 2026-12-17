@@ -1104,16 +1104,19 @@ class KimiFullAttention(nn.Module):
             mla_modules=mla_modules,
             prefix=prefix,
         )
-        # Prefill token graphs record the MLA head (`forward_prefill_split`);
-        # ATOM's own graphs only, a plugin's host records its own way.
-        if not is_plugin_mode():
-            self.attn.impl.split_prefill_recording = True
-
         qknorm_type, qknorm_dtype = effective_layer_quant(
             quant_config, f"{prefix}.q_b_proj"
         )
         self.qknorm_e8m0_scale = _is_e8m0_blockscale(quant_config, qknorm_type)
         self.fuse_qknorm_quant = qknorm_dtype in (dtypes.fp8, dtypes.fp4x2)
+        # Prefill token graphs record the MLA head (`forward_prefill_split`),
+        # or run a sparse layer's attention on the live rows, which cuts an
+        # unscaled query alone; ATOM's own graphs only, a plugin's host records
+        # its own way.
+        if not is_plugin_mode():
+            self.attn.impl.split_prefill_recording = not (
+                self.indexer is not None and self.fuse_qknorm_quant
+            )
         self.qknorm_dtype = qknorm_dtype if self.fuse_qknorm_quant else torch.bfloat16
         self.qknorm_quant_type_value = (
             qknorm_type.value if self.fuse_qknorm_quant else QuantType.No.value

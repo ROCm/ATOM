@@ -951,7 +951,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSV41_MONO_INDEXER": lambda: os.getenv("ATOM_DSV41_MONO_INDEXER", "1") == "1",
     # Token-bucket TR graphs for prefill (`atom/utils/region_graph.py`): the
     # comma-separated token counts to record. A prefill longer than the largest
-    # runs eagerly; empty records none. The default tops out at 3072 because
+    # runs eagerly; empty records none. Unset, a backend may record its own
+    # (`prefill_token_graph_sizes`) instead. The default tops out at 3072 because
     # the pool grows with the largest bucket (16384 costs ~10 GB per GPU on
     # V4.1 TP4) while prefills that long are GPU-bound and gain little. Only
     # an attention backend with `supports_token_graph` takes them.
@@ -1994,9 +1995,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
 
 
 def is_set(name: str) -> bool:
-    """Return True if the env var *name* is explicitly set (even if empty)."""
+    """Return True if the env var *name* is set to a non-empty value."""
     val = os.getenv(name)
     return val is not None and val != ""
+
+
+def is_present(name: str) -> bool:
+    """Whether *name* is in the environment at all, an empty value included."""
+    return name in os.environ
 
 
 def __getattr__(name: str):

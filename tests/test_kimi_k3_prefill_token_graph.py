@@ -50,7 +50,9 @@ def _mla_impl(cls=None, **over):
 @pytest.fixture
 def step(monkeypatch):
     """The forward context a test runs under; no PCP."""
-    ctx = SimpleNamespace(context=None, tr_graph=None, in_hipgraph=False)
+    ctx = SimpleNamespace(
+        context=None, tr_graph=None, in_hipgraph=False, main_stream=None
+    )
     monkeypatch.setattr(forward_context, "_forward_context", ctx)
     monkeypatch.setattr(mla, "pcp_is_enabled", lambda: False)
     return ctx
@@ -89,9 +91,13 @@ def test_kimi_records_prefill_token_graphs_without_dp_while_its_layers_split(
     monkeypatch.setattr(attn, "pcp_is_enabled", lambda: False)
     target_layers = 4
 
-    def supports(dp, *layers):
+    def supports(dp, *layers, pcp=1, dcp=1, kv="fp8", index="fp4"):
         config = SimpleNamespace(
             parallel_config=SimpleNamespace(data_parallel_size=dp),
+            prefill_context_parallel_size=pcp,
+            decode_context_parallel_size=dcp,
+            kv_cache_dtype=kv,
+            index_cache_dtype=index,
             hf_config=SimpleNamespace(num_hidden_layers=target_layers),
             compilation_config=SimpleNamespace(
                 static_forward_context={f"l{i}": m for i, m in enumerate(layers)}
@@ -108,10 +114,14 @@ def test_kimi_records_prefill_token_graphs_without_dp_while_its_layers_split(
     assert supports(1, mla_layer(), kda_layer)
     assert not supports(2, mla_layer(), kda_layer)
     assert not supports(8, mla_layer(), kda_layer)
-    # A recorded layer whose split stands down would run as one region.
-    assert not supports(1, mla_layer(), mla_layer(is_sparse_mla=True))
-    # Kimi-K3.1: every MLA layer opted in, and every one is sparse.
-    assert not supports(1, mla_layer(is_sparse_mla=True), kda_layer)
+    # Kimi-K3.1: every MLA layer is sparse, and opts in while its query is
+    # unscaled; a sparse layer runs its attention on the live rows.
+    sparse = mla_layer(is_sparse_mla=True)
+    assert supports(1, sparse, kda_layer)
+    assert supports(1, mla_layer(), sparse)
+    # Under DCP with any cache dtypes: the recipe's BF16 KV + FP8 index cache too.
+    assert supports(1, sparse, kda_layer, dcp=8, kv="bf16", index="fp8")
+    assert not supports(1, sparse, mla_layer(split_prefill_recording=False))
     # GLM-5.3-Flash shares this builder and opts no layer in: its MLA layers
     # are all sparse and never set `split_prefill_recording`; its linear
     # attention and its MTP layer (numbered past the target's) beside them.
@@ -131,12 +141,233 @@ def test_kimi_records_prefill_token_graphs_without_dp_while_its_layers_split(
     # Nothing opted in, nothing recorded: a drafter alone, or no MLA layer.
     assert not supports(1, drafter, kda_layer)
     assert not supports(1, kda_layer)
-    monkeypatch.setattr(attn, "pcp_is_enabled", lambda: True)
-    monkeypatch.setattr(attn, "get_pcp_world_size", lambda: 2)
-    assert not supports(1, mla_layer(), kda_layer)
-    monkeypatch.setattr(attn, "pcp_is_enabled", lambda: False)
+    # No layer records under PCP, which the builder alone refuses.
+    assert not supports(1, mla_layer(), kda_layer, pcp=2)
     monkeypatch.setattr(attn, "use_triton_gemm", lambda: True)
     assert not supports(1, mla_layer(), kda_layer)
+    # A sparse layer takes no split, so the dense split's limits leave it be.
+    assert supports(1, sparse, kda_layer)
+    assert not supports(1, sparse, kda_layer, pcp=2)
+
+
+@pytest.mark.parametrize("sparse", [True, False])
+def test_a_sparse_kimi_records_its_own_prefill_buckets(sparse):
+    with _einops(), atom_without_aiter() as load:
+        kimi = load("atom.model_ops.attentions.kimi_mla_gdn_attn")
+    sizes = kimi._KimiMLAGDNCommon.prefill_token_graph_sizes.fget(
+        SimpleNamespace(is_sparse=sparse)
+    )
+    # Kimi-K3.1: 256, 512, then every 256 from 1024 to 1536.
+    expected = (256, 512, 1024, 1280, 1536)
+    assert sizes == (expected if sparse else None)
+
+
+def _replay(step, scheduled, prefill=True, token_graph=True, running=5):
+    """A live prefill step of ``scheduled`` rows; ``token_graph``: one padded
+    to a recorded bucket of ``running`` rows. Its metadata's KV slots are the
+    bucket's."""
+    step.context = SimpleNamespace(
+        is_prefill=prefill,
+        is_dummy_run=False,
+        scheduled_tokens=scheduled,
+        running_tokens=running,
+        forward_mode=(
+            None
+            if token_graph is None
+            else SimpleNamespace(prefill_token_graph=token_graph)
+        ),
+    )
+    step.attn_metadata = SimpleNamespace(slot_mapping=torch.tensor([4, 9, 7, -1, -1]))
+    return step.attn_metadata
+
+
+def test_a_padded_replay_attends_a_sparse_layers_live_rows(monkeypatch, step):
+    # The region a sparse layer's prefill recording breaks at.
+    assert base._attention_live_region.__wrapped__ is base._attention_live_rows
+    metadata = _replay(step, 3)
+    calls = []
+
+    def attention(q, q_scale, k, v, positions, layer_name, use_mla, qkv):
+        calls.append((q, q_scale, k, v, positions, metadata.slot_mapping.tolist()))
+        return q * 2
+
+    monkeypatch.setattr(base, "_attention", attention)
+    q, k, v = (torch.arange(10.0).view(5, 2) + i for i in range(3))
+    out = base._attention_live_rows(q, None, k, v, torch.arange(5), "l", True, None)
+    ((q_, scale, k_, v_, positions, slots),) = calls
+    assert torch.equal(q_, q[:3]) and torch.equal(k_, k[:3]) and torch.equal(v_, v[:3])
+    assert scale is None and positions.tolist() == [0, 1, 2] and slots == [4, 9, 7]
+    # The bucket's slots are back for later readers; the pad rows come back zero.
+    assert metadata.slot_mapping.tolist() == [4, 9, 7, -1, -1]
+    assert out.shape == q.shape
+    assert torch.equal(out[:3], q[:3] * 2) and not out[3:].any()
+    # The metadata is restored when the attention raises too.
+    monkeypatch.setattr(base, "_attention", MagicMock(side_effect=RuntimeError))
+    with pytest.raises(RuntimeError):
+        base._attention_live_rows(q, None, k, v, None, "l", True, None)
+    assert metadata.slot_mapping.shape == (5,)
+    # Its query is cut by rows, so a scaled one is refused.
+    with pytest.raises(AssertionError, match="unscaled"):
+        base._attention_live_rows(q, torch.ones(5, 1), k, v, None, "l", True, None)
+
+
+@pytest.mark.parametrize(
+    "scheduled, prefill, token_graph",
+    [
+        (5, True, True),  # a bucket the step fills
+        (3, False, True),  # a decode
+        (3, True, False),  # an eager prefill under a whole capture
+        (3, True, None),  # a recording's capture step: no forward mode
+    ],
+)
+def test_any_other_step_attends_every_row(
+    monkeypatch, step, scheduled, prefill, token_graph
+):
+    metadata = _replay(step, scheduled, prefill, token_graph)
+    slots = metadata.slot_mapping
+    monkeypatch.setattr(base, "_attention", lambda *args: args)
+    args = (*(torch.zeros(5, 2) for _ in range(5)), "l", True, None)
+    assert base._attention_live_rows(*args) == args
+    assert metadata.slot_mapping is slots
+
+
+def _indexer_args():
+    """`sparse_attn_indexer`'s arguments for a bucket of 5 rows, its index
+    cache 2 blocks of 4 keys."""
+    rows, empty = torch.arange(5.0)[:, None], torch.empty(0)
+    return {
+        "hidden_states": rows.expand(5, 8),
+        "k_cache_prefix": "l.k_cache",
+        "kv_cache": torch.zeros(8, 3),
+        "q_input": rows[..., None].expand(5, 2, 4),
+        "k": rows.expand(5, 4),
+        "weights": rows.expand(5, 2),
+        "quant_block_size": 128,
+        "scale_fmt": None,
+        "topk_tokens": 4,
+        "head_dim": 4,
+        "max_model_len": 64,
+        "total_seq_lens": 64,
+        "sparse_kv_indices_buffer": empty,
+        "dcp_sparse_kv_indptr_buffer": empty,
+        "dcp_owned_counts_buffer": empty,
+        "k_norm_weight": empty,
+        "k_norm_bias": empty,
+        "k_norm_eps": 1e-6,
+        "positions": torch.arange(5),
+        "cos_cache": empty,
+        "sin_cache": empty,
+        "weights_scale": 1.0,
+        "is_neox_style": False,
+        "use_qk_rope_cache_fusion": False,
+        "stable_topk": False,
+    }
+
+
+@pytest.mark.parametrize(
+    "token_graph, scheduled, running, rows",
+    [
+        (True, 3, 5, 3),  # a padded replay: the bucket's 5 rows cut to 3
+        (False, 5, 5, 5),  # an eager prefill
+        (True, 3, 8, 5),  # rows that are not the bucket's: another forward's
+    ],
+)
+def test_the_indexer_writes_a_padded_replays_live_rows(
+    monkeypatch, step, token_graph, scheduled, running, rows
+):
+    with atom_without_aiter() as load:
+        ix = load("atom.model_ops.indexer.indexer_forward")
+    # A dense prefill (keys within the top-k): the cache write, no selection.
+    metadata = _replay(step, scheduled, token_graph=token_graph, running=running)
+    metadata.run_sparse = False
+    owner = SimpleNamespace(_indexer_fp4=False, use_nope_cache_fusion=True)
+    config = SimpleNamespace(
+        kv_cache_block_size=4,
+        dcp_config=SimpleNamespace(interleave_size=1),
+        compilation_config=SimpleNamespace(static_forward_context={"l": owner}),
+    )
+    monkeypatch.setattr(ix, "get_current_atom_config", lambda: config)
+    monkeypatch.setattr(ix, "get_dcp_world_size", lambda: 1)
+    monkeypatch.setattr(ix, "pcp_is_enabled", lambda: False)
+    writes = []
+
+    def write(q, k, weights, cache, slots, *norm):
+        writes.append((q[:, 0, 0].tolist(), k[:, 0].tolist(), slots.tolist()))
+        assert weights.shape[0] == q.shape[0]
+        return q, weights
+
+    monkeypatch.setattr(ix, "indexer_nope_quant_and_cache", write)
+    step.tr_graph = "replay" if token_graph else None
+    ix.sparse_attn_indexer(**_indexer_args())
+    live = [float(i) for i in range(rows)]
+    assert writes == [(live, live, [4, 9, 7, -1, -1][:rows])]
+    # Later readers keep the bucket's slots.
+    assert metadata.slot_mapping.tolist() == [4, 9, 7, -1, -1]
+
+
+@pytest.mark.parametrize(
+    "prefill, dummy, token_graph, scheduled, running, rows, live",
+    [
+        (True, False, True, 3, 5, 5, 3),  # a padded replay: the bucket cut to 3
+        (True, False, True, 5, 5, 5, None),  # a bucket the step fills
+        (True, False, True, 3, 8, 5, None),  # another forward's rows (a drafter's)
+        (True, True, True, 3, 5, 5, None),  # a dummy run
+        (False, False, True, 3, 5, 5, None),  # a decode
+        (True, False, False, 3, 5, 5, None),  # a prefill not padded to a bucket
+        (True, False, None, 3, 5, 5, None),  # no forward mode (a capture step)
+    ],
+)
+def test_one_test_decides_a_regions_live_rows(
+    prefill, dummy, token_graph, scheduled, running, rows, live
+):
+    # `sparse_attn_indexer` and `_attention_live_rows` both ask it.
+    from atom.utils.region_graph import live_prefill_rows
+
+    context = SimpleNamespace(
+        is_prefill=prefill,
+        is_dummy_run=dummy,
+        scheduled_tokens=scheduled,
+        running_tokens=running,
+        forward_mode=(
+            None
+            if token_graph is None
+            else SimpleNamespace(prefill_token_graph=token_graph)
+        ),
+    )
+    assert live_prefill_rows(context, rows) == live
+
+
+@pytest.mark.parametrize(
+    "prefill, recorder, broken",
+    [
+        (True, True, True),  # a prefill recording
+        (False, True, False),  # a decode recording (TR_HYBRID) keeps it inline
+        (True, False, False),  # no recorder: the body runs inline
+    ],
+)
+def test_the_indexer_breaks_a_prefill_recording_alone(
+    monkeypatch, step, prefill, recorder, broken
+):
+    with atom_without_aiter() as load:
+        ix = load("atom.model_ops.indexer.indexer_forward")
+    breaks = []
+    fake = SimpleNamespace(eager=lambda fn, *a: breaks.append(fn.__name__))
+    local = ix.eager_region.__globals__["_local"]
+    monkeypatch.setattr(local, "recorder", fake if recorder else None, raising=False)
+    monkeypatch.setattr(ix, "get_dcp_world_size", lambda: 1)
+    # The recording's dummy step: run inline, the indexer returns at once.
+    step.tr_graph = "record"
+    step.context = SimpleNamespace(
+        is_prefill=prefill,
+        is_dummy_run=True,
+        scheduled_tokens=5,
+        running_tokens=5,
+        forward_mode=None,
+    )
+    step.attn_metadata = SimpleNamespace(slot_mapping=None)
+    assert ix.sparse_attn_indexer(**_indexer_args()) is None
+    # The region runs the body, not the op: no way back into the break.
+    assert breaks == (["_sparse_attn_indexer_body"] if broken else [])
 
 
 def test_the_capture_step_is_a_request_less_dummy_prefill_of_the_bucket():
@@ -169,6 +400,10 @@ def test_the_capture_step_is_a_request_less_dummy_prefill_of_the_bucket():
     "use_mla, tr_graph, in_hipgraph, taken",
     [
         (True, "record", True, "split"),
+        # A sparse layer, which takes no split: the live-row region.
+        ("sparse", "record", True, "live"),
+        ("sparse", None, True, "live"),  # the warmup forward before it
+        ("sparse", "record", False, "region"),  # a decode recording
         (False, "record", True, "region"),
         (True, "record", False, "region"),  # a decode recording
         (False, None, True, "region"),  # a whole-forward capture
@@ -189,7 +424,9 @@ def test_the_attention_op_takes_the_split_its_impl_asks_for(
     monkeypatch.setattr(
         mla.MLAAttention, "forward_prefill_split", lambda self, *a: ("split", a)
     )
-    layers = {"layer": SimpleNamespace(impl=_mla_impl())}
+    impl = _mla_impl(is_sparse_mla=use_mla == "sparse")
+    use_mla = bool(use_mla)
+    layers = {"layer": SimpleNamespace(impl=impl)}
     compilation = SimpleNamespace(static_forward_context=layers)
     monkeypatch.setattr(
         base,
@@ -197,6 +434,7 @@ def test_the_attention_op_takes_the_split_its_impl_asks_for(
         lambda: SimpleNamespace(compilation_config=compilation),
     )
     monkeypatch.setattr(base, "_attention_region", lambda *args: ("region", args))
+    monkeypatch.setattr(base, "_attention_live_region", lambda *args: ("live", args))
     monkeypatch.setattr(base, "_attention", lambda *args: ("call", args))
     q, k, v, positions = (torch.zeros(4, 2) for _ in range(4))
     q_scale = torch.ones(4, 1)  # q_b_proj's ptpc FP8 output scale
@@ -292,14 +530,6 @@ def test_the_split_needs_the_opt_in_and_a_dense_layer_without_o_proj(step, over)
     step.context = SimpleNamespace(is_prefill=True, is_dummy_run=True)
     assert _mla_impl().records_prefill_split()
     assert not _mla_impl(**over).records_prefill_split()
-
-
-def test_the_split_is_off_under_pcp(step, monkeypatch):
-    step.tr_graph = "record"
-    step.context = SimpleNamespace(is_prefill=True, is_dummy_run=True)
-    monkeypatch.setattr(mla, "pcp_is_enabled", lambda: True)
-    monkeypatch.setattr(mla, "get_pcp_world_size", lambda: 2)
-    assert not _mla_impl().records_prefill_split()
 
 
 def test_the_split_is_off_under_triton_gemm(step, monkeypatch):

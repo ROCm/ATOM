@@ -1439,6 +1439,7 @@ def _budgeted_runner(
         is_multinode_tp=False,
         enable_rapidserve=False,
         kv_transfer_config=kv_transfer_config,
+        disagg_is_decode=False,
     )
     runner.drafter = SimpleNamespace(uses_confidence_schedule=True, mtp_k=7)
     runner._tr_hybrid_active = lambda: False
@@ -1448,6 +1449,7 @@ def _budgeted_runner(
     )
     runner.attn_metadata_builder = SimpleNamespace(
         state_owner=None,
+        supports_token_graph=False,
         state_transfer_slots=lambda: state_transfer_slots,
         state_transfer=lambda: (
             StateTransfer.copy("test-layout")
