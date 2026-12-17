@@ -1886,6 +1886,65 @@ def test_a_daemon_rank_gives_its_holder_what_it_loaded(monkeypatch):
     assert (conn, label) == ("conn", "TP0")
 
 
+def test_a_daemon_rank_follows_eplb_moves_of_its_drafter(monkeypatch, cache_dir):
+    # include_draft_layers: a server tells the drafter's moves at DRAFT_PLACE.
+    # The holder must know those places, or it refuses the next hand-out.
+    weights = {1: torch.zeros(64, dtype=torch.uint8)}
+    drafts = {2: torch.zeros(64, dtype=torch.uint8)}
+    layer = {"params": {"w": {"storage": 1}}, "buffers": {}, "attrs": {}}
+    draft_layer = {"params": {"w": {"storage": 2}}, "buffers": {}, "attrs": {}}
+    served = []
+
+    def get_model(config, device, load):
+        load.key = {"rank": 0}
+        export = {"unshippable": [], "plan": {"layers.0": layer}, "views": weights}
+        process = {"changes": [], "views": {}}
+        load.rec = SimpleNamespace(export=export, process=process, built={}, model=None)
+        load.rec.loaded = {"layers.0.w"}
+        draft_export = {
+            "unshippable": [],
+            "plan": {"layers.0": draft_layer},
+            "views": drafts,
+        }
+        load.draft = SimpleNamespace(
+            export=draft_export,
+            process={"changes": [], "views": {}},
+            built={},
+            loaded={"layers.0.w"},
+        )
+
+    with atom_without_aiter() as load:
+        daemon = load("atom.model_loader.weight_cache.daemon")
+        for name, fake in (
+            ("get_model", get_model),
+            ("worker_process_name", lambda config, rank: "TP0"),
+            ("_release_other_memory", lambda views, device, label: None),
+            ("share_storages", lambda views: dict.fromkeys(views)),
+            ("_leave_out_shared", lambda d, target: []),
+            ("_Holder", lambda *args: served.append(args)),
+            ("_own_device_memory", lambda device: 0),
+        ):
+            monkeypatch.setattr(daemon, name, fake)
+        lock = SimpleNamespace(set_state=lambda state, **info: None)
+        daemon._load_and_serve(
+            SimpleNamespace(), 0, torch.device("cpu"), "conn", lock, 0.0, {}
+        )
+        at = f"{daemon.DRAFT_PLACE}.layers.0"
+    ((_, payload, views, _, _, places),) = served
+    assert payload["draft"] is not None and set(views) == {1, 2}
+    # The drafter's storages, at its place as a server names it.
+    assert places == {"layers.0": {1}, at: {2}}
+    # A server moves the drafter's experts and says so: the next hand-out
+    # finds them as it left them, not changed by nobody.
+    holder, _ = _holder(views, places)
+    holder._connected(+1)
+    holder._moves({"moving": {43: at}})
+    views[2][:4] = 7
+    holder._moves({"moved": {43: at}})
+    assert holder._check() == [] and not holder._unknown
+    holder.lock.release()
+
+
 def test_dp_attention_gives_every_tp_rank_an_engine_config_of_its_own():
     # What a daemon lays its ranks out with (run_daemon), as CoreManager does.
     engine_config = engine_core_mgr.engine_config

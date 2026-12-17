@@ -187,10 +187,8 @@ def test_collect_expert_weights_uses_quant_method_views():
             return [live_weight]
 
     layer = SimpleNamespace(quant_method=_BackendAwareQuantMethod())
-    manager = object.__new__(eplb.EPLBManager)
-    manager.target = SimpleNamespace(meta=SimpleNamespace(num_local_physical_experts=2))
 
-    assert manager._collect_expert_weight_tensors(layer) == [live_weight]
+    assert eplb.EPLBManager.expert_weight_views(layer, 2) == [live_weight]
 
 
 def test_collect_expert_weights_rejects_bad_backend_view_shape():
@@ -199,8 +197,6 @@ def test_collect_expert_weights_rejects_bad_backend_view_shape():
             return [torch.zeros((3, 4))]
 
     layer = SimpleNamespace(quant_method=_BadQuantMethod())
-    manager = object.__new__(eplb.EPLBManager)
-    manager.target = SimpleNamespace(meta=SimpleNamespace(num_local_physical_experts=2))
 
     with pytest.raises(RuntimeError, match="expert-major"):
-        manager._collect_expert_weight_tensors(layer)
+        eplb.EPLBManager.expert_weight_views(layer, 2)

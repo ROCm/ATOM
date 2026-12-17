@@ -2354,12 +2354,6 @@ class EPLBManager:
             dp_size=self.replica_spread[0],
         )
 
-    def _collect_expert_weight_tensors(self, layer: Any) -> list[torch.Tensor]:
-        assert self.live_metadata is not None
-        return self.expert_weight_views(
-            layer, self.live_metadata.num_local_physical_experts
-        )
-
     @staticmethod
     def expert_weight_views(layer: Any, num_local: int) -> list[torch.Tensor]:
         """``layer``'s live expert weights, expert-major ``[num_local, ...]``
