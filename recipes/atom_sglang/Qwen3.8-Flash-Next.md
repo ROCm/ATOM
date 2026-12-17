@@ -65,9 +65,12 @@ curl http://127.0.0.1:8000/generate \
 
 ## Single-node prefill/decode disaggregation
 
-Native Flash PD requires Mooncake, PP=1, and `--disable-radix-cache` on both
-workers. Use matching model, page size, SSM dtype, and speculative settings.
+Native Flash PD requires Mooncake and PP=1. Prefill workers support GPU radix
+cache with `--mamba-radix-cache-strategy extra_buffer`; decode workers keep
+radix cache disabled with EAGLE. Use matching model, page size, SSM dtype,
+and speculative settings on both workers.
 The following TP2/EP2 configuration uses four MI308X GPUs and MTP step=3.
+Set `EP_SIZE=1` in both terminals for pure TP2/EP1.
 The transport is TCP, so RDMA devices are not required. This path uses
 SGLang's PD scheduler with the ATOM model backend; the router backend is
 `sglang`.
@@ -84,23 +87,29 @@ export ATOM_QSA_FLYDSL_ATTN=1
 export MOONCAKE_PROTOCOL=tcp
 export MC_FORCE_TCP=1
 export OMP_NUM_THREADS=4
+export AITER_LOG_LEVEL=WARNING
+export EP_SIZE=2
 
 run_pd_worker() {
+  local cache_args=()
+  if [[ "$1" == decode ]]; then
+    cache_args+=(--disable-radix-cache)
+  fi
   HIP_VISIBLE_DEVICES="$2" CUDA_VISIBLE_DEVICES="$2" \
   python -m sglang.launch_server \
     --model-path "$MODEL_PATH" --served-model-name qwen-flash \
     --trust-remote-code --host 0.0.0.0 --port "$3" \
-    --tp-size 2 --ep-size 2 --attention-backend aiter \
+    --tp-size 2 --ep-size "$EP_SIZE" --attention-backend aiter \
     --kv-cache-dtype bf16 --page-size 64 \
-    --context-length 132096 --max-running-requests 64 \
-    --mem-fraction-static 0.95 --disable-radix-cache \
-    --cuda-graph-backend-decode full --cuda-graph-max-bs-decode 64 \
+    --context-length 32768 --max-running-requests 8 \
+    --mem-fraction-static 0.95 --max-total-tokens 262144 \
+    --cuda-graph-backend-decode full --cuda-graph-max-bs-decode 8 \
     --speculative-algorithm EAGLE --speculative-num-steps 3 \
-    --speculative-eagle-topk 1 \
-    --mamba-radix-cache-strategy extra_buffer --max-mamba-cache-size 256 \
+    --speculative-num-draft-tokens 4 --speculative-eagle-topk 1 \
+    --mamba-radix-cache-strategy extra_buffer --max-mamba-cache-size 80 \
     --mamba-ssm-dtype float32 --watchdog-timeout 1200 \
     --disaggregation-mode "$1" --disaggregation-transfer-backend mooncake \
-    --disaggregation-bootstrap-port "$4"
+    --disaggregation-bootstrap-port "$4" --enable-cache-report "${cache_args[@]}"
 }
 ```
 
@@ -118,9 +127,55 @@ atomesh launch --host 0.0.0.0 --port 7080 --pd-disaggregation \
 Send requests to `http://127.0.0.1:7080/v1` with model `qwen-flash`.
 SGLang applies its AITER long-context 0.85 memory factor to the requested
 0.95 fraction, giving an effective fraction of 0.8075.
-At step=3, use 256 persistent Mamba slots with the 64-request FP32 SSM
-configuration above. The 330-slot step=2 setting leaves no KV budget on the
-decode worker once its additional speculative intermediate states are reserved.
+The example uses the tested 8-request configuration with 80 persistent Mamba
+slots. Increasing concurrency also increases MTP intermediate-state memory;
+retune the KV and Mamba budgets together.
+
+### Prefill prefix reuse with MTP
+
+Native PLE convolution and n-gram histories are checkpointed into the same
+physical tracking slots, at the same token boundary, as GDN. A cache hit copies
+that checkpoint into the request's working slot. Copying the final PLE working
+state instead would reuse activations from beyond the cached prefix. Native
+QSA raw/compressed keys retain the same physical full-KV pages as the KV cache.
+
+With 64-token pages, a 5,000-token shared prefix reuses 4,992 tokens. If a longer
+request was cached first, the first request branching at a new boundary may
+recompute the prefix to materialize its Mamba/PLE checkpoint; subsequent requests
+can reuse it. P-side caching does not change the P-to-D state-transfer contract.
+
+This path requires fixed GPU pools and unquantized checkpoints. HiCache and int8
+Mamba checkpoints do not preserve all Native QSA/PLE state; unified-memory
+compaction does not move the Native QSA side buffers. These options are rejected.
+Do not enable `--disaggregation-decode-enable-radix-cache` with
+EAGLE on SGLang 0.5.22. P caching can be disabled for a baseline by adding
+`--disable-radix-cache` to the P command.
+
+For a dedicated test cluster, run the following from the ATOM checkout. The
+client flushes both workers between cold controls, so do not use it while other
+clients are serving requests:
+
+```bash
+python tests/plugin/check_qwen4_exp_pd_prefix_reuse.py \
+  --model-path "$MODEL_PATH" \
+  --router-port 7080 --prefill-port 7081 --decode-port 7082 \
+  --prefix-tokens 5000 --long-input-tokens 24000 \
+  --output /tmp/flash-pd-prefix.json
+```
+
+It checks cache hits, greedy token/text equality, branch creation and concurrent
+requests against three flushed controls per prompt. Logprobs use a tolerance of
+`max(0.06, 2 * cold-repeat spread)`, with all raw responses retained in the report.
+FP8 execution and BF16 GDN intermediate snapshots need not produce bitwise-equal
+logprobs. Transfer byte equality is checked separately below.
+
+The TP2/EP2 24k mixed-concurrency check passed. On TP2/EP1, all 13 warm outputs
+matched cold token IDs/text, but one code-generation sample had a 0.11119 maximum
+logprob gap against a 0.06 bound. Concurrent cold controls did not fully explain
+that outlier; its numeric consistency remains under investigation. GSM8K
+200-question smoke scores were 98.0% (EP2) and 99.0% (EP1), both with MTP step=3.
+These smoke scores do not replace the unresolved logprob check or a full accuracy
+comparison.
 
 ### Hybrid state transfer and verification
 
@@ -421,7 +476,7 @@ python -m sglang.bench_serving --backend sglang --host 127.0.0.1 --port 30080 \
 - Validation covers text requests, concurrent mixed lengths, long prompts,
   slot reuse, and eager fallback above the largest captured batch followed by
   graph replay. It does not establish
-  multimodal MTP, radix caching, performance gains, or correctness at other
+  multimodal MTP, decode-side radix caching, performance gains, or correctness at other
   parallel sizes and speculative horizons.
 - When updating the release image, review recognition and MTP EntryClass
   mapping separately. Upstream Flash recognition does not replace Native ATOM
