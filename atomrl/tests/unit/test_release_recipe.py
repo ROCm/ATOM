@@ -110,6 +110,36 @@ def test_release_moves_aiter_with_its_submodules():
     assert 'fetch --depth=1 origin "${AITER_SHA}"' in move
 
 
+def test_every_aiter_move_updates_submodules_and_drops_old_kernels():
+    # A checkout that moves AITER to a new revision keeps the old submodules,
+    # and a plain clone has none, unless they are updated after the move. The
+    # kernels the base image compiled stay in aiter/jit, untracked, and AITER
+    # loads them from there when AITER_JIT_DIR is unset.
+    atomrl = Path(__file__).resolve().parents[2]
+    install = 'pip install --no-build-isolation --no-deps -e "${AITER_DIR}"'
+    update = 'git -C "${AITER_DIR}" submodule update --init --recursive;'
+    drop = 'rm -rf "${AITER_DIR}"/aiter/jit/*.so "${AITER_DIR}"/aiter/jit/build;'
+    moved = []
+    for path in sorted(atomrl.rglob("Dockerfile*")):
+        recipe = path.read_text().replace("\\\n", " ")
+        if install not in recipe:
+            continue
+        runs = [line for line in recipe.splitlines() if line.startswith("RUN ")]
+        (layer,) = [run for run in runs if install in run]
+        move = layer.split(install)[0]
+        last = max(move.rfind("checkout --detach"), move.rfind("git clone"))
+        if last < 0:
+            continue
+        moved.append(path.relative_to(atomrl).as_posix())
+        assert update in move[last:] and drop in move[last:], path
+    assert {
+        "docker/Dockerfile.release",
+        "docker/Dockerfile.dev",
+        "docker/Dockerfile.lumen",
+        "examples/SDDD/Kimi_K3_SDDD_MI355_ATOM/docker/Dockerfile",
+    } <= set(moved)
+
+
 def test_every_aiter_install_keeps_the_base_triton():
     # Every recipe under atomrl that installs AITER this way, copies included.
     atomrl = Path(__file__).resolve().parents[2]
