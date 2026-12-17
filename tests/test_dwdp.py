@@ -258,6 +258,53 @@ def test_only_mxfp4_experts_are_staged(monkeypatch, modules):
         )
 
 
+def test_a_peer_slice_is_opened_on_this_gpu():
+    """`reduce_tensor` hands back torch's `rebuild_cuda_tensor` and its
+    arguments; the peer's storage is opened on this engine's GPU by replacing
+    the 7th, `storage_device`, and every other argument passes through. If the
+    rebuild still lands elsewhere (torch moved that argument), it fails."""
+    from atom.model_ops.fused_moe import dwdp
+
+    here = torch.device("cuda", 3)
+    args = ("cls", (4, 2), (2, 1), 0, "storage", torch.uint8, 6, "handle", 64, 0)
+    calls = []
+
+    def rebuild(*a):
+        calls.append(a)
+        return types.SimpleNamespace(device=torch.device("cuda", a[6]))
+
+    assert dwdp._open_here(rebuild, args, here).device == here
+    assert calls == [args[:6] + (3,) + args[7:]]
+
+    def ignores_device(*a):
+        return types.SimpleNamespace(device=torch.device("cuda", 6))
+
+    with pytest.raises(RuntimeError, match="opened on cuda:6, not cuda:3"):
+        dwdp._open_here(ignores_device, args, here)
+
+
+def test_a_table_that_is_not_expert_major_is_refused(monkeypatch, modules):
+    """The staged copies cut each tensor into `rows` per expert along dim 0;
+    one whose dim 0 is not a multiple of the layer's experts is refused before
+    anything is shared with the peers."""
+    import sys
+
+    from atom.model_ops.fused_moe import dwdp
+
+    moe = modules[2]
+    monkeypatch.setitem(sys.modules, "atom.model_ops.moe", moe)
+    layer = types.SimpleNamespace(
+        prefix="layers.0.experts",
+        quant_method=object.__new__(moe.Mxfp4MoEMethod),
+        local_num_experts=3,
+        num_fused_shared_experts=1,
+        expert_layout=types.SimpleNamespace(num_routed_physical=4),
+        w13_weight=torch.zeros(7, 2),
+    )
+    with pytest.raises(ValueError, match="w13_weight is not expert-major"):
+        dwdp.DWDPRuntime([layer], 0, 2, None, None)
+
+
 def test_plugin_mode_is_refused(monkeypatch):
     import atom.config as cfg
 

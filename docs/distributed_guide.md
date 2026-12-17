@@ -170,7 +170,7 @@ class DPMetadata:
     # max_tokens_across_dp / get_sizes_across_dp() are read off it
 ```
 
-`set_forward_context` takes `running_tokens_per_dp_rank` as a required argument, wraps it in `DPMetadata` when DP is on, and mirrors it onto `context.running_tokens_across_dp` as Python ints. The engine's table is one `[dp_size]` numpy buffer the runner owns: `ForwardMode.decide` settles it in place each step from the scheduled tokens exchanged in the step's one DP sync (a padding prefill rank raised to its token-graph bucket, every rank set to the group height on a unified step), and the capture loops fill the same buffer. A caller that knows only its own count uses `DPMetadata.gather_running_tokens(parallel_config, running_tokens)`, one AllReduce on the DP CPU group (skipped for a group of one):
+`set_forward_context` takes `running_tokens_per_dp_rank` as a required argument, wraps it in `DPMetadata` when DP is on (not under `--enable-dwdp`, whose forwards are DP 1: `forward_dp_size`), and mirrors it onto `context.running_tokens_across_dp` as Python ints. The engine's table is one `[dp_size]` numpy buffer the runner owns: `ForwardMode.decide` settles it in place each step from the scheduled tokens exchanged in the step's one DP sync (a padding prefill rank raised to its token-graph bucket, every rank set to the group height on a unified step), and the capture loops fill the same buffer. A caller that knows only its own count uses `DPMetadata.gather_running_tokens(parallel_config, running_tokens)`, one AllReduce on the DP CPU group (skipped for a group of one):
 
 ```python
 table = np.zeros(dp_size, dtype=np.int32)
@@ -695,7 +695,8 @@ binding, and MoRI's `gpu_per_node`.
 `ATOM_DP_SYNC_INTERVAL=N` reduces CPU Gloo state synchronization to once per
 N paired engine rounds after a sync that found unfinished work in the DP
 group. It applies to every DP > 1 run, single-node included; pipeline parallel
-uses its own stage loops and does not read it. A rank with no local batch
+uses its own stage loops and does not read it, and neither do `--enable-dwdp`
+engines, which step alone. A rank with no local batch
 completes a dummy step alongside its peers. The default `1` keeps per-round
 synchronization; `0` and negative values also mean `1`.
 

@@ -4,6 +4,8 @@
 """`DWDPRuntime.run` on one GPU: same-device tensors stand in for the peers'
 IPC slices. The CPU half of DWDP is `tests/test_dwdp.py`."""
 
+import types
+
 import pytest
 import torch
 
@@ -163,6 +165,88 @@ def test_verify_checks_the_shared_tail_too(monkeypatch):
     monkeypatch.setattr(rt, "issue", corrupt_tail)
     with pytest.raises(RuntimeError, match="staging mismatch"):
         rt.verify(None)
+
+
+def test_the_constructor_maps_the_peers_here_and_slots_keep_param_attrs(
+    monkeypatch,
+):
+    """The real constructor, world 2: this rank's slices go out through
+    `reduce_tensor` and the peer's come back through `_open_here`. One process
+    plays both ranks, and a process cannot open its own IPC handle, so the
+    peer's handles keep `reduce_tensor`'s real arguments but a rebuild that
+    records the device it is asked for and returns the slice. The peer slices
+    are opened on this GPU, the staging slots carry the attributes the kernels
+    read off the parameter (`is_shuffled`), and a run sees the whole table
+    with them."""
+    from torch.multiprocessing.reductions import reduce_tensor
+
+    from atom.model_ops.moe import Mxfp4MoEMethod
+
+    world, per, shared, rows, n = 2, 2, 1, 3, 2
+    device = torch.device("cuda", torch.cuda.current_device())
+    base = torch.arange(world * per + shared, device=device).repeat_interleave(rows)
+    fulls = [(base + 100 * i).view(-1, 1).float() for i in range(n)]
+
+    def own(full, rank):
+        return torch.cat(
+            [
+                full[rank * per * rows : (rank + 1) * per * rows],
+                full[world * per * rows :],
+            ]
+        )
+
+    class Layer(torch.nn.Module):
+        def __init__(self, i, local):
+            super().__init__()
+            self.prefix = f"model.layers.{i}.mlp.experts"
+            self.quant_method = object.__new__(Mxfp4MoEMethod)
+            self.local_num_experts = per + shared
+            self.num_fused_shared_experts = shared
+            self.expert_layout = types.SimpleNamespace(num_routed_physical=world * per)
+            self.w13_weight = torch.nn.Parameter(local.clone(), requires_grad=False)
+            self.w13_weight.is_shuffled = True
+            self.register_buffer("expert_mask", torch.ones(1))
+            self.register_buffer("expert_map", torch.zeros(1))
+
+    layers = [Layer(i, own(full, 0)) for i, full in enumerate(fulls)]
+    peer = [Layer(i, own(full, 1)) for i, full in enumerate(fulls)]
+    opened_on = []
+
+    def handle(peer_slice):
+        def rebuild(*args):
+            opened_on.append(args[6])
+            return peer_slice
+
+        return rebuild, reduce_tensor(peer_slice)[1]
+
+    peer_handles = [
+        [handle(layer.w13_weight.narrow(0, 0, per * rows))] for layer in peer
+    ]
+
+    def gather(out, mine, group=None):
+        out[:] = [mine, peer_handles]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    rt = dwdp.DWDPRuntime(layers, 0, world, device, None)
+
+    assert opened_on == [device.index] * n
+    for i, full in enumerate(fulls):
+        (t,) = rt.peers[1][i]
+        assert t.device == device
+        assert torch.equal(t, full[per * rows : 2 * per * rows])
+    for slot in rt.slots:
+        assert slot["w13_weight"].is_shuffled is True
+    seen = []
+
+    def expert_pass(layer):
+        seen.append((layer.w13_weight.clone(), layer.w13_weight.is_shuffled))
+        return 0
+
+    for i, layer in enumerate(layers):
+        rt.run(i, layer, expert_pass, layer)
+    torch.cuda.synchronize()
+    for (table, shuffled), full in zip(seen, fulls):
+        assert torch.equal(table, full) and shuffled is True
 
 
 def test_a_load_issued_on_another_stream_is_waited_for(monkeypatch):
