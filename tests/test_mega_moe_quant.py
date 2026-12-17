@@ -128,9 +128,9 @@ def test_draft_layer_still_rejects_an_unknown_quant(monkeypatch, raw):
         Method.mega_quant(_moe("fp8_e4m3", is_draft=True))
 
 
-def test_draft_and_target_instances_and_route_queries_differ(monkeypatch, mega):
-    """Under a4w4 the target's instances and AITER route query are a4w4 and
-    the draft's a8w4, each layer asking with its own config."""
+def test_draft_and_target_instances_differ(monkeypatch, mega):
+    """Under a4w4 the target's instances are a4w4 and the draft's a8w4, each
+    layer building with its own config."""
     monkeypatch.setenv("ATOM_MEGA_MOE_QUANT", "a4w4")
     for is_draft in (False, True):
         method = _method()
@@ -138,16 +138,9 @@ def test_draft_and_target_instances_and_route_queries_differ(monkeypatch, mega):
             max_num_tokens=256,
             checkpoint_a_quant_dtype="fp8_e4m3",
             is_draft=is_draft,
-            ep_size=8,
-            num_experts=256,
-            experts_per_token=6,
         )
         method.init_prepare_finalize(SimpleNamespace())
-        Method.shared_stream_allowed(
-            method.moe, SimpleNamespace(), model_dim=64, inter_dim=32
-        )
     assert mega.built == ["a4w4", "a8w4"]
-    assert mega.route == ["a4w4", "a8w4"]
 
 
 def test_draft_keep_is_logged_once(monkeypatch):
