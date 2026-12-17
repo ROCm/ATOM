@@ -24,12 +24,7 @@ import pytest
 from aiter_stub import stubbed_aiter
 
 with stubbed_aiter():
-    # Same guard as `test_pd_source_claim.py`: a CPU-only runner without the
-    # P/D backend's dependencies skips this module instead of failing to collect.
-    mc = pytest.importorskip(
-        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector",
-        reason="P/D backend deps (triton, mooncake) are absent on a CPU-only runner",
-    )
+    from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
 
 TIMEOUT_S = 30.0
 SAVED = {"block_ids": [3, 4], "swa_block_ids": [], "slot_index": -1}
