@@ -368,6 +368,13 @@ class _StoreLookup(StoreLookupBase):
         complete = len(pools) == len(self._pools) and all(
             answer is not None and min(answer, default=0) >= 0 for answer in per_pool
         )
+        if self._holes:
+            # A remembered hole this probe found present was repaired: if it
+            # opens again, a new save is writing it and its grace starts over.
+            with self._coevict_lock:
+                for key, code in zip(keys, merged):
+                    if code == 1:
+                        self._holes.pop(key, None)
         # Only with the lease-free probe: the leasing fallback just leased
         # every orphan, and an unforced removal of a leased key is refused.
         if use_probe and complete and probe_hit < chunks:

@@ -348,6 +348,22 @@ def test_on_removes_nothing_when_a_pool_erred_on_a_key(monkeypatch, clock):
     assert all(p.client.asked("remove") == [] for p in lookup._pools)
 
 
+def test_on_a_repaired_hole_starts_its_grace_over(monkeypatch, clock):
+    lookup = _lookup(monkeypatch, on=True)
+    _hole_at_2(lookup)
+    assert lookup.lookup(_seq(48)) == 2 * CHUNK  # hole first seen
+    clock.now += 20.0
+    _store(lookup, 1, 1, [2])  # repaired: a full hit forgets the hole
+    assert lookup.lookup(_seq(48)) == 6 * CHUNK
+    lookup._pools[1].client.objects.discard(_key(2, 1))  # a new save's hole
+    clock.now += scheduler_mod._COEVICT_HOLE_GRACE_S - 19.0
+    assert lookup.lookup(_seq(48)) == 2 * CHUNK
+    assert all(p.client.asked("remove") == [] for p in lookup._pools)
+    clock.now += scheduler_mod._COEVICT_HOLE_GRACE_S
+    assert lookup.lookup(_seq(48)) == 2 * CHUNK
+    assert all(len(p.client.asked("remove")) == 1 for p in lookup._pools)
+
+
 def test_on_a_full_removal_queue_counts_the_orphans_skipped(monkeypatch, clock):
     lookup = _lookup(monkeypatch, on=True)
     _hole_at_2(lookup)

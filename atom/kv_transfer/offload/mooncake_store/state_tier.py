@@ -793,5 +793,7 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         policy = self._superseded
         for h in self._lookup_client.backend.take_found_images(str(seq.id)):
             if policy is None or h not in policy.retired:
-                self._block_manager.state_offload.note_stored(h)
+                # Adopted, not stored: no residency evidence for the
+                # retention policy and no revival of a pending retirement.
+                self._block_manager.state_offload.note_stored(h, found=True)
         return matched

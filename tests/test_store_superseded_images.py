@@ -161,6 +161,17 @@ def test_a_restore_cancels_an_unsent_removal():
     assert policy.take_removes() == [] and index.could_serve(4)
 
 
+def test_a_lookup_finding_images_is_no_store_event():
+    index, policy = _index(verified_for_s=None)
+    index.note_stored(4)
+    index.on_release("r1", 4, (9,), _shared())
+    index.note_stored(9, found=True)  # a cached lookup answer, not a store
+    index.note_stored(4, found=True)  # nor does finding 4 cancel its retirement
+    assert policy.take_removes() == []
+    index.note_stored(9)  # 9's store lands
+    assert policy.take_removes() == [4]
+
+
 def test_a_retired_image_is_live_again_once_stored_again():
     index, policy = _index()
     index.note_stored(4)

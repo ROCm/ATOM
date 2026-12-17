@@ -131,12 +131,14 @@ class StateOffloadIndex:
         self.retention = None
 
     # ------------------------------- stores -------------------------------- #
-    def note_stored(self, h: int) -> None:
+    def note_stored(self, h: int, *, found: bool = False) -> None:
         """A store landed in LMCache and the hash is now worth voting for.
 
         Called from the report the worker sends back, never at submission: a
         hash advertised before its bytes exist parks the next request over that
-        prefix against a `get` that must miss.
+        prefix against a `get` that must miss. ``found``: the image was found
+        by a lookup, not stored by this engine; it is indexed the same way but
+        is no store event for the tier's retention policy.
         """
         h = int(h)
         self.hashes.add(h)
@@ -145,7 +147,7 @@ class StateOffloadIndex:
         self._hash_lru.pop(h, None)
         self._hash_lru[h] = None
         self._mark_verified(h)
-        if self.retention is not None:
+        if self.retention is not None and not found:
             self.retention.stored(self, h)
         while len(self._hash_lru) > self._hash_cap:
             old, _ = self._hash_lru.popitem(last=False)
