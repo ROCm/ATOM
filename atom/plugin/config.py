@@ -598,11 +598,12 @@ def _generate_atom_config_from_vllm_config(config: Any) -> PluginConfig:
     enable_dp_attention = False
     from atom.plugin.vllm.deepseek_v41_bridge import (
         is_deepseek_v41_vllm_config,
-        v41_enable_dp_attention,
         v41_kv_cache_dtype,
     )
 
     if is_deepseek_v41_vllm_config(config):
+        from atom.plugin.vllm.deepseek_v41_bridge import v41_enable_dp_attention
+
         kv_cache_dtype = v41_kv_cache_dtype(config)
         # A naming boundary, not a workaround. V4.1's transport is a vLLM
         # connector, gated by vLLM name in `enforce_deepseek_v41_constraints`
