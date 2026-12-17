@@ -32,8 +32,9 @@ MAX_REQUEST_IMAGE_BYTES = 64 << 20
 # the byte limits and still decode to tens of GiB.
 MAX_REQUEST_PIXELS = 256 * 10**6
 MAX_IMAGES = 600
+# A longer side is scaled down to this, keeping the aspect ratio.
 MAX_SIDE = 8192
-# From this many images a request on, a side may be only half as long.
+# From this many images a request on, to half of it.
 MANY_IMAGES = 15
 MAX_SIDE_MANY = 4096
 DOWNLOAD_SECONDS = 60
@@ -140,10 +141,12 @@ def tool_images_in_render_order(
     return out
 
 
-def load_chat_images(messages: list[dict]) -> list[dict]:
+def load_chat_images(messages: list[dict], *, keep_alpha: bool = True) -> list[dict]:
     """``messages`` with each image part's source checked, fetched and
     decoded into an ``image`` part: the model's processor never reads a
-    client's source itself. Blocking: run off the event loop."""
+    client's source itself. Blocking: run off the event loop. Without
+    ``keep_alpha`` (a processor that drops it), a transparent image scaled
+    down goes through ``over_white`` first (registry.keeps_alpha)."""
     count = sum(
         _is_image(part)
         for message in messages
@@ -175,7 +178,7 @@ def load_chat_images(messages: list[dict]) -> list[dict]:
                 f"a request's images are limited to "
                 f"{MAX_REQUEST_IMAGE_BYTES >> 20} MiB together"
             )
-        return _decode(data, source.get("detail"), side, admit)
+        return _decode(data, source.get("detail"), side, admit, keep_alpha)
 
     loaded = []
     for message in messages:
@@ -322,18 +325,26 @@ def _shut(sock: socket.socket) -> None:
         pass  # closed already
 
 
-def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
-    """The image in its own mode, as the media loader returns one: color
-    conversion is the processor's, which may use the alpha channel."""
+def _decode(
+    data: bytes, detail: str | None, side: int, admit: Callable, keep_alpha: bool = True
+) -> Any:
+    """The image in its own mode, as the media loader returns one, unless it
+    is scaled: color conversion comes later (``over_white``, or Kimi-K3's
+    processor), which may use the alpha channel. A side longer than ``side`` is scaled down to it, keeping the
+    aspect ratio; the image holds at most ``side`` squared pixels, the most
+    it held when such a side was refused."""
     from PIL import Image
 
+    from atom.multimodal.media.image import over_white, transparent
+
     many = f" from {MANY_IMAGES} images a request on" if side < MAX_SIDE else ""
+    too_large = f"an image is at most {side * side} pixels ({side}x{side}){many}"
     # Pillow fails on bad data with more than OSError (SyntaxError, IndexError,
     # struct.error, ...): any of it is the client's data, not a server error.
     try:
         image = Image.open(io.BytesIO(data))
     except Image.DecompressionBombError as exc:  # too large to even open
-        raise ValueError(f"images are limited to {side} px a side{many}") from exc
+        raise ValueError(too_large) from exc
     except Exception as exc:
         raise ValueError("invalid image data") from exc
     if image.format not in FORMATS:
@@ -341,11 +352,9 @@ def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
             f"unsupported image format {image.format}; "
             "supported: JPEG, PNG, GIF, WebP"
         )
-    if max(image.size) > side:
-        raise ValueError(
-            f"images are limited to {side} px a side{many}, "
-            f"got {image.size[0]}x{image.size[1]}"
-        )
+    width, height = image.size
+    if width * height > side * side:
+        raise ValueError(f"{too_large}, got {width}x{height} ({width * height})")
     admit(image)
     try:
         # Decode now, so bad data fails here rather than in the processor. An
@@ -353,10 +362,31 @@ def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
         image.load()
     except Exception as exc:
         raise ValueError("invalid image data") from exc
-    if detail == "low":
-        if image.mode.startswith("I;16"):
-            image = image.convert("I")  # Pillow resizes no 16-bit mode
-        image.thumbnail((LOW_DETAIL_SIDE, LOW_DETAIL_SIDE))
+    fit = LOW_DETAIL_SIDE if detail == "low" else side
+    if max(image.size) > fit:
+        # Pillow resizes no 16-bit mode, and `1` and `P` only by dropping
+        # rows: a scanned page's thin lines would vanish. A transparent color
+        # (a palette's, an 8-bit gray or bilevel key) becomes alpha first: scaled, the
+        # key would no longer match the pixels it marked. An RGB key, which no
+        # processor applies (Kimi-K3, HF), is dropped instead, and so is a
+        # 16-bit one: only Kimi-K3 applies it, to values clipped to 8 bits.
+        if not keep_alpha and transparent(image):
+            # The processor drops the alpha: scale what it reads unscaled
+            # (over_white decides on the source; premultiplied scaling turns
+            # a kept color to ink under thin rules, and can leave a color
+            # under a pixel it makes fully transparent).
+            image = over_white(image)
+        elif "transparency" in image.info and image.mode in ("1", "L", "P"):
+            image = image.convert("RGBA")
+        if image.mode in ("1", "P") or image.mode.startswith("I;16"):
+            image = image.convert({"1": "L", "P": "RGB"}.get(image.mode, "I"))
+        # Alpha scales premultiplied, as a processor compositing it after its
+        # own resize reads it (Kimi-K3, over a chessboard).
+        image.thumbnail((fit, fit))
+        # A color key (RGB, 16-bit) no longer marks the pixels it did.
+        # shortcut: Kimi-K3 loses a scaled 16-bit page's key; send keyed
+        # 16-bit images through RGBA if one shows up.
+        image.info.pop("transparency", None)
     return image
 
 

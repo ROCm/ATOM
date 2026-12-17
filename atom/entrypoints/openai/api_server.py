@@ -69,7 +69,7 @@ from atom.model_engine.segment_tokenizer import PrefixEncoding
 from atom.model_engine.sequence import leaves_media_on_prefill, new_token_ids
 from atom.model_loader.weight_cache import session as weight_session
 from atom.multimodal.processing import prepare_multimodal_inputs
-from atom.multimodal.registry import get_native_multimodal_processor
+from atom.multimodal.registry import get_native_multimodal_processor, keeps_alpha
 from atom.observability.tracing import TraceMiddleware, set_request_id
 from atom.observability.tracing import initialize as initialize_tracing
 from atom.observability.tracing import shutdown as shutdown_tracing
@@ -907,7 +907,8 @@ def _prepare_multimodal_inputs(
                     "content": message.content,
                 }
                 for message in messages
-            ]
+            ],
+            keep_alpha=keeps_alpha(_get_engine_config()),
         )
     )
     return prepare_multimodal_inputs(

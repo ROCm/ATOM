@@ -19,16 +19,29 @@ rules is HTTP 400 before generation.
   is no Files API, so a `file_id` is refused.
 - **Formats.** JPEG, PNG, GIF (its first frame) and WebP, recognised from the
   bytes rather than the type a data URL declares or a server sends. The image
-  keeps its own mode; color conversion is the processor's.
+  keeps its own mode, unless it is scaled (below); color conversion comes
+  after loading (Transparency, below).
 - **Size.** An image is at most 32 MiB, base64 or fetched, and a request's
-  images at most 64 MiB together. A side is at most 8192 px, or 4096 px from
-  15 images a request on, and a request carries at most 600 images.
+  images at most 64 MiB together, and a request carries at most 600 images.
+  An image with a side longer than 8192 px, or 4096 px from 15 images a
+  request on, is scaled down to fit, keeping its aspect ratio, where
+  DeepSeek's contract refuses it; it still holds at most that side squared
+  in pixels (67.1 or 16.8 megapixels).
   Beyond DeepSeek's limits, a request's images hold at most 256 megapixels
   together once decoded, as their headers say before any is decoded: images
   that compress well would otherwise fit the byte limits and decode to tens
   of GiB.
 - **`detail`.** `low` downscales the image to fit 512x512; `high`, `original`
-  and `auto` keep it as it is.
+  and `auto` keep it as it is, within the side limit above.
+- **Transparency.** Every model but Kimi-K3 (DeepSeek-V4.1, Qwen,
+  MiniMax-M3) sees a transparent image over white where the color under its
+  fully transparent pixels is gone (it has some, all zero, as most tools
+  save them); otherwise it sees the image with its alpha dropped, scaled or
+  not, as its reference processor shows it. An RGB or 16-bit
+  color key is ignored, as the references ignore it. Kimi-K3 composites
+  transparency over its own chessboard, and its scaled images keep their
+  alpha as Pillow scales it, premultiplied; for the others a transparent
+  image is read as above before it is scaled.
 - **Roles.** Images belong to `user` messages and, beyond DeepSeek's
   contract, to `tool` results (a tool may return a screenshot or a figure, as
   on Responses and Messages); in any other message they are refused. The chat
