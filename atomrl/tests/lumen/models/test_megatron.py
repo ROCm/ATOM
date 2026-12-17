@@ -1337,6 +1337,143 @@ class TestEnableFP8ForParallelLinear:
 # ===================================================================
 
 
+@pytest.mark.parametrize("entry", ["sft", "qwen"])
+def test_sft_and_qwen_moe_entries(entry, monkeypatch):
+    from megatron.core import parallel_state
+    from megatron.training import utils
+
+    if entry == "sft":
+        from atomrl.lumen.models.llama2.megatron import sft as task
+
+        add_args = task.add_finetune_args
+    else:
+        from atomrl.lumen.models.llama31.megatron import pretrain as task
+        from atomrl.lumen.models.qwen3_30b_a3b.megatron import (
+            add_pretrain_args as add_args,
+        )
+
+    parser = argparse.ArgumentParser()
+    add_args(parser)
+    assert parser.parse_args(["--freeze-moe-router"]).freeze_moe_router
+
+    if hasattr(utils, "get_batch_on_this_cp_rank"):
+        assert task.get_batch_on_this_cp_rank is utils.get_batch_on_this_cp_rank
+        return
+
+    group = object()
+    monkeypatch.setattr(parallel_state, "get_context_parallel_group", lambda: group)
+    monkeypatch.setattr(
+        torch.distributed, "get_world_size", lambda g: 2 if g is group else 1
+    )
+    # The two ranks take mirrored chunks from opposite ends of the sequence.
+    for rank, expected in enumerate(([0, 1, 6, 7], [2, 3, 4, 5])):
+        monkeypatch.setattr(torch.distributed, "get_rank", lambda g, r=rank: r)
+        batch = task.get_batch_on_this_cp_rank({"tokens": torch.arange(8).view(1, 8)})
+        assert batch["tokens"].tolist() == [expected]
+
+
+@pytest.fixture
+def check_sorted_router(monkeypatch):
+    from megatron.core.transformer.moe import router
+
+    # Start each builder with the unmodified Megatron entry point.
+    route = router.topk_routing_with_score_function
+    monkeypatch.setattr(
+        router,
+        "topk_routing_with_score_function",
+        getattr(route, "_atomrl_unsorted", route),
+    )
+
+    def check():
+        logits = torch.tensor([[0.4, 1.1]])
+        with (
+            mock.patch.object(torch, "topk", wraps=torch.topk) as topk,
+            torch.no_grad(),
+        ):
+            probs, _ = router.topk_routing_with_score_function(logits, 2)
+        assert topk.call_args.kwargs["sorted"] is True
+        assert not probs.requires_grad
+
+    return check
+
+
+def test_dsv4_moe_patch_runs_after_model_construction(monkeypatch, check_sorted_router):
+    from atomrl.lumen.models.dsv4.megatron import pretrain
+
+    config = SimpleNamespace(num_moe_experts=2)
+    args = SimpleNamespace(
+        spec="test_spec",
+        vocab_size=13,
+        padded_vocab_size=16,
+        max_position_embeddings=32,
+        fp16_lm_cross_entropy=False,
+        untie_embeddings_and_output_weights=False,
+        position_embedding_type="rope",
+        rotary_percent=1.0,
+        rotary_base=10000,
+        use_rope_scaling=False,
+        reset_attention_mask=False,
+        reset_position_ids=False,
+        dsa_indexer_loss_coeff=None,
+        mtp_num_layers=None,
+        moe_expert_probs_dtype="fp32",
+        moe_router_sorted_topk=True,
+    )
+
+    class Experts(nn.Module):
+        def forward(self, hidden, tokens_per_expert, permuted_probs):
+            return permuted_probs
+
+    def build(**kwargs):
+        assert kwargs["config"] is config and config.dsv4_mode
+        assert config.vocab_size == args.vocab_size
+        model = nn.Module()
+        model.config = config
+        model.layer = nn.Module()
+        model.layer.mlp = nn.Module()
+        model.layer.mlp.experts = Experts()
+        return model
+
+    monkeypatch.setattr(pretrain, "print_rank_0", lambda *_: None)
+    monkeypatch.setattr(pretrain, "import_module", lambda name: object())
+    monkeypatch.setattr(pretrain, "GPTModel", build)
+    model = pretrain.dsv4_gpt_builder(args, True, True, config=config)
+    check_sorted_router()
+    probs = torch.tensor([0.25, 0.75], dtype=torch.float64)
+    actual = model.layer.mlp.experts(None, [1, 1], probs)
+    torch.testing.assert_close(actual, probs.float())
+
+
+def test_provider_applies_moe_options_to_final_experts(
+    monkeypatch, check_sorted_router
+):
+    from atomrl.lumen.config import LumenConfig
+    from atomrl.lumen.models import megatron
+
+    args = SimpleNamespace(moe_expert_probs_dtype="fp32", moe_router_sorted_topk=True)
+    monkeypatch.setattr(megatron, "get_args", lambda: args)
+    model = nn.Module()
+    model.config = SimpleNamespace(num_moe_experts=2)
+    model.layer = nn.Module()
+    model.layer.mlp = nn.Module()
+    original = model.layer.mlp.experts = nn.Identity()
+
+    class Experts(nn.Module):
+        def forward(self, hidden, tokens_per_expert, permuted_probs):
+            return permuted_probs
+
+    def replace_experts(self, model, dp_group):
+        model.layer.mlp.experts = Experts()
+        return None, model
+
+    monkeypatch.setattr(LumenConfig, "enable", replace_experts)
+    provider = megatron.make_lumen_model_provider(lambda *a, **kw: model)
+    experts = provider().layer.mlp.experts
+    check_sorted_router()
+    assert not original._forward_pre_hooks
+    assert experts(None, [1], torch.ones(1, dtype=torch.float64)).dtype == torch.float32
+
+
 class TestModelProviderParallelLinearRecipe:
     """The native parallel linears must be configured from the resolved recipe.
 
@@ -1363,11 +1500,9 @@ class TestModelProviderParallelLinearRecipe:
     def _captured_kwargs(self, fmt):
         from atomrl.lumen.models.megatron import make_lumen_model_provider
 
-        provider = make_lumen_model_provider(
-            lambda args, pre_process, post_process, vp_stage, config=None: nn.Sequential(
-                nn.Linear(16, 16)
-            )
-        )
+        model = nn.Sequential(nn.Linear(16, 16))
+        model.config = SimpleNamespace(num_moe_experts=None)
+        provider = make_lumen_model_provider(lambda *a, **kw: model)
         captured = {}
         with (
             mock.patch(
@@ -1412,11 +1547,9 @@ class TestModelProviderParallelLinearRecipe:
 
         args = self._args(fmt)
         args.lumen_linear = False
-        provider = make_lumen_model_provider(
-            lambda args, pre_process, post_process, vp_stage, config=None: nn.Sequential(
-                nn.Linear(16, 16)
-            )
-        )
+        model = nn.Sequential(nn.Linear(16, 16))
+        model.config = SimpleNamespace(num_moe_experts=None)
+        provider = make_lumen_model_provider(lambda *a, **kw: model)
         with (
             mock.patch("atomrl.lumen.models.megatron.get_args", return_value=args),
             pytest.raises(ValueError, match="requires --lumen-linear"),

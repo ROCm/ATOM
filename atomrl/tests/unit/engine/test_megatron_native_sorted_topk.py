@@ -78,10 +78,9 @@ def test_installs_once(router) -> None:
 
 
 def test_engine_and_actor_wire_the_option() -> None:
-    init = inspect.getsource(eng.MegatronNativeEngine.initialize)
-    assert (
-        'if ec.get("moe_router_sorted_topk"):' in init and "_sort_router_topk()" in init
-    )
+    from atomrl.lumen.patches.builders.moe import sort_router_topk
+
+    assert eng._sort_router_topk is sort_router_topk
     assert '"moe_router_sorted_topk": meg_cfg.get("moe_router_sorted_topk", False)' in (
         inspect.getsource(AtomActorWorker)
     )
