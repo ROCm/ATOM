@@ -4,11 +4,41 @@
 
 """CPU unit tests for DeepSeek-V4.1 vLLM plugin-mode DP+EP support."""
 
+import importlib.abc
+import importlib.machinery
 import sys
 import types
 
 import numpy as np
 import pytest
+
+
+def _stub_vllm_modules(monkeypatch):
+    def _stub_getattr(attr):
+        if attr.startswith("__") and attr.endswith("__"):
+            raise AttributeError(attr)
+        return type(attr, (), {})
+
+    class _VllmStubLoader(importlib.abc.Loader):
+        def create_module(self, spec):
+            mod = types.ModuleType(spec.name)
+            mod.__path__ = []
+            mod.__getattr__ = _stub_getattr
+            monkeypatch.setitem(sys.modules, spec.name, mod)
+            return mod
+
+        def exec_module(self, module):
+            pass
+
+    class _VllmStubFinder(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname, path, target=None):
+            if fullname == "vllm" or fullname.startswith("vllm."):
+                return importlib.machinery.ModuleSpec(
+                    fullname, _VllmStubLoader(), is_package=True
+                )
+            return None
+
+    monkeypatch.setattr(sys, "meta_path", [_VllmStubFinder(), *sys.meta_path])
 
 
 def _vllm_cfg(*, tp_size=1, dp_size=8, enable_ep=True):
@@ -57,15 +87,13 @@ def test_vllm_v41_dp_ep_enables_dp_attention(
 ):
     from aiter_stub import atom_under_stubs
 
+    _stub_vllm_modules(monkeypatch)
     with atom_under_stubs() as load_mod:
         plugin_config = load_mod("atom.plugin.config")
         bridge = load_mod("atom.plugin.vllm.deepseek_v41_bridge")
 
-    captured = {}
-
     class _FakeConfig:
         def __init__(self, **kwargs):
-            captured.update(kwargs)
             self.__dict__.update(kwargs)
 
     class _FakeCompilationConfig:
@@ -96,9 +124,12 @@ def test_vllm_v41_dp_ep_enables_dp_attention(
         ([16, 16, 16, 15], False),
     ],
 )
-def test_running_tokens_are_unified_from_gathered_dp_ranks(values, expected):
+def test_running_tokens_are_unified_from_gathered_dp_ranks(
+    monkeypatch, values, expected
+):
     from aiter_stub import atom_under_stubs
 
+    _stub_vllm_modules(monkeypatch)
     with atom_under_stubs() as load_mod:
         bridge = load_mod("atom.plugin.vllm.deepseek_v41_bridge")
 
