@@ -429,10 +429,10 @@ async fn each_stored_block_releases_the_oldest_held_prefill() {
     let seq: Vec<u32> = (0..8).collect();
     let charges: Vec<_> = (0..3).map(|_| charged(8)).collect();
     for (_, guard) in &charges {
-        partition.watch_prefill(lane, &seq, &guard.prefill_charge());
+        assert!(partition.watch_prefill(lane, &seq, &guard.prefill_charge()));
     }
     let (short, short_guard) = charged(3);
-    partition.watch_prefill(lane, &seq[..3], &short_guard.prefill_charge());
+    assert!(!partition.watch_prefill(lane, &seq[..3], &short_guard.prefill_charge()));
     let held = || {
         charges
             .iter()

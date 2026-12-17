@@ -99,10 +99,17 @@ impl Router {
         );
         let load = WorkerLoadGuard::new(worker.clone(), Some(&request.headers))
             .with_prefill_tokens(prefill_tokens);
-        if let (false, Some(monitor), Some(tokens)) =
-            (descriptor.stream, kv_events, descriptor.tokens)
+        // Non-streaming: held only while the rank's KV event can release it, as the first
+        // frame comes after the whole decode.
+        let charge = load.prefill_charge();
+        if !descriptor.stream
+            && !kv_events
+                .zip(descriptor.tokens)
+                .is_some_and(|(monitor, tokens)| {
+                    monitor.watch_prefill(worker.url(), tokens, &charge)
+                })
         {
-            monitor.watch_prefill(worker.url(), tokens, &load.prefill_charge());
+            charge.release();
         }
         let headers = match header_utils::inference_request_headers(
             &request.headers,

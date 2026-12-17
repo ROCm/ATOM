@@ -270,19 +270,17 @@ impl Pipeline {
     ) -> Result<TokenHandle, Response> {
         let placement = self.plan_for(payload, ctx).await?;
         let loads = PlanLoads::reserve(&placement, ctx.headers.as_ref());
-        // Non-streaming: the rank's KV event may release the prefill before the first chunk.
-        if let (
-            PlanLoads::Single(load),
-            PlacementPlan::Single { worker, .. },
-            false,
-            Some(monitor),
-        ) = (
-            &loads,
-            &placement,
-            ctx.original.is_streaming(),
-            &components.kv_event_monitor,
-        ) {
-            monitor.watch_prefill(worker.url(), &payload.token_ids, &load.prefill_charge());
+        // Non-streaming: held only while the rank's KV event can release it, as the first
+        // chunk comes after the whole decode.
+        if let (PlanLoads::Single(load), PlacementPlan::Single { worker, .. }, false) =
+            (&loads, &placement, ctx.original.is_streaming())
+        {
+            let charge = load.prefill_charge();
+            if !components.kv_event_monitor.as_ref().is_some_and(|monitor| {
+                monitor.watch_prefill(worker.url(), &payload.token_ids, &charge)
+            }) {
+                charge.release();
+            }
         }
         self.engine
             .dispatch(&placement, loads, payload, DispatchContext::of(ctx))

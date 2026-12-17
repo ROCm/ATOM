@@ -783,6 +783,79 @@ async fn non_streaming_prefill_is_released_by_the_kv_event_or_the_first_byte() {
     server.abort();
 }
 
+/// Without a watch to release it at the KV event, a non-streaming request is not charged,
+/// as its first byte comes only after the whole decode: with `--kv-events` off, or on with
+/// the worker's rank not followed.
+#[tokio::test]
+async fn non_streaming_prefill_without_a_kv_event_watch_is_not_charged() {
+    for kv_events in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (arrived, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+        let replies = Arc::new(tokio::sync::Semaphore::new(0));
+        let engine = Router::new().fallback({
+            let replies = replies.clone();
+            move || {
+                let (arrived, replies) = (arrived.clone(), replies.clone());
+                async move {
+                    arrived.send(()).unwrap();
+                    replies.acquire().await.unwrap().forget();
+                    ([(http::header::CONTENT_TYPE, "application/json")], "{}")
+                }
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, engine).await.unwrap() });
+        let pool = PreparePoolRuntime::new(default_pool()).unwrap();
+        let config = crate::config::RouterConfig {
+            policy: crate::config::PolicyConfig::Agentic {
+                request_token_equivalent: 512,
+                eviction_interval_secs: 120,
+                max_tree_size: 1 << 20,
+            },
+            kv_events,
+            disable_retries: true,
+            ..Default::default()
+        };
+        let app = Arc::new(
+            AppContext::from_config(config, 5, pool.handle())
+                .await
+                .unwrap(),
+        );
+        let router: Arc<dyn crate::routers::RouterTrait> = Arc::new(
+            crate::routers::http_router::Router::new(&app)
+                .await
+                .unwrap(),
+        );
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(&url).model_id("m").build());
+        app.worker_registry.register(worker.clone());
+        app.policy_registry.on_worker_added("m", None);
+        let body =
+            json!({"model": "m", "input_ids": (1..=8).collect::<Vec<u32>>(), "stream": false});
+        let request = InferenceEnvelope::parse(
+            "/generate".parse().unwrap(),
+            json_headers(),
+            Bytes::from(body.to_string()),
+            &app,
+        )
+        .await
+        .unwrap();
+        let routed_app = app.clone();
+        let response =
+            tokio::spawn(async move { router.route_inference(request, &routed_app).await });
+        let wait = Duration::from_secs(5);
+        tokio::time::timeout(wait, arrivals.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let in_flight = (worker.prefill_tokens(), worker.load());
+        assert_eq!(in_flight, (0, 1), "kv_events={kv_events}");
+        replies.add_permits(1);
+        let response = tokio::time::timeout(wait, response).await.unwrap().unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+        server.abort();
+    }
+}
+
 #[tokio::test]
 async fn sequential_prepare_preserves_deadline_and_body() {
     let raw = Bytes::from_static(br#"{ "model": "m", "text": "test", "extension": [1, 2] }"#);

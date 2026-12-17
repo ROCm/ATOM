@@ -63,8 +63,11 @@ pub(crate) struct Partition {
     /// Tokens of the prompts queued in `predictions`.
     queued_tokens: AtomicUsize,
     /// Prefill charges by the lane and last full prompt block they wait for, oldest first.
-    pub(super) watches: Mutex<HashMap<(HolderId, PrefixHash), VecDeque<Weak<PrefillCharge>>>>,
+    pub(super) watches: Mutex<HashMap<(HolderId, PrefixHash), Watches>>,
 }
+
+/// The charges waiting for one block on one lane, oldest first.
+pub(super) type Watches = VecDeque<Weak<PrefillCharge>>;
 
 enum Write {
     /// A rank's admitted batch; `reset` clears what the rank held first.
@@ -141,19 +144,24 @@ impl Partition {
         predictor
     }
 
-    /// Releases `charge` when the rank on `lane` stores the last full block of `tokens`;
-    /// a prompt shorter than a block has none to wait for.
+    /// Releases `charge` when the rank on `lane` stores the last full block of `tokens`, and
+    /// says whether it waits for that: a prompt shorter than a block has none to wait for.
     pub(crate) fn watch_prefill(
         &self,
         lane: HolderId,
         tokens: &[u32],
         charge: &Arc<PrefillCharge>,
-    ) {
-        if let Some(&last) = hash::prefix_hashes(tokens, self.block_size).last() {
-            let mut watches = self.watches.lock();
-            let waiting = watches.entry((lane, last)).or_default();
-            waiting.push_back(Arc::downgrade(charge));
-        }
+    ) -> bool {
+        let prefix = hash::prefix_hashes(tokens, self.block_size);
+        let Some(&last) = prefix.last() else {
+            return false;
+        };
+        let mut watches = self.watches.lock();
+        watches
+            .entry((lane, last))
+            .or_default()
+            .push_back(Arc::downgrade(charge));
+        true
     }
 
     /// Each block stored on `lane` releases the oldest charge waiting for it that is still

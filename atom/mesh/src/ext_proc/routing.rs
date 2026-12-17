@@ -192,12 +192,20 @@ impl EndpointRouter {
         };
         let load = WorkerLoadGuard::new(worker.clone(), Some(&request.headers))
             .with_prefill_tokens(prefill_tokens);
-        if let (false, Some(monitor), Some(tokens)) = (
-            input.stream,
-            &self.app.kv_event_monitor,
-            input.tokens.as_deref(),
-        ) {
-            monitor.watch_prefill(worker.url(), tokens, &load.prefill_charge());
+        // Non-streaming: held only while the rank's KV event can release it, as the first
+        // response body comes after the whole decode.
+        let charge = load.prefill_charge();
+        if !input.stream
+            && !self
+                .app
+                .kv_event_monitor
+                .as_ref()
+                .zip(input.tokens.as_deref())
+                .is_some_and(|(monitor, tokens)| {
+                    monitor.watch_prefill(worker.url(), tokens, &charge)
+                })
+        {
+            charge.release();
         }
         let address = match resolved.get(worker.url()) {
             Some(address) => *address,

@@ -376,6 +376,38 @@ async fn non_streaming_prefill_is_released_by_the_kv_event_or_the_first_response
     fixture.runtime.shutdown().await.unwrap();
 }
 
+/// Without a watch to release it at the KV event, a non-streaming request is not charged,
+/// as its first response body comes only after the whole decode: with `--kv-events` off,
+/// or on with the worker's rank not followed.
+#[tokio::test]
+async fn non_streaming_prefill_without_a_kv_event_watch_is_not_charged() {
+    for kv_events in [false, true] {
+        let fixture = Fixture::new(RouterConfig {
+            policy: mesh::config::PolicyConfig::Agentic {
+                request_token_equivalent: 512,
+                eviction_interval_secs: 120,
+                max_tree_size: 1 << 20,
+            },
+            kv_events,
+            ..Default::default()
+        })
+        .await;
+        let mut stream = fixture.open().await;
+        stream.request_headers("/generate").await;
+        let body =
+            serde_json::json!({"model": "test-model", "input_ids": (1..=8).collect::<Vec<u32>>()});
+        stream.body(body.to_string().as_bytes(), true).await;
+        assert!(matches!(stream.recv().await, Response::RequestHeaders(_)));
+        assert!(matches!(stream.recv().await, Response::RequestBody(_)));
+        let in_flight = (fixture.worker.prefill_tokens(), fixture.worker.load());
+        assert_eq!(in_flight, (0, 1), "kv_events={kv_events}");
+        stream.response_headers(false).await;
+        stream.response_body(b"{}", true).await;
+        fixture.unloaded().await;
+        fixture.runtime.shutdown().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn trailers_finish_request_and_response_without_body_eos() {
     let fixture = Fixture::new(RouterConfig::default()).await;

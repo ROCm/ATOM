@@ -222,17 +222,17 @@ impl KvEventMonitor {
         let _ = self.stores.set((stores, weight));
     }
 
-    /// Releases `charge` when `worker`'s followed rank stores the last full block of
-    /// `tokens`. Nothing waits without a followed rank or a full block.
-    pub fn watch_prefill(&self, worker: &str, tokens: &[u32], charge: &Arc<PrefillCharge>) {
+    /// Releases `charge` when `worker`'s followed rank stores the last full block of `tokens`,
+    /// and says whether it waits for that: not without a followed rank or a full block.
+    pub fn watch_prefill(&self, worker: &str, tokens: &[u32], charge: &Arc<PrefillCharge>) -> bool {
         // Under the entry's lock, so the rank keeps its lane until the charge waits on it, and
         // the lane's release drops the charge with the rank's other watches.
         let Some(subscription) = self.subscriptions.get(worker) else {
-            return;
+            return false;
         };
-        if let Some(((partition, lane), _)) = subscription.events() {
-            partition.watch_prefill(lane, tokens, charge);
-        }
+        subscription
+            .events()
+            .is_some_and(|((partition, lane), _)| partition.watch_prefill(lane, tokens, charge))
     }
 
     fn partition(&self, model_id: &str, pool: &'static str, block_size: u32) -> Arc<Partition> {

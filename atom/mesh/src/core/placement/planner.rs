@@ -122,6 +122,9 @@ impl DefaultPlanner {
 
         Ok(PlacementPlan::Single {
             policy_name: policy.name(),
+            // The router releases the charge at the response's first frame, which a
+            // non-streaming response sends only after decoding, so it keeps a non-streaming
+            // charge only where the rank's KV event can release it earlier (watch_prefill).
             prefill_tokens: prefill_tokens(&chosen, req),
             worker: chosen.worker,
         })
