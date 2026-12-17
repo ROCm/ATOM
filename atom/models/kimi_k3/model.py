@@ -1817,12 +1817,14 @@ class KimiKDAAttention(nn.Module):
 
         return causal_conv1d_split_qkv_triton_tile_fn
 
-    def _conv(self, mixed_qkv, kda_metadata, conv_state, state_indices_in):
+    def _conv(
+        self, mixed_qkv, kda_metadata, conv_state, state_indices_in, off_main=False
+    ):
         """A prefill's causal conv, split into q, k, v: aiter's token x channel
-        tile conv on a step the builder routed off main's path (no state fork),
-        else the row kernel."""
+        tile conv on a step the builder routed off main's path (``off_main``,
+        no state fork), else the row kernel."""
         md = kda_metadata
-        if _kda_route(md) != "main":
+        if off_main:
             return self._tile_conv(
                 mixed_qkv.transpose(0, 1),
                 self.conv_weight,
@@ -1882,8 +1884,10 @@ class KimiKDAAttention(nn.Module):
         """An eager prefill's recurrence, each request's final state and the
         step's checkpoints; returns ``[1, T, heads, head_dim]``. ``initial`` is
         None off main's path (``kda_route`` paged or split), else the gathered
-        initial states."""
-        if _kda_route(kda_metadata) == "split":
+        initial states. The builder plans a split (``kda_split``) only for a
+        step it routes "split", so the route needs no second read here."""
+        ckpt = getattr(kda_metadata, "ssm_checkpoints", None)
+        if initial is None and ckpt is not None and "kda_split" in ckpt:
             return run_checkpoint_split(
                 self,
                 q,
@@ -1895,11 +1899,10 @@ class KimiKDAAttention(nn.Module):
                 mixed_qkv,
                 conv_state,
                 ssm_state,
-                kda_metadata.ssm_checkpoints["kda_split"],
+                ckpt["kda_split"],
             )
         state_indices = kda_metadata.non_spec_state_indices_tensor
         query_start_loc = kda_metadata.non_spec_query_start_loc
-        ckpt = getattr(kda_metadata, "ssm_checkpoints", None)
         if initial is None:
             # The kernels wrote the final states into the pool.
             kda_out = self._run_kda_paged(q, k, v, gate, beta, kda_metadata, ssm_state)
@@ -2069,7 +2072,10 @@ class KimiKDAAttention(nn.Module):
         query_start_loc = kda_metadata.non_spec_query_start_loc
 
         if kda_metadata.num_prefills > 0:
-            q, k, v = self._conv(mixed_qkv, kda_metadata, conv_state, state_indices_in)
+            off_main = _kda_route(kda_metadata) != "main"  # read once a layer
+            q, k, v = self._conv(
+                mixed_qkv, kda_metadata, conv_state, state_indices_in, off_main
+            )
             q = rearrange(q, "t (h d) -> 1 t h d", d=self.head_dim)
             k = rearrange(k, "t (h d) -> 1 t h d", d=self.head_dim)
             v = rearrange(v, "t (h d) -> 1 t h d", d=self.head_dim)
@@ -2081,7 +2087,7 @@ class KimiKDAAttention(nn.Module):
             # None off main's path: the kernels read the pool in place.
             initial = (
                 None
-                if _kda_route(kda_metadata) != "main"
+                if off_main
                 else gather_kda_initial_state(
                     ssm_state, state_indices_in, kda_metadata.has_initial_state
                 )
@@ -2326,9 +2332,9 @@ class KimiKDAAttention(nn.Module):
     # ---- The prefill split's steps (`_forward_prefill_split`): those of
     # `_forward_impl`'s prefill, apart so a token-graph recording can break
     # around the recurrence. `_forward_impl` keeps them inline: the plugins call
-    # it directly, outside the op, and would pay for every call. It calls only
-    # the two route dispatches, `_conv` and `_settle_prefill`, one call each a
-    # layer, so every route is decided in one place.
+    # it directly, outside the op, and would pay for every call. It reads the
+    # step's route once a layer (`_kda_route`) and hands it to the two route
+    # dispatches, `_conv` and `_settle_prefill`, one call each a layer.
 
     def _state(self, fwd_ctx):
         """This layer's conv and SSM state, the conv state channel-major as the

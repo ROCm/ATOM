@@ -743,7 +743,7 @@ def test_a_step_off_mains_route_runs_aiters_tile_conv(route, monkeypatch, k3_mod
         has_initial_state="has",
     )
     qkv = torch.zeros(3, 6)
-    assert layer._conv(qkv, md, "conv", "read") == "qkv"
+    assert layer._conv(qkv, md, "conv", "read", route != "main") == "qkv"
     if route == "main":
         assert calls == [("row", "read")]
         return

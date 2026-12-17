@@ -79,11 +79,13 @@ def test_a_short_resumed_tail_takes_the_token_recurrence(monkeypatch, k3):
     monkeypatch.setattr(k3.split, "TAIL_RECURRENT_MAX", 6)
     targets, batch = [(0, 7, 1024, 0, 10)], step([1025], cached=[131072])
     plan = k3.split.plan_checkpoint_split(targets, batch)
-    assert [b.tail for b in plan.blocks] == [0, 1]
-    assert plan.values["split_tail"] == [10, 10]
+    # Every tail block is TAIL_RECURRENT_MAX wide (one compiled kernel); the
+    # 1-token row writes after its only token and pads the rest with -1.
+    assert [b.tail for b in plan.blocks] == [0, 6]
+    assert plan.values["split_tail"] == [10] * 6 + [10] + [-1] * 5
     split = bound(k3, targets, batch)
     assert split.blocks[0].tail is None
-    assert split.blocks[1].tail.tolist() == [[[10]], [[10]]]
+    assert split.blocks[1].tail.tolist() == [[[10] * 6], [[10] + [-1] * 5]]
     # A tail past the limit stays on FlashKDA.
     longer = k3.split.plan_checkpoint_split(targets, step([1031], cached=[1]))
     assert [b.tail for b in longer.blocks] == [0, 0]
@@ -101,7 +103,7 @@ def test_a_short_block_holding_a_fresh_row_stays_on_flash_kda(monkeypatch, k3):
     assert [b.tail for b in fresh.blocks] == [0, 0]
     # The same block with both rows resuming takes the recurrence.
     resumed = k3.split.plan_checkpoint_split(targets, step([1025, 4], cached=[4096, 8]))
-    assert [b.tail for b in resumed.blocks] == [0, 4]
+    assert [b.tail for b in resumed.blocks] == [0, 6]
 
 
 def test_a_fresh_row_starts_its_first_block_from_zero(k3):
