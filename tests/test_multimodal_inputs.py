@@ -493,10 +493,11 @@ def test_transparency_is_put_over_white():
     assert over_white(rgb) is rgb
 
 
-def test_every_builder_but_kimi_reads_transparency_over_white(monkeypatch):
+def test_every_builder_but_kimi_reads_transparency_through_over_white(monkeypatch):
     """Kimi-K3's processor composites over its own chessboard after its
     resize; every other builder's processor would drop the alpha, so it is
-    handed the image over white: a registered one, or Qwen's fallback."""
+    handed the image through ``over_white`` (over white where the color under
+    the transparency is gone): a registered one, or Qwen's fallback."""
     from PIL import Image
 
     from atom.multimodal import processing, registry
