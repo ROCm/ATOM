@@ -6,7 +6,15 @@
 The owner processes hold the Store's memory; this client mounts nothing
 (``global_segment_size=0``) and keeps no staging buffer (``local_buffer_size=0``)
 -- every put and get moves bytes straight between a registered caller buffer
-and an owner over RDMA (or TCP).
+and an owner over RDMA (or TCP). A local segment (``local_segment_bytes``) is
+pinned DRAM of this process that puts prefer.
+
+Tiers: with ``lead_segments`` or ``spill_segments`` every put names, in order,
+the lead segments (the decode tray's HBM slice paired with this GPU), the
+local segment, then the spill segments (the decode tray's DRAM owners), as
+``ReplicateConfig.preferred_segments``; a master with strict placement uses no
+other segment. A key in a device segment moves over UALink through the HIP
+transport, one in a remote host segment through Mooncake's device relay.
 
 Mooncake facts this wrapper is shaped by (v0.3.14):
 
@@ -158,6 +166,21 @@ def _new_replicate_config(group_ids: list[str]) -> Any:
     return config
 
 
+def _new_tiered_config(group_ids: list[str] | None, segments: list[str]) -> Any:
+    """A one-replica ``ReplicateConfig`` placing each key on ``segments``, the
+    first that has room (in order, under strict placement on the master);
+    with ``group_ids`` it also groups each key, as :func:`_new_replicate_config`.
+    Naming more segments than replicas needs a Mooncake that allows it (the
+    tiered P/D build)."""
+    from mooncake.store import ReplicateConfig
+
+    config = ReplicateConfig()
+    if group_ids is not None:
+        config.group_ids = list(group_ids)
+    config.preferred_segments = list(segments)
+    return config
+
+
 def _new_marker_config(replicas: int) -> Any:
     """A ``ReplicateConfig`` for a marker: hard-pinned, up to ``replicas`` copies."""
     from mooncake.store import ReplicateConfig
@@ -184,6 +207,8 @@ class MooncakeStoreClient:
         protocol: str,
         rdma_devices: str,
         local_segment_bytes: int = 0,
+        lead_segments: tuple[str, ...] = (),
+        spill_segments: tuple[str, ...] = (),
     ) -> None:
         self.master_server_addr = master_server_addr
         self.rdma_devices = rdma_devices
@@ -193,6 +218,9 @@ class MooncakeStoreClient:
         self._local_segment: Any = None
         self._local_segment_ids: list[Any] = []
         self.preferred_segment: str | None = None
+        # The tiers around it, in order: before it, then after it.
+        self.lead_segments: tuple[str, ...] = tuple(lead_segments)
+        self.spill_segments: tuple[str, ...] = tuple(spill_segments)
         if local_segment_bytes and "MC_STORE_MEMCPY" not in os.environ:
             # A replica in this process's own segment is a local copy only
             # with Mooncake's memcpy path on, which it turns off whenever a
@@ -271,6 +299,19 @@ class MooncakeStoreClient:
             os.environ.get("MC_STORE_MEMCPY", ""),
         )
 
+    @property
+    def tiered(self) -> bool:
+        """Whether puts name tiers (lead or spill segments), not only the
+        local segment."""
+        return bool(self.lead_segments or self.spill_segments)
+
+    def preferred_segments(self) -> list[str]:
+        """Where this client's puts go, in order: its lead segments, its local
+        segment, then its spill segments, each named once; empty when it names
+        none."""
+        own = [self.preferred_segment] if self.preferred_segment else []
+        return list(dict.fromkeys([*self.lead_segments, *own, *self.spill_segments]))
+
     # -- memory registration ---------------------------------------------
     def register(self, ptr: int, nbytes: int) -> None:
         """Register a buffer the zero-copy calls may move bytes to or from.
@@ -327,6 +368,7 @@ class MooncakeStoreClient:
 
         ``group_ids`` puts each key in that Mooncake group, which the master
         evicts whole. A key that already exists keeps the group it was put in.
+        A tiered client names its segments, in order, on every put.
 
         Raises:
             CallRefused: Before ``batch_put_from`` was called (duplicate keys,
@@ -336,7 +378,16 @@ class MooncakeStoreClient:
         """
         self._check_unique(keys)
         args: list[Any] = [list(keys), [int(p) for p in ptrs], [int(s) for s in sizes]]
-        if group_ids is not None:
+        if self.tiered:
+            segments = self.preferred_segments()
+            try:
+                args.append(_new_tiered_config(group_ids, segments))
+            except Exception as exc:
+                raise CallRefused(
+                    "Mooncake Store could not place a put's keys on the segments "
+                    f"{segments}: {exc!r}"
+                ) from exc
+        elif group_ids is not None:
             try:
                 config = _new_replicate_config(group_ids)
                 if self.preferred_segment:

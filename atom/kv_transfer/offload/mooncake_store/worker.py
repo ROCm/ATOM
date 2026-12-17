@@ -95,6 +95,59 @@ def _require_rdma_environment() -> None:
         )
 
 
+_FALSE_SWITCHES = ("0", "false", "off", "no")
+# Mooncake's device relay: the worker's HBM transfer pool as the relay's device
+# source, and strict, so that another host's DRAM is reached through the relay
+# or not at all, never over the NIC.
+_RELAY_ON_SWITCHES = (
+    "MC_STORE_DEVICE_RELAY_DEVICE_SOURCE",
+    "MC_STORE_DEVICE_RELAY_STRICT",
+)
+
+
+def _prepare_relay_environment(
+    relay_mib: int, slot_mib: int, gpu_index: int | None
+) -> None:
+    """Mooncake device-relay settings, set before the client exists.
+
+    The relay stages keys on this worker's own GPU only: Mooncake would
+    otherwise spread them over every device the process sees, and a worker's
+    copies to a neighbour's GPU would cross the tray's links for nothing. The
+    worker's side of every transfer is its transfer pool in HBM, which the
+    relay takes as a device source; strict, a transfer to another host's DRAM
+    that the relay cannot take fails (-1011) instead of going over the NIC.
+    Values the operator set win, except turning either of those two off.
+    """
+    for name in _RELAY_ON_SWITCHES:
+        value = os.environ.get(name, "").strip()
+        if value.lower() in _FALSE_SWITCHES:
+            raise ValueError(
+                f"mooncake_store.relay_mib needs {name} on; unset it (got {value!r}): "
+                "off, another host's DRAM would be reached over the NIC or not at all"
+            )
+    defaults = {
+        "MC_STORE_DEVICE_RELAY_SIZE_MB": str(int(relay_mib)),
+        "MC_STORE_DEVICE_RELAY_SLOT_MB": str(int(slot_mib)),
+        **dict.fromkeys(_RELAY_ON_SWITCHES, "1"),
+    }
+    if gpu_index is not None:
+        defaults["MC_STORE_DEVICE_RELAY_DEVICES"] = str(int(gpu_index))
+    for name, value in defaults.items():
+        if not os.environ.get(name, "").strip():
+            os.environ[name] = value
+
+
+def _relay_staging_bytes(cfg: Any) -> int:
+    """HBM the device relay stages in on this worker's GPU: the operator's
+    ``MC_STORE_DEVICE_RELAY_SIZE_MB`` where set, since it wins in
+    `_prepare_relay_environment`, else ``mooncake_store.relay_mib``."""
+    if cfg.relay_mib <= 0:
+        return 0
+    text = os.environ.get("MC_STORE_DEVICE_RELAY_SIZE_MB", "").strip()
+    mib = int(text) if text.isdigit() else int(cfg.relay_mib)
+    return mib << 20
+
+
 def _device_index(device: torch.device) -> int:
     if device.type == "cuda" and device.index is not None:
         return int(device.index)
@@ -113,11 +166,23 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         # Places the taint marker in this worker's Store; and when a load
         # next looks for one there (`_load_refusal`).
         self._taint_marker: TaintMarker | None = None
+        # The worker's GPU ordinal, known once `_select_endpoint` ran.
+        self._gpu_index: int | None = None
 
     # -- the backend ------------------------------------------------------
     @classmethod
     def _parse_store_config(cls, kv_transfer_config: Any) -> Any:
         return parse_mooncake_store_config(kv_transfer_config)
+
+    @classmethod
+    def kv_budget_reserve_bytes(cls, config: Any) -> int:
+        """The Store worker's reserve, plus the device relay's staging, which
+        Mooncake allocates on this worker's GPU when the client is made, after
+        the KV cache is sized (`mooncake_store.relay_mib`)."""
+        kvc = getattr(config, "kv_transfer_config", {}) or {}
+        return super().kv_budget_reserve_bytes(config) + _relay_staging_bytes(
+            cls._parse_store_config(kvc)
+        )
 
     @staticmethod
     def _check_engine_compatibility(store_cfg: Any, config: Any) -> None:
@@ -148,6 +213,11 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         if cfg.protocol == "rdma":
             _require_rdma_environment()
             nic = requester_rdma_device(_device_index(device), cfg)
+        elif (cfg.relay_mib > 0 or cfg.paired_segments) and torch.device(
+            device
+        ).type == "cuda":
+            # The relay stages on this GPU, and the GPU picks its paired segments.
+            self._gpu_index = _device_index(device)
         return nic, cfg.pool_of(nic)
 
     def _endpoint_log(self, endpoint: tuple[str | None, StorePool]) -> str:
@@ -159,6 +229,11 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
     ) -> store_client.MooncakeStoreClient:
         nic, store_pool = endpoint
         cfg = self._store_cfg
+        if cfg.relay_mib > 0:
+            _prepare_relay_environment(
+                cfg.relay_mib, cfg.relay_slot_mib, self._gpu_index
+            )
+        lead, spill = cfg.placement(self._gpu_index)
         client = store_client.MooncakeStoreClient(
             local_hostname=cfg.local_hostname,
             metadata_server=store_pool.metadata,
@@ -166,7 +241,19 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
             protocol=cfg.protocol,
             rdma_devices=nic or "",
             local_segment_bytes=cfg.local_segment_bytes,
+            lead_segments=lead,
+            spill_segments=spill,
         )
+        if client.tiered:
+            logger.info(
+                "Mooncake Store offload: puts go to %s in order; device relay %s "
+                "MiB on device %s (slot %s MiB, strict %s)",
+                client.preferred_segments(),
+                os.environ.get("MC_STORE_DEVICE_RELAY_SIZE_MB", "0"),
+                os.environ.get("MC_STORE_DEVICE_RELAY_DEVICES", "-"),
+                os.environ.get("MC_STORE_DEVICE_RELAY_SLOT_MB", "-"),
+                os.environ.get("MC_STORE_DEVICE_RELAY_STRICT", "-"),
+            )
         # Before the probe, whose put may leave a write behind.
         self._taint_marker = TaintMarker(client)
         return client

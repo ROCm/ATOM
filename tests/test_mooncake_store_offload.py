@@ -20,6 +20,7 @@ import ctypes
 import json
 import logging
 import math
+import os
 import shutil
 import sys
 import threading
@@ -64,6 +65,7 @@ from atom.kv_transfer.offload.dense.kv_byte_codec import DenseKVByteCodec
 from atom.kv_transfer.offload.kv_store import pool as pool_mod
 from atom.kv_transfer.offload.kv_store import scheduler as store_scheduler_mod
 from atom.kv_transfer.offload.kv_store import worker as store_worker_mod
+from atom.kv_transfer.offload.kv_store.client import CallRefused
 from atom.kv_transfer.offload.metadata import (
     LMCacheOffloadMetadata,
     LMCacheReqMeta,
@@ -156,6 +158,8 @@ class FakeStore:
         self.groups: dict[str, str] = {}
         # Each put's group ids; None for a put without a ReplicateConfig.
         self.put_group_ids: list[list[str] | None] = []
+        # Each put's preferred segments; None for a put that names none.
+        self.put_preferred: list[list[str] | None] = []
         self.setup_args: tuple | None = None
         self.registered: dict[int, int] = {}
         self.calls: list[tuple] = []
@@ -212,8 +216,13 @@ class FakeStore:
 
     def batch_put_from(self, keys, ptrs, sizes, config=None):
         self.calls.append(("put", list(keys)))
-        group_ids = None if config is None else list(config.group_ids)
+        raw_groups = None if config is None else getattr(config, "group_ids", None)
+        group_ids = None if raw_groups is None else list(raw_groups)
         self.put_group_ids.append(group_ids)
+        preferred = (
+            None if config is None else getattr(config, "preferred_segments", None)
+        )
+        self.put_preferred.append(None if preferred is None else list(preferred))
         self._maybe_raise("put")
         if group_ids is not None and len(group_ids) != len(keys):
             return [store_client.INVALID_PARAMS] * len(keys)
@@ -5548,7 +5557,10 @@ class _SegmentStore:
 
     def mount_segment(self, ptr, nbytes, protocol):
         self.calls.append(("mount", ptr, nbytes, protocol))
-        return {"ret": self.mount_rc, "segment_ids": ["seg-1"] if not self.mount_rc else []}
+        return {
+            "ret": self.mount_rc,
+            "segment_ids": ["seg-1"] if not self.mount_rc else [],
+        }
 
     def get_hostname(self):
         return "10.0.0.2:15000"
@@ -5616,3 +5628,447 @@ def test_client_refused_local_segment_closes_and_raises(monkeypatch):
     with pytest.raises(RuntimeError, match="local segment"):
         _local_segment_client(monkeypatch, store)
     assert store.calls[-1] == ("close",)
+
+
+# -- P/D tiers: spill and paired segments, the strict device relay, owners -------
+
+_RELAY_SIZE = "MC_STORE_DEVICE_RELAY_SIZE_MB"
+_RELAY_SLOT = "MC_STORE_DEVICE_RELAY_SLOT_MB"
+_RELAY_DEVICES = "MC_STORE_DEVICE_RELAY_DEVICES"
+_RELAY_DEVICE_SOURCE = "MC_STORE_DEVICE_RELAY_DEVICE_SOURCE"
+_RELAY_STRICT = "MC_STORE_DEVICE_RELAY_STRICT"
+_SEGMENT_DEVICE = "MC_STORE_SEGMENT_DEVICE"
+_PIN = "MC_STORE_PIN_MEMORY_MAX_BYTES"
+_RELAY_ENV = (
+    _RELAY_SIZE,
+    _RELAY_SLOT,
+    _RELAY_DEVICES,
+    _RELAY_DEVICE_SOURCE,
+    _RELAY_STRICT,
+)
+_OWNER_ENV = (*_RELAY_ENV, _SEGMENT_DEVICE, _PIN)
+D_DRAM = ("10.0.0.3:17811", "10.0.0.3:17810")
+D_HBM = ("10.0.0.3:17820", "10.0.0.3:17821", "10.0.0.3:17822", "10.0.0.3:17823")
+
+
+def _clear_env(monkeypatch, *names):
+    """Unset ``names`` for the test and put back afterwards what they were,
+    whatever the code under test wrote to ``os.environ`` meanwhile: a plain
+    ``delenv`` of an unset name records nothing to restore."""
+    for name in names:
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+
+
+def test_config_tiers_default_off():
+    cfg = parse_mooncake_store_config(_extra())
+    assert (cfg.spill_segments, cfg.paired_segments, cfg.relay_mib) == ((), (), 0)
+    assert cfg.placement(0) == ((), ())
+
+
+def test_config_takes_a_relay_and_ordered_spill_segments_over_hip():
+    cfg = parse_mooncake_store_config(
+        _extra(
+            protocol="hip",
+            local_segment_gib=4,
+            relay_mib=1024,
+            relay_slot_mib=32,
+            spill_segments=list(D_DRAM),
+        )
+    )
+    assert (cfg.relay_mib, cfg.relay_slot_mib, cfg.relay_bytes) == (1024, 32, 1 << 30)
+    assert cfg.spill_segments == D_DRAM
+    assert cfg.placement(1) == ((), D_DRAM)
+
+
+def test_config_relay_needs_hip_and_room_for_two_slots():
+    with pytest.raises(
+        ValueError, match="relay_mib needs mooncake_store.protocol 'hip'"
+    ):
+        parse_mooncake_store_config(_extra(protocol="tcp", relay_mib=1024))
+    with pytest.raises(ValueError, match="must hold two slots"):
+        parse_mooncake_store_config(
+            _extra(protocol="hip", relay_mib=16, relay_slot_mib=16)
+        )
+    with pytest.raises(ValueError, match="relay_mib"):
+        parse_mooncake_store_config(_extra(protocol="hip", relay_mib=-1))
+
+
+def test_config_spill_segments_off_rdma_need_the_relay():
+    # Over hip or tcp another host's DRAM without the relay would cross the NIC.
+    for protocol in ("hip", "tcp"):
+        with pytest.raises(ValueError, match="needs the device relay"):
+            parse_mooncake_store_config(
+                _extra(protocol=protocol, spill_segments=[D_DRAM[0]])
+            )
+    cfg = parse_mooncake_store_config(
+        _extra(protocol="rdma", spill_segments=[D_DRAM[0]])
+    )
+    assert cfg.spill_segments == (D_DRAM[0],)
+
+
+@pytest.mark.parametrize(
+    "value, match",
+    [
+        ("10.0.0.3:17810", "JSON list"),
+        (["10.0.0.3"], "host:port"),
+        (["10.0.0.3:17810", "10.0.0.3:17810"], "twice"),
+        ([" 10.0.0.3:1"], "without spaces"),
+    ],
+)
+def test_config_refuses_bad_spill_segments(value, match):
+    with pytest.raises(ValueError, match=match):
+        parse_mooncake_store_config(
+            _extra(protocol="hip", relay_mib=64, spill_segments=value)
+        )
+
+
+def test_config_pairs_each_gpu_with_its_segments_before_the_local_one():
+    # M3.1 PP2 + DEP4: two prefill workers, four decode GPUs lending HBM.
+    cfg = parse_mooncake_store_config(
+        _extra(
+            protocol="hip",
+            relay_mib=64,
+            paired_segments=[[D_HBM[0], D_HBM[2]], [D_HBM[1], D_HBM[3]]],
+            spill_segments=list(D_DRAM),
+        )
+    )
+    assert cfg.paired_segments == ((D_HBM[0], D_HBM[2]), (D_HBM[1], D_HBM[3]))
+    assert cfg.placement(0) == ((D_HBM[0], D_HBM[2]), D_DRAM)
+    assert cfg.placement(1) == ((D_HBM[1], D_HBM[3]), D_DRAM)
+    # GPU i takes entry i mod the entries; no GPU ordinal takes entry 0.
+    assert cfg.placement(3) == ((D_HBM[1], D_HBM[3]), D_DRAM)
+    assert cfg.placement(None) == ((D_HBM[0], D_HBM[2]), D_DRAM)
+    # A plain string is an entry of one; paired_first off: after the local one.
+    later = parse_mooncake_store_config(
+        _extra(protocol="hip", paired_segments=list(D_HBM[:2]), paired_first=False)
+    )
+    assert later.paired_segments == ((D_HBM[0],), (D_HBM[1],))
+    assert later.placement(1) == ((), (D_HBM[1],))
+
+
+def test_config_paired_segments_need_hip_and_name_each_segment_once():
+    with pytest.raises(ValueError, match="need mooncake_store.protocol 'hip'"):
+        parse_mooncake_store_config(_extra(protocol="tcp", paired_segments=[D_HBM[0]]))
+    for paired, spill in (
+        ([D_HBM[0]], [D_HBM[0]]),
+        ([[D_HBM[0], D_HBM[1]], [D_HBM[1]]], []),
+    ):
+        with pytest.raises(ValueError, match="name a segment twice"):
+            parse_mooncake_store_config(
+                _extra(
+                    protocol="hip",
+                    relay_mib=64 if spill else 0,
+                    paired_segments=paired,
+                    spill_segments=spill,
+                )
+            )
+    with pytest.raises(ValueError, match="names no segment"):
+        parse_mooncake_store_config(_extra(protocol="hip", paired_segments=[[]]))
+    with pytest.raises(ValueError, match="paired_first must be true or false"):
+        parse_mooncake_store_config(_extra(protocol="hip", paired_first=1))
+
+
+def _tiered_client(monkeypatch, store, *, nbytes=4 << 20, lead=(), spill=()):
+    monkeypatch.setattr(store_client, "_new_distributed_store", lambda: store)
+    monkeypatch.setattr(
+        store_client, "_alloc_pinned", lambda n: (bytearray(16), 0x7F0000000000)
+    )
+    monkeypatch.setattr(
+        store_client,
+        "_new_tiered_config",
+        lambda group_ids, segments: SimpleNamespace(
+            group_ids=None if group_ids is None else list(group_ids),
+            preferred_segments=list(segments),
+        ),
+    )
+    _clear_env(monkeypatch, "MC_STORE_MEMCPY")
+    return store_client.MooncakeStoreClient(
+        local_hostname="10.0.0.2",
+        metadata_server=METADATA,
+        master_server_addr=MASTER,
+        protocol="hip",
+        rdma_devices="",
+        local_segment_bytes=nbytes,
+        lead_segments=lead,
+        spill_segments=spill,
+    )
+
+
+def test_a_tiered_client_names_its_paired_local_and_spill_segments_on_every_put(
+    monkeypatch,
+):
+    store = _SegmentStore()
+    # The local segment named again among the spill ones is tried once, first.
+    client = _tiered_client(
+        monkeypatch,
+        store,
+        lead=(D_HBM[0],),
+        spill=(D_DRAM[0], "10.0.0.2:15000", D_DRAM[1]),
+    )
+    expected = [D_HBM[0], "10.0.0.2:15000", D_DRAM[0], D_DRAM[1]]
+    assert client.tiered and client.preferred_segments() == expected
+    # Grouped chunks and an ungrouped put (the startup probe's) alike.
+    assert client.put(["k0"], [0x1000], [8], group_ids=["g0"]) == [0]
+    assert store.configs[-1].preferred_segments == expected
+    assert store.configs[-1].group_ids == ["g0"]
+    assert client.put(["k1"], [0x1000], [8]) == [0]
+    assert store.configs[-1].preferred_segments == expected
+    assert store.configs[-1].group_ids is None
+    client.close()
+
+
+def test_a_tiered_client_without_a_local_segment_names_its_tiers_only(monkeypatch):
+    store = _SegmentStore()
+    client = _tiered_client(monkeypatch, store, nbytes=0, spill=D_DRAM)
+    assert client.preferred_segment is None
+    assert client.preferred_segments() == list(D_DRAM)
+    client.put(["k0"], [0x1000], [8], group_ids=["g0"])
+    assert store.configs[-1].preferred_segments == list(D_DRAM)
+    client.close()
+
+
+def test_a_config_the_binding_refuses_is_refused_before_the_put(monkeypatch):
+    store = _SegmentStore()
+    client = _tiered_client(monkeypatch, store, spill=D_DRAM)
+
+    def refuse(group_ids, segments):
+        raise ValueError("preferred_segments longer than replica_num")
+
+    monkeypatch.setattr(store_client, "_new_tiered_config", refuse)
+    with pytest.raises(CallRefused, match="could not place a put's keys"):
+        client.put(["k0"], [0x1000], [8], group_ids=["g0"])
+    assert store.configs == []
+    client.close()
+
+
+def test_relay_environment_stages_on_the_workers_own_gpu_strictly(monkeypatch):
+    _clear_env(monkeypatch, *_RELAY_ENV)
+    worker_mod._prepare_relay_environment(1024, 32, 1)
+    # The worker's side is its HBM transfer pool (a device source), and
+    # another host's DRAM goes through the relay or not at all.
+    assert {name: os.environ[name] for name in _RELAY_ENV} == {
+        _RELAY_SIZE: "1024",
+        _RELAY_SLOT: "32",
+        _RELAY_DEVICES: "1",
+        _RELAY_DEVICE_SOURCE: "1",
+        _RELAY_STRICT: "1",
+    }
+    # The operator's settings win ...
+    monkeypatch.setenv(_RELAY_DEVICES, "0,1")
+    monkeypatch.setenv(_RELAY_SIZE, "64")
+    worker_mod._prepare_relay_environment(1024, 32, 0)
+    assert (os.environ[_RELAY_DEVICES], os.environ[_RELAY_SIZE]) == ("0,1", "64")
+    # ... except turning the device source or strictness off.
+    for name in (_RELAY_DEVICE_SOURCE, _RELAY_STRICT):
+        monkeypatch.setenv(name, "0")
+        with pytest.raises(ValueError, match=f"needs {name} on"):
+            worker_mod._prepare_relay_environment(1024, 32, 0)
+        monkeypatch.setenv(name, "1")
+    # Without a GPU ordinal the device list stays Mooncake's default.
+    monkeypatch.delenv(_RELAY_DEVICES)
+    worker_mod._prepare_relay_environment(1024, 32, None)
+    assert _RELAY_DEVICES not in os.environ
+
+
+def test_the_kv_budget_holds_back_the_relay_staging(cluster, one_rank, monkeypatch):
+    for name in (
+        "OFFLOAD_COPY_WORKERS",
+        "OFFLOAD_LOAD_WORKERS",
+        "OFFLOAD_GPU_STAGING_MAX_BYTES",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    _clear_env(monkeypatch, _RELAY_SIZE)
+
+    def reserve(**extra):
+        config = _config(
+            extra=_extra(protocol="hip", save_pool_mib=3, load_pool_mib=5, **extra)
+        )
+        return KVConnectorFactory.kv_budget_reserve_bytes(config)
+
+    # Mooncake allocates the relay's staging on the worker's GPU when the
+    # client is made, after the KV cache is sized.
+    plain = reserve()
+    assert reserve(relay_mib=64) - plain == 64 << 20
+    # The operator's size wins in the worker's environment, and so here.
+    monkeypatch.setenv(_RELAY_SIZE, "256")
+    assert reserve(relay_mib=64) - plain == 256 << 20
+    assert reserve() == plain
+
+
+def test_a_worker_names_its_paired_then_its_spill_segments(
+    cluster, one_rank, monkeypatch
+):
+    config = _config(
+        extra=_extra(
+            protocol="hip",
+            save_pool_mib=1,
+            load_pool_mib=1,
+            relay_mib=64,
+            paired_segments=[[D_HBM[0], D_HBM[2]], [D_HBM[1], D_HBM[3]]],
+            spill_segments=list(D_DRAM),
+        )
+    )
+    monkeypatch.setattr(
+        store_client,
+        "_new_tiered_config",
+        lambda group_ids, segments: SimpleNamespace(
+            group_ids=None if group_ids is None else list(group_ids),
+            preferred_segments=list(segments),
+        ),
+    )
+    _clear_env(monkeypatch, *_RELAY_ENV, "MC_STORE_MEMCPY")
+    worker = MooncakeStoreOffloadConnector(config)
+    try:
+        worker.register_kv_caches(_kv_caches(), num_blocks=8)
+        [store] = cluster.stores
+        assert store.setup_args[4] == "hip"
+        # A CPU worker has no GPU ordinal: entry 0 (`placement` picks by GPU).
+        expected = [D_HBM[0], D_HBM[2], *D_DRAM]
+        assert worker._client.preferred_segments() == expected
+        assert os.environ[_RELAY_STRICT] == os.environ[_RELAY_DEVICE_SOURCE] == "1"
+        # The startup probe's put already named them, in that order.
+        assert store.put_preferred and all(
+            preferred == expected for preferred in store.put_preferred
+        )
+    finally:
+        worker.close()
+
+
+def test_a_dram_owner_pins_its_segment_and_runs_the_relay_strictly(monkeypatch):
+    from atom.kv_transfer.offload.mooncake_store import store_owner
+
+    _clear_env(monkeypatch, *_OWNER_ENV)
+    assert store_owner.owner_environment(300 << 30, 1024, 16, [0, 1]) == {
+        _PIN: str(300 << 30),
+        _RELAY_SIZE: "1024",
+        _RELAY_SLOT: "16",
+        _RELAY_DEVICES: "0,1",
+        _RELAY_STRICT: "1",
+    }
+    # Every device it sees when none is named; what the operator set is kept.
+    monkeypatch.setenv(_RELAY_SIZE, "64")
+    env = store_owner.owner_environment(1 << 30, 1024, 16, [])
+    assert _RELAY_DEVICES not in env and _RELAY_SIZE not in env
+    with pytest.raises(ValueError, match="two slots"):
+        store_owner.owner_environment(1 << 30, 16, 16, [])
+    # Without the relay the prefill would reach this DRAM over the NIC.
+    with pytest.raises(ValueError, match="needs --relay-mib"):
+        store_owner.owner_environment(1 << 30, 0, 16, [])
+    # A segment device left in the environment would put the segment in HBM.
+    monkeypatch.setenv(_SEGMENT_DEVICE, "1")
+    with pytest.raises(ValueError, match="or pass --hbm-device"):
+        store_owner.owner_environment(1 << 30, 1024, 16, [])
+
+
+def test_an_hbm_owner_names_its_gpu_and_needs_no_relay(monkeypatch):
+    from atom.kv_transfer.offload.mooncake_store import store_owner
+
+    _clear_env(monkeypatch, *_OWNER_ENV)
+    assert store_owner.owner_environment(64 << 30, 0, 16, [], hbm_device=2) == {
+        _RELAY_STRICT: "1",
+        _SEGMENT_DEVICE: "2",
+    }
+    # The flag names the GPU, whatever the environment says.
+    monkeypatch.setenv(_SEGMENT_DEVICE, "0")
+    env = store_owner.owner_environment(64 << 30, 0, 16, [], hbm_device=3)
+    assert env[_SEGMENT_DEVICE] == "3"
+    # Strictness may not be turned off, on either kind of owner.
+    monkeypatch.setenv(_RELAY_STRICT, "0")
+    with pytest.raises(ValueError, match="STRICT on"):
+        store_owner.owner_environment(64 << 30, 0, 16, [], hbm_device=3)
+    assert store_owner._parse_devices(" 0, 2 ") == [0, 2]
+    assert store_owner._parse_devices("") == []
+    for bad in ("0,x", "1,1"):
+        with pytest.raises(ValueError):
+            store_owner._parse_devices(bad)
+
+
+class _FakeOwnerStore:
+    def __init__(self, rc=0):
+        self.rc = rc
+        self.setup_args = None
+        self.closed = False
+
+    def setup(self, *args):
+        self.setup_args = args
+        return self.rc
+
+    def get_hostname(self):
+        return self.setup_args[0]
+
+    def close(self):
+        self.closed = True
+
+
+def test_owners_mount_their_segments_under_fixed_names(monkeypatch):
+    from atom.kv_transfer.offload.mooncake_store import store_owner
+
+    for hbm_device, memory in ((None, "dram"), (2, "hbm:2")):
+        store = _FakeOwnerStore()
+        monkeypatch.setattr(store_owner, "_new_store", lambda store=store: store)
+        owner = store_owner.StoreOwner(
+            master="10.0.0.2:26051",
+            metadata="http://10.0.0.2:26080/metadata",
+            host="10.0.0.3",
+            port=17820,
+            segment_bytes=8 << 30,
+            hbm_device=hbm_device,
+        )
+        # host:port is the segment name the prefill lists; hip installs the
+        # device transport; no staging buffer, no RDMA device.
+        assert store.setup_args == (
+            "10.0.0.3:17820",
+            "http://10.0.0.2:26080/metadata",
+            8 << 30,
+            0,
+            "hip",
+            "",
+            "10.0.0.2:26051",
+        )
+        assert (owner.segment, owner.memory) == ("10.0.0.3:17820", memory)
+        owner.close()
+        assert store.closed
+    with pytest.raises(ValueError, match="no NUMA node"):
+        store_owner.StoreOwner(
+            master="10.0.0.2:26051",
+            metadata="http://10.0.0.2:26080/metadata",
+            host="10.0.0.3",
+            port=17820,
+            segment_bytes=8 << 30,
+            hbm_device=0,
+            numa=1,
+        )
+
+
+def test_owner_setup_failure_closes_the_client_and_says_why(monkeypatch):
+    from atom.kv_transfer.offload.mooncake_store import store_owner
+
+    store = _FakeOwnerStore(rc=-1)
+    monkeypatch.setattr(store_owner, "_new_store", lambda: store)
+    with pytest.raises(
+        RuntimeError, match="setup failed .*local_hostname=10.0.0.3:17810.*memory=dram"
+    ):
+        store_owner.StoreOwner(
+            master="10.0.0.2:26051",
+            metadata="http://10.0.0.2:26080/metadata",
+            host="10.0.0.3",
+            port=17810,
+            segment_bytes=1 << 30,
+        )
+    assert store.closed
+
+
+def test_owner_cli_keeps_tcp_to_the_relays_cpu_test_mode(monkeypatch, capsys):
+    from atom.kv_transfer.offload.mooncake_store import store_owner
+
+    _clear_env(monkeypatch, "MC_STORE_DEVICE_RELAY_HOST_STAGING", *_OWNER_ENV)
+    base = ["--master", "h:1", "--metadata", "http://h:2/metadata", "--host", "h"]
+    for extra, why in (
+        (["--protocol", "tcp"], "CPU test mode only"),
+        (["--hbm-device", "0", "--numa", "1"], "no NUMA node"),
+        (["--relay-mib", "0"], "needs --relay-mib"),
+    ):
+        with pytest.raises(SystemExit):
+            store_owner.main([*base, "--segment-gib", "1", *extra])
+        assert why in capsys.readouterr().err
