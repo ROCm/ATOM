@@ -1239,7 +1239,7 @@ def test_image_inputs_take_the_template_order_where_it_sorts(monkeypatch, sorts)
 
     bound = []
 
-    def load(messages):
+    def load(messages, **_kwargs):  # #4527 passes keep_alpha
         bound.extend(m.get("tool_call_id") for m in messages if m["role"] == "tool")
         raise RuntimeError("bound")
 
