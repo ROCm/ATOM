@@ -2503,8 +2503,8 @@ class CoreManager:
         """Run the body with every engine drained: the running requests have finished and the
         ones that arrive meanwhile wait (held, not rejected) until the scope ends, on exit or
         exception. Raises ``RuntimeError`` when a drain is active, the deployment is P/D or
-        pipeline parallel (not supported), or an engine is held (paused, weights or KV
-        offloaded, a weight sync), and ``TimeoutError`` at *timeout*: admission is open again on every
+        pipeline parallel (not supported), or an engine is held (paused, weights offloaded,
+        a weight sync), and ``TimeoutError`` at *timeout*: admission is open again on every
         engine that had closed it. If the resume itself fails (an engine does not answer),
         that is what is raised, and the engines it did not reach keep admission closed
         until the next ``drained()`` scope ends.

@@ -154,63 +154,6 @@ def _warn_if_recapture_will_fault(runner) -> None:
     )
 
 
-def drop_kv_pools(runner) -> None:
-    """Detach and free every view of *runner*'s KV pools, whole or half-built."""
-    # Clear per-module KV cache views that share the underlying storage.
-    # Without this, del runner.kv_cache alone cannot free GPU memory.
-    #
-    # On the value and not the name: these names are not unique, and
-    # `MiMoV2Attention.v_scale` is a float multiplier on V rather than a
-    # dequant plane, which blanking would silently stop applying. Gating on
-    # a sibling name instead would answer the wrong question -- and did:
-    # `index_cache` lives on the `impl` that never holds a `k_cache`.
-    for model_obj in runner._get_models_with_kv():
-        for module in model_obj.modules():
-            for attr in _POOL_VIEW_ATTRS:
-                # Derived properties (V4 Indexer.index_cache) read the
-                # views we are detaching, and have no storage of their own.
-                if isinstance(getattr(type(module), attr, None), property):
-                    continue
-                if isinstance(getattr(module, attr, None), torch.Tensor):
-                    setattr(module, attr, None)
-            # `DeepseekV32IndexerCache` holds its slice in a one-element
-            # list the binder assigns *into*. Emptying the element and not
-            # the list: waking rebinds with `kv_cache[0] = ...`, which
-            # needs a list to still be there.
-            if isinstance(getattr(module, "kv_cache", None), list):
-                module.kv_cache = [torch.tensor([])]
-                # Its FP4 scale plane is a slice of the same pool. Empty,
-                # not None, as `DeepseekV32IndexerCache` starts it.
-                scale = getattr(module, "kv_cache_scale", None)
-                if isinstance(scale, torch.Tensor):
-                    module.kv_cache_scale = torch.empty(0, dtype=scale.dtype)
-            # State a module derived from the pool (a launch plan holding
-            # its views) that none of the names above covers.
-            release_refs = getattr(module, "release_kv_pool_refs", None)
-            if callable(release_refs):
-                release_refs()
-
-    set_kv_cache_data({})
-
-    # A builder's pools hold views of the same buffer, so dropping only the
-    # runner's reference frees nothing.
-    runner.attn_metadata_builder.release_kv_pools()
-    if hasattr(runner, "draft_kv_builder"):
-        runner.draft_kv_builder.release_kv_pools()
-
-    if hasattr(runner, "kv_cache"):
-        runner.kv_cache = None
-    for attr in (
-        "mamba_k_cache",
-        "mamba_v_cache",
-        "kpool_tail_cache",
-        "_kv_cache_backup",
-    ):
-        if hasattr(runner, attr) and getattr(runner, attr) is not None:
-            delattr(runner, attr)
-    torch.cuda.empty_cache()
-
-
 class MemoryManagerMixin:
     """Mixin providing GPU memory lifecycle management for ModelRunner.
 
@@ -390,7 +333,55 @@ class MemoryManagerMixin:
         # The graphs captured the base of the pool this is about to free.
         release_cudagraphs(self)
         self._kv_cache_num_blocks = self.config.num_kvcache_blocks
-        drop_kv_pools(self)
+
+        # Clear per-module KV cache views that share the underlying storage.
+        # Without this, del self.kv_cache alone cannot free GPU memory.
+        #
+        # On the value and not the name: these names are not unique, and
+        # `MiMoV2Attention.v_scale` is a float multiplier on V rather than a
+        # dequant plane, which blanking would silently stop applying. Gating on
+        # a sibling name instead would answer the wrong question -- and did:
+        # `index_cache` lives on the `impl` that never holds a `k_cache`.
+        for model_obj in self._get_models_with_kv():
+            for module in model_obj.modules():
+                for attr in _POOL_VIEW_ATTRS:
+                    # Derived properties (V4 Indexer.index_cache) read the
+                    # views we are detaching, and have no storage of their own.
+                    if isinstance(getattr(type(module), attr, None), property):
+                        continue
+                    if isinstance(getattr(module, attr, None), torch.Tensor):
+                        setattr(module, attr, None)
+                # `DeepseekV32IndexerCache` holds its slice in a one-element
+                # list the binder assigns *into*. Emptying the element and not
+                # the list: waking rebinds with `kv_cache[0] = ...`, which
+                # needs a list to still be there.
+                if isinstance(getattr(module, "kv_cache", None), list):
+                    module.kv_cache = [torch.tensor([])]
+                # State a module derived from the pool (a launch plan holding
+                # its views) that none of the names above covers.
+                release_refs = getattr(module, "release_kv_pool_refs", None)
+                if callable(release_refs):
+                    release_refs()
+
+        set_kv_cache_data({})
+
+        # A builder's pools hold views of the same buffer, so dropping only the
+        # runner's reference frees nothing.
+        self.attn_metadata_builder.release_kv_pools()
+        if hasattr(self, "draft_kv_builder"):
+            self.draft_kv_builder.release_kv_pools()
+
+        if hasattr(self, "kv_cache"):
+            self.kv_cache = None
+        for attr in (
+            "mamba_k_cache",
+            "mamba_v_cache",
+            "kpool_tail_cache",
+            "_kv_cache_backup",
+        ):
+            if hasattr(self, attr) and getattr(self, attr) is not None:
+                delattr(self, attr)
+        torch.cuda.empty_cache()
         logger.info(f"{self.label}: KV cache released (GPU memory freed)")
 
     def _get_models_with_kv(self):
@@ -433,10 +424,10 @@ class MemoryManagerMixin:
         except Exception as exc:  # noqa: BLE001 - raised after the ranks agree
             failure = exc
         if not group_agree(failure is None, _world_cpu_group()):
-            # Free what was built, so a retry needs room for one pool, and
-            # keep the size: clearing it would make the next wake take the
-            # guard above and report success with no pool.
-            drop_kv_pools(self)
+            # Free what was built, so a retry needs room for one pool. The
+            # release records the size again: clearing it would make the next
+            # wake take the guard above and report success with no pool.
+            self._release_kv_cache()
             if failure is not None:
                 raise failure
             raise RuntimeError(

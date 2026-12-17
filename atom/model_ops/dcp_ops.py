@@ -176,17 +176,16 @@ def dcp_all_gather_prefill_query_heads(cp_group, q: torch.Tensor, padded_heads: 
 
 
 class CPTritonContext:
-    """Reuse one layer's compiled correction kernel across decode steps."""
+    """Cache compiled Triton kernel to avoid recompilation on every call."""
 
     def __init__(self):
         self.inner_kernel = None
 
-    def call_kernel(self, kernel, grid, *args):
-        # Both launchers take the full signature, including constexpr slots.
+    def call_kernel(self, kernel, grid, *regular_args, **const_args):
         if self.inner_kernel is None:
-            self.inner_kernel = kernel[grid](*args)
+            self.inner_kernel = kernel[grid](*regular_args, **const_args)
         else:
-            self.inner_kernel[grid](*args)
+            self.inner_kernel[grid](*regular_args)
 
 
 @triton.jit
@@ -293,7 +292,7 @@ def correct_attn_out(out, lses, cp_rank, ctx=None):
     )
 
     grid = (B, H, 1)
-    args = (
+    regular_args = (
         out,
         out,
         lses,
@@ -305,14 +304,13 @@ def correct_attn_out(out, lses, cp_rank, ctx=None):
         lses.stride(1),
         lses.stride(2),
         cp_rank,
-        D,
-        N,
     )
+    const_args = {"HEAD_DIM": D, "N_ROUNDED": N}
 
     if ctx is not None:
-        ctx.call_kernel(_correct_attn_cp_out_kernel, grid, *args)
+        ctx.call_kernel(_correct_attn_cp_out_kernel, grid, *regular_args, **const_args)
     else:
-        _correct_attn_cp_out_kernel[grid](*args)
+        _correct_attn_cp_out_kernel[grid](*regular_args, **const_args)
 
     return out, lse
 

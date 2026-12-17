@@ -159,35 +159,3 @@ def test_release_kv_cache_leaves_the_indexer_rebindable(monkeypatch):
     assert isinstance(indexer.kv_cache, list)
     assert indexer.kv_cache[0].numel() == 0
     owner.indexer.k_cache.kv_cache[0] = torch.empty(1)  # what waking does
-
-
-def test_release_kv_cache_drops_the_fp4_indexer_scale_plane(monkeypatch):
-    """An FP4 indexer binds a scale plane beside its slice, cut from the same
-    pool; either one alone keeps the whole pool alive."""
-    from torch.multiprocessing.reductions import StorageWeakRef
-
-    owner = _CacheOwner()
-    indexer = owner.indexer.k_cache
-    pool = torch.zeros(16, dtype=torch.uint8)
-    indexer.kv_cache[0], indexer.kv_cache_scale = pool[:12], pool[12:]
-    storage = StorageWeakRef(pool.untyped_storage())
-    del pool
-    runner = SimpleNamespace(
-        kv_cache=torch.empty(1),
-        attn_metadata_builder=SimpleNamespace(release_kv_pools=lambda: None),
-        config=SimpleNamespace(num_kvcache_blocks=7),
-        model=nn.Sequential(owner),
-        label="test",
-    )
-    runner._get_models_with_kv = lambda: [runner.model]
-    monkeypatch.setattr(memory_manager, "set_kv_cache_data", lambda _value: None)
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
-
-    MemoryManagerMixin._release_kv_cache(runner)
-
-    assert storage.expired()
-    # A tensor still, as the indexer starts: compiled graphs take it as input.
-    assert indexer.kv_cache_scale.numel() == 0
-    assert indexer.kv_cache_scale.dtype == torch.uint8
-    pool = torch.zeros(16, dtype=torch.uint8)
-    indexer.kv_cache[0], indexer.kv_cache_scale = pool[:12], pool[12:]  # waking

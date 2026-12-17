@@ -4,8 +4,6 @@
 """Rollout contracts that need real model imports but no GPU."""
 
 import os
-import weakref
-from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -21,7 +19,6 @@ from torch.multiprocessing.reductions import StorageWeakRef
 from atom.model_engine.collective_rpc import WeightReloadRefused
 from atom.rollout import memory_manager
 from atom.rollout.weight_updater import WeightUpdaterMixin
-from tests.models.deepseek_v41.conftest import small_config  # noqa: F401
 
 
 @pytest.fixture(autouse=True)
@@ -146,35 +143,6 @@ def test_sleep_drops_and_rebinds_v4_views(monkeypatch):
 
     runner.resume_memory(["kv_cache"])
     check_bound()
-
-
-@pytest.mark.parametrize("dtype", ["bf16", "fp4", "fp8"])
-def test_v41_private_cache_resets_and_releases(small_config, dtype):  # noqa: F811
-    from atom.model_ops.attentions.deepseek_v41.backend import (
-        DeepseekV41MetadataBuilder,
-    )
-    from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
-    from tests.attentions.deepseek_v41.helpers import geometry
-
-    geo = replace(geometry(small_config), window_size=32, kv_dtype=dtype)
-    builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
-    builder.cache = PagedAttentionCache(geo, 8, 4, "cpu")
-    builder.device = "cpu"
-    assert builder.has_private_kv_pools
-    original = [buf.clone() for buf in builder.cache.allocations]
-    for buf in builder.cache.allocations:
-        buf.fill_(7)
-    builder.clear_private_kv_pools()
-    for buf, expected in zip(builder.cache.allocations, original):
-        assert torch.equal(buf, expected)
-
-    cache = weakref.ref(builder.cache)
-    builder.cache.pending = SimpleNamespace(cache=builder.cache)
-    builder._unsettled = SimpleNamespace(metadata=SimpleNamespace(cache=builder.cache))
-    builder.release_kv_pools()
-    assert not builder.has_private_kv_pools
-    assert cache() is None
-    builder.release_kv_pools()
 
 
 _G, _N, _K = 2, 128, 128
