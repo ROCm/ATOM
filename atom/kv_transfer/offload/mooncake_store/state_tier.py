@@ -151,9 +151,16 @@ class SupersededImages:
 
     # -- internals ---------------------------------------------------------
     def _is_fresh(self, index, h: int) -> bool:
+        # Still indexed too: a failed load or a negative touch since the
+        # evidence has taken it out, and it is no fallback then.
         at = self._fresh.get(h)
         window = index.verified_for_s
-        return at is not None and window > 0 and time.monotonic() - at <= window
+        return (
+            at is not None
+            and window > 0
+            and time.monotonic() - at <= window
+            and h in index.hashes
+        )
 
     def _resident(self, index, h: int) -> None:
         self._fresh[h] = time.monotonic()

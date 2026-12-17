@@ -62,6 +62,16 @@ def test_a_freshly_verified_successor_retires_the_old_image_at_once():
     assert policy.take_removes() == [4]
 
 
+def test_a_successor_dropped_from_the_index_is_no_evidence():
+    index, policy = _index()
+    index.note_stored(4)
+    index.note_stored(9)
+    assert index.request_load("r0", 9)
+    index.fail_load("r0")  # 9 is gone from the Store after all
+    index.on_release("r1", 4, (9,), _shared())
+    assert index.could_serve(4) and policy.take_removes() == []
+
+
 def test_a_successor_known_only_by_membership_waits_for_its_store(monkeypatch):
     clock = [100.0]
     monkeypatch.setattr(store_k3.time, "monotonic", lambda: clock[0])

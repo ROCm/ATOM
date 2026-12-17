@@ -1251,10 +1251,13 @@ def test_a_worker_removes_superseded_images_in_one_batch(k3_worker):
     codec = worker._state_tier.codec
     assert codec.put(1, [0, 1]) and codec.put(2, [2, 3])
     worker._touch_states(SimpleNamespace(state_touches=[], state_removes=[1, 3]))
-    wait_until(lambda: worker._remove_inflight.done(), WAIT_S)
+    # The counters move in the completion callback, after `done()` turns true.
+    wait_until(
+        lambda: worker.state_images_removed == 1
+        and worker.state_image_removes_refused == 1,  # 3 was never stored
+        WAIT_S,
+    )
     assert codec.key(1) not in store.objects and codec.key(2) in store.objects
-    assert worker.state_images_removed == 1
-    assert worker.state_image_removes_refused == 1  # 3 was never stored
 
 
 def test_one_remove_batch_is_out_at_a_time_and_keeps_the_client_open(k3_worker):
