@@ -429,6 +429,65 @@ def test_on_a_refused_removal_thread_keeps_the_hit_and_warns_once(
     assert lookup.orphan_remove_skipped > 0 and lookup.orphan_removed == 0
 
 
+def test_on_the_removal_worker_is_bounded(monkeypatch, clock):
+    built = {}
+
+    class Recording(InlineExecutor):
+        def __init__(self, name, limit=None):
+            super().__init__(name, limit)
+            built[name] = limit
+
+    lookup = _lookup(monkeypatch, on=True)
+    monkeypatch.setattr(scheduler_mod, "DaemonExecutor", Recording)
+    _hole_at_2(lookup)
+    lookup.lookup(_seq(48))
+    clock.now += scheduler_mod._COEVICT_HOLE_GRACE_S
+    lookup.lookup(_seq(48))
+    assert built["mooncake-store-coevict"] == scheduler_mod._COEVICT_QUEUE_LIMIT
+
+
+def test_on_remembered_holes_are_bounded(monkeypatch, clock):
+    monkeypatch.setattr(scheduler_mod, "_COEVICT_HOLES_CAP", 1)
+    lookup = _lookup(monkeypatch, on=True)
+    _hole_at_2(lookup)
+    other = _seq(48)
+    other.token_ids = array.array("i", range(100, 148))
+    hashes = keys.chunk_hash_chain(list(range(100, 148)), CHUNK)
+    lookup._pools[0].client.objects.update(_key(i, 0, hashes=hashes) for i in range(6))
+    lookup._pools[1].client.objects.update(
+        _key(i, 1, hashes=hashes) for i in (0, 2, 3, 4, 5)
+    )
+    lookup.lookup(_seq(48))  # first prompt's hole
+    lookup.lookup(other)  # second prompt's hole evicts it
+    assert list(lookup._holes) == [_key(1, 1, hashes=hashes)]
+
+
+def test_on_a_probe_key_no_pool_answered_is_no_answer(monkeypatch, clock):
+    lookup = _lookup(monkeypatch, on=True)
+    _store(lookup, 0, 0, range(6))
+    _store(lookup, 1, 1, range(6))
+    for pool in lookup._pools:
+        probe = pool.client.probe
+        pool.client.probe = lambda asked, probe=probe: [
+            store_client.RPC_FAIL if k == _key(0, 1) else c
+            for k, c in zip(asked, probe(asked))
+        ]
+    assert lookup.lookup(_seq(48)) is None
+
+
+def test_on_without_probe_a_key_no_pool_answered_is_no_answer(monkeypatch, clock):
+    lookup = _lookup(monkeypatch, on=True, can_probe=False)
+    _store(lookup, 0, 0, range(6))
+    _store(lookup, 1, 1, range(6))
+    for pool in lookup._pools:
+        exists = pool.client.exists
+        pool.client.exists = lambda asked, exists=exists: [
+            store_client.RPC_FAIL if k == _key(1, 0) else c
+            for k, c in zip(asked, exists(asked))
+        ]
+    assert lookup.lookup(_seq(48)) is None
+
+
 def test_on_a_full_removal_queue_counts_the_orphans_skipped(monkeypatch, clock):
     lookup = _lookup(monkeypatch, on=True)
     _hole_at_2(lookup)

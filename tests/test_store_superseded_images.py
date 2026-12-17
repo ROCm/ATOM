@@ -233,6 +233,24 @@ def test_the_policy_maps_are_bounded(monkeypatch):
     assert policy.take_removes() == [2]
 
 
+def test_every_policy_map_is_bounded(monkeypatch):
+    monkeypatch.setattr(store_k3, "_RETENTION_CAP", 2)
+    index, policy = _index()
+    for i in range(3):
+        index.on_restore(10 + i)  # HBM restores: _uses
+        index.note_stored(20 + i)  # landed stores: _fresh
+        assert index.request_load(f"r{i}", 20 + i)
+        index.complete_load(f"r{i}")  # landed loads, never released
+    assert len(policy._fresh) == 2
+    for i in range(3):  # three retirements of distinct images
+        index.note_stored(30 + i)
+        index.on_release(f"x{i}", 30 + i, (40 + i,), _shared())
+        index.note_stored(40 + i)
+    assert len(policy._uses) == 2
+    assert len(policy._resumed_from) == 2
+    assert len(policy.retired) == 2
+
+
 def test_a_coordinator_record_restored_twice_is_shared():
     c = PagedStateCheckpointCoordinator(
         BlockPool(9),
