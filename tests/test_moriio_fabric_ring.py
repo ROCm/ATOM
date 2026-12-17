@@ -9,8 +9,9 @@ ring moves whole with each push.
 The deployment: a PP2 x TP1 prefill (the drafter, and so the ring, on stage 1
 only) pushing into DP x TP1 decode ranks, each holding a ring of its own. The
 ring is carved from the one fabric allocation the connector registers, past
-the PAGE regions, as the runner keeps it there; here the CPU stand-in for
-`allocate_fabric_pool` makes room for it and the test carves it.
+the PAGE regions: the runner sizes that allocation for it and hands its tail
+to the window's builder (`ModelRunner._carve_paged_pool`,
+`_allocate_per_req_state`), here on a CPU stand-in for `allocate_fabric_pool`.
 
 - Registration: the ring's 20 slot regions (k, v, k_scale, v_scale of 5 draft
   layers) are kept and published beside the PAGE table, on the one
@@ -70,8 +71,6 @@ BLOCKS_P, BLOCKS_D = 7, 9
 SRC, DST = [5, 6, 2, 0], [3, 4, 8, 1]
 SRC_SLOT, DST_SLOT = 2, 1
 RING_REGIONS = 4 * M31_DRAFT_LAYERS  # k, v and their fp32 scales a layer
-# Past the PAGE regions, on a boundary the ring's fields retype from.
-RING_ALIGN = 1 << 12
 
 
 @pytest.fixture(scope="module")
@@ -89,6 +88,9 @@ def stack():
             conn=load("atom.kv_transfer.disaggregation.moriio.moriio_connector"),
             fabric=load("atom.kv_transfer.disaggregation.moriio.fabric"),
             common=load("atom.kv_transfer.disaggregation.moriio.moriio_common"),
+            plan_pools=load(
+                "atom.model_ops.attentions.pool_layout.sub_pool_spec"
+            ).plan_pools,
             # M3.1's: a 4,096-row window read from 16-token pages, K = 7.
             window=window.DraftWindow(
                 window=4096, read_page=16, lookahead=14, block_size=BLOCK
@@ -115,9 +117,10 @@ def _one_thread():
 def window_rank(stack, layers, *, ring, blocks, slots, role):
     """One TP1 rank's pools under ``draft_window_state``: the M3 builder's
     NVFP4 K/V and FP4 index of target ``layers``, and with ``ring`` the
-    draft's window ring of ``slots`` slots, carved from the same fabric
-    allocation past the PAGE regions. Without it (a PP stage without the
-    draft) the window's builder has no pool and publishes no slot region."""
+    draft's window ring of ``slots`` slots, which the runner carves from the
+    same fabric allocation past the PAGE regions, as `allocate_kv_cache` backs
+    them. Without it (a PP stage without the draft) the window's builder has
+    no pool and publishes no slot region."""
     mr, attn = stack.runner, stack.attn
     hf = types.SimpleNamespace(
         text_config=types.SimpleNamespace(
@@ -170,25 +173,30 @@ def window_rank(stack, layers, *, ring, blocks, slots, role):
     )
     window = stack.window_state.DraftWindowStateBuilder(runner, make_pool, stack.window)
     runner.draft_kv_builder = window
-    entries = stack.window.first_entry(slots)
-    carved = {}
+    # As the runner settles who holds the state (`_bind_draft_state`) and sizes
+    # the pools for ``slots`` requests and ``blocks`` blocks.
+    builder.state_owner = runner._draft_state_owner()
+    plan = stack.plan_pools(runner._sub_pool_specs(), 1 << 40, slots)
+    runner.pool_plan = plan.with_paged_entries(blocks)
+    runner.state_runtime = types.SimpleNamespace(checkpoint_spec=None)
+    made = []
 
     def cpu_fabric_pool(nbytes, device):
-        # `allocate_fabric_pool` on a CPU tensor, with room for the ring.
-        start = -(-nbytes // RING_ALIGN) * RING_ALIGN
-        size = window.kv_pool.pool_bytes(entries) if ring else 0
-        pool = torch.zeros(start + size, dtype=torch.uint8)
+        # `allocate_fabric_pool` on a CPU tensor: zeroed, its range recorded.
+        pool = torch.zeros(nbytes, dtype=torch.uint8)
         stack.fabric._pool_range = (pool.data_ptr(), pool.numel())
-        carved.update(pool=pool, start=start, size=size)
+        made.append(pool)
         return pool
 
     with mock.patch.object(stack.conn, "allocate_fabric_pool", cpu_fabric_pool):
+        # As ModelRunner.allocate_kv_cache backs them: the paged pools, in an
+        # allocation that ends in the ring's region, then the per-request
+        # state, which takes it.
         pool = runner._back_paged_pools(blocks)
-    assert pool is carved["pool"]
-    if ring:
-        start, size = carved["start"], carved["size"]
-        window.kv_pool.allocate(entries, runner.device, buf=pool[start : start + size])
-        window.num_state_slots = slots
+        backing = runner._per_req_backing
+        runner._allocate_per_req_state()
+    assert len(made) == 1 and pool is made[0]
+    assert (backing is not None) is ring
     # As ModelRunner.allocate_kv_cache puts them together.
     tt = builder.get_kv_transfer_tensors()
     tt.state_backend = window
@@ -200,7 +208,7 @@ def window_rank(stack, layers, *, ring, blocks, slots, role):
         tt=tt,
         pool=pool,
         pool_range=stack.fabric._pool_range,
-        ring_start=carved["start"] if ring else None,
+        ring_start=None if backing is None else backing.data_ptr() - pool.data_ptr(),
     )
 
 
