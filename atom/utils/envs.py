@@ -298,7 +298,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # other role, holding each handoff request's T0 in flight instead of
     # decoding it (`defers_output`, `Scheduler._inflight_token_block`).
     # Default 0 = such a producer runs undeferred. Paged producers always
-    # defer; PP never does.
+    # defer; PP and --enable-dwdp never do (ignored there).
     "ATOM_PD_PRODUCER_DEFER_OUTPUT": lambda: _flag_env(
         "ATOM_PD_PRODUCER_DEFER_OUTPUT", "0"
     ),
