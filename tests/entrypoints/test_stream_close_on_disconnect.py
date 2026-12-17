@@ -154,12 +154,21 @@ def test_a_cancelled_scope_does_not_cut_a_cleanup_that_awaits():
             cleaned.append(True)
 
     async def run():
+        in_send = asyncio.Event()
+
         async def send(message):
             if message["type"] == "http.response.body" and message.get("body"):
+                in_send.set()
                 await _never()
 
         response = ClosingStreamingResponse(frames(), media_type="text/event-stream")
-        with anyio.move_on_after(0.05):
+        async with anyio.create_task_group() as tg:
+
+            async def cancel_once_in_send():
+                await in_send.wait()
+                tg.cancel_scope.cancel()
+
+            tg.start_soon(cancel_once_in_send)
             await response(dict(SCOPE), _never, send)
         # Read before the loop shuts down: `asyncio.run` finalizes a body
         # left open on its way out, which would hide a response that did not.
@@ -260,8 +269,14 @@ def test_a_completion_stream_the_client_left_aborts_its_seq_as_the_response_ends
     response = ClosingStreamingResponse(
         api_server._client_stream(gen, "req-1"), media_type="text/event-stream"
     )
-    asyncio.run(_drive(response))
-    assert streams == [(42, True)] and cleaned == ["req-1"]
+
+    async def run():
+        await _drive(response)
+        # Read before the loop shuts down: `asyncio.run` finalizes a body left
+        # open on its way out, and its abort would then look like the response's.
+        return list(streams), list(cleaned)
+
+    assert asyncio.run(run()) == ([(42, True)], ["req-1"])
 
 
 def test_a_finished_stream_closes_as_a_no_op():
