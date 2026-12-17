@@ -12,6 +12,8 @@ import os
 from argparse import Namespace
 from typing import Any
 
+from atomrl.plugin import _atom_service
+
 logger = logging.getLogger(__name__)
 _fp8_manager: Any | None = None
 
@@ -28,8 +30,30 @@ def clear_fp8_manager() -> Any | None:
     return manager
 
 
-def megatron_init(args: Namespace) -> None:
-    """Create the Lumen FP8 manager after Megatron distributed init."""
+def megatron_init(args: Namespace, framework: str | None = None) -> None:
+    """Set up Lumen FP8 and, when requested, ATOM rollout after Megatron init."""
+    _init_fp8(args)
+    if framework is not None and _atom_service.atom_rollout_enabled():
+        _start_atom_rollout(args, framework)
+
+
+def _start_atom_rollout(args: Any, framework: str) -> None:
+    from atomrl.plugin import _weight_sync
+    from atomrl.plugin._lifecycle import default_engine_kwargs
+
+    model_path = getattr(args, "hf_checkpoint", None) or getattr(args, "model_name", "")
+    if not model_path:
+        raise ValueError("ATOM rollout needs args.hf_checkpoint")
+    _weight_sync.install(framework)
+    _atom_service.start_from_trainer(
+        model_path,
+        default_engine_kwargs(args, framework),
+        max_concurrency=int(os.environ.get("ATOMRL_PLUGIN_ATOM_MAX_CONCURRENCY", 64)),
+        base_seed=getattr(args, "seed", None),
+    )
+
+
+def _init_fp8(args: Namespace) -> None:
     global _fp8_manager
 
     if _fp8_manager is not None:
@@ -139,10 +163,14 @@ def post_save_hook(
     checkpoint_dir: str,
     hf_checkpoint_dir: str | None,
 ) -> None:
-    """Reload ATOM from the full HF checkpoint exported by the host."""
+    """Reload a caller-managed ATOM manager from the host's HF save.
+
+    The ATOM rollout service syncs weights in the trainer's own update step,
+    so this hook only serves callers that attach a manager to ``args``.
+    """
     manager = getattr(args, "_atomrl_atom_manager", None)
     if manager is None:
-        logger.debug("atomrl: no ATOM manager; post-save reload skipped")
+        logger.debug("atomrl: no caller-managed ATOM manager; post-save skipped")
         return
     if not hf_checkpoint_dir:
         raise RuntimeError(
@@ -171,12 +199,18 @@ def update_weight_post_write(
     version_dir: str,
     rollout_engines: list,
 ) -> None:
-    """Reload a full checkpoint, rejecting MILES compressed disk deltas."""
-    if getattr(args, "update_weight_transfer_mode", None) == "disk-delta":
+    """Reload a full checkpoint, rejecting delta checkpoints."""
+    if (
+        getattr(args, "update_weight_transfer_mode", None) == "disk-delta"
+        or getattr(args, "update_weight_mode", None) == "delta"
+    ):
         raise RuntimeError(
-            "ATOM rollout does not support MILES disk-delta checkpoints; "
-            "export a full Hugging Face checkpoint with --save-hf instead"
+            "ATOM rollout reloads complete Hugging Face checkpoints and does not "
+            "support disk-delta weight updates; use full disk weight updates"
         )
+    if getattr(args, "_atomrl_atom_manager", None) is None and _atom_service.atom_rollout_enabled():
+        _atom_service.reload_on_rank_zero(version_dir)
+        return
     _reload_full_checkpoint(args, version_dir)
 
 

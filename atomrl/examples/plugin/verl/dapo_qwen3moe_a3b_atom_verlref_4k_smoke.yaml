@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+# verl 0.10 + AtomRL plugin port of
+# examples/DAPO/configs/dapo_qwen3moe_a3b_ray_vllm_verlref_4k_smoke.yaml.
+#
+# verl drives the loop; AtomRL plugs in all three pieces it owns natively:
+#   actor        actor.strategy=atomrl_fsdp2 (AtomRL FSDP2 engine)
+#   rollout      rollout.name=atom (one ATOM server per replica, colocated)
+#   weight sync  naive checkpoint backend -> ATOMRolloutAdapter.update_weights,
+#                which reloads every ATOM server from one safetensors export
+#
+# Recipe matches the native smoke: Qwen3-30B-A3B-Base, 2048 prompt + 4096
+# response, 8 prompts x n=16 (gen 24), lr 1e-6 no warmup, wd 0.1, clip_grad
+# 1.0, clip 0.2/0.28/10, token-mean, overlong buffer 512/1.0, filter_groups
+# acc/10, token-level TIS C=2.0, temperature/top_p/top_k 1.0/1.0/-1, ATOM at
+# 0.30 of each GPU with sleep mode off, 3 steps, seed 10086.
+# Run with ATOMRL_FP32_MOE_ROUTER=0 to keep the router matmul in BF16.
+
+defaults:
+  - _generated_ppo_trainer
+  - _self_
+
+actor_rollout_ref:
+  hybrid_engine: true
+  model:
+    path: ${oc.env:DATA_ROOT}/models/Qwen3-30B-A3B-Base
+    enable_gradient_checkpointing: true
+    use_remove_padding: false
+    use_fused_kernels: false
+
+  actor:
+    strategy: atomrl_fsdp2
+    ppo_mini_batch_size: 8
+    ppo_micro_batch_size_per_gpu: 1
+    use_dynamic_bsz: false
+    ppo_max_token_len_per_gpu: 6144
+    grad_clip: 1.0
+    clip_ratio_low: 0.2
+    clip_ratio_high: 0.28
+    clip_ratio_c: 10.0
+    loss_agg_mode: token-mean
+    entropy_coeff: 0
+    use_torch_compile: false
+    calculate_entropy: true
+    use_kl_loss: false
+    data_loader_seed: 10086
+    optim:
+      lr: 1.0e-6
+      weight_decay: 0.1
+      lr_scheduler_type: constant
+      lr_warmup_steps: 0
+    fsdp_config:
+      param_offload: false
+      optimizer_offload: false
+      reshard_after_forward: true
+      dtype: bfloat16
+
+  rollout:
+    name: atom
+    mode: async
+    n: 16
+    log_prob_micro_batch_size_per_gpu: 1
+    gpu_memory_utilization: 0.30
+    free_cache_engine: false
+    tensor_model_parallel_size: 1
+    dtype: bfloat16
+    max_model_len: 6144
+    enable_chunked_prefill: true
+    enable_prefix_caching: false
+    max_num_batched_tokens: 8192
+    max_num_seqs: 256
+    enforce_eager: true
+    calculate_log_probs: true
+    temperature: 1.0
+    top_p: 1.0
+    top_k: -1
+    seed: 10086
+    checkpoint_engine:
+      backend: naive
+
+  ref:
+    strategy: atomrl_fsdp2
+    fsdp_config:
+      param_offload: false
+
+data:
+  train_files: ${oc.env:DATA_ROOT}/data_cached/qwen3-8b-maxprompt1024/dapo-math-17k.filtered.parquet
+  val_files: ${oc.env:DATA_ROOT}/data_cached/qwen3-8b-maxprompt1024/dapo-math-17k.filtered.parquet
+  train_batch_size: 8
+  gen_batch_size: 24
+  max_prompt_length: 2048
+  max_response_length: 4096
+  shuffle: true
+  seed: 10086
+
+algorithm:
+  adv_estimator: grpo
+  use_kl_in_reward: false
+  kl_ctrl:
+    kl_coef: 0.0
+  filter_groups:
+    enable: true
+    metric: acc
+    max_num_gen_batches: 10
+  rollout_correction:
+    rollout_is: token
+    rollout_is_threshold: 2.0
+    rollout_rs: null
+    bypass_mode: false
+    rollout_is_batch_normalize: false
+
+# verl scores data_source=math_dapo with its +-1 math_dapo check, the same
+# string match as AtomRL's default "dapo" scorer.
+reward:
+  reward_manager:
+    name: dapo
+  reward_kwargs:
+    max_resp_len: 4096
+    overlong_buffer_cfg:
+      enable: true
+      len: 512
+      penalty_factor: 1.0
+      log: false
+
+critic:
+  enable: false
+
+trainer:
+  total_training_steps: 3
+  logger:
+    - console
+  project_name: atomrl-plugin-verl
+  experiment_name: dapo-qwen3moe-a3b-atom-verlref-4k-smoke
+  n_gpus_per_node: 8
+  nnodes: 1
+  save_freq: -1
+  test_freq: -1
+  val_before_train: false

@@ -16,7 +16,7 @@ from atomrl.plugin._sglang_host_rollout import generate_rollout as _generate_rol
 
 def custom_megatron_init(args: Namespace) -> None:
     """Set up Lumen FP8 after Megatron distributed initialization."""
-    _megatron_hooks.megatron_init(args)
+    _megatron_hooks.megatron_init(args, "miles")
 
 
 def custom_model_provider(

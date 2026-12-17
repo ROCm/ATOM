@@ -33,6 +33,69 @@ _WEIGHT_SHARD_MAX_BYTES = 1 << 30
 _packed_forward_warning_emitted = False
 
 
+async def _write_safetensors(weights: Any, weight_dir: str | None) -> bool:
+    """Drain ``weights`` into size-capped shards; ``None`` only drains.
+
+    Returns whether the stream yielded any tensor.
+    """
+    from safetensors.torch import save_file
+
+    shard: dict[str, Any] = {}
+    shard_bytes = 0
+    shard_index = 0
+    seen = False
+
+    def write_shard() -> None:
+        nonlocal shard, shard_bytes, shard_index
+        if not shard:
+            return
+        shard_index += 1
+        save_file(shard, f"{weight_dir}/model-{shard_index:05d}.safetensors")
+        shard = {}
+        shard_bytes = 0
+
+    def add_weight(name, tensor) -> None:
+        nonlocal shard_bytes, seen
+        seen = True
+        if weight_dir is None:
+            return
+        contiguous = tensor.detach().contiguous()
+        tensor_bytes = contiguous.nbytes
+        if shard and shard_bytes + tensor_bytes > _WEIGHT_SHARD_MAX_BYTES:
+            write_shard()
+        shard[name] = contiguous.cpu()
+        shard_bytes += tensor_bytes
+        if shard_bytes >= _WEIGHT_SHARD_MAX_BYTES:
+            write_shard()
+
+    if hasattr(weights, "__aiter__"):
+        async for name, tensor in weights:
+            add_weight(name, tensor)
+    else:
+        for name, tensor in weights:
+            add_weight(name, tensor)
+    write_shard()
+    return seen
+
+
+def _replica_servers() -> list[Any]:
+    """Handles of the named servers launched by ``ATOMRolloutReplica``."""
+    import ray
+
+    from atomrl.plugin.verl.atom_replica import SERVER_NAME_PREFIX, SERVER_NAMESPACE
+
+    servers = []
+    while True:
+        try:
+            servers.append(
+                ray.get_actor(
+                    f"{SERVER_NAME_PREFIX}{len(servers)}", namespace=SERVER_NAMESPACE
+                )
+            )
+        except ValueError:
+            return servers
+
+
 # ---------------------------------------------------------------------------
 # ATOMRolloutAdapter — verl BaseRollout implementation backed by ATOM
 # ---------------------------------------------------------------------------
@@ -72,7 +135,7 @@ class ATOMRolloutAdapter:
     ) -> None:
         """Write one scoped safetensors checkpoint and reload ATOM."""
         if self._manager is None:
-            logger.debug("ATOMRolloutAdapter.update_weights: no manager; skipping")
+            await self._update_replica_servers(weights, wire_format)
             return
         if wire_format != "named_tensors":
             raise NotImplementedError(
@@ -81,22 +144,6 @@ class ATOMRolloutAdapter:
             )
 
         import tempfile
-
-        from safetensors.torch import save_file
-
-        is_async_stream = hasattr(weights, "__aiter__")
-        if is_async_stream:
-            weight_iter = weights.__aiter__()
-            try:
-                first_weight = await anext(weight_iter)
-            except StopAsyncIteration:
-                first_weight = None
-        else:
-            weight_iter = iter(weights)
-            first_weight = next(weight_iter, None)
-        if first_weight is None:
-            logger.warning("ATOMRolloutAdapter.update_weights: empty weight stream")
-            return
 
         replica_node_ids = set(getattr(self._manager, "replica_node_ids", ()) or ())
         driver_node_id = getattr(self._manager, "driver_node_id", None)
@@ -118,44 +165,55 @@ class ATOMRolloutAdapter:
             prefix=f"atomrl-verl-v{self._weight_version:06d}-",
             dir=staging_root,
         ) as weight_dir:
-            shard: dict[str, Any] = {}
-            shard_bytes = 0
-            shard_index = 0
-
-            def write_shard() -> None:
-                nonlocal shard, shard_bytes, shard_index
-                if not shard:
-                    return
-                shard_index += 1
-                save_file(
-                    shard,
-                    f"{weight_dir}/model-{shard_index:05d}.safetensors",
-                )
-                shard = {}
-                shard_bytes = 0
-
-            def add_weight(name, tensor) -> None:
-                nonlocal shard_bytes
-                contiguous = tensor.detach().contiguous()
-                tensor_bytes = contiguous.nbytes
-                if shard and shard_bytes + tensor_bytes > _WEIGHT_SHARD_MAX_BYTES:
-                    write_shard()
-                shard[name] = contiguous.cpu()
-                shard_bytes += tensor_bytes
-                if shard_bytes >= _WEIGHT_SHARD_MAX_BYTES:
-                    write_shard()
-
-            add_weight(*first_weight)
-            if is_async_stream:
-                async for name, tensor in weight_iter:
-                    add_weight(name, tensor)
-            else:
-                for name, tensor in weight_iter:
-                    add_weight(name, tensor)
-            write_shard()
+            if not await _write_safetensors(weights, weight_dir):
+                logger.warning("ATOMRolloutAdapter.update_weights: empty weight stream")
+                return
             self._manager.wake_all(tags=["weights"])
             self._manager.reload_weights_from_path(weight_dir)
             self._manager.wake_all(tags=["kv_cache"])
+
+    async def _update_replica_servers(self, weights: Any, wire_format: str) -> None:
+        """Sync weights into the servers ``ATOMRolloutReplica`` launched.
+
+        verl calls this on every trainer rank and the stream all-gathers each
+        tensor, so every rank drains it; rank 0 alone writes one checkpoint and
+        reloads every replica, which must share its filesystem.
+        """
+        import asyncio
+        import shutil
+
+        import torch.distributed as dist
+
+        if wire_format != "named_tensors":
+            raise NotImplementedError(
+                f"ATOM rollout does not support verl {wire_format!r} weight updates; "
+                "use the named_tensors wire format"
+            )
+        is_leader = not dist.is_initialized() or dist.get_rank() == 0
+        if not is_leader:
+            await _write_safetensors(weights, None)
+            return
+
+        servers = _replica_servers()
+        if not servers:
+            raise RuntimeError(
+                "ATOM rollout servers not found; launch verl with "
+                "actor_rollout_ref.rollout.name=atom"
+            )
+        self._weight_version += 1
+        root = os.environ.get("ATOMRL_SHARED_WEIGHT_DIR", "/dev/shm/atomrl-verl-weights")
+        weight_dir = os.path.join(root, f"weight_v{self._weight_version:06d}")
+        shutil.rmtree(weight_dir, ignore_errors=True)
+        os.makedirs(weight_dir)
+        try:
+            if not await _write_safetensors(weights, weight_dir):
+                logger.warning("ATOMRolloutAdapter.update_weights: empty weight stream")
+                return
+            await asyncio.gather(
+                *[s.reload_weights_from_path.remote(weight_dir) for s in servers]
+            )
+        finally:
+            shutil.rmtree(weight_dir, ignore_errors=True)
 
     async def release(self) -> None:
         if self._manager is not None:
@@ -609,17 +667,21 @@ def _make_engine_classes():
                 "use the naive or nccl checkpoint backend"
             )
 
+    def _make_forwarder(name):
+        def _forwarder(self, *a, **kw):
+            method = getattr(self._inner, name, None)
+            if method is None:
+                raise NotImplementedError(
+                    f"AtomRL {type(self._inner).__name__} does not implement {name}"
+                )
+            return method(*a, **kw)
+
+        _forwarder.__name__ = name
+        return _forwarder
+
     # Dynamically add forwarding methods for all BaseEngine abstract methods
     for _mname in _delegate_methods:
         if _mname not in _AtomRLFSDP2Engine.__dict__:
-
-            def _make_forwarder(name):
-                def _forwarder(self, *a, **kw):
-                    return getattr(self._inner, name)(*a, **kw)
-
-                _forwarder.__name__ = name
-                return _forwarder
-
             setattr(_AtomRLFSDP2Engine, _mname, _make_forwarder(_mname))
 
     class _AtomRLMegatronEngine(VerlBaseEngine):
@@ -643,14 +705,6 @@ def _make_engine_classes():
 
     for _mname in _delegate_methods:
         if _mname not in _AtomRLMegatronEngine.__dict__:
-
-            def _make_forwarder(name):
-                def _forwarder(self, *a, **kw):
-                    return getattr(self._inner, name)(*a, **kw)
-
-                _forwarder.__name__ = name
-                return _forwarder
-
             setattr(_AtomRLMegatronEngine, _mname, _make_forwarder(_mname))
 
     return _AtomRLFSDP2Engine, _AtomRLMegatronEngine
@@ -686,7 +740,7 @@ def register() -> None:
                 "skipped rollout registration"
             )
 
-    # Also register in RolloutReplicaRegistry (used by v0 legacy trainer)
+    # Also register in RolloutReplicaRegistry (verl's rollout server launcher)
     if not _replica_registered:
         try:
             from verl.workers.rollout.replica import RolloutReplicaRegistry
@@ -699,7 +753,7 @@ def register() -> None:
             if "atom" not in RolloutReplicaRegistry._registry:
                 RolloutReplicaRegistry.register("atom", _load_atom)
                 logger.info(
-                    "atomrl: registered ATOM in RolloutReplicaRegistry (v0 compat)"
+                    "atomrl: registered ATOM in RolloutReplicaRegistry"
                 )
             _replica_registered = True
         except (ImportError, KeyError, RuntimeError, ValueError) as e:
