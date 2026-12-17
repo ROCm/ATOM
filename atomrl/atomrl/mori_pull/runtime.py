@@ -218,7 +218,6 @@ def init_sink(
         list(sources),
         plan=plan,
         node=rdma,
-        startup_check=False,
         verify=False,
         **kwargs,
     )

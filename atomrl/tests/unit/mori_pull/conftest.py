@@ -5,10 +5,15 @@
 """Skip these tests where MORI's ``mori.pull`` is not installed.
 
 ``atomrl.mori_pull`` imports ``mori.pull`` at module level, so without it the test
-modules fail at collection rather than skip. CI images do not ship MORI.
+modules fail at collection rather than skip. The AtomRL CPU CI jobs do not install
+MORI, so there this suite does not run. Set ``ATOMRL_REQUIRE_MORI_PULL=1`` where MORI
+is expected (a ROCm image) to fail instead of skipping.
 """
 
 import importlib.util
+import os
+
+import pytest
 
 
 def _has_mori_pull() -> bool:
@@ -17,6 +22,9 @@ def _has_mori_pull() -> bool:
     except ModuleNotFoundError:  # no ``mori`` package at all
         return False
 
+
+if not _has_mori_pull() and os.environ.get("ATOMRL_REQUIRE_MORI_PULL") == "1":
+    raise pytest.UsageError("ATOMRL_REQUIRE_MORI_PULL=1 but mori.pull is not installed")
 
 collect_ignore_glob = [] if _has_mori_pull() else ["test_*.py"]
 

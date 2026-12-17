@@ -11,6 +11,7 @@ Ray worker group and vLLM Ray servers. The transfer itself is ``mori.pull``.
 from __future__ import annotations
 
 import asyncio
+import importlib
 import os
 from dataclasses import asdict, is_dataclass
 
@@ -21,7 +22,7 @@ _FP8_PER_BLOCK_PATCHES = (
 
 def require_weight_sync() -> None:
     try:
-        import mori.pull  # noqa: F401
+        importlib.import_module("mori.pull")
     except ImportError as e:
         raise ImportError(
             "weight_sync.backend=mori_pull needs a MORI build that ships mori.pull"

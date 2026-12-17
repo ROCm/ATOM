@@ -92,8 +92,10 @@ def _expert_loader(layers, experts):
 
 
 def _truth(index, loader):
+    """What the loader writes, with checkpoint element ``i`` as ``i + 1`` so a zero is
+    an element it did not take from the checkpoint (padding)."""
     hf = {
-        t.name: torch.arange(t.start, t.start + t.numel).view(t.shape)
+        t.name: torch.arange(t.start + 1, t.start + 1 + t.numel).view(t.shape)
         for t in index.tensors
     }
     return {n: t.reshape(-1) for n, t in loader(hf).items()}
@@ -103,10 +105,14 @@ def _check(index, loader):
     quiet = lambda s: None
     got, _ = capture(index, lambda k: {"loader": loader(index.id_state(k))}, log=quiet)
     truth = _truth(index, loader)
+    assert set(got["loader"].params) == set(truth)
     for name, t in truth.items():
         ids = got["loader"].params[name].ids()
-        w = ids >= 0
-        assert torch.equal(ids[w], t[w]), name
+        # The elements the mapping must cover come from the loader, not the mapping.
+        want = t != 0
+        assert want.any(), name
+        assert torch.equal(ids >= 0, want), name
+        assert torch.equal(ids[want], t[want] - 1), name
 
 
 def test_pack_is_exact_and_reads_back():

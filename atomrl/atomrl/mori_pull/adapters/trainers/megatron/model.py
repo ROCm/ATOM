@@ -80,7 +80,14 @@ class MegatronFactory(TrainerModelFactory):
         return megatron_replicas()
 
     def build(self) -> Any:
-        return self._engine.build_model()
+        eng = self._engine
+        model = eng.build_model()
+        # ``initialize()`` does this after ``build_model``; without it the probe maps
+        # contiguous expert slots while the live trainer holds the permuted ones.
+        eng._expert_placement, _ = eng._moe_expert_placement(
+            eng.engine_config, eng._tfcfg, eng._ep
+        )
+        return model
 
     def load_hf(self, model: Any, hf: Mapping[str, torch.Tensor]) -> None:
         import torch.distributed as dist

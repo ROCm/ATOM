@@ -34,5 +34,12 @@ def _members(proto) -> set[str]:
 def test_implements_protocol(module, name, proto):
     cls = getattr(importlib.import_module(f"atomrl.mori_pull.adapters.{module}"), name)
     assert proto in cls.__mro__
-    missing = [m for m in _members(proto) if not hasattr(cls, m)]
+    # ``hasattr`` also finds the protocol's own empty stubs, so look only at what the
+    # class and its non-protocol bases define.
+    own = [c for c in cls.__mro__ if c is not object and c not in proto.__mro__]
+    missing = [
+        m
+        for m in _members(proto)
+        if not any(m in vars(c) or m in getattr(c, "__annotations__", {}) for c in own)
+    ]
     assert not missing, f"{name} lacks {missing} of {proto.__name__}"

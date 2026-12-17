@@ -1191,6 +1191,7 @@ class RLTrainer:
         """One ``mori.pull`` transfer after the optimizer step."""
         import ray
 
+        t0 = time.perf_counter()
         stats = self._weight_sync_loop.run_until_complete(
             self._weight_sync.sync(
                 int(self.global_step) + 1,
@@ -1200,7 +1201,7 @@ class RLTrainer:
         # Cached prefixes were computed with the old weights.
         ray.get([s.reset_prefix_cache.remote() for s in mgr.servers])
         self._last_weight_sync_metrics = {
-            "timing/weight_sync_mori_pull_s": stats["sync_s"],
+            "timing/weight_sync_mori_pull_s": time.perf_counter() - t0,
             "timing/weight_sync_mori_pull_transfer_s": stats["transfer_s"],
             "weight_sync/backend_mori_pull": 1.0,
         }

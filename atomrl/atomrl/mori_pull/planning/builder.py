@@ -62,12 +62,31 @@ def code_versions(adapters=()) -> dict:
     return out
 
 
+def _config_digest(model_dir: str) -> str:
+    """Hash of ``config.json``: it changes what loads (e.g. ``tie_word_embeddings``)
+    without changing a tensor name, shape or dtype."""
+    path = os.path.join(model_dir, "config.json")
+    if not os.path.isfile(path):
+        return ""
+    with open(path, "rb") as f:
+        return hashlib.sha1(f.read()).hexdigest()
+
+
 def cache_key(
-    index: CheckpointIndex, model_dir: str, trainer: dict, rollout: dict, adapters=()
+    index: CheckpointIndex,
+    model_dir: str,
+    trainer: dict,
+    rollout: dict,
+    adapters=(),
+    build: dict | None = None,
 ) -> str:
+    """``build`` is every knob of the plan itself: replica count, round and piece
+    sizes, interleaving."""
     blob = {
         "checkpoint": index.fingerprint(),
         "model": os.path.abspath(model_dir),
+        "config": _config_digest(model_dir),
+        "build": build or {},
         "trainer": trainer,
         "rollout": rollout,
         "code": code_versions(adapters),
@@ -195,11 +214,20 @@ def build_plan(
         t_key,
         {**r_key, "prepare": hooks.identity(prepare)},
         (trainer_a, rollout_a),
+        build={
+            "n_vllm": int(n_vllm),
+            "round_mb": int(round_mb),
+            "max_piece_mb": int(max_piece_mb),
+            "interleave": bool(interleave),
+        },
     )
     cache_dir = os.path.expanduser(cache_dir)
     out = os.path.join(cache_dir, key)
     plan_path = os.path.join(out, "plan.pt")
-    if os.path.isfile(plan_path):
+    verified_path = os.path.join(out, "verified")
+    # A plan built without ``verify`` is not proof for a caller that asks for it:
+    # that call rebuilds, checks, and only then publishes the plan.
+    if os.path.isfile(plan_path) and (not verify or os.path.isfile(verified_path)):
         _log(f"cache hit {plan_path}", t0)
         return {"plan": plan_path, "key": key, "cached": True}
 
@@ -336,7 +364,10 @@ def build_plan(
             for t in index.tensors
             if t.name in dst
         }
-    plan.save(plan_path)
+    # Written beside the final name and renamed in once it is accepted, so a plan that
+    # failed (or never finished) verification is never read as a cache hit.
+    tmp_path = plan_path + ".tmp"
+    plan.save(tmp_path)
     report["plan"] = {
         "build_s": round(time.time() - t_start, 1),
         "world": world,
@@ -346,7 +377,6 @@ def build_plan(
     report["total_s"] = round(time.time() - t0, 1)
     with open(os.path.join(out, "report.json"), "w") as f:
         json.dump(report, f, indent=1, default=str)
-    _log(f"plan.pt -> {plan_path} ({report['total_s']}s)", t0)
 
     if verify:
         from atomrl.mori_pull.planning.verify import verify_checkpoint_plan, verify_plan
@@ -370,11 +400,16 @@ def build_plan(
         with open(os.path.join(out, "report.json"), "w") as f:
             json.dump(report, f, indent=1, default=str)
         if res.get("mismatch") or res.get("coverage_short") or res.get("unplanned"):
+            os.remove(tmp_path)
             raise RuntimeError(
                 f"verify failed: mismatch {res.get('mismatch', [])[:5]}, "
                 f"coverage_short {res.get('coverage_short', [])[:5]}, "
                 f"unplanned {res.get('unplanned', [])[:5]}"
             )
         _log(f"verify: {res.get('equal')}/{res.get('params')} equal", t0)
+        open(verified_path, "w").close()
+
+    os.replace(tmp_path, plan_path)
+    _log(f"plan.pt -> {plan_path} ({report['total_s']}s)", t0)
 
     return {"plan": plan_path, "key": key, "cached": False, "report": report}

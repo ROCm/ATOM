@@ -66,7 +66,6 @@ class WeightSink:
         plan_path: str | None = None,
         transport: str = "mori",
         node: bool = False,
-        startup_check: bool = True,
         verify: bool = False,
         **kwargs,
     ) -> None:
@@ -77,7 +76,6 @@ class WeightSink:
         self._plan = plan
         self._plan_path = plan_path
         self._node = node
-        self._startup_check = startup_check
         self._verify = verify
         self._kwargs = kwargs
         self._reader = None
@@ -94,7 +92,8 @@ class WeightSink:
         n_vllm: int = 1,
         build_on_miss: bool = False,
     ) -> None:
-        """Load or build the plan, construct the reader, optionally startup-check."""
+        """Load or build the plan and construct the reader. Checking the plan against
+        the live weights is ``Session.init(check=True)``; this does not transfer."""
         if self._plan is None:
             if self._plan_path:
                 from mori.pull.plan.plan import Plan
@@ -126,6 +125,13 @@ class WeightSink:
                     "prepare() needs plan, plan_path, or build_on_miss knobs"
                 )
 
+        if self._plan.meta.get("staged_checkpoint") and not self._node:
+            raise NotImplementedError(
+                "a plan into checkpoint tensors (online fp8_per_block) needs the "
+                "cross-node reader; the same-node (xgmi) reader writes into live "
+                "parameters and has no checkpoint loader. Put the rollout on a node "
+                "other than the trainer's, or serve BF16 weights"
+            )
         params = dict(self._side.write_targets())
         place = self._side.placement()
         if self._node:
@@ -141,13 +147,11 @@ class WeightSink:
                 self._plan, place.global_rank, params, self._sources, **self._kwargs
             )
 
-        if self._startup_check:
-            self.sync(0)
-            self._version = 0
-
-    def sync(self, version: int, verify: bool = False) -> SyncStats:
+    def sync(self, version: int, verify: bool | None = None) -> SyncStats:
+        """Pull one version. ``verify`` defaults to the constructor's setting."""
         if self._reader is None:
             raise RuntimeError("call prepare() before sync()")
+        verify = self._verify if verify is None else bool(verify)
         t0 = time.perf_counter()
         if self._plan.meta.get("staged_checkpoint"):
             out = self._sync_checkpoint(verify)

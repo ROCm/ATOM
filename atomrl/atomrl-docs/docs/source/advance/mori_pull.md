@@ -24,6 +24,8 @@ the engines do to the weights (fusing, permuting, sharding), and then cached.
   trainer and the rollout share GPUs. Startup refuses a run with sleep mode on.
 - BF16 weights. vLLM's online `fp8_per_block` quantization is supported (vLLM quantizes
   the BF16 tensors the plan delivers); other quantizations are rejected.
+  `fp8_per_block` needs the rollout on a different node from the trainer; the same-node
+  (xgmi) reader has no checkpoint loader, and startup refuses that layout.
 - The plan file is read by path on every rank, so for now `plan_cache_dir` must be on a
   filesystem all nodes share. Building a plan runs probe processes and needs a node
   with a visible GPU.
@@ -58,7 +60,10 @@ python -m atomrl.mori_pull build-plan --model /path/to/model \
     --n-trainer 8 --n-vllm 8 --cache-dir /shared/atomrl/mori_pull/plans --verify
 ```
 
-`--verify` replays the plan against real checkpoint loads and fails on any mismatch.
+`--verify` replays the plan against real checkpoint loads and fails on any mismatch. A plan
+is published to the cache only after the check passes; a cached plan that was built without
+`--verify` is rebuilt and checked when you ask for it. The cache key covers the replica
+count, the round and piece sizes, `--interleave` and the model's `config.json`.
 
 ## What to look at
 

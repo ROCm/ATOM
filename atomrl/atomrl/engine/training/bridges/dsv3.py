@@ -406,6 +406,22 @@ def megatron_to_hf(
     return DSV3.megatron_to_hf(named_params)
 
 
+class _Stripped:
+    """``hf_state`` under wrapper-stripped names. Renames the keys only: a value is read
+    when asked for, so a lazy state (the planner probe's) fetches just the tensors the
+    conversion uses, not every expert of the checkpoint."""
+
+    def __init__(self, state) -> None:
+        self._state = state
+        self._orig = {strip_module_prefix(k): k for k in state}
+
+    def __contains__(self, name) -> bool:
+        return name in self._orig
+
+    def __getitem__(self, name: str) -> torch.Tensor:
+        return self._state[self._orig[name]]
+
+
 def hf_to_megatron(
     hf_state, d: DSV3Dims, use_grouped_mlp: bool = True, routed_experts: bool = True
 ):
@@ -416,7 +432,7 @@ def hf_to_megatron(
     sharding keeps both testable. ``routed_experts=False`` leaves the routed
     experts out, for the engine's MoE loader, which takes each rank's own.
     """
-    hf = {strip_module_prefix(k): v for k, v in hf_state.items()}
+    hf = _Stripped(hf_state)
     meg: dict[str, torch.Tensor] = {}
 
     for meg_name, hf_name in _TOP_LEVEL_MAP.items():

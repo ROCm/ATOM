@@ -151,3 +151,24 @@ def test_mori_pull_refuses_a_run_that_sleeps_the_rollout_engine(monkeypatch):
 def test_mori_pull_accepts_a_run_without_sleep(monkeypatch):
     monkeypatch.setattr(mori_pull_sync, "require_weight_sync", lambda: None)
     _trainer_for_check(False)._check_mori_pull_weight_sync()
+
+
+def test_sync_metric_includes_the_prefix_cache_reset(monkeypatch):
+    import time
+
+    import ray
+
+    trainer = _trainer_for_check(False)
+    trainer.global_step = 0
+    trainer.config.weight_sync.mori_pull.verify = False
+
+    async def sync(version, verify):
+        return {"sync_s": 0.0, "transfer_s": 0.0}
+
+    trainer._weight_sync = SimpleNamespace(sync=sync)
+    trainer._weight_sync_loop = asyncio.new_event_loop()
+    # The reset is what takes the time here.
+    monkeypatch.setattr(ray, "get", lambda refs: time.sleep(0.2))
+    server = SimpleNamespace(reset_prefix_cache=SimpleNamespace(remote=lambda: None))
+    trainer._sync_weights_mori_pull(SimpleNamespace(servers=[server]))
+    assert trainer._last_weight_sync_metrics["timing/weight_sync_mori_pull_s"] >= 0.2
