@@ -44,6 +44,13 @@ keeps the placement from then on (see
 limit, and rebalancing stops only once both the target and the draft have
 reached it.
 
+Once rebalancing stops (that limit, or `swap` finding nothing to gain), no plan
+reads the load again, so the routes stop recording it: a fixed-address device
+flag the route kernels read before they record (captured CUDA graphs follow
+it) is switched off, and the per-pass clear and the window commit stop with
+it. Starting the statistics again (a placement reset or restore) switches it
+back on.
+
 ## When it measures and rebalances
 
 - Each MoE layer's router records the tokens routed to each physical slot
