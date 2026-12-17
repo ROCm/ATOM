@@ -27,7 +27,6 @@ from atom.spec_decode.drafter import (
     tap_is_resident,
 )
 from atom.spec_decode.factory import drafter_class
-from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
 
@@ -66,14 +65,12 @@ class PPAuxRelay:
         # tap, which fires first; every own tap captures into its columns and
         # pack() copies the received taps into the leading ones. The last
         # stage's hooks write into the drafter's own buffers instead.
-        # The write reads no bookkeeping: inside the compiled forward Dynamo
-        # freezes it to the warmup trace.
-        # A recorded prefill token graph (`ATOM_PP_PREFILL_TOKEN_GRAPH`) runs no
-        # hook when it replays, so its capture writes into `_resident`, one
-        # buffer of the largest bucket's rows the recording baked in
-        # (`reserve`), and `pack` hands over a copy of its rows. A tap that
-        # still runs eagerly around a replay (an embedding outside the graph)
-        # writes there too, so the step's columns stay in one buffer.
+        # The write reads no per-step bookkeeping: inside the compiled forward
+        # Dynamo freezes it to the warmup trace. The one choice it makes,
+        # `_resident`, is settled before that warmup (`reserve`): with PP
+        # prefill token graphs (`ATOM_PP_PREFILL_TOKEN_GRAPH`) every step's
+        # captures, recorded, replayed (which runs no hook) or eager, write the
+        # same resident rows, and `pack` hands over a copy of them.
         self._send: torch.Tensor | None = None
         self._resident: torch.Tensor | None = None
         self._col = {lid: col for col, lid in enumerate(self.outgoing_ids)}
@@ -122,8 +119,8 @@ class PPAuxRelay:
         def write(tensor, _tokens):
             # TBO is refused under PP, so a forward is never split into ubatches.
             if opens:
-                if _graph_mode() is not None:  # recording or replaying
-                    self._send = self._resident_rows(tensor.shape[0])
+                if self._resident is not None:  # fixed before the warmup
+                    self._send = self._resident[: tensor.shape[0]]
                 else:
                     self._send = torch.empty(
                         tensor.shape[0],
@@ -143,12 +140,11 @@ class PPAuxRelay:
             self._check_received(received)
             if not self.own_ids:
                 return received[:num_tokens]
-        # Hand the step's buffer over: the send path owns it from here. Under a
-        # replay every capture, recorded or eager, wrote the resident buffer,
-        # which the next replay writes over while the send may still read:
-        # its rows are copied.
+        # Hand the step's buffer over: the send path owns it from here. The
+        # resident rows (`reserve`) are written over by the next step while the
+        # send may still read them: they are copied.
         send, self._send = self._send, None
-        if _graph_mode() == "replay":
+        if self._resident is not None:
             send = self._resident_rows(num_tokens).clone()
         assert (
             send is not None and send.shape[0] == num_tokens
@@ -158,9 +154,10 @@ class PPAuxRelay:
         return send
 
     def reserve(self, rows: int, device, dtype) -> None:
-        """Before prefill token graphs are recorded: the buffer their captures
-        write into, ``rows`` (the largest bucket) by this stage's send width.
-        None to allocate when this stage captures no tap of its own."""
+        """With PP prefill token graphs, before the model's warmup compiles
+        the forward: the buffer every step's captures write into, ``rows``
+        (the step's token budget) by this stage's send width. None to allocate
+        when this stage captures no tap of its own."""
         if self.own_ids:
             width = len(self.outgoing_ids) * self.spec.hidden_size
             self._resident = torch.empty(rows, width, device=device, dtype=dtype)
@@ -198,9 +195,3 @@ class PPAuxRelay:
             return
         self._check_received(received)
         drafter.take_relayed_aux(received)
-
-
-def _graph_mode() -> str | None:
-    """The step's token-graph mode (`ForwardContext.tr_graph`): "record" while
-    a bucket is recorded, "replay" while one replays, else None."""
-    return getattr(get_forward_context(), "tr_graph", None)

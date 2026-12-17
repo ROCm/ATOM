@@ -70,6 +70,19 @@ class PPPrefillTokenGraphs:
         # The ring slot a recording is for; None outside `record`.
         self.recording_slot: int | None = None
 
+    def reserve_relay(self, relay) -> None:
+        """Give the DSpark aux relay its resident rows (the step's token
+        budget) before the model's warmup compiles the forward, where the
+        architecture is one these graphs cover: the relay's capture hooks run
+        inside the compiled forward, which freezes their buffer choice."""
+        runner = self.runner
+        if records_pp_prefill_token_graphs(runner.config):
+            relay.reserve(
+                runner.config.max_num_batched_tokens,
+                runner.device,
+                runner.config.torch_dtype,
+            )
+
     @torch.inference_mode()
     def record(self) -> int:
         """Record the model's prefill token graphs (`_record_tr_graphs`) once
@@ -104,13 +117,10 @@ class PPPrefillTokenGraphs:
             if "ATOM_TOKEN_GRAPH_SIZES" in os.environ
             else SIZES
         )
+        # The relay's captures write its resident rows, reserved before the
+        # warmup (`reserve_relay`): a replay runs no hook, and writes where the
+        # recording baked them.
         relay = getattr(runner, "pp_aux_relay", None)
-        if relay is not None:
-            # A replay runs no capture hook: the relay's captures write where
-            # the recording baked them.
-            limit = runner.warmup_max_tokens()
-            rows = max((n for n in buckets if 0 < n <= limit), default=0)
-            relay.reserve(rows, runner.device, runner.config.torch_dtype)
         start = time.time()
         torch.cuda.synchronize()
         reserved = torch.cuda.memory_reserved()

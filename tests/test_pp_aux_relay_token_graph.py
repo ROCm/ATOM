@@ -55,10 +55,7 @@ def _step(m, mode):
         is_draft=False, ubatch_token_offset=0, ubatch_token_order=None
     )
     fc = types.SimpleNamespace(context=ctx, tr_graph=mode)
-    with (
-        mock.patch.object(m.drafter, "get_forward_context", return_value=fc),
-        mock.patch.object(m.relay, "get_forward_context", return_value=fc),
-    ):
+    with (mock.patch.object(m.drafter, "get_forward_context", return_value=fc),):
         yield
 
 
@@ -106,7 +103,8 @@ def test_a_recording_captures_into_the_reserved_rows_and_a_replay_sends_a_copy(m
     relay._resident.fill_(0)
     torch.testing.assert_close(sent[:, HIDDEN:], torch.full((8, HIDDEN), 7.0))
 
-    # An eager step after it still captures into a send of its own.
+    # An eager step writes the same resident rows (the compiled forward's
+    # buffer choice is fixed before warmup), and its send is a copy too.
     with _step(m, None):
         _forward(target, 3, 5.0)
         sent = relay.pack(torch.ones(3, HIDDEN), 3)
@@ -150,12 +148,18 @@ def test_an_eager_embedding_tap_around_a_replay_shares_the_reserved_rows(m):
     torch.testing.assert_close(sent[:, HIDDEN:], torch.full((4, HIDDEN), 6.0))
 
 
-def test_a_replay_or_recording_without_a_reserved_buffer_is_refused(m):
+def test_without_token_graphs_a_step_captures_into_a_send_of_its_own(m):
+    """No reserve (the flag off, or an uncovered architecture): each step
+    allocates its own send buffer and hands it over as it is, as on main."""
     relay, target = _middle_stage(m)
-    with _step(m, "replay"), pytest.raises(RuntimeError, match="reserve"):
+    with _step(m, None):
+        _forward(target, 3, 5.0)
+        captured = relay._send
+        sent = relay.pack(torch.ones(3, HIDDEN), 3)
+    assert relay._resident is None and sent is captured
+    torch.testing.assert_close(sent[:, HIDDEN:], torch.full((3, HIDDEN), 5.0))
+    with pytest.raises(AssertionError, match="no capture"):
         relay.pack(torch.ones(8, HIDDEN), 8)
-    with _step(m, "record"), pytest.raises(RuntimeError, match="reserve"):
-        _forward(target, 8, 1.0)
 
 
 def test_a_stage_with_no_tap_of_its_own_reserves_nothing_and_relays_its_input(m):
@@ -173,9 +177,33 @@ def test_a_stage_with_no_tap_of_its_own_reserves_nothing_and_relays_its_input(m)
         torch.testing.assert_close(relay.pack(received, 8), received)
 
 
-def test_the_runner_reserves_the_largest_bucket_and_drops_the_recordings_capture(
-    m, monkeypatch
+@pytest.mark.parametrize("covered", [True, False])
+def test_the_relay_rows_are_reserved_before_warmup_for_a_covered_architecture(
+    m, covered
 ):
+    """`reserve_relay` (called right after the relay is built, before the
+    warmup compiles the forward): the step's token budget of rows, only for
+    an architecture these graphs cover."""
+    seen = []
+    relay = types.SimpleNamespace(
+        reserve=lambda rows, device, dtype: seen.append((rows, device, dtype))
+    )
+    hf = (
+        COVERED
+        if covered
+        else types.SimpleNamespace(architectures=["DeepseekV41ForCausalLM"])
+    )
+    runner = types.SimpleNamespace(
+        config=types.SimpleNamespace(
+            max_num_batched_tokens=8192, torch_dtype=torch.bfloat16, hf_config=hf
+        ),
+        device="cpu",
+    )
+    m.tg.PPPrefillTokenGraphs(runner).reserve_relay(relay)
+    assert seen == ([(8192, "cpu", torch.bfloat16)] if covered else [])
+
+
+def test_recording_reserves_nothing_and_drops_the_recordings_capture(m, monkeypatch):
     seen = []
     relay = types.SimpleNamespace(
         reserve=lambda rows, device, dtype: seen.append(("reserve", rows)),
@@ -208,10 +236,8 @@ def test_the_runner_reserves_the_largest_bucket_and_drops_the_recordings_capture
         tg, "get_pp_group", lambda: types.SimpleNamespace(cpu_group=None)
     )
     tg.PPPrefillTokenGraphs(runner).record()
-    # The largest default bucket under the token limit, before any recording.
-    assert seen[0] == ("reserve", 1024)
-    assert [s for s in seen if s != seen[0]][:2] == [("record", m.tg.SIZES)] * 2
-    assert seen[-1] == "discard"
+    # Reserved before the warmup already (`reserve_relay`), not here.
+    assert seen == [("record", m.tg.SIZES)] * 2 + ["discard"]
 
 
 def test_no_stage_records_unless_every_stage_takes_token_graphs(m, monkeypatch):

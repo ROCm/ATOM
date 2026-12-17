@@ -5953,7 +5953,10 @@ class Scheduler:
         ]
         # A late prompt-end anchor this chunk runs past is copied right after
         # its own forward (`BlockManager.file_late_anchor`), in this batch.
-        for i, seq in enumerate(prefill_seqs):
+        # Decided once: only where the block manager takes late anchors.
+        for i, seq in enumerate(
+            prefill_seqs if self.block_manager.files_late_anchors else ()
+        ):
             start = num_cached_tokens[i]
             self.block_manager.file_late_anchor(
                 seq, start, start + int(num_scheduled_tokens[i])

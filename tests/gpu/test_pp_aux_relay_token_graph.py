@@ -84,7 +84,6 @@ def step():
     with (
         mock.patch.object(fc_mod, "get_forward_context", return_value=fc),
         mock.patch.object(drafter_mod, "get_forward_context", return_value=fc),
-        mock.patch.object(relay_mod, "get_forward_context", return_value=fc),
     ):
         yield fc
 
@@ -109,10 +108,19 @@ def _inputs(seed, rows):
     return x, received, scale
 
 
-def test_replayed_aux_rows_match_the_eager_forward_bit_for_bit(step):
+@pytest.mark.parametrize("compiled", [False, True])
+def test_replayed_aux_rows_match_the_eager_forward_bit_for_bit(step, compiled):
+    """``compiled``: the stage's layers, tap hooks included, run under
+    torch.compile (as the model does at the default compile level with
+    --enforce-eager), compiled by the first forward below with `tr_graph`
+    unset: the relay's buffer choice must not depend on the step's mode."""
     stage = _Stage()
     relay = _relay(stage)
+    # Reserved before anything is compiled, as `reserve_relay` does.
     relay.reserve(max(BUCKETS), "cuda", torch.bfloat16)
+    if compiled:
+        for i in range(4, 8):
+            stage.layers[i] = torch.compile(stage.layers[i], dynamic=True)
 
     # Record: every slot, largest bucket first, a warmup forward before each.
     capture = torch.cuda.Stream()

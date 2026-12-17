@@ -297,6 +297,11 @@ class BlockManager:
         # the ring carries its extra blocks only on a P/D pair (`draft_window`),
         # and the anchor cut it saves is a pipeline forward of the prefill.
         self.takes_late_anchor = pd_producer_configured(config)
+        # Whether `file_late_anchor` can ever file anything: the scheduler
+        # skips its per-row call otherwise.
+        self.files_late_anchors = bool(
+            self.takes_late_anchor and self.late_anchor_tokens
+        )
         self.enable_prefix_caching = config.enable_prefix_caching
         # Each seq's prompt-block hash chain, as `(cache_seed, chain)`
         # (`_prompt_hashes`). Content hashes only: pool hits and resource fit

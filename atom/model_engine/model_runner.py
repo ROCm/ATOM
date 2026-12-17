@@ -1260,6 +1260,10 @@ class ModelRunner:
         if drafter is not None:
             drafter.arm_aux_capture(self.model)
         self.pp_aux_relay = PPAuxRelay.build(self.config, self.model)
+        if self.pp_aux_relay is not None and self.pp_token_graphs is not None:
+            # Before the warmup compiles the forward: the relay's buffer choice
+            # is frozen into it (`PPAuxRelay.reserve`).
+            self.pp_token_graphs.reserve_relay(self.pp_aux_relay)
         self._refuse_unrelayed_pp_taps(drafter)
         installer = mono_decode_installers.get(hf_config.architectures[0])
         if installer is not None:
