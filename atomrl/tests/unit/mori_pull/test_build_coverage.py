@@ -14,7 +14,7 @@ from atomrl.mori_pull.derive.source_map import (
 )
 from atomrl.mori_pull.planning.builder import (
     _add_casts,
-    _not_synced,
+    _require_all_synced,
     _require_full_coverage,
 )
 from atomrl.mori_pull.planning.verify import verify_plan
@@ -63,12 +63,10 @@ def test_raw_rollout_map_raises():
         _require_full_coverage(copies.report, [0])
 
 
-@pytest.mark.parametrize("excused", [False, True])
-def test_verify_flags_params_with_no_reads(excused):
+def test_verify_flags_params_with_no_reads():
     copies = correspond(_map(_columns), _map(_whole))
     plan = plan_rounds(copies, 2, 1, 1024, 1024, holders={"w@0": [0], "w@1": [1]})
     plan.meta["views"] = {}
-    plan.meta["not_synced"] = ["x"] if excused else []
     torch.manual_seed(0)
     real = torch.randn(4, 6).to(torch.bfloat16)
     src = {0: {"w@0": real[:, :3].contiguous()}, 1: {"w@1": real[:, 3:].contiguous()}}
@@ -76,7 +74,7 @@ def test_verify_flags_params_with_no_reads(excused):
     res = verify_plan(plan, src, None, ref, world=1)
     assert res["equal"] == 1 and not res["mismatch"] and not res["coverage_short"]
     assert res["not_planned"] == ["x"]
-    assert res["unplanned"] == ([] if excused else ["x"])
+    assert res["unplanned"] == ["x"]
 
 
 # Ids 0..511: byte 0 runs through 0..255, so a clamp at 127 changes it.
@@ -120,7 +118,7 @@ def test_float32_trainer_into_bfloat16_rollout_is_a_cast():
     _require_full_coverage(report, [0])
 
     plan = plan_rounds(copies, 2, 1, 1024, 1024, holders={"w@0": [0], "w@1": [1]})
-    plan.meta["views"], plan.meta["not_synced"] = {}, []
+    plan.meta["views"] = {}
     _add_casts(plan.meta["views"], report["casts"], rollout.params)
     assert plan.meta["views"]["w"] == {
         "sizes": [24],
@@ -158,26 +156,12 @@ def test_sources_of_two_dtypes_are_refused():
         _require_full_coverage(report, [0])
 
 
-def _params(**valid):
-    from types import SimpleNamespace
-
-    return {n: SimpleNamespace(valid=v) for n, v in valid.items()}
-
-
-def test_computed_and_changed_parameters_are_left_to_the_engine():
-    classes = {"a": "identity", "b": "computed", "c": "changed"}
-    params = _params(a=True, b=False, c=True)
-    assert _not_synced(classes, ["a"], {}, params, [0]) == ["b", "c"]
+@pytest.mark.parametrize("kind", ["computed", "changed", "identity", "view"])
+def test_a_parameter_the_plan_leaves_out_fails_the_build(kind):
+    classes = {"a": "identity", "b": kind}
+    with pytest.raises(RuntimeError, match=f"would never be synced .*{kind}: 1"):
+        _require_all_synced(classes, ["a"], {}, [0])
 
 
-def test_a_copied_parameter_without_a_usable_map_fails_the_build():
-    classes = {"a": "identity", "b": "view"}
-    with pytest.raises(RuntimeError, match="would never be synced"):
-        _not_synced(classes, [], {}, _params(a=False, b=True), [0])
-    with pytest.raises(RuntimeError, match="would never be synced"):
-        _not_synced(classes, ["a"], {}, _params(a=True), [0])  # b missing from map
-
-
-def test_a_view_filled_from_its_source_is_not_lost():
-    classes = {"a": "identity", "v": "view"}
-    assert _not_synced(classes, ["a"], {"v": {}}, _params(a=True), [0]) == []
+def test_a_view_filled_from_its_source_counts_as_synced():
+    _require_all_synced({"a": "identity", "v": "view"}, ["a"], {"v": {}}, [0])

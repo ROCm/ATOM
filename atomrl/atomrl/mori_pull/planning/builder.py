@@ -134,26 +134,22 @@ def _require_full_coverage(report: dict, ranks: list[int]) -> None:
         )
 
 
-def _not_synced(classes, synced, derived, params, ranks) -> list[str]:
-    """Names the plan leaves to the engine: parameters the rollout computes itself
-    (``computed``) or changes in a way that is not a view (``changed``). A parameter
-    that is a plain copy or a view but is missing from the probed map, or whose map is
-    invalid, was dropped by accident, so it fails the build rather than being excused.
-    """
-    skipped = set(classes) - set(synced) - set(derived)
-    if params is not None:
-        lost = sorted(
-            n
-            for n in skipped
-            if classes[n] in ("identity", "view")
-            and not (n in params and params[n].valid)
-        )
-        if lost:
-            raise RuntimeError(
-                f"rollout ranks {ranks}: {len(lost)} copied parameters have no usable "
-                f"map and would never be synced, e.g. {lost[:5]}"
-            )
-    return sorted(skipped)
+def _require_all_synced(classes, synced, derived, ranks) -> None:
+    """Raise if the plan leaves a rollout parameter out. The engine computes (``computed``)
+    or rewrites (``changed``, not a view) such a parameter from the weights it loaded,
+    so after a training step it would keep stale values; a copy or view left out had
+    no usable map. Neither is caught by a check that compares only planned reads."""
+    skipped = sorted(set(classes) - set(synced) - set(derived))
+    if not skipped:
+        return
+    by_class: dict[str, list[str]] = {}
+    for n in skipped:
+        by_class.setdefault(classes[n], []).append(n)
+    detail = "; ".join(f"{c}: {len(ns)}, e.g. {ns[:3]}" for c, ns in by_class.items())
+    raise RuntimeError(
+        f"rollout ranks {ranks}: {len(skipped)} parameters would never be synced "
+        f"({detail}). Turn off the engine transform that produces them"
+    )
 
 
 def _choose_device(requested: str, n_ranks: int) -> str:
@@ -335,13 +331,7 @@ def build_plan(
                 f"plan group ranks {g['ranks']}: {len(casts)} casts, e.g. {casts[:2]}",
                 t0,
             )
-        plan.meta["not_synced"] = _not_synced(
-            classes,
-            synced,
-            derived,
-            g["map"].params if not online else None,
-            g["ranks"],
-        )
+        _require_all_synced(classes, synced, derived, g["ranks"])
         plans.append((plan, copies))
         _log(f"plan group ranks {g['ranks']}: {copies.report['copies']} copies", t0)
 
@@ -366,8 +356,10 @@ def build_plan(
         }
     # Written beside the final name and renamed in once it is accepted, so a plan that
     # failed (or never finished) verification is never read as a cache hit.
-    tmp_path = plan_path + ".tmp"
+    tmp_path = f"{plan_path}.{os.getpid()}.tmp"
     plan.save(tmp_path)
+    if os.path.exists(verified_path):
+        os.remove(verified_path)
     report["plan"] = {
         "build_s": round(time.time() - t_start, 1),
         "world": world,

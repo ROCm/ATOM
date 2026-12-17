@@ -78,8 +78,7 @@ def verify_plan(plan, src: dict, ranks, single: dict | None, world: int) -> dict
         mine += [n for n, _ in derived]
         res["not_planned"] = sorted(set(res["not_planned"]) | (set(ref) - set(mine)))
         del got, ref
-    not_synced = set(plan.meta.get("not_synced") or ())
-    res["unplanned"] = [n for n in res["not_planned"] if n not in not_synced][:20]
+    res["unplanned"] = res["not_planned"][:20]
     res["mismatch"], res["coverage_short"] = (
         res["mismatch"][:20],
         res["coverage_short"][:20],

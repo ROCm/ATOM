@@ -96,3 +96,32 @@ def test_by_dst_rank_flattens_and_checks():
     assert [r["dst_rank"] for r in rows] == [0, 1, 2]
     with pytest.raises(RuntimeError):
         _by_dst_rank([{"dst_rank": 0}, {"dst_rank": 2}])
+
+
+def test_staged_checkpoint_plan_on_the_trainer_node_is_refused_before_registering(
+    tmp_path,
+):
+    import asyncio
+
+    import torch
+    from atomrl.mori_pull.session import Session
+    from mori.pull.plan.plan import Plan
+
+    path = str(tmp_path / "plan.pt")
+    Plan(
+        [], [], torch.zeros((0, 8), dtype=torch.int64), {"staged_checkpoint": {"w": {}}}
+    ).save(path)
+    called = []
+
+    class Dispatcher:
+        async def trainers(self, method, **kw):
+            called.append(method)
+            return [{"name": "a"}]
+
+        async def rollouts(self, method, args):
+            called.append(method)
+            return [[{"name": "a", "ip": "10.0.0.1"}]]
+
+    with pytest.raises(NotImplementedError, match="share a node"):
+        asyncio.run(Session(Dispatcher(), 1, plan_path=path).init())
+    assert called == ["node", "node"]

@@ -205,6 +205,14 @@ class Session:
             uuid4().hex[:12],
             replica_ips=[[x["ip"] for x in n] for n in nodes],
         )
+        plan = Plan.load(self.plan_path)
+        same_node = [i for i, t in enumerate(topo) if t["transport"] == "xgmi"]
+        if plan.meta.get("staged_checkpoint") and same_node:
+            raise NotImplementedError(
+                f"rollout replicas {same_node} share a node with the trainer, and a plan "
+                "into checkpoint tensors (online fp8_per_block) has no same-node (xgmi) "
+                "reader. Put the rollout on other nodes, or serve BF16 weights"
+            )
 
         exports = await self.dispatcher.trainers(
             "init_source",
@@ -228,7 +236,7 @@ class Session:
                 "init_sink", [dict(common, replica=i, **t) for i, t in enumerate(topo)]
             )
         )
-        self.plan = with_shards(Plan.load(self.plan_path), exports)
+        self.plan = with_shards(plan, exports)
         self.ready = True
         self.info = {
             "ready_s": time.perf_counter() - t0,

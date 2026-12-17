@@ -701,10 +701,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
         tp, pp, cp, ep, etp = self._tp, self._pp, self._cp, self._ep, self._etp
         num_experts = self._num_experts
         fp8_kwargs = self._built_fp8_kwargs
-        self._expert_placement, self._expert_load_counter = self._moe_expert_placement(
-            ec, tfcfg, ep
-        )
-        self._expert_load_dump = ec.get("moe_expert_load_dump") or None
+        self._init_expert_placement()
 
         if not self._caps.supports_hf_bridge:
             # DSv4 weights come from a torch_dist checkpoint converted offline
@@ -993,6 +990,16 @@ class MegatronNativeEngine(MegatronBaseEngine):
             local_sd[key] = local.to(torch.bfloat16)
         del meg_full
         return local_sd
+
+    def _init_expert_placement(self) -> None:
+        """After ``build_model``: the expert permutation (and load counter) this rank
+        loads and trains with. The weight-sync planner's probe calls it too, so its
+        maps follow the same permutation."""
+        ec = self.engine_config
+        self._expert_placement, self._expert_load_counter = self._moe_expert_placement(
+            ec, self._tfcfg, self._ep
+        )
+        self._expert_load_dump = ec.get("moe_expert_load_dump") or None
 
     def _moe_expert_placement(self, ec, tfcfg, ep: int):
         """``(ExpertPlacement | None, ExpertLoadCounter | None)`` from engine_config.
