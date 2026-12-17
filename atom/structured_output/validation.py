@@ -722,7 +722,11 @@ def tool_call_grammar_format(
         # The prompt shows a function's own name, not its namespace, so a call
         # cannot carry the qualified identity the request selects tools by.
         return None
-    from .schema import UnsupportedSchema, check_schema_safety
+    from .schema import (
+        UnsupportedSchema,
+        canonical_tool_parameters,
+        check_schema_safety,
+    )
 
     try:
         for function in functions:
@@ -741,6 +745,11 @@ def tool_call_grammar_format(
                 # zod writes draft-07's tag; nothing the grammar reads differs.
                 parameters = {k: v for k, v in parameters.items() if k != "$schema"}
             check_schema_safety(parameters)
+        # Where the parameters contradict themselves, hold calls to walle's reading.
+        functions = [
+            {**f, "parameters": canonical_tool_parameters(f.get("parameters"))}
+            for f in functions
+        ]
         grammar = parser_cls.tool_call_grammar(
             functions,
             required=required,

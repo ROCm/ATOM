@@ -8,6 +8,7 @@ import math
 import re
 from dataclasses import dataclass
 from functools import lru_cache
+from urllib.parse import unquote
 
 from jsonschema import Draft202012Validator, ValidationError, validators
 from referencing import Registry
@@ -123,6 +124,270 @@ def check_schema_safety(schema):
                 visit(child, current.in_subresource(DRAFT202012.create_resource(child)))
 
     visit(schema, resolver)
+
+
+# What the recursion check may do for one request, over all of its tools: a unit
+# for each schema the fixpoint evaluates, each list entry it reads there, and
+# each child the last walk takes. The walk collecting $refs is not charged: it
+# reads each schema once, linear in the tools' size.
+_RECURSION_BUDGET = 1 << 14
+# The lists the check reads entry by entry.
+_READ_LISTS = ("type", "required", "anyOf")
+
+
+class _BudgetSpent(Exception):
+    pass
+
+
+def recursion_budget():
+    """A fresh budget for ``check_schema_terminates``, one per request."""
+    return [_RECURSION_BUDGET]
+
+
+def _pointer(ref, root):
+    """What a local ``$ref`` (``#`` or ``#/a/b``) names in ``root``, or None."""
+    if not isinstance(ref, str) or not ref.startswith("#") or len(ref) > 4096:
+        return None  # shortcut: a longer ref reads as unresolved, so as ending
+    # RFC 6901 section 6: the fragment is percent-decoded before it is read
+    # as a pointer, so `#%2F$defs%2FN` is `#/$defs/N`.
+    pointer = unquote(ref[1:])
+    if not pointer:
+        return root
+    if not pointer.startswith("/"):
+        return None  # an $anchor: unresolved, so read as ending
+    node = root
+    for part in pointer[1:].split("/"):
+        part = part.replace("~1", "/").replace("~0", "~")
+        if not isinstance(node, dict) or part not in node:
+            return None  # into a list too: unresolved, so read as ending
+        node = node[part]
+    return node
+
+
+def check_schema_terminates(schema, budget=None):
+    """Refuse a schema that recursion leaves without a finite instance.
+
+    The rule of walle, the tool-schema validator the Kimi Vendor Verifier
+    holds servers to (``TraverseAndCheckRefs`` and ``checkRefTermination`` in
+    MoonshotAI/walle ``validator.go`` at 1c465b9), never stricter: every
+    ``$ref`` reached from the root through ``properties`` (unless ``required``
+    is an empty list; not a property named ``$defs`` or
+    ``additionalProperties``), ``items`` and ``anyOf`` branches that can end
+    must name a schema with a finite instance. Only a ``$ref`` cycle can fail this: a ``type``
+    besides object and array ends a schema first, an object needs its
+    required, declared properties, an array with a positive ``minItems`` its
+    ``items``, and of ``anyOf`` branches one must end; any other value is
+    finite. Other contradictions (``minLength`` above
+    ``maxLength``) are not refused, and a ``$ref`` to an ``$anchor``, through
+    an array index or past 4 KiB reads as ending.
+    ``budget`` (`recursion_budget`) is shared by the request's schemas.
+    """
+    budget = recursion_budget() if budget is None else budget
+    try:
+        where = (
+            _unending_recursion(schema, budget) if isinstance(schema, dict) else None
+        )
+    except (RecursionError, _BudgetSpent):
+        where = None  # shortcut: too deep or large to decide; accepted, as before
+    if where is not None:
+        raise ValueError(
+            f"JSON Schema at {where!r} has no finite value: its recursion never ends"
+        )
+
+
+def _list(node, key):
+    value = node.get(key)
+    return value if isinstance(value, list) else []
+
+
+def _dict(node, key):
+    value = node.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def _unending_recursion(schema, budget):
+    """Where ``check_schema_terminates`` refuses ``schema``, or None."""
+    if budget[0] < 0:
+        return None  # the request's budget is spent: not even read; admitted
+    targets, pending, seen = {}, [schema], set()
+    while pending:  # every local $ref at a schema position, and its target
+        node = pending.pop()
+        if not isinstance(node, dict) or id(node) in seen:
+            continue
+        seen.add(id(node))
+        if "$id" in node and node is not schema:
+            return None  # shortcut: refs below it are not read from the root; admitted
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref not in targets:
+            targets[ref] = _pointer(ref, schema)
+            pending.append(targets[ref])
+        for key in _MAPS:
+            pending += _dict(node, key).values()
+        pending += [node[key] for key in _SINGLES if key in node]
+        for key in _ARRAYS:
+            pending += _list(node, key)
+    if not targets:
+        return None
+
+    def finite(node, done, memo):
+        if not isinstance(node, dict):
+            return True
+        if id(node) not in memo:
+            budget[0] -= 1 + sum(len(_list(node, key)) for key in _READ_LISTS)
+            if budget[0] < 0:
+                raise _BudgetSpent
+            memo[id(node)] = _finite_instance(node, done, memo, targets, finite)
+        return memo[id(node)]
+
+    nodes = {id(t): t for t in targets.values() if isinstance(t, dict)}
+    done = set()  # the ids of the targets shown to end
+    while True:  # least fixpoint: a $ref ends once its target is shown to
+        memo = {}
+        new = {k for k, t in nodes.items() if k not in done and finite(t, done, memo)}
+        if not new:
+            break
+        done |= new
+    # A path is its parent's path and the segments below it, joined only for
+    # the refusal, so a push costs the same at any depth.
+    memo, pending = {}, [(schema, "#")]
+    while pending:
+        node, path = pending.pop()
+        budget[0] -= 1
+        if budget[0] < 0:
+            raise _BudgetSpent
+        if not isinstance(node, dict):
+            continue
+        # As walle, a schema is checked where a `$ref` names it.
+        ref = node.get("$ref")
+        target = targets.get(ref) if isinstance(ref, str) else None
+        if isinstance(target, dict) and id(target) not in done:
+            return _path_text(path)
+        if node.get("required") != []:  # walle leaves these properties unchecked
+            for name, child in _dict(node, "properties").items():
+                # walle's walk skips these names wherever they stand
+                if name not in ("$defs", "additionalProperties"):
+                    pending.append((child, (path, "properties", name)))
+        if "items" in node:
+            pending.append((node["items"], (path, "items")))
+        for i, child in enumerate(_list(node, "anyOf")):
+            if finite(child, done, memo):
+                pending.append((child, (path, "anyOf", i)))
+    return None
+
+
+def _path_text(path):
+    """``#/a/b`` for a path `_unending_recursion` built as linked segments."""
+    links = []
+    while isinstance(path, tuple):
+        links.append(path[1:])
+        path = path[0]
+    text = "/".join([path, *(str(s) for link in reversed(links) for s in link)])
+    return text if len(text) <= 1024 else text[:1021] + "..."
+
+
+def _finite_instance(node, done, memo, targets, finite):
+    """Whether ``node`` has a finite instance, its ``$ref``s ending where in
+    ``done``."""
+    kinds = node.get("type")
+    kinds = [kinds] if isinstance(kinds, str) else kinds
+    if isinstance(kinds, list) and any(
+        isinstance(k, str) and k not in ("object", "array") for k in kinds
+    ):
+        return True  # as walle: a type besides object and array ends it first
+    ref = node.get("$ref")
+    target = targets.get(ref) if isinstance(ref, str) else None
+    if isinstance(target, dict) and id(target) not in done:
+        return False
+    branches = _list(node, "anyOf")
+    if branches and not any(finite(s, done, memo) for s in branches):
+        return False
+    if "const" in node or "enum" in node:
+        return True
+    if not isinstance(kinds, list):
+        # walle reads a typeless shape as its type (object first); here each
+        # shape is an alternative, so one that ends is enough.
+        shapes = (
+            ("object", ("properties", "required", "additionalProperties")),
+            ("array", ("items", "prefixItems", "minItems", "maxItems")),
+        )
+        kinds = [kind for kind, keys in shapes if any(k in node for k in keys)]
+    properties = _dict(node, "properties")
+    least = node.get("minItems")
+    least = isinstance(least, (int, float)) and least > 0
+    for kind in dict.fromkeys(k for k in kinds if isinstance(k, str)) or ["any"]:
+        if kind == "object":
+            if all(
+                finite(properties[n], done, memo)
+                for n in _list(node, "required")
+                if isinstance(n, str) and n in properties
+            ):
+                return True
+        elif kind == "array":  # walle reads `items`, not `prefixItems`
+            if not least or finite(node.get("items"), done, memo):
+                return True
+        else:
+            return True  # typeless without a container shape
+    return False
+
+
+def canonical_tool_parameters(schema):
+    """``schema`` with what contradicts itself read as walle reads it.
+
+    A ``required`` name the object forbids (undeclared, with
+    ``additionalProperties: false`` and no ``patternProperties``) is dropped; ``enum`` values the
+    ``type`` forbids are dropped, and the ``enum`` too if none is left. A
+    lone ``anyOf`` branch beside annotations only stands for the schema, so
+    a grammar holds a value to it. Everything else is kept.
+    """
+    if not isinstance(schema, dict):
+        return schema
+    out = dict(schema)
+    for key in _MAPS:
+        if isinstance(out.get(key), dict):
+            out[key] = {n: canonical_tool_parameters(v) for n, v in out[key].items()}
+    for key in _SINGLES:
+        if key in out:
+            out[key] = canonical_tool_parameters(out[key])
+    for key in _ARRAYS:
+        if isinstance(out.get(key), list):
+            out[key] = [canonical_tool_parameters(v) for v in out[key]]
+    if (
+        "required" in out
+        and out.get("additionalProperties") is False
+        and "patternProperties" not in out
+    ):
+        declared = _dict(out, "properties")
+        kept = [
+            n for n in _list(out, "required") if isinstance(n, str) and n in declared
+        ]
+        if kept:
+            out["required"] = kept
+        else:
+            out.pop("required")
+    kinds = out.get("type")
+    kinds = [kinds] if isinstance(kinds, str) else kinds
+    if (
+        isinstance(out.get("enum"), list)
+        and isinstance(kinds, list)
+        and all(k in (*_TYPES, "integer") for k in kinds)
+    ):
+        checker = Draft202012Validator.TYPE_CHECKER
+        # Each value is checked against each distinct type once (at most 7).
+        kinds = dict.fromkeys(kinds)
+        kept = [v for v in out["enum"] if any(checker.is_type(v, k) for k in kinds)]
+        if kept:
+            out["enum"] = kept
+        else:
+            out.pop("enum")
+    branches = out.get("anyOf")
+    if (
+        isinstance(branches, list)
+        and len(branches) == 1
+        and isinstance(branches[0], dict)
+        and set(out) - _ANNOTATIONS == {"anyOf"}
+    ):
+        out = {k: v for k, v in out.items() if k != "anyOf"} | branches[0]
+    return out
 
 
 def _pattern(validator, pattern, instance, schema):

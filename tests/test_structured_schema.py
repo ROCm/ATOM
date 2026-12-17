@@ -5,6 +5,7 @@ import itertools
 import json
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -512,3 +513,77 @@ def test_budget_failure_precedes_backend_compilation(monkeypatch):
         GrammarCompiler(object()).compile_json_schema(
             json.dumps({"not": {"enum": list(range(300))}})
         )
+
+
+@pytest.mark.parametrize(
+    "schema, canonical",
+    [
+        # What walle's canonical form drops (KVV go_validator_cases.jsonl).
+        (
+            {"type": "string", "enum": ["a", 1, "b"]},
+            {"type": "string", "enum": ["a", "b"]},
+        ),
+        (
+            {"type": "integer", "enum": [1, 2.0, 2.5, True]},
+            {"type": "integer", "enum": [1, 2.0]},
+        ),
+        (
+            {
+                "properties": {"a": {}},
+                "required": ["a", "b"],
+                "additionalProperties": False,
+            },
+            {"properties": {"a": {}}, "required": ["a"], "additionalProperties": False},
+        ),
+        # A malformed required name is no declared one, never a server error.
+        (
+            {"required": [["n"]], "additionalProperties": False, "properties": {}},
+            {"additionalProperties": False, "properties": {}},
+        ),
+        # A lone branch beside annotations only is the schema.
+        (
+            {"description": "d", "anyOf": [{"type": "integer"}]},
+            {"description": "d", "type": "integer"},
+        ),
+    ],
+)
+def test_canonical_tool_parameters_drops_what_contradicts_itself(schema, canonical):
+    assert normalization.canonical_tool_parameters(schema) == canonical
+    nested = {"type": "object", "properties": {"v": schema}, "$defs": {"D": schema}}
+    assert normalization.canonical_tool_parameters(nested) == {
+        **nested,
+        "properties": {"v": canonical},
+        "$defs": {"D": canonical},
+    }
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        # A required key the object allows stays required.
+        {"type": "object", "required": ["a"]},
+        {
+            "required": ["x1"],
+            "additionalProperties": False,
+            "patternProperties": {"^x": {}},
+        },
+        {"type": ["string", "null"], "enum": ["a", None]},
+        {"type": "custom", "enum": [1]},
+        # A branch beside an assertion is not the whole schema.
+        {"type": "string", "anyOf": [{"minLength": 1}]},
+        {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        # Literals and property names are not schemas.
+        {"enum": [{"required": ["x"], "additionalProperties": False}]},
+        {"properties": {"enum": {"type": "string"}, "required": {"type": "integer"}}},
+    ],
+)
+def test_canonical_tool_parameters_keeps_what_holds_together(schema):
+    assert normalization.canonical_tool_parameters(schema) == schema
+
+
+def test_canonical_tool_parameters_reads_each_type_once():
+    # 5,000 duplicate types against 5,000 values none matches took seconds.
+    schema = {"type": ["string"] * 5000, "enum": list(range(5000))}
+    start = time.perf_counter()
+    assert normalization.canonical_tool_parameters(schema) == {"type": schema["type"]}
+    assert time.perf_counter() - start < 1

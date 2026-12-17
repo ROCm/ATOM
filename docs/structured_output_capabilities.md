@@ -226,6 +226,41 @@ must distinguish enabled-request overhead from disabled-request regression and
 compare matching generated outputs. Production and broader-topology qualification
 remain separate tasks.
 
+## Tool parameter schemas
+
+The Python server's endpoints that take tools (Chat, Responses, Messages and
+the gRPC server's chat; not the atomesh Rust frontend) refuse with a 400 a
+function whose `parameters` reach a `$ref` naming a schema that recursion
+leaves without a finite value, by the rule of walle, the validator the Kimi
+Vendor Verifier checks servers against (`TraverseAndCheckRefs` and
+`checkRefTermination` in MoonshotAI/walle `validator.go` at `1c465b9`), and
+never more strictly: even where the parameters have a finite value, such as a
+loop behind an optional property. Every `$ref` reached from the root through
+`properties` (unless `required` is an empty list; not a property named `$defs`
+or `additionalProperties`, which walle skips), `items` and `anyOf` branches
+that can end must name a schema with a finite value, where a `type` besides
+`object` and `array` ends a schema whatever else it says, an object needs its
+required, declared properties, an array with a positive `minItems` its
+`items`, and of `anyOf` branches one must end; `allOf`, `oneOf`, `prefixItems`
+and `additionalProperties` are neither walked nor read, as in walle. A
+typeless schema with `properties`, `required` or `additionalProperties` is
+read as an object, and one with `items`, `prefixItems`, `minItems` or
+`maxItems` as an array; where it has both, either reading that ends is enough
+(walle reads it as an object). Other contradictions are not refused. A `$ref`
+to an `$anchor`, through an array index or longer than 4 KiB is read as
+ending. A schema with a nested `$id` (which rebases its references), or nested
+past Python's recursion limit, is admitted, as is everything after the check
+has spent 16,384 units on a request's tools (a schema evaluated, a list entry
+read there, or a child taken by the walk that finds the refusal; the walk that
+collects each tool's `$ref`s reads each schema once and is not counted).
+
+Under `ATOM_TOOL_CALL_GRAMMAR=1`, a self-contradicting schema is held to
+walle's reading of it: an undeclared `required` name is not required where
+`additionalProperties: false` forbids it (and no `patternProperties` might
+allow it), and `enum` values that the `type` forbids are dropped (the `enum`
+too, if none is left). A lone `anyOf` branch beside annotations only is read
+as the schema itself, so the grammar holds a value to it.
+
 ## Strict function tools (beta)
 
 On `/beta/chat/completions`, a function with `"strict": true` has its
