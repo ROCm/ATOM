@@ -27,7 +27,9 @@ The examples use 261125 by default. Section 8.4.2 also shows how to build
 from your checkout with the 261209b dependencies and AITER `9afd8548`.
 To switch examples, change the final digit.
 `bash examples/run.sh suite --tier t1`
-runs all eight one after another. `examples/run.sh` is the launcher for every example
+runs every t1 example one after another: the eight DAPO examples, the one-node
+fully async and SDDD smokes, the quick start, and four plugin examples on their own
+images; `bash examples/run.sh list` shows the tier of each. `examples/run.sh` is the launcher for every example
 in this repository; [harness/README.md](../harness/README.md) describes it in full.
 
 The image supplies the environment; the checkout you just cloned supplies the code. The
