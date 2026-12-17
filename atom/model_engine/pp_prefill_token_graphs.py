@@ -19,8 +19,9 @@ import time
 from typing import TYPE_CHECKING
 
 import torch
-from aiter.dist.parallel_state import graph_capture
+from aiter.dist.parallel_state import get_pp_group, graph_capture
 
+from atom.distributed.group_agreement import group_agree
 from atom.models.utils import IntermediateTensors
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context, reset_forward_context
@@ -78,10 +79,16 @@ class PPPrefillTokenGraphs:
         runner = self.runner
         if runner.config.disagg_is_decode:
             return 0
-        if not runner.attn_metadata_builder.supports_token_graph:
+        # Every stage records, or none: a stage that pads a prefill to a bucket
+        # sends the next one rows a stage without recordings would never pad
+        # to (a KDA-only head before an MLA stage, say).
+        if not group_agree(
+            bool(runner.attn_metadata_builder.supports_token_graph),
+            get_pp_group().cpu_group,
+        ):
             logger.info(
-                "ATOM_PP_PREFILL_TOKEN_GRAPH: this attention backend takes no "
-                "prefill token graph; prefills stay eager"
+                "ATOM_PP_PREFILL_TOKEN_GRAPH: an attention backend of this "
+                "pipeline takes no prefill token graph; prefills stay eager"
             )
             return 0
         buckets = (

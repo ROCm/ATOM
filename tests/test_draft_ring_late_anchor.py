@@ -208,6 +208,37 @@ def test_a_prompt_ending_on_the_grid_keeps_the_anchor_cut():
         assert resumed == anchor, late
 
 
+def _covers(bm, tokens, anchor, *, max_tokens=None):
+    seq = Sequence(tokens, BLOCK, has_per_req_cache=True)
+    if max_tokens is not None:
+        seq.max_tokens = max_tokens
+    hit = bm.can_allocate(seq)
+    assert bm.allocate(seq, hit)
+    seq.checkpoint_end_pos = anchor
+    return bm._late_anchor_covers(seq, anchor, 0, len(tokens))
+
+
+def test_a_checkpoint_inside_the_tail_keeps_the_anchor_cut(monkeypatch):
+    """A grid or demand point strictly between the anchor and the prompt end
+    (a coarser chunk than the block, say) would supersede the late anchor."""
+    tokens = list(range(100, 100 + 216))  # anchor 192, tail 24 <= 32
+    bm = _bm(32)
+    assert _covers(bm, tokens, 192)
+    bm = _bm(32)
+    monkeypatch.setattr(bm, "checkpointers_at", lambda seq, pos, *a, **k: pos == 208)
+    assert not _covers(bm, tokens, 192)
+
+
+def test_a_request_ending_with_its_prefill_keeps_the_anchor_cut():
+    """max_tokens 1 frees the slot with the final prefill, before the late copy
+    runs; only a P/D producer, whose slot outlives it, takes the late anchor."""
+    tokens = list(range(100, 100 + 200))
+    assert not _covers(_bm(16), tokens, 192, max_tokens=1)
+    bm = _bm(16)
+    bm.slot_outlives_prefill = True
+    assert _covers(bm, tokens, 192, max_tokens=1)
+
+
 def test_a_draft_rank_logs_the_ring_geometry(caplog):
     """The boot line both sides of a P/D pair are gated on."""
     from types import SimpleNamespace

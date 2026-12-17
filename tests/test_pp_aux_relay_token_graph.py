@@ -196,8 +196,36 @@ def test_the_runner_reserves_the_largest_bucket_and_drops_the_recordings_capture
     monkeypatch.setattr(tg, "graph_capture", contextlib.nullcontext)
     monkeypatch.setattr(tg, "reset_forward_context", lambda: None)
     monkeypatch.setattr(tg, "release_eager_cache", lambda: None)
+    monkeypatch.setattr(
+        tg, "get_pp_group", lambda: types.SimpleNamespace(cpu_group=None)
+    )
     tg.PPPrefillTokenGraphs(runner).record()
     # The largest default bucket under the token limit, before any recording.
     assert seen[0] == ("reserve", 1024)
     assert [s for s in seen if s != seen[0]][:2] == [("record", m.tg.SIZES)] * 2
     assert seen[-1] == "discard"
+
+
+def test_no_stage_records_unless_every_stage_takes_token_graphs(m, monkeypatch):
+    """A stage-local backend without token graphs (a KDA-only head before an
+    MLA stage, say) keeps every stage eager: one stage padding a prefill to a
+    bucket would send the next rows it never recorded for."""
+    seen = []
+    runner = types.SimpleNamespace(
+        config=types.SimpleNamespace(disagg_is_decode=False),
+        attn_metadata_builder=types.SimpleNamespace(supports_token_graph=True),
+        _record_tr_graphs=lambda buckets: seen.append(buckets),
+    )
+    asked = []
+
+    def agree(ok, group):
+        asked.append((ok, group))
+        return False  # another stage has no token graph
+
+    group = object()
+    monkeypatch.setattr(m.tg, "group_agree", agree)
+    monkeypatch.setattr(
+        m.tg, "get_pp_group", lambda: types.SimpleNamespace(cpu_group=group)
+    )
+    assert m.tg.PPPrefillTokenGraphs(runner).record() == 0
+    assert asked == [(True, group)] and seen == []

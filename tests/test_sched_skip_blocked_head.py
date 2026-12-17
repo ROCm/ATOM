@@ -102,6 +102,19 @@ def test_the_prefillable_probe_reaches_as_far_as_admission(monkeypatch, on):
     assert sched._can_admit_head_prefill() == on
 
 
+def test_the_probe_reaches_a_fitting_request_past_four_blocked_heads(monkeypatch):
+    """Walked-past heads are not counted as examined: four HBM-short heads
+    ahead of one that fits still report a prefillable rank, as Phase 2
+    admits it."""
+    sched, _big, small = _setup(monkeypatch, on=True)
+    sched.waiting.remove(small)
+    for _ in range(3):
+        sched.add(_seq(16))
+    sched.add(small)
+    assert sched._can_admit_head_prefill()
+    assert _scheduled_ids(sched) == {small.id}
+
+
 def _budget_setup(monkeypatch, on):
     """A 20-token prompt, then a 24-token one that must prefill whole (atomic),
     then an 8-token one, under a 32-token step budget: after the first the
