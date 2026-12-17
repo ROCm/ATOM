@@ -3880,6 +3880,7 @@ def test_aborted_parked_load_defers_owned_resources_until_terminal(
 
     host._early_load = EarlyLoadState()
     host._inflight_prefix_wait = {}
+    host._blocked_head_since = {}
     host.kv_connector = _Connector()
     host.block_manager = SimpleNamespace(deallocate=deallocate)
     host.deferred_free_blocks = {}
@@ -3951,6 +3952,7 @@ def test_aborted_parked_load_consumes_already_queued_terminal(queued_field):
 
     host._early_load = EarlyLoadState()
     host._inflight_prefix_wait = {}
+    host._blocked_head_since = {}
     host.kv_connector = _Connector()
     host.block_manager = SimpleNamespace(deallocate=deallocate)
     host.deferred_free_blocks = {}
@@ -4027,6 +4029,7 @@ def test_abort_cleans_load_whose_terminal_was_already_consumed(
 
     host._early_load = EarlyLoadState()
     host._inflight_prefix_wait = {}
+    host._blocked_head_since = {}
     host.kv_connector = _Connector()
     host.block_manager = SimpleNamespace(
         kv_events_enabled=False,
