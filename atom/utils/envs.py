@@ -1230,6 +1230,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # where the launch and the candidate mailbox serve it. Default on; "0" keeps
     # the exchange launch behind the AQ1 launch.
     "ATOM_M3_AQ_EXCHANGE": lambda: _flag_env("ATOM_M3_AQ_EXCHANGE", "1"),
+    # ... and a step that does not run the indexer CP (the CP gated by context
+    # length: `index_local`) in that launch's local mode, where the extension's
+    # launch has one: this rank's own index head over every block and the
+    # selection in the launch, no candidate exchange. It engages only with
+    # ATOM_M3_AQ and the gate on. Default off (not yet measured on a GPU); "1"
+    # turns it on, else production's chain and local top-k serve those steps.
+    "ATOM_M3_AQ_LOCAL": lambda: _flag_env("ATOM_M3_AQ_LOCAL", "0"),
+    # Diagnostic: each eager local-AQ call also runs production's local top-k
+    # on the same inputs and logs how the two selections differ. Default off.
+    "ATOM_M3_AQ_LOCAL_CHECK": lambda: _flag_env("ATOM_M3_AQ_LOCAL_CHECK"),
     # MiniMax-M3 gfx1250 TP4 decode: the routed GEMM2, its deferred tail and the
     # all-reduce that takes it as one launch (`mono/gfx1250/moe_tail_ar`), where
     # this aiter's GEMM2 builder serves it. Default on; "0" keeps production's

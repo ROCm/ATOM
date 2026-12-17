@@ -1716,10 +1716,12 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         )
 
     def _aq1_decode(self, num_tokens):
-        """(decode metadata, max_seq_len) when this step's QKV chain and its
-        indexer-CP scores can run as one launch (aiter ``flydsl_aq1``): a decode
-        step of one request with ``num_tokens`` query rows, the CP indexer with
-        four index heads on FP4 keys; else None."""
+        """(decode metadata, max_seq_len, local) when this step's QKV chain and
+        its index scores can run as one launch (``flydsl_aq1``): a decode step of
+        one request with ``num_tokens`` query rows, the CP indexer with four index
+        heads on FP4 keys; else None. ``local``: a step that scores its own head
+        only (the indexer CP gated by context length), which the launch's local
+        mode takes (ATOM_M3_AQ_LOCAL)."""
         if (
             not envs.ATOM_M3_AQ
             or self.indexer_cp_group is None
@@ -1739,9 +1741,10 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             # the index keys at ``slot_mapping`` and scores the K/V block table,
             # not the rank's own index pages
             return None
-        if getattr(sm, "index_local", False):
+        local = bool(getattr(sm, "index_local", False))
+        if local and not envs.ATOM_M3_AQ_LOCAL:
             # a step that scores its own head only (indexer CP gated by context
-            # length): the launch computes the CP scores, so production's chain runs
+            # length), the local launch switched off: production's chain runs
             return None
         seq_lens, block_table = decode_md.seq_lens, decode_md.block_table
         if (
@@ -1760,7 +1763,86 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             is not None
         ):
             return None
-        return decode_md, int(sm.max_seq_len)
+        return decode_md, int(sm.max_seq_len), local
+
+    def _aq_local(self, num_tokens, device):
+        """The output buffers of the local AQ (``flydsl_aq1`` with ``local``: this
+        rank's own index head over every block, the selection in the launch, no
+        mailbox) when it takes this call, else None. Shapes and the config only,
+        so every rank takes the same path. ``ctx_cap``: the context length below
+        which a step goes local (`indexer_cp_local_min_ctx`), i.e. the longest
+        context the launch can meet."""
+        try:
+            aq_local_supported = ext_kernels.load(
+                "minimax_m3.gfx1250.aq"
+            ).aq_local_supported
+        except (ImportError, AttributeError):
+            # no extension, or one whose AQ launch has no local mode
+            return None
+        if not self.kv_nvfp4:
+            return None
+        ctx_cap = int(
+            getattr(get_current_atom_config().dcp_config, "indexer_cp_local_min_ctx", 0)
+        )
+        emit = self._nvfp4_emit_kwargs()
+        pages = emit.get("emit_pages_per_block", emit.get("pages_per_block"))
+        if (
+            not emit["emit_sparse_block_table"]
+            or pages is None
+            or aq_local_supported(
+                self.num_idx_heads,
+                self.indexer_cp_rank,
+                self.topk,
+                num_tokens,
+                pages,
+                ctx_cap,
+            )
+            is not None
+        ):
+            return None
+        return dict(
+            topk=self.topk,
+            init_blocks=self.init_blocks,
+            local_keep=self.local_blocks,
+            pages_per_block=pages,
+            ctx_cap=ctx_cap,
+            indices=torch.empty(
+                (1, num_tokens, self.topk), dtype=torch.int32, device=device
+            ),
+            sparse_bt=torch.empty(
+                (num_tokens, self.topk), dtype=torch.int32, device=device
+            ),
+            sparse_ctx=torch.empty((num_tokens,), dtype=torch.int32, device=device),
+        )
+
+    def _aq_local_check(self, mine, production) -> None:
+        """ATOM_M3_AQ_LOCAL_CHECK: log how the local launch's selection differs
+        from production's local top-k (indices, sparse block table, ctx)."""
+        import logging
+
+        prod = self._selection_triple(production)
+        parts = []
+        for name, a, b in zip(("indices", "sparse_bt", "sparse_ctx"), mine, prod):
+            if b is None:
+                parts.append(f"{name} not emitted by production")
+            elif tuple(a.shape) != tuple(b.shape) or a.dtype != b.dtype:
+                parts.append(
+                    f"{name} shape {tuple(a.shape)} {a.dtype} vs {tuple(b.shape)} {b.dtype}"
+                )
+            else:
+                d = int((a != b).sum().item())
+                parts.append(f"{name} {d} / {a.numel()} words differ")
+                if d and name == "indices":
+                    row = int((a != b).reshape(-1, a.shape[-1]).any(dim=1).nonzero()[0])
+                    parts.append(
+                        f"first row {row}: mine {a.reshape(-1, a.shape[-1])[row].tolist()} "
+                        f"production {b.reshape(-1, b.shape[-1])[row].tolist()}"
+                    )
+        logging.getLogger("atom").warning(
+            "MiniMax-M3 local AQ check (layer %s): %s",
+            getattr(self, "layer_num", "?"),
+            "; ".join(parts),
+        )
 
     def _aq_exchange(self, num_tokens, max_seq_len, device):
         """The mailbox and output buffers of the full AQ (aiter ``flydsl_aq1``
@@ -1883,16 +1965,24 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             (num_tokens, self.index_q_size), dtype=torch.bfloat16, device=x.device
         )
         aq1 = self._aq1_decode(num_tokens)
+        exchange = None
+        if aq1 is not None and aq1[2]:
+            # a local step: the launch's local mode, or production's chain and
+            # local top-k where it does not take the call
+            exchange = self._aq_local(num_tokens, x.device)
+            if exchange is None:
+                aq1 = None
         if aq1 is not None:
             # One request's decode step under the indexer CP: the chain and this
             # rank's index scores in one launch (aiter flydsl_aq1, the same bytes);
             # _cp_index_topk_decode takes the scores instead of launching the scorer.
             flydsl_aq1 = ext_kernels.load("minimax_m3.gfx1250.aq").flydsl_aq1
 
-            decode_md, max_seq_len = aq1
-            # full AQ: the candidate exchange in the same launch (its selection
-            # replaces the scores)
-            exchange = self._aq_exchange(num_tokens, max_seq_len, x.device)
+            decode_md, max_seq_len, aq_local = aq1
+            if not aq_local:
+                # full AQ: the candidate exchange in the same launch (its
+                # selection replaces the scores)
+                exchange = self._aq_exchange(num_tokens, max_seq_len, x.device)
             scores = None
             if exchange is None:
                 blocks = -(-max_seq_len // 128)
@@ -1936,6 +2026,10 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 sm_scale=self.scale,
                 scores=scores,
                 exchange=exchange,
+                # the launch's local mode is the extension's newer argument: named
+                # only on a local step, so an extension without it still serves
+                # the CP steps
+                **({"local": True} if aq_local else {}),
             )
             self._aq1_scores = (
                 index_q.data_ptr(),
@@ -1952,6 +2046,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                         exchange["sparse_ctx"],
                     ),
                 ),
+                aq_local,
             )
             return q_out, index_q
         mxfp8_qkv_norm_rope_nvfp4_insert(
@@ -3065,10 +3160,58 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             if index_q is None:
                 raise RuntimeError("MiniMax-M3 index cache miss on a skip-index layer")
             index_q = index_q[:rows]
+            aq_selected = None
             if index_local:
+                aq1 = getattr(self, "_aq1_scores", None)
+                if (
+                    aq1 is not None
+                    and len(aq1) > 5
+                    and aq1[5]
+                    and aq1[4] is not None
+                    and aq1[:3]
+                    == (
+                        index_q.data_ptr(),
+                        decode_md.block_table.data_ptr(),
+                        decode_md.seq_lens.data_ptr(),
+                    )
+                    and aq1[4][0] == self._nvfp4_emit_kwargs().get("pages_per_block")
+                ):
+                    # this layer's QKV chain launch scored this rank's head and
+                    # selected already (the local AQ): its triple
+                    self._aq1_scores = None
+                    aq_selected = aq1[4][1]
                 # head r of the replicated projection, as prefill reads it
                 index_q = index_q[:, self.indexer_cp_rank : self.indexer_cp_rank + 1]
-            if self._fused_verify_topk(index_q, max_query_len):
+            if aq_selected is not None:
+                selected = aq_selected
+                if (
+                    envs.ATOM_M3_AQ_LOCAL_CHECK
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    # diagnostic (eager calls only): production's local top-k on
+                    # the same inputs, compared word for word with the launch's
+                    self._aq_local_check(
+                        aq_selected,
+                        minimax_m3_index_topk_decode(
+                            index_q,
+                            self.index_cache,
+                            decode_md.block_table,
+                            decode_md.seq_lens,
+                            sparse_metadata.max_seq_len,
+                            self.topk,
+                            self.init_blocks,
+                            self.local_blocks,
+                            self.num_kv_heads,
+                            self.scale,
+                            max_query_len=max_query_len,
+                            n_valid_column_per_row=sparse_metadata.n_valid_column_per_row,
+                            index_scorer=self._index_scorer(sparse_metadata),
+                            index_kv_scale=self.index_scale,
+                            score_plan=self._decode_score_plan(decode_md),
+                            **self._select_kwargs(),
+                        ),
+                    )
+            elif self._fused_verify_topk(index_q, max_query_len):
                 # gfx950, the NVFP4 pool: the attention reads top-k ids only.
                 from atom.model_ops.minimax_m3.nvfp4_kernels.nvfp4 import Nvfp4Cache
                 from atom.model_ops.minimax_m3.nvfp4_kernels.verify_topk import (
