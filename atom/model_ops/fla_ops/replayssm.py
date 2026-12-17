@@ -1623,7 +1623,17 @@ def _replayssm_factorized_t4_fwd_kernel(
         other=0.0,
     ).to(tl.float32)
     c_h = tl.sum(b_g1, axis=0)
-    b_w = tl.where(m_h, exp(c_h - tl.cumsum(b_g1, axis=0)), 0.0)
+    # Exclusive suffix sum without prefix subtraction so large negative reset
+    # gates (e.g. -1e8) cannot cancel subsequent committed record decays.
+    b_g_next = tl.load(
+        buf_g
+        + slot * stride_bufg_slot
+        + (o_h + 1) * stride_bufg_pos
+        + i_hv * stride_bufg_hv,
+        mask=(o_h + 1) < h,
+        other=0.0,
+    ).to(tl.float32)
+    b_w = tl.where(m_h, exp(tl.cumsum(b_g_next, axis=0, reverse=True)), 0.0)
     b_decay = exp(c_h)
     b_ru = tl.load(
         buf_u

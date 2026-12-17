@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """CPU launcher-spy tests for gfx942 factorized T<=4 ReplaySSM dispatch."""
 
 import pytest
