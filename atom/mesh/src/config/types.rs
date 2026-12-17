@@ -231,6 +231,45 @@ impl SessionAffinityConfig {
     }
 }
 
+/// What `least_load` compares first when it places a decode request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum LeastLoadOrder {
+    /// The prompt tokens charged to a worker's decode plus one request-equivalent per
+    /// in-flight request: the engine's `least_tokens`. With prompts far longer than the request-equivalent
+    /// this evens the tokens of the workers and leaves their request counts apart.
+    #[default]
+    #[serde(rename = "tokens")]
+    Tokens,
+    /// In-flight requests first, the prompt tokens charged to a worker's decode among
+    /// equal counts: the engine's `least_requests`. The DP ranks of one engine step together, so the rank with
+    /// the most rows sets every rank's decode step.
+    #[serde(rename = "requests")]
+    Requests,
+}
+
+impl std::fmt::Display for LeastLoadOrder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tokens => write!(f, "tokens"),
+            Self::Requests => write!(f, "requests"),
+        }
+    }
+}
+
+impl std::str::FromStr for LeastLoadOrder {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "tokens" | "least_tokens" => Ok(Self::Tokens),
+            "requests" | "least_requests" => Ok(Self::Requests),
+            other => Err(format!(
+                "unsupported least_load order: {other} (tokens or requests)"
+            )),
+        }
+    }
+}
+
 /// Main router configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouterConfig {
@@ -676,14 +715,18 @@ pub enum PolicyConfig {
         max_tree_size: usize,
     },
 
-    /// Lowest outstanding decode cost at `url@rank`: prompt tokens charged to its
-    /// decode plus one request-equivalent per in-flight request.
+    /// Lowest outstanding decode load at `url@rank`. By `order`: the prompt tokens
+    /// charged to its decode plus one request-equivalent per in-flight request, or
+    /// in-flight requests first and those tokens among equal counts.
     #[serde(rename = "least_load")]
     LeastLoad {
-        /// Cost of one in-flight request, in tokens. Same default as `agentic`
-        /// and the engine's `ATOM_DP_LB_REQ_EQUIV`.
+        /// Cost of one in-flight request, in tokens, under the `tokens` order. Same
+        /// default as `agentic` and the engine's `ATOM_DP_LB_REQ_EQUIV`.
         #[serde(default = "default_request_token_equivalent")]
         request_token_equivalent: u64,
+        /// What is compared first (default: tokens)
+        #[serde(default)]
+        order: LeastLoadOrder,
     },
 }
 
@@ -976,6 +1019,54 @@ impl RouterConfig {
             };
         }
         config
+    }
+
+    /// The interval, in seconds, at which the load monitor samples the workers' loads
+    /// for `power_of_two`: the smallest `load_check_interval_secs` among the
+    /// `power_of_two` policies of the configuration (the main policy and, in P/D mode,
+    /// the prefill and decode policies).
+    ///
+    /// The encode pool's own policy is not one of them. An encode worker is an
+    /// `--encoder-only` ATOM server, which builds no engine and so exports no sample of
+    /// `atom:scheduler_requests`, the gauge an ATOM worker's load is read from: its
+    /// pool has no sampled load at any interval, and its `power_of_two` compares the
+    /// router's own request counts. Counted, it would only make the monitor read every
+    /// prefill and decode engine more often.
+    ///
+    /// With none of them it is the worker startup check interval, not "never". The
+    /// monitor ticks at this interval whatever the policies, and fetches on every tick
+    /// at which the policy registry holds a `power_of_two` policy. A worker's `policy`
+    /// label creates one at runtime, for its model, when the model's first worker
+    /// registers (`PolicyRegistry::on_worker_added`): the loads are then sampled at
+    /// this fallback.
+    pub fn load_sample_interval_secs(&self) -> u64 {
+        let mut intervals = Vec::new();
+        let mut push = |policy: &PolicyConfig| {
+            if let PolicyConfig::PowerOfTwo {
+                load_check_interval_secs,
+            } = policy
+            {
+                intervals.push(*load_check_interval_secs);
+            }
+        };
+        push(&self.policy);
+        if let RoutingMode::PrefillDecode {
+            prefill_policy,
+            decode_policy,
+            ..
+        } = &self.mode
+        {
+            if let Some(policy) = prefill_policy {
+                push(policy);
+            }
+            if let Some(policy) = decode_policy {
+                push(policy);
+            }
+        }
+        intervals
+            .into_iter()
+            .min()
+            .unwrap_or(self.worker_startup_check_interval_secs)
     }
 
     pub fn resolved_prepare_pool(&self) -> ConfigResult<PoolConfig> {
@@ -1770,6 +1861,55 @@ mod tests {
 
         assert_eq!(deserialized.host, "::1");
         assert_eq!(deserialized.port, 8888);
+    }
+
+    #[test]
+    fn load_sample_interval_is_the_smallest_power_of_two_interval_else_the_startup_check() {
+        let power_of_two = |load_check_interval_secs| PolicyConfig::PowerOfTwo {
+            load_check_interval_secs,
+        };
+        let regular = || RoutingMode::Regular {
+            worker_urls: vec![],
+        };
+        let pd = |prefill_policy, decode_policy| RoutingMode::PrefillDecode {
+            prefill_urls: vec![("http://prefill1".to_string(), None)],
+            decode_urls: vec!["http://decode1".to_string()],
+            prefill_policy,
+            decode_policy,
+            encode: Default::default(),
+        };
+        // The startup check interval, 7 s, is none of the policies'.
+        let interval = |mode, policy| {
+            let config = RouterConfig {
+                worker_startup_check_interval_secs: 7,
+                ..RouterConfig::new(mode, policy)
+            };
+            config.load_sample_interval_secs()
+        };
+
+        assert_eq!(interval(regular(), power_of_two(5)), 5);
+        // P/D: the smallest of the prefill, decode and main policies'.
+        let pools = pd(Some(power_of_two(30)), Some(power_of_two(10)));
+        assert_eq!(interval(pools, PolicyConfig::Random), 10);
+        let pools = pd(Some(power_of_two(30)), None);
+        assert_eq!(interval(pools, power_of_two(20)), 20);
+        let pools = pd(None, Some(power_of_two(30)));
+        assert_eq!(interval(pools, PolicyConfig::RoundRobin), 30);
+        // No power_of_two: the startup check interval.
+        assert_eq!(interval(regular(), PolicyConfig::RoundRobin), 7);
+        assert_eq!(interval(pd(None, None), PolicyConfig::Random), 7);
+        // The encode pool's own policy is not one of them: its workers have no load to
+        // sample, beside a decode pool's power_of_two or alone.
+        let encode_pool = |decode_policy| {
+            let mut pools = pd(None, decode_policy);
+            if let RoutingMode::PrefillDecode { encode, .. } = &mut pools {
+                encode.policy = Some(power_of_two(3));
+            }
+            pools
+        };
+        let pools = encode_pool(Some(power_of_two(30)));
+        assert_eq!(interval(pools, PolicyConfig::RoundRobin), 30);
+        assert_eq!(interval(encode_pool(None), PolicyConfig::RoundRobin), 7);
     }
 
     #[test]
