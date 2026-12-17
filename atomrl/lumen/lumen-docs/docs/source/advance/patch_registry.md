@@ -150,15 +150,18 @@ Then: register → `--list` or unit test → update this catalog.
 
 | Phase | Count | Module(s) |
 |-------|------:|-----------|
-| **SOURCE** | 21 | `source/dsv4.py` (12), `source/rocm.py` (2), `source/llama.py` (3), `source/llama_lora.py` (4) |
+| **SOURCE** | 22 | `source/dsv4.py` (13), `source/rocm.py` (2), `source/llama.py` (3), `source/llama_lora.py` (4) |
 | **IMPORT** | 20 | `runtime/megatron_import.py` (19), `runtime/moe_fused_router.py` (1) |
 | **ARGS** | 3 | `builders/megatron_args.py`, `builders/dsv4.py`, `builders/llama.py` |
 | **CONFIG_BUILD** | 4 | `builders/dsv4.py`, `builders/llama.py` |
-| **MODEL_BUILD** | 11 | `builders/dsv4.py`, `builders/megatron_model.py` |
-| **TRAINING** | 4 | `training/megatron_hooks.py` |
-| **Total** | **63** | |
+| **MODEL_BUILD** | 12 | `builders/dsv4.py`, `builders/megatron_model.py` |
+| **TRAINING** | 6 | `training/megatron_hooks.py` |
+| **Total** | **67** | |
 
-IMPORT patches: **14 default-on**, **2 opt-in** (`split_along_dim`, `cross_entropy`).
+The default IMPORT selection contains 18 patches. Nine of those require an
+explicit environment flag to run. The fused router can be disabled with
+`LUMEN_MOE_FUSED_ROUTER=0`. Two other patches, `split_along_dim` and
+`cross_entropy`, are outside the default selection.
 
 ---
 
@@ -170,7 +173,7 @@ IMPORT patches: **14 default-on**, **2 opt-in** (`split_along_dim`, `cross_entro
 | **IMPORT** | Python import, before model classes load | `import atomrl.lumen.models.megatron` |
 | **ARGS** | CLI argument registration | DSV4 pretrain entry scripts |
 | **CONFIG_BUILD** | After `core_transformer_config_from_args` | `dsv4_gpt_builder`, `lumen_gpt_builder` |
-| **MODEL_BUILD** | During spec / model construction | `get_dsv4_spec`, `lumen_gpt_builder`, `apply_lora` |
+| **MODEL_BUILD** | During spec / model construction | `get_dsv4_spec`, `dsv4_gpt_builder`, `lumen_gpt_builder`, `apply_lora` |
 | **TRAINING** | Training loop hooks | `apply_training_patches(names={...})` in entry scripts |
 
 Tag filtering uses **AND** semantics: `tags={"dsv4", "builder"}` matches patches whose tag
@@ -222,7 +225,7 @@ Patches are **idempotent** — re-applying prints `skipped` for already-patched 
 |-----------|----------------|--------------|
 | `install_all()` / `import atomrl.lumen.models.megatron` | IMPORT (default set) | — |
 | `_override_te_args_for_lumen` + `--lumen-cross-entropy` | IMPORT (opt-in) | `install_cross_entropy()` |
-| `dsv4_gpt_builder()` | CONFIG_BUILD | `{dsv4, builder}` |
+| `dsv4_gpt_builder()` | CONFIG_BUILD before the spec, MODEL_BUILD after GPTModel construction | `{dsv4, builder}`, then `names={"moe_training"}` |
 | `get_dsv4_spec()` | CONFIG_BUILD + MODEL_BUILD | `{dsv4, spec}` |
 | `lumen_gpt_builder()` / `lumen_gpt_builder_with_spec()` | CONFIG_BUILD + MODEL_BUILD | `{lumen, builder}` + spec/model tags |
 | `apply_lora()` | MODEL_BUILD | `names={"lora_layernorm_linear"}` |
@@ -245,6 +248,7 @@ Applied by: `prepare_rocm_megatron.sh`, `setup_dsv4_container_env()`
 | `dist_ckpt_skip_dsv4_norms` | dsv4, checkpoint, megatron | — | `LUMEN_DSV4_SKIP_OPTIONAL_NORMS=1` (default) | Skip missing optional q/kv norm and router expert_bias ckpt keys |
 | `shared_expert_clamp` | dsv4, moe, megatron | `dsv4_training_config` | — | Honor `activation_func_clamp_shared_expert` on shared experts |
 | `dsv4_transformer_block` | dsv4, hc, megatron | `dsv4_transformer_config` | — | mHC expand/collapse hooks in TransformerBlock |
+| `dsv4_mtp` | dsv4, hc, megatron | `dsv4_transformer_block` | — | Pass the decoder's mHC state to the DSV4 MTP layer |
 | `dsv4_transformer_layer` | dsv4, hc, megatron | `dsv4_transformer_config` | — | Per-layer HC params; mHC pre/post around attention and MLP |
 | `dsv4_eav_specs` | dsv4, attention, megatron | `dsv4_transformer_config` | — | Add `dsv4` branch to experimental attention variant specs |
 | `tp_layers_condition_init` | dsv4, tp, megatron, rocm | — | — | `condition_init_method` shim for Lumen parallel linears |
@@ -309,7 +313,7 @@ PYTHONPATH=/workspace/ATOM/atomrl python3 examples/dsv4/patch_megatron_source.py
 
 ## IMPORT patches (Megatron runtime monkey-patches)
 
-Module: `lumen/patches/runtime/megatron_import.py`
+Modules: `lumen/patches/runtime/megatron_import.py` and `lumen/patches/runtime/moe_fused_router.py`
 Re-export: `lumen/models/megatron_patches.py`
 Applied by: `install_all()` on `import atomrl.lumen.models.megatron`
 
@@ -319,7 +323,7 @@ Applied by: `install_all()` on `import atomrl.lumen.models.megatron`
 | `language_module_checkpoint_guard` | core, checkpoint, lora, megatron | yes | — | Guard `LanguageModule.sharded_state_dict` for LoRA `output_layer` |
 | `mmap_checkpoint` | core, checkpoint, megatron | yes | — | Inject `mmap=True` into Megatron `torch.load` |
 | `requires_grad_fix` | core, lora, recompute, megatron | yes | — | Fix `requires_grad` for LoRA + activation checkpointing |
-| `moe_fused_router` | core, moe, megatron | yes | — | Lumen fused MoE router top-k and aux-loss ops in `moe_utils` |
+| `moe_fused_router` | core, moe, megatron | yes | `LUMEN_MOE_FUSED_ROUTER=0` disables | Lumen fused MoE router top-k and aux-loss ops in `moe_utils` |
 | `swiglu_fp8` | core, fp8, fusion, megatron | yes | — | ROCm FP8 SwiGLU dtype (`e4m3fnuz`) + chunked backward |
 | `fused_swiglu_triton` | fusion, fp8, megatron | yes | `LUMEN_FUSED_SWIGLU=1` | AITER Triton fused SwiGLU |
 | `mlp_fp8_store` | fp8, mlp, megatron | yes | `LUMEN_MLP_FP8_STORE=1` | Store MLP SwiGLU intermediates in FP8 |
@@ -349,6 +353,8 @@ checkpoint quant, embedding/output dequant hooks).
 | Name | Tags | Default | Depends on | Description |
 |------|------|---------|------------|-------------|
 | `fp8_param_gather_hook` | fp8, training, megatron | no | — | Optimizer post-step hook for FP8 param gather / weight quant once |
+| `mxfp4_weight_cache_hook` | mxfp4, training, megatron | no | — | Invalidate cached MXFP4 weights after each optimizer step |
+| `gc_freeze_hook` | training, megatron | no | — | Freeze long-lived Python objects after warmup to reduce garbage collection pauses |
 | `fp8_param_storage_hook` | fp8, training, megatron | no | `fp8_param_gather_hook` | Meta init + FP8 placeholders for frozen weights (`--fp8-param-storage`) |
 | `hip_graphs_hook` | training, megatron | no | `fp8_param_gather_hook`, `fp8_param_storage_hook` | Lazy HIP graph capture on transformer layers (`--lumen-hip-graphs`) |
 | `val_loss_early_stop_hook` | training, megatron, eval | no | — | Collective early stop when reduced validation loss hits `--val-loss-target` |
@@ -359,12 +365,13 @@ checkpoint quant, embedding/output dequant hooks).
 from atomrl.lumen.patches import apply_training_patches
 
 # LLaMA 3.1 pretrain
-apply_training_patches(names={"fp8_param_gather_hook"})
+apply_training_patches(names={"fp8_param_gather_hook", "mxfp4_weight_cache_hook"})
 
-# LLaMA 2 LoRA finetune (all hooks; dependency order is automatic)
+# LLaMA 2 LoRA fine-tuning
 apply_training_patches(
     names={
         "fp8_param_gather_hook",
+        "mxfp4_weight_cache_hook",
         "fp8_param_storage_hook",
         "hip_graphs_hook",
         "val_loss_early_stop_hook",
@@ -395,6 +402,7 @@ apply_training_patches(
 
 | Name | Phase | Tags | Trigger | Description |
 |------|-------|------|---------|-------------|
+| `moe_training` | MODEL_BUILD | megatron, lumen, builder, model, moe | Shared provider, DSV4 builder and native AtomRL engine, by name | Apply the opt-in routing options after constructing the model |
 | `core_attention_spec` | MODEL_BUILD | megatron, lumen, builder, spec | `lumen_gpt_builder` (local spec) | Inject `LumenDotProductAttention` into layer spec |
 | `norms_in_spec` | MODEL_BUILD | megatron, lumen, builder, spec | `lumen_gpt_builder` (local spec) | Inject Lumen norm factories into layer spec; the Q/K norms are left to `qk_rmsnorm` when `LUMEN_QK_RMSNORM=1` |
 | `mla_attention_spec` | MODEL_BUILD | megatron, lumen, builder, spec, mla | `lumen_gpt_builder_with_spec` | Inject `LumenDotProductAttentionMLA` when `--multi-latent-attention` |
@@ -404,6 +412,31 @@ apply_training_patches(
 | `legacy_input_norm_ckpt` | MODEL_BUILD | megatron, lumen, builder, model, checkpoint | `lumen_gpt_builder` (local spec) | Load fused TE `linear_qkv.layer_norm_weight` keys into `input_layernorm.weight` |
 | `parity_dump` | MODEL_BUILD | megatron, lumen, builder, model, debug | `lumen_gpt_builder` (local spec) | Dump layer-0 activations on rank 0 when `QWEN_PARITY_DUMP_DIR` is set |
 | `lora_layernorm_linear` | MODEL_BUILD | lora, lumen, megatron, model | `apply_lora` | LoRA forward fix for `LumenLayerNormLinear` base layers |
+
+### MoE training
+
+The `moe_training` MODEL_BUILD patch is opt-in. The shared Megatron model
+provider applies it after Lumen has replaced any expert modules. The DSV4
+builder and the native AtomRL engine apply it before DDP. All three use
+the same implementation in `patches/builders/moe.py`.
+
+| Megatron CLI | AtomRL `megatron_cfg` | Default | Effect |
+|---|---|---|---|
+| `--freeze-moe-router` | `freeze_moe_router` | false | Freeze router parameters and skip their weight gradient while keeping the input gradient. |
+| `--moe-expert-probs-dtype fp32` | `moe_expert_probs_dtype` | unset | Cast fp64 probabilities only as they enter the experts. Router logits, softmax and top-k retain their configured precision. |
+| `--moe-router-sorted-topk` | `moe_router_sorted_topk` | false | Use training order for Megatron's unfused top-k in no-grad forwards. |
+
+The probability hook belongs to the expert module. The gating backward
+and top-k wrappers install once per process. Trainable gates keep their
+weight gradients. AtomRL forward-only engines honor the probability and
+top-k options and skip freezing. DSV4's existing `--moe-router-freeze-gate`
+source option remains independent.
+
+`models/moe_expert_placement.py` shares routed-token counts and the
+load-balancing algorithm. `balanced_placement` returns the expert in
+each slot. Qwen3 uses its inverse for runtime dispatch. The existing
+`LUMEN_EXPERT_REMAP` workflow uses the first batch. AtomRL retains its
+load file, weight mapping, export and checkpoint rules.
 
 ### DSV4 builder (`lumen/patches/builders/dsv4.py`)
 

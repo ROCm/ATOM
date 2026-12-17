@@ -23,7 +23,7 @@ from atom.model_ops.attentions.gdn_attn import (
 from atom.model_ops.fla_ops import fused_recurrent_gated_delta_rule
 from atom.model_ops.fla_ops.chunk import pop_last_intermediate_states
 from atom.model_ops.fla_ops.replayssm import replayssm_gated_delta_rule
-from atom.model_ops.mamba_ops.causal_conv1d import causal_conv1d_update
+from atom.model_ops.mamba_ops.causal_conv1d import GDNGating, causal_conv1d_update
 from atom.plugin.sglang.attention_backend.backend_resolver import (
     reconstruct_linear_metadata,
     resolve_attn_backend,
@@ -477,6 +477,14 @@ class SGLangGatedDeltaNet(GatedDeltaNet):
     """ATOM GDN under SGLang. TARGET_VERIFY runs ReplaySSM, or the batched path
     with ``ATOM_ENABLE_REPLAYSSM=0``."""
 
+    # ReplaySSM verify computes the gates in the conv launch
+    # (ATOM_SGLANG_REPLAYSSM_FUSED_FRONT, read when the layer is built).
+    replayssm_fused_front = False
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.replayssm_fused_front = envs.ATOM_SGLANG_REPLAYSSM_FUSED_FRONT
+
     def forward(
         self,
         mixed_qkv: torch.Tensor,
@@ -688,6 +696,7 @@ class SGLangGatedDeltaNet(GatedDeltaNet):
             conv_weights=conv_weights,
             bs=bs,
             draft_token_num=draft_token_num,
+            fuse_gating=self.replayssm_fused_front,
         )
         buf_k, buf_u, buf_g, flush_arrivals, write_pos, flush_wait = prepare_layer(
             self.layer_num,
@@ -862,20 +871,26 @@ class SGLangGatedDeltaNet(GatedDeltaNet):
         conv_weights: torch.Tensor,
         bs: int,
         draft_token_num: int,
+        fuse_gating: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Conv + gate for one verify window. q/k/v are `[1, tokens, heads, dim]`."""
+        """Conv + gate for one verify window. q/k/v are `[1, tokens, heads, dim]`.
+
+        With `fuse_gating` the conv launch also computes the gates.
+        """
         num_k_heads = self.num_k_heads // self.tp_size
         num_v_heads = self.num_v_heads // self.tp_size
         num_tokens = bs * draft_token_num
         conv_phys = self._spec_conv_window_phys(
             layer_cache.intermediate_conv_window[0], draft_token_num
         )
+        a = a_blocks.reshape(num_tokens, -1)
+        b = b_blocks.reshape(num_tokens, -1)
         # One wide-window spec call. It reads the history from the live conv
         # state and writes [history2..historyM, draft1..draftN] -- exactly the
         # physical row behind SGLang's dedup view, so every per-step window
         # materialises for free and the live conv state is only read, never
         # written.
-        query_all, key_all, value_all = causal_conv1d_update(
+        outputs = causal_conv1d_update(
             mixed_blocks.reshape(num_tokens, -1),
             conv_phys,
             conv_weights,
@@ -892,13 +907,13 @@ class SGLangGatedDeltaNet(GatedDeltaNet):
             ),
             max_query_len=draft_token_num,
             validate_data=False,
+            gating=GDNGating(self.A_log, a, b, self.dt_bias) if fuse_gating else None,
         )
-        g, beta = fused_gdn_gating(
-            self.A_log,
-            a_blocks.reshape(num_tokens, -1),
-            b_blocks.reshape(num_tokens, -1),
-            self.dt_bias,
-        )
+        if fuse_gating:
+            query_all, key_all, value_all, g, beta = outputs
+        else:
+            query_all, key_all, value_all = outputs
+            g, beta = fused_gdn_gating(self.A_log, a, b, self.dt_bias)
         return (
             query_all.view(1, num_tokens, num_k_heads, self.head_k_dim),
             key_all.view(1, num_tokens, num_k_heads, self.head_k_dim),

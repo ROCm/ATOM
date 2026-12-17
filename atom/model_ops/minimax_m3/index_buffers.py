@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 """The FP4 (MXFP4 / NVFP4) index scorer's persistent state as one record, and its
 allocation, in a module that imports no aiter or triton at the top: the kernels' modules
-(`sparse_attn`, `index_topk`) import aiter, and the non-GPU test suite has to be able to
-build the record."""
+(`sparse_attn`, `index_topk`) import aiter, and `aiter_attention`, which the CPU unit suite
+imports, allocates the record through this module."""
 
 from dataclasses import dataclass, replace
 

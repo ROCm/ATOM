@@ -33,6 +33,7 @@ pub use random::RandomPolicy;
 pub use registry::PolicyRegistry;
 pub use round_robin::RoundRobinPolicy;
 pub use session_affinity::SessionAffinityPolicy;
+pub(crate) use session_affinity::SessionAffinityScope;
 pub use tree::PrefixMatchResult;
 
 /// Tokens one in-flight request counts as in a worker's load, for the policies
@@ -162,7 +163,7 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     /// Update worker load information
     ///
     /// This is called periodically with current load information for load-aware policies.
-    fn update_loads(&self, _loads: &std::collections::HashMap<String, isize>) {
+    fn update_loads(&self, _loads: &SampledLoads) {
         // Default: no-op for policies that don't use load information
     }
 
@@ -175,6 +176,38 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
 
     /// Get as Any for downcasting
     fn as_any(&self) -> &dyn std::any::Any;
+}
+
+/// The loads the monitor sampled from the workers, with what one request adds to one.
+/// The two are published together: a policy never holds loads of one unit with the
+/// unit of another.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SampledLoads {
+    /// A worker's load by its URL (`url@rank` for a DP rank). A worker whose read
+    /// failed has none.
+    pub loads: std::collections::HashMap<String, isize>,
+    /// What one request adds to a load, `None` for loads that count no requests
+    /// (SGLang's tokens). See [`crate::core::BackendProfile::request_unit`].
+    pub request_unit: Option<isize>,
+}
+
+impl SampledLoads {
+    pub fn new(
+        loads: std::collections::HashMap<String, isize>,
+        request_unit: Option<isize>,
+    ) -> Self {
+        Self {
+            loads,
+            request_unit,
+        }
+    }
+}
+
+/// Loads that count no requests.
+impl From<std::collections::HashMap<String, isize>> for SampledLoads {
+    fn from(loads: std::collections::HashMap<String, isize>) -> Self {
+        Self::new(loads, None)
+    }
 }
 
 /// Configuration for cache-aware policy
@@ -232,7 +265,8 @@ pub struct SelectWorkerInfo<'a> {
     pub tokens: Option<&'a [u32]>,
     /// HTTP headers for header-based routing policies
     pub headers: Option<&'a http::HeaderMap>,
-    /// Live sessions bound to each of the candidate workers, in their order.
+    /// Session bindings each of the candidate workers holds, in their order; an
+    /// idle binding counts until the sweeper drops it.
     /// Set by the session layer when it places a session.
     pub session_counts: Option<&'a [usize]>,
     /// Pre-computed hash ring for O(log n) consistent hashing

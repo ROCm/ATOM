@@ -4,9 +4,8 @@
 
 Collected by `.github/scripts/run_unit_tests.sh` (plain CPU runner, no GPU,
 no aiter, no SGLang). Stubbed imports live inside a yielding fixture that
-restores `sys.modules` and every pre-existing parent package namespace on
-teardown (matching `tests/aiter_stub.py`), so no production module is ever
-left cached against test stand-ins.
+restores only its ATOM/SGLang/kernel module bindings and pre-existing parent
+namespaces. Unrelated imports such as Torch's compiler registries stay intact.
 """
 
 from __future__ import annotations
@@ -38,12 +37,16 @@ class _StubPLEMetadata:
 def ple_plugin_modules():
     """Import SGLang PLE bridge/PD/ReplaySSM modules under scoped stubs.
 
-    Snapshots `sys.modules` and pre-existing `atom.*` / `sglang.*` package
-    namespaces before installing stand-ins, and restores everything on
-    teardown so later tests never see stub-bound production modules.
+    Restore the package bindings owned by this fixture, not process-global
+    imports: removing freshly loaded Torch modules would leave their singleton
+    registrations behind and make a later import fail.
     """
-    saved_modules = dict(sys.modules)
     tracked_prefixes = ("atom", "sglang", "aiter", "triton")
+
+    def tracked(name):
+        return any(name == p or name.startswith(p + ".") for p in tracked_prefixes)
+
+    saved_modules = {name: mod for name, mod in sys.modules.items() if tracked(name)}
     saved_namespaces = {
         name: dict(vars(mod))
         for name, mod in saved_modules.items()
@@ -96,7 +99,7 @@ def ple_plugin_modules():
         )
     finally:
         for name in list(sys.modules):
-            if name not in saved_modules:
+            if tracked(name) and name not in saved_modules:
                 sys.modules.pop(name, None)
         for name, mod in saved_modules.items():
             sys.modules[name] = mod
@@ -998,6 +1001,7 @@ def test_decode_radix_tracking_copies_ple_once_at_last_gdn_layer_in_both_branche
         lambda *a, **kw: None
     )
     stub_conv = ModuleType("atom.model_ops.mamba_ops.causal_conv1d")
+    stub_conv.GDNGating = object
     stub_conv.causal_conv1d_update = lambda *a, **kw: None
     monkeypatch.setitem(
         sys.modules, "atom.model_ops.mamba_ops.causal_conv1d", stub_conv

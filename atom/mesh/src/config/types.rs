@@ -96,6 +96,177 @@ impl std::str::FromStr for AtomPdRankMappingPolicy {
     }
 }
 
+/// Idle time before a session binding is eligible for a new placement.
+pub const DEFAULT_SESSION_AFFINITY_TTL_SECS: u64 = 120 * 60;
+
+/// Session headers, in order. The first non-empty value wins. Workers receive
+/// all of them. `x-correlation-id` is not a session key: this router treats it
+/// as a per-request id.
+pub const DEFAULT_SESSION_ID_HEADERS: [&str; 4] = [
+    "x-dynamo-session-id",
+    "x-session-id",
+    "x-smg-routing-key",
+    "x-session-affinity",
+];
+
+/// Most bindings one session table holds. A key that is not stable per session,
+/// such as a per-request value, would otherwise grow the table for a whole TTL.
+pub const DEFAULT_SESSION_AFFINITY_MAX_ENTRIES: usize = 1_000_000;
+
+/// `independent` gives each session its own binding. `group` binds requests
+/// that carry a parent session id under one shared key; the parent session
+/// itself keeps its own binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionParentMode {
+    #[default]
+    Independent,
+    Group,
+}
+
+/// What keys a request's session: the headers checked in order, and how a
+/// parent session groups its children.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionKeys {
+    pub headers: Vec<String>,
+    pub parent_mode: SessionParentMode,
+}
+
+impl SessionKeys {
+    /// What `dp_sticky` keys on with session affinity off, as it did before
+    /// session affinity: `x-session-id` only, without parent groups.
+    pub fn legacy() -> Self {
+        Self {
+            headers: vec!["x-session-id".to_string()],
+            parent_mode: SessionParentMode::Independent,
+        }
+    }
+}
+
+/// Session affinity as the policies get it, resolved once from the config by
+/// [`RouterConfig::session_settings`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSettings {
+    /// `None` when session affinity is off; `dp_sticky` then keys on
+    /// [`SessionKeys::legacy`].
+    pub keys: Option<SessionKeys>,
+    pub ttl_secs: u64,
+    pub max_entries: usize,
+}
+
+impl Default for SessionSettings {
+    fn default() -> Self {
+        SessionAffinityConfig::default().settings()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionAffinityConfig {
+    /// Headers checked in order for a session key. An empty list turns session
+    /// affinity off, parent groups included.
+    pub session_id_headers: Vec<String>,
+    pub ttl_secs: u64,
+    pub max_entries: usize,
+    pub parent_mode: SessionParentMode,
+}
+
+impl Default for SessionAffinityConfig {
+    fn default() -> Self {
+        Self {
+            session_id_headers: DEFAULT_SESSION_ID_HEADERS.map(str::to_string).to_vec(),
+            ttl_secs: DEFAULT_SESSION_AFFINITY_TTL_SECS,
+            max_entries: DEFAULT_SESSION_AFFINITY_MAX_ENTRIES,
+            parent_mode: SessionParentMode::Independent,
+        }
+    }
+}
+
+impl SessionAffinityConfig {
+    /// These settings, with session affinity off when the header list is empty.
+    /// Use [`RouterConfig::session_settings`], which also turns it off for gRPC.
+    pub fn settings(&self) -> SessionSettings {
+        SessionSettings {
+            keys: (!self.session_id_headers.is_empty()).then(|| SessionKeys {
+                headers: self.session_id_headers.clone(),
+                parent_mode: self.parent_mode,
+            }),
+            ttl_secs: self.ttl_secs,
+            max_entries: self.max_entries,
+        }
+    }
+
+    /// Reject settings that would expire every request, bound nothing, or name a
+    /// header no request can carry.
+    pub fn validate(&self) -> ConfigResult<()> {
+        if self.ttl_secs == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "session_affinity_ttl_secs".to_string(),
+                value: "0".to_string(),
+                reason: "idle ttl must be at least 1 second".to_string(),
+            });
+        }
+        if self.max_entries == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "session_affinity_max_entries".to_string(),
+                value: "0".to_string(),
+                reason: "the session table must hold at least 1 binding".to_string(),
+            });
+        }
+        if let Some(header) = self
+            .session_id_headers
+            .iter()
+            .find(|header| http::HeaderName::from_bytes(header.as_bytes()).is_err())
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "session_id_headers".to_string(),
+                value: header.clone(),
+                reason: "not a valid HTTP header name".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// What `least_load` compares first when it places a decode request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum LeastLoadOrder {
+    /// The prompt tokens charged to a worker's decode plus one request-equivalent per
+    /// in-flight request: the engine's `least_tokens`. With prompts far longer than the request-equivalent
+    /// this evens the tokens of the workers and leaves their request counts apart.
+    #[default]
+    #[serde(rename = "tokens")]
+    Tokens,
+    /// In-flight requests first, the prompt tokens charged to a worker's decode among
+    /// equal counts: the engine's `least_requests`. The DP ranks of one engine step together, so the rank with
+    /// the most rows sets every rank's decode step.
+    #[serde(rename = "requests")]
+    Requests,
+}
+
+impl std::fmt::Display for LeastLoadOrder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tokens => write!(f, "tokens"),
+            Self::Requests => write!(f, "requests"),
+        }
+    }
+}
+
+impl std::str::FromStr for LeastLoadOrder {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "tokens" | "least_tokens" => Ok(Self::Tokens),
+            "requests" | "least_requests" => Ok(Self::Requests),
+            other => Err(format!(
+                "unsupported least_load order: {other} (tokens or requests)"
+            )),
+        }
+    }
+}
+
 /// Main router configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouterConfig {
@@ -129,6 +300,9 @@ pub struct RouterConfig {
     pub atom_pd_concurrent: bool,
 
     pub policy: PolicyConfig,
+    /// Session table settings for `dp_sticky`. Prefill and decode each get a table.
+    #[serde(default)]
+    pub session_affinity: SessionAffinityConfig,
     pub host: String,
     pub port: u16,
     pub max_payload_size: usize,
@@ -141,7 +315,8 @@ pub struct RouterConfig {
     /// worker, and its engine places each request on a rank.
     #[serde(default)]
     pub dp_aware_pools: Vec<String>,
-    /// Follow the KV cache events each worker reports at `/kv_event_sources`.
+    /// Follow the KV cache events each worker reports at `/kv_event_sources`, or, an
+    /// ATOM gRPC worker, in its GetServerInfo.
     #[serde(default)]
     pub kv_events: bool,
     /// The admin port of each master of the Mooncake Store a worker offloads to.
@@ -473,7 +648,7 @@ pub enum PolicyConfig {
     RoundRobin,
 
     /// Session-affinity policy for data-parallel workers.
-    /// Requests with the same `X-Session-ID` are routed to the same healthy worker;
+    /// Requests with the same session key are routed to the same healthy worker;
     /// a new prefill session goes to the worker with the least prefill load.
     #[serde(rename = "dp_sticky")]
     DpSticky {
@@ -537,14 +712,18 @@ pub enum PolicyConfig {
         max_tree_size: usize,
     },
 
-    /// Lowest outstanding decode cost at `url@rank`: prompt tokens charged to its
-    /// decode plus one request-equivalent per in-flight request.
+    /// Lowest outstanding decode load at `url@rank`. By `order`: the prompt tokens
+    /// charged to its decode plus one request-equivalent per in-flight request, or
+    /// in-flight requests first and those tokens among equal counts.
     #[serde(rename = "least_load")]
     LeastLoad {
-        /// Cost of one in-flight request, in tokens. Same default as `agentic`
-        /// and the engine's `ATOM_DP_LB_REQ_EQUIV`.
+        /// Cost of one in-flight request, in tokens, under the `tokens` order. Same
+        /// default as `agentic` and the engine's `ATOM_DP_LB_REQ_EQUIV`.
         #[serde(default = "default_request_token_equivalent")]
         request_token_equivalent: u64,
+        /// What is compared first (default: tokens)
+        #[serde(default)]
+        order: LeastLoadOrder,
     },
 }
 
@@ -728,6 +907,7 @@ impl Default for RouterConfig {
             vllm_kv_connector: VllmKvConnector::Mooncake,
             vllm_moriio_peers: Vec::new(),
             policy: PolicyConfig::Random,
+            session_affinity: SessionAffinityConfig::default(),
             host: "0.0.0.0".to_string(),
             port: 3001,
             max_payload_size: 536_870_912,     // 512MB
@@ -770,6 +950,19 @@ impl Default for RouterConfig {
 }
 
 impl RouterConfig {
+    /// Session affinity as every policy gets it; the one place that decides
+    /// whether it is on. It is off with an empty header list, and with gRPC
+    /// workers: the gRPC pipeline reports no dispatch or failure to the
+    /// policies, so a binding could never be released. Off, `dp_sticky` keys on
+    /// [`SessionKeys::legacy`]; the TTL and table size still bound its table.
+    pub fn session_settings(&self) -> SessionSettings {
+        let mut settings = self.session_affinity.settings();
+        if matches!(self.connection_mode, ConnectionMode::Grpc { .. }) {
+            settings.keys = None;
+        }
+        settings
+    }
+
     /// Whether a worker of `worker_type` is registered as its DP ranks
     /// (`url@rank`): under `dp_aware`, the workers of every pool, or of the
     /// pools `dp_aware_pools` names.
@@ -823,6 +1016,54 @@ impl RouterConfig {
             };
         }
         config
+    }
+
+    /// The interval, in seconds, at which the load monitor samples the workers' loads
+    /// for `power_of_two`: the smallest `load_check_interval_secs` among the
+    /// `power_of_two` policies of the configuration (the main policy and, in P/D mode,
+    /// the prefill and decode policies).
+    ///
+    /// The encode pool's own policy is not one of them. An encode worker is an
+    /// `--encoder-only` ATOM server, which builds no engine and so exports no sample of
+    /// `atom:scheduler_requests`, the gauge an ATOM worker's load is read from: its
+    /// pool has no sampled load at any interval, and its `power_of_two` compares the
+    /// router's own request counts. Counted, it would only make the monitor read every
+    /// prefill and decode engine more often.
+    ///
+    /// With none of them it is the worker startup check interval, not "never". The
+    /// monitor ticks at this interval whatever the policies, and fetches on every tick
+    /// at which the policy registry holds a `power_of_two` policy. A worker's `policy`
+    /// label creates one at runtime, for its model, when the model's first worker
+    /// registers (`PolicyRegistry::on_worker_added`): the loads are then sampled at
+    /// this fallback.
+    pub fn load_sample_interval_secs(&self) -> u64 {
+        let mut intervals = Vec::new();
+        let mut push = |policy: &PolicyConfig| {
+            if let PolicyConfig::PowerOfTwo {
+                load_check_interval_secs,
+            } = policy
+            {
+                intervals.push(*load_check_interval_secs);
+            }
+        };
+        push(&self.policy);
+        if let RoutingMode::PrefillDecode {
+            prefill_policy,
+            decode_policy,
+            ..
+        } = &self.mode
+        {
+            if let Some(policy) = prefill_policy {
+                push(policy);
+            }
+            if let Some(policy) = decode_policy {
+                push(policy);
+            }
+        }
+        intervals
+            .into_iter()
+            .min()
+            .unwrap_or(self.worker_startup_check_interval_secs)
     }
 
     pub fn resolved_prepare_pool(&self) -> ConfigResult<PoolConfig> {
@@ -1137,6 +1378,44 @@ mod tests {
         assert_eq!(config.resolved_prepare_workers(), 3);
         assert_eq!(config.resolved_prepare_pool().unwrap().queue_capacity, 30);
         assert_eq!(config.resolved_max_tokenize_bytes(), 4096);
+    }
+
+    #[test]
+    fn session_keys_are_resolved_per_mode() {
+        let grouped = SessionAffinityConfig {
+            ttl_secs: 60,
+            parent_mode: SessionParentMode::Group,
+            ..SessionAffinityConfig::default()
+        };
+        let config = |connection_mode, session_affinity| RouterConfig {
+            connection_mode,
+            session_affinity,
+            ..RouterConfig::default()
+        };
+        let off = SessionAffinityConfig {
+            session_id_headers: Vec::new(),
+            ..grouped.clone()
+        };
+        for (name, config, keys) in [
+            (
+                "http",
+                config(ConnectionMode::Http, grouped.clone()),
+                Some(SessionKeys {
+                    headers: DEFAULT_SESSION_ID_HEADERS.map(str::to_string).to_vec(),
+                    parent_mode: SessionParentMode::Group,
+                }),
+            ),
+            (
+                "grpc",
+                config(ConnectionMode::Grpc { port: None }, grouped.clone()),
+                None,
+            ),
+            ("off", config(ConnectionMode::Http, off), None),
+        ] {
+            let settings = config.session_settings();
+            assert_eq!(settings.keys, keys, "{name}");
+            assert_eq!(settings.ttl_secs, 60, "{name}");
+        }
     }
 
     #[test]
@@ -1571,6 +1850,55 @@ mod tests {
 
         assert_eq!(deserialized.host, "::1");
         assert_eq!(deserialized.port, 8888);
+    }
+
+    #[test]
+    fn load_sample_interval_is_the_smallest_power_of_two_interval_else_the_startup_check() {
+        let power_of_two = |load_check_interval_secs| PolicyConfig::PowerOfTwo {
+            load_check_interval_secs,
+        };
+        let regular = || RoutingMode::Regular {
+            worker_urls: vec![],
+        };
+        let pd = |prefill_policy, decode_policy| RoutingMode::PrefillDecode {
+            prefill_urls: vec![("http://prefill1".to_string(), None)],
+            decode_urls: vec!["http://decode1".to_string()],
+            prefill_policy,
+            decode_policy,
+            encode: Default::default(),
+        };
+        // The startup check interval, 7 s, is none of the policies'.
+        let interval = |mode, policy| {
+            let config = RouterConfig {
+                worker_startup_check_interval_secs: 7,
+                ..RouterConfig::new(mode, policy)
+            };
+            config.load_sample_interval_secs()
+        };
+
+        assert_eq!(interval(regular(), power_of_two(5)), 5);
+        // P/D: the smallest of the prefill, decode and main policies'.
+        let pools = pd(Some(power_of_two(30)), Some(power_of_two(10)));
+        assert_eq!(interval(pools, PolicyConfig::Random), 10);
+        let pools = pd(Some(power_of_two(30)), None);
+        assert_eq!(interval(pools, power_of_two(20)), 20);
+        let pools = pd(None, Some(power_of_two(30)));
+        assert_eq!(interval(pools, PolicyConfig::RoundRobin), 30);
+        // No power_of_two: the startup check interval.
+        assert_eq!(interval(regular(), PolicyConfig::RoundRobin), 7);
+        assert_eq!(interval(pd(None, None), PolicyConfig::Random), 7);
+        // The encode pool's own policy is not one of them: its workers have no load to
+        // sample, beside a decode pool's power_of_two or alone.
+        let encode_pool = |decode_policy| {
+            let mut pools = pd(None, decode_policy);
+            if let RoutingMode::PrefillDecode { encode, .. } = &mut pools {
+                encode.policy = Some(power_of_two(3));
+            }
+            pools
+        };
+        let pools = encode_pool(Some(power_of_two(30)));
+        assert_eq!(interval(pools, PolicyConfig::RoundRobin), 30);
+        assert_eq!(interval(encode_pool(None), PolicyConfig::RoundRobin), 7);
     }
 
     #[test]
