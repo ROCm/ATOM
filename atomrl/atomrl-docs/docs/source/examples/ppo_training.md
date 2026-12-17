@@ -69,7 +69,7 @@ python -m atomrl.trainer.main \
 |--------|---------------|-----------|
 | `loss_pg` | Decreasing | Policy improving |
 | `loss_vf` | Decreasing | Value function fitting returns |
-| `explained_variance` | > 0.5, trending toward 1.0, for a critic with a value head | Critic predicting returns well; the FSDP2 critic's log-prob values are not fitted to the returns, so this stays low |
+| `explained_variance` | > 0.5, trending toward 1.0, for a critic with a value head | Critic predicting returns well; the FSDP2 critic trains its token log-probs toward the returns, but a log-prob is at most 0 and cannot match positive returns, so this stays low |
 | `kl` | < 0.1 | Policy not drifting too far from reference |
 
 ## PPO vs GRPO vs DAPO
