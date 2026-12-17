@@ -279,7 +279,9 @@ class _StoreLookup(StoreLookupBase):
            leased by a lookup, so it ages out in the master's lease order
            instead of being kept alive by every probe of its prefix. On a
            Mooncake build without ``batch_probe_key`` the chunks are asked
-           with ``batch_is_exist`` as without the switch (warned once).
+           with ``batch_is_exist`` as without the switch (warned once), and
+           step 2 is off: that call just leased every orphan, and the Store
+           refuses an unforced removal of a leased key.
         2. A hit some rank truncated leaves the other ranks' chunks past it
            (and the truncating rank's own past its hole) unusable: a chunk key
            is the content hash of its chunk chained from chunk 0 (and the
@@ -312,7 +314,7 @@ class _StoreLookup(StoreLookupBase):
             logger.warning(
                 "Mooncake Store offload: ATOM_STORE_COEVICT_ORPHANS: this Mooncake "
                 "build has no batch_probe_key; lookups lease every chunk they ask "
-                "as without the switch (orphans are still removed)"
+                "as without the switch, and no orphan is removed"
             )
         asked = keys if use_probe else keys + image_keys
         answers: list[list[int]] = []
@@ -348,11 +350,14 @@ class _StoreLookup(StoreLookupBase):
             if leased is None:
                 return None
             if hit_chunks:
-                hit_chunks = min(
-                    self._rank_prefixes(
-                        leased[: len(lease_keys) - len(image_keys)], hit_chunks
-                    )[0]
+                leased_held, leased_bound = self._rank_prefixes(
+                    leased[: len(lease_keys) - len(image_keys)], hit_chunks
                 )
+                hit_chunks = min(leased_held)
+                if min(leased_bound) != hit_chunks:
+                    # As in the probe pass: a key no pool answered decides
+                    # the hit, so retry rather than remember a shorter one.
+                    return None
             image_codes = leased[len(lease_keys) - len(image_keys) :]
         self._count_lookup(sum(present - probe_hit for present in held))
         # Every configured pool answered every key: a pool not asked, or one
@@ -360,7 +365,9 @@ class _StoreLookup(StoreLookupBase):
         complete = len(pools) == len(self._pools) and all(
             answer is not None and min(answer, default=0) >= 0 for answer in per_pool
         )
-        if complete and probe_hit < chunks:
+        # Only with the lease-free probe: the leasing fallback just leased
+        # every orphan, and an unforced removal of a leased key is refused.
+        if use_probe and complete and probe_hit < chunks:
             self._coevict_orphans(keys, chunks, probe_hit, held, pools, per_pool)
         hit = hit_chunks * self._chunk_tokens
         logger.debug(

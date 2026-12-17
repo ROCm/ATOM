@@ -31,9 +31,6 @@ _TIER_VERIFIED_MAX_S = 60.0
 
 #: A hash voted on every scheduling pass is touched at most this often.
 _TIER_TOUCH_INTERVAL_S = 0.5
-#: Requests whose landed state load `StateOffloadIndex` remembers at once, and
-#: superseded images waiting for their successor's store to land.
-_RESUMED_FROM_CAP = 1 << 14
 
 
 class StateOffloadIndex:
@@ -128,14 +125,10 @@ class StateOffloadIndex:
         self.touch_misses = 0
         self.loads_deferred_for_verify = 0
         self.verify_holds_expired = 0
-        # ATOM_STORE_STATE_DROP_SUPERSEDED (`on_release`). req_id -> hash, for
-        # loads that landed while it is on: the image the request resumed from.
-        self._resumed_from: dict = {}
-        # newer hash -> the image it supersedes, until the newer one's store
-        # lands (`note_stored`): the old image stays the fallback till then.
-        self._supersedes: OrderedDict[int, int] = OrderedDict()
-        self._remove_wanted: list[int] = []
-        self.removes_sent = 0
+        # A tier's own retention policy, told of landed loads, landed stores
+        # and released requests (`load_landed`, `stored`, `released`); None
+        # for a tier without one.
+        self.retention = None
 
     # ------------------------------- stores -------------------------------- #
     def note_stored(self, h: int) -> None:
@@ -152,9 +145,8 @@ class StateOffloadIndex:
         self._hash_lru.pop(h, None)
         self._hash_lru[h] = None
         self._mark_verified(h)
-        old_image = self._supersedes.pop(h, None)
-        if old_image is not None:
-            self.want_remove(old_image)
+        if self.retention is not None:
+            self.retention.stored(self, h)
         while len(self._hash_lru) > self._hash_cap:
             old, _ = self._hash_lru.popitem(last=False)
             self.hashes.discard(old)
@@ -337,12 +329,8 @@ class StateOffloadIndex:
         """
         h = self.pending_loads.pop(req_id, None)
         if h is not None:
-            if envs.ATOM_STORE_STATE_DROP_SUPERSEDED:
-                self._resumed_from[req_id] = h
-                # A load that settles after its request was released is never
-                # taken; keep the map bounded (insertion order: oldest first).
-                if len(self._resumed_from) > _RESUMED_FROM_CAP:
-                    del self._resumed_from[next(iter(self._resumed_from))]
+            if self.retention is not None:
+                self.retention.load_landed(req_id, h)
             self.loads_completed += 1
             # The codec's `get` made this image its youngest; keep the same
             # order so the cap trims what the codec will trim.
@@ -371,59 +359,20 @@ class StateOffloadIndex:
         """
         self.pending_loads.pop(req_id, None)
 
-    # ------------------------------- removes ------------------------------- #
-    def take_resumed_from(self, req_id) -> int:
-        """The image `req_id`'s load landed from, once, or -1."""
-        return self._resumed_from.pop(req_id, -1)
-
+    # ------------------------------ retention ------------------------------ #
     def on_release(self, req_id, resumed: int, stored, is_shared) -> None:
-        """`req_id` is released: with `ATOM_STORE_STATE_DROP_SUPERSEDED`,
-        remove from the tier the image it resumed from once it left a newer
-        one. The next turn of its conversation resumes from the newer image,
-        and the old one only holds tier capacity the KV chunks could use.
+        """`req_id`'s blocks are released: `resumed` is the HBM image it
+        resumed from (-1 for none), `stored` the images it left in HBM, and
+        `is_shared(h)` whether HBM saw `h` restored by more than one request.
+        Passed on to the tier's retention policy, if it has one."""
+        if self.retention is not None:
+            self.retention.released(self, req_id, resumed, stored, is_shared)
 
-        `resumed` is the HBM image it resumed from (-1: none, then the tier
-        load that landed for it, if any); `stored` the images it left in HBM;
-        `is_shared(h)` whether HBM saw `h` restored by more than one request,
-        a shared prefix that stays. The old image goes once a newer one is in
-        the tier (now, or when its store lands), so a resume always has one of
-        the two. A sibling that still wanted a removed image rebuilds the state
-        or recomputes, never reads wrong bytes: the hash leaves the index first.
-        """
-        if not envs.ATOM_STORE_STATE_DROP_SUPERSEDED:
-            return
-        loaded = self.take_resumed_from(req_id)
-        if resumed == -1:
-            resumed = loaded
-        newer = [int(h) for h in stored if h != resumed]
-        if resumed == -1 or not newer or is_shared(resumed):
-            return
-        if any(h in self.hashes for h in newer):
-            self.want_remove(resumed)
-            return
-        for h in newer:
-            self._supersedes[h] = int(resumed)
-            self._supersedes.move_to_end(h)
-        while len(self._supersedes) > _RESUMED_FROM_CAP:
-            self._supersedes.popitem(last=False)
-
-    def want_remove(self, h: int) -> None:
-        """`h` is superseded: stop voting for it and have every holder remove
-        its part from the tier on the next publish (`publish_removes`)."""
-        h = int(h)
-        self.forget(h)
-        if h not in self._remove_wanted:
-            self._remove_wanted.append(h)
-
-    def publish_removes(self, connector) -> None:
-        """Hand the wanted removes to `connector`; one that does not carry them
-        drops them (the tier's own eviction takes the images in time)."""
-        if not self._remove_wanted:
-            return
-        hashes, self._remove_wanted = self._remove_wanted, []
-        enqueue = getattr(connector, "enqueue_state_removes", None)
-        if enqueue is not None and enqueue(hashes):
-            self.removes_sent += len(hashes)
+    def verified_within(self, h: int, seconds: float) -> bool:
+        """Whether a store, load or touch showed `h` resident in the last
+        `seconds`: fresher evidence than membership in `hashes`."""
+        at = self._verified_at.get(int(h))
+        return at is not None and monotonic() - at <= seconds
 
     def stats(self) -> dict[str, int]:
         """Counters for the periodic `state checkpoints:` line.
@@ -464,9 +413,6 @@ class StateOffloadIndex:
             "touch_misses": self.touch_misses,
             "loads_deferred_for_verify": self.loads_deferred_for_verify,
             "verify_holds_expired": self.verify_holds_expired,
-            # Superseded images handed to the tier for removal
-            # (`ATOM_STORE_STATE_DROP_SUPERSEDED`).
-            "removes_sent": self.removes_sent,
         }
 
 

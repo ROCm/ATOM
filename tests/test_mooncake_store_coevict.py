@@ -61,7 +61,9 @@ class FakeClient:
             raise RuntimeError("master down")
         codes = []
         for key in removed:
-            code = self.remove_codes.get(key, 0)
+            # As the master: an unforced removal of a leased key is refused.
+            lease = store_client.OBJECT_HAS_LEASE if key in self.leased else 0
+            code = self.remove_codes.get(key, lease)
             if code == 0:
                 self.objects.discard(key)
             codes.append(code)
@@ -382,7 +384,23 @@ def test_on_counts_are_logged_with_the_lookup_stats(monkeypatch, clock, caplog):
     )
 
 
-def test_on_without_probe_leases_as_before_and_still_removes(
+def test_on_a_lease_pass_error_is_no_answer_not_a_shorter_hit(monkeypatch, clock):
+    lookup = _lookup(monkeypatch, on=True)
+    _store(lookup, 0, 0, range(6))
+    _store(lookup, 1, 1, range(6))
+    # No pool answers rank 1's chunk 2 in the leasing pass.
+    for pool in lookup._pools:
+        exists = pool.client.exists
+
+        def exists_with_an_error(asked, exists=exists):
+            codes = exists(asked)
+            return [-1 if k == _key(2, 1) else c for k, c in zip(asked, codes)]
+
+        pool.client.exists = exists_with_an_error
+    assert lookup.lookup(_seq(48)) is None
+
+
+def test_on_without_probe_leases_as_before_and_removes_nothing(
     monkeypatch, clock, caplog
 ):
     lookup = _lookup(monkeypatch, on=True, can_probe=False)
@@ -396,7 +414,9 @@ def test_on_without_probe_leases_as_before_and_still_removes(
         _key(index, rank) for rank in range(2) for index in range(6)
     ]
     assert lookup._pools[0].client.asked("exists")[0] == every
-    assert lookup.orphan_removed == 7
+    # The leasing lookup just leased every orphan: no removal is tried.
+    assert all(p.client.asked("remove") == [] for p in lookup._pools)
+    assert lookup.orphan_removed == 0
 
 
 # --- the client ------------------------------------------------------------------

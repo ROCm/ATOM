@@ -712,12 +712,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STATE_CHECKPOINT_DEMAND": lambda: (
         os.getenv("ATOM_STATE_CHECKPOINT_DEMAND", "1") == "1"
     ),
-    # Mooncake Store state tier: when a request that resumed from a state image
-    # leaves a newer image of its own, remove the one it resumed from from the
-    # Store once the newer image is in it (non-force: a key another reader holds a lease on stays). The
-    # superseded image is what a later turn of the same conversation no longer
-    # needs; leaving it costs Store capacity the KV chunks could use. A sibling
-    # that still wanted it rebuilds the window instead. Off by default.
+    # Mooncake Store state tier: retire the state image a request resumed from
+    # once the newer image it left is fresh in the Store, and have every holder
+    # remove it (non-force). Shared prefixes stay. Off by default.
     "ATOM_STORE_STATE_DROP_SUPERSEDED": lambda: (
         os.getenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "0") == "1"
     ),

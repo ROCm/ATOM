@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""`ATOM_STORE_STATE_DROP_SUPERSEDED`: the Mooncake Store tier's retention
+policy (`SupersededImages`) on the engine's `StateOffloadIndex`. CPU only."""
+
+from __future__ import annotations
+
+import pytest
+
+from atom.kv_transfer.offload.mooncake_store import state_tier as store_k3
+from atom.model_engine import state_offload as state_offload_mod
+from atom.model_engine.block_pool import BlockPool
+from atom.model_engine.page_unit_checkpoint import (
+    PagedStateCheckpointCoordinator,
+    PagedStateCheckpointSpec,
+)
+from atom.model_engine.state_offload import StateOffloadIndex
+
+
+def _shared(*hashes):
+    return lambda h: h in hashes
+
+
+def _index(verified_for_s=None):
+    index = StateOffloadIndex(verified_for_s=verified_for_s)
+    policy = index.retention = store_k3.SupersededImages()
+    return index, policy
+
+
+def _resumed_from_tier(index, h=3, req_id="r1"):
+    index.note_stored(h)
+    assert index.request_load(req_id, h)
+    index.complete_load(req_id)
+
+
+def test_an_index_without_a_policy_is_unchanged():
+    index = StateOffloadIndex()
+    _resumed_from_tier(index)
+    index.note_stored(9)
+    index.on_release("r1", -1, (9,), _shared())
+    assert index.could_serve(3) and index.could_serve(9)
+
+
+def test_a_tier_resume_retires_the_old_image_once_the_newer_is_stored():
+    index, policy = _index()
+    _resumed_from_tier(index)
+    index.on_release("r1", -1, (9,), _shared())
+    # The newer image is in HBM only: the old one stays the tier's fallback.
+    assert index.could_serve(3) and policy.take_removes() == []
+    index.note_stored(9)
+    assert not index.could_serve(3)
+    assert policy.take_removes() == [3] and policy.take_removes() == []
+
+
+def test_a_freshly_verified_successor_retires_the_old_image_at_once():
+    index, policy = _index(verified_for_s=5.0)
+    index.note_stored(4)
+    index.note_stored(9)  # a store landing is fresh residency evidence
+    index.on_release("r1", 4, (4, 9), _shared())
+    assert not index.could_serve(4) and index.could_serve(9)
+    assert policy.take_removes() == [4]
+
+
+def test_a_successor_known_only_by_membership_waits_for_its_store(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(state_offload_mod, "monotonic", lambda: clock[0])
+    index, policy = _index(verified_for_s=5.0)
+    index.note_stored(4)
+    index.note_stored(9)
+    clock[0] += 60.0  # N may have been evicted since: membership is optimistic
+    index.on_release("r1", 4, (4, 9), _shared())
+    assert index.could_serve(4) and policy.take_removes() == []
+    index.note_stored(9)
+    assert policy.take_removes() == [4]
+
+
+def test_sharing_is_checked_again_when_a_deferred_retirement_comes_due():
+    index, policy = _index()
+    index.note_stored(4)
+    shared = set()
+    index.on_release("r1", 4, (9,), lambda h: h in shared)
+    shared.add(4)  # another request restored 4 before 9's store landed
+    index.note_stored(9)
+    assert index.could_serve(4) and policy.take_removes() == []
+
+
+def test_a_retired_image_is_live_again_once_stored_again():
+    index, policy = _index()
+    index.note_stored(4)
+    index.on_release("r1", 4, (9,), _shared())
+    index.note_stored(9)
+    assert 4 in policy.retired and not index.could_serve(4)
+    index.note_stored(4)  # a new store of the same prefix
+    assert 4 not in policy.retired and index.could_serve(4)
+
+
+@pytest.mark.parametrize(
+    "resumed, stored, shared",
+    [
+        (-1, (9,), ()),  # resumed from nothing
+        (4, (), ()),  # left no newer image
+        (4, (4,), ()),  # left only the image it resumed from
+        (4, (9,), (4,)),  # a shared prefix HBM saw restored twice
+    ],
+)
+def test_nothing_is_retired_without_a_superseding_image(resumed, stored, shared):
+    index, policy = _index()
+    index.note_stored(4)
+    index.on_release("r1", resumed, stored, _shared(*shared))
+    index.note_stored(9)
+    assert index.could_serve(4) and policy.take_removes() == []
+
+
+def test_the_policy_maps_are_bounded(monkeypatch):
+    monkeypatch.setattr(store_k3, "_RETENTION_CAP", 2)
+    index, policy = _index()
+    for i in range(3):
+        index.note_stored(i)
+        index.on_release(f"r{i}", i, (100 + i,), _shared())
+    index.note_stored(100)  # its entry was the oldest, trimmed
+    index.note_stored(102)
+    assert policy.take_removes() == [2]
+
+
+def test_a_coordinator_record_restored_twice_is_shared():
+    c = PagedStateCheckpointCoordinator(
+        BlockPool(9),
+        PagedStateCheckpointSpec(10, 50, "drop-layout", image_bytes=25),
+        enabled=True,
+    )
+    assert c.store.begin_store(101, src_slot=7) is not None
+    c.complete_previous_batch()
+    assert not c.restored_more_than_once(101)
+    assert c.store.begin_restore(101, dst_slot=1) is not None
+    assert not c.restored_more_than_once(101)
+    assert c.store.begin_restore(101, dst_slot=2) is not None
+    assert c.restored_more_than_once(101)
+    assert not c.restored_more_than_once(202)  # not in HBM
