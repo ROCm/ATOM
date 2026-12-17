@@ -329,8 +329,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "ATOM_SCHED_ANCHOR_TIER_CHUNK", "0"
     ),
     # LMCache MP native-state saves for a request that finishes while its
-    # prompt-end image is still being stored (every max_tokens=1 warm-up
-    # request): keep the save open until the image lands. Off by default.
+    # on-grid prompt-end image is already being stored (a max_tokens=1 request
+    # whose finish lands a step after its prefill): keep the save open until
+    # the image lands. An image not yet begun does not count. Off by default.
     "ATOM_SCHED_SAVE_PENDING_CKPT": lambda: _flag_env(
         "ATOM_SCHED_SAVE_PENDING_CKPT", "0"
     ),
