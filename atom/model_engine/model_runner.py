@@ -153,6 +153,7 @@ from atom.model_ops.verify_head import (
 )
 from atom.model_ops.verify_ids import IdVerifiers
 from atom.models.registry import mono_decode_installers
+from atom.models.utils import IntermediateTensors
 from atom.mono.lm_head.serves import deployment_refusal as mono_head_refusal
 from atom.mono.runtime.step_override import StepOverrideModel
 from atom.sampling_params import SAMPLER_EPS, RequiredChannel, is_greedy
@@ -992,7 +993,31 @@ def _any_greedy(batch: ScheduledBatch, all_greedy: bool) -> bool:
     return bool(is_greedy(temperatures).any())
 
 
+# The prefill buckets PP records (`record_pp_prefill_token_graphs`) when
+# `ATOM_TOKEN_GRAPH_SIZES` is unset. A padded row costs about a third of a
+# real one, so the ladder is fine where small steps crowd (64-wide to 256) and
+# lands on the 256-multiples chunked prefills cut at; past 1536 a stage is no
+# longer launch-bound and a bucket gained nothing on long contexts.
+PP_PREFILL_TOKEN_GRAPH_SIZES = (64, 128, 192, 256, 384, 512, 768, 1024, 1280, 1536)
+
+
+def _owned_pp_output(model_output):
+    """A PP stage's outputs as its IPC send may keep them: cloned on the
+    forward's stream when a token graph replayed, whose outputs lie in the
+    graph pool the next replay writes over while the send's copy (its own
+    stream) may still be reading them. The NCCL send clones on its own
+    (`async_send_intermediate_tensors`)."""
+    if getattr(get_forward_context(), "tr_graph", None) != "replay":
+        return model_output
+    return IntermediateTensors({k: v.clone() for k, v in model_output.tensors.items()})
+
+
 class ModelRunner:
+    # PP under enforce_eager replaying prefill token graphs (set in __init__).
+    pp_eager_token_graphs = False
+    # The ring slot a token-graph recording is for (`ForwardContext.
+    # token_graph_variant`); None outside `record_pp_prefill_token_graphs`.
+    _token_graph_variant = None
     # The verify head (`_bind_verify_head`), None where the logits are the
     # head output; whether this step deferred the previous verify's status
     # past the target's launch (`prepare_model`).
@@ -1033,6 +1058,13 @@ class ModelRunner:
         self.block_size = config.kv_cache_block_size
         self.kv_cache_dtype = config.kv_cache_dtype
         self.enforce_eager = config.enforce_eager
+        # PP under enforce_eager may still replay prefill token graphs, one
+        # recording per forward_vars ring slot (`record_pp_prefill_token_graphs`).
+        self.pp_eager_token_graphs = bool(
+            config.enforce_eager
+            and envs.ATOM_PP_PREFILL_TOKEN_GRAPH
+            and config.pipeline_parallel_size > 1
+        )
         # world_size: the logical TP width, i.e. how many shards each weight is
         # cut into -- what the KV-head math below divides by.
         # tp_world_size: how many of those shards have a process.
@@ -2089,9 +2121,13 @@ class ModelRunner:
         """
         if len(self._fv_ring) == 1:
             return
-        self._fv_idx = (self._fv_idx + 1) % len(self._fv_ring)
         # Select the slot now; _gate_staging_reuse waits on its existing event
         # before any producer writes. Avoid waiting twice on the same event.
+        self._select_forward_vars((self._fv_idx + 1) % len(self._fv_ring))
+
+    def _select_forward_vars(self, idx: int) -> None:
+        """Make ring slot ``idx`` the one the next forward stages into."""
+        self._fv_idx = idx
         self.forward_vars = self._fv_ring[self._fv_idx]
         self.h2d_owner = self._h2d_owners[self._fv_idx]
         self.h2d_groups = self._h2d_groups[self._fv_idx]
@@ -3468,6 +3504,7 @@ class ModelRunner:
             dp_size=dp_size,
             dp_group=get_dp_group().cpu_group if dp_size > 1 else None,
             enforce_eager=self.enforce_eager,
+            eager_prefill_token_graphs=self.pp_eager_token_graphs,
             step_needs_eager=self.attn_metadata_builder.step_needs_eager(batch),
             capture_sizes=self.capture_sizes_np,
             is_block_drafter=(
@@ -3867,6 +3904,9 @@ class ModelRunner:
                 pp_enabled = pp_group.world_size > 1
                 if pp_enabled:
                     self._setup_pp_shared_indexer()
+                if self.pp_eager_token_graphs:
+                    # The recording of this step's ring slot.
+                    forward_context.token_graph_variant = self._fv_idx
 
                 intermediate_tensors = recv_aux = None
                 if pp_enabled and not pp_group.is_first_rank:
@@ -3914,7 +3954,8 @@ class ModelRunner:
                             model_output.tensors["hidden_states"].shape[0],
                         )
                     # The forward's own outputs go straight into the next
-                    # stage's ring: nothing is cloned.
+                    # stage's ring: nothing is cloned unless a graph owns them.
+                    model_output = _owned_pp_output(model_output)
                     self._pp_ipc_sender().send(model_output, aux)
                     hidden_states = None
                 elif pp_enabled and not pp_group.is_last_rank:
@@ -4056,7 +4097,8 @@ class ModelRunner:
             from atom.distributed.pp_ipc import PPIpcSender
 
             # The sender copies the forward's outputs without a clone, safe
-            # only while no graph owns them (the NCCL path clones for that).
+            # only while no graph owns them: a replayed prefill token graph's
+            # are cloned first (`_owned_pp_output`).
             assert self.enforce_eager, "PP IPC sends uncloned outputs: eager only"
             self._pp_ipc_tx = PPIpcSender()
         return self._pp_ipc_tx
@@ -5537,17 +5579,87 @@ class ModelRunner:
         # graphs' pool; nothing holds them now.
         release_eager_cache()
 
-    def _record_tr_graphs(self) -> None:
+    @torch.inference_mode()
+    def record_pp_prefill_token_graphs(self) -> int:
+        """Under PP with enforce_eager and `ATOM_PP_PREFILL_TOKEN_GRAPH`:
+        record the model's prefill token graphs (`_record_tr_graphs`) once per
+        forward_vars ring slot, each step replaying its own slot's
+        (`ForwardContext.token_graph_variant`): a recording reads the device
+        buffers of the slot it was recorded on, and microbatches in flight
+        stage into different slots. Every stage records the same buckets, so
+        a prefill pads alike on each. Returns how many buckets were recorded,
+        0 when off."""
+        if not self.pp_eager_token_graphs or self.config.disagg_is_decode:
+            return 0
+        if not self.attn_metadata_builder.supports_token_graph:
+            logger.info(
+                "ATOM_PP_PREFILL_TOKEN_GRAPH: this attention backend takes no "
+                "prefill token graph; prefills stay eager"
+            )
+            return 0
+        buckets = (
+            envs.ATOM_TOKEN_GRAPH_SIZES
+            if "ATOM_TOKEN_GRAPH_SIZES" in os.environ
+            else PP_PREFILL_TOKEN_GRAPH_SIZES
+        )
+        relay = getattr(self, "pp_aux_relay", None)
+        if relay is not None:
+            # A replay runs no capture hook: the relay's captures write where
+            # the recording baked them.
+            limit = self.warmup_max_tokens()
+            rows = max((n for n in buckets if 0 < n <= limit), default=0)
+            relay.reserve(rows, self.device, self.config.torch_dtype)
+        start = time.time()
+        torch.cuda.synchronize()
+        reserved = torch.cuda.memory_reserved()
+        home = self._fv_idx
+        gc.collect()
+        # No GC during capture: a finalizer's hipModuleUnload aborts it.
+        gc.disable()
+        try:
+            with graph_capture():
+                for slot in range(len(self._fv_ring)):
+                    self._select_forward_vars(slot)
+                    for name in ("kv_indptr", "sparse_kv_indptr"):
+                        if name in self.forward_vars:
+                            self.forward_vars[name].gpu.zero_()
+                    self._token_graph_variant = slot
+                    self._record_tr_graphs(buckets)
+        finally:
+            gc.enable()
+            self._token_graph_variant = None
+            self._select_forward_vars(home)
+            if relay is not None:
+                relay.discard()
+        torch.cuda.synchronize()
+        # The recordings ran the model for real: take back what they wrote
+        # into the cache before the first request is admitted.
+        self.attn_metadata_builder.reset_cache_after_capture()
+        reset_forward_context()
+        release_eager_cache()
+        sizes = TokenGraph.captured_sizes("prefill")
+        logger.info(
+            "PP prefill token graphs: buckets %s x %d ring slots in %.1f s, "
+            "pool +%.2f GB",
+            sizes,
+            len(self._fv_ring),
+            time.time() - start,
+            (torch.cuda.memory_reserved() - reserved) / (1 << 30),
+        )
+        return len(sizes)
+
+    def _record_tr_graphs(self, buckets=None) -> None:
         """Record the model's token graphs (`atom/utils/region_graph.py`) at
-        each prefill bucket of `ATOM_TOKEN_GRAPH_SIZES`, on the builder's
-        synthetic prompt: one warmup forward, then one recording forward."""
+        each prefill bucket of ``buckets`` (default `ATOM_TOKEN_GRAPH_SIZES`),
+        on the builder's synthetic prompt: one warmup forward, then one
+        recording forward."""
         builder = self.attn_metadata_builder
         limit = self.warmup_max_tokens()
+        if buckets is None:
+            buckets = envs.ATOM_TOKEN_GRAPH_SIZES
         # Largest first: each module's buckets share one pool and one input
         # buffer, which the first recording sizes (`TokenGraph`).
-        sizes = sorted(
-            {n for n in envs.ATOM_TOKEN_GRAPH_SIZES if 0 < n <= limit}, reverse=True
-        )
+        sizes = sorted({n for n in buckets if 0 < n <= limit}, reverse=True)
         for running_tokens in sizes:
             # Every rank records this bucket at once and replays it only
             # together, a decoding rank included (`ForwardMode.
@@ -5634,11 +5746,20 @@ class ModelRunner:
             in_hipgraph=True,
         )
         get_forward_context().tr_graph = mode
+        get_forward_context().token_graph_variant = self._token_graph_variant
         if mode is not None:
             self.h2d_owner.check_sealed()
+        kwargs = {}
+        pp = get_pp_group()
+        if pp.world_size > 1 and not pp.is_first_rank:
+            # What a received step hands the stage, at the bucket's height.
+            kwargs["intermediate_tensors"] = self.model.make_empty_intermediate_tensors(
+                context.scheduled_tokens, self.config.torch_dtype, self.device
+            )
         self.model(
             self.forward_vars["input_ids"].gpu[: context.scheduled_tokens],
             context.positions,
+            **kwargs,
         )
 
     def _verify_step_lm_head(self, hidden_states: torch.Tensor) -> None:

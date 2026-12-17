@@ -293,6 +293,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # so the router keeps P's load guard for the whole prefill. Default 1; 0 =
     # never offer (legacy relay for every pair).
     "ATOM_PD_EARLY_HANDOFF": lambda: _flag_env("ATOM_PD_EARLY_HANDOFF", "1"),
+    # PP under --enforce-eager: still record the prefill token graphs
+    # (`ATOM_TOKEN_GRAPH_SIZES`, default PP_PREFILL_TOKEN_GRAPH_SIZES here;
+    # `ModelRunner.record_pp_prefill_token_graphs`),
+    # once per forward_vars ring slot, and replay them on a prefill that fits a
+    # bucket. Request and decode graphs stay off. Off by default.
+    "ATOM_PP_PREFILL_TOKEN_GRAPH": lambda: _flag_env(
+        "ATOM_PP_PREFILL_TOKEN_GRAPH", "0"
+    ),
     # P/D producer (`kv_producer`, PP=1) whose attention keeps recurrent state
     # (Kimi-K3, GDN hybrids, DeepSeek-V4.1 CSA2): 1 = defer output like every
     # other role, holding each handoff request's T0 in flight instead of

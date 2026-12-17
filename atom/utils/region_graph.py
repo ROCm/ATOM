@@ -242,8 +242,24 @@ class _Recorder:
                 "a recorded forward left side-stream regions unjoined; "
                 "call join_stream before the forward returns"
             )
-        weak = output if output is None else weak_ref_tensors(output)
-        return _Segments(self._steps, weak)
+        return _Segments(self._steps, _weak_output(output))
+
+
+def _weak_output(output):
+    """A recorded forward's output as a replay hands it back: its tensors
+    without their storage, in its structure -- a tensor, a tuple or list of
+    them, or a container of named tensors (a PP stage's `IntermediateTensors`,
+    returned as its own type)."""
+    if output is None:
+        return None
+    tensors = getattr(output, "tensors", None)
+    if isinstance(tensors, dict):
+        return type(output)({k: _weak_output(v) for k, v in tensors.items()})
+    if isinstance(output, list):
+        return [_weak_output(v) for v in output]
+    if isinstance(output, tuple):
+        return tuple(_weak_output(v) for v in output)
+    return weak_ref_tensors(output)
 
 
 def _record_segments(fn: Callable, *args, pool=None, **kwargs) -> tuple[_Segments, Any]:
@@ -393,8 +409,7 @@ def _record_whole(fn: Callable, *args, pool=None, **kwargs) -> tuple[_Segments, 
     # polls `hipEventQuery` every ~100 ms.
     with _capture_whole(graph, pool):
         output = fn(*args, **kwargs)
-    weak = output if output is None else weak_ref_tensors(output)
-    return _Segments([_SegmentReplay(graph)], weak), output
+    return _Segments([_SegmentReplay(graph)], _weak_output(output)), output
 
 
 def allocated_by(value: Any, pool) -> Any:
@@ -692,13 +707,72 @@ def _run_token_graph(owner, forward: Callable, args, kwargs, per_phase=False):
     graph = owner.__dict__.get("_token_graph")
     if graph is None:
         graph = owner.__dict__["_token_graph"] = TokenGraph()
+    args, kwargs, forward = _flatten_named_tensors(args, kwargs, forward)
     key = TokenGraph.key(args, kwargs)
+    variant = getattr(
+        forward_context.get_forward_context(), "token_graph_variant", None
+    )
+    if variant is not None:
+        # After the shapes: `captured_sizes` reads a bucket off the first.
+        key = (*key, ("variant", variant))
     phase = _phase() if per_phase else None
     if graph.has(key, phase):
         if mode == "replay":
-            return graph.replay(args, kwargs, phase=phase)
+            return graph.replay(args, kwargs, key=key, phase=phase)
         if mode == "record":
             graph.mark_captured(key, phase)
     elif mode == "record":
-        return graph.record(forward, args, kwargs, phase=phase)
+        return graph.record(forward, args, kwargs, key=key, phase=phase)
     return forward(*args, **kwargs)
+
+
+def _flatten_named_tensors(args, kwargs, forward):
+    """A forward's arguments with every container of named tensors (an object
+    whose ``tensors`` is a dict: a PP stage's `IntermediateTensors`) spread
+    into keyword tensors of their own, and the forward that puts it back
+    together: a recording copies in and buckets by tensors alone, so a
+    container's would otherwise be read from wherever the recording found
+    them. Unchanged when there is none."""
+
+    def named(value):
+        return isinstance(getattr(value, "tensors", None), dict)
+
+    if not any(named(v) for v in (*args, *kwargs.values())):
+        return args, kwargs, forward
+    flat_kwargs: dict[str, Any] = {}
+    # position or keyword -> (container type, [(name, flat keyword)])
+    layout: dict[int | str, tuple[type, list[tuple[str, str]]]] = {}
+
+    def spread(slot, value):
+        names = []
+        for name, tensor in value.tensors.items():
+            flat = f"__named_{slot}_{name}"
+            flat_kwargs[flat] = tensor
+            names.append((name, flat))
+        layout[slot] = (type(value), names)
+
+    flat_args = []
+    for i, value in enumerate(args):
+        if named(value):
+            spread(i, value)
+            flat_args.append(None)
+        else:
+            flat_args.append(value)
+    plain_kwargs = {}
+    for k, value in kwargs.items():
+        if named(value):
+            spread(k, value)
+        else:
+            plain_kwargs[k] = value
+
+    def rebuilt(*a, **kw):
+        a = list(a)
+        for slot, (kind, names) in layout.items():
+            container = kind({name: kw.pop(flat) for name, flat in names})
+            if isinstance(slot, int):
+                a[slot] = container
+            else:
+                kw[slot] = container
+        return forward(*a, **kw)
+
+    return tuple(flat_args), {**plain_kwargs, **flat_kwargs}, rebuilt
