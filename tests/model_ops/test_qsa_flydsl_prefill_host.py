@@ -4,6 +4,8 @@
 written at the kernel width, the paged pool read through the slot table, and
 every case the native kernel has to take instead."""
 
+import importlib
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -11,9 +13,8 @@ import torch
 from aiter_stub import atom_without_aiter
 
 TOKENS = 8
-# aiter's answers on gfx942 (ROCm/aiter#8083), the one arch its FlyDSL QSA
-# prefill runs on. The CPU job has no aiter, so the arch gate and the widths
-# are stubbed here.
+# Capability answers come from aiter (ROCm/aiter#8083). The CPU job has no
+# aiter, so its reported widths and selection limit are stubbed here.
 WIDTHS = (1027, 2051, 3075, 4099)
 
 
@@ -93,7 +94,6 @@ def flydsl(modules, monkeypatch):
     calls = []
     qa.log_flydsl_fallback.cache_clear()
     qa._log_flydsl_active.cache_clear()
-    _stub_arch(monkeypatch, "gfx942")
     monkeypatch.setattr(qa, "qsa_sparse_prefill_widths", lambda: WIDTHS)
     monkeypatch.setattr(
         qa, "qsa_sparse_prefill_supports_selection", _supports_selection
@@ -165,39 +165,6 @@ def test_aiter_unavailable_falls_back(modules, flydsl, monkeypatch, caplog):
     assert "no FlyDSL QSA prefill" in _warnings(caplog)[0]
 
 
-def _stub_arch(monkeypatch, gfx):
-    """Pin the arch aiter would report for this process."""
-    import sys
-    import types
-
-    chip_info = types.ModuleType("aiter.jit.utils.chip_info")
-    chip_info.get_gfx_runtime = lambda: gfx
-    monkeypatch.setitem(sys.modules, chip_info.__name__, chip_info)
-
-
-@pytest.mark.parametrize(
-    ("gfx", "off_arch"), [("gfx942", False), ("gfx950", True), ("gfx1250", True)]
-)
-def test_flydsl_arch_reason_is_gfx942_only(modules, monkeypatch, gfx, off_arch):
-    """The kernel is built for gfx942 alone, which is what aiter's own
-    availability check and the call's arch guard say too."""
-    _stub_arch(monkeypatch, gfx)
-    reason = modules.qsa_attention.flydsl_arch_reason()
-    assert (reason is not None) is off_arch
-
-
-@pytest.mark.parametrize("gfx", ["gfx950", "gfx1250"], ids=["MI355X", "gfx1250"])
-def test_other_archs_fall_back(modules, flydsl, monkeypatch, caplog, gfx):
-    """Every other GPU takes the native kernel on the arch gate, before the
-    layer builds a layout or a selection, and says why."""
-    _stub_arch(monkeypatch, gfx)
-    qsa = _qsa(modules)
-    with caplog.at_level("WARNING"):
-        assert _attend(modules, _layer(), qsa) is None
-    assert flydsl == [] and qsa.flydsl_prefill.indices is None
-    assert "not gfx942" in _warnings(caplog)[0]
-
-
 def _warnings(caplog):
     return [r.getMessage() for r in caplog.records if "native kernel" in r.message]
 
@@ -215,22 +182,34 @@ def test_each_fallback_reason_is_logged_once(modules, flydsl, monkeypatch, caplo
     assert "budget 1536" in reasons[0] and "graph capture" in reasons[1]
 
 
-def test_removed_attn_env_is_reported(modules, monkeypatch, caplog):
-    """A leftover ATOM_QSA_FLYDSL_ATTN=0 reads as "native kernel". The removed
-    flag cannot do that any more, so the operator is told it is ignored."""
+@pytest.mark.parametrize("setting", [None, "0"], ids=["unset", "stale-off"])
+def test_removed_attn_env_warning_on_import(monkeypatch, caplog, setting):
+    """Operators see the warning during import, not by calling a helper."""
+    name = "atom.model_ops.qwen4_exp.qsa_attention"
+    if setting is None:
+        monkeypatch.delenv("ATOM_QSA_FLYDSL_ATTN", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_QSA_FLYDSL_ATTN", setting)
+    with monkeypatch.context() as fresh:
+        parent = importlib.import_module("atom.model_ops.qwen4_exp")
+        fresh.delitem(sys.modules, name, raising=False)
+        fresh.delattr(parent, "qsa_attention", raising=False)
+        with caplog.at_level("WARNING"), atom_without_aiter() as load:
+            load(name)
+    warnings = [
+        r
+        for r in caplog.records
+        if r.name == name and "ATOM_QSA_FLYDSL_ATTN" in r.getMessage()
+    ]
+    assert len(warnings) == (0 if setting is None else 1)
+
+
+def test_removed_attn_env_does_not_disable_prefill(modules, flydsl, monkeypatch):
+    """A stale explicit off setting must not restore the removed native route."""
     monkeypatch.setenv("ATOM_QSA_FLYDSL_ATTN", "0")
-    with caplog.at_level("WARNING"):
-        modules.qsa_attention._warn_removed_attn_env()
-    warnings = [r.getMessage() for r in caplog.records if "no longer used" in r.message]
-    assert len(warnings) == 1
-    assert "ATOM_QSA_FLYDSL_ATTN is no longer used" in warnings[0]
-
-
-def test_removed_attn_env_warns_only_when_set(modules, monkeypatch, caplog):
-    monkeypatch.delenv("ATOM_QSA_FLYDSL_ATTN", raising=False)
-    with caplog.at_level("WARNING"):
-        modules.qsa_attention._warn_removed_attn_env()
-    assert [r for r in caplog.records if "no longer used" in r.message] == []
+    qsa = _qsa(modules)
+    assert _attend(modules, _layer(), qsa) is not None
+    assert qsa.flydsl_prefill.indices is not None and len(flydsl) == 1
 
 
 def test_unlaid_forward_logs_nothing(modules, flydsl, caplog):

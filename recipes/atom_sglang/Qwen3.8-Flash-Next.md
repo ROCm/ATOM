@@ -291,6 +291,10 @@ gated behind environment variables:
   and intermediate width 320; other calls use their normal FusedMoE path.
 * QSA indexer scoring: matrix cores for prefill, CUDA cores for decode-sized
   batches.
+* QSA eager prefill: FlyDSL is selected automatically when aiter reports usable
+  kernel widths and the model/indexer geometry is supported. Unsupported devices
+  or aiter builds take native attention. The retired `ATOM_QSA_FLYDSL_ATTN`
+  setting is ignored and emits a startup warning when present.
 
 The MTP drafter's single layer keeps separate HC `mix`/`combine` operations.
 For the MI308X pure TP2/TP4 configuration above, its BF16 shared expert is
