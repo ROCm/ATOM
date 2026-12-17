@@ -224,7 +224,10 @@ class PPEngineCoreProc(EngineCore):
         pending = (
             sched._waiting_new_token_count() + sched._partial_prefill_remaining_tokens()
         )
-        if pending == 0 or pending >= _COALESCE_TOKENS:
+        # A queue that already fills the next step (the step's own token
+        # budget may be under `_COALESCE_TOKENS`) gains nothing from waiting.
+        target = min(_COALESCE_TOKENS, sched.max_num_batched_tokens)
+        if pending == 0 or pending >= target:
             self._coalesce_since = None
             return False
         now = time.monotonic()

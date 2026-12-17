@@ -37,6 +37,7 @@ import numpy as np
 from atom.config import Config
 from atom.kv_transfer.disaggregation import KVConnectorOutput, kv_config_has_producer
 from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
+from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
 from atom.metrics.scheduler import SchedulerMetrics
 from atom.model_engine.block_manager import (
@@ -1268,6 +1269,10 @@ class Scheduler:
         # seq id -> monotonic of the first pass Phase 2 walked past it for want
         # of HBM or step budget (`_walk_past_blocked_head`).
         self._blocked_head_since: dict[int, float] = {}
+        # A P/D decode (consumer) transport, alone or inside a MultiConnector:
+        # its receives may pass a holding prefill delayer
+        # (`_receive_bypasses_delayer`).
+        self._pd_consumer = disaggregated_kv_role(config) == "kv_consumer"
 
         # Under PP the head keeps several batches in flight, so schedule() must
         # advance chunked-prefill progress itself rather than defer it to
@@ -1427,14 +1432,13 @@ class Scheduler:
 
     def _receive_bypasses_delayer(self) -> bool:
         """Whether this scheduler admits remote KV receives while the prefill
-        delayer holds prefill: any non-producer with a connector, alone or
-        composed with an offload tier (`_is_remote_receive` picks the P/D
-        receives). Admitting a receive allocates and parks; a landed receive
-        goes to its first decode. Neither runs a prefill forward, so the
-        delayer's cross-DP prefill lockstep is untouched."""
-        return bool(
-            self.kv_connector is not None and not self._connector_flag("is_producer")
-        )
+        delayer holds prefill: a P/D decode instance, alone or composed with an
+        offload tier (`_is_remote_receive` picks the P/D receives); never an
+        offload-only server, which has none. Admitting a receive allocates
+        and parks; a landed receive goes to its first decode. Neither runs a
+        prefill forward, so the delayer's cross-DP prefill lockstep is
+        untouched."""
+        return self.kv_connector is not None and self._pd_consumer
 
     @staticmethod
     def _is_remote_receive(seq: Sequence) -> bool:

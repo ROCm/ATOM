@@ -2952,10 +2952,11 @@ class BlockManager:
         A prompt with a checkpoint of its own anywhere past the anchor (the
         interval grid or a demand point, up to and at its end) keeps the cut at
         the anchor: that checkpoint would supersede the late one, and an
-        identical resend needs the anchor. So does a request whose slot is
-        freed with its final prefill (`max_tokens` 1 outside a P/D producer,
-        whose slot outlives it until the handoff): the late copy runs in the
-        batch after, which would find it gone."""
+        identical resend needs the anchor. And only a P/D producer takes the
+        late anchor: it keeps a finished request's slot until the handoff, so
+        the copy filed by the final prefill runs in the batch after. Elsewhere
+        a request may end with that prefill (`max_tokens` 1, or a first token
+        that stops it) and free the slot before the copy."""
         prompt_end = seq.num_prompt_tokens
         if not (
             self.late_anchor_tokens
@@ -2965,7 +2966,7 @@ class BlockManager:
             and anchor == seq.checkpoint_end_pos
         ):
             return False
-        if seq.max_tokens <= 1 and not self.slot_outlives_prefill:
+        if not self.slot_outlives_prefill:
             return False
         applicable = [c for c in self.state_caches if c.applies(seq)]
         if applicable != [self.paged_state_checkpoints] or (
