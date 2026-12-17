@@ -48,6 +48,7 @@ def _make_block(monkeypatch, mode, tp, hidden):
         enable_dp_attention=False,
         enable_expert_parallel=False,
         enable_tbo=False,
+        enable_dwdp=False,
         moe_all2all_backend="none",
     )
     monkeypatch.setattr(moe, "get_current_atom_config", lambda: config)
