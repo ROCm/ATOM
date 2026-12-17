@@ -4,9 +4,10 @@
 """
 Shared types, constants, enums, and helpers for the MoRIIO KV connector.
 
-This module has no heavy dependencies (no torch at import time, no RDMA
-engine instances) so it can be imported freely by the other moriio
-submodules.
+This module has no heavy dependencies (no torch or Triton at import time, no
+RDMA engine instances) so it can be imported freely by the other moriio
+submodules, and by the connector factory while a config is validated
+(`moves_draft_window_state`).
 """
 
 from __future__ import annotations
@@ -18,15 +19,9 @@ from typing import Any
 
 import msgspec
 
-from atom.kv_transfer.disaggregation.utils import (  # noqa: F401
-    MAX_RDMA_CHUNK_BYTES,
-    chunk_tensor_for_rdma,
-)
 from atom.model_engine.kv_block_pool import KVPoolMemory
 
 logger = logging.getLogger("atom")
-
-_chunk_tensor_for_rdma = chunk_tensor_for_rdma
 
 
 class FabricPoolMemory(KVPoolMemory):
@@ -69,6 +64,62 @@ except ImportError:
     logger.warning(
         "MoRIIO is not available — KV cache disaggregation will not work. "
         "Install the mori package to enable RDMA transfers."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Config readers: what a MoRIIO leaf runs, before any connector is built
+# ---------------------------------------------------------------------------
+
+
+def transfer_mode_from(kv_transfer_config: dict, env_mode: str | None = None) -> str:
+    """``"read"`` or ``"write"``: which side posts the RDMA verbs.
+
+    Only the consumer's mode matters: it either pulls with reads or asks
+    for a push, and the producer serves both. ATOM_MORIIO_MODE, when set,
+    wins over the config's ``moriio_mode``; with neither it is ``read``.
+    """
+    if env_mode is None:
+        from atom.utils import envs
+
+        env_mode = envs.ATOM_MORIIO_MODE
+    mode = env_mode or kv_transfer_config.get("moriio_mode", "read")
+    mode = str(mode).lower()
+    if mode not in ("read", "write"):
+        raise ValueError(f"moriio_mode must be 'read' or 'write', got {mode!r}")
+    return mode
+
+
+def moves_draft_window_state(config: Any) -> bool:
+    """MoRIIO's `keeps_draft_window_state` (`KVConnectorFactory.register`):
+    whether it moves a draft window held as per-request state, the ring of
+    blocks a sliding-window DSpark draft keeps a state slot (`draft_window`).
+
+    Only the fabric push moves it. The ring sits in the one fabric arena the
+    connector registers whole, past every PAGE region, and the stage holding
+    the drafter writes a request's ring slot into the slot the consumer names,
+    in the batch that carries the request's pages. The RDMA paths register
+    per layer or per region, and read mode pulls; none of them moves the
+    ring. So a leaf moves it when it runs ``protocol`` ``fabric`` (or
+    ``moriio_backend``, the key's earlier name; `is_fabric_backend`) and its
+    mode resolves to ``write`` (`transfer_mode_from`).
+
+    `config` is MoRIIO's own leaf, as the factory's walk hands it
+    (`KVConnectorFactory.leaf_connectors`), or an engine config whose
+    ``multi`` holds it, as ATOM_KV_OFFLOAD folds an offload tier in beside
+    it; every MoRIIO leaf it runs must move the ring. Reads the config only,
+    so the API process asks it while `Config` is validated.
+    """
+    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+    from atom.kv_transfer.disaggregation.moriio.fabric import is_fabric_backend
+
+    leaves = [
+        leaf.kv_transfer_config or {}
+        for name, leaf in KVConnectorFactory.leaf_connectors(config) or ()
+        if name == "moriio"
+    ]
+    return bool(leaves) and all(
+        is_fabric_backend(kv) and transfer_mode_from(kv) == "write" for kv in leaves
     )
 
 

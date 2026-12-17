@@ -166,27 +166,11 @@ def draft_window_refusal(config: Any) -> str | None:
         )
     if config.enable_rapidserve:
         return "RapidServe takes no copy checkpoint of per-request state"
-    from atom.kv_transfer.disaggregation.factory import (
-        PD_TRANSFER_BACKENDS,
-        KVConnectorFactory,
-    )
+    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 
-    if not KVConnectorFactory.topology_keeps_draft_window_state(config):
-        unmoved = [
-            name
-            for name, _ in KVConnectorFactory.leaf_connectors(config) or ()
-            if name in PD_TRANSFER_BACKENDS
-            and name not in KVConnectorFactory.draft_window_state_connectors()
-        ]
-        if unmoved:
-            return (
-                f"P/D over {unmoved[0]} does not move the ring; use the mooncake "
-                "connector on both sides"
-            )
-        return (
-            "an offload tier that cannot keep the window (LMCache) would load "
-            "a hit without it; use the Mooncake Store or no offload tier"
-        )
+    unkept = _topology_refusal(config)
+    if unkept is not None:
+        return unkept
     heads = config.speculative_config.draft_model_hf_config.num_key_value_heads
     transfers = any(
         not KVConnectorFactory.is_offload_backend(name)
@@ -196,6 +180,51 @@ def draft_window_refusal(config: Any) -> str | None:
         return (
             f"TP {config.tensor_parallel_size} replicates the draft's {heads} KV "
             "heads, which the ring's P/D slot transfer does not describe"
+        )
+    return None
+
+
+def _topology_refusal(config: Any) -> str | None:
+    """Why a P/D transport, pool or offload tier `config` runs would lose the
+    window, naming it (`KVConnectorFactory.draft_window_state_blockers`), or
+    None when every one keeps it. A P/D transport is named before a pool, and
+    a pool before an offload tier."""
+    from atom.kv_transfer.disaggregation.factory import (
+        PD_TRANSFER_BACKENDS,
+        KVConnectorFactory,
+    )
+
+    blockers = KVConnectorFactory.draft_window_state_blockers(config)
+    if blockers is None:
+        return "the KV transfer topology cannot be parsed"
+    transports = [name for name in blockers if name in PD_TRANSFER_BACKENDS]
+    tiers = [name for name in blockers if KVConnectorFactory.is_offload_backend(name)]
+    pools = [name for name in blockers if name not in transports + tiers]
+    if transports and transports[0] == "moriio":
+        # Only its fabric push carries the ring (`moves_draft_window_state`).
+        return (
+            "P/D over moriio does not move the ring: it needs protocol fabric and "
+            "moriio_mode write on both sides (ATOM_MORIIO_MODE, when set, wins "
+            "over moriio_mode); or use the mooncake connector on both sides"
+        )
+    if transports:
+        return (
+            f"P/D over {transports[0]} does not move the ring; use the mooncake "
+            "connector on both sides"
+        )
+    if pools:
+        # A pool shares PAGE blocks across ranks, and the ring is none: a prefix
+        # another rank's pool hands over would come back without its window.
+        return (
+            f"the pool {pools[0]} does not keep the window yet: a prefix it "
+            "shares across ranks would come back without its ring; run "
+            f"without {pools[0]} or leave draft_window_state off"
+        )
+    if tiers:
+        return (
+            "an offload tier that cannot keep the window (LMCache) would load a "
+            "hit without it; use the Mooncake Store or no offload tier, not "
+            f"{tiers[0]}"
         )
     return None
 

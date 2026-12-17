@@ -277,6 +277,9 @@ class ConnectorSourceTest(unittest.TestCase):
         self.assertNotIn("os.environ", self.source)
         defined = (ROOT / "atom/utils/envs.py").read_text()
         documented = (ROOT / "docs/environment_variables.md").read_text()
+        # The mode is read where the connector factory reads it too, before any
+        # connector exists (`moriio_common.transfer_mode_from`).
+        readers = {"MODE": COMMON.read_text()}
         for suffix in (
             "MODE",
             "HANDSHAKE_TIMEOUT_S",
@@ -285,7 +288,7 @@ class ConnectorSourceTest(unittest.TestCase):
             "WRITE_THREAD",
         ):
             name = f"ATOM_MORIIO_{suffix}"
-            self.assertIn(f"envs.{name}", self.source)
+            self.assertIn(f"envs.{name}", readers.get(suffix, self.source))
             self.assertIn(f'"{name}"', defined)
             self.assertIn(f"**{name}**", documented)
 

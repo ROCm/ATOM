@@ -22,4 +22,7 @@ def register_backends(factory) -> None:
         # ... and so does a DSpark draft's own pool, whose regions are merged
         # into the block's: its dtype does not enter either.
         moves_own_dtype_draft=True,
+        # No `keeps_draft_window_state`: a draft window kept as per-request
+        # state is no PAGE region, so a block another rank hands over comes
+        # without its ring, and `draft_window_refusal` names this pool.
     )

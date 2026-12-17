@@ -223,3 +223,87 @@ def test_nvfp4_pages_move_only_where_every_transport_declares_it():
     assert not moves(multi(pd, {"kv_connector": "lmcache_mp"}))
     assert not moves({"kv_connector": "moriio"}) and not moves({})
     assert not moves(multi())  # unparsable: `_build_subconnectors` raises on it
+
+
+def _keeps_window_when_asked(config):
+    """A `keeps_draft_window_state` predicate: asked with the leaf's own config."""
+    return config.kv_transfer_config.get("keeps_window") is True
+
+
+def test_keeps_draft_window_state_may_be_a_predicate_of_the_leaf(monkeypatch):
+    """A backend whose answer depends on how it is configured registers
+    "module:function"; it is resolved when asked, per leaf, and still counts as
+    declaring the flag. Anything else is refused at registration."""
+    # Register into copies of the registries, which the teardown puts back.
+    for attr, value in list(vars(KVConnectorFactory).items()):
+        if attr.startswith("_") and isinstance(value, dict):
+            monkeypatch.setattr(KVConnectorFactory, attr, dict(value))
+    classes = {
+        "worker_module": __name__,
+        "worker_class": "_PoolBackend",
+        "scheduler_module": __name__,
+        "scheduler_class": "_PoolBackend",
+    }
+    KVConnectorFactory.register(
+        "window_probe",
+        offload=True,
+        keeps_draft_window_state=f"{__name__}:_keeps_window_when_asked",
+        **classes,
+    )
+    probe = {"kv_connector": "window_probe"}
+    kept = {**probe, "keeps_window": True}
+
+    def blockers(kv_transfer_config):
+        return KVConnectorFactory.draft_window_state_blockers(
+            _config(kv_transfer_config)
+        )
+
+    assert blockers(kept) == [] and blockers(probe) == ["window_probe"]
+    multi = {
+        "kv_connector": "multi",
+        "connectors": [kept, {"kv_connector": "mooncake"}],
+    }
+    assert KVConnectorFactory.topology_keeps_draft_window_state(_config(multi))
+    assert "window_probe" in KVConnectorFactory.draft_window_state_connectors()
+    for declared in (1, "no_function", None):
+        with pytest.raises(TypeError, match="keeps_draft_window_state"):
+            KVConnectorFactory.register(
+                "window_probe_bad", keeps_draft_window_state=declared, **classes
+            )
+
+
+def test_the_draft_window_verdict_names_each_leaf_that_would_lose_it(monkeypatch):
+    """MoRIIO keeps the window with protocol fabric in write mode only, and a
+    pool provider counts beside the transports and the tiers: each leaf that
+    would lose the window is named, in the order the topology runs it."""
+    monkeypatch.delenv("ATOM_MORIIO_MODE", raising=False)
+    push = {"kv_connector": "moriio", "protocol": "fabric", "moriio_mode": "write"}
+    pull = {"kv_connector": "moriio", "protocol": "fabric"}  # read by default
+    pool, lmcache = {"kv_connector": "umbp_pool"}, {"kv_connector": "lmcache_offload"}
+
+    def multi(*subs):
+        return {"kv_connector": "multi", "connectors": list(subs)}
+
+    def blockers(kv_transfer_config):
+        return KVConnectorFactory.draft_window_state_blockers(
+            _config(kv_transfer_config)
+        )
+
+    assert blockers({}) == [] and blockers(push) == []
+    assert blockers({"kv_connector": "moriio"}) == ["moriio"]  # RDMA
+    assert blockers(pull) == ["moriio"]
+    assert blockers(multi(push, {"kv_connector": "mooncake_store"})) == []
+    assert blockers(multi(push, pool)) == ["umbp_pool"]
+    assert blockers(multi(lmcache, pull)) == ["lmcache_offload", "moriio"]
+    assert blockers(multi()) is None
+    assert KVConnectorFactory.topology_keeps_draft_window_state(_config({}))
+    assert not KVConnectorFactory.topology_keeps_draft_window_state(_config(multi()))
+    # MoRIIO declares it by a predicate: listed, though it keeps it in some
+    # configs only. The pool declares nothing.
+    assert KVConnectorFactory.draft_window_state_connectors() == (
+        "mooncake",
+        "mooncake_store",
+        "moriio",
+    )
+    monkeypatch.setenv("ATOM_MORIIO_MODE", "read")
+    assert blockers(push) == ["moriio"]

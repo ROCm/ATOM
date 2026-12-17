@@ -125,9 +125,14 @@ class KVConnectorFactory:
     # Whether a backend moves a DSpark draft's KV kept in a dtype of its own beside an
     # NVFP4 target (`topology_moves_own_dtype_draft`). Absent means no.
     _moves_own_dtype_draft: ClassVar[dict[str, bool]] = {}
-    # Whether an offload tier stores, or a P/D transport moves, a draft window held
-    # as per-request state (`topology_keeps_draft_window_state`). Absent means no.
-    _keeps_draft_window_state: ClassVar[dict[str, bool]] = {}
+    # Whether an offload tier stores, a P/D transport moves, or a pool provider
+    # keeps a draft window held as per-request state
+    # (`topology_keeps_draft_window_state`). A bool, or "module:function", a
+    # predicate of the leaf's config, when the answer depends on how the
+    # backend is configured (MoRIIO moves it over protocol fabric in write mode
+    # only); resolved when asked, so registering imports nothing. Absent means
+    # no.
+    _keeps_draft_window_state: ClassVar[dict[str, bool | str]] = {}
     # Whether a backend is a KV offload tier, whose scheduler half rewrites the
     # completion sets it is handed (`process_completions`). Absent means no.
     _offload: ClassVar[dict[str, bool]] = {}
@@ -170,7 +175,7 @@ class KVConnectorFactory:
         lowers_hbm_hit_to_chunk: bool = False,
         moves_nvfp4_pages: bool = False,
         moves_own_dtype_draft: bool = False,
-        keeps_draft_window_state: bool = False,
+        keeps_draft_window_state: bool | str = False,
         shares_pool: str | None = None,
         worker_class_for: str | None = None,
         scheduler_class_for: str | None = None,
@@ -204,9 +209,11 @@ class KVConnectorFactory:
                 head runs their layout declares, or whole.
             moves_own_dtype_draft: The backend moves a DSpark draft's KV in a dtype
                 of its own beside an NVFP4 target, its rows as bytes of their own.
-            keeps_draft_window_state: The offload tier stores, or the P/D
-                transport moves, a draft window held as per-request state
-                (`topology_keeps_draft_window_state`).
+            keeps_draft_window_state: The offload tier stores, the P/D
+                transport moves, or the pool keeps a draft window held as
+                per-request state (`topology_keeps_draft_window_state`). A
+                ``"module:function"`` predicate of the leaf's config is asked
+                when the answer depends on how the backend is configured.
             shares_pool: ``"module:function"`` for a backend that provides the
                 paged pool and shares it across DP ranks, returning from the
                 leaf's ``kv_transfer_config`` what routing may count on
@@ -249,7 +256,16 @@ class KVConnectorFactory:
         cls._lowers_hbm_hit_to_chunk[name] = bool(lowers_hbm_hit_to_chunk)
         cls._moves_nvfp4_pages[name] = bool(moves_nvfp4_pages)
         cls._moves_own_dtype_draft[name] = bool(moves_own_dtype_draft)
-        cls._keeps_draft_window_state[name] = bool(keeps_draft_window_state)
+        if isinstance(keeps_draft_window_state, bool) or (
+            isinstance(keeps_draft_window_state, str)
+            and ":" in keeps_draft_window_state
+        ):
+            cls._keeps_draft_window_state[name] = keeps_draft_window_state
+        else:
+            raise TypeError(
+                "keeps_draft_window_state must be a bool or a 'module:function' "
+                "predicate of the config"
+            )
         if chunk_tokens:
             cls._chunk_tokens[name] = chunk_tokens
         if shares_pool:
@@ -550,20 +566,52 @@ class KVConnectorFactory:
 
     @classmethod
     def topology_keeps_draft_window_state(cls, config: Any) -> bool:
-        """Does every offload tier and P/D transport `config` runs declare
-        `keeps_draft_window_state`? True when it runs none; False when the
-        topology cannot be parsed."""
+        """Does every offload tier, P/D transport and pool provider `config` runs
+        keep a draft window held as per-request state (`keeps_draft_window_state`,
+        a predicate asked of the leaf's own config)? True when it runs none;
+        False when the topology cannot be parsed."""
+        return cls.draft_window_state_blockers(config) == []
+
+    @classmethod
+    def draft_window_state_blockers(cls, config: Any) -> list[str] | None:
+        """The offload tiers, P/D transports and pool providers `config` runs that
+        would lose a draft window held as per-request state, in the order it runs
+        them; None when the topology cannot be parsed.
+
+        A pool provider counts as a tier does: a prefix another rank's pool
+        hands over is a hit like a tier's load, and must come back with its
+        window. A backend registered with a predicate answers for the config it
+        runs with (MoRIIO: protocol fabric in write mode), so the leaf that
+        cannot keep it is named, not the backend.
+        """
         leaves = cls.leaf_connectors(config)
-        return leaves is not None and all(
-            cls._keeps_draft_window_state.get(name, False)
-            for name, _ in leaves
-            if cls.is_offload_backend(name) or name in PD_TRANSFER_BACKENDS
-        )
+        if leaves is None:
+            return None
+        return [
+            name
+            for name, leaf in leaves
+            if (
+                cls.is_offload_backend(name)
+                or name in PD_TRANSFER_BACKENDS
+                or name in cls._shares_pool
+            )
+            and not cls._leaf_keeps_draft_window_state(name, leaf)
+        ]
 
     @classmethod
     def draft_window_state_connectors(cls) -> tuple[str, ...]:
-        """The registered backends that declare `keeps_draft_window_state`, sorted."""
+        """The registered backends that declare `keeps_draft_window_state`, sorted.
+        One that declares a predicate is listed: it keeps the window in some
+        configs (`draft_window_state_blockers` asks it of the one it runs)."""
         return cls._declaring(cls._keeps_draft_window_state)
+
+    @classmethod
+    def _leaf_keeps_draft_window_state(cls, connector: str, config: Any) -> bool:
+        declared = cls._keeps_draft_window_state.get(connector, False)
+        if isinstance(declared, bool):
+            return declared
+        module, attr = declared.split(":", 1)
+        return bool(getattr(importlib.import_module(module), attr)(config))
 
     @classmethod
     def _leaf_reads_block_regions(cls, connector: str, config: Any) -> bool:
@@ -702,6 +750,12 @@ KVConnectorFactory.register(
     worker_class="MoRIIOConnector",
     scheduler_module="atom.kv_transfer.disaggregation.moriio.moriio_connector",
     scheduler_class="MoRIIOConnectorScheduler",
+    # Moves a draft window held as per-request state with the fabric push only:
+    # the ring rides each request's push in the arena it registers whole. RDMA
+    # and read mode do not move it.
+    keeps_draft_window_state=(
+        "atom.kv_transfer.disaggregation.moriio.moriio_common:moves_draft_window_state"
+    ),
 )
 
 KVConnectorFactory.register(

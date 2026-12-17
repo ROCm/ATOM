@@ -812,6 +812,26 @@ def test_rapidserve_is_refused():
 LMCACHE = {"kv_connector": "lmcache_offload", "kv_role": "offload"}
 STORE = {"kv_connector": "mooncake_store", "kv_role": "offload"}
 PRODUCER = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
+POOL = {"kv_connector": "umbp_pool"}
+
+
+def _moriio(role="kv_producer", **over):
+    """MoRIIO as the M3.1 UALink deployment runs each side (kit fab_env.sh): the
+    decode asks, the prefill pushes over the fabric. A None in `over` drops
+    the key."""
+    config = {
+        "kv_role": role,
+        "kv_connector": "moriio",
+        "moriio_backend": "fabric",
+        "moriio_mode": "write",
+        "handshake_port": 6301,
+        **over,
+    }
+    return {key: value for key, value in config.items() if value is not None}
+
+
+def _multi(*connectors):
+    return {"kv_connector": "multi", "connectors": list(connectors)}
 
 
 def _transferring(kv_transfer_config):
@@ -820,20 +840,35 @@ def _transferring(kv_transfer_config):
     return config
 
 
+@pytest.fixture
+def no_mode_env(monkeypatch):
+    """ATOM_MORIIO_MODE, which wins over a config's `moriio_mode`, unset."""
+    monkeypatch.delenv("ATOM_MORIIO_MODE", raising=False)
+
+
 @pytest.mark.parametrize(
-    "kv_transfer_config",
+    "kv_transfer_config,tier",
     [
-        LMCACHE,
-        {"kv_connector": "lmcache_mp", "kv_role": "offload"},
-        {"kv_connector": "multi", "connectors": [PRODUCER, LMCACHE]},
+        (LMCACHE, "lmcache_offload"),
+        ({"kv_connector": "lmcache_mp", "kv_role": "offload"}, "lmcache_mp"),
+        (_multi(PRODUCER, LMCACHE), "lmcache_offload"),
+        (_multi(_moriio(), LMCACHE), "lmcache_offload"),
     ],
-    ids=["lmcache_offload", "lmcache_mp", "multi-mooncake-lmcache"],
+    ids=[
+        "lmcache_offload",
+        "lmcache_mp",
+        "multi-mooncake-lmcache",
+        "multi-moriio-fabric-write-lmcache",
+    ],
 )
-def test_an_offload_tier_with_no_window_state_is_refused(kv_transfer_config):
+def test_an_offload_tier_with_no_window_state_is_refused(
+    no_mode_env, kv_transfer_config, tier
+):
     """LMCache keeps no ring and bounds no hit by one: a hit would come back
-    without its window."""
+    without its window. The tier is named, beside a transport that moves it."""
     refusal = dw.draft_window_refusal(_transferring(kv_transfer_config))
-    assert "LMCache" in refusal
+    assert refusal.startswith("an offload tier") and "LMCache" in refusal
+    assert refusal.endswith(f"not {tier}")
 
 
 @pytest.mark.parametrize(
@@ -841,18 +876,110 @@ def test_an_offload_tier_with_no_window_state_is_refused(kv_transfer_config):
     [
         {"kv_connector": "moriio", "kv_role": "kv_producer"},
         {"kv_role": "kv_consumer"},
-        {
-            "kv_connector": "multi",
-            "connectors": [{"kv_connector": "moriio", "kv_role": "kv_producer"}, STORE],
-        },
+        _multi({"kv_connector": "moriio", "kv_role": "kv_producer"}, STORE),
+        _moriio(moriio_backend="rdma"),
+        _moriio(moriio_mode="read"),
+        _moriio("kv_consumer", moriio_mode=None),
+        _multi(_moriio(protocol="rdma", moriio_backend=None), POOL),
     ],
-    ids=["moriio", "default-backend", "multi-moriio-store"],
+    ids=[
+        "moriio",
+        "default-backend",
+        "multi-moriio-store",
+        "rdma-write",
+        "fabric-read",
+        "fabric-default-read",
+        "multi-rdma-pool",
+    ],
 )
-def test_a_pd_transport_that_does_not_move_the_ring_is_refused(kv_transfer_config):
-    """Only Mooncake moves the ring, as a slot region; MoRIIO, the default P/D
-    backend, would register the ring's views as block-indexed caches."""
+def test_a_pd_transport_that_does_not_move_the_ring_is_refused(
+    no_mode_env, kv_transfer_config
+):
+    """MoRIIO moves the ring with its fabric push only, in the batch that carries
+    a request's pages; RDMA registers per layer or per region and read mode
+    pulls, so neither moves it. The P/D transport is named first, a pool or a
+    tier beside it after."""
     refusal = dw.draft_window_refusal(_transferring(kv_transfer_config))
-    assert "P/D over moriio" in refusal
+    assert refusal.startswith("P/D over moriio does not move the ring")
+    assert "protocol fabric and moriio_mode write" in refusal
+
+
+@pytest.mark.parametrize(
+    "kv_transfer_config",
+    [
+        _moriio(),
+        _moriio("kv_consumer"),
+        _moriio(protocol="fabric", moriio_backend=None),
+        _multi(_moriio(), STORE),
+    ],
+    ids=["producer", "consumer", "protocol-key", "multi-store"],
+)
+def test_moriio_pushing_over_the_fabric_moves_the_ring(no_mode_env, kv_transfer_config):
+    """protocol fabric (or `moriio_backend`, its earlier name) in write mode: the
+    stage holding the drafter pushes the ring slot with the request's pages."""
+    assert dw.draft_window_refusal(_transferring(kv_transfer_config)) is None
+
+
+def test_the_mode_env_var_wins_over_moriio_mode(monkeypatch):
+    """ATOM_MORIIO_MODE, when set, is the mode the connector runs, whatever the
+    config says, so it is the mode the window is checked against."""
+    monkeypatch.setenv("ATOM_MORIIO_MODE", "read")
+    refusal = dw.draft_window_refusal(_transferring(_moriio()))
+    assert refusal is not None and "P/D over moriio" in refusal
+    monkeypatch.setenv("ATOM_MORIIO_MODE", "write")
+    config = _transferring(_moriio("kv_consumer", moriio_mode="read"))
+    assert dw.draft_window_refusal(config) is None
+
+
+def test_moriio_beside_the_store_atom_kv_offload_folds_in_keeps_the_window(
+    no_mode_env, monkeypatch
+):
+    """The prefill's composition: the Store comes from ATOM_KV_OFFLOAD, folded in
+    beside the MoRIIO leg as `EngineArgs` folds it; both keep the window."""
+    import json
+
+    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+    from atom.model_engine.arg_utils import (
+        compose_kv_offload_config,
+        kv_offload_connector_config,
+    )
+    from atom.utils import envs
+
+    monkeypatch.setenv("ATOM_KV_OFFLOAD", "mooncake_store")
+    extra = {
+        "mooncake_store.protocol": "hip",
+        "mooncake_store.master": "10.0.0.2:27051",
+        "mooncake_store.metadata": "http://10.0.0.2:27080/metadata",
+        "mooncake_store.local_hostname": "10.0.0.1",
+        "mooncake_store.chunk_tokens": 128,
+    }
+    monkeypatch.setenv("ATOM_KV_OFFLOAD_EXTRA_CONFIG", json.dumps(extra))
+    offload = kv_offload_connector_config(
+        envs.ATOM_KV_OFFLOAD, envs.ATOM_KV_OFFLOAD_EXTRA_CONFIG
+    )
+    kv = json.loads(compose_kv_offload_config(json.dumps(_moriio()), offload))
+    config = _transferring(kv)
+    assert [name for name, _ in KVConnectorFactory.leaf_connectors(config)] == [
+        "moriio",
+        "mooncake_store",
+    ]
+    assert dw.draft_window_refusal(config) is None
+    # The MoRIIO leg is what the fold wrapped: in read mode it is named.
+    kv["connectors"][0]["moriio_mode"] = "read"
+    assert "P/D over moriio" in dw.draft_window_refusal(_transferring(kv))
+
+
+@pytest.mark.parametrize(
+    "kv_transfer_config",
+    [POOL, _multi(_moriio(), POOL), _multi(PRODUCER, POOL)],
+    ids=["umbp_pool", "multi-moriio-fabric-write-pool", "multi-mooncake-pool"],
+)
+def test_a_pool_shared_across_ranks_is_refused_by_name(no_mode_env, kv_transfer_config):
+    """A UMBP pool shares PAGE blocks across ranks and the ring is none: a
+    prefix another rank hands over would come back without its window. Refused
+    at startup, by name, whatever moves the ring beside it."""
+    refusal = dw.draft_window_refusal(_transferring(kv_transfer_config))
+    assert refusal.startswith("the pool umbp_pool does not keep the window yet")
 
 
 @pytest.mark.parametrize(
@@ -874,11 +1001,18 @@ def test_the_minimax_landing_keeps_the_window(monkeypatch):
 
 @pytest.mark.parametrize(
     "kv_transfer_config,tp,refused",
-    [(PRODUCER, 8, True), (PRODUCER, 4, False), ({}, 8, False), (STORE, 8, False)],
-    ids=["pd-tp8", "pd-tp4", "agg-tp8", "store-tp8"],
+    [
+        (PRODUCER, 8, True),
+        (PRODUCER, 4, False),
+        ({}, 8, False),
+        (STORE, 8, False),
+        (_moriio(), 8, True),
+        (_moriio(), 4, False),
+    ],
+    ids=["pd-tp8", "pd-tp4", "agg-tp8", "store-tp8", "moriio-tp8", "moriio-tp4"],
 )
 def test_a_pd_tp_wider_than_the_drafts_kv_heads_is_refused(
-    kv_transfer_config, tp, refused
+    no_mode_env, kv_transfer_config, tp, refused
 ):
     """TP8 over 4 draft KV heads replicates them; the ring's slot transfer cuts
     heads only, so a P/D role refuses it, agg and the Store do not."""
@@ -890,7 +1024,7 @@ def test_a_pd_tp_wider_than_the_drafts_kv_heads_is_refused(
     ) == refused
 
 
-def test_the_config_refuses_a_window_it_cannot_keep_at_startup():
+def test_the_config_refuses_a_window_it_cannot_keep_at_startup(no_mode_env):
     from atom.config import DSparkConfig
 
     config = _transferring(LMCACHE)
@@ -898,3 +1032,8 @@ def test_the_config_refuses_a_window_it_cannot_keep_at_startup():
     with pytest.raises(ValueError, match="draft_window_state: an offload tier"):
         dspark.validate_draft_window(config)
     DSparkConfig().validate_draft_window(config)  # off: nothing to refuse
+    # Before the weights load, not when a worker meets the pool.
+    config = _transferring(_multi(_moriio(), POOL))
+    with pytest.raises(ValueError, match="draft_window_state: the pool umbp_pool"):
+        dspark.validate_draft_window(config)
+    dspark.validate_draft_window(_transferring(_moriio("kv_consumer")))

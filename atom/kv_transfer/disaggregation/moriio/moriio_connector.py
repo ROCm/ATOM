@@ -53,6 +53,7 @@ from atom.kv_transfer.disaggregation.moriio.moriio_common import (
     MoRIIOAgentMetadata,
     MoRIIOConstants,
     get_port_offset,
+    transfer_mode_from,
 )
 from atom.kv_transfer.disaggregation.moriio.moriio_engine import MoRIIOWrapper
 from atom.kv_transfer.disaggregation.port_offset import side_channel_port_offset
@@ -1138,18 +1139,11 @@ class MoRIIOConnector(KVConnectorBase):
     def _transfer_mode_from(
         kv_transfer_config: dict, env_mode: str | None = None
     ) -> str:
-        """``"read"`` or ``"write"``: which side posts the RDMA verbs.
-
-        Only the consumer's mode matters: it either pulls with reads or asks
-        for a push, and the producer serves both.
+        """``"read"`` or ``"write"``: which side posts the RDMA verbs
+        (`moriio_common.transfer_mode_from`, which the factory's
+        `moves_draft_window_state` reads too, before any connector exists).
         """
-        if env_mode is None:
-            env_mode = envs.ATOM_MORIIO_MODE
-        mode = env_mode or kv_transfer_config.get("moriio_mode", "read")
-        mode = str(mode).lower()
-        if mode not in ("read", "write"):
-            raise ValueError(f"moriio_mode must be 'read' or 'write', got {mode!r}")
-        return mode
+        return transfer_mode_from(kv_transfer_config, env_mode)
 
     @staticmethod
     def _engine_name_with_dp(engine_name: str, dp_rank: int) -> str:
