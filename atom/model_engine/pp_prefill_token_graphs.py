@@ -122,7 +122,7 @@ class PPPrefillTokenGraphs:
         # The relay's captures write its resident rows, reserved before the
         # warmup (`reserve_relay`): a replay runs no hook, and writes where the
         # recording baked them.
-        relay = getattr(runner, "pp_aux_relay", None)
+        relay = runner.pp_aux_relay
         start = time.time()
         torch.cuda.synchronize()
         reserved = torch.cuda.memory_reserved()

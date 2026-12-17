@@ -13,7 +13,7 @@ from atom.model_engine import blocked_head_walk
 from atom.model_engine import scheduler as scheduler_mod
 from atom.model_engine.blocked_head_walk import BlockedHeadWalk
 from atom.model_engine.scheduler import Scheduler
-from atom.model_engine.sequence import Sequence
+from atom.model_engine.sequence import Sequence, SequenceStatus
 
 
 def _seq(n):
@@ -149,3 +149,108 @@ def test_admission_ends_the_walked_past_window(monkeypatch):
     # The next step's budget fits it whole: admitted, its window ends.
     assert big.id in _scheduled_ids(sched)
     assert big.id not in sched.blocked_heads
+
+
+# ── an offload tier beside the P/D transport: a load parks, then lands ──────
+
+
+def _offload_producer(monkeypatch, max_s=10.0):
+    """A P/D prefill server with an offload tier: every prompt's lookup hits
+    its first block and parks for the load; `land` reports the load done, as
+    the worker's output would. A 40-token step budget, chunked prefill off: a
+    chunk that does not fit the rest of the step waits whole."""
+    from test_scheduler import _OffloadMixinStub
+
+    from atom.kv_transfer.disaggregation import KVConnectorOutput
+
+    monkeypatch.setattr(blocked_head_walk, "MAX_S", max_s)
+    sched = Scheduler(
+        MockConfig(
+            max_num_seqs=8,
+            max_num_batched_tokens=40,
+            num_kvcache_blocks=32,
+            kv_cache_block_size=16,
+            enable_chunked_prefill=False,
+        )
+    )
+    _producer(monkeypatch, sched, True)
+
+    class _Tier(_OffloadMixinStub):
+        _do_load = False
+
+        def get_num_new_matched_tokens(self, seq):
+            return (16, True) if seq.num_tokens > 16 else (0, False)
+
+        def should_park_for_load_after_alloc(self, seq):
+            return seq.num_tokens > 16
+
+        def build_connector_meta(self):
+            return None
+
+        def update_state_after_alloc(self, seq): ...
+
+    sched.kv_connector = _Tier()
+
+    def land(*seqs):
+        for seq in seqs:
+            seq.offload_loaded_tokens = 16
+        sched._update_from_kv_xfer_finished(
+            KVConnectorOutput(finished_loading={seq.id for seq in seqs})
+        )
+
+    return sched, land
+
+
+def _prompt(first, n):
+    return Sequence(list(range(first, first + n)), 16)
+
+
+def _admitted(sched):
+    out = sched.schedule()
+    return [] if out is None else list(out[0].req_ids)
+
+
+def _two_parked(sched):
+    """Two 40-token prompts, each admitted and parked for its 16-token load in
+    a step of its own: back, each has a 24-token chunk, and the second's does
+    not fit what the first leaves of a step (16)."""
+    first, second = _prompt(100, 40), _prompt(200, 40)
+    for seq in (first, second):
+        sched.add(seq)
+        assert _admitted(sched) == []
+        assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    return first, second
+
+
+def test_a_resumed_request_whose_chunk_does_not_fit_is_walked_past(monkeypatch):
+    """Back from its tier load, a request whose next chunk does not fit what is
+    left of the step keeps its place, and a smaller request behind it is
+    admitted in the same step."""
+    sched, land = _offload_producer(monkeypatch)
+    first, second = _two_parked(sched)
+    land(first, second)
+    small = _prompt(500, 8)
+    sched.add(small)
+    assert _admitted(sched) == [first.id, small.id]
+    assert second in sched.waiting and second.id in sched.blocked_heads
+
+
+def test_a_request_parked_for_its_load_starts_a_fresh_window(monkeypatch):
+    """A request walked past and then parked for its load leaves the walk; back
+    after longer than the window, it is walked past again instead of blocking."""
+    now = [100.0]
+    monkeypatch.setattr(scheduler_mod.time, "monotonic", lambda: now[0])
+    sched, land = _offload_producer(monkeypatch, max_s=5.0)
+    first, second = _prompt(100, 40), _prompt(200, 40)
+    sched.add(first)
+    assert _admitted(sched) == []
+    assert sched.blocked_heads.walk_past(second.id, now[0])  # walked past at t=100
+    sched.add(second)
+    assert _admitted(sched) == []  # admitted and parked
+    assert second.id not in sched.blocked_heads
+    now[0] = 200.0  # well past the first walk's 5 s window
+    land(first, second)
+    small = _prompt(500, 8)
+    sched.add(small)
+    assert _admitted(sched) == [first.id, small.id]
+    assert second in sched.waiting

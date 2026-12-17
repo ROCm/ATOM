@@ -4597,9 +4597,9 @@ def pp_aux_relay_resident(config) -> bool:
     from atom.models.registry import records_pp_prefill_token_graphs
 
     return bool(
-        getattr(config, "enforce_eager", False)
+        config.enforce_eager
         and envs.ATOM_PP_PREFILL_TOKEN_GRAPH
-        and getattr(config, "pipeline_parallel_size", 1) > 1
+        and config.pipeline_parallel_size > 1
         and records_pp_prefill_token_graphs(config)
     )
 

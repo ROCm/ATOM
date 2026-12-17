@@ -116,6 +116,27 @@ def test_a_head_capped_at_the_stage_count_never_holds(monkeypatch, pp_size):
         core._pp_head_step()
 
 
+def test_a_held_head_launches_nothing_below_a_raised_cap(monkeypatch):
+    """With an in-flight cap above the stage count (an IPC boundary raises it),
+    a held head asks the scheduler for no step at all: the hold is checked
+    before `schedule()` takes a batch off the queue."""
+    core, _ = head(monkeypatch)  # producer, 4 in flight, 4 stages, 500 queued
+    core.pp_max_inflight = 8
+    assert core._holds_small_launch()
+    core._coalesce_since = None
+
+    def schedule():
+        raise _Launched
+
+    core.scheduler.schedule = schedule
+    core.runner_mgr = MagicMock()
+    core._poll_kv_transfer_progress = lambda: None
+    core._poll_dynamic_chunking_calibration = lambda: None
+    core._collect_pp_completions = lambda poll_ms: None
+    core._pp_head_step()
+    core.runner_mgr.call_func.assert_called_once_with("flush_pp_send", wait_out=True)
+
+
 @pytest.mark.parametrize(
     ("rank", "producer", "coalesces"),
     [(0, True, True), (0, False, False), (1, True, False), (1, False, False)],

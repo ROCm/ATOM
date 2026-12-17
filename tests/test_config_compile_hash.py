@@ -32,6 +32,8 @@ def _hash(**overrides):
         "kv_cache_dtype": "fp8",
         "gpu_memory_utilization": 0.9,
         "speculative_config": None,
+        "enforce_eager": False,
+        "pipeline_parallel_size": 1,
     }
     fields.update(overrides)
     return Config.compute_hash(SimpleNamespace(**fields))

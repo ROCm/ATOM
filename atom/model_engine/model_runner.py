@@ -4632,12 +4632,13 @@ class ModelRunner:
         """Allocate the post-forward stores' pinned staging before serving
         (allocating it synchronizes), where they can occur: PAGE checkpoints
         and a late prompt-end anchor on a P/D producer."""
-        runtime = getattr(self, "state_runtime", None)
-        rebuild = getattr(self.config, "state_rebuild", None)
+        runtime = self.state_runtime
+        rebuild = self.config.state_rebuild
         if (
             runtime is None
             or runtime.checkpoint_spec is None
-            or not getattr(rebuild, "late_anchor_tokens", 0)
+            or rebuild is None
+            or not rebuild.late_anchor_tokens
             or not pd_producer_configured(self.config)
         ):
             return
