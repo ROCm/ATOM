@@ -97,6 +97,12 @@ pub(crate) fn carry<F: Future>(future: F) -> impl Future<Output = F::Output> {
     .instrument(tracing::Span::current())
 }
 
+/// Runs `future` as a sampled request, for tests of the routers that dispatch.
+#[cfg(test)]
+pub(crate) async fn sampled<F: Future>(future: F) -> F::Output {
+    TRACE.scope(RouteTrace::default(), future).await
+}
+
 /// Keeps the request's media count for the selections the planner logs.
 pub(crate) fn record_media_count(media_count: usize) {
     let _ = TRACE.try_with(|trace| trace.media_count.set(media_count));

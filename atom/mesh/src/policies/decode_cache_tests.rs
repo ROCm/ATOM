@@ -232,6 +232,7 @@ fn cost(index: usize, held: usize, rows: usize, kv: usize, admits: bool) -> Rank
         rows,
         kv,
         admits,
+        ctx: 0.0,
     }
 }
 
@@ -263,6 +264,9 @@ const CFG: DpSessionCacheConfig = DpSessionCacheConfig {
     row_tokens: 16_384,
     warm_tokens: 4_096,
     pool_scale: 1.0,
+    ctx_weight: 0.0,
+    ctx_temp_ms: 0.5,
+    ctx_ms_per_mtok: 1.0,
 };
 
 /// `dp_session(true, 4)` placing by a model that is trusted from its first request.
@@ -640,8 +644,16 @@ async fn the_cost_placement_decides_the_parity_trace_as_the_replayed_rule() {
         row_tokens: c.row_tokens,
         warm_tokens: c.warm_tokens,
         pool_scale: c.pool_scale,
+        ..Default::default()
     };
-    for late in [false, true] {
+    // At weight 0 the context term computes nothing: values that would be NaN decide the same.
+    let poisoned = zero_weight_poisoned(cfg, 0.0, f64::NAN);
+    for (late, cfg) in [
+        (false, cfg),
+        (true, cfg),
+        (false, poisoned),
+        (true, poisoned),
+    ] {
         let ranks = ranks(c.ranks, c.seats, c.pool_tokens);
         let model = DecodeCacheModel::new(cfg).without_trust_gate();
         let policy = SessionAffinityPolicy::dp_session(true, c.stay_slack)
@@ -696,7 +708,7 @@ async fn the_cost_placement_decides_the_parity_trace_as_the_replayed_rule() {
         let differ = got.iter().zip(&want).filter(|(g, w)| g != w).count();
         assert_eq!(
             differ, 0,
-            "late {late}: first differs at decision {first:?}"
+            "late {late} {cfg:?}: first differs at decision {first:?}"
         );
     }
 }
@@ -738,4 +750,419 @@ async fn a_170k_prompt_over_16_warm_ranks_is_placed_within_half_a_millisecond() 
     );
     assert!(p99 < 500, "p99 {p99} us");
     assert!(bytes < 64 << 20, "{bytes} bytes");
+}
+
+/// The off trace's digest when the cache model places it (lowest ties, no trust gate), as the
+/// yuhua tip 3cfca9f186 gave it: the context term at weight 0 must decide it as before.
+const CACHE_OFF_TRACE_DIGEST_3CFCA9F186: u64 = 0x66e6_61fd_6f96_c0a4;
+
+/// `CFG` with the context term at `weight` rows per ms.
+fn ctx_cfg(weight: f64) -> DpSessionCacheConfig {
+    DpSessionCacheConfig {
+        ctx_weight: weight,
+        ..CFG
+    }
+}
+
+/// `dp_session(true, 4)` placing by a `cfg` model trusted from its first request.
+fn by_cfg(cfg: DpSessionCacheConfig, late_bind: bool) -> SessionAffinityPolicy {
+    let model = DecodeCacheModel::new(cfg).without_trust_gate();
+    SessionAffinityPolicy::dp_session(true, 4)
+        .with_decode_cache(Arc::new(model), late_bind)
+        .with_lowest_ties()
+}
+
+fn ms(tokens: usize) -> f64 {
+    tokens as f64 / 1e6
+}
+
+#[tokio::test]
+async fn a_zero_context_weight_decides_the_cache_model_off_trace_as_3cfca9f186_did() {
+    use super::super::dp_session_off_trace::off_trace;
+    let (tip, _) = off_trace(&by_content(false)).await;
+    assert_eq!(tip, CACHE_OFF_TRACE_DIGEST_3CFCA9F186, "{tip:#x}");
+    // The weight alone turns the term on: another temperature or slope changes nothing.
+    let other = DpSessionCacheConfig {
+        ctx_temp_ms: 0.05,
+        ctx_ms_per_mtok: 7.0,
+        ..CFG
+    };
+    assert_eq!(off_trace(&by_cfg(other, false)).await.0, tip);
+    assert_ne!(off_trace(&by_cfg(ctx_cfg(200.0), false)).await.0, tip);
+}
+
+#[tokio::test]
+async fn a_warm_session_below_the_mean_context_never_moves_for_context() {
+    use super::super::dp_session_off_trace::Xorshift;
+    let mut rng = Xorshift(0x5EED_0002);
+    for row_tokens in [16_384, 8_192] {
+        let cfg = DpSessionCacheConfig {
+            row_tokens,
+            ..ctx_cfg(200.0)
+        };
+        let (policy, ranks) = (by_cfg(cfg, false), ranks(16, 32, 20_000_000));
+        for draw in 0..60u32 {
+            // Contexts around 3.7M tokens a rank, CV 0.05-0.5; rank 0 takes one below the mean.
+            let cv = 0.05 + rng.below(450) as f64 / 1_000.0;
+            let mut kv: Vec<usize> = (0..16)
+                .map(|_| {
+                    let z = (rng.below(3_401) as f64 - 1_700.0) / 1_000.0;
+                    (3_700_000.0 * (1.0 + cv * z)).max(0.0) as usize
+                })
+                .collect();
+            let mean = kv.iter().sum::<usize>() / kv.len();
+            let below: Vec<usize> = (0..16).filter(|&rank| kv[rank] < mean).collect();
+            let swap = below[rng.below(below.len() as u64) as usize];
+            kv.swap(0, swap);
+            let turn = prompt(100 + draw, 8_192 + rng.below(160_000) as usize);
+            cache_on(&policy, &ranks[0], &turn);
+            let _load: Vec<_> = (0..16).map(|rank| sent(&ranks[rank], kv[rank])).collect();
+            let session = headers(&format!("below-{row_tokens}-{draw}"), None);
+            let (pick, _) = place(&policy, &ranks, &session, &turn).await;
+            assert_eq!(pick, 0, "row_tokens {row_tokens} draw {draw}: {kv:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_warm_session_on_the_top_rank_moves_only_when_the_context_rise_outweighs_its_prefix() {
+    let turn = prompt(3, 32_768);
+    let kv = [3_000_000, 1_000_000];
+    let rises = smooth_max_rises(&kv.map(ms), ms(turn.len()), 0.5);
+    // Moving gives up (top - held) / row_tokens = 2 rows of cached prefix for weight x gap.
+    let even = 2.0 / (rises[0] - rises[1]);
+    for (weight, want) in [(0.9 * even, (0, "hit")), (1.1 * even, (1, "moved"))] {
+        let (policy, ranks) = (by_cfg(ctx_cfg(weight), false), ranks(2, 32, 20_000_000));
+        let session = headers("top", None);
+        assert_eq!(place(&policy, &ranks, &session, &turn).await, (0, "new"));
+        cache_on(&policy, &ranks[0], &turn);
+        let _load = [sent(&ranks[0], kv[0]), sent(&ranks[1], kv[1])];
+        let got = place(&policy, &ranks, &session, &turn).await;
+        assert_eq!(got, want, "weight {weight} (even {even})");
+    }
+}
+
+#[test]
+fn the_context_term_takes_each_decode_instances_smooth_max_alone() {
+    let instance = |base: &'static str| {
+        (0..2).map(move |rank| {
+            let worker = DPAwareWorkerBuilder::new(base, rank, 2)
+                .worker_type(WorkerType::Decode)
+                .build();
+            Arc::new(worker) as Arc<dyn Worker>
+        })
+    };
+    let workers: Vec<_> = (instance("grpc://heavy:8000"))
+        .chain(instance("grpc://light:8000"))
+        .collect();
+    let kv = [4_000_000, 3_900_000, 1_000_000, 900_000];
+    let terms = ctx_terms(&workers, &kv, 20_000, &ctx_cfg(200.0));
+    // The light instance steps at its own busiest rank's pace: its ranks cost as the heavy one's.
+    for (light, heavy) in [(2, 0), (3, 1)] {
+        let gap = (terms[light] - terms[heavy]).abs();
+        assert!(gap <= 1e-9 * terms[heavy], "{terms:?}");
+    }
+    // One smooth max over both instances would call the light instance's busiest rank free.
+    let pooled = smooth_max_rises(&kv.map(ms), ms(20_000), 0.5);
+    assert!(terms[2] > 100.0 * 200.0 * pooled[2], "{terms:?} {pooled:?}");
+}
+
+/// The planner and the late binder hand a decode policy only available ranks (planner.rs
+/// `health_filter`, pair.rs `instance_ranks`): `unavailable` is the rule for one handed anyway.
+#[tokio::test]
+async fn an_avoided_full_or_unavailable_rank_still_sets_the_instance_context_max() {
+    let turn = prompt(4, 32_768);
+    let kv = [2_500_000, 1_500_000, 3_500_000];
+    let weight = 200.0;
+    // Rank 2 is the busiest; without it, rank 0 would look the busiest and a move to rank 1
+    // would be worth its 2 rows of cached prefix.
+    let all = smooth_max_rises(&kv.map(ms), ms(turn.len()), 0.5);
+    let left = smooth_max_rises(&[ms(kv[0]), ms(kv[1])], ms(turn.len()), 0.5);
+    assert!(weight * (all[0] - all[1]) < 2.0, "{all:?}");
+    assert!(weight * (left[0] - left[1]) > 2.0, "{left:?}");
+    for case in ["avoided", "full", "unavailable"] {
+        let (policy, ranks) = (by_cfg(ctx_cfg(weight), false), ranks(3, 32, 20_000_000));
+        let session = headers(case, None);
+        let mut seats = Vec::new();
+        match case {
+            "avoided" => {
+                // The session's rank 2 failed it: it is placed again away from rank 2.
+                let _busy = [sent(&ranks[0], 10), sent(&ranks[1], 10)];
+                assert_eq!(place(&policy, &ranks, &session, &turn).await, (2, "new"));
+                policy.on_dispatch_failed(Some(&session), &ranks[2]);
+            }
+            // Rank 2's last seat goes below: it admits nothing.
+            "full" => seats.extend((1..32).map(|_| sent(&ranks[2], 0))),
+            _ => ranks[2].set_healthy(false),
+        }
+        cache_on(&policy, &ranks[0], &turn);
+        let _load: Vec<_> = (0..3).map(|rank| sent(&ranks[rank], kv[rank])).collect();
+        let (pick, _) = place(&policy, &ranks, &session, &turn).await;
+        assert_eq!(pick, 0, "{case}");
+    }
+}
+
+#[test]
+fn a_huge_prompt_at_the_lowest_temperature_keeps_the_context_term_finite() {
+    let cfg = DpSessionCacheConfig {
+        ctx_temp_ms: 0.05,
+        ..ctx_cfg(200.0)
+    };
+    let workers = ranks(16, 32, 100_000_000);
+    let kv: Vec<usize> = (0..16).map(|rank| 1_000_000 + 400_000 * rank).collect();
+    // d / T = 130: the log-space branch. A rise lies within [0, d].
+    let terms = ctx_terms(&workers, &kv, 6_500_000, &cfg);
+    for term in &terms {
+        assert!(
+            term.is_finite() && (0.0..=200.0 * 6.5).contains(term),
+            "{terms:?}"
+        );
+    }
+    let costs: Vec<RankCost> = (terms.iter().enumerate())
+        .map(|(index, &ctx)| RankCost {
+            ctx,
+            ..cost(index, 0, 1, kv[index], true)
+        })
+        .collect();
+    assert_eq!(cost_pick(&costs, 16_384, false), Some((0, false)));
+    // Both branches meet at d / T = 32, and the log-space one is the direct form.
+    let (values, temp) = ([3.0_f64, 2.9, 2.5, 1.0], 0.5);
+    let total: f64 = values.iter().map(|v| ((v - 3.0) / temp).exp()).sum();
+    for grow in [31.999_999, 32.000_001, 40.0] {
+        let rises = smooth_max_rises(&values, grow * temp, temp);
+        for (value, rise) in values.iter().zip(&rises) {
+            let share = ((value - 3.0) / temp).exp() / total;
+            let direct = temp * (share * f64::exp_m1(grow)).ln_1p();
+            assert!(
+                (rise - direct).abs() <= 1e-9 * direct,
+                "{grow} {value}: {rise} {direct}"
+            );
+        }
+    }
+    // A one-rank instance rises by the whole prompt.
+    assert_eq!(smooth_max_rises(&[2.0], 6.5, 0.05), vec![6.5]);
+}
+
+#[test]
+fn the_context_term_ranks_only_ranks_that_admit_and_keeps_the_overflow() {
+    let with = |rank: RankCost, ctx: f64| RankCost { ctx, ..rank };
+    // A rank without room never wins on context.
+    let full = [
+        with(cost(0, 0, 1, 0, false), 0.0),
+        with(cost(1, 0, 3, 0, true), 100.0),
+    ];
+    assert_eq!(cost_pick(&full, 16_384, true), Some((1, false)));
+    assert!(!ctx_changed(&full, 16_384, 1));
+    // No rank admits: the least cost of all, context included, overflowing.
+    let none = [
+        with(cost(0, 0, 3, 0, false), 0.0),
+        with(cost(1, 0, 2, 0, false), 1.5),
+    ];
+    assert_eq!(cost_pick(&none, 16_384, true), Some((0, true)));
+    assert!(ctx_changed(&none, 16_384, 0));
+}
+
+#[tokio::test]
+async fn the_context_term_leaves_admission_and_the_overflow_branch_as_they_were() {
+    let turn = prompt(6, 5_000);
+    for weight in [0.0, 200.0] {
+        let (policy, ranks) = (by_cfg(ctx_cfg(weight), false), ranks(2, 1, 20_000_000));
+        // Each rank's one seat is taken: none admits.
+        let _load = [sent(&ranks[0], 3_000_000), sent(&ranks[1], 1_000_000)];
+        let got = place(&policy, &ranks, &headers("o", None), &turn).await;
+        assert_eq!(got, (1, "overflow"), "weight {weight}");
+    }
+}
+
+/// Run with `--profile dev-opt -- --ignored`: a debug build's timing says nothing.
+#[tokio::test]
+#[ignore = "timing; run optimized"]
+async fn a_170k_prompt_is_placed_with_the_context_term_within_half_a_millisecond() {
+    let (policy, ranks) = (by_cfg(ctx_cfg(200.0), false), ranks(16, 32, 6_694_816));
+    for (rank, worker) in ranks.iter().enumerate() {
+        for other in 0..40 {
+            cache_on(
+                &policy,
+                worker,
+                &prompt(100 + (rank * 40 + other) as u32, 170_000),
+            );
+        }
+    }
+    let _load: Vec<_> = (0..16)
+        .map(|rank| sent(&ranks[rank], 3_000_000 + 50_000 * rank))
+        .collect();
+    let mut asked = prompt(100 + 5 * 40 + 39, 150_000);
+    asked.extend(prompt(7, 20_000));
+    let mut micros = Vec::new();
+    for at in 0..400 {
+        let session = headers(&format!("bench-{at}"), None);
+        let started = Instant::now();
+        let (pick, _) = place(&policy, &ranks, &session, &asked).await;
+        micros.push(started.elapsed().as_micros());
+        assert_eq!(pick, 5);
+    }
+    micros.sort_unstable();
+    let p99 = micros[micros.len() * 99 / 100];
+    println!("p50 {} us, p99 {p99} us", micros[micros.len() / 2]);
+    assert!(p99 < 500, "p99 {p99} us");
+}
+
+/// `cfg` at context weight -0.0 (off, as 0 is) with a temperature and slope validation refuses:
+/// were the term computed, `(v - top) / 0` and `NaN x kv` would make every context cost NaN.
+fn zero_weight_poisoned(cfg: DpSessionCacheConfig, temp: f64, slope: f64) -> DpSessionCacheConfig {
+    DpSessionCacheConfig {
+        ctx_weight: -0.0,
+        ctx_temp_ms: temp,
+        ctx_ms_per_mtok: slope,
+        ..cfg
+    }
+}
+
+#[tokio::test]
+async fn a_zero_context_weight_computes_no_context_numerics() {
+    use super::super::dp_session_off_trace::off_trace;
+    let poisons = [
+        (0.0, 1.0),
+        (f64::NAN, 1.0),
+        (0.5, f64::NAN),
+        (0.5, f64::INFINITY),
+        (-1.0, -1.0),
+    ];
+    for (temp, slope) in poisons {
+        let cfg = zero_weight_poisoned(CFG, temp, slope);
+        let (digest, _) = off_trace(&by_cfg(cfg, false)).await;
+        assert_eq!(
+            digest, CACHE_OFF_TRACE_DIGEST_3CFCA9F186,
+            "{cfg:?}: {digest:#x}"
+        );
+    }
+    // The same poison under a positive weight reaches the costs: the trace above would see it.
+    let on = DpSessionCacheConfig {
+        ctx_weight: 200.0,
+        ..zero_weight_poisoned(CFG, 0.0, 1.0)
+    };
+    let terms = ctx_terms(&ranks(2, 32, 1_000_000), &[2, 1], 1_000, &on);
+    assert!(terms.iter().any(|term| term.is_nan()), "{terms:?}");
+}
+
+#[test]
+fn the_log_space_rise_keeps_a_rank_whose_weight_underflows() {
+    // v = [0, 1000] ms, d = 1001 ms, T = 0.5: rank 0's weight exp(-2000) is 0 in f64, so
+    // T ln(1 + w x expm1(d / T) / S) would say 0; its rise is T (2 + ln(1 + e^-2)).
+    assert_eq!(f64::exp(-2_000.0), 0.0);
+    let rises = smooth_max_rises(&[0.0, 1_000.0], 1_001.0, 0.5);
+    let want = 0.5 * (2.0 + f64::exp(-2.0).ln_1p());
+    assert!((rises[0] - want).abs() <= 1e-12, "{rises:?}");
+    assert!((rises[0] - 1.063_464).abs() < 5e-7, "{rises:?}");
+    // The busiest rank rises by the whole prompt, less T ln of a share of 1 - e^-2000.
+    assert_eq!(rises[1], 1_001.0);
+}
+
+#[test]
+fn the_context_term_reads_kv_as_the_load_guards_charge_and_release_it() {
+    use super::super::session_affinity::rank_counts;
+    let ranks = ranks(2, 32, 10_000_000);
+    // (rows, kv) at plan time and at the decode leg.
+    let read = |rank: usize| {
+        let worker = ranks[rank].as_ref();
+        (rank_counts(worker, false), rank_counts(worker, true))
+    };
+    // Dispatch charges the whole prompt, unsent: plan time counts it, the decode leg not yet.
+    let mut guard = sent(&ranks[1], 50_000).unsent();
+    assert_eq!(read(1), ((1, 50_000), (0, 0)));
+    // The late binder moves it, still unsent, to rank 0.
+    guard.retarget(ranks[0].clone());
+    assert_eq!(
+        (read(0), read(1)),
+        (((1, 50_000), (0, 0)), ((0, 0), (0, 0)))
+    );
+    // Sent: the decode leg counts it too. Its output never adds.
+    guard.sent();
+    assert_eq!(read(0), ((1, 50_000), (1, 50_000)));
+    // It ends, done or aborted: its guard drops and both counts lose it.
+    drop(guard);
+    assert_eq!(read(0), ((0, 0), (0, 0)));
+    // A failed attempt drops its guard, unsent, before the retry is placed: counted once.
+    drop(sent(&ranks[0], 70_000).unsent());
+    let retry = sent(&ranks[0], 70_000).unsent();
+    assert_eq!(read(0), ((1, 70_000), (0, 0)));
+    drop(retry);
+    assert_eq!((read(0), read(1)), (((0, 0), (0, 0)), ((0, 0), (0, 0))));
+}
+
+#[tokio::test]
+async fn the_request_bound_at_the_decode_leg_counts_its_prompt_once() {
+    let (policy, ranks) = (by_cfg(ctx_cfg(200.0), true), ranks(2, 32, 20_000_000));
+    let tokens = prompt(11, 100_000);
+    let session = headers("once", None);
+    // Rank 0 carries 50K tokens less; equal rows, nothing cached.
+    let _load = [sent(&ranks[0], 2_000_000), sent(&ranks[1], 2_050_000)];
+    assert_eq!(place(&policy, &ranks, &session, &tokens).await, (0, "new"));
+    // Its dispatch charges it on rank 0, unsent; the decode leg adds it as `prompt` alone.
+    let lease = policy.decode_lease(&tokens, &ranks[0]);
+    let mut guard = WorkerLoadGuard::new(ranks[0].clone(), None)
+        .with_kv_tokens(tokens.len())
+        .unsent()
+        .with_lease(lease);
+    let binder = policy.late_binder().unwrap();
+    let pick = binder
+        .rebind(
+            &ranks,
+            &ranks[0],
+            &tokens,
+            Some(&session),
+            guard.lease_mut(),
+        )
+        .await;
+    assert_eq!(pick, Some(0));
+    // Counted twice, rank 0 would read 2.1M tokens and its term would send the request away.
+    let cfg = ctx_cfg(200.0);
+    let once = ctx_terms(&ranks, &[2_000_000, 2_050_000], tokens.len(), &cfg);
+    let twice = ctx_terms(&ranks, &[2_100_000, 2_050_000], tokens.len(), &cfg);
+    assert!(
+        once[0] < once[1] && twice[0] > twice[1],
+        "{once:?} {twice:?}"
+    );
+}
+
+/// mesh_decode_ctx_term_changed_total counts a pick where it binds: under late binding at
+/// the decode leg alone, once; without it at plan time.
+#[tokio::test]
+async fn a_context_term_change_is_counted_once_where_the_pick_binds() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let changed = || {
+        let rendered = handle.render();
+        let count = (rendered.lines())
+            .find_map(|line| line.strip_prefix("mesh_decode_ctx_term_changed_total "));
+        count.map_or(0, |count| count.parse::<u64>().unwrap())
+    };
+    let turn = prompt(13, 32_768);
+    for late_bind in [true, false] {
+        let (policy, ranks) = (by_cfg(ctx_cfg(200.0), late_bind), ranks(2, 32, 20_000_000));
+        // Rank 0 caches the prompt (2 rows' worth) but carries 2M tokens more context:
+        // without the term it would keep the prompt, with it rank 1 is picked.
+        cache_on(&policy, &ranks[0], &turn);
+        let _load = [sent(&ranks[0], 3_000_000), sent(&ranks[1], 1_000_000)];
+        let session = headers(&format!("counted-{late_bind}"), None);
+        let before = changed();
+        let (planned, _) = place(&policy, &ranks, &session, &turn).await;
+        assert_eq!(planned, 1, "late_bind {late_bind}");
+        assert_eq!(
+            changed() - before,
+            u64::from(!late_bind),
+            "plan time, late_bind {late_bind}"
+        );
+        if late_bind {
+            let mut lease = policy.decode_lease(&turn, &ranks[planned]).unwrap();
+            let binder = policy.late_binder().unwrap();
+            let lease = Some(&mut lease);
+            let pick = binder
+                .rebind(&ranks, &ranks[planned], &turn, Some(&session), lease)
+                .await;
+            assert_eq!(pick, Some(1));
+            assert_eq!(changed() - before, 1, "the decode leg");
+        }
+    }
 }

@@ -51,17 +51,19 @@ use futures::{Stream, StreamExt};
 use tokio::sync::oneshot;
 use tracing::{debug, warn};
 
+use super::atom::pair::AtomPairs;
 use super::payload_to_proto::{to_vllm_decode_leg, to_vllm_prefill_leg};
 use super::proto_stream_wrapper::ProtoStream;
 use super::vllm_engine::{is_transport_failure, AbortOnDropStream, VllmEngineClient};
 use super::worker_client_cache::{get_grpc_client_from_worker, GrpcClient};
-use super::atom::pair::AtomPairs;
 use super::{DispatchContext, ProtoErrorRole, ProtoStreamSource};
 use crate::core::placement::backend::vllm::{
     decode_kv_transfer_params, downcast, prefill_kv_transfer_params, VllmAdapter,
 };
 use crate::core::placement::backend::BackendAdapter;
 use crate::core::{Worker, WorkerLoadGuard};
+use crate::observability::metrics::metrics_labels::{WORKER_DECODE, WORKER_PREFILL};
+use crate::observability::route_trace::record_dispatch;
 use crate::routers::prepare::generation_payload::GenerationPayload;
 use crate::routers::token_handle::engine_error::EngineError;
 use crate::routers::token_handle::token_chunk::{FinishReason, TokenChunk};
@@ -384,6 +386,7 @@ pub(crate) async fn dispatch_vllm_mooncake(
         "vLLM Mooncake P/D over gRPC"
     );
 
+    record_dispatch(WORKER_PREFILL, prefill);
     let mut prefill_task = PrefillTask::spawn(
         VllmCall::new(prefill_client, prefill_req),
         prefill.url().to_string(),
@@ -417,6 +420,7 @@ pub(crate) async fn dispatch_vllm_mooncake(
             decode = moved;
         }
     }
+    record_dispatch(WORKER_DECODE, &decode);
     let decode_req =
         to_vllm_decode_leg(payload, &decode_kv_transfer_params(pair), decode.dp_rank());
     if let Some(load) = decode_load {

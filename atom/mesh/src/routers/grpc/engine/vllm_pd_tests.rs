@@ -1279,10 +1279,11 @@ mod late_bind {
         let pw = prefill_worker(p, bport);
         let dw: Vec<Arc<dyn Worker>> = (0..2)
             .map(|rank| {
-                let worker = DPAwareWorkerBuilder::new_with_type(&d.url, rank, 2, WorkerType::Decode)
-                    .connection_mode(ConnectionMode::Grpc { port: None })
-                    .runtime_type(RuntimeType::Vllm)
-                    .build();
+                let worker =
+                    DPAwareWorkerBuilder::new_with_type(&d.url, rank, 2, WorkerType::Decode)
+                        .connection_mode(ConnectionMode::Grpc { port: None })
+                        .runtime_type(RuntimeType::Vllm)
+                        .build();
                 Arc::new(worker) as Arc<dyn Worker>
             })
             .collect();
@@ -1335,7 +1336,9 @@ mod late_bind {
                 headers: None,
             };
             let loads = PlanLoads::reserve(&plan, None).with_decode_kv_tokens(4);
-            let handle = engine.dispatch(&plan, loads, &mut payload(true), ctx).await?;
+            let handle = engine
+                .dispatch(&plan, loads, &mut payload(true), ctx)
+                .await?;
             Ok::<_, EngineError>(collect(handle).await)
         });
         wait_until(|| d.request_count() == 1).await;
@@ -1383,7 +1386,10 @@ mod late_bind {
                     .unwrap(),
             )
             .await;
-            assert!(matches!(items.last(), Some(Ok(TokenChunk::Complete { .. }))));
+            assert!(matches!(
+                items.last(),
+                Some(Ok(TokenChunk::Complete { .. }))
+            ));
             assert_eq!(d.request(0).data_parallel_rank, Some(0), "pull={pull}");
             let offered = if pull { 2 } else { 1 };
             assert_eq!(*binder.offered.lock().unwrap(), [offered]);
@@ -1404,5 +1410,85 @@ mod late_bind {
             .await
             .unwrap();
         assert_eq!(d.request(0).data_parallel_rank, Some(1));
+    }
+
+    /// The route log and mesh_selected_dp_rank_total name the rank each leg is sent to:
+    /// for a decode moved by its late binder, the bound rank, once.
+    #[tokio::test]
+    async fn a_pair_records_the_ranks_its_legs_are_sent_to() {
+        #[derive(Clone, Default)]
+        struct Lines(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+
+        let p = spawn_mock(Behavior::Prefill {
+            delay_ms: 0,
+            finish_reason: "length",
+        })
+        .await;
+        let d = spawn_mock(Behavior::Decode {
+            tokens: vec![1],
+            delay_ms: 0,
+            then_hang: false,
+        })
+        .await;
+        let binder = Arc::new(FixedBinder {
+            pick: Some(1),
+            offered: Mutex::default(),
+        });
+        let (engine, pw, dw) = setup(&p, &d, Some(binder), true).await;
+        let plan = pair(&pw, &dw[0]);
+        crate::observability::route_trace::sampled(async {
+            let handle = dispatch(&engine, &plan, &mut payload(false)).await.unwrap();
+            collect(handle).await;
+        })
+        .await;
+
+        let rendered = handle.render();
+        let counted = |pool: &str, url: &str, rank: &str| {
+            let line = format!(
+                r#"mesh_selected_dp_rank_total{{pool="{pool}",worker="{url}",dp_rank="{rank}"}} "#
+            );
+            rendered
+                .lines()
+                .find_map(|l| l.strip_prefix(line.as_str()))
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            counted("prefill", &p.url, "none").as_deref(),
+            Some("1"),
+            "{rendered}"
+        );
+        assert_eq!(
+            counted("decode", &d.url, "1").as_deref(),
+            Some("1"),
+            "{rendered}"
+        );
+        assert_eq!(counted("decode", &d.url, "0"), None, "{rendered}");
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        let decode_line =
+            regex::Regex::new(r#"Selected worker.*\bpool="decode".*\bdp_rank=(\d+)"#).unwrap();
+        let bound: Vec<_> = (text.lines())
+            .filter_map(|line| decode_line.captures(line))
+            .map(|c| c[1].to_string())
+            .collect();
+        assert_eq!(bound, ["1"], "{text}");
     }
 }

@@ -376,6 +376,34 @@ impl ConfigValidator {
                 reason: "Must be a finite number > 0".to_string(),
             });
         }
+        for (field, value, valid, reason) in [
+            (
+                "dp_session_cache_ctx_weight",
+                cache.ctx_weight,
+                cache.ctx_weight.is_finite() && cache.ctx_weight >= 0.0,
+                "Must be a finite number >= 0",
+            ),
+            (
+                "dp_session_cache_ctx_temp_ms",
+                cache.ctx_temp_ms,
+                (0.05..=10.0).contains(&cache.ctx_temp_ms),
+                "Must be within [0.05, 10] ms",
+            ),
+            (
+                "dp_session_cache_ctx_ms_per_mtok",
+                cache.ctx_ms_per_mtok,
+                cache.ctx_ms_per_mtok.is_finite() && cache.ctx_ms_per_mtok > 0.0,
+                "Must be a finite number > 0",
+            ),
+        ] {
+            if !valid {
+                return Err(ConfigError::InvalidValue {
+                    field: field.to_string(),
+                    value: value.to_string(),
+                    reason: reason.to_string(),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -917,9 +945,39 @@ mod tests {
                 pool_scale: f64::NAN,
                 ..Default::default()
             },
+            DpSessionCacheConfig {
+                ctx_weight: -1.0,
+                ..Default::default()
+            },
+            DpSessionCacheConfig {
+                ctx_weight: f64::NAN,
+                ..Default::default()
+            },
+            DpSessionCacheConfig {
+                ctx_temp_ms: 0.01,
+                ..Default::default()
+            },
+            DpSessionCacheConfig {
+                ctx_temp_ms: 11.0,
+                ..Default::default()
+            },
+            DpSessionCacheConfig {
+                ctx_ms_per_mtok: 0.0,
+                ..Default::default()
+            },
+            DpSessionCacheConfig {
+                ctx_ms_per_mtok: f64::INFINITY,
+                ..Default::default()
+            },
         ] {
             assert!(refused(pd(None, dp(Some(bad), false))).contains("dp_session_cache_"));
         }
+        let ctx = DpSessionCacheConfig {
+            ctx_weight: 200.0,
+            ctx_temp_ms: 0.05,
+            ..Default::default()
+        };
+        pd(None, dp(Some(ctx), true)).validate().unwrap();
     }
 
     #[test]
