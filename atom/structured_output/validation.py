@@ -215,15 +215,24 @@ def strict_parameters(function):
 # An agent sends the same tools with every request, and the meta-schema check
 # costs milliseconds a tool: each distinct tool is checked once.
 _CACHED_SCHEMA_CHARS = 64 * 1024
-# The dialects a client names that read strict parameters the same way; the
-# check below is 2020-12's. OpenAI's zod helpers write draft-07.
-_STRICT_DIALECTS = frozenset(
+# The dialects a client names that read tool parameters the same way; the
+# checks below are 2020-12's. OpenAI's zod helpers write draft-07.
+_SAME_READING_DIALECTS = frozenset(
     {
         "http://json-schema.org/draft-07/schema",
         "https://json-schema.org/draft-07/schema",
         "https://json-schema.org/draft/2020-12/schema",
     }
 )
+
+
+def _without_dialect_tag(parameters: dict) -> dict:
+    """``parameters`` without a ``$schema`` naming a dialect that reads them
+    as 2020-12 does: nothing the checks or the grammar read differs."""
+    dialect = parameters.get("$schema")
+    if isinstance(dialect, str) and dialect.rstrip("#") in _SAME_READING_DIALECTS:
+        return {k: v for k, v in parameters.items() if k != "$schema"}
+    return parameters
 
 
 @lru_cache(maxsize=256)
@@ -237,9 +246,7 @@ def _checked_strict_parameters(name, text):
         parameters = canonical_defs(parameters)
     except ValueError as exc:
         raise ValueError(f"{name}: {exc}") from None
-    dialect = parameters.get("$schema")
-    if isinstance(dialect, str) and dialect.rstrip("#") in _STRICT_DIALECTS:
-        parameters = {k: v for k, v in parameters.items() if k != "$schema"}
+    parameters = _without_dialect_tag(parameters)
     # The grammar constrains each property; a keyword beside them would be
     # checked only after generation, too late for a 400.
     unconstrained = sorted(set(parameters) - _STRICT_ROOT_KEYS)
@@ -740,11 +747,7 @@ def tool_call_grammar_format(
             # the request at decode time, after the client was told it
             # succeeded. They also refuse a keyword in a shape they or the
             # grammar read it in by name.
-            dialect = parameters.get("$schema")
-            if isinstance(dialect, str) and dialect.rstrip("#") in _STRICT_DIALECTS:
-                # zod writes draft-07's tag; nothing the grammar reads differs.
-                parameters = {k: v for k, v in parameters.items() if k != "$schema"}
-            check_schema_safety(parameters)
+            check_schema_safety(_without_dialect_tag(parameters))
         # Where the parameters contradict themselves, hold calls to walle's reading.
         functions = [
             {**f, "parameters": canonical_tool_parameters(f.get("parameters"))}
@@ -836,7 +839,7 @@ async def configure_tool_call_grammar(
             parser_cls,
             tools,
             tool_choice,
-            bool(getattr(channel, "starts_open", False)),
+            channel.starts_open,
         )
         if fmt is None or fmt in _uncompilable_tool_grammars:
             return False
