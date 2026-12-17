@@ -276,6 +276,18 @@ def test_a_landed_load_of_a_successor_forgotten_meanwhile_is_no_evidence():
     assert index.could_serve(4) and policy.take_removes() == []
 
 
+def test_a_retired_successor_stored_again_retires_the_images_waiting_on_it():
+    index, policy = _index(verified_for_s=None)
+    index.note_stored(4)
+    index.note_stored(9)
+    index.on_release("r1", 4, (9,), _shared())  # 4 waits on 9
+    index.on_release("r2", 9, (12,), _shared())
+    index.note_stored(12)
+    assert policy.take_removes() == [9]  # 9 retired; 4 still waits
+    index.note_stored(9)  # 9 stored again: live, a fallback for 4's turn
+    assert not index.could_serve(4) and policy.take_removes() == [4]
+
+
 def test_a_coordinator_record_restored_twice_is_shared():
     c = PagedStateCheckpointCoordinator(
         BlockPool(9),

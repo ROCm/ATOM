@@ -1513,3 +1513,22 @@ def test_the_removal_stats_line_keeps_the_base_cadence(k3_worker, caplog, monkey
         worker._maybe_log_store_stats()
         worker._maybe_log_store_stats()  # within the interval
     assert caplog.text.count("state_images_removed=1") == 1
+
+
+def test_a_step_whose_only_work_is_a_retired_image_reaches_the_worker(
+    cluster, monkeypatch
+):
+    from atom.kv_transfer.disaggregation.types import connector_metadata_has_work
+
+    monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "1")
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
+    try:
+        index = _bind_state(scheduler)
+        index.note_stored(4)
+        index.on_release("r1", 4, (9,), lambda h: False)
+        index.note_stored(9)  # 4 retired: the only pending work
+        meta = scheduler.build_connector_meta()
+        assert meta.state_removes == [4]
+        assert connector_metadata_has_work(meta)
+    finally:
+        scheduler.close()
