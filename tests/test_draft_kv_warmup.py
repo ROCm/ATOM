@@ -19,9 +19,10 @@ def mr():
 
 
 class _Drafter:
-    def __init__(self, captures_aux=True, duplicates=False):
+    def __init__(self, captures_aux=True, duplicates=False, warmable=True):
         self._captures_aux = captures_aux
         self.draft_kv_duplicates_propose = duplicates
+        self.draft_kv_warmable = warmable
         self.calls = []
 
     def compute_draft_kv(self, positions, hidden_states, next_token_ids):
@@ -62,6 +63,11 @@ def test_dspark_consumer_warms(mr, monkeypatch):
             False,
             False,
         ),  # EAGLE: the write is propose's own first step
+        (
+            _Drafter(warmable=False),
+            False,
+            False,
+        ),  # the K3.1 window ring: its write takes the step's staged plan
         (_Drafter(), True, False),  # a PD producer: no decode graphs to serve
         (_Drafter(), False, True),  # TR hybrid: no whole-forward decode graph
     ],

@@ -597,6 +597,13 @@ class Drafter(abc.ABC):
         return False
 
     @property
+    def draft_kv_warmable(self) -> bool:
+        """May the decode-graph capture call `compute_draft_kv` on its dummy
+        rows to warm the write (`ModelRunner._draft_kv_warm_supported`)? No for
+        a writer that takes per-step state the capture does not stage."""
+        return True
+
+    @property
     def context_kv_only(self) -> bool:
         """This producer writes draft context K/V without ever proposing tokens."""
         return (

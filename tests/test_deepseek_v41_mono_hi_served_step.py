@@ -145,6 +145,30 @@ def test_the_context_writer_and_block_tail_are_bound_once_by_the_kv_builder(
     assert p._block_tail.__func__ is cls._ring_block_tail
 
 
+def test_only_the_window_ring_keeps_the_capture_from_warming_its_write(
+    proposer_module,
+):
+    """`draft_kv_warmable`: the decode-graph capture may warm a pool's or a
+    window state ring's context write, not the KDA-slot ring's, whose write
+    takes a plan the capture's dummy rows never stage."""
+    from atom.spec_decode.draft_kv import DraftKvBuilder, DraftRingKvBuilder
+    from atom.spec_decode.draft_window_state import DraftWindowStateBuilder
+
+    cls = proposer_module.DSparkProposer
+    model = SimpleNamespace()
+    for builder in (
+        None,
+        DraftKvBuilder.__new__(DraftKvBuilder),
+        DraftWindowStateBuilder.__new__(DraftWindowStateBuilder),
+    ):
+        p = cls.__new__(cls)
+        p._bind_kv_writers(builder, model)
+        assert p.draft_kv_warmable
+    p = cls.__new__(cls)
+    p._bind_kv_writers(DraftRingKvBuilder.__new__(DraftRingKvBuilder), model)
+    assert not p.draft_kv_warmable
+
+
 def test_building_the_draft_binds_its_kv_writers(monkeypatch, proposer_module):
     """`_build_draft_model` hands the draft KV builder it gets to
     `_bind_kv_writers`: a draft window kept as per-request state gets the
