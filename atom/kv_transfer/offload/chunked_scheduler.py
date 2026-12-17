@@ -622,8 +622,9 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         """One synchronous tier lookup of `seq`'s prompt under lookup id `sid`.
 
         The seam a layout overrides to ask the tier differently (the M3
-        layout's prehashed save sends its cached chunk hashes);
-        the caller owns the pin and memo bookkeeping either way.
+        layout sends the chunk hashes it keeps on the sequence,
+        ``prehashed.py``); the caller owns the pin and memo bookkeeping either
+        way.
         """
         return self._lookup_client.lookup(
             self._lookup_token_ids(seq),

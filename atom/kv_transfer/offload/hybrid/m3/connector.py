@@ -23,15 +23,25 @@ Why not ``hybrid`` (dsv4):
   PAGE + stateful SLOT geometry via ``build_dsv4_profile``. M3 delivers a
   non-empty ``kv_caches`` and has no SLOT state, so dsv4 rejects it.
 
-This variant reuses the model-agnostic dense scheduler / worker lifecycle
-unchanged and swaps only the byte codec: it builds a ``DSV4PageSlotCodec`` from
-``transfer_tensors.block_regions`` (the complete, ordered K / V / scale / index
-region list) with ``slot_regions=()`` / ``num_slots=0`` -- i.e. pure PAGE. The
-DSV4 codec's PAGE path is byte-exact and exposes the same ``BlockByteCodec``
-contract (``bytes_per_block``, ``has_fused_chunk_major_staging``,
-``gpu_to_chunk_major_device_buffer``, ``chunk_major_device_buffer_to_gpu``) that
-:class:`BlockGPUConnector` requires. The model NEVER changes -- the model runner
-already emits complete transfer_tensors; this is a serving-layer wiring only.
+This variant reuses the model-agnostic dense scheduler / worker lifecycle and
+differs from it in two things.
+
+* The byte codec: it builds a ``DSV4PageSlotCodec`` from
+  ``transfer_tensors.block_regions`` (the complete, ordered K / V / scale /
+  index region list) with ``slot_regions=()`` / ``num_slots=0`` -- i.e. pure
+  PAGE. The DSV4 codec's PAGE path is byte-exact and exposes the same
+  ``BlockByteCodec`` contract (``bytes_per_block``,
+  ``has_fused_chunk_major_staging``, ``gpu_to_chunk_major_device_buffer``,
+  ``chunk_major_device_buffer_to_gpu``) that :class:`BlockGPUConnector`
+  requires. The model NEVER changes -- the model runner already emits complete
+  transfer_tensors; this is a serving-layer wiring only.
+* What a lookup and a save ship (``offload/prehashed.py``): the scheduler
+  hashes each prompt's LMCache chunks once, sends the tier lookup as those
+  hashes and each save as the hashes of the chunks it adds, and the worker
+  stores them through LMCache's hash-keyed ``store``. Keys, chunk bounds, the
+  media salt, the producer fence, completion reports and loads are the dense
+  layout's. Where that module finds prehashing unavailable (its
+  ``_prehash_token_database``), lookups and saves are the dense layout's too.
 """
 
 from __future__ import annotations
@@ -64,8 +74,8 @@ class M3OffloadConnector(PrehashedSaveWorkerMixin, DenseOffloadConnector):
     ``register_kv_caches`` differs -- it sources the byte codec from
     ``transfer_tensors.block_regions`` (which include the NSA index cache)
     instead of the per-layer ``KVCacheTensor`` K / V. A save the scheduler
-    shipped as chunk hashes is stored by :class:`PrehashedSaveWorkerMixin`;
-    every other save takes the token path.
+    shipped as chunk hashes goes to LMCache's hash-keyed ``store``
+    (:class:`PrehashedSaveWorkerMixin`); every other save takes the token path.
     """
 
     def register_kv_caches(
@@ -134,11 +144,7 @@ class M3OffloadScheduler(PrehashedSaveSchedulerMixin, DenseOffloadScheduler):
 
     The scheduler operates purely on token counts, block tables, and LMCache
     hit lookups -- no model-specific geometry -- so PAGE-only M3 needs no
-    scheduler changes. It also hashes each prompt's chunk chain once and ships
-    saves as chunk hashes (:class:`PrehashedSaveSchedulerMixin`), falling back
-    to the dense scheduler's token saves where that is not possible.
+    scheduler policy of its own. :class:`PrehashedSaveSchedulerMixin` changes
+    what its lookups and saves ship: each prompt's chunk hashes, computed once,
+    instead of its tokens.
     """
-
-    def __init__(self, config) -> None:
-        super().__init__(config)
-        self._init_prehashed_save()
