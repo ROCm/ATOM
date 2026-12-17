@@ -29,6 +29,10 @@ policy:
   max_total_sequence_length: 512
   train_micro_batch_size: 4
 
+critic:
+  enabled: true
+  allow_log_prob_values: true
+
 cluster:
   num_nodes: 1
   gpus_per_node: 8
