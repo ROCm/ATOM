@@ -330,9 +330,9 @@ def _decode(
 ) -> Any:
     """The image in its own mode, as the media loader returns one, unless it
     is scaled: color conversion comes later (``over_white``, or Kimi-K3's
-    processor), which may use the alpha channel. A side longer than ``side`` is scaled down to it, keeping the
-    aspect ratio; the image holds at most ``side`` squared pixels, the most
-    it held when such a side was refused."""
+    processor), which may use the alpha channel. A side longer than ``side``
+    is scaled down to it, keeping the aspect ratio; the image holds at most
+    ``side`` squared pixels, the most it held when such a side was refused."""
     from PIL import Image
 
     from atom.multimodal.media.image import over_white, transparent
@@ -366,26 +366,27 @@ def _decode(
     if max(image.size) > fit:
         # Pillow resizes no 16-bit mode, and `1` and `P` only by dropping
         # rows: a scanned page's thin lines would vanish. A transparent color
-        # (a palette's, an 8-bit gray or bilevel key) becomes alpha first: scaled, the
-        # key would no longer match the pixels it marked. An RGB key, which no
-        # processor applies (Kimi-K3, HF), is dropped instead, and so is a
-        # 16-bit one: only Kimi-K3 applies it, to values clipped to 8 bits.
+        # (a palette's, an 8-bit gray or bilevel key, and a 16-bit gray one
+        # for Kimi-K3, the one processor that applies it) becomes alpha first:
+        # scaled, the key would no longer match the pixels it marked. An RGB
+        # key, which no processor applies (Kimi-K3, HF), is dropped instead,
+        # and so is a 16-bit one for a processor that drops the alpha.
         if not keep_alpha and transparent(image):
             # The processor drops the alpha: scale what it reads unscaled
             # (over_white decides on the source; premultiplied scaling turns
             # a kept color to ink under thin rules, and can leave a color
             # under a pixel it makes fully transparent).
             image = over_white(image)
-        elif "transparency" in image.info and image.mode in ("1", "L", "P"):
+        elif "transparency" in image.info and (
+            image.mode in ("1", "L", "P") or (keep_alpha and image.mode == "I;16")
+        ):
             image = image.convert("RGBA")
         if image.mode in ("1", "P") or image.mode.startswith("I;16"):
             image = image.convert({"1": "L", "P": "RGB"}.get(image.mode, "I"))
         # Alpha scales premultiplied, as a processor compositing it after its
         # own resize reads it (Kimi-K3, over a chessboard).
         image.thumbnail((fit, fit))
-        # A color key (RGB, 16-bit) no longer marks the pixels it did.
-        # shortcut: Kimi-K3 loses a scaled 16-bit page's key; send keyed
-        # 16-bit images through RGBA if one shows up.
+        # A color key left (RGB, 16-bit) no longer marks the pixels it did.
         image.info.pop("transparency", None)
     return image
 
