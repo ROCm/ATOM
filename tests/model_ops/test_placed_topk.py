@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""CPU checks of where `PlacedTopk` takes a layer's routing (aiter's top-k
-writing the EPLB physical slots) and what it hands aiter. The kernel itself:
+"""CPU checks of where `PlacedTopk` takes a layer's routing (aiter's
+`topk_gating_placed` writing the EPLB physical slots), what it hands aiter,
+and that the V4.1 MoE installs it and its forward takes it. The kernel itself:
 aiter's op_tests/test_moe_topk_gating.py; the in-ATOM bit-for-bit check
 against `topk_gating` + `_eplb_route`: tests/gpu/model_ops/test_placed_topk.py."""
 
 import sys
-from dataclasses import dataclass
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -22,45 +23,47 @@ def fr_modules():
             module=load("atom.model_ops.deepseek_v41.fused_route"),
             moe=load("atom.model_ops.moe"),
             eplb=load("atom.model_ops.eplb"),
+            v41=load("atom.models.deepseek_v41.moe"),
         )
 
 
-@dataclass(frozen=True)
-class _Placement:
-    dispatch: torch.Tensor
-    replica_count: torch.Tensor
-    replicas: torch.Tensor
-    load: torch.Tensor | None = None
-    record_on: torch.Tensor | None = None
-    dp_size: int = 1
-    dp_rank: int = 0
+class _OnGpu(torch.Tensor):
+    """Router logits on the CPU that report `is_cuda`, as a GPU step's do."""
+
+    @property
+    def is_cuda(self):
+        return True
+
+
+def _logits(rows, experts=384):
+    return torch.zeros(rows, experts, dtype=torch.bfloat16).as_subclass(_OnGpu)
 
 
 class _FakeAiter:
-    """aiter's placed `sqrtsoftplus_topk`, recording its calls."""
+    """aiter's `topk_gating_placed` / `topk_gating_placed_supported`, recording
+    their calls."""
 
-    def __init__(self, topk_ok=True, placement_ok=True):
-        self.topk_ok, self.placement_ok, self.calls = topk_ok, placement_ok, []
+    def __init__(self):
+        self.ok, self.asked, self.calls = True, [], []
 
-    def entries(self):
-        def supported(*args):
-            return self.topk_ok
+    def supported(self, *args, **kwargs):
+        self.asked.append((args, kwargs))
+        return self.ok
 
-        def placement_supported(placement, logits):
-            return self.placement_ok
-
-        def topk(w, i, logits, bias, renorm, scale, nvr, placement):
-            self.calls.append((logits, bias, renorm, scale, nvr, placement))
-            w.fill_(0.5)
-            i.fill_(7)
-
-        return _Placement, placement_supported, supported, topk
+    def placed(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        weights, ids = args[:2]
+        weights.fill_(0.5)
+        ids.fill_(7)
 
 
 @pytest.fixture
 def fake_aiter(fr_modules, monkeypatch):
     fake = _FakeAiter()
-    monkeypatch.setattr(fr_modules.module, "_aiter_placement", fake.entries)
+    module = fr_modules.module
+    monkeypatch.setattr(module, "topk_gating_placed_supported", fake.supported)
+    monkeypatch.setattr(module, "topk_gating_placed", fake.placed)
+    monkeypatch.setattr(module, "_is_gfx950", lambda: True)
     return fake
 
 
@@ -78,24 +81,28 @@ def _layout(**overrides):
     return layout
 
 
+def _routing(moe, **overrides):
+    """A V4.1 main-model routed-expert layer's routing fields, with redundant
+    EPLB experts and the shared expert out of the routed call (DEP4,
+    MegaMoE)."""
+    fields = {
+        "quant_method": object.__new__(moe.Mxfp4MoEMethod),
+        "expert_layout": _layout(),
+        "scoring_func": "sqrtsoftplus",
+        "renormalize": True,
+        "use_grouped_topk": False,
+        "balance_router_logits": None,
+        "apply_router_weight_on_input": False,
+        "top_k": 6,
+        "num_fused_shared_experts": 0,
+        "layer_id": 5,
+    }
+    fields.update(overrides)
+    return fields
+
+
 def _layer(moe, **overrides):
-    """A V4.1 main-model routed-expert layer with redundant EPLB experts, the
-    shared expert out of the routed call (DEP4, MegaMoE)."""
-    layer = SimpleNamespace(
-        quant_method=object.__new__(moe.Mxfp4MoEMethod),
-        expert_layout=_layout(),
-        scoring_func="sqrtsoftplus",
-        renormalize=True,
-        use_grouped_topk=False,
-        balance_router_logits=None,
-        apply_router_weight_on_input=False,
-        top_k=6,
-        num_fused_shared_experts=0,
-        layer_id=5,
-    )
-    for name, value in overrides.items():
-        setattr(layer, name, value)
-    return layer
+    return SimpleNamespace(**_routing(moe, **overrides))
 
 
 def _tables(eplb, record=True, flag=True, num_logical=384, recording=True):
@@ -143,8 +150,6 @@ def test_the_draft_shape_is_taken(fr_modules, fake_aiter):
         ({"use_grouped_topk": True}, "no grouped top-k"),
         ({"balance_router_logits": object()}, "no balance logits"),
         ({"apply_router_weight_on_input": True}, "no router weight on input"),
-        ({"top_k": 8}, "aiter shape"),
-        ({"expert_layout": _layout(num_routed=256)}, "aiter shape"),
         ({"quant_method": object()}, "mxfp4 method"),
     ],
 )
@@ -154,10 +159,13 @@ def test_refuses(fr_modules, fake_aiter, overrides, reason):
     assert fr_modules.module.PlacedTopk.for_layer(layer, torch.zeros(384), 1.0) is None
 
 
-def test_refuses_without_aiter_placement(fr_modules, monkeypatch):
-    monkeypatch.setattr(fr_modules.module, "_aiter_placement", lambda: None)
+def test_other_gpus_never_install_it(fr_modules, fake_aiter, monkeypatch):
+    """Decided when the layer is built: on another arch no layer asks it a
+    step."""
+    monkeypatch.setattr(fr_modules.module, "_is_gfx950", lambda: False)
     layer = _layer(fr_modules.moe)
-    assert fr_modules.module.PlacedTopk.unsupported_reason(layer) == "aiter placement"
+    assert fr_modules.module.PlacedTopk.unsupported_reason(layer) == "gfx950"
+    assert fr_modules.module.PlacedTopk.for_layer(layer, torch.zeros(384), 1.0) is None
 
 
 def test_owner_without_a_bias_keeps_the_usual_path(fr_modules, fake_aiter):
@@ -167,13 +175,20 @@ def test_owner_without_a_bias_keeps_the_usual_path(fr_modules, fake_aiter):
     )
 
 
-def _route(fr_modules, monkeypatch, tables, applies=None, dp=(4, 2)):
+def _serve(fr_modules, monkeypatch, tables, dp=(4, 2)):
+    """EPLB's tables and replica spread, and the pass's real-row count, as
+    `PlacedTopk` reads them for a step."""
     eplb = fr_modules.eplb
     monkeypatch.setattr(eplb, "eplb_route_tables", lambda layer, device: tables)
     monkeypatch.setattr(eplb, "_replica_spread", lambda gathered=False: dp)
     fc = sys.modules["atom.utils.forward_context"]
     nvr = torch.tensor([3], dtype=torch.int32)
     monkeypatch.setattr(fc, "pass_scheduled_tokens_gpu", lambda rows: nvr)
+    return nvr
+
+
+def _route(fr_modules, monkeypatch, tables, applies=None, dp=(4, 2)):
+    nvr = _serve(fr_modules, monkeypatch, tables, dp)
     route = fr_modules.module.PlacedTopk(
         _layer(fr_modules.moe), torch.zeros(384), 2.5, applies=applies
     )
@@ -183,63 +198,71 @@ def _route(fr_modules, monkeypatch, tables, applies=None, dp=(4, 2)):
 def test_places_with_the_layers_tables(fr_modules, fake_aiter, monkeypatch):
     tables = _tables(fr_modules.eplb)
     route, nvr = _route(fr_modules, monkeypatch, tables)
-    logits = torch.zeros(5, 384, dtype=torch.bfloat16)
+    logits = _logits(5)
     w, i = route(logits)
     assert w.shape == i.shape == (5, 6)
     assert w.dtype == torch.float32 and i.dtype == torch.int32
     assert i.unique().tolist() == [7]
-    (call,) = fake_aiter.calls
-    got_logits, _bias, renorm, scale, got_nvr, p = call
-    assert got_logits is logits and renorm is True and scale == 2.5
-    assert got_nvr is nvr
+    # aiter is asked about the very call it then runs.
+    ((args, kwargs),) = fake_aiter.calls
+    (asked,) = fake_aiter.asked
+    assert all(a is b for a, b in zip(asked[0], args)) and asked[1] == kwargs
+    got_w, got_i, got_logits, bias, dispatch, cnt, l2p = args
+    assert got_w is w and got_i is i and got_logits is logits
+    assert bias is route.bias
     # The live tables themselves (fixed addresses: graphs follow a rebalance).
-    assert p.dispatch is tables.dispatch and p.replicas is tables.l2p
-    assert p.replica_count is tables.cnt and p.load is tables.load
-    assert p.record_on is tables.record_on
-    assert (p.dp_size, p.dp_rank) == (4, 2)
+    assert dispatch is tables.dispatch and l2p is tables.l2p and cnt is tables.cnt
+    assert kwargs["load"] is tables.load
+    assert kwargs["record_on"] is tables.record_on
+    assert (kwargs["dp_size"], kwargs["dp_rank"]) == (4, 2)
+    assert kwargs["need_renorm"] is True
+    assert kwargs["routed_scaling_factor"] == 2.5
+    assert kwargs["score_func"] == "sqrtsoftplus"
+    assert kwargs["num_valid_rows"] is nvr
 
 
 def test_no_record_buffer_places_only(fr_modules, fake_aiter, monkeypatch):
     route, _ = _route(fr_modules, monkeypatch, _tables(fr_modules.eplb, record=False))
-    route(torch.zeros(2, 384, dtype=torch.bfloat16))
-    p = fake_aiter.calls[0][-1]
-    assert p.load is None and p.record_on is None
+    route(_logits(2))
+    kwargs = fake_aiter.calls[0][1]
+    assert kwargs["load"] is None and kwargs["record_on"] is None
 
 
 def test_a_buffer_without_a_flag_always_records(fr_modules, fake_aiter, monkeypatch):
     tables = _tables(fr_modules.eplb, flag=False)
     route, _ = _route(fr_modules, monkeypatch, tables)
-    route(torch.zeros(2, 384, dtype=torch.bfloat16))
-    route(torch.zeros(2, 384, dtype=torch.bfloat16))
-    first, second = (c[-1].record_on for c in fake_aiter.calls)
+    route(_logits(2))
+    route(_logits(2))
+    first, second = (c[1]["record_on"] for c in fake_aiter.calls)
     assert first.tolist() == [1] and first is second  # one tensor, kept
 
 
 def test_steps_it_does_not_take(fr_modules, fake_aiter, monkeypatch):
     # EPLB does not place the layer (yet): the usual path.
     route, _ = _route(fr_modules, monkeypatch, None)
-    assert route(torch.zeros(2, 384, dtype=torch.bfloat16)) is None
+    assert route(_logits(2)) is None
     # Not the owner's plain routing this step (image rows).
     route, _ = _route(
         fr_modules, monkeypatch, _tables(fr_modules.eplb), applies=lambda: False
     )
-    assert route(torch.zeros(2, 384, dtype=torch.bfloat16)) is None
-    # Other logits.
+    assert route(_logits(2)) is None
+    # Other logits: another expert count, not 2-D, no rows, not on the GPU.
     route, _ = _route(fr_modules, monkeypatch, _tables(fr_modules.eplb))
-    assert route(torch.zeros(2, 256, dtype=torch.bfloat16)) is None
-    assert route(torch.zeros(384, dtype=torch.bfloat16)) is None
+    assert route(_logits(2, 256)) is None
+    assert route(torch.zeros(384, dtype=torch.bfloat16).as_subclass(_OnGpu)) is None
+    assert route(_logits(0)) is None
+    assert route(torch.zeros(2, 384, dtype=torch.bfloat16)) is None
     # Tables of another expert count.
     route, _ = _route(
         fr_modules, monkeypatch, _tables(fr_modules.eplb, num_logical=385)
     )
-    assert route(torch.zeros(2, 384, dtype=torch.bfloat16)) is None
-    # aiter refuses the call or the placement.
+    assert route(_logits(2)) is None
+    assert fake_aiter.asked == []
+    # aiter refuses the call: asked, not run.
     route, _ = _route(fr_modules, monkeypatch, _tables(fr_modules.eplb))
-    fake_aiter.topk_ok = False
-    assert route(torch.zeros(2, 384, dtype=torch.bfloat16)) is None
-    fake_aiter.topk_ok, fake_aiter.placement_ok = True, False
-    assert route(torch.zeros(2, 384, dtype=torch.bfloat16)) is None
-    assert fake_aiter.calls == []
+    fake_aiter.ok = False
+    assert route(_logits(2)) is None
+    assert len(fake_aiter.asked) == 1 and fake_aiter.calls == []
 
 
 def test_first_route(fr_modules):
@@ -267,15 +290,180 @@ def test_first_route(fr_modules):
 
 @pytest.mark.parametrize(
     "record, recording, widest",
-    [(True, True, 768), (True, False, 1024), (False, True, 1024)],
+    [(True, True, 512), (True, False, 1024), (False, True, 1024)],
 )
 def test_row_caps(fr_modules, fake_aiter, monkeypatch, record, recording, widest):
     """A step that may record: up to PLACED_RECORD_MAX_ROWS (its per-slot
     atomics queue on hot experts); nothing to record (EPLB frozen, or no
     buffer): up to PLACED_MAX_ROWS."""
     module = fr_modules.module
-    assert (module.PLACED_RECORD_MAX_ROWS, module.PLACED_MAX_ROWS) == (768, 1024)
+    assert (module.PLACED_RECORD_MAX_ROWS, module.PLACED_MAX_ROWS) == (512, 1024)
     tables = _tables(fr_modules.eplb, record=record, recording=recording)
     route, _ = _route(fr_modules, monkeypatch, tables)
-    assert route(torch.zeros(widest, 384, dtype=torch.bfloat16)) is not None
-    assert route(torch.zeros(widest + 1, 384, dtype=torch.bfloat16)) is None
+    assert route(_logits(1)) is not None
+    assert route(_logits(widest)) is not None
+    assert route(_logits(widest + 1)) is None
+
+
+# The V4.1 MoE: its constructor installs the routes, FusedMoE's forward takes
+# them.
+
+ROWS = 200  # past FusedRoute's MAX_ROWS, within PLACED_RECORD_MAX_ROWS
+
+
+def _experts(fr_modules, monkeypatch, num_redundant):
+    """A V4.1 layer's FusedMoE whose real forward_impl / _route / _run_experts
+    run; its quant method (an Mxfp4MoEMethod) records what reaches it."""
+    moe = fr_modules.moe
+    # FusedMoE is exposed through the repository's lazy plugin-mode decorator.
+    layer = object.__new__(moe.FusedMoE.__mro__[1])
+    torch.nn.Module.__init__(layer)
+    method = object.__new__(moe.Mxfp4MoEMethod)
+    method.routed_rows_wire = None
+    method.select_experts = MagicMock(
+        return_value=(torch.rand(ROWS, 6), torch.zeros(ROWS, 6, dtype=torch.int32))
+    )
+    method.place_experts = MagicMock(
+        side_effect=lambda layer, w, ids, gathered: (w, ids)
+    )
+    method.apply = MagicMock(side_effect=lambda **kw: torch.zeros(kw["x"].shape[0], 8))
+    routing = _routing(
+        moe,
+        quant_method=method,
+        expert_layout=_layout(
+            num_redundant=num_redundant,
+            num_routed_physical=384 + num_redundant,
+            num_fused_shared_experts=0,
+        ),
+    )
+    # FusedMoE reads it off its layout.
+    del routing["num_fused_shared_experts"]
+    values = {
+        **routing,
+        "custom_routing_function": None,
+        "_comm_fused_moe": None,
+        "sp_mega_moe": None,
+        "reduce_results": False,
+        "moe_parallel_config": SimpleNamespace(
+            dp_size=1,
+            tp_size=1,
+            ep_size=1,
+            pcp_merge=False,
+            dp_logical_ratio=1,
+            use_all2all_kernels=True,
+        ),
+        "global_num_experts": 384,
+        "expert_map": None,
+        "activation": None,
+        "prefix": "experts",
+    }
+    for name, value in values.items():
+        setattr(layer, name, value)
+    context = SimpleNamespace(
+        is_dummy_run=False,
+        pcp_split=False,
+        scheduled_tokens_gpu=None,
+        running_tokens_are_unified=True,
+    )
+    monkeypatch.setattr(
+        moe, "get_forward_context", lambda: SimpleNamespace(context=context)
+    )
+    monkeypatch.setattr(moe, "pass_scheduled_tokens_gpu", lambda rows: None)
+    monkeypatch.setattr(moe, "get_dp_group", lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr(
+        moe,
+        "get_current_atom_config",
+        lambda: SimpleNamespace(enable_dp_attention=False),
+    )
+    monkeypatch.setattr(moe, "pcp_all_reduce", lambda output: output)
+    return layer, method
+
+
+def _v41_moe(fr_modules, monkeypatch, experts):
+    """`atom.models.deepseek_v41.moe.MoE`'s own constructor, over a V4 one
+    that only builds the fields it reads (the gate's bias, the experts)."""
+    v41 = fr_modules.v41
+
+    def v4_init(self, layer_id, args, prefix="", alt_stream=None, *, enable_eplb=True):
+        torch.nn.Module.__init__(self)
+        self.routed_scaling_factor = args.route_scale
+        self.gate = torch.nn.Module()
+        self.gate.e_score_correction_bias = torch.nn.Parameter(
+            torch.zeros(args.n_routed_experts), requires_grad=False
+        )
+        self.experts = experts
+        self._fuse_shared_into_routed = True
+
+    monkeypatch.setattr(v41.V4MoE, "__init__", v4_init)
+    monkeypatch.setattr(
+        v41,
+        "DeepseekV4Args",
+        SimpleNamespace(
+            from_hf_config=lambda config: SimpleNamespace(
+                n_routed_experts=384, route_scale=2.5
+            )
+        ),
+    )
+    # A text-only step: the owner's plain routing.
+    monkeypatch.setattr(
+        v41,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata=SimpleNamespace(image_mask=None)),
+    )
+    return v41.MoE(SimpleNamespace(fp4ptpc=False), 3, quant_config=None)
+
+
+@pytest.mark.parametrize(
+    "num_redundant", [8, 0], ids=["redundant_experts", "past_fused_route_rows"]
+)
+def test_v41_moe_forward_takes_placed_topk(
+    fr_modules, fake_aiter, monkeypatch, num_redundant
+):
+    """Redundant experts: FusedRoute is not built and PlacedTopk is the
+    layer's route. None: FusedRoute is asked first and refuses a step past
+    its rows, PlacedTopk takes it. Either way the experts get aiter's
+    physical ids as they are: no `select_experts`, no `place_experts`."""
+    module = fr_modules.module
+    monkeypatch.setattr(module, "_HAS_TRITON", True)
+    monkeypatch.setattr(module, "_is_gfx9", lambda: True)
+    experts, method = _experts(fr_modules, monkeypatch, num_redundant)
+    v41_moe = _v41_moe(fr_modules, monkeypatch, experts)
+    _serve(fr_modules, monkeypatch, _tables(fr_modules.eplb))
+
+    installed = experts.fused_route
+    if num_redundant:
+        assert isinstance(installed, module.PlacedTopk)
+    else:
+        fused, placed = installed.routes
+        assert isinstance(fused, module.FusedRoute)
+        assert isinstance(placed, module.PlacedTopk)
+        installed = placed
+    assert installed.layer is experts and installed.routed_scale == 2.5
+    assert installed.bias is v41_moe.gate.e_score_correction_bias
+
+    logits = _logits(ROWS)
+    experts.forward_impl(torch.randn(ROWS, 8), logits)
+
+    ((args, _kwargs),) = fake_aiter.calls
+    weights, ids, got_logits = args[:3]
+    assert got_logits is logits
+    method.select_experts.assert_not_called()
+    method.place_experts.assert_not_called()
+    applied = method.apply.call_args.kwargs
+    assert applied["topk_weights"] is weights
+    assert applied["topk_ids"] is ids
+
+
+def test_v41_moe_off_gfx950_keeps_the_usual_path(fr_modules, fake_aiter, monkeypatch):
+    """Off gfx950 no layer gets PlacedTopk: with redundant experts the layer
+    has no fused route, and its forward selects and places as before."""
+    monkeypatch.setattr(fr_modules.module, "_is_gfx950", lambda: False)
+    experts, method = _experts(fr_modules, monkeypatch, 8)
+    _v41_moe(fr_modules, monkeypatch, experts)
+    assert experts.fused_route is None
+
+    experts.forward_impl(torch.randn(ROWS, 8), _logits(ROWS))
+
+    assert fake_aiter.asked == [] and fake_aiter.calls == []
+    method.select_experts.assert_called_once()
+    method.place_experts.assert_called_once()

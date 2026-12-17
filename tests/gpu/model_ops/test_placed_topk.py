@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""`PlacedTopk` (aiter's `sqrtsoftplus_topk` writing the EPLB physical slots)
+"""`PlacedTopk` (aiter's `topk_gating_placed` writing the EPLB physical slots)
 against the two launches it replaces -- aiter `topk_gating`, then
 `eplb._eplb_route_kernel` -- bit for bit: ids, weights and expert-load counts,
 with redundant experts (some forced remote, spread over their replicas), pad
@@ -12,14 +12,11 @@ from types import SimpleNamespace
 import aiter
 import pytest
 import torch
+from aiter.ops.topk import topk_gating_placed_supported
 
 from atom.model_ops import eplb
 from atom.model_ops.deepseek_v41 import fused_route
 from atom.utils import forward_context
-
-pytest.importorskip("aiter.ops.flydsl.sqrtsoftplus_topk")
-if fused_route._aiter_placement() is None:
-    pytest.skip("aiter without the placed sqrtsoftplus_topk", allow_module_level=True)
 
 pytestmark = pytest.mark.arch("gfx950")
 
@@ -83,22 +80,73 @@ def _reference(logits, bias, num_valid, tables, top_k, dp):
     ids = torch.empty(rows, top_k, dtype=torch.int32, device="cuda")
     weights = torch.empty(rows, top_k, dtype=torch.float32, device="cuda")
     aiter.topk_gating(
-        weights, ids, logits, bias, True, SCALE, score_func="sqrtsoftplus",
+        weights,
+        ids,
+        logits,
+        bias,
+        True,
+        SCALE,
+        score_func="sqrtsoftplus",
         num_valid_rows=num_valid,
-    )  # fmt: skip
+    )
     phys = torch.empty_like(ids)
     record = tables.load is not None
     load = torch.zeros_like(tables.load) if record else None
     numel = ids.numel()
     eplb._eplb_route_kernel[((numel + 255) // 256,)](
-        ids, None, phys, None, tables.dispatch, tables.l2p, tables.cnt, load,
-        tables.num_logical, tables.id_delta, tables.num_physical,
-        tables.num_replicas, numel, 0, 0.0, *dp, tables.record_on,
-        BLOCK=256, TOP_K=top_k, NUM_SHARED=0, MAP=True, RECORD=record,
+        ids,
+        None,
+        phys,
+        None,
+        tables.dispatch,
+        tables.l2p,
+        tables.cnt,
+        load,
+        tables.num_logical,
+        tables.id_delta,
+        tables.num_physical,
+        tables.num_replicas,
+        numel,
+        0,
+        0.0,
+        *dp,
+        tables.record_on,
+        BLOCK=256,
+        TOP_K=top_k,
+        NUM_SHARED=0,
+        MAP=True,
+        RECORD=record,
         NUM_BINS=1 << tables.num_physical.bit_length() if record else 1,
         RECORD_GATED=record,
-    )  # fmt: skip
+    )
     return weights, phys, load
+
+
+@pytest.fixture(autouse=True)
+def placed_topk_on_this_gpu():
+    """After the arch marker: this gfx950's stack must take V4.1's placed
+    top-k (aiter's `topk_gating_placed`, ROCm/aiter#9826) for both its shapes,
+    the record on; a stack without it fails here, nothing skips."""
+    assert fused_route._is_gfx950()
+    for experts, top_k in ((384, 6), (128, 3)):
+        tables = _tables(experts, 8, 2, 0, True, True)
+        logits = torch.zeros(1, experts, dtype=torch.bfloat16, device="cuda")
+        assert topk_gating_placed_supported(
+            torch.empty(1, top_k, dtype=torch.float32, device="cuda"),
+            torch.empty(1, top_k, dtype=torch.int32, device="cuda"),
+            logits,
+            torch.zeros(experts, device="cuda"),
+            tables.dispatch,
+            tables.cnt,
+            tables.l2p,
+            load=tables.load,
+            record_on=tables.record_on,
+            dp_size=EP,
+            dp_rank=0,
+            need_renorm=True,
+            routed_scaling_factor=SCALE,
+            score_func="sqrtsoftplus",
+        ), f"aiter refuses the placed top-k for {experts} experts top-{top_k}"
 
 
 CASES = [
@@ -107,6 +155,7 @@ CASES = [
     (7, 2, "across"),
     (100, 0, None),
     (100, 9, "nan"),
+    (512, 3, None),
     (600, 0, "lane"),
     (600, 41, None),
     (1024, 0, "across"),
@@ -164,7 +213,9 @@ def test_routes_match_the_separate_launches(
 
 
 def test_a_captured_graph_follows_the_record_flag(monkeypatch):
-    rows, experts, top_k = 600, 384, 6
+    """Recording on, off, on again: the counts stop and resume, the routes
+    stay the same."""
+    rows, experts, top_k = fused_route.PLACED_RECORD_MAX_ROWS, 384, 6
     tables = _tables(experts, 8, 2, 1, True, True)
     monkeypatch.setattr(eplb, "eplb_route_tables", lambda *_: tables)
     monkeypatch.setattr(eplb, "_replica_spread", lambda gathered=False: (EP, 1))
@@ -172,23 +223,24 @@ def test_a_captured_graph_follows_the_record_flag(monkeypatch):
     logits = (torch.randn(rows, experts, device="cuda") * 2).to(torch.bfloat16)
     bias = torch.zeros(experts, device="cuda")
     route = fused_route.PlacedTopk(_layer(experts, top_k), bias, SCALE)
-    route(logits)  # build outside the capture
+    w_ref, ids_ref = (t.clone() for t in route(logits))  # build outside the capture
     torch.cuda.synchronize()
     tables.load.zero_()
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
-        _w, _ids = route(logits)
-    g.replay()
-    torch.cuda.synchronize()
-    assert int(tables.load.sum()) == rows * top_k
-    tables.record_on.fill_(0)
-    g.replay()
-    torch.cuda.synchronize()
-    assert int(tables.load.sum()) == rows * top_k
-    tables.record_on.fill_(1)
-    g.replay()
-    torch.cuda.synchronize()
-    assert int(tables.load.sum()) == 2 * rows * top_k
+        w, ids = route(logits)
+    counts = []
+    for value in (1, 0, 1):
+        tables.record_on.fill_(value)
+        w.zero_()
+        ids.fill_(-2)
+        g.replay()
+        torch.cuda.synchronize()
+        counts.append(int(tables.load.sum()))
+        assert torch.equal(ids, ids_ref)
+        assert torch.equal(w.view(torch.int32), w_ref.view(torch.int32))
+    per_pass = rows * top_k
+    assert counts == [per_pass, per_pass, 2 * per_pass]
 
 
 def test_wider_steps_keep_the_separate_launches(monkeypatch):

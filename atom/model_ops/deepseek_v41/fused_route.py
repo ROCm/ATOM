@@ -33,9 +33,9 @@ the rows before the experts.
 """
 
 from collections.abc import Callable
-from functools import cache
 
 import torch
+from aiter.ops.topk import topk_gating_placed, topk_gating_placed_supported
 
 try:
     import triton
@@ -177,6 +177,12 @@ def _is_gfx9() -> bool:
     from aiter.jit.utils.chip_info import get_gfx
 
     return get_gfx().startswith("gfx9")
+
+
+def _is_gfx950() -> bool:
+    from aiter.jit.utils.chip_info import get_gfx
+
+    return get_gfx() == "gfx950"
 
 
 def unsupported_reason(layer) -> str | None:
@@ -339,36 +345,40 @@ class FusedRoute:
 # learns: MI355X, 384 experts, 392 slots, us a layer against the separate
 # launches (whose record histograms a block first):
 #
-#   rows                  100   400   600  1024
-#   one launch, record   3.39  4.90  5.83  7.53
+#   rows                  100   400   600  1024  4096  16384
+#   one launch, record   3.39  4.90  5.83  7.53 20.98  78.23
 #   one launch, frozen   2.85  3.02  3.16  3.22
-#   separate launches    5.88  6.17  6.37  7.04
+#   separate launches    5.88  6.17  6.37  7.04 12.14  36.09
 #
-# So a step that may record takes the one launch up to PLACED_RECORD_MAX_ROWS
-# (the widest decode graph of a 128-sequence, 5-token-draft batch), and a step
-# with nothing to record (EPLB frozen, or no record buffer) up to
-# PLACED_MAX_ROWS. The choice reads the monitor's host state when the step is
-# launched or captured: a graph captured while EPLB still learns keeps the
-# separate launches for its 769-1024 rows (correct, both paths read the record
-# flag on device, only not the cheaper one once frozen).
+# So a step that may record takes the one launch up to PLACED_RECORD_MAX_ROWS,
+# short of where recording makes it the slower one (about 850 rows here; the
+# atomics queue longer the hotter the experts): from 513 to about 850 rows a
+# learning step gives up to ~0.5 us a layer (600 rows: 5.83 against 6.37) for
+# that margin. A step with nothing to record (EPLB frozen, or no record buffer)
+# takes it up to PLACED_MAX_ROWS. The choice reads the monitor's host state when
+# the step is launched or captured: a graph captured while EPLB still learns
+# keeps the separate launches for its 513-1024 rows (correct, both paths read
+# the record flag on device, only not the cheaper one once frozen). Both paths
+# write the same ids, weights and counts, so the caps move only time.
 PLACED_MAX_ROWS = 1024
-PLACED_RECORD_MAX_ROWS = 768
+PLACED_RECORD_MAX_ROWS = 512
 
 
 class PlacedTopk:
     """`layer`'s routes for a step where EPLB places the layer, by aiter's
-    `sqrtsoftplus_topk` with the layer's placement (`ExpertPlacement`): one
-    launch that selects the logical experts, as `topk_gating` does, and writes
-    their physical slots and records their load, as `eplb._eplb_route` does
-    after it -- the same ids, weights and counts, without the second launch.
+    `topk_gating_placed` with the layer's placement tables: one launch that
+    selects the logical experts, as `topk_gating` does, and writes their
+    physical slots and records their load, as `eplb._eplb_route` does after
+    it -- the same ids, weights and counts, without the second launch.
 
     For the steps `FusedRoute` does not take (more than its `MAX_ROWS` rows,
     redundant experts) where the layer's routing is plain: sqrtsoftplus with a
     selection bias, renormalized top-k, no shared expert in the routed call and
-    nothing to widen (`to_dispatch_space` the identity), aiter's shapes (384
-    experts top-6, 128 top-3) on gfx950. `__call__` returns None for a step it
-    does not take: EPLB does not place the layer (yet), the rows are not
-    aiter's kernel's, or the owner's routing is not plain this step."""
+    nothing to widen (`to_dispatch_space` the identity), on gfx950. `__call__`
+    returns None for a step it does not take: EPLB does not place the layer
+    (yet), the rows are not taken (none, past the caps above, or a call aiter's
+    `topk_gating_placed_supported` refuses), or the owner's routing is not plain
+    this step."""
 
     def __init__(
         self,
@@ -388,12 +398,12 @@ class PlacedTopk:
     @staticmethod
     def unsupported_reason(layer) -> str | None:
         """Why `layer`'s routing is not the one `PlacedTopk` takes, or None.
-        Static: the layer's configuration only."""
+        Static: the layer's configuration and the GPU, so a layer it can never
+        take is not asked every step."""
         from atom.model_ops.moe import Mxfp4MoEMethod
 
         layout = layer.expert_layout
         checks = (
-            ("aiter placement", lambda: _aiter_placement() is not None),
             # `Mxfp4MoEMethod.place_experts`: the EPLB map and record, then
             # `to_dispatch_space`, the identity without a dispatch remap.
             ("mxfp4 method", lambda: isinstance(layer.quant_method, Mxfp4MoEMethod)),
@@ -411,11 +421,9 @@ class PlacedTopk:
                 "no router weight on input",
                 lambda: not layer.apply_router_weight_on_input,
             ),
-            (
-                "aiter shape",
-                lambda: (int(layout.num_routed), int(layer.top_k))
-                in ((384, 6), (128, 3)),
-            ),
+            # aiter's FlyDSL top-k is gfx950's; the call's own shapes and
+            # operands are `topk_gating_placed_supported`'s.
+            ("gfx950", _is_gfx950),
         )
         for name, ok in checks:
             if not ok():
@@ -436,104 +444,70 @@ class PlacedTopk:
             return None
         return cls(layer, bias, routed_scaling_factor, applies)
 
-    def _placement(self, tables, device):
-        ExpertPlacement = _aiter_placement()[0]
-        from atom.model_ops.eplb import _replica_spread
-
-        record_on = tables.record_on
-        if tables.load is not None and record_on is None:
-            # Tables without a record flag record whenever they have a buffer.
-            if self._always_on is None or self._always_on.device != device:
-                self._always_on = torch.ones(1, dtype=torch.int32, device=device)
-            record_on = self._always_on
-        dp_size, dp_rank = _replica_spread(False)
-        return ExpertPlacement(
-            dispatch=tables.dispatch,
-            replica_count=tables.cnt,
-            replicas=tables.l2p,
-            load=tables.load,
-            record_on=record_on if tables.load is not None else None,
-            dp_size=int(dp_size),
-            dp_rank=int(dp_rank),
-        )
+    def _record_flag(self, tables, device) -> torch.Tensor | None:
+        """The flag aiter reads before it records, or None with no buffer.
+        Tables without a record flag record whenever they have a buffer."""
+        if tables.load is None:
+            return None
+        if tables.record_on is not None:
+            return tables.record_on
+        if self._always_on is None or self._always_on.device != device:
+            self._always_on = torch.ones(1, dtype=torch.int32, device=device)
+        return self._always_on
 
     def __call__(
         self, router_logits: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """`(weights, ids)` on the physical experts, or None for a step it does
         not take."""
-        if self.applies is not None and not self.applies():
-            return None
         if (
             router_logits.dim() != 2
+            or not 1 <= router_logits.shape[0] <= PLACED_MAX_ROWS
             or router_logits.shape[1] != self.num_experts
-            or router_logits.shape[0] > PLACED_MAX_ROWS
+            or not router_logits.is_cuda
+            or (self.applies is not None and not self.applies())
         ):
             return None
-        from atom.model_ops.eplb import eplb_route_tables
+        from atom.model_ops.eplb import _replica_spread, eplb_route_tables
         from atom.utils.forward_context import pass_scheduled_tokens_gpu
 
+        rows = router_logits.shape[0]
         device = router_logits.device
         tables = eplb_route_tables(self.layer, device)
         if tables is None or tables.num_logical != self.num_experts:
             return None
-        records = tables.load is not None and tables.recording
-        if records and router_logits.shape[0] > PLACED_RECORD_MAX_ROWS:
-            return None
-        _, placement_supported, topk_supported, sqrtsoftplus_topk = _aiter_placement()
-        rows = router_logits.shape[0]
-        ids = torch.empty((rows, self.top_k), dtype=torch.int32, device=device)
-        weights = torch.empty((rows, self.top_k), dtype=torch.float32, device=device)
-        num_valid = pass_scheduled_tokens_gpu(rows)
-        placement = self._placement(tables, device)
-        if not (
-            topk_supported(
-                weights,
-                ids,
-                router_logits,
-                self.bias,
-                True,
-                self.routed_scale,
-                "sqrtsoftplus",
-                0,
-                num_valid,
-            )
-            and placement_supported(placement, router_logits)
+        if (
+            tables.load is not None
+            and tables.recording
+            and rows > PLACED_RECORD_MAX_ROWS
         ):
             return None
-        sqrtsoftplus_topk(
+        ids = torch.empty((rows, self.top_k), dtype=torch.int32, device=device)
+        weights = torch.empty((rows, self.top_k), dtype=torch.float32, device=device)
+        dp_size, dp_rank = _replica_spread(False)
+        args = (
             weights,
             ids,
             router_logits,
             self.bias,
-            True,
-            self.routed_scale,
-            num_valid,
-            placement,
+            tables.dispatch,
+            tables.cnt,
+            tables.l2p,
         )
+        kwargs = {
+            "load": tables.load,
+            "record_on": self._record_flag(tables, device),
+            "dp_size": int(dp_size),
+            "dp_rank": int(dp_rank),
+            "need_renorm": True,
+            "routed_scaling_factor": self.routed_scale,
+            "score_func": "sqrtsoftplus",
+            "num_valid_rows": pass_scheduled_tokens_gpu(rows),
+        }
+        if not topk_gating_placed_supported(*args, **kwargs):
+            return None
+        topk_gating_placed(*args, **kwargs)
         return weights, ids
-
-
-@cache
-def _aiter_placement():
-    """aiter's placed `sqrtsoftplus_topk` (`ExpertPlacement`,
-    `expert_placement_supported`, `sqrtsoftplus_topk_supported`,
-    `sqrtsoftplus_topk`), or None where the installed aiter has none."""
-    try:
-        from aiter.ops.flydsl.sqrtsoftplus_topk import (
-            ExpertPlacement,
-            expert_placement_supported,
-            sqrtsoftplus_topk,
-            sqrtsoftplus_topk_supported,
-        )
-    except ImportError:
-        return None
-    return (
-        ExpertPlacement,
-        expert_placement_supported,
-        sqrtsoftplus_topk_supported,
-        sqrtsoftplus_topk,
-    )
 
 
 def first_route(*routes):

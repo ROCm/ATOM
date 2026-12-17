@@ -12,7 +12,6 @@ import torch
 from conftest import atom_config_double
 
 from atom.config import use_custom_atom_config
-from atom.model_ops.deepseek_v41.fused_route import FusedRoute, PlacedTopk
 
 from .reference import load_reference
 
@@ -99,6 +98,7 @@ def unallocated_moe(monkeypatch, engine_config):
     from torch import nn
 
     from atom.config import get_hf_config
+    from atom.model_ops.deepseek_v41.fused_route import FusedRoute, PlacedTopk
     from atom.models.deepseek_v4 import MoE as V4MoE
     from atom.models.deepseek_v41 import dspark, model, multimodal
 
