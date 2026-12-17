@@ -8,7 +8,7 @@ Eager Triton types a Python float argument FP32. Inside a compiled model,
 Inductor launches a user Triton kernel with its float arguments typed FP64, so
 ``var + eps`` promotes the rest of the normalization to FP64: about one BF16
 value in 1e5 rounds differently and the kernel runs FP64 math
-(``tests/model_ops/test_triton_norm_eps_fp32.py`` shows both on a GPU). A cast
+(``tests/gpu/model_ops/test_triton_norm_eps_fp32.py`` shows both on a GPU). A cast
 at the top of the kernel keeps both launchers on the same FP32 math; a
 ``tl.constexpr`` epsilon is baked in and needs none. This test reads the
 sources only (no GPU, no Triton), so a new kernel without the cast fails here.

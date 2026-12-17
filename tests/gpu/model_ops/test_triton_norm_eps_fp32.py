@@ -18,17 +18,11 @@ torch 2.11).
 
 import pytest
 import torch
-from aiter_stub import atom_without_aiter
+
+from atom.model_ops import gemma_rmsnorm_mxfp8 as gemma
+from atom.model_ops import layernorm
 
 EPS = 1e-6
-
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-
-
-@pytest.fixture(scope="module")
-def layernorm():
-    with atom_without_aiter() as load:
-        yield load("atom.model_ops.layernorm")
 
 
 def _same_bytes(got, want):
@@ -38,9 +32,7 @@ def _same_bytes(got, want):
 @pytest.mark.parametrize("add_unit_offset", [False, True])
 @pytest.mark.parametrize("head_dim", [128, 512])
 @pytest.mark.parametrize("tokens", [1, 2048])
-def test_compiled_qk_norm_writes_the_eager_bytes(
-    layernorm, tokens, head_dim, add_unit_offset
-):
+def test_compiled_qk_norm_writes_the_eager_bytes(tokens, head_dim, add_unit_offset):
     torch.manual_seed(tokens + head_dim)
     q = torch.randn(tokens, 16, head_dim, device="cuda").bfloat16()
     k = torch.randn(tokens, 2, head_dim, device="cuda").bfloat16()
@@ -83,8 +75,6 @@ def _bytes(t):
 def test_compiled_gemma_rmsnorm_mxfp8_writes_the_eager_bytes(rows, with_residual):
     """MiniMax-M3.1's add + Gemma RMSNorm + MXFP8 quant, which a compiled
     decoder layer launches directly where no all-reduce runs (TP 1)."""
-    gemma = pytest.importorskip("atom.model_ops.gemma_rmsnorm_mxfp8")
-
     torch.manual_seed(rows)
     x = (torch.randn(rows, 6144, device="cuda") * 3).bfloat16()
     residual = torch.randn(rows, 6144, device="cuda").bfloat16()
