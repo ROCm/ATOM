@@ -100,24 +100,24 @@ def test_vllm_v41_dp_ep_enables_dp_attention(
         plugin_config = load_mod("atom.plugin.config")
         bridge = load_mod("atom.plugin.vllm.deepseek_v41_bridge")
 
-    class _FakeConfig:
-        def __init__(self, **kwargs):
-            self.__dict__.update(kwargs)
+        class _FakeConfig:
+            def __init__(self, **kwargs):
+                self.__dict__.update(kwargs)
 
-    class _FakeCompilationConfig:
-        def __init__(self, **kwargs):
-            self.__dict__.update(kwargs)
+        class _FakeCompilationConfig:
+            def __init__(self, **kwargs):
+                self.__dict__.update(kwargs)
 
-    fake_atom_config = types.ModuleType("atom.config")
-    fake_atom_config.Config = _FakeConfig
-    fake_atom_config.CompilationConfig = _FakeCompilationConfig
-    monkeypatch.setitem(sys.modules, "atom.config", fake_atom_config)
-    monkeypatch.setattr(bridge, "is_deepseek_v41_vllm_config", lambda _cfg: v41)
-    monkeypatch.setattr(bridge, "v41_kv_cache_dtype", lambda _cfg: "fp8")
+        fake_atom_config = types.ModuleType("atom.config")
+        fake_atom_config.Config = _FakeConfig
+        fake_atom_config.CompilationConfig = _FakeCompilationConfig
+        monkeypatch.setitem(sys.modules, "atom.config", fake_atom_config)
+        monkeypatch.setattr(bridge, "is_deepseek_v41_vllm_config", lambda _cfg: v41)
+        monkeypatch.setattr(bridge, "v41_kv_cache_dtype", lambda _cfg: "fp8")
 
-    cfg = plugin_config._generate_atom_config_from_vllm_config(
-        _vllm_cfg(tp_size=tp_size, dp_size=dp_size, enable_ep=enable_ep)
-    )
+        cfg = plugin_config._generate_atom_config_from_vllm_config(
+            _vllm_cfg(tp_size=tp_size, dp_size=dp_size, enable_ep=enable_ep)
+        )
     assert cfg.enable_dp_attention is expected
 
 
