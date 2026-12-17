@@ -24,8 +24,6 @@ the engines do to the weights (fusing, permuting, sharding), and then cached.
   trainer and the rollout share GPUs. Startup refuses a run with sleep mode on.
 - BF16 weights. vLLM's online `fp8_per_block` quantization is supported (vLLM quantizes
   the BF16 tensors the plan delivers); other quantizations are rejected.
-  `fp8_per_block` needs the rollout on a different node from the trainer; the same-node
-  (xgmi) reader has no checkpoint loader, and startup refuses that layout.
 - The plan file is read by path on every rank, so for now `plan_cache_dir` must be on a
   filesystem all nodes share. Building a plan runs probe processes and needs a node
   with a visible GPU.

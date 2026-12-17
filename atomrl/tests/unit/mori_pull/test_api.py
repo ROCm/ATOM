@@ -3,7 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 """``WeightSink``: the constructor's ``verify`` is the default of ``sync``; a staged
-checkpoint plan needs the cross-node reader."""
+checkpoint plan needs the node reader."""
 
 from types import SimpleNamespace
 
@@ -66,9 +66,9 @@ def test_sync_argument_overrides_the_constructors_verify():
     assert sink._reader.verify is False
 
 
-def test_staged_checkpoint_plan_is_refused_on_the_same_node_reader():
+def test_staged_checkpoint_plan_is_refused_without_the_node_reader():
     sink = WeightSink(
         _Side(), [], plan=SimpleNamespace(meta={"staged_checkpoint": {"w": {}}})
     )
-    with pytest.raises(NotImplementedError, match="cross-node"):
+    with pytest.raises(ValueError, match="node=True"):
         sink.prepare()

@@ -126,11 +126,9 @@ class WeightSink:
                 )
 
         if self._plan.meta.get("staged_checkpoint") and not self._node:
-            raise NotImplementedError(
-                "a plan into checkpoint tensors (online fp8_per_block) needs the "
-                "cross-node reader; the same-node (xgmi) reader writes into live "
-                "parameters and has no checkpoint loader. Put the rollout on a node "
-                "other than the trainer's, or serve BF16 weights"
+            raise ValueError(
+                "a plan into checkpoint tensors (online fp8_per_block) needs node=True: "
+                "only the node reader stages them for the engine's loader"
             )
         params = dict(self._side.write_targets())
         place = self._side.placement()

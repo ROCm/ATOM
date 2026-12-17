@@ -88,6 +88,7 @@ def assign(
     replica_hosts: list[list[str]],
     job: str,
     replica_ips: list[list[str]] | None = None,
+    node_reader: bool = False,
 ) -> list[dict]:
     """Per replica: transport, the cross-node node groups, and per rank of the
     replica (``ranks[i]``) its address and node group.
@@ -98,14 +99,19 @@ def assign(
     machine; otherwise over RDMA, each rank sharing staging with the other RDMA
     ranks of its machine, whichever replica they belong to, and reading the trainer
     ranks on that machine (``local_trainers``; ``groups_local`` per group) over XGMI.
-    The XGMI replicas' ranks form one relay group (``XgmiRelay``).
+    The XGMI replicas' ranks form one relay group (``XgmiRelay``). ``node_reader``
+    gives every replica the node reader, which reads trainer ranks on its own machine
+    over XGMI too: a plan into checkpoint tensors needs it, as only that reader stages
+    them for the engine's loader.
     """
     trainers = set(trainer_hosts)
     ips = replica_ips or replica_hosts
     if len({len(h) for h in replica_hosts}) > 1:
         raise ValueError("weight sync needs equal-size rollout replicas")
     size = len(replica_hosts[0]) if replica_hosts else 0
-    cross = [len(trainers) != 1 or set(h) != trainers for h in replica_hosts]
+    cross = [
+        node_reader or len(trainers) != 1 or set(h) != trainers for h in replica_hosts
+    ]
     local = [r * size + i for r, c in enumerate(cross) if not c for i in range(size)]
     by_node: dict[str, list[int]] = {}
     for r, (c, hs) in enumerate(zip(cross, replica_hosts)):
@@ -199,20 +205,14 @@ class Session:
             )
         size = sizes.pop()
         n_src, n_dst = len(trainer_nodes), size * self.n_replicas
+        plan = Plan.load(self.plan_path)
         topo = assign(
             [n["name"] for n in trainer_nodes],
             [[x["name"] for x in n] for n in nodes],
             uuid4().hex[:12],
             replica_ips=[[x["ip"] for x in n] for n in nodes],
+            node_reader=bool(plan.meta.get("staged_checkpoint")),
         )
-        plan = Plan.load(self.plan_path)
-        same_node = [i for i, t in enumerate(topo) if t["transport"] == "xgmi"]
-        if plan.meta.get("staged_checkpoint") and same_node:
-            raise NotImplementedError(
-                f"rollout replicas {same_node} share a node with the trainer, and a plan "
-                "into checkpoint tensors (online fp8_per_block) has no same-node (xgmi) "
-                "reader. Put the rollout on other nodes, or serve BF16 weights"
-            )
 
         exports = await self.dispatcher.trainers(
             "init_source",
