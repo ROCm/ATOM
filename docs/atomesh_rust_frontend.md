@@ -237,6 +237,8 @@ every endpoint, GSM8K, and a concurrency sweep.
   not.
 * `/v1/completions` requires `model` in the body, as the mesh's typed
   request does.
+* `ATOM_FIXED_SAMPLING_PARAMS` is not applied: the mesh serves the sampling
+  parameters the OpenAI server would refuse.
 * DeepSeek V3.2 / V4 render a history tool call's arguments as the JSON
   string their checkpoints' encoders take, on both sides: ATOM's adapter for
   these encoders (`preserve_tool_call_arguments`) hands them over undecoded.

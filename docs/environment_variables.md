@@ -426,6 +426,12 @@ that ever changes, so a fusion left inert by an unrecognised layout says so.
 |----------|------|---------|-------------|
 | **ATOM_TOOL_CALL_GRAMMAR** | bool | 0 (false) | `1`: on a chat request that declares tools and sets no `response_format`, hold each tool call to its tool's schema when the tool parser declares a grammar for its format (Kimi-K3: a call cannot close before its required arguments). Needs ATOM's structured-output backend (llguidance and RE2, in the base install). Where it cannot apply -- backend unavailable (e.g. the vLLM image's older llguidance), P/D, relaxed MTP, custom stop strings, speculative logprobs, a schema that fails the structured-output safety checks, or a grammar that fails to prepare -- the output stays unconstrained. Off by default: every constrained request computes a CPU token mask per decode position. |
 
+## API sampling
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| **ATOM_FIXED_SAMPLING_PARAMS** | bool | 0 (false) | `1`: Chat Completions answers 400 for a sampling parameter the client sets outside the Kimi API's fixed contract (`serving_chat.FIXED_SAMPLING`): `temperature` outside [0, 1], `top_p` other than 0.95, a nonzero `presence_penalty` or `frequency_penalty`, `n` other than 1. A parameter left out is not checked. Responses, Messages and the atomesh Rust frontend do not apply it. Off by default: other deployments keep OpenAI's ranges. |
+
 ## API image input
 
 | Variable | Type | Default | Description |
