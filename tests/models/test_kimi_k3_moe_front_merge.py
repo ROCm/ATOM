@@ -65,7 +65,7 @@ def make_block(modules, monkeypatch):
         value = F.linear(x.double(), weight.double(), bias).to(otype or x.dtype)
         return value if out is None else out.copy_(value)
 
-    def situ(x, beta, linear_beta, quant=False):
+    def situ(x, beta, linear_beta, quant=False, e8m0_scale=False):
         seen["gate_up"] = x
         gate, up = x.chunk(2, dim=-1)
         return gate - up, None
