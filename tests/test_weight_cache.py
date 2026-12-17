@@ -1961,10 +1961,21 @@ def _config(session=_SESSION):
     )
 
 
-def _from_cache(client, config=None):
+def _from_cache(client, config=None, model_class=None):
     return client.load_from_cache(
-        config or _config(), _Model, torch.device("cpu"), rank=0
+        config or _config(), model_class or _Model, torch.device("cpu"), rank=0
     )
+
+
+class _MoEModel(_Model):
+    """A model with an MoE layer EPLB places, known by its id."""
+
+    moe_layer = 3
+
+    def __init__(self, config):
+        super().__init__(config)
+        self.moe = nn.Module()
+        self.moe.layer_id = self.moe_layer
 
 
 class _Conn:
@@ -1979,14 +1990,11 @@ class _Conn:
 def loop(client, monkeypatch):
     """One rank's client with the daemon replaced: ``reasons`` is why this
     rank cannot use the weights of its launch's daemon (`_config`)."""
-    calls = SimpleNamespace(
-        reasons=[], stopped=0, built={}, conns=[], eplb=[], draft_eplb=[]
-    )
+    calls = SimpleNamespace(reasons=[], stopped=0, built={}, conns=[], eplb=[])
     # EPLB, as a load from the daemon tells it: what it was told.
     told = SimpleNamespace(
         add_eplb_move_listener=lambda *listener: calls.eplb.append(listener),
         set_eplb_start_placement=calls.eplb.append,
-        set_eplb_draft_start_placement=calls.draft_eplb.append,
     )
     monkeypatch.setitem(sys.modules, "atom.model_ops.eplb", told)
     payload = {
@@ -2042,12 +2050,14 @@ def loop(client, monkeypatch):
 
 
 def test_a_rank_maps_the_weights_of_the_launchs_daemon(loop, client):
-    # Its Config says where the launch before left a layer's experts.
-    model = _from_cache(client, _config({**_SESSION, "placement": {3: [1, 0]}}))
+    # Its Config says where the launch before left a layer's experts (layer
+    # 43 is no layer of the model: its drafter's, say).
+    config = _config({**_SESSION, "placement": {3: [1, 0], 43: [0, 1]}})
+    model = _from_cache(client, config, _MoEModel)
     assert isinstance(model, _Model) and loop.stopped == 0
     # EPLB is told before its runtime starts: to tell the daemon, on the
     # connection the model came over, where it moves the experts of the model
-    # as loaded; and the placement to start from.
+    # as loaded; and the placement its layers start from.
     (moving, moved), start = loop.eplb
     experts = moving.__self__
     assert moved.__self__ is experts and experts._sock is loop.conns[-1]
@@ -2073,11 +2083,23 @@ class _Drafter:
         self.attached = (target, loaded)
 
 
+class _MoEDraftModel(_MoEModel):
+    moe_layer = 43
+
+
+class _MoEDrafter(_Drafter):
+    def __init__(self, config):
+        self.model = _MoEDraftModel(config)
+
+
 def test_drafter_comes_from_the_daemon_the_model_came_from(loop, client, monkeypatch):
-    monkeypatch.setattr(client, "construct_drafter", lambda c, d, r: _Drafter(c))
+    monkeypatch.setattr(client, "construct_drafter", lambda c, d, r: _MoEDrafter(c))
     cpu = torch.device("cpu")
-    config = _config()
-    target = _from_cache(client, config)
+    config = _config({**_SESSION, "placement": {3: [1, 0], 43: [0, 1]}})
+    target = _from_cache(client, config, _MoEModel)
+    # Until the drafter is mapped from the daemon, only the model's layers
+    # start where the daemon has them.
+    assert loop.eplb[1] == {3: [1, 0]}
     drafter = client.load_drafter_from_cache(config, cpu, None, target, rank=0)
     assert drafter.attached == (target, {"mtp.0.w"})
     # The one the daemon holds: a `load` writes it too.
@@ -2089,7 +2111,7 @@ def test_drafter_comes_from_the_daemon_the_model_came_from(loop, client, monkeyp
     monkeypatch.setattr(client, "_send", lambda sock, said: sent.append(said))
     moving({43: drafter.model})
     assert sent == [{"moving": {43: client.DRAFT_PLACE}}]
-    assert loop.draft_eplb == [loop.eplb[1]]
+    assert loop.eplb[2:] == [{3: [1, 0], 43: [0, 1]}]
     # A module the daemon does not hold (a drafter read from disk) is not told.
     sent.clear()
     moving({44: torch.nn.Linear(1, 1)})

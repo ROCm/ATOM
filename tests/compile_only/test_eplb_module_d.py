@@ -188,7 +188,7 @@ def test_collect_expert_weights_uses_quant_method_views():
 
     layer = SimpleNamespace(quant_method=_BackendAwareQuantMethod())
     manager = object.__new__(eplb.EPLBManager)
-    manager.live_metadata = SimpleNamespace(num_local_physical_experts=2)
+    manager.target = SimpleNamespace(meta=SimpleNamespace(num_local_physical_experts=2))
 
     assert manager._collect_expert_weight_tensors(layer) == [live_weight]
 
@@ -200,7 +200,7 @@ def test_collect_expert_weights_rejects_bad_backend_view_shape():
 
     layer = SimpleNamespace(quant_method=_BadQuantMethod())
     manager = object.__new__(eplb.EPLBManager)
-    manager.live_metadata = SimpleNamespace(num_local_physical_experts=2)
+    manager.target = SimpleNamespace(meta=SimpleNamespace(num_local_physical_experts=2))
 
     with pytest.raises(RuntimeError, match="expert-major"):
         manager._collect_expert_weight_tensors(layer)

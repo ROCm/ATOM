@@ -84,12 +84,22 @@ class _Experts:
         # Where the launch before left the experts: {layer id: physical ->
         # logical}. A layer not in it is as a load leaves it.
         self.placement = {int(layer): row for layer, row in placement.items()}
+        # Where EPLB starts the layers mapped here from: the model's rows (a
+        # drafter's join once it is mapped too, `follow_drafter`; one read
+        # from disk starts as a load leaves it).
+        self.start = self._rows_of(model)
+
+    def _rows_of(self, module: nn.Module) -> dict:
+        ids = {getattr(m, "layer_id", None) for m in module.modules()}
+        return {i: row for i, row in self.placement.items() if i in ids}
 
     def follow_drafter(self, drafter: nn.Module) -> None:
         """The daemon's drafter is mapped here too: its modules are known by
-        their place under DRAFT_PLACE, as the daemon names them."""
+        their place under DRAFT_PLACE, as the daemon names them, and its
+        layers start where the daemon has them."""
         for name, m in drafter.named_modules():
             self._places[id(m)] = f"{DRAFT_PLACE}.{name}" if name else DRAFT_PLACE
+        self.start.update(self._rows_of(drafter))
 
     def _tell(self, what: str, layers: dict, **more) -> None:
         # Only modules mapped from the daemon: a drafter read from disk here
@@ -125,7 +135,7 @@ def _follow_experts(sock: socket.socket, model: nn.Module, placement: dict) -> N
     global _experts
     experts = _Experts(sock, model, placement)
     add_eplb_move_listener(experts.moving, experts.moved)
-    set_eplb_start_placement(experts.placement)
+    set_eplb_start_placement(experts.start)
     _experts = experts
 
 
@@ -133,12 +143,12 @@ def _follow_drafter(drafter: nn.Module) -> None:
     """The drafter mapped from the daemon whose model `_follow_experts`
     follows: EPLB's draft moves (``include_draft_layers``) are told to it as
     the model's, and its draft layers start where the launch before left them."""
-    from atom.model_ops.eplb import set_eplb_draft_start_placement
+    from atom.model_ops.eplb import set_eplb_start_placement
 
     if _experts is None:
         return
     _experts.follow_drafter(drafter)
-    set_eplb_draft_start_placement(_experts.placement)
+    set_eplb_start_placement(_experts.start)
 
 
 def disk_drafter_refusal() -> str | None:

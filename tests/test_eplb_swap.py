@@ -249,7 +249,7 @@ def _swap_manager(monkeypatch, prefill, decode, samples, tile=32):
         ep_rank=0,
         device=torch.device("cpu"),
     )
-    mgr._moe_layers = {
+    mgr.target.layers = {
         i: types.SimpleNamespace(top_k=2, quant_method=_FakeMegaMethod(tile))
         for i in range(layers)
     }
@@ -260,7 +260,7 @@ def _swap_manager(monkeypatch, prefill, decode, samples, tile=32):
     monkeypatch.setattr(mgr.policy, "group_counts", lambda monitor: loads["value"])
     migrated = []
 
-    def _migrate(new_meta, layer_ids, *, rearrange_ms):
+    def _migrate(new_meta, layer_ids, *, rearrange_ms, placement=None):
         migrated.append(list(layer_ids))
         return
         yield  # pragma: no cover
@@ -422,7 +422,7 @@ def test_the_forward_monitor_hands_the_pass_token_counts_on(monkeypatch):
     )
     manager = types.SimpleNamespace(
         live_metadata=object(),
-        monitor=monitor,
+        placements=[types.SimpleNamespace(monitor=monitor)],
         decode_stats=False,
         on_forward_pass_end=lambda has_prefill, dp_any, dp_group_tokens=None: (
             flags.append(has_prefill)
@@ -663,8 +663,10 @@ def test_the_manager_checks_and_starts_the_policy_at_init(monkeypatch, dp_ranks)
             )
         ),
     )
+    # Hash by identity, as an nn.Module does (EPLB keys placements by it).
+    layer_type = type("Layer", (types.SimpleNamespace,), {"__hash__": object.__hash__})
     layers = [
-        types.SimpleNamespace(
+        layer_type(
             layer_id=i,
             use_ep=True,
             w13_weight=torch.zeros(2, 4),
@@ -673,6 +675,7 @@ def test_the_manager_checks_and_starts_the_policy_at_init(monkeypatch, dp_ranks)
             num_redundant_experts=0,
             ep_size=2,
             ep_rank=0,
+            quant_method=types.SimpleNamespace(places_experts=True),
         )
         for i in range(2)
     ]
@@ -1063,7 +1066,7 @@ def test_naive_through_the_manager_migrates_every_layer_to_a_consistent_map(
         ep_rank=0,
         device=torch.device("cpu"),
     )
-    mgr._moe_layers = {
+    mgr.target.layers = {
         i: types.SimpleNamespace(num_expert_group=None) for i in range(2)
     }
     mgr._ep_group = object()

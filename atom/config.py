@@ -1943,10 +1943,10 @@ class EPLBConfig:
     #               swaps across ranks from the live placement on the load
     #               since the start, then frozen for good once none gains
     placement_policy: str = "naive"
-    # Also place the drafter's MoE layers (DSpark / MTP), on their own load
-    # window and the same schedule: a permutation of the draft's experts over
-    # its slots (the draft keeps no redundant slots), each rebalance of the
-    # target re-placing them too (`DraftPlacement`).
+    # Also place the drafter's MoE layers (DSpark / MTP): a placement of
+    # their own (`ExpertPlacement`) on their own load window and count, at
+    # the target's rebalance points; a permutation of the draft's experts over
+    # its slots (the draft keeps no redundant slots).
     include_draft_layers: bool = False
 
     def __post_init__(self):

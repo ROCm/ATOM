@@ -189,9 +189,9 @@ def draft_eplb_slots(moe_quant_config, prefix: str) -> bool:
     """Whether the MoE of the draft layer at ``prefix`` is built under EPLB
     (``enable_eplb``).
 
-    The target's placement never covers a draft layer (`_eplb_owns_layer`);
-    ``include_draft_layers`` places them on their own, as a permutation over
-    their slots (`DraftPlacement`). Without a fused shared expert a draft
+    The target's placement never covers a draft layer; ``include_draft_layers``
+    places them on a placement of their own, as a permutation over their
+    slots (`EPLBManager._draft_placement`). Without a fused shared expert a draft
     layer takes no redundant slots: they would only widen its
     expert layout (the draft's routed experts + R physical experts, 128 + R on
     V4.1-Flash) off the layout MegaMoE's fused routes serve. A fused shared
