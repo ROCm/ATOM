@@ -147,10 +147,13 @@ def test_out_gate_launch_passes_inf_as_nan(monkeypatch, e8m0_scale, saturates):
     assert launch["INF_AS_NAN"] == (e8m0_scale and saturates)
 
 
+# decode on gfx1250 takes the Gluon kernel; prefill, and decode elsewhere (no
+# Gluon module), the bf16 norm then o_proj's own quant
 @pytest.mark.parametrize("preshuffle", ["1", "0"])
 @pytest.mark.parametrize("is_prefill", [False, True])
+@pytest.mark.parametrize("gfx1250", [True, False])
 def test_kda_o_norm_e8m0_takes_gluon_in_decode_else_norm_then_quant(
-    monkeypatch, is_prefill, preshuffle
+    monkeypatch, is_prefill, preshuffle, gfx1250
 ):
     monkeypatch.setenv("ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE", preshuffle)
     calls = []
@@ -159,7 +162,9 @@ def test_kda_o_norm_e8m0_takes_gluon_in_decode_else_norm_then_quant(
             ("gluon", col_major)
         )
     )
-    monkeypatch.setattr(activations, "_onorm_gluon_module", lambda: gluon)
+    monkeypatch.setattr(
+        activations, "_onorm_gluon_module", lambda: gluon if gfx1250 else None
+    )
     norm = activations.rmsnorm_gated
     # the unfused fallback: the bf16 norm, then o_proj's own quant
     monkeypatch.setattr(
@@ -185,7 +190,8 @@ def test_kda_o_norm_e8m0_takes_gluon_in_decode_else_norm_then_quant(
         is_prefill=is_prefill,
         e8m0_scale=True,
     )
-    assert calls == [("quant" if is_prefill else "gluon", preshuffle == "1")]
+    took = "gluon" if gfx1250 and not is_prefill else "quant"
+    assert calls == [(took, preshuffle == "1")]
 
 
 def test_kda_o_norm_gets_the_o_proj_e8m0_switch():
@@ -263,6 +269,27 @@ def test_kda_o_norm_fuses_for_an_e8m0_o_proj_with_128_wide_heads():
 
 
 # plugin mode: another import's QuantType member, equal only by value
+def test_kda_o_norm_per_token_dispatches_a_foreign_quant_type_by_value(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        activations,
+        "_rmsnorm_gated_per_token_quant",
+        lambda x, w, g, eps, dtype: calls.append("per_token"),
+    )
+    foreign = SimpleNamespace(value=activations.QuantType.per_Token.value)
+    assert foreign != activations.QuantType.per_Token
+    x = torch.zeros(2, 3, 128)
+    activations.rmsnorm_gated(
+        x,
+        torch.ones(128),
+        x,
+        1e-6,
+        quant_type=foreign,
+        quant_dtype=activations.dtypes.fp8,
+    )
+    assert calls == ["per_token"]
+
+
 def test_kda_o_norm_e8m0_dispatches_a_foreign_quant_type_by_value(monkeypatch):
     calls = []
     gluon = SimpleNamespace(
