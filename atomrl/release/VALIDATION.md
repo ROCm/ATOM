@@ -117,6 +117,22 @@ earlier test of the suite had left a DeepSeek V4.1 configuration there, which
 | 9 DAPO Qwen3-30B-A3B, ATOM | PASS | 0.00141 | 0.00153 ±50% | −7.8% | 18.4 min |
 | Quick start, GRPO Qwen3-0.6B | PASS | | | | 15.4 min |
 
+The same day, the four release-image examples of tiers t1 and t2 that the runs
+above do not cover ran once each, with AtomRL from this change. The one-node
+fully async vLLM example and the SDDD smoke ran on 8 MI355X GPUs on image
+`746db4f70e99`. The two ATOM examples ran on two nodes of 8 MI355X GPUs
+connected by RoCE, on the image whose AITER modules are compiled at `9afd8548`
+when first used, built the same way on each node (`e07377ff32c4` and
+`3a742416abe2`). All four pass, one run each. The wall clocks of the two-node
+examples include compiling the AITER modules.
+
+| Example | Verdict | `k3_kl` | Reference | Δ | Wall clock |
+|---|---|---|---|---|---|
+| DAPO Qwen3-30B-A3B fully async, vLLM, one node | PASS | 0.00164 | 0.00157 ×/÷3 | +4.3% | 12.9 min |
+| SDDD Eagle3 smoke | PASS | loss 39.1, position 0: 13.5 | bounds 29–60, 10–20 | | 0.8 min |
+| DAPO Qwen3-30B-A3B fully async, ATOM, two nodes | PASS | 0.00171 | 0.00157 ×/÷3 | +8.8% | 29.3 min |
+| GRPO Qwen3-30B-A3B, ATOM, two nodes | PASS | 0.00184 | 0.0017 ×/÷3 | +8.4% | 30.4 min |
+
 On 2026-12-17, the Kimi K3 SDDD example's Dockerfile, which runs the release
 AITER step with its own pin `c813348a`, was built without GPUs. Its default base,
 `rocm/atom-dev:latest` as present on the build node (image ID `ea74fa0b05d8`,
@@ -136,7 +152,9 @@ cannot uninstall, and AITER `c813348a`'s `setup.py` then fails to reinstall
 FlyDSL 0.5.0 for the editable install. The example's image does not build on
 either base, with or without this change.
 
-The fully async ATOM and SDDD examples were not run. The references come from
+Every t0, t1 and t2 example on the release image has a run at `9afd8548` above.
+The four plugin examples of tier t1, which use their own images, and the long-tier
+examples were not run. The references come from
 the 261125 runs with AITER `c813348a`, and example 4's `k3_kl` has moved with
 the AITER revision before (see the notes below).
 
