@@ -16,6 +16,7 @@ from atom.model_engine.block_pool import BlockPool
 from atom.model_engine.sequence import Sequence
 from atom.model_engine.state_cache import KEEP_SETTLED, KEEP_SNAPSHOT
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import page_entry_bytes
+from atom.utils import envs
 
 _CHANGE_LOG_LIMIT = 4096
 
@@ -28,6 +29,16 @@ _RECLAIMED_MEMORY = 4096
 COPYING = "COPYING"
 READY = "READY"
 EVICTING = "EVICTING"
+
+#: Why a checkpoint's units went back (`CheckpointRecord.fate`). Only an image
+#: that was READY and left HBM for want of room (`EVICTED`) or with its
+#: boundary block (`ORPHANED`) may outlive HBM (`PageUnitCheckpointStore.
+#: image_sink`); a duplicate, one dropped before it was READY and everything a
+#: clear drops goes back as it is.
+EVICTED = "evicted"
+ORPHANED = "orphaned"
+DROPPED = "dropped"
+CLEARED = "cleared"
 
 
 @dataclass(frozen=True)
@@ -212,6 +223,8 @@ class CheckpointStoreOp:
     step: int = -1
     scratch_slot: int = -1
     step_slot: int = -1
+    # The image's prefix hash under ATOM_STATE_IMAGE_VERIFY, -1 otherwise.
+    prefix_hash: int = -1
 
 
 @dataclass(frozen=True)
@@ -222,6 +235,8 @@ class CheckpointRestoreOp:
     unit_ids: tuple[int, ...]
     total_bytes: int
     layout_id: str
+    # The image's prefix hash under ATOM_STATE_IMAGE_VERIFY, -1 otherwise.
+    prefix_hash: int = -1
 
 
 @dataclass
@@ -237,6 +252,13 @@ class CheckpointRecord:
     # time this one is restored; see
     # `PagedStateCheckpointCoordinator.rerank_checkpoints`.
     predecessor: int = -1
+    # The hash blocks the image's boundary covers (0: unknown).
+    boundary_blocks: int = 0
+    # Demoted (`demote`) since it was last restored or touched: a successor
+    # took over, so it is the first to go and not worth keeping beyond HBM.
+    demoted: bool = False
+    # Why its units go back, once EVICTING (`EVICTED`, `ORPHANED`, ...).
+    fate: str = ""
 
 
 @dataclass(frozen=True)
@@ -342,6 +364,14 @@ class PageUnitCheckpointStore:
         # source was reclaimed underneath it may not be indexed -- see
         # `was_reclaimed`.
         self._offload_reclaimed: OrderedDict = OrderedDict()
+        # Where an image that leaves HBM may go instead of being dropped:
+        # `sink(record, owner)` takes over the release of the record's units
+        # and returns True, or returns False to leave it to this store. Only
+        # an EVICTED or ORPHANED image is offered (`_release_record`); set by
+        # a pool that keeps images beside its blocks (`PoolStateImages`).
+        self.image_sink = None
+        # ATOM_STATE_IMAGE_VERIFY: ops name the image's hash for the runner.
+        self._verify = envs.ATOM_STATE_IMAGE_VERIFY
 
     @property
     def units_per_checkpoint(self) -> int:
@@ -477,6 +507,7 @@ class PageUnitCheckpointStore:
         if checkpoint_id >= 0:
             self._lru.move_to_end(checkpoint_id)
             self._lru[checkpoint_id] = monotonic()
+            self.records[checkpoint_id].demoted = False
 
     def set_predecessor(self, prefix_hash: int, predecessor: int) -> None:
         checkpoint_id = self.lookup(prefix_hash)
@@ -505,9 +536,12 @@ class PageUnitCheckpointStore:
             return False
         self._lru.move_to_end(checkpoint_id, last=False)
         self._lru[checkpoint_id] = float("-inf")
+        self.records[checkpoint_id].demoted = True
         return True
 
-    def begin_store(self, prefix_hash: int, src_slot: int) -> CheckpointStoreOp | None:
+    def begin_store(
+        self, prefix_hash: int, src_slot: int, boundary_blocks: int = 0
+    ) -> CheckpointStoreOp | None:
         if self.lookup(prefix_hash) >= 0 or prefix_hash in self._pending_by_hash:
             return None
         needed = self.units_per_checkpoint
@@ -539,6 +573,7 @@ class PageUnitCheckpointStore:
         record = CheckpointRecord(
             prefix_hash=prefix_hash,
             unit_ids=tuple(unit_ids),
+            boundary_blocks=int(boundary_blocks),
         )
         self.records[checkpoint_id] = record
         self._pending_by_hash[prefix_hash] = checkpoint_id
@@ -548,6 +583,7 @@ class PageUnitCheckpointStore:
             unit_ids=record.unit_ids,
             total_bytes=self.spec.op_bytes,
             layout_id=self.spec.layout_id,
+            prefix_hash=int(prefix_hash) if self._verify else -1,
         )
 
     def restore_queued_for(self, dst_slot: int) -> bool:
@@ -563,6 +599,7 @@ class PageUnitCheckpointStore:
         record = self.records[checkpoint_id]
         record.pin_count += 1
         record.restores += 1
+        record.demoted = False
         self._lru.move_to_end(checkpoint_id)
         self._lru[checkpoint_id] = monotonic()
         op = CheckpointRestoreOp(
@@ -570,6 +607,7 @@ class PageUnitCheckpointStore:
             unit_ids=record.unit_ids,
             total_bytes=self.spec.op_bytes,
             layout_id=self.spec.layout_id,
+            prefix_hash=int(prefix_hash) if self._verify else -1,
         )
         self._queued_restores.append((checkpoint_id, op))
         return op
@@ -646,7 +684,11 @@ class PageUnitCheckpointStore:
         return changed
 
     def adopt_units(
-        self, unit_ids: tuple[int, ...], owner: Hashable, prefix_hash: int
+        self,
+        unit_ids: tuple[int, ...],
+        owner: Hashable,
+        prefix_hash: int,
+        boundary_blocks: int = 0,
     ) -> bool:
         """Publish reserved units as a READY checkpoint without a copy.
 
@@ -664,6 +706,7 @@ class PageUnitCheckpointStore:
             prefix_hash=int(prefix_hash),
             unit_ids=tuple(unit_ids),
             state=READY,
+            boundary_blocks=int(boundary_blocks),
         )
         self.records[checkpoint_id] = record
         self.hash_to_checkpoint[record.prefix_hash] = checkpoint_id
@@ -686,6 +729,7 @@ class PageUnitCheckpointStore:
                 continue
             # Publish only after the scatter has ridden a batch.
             if self.lookup(record.prefix_hash) >= 0:
+                record.fate = DROPPED  # a duplicate of a READY image
                 self._release_record(checkpoint_id)
                 continue
             record.state = READY
@@ -1017,6 +1061,12 @@ class PageUnitCheckpointStore:
         record = self.records.get(checkpoint_id)
         if record is None:
             return False
+        # Its boundary block left: a READY image is orphaned, one still being
+        # copied was never one.
+        if record.state == READY:
+            record.fate = ORPHANED
+        elif record.state == COPYING:
+            record.fate = DROPPED
         record.state = EVICTING
         self._lru.pop(checkpoint_id, None)
         # Keep units alive while a queued GPU writer can still access them.
@@ -1033,6 +1083,7 @@ class PageUnitCheckpointStore:
         for checkpoint_id in list(self.records):
             record = self.records[checkpoint_id]
             record.state = EVICTING
+            record.fate = CLEARED
             if checkpoint_id not in inflight_stores and record.pin_count == 0:
                 self._release_record(checkpoint_id)
 
@@ -1044,6 +1095,7 @@ class PageUnitCheckpointStore:
         if self.hash_to_checkpoint.get(record.prefix_hash) == checkpoint_id:
             del self.hash_to_checkpoint[record.prefix_hash]
         record.state = EVICTING
+        record.fate = EVICTED
         self._lru.pop(checkpoint_id, None)
         self._release_record(checkpoint_id)
         self.evictions += 1
@@ -1056,7 +1108,29 @@ class PageUnitCheckpointStore:
             del self.hash_to_checkpoint[record.prefix_hash]
         if self._pending_by_hash.get(record.prefix_hash) == checkpoint_id:
             del self._pending_by_hash[record.prefix_hash]
-        self.pool.release_units(record.unit_ids, ("state-checkpoint", checkpoint_id))
+        owner = ("state-checkpoint", checkpoint_id)
+        sink = self.image_sink
+        if (
+            sink is not None
+            and record.fate in (EVICTED, ORPHANED)
+            and sink(record, owner)
+        ):
+            return  # the sink released the units
+        self.pool.release_units(record.unit_ids, owner)
+
+    # ---------------------------- admission pins --------------------------- #
+    def pin_admission(self, prefix_hash: int) -> int:
+        """Hold `prefix_hash`'s READY image for a request not admitted yet, so
+        an allocation in between cannot spend it. Returns the pinned
+        checkpoint id for `release_admission_pin`, or -1 when none is READY."""
+        checkpoint_id = self.lookup(prefix_hash)
+        if checkpoint_id >= 0:
+            self.records[checkpoint_id].pin_count += 1
+        return checkpoint_id
+
+    def release_admission_pin(self, checkpoint_id: int) -> None:
+        """Let go of a `pin_admission`; an image unindexed meanwhile goes."""
+        self._release_restore_pin(checkpoint_id)
 
 
 class PagedStateCheckpointCoordinator:
@@ -1131,12 +1205,13 @@ class PagedStateCheckpointCoordinator:
         # one overwrite the earlier before either was stored. Re-reaching the
         # *same* hash still collapses, which is what the hash in the key is
         # for -- that is one boundary reached twice, not two boundaries.
-        # `(seq, hash, step, forwards)`: `CheckpointStoreOp.step`, and the
-        # `Sequence.num_forwards` at which the slot holds the boundary.
-        self._pending: dict[tuple[int, int], tuple[Sequence, int, int, int]] = {}
+        # `(seq, hash, step, forwards, blocks)`: `CheckpointStoreOp.step`, the
+        # `Sequence.num_forwards` at which the slot holds the boundary, and
+        # the hash blocks the boundary covers.
+        self._pending: dict[tuple[int, int], tuple[Sequence, int, int, int, int]] = {}
         # Boundaries whose forward is in the batch being built, held back from
         # that batch's drain; see `checkpoint_when_scheduled`.
-        self._staged: dict[tuple[int, int], tuple[Sequence, int, int, int]] = {}
+        self._staged: dict[tuple[int, int], tuple[Sequence, int, int, int, int]] = {}
         self._store_ops: list[CheckpointStoreOp] = []
         # External loads write temporary PAGE images before a runner gathers
         # them into an Active Slot. Owners include a transfer generation, so a
@@ -1152,6 +1227,10 @@ class PagedStateCheckpointCoordinator:
         self._resumed_from: dict[int, int] = {}
         self._stored_by: dict[int, list[int]] = {}
         self.checkpoints_demoted = 0
+        # The pool's image layer, where images that leave HBM are kept
+        # (`pool_state_images.PoolStateImages`); its counters fold into
+        # `checkpoint_fates`.
+        self.images = None
 
     def applies(self, seq: Sequence) -> bool:
         return self.enabled and seq.has_per_req_cache
@@ -1325,12 +1404,19 @@ class PagedStateCheckpointCoordinator:
         the bytes allow: the newer boundary is the one the slot actually holds,
         so it wins and the older is dropped rather than mis-stored.
         """
-        del boundary_blocks
         if self.applies(seq) and seq.state_slot >= 0:
             self._supersede(id(seq))
-            self._pending[(id(seq), h)] = (seq, h, step, seq.num_forwards)
+            self._pending[(id(seq), h)] = (
+                seq,
+                h,
+                step,
+                seq.num_forwards,
+                boundary_blocks,
+            )
 
-    def checkpoint_when_scheduled(self, seq: Sequence, h: int) -> None:
+    def checkpoint_when_scheduled(
+        self, seq: Sequence, h: int, boundary_blocks: int = 0
+    ) -> None:
         """File a boundary whose forward is in the batch being built.
 
         That batch's own drain must not take it: its copy runs before the
@@ -1342,7 +1428,13 @@ class PagedStateCheckpointCoordinator:
         retire, the chunk after the boundary has been issued and written it.
         """
         if self.applies(seq) and seq.state_slot >= 0:
-            self._staged[(id(seq), h)] = (seq, h, -1, seq.num_forwards + 1)
+            self._staged[(id(seq), h)] = (
+                seq,
+                h,
+                -1,
+                seq.num_forwards + 1,
+                boundary_blocks,
+            )
 
     def _supersede(self, seq_id: int) -> None:
         """Drop this seq's earlier pending boundaries; the slot has moved on.
@@ -1404,7 +1496,7 @@ class PagedStateCheckpointCoordinator:
         self,
     ) -> tuple[tuple[CheckpointStoreOp, ...], tuple[CheckpointRestoreOp, ...]]:
         pending, self._pending = self._pending, {}
-        for seq, h, step, forwards in pending.values():
+        for seq, h, step, forwards, blocks in pending.values():
             # Safe to read now because `checkpoint` keeps at most one pending
             # boundary per seq: this slot holds the state as of that boundary
             # (of its verify `step`, for a decode one) and no other. See
@@ -1423,7 +1515,7 @@ class PagedStateCheckpointCoordinator:
             if build and not self._scratch.has_free():
                 self.checkpoints_dropped += 1
                 continue
-            op = self.store.begin_store(h, src_slot)
+            op = self.store.begin_store(h, src_slot, blocks)
             if op is None:
                 self.checkpoints_dropped += 1
                 continue
@@ -1471,13 +1563,26 @@ class PagedStateCheckpointCoordinator:
         """
         if owner is None:
             raise ValueError("a transfer reservation needs an owner")
+        units = self.store.units_per_checkpoint
+
+        def reserve():
+            if not self.store.ensure_free_units(units):
+                return None
+            return self.store.pool.reserve_units(units, ("state-transfer", owner))
+
+        return self.take_transfer_units(owner, reserve)
+
+    def take_transfer_units(self, owner: Hashable, take) -> tuple[int, ...] | None:
+        """Record one image's units for an external load of `owner`, which
+        `take()` returns already reserved under `("state-transfer", owner)`
+        (or None when it cannot): `reserve_transfer_units`'s reservation, or
+        units a pool filled from elsewhere (`PoolStateImages`). Refused for an
+        owner with units already; released or adopted as those are."""
+        if owner is None:
+            raise ValueError("a transfer reservation needs an owner")
         if owner in self._transfer_units:
             return None
-        if not self.store.ensure_free_units(self.store.units_per_checkpoint):
-            return None
-        units = self.store.pool.reserve_units(
-            self.store.units_per_checkpoint, ("state-transfer", owner)
-        )
+        units = take()
         if units is None:
             return None
         self._transfer_units[owner] = tuple(units)
@@ -1489,7 +1594,9 @@ class PagedStateCheckpointCoordinator:
         if units is not None:
             self.store.pool.release_units(units, ("state-transfer", owner))
 
-    def adopt_transfer_units(self, owner: Hashable, prefix_hash: int) -> bool:
+    def adopt_transfer_units(
+        self, owner: Hashable, prefix_hash: int, boundary_blocks: int = 0
+    ) -> bool:
         """Publish a completed external image without exposing it to reuse.
 
         Returns ``True`` when the transfer's units became the canonical READY
@@ -1500,7 +1607,9 @@ class PagedStateCheckpointCoordinator:
         units = self._transfer_units.get(owner)
         if units is None:
             return False
-        adopted = self.store.adopt_units(units, ("state-transfer", owner), prefix_hash)
+        adopted = self.store.adopt_units(
+            units, ("state-transfer", owner), prefix_hash, boundary_blocks
+        )
         # Only now: if adoption raised, the units stay reachable for release.
         del self._transfer_units[owner]
         return adopted
@@ -1631,6 +1740,8 @@ class PagedStateCheckpointCoordinator:
         # `getattr`, not a direct call: `attach_offload` accepts anything that
         # answers `hashes`, and the tests attach a double that does not carry
         # counters. A missing `stats` means "no numbers to fold", not an error.
+        if self.images is not None:
+            fates.update(self.images.stats())
         stats = getattr(self.offload, "stats", None) if self.offload else None
         if callable(stats):
             fates.update((f"state_offload_{k}", v) for k, v in stats().items())

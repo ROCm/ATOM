@@ -12,7 +12,6 @@ Store's own (`StoreStateCodec`)."""
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import queue
 import time
@@ -41,7 +40,12 @@ from atom.kv_transfer.offload.mooncake_store.worker import (
     MooncakeStoreOffloadConnector,
 )
 from atom.model_engine.prefix_hash import chained_block_hashes
-from atom.model_engine.state_offload import state_tier_chunk_tokens
+from atom.model_engine.state_offload import (
+    _HASH_MASK,
+    state_image_key,
+    state_key_prefixes,
+    state_tier_chunk_tokens,
+)
 
 logger = logging.getLogger("atom")
 
@@ -49,7 +53,6 @@ logger = logging.getLogger("atom")
 STATE_LANES = 2
 #: Seconds a state transfer waits for a free lane before it fails.
 LANE_WAIT_S = 30.0
-_HASH_MASK = (1 << 64) - 1
 
 
 class _DeviceBlob:
@@ -59,20 +62,9 @@ class _DeviceBlob:
         self.tensor = tensor
 
 
-def state_key_prefixes(
-    namespace: str, rank: int, world: int, layout_id: str
-) -> tuple[str, str]:
-    """`(key prefix, group prefix)` of a worker's checkpoint images: keys per
-    worker, groups per hash, so a checkpoint's parts are evicted together."""
-    layout = hashlib.sha256(layout_id.encode()).hexdigest()[:16]
-    return (
-        f"{namespace}/w{int(rank)}of{int(world)}/state-{layout}",
-        f"{namespace}/state-{layout}",
-    )
-
-
-def _image_key(key_prefix: str, h: int) -> str:
-    return f"{key_prefix}/{int(h) & _HASH_MASK:016x}"
+# A worker's image keys (`state_key_prefixes`, `state_image_key`) are named
+# where a pool's image layer names its own too.
+_image_key = state_image_key
 
 
 class StoreImageProbe:

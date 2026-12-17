@@ -2437,6 +2437,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # also committed while the pipeline is full. 0 (default): the ask runs on
     # the scheduler's thread.
     "ATOM_POOL_ASK_ASYNC": lambda: _flag_env("ATOM_POOL_ASK_ASYNC"),
+    # PAGE checkpoint images of a draft window kept as per-request state: the
+    # stage holding the ring sums each image's bytes by (region, entry) as it
+    # stores it and checks a restore against those sums, counting mismatches
+    # and restores of images it never summed (logged every 256 copy batches).
+    # A diagnostic for images that leave HBM and come back (a UMBP pool's
+    # image layer); costs a reduction over each image on the device, and the
+    # sums of up to 4096 images. 0 (default): off, and ops carry no hash.
+    "ATOM_STATE_IMAGE_VERIFY": lambda: _flag_env("ATOM_STATE_IMAGE_VERIFY"),
     # With the early copy: a rank whose waiting requests are all mid-copy has
     # the group hold its prefill for it (within the delayer's bounds). 0 counts
     # that rank as blocked, so the group fires and it runs a dummy prefill.

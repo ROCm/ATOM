@@ -12,7 +12,7 @@ state, as the Mooncake Store's joint load resumes tier KV
 (`BlockManager._pool_rebuild`, the counterpart of `_joint_kv_boundary`'s
 rebuild). The same rule bounds both: the rebuild rung lies past the blocks
 held here before the copy, as the joint one past the HBM hit. And the ask of
-other pools stops where a hit can resume (`_pool_ask_end`), so a linear
+other pools stops where a hit can resume (`_pool_ask_bounds`), so a linear
 conversation does not copy the decode tail D published, and the demand rung
 counts only the blocks held before the copy.
 

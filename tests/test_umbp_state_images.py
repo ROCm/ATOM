@@ -1,0 +1,936 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""Checkpoint images a UMBP pool keeps once they leave HBM
+(`pool_state_images.PoolStateImages`), the pool's counterpart of the Mooncake
+Store's state tier for a DSpark draft window kept as per-request state.
+
+An image goes into the pool when it leaves HBM (evicted, or orphaned with its
+boundary block), its raw units published under keys of their own and
+released; it comes back before admission, claimed whole while its units are
+still cached here, or copied in with the prefix's copy from wherever they
+went (the store, here); and it is adopted as a READY HBM checkpoint the gate
+and the restore read as any other. What a short, failed or vanished image
+costs is a lower resume, never a wrong ring.
+
+On a Python model of the UMBP L1 service with a write-through store.
+"""
+
+from __future__ import annotations
+
+import time
+from types import SimpleNamespace
+
+import pytest
+from conftest import MockConfig
+from test_umbp_ask_async import _Jobs
+from test_umbp_l1_pool import UNIT, FakeL1, cache, make_pool, settle, toks
+
+from atom.kv_transfer.offload.mooncake_store import state_tier as store_tier
+from atom.kv_transfer.pool.umbp import pool as umbp_pool
+from atom.kv_transfer.pool.umbp.pool import (
+    FabricFetchInDoubtError,
+    UmbpL1Pool,
+    make_umbp_block_pool,
+)
+from atom.kv_transfer.pool.umbp.settings import UmbpPoolSettings
+from atom.model_engine import block_manager as bm_module
+from atom.model_engine import pool_state_images
+from atom.model_engine.block_manager import BlockManager
+from atom.model_engine.page_unit_checkpoint import (
+    ORPHANED,
+    PagedStateCheckpointSpec,
+    PageUnitCheckpointStore,
+)
+from atom.model_engine.per_request_state import StateRebuild
+from atom.model_engine.prefix_hash import chained_block_hashes
+from atom.model_engine.sequence import Sequence
+from atom.model_engine.state_offload import (
+    POOL_IMAGE_NAMESPACE,
+    pool_image_unit_hashes,
+    state_image_key,
+    state_key_prefixes,
+)
+from atom.model_engine.state_runtime import StateRuntime, StateTransfer
+
+BLOCK = 4
+# Three units an image; the ring rebuilt in 16 tokens, read back 12.
+SPEC = PagedStateCheckpointSpec(10, 25, "dspark-window-v1:w12r4", image_bytes=25)
+REBUILD = StateRebuild(tokens=16, resume_read_tokens=12)
+TOKENS = list(range(2000, 2080))
+
+
+class StoreL1(FakeL1):
+    """`FakeL1` with a backing store every published key is written to as it
+    is published (`UMBP_L1_DRAM_WRITE=publish`), which a probe counts and a
+    copy into held slots reads, as the native service's store tier."""
+
+    def __init__(self):
+        super().__init__()
+        self.stored: set = set()
+
+    def apply(self, pool_id, kinds, slots, keys, stamp=0):
+        keys = list(keys)
+        super().apply(pool_id, kinds, slots, keys, stamp)
+        group = self.pools[pool_id]["group"]
+        published = iter(keys)
+        for kind in kinds:
+            if kind == 2:
+                self.stored.add((group, next(published)))
+
+    def drop(self, pool_id, key: bytes) -> None:
+        """The store evicts `key`."""
+        self.stored.discard((self.pools[pool_id]["group"], key))
+
+    def fetch(self, pool_id, keys, dst_slots=(), probe_only=False):
+        pool = self.pools[pool_id]
+        group = pool["group"]
+        if probe_only:
+            if self.fail_probe:
+                raise RuntimeError("UMBP L1 RPC failed: Deadline Exceeded")
+            available = 0
+            for key in keys:
+                if (
+                    key not in pool["index"]
+                    and self._source(pool_id, key) is None
+                    and (group, key) not in self.stored
+                ):
+                    break
+                available += 1
+            return [], [], 0, 0, 0, available
+        if dst_slots:
+            if self.fail_fetch_into:
+                raise RuntimeError("copy failed")
+            slots = []
+            for key, dst in zip(keys, dst_slots):
+                source = self._source(pool_id, key)
+                if source is None and (group, key) not in self.stored:
+                    break
+                if pool["state"][dst] != "H":
+                    break
+                self.copies.append((*(source or ("store", key)), pool_id, dst))
+                slots.append(dst)
+            if self.fetch_keeps is not None:
+                slots = slots[: self.fetch_keeps]
+            return slots, [], len(slots), len(slots) * UNIT, 0, 0
+        return super().fetch(pool_id, keys, dst_slots, probe_only)
+
+
+def _key(h: int) -> bytes:
+    return h.to_bytes(8, "little")
+
+
+def _held_as_seen(pool) -> None:
+    """The service holds exactly what this view holds or was granted, and
+    keys exactly the KV and image units this view knows."""
+    pool.flush()
+    state = pool._client.pools[pool.pool_id]
+    held = {s for s in range(pool.num_blocks) if state["state"][s] == "H"}
+    assert held == pool._used | set(pool._stash) | pool._granted | (
+        {0} if pool._null_slot else set()
+    )
+    for slot in range(pool.num_blocks):
+        key = state["key"][slot]
+        if pool._indexed(slot):
+            assert key == _key(pool.blocks[slot].hash), slot
+        elif slot in pool._image_units:
+            assert key == _key(pool._image_units[slot]), slot
+        else:
+            assert key is None, slot
+
+
+def _wait(pool, owner):
+    deadline = time.monotonic() + 10
+    while pool.fetch_pending(owner):
+        assert time.monotonic() < deadline, "the copy never landed"
+        time.sleep(0.001)
+        pool.poll_fetches()
+
+
+class _Ask:
+    """An image ask (`PoolImageAsk`'s interface), recording what the pool
+    reports."""
+
+    def __init__(self, candidates, kv_blocks=0, owner="ask"):
+        self.candidates = candidates
+        self.kv_blocks = kv_blocks
+        self.unit_owner = ("state-transfer", owner)
+        self.got, self.lost_ = [], []
+
+    def landed(self, h, unit_ids):
+        self.got.append((h, list(unit_ids)))
+
+    def lost(self, h, why):
+        self.lost_.append((h, why))
+
+
+def _spilled(model, name="p", n=16, units=3, h=0xA1):
+    """A pool with raw units whose image `h` was spilled: returns the pool,
+    the image's keys and the units it was spilled from."""
+    pool = make_pool(model, name, n, raw_units=True)
+    keys = list(range(900 + h, 900 + h + units))
+    ids = pool.reserve_units(units, "store")
+    assert pool.spill_units(ids, "store", keys)
+    settle(pool)
+    return pool, keys, ids
+
+
+# --- the pool's image units ---------------------------------------------------
+
+
+class TestImageUnits:
+    def test_a_spilled_image_is_cached_under_its_keys_outside_the_kv_index(self):
+        model = StoreL1()
+        evicted = []
+        pool = make_pool(model, "p", 8, raw_units=True, on_evict=evicted.append)
+        assert pool.carries_unit_images
+        ids = pool.reserve_units(3, "store")
+        keys = [11, 12, 13]
+        assert pool.spill_units(ids, "store", keys)
+        pool.flush()
+        state = model.pools["p"]
+        assert [state["state"][i] for i in ids] == ["C"] * 3
+        assert [state["key"][i] for i in ids] == [_key(k) for k in keys]
+        assert all((state["group"], _key(k)) in model.stored for k in keys)
+        # Free space like vacant blocks: nothing a prefix hit could claim.
+        assert pool.num_free == 8 and pool.num_used == 0
+        assert pool.num_reusable_free == 0 and pool.num_indexed == 0
+        assert pool.image_unit_slots(keys) == ids
+        stats = pool.eviction_stats()
+        assert stats["image_units_cached"] == 3 and stats["image_units_spilled"] == 3
+        # A grant spends them as any cached slot, with no KV eviction reported.
+        for _ in range(8):
+            pool.allocate(pool.pop())
+        assert pool.image_unit_slots(keys) == [None] * 3
+        assert evicted == [] and pool.blocks_evicted == 0
+        assert pool.eviction_stats()["image_units_evicted"] == 3
+
+    def test_a_pool_without_raw_units_keeps_no_image(self):
+        pool = make_pool(StoreL1(), "kv", 4)
+        assert not pool.carries_unit_images
+        assert not pool.spill_units([], "store", [])
+        assert pool.claim_image_units([1], "x") is None
+
+    def test_an_image_still_cached_is_claimed_back_whole_or_not_at_all(self):
+        model = StoreL1()
+        pool, keys, ids = _spilled(model)
+        assert pool.claim_image_units(keys + [77], "back") is None
+        assert pool.num_used == 0
+        units = pool.claim_image_units(keys, "back")
+        assert units == ids and pool.num_used == 3
+        pool.flush()
+        state = model.pools["p"]
+        # Held with their keys: released, they are cached under them again.
+        assert [state["state"][i] for i in units] == ["H"] * 3
+        assert [state["key"][i] for i in units] == [_key(k) for k in keys]
+        pool.release_units(units, "back")
+        pool.flush()
+        assert [state["state"][i] for i in units] == ["C"] * 3
+        assert pool.image_unit_slots(keys) == ids
+
+    def test_spilling_a_key_again_moves_it_to_the_new_units(self):
+        model = StoreL1()
+        pool, keys, old = _spilled(model)
+        new = pool.reserve_units(3, "again")
+        assert pool.spill_units(new, "again", keys)
+        pool.flush()
+        state = model.pools["p"]
+        assert pool.image_unit_slots(keys) == new
+        assert [state["state"][i] for i in old] == ["V"] * 3
+
+    def test_a_clear_forgets_every_image(self):
+        pool, keys, _ = _spilled(StoreL1())
+        pool.clear_index()
+        assert pool.image_unit_slots(keys) == [None] * 3
+        assert pool.eviction_stats()["image_units_cached"] == 0
+
+
+class TestImageLeg:
+    """An image that rides a copy (`fetch_async`'s `image`)."""
+
+    def _evicted(self, model):
+        """Image 0xA1 spilled, then spent from this pool: in the store alone."""
+        pool, keys, _ = _spilled(model)
+        for _ in range(16):
+            pool.allocate(pool.pop())
+        for block_id in range(16):
+            pool.free(block_id)
+        assert pool.image_unit_slots(keys) == [None] * 3
+        return pool, keys
+
+    def test_an_image_only_copy_lands_as_raw_units_of_the_asker(self):
+        model = StoreL1()
+        pool, keys = self._evicted(model)
+        ask = _Ask([(0, 0xA1, keys)])
+        assert pool.fetch_async("req", [], lambda i: None, image=ask)
+        assert pool.fetch_size("req") == 3
+        _wait(pool, "req")
+        ((h, units),) = ask.got
+        assert h == 0xA1 and len(units) == 3 and ask.lost_ == []
+        assert [pool._raw_unit_owner[u] for u in units] == [
+            (ask.unit_owner, i) for i in range(3)
+        ]
+        # Into fresh slots, from the store: nothing indexed under the keys.
+        assert all(model.copies[-i - 1][0] == "store" for i in range(3))
+        assert pool.image_unit_slots(keys) == [None] * 3
+
+    def test_the_image_rides_the_prefix_copy_and_the_kv_stops_at_its_boundary(self):
+        model = StoreL1()
+        pool, keys = self._evicted(model)
+        other = make_pool(model, "other", 16)
+        chain = [5001, 5002, 5003, 5004, 5005]
+        cache(other, chain)
+        # The image's boundary is three blocks into the asked chain.
+        ask = _Ask([(3, 0xA1, keys)], kv_blocks=1)
+        assert pool.fetch_async("req", chain, toks, image=ask)
+        assert pool.fetch_size("req") == 3 + 3
+        _wait(pool, "req")
+        assert [pool.lookup(h) != -1 for h in chain] == [True] * 3 + [False] * 2
+        assert len(ask.got) == 1
+
+    def test_the_rightmost_image_the_copy_reaches_is_chosen(self):
+        model = StoreL1()
+        pool, keys = self._evicted(model)
+        far = [1201, 1202, 1203]  # never stored anywhere
+        other = make_pool(model, "other", 16)
+        cache(other, [7001, 7002])
+        ask = _Ask([(5, 0xB2, far), (4, 0xC3, far), (2, 0xA1, keys)])
+        assert pool.fetch_async("req", [7001, 7002, 7003], toks, image=ask)
+        _wait(pool, "req")
+        # 0xB2 and 0xC3 lie past the two blocks other pools hold: not probed.
+        assert [h for h, _ in ask.got] == [0xA1] and ask.lost_ == []
+
+    def test_a_short_image_is_dropped_before_any_unit_is_granted(self):
+        model = StoreL1()
+        pool, keys = self._evicted(model)
+        model.drop("p", _key(keys[1]))
+        ask = _Ask([(0, 0xA1, keys)])
+        assert not pool.fetch_async("req", [], lambda i: None, image=ask)
+        assert ask.lost_ == [(0xA1, "stale")] and ask.got == []
+        assert pool.num_used == 0 and pool.copy_asks_empty == 1
+
+    def test_a_partial_landing_gives_the_units_back_and_reports_the_image(self):
+        model = StoreL1()
+        pool, keys = self._evicted(model)
+        model.fetch_keeps = 2
+        ask = _Ask([(0, 0xA1, keys)])
+        assert pool.fetch_async("req", [], lambda i: None, image=ask)
+        _wait(pool, "req")
+        assert ask.lost_ == [(0xA1, "failed")] and ask.got == []
+        assert pool.num_used == 0 and pool._raw_unit_owner == {}
+        _held_as_seen(pool)
+
+    def test_pieces_still_cached_here_are_claimed_and_the_rest_copied(self):
+        model = StoreL1()
+        pool, keys, ids = _spilled(model)
+        # The grant evicts the image's first unit only (least recently released).
+        taken = []
+        while pool.image_unit_slots(keys)[0] is not None:
+            taken.append(pool.pop())
+            pool.allocate(taken[-1])
+        for block_id in taken:
+            pool.free(block_id)  # vacant: room for the copy
+        slots = pool.image_unit_slots(keys)
+        assert slots[0] is None and slots[1:] == ids[1:]
+        ask = _Ask([(0, 0xA1, keys)])
+        assert pool.fetch_async("req", [], lambda i: None, image=ask)
+        assert pool.fetch_size("req") == 1
+        _wait(pool, "req")
+        ((_, units),) = ask.got
+        # The two pieces still here are its own units; the first came from
+        # the store into a fresh one.
+        assert units[1:] == ids[1:]
+        assert model.copies[-1] == ("store", _key(keys[0]), "p", units[0])
+        assert [pool._raw_unit_owner[u] for u in units] == [
+            (ask.unit_owner, i) for i in range(3)
+        ]
+
+    def test_a_copy_started_before_a_clear_brings_no_image(self):
+        model = StoreL1()
+        pool, keys = self._evicted(model)
+        ask = _Ask([(0, 0xA1, keys)])
+        assert pool.fetch_async("req", [], lambda i: None, image=ask)
+        pool.clear_index()
+        _wait(pool, "req")
+        # Not the image's failure: it is gone with the clear anyway.
+        assert ask.got == [] and ask.lost_ == [(0xA1, "abandoned")]
+        assert pool.num_used == 0
+
+    def test_an_unknown_fabric_completion_keeps_the_units_held(self):
+        model = StoreL1()
+        pool, keys = self._evicted(model)
+        pool._fabric = True
+        model.fail_fetch_into = True
+        ask = _Ask([(0, 0xA1, keys)])
+        assert pool.fetch_async("req", [], lambda i: None, image=ask)
+        deadline = time.monotonic() + 10
+        with pytest.raises(FabricFetchInDoubtError):
+            while time.monotonic() < deadline:
+                time.sleep(0.001)
+                pool.poll_fetches()
+        assert pool.num_used == 3 and ask.got == [] and ask.lost_ == []
+
+
+class TestImageLegOffThread:
+    """ATOM_POOL_ASK_ASYNC: the probes and the grant on the ask threads."""
+
+    @pytest.fixture
+    def pool(self, monkeypatch):
+        monkeypatch.setenv("ATOM_POOL_ASK_ASYNC", "1")
+        model = StoreL1()
+        pool, keys, _ = _spilled(model)
+        for _ in range(16):
+            pool.allocate(pool.pop())
+        for block_id in range(16):
+            pool.free(block_id)
+        pool.flush()  # as the pass that freed them ends
+        jobs = _Jobs()
+        pool._ask_executor = jobs
+        return pool, keys, jobs
+
+    def test_the_answer_is_committed_on_the_scheduler_thread(self, pool):
+        pool, keys, jobs = pool
+        ask = _Ask([(0, 0xA1, keys)])
+        assert pool.fetch_async("req", [], lambda i: None, image=ask)
+        assert pool.ask_pending("req") and pool.fetch_size("req") == 3
+        jobs.run()
+        _wait(pool, "req")
+        assert [h for h, _ in ask.got] == [0xA1]
+
+    def test_a_unit_taken_here_while_the_grant_was_out_drops_the_image(self, pool):
+        pool, keys, jobs = pool
+        ask = _Ask([(0, 0xA1, keys)])
+        assert pool.fetch_async("req", [], lambda i: None, image=ask)
+        # Before the grant runs: a request takes the lowest vacant block,
+        # which the grant would hand out first.
+        mine = pool.pop()
+        pool.allocate(mine)
+        pool.free(mine)
+        jobs.run()
+        pool.poll_fetches()
+        _wait(pool, "req")
+        # The view stays exact whichever way it went, and an image whose
+        # destination went elsewhere is no loss of the image.
+        assert ask.got or ask.lost_ == [(0xA1, "touched")]
+        _held_as_seen(pool)
+
+
+# --- keys -----------------------------------------------------------------------
+
+
+def test_the_image_key_names_an_image_as_the_store_tier_does():
+    """One naming for the two backends: the Store's keys are byte for byte
+    what they were, and a pool's unit keys hash an image key of the same
+    form, under a namespace of its own and this process's incarnation."""
+    assert store_tier.state_key_prefixes is state_key_prefixes
+    assert store_tier._image_key is state_image_key
+    prefix = state_key_prefixes("atomkv1-m31", 1, 2, "pp2-joint:x")[0]
+    assert prefix.startswith("atomkv1-m31/w1of2/state-")
+    assert state_image_key(prefix, 0xABC) == f"{prefix}/{0xABC:016x}"
+    mine = state_key_prefixes(f"{POOL_IMAGE_NAMESPACE}/{1:016x}", 0, 1, "lay")[0]
+    other = state_key_prefixes(f"{POOL_IMAGE_NAMESPACE}/{2:016x}", 0, 1, "lay")[0]
+    stage = state_key_prefixes(f"{POOL_IMAGE_NAMESPACE}/{1:016x}", 0, 1, "lay2")[0]
+    units = pool_image_unit_hashes(mine, 7, 9)
+    assert len(set(units)) == 9 and all(0 <= u < 1 << 64 for u in units)
+    assert not set(units) & set(pool_image_unit_hashes(other, 7, 9))
+    assert not set(units) & set(pool_image_unit_hashes(stage, 7, 9))
+    assert pool_image_unit_hashes(mine, 7, 9) == units
+
+
+# --- the store's sink -----------------------------------------------------------
+
+
+class _Sink:
+    def __init__(self, takes=False):
+        self.calls, self.takes = [], takes
+
+    def __call__(self, record, owner):
+        self.calls.append((record.prefix_hash, record.fate, record.boundary_blocks))
+        return self.takes
+
+
+def _store(units=40):
+    from atom.model_engine.block_pool import BlockPool
+
+    store = PageUnitCheckpointStore(BlockPool(units, reserve_null_block=True), SPEC)
+    store.image_sink = _Sink()
+    return store
+
+
+def test_only_an_image_leaving_hbm_is_offered_to_the_sink():
+    store = _store()
+    for h in (1, 2, 3, 4):
+        assert store.begin_store(h, src_slot=0, boundary_blocks=10 + h)
+    store.complete_inflight()
+    # Evicted for room, and orphaned with its boundary block: offered.
+    store._evict(store.lookup(1))
+    store.unindex(2)
+    # Pinned while orphaned: offered once the pin goes.
+    checkpoint = store.pin_admission(3)
+    store.unindex(3)
+    assert [c[0] for c in store.image_sink.calls] == [1, 2]
+    store.release_admission_pin(checkpoint)
+    assert store.image_sink.calls == [
+        (1, "evicted", 11),
+        (2, ORPHANED, 12),
+        (3, ORPHANED, 13),
+    ]
+    # Dropped before it was READY, or cleared: never.
+    assert store.begin_store(5, src_slot=0)
+    store.unindex(5)
+    store.complete_inflight()
+    store.clear()
+    assert [c[0] for c in store.image_sink.calls] == [1, 2, 3]
+    assert store.pool.num_used == 0
+
+
+def test_a_sink_that_takes_the_units_releases_them_itself():
+    store = _store()
+    store.image_sink = _Sink(takes=True)
+    assert store.begin_store(1, src_slot=0)
+    store.complete_inflight()
+    used = store.pool.num_used
+    store._evict(store.lookup(1))
+    assert store.pool.num_used == used  # the sink's to release
+
+
+def test_demotion_is_kept_on_the_record_until_a_restore_or_touch():
+    store = _store()
+    assert store.begin_store(1, src_slot=0)
+    store.complete_inflight()
+    checkpoint = store.lookup(1)
+    assert store.demote(1) and store.records[checkpoint].demoted
+    store.touch(1)
+    assert not store.records[checkpoint].demoted
+    assert store.demote(1)
+    assert store.begin_restore(1, dst_slot=2)
+    assert not store.records[checkpoint].demoted
+
+
+def test_a_reserved_transfer_is_still_reserved_as_before():
+    """`reserve_transfer_units` now takes its units through
+    `take_transfer_units`; what it reserves and refuses is unchanged."""
+    from atom.model_engine.block_pool import BlockPool
+    from atom.model_engine.page_unit_checkpoint import PagedStateCheckpointCoordinator
+
+    coordinator = PagedStateCheckpointCoordinator(
+        BlockPool(12, reserve_null_block=True), SPEC, enabled=True
+    )
+    units = coordinator.reserve_transfer_units("load-1")
+    assert len(units) == 3 and coordinator.reserve_transfer_units("load-1") is None
+    with pytest.raises(ValueError):
+        coordinator.reserve_transfer_units(None)
+    assert coordinator.adopt_transfer_units("load-1", 0x5, boundary_blocks=7)
+    record = coordinator.store.records[coordinator.store.lookup(0x5)]
+    assert record.boundary_blocks == 7
+    assert coordinator.take_transfer_units("t", lambda: None) is None
+    assert coordinator.take_transfer_units("t", lambda: [1]) == (1,)
+
+
+# --- through the block manager --------------------------------------------------
+
+
+@pytest.fixture
+def pools(monkeypatch):
+    """`BlockManager` gets a `UmbpBlockPool` over one model of the service
+    with a store; a config's `umbp_fetch` and `umbp_ratio` say how."""
+    model = StoreL1()
+    made = iter(range(16))
+
+    def l1_pool(config, settings, num_blocks, **kwargs):
+        return make_pool(model, f"rank{next(made)}", num_blocks, **kwargs)
+
+    def make(config, num_blocks, *, on_evict=None, on_remap=None, **kwargs):
+        fetch = getattr(config, "umbp_fetch", True)
+        settings = UmbpPoolSettings(
+            address="unix:///unused",
+            fetch=fetch,
+            share_ratio=getattr(config, "umbp_ratio", 1.0),
+        )
+        pool = make_umbp_block_pool(
+            config,
+            settings,
+            num_blocks,
+            on_evict=on_evict,
+            on_remap=on_remap,
+            reserve_null_block=kwargs.get("reserve_null_block", False),
+        )
+        pool.umbp.shares_content = fetch
+        return pool
+
+    monkeypatch.setattr(umbp_pool, "make_umbp_l1_pool", l1_pool)
+    monkeypatch.setattr(bm_module, "make_block_pool", make)
+    return model
+
+
+def _p(num_blocks=24, **overrides):
+    return BlockManager(
+        MockConfig(
+            kv_cache_block_size=BLOCK,
+            num_kvcache_blocks=num_blocks,
+            enable_prefix_caching=True,
+            pool_entries={"state": 4},
+            state_checkpoint_interval_tokens=-1,
+            state_rebuild=REBUILD,
+            **overrides,
+        ),
+        state_runtime=StateRuntime(
+            transfer=StateTransfer.copy(SPEC.layout_id), checkpoint_spec=SPEC
+        ),
+    )
+
+
+def _seq(tokens):
+    return Sequence(tokens, BLOCK, has_per_req_cache=True)
+
+
+def _admit(bm, seq):
+    bm.shared_prefix_pending(seq)
+    deadline = time.monotonic() + 10
+    while bm.kv.fetch_pending(seq.id):
+        assert time.monotonic() < deadline
+        time.sleep(0.001)
+        bm.kv.poll_fetches()
+    hit = bm.can_allocate(seq)
+    assert hit >= 0 and bm.allocate(seq, hit)
+    return hit
+
+
+def _prefill(bm, seq):
+    while seq.num_cached_tokens < seq.num_prompt_tokens:
+        start = seq.num_cached_tokens
+        end = bm.checkpoint_cut(seq, start, seq.num_prompt_tokens)
+        end = end or seq.num_prompt_tokens
+        bm.hash_blocks(seq, end - start, start_tokens=start)
+        seq.num_cached_tokens = end
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+
+
+def _turn(bm, tokens):
+    """A prompt prefilled on `bm`: its prompt-end image, then it finishes."""
+    seq = _seq(tokens)
+    _admit(bm, seq)
+    _prefill(bm, seq)
+    bm.deallocate(seq)
+    return chained_block_hashes(tokens, BLOCK, 0, len(tokens) // BLOCK, -1)
+
+
+def _evict_images(bm):
+    """Spend every HBM image for room."""
+    store = bm.paged_state_checkpoints.store
+    while store.hash_to_checkpoint:
+        assert store.ensure_free_units(bm.kv.num_free + 1)
+
+
+def test_an_image_leaving_hbm_stays_in_the_pool_and_is_claimed_back(pools):
+    p = _p()
+    images = p.state_images
+    assert images is not None and p.kv.units_ride_pool
+    chain = _turn(p, TOKENS[:40])
+    image = chain[8]  # the anchor: 36 tokens, nine blocks
+    assert p.paged_state_checkpoints.contains(image)
+    kv_events = p.total_evicted_blocks
+    _evict_images(p)
+    assert not p.paged_state_checkpoints.contains(image)
+    assert images.catalogue.could_serve(image)
+    fates = p.state_checkpoint_fates()
+    assert fates["image_spills"] == 1 and fates["state_offload_indexed"] == 1
+    assert p.total_evicted_blocks == kv_events
+    keys = images.unit_hashes(image)
+    assert None not in p.kv.image_unit_slots(keys)
+
+    asks = p.kv.umbp.copy_asks
+    nxt = _seq(TOKENS[:40] + [7] * 8)
+    assert _admit(p, nxt) == 9
+    assert p.kv.umbp.copy_asks == asks  # claimed back: no ask at all
+    assert p.state_checkpoint_fates()["image_claims"] == 1
+    (restore,) = p.take_state_maintenance_ops().checkpoint_restores
+    assert restore.dst_slot == nxt.state_slot
+    # Admitted: the hold went, the restore's pin is what keeps it.
+    assert images._admission == {}
+
+
+def test_an_image_spent_from_the_pool_comes_back_from_the_store(pools):
+    p = _p()
+    chain = _turn(p, TOKENS[:40])
+    _evict_images(p)
+    # A request holds the prompt while the rest of the pool is spent.
+    holder = Sequence(TOKENS[:40], BLOCK)
+    p.copies_suppressed = True
+    p.allocate(holder, p.can_allocate(holder))
+    p.copies_suppressed = False
+    taken = []
+    while p.kv.num_free:
+        taken.append(p.kv.pop())
+        p.kv.allocate(taken[-1])
+    for block_id in taken:
+        p.kv.free(block_id)
+    p.deallocate(holder)
+    keys = p.state_images.unit_hashes(chain[8])
+    assert p.kv.image_unit_slots(keys) == [None] * 3
+
+    nxt = _seq(TOKENS[:40] + [7] * 8)
+    assert p.shared_prefix_pending(nxt)
+    assert p.shared_copy_blocks(nxt) == 3  # the image's units, no KV
+    assert _admit(p, nxt) == 9
+    fates = p.state_checkpoint_fates()
+    assert fates["image_fetches"] == 1 and fates["state_offload_loads_completed"] == 1
+    (restore,) = p.take_state_maintenance_ops().checkpoint_restores
+    assert len(restore.unit_ids) == 3
+
+
+def test_a_vanished_image_leaves_the_catalogue_and_the_hit_rebuilds_lower(pools):
+    p = pools
+    p = _p()
+    chain = _turn(p, TOKENS[:40])
+    _evict_images(p)
+    keys = p.state_images.unit_hashes(chain[8])
+    holder = Sequence(TOKENS[:40], BLOCK)
+    p.copies_suppressed = True
+    p.allocate(holder, p.can_allocate(holder))
+    p.copies_suppressed = False
+    taken = []
+    while p.kv.num_free:
+        taken.append(p.kv.pop())
+        p.kv.allocate(taken[-1])
+    for block_id in taken:
+        p.kv.free(block_id)
+    p.deallocate(holder)
+    pools_model = p.kv.umbp._client
+    pools_model.drop(p.kv.umbp.pool_id, _key(keys[2]))
+
+    nxt = _seq(TOKENS[:40] + [7] * 8)
+    assert _admit(p, nxt) == 0  # no image, and the rebuild rung lies within
+    fates = p.state_checkpoint_fates()
+    assert fates["image_verify_misses"] == 1
+    assert not p.state_images.catalogue.could_serve(chain[8])
+
+
+def test_a_demoted_short_or_cleared_image_does_not_stay(pools):
+    # The prompt-end anchors alone, no demand rung beside them.
+    p = _p(state_checkpoint_demand=False)
+    images = p.state_images
+    chain = _turn(p, TOKENS[:16])  # its anchor holds 12 tokens: short
+    assert p.paged_state_checkpoints.contains(chain[2])
+    _evict_images(p)
+    assert images.spills == 0 and images.spills_skipped_short == 1
+    long_chain = _turn(p, TOKENS[:40])
+    p.paged_state_checkpoints.store.demote(long_chain[8])
+    _evict_images(p)
+    assert images.spills == 0 and images.spills_skipped_demoted == 1
+    _turn(p, TOKENS[40:80])
+    p.clear_cache()
+    assert images.spills == 0 and not images.catalogue.hashes
+    assert p.kv.umbp.eviction_stats()["image_units_cached"] == 0
+
+
+def test_an_orphaned_image_stays_in_the_pool(pools):
+    p = _p(num_blocks=16)
+    chain = _turn(p, TOKENS[:40])
+    image = chain[8]
+    # Fresh blocks spend the prompt's: its boundary block takes the image along.
+    taken = []
+    while p.paged_state_checkpoints.contains(image):
+        taken.append(p._fresh_block())
+    assert p.state_images.spills == 1
+    assert p.state_images.catalogue.could_serve(image)
+
+
+def test_a_second_request_waits_for_the_image_the_first_brings_in(pools):
+    p = _p()
+    chain = _turn(p, TOKENS[:40])
+    _evict_images(p)
+    holder = Sequence(TOKENS[:40], BLOCK)
+    p.copies_suppressed = True
+    p.allocate(holder, p.can_allocate(holder))
+    p.copies_suppressed = False
+    taken = []
+    while p.kv.num_free:
+        taken.append(p.kv.pop())
+        p.kv.allocate(taken[-1])
+    for block_id in taken:
+        p.kv.free(block_id)
+    p.deallocate(holder)
+    gate = __import__("threading").Event()
+    client = p.kv.umbp._client
+    fetch = client.fetch
+
+    def held_fetch(pool_id, keys, dst_slots=(), probe_only=False):
+        if dst_slots:
+            gate.wait(10)
+        return fetch(pool_id, keys, dst_slots, probe_only)
+
+    client.fetch = held_fetch
+    asks = p.kv.umbp.copy_asks
+    first, second = _seq(TOKENS[:40] + [7] * 8), _seq(TOKENS[:40] + [8] * 8)
+    assert p.shared_prefix_pending(first)
+    assert p.shared_prefix_pending(second)  # waits for `first`'s image
+    assert p.kv.umbp.copy_asks == asks + 1
+    gate.set()
+    assert _admit(p, first) == 9
+    assert not p.shared_prefix_pending(second)
+    assert p.can_allocate(second) == 9
+    del chain
+
+
+def test_a_held_image_goes_at_deallocation_or_after_its_hold(pools, monkeypatch):
+    p = _p()
+    chain = _turn(p, TOKENS[:40])
+    _evict_images(p)
+    store = p.paged_state_checkpoints.store
+    seq = _seq(TOKENS[:40] + [7] * 8)
+    p.shared_prefix_pending(seq)  # claimed back and held for `seq`
+    checkpoint = store.lookup(chain[8])
+    assert store.records[checkpoint].pin_count == 1
+    p.deallocate(seq)
+    assert store.records[checkpoint].pin_count == 0
+    again = _seq(TOKENS[:40] + [8] * 8)
+    _evict_images(p)
+    p.shared_prefix_pending(again)
+    checkpoint = store.lookup(chain[8])
+    assert store.records[checkpoint].pin_count == 1
+    monkeypatch.setattr(pool_state_images, "ADMISSION_HOLD_S", 0.0)
+    held = p.state_images._admission
+    held[again.id] = (held[again.id][0], 0.0)
+    p.complete_previous_state_batch()
+    assert store.records[checkpoint].pin_count == 0
+    assert p.state_checkpoint_fates()["image_pins_expired"] == 1
+
+
+def test_d_keeps_no_image_and_a_split_pool_keeps_them_in_its_shared_part(pools):
+    d = _p(umbp_fetch=False)
+    assert d.state_images is None
+    assert d.paged_state_checkpoints.store.image_sink is None
+    split = _p(num_blocks=32, umbp_ratio=0.5)
+    assert split.kv.offset > 0 and split.kv.units_ride_pool
+    chain = _turn(split, TOKENS[:40])
+    record = split.paged_state_checkpoints.store
+    units = record.records[record.lookup(chain[8])].unit_ids
+    assert all(u >= split.kv.offset for u in units)
+
+
+def test_without_checkpoints_the_pool_keeps_no_image(pools):
+    bm = BlockManager(
+        MockConfig(
+            kv_cache_block_size=BLOCK, num_kvcache_blocks=24, enable_prefix_caching=True
+        )
+    )
+    assert bm.state_images is None and not bm.kv.carries_unit_images
+    assert not bm.kv.fences_pipeline_progress
+
+
+def test_an_image_fetched_into_other_units_is_the_ring_byte_for_byte():
+    """The pool moves an image as whole units under their keys; gathered back
+    into another slot's ring it is the ring it was stored from, the Mooncake
+    Store's object byte for byte."""
+    import ctypes
+
+    import torch
+    from test_draft_window_moriio_store import _ring_stage
+
+    import atom.spec_decode.draft_window_state as dws
+
+    ring, memory = _ring_stage()
+    spec = ring.model_runner.state_runtime.checkpoint_spec
+
+    def launch(descriptor, plan):
+        for src, dst, size in descriptor.tolist():
+            ctypes.memmove(dst, src, size)
+
+    generator = torch.Generator().manual_seed(1)
+    for view in ring.state_entry_views(0):
+        view.copy_(torch.randint(0, 256, view.shape, generator=generator).byte())
+    obj = torch.cat([v.clone() for v in ring.state_entry_views(0)])
+    store_op = SimpleNamespace(
+        src_slot=0,
+        unit_ids=(4, 7),
+        total_bytes=spec.op_bytes,
+        layout_id=spec.layout_id,
+        prefix_hash=-1,
+    )
+    original = dws.launch_copy_descriptor
+    dws.launch_copy_descriptor = launch
+    try:
+        ring.execute_paged_state_copies([store_op], [])
+        # The pool's copy: each unit's bytes, in every region, to a new unit.
+        unit = ring._target_regions()[0].unit_bytes
+        for region in memory:
+            for src, dst in ((4, 1), (7, 9)):
+                region[dst * unit : (dst + 1) * unit] = region[
+                    src * unit : (src + 1) * unit
+                ].clone()
+        restore = SimpleNamespace(
+            dst_slot=2,
+            unit_ids=(1, 9),
+            total_bytes=spec.op_bytes,
+            layout_id=spec.layout_id,
+            prefix_hash=-1,
+        )
+        ring.execute_paged_state_copies([], [restore])
+    finally:
+        dws.launch_copy_descriptor = original
+    assert torch.equal(torch.cat(list(ring.state_entry_views(2))), obj)
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_the_image_check_counts_a_restore_that_disagrees(monkeypatch, corrupt):
+    import ctypes
+
+    import torch
+    from test_draft_window_moriio_store import _ring_stage
+
+    import atom.spec_decode.draft_window_state as dws
+
+    monkeypatch.setenv("ATOM_STATE_IMAGE_VERIFY", "1")
+    ring, memory = _ring_stage()
+    assert ring._verify
+    spec = ring.model_runner.state_runtime.checkpoint_spec
+
+    def launch(descriptor, plan):
+        for src, dst, size in descriptor.tolist():
+            ctypes.memmove(dst, src, size)
+
+    monkeypatch.setattr(dws, "launch_copy_descriptor", launch)
+    for view in ring.state_entry_views(0):
+        view.copy_(torch.randint(0, 256, view.shape).byte())
+
+    def op(**fields):
+        return SimpleNamespace(
+            unit_ids=(4, 7),
+            total_bytes=spec.op_bytes,
+            layout_id=spec.layout_id,
+            prefix_hash=0x77,
+            **fields,
+        )
+
+    ring.execute_paged_state_copies([op(src_slot=0)], [])
+    if corrupt:
+        memory[1][4 * ring._target_regions()[0].unit_bytes] ^= 0xFF
+    ring.execute_paged_state_copies([], [op(dst_slot=2)])
+    assert ring.image_mismatches == int(corrupt) and ring.images_unverified == 0
+    unknown = op(dst_slot=1)
+    unknown.prefix_hash = 0x99
+    ring.execute_paged_state_copies([], [unknown])
+    assert ring.images_unverified == 1
+
+
+def test_without_the_image_check_ops_carry_no_hash(monkeypatch):
+    monkeypatch.delenv("ATOM_STATE_IMAGE_VERIFY", raising=False)
+    store = _store()
+    op = store.begin_store(5, src_slot=0)
+    store.complete_inflight()
+    assert op.prefix_hash == -1
+    assert store.begin_restore(5, dst_slot=1).prefix_hash == -1
+    monkeypatch.setenv("ATOM_STATE_IMAGE_VERIFY", "1")
+    checked = _store()
+    assert checked.begin_store(6, src_slot=0).prefix_hash == 6
+
+
+def test_a_pool_built_without_raw_units_takes_no_image_ask():
+    pool = make_pool(StoreL1(), "kv", 8)
+    assert isinstance(pool, UmbpL1Pool)
+    ask = _Ask([(0, 0xA1, [1, 2, 3])])
+    assert not pool.fetch_async("req", [], lambda i: None, image=ask)
+    assert ask.got == [] and ask.lost_ == []

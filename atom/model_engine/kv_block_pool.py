@@ -79,6 +79,12 @@ class KVBlockPool(ABC):
     #: read or fill are written and read by copies those batches carry.
     fences_pipeline_progress: bool = False
 
+    #: Whether a checkpoint image leaving HBM may stay in this pool, its raw
+    #: units published under keys of their own (`spill_units`), to be claimed
+    #: back (`claim_image_units`) or copied in with a prefix (`fetch_async`'s
+    #: `image`). `PoolStateImages` keeps the catalogue.
+    carries_unit_images: bool = False
+
     # ------------------------------- counts -------------------------------- #
     @property
     @abstractmethod
@@ -185,6 +191,28 @@ class KVBlockPool(ABC):
         self, unit_ids: Iterable[int], old_owner: Hashable, new_owner: Hashable
     ) -> None: ...
 
+    def spill_units(
+        self, unit_ids: Iterable[int], owner: Hashable, keys: Sequence[int]
+    ) -> bool:
+        """Release `owner`'s raw units as an image kept under `keys`, one a
+        unit (`carries_unit_images`); False, releasing nothing, where the pool
+        cannot keep them."""
+        return False
+
+    def image_unit_slots(self, keys: Sequence[int]) -> list[int | None]:
+        """The free block holding each image unit key here, or None."""
+        return [None] * len(keys)
+
+    def claim_image_units(
+        self,
+        keys: Sequence[int],
+        owner: Hashable,
+        pieces: Sequence[int] | None = None,
+    ) -> list[int] | None:
+        """Take an image's units still cached here back as raw units of
+        `owner`, all or none; None where none are."""
+        return None
+
     # ------------------------------ resizing ------------------------------- #
     @abstractmethod
     def extend(self, count: int) -> int:
@@ -213,10 +241,13 @@ class KVBlockPool(ABC):
         owner: Hashable,
         hashes: Sequence[int],
         tokens_of: Callable[[int], array.array],
+        image=None,
     ) -> bool:
         """Start making the leading run of `hashes` resident in the background,
         for `owner`. True while that copy is in flight (`fetch_pending`); its
-        blocks are indexed by `poll_fetches` once it lands."""
+        blocks are indexed by `poll_fetches` once it lands. `image`: images
+        the copy may bring along (`carries_unit_images`), passed only where
+        there are some."""
         return False
 
     def fetch_pending(self, owner: Hashable) -> bool:

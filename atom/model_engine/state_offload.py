@@ -11,6 +11,7 @@ disk would be a pure false-positive generator. Index and bytes share one server
 lifetime.
 """
 
+import hashlib
 import logging
 import os
 from collections import OrderedDict
@@ -21,6 +22,45 @@ from time import monotonic
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
+
+_HASH_MASK = (1 << 64) - 1
+
+#: The namespace of the checkpoint images a KV pool keeps beside its blocks
+#: (`pool_state_images.PoolStateImages`), under `state_key_prefixes`.
+POOL_IMAGE_NAMESPACE = "atom-pool-image-v1"
+
+
+def state_key_prefixes(
+    namespace: str, rank: int, world: int, layout_id: str
+) -> tuple[str, str]:
+    """`(key prefix, group prefix)` of a worker's checkpoint images: keys per
+    worker, groups per hash, so a checkpoint's parts are evicted together.
+    The Mooncake Store's state tier and a pool's image layer name images
+    alike."""
+    layout = hashlib.sha256(layout_id.encode()).hexdigest()[:16]
+    return (
+        f"{namespace}/w{int(rank)}of{int(world)}/state-{layout}",
+        f"{namespace}/state-{layout}",
+    )
+
+
+def state_image_key(key_prefix: str, h: int) -> str:
+    """The key of checkpoint image `h` under `key_prefix`."""
+    return f"{key_prefix}/{int(h) & _HASH_MASK:016x}"
+
+
+def pool_image_unit_hashes(key_prefix: str, h: int, units: int) -> list[int]:
+    """The 64-bit keys a pool keeps image `h`'s `units` PAGE units under, in
+    unit order: `state_image_key` and the unit's index, through BLAKE2b, apart
+    from the chained block hashes its KV is keyed by."""
+    key = state_image_key(key_prefix, h)
+    return [
+        int.from_bytes(
+            hashlib.blake2b(f"{key}/u{i}".encode(), digest_size=8).digest(), "little"
+        )
+        for i in range(units)
+    ]
+
 
 #: Seconds a confirmed image is trusted per GiB of LMCache pool: a quarter of
 #: the time the pool takes to turn over at 1 GiB/s of new stores.

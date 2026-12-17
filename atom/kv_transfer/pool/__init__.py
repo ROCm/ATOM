@@ -29,5 +29,8 @@ def register_backends(factory) -> None:
         # checkpoint image this rank holds (raw PAGE units, in this pool's
         # UMBP part at a share ratio of 1), and past it a copied prefix
         # resumes on a ring its prefill rebuilds (`BlockManager._pool_rebuild`).
+        # An image that leaves HBM stays in the pool under keys of its own and
+        # comes back before admission (`PoolStateImages`), as the Store's
+        # state tier keeps its images beyond HBM.
         keeps_draft_window_state=True,
     )
