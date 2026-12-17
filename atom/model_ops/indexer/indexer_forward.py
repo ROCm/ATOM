@@ -665,6 +665,7 @@ def _row_parallel_select(
         weight_scale=weight_scale,
         stable=stable,
         out=topk_indices[: rows.out_rows],
+        sampled_topk=True,
     )
     own = slice(plan.first, plan.end)
     triton_dcp_sparse_prefill_kv_index(

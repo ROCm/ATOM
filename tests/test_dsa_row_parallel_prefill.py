@@ -692,9 +692,11 @@ def test_row_parallel_selection_scores_and_maps_only_its_rows(monkeypatch):
         "score_topk",
         "triton_dcp_sparse_prefill_kv_index",
     ]
-    (_, (index_cache, rows), _kw), (_, args, kw) = called
+    (_, (index_cache, rows), score_kw), (_, args, kw) = called
     # Its rows alone: a world of one, nothing gathered.
     assert index_cache is cache
+    # A prefill's wide bands may take the sampled top-k, as the other paths'.
+    assert score_kw["sampled_topk"] is True
     assert rows == ("rows", {"split": split._replace(world=1)})
     own = slice(plan.first, plan.end)
     indptr, batch_ids, topk, kv, world = args
