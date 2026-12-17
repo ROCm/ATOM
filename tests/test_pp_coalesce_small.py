@@ -14,11 +14,12 @@ with stubbed_aiter():
     from atom.model_engine.pp_engine_core import PPEngineCoreProc
 
 
-def head(monkeypatch, *, producer=True, inflight=4, pending=500, clock=None):
+def head(monkeypatch, *, producer=True, inflight=4, pending=500, clock=None, pp_size=4):
     now = clock if clock is not None else [100.0]
     monkeypatch.setattr(pp_engine_core.time, "monotonic", lambda: now[0])
     core = PPEngineCoreProc.__new__(PPEngineCoreProc)
     core._coalesces_small = producer
+    core.pp_size = pp_size
     core._coalesce_since = None
     core._in_flight = [object()] * inflight
     core.scheduler = SimpleNamespace(
@@ -32,6 +33,16 @@ def head(monkeypatch, *, producer=True, inflight=4, pending=500, clock=None):
 def test_a_pipeline_short_of_the_depth_is_never_held(monkeypatch, inflight):
     core, _ = head(monkeypatch, inflight=inflight)
     assert not core._holds_small_launch()
+
+
+def test_a_pp8_pipeline_holds_only_with_every_stage_busy(monkeypatch):
+    # Eight stages: four in flight leave four stages idle.
+    core, _ = head(monkeypatch, inflight=4, pp_size=8)
+    assert not core._holds_small_launch()
+    core, _ = head(monkeypatch, inflight=7, pp_size=8)
+    assert not core._holds_small_launch()
+    core, _ = head(monkeypatch, inflight=8, pp_size=8)
+    assert core._holds_small_launch()
 
 
 @pytest.mark.parametrize("pending", [0, 2048, 9000])
@@ -75,7 +86,7 @@ def test_a_head_capped_at_the_stage_count_never_holds(monkeypatch, pp_size):
     """With the default cap (in flight <= stage count, no IPC boundary) the
     head reaches the hold check with fewer than 4 batches in flight: a
     PP<=4 pipeline launches as it always did."""
-    core, _ = head(monkeypatch, inflight=pp_size - 1)
+    core, _ = head(monkeypatch, inflight=pp_size - 1, pp_size=pp_size)
     core.pp_max_inflight = pp_size
 
     def schedule():

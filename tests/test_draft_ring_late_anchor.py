@@ -195,6 +195,19 @@ def test_a_tail_past_the_late_window_is_still_cut():
     assert anchor and stored and forwards == 2
 
 
+def test_a_prompt_ending_on_the_grid_keeps_the_anchor_cut():
+    """The prompt end keeps a grid checkpoint of its own: the late anchor
+    would be superseded by it, so the anchor is still cut and filed, and an
+    identical resend resumes there."""
+    tokens = list(range(100, 100 + 208))  # 13 blocks, on a 208-token grid
+    for late in (0, 16):
+        bm = _bm(late, interval=208)
+        _resumed, anchor, forwards, stored = _run_turn(bm, tokens)
+        assert anchor and stored and forwards == 2, late
+        resumed, *_ = _run_turn(bm, tokens)
+        assert resumed == anchor, late
+
+
 def test_a_draft_rank_logs_the_ring_geometry(caplog):
     """The boot line both sides of a P/D pair are gated on."""
     from types import SimpleNamespace

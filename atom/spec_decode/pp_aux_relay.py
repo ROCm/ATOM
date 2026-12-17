@@ -71,7 +71,9 @@ class PPAuxRelay:
         # A recorded prefill token graph (`ATOM_PP_PREFILL_TOKEN_GRAPH`) runs no
         # hook when it replays, so its capture writes into `_resident`, one
         # buffer of the largest bucket's rows the recording baked in
-        # (`reserve`), and `pack` hands over a copy of its rows.
+        # (`reserve`), and `pack` hands over a copy of its rows. A tap that
+        # still runs eagerly around a replay (an embedding outside the graph)
+        # writes there too, so the step's columns stay in one buffer.
         self._send: torch.Tensor | None = None
         self._resident: torch.Tensor | None = None
         self._col = {lid: col for col, lid in enumerate(self.outgoing_ids)}
@@ -120,7 +122,7 @@ class PPAuxRelay:
         def write(tensor, _tokens):
             # TBO is refused under PP, so a forward is never split into ubatches.
             if opens:
-                if _graph_mode() == "record":
+                if _graph_mode() is not None:  # recording or replaying
                     self._send = self._resident_rows(tensor.shape[0])
                 else:
                     self._send = torch.empty(
@@ -141,12 +143,12 @@ class PPAuxRelay:
             self._check_received(received)
             if not self.own_ids:
                 return received[:num_tokens]
-        # Hand the step's buffer over: the send path owns it from here. A
-        # replayed graph wrote into the resident buffer, which the next replay
-        # writes over while the send may still read: its rows are copied.
-        # A step that fell back to eager captured into its own buffer: that one.
+        # Hand the step's buffer over: the send path owns it from here. Under a
+        # replay every capture, recorded or eager, wrote the resident buffer,
+        # which the next replay writes over while the send may still read:
+        # its rows are copied.
         send, self._send = self._send, None
-        if send is None and _graph_mode() == "replay":
+        if _graph_mode() == "replay":
             send = self._resident_rows(num_tokens).clone()
         assert (
             send is not None and send.shape[0] == num_tokens

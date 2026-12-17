@@ -51,7 +51,7 @@ def _cpu_query_runner(monkeypatch, slots=1):
     ]
     owners, groups = zip(*(bind(variables) for variables in ring))
     runner = SimpleNamespace(
-        pp_eager_token_graphs=False,
+        pp_token_graphs=None,
         forward_vars=ring[0],
         _fv_ring=ring,
         _fv_idx=0,

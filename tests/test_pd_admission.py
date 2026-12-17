@@ -1196,6 +1196,27 @@ def test_producer_is_unaffected():
     assert sched._receive_bypasses_delayer() is False
 
 
+def test_a_consumer_composed_with_an_offload_tier_still_bypasses(seq_factory):
+    class Conn:  # a MultiConnector: P/D consumer + offload tier
+        is_producer = False
+        is_offload = True
+
+    sched = Scheduler.__new__(Scheduler)
+    sched.kv_connector = Conn()
+    assert sched._receive_bypasses_delayer() is True
+    receive = seq_factory(
+        list(range(8)), kv_transfer_params={"do_remote_prefill": True}
+    )
+    assert Scheduler._is_remote_receive(receive)
+    receive.kv_transfer_params["do_remote_prefill"] = False  # queued
+    receive.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert Scheduler._is_remote_receive(receive)
+    # The offload tier's own load parks the same way but is no P/D receive.
+    load = seq_factory(list(range(8)))
+    load.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert not Scheduler._is_remote_receive(load)
+
+
 def test_a_remote_request_left_to_prefill_locally_waits(build, monkeypatch):
     # A remote-prefill request the connector will not load (its receive is
     # gone) falls back to a local prefill: that waits for the delayer too.

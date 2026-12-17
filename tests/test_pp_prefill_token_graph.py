@@ -176,3 +176,50 @@ def test_each_ring_slot_records_and_replays_its_own_bucket(monkeypatch):
     assert got == ("replayed", ("variant", 1))
     TokenGraph._live.discard(owner.__dict__["_token_graph"])
     TokenGraph._sizes.clear()
+
+
+def test_only_eager_pp_with_the_flag_records(monkeypatch):
+    from aiter_stub import stubbed_aiter
+
+    with stubbed_aiter():
+        from atom.model_engine import pp_prefill_token_graphs as tg
+
+    def cfg(eager=True, pp=2):
+        return types.SimpleNamespace(enforce_eager=eager, pipeline_parallel_size=pp)
+
+    monkeypatch.delenv("ATOM_PP_PREFILL_TOKEN_GRAPH", raising=False)
+    assert not tg.wanted(cfg())
+    monkeypatch.setenv("ATOM_PP_PREFILL_TOKEN_GRAPH", "1")
+    assert tg.wanted(cfg())
+    assert not tg.wanted(cfg(eager=False))
+    assert not tg.wanted(cfg(pp=1))
+
+
+def test_a_rollout_runner_refuses_the_flag_before_it_builds():
+    """Sleep / wake recapture skips enforce_eager runners, so their token
+    graphs would replay freed weights: the RLHF runner refuses the flag before
+    `ModelRunner.__init__` allocates anything (its module needs the real AITER,
+    so this reads its source)."""
+    import ast
+    import pathlib
+
+    src = (
+        pathlib.Path(__file__).resolve().parent.parent
+        / "atom"
+        / "rollout"
+        / "model_runner_ext.py"
+    ).read_text()
+    cls = next(
+        n
+        for n in ast.parse(src).body
+        if isinstance(n, ast.ClassDef) and n.name == "RLHFModelRunner"
+    )
+    init = next(
+        n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__"
+    )
+    order = [ast.unparse(stmt) for stmt in init.body]
+    refusal = next(
+        i for i, text in enumerate(order) if "pp_prefill_token_graphs.wanted" in text
+    )
+    build = next(i for i, text in enumerate(order) if "super().__init__" in text)
+    assert refusal < build and "raise ValueError" in order[refusal]
