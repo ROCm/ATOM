@@ -551,6 +551,19 @@ def test_canonical_tool_parameters_keeps_what_holds_together(schema):
     assert normalization.canonical_tool_parameters(schema) == schema
 
 
+def test_canonical_tool_parameters_reads_a_long_ref_once():
+    # Each ref was kept as every prefix of its path: one entering 20,000
+    # anyOfs, in a literal, built 2e8 entries. A ref past 4 KiB reads as
+    # unresolved, as `_pointer` reads it, so the lone branch still collapses.
+    long_ref = {"$ref": "#/" + "/".join(["anyOf", "0"] * 20_000)}
+    start = time.monotonic()
+    out = normalization.canonical_tool_parameters(
+        {"default": long_ref, "anyOf": [{"type": "integer"}]}
+    )
+    assert time.monotonic() - start < 1
+    assert out == {"default": long_ref, "type": "integer"}
+
+
 def test_canonical_tool_parameters_reads_each_type_once():
     # 5,000 duplicate types against 5,000 values none matches took seconds.
     schema = {"type": ["string"] * 5000, "enum": list(range(5000))}

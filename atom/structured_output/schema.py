@@ -318,7 +318,7 @@ def canonical_tool_parameters(schema):
     a grammar holds a value to it, unless a ``$ref`` points into that
     ``anyOf`` (it would then name nothing). Everything else is kept.
     """
-    pointed = set()  # the paths of the nodes whose anyOf a local $ref enters
+    pointed: dict = {}  # the local refs' paths, as a trie of segments
     stack = [schema]
     while stack:  # not recursive: keywords no check reads may nest deep
         node = stack.pop()
@@ -326,36 +326,33 @@ def canonical_tool_parameters(schema):
             stack.extend(node)
         elif isinstance(node, dict):
             ref = node.get("$ref")
-            if isinstance(ref, str) and ref.startswith("#/"):
-                path = [
-                    part.replace("~1", "/").replace("~0", "~")
-                    for part in unquote(ref[2:]).split("/")
-                ]
-                pointed.update(
-                    tuple(path[:i]) for i, part in enumerate(path) if part == "anyOf"
-                )
+            # A longer ref reads as unresolved (`_pointer`): it names no branch.
+            if isinstance(ref, str) and ref.startswith("#/") and len(ref) <= 4096:
+                at = pointed
+                for part in unquote(ref[2:]).split("/"):
+                    at = at.setdefault(part.replace("~1", "/").replace("~0", "~"), {})
             stack.extend(node.values())
-    return _canonical(schema, (), pointed)
+    return _canonical(schema, pointed)
 
 
-def _canonical(schema, path: tuple, pointed: set):
-    """``canonical_tool_parameters`` for the node at ``path``."""
+def _canonical(schema, at: dict | None):
+    """``canonical_tool_parameters`` for a node; ``at``, the refs' trie under
+    its path, or None where no ref reaches below it."""
     if not isinstance(schema, dict):
         return schema
     out = dict(schema)
     for key in _MAPS:
         if isinstance(out.get(key), dict):
             out[key] = {
-                n: _canonical(v, (*path, key, n), pointed) for n, v in out[key].items()
+                n: _canonical(v, _trie_at(at, key, n)) for n, v in out[key].items()
             }
     for key in _SINGLES:
         if key in out:
-            out[key] = _canonical(out[key], (*path, key), pointed)
+            out[key] = _canonical(out[key], _trie_at(at, key))
     for key in _ARRAYS:
         if isinstance(out.get(key), list):
             out[key] = [
-                _canonical(v, (*path, key, str(i)), pointed)
-                for i, v in enumerate(out[key])
+                _canonical(v, _trie_at(at, key, str(i))) for i, v in enumerate(out[key])
             ]
     if (
         "required" in out
@@ -391,10 +388,17 @@ def _canonical(schema, path: tuple, pointed: set):
         and len(branches) == 1
         and isinstance(branches[0], dict)
         and set(out) - _ANNOTATIONS == {"anyOf"}
-        and path not in pointed
+        and not (at and "anyOf" in at)
     ):
         out = {k: v for k, v in out.items() if k != "anyOf"} | branches[0]
     return out
+
+
+def _trie_at(at: dict | None, *keys: str) -> dict | None:
+    """The refs' trie ``keys`` below ``at``, or None where no ref reaches."""
+    for key in keys:
+        at = at.get(key) if at else None
+    return at or None
 
 
 def _pattern(validator, pattern, instance, schema):
