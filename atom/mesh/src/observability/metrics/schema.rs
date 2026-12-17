@@ -445,7 +445,7 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
     MetricSpec {
         name: names::WORKER_PREFILL_TOKENS,
         kind: MetricKind::Gauge,
-        help: "Tokens charged to a worker (url@rank) whose prefill has not finished: the policy's uncached estimate when it gives one (agentic), else the whole prompt; HTTP P/D prefills and HTTP, ext-proc and gRPC single-worker requests with counted or estimated tokens",
+        help: "Tokens charged to a worker (url@rank) whose prefill has not finished: the policy's uncached estimate when it gives one (agentic), else the whole prompt; P/D prefills (HTTP and gRPC) and HTTP, ext-proc and gRPC single-worker requests with counted or estimated tokens",
         status: MetricStatus::Active,
     },
     MetricSpec {
