@@ -2872,10 +2872,11 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         the same model, so every rank answers alike."""
         if self._dsa_row_parallel_layers is None:
             runner = self.model_runner
-            models = [getattr(runner, "model", None)]
+            models = [runner.model]
+            # A runner without a speculative method builds no drafter.
             drafter = getattr(runner, "drafter", None)
-            if drafter is not None and not getattr(drafter, "is_block_drafter", False):
-                models.append(getattr(drafter, "model", None))
+            if drafter is not None and not drafter.is_block_drafter:
+                models.append(drafter.model)
             sparse = [
                 module
                 for model in models

@@ -444,6 +444,7 @@ def _sparse_attn_indexer_body(
             cache_layout=indexer_module._index_cache_layout,
         )
         return
+    # A plugin's attention metadata (vLLM, SGLang) carries no such field.
     row_parallel = getattr(attn_metadata, "dsa_row_parallel", None)
     if row_parallel is not None and context.is_prefill:
         return _row_parallel_select(

@@ -1930,7 +1930,7 @@ class MLAAttention(nn.Module):
             (self.dcp_world_size > 1, "DCP is off"),
             (self.qrep_enabled, "no query replication"),
             (
-                self.pbm_enabled and getattr(self, "W_V_dcp_scale", 0) is None,
+                self.pbm_enabled and self.W_V_dcp_scale is None,
                 "no BF16 group V projection",
             ),
             (self.dcp_sparse_prefill_plan_native, "no native persistent plan"),
@@ -4145,6 +4145,7 @@ class MLAAttention(nn.Module):
         kv_cache_data = forward_context.kv_cache_data
         kv_cache = kv_cache_data[f"layer_{self.layer_num}"].k_cache
 
+        # A plugin's attention metadata (vLLM, SGLang) carries no such field.
         row_parallel = getattr(attn_metadata, "dsa_row_parallel", None)
         if row_parallel is not None and context.is_prefill and use_prefill_mla:
             if not self.dsa_row_parallel:
