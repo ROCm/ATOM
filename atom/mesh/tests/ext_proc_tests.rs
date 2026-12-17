@@ -349,22 +349,54 @@ async fn non_streaming_prefill_is_released_by_the_kv_event_or_the_first_response
         ..Default::default()
     })
     .await;
+    let tokenizer: Arc<dyn mesh::tokenizer::traits::Tokenizer> =
+        Arc::new(mesh::tokenizer::MockTokenizer::new());
+    fixture
+        .app
+        .tokenizer_registry
+        .load("mock-id", "test-model", "mock", || async { Ok(tokenizer) })
+        .await
+        .unwrap();
     let mut publisher = followed(&fixture).await;
-    for (prompt, event) in [
-        ((1..=8).collect::<Vec<u32>>(), false),
-        ((11..=18).collect(), true),
-    ] {
+    // A text prompt is watched on the ids ingress encodes it to, with the special tokens.
+    let text = "Hello world test token system user assistant .";
+    let encoded = mesh::tokenizer::traits::Encoder::encode(
+        &mesh::tokenizer::MockTokenizer::new(),
+        text,
+        true,
+    )
+    .unwrap();
+    let encoded = encoded.token_ids().to_vec();
+    for (seq, (body, prompt, event)) in [
+        (
+            serde_json::json!({"input_ids": (1..=8).collect::<Vec<u32>>()}),
+            (1..=8).collect::<Vec<u32>>(),
+            false,
+        ),
+        (
+            serde_json::json!({"input_ids": (11..=18).collect::<Vec<u32>>()}),
+            (11..=18).collect(),
+            true,
+        ),
+        (serde_json::json!({"text": text}), encoded, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut body = body;
+        body["model"] = serde_json::json!("test-model");
         let mut stream = fixture.open().await;
         stream.request_headers("/generate").await;
-        let body = serde_json::json!({"model": "test-model", "input_ids": prompt});
         stream.body(body.to_string().as_bytes(), true).await;
         assert!(matches!(stream.recv().await, Response::RequestHeaders(_)));
         assert!(matches!(stream.recv().await, Response::RequestBody(_)));
-        assert_eq!(fixture.worker.prefill_tokens(), 8);
+        assert_eq!(fixture.worker.prefill_tokens(), 8, "{body}");
         if event {
-            let stored = serde_json::json!([{"type": "BlockStored", "block_hashes": [14, 18],
+            // Each block hashed as its last token.
+            let hashes: Vec<u32> = prompt.chunks(4).map(|block| block[3]).collect();
+            let stored = serde_json::json!([{"type": "BlockStored", "block_hashes": hashes,
                 "token_ids": prompt, "block_size": 4, "medium": "GPU"}]);
-            publish(&mut publisher, 1, stored).await;
+            publish(&mut publisher, seq as u64, stored).await;
             tokio::time::timeout(Duration::from_secs(3), async {
                 while fixture.worker.prefill_tokens() != 0 {
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -375,7 +407,11 @@ async fn non_streaming_prefill_is_released_by_the_kv_event_or_the_first_response
         }
         stream.response_headers(false).await;
         // Released by the event before the response; without it, by the first body.
-        assert_eq!(fixture.worker.prefill_tokens(), if event { 0 } else { 8 });
+        assert_eq!(
+            fixture.worker.prefill_tokens(),
+            if event { 0 } else { 8 },
+            "{body}"
+        );
         stream.response_body(b"{}", true).await;
         fixture.unloaded().await;
         assert_eq!(fixture.worker.prefill_tokens(), 0);

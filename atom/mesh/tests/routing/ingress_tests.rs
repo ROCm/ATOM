@@ -693,10 +693,14 @@ async fn a_regular_server_or_transport_error_releases_the_session_binding() {
 }
 
 /// A non-streaming request's prefill stays charged until its rank stores the prompt's
-/// last full block or, without that event, until the response's first byte.
+/// last full block or, without that event, until the response's first byte. A text
+/// prompt is watched on the ids ingress encodes it to, with the special tokens.
 #[tokio::test]
 async fn non_streaming_prefill_is_released_by_the_kv_event_or_the_first_byte() {
-    use crate::kv_events::monitor::tests::{followed, publish_stored};
+    use crate::{
+        kv_events::monitor::tests::{followed, publish_stored},
+        tokenizer::{traits::Encoder, MockTokenizer},
+    };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (arrived, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
@@ -738,12 +742,34 @@ async fn non_streaming_prefill_is_released_by_the_kv_event_or_the_first_byte() {
     let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(&url).model_id("m").build());
     app.worker_registry.register(worker.clone());
     app.policy_registry.on_worker_added("m", None);
+    let tokenizer: Arc<dyn crate::tokenizer::traits::Tokenizer> = Arc::new(MockTokenizer::new());
+    app.tokenizer_registry
+        .load("mock-id", "m", "mock", || async { Ok(tokenizer) })
+        .await
+        .unwrap();
     let mut publisher = followed(app.kv_event_monitor.as_ref().unwrap(), &url).await;
-    for (prompt, event) in [
-        ((1..=8).collect::<Vec<u32>>(), false),
-        ((11..=18).collect(), true),
-    ] {
-        let body = json!({"model": "m", "input_ids": prompt, "stream": false});
+    let text = "Hello world test token system user assistant .";
+    let encoded = MockTokenizer::new().encode(text, true).unwrap();
+    let encoded = encoded.token_ids().to_vec();
+    for (seq, (body, prompt, event)) in [
+        (
+            json!({"input_ids": (1..=8).collect::<Vec<u32>>()}),
+            (1..=8).collect::<Vec<u32>>(),
+            false,
+        ),
+        (
+            json!({"input_ids": (11..=18).collect::<Vec<u32>>()}),
+            (11..=18).collect(),
+            true,
+        ),
+        (json!({"text": text}), encoded, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut body = body;
+        body["model"] = json!("m");
+        body["stream"] = json!(false);
         let request = InferenceEnvelope::parse(
             "/generate".parse().unwrap(),
             json_headers(),
@@ -760,9 +786,9 @@ async fn non_streaming_prefill_is_released_by_the_kv_event_or_the_first_byte() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(worker.prefill_tokens(), 8);
+        assert_eq!(worker.prefill_tokens(), 8, "{body}");
         if event {
-            publish_stored(&mut publisher, 1, &prompt).await;
+            publish_stored(&mut publisher, seq as u64, &prompt).await;
             for _ in 0..200 {
                 if worker.prefill_tokens() == 0 {
                     break;
@@ -771,7 +797,7 @@ async fn non_streaming_prefill_is_released_by_the_kv_event_or_the_first_byte() {
             }
         }
         // Released by the event while the engine still holds the response.
-        assert_eq!(worker.prefill_tokens(), if event { 0 } else { 8 });
+        assert_eq!(worker.prefill_tokens(), if event { 0 } else { 8 }, "{body}");
         replies.add_permits(1);
         let response = tokio::time::timeout(wait, response).await.unwrap().unwrap();
         assert_eq!(response.status(), http::StatusCode::OK);
@@ -1930,6 +1956,66 @@ async fn chat_tokens_differ_by_image_url_under_a_real_template() {
     }
     assert_ne!(tokens[0], tokens[1]);
     assert_eq!(tokens[0], tokens[2]);
+}
+
+/// On ATOM, a chat's `n` asks for samples of one prompt, so its encoded tokens stay the
+/// engine's; a `/v1/completions` prompt array's tokens encode its joined prompts, never
+/// stored as one.
+#[tokio::test]
+async fn a_chat_with_n_keeps_engine_ids_and_a_prompt_array_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = qwen2_vl_tokenizer(dir.path());
+    let pool = PreparePoolRuntime::new(default_pool()).unwrap();
+    let config = crate::config::RouterConfig {
+        policy: crate::config::PolicyConfig::Agentic {
+            request_token_equivalent: 512,
+            eviction_interval_secs: 120,
+            max_tree_size: 1 << 20,
+        },
+        backend: crate::config::BackendType::Atom,
+        ..Default::default()
+    };
+    let app = AppContext::from_config(config, 5, pool.handle())
+        .await
+        .unwrap();
+    let source = source.as_str();
+    let tokenizer: Arc<dyn crate::tokenizer::traits::Tokenizer> =
+        Arc::new(crate::tokenizer::HuggingFaceTokenizer::from_file(source).unwrap());
+    app.tokenizer_registry
+        .load("qwen2-vl-id", "m", source, || async { Ok(tokenizer) })
+        .await
+        .unwrap();
+    for (route, body, aligned) in [
+        (
+            "/v1/chat/completions",
+            json!({"model": "m", "n": 2, "messages": [{"role": "user", "content": "0123"}]}),
+            true,
+        ),
+        (
+            "/v1/completions",
+            json!({"model": "m", "prompt": ["0123", "4567"]}),
+            false,
+        ),
+    ] {
+        let sent = serde_json::to_vec(&body).unwrap();
+        let parsed = ParsedInference::parse(route, &sent).unwrap();
+        let routing = IngressRouting::new(&app);
+        let (metadata, tokens) = app
+            .prepare_pool
+            .submit(app.prepare_pool.prepare_deadline(), move |ctx| {
+                routing.prepare(&parsed, &sent, ctx)
+            })
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(metadata.batch_size, Some(2), "{route}");
+        let tokens = tokens.unwrap();
+        assert!(!tokens.is_empty(), "{route}");
+        assert_eq!(tokens.engine_ids().is_some(), aligned, "{route}");
+    }
 }
 
 /// A batch's nested `image_data` counts the items it holds.
