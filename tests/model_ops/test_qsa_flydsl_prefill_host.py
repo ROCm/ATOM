@@ -380,3 +380,29 @@ def test_forward_selects_into_the_kernel_buffer(modules, flydsl, monkeypatch, sh
     assert indices.shape == (TOKENS, plan.width) and plan.width > width
     assert torch.equal(indices[:, :width], _mark(TOKENS, width))
     assert bool((indices[:, width:] == -1).all())
+
+
+@pytest.mark.parametrize(
+    "num_heads, num_kv_heads, head_dim, supported",
+    [
+        (16, 2, 256, True),   # Qwen4-35B-A3B TP1 (GQA=8, HK=2)
+        (8, 1, 256, True),    # Qwen4-35B-A3B TP2 (GQA=8, HK=1)
+        (4, 1, 256, True),    # Qwen4-35B-A3B TP4 (GQA=4, HK=1)
+        (12, 1, 256, True),   # existing 12Q/1KV
+        (16, 1, 256, True),   # max GQA=16
+        (17, 1, 256, False),  # GQA > 16
+        (5, 2, 256, False),   # non-divisible GQA
+        (8, 0, 256, False),   # invalid kv heads
+        (8, 1, 128, False),   # unsupported head_dim
+    ],
+)
+def test_flydsl_fallback_reason_head_geometries(
+    modules, flydsl, num_heads, num_kv_heads, head_dim, supported
+):
+    reason = modules.qsa_attention.flydsl_fallback_reason(
+        4, 2048, num_heads, num_kv_heads, head_dim, kv_bf16=True
+    )
+    if supported:
+        assert reason is None
+    else:
+        assert reason is not None and "per-rank head shape" in reason
