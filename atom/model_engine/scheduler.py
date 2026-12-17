@@ -2134,7 +2134,9 @@ class Scheduler:
                 return True
             if not self._blocked_head_skippable(seq, time.monotonic()):
                 return False
-            # Phase 2 walks past it (`_walk_past_blocked_head`), so this probe does.
+            # Phase 2 walks past it (`_walk_past_blocked_head`), so this probe
+            # does, and like a lookup wait it does not count as examined.
+            examined -= 1
             lookup_skips -= 1
             if lookup_skips < 0:
                 break

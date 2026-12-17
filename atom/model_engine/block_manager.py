@@ -22,6 +22,7 @@ from atom.distributed.kv_events import (
     BlockStored,
     KVCacheEvent,
 )
+from atom.kv_transfer.disaggregation.pd_producer import pd_producer_configured
 from atom.kv_transfer.offload.load_math import chunk_floor, tier_load_tokens
 from atom.model_engine.kv_block import STATE_SLOT_CLASS, TOKEN_ITEMSIZE
 from atom.model_engine.kv_block_pool import KVBlockPool, make_block_pool
@@ -276,6 +277,9 @@ class BlockManager:
         self.late_anchor_tokens = int(
             getattr(self.state_rebuild, "late_anchor_tokens", 0) or 0
         )
+        # A P/D producer keeps a finished request's slot until its handoff, so
+        # a copy filed by its final prefill still runs (`_late_anchor_covers`).
+        self.slot_outlives_prefill = pd_producer_configured(config)
         self.enable_prefix_caching = config.enable_prefix_caching
         # Each seq's prompt-block hash chain, as `(cache_seed, chain)`
         # (`_prompt_hashes`). Content hashes only: pool hits and resource fit
@@ -2945,9 +2949,13 @@ class BlockManager:
         fit the bound, because under PP the next chunk may write the slot
         before this one retires and files the image. The forward must also
         start at or before the anchor, so the slot holds the rows below it.
-        A prompt whose end keeps a checkpoint of its own (on the interval grid)
-        keeps the cut at the anchor: that end checkpoint would supersede the
-        late one, and an identical resend needs the anchor."""
+        A prompt with a checkpoint of its own anywhere past the anchor (the
+        interval grid or a demand point, up to and at its end) keeps the cut at
+        the anchor: that checkpoint would supersede the late one, and an
+        identical resend needs the anchor. So does a request whose slot is
+        freed with its final prefill (`max_tokens` 1 outside a P/D producer,
+        whose slot outlives it until the handoff): the late copy runs in the
+        batch after, which would find it gone."""
         prompt_end = seq.num_prompt_tokens
         if not (
             self.late_anchor_tokens
@@ -2957,12 +2965,16 @@ class BlockManager:
             and anchor == seq.checkpoint_end_pos
         ):
             return False
+        if seq.max_tokens <= 1 and not self.slot_outlives_prefill:
+            return False
         applicable = [c for c in self.state_caches if c.applies(seq)]
-        return (
-            applicable == [self.paged_state_checkpoints]
-            and not self.paged_state_checkpoints.readable_midstep
-            and not self.checkpointers_at(seq, prompt_end)
-        )
+        if applicable != [self.paged_state_checkpoints] or (
+            self.paged_state_checkpoints.readable_midstep
+        ):
+            return False
+        hbs = self.hash_block_size
+        tail = range((anchor // hbs + 1) * hbs, prompt_end, hbs)
+        return not any(self.checkpointers_at(seq, pos) for pos in (*tail, prompt_end))
 
     def _late_anchor(self, seq: Sequence, start: int, pos: int) -> int:
         """The prompt-end anchor a forward over `[start, pos)` files, or 0:
