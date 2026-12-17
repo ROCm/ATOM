@@ -3493,9 +3493,6 @@ class Scheduler:
                 # Before the budget and `pd_admission`: a receive that rewrites
                 # part of the hit takes private pages for it.
                 if not self._lower_hbm_hit_for_receive(seq, hbm_probe):
-                    if self._walk_past_blocked_head(seq):
-                        prefix_waiters.append(seq)
-                        continue
                     self.waiting.appendleft(seq)
                     break
                 num_cached_blocks = hbm_probe.num_cached_blocks
