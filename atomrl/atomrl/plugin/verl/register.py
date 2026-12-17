@@ -510,7 +510,33 @@ def _make_engine_classes():
 
             return _wrapped
 
+        @staticmethod
+        def _assign_loss_normalizers(data):
+            """Attach the global token count and DP size verl's losses normalize by."""
+            import torch
+            import torch.distributed as dist
+            from tensordict import TensorDict
+            from verl.utils import tensordict_utils as tu
+
+            if not isinstance(data, TensorDict) or "loss_mask" not in data.keys():
+                return
+            loss_mask = data["loss_mask"]
+            if loss_mask.is_nested:
+                loss_mask = loss_mask.values()
+            num_tokens = loss_mask.sum()
+            dp_size = 1
+            if dist.is_initialized():
+                if torch.cuda.is_available():
+                    num_tokens = num_tokens.to(torch.cuda.current_device())
+                dist.all_reduce(num_tokens, op=dist.ReduceOp.SUM)
+                dp_size = dist.get_world_size()
+            tu.assign_non_tensor(
+                data, sp_size=1, batch_num_tokens=num_tokens.item(), dp_size=dp_size
+            )
+
         def _with_wrapped_loss(self, args, kwargs, original_data):
+            if args and args[0] is not None or kwargs.get("loss_function") is not None:
+                self._assign_loss_normalizers(original_data)
             if args:
                 args = (self._wrap_loss_function(args[0], original_data), *args[1:])
             elif "loss_function" in kwargs:
