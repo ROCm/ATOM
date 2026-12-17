@@ -208,10 +208,18 @@ def _host_table_available() -> bool:
         return False
     if is_plugin_mode():
         # The framework side decides whether ATOM's loader runs and the
-        # operator asked for the host table (PluginConfig.ple_host_table).
-        plugin_config = getattr(get_current_atom_config(), "plugin_config", None)
-        if not getattr(plugin_config, "ple_host_table", False):
-            logger.info("PLE n-gram table: in HBM (plugin mode, ple_host_table off)")
+        # operator asked for the host table (PluginConfig.ple_host_table); its
+        # atom.plugin.config logs why it refused an operator who asked.
+        plugin_config = get_current_atom_config().plugin_config
+        if plugin_config is None:
+            logger.info("PLE n-gram table: in HBM (plugin mode, no plugin_config)")
+            return False
+        if not plugin_config.ple_host_table:
+            logger.info(
+                "PLE n-gram table: in HBM (plugin mode, ple_host_table off: "
+                "--ple-offload-embedding not passed, or refused by the "
+                "'PLE n-gram table: ple_host_table off' line above)"
+            )
             return False
         # The host framework starts this process, so ATOM could not have set the
         # variable ROCr reads as the process opens the GPU. Without it the
@@ -232,7 +240,10 @@ def _host_table_available() -> bool:
         logger.info("PLE n-gram table: in HBM (host table not validated on %s)", arch)
         return False
     # A dummy load has nothing to page-lock; the loader fills the HBM embedding.
-    return not get_current_atom_config().load_dummy
+    if get_current_atom_config().load_dummy:
+        logger.info("PLE n-gram table: in HBM (dummy load)")
+        return False
+    return True
 
 
 class _Qwen4ExpHostEmbedding(HostTableHooks, nn.Module):

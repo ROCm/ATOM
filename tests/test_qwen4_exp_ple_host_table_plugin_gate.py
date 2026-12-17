@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 from aiter_stub import atom_without_aiter
 
+from atom.plugin.config import PluginConfig
 from atom.process_env import HOST_MEMORY_ENV
 from atom.utils import envs
 
@@ -51,12 +52,30 @@ def gate(monkeypatch, ple_layer):
 
 
 def _plugin(ple_host_table):
-    return SimpleNamespace(ple_host_table=ple_host_table)
+    return PluginConfig(ple_host_table=ple_host_table)
 
 
-@pytest.mark.parametrize("plugin_config", [None, SimpleNamespace(), _plugin(False)])
+@pytest.mark.parametrize("plugin_config", [None, PluginConfig(), _plugin(False)])
 def test_a_plugin_that_does_not_ask_keeps_the_table_in_hbm(gate, plugin_config):
     assert gate(plugin_config) is False
+
+
+@pytest.mark.parametrize(
+    ("plugin_config", "reason"),
+    [(None, "no plugin_config"), (_plugin(False), "ple_host_table off")],
+)
+def test_the_refusal_names_its_cause(gate, caplog, plugin_config, reason):
+    with caplog.at_level("INFO", logger="atom"):
+        assert gate(plugin_config) is False
+    assert f"in HBM (plugin mode, {reason}" in caplog.text
+
+
+def test_a_dummy_load_says_so(gate, monkeypatch, ple_layer, caplog):
+    config = SimpleNamespace(plugin_config=_plugin(True), load_dummy="zero")
+    monkeypatch.setattr(ple_layer, "get_current_atom_config", lambda: config)
+    with caplog.at_level("INFO", logger="atom"):
+        assert ple_layer._host_table_available() is False
+    assert "in HBM (dummy load)" in caplog.text
 
 
 def test_a_plugin_that_asks_puts_the_table_on_the_host(gate):
