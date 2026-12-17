@@ -385,15 +385,15 @@ def test_forward_selects_into_the_kernel_buffer(modules, flydsl, monkeypatch, sh
 @pytest.mark.parametrize(
     "num_heads, num_kv_heads, head_dim, supported",
     [
-        (16, 2, 256, True),   # Qwen4-35B-A3B TP1 (GQA=8, HK=2)
-        (8, 1, 256, True),    # Qwen4-35B-A3B TP2 (GQA=8, HK=1)
-        (4, 1, 256, True),    # Qwen4-35B-A3B TP4 (GQA=4, HK=1)
-        (12, 1, 256, True),   # existing 12Q/1KV
-        (16, 1, 256, True),   # max GQA=16
+        (16, 2, 256, True),  # Qwen4-35B-A3B TP1 (GQA=8, HK=2)
+        (8, 1, 256, True),  # Qwen4-35B-A3B TP2 (GQA=8, HK=1)
+        (4, 1, 256, True),  # Qwen4-35B-A3B TP4 (GQA=4, HK=1)
+        (12, 1, 256, True),  # existing 12Q/1KV
+        (16, 1, 256, True),  # max GQA=16
         (17, 1, 256, False),  # GQA > 16
-        (5, 2, 256, False),   # non-divisible GQA
-        (8, 0, 256, False),   # invalid kv heads
-        (8, 1, 128, False),   # unsupported head_dim
+        (5, 2, 256, False),  # non-divisible GQA
+        (8, 0, 256, False),  # invalid kv heads
+        (8, 1, 128, False),  # unsupported head_dim
     ],
 )
 def test_flydsl_fallback_reason_head_geometries(
