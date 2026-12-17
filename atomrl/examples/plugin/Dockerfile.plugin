@@ -24,14 +24,21 @@ RUN --mount=type=cache,target=/root/.cache/pip \
         "tomli>=2.0; python_version < '3.11'"
 ENV PYTHONPATH="/workspace/ATOM:/workspace/ATOM/atomrl:${PYTHONPATH:-}" \
     PYTHONDONTWRITEBYTECODE=1
-# Host requirements install against the base runtime, never over it.
-RUN pip freeze | grep -iE '^(torch|torchvision|torchaudio|triton|transformers|tokenizers|ray|vllm|numpy|safetensors|huggingface.hub|megatron.core)==' \
-        > /workspace/runtime-constraints.txt && \
+# Host requirements install against the base runtime, never over it. The base
+# torch wheel declares a triton pin that differs from the installed ROCm triton,
+# so pip cannot resolve anything that depends on torch; uv overrides pin the
+# whole runtime stack to what is installed instead.
+RUN pip install --no-cache-dir uv && \
+    pip freeze | grep -iE '^(torch|torchvision|torchaudio|triton|transformers|tokenizers|ray|vllm|numpy|safetensors|huggingface.hub|megatron.core)==' \
+        > /workspace/runtime-overrides.txt && \
+    printf '%s\n' '#!/bin/bash' 'set -euo pipefail' \
+        'exec uv pip install --python "$(command -v python)" --overrides /workspace/runtime-overrides.txt "$@"' \
+        > /usr/local/bin/pip-keep-stack && \
     printf '%s\n' '#!/bin/bash' 'set -euo pipefail' \
         'grep -viE "^(transformers|ray|torch|torchft|nvidia-resiliency|ring_flash_attn|sglang|vllm)" "$1" > /tmp/host-requirements.txt' \
-        'pip install -c /workspace/runtime-constraints.txt -r /tmp/host-requirements.txt' \
+        'pip-keep-stack -r /tmp/host-requirements.txt' \
         > /usr/local/bin/install-host-requirements && \
-    chmod +x /usr/local/bin/install-host-requirements
+    chmod +x /usr/local/bin/pip-keep-stack /usr/local/bin/install-host-requirements
 
 
 FROM plugin-base AS plugin-sglang-shim
@@ -46,8 +53,8 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 
 FROM plugin-base AS verl-test
 ARG VERL_VERSION=0.10.0
-RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install -c /workspace/runtime-constraints.txt \
+RUN --mount=type=cache,target=/root/.cache/uv \
+    pip-keep-stack \
         "verl==${VERL_VERSION}" \
         "TransferQueue==0.1.12" \
         "tensordict==0.10.0" \
@@ -61,7 +68,7 @@ RUN python -m pytest /workspace/ATOM/atomrl/examples/plugin/test_plugin_adapters
 FROM plugin-base AS vime-test
 ARG VIME_REPOSITORY=https://github.com/vllm-project/vime.git
 ARG VIME_REF=a29de73749b3f3a9da521b4db0789c7b73c5b735
-RUN --mount=type=cache,target=/root/.cache/pip \
+RUN --mount=type=cache,target=/root/.cache/pip --mount=type=cache,target=/root/.cache/uv \
     git init /workspace/vime && \
     git -C /workspace/vime remote add origin "${VIME_REPOSITORY}" && \
     git -C /workspace/vime fetch --depth 1 origin "${VIME_REF}" && \
@@ -79,7 +86,7 @@ ARG MILES_REPOSITORY=https://github.com/radixark/miles.git
 ARG MILES_REF=54279916cbd05d4e914fc4c2b2adde21eaae8b83
 ARG MILES_MEGATRON_REPOSITORY=https://github.com/radixark/Megatron-LM.git
 ARG MILES_MEGATRON_REF=e82afba
-RUN --mount=type=cache,target=/root/.cache/pip \
+RUN --mount=type=cache,target=/root/.cache/pip --mount=type=cache,target=/root/.cache/uv \
     git clone --filter=blob:none --branch miles-main "${MILES_MEGATRON_REPOSITORY}" /workspace/Megatron-LM && \
     git -C /workspace/Megatron-LM checkout --detach "${MILES_MEGATRON_REF}" && \
     pip install --no-deps -e /workspace/Megatron-LM && \
@@ -101,7 +108,7 @@ RUN python -m pytest /workspace/ATOM/atomrl/examples/plugin/test_plugin_adapters
 FROM plugin-sglang-shim AS slime-test
 ARG SLIME_REPOSITORY=https://github.com/THUDM/slime.git
 ARG SLIME_REF=8ec3d9edd9d19ac08e989770dad502f9e3d4db89
-RUN --mount=type=cache,target=/root/.cache/pip \
+RUN --mount=type=cache,target=/root/.cache/pip --mount=type=cache,target=/root/.cache/uv \
     git init /workspace/slime && \
     git -C /workspace/slime remote add origin "${SLIME_REPOSITORY}" && \
     git -C /workspace/slime fetch --depth 1 origin "${SLIME_REF}" && \

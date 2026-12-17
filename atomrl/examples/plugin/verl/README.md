@@ -1,19 +1,8 @@
-# verl + AtomRL plugin: Qwen3-8B GRPO
+# verl + AtomRL plugin
 
-verl 0.9.0 trains with AtomRL's `atomrl_fsdp2` engine and generates with either vLLM or
-ATOM. AtomRL registers both through verl's plugin entry point, with no monkey-patching
-and no registration code; verl needs one assertion removed (see known issues).
-
-## Results
-
-3-step GRPO on Qwen3-8B-Base, 8× MI300X:
-
-| Rollout | Config | Wall clock | Image |
-|---|---|---|---|
-| vLLM BF16 | `qwen3_8b_grpo_fp8.yaml` | 1 min 13 s | Legacy validation image |
-| ATOM BF16 | `qwen3_8b_grpo_atom.yaml` | 2 min 57 s | Legacy validation image |
-
-With ATOM, step 1 takes about 90 s (kernel JIT) and steps 2–3 about 40 s each.
+verl 0.10.0 trains with AtomRL's `atomrl_fsdp2` engine and generates with vLLM or
+ATOM. AtomRL registers both through verl's plugin entry point; no verl source is
+modified.
 
 ## What the plugin registers
 
@@ -21,56 +10,60 @@ On `import verl`, verl discovers the AtomRL entry point and runs
 `atomrl.plugin.verl.register:register()`:
 
 - **`atomrl_fsdp2` training engine** in verl's `EngineRegistry`, wrapping AtomRL's `FSDP2Engine`.
-- **`atom` rollout** in verl's `RolloutReplicaRegistry`, backed by `ATOMRayServer`.
+- **`atom` rollout** in verl's `RolloutReplicaRegistry`. Each replica launches one
+  named `ATOMRayServer` on its workers' GPUs and answers verl's agent loop with
+  `TokenOutput` (token ids, log-probs, stop reason).
+- **`atom` rollout adapter** for the workers. verl's naive checkpoint engine
+  streams weights on every rank; rank 0 writes them once as safetensors under
+  `$ATOMRL_SHARED_WEIGHT_DIR`, every ATOM server reloads, and the directory is
+  removed. Other ranks only drain the stream.
 - vLLM rollout uses verl's native support (`rollout.name: vllm`).
+
+## Configs
+
+| Config | Model | Rollout | Recipe |
+|---|---|---|---|
+| `dapo_qwen3moe_a3b_atom_verlref_4k_smoke.yaml` | Qwen3-30B-A3B-Base | ATOM | DAPO, port of `examples/DAPO/configs/dapo_qwen3moe_a3b_ray_vllm_verlref_4k_smoke.yaml` |
+| `qwen3_8b_grpo_atom.yaml` | Qwen3-8B-Base | ATOM | GRPO |
+| `qwen3_8b_grpo_fp8.yaml` | Qwen3-8B-Base | vLLM | GRPO, Lumen FP8 training |
+| `qwen3_8b_grpo.yaml` | Qwen3-8B-Base | ATOM | GRPO |
+
+The DAPO smoke uses verl's `dapo` reward manager with a 512-token overlong
+buffer, `filter_groups` on `acc`, and token-level rollout correction (TIS 2.0).
+ATOM stays resident at 0.30 memory utilization; `free_cache_engine` is off.
 
 ## Run
 
-Models and data under `$DATA_ROOT`: `models/Qwen3-8B-Base` and the DAPO-Math-17k / AIME-2024
-parquet files filtered to 1024-token prompts ([data preparation](../../docs/03-data.md)).
+Models and data under `$DATA_ROOT` ([data preparation](../../docs/03-data.md)).
 
 ```bash
-bash examples/run.sh verl-plugin-qwen3-8b-vllm      # in the published image, judged
+bash examples/run.sh verl-plugin-dapo-qwen3moe-a3b-atom-verlref-4k-smoke
 ```
 
 By hand, from the ATOM repository's `atomrl/` directory:
 
 ```bash
+docker build -f atomrl/examples/plugin/Dockerfile.plugin \
+  --target verl-test -t atomrl-plugin-test-verl .   # from the ATOM repository root
+
 docker run --rm --network=host --ipc=host \
   --device /dev/kfd --device /dev/dri --group-add video --group-add render \
   --cap-add=SYS_PTRACE --security-opt seccomp=unconfined \
-  --shm-size 64g --tmpfs /tmp:exec,size=10g \
+  --tmpfs /tmp:exec,size=10g \
   -v $DATA_ROOT:/data -v $(pwd):/workspace/ATOM/atomrl \
-  -e DATA_ROOT=/data -e CONFIG=examples/plugin/verl/qwen3_8b_grpo_fp8.yaml -e STEPS=3 \
-  --entrypoint bash atomrl-verl-plugin:latest \
+  -e DATA_ROOT=/data -e ATOMRL_FP32_MOE_ROUTER=0 -e STEPS=3 \
+  -e CONFIG=examples/plugin/verl/dapo_qwen3moe_a3b_atom_verlref_4k_smoke.yaml \
+  --entrypoint bash atomrl-plugin-test-verl \
   -c 'cd /workspace/ATOM/atomrl && bash examples/plugin/verl/run.sh'
 ```
 
-A successful run ends with `Training Progress: 100% | 3/3` and finite `actor/loss`,
-`actor/entropy` and `critic/reward`.
-
-**ATOM rollout.** Use `CONFIG=examples/plugin/verl/qwen3_8b_grpo_atom.yaml` in an image
-built on an ATOM base. ATOM needs its AITER kernels compiled once per container (about
-5 min), for example by one short `AsyncLLMEngine.generate` on GPU 0 before the first run.
-
-**Build your own image** from the ATOM repository root:
-
-```bash
-docker build -f atomrl/examples/plugin/Dockerfile.plugin \
-  --target verl-test -t atomrl-plugin-test-verl .
-```
-
-## Configuration
-
-Both configs inherit verl's defaults (`defaults: [_generated_ppo_trainer, _self_]`):
-`atomrl_fsdp2` engine, batch size 8, learning rate 1e-6, prompt and response length 512,
-verl's v0 trainer.
+A successful run ends with `Training Progress: 100% | 3/3` and finite
+`actor/pg_loss` and `critic/score/mean`.
 
 ## Known issues
 
 | Issue | Workaround |
 |---|---|
-| Framework/API drift | the plugin validation image pins `verl==0.9.1` |
-| ROCm stack replacement | the dedicated target asserts `torch.version.hip` after installation |
-| verl's v1 trainer imports `transfer_queue`, which is not on PyPI | `trainer.use_v1: false` (both configs) |
-| Several ATOM replicas can deadlock on shared-memory broadcast | the plugin launches one ATOM server with `max_concurrency=1` |
+| Framework/API drift | `Dockerfile.plugin` pins `verl==0.10.0` and `TransferQueue==0.1.12` |
+| verl's agent loop sends no `max_tokens` | the ATOM server defaults it to the remaining response budget |
+| Delta and bucketed checkpoint wire formats | only the `naive` checkpoint engine (`named_tensors`) is supported |

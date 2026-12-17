@@ -1,54 +1,38 @@
-# vime + AtomRL plugin: Qwen3-8B on Megatron
+# vime + AtomRL plugin: Qwen3-30B-A3B DAPO
 
-Qwen3-8B RL training on vime with AtomRL's Megatron bridge and optional Lumen FP8
-training, injected through vime's `--custom-*-path` hooks without modifying vime.
+vime `a29de73749b3f3a9da521b4db0789c7b73c5b735` trains Qwen3-30B-A3B-Base with
+AtomRL's Megatron model provider and generates with ATOM, wired in through
+vime's `--custom-*-path` hooks without modifying vime. The recipe ports
+`examples/DAPO/configs/dapo_qwen3moe_a3b_ray_vllm_verlref_4k_smoke.yaml`.
 
-## Hooks
+## What is plugged in
 
-`atomrl.plugin.vime.hooks` provides:
-
-| vime argument | Hook | Effect |
+| Piece | vime argument | AtomRL code |
 |---|---|---|
-| `--custom-megatron-init-path` | `custom_megatron_init` | creates the Lumen `FP8TrainingManager` when `TRAIN_FP8=1` |
-| `--custom-model-provider-path` | `custom_model_provider` | builds the Megatron GPTModel with AtomRL's transformer config and applies FP8 |
-| `--custom-generate-function-path` | `generate_rollout` | optional: ATOM rollout instead of vime's vLLM |
-| `--custom-megatron-before-train-step-hook-path` | `custom_megatron_before_train_step_hook` | resets Lumen FP8 state |
-| `--custom-megatron-before-log-prob-hook-path` | `custom_megatron_before_log_prob_hook` | resets Lumen FP8 state |
-| `--custom-update-weight-post-write-path` | `custom_update_weight_post_write` | rank-zero ATOM checkpoint reload |
+| Actor | `--custom-model-provider-path`, `--custom-megatron-before-{train-step,log-prob}-hook-path` | `atomrl.plugin.vime.hooks` model provider and Lumen FP8 resets |
+| ATOM startup | `--custom-megatron-init-path` | rank 0 starts the colocated ATOM service (one TP=1 replica per GPU) |
+| Rollout | `--rollout-function-path` | one ATOM request per prompt group, DAPO oversampling |
+| Reward | `--custom-reward-post-process-path`, `--dynamic-sampling-filter-path` | `atomrl.plugin.dapo_reward` overlong penalty; vime's `check_reward_nonzero_std` |
+| Weight sync | patched `MegatronTrainRayActor.update_weights` | vime's HF disk export, then rank-0 ATOM reload |
 
-vime still decides when to write weights. The post-write hook reloads the
-resulting HF checkpoint through the public ATOM manager.
-
-## Requirements
-
-- 8× AMD MI300X / MI325X / MI355X
-- Megatron-LM, ROCm fork (`rocm_dev` branch)
-- `$DATA_ROOT/models/Qwen3-8B-Base` and `$DATA_ROOT/data_cached/dapo-math-17k.filtered.parquet`
+vime's own vLLM engines are disabled (`--colocate --rollout-num-gpus 0`).
 
 ## Run
 
-```bash
-# Build from the ATOM repository root
-docker build -f atomrl/examples/plugin/vime/Dockerfile \
-  --build-arg VIME_REPO=<vime repository URL> --build-arg VIME_REF=<revision> \
-  -t atomrl-vime-plugin .
-
-# 3-step smoke; add -e TRAIN_FP8=1 for FP8 training, -e STEPS=<n> for longer runs
-docker run --rm -it --device /dev/kfd --device /dev/dri --group-add video --group-add render \
-  --shm-size 64g -v /data:/data -e DATA_ROOT=/data -e VIME_ROOT=/workspace/vime \
-  atomrl-vime-plugin
-```
-
-Without Docker:
+Needs `$DATA_ROOT/models/Qwen3-30B-A3B-Base` and
+`$DATA_ROOT/data_cached/qwen3-8b-maxprompt1024/dapo-math-17k.filtered.parquet`.
 
 ```bash
-cd /path/to/Megatron-LM && pip install -e .
-cd /path/to/vime && pip install -e .
-pip install "ray[default]>=2.9" datasets "accelerate>=0.28" \
-  "omegaconf>=2.3" safetensors peft "megatron-core>=0.9" "megatron-bridge>=0.1"
-cd /path/to/ATOM && LUMEN_BUILD_EXTENSIONS=1 pip install --no-build-isolation --no-deps -e .
-DATA_ROOT=/data VIME_ROOT=/path/to/vime bash examples/plugin/vime/run.sh
+# From the ATOM repository root
+docker build -f atomrl/examples/plugin/Dockerfile.plugin \
+  --target vime-test -t atomrl-plugin-test-vime .
+
+docker run --rm --network=host --ipc=host \
+  --device /dev/kfd --device /dev/dri --group-add video --group-add render \
+  -v $DATA_ROOT:/data -e DATA_ROOT=/data -e STEPS=3 \
+  atomrl-plugin-test-vime \
+  bash -c 'cd /workspace/ATOM/atomrl && bash examples/plugin/vime/run.sh'
 ```
 
-A successful smoke prints `AtomRL vime hooks: importable and signature-verified` and
-Megatron training logs with finite losses.
+Set `ATOMRL_PLUGIN_TRAIN_FP8=1` for Lumen FP8 training. The launcher is shared with miles and
+slime: `examples/plugin/megatron_dapo_atom_smoke.sh`.
