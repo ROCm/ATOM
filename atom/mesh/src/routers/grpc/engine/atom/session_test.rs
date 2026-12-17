@@ -41,8 +41,8 @@ struct Call {
 
 /// Hands each Session call to the test, answers GetServerInfo with its
 /// `kv_transfer_info` and `server_info`, PrepareStructuredOutput with `derived()`, or as
-/// `refusal` and `hold` say, and Generate with one Complete per sibling; serves no other
-/// RPC.
+/// `refusal`, `failure` and `hold` say, and Generate with one Complete per sibling; serves
+/// no other RPC.
 struct FakeAtom {
     calls: mpsc::UnboundedSender<Call>,
     kv_transfer_info: String,
@@ -52,6 +52,8 @@ struct FakeAtom {
     asked: Mutex<Vec<PrepareStructuredOutputRequest>>,
     /// Set, PrepareStructuredOutput refuses with this message and a 400.
     refusal: Mutex<Option<String>>,
+    /// Set, PrepareStructuredOutput fails with this message, as a server that is down.
+    failure: Mutex<Option<String>>,
     /// Set, PrepareStructuredOutput answers only once it is notified.
     hold: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// The Generate calls' requests.
@@ -142,6 +144,9 @@ impl AtomEngine for FakeAtom {
         if let Some(hold) = hold {
             hold.notified().await;
         }
+        if let Some(message) = self.failure.lock().clone() {
+            return Err(Status::unavailable(message));
+        }
         let response = match self.refusal.lock().clone() {
             Some(message) => Derived::Error(GenerateError {
                 message,
@@ -181,6 +186,7 @@ async fn serve(kv_transfer_info: &str) -> (String, Arc<FakeAtom>, mpsc::Unbounde
         server_info: Mutex::new("{}".to_string()),
         asked: Mutex::default(),
         refusal: Mutex::default(),
+        failure: Mutex::default(),
         hold: Mutex::default(),
         generated: Mutex::default(),
     });
@@ -1916,6 +1922,45 @@ mod routed {
             "{:?}",
             message.body
         );
+        assert!(d_calls.try_recv().is_err());
+        assert_eq!((pw.load(), dw.load()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_failed_preparation_ends_the_pair_as_a_decode_failure_and_hangs_up_on_prefill() {
+        use crate::config::types::RetryConfig;
+
+        let (p_url, _, mut p_calls) = serve(r#"{"tp_size": 2, "kv_role": "kv_producer"}"#).await;
+        let (d_url, d_fake, mut d_calls) = serve("{}").await;
+        // D's API process fails each preparation, as a server that is down, once P has
+        // the request.
+        let hold = Arc::new(tokio::sync::Notify::new());
+        *d_fake.hold.lock() = Some(hold.clone());
+        *d_fake.failure.lock() = Some("the API process is gone".into());
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        // The router outlives the request: P's Session is read after the answer.
+        let router = pair_router(&[&pw, &dw]).await;
+        let request = structured_chat_through(&router);
+
+        // A transport error is a decode's 502, which the router retries. Every attempt
+        // ends at the failed preparation while P still prefills: P's request is aborted.
+        let mut p_call = accept(&mut p_calls, PROTOCOL_VERSION).await;
+        for attempt in 1..=RetryConfig::default().max_retries as usize {
+            let (p_spec, _, _) = one_request(&mut p_call).await;
+            asked(&d_fake, attempt).await;
+            hold.notify_one();
+            let message = next(&mut p_call).await;
+            assert!(
+                matches!(&message.body, Body::Abort(abort) if abort.seq_ids == [p_spec.seq_id]),
+                "{:?}",
+                message.body
+            );
+        }
+        let (status, body) = respond(request).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert!(body.contains("Decode server error"), "{body}");
+        assert!(body.contains("the API process is gone"), "{body}");
+        // D was sent no request, and neither worker stays loaded.
         assert!(d_calls.try_recv().is_err());
         assert_eq!((pw.load(), dw.load()), (0, 0));
     }
