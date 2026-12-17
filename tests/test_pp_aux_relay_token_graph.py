@@ -32,6 +32,12 @@ def m():
         )
 
 
+# The architecture a serving run covers (`registry.pp_prefill_token_graph_archs`).
+COVERED = types.SimpleNamespace(
+    architectures=["MiniMaxM3SparseForConditionalGeneration"]
+)
+
+
 class _Target(nn.Module):
     def __init__(self, m, n_layers, lo, hi):
         super().__init__()
@@ -176,7 +182,9 @@ def test_the_runner_reserves_the_largest_bucket_and_drops_the_recordings_capture
         discard=lambda: seen.append("discard"),
     )
     runner = types.SimpleNamespace(
-        config=types.SimpleNamespace(disagg_is_decode=False, torch_dtype=torch.float32),
+        config=types.SimpleNamespace(
+            disagg_is_decode=False, torch_dtype=torch.float32, hf_config=COVERED
+        ),
         attn_metadata_builder=types.SimpleNamespace(
             supports_token_graph=True, reset_cache_after_capture=lambda: None
         ),
@@ -212,7 +220,7 @@ def test_no_stage_records_unless_every_stage_takes_token_graphs(m, monkeypatch):
     bucket would send the next rows it never recorded for."""
     seen = []
     runner = types.SimpleNamespace(
-        config=types.SimpleNamespace(disagg_is_decode=False),
+        config=types.SimpleNamespace(disagg_is_decode=False, hf_config=COVERED),
         attn_metadata_builder=types.SimpleNamespace(supports_token_graph=True),
         _record_tr_graphs=lambda buckets: seen.append(buckets),
     )
@@ -229,3 +237,49 @@ def test_no_stage_records_unless_every_stage_takes_token_graphs(m, monkeypatch):
     )
     assert m.tg.PPPrefillTokenGraphs(runner).record() == 0
     assert asked == [(True, group)] and seen == []
+
+
+def _outputs(m, rows=4):
+    return m.tg.IntermediateTensors(
+        {
+            "hidden_states": torch.randn(rows, HIDDEN),
+            "residual": torch.randn(rows, HIDDEN),
+        }
+    )
+
+
+@pytest.mark.parametrize("mode", ["replay", "record", None])
+def test_owned_output_clones_only_a_replayed_graphs_outputs(m, mode):
+    out = _outputs(m)
+    fc = types.SimpleNamespace(tr_graph=mode)
+    with mock.patch.object(m.tg, "get_forward_context", return_value=fc):
+        owned = m.tg.owned_output(out)
+    if mode != "replay":
+        assert owned is out
+        return
+    assert owned is not out
+    for key, tensor in out.tensors.items():
+        assert owned.tensors[key].data_ptr() != tensor.data_ptr()
+        torch.testing.assert_close(owned.tensors[key], tensor)
+
+
+@pytest.mark.parametrize(
+    "arch", ["DeepseekV41ForCausalLM", "KimiK3ForConditionalGeneration"]
+)
+def test_an_architecture_no_run_covers_stays_eager(m, monkeypatch, arch):
+    """No stage records for an architecture outside the covered list: the
+    check comes before any collective, from the config every rank shares."""
+    seen = []
+    runner = types.SimpleNamespace(
+        config=types.SimpleNamespace(
+            disagg_is_decode=False,
+            hf_config=types.SimpleNamespace(architectures=[arch]),
+        ),
+        attn_metadata_builder=types.SimpleNamespace(supports_token_graph=True),
+        _record_tr_graphs=lambda buckets: seen.append(buckets),
+    )
+    monkeypatch.setattr(
+        m.tg, "group_agree", lambda ok, group: pytest.fail("no agreement needed")
+    )
+    assert m.tg.PPPrefillTokenGraphs(runner).record() == 0
+    assert seen == []

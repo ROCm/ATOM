@@ -76,6 +76,18 @@ _BUILTIN_MONO_DECODE_INSTALLERS = dict(mono_decode_installers)
 # Each one's drafter shares the target's embedding: the first stage builds it,
 # and the last stage builds a copy unless this is a P/D producer
 # (models.utils.pp_holds_embedding).
+# Architectures whose PP prefill token graphs under --enforce-eager
+# (ATOM_PP_PREFILL_TOKEN_GRAPH) a serving run has covered; every other one
+# keeps its prefills eager (`PPPrefillTokenGraphs.record`).
+pp_prefill_token_graph_archs = frozenset({"MiniMaxM3SparseForConditionalGeneration"})
+
+
+def records_pp_prefill_token_graphs(atom_config) -> bool:
+    """Whether the architecture is one PP prefill token graphs cover."""
+    archs = getattr(atom_config.hf_config, "architectures", None) or ()
+    return any(a in pp_prefill_token_graph_archs for a in archs)
+
+
 pp_speculative_methods = {
     "KimiK3ForConditionalGeneration": ("dspark",),
 }
