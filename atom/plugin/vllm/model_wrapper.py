@@ -1384,8 +1384,8 @@ class ATOMMoEForCausalLM(ATOMModelBase, VllmModelForTextGeneration): ...
 
 def _remap_loaded_weight_names(
     loaded_weights: set[str],
-    orig_model: Any,
-    installed_model: Any,
+    orig_model: object,
+    installed_model: object,
     *,
     prefix: str = "model.",
 ) -> set[str]:
