@@ -18,7 +18,10 @@ use crate::{
         },
         WorkerRegistry, UNKNOWN_MODEL_ID,
     },
-    observability::metrics::{bool_to_static_str, metrics_labels, MeshMetrics},
+    observability::{
+        metrics::{bool_to_static_str, metrics_labels, MeshMetrics},
+        route_trace,
+    },
     policies::PolicyRegistry,
     protocols::{
         chat::{ChatCompletionRequest, ChatCompletionResponse},
@@ -268,24 +271,29 @@ impl Pipeline {
         ctx: &ResponseContext,
         components: &AppContext,
     ) -> Result<TokenHandle, Response> {
-        let placement = self.plan_for(payload, ctx).await?;
-        let loads = PlanLoads::reserve(&placement, ctx.headers.as_ref());
-        // Non-streaming: held only while the rank's KV event can release it, as the first
-        // chunk comes after the whole decode.
-        if let (PlanLoads::Single(load), PlacementPlan::Single { worker, .. }, false) =
-            (&loads, &placement, ctx.original.is_streaming())
-        {
-            let charge = load.prefill_charge();
-            if !components.kv_event_monitor.as_ref().is_some_and(|monitor| {
-                monitor.watch_prefill(worker.url(), &payload.token_ids, &charge)
-            }) {
-                charge.release();
+        // The selection's cache estimate lives as long as the attempt: the dispatch reads
+        // it for the cached tokens the engine will report (`route_trace::estimate`).
+        let attempt = async {
+            let placement = self.plan_for(payload, ctx).await?;
+            let loads = PlanLoads::reserve(&placement, ctx.headers.as_ref());
+            // Non-streaming: held only while the rank's KV event can release it, as the first
+            // chunk comes after the whole decode.
+            if let (PlanLoads::Single(load), PlacementPlan::Single { worker, .. }, false) =
+                (&loads, &placement, ctx.original.is_streaming())
+            {
+                let charge = load.prefill_charge();
+                if !components.kv_event_monitor.as_ref().is_some_and(|monitor| {
+                    monitor.watch_prefill(worker.url(), &payload.token_ids, &charge)
+                }) {
+                    charge.release();
+                }
             }
-        }
-        self.engine
-            .dispatch(&placement, loads, payload, DispatchContext::of(ctx))
-            .await
-            .map_err(Response::from)
+            self.engine
+                .dispatch(&placement, loads, payload, DispatchContext::of(ctx))
+                .await
+                .map_err(Response::from)
+        };
+        route_trace::estimated(attempt).await.0
     }
 
     async fn plan_for(
