@@ -51,13 +51,15 @@ clients (curl, OpenAI SDK, lm-eval) work without modification.
 | `POST` | `/model_weight/stop` | Stop the servers that have those weights until a `load` or a `restore` |
 | `POST` | `/model_weight/restore` | Give those weights back as their load left them |
 | `GET`  | `/model_weight/status` | What the weight cache daemon holds |
-| `POST` | `/recapture` | Drain the engines and record their CUDA graphs again over the KV pool they hold (`{"timeout": s, "capture_timeout": s}`; see Recapture) |
+| `POST` | `/recapture` | Drain the engines and record their CUDA graphs again over the KV pool they hold (`{"timeout": s, "capture_timeout": s}`; off / 404 unless `ATOM_ENABLE_RECAPTURE=1`; see Recapture) |
 
 ### Recapture: drain and record the CUDA graphs again
 
-`POST /recapture` (`LLMEngine.recapture`) is for when what a graph replays has to be read
-again with nothing else changed: the runner changed what it calls, the weights were rewritten
-in place, an operator wants the graphs refreshed, or a capture failed and has to be retried.
+`POST /recapture` (`LLMEngine.recapture`, gated behind `ATOM_ENABLE_RECAPTURE=1` on the HTTP
+server so production deployments keep the route closed with `404` by default) is for when what
+a graph replays has to be read again with nothing else changed: the runner changed what it
+calls, the weights were rewritten in place, an operator wants the graphs refreshed, or a
+capture failed and has to be retried.
 The engine does the steps itself, in one command, and the KV pool is neither released nor
 moved:
 

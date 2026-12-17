@@ -1603,6 +1603,11 @@ class SpeculativeConfig:
         cfg = self.draft_model_hf_config
         return bool(getattr(cfg, "dspark_with_draft", False))
 
+    def standalone_checkpoint(self) -> bool:
+        """Whether the draft's weights are a checkpoint of their own (an Eagle3
+        head, a DSpark draft given with --draft-model), not inside the target's."""
+        return self.method == "eagle3" or self.use_dspark_with_draft()
+
     def _resolve_synthetic_acceptance(self) -> None:
         """Validate the forced-acceptance knobs and resolve to per-position rates.
 
@@ -2273,7 +2278,7 @@ def indexer_cp_unsupported_reason(
     # Speculative decoding is deliberately NOT rejected. The whole chain takes
     # max_query_len as a runtime argument and validates against it --
     # indexer_context_scores, local_candidate_keys, merge_candidate_keys --
-    # and ``tests/model_ops/test_indexer_cp_parity.py`` pins torch.equal against
+    # and ``tests/gpu/model_ops/test_indexer_cp_parity.py`` pins torch.equal against
     # the native kernel at both qlen 1 and qlen 4 (EAGLE3 with 3 draft tokens).
     #
     # Rejecting it is also a throughput loss, though NOT for the reason an
@@ -2403,6 +2408,20 @@ def _m3_pull_mxfp8() -> bool:
     except ImportError:
         return False
     return _aiter_pull_mxfp8()
+
+
+def _check_connector_settings(kv_transfer_config: dict) -> None:
+    """Refuse at startup a setting the backend a connector resolves to refuses.
+
+    A backend that resolves by its settings (`umbp_pool` at share_ratio 0) takes
+    only its resolved mode's settings. An unnamed or unknown connector is not
+    judged here: the factory says so when it builds it.
+    """
+    try:
+        name = KVConnectorFactory.canonical_name(kv_transfer_config.get("kv_connector"))
+    except ValueError:
+        return
+    KVConnectorFactory.resolve_backend(name, kv_transfer_config)
 
 
 def _resolve_mono_poll_sleep_units(kv_copies: bool) -> int | None:
@@ -3252,6 +3271,8 @@ class Config:
             # Refuse a composite the engine cannot run now, not when a worker
             # builds it after the weights are loaded.
             validate_multi_config(self.kv_transfer_config)
+        elif isinstance(self.kv_transfer_config, dict):
+            _check_connector_settings(self.kv_transfer_config)
         self.dspark.validate_draft_window(self)
         # after the CLI's JSON string ("{}" when unset) is parsed: the string
         # itself is truthy

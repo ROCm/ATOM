@@ -4588,13 +4588,16 @@ class RecaptureRequest(BaseModel):
 @_engine_route("/recapture", methods=["POST"])
 async def recapture(request: RecaptureRequest | None = None):
     """Drain the engines and record their CUDA graphs again over the KV pool they hold
-    (``LLMEngine.recapture``). 200 with the report when every engine has its graphs
-    again. 500 with the report otherwise: the engines serve eagerly and a later call tries
-    again, unless ``restart_required``. 409: no graph was dropped (an engine cannot, a
-    rank is not ready, a restart is required already, or another recapture is running:
-    one drain at a time). 504: the drain missed its deadline. The blocking work runs in a
-    thread: /health and /metrics never wait for it.
+    (``LLMEngine.recapture``). Off (404) unless ``ATOM_ENABLE_RECAPTURE=1``. 200 with the
+    report when every engine has its graphs again. 500 with the report otherwise: the
+    engines serve eagerly and a later call tries again, unless ``restart_required``. 409:
+    no graph was dropped (an engine cannot, a rank is not ready, a restart is required
+    already, or another recapture is running: one drain at a time). 504: the drain missed
+    its deadline. The blocking work runs in a thread: /health and /metrics never wait for
+    it.
     """
+    if not envs.ATOM_ENABLE_RECAPTURE:
+        raise HTTPException(status_code=404, detail="ATOM_ENABLE_RECAPTURE is off")
     request = request or RecaptureRequest()
     try:
         if request.pd is not None:

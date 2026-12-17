@@ -36,6 +36,7 @@ from atom.model_engine.collective_rpc import (
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from aiter_stub import stubbed_aiter
+from wait_helpers import WAIT_S, wait_until
 
 with stubbed_aiter():
     import atom.model_engine.async_proc as async_proc_module
@@ -250,9 +251,9 @@ def test_aborting_the_real_barrier_releases_a_blocked_party():
 
     waiter = threading.Thread(target=party, daemon=True)
     waiter.start()
-    time.sleep(0.2)  # let it block; an abort before the wait also raises
+    wait_until(lambda: barrier.n_waiting == 1, "the party blocked in the barrier")
     barrier.abort()
-    waiter.join(timeout=5)
+    waiter.join(timeout=WAIT_S)
 
     assert raised == [True]
     assert barrier.broken
@@ -697,7 +698,9 @@ def test_concurrent_callers_each_get_their_own_replies():
     results = {}
 
     def call(tag):
-        results[tag] = mgr.collective_rpc("m", RpcPayload(request_id=tag), timeout=5)
+        results[tag] = mgr.collective_rpc(
+            "m", RpcPayload(request_id=tag), timeout=WAIT_S
+        )
 
     callers = [threading.Thread(target=call, args=(tag,)) for tag in "abc"]
     for caller in callers:

@@ -12,12 +12,12 @@ use parking_lot::RwLock;
 use reqwest::Client;
 
 use crate::{
-    config::RouterConfig,
+    config::{RouterConfig, SessionSettings},
     core::{
         model_profile::{ModelProfile, ModelProfiles},
         prepare_pool::PrepareHandle,
         steps::WorkflowEngines,
-        JobQueue, LoadMonitor, WorkerRegistry, WorkerService,
+        BackendProfile, JobQueue, LoadMonitor, WorkerRegistry, WorkerService,
     },
     kv_events::KvEventMonitor,
     kv_storage::StorageSources,
@@ -54,6 +54,9 @@ pub struct AppContext {
     pub prepare_pool: PrepareHandle,
     pub client: Client,
     pub router_config: RouterConfig,
+    /// What `router_config.backend` means for a worker's load, DP size, KV event block
+    /// size and DP rank: read here, not from the backend, by whoever needs one of them.
+    pub backend_profile: BackendProfile,
     pub rate_limiter: Option<Arc<TokenBucket>>,
     pub admission: Arc<crate::core::admission::AdmissionController>,
     pub tokenizer_registry: Arc<TokenizerRegistry>,
@@ -345,6 +348,7 @@ impl AppContextBuilder {
                 .ok_or(AppContextBuildError("prepare_pool"))?,
             admission,
             client,
+            backend_profile: BackendProfile::of(router_config.backend),
             router_config,
             rate_limiter: self.rate_limiter,
             tokenizer_registry: self
@@ -473,7 +477,19 @@ impl AppContextBuilder {
 
     /// Create policy registry
     fn with_policy_registry(mut self, config: &RouterConfig) -> Self {
-        self.policy_registry = Some(Arc::new(PolicyRegistry::new(config.policy.clone())));
+        let settings = config.session_settings();
+        // Warn only when the operator changed the keys that gRPC turns off.
+        let configured = config.session_affinity.settings().keys;
+        if settings.keys != configured && configured != SessionSettings::default().keys {
+            tracing::warn!(
+                "session affinity settings are not supported with gRPC workers; \
+                 dp_sticky keys on x-session-id"
+            );
+        }
+        self.policy_registry = Some(Arc::new(PolicyRegistry::with_session_affinity(
+            config.policy.clone(),
+            settings,
+        )));
         self
     }
 
@@ -501,7 +517,8 @@ impl AppContextBuilder {
                 .expect("policy_registry must be set")
                 .clone(),
             client.clone(),
-            config.worker_startup_check_interval_secs,
+            BackendProfile::of(config.backend),
+            config.load_sample_interval_secs(),
         )));
         self
     }

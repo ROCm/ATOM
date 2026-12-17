@@ -496,6 +496,7 @@ impl Session {
             &decision.address.to_string(),
             &request.id,
             decision.api_key.as_deref(),
+            decision.dp_rank.as_ref(),
             decision.target.execution_id(),
             &request.path,
         );

@@ -19,7 +19,7 @@ import logging
 from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass
 from math import isfinite
-from numbers import Integral
+from numbers import Integral, Real
 from typing import Any
 
 import torch
@@ -31,7 +31,8 @@ from atom.utils.selector import Family, attn_family
 # Version 3 adds the effective index-cache dtype to the PAGE identity. FP4 and
 # FP8 DSV4 indexers have different region counts and byte layouts, so they must
 # never reuse one another's objects even when the HF model config is identical.
-PAGE_LAYOUT_VERSION = 3
+# v4: opaque EC_TD (1, nbytes) records
+PAGE_LAYOUT_VERSION = 4
 _PAGE_FINGERPRINT_BYTES = 16
 _OFFLOAD_LAYOUT_ALIASES = {
     "hybrid": "hybrid",
@@ -89,6 +90,26 @@ def _strict_integer(name: str, value: object, *, minimum: int = 0) -> int:
         relation = "positive" if minimum == 1 else f">= {minimum}"
         raise ValueError(f"{name} must be {relation}")
     return normalized
+
+
+def _strict_text(name: str, value: object) -> str:
+    """A non-empty string setting without leading or trailing whitespace."""
+    if not isinstance(value, str) or not value.strip() or value != value.strip():
+        raise ValueError(
+            f"{name} must be a non-empty string without leading or trailing spaces"
+        )
+    return value
+
+
+def _positive_seconds(name: str, value: object) -> float:
+    """A finite, positive number of seconds."""
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(f"{name} must be a number of seconds")  # noqa: TRY004
+    seconds = float(value)
+    # 0 would switch off every leak reclaimer of the engine, not just this one.
+    if not isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"{name} must be finite and > 0, got {value!r}")
+    return seconds
 
 
 def _is_minimax_m3(hf_config) -> bool:
@@ -441,7 +462,7 @@ def build_lmcache_config(
 
     Raises:
         ValueError: If the local-disk path, capacity, or CPU staging capacity
-            is incomplete, or asynchronous loading is requested.
+            is incomplete, or asynchronous loading, P2P or PD is requested.
     """
     from lmcache.v1.config import LMCacheEngineConfig
 
@@ -461,6 +482,19 @@ def build_lmcache_config(
             "set LMCACHE_ENABLE_ASYNC_LOADING=false and remove any conflicting "
             "lmcache.enable_async_loading override."
         )
+    # LMCache's P2P and PD backends slice objects by tensor token offsets;
+    # ATOM's are opaque records (`metadata.opaque_record_shape`) and cannot be.
+    for option, enabled in (
+        ("enable_p2p", cfg.enable_p2p),
+        ("enable_pd", cfg.enable_pd),
+    ):
+        if enabled:
+            raise ValueError(
+                f"ATOM LMCache offload does not support {option}=True: "
+                "opaque records cannot be sliced or moved by tensor token "
+                f"offsets; set LMCACHE_{option.upper()}=false and remove any "
+                f"conflicting lmcache.{option} override."
+            )
     if str(getattr(cfg, "cache_policy", "")).strip().upper() == "ATOM_SLRU":
         from atom.kv_transfer.offload.cache_policy import register_slru_policy
 

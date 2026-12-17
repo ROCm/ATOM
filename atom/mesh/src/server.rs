@@ -227,9 +227,13 @@ async fn flush_cache(State(state): State<Arc<AppState>>, _req: Request) -> Respo
 }
 
 async fn get_loads(State(state): State<Arc<AppState>>, _req: Request) -> Response {
-    WorkerManager::get_all_worker_loads(&state.context.worker_registry, &state.context.client)
-        .await
-        .into_response()
+    WorkerManager::get_all_worker_loads(
+        &state.context.worker_registry,
+        &state.context.client,
+        state.context.backend_profile,
+    )
+    .await
+    .into_response()
 }
 
 async fn create_worker(
@@ -513,6 +517,11 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     } else {
         None
     };
+
+    // Validation runs before logging is up, so what it can only warn about is said here.
+    if let Some(warning) = config.router_config.dp_aware_pools_warning() {
+        warn!("{warning}");
+    }
 
     let http_address = std::net::SocketAddr::new(config.host.parse()?, config.port);
     let mut listeners = vec![("HTTP", http_address)];

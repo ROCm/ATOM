@@ -36,7 +36,6 @@ from dataclasses import replace
 from atom.config import get_hf_config
 from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
 from atom.models.deepseek_v41.mono import build_plan as bp
-from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.config import (
     SUPPORTED_DPA,
     SUPPORTED_TP,
@@ -57,6 +56,7 @@ from atom.models.deepseek_v41.mono.kernels.dims import Dims
 from atom.models.deepseek_v41.mono.kernels.index_query import iq_in_place
 from atom.models.deepseek_v41.mono.kernels.moe import down_by_unit
 from atom.models.deepseek_v41.mono.kernels.moe_shape import MoeBuild, route_shape
+from atom.mono.dsa_indexer import plan as ip
 from atom.mono.plan.check import RegionDecl, check
 from atom.mono.plan.trace import Record, Space
 from atom.mono.runtime.compile import check_traced, trace
@@ -128,14 +128,14 @@ def k1_regions(key: k1.AttnPreBuild) -> list[RegionDecl]:
 def index_tree_tops(
     kind: str, bound_max: int, rows: int, prefilter: bool
 ) -> dict[str, list[int]]:
-    """Each list kind's trees' top levels (``index_plan.top_level``) an
+    """Each list kind's trees' top levels (``plan.top_level``) an
     indexer of ``kind`` runs (``layer.INDEX_KINDS``; "" a K2 launch's own,
     every kind of its step's layers): a FULL row's selection the columns'
     tree, a prefiltering one's blocks' tree (bsel) and its selection within
     them (the REINDEX tree) too; a REINDEX row's the REINDEX tree; a
     candidate producer's its blocks' tree (blk) and its selection within
     them, a narrow build's every column too
-    (``index_plan.producer_ranks_every_column``)."""
+    (``plan.producer_ranks_every_column``)."""
     (full, seg), (reindex, rseg) = ip.trees("sel", bound_max)
     tops = {
         "sel": {"full": ip.top_level("sel", full, seg),
@@ -171,11 +171,11 @@ def indexer_regions(
     """The indexer's: the scores, then per kind (sel, blk; ``prefilter``: bsel)
     a stage a tree level, each level but the last putting its lists for the
     next. A token's selection is final at the level its bound reaches
-    (``index_plan.final_level``), so any sel level may put its ready flag --
+    (``plan.final_level``), so any sel level may put its ready flag --
     and, a prefiltering FULL row's, any bsel level (its blocks' final list
-    ranks its selection, ``index_plan.prefilters``). A candidate producer's
+    ranks its selection, ``plan.prefilters``). A candidate producer's
     blocks put ICRDY, awaited by a row's selection within them
-    (``index_plan.selects_within_candidates``), so its blk stages run before
+    (``plan.selects_within_candidates``), so its blk stages run before
     its sel ones. In a
     token-parallel launch a row's owner puts its flags on every rank, ICRDY too
     (also awaited by ``k2a.icwait``). ``split``: a split row's final list puts
