@@ -68,10 +68,9 @@ class MooncakeStoreOffloadConfig:
     spill_segments: tuple[str, ...] = ()
     # Segments paired with the worker's GPU: entry i, one "host:port" or a
     # list of them, is the worker's on local GPU ordinal i (mod the entries).
-    # HBM slices (`store_owner --hbm-device`) on the decode tray's GPUs or on
-    # GPUs no instance uses, reached over UALink by the HIP transport, with no
-    # relay. Tried before the local segment, or right after it with
-    # `paired_first` off.
+    # HBM slices (`store_owner --hbm-device`) on the decode instance's GPUs,
+    # reached over UALink by the HIP transport, with no relay. Tried before the
+    # local segment, or right after it with `paired_first` off.
     paired_segments: tuple[tuple[str, ...], ...] = ()
     paired_first: bool = True
     # HBM (MiB) Mooncake's device relay stages in on the worker's own GPU;

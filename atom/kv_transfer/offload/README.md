@@ -728,7 +728,7 @@ settings. The same keys work in `kv_connector_extra_config` of
 | `mooncake_store.save_abandon_timeout_s` | 300 | Seconds before the engine reclaims an unreported save's source; must be > 0. |
 | `mooncake_store.local_segment_gib` | 0 | GiB of the worker's own pinned DRAM it mounts as a Store segment and puts its keys on first: a copy inside the process (GPU DMA), no NIC. |
 | `mooncake_store.spill_segments` | `[]` | Segments (`host:port`, a JSON list) a put falls back to, in this order, after the worker's local segment: the decode tray's DRAM owners (see "P/D tiers" below). Off rdma they need `relay_mib`, else the bytes would cross the NIC. |
-| `mooncake_store.paired_segments` | `[]` | Device segments paired with the worker's GPU: entry i (a `host:port` or a list of them) for the worker on local GPU ordinal i (mod the entries). HBM slices on the decode tray's GPUs or on GPUs no instance uses, reached over UALink directly. Tried before the local segment; `hip` only. |
+| `mooncake_store.paired_segments` | `[]` | Device segments paired with the worker's GPU: entry i (a `host:port` or a list of them) for the worker on local GPU ordinal i (mod the entries). HBM slices on the decode instance's GPUs, reached over UALink directly. Tried before the local segment; `hip` only. |
 | `mooncake_store.paired_first` | true | With paired segments: false tries the worker's local segment first, then its paired ones. |
 | `mooncake_store.relay_mib` | 0 | MiB of HBM on the worker's GPU for Mooncake's device relay (`hip` only), which moves a key between this GPU and another tray's DRAM over UALink, strictly: never the NIC. At least two slots; held back from the KV budget. |
 | `mooncake_store.relay_slot_mib` | 16 | The relay's slot size, MiB: the largest piece one relay request moves. |
@@ -762,7 +762,7 @@ The atomesh launcher (`MOONCAKE_STORE=1`, `.github/scripts/atomesh/pd_server_ato
 starts the masters and owners, sizes and binds them to NUMA nodes, and builds
 this worker config.
 
-### P/D tiers: local DRAM, decode DRAM and spare HBM (MI455X)
+### P/D tiers: local DRAM, decode DRAM and decode HBM (MI455X)
 
 In a 1P1D deployment (MiniMax-M3.1: P = PP2 x TP1, D = DP4 x EP4, on two trays
 of one UALink vPOD) the prefill workers' Store can span three tiers, and no
@@ -771,10 +771,13 @@ byte crosses a NIC. Each put names its segments in order
 over that segment's path:
 
 ```
-paired  P HBM <-> UALink <-> HBM slice (D's GPUs, or GPUs no instance uses)   HIP transport
-local   P HBM <-> P DRAM, inside the worker (local_segment_gib)                GPU DMA
-spill   P HBM <-> P GPU <-> UALink <-> D GPU <-> D DRAM                       device relay
+paired  P HBM <-> UALink <-> D HBM slice                          HIP transport
+local   P HBM <-> P DRAM, inside the worker (local_segment_gib)   GPU DMA
+spill   P HBM <-> P GPU <-> UALink <-> D GPU <-> D DRAM           device relay
 ```
+
+Only the instances' own GPUs may serve: under the agentic rules the prefill
+tray's GPUs that PP2 leaves out stay idle, their HBM included.
 
 - **Owners.** `python -m atom.kv_transfer.offload.mooncake_store.store_owner`
   in the decode container, after the decode server, with the prefill's master
@@ -784,10 +787,9 @@ spill   P HBM <-> P GPU <-> UALink <-> D GPU <-> D DRAM                       de
     node 1, so list that owner first): it pins its segment
     (`MC_STORE_PIN_MEMORY_MAX_BYTES`) and serves the relay on
     `--relay-devices` (default: every GPU, in turn) with `--relay-mib` each;
-  - an HBM owner per lending GPU (`--hbm-device`): its segment is
-    fabric-exportable memory of that GPU (`MC_STORE_SEGMENT_DEVICE`). With
-    PP2 the prefill tray's two other GPUs are idle and can lend most of
-    their HBM, which costs the decode nothing.
+  - an HBM owner per lending decode GPU (`--hbm-device`): its segment is
+    fabric-exportable memory of that GPU (`MC_STORE_SEGMENT_DEVICE`), taken
+    from the decode's own KV capacity.
 
   Each prints `STORE_OWNER_READY segment=... memory=dram|hbm:<gpu>` once
   mounted and closes on SIGTERM. Lower the decode server's
