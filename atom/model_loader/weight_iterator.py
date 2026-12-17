@@ -17,7 +17,6 @@ import os
 import threading
 import time
 from collections.abc import Callable, Generator
-from glob import glob
 
 import safetensors
 import safetensors.torch
@@ -28,6 +27,7 @@ from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 from atom.model_loader.weight_utils import (
     download_weights_from_hf,
     filter_duplicate_safetensors_files,
+    safetensors_file_names,
     safetensors_header,
 )
 from atom.utils import envs
@@ -287,7 +287,10 @@ def _shards_worth_reading(
 
 
 def _weight_files(model_name_or_path: str) -> list[str]:
-    """The checkpoint's safetensors files (a hub id is downloaded first)."""
+    """The checkpoint's safetensors files (a hub id is downloaded first).
+    Raises `OSError` where its directory cannot be listed: a rank that takes
+    a failed listing for an empty one loads nothing and serves on the values
+    its parameters were made with."""
     path = (
         model_name_or_path
         if os.path.isdir(model_name_or_path)
@@ -296,7 +299,13 @@ def _weight_files(model_name_or_path: str) -> list[str]:
         )
     )
     return filter_duplicate_safetensors_files(
-        glob(os.path.join(path, "*.safetensors")), path, SAFE_WEIGHTS_INDEX_NAME
+        [
+            os.path.join(path, name)
+            for name in safetensors_file_names(path)
+            if not name.startswith(".")  # a hidden file is not a shard
+        ],
+        path,
+        SAFE_WEIGHTS_INDEX_NAME,
     )
 
 
@@ -329,7 +338,7 @@ def safetensors_weights_iterator(
     # local NVMe: 282-315s without it, 169-207s with it.
     prefetching = envs.ATOM_LOADER_PREFETCH
     if prefetching:
-        # Sort only now, and read in the same order below. `glob` returns
+        # Sort only now, and read in the same order below. The files come in
         # directory order, which is stable enough within one run but is not a
         # promise, and the ranks must agree exactly or the stride partition
         # leaves shards unclaimed. Reading in that same order also keeps the

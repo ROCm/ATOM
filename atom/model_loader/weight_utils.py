@@ -137,6 +137,18 @@ def safetensors_header(path: str | Path) -> tuple[int, dict[str, Any]]:
     raise ValueError(f"{path}: safetensors header is not a JSON object")
 
 
+def safetensors_file_names(directory: str | Path) -> list[str]:
+    """The names of the ``*.safetensors`` entries of `directory`, in directory
+    order. Raises `OSError` where the directory cannot be listed.
+
+    Not a glob: `glob.glob` and `Path.glob` both answer a listing that failed
+    (an I/O error on a network mount) with no entry, `glob.glob` also with
+    the entries it read before the failure, and a checkpoint that lists no
+    shard is one with nothing to load."""
+    with os.scandir(directory) as entries:
+        return [entry.name for entry in entries if entry.name.endswith(".safetensors")]
+
+
 class SafetensorsShards:
     """The safetensors shards of the local checkpoint in `directory`, and which
     tensor each one holds.
@@ -164,7 +176,13 @@ class SafetensorsShards:
     def shards(self) -> tuple[str, ...]:
         if self.index is not None:
             return tuple(sorted(set(self.index.values())))
-        return tuple(sorted(p.name for p in self.directory.glob("*.safetensors")))
+        try:
+            return tuple(sorted(safetensors_file_names(self.directory)))
+        except (FileNotFoundError, NotADirectoryError):
+            # No directory there (a hub id nobody resolved) is no shard, which
+            # `weight_map` says. One that is there and cannot be listed is
+            # not that: its error is the caller's.
+            return ()
 
     @functools.cached_property
     def headers(self) -> dict[str, dict[str, Any]]:
