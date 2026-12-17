@@ -444,23 +444,14 @@ def test_mixed_rollout_rejects_hook_export_only_with_recorded_buckets(
         runner.label = "rollout"
         runner.config = SimpleNamespace(enable_mixed_prefill_decode=True)
         monkeypatch.setitem(TokenGraph._sizes, "prefill", widths)
-        monkeypatch.setitem(
-            sys.modules,
-            "torchspec.config.mooncake_config",
-            SimpleNamespace(MooncakeConfig=dict),
-        )
-        monkeypatch.setitem(
-            sys.modules,
-            "torchspec.transfer.mooncake.eagle_store",
-            SimpleNamespace(EagleMooncakeStore=lambda cfg: cfg),
-        )
         if widths:
             with pytest.raises(ValueError, match="decoder-layer hooks"):
                 runner.configure_hidden_states([0], {})
             assert not runner._extract_mode
             assert not hasattr(runner, "_mooncake_store")
         else:
-            assert runner.configure_hidden_states([0], {}) == [0]
+            store_config = {"store_qualname": "builtins.dict"}
+            assert runner.configure_hidden_states([0], store_config) == [0]
             assert runner._extract_mode and runner._use_hook_capture
 
 

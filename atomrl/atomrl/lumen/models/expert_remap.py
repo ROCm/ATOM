@@ -24,6 +24,8 @@ import os
 import torch
 import torch.distributed as dist
 
+from atomrl.lumen.models.moe_expert_placement import routed_token_counts
+
 _INVERSE: dict[tuple[int, str], torch.Tensor] = {}
 _INSTALLED = False
 _PLACED = False
@@ -415,8 +417,7 @@ def install_megatron_expert_remap() -> None:
         # flag can miss the table when that module was imported twice.
         if not _PLACED:
             if routing_map is not None:
-                counts = routing_map.detach().to(dtype=torch.float64)
-                counts = counts.sum(dim=tuple(range(counts.ndim - 1)))
+                counts = routed_token_counts(routing_map, dtype=torch.float64)
                 accumulate_layer_counts(self.layer_number - 1, counts)
             return probs, routing_map
         index = _inverse_index(self.layer_number - 1, probs.device)
