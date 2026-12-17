@@ -22,6 +22,7 @@ from torch import nn
 
 from atom.distributed.group_agreement import group_agree
 from atom.model_loader.weight_cache.export import (
+    DRAFT_PLACE,
     _leftover_meta,
     _run_prepare_finalize,
     apply_export,
@@ -63,8 +64,12 @@ from atom.utils import worker_process_name
 _draft: list | None = None
 # What that daemon's process holds on the GPU beside the weights it maps here.
 _load_extra = 0
+# Why a `load` would leave this process's drafter (disk_drafter_refusal).
+_disk_drafter: str | None = None
 # The connection this process's model came over, open while it lives.
 _daemon: socket.socket | None = None
+# What tells that daemon where EPLB moves the experts (`_follow_experts`).
+_experts: _Experts | None = None
 
 
 class _Experts:
@@ -79,9 +84,33 @@ class _Experts:
         # Where the launch before left the experts: {layer id: physical ->
         # logical}. A layer not in it is as a load leaves it.
         self.placement = {int(layer): row for layer, row in placement.items()}
+        # Where EPLB starts the layers mapped here from: the model's rows (a
+        # drafter's join once it is mapped too, `follow_drafter`; one read
+        # from disk starts as a load leaves it).
+        self.start = self._rows_of(model)
+
+    def _rows_of(self, module: nn.Module) -> dict:
+        ids = {getattr(m, "layer_id", None) for m in module.modules()}
+        return {i: row for i, row in self.placement.items() if i in ids}
+
+    def follow_drafter(self, drafter: nn.Module) -> None:
+        """The daemon's drafter is mapped here too: its modules are known by
+        their place under DRAFT_PLACE, as the daemon names them, and its
+        layers start where the daemon has them."""
+        for name, m in drafter.named_modules():
+            self._places[id(m)] = f"{DRAFT_PLACE}.{name}" if name else DRAFT_PLACE
+        self.start.update(self._rows_of(drafter))
 
     def _tell(self, what: str, layers: dict, **more) -> None:
-        at = {i: self._places[id(m)] for i, m in layers.items()}
+        # Only modules mapped from the daemon: a drafter read from disk here
+        # moves its own memory, which the daemon does not hold.
+        at = {
+            i: self._places[id(m)] for i, m in layers.items() if id(m) in self._places
+        }
+        if not at:
+            return
+        if "rows" in more:
+            more["rows"] = {i: r for i, r in more["rows"].items() if i in at}
         with contextlib.suppress(OSError):  # the daemon has gone: nobody to tell
             _send(self._sock, {what: at, **more})
 
@@ -103,9 +132,29 @@ def _follow_experts(sock: socket.socket, model: nn.Module, placement: dict) -> N
     # Not at import: this module also loads without aiter.
     from atom.model_ops.eplb import add_eplb_move_listener, set_eplb_start_placement
 
+    global _experts
     experts = _Experts(sock, model, placement)
     add_eplb_move_listener(experts.moving, experts.moved)
-    set_eplb_start_placement(experts.placement)
+    set_eplb_start_placement(experts.start)
+    _experts = experts
+
+
+def _follow_drafter(drafter: nn.Module) -> None:
+    """The drafter mapped from the daemon whose model `_follow_experts`
+    follows: EPLB's draft moves (``include_draft_layers``) are told to it as
+    the model's, and its draft layers start where the launch before left them."""
+    from atom.model_ops.eplb import set_eplb_start_placement
+
+    if _experts is None:
+        return
+    _experts.follow_drafter(drafter)
+    set_eplb_start_placement(_experts.start)
+
+
+def disk_drafter_refusal() -> str | None:
+    """Why a `load` would leave this process's drafter (None: it would not):
+    it is from the model's checkpoint and was read from disk here."""
+    return _disk_drafter
 
 
 def daemon_load_extra() -> int:
@@ -459,7 +508,7 @@ def load_drafter_from_cache(config, device, runner, target, *, rank: int):
     """The drafter with its own weights from the daemon the model came from;
     None: load it from disk (a drafter is small, so one the cache cannot give
     does not fail the launch). All ranks take the same one."""
-    global _draft
+    global _draft, _disk_drafter
     taken, _draft = _draft, None
     if taken is None:
         return None  # the model is not from a daemon (on any rank)
@@ -496,11 +545,18 @@ def load_drafter_from_cache(config, device, runner, target, *, rank: int):
     except _Unfit as e:
         if built is not None:
             built.drop()
+        if not config.speculative_config.standalone_checkpoint():
+            _disk_drafter = (
+                "its drafter comes from the model's checkpoint and was loaded "
+                "from disk here: a load leaves it"
+            )
         logger.warning(
             f"{_TAG} {me.label}: this server loads its drafter from disk, the "
             f"daemon's cannot be used here:\n  {_detail(e.reasons)}"
         )
         return None
+    # Before EPLB's runtime starts, as the model's.
+    _follow_drafter(drafter.model)
     logger.info(
         f"{_TAG} {me.label}: drafter from the cache, mapped "
         f"{mapped / (1 << 30):.2f} GiB in {time.perf_counter() - t0:.2f}s"

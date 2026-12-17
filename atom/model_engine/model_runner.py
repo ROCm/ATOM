@@ -99,7 +99,7 @@ from atom.model_engine.token_constraints import (
     TokenConstraints,
     apply_required_channel,
     constraint_errors,
-    needs_constraint_snapshot,
+    has_constraints,
     prepare_token_constraints,
     release_token_constraints,
 )
@@ -114,10 +114,11 @@ from atom.model_engine.token_logprobs import (
 )
 from atom.model_loader.weight_cache.client import (
     daemon_load_extra,
+    disk_drafter_refusal,
     load_drafter_from_cache,
     load_from_cache,
 )
-from atom.model_loader.weight_cache.export import has_post_load, run_post_load_hooks
+from atom.model_loader.weight_cache.export import post_load_refusal, run_post_load_hooks
 from atom.model_loader.weight_utils import params_on_meta
 from atom.model_ops.attentions.pool_layout.entry_arena import plan_regions
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import (
@@ -132,6 +133,7 @@ from atom.model_ops.decode_input_ids import (
     NEW_SEQUENCE,
     fill_deferred_decode_ids,
 )
+from atom.model_ops.embed_head import lm_head_vocab_shard_counts
 from atom.model_ops.eplb import (
     initialize_eplb_runtime,
     reset_eplb_placement,
@@ -139,9 +141,9 @@ from atom.model_ops.eplb import (
     with_eplb_forward_monitor,
 )
 from atom.model_ops.indexer.schedule import skips_index_topk
-from atom.model_ops.rejection_sampler import RejectionSampler
+from atom.model_ops.rejection_sampler import RejectionSampler, VerifySampling
 from atom.model_ops.required_channel import DeviceChannel
-from atom.model_ops.sampler import SAMPLER_EPS, sampler_from_config
+from atom.model_ops.sampler import sampler_from_config
 from atom.model_ops.verify_head import (
     ArgmaxVerifyHead,
     LmHeadOutput,
@@ -152,7 +154,7 @@ from atom.model_ops.verify_ids import IdVerifiers
 from atom.models.registry import mono_decode_installers
 from atom.mono.lm_head.serves import deployment_refusal as mono_head_refusal
 from atom.mono.runtime.step_override import StepOverrideModel
-from atom.sampling_params import RequiredChannel
+from atom.sampling_params import SAMPLER_EPS, RequiredChannel, is_greedy
 from atom.spec_decode.drafter import Drafter
 from atom.spec_decode.pp_aux_relay import PPAuxRelay
 from atom.spec_decode.status import SpecStatusQueue
@@ -256,6 +258,43 @@ def _needs_id_sync(
     (``ids_agree``: every rank of the group holds the same ids). Shared by the
     PCP and TP broadcasts so the two conditions cannot drift."""
     return not ids_agree and (is_deferred_out or has_drafter)
+
+
+def _greedy_ids_agree(all_greedy: bool, spec_decode_metadata) -> bool:
+    """Whether an all-greedy step that sampled its logits already has the same
+    ids on every TP rank: each rank holds the logits bit for bit (the head
+    all-gathers its vocab shards) and the sampler takes their argmax with a
+    fixed tie rule. Not under PCP / SP, whose ranks' logits can differ by a
+    near-tie ULP."""
+    return (
+        bool(all_greedy)
+        and spec_decode_metadata is None
+        and not (pcp_is_enabled() or sp_is_enabled())
+    )
+
+
+def _tp_ids_need_broadcast(
+    *,
+    world_size: int,
+    is_deferred_out: bool,
+    has_drafter: bool,
+    served: bool,
+    verify_ids_agree: bool,
+    all_greedy: bool,
+    spec_decode_metadata,
+) -> bool:
+    """Whether postprocess broadcasts rank 0's sampled ids over the TP group:
+    the ids feed the next forward (`_needs_id_sync`) and the ranks do not
+    already hold the same ids. They do on an overridden step (``served``: its
+    broadcast would also wait for the work it queued after them), on a verify
+    head's step that says so (``VerifyHead.ids_agree``: picked over every
+    rank's vocab shard alike) and on an all-greedy step (`_greedy_ids_agree`)."""
+    ids_agree = (
+        served
+        or verify_ids_agree
+        or _greedy_ids_agree(all_greedy, spec_decode_metadata)
+    )
+    return world_size > 1 and _needs_id_sync(is_deferred_out, has_drafter, ids_agree)
 
 
 class TokenLocations(NamedTuple):
@@ -939,8 +978,8 @@ def _forward_cpu_groups():
 def _any_greedy(batch: ScheduledBatch, all_greedy: bool) -> bool:
     """Whether any scheduled request samples greedily, read on the CPU.
 
-    The sampler's greedy-row correction (an argmax over the vocabulary and a
-    select) only changes greedy rows; with none in the batch it is skipped.
+    The sampler's greedy-token correction (an argmax over the vocabulary and a
+    select) only changes greedy tokens; with none in the batch it is skipped.
     Read off the batch's requested temperatures (``prepare_sample`` clamps a
     copy of them) with the sampler's own threshold, so a request the sampler
     treats as greedy always counts.
@@ -948,7 +987,7 @@ def _any_greedy(batch: ScheduledBatch, all_greedy: bool) -> bool:
     if all_greedy:
         return True
     temperatures = batch.temperatures[: batch.total_seqs_num]
-    return bool((temperatures <= SAMPLER_EPS).any())
+    return bool(is_greedy(temperatures).any())
 
 
 class ModelRunner:
@@ -1329,26 +1368,6 @@ class ModelRunner:
 
     def _setup_device_and_distributed(self, rank: int, config: Config):
         self.device = init_model_env(config, rank)
-
-    def _get_cumsum_and_arange(
-        self,
-        num_tokens: np.ndarray,
-        cumsum_dtype: np.dtype | None = None,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Get the cumulative sum and batched arange of the given array.
-        # E.g., [2, 5, 3] -> ([2, 7, 10], [0, 1, 0, 1, 2, 3, 4, 0, 1, 2])
-        # Equivalent to but faster than:
-        # np.concatenate([np.arange(n) for n in num_tokens])
-        """
-        # Step 1. [2, 5, 3] -> [2, 7, 10]
-        cu_num_tokens = np.cumsum(num_tokens, dtype=cumsum_dtype)
-        total_num_tokens = cu_num_tokens[-1]
-        # Step 2. [2, 7, 10] -> [0, 0, 2, 2, 2, 2, 2, 7, 7, 7]
-        cumsums_offsets = np.repeat(cu_num_tokens - num_tokens, num_tokens)
-        # Step 3. [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
-        arange = self.arange_np[:total_num_tokens] - cumsums_offsets
-
-        return cu_num_tokens, arange
 
     def _ec_reader(self, handle, dtype):
         """This rank's reader for ``handle``'s transport, built on first use,
@@ -1957,15 +1976,18 @@ class ModelRunner:
         self.h2d_groups = self._h2d_groups[self._fv_idx]
 
     def _arm_lossless(self, config) -> None:
-        """Wire an armed lossless DSpark draft to this runner, before any warmup
-        or capture: the draft reads the target's own temperatures and filters
-        (`DSparkLossless.bind_target`), the bonus draws keep top-k ties as the
-        verify's p_f does, and the ratio verify is armed (scratch and compile).
-        Its logits are the LM head's, which keeps the hidden states' dtype; the
-        verify refuses logits of any other dtype rather than JIT mid-serving."""
+        """Wire an armed lossless DSpark draft to this runner, after load and
+        before any warmup, capture or KV cache sizing: the draft gets the
+        sampled op's work for the head it shares with the target and reads
+        the target's own temperatures and filters
+        (`DSparkLossless.bind_target`), `Sampler`'s samples (a
+        prefill's next id) keep top-k ties as the verify's p_f does, and the
+        ratio verify is armed (scratch and compile). Its logits are the LM
+        head's, which keeps the hidden states' dtype, the one the drafter
+        armed for (`lossless_unsupported_reason`)."""
         lossless = _draft_lossless(self)
         if lossless is not None:
-            lossless.bind_target(self.forward_vars, self.drafter.model)
+            lossless.bind_target(self.forward_vars, self.drafter)
             self.sampler.keep_ties(self.forward_vars["top_ks"].gpu)
             self.rejection_sampler.arm_ratio(
                 config.max_num_seqs,
@@ -1974,6 +1996,7 @@ class ModelRunner:
                 config.torch_dtype,
                 self.device,
                 block=lossless.block_verify,
+                vocab_shard_counts=lm_head_vocab_shard_counts(self.model),
             )
         elif envs.ATOM_SPEC_LOSSLESS_SAMPLING:
             # Without a drafter there is no draft to sample, and a DSpark
@@ -2530,9 +2553,12 @@ class ModelRunner:
             if torch.distributed.is_initialized()
             else ()
         )
-        free, available_for_kv_budget, free_for_kv, available_for_kv = agree_kv_budget(
-            free, available_for_kv_budget, connector_bytes, groups
+        free, available_for_kv_budget = agree_kv_budget(
+            free, available_for_kv_budget, groups
         )
+        # `free` is agreed above, so every rank raises here or none does.
+        free_for_kv = KVConnectorFactory.connector_headroom(free, connector_bytes)
+        available_for_kv = min(available_for_kv_budget, free_for_kv)
 
         torch.set_default_device(None)
 
@@ -3292,10 +3318,10 @@ class ModelRunner:
     ]:
         bs = batch.total_seqs_num
 
-        # Check on CPU whether all requests are greedy (temperature=0)
-        all_greedy = (batch.temperatures == 0).all()
+        # Check on CPU whether all requests are greedy, by the kernels' own test
+        all_greedy = is_greedy(batch.temperatures).all()
 
-        # Check on CPU whether any fan-out sibling needs per-row random noise.
+        # Check on CPU whether any fan-out sibling needs per-token random noise.
         # Missing attribute (e.g. dummy runs, older callers) -> False.
         noise = getattr(batch, "needs_independent_noise", None)
         needs_independent_noise = noise is not None and bool(noise.any())
@@ -3306,7 +3332,7 @@ class ModelRunner:
 
         # Check on CPU whether filtering is needed to avoid GPU sync in sampler.
         # If no filtering needed, return None to skip GPU copy entirely.
-        needs_topk = (batch.top_ks != -1).any()
+        needs_topk = (batch.top_ks > 0).any()
         needs_topp = (batch.top_ps < 1.0).any()
 
         # Uniform filters are already known on the CPU. Keep them as scalars
@@ -3332,9 +3358,9 @@ class ModelRunner:
                 top_p_count = bs
 
         lossless = _draft_lossless(self)
-        # The lossless draft samples within every row's own filters, and a
-        # verify head draws within every row's top-p (`HeadDraw.top_ps`): each
-        # row's, off (-1 / 1.0) and uniform ones included.
+        # The lossless draft samples within every request's own filters, and a
+        # verify head samples within every request's top-p
+        # (`HeadTemperatureSampling.top_ps`): each request's, off (-1 / 1.0) and uniform ones included.
         if lossless is not None and top_k_count is None:
             self.forward_vars["top_ks"].np[:bs] = batch.top_ks
             top_k_count = bs
@@ -3402,8 +3428,8 @@ class ModelRunner:
                 drafts_verifiable=not batch.is_dummy_run
                 and not self._is_pure_middle_chunk(batch),
                 # Only a forward whose verify reads q looks it up: the gate
-                # `postprocess` asks `verify_inputs` under.
-                verifies=not all_greedy
+                # `RejectionSampler.verify` asks `verify_inputs` under.
+                verifies=RejectionSampler.verifies_by_ratio(all_greedy, lossless)
                 and self._verifies_drafts(batch, batch.total_tokens_num_prefill > 0),
             )
         temperatures = temp_buffer.gpu[:bs]
@@ -3947,7 +3973,7 @@ class ModelRunner:
     def _bind_verify_head(self) -> None:
         """The verify head (`VerifyHead`): the installed model's own
         (`verify_head`) where it has one, else, for a drafted model whose
-        logits are its LM head of the final rows, the picks on that head: the
+        logits are its LM head of the final tokens, the picks on that head: the
         mono launch where every TP rank serves it (`atom.mono.lm_head`), ATOM's
         Triton picks (`ArgmaxVerifyHead`) on the steps it does not."""
         self.verify_head = getattr(self.model, "verify_head", None)
@@ -3962,15 +3988,17 @@ class ModelRunner:
             lambda: self.forward_vars["temperatures"].gpu,
             lambda: self.forward_vars["top_ps"].gpu,
         )
-        # a decode step's rows at most: its widest batch's verify rows
-        max_rows = verifiers.rq * max_schedulable_decode_bs(
-            self.config.max_num_seqs, self.config.max_num_batched_tokens, verifiers.rq
+        # a decode step's tokens at most: its widest batch's verify tokens
+        max_num_tokens = verifiers.num_tokens_per_req * max_schedulable_decode_bs(
+            self.config.max_num_seqs,
+            self.config.max_num_batched_tokens,
+            verifiers.num_tokens_per_req,
         )
         picks = ArgmaxVerifyHead(
             lm_head,
             verifiers,
             lambda: self.forward_vars["input_ids"].gpu,
-            max_rows,
+            max_num_tokens,
         )
         # the launch's kernels (FlyDSL) loaded only where the deployment takes
         # it: the same answer on every rank, so none enters the bind's
@@ -3978,7 +4006,9 @@ class ModelRunner:
         if mono_head_refusal(get_tp_group().world_size) is not None:
             self.verify_head = picks
             return
-        self.verify_head = resolve_obj_by_qualname(MONO_VERIFY_HEAD)(picks, max_rows)
+        self.verify_head = resolve_obj_by_qualname(MONO_VERIFY_HEAD)(
+            picks, max_num_tokens
+        )
 
     def flush_pp_send(self) -> bool:
         """Flush pending PP isend. Returns True for call_func wait_out."""
@@ -4028,33 +4058,26 @@ class ModelRunner:
 
     def other_weights_refusal(self) -> str | None:
         """Why this rank could not go on once the weights it maps hold other
-        values (None: it could), the same on every rank of the launch: a
-        write in place leaves what is kept of the checkpoint or made of the
-        weights elsewhere (mono kernels' copies, an attention backend's own
-        tables, what a post-load hook made). Not asked of a drafter: the
-        daemon writes no other values for a launch that has one."""
+        values (None: it could), the same on every rank: mono kernels' copies,
+        a post-load hook not declared in place, a drafter it read from disk."""
         if envs.ATOM_MONO_ENABLE:
             return (
                 "mono kernels may serve, and keep copies of the weights "
                 "(ATOM_MONO_ENABLE=0 serves without them)"
             )
-        if self.attn_metadata_builder.keeps_checkpoint_state:
-            return (
-                "its attention backend keeps tables it read from the "
-                "checkpoint: a load leaves them"
-            )
-        if any(has_post_load(mod) for mod in self.model.modules()):
-            return (
-                "a module keeps what its post_load hook made of the weights: "
-                "a load leaves it"
-            )
-        return None
+        why = post_load_refusal(self.model)
+        if why is None and hasattr(self, "drafter"):
+            why = post_load_refusal(self.drafter.model)
+        return why or disk_drafter_refusal()
 
     def weights_changed(self) -> None:
         """A weight cache daemon wrote other values into the weights, the
-        experts where a load leaves them: EPLB, if on, starts again from that
-        placement (collective on the EP group)."""
+        drafter's too: EPLB, if on, starts again from a load's placement
+        (collective on the EP group, the last write), then post_load runs."""
         reset_eplb_placement()
+        run_post_load_hooks(self.model)
+        if hasattr(self, "drafter"):
+            run_post_load_hooks(self.drafter.model)
 
     def undo_weight_changes(self) -> list[str]:
         """A weight cache daemon's `restore`: undo what this rank's components
@@ -4087,30 +4110,36 @@ class ModelRunner:
         num_reject_tokens: torch.Tensor,
         anchors: torch.Tensor,
     ) -> None:
-        """Re-express a mixed step's verdict in the batch's TOKEN rows, in place.
+        """Re-express a mixed step's verdict in the batch's TOKEN indices, in
+        place.
 
-        The rejection verdict is computed over LOGIT rows: `anchors` is each
-        request's bonus logit row minus its drafts plus its accepts, and
-        `num_reject` is `mtp_k - accepted`. On a pure-decode step logit rows are
-        token rows. On a mixed step the LM head keeps one row per prefill seq
-        (its last token) and then every decode token, so:
+        The rejection verdict is computed over LOGITS indices: `anchors` is
+        each request's bonus logits index minus its drafts plus its accepts,
+        and `num_reject` is `mtp_k - accepted`. On a pure-decode step logits
+        indices are token indices. On a mixed step the LM head keeps one token
+        per prefill seq (its last) and then every decode token, so:
 
-        * a prefill row (they lead the batch) verified a 0-draft span. It
+        * a prefill seq (they lead the batch) verified a 0-draft span. It
           rejects nothing, as a pure-prefill step reports it -- left at
           `mtp_k`, the next step rolls that request's ctx back K positions the
           moment it decodes, shifting its positions and KV slots, and the
           acceptance stats count K rejected drafts it never had. Its anchor is
-          its chunk's last TOKEN row, not its logit row.
-        * a decode row's logit row `n_p + j` is token row `n_p_tokens + j`.
+          its chunk's last TOKEN index, not its logits index.
+        * a decode token's logits index `n_p + j` is token index
+          `n_p_tokens + j`.
         """
         n_p = batch.total_seqs_num_prefill
         num_reject_tokens[:n_p] = 0
-        rows = get_forward_context().attn_metadata.sampled_token_indices
-        anchors.copy_(rows[anchors.long()])
+        sampled_token_indices = (
+            get_forward_context().attn_metadata.sampled_token_indices
+        )
+        anchors.copy_(sampled_token_indices[anchors.long()])
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """The model's logits of ``hidden_states``: every sampling path's; or fp32
-        greedy ids [rows] on a decode the DP-sharded head serves under
+        """The model's logits of ``hidden_states``, ``(num_tokens,
+        num_vocab_shards, vocab_shard_size)`` as the LM head lays them
+        (`ParallelLMHead.forward`): every sampling path's; or fp32 greedy ids
+        ``(num_tokens,)`` on a decode the DP-sharded head serves under
         ``ATOM_DP_LM_HEAD_MODE=argmax``."""
         return self.model.compute_logits(hidden_states)
 
@@ -4121,15 +4150,16 @@ class ModelRunner:
         forward's stream: the verify head's verify where its ids stand for
         the step, else the logits (or fp32 greedy ids on a decode the DP-sharded
         head serves under `ATOM_DP_LM_HEAD_MODE=argmax`; neither on a step the
-        model ran whole, `_served`). A lossless drafter's sampled step verifies by the
-        probability ratio, which reads the logits."""
+        model ran whole, `_served`). A step that verifies by the probability
+        ratio (`RejectionSampler.verifies_by_ratio`) reads the logits."""
         if self._served is not None:
             return LmHeadOutput(None, None)
         head = self.verify_head
-        ratio_verify = not all_greedy and _draft_lossless(self) is not None
         if (
             head is not None
-            and not ratio_verify
+            and not RejectionSampler.verifies_by_ratio(
+                all_greedy, _draft_lossless(self)
+            )
             and head.samples_step(
                 batch,
                 get_forward_context().spec_decode_metadata,
@@ -4164,22 +4194,22 @@ class ModelRunner:
         logprob_rows = None
         if need_logprobs:
             logprob_rows = batch.logprob_rows
-        if need_logprobs and needs_constraint_snapshot(batch, spec_decode_metadata):
+        if need_logprobs and has_constraints(batch):
             logprob_snapshot = capture_token_logits(
                 logits, batch, spec_decode_metadata, rows=logprob_rows
             )
         constraints = TokenConstraints.apply(self, batch, logits, spec_decode_metadata)
         if spec_decode_metadata is None:
-            # The LM head emitted one row per row the step FORWARDED, which a
-            # decode keeps at `running_bs` for the draft pass that follows it
-            # (a prefill emits the scheduled requests' last tokens, or one
-            # padding row for a rank with none). Cut to the scheduled batch
-            # here and nowhere else:
+            # The LM head emitted one token's logits per token the step
+            # FORWARDED, which a decode keeps at `running_bs` for the draft
+            # pass that follows it (a prefill emits the scheduled requests' last
+            # tokens, or one padding token for a rank with none). Cut to the
+            # scheduled batch here and nowhere else:
             # this is the boundary where a padded forward becomes a
             # per-request result, and everything below counts requests -- the
-            # sampler's per-row parameters and the logprob gather both. Cut
-            # after either and the pad rows divide `[running_bs, V]` by
-            # `[scheduled_bs, 1]`.
+            # sampler's per-token parameters and the logprob gather both. Cut
+            # after either and the pad tokens divide
+            # `(running_bs, vocab_size)` by `(scheduled_bs, 1)`.
             logits = logits[:bs]
             sampled_tokens = self.sampler(
                 logits,
@@ -4199,8 +4229,8 @@ class ModelRunner:
             # segment's last row.
             anchors = None
         elif verified is not None:
-            # The verify head picked every row and verified the drafts on them
-            # (`sample_token_ids`: greedy, or draws seeded alike on every
+            # The verify head picked every token and verified the drafts on them
+            # (`sample_token_ids`: greedy, or samples seeded alike on every
             # rank), as the rejection sampler would. The next ids are gathered
             # below from the broadcast ids, as on the logits path.
             sampled_tokens = verified.token_ids[:bs]
@@ -4217,64 +4247,19 @@ class ModelRunner:
             spec_counts = spec_status[:2]
         else:
             assert logits is not None
-            bonus_logits_indices = spec_decode_metadata.bonus_logits_indices
-            target_logits_indices = spec_decode_metadata.target_logits_indices
-
-            bonus_logits = None
-            if constraints is None:
-                target_logits = torch.index_select(logits, 0, target_logits_indices)
-            else:
-                bonus_logits, target_logits = constraints.logits, constraints.target
-            # Lossless inputs determine whether verification samples are needed.
-            ratio = None
-            lossless = _draft_lossless(self)
-            if lossless is not None and not all_greedy:
-                ratio = lossless.verify_inputs(bs, temperatures, top_ks, top_ps)
-            target_token_ids = bonus_token_ids = None
-            # Only exact match on a sampled batch reads the target's own draw.
-            if not all_greedy and ratio is None:
-                if (
-                    constraints is None
-                    and target_logits_indices.numel()
-                    and self.sampler.fuses_verify_picks(top_ks, top_ps)
-                ):
-                    # Both picks in one aiter call, on the two calls' own draws.
-                    target_token_ids, bonus_token_ids = self.sampler.verify_picks(
-                        logits,
-                        target_logits_indices,
-                        bonus_logits_indices,
-                        spec_decode_metadata.cu_num_draft_tokens,
-                        temperatures,
-                    )
-                else:
-                    target_token_ids = self.sampler.sample_verification_tokens(
-                        target_logits,
-                        spec_decode_metadata.cu_num_draft_tokens,
-                        temperatures,
-                        top_ks,
-                        top_ps,
-                        any_greedy=any_greedy,
-                    )
-                if target_token_ids.numel() and get_tp_group().world_size > 1:
-                    target_token_ids = get_tp_group().broadcast(target_token_ids, src=0)
-            if bonus_token_ids is None:
-                if bonus_logits is None:
-                    bonus_logits = torch.index_select(logits, 0, bonus_logits_indices)
-                bonus_token_ids = self.sampler(
-                    logits=bonus_logits,
-                    temperatures=temperatures,
-                    top_ks=top_ks,
-                    top_ps=top_ps,
-                    all_greedy=all_greedy,
-                    needs_independent_noise=needs_independent_noise or not all_greedy,
-                    any_greedy=any_greedy,
-                )
-            sampled_tokens, spec_status = self.rejection_sampler.forward(
+            sampled_tokens, spec_status = self.rejection_sampler.verify(
                 spec_decode_metadata,
-                target_logits,
-                bonus_token_ids,
-                target_token_ids=target_token_ids,
-                ratio=ratio,
+                logits,
+                VerifySampling(
+                    temperatures,
+                    top_ks,
+                    top_ps,
+                    all_greedy,
+                    any_greedy,
+                    needs_independent_noise,
+                ),
+                self.sampler,
+                _draft_lossless(self),
             )
             # PCP ranks decode redundantly but not bit-identically, so their
             # accept counts can differ: take rank 0's spec status. Ids are
@@ -4282,7 +4267,7 @@ class ModelRunner:
             if get_pcp_world_size() > 1 and hasattr(self, "drafter"):
                 spec_status = get_pcp_group().broadcast(spec_status, src=0)
             num_bonus_tokens, num_reject_tokens, anchors = spec_status
-            # Only a mixed step's verdict needs re-expressing in token rows; a
+            # Only a mixed step's verdict needs re-expressing in token indices; a
             # pure step keeps postprocess free of the mixed path entirely.
             if batch.is_mixed:
                 self._settle_mixed_verdict(batch, num_reject_tokens, anchors)
@@ -4299,18 +4284,15 @@ class ModelRunner:
             )
 
         # Drafter input must agree across TP ranks. Ids only: the spec status
-        # is deterministic on TP ranks' bit-identical inputs. An overridden
-        # step's ids are identical on every TP rank (and the broadcast would
-        # wait for the work it queued after them), and so are a verify head's
-        # that says so (``VerifyHead.ids_agree``: picked over every rank's
-        # vocab shard alike).
-        tp_ids_agree = self._served is not None or (
-            verified is not None and self.verify_head.ids_agree
-        )
-        if get_tp_group().world_size > 1 and _needs_id_sync(
-            self.tokenID_processor.is_deferred_out,
-            hasattr(self, "drafter"),
-            tp_ids_agree,
+        # is deterministic on TP ranks' bit-identical inputs.
+        if _tp_ids_need_broadcast(
+            world_size=get_tp_group().world_size,
+            is_deferred_out=self.tokenID_processor.is_deferred_out,
+            has_drafter=hasattr(self, "drafter"),
+            served=self._served is not None,
+            verify_ids_agree=verified is not None and self.verify_head.ids_agree,
+            all_greedy=all_greedy,
+            spec_decode_metadata=spec_decode_metadata,
         ):
             sampled_tokens = get_tp_group().broadcast(sampled_tokens, src=0)
 

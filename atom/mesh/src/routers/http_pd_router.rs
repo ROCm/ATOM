@@ -27,6 +27,7 @@ use crate::routers::prepare::inference::InferenceMetadata;
 use crate::{
     config::types::{AtomPdRankMappingPolicy, BackendType, RetryConfig, VllmKvConnector},
     core::{
+        backend_profile::RankCarrier,
         placement::{
             backend::{
                 atom::{
@@ -79,6 +80,8 @@ pub struct PDRouter {
     /// the D leg at the same time as the P leg and send P's KV metadata as a
     /// late line.
     atom_pd_concurrent: bool,
+    /// Where the backend takes a `url@rank` worker's rank.
+    rank_carrier: RankCarrier,
 }
 
 /// D route that accepts a two-line body: the request, then `{"kv_transfer_params": ...}`.
@@ -723,6 +726,7 @@ impl PDRouter {
             adapter,
             atom_pd_concurrent: ctx.router_config.atom_pd_concurrent_dispatch(),
             encode_timeout: ctx.router_config.mode.encode_timeout(),
+            rank_carrier: ctx.backend_profile.rank,
         })
     }
 
@@ -737,6 +741,7 @@ impl PDRouter {
             prefill_policy,
             decode_policy,
             prefill_tokens,
+            decode_tokens,
         } = plan
         else {
             return Err(error::internal_error(
@@ -766,7 +771,7 @@ impl PDRouter {
         Ok(Arc::new(ReservedPair {
             load: parking_lot::Mutex::new(Some([
                 WorkerLoadGuard::new(prefill.clone(), headers).with_prefill_tokens(prefill_tokens),
-                WorkerLoadGuard::new(decode.clone(), headers),
+                WorkerLoadGuard::new(decode.clone(), headers).with_decode_tokens(decode_tokens),
             ])),
             canceled: tokio::sync::watch::channel(false).0,
             prefill,
@@ -820,12 +825,8 @@ impl PDRouter {
 
         for worker in &prefill_workers {
             let worker_url = worker.url().to_string();
-            let parsed = url::Url::parse(&worker_url)
-                .map_err(|e| format!("Invalid prefill URL {}: {}", worker_url, e))?;
-            let host = parsed
-                .host_str()
-                .ok_or_else(|| format!("No host in prefill URL {}", worker_url))?
-                .to_string();
+            // The bootstrap server is the API server's, at the instance's host.
+            let host = worker.bootstrap_host();
             let port = worker.bootstrap_port().unwrap_or(8998);
             let bootstrap_addr = format!("http://{}:{}", host, port);
 
@@ -2784,7 +2785,14 @@ impl PDRouter {
         json_request: Value,
         headers: Option<&HeaderMap>,
     ) -> Result<(Value, HeaderMap), Response> {
-        let prepared_request = worker.prepare_request(json_request).await.map_err(|e| {
+        // A backend that takes the rank in a header gets the body as it is.
+        let dp_rank = super::ingress::dp_rank_header(self.rank_carrier, worker, route);
+        let prepared_request = if self.rank_carrier == RankCarrier::Header {
+            Ok(json_request)
+        } else {
+            worker.prepare_request(json_request).await
+        };
+        let prepared_request = prepared_request.map_err(|e| {
             error!(
                 worker_url = %worker.url(),
                 error = ?e,
@@ -2801,7 +2809,7 @@ impl PDRouter {
         })?;
 
         // Resolve credentials for each PD worker with the same rules as regular ingress.
-        let headers = header_utils::inference_request_headers(
+        let mut headers = header_utils::inference_request_headers(
             headers.unwrap_or(&HeaderMap::new()),
             route,
             worker.api_key().as_deref(),
@@ -2811,6 +2819,9 @@ impl PDRouter {
             worker.record_outcome(false);
             error.response(route)
         })?;
+        if let Some(rank) = dp_rank {
+            headers.insert(super::ingress::DP_RANK_HEADER, rank);
+        }
         Ok((prepared_request, headers))
     }
 
@@ -3211,6 +3222,7 @@ mod tests {
                         prefill_policy: "round_robin",
                         decode_policy: "round_robin",
                         prefill_tokens: 0,
+                        decode_tokens: None,
                     },
                     None,
                 )
@@ -3353,6 +3365,7 @@ mod tests {
                     prefill_policy: "round_robin",
                     decode_policy: "round_robin",
                     prefill_tokens: 0,
+                    decode_tokens: None,
                 },
                 None,
             )
@@ -3376,6 +3389,51 @@ mod tests {
         assert_eq!(request_counts.len(), 1, "{rendered}");
         assert!(request_counts[0].ends_with(" 1"), "{rendered}");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn reserve_pair_charges_decode_the_prompt_under_any_policy() {
+        let router = create_test_pd_router();
+        let prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://prefill:8000")
+                .worker_type(WorkerType::Prefill {
+                    bootstrap_port: Some(8001),
+                })
+                .build(),
+        );
+        let decode: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://decode:8000")
+                .worker_type(WorkerType::Decode)
+                .build(),
+        );
+        router.worker_registry.register(prefill.clone());
+        router.worker_registry.register(decode.clone());
+        let charged =
+            |w: &Arc<dyn Worker>| (w.load(), w.decode_kv_tokens(), w.decode_untokenized());
+        let prompt = [1, 2, 3, 4];
+        let with_tokens = crate::core::placement::test_support::make_descriptor(
+            None,
+            Some("test"),
+            Some(&prompt),
+            None,
+        );
+        let without_tokens =
+            crate::core::placement::test_support::make_descriptor(None, Some("test"), None, None);
+
+        let plan = router.planner.plan(&with_tokens).await.unwrap();
+        assert_eq!(charged(&decode), (0, 0, 0), "placement charges nothing");
+        let tokenized = router.reserve_pair(plan, None).unwrap();
+        let plan = router.planner.plan(&without_tokens).await.unwrap();
+        let untokenized = router.reserve_pair(plan, None).unwrap();
+        assert_eq!(
+            (charged(&prefill), charged(&decode)),
+            ((2, 0, 0), (2, 4, 1))
+        );
+        drop((tokenized, untokenized));
+        assert_eq!(
+            (charged(&prefill), charged(&decode)),
+            ((0, 0, 0), (0, 0, 0))
+        );
     }
 
     #[derive(Debug)]
@@ -3735,6 +3793,7 @@ mod tests {
                     prefill_policy: "round_robin",
                     decode_policy: "round_robin",
                     prefill_tokens: 5,
+                    decode_tokens: None,
                 },
                 None,
             )
@@ -4322,6 +4381,7 @@ mod tests {
             adapter,
             encode_timeout: Duration::from_secs(1),
             atom_pd_concurrent: false,
+            rank_carrier: RankCarrier::Body,
         }
     }
 
@@ -4349,6 +4409,40 @@ mod tests {
         .build();
         worker.set_healthy(healthy);
         Arc::new(worker)
+    }
+
+    #[tokio::test]
+    async fn a_ranks_request_names_the_rank_where_the_backend_reads_it() {
+        let mut router = create_test_pd_router();
+        let worker = create_test_dp_worker("http://decode:8000", 3, 4, WorkerType::Decode, true);
+        let body = json!({"model": "m", "prompt": "hi"});
+        let route = "/v1/completions";
+
+        // In the body, for a backend that reads `data_parallel_rank` there.
+        let (prepared, headers) = router
+            .prepare_worker_request(worker.as_ref(), route, body.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(prepared["data_parallel_rank"], 3);
+        assert!(headers.get(super::super::ingress::DP_RANK_HEADER).is_none());
+
+        // In vLLM's rank header, with the body left as it is.
+        router.rank_carrier = RankCarrier::Header;
+        let (prepared, headers) = router
+            .prepare_worker_request(worker.as_ref(), route, body.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(prepared, body);
+        assert_eq!(headers[super::super::ingress::DP_RANK_HEADER], "3");
+
+        // A worker that is no rank is sent none.
+        let plain = create_test_worker("http://plain:8000".into(), WorkerType::Decode, true);
+        let (prepared, headers) = router
+            .prepare_worker_request(plain.as_ref(), route, body.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(prepared, body);
+        assert!(headers.get(super::super::ingress::DP_RANK_HEADER).is_none());
     }
 
     #[test]
@@ -4410,6 +4504,7 @@ mod tests {
                     prefill_policy: "round_robin",
                     decode_policy: "round_robin",
                     prefill_tokens: 7,
+                    decode_tokens: None,
                 },
                 None,
             )
@@ -4498,6 +4593,7 @@ mod tests {
                         prefill_policy: "dp_sticky",
                         decode_policy: "round_robin",
                         prefill_tokens: 0,
+                        decode_tokens: None,
                     },
                     Some(&headers),
                 )
@@ -4619,6 +4715,7 @@ mod tests {
                         prefill_policy: "round_robin",
                         decode_policy: "dp_sticky",
                         prefill_tokens: 0,
+                        decode_tokens: None,
                     },
                     Some(&headers),
                 )

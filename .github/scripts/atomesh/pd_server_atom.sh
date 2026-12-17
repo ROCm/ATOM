@@ -1341,7 +1341,11 @@ mooncake_owner_devices_csv() {
 # offload connector the config names, matched by name or alias as ATOM matches
 # them (KVConnectorFactory: every name and alias of a backend registered with
 # offload=True, in any case, outer whitespace ignored); fails when it names
-# none. A test keeps this list equal to the factory's.
+# none. A test keeps this list equal to the factory's. umbp_pool is the one
+# name that is an offload tier by its settings: at share_ratio 0 the factory
+# resolves it to the host-memory offload. Its share_ratio counts only inside
+# the same connector object (no brace between the two), so another entry of a
+# multi config cannot supply it.
 kv_transfer_offload_connector() {
   local config="${1,,}" name
   config="${config//[[:space:]]/}"
@@ -1352,6 +1356,13 @@ kv_transfer_offload_connector() {
       return 0
     fi
   done
+  local zero='"share_ratio":"?0(\.0*)?"?'
+  local after='"kv_connector":"umbp_pool"[^{}]*(\{[^{}]*)?'"${zero}"'[,}]'
+  local before="${zero}"'([,}]|,[^{}]*\})[^{}]*"kv_connector":"umbp_pool"'
+  if [[ "${config}" =~ ${after} || "${config}" =~ ${before} ]]; then
+    printf 'umbp_pool'
+    return 0
+  fi
   return 1
 }
 

@@ -66,13 +66,15 @@ RUN set -eux; \
     pip install --no-build-isolation --no-deps -e "${AITER_DIR}"
 
 # Install ATOM and AtomRL as separate distributions. The AtomRL package owns
-# its RL-only dependencies (Ray and OmegaConf); they must not enter atom.
+# its RL-only dependencies. Resolve Ray and OmegaConf separately so that
+# Accelerate's torch dependency cannot replace the base image's ROCm build.
 RUN pip install datasets "math_verify[antlr4_13_2]" \
         safetensors pytest pytest-xdist ruff mypy && \
-    pip install --no-deps accelerate && \
+    pip install "ray[default]>=2.9" "omegaconf>=2.3,<2.4" && \
+    pip install --no-deps "accelerate>=1.16,<2" && \
     cd /opt/atomrl/ATOM && \
     pip install --no-build-isolation --no-deps -e . && \
-    LUMEN_BUILD_EXTENSIONS=1 pip install --no-build-isolation -e ./atomrl
+    LUMEN_BUILD_EXTENSIONS=1 pip install --no-build-isolation --no-deps -e ./atomrl
 
 # ─── torchao ─────────────────────────────────────────────────────────────────
 RUN pip install --no-deps 'torchao>=0.8,<0.10'
