@@ -452,6 +452,7 @@ def projection(monkeypatch):
         "forward_impl",
         "decode_q_out",
         "_write_q_out",
+        "_rope_and_cache_plain",
     }
     methods = [
         n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in method_names
@@ -524,6 +525,7 @@ def projection(monkeypatch):
     layer.kv_shuffled = envs.ATOM_MLA_KV_SHUFFLED
     layer._decode_q_writer = writers["select_decode_q_writer"](layer)
     layer.use_seg_mla = layer._fused_q_head_pad = False
+    layer._nope_q_prestored = False
     layer.dcp_world_size, layer.padded_num_heads = 1, 4
     layer.is_sparse_mla = False
     layer._k_scale, layer._q_scale = torch.tensor(0.5), torch.tensor(2.0)

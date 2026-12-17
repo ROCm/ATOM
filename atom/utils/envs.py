@@ -510,6 +510,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_USE_TRITON_MLA": lambda: os.getenv("ATOM_USE_TRITON_MLA", "0") == "1",
     # Keep MLA K/V absorb weights in BF16 instead of quantizing them to FP8.
     "ATOM_MLA_ABSORB_BF16": lambda: os.getenv("ATOM_MLA_ABSORB_BF16", "0") == "1",
+    # MLA with an identity rope (Kimi-K3.1) absorbing into q_out: write q_out's
+    # rope half and the KV cache with aiter's NoPE op (q_nope_prestored), where
+    # this aiter and device run it, instead of the rope op plus a stand-in nope
+    # store. Off by default.
+    "ATOM_MLA_Q_TAIL_CACHE": lambda: _flag_env("ATOM_MLA_Q_TAIL_CACHE"),
     # Opt in to direct K-up output when aiter's capability query supports it.
     "ATOM_MLA_ABSORB_BF16_FUSE_QOUT": lambda: (
         os.getenv("ATOM_MLA_ABSORB_BF16_FUSE_QOUT", "0") == "1"
