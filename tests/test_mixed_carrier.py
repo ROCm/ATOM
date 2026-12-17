@@ -323,6 +323,9 @@ def test_runner_builds_the_banks_before_warmup(monkeypatch, mixed):
 
         def _maybe_warmup(self):
             assert self.h2d_groups == {}
+            # No profiled activation peak yet: the torch cap's room (a
+            # RapidServe decode runner never profiles one).
+            assert self.profiled_activation_bytes == 0
             if mixed:
                 bank, owner, groups = (
                     self.attn_metadata_builder._get_mixed_prefill_bank()
