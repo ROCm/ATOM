@@ -1491,4 +1491,78 @@ mod late_bind {
             .collect();
         assert_eq!(bound, ["1"], "{text}");
     }
+
+    /// With the instance group, the binder is offered every decode URL's ranks, and D's leg
+    /// goes to the picked worker's own URL with its per-URL rank.
+    #[tokio::test]
+    async fn the_instance_group_all_sends_decode_to_another_url() {
+        let p = spawn_mock(Behavior::Prefill {
+            delay_ms: 0,
+            finish_reason: "length",
+        })
+        .await;
+        let mut decodes = Vec::new();
+        for _ in 0..2 {
+            let d = spawn_mock(Behavior::Decode {
+                tokens: vec![1],
+                delay_ms: 0,
+                then_hang: false,
+            })
+            .await;
+            decodes.push(d);
+        }
+        let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+        let pw = prefill_worker(&p, bport);
+        let registry = Arc::new(WorkerRegistry::new());
+        let mut dw: Vec<Arc<dyn Worker>> = Vec::new();
+        for d in &decodes {
+            for rank in 0..2 {
+                let worker =
+                    DPAwareWorkerBuilder::new_with_type(&d.url, rank, 2, WorkerType::Decode)
+                        .connection_mode(ConnectionMode::Grpc { port: None })
+                        .runtime_type(RuntimeType::Vllm)
+                        .build();
+                let worker = Arc::new(worker) as Arc<dyn Worker>;
+                registry.register(worker.clone());
+                dw.push(worker);
+            }
+        }
+        dw.sort_by_key(|w| (w.base_url().to_string(), w.dp_rank()));
+        let binder = Arc::new(FixedBinder {
+            pick: Some(3),
+            offered: Mutex::default(),
+        });
+        let pairs = AtomPairs::new(registry, AtomPdRankMappingPolicy::None)
+            .with_late_binder(binder.clone())
+            .with_late_group_all(true);
+        let info = fetch_vllm_prefill_info(
+            std::slice::from_ref(&pw),
+            &reqwest::Client::new(),
+            PrefillTransport::Grpc,
+        )
+        .await
+        .unwrap();
+        let mut adapter = VllmAdapter::new(Arc::new(info));
+        adapter.pull_after_prefill = true;
+        let engine = GrpcEngine::with_atom_pairs(pairs).with_vllm_mooncake(Arc::new(adapter));
+        let plan = pair(&pw, &dw[0]);
+        let items = collect(dispatch(&engine, &plan, &mut payload(false)).await.unwrap()).await;
+        assert!(matches!(
+            items.last(),
+            Some(Ok(TokenChunk::Complete { .. }))
+        ));
+        assert_eq!(*binder.offered.lock().unwrap(), [4]);
+        let (planned, picked) = if dw[0].base_url() == decodes[0].url {
+            (&decodes[0], &decodes[1])
+        } else {
+            (&decodes[1], &decodes[0])
+        };
+        assert_eq!(planned.request_count(), 0);
+        assert_eq!(picked.request(0).data_parallel_rank, Some(1));
+        assert_eq!(
+            kv(&picked.request(0))["transfer_id"],
+            kv(&p.request(0))["transfer_id"]
+        );
+        assert!(dw.iter().all(|w| w.load() == 0));
+    }
 }
