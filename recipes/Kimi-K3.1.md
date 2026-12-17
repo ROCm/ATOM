@@ -58,6 +58,11 @@ before them were taken at `dbaffe23ed` plus
   mode (bit-reproducible routed-expert output). Use AITER's normal merged
   tuning tables; pointing `AITER_CONFIG_FMOE` at a single CSV drops required
   shared entries.
+- The DSA prefill indexer's sampled top-k (`aiter.ops.topk`:
+  `top_k_per_row_prefill_sampled`, `topk_sampled_supports`,
+  `topk_sampled_workspace_size`), with the stable mode of
+  [ROCm/aiter#7137](https://github.com/ROCm/aiter/pull/7137); ATOM imports
+  these wherever the MLA backend loads.
 - Any stage at TP <= 2, such as the P/D prefill below:
   [ROCm/aiter#8297](https://github.com/ROCm/aiter/pull/8297). It re-bases
   each expert of a stacked MXFP4 MoE weight larger than 4 GiB; K3.1's w1 is
