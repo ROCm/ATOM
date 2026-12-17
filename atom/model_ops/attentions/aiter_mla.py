@@ -863,6 +863,13 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                     mla_metadata["dcp_indexer_fp4_slots"] = CpuGpuBuffer(
                         keys + shard, **i32_kwargs
                     )
+                    # Each request's row of the staged keys' block tables, at
+                    # the block tables' width: past the pageable limit from
+                    # a few requests at a long model length. As big as
+                    # `block_tables`, so no step regrows it.
+                    mla_metadata["dcp_indexer_fp4_block_tables"] = CpuGpuBuffer(
+                        self.max_bs, self.block_table_cols, **i32_kwargs
+                    )
             self._sparse_kv_indices_gpu = torch.empty(
                 self.max_num_batched_tokens * self.index_topk_out,
                 dtype=torch.int32,
@@ -1160,9 +1167,13 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             work = self._sparse_prefill_work_info(tokens)
             for name, (size, _) in zip(PERSISTENT_WORK_BUFFERS, work):
                 shapes[f"sparse_prefill_{name}"] = size
-        for name in ("dcp_gather_index", "dcp_indexer_fp4_slots"):
+        for name in (
+            "dcp_gather_index",
+            "dcp_indexer_fp4_slots",
+            "dcp_indexer_fp4_block_tables",
+        ):
             if name in var:
-                # A micro-batch's keys, at most the step's.
+                # A micro-batch's keys or requests, at most the step's.
                 shapes[name] = tuple(var[name].cpu.shape)
         return shapes
 
@@ -2307,12 +2318,11 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         # The block tables' own width: the scorer specializes on this table's
         # stride, so the DCP and non-DCP prefills share one variant.
         cols = np.arange(self.block_table_cols, dtype=np.int64)
-        staged_tables = np.where(
+        tables = self._dcp_prefill_staging(f"{prefix}dcp_indexer_fp4_block_tables", bs)
+        tables.np[:bs] = np.where(
             cols < pages[:, None], first_page[:bs, None] + cols, 0
-        ).astype(np.int32)
-        attn_metadata.dcp_indexer_fp4_block_tables = upload_numpy(
-            staged_tables, self.device
         )
+        attn_metadata.dcp_indexer_fp4_block_tables = tables.copy_to_gpu(bs)
 
     def _sparse_selected_counts(self, seq_lens):
         """How many KV entries the indexer actually selects for each row.
@@ -3365,27 +3375,39 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         ]
 
     def _dcp_prefill_staging(self, name: str, rows: int) -> CpuGpuBuffer:
-        """The ``name`` buffer of `forward_vars`, claimed for `rows` int32
-        entries this forward. Sized at construction for one request at the
-        model length; a step whose requests hold more keys together regrows
-        it, to at least twice that, rather than pin a fresh block every step
-        as `upload_numpy` would."""
+        """The ``name`` buffer of `forward_vars`, claimed for its first `rows`
+        rows this forward. Sized at construction: the per-key buffers for one
+        request at the model length, the staged block tables for `max_bs`
+        requests. A step that needs more rows regrows it, to at least twice
+        its rows, rather than pin a fresh block every step as `upload_numpy`
+        would.
+
+        These buffers are not bound to a publication group, so nothing here
+        waits before the caller rewrites the host rows. They rely on
+        `ModelRunner._gate_staging_reuse` instead: they are written and
+        copied only by `_finish_prefill_batch`, inside `prepare_model`, after
+        that gate has waited out the previous forward's staging copies on
+        this slot and before `_mark_staging_h2d_enqueued` records this
+        forward's. Binding them would not fit: a bound buffer's storage is
+        fixed from before the first forward, and these regrow."""
         var = self.model_runner.forward_vars
         buf = var[name]
         capacity = buf.cpu.shape[0]
         if rows > capacity:
             capacity = max(rows, 2 * capacity)
             logger.warning(
-                "DCP prefill staging %s: %d entries past its %d, regrown to %d",
+                "DCP prefill staging %s: %d rows past its %d, regrown to %d",
                 name,
                 rows,
                 buf.cpu.shape[0],
                 capacity,
             )
             buf = var[name] = CpuGpuBuffer(
-                capacity, dtype=torch.int32, device=self.device
+                capacity,
+                *buf.cpu.shape[1:],
+                dtype=buf.cpu.dtype,
+                device=self.device,
             )
-        buf.acquire_write()
         return buf
 
     def _publishes_decode_index_rows(self) -> bool:

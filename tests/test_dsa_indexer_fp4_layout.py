@@ -103,13 +103,21 @@ def test_builder_and_staging_preserve_bytes_across_batches(
     allocated_cache.copy_(cache)
     allocated_scale.copy_(scale_cache)
     cache, scale_cache = allocated_cache, allocated_scale
-    # One staging buffer reused by every batch, as across a server's steps.
-    slots = CpuGpuBuffer(1024, dtype=torch.int32, device="cpu", pin_memory=False)
+    # One set of staging buffers reused by every batch, as across a server's
+    # steps.
+    staged = {
+        "dcp_indexer_fp4_slots": CpuGpuBuffer(
+            1024, dtype=torch.int32, device="cpu", pin_memory=False
+        ),
+        "dcp_indexer_fp4_block_tables": CpuGpuBuffer(
+            3, 4, dtype=torch.int32, device="cpu", pin_memory=False
+        ),
+    }
     builder = SimpleNamespace(
         model_runner=SimpleNamespace(block_size=64),
         device="cpu",
         block_table_cols=4,
-        _dcp_prefill_staging=lambda name, rows: slots,
+        _dcp_prefill_staging=lambda name, rows: staged[name],
     )
     meta = SimpleNamespace()
     previous = None
@@ -120,6 +128,18 @@ def test_builder_and_staging_preserve_bytes_across_batches(
         staging["_build_dcp_indexer_fp4_prefill_meta"](
             builder, meta, 3, "", lpad, cu_pad, g_cu, lengths, table, layout
         )
+        # The staged tables come out of their own buffer: each request's
+        # pages from its first staged page, the tail zero.
+        pages = -(-lengths // 64)
+        first = np.r_[0, pages.cumsum()]
+        tables = meta.dcp_indexer_fp4_block_tables
+        assert (
+            tables.data_ptr() == staged["dcp_indexer_fp4_block_tables"].gpu.data_ptr()
+        )
+        assert tables.tolist() == [
+            [int(first[b]) + c if c < pages[b] else 0 for c in range(4)]
+            for b in range(3)
+        ]
         if layout == "mfma":
             assert meta.dcp_indexer_fp4_read_scale_at is not previous
             previous = meta.dcp_indexer_fp4_read_scale_at
