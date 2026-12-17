@@ -18,6 +18,7 @@ import logging
 import os
 import shutil
 from contextlib import nullcontext
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ logger = logging.getLogger(__name__)
 
 WEIGHT_DIR_ENV = "ATOMRL_PLUGIN_WEIGHT_DIR"
 _DEFAULT_WEIGHT_DIR = "/dev/shm/atomrl-plugin-weights"
+RELOAD_TIMEOUT_ENV = "ATOMRL_PLUGIN_RELOAD_TIMEOUT_S"
 
 
 def install(framework: str) -> None:
@@ -44,6 +46,22 @@ def _memory_saver_scope(actor_module: Any, args: Any) -> Any:
     if saver is not None and getattr(args, "offload_train", False):
         return saver.disable()
     return nullcontext()
+
+
+def _wait_for_reload() -> None:
+    """Hold every rank until rank zero's ATOM reload returns.
+
+    A host barrier on the default group times out at the host's distributed
+    timeout (ten minutes by default), which a large reload can outlast.
+    """
+    import torch.distributed as dist
+
+    timeout = timedelta(seconds=float(os.environ.get(RELOAD_TIMEOUT_ENV, 7200)))
+    group = dist.new_group(backend="gloo", timeout=timeout)
+    try:
+        dist.barrier(group=group)
+    finally:
+        dist.destroy_process_group(group)
 
 
 def _install_disk_update(framework: str) -> None:
@@ -72,7 +90,7 @@ def _install_disk_update(framework: str) -> None:
                 f"weight_v{self.weight_updater.weight_version:06d}"
             )
             _atom_service.reload_on_rank_zero(str(version_dir))
-            dist.barrier()
+            _wait_for_reload()
             # The host never deletes a version; ATOM holds it on the GPU now.
             if dist.get_rank() == 0:
                 shutil.rmtree(version_dir, ignore_errors=True)
@@ -123,7 +141,7 @@ def _install_miles_export() -> None:
             self.export_hf(rollout_id if rollout_id is not None else version, path)
         dist.barrier()
         _atom_service.reload_on_rank_zero(path)
-        dist.barrier()
+        _wait_for_reload()
         if dist.get_rank() == 0:
             shutil.rmtree(path, ignore_errors=True)
         if temporary_groups:

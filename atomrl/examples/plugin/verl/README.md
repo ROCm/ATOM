@@ -69,3 +69,4 @@ A successful run ends with `Training Progress: 100% | 3/3` and finite
 | Framework/API drift | `Dockerfile.plugin` pins `verl==0.10.0` and `TransferQueue==0.1.12` |
 | verl's agent loop sends no `max_tokens` | the ATOM server defaults it to the remaining response budget |
 | Delta and bucketed checkpoint wire formats | only the `naive` checkpoint engine (`named_tensors`) is supported |
+| FSDP2 reduce-scatter aborts with `MEMORY_APERTURE_VIOLATION` in `torch._chunk_cat` on ROCm | `run.sh` exports `ATOMRL_FSDP_CHUNK_CAT_FALLBACK=1` |

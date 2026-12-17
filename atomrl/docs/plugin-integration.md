@@ -53,11 +53,29 @@ only routes the result into ATOM through `reload_weights_from_path()`:
 | Host | Export | Reload |
 |---|---|---|
 | verl | naive checkpoint engine streams named tensors on every rank; rank 0 writes 1 GiB safetensors shards | every named ATOM server reloads the staging directory |
-| vime, slime | patched `MegatronTrainRayActor.update_weights` runs the host's HF disk export into `$ATOMRL_PLUGIN_WEIGHT_DIR/weight_vNNNNNN` | rank 0 reloads the ATOM service, then all ranks barrier |
-| miles | patched `update_weights` calls `export_hf` into `/dev/shm` | rank 0 reloads the ATOM service, then all ranks barrier |
+| vime, slime | patched `MegatronTrainRayActor.update_weights` runs the host's HF disk export into `$ATOMRL_PLUGIN_WEIGHT_DIR/weight_vNNNNNN` | rank 0 reloads the ATOM service, all ranks barrier, rank 0 deletes the version |
+| miles | patched `update_weights` calls `export_hf` into `/dev/shm` | rank 0 reloads the ATOM service, all ranks barrier, rank 0 deletes the version |
 
 Delta formats (vime/miles `disk-delta`, miles `export_dir`) are rejected
 because they never produce a complete checkpoint.
+
+The Megatron hosts' barrier after the reload runs on a dedicated gloo group
+whose timeout is `ATOMRL_PLUGIN_RELOAD_TIMEOUT_S` (default 7200 s), not on the
+host's default group: that one times out at `--distributed-timeout-minutes`
+(10 minutes by default), and a 30B reload into eight replicas can outlast it.
+
+verl's rollout adapter forwards the trainer's `global_steps` to every ATOM
+server after a reload. Each server returns it in `TokenOutput.extra_fields`,
+which verl 0.10's agent loop requires to compute `min_global_steps`.
+
+Ray builds an actor's method table when it loads the actor class, before
+`__init__`, so the `update_weights` patch cannot be applied from
+`custom_megatron_init`: Ray would keep calling the host's original method.
+`atomrl.plugin._host_import_hook` patches the class as its module is imported
+instead. `python -m atomrl.plugin._host_import_hook` writes a `.pth` file that
+arms the hook in every interpreter, Ray workers included; it does nothing
+unless `ATOMRL_PLUGIN_ROLLOUT=atom`. `Dockerfile.plugin` runs it, and a bare
+environment needs it once.
 
 ### 3. Function signatures are frozen by the host framework
 
@@ -237,8 +255,11 @@ reload hooks as vime. Their rollout wrappers import host-native `Sample` and
 With `ATOMRL_PLUGIN_ROLLOUT=atom`, `custom_megatron_init` gathers every
 trainer rank's node and GPU, and rank 0 starts a named Ray actor
 (`atomrl-atom-rollout` in namespace `atomrl`) that launches one ATOM replica
-per trainer GPU. The host's own inference engines are disabled by the
-launcher, and `custom_megatron_init` also installs the weight-sync patch.
+per trainer GPU. Rank 0 keeps its handle for the life of the trainer: Ray
+reclaims a non-detached actor, named or not, once its creator drops the last
+handle. The host's own inference engines are disabled by the launcher, and the
+launcher exports `RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES=1` before
+`ray start` because the hosts pick their GPU by node-local id.
 
 The rollout function finds the service by name and sends one
 `generate_group` request per prompt group, round-robin over the replicas. It
@@ -296,6 +317,7 @@ To support an additional framework:
 | `atomrl/plugin/_megatron_hooks.py` | shared Megatron, FP8 reset, and checkpoint reload logic |
 | `atomrl/plugin/_atom_service.py` | named ATOM rollout service started from the trainer |
 | `atomrl/plugin/_weight_sync.py` | `update_weights` patches for vime, slime, and miles |
+| `atomrl/plugin/_host_import_hook.py` | applies those patches when Ray imports the host actor module |
 | `atomrl/plugin/_sglang_host_rollout.py` | group rollout and dynamic sampling for the Megatron hosts |
 | `atomrl/plugin/dapo_reward.py` | DAPO overlong penalty reward post-process |
 | `atomrl/plugin/verl/atom_replica.py` | verl `RolloutReplica` backed by named ATOM servers |

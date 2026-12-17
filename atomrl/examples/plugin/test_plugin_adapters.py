@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import datetime
 import importlib
 import logging
 import sys
@@ -88,6 +89,7 @@ def test_plugin_docker_sources_require_explicit_revisions():
         )
     assert 'PYTHONPATH="/workspace/ATOM/atomrl:${PYTHONPATH:-}"' in dockerfile
     assert "RUN python -m atomrl.plugin._host_import_hook" in dockerfile
+    assert '"PYTHONPATH=/workspace/ATOM/atomrl:$PYTHONPATH exec' in dockerfile
     assert "pip install --no-build-isolation --no-deps -e /workspace/ATOM " not in (
         dockerfile
     )
@@ -841,12 +843,7 @@ def test_training_rollout_converts_chat_samples_and_always_sleeps(
         assert generated[1].status == Sample.Status.COMPLETED
         assert generated[0] is samples[0]
         assert generated[1] is samples[1]
-    if framework in {"miles", "slime"}:
-        assert [item.rollout_id for item in generated] == [
-            item.index for item in samples
-        ]
-    else:
-        assert generated[0].rollout_id == 7
+    assert [item.rollout_id for item in generated] == [item.index for item in samples]
     assert manager.wake_tags == ["weights", "kv_cache"]
     assert manager.slept
 
@@ -1673,7 +1670,9 @@ def test_disk_weight_sync_reloads_atom_after_the_host_export(monkeypatch, framew
     monkeypatch.setattr(
         atom_service, "reload_on_rank_zero", lambda path: events.append(("reload", path))
     )
-    monkeypatch.setattr(torch.distributed, "barrier", lambda: events.append("barrier"))
+    monkeypatch.setattr(
+        weight_sync, "_wait_for_reload", lambda: events.append("barrier")
+    )
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
     monkeypatch.setattr(
         weight_sync.shutil,
@@ -1706,6 +1705,33 @@ def test_disk_weight_sync_reloads_atom_after_the_host_export(monkeypatch, framew
     actor.args.update_weight_transport = "nccl"
     with pytest.raises(RuntimeError, match="update-weight-transport disk"):
         actor.update_weights()
+
+
+def test_reload_wait_outlasts_the_host_distributed_timeout(monkeypatch):
+    weight_sync = importlib.import_module("atomrl.plugin._weight_sync")
+    events = []
+    monkeypatch.setattr(
+        torch.distributed,
+        "new_group",
+        lambda **kw: events.append(("new", kw["backend"], kw["timeout"])) or "g",
+    )
+    monkeypatch.setattr(
+        torch.distributed, "barrier", lambda group=None: events.append(("barrier", group))
+    )
+    monkeypatch.setattr(
+        torch.distributed,
+        "destroy_process_group",
+        lambda group=None: events.append(("destroy", group)),
+    )
+    monkeypatch.setenv("ATOMRL_PLUGIN_RELOAD_TIMEOUT_S", "3600")
+
+    weight_sync._wait_for_reload()
+
+    assert events == [
+        ("new", "gloo", datetime.timedelta(hours=1)),
+        ("barrier", "g"),
+        ("destroy", "g"),
+    ]
 
 
 def _write_fake_host_package(root, framework):
@@ -1794,6 +1820,9 @@ def test_miles_weight_sync_exports_hf_and_reloads_atom(monkeypatch, tmp_path):
         atom_service, "reload_on_rank_zero", lambda path: events.append(("reload", path))
     )
     monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+    monkeypatch.setattr(
+        weight_sync, "_wait_for_reload", lambda: events.append("barrier")
+    )
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
     monkeypatch.setenv("ATOMRL_PLUGIN_WEIGHT_DIR", str(tmp_path))
     weight_sync.install("miles")
@@ -1805,7 +1834,7 @@ def test_miles_weight_sync_exports_hf_and_reloads_atom(monkeypatch, tmp_path):
     output = actor.update_weights(info=None, debug_weight_update_id="u1", rollout_id=4)
 
     path = str(tmp_path / "weight_v000001")
-    assert events == [("export", 4, path), ("reload", path)]
+    assert events == [("export", 4, path), ("reload", path), "barrier"]
     assert not Path(path).exists()
     assert output.weight_version is None
     assert output.debug_weight_update_id == "u1"

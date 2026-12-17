@@ -13,7 +13,7 @@ slime's `--custom-*-path` hooks without modifying slime. The recipe ports
 | ATOM startup | `--custom-megatron-init-path` | rank 0 starts the colocated ATOM service (one TP=1 replica per GPU) |
 | Rollout | `--rollout-function-path` | one ATOM request per prompt group, DAPO oversampling |
 | Reward | `--custom-reward-post-process-path`, `--dynamic-sampling-filter-path` | `atomrl.plugin.dapo_reward` overlong penalty; slime's `check_reward_nonzero_std` |
-| Weight sync | patched `MegatronTrainRayActor.update_weights` | slime's HF disk export, then rank-0 ATOM reload |
+| Weight sync | `MegatronTrainRayActor.update_weights`, patched at import by `atomrl.plugin._host_import_hook` | slime's HF disk export, then rank-0 ATOM reload |
 
 slime's own SGLang engines are disabled (`--colocate --rollout-num-gpus 0`).
 

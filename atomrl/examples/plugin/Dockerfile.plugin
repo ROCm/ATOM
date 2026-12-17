@@ -26,6 +26,11 @@ RUN --mount=type=cache,target=/root/.cache/pip \
         "tomli>=2.0; python_version < '3.11'"
 ENV PYTHONPATH="/workspace/ATOM/atomrl:${PYTHONPATH:-}" \
     PYTHONDONTWRITEBYTECODE=1
+# The base entrypoint prepends its baked AtomRL to PYTHONPATH; put this
+# checkout back in front of it. Replacing ENTRYPOINT drops the inherited CMD.
+ENTRYPOINT ["/opt/atomrl/entrypoint.sh", "bash", "-c", \
+    "PYTHONPATH=/workspace/ATOM/atomrl:$PYTHONPATH exec \"$@\"", "atomrl-plugin"]
+CMD ["sleep", "infinity"]
 # Ray binds actor methods when it loads the class, so the Megatron hosts' weight
 # sync is patched in at import time by a hook every interpreter loads.
 RUN python -m atomrl.plugin._host_import_hook

@@ -13,9 +13,12 @@ vime's `--custom-*-path` hooks without modifying vime. The recipe ports
 | ATOM startup | `--custom-megatron-init-path` | rank 0 starts the colocated ATOM service (one TP=1 replica per GPU) |
 | Rollout | `--rollout-function-path` | one ATOM request per prompt group, DAPO oversampling |
 | Reward | `--custom-reward-post-process-path`, `--dynamic-sampling-filter-path` | `atomrl.plugin.dapo_reward` overlong penalty; vime's `check_reward_nonzero_std` |
-| Weight sync | patched `MegatronTrainRayActor.update_weights` | vime's HF disk export, then rank-0 ATOM reload |
+| Weight sync | `MegatronTrainRayActor.update_weights`, patched at import by `atomrl.plugin._host_import_hook` | vime's HF disk export, then rank-0 ATOM reload |
 
 vime's own vLLM engines are disabled (`--colocate --rollout-num-gpus 0`).
+vime a29de73 still imports vllm-router and `vllm.entrypoints.common.cli_args`;
+`Dockerfile.plugin` installs `vllm-router` and aliases the latter to the base
+image's `vllm.entrypoints.launchers.cli_args`.
 
 ## Run
 

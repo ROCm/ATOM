@@ -374,11 +374,7 @@ def generate_rollout(
                         prompt_ids=prompt_ids,
                         tokenizer=tokenizer,
                         max_tokens=max_tokens,
-                        rollout_id=(
-                            sample.index
-                            if framework in {"miles", "slime"}
-                            else rollout_id
-                        ),
+                        rollout_id=sample.index,
                     )
                     for sample, output in zip(group, outputs, strict=True)
                 ]

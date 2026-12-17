@@ -14,7 +14,7 @@ model provider and generates with ATOM, wired in through miles'
 | ATOM startup | `--custom-megatron-init-path` | rank 0 starts the colocated ATOM service (one TP=1 replica per GPU) |
 | Rollout | `--rollout-function-path` | one ATOM request per prompt group, DAPO oversampling |
 | Reward | `--custom-reward-post-process-path`, `--dynamic-sampling-filter-path` | `atomrl.plugin.dapo_reward` overlong penalty; miles' `check_reward_nonzero_std` |
-| Weight sync | patched `MegatronTrainRayActor.update_weights` | miles' `export_hf` into `/dev/shm`, then rank-0 ATOM reload |
+| Weight sync | `MegatronTrainRayActor.update_weights`, patched at import by `atomrl.plugin._host_import_hook` | miles' `export_hf` into `/dev/shm`, then rank-0 ATOM reload |
 
 miles' SGLang engines are disabled with `--debug-train-only`; `--save-hf`
 without a save interval only enables the HF exporter. The miles
