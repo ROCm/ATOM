@@ -2235,9 +2235,10 @@ class MegatronNativeEngine(MegatronBaseEngine):
             )
 
     def release_runtime_caches(self) -> None:
-        # The actor calls this to give memory to a colocated rollout (before each
-        # CUDA IPC weight sync), not after an update, so a run whose rollout is
-        # on other workers keeps TE's FP8 copies between updates.
+        # The actor calls this to give memory to a colocated rollout (when the
+        # rollout is set up and before each weight sync to it), not after an
+        # update, so a run whose rollout is on other workers keeps TE's FP8
+        # copies between updates.
         super().release_runtime_caches()
         if self._tfcfg.fp8:
             self.release_fp8_weight_caches()
