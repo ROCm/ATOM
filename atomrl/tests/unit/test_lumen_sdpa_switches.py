@@ -541,6 +541,7 @@ def _run_perf_veomni(monkeypatch, hooks, patch):
     DiTTrainer._build_model(
         types.SimpleNamespace(base=types.SimpleNamespace(model=model))
     )
+    hooks.module = module
     return tuple(hooks.calls)
 
 
@@ -571,6 +572,35 @@ def test_perf_veomni_entries_dispatch_as_mains(monkeypatch, hooks, patch, combo)
 def test_perf_veomni_refuses_old_and_bad_entries(monkeypatch, hooks, patch, message):
     with pytest.raises(SystemExit, match=message):
         _run_perf_veomni(monkeypatch, hooks, patch)
+
+
+@pytest.mark.parametrize(
+    "patch, env, reported",
+    [
+        # route from LUMEN_SDPA_ROUTE with a Lumen feature entry only
+        ("rmsnorm_fuse", "triton_fwd", True),
+        ("sdpa_route=triton_fwd", None, True),
+        ("sdpa_route=torch_efficient", None, False),
+        # the entry wins over the environment
+        ("sdpa_route=torch_efficient", "triton_fwd", False),
+    ],
+)
+def test_perf_veomni_reports_the_resolved_route(
+    monkeypatch, hooks, capsys, patch, env, reported
+):
+    rmsnorm = types.ModuleType("atomrl.lumen.ops.normalization.rmsnorm")
+    rmsnorm.patch_diffusers_rmsnorm = lambda *a, **k: True
+    rmsnorm.diffusers_rmsnorm_stats = dict
+    normalization = types.ModuleType("atomrl.lumen.ops.normalization")
+    normalization.rmsnorm = rmsnorm
+    monkeypatch.setitem(sys.modules, normalization.__name__, normalization)
+    monkeypatch.setitem(sys.modules, rmsnorm.__name__, rmsnorm)
+    if env is not None:
+        monkeypatch.setenv(sw.ENV_ROUTE, env)
+    _run_perf_veomni(monkeypatch, hooks, patch)
+    capsys.readouterr()
+    hooks.module._report_backends()
+    assert ("sdpa routing:" in capsys.readouterr().out) is reported
 
 
 def test_perf_veomni_ladder_uses_sdpa_route():

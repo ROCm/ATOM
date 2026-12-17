@@ -110,6 +110,9 @@ _SDPA_ROUTES = [
     p[len(_SDPA_ROUTE_ENTRY) :] for p in _PATCH if p.startswith(_SDPA_ROUTE_ENTRY)
 ]
 _SDPA_ROUTE = _SDPA_ROUTES[0] if _SDPA_ROUTES else None
+# The route the LumenConfig resolved (entry, else LUMEN_SDPA_ROUTE); None until
+# _enable_lumen builds one.
+_ACTIVE_SDPA_ROUTE = None
 _REMOVED_ENTRIES = {
     "sdpa_efficient": "sdpa_route=torch_efficient",
     "attn_triton_fwd": "sdpa_route=triton_fwd",
@@ -122,8 +125,11 @@ def _rank0(msg):
 
 
 def _enable_lumen(model):
+    global _ACTIVE_SDPA_ROUTE
     from atomrl.lumen.config import LumenConfig
     from torch import nn
+
+    from atomrl.lumen import sdpa_switches
 
     n_linear = sum(1 for m in model.modules() if isinstance(m, nn.Linear))
     config = LumenConfig(
@@ -133,6 +139,9 @@ def _enable_lumen(model):
         diffusers_rmsnorm_fuse="rmsnorm_fuse" in _PATCH,
         local_shard_adamw="local_adamw" in _PATCH,
     )
+    _ACTIVE_SDPA_ROUTE = sdpa_switches.resolve(
+        config.sdpa_route, config.hf_attn_patch
+    ).route
     config.enable(model)
 
     if config.lumen_linear:
@@ -361,7 +370,7 @@ def _report_backends():
         from atomrl.lumen.ops.conv import conv_calls
 
         _rank0(f"aiter conv calls: {conv_calls()}")
-    if _SDPA_ROUTE == "triton_fwd":
+    if _ACTIVE_SDPA_ROUTE == "triton_fwd":
         from atomrl.lumen.ops.attention import hf_patch as sdpa
 
         _rank0(f"sdpa routing: {sdpa.stats()}")
