@@ -2193,14 +2193,11 @@ class DeepseekV4Attention(nn.Module):
     ):
         """Graphable projection/norm prelude shared by both attention paths.
 
-        TR_HYBRID asks for the indexer pre-projection and immediately materializes
-        QK-norm/RoPE through v4_qk_norm_rope, so the downstream paged-core op
-        receives already-shaped Q/K fields. FULL keeps the legacy indexer
-        forward_batched inside _sparse_attention, so it leaves q/kv_pre and
-        qr/qr_scale live for the inline QK-norm and top-k path.
-
-        The return order groups the two consumers: FULL reads q/kv_pre plus
-        qr/qr_scale; TR_HYBRID reads idx_* plus the flattened QK/RoPE fields.
+        The narrow hybrid path runs the indexer projection and v4_qk_norm_rope
+        here. Its paged-core op consumes idx_* and the shaped Q/K fields.
+        The whole-attention op, including mixed V4 in hybrid mode, passes
+        run_indexer_proj=False. It uses q and kv_pre for QK normalization
+        and RoPE, and qr and qr_scale for the indexer.
         """
         assert (
             x.dim() == 2 and x.shape[-1] == self.dim
