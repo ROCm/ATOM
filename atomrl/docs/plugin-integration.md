@@ -16,9 +16,9 @@ RL frameworks.
 │  ┌─────────────┐    ┌──────────────┐    ┌─────────────┐  │
 │  │  Training    │    │  Rollout     │    │  Weight     │  │
 │  │  Engine      │    │  Engine      │    │  Sync       │  │
-│  └──────┬──────┘    └──────┬───────┘    └─────────────┘  │
-│         │                  │            (host-native,    │
-│         │                  │             NOT injected)    │
+│  └──────┬──────┘    └──────┬───────┘    └──────┬──────┘  │
+│         │                  │   host export →   │         │
+│         │                  │◄── ATOM reload ───┘         │
 └─────────┼──────────────────┼─────────────────────────────┘
           │                  │
           ▼                  ▼
@@ -47,10 +47,17 @@ Framework-neutral adapter behavior belongs in private shared plugin helpers.
 
 ### 2. Weight sync uses public ATOM reload APIs
 
-Host frameworks still decide when and how to export weights. Once an
-HF-format checkpoint is available, plugin hooks call
-`ATOMReplicaManager.reload_weights_from_path()` on rank zero. verl's tensor
-stream is converted in a scoped temporary safetensors directory.
+Host frameworks still decide when to sync and produce the weights; the plugin
+only routes the result into ATOM through `reload_weights_from_path()`:
+
+| Host | Export | Reload |
+|---|---|---|
+| verl | naive checkpoint engine streams named tensors on every rank; rank 0 writes 1 GiB safetensors shards | every named ATOM server reloads the staging directory |
+| vime, slime | patched `MegatronTrainRayActor.update_weights` runs the host's HF disk export into `$ATOMRL_PLUGIN_WEIGHT_DIR/weight_vNNNNNN` | rank 0 reloads the ATOM service, then all ranks barrier |
+| miles | patched `update_weights` calls `export_hf` into `/dev/shm` | rank 0 reloads the ATOM service, then all ranks barrier |
+
+Delta formats (vime/miles `disk-delta`, miles `export_dir`) are rejected
+because they never produce a complete checkpoint.
 
 ### 3. Function signatures are frozen by the host framework
 
@@ -225,16 +232,27 @@ miles and slime expose the same Megatron, FP8 reset, lifecycle, and checkpoint
 reload hooks as vime. Their rollout wrappers import host-native `Sample` and
 `RolloutFn*Output` classes only when called.
 
-The wrappers preserve the host sampling distribution, request rollout
-log-probabilities, batch ATOM requests up to manager capacity, and run the
-configured host reward function (including group reward mode). MILES
-disk-delta directories contain compressed deltas rather than full model
-weights, so the adapter rejects that callback and reloads only a complete HF
-checkpoint supplied to the post-save hook.
+## ATOM rollout service for Megatron hosts
 
-The miles smoke assets live in `examples/plugin/miles/`. No slime example was
-present in the synced Lumen-RL revision, so only the adapter and unit coverage
-are provided.
+With `ATOMRL_PLUGIN_ROLLOUT=atom`, `custom_megatron_init` gathers every
+trainer rank's node and GPU, and rank 0 starts a named Ray actor
+(`atomrl-atom-rollout` in namespace `atomrl`) that launches one ATOM replica
+per trainer GPU. The host's own inference engines are disabled by the
+launcher, and `custom_megatron_init` also installs the weight-sync patch.
+
+The rollout function finds the service by name and sends one
+`generate_group` request per prompt group, round-robin over the replicas. It
+preserves the host sampling parameters, requests rollout log-probabilities,
+runs the host reward function, and applies the host dynamic-sampling filter,
+oversampling until the batch is full or `ATOMRL_PLUGIN_MAX_SAMPLING_ROUNDS`
+is exhausted. ATOM stays resident between rollouts unless
+`ATOMRL_PLUGIN_ATOM_SLEEP=1`.
+
+`atomrl.plugin.dapo_reward.overlong_reward_post_process` adds DAPO's overlong
+penalty before group normalization, matching verl's `dapo` reward manager.
+
+The four DAPO smokes in `examples/plugin/` share this wiring; the Megatron
+hosts use the common launcher `megatron_dapo_atom_smoke.sh`.
 
 ---
 
@@ -244,9 +262,9 @@ are provided.
 |---|---|---|---|---|
 | **Lumen FSDP2 training** | `AtomRLFSDP2Engine` | — | — | — |
 | **Lumen Megatron training** | `AtomRLMegatronEngine` | hooks | hooks | hooks |
-| **ATOM rollout** | adapter | native output | native output | native output |
-| **Weight reload** | tensor stream → scoped checkpoint | rank-zero checkpoint hook | rank-zero checkpoint hook | rank-zero checkpoint hook |
-| **Lifecycle** | adapter helper | args helper | args helper | args helper |
+| **ATOM rollout** | rollout replica + adapter | named ATOM service | named ATOM service | named ATOM service |
+| **Weight sync** | tensor stream → rank-0 safetensors → all servers reload | HF disk export → rank-0 reload | `export_hf` → rank-0 reload | HF disk export → rank-0 reload |
+| **Lifecycle** | replica | `custom_megatron_init` | `custom_megatron_init` | `custom_megatron_init` |
 
 ---
 
@@ -276,6 +294,11 @@ To support an additional framework:
 | `atomrl/plugin/{vime,miles,slime}/hooks.py` | host-signature wrappers and native rollout types |
 | `atomrl/plugin/_lifecycle.py` | public `ATOMReplicaManager` setup/teardown |
 | `atomrl/plugin/_megatron_hooks.py` | shared Megatron, FP8 reset, and checkpoint reload logic |
+| `atomrl/plugin/_atom_service.py` | named ATOM rollout service started from the trainer |
+| `atomrl/plugin/_weight_sync.py` | `update_weights` patches for vime, slime, and miles |
+| `atomrl/plugin/_sglang_host_rollout.py` | group rollout and dynamic sampling for the Megatron hosts |
+| `atomrl/plugin/dapo_reward.py` | DAPO overlong penalty reward post-process |
+| `atomrl/plugin/verl/atom_replica.py` | verl `RolloutReplica` backed by named ATOM servers |
 | `atomrl/quantization/fp8_training.py` | `FP8TrainingManager` (core FP8 logic) |
 | `atomrl/engine/inference/atom_ray_server.py` | `ATOMReplicaManager`, `ATOMRayServer` (core ATOM logic) |
 | `atomrl/engine/training/megatron_engine.py` | `MegatronEngine`, `MegatronEngineWithLMHead` |
@@ -284,11 +307,14 @@ To support an additional framework:
 
 Plugin compatibility is not part of the public AtomRL unit suite and does not
 install host frameworks into public images. `examples/plugin/Dockerfile.plugin`
-creates four isolated targets on top of the public base and pins:
+creates four isolated targets on top of the AtomRL DAPO image and pins:
 
-- verl `0.9.1`
-- vime `8707a5a7156223ce1d92c65279e2eed748addb82`
-- miles `fe7037f561910f26ac4eccf9082bc5f4410488f8`
-- slime `79aa41a884ab0bf65222c94418f6357d3c31192b`
+- verl `0.10.0` with `TransferQueue==0.1.12`
+- vime `a29de73749b3f3a9da521b4db0789c7b73c5b735`
+- miles `54279916cbd05d4e914fc4c2b2adde21eaae8b83`, Megatron-LM `miles-main` at `e82afba`
+- slime `8ec3d9edd9d19ac08e989770dad502f9e3d4db89`
+
+Host requirements are installed with uv overrides pinned to the base image's
+torch, triton, ray, transformers, and vLLM, so no host replaces the ROCm stack.
 
 Run all targets with `bash atomrl/examples/plugin/test.sh`.

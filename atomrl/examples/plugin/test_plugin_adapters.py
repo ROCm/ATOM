@@ -85,11 +85,11 @@ def test_plugin_docker_sources_require_explicit_revisions():
         assert f"install-host-requirements /workspace/{framework}/requirements.txt" in (
             dockerfile
         )
-    assert dockerfile.count(':/workspace/ATOM/atomrl:${PYTHONPATH:-}"') == 2
-    assert (
-        'PYTHONPATH="/workspace/Megatron-LM:/workspace/ATOM:'
-        '/workspace/ATOM/atomrl:${PYTHONPATH:-}"'
-    ) in dockerfile
+    assert 'PYTHONPATH="/workspace/ATOM/atomrl:${PYTHONPATH:-}"' in dockerfile
+    assert "pip install --no-build-isolation --no-deps -e /workspace/ATOM " not in (
+        dockerfile
+    )
+    assert 'PYTHONPATH="/workspace/Megatron-LM:${PYTHONPATH:-}"' in dockerfile
     assert "ENV VIME_ROOT=/workspace/vime" in dockerfile
     assert "ENV MILES_ROOT=/workspace/miles" in dockerfile
     test_script = (PROJECT_ROOT / "examples" / "plugin" / "test.sh").read_text(

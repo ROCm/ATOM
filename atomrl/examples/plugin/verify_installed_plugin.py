@@ -8,9 +8,12 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import importlib
 import importlib.metadata
+import importlib.util
 import inspect
+from pathlib import Path
 
 
 def verify_verl() -> None:
@@ -53,17 +56,47 @@ def verify_cli_framework(framework: str) -> None:
     verify_weight_sync_targets(framework)
 
 
+def _parse_host_module(framework: str, relative: str) -> ast.Module:
+    root = Path(importlib.util.find_spec(framework).origin).parent
+    return ast.parse((root / relative).read_text(encoding="utf-8"))
+
+
+def _top_level_names(module: ast.Module) -> set[str]:
+    names = set()
+    for node in module.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            names.update(alias.asname or alias.name for alias in node.names)
+    return names
+
+
+def _method_parameters(module: ast.Module, class_name: str) -> dict[str, list[str]]:
+    for node in module.body:
+        if isinstance(node, ast.ClassDef) and node.name == class_name:
+            return {
+                item.name: [arg.arg for arg in item.args.args]
+                for item in node.body
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+    raise AssertionError(f"{class_name} not found")
+
+
 def verify_weight_sync_targets(framework: str) -> None:
-    """The host internals ``atomrl.plugin._weight_sync`` patches still exist."""
-    actor = importlib.import_module(f"{framework}.backends.megatron_utils.actor")
-    actor_cls = actor.MegatronTrainRayActor
+    """The host internals ``atomrl.plugin._weight_sync`` patches still exist.
+
+    The actor module is parsed rather than imported: importing it pulls in
+    SGLang kernels that query a GPU, which image builds do not have.
+    """
+    actor = _parse_host_module(framework, "backends/megatron_utils/actor.py")
     for helper in ("reload_process_groups", "destroy_process_groups"):
-        assert callable(getattr(actor, helper)), helper
+        assert helper in _top_level_names(actor), helper
+    methods = _method_parameters(actor, "MegatronTrainRayActor")
     if framework == "miles":
         from miles.ray.train_actor import WeightUpdateOutput
 
-        assert callable(actor_cls.export_hf)
-        assert list(inspect.signature(actor_cls.update_weights).parameters) == [
+        assert "export_hf" in methods
+        assert methods["update_weights"] == [
             "self",
             "info",
             "debug_weight_update_id",
@@ -72,11 +105,12 @@ def verify_weight_sync_targets(framework: str) -> None:
         ]
         WeightUpdateOutput(weight_version=None, failed_cell_ids=())
     else:
-        assert list(inspect.signature(actor_cls.update_weights).parameters) == ["self"]
-        updater = importlib.import_module(
-            f"{framework}.backends.megatron_utils.update_weight.update_weight_from_disk"
+        assert methods["update_weights"] == ["self"]
+        updater = _parse_host_module(
+            framework,
+            "backends/megatron_utils/update_weight/update_weight_from_disk.py",
         )
-        assert hasattr(updater, "UpdateWeightFromDisk")
+        assert "UpdateWeightFromDisk" in _top_level_names(updater)
     filters = importlib.import_module(
         f"{framework}.rollout.filter_hub.dynamic_sampling_filters"
     )
