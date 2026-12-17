@@ -23,7 +23,10 @@ from atom.kv_transfer.offload.mooncake_store.nic import parse_device_list
 
 KEY_PREFIX = "mooncake_store."
 _MIB = 1 << 20
-_PROTOCOLS = ("rdma", "tcp")
+# "hip": Mooncake installs tcp and hip; with its device relay (Mooncake #6443 + the
+# device-source relay) a worker's HBM pool reaches a DRAM owner on another tray of
+# the same UALink vPOD through the owner's GPUs instead of the network.
+_PROTOCOLS = ("rdma", "tcp", "hip")
 
 
 class StorePool(NamedTuple):
