@@ -855,6 +855,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS": lambda: int(
         os.getenv("ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS", str(1 << 20))
     ),
+    # DSA MTP verify decode: skip the step's dense persistent MLA plan when no
+    # layer decodes off it (no dense MLA layer in the target, nor in a drafter
+    # that decodes under the target's metadata). 0 always builds it.
+    "ATOM_MLA_SKIP_UNREAD_DENSE_PLAN": lambda: _flag_env(
+        "ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", "1"
+    ),
+    # DSA MTP verify decode under DCP: keep the target's native per-token MLA
+    # template in its buffers while the step's geometry repeats, instead of
+    # planning it again; the layers rewrite only its items' KV ranges.
+    # Bit-identical. 0 plans it every step.
+    "ATOM_MLA_SPARSE_MTP_PLAN_REUSE": lambda: _flag_env(
+        "ATOM_MLA_SPARSE_MTP_PLAN_REUSE", "1"
+    ),
     # DCP sparse prefill, "q" transport: use the non-persistent fp8 gqa64 MLA
     # kernel, which needs no work metadata; a "kv" step runs the dcp=1 kernel
     # and its plan regardless. On by default; needs an aiter with ROCm/aiter#6132.
