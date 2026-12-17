@@ -311,6 +311,34 @@ pub struct CliArgs {
     #[arg(long, default_value_t = 0, help_heading = "Routing Policy")]
     pub dp_session_stay_slack: usize,
 
+    /// dp_session: model each decode rank's prefix cache from the router's own placements and
+    /// place on the least rows + (best cached - cached) / row tokens among ranks with room
+    #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
+    pub dp_session_cache_model: bool,
+
+    /// dp_session cache model: cached prompt tokens worth one decode row
+    #[arg(long, default_value_t = 16384, help_heading = "Routing Policy")]
+    pub dp_session_cache_row_tokens: usize,
+
+    /// dp_session cache model: cached prompt tokens from which a rank keeps the stay bar
+    #[arg(long, default_value_t = 4096, help_heading = "Routing Policy")]
+    pub dp_session_cache_warm_tokens: usize,
+
+    /// dp_session cache model: prompt tokens in one modelled cache unit
+    #[arg(long, default_value_t = 256, help_heading = "Routing Policy")]
+    pub dp_session_cache_unit_tokens: usize,
+
+    /// dp_session cache model: modelled units per rank are max_pool_tokens / unit tokens
+    /// times this
+    #[arg(long, default_value_t = 1.0, help_heading = "Routing Policy")]
+    pub dp_session_cache_pool_scale: f64,
+
+    /// dp_session: fix the decode rank when the decode leg is sent, after the prefill answered
+    /// (gRPC ATOM P/D relay, or vLLM Mooncake with ATOMESH_VLLM_PD_PULL_AFTER_PREFILL=1;
+    /// needs --dp-session-cache-model)
+    #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
+    pub dp_session_late_bind: bool,
+
     /// Enable data parallelism aware scheduling
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     pub dp_aware: bool,
@@ -682,6 +710,15 @@ impl CliArgs {
             "dp_session" => PolicyConfig::DpSession {
                 sent_room: self.dp_session_sent_room,
                 stay_slack: self.dp_session_stay_slack,
+                cache: self.dp_session_cache_model.then(|| {
+                    Box::new(crate::config::DpSessionCacheConfig {
+                        unit_tokens: self.dp_session_cache_unit_tokens,
+                        row_tokens: self.dp_session_cache_row_tokens,
+                        warm_tokens: self.dp_session_cache_warm_tokens,
+                        pool_scale: self.dp_session_cache_pool_scale,
+                    })
+                }),
+                late_bind: self.dp_session_late_bind,
             },
             "cache_aware" => PolicyConfig::CacheAware {
                 cache_threshold: self.cache_threshold,
@@ -1302,7 +1339,9 @@ mod tests {
             off,
             PolicyConfig::DpSession {
                 sent_room: false,
-                stay_slack: 0
+                stay_slack: 0,
+                cache: None,
+                late_bind: false,
             }
         ));
         // Off writes the config it wrote before the flags existed.
@@ -1322,9 +1361,38 @@ mod tests {
             parsed,
             PolicyConfig::DpSession {
                 sent_room: true,
-                stay_slack: 4
+                stay_slack: 4,
+                cache: None,
+                late_bind: false,
             }
         ));
+    }
+
+    #[test]
+    fn dp_session_cache_model_and_late_binding_are_off_unless_asked() {
+        let policy = |flags: &str| {
+            let cli = Cli::try_parse_from(flags.split_whitespace()).unwrap();
+            serde_json::to_string(&cli.router_args.parse_policy("dp_session")).unwrap()
+        };
+        let b3g = "atomesh --pd-disaggregation --decode-policy dp_session --dp-session-sent-room \
+                   --dp-session-stay-slack 4";
+        // Off, the config is the one B3g ran, written as before the flags existed.
+        assert_eq!(
+            policy(b3g),
+            r#"{"type":"dp_session","sent_room":true,"stay_slack":4}"#
+        );
+        let on = policy(&format!(
+            "{b3g} --dp-session-cache-model --dp-session-late-bind \
+             --dp-session-cache-row-tokens 8192 --dp-session-cache-pool-scale 0.95"
+        ));
+        let cache =
+            r#""cache":{"unit_tokens":256,"row_tokens":8192,"warm_tokens":4096,"pool_scale":0.95}"#;
+        let expected = format!(
+            r#"{{"type":"dp_session","sent_room":true,"stay_slack":4,{cache},"late_bind":true}}"#
+        );
+        assert_eq!(on, expected);
+        let parsed: PolicyConfig = serde_json::from_str(&on).unwrap();
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), expected);
     }
 
     #[test]
@@ -1402,6 +1470,12 @@ impl Default for CliArgs {
             dp_sticky_rebalance_slack: 0,
             dp_session_sent_room: false,
             dp_session_stay_slack: 0,
+            dp_session_cache_model: false,
+            dp_session_cache_row_tokens: 16384,
+            dp_session_cache_warm_tokens: 4096,
+            dp_session_cache_unit_tokens: 256,
+            dp_session_cache_pool_scale: 1.0,
+            dp_session_late_bind: false,
             dp_aware: false,
             kv_events: false,
             kv_event_source: Vec::new(),

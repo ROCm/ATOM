@@ -106,6 +106,17 @@ impl PlanLoads {
         }
     }
 
+    /// D's load also holds the decode cache model's `lease` of the prompt.
+    pub(crate) fn attach_decode_lease(self, lease: Option<crate::policies::CacheLease>) -> Self {
+        match (self, lease) {
+            (Self::Pair { prefill, decode }, Some(lease)) => Self::Pair {
+                prefill,
+                decode: decode.with_lease(Some(lease)),
+            },
+            (loads, _) => loads,
+        }
+    }
+
     /// P's load, for P's leg, and the loads left.
     fn take_prefill(self) -> (Option<WorkerLoadGuard>, Self) {
         match self {
@@ -323,6 +334,7 @@ impl GrpcEngine {
                     payload,
                     prefill_load,
                     decode_load,
+                    self.atom_pairs.as_deref().map(|pairs| (pairs, ctx)),
                 )
                 .await
             }

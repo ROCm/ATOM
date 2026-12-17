@@ -36,6 +36,10 @@
 //! - `ATOMESH_VLLM_PD_PULL_AFTER_PREFILL=1` (off by default): decode is sent
 //!   only once prefill finished, so it reserves no KV for a prompt still
 //!   queued or prefilling; a prefill that fails never sends decode.
+//! - `--dp-session-late-bind`: with pull-after-prefill, D's DP rank is picked
+//!   again among its instance's ranks when D's leg is sent, and D's load and
+//!   lease move there; the pair context names only P, so it holds. Without
+//!   pull-after-prefill D keeps its planned rank, its lease claimed there.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -51,7 +55,8 @@ use super::payload_to_proto::{to_vllm_decode_leg, to_vllm_prefill_leg};
 use super::proto_stream_wrapper::ProtoStream;
 use super::vllm_engine::{is_transport_failure, AbortOnDropStream, VllmEngineClient};
 use super::worker_client_cache::{get_grpc_client_from_worker, GrpcClient};
-use super::{ProtoErrorRole, ProtoStreamSource};
+use super::atom::pair::AtomPairs;
+use super::{DispatchContext, ProtoErrorRole, ProtoStreamSource};
 use crate::core::placement::backend::vllm::{
     decode_kv_transfer_params, downcast, prefill_kv_transfer_params, VllmAdapter,
 };
@@ -350,6 +355,7 @@ pub(crate) async fn dispatch_vllm_mooncake(
     payload: &GenerationPayload,
     prefill_load: Option<WorkerLoadGuard>,
     mut decode_load: Option<&mut WorkerLoadGuard>,
+    late: Option<(&AtomPairs, DispatchContext<'_>)>,
 ) -> Result<TokenHandle, EngineError> {
     let ctx = adapter
         .prepare_pair(prefill.as_ref(), decode.as_ref())
@@ -362,15 +368,13 @@ pub(crate) async fn dispatch_vllm_mooncake(
         })?;
     let pair = downcast(&ctx).map_err(|e| EngineError::Prefill(e.to_string()))?;
     let prefill_client = vllm_client(prefill, "prefill").await?;
-    let decode_client = vllm_client(decode, "decode").await?;
+    let mut decode_client = vllm_client(decode, "decode").await?;
 
     let prefill_req = to_vllm_prefill_leg(
         payload,
         &prefill_kv_transfer_params(&pair.transfer_id),
         prefill.dp_rank(),
     );
-    let decode_req =
-        to_vllm_decode_leg(payload, &decode_kv_transfer_params(pair), decode.dp_rank());
     debug!(
         request_id = %payload.request_id,
         transfer_id = %pair.transfer_id,
@@ -400,6 +404,21 @@ pub(crate) async fn dispatch_vllm_mooncake(
             return Err(error);
         }
     }
+    let mut decode = decode.clone();
+    if let (Some((pairs, request)), Some(load)) = (late, decode_load.as_deref_mut()) {
+        let planned_only = !adapter.pull_after_prefill;
+        if let Some(moved) = (pairs.bind_late(&decode, planned_only, payload, request, load)).await
+        {
+            debug!(
+                request_id = %payload.request_id, planned = %decode.url(), decode = %moved.url(),
+                "vLLM decode rank bound late"
+            );
+            decode_client = vllm_client(&moved, "decode").await?;
+            decode = moved;
+        }
+    }
+    let decode_req =
+        to_vllm_decode_leg(payload, &decode_kv_transfer_params(pair), decode.dp_rank());
     if let Some(load) = decode_load {
         load.sent();
     }

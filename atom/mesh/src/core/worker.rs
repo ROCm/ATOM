@@ -1121,6 +1121,8 @@ pub struct WorkerLoadGuard {
     prefill_tokens: usize,
     kv_tokens: usize,
     unsent: bool,
+    /// The decode cache model's claim of the request's prompt, released with the guard.
+    lease: Option<crate::policies::CacheLease>,
 }
 
 impl WorkerLoadGuard {
@@ -1131,7 +1133,37 @@ impl WorkerLoadGuard {
             prefill_tokens: 0,
             kv_tokens: 0,
             unsent: false,
+            lease: None,
         }
+    }
+
+    /// Also hold `lease` until the guard drops.
+    pub(crate) fn with_lease(mut self, lease: Option<crate::policies::CacheLease>) -> Self {
+        self.lease = lease;
+        self
+    }
+
+    pub(crate) fn lease_mut(&mut self) -> Option<&mut crate::policies::CacheLease> {
+        self.lease.as_mut()
+    }
+
+    /// The same load, prefill, KV and unsent charges, and lease, on `worker` instead.
+    pub(crate) fn retarget(&mut self, worker: Arc<dyn Worker>) {
+        worker.increment_load();
+        if self.prefill_tokens > 0 {
+            worker.charge_prefill_tokens(self.prefill_tokens);
+            self.worker.release_prefill_tokens(self.prefill_tokens);
+        }
+        if self.kv_tokens > 0 {
+            worker.charge_kv_tokens(self.kv_tokens);
+            self.worker.release_kv_tokens(self.kv_tokens);
+        }
+        if self.unsent {
+            worker.charge_unsent(self.kv_tokens);
+            self.worker.release_unsent(self.kv_tokens);
+        }
+        self.worker.decrement_load();
+        self.worker = worker;
     }
 
     /// Also charge `tokens` of KV to the worker until the guard drops. Call once, on
@@ -1178,12 +1210,14 @@ impl WorkerLoadGuard {
     }
 
     /// The same load, prefill, KV and unsent charges on `worker` instead.
-    pub fn moved_to(self, worker: Arc<dyn Worker>) -> Self {
+    pub fn moved_to(mut self, worker: Arc<dyn Worker>) -> Self {
         let (tokens, kv_tokens, unsent) = (self.prefill_tokens, self.kv_tokens, self.unsent);
+        let lease = self.lease.take();
         drop(self);
         let moved = Self::new(worker, None)
             .with_prefill_tokens(tokens)
-            .with_kv_tokens(kv_tokens);
+            .with_kv_tokens(kv_tokens)
+            .with_lease(lease);
         if unsent {
             moved.unsent()
         } else {

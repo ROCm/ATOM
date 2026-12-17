@@ -509,6 +509,12 @@ pub enum PolicyConfig {
         /// leaves it (default: 0, it leaves once the rank has no free seat)
         #[serde(default, skip_serializing_if = "is_zero")]
         stay_slack: usize,
+        /// Place by a router-side model of each rank's prefix cache (default: unset, off)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache: Option<Box<DpSessionCacheConfig>>,
+        /// Fix the rank when D's leg is sent rather than at plan time; needs `cache`
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        late_bind: bool,
     },
 
     #[serde(rename = "cache_aware")]
@@ -584,6 +590,30 @@ fn default_load_factor() -> f64 {
 
 fn is_zero(value: &usize) -> bool {
     *value == 0
+}
+
+/// `dp_session`'s model of each decode rank's prefix cache and its placement cost.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DpSessionCacheConfig {
+    /// Prompt tokens in one modelled cache unit (a prefix-chained hash block)
+    pub unit_tokens: usize,
+    /// Cached prompt tokens worth one decode row in the placement cost
+    pub row_tokens: usize,
+    /// Cached prompt tokens from which a rank counts as warm and keeps the stay bar
+    pub warm_tokens: usize,
+    /// Modelled units per rank: max_pool_tokens / unit_tokens times this
+    pub pool_scale: f64,
+}
+
+impl Default for DpSessionCacheConfig {
+    fn default() -> Self {
+        Self {
+            unit_tokens: 256,
+            row_tokens: 16384,
+            warm_tokens: 4096,
+            pool_scale: 1.0,
+        }
+    }
 }
 
 impl PolicyConfig {
