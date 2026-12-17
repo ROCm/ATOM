@@ -669,6 +669,16 @@ PD = (
     {"kv_connector": "mooncake", "kv_role": "kv_consumer"},
     # A Mooncake decode on kv_both is a consumer by Mooncake's own rule.
     {"kv_connector": "mooncake", "kv_role": "kv_both"},
+    # Spellings the factory accepts: classified by canonical name.
+    {"kv_connector": "Mooncake", "kv_role": "kv_consumer"},
+    {"kv_connector": " MOONCAKE ", "kv_role": "kv_producer"},
+    {  # a P/D producer beside an offload tier
+        "kv_connector": "multi",
+        "connectors": [
+            {"kv_connector": "Mooncake", "kv_role": "kv_producer"},
+            {"kv_connector": "mooncake_store", "kv_role": "kv_both"},
+        ],
+    },
 )
 
 
