@@ -2405,12 +2405,12 @@ class KimiKDAAttention(nn.Module):
     ) -> torch.Tensor:
         """A prefill's causal conv and chunked recurrence, reading and writing
         each request's conv/ssm state slots: ``[T, heads, head_dim]``.
-        ``gate`` is ``[1, T, heads, head_dim]``, ``beta`` ``[1, T, heads]``."""
-        state_indices = kda_metadata.non_spec_state_indices_tensor
+        ``gate`` is ``[1, T, heads, head_dim]``, ``beta`` ``[1, T, heads]``.
+        The step settles as the eager forward's does (`_settle_prefill`): each
+        request's final state and the step's state checkpoints."""
         state_indices_in = kda_metadata.non_spec_state_indices_in_tensor
         if state_indices_in is None:
-            state_indices_in = state_indices
-        query_start_loc = kda_metadata.non_spec_query_start_loc
+            state_indices_in = kda_metadata.non_spec_state_indices_tensor
         q, k, v = self._conv(mixed_qkv, kda_metadata, conv_state, state_indices_in)
         q = rearrange(q, "t (h d) -> 1 t h d", d=self.head_dim)
         k = rearrange(k, "t (h d) -> 1 t h d", d=self.head_dim)
@@ -2420,27 +2420,31 @@ class KimiKDAAttention(nn.Module):
         # replacing the gather + separate zero-write.
         from atom.model_ops.kimi_k3 import gather_kda_initial_state
 
-        if kda_metadata.kda_route != "main":
-            # The kernels read and write the states in the pool.
-            kda_out = self._run_kda_paged(q, k, v, gate, beta, kda_metadata, ssm_state)
-        else:
-            initial = gather_kda_initial_state(
+        # None off main's path: the kernels read the pool in place.
+        initial = (
+            None
+            if kda_metadata.kda_route != "main"
+            else gather_kda_initial_state(
                 ssm_state, state_indices_in, kda_metadata.has_initial_state
             )
-            kda_out, last_state = self._run_kda(
-                q,
-                k,
-                v,
-                gate,
-                beta,
-                initial,
-                query_start_loc,
-                True,
-            )
-            # last_state already has ssm_state's dtype (fla preserves the
-            # initial_state dtype; the gathered initial is allocated as such),
-            # so no .to() cast is needed.
-            ssm_state[state_indices] = last_state
+        )
+        kda_out = self._settle_prefill(
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            initial,
+            kda_metadata,
+            mixed_qkv,
+            conv_state,
+            ssm_state,
+        ).squeeze(0)
+        pad = mixed_qkv.shape[0] - kda_out.shape[0]
+        if pad > 0:
+            # The checkpoint-head path (`_prefill_kda`) returns the step's rows
+            # alone; a replayed bucket's pad rows are don't-care.
+            kda_out = torch.cat((kda_out, kda_out.new_empty(pad, *kda_out.shape[1:])))
         # `_kda_recurrence` returns this tensor itself, and `_project_out`'s
         # o_norm reads it (on a replay, the copy the region's step makes).
         assert kda_out.dtype == mixed_qkv.dtype, (
@@ -2448,7 +2452,7 @@ class KimiKDAAttention(nn.Module):
             f"{kda_out.dtype} vs {mixed_qkv.dtype}"
         )
         assert kda_out.is_contiguous(), "KDA output must be contiguous for o_norm"
-        return kda_out.squeeze(0)
+        return kda_out
 
     def _project_out(self, out: torch.Tensor, out_gate: torch.Tensor) -> torch.Tensor:
         """A prefill's gated output norm and ``o_proj`` (its all-reduce

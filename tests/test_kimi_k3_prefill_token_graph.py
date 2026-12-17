@@ -1122,6 +1122,53 @@ def test_a_padded_kda_split_makes_the_kernel_calls_forward_impl_makes(
     torch.testing.assert_close(split_cache.v_cache, eager_cache.v_cache)
 
 
+def test_a_padded_kda_split_writes_the_steps_checkpoints_as_forward_impl_does(
+    monkeypatch,
+):
+    """A replayed prefill settles the step's state checkpoints as the eager
+    forward does (`_settle_prefill`): one `write_state_checkpoints` call, from
+    the same final states, into the same slots, from the step's own rows. A
+    replay that skipped it would publish checkpoints nothing wrote."""
+    model = _kimi_model()
+    rows, bucket = 5, 8
+    torch.manual_seed(4)
+    hidden = torch.randn(bucket, HIDDEN)
+    metadata = _kda_metadata()
+    metadata.ssm_conv_state_len = 3
+    metadata.ssm_checkpoints = {
+        "rows": torch.tensor([0]),
+        "slots": torch.tensor([3]),
+        "offs": torch.tensor([3]),
+        "is_end": torch.tensor([True]),
+        "runtime": None,
+        "h_rows": torch.tensor([0]),
+    }
+    writes = []
+
+    def write(head_states, ssm_state, mixed_qkv, conv_state, *args, **kwargs):
+        writes.append((head_states.clone(), mixed_qkv.clone(), args, kwargs, ssm_state))
+
+    monkeypatch.setattr(model, "write_state_checkpoints", write)
+    calls = []
+    layer = _kda_layer(model, calls)
+    _kda_step(monkeypatch, model, layer, metadata, calls)
+    layer._forward_impl(hidden[:rows].clone(), None)
+    layer = _kda_layer(model, calls)
+    _kda_step(monkeypatch, model, layer, metadata, calls)
+    # Whatever the pad rows hold reaches no checkpoint.
+    hidden[rows:] = float("nan")
+    layer._forward_prefill_split(hidden, None)
+
+    assert len(writes) == 2, "the replay wrote no checkpoints"
+    (eager_h, eager_qkv, eager_args, eager_kw, _), (h, qkv, args, kw, _) = writes
+    torch.testing.assert_close(h, eager_h)
+    assert qkv.shape[0] == bucket
+    torch.testing.assert_close(qkv[:rows], eager_qkv)
+    assert kw == eager_kw
+    for got, want in zip(args, eager_args):
+        assert got is want or torch.equal(got, want)
+
+
 def test_the_kda_recordings_dummy_step_touches_no_state(monkeypatch):
     model = _kimi_model()
     calls = []
