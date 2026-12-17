@@ -2944,7 +2944,10 @@ class BlockManager:
         Decided per prompt, not per chunk: the whole tail past the anchor must
         fit the bound, because under PP the next chunk may write the slot
         before this one retires and files the image. The forward must also
-        start at or before the anchor, so the slot holds the rows below it."""
+        start at or before the anchor, so the slot holds the rows below it.
+        A prompt whose end keeps a checkpoint of its own (on the interval grid)
+        keeps the cut at the anchor: that end checkpoint would supersede the
+        late one, and an identical resend needs the anchor."""
         prompt_end = seq.num_prompt_tokens
         if not (
             self.late_anchor_tokens
@@ -2955,8 +2958,10 @@ class BlockManager:
         ):
             return False
         applicable = [c for c in self.state_caches if c.applies(seq)]
-        return applicable == [self.paged_state_checkpoints] and not (
-            self.paged_state_checkpoints.readable_midstep
+        return (
+            applicable == [self.paged_state_checkpoints]
+            and not self.paged_state_checkpoints.readable_midstep
+            and not self.checkpointers_at(seq, prompt_end)
         )
 
     def _late_anchor(self, seq: Sequence, start: int, pos: int) -> int:

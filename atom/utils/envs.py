@@ -294,8 +294,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # never offer (legacy relay for every pair).
     "ATOM_PD_EARLY_HANDOFF": lambda: _flag_env("ATOM_PD_EARLY_HANDOFF", "1"),
     # PP under --enforce-eager: still record the prefill token graphs
-    # (`ATOM_TOKEN_GRAPH_SIZES`, default PP_PREFILL_TOKEN_GRAPH_SIZES here;
-    # `ModelRunner.record_pp_prefill_token_graphs`),
+    # (`ATOM_TOKEN_GRAPH_SIZES`, default `pp_prefill_token_graphs.SIZES`;
+    # `PPPrefillTokenGraphs.record`),
     # once per forward_vars ring slot, and replay them on a prefill that fits a
     # bucket. Request and decode graphs stay off. Off by default.
     "ATOM_PP_PREFILL_TOKEN_GRAPH": lambda: _flag_env(

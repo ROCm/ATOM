@@ -982,7 +982,7 @@ class ForwardContext:
     tr_graph: str | None = None
     # Which of a module's recordings of a bucket this step records or replays,
     # None where there is one: under PP, the forward_vars ring slot the step
-    # stages into (`ModelRunner.record_pp_prefill_token_graphs`), since a
+    # stages into (`PPPrefillTokenGraphs.record`), since a
     # recording reads its slot's buffers.
     token_graph_variant: int | None = None
 

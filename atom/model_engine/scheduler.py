@@ -1427,21 +1427,26 @@ class Scheduler:
 
     def _receive_bypasses_delayer(self) -> bool:
         """Whether this scheduler admits remote KV receives while the prefill
-        delayer holds prefill: a P/D decode
-        instance. Admitting a receive allocates and parks; a landed receive
+        delayer holds prefill: any non-producer with a connector, alone or
+        composed with an offload tier (`_is_remote_receive` picks the P/D
+        receives). Admitting a receive allocates and parks; a landed receive
         goes to its first decode. Neither runs a prefill forward, so the
         delayer's cross-DP prefill lockstep is untouched."""
         return bool(
-            self.kv_connector is not None
-            and not self._connector_flag("is_producer")
-            and not self._connector_flag("is_offload")
+            self.kv_connector is not None and not self._connector_flag("is_producer")
         )
 
     @staticmethod
     def _is_remote_receive(seq: Sequence) -> bool:
-        """A P/D consumer request whose prompt was prefilled remotely."""
-        return seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS or bool(
-            (seq.kv_transfer_params or {}).get("do_remote_prefill")
+        """A P/D consumer request whose prompt was prefilled remotely: it
+        carries the P/D `do_remote_prefill` key (cleared, not removed, once its
+        receive is queued). An offload tier's own load parks in
+        WAITING_FOR_REMOTE_KVS without that key and is not one."""
+        params = seq.kv_transfer_params or {}
+        if "do_remote_prefill" not in params:
+            return False
+        return bool(params["do_remote_prefill"]) or (
+            seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
         )
 
     def set_prefill_delayer(self, delayer: PrefillDelayer | None) -> None:

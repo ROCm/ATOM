@@ -207,8 +207,9 @@ class PPEngineCoreProc(EngineCore):
 
     def _holds_small_launch(self) -> bool:
         """On a P/D prefill server's head (`_coalesces_small`): hold the next
-        launch while the pipeline is already busy (at least
-        `_COALESCE_MIN_INFLIGHT` batches in flight, so no stage idles for it)
+        launch while the pipeline is already busy (every stage has a batch and
+        at least `_COALESCE_MIN_INFLIGHT` are in flight, so no stage idles for
+        it)
         and the prefill work queued would make a small step (under
         `_COALESCE_TOKENS`), for at most `_COALESCE_MAX_MS` from the first held
         pass, so more requests can join it. Never holds with the pipeline short
@@ -216,7 +217,7 @@ class PPEngineCoreProc(EngineCore):
         (the IPC stage boundary, or `ATOM_PP_MAX_INFLIGHT`)."""
         if not self._coalesces_small:
             return False
-        if len(self._in_flight) < _COALESCE_MIN_INFLIGHT:
+        if len(self._in_flight) < max(_COALESCE_MIN_INFLIGHT, self.pp_size):
             self._coalesce_since = None
             return False
         sched = self.scheduler

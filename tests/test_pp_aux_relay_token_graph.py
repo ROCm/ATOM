@@ -28,6 +28,7 @@ def m():
             drafter=load("atom.spec_decode.drafter"),
             utils=load("atom.models.utils"),
             runner=load("atom.model_engine.model_runner"),
+            tg=load("atom.model_engine.pp_prefill_token_graphs"),
         )
 
 
@@ -109,17 +110,38 @@ def test_a_recording_captures_into_the_reserved_rows_and_a_replay_sends_a_copy(m
 
 def test_a_step_that_fell_back_to_eager_sends_its_own_capture(m):
     """The step was marked for replay but its forward ran eagerly: the hooks
-    captured into a send of its own, which is what goes on, not the
-    reserved rows a replay would have written."""
+    captured into the reserved rows, and a copy of what they wrote goes on,
+    not stale rows of an earlier replay."""
     relay, target = _middle_stage(m)
     relay.reserve(16, "cpu", torch.float32)
     relay._resident.fill_(9.0)
-    with _step(m, None):
-        _forward(target, 4, 3.0)
     with _step(m, "replay"):
+        _forward(target, 4, 3.0)
         sent = relay.pack(torch.ones(4, HIDDEN), 4)
     assert sent.data_ptr() != relay._resident.data_ptr()
     torch.testing.assert_close(sent[:, HIDDEN:], torch.full((4, HIDDEN), 3.0))
+
+
+def test_an_eager_embedding_tap_around_a_replay_shares_the_reserved_rows(m):
+    """A head stage whose embedding runs outside the graph (tap -1 eager)
+    while a recorded layer tap writes the reserved rows: both columns of the
+    send come from the same buffer, none left uninitialized."""
+    target = _Target(m, 8, 0, 4)
+    spec = m.drafter.AuxCaptureSpec(
+        layer_ids=(-1, 2), hidden_size=HIDDEN, extract=lambda out, mod: out
+    )
+    group = types.SimpleNamespace(is_first_rank=True, is_last_rank=False)
+    with mock.patch.object(m.relay, "get_pp_group", return_value=group):
+        relay = m.relay.PPAuxRelay(spec, target)
+        relay.arm(target)
+    relay.reserve(16, "cpu", torch.float32)
+    relay._resident.fill_(0.0)
+    with _step(m, "replay"):
+        target.embed_tokens(torch.full((4, HIDDEN), 4.0))  # eager, hooks run
+        relay._resident[:4, HIDDEN:] = 6.0  # what the recorded layer tap wrote
+        sent = relay.pack(None, 4)
+    torch.testing.assert_close(sent[:, :HIDDEN], torch.full((4, HIDDEN), 4.0))
+    torch.testing.assert_close(sent[:, HIDDEN:], torch.full((4, HIDDEN), 6.0))
 
 
 def test_a_replay_or_recording_without_a_reserved_buffer_is_refused(m):
@@ -154,7 +176,6 @@ def test_the_runner_reserves_the_largest_bucket_and_drops_the_recordings_capture
         discard=lambda: seen.append("discard"),
     )
     runner = types.SimpleNamespace(
-        pp_eager_token_graphs=True,
         config=types.SimpleNamespace(disagg_is_decode=False, torch_dtype=torch.float32),
         attn_metadata_builder=types.SimpleNamespace(
             supports_token_graph=True, reset_cache_after_capture=lambda: None
@@ -171,14 +192,12 @@ def test_the_runner_reserves_the_largest_bucket_and_drops_the_recordings_capture
     monkeypatch.delenv("ATOM_TOKEN_GRAPH_SIZES", raising=False)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *a: 0)
-    monkeypatch.setattr(m.runner, "graph_capture", contextlib.nullcontext)
-    monkeypatch.setattr(m.runner, "reset_forward_context", lambda: None)
-    monkeypatch.setattr(m.runner, "release_eager_cache", lambda: None)
-    record = m.runner.ModelRunner.record_pp_prefill_token_graphs
-    getattr(record, "__wrapped__", record)(runner)
+    tg = m.tg
+    monkeypatch.setattr(tg, "graph_capture", contextlib.nullcontext)
+    monkeypatch.setattr(tg, "reset_forward_context", lambda: None)
+    monkeypatch.setattr(tg, "release_eager_cache", lambda: None)
+    tg.PPPrefillTokenGraphs(runner).record()
     # The largest default bucket under the token limit, before any recording.
     assert seen[0] == ("reserve", 1024)
-    assert [s for s in seen if s != seen[0]][:2] == [
-        ("record", m.runner.PP_PREFILL_TOKEN_GRAPH_SIZES)
-    ] * 2
+    assert [s for s in seen if s != seen[0]][:2] == [("record", m.tg.SIZES)] * 2
     assert seen[-1] == "discard"
