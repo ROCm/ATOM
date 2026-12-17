@@ -1,7 +1,7 @@
 # API image input
 
 Chat Completions (`/v1/chat/completions` and `/beta/chat/completions`) takes
-images as content parts of `user` messages and loads them itself, before the
+images as content parts of `user` and `tool` messages and loads them itself, before the
 model's processor sees them (`atom/entrypoints/openai/images.py`). What a
 client may send follows DeepSeek's
 [vision contract](https://api-docs.deepseek.com/guides/vision/), which agrees
@@ -29,17 +29,24 @@ rules is HTTP 400 before generation.
   of GiB.
 - **`detail`.** `low` downscales the image to fit 512x512; `high`, `original`
   and `auto` keep it as it is.
-- **Roles.** Images belong to `user` messages; in any other message they are
-  refused.
+- **Roles.** Images belong to `user` messages and, beyond DeepSeek's
+  contract, to `tool` results (a tool may return a screenshot or a figure, as
+  on Responses and Messages); in any other message they are refused. The chat
+  template places a tool result's images: one with no slot for them answers
+  400, its image count not matching its placeholders. Where the template sorts
+  a turn's tool results into the order of its calls (Kimi-K3, DeepSeek-V4.1),
+  the tool results are put in the order the template renders them, read from
+  a render of the request, so each image meets its own message (the images
+  are bound in message order); images the template would still place in
+  another order are refused with 400.
 
 Whether a deployment serves images at all is the model's to say:
 DeepSeek-V4.1 refuses them under DSpark and DP attention.
 
 ## Responses and Messages
 
-`/v1/responses` and `/v1/messages` take images where DeepSeek's contract has
-them, translate them to the parts above, and check and load them the same
-way.
+`/v1/responses` and `/v1/messages` take images in the places below,
+translate them to the parts above, and check and load them the same way.
 
 | Endpoint | Image | Where |
 |---|---|---|
