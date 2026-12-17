@@ -813,10 +813,10 @@ class DSparkProposer(Drafter):
             uploaded for a draft with a pool of its own (``kv_pool_spec``),
             else the target forward's own.
 
-        Under TR_HYBRID the target ran ``running_tokens`` rows but
-        ``positions`` covers only the scheduled ones; the aux rows and slots
-        are trimmed to ``positions``' length, since the padded tail has
-        nowhere to land.
+        A locally mixed TR_HYBRID step keeps scheduled positions even when
+        the target is padded. A homogeneous peer can pass positions for the
+        full bucket. The aux rows and slots follow the supplied positions.
+        V4 bounds the KV writes for each request with ``cu_seqlens_q``.
 
         Every scheduled row is written, prefill and decode alike: the read side
         gathers by absolute position without checking what was written, so

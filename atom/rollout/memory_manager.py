@@ -61,13 +61,10 @@ def release_cudagraphs(runner) -> None:
     does, and the default level -- used to leave the graphs in place to be
     replayed against a pool that had since been freed and reallocated.
 
-    The graphs sit in more than one store, and not all in the one the default
-    configuration fills: under TR_HYBRID the graphs are the model's token
-    graphs and `runner.req_graph` stays empty however much was
-    captured. So each store is asked separately and the answers are OR-ed --
-    "was anything captured" is not a question one store can answer. Gating the
-    whole function on one, which is what this used to do, made the release a
-    no-op on precisely the configuration whose fault it exists to prevent.
+    Decode token graphs can occupy only the token-graph store. V4 mixed
+    TR_HYBRID can fill both stores, with whole-forward request graphs for
+    pure decode and token graphs for mixed steps. Release every populated
+    store before its captured addresses change.
     """
     if getattr(runner, "enforce_eager", True):
         return
@@ -76,9 +73,7 @@ def release_cudagraphs(runner) -> None:
     released |= _release_token_graphs(runner)
     if not released:
         return
-    # What `_recapture_cudagraphs_if_needed` gates on. Not `_graphs_backup_keys`:
-    # that list belongs to the manual store and is empty under TR_HYBRID, which
-    # is how the recapture came to be skipped there along with the release.
+    # Wake needs to recapture even when only token or draft graphs were freed.
     runner._graphs_released_for_sleep = True
     logger.info(f"{runner.label}: CUDA graphs released for sleep")
     _warn_if_recapture_will_fault(runner)
@@ -404,12 +399,8 @@ class MemoryManagerMixin:
         We only recapture when **both** weights and KV cache are on GPU
         (i.e., the model is fully ready for inference).
 
-        Nothing to do under `sleep_keeps_memory_resident`: nothing was
-        released, so the flag `release_cudagraphs` sets is absent and this
-        returns below. That flag, and not `_graphs_backup_keys`, because the
-        manual store is empty under TR_HYBRID whatever was captured -- keying on
-        it left the default configuration releasing nothing and, when the
-        release was fixed, would have left it recapturing nothing.
+        `release_cudagraphs` sets the recapture flag when any store releases
+        graphs. Keeping memory resident leaves the flag clear.
         """
         if getattr(self, "enforce_eager", True):
             return

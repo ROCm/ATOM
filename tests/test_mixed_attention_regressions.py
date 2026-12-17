@@ -5,6 +5,7 @@
 
 from functools import partial
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -81,13 +82,17 @@ def test_decode_rollback_and_positions(width, explicit, deferred, expected):
 
 
 @pytest.mark.parametrize("mixed", [False, True])
-def test_attention_constructor_binds_mixed_only_when_enabled(monkeypatch, mixed):
+@pytest.mark.parametrize("mode", ["TR_HYBRID", "FULL_AND_TR_HYBRID"])
+def test_v4_hybrid_attention_dispatch(monkeypatch, mixed, mode):
     import atom.models.deepseek_v4 as model
+    from atom.config import CUDAGraphMode
 
     config = SimpleNamespace(
         enable_mixed_prefill_decode=mixed,
         kv_cache_dtype="auto",
-        compilation_config=SimpleNamespace(static_forward_context={}),
+        compilation_config=SimpleNamespace(
+            static_forward_context={}, cudagraph_mode=CUDAGraphMode[mode]
+        ),
     )
     monkeypatch.setattr(model, "get_current_atom_config", lambda: config)
     monkeypatch.setattr(model, "get_tensor_model_parallel_world_size", lambda: 1)
@@ -121,7 +126,17 @@ def test_attention_constructor_binds_mixed_only_when_enabled(monkeypatch, mixed)
     )
     layer = model.DeepseekV4Attention(0, args, prefix="test.attention")
     assert config.compilation_config.static_forward_context["test.attention"] is layer
+    narrow, whole = Mock(), Mock()
+    monkeypatch.setattr(layer, "_forward_tr_hybrid_attention", narrow)
+    monkeypatch.setattr(
+        torch.ops.aiter, "v4_attention_with_output", whole, raising=False
+    )
+    x, positions = torch.empty(2, args.dim), torch.arange(2)
+    output = layer(x, positions)
     if mixed:
+        whole.assert_called_once_with(x, positions, layer.layer_name)
+        narrow.assert_not_called()
+        assert output is whole.return_value
         assert layer.forward_impl.__self__ is layer
         assert (
             layer.forward_impl.__func__ is model.DeepseekV4Attention._forward_impl_mixed
@@ -131,6 +146,9 @@ def test_attention_constructor_binds_mixed_only_when_enabled(monkeypatch, mixed)
             is model.DeepseekV4Attention.forward_impl
         )
     else:
+        narrow.assert_called_once_with(x, positions)
+        whole.assert_not_called()
+        assert output is narrow.return_value
         assert "forward_impl" not in vars(layer)
         assert "forward_impl_default" not in vars(layer)
         assert layer.forward_impl.__func__ is model.DeepseekV4Attention.forward_impl

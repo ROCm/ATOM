@@ -98,6 +98,21 @@ def test_configure_hidden_states_keeps_the_store_it_was_named(rollout, monkeypat
     assert layers == [1, 15]
 
 
+def test_hook_export_keeps_mixed_prefill_widths_empty_on_wake(rollout, monkeypatch):
+    from atom.utils import envs
+
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList([torch.nn.Identity()])
+    runner = _runner(rollout, model)
+    runner.config = types.SimpleNamespace(enable_mixed_prefill_decode=True)
+    monkeypatch.setattr(envs, "ATOM_TOKEN_GRAPH_SIZES", (24, 48))
+    monkeypatch.setattr(runner, "warmup_max_tokens", lambda: 48)
+    assert runner._prefill_token_graph_sizes() == [48, 24]
+    runner.configure_hidden_states([0], {"store_qualname": "builtins.dict"})
+    assert runner._use_hook_capture
+    assert runner._prefill_token_graph_sizes() == []
+
+
 def _batch():
     return types.SimpleNamespace(
         scheduled_tokens=np.array([5, 6, 8, 10, 12]),
