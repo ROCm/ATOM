@@ -251,8 +251,6 @@ class DWDPRuntime:
         # the table's tail, stays home), shared with the peers.
         own = []
         for layer in layers:
-            if layer.local_num_experts != self.local_experts:
-                raise ValueError("DWDP shares one staging layout across MoE layers")
             own.append([reduce_tensor(self._routed(layer, n)) for n in self.names])
         handles = [None] * world
         torch.distributed.all_gather_object(handles, own, group=group)
