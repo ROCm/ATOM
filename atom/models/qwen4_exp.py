@@ -721,23 +721,32 @@ class Qwen4ExpLinearAttention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
+        rows: "_SequenceParallel | None" = None,
     ) -> torch.Tensor:
         """`quantized` is an optional `(fp8, scale)` copy of `hidden_states`
-        that the FP8 QKVZ projection takes instead of quantizing it again."""
+        that the FP8 QKVZ projection takes instead of quantizing it again.
+        With `rows` (the decoder's token sharding) the first projection reads
+        its input through `rows.project_input` and the output is
+        reduce-scattered to this rank's rows (`rows.project_scatter`)."""
         num_tokens = hidden_states.shape[0]
         v_heads = self.num_v_heads // self.tp_size
         if self.quantized_inputs:
-            qkvz = (
-                self.in_proj_qkvz(hidden_states)
-                if quantized is None
-                else self.in_proj_qkvz(quantized[0], x_scale=quantized[1])
-            )
+            if quantized is not None:
+                qkvz = self.in_proj_qkvz(quantized[0], x_scale=quantized[1])
+            elif rows is not None:
+                qkvz = rows.project_input(self.in_proj_qkvz, hidden_states)
+            else:
+                qkvz = self.in_proj_qkvz(hidden_states)
             mixed_qkv, z = qkvz.split(
                 [self.conv_dim // self.tp_size, self.value_dim // self.tp_size], dim=-1
             )
             b, a = self.in_proj_ba(hidden_states).chunk(2, dim=-1)
         else:
-            projected = self.in_proj_qkvzba(hidden_states)
+            projected = (
+                self.in_proj_qkvzba(hidden_states)
+                if rows is None
+                else rows.project_input(self.in_proj_qkvzba, hidden_states)
+            )
             mixed_qkv, z, b, a = projected.split(
                 [
                     self.conv_dim // self.tp_size,
@@ -755,9 +764,11 @@ class Qwen4ExpLinearAttention(nn.Module):
             x, x_scale = self.norm.forward_quant(
                 core_attn_out, z, self.out_proj.params_dtype
             )
-            return self.out_proj(x, x_scale=x_scale)
-        core_attn_out = self.norm(core_attn_out, z)
-        return self.out_proj(core_attn_out)
+        else:
+            x, x_scale = self.norm(core_attn_out, z), None
+        if rows is not None:
+            return rows.project_scatter(self.out_proj, x, x_scale)
+        return self.out_proj(x, x_scale=x_scale)
 
 
 class _SequenceParallel(TpRowShard):
@@ -780,7 +791,9 @@ class _SequenceParallel(TpRowShard):
 
     With `sdma` (`sp_sdma.SdmaCollectives`), the decoder's reduce-scatters
     and all-gathers run on the copy engines, overlapped with the
-    hyper-connections between them (`mix_gather`).
+    hyper-connections between them (`mix_gather`); around attention, also
+    with the sub-layer's input and output projections (`project_input`,
+    `project_scatter`).
     """
 
     def __init__(self, num_tokens: int, tp_size: int, tp_rank: int, sdma=None) -> None:
@@ -795,6 +808,8 @@ class _SequenceParallel(TpRowShard):
         self.sdma = sdma if sdma is not None and sdma.fits(self.chunk) else None
         if self.sdma is not None:
             self.sdma_chunks = chunk_count(self.chunk)
+        # The all-gather `mix_gather(defer_wait=True)` left for `project_input`.
+        self._ag_writer = None
 
     def gather(self, x: torch.Tensor) -> torch.Tensor:
         """This rank's rows -> all `[T, ...]` rows."""
@@ -821,11 +836,13 @@ class _SequenceParallel(TpRowShard):
             return pending[0].result(), pending[1]
         return pending
 
-    def mix_gather(self, hc, streams: torch.Tensor, pending):
+    def mix_gather(self, hc, streams: torch.Tensor, pending, *, defer_wait=False):
         """`hc.mix_fused(streams, pending)` on this rank's rows, the mixed rows
         all-gathered. Over SDMA, each chunk of the reduce-scatter in `pending`
         is mixed as soon as it has landed and its rows pushed to the peers
-        while the next chunk is mixed."""
+        while the next chunk is mixed. With `defer_wait`, the peers' rows of
+        the result are complete only once the sub-layer's first projection
+        reads them through `project_input`."""
         if self.sdma is None:
             mixed, residuals = hc.mix_fused(streams, pending)
             return self.gather(mixed), residuals
@@ -855,7 +872,58 @@ class _SequenceParallel(TpRowShard):
                     raw_out=raw_out,
                 )
                 writer.push(a, b)
+        if defer_wait:
+            assert self._ag_writer is None, "an all-gather is still unconsumed"
+            self._ag_writer = writer
+            return writer.finish(wait=False), (h_out, raw_out)
         return writer.finish(), (h_out, raw_out)
+
+    def project_input(self, proj, x: torch.Tensor) -> torch.Tensor:
+        """`proj(x)` for the first reader of a `mix_gather(defer_wait=True)`
+        result: this rank's rows first, the peers' rows once they have landed,
+        so the all-gather's last transfer runs under the projection. Every op
+        is row-wise, so the rows are those of `proj(x)`; with
+        `supports_rows_out` each range is written in place. Later readers of
+        `x` see every row."""
+        writer, self._ag_writer = self._ag_writer, None
+        if writer is None:
+            return proj(x)
+        own = (self.start, min(self.start + self.chunk, self.num_tokens))
+        rest = [(0, min(own[0], self.num_tokens)), (own[1], self.num_tokens)]
+        # A row range of `out` must start 16-byte aligned for the FP8 GEMM.
+        in_place = proj.supports_rows_out() and proj.weight.shape[0] % 8 == 0
+        out = None
+        for i, (a, b) in enumerate([own, *rest]):
+            if i == 1:
+                writer.wait()
+            if b <= a:
+                continue
+            if in_place:
+                if out is None:
+                    out = x.new_empty(x.shape[0], proj.weight.shape[0])
+                proj(x[a:b], out=out[a:b])
+                continue
+            y = proj(x[a:b])
+            if out is None:
+                out = y.new_empty(x.shape[0], *y.shape[1:])
+            out[a:b] = y
+        return out
+
+    def project_scatter(self, proj, x: torch.Tensor, x_scale=None):
+        """`scatter(proj(x, x_scale))` of a row-parallel output projection.
+        Over SDMA the projection runs in row chunks, each pushed as soon as it
+        is computed (the peers' rows first), so the transfers run under the
+        projection of the rest."""
+        if self.sdma is None:
+            return self.scatter(proj(x, x_scale=x_scale))
+
+        def rows(r0: int, r1: int) -> torch.Tensor:
+            scale = None if x_scale is None else x_scale[r0:r1]
+            return proj(x[r0:r1], x_scale=scale)
+
+        return self.sdma.reduce_scatter(
+            rows, self.chunk, self.sdma_chunks, num_tokens=self.num_tokens
+        )
 
     @classmethod
     def maybe(cls, num_tokens: int, sdma=None) -> "_SequenceParallel | None":
@@ -988,8 +1056,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
         # gathered rows itself, as the unsharded path does at that size.
         quant_dtype = None if sp is not None else self._attn_input_quant_dtype()
         if sp is not None:
+            # The sub-layer's first projection waits for the peers' rows.
             mixed, (hidden_states, raw) = sp.mix_gather(
-                self.attn_hyper_connection, hidden_states, pending
+                self.attn_hyper_connection, hidden_states, pending, defer_wait=True
             )
             quantized = None
         elif quant_dtype is None:
@@ -1004,12 +1073,11 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 )
             )
         if self.layer_type == "linear_attention":
-            sub_output = self.linear_attn(mixed, quantized)
+            sub_output = self.linear_attn(mixed, quantized, rows=sp)
         else:
             sub_output = self.self_attn(positions, mixed, quantized, rows=sp)
-        if sp is not None:
-            sub_output = sp.scatter(sub_output)
-        elif self.tp_size > 1:
+        # With `sp` the sub-layer returns its output reduce-scattered.
+        if sp is None and self.tp_size > 1:
             sub_output = tensor_model_parallel_all_reduce(sub_output)
         if sp is not None:
             mixed, (hidden_states, raw) = sp.mix_gather(
@@ -1099,12 +1167,11 @@ class Qwen4ExpDecoderLayer(nn.Module):
         if sp is not None:
             mixed = sp.gather(mixed)
         if self.layer_type == "linear_attention":
-            sub_output = self.linear_attn(mixed)
+            sub_output = self.linear_attn(mixed, rows=sp)
         else:
             sub_output = self.self_attn(positions, mixed, rows=sp)
-        if sp is not None:
-            sub_output = sp.scatter(sub_output)
-        elif self.tp_size > 1:
+        # With `sp` the sub-layer returns its output reduce-scattered.
+        if sp is None and self.tp_size > 1:
             sub_output = tensor_model_parallel_all_reduce(sub_output)
         hidden_states = self.attn_hyper_connection.combine(sub_output, residual)
 

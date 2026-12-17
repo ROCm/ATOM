@@ -19,8 +19,11 @@ The counters are zeroed at setup: their allocation leaves them uninitialized
 once, or never.
 
 Reduce-scatter: the partial sums are pushed in row chunks, the blocks this rank
-does not own first, and each chunk is reduced as soon as it has landed.
-All-gather: this rank's rows are pushed range by range as they are computed.
+does not own first, and each chunk is reduced as soon as it has landed. A
+producer callback computes each chunk right before its push, so the copies of
+the first chunks run under the computation of the later ones.
+All-gather: this rank's rows are pushed range by range as they are computed;
+the consumer may start on this rank's rows before waiting for the peers'.
 
 Setup is aiter's `SdmaComm`: mori's SDMA queue (one per peer) and signal
 counters, plus a same-layout HIP IPC arena on every rank that holds the
@@ -35,7 +38,7 @@ the reduce-scatter / all-gather alternation of the decoder layers guarantees.
 import logging
 import os
 import socket
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 import torch
 import torch.distributed as dist
@@ -362,6 +365,7 @@ class AllGatherWriter:
         self._gathered = buf[: sdma.world * local_rows][:num_tokens]
         self._pushes = pushes
         self._pushed = 0
+        self._waited = False
         sdma.received += pushes
         self._expected = sdma.received
 
@@ -379,10 +383,19 @@ class AllGatherWriter:
         )
         self._pushed += 1
 
-    def finish(self) -> torch.Tensor:
+    def finish(self, *, wait: bool = True) -> torch.Tensor:
+        """The gathered rows. With `wait=False` only this rank's rows are
+        complete until `wait()`."""
         assert self._pushed == self._pushes, "fewer pushes than announced"
-        self._sdma.wait(self._expected)
+        if wait:
+            self.wait()
         return self._gathered
+
+    def wait(self) -> None:
+        """Wait (on the current stream) until every peer's rows have landed."""
+        if not self._waited:
+            self._sdma.wait(self._expected)
+            self._waited = True
 
 
 class SdmaCollectives:
@@ -479,34 +492,57 @@ class SdmaCollectives:
         return local_rows <= self.capacity
 
     def reduce_scatter(
-        self, x: torch.Tensor, local_rows: int, chunks: int
+        self,
+        x: "torch.Tensor | Callable[[int, int], torch.Tensor]",
+        local_rows: int,
+        chunks: int,
+        num_tokens: int | None = None,
     ) -> PendingReduceScatter:
-        """Reduce-scatter this rank's partial sums `x` ([num_tokens, hidden])
-        over the padded [world * local_rows] rows, in `chunks` row chunks."""
+        """Reduce-scatter this rank's partial sums over the padded
+        [world * local_rows] rows, in `chunks` row chunks.
+
+        `x` is the [num_tokens, hidden] partial sums, or a producer
+        `x(r0, r1)` -> rows [r0, r1) (`num_tokens` then required), called per
+        peer chunk right before its push and once for this rank's own rows,
+        after every push."""
         world, rank, slot = self.world, self.rank, self._rs_slot
-        x = x.contiguous()
-        num_tokens, hidden = x.shape
-        assert x.dtype == self.dtype and hidden == self.hidden, (x.dtype, hidden)
+        if callable(x):
+            assert num_tokens is not None, "a producer needs num_tokens"
+            produce = x
+        else:
+            x = x.contiguous()
+            num_tokens = x.shape[0]
+
+            def produce(r0: int, r1: int) -> torch.Tensor:
+                return x[r0:r1]
+
+        def padded(r0: int, r1: int) -> torch.Tensor:
+            if r1 <= num_tokens:
+                rows = produce(r0, r1)
+            else:
+                rows = torch.zeros(
+                    r1 - r0, self.hidden, dtype=self.dtype, device=self._rs.device
+                )
+                if r0 < num_tokens:
+                    rows[: num_tokens - r0] = produce(r0, num_tokens)
+            assert rows.dtype == self.dtype and rows.shape[1] == self.hidden, (
+                rows.dtype,
+                rows.shape,
+            )
+            return rows.contiguous()
+
         sources = self._sources[slot] = []
         bounds = [local_rows * j // chunks for j in range(chunks + 1)]
-        local_chunks = [None] * chunks
-        row_bytes = hidden * x.element_size()
+        row_bytes = self.hidden * self.dtype.itemsize
         recv_slot = self._rs[slot]
-        for i in range(1, world + 1):
+        for i in range(1, world):
             owner = (rank + i) % world
+            source = (rank - owner - 1) % world
             for j in range(chunks):
-                r0 = owner * local_rows + bounds[j]
-                r1 = owner * local_rows + bounds[j + 1]
-                rows = x[r0:r1]
-                if r1 > num_tokens:
-                    rows = x.new_zeros(r1 - r0, hidden)
-                    if r0 < num_tokens:
-                        rows[: num_tokens - r0] = x[r0:]
-                if owner == rank:
-                    local_chunks[j] = rows
-                    continue
+                rows = padded(
+                    owner * local_rows + bounds[j], owner * local_rows + bounds[j + 1]
+                )
                 sources.append(rows)
-                source = (rank - owner - 1) % world
                 dst = (
                     self._rs_peer[owner]
                     + recv_slot.data_ptr()
@@ -516,6 +552,8 @@ class SdmaCollectives:
                 self._sdma.push_one(
                     owner, dst, rows.data_ptr(), rows.shape[0] * row_bytes
                 )
+        own = padded(rank * local_rows, (rank + 1) * local_rows)
+        local_chunks = [own[bounds[j] : bounds[j + 1]] for j in range(chunks)]
         self._rs_slot ^= 1
         received = self._sdma.received
         self._sdma.received += chunks
