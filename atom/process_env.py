@@ -52,6 +52,10 @@ _HOST_MEMORY_ENV = "HSA_USERPTR_FOR_PAGED_MEM"
 # through its staging buffer, read once, as a process opens the GPU
 # (``pageable_copy_env``).
 _PINNED_MIN_XFER_ENV = "GPU_PINNED_MIN_XFER_SIZE"
+# rocprofiler-register's switch, read as a process imports torch. The ROCm 10
+# image sets it to 0 (docker/atom_release.dockerfile): an attached profiler
+# tool turns off HIP's device-memory queue signals.
+_ROCPROFILER_REGISTER_ENV = "ROCPROFILER_REGISTER_ENABLED"
 # The first ROCm whose ROCr cannot run a kernel under
 # ``HSA_USERPTR_FOR_PAGED_MEM=0`` (``gpu_worker_env``).
 _GTT_HOST_MEMORY_BROKEN_FROM_ROCM = 10
@@ -136,12 +140,32 @@ def rocm_major_version() -> int | None:
         return None
 
 
-def gpu_worker_env() -> dict[str, str]:
+def torch_profiler_env() -> dict[str, str]:
+    """What a GPU worker of a torch profiler run (``--torch-profiler-dir``)
+    adds to ``gpu_worker_env``: ``ROCPROFILER_REGISTER_ENABLED=1`` where the
+    launcher set it to ``0``, else nothing. At ``0`` kineto has no
+    rocprofiler to record GPU activity through, and the trace carries no GPU
+    kernels, without an error. Back at ``1`` HIP's device-memory queue
+    signals are off for the run, so its launch timings are not a production
+    run's; the warning says so."""
+    if os.environ.get(_ROCPROFILER_REGISTER_ENV) != "0":
+        return {}
+    logger.warning(
+        "torch profiler run: GPU workers start with %s=1 (the launcher's is 0) "
+        "so the trace records GPU kernels; HIP's device-memory queue signals "
+        "are off for them, so launch timings are slower than a production run's",
+        _ROCPROFILER_REGISTER_ENV,
+    )
+    return {_ROCPROFILER_REGISTER_ENV: "1"}
+
+
+def gpu_worker_env(*, torch_profiler: bool = False) -> dict[str, str]:
     """What a GPU worker (a model runner, a diffusion rank) starts with, for
     ``scoped_env`` around its spawn: values its interpreter reads as it
     starts -- AITER opens the GPU on import, before the worker's own setup
     (``setup_model_runner_process``, ``setup_diffusion_worker_process``):
-    ``pageable_copy_env`` and the host memory backing below.
+    ``pageable_copy_env``, the host memory backing below and, for a torch
+    profiler run, ``torch_profiler_env``.
 
     ``HSA_USERPTR_FOR_PAGED_MEM=0`` unless the launcher set it: ROCr's thunk
     then backs the host memory a GPU maps (``hipHostMalloc``: torch's pinned
@@ -172,6 +196,8 @@ def gpu_worker_env() -> dict[str, str]:
             host_memory = "0"
     if host_memory is not None:
         env[_HOST_MEMORY_ENV] = host_memory
+    if torch_profiler:
+        env.update(torch_profiler_env())
     return env
 
 

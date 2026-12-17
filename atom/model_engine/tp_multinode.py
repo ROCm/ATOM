@@ -230,7 +230,9 @@ def serve_remote_tp_ranks(engine_args) -> int:
                 "is_remote": True,
             },
         )
-        with scoped_env(**gpu_worker_env()):
+        with scoped_env(
+            **gpu_worker_env(torch_profiler=config.torch_profiler_dir is not None)
+        ):
             proc.start()
         procs.append(proc)
     logger.info("TP ranks %d-%d started for the engine at %s", start, ranks[-1], ip)
