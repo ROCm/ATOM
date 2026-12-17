@@ -2956,9 +2956,12 @@ class BlockManager:
         `late_anchor_tokens` (`DraftWindow.late_anchor_tokens`).
 
         Decided per prompt, not per chunk: the whole tail past the anchor must
-        fit the bound, because under PP the next chunk may write the slot
-        before this one retires and files the image. The forward must also
-        start at or before the anchor, so the slot holds the rows below it.
+        fit the bound. Without the cut at the anchor, the forward that runs
+        past it may end anywhere up to the prompt's end (its chunk follows
+        the step budget), and the image is copied right after that forward,
+        so the rows it wrote past the anchor must not have overwritten the
+        ones a resume reads. The forward must also start at or before the
+        anchor, so the slot holds the rows below it.
         A prompt with a checkpoint of its own anywhere past the anchor (the
         interval grid or a demand point, up to and at its end) keeps the cut at
         the anchor: that checkpoint would supersede the late one, and an
