@@ -771,9 +771,9 @@ class TestPushThreadUnderPP:
             ),
             state_transfer_slots=0,
         )
-        envs = types.SimpleNamespace(ATOM_MORIIO_WRITE_THREAD=flag)
         with (
-            mock.patch.object(stack.conn, "envs", envs),
+            # The one flag, not a stand-in module: `__init__` reads others.
+            mock.patch.object(stack.conn.envs, "ATOM_MORIIO_WRITE_THREAD", flag),
             mock.patch.object(stack.conn, "get_open_port", lambda: 1),
             mock.patch.object(stack.conn, "get_ip", lambda: "10.0.0.1"),
         ):

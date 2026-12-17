@@ -324,10 +324,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MORIIO_WRITE_TIMEOUT_S": lambda: float(
         os.getenv("ATOM_MORIIO_WRITE_TIMEOUT_S", "600")
     ),
-    # MoRIIO P/D write mode, prefill side: how long a finished prefill's KV
-    # (and its per-request state slot) waits for a decode to ask for its push.
-    # A later ask is refused, and the prefill releases the source once no push
-    # it allowed can still read it.
+    # MoRIIO P/D, prefill side, whatever its own mode (each decode picks its
+    # mode): how long a finished prefill's KV (and its per-request state slot)
+    # waits for its decode to take it. A later push request is refused, a read
+    # starts no later than the deadline the handoff names, and the prefill
+    # releases the source a write timeout plus ATOM_PD_FAILED_WRITE_HOLD_S
+    # later. Bounds only the wait for the first ask: under PP, or when one
+    # prefill rank feeds several decode ranks, a decode that dies between
+    # asking and releasing still holds the source until the prefill restarts.
     # Unset = MoRIIOConstants.ABORT_REQUEST_TIMEOUT (3600); 0 = wait forever.
     "ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S": lambda: _optional_finite_float_env(
         "ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S", allow_zero=True

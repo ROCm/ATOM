@@ -135,6 +135,18 @@ def publish_idle_state_work(scheduler) -> None:
     scheduler._publish_state_stores()
 
 
+def builds_idle_connector_metadata(connector) -> bool:
+    """Whether the idle drain builds and dispatches ``connector``'s metadata:
+    an offload tier's or a P/D producer's always; any other's while it holds
+    something only a build hands to the workers (`has_pending_work`: a P/D
+    consumer's releases of receives it ended unallocated), which a rank that
+    runs no further step would otherwise never send."""
+    if connector.is_offload or getattr(connector, "is_producer", False):
+        return True
+    pending = getattr(connector, "has_pending_work", None)
+    return callable(pending) and bool(pending())
+
+
 class EngineCore:
     # This process's name, for the title and every GC log line. A class
     # attribute because it is per-process state and each engine is spawned into
@@ -1045,9 +1057,7 @@ class EngineCore:
         if not self.kv_transfer_enabled:
             return
         connector = getattr(self.scheduler, "kv_connector", None)
-        if connector is None or not (
-            connector.is_offload or getattr(connector, "is_producer", False)
-        ):
+        if connector is None or not builds_idle_connector_metadata(connector):
             return
         # `dispatch_new=False` on the shutdown drain: publishing new state
         # loads/stores there hands the connector work whose bytes nothing will

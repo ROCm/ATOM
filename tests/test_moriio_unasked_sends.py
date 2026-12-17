@@ -18,6 +18,13 @@ the producer, and with every state slot held the producer admits nothing.
   every rank refuses an ask later than ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S
   after its prefill, and the source goes back a drain later, through the
   scheduler's ordinary send completion, blocks and state slot.
+- Either mode: each decode picks its own, so a prefill keeps the wait in
+  either; a decode in read mode starts no read past the deadline the handoff
+  names, and its done-notify ends the wait.
+- A request the prefill ends without a handoff (an abort after its final
+  forward) is withdrawn from the wait rather than released an hour later.
+- A decode rank that runs no further step after an abort still sends the
+  release: the idle drain builds and dispatches it.
 - A push asked for in time is served and released as before.
 
 CPU only: the write path of `test_moriio_connector.py` on the aiter stand-ins,
@@ -26,7 +33,9 @@ and the real schedulers.
 
 from __future__ import annotations
 
+import inspect
 import logging
+import queue
 import threading
 import types
 from contextlib import contextmanager
@@ -36,13 +45,17 @@ from unittest import mock
 import msgpack
 import pytest
 import torch
-from aiter_stub import atom_under_stubs
+from aiter_stub import atom_under_stubs, stubbed_aiter
 from conftest import MockConfig
 
 from atom.kv_transfer.disaggregation.types import ConnectorMetadata, KVConnectorOutput
+from atom.model_engine.prefill_delayer import PrefillDecision
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Sequence
 from atom.sampling_params import SamplingParams
+
+with stubbed_aiter():
+    from atom.model_engine import engine_core, pp_engine_core
 
 TIMEOUT_S = 30.0
 DRAIN_S = 5.0
@@ -141,7 +154,39 @@ def ask(conn, write_path, transfer_id=9, **extra):
     conn._service_write_requests()
 
 
-def moriio_scheduler(moriio, role, *, pp_size=1):
+class _Stop(Exception):
+    """Ends `listen`'s run of the handshake listener."""
+
+
+def listen(moriio, conn, frames):
+    """Run the producer's handshake listener over ``frames``, as it receives
+    them from its peers."""
+    pending = list(frames)
+
+    class Socket:
+        def recv_multipart(self):
+            if not pending:
+                raise _Stop
+            return pending.pop(0)
+
+        def send_multipart(self, parts):
+            raise AssertionError("no reply is due")
+
+    @contextmanager
+    def socket(_type, _path):
+        yield Socket()
+
+    metadata = moriio.MoRIIOAgentMetadata(engine_id="p", agent_metadata=b"a")
+    with mock.patch.object(moriio, "_zmq_ctx", socket), pytest.raises(_Stop):
+        conn._handshake_listener(metadata, threading.Event(), 0, 1, 0, {})
+
+
+def done_notify(moriio, transfer_id):
+    """A consumer's done-notify: its reads finished, or it never took them."""
+    return [b"peer", moriio.MoRIIOConstants.POP_DONE_RECV, str(transfer_id).encode()]
+
+
+def moriio_scheduler(moriio, role, *, pp_size=1, slots=0):
     """The real scheduler half, from the config fields it reads."""
     config = types.SimpleNamespace(
         kv_transfer_config={
@@ -158,7 +203,7 @@ def moriio_scheduler(moriio, role, *, pp_size=1):
         ),
         kv_cache_block_size=4,
         decode_context_parallel_size=1,
-        state_transfer_slots=0,
+        state_transfer_slots=slots,
         speculative_config=None,
     )
     return moriio.MoRIIOConnectorScheduler(config)
@@ -271,34 +316,38 @@ class TestUnaskedSends:
 
 
 class TestConfiguration:
-    def test_by_default_a_write_producer_waits_an_hour(self, moriio, monkeypatch):
+    def test_by_default_a_producer_waits_an_hour(self, moriio, monkeypatch):
+        """In either of its own modes: each decode picks its own."""
         monkeypatch.delenv("ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S", raising=False)
-        sends = moriio._UnaskedSends.for_producer("write", drain_s=660.0)
+        sends = moriio._UnaskedSends.for_producer(drain_s=660.0)
         assert moriio.MoRIIOConstants.ABORT_REQUEST_TIMEOUT == 3600
         assert (sends.timeout_s, sends.drain_s) == (3600.0, 660.0)
-
-    def test_read_mode_keeps_none(self, moriio, monkeypatch):
-        """A consumer's reads never ask, so a timeout would free a source a
-        read may still be reading."""
-        monkeypatch.delenv("ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S", raising=False)
-        assert moriio._UnaskedSends.for_producer("read", drain_s=660.0) is None
 
     @pytest.mark.parametrize("value, timeout_s", [("0", None), ("12.5", 12.5)])
     def test_the_env_overrides_it_and_0_turns_it_off(
         self, moriio, monkeypatch, value, timeout_s
     ):
         monkeypatch.setenv("ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S", value)
-        sends = moriio._UnaskedSends.for_producer("write", drain_s=1.0)
+        sends = moriio._UnaskedSends.for_producer(drain_s=1.0)
         assert (sends and sends.timeout_s) == timeout_s
 
     @pytest.mark.parametrize("value", ["-1", "soon", "inf"])
     def test_a_bad_value_is_refused(self, moriio, monkeypatch, value):
         monkeypatch.setenv("ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S", value)
         with pytest.raises(ValueError, match="ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S"):
-            moriio._UnaskedSends.for_producer("write", drain_s=1.0)
+            moriio._UnaskedSends.for_producer(drain_s=1.0)
 
     def test_a_connector_built_without_init_keeps_every_source(self, moriio):
         assert moriio.MoRIIOConnector._unasked_sends is None
+
+    def test_init_keeps_the_wait_on_every_producer(self, moriio):
+        """Pinned at the source: `__init__` needs the GPU groups to run. The
+        producer's own moriio_mode does not decide, its decodes' do."""
+        source = inspect.getsource(moriio.MoRIIOConnector.__init__)
+        call = source.index("_UnaskedSends.for_producer(")
+        guard = source[source.rindex("if ", 0, call) : call]
+        assert guard.split(":")[0].strip() == "if self.is_producer"
+        assert "transfer_mode" not in source[call : source.index(")", call)]
 
 
 # ---------------------------------------------------------------------------
@@ -453,42 +502,24 @@ class TestProducer:
         assert [r["ok"] for r in reports(conn)] == [False]
         assert conn.done_sending == set()
 
-    def test_the_listener_forgets_a_released_transfer(self, moriio, write_path):
-        """POP_DONE_RECV (a consumer at equal TP without PP) and RELEASE, as the
-        handshake listener receives them."""
-
-        class Stop(Exception):
-            pass
-
+    @pytest.mark.parametrize("own_mode", ["write", "read"])
+    def test_the_listener_forgets_a_released_transfer(
+        self, moriio, write_path, own_mode
+    ):
+        """A done-notify (a consumer at equal TP without PP: a read that
+        finished, or one never taken) and a RELEASE, as the handshake listener
+        receives them, in either of the producer's own modes."""
         clock = Clock()
         conn = producer(moriio, write_path)
+        conn.transfer_mode = own_mode
+        release = {"transfer_id": 10, "consumers": 1, "decode_tp_rank": 0}
         frames = [
-            [b"peer", moriio.MoRIIOConstants.POP_DONE_RECV, b"9"],
-            [
-                b"peer",
-                moriio.MoRIIOConstants.RELEASE,
-                msgpack.dumps({"transfer_id": 10, "consumers": 1, "decode_tp_rank": 0}),
-            ],
+            done_notify(moriio, 9),
+            [b"peer", moriio.MoRIIOConstants.RELEASE, msgpack.dumps(release)],
         ]
-
-        class Socket:
-            def recv_multipart(self):
-                if not frames:
-                    raise Stop
-                return frames.pop(0)
-
-            def send_multipart(self, parts):
-                raise AssertionError("no reply is due")
-
-        @contextmanager
-        def socket(_type, _path):
-            yield Socket()
-
-        metadata = moriio.MoRIIOAgentMetadata(engine_id="p", agent_metadata=b"a")
-        with at(moriio, clock), mock.patch.object(moriio, "_zmq_ctx", socket):
+        with at(moriio, clock):
             conn.record_kv_cache_ready([9, 10])
-            with pytest.raises(Stop):
-                conn._handshake_listener(metadata, threading.Event(), 0, 1, 0, {})
+            listen(moriio, conn, frames)
             assert conn.done_sending == {9, 10}
             conn.done_sending.clear()
             ask(conn, write_path, transfer_id=9)
@@ -755,3 +786,332 @@ class TestEndToEnd:
             KVConnectorOutput(finished_sending={seq.id})
         )
         assert nxt.block_table and nxt.id in prefill.deferred_free_blocks
+
+
+# ---------------------------------------------------------------------------
+# Either mode: each decode picks the mode its requests move in
+# ---------------------------------------------------------------------------
+
+
+def read_rank(write_path, *, tp=(1, 0)):
+    """A decode rank in read mode whose reads are recorded, not posted."""
+    conn = decode_rank(write_path, tp=tp)
+    conn.transfer_mode = "read"
+    conn.reads = []
+    conn._read_blocks = lambda **read: conn.reads.append(read["request_id"])
+    return conn
+
+
+def read_meta(req_id="d1", **params):
+    """A receive from a prefill without PP, at TP1 like the reading rank."""
+    return ConnectorMetadata._build_req_meta(
+        req_id, [5], remote_params(9, pp_size=1, tp_size=1, **params)
+    )
+
+
+def ended_prefill(**attrs):
+    """A finished request as the prefill's scheduler connector sees it."""
+    seq = TestDecodeScheduler.seq()
+    seq.output_tokens = [42]
+    seq.__dict__.update(attrs)
+    return seq
+
+
+class TestEitherMode:
+    def test_a_prefill_at_the_default_read_mode_keeps_the_wait(
+        self, moriio, write_path, monkeypatch
+    ):
+        """It still serves a write-mode decode's pushes, so it bounds them and
+        releases a source no decode took. Built as `__init__` builds it."""
+        monkeypatch.setenv("ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S", str(TIMEOUT_S))
+        clock = Clock()
+        conn = producer(moriio, write_path)
+        conn.transfer_mode = "read"
+        conn._unasked_sends = moriio._UnaskedSends.for_producer(drain_s=DRAIN_S)
+        with at(moriio, clock):
+            conn.record_kv_cache_ready([9])
+            clock.now += TIMEOUT_S + 1
+            ask(conn, write_path)
+            clock.now += DRAIN_S
+            out = conn.get_finished()
+        assert out.finished_sending == {9}
+        assert conn.pushed == []
+        assert reports(conn) == [{"decode_req_id": "d1", "ok": False}]
+
+    def test_the_handoff_names_when_the_source_goes(self, moriio, monkeypatch):
+        monkeypatch.setenv("ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S", str(TIMEOUT_S))
+        monkeypatch.setenv("ATOM_HOST_IP", P_HOST)
+        prefill = moriio_scheduler(moriio, "kv_producer")
+        seq = ended_prefill(leave_reason="max_tokens")
+        with mock.patch.object(moriio, "time", Clock(5000.0)):
+            prefill.request_finished(seq)
+        handoff = seq.kv_transfer_params_output
+        assert handoff["source_deadline"] == 5000.0 + TIMEOUT_S
+        meta = ConnectorMetadata._build_req_meta(7, [5], relayed(handoff))
+        assert meta.source_deadline == handoff["source_deadline"]
+
+    def test_without_a_timeout_none_is_named_and_reads_go_as_before(
+        self, moriio, write_path, monkeypatch
+    ):
+        monkeypatch.setenv("ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S", "0")
+        monkeypatch.setenv("ATOM_HOST_IP", P_HOST)
+        prefill = moriio_scheduler(moriio, "kv_producer")
+        seq = ended_prefill(leave_reason="max_tokens")
+        prefill.request_finished(seq)
+        assert "source_deadline" not in seq.kv_transfer_params_output
+        rank = read_rank(write_path)
+        with mock.patch.object(moriio, "time", Clock(1e12)):
+            rank._issue_read_for_req("d1", read_meta())
+        assert rank.reads == ["d1"] and not rank._failed_before_read
+
+    def test_a_decode_reads_only_before_the_deadline(self, moriio, write_path):
+        rank = read_rank(write_path)
+        clock = Clock(1000.0)
+        with mock.patch.object(moriio, "time", clock):
+            rank._issue_read_for_req("d1", read_meta("d1", source_deadline=1000.0))
+            clock.now += 1
+            rank._issue_read_for_req("d2", read_meta("d2", source_deadline=1000.0))
+            rank._issue_read_for_req("d3", read_meta("d3", source_deadline="soon"))
+        assert rank.reads == ["d1"]
+        # Failed before reading, and the prefill told, so it releases at once.
+        assert rank._failed_before_read == {"d2", "d3"}
+        port = P_PORT + moriio.side_channel_port_offset(0, 0, 1, 0, 1, 1)
+        assert rank.notified == [(9, P_HOST, port)] * 2
+
+    def test_a_read_mode_pair_never_reads_a_source_past_its_deadline(
+        self, moriio, write_path, monkeypatch
+    ):
+        """End to end with the real prefill scheduler and its one state slot:
+        the receive waits on the decode past the deadline its handoff names, is
+        refused before any read, and its done-notify gives the prefill its
+        blocks and slot back."""
+        monkeypatch.setenv("ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S", str(TIMEOUT_S))
+        monkeypatch.setenv("ATOM_HOST_IP", P_HOST)
+        sched = Scheduler(
+            MockConfig(pool_entries={"state": 1}, pool_entries_per_req={"state": 1})
+        )
+        sched.kv_connector = moriio_scheduler(moriio, "kv_producer")
+        clock = Clock()
+        p_rank = producer(moriio, write_path)
+        p_rank.transfer_mode = "read"
+        with at(moriio, clock):
+            seq = prefilled(sched)
+            p_rank.record_kv_cache_ready([seq.id])
+        handoff = relayed(seq.kv_transfer_params_output)
+        meta = ConnectorMetadata._build_req_meta("d1", [5], handoff)
+        rank = read_rank(write_path)
+        with at(moriio, clock):
+            clock.now += TIMEOUT_S + 1
+            rank._issue_read_for_req("d1", meta)
+            [(transfer_id, _host, _port)] = rank.notified
+            listen(moriio, p_rank, [done_notify(moriio, transfer_id)])
+            out = p_rank.get_finished()
+        assert rank.reads == []
+        assert out.finished_sending == {seq.id}
+        sched._update_from_kv_xfer_finished(out)
+        assert not seq.block_table and admits_another(sched)
+
+
+# ---------------------------------------------------------------------------
+# A request the prefill ends without a handoff is withdrawn from the wait
+# ---------------------------------------------------------------------------
+
+
+class TestWithdrawnSends:
+    def test_an_abort_after_the_final_forward_leaves_no_wait(
+        self, moriio, write_path, prefill, caplog
+    ):
+        """Its workers started the wait when the final chunk's forward ended;
+        the abort takes no send claim and frees the blocks, and every stage
+        learns it with the head's next metadata: nothing is released an hour
+        later, nothing logged, and an ask for it is refused."""
+        clock = Clock()
+        seq = Sequence(
+            [1, 2, 3, 4],
+            4,
+            sampling_params=SamplingParams(max_tokens=1),
+            has_per_req_cache=True,
+        )
+        prefill.add(seq)
+        prefill.schedule()
+        stages = [producer(moriio, write_path, stage=s) for s in (0, 1)]
+        with at(moriio, clock):
+            for conn in stages:
+                conn.record_kv_cache_ready([seq.id])
+        assert prefill.abort_request(seq.id)
+        prefill.postprocess(list(prefill.running), output(seq.id, [10]))
+        assert seq.leave_reason == "aborted"
+        assert seq.kv_transfer_params_output is None
+        assert seq.id not in prefill.deferred_free_blocks
+        connector = prefill.kv_connector
+        assert connector.has_pending_work()
+        meta = connector.build_connector_meta()
+        assert meta.has_work() and meta.withdrawn_sends == {seq.id}
+        assert not connector.has_pending_work()
+        with at(moriio, clock), caplog.at_level(logging.WARNING, logger="atom"):
+            for conn in stages:
+                conn.start_load_kv(meta)
+            clock.now += TIMEOUT_S + DRAIN_S + 1
+            outs = [conn.get_finished() for conn in stages]
+            ask(stages[0], write_path, seq.id, decode_tp_size=1, decode_tp_rank=0)
+        assert [out.finished_sending for out in outs] == [set(), set()]
+        assert "not taken by a decode" not in caplog.text
+        assert stages[0].pushed == []
+        assert reports(stages[0]) == [
+            {"decode_req_id": "d1", "ok": False, "pp_rank": 0}
+        ]
+
+    def test_without_a_timeout_nothing_is_withdrawn(self, moriio, monkeypatch):
+        monkeypatch.setenv("ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S", "0")
+        monkeypatch.setenv("ATOM_HOST_IP", P_HOST)
+        prefill = moriio_scheduler(moriio, "kv_producer")
+        prefill.request_finished(ended_prefill(leave_reason="aborted"))
+        assert not prefill.has_pending_work()
+        assert not prefill.build_connector_meta().has_work()
+
+    def test_a_prefill_with_transfer_slots_hands_them_over_too(
+        self, moriio, monkeypatch
+    ):
+        monkeypatch.setenv("ATOM_HOST_IP", P_HOST)
+        prefill = moriio_scheduler(moriio, "kv_producer", slots=8)
+        prefill.request_finished(ended_prefill(leave_reason="aborted"))
+        meta = prefill.build_connector_meta()
+        assert meta.withdrawn_sends == {7} and not meta.state_stages
+
+
+# ---------------------------------------------------------------------------
+# A decode rank that runs no further step still sends its releases
+# ---------------------------------------------------------------------------
+
+
+GROUP_TICK = PrefillDecision(allow=True, prefillable_ranks=1)
+
+
+class _PeerPrefills:
+    """A DP>1 prefill delayer (never local) whose group decision is fixed: a
+    peer prefills this tick, so a rank with no prefill of its own keeps it
+    company and its pass returns before building any metadata."""
+
+    is_local = False
+    max_queue_ms = None
+    ttft_max_ticks = 10
+    rank_prefill_costs = ()
+
+    def __init__(self, decision):
+        self.decision = decision
+
+    def protects_decode(self, running_decode_batch):
+        return False
+
+    def should_allow_prefill(self, **kwargs):
+        return self.decision
+
+    def notify_idle(self):
+        pass
+
+    def notify_prefill_executed(self, *args, **kwargs):
+        pass
+
+
+def grouped_decode(moriio, monkeypatch):
+    """A decode DP rank with prefill token graphs, on a group prefill tick,
+    holding the release of a receive aborted while it waited."""
+    monkeypatch.setenv("ATOM_HOST_IP", "10.0.0.2")
+    sched = Scheduler(MockConfig(num_kvcache_blocks=100), prefill_token_graphs=True)
+    sched.kv_connector = moriio_scheduler(moriio, "kv_consumer")
+    sched.set_prefill_delayer(_PeerPrefills(GROUP_TICK))
+    d_seq = Sequence(list(range(8)), 4, kv_transfer_params=remote_params())
+    sched.add(d_seq)
+    assert sched.abort_request(d_seq.id)
+    return sched, d_seq
+
+
+def worker_rpcs(owner):
+    """Worker RPCs recorded on ``owner.sent``, none run."""
+    owner.sent = []
+
+    class Runner:
+        def call_func(self, name, *args, **kwargs):
+            owner.sent.append((name, args))
+
+        def call_func_with_aggregation(self, name, *args, **kwargs):
+            return KVConnectorOutput()
+
+    return Runner()
+
+
+def dp_engine(sched):
+    """A bare decode `DPEngineCoreProc` over ``sched``."""
+    eng = object.__new__(engine_core.DPEngineCoreProc)
+    eng.__dict__.update(
+        kv_transfer_enabled=True,
+        _wake_event=threading.Event(),
+        step_hooks=(),
+        scheduler=sched,
+        output_queue=queue.Queue(),
+        _release_attention_requests=False,
+        _next_idle_kv_drain=0.0,
+        _last_requested_pool_progress=0,
+        _is_rl_weights_offloaded=False,
+        label="d-rank0",
+    )
+    eng.runner_mgr = worker_rpcs(eng)
+    return eng
+
+
+def dispatched(owner):
+    return [
+        args[0] for name, args in owner.sent if name == "process_kvconnector_output"
+    ]
+
+
+class TestIdleDispatch:
+    def test_a_release_a_group_tick_left_unbuilt_is_dispatched(
+        self, moriio, monkeypatch
+    ):
+        sched, d_seq = grouped_decode(moriio, monkeypatch)
+        eng = dp_engine(sched)
+        assert eng.has_pending_kv_work()
+        # The pass returns None, and the step drains the connector instead.
+        assert eng._process_engine_step_inner() is False
+        [meta] = dispatched(eng)
+        assert set(meta.reqs_to_release) == {d_seq.id}
+        assert not eng.has_pending_kv_work()
+
+    def test_a_rank_gone_idle_still_sends_it(self, moriio, monkeypatch):
+        sched, d_seq = grouped_decode(moriio, monkeypatch)
+        assert sched.schedule() is None
+        assert sched.take_rejected() == [d_seq]
+        assert sched.is_finished() and sched.schedule() is None
+        eng = dp_engine(sched)
+        # So the busy loop drains rather than waiting for input.
+        assert eng.has_pending_kv_work()
+        eng._advance_idle_kv_transfer()
+        [meta] = dispatched(eng)
+        assert set(meta.reqs_to_release) == {d_seq.id}
+        assert not eng.has_pending_kv_work()
+
+    def test_a_pp_head_fans_it_out_to_every_stage(self, moriio, monkeypatch):
+        sched, d_seq = grouped_decode(moriio, monkeypatch)
+        assert sched.schedule() is None
+        sched.take_rejected()
+        head = object.__new__(pp_engine_core.PPEngineCoreProc)
+        head.kv_transfer_enabled = True
+        head.scheduler = sched
+        head.runner_mgr = worker_rpcs(head)
+        shipped = []
+        head.pp_transport = types.SimpleNamespace(send_metadata=shipped.append)
+        head._dispatch_idle_offload_work()
+        [meta] = dispatched(head)
+        [batch] = shipped
+        assert batch.connector_meta_output is meta
+        assert set(meta.reqs_to_release) == {d_seq.id}
+
+    def test_which_connectors_the_idle_drain_builds_for(self):
+        builds = engine_core.builds_idle_connector_metadata
+        connector = partial(types.SimpleNamespace, is_offload=False, is_producer=False)
+        assert builds(connector(is_offload=True))
+        assert builds(connector(is_producer=True))
+        assert not builds(connector())
+        assert builds(connector(has_pending_work=lambda: True))
+        assert not builds(connector(has_pending_work=lambda: False))
