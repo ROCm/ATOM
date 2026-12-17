@@ -160,7 +160,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: |
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install "torch<2.16" --index-url https://download.pytorch.org/whl/cpu
           pip install "ray[default]>=2.9" "omegaconf>=2.3,<2.4" datasets accelerate \
             safetensors "transformers==5.16.1" triton pyzmq pytest \
             "math_verify[antlr4_9_3]==0.9.0" \
@@ -186,7 +186,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: |
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install "torch<2.16" --index-url https://download.pytorch.org/whl/cpu
           pip install pytest pyyaml numpy
           SETUPTOOLS_SCM_PRETEND_VERSION_FOR_ATOM=0.0.0+lumen.ci pip install --no-deps -e .
           pip install --no-deps -e atomrl

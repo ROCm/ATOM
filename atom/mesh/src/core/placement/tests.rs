@@ -3167,7 +3167,7 @@ mod i_route_metrics {
     fn policy(name: &str) -> Arc<dyn LoadBalancingPolicy> {
         match name {
             "least_load" => Arc::new(LeastLoadPolicy::default()),
-            _ => PolicyFactory::create_by_name(name).unwrap(),
+            _ => PolicyFactory::create_by_name(name, &Default::default()).unwrap(),
         }
     }
 
