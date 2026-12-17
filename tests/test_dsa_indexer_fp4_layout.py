@@ -330,3 +330,20 @@ def test_prefill_index_cache_takes_the_fused_staging_only_where_it_applies(
         layout,
     )
     assert calls == ["fused" if fused else "reference"]
+
+
+@pytest.mark.parametrize(
+    "flag, layout, want",
+    [("1", "mfma", True), ("0", "mfma", False), ("1", "preshuffle", False)],
+)
+def test_fp4_stage_takes_the_switch_and_the_mfma_layout(
+    monkeypatch, flag, layout, want
+):
+    """The builder's gate (`fp4_stage.enabled`), on the CPU job too: the
+    compile-only test of it runs only where the GPU workflow does."""
+    from aiter_stub import atom_under_stubs
+
+    with atom_under_stubs() as load:
+        fp4_stage = load("atom.model_ops.indexer.fp4_stage")
+    monkeypatch.setenv("ATOM_DCP_FP4_INDEX_STAGE_FUSED", flag)
+    assert fp4_stage.enabled(layout) is want
