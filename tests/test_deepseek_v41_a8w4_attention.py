@@ -3,10 +3,9 @@
 
 import ast
 import functools
-import sys
 from dataclasses import replace
 from pathlib import Path
-from types import MethodType, ModuleType, SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -50,7 +49,6 @@ def api():
         ],
         {
             "functools": functools,
-            "envs": SimpleNamespace(ATOM_DSV41_A8W4_ATTN="auto"),
             "get_mla_sparse_prefill_v41_backend": Mock(return_value="opus"),
             "mla_sparse_prefill_v41": Mock(side_effect=lambda *a, **kw: kw["out"]),
         },
@@ -90,12 +88,6 @@ def test_support_query_uses_current_shape_and_intended_dtypes(api, backend, rows
     )
 
 
-def test_off_needs_no_device_probe(api):
-    api["envs"].ATOM_DSV41_A8W4_ATTN = "off"
-    assert api["supports_a8w4_attention"](object(), 512**-0.5) is False
-    api["get_mla_sparse_prefill_v41_backend"].assert_not_called()
-
-
 def test_query_errors_are_not_silently_treated_as_fallback(api):
     api["get_mla_sparse_prefill_v41_backend"].side_effect = ValueError("bad metadata")
     query = SimpleNamespace(shape=torch.Size((1, 2, 64, 512)), device="cuda")
@@ -115,6 +107,7 @@ def test_fused_attention_probes_raw_bf16_q(api):
     assert api["supports_fused_a8w4_attention"](
         query.device, (2, 64, 512), 512**-0.5, rope
     )
+    probe.assert_called_once()
     assert probe.call_args.args == (query.device, (2, 64, 512))
     assert probe.call_args.kwargs["q_dtype"] == torch.bfloat16
     assert probe.call_args.kwargs["rope_dim"] == 64
@@ -140,16 +133,16 @@ def test_fused_probe_reuses_identical_metadata_but_rechecks_row_limit(api):
     scale = 512**-0.5
     assert supports(device, (65535, 64, 512), scale, rope)
     assert supports(device, (65535, 64, 512), scale, rope)
+    assert probe.call_count == 1
+    assert not supports(device, (65536, 64, 512), scale, rope)
+    assert not supports(device, (65536, 64, 512), scale, rope)
     assert probe.call_count == 2
-    assert not supports(device, (65536, 64, 512), scale, rope)
-    assert not supports(device, (65536, 64, 512), scale, rope)
-    assert probe.call_count == 3
     rope.cos_cache = rope.cos_cache.float()
     assert not supports(device, (65535, 64, 512), scale, rope)
-    assert probe.call_count == 5
+    assert probe.call_count == 3
     rope.cos_cache = rope.cos_cache.bfloat16()
     assert supports(device, (65535, 64, 512), scale, rope)
-    assert probe.call_count == 5
+    assert probe.call_count == 3
 
 
 @pytest.mark.parametrize(
@@ -179,7 +172,9 @@ def test_attention_binds_fused_a8w4_flags_at_construction(
         patch.setattr(layernorm, "get_tensor_model_parallel_world_size", lambda: 1)
         patch.setattr(attention, "fused_attention_available", lambda *args: True)
         probe = Mock(return_value=True)
+        opus_probe = Mock(return_value=True)
         patch.setattr(attention, "supports_fused_a8w4_attention", probe)
+        patch.setattr(attention, "supports_a8w4_attention", opus_probe)
         config = SimpleNamespace(
             head_dim=512,
             o_lora_rank=32,
@@ -202,80 +197,15 @@ def test_attention_binds_fused_a8w4_flags_at_construction(
         cache = SimpleNamespace(packed=True, window_fp8=True)
         rope = object()
         assert layer._a8w4_fusions(hidden, cache, rope, None) == expected
+        assert layer._use_a8w4_attention(hidden, cache) is expected[0]
         if expected[0]:
             probe.assert_called_once_with(
                 hidden.device, (2, 64, 512), layer.softmax_scale, rope
             )
+            opus_probe.assert_called_once_with(hidden, layer.softmax_scale)
         else:
             probe.assert_not_called()
-
-
-def test_non_asm_a8w4_keeps_working_with_the_legacy_probe_signature(api):
-    def legacy_backend(
-        device,
-        q_shape,
-        *,
-        unified_kv_dtype,
-        softmax_scale,
-        q_dtype,
-        q_scale_dtype,
-        unified_kv_scale_dtype,
-        kv_dtype,
-        kv_scale_dtype,
-        layout,
-    ):
-        return "opus" if q_dtype == torch.float8_e4m3fn else None
-
-    probe = api["get_mla_sparse_prefill_v41_backend"]
-    probe.side_effect = legacy_backend
-    query = SimpleNamespace(
-        shape=torch.Size((1, 4, 64, 512)), device=torch.device("cuda:0")
-    )
-    rope = SimpleNamespace(
-        rope_dim=64,
-        cos_cache=torch.empty((0, 32), dtype=torch.bfloat16),
-        sin_cache=torch.empty((0, 32), dtype=torch.bfloat16),
-    )
-    scale = 512**-0.5
-    assert not api["supports_fused_a8w4_attention"](
-        query.device, (4, 64, 512), scale, rope
-    )
-    assert api["supports_a8w4_attention"](query, scale)
-    assert [call.kwargs["q_dtype"] for call in probe.call_args_list] == [
-        torch.bfloat16,
-        torch.float8_e4m3fn,
-    ]
-
-
-def test_legacy_aiter_imports_succeed_until_fused_entry_is_requested(monkeypatch):
-    path = ROOT / (OPS + "fp8_attention.py")
-    module_name = "aiter.ops.mla_sparse_prefill"
-    legacy = ModuleType(module_name)
-    legacy.get_mla_sparse_prefill_v41_backend = Mock()
-    legacy.mla_sparse_prefill_v41 = Mock()
-    monkeypatch.setitem(sys.modules, module_name, legacy)
-
-    imports = [
-        node
-        for node in ast.parse(path.read_text()).body
-        if isinstance(node, ast.ImportFrom) and node.module == module_name
-    ]
-    scope = {}
-    exec(  # noqa: S102 - the real module-level AITER imports without the GPU stack.
-        compile(ast.Module(body=imports, type_ignores=[]), str(path), "exec"),
-        scope,
-    )
-    assert scope["mla_sparse_prefill_v41"] is legacy.mla_sparse_prefill_v41
-    entry = functions(
-        OPS + "fp8_attention.py",
-        ["_fused_a8w4_entry"],
-        {"functools": functools},
-        keep_decorators=True,
-    )["_fused_a8w4_entry"]
-    with pytest.raises(ImportError, match="mla_sparse_prefill_v41_fused"):
-        entry()
-    legacy.mla_sparse_prefill_v41_fused = Mock()
-    assert entry() is legacy.mla_sparse_prefill_v41_fused
+            opus_probe.assert_not_called()
 
 
 @pytest.mark.parametrize("rows,splits", [(0, None), (5, 1), (5, 4)])
@@ -340,7 +270,9 @@ def test_only_packed_cache_queries_a8w4_support(supported, packed):
     )
     query = object()
     assert scope["_use_a8w4_attention"](
-        SimpleNamespace(softmax_scale=512**-0.5), query, SimpleNamespace(packed=packed)
+        SimpleNamespace(_a8w4_on=True, softmax_scale=512**-0.5),
+        query,
+        SimpleNamespace(packed=packed),
     ) is (packed and supported)
     if packed:
         probe.assert_called_once_with(query, 512**-0.5)
@@ -365,10 +297,7 @@ def test_support_is_requeried_before_each_q_producer(api, bounded):
             "_prepare_attention_live",
             "_attention_inputs",
         ],
-        {
-            "supports_a8w4_attention": api["supports_a8w4_attention"],
-            "envs": api["envs"],
-        },
+        {"supports_a8w4_attention": api["supports_a8w4_attention"]},
         class_name="Attention",
     )
     q8 = object()
@@ -384,7 +313,9 @@ def test_support_is_requeried_before_each_q_producer(api, bounded):
         rope_quant_window=Mock(return_value=(object(), object())),
         rotate_query=Mock(),
     )
-    owner = SimpleNamespace(softmax_scale=512**-0.5, spec=SimpleNamespace(layer_id=0))
+    owner = SimpleNamespace(
+        _a8w4_on=True, softmax_scale=512**-0.5, spec=SimpleNamespace(layer_id=0)
+    )
     for name in ("_use_a8w4_attention", "_prepare_attention_live", "_attention_inputs"):
         setattr(owner, name, MethodType(scope[name], owner))
     queries = SimpleNamespace(positions=object()) if bounded else None
@@ -430,7 +361,6 @@ def test_native_and_plugin_use_same_sources_and_commit_order(
         return kwargs["out"].fill_(3)
 
     scope = {
-        "envs": SimpleNamespace(ATOM_DSV41_A8W4_ATTN="auto" if a8w4 else "off"),
         "sparse_attn_v41_paged_2src": attend,
         "packed_prefill": attend,
         "packed_decode": lambda *args: attend(*args, out=args[0]),
@@ -500,6 +430,7 @@ def test_native_and_plugin_use_same_sources_and_commit_order(
         compress_stream=None,
         attn_sink=torch.zeros(64),
         softmax_scale=512**-0.5,
+        _a8w4_on=a8w4,
         _fork_compress=Mock(return_value=False),
         project_qkv=Mock(return_value=(None, None)),
         qk_norm=Mock(return_value=(None, None, None)),

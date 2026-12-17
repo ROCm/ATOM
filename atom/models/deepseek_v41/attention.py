@@ -363,7 +363,8 @@ class Attention(nn.Module):
         grouped_quantized_out = (
             self.groups * 8 == self.heads and not self.wo_a.runs_bf16
         )
-        self._fused_a8w4 = grouped_quantized_out and envs.ATOM_DSV41_A8W4_ATTN != "off"
+        self._a8w4_on = envs.ATOM_DSV41_A8W4_ATTN != "off"
+        self._fused_a8w4 = grouped_quantized_out and self._a8w4_on
         fused_norm = grouped_quantized_out and isinstance(
             self.qk_norm, DualRMSNormMXFP8
         )
@@ -563,7 +564,11 @@ class Attention(nn.Module):
 
     def _use_a8w4_attention(self, query, cache):
         """The choice precedes RoPE: Q8 production does not rotate BF16 Q."""
-        return cache.packed and supports_a8w4_attention(query, self.softmax_scale)
+        return (
+            self._a8w4_on
+            and cache.packed
+            and supports_a8w4_attention(query, self.softmax_scale)
+        )
 
     def _fused_output_buffers(self, rows, device):
         """Allocate the MXFP8 planes owned by the caller's captured graph."""
@@ -741,8 +746,7 @@ class Attention(nn.Module):
         replay may change the query rows, so those paths need live preparation.
         """
         if queries is not None or (
-            not step.decode
-            and (cache.kv_fp8 or (cache.packed and envs.ATOM_DSV41_A8W4_ATTN != "off"))
+            not step.decode and (cache.kv_fp8 or (cache.packed and self._a8w4_on))
         ):
             # FP4 auto eligibility can change with live query dimensions.
             # Query inside the live region, never in the captured caller too.

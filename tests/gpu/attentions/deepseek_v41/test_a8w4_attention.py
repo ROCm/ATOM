@@ -219,11 +219,10 @@ def test_a8w4_matches_dequantized_attention(heads, decode, ratio, splits):
 @pytest.mark.parametrize("norm_rope", [False, True], ids=["split-kv", "fused-kv"])
 @pytest.mark.arch("gfx1250")
 def test_fused_a8w4_attention_matches_dequantized_attention(
-    single_rank, monkeypatch, decode, tokens_per_request, norm_rope
+    single_rank, decode, tokens_per_request, norm_rope
 ):
     from atom.models.deepseek_v41.attention import Attention
 
-    monkeypatch.setenv("ATOM_DSV41_A8W4_ATTN", "auto")
     case = make_case(
         64, decode, legacy_only=False, tokens_per_request=tokens_per_request
     )
@@ -243,6 +242,7 @@ def test_fused_a8w4_attention_matches_dequantized_attention(
         spec=case.spec,
         attn_sink=case.sink,
         softmax_scale=512**-0.5,
+        _a8w4_on=True,
         heads=64,
         groups=8,
         head_dim=512,
@@ -475,7 +475,6 @@ def test_native_token_graph_replays_different_request_counts(
 
     fused_a8w4 = backend == "asm"
     a8w4 = backend in ("opus", "asm")
-    monkeypatch.setenv("ATOM_DSV41_A8W4_ATTN", "auto" if a8w4 else "off")
     torch.manual_seed(2989)
     width, ring = 256, 128
     heads = 64 if fused_a8w4 else 16
@@ -571,6 +570,7 @@ def test_native_token_graph_replays_different_request_counts(
         compress_stream=None,
         _use_fused_attention=lambda *a: False,
         _a8w4_fusions=lambda *a: (False, False),
+        _a8w4_on=a8w4,
         _fused_a8w4=fused_a8w4,
         _norm_rope_a8w4=norm_a8w4,
         _fork_compress=lambda *a, **k: False,
