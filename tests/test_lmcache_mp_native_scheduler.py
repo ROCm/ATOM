@@ -1629,9 +1629,12 @@ def test_the_scheduler_says_whether_it_saves_state_images(monkeypatch, role, sav
     assert scheduler.saves_state_images is saves
 
 
-def test_a_page_only_scheduler_saves_no_state_images(monkeypatch):
-    """Bounded replay stores the PAGE KV alone, so the floor stays off."""
+@pytest.mark.parametrize("replay, saves", [(0, True), (_REPLAY, False)])
+def test_the_shell_says_whether_its_tier_saves_state_images(monkeypatch, replay, saves):
+    """Through the scheduler-side shell the engine holds (the base class's
+    default would hide the impl's answer). Bounded replay stores the PAGE KV
+    alone, so the floor stays off."""
     _, connector, _ = engine_scheduler(
-        monkeypatch, adapter=_ReachAdapter(32), state_replay_tokens=_REPLAY
+        monkeypatch, adapter=_ReachAdapter(32), state_replay_tokens=replay
     )
-    assert connector.saves_state_images is False
+    assert connector.saves_state_images is saves
