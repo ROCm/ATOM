@@ -15,6 +15,7 @@ import torch
 from aiter.ops.triton.fusions.fused_kv_cache import q_nope_prestored_supported
 from aiter.ops.triton.utils._triton import arch_info
 
+from atom.distributed.dcp_utils import _runs_on_gfx950
 from atom.model_ops.mla_fused import kup_qpe_static_reason, kup_qpe_step_reason
 from atom.model_ops.rotary_embedding import NoPositionalRotaryEmbedding
 from atom.utils import envs
@@ -291,6 +292,10 @@ def select_decode_q_writer(layer):
         # AITER's op takes a power-of-two rope width of at least 2.
         and layer.qk_rope_head_dim >= 2
         and layer.qk_rope_head_dim & (layer.qk_rope_head_dim - 1) == 0
+        # Where its byte test runs, and where the absorb it needs is enabled
+        # (`MLAAttention._configure_dcp_prefill_routes`); elsewhere the writers
+        # below decide, as before.
+        and _runs_on_gfx950()
     ):
         return NopeQTail()
     fuse = envs.ATOM_MLA_FUSED_KUP_QPE

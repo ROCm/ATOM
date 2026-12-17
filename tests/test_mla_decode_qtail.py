@@ -80,11 +80,14 @@ def _layer(**over):
         ({"kv_cache_dtype": "auto"}, False),
         ("no_bf16_absorb", False),
         ("fp4_bmm", False),
+        ("not_gfx950", False),
     ],
 )
 def test_selected_only_for_a_supported_nope_qrep_layer(
     kernel, monkeypatch, change, selected
 ):
+    arch = "gfx942" if change == "not_gfx950" else "gfx950"
+    monkeypatch.setattr(W, "_runs_on_gfx950", lambda: arch == "gfx950")
     monkeypatch.setenv("ATOM_MLA_KV_SHUFFLED", "0")
     monkeypatch.setenv(
         "ATOM_MLA_ABSORB_BF16", "0" if change == "no_bf16_absorb" else "1"
