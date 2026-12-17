@@ -44,8 +44,9 @@ RUN apt-get update && \
 COPY . /opt/atomrl/ATOM
 
 # Reuse the base image's AITER checkout when it is already at the pinned
-# revision; otherwise move that checkout, with its submodules, to it. Keep the
-# base's Triton when AITER runs its editable install.
+# revision; otherwise move that checkout, with its submodules, to it and drop
+# the kernels the base compiled for the old revision. Keep the base's Triton
+# when AITER runs its editable install.
 RUN set -eux; \
     export AITER_USE_SYSTEM_TRITON=1; \
     current="$(git -C "${AITER_DIR}" rev-parse HEAD 2>/dev/null || true)"; \
@@ -58,6 +59,7 @@ RUN set -eux; \
       git -C "${AITER_DIR}" fetch --depth=1 origin "${AITER_SHA}"; \
       git -C "${AITER_DIR}" checkout --detach "${AITER_SHA}"; \
       git -C "${AITER_DIR}" submodule update --init --recursive; \
+      rm -rf "${AITER_DIR}"/aiter/jit/*.so "${AITER_DIR}"/aiter/jit/build; \
     fi; \
     pip install -r "${AITER_DIR}/requirements.txt"; \
     pip install --no-build-isolation --no-deps -e "${AITER_DIR}"
