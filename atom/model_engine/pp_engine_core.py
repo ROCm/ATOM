@@ -33,6 +33,13 @@ from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
+# The PP head holds a small launch while the pipeline is this deep, the queued
+# prefill is under this many tokens, for at most this long from the first held
+# pass, so small requests share one step instead of each filling a slot.
+_COALESCE_MIN_INFLIGHT = 4
+_COALESCE_TOKENS = 2048
+_COALESCE_MAX_MS = 10.0
+
 # Collect poll timeout when the step made no other progress: bounds both
 # new-request admission latency and busy-spinning while batches are in flight.
 _PP_IDLE_POLL_MS = 1
@@ -47,6 +54,9 @@ def pp_max_inflight(pp_size: int, ipc_boundary: bool = False) -> int:
 class PPEngineCoreProc(EngineCore):
     # Its own stage loops run no step hooks.
     runs_step_hooks = False
+    # A P/D prefill server's head coalesces small launches (set in __init__).
+    _coalesces_small = False
+    _coalesce_since: float | None = None
 
     def __init__(self, config, input_address, output_address):
         pc = config.parallel_config
@@ -68,6 +78,11 @@ class PPEngineCoreProc(EngineCore):
             kv_status_addr=getattr(pc, "pp_kv_status_addr", ""),
         )
         self._in_flight: deque = deque()
+        # Decode and mixed serving never hold (`_holds_small_launch`).
+        self._coalesces_small = self.is_head and self.scheduler._connector_flag(
+            "is_producer"
+        )
+        self._coalesce_since = None
         # Stage load terminals land any time: the head also polls between launches.
         self._stages_push_load_terminals = stages_push_load_terminals(config)
         self._pending_prefix_hash: deque = deque()
@@ -190,9 +205,41 @@ class PPEngineCoreProc(EngineCore):
                 f"{len(self._in_flight)} batch(es) still in the pipeline"
             )
 
+    def _holds_small_launch(self) -> bool:
+        """On a P/D prefill server's head (`_coalesces_small`): hold the next
+        launch while the pipeline is already busy (at least
+        `_COALESCE_MIN_INFLIGHT` batches in flight, so no stage idles for it)
+        and the prefill work queued would make a small step (under
+        `_COALESCE_TOKENS`), for at most `_COALESCE_MAX_MS` from the first held
+        pass, so more requests can join it. Never holds with the pipeline short
+        of that depth, so it engages only where the in-flight cap exceeds it
+        (the IPC stage boundary, or `ATOM_PP_MAX_INFLIGHT`)."""
+        if not self._coalesces_small:
+            return False
+        if len(self._in_flight) < _COALESCE_MIN_INFLIGHT:
+            self._coalesce_since = None
+            return False
+        sched = self.scheduler
+        pending = (
+            sched._waiting_new_token_count() + sched._partial_prefill_remaining_tokens()
+        )
+        if pending == 0 or pending >= _COALESCE_TOKENS:
+            self._coalesce_since = None
+            return False
+        now = time.monotonic()
+        since = self._coalesce_since
+        if since is None:
+            self._coalesce_since = since = now
+        if (now - since) * 1e3 >= _COALESCE_MAX_MS:
+            self._coalesce_since = None
+            return False
+        return True
+
     def _pp_head_step(self):
         launched = 0
         while len(self._in_flight) < self.pp_max_inflight:
+            if self._holds_small_launch():
+                break
             result = self.scheduler.schedule()
 
             rejected = self.scheduler.take_rejected()
