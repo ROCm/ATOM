@@ -292,7 +292,9 @@ class KVPoolMemory(ABC):
 
     #: Whether the pool has to be one allocation, addressed by offset (a
     #: backend that adopts it whole). A builder that allocates its arena in
-    #: parts takes them all from one `allocate` then.
+    #: parts takes them all from one `allocate` then, and the state owner's
+    #: per-request state rides at the end of the runner's (`ModelRunner.
+    #: _carve_paged_pool`): what registers the allocation reaches nothing else.
     single_allocation: bool = True
 
     @abstractmethod

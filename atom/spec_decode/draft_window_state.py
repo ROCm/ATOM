@@ -108,8 +108,21 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         self.num_blocks = blocks
         return {}
 
-    def allocate_per_req_cache(self, entries: dict[str, int]) -> dict:
-        """The rings: entry 0 is the null page, then `ring_blocks` a slot."""
+    def per_req_pool_bytes(self, entries: dict[str, int]) -> int:
+        """The rings as `allocate_per_req_cache` lays them out, the null entry
+        included. The runner puts them at the end of its paged allocation when
+        a transport registers that allocation whole: MoRI-IO's FABRIC moves a
+        ring as a slot (`slot_regions`) and maps nothing else. None of it on a
+        stage without the draft."""
+        if not self.has_pool:
+            return 0
+        slots = int(entries.get(STATE_SLOT_CLASS, 0))
+        return self.kv_pool.pool_bytes(self.window.first_entry(slots))
+
+    def allocate_per_req_cache(self, entries: dict[str, int], *, buf=None) -> dict:
+        """The rings: entry 0 is the null page, then `ring_blocks` a slot. In
+        `buf`, zeroed, when the runner set their region of its paged allocation
+        aside (`per_req_pool_bytes`); else in memory of their own."""
         self.num_state_slots = int(entries.get(STATE_SLOT_CLASS, 0))
         if not self.has_pool:
             return {}
@@ -129,14 +142,17 @@ class DraftWindowStateBuilder(DraftKvBuilder):
                 f"scheduler's blocks {runner.block_size}; a ring entry is one block"
             )
         # The null entry and every slot's ring: up to the first entry past them.
-        pool.allocate(self.window.first_entry(self.num_state_slots), runner.device)
+        pool.allocate(
+            self.window.first_entry(self.num_state_slots), runner.device, buf=buf
+        )
         logger.info(
             "Allocated draft window rings: %d slots x %d entries of %d B "
-            "(window %d)",
+            "(window %d)%s",
             self.num_state_slots,
             self.window.ring_blocks,
             pool.entry_bytes,
             self.window.window,
+            "" if buf is None else ", at the end of the paged pool's allocation",
         )
         return {}
 

@@ -1034,6 +1034,10 @@ class ModelRunner:
     # allocator (`KVConnectorFactory.allocate_kv_pool`), which the allocation
     # cross-check in `allocate_kv_cache` cannot see.
     _kv_pool_outside_torch_bytes: int = 0
+    # The state owner's region at the end of the paged pool's allocation, from
+    # `_carve_paged_pool` until `_allocate_per_req_state` hands it over; None
+    # where its per-request state is allocated apart.
+    _per_req_backing: torch.Tensor | None = None
     # Whether this step may take the previous verify's verdict on the device
     # (`_device_verdict_eligible`); the builder decides
     # (`AttentionMetadataBuilder.consumes_device_verdict`).
@@ -2799,6 +2803,15 @@ class ModelRunner:
         the imported pool on the P/D decode side; that side carves with the
         same walk rather than being told the offsets, so the two cannot drift.
         A builder that allocates its own answers zero and gets an empty region.
+
+        The state owner's per-request state (`per_req_pool_bytes`) takes the
+        end of the allocation when it is one a transport registers whole: the
+        pool a connector allocates for its peer to map, or a provider's that
+        has to be one allocation (`KVPoolMemory.single_allocation`). MoRI-IO's
+        FABRIC moves a DSpark draft's window ring as a slot and reaches nothing
+        outside the allocation it registered. Every PAGE region stays where it
+        was, so the tables built over them do too; `_allocate_per_req_state`
+        hands the region over.
         """
         builders = [self.attn_metadata_builder]
         if hasattr(self, "draft_kv_builder"):
@@ -2824,24 +2837,39 @@ class ModelRunner:
                     f"at {blocks} blocks but was charged {charged} B"
                 )
         offsets, total = plan_regions(sizes)
+        self._per_req_backing = None
         if buf is None:
+            # The state owner's per-request state, asked for now as the one
+            # allocation is made once, and only behind a PAGE region: it goes
+            # past every one, and `plan_regions` lays a list's prefix out as it
+            # lays the prefix out alone, so no PAGE offset moves.
+            state = self._per_req_pool_bytes() if total else 0
+            placed, arena = plan_regions([*sizes, state])
             # A connector whose peer maps this rank's KV pool allocates it in
             # exportable memory, outside the torch allocator.
             shared = (
-                KVConnectorFactory.allocate_kv_pool(self.config, total, self.device)
+                KVConnectorFactory.allocate_kv_pool(self.config, arena, self.device)
                 if self.config.kv_transfer_config and total
                 else None
             )
-            self._kv_pool_outside_torch_bytes = 0 if shared is None else total
+            self._kv_pool_outside_torch_bytes = 0 if shared is None else arena
             # Nothing to carve when every builder allocates its own (V4.1):
             # its arena comes from the same provider later, and asking for
             # zero bytes here would claim the provider's one pool for nothing.
             if shared is not None:
                 buf = shared
             elif total:
-                buf = self._kv_pool_memory().allocate(total, self.device)
+                memory = self._kv_pool_memory()
+                # Memory this process owns keeps the state apart, as it always
+                # has: nothing registers the allocation whole.
+                if not memory.single_allocation:
+                    state, arena = 0, total
+                buf = memory.allocate(arena, self.device)
             else:
                 buf = torch.zeros(0, dtype=torch.uint8, device=self.device)
+            if state:
+                # Zero-filled, as every provider hands an allocation out.
+                self._per_req_backing = buf[placed[-1] : placed[-1] + state]
         elif buf.numel() < total:
             raise ValueError(
                 f"the imported paged pool holds {buf.numel()} B but this side's "
@@ -2892,18 +2920,36 @@ class ModelRunner:
             )
         return pool
 
+    def _per_req_pool_bytes(self) -> int:
+        """What the state owner's per-request state takes of the paged pool's
+        allocation when it is put there (`per_req_pool_bytes`); 0 for a model
+        keeping none."""
+        if not any(spec.pool is Pool.STATE for spec in self._sub_pool_specs()):
+            return 0
+        return self.state_builder.per_req_pool_bytes(self.pool_plan.entries)
+
     def _allocate_per_req_state(self) -> None:
         """Per-request cache allocation (model-agnostic, delegated to the
         builders). For GDN this returns `{"mamba_k_cache": ..., "mamba_v_cache":
         ...}`; for stateless attentions an empty dict (no-op). Values are
         setattr'd on `self` so model layers can access them as
         `model_runner.<name>`. The state owner allocates it; the target always
-        gets the call, as a stateless one answers with nothing."""
+        gets the call, as a stateless one answers with nothing. The owner's
+        goes in the region `_carve_paged_pool` set aside for it at the end of
+        the paged pool's allocation, when it set one aside."""
         builders = [self.attn_metadata_builder]
         if self.state_builder is not self.attn_metadata_builder:
             builders.append(self.state_builder)
+        # Taken, not kept: a view held here would keep a released pool alive
+        # through a rollout sleep.
+        backing, self._per_req_backing = self._per_req_backing, None
         for builder in builders:
-            per_req_state = builder.allocate_per_req_cache(self.pool_plan.entries)
+            if backing is not None and builder is self.state_builder:
+                per_req_state = builder.allocate_per_req_cache(
+                    self.pool_plan.entries, buf=backing
+                )
+            else:
+                per_req_state = builder.allocate_per_req_cache(self.pool_plan.entries)
             for name, value in per_req_state.items():
                 setattr(self, name, value)
         # The pools are reachable through `self` only now, which is the

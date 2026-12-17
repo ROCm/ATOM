@@ -346,6 +346,20 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         """
         return {}
 
+    def per_req_pool_bytes(self, entries: dict[str, int]) -> int:
+        """Bytes of the runner's one paged allocation this builder's
+        per-request state takes when that allocation has to hold it too: a
+        transport that registers the allocation whole reaches nothing outside
+        it (`ModelRunner._carve_paged_pool`). The runner then hands the region,
+        zeroed, to `allocate_per_req_cache` as `buf`; elsewhere it passes none.
+
+        Zero, the default, keeps the state in memory of its own, as does a
+        builder that takes its arena from the pool's provider itself
+        (DeepSeek-V4.1). Asked of the state owner only, with the entry counts
+        `allocate_per_req_cache` gets.
+        """
+        return 0
+
     def state_transfer(self) -> StateTransfer:
         """How this backend hands one request's state to another slot.
 
