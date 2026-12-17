@@ -90,6 +90,26 @@ def test_release_uses_pinned_aiter_with_system_triton(tmp_path):
     assert "export AITER_USE_SYSTEM_TRITON=1;" in layer.split(install)[0]
 
 
+def test_release_moves_aiter_with_its_submodules():
+    # The image is judged after its AITER checkout moves to the pin with its
+    # submodules; a checkout at a new revision keeps the old submodules
+    # unless they are updated too.
+    path = Path(__file__).resolve().parents[2] / "docker" / "Dockerfile.release"
+    recipe = path.read_text().replace("\\\n", " ")
+    install = 'pip install --no-build-isolation --no-deps -e "${AITER_DIR}"'
+    runs = [line for line in recipe.splitlines() if line.startswith("RUN ")]
+    (layer,) = [run for run in runs if install in run]
+    move = layer.split(install)[0]
+    checkout = 'git -C "${AITER_DIR}" checkout --detach "${AITER_SHA}";'
+    update = 'git -C "${AITER_DIR}" submodule update --init --recursive;'
+    assert checkout in move and update in move
+    assert move.index(checkout) < move.index(update)
+    # A shallow clone holds only the default branch's tip, so the pin is
+    # fetched by its SHA instead.
+    assert "git clone" not in move
+    assert 'fetch --depth=1 origin "${AITER_SHA}"' in move
+
+
 def test_every_aiter_install_keeps_the_base_triton():
     docker = Path(__file__).resolve().parents[2] / "docker"
     install = 'pip install --no-build-isolation --no-deps -e "${AITER_DIR}"'
