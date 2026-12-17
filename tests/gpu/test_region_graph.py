@@ -398,10 +398,20 @@ def test_a_decode_only_recording_is_no_prefill_bucket(context):
     assert 24 in TokenGraph.captured_sizes()
     assert 24 not in TokenGraph.captured_sizes("prefill")
     unit.__dict__["_token_graph"].release_graphs()
+    assert 24 not in TokenGraph.captured_sizes()
+
+
+class _ExportStore:
+    def __init__(self, config):
+        self.records = []
+
+    def put(self, **record):
+        self.records.append(record)
 
 
 @torch.inference_mode()
 def test_mixed_rollout_export_across_graph_release_and_recapture(context, monkeypatch):
+    from atom.model_engine.model_runner import ModelRunner
     from atom.models.deepseek_v4 import DeepseekV4ForCausalLM
     from atom.rollout.memory_manager import release_cudagraphs
     from atom.rollout.model_runner_ext import RLHFModelRunner
@@ -416,6 +426,9 @@ def test_mixed_rollout_export_across_graph_release_and_recapture(context, monkey
     runner.model = model
     runner.config = SimpleNamespace(enable_mixed_prefill_decode=True)
     runner.label = "rollout"
+    runner.rank = 0
+    runner.device = torch.device("cuda")
+    runner.gpu_forward_metrics = None
     runner.req_graph = None
     runner.kv_cache = torch.empty(1, device="cuda")
     runner.enforce_eager = False
@@ -435,16 +448,37 @@ def test_mixed_rollout_export_across_graph_release_and_recapture(context, monkey
 
     release_cudagraphs(runner)
     assert runner._graphs_released_for_sleep and not runner.prefill_token_graphs()
-    assert runner.configure_hidden_states([0], {"store_qualname": "builtins.dict"}) == [
-        0
-    ]
+    store_config = {"store_qualname": f"{__name__}._ExportStore"}
+    assert runner.configure_hidden_states([0], store_config) == [0]
     runner._recapture_cudagraphs_if_needed()
     assert not runner._graphs_released_for_sleep and not runner.enforce_eager
     assert not runner.prefill_token_graphs()
-    runner._hook_capture_enabled = True
-    output = unit(torch.randn(24, 64, device="cuda"))
-    torch.testing.assert_close(runner._hook_captured_hidden_states[0], output)
-    assert 24 not in TokenGraph.captured_sizes()
+
+    # Run the rollout hook and store path for 23 prefill rows and one decode
+    # row, exactly the width that wake would otherwise record again.
+    tokens = torch.arange(24)
+    inputs = tokens.to("cuda").float().unsqueeze(1).expand(-1, 64)
+    expected = unit(inputs)
+    monkeypatch.setattr(model, "forward", lambda input_ids, positions: unit(input_ids))
+    monkeypatch.setattr(
+        ModelRunner, "forward", lambda self, batch: self.run_model(inputs, batch)
+    )
+    context.context = SimpleNamespace(is_prefill=True, positions=tokens.to("cuda"))
+    batch = SimpleNamespace(
+        is_mixed=True,
+        req_ids=[0, 1],
+        external_request_ids=["prefill", "decode"],
+        num_scheduled_tokens=[23, 1],
+        scheduled_tokens=tokens.numpy(),
+    )
+    runner.forward(batch)
+    prefill, decode = runner._mooncake_store.records
+    assert [prefill["key"], decode["key"]] == batch.external_request_ids
+    for field in ("hidden_states", "last_hidden_states"):
+        torch.testing.assert_close(prefill[field], expected[:23])
+        torch.testing.assert_close(decode[field], expected[23:])
+    torch.testing.assert_close(prefill["input_ids"], tokens[:23].to("cuda"))
+    torch.testing.assert_close(decode["input_ids"], tokens[23:].to("cuda"))
 
 
 @torch.inference_mode()
