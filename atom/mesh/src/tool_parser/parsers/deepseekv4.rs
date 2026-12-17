@@ -46,9 +46,6 @@ fn strip_dsml_trailing(s: &str, closing_tag: &str) -> String {
 }
 
 pub struct DsmlParser {
-    /// The sentinel, which starts a call here, and the marker-less openers of ATOM's parser
-    /// for this dialect (its `START_MARKERS`).
-    call_openers: &'static [&'static str],
     block_open: String,
     block_close: String,
     parameter_end_tag: String,
@@ -79,18 +76,12 @@ pub struct DsmlParser {
 impl DsmlParser {
     /// Create a DeepSeek V4 parser (outer block token `tool_calls`).
     pub fn new() -> Self {
-        Self {
-            call_openers: &["<｜DSML｜", "<invoke name=", "<tool_calls>", "<tool_call>"],
-            ..Self::for_dialect("｜DSML｜", "tool_calls")
-        }
+        Self::for_dialect("｜DSML｜", "tool_calls")
     }
 
     /// The released V4.1 dialect has a space after the sentinel and calls.
     pub fn v41() -> Self {
-        Self {
-            call_openers: &["<｜DSML｜", "<invoke name=", "<calls>"],
-            ..Self::for_dialect("｜DSML｜ ", "calls")
-        }
+        Self::for_dialect("｜DSML｜ ", "calls")
     }
 
     fn for_dialect(prefix: &str, section: &str) -> Self {
@@ -114,7 +105,6 @@ impl DsmlParser {
         ));
 
         Self {
-            call_openers: &[],
             block_open,
             block_close,
             parameter_end_tag,
@@ -499,10 +489,6 @@ impl ToolParser for DsmlParser {
 
     fn has_tool_markers(&self, text: &str) -> bool {
         text.contains(self.block_open.as_str())
-    }
-
-    fn call_openers(&self) -> Vec<String> {
-        self.call_openers.iter().map(|o| o.to_string()).collect()
     }
 
     fn get_unstreamed_tool_args(&self) -> Option<Vec<ToolCallItem>> {

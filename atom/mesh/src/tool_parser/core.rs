@@ -123,14 +123,6 @@ pub trait ToolParser: Send + Sync {
     /// Check if text contains tool calls in this parser's format
     fn has_tool_markers(&self, text: &str) -> bool;
 
-    /// The literals a call may begin with, in this parser or in ATOM's for this format: the
-    /// answer's text ends at the first, a chat's stops are not read past it, and the text
-    /// before it is sent as it is (`render::answer_stops`). A parser naming none leaves a
-    /// chat's stops with the engine, which cannot tell its calls from the answer.
-    fn call_openers(&self) -> Vec<String> {
-        Vec::new()
-    }
-
     /// Optionally expose a token-aware parser implementation.
     /// Default returns `None`, meaning the parser only supports text input.
     fn as_token_parser(&self) -> Option<&dyn TokenToolParser> {

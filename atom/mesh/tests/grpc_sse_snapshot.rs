@@ -64,8 +64,6 @@ fn chat_ctx() -> ResponseContext {
         configured_reasoning_parser: None,
         prompt_opener: None,
         dialect: Default::default(),
-        answer_stops: Vec::new(),
-        prompt_tokens: 0,
     }
 }
 
@@ -92,8 +90,6 @@ fn generate_ctx() -> ResponseContext {
         configured_reasoning_parser: None,
         prompt_opener: None,
         dialect: Default::default(),
-        answer_stops: Vec::new(),
-        prompt_tokens: 0,
     }
 }
 

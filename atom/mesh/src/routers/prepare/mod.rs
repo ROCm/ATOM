@@ -12,16 +12,12 @@ use crate::{
     app_context::AppContext,
     protocols::{
         chat::ChatCompletionRequest,
-        common::{InputIds, ResponseFormat, StringOrArray},
+        common::{InputIds, StringOrArray},
         generate::GenerateRequest,
     },
-    routers::{comm::error, render::answer_stops::answer_side},
+    routers::comm::error,
     tokenizer::{registry::TokenizerRegistry, traits::Tokenizer},
-    tool_parser::registry::{check_tool_parser_availability, create_tool_parser},
 };
-
-/// The characters a chat's stops read on its answer hold together, at most.
-const MAX_STOP_CHARS: usize = 1024;
 
 pub(crate) mod capabilities;
 pub(crate) mod chat_render;
@@ -219,8 +215,7 @@ pub fn prepare_chat_with(
     );
 
     let request_id = format!("chatcmpl-{}", Uuid::new_v4());
-    let prompt_tokens = token_ids.len() as u32;
-    let mut payload = build_chat_payload(
+    let payload = build_chat_payload(
         request_id.clone(),
         &req,
         &body_ref,
@@ -229,52 +224,6 @@ pub fn prepare_chat_with(
         tool_constraints,
         structured_output,
     );
-
-    // Where the worker returns all it generated (ATOM's), the stops the answer can show are
-    // read on it (`render::answer_stops`), not matched by the engine over the reasoning too.
-    // With a JSON response format they stay with the worker, whose grammar refuses them, as
-    // ATOM's HTTP chat refuses a schema with stops.
-    // shortcut: under ATOM_TOOL_CALL_GRAMMAR (default off) the worker then builds the tool
-    // grammar ATOM's HTTP chat leaves off for a chat with stops; tell it of them if that changes.
-    let json_output = matches!(
-        req.response_format,
-        Some(ResponseFormat::JsonObject | ResponseFormat::JsonSchema { .. })
-    );
-    // So do they where the chat's tool parser names no call openers (`ToolParser::call_openers`):
-    // nothing would tell its calls from the answer the stops end. ATOM's parsers all name some.
-    let configured_tool_parser =
-        (components.configured_tool_parser.clone()).or_else(|| dialect.tool_parser.clone());
-    let tool_model = model_id.as_deref().unwrap_or(&req.model);
-    let calls_unbounded = req.tools.is_some()
-        && (components.tool_parser_factory.as_ref()).is_some_and(|factory| {
-            let configured = configured_tool_parser.as_deref();
-            check_tool_parser_availability(factory, configured, tool_model)
-                && create_tool_parser(factory, configured, tool_model)
-                    .is_some_and(|parser| parser.call_openers().is_empty())
-        });
-    let mut answer_stops = Vec::new();
-    let stop = payload.stop.stop.as_ref();
-    let engine_cuts = dialect.cut_at_stops || json_output || calls_unbounded;
-    if let (false, Some(stop)) = (engine_cuts, stop) {
-        let stops = match stop {
-            StringOrArray::String(s) => std::slice::from_ref(s),
-            StringOrArray::Array(v) => v.as_slice(),
-        };
-        // As ATOM's HTTP chat caps them (`MAX_STOP_CHARS`): each token is read against them.
-        if stops.iter().map(|s| s.chars().count()).sum::<usize>() > MAX_STOP_CHARS {
-            let message = format!("stop strings are at most {MAX_STOP_CHARS} characters together");
-            return Err(error::bad_request("invalid_request", message));
-        }
-        let (answer, engine) = answer_side(stops, &*tokenizer);
-        answer_stops = answer;
-        payload.stop.stop = (!engine.is_empty()).then_some(StringOrArray::Array(engine));
-        // Its tokens as they come, so that an unstreamed reply ends at its answer's stop
-        // (`chat_aggregator::read_to_answer_stop`).
-        // shortcut: n above 1 is answered whole (neither the bridge nor a Session streams
-        // it), so its replies run to their end before each is cut; abort each at its stop
-        // if that costs too much.
-        payload.stream |= !answer_stops.is_empty() && payload.sampling.n <= 1;
-    }
 
     let created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -293,13 +242,12 @@ pub fn prepare_chat_with(
         started,
         tool_parser_factory: components.tool_parser_factory.clone(),
         reasoning_parser_factory: components.reasoning_parser_factory.clone(),
-        configured_tool_parser,
+        configured_tool_parser: (components.configured_tool_parser.clone())
+            .or_else(|| dialect.tool_parser.clone()),
         configured_reasoning_parser: (components.configured_reasoning_parser.clone())
             .or_else(|| dialect.reasoning.parser_name.clone()),
         prompt_opener,
         dialect,
-        answer_stops,
-        prompt_tokens,
     };
 
     Ok((payload, ctx))
@@ -363,8 +311,6 @@ pub fn prepare_generate(
         configured_reasoning_parser: components.configured_reasoning_parser.clone(),
         prompt_opener: None,
         dialect,
-        answer_stops: Vec::new(),
-        prompt_tokens: 0,
     };
 
     Ok((payload, ctx))

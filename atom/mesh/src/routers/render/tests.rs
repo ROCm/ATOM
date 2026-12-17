@@ -30,8 +30,6 @@ mod test_support {
             configured_reasoning_parser: None,
             prompt_opener: None,
             dialect: Default::default(),
-            answer_stops: Vec::new(),
-            prompt_tokens: 0,
         }
     }
 
@@ -59,8 +57,6 @@ mod test_support {
             configured_reasoning_parser: None,
             prompt_opener: None,
             dialect: Default::default(),
-            answer_stops: Vec::new(),
-            prompt_tokens: 0,
         }
     }
 }
@@ -227,8 +223,6 @@ mod b2_chat_aggregator_branches {
             configured_reasoning_parser: None,
             prompt_opener: None,
             dialect: Default::default(),
-            answer_stops: Vec::new(),
-            prompt_tokens: 0,
         }
     }
 
@@ -596,8 +590,6 @@ mod b3_chat_aggregator_typed {
             configured_reasoning_parser: None,
             prompt_opener: None,
             dialect: Default::default(),
-            answer_stops: Vec::new(),
-            prompt_tokens: 0,
         }
     }
 
@@ -1015,8 +1007,6 @@ mod c2_chat_streaming_branches {
             configured_reasoning_parser: None,
             prompt_opener: None,
             dialect: Default::default(),
-            answer_stops: Vec::new(),
-            prompt_tokens: 0,
         }
     }
 
@@ -1522,8 +1512,6 @@ mod c3_chat_streaming_parsers {
             configured_reasoning_parser: configured_reasoning.map(|s| s.to_string()),
             prompt_opener: None,
             dialect: Default::default(),
-            answer_stops: Vec::new(),
-            prompt_tokens: 0,
         }
     }
 
@@ -1735,8 +1723,6 @@ mod c4_chat_streaming_coverage {
             configured_reasoning_parser: None,
             prompt_opener: None,
             dialect: Default::default(),
-            answer_stops: Vec::new(),
-            prompt_tokens: 0,
         }
     }
 
@@ -1761,8 +1747,6 @@ mod c4_chat_streaming_coverage {
             configured_reasoning_parser: None,
             prompt_opener: None,
             dialect: Default::default(),
-            answer_stops: Vec::new(),
-            prompt_tokens: 0,
         }
     }
 
@@ -1786,8 +1770,6 @@ mod c4_chat_streaming_coverage {
             configured_reasoning_parser: None,
             prompt_opener: None,
             dialect: Default::default(),
-            answer_stops: Vec::new(),
-            prompt_tokens: 0,
         }
     }
 
@@ -2414,8 +2396,6 @@ mod c4_chat_streaming_coverage {
             configured_reasoning_parser: None,
             prompt_opener: None,
             dialect: Default::default(),
-            answer_stops: Vec::new(),
-            prompt_tokens: 0,
         };
         let stream = synthetic_single_stream(vec![
             Ok(TokenChunk::Partial {
@@ -3197,8 +3177,6 @@ mod d2_generate_aggregator_branches {
             configured_reasoning_parser: None,
             prompt_opener: None,
             dialect: Default::default(),
-            answer_stops: Vec::new(),
-            prompt_tokens: 0,
         };
         let stream = synthetic_single_stream(vec![Ok(TokenChunk::Complete {
             token_ids: vec![1, 2, 3],
@@ -3248,8 +3226,6 @@ mod d2_generate_aggregator_branches {
             configured_reasoning_parser: None,
             prompt_opener: None,
             dialect: Default::default(),
-            answer_stops: Vec::new(),
-            prompt_tokens: 0,
         };
         let lp = TokenLogprobs {
             items: vec![TokenLogprob {
@@ -3713,8 +3689,6 @@ mod e2_generate_streaming_branches {
             configured_reasoning_parser: None,
             prompt_opener: None,
             dialect: Default::default(),
-            answer_stops: Vec::new(),
-            prompt_tokens: 0,
         }
     }
 
@@ -4000,8 +3974,6 @@ mod f_atom_reasoning_opener {
             configured_reasoning_parser: Some("qwen3".to_string()),
             prompt_opener: opener.map(str::to_string),
             dialect: Default::default(),
-            answer_stops: Vec::new(),
-            prompt_tokens: 0,
         }
     }
 
@@ -4224,8 +4196,6 @@ mod h_atom_native_tool_calls {
             configured_reasoning_parser: None,
             prompt_opener: None,
             dialect: Arc::new(crate::core::model_profile::atom_reading()),
-            answer_stops: Vec::new(),
-            prompt_tokens: 0,
         }
     }
 
@@ -4345,121 +4315,6 @@ mod h_atom_native_tool_calls {
             assert_eq!(arguments, json!({"city": "Paris"}), "{choice}");
         }
     }
-
-    /// A stop is read on the answer before a call's opener begins and not past it, as ATOM's
-    /// HTTP chat reads it (`ReasoningFilter._decide`): before, it cuts the reply, call
-    /// included, and ends the call; one reaching into the opener, in the call, after it or
-    /// with `tool_choice` none is not read. Streamed and not, whatever the chunking.
-    #[tokio::test]
-    async fn a_stop_counts_before_a_call_s_opener_only() {
-        use std::sync::atomic::Ordering;
-
-        use crate::routers::token_handle::test_support::{
-            scripted_with_mark_completed, ScriptedItem,
-        };
-
-        let cases = [
-            // reply, stop, tool_choice, the stop that cuts it
-            (
-                format!("No call. END {CALL}"),
-                "END",
-                "auto",
-                Some("No call."),
-            ),
-            // The text before the stop goes out whole, though it ends as an opener begins.
-            (
-                format!("Hello world <END {CALL}"),
-                "END",
-                "auto",
-                Some("Hello world <"),
-            ),
-            (format!("Look: {CALL}"), "Paris", "auto", None),
-            (format!("Calling\n{CALL}"), "\n<", "auto", None),
-            (format!("Calling{CALL}"), "<", "auto", None),
-            (format!("Look: {CALL} END after"), "END", "auto", None),
-            (format!("Look: {CALL}"), "Paris", "none", None),
-        ];
-        for (reply, stop, choice, cut) in cases {
-            let ids = tokenizer()
-                .encode(&reply, false)
-                .unwrap()
-                .token_ids()
-                .to_vec();
-            // Whole (one Complete), or streamed in steps of 4 or all at once.
-            for (streamed, step) in [(false, 0), (false, 4), (true, 4), (true, ids.len())] {
-                let mut items: Vec<ScriptedItem> = Vec::new();
-                if step > 0 {
-                    items.extend(ids.chunks(step).map(|ids| {
-                        ScriptedItem::Ok(TokenChunk::Partial {
-                            token_ids: ids.to_vec(),
-                            logprobs: None,
-                        })
-                    }));
-                }
-                items.push(ScriptedItem::Ok(TokenChunk::Complete {
-                    token_ids: if step > 0 { Vec::new() } else { ids.clone() },
-                    finish_reason: FinishReason::Stop,
-                    matched_stop: None,
-                    usage: Usage::default(),
-                    logprobs: None,
-                    input_logprobs: None,
-                    meta: WorkerMeta::default(),
-                }));
-                let (stream, completed, _) = scripted_with_mark_completed(items);
-                let mut ctx = ctx(streamed, json!(choice));
-                ctx.answer_stops = vec![stop.to_string()];
-                let (text, matched, calls) = if streamed {
-                    let resp = chat_streaming::process(stream, ctx, "regular");
-                    let body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
-                    let (mut text, mut matched, mut calls) = (String::new(), Value::Null, 0);
-                    for event in String::from_utf8_lossy(&body).lines() {
-                        let Some(Ok(event)) = event
-                            .strip_prefix("data: ")
-                            .map(serde_json::from_str::<Value>)
-                        else {
-                            continue;
-                        };
-                        let choice = &event["choices"][0];
-                        text += choice["delta"]["content"].as_str().unwrap_or_default();
-                        let named = choice["delta"]["tool_calls"].as_array().into_iter();
-                        calls += named
-                            .flatten()
-                            .filter(|c| c["function"]["name"].is_string())
-                            .count();
-                        if !choice["finish_reason"].is_null() {
-                            matched = choice["matched_stop"].clone();
-                        }
-                    }
-                    (text, matched, calls)
-                } else {
-                    let resp = chat_aggregator::process(stream, ctx).await;
-                    let body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
-                    let json: Value = serde_json::from_slice(&body).unwrap();
-                    let choice = &json["choices"][0];
-                    let text = choice["message"]["content"].as_str().unwrap_or_default();
-                    let calls = choice["message"]["tool_calls"]
-                        .as_array()
-                        .map_or(0, Vec::len);
-                    (text.to_string(), choice["matched_stop"].clone(), calls)
-                };
-                let case =
-                    format!("{reply:?} stop {stop:?} {choice} streamed={streamed} step={step}");
-                match cut {
-                    Some(content) => {
-                        assert_eq!((text.trim(), calls), (content, 0), "{case}");
-                        assert_eq!(matched, stop, "{case}");
-                        // Ended at the stop, the call is dropped unmarked, which aborts it.
-                        assert_eq!(completed.load(Ordering::SeqCst), step == 0, "{case}");
-                    }
-                    None => {
-                        assert_eq!(matched, Value::Null, "{case}: {text:?}");
-                        assert_eq!(calls, usize::from(choice == "auto"), "{case}: {text:?}");
-                        assert!(completed.load(Ordering::SeqCst), "{case}");
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// A streamed response dropped while its source waits for output drops the source,
@@ -4525,320 +4380,5 @@ mod c3_streaming_client_disconnect {
     async fn test_generate_stream_drops_its_source_when_the_client_leaves() {
         let render = |s| generate_streaming::process(s, generate_ctx(), "pd");
         assert_dropped_with_its_response(render).await;
-    }
-}
-
-/// A chat's stops read on its answer (`render::answer_stops`), as ATOM's OpenAI server reads
-/// them: a stop in the reasoning stays there, the answer is cut before the first one and the
-/// reply ends with `stop`, streamed and not.
-mod answer_stops_chat {
-    use std::sync::{atomic::Ordering, Arc};
-
-    use axum::body::to_bytes;
-    use serde_json::Value;
-
-    use crate::protocols::{chat::ChatCompletionRequest, common::StreamOptions};
-    use crate::routers::prepare::response_context::{ProtocolRequest, ResponseContext};
-    use crate::routers::prepare::stop_decoder_builder::create_stop_decoder;
-    use crate::routers::render::{chat_aggregator, chat_streaming};
-    use crate::routers::test_mocks;
-    use crate::routers::token_handle::test_support::{scripted_with_mark_completed, ScriptedItem};
-    use crate::routers::token_handle::token_chunk::{FinishReason, TokenChunk, Usage, WorkerMeta};
-    use crate::tokenizer::{traits::Tokenizer, MockTokenizer};
-
-    // "say </block> . </think> <block>no</block> tail" as the mock decodes it.
-    const SAY: u32 = 501;
-    const STOP: u32 = 502;
-    const DOT: u32 = 503;
-    const END_THINK: u32 = 504;
-    const NO: u32 = 505;
-    const TAIL: u32 = 506;
-    const OPEN_STOP: u32 = 507;
-    const REPLY: [u32; 7] = [SAY, STOP, DOT, END_THINK, NO, STOP, TAIL];
-
-    fn ctx(stream: bool) -> ResponseContext {
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new().with_tokens(&[
-            ("say", SAY),
-            ("</block>", STOP),
-            (".", DOT),
-            ("</think>", END_THINK),
-            ("<block>no", NO),
-            ("tail", TAIL),
-            ("</bl", OPEN_STOP),
-        ]));
-        let stop_decoder = create_stop_decoder(&tokenizer, None, None, true, false);
-        let req = ChatCompletionRequest {
-            model: "deepseek-r1".to_string(), // reasoning from the reply's first token
-            stream,
-            separate_reasoning: true,
-            ..Default::default()
-        };
-        ResponseContext {
-            original: ProtocolRequest::Chat(Arc::new(req)),
-            model_id: Some("deepseek-r1".to_string()),
-            headers: None,
-            original_text: None,
-            processed_messages: None,
-            tokenizer,
-            stop_decoder,
-            request_id: "rid".to_string(),
-            created: 0,
-            started: std::time::Instant::now(),
-            tool_parser_factory: Some(test_mocks::tool_parser_factory()),
-            reasoning_parser_factory: Some(test_mocks::reasoning_parser_factory()),
-            configured_tool_parser: None,
-            configured_reasoning_parser: None,
-            prompt_opener: None,
-            dialect: Default::default(),
-            answer_stops: vec!["</block>".to_string()],
-            prompt_tokens: 9,
-        }
-    }
-
-    fn complete(ids: Vec<u32>, finish_reason: FinishReason) -> TokenChunk {
-        TokenChunk::Complete {
-            token_ids: ids,
-            finish_reason,
-            matched_stop: None,
-            usage: Usage {
-                prompt_tokens: 9,
-                completion_tokens: 7,
-                total_tokens: 16,
-            },
-            logprobs: None,
-            input_logprobs: None,
-            meta: WorkerMeta {
-                request_id: "rid".to_string(),
-                weight_version: None,
-                cached_tokens: 0,
-                timing: None,
-            },
-        }
-    }
-
-    /// The streamed reply's text, the content cut at the stop, how it ended, its usage's
-    /// prompt and whether its call was marked completed (not aborted).
-    async fn streamed(ctx: ResponseContext, items: Vec<ScriptedItem>) -> Read {
-        let (stream, completed, _) = scripted_with_mark_completed(items);
-        let resp = chat_streaming::process(stream, ctx, "regular");
-        let body = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
-        let mut read = Read::default();
-        for data in std::str::from_utf8(&body).unwrap().split("data: ") {
-            let Ok(v) = serde_json::from_str::<Value>(data.trim()) else {
-                continue;
-            };
-            if let Some(choice) = v["choices"].get(0) {
-                let delta = &choice["delta"];
-                read.reasoning += delta["reasoning_content"].as_str().unwrap_or("");
-                read.content += delta["content"].as_str().unwrap_or("");
-                if !choice["finish_reason"].is_null() {
-                    read.finish = choice["finish_reason"].clone();
-                    read.matched = choice["matched_stop"].clone();
-                }
-            }
-            if !v["usage"].is_null() {
-                read.usage = v["usage"].clone();
-            }
-        }
-        read.completed = completed.load(Ordering::SeqCst);
-        read
-    }
-
-    async fn unstreamed(ctx: ResponseContext, items: Vec<ScriptedItem>) -> Read {
-        let (stream, completed, _) = scripted_with_mark_completed(items);
-        let resp = chat_aggregator::process(stream, ctx).await;
-        let body = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
-        let v: Value = serde_json::from_slice(&body).unwrap();
-        let choice = &v["choices"][0];
-        let message = &choice["message"];
-        Read {
-            reasoning: message["reasoning_content"].as_str().unwrap_or("").into(),
-            content: message["content"].as_str().unwrap_or("").into(),
-            finish: choice["finish_reason"].clone(),
-            matched: choice["matched_stop"].clone(),
-            usage: v["usage"].clone(),
-            completed: completed.load(Ordering::SeqCst),
-        }
-    }
-
-    #[derive(Default)]
-    struct Read {
-        reasoning: String,
-        content: String,
-        finish: Value,
-        matched: Value,
-        usage: Value,
-        completed: bool,
-    }
-
-    /// One step a token, then the engine's end.
-    fn steps(ids: &[u32], finish_reason: FinishReason) -> Vec<ScriptedItem> {
-        let partial = |&id| {
-            ScriptedItem::Ok(TokenChunk::Partial {
-                token_ids: vec![id],
-                logprobs: None,
-            })
-        };
-        let mut items: Vec<ScriptedItem> = ids.iter().map(partial).collect();
-        items.push(ScriptedItem::Ok(complete(Vec::new(), finish_reason)));
-        items
-    }
-
-    #[tokio::test]
-    async fn a_streamed_reply_ends_at_the_answers_stop() {
-        let mut ctx = ctx(true);
-        let ProtocolRequest::Chat(req) = &ctx.original else {
-            unreachable!()
-        };
-        let mut req = (**req).clone();
-        req.stream_options = Some(StreamOptions {
-            include_usage: Some(true),
-        });
-        ctx.original = ProtocolRequest::Chat(Arc::new(req));
-        let read = streamed(ctx, steps(&REPLY, FinishReason::Stop)).await;
-        assert!(read.reasoning.contains("</block>"), "{:?}", read.reasoning);
-        assert_eq!(read.content.trim(), "<block>no");
-        assert_eq!(
-            (read.finish, read.matched),
-            ("stop".into(), "</block>".into())
-        );
-        // Ended before the engine did: the prompt's length, and dropped unmarked, which
-        // aborts the call.
-        assert_eq!(read.usage["prompt_tokens"], 9);
-        assert!(!read.completed);
-    }
-
-    /// The text held back for a stop that never comes goes out at the reply's end.
-    #[tokio::test]
-    async fn a_streamed_reply_its_stop_never_reaches_goes_out_whole() {
-        let reply = [SAY, STOP, DOT, END_THINK, NO, OPEN_STOP];
-        let read = streamed(ctx(true), steps(&reply, FinishReason::Stop)).await;
-        assert_eq!(read.content.trim(), "<block>no </bl");
-        assert_eq!((read.finish, read.matched), ("stop".into(), Value::Null));
-        assert!(read.completed);
-        // Unstreamed, its tokens came in steps to the end, which, untimed, is timed here.
-        let read = unstreamed(ctx(false), steps(&reply, FinishReason::Stop)).await;
-        assert_eq!(read.content.trim(), "<block>no </bl");
-        assert!(read.usage["latency_s"].is_number(), "{}", read.usage);
-        assert!(read.completed);
-    }
-
-    #[tokio::test]
-    async fn a_whole_reply_is_cut_at_the_answers_stop() {
-        let items = vec![ScriptedItem::Ok(complete(
-            REPLY.to_vec(),
-            FinishReason::Length,
-        ))];
-        let read = unstreamed(ctx(false), items).await;
-        assert!(read.reasoning.contains("</block>"), "{:?}", read.reasoning);
-        assert_eq!(read.content.trim(), "<block>no");
-        assert_eq!(
-            (read.finish, read.matched),
-            ("stop".into(), "</block>".into())
-        );
-    }
-
-    /// Unstreamed, the reply's tokens are read as they come: it ends at the answer's stop,
-    /// its call aborted there and its usage what it generated, as streamed.
-    #[tokio::test]
-    async fn an_unstreamed_reply_ends_at_the_answers_stop() {
-        let mut reply = REPLY.to_vec();
-        reply.extend([TAIL; 50]);
-        let read = unstreamed(ctx(false), steps(&reply, FinishReason::Length)).await;
-        assert_eq!(read.content.trim(), "<block>no");
-        assert_eq!(
-            (read.finish, read.matched),
-            ("stop".into(), "</block>".into())
-        );
-        assert_eq!(
-            (
-                read.usage["prompt_tokens"].clone(),
-                read.usage["completion_tokens"].clone()
-            ),
-            (9.into(), 6.into())
-        );
-        assert!(!read.completed);
-    }
-
-    #[tokio::test]
-    async fn without_answer_stops_the_reply_is_as_before() {
-        let mut ctx = ctx(false);
-        ctx.answer_stops.clear();
-        let items = vec![ScriptedItem::Ok(complete(
-            REPLY.to_vec(),
-            FinishReason::Stop,
-        ))];
-        let read = unstreamed(ctx, items).await;
-        assert!(read.content.contains("tail"), "{:?}", read.content);
-    }
-
-    /// A stop does not span a reasoning block in the answer (Kimi-K3 reopening its think
-    /// channel), streamed or not, whatever the chunking: the answer held before it goes out
-    /// first, and one before it still ends the reply there, without the reasoning after.
-    #[tokio::test]
-    async fn a_stop_does_not_span_a_reasoning_block() {
-        use crate::tokenizer::huggingface::HuggingFaceTokenizer;
-
-        let dir =
-            test_mocks::tokenizer::byte_level_tokenizer_dir(&[], false, serde_json::json!({}));
-        let path = dir.path().join("tokenizer.json");
-        let tokenizer: Arc<dyn Tokenizer> =
-            Arc::new(HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap());
-        let think = "<|open|>think<|sep|>r<|close|>think<|sep|>";
-        for (reply, stop, content, matched, streams) in [
-            (
-                format!("a </bl{think}ock> b"),
-                "</block>",
-                "a </block> b",
-                Value::Null,
-                &[true, false][..],
-            ),
-            (
-                format!("a END{think} b"),
-                "END",
-                "a",
-                "END".into(),
-                &[true, false],
-            ),
-        ] {
-            let ids = tokenizer
-                .encode(&reply, false)
-                .unwrap()
-                .token_ids()
-                .to_vec();
-            for (&stream, step) in streams
-                .iter()
-                .flat_map(|s| [(s, 1), (s, 4), (s, ids.len())])
-            {
-                let mut ctx = ctx(stream);
-                ctx.stop_decoder = create_stop_decoder(&tokenizer, None, None, true, false);
-                ctx.tokenizer = Arc::clone(&tokenizer);
-                ctx.answer_stops = vec![stop.to_string()];
-                let reasoning = test_mocks::reasoning_parser_factory();
-                crate::reasoning::register(&reasoning);
-                ctx.reasoning_parser_factory = Some(reasoning);
-                ctx.configured_reasoning_parser = Some("kimi_k3".to_string());
-                let mut items: Vec<ScriptedItem> = (ids.chunks(step))
-                    .map(|ids| {
-                        ScriptedItem::Ok(TokenChunk::Partial {
-                            token_ids: ids.to_vec(),
-                            logprobs: None,
-                        })
-                    })
-                    .collect();
-                items.push(ScriptedItem::Ok(complete(Vec::new(), FinishReason::Stop)));
-                let read = match stream {
-                    true => streamed(ctx, items).await,
-                    false => unstreamed(ctx, items).await,
-                };
-                let case = format!("{reply:?} streamed={stream} step={step}");
-                assert_eq!(read.content.trim(), content, "{case}");
-                assert_eq!(read.matched, matched, "{case}");
-                assert_eq!(read.completed, matched.is_null(), "{case}");
-                // The reasoning after the stop is not the reply's.
-                let reasoning = if matched.is_null() { "r" } else { "" };
-                assert_eq!(read.reasoning.trim(), reasoning, "{case}");
-            }
-        }
     }
 }

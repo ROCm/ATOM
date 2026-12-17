@@ -1,7 +1,7 @@
 //! Aggregate a `TokenHandle<TokenChunk>` into a non-streaming
 //! `ChatCompletionResponse`.
 
-use std::{borrow::Cow, sync::Arc, time::Instant};
+use std::{borrow::Cow, sync::Arc};
 
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
@@ -17,7 +17,7 @@ use crate::{
     routers::{
         comm::error,
         prepare::{
-            dialect::{DecoderRequest, ReplyDialect},
+            dialect::ReplyDialect,
             parser_factory_lookup::{
                 check_reasoning_parser_availability, create_reasoning_parser, get_reasoning_parser,
             },
@@ -27,16 +27,12 @@ use crate::{
             },
         },
         render::{
-            answer_stops::{tool_openers, AnswerStops},
             atom_usage::{self, AtomUsage},
             chat_reading::{read_piece, uses_json_schema},
-            chat_streaming::{process_chunk_tokens, process_reasoning_stream},
             logprob_conversion::token_logprobs_to_chat,
         },
         token_handle::{
-            token_chunk::{
-                FinishReason, MatchedStop, SeqTiming, TokenChunk, Usage as ChunkUsage, WorkerMeta,
-            },
+            token_chunk::{FinishReason, MatchedStop, TokenChunk},
             token_handle::TokenHandle,
         },
     },
@@ -83,11 +79,7 @@ async fn aggregate(
         }
     };
 
-    let completes = if ctx.answer_stops.is_empty() {
-        collect_completes(stream).await?
-    } else {
-        read_to_answer_stop(stream, &ctx, &chat_request).await?
-    };
+    let completes = collect_completes(stream).await?;
     if completes.is_empty() {
         return Err(error::internal_error(
             "no_responses_from_server",
@@ -148,7 +140,6 @@ async fn aggregate(
             ctx.prompt_opener.as_deref(),
             &ctx.dialect,
             literal_answer,
-            &ctx.answer_stops,
         )
         .await;
         match res {
@@ -193,147 +184,6 @@ async fn collect_completes(mut stream: TokenHandle) -> Result<Vec<TokenChunk>, R
     Ok(completes)
 }
 
-/// `collect_completes`, reading a reply that streams (one sequence) through its answer's
-/// stops as it arrives, as the streamed chat does: at a stop the stream is dropped unmarked,
-/// which aborts the call, and the reply so far completes it, as ATOM's chat ends it
-/// (`answer_stop_check`). `process_choice` cuts it there.
-async fn read_to_answer_stop(
-    mut stream: TokenHandle,
-    ctx: &ResponseContext,
-    chat_request: &ChatCompletionRequest,
-) -> Result<Vec<TokenChunk>, Response> {
-    let model = chat_request.model.as_str();
-    let (factory, configured) = (
-        ctx.tool_parser_factory.as_ref(),
-        ctx.configured_tool_parser.as_deref(),
-    );
-    let openers = tool_openers(&chat_request.tools, factory, configured, model).await;
-    let mut answer = AnswerStops::new(&ctx.answer_stops, openers);
-    let mut decoder = ctx.dialect.stop_decoder(
-        &ctx.tokenizer,
-        DecoderRequest {
-            stop: None,
-            stop_token_ids: None,
-            skip_special_tokens: chat_request.skip_special_tokens,
-            no_stop_trim: false,
-            ignore_eos: chat_request.ignore_eos,
-        },
-    );
-    let (reasoning_factory, reasoning) = (
-        ctx.reasoning_parser_factory.as_ref(),
-        ctx.configured_reasoning_parser.as_deref(),
-    );
-    // As the streamed chat reads the reasoning (`chat_streaming::run_chat_stream`).
-    let literal_answer = ctx.reads_answer_literally();
-    let reads_reasoning = chat_request.separate_reasoning
-        && (ctx.prompt_opener.is_some() || !literal_answer)
-        && reasoning_factory
-            .is_some_and(|f| check_reasoning_parser_availability(f, reasoning, model));
-    let mut parser = None;
-    let (mut ids, mut completes) = (Vec::new(), Vec::new());
-    let (mut first_at, mut last_at) = (None, None);
-    while let Some(item) = stream.next().await {
-        match item.map_err(Response::from)? {
-            TokenChunk::Partial { token_ids, .. } => {
-                ids.extend_from_slice(&token_ids);
-                let now = Instant::now();
-                first_at.get_or_insert(now);
-                last_at = Some(now);
-                if !answer.reads() {
-                    continue;
-                }
-                // A token at a time, as the streamed chat reads it while stops are read.
-                for id in token_ids {
-                    let (text, _) = process_chunk_tokens(&mut decoder, &[id]);
-                    let (normal, reasoned, in_reasoning) = if reads_reasoning {
-                        let (normal, reasoned, in_reasoning) = process_reasoning_stream(
-                            &text,
-                            &mut parser,
-                            reasoning_factory,
-                            reasoning,
-                            ctx.prompt_opener.as_deref(),
-                            literal_answer,
-                            &ctx.request_id,
-                            model,
-                            ctx.created,
-                            None,
-                        )
-                        .await;
-                        (normal, reasoned.is_some(), in_reasoning)
-                    } else {
-                        (text, false, false)
-                    };
-                    answer.read(&normal, reasoned, in_reasoning);
-                    if answer.matched.is_some() {
-                        break;
-                    }
-                }
-                if answer.matched.is_some() {
-                    // shortcut: no worker meta arrives after a cut, so ATOM's usage fields
-                    // (cached tokens, timings) are left out, as streamed; carry them on
-                    // Partial chunks if clients need them.
-                    let completion_tokens = ids.len() as u32;
-                    let prompt_tokens = ctx.prompt_tokens;
-                    return Ok(vec![TokenChunk::Complete {
-                        token_ids: ids,
-                        finish_reason: FinishReason::Stop,
-                        matched_stop: None,
-                        usage: ChunkUsage {
-                            prompt_tokens,
-                            completion_tokens,
-                            total_tokens: prompt_tokens + completion_tokens,
-                        },
-                        logprobs: None,
-                        input_logprobs: None,
-                        meta: WorkerMeta {
-                            request_id: ctx.request_id.clone(),
-                            ..WorkerMeta::default()
-                        },
-                    }]);
-                }
-            }
-            TokenChunk::Complete {
-                mut token_ids,
-                finish_reason,
-                matched_stop,
-                usage,
-                logprobs,
-                input_logprobs,
-                mut meta,
-            } => {
-                if token_ids.is_empty() && !ids.is_empty() {
-                    // Streamed for its stops: its ids came in steps, and a Generate's end is
-                    // untimed, so it is timed here, as the bridge times its steps.
-                    if meta
-                        .timing
-                        .is_none_or(|timing| timing == SeqTiming::default())
-                    {
-                        let since = |at: Instant| at.duration_since(ctx.started).as_secs_f64();
-                        let steps = (ids.len() - 1).max(1) as f64;
-                        meta.timing = first_at.zip(last_at).map(|(first, last)| SeqTiming {
-                            ttft: since(first),
-                            tpot: last.duration_since(first).as_secs_f64() / steps,
-                            latency: since(Instant::now()),
-                        });
-                    }
-                    token_ids = std::mem::take(&mut ids);
-                }
-                completes.push(TokenChunk::Complete {
-                    token_ids,
-                    finish_reason,
-                    matched_stop,
-                    usage,
-                    logprobs,
-                    input_logprobs,
-                    meta,
-                });
-            }
-        }
-    }
-    stream.mark_completed();
-    Ok(completes)
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn process_choice(
     complete: &TokenChunk,
@@ -351,7 +201,6 @@ async fn process_choice(
     prompt_opener: Option<&str>,
     dialect: &ReplyDialect,
     literal_answer: bool,
-    answer_stops: &[String],
 ) -> Result<ChatChoice, String> {
     let (token_ids, finish_reason, matched_stop, logprobs) = match complete {
         TokenChunk::Complete {
@@ -390,22 +239,9 @@ async fn process_choice(
     let mut reasoning_text: Option<String> = None;
     let mut processed_text = final_text;
 
-    // The answer through the stops, as the streamed reply reads it (`answer_stops`), with the
-    // reasoning parser's pieces where it splits the reply; a reply that streamed was ended at
-    // its stop already (`read_to_answer_stop`).
-    let mut answer = None;
-    if !answer_stops.is_empty() {
-        let model = &chat_request.model;
-        let tools = &chat_request.tools;
-        let openers = tool_openers(tools, tool_parser_factory, configured_tool_parser, model);
-        answer = Some(AnswerStops::new(answer_stops, openers.await));
-    }
-    let mut answer_read = false;
-
     // A literal answer the prompt opened no reasoning before is all answer.
     if reasoning_available && (prompt_opener.is_some() || !literal_answer) {
         if let Some(factory) = reasoning_parser_factory {
-            answer_read = true;
             let result = split_reasoning(
                 factory,
                 configured_reasoning_parser,
@@ -415,7 +251,6 @@ async fn process_choice(
                 prompt_opener,
                 literal_answer,
                 dialect.reasoning.split_as_written,
-                answer.as_mut(),
             )
             .await
             .map_err(|e| format!("Reasoning parsing error: {}", e))?;
@@ -431,14 +266,6 @@ async fn process_choice(
         &chat_request.tool_choice,
         Some(ToolChoice::Value(ToolChoiceValue::None))
     );
-
-    let mut answer_stop = None;
-    if let Some(mut answer) = answer {
-        if !answer_read {
-            processed_text = cut_whole(&mut answer, &processed_text);
-        }
-        answer_stop = answer.matched;
-    }
 
     if tool_choice_enabled && chat_request.tools.is_some() {
         let used_json_schema =
@@ -466,10 +293,7 @@ async fn process_choice(
         }
     }
 
-    let finish_reason_str = match answer_stop {
-        Some(_) => "stop",
-        None => finish_reason_to_str(finish_reason),
-    };
+    let finish_reason_str = finish_reason_to_str(finish_reason);
     // A reply that called a tool and stopped ends in `tool_calls`; one cut at
     // its length keeps `length`, as the streamed reply does.
     let final_finish_reason = if tool_calls.is_some() && finish_reason_str == "stop" {
@@ -478,11 +302,9 @@ async fn process_choice(
         finish_reason_str
     };
 
-    let matched_stop_value = answer_stop.map(Value::String).or_else(|| {
-        matched_stop.as_ref().map(|ms| match ms {
-            MatchedStop::Str(s) => Value::String(s.clone()),
-            MatchedStop::TokenId(t) => Value::Number(serde_json::Number::from(*t)),
-        })
+    let matched_stop_value = matched_stop.as_ref().map(|ms| match ms {
+        MatchedStop::Str(s) => Value::String(s.clone()),
+        MatchedStop::TokenId(t) => Value::Number(serde_json::Number::from(*t)),
     });
 
     let chat_logprobs = logprobs.map(|lp| token_logprobs_to_chat(lp, tokenizer));
@@ -526,15 +348,12 @@ async fn split_reasoning(
     opener: Option<&str>,
     literal: bool,
     as_written: bool,
-    mut answer: Option<&mut AnswerStops>,
 ) -> Result<ParserResult, String> {
     let opened: Cow<str> = match opener {
         Some(opener) => format!("{opener}{text}").into(),
         None => text.into(),
     };
-    // The stops are read on the parser's pieces, as streamed: a stop spans no reasoning,
-    // and the reasoning after one is not the reply's.
-    if opened.len() <= ONE_SHOT_MAX_BYTES && !as_written && answer.is_none() {
+    if opened.len() <= ONE_SHOT_MAX_BYTES && !as_written {
         let pooled = get_reasoning_parser(factory, configured, model);
         let mut parser = pooled.lock().await;
         return parser
@@ -542,10 +361,7 @@ async fn split_reasoning(
             .map_err(|e| e.to_string());
     }
     let Some(mut parser) = create_reasoning_parser(factory, configured, model) else {
-        return Ok(ParserResult::normal(match answer {
-            Some(answer) => cut_whole(answer, text),
-            None => text.to_string(),
-        }));
+        return Ok(ParserResult::normal(text.to_string()));
     };
     let (mut normal, mut reasoning, mut entered) = (String::new(), String::new(), false);
     // The opener is parsed, no answer of its own; a literal answer is read as written.
@@ -554,48 +370,19 @@ async fn split_reasoning(
     for (piece, literal, answers) in opener.chain(reply) {
         let result = read_piece(parser.as_mut(), piece, literal).map_err(|e| e.to_string())?;
         entered |= parser.is_in_reasoning() || !result.reasoning_text.is_empty();
-        let reasoned = !result.reasoning_text.is_empty();
-        match answer.as_deref_mut() {
-            Some(answer) if answers => {
-                let in_reasoning = parser.is_in_reasoning();
-                let ((sent, parsed), kept) =
-                    answer.read(&result.normal_text, reasoned, in_reasoning);
-                normal += &(sent + &parsed);
-                if kept {
-                    reasoning.push_str(&result.reasoning_text);
-                }
-            }
-            _ => {
-                if answers {
-                    normal.push_str(&result.normal_text);
-                }
-                reasoning.push_str(&result.reasoning_text);
-            }
+        if answers {
+            normal.push_str(&result.normal_text);
         }
-        if answer
-            .as_ref()
-            .is_some_and(|answer| answer.matched.is_some())
-        {
-            break;
-        }
+        reasoning.push_str(&result.reasoning_text);
     }
-    if answer
-        .as_ref()
-        .is_none_or(|answer| answer.matched.is_none())
-    {
-        // The parser holds an end that may start a marker (`<`) and has no flush: a piece no
-        // marker continues releases it, and is dropped again.
-        let flushed = parser
-            .parse_reasoning_streaming_incremental(FLUSH)
-            .map_err(|e| e.to_string())?;
-        let released = |text: &str| text.strip_suffix(FLUSH).unwrap_or(text).to_string();
-        let tail = released(&flushed.normal_text);
-        normal += &match answer.as_deref_mut() {
-            Some(answer) => cut_whole(answer, &tail),
-            None => tail,
-        };
-        reasoning.push_str(&released(&flushed.reasoning_text));
-    }
+    // The parser holds an end that may start a marker (`<`) and has no flush: a piece no
+    // marker continues releases it, and is dropped again.
+    let flushed = parser
+        .parse_reasoning_streaming_incremental(FLUSH)
+        .map_err(|e| e.to_string())?;
+    let released = |text: &str| text.strip_suffix(FLUSH).unwrap_or(text).to_string();
+    normal.push_str(&released(&flushed.normal_text));
+    reasoning.push_str(&released(&flushed.reasoning_text));
     if !entered {
         // The one-shot parse hands back a reply without reasoning as is, here but for a
         // declining closer the parser dropped.
@@ -615,13 +402,6 @@ async fn split_reasoning(
         normal.trim().to_string(),
         reasoning.to_string(),
     ))
-}
-
-/// `text`, the end of an answer, through `answer`'s stops: all of it, or what comes before
-/// the stop that cuts it.
-fn cut_whole(answer: &mut AnswerStops, text: &str) -> String {
-    let ((sent, parsed), (held, held_parsed)) = (answer.feed(text), answer.flush());
-    sent + &parsed + &held + &held_parsed
 }
 
 async fn parse_tool_calls(
@@ -731,7 +511,6 @@ mod split_reasoning_tests {
             opener,
             false,
             false,
-            None,
         )
         .await
         .unwrap()
@@ -747,17 +526,8 @@ mod split_reasoning_tests {
             let answer = "x".repeat(len);
             let parts = ["</mm:think>", answer.as_str()];
             let (text, read) = (parts.concat(), pieces(&parts));
-            let split = split_reasoning(
-                &factory,
-                Some(&name),
-                "m",
-                &read,
-                &text,
-                None,
-                false,
-                false,
-                None,
-            );
+            let split =
+                split_reasoning(&factory, Some(&name), "m", &read, &text, None, false, false);
             let result = split.await.unwrap();
             assert_eq!(result.reasoning_text, "", "len {len}");
             assert_eq!(result.normal_text, answer, "len {len}");
@@ -773,17 +543,7 @@ mod split_reasoning_tests {
         let count = ONE_SHOT_MAX_BYTES / "</mm:think>".len() + 2;
         let text = "</mm:think>".repeat(count);
         let read = pieces(&["</mm:think>", &text["</mm:think>".len()..]]);
-        let split = split_reasoning(
-            &factory,
-            Some(&name),
-            "m",
-            &read,
-            &text,
-            None,
-            false,
-            false,
-            None,
-        );
+        let split = split_reasoning(&factory, Some(&name), "m", &read, &text, None, false, false);
         let result = split.await.unwrap();
         assert_eq!(result.normal_text, "</mm:think>".repeat(count - 1));
     }

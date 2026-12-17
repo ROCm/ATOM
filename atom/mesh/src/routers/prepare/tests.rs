@@ -1105,8 +1105,6 @@ mod f_response_context {
             configured_reasoning_parser: None,
             prompt_opener: None,
             dialect: Default::default(),
-            answer_stops: Vec::new(),
-            prompt_tokens: 0,
         }
     }
 
@@ -1157,8 +1155,6 @@ mod f_response_context {
             configured_reasoning_parser: None,
             prompt_opener: None,
             dialect: Default::default(),
-            answer_stops: Vec::new(),
-            prompt_tokens: 0,
         };
         assert_eq!(ctx.headers.as_ref().unwrap().get("x-trace").unwrap(), "abc");
     }
@@ -1184,8 +1180,6 @@ mod f_response_context {
             configured_reasoning_parser: None,
             prompt_opener: None,
             dialect: Default::default(),
-            answer_stops: Vec::new(),
-            prompt_tokens: 0,
         };
         assert!(ctx.processed_messages.is_none());
     }
@@ -1848,123 +1842,6 @@ mod i_atom_structured_output {
             let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
             let prepared = prepare_chat(Arc::new(request), None, Some("m".into()), &app);
             assert_eq!(prepared.unwrap().0.text, rendered);
-        }
-    }
-
-    /// An ATOM chat's stops its answer can show are read on the answer by the router, as
-    /// ATOM's HTTP chat reads them; one holding a special token stays with the engine. With a
-    /// JSON response format, whose grammar refuses stops, and on another runtime, all go to
-    /// the engine.
-    #[tokio::test]
-    async fn an_atom_chat_s_stops_are_read_on_its_answer() {
-        use crate::protocols::common::StringOrArray;
-        use crate::tokenizer::{
-            huggingface::HuggingFaceTokenizer, registry::TokenizerRegistry, traits::Tokenizer,
-        };
-
-        let stops = || vec!["</block>".to_string(), "<|im_end|>".to_string()];
-        let text = json!({"type": "text"});
-        let json_object = json!({"type": "json_object"});
-        for (runtime, format, answer, engine) in [
-            (
-                RuntimeType::Atom,
-                &text,
-                vec!["</block>"],
-                vec!["<|im_end|>"],
-            ),
-            (
-                RuntimeType::Atom,
-                &json_object,
-                vec![],
-                vec!["</block>", "<|im_end|>"],
-            ),
-            (
-                RuntimeType::Sglang,
-                &text,
-                vec![],
-                vec!["</block>", "<|im_end|>"],
-            ),
-        ] {
-            let template = "{{ messages[0].content }}";
-            let config = json!({ "chat_template": template });
-            let dir = test_mocks::tokenizer::byte_level_tokenizer_dir(&[], false, config);
-            let path = dir.path().join("tokenizer.json");
-            let tokenizer: Arc<dyn Tokenizer> =
-                Arc::new(HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap());
-            let registry = Arc::new(TokenizerRegistry::new());
-            let id = TokenizerRegistry::generate_id();
-            let loaded = registry.load(&id, "m", "t", || async { Ok(tokenizer) });
-            loaded.await.unwrap();
-            let app = test_mocks::app_context::app_context_with_tokenizer_registry(registry);
-            let runtime_is_atom = runtime == RuntimeType::Atom;
-            let worker = BasicWorkerBuilder::new("grpc://worker:1")
-                .runtime_type(runtime)
-                .model_id("m")
-                .label("chat_template", template);
-            test_mocks::app_context::register_worker(&app, Arc::new(worker.build()));
-            let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
-                              "stop": stops(), "response_format": format});
-            let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
-            let prepared = prepare_chat(Arc::new(request), None, Some("m".into()), &app);
-            let (payload, ctx) = prepared.unwrap();
-            assert_eq!(ctx.answer_stops, answer);
-            let engine = engine.into_iter().map(String::from).collect();
-            assert_eq!(payload.stop.stop, Some(StringOrArray::Array(engine)));
-            // Read on the answer, an unstreamed reply's tokens are streamed to read them
-            // as they come; n above 1 is answered whole.
-            assert_eq!(payload.stream, !ctx.answer_stops.is_empty());
-            let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
-                              "stop": stops(), "n": 2});
-            let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
-            let prepared = prepare_chat(Arc::new(request), None, Some("m".into()), &app);
-            assert!(!prepared.unwrap().0.stream);
-            // Read on the answer, they are capped as ATOM's HTTP chat caps them.
-            let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
-                              "stop": ["x".repeat(1025)]});
-            let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
-            let prepared = prepare_chat(Arc::new(request), None, Some("m".into()), &app);
-            assert_eq!(prepared.is_err(), runtime_is_atom);
-        }
-    }
-
-    /// A chat whose tool parser names no call openers (`json`, which `gpt-4*` maps to) keeps its
-    /// stops with the engine: nothing would tell its calls from the answer the stops end.
-    #[tokio::test]
-    async fn an_atom_chat_whose_tool_parser_names_no_openers_keeps_its_stops() {
-        use crate::protocols::common::StringOrArray;
-        use crate::tokenizer::{
-            huggingface::HuggingFaceTokenizer, registry::TokenizerRegistry, traits::Tokenizer,
-        };
-
-        let template = "{{ messages[0].content }}";
-        let config = json!({ "chat_template": template });
-        let dir = test_mocks::tokenizer::byte_level_tokenizer_dir(&[], false, config);
-        let path = dir.path().join("tokenizer.json");
-        let tokenizer: Arc<dyn Tokenizer> =
-            Arc::new(HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap());
-        let registry = Arc::new(TokenizerRegistry::new());
-        let id = TokenizerRegistry::generate_id();
-        let loaded = registry.load(&id, "gpt-4o", "t", || async { Ok(tokenizer) });
-        loaded.await.unwrap();
-        let app = test_mocks::app_context::app_context_with_tokenizer_registry(registry);
-        let worker = BasicWorkerBuilder::new("grpc://worker:1")
-            .runtime_type(RuntimeType::Atom)
-            .model_id("gpt-4o")
-            .label("chat_template", template);
-        test_mocks::app_context::register_worker(&app, Arc::new(worker.build()));
-        let tool = json!({"type": "function", "function": {"name": "f", "parameters": {}}});
-        for (tools, answer) in [
-            (json!([tool]), Vec::<&str>::new()),
-            (Value::Null, vec!["##"]),
-        ] {
-            let body = json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}],
-                              "tools": tools, "stop": ["##"]});
-            let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
-            let prepared = prepare_chat(Arc::new(request), None, Some("gpt-4o".into()), &app);
-            let (payload, ctx) = prepared.unwrap();
-            assert_eq!(ctx.answer_stops, answer, "{tools}");
-            let engine = (answer.is_empty()).then(|| StringOrArray::Array(vec!["##".into()]));
-            assert_eq!(payload.stop.stop, engine, "{tools}");
         }
     }
 
