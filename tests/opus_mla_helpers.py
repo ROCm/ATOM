@@ -1,20 +1,19 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """What the opus flat-row MLA decode tests share: an ``MLAAttention`` built
-with only its decode portion (tests/gpu/model_ops/test_opus_mla_layer.py with
-stand-in kernels, tests/gpu/model_ops/test_opus_mla_gpu.py with the real
-one)."""
+with only its decode portion (tests/model_ops/test_opus_mla_layer.py on the
+AITER stand-ins, tests/gpu/model_ops/test_opus_mla_gpu.py with the real
+kernel). The class is the caller's: the stand-ins load their own
+``attention_mla``."""
 
 import torch
-
-from atom.model_ops import attention_mla
 
 HEADS, RANK, ROPE = 16, 512, 64
 
 
-def _layer(dcp_world_size=1, heads=HEADS, device="cpu"):
+def _layer(mla_attention, dcp_world_size=1, heads=HEADS, device="cpu"):
     # Only the decode portion, as tests/gpu/model_ops/test_mla_sparse_mtp_plan_rows.
-    layer = attention_mla.MLAAttention.__new__(attention_mla.MLAAttention)
+    layer = mla_attention.__new__(mla_attention)
     torch.nn.Module.__init__(layer)
     layer.num_heads = heads
     layer.head_pad = 0

@@ -1284,10 +1284,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_V4_HCA_PERSIST_MIN_ROWS": lambda: int(
         os.getenv("ATOM_V4_HCA_PERSIST_MIN_ROWS", "15")
     ),
-    # MLA MTP target decode (round-robin DCP, or none) on aiter's opus flat-row
-    # kernel (OpusMlaFlatDecode) instead of mla_decode_fwd, for the decode
-    # buckets aiter measured it faster at (aiter's mla_flat.min_batch). gfx950,
-    # fp8 KV; every other decode keeps mla_decode_fwd. Off by default.
+    # MLA MTP decode (round-robin DCP, or none) on aiter's opus flat-row kernel
+    # (OpusMlaFlatDecode) instead of mla_decode_fwd, for the decode buckets
+    # aiter measured it faster at (aiter's mla_flat.min_batch): the target's,
+    # and an MTP drafter's first step where its KV matches the target's.
+    # gfx950, fp8 KV; every other decode keeps mla_decode_fwd. Off by default.
     "ATOM_OPUS_MLA": lambda: _flag_env("ATOM_OPUS_MLA"),
     # Route the paged decode to aiter's FlyDSL kernel (with its work planner)
     # instead of gluon. Needs aiter with #5809.

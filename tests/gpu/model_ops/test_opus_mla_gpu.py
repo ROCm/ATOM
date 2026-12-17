@@ -415,41 +415,56 @@ def test_dcp1_contexts_as_short_as_the_query():
     torch.testing.assert_close(lse, ref_lse, atol=LSE_TOL, rtol=0)
 
 
+SHORT_BS, SHORT_Q, SHORT_HEADS = 8, 4, 96
+
+
+def _short_inputs(world):
+    """A few tokens into each request: from ``world`` tokens (and at least the
+    query's), so every rank holds a key of every request. The same on every
+    rank."""
+    ctxs = [max(world, SHORT_Q) + i for i in range(SHORT_BS)]
+    g_indptr = _indptr(ctxs)
+    g = torch.Generator().manual_seed(0)
+    q = torch.randn((SHORT_BS * SHORT_Q, SHORT_HEADS, DIM), generator=g)
+    kv = torch.randn((int(g_indptr[-1]), DIM), generator=g)
+    return ctxs, g_indptr, q.to(DEV).to(dtypes.fp8), kv.to(DEV).to(dtypes.fp8)
+
+
+def _short_rank_step(world, rank, ctxs, g_indptr, q, kv):
+    """Rank ``rank``'s decode of the group's step: its share of the keys, at
+    the slots its CSR names. Returns the step and which rows see a key."""
+    step = _Step(SHORT_BS, SHORT_Q, 64, heads=SHORT_HEADS, world=world, rank=rank)
+    step.fill(ctxs, seed=rank)
+    step.q.copy_(q)
+    local = step.kv.view(-1, DIM).view(torch.uint8)
+    for b, n in enumerate(step.lens):
+        start = int(step.kv_indptr_np[b])
+        slots = step.kv_indices[start : start + n].long()
+        local[slots] = kv[g_indptr[b] + rank : g_indptr[b + 1] : world].view(
+            torch.uint8
+        )
+    _, _, sees = step.reference()
+    return step, sees
+
+
 def test_short_contexts_merge_across_the_dcp_group():
     """Each rank's partials, merged by ATOM's combine, are the whole-context
     attention -- also a few tokens into a request, where a rank holds keys none
     of which a query row may see yet. ``mla_decode_fwd`` reports such a row as
     O = 0 at LSE -inf; this kernel leaves O NaN at an LSE of -3e38, which the
-    merge has to weigh at zero all the same."""
+    merge has to weigh at zero all the same. The mailbox merge is
+    test_short_contexts_merge_through_the_mailbox_in_a_graph."""
     import triton
 
     from atom.model_ops.dcp_ops import _dcp_a2a_combine_kernel
 
-    bs, q_len, heads = 8, 4, 96
-    rows = bs * q_len
-    # from W tokens, so every rank holds a key of every request
-    ctxs = [W + i for i in range(bs)]
-    g_indptr = _indptr(ctxs)
-    g = torch.Generator(device=DEV).manual_seed(0)
-    q = torch.randn((rows, heads, DIM), generator=g, device=DEV).to(dtypes.fp8)
-    kv = torch.randn((int(g_indptr[-1]), DIM), generator=g, device=DEV).to(dtypes.fp8)
-
+    rows, heads, q_len = SHORT_BS * SHORT_Q, SHORT_HEADS, SHORT_Q
+    ctxs, g_indptr, q, kv = _short_inputs(W)
     outs = torch.empty((W, rows, heads, DV), dtype=torch.bfloat16, device=DEV)
     lses = torch.empty((W, rows, heads), dtype=torch.float32, device=DEV)
     unseen = 0
     for rank in range(W):
-        step = _Step(bs, q_len, 64, heads=heads, world=W, rank=rank)
-        step.fill(ctxs, seed=rank)
-        step.q.copy_(q)
-        # this rank's share of the group's keys, at the slots its CSR names
-        local = step.kv.view(-1, DIM).view(torch.uint8)
-        for b, n in enumerate(step.lens):
-            start = int(step.kv_indptr_np[b])
-            slots = step.kv_indices[start : start + n].long()
-            local[slots] = kv[g_indptr[b] + rank : g_indptr[b + 1] : W].view(
-                torch.uint8
-            )
-        _, _, sees = step.reference()
+        step, sees = _short_rank_step(W, rank, ctxs, g_indptr, q, kv)
         lses[rank] = step.decode(step.plan())
         outs[rank] = step.o
         assert not outs[rank][sees].isnan().any()
@@ -483,6 +498,83 @@ def test_short_contexts_merge_across_the_dcp_group():
     assert bool(sees.all()) and not merged.isnan().any()
     assert _rms_err(merged, ref_o) < 5e-2
     torch.testing.assert_close(merged_lse, ref_lse, atol=LSE_TOL, rtol=0)
+
+
+def _mailbox_worker(rank, world, init, results):
+    import torch.distributed as dist
+
+    from atom.model_ops import dcp_ops
+
+    global DEV
+    DEV = torch.device("cuda", rank)
+    torch.cuda.set_device(DEV)
+    dist.init_process_group("nccl", init_method=init, rank=rank, world_size=world)
+    group = SimpleNamespace(
+        world_size=world,
+        rank_in_group=rank,
+        cpu_group=dist.new_group(backend="gloo"),
+        device_group=dist.group.WORLD,
+    )
+    rows, own = SHORT_BS * SHORT_Q, SHORT_HEADS // world
+    assert dcp_ops.prepare_dcp_mailbox(group, own, DV, max_tokens=rows)
+    ctxs, g_indptr, q, kv = _short_inputs(world)
+    step, sees = _short_rank_step(world, rank, ctxs, g_indptr, q, kv)
+    plan = step.plan()
+    step.decode(plan)
+    # as decode is captured: the kernel and the merge in one graph
+    graph, side = torch.cuda.CUDAGraph(), torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side), torch.cuda.graph(graph, stream=side):
+        lse = step.decode(plan)
+        merged = dcp_ops.dcp_lse_merge(step.o, lse, group, "mailbox")
+    torch.cuda.current_stream().wait_stream(side)
+    assert sum(dcp_ops._MAILBOX_LAUNCHES.values()) == 1
+    step.o.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+
+    assert bool((lse[~sees] < -1e38).all())
+    ref_o, _, ref_sees = _reference(
+        q,
+        kv,
+        g_indptr,
+        torch.arange(kv.shape[0], device=DEV),
+        ctxs,
+        SHORT_Q,
+        1,
+        0,
+        SCALE,
+    )
+    assert bool(ref_sees.all())
+    assert merged.shape == (rows, own, DV) and not merged.isnan().any()
+    assert _rms_err(merged, ref_o[:, rank * own : (rank + 1) * own]) < 5e-2
+    dist.barrier()
+    results[rank] = int((~sees).sum())
+    dist.destroy_process_group()
+
+
+@pytest.mark.multi_gpu(2)
+def test_short_contexts_merge_through_the_mailbox_in_a_graph():
+    """Under DCP on gfx950 a graph-captured decode merges through aiter's
+    mailbox combine (``comm_backend`` auto): the rows a rank's opus partial
+    leaves NaN at LSE -3e38 weigh nothing there either. Over every visible GPU,
+    up to DCP8."""
+    import os
+    import tempfile
+
+    import torch.multiprocessing as mp
+
+    world = min(torch.cuda.device_count(), W)
+    with tempfile.TemporaryDirectory() as tmp:
+        results = mp.Manager().dict()
+        mp.spawn(
+            _mailbox_worker,
+            args=(world, f"file://{os.path.join(tmp, 'init')}", results),
+            nprocs=world,
+            join=True,
+        )
+    assert sorted(results) == list(range(world))
+    assert sum(results.values())
 
 
 # ---- the wiring: a real builder publishes the plan, a real layer runs it
@@ -552,7 +644,12 @@ def layer_of(monkeypatch):
     )
 
     def make(builder):
-        layer = _layer(builder.dcp_world_size, builder.persistent_num_heads, DEV)
+        layer = _layer(
+            attention_mla.MLAAttention,
+            builder.dcp_world_size,
+            builder.persistent_num_heads,
+            DEV,
+        )
         layer.dcp_rank = builder.dcp_rank
         return layer
 

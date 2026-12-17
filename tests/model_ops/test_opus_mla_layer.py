@@ -4,9 +4,8 @@
 """Which kernel ``MLAAttention._forward_decode`` reaches with an opus flat-row
 plan (``ATOM_OPUS_MLA``) on the step's metadata, and what it passes it.
 
-Stand-ins replace both kernels, so none runs. ``attention_mla`` imports aiter's
-Triton MLA, whose arch probe needs a visible GPU, so these are in the GPU suite;
-the gate and the builder's side are tests/compile_only/test_opus_mla_dispatch.py.
+Runs against the AITER stand-ins with both kernels replaced, so the CPU job runs
+it; the real kernel's side is tests/gpu/model_ops/test_opus_mla_gpu.py.
 """
 
 from __future__ import annotations
@@ -15,10 +14,13 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from aiter_stub import atom_under_stubs
 from opus_mla_helpers import HEADS, RANK, ROPE, _layer
 
-from atom.model_ops import attention_mla, opus_mla
-from atom.utils.forward_context import AttentionMetaData
+with atom_under_stubs() as load:
+    attention_mla = load("atom.model_ops.attention_mla")
+    opus_mla = load("atom.model_ops.opus_mla")
+    forward_context = load("atom.utils.forward_context")
 
 FP8 = torch.float8_e4m3fn
 Q_LEN, BS = 4, 3
@@ -26,7 +28,7 @@ Q_LEN, BS = 4, 3
 
 def _metadata(plan):
     i32 = torch.int32
-    metadata = AttentionMetaData(
+    metadata = forward_context.AttentionMetaData(
         max_seqlen_q=Q_LEN,
         cu_seqlens_q=torch.arange(0, (BS + 1) * Q_LEN, Q_LEN, dtype=i32),
         kv_indptr=torch.arange(0, (BS + 1) * 8, 8, dtype=i32),
@@ -38,10 +40,21 @@ def _metadata(plan):
     return metadata
 
 
+def _kernel_refuses(num_heads, max_q_len, *, kv_dtype, q_dtype=None, kv_dim=None, **kw):
+    """aiter's ``unsupported_reason`` at these tests' shapes: an FP8 query and
+    KV cache of 576-wide rows."""
+    if kv_dtype != FP8 or q_dtype not in (None, FP8):
+        return "not FP8"
+    if kv_dim not in (None, RANK + ROPE):
+        return "not 576 wide"
+    return None
+
+
 @pytest.fixture
 def calls(monkeypatch):
     """The kernel each ``_forward_decode`` reached, with its arguments."""
     seen = []
+    monkeypatch.setattr(opus_mla, "unsupported_reason", _kernel_refuses)
     monkeypatch.setattr(
         attention_mla, "get_dp_group", lambda: SimpleNamespace(world_size=1)
     )
@@ -68,9 +81,13 @@ def _decode(layer, metadata, rows=BS * Q_LEN, dtype=FP8, **kwargs):
     return layer._forward_decode(q, kv, metadata, **kwargs)
 
 
+def _mla(**kwargs):
+    return _layer(attention_mla.MLAAttention, **kwargs)
+
+
 def test_layer_runs_the_steps_plan(calls):
     plan = opus_mla.OpusMlaPlan(None, HEADS, Q_LEN)
-    layer, metadata = _layer(), _metadata(plan)
+    layer, metadata = _mla(), _metadata(plan)
     _decode(layer, metadata)
     ((name, args, kwargs),) = calls
     assert name == "opus" and args[0] is plan
@@ -91,7 +108,7 @@ def test_layer_runs_the_steps_plan(calls):
 
 
 def test_layer_passes_round_robin_cp_and_returns_the_lse(calls):
-    layer = _layer(dcp_world_size=8)
+    layer = _mla(dcp_world_size=8)
     metadata = _metadata(opus_mla.OpusMlaPlan(None, HEADS, Q_LEN))
     o, lse = _decode(layer, metadata, return_lse=True)
     ((name, _, kwargs),) = calls
@@ -102,15 +119,15 @@ def test_layer_passes_round_robin_cp_and_returns_the_lse(calls):
 
 
 def test_layer_without_a_plan_keeps_mla_decode_fwd(calls):
-    _decode(_layer(), _metadata(None))
+    _decode(_mla(), _metadata(None))
     assert [name for name, _, _ in calls] == ["mla_decode_fwd"]
 
 
-def test_drafter_steps_keep_mla_decode_fwd(calls):
+def test_drafter_step_0_runs_the_plan_and_later_steps_keep_mla_decode_fwd(calls):
     """The MTP drafter runs on the target's metadata. Its step 0 is the
     target's decode over the scheduled rows; later steps rewrite the metadata
     to one token a request, and DSpark's draft block clears ``causal``."""
-    layer = _layer()
+    layer = _mla()
     metadata = _metadata(opus_mla.OpusMlaPlan(None, HEADS, Q_LEN))
     _decode(layer, metadata, rows=(BS - 1) * Q_LEN)
     metadata.max_seqlen_q = 1
@@ -126,7 +143,7 @@ def test_drafter_steps_keep_mla_decode_fwd(calls):
 
 
 def test_a_layer_of_another_width_or_dtype_keeps_mla_decode_fwd(calls):
-    _decode(_layer(), _metadata(opus_mla.OpusMlaPlan(None, 96, Q_LEN)))
+    _decode(_mla(), _metadata(opus_mla.OpusMlaPlan(None, 96, Q_LEN)))
     plan = opus_mla.OpusMlaPlan(None, HEADS, Q_LEN)
-    _decode(_layer(), _metadata(plan), dtype=torch.bfloat16)
+    _decode(_mla(), _metadata(plan), dtype=torch.bfloat16)
     assert [name for name, _, _ in calls] == ["mla_decode_fwd"] * 2

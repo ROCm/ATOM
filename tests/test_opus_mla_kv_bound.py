@@ -3,8 +3,9 @@
 
 """What the MLA builder decides about the opus flat-row decode (``ATOM_OPUS_MLA``):
 the 4 GiB bound it checks against holds for the pool sizing later builds and
-reaches the gate, a cache format the kernel cannot read builds nothing, and a
-TBO-split bucket or a cache ``check_kv`` refuses keeps ``mla_decode_fwd``.
+reaches the gate, a cache format the kernel cannot read builds nothing, a
+TBO-split bucket or a cache ``check_kv`` refuses keeps ``mla_decode_fwd``, and
+``finish_decode`` and graph capture publish the plan the layer runs.
 
 Runs against the AITER stand-ins, so the CPU job runs it too.
 """
@@ -14,6 +15,7 @@ from __future__ import annotations
 import logging
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from aiter_stub import atom_under_stubs
@@ -223,3 +225,135 @@ def test_a_cache_check_kv_refuses_turns_the_decode_off(load):
     assert builder.opus_decode is None
     builder = _builder(_Opus())
     assert opus_for(builder, 4, 6, False) is builder.opus_decode is not None
+
+
+class _Planner(_Opus):
+    """Records the plans the builder publishes."""
+
+    def __init__(self):
+        super().__init__()
+        self.asked, self.plans = [], []
+
+    def takes(self, bs, max_q_len):
+        self.asked.append((bs, max_q_len))
+        return True
+
+    def plan(self, kv_indptr, q_lens, max_q_len):
+        self.plans.append((kv_indptr.tolist(), list(q_lens), max_q_len))
+        return "step plan"
+
+    def capture_plan(self, max_q_len):
+        self.plans.append(("capture", max_q_len))
+        return "capture plan"
+
+
+def _publishing_builder(aiter_mla, utils, opus, bs=4, q_len=4):
+    """A non-DCP dense MLA builder over host-only buffers, its persistent
+    work plan and token tables stubbed out."""
+    i32 = {"dtype": torch.int32, "device": "cpu", "pin_memory": False}
+    tokens = bs * q_len
+    var = {
+        name: utils.CpuGpuBuffer(n, **i32)
+        for name, n in {
+            "slot_mapping": tokens,
+            "positions": tokens,
+            "context_lens": bs,
+            "kv_last_page_lens": bs,
+            "cu_seqlens_q": bs + 1,
+            "kv_indptr": bs + 1,
+            "kv_indices": 64,
+        }.items()
+    }
+    var["block_tables"] = utils.CpuGpuBuffer(bs, 2, **i32)
+    var["mtp_k"] = q_len - 1
+    builder = object.__new__(aiter_mla.AiterMLAMetadataBuilder)
+    builder.model_runner = SimpleNamespace(forward_vars=var, block_size=1)
+    builder.block_size, builder.block_ratio = 1, 1
+    builder.dcp_world_size, builder.index_kpool = 1, 1
+    builder.is_sparse = builder._publishes_dcp_local_lens = False
+    builder.dtype_q = FP8
+    builder.opus_decode, builder.kv_pool = opus, None
+    for name in (
+        "publish_capture_layout",
+        "set_mla_persistent_worker_buffers",
+        "_build_token_block_tables",
+        "_attach_selection",
+        "_decode_index_rows",
+        "_mtp_index_rows",
+    ):
+        setattr(builder, name, lambda *a, **kw: {})
+    return builder, var
+
+
+def _finish(monkeypatch, aiter_mla, builder, var, ubatches=None):
+    """``finish_decode`` of a step that schedules 3 of the bucket's 4 rows, at
+    query lengths 4, 4 and 3."""
+    parent = next(
+        cls
+        for cls in aiter_mla.AiterMLAMetadataBuilder.__mro__[1:]
+        if "finish_decode" in vars(cls)
+    )
+    monkeypatch.setattr(parent, "finish_decode", lambda self, *args: None)
+    monkeypatch.setattr(aiter_mla, "kv_indices_generate_triton", lambda *a: None)
+    var["kv_indptr"].np[:] = [0, 10, 25, 31, 31]
+    var["cu_seqlens_q"].np[:] = [0, 4, 8, 11, 11]
+    batch = SimpleNamespace(
+        total_seqs_num_decode=3,
+        total_seqs_num_prefill=0,
+        total_tokens_num_decode=11,
+        total_tokens_num=11,
+        num_scheduled_tokens=np.array([4, 4, 3], dtype=np.int32),
+    )
+    metadata = SimpleNamespace(
+        block_tables=None,
+        kv_indices=None,
+        kv_indptr=None,
+        max_seqlen_k=1,
+        ubatches=ubatches,
+        opus_plan=None,
+    )
+    builder.finish_decode(batch, metadata, 4, 16, 4)
+    return metadata
+
+
+def test_a_decode_step_publishes_its_plan_over_the_scheduled_requests(
+    monkeypatch, load
+):
+    """The bucket is the graph's (4 rows); the plan covers the 3 scheduled
+    requests, each at its own query length."""
+    aiter_mla = load("atom.model_ops.attentions.aiter_mla")
+    utils = load("atom.utils")
+    opus = _Planner()
+    builder, var = _publishing_builder(aiter_mla, utils, opus)
+    metadata = _finish(monkeypatch, aiter_mla, builder, var)
+    assert opus.asked == [(4, 4)]
+    assert opus.plans == [([0, 10, 25, 31], [4, 4, 3], 4)]
+    assert metadata.opus_plan == "step plan"
+
+
+def test_a_tbo_split_decode_step_publishes_no_plan(monkeypatch, load):
+    aiter_mla = load("atom.model_ops.attentions.aiter_mla")
+    utils = load("atom.utils")
+    opus = _Planner()
+    builder, var = _publishing_builder(aiter_mla, utils, opus)
+    metadata = _finish(monkeypatch, aiter_mla, builder, var, ubatches=["ub0"])
+    assert opus.plans == [] and metadata.opus_plan is None
+
+
+def test_a_capture_publishes_an_empty_plan(load):
+    aiter_mla = load("atom.model_ops.attentions.aiter_mla")
+    utils = load("atom.utils")
+    opus = _Planner()
+    builder, _ = _publishing_builder(aiter_mla, utils, opus)
+    metadata, _ = builder.build_for_cudagraph_capture(4)
+    assert opus.asked == [(4, 4)]
+    assert opus.plans == [("capture", 4)]
+    assert metadata.opus_plan == "capture plan"
+
+
+def test_a_capture_without_the_decode_publishes_no_plan(load):
+    aiter_mla = load("atom.model_ops.attentions.aiter_mla")
+    utils = load("atom.utils")
+    builder, _ = _publishing_builder(aiter_mla, utils, None)
+    metadata, _ = builder.build_for_cudagraph_capture(4)
+    assert metadata.opus_plan is None

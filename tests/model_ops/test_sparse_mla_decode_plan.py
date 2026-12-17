@@ -202,6 +202,7 @@ def setup(
         max_seqlen_q=max_q,
         causal=True,
         kv_indices=None,
+        opus_plan=None,
         **{
             name: value.gpu
             for name, value in var.items()

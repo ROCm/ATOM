@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""MTP target decode on aiter's opus flat-row MLA kernel (``ATOM_OPUS_MLA``).
+"""MTP decode on aiter's opus flat-row MLA kernel (``ATOM_OPUS_MLA``): the
+target's, and an MTP drafter's first step where its KV matches the target's
+(:meth:`OpusMlaPlan.serves`).
 
 ``aiter.ops.opus.mla_flat.OpusMlaFlatDecode`` runs a decode step off a plan the
 host builds from the step's ``kv_indptr``: one stage-1 launch over every
