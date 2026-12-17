@@ -422,14 +422,24 @@ python -m sglang.bench_serving --backend sglang --host 127.0.0.1 --port 30080 \
 - TP1 only: to keep the ~95 GiB PLE n-gram table out of HBM, pass
   `--ple-offload-embedding` and export `HSA_USERPTR_FOR_PAGED_MEM=0` before
   starting the server. The table is then page-locked host memory read over UVA.
-  ATOM cannot set the variable for SGLang's workers, so without it, or with a
-  load format that does not run ATOM's loader (`dummy`, `sharded_state`,
-  `remote`, `remote_instance`), the table stays in HBM and the server logs why.
-  An earlier revision, without the `--ple-offload-embedding` and
-  `HSA_USERPTR_FOR_PAGED_MEM` gates, was smoke-tested on one MI308X (FP8
-  checkpoint, TP1, MTP): the server started and served a chat completion. This
-  revision has not been run on a GPU. There is no accuracy or performance
-  result, and no TP2 / TP4 run.
+  It stays in HBM, and the server logs why, unless all of these hold:
+  SGLang runs TP1 (at TP2 / TP4 the flag is ignored); its in-effect load format
+  runs ATOM's loader (`auto`, `pt`, `safetensors`, `npcache`, `fastsafetensors`
+  or `instanttensor`, not `dummy`, `sharded_state`, `remote` or
+  `remote_instance`; a remote-URL model path resolves `--load-format auto` to
+  `remote`); `HSA_USERPTR_FOR_PAGED_MEM=0` is exported (ATOM cannot set it for
+  SGLang's workers); `ATOM_ENGRAM_UVA` is left at its default `1`; the GPU is
+  gfx950 or gfx942; and page-locking succeeds.
+  Before assuming the table left HBM, check the server log for
+  `n-gram table page-locked on the host, <size> GiB on this rank`. A refusal
+  logs `PLE n-gram table: in HBM (<cause>)` (causes:
+  `plugin mode, ple_host_table off`, `plugin mode: export
+  HSA_USERPTR_FOR_PAGED_MEM=0 ...`, `ATOM_ENGRAM_UVA=0`, `host table not
+  validated on <arch>`, `dummy load`) and, with `--ple-offload-embedding` passed,
+  `PLE n-gram table: ple_host_table off (<reason>)` naming the TP size or the
+  load format; a failed pin logs `page-locking the n-gram table on the host
+  failed; falling back to HBM`. Only TP1 has been run; there is no TP2 / TP4
+  run and no accuracy or performance result.
 - Validation covers text requests, concurrent mixed lengths, long prompts,
   slot reuse, and eager fallback above the largest captured batch followed by
   graph replay. It does not establish
