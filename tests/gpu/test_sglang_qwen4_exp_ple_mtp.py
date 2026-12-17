@@ -582,3 +582,110 @@ def test_write_ple_checkpoint_windows_skips_masked_rows_and_slots():
         ngram_c[5], torch.tensor([77, 88], dtype=torch.int64, device=DEVICE)
     )
     assert torch.all(conv_c[5] == 1.25)
+
+
+@torch.inference_mode()
+def test_real_ple_layer_writes_scratch_before_committing_accepted_history(monkeypatch):
+    """The layer must pass both output pools to its real stateful kernels."""
+    from atom.model_ops.attentions.qwen4_exp_attn import Qwen4ExpPLEMetadata
+    from atom.model_ops.qwen4_exp import ple_layer
+
+    class TinyEmbedding(torch.nn.Module):
+        def __init__(self, config, *_args, **_kwargs):
+            super().__init__()
+            self.eos_token_id = config.eos_token_id
+            self.ngram_size = config.ngram_size
+
+        def forward(self, ids, _starts, _context):
+            return torch.nn.functional.one_hot(ids % 8, 8).to(torch.bfloat16)
+
+    class TorchProjection(torch.nn.Module):
+        def __init__(self, inputs, outputs, *, bias=False, **_kwargs):
+            super().__init__()
+            self.linear = torch.nn.Linear(inputs, outputs, bias=bias)
+
+        def forward(self, values, *, otype):
+            return self.linear(values).to(otype)
+
+    # Small weight backends avoid process-group/checkpoint setup. The PLE
+    # constructor, forward, norms, gate, state writers and commit are real.
+    monkeypatch.setattr(ple_layer, "Qwen4ExpNGramEmbedding", TinyEmbedding)
+    monkeypatch.setattr(ple_layer, "ReplicatedLinear", TorchProjection)
+    config = SimpleNamespace(
+        hidden_size=8,
+        hc_count=1,
+        ple_embed_dim=8,
+        ple_conv_kernel_size=4,
+        ngram_size=3,
+        eos_token_id=0,
+        rms_norm_eps=1e-6,
+    )
+    torch.manual_seed(17)
+    layer = ple_layer.Qwen4ExpPLELayer(config, max_total_tokens=6, max_num_reqs=2).to(
+        device=DEVICE, dtype=torch.bfloat16
+    )
+    for parameter in layer.parameters():
+        parameter.uniform_(-0.125, 0.125)
+    rows, width, channels, history = 2, 3, 8, layer.conv_state_len
+    ids = torch.arange(1, 7, device=DEVICE, dtype=torch.int64).reshape(rows, width)
+    hidden = torch.randn(rows, width, channels, device=DEVICE, dtype=torch.bfloat16)
+    slots = torch.tensor([3, 5], device=DEVICE, dtype=torch.int32)
+    accepted = torch.tensor([1, 3], device=DEVICE, dtype=torch.int32)
+    conv = torch.zeros(8, channels, history, device=DEVICE, dtype=torch.bfloat16)
+    ngram = torch.zeros(8, 2, device=DEVICE, dtype=torch.int64)
+    ref_conv, ref_ngram = conv.clone(), ngram.clone()
+    scratch_conv = torch.full(
+        (rows, channels, history + width), -77, device=DEVICE, dtype=torch.bfloat16
+    )
+    scratch_ngram = torch.full((rows, 2 + width), -77, device=DEVICE, dtype=torch.int64)
+    metadata = Qwen4ExpPLEMetadata(
+        query_start_loc=torch.arange(rows + 1, device=DEVICE, dtype=torch.int32)
+        * width,
+        ngram_state=ngram,
+        conv_state=conv,
+        state_indices_in=slots,
+        state_indices_out=torch.arange(rows, device=DEVICE, dtype=torch.int32),
+        has_initial_state=torch.zeros(rows, device=DEVICE, dtype=torch.bool),
+        num_accepted_tokens=torch.zeros(rows, device=DEVICE, dtype=torch.int32),
+        ngram_state_out=scratch_ngram,
+        conv_state_out=scratch_conv,
+    )
+    speculative = layer.forward_with_state(
+        hidden.flatten(0, 1), ids.flatten(), metadata
+    ).reshape(rows, width, channels)
+    assert torch.equal(conv, ref_conv) and torch.equal(ngram, ref_ngram)
+    assert bool((scratch_conv != -77).all())
+    assert bool((scratch_ngram != -77).all())
+
+    for step in range(width):
+        active_slots = slots.masked_fill(accepted <= step, -1)
+        reference_metadata = Qwen4ExpPLEMetadata(
+            query_start_loc=torch.arange(rows + 1, device=DEVICE, dtype=torch.int32),
+            ngram_state=ref_ngram,
+            conv_state=ref_conv,
+            state_indices_in=active_slots,
+            state_indices_out=active_slots,
+            has_initial_state=torch.full(
+                (rows,), step > 0, device=DEVICE, dtype=torch.bool
+            ),
+        )
+        reference_output = layer.forward_with_state(
+            hidden[:, step].contiguous(), ids[:, step].contiguous(), reference_metadata
+        )
+        active = accepted > step
+        torch.testing.assert_close(
+            speculative[active, step], reference_output[active], atol=0.016, rtol=0.016
+        )
+    commit_ple_spec_state(
+        scratch_ngram,
+        scratch_conv,
+        metadata.state_indices_out,
+        slots,
+        accepted - 1,
+        history_width=2,
+        conv_state_len=history,
+        dst_ngram_state=ngram,
+        dst_conv_state=conv,
+    )
+    assert torch.equal(ngram, ref_ngram)
+    torch.testing.assert_close(conv, ref_conv, atol=0, rtol=0)
