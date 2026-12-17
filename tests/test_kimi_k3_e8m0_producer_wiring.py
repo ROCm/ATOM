@@ -166,24 +166,29 @@ def test_kda_o_norm_e8m0_takes_gluon_in_decode_else_norm_then_quant(
         activations, "_onorm_gluon_module", lambda: gluon if gfx1250 else None
     )
     norm = activations.rmsnorm_gated
-    # the unfused fallback: the bf16 norm, then o_proj's own quant
-    monkeypatch.setattr(
-        activations, "rmsnorm_gated", lambda *a, **kw: torch.zeros(2, 3, 128)
-    )
+    x, gate = torch.zeros(2, 3, 128), torch.zeros(2, 3, 128)
+
+    # the unfused fallback: the bf16 norm (prefill's multirow kernel kept), then
+    # o_proj's own quant of its [tokens, heads * 128] input
+    def bf16_norm(x_, w, g, eps, is_prefill=False):
+        assert x_ is x and g is gate and is_prefill == prefill
+        return torch.zeros(2, 3, 128)
+
+    def quant(y, dtype, col_major):
+        assert tuple(y.shape) == (2, 3 * 128) and dtype == activations.dtypes.fp8
+        calls.append(("quant", col_major))
+
+    prefill = is_prefill
+    monkeypatch.setattr(activations, "rmsnorm_gated", bf16_norm)
     monkeypatch.setitem(
         sys.modules,
         "atom.model_ops.linear",
-        SimpleNamespace(
-            per_1x128_e8m0_quant=lambda y, dtype, col_major: calls.append(
-                ("quant", col_major)
-            )
-        ),
+        SimpleNamespace(per_1x128_e8m0_quant=quant),
     )
-    x = torch.zeros(2, 3, 128)
     norm(
         x,
         torch.ones(128),
-        x,
+        gate,
         1e-6,
         quant_type=activations.QuantType.per_1x128,
         quant_dtype=activations.dtypes.fp8,
@@ -252,8 +257,18 @@ def test_kda_o_norm_fuses_for_an_e8m0_o_proj_with_128_wide_heads():
         and getattr(n.comparators[0], "value", None) == 128
         for n in ast.walk(o_e8m0)
     )
-    # the norm fuses for it, beside per-token FP8
+    # the norm fuses for it, beside per-token FP8 compared by value (plugin mode)
     fuses = assigned["o_norm_fuses_quant"]
+    assert any(
+        isinstance(n, ast.Compare)
+        and isinstance(n.left, ast.Attribute)
+        and n.left.attr == "value"
+        and getattr(n.left.value, "id", None) == "o_type"
+        and isinstance(n.comparators[0], ast.Attribute)
+        and n.comparators[0].attr == "value"
+        and getattr(n.comparators[0].value, "attr", None) == "per_Token"
+        for n in ast.walk(fuses)
+    )
     assert any(
         isinstance(n, ast.BoolOp)
         and isinstance(n.op, ast.Or)
