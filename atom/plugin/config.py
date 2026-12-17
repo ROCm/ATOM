@@ -595,8 +595,10 @@ def _generate_atom_config_from_vllm_config(config: Any) -> PluginConfig:
     # explicit FP4 remains FP4 on all supported head counts.
     kv_cache_dtype = vllm_cache_config.cache_dtype
     kv_transfer_config = _vllm_kv_transfer_config(config)
+    enable_dp_attention = False
     from atom.plugin.vllm.deepseek_v41_bridge import (
         is_deepseek_v41_vllm_config,
+        v41_enable_dp_attention,
         v41_kv_cache_dtype,
     )
 
@@ -609,6 +611,7 @@ def _generate_atom_config_from_vllm_config(config: Any) -> PluginConfig:
         # name is unknown, and `atom/models` carries no vLLM knowledge, so it
         # is not given one.
         kv_transfer_config = {}
+        enable_dp_attention = v41_enable_dp_attention(config)
 
     return Config(
         model=vllm_model_config.model,
@@ -637,7 +640,7 @@ def _generate_atom_config_from_vllm_config(config: Any) -> PluginConfig:
         load_dummy=None,
         enable_expert_parallel=vllm_parallel_config.enable_expert_parallel,
         master_addr=None,
-        enable_dp_attention=False,
+        enable_dp_attention=enable_dp_attention,
         # vLLM EP shards MoE across the flattened DP x TP device space (and
         # therefore disables fused shared experts); native uses per-DP MoE.
         moe_ep_flatten_tp_across_dp=vllm_parallel_config.enable_expert_parallel,

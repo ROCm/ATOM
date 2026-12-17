@@ -169,6 +169,33 @@ def _build_v41_pool_geometry(
     )
 
 
+def v41_enable_dp_attention(vllm_config) -> bool:
+    """True when vLLM serves DeepSeek-V4.1 under DP+EP with TP=1.
+
+    vLLM DP+EP runs attention per DP rank (TP=1) and shards MoE experts across
+    DP x TP; DeepSeek-V4.1's runtime validator and DP-aware MoE paths require
+    ``enable_dp_attention=True`` in that layout.
+    """
+    parallel = vllm_config.parallel_config
+    return bool(
+        parallel.enable_expert_parallel
+        and parallel.data_parallel_size > 1
+        and parallel.tensor_parallel_size == 1
+    )
+
+
+def _running_tokens_are_unified(running_tokens_per_dp_rank) -> bool:
+    """Whether every DP rank holds the same ``running_tokens`` count.
+
+    Uses ``tolist().count(...)`` rather than ``np.all(arr == arr[0])`` to avoid
+    per-step NumPy broadcast overhead on the forward hot path.
+    """
+    if running_tokens_per_dp_rank.size <= 1:
+        return True
+    counts = running_tokens_per_dp_rank.tolist()
+    return counts.count(counts[0]) == len(counts)
+
+
 def v41_kv_cache_dtype(vllm_config) -> str:
     """Map vLLM's ``--kv-cache-dtype`` onto ATOM's V4.1 pool dtype.
 
@@ -2017,6 +2044,16 @@ def atom_deepseek_v41_forward_context(
             vllm_config,
         )
 
+    running_tokens_per_dp_rank = DPMetadata.gather_running_tokens(
+        atom_config.parallel_config, running_tokens
+    )
+    # `Context.running_tokens_are_unified` defaults to True, which tells
+    # EP-coordinated MoE backends (e.g. MegaMoE decode fast path) that every DP
+    # rank holds the same `running_tokens` and can choose its symmetric-heap
+    # capacity from its own row count. On vLLM DP+EP eager steps, active and
+    # idle DP ranks have different row counts, so derive uniformity from the
+    # gathered per-rank table instead of leaving the default True.
+    running_tokens_are_unified = _running_tokens_are_unified(running_tokens_per_dp_rank)
     is_prefill = metadata.state.value.startswith("prefill")
     context = Context(
         positions=step_positions,
@@ -2026,15 +2063,14 @@ def atom_deepseek_v41_forward_context(
         scheduled_tokens=metadata.step.scheduled_tokens,
         running_bs=running_bs,
         running_tokens=running_tokens,
+        running_tokens_are_unified=running_tokens_are_unified,
         input_ids=input_ids,
     )
     set_forward_context(
         attn_metadata=metadata,
         atom_config=atom_config,
         context=context,
-        running_tokens_per_dp_rank=DPMetadata.gather_running_tokens(
-            atom_config.parallel_config, running_tokens
-        ),
+        running_tokens_per_dp_rank=running_tokens_per_dp_rank,
         # False on this path, and not because nothing is being captured.
         #
         # `in_hipgraph` reads as "a graph is recording" but its one consumer
