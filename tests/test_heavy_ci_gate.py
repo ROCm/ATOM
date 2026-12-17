@@ -1394,6 +1394,36 @@ def test_only_gate_opening_label_events_share_the_cancelling_group(tmp_path, fil
         assert review_name.endswith("not requested")
 
 
+@pytest.mark.parametrize("filename", GATED_WORKFLOWS)
+def test_only_a_new_head_or_closing_cancels_a_running_pr_run(filename):
+    # A cancelled run's gate still fails on its head, and GitHub keeps counting
+    # that failure while the run is the newest of its event there. A PR event
+    # for the same head (the gate-opening label, ready for review) and a re-run
+    # (it replays an event whose head already has runs) must queue behind a
+    # running approval run, never cancel it.
+    config = yaml.safe_load((REPO_ROOT / ".github/workflows" / filename).read_text())
+    cancel_in_progress = config["concurrency"]["cancel-in-progress"]
+
+    def cancels(event_name, action, run_attempt="1"):
+        value = github_expressions(
+            cancel_in_progress,
+            event_name,
+            pull_request_number="2166",
+            ref="refs/pull/2166/merge",
+            run_attempt=run_attempt,
+            action=action,
+        )
+        assert value in ("True", "False"), value
+        return value == "True"
+
+    for action in ("synchronize", "reopened", "closed"):
+        assert cancels("pull_request", action), action
+        assert not cancels("pull_request", action, run_attempt="2"), action
+    for action in ("labeled", "ready_for_review", "opened"):
+        assert not cancels("pull_request", action), action
+    assert not cancels("pull_request_review", "submitted")
+
+
 def _run_evaluate_gate(tmp_path, **overrides):
     action = yaml.safe_load(
         (REPO_ROOT / ".github/actions/evaluate-test-gate/action.yml").read_text()
