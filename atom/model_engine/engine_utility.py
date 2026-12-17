@@ -1103,9 +1103,9 @@ class EngineUtilityHandler:
             try:
                 # The capture may rewrite the pool: nothing may be left that reads it.
                 self.scheduler.release_held_kv()
-            except Exception as exc:  # noqa: BLE001 - told to the ranks, which refuse
-                # Whatever it is: answering here instead would leave the ranks of the
-                # other engines waiting for this engine's in their first vote.
+            except Exception as exc:
+                # Told to the ranks, which refuse: answering here instead would leave
+                # the ranks of the other engines waiting for this engine's in their first vote.
                 blocked = str(exc) or repr(exc)
         payload = RpcPayload(
             request_id=f"{RECAPTURE_CMD}-{uuid.uuid4().hex}", args=(blocked,)
@@ -1114,7 +1114,7 @@ class EngineUtilityHandler:
             replies = self.runner_mgr.utility_rpc(
                 "recapture_graphs", payload, timeout=capture_timeout
             )
-        except Exception as exc:  # noqa: BLE001 - reported in the result
+        except Exception as exc:
             replies = [
                 RpcResult(payload.request_id, 0, error=repr(exc), unanswered=True)
             ]

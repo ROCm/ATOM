@@ -303,7 +303,7 @@ class LLMEngine:
         return not self.io_processor.has_pending_requests()
 
     def _engine_count(self) -> int:
-        sockets = getattr(self.core_mgr, "control_sockets", None)
+        sockets = self.core_mgr.control_sockets
         return len(sockets) if sockets else self.data_parallel_size
 
     def graph_faults(self) -> list[str]:

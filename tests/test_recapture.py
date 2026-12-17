@@ -1109,6 +1109,7 @@ class _Mgr:
 
     def __init__(self, replies=None, fail=None, faults=()):
         self.log = []
+        self.control_sockets = None
         self.replies = replies if replies is not None else [_ok(0), _ok(1)]
         self.fail = fail
         self.latest_metrics = {
@@ -1445,7 +1446,7 @@ def test_tr_hybrid_skip_token_bucket_votes_before_group_min_on_mem_get_info_faul
     def run_rank(idx: int) -> None:
         try:
             reports[idx] = model_runner.ModelRunner.recapture_graphs(runners[idx])
-        except BaseException as exc:  # noqa: BLE001
+        except BaseException as exc:
             errors[idx] = exc
 
     threads = [

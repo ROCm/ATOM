@@ -5089,9 +5089,7 @@ class ModelRunner:
                 f"{self._graph_pool_bytes / (1 << 30):.2f} GiB (about "
                 f"{needed / (1 << 30):.2f} GiB needed)"
             )
-        mono = getattr(
-            getattr(self, "attn_metadata_builder", None), "_mono_session", None
-        )
+        mono = getattr(self.attn_metadata_builder, "_mono_session", None)
         if mono is not None and mono.live_started:
             raise RuntimeError("retire/reset live requests before recapturing V4 Mono")
 
@@ -5144,7 +5142,7 @@ class ModelRunner:
                 if blocked:
                     raise RuntimeError(blocked)
                 self._check_can_recapture()
-            except Exception as exc:  # noqa: BLE001 - told to the other ranks
+            except Exception as exc:
                 voter.failure = exc
             if not group_agree(voter.failure is None, voter.group):
                 raise voter.failure or RuntimeError("a peer rank cannot capture")
@@ -5461,7 +5459,7 @@ class ModelRunner:
         except BaseException:
             try:
                 self.h2d_owner.finish()
-            except BaseException:  # noqa: BLE001 - the owner is then failed, as it was
+            except BaseException:
                 self.h2d_owner.fail()
             raise
         try:
@@ -5837,7 +5835,7 @@ class ModelRunner:
             # eager steps and a later capture. `fail` would need the owner rebuilt.
             try:
                 self.h2d_owner.finish()
-            except Exception:  # noqa: BLE001 - the owner is then failed, as it was
+            except Exception:
                 self.h2d_owner.fail()
             raise
         return built
