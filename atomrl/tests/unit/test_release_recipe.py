@@ -159,3 +159,23 @@ def test_every_aiter_install_keeps_the_base_triton():
         "docker/Dockerfile.lumen",
         "examples/SDDD/Kimi_K3_SDDD_MI355_ATOM/docker/Dockerfile",
     } <= set(found)
+
+
+def test_every_documented_aiter_install_keeps_the_base_triton():
+    # The shell steps in the docs, the fallback install included.
+    atomrl = Path(__file__).resolve().parents[2]
+    export = "export AITER_USE_SYSTEM_TRITON=1"
+    found = []
+    for path in sorted(atomrl.rglob("*.md")):
+        for line in path.read_text().splitlines():
+            if not line.startswith('cd "$AITER_DIR"'):
+                continue
+            found.append(path.relative_to(atomrl).as_posix())
+            assert export in line, path
+            for install in ("setup.py develop", "pip install -e ."):
+                if install in line:
+                    assert line.index(export) < line.index(install), path
+    assert {
+        "examples/docs/02-dependencies.md",
+        "examples/docs/02-dependencies_cn.md",
+    } <= set(found)
