@@ -1073,11 +1073,21 @@ class ATOMRayServer:
         # carries FP32 master weights: Qwen3-8B's embedding alone is 2.3 GiB.
         # Sized from the safetensors headers, which give every tensor's bytes.
         bucket_size_mb = max(2048, -(-largest // (1 << 20)))
-        self.engine.load_weights(
-            weight_iter(),
-            bucket_size_mb=bucket_size_mb,
-            mode="shm",
+        # Colocated replicas that each default to one OpenMP thread per core
+        # turn the bucket copies into contention: an eight-replica 30B reload
+        # took ten minutes, against seconds with a few threads each.
+        threads = torch.get_num_threads()
+        torch.set_num_threads(
+            min(threads, int(os.environ.get("ATOMRL_RELOAD_CPU_THREADS", 4)))
         )
+        try:
+            self.engine.load_weights(
+                weight_iter(),
+                bucket_size_mb=bucket_size_mb,
+                mode="shm",
+            )
+        finally:
+            torch.set_num_threads(threads)
         logger.info(
             "ATOMRayServer[%d]: reloaded weights from %s", self.replica_rank, weight_dir
         )
