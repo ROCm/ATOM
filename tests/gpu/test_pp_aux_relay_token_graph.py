@@ -109,11 +109,17 @@ def _inputs(seed, rows):
 
 
 @pytest.mark.parametrize("compiled", [False, True])
+@torch.inference_mode()
 def test_replayed_aux_rows_match_the_eager_forward_bit_for_bit(step, compiled):
     """``compiled``: the stage's layers, tap hooks included, run under
     torch.compile (as the model does at the default compile level with
     --enforce-eager), compiled by the first forward below with `tr_graph`
-    unset: the relay's buffer choice must not depend on the step's mode."""
+    unset: the relay's buffer choice must not depend on the step's mode.
+
+    Under inference mode, as `ModelRunner.forward` and the recording run:
+    with autograd on, the first forward's copy into the reserved rows would
+    make them require grad, a guard of the compiled hook would fail on the
+    next forward, and Dynamo would recompile inside the capture."""
     stage = _Stage()
     relay = _relay(stage)
     # Reserved before anything is compiled, as `reserve_relay` does.
