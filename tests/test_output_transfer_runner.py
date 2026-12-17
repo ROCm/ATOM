@@ -812,6 +812,54 @@ def test_post_forward_copies_never_stage_through_builds_slot(ring):
     assert len(set(slots)) == max(2, ring)
 
 
+_PRODUCER = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
+
+
+@pytest.mark.parametrize(
+    "page, late, transfer, reserves",
+    [
+        (True, 16, _PRODUCER, True),  # a P/D producer with PAGE and a late window
+        (True, 16, {"kv_connector": "Mooncake"}, True),  # default role, any spelling
+        (False, 16, _PRODUCER, False),  # no PAGE checkpoints
+        (True, 0, _PRODUCER, False),  # no late window
+        (True, 16, {"kv_connector": "mooncake", "kv_role": "kv_consumer"}, False),
+        (True, 16, None, False),  # standalone
+        (True, 16, {"kv_connector": "mooncake_store", "kv_role": "kv_producer"}, False),
+    ],
+)
+@pytest.mark.parametrize("ring", [1, 4])
+def test_the_post_forward_descriptors_are_reserved_where_late_anchors_are_filed(
+    page, late, transfer, reserves, ring
+):
+    """`_reserve_post_forward_descriptors` (at KV allocation) pins exactly the
+    slots the post-forward stores rotate through on a server that can file a
+    late anchor, and none elsewhere: a slot reserved late would allocate, and
+    synchronize, inside a serving step."""
+    from atom.model_engine.per_request_state import StateRebuild
+
+    reserved = []
+    runner = SimpleNamespace(
+        state_runtime=SimpleNamespace(checkpoint_spec=object() if page else None),
+        config=SimpleNamespace(
+            state_rebuild=StateRebuild(
+                tokens=64, resume_read_tokens=48, late_anchor_tokens=late
+            ),
+            kv_transfer_config=transfer or {},
+        ),
+        state_builder=SimpleNamespace(
+            reserve_checkpoint_descriptors=lambda slots: reserved.append(list(slots))
+        ),
+        _fv_ring=[{}] * ring,
+    )
+    runner._post_forward_descriptor_slots = lambda: (
+        runner_module.ModelRunner._post_forward_descriptor_slots(runner)
+    )
+    runner_module.ModelRunner._reserve_post_forward_descriptors(runner)
+    want = runner_module.ModelRunner._post_forward_descriptor_slots(runner)
+    assert reserved == ([want] if reserves else [])
+    assert len(want) == max(2, ring)
+
+
 def test_a_restore_after_a_post_forward_copy_does_not_wait_for_it():
     """Descriptor staging: a pending upload on a post-forward slot leaves
     `build()`'s slot 0 free to hand out without synchronizing that upload's
