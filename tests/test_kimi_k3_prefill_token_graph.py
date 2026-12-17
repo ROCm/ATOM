@@ -1168,6 +1168,55 @@ def test_a_padded_kda_split_writes_the_steps_checkpoints_as_forward_impl_does(
         assert got is want or torch.equal(got, want)
 
 
+def test_a_padded_kda_split_pads_the_checkpoint_head_paths_rows(monkeypatch):
+    """The checkpoint-head path (`_prefill_kda`, a step with `kda_tokens`)
+    returns the step's rows alone: a replay pads them back to the bucket's, its
+    real rows the eager forward's, and writes the same checkpoints."""
+    model = _kimi_model()
+    rows, bucket = 5, 8
+    torch.manual_seed(4)
+    hidden = torch.randn(bucket, HIDDEN)
+    metadata = _kda_metadata()
+    metadata.ssm_conv_state_len = 3
+    metadata.ssm_checkpoints = {
+        "kda_tokens": torch.arange(rows),
+        "rows": torch.tensor([0]),
+        "slots": torch.tensor([3]),
+        "offs": torch.tensor([3]),
+        "is_end": torch.tensor([True]),
+        "runtime": None,
+        "h_rows": torch.tensor([0]),
+    }
+    writes = []
+    monkeypatch.setattr(
+        model, "write_state_checkpoints", lambda h, *a, **kw: writes.append(h.clone())
+    )
+
+    def head_path(layer):
+        def prefill_kda(q, k, v, gate, beta, initial, ckpt):
+            n = ckpt["kda_tokens"].numel()
+            cut = (t[:, :n] for t in (q, k, v, gate, beta))
+            out, last = layer._run_kda(*cut, initial, None, True)
+            return out, last, last
+
+        layer._prefill_kda = prefill_kda
+        return layer
+
+    calls = []
+    layer = head_path(_kda_layer(model, calls))
+    _kda_step(monkeypatch, model, layer, metadata, calls)
+    eager = layer._forward_impl(hidden[:rows].clone(), None)
+    layer = head_path(_kda_layer(model, calls))
+    _kda_step(monkeypatch, model, layer, metadata, calls)
+    hidden[rows:] = float("nan")
+    split = layer._forward_prefill_split(hidden, None)
+
+    assert split.shape == (bucket, HIDDEN)
+    torch.testing.assert_close(split[:rows], eager, rtol=1e-5, atol=1e-5)
+    assert len(writes) == 2
+    torch.testing.assert_close(writes[1], writes[0])
+
+
 def test_the_kda_recordings_dummy_step_touches_no_state(monkeypatch):
     model = _kimi_model()
     calls = []
