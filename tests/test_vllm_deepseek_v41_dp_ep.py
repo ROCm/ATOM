@@ -23,6 +23,8 @@ def _stub_vllm_modules(monkeypatch):
     def _stub_getattr(attr):
         if attr.startswith("__") and attr.endswith("__"):
             raise AttributeError(attr)
+        if attr == "eager_break_during_capture":
+            return lambda fn: fn
         return _StubMeta(attr, (), {})
 
     class _VllmStubLoader(importlib.abc.Loader):
