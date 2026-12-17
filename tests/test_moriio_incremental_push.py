@@ -524,6 +524,25 @@ def test_one_answer_for_probe_allocation_and_push(
     assert seq.kv_transfer_params["num_computed_blocks"] == held
 
 
+@pytest.mark.parametrize("everything", [True, False])
+def test_a_draft_windows_ring_keeps_the_held_prefix(stack, everything):
+    """MiniMax-M3.1's draft window kept as state has PAGE checkpoints, but its
+    ring is pushed whole as slot regions (`_state_moves_as_slots`, which
+    `__init__` sets on a fabric consumer whose state is that ring): the receive
+    keeps its hit as a request without state does, with the switch or
+    without; a pool other pools read gives it a hit only under the switch, as
+    it does a request without state."""
+    bm = types.SimpleNamespace(paged_state_checkpoints=object())
+    sched = skipping_consumer(stack, bm)
+    sched._state_moves_as_slots = True
+    seq = remote_seq(5 * 128, per_req=True)
+    with flag(stack, True), flag_all(stack, everything):
+        assert sched.receive_rewrites_prefix(seq) is not everything
+        assert sched.pd_receive_block_offset(seq, 8, 5) == 5
+        sched.update_state_after_alloc(seq)
+    assert seq.kv_transfer_params["num_computed_blocks"] == 5
+
+
 def test_the_switch_needs_incremental_push_and_write_mode(stack):
     # Without `_push_skips_held` (the flag off, read mode, a producer) the
     # switch changes nothing: every receive rewrites the prefix.
