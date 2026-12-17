@@ -61,7 +61,8 @@ _LISTS = (
 
 
 class SplitBlock:
-    """One FlashKDA call: tokens ``[start, end)`` of the step."""
+    """One recurrence call, FlashKDA or (``tail``) the token recurrence: tokens
+    ``[start, end)`` of the step."""
 
     def __init__(
         self,
@@ -75,8 +76,8 @@ class SplitBlock:
         tail=None,
     ):
         self.start, self.end = start, end
-        #: ``[2, rows, longest]`` read/write state slots when the block runs on
-        #: the token recurrence (`TAIL_RECURRENT_MAX`), else None.
+        #: ``[2, rows, TAIL_RECURRENT_MAX]`` read/write state slots when the
+        #: block runs on the token recurrence, else None.
         self.tail = tail
         self.cu_seqlens = cu_seqlens
         #: ``cu_seqlens`` on the host, for FlashKDA to plan from.
@@ -99,7 +100,8 @@ class _HostBlock(NamedTuple):
     #: Each row's ``(start, end)`` within the block.
     bounds: tuple[tuple[int, int], ...]
     targets: int
-    #: The longest row when the block runs on the token recurrence, else 0.
+    #: The tail table's width (`TAIL_RECURRENT_MAX`) when the block runs on the
+    #: token recurrence, else 0.
     tail: int = 0
 
 
