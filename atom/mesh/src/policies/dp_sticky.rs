@@ -537,6 +537,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_gap_is_measured_against_usable_workers_only() {
+        let policy = with_gap(Some(2));
+        let ranks = dp_ranks(3);
+        let s = headers("s");
+        assert_eq!(place(&policy, &ranks, &s, "").await.0, Some(0));
+        add_load(&ranks[0], 2);
+        add_load(&ranks[1], 1);
+        // Idle but unhealthy rank 2 does not count: against rank 1 the real
+        // gap is 1, below 2, so the session stays.
+        ranks[2].set_healthy(false);
+        assert_eq!(place(&policy, &ranks, &s, "").await, (Some(0), "hit", None));
+    }
+
+    #[tokio::test]
     async fn without_a_gap_sessions_never_move_for_load() {
         let policy = SessionAffinityPolicy::dp_sticky();
         let workers = dp_workers();
