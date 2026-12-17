@@ -95,12 +95,31 @@ wall clocks include compiling the AITER modules.
 | 8 GRPO Qwen3-30B-A3B, two nodes | PASS | 0.000813 | 0.00082 ×/÷3 | −0.8% | 20.9 min |
 | DAPO Qwen3-30B-A3B fully async, vLLM, two nodes | PASS | 0.00167 | 0.00156 ×/÷3 | +7.3% | 15.8 min |
 
-The quick-start example did not reach its second step within its 10-minute
-budget, most of which went to compiling AITER modules, and the GPU unit suite
-did not finish within 22 minutes. The fully async ATOM and SDDD examples were
-not run. The references come from the 261125
-runs with AITER `c813348a`, and example 4's `k3_kl` has moved with the AITER
-revision before (see the notes below).
+On that image, the quick-start example did not reach its second step within a
+10-minute budget, most of which went to compiling AITER modules, and the GPU
+unit suite did not finish within 22 minutes.
+
+The same day, that image was given the AITER kernels that
+`release/precompile_kernels.sh` bakes, built at `9afd8548` (image
+`746db4f70e99`), as the release recipe does after `build_image.sh`. With AtomRL
+from this change, the t0 tier (the GPU unit suite), example 9 and the
+quick-start example ran on 8 MI355X GPUs, one run each. Example 9 and the
+quick-start example pass. The unit suite passed 2,218 tests, skipped 12 and
+failed one: `tests/integration/test_lumen_attn_e2e.py` loads the model in
+`/dev/shm/atomrl_weight_sync` when that directory holds a `config.json`, and an
+earlier test of the suite had left a DeepSeek V4.1 configuration there, which
+`AutoModelForCausalLM` does not accept. Run alone in a new container with
+`MODEL_PATH` set to Qwen3-8B-Base, the test passes.
+
+| Example | Verdict | `k3_kl` | Reference | Δ | Wall clock |
+|---|---|---|---|---|---|
+| t0 GPU unit suite | FAIL, 1 of 2,219 (see above) | | | | 34.0 min |
+| 9 DAPO Qwen3-30B-A3B, ATOM | PASS | 0.00141 | 0.00153 ±50% | −7.8% | 18.4 min |
+| Quick start, GRPO Qwen3-0.6B | PASS | | | | 15.4 min |
+
+The fully async ATOM and SDDD examples were not run. The references come from
+the 261125 runs with AITER `c813348a`, and example 4's `k3_kl` has moved with
+the AITER revision before (see the notes below).
 
 ## Previous release: 261125
 
