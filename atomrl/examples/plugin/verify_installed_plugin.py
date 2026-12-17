@@ -57,7 +57,8 @@ def verify_cli_framework(framework: str) -> None:
 
 
 def _parse_host_module(framework: str, relative: str) -> ast.Module:
-    root = Path(importlib.util.find_spec(framework).origin).parent
+    spec = importlib.util.find_spec(framework)
+    root = Path(next(iter(spec.submodule_search_locations)))
     return ast.parse((root / relative).read_text(encoding="utf-8"))
 
 
