@@ -1413,3 +1413,66 @@ def test_the_remove_thread_starts_only_with_a_removal(k3_worker):
     worker._remove_queue[5] = None
     worker._send_removes()  # after close: no thread is started
     assert worker._remove_executor is None
+
+
+def test_superseded_images_stay_off_when_dp_ranks_share_the_store(
+    cluster, monkeypatch, caplog
+):
+    import logging
+
+    monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "1")
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
+    try:
+        scheduler._config.parallel_config = SimpleNamespace(data_parallel_size=2)
+        with caplog.at_level(logging.WARNING, logger="atom"):
+            index = _bind_state(scheduler)
+        assert index.retention is None and scheduler._superseded is None
+        assert "DP ranks share the Store namespace" in caplog.text
+    finally:
+        scheduler.close()
+
+
+def test_retention_counters_reach_the_stats_lines(k3_worker, caplog, monkeypatch):
+    import logging
+
+    index = state_offload.StateOffloadIndex()
+    policy = index.retention = store_k3.SupersededImages()
+    index.note_stored(4)
+    index.on_release("r1", 4, (9,), lambda h: False)
+    index.note_stored(9)
+    assert index.stats()["images_retired"] == 1  # the `state checkpoints:` line
+    assert policy.take_removes() == [4]
+    worker, _backend, _store = k3_worker()
+    worker.state_images_removed, worker.state_image_removes_refused = 2, 1
+    worker._next_stats_log_at = 0.0
+    # The fixture builds no KV pool or rank; the line needs both.
+    monkeypatch.setattr(
+        worker,
+        "_pool",
+        SimpleNamespace(quarantined=lambda kind: 0, close=lambda: None),
+        raising=False,
+    )
+    monkeypatch.setattr(worker, "_rank", 0, raising=False)
+    with caplog.at_level(logging.INFO, logger="atom"):
+        worker._maybe_log_store_stats()
+    assert (
+        "state_images_removed=2 state_image_removes_refused=1 "
+        "state_image_removes_dropped=0" in caplog.text
+    )
+
+
+def test_a_refused_remove_thread_is_logged_once_and_never_leaves_the_step(
+    k3_worker, monkeypatch, caplog
+):
+    import logging
+
+    def refuse(name, limit=None):
+        raise RuntimeError("can't start new thread")
+
+    worker, _backend, _store = k3_worker()
+    monkeypatch.setattr(store_k3, "DaemonExecutor", refuse)
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        for _ in range(2):
+            worker._touch_states(SimpleNamespace(state_touches=[], state_removes=[1]))
+    assert caplog.text.count("no thread for state-image removals") == 1
+    assert worker._removes_closed and worker._remove_executor is None

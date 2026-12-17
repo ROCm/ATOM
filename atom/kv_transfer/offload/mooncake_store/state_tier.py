@@ -82,6 +82,15 @@ def _image_key(key_prefix: str, h: int) -> str:
     return f"{key_prefix}/{int(h) & _HASH_MASK:016x}"
 
 
+def _data_parallel_size(config) -> int:
+    """DP replicas of this server, each an engine on the same Store keys."""
+    for src in (config, getattr(config, "parallel_config", None)):
+        size = getattr(src, "data_parallel_size", None) if src is not None else None
+        if size:
+            return int(size)
+    return 1
+
+
 class SupersededImages:
     """``ATOM_STORE_STATE_DROP_SUPERSEDED``: the Store tier's retention policy
     on the engine's `StateOffloadIndex` (`StateOffloadIndex.retention`).
@@ -151,6 +160,10 @@ class SupersededImages:
             self._by_successor.setdefault(h, set()).add(resumed)
         while len(self._waiting) > _RETENTION_CAP:
             self._drop_waiting(next(iter(self._waiting)))
+
+    def stats(self) -> dict[str, int]:
+        """Counters for the periodic `state checkpoints:` line."""
+        return {"images_retired": self.images_retired}
 
     def forgotten(self, h: int) -> None:
         # Out of the index: earlier residency evidence no longer holds, and a
@@ -569,6 +582,23 @@ class MooncakeStoreStateConnector(
         # The engine's window on the Store, past every load's deadline.
         return self._store_cfg.save_abandon_timeout_s
 
+    def _maybe_log_store_stats(self) -> None:
+        logged_at = self._next_stats_log_at
+        super()._maybe_log_store_stats()
+        removes = (
+            self.state_images_removed,
+            self.state_image_removes_refused,
+            self.state_image_removes_dropped,
+        )
+        # On the base's cadence, as a line of its own, once any is non-zero.
+        if self._next_stats_log_at != logged_at and any(removes):
+            logger.info(
+                "[OFFLOAD-STORE-STATS] rank=%s state_images_removed=%d "
+                "state_image_removes_refused=%d state_image_removes_dropped=%d",
+                self._rank,
+                *removes,
+            )
+
     def _store_calls_done(self) -> bool:
         # A touch still inside `exists`, or the remove batch still inside the
         # Store, keeps the client open.
@@ -642,13 +672,26 @@ class MooncakeStoreStateConnector(
                 return
             if self._removes_closed:
                 return
-            if self._remove_executor is None:
-                self._remove_executor = DaemonExecutor("state-remove")
             batch = list(self._remove_queue)
             self._remove_queue.clear()
-            future = self._remove_executor.submit(
-                self._state_tier.codec.remove_many, batch
-            )
+            try:
+                if self._remove_executor is None:
+                    self._remove_executor = DaemonExecutor("state-remove")
+                future = self._remove_executor.submit(
+                    self._state_tier.codec.remove_many, batch
+                )
+            except RuntimeError:
+                # The OS refused the thread (a thread or pids limit). Never
+                # out of the serving step: give removals up for good and
+                # leave superseded images to the Store's eviction.
+                self._removes_closed = True
+                logger.warning(
+                    "Mooncake Store state tier: no thread for state-image "
+                    "removals; superseded images are left to the Store's "
+                    "eviction from now on",
+                    exc_info=True,
+                )
+                return
             if future is None:
                 return
             self._remove_inflight = future
@@ -786,8 +829,19 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
             and index is not None
             and index.can_store
         ):
-            # A producer stores without loading: retention needs no probe.
-            self._superseded = index.retention = SupersededImages()
+            if _data_parallel_size(self._config) > 1:
+                # Every DP rank reads and writes the same image keys, and the
+                # policy sees only this engine's resumes: an image another
+                # rank resumes from would not count as shared.
+                logger.warning(
+                    "Mooncake Store state tier: ATOM_STORE_STATE_DROP_SUPERSEDED "
+                    "is off: %d DP ranks share the Store namespace, and the "
+                    "policy counts only this engine's resumes",
+                    _data_parallel_size(self._config),
+                )
+            else:
+                # A producer stores without loading: retention needs no probe.
+                self._superseded = index.retention = SupersededImages()
         if coordinator is None or index is None or not index.can_load:
             return
         hbs = block_manager.hash_block_size

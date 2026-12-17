@@ -714,8 +714,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Mooncake Store state tier: retire the state image a request resumed from
     # once the newer image it left is fresh in the Store, and have every holder
-    # remove it (non-force). An image more than one request resumed from (HBM
-    # restores plus Store loads) is a shared prefix and stays. Off by default.
+    # remove it (non-force). An image more than one of this engine's requests
+    # resumed from (HBM restores plus Store loads) is a shared prefix and
+    # stays. For a namespace one engine owns: off with more than one DP rank.
+    # Off by default.
     "ATOM_STORE_STATE_DROP_SUPERSEDED": lambda: (
         os.getenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "0") == "1"
     ),

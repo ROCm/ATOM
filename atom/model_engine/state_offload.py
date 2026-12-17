@@ -125,9 +125,10 @@ class StateOffloadIndex:
         self.touch_misses = 0
         self.loads_deferred_for_verify = 0
         self.verify_holds_expired = 0
-        # A tier's own retention policy, told of landed loads, landed stores
-        # and released requests (`load_landed`, `stored`, `released`); None
-        # for a tier without one.
+        # A tier's own retention policy, told of landed loads, landed stores,
+        # HBM restores, released requests and forgotten hashes (`load_landed`,
+        # `stored`, `restored`, `released`, `forgotten`), and asked for its
+        # counters (`stats`); None for a tier without one.
         self.retention = None
 
     # ------------------------------- stores -------------------------------- #
@@ -417,6 +418,8 @@ class StateOffloadIndex:
             "touch_misses": self.touch_misses,
             "loads_deferred_for_verify": self.loads_deferred_for_verify,
             "verify_holds_expired": self.verify_holds_expired,
+            # The tier's retention policy, if any (`retention.stats`).
+            **(self.retention.stats() if self.retention is not None else {}),
         }
 
 

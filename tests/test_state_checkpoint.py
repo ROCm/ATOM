@@ -1492,6 +1492,33 @@ class TestPagedCopyCheckpoint:
         assert not index.could_serve(h1)
         assert policy.take_removes() == [h1]
 
+    def test_a_joint_retreat_to_hbm_counts_its_restore_for_retention(self):
+        """`retreat_joint_to_hbm` -> `_bind_existing_slot` -> `on_restore`:
+        a request that falls back to its HBM hit resumed from that image."""
+        from atom.kv_transfer.offload.mooncake_store.state_tier import (
+            SupersededImages,
+        )
+        from atom.model_engine.state_offload import StateOffloadIndex
+
+        bm = make_block_manager(
+            paged_copy_config(),
+            state_runtime=PAGED_COPY_RUNTIME,
+        )
+        first = self._admitted(bm)
+        bm.hash_blocks(first, bm.checkpoint_limit(first) - first.num_cached_tokens)
+        h1 = boundary_hash(bm, first)
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+        index = StateOffloadIndex(verified_for_s=5.0)
+        policy = index.retention = SupersededImages()
+        bm.state_offload = index
+        second = stateful_seq(list(range(48)))
+        bm.allocate(second, bm.can_allocate(second))
+        assert policy._uses == {h1: 1}
+        second.offload_joint.hbm_hit_tokens = second.num_cached_tokens
+        assert bm.retreat_joint_to_hbm(second)
+        assert policy._uses == {h1: 2}
+
     def test_deallocate_cancels_a_queued_restore_before_reusing_its_slot(self):
         bm = make_block_manager(
             paged_copy_config(),
