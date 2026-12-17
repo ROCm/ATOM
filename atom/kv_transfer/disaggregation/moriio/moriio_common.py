@@ -279,6 +279,9 @@ class MoRIIOConstants:
     DEFAULT_NOTIFY_PORT = "61005"
 
     # Timeouts
+    # How long a write-mode producer keeps a finished prefill's source for a
+    # consumer to ask for its push, in seconds (`MoRIIOConnector`'s
+    # `_UnaskedSends`); ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S, when set, instead.
     ABORT_REQUEST_TIMEOUT = 3600
     HANDSHAKE_RECV_TIMEOUT_S = 30.0
 

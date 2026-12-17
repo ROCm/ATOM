@@ -231,6 +231,14 @@ def _finite_float_env(name: str, default: float, *, allow_zero: bool) -> float:
     return value
 
 
+def _optional_finite_float_env(name: str, *, allow_zero: bool) -> float | None:
+    """Unset or empty reads as None (the caller picks the default); a set value
+    is read as by `_finite_float_env`."""
+    if os.getenv(name, "").strip() == "":
+        return None
+    return _finite_float_env(name, 0.0, allow_zero=allow_zero)
+
+
 def _dp_sync_interval_env() -> int | None:
     """None for a non-integer, so every DP rank can reject it together; 0 and
     negative values mean 1."""
@@ -315,6 +323,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # decode asked for it.
     "ATOM_MORIIO_WRITE_TIMEOUT_S": lambda: float(
         os.getenv("ATOM_MORIIO_WRITE_TIMEOUT_S", "600")
+    ),
+    # MoRIIO P/D write mode, prefill side: how long a finished prefill's KV
+    # (and its per-request state slot) waits for a decode to ask for its push.
+    # A later ask is refused, and the prefill releases the source once no push
+    # it allowed can still read it.
+    # Unset = MoRIIOConstants.ABORT_REQUEST_TIMEOUT (3600); 0 = wait forever.
+    "ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S": lambda: _optional_finite_float_env(
+        "ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S", allow_zero=True
     ),
     # MoRIIO P/D: log the layers a receive left unchanged (debugging). With
     # protocol fabric: compare a digest of every PAGE region's blocks

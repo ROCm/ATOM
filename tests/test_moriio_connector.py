@@ -284,6 +284,7 @@ class ConnectorSourceTest(unittest.TestCase):
             "MODE",
             "HANDSHAKE_TIMEOUT_S",
             "WRITE_TIMEOUT_S",
+            "ABORT_REQUEST_TIMEOUT_S",
             "VERIFY",
             "WRITE_THREAD",
         ):
