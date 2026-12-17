@@ -825,6 +825,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the whole gathered q back to token-major; this removes both. Costs a
     # group-wide q GEMM + W_K bmm per prefill token. Off by default.
     "ATOM_DCP_PREFILL_QREP": lambda: os.getenv("ATOM_DCP_PREFILL_QREP", "0") == "1",
+    # DCP prefill, FP4 index cache in the MFMA layout: stage the gathered index
+    # keys in two kernels (pack this rank's rows; write every staged byte from
+    # its gathered row, zero for a page's tail) instead of the gather + cat,
+    # index_select, zero fills and index_put. Bit-identical. Off by default.
+    "ATOM_DCP_FP4_INDEX_STAGE_FUSED": lambda: _flag_env(
+        "ATOM_DCP_FP4_INDEX_STAGE_FUSED", "0"
+    ),
     # DCP sparse prefill transport. "q" gathers the group's query heads and
     # merges partials by LSE; "kv" all-gathers the step's KV rows and attends
     # this rank's own heads over the whole top-k, with no merge. "auto" takes
