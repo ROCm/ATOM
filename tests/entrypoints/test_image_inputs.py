@@ -445,17 +445,26 @@ def test_an_image_at_the_many_images_limit_loads_as_sent():
     assert (loaded[0].size, loaded[0].mode) == ((4096, 4096), "1")
 
 
-def test_low_detail_takes_a_16_bit_image():
+@pytest.mark.parametrize("keep_alpha", [True, False])
+def test_low_detail_takes_a_16_bit_image(keep_alpha):
     """A depth map or a scan: Pillow resizes no 16-bit mode as it stands. A
-    color key it had is dropped: Kimi-K3 loses it (the others ignore it)."""
+    color key it had becomes alpha for Kimi-K3, which applies it, as it does
+    unscaled; the others ignore it, and it is dropped."""
     for transparency in (None, 0):
         out = io.BytesIO()
         kwargs = {} if transparency is None else {"transparency": transparency}
         page = Image.new("I;16", (2048, 1024), 1000)
         page.paste(0, (0, 0, 1024, 1024))  # what the key marks
         page.save(out, format="PNG", **kwargs)
-        [low] = _load(_image(_data_url(out.getvalue()), detail="low"))
+        [low] = _load(
+            _image(_data_url(out.getvalue()), detail="low"), keep_alpha=keep_alpha
+        )
         assert low.size == (512, 256) and "transparency" not in low.info
+        if keep_alpha and transparency is not None:
+            assert low.mode == "RGBA"
+            assert low.getpixel((0, 0))[3] == 0 and low.getpixel((500, 10))[3] == 255
+        else:
+            assert low.mode != "RGBA"
 
 
 # URLs: public addresses only, every redirect included.

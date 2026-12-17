@@ -80,8 +80,8 @@ def over_white(image: Image.Image) -> Image.Image:
     here before it is scaled (``images._decode``): scaling can leave a color
     under a pixel it makes fully transparent. A transparent color counts
     where scaling keeps it: a palette's, an 8-bit gray or bilevel key; not an
-    RGB one, which Kimi-K3 ignores too, nor a 16-bit one, which Kimi-K3
-    applies unscaled."""
+    RGB one, which Kimi-K3 ignores too, nor a 16-bit one, which only Kimi-K3
+    applies."""
     from PIL import Image as PILImage
 
     if transparent(image):
