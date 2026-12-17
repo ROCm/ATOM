@@ -519,6 +519,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # aiter's queries at module level, so aiter with ROCm/aiter#8083 is needed
     # whether the flag is on or off.
     "ATOM_QSA_FLYDSL_ATTN": lambda: _flag_env("ATOM_QSA_FLYDSL_ATTN", "1"),
+    # Complete MI308X/80-CU QSA indexers in the SGLang plugin. Reuse the host
+    # compressed pool and keep eight pending keys per request; opt in at launch.
+    "ATOM_QSA_AITER_INDEXER": lambda: _flag_env("ATOM_QSA_AITER_INDEXER", "0"),
+    # Independent of HC SP: permit long eager prefill query-row splitting,
+    # then gather expanded token IDs. Short contexts keep replicated selection.
+    "ATOM_QSA_AITER_SPLIT_INDEXER": lambda: _flag_env(
+        "ATOM_QSA_AITER_SPLIT_INDEXER", "0"
+    ),
     # Split the routed experts by phase: FlyDSL fused_moe on prefill, the Triton
     # /gluon GUGU kernel on decode. Needs ATOM_USE_TRITON_MOE=1 (it narrows that
     # flag, it cannot enable Triton on its own) plus gfx1250 + SiLU, because it

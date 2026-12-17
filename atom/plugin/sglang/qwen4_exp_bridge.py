@@ -107,6 +107,7 @@ class _Qwen4ExpDecodeGraphBuffers:
         self.last_qsa: Qwen4ExpQSAMetadata | None = None
         self.last_ple: Qwen4ExpPLEMetadata | None = None
         self.num_accepted_tokens: torch.Tensor | None = None
+        self.aiter_indexer = None
 
     def reset(self) -> None:
         """Drop persistent buffers. Tests only; never call after CUDA-graph capture."""
@@ -176,6 +177,12 @@ class _Qwen4ExpDecodeGraphBuffers:
         self.num_accepted_tokens = torch.ones(
             (self.max_bs,), dtype=torch.int32, device=device
         )
+        if envs.ATOM_QSA_AITER_INDEXER:
+            from atom.model_ops.qwen4_exp.ops.aiter_indexer import DecodeMetadata
+
+            self.aiter_indexer = DecodeMetadata.allocate(
+                self.max_tokens, self.max_pages, device
+            )
         self.active = True
 
     def view_qsa(
@@ -1094,7 +1101,9 @@ def _fill_qsa_like_native(
     # Same constant as Native prepare_decode: the scored width is the engine
     # context, not the live sequence. Draft stays eager, matching Native mRoPE.
     max_seq_len = max(ctx_len, indexer_budget, 1)
-    return graph.view_qsa(bs=bs, num_tokens=num_tokens, max_seq_len=max_seq_len)
+    qsa = graph.view_qsa(bs=bs, num_tokens=num_tokens, max_seq_len=max_seq_len)
+    _attach_aiter_indexer(qsa, forward_batch, pool, packed=True, buffers=graph)
+    return qsa
 
 
 def build_qsa_metadata(
@@ -1215,6 +1224,11 @@ def build_qsa_metadata(
     compressed = torch.empty_like(slot_mapping)
     _compressed_slots_native(slot_mapping, logical, compress_ratio, compressed)
     host_lens = context_slots = None
+    indexer_lens = None
+    if not packed_step and envs.ATOM_QSA_AITER_INDEXER:
+        indexer_lens = _packed_prefill_lengths(
+            forward_batch, live_bs, num_tokens, allow_padding=True
+        )
     # Only eager unpacked extends reach here (packed draft steps returned
     # above), so this covers the target prefill and the drafter's prefill
     # extend over the same tokens.
@@ -1234,8 +1248,43 @@ def build_qsa_metadata(
         max_seq_len=max(max_seq_len, 1),
         host_lens=host_lens,
         context_slots=context_slots,
+        indexer_query_lens=None if indexer_lens is None else indexer_lens[0],
+        indexer_prefix_lens=(
+            None
+            if indexer_lens is None
+            else tuple(s - q for q, s in zip(*indexer_lens))
+        ),
     )
+    _attach_aiter_indexer(qsa, forward_batch, pool, packed=packed_step)
     return qsa
+
+
+def _attach_aiter_indexer(qsa, forward_batch, request_pool, *, packed, buffers=None):
+    if not envs.ATOM_QSA_AITER_INDEXER:
+        return
+    from atom.model_ops.qwen4_exp.ops import aiter_indexer
+
+    requests = forward_batch.req_pool_indices
+    if packed:
+        width = _get_qsa_tokens_per_req(forward_batch)
+        if width > 4:
+            raise ValueError("AITER QSA supports at most four MTP rows per request")
+        qsa.aiter_indexer = aiter_indexer.decode_metadata(
+            qsa,
+            requests,
+            verify=width > 1,
+            out=None if buffers is None else buffers.aiter_indexer,
+        )
+    elif qsa.slot_mapping.numel():
+        if qsa.indexer_query_lens is None or qsa.indexer_prefix_lens is None:
+            raise ValueError("AITER QSA prefill requires host query and prefix lengths")
+        qsa.aiter_indexer = aiter_indexer.prefill_metadata(
+            qsa,
+            requests,
+            request_pool.req_to_token,
+            qsa.indexer_query_lens,
+            qsa.indexer_prefix_lens,
+        )
 
 
 def _flydsl_layout_needed(
@@ -1286,6 +1335,35 @@ def _token_to_kv_pool(forward_batch: Any) -> Any:
     return pool
 
 
+def _packed_prefill_lengths(forward_batch, live_bs, num_tokens, *, allow_padding=False):
+    """Read existing CPU lengths for selection, without building a KV gather map."""
+    extends = getattr(forward_batch, "extend_seq_lens_cpu", None)
+    seqs = getattr(forward_batch, "seq_lens_cpu", None)
+    if extends is None or seqs is None:
+        return None
+    if any(
+        isinstance(v, torch.Tensor) and v.device.type != "cpu" for v in (extends, seqs)
+    ):
+        return None
+    extends, seqs = list(extends)[:live_bs], list(seqs)[:live_bs]
+    if any(
+        isinstance(v, torch.Tensor) and v.device.type != "cpu"
+        for v in (*extends, *seqs)
+    ):
+        return None
+    extends = tuple(int(n) for n in extends)
+    seqs = tuple(int(n) for n in seqs)
+    if (
+        len(extends) != live_bs
+        or len(seqs) != live_bs
+        or sum(extends) > num_tokens
+        or (not allow_padding and sum(extends) != num_tokens)
+        or any(e < 0 or s < e for e, s in zip(extends, seqs))
+    ):
+        return None
+    return extends, seqs
+
+
 def _flydsl_prefill_layout(
     forward_batch: Any,
     live_bs: int,
@@ -1295,22 +1373,22 @@ def _flydsl_prefill_layout(
 ) -> tuple[tuple | None, torch.Tensor | None]:
     """Host lengths for FlyDSL QSA attention, plus context rows when prefixed.
 
-    Returns (None, None) unless the packed tokens are exactly the scheduled
-    extends, so padded or partial batches keep the native kernel.
+    SGLang packs the scheduled extends contiguously before any tail padding.
+    The attention adapter slices to their live rows; prefixes still address
+    full request contexts. Missing or inconsistent CPU lengths use native.
     """
-    extends = getattr(forward_batch, "extend_seq_lens_cpu", None)
-    seqs = getattr(forward_batch, "seq_lens_cpu", None)
-    if extends is None or seqs is None:
+    lengths = _packed_prefill_lengths(
+        forward_batch, live_bs, num_tokens, allow_padding=True
+    )
+    if lengths is None:
+        from atom.model_ops.qwen4_exp.qsa_attention import log_flydsl_fallback
+
+        log_flydsl_fallback(
+            "missing or inconsistent CPU prefill lengths "
+            f"for {live_bs} requests / {num_tokens} query rows"
+        )
         return None, None
-    extends = tuple(int(n) for n in list(extends)[:live_bs])
-    seqs = tuple(int(n) for n in list(seqs)[:live_bs])
-    if (
-        len(extends) != live_bs
-        or len(seqs) != live_bs
-        or sum(extends) != num_tokens
-        or any(e < 0 or s < e for e, s in zip(extends, seqs))
-    ):
-        return None, None
+    extends, seqs = lengths
     if all(s == e for e, s in zip(extends, seqs)):
         return (extends, seqs), None
     # Built on the device from the per-request lengths (a few bytes up):
@@ -1640,8 +1718,9 @@ def bind_qsa_caches(model: Any, forward_batch: Any, atom_config: Any) -> None:
     tokens here); duplicating it as dedicated Native tensors OOMs MI308.
     Main K/V therefore views the SGLang buffer when it is already
     ``[tokens, heads, dim]`` with ``tokens % block_size == 0`` (same bytes as
-    Native ``[pages, block, heads, dim]``). Indexer raw/compressed stay
-    plugin-owned, as in #2048.
+    Native ``[pages, block, heads, dim]``). With ATOM_QSA_AITER_INDEXER, the
+    indexer binds the host's compressed keys and eight-slot request rings.
+    The native path retains its plugin-owned paged raw/compressed caches.
     """
     if getattr(model, "_atom_qwen4_exp_qsa_bound", False):
         return
@@ -1697,22 +1776,33 @@ def bind_qsa_caches(model: Any, forward_batch: Any, atom_config: Any) -> None:
         num_pages = int(first_k.shape[0]) // block_size
 
     device = next(model.parameters()).device
-    raw = torch.zeros(
-        (len(qsa_layers), num_pages, block_size, 1, index_head_dim),
-        dtype=torch.bfloat16,
-        device=device,
-    )
-    compressed = torch.zeros(
-        (
-            len(qsa_layers),
-            num_pages,
-            max(block_size // compress_ratio, 1),
-            1,
-            index_head_dim,
-        ),
-        dtype=torch.bfloat16,
-        device=device,
-    )
+    use_aiter = envs.ATOM_QSA_AITER_INDEXER
+    if use_aiter:
+        from atom.model_ops.qwen4_exp.ops.aiter_indexer import bind_state
+
+        if getattr(pool, "_atom_qsa_ring_slots", None) != 8:
+            raise RuntimeError(
+                "ATOM_QSA_AITER_INDEXER must be enabled before SGLang creates its pools"
+            )
+        if block_size != 64 or compress_ratio != 4:
+            raise ValueError("AITER QSA requires page-size=64 and compress_ratio=4")
+    else:
+        raw = torch.zeros(
+            (len(qsa_layers), num_pages, block_size, 1, index_head_dim),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        compressed = torch.zeros(
+            (
+                len(qsa_layers),
+                num_pages,
+                max(block_size // compress_ratio, 1),
+                1,
+                index_head_dim,
+            ),
+            dtype=torch.bfloat16,
+            device=device,
+        )
     pool_shape = None
     for i, layer in enumerate(qsa_layers):
         # Native draft layer 48 belongs to a separate, single-layer SGLang
@@ -1743,9 +1833,26 @@ def bind_qsa_caches(model: Any, forward_batch: Any, atom_config: Any) -> None:
         k_cache = k_buf.view(pages, block_size, heads, dim)
         v_cache = v_buf.view(pages, block_size, heads, dim)
         pool_shape = tuple(k_buf.shape)
-        layer.bind_caches(k_cache, v_cache, raw[i], compressed[i], None)
-    model._atom_qwen4_exp_qsa_raw = raw
-    model._atom_qwen4_exp_qsa_compressed = compressed
+        if use_aiter:
+            compressed_keys = pool.get_qsa_compressed_k_buffer(layer_id)
+            key_state = pool.get_qsa_key_state_buffer(layer_id)
+            layer.aiter_indexer_state = bind_state(
+                layer.indexer, key_state, pool.qsa_rope_position_buffer, compressed_keys
+            )
+            layer.bind_caches(
+                k_cache,
+                v_cache,
+                None,
+                compressed_keys.view(
+                    pages, block_size // compress_ratio, 1, index_head_dim
+                ),
+                None,
+            )
+        else:
+            layer.bind_caches(k_cache, v_cache, raw[i], compressed[i], None)
+    if not use_aiter:
+        model._atom_qwen4_exp_qsa_raw = raw
+        model._atom_qwen4_exp_qsa_compressed = compressed
     model._atom_qwen4_exp_qsa_bound = True
     logger.info(
         "Bound %s QSA layers pages=%s block=%s compress=%s "
@@ -1756,6 +1863,11 @@ def bind_qsa_caches(model: Any, forward_batch: Any, atom_config: Any) -> None:
         compress_ratio,
         pool_shape,
     )
+    if use_aiter:
+        logger.info(
+            "QSA uses complete AITER indexers: shared SGLang compressed cache, "
+            "eight pending slots/request, no plugin full-history raw/compressed allocation"
+        )
 
 
 def _get_cuda_graph_max_bs() -> int:

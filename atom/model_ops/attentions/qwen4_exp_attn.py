@@ -105,9 +105,16 @@ class Qwen4ExpQSAMetadata:
     # Eager prefill only, for the aiter FlyDSL sparse attention: host per-request
     # (query_lens, seq_lens) of the packed tokens, and, when any request has a
     # prefix, the flat token-cache rows of every request's full context in
-    # request-major order (int32, the kernel's slot table). None elsewhere.
+    # request-major order (int32, the kernel's slot table). Additional query
+    # tensor rows must be inert tail padding, never gaps between requests.
+    # None elsewhere.
     host_lens: tuple[tuple[int, ...], tuple[int, ...]] | None = None
     context_slots: torch.Tensor | None = None
+    # Host lengths for complete indexer prefill, independent of the K/V gather plan.
+    indexer_query_lens: tuple[int, ...] | None = None
+    indexer_prefix_lens: tuple[int, ...] | None = None
+    # Complete AITER indexer metadata, built once per forward by the plugin.
+    aiter_indexer: Any = None
     # The forward's FlyDSL attention layout, left by its first QSA layer
     # (`qsa_attention._FlyDSLPrefill`). A `for_tokens` call that trims rows
     # returns a copy without it (`init=False`); one that trims nothing returns
@@ -124,6 +131,11 @@ class Qwen4ExpQSAMetadata:
             compressed_slot_mapping=self.compressed_slot_mapping[:num_tokens],
             token_to_req=self.token_to_req[:num_tokens],
             logical_positions=self.logical_positions[:num_tokens],
+            aiter_indexer=(
+                None
+                if self.aiter_indexer is None
+                else self.aiter_indexer.for_tokens(num_tokens)
+            ),
         )
 
 
@@ -817,6 +829,14 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
         attn_metadata.qsa_metadata = self._finish_qsa(
             attn_metadata, num_reqs, batch.total_tokens_num_prefill
         )
+        cached = getattr(batch, "num_cached_tokens", None)
+        if cached is not None:
+            attn_metadata.qsa_metadata.indexer_query_lens = tuple(
+                int(n) for n in query_lens
+            )
+            attn_metadata.qsa_metadata.indexer_prefix_lens = tuple(
+                int(n) for n in cached[:num_reqs]
+            )
         attn_metadata.ple_metadata = self._finish_ple(attn_metadata, num_reqs)
         self._attach_ple_checkpoints(attn_metadata)
 
