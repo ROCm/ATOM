@@ -1,0 +1,249 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""`LATE_ANCHOR_BLOCKS`: the prompt-end anchor of a draft window
+kept as state is filed from the forward that runs to the prompt's end, so the
+prefill is not cut onto it. CPU proof that what a resume reads is the same."""
+
+import numpy as np
+import pytest
+from test_state_checkpoint import (
+    PAGED_COPY_RUNTIME,
+    ckpt_config,
+    make_block_manager,
+)
+
+from atom.model_engine.per_request_state import StateRebuild
+from atom.model_engine.sequence import Sequence
+from atom.spec_decode.draft_window import DraftWindow
+
+# MiniMax-M3.1 Flash: window 4096, 16-token read page, K=7 (lookahead 14),
+# 128-token blocks.
+M31 = {"window": 4096, "read_page": 16, "lookahead": 14, "block_size": 128}
+
+
+# --- geometry ------------------------------------------------------------------
+
+
+def test_extra_blocks_grow_the_ring_and_open_the_late_window():
+    base = DraftWindow(**M31)
+    assert base.ring_blocks == 33 and base.late_anchor_tokens == 0
+    two = DraftWindow(**M31, extra_blocks=2)
+    assert two.ring_blocks == 35
+    assert two.ring_tokens == 4480
+    # Covers every tail the 256-token Store chunk grid leaves (at most 256).
+    assert two.late_anchor_tokens == 4480 - 4096 - 14 == 370
+    assert two.late_anchor_tokens >= 256
+    assert DraftWindow(**M31, extra_blocks=1).late_anchor_tokens == 242
+
+
+# --- the aliasing proof on the real ring layout --------------------------------
+
+
+def _slots(window, positions):
+    """Each position's ring slot in slot 0's ring (`context_slots`, every row
+    its own request end so none is dropped)."""
+    n = len(positions)
+    slots = window.context_slots(
+        positions,
+        np.arange(n, dtype=np.int64),
+        positions + 1,
+        np.zeros(n, dtype=np.int64),
+    )
+    assert (slots >= 0).all()
+    return slots
+
+
+def _ring_after(window, rows):
+    """One request's ring (slot 0) after writing `rows` [(position, value)] in
+    order, through the ring's own slot mapping (`context_slots`)."""
+    ring = np.full(window.ring_tokens + window.block_size, -1, dtype=np.int64)
+    positions = np.array([p for p, _ in rows], dtype=np.int64)
+    values = np.array([v for _, v in rows], dtype=np.int64)
+    slots = _slots(window, positions)
+    for slot, value in zip(slots, values):
+        assert slot >= 0
+        ring[slot] = value
+    return ring
+
+
+def _resume_reads(window, image, anchor, new_tokens):
+    """What a resume from `anchor` reads: it writes its own rows (positions
+    `anchor..`) over `image`, then a reader at its last position takes
+    `[page floor of last - window, last]` plus the lookahead rows it writes."""
+    ring = image.copy()
+    rows = [(p, 7_000_000 + p) for p in range(anchor, anchor + new_tokens)]
+    last = anchor + new_tokens - 1
+    look = [(p, 8_000_000 + p) for p in range(last + 1, last + 1 + window.lookahead)]
+    ring = _overwrite(window, ring, rows + look)
+    first = (last - window.window + 1) // window.read_page * window.read_page
+    want = np.arange(max(first, 0), last + 1 + window.lookahead, dtype=np.int64)
+    return ring[_slots(window, want)]
+
+
+def _overwrite(window, ring, rows):
+    out = _ring_after(window, rows)
+    keep = out >= 0
+    ring = ring.copy()
+    ring[keep] = out[keep]
+    return ring
+
+
+def _prompt_rows(end, lookahead=0):
+    """The prompt's rows up to `end`, then the draft block rows the final
+    step writes past it."""
+    rows = [(p, 1_000_000 + p) for p in range(end)]
+    return rows + [(p, 2_000_000 + p) for p in range(end, end + lookahead)]
+
+
+@pytest.mark.parametrize("extra", [1, 2])
+@pytest.mark.parametrize("new_tokens", [1, 17, 300])
+def test_an_image_taken_past_the_anchor_reads_like_one_taken_on_it(extra, new_tokens):
+    window = DraftWindow(**M31, extra_blocks=extra)
+    anchor = 8192
+    # Today: the forward ends on the anchor and its image is taken there.
+    cut = _ring_after(window, _prompt_rows(anchor))
+    want = _resume_reads(window, cut, anchor, new_tokens)
+    for tail in range(1, window.late_anchor_tokens + 1):
+        late = _ring_after(window, _prompt_rows(anchor + tail, window.lookahead))
+        got = _resume_reads(window, late, anchor, new_tokens)
+        assert np.array_equal(got, want), tail
+    if new_tokens > 1:
+        return
+    # A one-token resume reads furthest back: one row further and the oldest
+    # row it reads is gone, so the window is exact, not just safe.
+    tail = window.late_anchor_tokens + 1
+    late = _ring_after(window, _prompt_rows(anchor + tail, window.lookahead))
+    assert not np.array_equal(_resume_reads(window, late, anchor, new_tokens), want)
+
+
+# --- the block manager: no cut, same checkpoint ---------------------------------
+
+BLOCK = 16
+
+
+def _bm(late, interval=-1):
+    rebuild = StateRebuild(tokens=64, resume_read_tokens=48, late_anchor_tokens=late)
+    return make_block_manager(
+        ckpt_config(
+            kv_cache_block_size=BLOCK,
+            num_kvcache_blocks=600,
+            max_num_batched_tokens=4096,
+            max_model_len=4096,
+            pool_entries={"state": 8},
+            state_checkpoint_interval_tokens=interval,
+            state_checkpoint_demand=False,
+            state_rebuild=rebuild,
+        ),
+        state_runtime=PAGED_COPY_RUNTIME,
+    )
+
+
+def _run_turn(bm, tokens, scheduled=False):
+    """Admit, prefill on the checkpoint cuts, finish: (resumed, anchor,
+    forwards, anchor hash stored)."""
+    seq = Sequence(tokens, BLOCK, has_per_req_cache=True)
+    hit = bm.can_allocate(seq)
+    assert hit >= 0
+    assert bm.allocate(seq, hit)
+    resumed, anchor, forwards = seq.num_cached_tokens, seq.checkpoint_end_pos, 0
+    while seq.num_cached_tokens < seq.num_prompt_tokens:
+        start = seq.num_cached_tokens
+        target = bm.checkpoint_cut(seq, start, seq.num_prompt_tokens)
+        chunk = (target or seq.num_prompt_tokens) - start
+        if scheduled:
+            assert bm.checkpoint_when_scheduled(seq, start + chunk)
+        bm.take_state_maintenance_ops()  # this batch's drain
+        seq.num_forwards += 1  # the batch counts its forward
+        bm.hash_blocks(seq, chunk, start_tokens=start)  # retire
+        seq.num_cached_tokens = start + chunk
+        bm.take_state_maintenance_ops()  # the next batch carries the copy
+        bm.complete_previous_state_batch()
+        forwards += 1
+    stored = None
+    if anchor:
+        h = bm._chain_to(seq, [], anchor // BLOCK)[-1]
+        stored = bm.paged_state_checkpoints.store.contains_or_pending(h)
+    bm.deallocate(seq)
+    return resumed, anchor, forwards, stored
+
+
+def _turns(bm, scheduled=False):
+    first = list(range(100, 100 + 200))  # anchor at 192, tail 8
+    second = first + list(range(5000, 5000 + 40))
+    return [_run_turn(bm, first, scheduled), _run_turn(bm, second, scheduled)]
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_late_anchor_runs_the_prompt_in_one_forward_and_keeps_the_anchor(scheduled):
+    cut = _turns(_bm(0), scheduled)
+    late = _turns(_bm(16), scheduled)
+    # Same anchor, same checkpoint kept under its hash, same resume next turn.
+    assert [t[1] for t in late] == [t[1] for t in cut]
+    assert [t[3] for t in late] == [t[3] for t in cut] == [True, True]
+    assert [t[0] for t in late] == [t[0] for t in cut]
+    assert cut[1][0] == cut[0][1] > 0  # turn 2 resumed at turn 1's anchor
+    # Today the anchor cuts the prompt in two; late, it runs in one forward.
+    assert [t[2] for t in cut] == [2, 2]
+    assert [t[2] for t in late] == [1, 1]
+
+
+def test_a_tail_past_the_late_window_is_still_cut():
+    bm = _bm(4)  # tail 8 > 4
+    _resumed, anchor, forwards, stored = _run_turn(bm, list(range(100, 300)))
+    assert anchor and stored and forwards == 2
+
+
+def test_a_draft_rank_logs_the_ring_geometry(caplog):
+    """The boot line both sides of a P/D pair are gated on."""
+    from types import SimpleNamespace
+
+    from atom.spec_decode import draft_window_state as dws
+
+    window = DraftWindow(**M31, extra_blocks=2)
+    builder = object.__new__(dws.DraftWindowStateBuilder)
+    builder._make_pool = object()  # a stage holding the draft
+
+    def base_init(self, model_runner, make_pool, block_size, kv_scale):
+        self._make_pool = make_pool
+
+    runner = SimpleNamespace(config=SimpleNamespace(decode_context_parallel_size=1))
+    original = dws.DraftKvBuilder.__init__
+    dws.DraftKvBuilder.__init__ = base_init
+    try:
+        with caplog.at_level("INFO", logger="atom"):
+            dws.DraftWindowStateBuilder.__init__(builder, runner, object(), window)
+    finally:
+        dws.DraftKvBuilder.__init__ = original
+    assert (
+        "draft window ring: window 4096 read_page 16 lookahead 14 block 128 "
+        "ring_blocks 35 extra_blocks 2 late_anchor_tokens 370"
+    ) in caplog.text
+
+
+def _admitted(bm, tokens):
+    seq = Sequence(tokens, BLOCK, has_per_req_cache=True)
+    hit = bm.can_allocate(seq)
+    assert hit >= 0 and bm.allocate(seq, hit)
+    return seq
+
+
+def test_a_chunk_ending_mid_tail_is_cut_when_the_whole_tail_is_past_the_window():
+    """Decided per prompt: a chunk ending within the window of the anchor is
+    still cut onto it when the prompt's tail (8) is past the window (4), since
+    under PP the next chunk may write the slot before this one is filed."""
+    bm = _bm(4)
+    seq = _admitted(bm, list(range(100, 300)))
+    anchor = seq.checkpoint_end_pos
+    assert anchor == 192
+    assert bm.checkpoint_cut(seq, 0, anchor + 2) == anchor
+    assert bm._late_anchor(seq, 0, anchor + 2) == 0
+
+
+def test_a_forward_starting_past_the_anchor_does_not_file_it():
+    bm = _bm(16)
+    seq = _admitted(bm, list(range(100, 300)))
+    anchor = seq.checkpoint_end_pos
+    assert bm._late_anchor(seq, 0, anchor + 8) == anchor
+    assert bm._late_anchor(seq, anchor + 1, anchor + 8) == 0
