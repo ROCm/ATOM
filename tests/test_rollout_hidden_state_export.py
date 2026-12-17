@@ -98,11 +98,16 @@ def test_configure_hidden_states_keeps_the_store_it_was_named(rollout, monkeypat
     assert layers == [1, 15]
 
 
-def test_hook_export_keeps_mixed_prefill_widths_empty_on_wake(rollout, monkeypatch):
+def test_hook_export_keeps_mixed_prefill_widths_empty_on_wake(
+    load, rollout, monkeypatch
+):
     from atom.utils import envs
 
-    model = torch.nn.Module()
-    model.layers = torch.nn.ModuleList([torch.nn.Identity()])
+    model_type = load("atom.models.deepseek_v4").DeepseekV4ForCausalLM
+    model = object.__new__(model_type)
+    torch.nn.Module.__init__(model)
+    model.model = torch.nn.Module()
+    model.model.layers = torch.nn.ModuleList([torch.nn.Identity()])
     runner = _runner(rollout, model)
     runner.config = types.SimpleNamespace(enable_mixed_prefill_decode=True)
     monkeypatch.setattr(envs, "ATOM_TOKEN_GRAPH_SIZES", (24, 48))
