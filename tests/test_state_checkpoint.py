@@ -1452,6 +1452,45 @@ class TestPagedCopyCheckpoint:
         first_id = checkpoints.store.lookup(h1)
         assert next(iter(checkpoints.store._lru)) == first_id
 
+    def test_deallocate_hands_the_tier_retention_its_resume_and_successor(self):
+        """BlockManager wiring of `StateOffloadIndex.on_release`: the image a
+        released request resumed from is retired from the Store tier only
+        once the image it left there has landed."""
+        from atom.kv_transfer.offload.mooncake_store.state_tier import (
+            SupersededImages,
+        )
+        from atom.model_engine.state_offload import StateOffloadIndex
+
+        bm = make_block_manager(
+            paged_copy_config(),
+            state_runtime=PAGED_COPY_RUNTIME,
+        )
+        first = self._admitted(bm)
+        bm.hash_blocks(first, bm.checkpoint_limit(first) - first.num_cached_tokens)
+        h1 = boundary_hash(bm, first)
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+
+        second = stateful_seq(list(range(48)))
+        bm.allocate(second, bm.can_allocate(second))
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+        bm.hash_blocks(second, bm.checkpoint_limit(second) - second.num_cached_tokens)
+        h2 = boundary_hash(bm, second)
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+
+        index = StateOffloadIndex(verified_for_s=5.0)
+        policy = index.retention = SupersededImages()
+        index.note_stored(h1)
+        bm.state_offload = index
+        bm.deallocate(second)
+        # h2 is in HBM only: h1 stays the tier's fallback.
+        assert index.could_serve(h1) and policy.take_removes() == []
+        index.note_stored(h2)
+        assert not index.could_serve(h1)
+        assert policy.take_removes() == [h1]
+
     def test_deallocate_cancels_a_queued_restore_before_reusing_its_slot(self):
         bm = make_block_manager(
             paged_copy_config(),

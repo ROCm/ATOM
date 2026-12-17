@@ -330,7 +330,7 @@ class StateOffloadIndex:
         h = self.pending_loads.pop(req_id, None)
         if h is not None:
             if self.retention is not None:
-                self.retention.load_landed(req_id, h)
+                self.retention.load_landed(self, req_id, h)
             self.loads_completed += 1
             # The codec's `get` made this image its youngest; keep the same
             # order so the cap trims what the codec will trim.
@@ -367,12 +367,6 @@ class StateOffloadIndex:
         Passed on to the tier's retention policy, if it has one."""
         if self.retention is not None:
             self.retention.released(self, req_id, resumed, stored, is_shared)
-
-    def verified_within(self, h: int, seconds: float) -> bool:
-        """Whether a store, load or touch showed `h` resident in the last
-        `seconds`: fresher evidence than membership in `hashes`."""
-        at = self._verified_at.get(int(h))
-        return at is not None and monotonic() - at <= seconds
 
     def stats(self) -> dict[str, int]:
         """Counters for the periodic `state checkpoints:` line.

@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import queue
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
@@ -86,66 +87,106 @@ class SupersededImages:
     on the engine's `StateOffloadIndex` (`StateOffloadIndex.retention`).
 
     A request that resumed from image H (an HBM checkpoint, or a Store load
-    that landed for it) and left a newer image N makes H superseded: the next
-    turn of its conversation resumes from N, and H only holds Store capacity
-    the KV chunks could use. H is retired -- dropped from the index, kept out
-    of discovery, and removed (non-force) by every holder -- once N is fresh
-    in the Store: shown resident within the index's verified window, or when
-    N's store lands. Until then H stays the fallback, so a resume always has
-    one of the two. An image HBM saw restored by more than one request is a
-    shared prefix and stays; that is checked again when a deferred
-    retirement comes due. A retired H that is stored again is live again.
+    that landed for it) and left newer images makes H superseded: the next
+    turn of its conversation resumes from one of those, and H only holds Store
+    capacity the KV chunks could use. H is retired -- dropped from the index,
+    kept out of discovery, and removed (non-force) by every holder -- once a
+    successor is fresh in the Store: its store or a load of it landed within
+    the index's verified window (touch verdicts are not evidence: an
+    unanswered touch reads as present). Until then H stays the fallback, so a
+    resume always has one of the two. An image HBM saw restored by more than
+    one request is a shared prefix and stays; that is checked again when a
+    deferred retirement comes due. An image stored again is live again: its
+    unsent removal and any pending retirement of it are dropped.
     """
 
     def __init__(self) -> None:
         self._resumed_from: OrderedDict = OrderedDict()
-        # successor -> (superseded image, its is_shared check)
-        self._waiting: OrderedDict[int, tuple[int, Callable]] = OrderedDict()
+        # superseded image -> (successors any of which retires it, is_shared)
+        self._waiting: OrderedDict[int, tuple[set[int], Callable]] = OrderedDict()
+        self._by_successor: dict[int, set[int]] = {}
+        # Store residency evidence of this policy's own: landed stores, loads.
+        self._fresh: OrderedDict[int, float] = OrderedDict()
         self.retired: OrderedDict[int, None] = OrderedDict()
-        self._pending: list[int] = []
+        self._pending: dict[int, None] = {}
         self.images_retired = 0
 
-    def load_landed(self, req_id, h: int) -> None:
+    # -- index events ------------------------------------------------------
+    def load_landed(self, index, req_id, h: int) -> None:
         self._resumed_from[req_id] = int(h)
         # A load that settles after its request was released is never taken.
         while len(self._resumed_from) > _RETENTION_CAP:
             self._resumed_from.popitem(last=False)
+        self._resident(index, int(h))
+
+    def stored(self, index, h: int) -> None:
+        # Stored again: live, whatever was planned for it.
+        self.retired.pop(h, None)
+        self._pending.pop(h, None)
+        self._drop_waiting(h)
+        self._resident(index, h)
 
     def released(self, index, req_id, resumed: int, stored, is_shared) -> None:
         loaded = self._resumed_from.pop(req_id, -1)
         if resumed == -1:
             resumed = loaded
-        newer = [int(h) for h in stored if h != resumed]
+        newer = {int(h) for h in stored if h != resumed}
         if resumed == -1 or not newer or is_shared(resumed):
             return
-        window = index.verified_for_s
-        if window > 0 and any(index.verified_within(h, window) for h in newer):
+        resumed = int(resumed)
+        if any(self._is_fresh(index, h) for h in newer):
             self._retire(index, resumed)
             return
+        successors = self._waiting.pop(resumed, (set(), None))[0] | newer
+        self._waiting[resumed] = (successors, is_shared)
         for h in newer:
-            self._waiting[h] = (int(resumed), is_shared)
-            self._waiting.move_to_end(h)
+            self._by_successor.setdefault(h, set()).add(resumed)
         while len(self._waiting) > _RETENTION_CAP:
-            self._waiting.popitem(last=False)
+            self._drop_waiting(next(iter(self._waiting)))
 
-    def stored(self, index, h: int) -> None:
-        self.retired.pop(h, None)
-        entry = self._waiting.pop(h, None)
-        if entry is not None and not entry[1](entry[0]):
-            self._retire(index, entry[0])
+    def take_removes(self) -> list[int]:
+        removes = list(self._pending)
+        self._pending.clear()
+        return removes
+
+    # -- internals ---------------------------------------------------------
+    def _is_fresh(self, index, h: int) -> bool:
+        at = self._fresh.get(h)
+        window = index.verified_for_s
+        return at is not None and window > 0 and time.monotonic() - at <= window
+
+    def _resident(self, index, h: int) -> None:
+        self._fresh[h] = time.monotonic()
+        self._fresh.move_to_end(h)
+        while len(self._fresh) > _RETENTION_CAP:
+            self._fresh.popitem(last=False)
+        for old in list(self._by_successor.get(h, ())):
+            entry = self._waiting.get(old)
+            if entry is not None and not entry[1](old):
+                self._retire(index, old)
+            else:
+                self._drop_waiting(old)
+
+    def _drop_waiting(self, old: int) -> None:
+        entry = self._waiting.pop(old, None)
+        if entry is None:
+            return
+        for h in entry[0]:
+            olds = self._by_successor.get(h)
+            if olds is not None:
+                olds.discard(old)
+                if not olds:
+                    del self._by_successor[h]
 
     def _retire(self, index, h: int) -> None:
+        self._drop_waiting(h)
         index.forget(h)
         self.retired[h] = None
         self.retired.move_to_end(h)
         while len(self.retired) > _RETENTION_CAP:
             self.retired.popitem(last=False)
-        self._pending.append(h)
+        self._pending[h] = None
         self.images_retired += 1
-
-    def take_removes(self) -> list[int]:
-        removes, self._pending = self._pending, []
-        return removes
 
 
 class StoreImageProbe:
@@ -461,6 +502,9 @@ class MooncakeStoreStateConnector(
         # the Store's eviction). One still inside the Store keeps the client
         # open (`_stop_client_users`).
         self._remove_executor = DaemonExecutor("state-remove")
+        # Guards the queue and the batch out: a finished batch sends the next
+        # from the remove thread, so an idle engine still drains the queue.
+        self._remove_lock = threading.Lock()
         self._remove_queue: dict[int, None] = {}
         self._remove_inflight: Future | None = None
         self.state_images_removed = 0
@@ -521,7 +565,6 @@ class MooncakeStoreStateConnector(
         hash: another for a queued hash is answered as a failed touch is, kept
         unrefreshed, so a hung master cannot grow the queue."""
         self._remove_states(metadata)
-        self._send_removes()  # what queued behind a finished batch
         touches = getattr(metadata, "state_touches", None)
         if not touches or self._state_tier is None:
             super()._touch_states(metadata)
@@ -540,30 +583,42 @@ class MooncakeStoreStateConnector(
         remove is a master round trip with no timeout. Best effort; a refusal
         or failure leaves the image to the Store's eviction."""
         removes = getattr(metadata, "state_removes", None)
-        if not removes or self._state_tier is None:
+        stores = getattr(metadata, "state_stores", None) or ()
+        if self._state_tier is None or not (removes or self._remove_queue):
             return
-        for h in removes:
-            if len(self._remove_queue) >= _REMOVE_QUEUE_CAP:
-                self.state_image_removes_dropped += 1
-            else:
-                self._remove_queue[int(h)] = None
+        with self._remove_lock:
+            for h in removes or ():
+                if len(self._remove_queue) >= _REMOVE_QUEUE_CAP:
+                    self.state_image_removes_dropped += 1
+                else:
+                    self._remove_queue[int(h)] = None
+            # An image this step stores again is live: its queued removal
+            # must not run after the new put.
+            for op, _units in stores:
+                self._remove_queue.pop(getattr(op, "prefix_hash", None), None)
         self._send_removes()
 
     def _send_removes(self) -> None:
-        inflight = self._remove_inflight
-        if (inflight is not None and not inflight.done()) or not self._remove_queue:
-            return
-        batch, self._remove_queue = list(self._remove_queue), {}
-        future = self._remove_executor.submit(self._state_tier.codec.remove_many, batch)
-        if future is None:
-            return
-        self._remove_inflight = future
+        with self._remove_lock:
+            inflight = self._remove_inflight
+            if (inflight is not None and not inflight.done()) or not self._remove_queue:
+                return
+            batch = list(self._remove_queue)
+            self._remove_queue.clear()
+            future = self._remove_executor.submit(
+                self._state_tier.codec.remove_many, batch
+            )
+            if future is None:
+                return
+            self._remove_inflight = future
         future.add_done_callback(self._note_removes)
 
     def _note_removes(self, future) -> None:
         if future.cancelled():  # the tier closed before the batch ran
             return
         failure = future.exception()
+        # What queued behind this batch goes now, even with no further step.
+        self._send_removes()
         if failure is None:
             codes = future.result()
             self.state_images_removed += sum(1 for code in codes if code == 0)
@@ -685,6 +740,13 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         super().bind_block_manager(block_manager)
         coordinator = block_manager.paged_state_checkpoints
         index = block_manager.state_offload
+        if (
+            envs.ATOM_STORE_STATE_DROP_SUPERSEDED
+            and index is not None
+            and index.can_store
+        ):
+            # A producer stores without loading: retention needs no probe.
+            self._superseded = index.retention = SupersededImages()
         if coordinator is None or index is None or not index.can_load:
             return
         hbs = block_manager.hash_block_size
@@ -704,8 +766,7 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
             self._namespace, world, holders, spec.layout_id, hbs, chunk
         )
         self._lookup_client.backend.image_probe = probe
-        if envs.ATOM_STORE_STATE_DROP_SUPERSEDED and index.can_store:
-            self._superseded = index.retention = SupersededImages()
+        if self._superseded is not None:
             probe.skip = self._superseded.retired
 
     def get_num_new_matched_tokens(self, seq):

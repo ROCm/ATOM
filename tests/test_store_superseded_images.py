@@ -10,7 +10,6 @@ from __future__ import annotations
 import pytest
 
 from atom.kv_transfer.offload.mooncake_store import state_tier as store_k3
-from atom.model_engine import state_offload as state_offload_mod
 from atom.model_engine.block_pool import BlockPool
 from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointCoordinator,
@@ -23,7 +22,7 @@ def _shared(*hashes):
     return lambda h: h in hashes
 
 
-def _index(verified_for_s=None):
+def _index(verified_for_s=5.0):
     index = StateOffloadIndex(verified_for_s=verified_for_s)
     policy = index.retention = store_k3.SupersededImages()
     return index, policy
@@ -65,7 +64,7 @@ def test_a_freshly_verified_successor_retires_the_old_image_at_once():
 
 def test_a_successor_known_only_by_membership_waits_for_its_store(monkeypatch):
     clock = [100.0]
-    monkeypatch.setattr(state_offload_mod, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(store_k3.time, "monotonic", lambda: clock[0])
     index, policy = _index(verified_for_s=5.0)
     index.note_stored(4)
     index.note_stored(9)
@@ -84,6 +83,61 @@ def test_sharing_is_checked_again_when_a_deferred_retirement_comes_due():
     shared.add(4)  # another request restored 4 before 9's store landed
     index.note_stored(9)
     assert index.could_serve(4) and policy.take_removes() == []
+
+
+def test_one_release_with_two_successors_retires_once():
+    index, policy = _index(verified_for_s=None)
+    index.note_stored(4)
+    index.on_release("r1", 4, (8, 9), _shared())
+    index.note_stored(8)
+    index.note_stored(9)
+    assert policy.take_removes() == [4] and policy.images_retired == 1
+
+
+def test_two_predecessors_of_one_successor_are_both_retired():
+    index, policy = _index(verified_for_s=None)
+    index.note_stored(4)
+    index.note_stored(5)
+    index.on_release("r1", 4, (9,), _shared())
+    index.on_release("r2", 5, (9,), _shared())
+    index.note_stored(9)
+    assert sorted(policy.take_removes()) == [4, 5]
+
+
+def test_a_landed_load_of_the_successor_resolves_a_deferred_retirement():
+    index, policy = _index(verified_for_s=None)
+    index.note_stored(4)
+    index.on_release("r1", 4, (9,), _shared())
+    index.hashes.add(9)  # known, not freshly stored
+    assert index.request_load("r2", 9)
+    index.complete_load("r2")
+    assert policy.take_removes() == [4]
+
+
+def test_a_touch_verdict_is_no_residency_evidence():
+    index, policy = _index()
+    index.note_stored(4)
+    index.on_release("r1", 4, (9,), _shared())
+    index.apply_touch_verdict(9, True)  # an unanswered touch reads as present
+    assert index.could_serve(4) and policy.take_removes() == []
+
+
+def test_a_stale_pending_retirement_never_hits_a_restored_image():
+    index, policy = _index(verified_for_s=None)
+    index.note_stored(4)
+    index.on_release("r1", 4, (9,), _shared())
+    index.note_stored(4)  # stored again before 9 landed: live
+    index.note_stored(9)
+    assert index.could_serve(4) and policy.take_removes() == []
+
+
+def test_a_restore_cancels_an_unsent_removal():
+    index, policy = _index()
+    index.note_stored(4)
+    index.note_stored(9)
+    index.on_release("r1", 4, (9,), _shared())
+    index.note_stored(4)  # stored again before the removal was sent
+    assert policy.take_removes() == [] and index.could_serve(4)
 
 
 def test_a_retired_image_is_live_again_once_stored_again():

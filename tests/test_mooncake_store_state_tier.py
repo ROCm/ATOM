@@ -1284,3 +1284,48 @@ def test_the_remove_queue_is_bounded(k3_worker, monkeypatch):
     assert list(worker._remove_queue) == [1, 2]
     assert worker.state_image_removes_dropped == 1
     worker._remove_inflight.set_result([])
+
+
+def test_a_producer_that_cannot_load_still_retires_superseded_images(
+    cluster, monkeypatch
+):
+    monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "1")
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
+    try:
+        index = _bind_state(scheduler, can_load=False)
+        assert scheduler._lookup_client.backend.image_probe is None
+        assert isinstance(index.retention, store_k3.SupersededImages)
+    finally:
+        scheduler.close()
+
+
+def test_a_finished_remove_batch_sends_the_queued_one_without_another_step(
+    k3_worker,
+):
+    from concurrent.futures import Future
+
+    worker, _backend, store = k3_worker()
+    codec = worker._state_tier.codec
+    assert codec.put(7, [0, 1])
+    first = Future()
+    worker._remove_inflight = first
+    worker._touch_states(SimpleNamespace(state_touches=[], state_removes=[7]))
+    assert list(worker._remove_queue) == [7]
+    first.add_done_callback(worker._note_removes)
+    first.set_result([0])  # the batch out finishes; no metadata follows
+    wait_until(lambda: codec.key(7) not in store.objects, WAIT_S)
+    assert not worker._remove_queue
+
+
+def test_a_state_store_drops_its_queued_removal(k3_worker):
+    from concurrent.futures import Future
+
+    worker, _backend, _store = k3_worker()
+    worker._remove_inflight = Future()
+    worker._touch_states(SimpleNamespace(state_touches=[], state_removes=[7, 8]))
+    op = SimpleNamespace(prefix_hash=7)
+    worker._remove_states(
+        SimpleNamespace(state_touches=[], state_removes=[], state_stores=[(op, [0])])
+    )
+    assert list(worker._remove_queue) == [8]
+    worker._remove_inflight.set_result([])
