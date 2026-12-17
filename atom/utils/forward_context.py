@@ -387,10 +387,10 @@ class ForwardMode:
 
     @staticmethod
     def _pad_to_token_graph(graphable, sync, running_tokens_per_dp_rank) -> int:
-        """On a step some rank prefills, raise every rank's running tokens in
-        ``running_tokens_per_dp_rank`` to the prefill bucket holding the
-        group's largest (`TokenGraph.bucket`) and return that bucket, 0 for
-        none.
+        """Pad all ranks to the smallest recorded prefill bucket that fits
+        the group's largest rank. Return the bucket width, or zero if the
+        step cannot use graphs, no rank can start prefill replay, or no
+        recorded bucket fits.
 
         One bucket for every rank, a decoding one and an idle rank's dummy step
         included: a recording's collectives are sized by its bucket and hold

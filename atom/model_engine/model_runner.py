@@ -5557,9 +5557,11 @@ class ModelRunner:
         )
 
     def _record_tr_graphs(self) -> None:
-        """Record the model's token graphs (`atom/utils/region_graph.py`) at
-        each prefill bucket of `ATOM_TOKEN_GRAPH_SIZES`, on the builder's
-        synthetic prompt: one warmup forward, then one recording forward."""
+        """Record prefill token graphs at candidate widths the builder admits.
+
+        Each admitted width gets one warmup forward and one recording forward
+        on the builder's synthetic prompt.
+        """
         builder = self.attn_metadata_builder
         # Largest first: each module's buckets share one pool and one input
         # buffer, which the first recording sizes (`TokenGraph`).
