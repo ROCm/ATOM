@@ -1,16 +1,13 @@
 //! Power-of-two choices load balancing policy
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, RwLock},
-};
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use rand::Rng;
 use tracing::debug;
 
 use super::{
-    get_healthy_worker_indices, LoadBalancingPolicy, RouteDecision, SelectWorkerInfo,
+    get_healthy_worker_indices, LoadBalancingPolicy, RouteDecision, SampledLoads, SelectWorkerInfo,
     NO_HEALTHY_WORKERS,
 };
 use crate::core::Worker;
@@ -21,14 +18,18 @@ use crate::core::Worker;
 /// This provides good load distribution with minimal coordination overhead.
 #[derive(Debug)]
 pub struct PowerOfTwoPolicy {
-    /// Cached load information from external monitoring
-    cached_loads: RwLock<HashMap<String, isize>>,
+    /// The loads the monitor last sampled, with what one request adds to one. Where a
+    /// sample counts requests it is held to at least the router's own in-flight
+    /// requests on that worker, so a sample that is old (between two reads, or of an
+    /// engine that hangs and keeps reporting its last value) cannot read below what
+    /// this router alone has outstanding there.
+    cached_loads: RwLock<SampledLoads>,
 }
 
 impl PowerOfTwoPolicy {
     pub fn new() -> Self {
         Self {
-            cached_loads: RwLock::new(HashMap::new()),
+            cached_loads: RwLock::new(SampledLoads::default()),
         }
     }
 }
@@ -68,23 +69,44 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
         // Access cached loads safely
         let loads_guard = self.cached_loads.read().ok();
 
-        // Try to get high-fidelity token loads for BOTH workers
-        let load1_tokens = loads_guard
+        // Try to get the loads the monitor sampled from the engines for BOTH workers:
+        // tokens for SGLang, requests for ATOM and vLLM
+        let load1_sampled = loads_guard
             .as_ref()
-            .and_then(|m| m.get(worker1.url()).copied());
-        let load2_tokens = loads_guard
+            .and_then(|m| m.loads.get(worker1.url()).copied());
+        let load2_sampled = loads_guard
             .as_ref()
-            .and_then(|m| m.get(worker2.url()).copied());
+            .and_then(|m| m.loads.get(worker2.url()).copied());
 
-        // If either worker is missing token data (e.g. monitor failure),
+        // If either worker is missing a sampled load (e.g. monitor failure),
         // we must degrade BOTH to request counts to ensure fairness.
-        let (load1, load2, branch) = match (load1_tokens, load2_tokens) {
-            (Some(t1), Some(t2)) => {
-                // Both have token data. Compare Tokens.
-                (t1, t2, "token_load")
+        let (load1, load2, branch) = match (load1_sampled, load2_sampled) {
+            (Some(s1), Some(s2)) => {
+                // Both have a sampled load. Compare sampled loads, each no lower than
+                // the requests this router has in flight on that worker when a sample
+                // counts requests. The branch keeps its label, a metric label value,
+                // from when every sample was a token count.
+                let unit = loads_guard
+                    .as_ref()
+                    .and_then(|m| m.request_unit)
+                    .unwrap_or(0);
+                // What a sample holds below its request count (vLLM's KV usage, in
+                // thousandths) stays in the floor, so two workers at one request count
+                // are still told apart by it.
+                let floored = |sample: isize, worker: &Arc<dyn Worker>| {
+                    if unit <= 0 {
+                        return sample;
+                    }
+                    let below_a_request = if unit > 1 { sample.rem_euclid(unit) } else { 0 };
+                    let floor = unit
+                        .saturating_mul(worker.load() as isize)
+                        .saturating_add(below_a_request);
+                    sample.max(floor)
+                };
+                (floored(s1, worker1), floored(s2, worker2), "token_load")
             }
             _ => {
-                // If One or both are missing token data.
+                // If One or both are missing a sampled load.
                 // Fallback to local request counts for BOTH.
                 (
                     worker1.load() as isize,
@@ -120,7 +142,7 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
         "power_of_two"
     }
 
-    fn update_loads(&self, loads: &HashMap<String, isize>) {
+    fn update_loads(&self, loads: &SampledLoads) {
         if let Ok(mut cached) = self.cached_loads.write() {
             *cached = loads.clone();
         }
@@ -139,6 +161,8 @@ impl Default for PowerOfTwoPolicy {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
     use crate::core::{BasicWorkerBuilder, WorkerType};
 
@@ -201,7 +225,7 @@ mod tests {
         let mut loads = HashMap::new();
         loads.insert("http://w1:8000".to_string(), 100);
         loads.insert("http://w2:8000".to_string(), 10);
-        policy.update_loads(&loads);
+        policy.update_loads(&loads.into());
 
         // Should prefer worker2 with lower cached load
         let mut w2_selected = 0;
@@ -216,6 +240,125 @@ mod tests {
 
         // Worker2 should be selected significantly more often
         assert!(w2_selected > 35); // Should win most of the time
+    }
+
+    const PAIR: [&str; 2] = ["http://w1:8000", "http://w2:8000"];
+
+    /// The pair's loads as the monitor publishes them, `unit` for each request or
+    /// `None` for loads that count none.
+    fn samples(unit: Option<isize>, loads: [isize; 2]) -> SampledLoads {
+        let loads = HashMap::from([
+            (PAIR[0].to_string(), loads[0]),
+            (PAIR[1].to_string(), loads[1]),
+        ]);
+        SampledLoads::new(loads, unit)
+    }
+
+    /// Two workers whose samples count requests, `unit` for each request.
+    fn sampled_pair(unit: isize, loads: [isize; 2]) -> (PowerOfTwoPolicy, Vec<Arc<dyn Worker>>) {
+        let policy = PowerOfTwoPolicy::new();
+        let workers = PAIR
+            .iter()
+            .map(|url| Arc::new(BasicWorkerBuilder::new(*url).build()) as Arc<dyn Worker>)
+            .collect();
+        policy.update_loads(&samples(Some(unit), loads));
+        (policy, workers)
+    }
+
+    #[tokio::test]
+    async fn a_stale_low_sample_loses_once_the_routers_own_requests_exceed_it() {
+        // w1's engine hangs and keeps reporting 1 request; w2 reports 6, in vLLM's unit.
+        let (policy, workers) = sampled_pair(1000, [1000 + 250, 6000 + 400]);
+        let info = SelectWorkerInfo::default();
+        // The router's in-flight count on w1 rises, as nothing it sends there ends.
+        for in_flight in 0..=6 {
+            assert_eq!(workers[0].load(), in_flight);
+            assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
+            workers[0].increment_load();
+        }
+        // 7 in flight on w1 read as 7250, its KV usage kept, above w2's 6400: w2 is
+        // chosen from here on.
+        for _ in 0..5 {
+            assert_eq!(policy.select_worker(&workers, &info).await, Some(1));
+        }
+        // Without the unit the frozen sample wins every pair, as before.
+        policy.update_loads(&samples(None, [1000 + 250, 6000 + 400]));
+        assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_floored_vllm_load_keeps_its_kv_usage_as_the_tie_break() {
+        let info = SelectWorkerInfo::default();
+        // Both samples count 2 requests and this router has 5 in flight on each: both
+        // read as 5 requests, and the lower KV usage (w2's 10%) still decides.
+        let (policy, workers) = sampled_pair(1000, [2000 + 700, 2000 + 100]);
+        for worker in &workers {
+            for _ in 0..5 {
+                worker.increment_load();
+            }
+        }
+        for _ in 0..5 {
+            assert_eq!(policy.select_worker(&workers, &info).await, Some(1));
+        }
+
+        // w1 is floored from 2 requests to 5, w2 was sampled at 5 and is not: at an equal
+        // count w1's KV usage (70%) must not read as 0 and beat w2's 10%.
+        let (policy, workers) = sampled_pair(1000, [2000 + 700, 5000 + 100]);
+        for _ in 0..5 {
+            workers[0].increment_load();
+        }
+        for _ in 0..5 {
+            assert_eq!(policy.select_worker(&workers, &info).await, Some(1));
+        }
+        // And with the lower KV usage the floored worker is chosen.
+        let (policy, workers) = sampled_pair(1000, [2000 + 50, 5000 + 100]);
+        for _ in 0..5 {
+            workers[0].increment_load();
+        }
+        for _ in 0..5 {
+            assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
+        }
+    }
+
+    #[tokio::test]
+    async fn between_two_samples_a_pair_of_instances_shares_the_requests() {
+        // One sample, w1 a request lighter, and 20 requests before the next one.
+        let (policy, workers) = sampled_pair(1, [2, 3]);
+        let info = SelectWorkerInfo::default();
+        let mut chosen = [0usize; 2];
+        for _ in 0..20 {
+            let idx = policy.select_worker(&workers, &info).await.unwrap();
+            workers[idx].increment_load();
+            chosen[idx] += 1;
+        }
+        // w1 takes requests until it reads as w2 does, then each takes one when the
+        // other is ahead (a tie goes to either). With the samples alone all 20 went to w1.
+        assert!(chosen[0].abs_diff(chosen[1]) <= 2, "{chosen:?}");
+    }
+
+    #[tokio::test]
+    async fn samples_above_the_routers_own_requests_decide_as_before() {
+        // The engines count other routers' requests too: w1 reads 40, w2 reads 30, and
+        // this router has 10 on w2 and 2 on w1. By in-flight alone w1 would be chosen.
+        let (policy, workers) = sampled_pair(1, [40, 30]);
+        for _ in 0..2 {
+            workers[0].increment_load();
+        }
+        for _ in 0..10 {
+            workers[1].increment_load();
+        }
+        let info = SelectWorkerInfo::default();
+        assert_eq!(policy.select_worker(&workers, &info).await, Some(1));
+
+        // Token samples (no unit) are not held to a request count: 3 tokens against 5
+        // chooses w1 although it has 6 requests in flight.
+        let (policy, workers) = sampled_pair(1, [3, 5]);
+        for _ in 0..6 {
+            workers[0].increment_load();
+        }
+        assert_eq!(policy.select_worker(&workers, &info).await, Some(1));
+        policy.update_loads(&samples(None, [3, 5]));
+        assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
     }
 
     #[tokio::test]
@@ -266,7 +409,7 @@ mod tests {
         // Only Worker A gets a token report. Worker B is missing (e.g. monitor failure).
         let mut loads = HashMap::new();
         loads.insert("http://worker_a:8000".to_string(), 50_000); // 50k tokens load
-        policy.update_loads(&loads);
+        policy.update_loads(&loads.into());
 
         // 5. Run selection
         let selected_idx = policy
@@ -325,7 +468,7 @@ mod tests {
         let mut loads_1 = HashMap::new();
         loads_1.insert("http://a:8000".to_string(), 1_000);
         loads_1.insert("http://b:8000".to_string(), 100_000);
-        policy.update_loads(&loads_1);
+        policy.update_loads(&loads_1.into());
 
         let idx_1 = policy
             .select_worker(&workers_1, &SelectWorkerInfo::default())
@@ -347,7 +490,7 @@ mod tests {
         let mut loads_2 = HashMap::new();
         loads_2.insert("http://c:8000".to_string(), 1_000);
         // http://d:8000 is MISSING
-        policy.update_loads(&loads_2);
+        policy.update_loads(&loads_2.into());
 
         let idx_2 = policy
             .select_worker(&workers_2, &SelectWorkerInfo::default())
@@ -366,7 +509,7 @@ mod tests {
         let mut loads_3 = HashMap::new();
         // http://e:8000 is MISSING
         loads_3.insert("http://f:8000".to_string(), 1_000);
-        policy.update_loads(&loads_3);
+        policy.update_loads(&loads_3.into());
 
         let idx_3 = policy
             .select_worker(&workers_3, &SelectWorkerInfo::default())
@@ -383,7 +526,7 @@ mod tests {
         let workers_4: Vec<Arc<dyn Worker>> = vec![w_g.clone(), w_h.clone()];
 
         let loads_4 = HashMap::new();
-        policy.update_loads(&loads_4);
+        policy.update_loads(&loads_4.into());
 
         let idx_4 = policy
             .select_worker(&workers_4, &SelectWorkerInfo::default())

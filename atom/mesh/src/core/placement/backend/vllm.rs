@@ -124,7 +124,9 @@ impl BackendAdapter for VllmAdapter {
             .ok_or_else(|| AdapterError::BootstrapAddrMissing {
                 prefill_url: prefill_url.clone(),
             })?;
-        let dp_rank = prefill.dp_rank().unwrap_or(0);
+        // The bootstrap server lists an engine under the rank it registered with: its index
+        // among the engines of its API server, which is what the rank header carries too.
+        let dp_rank = prefill.dp_local_rank().unwrap_or(0);
         let engine_id = self
             .prefill_info
             .engine_ids
