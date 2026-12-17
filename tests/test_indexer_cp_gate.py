@@ -183,6 +183,8 @@ def _hash_with(indexer_dcp_only: bool) -> str:
         max_num_seqs=256,
         max_num_batched_tokens=16384,
         speculative_config=None,
+        enforce_eager=False,
+        pipeline_parallel_size=1,
     )
     return Config.compute_hash(stub)
 
