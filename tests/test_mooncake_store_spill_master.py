@@ -66,8 +66,8 @@ _RELAY_TEST_ENV = (
 )
 _STOPPED = re.compile(
     r"Device relay stopped: relayed (\d+) ops / (\d+) bytes \((\d+) from device "
-    r"buffers\), (\d+) fell back, (\d+) failed, (\d+) refused \(strict\); served "
-    r"(\d+) requests"
+    r"(?:buffers|memory)\), (\d+) fell back, (\d+) failed, (\d+) refused "
+    r"\(strict\); served (\d+) requests"
 )
 relay_test = pytest.mark.skipif(
     os.environ.get("ATOM_TEST_MOONCAKE_RELAY", "") != "1",
@@ -281,7 +281,7 @@ def _segment_of(client, keys):
 
 
 def _relay_stats(text):
-    """The last ``Device relay stopped`` line: relayed ops, from device buffers,
+    """The last ``Device relay stopped`` line: relayed ops, from device memory,
     fell back, failed, refused, served requests."""
     found = _STOPPED.findall(text)
     assert found, text[-2000:]

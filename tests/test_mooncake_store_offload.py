@@ -5842,6 +5842,17 @@ def test_a_config_the_binding_refuses_is_refused_before_the_put(monkeypatch):
     client.close()
 
 
+def test_a_local_segment_gets_a_second_copy_thread(monkeypatch):
+    # A save's put and a load's get, both in-process GPU copies, overlap.
+    _clear_env(monkeypatch, "MC_STORE_MEMCPY_WORKERS")
+    worker_mod._prepare_local_copy_environment()
+    assert os.environ["MC_STORE_MEMCPY_WORKERS"] == "2"
+    # The operator's value wins.
+    monkeypatch.setenv("MC_STORE_MEMCPY_WORKERS", "4")
+    worker_mod._prepare_local_copy_environment()
+    assert os.environ["MC_STORE_MEMCPY_WORKERS"] == "4"
+
+
 def test_relay_environment_stages_on_the_workers_own_gpu_strictly(monkeypatch):
     _clear_env(monkeypatch, *_RELAY_ENV)
     worker_mod._prepare_relay_environment(1024, 32, 1)
