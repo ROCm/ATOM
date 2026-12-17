@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797440610654,
+  "lastUpdate": 1797483700822,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -7226,6 +7226,48 @@ window.BENCHMARK_DATA = {
             "value": 0.887,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49842257062 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612161521 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1137 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "wanzhenchn@gmail.com",
+            "name": "wanzhenchn",
+            "username": "wanzhenchn"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4122769f139d0c17832d14b29938b06484582471",
+          "message": "feat(mesh): --least-load-order requests places decode by in-flight requests first (#4083)\n\n## Motivation\n\n- `least_load` (#3567) ranks a decode worker (`url@rank`) by the prompt\ntokens charged to its decode plus 512 tokens for each in-flight request,\nthe engine's `least_tokens` score.\n- With prompts far longer than 512 tokens the request term does not\ncount. AgentX prompts are about 180k tokens for each in-flight request,\nso the policy evens the ranks' tokens and leaves their request counts\napart.\n- The DP ranks of one decode engine step together, and a step takes as\nlong as its fullest rank's batch, so uneven request counts lengthen\nevery rank's step.\n- Measured on two-node 1P1D DeepSeek-V4.1-Flash, AgentX C512 (P DEP4 + D\nDEP8, 3600 s) with the `tokens` order: charged tokens differ by 5 to 6%\nacross the eight decode ranks (CV) while in-flight requests differ by\n20%; the fullest rank holds 10 more requests than the emptiest (1.1 to\n1.6 with the engine's own `least_requests`); the decode step is 2.5 to\n2.7% longer and ITL 3.1 to 3.6% higher than with the recipe's router.\n\n## Change\n\n- `--least-load-order tokens|requests` (default `tokens`, the behaviour\nwithout the flag), and `order` in the `least_load` policy config.\n- `requests` compares in-flight requests first and the charged prompt\ntokens among workers with equal counts, as the engine's `least_requests`\ndoes.\n- While this request or a candidate's in-flight request has no token\ncount, both orders compare in-flight counts, as before.\n- The help of `--agentic-request-token-equivalent` names `least_load`\nunder its `tokens` order: the `requests` order does not use the weight.\n\n## Benefit\n\n- On the same deployment with `--least-load-order requests`, against a\nbaseline of its own on the same engine build: the gap between the\nfullest and the emptiest decode rank is 1.7 requests (CV 3.9%) instead\nof 10, ITL mean is 4.60 ms against 4.59 ms (+0.2%, where the `tokens`\norder was +3.1 to +3.6%), and P90 interactivity is 201.7 against 202.6.\n- The two orders were each measured against their own baseline there.\nThe table below compares them on one router build (the diffs of #3567\nand of this PR on an integration branch), one node pair and one\ndeployment, with the decode policy as the only difference between the\narms: DeepSeek-V4.1-Flash on the vLLM backend, prefill 3 x DEP2 (6 GPUs)\n+ decode DEP8 exposed to the router as eight rank servers (8 GPUs), gRPC\nlink, KV-events routing on the prefill side, AgentX C1280, 3600 s, one\nrun per arm.\n\n| Decode policy | Decode step interval, mean (ms) | Decode steps per\nrank | P90 interactivity | Throughput (tok/s/GPU) | TTFT mean (s) |\n|---|---|---|---|---|---|\n| `power_of_two` | 21.45 | 175,997 | 149.8 | 494,790 | 4.55 |\n| `least_load`, `tokens` | 21.92 (+2.2%) | 172,389 (-2.0%) | 146.9 |\n494,707 | 4.39 |\n| `least_load`, `requests` | 21.34 (-0.5%) | 177,235 (+0.7%) | 150.1 |\n492,909 | 4.72 |\n\n- The step interval and the step count are from the decode engines' own\nmetrics, averaged over the eight ranks (they step together: the ranks'\nstep counts differ by 0.1% within an arm). The other columns are from\nthe client's records over the whole run.\n- With the `tokens` order a decode step is 2.2% longer than with\n`power_of_two` and 2.7% longer than with the `requests` order, and P90\ninteractivity is 2% lower: the direction and about the size of the C512\nresult on the ATOM backend above.\n- The `requests` order brings the step back to the `power_of_two` level.\nIt does not raise throughput (492,909 against 494,790, -0.4%), and its\nTTFT mean is the highest of the three. These are single runs, so\ndifferences of this size between `requests` and `power_of_two` are not a\nfinding.\n- Not measured in these runs: the in-flight request spread across the\ndecode ranks for each order.\n- The default is unchanged, so nothing moves for a deployment that does\nnot set the flag.\n\nBuilds on #3567 (`least_load`), which is on main.\n\n---------\n\nCo-authored-by: mengqing.cao@amd.com <mengqing.cao@amd.com@pit2-vm-amd-xl-02.amd.pit2.tensorwave.lan>\nCo-authored-by: Cursor <cursoragent@cursor.com>\nCo-authored-by: mengqing.cao@amd.com <cmq0113@gmail.com>\nCo-authored-by: Claude Fable 5.2 <noreply@anthropic.com>\nCo-authored-by: wanzhenchn <wanzhenchn@users.noreply.github.com>",
+          "timestamp": "2026-12-17T11:36:51+08:00",
+          "tree_id": "6001268a6d9e08459bf15f21885199911b396b25",
+          "url": "https://github.com/ROCm/ATOM/commit/4122769f139d0c17832d14b29938b06484582471"
+        },
+        "date": 1797483699799,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9507,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49969094279 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612161521 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9477 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8992,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49969094279 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612161521 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1812 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.8939,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49969094279 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612161521 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1433 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
