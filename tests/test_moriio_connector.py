@@ -283,6 +283,7 @@ class ConnectorSourceTest(unittest.TestCase):
             "WRITE_TIMEOUT_S",
             "VERIFY",
             "WRITE_THREAD",
+            "FABRIC_SDMA",
         ):
             name = f"ATOM_MORIIO_{suffix}"
             self.assertIn(f"envs.{name}", self.source)

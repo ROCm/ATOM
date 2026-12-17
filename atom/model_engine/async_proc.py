@@ -49,7 +49,11 @@ from atom.model_engine.collective_rpc import (
     checked_timeout,
     is_plain_rpc_value,
 )
-from atom.process_env import setup_model_runner_process
+from atom.process_env import (
+    model_runner_spawn_env,
+    scoped_env,
+    setup_model_runner_process,
+)
 from atom.utils import (
     envs,
     get_engine_inbound_addr,
@@ -571,6 +575,11 @@ class AsyncIOProcManager:
         side_kv_addrs = [None] * self.local_proc_num
         if envs.ATOM_OFFLOAD_MIDFORWARD_LOAD and not n_remote:
             side_kv_addrs = [get_open_zmq_ipc_path() for _ in side_kv_addrs]
+        # What the workers start with in their environment: a worker's first
+        # HIP call comes before its own setup (`numa_bind_to_node`).
+        worker_env = model_runner_spawn_env(
+            moriio_fabric_sdma=envs.ATOM_MORIIO_FABRIC_SDMA
+        )
 
         for i in range(self.local_proc_num):
             label = f"ModelRunner{i}/{proc_num}"
@@ -595,7 +604,8 @@ class AsyncIOProcManager:
                     "side_kv_addr": side_kv_addrs[i],
                 },
             )
-            process.start()
+            with scoped_env(**worker_env):
+                process.start()
             self.procs.append(process)
 
         self.zmq_ctx = zmq.Context(io_threads=2)

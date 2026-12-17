@@ -22,6 +22,7 @@ import time
 import uuid
 from datetime import timedelta
 
+from atom.process_env import model_runner_spawn_env, scoped_env
 from atom.utils import envs, get_mp_context, shutdown_all_processes
 
 logger = logging.getLogger("atom")
@@ -207,6 +208,8 @@ def serve_remote_tp_ranks(engine_args) -> int:
     config.parallel_config.tensor_parallel_rank = start
 
     ctx = get_mp_context()
+    # As the engine's node starts its own workers (`AsyncIOProcManager`).
+    worker_env = model_runner_spawn_env(moriio_fabric_sdma=envs.ATOM_MORIIO_FABRIC_SDMA)
     procs = []
     for rank in ranks:
         label = f"ModelRunner{rank}/{proc_num}"
@@ -229,7 +232,8 @@ def serve_remote_tp_ranks(engine_args) -> int:
                 "is_remote": True,
             },
         )
-        proc.start()
+        with scoped_env(**worker_env):
+            proc.start()
         procs.append(proc)
     logger.info("TP ranks %d-%d started for the engine at %s", start, ranks[-1], ip)
     return _supervise(procs, ip, port, engine_id)

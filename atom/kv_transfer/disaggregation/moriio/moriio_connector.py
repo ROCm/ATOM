@@ -75,6 +75,7 @@ from atom.kv_transfer.disaggregation.utils import (
 )
 from atom.model_engine.sequence import Sequence
 from atom.models.utils import get_pp_indices
+from atom.process_env import fabric_sdma_env
 from atom.utils import (
     envs,
     get_open_port,
@@ -595,6 +596,15 @@ class MoRIIOConnector(KVConnectorBase):
             num_events,
             self.transfer_mode,
         )
+        if self.is_producer and envs.ATOM_MORIIO_FABRIC_SDMA:
+            # A MoRI without that switch ignores it and keeps its copy kernel.
+            copy_sdma, linear_b2b = fabric_sdma_env()
+            logger.info(
+                "MoRIIO: the fabric push is asked to use the SDMA engines "
+                "(MORI_IO_FABRIC_COPY_SDMA=%s, HSA_SDMA_LINEAR_B2B=%s)",
+                copy_sdma,
+                linear_b2b,
+            )
 
     @classmethod
     def allocate_kv_pool(cls, config: Any, nbytes: int, device: Any) -> Any:
