@@ -13,7 +13,14 @@ import importlib
 import importlib.metadata
 import importlib.util
 import inspect
+import os
+import sys
 from pathlib import Path
+
+# This directory holds example folders named after the hosts; as the script
+# directory on sys.path they would shadow the installed packages.
+_HERE = Path(__file__).resolve().parent
+sys.path[:] = [p for p in sys.path if Path(p or ".").resolve() != _HERE]
 
 
 def verify_verl() -> None:
@@ -57,14 +64,15 @@ def verify_cli_framework(framework: str) -> None:
 
 
 def _parse_host_module(framework: str, relative: str) -> ast.Module:
-    # Hosts may be namespace packages, whose search path also picks up this
-    # directory's same-named example folders.
-    spec = importlib.util.find_spec(framework)
-    for location in spec.submodule_search_locations:
+    locations = list(importlib.util.find_spec(framework).submodule_search_locations)
+    host_root = os.environ.get(f"{framework.upper()}_ROOT")
+    if host_root:
+        locations.append(str(Path(host_root) / framework))
+    for location in locations:
         path = Path(location) / relative
         if path.is_file():
             return ast.parse(path.read_text(encoding="utf-8"))
-    raise AssertionError(f"{framework}/{relative} not found")
+    raise AssertionError(f"{framework}/{relative} not found in {locations}")
 
 
 def _top_level_names(module: ast.Module) -> set[str]:
