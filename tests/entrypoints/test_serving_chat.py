@@ -953,7 +953,7 @@ class TestStopStringsEndTheAnswer:
     CHUNKS = ("say <block>no</bl", "ock></think><block>no</bl", "ock> and more")
 
     @staticmethod
-    def _one_a_step(texts, tag=None):
+    def _one_a_step(texts, tag=None, reason="eos"):
         """A collector handing out one chunk per read, the last one finished:
         a stop that never hits ends the stream instead of hanging it."""
         from types import SimpleNamespace
@@ -965,7 +965,7 @@ class TestStopStringsEndTheAnswer:
                     "text": " tail",
                     "token_ids": [1],
                     "finished": True,
-                    "finish_reason": "eos",
+                    "finish_reason": reason,
                 }
             ]
         )
@@ -993,12 +993,12 @@ class TestStopStringsEndTheAnswer:
                 reasons.append(choice["finish_reason"])
         return text, [r for r in reasons if r]
 
-    def _stream(self, chunks, stops, fanout):
+    def _stream(self, chunks, stops, fanout, reason="eos"):
         """The deltas, finish reasons and `cleanup_stream` calls of seq 7."""
         cleaned = []
 
         async def run():
-            collector = self._one_a_step(chunks, 0 if fanout else None)
+            collector = self._one_a_step(chunks, 0 if fanout else None, reason)
             common = {
                 "request_id": "req-stop",
                 "model": "model",
@@ -1031,10 +1031,12 @@ class TestStopStringsEndTheAnswer:
         assert reasons == ["stop"]
         assert (7, True) in cleaned  # the engine seq is aborted at the stop
 
+    @pytest.mark.parametrize("reason", ["eos", "max_tokens"])
     @pytest.mark.parametrize("fanout", [False, True])
-    def test_a_stop_in_the_last_output_aborts_nothing(self, fanout):
-        """The engine had ended the seq: no abort follows its stop."""
-        text, reasons, cleaned = self._stream(self.CHUNKS, ("tail",), fanout)
+    def test_a_stop_in_the_last_output_aborts_nothing(self, fanout, reason):
+        """The engine had ended the seq: no abort follows its stop, which
+        names the finish even when the engine ran out of tokens there."""
+        text, reasons, cleaned = self._stream(self.CHUNKS, ("tail",), fanout, reason)
         assert text["content"] == "<block>no</block> and more "
         assert reasons == ["stop"]
         assert (7, True) not in cleaned
