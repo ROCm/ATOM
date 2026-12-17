@@ -2109,8 +2109,13 @@ class EPLBManager:
             )
         for layer_id, layer in layers.items():
             redundant = int(layer.num_redundant_experts)
-            if redundant or int(layer.expert_layout.num_logical) != int(
-                layer.global_num_experts
+            # `shared_is_routed` itself, not only num_logical != physical: a
+            # routed shared expert pads no slot where the experts already
+            # divide by ep_size (128 routed + 2 shared on EP2).
+            if (
+                redundant
+                or layer.expert_layout.shared_is_routed
+                or int(layer.expert_layout.num_logical) != int(layer.global_num_experts)
             ):
                 raise RuntimeError(
                     "eplb include_draft_layers places a draft MoE layer as a "
@@ -3109,7 +3114,8 @@ class EPLBManager:
         # that actually reflects whether a rebalance would help.
         load_f = physical_load.to(torch.float32)
         num_l, num_p = load_f.shape
-        meta = (placement or self.target).meta
+        p = placement or self.target
+        meta = p.meta
         ep = int(meta.ep_size) if meta is not None else 0
         if ep <= 0 or num_p % ep != 0:
             # No per-GPU view: balancedness 0.0 (always rebalance a loaded
@@ -3126,6 +3132,15 @@ class EPLBManager:
             nonzero, per_layer_mean / safe_max, torch.ones_like(per_layer_mean)
         )
         if self.rebalance_balancedness_agg == "mean":
+            # Average only the rows of the layers this placement places: the
+            # rows below them (dense layers; under the draft placement, the
+            # target's layer ids) record no load and would count as balanced.
+            # 'min' is unaffected (such a row is 1.0).
+            owned = sorted(i for i in p.layers if i < num_l)
+            if owned and len(owned) < num_l:
+                per_layer_bal = per_layer_bal[
+                    torch.tensor(owned, device=per_layer_bal.device)
+                ]
             balancedness = per_layer_bal.mean()
         else:
             balancedness = per_layer_bal.min()

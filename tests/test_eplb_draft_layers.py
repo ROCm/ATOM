@@ -55,7 +55,9 @@ def _draft_layer(layer_id, ep_size=1, ep_rank=0, seed=0):
         ep_rank=ep_rank,
         gathers_dp_rows=False,
         quant_method=PLACES,
-        expert_layout=types.SimpleNamespace(num_logical=NUM_EXPERTS),
+        expert_layout=types.SimpleNamespace(
+            num_logical=NUM_EXPERTS, shared_is_routed=False
+        ),
         w13_weight=full13[base : base + local].clone(),
         w2_weight=full2[base : base + local].clone(),
         full=(full13, full2),
@@ -301,6 +303,20 @@ def test_initialize_refuses_draft_layers_with_redundant_slots(runtime):
         eplb.initialize_eplb_runtime(_owner([layer]))
 
 
+def test_initialize_refuses_routed_shared_experts_without_redundant_slots(runtime):
+    """A fused shared expert EPLB routes among the experts, where the
+    experts already divide by ep_size: no slot is padded, so num_logical ==
+    global_num_experts; still refused by the layout's own flag."""
+    runtime(True)
+    layer = _draft_layer(DRAFT_IDS[0])
+    layer.expert_layout.shared_is_routed = True
+    assert layer.num_redundant_experts == 0
+    assert layer.expert_layout.num_logical == layer.global_num_experts
+    with pytest.raises(RuntimeError, match="shared expert routed"):
+        eplb.initialize_eplb_runtime(_owner([layer]))
+    assert eplb._PLACED_LAYERS == {}
+
+
 def test_initialize_refuses_draft_ids_of_target_layers(runtime):
     runtime(True)
     clash = _draft_layer(TARGET_IDS[1])
@@ -475,6 +491,32 @@ def test_draft_window_commits_on_the_target_passes(runtime, monkeypatch):
     batch.is_dummy_run = True
     Runner().forward(batch)
     assert draft.monitor._filled == 1 and manager.monitor._filled == 1
+
+
+@pytest.mark.parametrize("agg", ["mean", "min"])
+def test_balancedness_counts_only_the_placements_rows(agg):
+    """Draft ids 40-42 on EP4: the window has rows 0..42, of which 0..39
+    hold no load. All draft load on one rank is balancedness 0.25 for
+    'mean' as for 'min' (not 40 rows of 1.0 averaged in: ~0.948)."""
+    mgr = eplb.EPLBManager(
+        enabled=True,
+        monitor=eplb.ExpertLoadMonitor(enabled=True, window_size=2),
+        rebalance_interval=4,
+        rebalance_min_balancedness=0.9,
+        rebalance_balancedness_agg=agg,
+    )
+    draft = eplb.ExpertPlacement(mgr.monitor, None, "draft ")
+    draft.meta = types.SimpleNamespace(ep_size=4)
+    draft.layers = {i: None for i in (40, 41, 42)}
+    load = torch.zeros(43, NUM_EXPERTS, dtype=torch.int32)
+    load[40:, 0] = 100  # every draft row: all load on rank 0's slots
+    bal, has_load = mgr._compute_balancedness_stats(load, placement=draft)
+    assert (bal, has_load) == (0.25, True)
+    assert mgr._balancedness_needs_rebalance(bal, placement=draft)
+    # Row 41 loads rank 1 too (0.5): 'mean' averages rows 40..42 only.
+    load[41, 4] = 100
+    bal, _ = mgr._compute_balancedness_stats(load, placement=draft)
+    assert bal == pytest.approx(0.25 if agg == "min" else (0.25 + 0.5 + 0.25) / 3)
 
 
 def test_rebalance_skips_an_empty_window(runtime):
