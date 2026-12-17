@@ -5951,6 +5951,13 @@ class Scheduler:
             (num_cached_tokens[i] + int(num_scheduled_tokens[i])) >= seq.num_tokens
             for i, seq in enumerate(prefill_seqs)
         ]
+        # A late prompt-end anchor this chunk runs past is copied right after
+        # its own forward (`BlockManager.file_late_anchor`), in this batch.
+        for i, seq in enumerate(prefill_seqs):
+            start = num_cached_tokens[i]
+            self.block_manager.file_late_anchor(
+                seq, start, start + int(num_scheduled_tokens[i])
+            )
 
         next_token_ids = None
         if self.drafter_needs_next_token:

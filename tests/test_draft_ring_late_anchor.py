@@ -159,6 +159,8 @@ def _run_turn(bm, tokens, scheduled=False):
         chunk = (target or seq.num_prompt_tokens) - start
         if scheduled:
             assert bm.checkpoint_when_scheduled(seq, start + chunk)
+        # As the scheduler settles the chunk (`_settle_prefill_chunks`).
+        bm.file_late_anchor(seq, start, start + chunk)
         bm.take_state_maintenance_ops()  # this batch's drain
         seq.num_forwards += 1  # the batch counts its forward
         bm.hash_blocks(seq, chunk, start_tokens=start)  # retire
@@ -266,6 +268,84 @@ def test_a_rung_inside_a_margined_tail_keeps_the_anchor(monkeypatch):
         assert anchor == 176 and stored, late
         resumed, *_ = _run_turn(bm, resend)
         assert resumed == anchor, late
+
+
+def test_the_late_anchor_survives_a_release_before_any_further_batch():
+    """The race: the producer's last chunk runs past the anchor, the decode
+    pulls the KV and the slot is released while the producer has nothing else
+    to schedule (or the request had no remote decode and is freed at finish).
+    The anchor's copy rode the chunk's own batch, after its forward, so the
+    image survives the release and the next drain publishes it."""
+    bm = _bm(16)
+    tokens = list(range(100, 100 + 200))  # anchor 192, tail 8
+    seq = Sequence(tokens, BLOCK, has_per_req_cache=True)
+    assert bm.allocate(seq, bm.can_allocate(seq))
+    anchor = seq.checkpoint_end_pos
+    assert anchor == 192
+    assert bm.checkpoint_cut(seq, 0, len(tokens)) in (0, None, len(tokens))
+    bm.file_late_anchor(seq, 0, len(tokens))
+    ops = bm.take_state_maintenance_ops()  # the chunk's own batch
+    h = bm._chain_to(seq, [], anchor // BLOCK)[-1]
+    (op,) = ops.post_forward_stores
+    assert op.src_slot == seq.state_slot
+    assert not ops.checkpoint_stores  # nothing left for a later batch
+    seq.num_forwards += 1
+    bm.hash_blocks(seq, len(tokens), start_tokens=0)  # retire
+    seq.num_cached_tokens = len(tokens)
+    bm.deallocate(seq)  # released before any further batch is built
+    bm.complete_previous_state_batch()  # the next scheduling tick
+    assert bm.paged_state_checkpoints.store.contains(h)
+
+
+def test_the_post_forward_copy_runs_after_the_forward_and_its_draft_writes():
+    """`ModelRunner.forward` runs the post-forward stores behind the target
+    forward and the draft KV writes, before the step's output (each PP stage
+    runs its own forward(): a non-last stage returns after the same point)."""
+    import ast
+    import pathlib
+
+    src = (
+        pathlib.Path(__file__).resolve().parent.parent
+        / "atom"
+        / "model_engine"
+        / "model_runner.py"
+    ).read_text()
+    runner = next(
+        n
+        for n in ast.parse(src).body
+        if isinstance(n, ast.ClassDef) and n.name == "ModelRunner"
+    )
+    forward = next(
+        n for n in runner.body if isinstance(n, ast.FunctionDef) and n.name == "forward"
+    )
+    calls = [
+        n.func.attr
+        for n in ast.walk(forward)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+    ]
+    lines = {
+        name: min(
+            n.lineno
+            for n in ast.walk(forward)
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr == name
+        )
+        for name in (
+            "run_model",
+            "compute_draft_kv",
+            "_run_post_forward_state_stores",
+            "_is_pure_middle_chunk",
+            "postprocess",
+        )
+        if name in calls
+    }
+    assert (
+        lines["run_model"]
+        < lines["compute_draft_kv"]
+        < lines["_run_post_forward_state_stores"]
+        < lines["postprocess"]
+    )
 
 
 def test_a_draft_rank_logs_the_ring_geometry(caplog):

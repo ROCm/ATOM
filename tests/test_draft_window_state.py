@@ -406,8 +406,8 @@ def test_warmup_copies_one_image_onto_itself(monkeypatch):
 
 
 M31 = dw.DraftWindow(window=4096, read_page=16, lookahead=14, block_size=128)
-# The ring a config that keeps the window as state gets: with the late-anchor
-# blocks past what a reader takes.
+# The ring a P/D config that keeps the window as state gets: with the
+# late-anchor blocks past what a reader takes. Elsewhere the plain `M31`.
 M31_KEPT = dw.DraftWindow(
     window=4096,
     read_page=16,
@@ -663,8 +663,20 @@ def test_checkpoint_addresses_are_each_units_regions_by_address(
     assert (descriptor.numpy() == want).all()
 
 
+# Both sides of a P/D pair: each carries the late-anchor blocks.
+PD = (
+    {"kv_connector": "mooncake", "kv_role": "kv_producer"},
+    {"kv_connector": "mooncake", "kv_role": "kv_consumer"},
+)
+
+
 def _config(
-    arch="DSparkMiniMaxDraftModel", window=4096, *, on=True, model_type="minimax_m3"
+    arch="DSparkMiniMaxDraftModel",
+    window=4096,
+    *,
+    on=True,
+    model_type="minimax_m3",
+    transfer=None,
 ):
     """An M3.1 TP1 config with a DSpark draft; ``on``: `draft_window_state`."""
     draft = SimpleNamespace(
@@ -678,7 +690,7 @@ def _config(
         enable_dp_attention=False,
         dspark=SimpleNamespace(draft_window_state=on),
         enable_rapidserve=False,
-        kv_transfer_config={},
+        kv_transfer_config=transfer or {},
         decode_context_parallel_size=1,
         hf_config=SimpleNamespace(
             architectures=["MiniMaxM3ForCausalLM"], model_type=model_type
@@ -687,13 +699,30 @@ def _config(
 
 
 def test_the_m31_draft_keeps_its_window_as_state_when_asked():
-    assert dw.draft_window(_config()) == M31_KEPT
+    assert dw.draft_window(_config()) == M31
     assert dw.draft_window_refusal(_config()) is None
 
 
-def test_a_prefill_rebuilds_the_state_by_writing_the_ring():
-    assert state_rebuild(_config()).tokens == M31_KEPT.ring_tokens
-    assert state_rebuild(_config(on=False)) is None
+@pytest.mark.parametrize("transfer", PD)
+def test_both_sides_of_a_pd_pair_carry_the_late_anchor_blocks(transfer):
+    assert dw.draft_window(_config(transfer=transfer)) == M31_KEPT
+
+
+@pytest.mark.parametrize(
+    "transfer",
+    [
+        None,  # standalone
+        {"kv_connector": "mooncake_store", "kv_role": "kv_both"},  # offload only
+    ],
+)
+def test_a_server_with_no_pd_peer_keeps_the_plain_ring(transfer):
+    assert dw.draft_window(_config(transfer=transfer)) == M31
+
+
+@pytest.mark.parametrize("transfer, ring", [(None, M31), (PD[0], M31_KEPT)])
+def test_a_prefill_rebuilds_the_state_by_writing_the_ring(transfer, ring):
+    assert state_rebuild(_config(transfer=transfer)).tokens == ring.ring_tokens
+    assert state_rebuild(_config(on=False, transfer=transfer)) is None
 
 
 def test_a_resume_reads_back_the_window_of_a_rebuilt_state():
@@ -769,12 +798,12 @@ def test_a_real_config_carries_the_rings_rebuild_to_the_block_manager(monkeypatc
         speculative_config=spec,
         dspark=DSparkConfig(draft_window_state=on),
     )
+    # Standalone: the plain ring, no late-anchor blocks.
     ring = dw.DraftWindow(
         window=4096,
         read_page=16,
         lookahead=14,
         block_size=config.kv_cache_block_size,
-        extra_blocks=dw.LATE_ANCHOR_BLOCKS,
     )
     rebuild = StateRebuild(ring.ring_tokens, 4096, ring.late_anchor_tokens)
     assert config.state_rebuild == (rebuild if on else None)
@@ -784,7 +813,7 @@ def test_a_real_config_carries_the_rings_rebuild_to_the_block_manager(monkeypatc
 def test_a_target_holding_its_own_state_rebuilds_none(model_type):
     """A fresh slot holds none of the target's history."""
     config = _config(model_type=model_type)
-    assert dw.draft_window(config) == M31_KEPT
+    assert dw.draft_window(config) == M31
     assert state_rebuild(config) is None
 
 
