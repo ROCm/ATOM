@@ -349,6 +349,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MORIIO_INCREMENTAL_PUSH_ALL": lambda: _flag_env(
         "ATOM_MORIIO_INCREMENTAL_PUSH_ALL", "0"
     ),
+    # MoRIIO P/D with protocol fabric, prefill side: ask MoRI to run a push's
+    # copies on the GPU's SDMA engines instead of its copy kernel. The model
+    # runner workers start with MORI_IO_FABRIC_COPY_SDMA=1 and
+    # HSA_SDMA_LINEAR_B2B=0 (process_env.model_runner_spawn_env). Off by default.
+    "ATOM_MORIIO_FABRIC_SDMA": lambda: _flag_env("ATOM_MORIIO_FABRIC_SDMA", "0"),
     # Protect reused KV prefixes from one-off prefill scans. Opt-in.
     "ATOM_PREFIX_CACHE_POLICY": lambda: os.getenv("ATOM_PREFIX_CACHE_POLICY", "lru"),
     "ATOM_PREFIX_CACHE_PROTECTED_RATIO": lambda: float(
@@ -2671,6 +2676,11 @@ def __getattr__(name: str):
 # AITER_QUICK_REDUCE_QUANTIZATION — AITER; set conditionally in process_env.py
 # TORCHINDUCTOR_CACHE_DIR         — PyTorch Inductor; set in process_env.py
 # TRITON_CACHE_DIR                — Triton compiler; set in process_env.py
+# MORI_IO_FABRIC_COPY_SDMA        — MoRI-IO FABRIC backend; set for a model runner
+#                                   worker's spawn under ATOM_MORIIO_FABRIC_SDMA
+#                                   (process_env.py)
+# HSA_SDMA_LINEAR_B2B             — ROCr, read once as HIP initializes; set to 0
+#                                   with it, unless already set
 # HF_TOKEN                        — HuggingFace Hub auth token
 # HF_HUB_ENABLE_HF_TRANSFER      — HuggingFace fast transfers
 # NCCL_DEBUG, NCCL_TIMEOUT        — NCCL diagnostics

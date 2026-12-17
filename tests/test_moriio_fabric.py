@@ -762,6 +762,28 @@ class TestConfigPath:
             conn = self.connector(stack, kv_config("kv_producer"), warn)
         assert conn.use_fabric
 
+    @pytest.mark.parametrize(
+        "role, flag, logged",
+        [("kv_producer", "1", 1), ("kv_producer", "0", 0), ("kv_consumer", "1", 0)],
+    )
+    def test_only_a_flagged_producer_logs_the_push_asked_onto_the_sdma_engines(
+        self, stack, monkeypatch, caplog, role, flag, logged
+    ):
+        # ATOM_MORIIO_FABRIC_SDMA: with what its worker was started
+        # (`process_env.model_runner_spawn_env`), the user's own B2B mode here.
+        monkeypatch.delenv("ATOM_MORIIO_MODE", raising=False)
+        monkeypatch.setenv("ATOM_MORIIO_FABRIC_SDMA", flag)
+        monkeypatch.setenv("MORI_IO_FABRIC_COPY_SDMA", "1")
+        monkeypatch.setenv("HSA_SDMA_LINEAR_B2B", "1")
+        with caplog.at_level("INFO", logger="atom"):
+            self.connector(stack, kv_config(role), lambda kind, cfg: None)
+        line = (
+            "MoRIIO: the fabric push is asked to use the SDMA engines "
+            "(MORI_IO_FABRIC_COPY_SDMA=1, HSA_SDMA_LINEAR_B2B=1)"
+        )
+        logs = [r.getMessage() for r in caplog.records if "SDMA" in r.getMessage()]
+        assert logs == [line] * logged
+
     def test_a_mori_without_the_fabric_backend_still_imports_the_connector(self):
         # FabricBackendConfig is imported by `_create_fabric_backend`, not with
         # the RDMA names at module level.
