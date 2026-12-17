@@ -40,6 +40,11 @@ class TritonMHAMetadataBuilder(AiterAttentionMetadataBuilder):
     """
 
     BACKEND: ClassVar[type[AiterBackend]] = TritonMHABackend
+    # The dense builder's pool, metadata and window tables; the unified-attention
+    # reads take a sliding layer's tables through `PagedAttentionImpl._block_tables`.
+    # (The block_size=1 table of `_finish_prefill_batch` indexes the step's raw
+    # K/V, not a pool, and is built only when no paged table was uploaded.)
+    admits_swa_window_pool: ClassVar[bool] = True
 
     def _finish_prefill_batch(self, batch, attn_metadata, prefix=""):
         super()._finish_prefill_batch(batch, attn_metadata, prefix)

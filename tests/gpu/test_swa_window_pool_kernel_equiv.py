@@ -29,15 +29,9 @@ import math
 import random
 from types import SimpleNamespace
 
+import aiter
 import pytest
 import torch
-from aiter_stub import gpu_stack_missing
-
-_missing = gpu_stack_missing()
-if _missing is not None:
-    pytest.skip(_missing, allow_module_level=True)
-
-import aiter
 
 from atom.model_ops.attention_mha import PagedAttentionImpl
 from atom.model_ops.attentions.mha_kv_pool import MhaKvPool

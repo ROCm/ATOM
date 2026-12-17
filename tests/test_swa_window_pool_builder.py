@@ -32,8 +32,10 @@ from atom.model_ops.attentions.pool_layout.sub_pool_spec import (
 
 with atom_without_aiter() as load:
     aiter_attention = load("atom.model_ops.attentions.aiter_attention")
+    triton_mha = load("atom.model_ops.attentions.triton_mha")
     attention_mha = load("atom.model_ops.attention_mha")
 Builder = aiter_attention.AiterAttentionMetadataBuilder
+TritonMHAMetadataBuilder = triton_mha.TritonMHAMetadataBuilder
 PagedAttentionImpl = attention_mha.PagedAttentionImpl
 
 GIB = 1 << 30
@@ -277,7 +279,11 @@ def test_a_subclass_that_follows_its_pages_gets_the_window_pool():
 
 @pytest.mark.parametrize("kv_cache_dtype", ["bf16", "fp8"])
 def test_a_muse_spark_shaped_model_gets_a_window_pool(kv_cache_dtype):
-    config = dict(kv_cache_dtype=kv_cache_dtype, block_size=256, max_model_len=32768)
+    config = {
+        "kv_cache_dtype": kv_cache_dtype,
+        "block_size": 256,
+        "max_model_len": 32768,
+    }
     builder = _builder(_muse_spark(), **config)
     assert builder._swa_pool_decision() == (2048, None)
     counts = builder.row_counts()
@@ -323,8 +329,6 @@ def test_a_builder_subclass_is_not_the_dense_builder():
 
 
 def test_the_unified_attention_builder_admits_the_pool():
-    from atom.model_ops.attentions.triton_mha import TritonMHAMetadataBuilder
-
     builder = object.__new__(TritonMHAMetadataBuilder)
     builder.__dict__.update(_builder(_gpt_oss()).__dict__)
     assert builder._swa_pool_decision()[1] is None
