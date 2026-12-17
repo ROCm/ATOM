@@ -369,7 +369,14 @@ impl SessionTable {
         worker: WorkerIdentity,
     ) -> Option<(&'static str, Option<usize>)> {
         let mut entry = self.assignments.get_mut(key)?;
-        let moved_tokens = entry.moved_tokens.take();
+        // Only the request sent to the worker the move bound takes the move's
+        // tokens: an older request of the session still sent to the old
+        // worker leaves them for the moved one.
+        let moved_tokens = if entry.worker == worker {
+            entry.moved_tokens.take()
+        } else {
+            None
+        };
         // Without a reassignment, rank mapping moved the pinned session, or another
         // in-flight request of the session took the reassignment.
         let reason = entry

@@ -452,6 +452,31 @@ mod tests {
         assert!(rebalance_tokens(&handle.render()).is_empty());
     }
 
+    #[tokio::test]
+    async fn an_older_request_sent_late_leaves_the_move_its_tokens() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let policy = with_gap(Some(2));
+        let ranks = dp_ranks(2);
+        let s = headers("s");
+        let text = "x".repeat(80);
+        assert_eq!(place(&policy, &ranks, &s, &text).await.0, Some(0));
+        policy.on_dispatch("regular", Some(&s), &ranks[0]);
+        // A is routed to rank 0 and waits; B then moves the session to rank 1.
+        assert_eq!(place(&policy, &ranks, &s, &text).await.1, "hit");
+        add_load(&ranks[0], 2);
+        assert_eq!(place(&policy, &ranks, &s, &text).await.1, "rebalance");
+        // A is sent first, to rank 0: it does not take B's tokens.
+        policy.on_dispatch("regular", Some(&s), &ranks[0]);
+        assert!(rebalance_tokens(&handle.render()).is_empty());
+        policy.on_dispatch("regular", Some(&s), &ranks[1]);
+        assert_eq!(
+            rebalance_tokens(&handle.render()),
+            [r#"mesh_session_rebalance_prompt_tokens_total{pool="regular"} 20"#]
+        );
+    }
+
     fn rebalance_tokens(rendered: &str) -> Vec<String> {
         rendered
             .lines()
