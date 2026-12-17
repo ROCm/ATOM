@@ -993,12 +993,12 @@ class TestStopStringsEndTheAnswer:
                 reasons.append(choice["finish_reason"])
         return text, [r for r in reasons if r]
 
-    @pytest.mark.parametrize("fanout", [False, True])
-    def test_stream(self, fanout):
+    def _stream(self, chunks, stops, fanout):
+        """The deltas, finish reasons and `cleanup_stream` calls of seq 7."""
         cleaned = []
 
         async def run():
-            collector = self._one_a_step(self.CHUNKS, 0 if fanout else None)
+            collector = self._one_a_step(chunks, 0 if fanout else None)
             common = {
                 "request_id": "req-stop",
                 "model": "model",
@@ -1007,7 +1007,7 @@ class TestStopStringsEndTheAnswer:
                     (seq_id, aborted)
                 ),
                 "cleanup_request": lambda *a: None,
-                "reasoning": ReasoningChannel(starts_open=True, stops=("</block>",)),
+                "reasoning": ReasoningChannel(starts_open=True, stops=stops),
             }
             if fanout:
                 gen = stream_chat_response_fanout(
@@ -1019,13 +1019,44 @@ class TestStopStringsEndTheAnswer:
                 )
             return [frame async for frame in gen]
 
-        text, reasons = self._deltas(asyncio.run(run()))
+        return (*self._deltas(asyncio.run(run())), cleaned)
+
+    @pytest.mark.parametrize("fanout", [False, True])
+    def test_stream(self, fanout):
+        text, reasons, cleaned = self._stream(self.CHUNKS, ("</block>",), fanout)
         assert text == {
             "reasoning_content": "say <block>no</block>",
             "content": "<block>no",
         }
         assert reasons == ["stop"]
         assert (7, True) in cleaned  # the engine seq is aborted at the stop
+
+    @pytest.mark.parametrize("fanout", [False, True])
+    def test_a_stop_in_the_last_output_aborts_nothing(self, fanout):
+        """The engine had ended the seq: no abort follows its stop."""
+        text, reasons, cleaned = self._stream(self.CHUNKS, ("tail",), fanout)
+        assert text["content"] == "<block>no</block> and more "
+        assert reasons == ["stop"]
+        assert (7, True) not in cleaned
+
+    def test_the_stop_check_reads_the_synthetic_text(self, monkeypatch):
+        """Under forced acceptance the response carries synthetic text: the
+        seq ends at a stop in that text, never in the model's own."""
+        from types import SimpleNamespace
+
+        from atom.entrypoints.openai.streaming_dispatch import SYNTHETIC_TOKEN_TEXT
+
+        vocab = dict(enumerate("say stop"))
+        monkeypatch.setattr(
+            api_server,
+            "tokenizer",
+            SimpleNamespace(decode=lambda ids, **kw: "".join(vocab[i] for i in ids)),
+        )
+        monkeypatch.setattr(api_server, "synthetic_token_text", SYNTHETIC_TOKEN_TEXT)
+        reached = api_server.answer_stop_check(ReasoningChannel(stops=("stop",)))
+        assert not reached(list(vocab))
+        assert not reached([], True, "max_tokens")
+        assert api_server.answer_stop_check(ReasoningChannel(stops=("synthetic",)))([0])
 
     def test_stop_strings_are_bounded(self, monkeypatch):
         from types import SimpleNamespace
