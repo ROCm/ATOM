@@ -390,9 +390,7 @@ def test_a_shared_unit_serves_prefill_with_its_decode_recording(context):
 
 @torch.inference_mode()
 def test_a_decode_only_recording_is_no_prefill_bucket(context):
-    """A shared unit recorded only by a decode pass (V4's TR_HYBRID decode)
-    is not a bucket a prefill was captured at: a scheduler that read it as one
-    sent idle DP ranks a dummy prefill their builder cannot run."""
+    """A shared unit recorded only on decode cannot supply a prefill bucket."""
     torch.manual_seed(5)
     unit = Unit()
     _record_phase(context, unit, 24, prefill=False)
@@ -400,6 +398,52 @@ def test_a_decode_only_recording_is_no_prefill_bucket(context):
     assert 24 in TokenGraph.captured_sizes()
     assert 24 not in TokenGraph.captured_sizes("prefill")
     unit.__dict__["_token_graph"].release_graphs()
+
+
+@torch.inference_mode()
+def test_mixed_rollout_export_across_graph_release_and_recapture(context, monkeypatch):
+    from atom.models.deepseek_v4 import DeepseekV4ForCausalLM
+    from atom.rollout.memory_manager import release_cudagraphs
+    from atom.rollout.model_runner_ext import RLHFModelRunner
+    from atom.utils import envs
+
+    unit = Unit()
+    model = object.__new__(DeepseekV4ForCausalLM)
+    torch.nn.Module.__init__(model)
+    model.model = torch.nn.Module()
+    model.model.layers = torch.nn.ModuleList([unit])
+    runner = object.__new__(RLHFModelRunner)
+    runner.model = model
+    runner.config = SimpleNamespace(enable_mixed_prefill_decode=True)
+    runner.label = "rollout"
+    runner.req_graph = None
+    runner.kv_cache = torch.empty(1, device="cuda")
+    runner.enforce_eager = False
+    monkeypatch.setattr(envs, "ATOM_TOKEN_GRAPH_SIZES", (24,))
+    monkeypatch.setattr(runner, "warmup_max_tokens", lambda: 24)
+
+    def capture():
+        for width in runner._prefill_token_graph_sizes():
+            _record_phase(context, unit, width, prefill=True)
+
+    monkeypatch.setattr(runner, "capture_cudagraph", capture)
+    runner.capture_cudagraph()
+    assert 24 in TokenGraph.captured_sizes("prefill")
+    with pytest.raises(ValueError, match="decoder-layer hooks"):
+        runner.configure_hidden_states([0], {})
+    assert not runner._extract_mode and not hasattr(runner, "_mooncake_store")
+
+    release_cudagraphs(runner)
+    assert runner._graphs_released_for_sleep and not runner.prefill_token_graphs()
+    assert runner.configure_hidden_states([0], {"store_qualname": "builtins.dict"}) == [
+        0
+    ]
+    runner._recapture_cudagraphs_if_needed()
+    assert not runner._graphs_released_for_sleep and not runner.enforce_eager
+    assert not runner.prefill_token_graphs()
+    runner._hook_capture_enabled = True
+    output = unit(torch.randn(24, 64, device="cuda"))
+    torch.testing.assert_close(runner._hook_captured_hidden_states[0], output)
     assert 24 not in TokenGraph.captured_sizes()
 
 

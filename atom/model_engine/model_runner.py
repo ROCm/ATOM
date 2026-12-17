@@ -5087,22 +5087,10 @@ class ModelRunner:
             per_token *= float(dp_size) ** 0.6
         return per_token
 
-    def _skip_token_bucket(self, running_tokens: int, *, prefill: bool = False) -> bool:
-        """Whether to skip recording a token bucket of ``running_tokens`` rows.
-
-        Ranks that share a captured collective must record the same buckets.
-
-        1. DP+spec hard cap: big bs*q buckets never run under DP but bloat the
-           pool and don't overlap comm, so cap at ATOM_TOKEN_GRAPH_DP_MAX_TOKENS.
-        2. Memory guard: skip a bucket whose estimated capture footprint won't
-           fit in free GPU memory (adapts to GPU size / config, no hardcoded
-           cap). DP amplifies the retained per-token footprint (MoE all_gather
-           ~dp_size x tokens); scale the slope by dp**0.6 to match
-           _estimate_cudagraph_overhead. Use the least free memory across TP,
-           DP and PCP peers.
-        """
+    def _skip_token_bucket(self, running_tokens: int) -> bool:
+        """A speculative decode can also decline wide buckets under DP."""
         dp_size = self.config.parallel_config.data_parallel_size
-        if not prefill and dp_size > 1 and hasattr(self, "drafter"):
+        if dp_size > 1 and hasattr(self, "drafter"):
             dp_cap = envs.ATOM_TOKEN_GRAPH_DP_MAX_TOKENS
             if running_tokens > dp_cap:
                 if self.rank == 0:
@@ -5113,12 +5101,16 @@ class ModelRunner:
                         dp_cap,
                     )
                 return True
+        return not self.token_bucket_fits_memory(running_tokens)
 
+    def token_bucket_fits_memory(self, running_tokens: int) -> bool:
+        """Whether every TP, DP and PCP peer has room for this recording."""
         # Memory guard slope: capture footprint grows ~linearly with hidden size.
         # Empirically ~600 bytes/token per hidden-dim (0.004GB/token measured at
         # hidden=7168 -> 0.004*2**30/7168 = 599B, rounded).
         _GUARD_BYTES_PER_TOKEN_PER_DIM = 600
         slope = _GUARD_BYTES_PER_TOKEN_PER_DIM * self.config.hf_config.hidden_size
+        dp_size = self.config.parallel_config.data_parallel_size
         if dp_size > 1:
             slope *= float(dp_size) ** 0.6
         free = torch.cuda.mem_get_info()[0]
@@ -5135,8 +5127,8 @@ class ModelRunner:
                     free / 1e9,
                     need / 1e9,
                 )
-            return True
-        return False
+            return False
+        return True
 
     @torch.inference_mode()
     def capture_cudagraph(self):

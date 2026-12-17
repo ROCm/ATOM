@@ -169,10 +169,9 @@ def test_sp_token_graphs_are_bucketed_by_step_rows(monkeypatch, load, model_runn
     model.model.__dict__["_token_graph"].release_graphs()
 
 
-@pytest.mark.parametrize("prefill", [False, True])
 @pytest.mark.parametrize("axis", ["tp", "dp", "pcp"])
 def test_token_buckets_match_on_peers_with_different_free_memory(
-    monkeypatch, model_runner, prefill, axis
+    monkeypatch, model_runner, axis
 ):
     free_bytes = [40 << 30, (15 << 30) // 2]
     for name in ("tp", "dp", "pcp"):
@@ -209,9 +208,7 @@ def test_token_buckets_match_on_peers_with_different_free_memory(
             [
                 size
                 for size in (1024, 512, 256)
-                if not model_runner.ModelRunner._skip_token_bucket(
-                    runner, size, prefill=prefill
-                )
+                if model_runner.ModelRunner.token_bucket_fits_memory(runner, size)
             ]
         )
 
@@ -219,10 +216,7 @@ def test_token_buckets_match_on_peers_with_different_free_memory(
     assert reductions == [axis] * 6
 
 
-@pytest.mark.parametrize("prefill", [True, False])
-def test_token_bucket_checks_free_bytes_at_the_threshold(
-    model_runner, monkeypatch, prefill
-):
+def test_token_bucket_checks_free_bytes_at_the_threshold(model_runner, monkeypatch):
     group = SimpleNamespace(ranks=[0])
     for name in ("tp", "dp", "pcp"):
         monkeypatch.setattr(model_runner, f"get_{name}_group", lambda: group)
@@ -239,9 +233,9 @@ def test_token_bucket_checks_free_bytes_at_the_threshold(
         monkeypatch.setattr(
             torch.cuda, "mem_get_info", lambda available=free: (available, 80 << 30)
         )
-        assert model_runner.ModelRunner._skip_token_bucket(
-            runner, rows, prefill=prefill
-        ) is (free < need)
+        assert model_runner.ModelRunner.token_bucket_fits_memory(runner, rows) is (
+            free >= need
+        )
 
 
 def test_v4_prefill_capture_only_warms_and_records_admitted_buckets(
@@ -252,15 +246,15 @@ def test_v4_prefill_capture_only_warms_and_records_admitted_buckets(
     builder = object.__new__(v4.DeepseekV4AttentionMetadataBuilder)
     monkeypatch.setattr(builder, "build_for_token_graph_capture", lambda rows: (rows,))
 
-    def skip(rows, *, prefill):
-        votes.append((rows, prefill))
-        return rows > 256
+    def fits(rows):
+        votes.append(rows)
+        return rows <= 256
 
     runner = SimpleNamespace(
         rank=1,
         attn_metadata_builder=builder,
         _prefill_token_graph_sizes=lambda: [1024, 256],
-        _skip_token_bucket=skip,
+        token_bucket_fits_memory=fits,
         running_tokens_per_dp_rank=SimpleNamespace(fill=widths.append),
         _build_capture=lambda build, rows: build(rows),
         _run_capture_prefill=lambda rows, mode: forwards.append((rows, mode)),
@@ -269,9 +263,28 @@ def test_v4_prefill_capture_only_warms_and_records_admitted_buckets(
     monkeypatch.setattr(v4, "sp_local_len", lambda rows: rows)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     model_runner.ModelRunner._record_tr_graphs(runner)
-    assert votes == [(1024, True), (256, True)]
+    assert votes == [1024, 256]
     assert widths == [256]
     assert forwards == [(256, None), (256, "record")]
+
+
+def test_speculative_dp_cap_applies_to_decode_only(monkeypatch, model_runner, load):
+    v4 = load("atom.model_ops.attentions.deepseek_v4_attn")
+    runner = object.__new__(model_runner.ModelRunner)
+    runner.config = SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_size=2)
+    )
+    runner.drafter = object()
+    runner.rank = 1
+    monkeypatch.setattr(model_runner.envs, "ATOM_TOKEN_GRAPH_DP_MAX_TOKENS", 256)
+    monkeypatch.setattr(runner, "token_bucket_fits_memory", lambda rows: rows <= 1024)
+    monkeypatch.setattr(v4, "sp_local_len", lambda rows: rows)
+    builder = object.__new__(v4.DeepseekV4AttentionMetadataBuilder)
+    builder.model_runner = runner
+    assert not runner._skip_token_bucket(256)
+    assert runner._skip_token_bucket(512)
+    assert builder.can_record_prefill_width(512)
+    assert not builder.can_record_prefill_width(2048)
 
 
 def test_simulated_tp_on_one_gpu_uses_local_memory(monkeypatch, model_runner):
@@ -288,6 +301,6 @@ def test_simulated_tp_on_one_gpu_uses_local_memory(monkeypatch, model_runner):
             hf_config=SimpleNamespace(hidden_size=6144),
         ),
     )
-    skip = model_runner.ModelRunner._skip_token_bucket
-    assert skip(runner, 1024, prefill=True)
-    assert not skip(runner, 512, prefill=True)
+    fits = model_runner.ModelRunner.token_bucket_fits_memory
+    assert not fits(runner, 1024)
+    assert fits(runner, 512)

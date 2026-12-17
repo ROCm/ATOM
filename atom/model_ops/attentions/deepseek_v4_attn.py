@@ -605,9 +605,7 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
 
     def can_record_prefill_width(self, running_tokens: int) -> bool:
         # Check after KV and the preceding buckets have taken their memory.
-        return not self.model_runner._skip_token_bucket(
-            sp_local_len(running_tokens), prefill=True
-        )
+        return self.model_runner.token_bucket_fits_memory(sp_local_len(running_tokens))
 
     @property
     def supports_token_graph(self) -> bool:
