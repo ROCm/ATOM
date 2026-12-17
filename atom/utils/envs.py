@@ -318,10 +318,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # MoRIIO P/D: log the layers a receive left unchanged (debugging). With
     # protocol fabric: compare a digest of every PAGE region's blocks
-    # between the producer's source and the consumer's destination.
+    # between the producer's source and the consumer's destination, and of
+    # the state slot a push moves with them (the DSpark draft window's ring).
     "ATOM_MORIIO_VERIFY": lambda: _flag_env("ATOM_MORIIO_VERIFY", "0"),
     # MoRIIO P/D with protocol fabric: one INFO line per push with its
-    # size and timings, on the prefill.
+    # size and timings, on the prefill (a state slot's bytes counted in).
     "ATOM_MORIIO_TRANSFER_STATS": lambda: _flag_env("ATOM_MORIIO_TRANSFER_STATS"),
     # Diagnostic: log free HBM and the torch allocator per forward.
     "ATOM_STEP_MEM_LOG": lambda: _flag_env("ATOM_STEP_MEM_LOG"),
@@ -338,7 +339,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # MoRIIO P/D write mode, decode side: ask the prefill to push only the
     # blocks past this decode's own prefix-cache hit on the prompt, not the
-    # whole prompt (a model without per-request state). Off by default.
+    # whole prompt (a model without per-request state, or whose state is the
+    # DSpark draft window's ring a fabric push moves whole). Off by default.
     "ATOM_MORIIO_INCREMENTAL_PUSH": lambda: _flag_env(
         "ATOM_MORIIO_INCREMENTAL_PUSH", "0"
     ),

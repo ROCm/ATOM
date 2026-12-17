@@ -159,6 +159,14 @@ class MoRIIOAgentMetadata(
     # ``[runs, heads]`` or None): how a producer holding other layers (a PP
     # stage) or other heads (a TP1 stage) finds where its regions land.
     page_units: list[list[Any]] | None = None
+    # Per-request state carved from that same buffer and moved whole with a
+    # push (``protocol`` ``fabric``; the DSpark draft window's ring): per slot
+    # region, in publication order, ``[offset in that buffer, bytes per slot,
+    # semantic role]``, each of ``num_state_slots`` slots, and the state's
+    # layout id. Omitted by a rank keeping none (a PP stage without the draft),
+    # so a peer that predates them reads the metadata as before.
+    slot_regions: list[list[Any]] | None = None
+    slot_layout: str | None = None
 
 
 # ---------------------------------------------------------------------------

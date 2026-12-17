@@ -39,12 +39,16 @@ from atom.kv_transfer.disaggregation.base import (
 from atom.kv_transfer.disaggregation.moriio.fabric import (
     allocate_fabric_pool,
     check_page_table,
+    check_slot_table,
     desc_fabric_info,
     desc_size,
     is_fabric_backend,
+    merged_batch,
     page_batch,
     page_table,
     registered_pool,
+    slot_batch,
+    slot_table,
     unit_batch,
 )
 from atom.kv_transfer.disaggregation.moriio.moriio_common import (
@@ -204,6 +208,11 @@ class MoRIIOConnector(KVConnectorBase):
     heads (`_page_plan`). Stage 0's scheduler owns the block table every stage
     reads, so it frees a request's blocks only once every consumer rank has
     heard from every stage and released it (`_record_release`).
+
+    The DSpark draft window kept as per-request state (`draft_window_state`)
+    rides the fabric push too: its ring is carved from the registered buffer,
+    and the stage holding the drafter (the last) moves the request's slot
+    whole in the batch of its blocks (`_slot_segments`).
     """
 
     use_fabric = False
@@ -221,6 +230,14 @@ class MoRIIOConnector(KVConnectorBase):
     _PUSH_IDLE_WAIT_S = 0.1
     # Finished prefills whose ready event aged out, remembered up to this many.
     _KV_READY_EXPIRED_MAX = 1 << 16
+    # Fabric: per-request state carved from the PAGE buffer and moved whole with
+    # each push (`_register_pages`; the DSpark draft window's ring), per slot
+    # region (offset in the buffer, bytes per slot, role), its layout id, and
+    # under ATOM_MORIIO_VERIFY each region's `[slots, bytes per slot]` view.
+    # Empty on a rank keeping none: a PP stage without the draft.
+    _slot_table: tuple[tuple[int, int, str], ...] = ()
+    _slot_layout: str | None = None
+    _slot_views: tuple[tuple[str, Any], ...] = ()
 
     def __init__(self, config: Config) -> None:
         self.tp_rank = get_tp_group().rank_in_group
@@ -774,6 +791,14 @@ class MoRIIOConnector(KVConnectorBase):
         descriptor, so one descriptor keeps it to one mapping per peer. Every
         published PAGE region moves, the draft's and the indexer's included;
         `page_table` refuses one outside the pool or overlapping another.
+
+        A per-request state published as ``slot_regions`` (the DSpark draft
+        window's ring, `draft_window_state`) moves too, whole, a slot each push
+        (`_slot_segments`), on this same descriptor: its provider carves it from
+        the registered allocation, past the PAGE regions, and `_slot_table`
+        refuses a region outside it or overlapping another. State kept in
+        tensors of its own (``per_request_state``) or in SWA rings
+        (``swa_block_regions``) is still refused.
         """
         pages = list(getattr(transfer_tensors, "pages", None) or ())
         if not pages:
@@ -782,17 +807,19 @@ class MoRIIOConnector(KVConnectorBase):
             )
         if any(getattr(c, "per_request_state", False) for c in kv_caches.values()) or (
             getattr(transfer_tensors, "swa_block_regions", None)
-            or getattr(transfer_tensors, "slot_regions", None)
         ):
             raise NotImplementedError(
-                "protocol fabric moves PAGE regions only, and this model "
-                "also keeps per-request state"
+                "protocol fabric moves PAGE regions and the slot regions of a "
+                "state carved from their buffer only, and this model also keeps "
+                "per-request state of its own"
             )
         blocks = int(num_blocks or getattr(transfer_tensors, "num_blocks", 0))
         view = pages[0].view
         base, size, entries = page_table(
             [page.region for page in pages], blocks, registered_pool(view)
         )
+        # Before registering: a state the push cannot move refuses the rank.
+        slots = self._slot_table_of(transfer_tensors, (base, size), entries, blocks)
         if view is not None and view.device.index is not None:
             device_id = view.device.index
         else:
@@ -828,6 +855,8 @@ class MoRIIOConnector(KVConnectorBase):
             self.num_blocks,
             vpod,
         )
+        if slots:
+            self._register_slots(transfer_tensors, slots, view, base)
         return MoRIIOAgentMetadata(
             engine_id=self.engine_id,
             agent_metadata=self.moriio_wrapper.get_agent_metadata(),
@@ -844,6 +873,89 @@ class MoRIIOConnector(KVConnectorBase):
                 if all(spec is not None for spec, _ in self._page_units)
                 else None
             ),
+            # Only with a state: a rank keeping none publishes what it did.
+            num_state_slots=self._num_state_slots if slots else 0,
+            slot_regions=[list(entry) for entry in slots] or None,
+            slot_layout=self._slot_layout,
+        )
+
+    @staticmethod
+    def _slot_table_of(
+        transfer_tensors: Any,
+        pool: tuple[int, int],
+        pages: list[tuple[int, int, str]],
+        num_blocks: int,
+    ) -> list[tuple[int, int, str]]:
+        """``[(offset, bytes per slot, role)]`` of the published ``slot_regions``
+        in the fabric buffer ``pool`` (`slot_table`), [] without any.
+
+        Moved whole and paired with the consumer's by position
+        (`_check_peer_slots`), so a layout that places them anywhere else in
+        a peer's list (``slot_region_consumer_indices``: a PP stage of a
+        hybrid holding some of the slot regions) is refused. The draft
+        window's ring publishes the same list on every PP stage and TP size
+        that holds the draft, and none on a stage without it.
+        """
+        regions = list(getattr(transfer_tensors, "slot_regions", None) or ())
+        if not regions:
+            return []
+        indices = getattr(transfer_tensors, "slot_region_consumer_indices", None)
+        if indices is not None and list(indices) != list(range(len(regions))):
+            raise NotImplementedError(
+                "protocol fabric pairs a state's slot regions with the "
+                f"consumer's by position, and this layout places them at {indices}"
+            )
+        return slot_table(
+            regions, int(transfer_tensors.num_slots), pool, pages, num_blocks
+        )
+
+    def _register_slots(
+        self,
+        transfer_tensors: Any,
+        slots: list[tuple[int, int, str]],
+        view: Any,
+        base: int,
+    ) -> None:
+        """Keep a state's slot table (`_slot_table_of`), checked and in the
+        buffer just registered, for the pushes that move it.
+
+        Its layout id, when its builder names one (a copy state's,
+        ``dspark-window-v1:w4096r33`` for M3.1's ring), is published with it, so
+        a peer keeping another state of the same bytes is refused rather than
+        handed it. Under ATOM_MORIIO_VERIFY each region gets a
+        ``uint8 [slots, bytes per slot]`` view over the storage of the PAGE
+        view ``view``, which spans the registered allocation at ``base``.
+        """
+        self._slot_table = tuple(slots)
+        self._num_state_slots = int(transfer_tensors.num_slots)
+        backend = getattr(transfer_tensors, "state_backend", None)
+        state_transfer = getattr(backend, "state_transfer", None)
+        self._slot_layout = (
+            None if state_transfer is None else state_transfer().paged_layout_id
+        )
+        # A slot pushed from a transfer slot waits for the copy into it
+        # (`_state_source_ready`), as an RDMA state's does.
+        self._locate_transfer_slots()
+        if self._verify_kv:
+            # Over the storage the PAGE views alias, which is the whole buffer.
+            arena, n = view.untyped_storage().data_ptr(), self._num_state_slots
+            try:
+                self._slot_views = tuple(
+                    (role, view.as_strided((n, unit), (unit, 1), base + offset - arena))
+                    for offset, unit, role in slots
+                )
+            except RuntimeError:
+                logger.warning(
+                    "ATOM_MORIIO_VERIFY: the PAGE views' storage does not reach "
+                    "the state's slot regions; the state is not compared"
+                )
+        logger.info(
+            "MoRIIO fabric: %d slot regions of %d state slots (%d B a slot, "
+            "layout %s) move whole with each push",
+            len(slots),
+            self._num_state_slots,
+            sum(unit for _, unit, _ in slots),
+            self._slot_layout,
         )
 
     def _start_handshake_listener(self, metadata: MoRIIOAgentMetadata) -> None:
@@ -1437,7 +1549,8 @@ class MoRIIOConnector(KVConnectorBase):
         stage is still writing. Under ATOM_MORIIO_VERIFY a single producer's
         digests are kept as sent; a PP producer's stages each cover their own
         layers, so theirs are merged (`_merge_stage_digests`) and kept once the
-        last stage has reported.
+        last stage has reported. A state's digest comes from the one stage
+        that holds the state, kept whenever that stage reports.
         """
         with self._write_reports_lock:
             expected = self._write_reports_expected.get(req_id, 1)
@@ -1460,6 +1573,10 @@ class MoRIIOConnector(KVConnectorBase):
             by_region = isinstance(page_digest, dict)
             if verify and by_region:
                 self._merge_stage_digests(req_id, page_digest)
+            if verify and state_digest is not None:
+                # Sent by the one stage holding the state (a PP producer's
+                # last, with the draft's ring), whichever stage reports last.
+                self._write_state_digests[req_id] = state_digest
             if len(stages) < expected:
                 self._write_report_counts[req_id] = (stages, all_ok)
                 return
@@ -1467,8 +1584,6 @@ class MoRIIOConnector(KVConnectorBase):
             self._write_reports[req_id] = all_ok
             merged = self._stage_digests.pop(req_id, None)
             if verify:
-                if state_digest is not None:
-                    self._write_state_digests[req_id] = state_digest
                 if merged is not None:
                     self._write_page_digests[req_id] = {
                         "regions": merged,
@@ -1635,9 +1750,12 @@ class MoRIIOConnector(KVConnectorBase):
                 )
                 self._fail_before_transfer(req_id, meta)
                 return
-        elif self._state_tensors and (src_slot < 0 or dst_slot < 0):
+        elif (self._state_tensors or self._slot_table) and (
+            src_slot < 0 or dst_slot < 0
+        ):
             # The KV alone would land, and decode would resume the recurrent
-            # state from whatever its slot last held.
+            # state (draft over the window ring, under fabric) from whatever
+            # its slot last held.
             logger.error(
                 "req %s: this model keeps per-request state, but the transfer "
                 "names state slot %d -> %d; refusing to move the KV without it",
@@ -1668,6 +1786,11 @@ class MoRIIOConnector(KVConnectorBase):
                 self._verify_held[req_id] = (
                     held,
                     set(meta.verify_held_not_received),
+                )
+            if self._slot_views:
+                self._verify_state_before[req_id] = (
+                    dst_slot,
+                    self._state_digest(dst_slot),
                 )
         elif self._verify_kv:
             first_layer = next(iter(self.layer_name_to_local_kv_cache_metadata))
@@ -1996,6 +2119,7 @@ class MoRIIOConnector(KVConnectorBase):
                 desc_size(remote.page_desc),
                 f"{engine_id}'s",
             )
+            self._check_peer_slots(engine_id, remote, theirs)
             has_handle, vpod = desc_fabric_info(remote.page_desc)
             if not has_handle:
                 raise RuntimeError(f"{engine_id}'s KV pool has no fabric handle")
@@ -2021,6 +2145,98 @@ class MoRIIOConnector(KVConnectorBase):
             int(remote.num_blocks),
         )
 
+    def _check_peer_slots(
+        self,
+        engine_id: EngineId,
+        remote: MoRIIOAgentMetadata,
+        pages: list[tuple[int, int, str]],
+    ) -> None:
+        """Raise unless the peer's per-request state slots can take this rank's.
+
+        The peer's slot regions must lie inside its registered buffer, clear of
+        its PAGE regions ``pages``. A rank keeping a state (`_register_slots`)
+        must find the same one on the peer: as many slot regions, the same
+        bytes per slot and roles in the same order (they pair by position,
+        `slot_batch`), the same layout. A peer keeping none has nowhere to land
+        it. A rank keeping none pushes none, which is right for a PP stage
+        without the draft feeding a consumer that keeps the draft's ring: the
+        last stage holds the drafter and pushes it. A last stage keeping none
+        would leave that ring as an earlier request left it, so it is refused.
+        """
+        theirs = [(int(o), int(u), str(r)) for o, u, r in remote.slot_regions or ()]
+        if theirs:
+            check_slot_table(
+                theirs,
+                int(remote.num_state_slots),
+                desc_size(remote.page_desc),
+                f"{engine_id}'s",
+                pages,
+                int(remote.num_blocks),
+            )
+        if not self._slot_table:
+            if theirs and self.pp_rank == self.pp_size - 1:
+                raise ValueError(
+                    f"{engine_id} keeps per-request state in {len(theirs)} slot "
+                    "regions, and this rank, which holds the drafter, keeps none "
+                    "to push into them: both ends need the same draft_window_state"
+                )
+            return
+        if not theirs:
+            raise ValueError(
+                f"{engine_id} keeps no per-request state slots to land this "
+                f"rank's {len(self._slot_table)} slot regions in: both ends need "
+                "the same draft_window_state"
+            )
+        ours = [(unit, role) for _, unit, role in self._slot_table]
+        if ours != [(unit, role) for _, unit, role in theirs]:
+            first = next(
+                (i for i, (a, b) in enumerate(zip(ours, theirs)) if a != (b[1], b[2])),
+                min(len(ours), len(theirs)),
+            )
+            raise ValueError(
+                f"{engine_id} published {len(theirs)} slot regions to our "
+                f"{len(ours)}; first difference at region {first}"
+            )
+        if None not in (remote.slot_layout, self._slot_layout) and (
+            remote.slot_layout != self._slot_layout
+        ):
+            raise ValueError(
+                f"{engine_id} keeps per-request state of layout "
+                f"{remote.slot_layout!r}, this rank {self._slot_layout!r}"
+            )
+
+    def _slot_segments(
+        self, request: dict[str, Any], engine_id: str, decode_tp_size: int
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        """This rank's state slot regions' part of a push (`slot_batch`), or None
+        on a rank keeping no state.
+
+        The producer's slot (the request's state slot at its finish, held with
+        its blocks until the push is done) moves whole into the consumer's,
+        whatever the push leaves out of the blocks: an incremental push skips
+        the consumer's own prefix-cache blocks, never the state. A slot is
+        this rank's heads of the state, so only into a consumer at this TP
+        size. Raises before anything is posted when the request names no slot
+        on either end or one past its pool, or the consumer runs another TP.
+        """
+        if not self._slot_table:
+            return None
+        if decode_tp_size != self.tp_size:
+            raise ValueError(
+                f"transfer {request['transfer_id']}: per-request state slots "
+                f"move whole, between equal TP sizes; this rank runs TP "
+                f"{self.tp_size}, the consumer TP {decode_tp_size}"
+            )
+        remote = self.remote_moriio_metadata[engine_id]
+        return slot_batch(
+            [(offset, unit) for offset, unit, _ in self._slot_table],
+            [(int(o), int(u)) for o, u, _ in remote.slot_regions or ()],
+            int(request.get("src_slot_index", -1)),
+            int(request.get("dst_slot_index", -1)),
+            self._num_state_slots,
+            int(remote.num_state_slots),
+        )
+
     def _write_pages(
         self, request: dict[str, Any], engine_id: str, src: list[int], dst: list[int]
     ) -> list[Any]:
@@ -2032,6 +2248,13 @@ class MoRIIOConnector(KVConnectorBase):
         consumer rank its KV heads. One push per consumer rank, and the
         stages' pushes write disjoint regions. Returns the push as one status
         (`_BatchedPush`), not yet posted.
+
+        A rank keeping a per-request state in the same buffer (the draft
+        window's ring, on the stage that holds the drafter) adds its slot in
+        the same batch (`_slot_segments`): the same session and descriptor,
+        posted once the prefill's KV-ready event has completed, which the
+        runner records after the draft's context writes, and reported with the
+        blocks, so the push's report says the state landed too.
         """
         decode_tp_size = int(request.get("decode_tp_size") or self.tp_size)
         local_regions = [(offset, unit) for offset, unit, _ in self._page_regions]
@@ -2058,6 +2281,10 @@ class MoRIIOConnector(KVConnectorBase):
                 self.num_blocks,
                 remote_blocks,
             )
+        slots = self._slot_segments(request, engine_id, decode_tp_size)
+        if slots is not None:
+            l_offs, r_offs, sizes = merged_batch((l_offs, r_offs, sizes), slots)
+            request["_slot_bytes"] = int(slots[2].sum())
         if self._verify_kv:
             request["_page_src_digest"] = self._page_digests(src)
             request["_page_src"] = list(src)
@@ -2066,6 +2293,10 @@ class MoRIIOConnector(KVConnectorBase):
                 if plan is None
                 else self._plan_digests(plan, src)
             )
+            if slots is not None and self._slot_views:
+                request["state_digest"] = self._state_digest(
+                    int(request["src_slot_index"])
+                )
         request["_page_stats"] = (
             time.monotonic(),
             int(sizes.sum()),
@@ -2211,16 +2442,19 @@ class MoRIIOConnector(KVConnectorBase):
         out of the push (ATOM_MORIIO_INCREMENTAL_PUSH). Pushes are served from
         ``get_finished``, once per engine step, so the first and the last
         include up to a step each; with ATOM_MORIIO_WRITE_THREAD, by a thread
-        that polls every ``_PUSH_POLL_S``.
+        that polls every ``_PUSH_POLL_S``. A push carrying a state slot
+        (`_slot_segments`) counts its bytes and segments in ``bytes`` and
+        ``segments`` and ends with ``slot_bytes``, its part of them.
         """
         posted, nbytes, blocks, segments = request["_page_stats"]
         accepted = request.get("_accepted_at", posted)
         received = request.get("_received_at", accepted)
         write_ms = (time.monotonic() - posted) * 1e3
+        slot_bytes = request.get("_slot_bytes")
         logger.info(
             "MoRIIO transfer stats: transfer=%s protocol=fabric-write ok=%s "
             "blocks=%d skipped=%d bytes=%d queue_ms=%.3f wait_ms=%.3f "
-            "write_ms=%.3f GB_per_s=%.1f segments=%d tp=%d",
+            "write_ms=%.3f GB_per_s=%.1f segments=%d tp=%d%s",
             transfer_id,
             ok,
             blocks,
@@ -2232,6 +2466,7 @@ class MoRIIOConnector(KVConnectorBase):
             nbytes / max(write_ms, 1e-6) / 1e6,
             segments,
             self.tp_rank,
+            "" if slot_bytes is None else f" slot_bytes={slot_bytes}",
         )
 
     def _page_digests(self, block_ids: list[int]) -> list[list[int]]:
@@ -2536,13 +2771,18 @@ class MoRIIOConnector(KVConnectorBase):
             )
 
     def _state_digest(self, slot: int) -> dict[str, int]:
-        """Position-weighted byte digest of one slot in every state tensor.
+        """Position-weighted byte digest of one slot in every state tensor, by
+        name; with protocol fabric in every slot region (`_slot_views`), by role.
 
         Weighted like `_verify_digest`, so a slot still holding an earlier
         request's state with the same byte sum reads as different.
         """
         import torch
 
+        if self._slot_views:
+            sums = [_weighted_sum(view[slot]) for _, view in self._slot_views]
+            roles = [role for role, _ in self._slot_views]
+            return dict(zip(roles, torch.stack(sums).tolist()))
         sums = [
             _weighted_sum(tensor[slot].reshape(-1).view(torch.uint8))
             for _, _, tensor in self._state_tensors.values()
@@ -3686,6 +3926,8 @@ class MoRIIOConnector(KVConnectorBase):
             for req_id in done_recving:
                 if self.use_fabric:
                     self._verify_page_landed(req_id)
+                    if self._slot_views:
+                        self._verify_state_landed(req_id)
                     continue
                 self._verify_landed(req_id)
                 self._verify_state_landed(req_id)
@@ -3747,15 +3989,35 @@ def _push_skips_held(conn: Any, seq: Any) -> bool:
     stays a full push. One answer for `_local_prefix_blocks`,
     `pd_receive_block_offset` and `receive_rewrites_prefix`, so the probe, the
     allocation and the push agree.
+
+    Except a state a fabric push moves whole as slot regions beside the blocks
+    (`conn._state_moves_as_slots`: the DSpark draft window's ring, which
+    replaces the draft's pages): its PAGE checkpoint images stay on this node
+    and never ride a push, so what the push leaves out is KV alone and the
+    request skips as one without state does, as a Mooncake receive does.
     """
     if not getattr(conn, "_push_skips_held", False):
         return False
-    if not getattr(seq, "has_per_req_cache", False):
+    if not getattr(seq, "has_per_req_cache", False) or getattr(
+        conn, "_state_moves_as_slots", False
+    ):
         return True
     if not envs.ATOM_MORIIO_INCREMENTAL_PUSH_ALL:
         return False
     bm = getattr(conn, "_block_manager", None)
     return bm is not None and getattr(bm, "paged_state_checkpoints", None) is None
+
+
+def _keeps_draft_window(config: Any) -> bool:
+    """Whether `config`'s per-request state is the DSpark draft window's ring
+    (`draft_window_state`): the request's only state then, as the runner
+    refuses a target and its draft both holding one (`_draft_state_owner`).
+    From the config alone, as the scheduler has no runner."""
+    if getattr(config, "speculative_config", None) is None:
+        return False
+    from atom.spec_decode.draft_window import draft_window
+
+    return draft_window(config) is not None
 
 
 class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
@@ -3808,6 +4070,13 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
             not self.is_producer
             and envs.ATOM_MORIIO_INCREMENTAL_PUSH
             and MoRIIOConnector._transfer_mode_from(kv_transfer_config) == "write"
+        )
+        # The request's state is the draft window's ring, which the fabric push
+        # moves whole beside the blocks (`_push_skips_held`).
+        self._state_moves_as_slots = bool(
+            self._push_skips_held
+            and is_fabric_backend(kv_transfer_config)
+            and _keeps_draft_window(config)
         )
 
         # Pending receive requests: req_id -> (Sequence, block_table, state slot)
@@ -3866,13 +4135,14 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         claim stays shared: the scheduler gives the receive private blocks.
 
         Except with ATOM_MORIIO_INCREMENTAL_PUSH on a write-mode consumer, for
-        a request with no per-request state: the push skips the leading blocks
-        this decode holds (`_local_prefix_blocks`, `_request_write`) and writes
-        only past them, so the receive keeps that prefix, as a Mooncake one
-        does. The kept prefix is the `min(hit, num_blocks - 1)` the worker
+        a request with no per-request state, or whose state is the draft
+        window's ring a fabric push moves whole: the push skips the leading
+        blocks this decode holds (`_local_prefix_blocks`, `_request_write`) and
+        writes only past them, so the receive keeps that prefix, as a Mooncake
+        one does. The kept prefix is the `min(hit, num_blocks - 1)` the worker
         skips. With ATOM_MORIIO_INCREMENTAL_PUSH_ALL also for a request with
-        per-request state (`_push_skips_held`); a pool other pools read gives
-        a hit only then (`receive_rewrites_prefix`)."""
+        other per-request state (`_push_skips_held`); a pool other pools read
+        gives a hit only then (`receive_rewrites_prefix`)."""
         params = seq.kv_transfer_params or {}
         if self.is_producer or not params.get("do_remote_prefill"):
             return None
@@ -3881,7 +4151,8 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         return 0
 
     def supplies_state(self, seq: Sequence) -> bool:
-        """A receive's producer writes each state slot whole (`_register_state`)."""
+        """A receive's producer writes each state slot whole (`_register_state`;
+        over the fabric, the slot regions `_slot_segments` moves)."""
         params = seq.kv_transfer_params or {}
         return (
             not self.is_producer
@@ -3988,9 +4259,10 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         `num_computed_blocks`.
 
         0 with the flag off, and for a model with per-request state unless
-        ATOM_MORIIO_INCREMENTAL_PUSH_ALL lets its push skip the held blocks
-        (`_push_skips_held`: the state slot is still pushed whole, so the delta
-        carries it).
+        ATOM_MORIIO_INCREMENTAL_PUSH_ALL, or a state the fabric push moves as
+        slot regions (the draft window's ring), lets its push skip the held
+        blocks (`_push_skips_held`: the state slot is still pushed whole, so
+        the delta carries it).
         """
         if not envs.ATOM_MORIIO_INCREMENTAL_PUSH:
             return 0

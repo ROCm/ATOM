@@ -15,9 +15,14 @@
   session. With ROCm/mori#1021 mori copies up to 512 segments per launch of its
   fabric copy kernel and runs them concurrently, so the destinations of one
   batch must not overlap: no block may be written twice.
+- Per-request state kept in the same allocation, indexed by state slot (the
+  DSpark draft window's ring, `draft_window_state`), is addressed the same way
+  as (offset in the pool, bytes per slot) and moves whole in the same batch as
+  the request's blocks (`slot_table`, `slot_batch`).
 
-The pure helpers here (`page_table`, `page_batch`) take plain numbers, so the
-region checks and the batch plan run without mori or a GPU.
+The pure helpers here (`page_table`, `page_batch`, `slot_table`, `slot_batch`)
+take plain numbers, so the region checks and the batch plan run without mori or
+a GPU.
 """
 
 from __future__ import annotations
@@ -201,6 +206,77 @@ def check_page_table(
             raise ValueError(f"{side} PAGE regions {role!r} and {next_role!r} overlap")
 
 
+def slot_table(
+    regions: Sequence[Any],
+    num_slots: int,
+    pool: tuple[int, int],
+    pages: Sequence[tuple[int, int, str]],
+    num_blocks: int,
+) -> list[tuple[int, int, str]]:
+    """``[(offset, bytes per slot, role)]`` of the slot regions ``regions``.
+
+    ``regions`` are a per-request state's ``slot_regions`` (``KVTransferRegion``,
+    unit ``i`` the state of slot ``i``), ``pool`` the fabric allocation
+    `page_table` found for the PAGE table ``pages`` of ``num_blocks`` blocks.
+    A slot moves on the pool's one descriptor in the batch of its request's
+    blocks (`slot_batch`), so the provider carves the state from that
+    allocation, past the PAGE regions. Raises unless every region is forward
+    indexed, holds exactly ``num_slots`` slots and lies inside the pool, and
+    unless none overlaps another slot region or a PAGE region
+    (`check_slot_table`).
+    """
+    base, size = pool
+    entries = []
+    for region in regions:
+        role = region.semantic_role or ""
+        if region.reverse_indexed:
+            raise NotImplementedError(
+                f"protocol fabric addresses state slots forward only; slot "
+                f"region {role!r} is reverse indexed"
+            )
+        if int(region.total_bytes) != num_slots * int(region.unit_bytes):
+            raise ValueError(
+                f"slot region {role!r} holds {region.total_bytes} B, not "
+                f"{num_slots} slots of {region.unit_bytes} B"
+            )
+        entries.append((int(region.base_addr) - base, int(region.unit_bytes), role))
+    check_slot_table(entries, num_slots, size, "local", pages, num_blocks)
+    return entries
+
+
+def check_slot_table(
+    entries: Sequence[tuple[int, int, str]],
+    num_slots: int,
+    pool_bytes: int,
+    side: str,
+    pages: Sequence[tuple[int, int, str]] = (),
+    num_blocks: int = 0,
+) -> None:
+    """Raise unless every ``(offset, unit, role)`` slot region of ``num_slots``
+    slots lies inside ``pool_bytes`` and overlaps neither another slot region
+    nor one of the PAGE regions ``pages`` of ``num_blocks`` blocks: a push
+    writes both in one batch, whose copies run concurrently."""
+    if num_slots <= 0:
+        raise ValueError(f"{side} slot table has {num_slots} slots")
+    spans = []
+    for offset, unit, role in entries:
+        end = offset + num_slots * unit
+        if unit <= 0 or offset < 0 or end > pool_bytes:
+            raise ValueError(
+                f"{side} slot region {role!r} [{offset}, {end}) of {num_slots} "
+                f"slots of {unit} B is not inside its {pool_bytes} B fabric pool: "
+                "the state must be carved from the registered KV allocation"
+            )
+        spans.append((offset, end, role))
+    spans += [
+        (offset, offset + num_blocks * unit, role) for offset, unit, role in pages
+    ]
+    spans.sort()
+    for (_, end, role), (start, _, next_role) in itertools.pairwise(spans):
+        if start < end:
+            raise ValueError(f"{side} regions {role!r} and {next_role!r} overlap")
+
+
 def page_batch(
     local_regions: Sequence[tuple[int, int]],
     remote_regions: Sequence[tuple[int, int]],
@@ -247,6 +323,63 @@ def _concatenated(*columns: list[np.ndarray]) -> tuple[np.ndarray, ...]:
     return tuple(
         np.concatenate(c) if c else np.empty(0, dtype=np.int64) for c in columns
     )
+
+
+def slot_batch(
+    local_regions: Sequence[tuple[int, int]],
+    remote_regions: Sequence[tuple[int, int]],
+    src_slot: int,
+    dst_slot: int,
+    local_num_slots: int,
+    remote_num_slots: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Pool-relative ``(local offsets, remote offsets, sizes)`` moving state slot
+    ``src_slot`` of every local slot region, given as ``(offset in the pool,
+    bytes per slot)``, whole into slot ``dst_slot`` of the remote region at the
+    same position: one segment a region, in destination order.
+
+    Whole, so only between equal TP sizes. Raises when the tables do not pair,
+    when a region's slot differs in size, or when a slot is outside its side's
+    pool (a slot past the end would address the next region).
+    """
+    if len(local_regions) != len(remote_regions):
+        raise ValueError(
+            f"{len(local_regions)} local slot regions against "
+            f"{len(remote_regions)} remote ones"
+        )
+    for name, slot, limit in (
+        ("source", src_slot, local_num_slots),
+        ("destination", dst_slot, remote_num_slots),
+    ):
+        if not 0 <= slot < limit:
+            raise ValueError(
+                f"{name} state slot {slot} is outside its pool of {limit} slots"
+            )
+    local_offs, remote_offs, sizes = [], [], []
+    for i, ((l_off, l_unit), (r_off, r_unit)) in enumerate(
+        zip(local_regions, remote_regions)
+    ):
+        if l_unit != r_unit:
+            raise ValueError(
+                f"slot region {i}: {l_unit} B per slot here, {r_unit} B remote"
+            )
+        local_offs.append(l_off + src_slot * l_unit)
+        remote_offs.append(r_off + dst_slot * l_unit)
+        sizes.append(l_unit)
+    order = np.argsort(remote_offs, kind="stable")
+    return tuple(
+        np.asarray(column, dtype=np.int64)[order]
+        for column in (local_offs, remote_offs, sizes)
+    )
+
+
+def merged_batch(
+    *batches: tuple[np.ndarray, np.ndarray, np.ndarray],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``batches``' segments as one batch, in destination order."""
+    l_offs, r_offs, sizes = _concatenated(*(list(column) for column in zip(*batches)))
+    order = np.argsort(r_offs, kind="stable")
+    return l_offs[order], r_offs[order], sizes[order]
 
 
 def _checked_blocks(
