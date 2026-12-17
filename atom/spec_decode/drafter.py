@@ -20,6 +20,7 @@ from atom.distributed.pcp_utils import (
     pcp_pad_len,
 )
 from atom.model_loader.loader import load_model
+from atom.model_ops.fused_moe.config import draft_model_build
 from atom.models.utils import PPMissingLayer
 from atom.spec_decode.draft_graph import DraftGraph
 from atom.utils import CpuGpuBuffer, resolve_obj_by_qualname
@@ -364,7 +365,9 @@ class Drafter(abc.ABC):
         model_class = resolve_obj_by_qualname(
             support_draft_model_arch_dict[draft_hf.architectures[0]]
         )
-        self.model = self._build_draft_model(model_class)
+        # Its MoE layers are draft layers (`FusedMoEConfig.is_draft`).
+        with draft_model_build():
+            self.model = self._build_draft_model(model_class)
 
         # Drafter-owned aux capture state (armed by arm_aux_capture).
         self._captures_aux = False
