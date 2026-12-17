@@ -1527,8 +1527,9 @@ class KimiKDAAttention(nn.Module):
         # one 128-wide group; otherwise o_proj quantizes itself.
         o_type, o_dtype = effective_layer_quant(quant_config, f"{prefix}.o_proj")
         o_e8m0 = _is_e8m0_blockscale(quant_config, o_type) and self.head_dim == 128
+        # By value: plugin-mode QuantType members do not compare equal under `==`.
         o_norm_fuses_quant = o_dtype == dtypes.fp8 and (
-            o_type == QuantType.per_Token or o_e8m0
+            o_type.value == QuantType.per_Token.value or o_e8m0
         )
         self.o_norm = KimiRMSNormGated(
             self.head_dim,

@@ -17,12 +17,15 @@ pytestmark = pytest.mark.arch("gfx1250")
 # Decode token counts through the largest; 12 heads = 96 / TP8.
 TOKENS = [1, 8, 15, 33, 135, 1009, 8065, 16384]
 HEADS, DIM = 12, 128
+# the model keeps the o_norm weight in fp32 (KimiKDAAttention's control_dtype)
+WEIGHT_DTYPES = [torch.float32, torch.bfloat16]
 
 
+@pytest.mark.parametrize("weight_dtype", WEIGHT_DTYPES)
 @pytest.mark.parametrize("preshuffle", ["1", "0"])
 @pytest.mark.parametrize("tokens", TOKENS)
 def test_o_norm_e8m0_matches_rmsnorm_gated_then_o_proj_quant(
-    tokens, preshuffle, monkeypatch
+    tokens, preshuffle, weight_dtype, monkeypatch
 ):
     monkeypatch.setenv("ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE", preshuffle)
     torch.manual_seed(20261105)
@@ -30,17 +33,18 @@ def test_o_norm_e8m0_matches_rmsnorm_gated_then_o_proj_quant(
     if tokens >= 2:
         x[0, 3] = 0  # all-zero group
         x[1, 5] *= 2.0**30
-    weight = torch.randn(DIM, dtype=torch.bfloat16, device="cuda")
+    weight = torch.randn(DIM, dtype=weight_dtype, device="cuda")
     _assert_matches_o_proj_quant(x, weight, tokens, preshuffle == "1", monkeypatch)
 
 
 # A huge weight overflows some rows to +/-Inf and leaves others near the bf16 max:
 # the scale's 2^127 cap and an Inf's signed NaN, as aiter's quant.
-def test_o_norm_e8m0_matches_inf_and_huge_groups(monkeypatch):
+@pytest.mark.parametrize("weight_dtype", WEIGHT_DTYPES)
+def test_o_norm_e8m0_matches_inf_and_huge_groups(weight_dtype, monkeypatch):
     monkeypatch.setenv("ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE", "1")
     torch.manual_seed(20261209)
     x = torch.randn(33, HEADS, DIM, dtype=torch.bfloat16, device="cuda")
-    weight = torch.randn(DIM, dtype=torch.bfloat16, device="cuda")
+    weight = torch.randn(DIM, dtype=weight_dtype, device="cuda")
     weight[7], weight[90] = 3.0e38, -3.0e38
     _assert_matches_o_proj_quant(x, weight, 33, True, monkeypatch)
 

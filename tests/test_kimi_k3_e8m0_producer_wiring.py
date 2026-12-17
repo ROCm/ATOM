@@ -260,3 +260,41 @@ def test_kda_o_norm_fuses_for_an_e8m0_o_proj_with_128_wide_heads():
         assert isinstance(test, ast.IfExp)
         assert isinstance(test.test, ast.Name)
         assert test.test.id == "o_norm_fuses_quant"
+
+
+# plugin mode: another import's QuantType member, equal only by value
+def test_kda_o_norm_e8m0_dispatches_a_foreign_quant_type_by_value(monkeypatch):
+    calls = []
+    gluon = SimpleNamespace(
+        rmsnorm_gated_e8m0=lambda x, w, g, eps, dtype, col_major: calls.append("gluon")
+    )
+    monkeypatch.setattr(activations, "_onorm_gluon_module", lambda: gluon)
+    foreign = SimpleNamespace(value=activations.QuantType.per_1x128.value)
+    assert foreign != activations.QuantType.per_1x128
+    x = torch.zeros(2, 3, 128)
+    activations.rmsnorm_gated(
+        x,
+        torch.ones(128),
+        x,
+        1e-6,
+        quant_type=foreign,
+        quant_dtype=activations.dtypes.fp8,
+        e8m0_scale=True,
+    )
+    assert calls == ["gluon"]
+
+
+# a 0-token step (a dummy run) on the unfused path: empty outputs, no launch
+def test_kda_o_norm_e8m0_takes_zero_tokens(monkeypatch):
+    monkeypatch.setattr(activations, "_onorm_gluon_module", lambda: None)
+    x = torch.zeros(0, 3, 128)
+    q, s = activations.rmsnorm_gated(
+        x,
+        torch.ones(128),
+        x,
+        1e-6,
+        quant_type=activations.QuantType.per_1x128,
+        quant_dtype=activations.dtypes.fp8,
+        e8m0_scale=True,
+    )
+    assert tuple(q.shape) == (0, 3 * 128) and tuple(s.shape) == (0, 3)

@@ -343,9 +343,11 @@ def rmsnorm_gated(
     ``x`` is normed row-wise and is made contiguous (cheap; the caller's ``out``
     already is). Supports a 2D ``[M, H]`` or 3D ``[outer, heads, H]`` gate.
     """
-    if quant_type == QuantType.per_Token and quant_dtype == dtypes.fp8:
+    # By value: plugin-mode QuantType members do not compare equal under `==`.
+    qt = None if quant_type is None else quant_type.value
+    if qt == QuantType.per_Token.value and quant_dtype == dtypes.fp8:
         return _rmsnorm_gated_per_token_quant(x, weight, gate, eps, quant_dtype)
-    if e8m0_scale and quant_type == QuantType.per_1x128 and quant_dtype == dtypes.fp8:
+    if e8m0_scale and qt == QuantType.per_1x128.value and quant_dtype == dtypes.fp8:
         assert x.ndim == 3 and gate.ndim == 3 and x.shape[-1] == 128, (
             x.shape,
             gate.shape,
@@ -353,6 +355,12 @@ def rmsnorm_gated(
         from atom.utils import envs
 
         col_major = envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE
+        t, heads = x.shape[0], x.shape[1]
+        if t == 0:
+            return (
+                torch.empty((0, heads * 128), dtype=quant_dtype, device=x.device),
+                torch.empty((0, heads), dtype=dtypes.fp8_e8m0, device=x.device),
+            )
         gluon = None if is_prefill else _onorm_gluon_module()
         if gluon is not None:
             return gluon.rmsnorm_gated_e8m0(
@@ -362,11 +370,11 @@ def rmsnorm_gated(
         from atom.model_ops.linear import per_1x128_e8m0_quant
 
         y = rmsnorm_gated(x, weight, gate, eps, is_prefill=is_prefill)
-        return per_1x128_e8m0_quant(y.view(x.shape[0], -1), quant_dtype, col_major)
+        return per_1x128_e8m0_quant(y.view(t, heads * 128), quant_dtype, col_major)
     # Only the no-quant (bf16) path remains. Any other requested scheme is
     # unsupported here -- fail loud rather than silently feed bf16 activations to
     # a GEMM that expects quantized input.
-    assert quant_type in (None, QuantType.No), (
+    assert qt in (None, QuantType.No.value), (
         "rmsnorm_gated fuses per-token FP8, or per-1x128 FP8 with e8m0_scale; "
         f"got quant_type={quant_type}, quant_dtype={quant_dtype}, "
         f"e8m0_scale={e8m0_scale}"
