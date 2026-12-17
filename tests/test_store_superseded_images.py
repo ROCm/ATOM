@@ -251,6 +251,20 @@ def test_every_policy_map_is_bounded(monkeypatch):
     assert len(policy.retired) == 2
 
 
+def test_a_retired_image_is_no_evidence_for_the_images_waiting_on_it():
+    index, policy = _index(verified_for_s=None)
+    index.note_stored(4)
+    index.note_stored(9)
+    index.on_release("r1", 4, (9,), _shared())  # 4 waits on 9
+    index.on_restore(9)
+    assert index.request_load("r3", 9)  # a Store load of 9, still in flight
+    index.on_release("r4", 9, (12,), _shared())
+    index.note_stored(12)  # 9 is retired
+    index.complete_load("r3")  # the load of the retired 9 lands
+    assert index.could_serve(4)
+    assert policy.take_removes() == [9]
+
+
 def test_a_coordinator_record_restored_twice_is_shared():
     c = PagedStateCheckpointCoordinator(
         BlockPool(9),

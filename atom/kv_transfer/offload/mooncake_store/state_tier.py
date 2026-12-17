@@ -224,6 +224,14 @@ class SupersededImages:
 
     def _retire(self, index, h: int) -> None:
         self._drop_waiting(h)
+        # Images waiting on h lose h as a successor: a retired image is no
+        # fallback, so it can never retire them.
+        for old in self._by_successor.pop(h, ()):
+            entry = self._waiting.get(old)
+            if entry is not None:
+                entry[0].discard(h)
+                if not entry[0]:
+                    self._drop_waiting(old)
         index.forget(h)
         self.retired[h] = None
         self.retired.move_to_end(h)
