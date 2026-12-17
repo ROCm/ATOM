@@ -111,10 +111,21 @@ def test_release_moves_aiter_with_its_submodules():
 
 
 def test_every_aiter_install_keeps_the_base_triton():
-    docker = Path(__file__).resolve().parents[2] / "docker"
+    # Every recipe under atomrl that installs AITER this way, copies included.
+    atomrl = Path(__file__).resolve().parents[2]
     install = 'pip install --no-build-isolation --no-deps -e "${AITER_DIR}"'
-    for name in ("Dockerfile.release", "Dockerfile.dev", "Dockerfile.lumen"):
-        recipe = (docker / name).read_text().replace("\\\n", " ")
+    found = []
+    for path in sorted(atomrl.rglob("Dockerfile*")):
+        recipe = path.read_text().replace("\\\n", " ")
+        if install not in recipe:
+            continue
+        found.append(path.relative_to(atomrl).as_posix())
         runs = [line for line in recipe.splitlines() if line.startswith("RUN ")]
         (layer,) = [run for run in runs if install in run]
-        assert "export AITER_USE_SYSTEM_TRITON=1;" in layer.split(install)[0], name
+        assert "export AITER_USE_SYSTEM_TRITON=1;" in layer.split(install)[0], path
+    assert {
+        "docker/Dockerfile.release",
+        "docker/Dockerfile.dev",
+        "docker/Dockerfile.lumen",
+        "examples/SDDD/Kimi_K3_SDDD_MI355_ATOM/docker/Dockerfile",
+    } <= set(found)
