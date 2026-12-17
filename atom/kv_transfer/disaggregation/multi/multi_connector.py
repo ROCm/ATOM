@@ -496,6 +496,12 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             raise ValueError("at most one sub-connector may provide the KV pool")
         return provided[0] if provided else None
 
+    @property
+    def saves_state_images(self) -> bool:
+        """Whether a sub saves state images on its tier's grid (read by the
+        scheduler's anchor floor, after `bind_block_manager`)."""
+        return any(getattr(c, "saves_state_images", False) for c in self._connectors)
+
     def bind_block_manager(self, block_manager: Any) -> None:
         """Bind native checkpoint owners before any request can be admitted."""
         for connector in self._connectors:

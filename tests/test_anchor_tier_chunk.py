@@ -64,7 +64,10 @@ class TestAnchorOnTierChunk:
         import atom.utils.forward_context as fc
 
         stub = types.SimpleNamespace(
-            is_offload=True, chunk_size=0, make_block_pool=lambda *a, **k: None
+            is_offload=True,
+            saves_state_images=True,
+            chunk_size=0,
+            make_block_pool=lambda *a, **k: None,
         )
         monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: stub)
         monkeypatch.setenv("ATOM_SCHED_ANCHOR_TIER_CHUNK", "1")
@@ -120,7 +123,11 @@ def test_an_unread_tier_chunk_is_logged_as_such(monkeypatch, caplog):
 
     import atom.utils.forward_context as fc
 
-    stub = types.SimpleNamespace(is_offload=True, make_block_pool=lambda *a, **k: None)
+    stub = types.SimpleNamespace(
+        is_offload=True,
+        saves_state_images=True,
+        make_block_pool=lambda *a, **k: None,
+    )
     monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: stub)
     monkeypatch.setenv("ATOM_SCHED_ANCHOR_TIER_CHUNK", "1")
     sched = Scheduler(MockConfig(enable_prefix_caching=True, kv_cache_block_size=4))
@@ -175,7 +182,11 @@ def test_the_scheduler_floors_to_the_runbook_lmcache_mp_chunk(
         extra["lmcache.chunk_size"] = 8
     else:
         monkeypatch.setenv("LMCACHE_CHUNK_SIZE", "8")
-    stub = types.SimpleNamespace(is_offload=True, make_block_pool=lambda *a, **k: None)
+    stub = types.SimpleNamespace(
+        is_offload=True,
+        saves_state_images=True,
+        make_block_pool=lambda *a, **k: None,
+    )
     monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: stub)
     monkeypatch.setenv("ATOM_SCHED_ANCHOR_TIER_CHUNK", "1")
     sched = Scheduler(mp_config(extra, multi=multi, role=role))
@@ -198,7 +209,11 @@ def test_no_floor_or_warning_under_a_joint_load(monkeypatch, caplog):
         self._joint_chunk_tokens = 16
 
     monkeypatch.setattr(BlockManager, "__init__", joint_init)
-    stub = types.SimpleNamespace(is_offload=True, make_block_pool=lambda *a, **k: None)
+    stub = types.SimpleNamespace(
+        is_offload=True,
+        saves_state_images=True,
+        make_block_pool=lambda *a, **k: None,
+    )
     monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: stub)
     monkeypatch.setenv("ATOM_SCHED_ANCHOR_TIER_CHUNK", "1")
     kvc = {"kv_connector": "lmcache_offload", "kv_role": "offload"}
@@ -209,3 +224,46 @@ def test_no_floor_or_warning_under_a_joint_load(monkeypatch, caplog):
     )
     assert sched.block_manager._anchor_chunk_tokens == 0
     assert "ATOM_SCHED_ANCHOR_TIER_CHUNK" not in caplog.text
+
+
+@pytest.mark.parametrize("multi", [False, True])
+def test_no_floor_on_a_tier_that_stores_no_state_image(monkeypatch, caplog, multi):
+    """A PAGE-only tier (LMCache MP under bounded replay, a Store without a
+    state tier) keeps no image on its grid: flooring would only cost up to a
+    chunk of recompute, so the anchors stay, without a warning."""
+    import types
+
+    import atom.utils.forward_context as fc
+    from atom.kv_transfer.disaggregation.multi.multi_connector import (
+        MultiConnectorScheduler,
+    )
+
+    page_only = types.SimpleNamespace(
+        is_offload=True, make_block_pool=lambda *a, **k: None
+    )
+    stub = page_only
+    if multi:
+        stub = types.SimpleNamespace(
+            is_offload=True, make_block_pool=page_only.make_block_pool
+        )
+        stub.saves_state_images = MultiConnectorScheduler.saves_state_images.fget(
+            types.SimpleNamespace(_connectors=[types.SimpleNamespace(), page_only])
+        )
+    monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: stub)
+    monkeypatch.setenv("ATOM_SCHED_ANCHOR_TIER_CHUNK", "1")
+    sched = Scheduler(mp_config({"lmcache.chunk_size": 8}, multi=multi))
+    assert sched.block_manager._anchor_chunk_tokens == 0
+    assert "ATOM_SCHED_ANCHOR_TIER_CHUNK" not in caplog.text
+
+
+def test_a_multi_connector_saves_images_if_a_sub_does():
+    import types
+
+    from atom.kv_transfer.disaggregation.multi.multi_connector import (
+        MultiConnectorScheduler,
+    )
+
+    subs = [types.SimpleNamespace(), types.SimpleNamespace(saves_state_images=True)]
+    fget = MultiConnectorScheduler.saves_state_images.fget
+    assert fget(types.SimpleNamespace(_connectors=subs)) is True
+    assert fget(types.SimpleNamespace(_connectors=subs[:1])) is False

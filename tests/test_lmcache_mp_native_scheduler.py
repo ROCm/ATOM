@@ -1618,3 +1618,20 @@ def _deferred_out(ids_tokens):
         draft_token_ids=None,
         is_deferred_out=True,
     )
+
+
+@pytest.mark.parametrize(
+    "role, saves", [("offload", True), ("kv_producer", True), ("kv_consumer", False)]
+)
+def test_the_scheduler_says_whether_it_saves_state_images(monkeypatch, role, saves):
+    """Read by the anchor floor (`ATOM_SCHED_ANCHOR_TIER_CHUNK`)."""
+    scheduler, _, _ = make_scheduler(monkeypatch, role=role)
+    assert scheduler.saves_state_images is saves
+
+
+def test_a_page_only_scheduler_saves_no_state_images(monkeypatch):
+    """Bounded replay stores the PAGE KV alone, so the floor stays off."""
+    _, connector, _ = engine_scheduler(
+        monkeypatch, adapter=_ReachAdapter(32), state_replay_tokens=_REPLAY
+    )
+    assert connector.saves_state_images is False

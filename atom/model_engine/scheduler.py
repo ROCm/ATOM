@@ -1271,10 +1271,11 @@ class Scheduler:
             bind_block_manager(self.block_manager)
         if (
             envs.ATOM_SCHED_ANCHOR_TIER_CHUNK
-            and self.block_manager is not None
             # A joint KV load already floors anchors to its own chunk.
             and not self.block_manager._joint_chunk_tokens
-            and self._connector_flag("is_offload")
+            # Only a tier that stores state images keeps them on its grid; a
+            # PAGE-only one would cost up to a chunk of recompute for nothing.
+            and self._connector_flag("saves_state_images")
         ):
             # The tier's chunk from config, as DP routing reads it.
             tier_chunk = KVConnectorFactory.offload_chunk_tokens(self.config)
