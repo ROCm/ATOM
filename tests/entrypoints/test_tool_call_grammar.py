@@ -379,6 +379,28 @@ def test_a_definition_named_by_its_anchor_is_carried():
     assert not feed(matcher([tool(params)]), HEAD + arg("a", '{"v": "x"}', "object"))
 
 
+def test_a_ref_into_a_definitions_array_carries_what_it_refers_to():
+    """``#/$defs/L/anyOf/0`` names a node inside ``L``'s array; the
+    definitions refs under ``L`` reach are carried with it."""
+    params = {
+        "type": "object",
+        "properties": {
+            "a": {
+                "type": "object",
+                "properties": {"v": {"$ref": "#/$defs/L/anyOf/0"}},
+                "required": ["v"],
+            }
+        },
+        "$defs": {
+            "L": {"anyOf": [{"$ref": "#/$defs/M"}, {"type": "null"}]},
+            "M": {"type": "integer"},
+        },
+    }
+    good = HEAD + arg("a", '{"v": 3}', "object") + END_CALL
+    assert feed(matcher([tool(params)]), good)
+    assert not feed(matcher([tool(params)]), HEAD + arg("a", '{"v": "x"}', "object"))
+
+
 def test_a_dynamic_ref_carries_every_definition():
     """A `$dynamicRef` resolves by its dynamic anchor, not a path."""
     params = {

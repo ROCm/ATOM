@@ -288,7 +288,10 @@ def _reached(schema, root: dict, carried: dict, budget: list[int]) -> dict:
             defs = carried.get(path[0]) if path else None
             if len(path) > 1 and isinstance(defs, dict) and path[1] in defs:
                 reached[path[0]][path[1]] = defs[path[1]]
-            if (target := _pointer(ref, root)) is not None:
+                # All of it, as DSML reads one: a path into it may cross an
+                # array (`#/$defs/L/anyOf/0`), which `_pointer` does not follow.
+                stack.append(defs[path[1]])
+            elif (target := _pointer(ref, root)) is not None:
                 stack.append(target)
         for key, value in node.items():
             if key in _NAME_MAPS and isinstance(value, dict):
