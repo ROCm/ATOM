@@ -1721,13 +1721,13 @@ def test_dp_sync_recapture_dispatches_to_runners_despite_zero_ms_clock_skew():
     refused_single = _recapture(
         _engine(_idle()), runners_single, dp_sync=True, deadline=time.time() - 0.001
     )
-    assert refused_single["refused_before_writing"] is True
+    assert refused_single["result"]["status"] == "refused"
     assert runners_single.timeouts["recapture_graphs"] == 0.0
 
     # Non-dp_sync expired deadline still refuses before writing as before.
     runners_non_dp = _DeadlineAwareRunners(_rank(), _rank())
     refused = _recapture(_engine(_idle()), runners_non_dp, deadline=time.time() - 0.001)
-    assert refused["refused_before_writing"] is True
+    assert refused["result"]["status"] == "refused"
     assert runners_non_dp.timeouts["recapture_graphs"] == 0.0
 
 
