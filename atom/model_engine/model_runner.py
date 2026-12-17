@@ -1100,6 +1100,8 @@ class ModelRunner:
         # Bound by `allocate_kv_cache` on TP rank 0 with replay on; None here
         # so every rank (and R3-off) has an instance value before that bind.
         self._routed_experts_capturer = None
+        # `_routed_experts_geometry`'s answer once taken (None until then).
+        self._routed_experts_geo: tuple[int, int] | None = None
         from atom.model_engine.multimodal_runtime import VisionEmbeddingCache
 
         self.vision_embeddings = VisionEmbeddingCache()
@@ -3143,7 +3145,7 @@ class ModelRunner:
         """
         if not self._return_routed_experts:
             return None
-        if hasattr(self, "_routed_experts_geo"):
+        if self._routed_experts_geo is not None:
             return self._routed_experts_geo
         layers = self._routed_experts_layers()
         if not layers:

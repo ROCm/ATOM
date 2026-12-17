@@ -16,7 +16,11 @@ from atomrl.core.protocol import DataProto
 from atomrl.engine.inference.atom_engine import AtomEngine
 from atomrl.engine.inference.kv_cache import FP8KVCacheManager
 from atomrl.moe.r3_manager import R3Manager
-from atomrl.moe.r3_scope import assert_supported_r3
+from atomrl.moe.r3_scope import (
+    assert_r3_rollout_returns_routes,
+    assert_supported_r3,
+    r3_requested,
+)
 from atomrl.workers.base_worker import BaseWorker, get_nested_config
 
 logger = logging.getLogger(__name__)
@@ -37,6 +41,7 @@ class AtomRolloutWorker(BaseWorker):
     def init_model(self) -> None:
         """Construct :class:`~atomrl.engine.inference.atom_engine.AtomEngine`."""
         policy = get_nested_config(self.config, "policy", default={}) or {}
+        moe = get_nested_config(self.config, "moe", "r3", default={}) or {}
         model_name = str(policy.get("model_name", "stub-model"))
         gen = policy.get("generation", {}) or {}
         atom_dict = gen.get("atom_cfg") or policy.get("atom_cfg") or {}
@@ -45,6 +50,16 @@ class AtomRolloutWorker(BaseWorker):
             kv_cache_dtype=str(atom_dict.get("kv_cache_dtype", "auto")),
             max_model_len=atom_dict.get("max_model_len"),
         )
+        if r3_requested(moe):
+            assert_supported_r3(
+                replay_mode=str(moe.get("replay_mode", "hard_assignment")),
+                generation_backend=str(policy.get("generation_backend", "") or ""),
+            )
+            # This worker drives the FIFO AtomEngine whatever the configured
+            # backend, and that returns no routes: refuse before building it.
+            assert_r3_rollout_returns_routes(
+                generation_backend="atom", rollout_kind="fifo"
+            )
         self._engine = AtomEngine(config=atom_cfg, model_name=model_name)
         self._engine.init()
         quant = (
@@ -53,19 +68,11 @@ class AtomRolloutWorker(BaseWorker):
         fp8_kv = str(quant.get("precision", "")).lower() in ("fp8", "float8")
         self._kv_manager = FP8KVCacheManager(enabled=fp8_kv)
 
-        moe = get_nested_config(self.config, "moe", "r3", default={}) or {}
         r3_cfg = R3Config(
             enabled=bool(moe.get("enabled", False)),
             record_router_logits=bool(moe.get("record_router_logits", True)),
             replay_mode=str(moe.get("replay_mode", "hard_assignment")),
         )
-        if r3_cfg.enabled or moe.get("rollout_replay", False):
-            assert_supported_r3(
-                replay_mode=r3_cfg.replay_mode,
-                generation_backend=str(policy.get("generation_backend", "") or ""),
-                # this worker always drives the FIFO AtomEngine
-                atom_transport="fifo",
-            )
         self._r3 = R3Manager(r3_cfg)
         self._log.info("AtomRolloutWorker: engine ready for %s", model_name)
 

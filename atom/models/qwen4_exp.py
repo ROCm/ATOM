@@ -23,7 +23,6 @@ from atom.model_ops.base_attention import LinearAttention
 from atom.model_ops.embed_head import ParallelLMHead, VocabParallelEmbedding
 from atom.model_ops.fused_moe.expert_layout import zero_pad_tail
 from atom.model_ops.fused_moe.routed_experts_capturer import (
-    ROUTES_VIEW_ATTR,
     maybe_capture_routed_experts,
 )
 from atom.model_ops.linear import (
@@ -453,6 +452,8 @@ class Qwen4ExpSparseMoeBlock(nn.Module):
         install_stacked_expert_loaders(self.experts)
         self.experts.on_routes_bound = self._capture_single_token_routes
         self._single_token_ok: bool | None = None
+        self._routes_in_kernel: bool | None = None
+        self._captures_routes = False
 
     def _single_token_supported(self) -> bool:
         """Whether `moe_decode_single_token` can read these experts.
@@ -507,8 +508,32 @@ class Qwen4ExpSparseMoeBlock(nn.Module):
             out = tensor_model_parallel_all_reduce(out)
         return out.view(orig_shape)
 
+    def _bind_single_token(self) -> None:
+        """Decide once, from the layer's constants, whether the batch-1 step
+        routes inside `moe_decode_single_token` (softmax, renormalised, no
+        groups, no bias, scale 1, the fused shared column last) or routes with
+        `select_experts` first. Taken on the first batch-1 step, once the
+        weights exist. `_captures_routes` is separate: it is set when the layer
+        is bound a routes view (`_capture_single_token_routes`)."""
+        ex = self.experts
+        self._routes_in_kernel = (
+            ex.renormalize
+            and ex.scoring_func == "softmax"
+            and not ex.use_grouped_topk
+            and ex.custom_routing_function is None
+            and ex.e_score_correction_bias is None
+            and ex.routed_scaling_factor == 1.0
+            and ex.w13_weight.shape[0] == self.n_routed_experts + 1
+        )
+
     def _single_token_experts(self, hidden_states, logits):
+        """The batch-1 MoE. Routed ids are recorded when the layer is bound a
+        routes view: the in-kernel routing returns them (`return_topk_ids`);
+        the other route gets them from `quant_method.select_experts`, which a
+        bound layer has wrapped to record them itself."""
         ex = self.experts
+        if self._routes_in_kernel is None:
+            self._bind_single_token()
         n = ex.w13_weight.shape[0]
         weights = (
             ex.w13_weight,
@@ -516,73 +541,7 @@ class Qwen4ExpSparseMoeBlock(nn.Module):
             ex.w2_weight,
             ex.w2_weight_scale.view(n, -1),
         )
-        if (
-            ex.renormalize
-            and ex.scoring_func == "softmax"
-            and not ex.use_grouped_topk
-            and ex.custom_routing_function is None
-            and ex.e_score_correction_bias is None
-            and ex.routed_scaling_factor == 1.0
-            and n == self.n_routed_experts + 1
-        ):
-            return moe_decode_single_token(
-                hidden_states,
-                None,
-                None,
-                *weights,
-                router_logits=logits,
-                top_k=ex.top_k,
-            )
-        topk_weights, topk_ids = FusedMoE.select_experts(
-            hidden_states=hidden_states,
-            router_logits=logits,
-            use_grouped_topk=ex.use_grouped_topk,
-            top_k=ex.top_k,
-            renormalize=ex.renormalize,
-            topk_group=ex.topk_group,
-            num_expert_group=ex.num_expert_group,
-            custom_routing_function=ex.custom_routing_function,
-            scoring_func=ex.scoring_func,
-            e_score_correction_bias=ex.e_score_correction_bias,
-            fused_shared_experts_scoring_func=ex.shared_expert_scoring_func,
-            num_routing_experts=ex.global_num_experts,
-            num_fused_shared_experts=ex.num_fused_shared_experts,
-            routed_scaling_factor=ex.routed_scaling_factor,
-        )
-        return moe_decode_single_token(hidden_states, topk_ids, topk_weights, *weights)
-
-    def _capture_single_token_routes(self) -> None:
-        """Called when `experts` is bound a routes view: from here the
-        single-token step captures its ids. Swapped in on the instance, so a
-        layer never bound runs `_single_token_experts` as is. The model is not
-        Dynamo-traced. Ordering matters: the view is bound in
-        `ModelRunner.allocate_kv_cache`, which runs before `capture_cudagraph`,
-        so the graphs record the capturing method. Bound after capture, replay
-        would run the plain one and leave this layer's rows at -1."""
-        self._single_token_experts = self._single_token_experts_capturing
-
-    def _single_token_experts_capturing(self, hidden_states, logits):
-        """`_single_token_experts` that records the routed ids. The in-kernel
-        routing returns them (`return_topk_ids`); the other route has them
-        between its routing and its experts."""
-        ex = self.experts
-        n = ex.w13_weight.shape[0]
-        weights = (
-            ex.w13_weight,
-            ex.w13_weight_scale.view(n, -1),
-            ex.w2_weight,
-            ex.w2_weight_scale.view(n, -1),
-        )
-        if (
-            ex.renormalize
-            and ex.scoring_func == "softmax"
-            and not ex.use_grouped_topk
-            and ex.custom_routing_function is None
-            and ex.e_score_correction_bias is None
-            and ex.routed_scaling_factor == 1.0
-            and n == self.n_routed_experts + 1
-        ):
-            capturing = getattr(ex, ROUTES_VIEW_ATTR, None) is not None
+        if self._routes_in_kernel:
             out = moe_decode_single_token(
                 hidden_states,
                 None,
@@ -590,30 +549,26 @@ class Qwen4ExpSparseMoeBlock(nn.Module):
                 *weights,
                 router_logits=logits,
                 top_k=ex.top_k,
-                return_topk_ids=capturing,
+                return_topk_ids=self._captures_routes,
             )
-            if capturing:
-                out, topk_ids = out
-                maybe_capture_routed_experts(ex, topk_ids)
+            if not self._captures_routes:
+                return out
+            out, topk_ids = out
+            maybe_capture_routed_experts(ex, topk_ids)
             return out
-        topk_weights, topk_ids = FusedMoE.select_experts(
-            hidden_states=hidden_states,
-            router_logits=logits,
-            use_grouped_topk=ex.use_grouped_topk,
-            top_k=ex.top_k,
-            renormalize=ex.renormalize,
-            topk_group=ex.topk_group,
-            num_expert_group=ex.num_expert_group,
-            custom_routing_function=ex.custom_routing_function,
-            scoring_func=ex.scoring_func,
-            e_score_correction_bias=ex.e_score_correction_bias,
-            fused_shared_experts_scoring_func=ex.shared_expert_scoring_func,
-            num_routing_experts=ex.global_num_experts,
-            num_fused_shared_experts=ex.num_fused_shared_experts,
-            routed_scaling_factor=ex.routed_scaling_factor,
+        topk_weights, topk_ids = ex.quant_method.select_experts(
+            ex, hidden_states, logits
         )
-        maybe_capture_routed_experts(ex, topk_ids)
         return moe_decode_single_token(hidden_states, topk_ids, topk_weights, *weights)
+
+    def _capture_single_token_routes(self) -> None:
+        """Called when `experts` is bound a routes view: from here the
+        in-kernel single-token step captures its ids. The model is not
+        Dynamo-traced. Ordering matters: the view is bound in
+        `ModelRunner.allocate_kv_cache`, which runs before `capture_cudagraph`,
+        so the graphs record the capturing branch. Bound after capture, replay
+        would run the plain one and leave this layer's rows at -1."""
+        self._captures_routes = True
 
 
 class Qwen4ExpLinearAttention(nn.Module):

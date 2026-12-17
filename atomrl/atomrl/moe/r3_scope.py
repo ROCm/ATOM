@@ -4,8 +4,9 @@
 
 """Production R3 is hard-assignment expert ids from a vLLM or ATOM rollout.
 
-``assert_supported_r3`` fail-closes any other rollout backend, an ATOM rollout
-off the Ray transport and ``replay_mode=distribution``.
+``assert_supported_r3`` fail-closes any other rollout backend and
+``replay_mode=distribution``; ``assert_r3_rollout_returns_routes`` an ATOM rollout
+that is not the Ray one.
 Do not import this from ``atomrl.moe`` inside ``atomrl.core.config`` — import
 this module directly so config load does not cycle through ``R3Manager``.
 """
@@ -16,7 +17,7 @@ from typing import Any
 
 # vLLM needs the MILES patch; ATOM returns them with enable_return_routed_experts.
 SUPPORTED_R3_GENERATION_BACKENDS = ("vllm", "atom")
-SUPPORTED_R3_ATOM_TRANSPORT = "ray_http"
+SUPPORTED_R3_ATOM_ROLLOUT = "ray_http"
 SUPPORTED_R3_REPLAY_MODE = "hard_assignment"
 
 
@@ -32,16 +33,21 @@ def _nested(obj: Any, *keys: str, default: Any = None) -> Any:
     return cur
 
 
-def r3_fields_from_config(config: Any) -> tuple[bool, str, str]:
-    """Return ``(enabled, replay_mode, generation_backend)`` from a config tree.
-
-    ``enabled`` is whether the job asks for the rollout's expert ids at all:
-    ``moe.r3.enabled`` or ``moe.r3.rollout_replay``.
-    """
-    enabled = bool(
-        _nested(config, "moe", "r3", "enabled", default=False)
-        or _nested(config, "moe", "r3", "rollout_replay", default=False)
+def r3_requested(r3: Any) -> bool:
+    """Whether the job asks for the rollout's expert ids at all: ``enabled`` (the
+    trainer-internal replay) or ``rollout_replay`` (Rollout Routing Replay) on
+    a ``moe.r3`` section, a dataclass or a dict. The one place this is decided;
+    every caller reads it here."""
+    return bool(
+        _nested(r3, "enabled", default=False)
+        or _nested(r3, "rollout_replay", default=False)
     )
+
+
+def r3_fields_from_config(config: Any) -> tuple[bool, str, str]:
+    """Return ``(requested, replay_mode, generation_backend)`` from a config
+    tree (``requested``: ``r3_requested`` of its ``moe.r3``)."""
+    requested = r3_requested(_nested(config, "moe", "r3"))
     replay_mode = str(
         _nested(
             config,
@@ -55,64 +61,48 @@ def r3_fields_from_config(config: Any) -> tuple[bool, str, str]:
     generation_backend = str(
         _nested(config, "policy", "generation_backend", default="") or ""
     )
-    return enabled, replay_mode, generation_backend
+    return requested, replay_mode, generation_backend
 
 
-def atom_transport_from_config(config: Any) -> str:
-    """``policy.generation.atom_cfg.transport`` from a config tree."""
-    return str(
-        _nested(config, "policy", "generation", "atom_cfg", "transport", default="")
-        or "fifo"
-    )
+def assert_supported_r3(*, replay_mode: str, generation_backend: str) -> None:
+    """Raise unless this requested R3 job is vLLM or ATOM hard-assignment.
 
-
-def assert_supported_r3(
-    *, replay_mode: str, generation_backend: str, atom_transport: str
-) -> None:
-    """Raise unless this enabled R3 job is vLLM or ATOM hard-assignment, and an
-    ATOM rollout runs on the Ray transport.
-
-    ``atom_transport`` is the transport the ATOM rollout runs on; it is read
-    only when ``generation_backend`` is ATOM. Call only when
-    ``moe.r3.enabled`` (or equivalent) is already true.
+    Only the backend and the replay mode: which rollout an ATOM job runs on is
+    the trainer's decision (``RLTrainer._rollout_kind``), checked by
+    ``assert_r3_rollout_returns_routes``. Call only when ``r3_requested``.
     """
     backend = (generation_backend or "").strip().lower()
     mode = (replay_mode or "").strip().lower()
     if backend not in SUPPORTED_R3_GENERATION_BACKENDS:
         raise RuntimeError(
-            "moe.r3.enabled=true requires policy.generation_backend in "
+            "moe.r3 requires policy.generation_backend in "
             f"{SUPPORTED_R3_GENERATION_BACKENDS}; got {generation_backend!r}."
-        )
-    # Exact match: the trainer picks the Ray rollout only on this exact value.
-    if backend == "atom" and atom_transport != SUPPORTED_R3_ATOM_TRANSPORT:
-        raise RuntimeError(
-            "moe.r3.enabled=true with an ATOM rollout requires "
-            f"policy.generation.atom_cfg.transport={SUPPORTED_R3_ATOM_TRANSPORT}; "
-            f"got {atom_transport!r}. Only the Ray ATOM rollout turns on "
-            "enable_return_routed_experts; the FIFO AtomEngine returns no routes."
         )
     if mode != SUPPORTED_R3_REPLAY_MODE:
         raise RuntimeError(
-            "moe.r3.enabled=true requires moe.r3.replay_mode=hard_assignment; "
+            "moe.r3 requires moe.r3.replay_mode=hard_assignment; "
             f"got {replay_mode!r}. Distribution replay is not supported yet "
             "(neither vLLM nor ATOM returns router logits)."
         )
 
 
 def assert_r3_rollout_returns_routes(
-    *, generation_backend: str, ray_controller: bool
+    *, generation_backend: str, rollout_kind: str
 ) -> None:
-    """Raise when an R3 job's ATOM rollout would run without the Ray controller.
+    """Raise when an R3 job's ATOM rollout is not the Ray ``ray_http`` one.
 
-    ``atom_cfg.transport`` is read only by the Ray controller's setup; without
-    the controller the trainer builds the FIFO AtomEngine whatever the
-    transport says, and that returns no routes. Call only when R3
-    (``enabled`` or ``rollout_replay``) is on.
+    Only that rollout turns on ``enable_return_routed_experts``; the FIFO
+    ``AtomEngine`` returns no routes. ``rollout_kind`` is ``RLTrainer``'s
+    (``fifo`` for the FIFO ``AtomEngine`` worker). Call only when
+    ``r3_requested``, and before any engine is built.
     """
-    if (generation_backend or "").strip().lower() == "atom" and not ray_controller:
+    if (generation_backend or "").strip().lower() == "atom" and (
+        rollout_kind != SUPPORTED_R3_ATOM_ROLLOUT
+    ):
         raise RuntimeError(
-            "moe.r3 with an ATOM rollout requires the Ray controller "
-            "(controller.ray.enabled, ATOMRL_USE_RAY_CONTROLLER=1 or "
-            "cluster.ray_address); without it the trainer builds the FIFO "
-            "AtomEngine, which returns no routed_experts."
+            "moe.r3 with an ATOM rollout requires the Ray rollout (the Ray "
+            "controller with policy.generation.atom_cfg.transport="
+            f"{SUPPORTED_R3_ATOM_ROLLOUT}); this run's rollout is "
+            f"{rollout_kind!r}, and the FIFO AtomEngine returns no "
+            "routed_experts."
         )

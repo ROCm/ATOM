@@ -973,15 +973,13 @@ class AtomRLConfig:
         # single source of truth in ``r3_scope`` (imported directly, not via
         # ``atomrl.moe``, to avoid cycling through ``R3Manager``). Runs on
         # ``OmegaConf.to_object`` too, so ``from_yaml`` needs no extra check.
-        if not (self.moe.r3.enabled or self.moe.r3.rollout_replay):
-            return
-        from atomrl.moe.r3_scope import assert_supported_r3
+        from atomrl.moe.r3_scope import assert_supported_r3, r3_requested
 
-        assert_supported_r3(
-            replay_mode=self.moe.r3.replay_mode,
-            generation_backend=self.policy.generation_backend,
-            atom_transport=self.policy.generation.atom_cfg.transport,
-        )
+        if r3_requested(self.moe.r3):
+            assert_supported_r3(
+                replay_mode=self.moe.r3.replay_mode,
+                generation_backend=self.policy.generation_backend,
+            )
 
     @classmethod
     def from_yaml(

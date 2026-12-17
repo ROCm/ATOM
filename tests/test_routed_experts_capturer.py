@@ -234,6 +234,7 @@ def test_geometry_reads_slots_through_a_wrapping_builder(supplies, monkeypatch):
     runner = mr.ModelRunner.__new__(mr.ModelRunner)
     runner.model = object()
     runner._return_routed_experts = True
+    runner._routed_experts_geo = None
     runner.hf_text_config = SimpleNamespace(num_hidden_layers=1)
     runner.attn_metadata_builder = Wrapper(
         SimpleNamespace(supplies_token_slots=supplies)
@@ -957,11 +958,6 @@ def test_qwen4_exp_single_token_moe_captures_its_routes(
     capturer = RoutedExpertsCapturer(num_slots=8, num_layers=2, top_k=2, device="cpu")
     kernel_ids = torch.tensor([[3, 1, 4]], dtype=torch.int32)
     selected_ids = torch.tensor([[2, 0, 4]], dtype=torch.int32)
-    monkeypatch.setattr(
-        q4.FusedMoE,
-        "select_experts",
-        staticmethod(lambda **kw: (torch.ones((1, 3)), selected_ids)),
-    )
 
     def kernel(x, topk_ids, *a, return_topk_ids=False, **kw):
         return (x, kernel_ids) if return_topk_ids else x
@@ -991,15 +987,21 @@ def test_qwen4_exp_single_token_moe_captures_its_routes(
     torch.nn.Module.__init__(block)
     block.experts = experts
     block.n_routed_experts = n - 1
+    block._routes_in_kernel = None
+    block._captures_routes = False
     experts.on_routes_bound = block._capture_single_token_routes
-    experts.quant_method = _quant_method()
+    # The out-of-kernel route's ids come from the layer's own select_experts,
+    # which a bind wraps to record them.
+    experts.quant_method = SimpleNamespace(
+        select_experts=lambda layer, x, logits: (torch.ones((1, 3)), selected_ids)
+    )
     if capturing:
         capturer.bind(experts, 1)
-    # Unbound, the block runs the class's method, with no capture in it.
-    assert ("_single_token_experts" in vars(block)) is capturing
+    assert block._captures_routes is capturing
     x = torch.zeros((1, 2))
     with _forward(torch.tensor([6])):
         assert block._single_token_experts(x, torch.zeros((1, n))) is x
+    assert block._routes_in_kernel is in_kernel_routing
     if capturing:
         ran = kernel_ids if in_kernel_routing else selected_ids
         assert capturer.buffer[6, 1].tolist() == ran[0, :2].tolist()

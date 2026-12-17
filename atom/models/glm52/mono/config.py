@@ -25,7 +25,6 @@ from atom.mono.plan.shard import Shard
 from atom.mono.runtime.deployment import (
     common_refusals,
     first_refusal,
-    routed_experts_refusal,
 )
 from atom.plugin.prepare import is_plugin_mode
 from atom.utils import envs
@@ -268,7 +267,6 @@ def config_refusal(atom_config) -> str | None:
     checks += common_refusals(
         atom_config, Dims, SUPPORTED_TP, refuse_tr_hybrid=False
     ) + [
-        routed_experts_refusal(atom_config),
         (geometry is not None, "native geometry"),
         (getattr(hf, "model_type", None) == "glm_moe_dsa", "model type"),
         (not atom_config.enable_dp_attention, "DP attention"),
