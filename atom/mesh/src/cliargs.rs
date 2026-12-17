@@ -3,8 +3,10 @@ use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use crate::{
     config::{
         AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigError, ConfigResult,
-        EncodeConfig, HealthCheckConfig, MetricsConfig, PolicyConfig, RetryConfig, RouterConfig,
-        RoutingMode, TokenizerCacheConfig,
+        EncodeConfig, HealthCheckConfig, LeastLoadOrder, MetricsConfig, PolicyConfig, RetryConfig,
+        RouterConfig, RoutingMode, SessionAffinityConfig, SessionParentMode, TokenizerCacheConfig,
+        DEFAULT_SESSION_AFFINITY_MAX_ENTRIES, DEFAULT_SESSION_AFFINITY_TTL_SECS,
+        DEFAULT_SESSION_ID_HEADERS,
     },
     core::ConnectionMode,
     observability::metrics::PrometheusConfig,
@@ -230,7 +232,7 @@ pub struct CliArgs {
     #[arg(
         long,
         default_value = "cache_aware",
-        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic"],
+        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "least_load"],
         help_heading = "Routing Policy"
     )]
     pub policy: String,
@@ -263,8 +265,8 @@ pub struct CliArgs {
     #[arg(long, default_value_t = 1.25, help_heading = "Routing Policy")]
     pub prefix_hash_load_factor: f64,
 
-    /// Tokens the agentic and dp_sticky (prefill) policies charge per in-flight
-    /// request; keep it equal to the engine's ATOM_DP_LB_REQ_EQUIV
+    /// Tokens the agentic, dp_sticky (prefill) and least_load (`tokens` order) policies
+    /// charge per in-flight request; keep it equal to the engine's ATOM_DP_LB_REQ_EQUIV
     #[arg(long, default_value_t = crate::policies::DEFAULT_REQUEST_TOKEN_EQUIVALENT, help_heading = "Routing Policy")]
     pub agentic_request_token_equivalent: u64,
 
@@ -282,11 +284,34 @@ pub struct CliArgs {
     #[arg(long, default_value_t = 0, help_heading = "Routing Policy")]
     pub dp_sticky_rebalance_slack: u64,
 
+    /// What least_load compares first: `tokens` (the prompt tokens charged to a
+    /// worker's decode plus the request-equivalent per in-flight request, the
+    /// engine's least_tokens) or `requests` (in-flight requests, then those tokens,
+    /// the engine's least_requests: the DP ranks of one decode engine step together)
+    #[arg(long, default_value_t = LeastLoadOrder::Tokens, help_heading = "Routing Policy")]
+    pub least_load_order: LeastLoadOrder,
+
     /// Enable data parallelism aware scheduling
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     pub dp_aware: bool,
 
-    /// Follow the KV cache events each worker reports at /kv_event_sources (ATOM),
+    /// With --dp-aware, the pools whose DP ranks the router addresses (comma-separated:
+    /// regular, prefill, decode, encode; default every pool). An engine of a pool left out
+    /// stays one worker and places requests on its own ranks (its --dp-load-balance):
+    /// with --kv-events, such an engine of several ranks has none of them followed (one worker
+    /// follows one rank; an engine of a single rank still is). idx2idx rank mapping needs
+    /// the prefill and the decode pool. On the vLLM backend, a prefill engine of several
+    /// ranks left out pairs as it does without --dp-aware: decode is given rank 0's engine id
+    #[arg(
+        long,
+        value_delimiter = ',',
+        requires = "dp_aware",
+        help_heading = "Routing Policy"
+    )]
+    pub dp_aware_pools: Vec<String>,
+
+    /// Follow the KV cache events each worker reports at /kv_event_sources (ATOM, vLLM;
+    /// an ATOM gRPC worker reports them in GetServerInfo),
     /// replaying missed batches from engines that keep them
     /// (ATOM_KV_EVENTS_REPLAY_ENDPOINT); /kv_events/sources shows every subscription
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
@@ -296,6 +321,41 @@ pub struct CliArgs {
     /// Store a worker offloads to; /kv_storage/sources shows every store and its pools
     #[arg(long, default_value_t = 9003, help_heading = "Routing Policy")]
     pub mooncake_admin_port: u16,
+
+    /// Headers checked in order for a session key. The first non-empty value wins.
+    /// `x-correlation-id` is not included: this router uses it as a per-request id.
+    /// An empty list turns session affinity off; `dp_sticky` then keys on `x-session-id`.
+    /// With gRPC workers these headers and parent groups are off.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_SESSION_ID_HEADERS.join(","),
+        help_heading = "Routing Policy"
+    )]
+    pub session_id_headers: String,
+
+    /// Idle seconds before a session binding can be placed again.
+    #[arg(long, default_value_t = DEFAULT_SESSION_AFFINITY_TTL_SECS, help_heading = "Routing Policy")]
+    pub session_affinity_ttl_secs: u64,
+
+    /// Most bindings each session table keeps. A background sweep, every 30 s
+    /// or the TTL if shorter, drops idle bindings and, past it, the least
+    /// recently used bindings down to 90% of it; between sweeps the table can
+    /// exceed it.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_SESSION_AFFINITY_MAX_ENTRIES,
+        help_heading = "Routing Policy"
+    )]
+    pub session_affinity_max_entries: usize,
+
+    /// `independent` binds each session alone. `group` shares a binding across one parent's children.
+    #[arg(
+        long,
+        default_value = "independent",
+        value_parser = ["independent", "group"],
+        help_heading = "Routing Policy"
+    )]
+    pub session_parent_mode: String,
 
     /// With --kv-storage-weight, how long a request waits for the stores its workers load
     /// from to say what they hold of the prompt, in milliseconds. Past it a store's lookup
@@ -321,7 +381,7 @@ pub struct CliArgs {
     /// Specific policy for prefill nodes in PD mode
     #[arg(
         long,
-        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic"],
+        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "least_load"],
         help_heading = "PD Disaggregation"
     )]
     pub prefill_policy: Option<String>,
@@ -329,7 +389,7 @@ pub struct CliArgs {
     /// Specific policy for decode nodes in PD mode
     #[arg(
         long,
-        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic"],
+        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "least_load"],
         help_heading = "PD Disaggregation"
     )]
     pub decode_policy: Option<String>,
@@ -384,7 +444,7 @@ pub struct CliArgs {
 
     /// Fraction of inference requests (0 to 1) that log their routing decisions
     /// at info level under target mesh::route; above 0, the x-mesh-route-trace
-    /// request header logs a single request regardless. HTTP routers only
+    /// request header logs a single request regardless. HTTP and gRPC routers
     #[arg(long, default_value_t = 0.0, value_parser = parse_fraction, help_heading = "Logging")]
     pub route_log_sample_rate: f64,
 
@@ -643,8 +703,38 @@ impl CliArgs {
                 eviction_interval_secs: self.eviction_interval,
                 max_tree_size: self.max_tree_size,
             },
+            "least_load" => PolicyConfig::LeastLoad {
+                request_token_equivalent: self.agentic_request_token_equivalent,
+                order: self.least_load_order,
+            },
             _ => PolicyConfig::RoundRobin,
         }
+    }
+
+    fn session_affinity_config(&self) -> ConfigResult<SessionAffinityConfig> {
+        let parent_mode = match self.session_parent_mode.as_str() {
+            "independent" => SessionParentMode::Independent,
+            "group" => SessionParentMode::Group,
+            other => {
+                return Err(ConfigError::InvalidValue {
+                    field: "session_parent_mode".to_string(),
+                    value: other.to_string(),
+                    reason: "expected independent or group".to_string(),
+                });
+            }
+        };
+        let session_id_headers = self
+            .session_id_headers
+            .split(',')
+            .map(|header| header.trim().to_ascii_lowercase())
+            .filter(|header| !header.is_empty())
+            .collect();
+        Ok(SessionAffinityConfig {
+            session_id_headers,
+            ttl_secs: self.session_affinity_ttl_secs,
+            max_entries: self.session_affinity_max_entries,
+            parent_mode,
+        })
     }
 
     fn validate_tls_args(&self) -> ConfigResult<()> {
@@ -690,6 +780,7 @@ impl CliArgs {
         };
 
         let policy = self.parse_policy(&self.policy);
+        let session_affinity = self.session_affinity_config()?;
         let atom_pd_rank_mapping_policy = self
             .atom_pd_rank_mapping_policy
             .parse::<AtomPdRankMappingPolicy>()
@@ -751,6 +842,7 @@ impl CliArgs {
             .atom_pd_rank_mapping_policy(atom_pd_rank_mapping_policy)
             .atom_pd_concurrent(self.atom_pd_concurrent)
             .policy(policy)
+            .session_affinity(session_affinity)
             .connection_mode(connection_mode)
             .host(&self.host)
             .port(self.port)
@@ -804,6 +896,7 @@ impl CliArgs {
             .maybe_reasoning_parser(self.reasoning_parser.as_ref())
             .maybe_tool_call_parser(self.tool_call_parser.as_ref())
             .dp_aware(self.dp_aware)
+            .dp_aware_pools(self.dp_aware_pools.clone())
             .kv_events(self.kv_events)
             .mooncake_admin_port(self.mooncake_admin_port)
             .kv_storage_deadline_ms(self.kv_storage_deadline_ms)
@@ -896,6 +989,60 @@ mod tests {
         for rate in ["-1", "2", "NaN"] {
             assert!(parse(rate).is_err(), "{rate} was accepted");
         }
+    }
+
+    #[test]
+    fn dp_aware_pools_name_pools_and_need_dp_aware() {
+        let parse = |args: &[&str]| {
+            CliArgs::try_parse_from(args).map(|args| args.to_router_config(Vec::new()))
+        };
+        let pools = |args: &[&str]| parse(args).unwrap().unwrap().dp_aware_pools;
+        assert!(parse(&["atomesh", "--dp-aware-pools", "prefill"]).is_err());
+        // An unknown pool name is the validator's to reject (one list of names).
+        assert!(
+            parse(&["atomesh", "--dp-aware", "--dp-aware-pools", "ranks"])
+                .unwrap()
+                .is_err()
+        );
+        assert!(pools(&["atomesh", "--dp-aware"]).is_empty());
+        assert!(CliArgs::default().dp_aware_pools.is_empty());
+        assert_eq!(
+            pools(&[
+                "atomesh",
+                "--dp-aware",
+                "--dp-aware-pools",
+                "prefill,encode"
+            ]),
+            ["prefill", "encode"]
+        );
+        // In P/D mode idx2idx maps a prefill rank to a decode rank: it needs both pools
+        // addressed. Regular mode pairs nothing and takes the policy as it is.
+        let idx2idx = |pd: bool, pools: &str| {
+            let mut args = vec![
+                "atomesh",
+                "--backend",
+                "atom",
+                "--dp-aware",
+                "--atom-pd-rank-mapping-policy",
+                "idx2idx",
+                "--dp-aware-pools",
+                pools,
+            ];
+            if pd {
+                args.extend(["--pd-disaggregation", "--decode", "http://d:8000"]);
+            }
+            let prefill = if pd {
+                vec![("http://p:8000".to_string(), None)]
+            } else {
+                Vec::new()
+            };
+            let args = CliArgs::try_parse_from(args).unwrap();
+            args.to_router_config(prefill)
+        };
+        assert!(idx2idx(true, "prefill").is_err());
+        assert!(idx2idx(true, "decode,encode").is_err());
+        assert!(idx2idx(true, "prefill,decode").is_ok());
+        assert!(idx2idx(false, "regular").is_ok());
     }
 
     #[test]
@@ -1107,6 +1254,61 @@ mod tests {
         ));
     }
 
+    /// The router config `atomesh launch <flags>` builds.
+    fn launch_config(flags: &[&str]) -> ConfigResult<RouterConfig> {
+        let cli = Cli::try_parse_from(
+            ["atomesh", "launch"]
+                .into_iter()
+                .chain(flags.iter().copied()),
+        )
+        .expect("flags should parse");
+        let args = match cli.command {
+            Some(Commands::Launch { args }) => args,
+            None => cli.router_args,
+        };
+        args.to_router_config(Vec::new())
+    }
+
+    #[test]
+    fn cli_session_affinity_flags_reach_router_config() {
+        let config = launch_config(&[
+            "--session-affinity-ttl-secs",
+            "14400",
+            "--session-parent-mode",
+            "group",
+            "--session-id-headers",
+            "x-session-affinity, X-Correlation-ID",
+        ])
+        .expect("router config");
+        let affinity = config.session_affinity;
+        assert_eq!(affinity.ttl_secs, 14400);
+        assert_eq!(affinity.parent_mode, SessionParentMode::Group);
+        assert_eq!(
+            affinity.session_id_headers,
+            ["x-session-affinity", "x-correlation-id"]
+        );
+
+        let off = launch_config(&["--session-id-headers", ""]).expect("router config");
+        assert_eq!(off.session_settings().keys, None);
+    }
+
+    #[test]
+    fn cli_rejects_zero_session_ttl_and_invalid_session_headers() {
+        for (flags, field) in [
+            (
+                ["--session-affinity-ttl-secs", "0"],
+                "session_affinity_ttl_secs",
+            ),
+            (
+                ["--session-id-headers", "x-session-id,x session"],
+                "session_id_headers",
+            ),
+        ] {
+            let error = launch_config(&flags).expect_err("the flag should be rejected");
+            assert!(error.to_string().contains(field), "{error}");
+        }
+    }
+
     #[test]
     fn cli_encode_urls_and_policy_reach_router_config() {
         let parse = |backend: &str| {
@@ -1206,6 +1408,39 @@ mod tests {
         let parsed = args.parse_policy(args.prefill_policy.as_deref().unwrap());
         assert_eq!(format!("{parsed:?}"), format!("{expected:?}"));
     }
+
+    #[test]
+    fn cli_gives_least_load_its_order() {
+        let flags = "atomesh --pd-disaggregation --decode-policy least_load";
+        let args = Cli::try_parse_from(flags.split_whitespace())
+            .expect("least_load is a decode policy")
+            .router_args;
+        let parsed = args.parse_policy(args.decode_policy.as_deref().unwrap());
+        assert!(matches!(
+            parsed,
+            PolicyConfig::LeastLoad {
+                order: LeastLoadOrder::Tokens,
+                ..
+            }
+        ));
+
+        let flags = format!("{flags} --least-load-order requests");
+        let args = Cli::try_parse_from(flags.split_whitespace())
+            .expect("requests is an order")
+            .router_args;
+        let parsed = args.parse_policy(args.decode_policy.as_deref().unwrap());
+        assert!(matches!(
+            parsed,
+            PolicyConfig::LeastLoad {
+                order: LeastLoadOrder::Requests,
+                ..
+            }
+        ));
+
+        let flags =
+            "atomesh --pd-disaggregation --decode-policy least_load --least-load-order rows";
+        assert!(Cli::try_parse_from(flags.split_whitespace()).is_err());
+    }
 }
 
 impl Default for CliArgs {
@@ -1229,8 +1464,14 @@ impl Default for CliArgs {
             agentic_request_token_equivalent: crate::policies::DEFAULT_REQUEST_TOKEN_EQUIVALENT,
             dp_sticky_rebalance_factor: None,
             dp_sticky_rebalance_slack: 0,
+            least_load_order: LeastLoadOrder::Tokens,
             dp_aware: false,
+            dp_aware_pools: Vec::new(),
             kv_events: false,
+            session_id_headers: DEFAULT_SESSION_ID_HEADERS.join(","),
+            session_affinity_ttl_secs: DEFAULT_SESSION_AFFINITY_TTL_SECS,
+            session_affinity_max_entries: DEFAULT_SESSION_AFFINITY_MAX_ENTRIES,
+            session_parent_mode: "independent".to_string(),
             mooncake_admin_port: 9003,
             kv_storage_deadline_ms: 3,
             kv_storage_weight: 0.0,

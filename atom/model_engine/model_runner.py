@@ -114,10 +114,11 @@ from atom.model_engine.token_logprobs import (
 )
 from atom.model_loader.weight_cache.client import (
     daemon_load_extra,
+    disk_drafter_refusal,
     load_drafter_from_cache,
     load_from_cache,
 )
-from atom.model_loader.weight_cache.export import has_post_load, run_post_load_hooks
+from atom.model_loader.weight_cache.export import post_load_refusal, run_post_load_hooks
 from atom.model_loader.weight_utils import params_on_meta
 from atom.model_ops.attentions.pool_layout.entry_arena import plan_regions
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import (
@@ -257,6 +258,43 @@ def _needs_id_sync(
     (``ids_agree``: every rank of the group holds the same ids). Shared by the
     PCP and TP broadcasts so the two conditions cannot drift."""
     return not ids_agree and (is_deferred_out or has_drafter)
+
+
+def _greedy_ids_agree(all_greedy: bool, spec_decode_metadata) -> bool:
+    """Whether an all-greedy step that sampled its logits already has the same
+    ids on every TP rank: each rank holds the logits bit for bit (the head
+    all-gathers its vocab shards) and the sampler takes their argmax with a
+    fixed tie rule. Not under PCP / SP, whose ranks' logits can differ by a
+    near-tie ULP."""
+    return (
+        bool(all_greedy)
+        and spec_decode_metadata is None
+        and not (pcp_is_enabled() or sp_is_enabled())
+    )
+
+
+def _tp_ids_need_broadcast(
+    *,
+    world_size: int,
+    is_deferred_out: bool,
+    has_drafter: bool,
+    served: bool,
+    verify_ids_agree: bool,
+    all_greedy: bool,
+    spec_decode_metadata,
+) -> bool:
+    """Whether postprocess broadcasts rank 0's sampled ids over the TP group:
+    the ids feed the next forward (`_needs_id_sync`) and the ranks do not
+    already hold the same ids. They do on an overridden step (``served``: its
+    broadcast would also wait for the work it queued after them), on a verify
+    head's step that says so (``VerifyHead.ids_agree``: picked over every
+    rank's vocab shard alike) and on an all-greedy step (`_greedy_ids_agree`)."""
+    ids_agree = (
+        served
+        or verify_ids_agree
+        or _greedy_ids_agree(all_greedy, spec_decode_metadata)
+    )
+    return world_size > 1 and _needs_id_sync(is_deferred_out, has_drafter, ids_agree)
 
 
 class TokenLocations(NamedTuple):
@@ -2537,9 +2575,12 @@ class ModelRunner:
             if torch.distributed.is_initialized()
             else ()
         )
-        free, available_for_kv_budget, free_for_kv, available_for_kv = agree_kv_budget(
-            free, available_for_kv_budget, connector_bytes, groups
+        free, available_for_kv_budget = agree_kv_budget(
+            free, available_for_kv_budget, groups
         )
+        # `free` is agreed above, so every rank raises here or none does.
+        free_for_kv = KVConnectorFactory.connector_headroom(free, connector_bytes)
+        available_for_kv = min(available_for_kv_budget, free_for_kv)
 
         torch.set_default_device(None)
 
@@ -4035,33 +4076,26 @@ class ModelRunner:
 
     def other_weights_refusal(self) -> str | None:
         """Why this rank could not go on once the weights it maps hold other
-        values (None: it could), the same on every rank of the launch: a
-        write in place leaves what is kept of the checkpoint or made of the
-        weights elsewhere (mono kernels' copies, an attention backend's own
-        tables, what a post-load hook made). Not asked of a drafter: the
-        daemon writes no other values for a launch that has one."""
+        values (None: it could), the same on every rank: mono kernels' copies,
+        a post-load hook not declared in place, a drafter it read from disk."""
         if envs.ATOM_MONO_ENABLE:
             return (
                 "mono kernels may serve, and keep copies of the weights "
                 "(ATOM_MONO_ENABLE=0 serves without them)"
             )
-        if self.attn_metadata_builder.keeps_checkpoint_state:
-            return (
-                "its attention backend keeps tables it read from the "
-                "checkpoint: a load leaves them"
-            )
-        if any(has_post_load(mod) for mod in self.model.modules()):
-            return (
-                "a module keeps what its post_load hook made of the weights: "
-                "a load leaves it"
-            )
-        return None
+        why = post_load_refusal(self.model)
+        if why is None and hasattr(self, "drafter"):
+            why = post_load_refusal(self.drafter.model)
+        return why or disk_drafter_refusal()
 
     def weights_changed(self) -> None:
         """A weight cache daemon wrote other values into the weights, the
-        experts where a load leaves them: EPLB, if on, starts again from that
-        placement (collective on the EP group)."""
+        drafter's too: EPLB, if on, starts again from a load's placement
+        (collective on the EP group, the last write), then post_load runs."""
         reset_eplb_placement()
+        run_post_load_hooks(self.model)
+        if hasattr(self, "drafter"):
+            run_post_load_hooks(self.drafter.model)
 
     def undo_weight_changes(self) -> list[str]:
         """A weight cache daemon's `restore`: undo what this rank's components
@@ -4306,18 +4340,15 @@ class ModelRunner:
             )
 
         # Drafter input must agree across TP ranks. Ids only: the spec status
-        # is deterministic on TP ranks' bit-identical inputs. An overridden
-        # step's ids are identical on every TP rank (and the broadcast would
-        # wait for the work it queued after them), and so are a verify head's
-        # that says so (``VerifyHead.ids_agree``: picked over every rank's
-        # vocab shard alike).
-        tp_ids_agree = self._served is not None or (
-            verified is not None and self.verify_head.ids_agree
-        )
-        if get_tp_group().world_size > 1 and _needs_id_sync(
-            self.tokenID_processor.is_deferred_out,
-            hasattr(self, "drafter"),
-            tp_ids_agree,
+        # is deterministic on TP ranks' bit-identical inputs.
+        if _tp_ids_need_broadcast(
+            world_size=get_tp_group().world_size,
+            is_deferred_out=self.tokenID_processor.is_deferred_out,
+            has_drafter=hasattr(self, "drafter"),
+            served=self._served is not None,
+            verify_ids_agree=verified is not None and self.verify_head.ids_agree,
+            all_greedy=all_greedy,
+            spec_decode_metadata=spec_decode_metadata,
         ):
             sampled_tokens = get_tp_group().broadcast(sampled_tokens, src=0)
 

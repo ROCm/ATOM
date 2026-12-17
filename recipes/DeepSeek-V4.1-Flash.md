@@ -7,7 +7,9 @@ scale planes. Its public `is_fused_norm_rope_attn_rope_cast_supported` query
 owns device, shape and RoPE support; ATOM additionally requires MXFP8 Q
 latents, eight-head output groups and a quantized `wo_a`. Other FP8 layers,
 including FP4PTPC and BF16 projection configurations, retain
-`mla_sparse_prefill_v41`. See the [execution details](../docs/deepseek_v41_performance.md#cache-format-and-attention-boundary).
+`mla_sparse_prefill_v41`; where AITER's MXFP8 sparse attention does not serve
+the device (gfx942 today), they attend with a BF16 query over the MXFP8
+planes, and the SGLang bridge refuses FP8 KV. See the [execution details](../docs/deepseek_v41_performance.md#cache-format-and-attention-boundary).
 With FP4 KV,
 `ATOM_DSV41_A8W4_ATTN=auto` (the default) uses native A8W4 on supported
 gfx950 configurations, as selected by AITER's V4.1 capability API. Setting

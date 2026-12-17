@@ -220,6 +220,11 @@ def compute_rollout_rejection_mask(
     token_k3 = torch.exp(log_ratio_safe) - 1.0 - log_ratio_safe
 
     response_mask_bool = response_mask.bool()
+    seq_valid = response_mask_bool.any(dim=-1)
+    if not seq_valid.any():
+        # Nothing to reject and no fraction defined; reporting 0 would pull
+        # down the ranks' average of a shard that has response tokens.
+        return response_mask, {}
     combined_mask = torch.ones_like(response_mask, dtype=log_ratio.dtype)
     metrics: dict[str, float] = {}
 
@@ -291,15 +296,8 @@ def compute_rollout_rejection_mask(
         combined_mask = combined_mask * token_keep_mask
 
         token_mf = _masked_mean(1.0 - token_keep_mask, response_mask).item()
-        seq_valid = response_mask.sum(dim=-1) > 0
-        seq_keep_tensor = (~((~token_keep_bool) & response_mask_bool)).all(dim=-1)
-        sv_f = seq_valid.float()
-        if sv_f.sum() > 0:
-            seq_mf = (
-                ((1.0 - seq_keep_tensor.float()) * sv_f).sum() / sv_f.sum()
-            ).item()
-        else:
-            seq_mf = 0.0
+        rejected = ((~token_keep_bool) & response_mask_bool).any(dim=-1)
+        seq_mf = _masked_mean(rejected.float(), seq_valid).item()
         metrics[f"rollout_rs_{opt}_masked_fraction"] = token_mf
         metrics[f"rollout_rs_{opt}_seq_masked_fraction"] = seq_mf
 
@@ -308,7 +306,9 @@ def compute_rollout_rejection_mask(
     ).item()
     final_keep = (combined_mask > 0.5) & response_mask_bool
     seq_has_masked = (~final_keep & response_mask_bool).any(dim=-1)
-    metrics["rollout_rs_seq_masked_fraction"] = seq_has_masked.float().mean().item()
+    metrics["rollout_rs_seq_masked_fraction"] = _masked_mean(
+        seq_has_masked.float(), seq_valid
+    ).item()
 
     modified = (response_mask * combined_mask).to(dtype=response_mask.dtype)
     return modified, metrics
@@ -338,6 +338,41 @@ def _seq_log_ratio(
     return lr_sum
 
 
+def rollout_is_weights(
+    log_ratio: Tensor,
+    response_mask: Tensor,
+    rollout_is: str = "token",
+    rollout_is_threshold: str | float = 2.0,
+    rollout_is_seq_reduction: str = "sum",
+) -> tuple[Tensor, Tensor]:
+    """Truncated importance-sampling weights ``exp(log_ratio)`` and the raw ones
+    before truncation, both masked; no metrics, so cheap enough to call per row."""
+    valid_levels = {"token", "sequence"}
+    if rollout_is not in valid_levels:
+        raise ValueError(
+            f"Invalid rollout_is: {rollout_is}. Must be one of {valid_levels}."
+        )
+
+    threshold_upper, threshold_lower = _parse_rollout_is_threshold(rollout_is_threshold)
+
+    if rollout_is == "token":
+        log_ratio_safe = torch.clamp(log_ratio, min=-SAFETY_BOUND, max=SAFETY_BOUND)
+        raw_weights = torch.exp(log_ratio_safe)
+    else:  # sequence
+        lr_sum = _seq_log_ratio(log_ratio, response_mask, rollout_is_seq_reduction)
+        lr_sum_safe = torch.clamp(lr_sum, min=-SAFETY_BOUND, max=SAFETY_BOUND)
+        raw_weights = torch.exp(lr_sum_safe).expand_as(log_ratio)
+
+    raw_weights = raw_weights * response_mask
+
+    if threshold_lower is None:
+        is_weights = raw_weights.clamp(max=threshold_upper)
+    else:
+        kept = (raw_weights >= threshold_lower) & (raw_weights <= threshold_upper)
+        is_weights = torch.where(kept, raw_weights, torch.zeros_like(raw_weights))
+    return is_weights, raw_weights
+
+
 def compute_rollout_correction_weights(
     log_ratio: Tensor,
     response_mask: Tensor,
@@ -350,35 +385,27 @@ def compute_rollout_correction_weights(
 
     Returns (is_weights [B, T], metrics).
     """
-    valid_levels = {"token", "sequence"}
-    if rollout_is not in valid_levels:
-        raise ValueError(
-            f"Invalid rollout_is: {rollout_is}. Must be one of {valid_levels}."
-        )
-
     threshold_upper, threshold_lower = _parse_rollout_is_threshold(rollout_is_threshold)
-    use_icepop = threshold_lower is not None
+    is_weights, raw_weights = rollout_is_weights(
+        log_ratio,
+        response_mask,
+        rollout_is,
+        rollout_is_threshold,
+        rollout_is_seq_reduction,
+    )
 
-    if rollout_is == "token":
-        log_ratio_safe = torch.clamp(log_ratio, min=-SAFETY_BOUND, max=SAFETY_BOUND)
-        raw_weights = torch.exp(log_ratio_safe)
-    else:  # sequence
-        lr_sum = _seq_log_ratio(log_ratio, response_mask, rollout_is_seq_reduction)
-        lr_sum_safe = torch.clamp(lr_sum, min=-SAFETY_BOUND, max=SAFETY_BOUND)
-        raw_weights = torch.exp(lr_sum_safe).expand_as(log_ratio)
-
-    raw_weights = raw_weights * response_mask
-
-    if not use_icepop:
-        is_weights = raw_weights.clamp(max=threshold_upper)
-    else:
-        kept = (raw_weights >= threshold_lower) & (raw_weights <= threshold_upper)
-        is_weights = torch.where(kept, raw_weights, torch.zeros_like(raw_weights))
+    # A shard can hold no response token (every response empty or masked).
+    # Neither the weight extrema nor the effective sample size is defined then.
+    mask_count = response_mask.sum(dtype=torch.float64).item()
+    if mask_count == 0:
+        return torch.zeros_like(is_weights), {}
 
     # Metrics
     metrics: dict[str, float] = {}
     mask_bool = response_mask.bool()
-    metrics["rollout_is_mean"] = _masked_mean(is_weights, response_mask).item()
+    # A response with no valid tokens contributes no sequence observation.
+    # Keep real responses even when IcePop rejects all their weights.
+    valid_rows = mask_bool.any(dim=-1)
 
     if rollout_is == "token":
         above = raw_weights > threshold_upper
@@ -400,15 +427,18 @@ def compute_rollout_correction_weights(
         )
     else:
         lr_sum_raw = _seq_log_ratio(log_ratio, response_mask, rollout_is_seq_reduction)
+        lr_sum_raw = lr_sum_raw[valid_rows]
         log_th_upper = torch.log(torch.tensor(threshold_upper, device=log_ratio.device))
         th_lower_eff = (
             threshold_lower if threshold_lower is not None else 1.0 / threshold_upper
         )
         log_th_lower = torch.log(torch.tensor(th_lower_eff, device=log_ratio.device))
         metrics["rollout_is_max"] = torch.exp(
-            torch.clamp(lr_sum_raw.max(), max=SAFETY_BOUND)
+            torch.clamp(lr_sum_raw.max(), min=-SAFETY_BOUND, max=SAFETY_BOUND)
         ).item()
-        metrics["rollout_is_min"] = torch.exp(lr_sum_raw.min()).item()
+        metrics["rollout_is_min"] = torch.exp(
+            torch.clamp(lr_sum_raw.min(), min=-SAFETY_BOUND, max=SAFETY_BOUND)
+        ).item()
         metrics["rollout_is_ratio_fraction_high"] = (
             (lr_sum_raw > log_th_upper).float().mean().item()
         )
@@ -416,27 +446,22 @@ def compute_rollout_correction_weights(
             (lr_sum_raw < log_th_lower).float().mean().item()
         )
 
-    # Std
-    mask_count = response_mask.sum()
-    if mask_count > 1:
-        w_clamped = is_weights.clamp(min=0.0, max=threshold_upper)
-        m_c = _masked_mean(w_clamped, response_mask)
-        var = _masked_mean(w_clamped.square(), response_mask) - m_c.square()
-        metrics["rollout_is_std"] = torch.sqrt(torch.clamp(var, min=0.0)).item()
-    else:
-        metrics["rollout_is_std"] = 0.0
-
-    # ESS
-    w_ess = is_weights.clamp(min=0.0, max=threshold_upper)
-    m_ess = _masked_mean(w_ess, response_mask)
-    w_norm = w_ess / (m_ess + 1e-8)
-    metrics["rollout_is_eff_sample_size"] = (
-        1.0 / _masked_mean(w_norm.square(), response_mask).item()
-    )
+    # Rejected tokens still count towards the population. They contribute
+    # zero weight, unlike padding which contributes neither weight nor count.
+    weights = is_weights.detach().double()
+    total = _masked_sum(weights, response_mask).item()
+    squares = _masked_sum(weights.square(), response_mask).item()
+    mean = total / mask_count
+    metrics["rollout_is_mean"] = mean
+    metrics["rollout_is_std"] = max(0.0, squares / mask_count - mean**2) ** 0.5
+    if squares > 0:
+        metrics["rollout_is_eff_sample_size"] = min(
+            1.0, total**2 / (mask_count * squares)
+        )
 
     # Sequence-level metrics
     if is_weights.dim() > 1:
-        seq_mean_w = _masked_mean(is_weights, response_mask, axis=-1)
+        seq_mean_w = _masked_mean(weights, response_mask, axis=-1)[valid_rows]
         metrics["rollout_is_seq_mean"] = seq_mean_w.mean().item()
         metrics["rollout_is_seq_std"] = (
             seq_mean_w.std().item() if seq_mean_w.numel() > 1 else 0.0
@@ -444,7 +469,7 @@ def compute_rollout_correction_weights(
         metrics["rollout_is_seq_max"] = seq_mean_w.max().item()
         metrics["rollout_is_seq_min"] = seq_mean_w.min().item()
         metrics["rollout_is_seq_max_deviation"] = (seq_mean_w - 1.0).abs().max().item()
-        raw_seq_mean = _masked_mean(raw_weights, response_mask, axis=-1)
+        raw_seq_mean = _masked_mean(raw_weights, response_mask, axis=-1)[valid_rows]
         metrics["rollout_is_seq_fraction_high"] = (
             (raw_seq_mean > threshold_upper).float().mean().item()
         )
@@ -455,7 +480,7 @@ def compute_rollout_correction_weights(
             (raw_seq_mean < th_lower_eff2).float().mean().item()
         )
 
-    if use_icepop:
+    if threshold_lower is not None:
         oob = (raw_weights < threshold_lower) | (raw_weights > threshold_upper)
         metrics["rollout_is_oob_ratio"] = _masked_mean(
             oob.float(), response_mask
@@ -494,7 +519,13 @@ def compute_offpolicy_metrics(
     """Compute off-policy diagnostics: KL, PPL, chi-squared divergence."""
     metrics: dict[str, Any] = {}
 
-    mean_lp_train = _masked_mean(old_log_prob, response_mask, axis=-1)
+    # Empty rows have no likelihood or sequence ratio, and a shard without a
+    # response token defines none of these metrics.
+    valid_rows = response_mask.bool().any(dim=-1)
+    if not valid_rows.any():
+        return {}
+
+    mean_lp_train = _masked_mean(old_log_prob, response_mask, axis=-1)[valid_rows]
     training_ppl = torch.exp(-mean_lp_train).mean()
     metrics["training_ppl"] = training_ppl.detach().item()
     metrics["training_log_ppl"] = (-mean_lp_train).mean().detach().item()
@@ -508,7 +539,9 @@ def compute_offpolicy_metrics(
         k3 = torch.exp(log_ratio) - log_ratio - 1
         metrics["k3_kl"] = _masked_mean(k3, response_mask).detach().item()
 
-        mean_lp_rollout = _masked_mean(rollout_log_prob, response_mask, axis=-1)
+        mean_lp_rollout = _masked_mean(rollout_log_prob, response_mask, axis=-1)[
+            valid_rows
+        ]
         metrics["rollout_ppl"] = torch.exp(-mean_lp_rollout).mean().detach().item()
         metrics["rollout_log_ppl"] = (-mean_lp_rollout).mean().detach().item()
 
@@ -524,7 +557,7 @@ def compute_offpolicy_metrics(
         chi2_tok = _masked_mean(rho.square(), response_mask) - 1.0
         metrics["chi2_token"] = chi2_tok.detach().item()
 
-        lr_sum = _masked_sum(log_ratio, response_mask, axis=-1)
+        lr_sum = _masked_sum(log_ratio, response_mask, axis=-1)[valid_rows]
         lr_sum_safe = torch.clamp(lr_sum, min=-SAFETY_BOUND, max=SAFETY_BOUND)
         rho_sq_seq = torch.exp(2.0 * lr_sum_safe)
         chi2_seq = rho_sq_seq.mean() - 1.0
@@ -625,6 +658,27 @@ def _resolve_rollout_correction_config(config: Any) -> RolloutCorrectionConfig:
     raise TypeError(f"Expected RolloutCorrectionConfig, got {type(config)!r}")
 
 
+def fill_unreported_log_probs(
+    rollout_lp: Tensor, own_lp: Tensor, mask: Tensor
+) -> tuple[Tensor, Tensor]:
+    """Take ``own_lp`` at the response positions the engine never reported.
+
+    ``rollout_log_probs`` is zero-initialised and then filled per reported
+    token, so an exact 0.0 inside the response mask is ambiguous: either the
+    engine never reported that position, or the token was so certain that
+    log p underflowed to 0. Reading an unreported position literally means
+    probability 1, the largest value possible, which skews the IS ratio;
+    substituting the trainer's own value makes the ratio 1. For a genuinely
+    saturated token ``own_lp`` is ~0 there too, so the substitution costs
+    nothing.
+
+    Returns:
+        The filled log-probs and the mask of the positions filled.
+    """
+    unreported = (rollout_lp == 0.0) & (mask > 0)
+    return torch.where(unreported, own_lp, rollout_lp), unreported
+
+
 def _clean_batch_logprobs(
     batch: DataProto,
 ) -> tuple[Tensor, Tensor, Tensor, str]:
@@ -654,19 +708,20 @@ def _clean_batch_logprobs(
         mask[..., :width],
     )
 
-    # ``rollout_log_probs`` is zero-initialised and then filled per reported
-    # token, so an exact 0.0 inside the response mask is ambiguous: either the
-    # engine never reported that position, or the token was so certain that
-    # log p underflowed to 0. Reading an unreported position literally means
-    # probability 1, the largest value possible, which saturates the IS ratio;
-    # substituting the trainer's own value makes the ratio 1. For a genuinely
-    # saturated token ``old_log_probs`` is ~0 there too, so the substitution
-    # costs nothing. The logged mean tells the two apart.
-    unreported = (roll_w == 0.0) & (mask_w > 0)
+    # The logged mean tells a reporting gap from a certain token.
+    #
+    # A score-centering head settles it: ``_attach_score_centering_head`` refuses a
+    # batch with any response position the sampler did not report, so with a head
+    # every 0.0 is real, and SC reads it as q_y next to that head -- substituting it
+    # would move SC's IS weight off the sampler's value.
+    if "rollout_topk_logprobs" in batch.tensors:
+        filled, unreported = roll_w, torch.zeros_like(mask_w, dtype=torch.bool)
+    else:
+        filled, unreported = fill_unreported_log_probs(roll_w, old_w, mask_w)
     n_unreported = int(unreported.sum())
     if n_unreported:
         subst_mean = float(old_w[unreported].mean())
-        roll_w = torch.where(unreported, old_w, roll_w)
+        roll_w = filled
         patched = rollout_lp.clone()
         patched[..., :width] = roll_w
         batch.tensors["rollout_log_probs"] = patched

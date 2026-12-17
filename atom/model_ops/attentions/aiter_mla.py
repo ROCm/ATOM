@@ -610,6 +610,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         )
         self.index_n_heads = hf_config.index_n_heads if self.is_sparse else 0
         self.index_logits_workspace: LogitsWorkspace | None = None
+        self.index_prefill_logits_workspace: LogitsWorkspace | None = None
         self.index_prefill_key_workspace: ConcatKeyWorkspace | None = None
         self._fp4_launches = Fp4LaunchStorages(
             self.device, self.max_num_batched_tokens, self.max_bs
@@ -1018,7 +1019,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         if self.is_sparse:
             sfc = config.compilation_config.static_forward_context
             # One logits plane for every indexer layer, allocated before the memory
-            # profile: decode rows (not DCP's) are cut to it, FP8 prefill rows packed.
+            # profile, the larger of the decode and prefill planes: decode rows
+            # (not DCP's) are cut to it, FP8 prefill rows packed.
             capacity = 0
             if self._publishes_decode_index_rows():
                 capacity = plane_capacity(
@@ -1026,12 +1028,22 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 )
             if self._concat_prefill_scored():
                 capacity = max(capacity, self._alloc_prefill_concat())
-            if capacity:
-                self.index_logits_workspace = LogitsWorkspace(capacity, self.device)
+            # FP4 prefill rows are cut to the whole plane, decode rows to its
+            # first `capacity` elements: their bands, and the mono indexer's
+            # ILOG sized off them, stay a decode plane's.
+            fp4_prefill = self._fp4_prefill_plane_capacity()
+            if max(capacity, fp4_prefill):
+                plane = LogitsWorkspace(max(capacity, fp4_prefill), self.device)
                 logger.info(
                     "Sparse indexer logits workspace: %.2f GiB",
-                    self.index_logits_workspace.nbytes / (1 << 30),
+                    plane.nbytes / (1 << 30),
                 )
+                self.index_logits_workspace = plane
+                if fp4_prefill:
+                    self.index_prefill_logits_workspace = plane
+                    self.index_logits_workspace = LogitsWorkspace.over(
+                        plane.packed_logits()[:capacity]
+                    )
             for module in sfc.values():
                 impl = getattr(module, "impl", None)
                 # The indexer writes all three; an attention impl holds the
@@ -1748,9 +1760,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     def _supports_dcp_index_staging(self) -> bool:
         """Whether producer index pages can be gathered into DCP consumer pages.
 
-        The gather reconstructs scheduler-block MFMA tiles from token-granular
-        physical pages. Hybrid KDA builders whose index cache is already
-        scheduler-block indexed (and may compress tokens) override this.
+        The gather rebuilds MFMA tiles from scheduler-block index pages; the Kimi
+        builders opt out when their index is pooled (one key per `index_kpool` tokens).
         """
         return True
 
@@ -3251,6 +3262,22 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         )
         return plane_capacity(rows, int(aligned_spans(config.max_model_len)))
 
+    def _fp4_prefill_plane_capacity(self) -> int:
+        """fp32 elements of the logits plane the FP4 prefill bands against, 0
+        for none: a step's rows (a PCP rank's) at the model length, within the
+        budget.
+        Not a pooled indexer's, which scores its prefill as concat rows, nor
+        DCP's, whose ranks score their share in bands of the budget alone.
+        Sized at the raw model length, not ``aligned_spans`` as the FP8 plane
+        is: a band holds capacity // width rows, so near the full model length
+        a step can at worst take one more band."""
+        if not (
+            self._indexer_fp4 and self.index_kpool == 1 and self.dcp_world_size == 1
+        ):
+            return 0
+        rows = cdiv(self.max_num_batched_tokens, get_pcp_world_size())
+        return plane_capacity(rows, self.model_runner.config.max_model_len)
+
     def _plan_concat_passes(self, bs, row_ends, pcp_split, has_cached, group, prefix):
         """The FP8 prefill's passes over the ``prefix`` set's requests (under PCP
         this rank's rows) and its rows' packed offsets, on the host."""
@@ -3525,7 +3552,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         return fp4_rows(
             ends,
             width,
-            self.index_logits_workspace,
+            self.index_prefill_logits_workspace,
             Fp4MqaRaggedMetadata(cu_seqlens_q, max_seqlen_q, tables),
             heads=self.index_n_heads,
             page_size=self.model_runner.block_size,
