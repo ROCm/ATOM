@@ -95,6 +95,18 @@ jobs:
       SOURCE_RUN_ID: ${{ inputs.source_run_id }}
       PUBLISH: ${{ inputs.publish }}
     steps:
+      - name: Authorize manual run
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.triggering_actor }}
+        run: |
+          allowed="$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${ACTOR}/permission" \
+            --jq '.user.permissions.admin or .user.permissions.maintain')"
+          if [ "${allowed}" != "true" ]; then
+            echo "::error::A manual run of ${GITHUB_WORKFLOW} needs the maintain or admin role; ${ACTOR} has neither. Ask a maintainer to trigger it."
+            exit 1
+          fi
       - name: Check inputs
         run: |
           set -euo pipefail
@@ -238,6 +250,40 @@ jobs:
               cd /tmp
               python /validate_rocm_torch210_wheel.py
               python /validate_lmcache_wheel_for_atom.py --expected-version "${VERSION}"
+            '
+
+      # ATOM allocates every offload object as one opaque EC_TD (1, nbytes) record
+      # (atom/kv_transfer/offload/metadata.py), and relies on this wheel counting
+      # and freeing it as one; its LMCache config and cache-policy tests run here
+      # too, since no other lane installs LMCache. A second container keeps the
+      # check above free of ATOM. The lifecycle test backs the pinned arena with
+      # ordinary memory: no GPU needed.
+      - name: Check ATOM's LMCache record contract
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONPATH=/atom-src -e LMCACHE_TRACK_USAGE=false \
+            -v "${PWD}/lmcache-src/dist_rocm_torch210:/wheel:ro" \
+            -v "${PWD}/atom-src:/atom-src:ro" \
+            --entrypoint bash "${ROCM_PYTORCH_IMAGE}" -lc '
+              set -euo pipefail
+              python -m pip uninstall -y lmcache
+              python -m pip install \
+                aiohttp "numpy<=2.2.6" cachetools msgspec numba \
+                "prometheus-client>=0.18.0,<=0.24.1" psutil py-cpuinfo pyyaml \
+                "pyzmq>=25.0.0" requests sortedcontainers
+              python -m pip install --no-deps --force-reinstall /wheel/*.whl
+              # The engine imports aiofile and cryptography, which the set above
+              # leaves out; the ATOM modules under test import transformers (the
+              # pyproject.toml pin) and xxhash.
+              python -m pip install aiofile cryptography pytest "transformers==5.16.1" xxhash
+              # The test modules skip without LMCache: fail here instead.
+              python -c "import lmcache"
+              cd /atom-src
+              # tests/conftest.py imports the engine, which these tests do not use.
+              python -m pytest -q -rs -p no:cacheprovider --noconftest \
+                tests/test_lmcache_raw_bytes_lifecycle.py \
+                tests/test_offload_cache_policy.py
             '
 
       - name: Upload wheel as workflow artifact

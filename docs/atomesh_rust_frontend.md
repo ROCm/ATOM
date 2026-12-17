@@ -81,7 +81,8 @@ the bottleneck.
   refuse. These are copies of the OpenAI server's admission for now; a later
   PR moves that admission out of FastAPI so the OpenAI routes, the gRPC
   servicer (#3673) and `TokenBridge` call one implementation.
-* **Output read as the OpenAI server reads it** (`pipeline::AtomOutput`).
+* **Output read as the OpenAI server reads it** (`ModelProfile::bridge`, its
+  `ReplyDialect`).
   Stop strings go to the engine, which ends the output where their ids
   match; like the OpenAI server, the text is not cut at them again. The
   model's end-of-sequence ids are left out of the text (the tiktoken

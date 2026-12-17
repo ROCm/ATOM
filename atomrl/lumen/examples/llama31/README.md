@@ -73,6 +73,25 @@ cast-transpose, fused SwiGLU/norm quant, transpose cache, weight-quant-once,
 etc.) plus `--linear-fp8 --fp8-format hybrid --linear-fp8-scaling delayed`.
 BF16 keeps only the precision-agnostic fusions (SwiGLU, residual-norm).
 
+## DeepSpeed ZeRO
+
+The LLaMA 3.1 entry point shares the validated DeepSpeed contract with the
+LLaMA2 example. Install pinned DeepSpeed with `--no-deps` as documented in the
+LLaMA2 example, then launch it directly:
+
+```bash
+torchrun --standalone --nproc_per_node=8 \
+    atomrl/lumen/examples/llama31/pretrain_llama31_deepspeed.py \
+    --tokenizer-name-or-path /models/NousResearch/Meta-Llama-3.1-8B \
+    --train-data-path /data/train.jsonl \
+    --zero-stage 2 \
+    --micro-batch-size 2 \
+    --gradient-accumulation-steps 8
+```
+
+ZeRO-1/2 accept BF16 or Lumen FP8 compute. ZeRO-3 is currently BF16-only;
+offload and DeepSpeed-native FP8 fail closed.
+
 ### Model config
 
 32 layers · hidden 4096 · FFN 14336 · 32 heads · GQA 8 KV groups · RoPE base 5e5 · RMSNorm · SwiGLU.

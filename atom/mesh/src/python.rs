@@ -128,6 +128,7 @@ pub fn parse_from(py: Python<'_>, args: Vec<String>) -> PyResult<Py<PyDict>> {
         None => cli.router_args,
     };
     let server_config = build_server_config(&cli_args, prefill_urls.clone())?;
+    let encode_urls = cli_args.encode.clone();
 
     let parsed = PyDict::new(py);
     let cli_args_dict = PyDict::new(py);
@@ -143,6 +144,10 @@ pub fn parse_from(py: Python<'_>, args: Vec<String>) -> PyResult<Py<PyDict>> {
     cli_args_dict.set_item("max_tree_size", cli_args.max_tree_size)?;
     cli_args_dict.set_item("prefix_token_count", cli_args.prefix_token_count)?;
     cli_args_dict.set_item("prefix_hash_load_factor", cli_args.prefix_hash_load_factor)?;
+    cli_args_dict.set_item(
+        "agentic_request_token_equivalent",
+        cli_args.agentic_request_token_equivalent,
+    )?;
     cli_args_dict.set_item("dp_aware", cli_args.dp_aware)?;
     cli_args_dict.set_item("pd_disaggregation", cli_args.pd_disaggregation)?;
     cli_args_dict.set_item("decode", cli_args.decode)?;
@@ -240,11 +245,14 @@ pub fn parse_from(py: Python<'_>, args: Vec<String>) -> PyResult<Py<PyDict>> {
     cli_args_dict.set_item("reasoning_parser", cli_args.reasoning_parser)?;
     cli_args_dict.set_item("tool_call_parser", cli_args.tool_call_parser)?;
     cli_args_dict.set_item("backend", cli_args.backend.to_string())?;
+    cli_args_dict.set_item("vllm_kv_connector", cli_args.vllm_kv_connector)?;
+    cli_args_dict.set_item("vllm_moriio_peers", cli_args.vllm_moriio_peers)?;
     cli_args_dict.set_item("api_key", cli_args.api_key)?;
 
     parsed.set_item("cli_args", cli_args_dict)?;
     parsed.set_item("prefill_urls", prefill_urls)?;
     parsed.set_item("decode_urls", decode_urls)?;
+    parsed.set_item("encode_urls", encode_urls)?;
     parsed.set_item("server_config", Py::new(py, server_config)?)?;
     Ok(parsed.unbind())
 }

@@ -1,4 +1,13 @@
-# Copyright 2025 The AtomRL Authors.
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2024 Bytedance Ltd. and/or its affiliates
+# Copyright 2022 The HuggingFace Team. All rights reserved.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+#
+# Modified by Advanced Micro Devices, Inc.
+# Source: https://github.com/verl-project/verl/blob/8357f1e0a7ce4c06dc970c2c637d49b33815f5cc/verl/trainer/ppo/core_algos.py
+# Source: https://github.com/verl-project/verl/blob/ca439aa5afcfe913c075570a9cb3f0f83730904d/verl/trainer/ppo/ray_trainer.py
+
 # Derived from verl (verl-project/verl):
 #   verl/trainer/ppo/core_algos.py L153-212 (AdaptiveKLController, FixedKLController, get_kl_controller)
 #   verl/trainer/ppo/core_algos.py L2126-2189 (kl_penalty, kl_penalty_forward)
@@ -164,23 +173,30 @@ def apply_kl_penalty(
         if mask_for_scatter is None:
             mask_for_scatter = response_mask
         token_rewards = _scalar_rewards_to_token_rewards(rewards, mask_for_scatter)
+        # A response with no accepted token has nowhere to carry its score.
+        batch.tensors["sequence_scores"] = rewards.to(dtype=torch.float32)
     else:
         token_rewards = rewards.to(dtype=torch.float32)
 
     token_level_rewards = token_rewards - beta * kld
 
-    current_kl = masked_mean(kld, mask=response_mask_f, axis=-1)
-    current_kl = torch.mean(current_kl, dim=0).item()
-
-    batch_size = old_log_probs.shape[0]
-    kl_ctrl.update(current_kl=current_kl, n_steps=batch_size)
+    # Average over the responses that kept a token: one that rejection
+    # emptied has no KL, and counting it as 0 would understate the KL.
+    total, kept = torch.stack(
+        [
+            masked_mean(kld, mask=response_mask_f, axis=-1).sum(),
+            (response_mask_f.sum(-1) > 0).sum().to(kld.dtype),
+        ]
+    ).tolist()
 
     batch.tensors["rewards"] = token_level_rewards
     batch.tensors["token_level_scores"] = token_rewards
     batch.meta["kl_penalty_applied"] = True
 
-    metrics = {
-        "actor/reward_kl_penalty": current_kl,
-        "actor/reward_kl_penalty_coeff": beta,
-    }
+    metrics = {"actor/reward_kl_penalty_coeff": beta}
+    # With every response rejected there is no KL to steer by or to report.
+    if kept:
+        current_kl = total / kept
+        kl_ctrl.update(current_kl=current_kl, n_steps=old_log_probs.shape[0])
+        metrics["actor/reward_kl_penalty"] = current_kl
     return batch, metrics

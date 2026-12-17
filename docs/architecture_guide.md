@@ -152,7 +152,8 @@ is specific to one model, and a model that uses neither runs exactly as before.
   `prepare_model`): `tokenIDProcessor.prepare_input_ids` then builds the step
   from zero rejected / bonus counts and the runner takes the status
   (`take_deferred_spec_status`) right after the target's launch, where
-  `postprocess` needs it.
+  `postprocess` needs it. A prefill defers it the same way: it carries no
+  request over, so nothing before its launch reads the status.
 
 DeepSeek-V4.1's metadata builder also takes a model's decode round
 (`atom/model_engine/model_hooks.py`, `DecodeRound`, handed over by the model's
@@ -221,7 +222,12 @@ ATOM uses a multi-process design with ZMQ sockets for inter-process communicatio
 | Input | `ROUTER` (CoreManager) / `DEALER` (EngineCore) | CoreManager → EngineCore | Send requests and control commands |
 | Control | `ROUTER` (CoreManager) / `DEALER` (EngineCore) | CoreManager → EngineCore | Serialized utility and collective-RPC commands |
 | Output | `PUSH` (EngineCore) / `PULL` (CoreManager) | EngineCore → CoreManager | Return finished sequences and stream outputs |
+| Worker forward output | `PUSH` (TP rank 0) / `PULL` (AsyncIOProcManager) | ModelRunner → AsyncIOProcManager | Rank 0's forward results |
+| Worker KV output | one `PUSH` / `PULL` pair per TP rank | ModelRunner → AsyncIOProcManager | Each rank's KV completion answer |
 | Worker RPC output | one `PUSH` / `PULL` pair per TP rank | ModelRunner → AsyncIOProcManager | One correlated collective-RPC reply per worker |
+| KV progress doorbell | one `PULL` per engine, one `PUSH` per worker | offload load pool → EngineCore | Only on an engine that runs step hooks (`EngineCore.runs_step_hooks`; not the P/D or PP cores) where `progress_doorbell.enabled` (`ATOM_OFFLOAD_LOAD_EVENT_WAIT` and an offload tier that loads early): bound before its workers start and stopped by its `exit` (`progress_doorbell.serve`); a worker connects only to the address it is handed (`progress_doorbell.connect`) |
+
+A worker sends on its three output channels from its main thread (`PushSender`, no lock): a handoff to a sender thread waits for the GIL the main thread holds, measured at up to a switch interval (5 ms) on rank 0's forward results.
 
 **Process hierarchy:**
 
@@ -260,9 +266,24 @@ memory release/resume, its profiler, KV allocation, graph capture, dummy
 forwards -- has EngineCore state around it that a direct call would bypass.
 Pipeline-parallel and prefill/decode-disaggregated engines are also rejected
 because their engine processes are not one-to-one DP ranks.
-RPC targets must not perform cross-DP collectives: each EngineCore dequeues
-control work independently, so another DP engine may already be waiting in the
-busy loop's state all-reduce.
+RPC targets (`collective_rpc`) must not perform cross-DP collectives: each EngineCore dequeues
+control work independently, so another DP engine may already be waiting in the busy loop's state
+all-reduce. A command that has to (one that runs the model's collectives across the DP engines, such
+as a CUDA graph recapture) is a utility command sent with `dp_sync=True`
+(`CoreManager.broadcast_utility_command_sync(cmd, ..., dp_sync=True)`; not for weight updates or KV
+changes). `CoreManager` sends one `dp_sync` command at a time (the next waits on a lock until the
+previous one is answered or has timed out), so two callers' commands cannot reach two engines in
+opposite orders and each engine needs one slot. A DP engine holds the command in its slot (`hold_group_command`), and the
+busy loop's DP vote carries it: the same all-reduce as the other flags carries
+``(ready_id, -ready_id, expired)``, where ``ready_id`` is the id derived from the command's
+`request_id` (the same on every engine) if this rank holds it and is in `busy_loop`, or ``0`` if it
+lacks the command or is inside `hold_round`. When ``head > 0`` and ``head == -neg_head``, every rank
+is ready with the same command: all of them run it in that round through `dispatch_command`, held or
+not (`_sync_dp_state` returns it with the other flags), then re-vote on the next round. The deadline
+is decided by the reduced vote (never applied locally by one rank's clock alone), so a command that
+is past it before every engine had it fails on all of them and runs on none; a late copy of any of
+the last 64 expired commands is not held and is answered with the same error on arrival, so the caller
+hears from every engine that nothing ran. An engine without a DP group just runs the command.
 
 Direct, SHM, IPC and RDMA (``AsyncLLMEngine.receive_weights_rdma``) weight
 updates are fenced sessions. The first bucket stops serving; CoreManager clears
@@ -415,7 +436,7 @@ Each attention backend provides its own `prepare_mtp_decode()` implementation:
 | `atom/model_engine/model_runner.py` | `ModelRunner` per-GPU execution (model loading, CUDA graph capture, forward pass), `tokenIDProcessor` deferred output handling |
 | `atom/model_engine/model_hooks.py` | `DecodeRound`, the decode round a model's install may give DeepSeek-V4.1's metadata builder |
 | `atom/model_engine/dp_routing/prefix_spread.py` | `PrefixSpreadRouter`: the `--dp-load-balance prefix_spread` prefix index and placement rule `CoreManager` calls under its load-balancing lock |
-| `atom/model_engine/dp_routing/share_cache.py` | `ShareCacheRouter`: the `--dp-load-balance share_cache` placement over the prefix index, balanced on each rank's reported prefill backlog |
+| `atom/model_engine/dp_routing/share_cache.py` | `ShareCacheRouter`: the `--dp-load-balance share_cache` placement over the prefix index. Default: the backlog rule with `ATOM_DP_LB_REQ_EQUIV` (`SharedWorkPlacement`). With `--dp-share-cache-lockstep` and a loading Mooncake Store on an aggregated engine (`LOCKSTEP_TIERS`): the rank where a request adds the least lockstep step time (reported prefill backlog, in-flight requests, the request's own wait: tier load and the prefill queued on that rank; `LockstepCostPlacement`) |
 | `atom/model_engine/dp_routing/backlog.py` | `BacklogLedger`: per-rank prefill backlog as `CoreManager` sees it (reports plus the charges they do not cover yet) |
 | `atom/model_engine/dp_routing/policies.py` | Stateless, session-affinity, prefix-spread and share-cache placement policies with common request lifecycle hooks |
 | `atom/model_engine/dp_routing/route.py` | Placement rank, prefix credit, moved tokens and routing counter/label names |

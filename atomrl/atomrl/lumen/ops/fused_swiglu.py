@@ -38,3 +38,34 @@ def fused_swiglu(y: torch.Tensor) -> torch.Tensor:
 def fused_swiglu_backward(grad_output: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """Fused SwiGLU backward via the AITER main API."""
     return _AITER_SWIGLU_BWD(grad_output, y)
+
+
+class _FusedSwiGLUPair(torch.autograd.Function):
+    """Autograd bridge for separate HuggingFace gate and up projections."""
+
+    @staticmethod
+    def forward(ctx, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        if gate.shape != up.shape:
+            raise ValueError(
+                f"SwiGLU gate/up shapes must match, got {gate.shape} and {up.shape}"
+            )
+        packed = torch.cat((gate, up), dim=-1).contiguous()
+        ctx.save_for_backward(packed)
+        return fused_swiglu(packed)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        (packed,) = ctx.saved_tensors
+        packed_grad = fused_swiglu_backward(grad_output.contiguous(), packed)
+        return packed_grad.chunk(2, dim=-1)
+
+
+def fused_swiglu_pair(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    """Compute ``silu(gate) * up`` through AITER when tensors are on GPU."""
+    if gate.shape != up.shape:
+        raise ValueError(
+            f"SwiGLU gate/up shapes must match, got {gate.shape} and {up.shape}"
+        )
+    if not gate.is_cuda:
+        return torch.nn.functional.silu(gate) * up
+    return _FusedSwiGLUPair.apply(gate, up)

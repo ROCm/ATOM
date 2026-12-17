@@ -1,9 +1,13 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 import asyncio
 import logging
 
 import pytest
 from prometheus_client import CollectorRegistry, Histogram, generate_latest
 from prometheus_client.parser import text_string_to_metric_families
+from wait_helpers import WAIT_S
 
 from atom.entrypoints.openai import streaming_dispatch
 from atom.entrypoints.openai.metrics_setup import create_metrics_exporter
@@ -278,6 +282,37 @@ def test_dispatcher_batches_direct_and_tagged_chunks_per_loop():
     sibling_index, chunk = _resolve(tagged_queue.get())
     assert sibling_index == 0
     assert chunk["text"] == "B"
+
+
+def test_a_step_reaching_a_closed_loop_still_reaches_the_other_loops():
+    # A stopped gRPC server's loop is closed while its aborted seqs' last outputs
+    # are still on their way, in the same step as live streams.
+    dispatcher = StreamBatchDispatcher(_Utf8ByteTokenizer())
+    closed, live = asyncio.new_event_loop(), _ImmediateLoop()
+    closed.close()
+    collector = StreamOutputCollector("live")
+    for loop, chunk_collector in (
+        (closed, StreamOutputCollector("gone")),
+        (live, collector),
+    ):
+        dispatcher.enqueue(
+            loop=loop,
+            collector=chunk_collector,
+            state=dispatcher.new_state(decode=False),
+            chunk={"token_ids": [ord("A")], "finished": True},
+        )
+    dispatcher.flush()
+    assert len(live.calls) == 1
+    assert _resolve(collector.get())["token_ids"] == [ord("A")]
+
+
+def test_a_closed_loop_drops_a_delivery_an_open_one_runs():
+    closed = asyncio.new_event_loop()
+    closed.close()
+    streaming_dispatch.call_soon_unless_closed(closed, print, "dropped")
+    live = _ImmediateLoop()
+    streaming_dispatch.call_soon_unless_closed(live, print, "run")
+    assert live.calls == [(print, ("run",))]
 
 
 def test_dispatcher_keeps_fanout_detokenizer_state_separate():
@@ -784,7 +819,7 @@ def test_concurrent_output_threads_preserve_stream_contents_and_termination():
                 *(asyncio.to_thread(produce, rank) for rank in range(4)),
                 *(consume(i) for i in range(len(collectors))),
             ),
-            timeout=5,
+            timeout=WAIT_S,
         )
 
     asyncio.run(scenario())

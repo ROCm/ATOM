@@ -12,10 +12,12 @@ use parking_lot::RwLock;
 use reqwest::Client;
 
 use crate::{
-    config::RouterConfig,
+    config::{RouterConfig, SessionSettings},
     core::{
-        prepare_pool::PrepareHandle, steps::WorkflowEngines, JobQueue, LoadMonitor, WorkerRegistry,
-        WorkerService,
+        model_profile::{ModelProfile, ModelProfiles},
+        prepare_pool::PrepareHandle,
+        steps::WorkflowEngines,
+        BackendProfile, JobQueue, LoadMonitor, WorkerRegistry, WorkerService,
     },
     kv_events::KvEventMonitor,
     kv_storage::StorageSources,
@@ -25,7 +27,10 @@ use crate::{
     reasoning_parser::ParserFactory as ReasoningParserFactory,
     routers::{
         atom_bridge::AtomBridgeRuntime,
-        prepare::{chat_render::ChatControls, fast_tokenizer::TokenizeLimits},
+        prepare::{
+            chat_render::ChatControls, fast_tokenizer::TokenizeLimits,
+            thread_tokenizer::release_copies,
+        },
         router_manager::RouterManager,
     },
     tokenizer::registry::TokenizerRegistry,
@@ -49,12 +54,17 @@ pub struct AppContext {
     pub prepare_pool: PrepareHandle,
     pub client: Client,
     pub router_config: RouterConfig,
+    /// What `router_config.backend` means for a worker's load, DP size, KV event block
+    /// size and DP rank: read here, not from the backend, by whoever needs one of them.
+    pub backend_profile: BackendProfile,
     pub rate_limiter: Option<Arc<TokenBucket>>,
     pub admission: Arc<crate::core::admission::AdmissionController>,
     pub tokenizer_registry: Arc<TokenizerRegistry>,
     /// The encoder ATOM renders a tokenizer's chats with, by registry id, for
     /// the checkpoints that have their own (`chat_render`).
     pub(crate) chat_controls: Arc<RwLock<HashMap<String, ChatControls>>>,
+    /// Each model's profile, which registration admits and removal forgets.
+    pub(crate) model_profiles: Arc<ModelProfiles>,
     /// `router_config`'s tokenization byte limits.
     pub(crate) tokenize_limits: TokenizeLimits,
     pub reasoning_parser_factory: Option<ReasoningParserFactory>,
@@ -122,6 +132,33 @@ impl AppContext {
             .get_by_name(model)
             .or_else(|| self.tokenizer_registry.get_by_id(model))?;
         self.chat_controls.read().get(&entry.id).copied()
+    }
+
+    /// The router's own tokenizer, named and loaded as its startup job loads it
+    /// (`server.rs`): its name and source.
+    pub(crate) fn own_tokenizer(&self) -> Option<(&str, &str)> {
+        let config = &self.router_config;
+        let source = config
+            .tokenizer_path
+            .as_deref()
+            .or(config.model_path.as_deref())?;
+        let bridge = self.atom_bridge_runtime.as_ref();
+        let name = bridge.map_or(source, |b| b.served_model_name.as_str());
+        Some((name, source))
+    }
+
+    /// `model`'s profile, if its first worker advertised one.
+    pub(crate) fn model_profile(&self, model: &str) -> Option<Arc<ModelProfile>> {
+        self.model_profiles.get(model)
+    }
+
+    /// Drops the tokenizer registered as `model`, with its thread copies and controls.
+    pub(crate) fn release_tokenizer(&self, model: &str) {
+        if let Some(entry) = self.tokenizer_registry.get_by_name(model) {
+            self.tokenizer_registry.remove_by_id(&entry.id);
+            release_copies(&entry.id);
+            self.chat_controls.write().remove(&entry.id);
+        }
     }
 
     /// Build a context with the caller-owned preparation pool.
@@ -311,12 +348,14 @@ impl AppContextBuilder {
                 .ok_or(AppContextBuildError("prepare_pool"))?,
             admission,
             client,
+            backend_profile: BackendProfile::of(router_config.backend),
             router_config,
             rate_limiter: self.rate_limiter,
             tokenizer_registry: self
                 .tokenizer_registry
                 .ok_or(AppContextBuildError("tokenizer_registry"))?,
             chat_controls: Default::default(),
+            model_profiles: Default::default(),
             tokenize_limits,
             reasoning_parser_factory: self.reasoning_parser_factory,
             tool_parser_factory: self.tool_parser_factory,
@@ -438,7 +477,19 @@ impl AppContextBuilder {
 
     /// Create policy registry
     fn with_policy_registry(mut self, config: &RouterConfig) -> Self {
-        self.policy_registry = Some(Arc::new(PolicyRegistry::new(config.policy.clone())));
+        let settings = config.session_settings();
+        // Warn only when the operator changed the keys that gRPC turns off.
+        let configured = config.session_affinity.settings().keys;
+        if settings.keys != configured && configured != SessionSettings::default().keys {
+            tracing::warn!(
+                "session affinity settings are not supported with gRPC workers; \
+                 dp_sticky keys on x-session-id"
+            );
+        }
+        self.policy_registry = Some(Arc::new(PolicyRegistry::with_session_affinity(
+            config.policy.clone(),
+            settings,
+        )));
         self
     }
 
@@ -466,7 +517,8 @@ impl AppContextBuilder {
                 .expect("policy_registry must be set")
                 .clone(),
             client.clone(),
-            config.worker_startup_check_interval_secs,
+            BackendProfile::of(config.backend),
+            config.load_sample_interval_secs(),
         )));
         self
     }

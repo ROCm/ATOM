@@ -404,6 +404,8 @@ def test_the_pending_work_probe_counts_a_replay_wider_than_the_budget():
     assert engine._local_prefill_pending_work(limits=engine._prefill_limits()) == (
         True,
         4,
+        1,
+        False,
     )
 
 

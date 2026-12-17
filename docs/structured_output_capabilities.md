@@ -129,8 +129,10 @@ Constraints apply to the final answer. Grammar activation uses the same rendered
 prompt or token-ID prefix and reasoning-channel state as response parsing, rather
 than assuming a missing reasoning toggle means thinking is enabled. If generation
 starts inside an inline reasoning block, it remains unconstrained until its
-configured end-marker text; the grammar recognizes that text across alternative
-tokenizations and inside speculative prefixes. Otherwise JSON is constrained immediately. Framed/multiple-
+configured end marker, also inside speculative prefixes: a marker that is one
+special token of the vocabulary ends reasoning as that token, and the reasoning
+may not spell it out as text; a marker that is text is recognized across
+alternative tokenizations. Otherwise JSON is constrained immediately. Framed/multiple-
 transition reasoning dialects such as Kimi-K3 are rejected before worker admission
 until their complete channel framing is supported. Target logits are masked before sampling. For speculative
 decoding each verification row uses the grammar state after its proposed draft

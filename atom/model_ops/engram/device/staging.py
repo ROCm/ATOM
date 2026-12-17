@@ -23,6 +23,7 @@ from atom.model_ops.engram.device.hashing import (
     engram_snapshot,
 )
 from atom.model_ops.engram.device.uva import UvaGather
+from atom.utils import envs
 
 logger = logging.getLogger(__name__)
 # the caching allocator's settings, either spelling (HIP reads both)
@@ -64,6 +65,12 @@ class EngramStep:
 
 class EngramStaging:
     def __init__(self, uva):
+        # The UVA gather's programs a layer when `start` forks a prefill's
+        # lookup onto the side stream (ATOM_ENGRAM_UVA_SIDE_PROGRAMS; 0: one a
+        # CU, as inline). The gather is bound by host-memory latency and
+        # bandwidth, not by CUs: one a CU holds every CU for the whole gather
+        # and starves the compute stream it is meant to overlap.
+        self.side_programs = envs.ATOM_ENGRAM_UVA_SIDE_PROGRAMS
         self.uva = uva
         self.host = host = uva.host
         self.stream = torch.cuda.Stream(host.device)
@@ -183,12 +190,16 @@ class EngramStaging:
             return {layer: gathered[i] for i, layer in enumerate(self.host.layer_ids)}
         return {layer: buf.gpu[:width] for layer, buf in self.host.buffers.items()}
 
-    def _lookup(self, width, stream=None):
+    def _lookup(self, width, stream=None, max_programs=0):
         """Every layer's rows looked up from their hashed ids (`_snapshot`'s),
         on the current stream, ``stream`` (default: the side stream; the
         compute stream when `start` does not fork), then reassembled over TP
         by one all-gather where the private collective serves; each layer's
-        `done` recorded once its rows are complete."""
+        `done` recorded once its rows are complete. ``max_programs`` caps the
+        gather's programs a layer (0: one a CU); only `start`'s prefill fork
+        passes one (`side_programs`), the caller that knows the lookup overlaps
+        compute. Inline it is the compute stream's own work and keeps every
+        CU."""
         host = self.host
         stream = self.stream if stream is None else stream
         rows = self._rows(width)
@@ -198,6 +209,7 @@ class EngramStaging:
             head_start=host.head_start,
             local_heads=host.local_heads,
             total_heads=host.total_heads,
+            max_programs=max_programs,
         )
         if self.collective is None:
             for i, layer in enumerate(host.layer_ids):
@@ -257,7 +269,10 @@ class EngramStaging:
             )
 
     def start(self, width):
-        from atom.utils.forward_context import graph_records_single_stream
+        from atom.utils.forward_context import (
+            get_forward_context,
+            graph_records_single_stream,
+        )
 
         # A step whose model looks the rows up itself: only the cursor advance
         # (no snapshot, no side stream), and `join` waits on nothing.
@@ -269,10 +284,16 @@ class EngramStaging:
         host = self.host
         self._snapshot(width)
         compute = torch.cuda.current_stream(host.device)
-        if graph_records_single_stream():
-            # A graph window kept on one stream (ATOM_GRAPH_SIDE_STREAMS): the
-            # lookup runs inline after the cursor advance, which reads the
-            # snapshot too, and `join` has no fork to close.
+        context = get_forward_context().context
+        if graph_records_single_stream() or (
+            context is not None and not context.is_prefill
+        ):
+            # A graph window kept on one stream (ATOM_GRAPH_SIDE_STREAMS), or a
+            # decode step: the lookup runs inline after the cursor advance,
+            # which reads the snapshot too, and `join` has no fork to close.
+            # On a decode step the fork and join cost the graph its other side
+            # streams' overlap (the MoE's shared expert): 1 ms a 16-request TP4
+            # step, for a lookup of a fraction of that.
             self._inline = True
             self._advance_cursor(width)
             self._lookup(width, compute)
@@ -283,7 +304,8 @@ class EngramStaging:
         # past the fork: the side stream reads the snapshot, not the cursor
         self._advance_cursor(width)
         with torch.cuda.stream(self.stream):
-            self._lookup(width)
+            # a prefill's lookup overlapping the early layers: capped
+            self._lookup(width, max_programs=self.side_programs)
 
     def consume(self, layer, width):
         host = self.host

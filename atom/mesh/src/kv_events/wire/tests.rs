@@ -16,10 +16,11 @@ const EXPECTED: &str = r#"
 startup_clear         | rank 0: cleared
 stored_root           | rank 0: stored 2
 stored_child          | rank 0: stored 1 child
-removed               | rank 0: removed 1; removed 1; removed 1
+removed               | rank 0: removed 3
 remote_kv_gpu         | rank 0: stored 2 child
 multimodal_extra_keys | rank 0: drop namespace
 dp_rank_2             | rank 2: stored 2
+loaded_prefix         | rank 0: stored 32
 "#;
 
 fn render(batch: &DecodedBatch) -> String {
@@ -112,6 +113,31 @@ fn atom_samples_decode_as_specified() {
     }
 }
 
+/// Batches a native vLLM worker published (8d0f05a0c, MiniMax-M3.1, blocks of 128).
+const VLLM_SAMPLES: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/kv_events/vllm_samples.jsonl"
+));
+
+#[test]
+fn vllm_samples_decode() {
+    let rendered: Vec<String> = VLLM_SAMPLES
+        .lines()
+        .map(|line| serde_json::from_str::<Json>(line).unwrap())
+        .map(|sample| {
+            let batch = decode(&unhex(sample["payload"].as_str().unwrap()), 128).unwrap();
+            format!("{} | {}", sample["name"].as_str().unwrap(), render(&batch))
+        })
+        .collect();
+    assert_eq!(
+        rendered,
+        [
+            "stored_child | rank 0: stored 4 child",
+            "cleared_then_stored_root | rank 0: cleared; stored 26",
+        ]
+    );
+}
+
 /// A batch written as JSON, encoded as msgpack.
 pub(crate) fn encode(batch: &str) -> Vec<u8> {
     let mut payload = Vec::new();
@@ -137,6 +163,18 @@ fn only_the_device_tier_of_the_full_attention_group_is_followed() {
         (
             r#", "kv_cache_spec_kind": "sliding_window""#,
             "rank 0: drop group",
+        ),
+        (
+            r#", "kv_cache_spec_kind": "sliding_window_mla""#,
+            "rank 0: drop group",
+        ),
+        (
+            r#", "kv_cache_spec_kind": "mla_attention""#,
+            "rank 0: stored 1",
+        ),
+        (
+            r#", "kv_cache_spec_kind": "sink_full_attention""#,
+            "rank 0: stored 1",
         ),
         (r#", "lora_name": "adapter""#, "rank 0: drop namespace"),
         (
@@ -189,6 +227,67 @@ fn malformed_input_fails_the_batch_or_drops_the_event() {
     );
     let decode = ["drop decode"; 6].join("; ");
     assert_eq!(render(&batch.unwrap()), format!("rank -: {decode}"));
+}
+
+/// vLLM sends a block hash as an integer, `int.from_bytes(hash, "big") & (2**64 - 1)`,
+/// or with `VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0` as the hash's bytes. Both name one
+/// block: a store in either form, its child and its removal in the other.
+#[test]
+fn a_hash_sent_as_bytes_is_the_hash_sent_as_an_integer() {
+    use rmpv::Value;
+    // A sha256 digest, a 16-byte and an 8-byte hash, and one shorter than 8 bytes.
+    let digest: Vec<u8> = (1..=32).collect();
+    let hashes = [
+        (digest.clone(), 0x191a_1b1c_1d1e_1f20_u64),
+        (digest[..16].to_vec(), 0x090a_0b0c_0d0e_0f10),
+        (vec![0xff, 2, 3, 4, 5, 6, 7, 8], 0xff02_0304_0506_0708),
+        (vec![0xab, 0xcd], 0xabcd),
+    ];
+    let event = |kind: &str, fields: Vec<(&str, Value)>| {
+        let fields = [("type", Value::from(kind))].into_iter().chain(fields);
+        Value::Map(fields.map(|(name, value)| (name.into(), value)).collect())
+    };
+    let batch_of = |events: Vec<Value>| {
+        let mut payload = Vec::new();
+        let batch = Value::Array(vec![1.0.into(), Value::Array(events), 0.into()]);
+        rmpv::encode::write_value(&mut payload, &batch).unwrap();
+        decode(&payload, 2).unwrap()
+    };
+    for (bytes, int) in hashes {
+        let forms = [Value::Binary(bytes.clone()), Value::from(int)];
+        let batches = forms.map(|hash| {
+            batch_of(vec![
+                event(
+                    "BlockStored",
+                    vec![
+                        ("block_hashes", Value::Array(vec![hash.clone()])),
+                        ("parent_block_hash", hash.clone()),
+                        ("token_ids", Value::Array(vec![7.into(), 8.into()])),
+                        ("block_size", 2.into()),
+                    ],
+                ),
+                event(
+                    "BlockRemoved",
+                    vec![("block_hashes", Value::Array(vec![hash]))],
+                ),
+            ])
+        });
+        assert!(batches[0].dropped.is_empty(), "{bytes:?}");
+        assert_eq!(batches[0], batches[1], "{bytes:?}");
+        let KvEvent::Removed { hashes } = &batches[0].events[1] else {
+            panic!("{:?}", batches[0].events);
+        };
+        assert_eq!(hashes[..], [EngineHash(int)], "{bytes:?}");
+    }
+    // No bytes are no hash.
+    let empty = batch_of(vec![event(
+        "BlockRemoved",
+        vec![(
+            "block_hashes",
+            Value::Array(vec![Value::Binary(Vec::new())]),
+        )],
+    )]);
+    assert_eq!(render(&empty), "rank 0: drop decode");
 }
 
 /// Decoding the batches ATOM publishes: a decode step's, one block of 16 tokens an event,

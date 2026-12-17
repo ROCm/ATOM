@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # Unit tests for CoreManager DP request load-balancing (engine_core_mgr).
 #
 # These exercise the pure routing/bookkeeping helpers in isolation via
@@ -14,6 +16,7 @@ from threading import Event, Lock, Thread
 
 import pytest
 from conftest import with_min_load
+from wait_helpers import WAIT_S
 
 from atom.model_engine.dp_routing.backlog import BacklogLedger
 from atom.model_engine.engine_core_mgr import (
@@ -72,6 +75,7 @@ def _make_mgr(
     mgr._rank_reqs = [0] * n_ranks
     mgr._rank_tokens = [0] * n_ranks
     mgr._seq_load = {}
+    mgr._seq_id_to_callback = {}
     mgr._prefix_router = None
     mgr._lb_lock = Lock()
     mgr._backlog = BacklogLedger(n_ranks) if strategy == "share_cache" else None
@@ -470,6 +474,19 @@ def test_resolve_and_validate_hints_rejects_out_of_range_without_side_effects():
     assert mgr._seq_load == {}
 
 
+def test_a_batch_with_a_bad_rank_hint_registers_no_callback():
+    # No engine receives the batch, so a callback registered for it would never
+    # see a terminal output to retire it.
+    mgr = _make_mgr(2, strategy="least_requests")
+    mgr.pp_size = 1
+    mgr._seq_id_to_callback = {}
+    seq = _FakeSeq("bad", 10, data_parallel_rank=2)
+    seq.stream_callback = lambda output: None
+    with pytest.raises(ValueError, match="data_parallel_rank=2"):
+        mgr._add_prepared_requests([seq])
+    assert mgr._seq_id_to_callback == {}
+
+
 def test_resolve_and_validate_hints_accepts_and_returns_resolved():
     mgr = _make_mgr(4, strategy="least_requests")
     # In-range hint and no-hint (None) are both fine, and the resolved hints are
@@ -513,6 +530,41 @@ def test_send_failure_rolls_back_undispatched_charge():
     assert set(mgr._seq_load.keys()) == {0, 1}
 
 
+class _SendSocket:
+    def __init__(self, fail=False):
+        self.fail = fail
+
+    def send_multipart(self, parts, copy=False):
+        if self.fail:
+            raise RuntimeError("send failed")
+
+
+@pytest.mark.parametrize("strategy", ["least_requests", "round_robin"])
+def test_a_failed_send_drops_the_callbacks_of_seqs_no_rank_received(strategy):
+    # No terminal output ever reaches a seq no rank received, so nothing else
+    # would retire its callback; a dispatched rank's seqs keep theirs.
+    mgr = _make_mgr(4, strategy=strategy)
+    mgr.pp_size = 1
+    mgr.engine_core_identities = [b"e0", b"e1", b"e2", b"e3"]
+    mgr.input_sockets = [_SendSocket(), _SendSocket(), _SendSocket(fail=True)]
+    mgr.input_sockets.append(_SendSocket())
+    seqs = [_FakeSeq(i, num_prompt_tokens=10, data_parallel_rank=i) for i in range(4)]
+    for seq in seqs:
+        seq.stream_callback = lambda output: None
+    with pytest.raises(RuntimeError):
+        mgr._add_prepared_requests(seqs)
+    assert set(mgr._seq_id_to_callback) == {0, 1}
+
+    one = _make_mgr(1, strategy=strategy)
+    one.pp_size = 1
+    one.engine_core_identities, one.input_sockets = [b"e0"], [_SendSocket(fail=True)]
+    seq = _FakeSeq("only", num_prompt_tokens=10)
+    seq.stream_callback = lambda output: None
+    with pytest.raises(RuntimeError):
+        one._add_prepared_requests([seq])
+    assert one._seq_id_to_callback == {}
+
+
 def test_reset_clears_even_with_charged_in_flight():
     # reset must fully clear counters even if requests are still charged (it
     # warns, but state must not be left dirty or go negative).
@@ -553,8 +605,8 @@ def test_decode_bookkeeping_does_not_wait_for_an_unrelated_router_lock():
     with mgr._lb_lock:
         worker = Thread(target=receive_decode_token)
         worker.start()
-        progressed_while_router_locked = completed.wait(timeout=2)
-    worker.join(timeout=2)
+        progressed_while_router_locked = completed.wait(timeout=WAIT_S)
+    worker.join(timeout=WAIT_S)
     assert progressed_while_router_locked
     assert sum(mgr._rank_reqs) == 1
     assert sum(mgr._rank_tokens) == 0
@@ -571,7 +623,7 @@ def test_concurrent_store_dispatch_accounts_in_socket_send_order():
 
     mgr = _make_mgr(1, strategy="share_cache")
 
-    mgr._prefix_router = ShareCacheRouter(OffloadTierProfile(True, 0, 256, True), 100)
+    mgr._prefix_router = ShareCacheRouter(OffloadTierProfile(True, 0, 256, True))
     first_sent, second_started = Event(), Event()
     order = []
 
@@ -581,7 +633,7 @@ def test_concurrent_store_dispatch_accounts_in_socket_send_order():
         order.append(("send", sid))
         if sid == "first":
             first_sent.set()
-            assert second_started.wait(2)
+            assert second_started.wait(WAIT_S)
             # Give the concurrent caller a chance to send while the first
             # caller has not returned to its bookkeeping yet.
             time.sleep(0.02)
@@ -596,7 +648,7 @@ def test_concurrent_store_dispatch_accounts_in_socket_send_order():
     mgr._backlog.note_sent = account
 
     def second():
-        assert first_sent.wait(2)
+        assert first_sent.wait(WAIT_S)
         second_started.set()
         mgr._dispatch_to_dp_ranks([_FakeSeq("second", 20, data_parallel_rank=0)])
 
@@ -605,8 +657,8 @@ def test_concurrent_store_dispatch_accounts_in_socket_send_order():
             mgr._dispatch_to_dp_ranks, [_FakeSeq("first", 10, data_parallel_rank=0)]
         )
         b = pool.submit(second)
-        a.result(timeout=5)
-        b.result(timeout=5)
+        a.result(timeout=WAIT_S)
+        b.result(timeout=WAIT_S)
     assert order == [
         ("send", "first"),
         ("account", "first"),
@@ -2296,7 +2348,7 @@ def test_share_cache_explicit_rank_records_completed_prefix():
     from atom.model_engine.dp_routing.policies import ShareCachePolicy
     from atom.model_engine.dp_routing.share_cache import ShareCacheRouter
 
-    router = ShareCacheRouter(OffloadTierProfile(True, 0, 256, True), 100)
+    router = ShareCacheRouter(OffloadTierProfile(True, 0, 256, True))
     policy = ShareCachePolicy(
         router, lambda: [0, 0], lambda: [0, 0], lambda r: 0, lambda: 0
     )
@@ -2340,7 +2392,7 @@ def test_late_reuse_miss_splits_a_merged_placement_credit_boundary():
     from atom.kv_transfer.offload.tier import OffloadTierProfile
     from atom.model_engine.dp_routing.share_cache import ShareCacheRouter
 
-    router = ShareCacheRouter(OffloadTierProfile(True, 0, 1), 64)
+    router = ShareCacheRouter(OffloadTierProfile(True, 0, 1))
     a, b, c = (_chain_seq(11, 1280), _chain_seq(12, 1408), _chain_seq(13, 1408))
     for item in (a,):
         route = router.place(item, 0, 2)
@@ -2360,7 +2412,7 @@ def test_share_cache_completed_hit_is_not_a_producing_source():
     from atom.kv_transfer.offload.tier import OffloadTierProfile
     from atom.model_engine.dp_routing.share_cache import ShareCacheRouter
 
-    router = ShareCacheRouter(OffloadTierProfile(True, 128, 256, True), 100)
+    router = ShareCacheRouter(OffloadTierProfile(True, 128, 256, True))
     first = _chain_seq(21, 768)
     route = router.select(first, [0, 0], [0, 0], None, None)
     router.charge(first.id, route.credit)

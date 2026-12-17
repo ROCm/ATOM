@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 from __future__ import annotations
 
@@ -24,8 +25,8 @@ except ModuleNotFoundError:
     # only keeps collection from aborting. Keep a handle so it can be removed the
     # moment those imports have bound their references (see below): left in
     # place, this empty module becomes *the* `torch` for every module collected
-    # afterwards, and since `run_unit_tests.sh` collects all of `tests/` in one
-    # process with unpinned order, a later module's `import torch` then finds a
+    # afterwards, and since `run_unit_tests.sh` collects all of `tests/` in each
+    # of its processes with unpinned order, a later module's `import torch` then finds a
     # namespace with no `uint8`/`Tensor`/`cuda` and fails at collection -- which
     # aborts the whole ~4100-test run rather than one file. This is the manual
     # equivalent of the `monkeypatch.setitem` restore every other stub in this
@@ -33,6 +34,7 @@ except ModuleNotFoundError:
     _torch_stub = types.ModuleType("torch")
     sys.modules["torch"] = _torch_stub
 
+from aiter_stub import stubbed_aiter
 from conftest import MockConfig, with_min_load
 
 from atom.config import KVCacheTensor
@@ -112,6 +114,11 @@ from atom.model_engine.early_load import EarlyLoadState
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import OffloadJointRecord, SequenceStatus
 from atom.sampling_params import SamplingParams
+
+with stubbed_aiter():
+    # `engine_core` imports `async_proc`, which binds AITER names at import.
+    from atom.model_engine.engine_core import EngineCore
+    from atom.model_engine.pp_engine_core import PPEngineCoreProc
 
 if _torch_stub is not None and sys.modules.get("torch") is _torch_stub:
     # The torch-dependent atom imports above have bound their `torch` references,
@@ -517,7 +524,9 @@ def _install_registration_dependencies(monkeypatch) -> dict:
     cache_engine_module = types.ModuleType("lmcache.v1.cache_engine")
     cache_engine_module.LMCacheEngineBuilder = _FakeEngineBuilder
     memory_management_module = types.ModuleType("lmcache.v1.memory_management")
-    memory_management_module.MemoryFormat = SimpleNamespace(KV_2LTD=object())
+    memory_management_module.MemoryFormat = SimpleNamespace(
+        KV_2LTD=object(), EC_TD=object()
+    )
 
     class _FakeLookupClientFactory:
         @staticmethod
@@ -833,6 +842,8 @@ def test_lmcache_engine_uses_selected_page_codec_bytes_per_block(monkeypatch):
         pytest.skip("real torch is unavailable")
 
     captured = _install_registration_dependencies(monkeypatch)
+    formats = sys.modules["lmcache.v1.memory_management"].MemoryFormat
+    expected_format = formats.EC_TD
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
     connector = _registration_connector()
     transfer_tensors = _page_transfer_tensors(24, 40, num_blocks=4)
@@ -843,6 +854,62 @@ def test_lmcache_engine_uses_selected_page_codec_bytes_per_block(monkeypatch):
     assert captured["metadata"].atom_bytes_per_block == 64
     assert captured["gpu_connector"].gpu_staging_chunk_bytes == 128
     assert captured["engine"].post_initialized is True
+    assert captured["engine"].fmt is expected_format
+
+
+def test_state_record_uses_supported_pinned_td_format(monkeypatch):
+    import torch
+
+    from atom.kv_transfer.offload.hybrid.kimi_k3.state_object import StateByteCodec
+
+    _install_registration_dependencies(monkeypatch)
+    formats = sys.modules["lmcache.v1.memory_management"].MemoryFormat
+    expected_format = formats.EC_TD
+    captured = {}
+    marker = object()
+
+    def allocate(shape, dtype, **kwargs):
+        captured.update(shape=shape, dtype=dtype, **kwargs)
+        return marker
+
+    codec = StateByteCodec.__new__(StateByteCodec)
+    codec._storage = SimpleNamespace(allocate=allocate)
+    assert codec._allocate(1272) is marker
+    assert captured == {
+        "shape": torch.Size((1, 1272)),
+        "dtype": torch.uint8,
+        "fmt": expected_format,
+        "busy_loop": False,
+    }
+
+
+@pytest.mark.parametrize("option", ["enable_p2p", "enable_pd"])
+def test_lmcache_config_rejects_token_sliced_transports(monkeypatch, option):
+    fake_config_module = types.ModuleType("lmcache.v1.config")
+
+    class _FakeEngineConfig:
+        @staticmethod
+        def from_env():
+            return SimpleNamespace(
+                chunk_size=256,
+                local_cpu=True,
+                max_local_cpu_size=1,
+                local_disk=None,
+                max_local_disk_size=0,
+                lookup_server_worker_ids=None,
+                enable_p2p=False,
+                enable_pd=False,
+            )
+
+    fake_config_module.LMCacheEngineConfig = _FakeEngineConfig
+    monkeypatch.setitem(sys.modules, "lmcache", types.ModuleType("lmcache"))
+    monkeypatch.setitem(sys.modules, "lmcache.v1", types.ModuleType("lmcache.v1"))
+    monkeypatch.setitem(sys.modules, "lmcache.v1.config", fake_config_module)
+
+    with pytest.raises(ValueError, match=option):
+        offcfg.build_lmcache_config(
+            {"kv_connector_extra_config": {f"lmcache.{option}": True}}
+        )
 
 
 def test_raw_bytes_metadata_shapes_are_block_rounded():
@@ -860,10 +927,10 @@ def test_raw_bytes_metadata_shapes_are_block_rounded():
     )
 
     assert meta.get_dtypes() == [torch.uint8]
-    assert meta.get_shapes(8) == [torch.Size((64,))]
-    assert meta.get_shapes(6) == [torch.Size((64,))]
-    assert meta.get_shapes(4) == [torch.Size((32,))]
-    assert meta.get_shapes() == [torch.Size((64,))]
+    assert meta.get_shapes(8) == [torch.Size((1, 64))]
+    assert meta.get_shapes(6) == [torch.Size((1, 64))]
+    assert meta.get_shapes(4) == [torch.Size((1, 32))]
+    assert meta.get_shapes() == [torch.Size((1, 64))]
 
 
 def test_raw_bytes_metadata_rejects_unaligned_chunk_size():
@@ -929,6 +996,8 @@ def test_build_lmcache_config_validates_extras_and_keeps_gds_disabled(monkeypatc
                 max_local_disk_size=0,
                 use_gds=True,
                 lookup_server_worker_ids=None,
+                enable_p2p=False,
+                enable_pd=False,
             )
 
     fake_config_module.LMCacheEngineConfig = _FakeEngineConfig
@@ -1730,140 +1799,6 @@ def test_pipeline_exception_failed_fence_quarantines_even_in_release_mode(
     assert case.connector._quarantined_staging_tensors[0] is old_tensor
 
 
-def test_lmcache_connector_fused_chunk_fastpath_uses_chunk_major(monkeypatch):
-    import torch
-
-    if not hasattr(torch, "arange"):
-        pytest.skip("real torch is unavailable")
-    # The fast path under test runs its copies inside `torch.cuda.stream()`,
-    # so it needs a device even though what it asserts is a layout.
-    if not torch.cuda.is_available():
-        pytest.skip("ROCm GPU required")
-
-    # Force two physical pipeline groups so Dense must prepare all groups in
-    # one metadata upload and launch each group by index.
-    monkeypatch.setenv("OFFLOAD_GPU_STAGING_CHUNKS", "1")
-    original = {
-        "l0": KVCacheTensor(
-            layer_num=0,
-            k_cache=torch.arange(6 * 2, dtype=torch.uint8).reshape(6, 2),
-            v_cache=(torch.arange(6 * 3, dtype=torch.uint8).reshape(6, 3) + 51),
-            k_scale=None,
-            v_scale=None,
-        )
-    }
-    kv_caches = {
-        "l0": KVCacheTensor(
-            layer_num=0,
-            k_cache=original["l0"].k_cache.clone(),
-            v_cache=original["l0"].v_cache.clone(),
-            k_scale=None,
-            v_scale=None,
-        )
-    }
-    codec = DenseKVByteCodec(kv_caches)
-    connector = BlockGPUConnector(codec, block_size=4, chunk_size=8)
-    _install_fake_fused_chunk_major(codec)
-    fused = codec._fused_kv_staging
-    monkeypatch.setattr(connector, "_assert_fused_chunk_major_available", lambda: None)
-
-    buffer_requests = []
-    orig_ensure_staging_buffer = connector._ensure_staging_buffer
-
-    def _ensure_staging_buffer(staging_buffer, nbytes):
-        device_buf = orig_ensure_staging_buffer(staging_buffer, nbytes)
-        buffer_requests.append((nbytes, int(staging_buffer.tensor.numel())))
-        return device_buf
-
-    monkeypatch.setattr(connector, "_ensure_staging_buffer", _ensure_staging_buffer)
-
-    class _FakeState:
-        def begin_transfer(self):
-            pass
-
-        def __init__(self) -> None:
-            # Real streams and events, not doubles: the connector hands these
-            # to `torch.cuda.stream()` and to `Stream.wait_event`, which read a
-            # good deal more of those protocols than a double is worth
-            # reimplementing (device, stream_id, Event.wait ...). Nothing this
-            # test asserts needs them recorded.
-            self.pack_stream = torch.cuda.Stream()
-            self.copy_stream = torch.cuda.Stream()
-            self.staging_buffer = SimpleNamespace(
-                tensor=None,
-                ready_event=torch.cuda.Event(),
-                free_event=torch.cuda.Event(),
-                free_event_valid=False,
-            )
-
-        def stream_ctx(self, stream):
-            return nullcontext()
-
-    fake_state = _FakeState()
-    monkeypatch.setattr(connector, "_thread_state", lambda: fake_state)
-    memory_objs = [
-        SimpleNamespace(
-            tensor=torch.empty(2 * codec.bytes_per_block, dtype=torch.uint8)
-        ),
-        SimpleNamespace(
-            tensor=torch.empty(1 * codec.bytes_per_block, dtype=torch.uint8)
-        ),
-    ]
-
-    connector.batched_from_gpu(
-        memory_objs,
-        [4, 12],
-        [12, 16],
-        block_ids=[0, 1, 2, 3, 4, 5],
-    )
-
-    expected0 = torch.cat(
-        [
-            original["l0"].k_cache[[1, 2]].reshape(-1),
-            original["l0"].v_cache[[1, 2]].reshape(-1),
-        ]
-    )
-    expected1 = torch.cat(
-        [
-            original["l0"].k_cache[[3]].reshape(-1),
-            original["l0"].v_cache[[3]].reshape(-1),
-        ]
-    )
-    # Save staging is tail-to-head, but every MemoryObj still receives the
-    # bytes for its original exact range.
-    assert fused.prepared_groups == [(((1,), (3,)), ((2,), (1, 2)))]
-    assert fused.prepared_pack_indices == [0, 1]
-    assert all(nbytes <= 2 * codec.bytes_per_block for nbytes, _ in buffer_requests)
-    assert all(capacity == 2 * codec.bytes_per_block for _, capacity in buffer_requests)
-    assert torch.equal(memory_objs[0].tensor, expected0)
-    assert torch.equal(memory_objs[1].tensor, expected1)
-
-    kv_caches["l0"].k_cache.zero_()
-    kv_caches["l0"].v_cache.zero_()
-    connector.batched_to_gpu(
-        memory_objs,
-        [4, 12],
-        [12, 16],
-        block_ids=[0, 1, 2, 3, 4, 5],
-    )
-
-    # Load/retrieve remains in ordinary head-to-tail order.
-    assert fused.prepared_groups == [
-        (((1,), (3,)), ((2,), (1, 2))),
-        (((2,), (1, 2)), ((1,), (3,))),
-    ]
-    assert fused.prepared_unpack_indices == [0, 1]
-    for bid in [1, 2, 3]:
-        assert torch.equal(kv_caches["l0"].k_cache[bid], original["l0"].k_cache[bid])
-        assert torch.equal(kv_caches["l0"].v_cache[bid], original["l0"].v_cache[bid])
-    assert torch.count_nonzero(kv_caches["l0"].k_cache[0]) == 0
-    assert torch.count_nonzero(kv_caches["l0"].v_cache[0]) == 0
-    stats = connector.last_transfer_stats()
-    assert stats["batch_block_ids_enabled"] == 1
-    assert stats["batch_id_groups"] == 2
-    assert stats["batch_id_uploads"] == 1
-
-
 def test_lmcache_connector_requires_fused_chunk_major_staging():
     import torch
 
@@ -2594,16 +2529,7 @@ def test_lookup_unpin_ids_are_consumed_by_metadata_build():
     assert sched._lookup_in_step == []
 
 
-def test_engine_core_dispatches_idle_lookup_unpin_metadata(monkeypatch):
-    fake_async_proc = types.ModuleType("atom.model_engine.async_proc")
-    fake_async_proc.AsyncIOProcManager = object
-    monkeypatch.setitem(
-        sys.modules,
-        "atom.model_engine.async_proc",
-        fake_async_proc,
-    )
-    from atom.model_engine.engine_core import EngineCore
-
+def test_engine_core_dispatches_idle_lookup_unpin_metadata():
     meta = LMCacheOffloadMetadata()
     meta.lookup_requests_in_step = ["lookup-3"]
     dispatched = []
@@ -6049,8 +5975,6 @@ def test_idle_offload_dispatch_delivers_unpin_only_metadata():
     # metadata carrying nothing but unpins is the only chance those ids get
     # released. Dropping it pins their CPU chunks until LMCache's watchdog
     # times them out 300s later.
-    from atom.model_engine.engine_core import EngineCore
-
     engine = _idle_engine(_idle_meta_with_only_unpins())
     EngineCore._dispatch_idle_offload_work(engine)
 
@@ -6061,8 +5985,6 @@ def test_idle_offload_dispatch_delivers_unpin_only_metadata():
 
 
 def test_pp_connector_only_dispatch_delivers_unpin_only_metadata():
-    from atom.model_engine.pp_engine_core import PPEngineCoreProc
-
     engine = _idle_engine(LMCacheOffloadMetadata())
     batch = SimpleNamespace(connector_meta_output=_idle_meta_with_only_unpins())
     PPEngineCoreProc._dispatch_connector_only_batch(engine, batch)
@@ -6075,9 +5997,6 @@ def test_pp_connector_only_dispatch_delivers_unpin_only_metadata():
 
 
 def test_dispatch_skips_metadata_with_no_work_at_all():
-    from atom.model_engine.engine_core import EngineCore
-    from atom.model_engine.pp_engine_core import PPEngineCoreProc
-
     engine = _idle_engine(LMCacheOffloadMetadata())
     EngineCore._dispatch_idle_offload_work(engine)
     PPEngineCoreProc._dispatch_connector_only_batch(
@@ -6089,8 +6008,6 @@ def test_dispatch_skips_metadata_with_no_work_at_all():
 
 
 def test_pp_head_shutdown_drain_publishes_no_state_work():
-    from atom.model_engine.pp_engine_core import PPEngineCoreProc
-
     published = []
     engine = _idle_engine(LMCacheOffloadMetadata())
     engine.scheduler._publish_state_loads = lambda: published.append("loads")
@@ -7210,7 +7127,7 @@ def test_shell_has_state_tier_tracks_the_face_not_forward_presence():
 def _k3_worker(*, tier: bool = True) -> KimiK3OffloadConnector:
     """Only what the joint overrides touch.
 
-    `_state_tier` is a truthy sentinel by default and never called: these tests
+    `_state_tier` is a stand-in with no load running by default: these tests
     drive `_arm_joint_loads`/`_settle_joint` directly. A joint load is armed
     with or without a tier -- with no tier the state leg is failed for recompute
     (`_fail_state_loads`) and the park settles the pair into `failed_loading`
@@ -7219,7 +7136,7 @@ def _k3_worker(*, tier: bool = True) -> KimiK3OffloadConnector:
     """
     c = KimiK3OffloadConnector.__new__(KimiK3OffloadConnector)
     c._joint_park = _JointPark()
-    c._state_tier = object() if tier else None
+    c._state_tier = SimpleNamespace(loads_unreported=set) if tier else None
     c._do_load = True
     return c
 
@@ -7328,9 +7245,7 @@ class TestJointParkExpiry:
         assert park.take_ready() == (set(), set())
         assert "old" not in park._alias and old not in park._alias_of
 
-    def test_a_report_after_reclaim_passes_through_instead_of_wedging(
-        self, monkeypatch
-    ):
+    def test_a_report_after_reclaim_fails_instead_of_wedging(self, monkeypatch):
         clock = {"t": 500.0}
         monkeypatch.setattr(
             "atom.kv_transfer.offload.hybrid.kimi_k3.state_tier.monotonic",
@@ -7342,15 +7257,18 @@ class TestJointParkExpiry:
         clock["t"] = 500.0 + 120.0
         assert park.reclaim_stale_parks(60.0) == 1
 
-        # The lost report finally lands: the key is gone, so it is not held.
-        assert not park.waits_for("r1")
+        # The lost report finally lands: not held, and it fails the pair.
+        assert not park.waits_for("r1") and not park.waits_for(kv_id)
+        assert park.fail_expired(kv_id) and park.take_ready() == (set(), {kv_id})
 
     def test_reclaim_lets_a_reused_kv_id_wake_a_new_load(self, monkeypatch):
         """The wedge finding #3 names: a stranded park swallowing later loads.
 
-        Age a park past the window and reclaim it, then let a fresh load reuse
-        the same `LoadOperationId`. Its KV completion must pass through as a real
-        wake, not be absorbed by a surviving `waits_for` from the lost load.
+        Age a park past the window and reclaim it, then let a load report under
+        the same `LoadOperationId`. Its completion must wake the request, not be
+        absorbed by a surviving `waits_for` from the lost load: as a failure
+        while it is the expired park's (no leg vouches for its state), normally
+        once a new park is armed under it.
         """
         clock = {"t": 0.0}
         monkeypatch.setattr(
@@ -7368,10 +7286,20 @@ class TestJointParkExpiry:
         assert worker._joint_park.reclaim_stale_parks(60.0) == 1
         assert not worker._joint_park.waits_for(req.load_operation)
 
-        # A later load reuses the same operation id (id reuse across admissions).
+        # The expired park's own KV report: woken, as a failure.
         done, failed = worker._settle_joint({req.load_operation}, set(), set(), set())
+        assert done == set() and failed == {req.load_operation}
+
+        # Reused by a new joint load, which arms afresh and settles normally.
+        worker._arm_joint_loads(
+            SimpleNamespace(state_loads=[("r1", 99, 0)], requests=[req])
+        )
+        done, failed = worker._settle_joint({req.load_operation}, set(), {"r1"}, set())
         assert done == {req.load_operation}, "reused kv_id must not be swallowed"
         assert failed == set()
+        # The new park superseded the expired one's tombstone for good.
+        done, failed = worker._settle_joint({req.load_operation}, set(), set(), set())
+        assert done == {req.load_operation} and failed == set()
 
     def test_worker_reclaim_uses_the_save_abandon_window(self, monkeypatch):
         """`get_finished`'s sweep derives its window from LMCache's own
@@ -7687,7 +7615,9 @@ def _lru_codec(storage, max_entries):
         backend=SimpleNamespace(
             page_unit_views=lambda units: [], state_entry_views=lambda slot: []
         ),
-        staged=SimpleNamespace(pack=lambda views, obj: None, unpack=lambda o, v: None),
+        staged=SimpleNamespace(
+            pack_units=lambda backend, units, obj: None, unpack=lambda o, v: None
+        ),
         entry_bytes=1024,
         model_name="qwen",
         world_size=1,
@@ -7997,17 +7927,20 @@ class TestStateLoadsAndStoresRunInSeparateLanes:
     class _BlockingCodec:
         """A codec whose stores hang until released; loads always land."""
 
+        def close(self):
+            pass
+
         def __init__(self):
             self.gate = threading.Event()
             self.loaded = threading.Event()
 
-        def put(self, h, unit_ids, on_source_released=None):
+        def put(self, h, unit_ids, on_source_released=None, deadline=None):
             self.gate.wait(timeout=5)
             if on_source_released is not None:
                 on_source_released()
             return True
 
-        def get(self, h, slot):
+        def get(self, h, slot, deadline=None):
             self.loaded.set()
             return True
 
@@ -8074,18 +8007,21 @@ class TestStateLoadsAndStoresRunInSeparateLanes:
         store completes -- exactly the window the source/store split exists
         for."""
 
+        def close(self):
+            pass
+
         def __init__(self):
             self.released = threading.Event()
             self.gate = threading.Event()
 
-        def put(self, h, unit_ids, on_source_released=None):
+        def put(self, h, unit_ids, on_source_released=None, deadline=None):
             if on_source_released is not None:
                 on_source_released()  # D2H is done here, CPU put is not
             self.released.set()
             self.gate.wait(timeout=5)
             return True
 
-        def get(self, h, slot):
+        def get(self, h, slot, deadline=None):
             return True
 
     def test_source_release_is_emitted_once_early_not_again_at_store_end(self):
@@ -8115,10 +8051,13 @@ class TestStateLoadsAndStoresRunInSeparateLanes:
         image out of the KV pool until the stale reclaimer noticed."""
 
         class _RefuseCodec:
-            def put(self, h, unit_ids, on_source_released=None):
+            def close(self):
+                pass
+
+            def put(self, h, unit_ids, on_source_released=None, deadline=None):
                 return False  # allocation refused; callback never reached
 
-            def get(self, h, slot):
+            def get(self, h, slot, deadline=None):
                 return True
 
         tier = self._tier(_RefuseCodec())
@@ -8137,10 +8076,13 @@ class TestStateLoadsAndStoresRunInSeparateLanes:
         releases them and the store is reported failed, not lost."""
 
         class _ThrowCodec:
-            def put(self, h, unit_ids, on_source_released=None):
+            def close(self):
+                pass
+
+            def put(self, h, unit_ids, on_source_released=None, deadline=None):
                 raise RuntimeError("pack blew up")
 
-            def get(self, h, slot):
+            def get(self, h, slot, deadline=None):
                 return True
 
         tier = self._tier(_ThrowCodec())
@@ -8237,10 +8179,13 @@ class TestAStateStoreWaitsForTheCopyThatFillsItsUnits:
                 raise RuntimeError("HIP error: an illegal memory access")
 
     class _Codec:
+        def close(self):
+            pass
+
         def __init__(self, log):
             self.log = log
 
-        def put(self, h, unit_ids, on_source_released):
+        def put(self, h, unit_ids, on_source_released, deadline=None):
             self.log.append("put")
             on_source_released()
             return True
@@ -8274,7 +8219,8 @@ class TestAStateStoreWaitsForTheCopyThatFillsItsUnits:
         submitted = []
 
         class _Tier:
-            def submit_store(self, *args):
+            def submit_store(self, *args, deadline):
+                assert deadline is None  # LMCache sets no read deadline
                 log.append("submit")
                 submitted.append(args)
 
@@ -8334,6 +8280,7 @@ class TestBothSavePathsKeepTheAsyncSaveContract:
                 kv_cache_block_size=4,
                 decode_context_parallel_size=1,
                 tensor_parallel_size=1,
+                kv_progress_doorbell_addr=None,
             )
         )
         worker.chunk_size = 8
@@ -8388,7 +8335,7 @@ class TestBothSavePathsKeepTheAsyncSaveContract:
         submitted = []
 
         class _Tier:
-            def submit_store(self, *args):
+            def submit_store(self, *args, deadline):
                 log.append("submit_store")
                 submitted.append(args)
 

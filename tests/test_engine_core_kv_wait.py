@@ -30,6 +30,7 @@ def engine_step(monkeypatch):
         compute_detailed_aggregates=Mock(),
         metrics=SimpleNamespace(record_forward=Mock()),
         prefill_delayer=None,
+        owes_output=Mock(return_value=False),
     )
     engine = SimpleNamespace(
         scheduler=scheduler,
@@ -41,6 +42,7 @@ def engine_step(monkeypatch):
         utility_queue=queue.Queue(),
         _postprocess=Mock(),
         label="test",
+        step_hooks=(),
     )
     engine._wait_for_kv_progress = lambda: engine_core.EngineCore._wait_for_kv_progress(
         engine

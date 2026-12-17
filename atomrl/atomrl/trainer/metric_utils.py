@@ -1,4 +1,11 @@
-# Copyright 2025 The AtomRL Authors.
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2024 Bytedance Ltd. and/or its affiliates
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+#
+# Modified by Advanced Micro Devices, Inc.
+# Source: https://github.com/verl-project/verl/blob/8357f1e0a7ce4c06dc970c2c637d49b33815f5cc/verl/trainer/ppo/metric_utils.py
+
 # Derived from verl (verl-project/verl):
 #   verl/trainer/ppo/metric_utils.py L89-310 (compute_data_metrics, compute_timing_metrics,
 #                                              compute_throughput_metrics)
@@ -51,8 +58,10 @@ def _response_info(batch: DataProto) -> dict[str, Tensor]:
 
 
 def _safe_stats(values: Tensor) -> dict[str, float]:
+    # Leave out what an empty selection does not define, so that the rank
+    # reduction averages it over the ranks that do, rather than adding a NaN.
     if values.numel() == 0:
-        return {"mean": float("nan"), "max": float("nan"), "min": float("nan")}
+        return {}
     return {
         "mean": values.mean().detach().item(),
         "max": values.max().detach().item(),

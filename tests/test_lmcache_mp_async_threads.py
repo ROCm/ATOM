@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """LMCache MP lookup driver, transfer thread and same-step saves."""
 
@@ -17,7 +18,8 @@ from test_lmcache_mp import (  # noqa: F401
     _WorkerAdapter,
     fake_lmcache_modules,
 )
-from test_lmcache_mp_async_lookup import CHUNK, _Adapter, _Client, _Future
+from test_lmcache_mp_async_lookup import CHUNK, _Adapter, _Client
+from wait_helpers import WAIT_S, wait_until
 
 from atom.kv_transfer.offload.chunked_scheduler import ChunkedOffloadSchedulerBase
 from atom.kv_transfer.offload.metadata import (
@@ -26,22 +28,13 @@ from atom.kv_transfer.offload.metadata import (
     SaveSpec,
 )
 from atom.kv_transfer.offload.mp import lookup as mp_lookup
+from atom.kv_transfer.offload.mp import lookup_driver, transfer_thread
 from atom.kv_transfer.offload.mp import scheduler as mp_scheduler
-from atom.kv_transfer.offload.mp import transfer_thread
 from atom.kv_transfer.offload.mp import worker as mp_worker
 from atom.kv_transfer.offload.mp.lookup_driver import _LockedAdapter
 from atom.model_engine.sequence import SequenceStatus
 from tests.lmcache_mp_support import bare_mp_scheduler
 from tests.lmcache_mp_support import shipped_tokens as _shipped_tokens
-
-
-def _wait_until(predicate, timeout=5.0):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(0.001)
-    return predicate()
 
 
 def _driven_client(adapter, window=4):
@@ -67,9 +60,23 @@ class _PerRequestClient(_Client):
 
     def query_prefetch_status(self, request_id):
         self.status_queries.append(request_id)
-        if not self.ready.is_set():
-            return _Future(None, done=False)
-        return _Future(self.chunks)
+        return _StatusInFlight(self.ready, self.chunks)
+
+
+class _StatusInFlight:
+    """A status query in flight until `ready` is set, then answered: the
+    same future completes, as the server's does."""
+
+    def __init__(self, ready: threading.Event, chunks: int):
+        self._ready = ready
+        self._chunks = chunks
+
+    def query(self):
+        return self._ready.is_set()
+
+    def result(self, timeout=None):
+        assert self._ready.is_set(), "result() of a status still in flight"
+        return self._chunks
 
 
 # ── lookup driver ────────────────────────────────────────────────────────
@@ -82,7 +89,7 @@ def test_driver_sends_and_answers_an_offered_lookup_without_a_pump():
     try:
         assert client.offer("req", lambda: list(range(10)))
         # Nobody pumps: the driver sends it and chains the status query.
-        assert _wait_until(lambda: "req" in client._async_hits)
+        wait_until(lambda: "req" in client._async_hits, "the answer to req")
         assert len(fake.lookups) == 1
         assert client.driver_stats["sent"] == 1
         # Admission consumes it with no second round trip.
@@ -108,31 +115,35 @@ def test_offered_and_submitted_lookups_key_under_the_prompts_salt(monkeypatch, s
     try:
         assert client.offer("offered", lambda: list(range(8)), **configs)
         assert client.submit(list(range(8)), "submitted", **configs)
-        assert _wait_until(lambda: len(adapter._client.lookups) == 2)
+        wait_until(lambda: len(adapter._client.lookups) == 2, "both lookups")
     finally:
         client.close()
     assert [key.cache_salt for key, _ in adapter._client.lookups] == [salt, salt]
 
 
-def test_driver_keeps_answered_plus_in_flight_lookups_within_the_window():
+def test_driver_keeps_answered_plus_in_flight_lookups_within_the_window(
+    monkeypatch,
+):
+    # Only a wake-up can move an idle driver within the waits below.
+    monkeypatch.setattr(lookup_driver, "_DRIVER_IDLE_S", 10 * WAIT_S)
     fake = _PerRequestClient(chunks=1)
     adapter = _Adapter(fake)
     client = _driven_client(adapter, window=2)
     try:
         for i in range(5):
             client.offer(f"r{i}", lambda i=i: list(range(8 + i)))
-        assert _wait_until(lambda: len(client._async_hits) == 2)
+        wait_until(lambda: len(client._async_hits) == 2, "two answers")
         time.sleep(0.02)
         assert len(fake.lookups) == 2  # held: answered ones keep read locks
         assert list(client._offered) == ["r2", "r3", "r4"]
         # Consuming one frees a slot for the next arrival, in order, at once
         # rather than after the driver's idle wake.
         assert client.lookup(list(range(8)), "r0") == CHUNK
-        assert _wait_until(lambda: "r2" in client._async_hits, timeout=0.5)
+        wait_until(lambda: "r2" in client._async_hits, "r2 once r0 is consumed")
         assert len(fake.lookups) == 3
         # So does discarding an answered one.
         client.discard("r1")
-        assert _wait_until(lambda: "r3" in client._async_hits, timeout=0.5)
+        wait_until(lambda: "r3" in client._async_hits, "r3 once r1 is discarded")
         assert len(fake.lookups) == 4
     finally:
         client.close()
@@ -167,12 +178,12 @@ def test_driver_skips_a_request_that_stopped_waiting_and_discard_drops_offers():
     client = _driven_client(adapter, window=1)
     try:
         client.offer("held", lambda: list(range(8)))
-        assert _wait_until(lambda: "held" in client._async_hits)
+        wait_until(lambda: "held" in client._async_hits, "the answer to held")
         client.offer("gone", lambda: None)  # admitted or aborted meanwhile
         client.offer("dropped", lambda: list(range(8)))
         client.discard("dropped")
         client.discard("held")  # answered: its locks are released now
-        assert _wait_until(lambda: not client._offered)
+        wait_until(lambda: not client._offered, "the driver to take every offer")
         time.sleep(0.02)
         assert len(fake.lookups) == 1
         assert adapter.freed and adapter.freed[0]["end"] == CHUNK
@@ -186,14 +197,17 @@ def test_driver_releases_an_answer_left_unconsumed_and_asks_again(monkeypatch):
     client = _driven_client(adapter)
     try:
         client.offer("req", lambda: list(range(8)))
-        assert _wait_until(lambda: "req" in client._async_hits)
+        wait_until(lambda: "req" in client._async_hits, "the answer to req")
         with client._lock:
             client._answered_at["req"] -= client._max_unconsumed_hold_s + 1
         client._driver.notify()
-        assert _wait_until(lambda: client.driver_stats["stale_released"] == 1)
+        wait_until(
+            lambda: client.driver_stats["stale_released"] == 1,
+            "the stale answer's release",
+        )
         assert adapter.freed[0]["end"] == CHUNK
-        assert _wait_until(lambda: len(fake.lookups) == 2)
-        assert _wait_until(lambda: "req" in client._async_hits)
+        wait_until(lambda: len(fake.lookups) == 2, "req's second lookup")
+        wait_until(lambda: "req" in client._async_hits, "req's fresh answer")
         # The fresh answer is not a detached lookup's: no save floor report.
         assert client.pop_discarded_hits() == {}
     finally:
@@ -250,7 +264,7 @@ def test_scheduler_offers_only_waiting_requests_to_the_driver():
             status=SequenceStatus.RUNNING,
         )
         sched.offer_lookups([waiting, running])
-        assert _wait_until(lambda: "1" in client._async_hits)
+        wait_until(lambda: "1" in client._async_hits, "the waiting request's answer")
         time.sleep(0.02)
         assert [key[1] for key, _ in adapter._client.lookups] == [
             mp_lookup._mp_session_id(client._config, "1")
@@ -298,7 +312,7 @@ def test_transfer_thread_runs_in_order_off_the_caller_and_returns_arguments():
             thread.submit(
                 lambda i, marker: seen.append((i, threading.current_thread())), i, i
             )
-        assert thread.drain(5.0)
+        assert thread.drain(WAIT_S)
         assert [i for i, _ in seen] == list(range(20))
         assert all(t is not caller for _, t in seen)
         assert len(thread.take_spent()) == 20
@@ -315,7 +329,7 @@ def test_transfer_thread_reraises_a_failed_submission_on_the_caller():
             raise RuntimeError("duplicate operation")
 
         thread.submit(fail)
-        assert thread.drain(5.0)
+        assert thread.drain(WAIT_S)
         with pytest.raises(RuntimeError, match="duplicate operation"):
             thread.raise_error()
         thread.raise_error()  # reported once
@@ -332,7 +346,7 @@ def test_an_asked_round_polls_before_the_rest_of_the_queue():
 
     def first():
         running.set()
-        gate.wait(5.0)
+        gate.wait(WAIT_S)
         order.append("first")
 
     thread = transfer_thread._TransferThread(
@@ -340,12 +354,12 @@ def test_an_asked_round_polls_before_the_rest_of_the_queue():
     )
     try:
         thread.submit(first)
-        assert running.wait(5.0)
+        assert running.wait(WAIT_S)
         thread.submit(order.append, "second")
         thread.submit(order.append, "third")
         thread.look(0)
         gate.set()
-        assert thread.drain(5.0)
+        assert thread.drain(WAIT_S)
         after = order[order.index("first") :]
         assert after[:2] == ["first", "poll"]
     finally:
@@ -363,7 +377,7 @@ def test_a_failed_poll_round_stops_the_polling(caplog):
 
     thread = transfer_thread._TransferThread("mp-transfer-test", poll=poll)
     try:
-        assert thread.wait_round(thread.request_round(), 5.0)
+        assert thread.wait_round(thread.request_round(), WAIT_S)
         assert not thread.wait_round(thread.request_round(), 5.0)
         assert len(rounds) == 1
         assert caplog.text.count("transfer poll failed") == 1
@@ -387,12 +401,12 @@ def test_the_polling_timer_runs_only_while_transfers_are_in_flight():
 
     thread = transfer_thread._TransferThread("mp-transfer-test", poll=poll)
     try:
-        assert thread.wait_round(thread.request_round(), 5.0)
+        assert thread.wait_round(thread.request_round(), WAIT_S)
         time.sleep(4 * transfer_thread._IDLE_POLL_S)
         assert len(rounds) == 1
         in_flight[0] = True
         target = thread.request_round()
-        assert thread.wait_round(target + 2, 5.0)
+        assert thread.wait_round(target + 2, WAIT_S)
     finally:
         thread.close(5.0)
 
@@ -499,7 +513,7 @@ def test_threaded_same_step_save_goes_out_once_its_forward_fence_completes():
         worker.start_load_kv(
             _meta(_save(1, after_forward=False), _save(2, after_forward=True))
         )
-        worker._transfer.drain(5.0)
+        assert worker._transfer.drain(WAIT_S)
         # The earlier-step save goes out behind the pre-forward fence ...
         assert _submitted(adapter) == [("atom-offload-dp0:1", "fence0")]
         worker.after_forward()
@@ -507,7 +521,7 @@ def test_threaded_same_step_save_goes_out_once_its_forward_fence_completes():
         # ... the same-step one waits for the fence recorded after the forward
         assert len(adapter.saves) == 1
         worker.fences[1].done.set()
-        assert worker._transfer.drain(5.0)
+        assert worker._transfer.drain(WAIT_S)
         assert _submitted(adapter)[1] == ("atom-offload-dp0:2", "fence1")
         assert adapter.kwargs == [{"producer_event_recorded": True}] * 2
         worker.get_finished()
@@ -536,7 +550,7 @@ def test_same_step_saves_left_by_a_missing_hook_go_out_in_get_finished():
     try:
         worker.start_load_kv(_meta(_save(4, after_forward=True)))
         worker.get_finished()  # the runner never called after_forward
-        assert worker._transfer.drain(5.0)
+        assert worker._transfer.drain(WAIT_S)
         assert _submitted(adapter) == [("atom-offload-dp0:4", "fence0")]
         assert worker._late_flush_logged
     finally:
@@ -553,7 +567,7 @@ def test_transfer_thread_holds_later_submissions_behind_an_unready_one():
         time.sleep(0.02)
         assert seen == []
         gate.set()
-        assert thread.drain(5.0)
+        assert thread.drain(WAIT_S)
         assert seen == ["same-step save", "next load"]
     finally:
         thread.close(5.0)
@@ -577,7 +591,7 @@ def test_threaded_save_failure_stops_the_engine_on_the_forward_thread():
     try:
         worker._completed_save_operations.add("save:4")
         worker.start_load_kv(_meta(_save(4, after_forward=False)))
-        worker._transfer.drain(5.0)
+        assert worker._transfer.drain(WAIT_S)
         with pytest.raises(RuntimeError, match="duplicate"):
             worker.get_finished()
     finally:

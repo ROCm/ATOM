@@ -318,6 +318,38 @@ cast-transpose, fused SwiGLU/norm quant, transpose cache, weight-quant-once,
 etc.) plus `--linear-fp8 --fp8-format hybrid --linear-fp8-scaling delayed`.
 BF16 keeps only the precision-agnostic fusions (SwiGLU, residual-norm).
 
+## DeepSpeed ZeRO
+
+The optional DeepSpeed path supports ZeRO-1/2 with BF16 or Lumen FP8 compute,
+and ZeRO-3 with BF16 compute. Install the pinned extra or build the dedicated
+example image:
+
+```bash
+pip install hjson==3.1.0
+pip install --no-deps accelerate==1.14.0 deepspeed==0.19.8
+pip install --no-deps -e ./atomrl
+
+docker build -f atomrl/lumen/examples/llama2/Dockerfile.deepspeed \
+    -t atomrl-lumen-deepspeed .
+```
+
+`--no-deps` is required for DeepSpeed in ROCm images; unconstrained pip
+resolution can replace the image's ROCm PyTorch/Triton with CUDA wheels.
+
+Run the aligned LLaMA2-7B example with eight GPUs:
+
+```bash
+ZERO_STAGE=2 PRECISION=bf16 \
+    bash atomrl/lumen/examples/llama2/run_deepspeed_pretrain_llama2_7b.sh
+
+ZERO_STAGE=2 PRECISION=fp8 FP8_SCALING=dynamic \
+    bash atomrl/lumen/examples/llama2/run_deepspeed_pretrain_llama2_7b.sh
+```
+
+Parameter and optimizer offload, DeepSpeed-native FP8, and FP8 ZeRO-3 are
+rejected before model mutation. Checkpoint resume requires the same world size
+as the original run; elastic world-size resume is not supported.
+
 ### Model config
 
 32 layers · hidden 4096 · FFN 11008 · 32 heads (no GQA) · RoPE base 1e4 · RMSNorm · SwiGLU.

@@ -8,15 +8,15 @@ injection GEMM and the injection combine: seven launches around two small
 replicated GEMMs. Here the combine of the previous sub-layer is deferred into
 the next hyper-connection and the work is regrouped as:
 
-* one or two tokens, two launches:
+* one or two tokens of a geometry `hc_row_chunks` covers, two launches:
   `_hc_pre_kernel` combines, normalizes and multiplies by the concatenated
   `[down | inject]` weight, split-K over the four streams (each program
   normalizes only its own stream); `_hc_mix_kernel` sums the four partials,
   applies the scaled SiLU, the up projection and the gated stream mean.
   Both use CUDA-core dot products: at one row the MFMA operand shuffles
   through LDS cost more than they save.
-* larger batches: `_hc_combine_norm_kernel`, then the two GEMMs (one of them
-  concatenated) around the existing SiLU and gated-mean kernels.
+* every other batch: `_hc_combine_norm_kernel`, then the two GEMMs (one of
+  them concatenated) around the existing SiLU and gated-mean kernels.
 
 Rounding follows the unfused path: combined streams, normalized values, GEMM
 outputs and the scaled SiLU input/output are rounded to BF16 before use.
@@ -25,6 +25,7 @@ outputs and the scaled SiLU input/output are rounded to BF16 before use.
 import torch
 import triton
 import triton.language as tl
+from aiter.ops.triton.utils.fast_launch import fast_launch
 
 # Batches from which the multi-row combine+norm kernel is used (prefill).
 COMBINE_NORM_ROWS_MIN_M = 256
@@ -102,10 +103,12 @@ def _hc_pre_kernel(
     COMBINE: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
+    NK: tl.constexpr,
 ):
-    """Program (N tile, stream, row). The stream's five K chunks are unrolled
-    so every weight and activation load is issued before any arithmetic."""
-    tl.static_assert(H == 5 * BK)
+    """Program (N tile, stream, row). The stream's NK (four or five) K chunks
+    are unrolled so every weight and activation load is issued before any
+    arithmetic."""
+    tl.static_assert(H == NK * BK)
     pid_n = tl.program_id(0)
     s = tl.program_id(1)
     row = tl.program_id(2).to(tl.int64)
@@ -123,7 +126,8 @@ def _hc_pre_kernel(
     w1 = _hc_w_chunk(w_ptr, ns, nmask, base + 1 * BK, KT, BK)
     w2 = _hc_w_chunk(w_ptr, ns, nmask, base + 2 * BK, KT, BK)
     w3 = _hc_w_chunk(w_ptr, ns, nmask, base + 3 * BK, KT, BK)
-    w4 = _hc_w_chunk(w_ptr, ns, nmask, base + 4 * BK, KT, BK)
+    if NK == 5:
+        w4 = _hc_w_chunk(w_ptr, ns, nmask, base + 4 * BK, KT, BK)
     inj = 0.0
     if COMBINE:
         raw = tl.load(raw_ptr + s).to(tl.float32)
@@ -133,9 +137,14 @@ def _hc_pre_kernel(
     x1 = _hc_row_chunk(h_ptr, block_ptr, 0, base, 1 * BK, inj, COMBINE, BK)
     x2 = _hc_row_chunk(h_ptr, block_ptr, 0, base, 2 * BK, inj, COMBINE, BK)
     x3 = _hc_row_chunk(h_ptr, block_ptr, 0, base, 3 * BK, inj, COMBINE, BK)
-    x4 = _hc_row_chunk(h_ptr, block_ptr, 0, base, 4 * BK, inj, COMBINE, BK)
+    if NK == 5:
+        x4 = _hc_row_chunk(h_ptr, block_ptr, 0, base, 4 * BK, inj, COMBINE, BK)
     sumsq = tl.sum(x0 * x0, 0) + tl.sum(x1 * x1, 0) + tl.sum(x2 * x2, 0)
-    sumsq += tl.sum(x3 * x3, 0) + tl.sum(x4 * x4, 0)
+    if NK == 5:
+        # chunks 3 and 4 added to each other first, as five always were
+        sumsq += tl.sum(x3 * x3, 0) + tl.sum(x4 * x4, 0)
+    else:
+        sumsq += tl.sum(x3 * x3, 0)
     rstd = tl.math.rsqrt(sumsq / H + eps)
     acc = _hc_norm_dot(
         x0,
@@ -185,18 +194,19 @@ def _hc_pre_kernel(
         COMBINE,
         BK,
     )
-    acc += _hc_norm_dot(
-        x4,
-        w4,
-        rstd,
-        norm_w_ptr,
-        h_out_ptr,
-        normed_ptr,
-        base + 4 * BK,
-        pid_n,
-        COMBINE,
-        BK,
-    )
+    if NK == 5:
+        acc += _hc_norm_dot(
+            x4,
+            w4,
+            rstd,
+            norm_w_ptr,
+            h_out_ptr,
+            normed_ptr,
+            base + 4 * BK,
+            pid_n,
+            COMBINE,
+            BK,
+        )
     tl.store(part_ptr + s * NOUT + ns, acc, mask=nmask)
 
 
@@ -296,6 +306,9 @@ def _hc_gated_mean_tiled_kernel(
     )
 
 
+_hc_gated_mean_tiled = fast_launch(_hc_gated_mean_tiled_kernel, by_specialization=True)
+
+
 def hc_gated_mean(
     normed: torch.Tensor,
     gate: torch.Tensor,
@@ -310,7 +323,7 @@ def hc_gated_mean(
     if m and hidden % bh == 0 and gate.stride(0) == normed.stride(0):
         if out is None:
             out = torch.empty((m, hidden), dtype=normed.dtype, device=normed.device)
-        _hc_gated_mean_tiled_kernel[(triton.cdiv(m, rb), hidden // bh)](
+        _hc_gated_mean_tiled[(triton.cdiv(m, rb), hidden // bh)](
             normed,
             gate,
             out,
@@ -367,6 +380,9 @@ def _hc_gated_mean_quant_kernel(
     tl.store(scale_ptr + rows, scale, mask=rows < M)
 
 
+_hc_gated_mean_quant = fast_launch(_hc_gated_mean_quant_kernel, by_specialization=True)
+
+
 def hc_gated_mean_quant(
     normed: torch.Tensor, gate: torch.Tensor, hc: int, quant_dtype: torch.dtype
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -387,7 +403,7 @@ def hc_gated_mean_quant(
     scale = torch.empty((m, 1), dtype=torch.float32, device=normed.device)
     if m:
         rb = 1
-        _hc_gated_mean_quant_kernel[(triton.cdiv(m, rb),)](
+        _hc_gated_mean_quant[(triton.cdiv(m, rb),)](
             normed,
             gate,
             out,
@@ -443,6 +459,9 @@ def _hc_combine_norm_kernel(
         (x * rstd * g).to(normed_ptr.dtype.element_ty),
         mask=mask,
     )
+
+
+_hc_combine_norm = fast_launch(_hc_combine_norm_kernel, by_specialization=True)
 
 
 @triton.jit
@@ -505,6 +524,18 @@ def _hc_combine_norm_rows_kernel(
     tl.store(normed_ptr + oh + cb, (fb * rstd[:, None] * gb).to(dt), mask=rmask)
 
 
+_hc_combine_norm_rows = fast_launch(
+    _hc_combine_norm_rows_kernel, by_specialization=True
+)
+
+
+def hc_row_chunks(hidden: int, hc: int) -> int:
+    """How many 512-wide K chunks `hc_rows` splits a stream into: four or five
+    of four streams, the geometries it is built and measured for; else 0."""
+    chunks, rest = divmod(hidden, 512)
+    return chunks if hc == 4 and not rest and chunks in (4, 5) else 0
+
+
 def hc_rows(
     h: torch.Tensor,
     norm_weight: torch.Tensor,
@@ -513,13 +544,15 @@ def hc_rows(
     eps: float,
     hc: int,
     has_inject: bool,
+    chunks: int,
     block_out: torch.Tensor | None = None,
     raw: torch.Tensor | None = None,
 ):
     """Deferred combine + full mix, one program set per token.
 
     Returns (streams, mixed, inject logits or None). Rows re-read the weights,
-    which stay cache resident, so this is for small batches.
+    which stay cache resident, so this is for small batches. `chunks` is the
+    geometry's `hc_row_chunks`, four or five.
     """
     m, width = h.shape
     hidden = width // hc
@@ -548,7 +581,8 @@ def hc_rows(
         NOUT=nout,
         COMBINE=combine,
         BN=bn,
-        BK=hidden // 5,
+        BK=hidden // chunks,
+        NK=chunks,
         num_warps=4,
     )
     mixed = torch.empty((m, hidden), dtype=h.dtype, device=h.device)
@@ -599,7 +633,7 @@ def hc_combine_norm(
     bb = hidden - ba
     if m >= COMBINE_NORM_ROWS_MIN_M and bb > 0 and bb & (bb - 1) == 0:
         rb = 2
-        _hc_combine_norm_rows_kernel[(triton.cdiv(m, rb), hc)](
+        _hc_combine_norm_rows[(triton.cdiv(m, rb), hc)](
             h,
             block_out if combine else h,
             raw if combine else h,
@@ -621,7 +655,7 @@ def hc_combine_norm(
         )
         return h_new, normed
     if m:
-        _hc_combine_norm_kernel[(m, hc)](
+        _hc_combine_norm[(m, hc)](
             h,
             block_out if combine else h,
             raw if combine else h,

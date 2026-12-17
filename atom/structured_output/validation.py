@@ -536,7 +536,10 @@ def validate_execution_options(
     multimodal=False,
     relaxed_mtp=False,
     synthetic=False,
+    custom_stops=False,
 ):
+    """Refuses a grammar the deployment or request cannot run. `custom_stops`: the
+    request has stops of its own that `params` does not carry (given as ids)."""
     from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
 
     if getattr(config, "pipeline_parallel_size", 1) > 1:
@@ -555,7 +558,7 @@ def validate_execution_options(
     spec = getattr(config, "speculative_config", None)
     if synthetic or getattr(spec, "synthetic_acceptance_rates", None):
         raise ValueError("Structured output cannot use synthetic forced acceptance")
-    if params.ignore_eos or params.stop_strings:
+    if params.ignore_eos or params.stop_strings or custom_stops:
         raise ValueError(
             "Structured output does not support ignore_eos or custom stop strings"
         )
@@ -724,6 +727,7 @@ async def configure_tool_call_grammar(
     multimodal=False,
     relaxed_mtp=False,
     synthetic=False,
+    custom_stops=False,
 ):
     """Hold the tool calls of a request without a response format to the
     declared schemas, when the parser declares a grammar for them.
@@ -756,6 +760,7 @@ async def configure_tool_call_grammar(
             multimodal=multimodal,
             relaxed_mtp=relaxed_mtp,
             synthetic=synthetic,
+            custom_stops=custom_stops,
         )
         sampling_params.json_schema = TOOL_CALL_GRAMMAR_SCHEMA
         sampling_params.structured_tool_format = fmt
@@ -798,6 +803,7 @@ async def configure_request(
     relaxed_mtp=False,
     synthetic=False,
     strict_schemas=None,
+    custom_stops=False,
 ):
     if schema is None and not strict_schemas:
         return
@@ -808,6 +814,7 @@ async def configure_request(
         multimodal=multimodal,
         relaxed_mtp=relaxed_mtp,
         synthetic=synthetic,
+        custom_stops=custom_stops,
     )
     tool_format = structured_tool_format(parser_cls, tools, tool_choice, strict_schemas)
     reasoning_end = structured_reasoning_marker(channel, tokenizer)

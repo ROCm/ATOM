@@ -3,9 +3,12 @@
 
 import functools
 import inspect
+import logging
 
 import aiter
 import torch
+import triton
+import triton.language as tl
 from aiter import (
     QuantType,
     layernorm2d_fwd,
@@ -13,11 +16,8 @@ from aiter import (
     rmsnorm2d_fwd,
     rmsnorm2d_fwd_with_add,
 )
-from aiter.dist.communication_op import (
-    tensor_model_parallel_fused_allreduce_rmsnorm,
-    tensor_model_parallel_fused_allreduce_rmsnorm_quant,
-)
 from aiter.dist.parallel_state import get_tensor_model_parallel_world_size
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.ops.fused_qk_rmsnorm_group_quant import (
     fused_qk_rmsnorm_group_quant,
@@ -26,14 +26,21 @@ from aiter.ops.fused_qk_rmsnorm_group_quant import (
 from aiter.ops.gated_rmsnorm_fp8_group_quant import gated_rmsnorm_fp8_group_quant
 from aiter.ops.triton.fused_add_rmsnorm_pad import fused_add_rmsnorm_pad
 from aiter.ops.triton.quant.fused_mxfp8_quant import fused_dual_rmsnorm_mxfp8_quant
+from aiter.ops.triton.utils.fast_launch import fast_launch
 from torch import Tensor, nn
 from torch.overrides import handle_torch_function, has_torch_function_unary
 
 from atom.config import QuantizationConfig
+from atom.model_ops.communication_op import (
+    tensor_model_parallel_fused_allreduce_rmsnorm,
+    tensor_model_parallel_fused_allreduce_rmsnorm_quant,
+)
 from atom.model_ops.utils import atom_parameter
 from atom.quant_spec import LayerQuantConfig, should_skip_online_quant
 from atom.utils import envs
 from atom.utils.decorators import mark_trace
+
+logger = logging.getLogger("atom")
 
 
 def silu(input: Tensor, inplace: bool = False) -> Tensor:
@@ -210,7 +217,8 @@ def _aiter_rms_quant_fake(
         # FP8 per-block: scale=(M, ⌈N/128⌉) fp32, or E8M0 when the consuming
         # linear's weight scales are (`e8m0_scale`). Preshuffle GEMM expects
         # column-major; allocate (num_groups, M) row-major then view as
-        # (M, num_groups). Matches GemmaRMSNorm._forward_fused_fp8.
+        # (M, num_groups). The bytes match GemmaRMSNorm._forward_fused_fp8's,
+        # whose scale has strides (1, M); the GEMM reads the data pointer.
         out = torch.empty((M, N), dtype=fp8, device=x.device)
         num_groups = N // 128
         scale_dtype = torch.float8_e8m0fnu if e8m0_scale else torch.float32
@@ -411,7 +419,14 @@ class RMSNorm(nn.Module):
                 # directly, dropping a standalone per-token/per-group quant kernel
                 # from the hot path. `_aiter_transpose_scale` (resolved at init)
                 # selects the scale layout for that GEMM. The fused kernel does
-                # not support non-contiguous input.
+                # not support non-contiguous input. The quant type goes by
+                # name: the TBO routing compares it, and enum equality
+                # graph-breaks Dynamo.
+                quant_type = (
+                    "per_group"
+                    if self.quant_type.value == _QV_PER_1X128
+                    else "per_token"
+                )
                 if self.fused_quant_emit_bf16:
                     # Also emit the pre-quant bf16 normed activation for a
                     # co-consumer that runs in BF16 (GLM-5.2 DSA indexer).
@@ -421,7 +436,7 @@ class RMSNorm(nn.Module):
                             residual,
                             self.weight,
                             self.eps,
-                            quant_type=self.quant_type,
+                            quant_type=quant_type,
                             group_size=128,
                             transpose_scale=self._aiter_transpose_scale,
                             emit_bf16=True,
@@ -434,7 +449,7 @@ class RMSNorm(nn.Module):
                         residual,
                         self.weight,
                         self.eps,
-                        quant_type=self.quant_type,
+                        quant_type=quant_type,
                         group_size=128,
                         transpose_scale=self._aiter_transpose_scale,
                     )
@@ -796,6 +811,192 @@ def fused_ar_gemma_per_token_supported() -> bool:
     return True
 
 
+_GEMMA_RMSNORM_HIP_SUPPORTED: bool | None = None
+
+
+def _gemma_rmsnorm_hip_supported() -> bool:
+    """Whether aiter's HIP fused_qk_rmsnorm_group_quant supports the active GPU.
+
+    That HIP kernel emits CDNA-only ``v_pk_mul_f32`` instructions, which fail
+    hipcc JIT compilation on RDNA wave32 GPUs (``gfx11*`` / ``gfx120*``).
+    Evaluated lazily on first call (primed in ``GemmaRMSNorm.__init__``) and
+    cached in a plain module-level bool rather than ``functools.lru_cache``
+    because TorchDynamo ignores ``lru_cache`` wrappers and would otherwise
+    re-trace ``get_gfx_runtime()`` inside ``torch.compile`` frames.
+    Defaults to ``False`` (safe Triton fallback, with a one-time warning) when
+    the GPU arch cannot be determined, matching ``_runs_on_gfx950``.
+    """
+    global _GEMMA_RMSNORM_HIP_SUPPORTED
+    if _GEMMA_RMSNORM_HIP_SUPPORTED is not None:
+        return _GEMMA_RMSNORM_HIP_SUPPORTED
+    try:
+        from aiter.jit.utils.chip_info import get_gfx_runtime
+
+        arch = get_gfx_runtime()
+        if not isinstance(arch, str) or not arch:
+            logger.warning(
+                "GemmaRMSNorm: get_gfx_runtime() returned %r; falling back to "
+                "Triton GemmaRMSNorm instead of aiter HIP "
+                "fused_qk_rmsnorm_group_quant.",
+                arch,
+            )
+            _GEMMA_RMSNORM_HIP_SUPPORTED = False
+        else:
+            _GEMMA_RMSNORM_HIP_SUPPORTED = not arch.startswith(("gfx11", "gfx120"))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "GemmaRMSNorm: get_gfx_runtime() failed (%s); falling back to "
+            "Triton GemmaRMSNorm instead of aiter HIP "
+            "fused_qk_rmsnorm_group_quant.",
+            exc,
+        )
+        _GEMMA_RMSNORM_HIP_SUPPORTED = False
+    return _GEMMA_RMSNORM_HIP_SUPPORTED
+
+
+# Measured on AMD Radeon AI PRO R9700 (gfx1201, wave32) across
+# N in {256, 1024, 2048, 4096, 8192} x M in {1, 16, 128, 1024}:
+# num_warps=8 (256 threads) beats num_warps=4 across prefill shapes
+# (e.g. M=1024, N=4096: 23.04 us vs 29.34 us; N=1024: 26.07 us vs 38.62 us)
+# while staying within <=0.7 us of optimal on decode shapes (M=1..128).
+_GEMMA_RMSNORM_TRITON_NUM_WARPS: int = 8
+
+
+@triton.jit
+def _gemma_rmsnorm_triton_kernel(
+    x_ptr,
+    res_ptr,
+    w_ptr,
+    out_ptr,
+    res_out_ptr,
+    x_row_stride,
+    res_row_stride,
+    out_row_stride,
+    res_out_row_stride,
+    N,
+    eps,
+    HAS_RESIDUAL: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK_N)
+    mask = cols < N
+    x = tl.load(x_ptr + row * x_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    if HAS_RESIDUAL:
+        r = tl.load(res_ptr + row * res_row_stride + cols, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        x = x + r
+        res_out = x.to(out_ptr.dtype.element_ty)
+        tl.store(
+            res_out_ptr + row * res_out_row_stride + cols,
+            res_out,
+            mask=mask,
+        )
+        # Match GemmaRMSNorm.forward_static: BF16 rounds (x + residual) to BF16
+        # before FP32 variance/norm, whereas FP16 keeps the FP32 sum.
+        if out_ptr.dtype.element_ty == tl.bfloat16:
+            x = res_out.to(tl.float32)
+    var = tl.sum(x * x, axis=0) / N
+    rstd = tl.rsqrt(var + eps)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    y = x * rstd * (1.0 + w)
+    tl.store(
+        out_ptr + row * out_row_stride + cols,
+        y.to(out_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+def _triton_gemma_rmsnorm_fake(
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    return torch.empty(x_2d.shape, dtype=x_2d.dtype, device=x_2d.device)
+
+
+@torch_compile_guard(gen_fake=_triton_gemma_rmsnorm_fake)
+def _triton_gemma_rmsnorm_nores(
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    # Kernel assumes unit inner stride (stride(-1) == 1).
+    x_2d = x_2d.contiguous()
+    weight = weight.contiguous()
+    M, N = x_2d.shape
+    out = torch.empty_like(x_2d)
+    if M == 0:
+        return out
+    BLOCK_N = triton.next_power_of_2(N)
+    _gemma_rmsnorm_triton_kernel[(M,)](
+        x_2d,
+        x_2d,
+        weight,
+        out,
+        out,
+        x_2d.stride(0),
+        x_2d.stride(0),
+        out.stride(0),
+        out.stride(0),
+        N,
+        eps,
+        HAS_RESIDUAL=False,
+        BLOCK_N=BLOCK_N,
+        num_warps=_GEMMA_RMSNORM_TRITON_NUM_WARPS,
+    )
+    return out
+
+
+def _triton_gemma_rmsnorm_res_fake(
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    residual_2d: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return (
+        torch.empty(x_2d.shape, dtype=x_2d.dtype, device=x_2d.device),
+        torch.empty(x_2d.shape, dtype=x_2d.dtype, device=x_2d.device),
+    )
+
+
+@torch_compile_guard(gen_fake=_triton_gemma_rmsnorm_res_fake)
+def _triton_gemma_rmsnorm_res(
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    residual_2d: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # Kernel assumes unit inner stride (stride(-1) == 1).
+    x_2d = x_2d.contiguous()
+    residual_2d = residual_2d.contiguous()
+    weight = weight.contiguous()
+    M, N = x_2d.shape
+    out = torch.empty_like(x_2d)
+    res_out = torch.empty_like(x_2d)
+    if M == 0:
+        return out, res_out
+    BLOCK_N = triton.next_power_of_2(N)
+    _gemma_rmsnorm_triton_kernel[(M,)](
+        x_2d,
+        residual_2d,
+        weight,
+        out,
+        res_out,
+        x_2d.stride(0),
+        residual_2d.stride(0),
+        out.stride(0),
+        res_out.stride(0),
+        N,
+        eps,
+        HAS_RESIDUAL=True,
+        BLOCK_N=BLOCK_N,
+        num_warps=_GEMMA_RMSNORM_TRITON_NUM_WARPS,
+    )
+    return out, res_out
+
+
 class GemmaRMSNorm(nn.Module):
     """RMS normalization for Gemma.
 
@@ -811,18 +1012,30 @@ class GemmaRMSNorm(nn.Module):
         quant_config: LayerQuantConfig | None = None,
         write_bf16: bool = False,
         fused_allreduce: bool = False,
+        mxfp8_out: bool = False,
     ) -> None:
         super().__init__()
         self.weight = atom_parameter(torch.zeros(hidden_size))
         self.variance_epsilon = eps
         self.use_fused_quant = False
         self.per_token_quant = False
+        # per_1x32 FP8 (MXFP8: E4M3 values, an E8M0 scale per 32 columns), the
+        # input of a native MXFP8 linear (`gemma_rmsnorm_mxfp8`). Opt-in
+        # (`mxfp8_out`): a per_1x32 FP8 quant config alone keeps the bf16 norm,
+        # as for every caller whose next consumer wants bf16 (Qwen3-Next's
+        # `write_bf16` / `fused_allreduce` norms).
+        self.mxfp8_quant = False
         self.write_bf16 = write_bf16
         if quant_config is not None:
             from aiter import QuantType
 
             if quant_config.quant_type == QuantType.per_1x128:
                 self.use_fused_quant = True
+            elif mxfp8_out and _is_mxfp8(
+                quant_config.quant_type.value, quant_config.quant_dtype
+            ):
+                self.use_fused_quant = True
+                self.mxfp8_quant = True
             elif (
                 quant_config.quant_type == QuantType.per_Token
                 and envs.ATOM_FUSED_NORM_PER_TOKEN_QUANT
@@ -834,7 +1047,21 @@ class GemmaRMSNorm(nn.Module):
         self.fused_allreduce = (
             fused_allreduce and get_tensor_model_parallel_world_size() > 1
         )
-        if self.fused_allreduce and self.use_fused_quant:
+        if mxfp8_out and (not self.mxfp8_quant or write_bf16):
+            raise ValueError(
+                "GemmaRMSNorm(mxfp8_out=True) needs a per_1x32 FP8 quant config "
+                "and writes no bf16 copy"
+            )
+        # A folded all-reduce with an MXFP8 output takes aiter's AR + Gemma
+        # RMSNorm + MXFP8 op (`fused_allreduce_gemma_rms_norm_quant`); a caller
+        # checks `fused_allreduce_gemma_rms_norm_mxfp8_served` first.
+        if self.fused_allreduce and self.mxfp8_quant and not fused_ar_mxfp8_served():
+            raise ValueError(
+                "GemmaRMSNorm(fused_allreduce=True, mxfp8_out=True) needs aiter's "
+                "AR + Gemma RMSNorm + MXFP8 op on this arch and TP size "
+                "(fused_ar_mxfp8_served)"
+            )
+        if self.fused_allreduce and self.use_fused_quant and not self.mxfp8_quant:
             granularity = "per-token" if self.per_token_quant else "per-group"
             supported = (
                 fused_ar_gemma_per_token_supported()
@@ -848,6 +1075,10 @@ class GemmaRMSNorm(nn.Module):
                     f"{granularity} quant takes gemma_norm; this one would "
                     "silently normalize with x * w"
                 )
+        # Prime the cached GPU arch probe outside forward() so the first
+        # torch.compile trace never invokes get_gfx_runtime() (which can shell
+        # out) inside a Dynamo frame.
+        _gemma_rmsnorm_hip_supported()
 
     @staticmethod
     def forward_static(
@@ -888,41 +1119,18 @@ class GemmaRMSNorm(nn.Module):
         x: torch.Tensor,
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        # Use the aiter HIP fused_qk_rmsnorm_group_quant kernel in no-quant mode
-        # (q_out_scale=None) to perform Gemma RMSNorm + optional residual add.
-        # Same math as the Triton kernel: out = rmsnorm(x [+ residual]) * (1 + w),
-        # but executed by the aiter kernel for higher achieved bandwidth.
-        from aiter.ops.fused_qk_rmsnorm_group_quant import fused_qk_rmsnorm_group_quant
-
-        ori_shape = x.shape
-        x_2d = x.view(-1, ori_shape[-1])
-
-        out = torch.empty_like(x_2d)
-        if residual is not None:
-            residual_2d = residual.view(-1, ori_shape[-1])
-            res_out = torch.empty_like(x_2d)
-        else:
-            residual_2d = None
-            res_out = None
-
-        fused_qk_rmsnorm_group_quant(
-            q=x_2d,
-            q_weight=self.weight.data,
-            q_epsilon=self.variance_epsilon,
-            q_out_unquantized=out,
-            q_res_out=res_out,
-            q_residual=residual_2d,
-            gemma_norm=True,
-        )
-
-        out = out.view(ori_shape)
-        if residual is not None:
-            return out, res_out.view(ori_shape)
-        return out
+        return gemma_rms_norm(x, residual, self.weight.data, self.variance_epsilon)
 
     def _forward_fused_fp8(self, x, residual=None):
-        from aiter.ops.fused_qk_rmsnorm_group_quant import fused_qk_rmsnorm_group_quant
-        from aiter.utility.dtypes import fp8
+        if self.mxfp8_quant:
+            from atom.model_ops.gemma_rmsnorm_mxfp8 import gemma_rmsnorm_mxfp8
+
+            out_fp8, out_scale, res_out = gemma_rmsnorm_mxfp8(
+                x, self.weight, self.variance_epsilon, residual
+            )
+            if residual is not None:
+                return out_fp8, out_scale, None, res_out
+            return out_fp8, out_scale, None
 
         if self.per_token_quant:
             # No gemma_norm on aiter's rmsnorm_quant, so the norm and the quant
@@ -930,65 +1138,29 @@ class GemmaRMSNorm(nn.Module):
             # saving is on `_forward_fused_allreduce`, which has a one-kernel
             # per-token variant; this branch exists so layer 0 and any
             # all-reduce-free configuration return the same contract.
-            from aiter import get_hip_quant
-
-            normed = self.forward_cuda(x, residual)
-            res_out = None
-            if residual is not None:
-                normed, res_out = normed
-            out_fp8, out_scale = get_hip_quant(QuantType.per_Token)(
-                normed, quant_dtype=fp8
-            )
-            out_bf16 = normed if self.write_bf16 else None
-            if residual is not None:
-                return out_fp8, out_scale, out_bf16, res_out
-            return out_fp8, out_scale, out_bf16
-
-        transpose_scale = envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE
-        group_size = 128
-        M = x.shape[0]
-        N = x.shape[1]
-        num_groups = N // group_size
-
-        out_fp8 = torch.empty((M, N), dtype=fp8, device=x.device)
-        if transpose_scale:
-            # column-major: allocate (num_groups, M) then view as (M, num_groups)
-            out_scale = torch.empty(
-                (num_groups, M), dtype=torch.float32, device=x.device
-            ).view(M, num_groups)
-        else:
-            # row-major: allocate (M, num_groups) directly
-            out_scale = torch.empty(
-                (M, num_groups), dtype=torch.float32, device=x.device
-            )
-        out_bf16 = (
-            torch.empty((M, N), dtype=x.dtype, device=x.device)
-            if self.write_bf16
-            else None
-        )
-        res_out = torch.empty_like(x) if residual is not None else None
-
-        fused_qk_rmsnorm_group_quant(
-            out_fp8,
-            out_scale,
+            return per_token_fp8_quant(self.forward_cuda(x, residual), self.write_bf16)
+        return rms_norm_per_group_fp8_quant(
             x,
+            residual,
             self.weight,
             self.variance_epsilon,
-            q_out_unquantized=out_bf16,
-            q_res_out=res_out,
-            q_residual=residual,
-            group_size=group_size,
-            transpose_scale=transpose_scale,
+            group_size=128,
+            transpose_scale=envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE,
+            emit_bf16=self.write_bf16,
             gemma_norm=True,
         )
-        if residual is not None:
-            return out_fp8, out_scale, out_bf16, res_out
-        return out_fp8, out_scale, out_bf16
 
     def _forward_fused_allreduce(self, x, residual):
         # Same return contracts as _forward_fused_fp8 / forward_cuda. The kernel
         # reads the raw weight and applies (1 + w) itself (gemma_norm), so an
         # in-place weight update (rollout sync) is seen on the next call.
+        # Note: TP>1 fused all-reduce GemmaRMSNorm uses CDNA HIP kernels and is
+        # not supported on RDNA (gfx11*/gfx120*).
+        if self.mxfp8_quant:
+            out_fp8, out_scale, res_out = fused_allreduce_gemma_rms_norm_quant(
+                x, residual, self, "per_1x32", torch.float8_e4m3fn
+            )
+            return out_fp8, out_scale, None, res_out
         if self.use_fused_quant:
             # group_size stays at aiter's default 128 for per-token: its fast
             # one-kernel branch is keyed on `quant_type == "per_token" and
@@ -1036,13 +1208,194 @@ class GemmaRMSNorm(nn.Module):
         return self.forward_cuda(x, residual)
 
 
+def gemma_rms_norm(
+    x: torch.Tensor,
+    residual: torch.Tensor | None,
+    weight: torch.Tensor,
+    eps: float,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Gemma RMSNorm, ``x * (1 + w)`` from the raw weight, after an optional
+    residual add: ``out``, or ``(out, residual_out)``."""
+    ori_shape = x.shape
+    if not _gemma_rmsnorm_hip_supported():
+        x_2d = x.reshape(-1, ori_shape[-1])
+        if residual is not None:
+            residual_2d = residual.reshape(-1, ori_shape[-1])
+            out, res_out = _triton_gemma_rmsnorm_res(x_2d, weight, residual_2d, eps)
+            return out.view(ori_shape), res_out.view(ori_shape)
+        out = _triton_gemma_rmsnorm_nores(x_2d, weight, eps)
+        return out.view(ori_shape)
+
+    # Use the aiter HIP fused_qk_rmsnorm_group_quant kernel in no-quant mode
+    # (q_out_scale=None) to perform Gemma RMSNorm + optional residual add.
+    # Same math as the Triton kernel: out = rmsnorm(x [+ residual]) * (1 + w),
+    # but executed by the aiter kernel for higher achieved bandwidth.
+    x_2d = x.view(-1, ori_shape[-1])
+
+    out = torch.empty_like(x_2d)
+    if residual is not None:
+        residual_2d = residual.view(-1, ori_shape[-1])
+        res_out = torch.empty_like(x_2d)
+    else:
+        residual_2d = None
+        res_out = None
+
+    fused_qk_rmsnorm_group_quant(
+        q=x_2d,
+        q_weight=weight,
+        q_epsilon=eps,
+        q_out_unquantized=out,
+        q_res_out=res_out,
+        q_residual=residual_2d,
+        gemma_norm=True,
+    )
+
+    out = out.view(ori_shape)
+    if residual is not None:
+        return out, res_out.view(ori_shape)
+    return out
+
+
+def add_rms_norm(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    gemma_norm: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(norm(x + residual), x + residual)``: RMSNorm with ``x * w``, or
+    Gemma's ``x * (1 + w)``."""
+    if gemma_norm:
+        return gemma_rms_norm(x, residual, weight, eps)
+    return rmsnorm2d_fwd_with_add_(x, weight, residual, eps, x.shape[-1])
+
+
+def per_token_fp8_quant(
+    norm_out: torch.Tensor | tuple[torch.Tensor, torch.Tensor], emit_bf16: bool
+) -> tuple[torch.Tensor, ...]:
+    """A norm's output -- ``normed``, or ``(normed, residual_out)`` -- FP8
+    quantized per token: ``(fp8, scale, bf16)``, plus ``residual_out`` if the
+    norm added a residual. ``bf16`` is ``normed`` if ``emit_bf16``, else None."""
+    from aiter import get_hip_quant
+    from aiter.utility.dtypes import fp8
+
+    normed, res_out = norm_out if isinstance(norm_out, tuple) else (norm_out, None)
+    out_fp8, out_scale = get_hip_quant(QuantType.per_Token)(normed, quant_dtype=fp8)
+    out_bf16 = normed if emit_bf16 else None
+    if res_out is not None:
+        return out_fp8, out_scale, out_bf16, res_out
+    return out_fp8, out_scale, out_bf16
+
+
+def rms_norm_per_group_fp8_quant(
+    x: torch.Tensor,
+    residual: torch.Tensor | None,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    group_size: int,
+    transpose_scale: bool,
+    emit_bf16: bool,
+    gemma_norm: bool,
+) -> tuple[torch.Tensor, ...]:
+    """RMSNorm (Gemma's if ``gemma_norm``) after an optional residual add, FP8
+    quantized per group of ``group_size`` in one kernel: ``(fp8, scale,
+    bf16)``, plus ``residual_out`` after a residual add. ``bf16`` is the normed
+    activation if ``emit_bf16``, else None; ``transpose_scale`` lays ``scale``
+    out column-major."""
+    from aiter.utility.dtypes import fp8
+
+    if gemma_norm and not _gemma_rmsnorm_hip_supported():
+        raise NotImplementedError(
+            "GemmaRMSNorm per-group fused FP8 quant requires aiter's HIP "
+            "fused_qk_rmsnorm_group_quant kernel (CDNA v_pk_mul_f32), "
+            "which is unsupported on RDNA (gfx11*/gfx120*) architectures."
+        )
+
+    M = x.shape[0]
+    N = x.shape[1]
+    num_groups = N // group_size
+
+    out_fp8 = torch.empty((M, N), dtype=fp8, device=x.device)
+    if transpose_scale:
+        # column-major, stride (1, M), as aiter's fused all-reduce returns it
+        out_scale = torch.empty(
+            (num_groups, M), dtype=torch.float32, device=x.device
+        ).transpose(0, 1)
+    else:
+        # row-major: allocate (M, num_groups) directly
+        out_scale = torch.empty((M, num_groups), dtype=torch.float32, device=x.device)
+    out_bf16 = (
+        torch.empty((M, N), dtype=x.dtype, device=x.device) if emit_bf16 else None
+    )
+    res_out = torch.empty_like(x) if residual is not None else None
+
+    fused_qk_rmsnorm_group_quant(
+        out_fp8,
+        out_scale,
+        x,
+        weight,
+        eps,
+        q_out_unquantized=out_bf16,
+        q_res_out=res_out,
+        q_residual=residual,
+        group_size=group_size,
+        transpose_scale=transpose_scale,
+        gemma_norm=gemma_norm,
+    )
+    if residual is not None:
+        return out_fp8, out_scale, out_bf16, res_out
+    return out_fp8, out_scale, out_bf16
+
+
+def add_rms_norm_per_token_fp8_quant(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    emit_bf16: bool,
+    gemma_norm: bool,
+) -> tuple[torch.Tensor, ...]:
+    """Residual add, RMSNorm (Gemma's if ``gemma_norm``) and per-token FP8 quant
+    in one kernel: ``(fp8, scale, bf16, residual_out)``. ``bf16`` is the normed
+    activation if ``emit_bf16``, else None."""
+    from aiter.utility.dtypes import fp8
+
+    if gemma_norm and not _gemma_rmsnorm_hip_supported():
+        raise NotImplementedError(
+            "GemmaRMSNorm per-token fused FP8 quant requires aiter's HIP "
+            "fused_qk_rmsnorm_per_token_quant kernel (CDNA v_pk_mul_f32), "
+            "which is unsupported on RDNA (gfx11*/gfx120*) architectures."
+        )
+
+    out_fp8 = torch.empty(x.shape, dtype=fp8, device=x.device)
+    out_scale = torch.empty((x.shape[0], 1), dtype=torch.float32, device=x.device)
+    out_bf16 = torch.empty_like(x) if emit_bf16 else None
+    res_out = torch.empty_like(x)
+    fused_qk_rmsnorm_per_token_quant(
+        out_fp8,
+        out_scale,
+        x,
+        weight,
+        eps,
+        q_out_unquantized=out_bf16,
+        q_res_out=res_out,
+        q_residual=residual,
+        gemma_norm=gemma_norm,
+    )
+    return out_fp8, out_scale, out_bf16, res_out
+
+
 def fused_allreduce_gemma_rms_norm(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,
     norm: GemmaRMSNorm,
+    reduced: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """MiniMax-M3 helper for delayed TP all-reduce followed by Gemma RMSNorm."""
-    if get_tensor_model_parallel_world_size() > 1:
+    """MiniMax-M3 helper for delayed TP all-reduce followed by Gemma RMSNorm.
+    ``reduced``: the input is already all-reduced (TP MegaMoE)."""
+    if get_tensor_model_parallel_world_size() > 1 and not reduced:
         return tensor_model_parallel_fused_allreduce_rmsnorm(
             hidden_states.contiguous(),
             residual,
@@ -1057,37 +1410,122 @@ def fused_allreduce_gemma_rms_norm_quant(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,
     norm: GemmaRMSNorm,
+    quant_type: str = "per_token",
+    quant_dtype: torch.dtype | None = None,
+    *,
+    reduced: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """MiniMax-M3 helper for AR + Gemma RMSNorm + per-token FP8 quant."""
-    if get_tensor_model_parallel_world_size() > 1:
+    """MiniMax-M3 helper for AR + Gemma RMSNorm + quant: (values, scales,
+    residual). ``(quant_type, quant_dtype)`` as aiter's fused op takes them:
+    ``"per_token"`` FP8 (the default, one scale a row), or ``"per_1x32"`` with
+    ``torch.float8_e4m3fn``, MXFP8 (row-major group-32 E8M0 scales).
+    At TP 1, or when ``reduced``, the norm and then the same quant, in launches
+    of their own."""
+    mxfp8 = quant_type == "per_1x32" and quant_dtype == torch.float8_e4m3fn
+    if not mxfp8 and (quant_type, quant_dtype) != ("per_token", None):
+        raise ValueError(
+            f"no fused AR + Gemma RMSNorm quant {quant_type} {quant_dtype}: "
+            "per_token FP8, or per_1x32 float8_e4m3fn (MXFP8)"
+        )
+    if get_tensor_model_parallel_world_size() > 1 and not reduced:
         out_fp8, residual_out, scale_out = (
             tensor_model_parallel_fused_allreduce_rmsnorm_quant(
                 hidden_states.contiguous(),
                 residual,
                 norm.weight,
                 norm.variance_epsilon,
-                quant_type="per_token",
+                quant_type=quant_type,
                 gemma_norm=True,
+                quant_dtype=quant_dtype,
             )
         )
         return out_fp8, scale_out, residual_out
 
-    from aiter import get_hip_quant
-    from aiter.utility.dtypes import fp8
+    if mxfp8:
+        # add + norm + MXFP8 quant in one launch (the bytes of the norm, then
+        # ``quantize_fp8``)
+        from atom.model_ops.gemma_rmsnorm_mxfp8 import gemma_rmsnorm_mxfp8
 
-    normed, residual_out = norm(hidden_states, residual)
-    out_fp8, scale_out = get_hip_quant(QuantType.per_Token)(
-        normed,
-        quant_dtype=fp8,
-    )
+        out_fp8, scale_out, residual_out = gemma_rmsnorm_mxfp8(
+            hidden_states.contiguous(), norm.weight, norm.variance_epsilon, residual
+        )
+    else:
+        normed, residual_out = norm(hidden_states, residual)
+        from aiter import get_hip_quant
+        from aiter.utility.dtypes import fp8
+
+        out_fp8, scale_out = get_hip_quant(QuantType.per_Token)(
+            normed,
+            quant_dtype=fp8,
+        )
     return out_fp8, scale_out, residual_out
+
+
+def fused_allreduce_gemma_rms_norm_mxfp8_supported(linear: nn.Module) -> bool:
+    """Whether aiter's AR + Gemma RMSNorm + MXFP8 op can feed ``linear``: this
+    is the arch it was validated on (its E4M3 / E8M0 bytes
+    equal the separate norm and ``quantize_fp8``), and ``linear`` reads native
+    E4M3FN with row-major group-32 E8M0 scales.
+
+    Everything read here is fixed when the linear is built: ``LinearBase`` sets
+    ``native_a8_group_rows`` only for native ``per_1x32`` E4M3FN and W4A8 FP4
+    weights (never FNUZ), and the dtype check leaves out the FP4 ones."""
+    return (
+        get_gfx_runtime() == "gfx1250"
+        and linear.native_a8_group_rows is not None
+        and linear.params_dtype == torch.float8_e4m3fn
+        and not linear.runs_bf16
+    )
+
+
+@functools.cache
+def _aiter_pull_mxfp8() -> bool:
+    """Whether this aiter's pull AR + Gemma RMSNorm (gfx950 TP4, inside a
+    registered graph capture) has the MXFP8 output its group-32 MXFP8 fused op
+    routes to; elsewhere that op still runs, as the AR + RMSNorm and then the
+    quant. Opt-in on the aiter side (``AITER_FLY_AR_PULL_MXFP8=1`` builds those
+    kernels)."""
+    try:
+        from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
+        from aiter.dist.device_communicators.flydsl_backends import (
+            pull_mxfp8_enabled,
+        )
+    except ImportError:
+        return False
+    return hasattr(CustomAllreduce, "fly_pull_rmsnorm_mxfp8") and pull_mxfp8_enabled()
+
+
+def fused_ar_mxfp8_served() -> bool:
+    """Whether aiter's AR + Gemma RMSNorm + MXFP8 op serves a folded norm here:
+    gfx950 at TP4, where its pull AR + Gemma RMSNorm writes the MXFP8 output in
+    the same launch (`_aiter_pull_mxfp8`; inside a registered graph capture,
+    else the op is the AR + RMSNorm and then aiter's ``per_1x32_mx_quant_hip``,
+    the same E4M3 / row-major E8M0 bytes). The configuration it was measured
+    on; gfx1250's fused op is not served to these callers until it is."""
+    return (
+        get_gfx_runtime() == "gfx950"
+        and get_tensor_model_parallel_world_size() == 4
+        and _aiter_pull_mxfp8()
+    )
+
+
+def fused_allreduce_gemma_rms_norm_mxfp8_served(linear: nn.Module) -> bool:
+    """`fused_ar_mxfp8_served` for ``linear``: it reads native E4M3FN with
+    row-major group-32 E8M0 scales (`fused_allreduce_gemma_rms_norm_mxfp8_supported`'s
+    linear checks). For a caller whose linear has no other MXFP8 input path
+    that this would displace (the DSpark draft's layers; MiniMax-M3.1's target
+    QKV keeps its own chain on gfx950)."""
+    return (
+        fused_ar_mxfp8_served()
+        and linear.native_a8_group_rows is not None
+        and linear.params_dtype == torch.float8_e4m3fn
+        and not linear.runs_bf16
+    )
 
 
 # ---------------------------------------------------------------------------
 # Fused Q/K RMSNorm Triton kernel
 # ---------------------------------------------------------------------------
-import triton
-import triton.language as tl
 
 
 @triton.jit
@@ -1192,6 +1630,11 @@ def _fused_qk_norm_single_kernel(
     )
 
 
+_fused_qk_norm_single = fast_launch(
+    _fused_qk_norm_single_kernel, by_specialization=True
+)
+
+
 def fused_qk_norm(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1236,7 +1679,7 @@ def fused_qk_norm(
     # When q_weight is None pass k_weight as a placeholder pointer (the
     # kernel won't load from it — Q_HAS_WEIGHT=False gates the load).
     q_weight_arg = q_weight if q_weight is not None else k_weight
-    _fused_qk_norm_single_kernel[((total_rows + XBLOCK - 1) // XBLOCK,)](
+    _fused_qk_norm_single[((total_rows + XBLOCK - 1) // XBLOCK,)](
         q,
         k,
         q_out,

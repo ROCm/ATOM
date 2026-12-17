@@ -31,6 +31,9 @@ class OffloadTierProfile:
     load_chunk_tokens: int = 1
     # Only tiers whose admission can reload the unaligned HBM tail opt in.
     lowers_hbm_hit_to_chunk: bool = False
+    # Canonical names of the offload backends the ranks load from (kv_role
+    # offload or kv_both, ``multi`` expanded).
+    loading_tiers: frozenset[str] = frozenset()
 
     def loadable_tokens(
         self, local: int, hit: int, num_prompt: int | None = None

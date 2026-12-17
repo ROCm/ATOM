@@ -381,7 +381,7 @@ def test_waiting_owner_protection_survives_pressure(protection, monkeypatch):
             sched.kv_connector, "should_defer_free", lambda s: s is restored
         )
     else:
-        sched._pp_inflight_token_block.add(restored.id)
+        sched._inflight_token_block.add(restored.id)
     sched.add(Sequence([44] * 16, block_size=16))
     original = list(restored.block_table)
     sched.schedule()
@@ -543,7 +543,7 @@ def test_pressured_partial_is_not_reported_as_prefill_work():
     limits = sched._prefill_limits()
     assert limits.reserved_decode_blocks == 1
     assert limits.tokens == 0  # caller suppresses admission probes under pressure
-    assert sched._probe_local_prefill_work(limits) == (False, 0)
+    assert sched._probe_local_prefill_work(limits) == (False, 0, 0, False)
     assert sched._estimate_prefill_chunk_cost(limits) == 0
 
 

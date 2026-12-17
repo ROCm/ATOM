@@ -23,22 +23,21 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/dsv4_paths.sh"
 
 CONTAINER="lumen-dsv4-bootstrap-extract-$$"
-MEGATRON_STAMP="${BOOTSTRAP_DIR}/.megatron_rocm_ref"
 SITE_PACKAGES="${BOOTSTRAP_DIR}/site-packages"
 VENV_SITE="/opt/venv/lib/python3.10/site-packages"
-
-_megatron_prepared() {
-    [[ -f "${MEGATRON_STAMP}" ]] \
-        && [[ "$(cat "${MEGATRON_STAMP}")" == "${MEGATRON_ROCM_REF}" ]] \
-        && [[ -e "${BOOTSTRAP_DIR}/Megatron-LM/megatron/core/__init__.py" ]]
-}
+THIRD_PARTY_IMAGE_SOURCES="${BOOTSTRAP_DIR}/THIRD_PARTY_IMAGE_SOURCES"
 
 _prepare_rocm_megatron_bootstrap() {
     echo "[bootstrap] ROCm Megatron-LM (${MEGATRON_ROCM_REF})"
+    local link="${BOOTSTRAP_DIR}/Megatron-LM"
+    if [[ -e "${link}" && ! -L "${link}" ]]; then
+        echo "[ERROR] Refusing to replace a non-symlink bootstrap path: ${link}" >&2
+        exit 1
+    fi
     bash "${SCRIPT_DIR}/prepare_rocm_megatron.sh"
-    rm -rf "${BOOTSTRAP_DIR}/Megatron-LM"
-    ln -sfn "${MEGATRON_ROCM_DIR}" "${BOOTSTRAP_DIR}/Megatron-LM"
-    echo "${MEGATRON_ROCM_REF}" > "${MEGATRON_STAMP}"
+    if [[ ! "${link}" -ef "${MEGATRON_ROCM_DIR}" ]]; then
+        ln -sfn "${MEGATRON_ROCM_DIR}" "${link}"
+    fi
 }
 
 _install_pip_packages() {
@@ -77,29 +76,54 @@ _resolve_extract_source() {
 _copy_from_extract_source() {
     local pkg="$1"
     local source="$2"
+    local cname=""
+    local remove_container=0
     echo "  - site-packages/${pkg} (docker extract)"
     if [[ "${source}" == container:* ]]; then
-        local cname="${source#container:}"
-        docker cp "${cname}:${VENV_SITE}/${pkg}" "${SITE_PACKAGES}/${pkg}" \
-            || echo "    (skip missing ${pkg})"
+        cname="${source#container:}"
     else
         local image="${source#image:}"
         docker rm -f "${CONTAINER}" 2>/dev/null || true
-        docker create --name "${CONTAINER}" "${image}" >/dev/null
-        docker cp "${CONTAINER}:${VENV_SITE}/${pkg}" "${SITE_PACKAGES}/${pkg}" \
-            || echo "    (skip missing ${pkg})"
+        docker create --name "${CONTAINER}" --entrypoint sleep "${image}" infinity \
+            >/dev/null
+        docker start "${CONTAINER}" >/dev/null
+        cname="${CONTAINER}"
+        remove_container=1
+    fi
+
+    if ! docker cp "${cname}:${VENV_SITE}/${pkg}" "${SITE_PACKAGES}/${pkg}"; then
+        echo "    (skip missing ${pkg})"
+    else
+        local metadata_paths
+        metadata_paths="$(
+            docker exec "${cname}" python3 -c \
+                "import importlib.metadata as m; print(*[d._path for n in m.packages_distributions().get('${pkg}', []) for d in [m.distribution(n)]], sep='\\n')" \
+                2>/dev/null || true
+        )"
+        while IFS= read -r metadata_path; do
+            [[ -n "${metadata_path}" ]] || continue
+            echo "    + $(basename "${metadata_path}")"
+            docker cp "${cname}:${metadata_path}" \
+                "${SITE_PACKAGES}/$(basename "${metadata_path}")"
+        done <<< "${metadata_paths}"
+        printf '%s\t%s\t%s\n' "${source}" "${pkg}" \
+            "${metadata_paths//$'\n'/,}" >> "${THIRD_PARTY_IMAGE_SOURCES}"
+    fi
+
+    if [[ "${remove_container}" == 1 ]]; then
         docker rm -f "${CONTAINER}" >/dev/null
     fi
 }
 
 _install_site_packages() {
     mkdir -p "${SITE_PACKAGES}"
+    : > "${THIRD_PARTY_IMAGE_SOURCES}"
     _install_pip_packages
+    printf '%s\t%s\n' "pip" "mbridge" >> "${THIRD_PARTY_IMAGE_SOURCES}"
 
     local extract_source=""
     if extract_source="$(_resolve_extract_source)"; then
         echo "[bootstrap] optional docker overlay from ${extract_source}"
-        # tile_kernels remains a runtime dependency only for DSV4 FP8 QAT.
         for pkg in tile_kernels compressed_tensors ring_flash_attn torch_memory_saver tvm_ffi mooncake; do
             _copy_from_extract_source "${pkg}" "${extract_source}" || true
         done
@@ -115,19 +139,14 @@ _install_site_packages() {
     fi
 }
 
-if [[ -f "${BOOTSTRAP_DIR}/.ready" ]] && _megatron_prepared; then
+# .ready describes the Python packages, not the current set of SOURCE patches.
+mkdir -p "${BOOTSTRAP_DIR}"
+_prepare_rocm_megatron_bootstrap
+if [[ -f "${BOOTSTRAP_DIR}/.ready" ]]; then
     echo "[bootstrap] already prepared at ${BOOTSTRAP_DIR}"
     exit 0
 fi
 
-if [[ -f "${BOOTSTRAP_DIR}/.ready" ]]; then
-    echo "[bootstrap] refreshing Megatron only (ROCm ref changed or missing)"
-    _prepare_rocm_megatron_bootstrap
-    echo "[bootstrap] Megatron refresh done: ${BOOTSTRAP_DIR}/Megatron-LM"
-    exit 0
-fi
-
-_prepare_rocm_megatron_bootstrap
 _install_site_packages
 
 touch "${BOOTSTRAP_DIR}/.ready"
