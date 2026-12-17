@@ -281,3 +281,55 @@ def test_mfma_scale_offsets_are_page_local(page):
     offsets = fp4_scale_byte(page * 64 + rows, chunks)
     assert torch.equal(offsets, page * 256 + fp4_scale_byte(rows, chunks))
     assert torch.equal(offsets.flatten().sort().values, torch.arange(256) + page * 256)
+
+
+@pytest.mark.parametrize(
+    "layout, row_of, supported, fused",
+    [
+        ("mfma", torch.zeros(64, dtype=torch.int32), True, True),
+        ("mfma", None, True, False),  # ATOM_DCP_FP4_INDEX_STAGE_FUSED off
+        ("mfma", torch.zeros(64, dtype=torch.int32), False, False),
+        ("preshuffle", torch.zeros(64, dtype=torch.int32), True, False),
+    ],
+)
+def test_prefill_index_cache_takes_the_fused_staging_only_where_it_applies(
+    layout, row_of, supported, fused
+):
+    """`_index_cache` stages a DCP prefill's FP4 keys through `fp4_stage` when
+    the builder published `dcp_indexer_fp4_stage_row_of` and the planes are
+    the OPUS ones, else through the reference staging."""
+    path = Path(__file__).parents[1] / "atom/model_ops/indexer/indexer_forward.py"
+    (function,) = [
+        n
+        for n in ast.walk(ast.parse(path.read_text()))
+        if isinstance(n, ast.FunctionDef) and n.name == "_index_cache"
+    ]
+    calls = []
+    namespace = {
+        "MFMA": "mfma",
+        "IndexCache": lambda *a: a,
+        "get_current_atom_config": lambda: SimpleNamespace(kv_cache_block_size=64),
+        "get_dcp_world_size": lambda: 8,
+        "fp4_stage": SimpleNamespace(supports=lambda *a: supported),
+        "_dcp_stage_indexer_fp4_mfma_fused": lambda *a: calls.append("fused")
+        or ("k", "s"),
+        "_dcp_stage_indexer_fp4_prefill": lambda *a: calls.append("reference")
+        or ("k", "s"),
+    }
+    exec(  # noqa: S102 -- runs the production dispatch without GPU imports
+        compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"),
+        namespace,
+    )
+    indexer = SimpleNamespace(
+        _indexer_fp4=True,
+        k_cache=SimpleNamespace(kv_cache_scale="scales"),
+        _index_cache_layout=layout,
+    )
+    meta = SimpleNamespace(dcp_indexer_fp4_stage_row_of=row_of)
+    assert namespace["_index_cache"](indexer, "keys", meta, True) == (
+        "k",
+        "s",
+        64,
+        layout,
+    )
+    assert calls == ["fused" if fused else "reference"]
