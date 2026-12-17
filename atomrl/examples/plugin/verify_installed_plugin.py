@@ -57,9 +57,14 @@ def verify_cli_framework(framework: str) -> None:
 
 
 def _parse_host_module(framework: str, relative: str) -> ast.Module:
+    # Hosts may be namespace packages, whose search path also picks up this
+    # directory's same-named example folders.
     spec = importlib.util.find_spec(framework)
-    root = Path(next(iter(spec.submodule_search_locations)))
-    return ast.parse((root / relative).read_text(encoding="utf-8"))
+    for location in spec.submodule_search_locations:
+        path = Path(location) / relative
+        if path.is_file():
+            return ast.parse(path.read_text(encoding="utf-8"))
+    raise AssertionError(f"{framework}/{relative} not found")
 
 
 def _top_level_names(module: ast.Module) -> set[str]:
