@@ -221,7 +221,8 @@ jobs:
             --profile ci --no-default-features --features "${features}" --tests
 
       # KV events: following the engines' streams, the prefix index, the shared store, and
-      # the routing and observability code they feed.
+      # the routing and observability code they feed; the last run decodes the recorded
+      # ATOM and vLLM batches one by one through the public decoder.
       - name: Test KV events
         run: |
           set -euo pipefail
@@ -235,6 +236,10 @@ jobs:
             --manifest-path atom/mesh/Cargo.toml \
             --target-dir atom/mesh/mocker/target/mesh \
             --profile ci --test api_tests -- kv_events_test
+          cargo test \
+            --manifest-path atom/mesh/Cargo.toml \
+            --target-dir atom/mesh/mocker/target/mesh \
+            --profile ci --test kv_events_wire_test
 
       - name: Test agentic prefill cost
         run: |
