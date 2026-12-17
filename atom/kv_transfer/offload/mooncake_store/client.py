@@ -27,6 +27,7 @@ Mooncake facts this wrapper is shaped by (v0.3.14):
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from collections import Counter
@@ -138,6 +139,16 @@ def _new_distributed_store() -> Any:
     return MooncakeDistributedStore()
 
 
+def _alloc_pinned(nbytes: int) -> tuple[Any, int]:
+    """``nbytes`` of page-locked host memory: the object keeping it alive and
+    its address. Pinned, so a copy between it and HBM runs on the DMA engines
+    at PCIe speed."""
+    import torch
+
+    buffer = torch.empty(int(nbytes), dtype=torch.uint8, pin_memory=True)
+    return buffer, int(buffer.data_ptr())
+
+
 def _new_replicate_config(group_ids: list[str]) -> Any:
     """A default ``ReplicateConfig`` (one replica) that groups each key."""
     from mooncake.store import ReplicateConfig
@@ -172,9 +183,21 @@ class MooncakeStoreClient:
         master_server_addr: str,
         protocol: str,
         rdma_devices: str,
+        local_segment_bytes: int = 0,
     ) -> None:
         self.master_server_addr = master_server_addr
         self.rdma_devices = rdma_devices
+        # The segment this process mounts (`local_segment_bytes`): what keeps
+        # its memory alive, its segment ids, and its name, which every put
+        # prefers.
+        self._local_segment: Any = None
+        self._local_segment_ids: list[Any] = []
+        self.preferred_segment: str | None = None
+        if local_segment_bytes and "MC_STORE_MEMCPY" not in os.environ:
+            # A replica in this process's own segment is a local copy only
+            # with Mooncake's memcpy path on, which it turns off whenever a
+            # transport besides tcp is installed (hip, rdma). Read at setup.
+            os.environ["MC_STORE_MEMCPY"] = "1"
         self._stats_lock = threading.Lock()
         self._counts: Counter[str] = Counter()
         self._failures: Counter[str] = Counter()
@@ -207,6 +230,46 @@ class MooncakeStoreClient:
                 f"local_hostname={local_hostname}"
             )
         self._store = store
+        if local_segment_bytes:
+            self._mount_local_segment(int(local_segment_bytes), protocol)
+
+    def _mount_local_segment(self, nbytes: int, protocol: str) -> None:
+        """Mount ``nbytes`` of this process's pinned DRAM into the Store and
+        prefer it for every put.
+
+        Raises:
+            RuntimeError: The memory or the mount was refused; the client is
+                closed.
+        """
+        try:
+            keep, ptr = _alloc_pinned(nbytes)
+        except Exception as exc:
+            self.close()
+            raise RuntimeError(
+                f"Mooncake Store: could not pin {nbytes} bytes of host memory "
+                f"for the local segment (mooncake_store.local_segment_gib): {exc!r}"
+            ) from exc
+        result = self._store.mount_segment(ptr, nbytes, protocol)
+        rc = int(result.get("ret", -1)) if isinstance(result, dict) else int(result)
+        if rc != 0:
+            self.close()
+            raise RuntimeError(
+                f"Mooncake Store could not mount the {nbytes}-byte local segment "
+                f"at {ptr:#x} ({describe(rc)})"
+            )
+        self._local_segment = keep
+        self._local_segment_ids = (
+            list(result.get("segment_ids", [])) if isinstance(result, dict) else []
+        )
+        self.preferred_segment = str(self._store.get_hostname())
+        logger.info(
+            "Mooncake Store: mounted a %.1f GiB local segment at %#x as %s "
+            "(puts prefer it; MC_STORE_MEMCPY=%s)",
+            nbytes / (1 << 30),
+            ptr,
+            self.preferred_segment,
+            os.environ.get("MC_STORE_MEMCPY", ""),
+        )
 
     # -- memory registration ---------------------------------------------
     def register(self, ptr: int, nbytes: int) -> None:
@@ -275,7 +338,10 @@ class MooncakeStoreClient:
         args: list[Any] = [list(keys), [int(p) for p in ptrs], [int(s) for s in sizes]]
         if group_ids is not None:
             try:
-                args.append(_new_replicate_config(group_ids))
+                config = _new_replicate_config(group_ids)
+                if self.preferred_segment:
+                    config.preferred_segment = self.preferred_segment
+                args.append(config)
             except Exception as exc:
                 raise CallRefused(
                     f"Mooncake Store could not group a put's keys: {exc!r}"
@@ -335,7 +401,20 @@ class MooncakeStoreClient:
         store = self.__dict__.pop("_store", None)
         if store is None:
             return
+        if self._local_segment_ids:
+            # Before close: the master stops placing objects in it, and the
+            # memory is released only after Mooncake let go of it.
+            try:
+                store.unmount_segment(self._local_segment_ids)
+            except Exception:
+                logger.warning(
+                    "Mooncake Store: unmounting the local segment raised",
+                    exc_info=True,
+                )
+            self._local_segment_ids = []
         rc = store.close()
+        self._local_segment = None
+        self.preferred_segment = None
         if rc not in (0, None):
             logger.warning("Mooncake Store client close returned %s", describe(rc))
 

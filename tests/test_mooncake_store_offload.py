@@ -5503,3 +5503,116 @@ def test_scheduler_binds_the_cancelling_abort_only_for_such_a_connector(
     engine = Scheduler(MockConfig(num_kvcache_blocks=8, max_model_len=64))
     # Without such a connector the abort path is the class's method, not a wrapper.
     assert ("_finish_rejected_waiting" in vars(engine)) is bool(flag)
+
+
+# -- local segment (mooncake_store.local_segment_gib) ---------------------------
+
+
+def _local_segment_config(**extra):
+    return parse_mooncake_store_config(
+        {
+            "kv_connector_extra_config": {
+                "mooncake_store.master": MASTER,
+                "mooncake_store.metadata": METADATA,
+                "mooncake_store.local_hostname": "10.0.0.2",
+                "mooncake_store.protocol": "hip",
+                **extra,
+            }
+        }
+    )
+
+
+def test_config_local_segment_defaults_off_and_accepts_gib():
+    assert _local_segment_config().local_segment_bytes == 0
+    cfg = _local_segment_config(**{"mooncake_store.local_segment_gib": 200})
+    assert (cfg.protocol, cfg.local_segment_gib, cfg.local_segment_bytes) == (
+        "hip",
+        200,
+        200 << 30,
+    )
+    with pytest.raises(ValueError):
+        _local_segment_config(**{"mooncake_store.local_segment_gib": -1})
+
+
+class _SegmentStore:
+    """Just what a client with a local segment calls on its store."""
+
+    def __init__(self, mount_rc=0):
+        self.mount_rc = mount_rc
+        self.calls: list[tuple] = []
+        self.configs: list = []
+
+    def setup(self, *args):
+        self.calls.append(("setup", args))
+        return 0
+
+    def mount_segment(self, ptr, nbytes, protocol):
+        self.calls.append(("mount", ptr, nbytes, protocol))
+        return {"ret": self.mount_rc, "segment_ids": ["seg-1"] if not self.mount_rc else []}
+
+    def get_hostname(self):
+        return "10.0.0.2:15000"
+
+    def batch_put_from(self, keys, ptrs, sizes, config=None):
+        self.configs.append(config)
+        return [0] * len(keys)
+
+    def unmount_segment(self, segment_ids):
+        self.calls.append(("unmount", list(segment_ids)))
+        return 0
+
+    def close(self):
+        self.calls.append(("close",))
+        return 0
+
+
+def _local_segment_client(monkeypatch, store, nbytes=4 << 20):
+    monkeypatch.delenv("MC_STORE_MEMCPY", raising=False)
+    monkeypatch.setattr(store_client, "_new_distributed_store", lambda: store)
+    monkeypatch.setattr(
+        store_client, "_alloc_pinned", lambda n: (bytearray(16), 0x7F0000000000)
+    )
+    monkeypatch.setattr(
+        store_client,
+        "_new_replicate_config",
+        lambda group_ids: SimpleNamespace(group_ids=list(group_ids)),
+    )
+    return store_client.MooncakeStoreClient(
+        local_hostname="10.0.0.2",
+        metadata_server=METADATA,
+        master_server_addr=MASTER,
+        protocol="hip",
+        rdma_devices="",
+        local_segment_bytes=nbytes,
+    )
+
+
+def test_client_mounts_a_local_segment_and_puts_prefer_it(monkeypatch):
+    store = _SegmentStore()
+    client = _local_segment_client(monkeypatch, store)
+    assert ("mount", 0x7F0000000000, 4 << 20, "hip") in store.calls
+    assert client.preferred_segment == "10.0.0.2:15000"
+    # Read at setup: the local copy of a replica in this process's segment.
+    assert store_client.os.environ["MC_STORE_MEMCPY"] == "1"
+    assert client.put(["k0"], [0x1000], [8], group_ids=["g0"]) == [0]
+    assert store.configs[-1].preferred_segment == "10.0.0.2:15000"
+    assert store.configs[-1].group_ids == ["g0"]
+    client.close()
+    assert store.calls[-2:] == [("unmount", ["seg-1"]), ("close",)]
+    assert client.preferred_segment is None
+
+
+def test_client_without_a_local_segment_keeps_puts_unpreferred(monkeypatch):
+    store = _SegmentStore()
+    client = _local_segment_client(monkeypatch, store, nbytes=0)
+    assert not any(call[0] == "mount" for call in store.calls)
+    assert "MC_STORE_MEMCPY" not in store_client.os.environ
+    client.put(["k0"], [0x1000], [8], group_ids=["g0"])
+    assert not hasattr(store.configs[-1], "preferred_segment")
+
+
+def test_client_refused_local_segment_closes_and_raises(monkeypatch):
+    store = _SegmentStore(mount_rc=-600)
+    with pytest.raises(RuntimeError, match="local segment"):
+        _local_segment_client(monkeypatch, store)
+    assert store.calls[-1] == ("close",)
