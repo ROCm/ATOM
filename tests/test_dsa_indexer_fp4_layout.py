@@ -103,7 +103,10 @@ def test_builder_and_staging_preserve_bytes_across_batches(
     allocated_scale.copy_(scale_cache)
     cache, scale_cache = allocated_cache, allocated_scale
     builder = SimpleNamespace(
-        model_runner=SimpleNamespace(block_size=64), device="cpu", block_table_cols=4
+        model_runner=SimpleNamespace(block_size=64),
+        device="cpu",
+        block_table_cols=4,
+        _fp4_stage_rows=False,
     )
     meta = SimpleNamespace()
     previous = None

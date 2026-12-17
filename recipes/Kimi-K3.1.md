@@ -58,6 +58,10 @@ before them were taken at `dbaffe23ed` plus
   mode (bit-reproducible routed-expert output). Use AITER's normal merged
   tuning tables; pointing `AITER_CONFIG_FMOE` at a single CSV drops required
   shared entries.
+- The KDA prefill: the token x channel tile conv
+  (`causal_conv1d_split_qkv_triton_tile_fn`, ROCm/aiter#3803) and FlashKDA on a
+  paged `state_cache`/`out` (`chunk_kimi_delta_attn`,
+  [ROCm/aiter#9375](https://github.com/ROCm/aiter/pull/9375)).
 - The DSA prefill indexer's sampled top-k (`aiter.ops.topk`:
   `top_k_per_row_prefill_sampled`, `topk_sampled_supports`,
   `topk_sampled_workspace_size`), with the stable mode of

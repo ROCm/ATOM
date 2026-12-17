@@ -2346,7 +2346,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 fp4_scale_byte(slots.long()[:, None], chunk),
             )
             names = ("page", "row", "scale_at")
-            if getattr(self, "_fp4_stage_rows", False):
+            if self._fp4_stage_rows:
                 attn_metadata.dcp_indexer_fp4_stage_row_of = fp4_stage.stage_row_of(
                     slots[len(read) :], int(first_page[bs]) * block
                 )
