@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""What the MLA builder decides about the opus flat-row decode (``ATOM_OPUS_MLA``)
-before the KV pool exists: the 4 GiB bound it checks against holds for the pool
-sizing later builds, and a cache format the kernel cannot read builds nothing.
+"""What the MLA builder decides about the opus flat-row decode (``ATOM_OPUS_MLA``):
+the 4 GiB bound it checks against holds for the pool sizing later builds and
+reaches the gate, a cache format the kernel cannot read builds nothing, and a
+TBO-split bucket or a cache ``check_kv`` refuses keeps ``mla_decode_fwd``.
 
 Runs against the AITER stand-ins, so the CPU job runs it too.
 """
@@ -115,7 +116,9 @@ def test_the_pool_sizing_builds_stays_within_the_bound(
     assert blocks > 0
     pool.allocate(blocks, "cpu")
     kv = pool.layer("kv", 0)
-    assert kv.numel() * kv.element_size() <= bound
+    layer_bytes = kv.numel() * kv.element_size()
+    # and not so loose that it refuses a pool well under the kernel's limit
+    assert layer_bytes <= bound <= 1.5 * layer_bytes
 
 
 def test_an_nvfp4_mla_cache_builds_no_decoder(monkeypatch, load, caplog):
@@ -159,3 +162,64 @@ def test_an_nvfp4_mla_cache_builds_no_decoder(monkeypatch, load, caplog):
     with caplog.at_level(logging.INFO, logger="atom"):
         assert aiter_mla.AiterMLAMetadataBuilder._build_opus_mla(builder, 6) is None
     assert "nvfp4 MLA KV cache" in caplog.text
+
+
+def test_the_gate_checks_the_bound(monkeypatch, load):
+    aiter_mla = load("atom.model_ops.attentions.aiter_mla")
+    asked = {}
+    monkeypatch.setattr(aiter_mla.opus_mla, "build", lambda **kw: asked.update(kw))
+    monkeypatch.setenv("ATOM_OPUS_MLA", "1")
+    builder = SimpleNamespace(
+        dtype_kv=FP8,
+        block_size=1,
+        is_sparse=False,
+        kv_shuffled=False,
+        dcp_world_size=1,
+        persistent_num_heads=16,
+        num_attention_heads=16,
+        max_bs=64,
+        device="cpu",
+        model_runner=SimpleNamespace(config=SimpleNamespace(mla_kv_format=None)),
+        _kv_layer_bytes_bound=lambda: 5 << 30,
+    )
+    aiter_mla.AiterMLAMetadataBuilder._build_opus_mla(builder, 6)
+    assert asked["kv_bytes"] == 5 << 30
+
+
+class _Opus:
+    def __init__(self, kv_ok=True):
+        self.kv_checked, self.kv_ok = False, kv_ok
+
+    def takes(self, bs, max_q_len):
+        return True
+
+    def check_kv(self, kv):
+        self.kv_checked = True
+        return self.kv_ok
+
+
+def _builder(opus):
+    layer = torch.empty(8, 576, dtype=FP8)
+    pool = SimpleNamespace(cache=layer, layer=lambda name, index: layer)
+    return SimpleNamespace(opus_decode=opus, kv_pool=pool)
+
+
+def test_a_split_bucket_keeps_mla_decode_fwd(load):
+    """Each TBO micro-batch decodes on metadata of its own; the one plan
+    buffer holds one plan a step."""
+    aiter_mla = load("atom.model_ops.attentions.aiter_mla")
+    opus = _Opus()
+    builder = _builder(opus)
+    opus_for = aiter_mla.AiterMLAMetadataBuilder._opus_mla_for
+    assert opus_for(builder, 4, 6, True) is None
+    assert opus_for(builder, 4, 6, False) is opus
+
+
+def test_a_cache_check_kv_refuses_turns_the_decode_off(load):
+    aiter_mla = load("atom.model_ops.attentions.aiter_mla")
+    opus_for = aiter_mla.AiterMLAMetadataBuilder._opus_mla_for
+    builder = _builder(_Opus(kv_ok=False))
+    assert opus_for(builder, 4, 6, False) is None
+    assert builder.opus_decode is None
+    builder = _builder(_Opus())
+    assert opus_for(builder, 4, 6, False) is builder.opus_decode is not None

@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """What the opus flat-row MLA decode tests share: an ``MLAAttention`` built
-with only its decode portion (tests/compile_only/test_opus_mla_dispatch.py
-with a recording decoder, tests/gpu/model_ops/test_opus_mla_gpu.py with the
-kernel)."""
+with only its decode portion (tests/gpu/model_ops/test_opus_mla_layer.py with
+stand-in kernels, tests/gpu/model_ops/test_opus_mla_gpu.py with the real
+one)."""
 
 import torch
 
