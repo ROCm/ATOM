@@ -118,23 +118,29 @@ def test_cpu_mixed_preparation_clears_only_prefill_rejections(monkeypatch):
     assert processor.num_bonus.tolist() == [0, 0, 1, 1]
 
 
-def test_prepare_model_builds_and_passes_mixed_verify_metadata(monkeypatch):
+@pytest.mark.parametrize("mixed", [False, True], ids=["pure-prefill", "mixed"])
+def test_prepare_model_builds_and_passes_mixed_verify_metadata(monkeypatch, mixed):
     from atom.model_engine import model_runner as module
     from atom.spec_decode.drafter import Drafter
 
+    lengths = NUM_SCHEDULED if mixed else np.asarray(PREFILL_LENS, dtype=np.int32)
     batch = _mixed_batch(
+        is_mixed=mixed,
+        num_scheduled_tokens=lengths,
+        total_seqs_num=len(lengths),
+        total_seqs_num_decode=N_D if mixed else 0,
         num_spec_step=K,
         is_dummy_run=False,
         next_token_ids=None,
-        total_tokens_num=16,
+        total_tokens_num=int(lengths.sum()),
         total_tokens_num_prefill=8,
-        total_tokens_num_decode=8,
+        total_tokens_num_decode=8 if mixed else 0,
     )
     mode = SimpleNamespace(
         is_prefill=True,
-        running_bs=4,
-        scheduled_bs=4,
-        running_tokens=16,
+        running_bs=batch.total_seqs_num,
+        scheduled_bs=batch.total_seqs_num,
+        running_tokens=batch.total_tokens_num,
         running_tokens_are_unified=True,
         max_seqlen_q=K + 1,
         sync=SimpleNamespace(any_rank_has_prefill=True, ub_tokens_across_dp=None),
@@ -161,7 +167,9 @@ def test_prepare_model_builds_and_passes_mixed_verify_metadata(monkeypatch):
     )
     runner.enforce_eager = True
     runner.capture_sizes_np = np.array([0], dtype=np.int32)
-    runner.running_tokens_per_dp_rank = np.array([16], dtype=np.int32)
+    runner.running_tokens_per_dp_rank = np.array(
+        [batch.total_tokens_num], dtype=np.int32
+    )
     runner.tbo_decode_graphs = False
     runner._dspark_apply_q_bucket = lambda b: None
     runner._local_tbo_eligibility = lambda b: False
@@ -173,16 +181,33 @@ def test_prepare_model_builds_and_passes_mixed_verify_metadata(monkeypatch):
             runner, name, types.MethodType(getattr(module.ModelRunner, name), runner)
         )
     runner.tokenID_processor = SimpleNamespace(
-        is_pd_producer=False, prepare_input_ids=lambda *a, **kw: torch.arange(16)
+        is_pd_producer=False,
+        prepare_input_ids=lambda *a, **kw: torch.arange(batch.total_tokens_num),
     )
     metadata = _mixed_metadata()
+
+    def prepare_query_metadata(
+        lengths, running_bs, running_tokens, slices, *, is_prefill
+    ):
+        # A mixed step publishes only the decode region in the shared token bank.
+        assert is_prefill is (not mixed)
+        if mixed:
+            assert lengths.tolist() == [K + 1, K + 1]
+            assert (running_bs, running_tokens) == (N_D, N_D * (K + 1))
+        else:
+            assert lengths.tolist() == PREFILL_LENS
+            assert (running_bs, running_tokens) == (N_P, N_P_TOKENS)
+        captured["query_metadata"] = True
+        return {}
+
     runner.attn_metadata_builder = SimpleNamespace(
         step_needs_eager=lambda b: True,
-        prepare_query_metadata=lambda *a: {},
+        query_lengths=lambda b, *_: b.num_scheduled_tokens,
+        prepare_query_metadata=prepare_query_metadata,
         consumes_device_verdict=lambda *a: False,
         settles_spec_status=lambda *a: False,
         take_spec_status=lambda processor: None,
-        build=lambda **kw: (metadata, torch.arange(16)),
+        build=lambda **kw: (metadata, torch.arange(batch.total_tokens_num)),
         prepare_model_inputs=lambda *a: None,
     )
     group = SimpleNamespace(set_counts=lambda counts: None, check_writable=lambda: None)
@@ -201,7 +226,11 @@ def test_prepare_model_builds_and_passes_mixed_verify_metadata(monkeypatch):
         module.ModelRunner.prepare_model,
     )
     prepare(runner, batch)
+    assert captured["query_metadata"]
     spec = captured["spec_decode_metadata"]
+    if not mixed:
+        assert spec is None
+        return
     assert spec is not None
     assert spec.num_draft_tokens_np.tolist() == [0, 0, 3, 3]
     assert spec.target_logits_indices.tolist() == [2, 3, 4, 6, 7, 8]

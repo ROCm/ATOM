@@ -42,13 +42,15 @@ PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 # sha256 of core's attention forward/preparation helpers, comments and blank
 # lines stripped. vLLM keeps preparation inside its existing attention break;
 # native TokenGraph's fixed/live placement does not change the copied math.
-# Audited prefill window fusion: plugin_config disables it, so the plugin's
-# steps keep the BatchStep default (`prefill_window_fusion=False`) and its
-# dummy caches the default deferred writeback (`fuse_norm_prefill=False`).
+# Audited prefill window fusion and bounded-replay preparation capture:
+# plugin_config disables both, so the plugin's steps keep the BatchStep defaults
+# (`prefill_window_fusion`, `bounded_producer_end`), its dummy caches the default
+# deferred writeback (`fuse_norm_prefill=False`), and its layers the unbound
+# `_prepare_attention` / `_prepare_fused_rows` (a recording alone rebinds them).
 CORE_PREPARE_DIGEST = "96394236d9300bbd"
 # Native decode can share AITER tail plans on its step. The vLLM capture break
 # does not own those CSR buffers and continues to use ordinary fused dispatch.
-CORE_FORWARD_DIGEST = "53c18170c92d7448"
+CORE_FORWARD_DIGEST = "8e2069acc65620a8"
 
 
 @pytest.fixture

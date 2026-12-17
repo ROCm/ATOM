@@ -419,7 +419,9 @@ def test_prefill_capture_preserves_primed_mixed_cache(
     events = []
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
     runner.config = SimpleNamespace(disagg_is_decode=False)
-    runner.attn_metadata_builder = SimpleNamespace(supports_token_graph=True)
+    runner.attn_metadata_builder = SimpleNamespace(
+        supports_token_graph=True, token_graph_recording=nullcontext
+    )
     runner._record_tr_graphs = lambda: events.append("token")
     runner._record_prefill_req_graphs = lambda: events.append("request")
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty"))

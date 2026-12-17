@@ -298,16 +298,24 @@ def test_gfx950_preserves_requested_cache_and_attention(
 
 
 @pytest.mark.parametrize(
-    "cache_dtype,a8w4,ratio,group_size,live_fusion",
+    "cache_dtype,a8w4,capture_attention,ratio,group_size,live_fusion",
     [
-        ("bf16", False, 0, 1, False),
-        ("fp8", False, 0, 1, False),
-        ("fp4", False, 0, 1, False),
-        ("fp4", True, 0, 1, False),
-        ("fp8", False, 0, 1, True),
-        ("fp4", True, 0, 1, True),
-        ("fp8", False, 2, 2, True),
-        ("fp4", True, 2, 2, True),
+        ("bf16", False, False, 0, 1, False),
+        ("fp8", False, False, 0, 1, False),
+        ("fp4", False, False, 0, 1, False),
+        ("fp4", True, False, 0, 1, False),
+        ("fp8", False, True, 0, 1, False),
+        ("fp4", True, True, 0, 1, False),
+        ("fp8", False, True, 2, 2, False),
+        ("fp4", True, True, 2, 2, False),
+        ("fp8", False, False, 0, 1, True),
+        ("fp4", True, False, 0, 1, True),
+        ("fp8", False, False, 2, 2, True),
+        ("fp4", True, False, 2, 2, True),
+        ("fp8", False, True, 0, 1, True),
+        ("fp4", True, True, 0, 1, True),
+        ("fp8", False, True, 2, 2, True),
+        ("fp4", True, True, 2, 2, True),
     ],
 )
 @pytest.mark.parametrize("capture_batch", ["ordinary", "resumed", "empty"])
@@ -319,6 +327,7 @@ def test_native_token_graph_replays_different_request_counts(
     capture_batch,
     side_stream,
     a8w4,
+    capture_attention,
     ratio,
     group_size,
     live_fusion,
@@ -326,6 +335,9 @@ def test_native_token_graph_replays_different_request_counts(
 ):
     from types import MethodType
 
+    from atom.model_ops.attentions.deepseek_v41.backend import (
+        DeepseekV41MetadataBuilder,
+    )
     from atom.models.deepseek_v41.attention import Attention, _live_step
     from atom.utils import forward_context
     from atom.utils.region_graph import TokenGraph, eager_region
@@ -344,8 +356,15 @@ def test_native_token_graph_replays_different_request_counts(
         layer_ratios=(ratio,),
         index_topk=4,
     )
+    # A serving cache is built for the fused producer whenever the step may use
+    # one, captured attention included.
     cache = PagedAttentionCache(
-        geo, 4, 5, "cuda", max_tokens=width, fuse_norm_prefill=live_fusion
+        geo,
+        4,
+        5,
+        "cuda",
+        max_tokens=width,
+        fuse_norm_prefill=live_fusion or bool(capture_attention),
     )
 
     def ring_planes():
@@ -380,10 +399,16 @@ def test_native_token_graph_replays_different_request_counts(
     tables = torch.zeros(4, 4, dtype=torch.int32, device="cuda")
     ctx = SimpleNamespace(in_hipgraph=False, main_stream=torch.cuda.current_stream())
     monkeypatch.setattr(forward_context, "_forward_context", ctx)
+    replay_builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    replay_builder.model_runner = SimpleNamespace(
+        forward_vars=replay_builder._prefill_replay_buffers(4, "cuda")
+    )
+    boundary_pointers = None
 
     def prepare(
         requests,
         *,
+        graph_layout=capture_attention,
         padded=False,
         reverse=False,
         cached_until=0,
@@ -392,6 +417,8 @@ def test_native_token_graph_replays_different_request_counts(
         is_prefill=True,
         start_pos=ring,
     ):
+        nonlocal boundary_pointers
+        graph_layout = graph_layout and is_prefill
         length = (live_tokens - (2 if padded else 0)) // requests if requests else 0
         live = length * requests
         order = (0, 3, 1, 4) if reverse else (4, 1, 3, 0)
@@ -412,8 +439,9 @@ def test_native_token_graph_replays_different_request_counts(
         slots.copy_(
             torch.tensor(list(order[:requests]) + [-1] * (4 - requests), device="cuda")
         )
-        # A padded request width rounds three live requests up to four rows.
-        batches = 4 if is_prefill and requests == 3 else requests
+        # A native prefill can round three live requests up to four rows
+        # even when attention runs eagerly inside the TokenGraph.
+        batches = 4 if graph_layout or (is_prefill and requests == 3) else requests
         cached = np.broadcast_to(np.asarray(cached_until, dtype=np.int32), (requests,))
         step = BatchStep(
             tuple(
@@ -429,11 +457,29 @@ def test_native_token_graph_replays_different_request_counts(
             max_q_len=length,
             is_prefill=is_prefill,
             tentative=not is_prefill and length > 1,
-            prefill_window_fusion=fuse and is_prefill,
+            bounded_producer_end=group_size if graph_layout else 0,
+            prefill_window_fusion=(fuse or bool(graph_layout)) and is_prefill,
             request_floors=np.where(cached > 0, start_pos // 2, 0).astype(np.int32),
             request_cached_until=cached,
         )
-        cache.publish_replay_layout(step, batches)
+        # Production graph publication precedes the fused producer. The same
+        # pointers must survive ordinary/resumed/empty batch transitions.
+        if graph_layout:
+            step.swa_replay_start, step.swa_cached_until = (
+                replay_builder._stage_prefill_replay_layout(
+                    step.request_floors, step.request_cached_until, batches
+                )
+            )
+            pointers = tuple(
+                p.data_ptr() for p in (step.swa_replay_start, step.swa_cached_until)
+            )
+            if boundary_pointers is None:
+                boundary_pointers = pointers
+            assert pointers == boundary_pointers
+            assert step.swa_cached_until.numel() == batches
+            assert step.swa_cached_until[requests:].count_nonzero() == 0
+        else:
+            cache.publish_replay_layout(step, batches)
         cache._reserve_prefill_window(step)
         step.begin_forward()
         ctx.attn_metadata = SimpleNamespace(cache=cache, step=step, queries=None)
@@ -443,8 +489,8 @@ def test_native_token_graph_replays_different_request_counts(
 
     def select_rows(step):
         if ratio and step.requests:
-            # Fresh storage on every forward, like a live scorer. The attention
-            # must read the newly built CSR, not capture's scorer tensor.
+            # Fresh storage on every forward, like a live scorer. The captured
+            # MLA must read the newly built CSR, not capture's scorer tensor.
             # The CSR scan reserves min(visible, topk) entries per live row.
             # Match the scorer's causal count even when a replay starts at 0.
             visible = (step.positions[:, None] + 1) // ratio
@@ -483,7 +529,7 @@ def test_native_token_graph_replays_different_request_counts(
 
         # Real Attention._select remains eager on the main stream too. An
         # inline scorer only fills capture's step.selected, leaving replay's
-        # new BatchStep empty before the attention reads it.
+        # new BatchStep empty before _prefill_indices_live reads it.
         @eager_region(stream=lambda self: self.index_stream, live=_live_step)
         def select(self, hidden, qr, qr_scale, cache, step, rope, *, compressed):
             selection_calls.append(step)
@@ -496,10 +542,29 @@ def test_native_token_graph_replays_different_request_counts(
     for name in (
         "_prepare_attention",
         "_prepare_attention_live",
+        "_stage_attention_inputs",
         "_attention_inputs",
         "_attend",
     ):
         setattr(owner, name, MethodType(getattr(Attention, name), owner))
+
+    if capture_attention:
+        owner._prepare_attention = MethodType(
+            Attention._prepare_bounded_attention, owner
+        )
+
+    owners = [owner]
+    for layer_id in range(1, group_size):
+        layer = SimpleNamespace(**vars(owner))
+        layer.spec = SimpleNamespace(**{**vars(owner.spec), "layer_id": layer_id})
+        # Each captured callback must retain its own layer owner. The later
+        # layers share the first layer's selection/CSR, but have separate rings.
+        for name, value in vars(owner).items():
+            if isinstance(value, MethodType):
+                setattr(layer, name, MethodType(value.__func__, layer))
+        layer._fork_select = lambda *a, **k: None
+        layer.index_stream = None
+        owners.append(layer)
 
     owners = [owner]
     for layer_id in range(1, group_size):
@@ -598,16 +663,25 @@ def test_native_token_graph_replays_different_request_counts(
             ctx.in_hipgraph = False
         torch.cuda.current_stream().wait_stream(stream)
         ctx.main_stream = torch.cuda.current_stream()
-        live_preparation = cache_dtype == "fp8" or (cache_dtype == "fp4" and a8w4)
+        live_preparation = (
+            cache_dtype == "fp8" or (cache_dtype == "fp4" and a8w4)
+        ) and not capture_attention
         expected_capture = (
             []
             if capture_batch == "empty" and live_preparation
             else [not live_preparation]
         )
         assert preparation_calls == expected_capture * group_size
-        assert fused_calls == (
-            [False] * group_size if live_fusion and capture_batch != "empty" else []
-        )
+        if capture_attention:
+            # The preparation records; the MLA runs live between its segments.
+            assert attention_calls == (
+                [False] * group_size if capture_batch != "empty" else []
+            )
+            assert fused_calls == [True] * group_size
+        else:
+            assert fused_calls == (
+                [False] * group_size if live_fusion and capture_batch != "empty" else []
+            )
         # Capture can write only 64 tokens/request; this same bucket must
         # later commit all 128 ring rows of a single 256-token request.
         replay_cases = (
@@ -633,12 +707,21 @@ def test_native_token_graph_replays_different_request_counts(
         replay_steps += [
             (*case, ring)
             for case in (
-                # A DPA step also serves a decoding peer, an idle peer, then
-                # prefill again. The live callback must follow the new step.
+                # A DPA prefill graph also serves a decoding peer, an idle peer,
+                # then prefill again. The live callback must follow the new step.
+                # Captured preparation is built only where decode ranks yield to
+                # a group prefill (`decode_yields_to_group_prefill`), so it is
+                # shared with idle padding but never with a decoding peer.
                 [
-                    (4, False, True, 0, 4, False),
-                    (1, False, False, 0, 1, False),
-                    (0, False, False, 0, 4, False),
+                    *(
+                        []
+                        if capture_attention
+                        else [
+                            (4, False, True, 0, 4, False),
+                            (1, False, False, 0, 1, False),
+                        ]
+                    ),
+                    (0, False, False, 0, 4, capture_attention),
                     (4, False, False, 0, 4, True),
                     (1, False, False, 0, width, True),
                 ]
@@ -675,6 +758,10 @@ def test_native_token_graph_replays_different_request_counts(
             got = graph.replay((fresh_q, fresh_kv)).clone()
             # Validate after replay has been enqueued: a host-side assertion in
             # the side-stream scorer could hide a missing graph dependency.
+            if capture_attention and not requests:
+                # The recorded preparation ran over padding rows only: the MLA
+                # stays eager and returns its input, and no ring byte moves.
+                torch.testing.assert_close(got, fresh_q, rtol=0, atol=0)
             if ratio and requests:
                 visible = ((step.positions + 1) // ratio).clamp_max(4)
                 torch.testing.assert_close(
@@ -685,7 +772,9 @@ def test_native_token_graph_replays_different_request_counts(
                 )
             if live_fusion:
                 assert fused_calls == (
-                    [False] * group_size if requests and is_prefill else []
+                    [False] * group_size
+                    if requests and is_prefill and not capture_attention
+                    else []
                 )
                 assert attention_calls == ([False] * group_size if requests else [])
             assert len(commit_calls) == group_size * int(bool(requests))
@@ -705,6 +794,7 @@ def test_native_token_graph_replays_different_request_counts(
                     torch.testing.assert_close(actual, saved, rtol=0, atol=0)
             prepare(
                 requests,
+                graph_layout=False,
                 fuse=False,
                 padded=padded,
                 reverse=reverse,

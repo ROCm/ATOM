@@ -63,6 +63,9 @@ def test_prefill_window_fusion_policy(
     fixture = Path(__file__).parents[2] / "models/deepseek_v41/fixtures/config.json"
     runner = SimpleNamespace(
         block_size=256,
+        # Fusion alone: no capture, so the builder reads no token-graph sizes
+        # or model layers.
+        enforce_eager=True,
         forward_vars=metadata_buffers(2, 16, 8, "cpu"),
         config=SimpleNamespace(
             hf_config=normalize_hf_config(json.loads(fixture.read_text())),

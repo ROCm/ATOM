@@ -11,9 +11,11 @@ from atom.model_ops.attentions.token_layout.batch_ids import build_query_layout
 
 
 def metadata_builder(cls):
-    """A test builder before runner setup, with window fusion disabled."""
+    """A test builder before runner setup, with native prefill features disabled."""
     builder = cls.__new__(cls)
     builder._prefill_window_fusion = False
+    builder._bounded_producer_end = 0
+    builder._bounded_producer_buckets = frozenset()
     return builder
 
 
@@ -97,6 +99,9 @@ def metadata_buffers(batch_size, tokens, blocks, device="cpu", geometry=None):
         )
     )
     buffers.update(DeepseekV41MetadataBuilder._engram_rows_buffer(tokens, device))
+    buffers.update(
+        DeepseekV41MetadataBuilder._prefill_replay_buffers(batch_size, device)
+    )
     if geometry is not None:
         buffers.update(
             DeepseekV41MetadataBuilder._compress_plan_buffers(
