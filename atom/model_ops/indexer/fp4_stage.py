@@ -18,7 +18,9 @@ import torch
 import triton
 import triton.language as tl
 
-from .layout import fp4_scale_byte
+from atom.utils import envs
+
+from .layout import MFMA, fp4_scale_byte
 
 # Bytes per row: four 16-byte E2M1 chunks, then four e8m0 scales.
 _CHUNKS, _CHUNK_BYTES, _SCALES = 4, 16, 4
@@ -127,6 +129,12 @@ def _fp4_stage_rows_kernel(
 
 def _bytes(t: torch.Tensor) -> torch.Tensor:
     return t if t.dtype == torch.uint8 else t.view(torch.uint8)
+
+
+def enabled(layout: str) -> bool:
+    """Whether a DCP FP4 index cache in ``layout`` stages with these kernels:
+    the switch is on and the layout is MFMA."""
+    return bool(envs.ATOM_DCP_FP4_INDEX_STAGE_FUSED) and layout == MFMA
 
 
 def stage_row_of(stage_slots: torch.Tensor, num_slots: int) -> torch.Tensor:

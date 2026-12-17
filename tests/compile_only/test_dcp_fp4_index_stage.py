@@ -194,6 +194,17 @@ def test_stage_row_of_inverts_the_stage_slots():
     assert torch.equal(row_of, want)
 
 
+@pytest.mark.parametrize(
+    "flag, layout, want",
+    [("1", "mfma", True), ("0", "mfma", False), ("1", "preshuffle", False)],
+)
+def test_enabled_needs_the_switch_and_the_mfma_layout(monkeypatch, flag, layout, want):
+    from atom.model_ops.indexer import fp4_stage
+
+    monkeypatch.setenv("ATOM_DCP_FP4_INDEX_STAGE_FUSED", flag)
+    assert fp4_stage.enabled(layout) is want
+
+
 def test_supports_only_the_opus_planes():
     from atom.model_ops.indexer import fp4_stage
 

@@ -659,10 +659,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             self._fp4_scale_row_lut = fp4_index_scale_rows(rows, block)
             decompose_slots_triton(rows[:1], 1, block, self._fp4_scale_row_lut)
         # `fp4_stage` reads each staged slot's key row (`stage_row_of`).
-        self._fp4_stage_rows = bool(
-            envs.ATOM_DCP_FP4_INDEX_STAGE_FUSED
-            and self._fp4_scale_row_lut is not None
-            and model_runner.config.index_cache_layout == MFMA
+        self._fp4_stage_rows = self._fp4_scale_row_lut is not None and (
+            fp4_stage.enabled(model_runner.config.index_cache_layout)
         )
         if self._fp4_stage_rows:
             fp4_stage.warmup(self.device)
