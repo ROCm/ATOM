@@ -1,6 +1,6 @@
 # PPO Training
 
-This example demonstrates Proximal Policy Optimization with GAE-Lambda advantages and a value function.
+This example demonstrates Proximal Policy Optimization with GAE-Lambda advantages computed from a critic's values. The FSDP2 critic has no value head: its values are the model's token log-probs (see below).
 
 ## When to Use PPO
 
