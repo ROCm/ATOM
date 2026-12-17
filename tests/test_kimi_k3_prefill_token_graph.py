@@ -1170,8 +1170,10 @@ def test_a_padded_kda_split_writes_the_steps_checkpoints_as_forward_impl_does(
 
 def test_a_padded_kda_split_pads_the_checkpoint_head_paths_rows(monkeypatch):
     """The checkpoint-head path (`_prefill_kda`, a step with `kda_tokens`)
-    returns the step's rows alone: a replay pads them back to the bucket's, its
-    real rows the eager forward's, and writes the same checkpoints."""
+    returns the step's rows and then its heads', which may be fewer than the
+    bucket's (here, with no heads, the step's alone): a replay pads them back
+    to the bucket's, its real rows the eager forward's, and writes the same
+    checkpoints."""
     model = _kimi_model()
     rows, bucket = 5, 8
     torch.manual_seed(4)
