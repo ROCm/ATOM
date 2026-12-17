@@ -49,6 +49,24 @@ impl UsageObserver {
 
     fn parse(bytes: &[u8], previous: Option<Usage>) -> Option<Usage> {
         let payload: Value = serde_json::from_slice(bytes).ok()?;
+        Usage::of(&payload, previous)
+    }
+
+    pub fn usage(&self, streaming: bool) -> Option<Usage> {
+        if streaming {
+            self.usage
+        } else if !self.disabled {
+            Self::parse(&self.json, None)
+        } else {
+            None
+        }
+    }
+}
+
+impl Usage {
+    /// The usage `payload`, a response or one event of its stream, reports; what it
+    /// leaves out is as in the `previous` event's.
+    pub fn of(payload: &Value, previous: Option<Usage>) -> Option<Usage> {
         let usage = payload
             .get("usage")
             .or_else(|| payload.get("meta_info"))
@@ -83,16 +101,6 @@ impl UsageObserver {
             completion: completion.or_else(|| previous.map(|p| p.completion))?,
             cached: cached.or_else(|| previous.and_then(|p| p.cached)),
         })
-    }
-
-    pub fn usage(&self, streaming: bool) -> Option<Usage> {
-        if streaming {
-            self.usage
-        } else if !self.disabled {
-            Self::parse(&self.json, None)
-        } else {
-            None
-        }
     }
 }
 
