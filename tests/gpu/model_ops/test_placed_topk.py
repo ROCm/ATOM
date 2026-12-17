@@ -164,7 +164,9 @@ CASES = [
 
 def _with_ties(logits, ties):
     if ties == "across":
-        logits[:, ::7] = logits[:, :1]
+        # Every 7th expert ties at the row's top logit: more tied experts than
+        # top_k, so the tie decides who takes the last slots.
+        logits[:, ::7] = logits.amax(dim=1, keepdim=True)
     elif ties == "lane":
         logits = (torch.randint_like(logits, 0, 4) * 0.5).to(logits.dtype)
     elif ties == "nan":
@@ -184,6 +186,10 @@ def test_routes_match_the_separate_launches(
     logits = (torch.randn(rows, experts, device="cuda") * 2).to(torch.bfloat16)
     logits = _with_ties(logits, ties)
     bias = (torch.randn(experts, device="cuda") * 0.05).float()
+    if ties == "across":
+        bias[::7] = bias.max()  # equal logits + equal bias = equal scores
+    elif ties == "lane":
+        bias.fill_(float(bias[0]))
     num_valid = (
         torch.tensor([rows - pad], dtype=torch.int32, device="cuda") if pad else None
     )
