@@ -1203,16 +1203,6 @@ def _role_scheduler(transfer_config):
     [
         ({"kv_connector": "mooncake", "kv_role": "kv_consumer"}, True),
         ({"kv_connector": "mooncake", "kv_role": "kv_producer"}, False),
-        (  # a MultiConnector: P/D consumer + offload tier
-            {
-                "kv_connector": "multi",
-                "connectors": [
-                    {"kv_connector": "mooncake", "kv_role": "kv_consumer"},
-                    {"kv_connector": "mooncake_store", "kv_role": "kv_both"},
-                ],
-            },
-            True,
-        ),
         # Offload-only, even in its load-only role: no P/D receives at all.
         ({"kv_connector": "mooncake_store", "kv_role": "kv_consumer"}, False),
     ],
@@ -1250,7 +1240,7 @@ def test_a_pd_prefill_server_is_told_by_its_transport(transfer_config, prefill_s
     assert (role == "kv_producer") is prefill_server
 
 
-def test_a_composite_receive_is_told_from_the_tiers_own_load(seq_factory):
+def test_a_receive_is_told_by_its_pd_key(seq_factory):
     receive = seq_factory(
         list(range(8)), kv_transfer_params={"do_remote_prefill": True}
     )
@@ -1258,10 +1248,27 @@ def test_a_composite_receive_is_told_from_the_tiers_own_load(seq_factory):
     receive.kv_transfer_params["do_remote_prefill"] = False  # queued
     receive.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
     assert Scheduler._is_remote_receive(receive)
-    # The offload tier's own load parks the same way but is no P/D receive.
-    load = seq_factory(list(range(8)))
-    load.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
-    assert not Scheduler._is_remote_receive(load)
+    # A local prefill carries no P/D key.
+    assert not Scheduler._is_remote_receive(seq_factory(list(range(8))))
+
+
+def test_a_pd_consumer_beside_an_offload_tier_is_refused():
+    """The receive bypass never meets an offload tier's loads: config
+    validation refuses that pairing."""
+    from atom.kv_transfer.disaggregation.multi.multi_connector import (
+        validate_multi_config,
+    )
+
+    with pytest.raises(ValueError, match="P/D consumer with an offload tier"):
+        validate_multi_config(
+            {
+                "kv_connector": "multi",
+                "connectors": [
+                    {"kv_connector": "mooncake", "kv_role": "kv_consumer"},
+                    {"kv_connector": "mooncake_store", "kv_role": "kv_both"},
+                ],
+            }
+        )
 
 
 def test_a_remote_request_left_to_prefill_locally_waits(build, monkeypatch):
