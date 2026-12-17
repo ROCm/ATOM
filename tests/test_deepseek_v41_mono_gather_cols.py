@@ -15,8 +15,6 @@ import numpy as np
 import pytest
 from aiter_stub import _drop, atom_without_aiter
 
-pytest.importorskip("flydsl")
-
 
 @pytest.fixture(scope="module")
 def M():

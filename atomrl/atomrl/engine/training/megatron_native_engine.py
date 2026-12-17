@@ -47,20 +47,85 @@ from atomrl.engine.training.bridges.gpt import (
     non_expert_hf_to_megatron,
 )
 from atomrl.engine.training.megatron_base_engine import (
+    _ON_POLICY_STATS,
     MegatronBaseEngine,
     _accum_sc,
+    _reported_row_loss,
     check_main_params_match_model,
     force_gloo_dp_zero_gather,
     moe_dispatcher_kwargs,
+    on_policy_metrics,
 )
 from atomrl.engine.training.model_registry import (
     MODEL_REGISTRY,
     ModelCaps,
     hf_num_experts,
 )
+from atomrl.engine.training.moe_expert_placement import (
+    ExpertLoadCounter,
+    ExpertPlacement,
+    balanced_placement,
+    busiest_rank_share,
+    install_router_hooks,
+    read_load_file,
+)
+from atomrl.lumen.patches.builders import apply_model_build, moe
+
+# Preserve the original engine helpers for callers that install a single option.
+_cast_expert_probs = moe.cast_expert_probs
+_freeze_moe_router = moe.freeze_moe_router
+_skip_frozen_router_wgrad = moe.skip_frozen_router_wgrad
+_sort_router_topk = moe.sort_router_topk
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("ATOMRL_LOGGING_LEVEL", "INFO"))
+
+
+def _te_attention_backend(ec) -> str | None:
+    """Megatron's attention_backend for TransformerEngine, None for its auto
+    (``te_attention_backend`` unset or ``auto``).
+
+    On ROCm, TE's auto takes flash_attn's backend whenever that package is
+    installed, which runs Qwen3-30B-A3B's packed causal attention at about half
+    the speed of TE's own fused attention (fwd + bwd 2.60 vs 1.33 ms per 8192
+    tokens on MI355X), so the release configs set ``fused``.
+    """
+    name = ec.get("te_attention_backend")
+    return None if name in (None, "auto") else name
+
+
+def _te_attention_kwargs(ec, spec) -> dict:
+    """TransformerConfig kwargs for ``te_attention_backend``. A model family
+    that builds its own TransformerConfig (``spec.build_config``) does not
+    take them, so the option is refused there rather than dropped."""
+    name = _te_attention_backend(ec)
+    if not name:
+        return {}
+    if spec.build_config is not None:
+        raise ValueError(
+            f"te_attention_backend: {spec.name} builds its own TransformerConfig "
+            "and does not take it; leave it unset."
+        )
+    from megatron.core.transformer.enums import AttnBackend
+
+    return {"attention_backend": AttnBackend[name]}
+
+
+def _allow_rocm_te_recipes() -> None:
+    """Let Megatron's FP8 extra-state unpickler load ROCm TE's recipe objects.
+
+    megatron-core's SafeUnpickler lists NVIDIA TE's recipe classes. The pinned
+    ROCm TE's ``Format`` holds ``_FormatHelperFP8`` and ``_FormatMaxVals``
+    instead, and it adds ``MXFP4BlockScaling``, so any FP8 module's extra state
+    -- read on every weight export, e.g. Qwen3-30B-A3B's grouped experts -- was
+    refused.
+    """
+    from megatron.core.safe_globals import SafeUnpickler
+    from transformer_engine.common import recipe
+
+    rocm_te = ("_FormatHelperFP8", "_FormatMaxVals", "MXFP4BlockScaling")
+    extra = {(recipe.__name__, name) for name in rocm_te}
+    SafeUnpickler._SAFE_CLASSES = SafeUnpickler._SAFE_CLASSES | extra
 
 
 def _mem_diag_on() -> bool:
@@ -474,6 +539,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
             if self._r3_enabled:
                 moe_kwargs["moe_enable_routing_replay"] = True
 
+        attn_kwargs = _te_attention_kwargs(ec, self._spec)
+
         recompute_kwargs: dict = {}
         rc_gran = ec.get("recompute_granularity") or None
         if rc_gran:
@@ -549,6 +616,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 ),
                 **moe_kwargs,
                 **recompute_kwargs,
+                **attn_kwargs,
             )
 
         if self._spec.build_layer_spec is not None:
@@ -593,6 +661,10 @@ class MegatronNativeEngine(MegatronBaseEngine):
             # vocab-parallel log-prob; that optimization is phase 2a-optional.)
             parallel_output=False,
         )
+        self._expert_placement, self._expert_load_counter = self._moe_expert_placement(
+            ec, tfcfg, ep
+        )
+        self._expert_load_dump = ec.get("moe_expert_load_dump") or None
 
         if not self._caps.supports_hf_bridge:
             # DSv4 weights come from a torch_dist checkpoint converted offline
@@ -639,6 +711,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 self.model_name,
             )
             hf_state = load_hf_safetensors(self.model_name)
+            self._record_export_sizes(hf_state)
             if self._is_moe:
                 meg_state = self._shard_hf_for_moe(model, hf_state)
             elif tp == 1 and pp == 1:
@@ -658,10 +731,19 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 )
             del meg_state
             self.module = model.cuda()
+            if self._expert_placement or self._expert_load_counter:
+                install_router_hooks(
+                    self.module,
+                    _pp_layer_offset(self.module),
+                    int(tfcfg.moe_router_topk),
+                    self._expert_placement,
+                    self._expert_load_counter,
+                )
         self._tfcfg = tfcfg
 
         if fp8_kwargs:
             self._check_fp8_usable(fp8_kwargs, tfcfg)
+            _allow_rocm_te_recipes()
             if str(fp8_kwargs.get("fp8_recipe", "")).lower() == "blockwise":
                 self._check_te_supports_blockwise()
             if self._rank() == 0:
@@ -701,6 +783,15 @@ class MegatronNativeEngine(MegatronBaseEngine):
         # optimizer. On the 27B DSv4 slice that is the difference between the
         # bf16 weights alone and another ~330 GB of fp32 master + Adam moments,
         # i.e. between fitting on one GPU and not.
+        # Reference forwards share routing precision and top-k with training.
+        # Freeze trainable gates before DDP allocates their gradient buffers.
+        apply_model_build(
+            config=tfcfg,
+            args=ec,
+            model=self.module,
+            is_moe=self._is_moe,
+            names={"moe_training"},
+        )
         if not bool(ec.get("build_optimizer", True)):
             self._ddp = None
             self.optimizer = None
@@ -788,7 +879,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
         wd = float(oc.get("weight_decay", 0.1))
         self.lr_scheduler = OptimizerParamScheduler(
             self.optimizer,
-            init_lr=0.0,
+            init_lr=float(oc.get("lr_warmup_init", 0.0)),
             max_lr=base_lr,
             min_lr=base_lr,
             lr_warmup_steps=warmup,
@@ -872,6 +963,69 @@ class MegatronNativeEngine(MegatronBaseEngine):
         del meg_full
         return local_sd
 
+    def _moe_expert_placement(self, ec, tfcfg, ep: int):
+        """``(ExpertPlacement | None, ExpertLoadCounter | None)`` from engine_config.
+
+        ``moe_expert_load_dump`` counts routed tokens per expert;
+        ``moe_expert_placement`` places experts by such counts
+        (see ``moe_expert_placement``).
+        """
+        place_path = ec.get("moe_expert_placement") or None
+        dump_path = ec.get("moe_expert_load_dump") or None
+        if not (place_path or dump_path):
+            return None, None
+        if not (self._is_moe and self._caps.supports_hf_bridge):
+            raise ValueError(
+                "moe_expert_placement / moe_expert_load_dump need a MoE model "
+                "loaded from HF weights"
+            )
+        counter = (
+            ExpertLoadCounter(int(tfcfg.num_layers), self._num_experts)
+            if dump_path
+            else None
+        )
+        if not place_path:
+            return None, counter
+        unsupported = {
+            "a dispatcher other than alltoall": tfcfg.moe_token_dispatcher_type
+            != "alltoall",
+            "moe_permute_fusion off": not tfcfg.moe_permute_fusion,
+            "routing replay (R3)": self._r3_enabled,
+            "a router expert bias": bool(
+                getattr(tfcfg, "moe_router_enable_expert_bias", False)
+            ),
+            "FP8 routing-map padding": bool(
+                getattr(tfcfg, "moe_router_padding_for_fp8", False)
+            ),
+            "padding expert inputs to capacity": bool(
+                getattr(tfcfg, "moe_pad_expert_input_to_capacity", False)
+            ),
+        }
+        bad = [what for what, hit in unsupported.items() if hit]
+        if bad:
+            raise ValueError(f"moe_expert_placement does not support {', '.join(bad)}")
+        counts = read_load_file(str(place_path), self._num_experts)
+        perms = {layer: balanced_placement(c, ep) for layer, c in counts.items()}
+        if self._rank() == 0:
+            contiguous = list(range(self._num_experts))
+            before = sorted(
+                busiest_rank_share(c, contiguous, ep) for c in counts.values()
+            )
+            after = sorted(busiest_rank_share(counts[k], perms[k], ep) for k in counts)
+            print(
+                f"[MegatronNativeEngine] MoE expert placement from {place_path}: "
+                f"{len(perms)} layers over EP={ep}; busiest rank's share of the counted "
+                f"load (median layer) {before[len(before) // 2]:.3f} -> "
+                f"{after[len(after) // 2]:.3f} of the mean",
+                flush=True,
+            )
+        return ExpertPlacement(perms, self._num_experts), counter
+
+    def _global_expert(self, layer: int, slot: int) -> int:
+        """HF expert index held by expert slot ``slot`` (``ep_rank * num_local + i``)."""
+        placement = getattr(self, "_expert_placement", None)
+        return slot if placement is None else placement.expert(layer, slot)
+
     # ---- MoE weight loading: HF -> this (TP+PP+EP+ETP) rank's shard ----
     def _shard_hf_for_moe(self, model, hf_state: dict) -> dict:
         """Build this rank's MoE Megatron state dict from full HF weights.
@@ -912,7 +1066,9 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 local_e, which_fc = exp
                 m = _LAYER_RE.search(name)
                 global_layer = int(m.group(2)) + offset
-                global_e = ep_rank * num_local + local_e
+                global_e = self._global_expert(
+                    global_layer, ep_rank * num_local + local_e
+                )
                 if which_fc == "1":
                     full = hf_expert_fc1(
                         hf_state, d, global_layer, global_e
@@ -1092,6 +1248,11 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 shape[split_dim] *= etp
             out_shape = tuple(shape)
             if stack_experts and ep > 1:
+                if getattr(self, "_expert_placement", None) is not None:
+                    raise NotImplementedError(
+                        "expert stacks assume experts e, e + num_local, ...; "
+                        "set ATOMRL_WEIGHT_SYNC_STACK_EXPERTS=0 with moe_expert_placement"
+                    )
                 stack_name = relabel_expert_index(
                     name,
                     stacked_expert_index(local_e, num_local),
@@ -1120,8 +1281,9 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 )
                 continue
             outputs = []
+            layer = int(_LAYER_RE.search(name).group(2)) + offset
             for j in range(max(ep, 1)):
-                global_e = j * num_local + local_e
+                global_e = self._global_expert(layer, j * num_local + local_e)
                 outputs.append(
                     StageOutput(
                         name=_to_global_key(
@@ -1755,11 +1917,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
             torch.tensor(local_offsets, dtype=torch.int32, device=tokens.device)
             * self._cp
         )
-        full_lens = [
-            (local_offsets[i + 1] - local_offsets[i]) * self._cp
-            for i in range(len(ids_list))
-        ]
-        mx = max(full_lens) if full_lens else 0
+        mx = self._packed_max_seqlen(local_offsets, self._cp)
         psp = PackedSeqParams(
             cu_seqlens_q=cu,
             cu_seqlens_kv=cu,
@@ -2030,7 +2188,10 @@ class MegatronNativeEngine(MegatronBaseEngine):
             return self._pp_update_policy(batch)
         if self._pp == 1 and self._cp == 1 and not getattr(self, "_is_moe", False):
             return super().engine_update_policy(batch)
-        return self._pp_update_policy(batch)
+        out = self._pp_update_policy(batch)
+        if getattr(self, "_expert_load_counter", None) is not None:
+            self._expert_load_counter.dump(str(self._expert_load_dump))
+        return out
 
     def _pp_update_policy(self, batch) -> dict[str, float]:
         from megatron.core.pipeline_parallel import get_forward_backward_func
@@ -2054,6 +2215,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
         loss_agg_mode = _cfg("loss_agg_mode", "token-mean")
         global_batch_size = meta.get("global_batch_size") or batch.batch_size * dp
         sc = ScoreCentering.from_algo_config(algo_cfg_full)
+        # Entropy for the skipped old-log-prob pass; not reconstructed under CP.
+        want_entropy = bool(_cfg("force_on_policy_ratio", False)) and self._cp == 1
         t = batch.tensors
         seqs = t["input_ids"]
         am = t.get("attention_mask")
@@ -2089,7 +2252,11 @@ class MegatronNativeEngine(MegatronBaseEngine):
                     if hasattr(output_tensor, "logits")
                     else output_tensor
                 )
-                logits = lt.reshape(-1, lt.shape[-1]).float() / temperature
+                logits = lt.reshape(-1, lt.shape[-1]).float()
+                if temperature != 1.0:
+                    # x / 1.0 is x; skipping it saves a [tokens, vocab] fp32 copy
+                    # in the forward and another in the backward.
+                    logits = logits / temperature
                 bin_loss = None
                 agg = {
                     "loss": 0.0,
@@ -2099,6 +2266,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
                     "rc_kl_sum": 0.0,
                     "rc_kl_tok": 0.0,
                     "sc": {},
+                    **dict.fromkeys(_ON_POLICY_STATS, 0.0),
                 }
                 for k, (r, start, _L) in enumerate(mb["rows"]):
                     ids_k = mb["ids_list"][k]
@@ -2117,6 +2285,14 @@ class MegatronNativeEngine(MegatronBaseEngine):
                     if head_lp is not None:
                         head_lp = head_lp.unsqueeze(0)
                     token_lp = token_lp.view(1, -1)
+                    token_ent = None
+                    if want_entropy:
+                        local = logits[
+                            layouts[k]["local_start"] : layouts[k]["local_end"]
+                        ]
+                        token_ent = self._row_entropy_nograd(
+                            local[:-1], mb["ids_list"][k][1:]
+                        )
                     loss, stats = self._row_policy_loss(
                         t,
                         r,
@@ -2130,6 +2306,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
                         global_batch_size,
                         head_lp=head_lp,
                         sc=sc,
+                        token_ent=token_ent,
+                        in_loss_is=meta.get("in_loss_rollout_is"),
                     )
                     if loss is None:
                         continue
@@ -2141,6 +2319,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
                     agg["ppo_kl_tok"] += stats["ppo_kl_tok"]
                     agg["rc_kl_sum"] += stats["rc_kl_sum"]
                     agg["rc_kl_tok"] += stats["rc_kl_tok"]
+                    for key in _ON_POLICY_STATS:
+                        agg[key] += stats[key]
                 if bin_loss is None:
                     bin_loss = logits.sum() * 0.0
                 # Megatron's two-value loss contract applies ``*cp/num_mb``.
@@ -2195,6 +2375,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
 
         # Aggregate metrics on the last stage (where losses were computed).
         loss_accum = ppo_kl_sum = ppo_kl_tok = rc_kl_sum = rc_kl_tok = 0.0
+        on_policy_sums = dict.fromkeys(_ON_POLICY_STATS, 0.0)
         n_rows = 0
         sc_acc: dict[str, float] = {}
         for agg in losses:
@@ -2205,8 +2386,12 @@ class MegatronNativeEngine(MegatronBaseEngine):
             ppo_kl_tok += agg["ppo_kl_tok"]
             rc_kl_sum += agg["rc_kl_sum"]
             rc_kl_tok += agg["rc_kl_tok"]
+            for key in _ON_POLICY_STATS:
+                on_policy_sums[key] += agg[key]
         metrics = {
-            "loss": loss_accum / max(1, n_rows),
+            "loss": _reported_row_loss(
+                loss_accum, n_rows, algo_name, bnt, loss_agg_mode
+            ),
             "lr": lr,
             "grad_norm": gn,
         }
@@ -2217,6 +2402,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
             metrics["rollout_corr_kl_sum"] = rc_kl_sum
             metrics["rollout_corr_kl_tok"] = rc_kl_tok
         metrics.update(sc_acc)
+        metrics.update(on_policy_metrics(on_policy_sums))
 
         from atomrl.engine.training.megatron_base_engine import _GAP_ROWS, _gap_dump_dir
 
@@ -2357,6 +2543,11 @@ class MegatronNativeEngine(MegatronBaseEngine):
         which the torch_dist save strategy rejects. gather_scatter is torch_dist
         compatible and still supports DP-resharding on load.
         """
+        if getattr(self, "_expert_placement", None) is not None:
+            raise NotImplementedError(
+                "dist checkpoints name experts by Megatron's contiguous layout, "
+                "which moe_expert_placement replaces"
+            )
         model_ssd = self.module.sharded_state_dict()
         opt_ssd = self.optimizer.sharded_state_dict(
             model_ssd,

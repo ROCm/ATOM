@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A spawned engine process exports real OTLP to a loopback HTTP receiver.
 
 This validates the transport and context contract on CPU, not GPU inference.
@@ -24,6 +26,7 @@ from test_otel_tracing import (
     sequence,
     spans,  # noqa: F401
 )
+from wait_helpers import WAIT_S
 
 from atom.observability import tracing
 
@@ -68,7 +71,7 @@ def test_spawned_worker_otlp_preserves_parent_and_dye(spans, monkeypatch, tmp_pa
         )
         child.start()
         child_pid.append(child.pid)
-        child.join(20)
+        child.join(WAIT_S)
         if child.is_alive():
             child.terminate()
             child.join(5)
@@ -122,6 +125,6 @@ tracing.shutdown()
         check=False,
         capture_output=True,
         text=True,
-        timeout=20,
+        timeout=WAIT_S,
     )
     assert result.returncode == 0, result.stderr

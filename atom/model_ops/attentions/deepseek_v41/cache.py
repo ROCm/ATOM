@@ -5,6 +5,7 @@
 
 import numpy as np
 import torch
+from aiter.ops.fused_norm_rope_attn_rope_cast import FusedAttentionTailPlan
 
 from atom.model_ops.attentions.deepseek_v41.planes import (
     gather_window_planes,
@@ -39,7 +40,7 @@ from atom.model_ops.v4_kernels import make_compress_plans
 from atom.model_ops.v4_kernels.state_writes import swa_write
 from atom.utils import CpuGpuBuffer, upload_numpy
 
-from .fp8_attention import native_fp8_attention
+from .fp8_attention import _split, native_fp8_attention
 from .indices import (
     build_indices,
     build_window_rows,
@@ -927,10 +928,26 @@ class PagedAttentionCache:
                 )
             return step.a8w4_indptrs
         if not step.indptrs:
+            step.tail_plans = None
             step.indptrs = fill_step_indptrs(
                 step, self.geometry, step.indptr_buffers or self.indptr_buffers
             )
         return step.indptrs
+
+    def tail_plan(self, step, ratio, query, pool, ring, prefix, pptr, extend, eptr):
+        """Reuse the plan for this CSR pair across eligible layers of the step."""
+        # Layers sharing the indptrs can still have different KV owners and
+        # selections. Check the typed views this layer will pass to AITER.
+        dim = query.shape[-1]
+        if not FusedAttentionTailPlan.is_supported(
+            query, _split(pool, dim), _split(ring, dim), prefix, extend
+        ):
+            return None
+        if step.tail_plans is None:
+            step.tail_plans = {}
+        if ratio not in step.tail_plans:
+            step.tail_plans[ratio] = FusedAttentionTailPlan(pptr, eptr)
+        return step.tail_plans[ratio]
 
     def unit_tiles(self, step, ratio):
         """Tile ids per query token: one table per ratio, shared by its owners.
@@ -1156,7 +1173,8 @@ class PagedAttentionCache:
 
     def norm_rope_quant_window(self, layer, qk_norm, q, kv, rope, step, *, q_out=None):
         """`qk_norm` and `rope_quant_window`'s KV half in one launch, for an
-        attention that rotates the query itself; FP8 pool only.
+        attention that rotates the query itself. The SWA window must be FP8,
+        including when the CSA pool uses packed NVFP4.
 
         Returns `(qr, qr_scale)` as `qk_norm` does, then the KV pair
         `rope_quant_window(layer, None, ...)` returns: a decode stores its row,

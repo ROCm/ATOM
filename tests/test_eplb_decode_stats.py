@@ -68,7 +68,7 @@ def _setup(interval=8, window=4, *, dp_is_migration_group=True):
         fired.append(monitor.dump_global_physical_load().clone())
         return SimpleNamespace(layer_ids=[0])
 
-    def _migrate(plan):
+    def _migrate(plan, placement=None):
         return
         yield  # pragma: no cover - makes this a generator
 

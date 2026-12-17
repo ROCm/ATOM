@@ -25,12 +25,13 @@ channel rows:
 
 - `prepare_token_constraints`: after deferred input assembly and before
   forward, snapshots the grammar's draft ids so their D2H overlaps the forward.
-- `TokenConstraints.apply`: the grammar masks the source logits; the step then
-  gathers the bonus and target rows (speculative decode) and the channel masks
-  those, in place. Unconstrained batches return None before any allocation.
-- `needs_constraint_snapshot`: whether logprob capture must copy the logits
-  before they are masked. Grammar masks the source; a plain channel decode masks
-  aliased source logits, while speculative channel masks work on copies.
+- `TokenConstraints.apply`: the grammar and the channel both mask the step's
+  logits in place, at the rows the sampler and the verify read them at (a
+  speculative step's through `SpecDecodeMetadata`'s target and bonus
+  indices), so every sampling path reads one layout. Unconstrained batches
+  return None before any allocation.
+- `has_constraints`: also whether logprob capture must copy the logits before
+  they are masked: either backend masks them in place.
 - `TokenConstraints.commit`: after the token broadcast, receives the accepted
   output ids (never proposed drafts). The channel advances first and, for a
   deferred step, returns its states as the GPU carry; then the grammar commits.

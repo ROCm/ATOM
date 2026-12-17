@@ -1,0 +1,326 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""Decoder SWA bounded replay (`models/deepseek_v41/bounded_replay.py`) on the
+device: the window index lists and the decoder's tail built by the Triton
+kernels, and the runtime model, RLHF export and metadata builder that reach
+AITER. The host-side layout and DP tables are in
+tests/models/deepseek_v41/test_bounded_replay.py."""
+
+from itertools import pairwise
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from atom.model_ops.attentions.deepseek_v41.metadata import RequestSpan
+from atom.models.deepseek_v41.bounded_replay import carry_selections
+
+
+def _cache(slots=4, pages=64, window=8, device="cuda"):
+    from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
+    from atom.model_ops.attentions.pool_layout.v41_pool_geometry import (
+        V41PoolGeometry,
+    )
+
+    # a window of 8 rows unless asked, PAGEs of 32
+    geo = V41PoolGeometry(
+        2, ((0, 1),), 32, window, 512, 32, layer_ratios=(0, 1), index_topk=4
+    )
+    return PagedAttentionCache(geo, pages, slots, device)
+
+
+def _segments(cache, step):
+    """Each row's `(prefix, extend)` index lists for a window layer."""
+    from atom.model_ops.attentions.deepseek_v41.indices import fill_step_indptrs
+    from atom.models.deepseek_v41.config import AttentionMode, LayerAttentionSpec
+
+    step.group_indices.clear()
+    step.indptrs = fill_step_indptrs(step, cache.geometry, cache.indptr_buffers)
+    prefix, pptr, extend, eptr = cache.attention_indices(
+        LayerAttentionSpec(1, 0, AttentionMode.WINDOW), step
+    )
+    return [
+        (prefix[a:b].tolist(), extend[c:d].tolist())
+        for (a, b), (c, d) in zip(pairwise(pptr.tolist()), pairwise(eptr.tolist()))
+    ]
+
+
+def test_a_replay_start_keeps_the_suffix_of_each_rows_window():
+    """`_indices` writes what `_indptr_scan` reserved: with a replay start each
+    row's window segment is the tail of the same row's segment without one."""
+    from tests.attentions.deepseek_v41.helpers import PagedRequest, begin_step
+
+    cache = _cache()
+    requests = (
+        PagedRequest(1, 40, 0, 6, 0, (0, 1)),
+        PagedRequest(2, 20, 6, 5, 1, (2,)),
+    )
+    step = begin_step(cache, requests)
+    full = _segments(cache, step)
+    step.swa_replay_start = torch.tensor([37, 0], dtype=torch.int32, device="cuda")
+    floored = _segments(cache, step)
+    for p, ((whole, _), (kept, _)) in enumerate(zip(full, floored)):
+        position = step.positions[p].item()
+        floor, history_end = ((37, 40), (0, 20))[0 if p < 6 else 1]
+        first = max(position - 7, 0, floor)
+        assert len(kept) == max(history_end - first, 0)
+        assert kept == whole[len(whole) - len(kept) :]
+
+
+def test_rows_past_where_the_ring_holds_read_it_there():
+    """A forward recomputing rows below the point its ring already holds
+    (`swa_cached_until`): its rows from that point read the ring below it, as
+    a forward resuming there would; the rows below read each other only."""
+    from tests.attentions.deepseek_v41.helpers import PagedRequest, begin_step
+
+    cache = _cache()
+    # one request recomputing 32..40 below its resume point 40, one ordinary
+    requests = (
+        PagedRequest(1, 32, 0, 16, 0, (0, 1)),
+        PagedRequest(2, 20, 16, 5, 1, (2,)),
+    )
+    step = begin_step(
+        cache,
+        requests,
+        floors=np.asarray([32, 0], np.int32),
+        cached_until=np.asarray([40, 0], np.int32),
+    )
+    resumed = _segments(cache, step)
+    # the same rows from 40 on, as a forward resuming there would build them
+    alone = begin_step(cache, (PagedRequest(1, 40, 0, 8, 0, (0, 1)),))
+    expected = _segments(cache, alone)
+    for j in range(16):
+        prefix, extend = resumed[j]
+        position = 32 + j
+        if position < 40:
+            # nothing below the forward's start, the rest its own rows
+            assert prefix == [] and extend == list(range(j + 1))
+        else:
+            want_prefix, want_extend = expected[position - 40]
+            assert prefix == want_prefix
+            assert extend == [r + 8 for r in want_extend]
+    # the ordinary request reads as it would alone
+    other = _segments(cache, begin_step(cache, (PagedRequest(2, 20, 0, 5, 1, (2,)),)))
+    assert resumed[16:] == [(p, [r + 16 for r in e]) for p, e in other]
+
+
+def _query_rows(step, rows):
+    from dataclasses import replace
+
+    from atom.models.deepseek_v41.bounded_replay import QueryRows
+
+    ids = torch.full_like(step.batch_ids, -1)
+    ids[rows] = step.batch_ids[rows]
+    rows = torch.tensor(rows, device="cuda")
+    return QueryRows(
+        rows,
+        step.positions[rows],
+        replace(step, batch_ids=ids),
+        torch.cat((rows, torch.tensor([step.running_tokens], device="cuda"))),
+    )
+
+
+def test_queries_read_the_index_lists_every_row_would():
+    """Some rows of a step as its queries: their index lists are the ones the
+    step builds for those rows, adjacent once the other rows are padding."""
+    from atom.models.deepseek_v41.config import AttentionMode, LayerAttentionSpec
+    from tests.attentions.deepseek_v41.helpers import PagedRequest, begin_step
+
+    cache = _cache()
+    requests = (
+        PagedRequest(1, 40, 0, 12, 0, (0, 1)),
+        PagedRequest(2, 20, 12, 5, 1, (2,)),
+    )
+    step = begin_step(cache, requests)
+    full = _segments(cache, step)
+    queries = _query_rows(step, [9, 10, 11, 16])
+    from atom.model_ops.attentions.deepseek_v41.indices import fill_step_indptrs
+
+    queries.index.indptrs = fill_step_indptrs(
+        queries.index, cache.geometry, cache.indptr_buffers
+    )
+    prefix, pptr, extend, eptr = queries.indices(
+        cache, LayerAttentionSpec(1, 0, AttentionMode.WINDOW)
+    )
+    got = [
+        (prefix[a:b].tolist(), extend[c:d].tolist())
+        for (a, b), (c, d) in zip(pairwise(pptr.tolist()), pairwise(eptr.tolist()))
+    ]
+    assert got == [full[r] for r in (9, 10, 11, 16)]
+
+
+def _forward_step(cache, lengths, positions, finals, publish=None):
+    """A forward's step with the decoder plan its builder publishes:
+    ``publish``'s (`decoder_publisher`), or a builder's of its own."""
+    from tests.attentions.deepseek_v41.helpers import (
+        PagedRequest,
+        begin_step,
+        publish_decoder,
+    )
+
+    requests, offset = [], 0
+    for i, (n, p) in enumerate(zip(lengths, positions)):
+        pages = tuple(range(8 * i, 8 * i + -(-(p + n) // 32)))
+        requests.append(PagedRequest(100 + i, p, offset, n, i, pages))
+        offset += n
+    step = begin_step(cache, requests, finals=finals)
+    tables = [r.block_ids for r in requests]
+    if publish is None:
+        return publish_decoder(cache, step, tables)
+    return publish(step, tables)
+
+
+def test_a_replay_plan_runs_each_finishing_request_on_its_last_rows():
+    cache = _cache(pages=128, window=128)
+    # a finishing prompt of 300 rows, an early chunk, one shorter than a window
+    step = _forward_step(cache, [300, 200, 5], [0, 0, 64], [True, False, True])
+    plan = step.decoder
+    tail = plan.tail
+    assert [(s.request_id, s.position, s.length) for s in tail.requests] == [
+        (100, 172, 128),
+        (102, 64, 5),
+    ]
+    # laid out for the step's three requests, a window each
+    assert tail.running_tokens == 3 * 128 and plan.filled == 133
+    real = list(range(172, 300)) + list(range(500, 505))
+    assert plan.tail_rows.tolist() == real + [504] * (384 - 133)
+    assert tail.cu_seqlens_q.tolist() == [0, 128, 133, 133]
+    torch.testing.assert_close(tail.visible[1][:133], (tail.positions[:133] + 1).int())
+    # every decoder layer's window starts at the tail
+    assert tail.swa_replay_start[:2].tolist() == [172, 64]
+    assert tail.slots.tolist() == [0, 2, 0]
+    # layer 39's queries: each tail's last row, the padding request's empty
+    queries = plan.queries()
+    assert queries.rows.tolist() == [127, 132, 383]
+    assert queries.positions[:2].tolist() == [299, 68]
+    assert queries.ptr_rows.tolist() == [127, 132, 384, 384]
+    assert plan.last_rows.tolist() == [299, 504]
+    assert queries.index.batch_ids.tolist().count(-1) == 384 - 2
+    assert not tail.plans
+
+
+def test_a_forward_finishing_no_prompt_publishes_a_tail_of_padding():
+    """The rows a DP rank runs the decoder on while a peer does."""
+    cache = _cache(pages=128, window=128)
+    step = _forward_step(cache, [300], [0], [False])
+    plan = step.decoder
+    assert not plan.tail.requests and plan.filled == 0
+    assert plan.tail.running_tokens == 128 and plan.last_rows.numel() == 0
+
+
+def test_every_step_of_a_request_bucket_publishes_at_one_set_of_addresses():
+    """What lets the decoder record once per `running_bs` and replay: the
+    tail's step and plan read the same tensors whatever the requests are."""
+    from tests.attentions.deepseek_v41.helpers import decoder_publisher
+
+    cache = _cache(pages=128, window=128)
+    publish = decoder_publisher(cache, 4, 4 * 128, 16, "cuda")
+
+    def addresses(lengths, finals):
+        plan = _forward_step(
+            cache, lengths, [0] * len(lengths), finals, publish
+        ).decoder
+        tail = plan.tail
+        return [
+            (t.data_ptr(), tuple(t.shape))
+            for t in (
+                tail.positions,
+                tail.cu_seqlens_q,
+                tail.batch_ids,
+                tail.block_tables,
+                tail.slots,
+                tail.swa_replay_start,
+                plan.tail_rows,
+                plan.query_ids,
+                plan.last,
+                plan.query_ptrs,
+            )
+        ]
+
+    assert addresses([300, 5], [True, True]) == addresses([64], [False])
+
+
+def test_carried_selections_come_from_layers_that_do_not_run_on_the_rows():
+    from atom.models.deepseek_v41.config import AttentionMode
+
+    cache = _cache(pages=128, window=128)
+    step = _forward_step(cache, [300], [0], [True])
+    width = step.running_tokens
+    rows = torch.arange(width, device="cuda", dtype=torch.int32)
+    step.selected = {
+        14: rows.view(1, width, 1).expand(1, width, 3).contiguous(),
+        20: rows.view(1, width, 1).clone(),
+    }
+    step.candidates = {14: rows.view(width, 1) + 1000}
+    plan = step.decoder
+    spec = SimpleNamespace
+    specs = [
+        spec(layer_id=20, topk_owner=20, candidate_source=14, mode=AttentionMode.FULL),
+        spec(layer_id=21, topk_owner=20, candidate_source=14, mode=AttentionMode.REUSE),
+        spec(layer_id=22, topk_owner=14, candidate_source=14, mode=AttentionMode.REUSE),
+    ]
+    carry_selections(step, plan, specs)
+    kept = plan.tail_rows
+    # layer 20 selects again on the tail; layer 14 does not run on it
+    assert set(plan.tail.selected) == {14} and set(plan.tail.candidates) == {14}
+    torch.testing.assert_close(plan.tail.selected[14], step.selected[14][:, kept])
+    torch.testing.assert_close(plan.tail.candidates[14], step.candidates[14][kept])
+
+
+def test_a_replay_refuses_taps_before_the_late_layers():
+    """A replay's taps hold the tail's rows, which only the late layers run
+    on: a tap on an encoder layer or the decoder's KV source is refused, a
+    model that does not replay takes any."""
+    from atom.models.deepseek_v41 import runtime
+
+    model = runtime.DeepseekV41RuntimeModel.__new__(runtime.DeepseekV41RuntimeModel)
+    torch.nn.Module.__init__(model)
+    model.replay, model.late = True, SimpleNamespace(first=21)
+    model.check_aux_taps((37, 38, 39))
+    for taps in ((19, 38), (20, 38)):
+        with pytest.raises(ValueError, match="late layers >= 21"):
+            model.check_aux_taps(taps)
+    model.replay = False
+    model.check_aux_taps((19, 38))
+
+
+def test_hidden_state_export_refuses_a_replaying_model():
+    """TorchSpec export reads every prefill row; replay is fixed at launch, so
+    the export refuses a model that replays rather than turning it off under
+    a prompt whose earlier chunks already skipped the decoder."""
+    from atom.rollout.model_runner_ext import RLHFModelRunner
+
+    runner = SimpleNamespace(label="r", _find_model_attr=lambda name: lambda: True)
+    with pytest.raises(ValueError, match="--no-decoder-swa-bounded-replay"):
+        RLHFModelRunner.configure_hidden_states(runner, [1], {})
+
+
+@pytest.mark.parametrize("image", [None, 7])
+def test_a_replayed_history_marks_image_positions_dead(image):
+    """The Engram history a replayed forward starts at reads the tokens
+    before it as a full prefill does: an image position (it carries the
+    image id) is DEAD."""
+    from atom.model_engine.sequence import Replay
+    from atom.model_ops.attentions.deepseek_v41.backend import (
+        DeepseekV41MetadataBuilder,
+    )
+    from tests.model_ops.engram.test_hash_bounds import build, tiny_config
+
+    builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    mapping = build(tiny_config())
+    builder.engram = SimpleNamespace(mapping=mapping)
+    builder.geometry = SimpleNamespace(history_size=mapping.config.max_ngram_size - 1)
+    builder.config = SimpleNamespace(image_token_id=image)
+    resumes, floors, cached, histories = builder._replay_layout(
+        {1: Replay(384, True, (5, 7), 256)},
+        [RequestSpan(1, 0, 0, 10, 0), RequestSpan(2, 256, 10, 200, 1)],
+    )
+    assert (resumes.tolist(), floors.tolist(), cached.tolist()) == (
+        [0, 384],
+        [0, 256],
+        [0, 0],
+    )
+    assert histories[0].tolist() == [-1, -1]
+    assert sorted(histories[1].tolist()) == ([5, 7] if image is None else [-1, 5])
