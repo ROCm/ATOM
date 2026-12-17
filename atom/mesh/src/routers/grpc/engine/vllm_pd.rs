@@ -84,7 +84,6 @@ pub(crate) struct VllmCall {
     call: Option<GenerateCall>,
     client: VllmEngineClient,
     request_id: String,
-    abort_on_drop: bool,
 }
 
 impl VllmCall {
@@ -97,7 +96,6 @@ impl VllmCall {
             call: Some(Box::pin(client.generate(req))),
             client,
             request_id,
-            abort_on_drop: true,
         }
     }
 }
@@ -119,7 +117,7 @@ impl Future for VllmCall {
 
 impl Drop for VllmCall {
     fn drop(&mut self) {
-        if self.call.is_some() && self.abort_on_drop {
+        if self.call.is_some() {
             self.client.spawn_abort(
                 std::mem::take(&mut self.request_id),
                 "P/D leg dropped before it answered",

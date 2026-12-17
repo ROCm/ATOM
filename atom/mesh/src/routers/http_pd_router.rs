@@ -608,7 +608,8 @@ impl PrefillTask {
         }
     }
 
-    /// Waits briefly for P's drain, then drops the task (see its `Drop`).
+    /// Waits briefly for P's drain, then drops the task (see its `Drop`): P
+    /// is released or aborted as the pair's policy says.
     async fn finish(mut self) {
         let Some(handle) = self.handle.as_mut() else {
             return;
@@ -616,7 +617,14 @@ impl PrefillTask {
         match tokio::time::timeout(Duration::from_secs(5), handle).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => warn!(%error, "prefill task failed"),
-            Err(_) => warn!("prefill response drain timed out; canceling task"),
+            Err(_) => warn!(
+                "prefill response drain timed out; {} the prefill as the pair policy says",
+                if self.abort_on_release {
+                    "aborting"
+                } else {
+                    "releasing"
+                }
+            ),
         }
     }
 }
