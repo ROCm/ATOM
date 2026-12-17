@@ -656,9 +656,11 @@ class MoriIoRdmaEplbCommunicator(EplbCommunicator):
       - Creates all ``world_size - 1`` peer RDMA sessions eagerly in
         ``__init__`` so QP setup and memory pinning happen at startup rather
         than on the first rebalance.
-      - Uses ``PollCqMode.EVENT`` when supported by ``mori.io`` (falling back
-        to ``POLLING``) and a single worker thread so idle serving does not
-        burn multiple CPU cores on CQ polling.
+      - Uses ``PollCqMode.POLLING`` (matching ``moriio_connector.py`` — upstream
+        ``mori``'s ``PollCqMode.EVENT`` loop still busy-spins on
+        ``epoll_wait(..., 0)`` and hangs on Pensando ``ionic`` CQ completion
+        channels under concurrent ``batch_write``) with
+        ``num_worker_threads=1`` to bound background RDMA threads.
     """
 
     def __init__(
@@ -751,11 +753,7 @@ class MoriIoRdmaEplbCommunicator(EplbCommunicator):
                 engine_key,
                 self._mori_io.IOEngineConfig(host=str(ip), port=0),
             )
-            poll_mode = getattr(
-                self._mori_io.PollCqMode,
-                "EVENT",
-                self._mori_io.PollCqMode.POLLING,
-            )
+            poll_mode = self._mori_io.PollCqMode.POLLING
             rdma_cfg = self._mori_io.RdmaBackendConfig(
                 int(qp_per_transfer),
                 -1,
@@ -1046,6 +1044,11 @@ def _resolve_cco_lsa_ptrs(
 _CCO_P2P_KERNEL: Any = None
 
 
+def _use_cco_p2p_kernel(device: torch.device) -> bool:
+    """Return True when the batched Triton P2P copy kernel should be used."""
+    return device.type == "cuda" and torch.cuda.is_available()
+
+
 def _get_cco_p2p_copy_kernel() -> Any:
     """Return the cached batched Triton direct peer-pointer P2P copy kernel,
     or ``None`` if Triton is unavailable."""
@@ -1196,21 +1199,48 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
         self._desc_src_d: torch.Tensor | None = None
         self._desc_dst_d: torch.Tensor | None = None
         self._desc_sz_d: torch.Tensor | None = None
+        self._p2p_kernel: Any = None
+
+        dev_ctx = (
+            torch.cuda.device(device)
+            if device.type == "cuda"
+            else contextlib.nullcontext()
+        )
 
         # Phase 1 (purely local, no collectives): verify mori.cco importable
-        # before any rank enters Gloo or MoRI collectives.
+        # and, on CUDA, pre-allocate descriptor buffers + warm up the batched
+        # Triton P2P copy kernel BEFORE any rank enters Gloo or MoRI
+        # collectives. A single-rank failure (import, pinned-memory alloc, or
+        # Triton JIT) therefore falls back via consensus instead of aborting
+        # symm_mem after collective window registration.
         local_exc: BaseException | None = None
-        if cco_comm is None and mori_cco_module is None:
-            try:
+        try:
+            if cco_comm is None and mori_cco_module is None:
                 import mori.cco as mori_cco_module
-            except Exception as exc:
-                if not probe_consensus:
-                    raise
-                local_exc = exc
+            if _use_cco_p2p_kernel(device):
+                with dev_ctx:
+                    kernel = _get_cco_p2p_copy_kernel()
+                    if kernel is not None:
+                        self._p2p_kernel = kernel
+                        num_local = int(template_layer[0].shape[0])
+                        init_cap = max(
+                            64, num_local * self._world_size * len(template_layer)
+                        )
+                        self._alloc_desc_buffers(init_cap)
+                        assert self._desc_src_d is not None
+                        self._warmup_p2p_kernel(int(self._desc_src_d.data_ptr()))
+        except Exception as exc:
+            self._clear_desc_buffers()
+            self._p2p_kernel = None
+            if not probe_consensus:
+                raise
+            local_exc = exc
 
         if probe_consensus and not _probe_all_ranks_ok(
             self._cpu_group, local_exc is None
         ):
+            self._clear_desc_buffers()
+            self._p2p_kernel = None
             reason = (
                 f"{type(local_exc).__name__}: {local_exc}"
                 if local_exc is not None
@@ -1224,6 +1254,7 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
             hosts, socket.gethostname(), group=self._cpu_group
         )
         if len(set(hosts)) != 1:
+            self.close()
             msg = (
                 "mori_cco EPLB requires all EP ranks on one node (LSA P2P), "
                 f"got hosts={sorted(set(hosts))}; use 'mori_io_fabric' "
@@ -1241,11 +1272,6 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
             self._alloc_bytes + _CCO_VMM_HEADROOM, _CCO_ALLOC_GRANULARITY
         )
 
-        dev_ctx = (
-            torch.cuda.device(device)
-            if device.type == "cuda"
-            else contextlib.nullcontext()
-        )
         with dev_ctx:
             if cco_comm is None:
                 comm_cls = mori_cco_module.Communicator
@@ -1256,11 +1282,13 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
                         local_uid = comm_cls.get_unique_id()
                     except Exception as exc:
                         if not probe_consensus:
+                            self.close()
                             raise
                         uid_exc = exc
                 if probe_consensus and not _probe_all_ranks_ok(
                     self._cpu_group, uid_exc is None
                 ):
+                    self.close()
                     reason = (
                         f"{type(uid_exc).__name__}: {uid_exc}"
                         if uid_exc is not None
@@ -1328,21 +1356,12 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
                 self._window = self._cco_comm.register_window(local_ptr, local_size)
                 self._dev_comm = None
 
-                # Determine whether we will write to peers via the batched
-                # Triton P2P copy kernel (preferred on CUDA: avoids ever
-                # wrapping remote peer VMM pointers in PyTorch tensors or
-                # calling HIP memcpy on peer CCO windows).
+                # Mock windows (CPU/unit-test fakes) expose get_peer_tensor and
+                # do not use the Triton peer-pointer kernel.
                 use_mock_tensors = hasattr(self._window, "get_peer_tensor")
-                kernel = (
-                    _get_cco_p2p_copy_kernel()
-                    if (
-                        not use_mock_tensors
-                        and device.type == "cuda"
-                        and torch.cuda.is_available()
-                    )
-                    else None
-                )
-                self._p2p_kernel: Any = kernel
+                if use_mock_tensors:
+                    self._p2p_kernel = None
+                    self._clear_desc_buffers()
                 self._peer_owners = []
                 self._peer_base_ptrs = []
                 self._peer_buffers_by_slot = []
@@ -1451,18 +1470,6 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
                 self._recv_rows_by_rank: Sequence[dict[int, int]] = []
                 # (src_tensors, dst_rank, dst_slot)
                 self._sends: list[tuple[list[torch.Tensor], int, int]] = []
-
-                # Pre-allocate reusable contiguous 1-D descriptor buffers and
-                # pre-compile the direct peer-pointer Triton P2P copy kernel on
-                # the main thread so background ``execute()`` never allocates
-                # GPU memory or triggers Triton JIT.
-                if self._p2p_kernel is not None:
-                    num_local = int(template_layer[0].shape[0])
-                    init_cap = max(
-                        64, num_local * self._world_size * len(template_layer)
-                    )
-                    self._alloc_desc_buffers(init_cap)
-                    self._warmup_p2p_kernel(local_ptr)
             except BaseException:
                 self.close()
                 raise
@@ -1479,6 +1486,14 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
             self._per_rank_vmm / (1 << 20),
             self._p2p_kernel is not None,
         )
+
+    def _clear_desc_buffers(self) -> None:
+        self._desc_src_h = None
+        self._desc_dst_h = None
+        self._desc_sz_h = None
+        self._desc_src_d = None
+        self._desc_dst_d = None
+        self._desc_sz_d = None
 
     def _alloc_desc_buffers(self, capacity: int) -> None:
         cap = _round_up(max(64, int(capacity)), 16)
@@ -1661,12 +1676,7 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
         self._recv_buffer = []
         self._peer_owners.clear()
         self._peer_base_ptrs.clear()
-        self._desc_src_h = None
-        self._desc_dst_h = None
-        self._desc_sz_h = None
-        self._desc_src_d = None
-        self._desc_dst_d = None
-        self._desc_sz_d = None
+        self._clear_desc_buffers()
         for attr in ("_dev_comm", "_window", "_local_raw"):
             res = getattr(self, attr, None)
             setattr(self, attr, None)
@@ -1978,6 +1988,10 @@ class AsyncEplbWorker:
     def error(self) -> BaseException | None:
         return self._error
 
+    @property
+    def is_alive(self) -> bool:
+        return self._thread.is_alive()
+
     def submit(
         self,
         *,
@@ -2036,10 +2050,11 @@ class AsyncEplbWorker:
             try:
                 total = len(job.layer_ids)
                 for idx, layer_id in enumerate(job.layer_ids):
-                    if self._stop_requested:
-                        return
                     slot = idx % self._num_buffers
-                    prev_consumed = self._slot_consumed[slot]
+                    with self._lock:
+                        prev_consumed = (
+                            None if self._stop_requested else self._slot_consumed[slot]
+                        )
                     if prev_consumed is not None:
                         with torch.profiler.record_function(
                             f"eplb.bg.wait_slot_{slot}"
@@ -2050,16 +2065,17 @@ class AsyncEplbWorker:
                             # main-thread move_from_buffer on this slot is
                             # guaranteed done on GPU before overwriting it.
                             _sync_stream(bg_stream)
-                        self._slot_consumed[slot] = None
-                    if self._stop_requested:
-                        return
-                    # Lockstep cancel check across all EP ranks: when drain()
-                    # is called with commit_fn=None (reset/restore), all ranks
-                    # abort at the exact same next layer instead of running
-                    # remaining layer transfers.
+                        with self._lock:
+                            if self._slot_consumed[slot] is prev_consumed:
+                                self._slot_consumed[slot] = None
+                    # Lockstep cancel/stop check across all EP ranks: when
+                    # drain(cancel=True) or close() runs, all ranks agree to
+                    # abort at the exact same next layer instead of leaving a
+                    # peer parked in worker_cpu_group barriers.
+                    local_cancel = self._cancel_requested or self._stop_requested
                     if self._worker_cpu_group is not None:
                         cflag = torch.tensor(
-                            [int(self._cancel_requested)],
+                            [int(local_cancel)],
                             dtype=torch.int32,
                             device="cpu",
                         )
@@ -2068,22 +2084,23 @@ class AsyncEplbWorker:
                         )
                         cancelled = int(cflag[0].item()) > 0
                     else:
-                        cancelled = self._cancel_requested
-                    if cancelled:
-                        consumed = CpuGpuEvent(use_cuda=self._use_cuda)
-                        pending = PendingLayerCommit(
-                            layer_id=-1,
-                            copy_plan=[],
-                            new_meta=job.new_meta,
-                            consumed_event=consumed,
-                            is_first=(idx == 0),
-                            is_last=True,
-                            all_layer_ids=job.layer_ids,
-                            buffer_slot=0,
-                            cancelled=True,
-                        )
-                        with self._lock:
-                            self._pending_queue.append(pending)
+                        cancelled = local_cancel
+                    if cancelled or self._stop_requested:
+                        if not self._stop_requested:
+                            consumed = CpuGpuEvent(use_cuda=self._use_cuda)
+                            pending = PendingLayerCommit(
+                                layer_id=-1,
+                                copy_plan=[],
+                                new_meta=job.new_meta,
+                                consumed_event=consumed,
+                                is_first=(idx == 0),
+                                is_last=True,
+                                all_layer_ids=job.layer_ids,
+                                buffer_slot=0,
+                                cancelled=True,
+                            )
+                            with self._lock:
+                                self._pending_queue.append(pending)
                         break
                     self._communicator.set_buffer_slot(slot)
                     with torch.profiler.record_function(
@@ -2094,7 +2111,6 @@ class AsyncEplbWorker:
                         )
                         _sync_stream(bg_stream)
                     consumed = CpuGpuEvent(use_cuda=self._use_cuda)
-                    self._slot_consumed[slot] = consumed
                     pending = PendingLayerCommit(
                         layer_id=layer_id,
                         copy_plan=copy_plan,
@@ -2106,7 +2122,10 @@ class AsyncEplbWorker:
                         buffer_slot=slot,
                     )
                     with self._lock:
+                        self._slot_consumed[slot] = consumed
                         self._pending_queue.append(pending)
+                        if self._stop_requested:
+                            consumed.record()
             except BaseException as exc:
                 # Do NOT clear ``_in_progress`` here on the failing rank alone:
                 # every rank must stay in lockstep and observe the error via
@@ -2188,16 +2207,30 @@ class AsyncEplbWorker:
                 time.sleep(poll_interval_s)
         return committed
 
-    def close(self) -> None:
-        self._stop_requested = True
+    def close(self, timeout: float | None = None) -> None:
+        """Request worker shutdown, unblock any waiting slot events, and wait
+        for the background thread to exit before returning.
+
+        Raises ``TimeoutError`` if ``timeout`` expires while the thread is
+        still alive so callers never tear down communicators or process groups
+        under a running worker.
+        """
         with self._lock:
+            self._cancel_requested = True
+            self._stop_requested = True
             queued = list(self._pending_queue)
             self._pending_queue.clear()
+            slot_events = [ev for ev in self._slot_consumed if ev is not None]
         for pending in queued:
             pending.consumed_event.record()
-        for ev in self._slot_consumed:
-            if ev is not None:
-                ev.record()
+        for ev in slot_events:
+            ev.record()
         self._job_ready.set()
         if self._thread.is_alive():
-            self._thread.join(timeout=2.0)
+            self._thread.join(timeout=timeout)
+        if self._thread.is_alive():
+            raise TimeoutError(
+                f"AsyncEplbWorker thread {self._thread.name!r} is still alive "
+                f"after {timeout}s; refusing to release communicator/process "
+                "groups while the worker is still running"
+            )

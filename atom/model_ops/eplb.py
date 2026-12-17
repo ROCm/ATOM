@@ -6,6 +6,7 @@ import time
 from collections.abc import Callable
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass
+from datetime import timedelta
 from functools import wraps
 from typing import Any
 
@@ -1879,6 +1880,10 @@ def collect_ep_moe_layers(model: Any, all_layers: bool = False) -> dict[int, Any
     return layers
 
 
+# Bounded Gloo timeout for the async worker CPU process group so a crashed or
+# failed peer rank never parks healthy workers indefinitely in peer barriers.
+_EPLB_WORKER_CPU_GROUP_TIMEOUT = timedelta(seconds=30)
+
 # An arm threshold that is off: never reached.
 _NEVER_ARMS = 1 << 62
 
@@ -2176,9 +2181,13 @@ class EPLBManager:
                 # Non-RCCL MoRI backend: create two isolated Gloo CPU groups
                 # (worker barriers vs main-thread lockstep commit consensus) and
                 # skip creating an extra RCCL group entirely (no HIP-graph
-                # HW-queue stall).
+                # HW-queue stall). Give the worker group a bounded timeout so a
+                # failed peer never parks healthy ranks indefinitely in a peer
+                # barrier during shutdown.
                 self._eplb_worker_cpu_group = torch.distributed.new_group(
-                    ranks=ep_global_ranks, backend="gloo"
+                    ranks=ep_global_ranks,
+                    backend="gloo",
+                    timeout=_EPLB_WORKER_CPU_GROUP_TIMEOUT,
                 )
                 self._eplb_main_cpu_group = torch.distributed.new_group(
                     ranks=ep_global_ranks, backend="gloo"
@@ -2615,14 +2624,27 @@ class EPLBManager:
                 self._async_rebalance_stats = None
                 self._emit_async_after()
 
-    def close(self) -> None:
+    def close(self, *, timeout: float | None = None) -> None:
         """Stop the background async EPLB worker, close the MoRI communicator,
-        and finalize any open move-listener announcements."""
+        and finalize any open move-listener announcements.
+
+        Waits for the worker thread to exit before tearing down the
+        communicator (or returning to callers that destroy Gloo groups). If
+        ``timeout`` expires while the worker is still alive, keeps the
+        communicator open and re-raises ``TimeoutError`` to avoid tearing down
+        active handles under a running worker thread.
+        """
         worker = self._async_worker
-        self._async_worker = None
         if worker is not None:
-            with suppress(Exception):
-                worker.close()
+            try:
+                worker.close(timeout=timeout)
+            except BaseException:
+                self._emit_async_after()
+                self._async_rebalance_stats = None
+                if worker.is_alive:
+                    raise
+                logger.exception("AsyncEplbWorker.close() raised after thread exit")
+            self._async_worker = None
         self._emit_async_after()
         comm = self._communicator
         self._communicator = None
