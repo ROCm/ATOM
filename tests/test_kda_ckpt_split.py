@@ -434,11 +434,13 @@ def test_the_split_leaves_what_the_heads_leave(case, monkeypatch, k3, cpu_writer
     torch.nn.Module.__init__(layer)
     layer.A_log = layer.dt_bias = None
     layer._kda_gate_lower_bound = -5.0
-    layer._chunk_kda = recurrence
+    chunk_calls = []
+    layer._chunk_kda = lambda *a, **kw: chunk_calls.append(kw) or recurrence(*a, **kw)
     layer.num_local_heads, layer.head_dim = H, K
 
     left = {}
     for on in ("0", "1"):
+        chunk_calls.clear()
         with monkeypatch.context() as patch:
             if on == "0":
                 heads_only(patch)
@@ -463,6 +465,13 @@ def test_the_split_leaves_what_the_heads_leave(case, monkeypatch, k3, cpu_writer
         assert (initial is None) == (on == "1")
         out = layer._settle_prefill(q, k, v, gate, beta, initial, meta, x, conv, pool)
         left[on] = (out[:, : cu[-1]], pool, conv)
+        if on == "1":
+            # Each FlashKDA block gets its bounds on the host too: no sync.
+            assert chunk_calls or case == "tail-rows"
+            for kw in chunk_calls:
+                host = kw["cu_seqlens_cpu"]
+                assert host.device.type == "cpu" and host.dtype == torch.int32
+                assert host.tolist() == kw["cu_seqlens"].tolist()
 
     assert tail_calls == ([[0, 5], [0, 4, 8]] if case == "tail-rows" else [])
     for heads, split in zip(left["0"], left["1"]):
@@ -476,8 +485,8 @@ def test_the_split_leaves_what_the_heads_leave(case, monkeypatch, k3, cpu_writer
 @pytest.mark.parametrize("ends", [False, True], ids=["no-checkpoint", "end-targets"])
 def test_the_paged_route_leaves_what_mains_leaves(ends, monkeypatch, k3, cpu_writer):
     """A step with no interior checkpoint: route paged (the recurrence reads
-    and writes the pool's slots) against main's gathered state, through the
-    eager `_settle_prefill` and the token-graph `_prefill_recurrence`."""
+    and writes the pool's slots) against main's gathered state, through
+    `_settle_prefill` (token-graph steps keep main's route)."""
     scheduled, cached, slots = [5, 9], [3, 0], [2, 3]
     targets = [(0, 6, 5, 1, 2), (1, 7, 9, 1, 3)] if ends else []
     g = torch.Generator().manual_seed(1)
@@ -497,15 +506,9 @@ def test_the_paged_route_leaves_what_mains_leaves(ends, monkeypatch, k3, cpu_wri
     layer._kda_gate_lower_bound = -5.0
     layer._chunk_kda = recurrence
     layer.num_local_heads, layer.head_dim = H, K
-    # `_prefill_recurrence`'s conv and main's gather, as torch.
-    layer._conv = lambda *a: (q[0].flatten(1), k[0].flatten(1), v[0].flatten(1))
 
     def gathered(pool, idx, has):
         return pool[idx] * has.view(-1, 1, 1, 1)
-
-    monkeypatch.setattr(
-        sys.modules["atom.model_ops.kimi_k3"], "gather_kda_initial_state", gathered
-    )
 
     left = {}
     for route in ("main", "paged"):
@@ -529,14 +532,8 @@ def test_the_paged_route_leaves_what_mains_leaves(ends, monkeypatch, k3, cpu_wri
         pool, conv = pool0.clone(), conv0.clone()
         initial = gathered(pool, torch.tensor(slots), has) if route == "main" else None
         out = layer._settle_prefill(q, k, v, gate, beta, initial, meta, x, conv, pool)
-        replay_pool = pool0.clone()
-        replay = layer._prefill_recurrence(
-            x, gate, beta, meta, conv0.clone(), replay_pool
-        )
-        left[route] = (out, pool, conv, replay, replay_pool)
+        left[route] = (out, pool, conv)
 
-    for name, main, paged in zip(
-        ("out", "pool", "conv", "replay", "replay pool"), left["main"], left["paged"]
-    ):
+    for name, main, paged in zip(("out", "pool", "conv"), left["main"], left["paged"]):
         torch.testing.assert_close(paged, main, rtol=0, atol=0, msg=name)
     assert not torch.equal(left["paged"][1][slots], pool0[slots])

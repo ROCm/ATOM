@@ -1724,9 +1724,26 @@ class KimiKDAAttention(nn.Module):
             cu_seqlens=cu_seqlens,
         )
 
-    def _chunk_kda(self, q, k, v, g, beta, **call):
-        """``chunk_kimi_delta_attn`` with this layer's fixed arguments;
-        ``call`` carries the per-call ones (states, ``cu_seqlens``, ``out``)."""
+    def _chunk_kda(
+        self,
+        q,
+        k,
+        v,
+        g,
+        beta,
+        *,
+        initial_state=None,
+        output_final_state=False,
+        cu_seqlens=None,
+        cu_seqlens_cpu=None,
+        out=None,
+        state_cache=None,
+        state_indices=None,
+        has_initial_state=None,
+    ):
+        """``chunk_kimi_delta_attn`` with this layer's fixed arguments; the
+        keywords are the per-call ones (states, bounds, ``out``), passed by name
+        (no per-call dict) with aiter's defaults."""
         return self._chunk_kimi_delta_attn(
             q=q,
             k=k,
@@ -1750,7 +1767,14 @@ class KimiKDAAttention(nn.Module):
             # fused decode kernel writes. Without it the state comes back
             # K-first and decode reads it transposed.
             state_v_first=True,
-            **call,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            cu_seqlens_cpu=cu_seqlens_cpu,
+            out=out,
+            state_cache=state_cache,
+            state_indices=state_indices,
+            has_initial_state=has_initial_state,
         )
 
     def _run_kda_paged(self, q, k, v, g, beta, kda_metadata, ssm_state):
@@ -2278,7 +2302,9 @@ class KimiKDAAttention(nn.Module):
     # ---- The prefill split's steps (`_forward_prefill_split`): those of
     # `_forward_impl`'s prefill, apart so a token-graph recording can break
     # around the recurrence. `_forward_impl` keeps them inline: the plugins call
-    # it directly, outside the op, and would pay for every call.
+    # it directly, outside the op, and would pay for every call. It calls only
+    # the two route dispatches, `_conv` and `_settle_prefill`, one call each a
+    # layer, so every route is decided in one place.
 
     def _state(self, fwd_ctx):
         """This layer's conv and SSM state, the conv state channel-major as the
@@ -2368,27 +2394,26 @@ class KimiKDAAttention(nn.Module):
         # replacing the gather + separate zero-write.
         from atom.model_ops.kimi_k3 import gather_kda_initial_state
 
-        if kda_metadata.kda_route != "main":
-            # The kernels read and write the states in the pool.
-            kda_out = self._run_kda_paged(q, k, v, gate, beta, kda_metadata, ssm_state)
-        else:
-            initial = gather_kda_initial_state(
-                ssm_state, state_indices_in, kda_metadata.has_initial_state
-            )
-            kda_out, last_state = self._run_kda(
-                q,
-                k,
-                v,
-                gate,
-                beta,
-                initial,
-                query_start_loc,
-                True,
-            )
-            # last_state already has ssm_state's dtype (fla preserves the
-            # initial_state dtype; the gathered initial is allocated as such),
-            # so no .to() cast is needed.
-            ssm_state[state_indices] = last_state
+        # Main's route only: token graphs are recorded for dense MLA, and only
+        # Kimi-K3.1 (sparse MLA, DSA indexers) leaves main's route.
+        assert kda_metadata.kda_route == "main", kda_metadata.kda_route
+        initial = gather_kda_initial_state(
+            ssm_state, state_indices_in, kda_metadata.has_initial_state
+        )
+        kda_out, last_state = self._run_kda(
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            initial,
+            query_start_loc,
+            True,
+        )
+        # last_state already has ssm_state's dtype (fla preserves the
+        # initial_state dtype; the gathered initial is allocated as such),
+        # so no .to() cast is needed.
+        ssm_state[state_indices] = last_state
         # `_kda_recurrence` returns this tensor itself, and `_project_out`'s
         # o_norm reads it (on a replay, the copy the region's step makes).
         assert kda_out.dtype == mixed_qkv.dtype, (
