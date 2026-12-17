@@ -13,22 +13,18 @@ import tempfile
 
 import torch
 
-
-def _loaded_hip_library():
-    # Bind to the libamdhip64 torch mapped: ROCm 10 wheels carry a second copy,
-    # and launches through it on torch's streams fail (hipErrorContextIsDestroyed).
-    with open("/proc/self/maps") as f:
-        for line in f:
-            path = line.split()[-1]
-            if "libamdhip64" in os.path.basename(path):
-                return path
-    return "libamdhip64.so"
+from atom.model_ops.engram.host_memory import _hip_runtime
 
 
 class Hip:
     def __init__(self):
         torch.cuda.current_device()
-        lib = ctypes.CDLL(_loaded_hip_library())
+        # The libamdhip64 torch mapped (`_hip_runtime`, Engram's lookup): ROCm
+        # 10 wheels carry a second copy, and launches through it on torch's
+        # streams fail (hipErrorContextIsDestroyed).
+        lib = _hip_runtime()
+        if lib is None:
+            raise RuntimeError("no HIP runtime found to load a code object with")
         lib.hipModuleLoad.restype = ctypes.c_int
         lib.hipModuleLoad.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
         lib.hipModuleGetFunction.restype = ctypes.c_int

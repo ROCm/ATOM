@@ -155,6 +155,25 @@ def test_warm_up_skips_a_cpu_device(hip, hip_gfx942, monkeypatch, fresh_kernel):
     hip.warm_up("cpu")
 
 
+def test_hip_binds_the_runtime_the_engram_lookup_found(hip_gfx942, monkeypatch):
+    names = ("hipModuleLoad", "hipModuleGetFunction", "hipModuleLaunchKernel")
+    lib = SimpleNamespace(
+        hipGetErrorString=SimpleNamespace(),
+        **{n: SimpleNamespace() for n in names},
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(hip_gfx942, "_hip_runtime", lambda: lib)
+    assert hip_gfx942.Hip().lib is lib
+    assert all(getattr(lib, n).argtypes for n in names)
+
+
+def test_hip_without_a_runtime_raises(hip_gfx942, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(hip_gfx942, "_hip_runtime", lambda: None)
+    with pytest.raises(RuntimeError, match="no HIP runtime"):
+        hip_gfx942.Hip()
+
+
 @pytest.fixture
 def home(hip_gfx942, monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
