@@ -27,6 +27,7 @@ _ATOM_ENV_VARS = [
     "ATOM_ENABLE_DS_QKNORM_QUANT_FUSION",
     "ATOM_ENABLE_ALLREDUCE_RMSNORM_FUSION",
     "ATOM_ENABLE_GLUON_FUSED_AR",
+    "ATOM_DSPARK_SHARED_EXPERT_INLINE",
     "ATOM_ENABLE_GDN_DECODE_LOSSY_FAST",
     "ATOM_LLAMA_ENABLE_AITER_TRITON_FUSED_RMSNORM_QUANT",
     "ATOM_LLAMA_ENABLE_AITER_TRITON_FUSED_SILU_MUL_QUANT",
@@ -205,6 +206,9 @@ class TestEnvsDefaults:
     def test_use_flydsl_fp8_prefill_attn_default(self):
         assert _get_envs().ATOM_USE_FLYDSL_FP8_PREFILL_ATTN is False
 
+    def test_dspark_shared_expert_inline_default_enabled(self):
+        assert _get_envs().ATOM_DSPARK_SHARED_EXPERT_INLINE is True
+
     def test_unknown_attr_raises(self):
         with pytest.raises(AttributeError):
             _ = _get_envs().ATOM_NONEXISTENT_VAR
@@ -217,6 +221,14 @@ class TestEnvsOverrides:
     def test_mhc_use_bf16_override(self, monkeypatch, value, expected):
         monkeypatch.setenv("ATOM_MHC_USE_BF16", value)
         assert _get_envs().ATOM_MHC_USE_BF16 is expected
+
+    @pytest.mark.parametrize(
+        "value, expected",
+        [("0", False), ("off", False), ("", False), ("1", True), ("true", True)],
+    )
+    def test_dspark_shared_expert_inline_override(self, monkeypatch, value, expected):
+        monkeypatch.setenv("ATOM_DSPARK_SHARED_EXPERT_INLINE", value)
+        assert _get_envs().ATOM_DSPARK_SHARED_EXPERT_INLINE is expected
 
     def test_dp_rank_override(self, monkeypatch):
         monkeypatch.setenv("ATOM_DP_RANK", "3")
