@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797490716045,
+  "lastUpdate": 1797500316822,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -7310,6 +7310,48 @@ window.BENCHMARK_DATA = {
             "value": 0.8931,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49969407394 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612161521 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1713 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "wanzhenchn@gmail.com",
+            "name": "wanzhenchn",
+            "username": "wanzhenchn"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "14d02e3bf4c031489fad164345fb46a56355e765",
+          "message": "feat(mesh): the gRPC routers record their dispatches and reconcile the cached tokens ATOM reports (#4360)\n\nTracked in wuhuikx/LLM-Booster#931: the ATOM side of the gRPC link, the\nrouting feedback. The KV event streams themselves are #4357.\n\n## What\n\nThe HTTP routers record two things about every request they route. The\ngRPC routers recorded neither, although the engines return what is\nneeded in every answer.\n\n| Feedback | HTTP routers | gRPC routers, before | gRPC routers, now |\n|---|---|---|---|\n| Where the request was sent, after DP rank mapping:\n`mesh_selected_dp_rank_total`, and the route log of a sampled request\n(`--route-log-sample-rate`, target `mesh::route`) | yes | no | yes |\n| The cached tokens the engine reports for the prompt:\n`mesh_route_cache_tokens_total` | yes | no | ATOM workers |\n| That count against the hit ratio the routing expected:\n`mesh_route_cache_estimate_tokens_total`,\n`mesh_route_cache_estimate_error_ratio` | yes | no | ATOM workers |\n\nWithout them a gRPC deployment cannot tell from the router how its ranks\nare loaded, what hit rate the engines actually see, or how far\n`cache_aware` and `agentic` are off with `--kv-events`.\n\n## How\n\n| Piece | Where | What it does |\n|---|---|---|\n| Dispatch record | `GrpcEngine::dispatch_one`, `pair.rs`\n`start_prefill` and `open_decode` | `route_trace::record_dispatch` where\nthe request goes out, as the HTTP routers do: a single worker's once its\nrequest is built, each leg of a pair at its own send, an ATOM pair's\nprefill on the rank the mapping gave it. A request refused before it is\nbuilt, and a decode whose prefill failed, are not sent and not counted |\n| The attempt's estimate | `Pipeline::dispatch` | Each attempt's plan\nand dispatch run in `route_trace::estimated`, so the dispatch can read\nthe selection's estimate (`route_trace::estimate`, new) for the answer\nto come |\n| An ATOM answer | `engine/mod.rs` `Reconciling` | Wraps the answer of\nan ATOM request where it is built, so that only ATOM's answers are\nreconciled and nothing asks a worker what it is: a single worker's\nstream in `dispatch_one`'s ATOM arm, on that worker's pool, and a pair's\n`DecodeStream` in `AtomPairs::dispatch`, on `prefill`. A pair's answer\nis its decode's, and the `cached_tokens` of that Complete is what the\nprefill reused, the count the client's usage is built from and the HTTP\nPD router reads. The first Complete is reconciled, once: a request\nsampling `n` above 1 completes once a sibling, for one prompt. The\nestimate is read when the wrapper is made, after the request went out |\n| One recorder | `route_trace::reconcile` | The two metrics are recorded\nin one place; the HTTP observation calls it too |\n\n## Where gRPC differs from HTTP\n\n- The count is recorded as the answer completes, not after the request's\nlast attempt. So the set of recorded requests differs from HTTP's: a\nrequest retried after its answer completed adds a sample for each such\nattempt, and a streamed answer is recorded whether or not the client\nasked for usage. A pair whose decode fails, or whose client leaves\nbefore the answer completes, is not recorded. `docs/metrics.md` says so.\n- Only ATOM workers are reconciled: they report cached tokens in every\nanswer. For SGLang and vLLM gRPC workers the dispatch is counted and the\ncount is not recorded, since a count of 0 there may mean \"not reported\".\n\n## Tests\n\n- `route_trace`:\n`the_estimate_is_read_while_the_attempt_runs_and_reconciled_with_the_engine_s_count`:\nthe estimate is read without being taken, is gone once the request goes\nto another rank, and `reconcile` records both metrics.\n- `engine/atom/tests.rs`:\n`a_dispatch_is_counted_and_the_cached_tokens_atom_reports_reconciled` (a\nsingle worker: the dispatch count, the tokens and the estimate, once for\ntwo siblings, read after the attempt ended) and\n`pairs::a_pair_counts_both_legs_and_reconciles_the_cached_tokens_its_answer_reports`\n(through `GrpcPDRouter`: both legs counted, the answer's 40 of 100\nrecorded on the prefill pool although the prefill's own Complete says 7,\nnothing for decode, no estimate from round robin).\n- Through the pipeline:\n`the_pipeline_keeps_a_selection_s_estimate_for_the_count_atom_reports`\n(`Pipeline::execute_generate` with a planner that records an estimate)\nand\n`pairs::a_pair_s_estimate_reaches_the_count_its_answer_reports_through_the_pipeline`\n(an estimating prefill policy through `GrpcPDRouter`: estimated 50,\nactual 40 of 100). Both fail when `Pipeline::dispatch` does not run in\n`route_trace::estimated`.\n- Early handoff:\n`pairs::an_early_handoff_pair_is_counted_once_and_reconciled_from_its_answer`\n(the prefill answers its handoff, then ends with a Complete that says\nnothing was reused: both legs counted once, estimated 50 and actual 40\nrecorded from the answer).\n- Counted where sent:\n`pairs::a_relay_prefill_failure_sends_no_decode_and_ends_as_over_http`\nasserts five prefill dispatches and no decode one;\n`what_atom_cannot_serve_fails_before_the_call` counts none.\n- The HTTP observation's\n`reported_cached_tokens_are_reconciled_on_the_prompt_pool` passes\nunchanged.\n\n## Not in this PR\n\n- The policies' `on_dispatch` / `on_dispatch_failed` hooks, which the\nHTTP routers also run: without them a session's worker changes are not\ncounted over gRPC (`mesh_session_worker_change_total`) and a failed\nrequest does not release a `dp_sticky` binding.\n- `WorkerMeta.cached_tokens` stays a plain count that every backend's\nstream fills. As an `Option` that ATOM's streams alone set, the\nrenderer's usage (`render/atom_usage.rs`, which goes by `meta.timing`)\nand this reconciliation would read one fact; that touches the renderers\nand the standalone bridge.\n\n---------\n\nCo-authored-by: Claude Fable 5.2 <noreply@anthropic.com>",
+          "timestamp": "2026-12-17T13:10:05+08:00",
+          "tree_id": "80b307cce2e605be06da10a32189ffb82e78da68",
+          "url": "https://github.com/ROCm/ATOM/commit/14d02e3bf4c031489fad164345fb46a56355e765"
+        },
+        "date": 1797500315762,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9477,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49981454613 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612161521 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9469 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8886,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49981454613 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612161521 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1835 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.8954,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49981454613 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612161521 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1569 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
