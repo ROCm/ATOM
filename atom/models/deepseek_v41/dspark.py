@@ -320,8 +320,11 @@ class DeepseekV41DSpark(DSparkDraftModel):
         # The published FP4PTPC conversion converts only the backbone's linears
         # and keeps the draft's native; a checkpoint that converted them too says
         # so (`fp4ptpc_draft`, `weights.draft_linears_converted`), asked again
-        # here if the config was read before the weights were downloaded.
-        draft.fp4ptpc = resolve_fp4ptpc_draft(args, config.model)
+        # here if the config was read before the weights were downloaded (None).
+        fp4ptpc_draft = getattr(args, "fp4ptpc_draft", False)
+        if fp4ptpc_draft is None:
+            fp4ptpc_draft = resolve_fp4ptpc_draft(args, config.model)
+        draft.fp4ptpc = bool(fp4ptpc_draft)
         if draft.fp4ptpc:
             logger.info("V4.1 DSpark: draft linears are per-channel FP8")
         # Same rules as the backbone.
