@@ -34,12 +34,12 @@ import itertools
 import json
 import math
 import re
-from urllib.parse import unquote
 
 from atom.structured_output.dsml_grammar import (
     _LITERALS,
     _MIN_GRAMMAR_CHARS,
     _NAME_MAPS,
+    ref_segments,
 )
 from atom.structured_output.schema import UnsupportedSchema
 
@@ -77,14 +77,6 @@ def _attr(value) -> str:
     return str(value).replace("&", "&amp;").replace('"', "&quot;")
 
 
-def _segments(ref: str) -> list[str]:
-    """The path of a local ``#/a/b`` ref: a URI fragment, as it resolves."""
-    return [
-        part.replace("~1", "/").replace("~0", "~")
-        for part in unquote(ref[2:]).split("/")
-    ]
-
-
 def _pointer(ref, root: dict):
     """The target of a local ``$ref`` (``#`` or ``#/a/b``) in ``root``, or None."""
     if ref == "#":
@@ -92,7 +84,7 @@ def _pointer(ref, root: dict):
     if not isinstance(ref, str) or not ref.startswith("#/"):
         return None
     node = root
-    for part in _segments(ref):
+    for part in ref_segments(ref):
         if not isinstance(node, dict) or part not in node:
             return None
         node = node[part]
@@ -114,7 +106,7 @@ def _check_refs_resolve_from_root(root) -> None:
             ref = node.get("$ref")
             if isinstance(ref, str) and ref.startswith("#/"):
                 at = pointed
-                for part in _segments(ref):
+                for part in ref_segments(ref):
                     at = at.setdefault(part, {})
             stack.extend(node.values())
     # Each node with the trie under its path: None where no ref reaches below.
@@ -292,7 +284,7 @@ def _reached(schema, root: dict, carried: dict, budget: list[int]) -> dict:
             # It names a definition by its anchor, not its path: carry them all.
             return dict(carried)
         if isinstance(ref, str) and ref.startswith("#"):
-            path = _segments(ref) if ref.startswith("#/") else []
+            path = ref_segments(ref) if ref.startswith("#/") else []
             defs = carried.get(path[0]) if path else None
             if len(path) > 1 and isinstance(defs, dict) and path[1] in defs:
                 reached[path[0]][path[1]] = defs[path[1]]

@@ -379,16 +379,21 @@ def _refs(node: Any):
                 yield from _refs(value)
 
 
-def _def_path(ref: str) -> list[str] | None:
-    """``[container, name, ...]``: the JSON Pointer of a reference into the
-    root's definitions, percent-decoded before it is split, as a URI fragment
-    is (`Scalar%2FanyOf` is a path into `Scalar`)."""
-    if not ref.startswith("#/"):
-        return None
-    path = [
+def ref_segments(ref: str) -> list[str]:
+    """The JSON Pointer of a local ``#/a/b`` ref, percent-decoded before it is
+    split, as a URI fragment is (`Scalar%2FanyOf` is a path into `Scalar`)."""
+    return [
         part.replace("~1", "/").replace("~0", "~")
         for part in unquote(ref[2:]).split("/")
     ]
+
+
+def _def_path(ref: str) -> list[str] | None:
+    """``[container, name, ...]``: the path of a reference into the root's
+    definitions (``ref_segments``)."""
+    if not ref.startswith("#/"):
+        return None
+    path = ref_segments(ref)
     if len(path) < 2 or path[0] not in _DEF_CONTAINERS:
         return None
     return path
