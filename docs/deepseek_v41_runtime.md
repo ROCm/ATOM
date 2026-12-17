@@ -139,10 +139,10 @@ with `enforce_eager=False` and `CompilationConfig(level=0, ...)`:
 - `cudagraph_mode=CUDAGraphMode.FULL` captures the whole decode forward, one
   graph per `(batch size, query bucket)`, and a decode step is one replay of
   it. The scorer reads its bounds off the device, so there is nothing here for
-  a capture to freeze. Prefill stays eager -- the runner only ever captures
-  decode shapes.
-- `cudagraph_mode=CUDAGraphMode.TR_HYBRID` records the forward as token
-  graphs, attention running eagerly between their segments.
+  a capture to freeze.
+- `cudagraph_mode=CUDAGraphMode.TR_HYBRID` records the forward as token graphs.
+
+With decoder SWA bounded replay on, the runner also records the KV preparation of Flash layers 0-19 for eligible native prefill token buckets (FP8 KV and A8W4 (FP4 KV) attention with TBO off, TP or DPA, on gfx950 only, the one generation this path was measured on); their MLA runs eagerly between the segments. BF16 cache and FP4 without A8W4 stay eager. Under DPA with several ranks this needs decode ranks to yield to a group prefill (no mixed prefill/decode, prefill delayer on, no rapidserve); otherwise prefill stays eager. The bounded decoder tail can replay separately in a recorded request bucket, including on eligible DPA steps. With bounded replay off, prefill is not captured. See [DeepSeek V4.1 quantized prefill](compilation_cudagraph_guide.md#deepseek-v41-quantized-prefill).
 
 A native prefill fuses the SWA window producer, with TP or DP attention and
 decoder bounded replay on or off, when it uses FP8 KV or A8W4 (FP4 KV)
