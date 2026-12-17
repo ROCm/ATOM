@@ -901,18 +901,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn decode_pools_keep_placing_by_session_count() {
+    async fn decode_pools_place_by_load_and_charge_no_prefill() {
         let policy = SessionAffinityPolicy::dp_sticky();
         let ranks = dp_workers();
         assert_eq!(place(&policy, &ranks, &headers("a"), "").await.0, Some(0));
-        // Rank 0 is busier but holds as many sessions as rank 1 after "b".
+        // Rank 0 is busier (2 in flight vs 0), so new sessions go to rank 1.
         ranks[0].increment_load();
         ranks[0].increment_load();
         assert_eq!(place(&policy, &ranks, &headers("b"), "").await.0, Some(1));
         assert_eq!(
             place(&policy, &ranks, &headers("c"), &"x".repeat(400)).await,
             (Some(1), "new", None),
-            "load breaks the tie; no prefill is charged outside a prefill pool"
+            "busier rank 0 loses on in-flight load; no prefill is charged outside a prefill pool"
         );
     }
 
