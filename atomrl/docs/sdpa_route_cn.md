@@ -55,10 +55,21 @@ SDDD 只在 `lumen_norm`、`lumen_linear` 或 `hf_attn_patch` 打开时才构造
 非法值报错。在 RL 引擎里，`LUMEN_SDPA_ROUTE` 只接受 `torch` 或 `lumen`，并同时决定模型加载时
 安装的补丁和 `LumenConfig`。
 
+`LUMEN_SDPA_ROUTE` 只对实际构造出来的 `LumenConfig` 起作用。perf-veomni
+（[`train_dit_lumen.py`](../lumen/examples/perf-veomni/train_dit_lumen.py)）只有在 `LUMEN_PATCH`
+里有 `sdpa_route=` 条目或 Lumen 功能条目（`linear`、`rmsnorm_fuse`、`local_adamw`）时才构造。
+所以在 perf-veomni 里：
+
+| `LUMEN_PATCH` | `LUMEN_SDPA_ROUTE` |
+|---|---|
+| 有 `sdpa_route=<路由>` | 被忽略，以条目为准 |
+| 有 Lumen 功能条目，没有 `sdpa_route=` | 生效 |
+| 为空，或只有非 Lumen 功能条目（`vae_bf16`、`vae_conv`、`vae_conv_video`、`conv_pad_in_kernel`、`qwen_offline_fix`） | 不起作用：不构造 `LumenConfig` |
+
 | 路由 | 实际走的 kernel | 全局副作用 |
 |---|---|---|
 | `torch` | PyTorch SDPA；flash、mem-efficient 或 math 由 PyTorch 选 | 无 |
-| `torch_efficient` | PyTorch SDPA，关闭 flash（mem-efficient 或 math） | `enable_flash_sdp(False)` |
+| `torch_efficient` | PyTorch SDPA，关闭 flash（mem-efficient 或 math） | `enable_flash_sdp(False)`、`enable_mem_efficient_sdp(True)`、`enable_math_sdp(True)` |
 | `triton_fwd` | 满足条件的调用：AITER Triton 前向，加 PyTorch mem-efficient 反向。其余调用：同 `torch_efficient` | 同 `torch_efficient` |
 | `lumen` | 每个调用都走 Lumen attention 的前向和反向 | 无 |
 
@@ -139,6 +150,11 @@ flowchart TD
 | perf-veomni `LUMEN_PATCH=...,sdpa_efficient` | `LUMEN_PATCH=...,sdpa_route=torch_efficient` |
 | perf-veomni `LUMEN_PATCH=...,sdpa_efficient,attn_triton_fwd` | `LUMEN_PATCH=...,sdpa_route=triton_fwd` |
 
+迁移时，同一处调用里显式写的 `hf_attn_patch` 也要一起去掉：
+`LumenConfig(hf_attn_patch=False, dit_sdpa_efficient=True)` 应改为
+`LumenConfig(sdpa_route="torch_efficient")`。如果保留 `hf_attn_patch=False` 再加 `sdpa_route`，
+就混用了两套开关，会报 `ValueError`。
+
 传入已删除的名字会报错，并给出应改用的 `sdpa_route`：构造时报 `TypeError`，
 `LumenConfig.from_dict` 和 `from_args`（属性不为 `None` 时）报 `ValueError`。例如：
 
@@ -163,7 +179,7 @@ perf-veomni 遇到旧条目会停止，并给出同样的提示，例如：
 | 开关 | 读取方 | 对 SDPA 路径的作用 |
 |---|---|---|
 | `LUMEN_ATTN_BACKEND` | `lumen` 路由（安装时读取） | kernel 族：`auto` / `csrc` / `aiter_csrc`（AITER csrc）、`triton` / `aiter_triton`（`AttentionTritonFunction`）、`opus` / `aiter_opus`（OPUS 前向，csrc 反向）；安装路由时其他值会被拒绝 |
-| `LUMEN_ATTN_KERNEL_BACKEND` | Lumen attention，import 时读取 | Triton 函数内部的探测顺序：`auto`（默认）、`csrc`、`opus`、`triton`。默认情况下，`LUMEN_ATTN_BACKEND=triton` 仍会先尝试 csrc kernel |
+| `LUMEN_ATTN_KERNEL_BACKEND` | Lumen attention，import 时读取 | Triton 函数内部优先探测哪些 kernel；取值为 `auto`（默认）、`csrc`、`opus`、`triton`。取 `auto` 时，`LUMEN_ATTN_BACKEND=triton` 仍会先尝试 csrc kernel |
 | `LumenConfig.attn_backend` / `--lumen-attn-backend` | Lumen 的 Megatron 和 MLA attention 模块，它们不调用 `F.scaled_dot_product_attention` | 无 |
 | PyTorch `torch.backends.cuda.enable_*_sdp` | PyTorch SDPA | `torch_efficient` 和 `triton_fwd` 会在整个进程里关闭 flash |
 

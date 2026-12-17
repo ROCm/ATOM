@@ -59,10 +59,21 @@ still checked and an invalid value is an error. In the RL engine
 `LUMEN_SDPA_ROUTE` takes only `torch` or `lumen` and decides both the patch installed
 when the model loads and `LumenConfig`.
 
+`LUMEN_SDPA_ROUTE` only reaches a `LumenConfig` that is built. perf-veomni
+([`train_dit_lumen.py`](../lumen/examples/perf-veomni/train_dit_lumen.py)) builds one
+only when `LUMEN_PATCH` has a `sdpa_route=` entry or a Lumen feature entry (`linear`,
+`rmsnorm_fuse`, `local_adamw`). So in perf-veomni:
+
+| `LUMEN_PATCH` | `LUMEN_SDPA_ROUTE` |
+|---|---|
+| has `sdpa_route=<route>` | ignored; the entry wins |
+| has a Lumen feature entry, no `sdpa_route=` | applies |
+| empty, or only entries that are not Lumen features (`vae_bf16`, `vae_conv`, `vae_conv_video`, `conv_pad_in_kernel`, `qwen_offline_fix`) | no effect: no `LumenConfig` is built |
+
 | Route | Kernels | Process-wide side effect |
 |---|---|---|
 | `torch` | PyTorch SDPA; PyTorch picks flash, mem-efficient or math | none |
-| `torch_efficient` | PyTorch SDPA with flash off (mem-efficient or math) | `enable_flash_sdp(False)` |
+| `torch_efficient` | PyTorch SDPA with flash off (mem-efficient or math) | `enable_flash_sdp(False)`, `enable_mem_efficient_sdp(True)`, `enable_math_sdp(True)` |
 | `triton_fwd` | Qualifying calls: AITER's Triton forward with PyTorch's mem-efficient backward. Other calls: as `torch_efficient` | as `torch_efficient` |
 | `lumen` | Every call on Lumen attention, forward and backward | none |
 
@@ -142,6 +153,11 @@ The routes are the ones in the table under [The new switch](#the-new-switch).
 | perf-veomni `LUMEN_PATCH=...,sdpa_efficient` | `LUMEN_PATCH=...,sdpa_route=torch_efficient` |
 | perf-veomni `LUMEN_PATCH=...,sdpa_efficient,attn_triton_fwd` | `LUMEN_PATCH=...,sdpa_route=triton_fwd` |
 
+When migrating, also drop an explicit `hf_attn_patch` from the same call:
+`LumenConfig(hf_attn_patch=False, dit_sdpa_efficient=True)` becomes
+`LumenConfig(sdpa_route="torch_efficient")`. Keeping `hf_attn_patch=False` next to
+`sdpa_route` mixes the two switch systems and raises `ValueError`.
+
 Passing the removed names is an error that names the `sdpa_route` to use: `TypeError`
 from the constructor, `ValueError` from `LumenConfig.from_dict` and from `from_args`
 (when an attribute is not `None`). For example:
@@ -169,7 +185,7 @@ change which route is taken.
 | Switch | Read by | Effect on the SDPA path |
 |---|---|---|
 | `LUMEN_ATTN_BACKEND` | the `lumen` route, when it is installed | kernel family: `auto` / `csrc` / `aiter_csrc` (AITER csrc), `triton` / `aiter_triton` (`AttentionTritonFunction`), `opus` / `aiter_opus` (OPUS forward, csrc backward); other values are refused when the route is installed |
-| `LUMEN_ATTN_KERNEL_BACKEND` | Lumen attention, at import | probe order inside the Triton function: `auto` (default), `csrc`, `opus`, `triton`. With the default, `LUMEN_ATTN_BACKEND=triton` still tries the csrc kernel first |
+| `LUMEN_ATTN_KERNEL_BACKEND` | Lumen attention, at import | which kernels the Triton function probes first; values `auto` (default), `csrc`, `opus`, `triton`. With `auto`, `LUMEN_ATTN_BACKEND=triton` still tries the csrc kernel first |
 | `LumenConfig.attn_backend` / `--lumen-attn-backend` | Lumen's Megatron and MLA attention modules, which do not call `F.scaled_dot_product_attention` | none |
 | PyTorch `torch.backends.cuda.enable_*_sdp` | PyTorch SDPA | `torch_efficient` and `triton_fwd` turn flash off for the whole process |
 
