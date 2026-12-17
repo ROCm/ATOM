@@ -406,6 +406,15 @@ def test_warmup_copies_one_image_onto_itself(monkeypatch):
 
 
 M31 = dw.DraftWindow(window=4096, read_page=16, lookahead=14, block_size=128)
+# The ring a config that keeps the window as state gets: with the late-anchor
+# blocks past what a reader takes.
+M31_KEPT = dw.DraftWindow(
+    window=4096,
+    read_page=16,
+    lookahead=14,
+    block_size=128,
+    extra_blocks=dw.LATE_ANCHOR_BLOCKS,
+)
 
 
 def test_the_m31_ring():
@@ -666,6 +675,7 @@ def _config(
         speculative_config=spec,
         kv_cache_block_size=128,
         tensor_parallel_size=1,
+        enable_dp_attention=False,
         dspark=SimpleNamespace(draft_window_state=on),
         enable_rapidserve=False,
         kv_transfer_config={},
@@ -677,12 +687,12 @@ def _config(
 
 
 def test_the_m31_draft_keeps_its_window_as_state_when_asked():
-    assert dw.draft_window(_config()) == M31
+    assert dw.draft_window(_config()) == M31_KEPT
     assert dw.draft_window_refusal(_config()) is None
 
 
 def test_a_prefill_rebuilds_the_state_by_writing_the_ring():
-    assert state_rebuild(_config()).tokens == M31.ring_tokens
+    assert state_rebuild(_config()).tokens == M31_KEPT.ring_tokens
     assert state_rebuild(_config(on=False)) is None
 
 
@@ -764,15 +774,17 @@ def test_a_real_config_carries_the_rings_rebuild_to_the_block_manager(monkeypatc
         read_page=16,
         lookahead=14,
         block_size=config.kv_cache_block_size,
-    ).ring_tokens
-    assert config.state_rebuild == (StateRebuild(ring, 4096) if on else None)
+        extra_blocks=dw.LATE_ANCHOR_BLOCKS,
+    )
+    rebuild = StateRebuild(ring.ring_tokens, 4096, ring.late_anchor_tokens)
+    assert config.state_rebuild == (rebuild if on else None)
 
 
 @pytest.mark.parametrize("model_type", sorted(STATE_MODEL_TYPES))
 def test_a_target_holding_its_own_state_rebuilds_none(model_type):
     """A fresh slot holds none of the target's history."""
     config = _config(model_type=model_type)
-    assert dw.draft_window(config) == M31
+    assert dw.draft_window(config) == M31_KEPT
     assert state_rebuild(config) is None
 
 
@@ -888,6 +900,17 @@ def test_a_pd_tp_wider_than_the_drafts_kv_heads_is_refused(
     assert (
         refusal is not None and "replicates the draft's 4 KV heads" in refusal
     ) == refused
+
+
+@pytest.mark.parametrize("tp", [4, 8, 16])
+def test_a_pd_dep_decode_keeps_the_window_at_any_tp(tp):
+    """DP attention runs each engine at TP1 with every draft head, so a DEP8
+    decode takes the producer's ring whole; only `-tp` is still 8 when the
+    config is checked."""
+    config = _transferring(PRODUCER)
+    config.tensor_parallel_size = tp
+    config.enable_dp_attention = True
+    assert dw.draft_window_refusal(config) is None
 
 
 def test_the_config_refuses_a_window_it_cannot_keep_at_startup():

@@ -71,6 +71,20 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         self._copy_plan_cache = None
         self._staging = None
         self._ring_columns = None  # j % ring_blocks for each table column j
+        if self.has_pool:
+            # The geometry both P and D must agree on (slot size, layout id):
+            # one line per draft-holding rank, for boot gates.
+            logger.info(
+                "draft window ring: window %d read_page %d lookahead %d "
+                "block %d ring_blocks %d extra_blocks %d late_anchor_tokens %d",
+                window.window,
+                window.read_page,
+                window.lookahead,
+                window.block_size,
+                window.ring_blocks,
+                window.extra_blocks,
+                window.late_anchor_tokens,
+            )
 
     @property
     def has_pool(self) -> bool:
