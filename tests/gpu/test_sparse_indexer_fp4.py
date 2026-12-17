@@ -16,7 +16,7 @@ exactly what the writer produced, so a disagreement is a layout bug, not
 rounding.
 """
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import numpy as np
 import pytest
@@ -548,14 +548,22 @@ def test_builder_publishes_the_staging_indices_it_derives(device):
     # The MLA builder imports triton at module scope.
     from atom.model_ops.attentions import aiter_mla
 
-    build = aiter_mla.AiterMLAMetadataBuilder._build_dcp_indexer_fp4_prefill_meta
+    cls = aiter_mla.AiterMLAMetadataBuilder
+    build = cls._build_dcp_indexer_fp4_prefill_meta
     block, bs, per_seq = 64, 2, 6
+    # A one-entry staging buffer, so the step regrows it.
+    var = {
+        "dcp_indexer_fp4_slots": aiter_mla.CpuGpuBuffer(
+            1, dtype=torch.int32, device=torch.device(device)
+        )
+    }
     builder = SimpleNamespace(
-        model_runner=SimpleNamespace(block_size=block),
+        model_runner=SimpleNamespace(block_size=block, forward_vars=var),
         device=torch.device(device),
         max_bs=4,
         block_table_cols=per_seq,
     )
+    builder._dcp_prefill_staging = MethodType(cls._dcp_prefill_staging, builder)
     if device == "cuda":
         rows = torch.arange(block, dtype=torch.int32, device=device)
         builder._fp4_scale_row_lut = fp4_index_scale_rows(rows, block)
@@ -565,7 +573,8 @@ def test_builder_publishes_the_staging_indices_it_derives(device):
     g_cu = np.concatenate([[0], np.cumsum(g_lens)]).astype(np.int64)
     table = np.array([[7, 3, 0, 0], [11, 2, 9, 0]], dtype=np.int32)
     meta = SimpleNamespace()
-    build(builder, meta, bs, lpad, cu_pad, g_cu, g_lens, table, layout="preshuffle")
+    build(builder, meta, bs, "", lpad, cu_pad, g_cu, g_lens, table, layout="preshuffle")
+    assert var["dcp_indexer_fp4_slots"].cpu.shape[0] == 450  # 200 read + 250 stage
 
     read = torch.tensor(
         [7 * block + j for j in range(block)]

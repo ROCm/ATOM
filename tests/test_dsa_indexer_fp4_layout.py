@@ -14,6 +14,7 @@ import torch
 from atom.model_ops.attentions.mla_kv_pool import MlaKvPool
 from atom.model_ops.indexer.layout import fp4_scale_byte
 from atom.model_ops.sparse_indexer_fp4 import fp4_index_scale_rows
+from atom.utils import CpuGpuBuffer
 
 
 def _pool(layout, block=64):
@@ -102,8 +103,13 @@ def test_builder_and_staging_preserve_bytes_across_batches(
     allocated_cache.copy_(cache)
     allocated_scale.copy_(scale_cache)
     cache, scale_cache = allocated_cache, allocated_scale
+    # One staging buffer reused by every batch, as across a server's steps.
+    slots = CpuGpuBuffer(1024, dtype=torch.int32, device="cpu", pin_memory=False)
     builder = SimpleNamespace(
-        model_runner=SimpleNamespace(block_size=64), device="cpu", block_table_cols=4
+        model_runner=SimpleNamespace(block_size=64),
+        device="cpu",
+        block_table_cols=4,
+        _dcp_prefill_staging=lambda name, rows: slots,
     )
     meta = SimpleNamespace()
     previous = None
@@ -112,7 +118,7 @@ def test_builder_and_staging_preserve_bytes_across_batches(
         cu_pad, g_cu = np.r_[0, lpad.cumsum()], np.r_[0, lengths.cumsum()]
         table = np.array([[7, 3, 0, 0], [11, 2, 9, 0], [5, 1, 0, 0]], dtype=np.int32)
         staging["_build_dcp_indexer_fp4_prefill_meta"](
-            builder, meta, 3, lpad, cu_pad, g_cu, lengths, table, layout
+            builder, meta, 3, "", lpad, cu_pad, g_cu, lengths, table, layout
         )
         if layout == "mfma":
             assert meta.dcp_indexer_fp4_read_scale_at is not previous
