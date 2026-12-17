@@ -25,10 +25,13 @@ out in eager torch here (accuracy first, no fusions yet):
 * Logits are an fp32 lm_head times ``output_multiplier``, then a tanh softcap.
 """
 
+import logging
+import os
 from typing import ClassVar
 
 import torch
 import torch.nn.functional as F
+from aiter import QuantType
 from aiter.dist.communication_op import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
@@ -57,6 +60,10 @@ from atom.models.muse_spark_math import (
     muse_route,
     post_expert_combine,
     residual_gate_coeffs,
+)
+from atom.models.muse_spark_router_preproj import (
+    MERGED_MAX_ROWS,
+    muse_router_preproj_op,
 )
 from atom.models.utils import IntermediateTensors, make_layers, maybe_prefix
 from atom.utils import envs
@@ -310,6 +317,9 @@ class MuseSparkAttention(nn.Module):
         return self.o_proj(o)
 
 
+_logged_router_preproj = False
+
+
 class MuseSparkMoE(nn.Module):
     def __init__(self, atom_config: Config, prefix: str):
         super().__init__()
@@ -327,6 +337,11 @@ class MuseSparkMoE(nn.Module):
         self.expert_dim = config.moe_hidden_size
         self.post_norm_eps = config.post_norm_eps
 
+        self.use_muse_flydsl = (
+            os.environ.get("ATOM_MUSE_FLYDSL", "1") == "1"
+            and atom_config.torch_dtype == torch.bfloat16
+            and self.expert_dim == 4096
+        )
         self.gate = MuseRouter(config.hidden_size, config.num_local_experts)
         self.pre_expert_proj = ReplicatedLinear(
             config.hidden_size,
@@ -363,6 +378,42 @@ class MuseSparkMoE(nn.Module):
             prefix=f"{prefix}.post_expert_proj",
         )
 
+        # [pre_expert_proj; router high; router low], set by post_load when the
+        # router and pre_expert_proj run as one op (muse_spark_router_preproj).
+        self.register_buffer("router_preproj_weight", None, persistent=False)
+
+    def post_load(self) -> None:
+        """Hold ``pre_expert_proj`` and the split router weight as one tensor.
+
+        Runs after every child's weight processing. Both originals become views
+        of the merged weight, so it costs no memory."""
+        pre = self.pre_expert_proj
+        gate = self.gate
+        if (
+            os.environ.get("ATOM_MUSE_MERGED_ROUTER_PREPROJ", "1") != "1"
+            or not (self.use_muse_flydsl and self.use_aiter_routing)
+            or gate.split_weight is None
+            or pre.bias is not None
+            or pre.weight.dtype != torch.bfloat16
+            or pre.weight.shape != (self.expert_dim, gate.split_weight.shape[1])
+            or getattr(pre, "quant_type", QuantType.per_Token).value
+            != QuantType.No.value
+        ):
+            return
+        merged = torch.cat((pre.weight.data, gate.split_weight), dim=0)
+        pre.weight.data = merged[: self.expert_dim]
+        gate.split_weight = merged[self.expert_dim :]
+        self.router_preproj_weight = merged
+        global _logged_router_preproj
+        if not _logged_router_preproj:
+            _logged_router_preproj = True
+            logging.getLogger("atom").info(
+                "Muse MoE router + pre_expert_proj merged: weight %s, one GEMM up "
+                "to %d rows",
+                tuple(merged.shape),
+                MERGED_MAX_ROWS,
+            )
+
     def _route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         logits = self.gate(x)
         if self.use_aiter_routing:
@@ -388,8 +439,24 @@ class MuseSparkMoE(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         tokens = x.shape[0]
-        scores, ids = self._route(x)
-        h = self.pre_expert_norm(self.pre_expert_proj(x)).to(x.dtype)
+        if (
+            self.router_preproj_weight is not None
+            and x.dtype == torch.bfloat16
+            and tokens != 0
+        ):
+            h, scores, ids = muse_router_preproj_op(
+                x,
+                self.router_preproj_weight,
+                self.gate.e_score_correction_bias,
+                self.pre_expert_norm.effective_weight,
+                self.pre_expert_norm.eps,
+                self.top_k,
+                self.multiplier,
+                self.route_scale,
+            )
+        else:
+            scores, ids = self._route(x)
+            h = self.pre_expert_norm(self.pre_expert_proj(x)).to(x.dtype)
         slots = h.repeat_interleave(self.top_k, dim=0)
         y = self.experts(slots, ids.reshape(-1, 1).float())
         # A TP-sharded expert returns a partial sum: complete it before the
@@ -572,6 +639,22 @@ class MuseSparkForConditionalGeneration(nn.Module):
         if getattr(router, "split_weight", None) is not None:
             router(router.split_weight.new_zeros((rows, router.split_weight.size(1))))
         moe = self.language_model.layers[0].mlp
+        if moe.router_preproj_weight is not None:
+            # The merged GEMM's kernels at the decode row counts, and the split
+            # path at these rows.
+            for n in sorted({8, 16, 32, 64, 128, 256, MERGED_MAX_ROWS, rows}):
+                muse_router_preproj_op(
+                    moe.router_preproj_weight.new_zeros(
+                        (n, moe.router_preproj_weight.size(1))
+                    ),
+                    moe.router_preproj_weight,
+                    moe.gate.e_score_correction_bias,
+                    moe.pre_expert_norm.effective_weight,
+                    moe.pre_expert_norm.eps,
+                    moe.top_k,
+                    moe.multiplier,
+                    moe.route_scale,
+                )
         if moe.experts.use_ep and moe.experts.expert_map is not None:
             # AITER specializes the EP histogram by gate-CTA count. Real
             # chunked prefills occupy shapes outside the decode graph sweep.
