@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""CPU checks for V4.1 FP4 layout selection and cache compatibility."""
+"""CPU checks for V4.1 FP4 layout selection and cache compatibility. The mono
+check's reference score weights: `gpu.test_v41_index_layout`."""
 
 import ast
 import pickle
@@ -14,7 +15,6 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from conftest import gpu_stack_import
 
 import atom.config as config_module
 from atom.config import CompilationConfig, Config
@@ -332,26 +332,3 @@ def test_pd_checks_physical_layout_before_writing(
         writes.assert_not_called()
         for page, saved in zip(consumer.pages, before):
             torch.testing.assert_close(page.view, saved)
-
-
-@pytest.mark.parametrize("fp4", [False, True])
-def test_reference_score_weight_contract(fp4):
-    check_mod = gpu_stack_import("atom.models.deepseek_v41.mono.check")
-    check_index_score = check_mod.check_index_score
-
-    original = torch.tensor([[0.125, -2.5, 0.0, 17.0]], dtype=torch.bfloat16)
-    scale = 1.0 / 64
-    folded = original.float() * scale
-    query, cache, step = object(), object(), object()
-    runner = SimpleNamespace(index_fp4=fp4, iw=folded, index_query=lambda: query)
-    indexer = SimpleNamespace(weights_scale=scale, score_quantized=Mock())
-    check_index_score(runner, indexer, cache, step)
-    args, kwargs = indexer.score_quantized.call_args
-    assert args[0] is query and args[2] is cache and args[3] is step
-    if fp4:
-        assert args[1].dtype == torch.bfloat16
-        torch.testing.assert_close(args[1], original, rtol=0, atol=0)
-        assert kwargs == {"weight_scale": scale}
-    else:
-        assert args[1] is folded
-        assert kwargs == {"weight_scale": 1.0}

@@ -17,7 +17,7 @@ import weakref
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
-from threading import Event, Lock, RLock, Thread, local
+from threading import TIMEOUT_MAX, Event, Lock, RLock, Thread, local
 from typing import Any
 
 import zmq
@@ -44,6 +44,7 @@ from atom.model_engine.dp_routing.policies import (
     SessionPolicy,
     ShareCachePolicy,
 )
+from atom.model_engine.dp_routing.prefix_owner import session_policy
 from atom.model_engine.dp_routing.prefix_spread import PrefixSpreadRouter
 from atom.model_engine.dp_routing.route import (
     PREFIX_LABELS,
@@ -194,18 +195,20 @@ def kv_event_sources(config) -> dict[str, dict[str, Any]]:
     """Where each engine on this node publishes KV events (`/kv_event_sources`),
     keyed by the global DP rank its publisher binds for: the endpoint after the
     per-rank offset (a wildcard host stays a wildcard), the topic, the tokens
-    per hashed block, the replay endpoint, offset alike, when replay is on, and
-    the Mooncake Store the ranks offload to, if any. Empty with events off or
-    the null publisher."""
+    per hashed block, the replay endpoint, offset alike, when replay is on, the
+    Mooncake Store the ranks offload to, if any, and the shared UMBP pool their
+    blocks live in, if any. Empty with events off or the null publisher."""
     events = config.kv_events_config
     if not events.enable or events.publisher == "null":
         return {}
     from atom.kv_transfer.offload.report import offload_report
+    from atom.kv_transfer.pool.umbp.report import kv_pool_report
 
     block_size = hash_block_size_for(
         config.kv_cache_block_size, config.decode_context_parallel_size
     )
     offload = offload_report(config)
+    kv_pool = kv_pool_report(config)
     sources = {}
     for rank, _ in iter_dp_rank_assignments(config):
         source = {
@@ -217,6 +220,8 @@ def kv_event_sources(config) -> dict[str, dict[str, Any]]:
             source["replay_endpoint"] = offset_endpoint(events.replay_endpoint, rank)
         if offload is not None:
             source["offload"] = offload
+        if kv_pool is not None:
+            source["kv_pool"] = kv_pool
         sources[str(rank)] = source
     return sources
 
@@ -328,6 +333,9 @@ class CoreManager:
     _bp_depth = 0
     # No prefix router, and so no backlog ledger, unless __init__ builds one.
     _prefix_router = None
+    # What `_get_dp_policy` builds its session policy with; chosen at startup
+    # (`dp_routing/prefix_owner.py`).
+    _session_policy = SessionPolicy
     _backlog = None
     # No session moves unless a pool-sharing connector sets a margin.
     _session_migrate_margin = None
@@ -387,6 +395,9 @@ class CoreManager:
         self._rpc_router = RpcResponseRouter()
         # One drain at a time (`drained()`): held across close, poll, body, and resume.
         self._drain_lock = Lock()
+        # One `dp_sync` command at a time (`broadcast_utility_command_sync`): each DP
+        # engine holds one, and every engine must hold the same.
+        self._dp_sync_lock = Lock()
         self.structured_request_prepare = None
         # Held across every bucket plus FINISH/abort. RLock lets the sender's
         # outer session call the same synchronous command method per bucket.
@@ -469,6 +480,13 @@ class CoreManager:
         # lockstep step time the request adds). Created only when
         # this manager actually routes between eligible DP ranks.
         self._prefix_router = self._build_prefix_router(config)
+        self._session_policy = session_policy(
+            config,
+            session_affinity=self._dp_session_affinity_enabled,
+            routable_engines=self._routable_engine_count,
+            load_reqs=lambda: self._rank_reqs,
+            label=label,
+        )
         sharing = KVConnectorFactory.pool_sharing(config)
         self._session_migrate_margin = (
             sharing.get("session_migrate_margin") if sharing else None
@@ -1820,7 +1838,7 @@ class CoreManager:
                 # along: the ranks share their pools, and a margin was set.
                 margin = self._session_migrate_margin
                 migrate = margin is not None
-                policy = SessionPolicy(
+                policy = self._session_policy(
                     self._select_dp_rank_locked,
                     self._select_new_session_rank_locked,
                     self._dp_session_owners,
@@ -2320,6 +2338,14 @@ class CoreManager:
     ):
         self._refuse_unowned_weight_sync_cmd(cmd, _dispatch_token)
         self._refuse_unowned_drain_cmd(cmd, kwargs, _dispatch_token)
+        if (
+            kwargs.get("dp_sync")
+            and _dispatch_token is not self._weight_sync_dispatch_token
+        ):
+            raise ValueError(
+                f"{cmd!r} with dp_sync goes through broadcast_utility_command_sync "
+                "(it names the command and bounds it, one at a time)"
+            )
         payload = {"cmd": cmd, **kwargs}
         # Serialize once and reuse for all ranks (optimization: avoid repeated pickle.dumps)
         serialized_payload = pickle.dumps((EngineCoreRequestType.UTILITY, payload))
@@ -2392,6 +2418,10 @@ class CoreManager:
         """Run *cmd* on every engine and return their replies in DP order.
 
         Raises if an engine reports an error or does not answer in time.
+
+        ``dp_sync=True``: every DP engine holds the command until all do and then runs
+        it in the same round of its loop, for a command that runs collectives across
+        the DP engines. Not for weight updates or KV changes.
         """
         owns_sync = getattr(self._weight_sync_context, "active", False)
         if cmd == FINISH_WEIGHT_SYNC_CMD:
@@ -2428,6 +2458,38 @@ class CoreManager:
             raise ValueError(f"{self.label}: {cmd!r} goes to every engine")
         if self._drain_lock.locked() and cmd in DRAIN_EXCLUSIVE_UTILITY_CMDS:
             raise RuntimeError(f"{self.label}: cannot run {cmd!r}: a drain is active")
+        if kwargs.get("dp_sync"):
+            if cmd in WEIGHT_UPDATE_UTILITY_CMDS:
+                raise ValueError(
+                    f"{self.label}: dp_sync=True is not supported for weight update {cmd!r}"
+                )
+            if kv_change(cmd, kwargs) is not None:
+                raise ValueError(
+                    f"{self.label}: dp_sync=True is not supported for KV-changing {cmd!r}"
+                )
+            timeout = checked_timeout(timeout)
+            if timeout <= 0:
+                raise ValueError(f"{self.label}: dp_sync needs a timeout above 0")
+            # The next dp_sync command waits for this one to end or time out, within
+            # its own timeout. A wait that uses it up raises RuntimeError, before
+            # anything is sent: only an engine that was sent the command and did not
+            # answer is a TimeoutError.
+            wait_start = time.monotonic()
+            acquire_timeout = min(max(timeout, 0.0), TIMEOUT_MAX)
+            if not self._dp_sync_lock.acquire(timeout=acquire_timeout):
+                raise RuntimeError(
+                    f"{self.label}: timed out waiting for previous dp_sync command"
+                )
+            try:
+                remaining = timeout - (time.monotonic() - wait_start)
+                if remaining <= 0:
+                    raise RuntimeError(
+                        f"{self.label}: no timeout budget left after waiting for "
+                        f"previous dp_sync command"
+                    )
+                return self._broadcast_and_wait(cmd, remaining, **kwargs)
+            finally:
+                self._dp_sync_lock.release()
         if cmd in WEIGHT_UPDATE_UTILITY_CMDS:
             self._refuse_what_an_engine_cannot_take(cmd, owns_sync)
             # Re-entrant, so the weight_sync_session() a bucket belongs to
