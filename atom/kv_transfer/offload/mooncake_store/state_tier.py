@@ -200,6 +200,10 @@ class SupersededImages:
         )
 
     def _resident(self, index, h: int) -> None:
+        if h not in index.hashes:
+            # A failed load (or a negative touch) dropped h meanwhile: as at
+            # release (`_is_fresh`), an unindexed image is no fallback.
+            return
         self._fresh[h] = time.monotonic()
         self._fresh.move_to_end(h)
         while len(self._fresh) > _RETENTION_CAP:

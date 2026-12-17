@@ -265,6 +265,17 @@ def test_a_retired_image_is_no_evidence_for_the_images_waiting_on_it():
     assert policy.take_removes() == [9]
 
 
+def test_a_landed_load_of_a_successor_forgotten_meanwhile_is_no_evidence():
+    index, policy = _index(verified_for_s=None)
+    index.note_stored(4)
+    index.note_stored(9)
+    index.on_release("r1", 4, (9,), _shared())  # 4 waits on 9
+    assert index.request_load("a", 9) and index.request_load("b", 9)
+    index.fail_load("a")  # forgets 9
+    index.complete_load("b")  # the overlapping load lands
+    assert index.could_serve(4) and policy.take_removes() == []
+
+
 def test_a_coordinator_record_restored_twice_is_shared():
     c = PagedStateCheckpointCoordinator(
         BlockPool(9),
