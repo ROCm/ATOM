@@ -290,11 +290,85 @@ def _one_request_rows(builder, var, table, new, keys):
     return meta.index_rows, torch.tensor(ends, device="cuda")
 
 
-@pytest.mark.skipif(
+def _wide_step(new, keys, plane_elems):
+    """One request's last `new` rows of `keys` random keys, through the
+    builder, scored into a plane of `plane_elems`."""
+    torch.manual_seed(11)
+    blocks = keys // BLOCK
+    q = torch.randn(new, HEADS, DIM, device="cuda", dtype=torch.float32).to(FP8)
+    w = torch.rand(new, HEADS, device="cuda", dtype=torch.float32)
+    table = torch.randperm(blocks, device="cuda").to(torch.int32).view(1, blocks)
+    cache = torch.zeros(blocks, BLOCK, 144, dtype=torch.uint8, device="cuda")
+    pos = torch.arange(keys, device="cuda")
+    slots = table[0, pos // BLOCK].long() * BLOCK + pos % BLOCK
+    kv = torch.randn(keys, DIM, device="cuda", dtype=torch.bfloat16)
+    indexer_k_quant_and_cache(kv, cache, slots, 128, "ue8m0", preshuffle=True)
+    plane = LogitsWorkspace(plane_elems, "cuda")
+    builder, var = _builder(0, 1, "", plane, ConcatKeyWorkspace(keys, DIM, FP8, "cuda"))
+    builder.index_n_heads = HEADS
+    builder.model_runner.config = SimpleNamespace(
+        hf_config=SimpleNamespace(index_head_dim=DIM)
+    )
+    rows, vis = _one_request_rows(builder, var, table, new, keys)
+    assert [p.requests for p in rows.passes] == [((0, new, 0, keys),)]
+    return SimpleNamespace(
+        q=q, w=w, table=table, cache=cache, plane=plane, rows=rows, vis=vis
+    )
+
+
+def _score_wide(monkeypatch, step, topk):
+    """Score `step`; the args of every launch of aiter's sampled kernel, and
+    whether the packed path ran."""
+    launched, packed = [], []
+    real_sampled, real_packed = (
+        aiter_topk._top_k_per_row_prefill_sampled,
+        score._score_concat_passes,
+    )
+
+    def sampled(*a, **kw):
+        launched.append(a)
+        return real_sampled(*a, **kw)
+
+    def packed_path(*a):
+        packed.append(a)
+        return real_packed(*a)
+
+    monkeypatch.setattr(aiter_topk, "_top_k_per_row_prefill_sampled", sampled)
+    monkeypatch.setattr(score, "_score_concat_passes", packed_path)
+    out = torch.full((step.q.shape[0], topk), -99, dtype=torch.int32, device="cuda")
+    score.score_topk(
+        step.q, step.w, IndexCache(step.cache, None, BLOCK), step.rows,
+        topk=topk, stable=False, out=out, request_local=True,
+    )  # fmt: skip
+    return out, launched, bool(packed)
+
+
+def _assert_exact_top_k(step, keys, out, topk):
+    """`out` picks the exact top-k of every key's (Triton) score in each row."""
+    k = torch.empty(keys, DIM, dtype=FP8, device="cuda")
+    s = torch.empty(keys, 1, dtype=torch.float32, device="cuda")
+    cu = torch.tensor([0, keys], dtype=torch.int32, device="cuda")
+    cp_gather_indexer_k_quant_cache(
+        step.cache, k, s.view(FP8), step.table, cu, preshuffle=True
+    )
+    vis, pos = step.vis, torch.arange(keys, device="cuda")
+    dense = score.fp8_mqa_logits(step.q, k, s, step.w, torch.zeros_like(vis), vis)
+    dense = dense.masked_fill(pos[None, :] >= vis[:, None], -float("inf"))
+    want = dense.topk(topk, dim=1).values.sort(1).values
+    have = dense.gather(1, out.clamp_min(0).long())
+    have = have.masked_fill(out < 0, -float("inf")).sort(1).values
+    assert torch.equal((out >= 0).sum(1), vis.clamp_max(topk).long())
+    torch.testing.assert_close(have, want, rtol=1e-5, atol=1e-6)
+
+
+needs_sampled = pytest.mark.skipif(
     not score.dense_hip_supported(HEADS, DIM)
     or score._should_use_sampled_prefill is None,
     reason="HIP fp8_mqa_logits and aiter's sampled top-k (gfx950)",
 )
+
+
+@needs_sampled
 @pytest.mark.parametrize("new,keys", [(96, 131072), (1024, 131072), (256, 262144)])
 @pytest.mark.parametrize("disabled", [False, True])
 def test_dense_hip_wide_band_sampled_top_k(monkeypatch, new, keys, disabled):
@@ -309,37 +383,10 @@ def test_dense_hip_wide_band_sampled_top_k(monkeypatch, new, keys, disabled):
         monkeypatch.setenv("AITER_DISABLE_TOPK_SAMPLED", "1")
     else:
         monkeypatch.delenv("AITER_DISABLE_TOPK_SAMPLED", raising=False)
-    torch.manual_seed(11)
-    topk, blocks = 2048, keys // BLOCK
-    q = torch.randn(new, HEADS, DIM, device="cuda", dtype=torch.float32).to(FP8)
-    w = torch.rand(new, HEADS, device="cuda", dtype=torch.float32)
-    table = torch.randperm(blocks, device="cuda").to(torch.int32).view(1, blocks)
-    cache = torch.zeros(blocks, BLOCK, 144, dtype=torch.uint8, device="cuda")
-    pos = torch.arange(keys, device="cuda")
-    slots = table[0, pos // BLOCK].long() * BLOCK + pos % BLOCK
-    kv = torch.randn(keys, DIM, device="cuda", dtype=torch.bfloat16)
-    indexer_k_quant_and_cache(kv, cache, slots, 128, "ue8m0", preshuffle=True)
-    plane = LogitsWorkspace(new * keys, "cuda")
-    builder, var = _builder(0, 1, "", plane, ConcatKeyWorkspace(keys, DIM, FP8, "cuda"))
-    builder.index_n_heads = HEADS
-    builder.model_runner.config = SimpleNamespace(
-        hf_config=SimpleNamespace(index_head_dim=DIM)
-    )
-    rows, vis = _one_request_rows(builder, var, table, new, keys)
-    assert [p.requests for p in rows.passes] == [((0, new, 0, keys),)]
-    launched = []
-    real = aiter_topk._top_k_per_row_prefill_sampled
-
-    def spy(*a, **kw):
-        launched.append(a)
-        return real(*a, **kw)
-
-    monkeypatch.setattr(aiter_topk, "_top_k_per_row_prefill_sampled", spy)
-    out = torch.full((new, topk), -99, dtype=torch.int32, device="cuda")
-    score.score_topk(
-        q, w, IndexCache(cache, None, BLOCK), rows,
-        topk=topk, stable=False, out=out, request_local=True,
-    )  # fmt: skip
+    topk = 2048
+    step = _wide_step(new, keys, new * keys)
+    out, launched, packed = _score_wide(monkeypatch, step, topk)
+    assert not packed
     if disabled:
         assert not launched
     else:
@@ -348,23 +395,30 @@ def test_dense_hip_wide_band_sampled_top_k(monkeypatch, new, keys, disabled):
         assert 0 < band < new and (new < 256 or band > 64)
         bands = [min(band, new - a) for a in range(0, new, band)]
         assert [a[5] for a in launched] == bands  # rows of each sampled launch
-        base, end = plane._logits.data_ptr(), plane._logits.data_ptr() + new * keys * 4
+        base = step.plane._logits.data_ptr()
         for a in launched:  # the scratch (a[9]) is plane room past the band
             scratch = a[9]
             assert scratch is not None and scratch.data_ptr() % 256 == 0
             assert base + a[5] * keys * 4 <= scratch.data_ptr()
-            assert scratch.data_ptr() + scratch.numel() <= end
-    k = torch.empty(keys, DIM, dtype=FP8, device="cuda")
-    s = torch.empty(keys, 1, dtype=torch.float32, device="cuda")
-    cu = torch.tensor([0, keys], dtype=torch.int32, device="cuda")
-    cp_gather_indexer_k_quant_cache(cache, k, s.view(FP8), table, cu, preshuffle=True)
-    dense = score.fp8_mqa_logits(q, k, s, w, torch.zeros_like(vis), vis)
-    dense = dense.masked_fill(pos[None, :] >= vis[:, None], -float("inf"))
-    want = dense.topk(topk, dim=1).values.sort(1).values
-    have = dense.gather(1, out.clamp_min(0).long())
-    have = have.masked_fill(out < 0, -float("inf")).sort(1).values
-    assert torch.equal((out >= 0).sum(1), vis.clamp_max(topk).long())
-    torch.testing.assert_close(have, want, rtol=1e-5, atol=1e-6)
+            assert scratch.data_ptr() + scratch.numel() <= base + new * keys * 4
+    _assert_exact_top_k(step, keys, out, topk)
+
+
+@needs_sampled
+def test_dense_hip_step_packed_when_sampled_scratch_cannot_fit(monkeypatch):
+    """Sampling enabled, one query row at 131072 keys, a plane of its logits and
+    256 bytes: aiter's door takes the band to `sampled`, whose scratch cannot
+    fit, and `top_k_per_row_prefill` would route the band there all the same
+    and allocate it. The step is scored packed instead, and the sampled kernel
+    never runs."""
+    monkeypatch.setenv("ATOM_DSA_PREFILL_DENSE_HIP", "1")
+    monkeypatch.delenv("AITER_DISABLE_TOPK_SAMPLED", raising=False)
+    keys, topk = 131072, 2048
+    assert score._sampled_takes(1, keys, topk, 0)
+    step = _wide_step(1, keys, keys + 64)
+    out, launched, packed = _score_wide(monkeypatch, step, topk)
+    assert packed and not launched
+    _assert_exact_top_k(step, keys, out, topk)
 
 
 def test_dense_hip_flag_off_plans_packed(monkeypatch):
