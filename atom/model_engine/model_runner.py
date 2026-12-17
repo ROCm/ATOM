@@ -5142,7 +5142,7 @@ class ModelRunner:
                 if blocked:
                     raise RuntimeError(blocked)
                 self._check_can_recapture()
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - told to the other ranks
                 voter.failure = exc
             if not group_agree(voter.failure is None, voter.group):
                 raise voter.failure or RuntimeError("a peer rank cannot capture")
@@ -5459,7 +5459,7 @@ class ModelRunner:
         except BaseException:
             try:
                 self.h2d_owner.finish()
-            except BaseException:
+            except BaseException:  # noqa: BLE001 - the owner is then failed, as it was
                 self.h2d_owner.fail()
             raise
         try:
@@ -5835,7 +5835,7 @@ class ModelRunner:
             # eager steps and a later capture. `fail` would need the owner rebuilt.
             try:
                 self.h2d_owner.finish()
-            except Exception:
+            except Exception:  # noqa: BLE001 - the owner is then failed, as it was
                 self.h2d_owner.fail()
             raise
         return built

@@ -1286,7 +1286,7 @@ def test_a_rank_says_why_it_cannot_capture_before_anything_is_dropped(
 ):
     gib = 1 << 30
 
-    runner = SimpleNamespace(_graph_pool_bytes=4 * gib)
+    runner = SimpleNamespace(_graph_pool_bytes=4 * gib, attn_metadata_builder=None)
     check = model_runner.ModelRunner._check_can_recapture
     # The old pool (4) goes back first: 2 free + 4 covers the 5 a new one may take.
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (2 * gib, 100 * gib))
@@ -1446,7 +1446,7 @@ def test_tr_hybrid_skip_token_bucket_votes_before_group_min_on_mem_get_info_faul
     def run_rank(idx: int) -> None:
         try:
             reports[idx] = model_runner.ModelRunner.recapture_graphs(runners[idx])
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001
             errors[idx] = exc
 
     threads = [
