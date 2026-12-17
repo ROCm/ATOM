@@ -167,3 +167,13 @@ def test_the_trainer_admits_r3_on_a_ray_atom_rollout(monkeypatch, flag):
     cfg = _ray_atom_r3_config(flag)
     cfg.controller.ray.enabled = True
     RLTrainer(cfg)
+
+
+def test_score_centering_is_still_validated_when_r3_is_off():
+    """``__post_init__`` must not return early on the R3-off path: main's
+    score-centering validation runs on every config."""
+    cfg = AtomRLConfig()
+    cfg.algorithm.score_centering.enabled = True
+    assert not (cfg.moe.r3.enabled or cfg.moe.r3.rollout_replay)
+    with pytest.raises(ValueError, match="score_centering.enabled=true"):
+        cfg.__post_init__()

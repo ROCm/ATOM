@@ -18,6 +18,7 @@ Covers:
 
 from __future__ import annotations
 
+import array
 import contextlib
 import time
 from types import SimpleNamespace
@@ -590,8 +591,9 @@ class TestSchedulerRemoteStore:
     @staticmethod
     def _scheduler(hash_block_size: int, blocks: dict[int, tuple[int, list[int]]]):
         calls: list[dict] = []
+        # A block keeps its tokens as int32 bytes (`Block.token_bytes`).
         table = {
-            bid: SimpleNamespace(hash=h, token_ids=toks)
+            bid: SimpleNamespace(hash=h, token_bytes=array.array("i", toks).tobytes())
             for bid, (h, toks) in blocks.items()
         }
         bm = SimpleNamespace(

@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import inspect
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -35,6 +34,7 @@ from atom.models.deepseek_v4.mono.config import (
 from atom.models.deepseek_v4.mono.runtime import require_resident_grid
 from atom.models.deepseek_v4.mono.state import Dsv4Variant
 from atom.models.deepseek_v4.mono.weights import pack_layer_weights
+from atom.mono.runtime.abi import python_signature
 from atom.mono.runtime.code_objects import kernel_names, launcher_resources
 from atom.mono.runtime.compile import compile_only
 from atom.mono.runtime.consensus import MonoUnsupported, bind_agreed
@@ -261,10 +261,7 @@ class V4MonoDecodeRunner:
     @staticmethod
     def _compile(launch):
         """Compile before allocating peers; all ranks vote before any launch."""
-        n = sum(
-            name != "stream"
-            for name in inspect.signature(launch._original_func).parameters
-        )
+        n = sum(name != "stream" for name in python_signature(launch).parameters)
         with compile_only():
             launch(*([0] * n))
         return launcher_resources(launch)
