@@ -68,6 +68,9 @@ class _Runner(MemoryManagerMixin):
             sleep_keeps_memory_resident=keep_resident,
         )
         self.model = nn.Linear(4, 4, bias=False)
+        self.attn_metadata_builder = SimpleNamespace(
+            has_private_kv_pools=False, release_kv_pools=lambda: None
+        )
         self.kv_cache = torch.zeros(8)
         self.req_graph = _Buckets(1, 2) if with_graphs else _Buckets()
         self.tokenID_processor = SimpleNamespace(clean=lambda: None)
@@ -176,6 +179,31 @@ def test_clear_kv_cache_without_a_paged_pool_is_a_no_op():
     assert runner.clear_kv_cache() is True
 
 
+@pytest.mark.parametrize("tags", [None, ["kv_cache"]])
+@pytest.mark.parametrize("eager", [False, True])
+def test_connector_refusal_precedes_any_release(tags, eager):
+    runner = _Runner(enforce_eager=eager, keep_resident=eager)
+    runner.config.kv_transfer_config = {"kv_connector": "lmcache_mp"}
+    pool = runner.kv_cache.fill_(9)
+    weights = _weight_addresses(runner)
+    with pytest.raises(RuntimeError, match="KV connector"):
+        runner.release_memory(tags)
+    assert runner.kv_cache is pool and (pool == 9).all()
+    assert runner.req_graph.keys() == {1, 2}
+    assert _weight_addresses(runner) == weights
+    assert not hasattr(runner, "_kv_cache_num_blocks")
+
+
+def test_connector_can_keep_its_registration_across_resident_sleep():
+    runner = _Runner(enforce_eager=False, keep_resident=True)
+    runner.config.kv_transfer_config = {"kv_connector": "mooncake"}
+    pool = runner.kv_cache.fill_(9)
+    runner.release_memory()
+    runner.resume_memory()
+    assert runner.kv_cache is pool and not pool.any()
+    assert runner.allocated_blocks == []
+
+
 def test_private_pools_sleep_and_rebind_without_a_shared_buffer():
     import weakref
 
@@ -192,7 +220,7 @@ def test_private_pools_sleep_and_rebind_without_a_shared_buffer():
         def has_private_kv_pools(self):
             return hasattr(runner, "pool")
 
-        def reset_cache_after_capture(self):
+        def clear_private_kv_pools(self):
             runner.pool.fill_(-1)
 
         def release_kv_pools(self):
@@ -216,10 +244,18 @@ def test_private_pools_sleep_and_rebind_without_a_shared_buffer():
     assert old() is None
     assert runner._graphs_released_for_sleep
     runner.clear_kv_cache()
+    runner.model.parameters = lambda: [SimpleNamespace(is_cuda=True)]
+    captured = []
+    runner.capture_cudagraph = lambda: captured.append(
+        runner.model.index_cache.data_ptr()
+    )
+    runner._recapture_cudagraphs_if_needed()
+    assert not captured
     runner.resume_memory(tags=["kv_cache"])
     assert runner.pool.numel() == 7
     assert runner.model.index_cache.data_ptr() == runner.pool.data_ptr()
     assert runner.model.state.numel() == 4
+    assert captured == [runner.pool.data_ptr()]
 
 
 def _as_if_released(runner, keys=(1,)):
@@ -362,11 +398,10 @@ def test_resident_sleep_keeps_the_graphs_on_a_kv_only_release():
 
 
 def test_a_runner_without_a_paged_pool_recaptures_after_the_weights_move():
-    """DeepSeek-V4 has no `kv_cache` (per-request caches): nothing of the KV is
-    released or pending, so the wake recaptures once the weights are back."""
+    """A weights-only release leaves no KV reallocation pending."""
     runner = _Runner(enforce_eager=False, keep_resident=False)
     del runner.kv_cache
-    _as_if_released(runner)
+    runner.release_memory(tags=["weights"])
     _report_weights_on_device(runner)
 
     runner._recapture_cudagraphs_if_needed()
@@ -418,6 +453,7 @@ def test_a_host_without_enforce_eager_releases():
     """
     runner = SimpleNamespace(
         kv_cache=torch.zeros(8),
+        attn_metadata_builder=SimpleNamespace(release_kv_pools=lambda: None),
         config=SimpleNamespace(num_kvcache_blocks=7),
         model=nn.Linear(4, 4, bias=False),
         label="test",

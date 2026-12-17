@@ -26,15 +26,6 @@ _POOL_VIEW_ATTRS = (
 )
 
 
-# These helpers take the runner rather than being methods on the mixin below,
-# because its methods are called unbound on stand-ins that provide only the
-# attributes they touch -- `tests/test_rollout_memory_manager.py` hands
-# `_release_kv_cache` a `SimpleNamespace`.
-def _private_pool_owner(runner):
-    builder = getattr(runner, "attn_metadata_builder", None)
-    return builder if getattr(builder, "has_private_kv_pools", False) else None
-
-
 def sleep_keeps_memory_resident(runner) -> bool:
     """Whether sleep should leave *runner*'s weights and KV pool allocated.
 
@@ -157,9 +148,10 @@ class MemoryManagerMixin:
     Host class must provide:
       - self.model (nn.Module)
       - self.device (torch.device)
-      - self.config (Config) — with num_kvcache_blocks and
-        sleep_keeps_memory_resident
-      - self.kv_cache — KV cache tensor
+      - self.config (Config) — with num_kvcache_blocks, kv_transfer_config
+        and sleep_keeps_memory_resident
+      - self.attn_metadata_builder — owns any private pools in addition to
+        the optional shared paged tensor (self.kv_cache)
       - self.enforce_eager (bool)
       - self.label (str)
       - self.tokenID_processor — tokenIDProcessor instance
@@ -187,15 +179,16 @@ class MemoryManagerMixin:
     def clear_kv_cache(self) -> bool:
         # A builder can own its pools without a shared paged buffer. Its
         # state may need non-zero initial values, as after graph capture.
-        owner = _private_pool_owner(self)
-        if owner is not None:
-            owner.reset_cache_after_capture()
+        builder = self.attn_metadata_builder
+        private = builder.has_private_kv_pools
+        if private:
+            builder.clear_private_kv_pools()
         kv = getattr(self, "kv_cache", None)
         if kv is None:
             kv = getattr(self, "_kv_cache_backup", None)
         if kv is not None:
             kv.zero_()
-        if kv is not None or owner is not None:
+        if kv is not None or private:
             torch.cuda.synchronize()
         logger.debug(f"{self.label}: KV cache cleared")
         return True
@@ -205,6 +198,18 @@ class MemoryManagerMixin:
         discarded, which no resume brings back."""
         if tags is None:
             tags = ["weights", "kv_cache"]
+
+        # Registrations (including transfer callbacks) outlive the forward
+        # registry. Refuse before discarding even the weights on a joint release.
+        if (
+            "kv_cache" in tags
+            and self.config.kv_transfer_config
+            and not sleep_keeps_memory_resident(self)
+        ):
+            raise RuntimeError(
+                "Cannot release KV memory with a KV connector registered; "
+                "use sleep_keeps_memory_resident with CUDA graphs"
+            )
 
         # Synchronize ALL GPU streams before releasing memory to prevent
         # use-after-free: the tokenIDProcessor.async_copy_stream may have
@@ -303,14 +308,14 @@ class MemoryManagerMixin:
     def _release_kv_cache(self) -> None:
         if (
             getattr(self, "kv_cache", None) is None
-            and _private_pool_owner(self) is None
+            and not self.attn_metadata_builder.has_private_kv_pools
         ):
             return
         if sleep_keeps_memory_resident(self):
+            self.clear_kv_cache()
             logger.info(
                 f"{self.label}: sleep keeps the KV pool resident "
-                f"(Config.sleep_keeps_memory_resident); clear_kv_cache() still "
-                f"zeroes it"
+                f"(Config.sleep_keeps_memory_resident); contents cleared"
             )
             return
         # The graphs captured the base of the pool this is about to free.
@@ -350,12 +355,9 @@ class MemoryManagerMixin:
 
         # A builder's pools hold views of the same buffer, so dropping only the
         # runner's reference frees nothing.
-        for owner in (
-            getattr(self, "attn_metadata_builder", None),
-            getattr(self, "draft_kv_builder", None),
-        ):
-            if owner is not None:
-                owner.release_kv_pools()
+        self.attn_metadata_builder.release_kv_pools()
+        if hasattr(self, "draft_kv_builder"):
+            self.draft_kv_builder.release_kv_pools()
 
         if hasattr(self, "kv_cache"):
             self.kv_cache = None
@@ -379,9 +381,9 @@ class MemoryManagerMixin:
     def _resume_kv_cache(self) -> None:
         # The matching half of the release guard: the pool was never freed, so
         # there is nothing to re-allocate and rebind.
-        if (
-            sleep_keeps_memory_resident(self)
-            and getattr(self, "kv_cache", None) is not None
+        if sleep_keeps_memory_resident(self) and (
+            getattr(self, "kv_cache", None) is not None
+            or self.attn_metadata_builder.has_private_kv_pools
         ):
             return
 

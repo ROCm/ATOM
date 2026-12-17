@@ -1554,22 +1554,22 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
 
     @property
     def has_private_kv_pools(self) -> bool:
-        """The runner's paged buffer is empty; V4 owns both allocations."""
+        """Only the second publication makes the pools ready for reset."""
         return hasattr(self.model_runner, "v4_kv_plane")
 
     def release_kv_pools(self) -> None:
         """Drop the views published by both allocation hooks and cached addresses."""
-        if not self.has_private_kv_pools:
-            return
         self._invalidate_pool_caches()
         self._page_unit_region_owners = ()
         self._page_unit_region_cache = None
         runner = self.model_runner
-        for name in self._state_pool_names:
-            delattr(runner, name)
-        del runner.v4_csa_idx_kv
-        if self._indexer_fp4:
-            del runner.v4_csa_idx_kv_scale
+        if self.has_private_kv_pools:
+            for name in self._state_pool_names:
+                delattr(runner, name)
+        if hasattr(runner, "v4_csa_idx_kv"):
+            del runner.v4_csa_idx_kv
+            if self._indexer_fp4:
+                del runner.v4_csa_idx_kv_scale
 
     def reset_cache_after_capture(self) -> None:
         """Give back the cache the capture's warmups wrote, as allocation left it.
@@ -1660,7 +1660,8 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             self._page_unit_region_owners = ()
             for name, value in saved_runner.items():
                 if value is missing:
-                    delattr(runner, name)
+                    # A failed state allocation already removed the indexer.
+                    vars(runner).pop(name, None)
                 else:
                     setattr(runner, name, value)
             self.pool_geometry, self.num_blocks = old_geometry, old_blocks
@@ -1723,6 +1724,16 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         }
 
     def allocate_per_req_cache(self, entries: dict[str, int]) -> dict[str, object]:
+        try:
+            return self._allocate_state_pools(entries)
+        except Exception:
+            # ModelRunner already published the indexer. A failed wake must
+            # give it back before retrying, even without a shared paged pool.
+            if not self.has_private_kv_pools:
+                self.release_kv_pools()
+            raise
+
+    def _allocate_state_pools(self, entries: dict[str, int]) -> dict[str, object]:
         """Carve the two KV planes + the compressor arena out of one allocation.
 
         One `torch.zeros` holds every per-request pool, in this order:

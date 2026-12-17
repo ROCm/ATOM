@@ -2067,17 +2067,25 @@ class DeepseekV4Attention(nn.Module):
         self.swa_plane = self.swa_plane_rope = None
 
     def release_weight_memory(self) -> None:
-        """`MemoryManagerMixin`, after sleep discards the parameters: the mxscale
-        BMM's view of wo_a would keep the discarded weight alive, and a graph
-        captured from it would read those bytes instead of the next sync's."""
+        """Drop both mxscale views after the parameters have been discarded."""
         self._wo_a_w_fp8 = None
+        if self._wo_a_mxscale and self.wo_a.weight_scale.element_size() == 1:
+            self._wo_a_w_scale = None
 
     def resume_weight_memory(self) -> None:
-        """`MemoryManagerMixin`, after wake reallocates the parameters and before
-        the graphs are recaptured: view the new wo_a, which a sync then writes in
-        place, whether it comes before the recapture or after."""
+        """Rebind before recapture, while the new parameters are still empty.
+
+        Native E8M0 bytes track in-place writes. For float scales only a fixed
+        scale is supported: keep the independent exponents computed at load.
+        The rollout updater refuses FP8 wo_a (QuantType.No) before any write.
+        """
         if self._wo_a_mxscale:
             self._wo_a_w_fp8 = self._wo_a_weight_view()
+            scale = self.wo_a.weight_scale
+            if scale.element_size() == 1:
+                self._wo_a_w_scale = _wo_a_block_scale_to_e8m0(
+                    scale, self.n_local_groups
+                )
 
     def _compressors_async(self) -> bool:
         """Whether the compressors run on their side streams this forward: only

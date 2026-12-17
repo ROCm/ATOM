@@ -638,10 +638,27 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
     def warmup_per_req_cache(self):
         self.copies.warmup()
 
+    @property
+    def has_private_kv_pools(self) -> bool:
+        return self.cache is not None
+
+    def clear_private_kv_pools(self) -> None:
+        # PagedAttentionCache initializes both layouts with zeros, the state
+        # fields' own fill values and -1 for missing cursor history.
+        self._unsettled = self.cache.pending = None
+        for allocation in self.cache.allocations:
+            allocation.zero_()
+        self.cache.state.refill_live()
+        self.cache.cursor[:, 1:].fill_(-1)
+
     def release_kv_pools(self):
         # Release PAGE/STATE views only. Runner-owned forward buffers and
         # ubatch indptrs are persistent, already counted in the KV budget.
         # H2D publication retains their fixed addresses across sleep/wake.
+        self._unsettled = None
+        if self.cache is not None:
+            # TentativeState holds a reference back to the cache.
+            self.cache.pending = None
         self.cache = self.copies = None
 
     def close(self):

@@ -289,9 +289,8 @@ class EngineUtilityHandler:
         between the last empty get and a later clear lost its flag and sat
         unseen until another arrived. For a FINISH that cost a whole sync.
 
-        Memory residency stays on ``engine._is_rl_weights_offloaded``; weight
-        synchronization safety uses ``engine._weight_sync_fenced``. The busy
-        loop skips model execution while either is true.
+        Weight and KV residency hold scheduling independently of the weight
+        sync fence and an explicit generation pause.
 
         The fence goes up with a sync's first update and comes down at its
         FINISH. After a sync failed or was abandoned the weights are not whole
@@ -354,6 +353,9 @@ class EngineUtilityHandler:
             reply = self._refuse(cmd, args, refusal)
         # Track sleep/wake transitions
         if cmd == "release_memory":
+            # Even on error, a peer may already have released its pool.
+            if change == "kv":
+                engine._is_rl_kv_offloaded = True
             if "weights" in memory_tags(args):
                 # Some ranks may already have released their weights
                 # before a peer reports failure. Conservatively stop
@@ -373,9 +375,11 @@ class EngineUtilityHandler:
                 else:
                     logger.info(f"{self.label}: engine entered sleep mode")
         elif cmd == "resume_memory":
-            if "weights" in memory_tags(args) and not (
-                isinstance(reply, dict) and reply.get("error")
-            ):
+            if not isinstance(reply, dict) or "error" in reply:
+                return
+            if change == "kv":
+                engine._is_rl_kv_offloaded = False
+            if "weights" in memory_tags(args):
                 engine._is_rl_weights_offloaded = False
                 if engine._weight_sync_fenced:
                     logger.warning(
@@ -383,7 +387,7 @@ class EngineUtilityHandler:
                         f"stays fenced until a complete sync succeeds"
                     )
                 else:
-                    logger.info(f"{self.label}: engine exited sleep mode")
+                    logger.info(f"{self.label}: weights resumed")
         elif cmd in WEIGHT_UPDATE_UTILITY_CMDS:
             failed = isinstance(reply, dict) and bool(reply.get("error"))
             self._sync_wrote = self._sync_wrote or not _wrote_nothing(reply)
@@ -452,10 +456,7 @@ class EngineUtilityHandler:
                 engine._rl_weights_inconsistent = False
                 engine._weight_sync_fenced = False
                 engine._is_rl_weights_offloaded = False
-                logger.info(
-                    f"{self.label}: globally complete weight sync "
-                    f"committed; engine exited sleep mode"
-                )
+                logger.info(f"{self.label}: globally complete weight sync committed")
 
     def _continues_weight_sync(self, cmd: str, args) -> bool:
         """Whether *cmd* is a later bucket of the sync in progress."""
@@ -510,6 +511,16 @@ class EngineUtilityHandler:
         )
         if change is None and not starts_sync:
             return None
+        if cmd == "release_memory" and change == "kv":
+            # Refuse before preemption: connectors retain views into the pool.
+            # The shared-cache PrefillScheduler has no config or connector.
+            config = getattr(self.scheduler, "config", None)
+            if (
+                config is not None
+                and config.kv_transfer_config
+                and (config.enforce_eager or not config.sleep_keeps_memory_resident)
+            ):
+                return "cannot release KV memory with a KV connector registered"
         args = args if isinstance(args, dict) else {}
         deadline = time.monotonic() + min(
             _KV_QUIESCE_TIMEOUT_S, _remaining_timeout(args, _KV_QUIESCE_TIMEOUT_S)
@@ -1086,7 +1097,7 @@ class EngineUtilityHandler:
                     reply = {
                         "cmd": PAUSE_GENERATION_CMD,
                         "refused": "cannot drain: the engine is held (paused, weights "
-                        "offloaded, a weight sync)",
+                        "or KV offloaded, a weight sync)",
                     }
                 else:
                     engine.scheduler.admission_closed = True

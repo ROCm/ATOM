@@ -133,8 +133,8 @@ class AsyncLLMEngine(LLMEngine):
         logger.info(f"AsyncLLMEngine sleep: level={level}")
 
         if level >= 1:
-            self.core_mgr.broadcast_utility_command_sync("clear_kv_cache")
-            logger.info("AsyncLLMEngine sleep: clear_kv_cache done")
+            # The release clears retained pools itself. A separate clear would
+            # destroy the contents even when a connector prevents the release.
             self.core_mgr.broadcast_utility_command_sync(
                 "release_memory", tags=["kv_cache"]
             )

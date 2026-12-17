@@ -9,6 +9,7 @@ import triton.language as tl
 from atom.utils.h2d import gather_rows
 
 _WORDS = 1024
+_NUM_WARPS = 8
 _PROGRAM_BYTES = _WORDS * 8
 
 
@@ -201,7 +202,7 @@ class PackedCopy:
                 result.wide,
                 result.pitches,
                 WORDS=_WORDS,
-                num_warps=8,
+                num_warps=_NUM_WARPS,
             )
         return result, None
 
@@ -234,7 +235,11 @@ class PackedCopy:
         grid = (len(self.members), -(-largest // _PROGRAM_BYTES), 1)
         if self.kernel is None:
             self.kernel = self.launch[grid](
-                self.device, self.destinations, self.wide, WORDS=_WORDS, num_warps=8
+                self.device,
+                self.destinations,
+                self.wide,
+                WORDS=_WORDS,
+                num_warps=_NUM_WARPS,
             )
         else:
             # Both argument storages and their layouts are fixed for this
@@ -317,7 +322,7 @@ class PackedCopy:
                 self.wide,
                 self.pitches,
                 WORDS=_WORDS,
-                num_warps=8,
+                num_warps=_NUM_WARPS,
             )
         else:
             # With WORDS, as in `submit`.
