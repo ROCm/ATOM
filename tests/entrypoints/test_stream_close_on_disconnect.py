@@ -20,6 +20,8 @@ import ast
 import asyncio
 from pathlib import Path
 
+import anyio
+import pytest
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -102,6 +104,68 @@ def test_a_hang_up_in_send_closes_the_body():
         return body.closed
 
     assert asyncio.run(run()) is True
+
+
+async def _never(*_):
+    await asyncio.sleep(3600)
+
+
+def test_a_response_cancelled_in_send_closes_the_body():
+    """Not a hang-up: the response's own task is cancelled while it is in
+    ``send``, so ``super().__call__`` raises instead of returning. The body is
+    closed all the same (the ``finally`` of ``__call__``)."""
+    body = Body()
+
+    async def run():
+        in_send = asyncio.Event()
+
+        async def send(message):
+            if message["type"] == "http.response.body" and message.get("body"):
+                in_send.set()
+                await _never()
+
+        response = ClosingStreamingResponse(
+            body.frames(), media_type="text/event-stream"
+        )
+        task = asyncio.ensure_future(response(dict(SCOPE), _never, send))
+        await asyncio.wait_for(in_send.wait(), 10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return body.closed
+
+    assert asyncio.run(run()) is True
+
+
+def test_a_cancelled_scope_does_not_cut_a_cleanup_that_awaits():
+    """The response ends inside a cancelled anyio scope, which cancels every
+    await under it again. The body's ``finally`` awaits (as an abort may), and
+    still runs to its end: closing is shielded."""
+    cleaned = []
+
+    async def frames():
+        try:
+            while True:
+                await asyncio.sleep(0)
+                yield "data: {}\n\n"
+        finally:
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            cleaned.append(True)
+
+    async def run():
+        async def send(message):
+            if message["type"] == "http.response.body" and message.get("body"):
+                await _never()
+
+        response = ClosingStreamingResponse(frames(), media_type="text/event-stream")
+        with anyio.move_on_after(0.05):
+            await response(dict(SCOPE), _never, send)
+        # Read before the loop shuts down: `asyncio.run` finalizes a body
+        # left open on its way out, which would hide a response that did not.
+        return list(cleaned)
+
+    assert asyncio.run(run()) == [True]
 
 
 def test_every_streaming_response_of_the_api_server_closes_its_body():
