@@ -2109,7 +2109,11 @@ class EPLBManager:
         self.decode_arm_tokens = arm_tokens or _NEVER_ARMS
         self.decode_arm_forwards = arm_forwards or _NEVER_ARMS
         self._disarm()
+        # The whole schedule ended (`_stop_rebalancing`) / the target's part
+        # of it (its own ATOM_EPLB_MAX_REBALANCES, or its policy stopped),
+        # while the draft layers may still go on to theirs (`_draft_done`).
         self._rebalancing_stopped = False
+        self._target_stop_reason: str | None = None
         self._gen = self._entrypoint()
         self._rebalance_count = 0
         self._last_balancedness: float | None = None
@@ -2766,6 +2770,7 @@ class EPLBManager:
         self._reset_load_statistics()
         self._gen = self._entrypoint()
         self._rebalance_count, self._rebalancing_stopped = 0, False
+        self._target_stop_reason = None
         if self.draft is not None:
             self.draft.rebalance_count = 0
         self._disarm()
@@ -2970,15 +2975,20 @@ class EPLBManager:
         first_window = max(1, self.rebalance_interval // 4)
         for _ in range(first_window):
             yield
-        while not self._max_rebalances_reached():
+        # The schedule runs until the target and the draft layers (when
+        # included) are both done: a draft point skipped on an empty window
+        # does not count, so the draft can still need points after the
+        # target's last one.
+        while not self._schedule_done():
             yield from self._rebalance()
-            if self._rebalancing_stopped or self._max_rebalances_reached():
+            if self._schedule_done():
                 break
             for _ in range(self.rebalance_interval):
                 yield
         if not self._rebalancing_stopped:
             self._stop_rebalancing(
-                f"ATOM_EPLB_MAX_REBALANCES={self.max_rebalances} reached"
+                self._target_stop_reason
+                or f"ATOM_EPLB_MAX_REBALANCES={self.max_rebalances} reached"
             )
         # Never finish: a caller that still advances the generator idles here.
         while True:
@@ -2987,10 +2997,51 @@ class EPLBManager:
     def _max_rebalances_reached(self) -> bool:
         return 0 < self.max_rebalances <= self._rebalance_count
 
+    def _target_done(self) -> bool:
+        """The target's layers rebalance no more: their own
+        ATOM_EPLB_MAX_REBALANCES count is reached, or their policy stopped."""
+        return (
+            self._rebalancing_stopped
+            or self._target_stop_reason is not None
+            or self._max_rebalances_reached()
+        )
+
     def _draft_rebalances_reached(self) -> bool:
         """ATOM_EPLB_MAX_REBALANCES counted on the draft layers' own
         placements (0: no limit)."""
         return 0 < self.max_rebalances <= self.draft.rebalance_count
+
+    def _draft_done(self) -> bool:
+        """The draft layers (if included) are placed no more: their own
+        ATOM_EPLB_MAX_REBALANCES count is reached. Without a limit they
+        follow the target's schedule and end with it."""
+        if self.draft is None or self._rebalancing_stopped:
+            return True
+        if self.max_rebalances <= 0:
+            return self._target_done()
+        return self._draft_rebalances_reached()
+
+    def _schedule_done(self) -> bool:
+        return self._target_done() and self._draft_done()
+
+    def _stop_target(self, reason: str) -> None:
+        """The target's policy has nothing more to place (``reason``): the
+        whole schedule stops unless the draft layers still need points."""
+        self._target_stop_reason = reason
+        if self._draft_done():
+            self._stop_rebalancing(reason)
+        else:
+            # Its statistics are read no more (stopping again at the end of
+            # the schedule is a no-op).
+            self.policy.stop(self.monitor)
+            logger.info(
+                "EPLB target placement stopped after %d rebalances (%s); the "
+                "draft layers go on to their own limit (%d of %d placements)",
+                self._rebalance_count,
+                reason,
+                self.draft.rebalance_count,
+                self.max_rebalances,
+            )
 
     def _stop_rebalancing(self, reason: str) -> None:
         self._rebalancing_stopped = True
@@ -3016,10 +3067,14 @@ class EPLBManager:
         Every rebalance point places the draft layers too (when included),
         from their own window, before the target's gate, until they have
         been placed ATOM_EPLB_MAX_REBALANCES times themselves: the target's
-        count does not move while its gate skips.
+        count does not move while its gate skips. Once the target is done
+        (its own count reached, or its policy stopped), a point that the
+        draft still needs places the draft only.
         """
         if self.draft is not None and not self._draft_rebalances_reached():
             yield from self.draft.rebalance(self.draft.rebalance_count + 1)
+        if self._target_done():
+            return
         if not self.policy.gated:
             yield from self._execute_rebalance()
             return
@@ -3057,7 +3112,7 @@ class EPLBManager:
         if plan is None:
             return
         if not plan.layer_ids:
-            self._stop_rebalancing(plan.stop_reason)
+            self._stop_target(plan.stop_reason)
             return
         self._rebalance_count += 1
         yield from self._execute_runtime_rebalance(plan)

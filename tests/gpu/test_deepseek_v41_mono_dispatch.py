@@ -239,7 +239,9 @@ def test_eplb_without_redundant_experts_is_served(native):
     config = _atom_config(
         **_DPA,
         eplb_enable=True,
-        eplb_config=SimpleNamespace(num_redundant_experts=0),
+        eplb_config=SimpleNamespace(
+            num_redundant_experts=0, include_draft_layers=False
+        ),
     )
     assert mono_config.config_refusal(config) is None
     assert mono_config.atom_refusal(config) is None

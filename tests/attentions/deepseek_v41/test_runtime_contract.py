@@ -104,17 +104,23 @@ def test_mono_eplb_refusal_is_cpu_tested(monkeypatch):
     assert config_refusal(config) is None
     assert atom_refusal(config) is None
     config.eplb_enable = True
-    config.eplb_config = SimpleNamespace(num_redundant_experts=0)
+    config.eplb_config = SimpleNamespace(
+        num_redundant_experts=0, include_draft_layers=False
+    )
     assert config_refusal(config) is None
     assert atom_refusal(config) is None
     # ATOM's MoE kernel's constraint alone: the shared premises still hold
     for redundant in (1, 8):
-        config.eplb_config = SimpleNamespace(num_redundant_experts=redundant)
+        config.eplb_config = SimpleNamespace(
+            num_redundant_experts=redundant, include_draft_layers=False
+        )
         assert config_refusal(config) is None
         assert atom_refusal(config) == "EPLB with redundant experts"
     # EPLB on decode load: the mono MoE records no expert load, so neither
     # mono path serves (the steps it served would commit empty load)
-    config.eplb_config = SimpleNamespace(num_redundant_experts=0)
+    config.eplb_config = SimpleNamespace(
+        num_redundant_experts=0, include_draft_layers=False
+    )
     monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", "1")
     assert "ATOM_EPLB_DECODE_STATS" in config_refusal(config)
     config.eplb_enable = False

@@ -610,6 +610,102 @@ def test_max_rebalances_counts_the_draft_placements(runtime, monkeypatch):
     assert manager.draft.rebalance_count == 0
 
 
+def _load_target_window(manager, steps=3):
+    """Real passes on the target layers' window (a hot expert 1)."""
+    mon = manager.monitor
+    for _ in range(steps):
+        mon.on_forward_start()
+        for layer_id in TARGET_IDS:
+            mon.record(
+                layer_id=layer_id,
+                topk_physical=torch.tensor([[1, 1, 1, 0, 2, 3]], dtype=torch.int32),
+                num_physical=4,
+            )
+        mon.on_forward_end(False, True, 6)
+
+
+def test_schedule_waits_for_a_draft_skipped_on_an_empty_window(runtime, monkeypatch):
+    """MAX_REBALANCES=1 through the forward scheduler: the target's one
+    rebalance point finds the draft window empty (a draft point skipped is
+    not counted), so the schedule goes on to the next point, which places
+    the draft only, and then stops."""
+    runtime(True)
+    monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", "1")
+    monkeypatch.setenv("ATOM_EPLB_MAX_REBALANCES", "1")
+    manager = eplb.initialize_eplb_runtime(_owner([_draft_layer(i) for i in DRAFT_IDS]))
+    assert manager.armed and manager.rebalance_interval == 4
+
+    def step():
+        manager.on_forward_pass_end(False, None, dp_group_tokens=8)
+
+    def run_until(cond, limit=4 * manager.rebalance_interval):
+        for _ in range(limit):
+            if cond():
+                return
+            step()
+        raise AssertionError("the schedule never got there")
+
+    _load_target_window(manager)
+    assert manager.draft.monitor._filled == 0
+    run_until(lambda: manager.rebalance_count == 1)
+    # The target is done, the draft was skipped: the schedule must not end.
+    assert manager.draft.rebalance_count == 0
+    assert not manager.rebalancing_stopped
+    _load_draft_window(manager)
+    _load_target_window(manager)
+    run_until(lambda: manager.rebalancing_stopped)
+    assert manager.draft.rebalance_count == 1
+    # The target, at its own limit, did not rebalance again.
+    assert manager.rebalance_count == 1
+    # Stopped: further passes neither place nor count anything.
+    for _ in range(3 * manager.rebalance_interval):
+        step()
+    assert (manager.rebalance_count, manager.draft.rebalance_count) == (1, 1)
+
+
+def test_a_stopped_target_policy_leaves_the_draft_its_points(runtime, monkeypatch):
+    """The target's policy stops (nothing more to place) at a point whose
+    draft window is empty: the draft still gets its placement, then the
+    schedule ends with the policy's reason."""
+    runtime(True)
+    monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", "1")
+    monkeypatch.setenv("ATOM_EPLB_MAX_REBALANCES", "1")
+    manager = eplb.initialize_eplb_runtime(_owner([_draft_layer(i) for i in DRAFT_IDS]))
+    plans = []
+
+    def converged():
+        plans.append(1)
+        return types.SimpleNamespace(layer_ids=[], stop_reason="converged")
+
+    monkeypatch.setattr(manager, "_plan", converged)
+    stops = []
+    monkeypatch.setattr(manager.policy, "stop", lambda monitor: stops.append(1))
+    _load_target_window(manager)
+    for _ in range(2 * manager.rebalance_interval):
+        manager.on_forward_pass_end(False, None, dp_group_tokens=8)
+    assert plans == [1] and stops == [1]
+    assert manager.draft.rebalance_count == 0 and not manager.rebalancing_stopped
+    _load_draft_window(manager)
+    for _ in range(2 * manager.rebalance_interval):
+        manager.on_forward_pass_end(False, None, dp_group_tokens=8)
+    # The target's policy was not asked again; the draft was placed once.
+    assert plans == [1]
+    assert manager.draft.rebalance_count == 1 and manager.rebalancing_stopped
+    assert manager.rebalance_count == 0
+
+
+def test_schedule_without_draft_still_stops_at_the_target_limit(runtime, monkeypatch):
+    runtime(False)
+    monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", "1")
+    monkeypatch.setenv("ATOM_EPLB_MAX_REBALANCES", "1")
+    manager = eplb.initialize_eplb_runtime(_owner([_draft_layer(i) for i in DRAFT_IDS]))
+    assert manager.draft is None
+    _load_target_window(manager)
+    for _ in range(2 * manager.rebalance_interval):
+        manager.on_forward_pass_end(False, None, dp_group_tokens=8)
+    assert manager.rebalance_count == 1 and manager.rebalancing_stopped
+
+
 def test_arming_drops_the_draft_window_too(runtime, monkeypatch):
     runtime(True)
     monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", "1")
