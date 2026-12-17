@@ -369,13 +369,14 @@ def _get_qsa_tokens_per_req(forward_batch: Any) -> int:
 
 
 def _resolved_spec_draft_tokens() -> int:
-    """Maximum supported draft width, including every adaptive runtime state."""
-    from sglang.srt.runtime_context import max_speculative_num_draft_tokens
-
+    """Adaptive maximum where available; fixed-width versions use CLI fields."""
     try:
-        return int(max_speculative_num_draft_tokens() or 0)
-    except ValueError:  # Runtime configuration has not been published yet.
+        from sglang.srt.runtime_context import max_speculative_num_draft_tokens
+
+        width = max_speculative_num_draft_tokens()
+    except (ImportError, ValueError):
         return 0
+    return int(width or 0)
 
 
 def _get_qsa_graph_max_tokens_per_req() -> int:
@@ -409,10 +410,11 @@ def _is_speculative_decoding_enabled() -> bool:
     try:
         from sglang.srt.runtime_context import get_spec
 
-        if getattr(get_spec(), "speculative_algorithm", None):
-            return True
-    except Exception:  # noqa: BLE001, S110 - runtime context optional in unit tests
-        pass
+        spec = get_spec()
+    except (ImportError, ValueError):
+        spec = None
+    if spec is not None and getattr(spec, "speculative_algorithm", None):
+        return True
     args = _server_args()
     return (
         bool(getattr(args, "speculative_algorithm", None))
@@ -1529,7 +1531,7 @@ def _pp_spec_stable_rows_enabled() -> bool:
         from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
             pp_spec_stable_rows_enabled,
         )
-    except Exception:  # noqa: BLE001
+    except ImportError:
         return False
     return bool(pp_spec_stable_rows_enabled())
 
@@ -2380,6 +2382,24 @@ def qwen4_exp_metadata_from_forward_batch(
         if ple is None:
             ple = _build_decode_graph_ple_metadata(
                 atom_config, forward_batch, model=model, gdn_metadata=gdn_metadata
+            )
+        elif ple.conv_state_out is not None or ple.ngram_state_out is not None:
+            persistent_conv, persistent_ngram = _ple_spec_scratch(model)
+            if (
+                ple.conv_state_out is not persistent_conv
+                or ple.ngram_state_out is not persistent_ngram
+            ):
+                raise RuntimeError(
+                    "Flash PLE capture cannot reuse eager overflow scratch from "
+                    "warmup; reserve persistent serving capacity before warmup."
+                )
+            bs = int(forward_batch.batch_size)
+            _resolve_ple_verify_scratch(
+                model,
+                _hf_text_config(atom_config),
+                max(_ple_spec_scratch_rows(forward_batch, bs), bs),
+                _get_qsa_tokens_per_req(forward_batch),
+                allow_overflow=False,
             )
         return SimpleNamespace(
             qsa_metadata=_DECODE_GRAPH.last_qsa,

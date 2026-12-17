@@ -59,11 +59,14 @@ PLE committed pools retain fixed n-gram and convolution history widths. Verify
 scratch and QSA graph buffers reserve SGLang's maximum supported draft-token
 width, including adaptive candidates, before capture rather than the initial
 step width. A verify that exceeds an already-bound PLE scratch capacity uses
-separate overflow storage outside capture; capture rejects insufficient rows
-or either history window's trailing capacity without replacing captured storage.
-For adaptive variable-width serving, set `ATOM_ENABLE_REPLAYSSM=0`: the existing
-ReplaySSM ring binds a single verify width and rejects width changes after its
-first allocation. PLE's capacity reservation does not change that restriction.
+separate overflow storage outside capture. Capture rejects insufficient rows,
+either history window's trailing capacity, and cached overflow bindings from
+warmup without replacing captured storage.
+Adaptive variable-width serving is not currently supported by this integration:
+ReplaySSM binds one verify width, and the GDN fallback also requires its dedup
+convolution window's draft dimension to equal the current verify width.
+`ATOM_ENABLE_REPLAYSSM=0` does not remove the fallback restriction. PLE's maximum
+reservation is a storage-safety guarantee, not adaptive-serving support.
 
 A deterministic smoke request:
 

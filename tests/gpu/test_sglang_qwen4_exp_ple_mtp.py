@@ -14,14 +14,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-import pytest
 import torch
-
-if not torch.cuda.is_available():
-    pytest.skip(
-        "exercises the PLE convolution and n-gram kernels; needs a real GPU",
-        allow_module_level=True,
-    )
 
 from atom.model_ops.qwen4_exp.ops.ple import (
     advance_ngram_state,

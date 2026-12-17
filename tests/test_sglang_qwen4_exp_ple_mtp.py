@@ -449,16 +449,28 @@ def test_replayssm_verify_reuses_physical_indices_and_commits_windows(
             )
             scatter(gdn_conv, window, live, steps)
             scatter(gdn_conv, window, physical_track, track_steps)
-            self._update_ple_state_after_mtp_verify(
-                live,
-                steps,
-                physical_track,
-                track_steps,
-                req_pool_indices if stable_rows else None,
-            )
+            if stable_rows:
+                self._update_ple_state_after_mtp_verify(
+                    live, steps, physical_track, track_steps, req_pool_indices
+                )
+            else:
+                self._update_ple_state_after_mtp_verify(
+                    live, steps, physical_track, track_steps
+                )
 
-        def _update_ple_state_after_mtp_verify(self, *args):
-            pass  # Native sidecar pools are empty for the external ATOM model.
+        if stable_rows:
+
+            def _update_ple_state_after_mtp_verify(
+                self, live, steps, track, track_steps, src_indices_raw=None
+            ):
+                return None
+
+        else:
+
+            def _update_ple_state_after_mtp_verify(
+                self, live, steps, track, track_steps
+            ):
+                return None
 
     hybrid_mod.HybridLinearAttnBackend = Hybrid
     monkeypatch.setitem(sys.modules, hybrid_mod.__name__, hybrid_mod)
@@ -1209,3 +1221,120 @@ def test_verify_width_3_to_5_same_eight_rows_preserves_both_windows(
     assert torch.equal(
         model._atom_ple_ngram_state[8:], torch.tensor([105, 106]).expand(8, 2)
     )
+
+
+@pytest.mark.parametrize(
+    "capacity,warmup_width",
+    [(3, 5), (3, 3), (5, 5)],
+    ids=["overflow-warmup", "grow-at-capture", "persistent-capture"],
+)
+def test_cached_entry_capture_owns_scratch_across_repeated_commits(
+    ple_plugin_modules, monkeypatch, cpu_ple_commit, capacity, warmup_width
+):
+    """The forward entry must not bake eager overflow into a replay graph."""
+    bridge = ple_plugin_modules.bridge
+    cfg = _dummy_atom_config()
+    model = torch.nn.Linear(1, 1)
+    monkeypatch.setattr(bridge, "_server_args", lambda: None)
+    monkeypatch.setattr(bridge, "_get_qsa_graph_max_tokens_per_req", lambda: capacity)
+    monkeypatch.setattr(bridge, "_get_cuda_graph_max_bs", lambda: 8)
+    monkeypatch.setattr(bridge, "_resolve_ple_req_pool", lambda fb: None)
+    monkeypatch.setattr(bridge, "_ple_state_pool_slots", lambda fb, idx: 16)
+    monkeypatch.setattr(bridge, "_pp_spec_stable_rows_enabled", lambda: False)
+    monkeypatch.setattr(bridge, "_is_draft_forward", lambda: False)
+    capturing = [False]
+    monkeypatch.setattr(bridge, "_is_capturing", lambda: capturing[0])
+    bridge._ensure_ple_states(model, cfg, 16, for_verify=True, spec_rows=8)
+    persistent = bridge._ple_spec_scratch(model)
+    bridge._DECODE_GRAPH.allocate_once(
+        max_bs=8, max_tokens=40, max_pages=1, device=torch.device("cpu")
+    )
+    # QSA construction is independent; retain its real graph-view writer so
+    # warmup publishes last_qsa without manufacturing cached PLE metadata.
+    monkeypatch.setattr(
+        bridge,
+        "build_qsa_metadata",
+        lambda *args: bridge._DECODE_GRAPH.view_qsa(bs=8, num_tokens=40, max_seq_len=5),
+    )
+    slots = torch.arange(8, 16, dtype=torch.int32)
+    starts = torch.arange(9, dtype=torch.int32) * warmup_width
+    monkeypatch.setattr(
+        bridge, "_linear_static_ple_slots", lambda fb, md: (starts, slots)
+    )
+
+    class VerifyMode:
+        def is_decode_or_idle(self):
+            return False
+
+        def is_target_verify(self):
+            return True
+
+    fb = SimpleNamespace(
+        forward_mode=VerifyMode(),
+        batch_size=8,
+        spec_info=SimpleNamespace(draft_token_num=warmup_width),
+    )
+    positions = torch.arange(40)
+
+    def entry():
+        return bridge.qwen4_exp_metadata_from_forward_batch(
+            cfg, fb, positions, model=model, gdn_metadata=None
+        ).ple_metadata
+
+    warmup = entry()
+    fb.spec_info.draft_token_num = 5
+    starts.copy_(torch.arange(9, dtype=torch.int32) * 5)
+    capturing[0] = True
+    if capacity < 5:
+        with pytest.raises(RuntimeError):
+            entry()
+        capturing[0] = False
+        captured = None
+    else:
+        captured = entry()
+        assert captured is warmup
+        assert captured.conv_state_out is persistent[0]
+        assert captured.ngram_state_out is persistent[1]
+        capturing[0] = False
+
+    for iteration in range(2):
+        metadata = entry() if captured is None else captured
+        metadata.conv_state_out.copy_(
+            torch.arange(14).view(1, 1, 14).expand(8, 16, 14) + iteration * 100
+        )
+        metadata.ngram_state_out.copy_(
+            torch.arange(7).view(1, 7).expand(8, 7) + 100 + iteration * 100
+        )
+        bridge.commit_ple_state_after_mtp_verify(model, slots, torch.full((8,), 4))
+        assert model._atom_ple_conv_spec_state is persistent[0]
+        assert model._atom_ple_ngram_spec_state is persistent[1]
+        assert torch.equal(
+            model._atom_ple_conv_state[8:],
+            torch.arange(5, 14).view(1, 1, 9).expand(8, 16, 9) + iteration * 100,
+        )
+        assert torch.equal(
+            model._atom_ple_ngram_state[8:],
+            torch.tensor([105, 106]).expand(8, 2) + iteration * 100,
+        )
+
+
+def test_fixed_width_cli_reservation_without_adaptive_runtime_api(
+    ple_plugin_modules, monkeypatch
+):
+    """Supported fixed-width SGLang still reserves its configured verify suffix."""
+    bridge = ple_plugin_modules.bridge
+    runtime = ModuleType("sglang.srt.runtime_context")
+    monkeypatch.setitem(sys.modules, runtime.__name__, runtime)
+    monkeypatch.setattr(
+        bridge,
+        "_server_args",
+        lambda: SimpleNamespace(speculative_num_draft_tokens=3),
+    )
+    model = _dummy_model()
+    committed_conv, committed_ngram = bridge._ensure_ple_states(
+        model, _dummy_atom_config(), 16, for_verify=True, spec_rows=8
+    )
+    assert committed_conv.shape == (16, 16, 9)
+    assert committed_ngram.shape == (16, 2)
+    assert model._atom_ple_conv_spec_state.shape == (8, 16, 12)
+    assert model._atom_ple_ngram_spec_state.shape == (8, 5)

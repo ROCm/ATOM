@@ -245,16 +245,21 @@ def install_sglang_replayssm_commit() -> None:
         last_correct_step_indices,
         track_idx,
         steps_to_track,
-        spec_src_idx=None,
+        src_indices_raw=None,
     ):
-        original_ple(
-            self,
-            slot_idx,
-            last_correct_step_indices,
-            track_idx,
-            steps_to_track,
-            spec_src_idx,
-        )
+        if src_indices_raw is None:
+            original_ple(
+                self, slot_idx, last_correct_step_indices, track_idx, steps_to_track
+            )
+        else:
+            original_ple(
+                self,
+                slot_idx,
+                last_correct_step_indices,
+                track_idx,
+                steps_to_track,
+                src_indices_raw,
+            )
         # Native's fallback already resolved physical live/track slots. Reuse
         # its post-scatter hook rather than translating the caller's IDs again.
         _commit_ple_after_verify(
@@ -263,7 +268,7 @@ def install_sglang_replayssm_commit() -> None:
             last_correct_step_indices,
             track_idx,
             steps_to_track,
-            spec_src_idx=spec_src_idx,
+            spec_src_idx=src_indices_raw,
         )
 
     def update_mamba_state_after_mtp_verify(
