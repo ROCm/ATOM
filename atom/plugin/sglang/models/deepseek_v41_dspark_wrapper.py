@@ -209,12 +209,14 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self.atom_config = draft_atom_config
 
         with plugin_runtime_scope(framework="sglang", atom_config=target_atom_config):
+            from atom.model_ops.fused_moe.config import draft_model_build
             from atom.models.deepseek_v41.dspark import DeepseekV41DSpark
 
             # As native's DSparkProposer builds it (`_build_draft_model`);
             # the backbone's side stream is not reachable here, so the draft
             # MoE runs without one.
-            self.model = DeepseekV41DSpark(draft_atom_config)
+            with draft_model_build():
+                self.model = DeepseekV41DSpark(draft_atom_config)
 
         if int(self.model.block_size) != V41_DSPARK_DRAFT_TOKENS:
             raise RuntimeError(
