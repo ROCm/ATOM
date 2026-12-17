@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import nullcontext
+from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
@@ -16,6 +17,7 @@ from atomrl.core import config as core_config
 from atomrl.core.protocol import DataProto
 from atomrl.engine.training import config as training_config
 from atomrl.engine.training.base_engine import EngineRegistry
+from atomrl.trainer.rl_trainer import RLTrainer
 from atomrl.workers import critic_worker
 from atomrl.workers.critic_worker import CriticWorker
 
@@ -156,6 +158,26 @@ def test_init_model_without_value_model_runs_when_allowed(
     worker = CriticWorker(rank=0, world_size=1, config=config)
     worker.init_model()
     assert _LanguageModelEngine.built == ["m"]
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_trainer_passes_allow_log_prob_values_to_the_critic(
+    monkeypatch: pytest.MonkeyPatch, allowed: bool
+) -> None:
+    _registry_without_value_model(monkeypatch)
+    trainer = object.__new__(RLTrainer)
+    trainer.config = SimpleNamespace(
+        critic=core_config.CriticConfig(enabled=True, allow_log_prob_values=allowed),
+        policy=SimpleNamespace(model_name="m", training=SimpleNamespace()),
+    )
+    worker = CriticWorker(rank=0, world_size=1, config=trainer._critic_config_dict())
+    if allowed:
+        worker.init_model()
+        assert _LanguageModelEngine.built == ["m"]
+    else:
+        with pytest.raises(ValueError, match="no value_model engine"):
+            worker.init_model()
+        assert _LanguageModelEngine.built == []
 
 
 @pytest.mark.parametrize("module", [core_config, training_config])
