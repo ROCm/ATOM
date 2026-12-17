@@ -760,6 +760,10 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         """Return whether another save may be emitted this scheduler step."""
         return True
 
+    def _save_held(self, seq) -> bool:
+        """Whether `seq`'s tracked save is held back this step (never, here)."""
+        return False
+
     def _new_load_operation(self, seq) -> LoadOperationId:
         operation = LoadOperationId(seq.id, self._load_nonce)
         self._load_nonce += 1
@@ -1034,6 +1038,8 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
                 self._perf_bump("save_cap_block_steps")
                 break
             seq, saved = entry
+            if self._save_held(seq):
+                continue  # a subclass puts this request's prefix later
             if sid in self._reqs_need_recv or sid in loading_sids:
                 continue  # loading this step; defer its save
             if sid in self._save_inflight:

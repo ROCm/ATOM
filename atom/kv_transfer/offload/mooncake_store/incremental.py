@@ -1,0 +1,524 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""``ATOM_STORE_MODE=incremental``: a prefill server's Store holds what its HBM
+does not.
+
+In ``full`` mode (the default) the scheduler writes every computed chunk through to the Store as
+the prefill runs, so the Store mirrors the HBM prefix cache. In ``incremental`` mode, on the
+Mooncake Store scheduler:
+
+1. **No write-through.** A running request emits no save (`_save_held`). When
+   it finishes, its unsaved prefix ``[saved, frontier)`` becomes a deferred
+   record, and its blocks go back to the pool like any other request's.
+2. **Pre-write from the LRU tail.** At most every `_CHECK_INTERVAL_S`, a record
+   one of whose chunks' blocks reached the coldest ``ATOM_STORE_INCREMENTAL_TAIL_PCT``
+   percent of the free prefix-cache LRU (`BlockPool.coldest_cached_ids`), or
+   was evicted already, goes back into the save tracker as a finished,
+   released request: the late save reacquires the still-resident prefix by
+   hash (`_late_save_source`), and an evicted block truncates it there
+   (``truncated_late_saves``). Leading chunks this scheduler knows are
+   written or being written are skipped. A newer record whose prefix covers
+   an older one (same chain digest at the older's last chunk) drops the older.
+3. **Delete on reuse.** Chunks a request reuses from HBM (at admission, up to
+   the Store hit its lookup found) or loads from the Store (once the load
+   succeeded) are removed from the Store, never those below
+   ``ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS``, and the request's save floor is
+   lowered to the first removed chunk so its own record puts them again once
+   they cool. The removal is one unforced ``remove_many`` per pool on a
+   background worker (`_StoreLookup.remove_chunk_objects`), issued
+   `_REMOVE_DELAY_S` after the reuse: the request's own lookup and load gave
+   those objects a read lease (10 s by master default), which an unforced
+   remove is refused by. Until it is issued a removal can be withdrawn (an
+   admission taken back; a record pre-writing the chunk keeps it instead).
+4. **Ordering.** A per-chunk state map (bounded, oldest forgotten first) owned
+   by the scheduler thread: WRITING (a save in flight), STORED, DELETING. A
+   delete of a WRITING chunk waits for the write's terminal; a pre-write
+   skips STORED / WRITING chunks and waits while a removal of one of its
+   chunks is in flight.
+
+State-checkpoint images, the decode side and the LMCache backends are
+untouched. In ``full`` mode every hook here checks one cached bool and defers to its
+base: no state map, no tail scan, no removal worker.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections import Counter, OrderedDict, deque
+from dataclasses import dataclass
+from typing import Any
+
+from atom.kv_transfer.disaggregation.types import LoadOperationId, SaveOperationId
+from atom.kv_transfer.offload.kv_store.keys import chunk_digest
+from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
+from atom.utils import envs
+
+logger = logging.getLogger("atom")
+
+STORE_MODES = ("full", "incremental")
+
+WRITING = "writing"
+STORED = "stored"
+DELETING = "deleting"
+
+# Chunks the state map remembers; the oldest are forgotten first. A forgotten
+# chunk is "unknown": a pre-write puts it (the worker's put of an existing key
+# moves nothing) and a delete removes it at once.
+_STATE_CAP = 1 << 18
+# Seconds between two scans of the deferred records against the LRU tail.
+_CHECK_INTERVAL_S = 0.5
+# Seconds from a reuse to its removal: past the read lease (10 s by master
+# default) the request's own lookup or load renewal granted.
+_REMOVE_DELAY_S = 11.0
+_STATS_INTERVAL_S = 60.0
+
+
+@dataclass(eq=False)
+class _Deferred:
+    """A finished request's prefix ``[saved, frontier)``, not yet put."""
+
+    seq: Any
+    saved: int
+    frontier: int
+    # (block id, content hash) of each chunk's last block at finish.
+    samples: list
+    end_digest: bytes
+
+
+@dataclass(eq=False)
+class _Removal:
+    due: float
+    sid: str
+    # The admission that asked for it, so a take-back withdraws it; None when
+    # nothing can withdraw it (a finished load, a write that completed).
+    owner: Any
+    digests: list
+
+
+class StoreIncrementalMixin:
+    """The ``ATOM_STORE_MODE=incremental`` hooks of a chunked Store scheduler."""
+
+    _incremental = False
+
+    def _init_store_incremental(self) -> None:
+        mode = envs.ATOM_STORE_MODE
+        if mode not in STORE_MODES:
+            raise ValueError(
+                f"ATOM_STORE_MODE must be one of {'/'.join(STORE_MODES)}, got {mode!r}"
+            )
+        # One cached check every hook makes; the rest exists only when on.
+        self._incremental = mode == "incremental" and bool(self._do_save)
+        if not self._incremental:
+            return
+        tail_pct = float(envs.ATOM_STORE_INCREMENTAL_TAIL_PCT)
+        if not 1.0 <= tail_pct <= 50.0:
+            raise ValueError(
+                f"ATOM_STORE_INCREMENTAL_TAIL_PCT needs 1-50, got {tail_pct:g}"
+            )
+        keep = int(envs.ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS)
+        if keep < 0:
+            raise ValueError(
+                f"ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS needs >= 0, got {keep}"
+            )
+        self._incr_tail = tail_pct / 100.0
+        self._incr_keep_chunks = -(-keep // int(self.chunk_size))
+        self._incr_records: OrderedDict[str, _Deferred] = OrderedDict()
+        self._incr_by_end: dict[bytes, str] = {}
+        self._incr_state: OrderedDict[bytes, str] = OrderedDict()
+        self._incr_writes: dict[SaveOperationId, tuple[list, float]] = {}
+        # digest -> (due, sid, owner) of a delete waiting for a write.
+        self._incr_after_write: dict[bytes, tuple] = {}
+        self._incr_queue: deque[_Removal] = deque()
+        self._incr_queued: dict[bytes, _Removal] = {}
+        # (digests, removed, refused), appended by the removal worker.
+        self._incr_done: deque = deque()
+        # sid -> (seq, load operation, hbm tokens, transfer end tokens).
+        self._incr_loads: dict[str, tuple] = {}
+        self._incr_next_check = 0.0
+        self._incr_next_stats = time.monotonic() + _STATS_INTERVAL_S
+        self.incremental_stats: Counter = Counter()
+        logger.info(
+            "Mooncake Store offload: ATOM_STORE_MODE=incremental: no write-through; "
+            "finished prefixes are put from the coldest %.1f%% of the HBM "
+            "prefix-cache LRU, reused chunks from token %d on are removed",
+            tail_pct,
+            self._incr_keep_chunks * int(self.chunk_size),
+        )
+
+    # -- hooks ---------------------------------------------------------------
+    def _save_held(self, seq) -> bool:
+        return (
+            self._incremental
+            and not getattr(seq, "_incr_finished", False)
+            and self._reacquires_late_source()
+        )
+
+    def build_connector_meta(self):
+        if self._incremental and self._do_save:
+            self._incr_tick(time.monotonic())
+        return super().build_connector_meta()
+
+    def request_finished(self, seq) -> None:
+        if self._incremental:
+            seq._incr_finished = True
+            sid = str(seq.id)
+            load = self._incr_loads.get(sid)
+            if load is not None and load[0] is seq:
+                del self._incr_loads[sid]
+            self._incr_defer(sid, seq)
+        super().request_finished(seq)
+
+    def update_state_after_alloc(self, seq) -> None:
+        super().update_state_after_alloc(seq)
+        if not self._incremental:
+            return
+        sid = str(seq.id)
+        if not self._is_tracked(sid, seq):
+            return
+        # What the Store holds by this request's lookup: the floor the save
+        # tracker started from.
+        held = max(
+            self._lmcache_hit_save_floor(self._load_specs.get(sid)),
+            int(self._hit_save_floors.get(sid, 0)),
+        )
+        chunk = int(self.chunk_size)
+        hbm = self._chunk_floor(int(getattr(seq, "num_cached_tokens", 0)))
+        start, end = self._incr_keep_chunks, min(hbm, held) // chunk
+        if start < end:
+            self._incr_remove(sid, seq, seq, start, end)
+            self._lower_save_floor(sid, seq, start * chunk)
+
+    def cancel_preadmission(self, seq) -> None:
+        if self._incremental:
+            self._incr_withdraw(str(seq.id), seq)
+        super().cancel_preadmission(seq)
+
+    def _build_load_request(self, seq, load_spec, load_operation, transfer_end):
+        request = super()._build_load_request(
+            seq, load_spec, load_operation, transfer_end
+        )
+        if self._incremental:
+            self._incr_loads[str(seq.id)] = (
+                seq,
+                load_operation,
+                int(load_spec.hbm_cached_tokens),
+                int(transfer_end),
+            )
+        return request
+
+    def load_finished(self, req_id) -> bool:
+        if not self._incremental:
+            return super().load_finished(req_id)
+        sid = str(req_id.req_id if isinstance(req_id, LoadOperationId) else req_id)
+        load = self._incr_loads.get(sid)
+        finished = super().load_finished(req_id)
+        if not finished or load is None:
+            return finished
+        seq, operation, hbm, end = load
+        if isinstance(req_id, LoadOperationId) and req_id != operation:
+            return finished
+        del self._incr_loads[sid]
+        chunk = int(self.chunk_size)
+        start = max(self._incr_keep_chunks, hbm // chunk)
+        if start < end // chunk:
+            self._incr_remove(sid, None, seq, start, end // chunk)
+            self._lower_save_floor(sid, seq, start * chunk)
+        return finished
+
+    def load_failed(self, req_id) -> bool:
+        if self._incremental:
+            sid = str(req_id.req_id if isinstance(req_id, LoadOperationId) else req_id)
+            load = self._incr_loads.get(sid)
+            if load is not None and (
+                not isinstance(req_id, LoadOperationId) or load[1] == req_id
+            ):
+                del self._incr_loads[sid]
+        return super().load_failed(req_id)
+
+    def _build_save_request(
+        self, seq, saved, aligned, operation, block_ids, is_last_prefill
+    ):
+        request = super()._build_save_request(
+            seq, saved, aligned, operation, block_ids, is_last_prefill
+        )
+        if self._incremental and request is not None:
+            chunk = int(self.chunk_size)
+            hashes = prompt_chunk_hashes(seq, chunk)
+            digests = [
+                chunk_digest(hashes, index)
+                for index in range(saved // chunk, aligned // chunk)
+            ]
+            for digest in digests:
+                self._incr_set(digest, WRITING)
+            self._incr_writes[operation] = (digests, time.monotonic())
+        return request
+
+    def _store_finished(self, operation, *, succeeded: bool) -> None:
+        super()._store_finished(operation, succeeded=succeeded)
+        if self._incremental:
+            self._incr_write_done(operation, succeeded)
+
+    def abandon_save(self, req_id) -> None:
+        sid = str(req_id.req_id if isinstance(req_id, SaveOperationId) else req_id)
+        operation = self._save_inflight.get(sid)
+        super().abandon_save(req_id)
+        if self._incremental and operation is not None:
+            self._incr_write_done(operation, False)
+
+    # -- deferred records ----------------------------------------------------
+    def _incr_defer(self, sid: str, seq) -> None:
+        """Turn a finished request's unsaved prefix into a deferred record."""
+        entry = self._save_tracker.get(sid)
+        if (
+            entry is None
+            or entry[0] is not seq
+            or sid in self._save_inflight
+            or sid in self._save_retry_blocked
+            or not self._reacquires_late_source()
+        ):
+            return
+        del self._save_tracker[sid]
+        saved = int(entry[1])
+        computed = min(int(seq.num_cached_tokens), int(seq.num_prompt_tokens))
+        frontier = self._chunk_floor(computed)
+        if frontier <= saved:
+            return
+        # Frozen before the block manager zeroes it: the late save's frontier.
+        seq._offload_finished_cached_tokens = computed
+        chunk = int(self.chunk_size)
+        hashes = prompt_chunk_hashes(seq, chunk)
+        chunks = frontier // chunk
+        for index in range(chunks):
+            older = self._incr_by_end.get(chunk_digest(hashes, index))
+            if older is not None and older != sid:
+                self._incr_drop(older)
+                self.incremental_stats["superseded"] += 1
+        self._incr_drop(sid)
+        record = _Deferred(
+            seq=seq,
+            saved=saved,
+            frontier=frontier,
+            samples=self._incr_samples(seq, saved // chunk, chunks),
+            end_digest=chunk_digest(hashes, chunks - 1),
+        )
+        self._incr_records[sid] = record
+        self._incr_by_end[record.end_digest] = sid
+        self.incremental_stats["deferred"] += 1
+
+    def _incr_samples(self, seq, first: int, last: int) -> list:
+        """(block id, hash) of the last block of each chunk ``[first, last)``."""
+        kv = self._block_manager.kv
+        if not hasattr(kv, "coldest_cached_ids"):
+            return []
+        per_block = int(self.virtual_block_size)
+        chunk = int(self.chunk_size)
+        table = list(seq.block_table)
+        samples = []
+        for index in range(first, last):
+            position = ((index + 1) * chunk) // per_block - 1
+            if 0 <= position < len(table):
+                block_id = int(table[position])
+                samples.append((block_id, kv.block(block_id).hash))
+        return samples
+
+    def _incr_drop(self, sid: str) -> None:
+        record = self._incr_records.pop(sid, None)
+        if record is not None and self._incr_by_end.get(record.end_digest) == sid:
+            del self._incr_by_end[record.end_digest]
+
+    def _incr_ready(self, record: _Deferred, tail) -> bool:
+        if tail is None or not record.samples:
+            return True
+        kv = self._block_manager.kv
+        return any(
+            kv.block(block_id).hash != block_hash or block_id in tail
+            for block_id, block_hash in record.samples
+        )
+
+    def _incr_promote(self, sid: str, record: _Deferred) -> None:
+        """Put the record back into the save tracker as a finished request."""
+        seq = record.seq
+        chunk = int(self.chunk_size)
+        hashes = prompt_chunk_hashes(seq, chunk)
+        state = self._incr_state
+        start, end = record.saved // chunk, record.frontier // chunk
+        digests = [chunk_digest(hashes, index) for index in range(start, end)]
+        if any(
+            state.get(digest) == DELETING and digest not in self._incr_queued
+            for digest in digests
+        ):
+            return  # a removal is in flight: put after it, next scan
+        for digest in digests:
+            if digest in self._incr_queued:
+                # Still in the Store: keep it rather than remove and re-put.
+                del self._incr_queued[digest]
+                self._incr_set(digest, STORED)
+                self.incremental_stats["removals_withdrawn"] += 1
+        while start < end and state.get(chunk_digest(hashes, start)) in (
+            WRITING,
+            STORED,
+        ):
+            start += 1
+        self._incr_drop(sid)
+        if start >= end:
+            self.incremental_stats["prewrite_skipped"] += 1
+            return
+        if sid in self._save_tracker:
+            self.incremental_stats["prewrite_dropped"] += 1
+            return
+        seq._offload_finished = True
+        seq._offload_released = True
+        self._save_tracker[sid] = [seq, start * chunk]
+        self.incremental_stats["prewrites"] += 1
+
+    # -- removals ------------------------------------------------------------
+    def _incr_set(self, digest: bytes, value: str) -> None:
+        state = self._incr_state
+        state[digest] = value
+        state.move_to_end(digest)
+        while len(state) > _STATE_CAP:
+            state.popitem(last=False)
+
+    def _incr_remove(self, sid: str, owner, seq, start: int, end: int) -> None:
+        """Queue the removal of `seq`'s chunks ``[start, end)``."""
+        hashes = prompt_chunk_hashes(seq, int(self.chunk_size))
+        due = time.monotonic() + _REMOVE_DELAY_S
+        batch = []
+        for index in range(start, end):
+            digest = chunk_digest(hashes, index)
+            current = self._incr_state.get(digest)
+            if current == WRITING:
+                self._incr_after_write[digest] = (due, sid, owner)
+                self.incremental_stats["removals_after_write"] += 1
+            elif current != DELETING:
+                self._incr_set(digest, DELETING)
+                batch.append(digest)
+        if batch:
+            removal = _Removal(due=due, sid=sid, owner=owner, digests=batch)
+            self._incr_queue.append(removal)
+            for digest in batch:
+                self._incr_queued[digest] = removal
+
+    def _incr_withdraw(self, sid: str, owner) -> None:
+        """Withdraw the removals an admission taken back asked for."""
+        for removal in self._incr_queue:
+            if removal.sid != sid or removal.owner is not owner:
+                continue
+            for digest in removal.digests:
+                if self._incr_queued.get(digest) is removal:
+                    del self._incr_queued[digest]
+                    self._incr_state.pop(digest, None)
+        for digest, (_due, waiting_sid, waiting_owner) in list(
+            self._incr_after_write.items()
+        ):
+            if waiting_sid == sid and waiting_owner is owner:
+                del self._incr_after_write[digest]
+
+    def _incr_write_done(self, operation, succeeded: bool) -> None:
+        write = self._incr_writes.pop(operation, None)
+        if write is None:
+            return
+        now = time.monotonic()
+        waiting: dict = {}
+        for digest in write[0]:
+            if self._incr_state.get(digest) == WRITING:
+                if succeeded:
+                    self._incr_set(digest, STORED)
+                else:
+                    self._incr_state.pop(digest, None)
+            after = self._incr_after_write.pop(digest, None)
+            if after is not None:
+                due, sid, owner = after
+                waiting.setdefault((sid, id(owner)), (max(due, now), sid, owner, []))[
+                    3
+                ].append(digest)
+        for due, sid, owner, digests in waiting.values():
+            batch = [d for d in digests if self._incr_state.get(d) != DELETING]
+            for digest in batch:
+                self._incr_set(digest, DELETING)
+            if batch:
+                removal = _Removal(due=due, sid=sid, owner=owner, digests=batch)
+                self._incr_queue.append(removal)
+                for digest in batch:
+                    self._incr_queued[digest] = removal
+
+    def _incr_removed(self, digests, removed: int, refused: int) -> None:
+        """The removal worker's report; only appends, the scheduler drains."""
+        self._incr_done.append((digests, removed, refused))
+
+    def _incr_issue(self, now: float) -> None:
+        queue = self._incr_queue
+        while queue and queue[0].due <= now:
+            removal = queue.popleft()
+            digests = [
+                d for d in removal.digests if self._incr_queued.get(d) is removal
+            ]
+            for digest in digests:
+                del self._incr_queued[digest]
+            if not digests:
+                continue
+            if self._store_lookup.remove_chunk_objects(digests, self._incr_removed):
+                self.incremental_stats["removals_issued"] += 1
+            else:
+                self.incremental_stats["removals_skipped"] += 1
+                for digest in digests:
+                    if self._incr_state.get(digest) == DELETING:
+                        self._incr_state.pop(digest)
+
+    def _incr_drain(self) -> None:
+        done = self._incr_done
+        while done:
+            digests, removed, refused = done.popleft()
+            self.incremental_stats["objects_removed"] += removed
+            self.incremental_stats["objects_refused"] += refused
+            for digest in digests:
+                if (
+                    self._incr_state.get(digest) == DELETING
+                    and digest not in self._incr_queued
+                ):
+                    self._incr_state.pop(digest)
+
+    # -- the step ------------------------------------------------------------
+    def _incr_tick(self, now: float) -> None:
+        self._incr_drain()
+        self._incr_issue(now)
+        if now < self._incr_next_check:
+            return
+        self._incr_next_check = now + _CHECK_INTERVAL_S
+        # A write whose terminal never came (a reclaimed lease) stops holding
+        # its chunks WRITING once the engine would have abandoned it.
+        timeout = float(self.save_abandon_timeout_s())
+        if timeout > 0:
+            for operation, (_digests, at) in list(self._incr_writes.items()):
+                if now - at > timeout:
+                    self._incr_write_done(operation, False)
+        if self._incr_records:
+            kv = self._block_manager.kv
+            coldest = getattr(kv, "coldest_cached_ids", None)
+            tail = coldest(self._incr_tail) if coldest is not None else None
+            for sid, record in list(self._incr_records.items()):
+                if self._incr_ready(record, tail):
+                    self._incr_promote(sid, record)
+        if now >= self._incr_next_stats:
+            self._incr_next_stats = now + _STATS_INTERVAL_S
+            logger.info(
+                "[OFFLOAD-INCREMENTAL] records=%d writing=%d queued_removals=%d %s "
+                "truncated_late_saves=%d",
+                len(self._incr_records),
+                len(self._incr_writes),
+                len(self._incr_queue),
+                " ".join(f"{k}={v}" for k, v in sorted(self.incremental_stats.items())),
+                int(getattr(self, "total_truncated_late_saves", 0)),
+            )
+
+
+__all__ = [
+    "DELETING",
+    "STORED",
+    "STORE_MODES",
+    "WRITING",
+    "StoreIncrementalMixin",
+]

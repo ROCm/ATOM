@@ -1,0 +1,518 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""ATOM_STORE_MODE (full / incremental) on the Mooncake Store scheduler, on CPU.
+
+A real `BlockManager` with prefix caching supplies the HBM LRU and the late
+save's reacquisition; the Store clients of the scheduler's lookup are fakes
+that record every call and the thread it ran on.
+"""
+
+from __future__ import annotations
+
+import array
+import threading
+import time
+
+import pytest
+from conftest import MockConfig
+from test_mooncake_store_offload import (  # noqa: F401  # fixtures
+    BLOCK,
+    CHUNK,
+    _config,
+    _store,
+    aiter_arch,
+)
+from test_mooncake_store_offload import cluster as _offload_cluster  # noqa: F401
+
+from atom.kv_transfer.disaggregation.types import SaveOperationId
+from atom.kv_transfer.offload.kv_store.keys import chunk_digest
+from atom.kv_transfer.offload.mooncake_store import incremental as incremental_mod
+from atom.kv_transfer.offload.mooncake_store import keys
+from atom.kv_transfer.offload.mooncake_store import scheduler as scheduler_mod
+from atom.kv_transfer.offload.mooncake_store.scheduler import (
+    MooncakeStoreOffloadScheduler,
+    prompt_chunk_hashes,
+)
+from atom.model_engine.block_manager import BlockManager
+from atom.model_engine.block_pool import BlockPool
+from atom.model_engine.sequence import Sequence
+from atom.sampling_params import SamplingParams
+
+# Every test runs against the fake Mooncake cluster.
+pytestmark = pytest.mark.usefixtures("_offload_cluster")
+
+
+class FakeClient:
+    """One pool's Store client: what it holds, every call and its thread."""
+
+    def __init__(self):
+        self.objects: set[str] = set()
+        self.removed: list[list[str]] = []
+        self.threads: list[threading.Thread] = []
+        self.event = threading.Event()
+
+    def exists(self, asked):
+        return [int(key in self.objects) for key in asked]
+
+    probe = exists
+
+    def remove_many(self, keys_, *, force=False):
+        assert not force
+        self.threads.append(threading.current_thread())
+        self.removed.append(list(keys_))
+        codes = [0 if key in self.objects else -704 for key in keys_]
+        self.objects.difference_update(keys_)
+        self.event.set()
+        return codes
+
+
+@pytest.fixture
+def incremental_env(monkeypatch):
+    monkeypatch.setenv("ATOM_STORE_MODE", "incremental")
+    monkeypatch.setenv("ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS", "0")
+    monkeypatch.setattr(incremental_mod, "_CHECK_INTERVAL_S", 0.0)
+    monkeypatch.setattr(incremental_mod, "_REMOVE_DELAY_S", 0.0)
+
+
+def _scheduler(blocks=64, world=1):
+    scheduler = MooncakeStoreOffloadScheduler(_config(pp=world))
+    manager = BlockManager(
+        MockConfig(
+            num_kvcache_blocks=blocks,
+            kv_cache_block_size=BLOCK,
+            enable_prefix_caching=True,
+        )
+    )
+    scheduler.bind_block_manager(manager)
+    clients = []
+    for pool in scheduler._store_lookup._pools:
+        pool.client = FakeClient()
+        clients.append(pool.client)
+    return scheduler, manager, clients
+
+
+def _computed(manager, tokens, *, req_id=None):
+    """A request whose prompt `tokens` is allocated, computed and hashed."""
+    kwargs = {} if req_id is None else {"id": req_id}
+    seq = Sequence(list(tokens), BLOCK, sampling_params=SamplingParams(), **kwargs)
+    assert manager.allocate(seq, manager.can_allocate(seq))
+    manager.hash_blocks(seq, len(tokens), start_tokens=0)
+    return seq
+
+
+def _finish(scheduler, manager, seq):
+    """What the engine does for a finished request: report it, then free."""
+    seq.num_cached_tokens = seq.num_prompt_tokens
+    scheduler.request_finished(seq)
+    assert not scheduler.should_defer_free(seq)
+    manager.deallocate(seq)
+
+
+def _saves(meta):
+    return [r for r in meta.requests if r.save_operation is not None]
+
+
+def _keys(scheduler, seq, first, last, world=1):
+    hashes = prompt_chunk_hashes(seq, CHUNK)
+    namespace = scheduler._namespace
+    return [
+        key
+        for rank in range(world)
+        for key in keys.chunk_keys(namespace, rank, world, hashes, first, last)
+    ]
+
+
+def _wait(client, count=1):
+    deadline = time.monotonic() + 5
+    while len(client.removed) < count and time.monotonic() < deadline:
+        client.event.wait(0.05)
+    assert len(client.removed) >= count
+
+
+def _recycle(manager, tokens):
+    """Another request reuses `tokens`' blocks and frees them: they turn hot."""
+    other = Sequence(list(tokens), BLOCK, sampling_params=SamplingParams())
+    assert manager.allocate(other, manager.can_allocate(other))
+    manager.deallocate(other)
+
+
+# --- BlockPool ---------------------------------------------------------------
+
+
+def test_coldest_cached_ids_is_the_eviction_order_head():
+    pool = BlockPool(10)
+    for block_id in range(10):
+        pool.allocate(block_id)
+        pool.publish(block_id, 100 + block_id, array.array("i", [block_id]))
+    for block_id in (3, 1, 4, 0, 5):
+        pool.free(block_id)
+    assert pool.coldest_cached_ids(0.4) == {3, 1}
+    assert pool.coldest_cached_ids(1.0) == {3, 1, 4, 0, 5}
+    assert pool.coldest_cached_ids(0.0) == set()
+    pool.claim(3)  # a hit takes it off the free list: skipped
+    assert pool.coldest_cached_ids(0.4) == {1, 4}
+
+
+# --- no write-through ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", [None, "full", " FULL "])
+def test_full_mode_writes_through_during_prefill(monkeypatch, mode):
+    if mode is None:
+        monkeypatch.delenv("ATOM_STORE_MODE", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_STORE_MODE", mode)
+    scheduler, manager, _ = _scheduler()
+    assert scheduler._incremental is False
+    seq = _computed(manager, range(32))
+    scheduler.update_state_after_alloc(seq)
+    seq.num_cached_tokens = 16
+    [save] = _saves(scheduler.build_connector_meta())
+    assert save.save_spec.skip_leading_tokens == 0
+    assert len(save.chunk_hashes) == 2 * keys.DIGEST_BYTES
+    # And a finished request keeps the base's tracker (its final save).
+    scheduler.connector_completion(_store(save.save_operation))
+    seq.num_cached_tokens = 32
+    scheduler.request_finished(seq)
+    assert str(seq.id) in scheduler._save_tracker
+    assert not hasattr(scheduler, "_incr_records")
+
+
+def test_full_mode_adds_no_thread_state_tail_scan_or_removal(monkeypatch):
+    """`full`: the hooks check one bool; nothing else exists or runs, even with
+    the incremental parameters set (they are read only in incremental mode)."""
+    monkeypatch.setenv("ATOM_STORE_MODE", "full")
+    monkeypatch.setenv("ATOM_STORE_INCREMENTAL_TAIL_PCT", "not a number")
+    monkeypatch.setenv("ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS", "-1")
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("full mode must not call this")
+
+    monkeypatch.setattr(BlockPool, "coldest_cached_ids", forbidden)
+    monkeypatch.setattr(incremental_mod.StoreIncrementalMixin, "_incr_tick", forbidden)
+    monkeypatch.setattr(scheduler_mod, "DaemonExecutor", forbidden)
+    threads_before = set(threading.enumerate())
+    scheduler, manager, [client] = _scheduler()
+    client.remove_many = forbidden
+    scheduler._min_load_tokens = 0
+    # A prefill with an HBM hit, a Store load and a finish: every hook runs.
+    seq = _computed(manager, range(48))
+    sid = str(seq.id)
+    scheduler._hit_save_floors[sid] = 40
+    seq.num_cached_tokens = 40
+    scheduler.update_state_after_alloc(seq)
+    seq.num_cached_tokens = 48
+    [save] = _saves(scheduler.build_connector_meta())
+    scheduler.connector_completion(_store(save.save_operation))
+    loaded = Sequence(list(range(100, 148)), BLOCK, sampling_params=SamplingParams())
+    scheduler._answer_from_tier_hit(loaded, str(loaded.id), 40)
+    assert manager.allocate(loaded, manager.can_allocate(loaded))
+    scheduler.update_state_after_alloc(loaded)
+    [load] = [r for r in scheduler.build_connector_meta().requests if r.load_spec]
+    assert scheduler.load_finished(load.load_operation)
+    seq.num_cached_tokens = 48
+    scheduler.request_finished(seq)
+    scheduler.build_connector_meta()
+    assert scheduler._incremental is False
+    assert scheduler._store_lookup._incremental_executor is None
+    assert not [
+        name
+        for name in vars(scheduler)
+        if name.startswith("_incr_") or name == "incremental_stats"
+    ]
+    assert not [
+        t
+        for t in set(threading.enumerate()) - threads_before
+        if "incremental" in t.name
+    ]
+
+
+@pytest.mark.parametrize(
+    "env, match",
+    [
+        (
+            {"ATOM_STORE_MODE": "dedup"},
+            "ATOM_STORE_MODE must be one of full/incremental",
+        ),
+        ({"ATOM_STORE_MODE": "1"}, "ATOM_STORE_MODE must be one of"),
+        (
+            {"ATOM_STORE_MODE": "incremental", "ATOM_STORE_INCREMENTAL_TAIL_PCT": "0"},
+            "ATOM_STORE_INCREMENTAL_TAIL_PCT needs 1-50",
+        ),
+        (
+            {"ATOM_STORE_MODE": "incremental", "ATOM_STORE_INCREMENTAL_TAIL_PCT": "51"},
+            "ATOM_STORE_INCREMENTAL_TAIL_PCT needs 1-50",
+        ),
+        (
+            {
+                "ATOM_STORE_MODE": "incremental",
+                "ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS": "-1",
+            },
+            "ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS needs >= 0",
+        ),
+    ],
+)
+def test_bad_settings_are_refused_at_init(monkeypatch, env, match):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=match):
+        MooncakeStoreOffloadScheduler(_config())
+
+
+def test_incremental_defaults(monkeypatch):
+    monkeypatch.setenv("ATOM_STORE_MODE", "incremental")
+    monkeypatch.delenv("ATOM_STORE_INCREMENTAL_TAIL_PCT", raising=False)
+    monkeypatch.delenv("ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS", raising=False)
+    scheduler = MooncakeStoreOffloadScheduler(_config())
+    assert scheduler._incremental is True
+    assert scheduler._incr_tail == 0.15
+    assert scheduler._incr_keep_chunks * CHUNK == 32768
+    # A decode-only (load) server is unaffected.
+    assert MooncakeStoreOffloadScheduler(_config("kv_consumer"))._incremental is False
+
+
+def test_no_save_during_prefill_and_a_finished_prefix_is_deferred(incremental_env):
+    scheduler, manager, _ = _scheduler()
+    seq = _computed(manager, range(32))
+    scheduler.update_state_after_alloc(seq)
+    seq.num_cached_tokens = 32
+    assert _saves(scheduler.build_connector_meta()) == []
+    _finish(scheduler, manager, seq)
+    sid = str(seq.id)
+    assert sid not in scheduler._save_tracker
+    assert scheduler._incr_records[sid].frontier == 32
+    assert not scheduler.has_pending_work()
+
+
+# --- pre-write from the tail ----------------------------------------------------
+
+
+def test_record_is_put_only_once_its_blocks_reach_the_tail(incremental_env):
+    scheduler, manager, _ = _scheduler(blocks=64)
+    filler = list(range(1000, 1048))  # 12 blocks, freed first: the coldest
+    _finish_plain = _computed(manager, filler)
+    manager.deallocate(_finish_plain)
+    seq = _computed(manager, range(16))
+    scheduler.update_state_after_alloc(seq)
+    _finish(scheduler, manager, seq)
+    # 16 cached blocks, tail 15% = 3 blocks, all filler.
+    assert _saves(scheduler.build_connector_meta()) == []
+    assert str(seq.id) in scheduler._incr_records
+    _recycle(manager, filler)  # the filler turns hot; the record is coldest now
+    [save] = _saves(scheduler.build_connector_meta())
+    assert save.save_spec.skip_leading_tokens == 0
+    assert save.chunk_hashes == prompt_chunk_hashes(seq, CHUNK)
+    assert str(seq.id) not in scheduler._incr_records
+    hashes = prompt_chunk_hashes(seq, CHUNK)
+    assert scheduler._incr_state[chunk_digest(hashes, 1)] == incremental_mod.WRITING
+    scheduler.connector_completion(_store(save.save_operation))
+    assert scheduler._incr_state[chunk_digest(hashes, 1)] == incremental_mod.STORED
+    assert str(seq.id) not in scheduler._save_tracker
+
+
+def test_newer_request_covering_an_older_record_supersedes_it(incremental_env):
+    scheduler, manager, _ = _scheduler()
+    older = _computed(manager, range(16))
+    scheduler.update_state_after_alloc(older)
+    _finish(scheduler, manager, older)
+    newer = _computed(manager, range(32))  # the next turn: same prefix
+    scheduler.update_state_after_alloc(newer)
+    _finish(scheduler, manager, newer)
+    assert list(scheduler._incr_records) == [str(newer.id)]
+    assert scheduler.incremental_stats["superseded"] == 1
+    # A request on another prefix supersedes nothing.
+    other = _computed(manager, range(500, 516))
+    scheduler.update_state_after_alloc(other)
+    _finish(scheduler, manager, other)
+    assert set(scheduler._incr_records) == {str(newer.id), str(other.id)}
+
+
+def test_chunks_already_stored_are_skipped(incremental_env, monkeypatch):
+    monkeypatch.setenv("ATOM_STORE_INCREMENTAL_TAIL_PCT", "50")
+    scheduler, manager, _ = _scheduler()
+    seq = _computed(manager, range(32))
+    hashes = prompt_chunk_hashes(seq, CHUNK)
+    for index in (0, 1):
+        scheduler._incr_set(chunk_digest(hashes, index), incremental_mod.STORED)
+    scheduler.update_state_after_alloc(seq)
+    _finish(scheduler, manager, seq)
+    [save] = _saves(scheduler.build_connector_meta())
+    assert save.save_spec.skip_leading_tokens == 16
+    # All of it known: nothing is put (a fresh pool, the record alone in it).
+    scheduler, manager, _ = _scheduler()
+    again = _computed(manager, range(100, 116))
+    for index in (0, 1):
+        scheduler._incr_set(
+            chunk_digest(prompt_chunk_hashes(again, CHUNK), index),
+            incremental_mod.WRITING,
+        )
+    scheduler.update_state_after_alloc(again)
+    _finish(scheduler, manager, again)
+    assert _saves(scheduler.build_connector_meta()) == []
+    assert scheduler.incremental_stats["prewrite_skipped"] == 1
+    assert str(again.id) not in scheduler._incr_records
+
+
+def test_a_block_evicted_before_the_prewrite_truncates_it(incremental_env):
+    scheduler, manager, _ = _scheduler()
+    filler = _computed(manager, range(1000, 1048))
+    manager.deallocate(filler)
+    seq = _computed(manager, range(32))
+    table = list(seq.block_table)
+    scheduler.update_state_after_alloc(seq)
+    _finish(scheduler, manager, seq)
+    _recycle(manager, range(1000, 1048))
+    manager.kv.allocate(table[5])  # chunk 2's last block is overwritten
+    [save] = _saves(scheduler.build_connector_meta())
+    assert save.chunk_hashes == prompt_chunk_hashes(seq, CHUNK)[: 2 * 16]
+    assert scheduler.get_statistics()["truncated_late_saves"] == 1
+
+
+# --- delete on reuse ----------------------------------------------------------
+
+
+def test_hbm_hit_removes_its_chunks_off_the_scheduler_thread(
+    incremental_env, monkeypatch
+):
+    monkeypatch.setenv("ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS", "16")
+    scheduler, manager, [client] = _scheduler(world=2)
+    seq = _computed(manager, range(48))
+    sid = str(seq.id)
+    client.objects.update(_keys(scheduler, seq, 0, 5, world=2))
+    scheduler._hit_save_floors[sid] = 40  # the Store holds 5 chunks
+    seq.num_cached_tokens = 40  # and HBM covers them
+    scheduler.update_state_after_alloc(seq)
+    # The save floor drops to the first removed chunk: its record puts them.
+    assert scheduler._save_tracker[sid][1] == 16
+    assert client.removed == []  # queued, issued by the next step
+    scheduler.build_connector_meta()
+    _wait(client)
+    [removed] = client.removed
+    assert sorted(removed) == sorted(_keys(scheduler, seq, 2, 5, world=2))
+    assert client.threads[0] is not threading.main_thread()
+    # Never the chunks below the kept prefix.
+    assert set(_keys(scheduler, seq, 0, 2, world=2)) <= client.objects
+    deadline = time.monotonic() + 5
+    while not scheduler._incr_done and time.monotonic() < deadline:
+        time.sleep(0.01)
+    scheduler.build_connector_meta()
+    assert scheduler.incremental_stats["objects_removed"] == 6
+    assert chunk_digest(prompt_chunk_hashes(seq, CHUNK), 2) not in (
+        scheduler._incr_state
+    )
+
+
+def test_hit_inside_the_kept_prefix_removes_nothing(incremental_env, monkeypatch):
+    monkeypatch.setenv("ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS", "40")
+    scheduler, manager, [client] = _scheduler()
+    seq = _computed(manager, range(48))
+    scheduler._hit_save_floors[str(seq.id)] = 40
+    seq.num_cached_tokens = 40
+    scheduler.update_state_after_alloc(seq)
+    scheduler.build_connector_meta()
+    assert scheduler._incr_queue == type(scheduler._incr_queue)()
+    assert client.removed == []
+    assert scheduler._save_tracker[str(seq.id)][1] == 40
+
+
+def test_a_taken_back_admission_withdraws_its_removal(incremental_env):
+    scheduler, manager, [client] = _scheduler()
+    seq = _computed(manager, range(48))
+    scheduler._hit_save_floors[str(seq.id)] = 40
+    seq.num_cached_tokens = 40
+    scheduler.update_state_after_alloc(seq)
+    scheduler.cancel_preadmission(seq)
+    scheduler.build_connector_meta()
+    assert client.removed == []
+    assert scheduler.incremental_stats["removals_issued"] == 0
+
+
+def test_a_completed_store_load_removes_what_it_loaded(incremental_env, monkeypatch):
+    monkeypatch.setenv("ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS", "16")
+    scheduler, manager, [client] = _scheduler()
+    scheduler._min_load_tokens = 0
+    seq = Sequence(list(range(48)), BLOCK, sampling_params=SamplingParams())
+    sid = str(seq.id)
+    client.objects.update(_keys(scheduler, seq, 0, 5))
+    assert scheduler._answer_from_tier_hit(seq, sid, 40) == (40, True)
+    assert manager.allocate(seq, manager.can_allocate(seq))
+    scheduler.update_state_after_alloc(seq)
+    [load] = [r for r in scheduler.build_connector_meta().requests if r.load_spec]
+    scheduler.build_connector_meta()
+    assert client.removed == []  # not while the load runs
+    assert scheduler.load_finished(load.load_operation)
+    assert scheduler._save_tracker[sid][1] == 16
+    scheduler.build_connector_meta()
+    _wait(client)
+    assert sorted(client.removed[0]) == sorted(_keys(scheduler, seq, 2, 5))
+
+
+def test_a_failed_store_load_removes_nothing(incremental_env):
+    scheduler, manager, [client] = _scheduler()
+    scheduler._min_load_tokens = 0
+    seq = Sequence(list(range(48)), BLOCK, sampling_params=SamplingParams())
+    sid = str(seq.id)
+    scheduler._answer_from_tier_hit(seq, sid, 40)
+    assert manager.allocate(seq, manager.can_allocate(seq))
+    scheduler.update_state_after_alloc(seq)
+    [load] = [r for r in scheduler.build_connector_meta().requests if r.load_spec]
+    assert scheduler.load_failed(load.load_operation)
+    scheduler.build_connector_meta()
+    assert client.removed == []
+    assert sid not in scheduler._incr_loads
+
+
+def test_a_delete_of_a_writing_chunk_waits_for_its_write(incremental_env, monkeypatch):
+    monkeypatch.setenv("ATOM_STORE_INCREMENTAL_TAIL_PCT", "50")
+    scheduler, manager, [client] = _scheduler()
+    seq = _computed(manager, range(16))
+    scheduler.update_state_after_alloc(seq)
+    _finish(scheduler, manager, seq)
+    [save] = _saves(scheduler.build_connector_meta())
+    # The next turn hits the same prefix in HBM while the put runs.
+    turn = _computed(manager, range(24))
+    scheduler._hit_save_floors[str(turn.id)] = 16
+    turn.num_cached_tokens = 16
+    scheduler.update_state_after_alloc(turn)
+    scheduler.build_connector_meta()
+    assert client.removed == []
+    assert scheduler.incremental_stats["removals_after_write"] == 2
+    scheduler.connector_completion(_store(save.save_operation))
+    scheduler.build_connector_meta()
+    _wait(client)
+    assert sorted(client.removed[0]) == sorted(_keys(scheduler, seq, 0, 2))
+
+
+def test_a_prewrite_keeps_a_chunk_whose_removal_is_still_queued(
+    incremental_env, monkeypatch
+):
+    monkeypatch.setenv("ATOM_STORE_INCREMENTAL_TAIL_PCT", "50")
+    monkeypatch.setattr(incremental_mod, "_REMOVE_DELAY_S", 60.0)
+    scheduler, manager, _ = _scheduler()
+    seq = _computed(manager, range(16))
+    scheduler._hit_save_floors[str(seq.id)] = 16
+    seq.num_cached_tokens = 16
+    scheduler.update_state_after_alloc(seq)  # removal of chunks 0-1 queued
+    _finish(scheduler, manager, seq)
+    # Cold at once: the queued removal is withdrawn, the chunks stay stored.
+    assert _saves(scheduler.build_connector_meta()) == []
+    assert scheduler.incremental_stats["removals_withdrawn"] == 2
+    assert scheduler.incremental_stats["prewrite_skipped"] == 1
+    hashes = prompt_chunk_hashes(seq, CHUNK)
+    assert scheduler._incr_state[chunk_digest(hashes, 0)] == incremental_mod.STORED
+
+
+def test_abandoned_save_releases_its_writing_chunks(incremental_env, monkeypatch):
+    monkeypatch.setenv("ATOM_STORE_INCREMENTAL_TAIL_PCT", "50")
+    scheduler, manager, _ = _scheduler()
+    seq = _computed(manager, range(16))
+    scheduler.update_state_after_alloc(seq)
+    _finish(scheduler, manager, seq)
+    [save] = _saves(scheduler.build_connector_meta())
+    assert isinstance(save.save_operation, SaveOperationId)
+    scheduler.abandon_save(save.save_operation)
+    assert scheduler._incr_writes == {}
+    hashes = prompt_chunk_hashes(seq, CHUNK)
+    assert chunk_digest(hashes, 0) not in scheduler._incr_state

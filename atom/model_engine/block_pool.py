@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import array
+import math
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass
@@ -201,6 +202,25 @@ class BlockPool(KVBlockPool):
                 if block_id in self._free and self.blocks[block_id].hash != -1:
                     return released
         return None
+
+    def coldest_cached_ids(self, fraction: float) -> set[int]:
+        """The coldest `fraction` of the free blocks still reachable by hash.
+
+        In `_take_free` order (cached, then protected), so these are what the
+        allocations past the vacant blocks evict first. Stale entries are
+        skipped; they count toward the size the fraction is taken of.
+        """
+        want = math.ceil((len(self._cached) + len(self._protected)) * fraction)
+        tail: set[int] = set()
+        if want <= 0:
+            return tail
+        for container in (self._cached, self._protected):
+            for block_id in container:
+                if block_id in self._free and self.blocks[block_id].hash != -1:
+                    tail.add(block_id)
+                    if len(tail) >= want:
+                        return tail
+        return tail
 
     def eviction_stats(self) -> dict[str, int]:
         """Content this pool destroyed, and the headroom it has left.

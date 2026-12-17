@@ -44,6 +44,7 @@ from atom.kv_transfer.offload.mooncake_store.config import (
     parse_mooncake_store_config,
     store_draft_window,
 )
+from atom.kv_transfer.offload.mooncake_store.incremental import StoreIncrementalMixin
 from atom.kv_transfer.offload.mooncake_store.keys import (
     DIGEST_BYTES,
     STORE_TAINT_KEY,
@@ -84,6 +85,8 @@ _COEVICT_HOLE_GRACE_S = 5.0
 _COEVICT_HOLES_CAP = 4096
 # Orphan removals queued at once on the removal worker; more are skipped.
 _COEVICT_QUEUE_LIMIT = 64
+# ATOM_STORE_MODE=incremental: per-request removals queued at once on its worker.
+_INCREMENTAL_QUEUE_LIMIT = 1024
 
 
 def require_monotonic_clock_id() -> str:
@@ -190,6 +193,9 @@ class _StoreLookup(StoreLookupBase):
         self._holes: OrderedDict[str, float] = OrderedDict()
         self._probe_warned = False
         self._next_coevict_warning_at = 0.0
+        # ATOM_STORE_MODE=incremental (`remove_chunk_objects`): its own worker, opened on
+        # the first removal.
+        self._incremental_executor: DaemonExecutor | None = None
         # Orphan objects removed, refused or failed, and skipped (queue full).
         self.orphan_removed = 0
         self.orphan_remove_failed = 0
@@ -375,7 +381,9 @@ class _StoreLookup(StoreLookupBase):
             # draft objects in [d0, hit).
             lease_keys = (
                 self._rank_keys(hashes, 0, hit_chunks)
-                + self._draft_keys(hashes, range(draft.start, max(draft.start, hit_chunks)))
+                + self._draft_keys(
+                    hashes, range(draft.start, max(draft.start, hit_chunks))
+                )
                 + image_keys
             )
             leased = self._ask(lease_keys) if lease_keys else []
@@ -513,6 +521,56 @@ class _StoreLookup(StoreLookupBase):
             message,
         )
 
+    # -- ATOM_STORE_MODE=incremental ----------------------------------------
+    def remove_chunk_objects(self, digests: list[bytes], done: Any) -> bool:
+        """Queue the removal of every rank's (and draft rank's) object of the
+        chunks ``digests`` name, from every pool; False when the queue is full.
+
+        One ``remove_many`` per pool on a background worker, unforced (an
+        object under a read lease stays). A pool that lacks a key answers
+        OBJECT_NOT_FOUND, which is no failure. ``done`` is called on the worker
+        with ``(digests, removed, refused)``: objects some pool removed, and
+        keys a pool refused or every pool failed on.
+        """
+        joined = b"".join(digests)
+        chunks = range(len(digests))
+        keys = self._keys_by_rank(
+            self._namespace, range(self._world), joined, chunks
+        ) + self._draft_keys(joined, chunks)
+        with self._coevict_lock:
+            if self._incremental_executor is None:
+                self._incremental_executor = DaemonExecutor(
+                    "mooncake-store-incremental", limit=_INCREMENTAL_QUEUE_LIMIT
+                )
+            executor = self._incremental_executor
+        return executor.submit(self._remove_everywhere, keys, digests, done) is not None
+
+    def _remove_everywhere(self, keys: list[str], digests: list[bytes], done) -> None:
+        removed = refused = 0
+        for pool in self._pools:
+            client = pool.client
+            if client is None or pool.tainted:
+                continue
+            try:
+                codes = client.remove_many(keys, force=False)
+            except Exception as exc:  # noqa: BLE001  # best effort
+                logger.debug(
+                    "Mooncake Store offload: incremental removal of %d keys from %s "
+                    "raised %r; ignored",
+                    len(keys),
+                    pool.pool.master,
+                    exc,
+                )
+                refused += len(keys)
+                continue
+            removed += sum(1 for code in codes if code == 0)
+            refused += sum(
+                1
+                for code in codes
+                if code != 0 and code != store_client.OBJECT_NOT_FOUND
+            )
+        done(digests, removed, refused)
+
     def _count_lookup(self, stranded: int) -> None:
         logged_at = self._next_stats_at
         super()._count_lookup(stranded)
@@ -581,6 +639,8 @@ class _StoreLookup(StoreLookupBase):
                 pool.executor.shutdown()
         if self._coevict_executor is not None:
             self._coevict_executor.shutdown()
+        if self._incremental_executor is not None:
+            self._incremental_executor.shutdown()
 
     def _ask(self, keys: list[str]) -> list[int | None] | None:
         """Per key: 1 if a pool holds it, 0 if a pool answered and none holds
@@ -748,7 +808,7 @@ class _StoreLookup(StoreLookupBase):
         logger.warning("Mooncake Store offload: " + message, *args, exc_info=exc_info)
 
 
-class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
+class MooncakeStoreOffloadScheduler(StoreIncrementalMixin, KVStoreOffloadScheduler):
     """Chunked offload scheduling with the Mooncake Store as the tier."""
 
     LABEL = "Mooncake Store offload"
@@ -811,6 +871,9 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         self.lowers_hbm_hit_to_chunk = KVConnectorFactory.lowers_hbm_hit_to_chunk(
             "mooncake_store"
         )
+        # ATOM_STORE_MODE (`incremental.StoreIncrementalMixin`); validated here,
+        # inert in `full` mode.
+        self._init_store_incremental()
 
     def offer_lookups(self, seqs):
         # Called on arrival after tokenization, before admission/prefill.

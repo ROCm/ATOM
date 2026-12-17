@@ -1859,6 +1859,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Opt-in (default off). Mooncake Store only: lookups lease no chunk past
     # the hit, and remove the rank objects past a hit some rank truncated.
     "ATOM_STORE_COEVICT_ORPHANS": lambda: _flag_env("ATOM_STORE_COEVICT_ORPHANS"),
+    # Mooncake Store only, saving (prefill) side: `full` (default) writes every
+    # computed chunk through to the Store as the prefill runs; `incremental`
+    # puts a finished request's prefix only once its blocks reach the coldest
+    # ATOM_STORE_INCREMENTAL_TAIL_PCT percent (1-50) of the HBM prefix-cache LRU,
+    # and removes from the Store the chunks a request reuses from HBM or loads,
+    # except those below ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS. Any other
+    # value is refused at connector init; the two below are read only then.
+    "ATOM_STORE_MODE": lambda: os.getenv("ATOM_STORE_MODE", "").strip().lower()
+    or "full",
+    "ATOM_STORE_INCREMENTAL_TAIL_PCT": lambda: _finite_float_env(
+        "ATOM_STORE_INCREMENTAL_TAIL_PCT", 15.0, allow_zero=True
+    ),
+    "ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS": lambda: _int_env(
+        "ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS", 32768
+    ),
     # Running-plus-queued save bound. None means unset: the connector then
     # derives max(2, 2 * OFFLOAD_COPY_WORKERS) and the scheduler's state tier
     # uses 2. A kv_connector_extra_config "max_pending_saves" takes precedence.
