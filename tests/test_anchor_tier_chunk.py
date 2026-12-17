@@ -239,7 +239,7 @@ def test_no_floor_on_a_tier_that_stores_no_state_image(monkeypatch, caplog, mult
     )
 
     page_only = types.SimpleNamespace(
-        is_offload=True, make_block_pool=lambda *a, **k: None
+        is_offload=True, saves_state_images=False, make_block_pool=lambda *a, **k: None
     )
     stub = page_only
     if multi:
@@ -247,7 +247,9 @@ def test_no_floor_on_a_tier_that_stores_no_state_image(monkeypatch, caplog, mult
             is_offload=True, make_block_pool=page_only.make_block_pool
         )
         stub.saves_state_images = MultiConnectorScheduler.saves_state_images.fget(
-            types.SimpleNamespace(_connectors=[types.SimpleNamespace(), page_only])
+            types.SimpleNamespace(
+                _connectors=[types.SimpleNamespace(saves_state_images=False), page_only]
+            )
         )
     monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: stub)
     monkeypatch.setenv("ATOM_SCHED_ANCHOR_TIER_CHUNK", "1")
@@ -263,7 +265,10 @@ def test_a_multi_connector_saves_images_if_a_sub_does():
         MultiConnectorScheduler,
     )
 
-    subs = [types.SimpleNamespace(), types.SimpleNamespace(saves_state_images=True)]
+    subs = [
+        types.SimpleNamespace(saves_state_images=False),
+        types.SimpleNamespace(saves_state_images=True),
+    ]
     fget = MultiConnectorScheduler.saves_state_images.fget
     assert fget(types.SimpleNamespace(_connectors=subs)) is True
     assert fget(types.SimpleNamespace(_connectors=subs[:1])) is False

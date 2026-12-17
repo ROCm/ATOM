@@ -1638,3 +1638,15 @@ def test_the_shell_says_whether_its_tier_saves_state_images(monkeypatch, replay,
         monkeypatch, adapter=_ReachAdapter(32), state_replay_tokens=replay
     )
     assert connector.saves_state_images is saves
+
+
+@pytest.mark.parametrize("replay, chunk", [(0, 8), (_REPLAY, 0)])
+def test_the_floor_engages_through_the_real_shell(monkeypatch, replay, chunk):
+    """`ATOM_SCHED_ANCHOR_TIER_CHUNK` through the real LMCache MP shell: the
+    gate is read after `bind_block_manager` makes the native scheduler, so a
+    tier that saves images gets its chunk and a PAGE-only one keeps none."""
+    monkeypatch.setenv("ATOM_SCHED_ANCHOR_TIER_CHUNK", "1")
+    engine, _, _ = engine_scheduler(
+        monkeypatch, adapter=_ReachAdapter(32), state_replay_tokens=replay
+    )
+    assert engine.block_manager._anchor_chunk_tokens == chunk

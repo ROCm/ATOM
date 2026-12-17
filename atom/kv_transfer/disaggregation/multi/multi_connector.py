@@ -500,7 +500,7 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
     def saves_state_images(self) -> bool:
         """Whether a sub saves state images on its tier's grid (read by the
         scheduler's anchor floor, after `bind_block_manager`)."""
-        return any(getattr(c, "saves_state_images", False) for c in self._connectors)
+        return any(c.saves_state_images for c in self._connectors)
 
     def bind_block_manager(self, block_manager: Any) -> None:
         """Bind native checkpoint owners before any request can be admitted."""
