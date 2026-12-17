@@ -54,6 +54,17 @@ def verify_cli_framework(framework: str) -> None:
         from vllm.entrypoints.common.cli_args import FrontendArgs, make_arg_parser
 
         assert callable(FrontendArgs.add_cli_args) and callable(make_arg_parser)
+    else:
+        # train.py parses and validates SGLang's server arguments even with
+        # no SGLang engine running.
+        importlib.import_module(f"{framework}.utils.arguments")
+        sglang_args = importlib.import_module(
+            f"{framework}.backends.sglang_utils.arguments"
+        )
+        parser = sglang_args.add_sglang_arguments(argparse.ArgumentParser())
+        dests = {action.dest for action in parser._actions}
+        if framework == "miles":
+            assert "sglang_attn_dp_size" in dests, "sglang too old for miles"
     hooks = importlib.import_module(f"atomrl.plugin.{framework}.hooks")
     lifecycle = importlib.import_module(f"atomrl.plugin.{framework}.lifecycle")
 
