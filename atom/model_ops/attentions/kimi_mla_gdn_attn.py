@@ -165,7 +165,8 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         )
 
     def _kda_route(self, gdn_metadata) -> str:
-        """This step's `GDNAttentionMetadata.kda_route`. A state fork reads one
+        """This step's KDA prefill route (`kimi_k3.model._kda_route`), set on
+        its GDN metadata by `finish_prefill`. A state fork reads one
         slot and writes another, and interior checkpoints the builder could
         not cut need the heads' final states: both keep main's path."""
         if not self._kda_off_main or gdn_metadata.has_state_fork:
@@ -179,6 +180,8 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         super().finish_prefill(batch, attn_metadata, running_bs, running_tokens)
         md = attn_metadata.gdn_metadata
         if md is not None:
+            # Kimi's own attribute: the shared GDN metadata declares no field
+            # for it, and the model reads it with main's as the default.
             md.kda_route = self._kda_route(md)
 
     def _module_kinds(self, module) -> tuple:

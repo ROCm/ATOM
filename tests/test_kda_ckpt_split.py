@@ -12,6 +12,7 @@ that on a stand-in recurrence the split leaves the outputs, final states and
 checkpoints (both halves, at the same positions) the head path leaves.
 """
 
+import dataclasses
 import sys
 from types import SimpleNamespace
 
@@ -305,6 +306,17 @@ def test_no_split_is_planned_off_kimis_paths(
     got, _ = call_builder(k3, [(0, 7, 1024, 0, 10)], batch, monkeypatch, off_main)
     assert ("kda_split" in got) == split
     assert "kda_tokens" in got
+
+
+def test_the_route_is_kimis_own_attribute_with_mains_as_default(k3):
+    """The shared GDN metadata declares no route (the plugins' builders set
+    none); the model reads Kimi's attribute with main's route as the default."""
+    gdn = sys.modules["atom.model_ops.attentions.gdn_attn"]
+    assert "kda_route" not in {
+        f.name for f in dataclasses.fields(gdn.GDNAttentionMetadata)
+    }
+    assert k3.model._kda_route(SimpleNamespace()) == "main"
+    assert k3.model._kda_route(SimpleNamespace(kda_route="split")) == "split"
 
 
 @pytest.mark.parametrize(
