@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797500316822,
+  "lastUpdate": 1797539089198,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -7352,6 +7352,46 @@ window.BENCHMARK_DATA = {
             "value": 0.8954,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/49981454613 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612161521 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1569 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Hexiang Wang",
+            "username": "whx-sjtu",
+            "email": "56632993+whx-sjtu@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "b6912e150ef30b60038d8e1307565494bc2458df",
+          "message": "[Kimi-K3.1] Fused KDA decode: two waves, launched lean past the first (#4365)\n\nKimi-K3.1's fused KDA decode/verify kernel now also serves a second wave of programs, launched lean (two programs a CU), from 1.65 programs a CU up to two waves: 36-42 padded requests at TP8 (was up to 21). 22-35 keep `main`'s split path. Under CUDA graphs the padded bucket decides, and ATOM's default capture sizes at TP8 put no bucket in 36-42. So only launches with a BF16 `f_b_proj` and capture sizes in 36-42 (every-integer, as in the sweep), or eager steps of 36-42, change path (Kimi refuses `--enable-tbo`); no recipe in the repo does (the agentic Kimi recipes quantize `f_b_proj` to FP8, which never takes the fused kernel).\n\nBatch sweep, decode step PR vs `main` (8x MI355X, TP8, 3 paired rounds): 40 requests −1.12% (3/3 rounds), 36 −0.78% (2/3; GPU kernel time −0.88%, 3/3), 32 −0.58% (2/3, kernel time equal), 28 +0.63% and 24 +0.80% (3/3). So the second wave starts at 36 (1.65 programs a CU); 24-32 keep `main`'s path.\n\n- **Two waves**, in the measured setup below: past one wave `main` runs the split path (f_a copy, f_b_proj GEMM, conv update, recurrence). A third wave (43 requests at TP8) is not admitted: it lost to the split path.\n- **Floor** (`fused_kda_lean_from = 1.65` programs a CU): a step past one wave and below the floor keeps the split path, from the sweep above.\n- **Measured setup only** (`fused_kda_lean_measured = (12, 256, 16, 6, torch.float32)`): the second wave is admitted at 12 local heads on a 256-CU gfx950 (TP8; measured on MI355X), with the default 16-record ReplaySSM cache, a K5 verify window (6 rows) and the default fp32 KDA state pool. Any other TP, CU count, record cache, verify width or pool dtype keeps one wave; GLM sets the setup to `None`.\n- **Lean launch past one wave** (`LEAN`, `waves_per_eu=2`): the default launch takes 301 VGPRs (+45 AGPRs), one program a CU, so a second wave ran in two rounds. Lean compiles to 234 VGPRs at the default 16-record cache (no spill; 64 records spill; no other length compiled): the checkpoint load and replay GEMM move after phase 3's stores, and each token's output and u record are stored as the loop applies it. The default launch's ISA is unchanged.\n- **Numerics:** 36-42 padded requests now take the fused kernel, whose outputs match the split path to 1 BF16 ulp on at most 2e-4 of the elements (conv state bit-equal), as at 1-21 requests today. Hence the GSM8K pair below.\n- GLM-5 Next's KDA keeps one wave (`fused_kda_lean_measured = None`, unmeasured past it). No env switch.\n\n## Review focus\n- The second wave is gated to the one measured setup (TP8 on a 256-CU gfx950, 16 records, K5, fp32 pool); other setups keep `main`'s one wave until measured.\n\n<details><summary>Evidence</summary>\n\n- Sweep setup: 8x MI355X, Kimi-K3.1 TP8 / DCP8, mono on, K5 drafter, 128K context, `--max-num-seqs 42`, every-integer capture sizes; stepbench ladder 40 / 36 / 32 / 28 / 24, ABBAAB, 3 rounds per arm.\n- GSM8K 5-shot, full set, same capture sizes at 42 sequences max (so 22-42 took the fused kernel, a superset of the gated 36-42): `main` 0.9689 / PR 0.9636 strict, 37 discordant (22 / 15); flexible 0.9689 / 0.9651, 35 discordant (20 / 15).\n- Lean vs default, bit for bit: GPU test `test_lean_launch_is_bit_identical` (3 scenes) passes; Triton interpreter on CPU, 7 scenes (K5 flush, fork + padded slot, conv PAD, zero-length, decode flush, decode fork, T7), every output and buffer equal. No PR-only GPU test failure vs `main`.\n- CPU: `tests/models/test_kimi_k3_kda_decode_fused.py` pins the two-wave bound, the TP8 floor at 36 / 42, lean only past one program a CU, the second wave only in the measured setup (heads, CUs, records, verify rows, pool dtype), and GLM's one wave with no lean range logged.\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+          "timestamp": "2026-12-17T16:10:08Z",
+          "url": "https://github.com/ROCm/ATOM/commit/b6912e150ef30b60038d8e1307565494bc2458df"
+        },
+        "date": 1797539088102,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9469,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50097306007 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612171501 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9447 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8908,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50097306007 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612171501 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1774 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.8908,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50097306007 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612171501 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1736 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
