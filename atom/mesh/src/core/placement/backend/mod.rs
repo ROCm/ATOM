@@ -94,6 +94,13 @@ pub trait BackendAdapter: Send + Sync {
     fn inject_encode_output(&self, _body: &mut Value, _params: Value) -> Result<(), AdapterError> {
         Ok(())
     }
+
+    /// The global DP rank the prefill leg must run on, sent to vLLM as
+    /// `X-data-parallel-rank`, when the KV transfer depends on it (MoRI-IO
+    /// WRITE with prefill DP>1). `None` leaves the choice to the worker.
+    fn prefill_dp_rank(&self, _ctx: &PairCtx) -> Option<usize> {
+        None
+    }
 }
 
 /// P's `kv_transfer_params`; a missing or null one is
