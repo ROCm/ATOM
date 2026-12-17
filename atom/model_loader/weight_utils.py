@@ -138,15 +138,22 @@ def safetensors_header(path: str | Path) -> tuple[int, dict[str, Any]]:
 
 
 def safetensors_file_names(directory: str | Path) -> list[str]:
-    """The names of the ``*.safetensors`` entries of `directory`, in directory
-    order. Raises `OSError` where the directory cannot be listed.
+    """The names of the shards in `directory`, in directory order: its
+    ``*.safetensors`` entries, less the hidden ones (a copy made on macOS
+    leaves an AppleDouble ``._<shard>`` beside each shard, which is no
+    safetensors file). Raises `OSError` where the directory cannot be listed.
 
     Not a glob: `glob.glob` and `Path.glob` both answer a listing that failed
     (an I/O error on a network mount) with no entry, `glob.glob` also with
     the entries it read before the failure, and a checkpoint that lists no
-    shard is one with nothing to load."""
+    shard is one with nothing to load. `glob.glob` also takes a ``[``, ``?``
+    or ``*`` in the directory's own name for a pattern."""
     with os.scandir(directory) as entries:
-        return [entry.name for entry in entries if entry.name.endswith(".safetensors")]
+        return [
+            entry.name
+            for entry in entries
+            if entry.name.endswith(".safetensors") and not entry.name.startswith(".")
+        ]
 
 
 class SafetensorsShards:

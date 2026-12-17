@@ -10,7 +10,10 @@ once). `glob.glob` and `Path.glob` answer such a listing with no file, so the
 rank it happens to reads no shard, loads nothing and raises nothing; for a
 drafter's checkpoint the server then rejects every draft for as long as it
 runs. The readers below list through `weight_utils.safetensors_file_names`,
-which raises.
+which raises, and the probes that ask a checkpoint one question before the
+model is built (which dtype, how many stages) pass that error on rather than
+answer "no": the rank it happens to would build other parameters than its
+peers.
 """
 
 import contextlib
@@ -21,6 +24,7 @@ from unittest import mock
 
 import pytest
 import torch
+from aiter_stub import atom_without_aiter
 from safetensors.torch import save_file
 
 from atom.model_loader import weight_iterator, weight_utils
@@ -104,13 +108,109 @@ def test_a_listing_that_fails_raises(checkpoint, reader, num_entries_read):
     assert raised.value.errno == errno.EIO
 
 
-def test_the_loader_reads_the_shards_and_no_hidden_file(checkpoint):
-    """What `glob("*.safetensors")` gave the loader: a copy made on macOS
-    leaves an AppleDouble ``._<shard>`` beside each shard."""
-    hidden = "._" + SHARDS[0]
-    for other in (hidden, "config.json", "model.safetensors.index.json.bak"):
+def _has_tensor_suffix(directory):
+    from atom.models.utils import ckpt_has_tensor_suffix
+
+    return ckpt_has_tensor_suffix(directory, "weight_scale")
+
+
+def _shared_expert_count(directory):
+    from atom.models.utils import ckpt_shared_expert_count
+
+    return ckpt_shared_expert_count(directory)
+
+
+def _v4_routed_expert_dtype(directory):
+    from atom.models.deepseek_v4_expert_dtype import probe_v4_routed_expert_dtype
+
+    return probe_v4_routed_expert_dtype(directory)
+
+
+def _dspark_stage_count(directory):
+    from atom.models.deepseek_v4_dspark import _count_dspark_stages
+
+    return _count_dspark_stages(directory, default=0)
+
+
+def _v4_wo_a_is_bf16(directory):
+    with atom_without_aiter() as load:
+        return load("atom.models.deepseek_v4")._wo_a_is_bf16_on_disk(directory)
+
+
+def _qwen4_exp_mtp_weights_quantized(directory):
+    with atom_without_aiter() as load:
+        return load("atom.models.qwen4_exp_mtp")._mtp_weights_quantized(directory)
+
+
+# Each with the answer it gives the fixture's checkpoint, which holds none of
+# the tensors it looks for.
+PROBES = {
+    "tensor suffix": (_has_tensor_suffix, False),
+    "shared expert count": (_shared_expert_count, 0),
+    "V4 routed expert dtype": (_v4_routed_expert_dtype, None),
+    "DSpark stage count": (_dspark_stage_count, 0),
+    "V4 wo_a dtype": (_v4_wo_a_is_bf16, False),
+    "Qwen4Exp MTP quantized": (_qwen4_exp_mtp_weights_quantized, True),
+}
+
+
+@pytest.mark.parametrize("probe, answer", PROBES.values(), ids=PROBES.keys())
+@pytest.mark.parametrize("num_entries_read", [None, 0, 1])
+def test_a_probe_does_not_answer_a_listing_that_fails(
+    checkpoint, probe, answer, num_entries_read
+):
+    assert probe(checkpoint) == answer
+    with (
+        listing_fails(checkpoint, num_entries_read),
+        pytest.raises(OSError) as raised,
+    ):
+        probe(checkpoint)
+    assert raised.value.errno == errno.EIO
+
+
+@pytest.mark.parametrize("num_entries_read", [None, 0, 1])
+def test_an_encoder_directory_that_cannot_be_listed_raises(tmp_path, num_entries_read):
+    """`<model>/encoding/` holds the model's own message encoder: taking a
+    failed listing for a model without one renders every prompt with the
+    Jinja template instead."""
+    from atom.entrypoints.openai.chat_encoders import _load_encoder_from_dir
+
+    encoding = tmp_path / "encoding"
+    encoding.mkdir()
+    (encoding / "encoding_dsv4.py").write_text(
+        "def encode_messages(messages, **kwargs):\n    return ''\n"
+    )
+    assert _load_encoder_from_dir(str(tmp_path)).name == "encoding_dsv4"
+    with (
+        listing_fails(str(encoding), num_entries_read),
+        pytest.raises(OSError) as raised,
+    ):
+        _load_encoder_from_dir(str(tmp_path))
+    assert raised.value.errno == errno.EIO
+
+
+def test_a_hidden_file_is_no_shard(checkpoint):
+    """A copy made on macOS leaves an AppleDouble ``._<shard>`` beside each
+    shard: no safetensors file, and no reader takes it for one."""
+    for other in ("._" + SHARDS[0], "config.json", "model.safetensors.index.json.bak"):
         (Path(checkpoint) / other).write_bytes(b"")
-    names = weight_utils.safetensors_file_names(checkpoint)
-    assert sorted(names) == [hidden, *SHARDS]
+    assert sorted(weight_utils.safetensors_file_names(checkpoint)) == list(SHARDS)
     files = weight_iterator._weight_files(checkpoint)
     assert sorted(files) == [os.path.join(checkpoint, shard) for shard in SHARDS]
+    assert set(weight_utils.safetensors_weight_map(checkpoint).values()) == set(SHARDS)
+    assert weight_utils.unquantized_layer_keys(checkpoint) == {"layers.0", "layers.1"}
+
+
+def test_a_directory_named_like_a_pattern_is_listed(tmp_path):
+    """`glob(os.path.join(directory, "*.safetensors"))` read the brackets of
+    ``model[v1]`` as a character class and listed no shard."""
+    directory = tmp_path / "model[v1]"
+    directory.mkdir()
+    save_file({"layers.0.weight": torch.zeros(2)}, directory / SHARDS[0])
+    assert weight_iterator._weight_files(str(directory)) == [
+        os.path.join(str(directory), SHARDS[0])
+    ]
+    names = [
+        name for name, _ in weight_iterator.safetensors_weights_iterator(str(directory))
+    ]
+    assert names == ["layers.0.weight"]

@@ -10,7 +10,6 @@ that the request handler calls — it transparently routes to the custom encoder
 when one was found, or to ``tokenizer.apply_chat_template`` otherwise.
 """
 
-import glob
 import importlib.util
 import json
 import logging
@@ -36,14 +35,22 @@ def _load_encoder_from_dir(model_path: str) -> MessageEncoderAdapter | None:
 
     Returns ``None`` when the directory or matching file is absent (model uses
     the standard Jinja path). Returns ``None`` and warns on ambiguity (multiple
-    matches) or load failures.
+    matches) or load failures. Raises `OSError` where the directory is there
+    and cannot be listed: a failed listing is not a model without an encoder,
+    and taking it for one renders every prompt with the Jinja template.
 
     """
     enc_dir = os.path.join(model_path, "encoding")
     if not os.path.isdir(enc_dir):
         return None
 
-    candidates = sorted(glob.glob(os.path.join(enc_dir, "encoding_*.py")))
+    # Not a glob, which answers a listing that failed with no file.
+    with os.scandir(enc_dir) as entries:
+        candidates = sorted(
+            entry.path
+            for entry in entries
+            if entry.name.startswith("encoding_") and entry.name.endswith(".py")
+        )
     standalone = os.path.join(enc_dir, "encoding.py")
     if os.path.isfile(standalone):
         candidates.append(standalone)

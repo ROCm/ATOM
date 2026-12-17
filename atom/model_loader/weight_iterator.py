@@ -299,11 +299,7 @@ def _weight_files(model_name_or_path: str) -> list[str]:
         )
     )
     return filter_duplicate_safetensors_files(
-        [
-            os.path.join(path, name)
-            for name in safetensors_file_names(path)
-            if not name.startswith(".")  # a hidden file is not a shard
-        ],
+        [os.path.join(path, name) for name in safetensors_file_names(path)],
         path,
         SAFE_WEIGHTS_INDEX_NAME,
     )

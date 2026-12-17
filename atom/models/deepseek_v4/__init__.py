@@ -585,7 +585,14 @@ def _wo_a_is_bf16_on_disk(model_path):
     # answering "no" there would build FP8+scale params for a BF16 wo_a.
     try:
         wmap = safetensors_weight_map(model_path)
-    except Exception:  # noqa: BLE001 -- a probe: an unreadable checkpoint means "no"
+    except FileNotFoundError:
+        return False  # no checkpoint there
+    except OSError:
+        # There, and it failed to read (an I/O error on a network mount): not
+        # "no". The rank it happens to would build FP8+scale params beside its
+        # peers' BF16, so the error is the caller's.
+        raise
+    except Exception:  # noqa: BLE001 -- a probe: a malformed checkpoint means "no"
         return False
     probe = "layers.0.attn.wo_a.weight"
     if probe not in wmap:
