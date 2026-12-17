@@ -519,7 +519,7 @@ ARG INSTALL_MOONCAKE_STORE=1
 # MOONCAKE_REPO=https://github.com/kvcache-ai/Mooncake.git
 # MOONCAKE_COMMIT=206d6340a8b578f44519ccef90bdbfe8483d0231.
 ARG MOONCAKE_REPO="https://github.com/georgelin0825/Mooncake.git"
-ARG MOONCAKE_COMMIT="a24dd2ea4ec609c7525b38a920d4cb6d96e6556a"
+ARG MOONCAKE_COMMIT="9db615f12237c915cb28a4d2fb8ff71621e1eb2a"
 # nanobind for Mooncake's Python bindings. An older nanobind already in the venv
 # (2.10) is found first and fails the build, so this one is installed explicitly.
 ARG MOONCAKE_NANOBIND_VERSION="2.13.*"
