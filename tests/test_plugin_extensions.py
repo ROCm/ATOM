@@ -5,6 +5,8 @@
 """`ATOM_EXTENSIONS` in vLLM, SGLang, and RTP-LLM plugin mode (runs in CPU CI)."""
 
 import hashlib
+import importlib.abc
+import importlib.machinery
 import os
 import sys
 import types
@@ -507,32 +509,34 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
 
 
 def _stub_sglang_modules(monkeypatch):
-    """Install minimal sglang module stubs so SGLang model wrappers import on CPU CI."""
+    """Install a temporary MetaPathFinder for ``sglang.*`` so SGLang model
+    wrappers import cleanly on CPU CI without leaking stubs after the test."""
 
     def _stub_getattr(attr):
         if attr.startswith("__") and attr.endswith("__"):
             raise AttributeError(attr)
         return type(attr, (), {})
 
-    for name in (
-        "sglang",
-        "sglang.srt",
-        "sglang.srt.layers",
-        "sglang.srt.layers.logits_processor",
-        "sglang.srt.layers.quantization",
-        "sglang.srt.layers.quantization.base_config",
-        "sglang.srt.model_executor",
-        "sglang.srt.model_executor.forward_batch_info",
-        "sglang.srt.models",
-        "sglang.srt.models.kimi_k25",
-        "sglang.srt.models.qwen3_5",
-        "sglang.srt.runtime_context",
-        "sglang.srt.utils",
-    ):
-        mod = types.ModuleType(name)
-        mod.__path__ = []
-        mod.__getattr__ = _stub_getattr
-        monkeypatch.setitem(sys.modules, name, mod)
+    class _SglangStubLoader(importlib.abc.Loader):
+        def create_module(self, spec):
+            mod = types.ModuleType(spec.name)
+            mod.__path__ = []
+            mod.__getattr__ = _stub_getattr
+            monkeypatch.setitem(sys.modules, spec.name, mod)
+            return mod
+
+        def exec_module(self, module):
+            pass
+
+    class _SglangStubFinder(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname, path, target=None):
+            if fullname == "sglang" or fullname.startswith("sglang."):
+                return importlib.machinery.ModuleSpec(
+                    fullname, _SglangStubLoader(), is_package=True
+                )
+            return None
+
+    monkeypatch.setattr(sys, "meta_path", [_SglangStubFinder(), *sys.meta_path])
 
 
 def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
