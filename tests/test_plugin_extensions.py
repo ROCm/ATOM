@@ -60,10 +60,15 @@ def _register_fake_installer(monkeypatch, arch: str, fn):
 def _stub_loader(monkeypatch, recorded_loads):
     loader_mod = types.ModuleType("atom.model_loader.loader")
 
+    class _FakeWeightsMapper:
+        def __init__(self, *args, **kwargs):
+            pass
+
     def fake_load(*, model, config, **kwargs):
         recorded_loads.append((model, config, kwargs))
         return {"loaded.weight"}
 
+    loader_mod.WeightsMapper = _FakeWeightsMapper
     loader_mod.load_model_in_plugin_mode = fake_load
     monkeypatch.setitem(sys.modules, "atom.model_loader.loader", loader_mod)
 
@@ -583,7 +588,10 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
     # 1. _AtomCausalLMBaseForSglang.load_weights: target replaces self.model.
     orig_base = types.SimpleNamespace(tag="orig_base")
     base_owner = types.SimpleNamespace(
-        model=orig_base, atom_config=cfg, _is_mtp_draft=False
+        model=orig_base,
+        atom_config=cfg,
+        model_arch="FakeSglArch",
+        _is_mtp_draft=False,
     )
     loaded = base_mod._AtomCausalLMBaseForSglang.load_weights(base_owner, [])
     assert loaded == {"loaded.weight"}
