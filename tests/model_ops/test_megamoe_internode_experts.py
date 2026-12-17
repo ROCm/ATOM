@@ -109,8 +109,6 @@ def _weights(**overrides):
         w2_bias=None,
         expert_mask=None,
         swiglu_limit=10.0,
-        activation_situ_beta=4.0,
-        activation_situ_linear_beta=25.0,
     )
     vars(layer).update(overrides)
     return layer
@@ -125,7 +123,6 @@ def _instance(state, capacity=2, **overrides):
         "topk": 2,
         "quant": QUANT,
         "layer": _weights(),
-        "activation": "silu",
         "swiglu_limit": 10.0,
     }
     settings.update(overrides)
@@ -424,10 +421,7 @@ def test_every_capacity_gets_the_layers_settings_on_one_communicator(
             "world_size": 16,
             "quant": QUANT,
             "max_tok_per_rank": op.mtpr,
-            "act": "silu",
             "swiglu_limit": 10.0,
-            "situ_beta": 1.0,
-            "situ_linear_beta": 1.0,
         }
     assert [op.mtpr for op in internode.built if op.calls] == [2]
     [(_, routed_weights, routed_ids)] = [c for op in internode.built for c in op.calls]
@@ -494,10 +488,7 @@ def test_a_family_sizes_one_communicator_for_all_its_capacities(internode, monke
         ("experts", 128),
         ("topk", 3),
         ("quant", "a8w4"),
-        ("activation", "situv2"),
         ("swiglu_limit", 7.0),
-        ("situ_beta", 5.0),
-        ("situ_linear_beta", 26.0),
         ("device", 1),
         ("rank", 1),
         ("world", 8),
@@ -524,20 +515,8 @@ def test_every_operator_setting_keys_its_own_instance(
     )
 
 
-@pytest.mark.parametrize(
-    "activation_name,betas,expected",
-    [
-        ("Silu", (4.0, 25.0), ("silu", 10.0, 1.0, 1.0)),
-        ("Situv2", (4.0, 25.0), ("situv2", 0.0, 4.0, 25.0)),
-        ("Situv2", (None, None), ("situv2", 0.0, 1.0, 1.0)),
-    ],
-)
-def test_inherited_apply_passes_model_activation_parameters(
-    internode, monkeypatch, activation_name, betas, expected
-):
-    layer = _weights(
-        activation_situ_beta=betas[0], activation_situ_linear_beta=betas[1]
-    )
+def test_inherited_apply_passes_the_layers_swiglu_limit(internode, monkeypatch):
+    layer = _weights(swiglu_limit=7.0)
     backend = _backend(internode, max_tokens=8, layer=layer)
     method = object.__new__(internode.moe.MegaMxfp4MoEMethod)
     method.internode = True
@@ -555,18 +534,10 @@ def test_inherited_apply_passes_model_activation_parameters(
         torch.ones(2, 2),
         torch.zeros(2, 2, dtype=torch.int32),
         global_num_experts=256,
-        activation=getattr(internode.moe.ActivationType, activation_name),
+        activation=internode.moe.ActivationType.Silu,
     )
     assert torch.equal(result, x)
-    assert [
-        (
-            op.settings["act"],
-            op.settings["swiglu_limit"],
-            op.settings["situ_beta"],
-            op.settings["situ_linear_beta"],
-        )
-        for op in internode.built
-    ] == [expected] * 3
+    assert [op.settings["swiglu_limit"] for op in internode.built] == [7.0] * 3
 
 
 def _dp(size, local, rank=0):
@@ -911,9 +882,17 @@ def test_raw_weights_and_scales_are_released(internode, layouts, monkeypatch):
     assert len(layouts.calls) == 1
 
 
-@pytest.mark.parametrize("is_internode", [False, True])
-def test_internode_create_weights_skips_single_node_layer_registration(
-    internode, monkeypatch, is_internode
+@pytest.mark.parametrize(
+    "is_internode,activation,refused",
+    [
+        (False, "Situv2", False),
+        (True, "Silu", False),
+        (True, "Swiglu", True),
+        (True, "Situv2", True),
+    ],
+)
+def test_create_weights_registers_single_node_layers_and_refuses_unrun_activations(
+    internode, monkeypatch, is_internode, activation, refused
 ):
     flydsl = importlib.import_module("atom.model_ops.fused_moe.flydsl_mega_experts")
     register = Mock()
@@ -922,7 +901,15 @@ def test_internode_create_weights_skips_single_node_layer_registration(
     monkeypatch.setattr(internode.moe.Mxfp4MoEMethod, "create_weights", base_create)
     method = object.__new__(internode.moe.MegaMxfp4MoEMethod)
     method.internode = is_internode
-    layer = _weights(layer_id=7)
+    layer = _weights(
+        layer_id=7, activation=getattr(internode.moe.ActivationType, activation)
+    )
+    if refused:
+        with pytest.raises(NotImplementedError, match="SiLU gating only"):
+            method.create_weights(layer, 64, 32, kw=1)
+        base_create.assert_not_called()
+        register.assert_not_called()
+        return
     method.create_weights(layer, 64, 32, kw=1)
     base_create.assert_called_once_with(layer, 64, 32, kw=1)
     if is_internode:
@@ -936,16 +923,14 @@ def test_internode_create_weights_skips_single_node_layer_registration(
     [
         ("x_scale", "takes bf16 rows"),
         ("apply_router_weight_on_input", "apply_router_weight_on_input"),
-        ("activation", "unsupported activation"),
     ],
 )
-def test_quantized_rows_input_side_router_weights_and_other_activations_are_refused(
+def test_quantized_rows_and_input_side_router_weights_are_refused(
     internode, monkeypatch, refused, match
 ):
     overrides = {
         "x_scale": torch.ones(1),
         "apply_router_weight_on_input": True,
-        "activation": internode.moe.ActivationType.Swiglu,
     }
     backend = _backend(internode)
     monkeypatch.setattr(internode.module, "_group_rows", lambda _fc=None: 1)
@@ -1037,14 +1022,14 @@ def test_two_node_mega_keeps_shared_experts_out_of_the_routed_launch(
         parallel_config=_dp(dp, local),
         moe_all2all_backend="mori",
     )
-    monkeypatch.setattr(topk, "get_current_atom_config", lambda: config)
-    # The MoRI dispatch takes the fused shared expert's rows when asked to.
+    mori_pf = importlib.import_module("atom.model_ops.fused_moe.mori_prepare_finalize")
+    for module in (topk, mori_pf):
+        monkeypatch.setattr(module, "get_current_atom_config", lambda: config)
     monkeypatch.setattr(topk, "_has_module", lambda name: True)
     monkeypatch.setattr(topk.envs, "ATOM_DISABLE_MORI_EP", False)
     monkeypatch.setattr(topk.envs, "ATOM_FUSE_SHARED_EXPERT", True)
-    monkeypatch.setattr(
-        topk, "_dispatch_accepts_local_replica_shared_expert", lambda: True
-    )
+    # MoRI v1's dispatch takes the fused shared expert's rows.
+    monkeypatch.setattr(topk.envs, "ATOM_MORI_V2", False)
     quant = SimpleNamespace(get_layer_quant_config=lambda *a, **k: spec)
     fuses = topk.is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
         quant, "model.layers.3.ffn.shared_experts", "model.layers.3.ffn.experts"

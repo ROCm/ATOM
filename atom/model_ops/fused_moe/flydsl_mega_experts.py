@@ -1024,7 +1024,6 @@ class MegaFusedExperts:
                 topk_weights,
                 topk_ids,
                 experts=global_num_experts,
-                activation=activation,
                 moe_extra_args=moe_extra_args,
             )
 

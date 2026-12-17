@@ -2874,9 +2874,7 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
             self.use_triton_ep = False
 
     def allows_concurrent_shared_stream(self, layer: torch.nn.Module) -> bool:
-        # MegaMoEInternode's kernels are all persistent and spin on peer
-        # ranks, so its shared experts stay on the main stream.
-        return not self.internode and self.shared_stream_allowed(
+        return self.shared_stream_allowed(
             self.moe,
             layer,
             model_dim=self.hidden_size,
@@ -2895,7 +2893,11 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         CUs on one rank next to them deadlocks the group (EP4 V4.1-Flash hung
         in decode-graph warm-up and serving). Its staged route does not wait
         so, and a layout AITER does not fuse takes only that one. The layout
-        is the one ``MegaFusedExperts`` builds its instances for."""
+        is the one ``MegaFusedExperts`` builds its instances for.
+        MegaMoEInternode (``is_internode_mega``) has no staged route: all of
+        its kernels are persistent and wait on the peer ranks."""
+        if is_internode_mega(get_current_atom_config()):
+            return False
         from atom.model_ops.fused_moe.flydsl_mega_experts import (
             mega_act,
             mega_builds_fused_route,
@@ -2921,6 +2923,12 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
 
             # The large-input route gives each layer id its own protocol slot.
             register_mega_layer(layer)
+        else:
+            from atom.model_ops.fused_moe.megamoe_internode_experts import (
+                refuse_unsupported_activation,
+            )
+
+            refuse_unsupported_activation(layer)
         super().create_weights(layer, *args, **kwargs)
 
     def _process_weight_layout_after_loading(self, layer) -> None:
@@ -4348,9 +4356,6 @@ class FusedMoE(torch.nn.Module):
         whether MegaMoE fuses them. Experts that quantize online into the Mega
         method answer by it, not by the source method they hold until then."""
         if self._online_quant_method_cls() is MegaMxfp4MoEMethod:
-            # As MegaMxfp4MoEMethod.allows_concurrent_shared_stream.
-            if is_internode_mega(get_current_atom_config()):
-                return False
             return MegaMxfp4MoEMethod.shared_stream_allowed(
                 self.moe_config,
                 self,

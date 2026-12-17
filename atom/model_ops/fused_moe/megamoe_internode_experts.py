@@ -100,6 +100,19 @@ def build_internode_weights(layer) -> None:
     )
 
 
+def refuse_unsupported_activation(layer) -> None:
+    """Refuse a layer whose experts gate other than with SiLU before its weights
+    are allocated: MegaMoEInternode is served with the SiLU gating it was run
+    with (DeepSeek-V4.1), as single-node MegaMoE refuses Situv2."""
+    from aiter import ActivationType
+
+    if layer.activation != ActivationType.Silu:
+        raise NotImplementedError(
+            "internode MegaMoE runs SiLU gating only; got activation="
+            f"{layer.activation}"
+        )
+
+
 def _rank_world():
     from aiter.dist.parallel_state import get_ep_group
 
@@ -152,13 +165,10 @@ def _get_instance(
     topk,
     quant,
     layer,
-    activation,
     swiglu_limit,
-    situ_beta=1.0,
-    situ_linear_beta=1.0,
 ):
     """The operator of ``mtpr``, one of the family's ``capacities``."""
-    # Activation parameters are baked into GEMM1 at compile time.
+    # swiglu_limit is baked into GEMM1 at compile time.
     rank, world = _rank_world()
     family = (
         torch.cuda.current_device(),
@@ -169,10 +179,7 @@ def _get_instance(
         experts,
         topk,
         quant,
-        activation,
         swiglu_limit,
-        situ_beta,
-        situ_linear_beta,
     )
     key = (*family, mtpr)
     inst = _INSTANCES.get(key)
@@ -206,10 +213,7 @@ def _get_instance(
                 w2=layer._mega_w2,
                 w2_scale=layer._mega_w2_scale,
                 max_tok_per_rank=mtpr,
-                act=activation,
                 swiglu_limit=swiglu_limit,
-                situ_beta=situ_beta,
-                situ_linear_beta=situ_linear_beta,
                 communicator=communicator,
             )
             inst = {"op": op}
@@ -295,7 +299,7 @@ class InternodeMegaMoE:
         self._prefill_mtpr = min(_PREFILL_MTPR, max(_DECODE_MTPRS[0], rounded_tokens))
         self._decode_mtprs = tuple(m for m in _DECODE_MTPRS if m < self._prefill_mtpr)
         # (prefill, decode capacities), built on the first call: a layer's
-        # activation parameters reach this backend only through its calls.
+        # swiglu_limit reaches this backend only through its calls.
         self._instances = None
 
     def forward(
@@ -305,25 +309,11 @@ class InternodeMegaMoE:
         topk_ids: torch.Tensor,
         *,
         experts: int,
-        activation,
         moe_extra_args: dict,
     ) -> torch.Tensor:
-        from aiter import ActivationType
-
-        if activation == ActivationType.Situv2:
-            act, limit = "situv2", 0.0
-            beta = moe_extra_args["beta"]
-            linear_beta = moe_extra_args["linear_beta"]
-            beta = 1.0 if beta is None else float(beta)
-            linear_beta = 1.0 if linear_beta is None else float(linear_beta)
-        elif activation in (None, ActivationType.Silu):
-            # SwiGLU; a positive swiglu_limit (DeepSeek-V4: 10) clamps it.
-            act, limit = "silu", float(moe_extra_args["swiglu_limit"])
-            beta = linear_beta = 1.0
-        else:
-            raise NotImplementedError(
-                f"internode MegaMoE: unsupported activation {activation}"
-            )
+        # SiLU gating (refuse_unsupported_activation); a positive swiglu_limit
+        # (DeepSeek-V4: 10) clamps it.
+        limit = float(moe_extra_args["swiglu_limit"])
         layer = self._layer
         rows = int(x.shape[0])
         topk = int(topk_ids.shape[1])
@@ -337,10 +327,7 @@ class InternodeMegaMoE:
                 "topk": topk,
                 "quant": self._quant,
                 "layer": layer,
-                "activation": act,
                 "swiglu_limit": limit,
-                "situ_beta": beta,
-                "situ_linear_beta": linear_beta,
             }
             build["capacities"] = (self._prefill_mtpr, *self._decode_mtprs)
             # Same construction order on every rank (symmetric allocations).

@@ -32,6 +32,7 @@ def _hash(**overrides):
         "kv_cache_dtype": "fp8",
         "gpu_memory_utilization": 0.9,
         "speculative_config": None,
+        "fake_eplb": False,
     }
     fields.update(overrides)
     return Config.compute_hash(SimpleNamespace(**fields))

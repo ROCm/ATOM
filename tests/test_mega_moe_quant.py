@@ -15,6 +15,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 from aiter_stub import atom_under_stubs
+from conftest import atom_config_double
 
 with atom_under_stubs() as load:
     moe_mod = load("atom.model_ops.moe")
@@ -44,6 +45,8 @@ def mega(monkeypatch):
     fake.MegaFusedExperts = MegaFusedExperts
     monkeypatch.setitem(sys.modules, MEGA_MODULE, fake)
     monkeypatch.delenv("ATOM_MEGA_MOE_QUANT", raising=False)
+    # A single-node launch: the shared-stream answer reads the topology.
+    monkeypatch.setattr(moe_mod, "get_current_atom_config", atom_config_double)
     return calls
 
 

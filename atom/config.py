@@ -4352,7 +4352,7 @@ class Config:
         )
         # `is_internode_mega` gates on `not fake_eplb`, changing whether shared
         # experts fuse into the routed MoE op on two-node DP=16 launches.
-        factors.append(("fake_eplb", bool(getattr(self, "fake_eplb", False))))
+        factors.append(("fake_eplb", self.fake_eplb))
         # MiniMax-M3 TP MegaMoE: the paired layers' input norm is another op
         # in the traced graph (`MiniMaxM3Model._wire_tp_small_moe`), where the
         # switch is on and the installed aiter has the small-M entries.

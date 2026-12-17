@@ -1557,6 +1557,7 @@ def test_mega_method_refuses_a_concurrent_shared_stream_on_a_fused_route(
     """Only a layout AITER builds a fused MegaMoEV2 route for refuses; other
     MoE methods always allow the side stream. The experts ask their method."""
     moe_ops = atom_modules.moe
+    _mega_topology(monkeypatch, moe_ops, two_node=False)
     queried = _stub_fused_route_query(monkeypatch, fused)
     method = object.__new__(moe_ops.MegaMxfp4MoEMethod)
     method.moe = _V4_PRO_MOE
@@ -1750,7 +1751,9 @@ def test_experts_quantizing_online_into_internode_mega_keep_one_stream(
 
     assert moe_ops.FusedMoE.allows_concurrent_shared_stream.fget(experts) is False
     method = object.__new__(moe_ops.MegaMxfp4MoEMethod)
-    method.internode = True
+    method.moe = _V4_PRO_MOE
+    method.hidden_size = 7168
+    method.intermediate_size = 3072
     experts.quant_method = method
     experts._online_quant_method_cls = lambda: None
     assert moe_ops.FusedMoE.allows_concurrent_shared_stream.fget(experts) is False
