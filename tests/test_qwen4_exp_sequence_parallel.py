@@ -360,14 +360,19 @@ class _FakeHyperConnection:
         raw_out[rows] = raw
 
 
-# Per-rank rows 514 / 257 / 1025 (one chunk), 3001 (two) and 4501 (three).
+# Per-rank rows 514 / 257 / 1025 (one chunk), 3001 (two) and 4501 (three);
+# 2, with a padding-only rank.
+@pytest.mark.parametrize("router", [None, "plain", "reusing"])
 @pytest.mark.parametrize(
-    "world,tokens", [(2, 1027), (4, 1027), (4, 4099), (2, 6001), (2, 9001)]
+    "world,tokens", [(2, 1027), (4, 1027), (4, 5), (4, 4099), (2, 6001), (2, 9001)]
 )
-def test_sdma_mix_gather_matches_rccl(ranks, world, tokens):
+def test_sdma_mix_gather_matches_rccl(ranks, world, tokens, router):
     """Over SDMA, `mix_gather` mixes the reduce-scatter chunk by chunk and
     all-gathers the mixed rows range by range; the result must equal the
-    one-shot RCCL path, padded rows included."""
+    one-shot RCCL path, padded rows included. With a `route`r each rank
+    routes only its own mixed rows and gathers the routes with them: they
+    must equal routing the gathered rows, bit for bit, also from a router
+    that reuses its output buffer (`_ReusingRouter`)."""
     hidden = 6
     torch.manual_seed(0)
     partials = torch.randn(world, tokens, hidden, dtype=torch.float64)
@@ -381,15 +386,22 @@ def test_sdma_mix_gather_matches_rccl(ranks, world, tokens):
                 tokens, world, rank, _FakeSdma(world, hidden) if sdma else None
             )
             pending = (sp.scatter(partials[rank]), sp.shard(raw))
-            mixed, (h, r) = sp.mix_gather(
-                _FakeHyperConnection(), sp.shard(streams), pending
+            route = None
+            if sdma and router is not None:
+                route = _ReusingRouter() if router == "reusing" else _route_rows
+            mixed, (h, r), *routes = sp.mix_gather(
+                _FakeHyperConnection(), sp.shard(streams), pending, route=route
             )
-            results.append((mixed, h, r))
+            results.append((mixed, h, r, *routes))
         return results
 
     for rccl, sdma in ranks(world, on_rank):
-        for a, b in zip(rccl, sdma):
+        for a, b in zip(rccl, sdma[:3]):
             assert torch.equal(a, b)
+        if router is not None:
+            (weights, ids), (want_w, want_ids) = sdma[3], _route_rows(rccl[0])
+            assert ids.dtype == torch.int32
+            assert torch.equal(weights, want_w) and torch.equal(ids, want_ids)
 
 
 class _FakeProj:
@@ -463,6 +475,97 @@ def test_sdma_sub_layer_projections_match_rccl(ranks, world, tokens, rows_out):
         first_out = next(i for i, e in enumerate(events) if e[0] == "produce")
         inputs = [e for e in events[:first_out] if e[0] == "proj"]
         assert inputs and all(e[2] == rows_out for e in inputs)
+
+
+class _ReusingRouter:
+    """`_route_rows` into one buffer reused from row 0 by every call, as
+    AITER's fused shared-expert top-k (`topk_meta_rows`) does."""
+
+    def __init__(self):
+        self.w = torch.empty(16384, 3)
+        self.ids = torch.empty(16384, 2, dtype=torch.int32)
+
+    def __call__(self, rows):
+        w, ids = _route_rows(rows)
+        n = rows.shape[0]
+        self.w[:n], self.ids[:n] = w, ids
+        return self.w[:n], self.ids[:n]
+
+
+def _route_rows(rows):
+    """A row-wise stand-in router; one id column has the bits of an f32 NaN."""
+    weights = torch.softmax(rows[:, :3].float(), dim=-1)
+    ids = torch.stack(
+        [
+            (rows[:, 0] * 1e4).to(torch.int32),
+            torch.full((rows.shape[0],), 0x7FC00123, dtype=torch.int32),
+        ],
+        dim=1,
+    )
+    return weights, ids
+
+
+_ROW_LOCAL_MOE = {
+    "use_ep": False,
+    "dp_size": 1,
+    "pcp_merge": False,
+    "dp_logical_ratio": 1,
+    "sp_mega_moe": None,
+    "_comm_fused_moe": None,
+    "balance_router_logits": None,
+    "reduce_results": False,
+}
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        (None, None),
+        ("fuse_shared", False),
+        ("use_ep", True),
+        ("dp_size", 2),
+        ("pcp_merge", True),
+        ("dp_logical_ratio", 2),
+        ("sp_mega_moe", object()),
+        ("_comm_fused_moe", object()),
+        ("balance_router_logits", torch.zeros(1)),
+        ("reduce_results", True),
+    ],
+)
+def test_sp_router_only_where_the_forward_routes_rows(field, value):
+    """`sp_router` routes a rank's own rows only where the MoE forward is that
+    routing plus the experts. Anything that gathers or reduces around them, or
+    replaces the routing, keeps the forward on the gathered rows. The routes
+    stay logical (`may_place=False`): `forward_routed` places them."""
+    fields = dict(_ROW_LOCAL_MOE, **({} if field is None else {field: value}))
+    calls = []
+
+    def route(rows, logits, may_place):
+        calls.append(may_place)
+        return logits.softmax(-1), logits.argmax(-1, keepdim=True), False
+
+    experts = SimpleNamespace(
+        moe_parallel_config=SimpleNamespace(
+            pcp_merge=fields.pop("pcp_merge"),
+            dp_logical_ratio=fields.pop("dp_logical_ratio"),
+        ),
+        _route=route,
+        **{k: v for k, v in fields.items() if k != "fuse_shared"},
+    )
+    block = SimpleNamespace(
+        experts=experts,
+        fuse_shared=fields.get("fuse_shared", True),
+        gate=lambda rows: rows[:, :4] * 2,
+    )
+    router = qwen4_exp.Qwen4ExpSparseMoeBlock.sp_router(block)
+    if field is not None:
+        assert router is None
+        return
+    rows = torch.randn(5, 6)
+    weights, ids = router(rows)
+    assert calls == [False]
+    assert torch.equal(ids, (rows[:, :4] * 2).argmax(-1, keepdim=True))
+    assert torch.equal(weights, (rows[:, :4] * 2).softmax(-1))
 
 
 class _Layer:

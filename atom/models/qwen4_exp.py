@@ -50,6 +50,7 @@ from atom.model_ops.qwen4_exp.sp_sdma import (
 )
 from atom.model_ops.topK import (
     is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config,
+    reassign_gathered_shared_ids,
 )
 from atom.model_ops.utils import atom_parameter
 from atom.models.qwen3_next import Qwen3NextMLP, mamba_v2_sharded_weight_loader
@@ -449,6 +450,47 @@ class Qwen4ExpSparseMoeBlock(nn.Module):
         install_stacked_expert_loaders(self.experts)
         self._single_token_ok: bool | None = None
 
+    def sp_router(self):
+        """A row-local router for sequence parallelism: `rows -> (topk_weights,
+        topk_ids)` as this block's forward routes them, so each rank routes its
+        own rows before the all-gather and `forward_routed` runs the experts on
+        the gathered ones. None where the forward does more than route each row
+        and run the experts (an unfused shared expert, EP, DP or PCP gathers,
+        SP MegaMoE, the comm-fused backend, simulated routing, an all-reduce of
+        the experts' output)."""
+        ex = self.experts
+        parallel = ex.moe_parallel_config
+        if (
+            not self.fuse_shared
+            or ex.use_ep
+            or ex.dp_size > 1
+            or parallel.pcp_merge
+            or parallel.dp_logical_ratio > 1
+            or ex.sp_mega_moe is not None
+            or ex._comm_fused_moe is not None
+            or ex.balance_router_logits is not None
+            or ex.reduce_results
+        ):
+            return None
+
+        def route(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            # As forward_impl without its fused placement: `_run_experts` places.
+            weights, ids, _ = ex._route(rows, self.gate(rows), False)
+            return weights, ids
+
+        return route
+
+    def forward_routed(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """This rank's partial sum of the experts on `hidden_states`, routed
+        by `sp_router` on the ranks that owned the rows."""
+        reassign_gathered_shared_ids(self.experts, topk_ids)
+        return self.experts._run_experts(hidden_states, topk_weights, topk_ids)
+
     def _single_token_supported(self) -> bool:
         """Whether `moe_decode_single_token` can read these experts.
 
@@ -836,14 +878,22 @@ class _SequenceParallel(TpRowShard):
             return pending[0].result(), pending[1]
         return pending
 
-    def mix_gather(self, hc, streams: torch.Tensor, pending, *, defer_wait=False):
+    def mix_gather(
+        self, hc, streams: torch.Tensor, pending, *, defer_wait=False, route=None
+    ):
         """`hc.mix_fused(streams, pending)` on this rank's rows, the mixed rows
         all-gathered. Over SDMA, each chunk of the reduce-scatter in `pending`
         is mixed as soon as it has landed and its rows pushed to the peers
         while the next chunk is mixed. With `defer_wait`, the peers' rows of
         the result are complete only once the sub-layer's first projection
-        reads them through `project_input`."""
+        reads them through `project_input`.
+
+        With `route` (a MoE block's `sp_router`; over SDMA only), this rank's
+        mixed rows are also routed, range by range under the all-gather, and
+        the routes gathered: the result is then
+        `(mixed, residuals, (weights, ids))`."""
         if self.sdma is None:
+            assert route is None, "routes are gathered under the SDMA all-gather"
             mixed, residuals = hc.mix_fused(streams, pending)
             return self.gather(mixed), residuals
         block = None if pending is None else pending[0]
@@ -857,6 +907,7 @@ class _SequenceParallel(TpRowShard):
             self.chunk, self.num_tokens, per_chunk * (len(bounds) - 1)
         )
         h_out = streams if pending is None else torch.empty_like(streams)
+        routes = []
         raw_out = None
         if hc.block_inject_weight is not None:
             raw_out = streams.new_empty(streams.shape[0], hc.hc_count)
@@ -872,11 +923,38 @@ class _SequenceParallel(TpRowShard):
                     raw_out=raw_out,
                 )
                 writer.push(a, b)
+                if route is not None:
+                    # A router may return views of a buffer it reuses per call
+                    # (AITER's fused shared-expert top-k): keep a copy.
+                    routes.append(tuple(t.clone() for t in route(writer.rows(a, b))))
+        if route is not None:
+            assert not defer_wait, "routes are gathered with a waited all-gather"
+            gathered_routes = self._gather_routes(routes)
+            return writer.finish(), (h_out, raw_out), gathered_routes
         if defer_wait:
             assert self._ag_writer is None, "an all-gather is still unconsumed"
             self._ag_writer = writer
             return writer.finish(wait=False), (h_out, raw_out)
         return writer.finish(), (h_out, raw_out)
+
+    def _gather_routes(self, routes) -> tuple[torch.Tensor, torch.Tensor]:
+        """This rank's routes, one `(weights, ids)` per row range, gathered as
+        one row per token. The bytes travel as f32 words: the collective only
+        copies them, so any bit pattern (ids included) arrives unchanged."""
+        weights = torch.cat([w for w, _ in routes])
+        ids = torch.cat([i for _, i in routes])
+        rows = weights.shape[0]
+        parts = [
+            t.contiguous().view(torch.uint8).view(rows, -1) for t in (weights, ids)
+        ]
+        split = parts[0].shape[1]
+        packed = torch.cat(parts, dim=1)
+        assert packed.shape[1] % 4 == 0, packed.shape
+        gathered = self.gather(packed.view(torch.float32)).view(torch.uint8)
+        return (
+            gathered[:, :split].contiguous().view(weights.dtype),
+            gathered[:, split:].contiguous().view(ids.dtype),
+        )
 
     def project_input(self, proj, x: torch.Tensor) -> torch.Tensor:
         """`proj(x)` for the first reader of a `mix_gather(defer_wait=True)`
@@ -1080,13 +1158,18 @@ class Qwen4ExpDecoderLayer(nn.Module):
         if sp is None and self.tp_size > 1:
             sub_output = tensor_model_parallel_all_reduce(sub_output)
         if sp is not None:
-            mixed, (hidden_states, raw) = sp.mix_gather(
-                self.mlp_hyper_connection, hidden_states, (sub_output, raw)
+            # Over SDMA each rank routes its own rows while they are
+            # all-gathered; RCCL's blocking all-gather has nothing to overlap.
+            route = self.mlp.sp_router() if sp.sdma is not None else None
+            mixed, (hidden_states, raw), *routes = sp.mix_gather(
+                self.mlp_hyper_connection, hidden_states, (sub_output, raw), route=route
             )
-            return hidden_states, (
-                sp.scatter(self.mlp(mixed, reduce_results=False)),
-                raw,
+            moe_out = (
+                self.mlp.forward_routed(mixed, *routes[0])
+                if routes
+                else self.mlp(mixed, reduce_results=False)
             )
+            return hidden_states, (sp.scatter(moe_out), raw)
         mixed, (hidden_states, raw) = self.mlp_hyper_connection.mix_fused(
             hidden_states, (sub_output, raw)
         )
