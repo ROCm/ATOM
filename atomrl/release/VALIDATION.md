@@ -117,6 +117,25 @@ earlier test of the suite had left a DeepSeek V4.1 configuration there, which
 | 9 DAPO Qwen3-30B-A3B, ATOM | PASS | 0.00141 | 0.00153 ±50% | −7.8% | 18.4 min |
 | Quick start, GRPO Qwen3-0.6B | PASS | | | | 15.4 min |
 
+On 2026-12-17, the Kimi K3 SDDD example's Dockerfile, which runs the release
+AITER step with its own pin `c813348a`, was built without GPUs. Its default base,
+`rocm/atom-dev:latest` as present on the build node (image ID `ea74fa0b05d8`,
+AITER `b9e08dac`), fails the `apt-get install` step, which this change does not
+touch: the image's `rccl` does not satisfy its `rocm-hip`. With that step
+removed (the four packages it installs are already the newest in that image),
+the AITER step moved the checkout to `c813348a` with its submodules, removed
+the 146 kernels the base had compiled, and kept Triton 3.8.0 with its `RECORD`
+SHA-256 unchanged (`9c9a56216461ad91…`); `import aiter, triton, torch` works
+in that layer. The next step, also unchanged here, then stops the build as
+intended: `pip install -e ./atomrl` replaces the ROCm build of PyTorch 2.10.0
+with `2.16.0+cu132` from PyPI, which the Dockerfile's PyTorch check refuses. On
+`rocm/atom-dev:vllm-latest` (`de0921825d3e`), the AITER step fails with the
+Dockerfile from main as with this one: `pip install -r requirements.txt`
+replaces the base's FlyDSL 0.5.3 with 0.5.0 and leaves an installation pip
+cannot uninstall, and AITER `c813348a`'s `setup.py` then fails to reinstall
+FlyDSL 0.5.0 for the editable install. The example's image does not build on
+either base, with or without this change.
+
 The fully async ATOM and SDDD examples were not run. The references come from
 the 261125 runs with AITER `c813348a`, and example 4's `k3_kl` has moved with
 the AITER revision before (see the notes below).
