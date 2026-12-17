@@ -59,7 +59,9 @@ clients (curl, OpenAI SDK, lm-eval) work without modification.
 server so production deployments keep the route closed with `404` by default) is for when what
 a graph replays has to be read again with nothing else changed: the runner changed what it
 calls, the weights were rewritten in place, an operator wants the graphs refreshed, or a
-capture failed and has to be retried.
+capture failed and has to be retried. With `ATOM_ENABLE_RECAPTURE=1`, each rank also calls
+`aiter.dist.parallel_state.set_custom_all_reduce_recapture()` once before its first capture so
+custom all-reduce uses the copy-in capture path and exports no IPC graph buffers across rounds.
 The engine does the steps itself, in one command, and the KV pool is neither released nor
 moved:
 
@@ -108,20 +110,13 @@ before: a wake whose capture fails sets `enforce_eager` on that runner, which th
 show and a recapture does not undo (ranks that all run eager answer `"eager"`; ranks that
 disagree refuse, 409).
 
-Two outcomes cannot be recovered in process, and the report says `restart_required: true`:
+One outcome cannot be recovered in process, and the report says `restart_required: true`:
 
 - `wedged` (`/health` 503): a rank or a peer did not answer within
   `capture_timeout`, stuck in a collective its peer left (a failure inside a forward between its
   collectives, or inside a collective kernel: only the watchdog sees it). The drain scope is not
   left, so the hold stays (the engines cannot exit it cleanly while a rank is stuck); every later
   call is a 409; restart the process.
-- with an aiter that has no `aiter.dist.parallel_state.release_graph_buffers`: the engines serve
-  eagerly but no capture can succeed any more (a `"failed"` that says so, then 409 for every later
-  call). After a failure in the recording on one rank of a TP group, the custom all-reduce keeps
-  the graph buffers the ranks recorded and registers them by position, so the ranks' lists stay
-  unequal (`ranks recorded different numbers of CUDA graph buffers`), and a restart brings the
-  graphs back. Where aiter has that function the runner calls it when it drops its graphs, and
-  this is an ordinary `"failed"`: the next call records them again.
 
 ### Request models
 

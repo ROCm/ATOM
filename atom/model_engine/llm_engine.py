@@ -308,7 +308,7 @@ class LLMEngine:
 
     def graph_faults(self) -> list[str]:
         """What each engine's last recapture left it with, as it pushed it
-        (`EngineUtilityHandler.graphs_fault`): "failed", "blocked", "wedged" or "". A
+        (`EngineUtilityHandler.graphs_fault`): "failed", "wedged" or "". A
         recapture that left the hold in place (`_wedged_scope`) holds every engine, and
         one that is stuck cannot push anything: they all count as wedged."""
         if self._wedged_scope is not None:
@@ -349,10 +349,9 @@ class LLMEngine:
         capture, or a restart is required already, and ``TimeoutError`` when the drain
         missed its deadline (nothing changed).
         """
-        if {"wedged", "blocked"} & set(self.graph_faults()):
+        if "wedged" in self.graph_faults():
             raise RuntimeError(
-                "restart required: an earlier recapture left an engine wedged or "
-                "unable to capture"
+                "restart required: an earlier recapture left an engine wedged"
             )
         started = time.perf_counter()
         with contextlib.ExitStack() as scope:
@@ -777,7 +776,7 @@ class LLMEngine:
             "kv_blocks_free": summed("kv_blocks_free"),
             "kv_blocks_total": kv_total,
             "kv_blocks_indexed": summed("kv_blocks_indexed"),
-            "graphs_degraded_engines": sum(f in ("failed", "blocked") for f in faults),
+            "graphs_degraded_engines": sum(f == "failed" for f in faults),
             "kv_cache_usage_ratio": kv_used / kv_total if kv_total else 0.0,
             "scheduler_metrics": [
                 {

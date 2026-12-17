@@ -54,10 +54,6 @@ RECAPTURE_CMD = "recapture"
 # stuck (a collective whose peer failed never ends, nor a vote a stuck rank never
 # reaches); `LLMEngine.recapture`'s ``capture_timeout`` overrides it.
 DEFAULT_CAPTURE_TIMEOUT_S = 120.0
-# What aiter's custom all-reduce raises when the ranks' captures registered unequal numbers
-# of graph buffers (a failed capture leaves its partial set; it is registered by position,
-# and nothing in process clears it): no later capture can succeed.
-_CA_GRAPH_BUFFER_MISMATCH = "ranks recorded different numbers of CUDA graph buffers"
 # A weight cache daemon's `stop`, `load` and `restore`, for the engine whose
 # runners map its weights (weight_cache.session.serve_notices).
 WEIGHTS_STOPPED_CMD = "weights_stopped"
@@ -270,11 +266,10 @@ class EngineUtilityHandler:
         self.engine = None
         # What a recapture left this engine with, (status, why), None: its graphs are
         # as captured. "failed": it serves eagerly, the next recapture tries again.
-        # "blocked": it serves eagerly and no capture can succeed in this process.
         # "wedged": a capture never ended on a rank or a peer and its collectives are
-        # broken. The last two need a restart. Pushed with the metrics: /health, the
-        # gauges and `LLMEngine.recapture` read it there (the runner's `graphs_failed`
-        # is what makes the forward eager).
+        # broken (restart required). Pushed with the metrics: /health, the gauges and
+        # `LLMEngine.recapture` read it there (the runner's `graphs_failed` is what makes
+        # the forward eager).
         self.graphs_fault: tuple[str, str] | None = None
         self._weight_sync_in_progress = False
         # Why the current sync can no longer complete. Its later updates and
@@ -1151,17 +1146,7 @@ class EngineUtilityHandler:
         # zeroed it (`reset_cache_after_capture`): what the prefix index says is cached
         # is not there any more.
         self._forget_cached_prefixes()
-        if status == "ok":
-            self.graphs_fault = None
-        elif (
-            status == "failed"
-            and error is not None
-            and _CA_GRAPH_BUFFER_MISMATCH in error
-            and not (values and all(v["ca_recoverable"] for v in values))
-        ):
-            self.graphs_fault = ("blocked", error)
-        else:
-            self.graphs_fault = (status, error)
+        self.graphs_fault = None if status == "ok" else (status, error)
         logger.info(
             f"{self.label}: recapture {status}" + (f": {error}" if error else "")
         )
@@ -1172,8 +1157,7 @@ class EngineUtilityHandler:
                 "graphs": values[0]["graphs"] if status == "ok" else "failed",
                 "capture_s": max((v["capture_s"] for v in values), default=0.0),
                 "error": error,
-                "restart_required": status == "wedged"
-                or (self.graphs_fault or ("",))[0] == "blocked",
+                "restart_required": status == "wedged",
             },
         }
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))

@@ -93,13 +93,12 @@ class _Runners:
         return results
 
 
-def _rank(status="ok", error=None, capture=2.7, graphs=None, ca_recoverable=False):
+def _rank(status="ok", error=None, capture=2.7, graphs=None):
     return {
         "status": status,
         "graphs": graphs or ("captured" if status == "ok" else "failed"),
         "capture_s": capture,
         "error": error,
-        "ca_recoverable": ca_recoverable,
     }
 
 
@@ -293,17 +292,17 @@ def test_a_runner_rpc_that_raised_got_no_answer_and_wedges_the_engine():
 
 
 def test_an_engine_that_needs_a_restart_has_every_rank_refuse_the_next_recapture():
-    for fault in (("wedged", "engine 0: timed out"), ("blocked", "unequal buffers")):
-        runners = _Runners(_rank(), _rank())
-        handler = _handler(_engine(_idle()), runners)
-        handler.graphs_fault = fault
+    fault = ("wedged", "engine 0: timed out")
+    runners = _Runners(_rank(), _rank())
+    handler = _handler(_engine(_idle()), runners)
+    handler.graphs_fault = fault
 
-        reply = handler._handle_recapture({})
+    reply = handler._handle_recapture({})
 
-        assert "restart required" in reply["error"] and fault[1] in reply["error"]
-        # Not refused here alone: the ranks vote it with the others (a peer waits for them).
-        assert runners.asked == ["recapture_graphs"]
-        assert runners.payloads[0].args == (f"restart required: {fault[1]}",)
+    assert "restart required" in reply["error"] and fault[1] in reply["error"]
+    # Not refused here alone: the ranks vote it with the others (a peer waits for them).
+    assert runners.asked == ["recapture_graphs"]
+    assert runners.payloads[0].args == (f"restart required: {fault[1]}",)
 
 
 def test_the_kv_held_waiting_requests_own_is_given_back_before_the_ranks_capture():
@@ -351,64 +350,14 @@ def test_whatever_keeps_the_engine_from_capturing_is_told_to_its_ranks_not_answe
     assert "became pinned" in runners.payloads[0].args[0]
 
 
-_MISMATCH = (
-    "RuntimeError('custom allreduce: ranks recorded different numbers of CUDA "
-    "graph buffers during capture (per rank: [2, 2, 1, 2])')"
-)
-
-
-def test_a_failure_that_leaves_the_all_reduce_buffers_unequal_can_be_retried_when_aiter_can_release_them():
-    handler = _handler(
-        _engine(_idle()),
-        _Runners(
-            _rank("failed", _MISMATCH, ca_recoverable=True),
-            _rank("failed", "a peer rank failed", ca_recoverable=True),
-        ),
-    )
-
+def test_a_failed_recapture_is_always_retryable_even_when_error_is_none():
+    handler = _handler(_engine(_idle()), _Runners(_rank("failed", None)))
     result = handler._handle_recapture({})["result"]
-
     assert result["status"] == "failed" and result["restart_required"] is False
-    assert (
-        handler.graphs_fault[0] == "failed"
-    ), "an ordinary failure: the next call tries"
-    handler.runner_mgr = _Runners(_rank("ok", ca_recoverable=True))
+    assert handler.graphs_fault == ("failed", None)
+    handler.runner_mgr = _Runners(_rank("ok"))
     assert handler._handle_recapture({})["result"]["status"] == "ok"
     assert handler.graphs_fault is None
-
-
-def test_a_failure_that_leaves_the_all_reduce_buffers_unequal_cannot_be_retried_without_it():
-    mismatch = _MISMATCH
-    handler = _handler(_engine(_idle()), _Runners(_rank("failed", mismatch), _rank()))
-
-    result = handler._handle_recapture({})["result"]
-
-    assert result["status"] == "failed" and result["restart_required"] is True
-    assert handler.graphs_fault[0] == "blocked"
-    # The engine serves eagerly: the next call is refused by its ranks, not attempted.
-    handler.runner_mgr = _Runners(_rank())
-    assert "restart required" in handler._handle_recapture({})["error"]
-    assert handler.runner_mgr.payloads[0].args[0].startswith("restart required")
-
-
-def test_a_non_ok_mismatch_reply_with_no_ok_values_stays_blocked_and_none_error_is_safe():
-    # Every rank answered with a non-ok RpcResult (`values == []`): all([]) would be True
-    # if unguarded, misclassifying the mismatch as recoverable.
-    handler = _handler(
-        _engine(_idle()),
-        _Runners(_rank(), errors={0: _MISMATCH}),
-    )
-
-    result = handler._handle_recapture({})["result"]
-
-    assert result["status"] == "failed" and result["restart_required"] is True
-    assert handler.graphs_fault[0] == "blocked"
-
-    # A failed status with error=None must not TypeError on `_CA_GRAPH_BUFFER_MISMATCH in error`.
-    handler2 = _handler(_engine(_idle()), _Runners(_rank("failed", None)))
-    result2 = handler2._handle_recapture({})["result"]
-    assert result2["status"] == "failed" and result2["restart_required"] is False
-    assert handler2.graphs_fault == ("failed", None)
 
 
 # -- the runner ----------------------------------------------------------------------
@@ -477,6 +426,7 @@ def _runner(
         enforce_eager=enforce_eager,
         graphs_failed=None,
         graphs_off=enforce_eager,
+        _ca_recapture_configured=False,
         _capture_voter=model_runner._CaptureVoter(None),
         _graph_pool_bytes=0,
         sp_mega_moe=None,
@@ -779,82 +729,75 @@ def test_a_failed_capture_leaves_the_runner_as_a_capture_that_ended_would(
     assert runner.capture_sizes == [1, 2, 4] and runner.req_graph is None
 
 
-def _aiter_parallel_state(monkeypatch, log, *, release=True):
-    """aiter's `parallel_state` with or without `release_graph_buffers` (ROCm/aiter #9134)."""
-    ps = types.ModuleType("aiter.dist.parallel_state")
-    if release:
-        ps.release_graph_buffers = lambda: log.append("release_graph_buffers")
-    pkg = types.ModuleType("aiter.dist")
-    pkg.parallel_state = ps
-    monkeypatch.setitem(sys.modules, "aiter.dist", pkg)
-    monkeypatch.setitem(sys.modules, "aiter.dist.parallel_state", ps)
-
-
-def test_the_all_reduce_graph_buffers_are_released_after_the_graphs_and_before_the_pool_goes_back(
+def test_custom_all_reduce_recapture_is_configured_once_before_first_capture_when_enabled(
     model_runner, monkeypatch
 ):
-    log = []
-    _aiter_parallel_state(monkeypatch, log)
-    runner = _runner(model_runner, monkeypatch)
-    monkeypatch.setitem(
-        sys.modules,
-        "atom.rollout.memory_manager",
-        SimpleNamespace(release_cudagraphs=lambda r: log.append("release_cudagraphs")),
+    calls = []
+    monkeypatch.setattr(
+        model_runner,
+        "set_custom_all_reduce_recapture",
+        lambda: calls.append("set_custom_all_reduce_recapture"),
     )
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: log.append("empty_cache"))
-    runner.capture_cudagraph = lambda profile=True: log.append("capture")
-
-    report = model_runner.ModelRunner.recapture_graphs(runner)
-
-    assert log == [
-        "release_cudagraphs",
-        "release_graph_buffers",
-        "empty_cache",
-        "capture",
-    ]
-    assert report["status"] == "ok" and report["ca_recoverable"] is True
-
-
-def test_a_failed_capture_releases_the_all_reduce_buffers_again_when_it_cleans_up(
-    model_runner, monkeypatch
-):
-    log = []
-    _aiter_parallel_state(monkeypatch, log)
-    runner = _runner(model_runner, monkeypatch, fail=RuntimeError("capture faulted"))
-
-    def record_release(r):
-        assert r.req_graph is not None, "req_graph stays intact until released"
-        log.append("release_cudagraphs")
-
-    monkeypatch.setitem(
-        sys.modules,
-        "atom.rollout.memory_manager",
-        SimpleNamespace(release_cudagraphs=record_release),
+    monkeypatch.setenv("ATOM_ENABLE_RECAPTURE", "1")
+    monkeypatch.setattr(
+        "atom.distributed.indexer_cp.warmup_exchange",
+        lambda *a, **k: (_ for _ in ()).throw(StopIteration("after-init")),
+    )
+    runner = SimpleNamespace(
+        _ca_recapture_configured=False,
+        device="cpu",
+        config=SimpleNamespace(max_num_seqs=4),
     )
 
-    report = model_runner.ModelRunner.recapture_graphs(runner)
+    with pytest.raises(StopIteration, match="after-init"):
+        model_runner.ModelRunner.capture_cudagraph(runner)
+    assert calls == ["set_custom_all_reduce_recapture"]
+    assert runner._ca_recapture_configured is True
 
-    assert report["status"] == "failed" and report["ca_recoverable"] is True
-    assert runner.req_graph is None
-    assert log == [
-        "release_cudagraphs",
-        "release_graph_buffers",
-        "release_cudagraphs",
-        "release_graph_buffers",
-    ], "what the partial capture registered goes with the partial set"
+    # Second capture does not re-configure custom all-reduce.
+    with pytest.raises(StopIteration, match="after-init"):
+        model_runner.ModelRunner.capture_cudagraph(runner)
+    assert calls == ["set_custom_all_reduce_recapture"]
 
 
-def test_an_aiter_without_release_graph_buffers_keeps_what_it_always_did(
+def test_boot_capture_leaves_custom_all_reduce_default_when_recapture_disabled_and_recapture_enables_once(
     model_runner, monkeypatch
 ):
-    log = []
-    _aiter_parallel_state(monkeypatch, log, release=False)
+    calls = []
+    monkeypatch.setattr(
+        model_runner,
+        "set_custom_all_reduce_recapture",
+        lambda: calls.append("set_custom_all_reduce_recapture"),
+    )
+    monkeypatch.delenv("ATOM_ENABLE_RECAPTURE", raising=False)
+    monkeypatch.setattr(
+        "atom.distributed.indexer_cp.warmup_exchange",
+        lambda *a, **k: (_ for _ in ()).throw(StopIteration("after-init")),
+    )
+    boot_runner = SimpleNamespace(
+        _ca_recapture_configured=False,
+        device="cpu",
+        config=SimpleNamespace(max_num_seqs=4),
+    )
+    with pytest.raises(StopIteration, match="after-init"):
+        model_runner.ModelRunner.capture_cudagraph(boot_runner)
+    assert calls == [] and boot_runner._ca_recapture_configured is False
+
+    # A direct recapture_graphs call switches custom all-reduce once before re-capturing.
     runner = _runner(model_runner, monkeypatch)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append("empty_cache"))
+    runner.capture_cudagraph = lambda profile=True: calls.append("capture")
 
     report = model_runner.ModelRunner.recapture_graphs(runner)
+    assert report["status"] == "ok" and "ca_recoverable" not in report
+    assert runner._ca_recapture_configured is True
+    assert calls == ["empty_cache", "set_custom_all_reduce_recapture", "capture"]
 
-    assert log == [] and report["status"] == "ok"
-    assert report["ca_recoverable"] is False, "a mismatch there stays blocked"
+    # A subsequent recapture does not call set_custom_all_reduce_recapture() again.
+    calls.clear()
+    report2 = model_runner.ModelRunner.recapture_graphs(runner)
+    assert report2["status"] == "ok"
+    assert calls == ["empty_cache", "capture"]
 
 
 def test_a_failure_is_told_before_it_leaves_the_block_and_only_in_a_recapture(
@@ -1289,11 +1232,8 @@ def test_an_engine_that_is_not_ok_makes_the_report_say_so_and_the_hold_is_lifted
     assert mgr.log[-1] == ("reopen",)
 
 
-@pytest.mark.parametrize("fault", ["wedged", "blocked"])
-def test_an_engine_that_needs_a_restart_refuses_the_next_call_before_sending_anything(
-    fault,
-):
-    mgr = _Mgr(faults=["", fault])
+def test_an_engine_that_needs_a_restart_refuses_the_next_call_before_sending_anything():
+    mgr = _Mgr(faults=["", "wedged"])
 
     with pytest.raises(RuntimeError, match="restart required"):
         _llm(mgr).recapture()
@@ -1314,7 +1254,7 @@ def test_the_metrics_count_the_engines_that_serve_eagerly_and_not_the_wedged_one
     from atom.entrypoints.openai.metrics_setup import create_metrics_exporter
 
     snapshots = {}
-    faults = (None, ("failed", "x"), ("blocked", "y"), ("wedged", "z"))
+    faults = (None, ("failed", "x"), ("failed", "y"), ("wedged", "z"))
     for i, fault in enumerate(faults):
         handler = _handler(_engine(_idle()), _Runners())
         handler.graphs_fault = fault
@@ -1325,7 +1265,9 @@ def test_the_metrics_count_the_engines_that_serve_eagerly_and_not_the_wedged_one
 
     stats = engine.get_metrics_statistics()
 
-    assert stats["graphs_degraded_engines"] == 2, "the failed and the blocked one"
+    assert (
+        stats["graphs_degraded_engines"] == 2
+    ), "the two failed engines, not the wedged one"
     exporter, _, _ = create_metrics_exporter()
     exporter.update(stats)
     assert "atom:cudagraph_degraded_engines 2.0" in exporter.render().decode()

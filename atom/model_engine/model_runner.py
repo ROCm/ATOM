@@ -28,6 +28,7 @@ from aiter.dist.parallel_state import (
     get_tp_group,
     get_world_group,
     graph_capture,
+    set_custom_all_reduce_recapture,
 )
 from torch.profiler import record_function
 
@@ -1078,6 +1079,9 @@ class ModelRunner:
         # untouched so the runner serves eagerly and the next recapture can retry.
         self.graphs_failed = None
         self.enforce_eager = config.enforce_eager
+        # True once `set_custom_all_reduce_recapture()` has switched this rank's
+        # custom all-reduce communicators to the copy-in capture path.
+        self._ca_recapture_configured = False
         # Last capture's graph-pool size (bytes), checked by `_check_can_recapture`.
         self._graph_pool_bytes = 0
         # world_size: the logical TP width, i.e. how many shards each weight is
@@ -5091,13 +5095,15 @@ class ModelRunner:
         if mono is not None and mono.live_started:
             raise RuntimeError("retire/reset live requests before recapturing V4 Mono")
 
-    def _reset_failed_capture(self, error: Exception, release_graphs) -> None:
+    def _reset_failed_capture(self, error: Exception) -> None:
         """Degrade to eager and clear partial capture state after a failed recapture."""
+        from atom.rollout.memory_manager import release_cudagraphs
+
         self.graphs_failed = repr(error)
         self.graphs_off = True
         if self.sp_mega_moe is not None:
             self.sp_mega_moe.after_warmup("a failed CUDA-graph capture")
-        release_graphs()
+        release_cudagraphs(self)
         self.req_graph = None
         self.capture_sizes.sort()
         reset_forward_context()
@@ -5115,16 +5121,6 @@ class ModelRunner:
         from atom.rollout.memory_manager import release_cudagraphs
 
         marker = getattr(self, "_graphs_released_for_sleep", False)
-        try:
-            from aiter.dist.parallel_state import release_graph_buffers
-        except ImportError:
-            release_graph_buffers = None
-
-        def _release_graphs() -> None:
-            release_cudagraphs(self)
-            if release_graph_buffers is not None:
-                release_graph_buffers()
-
         world = get_world_group()
         voter = _CaptureVoter(world.cpu_group if world.world_size > 1 else None)
         error = None
@@ -5141,7 +5137,6 @@ class ModelRunner:
                     "graphs": "eager",
                     "capture_s": 0.0,
                     "error": None,
-                    "ca_recoverable": True,
                 }
             try:
                 if eager:
@@ -5156,10 +5151,18 @@ class ModelRunner:
             dropped = True
             with voter.failure_told():
                 torch.cuda.synchronize()
-                _release_graphs()
+                release_cudagraphs(self)
                 torch.cuda.empty_cache()
                 self.graphs_failed = None
                 self.graphs_off = self.enforce_eager
+                if not self._ca_recapture_configured:
+                    logger.warning(
+                        f"[{self.rank_name}] ATOM_ENABLE_RECAPTURE was off at boot; "
+                        "switching custom all-reduce to copy-in now (boot-captured "
+                        "IPC buffers stay resident until restart)"
+                    )
+                    set_custom_all_reduce_recapture()
+                    self._ca_recapture_configured = True
                 voter.vote()
                 self.capture_cudagraph(profile=False)
         except Exception as exc:
@@ -5171,7 +5174,7 @@ class ModelRunner:
         finally:
             self._capture_voter = _CaptureVoter(None)
         if dropped and error is not None:
-            self._reset_failed_capture(error, _release_graphs)
+            self._reset_failed_capture(error)
         self._graphs_released_for_sleep = marker
         return {
             "status": "ok" if error is None else "failed" if dropped else "refused",
@@ -5180,7 +5183,6 @@ class ModelRunner:
             ),
             "capture_s": time.perf_counter() - started,
             "error": None if error is None else repr(error),
-            "ca_recoverable": release_graph_buffers is not None,
         }
 
     @torch.inference_mode()
@@ -5291,6 +5293,12 @@ class ModelRunner:
 
     @torch.inference_mode()
     def capture_cudagraph(self, profile: bool = True):
+        # Switch custom all-reduce communicators to the copy-in capture path once
+        # before the first capture when recapture is enabled, so re-capturing
+        # exports no IPC buffers and leaks nothing (ROCm/aiter#9134).
+        if envs.ATOM_ENABLE_RECAPTURE and not self._ca_recapture_configured:
+            set_custom_all_reduce_recapture()
+            self._ca_recapture_configured = True
         # M3 indexer-only CP puts an all-to-all in the captured decode path, and
         # NCCL sets up peer connections on a group's FIRST collective -- doing
         # that inside a capture hangs. warmup_model() does not cover it: its
