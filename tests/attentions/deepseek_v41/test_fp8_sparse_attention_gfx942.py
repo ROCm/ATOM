@@ -70,31 +70,73 @@ def test_hip_split_policy(fp8_sparse_attention, tokens, avg_keys, splits):
     assert fp8_sparse_attention._hip_num_splits(tokens, avg_keys) == splits
 
 
+@pytest.fixture
+def device(fp8_sparse_attention, monkeypatch):
+    """Pin the live device's arch and CU count behind `_is_hip_device`."""
+
+    def pin(gfx, cus):
+        monkeypatch.setattr(fp8_sparse_attention, "get_gfx_runtime", lambda: gfx)
+        monkeypatch.setattr(fp8_sparse_attention, "_cu_count", lambda: cus)
+        fp8_sparse_attention._is_hip_device.cache_clear()
+
+    yield pin
+    fp8_sparse_attention._is_hip_device.cache_clear()
+
+
 @pytest.mark.parametrize(
-    "switch, gfx, builds",
-    [("1", "gfx942", True), ("0", "gfx942", False), ("1", "gfx950", False)],
+    "gfx, cus, serves",
+    [
+        ("gfx942", 80, True),
+        ("gfx942", 304, False),
+        ("gfx950", 80, False),
+        ("gfx950", 256, False),
+    ],
 )
-def test_warm_up_only_on_gfx942_with_the_switch(
-    fp8_sparse_attention, hip, monkeypatch, switch, gfx, builds
+def test_hip_device_is_the_80_cu_gfx942(fp8_sparse_attention, device, gfx, cus, serves):
+    device(gfx, cus)
+    assert fp8_sparse_attention._is_hip_device() is serves
+
+
+@pytest.mark.parametrize(
+    "switch, gfx, cus, builds",
+    [
+        ("1", "gfx942", 80, True),
+        ("0", "gfx942", 80, False),
+        ("1", "gfx950", 80, False),
+        ("1", "gfx942", 304, False),
+    ],
+)
+def test_warm_up_only_on_the_80_cu_gfx942_with_the_switch(
+    fp8_sparse_attention, hip, monkeypatch, device, switch, gfx, cus, builds
 ):
     calls = []
     monkeypatch.setenv("ATOM_DSV41_FP8_KV_HIP", switch)
-    monkeypatch.setattr(fp8_sparse_attention, "_is_gfx942", lambda: gfx == "gfx942")
+    device(gfx, cus)
     monkeypatch.setattr(hip, "warm_up", calls.append)
     fp8_sparse_attention.warm_up_hip("cuda:0")
     assert calls == (["cuda:0"] if builds else [])
 
 
-def test_other_gfx_keeps_triton_without_building(
-    fp8_sparse_attention, hip, monkeypatch
+@pytest.mark.parametrize("gfx, cus", [("gfx950", 80), ("gfx942", 304)])
+def test_other_device_keeps_triton_without_building(
+    fp8_sparse_attention, hip, monkeypatch, device, gfx, cus
 ):
     def must_not_build(*args, **kwargs):
-        raise AssertionError("asked the gfx942 kernel off gfx942")
+        raise AssertionError("asked the 80-CU gfx942 kernel off that device")
 
     monkeypatch.setenv("ATOM_DSV41_FP8_KV_HIP", "1")
-    monkeypatch.setattr(fp8_sparse_attention, "_is_gfx942", lambda: False)
+    device(gfx, cus)
     monkeypatch.setattr(hip, "applies", must_not_build)
     assert not fp8_sparse_attention.hip_applies(*_cpu_call())
+
+
+def test_the_80_cu_gfx942_asks_the_kernel(
+    fp8_sparse_attention, hip, monkeypatch, device
+):
+    monkeypatch.setenv("ATOM_DSV41_FP8_KV_HIP", "1")
+    device("gfx942", 80)
+    monkeypatch.setattr(hip, "applies", lambda *args: True)
+    assert fp8_sparse_attention.hip_applies(*_cpu_call())
 
 
 def test_switch_off_keeps_triton(fp8_sparse_attention, monkeypatch):

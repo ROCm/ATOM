@@ -2,6 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """gfx942 HIP sparse attention over MXFP8 planes (off: ATOM_DSV41_FP8_KV_HIP=0).
+Used on the 80-CU gfx942 it was measured on (MI308X), see `_HIP_CU_COUNT` in
+`fp8_sparse_attention`; any other device keeps Triton.
 
 The Triton split launches of `sparse_attn_v41_paged_2src_fp8kv` (decode)
 decode each selected row to BF16 in registers before both dots. This kernel

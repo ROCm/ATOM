@@ -26,6 +26,7 @@ from atom.model_ops.v4_kernels.paged_2src import (
     _csa_num_splits,
     _sparse_attn_v4_split_combine_kernel,
 )
+from atom.model_ops.v4_kernels.paged_decode import _cu_count
 from atom.utils import envs
 
 from . import fp8_sparse_attention_gfx942 as _hip
@@ -34,9 +35,13 @@ from .packed_rows import _read_plane
 # The HIP kernel only wins from this many query tokens a call (DSpark verify,
 # multi-request decode); below it Triton is as fast or faster.
 _HIP_MIN_TOKENS = 6
-# Split counts of the HIP kernel: about 160 (token, split) pairs, two per CTA.
+# The HIP kernel was tuned and measured on a gfx942 of this many CUs (MI308X);
+# any other gfx942 (MI300X and MI325X have 304) keeps Triton, which sizes its
+# splits to the device's CU count.
+_HIP_CU_COUNT = 80
+# Split counts of the HIP kernel: (token, split) pairs two a CTA, one CTA a CU.
 _HIP_SPLITS = (20, 10, 5, 3, 2)
-_HIP_PAIRS = 160
+_HIP_PAIRS = 2 * _HIP_CU_COUNT
 
 
 def _hip_num_splits(tokens, avg_keys):
@@ -191,15 +196,16 @@ def _mxfp8_2src_kernel(
 
 
 @cache
-def _is_gfx942():
-    # The live GPU's arch; an older AITER's get_gfx_runtime reads files, too
-    # slow for a per-call dispatch check.
-    return get_gfx_runtime() == "gfx942"
+def _is_hip_device():
+    # The live GPU is the gfx942 of `_HIP_CU_COUNT` CUs the HIP kernel was
+    # measured on; an older AITER's get_gfx_runtime reads files, too slow for
+    # a per-call dispatch check.
+    return get_gfx_runtime() == "gfx942" and _cu_count() == _HIP_CU_COUNT
 
 
 def warm_up_hip(device):
-    """Build the gfx942 HIP kernel for `device` now, before any graph capture."""
-    if envs.ATOM_DSV41_FP8_KV_HIP and _is_gfx942():
+    """Build the HIP kernel for `device` now, before any graph capture."""
+    if envs.ATOM_DSV41_FP8_KV_HIP and _is_hip_device():
         _hip.warm_up(device)
 
 
@@ -214,13 +220,14 @@ def hip_applies(
 ):
     """Whether `sparse_attn_v41_paged_2src_fp8kv` takes the gfx942 HIP kernel
     for this call: switch on, at least `_HIP_MIN_TOKENS` query tokens,
-    contiguous int32 CSR lists, gfx942, and the kernel built."""
+    contiguous int32 CSR lists, a gfx942 of `_HIP_CU_COUNT` CUs, and the
+    kernel built."""
     lists = (kv_indices_prefix, kv_indptr_prefix, kv_indices_extend, kv_indptr_extend)
     return (
         envs.ATOM_DSV41_FP8_KV_HIP
         and query.shape[0] >= _HIP_MIN_TOKENS
         and all(t.dtype == torch.int32 and t.is_contiguous() for t in lists)
-        and _is_gfx942()
+        and _is_hip_device()
         and _hip.applies(
             query,
             tuple(plane.view(torch.uint8) for plane in pool),
