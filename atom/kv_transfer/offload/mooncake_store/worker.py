@@ -165,6 +165,7 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
             master_server_addr=store_pool.master,
             protocol=cfg.protocol,
             rdma_devices=nic or "",
+            local_segment_bytes=cfg.local_segment_bytes,
         )
         # Before the probe, whose put may leave a write behind.
         self._taint_marker = TaintMarker(client)

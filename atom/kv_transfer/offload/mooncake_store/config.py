@@ -57,6 +57,11 @@ class MooncakeStoreOffloadConfig:
     load_pool_mib: int
     save_pool_mib: int
     save_abandon_timeout_s: float
+    # Host DRAM (GiB) each worker mounts into the Store from its own process,
+    # pinned, and puts its objects in first: a load of one is a copy within
+    # the process (hipMemcpy over PCIe), not a transfer to another process.
+    # The master places objects elsewhere once it is full. 0 mounts none.
+    local_segment_gib: int = 0
 
     @property
     def load_pool_bytes(self) -> int:
@@ -65,6 +70,10 @@ class MooncakeStoreOffloadConfig:
     @property
     def save_pool_bytes(self) -> int:
         return self.save_pool_mib * _MIB
+
+    @property
+    def local_segment_bytes(self) -> int:
+        return self.local_segment_gib << 30
 
     def store_masters(self) -> list[StorePool]:
         """Every distinct ``(master, metadata)`` a lookup must ask."""
@@ -182,6 +191,11 @@ def parse_mooncake_store_config(
         save_abandon_timeout_s=_positive_seconds(
             "mooncake_store.save_abandon_timeout_s",
             values.get("save_abandon_timeout_s", 300.0),
+        ),
+        local_segment_gib=offcfg._strict_integer(
+            "mooncake_store.local_segment_gib",
+            values.get("local_segment_gib", 0),
+            minimum=0,
         ),
     )
 
