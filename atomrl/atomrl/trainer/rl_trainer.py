@@ -4961,8 +4961,8 @@ class RLTrainer:
 
             # Legacy correction scales the resulting advantages.
             batch = self._algorithm.compute_advantages(batch)
-            # As on the Ray path: the token count and rollout correction below
-            # cover only the rows the loss trains on.
+            # As on the Ray path: from here the policy loss, the KL and the
+            # global token count cover only the rows the loss trains on.
             _mask_filtered_dapo_rows(batch)
             batch = apply_rollout_correction(batch, self.config)
 
