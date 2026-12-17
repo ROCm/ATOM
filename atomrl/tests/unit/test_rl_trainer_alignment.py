@@ -2829,16 +2829,23 @@ def test_setup_refuses_fewer_groups_than_ranks():
 
 
 @pytest.mark.parametrize("mode", ["seq-mean-token-mean", "token-mean"])
-@pytest.mark.parametrize("epochs", [1, 2])
-def test_non_ray_loss_reporting_is_independent_of_microbatch_size(mode, epochs):
+@pytest.mark.parametrize(("algo", "epochs"), [("grpo", 1), ("grpo", 2), ("dapo", 1)])
+def test_non_ray_loss_reporting_is_independent_of_microbatch_size(algo, mode, epochs):
+    from atomrl.algorithms.dapo import DAPOAlgorithm
     from atomrl.algorithms.grpo import GRPOAlgorithm
 
     def run(micro):
         trainer = _rejection_trainer(False, "remax", None)
         cfg = trainer.config
+        cfg.algorithm.name = algo
         cfg.algorithm.grpo.num_generations = 2
         cfg.algorithm.grpo.num_ppo_epochs = epochs
         cfg.algorithm.grpo.kl_coeff = 0.1
+        cfg.algorithm.dapo.num_generations = 2
+        cfg.algorithm.dapo.kl_coeff = 0.1
+        cfg.algorithm.dapo.dynamic_sampling = False
+        cfg.algorithm.dapo.filter_groups.enable = False
+        cfg.algorithm.dapo.overlong_reward_shaping = False
         cfg.algorithm.loss_agg_mode = mode
         cfg.algorithm.kl_penalty = "kl"
         cfg.val_steps = 0
@@ -2861,7 +2868,7 @@ def test_non_ray_loss_reporting_is_independent_of_microbatch_size(mode, epochs):
         trainer._compute_log_probs_for_model = lambda model, *a, **kw: torch.full(
             (2, 1), -1.5 if model is trainer._ref_model else -1.0
         )
-        trainer._algorithm = GRPOAlgorithm(cfg)
+        trainer._algorithm = (DAPOAlgorithm if algo == "dapo" else GRPOAlgorithm)(cfg)
         trainer._optimizer = SimpleNamespace(
             param_groups=[{"lr": 0.0}], zero_grad=lambda **kw: None, step=lambda: None
         )
@@ -2884,10 +2891,13 @@ def test_non_ray_loss_reporting_is_independent_of_microbatch_size(mode, epochs):
         return trainer.last_metrics
 
     unsplit, split = run(2), run(1)
+    # DAPO normalises advantages within the group, so at a ratio of 1 its
+    # policy term is 0 and the KL term (0.1 * 0.5) carries the check.
+    pg = -1.0 if algo == "grpo" else 0.0
     for key, value in {
-        "loss": -0.95,
-        "loss_pg": -1.0,
-        "loss_total": -0.95,
+        "loss": pg + 0.05,
+        "loss_pg": pg,
+        "loss_total": pg + 0.05,
         "kl": 0.5,
         "entropy": 1.0,
     }.items():
