@@ -739,7 +739,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # buffer-descriptor cap, above which the kernel fails to compile and aborts
     # the process (see atom/model_ops/sparse_indexer_chunk.py).
     # It also sizes the logits workspace (counted in the KV budget) to the larger
-    # of the decode and packed FP8 prefill planes; a lower budget adds launches.
+    # of the decode and prefill planes (packed FP8 prefill rows, or with an FP4
+    # index cache at DCP 1 a step's rows at max_model_len); a lower budget adds
+    # launches.
     "ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB": lambda: int(
         os.getenv("ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB", "2048")
     ),
@@ -1075,6 +1077,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # serial one at verify windows >= ~12 tokens (measured on gfx950), so
     # "auto" keeps practical MTP windows on the serial route.
     "ATOM_REPLAYSSM_ROUTE": lambda: os.getenv("ATOM_REPLAYSSM_ROUTE", "auto").lower(),
+    # Set to 1 to run the SGLang plugin's GDN verify under ReplaySSM (MTP
+    # target-verify) conv, SiLU, q/k/v split and gating in one Triton launch
+    # instead of two: causal_conv1d_update computes the gates in the conv
+    # launch. Read when each GDN layer is built.
+    "ATOM_SGLANG_REPLAYSSM_FUSED_FRONT": lambda: _flag_env(
+        "ATOM_SGLANG_REPLAYSSM_FUSED_FRONT", "0"
+    ),
     # "fp32" | "fp16" | "bf16".  Storage dtype of the KDA temporal state pool,
     # whose per-token traffic dominates KDA decode; the recurrence itself
     # always accumulates in fp32.  fp16 over bf16 when narrowing: the state is
