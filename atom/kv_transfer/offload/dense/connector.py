@@ -199,7 +199,7 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         loading_lookup_ids = {str(req.req_id) for req in load_requests}
         for lookup_id in metadata.lookup_requests_in_step:
             if str(lookup_id) not in loading_lookup_ids:
-                self._lookup_unpin(lookup_id)
+                self._unpin_unloaded_lookup(lookup_id)
         save_ready_event = None
         save_fence_failed = False
         for req in metadata.requests:
@@ -250,6 +250,12 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                         producer_event=save_ready_event,
                     ),
                 )
+
+    def _unpin_unloaded_lookup(self, lookup_id) -> None:
+        """Release the pins of a lookup this step does not load, on the
+        dispatch path (`PrehashedSaveWorkerMixin` can move the release to its
+        save thread)."""
+        self._lookup_unpin(lookup_id)
 
     # -- copy daemon thread ----------------------------------------------
     def _source_group_safe(self, identity: SaveSourceGroupId) -> None:

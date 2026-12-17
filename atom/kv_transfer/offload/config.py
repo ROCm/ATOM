@@ -475,10 +475,11 @@ def build_lmcache_config(
             "set LMCACHE_ENABLE_ASYNC_LOADING=false and remove any conflicting "
             "lmcache.enable_async_loading override."
         )
-    if str(getattr(cfg, "cache_policy", "")).strip().upper() == "ATOM_SLRU":
+    atom_policy = str(getattr(cfg, "cache_policy", "")).strip().upper()
+    if atom_policy in ("ATOM_SLRU", "ATOM_SLRU_PARK", "ATOM_LRU_PARK"):
         from atom.kv_transfer.offload.cache_policy import register_slru_policy
 
-        cfg.cache_policy = "ATOM_SLRU"
+        cfg.cache_policy = atom_policy
         register_slru_policy()
     # cufile GDS has no NVMe-GDS hardware here and hangs on init; force off.
     if getattr(cfg, "use_gds", False):

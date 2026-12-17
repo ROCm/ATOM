@@ -23,6 +23,7 @@ not have access to the worker's transfer tensors.
 from __future__ import annotations
 
 import logging
+import time
 
 from atom.kv_transfer.disaggregation.base import (
     KVConnectorBase,
@@ -30,6 +31,7 @@ from atom.kv_transfer.disaggregation.base import (
 )
 from atom.kv_transfer.offload._offload_common import StateOffloadFace
 from atom.kv_transfer.offload.config import lmcache_save_policy, select_offload_layout
+from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
@@ -160,6 +162,8 @@ class LMCacheOffloadConnector(KVConnectorBase):
 
     def __init__(self, config) -> None:
         self._impl = _build_worker(config)
+        # ATOM_OFFLOAD_DISPATCH_WARN_MS: 0 times nothing.
+        self._dispatch_warn_ms = int(envs.ATOM_OFFLOAD_DISPATCH_WARN_MS)
 
     @property
     def _state_tier(self):
@@ -182,7 +186,23 @@ class LMCacheOffloadConnector(KVConnectorBase):
         self._impl.register_kv_caches(kv_caches, transfer_tensors, num_blocks)
 
     def start_load_kv(self, metadata) -> None:
+        warn_ms = getattr(self, "_dispatch_warn_ms", 0)
+        if not warn_ms:
+            self._impl.start_load_kv(metadata)
+            return
+        # The step's forward follows this call on the same thread: a rank whose
+        # dispatch is slow enters the step's collectives that much late.
+        t0 = time.perf_counter()
         self._impl.start_load_kv(metadata)
+        ms = (time.perf_counter() - t0) * 1e3
+        if ms > warn_ms:
+            logger.warning(
+                "[OFFLOAD-DISPATCH] rank=%s start_load_kv took %.1f ms (> %d ms); "
+                "this rank's forward starts that much late",
+                getattr(self._impl, "_rank", "?"),
+                ms,
+                warn_ms,
+            )
 
     def get_finished(self):
         return self._impl.get_finished()

@@ -2550,3 +2550,129 @@ def test_the_worker_cools_named_chunks_before_the_steps_saves(monkeypatch, polic
 
     worker._tier_backends_do([10], prehashed._make_recent)
     assert backend.cache_policy.get_evict_candidates(backend.hot_cache, 10)[-1] == k0
+
+
+# ------------------------------------------- FIFO return / dispatch (12-17)
+@pytest.mark.parametrize("fifo", [False, True])
+def test_demotions_go_back_in_finish_order_under_fifo_return(
+    lmcache, monkeypatch, fifo
+):
+    """Two demotions of the four coldest blocks, reported one after the other.
+    Without FIFO return the second goes ahead of the first; with it each
+    queues behind those handed back before it, as the blocks were."""
+    if fifo:
+        monkeypatch.setenv("ATOM_OFFLOAD_LAZY_FIFO_RETURN", "1")
+    sched, pool, tier, cold, _ = _cold(lmcache, 4, vacant=4, blocks=400)
+    assert pool.fifo_return is fifo
+    first, second = sched.build_connector_meta().requests
+    _report(sched, [first], tier)
+    _report(sched, [second], tier)
+    assert _saved(sched, cold) == [True] * 4
+    evicted = list(pool.next_evicted(8))
+    if fifo:
+        assert evicted == first.block_ids + second.block_ids
+    else:
+        assert evicted == second.block_ids + first.block_ids
+
+
+def _prehashed_worker():
+    worker = M3OffloadConnector.__new__(M3OffloadConnector)
+    worker._init_worker_common(
+        SimpleNamespace(
+            kv_transfer_config={"kv_role": "offload"}, kv_progress_doorbell_addr=None
+        )
+    )
+    return worker
+
+
+@pytest.mark.parametrize("off_dispatch", [False, True])
+def test_tier_reorder_leaves_the_dispatch_thread_under_the_flag(
+    monkeypatch, off_dispatch
+):
+    """`start_load_kv` runs right before the step's forward: under
+    ATOM_OFFLOAD_TIER_OPS_OFF_DISPATCH the CPU-tier reorder (which takes
+    LMCache's tier lock) runs on the save thread, ahead of the step's saves."""
+    import threading
+
+    from atom.kv_transfer.offload import prehashed
+
+    if off_dispatch:
+        monkeypatch.setenv("ATOM_OFFLOAD_TIER_OPS_OFF_DISPATCH", "1")
+    worker = _prehashed_worker()
+    seen = []
+    worker._tier_backends_do = lambda hashes, op: seen.append(
+        (threading.current_thread() is threading.main_thread(), list(hashes), op)
+    )
+    meta = LMCacheOffloadMetadata()
+    meta.tier_cold_chunks = [11, 12]
+    worker.start_load_kv(meta)
+    worker.close()  # joins the save thread
+    assert seen == [(not off_dispatch, [11, 12], prehashed._make_coldest)]
+
+
+@pytest.mark.parametrize("off_dispatch", [False, True])
+def test_unloaded_lookup_pins_leave_the_dispatch_thread_under_the_flag(
+    monkeypatch, off_dispatch
+):
+    """A lookup the step does not load has its pins released. Off: LMCache's
+    `lookup_unpin` on the dispatch path. Under ATOM_OFFLOAD_TIER_OPS_OFF_DISPATCH
+    its pin record leaves the engine on the dispatch path (the next lookup of
+    that id starts a record of its own) and its pins are released on the save
+    thread; a lookup without a record still goes to `lookup_unpin`."""
+    import threading
+
+    if off_dispatch:
+        monkeypatch.setenv("ATOM_OFFLOAD_TIER_OPS_OFF_DISPATCH", "1")
+    worker = _prehashed_worker()
+    calls = []
+
+    def on_main():
+        return threading.current_thread() is threading.main_thread()
+
+    class Storage:
+        def batched_unpin(self, keys, locations):
+            calls.append(("batched_unpin", on_main(), tuple(keys), tuple(locations)))
+
+    class Engine:
+        def __init__(self):
+            self.lookup_pins = {"7": {"LocalCPUBackend": ["k1", "k2"]}}
+            self.storage_manager = Storage()
+
+        def lookup_unpin(self, lookup_id):
+            calls.append(("lookup_unpin", on_main(), lookup_id))
+
+    worker._engine = engine = Engine()
+    meta = LMCacheOffloadMetadata()
+    meta.lookup_requests_in_step = ["7", "8"]  # "8" pinned nothing
+    worker.start_load_kv(meta)
+    record_left = "7" in engine.lookup_pins
+    worker.close()  # joins the save thread
+    if off_dispatch:
+        assert not record_left
+        assert set(calls) == {
+            ("lookup_unpin", True, "8"),
+            ("batched_unpin", False, ("k1", "k2"), ("LocalCPUBackend",)),
+        }
+    else:
+        assert record_left
+        assert calls == [("lookup_unpin", True, "7"), ("lookup_unpin", True, "8")]
+
+
+def test_slow_dispatch_is_logged_with_its_rank(monkeypatch, caplog):
+    """ATOM_OFFLOAD_DISPATCH_WARN_MS: a rank whose dispatch outlasts it says so."""
+    import logging
+
+    monkeypatch.setenv("ATOM_OFFLOAD_DISPATCH_WARN_MS", "5")
+    shell = LMCacheOffloadConnector.__new__(LMCacheOffloadConnector)
+    shell._impl = SimpleNamespace(_rank=2, start_load_kv=lambda meta: time.sleep(0.03))
+    from atom.utils import envs
+
+    shell._dispatch_warn_ms = int(envs.ATOM_OFFLOAD_DISPATCH_WARN_MS)
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        shell.start_load_kv(None)
+    assert any("[OFFLOAD-DISPATCH] rank=2" in r.getMessage() for r in caplog.records)
+    caplog.clear()
+    shell._impl = SimpleNamespace(_rank=2, start_load_kv=lambda meta: None)
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        shell.start_load_kv(None)
+    assert not caplog.records

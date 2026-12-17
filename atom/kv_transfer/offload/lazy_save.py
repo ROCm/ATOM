@@ -21,7 +21,11 @@ own prompt:
   part of reports a failure). A reported store marks them saved; reported or
   not (a failure, which also pauses demotions, or no report within the save
   abandon window) they are unpinned to the head of their queue
-  (`BlockPool.free(coldest=True)`), where they were found.
+  (`BlockPool.free(coldest=True)`), where they were found. Each demotion's
+  blocks then go ahead of those every earlier demotion handed back, so the
+  first demoted (the coldest) are evicted last of them;
+  `ATOM_OFFLOAD_LAZY_FIFO_RETURN` (off by default) queues them in the order
+  demotions finish instead (`BlockPool.set_fifo_return`).
 * Write-back. Keyed unsaved blocks are the pool's dirty blocks
   (`BlockPool.set_write_back`): an allocation evicts every clean block with
   content (vacant, keyless, or one the tier holds) before it evicts one, and
@@ -275,6 +279,12 @@ class LazySaveSchedulerMixin:
                 int(_DUP_RECLAIM_HELD_SHARE * block_manager.kv.num_blocks),
             )
         block_manager.kv.set_write_back(self._is_dirty)
+        if envs.ATOM_OFFLOAD_LAZY_FIFO_RETURN:
+            block_manager.kv.set_fifo_return(True)
+            logger.info(
+                "LMCache lazy: FIFO return on (blocks a demotion stored are "
+                "evicted in the order demotions finish)"
+            )
 
     def _is_dirty(self, block_id: int) -> bool:
         """Whether HBM evicting `block_id` loses content the tier lacks: a
@@ -614,8 +624,11 @@ class LazySaveSchedulerMixin:
             # Back in the window unsaved.
             self._looked_at = None
         pool = self._block_manager.kv
-        # Last first, so the first ends up coldest, as it was.
-        for block_id in reversed(block_ids):
+        # Each joins the tail of the returned queue under FIFO return, so
+        # first first; otherwise the head of its queue, so last first. Either
+        # way the first ends up the coldest of them, as it was.
+        order = block_ids if pool.fifo_return else reversed(block_ids)
+        for block_id in order:
             pool.free(block_id, coldest=True)
 
     def connector_completion(self, completion):

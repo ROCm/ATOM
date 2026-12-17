@@ -510,6 +510,18 @@ class PrehashedSaveSchedulerMixin:
         )
 
 
+def _tier_scan_steps(engine) -> int:
+    """Entries the CPU tier's victim searches examined so far (the ATOM
+    policies count them, `cache_policy.SLRUCachePolicy.scan_steps`); 0 for a
+    policy that does not count."""
+    storage_manager = getattr(engine, "storage_manager", None)
+    backends = getattr(storage_manager, "storage_backends", None) or {}
+    return sum(
+        int(getattr(getattr(backend, "cache_policy", None), "scan_steps", 0) or 0)
+        for backend in backends.values()
+    )
+
+
 def _make_coldest(backend, key) -> None:
     """Put a CPU-tier chunk first in its backend's eviction order."""
     coldest = getattr(backend.cache_policy, "make_coldest", None)
@@ -518,6 +530,16 @@ def _make_coldest(backend, key) -> None:
     elif isinstance(backend.hot_cache, OrderedDict):
         # LMCache's LRU evicts in the mapping's order.
         backend.hot_cache.move_to_end(key, last=False)
+
+
+def _log_pin_release_failure(future) -> None:
+    """A pin release the save thread ran (`_unpin_unloaded_lookup`) raised:
+    its chunks stay pinned, so say so instead of losing it in the future."""
+    if future.cancelled():
+        return
+    exc = future.exception()
+    if exc is not None:
+        logger.warning("LMCache offload: releasing lookup pins failed", exc_info=exc)
 
 
 def _make_recent(backend, key) -> None:
@@ -535,8 +557,64 @@ class PrehashedSaveWorkerMixin:
     def start_load_kv(self, metadata) -> None:
         cold = getattr(metadata, "tier_cold_chunks", None)
         if cold:
-            self._tier_backends_do(cold, _make_coldest)
+            if self._tier_ops_off_dispatch():
+                # Submitted ahead of this step's demotions (below, in
+                # `super().start_load_kv`): the save thread runs them in that
+                # order (one save worker, the default; with more, a demotion of
+                # the same chunk may store first, which costs room only).
+                self._save_executor.submit(
+                    self._tier_backends_do, list(cold), _make_coldest
+                )
+            else:
+                self._tier_backends_do(cold, _make_coldest)
         super().start_load_kv(metadata)
+
+    def _tier_ops_off_dispatch(self) -> bool:
+        """`ATOM_OFFLOAD_TIER_OPS_OFF_DISPATCH`, read once per worker.
+
+        `start_load_kv` runs on the worker's RPC thread right before the
+        step's forward. `_tier_backends_do` and LMCache's `lookup_unpin` take
+        LMCache's CPU-tier lock, which this rank's save thread holds while it
+        evicts for a store and its load and lookup-server threads take too: a
+        rank whose tier is busy starts its forward late, and the other ranks
+        wait for it in the step's first collective.
+        """
+        flag = getattr(self, "_tier_ops_off_dispatch_flag", None)
+        if flag is None:
+            flag = bool(envs.ATOM_OFFLOAD_TIER_OPS_OFF_DISPATCH)
+            self._tier_ops_off_dispatch_flag = flag
+        return flag
+
+    def _unpin_unloaded_lookup(self, lookup_id) -> None:
+        """Under `ATOM_OFFLOAD_TIER_OPS_OFF_DISPATCH`: take the lookup's pin
+        record off LMCache's engine here, which needs no lock, and release
+        its pins on the save thread, ahead of this step's demotions.
+
+        The record goes now, not later: a lookup id holds one record, which
+        the next lookup of that id replaces (releasing the old one first), so
+        a release by id on another thread could release the next lookup's
+        pins instead. Pins are counted (`MemoryObj.pin_count`), so releasing
+        this record's after a later lookup pinned the same chunk leaves that
+        pin in place. A lookup without a record goes to LMCache's own call,
+        which then takes no lock either.
+        """
+        if not self._tier_ops_off_dispatch():
+            super()._unpin_unloaded_lookup(lookup_id)
+            return
+        engine = getattr(self, "_engine", None)
+        pins = getattr(engine, "lookup_pins", None)
+        record = pins.pop(str(lookup_id), None) if pins is not None else None
+        if not record:
+            super()._unpin_unloaded_lookup(lookup_id)
+            return
+        future = self._save_executor.submit(self._release_pin_record, record)
+        future.add_done_callback(_log_pin_release_failure)
+
+    def _release_pin_record(self, record) -> None:
+        """Release one lookup's pins, as LMCache's `lookup_unpin` does."""
+        storage_manager = self._engine.storage_manager
+        for location, keys in record.items():
+            storage_manager.batched_unpin(keys, [location])
 
     def _tier_backends_do(self, hashes, op) -> None:
         """Apply `op(backend, key)` to the CPU tier's entries for `hashes`,
@@ -609,7 +687,10 @@ class PrehashedSaveWorkerMixin:
         synchronize = getattr(producer_event, "synchronize", None)
         if synchronize is not None:
             synchronize()
+        t_fenced = time.perf_counter()
         engine = self._engine
+        profile = self._profile_enabled()
+        scan0 = _tier_scan_steps(engine) if profile else 0
         must_store_all = prehashed.must_store_all
         is_passive = getattr(engine, "_is_passive", None)
         if (
@@ -653,6 +734,7 @@ class PrehashedSaveWorkerMixin:
             memory_objs.append(memory_obj)
             starts.append(chunk_start)
             ends.append(chunk_start + chunk)
+        t_allocated = time.perf_counter()
         if memory_objs:
             self._reset_gpu_connector_transfer_stats()
             gpu_connector = engine.gpu_connector
@@ -679,12 +761,16 @@ class PrehashedSaveWorkerMixin:
             storage_manager.batched_put(
                 keys, memory_objs, transfer_spec=None, location=engine.store_location
             )
-        if self._profile_enabled():
+        if profile:
             stats = self._last_gpu_connector_transfer_stats()
+            # fence_ms: the wait for the producing step's kernels; alloc_ms: the
+            # tier's allocations, evictions included, under its CPU lock;
+            # evict_scan: the entries the tier's victim searches examined.
             logger.info(
                 "[OFFLOAD-SAVE-PROF] rank=%s req=%s prehashed start=%d chunks=%d "
                 "stored=%d total_bytes=%d producer_fenced=%d pack_ms=%.2f "
-                "copy_ms=%.2f sync_ms=%.2f total_ms=%.2f",
+                "copy_ms=%.2f sync_ms=%.2f fence_ms=%.2f alloc_ms=%.2f "
+                "evict_scan=%d total_ms=%.2f",
                 getattr(self, "_rank", "?"),
                 req.req_id,
                 start,
@@ -695,6 +781,9 @@ class PrehashedSaveWorkerMixin:
                 float(stats.get("pack_ms", 0.0)),
                 float(stats.get("copy_ms", 0.0)),
                 float(stats.get("sync_ms", 0.0)),
+                (t_fenced - t0) * 1000,
+                (t_allocated - t_fenced) * 1000,
+                _tier_scan_steps(engine) - scan0,
                 (time.perf_counter() - t0) * 1000,
             )
         if held and (

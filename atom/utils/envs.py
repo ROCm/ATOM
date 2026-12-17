@@ -2558,6 +2558,27 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # evicts it, so a chunk both tiers hold costs the tier no room
     # (lazy_save.py). Off by default.
     "ATOM_OFFLOAD_LAZY_EXCLUSIVE": lambda: _flag_env("ATOM_OFFLOAD_LAZY_EXCLUSIVE"),
+    # save_policy lazy: the blocks a finished demotion hands back to HBM's free
+    # list queue for eviction in the order demotions finish, behind the ones
+    # handed back earlier, instead of each demotion's going ahead of all of
+    # them (`BlockPool.set_fifo_return`). Off by default.
+    "ATOM_OFFLOAD_LAZY_FIFO_RETURN": lambda: _flag_env("ATOM_OFFLOAD_LAZY_FIFO_RETURN"),
+    # In-process lmcache_offload, the workers with prehashed saves (M3's, the
+    # lazy dense one): the CPU-tier calls a step's
+    # metadata asks of a TP worker -- reordering the tier's copies of chunks
+    # HBM holds (`tier_cold_chunks`) and releasing the pins of lookups the step
+    # does not load -- run on its save thread, ahead of the step's demotions,
+    # instead of on the dispatch path ahead of the forward, which then never
+    # waits for LMCache's CPU-tier lock (prehashed.py). Off by default.
+    "ATOM_OFFLOAD_TIER_OPS_OFF_DISPATCH": lambda: _flag_env(
+        "ATOM_OFFLOAD_TIER_OPS_OFF_DISPATCH"
+    ),
+    # Milliseconds a TP worker's connector dispatch (`start_load_kv`, ahead of
+    # the forward) may take before it logs a warning with its rank; 0 logs
+    # nothing. A slow rank enters the step's collectives late.
+    "ATOM_OFFLOAD_DISPATCH_WARN_MS": lambda: _nonnegative_int_env(
+        "ATOM_OFFLOAD_DISPATCH_WARN_MS", 0
+    ),
     # save_policy lazy: with the CPU tier full, each demotion also reclaims the
     # tier's copy of one chunk HBM holds per two chunks it stores, most recently
     # used first, and keys that block unsaved (lazy_save.py). On by default;

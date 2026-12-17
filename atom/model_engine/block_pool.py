@@ -82,6 +82,13 @@ class BlockPool(KVBlockPool):
     claimable, and evicts the next clean one; held blocks go only once no clean
     block with content is left, coldest first, counted in
     `blocks_evicted_dirty`. The writer stores them meanwhile (`held_blocks`).
+
+    Optional FIFO return (`set_fifo_return`): a probationary block freed
+    `coldest` (a lazy demotion handing back what it stored) joins `_returned`,
+    which `_take_free` spends before `_cached`, in the order the blocks came
+    back. Without it each such block goes to the head of `_cached`, so the
+    blocks of the last demotion to finish are evicted before those of every
+    demotion that finished earlier -- the oldest content the longest-lived.
     """
 
     def __init__(
@@ -136,6 +143,10 @@ class BlockPool(KVBlockPool):
         # class doc); empty without `set_write_back`.
         self._held: OrderedDict[int, float] = OrderedDict()
         self._is_dirty: Callable[[int], bool] | None = None
+        # Probationary blocks freed `coldest` under `set_fifo_return`, in the
+        # order they came back; spent before `_cached`. Empty otherwise.
+        self._returned: OrderedDict[int, float] = OrderedDict()
+        self.fifo_return = False
         self._free: set[int] = set(self._vacant)
         self._used: set[int] = set()
         # Raw PAGE units reserved by multi-unit objects such as state checkpoints.
@@ -186,13 +197,28 @@ class BlockPool(KVBlockPool):
         it. Lazy: consume it before changing the pool. Held blocks are not in
         it (`held_blocks`)."""
         vacant = len(self._free) - self.num_reusable_free
-        return islice(chain(self._cached, self._protected), max(0, count - vacant))
+        return islice(
+            chain(self._returned, self._cached, self._protected),
+            max(0, count - vacant),
+        )
 
     def set_write_back(self, is_dirty: Callable[[int], bool] | None) -> None:
         """Evict clean blocks before dirty ones (class doc). `is_dirty(block_id)`
         runs on each free block with content an allocation reaches: keep it
         cheap. None turns it off; blocks held by then stay last."""
         self._is_dirty = is_dirty
+
+    def set_fifo_return(self, on: bool) -> None:
+        """Queue probationary blocks freed `coldest` in the order they come
+        back, ahead of `_cached` (class doc). Turning it off moves the queue,
+        in its order, to the head of `_cached`."""
+        on = bool(on)
+        if not on and self._returned:
+            for block_id, released in reversed(self._returned.items()):
+                self._cached[block_id] = released
+                self._cached.move_to_end(block_id, last=False)
+            self._returned.clear()
+        self.fifo_return = on
 
     def held_blocks(self):
         """The free blocks an allocation passed over as dirty, coldest first.
@@ -219,7 +245,12 @@ class BlockPool(KVBlockPool):
         vacant count, which is the number that actually has to reach zero
         before `blocks_evicted` can start moving.
         """
-        return len(self._cached) + len(self._protected) + len(self._held)
+        return (
+            len(self._returned)
+            + len(self._cached)
+            + len(self._protected)
+            + len(self._held)
+        )
 
     def next_reusable_release(self) -> float | None:
         """Release time of the cached block `_take_free` spends next, or None.
@@ -228,12 +259,12 @@ class BlockPool(KVBlockPool):
         the vacant ones destroys. Stale entries are skipped, as `_take_free`
         skips them.
         """
-        cached = self._cached
+        cached = self._returned or self._cached
         if cached:  # the usual answer: the front entry is live
             block_id = next(iter(cached))
             if block_id in self._free and self.blocks[block_id].hash != -1:
                 return cached[block_id]
-        for container in (cached, self._protected, self._held):
+        for container in (self._returned, self._cached, self._protected, self._held):
             for block_id, released in container.items():
                 if block_id in self._free and self.blocks[block_id].hash != -1:
                     return released
@@ -327,6 +358,7 @@ class BlockPool(KVBlockPool):
         # Every free block is vacant now, and which container an id is in is
         # only ever decided from its hash — so the split has to be redrawn
         # here rather than left to drift.
+        self._returned.clear()
         self._cached.clear()
         self._protected.clear()
         self._held.clear()
@@ -374,7 +406,7 @@ class BlockPool(KVBlockPool):
                 self._free.discard(block_id)
                 return block_id
         is_dirty = self._is_dirty
-        for queue in (self._cached, self._protected):
+        for queue in (self._returned, self._cached, self._protected):
             while queue:
                 block_id, released = queue.popitem(last=False)
                 if block_id in self._free and self.blocks[block_id].hash != -1:
@@ -407,6 +439,7 @@ class BlockPool(KVBlockPool):
         leftover entry is only a wasted pop.
         """
         self._free.discard(block_id)
+        self._returned.pop(block_id, None)
         self._cached.pop(block_id, None)
         self._protected.pop(block_id, None)
         self._held.pop(block_id, None)
@@ -457,7 +490,9 @@ class BlockPool(KVBlockPool):
 
         `coldest` puts a block with content back at the head of its queue
         instead of the tail, to be evicted first, for a holder that took it
-        from there only to copy it out (a lazy offload demotion).
+        from there only to copy it out (a lazy offload demotion). Under
+        `set_fifo_return` a probationary one joins the tail of `_returned`
+        instead: blocks handed back earlier stay ahead of it.
         """
         if block_id in self._raw_unit_owner:
             raise AssertionError(
@@ -471,7 +506,9 @@ class BlockPool(KVBlockPool):
         self._free.add(block_id)
         if block.hash != -1:
             released = monotonic() if self.stamp_release else 0.0
-            if coldest:
+            if coldest and self.fifo_return and block_id not in self._reused:
+                self._returned[block_id] = released
+            elif coldest:
                 # At the head before the trim: a full protected queue then
                 # demotes this block rather than a hotter one.
                 queue = self._protected if block_id in self._reused else self._cached
