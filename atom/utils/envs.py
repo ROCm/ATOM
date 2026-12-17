@@ -1398,6 +1398,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_GRAPH_SIDE_STREAMS": lambda: _flag_env(
         "ATOM_GRAPH_SIDE_STREAMS", _graph_side_streams_default()
     ),
+    # DSpark draft: shared expert inline on the routed stream (no graph side branch).
+    "ATOM_DSPARK_SHARED_EXPERT_INLINE": lambda: os.getenv(
+        "ATOM_DSPARK_SHARED_EXPERT_INLINE", "1"
+    )
+    == "1",
     # Dual-stream MoE only when num_tokens <= threshold; 0 disables dual-stream registration.
     "ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD": lambda: int(
         os.getenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "1024")

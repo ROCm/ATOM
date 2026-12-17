@@ -338,7 +338,14 @@ class DeepseekV41DSpark(DSparkDraftModel):
         # The backbone's, handed down: the two models never run at once, so a
         # stream of its own would buy nothing. Absent when built offline,
         # which is also where nothing is fast enough to care.
-        self.alt_stream = alt_stream
+        # ATOM_DSPARK_SHARED_EXPERT_INLINE (default on): the draft's shared
+        # expert runs inline on the routed stream instead of a forked side
+        # branch. Under graph replay HIP binds that branch to one of
+        # GPU_MAX_HW_QUEUES hardware queues; on the ranks where it lands with
+        # the launch queue it ran after the routed combine, so those ranks
+        # reached every next draft MoE ~50 us late and the others waited for
+        # them in its dispatch (ATOM#3748 has the queue binding).
+        self.alt_stream = None if envs.ATOM_DSPARK_SHARED_EXPERT_INLINE else alt_stream
         self.mtp = nn.ModuleList(
             # The stage index, not the topology's layer id: this prefix names
             # the module's own parameters, and `nn.ModuleList` numbers them
