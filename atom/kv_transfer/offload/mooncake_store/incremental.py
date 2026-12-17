@@ -147,6 +147,8 @@ class StoreIncrementalMixin:
         self._incr_loads: dict[str, tuple] = {}
         # sid -> (seq, blocks) of each promoted piece still being put.
         self._incr_pins: dict[str, tuple] = {}
+        # Most blocks the pre-writes pinned at once this stats interval.
+        self._incr_pinned_peak = 0
         self._incr_next_check = 0.0
         self._incr_next_stats = time.monotonic() + _STATS_INTERVAL_S
         self.incremental_stats: Counter = Counter()
@@ -577,17 +579,22 @@ class StoreIncrementalMixin:
                     break
                 if self._incr_ready(record, tail):
                     pinned += self._incr_promote(sid, record, cap - pinned)
+            self._incr_pinned_peak = max(self._incr_pinned_peak, pinned)
         if now >= self._incr_next_stats:
             self._incr_next_stats = now + _STATS_INTERVAL_S
             logger.info(
                 "[OFFLOAD-INCREMENTAL] records=%d writing=%d queued_removals=%d %s "
-                "truncated_late_saves=%d",
+                "truncated_late_saves=%d pinned=%d pinned_peak=%d pin_cap=%d",
                 len(self._incr_records),
                 len(self._incr_writes),
                 len(self._incr_queue),
                 " ".join(f"{k}={v}" for k, v in sorted(self.incremental_stats.items())),
                 int(getattr(self, "total_truncated_late_saves", 0)),
+                self._incr_pinned_blocks(),
+                self._incr_pinned_peak,
+                self._incr_pin_cap(),
             )
+            self._incr_pinned_peak = 0  # the peak of each stats interval
 
 
 __all__ = [
