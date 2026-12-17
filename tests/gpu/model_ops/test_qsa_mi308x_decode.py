@@ -60,7 +60,7 @@ def test_qsa_sparse_paged_gqa_split_k_and_l1_parity(monkeypatch):
     scale = head_dim**-0.5
 
     recorded = []
-    real_kernel = qsa._qsa_sparse_paged_gqa_kernel
+    real_kernel = qsa._sparse_paged_gqa
 
     class _SpyKernel:
         def __getitem__(self, grid):
@@ -74,7 +74,7 @@ def test_qsa_sparse_paged_gqa_split_k_and_l1_parity(monkeypatch):
 
             return _call
 
-    monkeypatch.setattr(qsa, "_qsa_sparse_paged_gqa_kernel", _SpyKernel())
+    monkeypatch.setattr(qsa, "_sparse_paged_gqa", _SpyKernel())
     monkeypatch.setattr(qsa, "get_gfx_runtime", lambda: "gfx942")
     monkeypatch.setattr(qsa, "_is_gfx1250", lambda: False)
 

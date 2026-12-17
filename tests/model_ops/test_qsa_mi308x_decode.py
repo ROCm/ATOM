@@ -99,7 +99,7 @@ def test_qsa_sparse_paged_gqa_mi308x_launch_gating(
 
             return _launch
 
-    monkeypatch.setattr(qsa, "_qsa_sparse_paged_gqa_kernel", _FakeKernel())
+    monkeypatch.setattr(qsa, "_sparse_paged_gqa", _FakeKernel())
     monkeypatch.setattr(qsa, "reduce_split_k", lambda *a, **kw: None)
     monkeypatch.setattr(qsa, "get_cu_num", lambda: num_cu)
     monkeypatch.setattr(qsa, "get_gfx_runtime", lambda: gfx)
