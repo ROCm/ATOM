@@ -423,6 +423,47 @@ def test_config_construction_checks_mixed_capability(monkeypatch, enabled, chunk
         )
 
 
+@pytest.mark.parametrize("widths", [(), (256,)])
+def test_mixed_rollout_rejects_hook_export_only_with_recorded_buckets(
+    monkeypatch, widths
+):
+    import torch
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter():
+        from atom.models.deepseek_v4 import DeepseekV4ForCausalLM
+        from atom.rollout.model_runner_ext import RLHFModelRunner
+        from atom.utils.region_graph import TokenGraph
+
+        model = object.__new__(DeepseekV4ForCausalLM)
+        torch.nn.Module.__init__(model)
+        model.model = torch.nn.Module()
+        model.model.layers = torch.nn.ModuleList([torch.nn.Identity()])
+        runner = object.__new__(RLHFModelRunner)
+        runner.model = model
+        runner.label = "rollout"
+        runner.config = SimpleNamespace(enable_mixed_prefill_decode=True)
+        monkeypatch.setitem(TokenGraph._sizes, "prefill", widths)
+        monkeypatch.setitem(
+            sys.modules,
+            "torchspec.config.mooncake_config",
+            SimpleNamespace(MooncakeConfig=dict),
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "torchspec.transfer.mooncake.eagle_store",
+            SimpleNamespace(EagleMooncakeStore=lambda cfg: cfg),
+        )
+        if widths:
+            with pytest.raises(ValueError, match="decoder-layer hooks"):
+                runner.configure_hidden_states([0], {})
+            assert not runner._extract_mode
+            assert not hasattr(runner, "_mooncake_store")
+        else:
+            assert runner.configure_hidden_states([0], {}) == [0]
+            assert runner._extract_mode and runner._use_hook_capture
+
+
 def test_config_refusal_survives_python_optimization():
     script = """
 import runpy, sys, pytest
