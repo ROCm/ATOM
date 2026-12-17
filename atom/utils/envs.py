@@ -80,27 +80,23 @@ def _preload_mode() -> str:
 
 
 @functools.lru_cache(maxsize=1)
+def _gfx_runtime() -> str | None:
+    """The GPU architecture this process runs on, e.g. "gfx950" (MI355X) or
+    "gfx1250" (MI455X); None where it cannot tell (no aiter, no GPU)."""
+    try:
+        from aiter.jit.utils.chip_info import get_gfx_runtime
+
+        return get_gfx_runtime()
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _runs_on_gfx950() -> bool:
-    """The GPU this process runs on is MI355X (gfx950); False where it cannot
-    tell (no aiter, no GPU)."""
-    try:
-        from aiter.jit.utils.chip_info import get_gfx_runtime
-
-        return get_gfx_runtime() == "gfx950"
-    except Exception:  # noqa: BLE001
-        return False
+    return _gfx_runtime() == "gfx950"
 
 
-@functools.lru_cache(maxsize=1)
 def _runs_on_gfx1250() -> bool:
-    """The GPU this process runs on is MI455X (gfx1250); False where it cannot
-    tell (no aiter, no GPU)."""
-    try:
-        from aiter.jit.utils.chip_info import get_gfx_runtime
-
-        return get_gfx_runtime() == "gfx1250"
-    except Exception:  # noqa: BLE001
-        return False
+    return _gfx_runtime() == "gfx1250"
 
 
 def _graph_side_streams_default() -> str:
