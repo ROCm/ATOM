@@ -68,6 +68,7 @@ use crate::core::placement::backend::vllm::{
 };
 use crate::core::placement::backend::{BackendAdapter, RELEASED_PREFILL_DEADLINE};
 use crate::core::{Worker, WorkerLoadGuard};
+use crate::observability::{metrics::metrics_labels, route_trace};
 use crate::routers::prepare::generation_payload::GenerationPayload;
 use crate::routers::token_handle::engine_error::EngineError;
 use crate::routers::token_handle::token_chunk::{FinishReason, TokenChunk};
@@ -423,6 +424,10 @@ pub(crate) async fn dispatch_vllm_mooncake(
         "vLLM Mooncake P/D over gRPC"
     );
 
+    // Both legs go out now: each is counted, and logged for a sampled request,
+    // as every other pair's legs are (#4360).
+    route_trace::record_dispatch(metrics_labels::WORKER_PREFILL, prefill);
+    route_trace::record_dispatch(metrics_labels::WORKER_DECODE, decode);
     let mut prefill_task = PrefillTask::spawn(
         VllmCall::new(prefill_client, prefill_req),
         prefill.url().to_string(),

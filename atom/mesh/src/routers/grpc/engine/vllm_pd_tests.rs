@@ -1521,6 +1521,47 @@ async fn single_vllm_worker_refuses_several_completions_before_dispatch() {
     assert_eq!(w.request_count(), 0);
 }
 
+/// A vLLM Mooncake pair counts both its legs as sent, as every other pair
+/// does (`route_trace::record_dispatch`).
+#[tokio::test]
+async fn a_vllm_pair_counts_both_legs_as_sent() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let p = spawn_mock(Behavior::Prefill {
+        delay_ms: 0,
+        finish_reason: "length",
+    })
+    .await;
+    let d = spawn_mock(Behavior::Decode {
+        tokens: vec![5, 6],
+        delay_ms: 0,
+        then_hang: false,
+    })
+    .await;
+    let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+    let workers = [prefill_worker(&p, bport), decode_worker(&d)];
+    let (router, _) = router_over(BackendType::Vllm, &workers).await;
+    let router = router.expect("a vLLM gRPC P/D router");
+    let body = json!({"input_ids": [11, 12, 13], "sampling_params": {"max_new_tokens": 8}});
+    let body: GenerateBody = serde_json::from_value(body).unwrap();
+    let response = router.route_generate(None, &body, Some("m")).await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+
+    let rendered = handle.render();
+    for (pool, worker) in [("prefill", &workers[0]), ("decode", &workers[1])] {
+        let labels = format!(
+            r#"pool="{pool}",worker="{}",dp_rank="none""#,
+            worker.base_url()
+        );
+        let line = format!("mesh_selected_dp_rank_total{{{labels}}} 1");
+        assert!(rendered.contains(&line), "{line}\n{rendered}");
+    }
+}
+
 // ------------------------------------------------------------ router wiring
 
 /// The gRPC P/D router of model "m" over `workers`, with `backend`, as
