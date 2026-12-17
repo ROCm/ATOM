@@ -146,6 +146,7 @@ def _prepare_model_atom_rtpllm(
             quant_exclude_name_mapping=getattr(
                 model_cls, "quant_exclude_name_mapping", {}
             ),
+            model_class=model_cls,
         )
     else:
         atom_config.quant_config.remap_layer_name(
@@ -154,6 +155,7 @@ def _prepare_model_atom_rtpllm(
             quant_exclude_name_mapping=getattr(
                 model_cls, "quant_exclude_name_mapping", {}
             ),
+            model_class=model_cls,
         )
 
     set_attn_cls()

@@ -33,10 +33,15 @@ from atom.model_engine.block_manager import BlockManager, draft_kv_lookahead
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Sequence
 from atom.sampling_params import SamplingParams
+from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
 
 
 def spec(k, dspark=False):
-    return SimpleNamespace(num_speculative_tokens=k, use_dspark=lambda: dspark)
+    return SimpleNamespace(
+        num_speculative_tokens=k,
+        use_dspark=lambda: dspark,
+        block_drafter_profile=DSPARK_BLOCK_DRAFTER if dspark else None,
+    )
 
 
 def make_scheduler(k, block, dspark=False, **overrides):
@@ -139,8 +144,10 @@ def test_a_block_drafter_reaches_one_position_further(k):
     """DSpark writes `anchor + 1 .. anchor + k` with `anchor <= C - 1`, i.e.
     through `C + k - 1`: `k` positions past `len(seq)`, not the serial `k - 1`.
     The missing one lands in physical block 0 on a fully accepted step."""
-    assert draft_kv_lookahead(k, block_drafter=True) == k
-    assert draft_kv_lookahead(k, block_drafter=True) == draft_kv_lookahead(k) + 1
+    assert draft_kv_lookahead(k, profile=DSPARK_BLOCK_DRAFTER) == k
+    assert (
+        draft_kv_lookahead(k, profile=DSPARK_BLOCK_DRAFTER) == draft_kv_lookahead(k) + 1
+    )
 
 
 # ── The real scheduler path ─────────────────────────────────────────────────

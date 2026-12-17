@@ -5,6 +5,7 @@ import os
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import (
     Protocol,
     TypeVar,
@@ -266,6 +267,38 @@ def mask_pos0_inputs_embeds(
     unaffected.
     """
     return torch.where(positions.unsqueeze(-1) == 0, 0, inputs_embeds)
+
+
+def validate_aux_hidden_state_layers(
+    layers: Sequence[int], num_layers: int
+) -> tuple[int, ...]:
+    """Validate one-based decoder output boundaries used by server plugins."""
+    resolved = tuple(int(layer) for layer in layers)
+    if any(layer <= 0 or layer > num_layers for layer in resolved):
+        raise ValueError(
+            f"auxiliary layers must be in [1, {num_layers}], got {resolved}"
+        )
+    if any(left >= right for left, right in pairwise(resolved)):
+        raise ValueError(
+            f"auxiliary layers must be strictly increasing, got {resolved}"
+        )
+    return resolved
+
+
+def default_aux_hidden_state_layers(num_layers: int) -> tuple[int, ...]:
+    """Return the shared early/middle/late server-plugin tap boundaries."""
+    return (2, num_layers // 2, num_layers - 3)
+
+
+def validate_aux_hidden_state_count(
+    captured: Sequence[torch.Tensor], configured_layers: Sequence[int]
+) -> None:
+    """Fail when a model stage did not produce every configured aux state."""
+    if len(captured) != len(configured_layers):
+        raise RuntimeError(
+            f"captured {len(captured)} auxiliary states for "
+            f"{len(configured_layers)} configured layers"
+        )
 
 
 def ckpt_has_tensor_suffix(model_path: str, suffix: str) -> bool:

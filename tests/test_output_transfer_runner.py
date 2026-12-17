@@ -31,6 +31,7 @@ def isolated_topology(monkeypatch):
     # group queries would return mocks.
     monkeypatch.setattr(runner_module, "sp_is_enabled", lambda: False)
     monkeypatch.setattr(runner_module, "pcp_is_enabled", lambda: False)
+    monkeypatch.setattr(runner_module, "dcp_is_enabled", lambda: False)
     monkeypatch.setattr(runner_module, "get_pcp_world_size", lambda: 1)
 
 
@@ -47,10 +48,15 @@ def sampling_group(buffers):
 
 @pytest.mark.parametrize("verified", [False, True])
 @pytest.mark.parametrize("pcp_size", [1, 2])
+@pytest.mark.parametrize("dcp", [False, True])
 def test_postprocess_submits_prefill_or_final_broadcast_counts(
-    monkeypatch, verified, pcp_size
+    monkeypatch, verified, pcp_size, dcp
 ):
-    """Packing must use the post-broadcast verdict, not stale local counts."""
+    """Packing must use the post-broadcast verdict, not stale local counts.
+
+    PCP and DCP ranks can each reach a different accept count; every rank
+    takes rank 0's (a DCP rank whose context drifts deadlocks the Mono DSA
+    indexer)."""
     bs = 2
     verdict = torch.tensor([[1, 2], [4, 3], [91, 92]], dtype=torch.int32)
     broadcast_verdict = torch.tensor([[2, 1], [3, 4], [93, 94]], dtype=torch.int32)
@@ -68,19 +74,31 @@ def test_postprocess_submits_prefill_or_final_broadcast_counts(
         "get_forward_context",
         lambda: SimpleNamespace(spec_decode_metadata=spec),
     )
-    monkeypatch.setattr(
-        runner_module, "get_tp_group", lambda: SimpleNamespace(world_size=1)
-    )
-    monkeypatch.setattr(runner_module, "get_pcp_world_size", lambda: pcp_size)
+
+    def rank0_group(**fields):
+        def broadcast(value, src):
+            assert src == 0
+            if value is verdict:
+                return broadcast_verdict
+            if dcp and value.numel() == sampled.numel() + verdict.numel():
+                return torch.cat(
+                    (sampled.contiguous().view(-1), broadcast_verdict.view(-1))
+                )
+            return value
+
+        return SimpleNamespace(
+            broadcast=broadcast,
+            **fields,
+        )
+
     monkeypatch.setattr(
         runner_module,
-        "get_pcp_group",
-        lambda: SimpleNamespace(
-            broadcast=lambda value, src: (
-                broadcast_verdict if value is verdict else value
-            )
-        ),
+        "get_tp_group",
+        lambda: rank0_group(world_size=1) if dcp else SimpleNamespace(world_size=1),
     )
+    monkeypatch.setattr(runner_module, "get_pcp_world_size", lambda: pcp_size)
+    monkeypatch.setattr(runner_module, "dcp_is_enabled", lambda: dcp)
+    monkeypatch.setattr(runner_module, "get_pcp_group", rank0_group)
 
     class StatusSubmitted(Exception):
         pass
@@ -96,6 +114,12 @@ def test_postprocess_submits_prefill_or_final_broadcast_counts(
         spec_status_queue=SimpleNamespace(send=send_status),
     )
     runner = SimpleNamespace(
+        dcp_verdict_sync=dcp,
+        config=SimpleNamespace(
+            speculative_config=SimpleNamespace(
+                block_drafter_profile=SimpleNamespace(needs_tp_verdict_sync=True)
+            )
+        ),
         tokenID_processor=processor,
         sampler=mock.Mock(return_value=sampled[:, 0]),
         rejection_sampler=SimpleNamespace(
@@ -131,8 +155,7 @@ def test_postprocess_submits_prefill_or_final_broadcast_counts(
     send_status.assert_called_once()
     counts = send_status.call_args.args[0]
     if verified:
-        expected = broadcast_verdict if pcp_size > 1 else verdict
-        assert counts.data_ptr() == expected.data_ptr()
+        expected = broadcast_verdict if pcp_size > 1 or dcp else verdict
         torch.testing.assert_close(counts, expected[:2])
     else:
         torch.testing.assert_close(counts, torch.zeros((2, bs), dtype=torch.int32))
@@ -183,6 +206,7 @@ def test_a_filtered_batch_reaches_one_law_for_every_sample(
     rejection = runner_module.RejectionSampler()
     rejection.forward = mock.Mock(side_effect=_Reached)
     runner = SimpleNamespace(
+        dcp_verdict_sync=False,
         tokenID_processor=SimpleNamespace(zero_spec_counts=torch.zeros(8)),
         sampler=mock.Mock(side_effect=None if verified else _Reached),
         rejection_sampler=rejection,

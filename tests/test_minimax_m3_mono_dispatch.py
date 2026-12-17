@@ -271,19 +271,23 @@ def test_batches_and_foreign_inputs_take_the_original_path(monkeypatch):
 
 
 def test_speculative_decoding_is_not_refused(native):
-    cfg = _atom_config(speculative_config=object())
+    cfg = _atom_config(speculative_config=SimpleNamespace(block_drafter_profile=None))
     assert dispatch._config_refusal(cfg) is None
 
 
 def test_fixed_dspark_is_not_refused(native):
-    spec = SimpleNamespace(use_dspark=lambda: True)
+    from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
+
+    spec = SimpleNamespace(block_drafter_profile=DSPARK_BLOCK_DRAFTER)
     cfg = _atom_config(speculative_config=spec)
     assert dispatch._config_refusal(cfg) is None
 
 
 @pytest.mark.parametrize("mode", ["confidence_schedule", "ragged"])
 def test_ragged_dspark_is_refused(native, mode):
-    spec = SimpleNamespace(use_dspark=lambda: True)
+    from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
+
+    spec = SimpleNamespace(block_drafter_profile=DSPARK_BLOCK_DRAFTER)
     dspark = SimpleNamespace(confidence_schedule=False, ragged=False)
     setattr(dspark, mode, True)
     cfg = _atom_config(speculative_config=spec, dspark=dspark)
@@ -451,8 +455,8 @@ def test_run_dense_collects_the_aux_hidden_states_eagle3_asked_for(monkeypatch):
     fills is the draft model's whole view of them."""
     monkeypatch.setattr(runner, "tensor_model_parallel_all_reduce", lambda t: t)
     aux = []
-    runner.MonoDecodeRunner.run_dense(_dense_runner(2), *_step(2), (0, 2), aux)
-    assert [float(a[0, 0]) for a in aux] == [10.0, 12.0]
+    runner.MonoDecodeRunner.run_dense(_dense_runner(2), *_step(2), (1, 2), aux)
+    assert [float(a[0, 0]) for a in aux] == [11.0, 12.0]
 
 
 def test_mono_writes_dspark_aux_from_next_layer_and_final_residual():
@@ -469,6 +473,26 @@ def test_mono_writes_dspark_aux_from_next_layer_and_final_residual():
     stub.debug = False
     runner.MonoDecodeRunner.finish_step(stub, torch.full((2, HIDDEN), 5.0))
     assert torch.equal(buffers[1], torch.full((2, HIDDEN), 9.0))
+
+
+def test_mono_eagle3_boundary_n_is_the_pre_final_norm_residual():
+    stub = runner.MonoDecodeRunner.__new__(runner.MonoDecodeRunner)
+    stub.aux = None
+    stub.sparse = [SimpleNamespace(layer_id=59)]
+    stub.ars = [torch.zeros(2, HIDDEN), torch.full((2, HIDDEN), 4.0)]
+    stub.model = SimpleNamespace(norm=lambda ar, res: (ar, ar + res))
+    stub.debug = False
+    captured = []
+
+    runner.MonoDecodeRunner.finish_step(
+        stub,
+        torch.full((2, HIDDEN), 5.0),
+        aux_layers=(60,),
+        aux=captured,
+    )
+
+    assert len(captured) == 1
+    assert torch.equal(captured[0], torch.full((2, HIDDEN), 9.0))
 
 
 def test_dspark_drafter_binds_before_the_lazy_runner_starts():

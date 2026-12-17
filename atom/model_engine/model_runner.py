@@ -31,7 +31,12 @@ from aiter.dist.parallel_state import (
 from torch.profiler import record_function
 
 from atom import extensions, structured_output
-from atom.config import Config, set_current_atom_config
+from atom.config import (
+    Config,
+    set_current_atom_config,
+    spec_uses_block_drafter,
+)
+from atom.distributed.dcp_utils import dcp_is_enabled
 from atom.distributed.group_agreement import agree_kv_budget, group_agree, group_min
 from atom.distributed.pcp_utils import (
     PcpBalGroup,
@@ -262,6 +267,26 @@ def _needs_id_sync(
     return not ids_agree and (is_deferred_out or has_drafter)
 
 
+def _sync_tp_verdict(group, sampled_tokens, spec_status):
+    """Broadcast one ordered verifier result: ids followed by every status row.
+
+    Keeping the result in one tensor makes it impossible to pair a rank's local
+    sampled ids with rank 0's acceptance counts. The profiler span is also the
+    per-step instrumentation for measuring this capability's synchronization
+    cost.
+    """
+    tensors = (sampled_tokens, *spec_status)
+    sizes = tuple(t.numel() for t in tensors)
+    packed = torch.cat([t.contiguous().view(-1) for t in tensors])
+    with record_function("tp_verdict_sync"):
+        packed = group.broadcast(packed, src=0)
+    fields = packed.split(sizes)
+    restored = tuple(
+        field.view_as(original) for field, original in zip(fields, tensors)
+    )
+    return restored[0], torch.stack(restored[1:])
+
+
 def _greedy_ids_agree(all_greedy: bool, spec_decode_metadata) -> bool:
     """Whether an all-greedy step that sampled its logits already has the same
     ids on every TP rank: each rank holds the logits bit for bit (the head
@@ -352,7 +377,8 @@ class tokenIDProcessor:
             device=device,
             publication_group="input_ids",
         )
-        # [scheduled requests, scheduled tokens, scheduled draft tokens]: each
+        # [scheduled requests, scheduled target tokens, scheduled draft-model
+        # query rows]: each
         # pass's real row count (its `Context.scheduled_tokens_gpu` is the
         # entry). Not `cu_seqlens_q[-1]`: a token-graph bucket was recorded at
         # its own request count.
@@ -363,8 +389,10 @@ class tokenIDProcessor:
         # state rollback), though only the last one owns the drafter.
         self.use_spec = use_spec
         self.num_spec_tokens = num_spec_tokens
-        # The drafter's `draft_tokens_per_seq`, set once it is loaded.
+        # Emitted draft width and model/query row width, set once the drafter
+        # is loaded. They differ only for capabilities such as DFlash2.
         self.draft_tokens_per_seq = 0
+        self.draft_query_rows_per_seq = 0
         # Block-drafter warmup fabricates at least two requests, even when
         # the service admits only one. Real batches/graphs obey max_num_seqs.
         self._output_request_capacity = max(runner.config.max_num_seqs, 2)
@@ -713,6 +741,11 @@ class tokenIDProcessor:
         group.publish()
         return self.input_ids.gpu[:count]
 
+    def bind_drafter_widths(self, drafter) -> None:
+        """Bind emitted-token and model-row widths without conflating them."""
+        self.draft_tokens_per_seq = drafter.draft_tokens_per_seq
+        self.draft_query_rows_per_seq = drafter.query_rows_per_seq
+
     @h2d_producer("input_ids", runner="runner")
     def prepare_input_ids(
         self,
@@ -742,10 +775,11 @@ class tokenIDProcessor:
         (`take_deferred_spec_status`).
         """
         bs = batch.total_seqs_num
+        draft_query_rows = self.draft_query_rows_per_seq
         self.batch_info.np[:] = (
             bs,
             batch.total_tokens_num,
-            bs * self.draft_tokens_per_seq,
+            bs * draft_query_rows,
         )
         input_ids, locs = self._stage_input_ids(batch, max_seqlen_q, publication_group)
         self.carries_over = locs is not None
@@ -1124,6 +1158,7 @@ class ModelRunner:
             self.num_spec_tokens,
         )
         self.sampler = sampler_from_config(config)
+        self.dcp_verdict_sync = False
         # Each `RequiredChannel` a batch has carried, as the kernels read it.
         self._device_channels: dict[RequiredChannel, DeviceChannel] = {}
         self.arange_np = np.arange(
@@ -1161,9 +1196,14 @@ class ModelRunner:
                     self.config.speculative_config.synthetic_acceptance_rates
                 )
             )
-            # A block drafter's width reads the loaded draft model's window.
-            self.tokenID_processor.draft_tokens_per_seq = (
-                self.drafter.draft_tokens_per_seq
+            # Bind both widths: schedulers consume emitted S, while the draft
+            # model, collectives, and graph publications consume query rows Q.
+            self.tokenID_processor.bind_drafter_widths(self.drafter)
+            profile = self.config.speculative_config.block_drafter_profile
+            self.dcp_verdict_sync = bool(
+                dcp_is_enabled()
+                and profile is not None
+                and profile.needs_tp_verdict_sync
             )
             # NOTE: aux-hidden-state capture is armed AFTER the optional TBO wrap
             # below, so the drafter's capture hook lands on the object whose
@@ -1749,7 +1789,7 @@ class ModelRunner:
         # deployment that never batches two requests never needs the batch
         # dim dynamic.
         spec_config = self.config.speculative_config
-        min_seqs = 2 if spec_config and spec_config.use_dspark() else 1
+        min_seqs = 2 if spec_uses_block_drafter(spec_config) else 1
         num_seqs = max(num_seqs, min(min_seqs, self.config.max_num_seqs))
 
         # Split the token budget across the seqs so >1 sequences never exceed it
@@ -4218,6 +4258,7 @@ class ModelRunner:
                 logits, batch, spec_decode_metadata, rows=logprob_rows
             )
         constraints = TokenConstraints.apply(self, batch, logits, spec_decode_metadata)
+        tp_verdict_synced = False
         if spec_decode_metadata is None:
             # The LM head emitted one token's logits per token the step
             # FORWARDED, which a decode keeps at `running_bs` for the draft
@@ -4281,10 +4322,20 @@ class ModelRunner:
                 _draft_lossless(self),
             )
             # PCP ranks decode redundantly but not bit-identically, so their
-            # accept counts can differ: take rank 0's spec status. Ids are
+            # accept counts can differ: take rank 0's spec status. Separately,
+            # rank-local verdict divergence was observed on about 1% of Kimi
+            # DFlash2 steps under DCP; its numerical trigger is not established.
+            # The registered DFlash2 capability scopes the TP sync, with no
+            # claim that DSpark or MTP can produce the same divergence. Ids are
             # synced below, outside this branch.
-            if get_pcp_world_size() > 1 and hasattr(self, "drafter"):
-                spec_status = get_pcp_group().broadcast(spec_status, src=0)
+            if hasattr(self, "drafter"):
+                if get_pcp_world_size() > 1:
+                    spec_status = get_pcp_group().broadcast(spec_status, src=0)
+                if self.dcp_verdict_sync:
+                    sampled_tokens, spec_status = _sync_tp_verdict(
+                        get_tp_group(), sampled_tokens, spec_status
+                    )
+                    tp_verdict_synced = True
             num_bonus_tokens, num_reject_tokens, anchors = spec_status
             # Only a mixed step's verdict needs re-expressing in token indices; a
             # pure step keeps postprocess free of the mixed path entirely.
@@ -4304,7 +4355,7 @@ class ModelRunner:
 
         # Drafter input must agree across TP ranks. Ids only: the spec status
         # is deterministic on TP ranks' bit-identical inputs.
-        if _tp_ids_need_broadcast(
+        if not tp_verdict_synced and _tp_ids_need_broadcast(
             world_size=get_tp_group().world_size,
             is_deferred_out=self.tokenID_processor.is_deferred_out,
             has_drafter=hasattr(self, "drafter"),
