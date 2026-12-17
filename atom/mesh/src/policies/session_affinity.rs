@@ -649,7 +649,8 @@ impl SessionAffinityPolicy {
             else {
                 return false;
             };
-            return workers[index].load() >= least + decode.gap;
+            // A difference, not `least + gap`: a huge gap cannot overflow.
+            return workers[index].load().saturating_sub(least) >= decode.gap;
         }
         let Some(prefill) = self.profile.prefill else {
             return false;
@@ -803,7 +804,10 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
                         Some(index),
                     )
                     .await;
-                if placed.0.is_some_and(|selected| selected != index) {
+                // Decode-gap moves only; a prefill rebalance is not this counter's.
+                if self.profile.decode.is_some()
+                    && placed.0.is_some_and(|selected| selected != index)
+                {
                     if let Some(tokens) = prompt_tokens(info) {
                         MeshMetrics::record_session_rebalance_tokens(
                             self.table.scope.as_str(),

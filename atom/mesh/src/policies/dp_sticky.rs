@@ -330,10 +330,18 @@ mod tests {
     async fn new_sessions_go_to_the_fewest_in_flight_requests() {
         let policy = SessionAffinityPolicy::dp_sticky();
         let workers = dp_workers();
-        // Rank 0 holds no session but two in-flight requests: the fewest
-        // sessions would pick it, the fewest in-flight requests does not.
         workers[0].increment_load();
         workers[0].increment_load();
+        // Rank 1 takes a first session while rank 0 is busy.
+        let first = headers("session-0");
+        let info = SelectWorkerInfo {
+            headers: Some(&first),
+            ..Default::default()
+        };
+        assert_eq!(policy.select_worker(&workers, &info).await, Some(1));
+        // Rank 0 now holds fewer sessions (0 vs 1) but more in-flight requests
+        // (2 vs 0): the fewest sessions would pick it, the fewest in-flight
+        // requests does not.
         let headers = headers("session-1");
         let info = SelectWorkerInfo {
             headers: Some(&headers),
@@ -441,6 +449,22 @@ mod tests {
         workers[0].increment_load();
         assert_eq!(policy.select_worker(&workers, &info).await, Some(1));
         assert_eq!(policy.select_worker(&workers, &info).await, Some(1));
+    }
+
+    #[tokio::test]
+    async fn a_huge_gap_never_overflows_into_a_move() {
+        let policy = with_gap(Some(usize::MAX));
+        let workers = dp_workers();
+        let headers = headers("session-1");
+        let info = SelectWorkerInfo {
+            headers: Some(&headers),
+            ..Default::default()
+        };
+        assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
+        workers[0].increment_load();
+        workers[0].increment_load();
+        workers[1].increment_load();
+        assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
     }
 
     #[tokio::test]

@@ -44,10 +44,16 @@ impl PolicyFactory {
                         },
                     ));
                 }
+                // Migration is a decode/regular pool setting: an encode pool
+                // that inherits the main policy keeps its bindings.
+                let migrate_gap = match scope {
+                    SessionAffinityScope::Decode | SessionAffinityScope::Regular => *migrate_gap,
+                    _ => None,
+                };
                 Arc::new(SessionAffinityPolicy::dp_sticky_scoped(
                     affinity,
                     scope,
-                    *migrate_gap,
+                    migrate_gap,
                 ))
             }
             PolicyConfig::PowerOfTwo { .. } => Arc::new(PowerOfTwoPolicy::new()),
@@ -140,15 +146,21 @@ mod tests {
     }
 
     #[test]
-    fn only_a_prefill_dp_sticky_asks_for_request_text() {
+    fn dp_sticky_asks_for_request_text_only_where_it_can_move_sessions() {
         let dp_sticky = PolicyConfig::dp_sticky();
         let affinity = SessionSettings::default();
-        let prefill = |config| {
-            PolicyFactory::create_from_config(config, &affinity, SessionAffinityScope::Prefill)
-        };
-        assert!(prefill(&dp_sticky).needs_request_text());
+        let scoped = |config, scope| PolicyFactory::create_from_config(config, &affinity, scope);
+        assert!(scoped(&dp_sticky, SessionAffinityScope::Prefill).needs_request_text());
         assert!(!create(&dp_sticky).needs_request_text());
-        let prefill = prefill(&PolicyConfig::RoundRobin);
+        let mut gap = PolicyConfig::dp_sticky();
+        if let PolicyConfig::DpSticky { migrate_gap, .. } = &mut gap {
+            *migrate_gap = Some(4);
+        }
+        // The gap applies to decode and regular pools only, never to encode.
+        assert!(scoped(&gap, SessionAffinityScope::Regular).needs_request_text());
+        assert!(scoped(&gap, SessionAffinityScope::Decode).needs_request_text());
+        assert!(!scoped(&gap, SessionAffinityScope::Encode).needs_request_text());
+        let prefill = scoped(&PolicyConfig::RoundRobin, SessionAffinityScope::Prefill);
         assert_eq!(prefill.name(), "round_robin");
         assert!(!prefill.needs_request_text());
     }

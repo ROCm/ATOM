@@ -214,7 +214,9 @@ the least-loaded worker (`no_session`). Its branches:
   off): the pinned worker carries at least N in-flight requests more than the
   least-loaded usable worker, so the session (`inherit` ones too) moves there.
   `mesh_session_rebalance_prompt_tokens_total` counts the prompt tokens of the
-  moved requests, the prefix their old worker's cache held.
+  moved requests, the prefix their old worker's cache held. It counts when the
+  router rebinds the session, before dispatch: a request that then fails still
+  left the session on its new worker.
 
 With N turns per session and stable workers, the hit rate approaches
 (N - 1) / N, and `rebind` points at worker churn or failing requests. Under
