@@ -143,6 +143,62 @@ class TestKvBalanced:
         with pytest.raises(ValueError, match="ATOM_PP_LAYER_PARTITION"):
             pp_partition.resolve_pp_layer_partition(config)
 
+    @pytest.mark.parametrize(
+        "window_state, draft, partition",
+        [(False, M31_DRAFT, (32, 28)), (True, 0, (30, 30))],
+        ids=["paged-draft", "draft-window-state"],
+    )
+    def test_a_draft_window_kept_as_state_costs_no_bytes_a_token(
+        self, pp_partition, monkeypatch, window_state, draft, partition
+    ):
+        """The P/D prefill's PP2 x TP1 split. A paged drafter charges the last
+        stage 5,280 B/token and kv_balanced moves two layers off it; a window
+        kept as per-request state is a ring a state slot, a fixed share of the
+        budget, so the last stage is charged nothing a token and the even
+        split stays."""
+        from atom import config as config_mod
+
+        monkeypatch.setattr(config_mod, "_is_minimax_m3_config", lambda hf: True)
+        monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
+        monkeypatch.setenv("ATOM_PP_LAYER_PARTITION", "kv_balanced")
+        monkeypatch.setenv("ATOM_PP_PARTITION_MAX_EXTRA_LAYERS", "2")
+        text = types.SimpleNamespace(
+            num_hidden_layers=M31_LAYERS,
+            num_key_value_heads=M31_KV_HEADS,
+            num_attention_heads=64,
+            hidden_size=6144,
+            head_dim=M31_HEAD_DIM,
+            sparse_attention_config={
+                "sparse_attention_freq": [1] * M31_LAYERS,
+                "sparse_index_dim": M31_INDEX_DIM,
+            },
+        )
+        # M3.1's DSpark draft (dspark/config.json): a 4,096-row sliding window.
+        draft_cfg = types.SimpleNamespace(
+            architectures=["DSparkMiniMaxDraftModel"],
+            sliding_window=4096,
+            num_hidden_layers=M31_DRAFT_LAYERS,
+            num_key_value_heads=M31_KV_HEADS,
+            head_dim=M31_HEAD_DIM,
+        )
+        config = types.SimpleNamespace(
+            hf_config=types.SimpleNamespace(text_config=text),
+            tensor_parallel_size=1,
+            pipeline_parallel_size=2,
+            kv_cache_dtype="nvfp4",
+            index_cache_dtype="nvfp4",
+            kv_cache_block_size=128,
+            speculative_config=types.SimpleNamespace(
+                draft_model_hf_config=draft_cfg,
+                draft_kv_dtype="fp8",
+                num_speculative_tokens=7,
+            ),
+            dspark=types.SimpleNamespace(draft_window_state=window_state),
+        )
+        layers, extra = pp_partition.minimax_m3_stage_kv_costs(config)
+        assert layers == [M31_LAYER] * M31_LAYERS and extra == draft
+        assert pp_partition.resolve_pp_layer_partition(config) == partition
+
     def test_an_installed_split_reaches_every_get_pp_indices(self, monkeypatch):
         from atom.config import Config
         from atom.models import utils

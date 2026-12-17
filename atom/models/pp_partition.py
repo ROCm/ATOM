@@ -209,8 +209,17 @@ def minimax_m3_stage_kv_costs(config: Any) -> tuple[list[int], int] | None:
     is an e2m1 payload and an E4M3 scale per 16 elements (`index_fp4`). Under
     MiniMax-M3.1's DCP (``index_cache_shards`` N) a rank keeps the index key of
     one sparse block in N (`models/minimax_m3/index_shards.py`).
+
+    A draft window kept as per-request state (``--dspark-config``
+    ``draft_window_state``, `draft_window`) charges the drafter nothing a
+    token: its KV is a ring of `ring_blocks` entries a state slot, which takes
+    its share of the KV budget before the paged pool gets the rest
+    (`plan_pools`; `DraftWindowStateBuilder.paged_pool_bytes` is 0). That
+    share is fixed bytes, not bytes a token, so like the weights it is not in
+    the estimate.
     """
     from atom.config import M3_V4G_INDEX_DTYPE, _is_minimax_m3_config
+    from atom.spec_decode.draft_window import draft_window
     from atom.utils import envs
 
     hf_config = config.hf_config
@@ -265,7 +274,7 @@ def minimax_m3_stage_kv_costs(config: Any) -> tuple[list[int], int] | None:
     draft = 0
     spec = getattr(config, "speculative_config", None)
     draft_cfg = getattr(spec, "draft_model_hf_config", None)
-    if draft_cfg is not None:
+    if draft_cfg is not None and draft_window(config) is None:
         draft_text = getattr(draft_cfg, "text_config", None) or draft_cfg
         draft_layers = int(getattr(draft_text, "num_hidden_layers", 0) or 0)
         draft_heads = int(
