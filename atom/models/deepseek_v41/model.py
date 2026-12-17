@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import ClassVar
 
 import torch
+from aiter import QuantType, dtypes
 from aiter.dist.parallel_state import get_tp_group
 from torch import nn
 
@@ -16,6 +17,7 @@ from atom.model_ops.deepseek_v41.mhc_pre_delayed import (
     fuse_quant_supported,
     pack_mhc_fn,
     pre_delayed,
+    token_quant_supported,
 )
 from atom.model_ops.deepseek_v41.rotary import RotaryEmbedding
 from atom.model_ops.embed_head import VocabParallelEmbedding
@@ -37,6 +39,17 @@ from .attention import Attention
 from .config import build_attention_topology
 from .layers import converted_linear_config, converted_linear_spec
 from .moe import MoE
+
+
+def token_quant_input(normed):
+    """`(hidden, fp8, scale)` from a seam's grouped norm output. A per-token
+    seam (`Block.hc_token_quant`) writes no BF16 norm: its readers there take
+    the FP8 pair alone, so `hidden` is an unwritten BF16 tensor of the input's
+    shape, for the shape and dtype the attention boundary declares."""
+    hidden, hidden_fp8, hidden_scale = normed
+    if hidden is None:
+        hidden = hidden_fp8.new_empty(hidden_fp8.shape, dtype=torch.bfloat16)
+    return hidden, hidden_fp8, hidden_scale
 
 
 class Block(nn.Module):
@@ -81,7 +94,7 @@ class Block(nn.Module):
             "sinkhorn_iters": config.hc_sinkhorn_iters,
             "post_mult": 2.0,
         }
-        hc = config.hc_mult
+        hc = self.hc_mult = config.hc_mult
         for sublayer in ("attn", "ffn"):
             for suffix, shape in (
                 ("fn", (hc * (hc + 2), hc * config.hidden_size)),
@@ -99,6 +112,9 @@ class Block(nn.Module):
         # Set with the packs: the FFN seam's MXFP8 norm output too, for a
         # shared expert that reads it (`MoE.takes_mxfp8_input`).
         self.hc_ffn_fuse_quant = False
+        # Set with the packs: gfx942's ASM attention seam writes per-token FP8
+        # for a per-channel FP8 `wqkv_a` where nothing else reads its input.
+        self.hc_token_quant = False
         self.engram = None
         if spec.layer_id in config.engram_layer_ids:
             width = (
@@ -140,11 +156,28 @@ class Block(nn.Module):
             and fuse_quant_supported()
             and self.ffn.takes_mxfp8_input()
         )
+        # gfx942 (FP32 fn on the ASM seam): the attention input leaves as the
+        # per-token FP8 pair a per-channel FP8 `wqkv_a` reads, in place of the
+        # BF16 norm and that GEMM's own quantize, where no compressor or
+        # indexer reads the BF16 input (`Attention.forward` then reads it for
+        # nothing but its shape).
+        wqkv_a = self.attn.wqkv_a
+        self.hc_token_quant = (
+            self.hc_attn_fn_packed is None
+            and not self.hc_fuse_quant
+            and getattr(self.attn, "compressor", None) is None
+            and getattr(self.attn, "indexer", None) is None
+            and not wqkv_a.runs_bf16
+            and wqkv_a.native_a8_group_rows is None
+            and wqkv_a.quant_type.value == QuantType.per_Token.value
+            and wqkv_a.params_dtype == dtypes.fp8
+            and token_quant_supported(self.hc_mult, self.attn_norm.weight.numel())
+        )
 
     def attention_forward(self, normed, cache, step, rope):
         """Keep BF16 for auxiliary readers and reuse the optional QKV quant."""
         if isinstance(normed, tuple):
-            hidden, hidden_fp8, hidden_scale = normed
+            hidden, hidden_fp8, hidden_scale = token_quant_input(normed)
             return self.attn(
                 hidden, hidden_scale, cache, step, rope, hidden_fp8=hidden_fp8
             )
@@ -179,6 +212,7 @@ class Block(nn.Module):
             norm_eps=self.attn_norm.eps,
             w_preshuffle_bf16=hc_fn is not None,
             fuse_quant=self.hc_fuse_quant,
+            token_quant=self.hc_token_quant,
             sublayer_output=state.pending,
             post_mix=state.post_mix,
             combination=state.combination,
