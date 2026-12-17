@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Where a draft's pool learns how many rows it has, and who owns one at all.
 
@@ -11,16 +12,21 @@ addressed, one too few is a write past the end, and the startup byte check
 sees neither -- both sides read the same inflated `entry_bytes`.
 
 Imports cleanly without aiter (the backend lookup is function-local), so this
-runs on CI, which is where such a regression would land.
+runs on CI, which is where such a regression would land. The cases that import
+aiter are tests/compile_only/test_draft_kv_builder.py (the backend refusal)
+and tests/gpu/test_draft_kv_builder.py.
 """
 
 from __future__ import annotations
 
+import sys
+import types
 from types import SimpleNamespace
 
 import pytest
 import torch
 from torch import nn
+from transformers import PretrainedConfig
 
 from atom.kv_transfer.disaggregation.sharded_transfer import consumer_head_slices
 from atom.model_ops.attentions.mha_kv_pool import MhaKvPool
@@ -31,6 +37,7 @@ from atom.spec_decode.draft_kv import (
     draft_kv_builder,
     draft_owns_kv_pool,
 )
+from atom.utils.selector import Family
 
 
 class _PagedAttention(nn.Module):
@@ -243,7 +250,7 @@ def test_draft_exports_zero_copy_mp_views_and_disables_tp_collapse():
     assert [(p.unit_spec.namespace, p.unit_spec.layer) for p in transfer.pages] == [
         ("draft", 9)
     ] * 2
-    assert {p.head_major_runs for p in transfer.pages} == {(1, 4)}
+    assert {p.head_major_runs for p in transfer.pages} == {(4, (128 * 128 * 2,))}
     assert [tuple(view.shape[:2]) for view in transfer.block_tensor_views] == [
         (2, 1),
         (2, 1),
@@ -321,32 +328,6 @@ def test_each_tp4_rank_gets_its_head_in_the_pages_its_binding_views(page):
     assert _cut_into_tp4(binding, _paged(page)) == [{1.0}, {2.0}, {3.0}, {4.0}]
 
 
-def test_the_m31_dspark_draft_is_cut_as_its_attention_views_it(monkeypatch):
-    dspark = pytest.importorskip("atom.models.minimax_m3.dspark", exc_type=ImportError)
-    from atom.model_ops.minimax_m3.sparse_attn import to_page16_shuffle
-
-    monkeypatch.setattr(dspark, "get_tensor_model_parallel_world_size", lambda: 4)
-    for name in ("QKVParallelLinear", "RowParallelLinear", "GemmaRMSNorm", "get_rope"):
-        monkeypatch.setattr(dspark, name, lambda *a, **k: nn.Identity())
-    config = SimpleNamespace(
-        num_attention_heads=64,
-        num_key_value_heads=4,
-        head_dim=128,
-        hidden_size=6144,
-        rms_norm_eps=1e-6,
-        max_position_embeddings=4096,
-        rope_theta=5e6,
-    )
-    atom_config = SimpleNamespace(kv_transfer_config={}, kv_cache_dtype="fp8")
-    attn = dspark.M3DSparkAttention(atom_config, config, None, layer_num=60)
-
-    def views(pool, row):
-        return to_page16_shuffle(*pool.kv_views(row), *pool.scale_views(row))
-
-    received = _cut_into_tp4(attn.kv, views)
-    assert received == [{1.0}, {2.0}, {3.0}, {4.0}]
-
-
 def test_rows_are_the_pool_layers_the_modules_index():
     """The two answers this class is about, taken from one walk: every row
     index a module gets has to fall inside the pool built for them."""
@@ -370,6 +351,35 @@ def test_the_count_tracks_the_model_it_walked(draft_layers):
     assert asked == [(draft_layers, TARGET_BLOCK)]
 
 
+def _spec_config(method="dspark", draft_hf="draft-hf"):
+    return SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            method=method, draft_model_hf_config=draft_hf
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "config, family, want",
+    [
+        (_spec_config(), Family.MHA, True),
+        (_spec_config(), Family.MLA, False),  # a family outside DRAFT_POOL_FAMILIES
+        (_spec_config("eagle3"), Family.MHA, True),  # a draft model of its own
+        (_spec_config("eagle3"), Family.MLA, False),  # binds into the target's
+        (_spec_config("mtp"), Family.MHA, False),  # MTP runs the target's layers
+        (_spec_config(draft_hf=None), Family.MHA, False),
+        (SimpleNamespace(speculative_config=None), Family.MHA, False),
+    ],
+)
+def test_a_native_draft_owns_a_pool_when_its_family_is_in_the_draft_pool_table(
+    monkeypatch, config, family, want
+):
+    from atom.utils import selector
+
+    monkeypatch.setattr(selector, "attn_family", lambda _hf: family)
+    assert draft_owns_kv_pool(config) is want
+
+
 def test_a_plugin_config_answers_no_without_reading_native_draft_fields(monkeypatch):
     """The vLLM offload adapter hands over vLLM's own SpeculativeConfig: `method`, no
     `draft_model_hf_config`; and the selector has no backend for every draft flavor
@@ -387,41 +397,54 @@ def test_a_plugin_config_answers_no_without_reading_native_draft_fields(monkeypa
 
 
 @pytest.mark.parametrize(
-    "target, pool_dtype", [("fp4", "bf16"), ("fp8", "fp8")]  # fp4 has no draft layout
+    "target, draft",
+    [
+        ("fp8", "bf16"),  # the draft below its target
+        ("bf16", "fp8"),  # ... and above it
+        ("fp8", "fp8"),  # no mismatch: the same answer either way
+    ],
 )
-def test_an_eagle3_draft_attention_is_built_at_the_dtype_of_its_pool(
-    target, pool_dtype
+def test_the_real_builder_builds_the_pool_at_the_drafts_dtype_not_the_targets(
+    monkeypatch, target, draft
 ):
-    """The draft's attention reads its dtype off the config it is built with and its
-    pool is built at `draft_kv_dtype`: one value; the target's config keeps its own."""
-    # eagle_proposer pulls aiter in through atom.distributed.pcp_utils
-    pytest.importorskip("aiter", reason="the proposer imports aiter at module load")
-    import atom.spec_decode.eagle_proposer as mod
-    from atom.config import CompilationConfig, resolve_draft_kv_dtype
+    """`draft_kv_builder` hands `make_kv_pool` the dtype of `speculative_config.
+    draft_kv_dtype`; reading the target's `config.kv_cache_dtype` there instead
+    would allocate the pool at one dtype while the draft's attention (built from
+    `draft_kv_dtype`) reads it at another. Every other test replaces the builder,
+    so this one runs the real one, stubbing only its two lookups: the backend
+    (`selector.get_attn_backend`, whose `make_kv_pool` records its arguments)
+    and aiter's dtype map (`aiter.dtypes.d_dtypes`)."""
+    from atom.utils import selector
 
-    spec = SimpleNamespace(method="eagle3", draft_model_hf_config=SimpleNamespace())
-    spec.draft_kv_dtype = resolve_draft_kv_dtype(target, own_pool=True)
-    assert spec.draft_kv_dtype == pool_dtype
-    p = mod.EagleProposer.__new__(mod.EagleProposer)
-    p.speculative_config, p.runner = spec, SimpleNamespace()
-    p.config = SimpleNamespace(
-        kv_cache_dtype=target,
-        hf_config=SimpleNamespace(num_hidden_layers=3),
-        compilation_config=CompilationConfig(),
-    )
     seen = {}
 
-    def model_class(cfg, layer_offset):
-        seen["dtype"] = cfg.kv_cache_dtype
-        return object()
+    class _Backend:
+        @staticmethod
+        def make_kv_pool(hf, *, world_size, kv_dtype, **kw):
+            seen["kv_dtype"] = kv_dtype
+            return object()
 
-    orig, mod.draft_kv_builder = mod.draft_kv_builder, lambda runner, hf, model: None
-    try:
-        p._build_draft_model(model_class)
-    finally:
-        mod.draft_kv_builder = orig
+    d_dtypes = {"bf16": torch.bfloat16, "fp8": torch.float8_e4m3fn}
+    aiter = types.ModuleType("aiter")
+    aiter.dtypes = types.SimpleNamespace(d_dtypes=d_dtypes)
+    monkeypatch.setitem(sys.modules, "aiter", aiter)
+    monkeypatch.setattr(selector, "get_attn_backend", lambda _family: _Backend)
 
-    assert seen == {"dtype": pool_dtype} and p.config.kv_cache_dtype == target
+    runner = _runner(draft_layers=2)
+    runner.world_size = 1
+    runner.config = SimpleNamespace(
+        kv_cache_dtype=target,
+        speculative_config=SimpleNamespace(
+            draft_kv_dtype=draft, draft_model_hf_config=None
+        ),
+    )
+    builder = draft_kv_builder(
+        runner, PretrainedConfig(model_type="llama"), model=nn.Module()
+    )
+    assert builder is not None
+    assert builder.kv_pool is not None  # builds the pool, through the backend
+
+    assert seen == {"kv_dtype": d_dtypes[draft]}
 
 
 def test_gqa_draft_layers_share_one_bound_unit_scale_tensor():
@@ -571,32 +594,6 @@ def test_a_layer_refuses_a_cache_its_reader_was_not_built_for():
     assert not hasattr(module, "k_cache")
 
 
-@pytest.mark.parametrize("declared", [True, False])
-def test_a_declared_pool_on_a_backend_that_cannot_own_one_is_refused(
-    monkeypatch, declared
-):
-    """A draft that declares a pool of its own on a backend that owns none is
-    refused here, not dropped: the target would still stage its slots and
-    fail later without a builder. A draft that declares none gets None."""
-    pytest.importorskip("aiter")
-    from atom.utils import selector
-
-    class _Backend:
-        pass
-
-    class _Draft:
-        kv_pool_spec = DraftKvPoolSpec() if declared else None
-
-    monkeypatch.setattr(selector, "get_attn_backend", lambda _family: _Backend)
-    monkeypatch.setattr(selector, "attn_family", lambda _cfg: selector.Family.MLA)
-    runner = SimpleNamespace(config=SimpleNamespace(kv_cache_dtype="bf16"))
-    if declared:
-        with pytest.raises(ValueError, match="cannot own a draft pool"):
-            draft_kv_builder(runner, None, _Draft())
-    else:
-        assert draft_kv_builder(runner, None, _Draft()) is None
-
-
 def test_a_declared_scale_other_than_unit_is_refused():
     """The pool has no scale planes and nothing loads a scale into it, so a
     spec declaring any other scale is refused when its builder is asked for,
@@ -607,3 +604,59 @@ def test_a_declared_scale_other_than_unit_is_refused():
 
     with pytest.raises(ValueError, match="declares a KV scale of 0.5"):
         draft_kv_builder(SimpleNamespace(), None, _Draft())
+
+
+@pytest.mark.parametrize(
+    "draft_kind", ["disabled", "pp_non_last", "shared", "independent"]
+)
+def test_serving_binding_uses_the_drafts_builder_before_target_fallback(draft_kind):
+    from atom.model_engine.kv_cache_binding import kv_cache_bindings
+
+    target, draft, shared = [_PagedAttention() for _ in range(3)]
+    norm = _Norm()
+    target.layer_num, draft.layer_num, shared.layer_num = 17, 29, 31
+    target_calls, draft_calls = [], []
+    tensors = {
+        target: torch.zeros(1),
+        draft: torch.ones(1),
+        shared: torch.full((1,), 2),
+    }
+
+    def target_bind(module):
+        target_calls.append(module)
+        return tensors.get(module)
+
+    def draft_bind(module):
+        draft_calls.append(module)
+        return tensors[draft] if module is draft else None
+
+    runner = SimpleNamespace(
+        model=SimpleNamespace(modules=lambda: [target, norm]),
+        config=SimpleNamespace(speculative_config=draft_kind != "disabled"),
+        attn_metadata_builder=SimpleNamespace(build_kv_cache_tensor=target_bind),
+    )
+    if draft_kind != "pp_non_last":
+        runner.drafter = SimpleNamespace(
+            model=SimpleNamespace(modules=lambda: [draft, shared])
+        )
+    if draft_kind == "independent":
+        runner.draft_kv_builder = SimpleNamespace(build_kv_cache_tensor=draft_bind)
+    bound = [
+        (module, tensor)
+        for module, tensor in kv_cache_bindings(runner)
+        if tensor is not None
+    ]
+    assert [module.layer_num for module, _ in bound] == (
+        [17] if draft_kind in ("disabled", "pp_non_last") else [17, 29, 31]
+    )
+    assert all(tensor is tensors[module] for module, tensor in bound)
+    assert (
+        target_calls
+        == {
+            "disabled": [target, norm],
+            "pp_non_last": [target, norm],
+            "shared": [target, norm, draft, shared],
+            "independent": [target, norm, shared],
+        }[draft_kind]
+    )
+    assert draft_calls == ([draft, shared] if draft_kind == "independent" else [])

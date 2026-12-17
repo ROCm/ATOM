@@ -1,140 +1,42 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """GDN PAGE-image geometry for the Qwen hybrid family.
 
 The layout id is what keeps two workers from reassembling one image at the
 wrong offsets. The region bytes are what ``lmcache_mp`` checks against the
 checkpoint unit: alignment padding in ``MhaKvPool.entry_bytes`` is not a
-published region, so the unit is the published sum.
+published region, so the unit is the published sum. The layout id and the
+rest of what the GDN builder (which imports AITER) decides are
+tests/gpu/test_gdn_page_checkpoint.py.
 """
-
-from types import SimpleNamespace
 
 import pytest
 import torch
 
 from atom.kv_transfer.disaggregation.page_region import page_region
 from atom.model_ops.attentions.mha_kv_pool import MhaKvPool
-from atom.model_ops.attentions.pool_layout.mha_page_unit_geometry import (
-    mha_page_unit_bases,
-    mha_page_unit_regions,
-    mha_page_unit_segments,
-    mha_page_unit_stream_sizes,
-    mha_page_unit_views,
-    mha_published_page_bytes,
+from atom.model_ops.attentions.pool_layout.entry_arena import (
+    EntryField,
+    LayerMajorArena,
+)
+from atom.model_ops.attentions.pool_layout.layer_major_page_unit_geometry import (
+    layer_major_page_unit_bases,
+    layer_major_page_unit_bytes,
+    layer_major_page_unit_regions,
+    layer_major_page_unit_segments,
+    layer_major_page_unit_stream_sizes,
+    layer_major_page_unit_views,
 )
 
 
-def _builder_cls():
-    # gdn_attn imports aiter at module load; CI's CPU runner has none, so only
-    # the tests that need the builder skip there.
-    pytest.importorskip("aiter", reason="needs the AITER GPU kernel library")
-    from atom.model_ops.attentions.gdn_attn import GDNAttentionMetadataBuilder
-
-    return GDNAttentionMetadataBuilder
-
-
-def _uses_paged_checkpoints(config):
-    builder = SimpleNamespace(model_runner=SimpleNamespace(config=config))
-    return _builder_cls()._uses_paged_checkpoints(builder)
-
-
-def _config(model_type, *, pp=1, rapidserve=False, wrapped=False):
-    hf = SimpleNamespace(model_type=model_type, num_attention_heads=32)
-    if wrapped:
-        hf = SimpleNamespace(
-            model_type="qwen3_5_moe",
-            text_config=SimpleNamespace(model_type=model_type, num_attention_heads=32),
-        )
-    return SimpleNamespace(
-        hf_config=hf,
-        pipeline_parallel_size=pp,
-        enable_rapidserve=rapidserve,
-    )
-
-
-def _layout(monkeypatch, **kwargs):
-    params = {
-        "layers": 45,
-        "shape_k": (3, 1536),
-        "shape_v": (8, 128, 128),
-        "dtype_k": torch.bfloat16,
-        "dtype_v": torch.bfloat16,
-        "tp": 8,
-        "num_spec": 0,
-    }
-    params.update(kwargs)
-    builder_cls = _builder_cls()
-    monkeypatch.setattr(
-        "atom.model_ops.attentions.gdn_attn.get_tp_group",
-        lambda: SimpleNamespace(world_size=params["tp"]),
-    )
-    builder = SimpleNamespace(
-        num_spec=params["num_spec"],
-        _uses_paged_checkpoints=lambda: True,
-        num_state_layers=lambda: params["layers"],
-        _state_shape_for_runner=lambda: (params["shape_k"], params["shape_v"]),
-        _state_dtypes=lambda: (params["dtype_k"], params["dtype_v"]),
-    )
-    return builder_cls.state_transfer(builder).paged_layout_id
-
-
-class TestWhoCopies:
-    def test_qwen35_text_config_copies(self):
-        assert _uses_paged_checkpoints(_config("qwen3_5_moe_text"))
-        assert _uses_paged_checkpoints(_config("qwen3_5_text"))
-        assert _uses_paged_checkpoints(_config("qwen3_next"))
-
-    def test_wrapper_model_type_resolves_through_text_config(self):
-        assert _uses_paged_checkpoints(_config("qwen3_5_moe_text", wrapped=True))
-
-    def test_unrelated_models_stay_on_fork(self):
-        assert not _uses_paged_checkpoints(_config("qwen4_exp"))
-        assert not _uses_paged_checkpoints(_config("kimi_linear"))
-
-    def test_pipeline_parallel_and_rapidserve_stay_on_fork(self):
-        assert not _uses_paged_checkpoints(_config("qwen3_5_moe_text", pp=2))
-        assert not _uses_paged_checkpoints(_config("qwen3_5_moe_text", rapidserve=True))
-
-
-class TestTheLayoutId:
-    def test_it_names_the_plane_order_and_the_carry_rule(self, monkeypatch):
-        layout = _layout(monkeypatch)
-        assert layout.startswith("gdn-paged-state-v1:")
-        assert ":order=conv-all-layers,ssm-all-layers" in layout
-        assert layout.endswith(":carry=all")
-
-    def test_tp_and_spec_move_the_id(self, monkeypatch):
-        assert _layout(monkeypatch) != _layout(monkeypatch, tp=4)
-        assert _layout(monkeypatch) != _layout(monkeypatch, num_spec=3)
-
-    def test_shape_dtype_and_layers_move_the_id(self, monkeypatch):
-        assert _layout(monkeypatch) != _layout(monkeypatch, shape_k=(4, 1536))
-        assert _layout(monkeypatch) != _layout(monkeypatch, dtype_v=torch.float32)
-        assert _layout(monkeypatch) != _layout(monkeypatch, layers=44)
-
-
-def _fork_transfer(monkeypatch, *, midstep):
-    _builder_cls()
-    from atom.model_ops.attentions.gdn_attn import GDNStateMixin
-
-    monkeypatch.setenv("ATOM_GDN_STATE_MIDSTEP", "1" if midstep else "0")
-    builder = SimpleNamespace(_conv_state_len=lambda: 3)
-    return GDNStateMixin.state_transfer(builder)
-
-
-class TestForkMidstep:
-    def test_off_unless_asked_for(self, monkeypatch):
-        transfer = _fork_transfer(monkeypatch, midstep=False)
-        assert transfer.forks and not transfer.readable_midstep
-
-    def test_on_reads_the_chunk_grid_and_the_conv_window(self, monkeypatch):
-        transfer = _fork_transfer(monkeypatch, midstep=True)
-        from atom.model_ops.fla_ops.chunk import CHUNK_SIZE
-
-        assert transfer.forks and transfer.readable_midstep
-        assert transfer.midstep_grid == CHUNK_SIZE
-        assert transfer.midstep_min_offset == 3
+def _published_bytes(*, layers, entry_tokens, kv_dtype, num_kv_heads=1, head_dim=256):
+    """One entry's K and V for every layer, head and token, plus an fp32 scale
+    per head and token when the cache is narrower than its values."""
+    scale = torch.float32.itemsize if kv_dtype.itemsize == 1 else 0
+    per_token = num_kv_heads * (head_dim * kv_dtype.itemsize + scale)
+    return layers * 2 * entry_tokens * per_token
 
 
 def _pool(*, kv_dtype, layers=15, block_size=16):
@@ -152,22 +54,53 @@ def _pool(*, kv_dtype, layers=15, block_size=16):
 class TestMhaRegionsMatchThePublishedPages:
     def test_bf16_published_bytes_are_the_whole_entry(self):
         pool = _pool(kv_dtype=torch.bfloat16)
-        published = mha_published_page_bytes([pool])
-        _, sizes = mha_page_unit_regions([pool])
-        assert published == int(sizes.sum()) == pool.entry_bytes
+        published = _published_bytes(
+            layers=15, entry_tokens=16, kv_dtype=torch.bfloat16
+        )
+        _, sizes = layer_major_page_unit_regions([pool])
+        assert (
+            layer_major_page_unit_bytes([pool])
+            == published
+            == int(sizes.sum())
+            == pool.entry_bytes
+        )
 
     def test_narrow_dtype_drops_alignment_padding(self):
         """fp8-width fields declare scales. Their group is padded to 256 B,
         and that padding is not a transfer region."""
         pool = _pool(kv_dtype=torch.int8)
-        published = mha_published_page_bytes([pool])
-        _, sizes = mha_page_unit_regions([pool])
-        assert published == int(sizes.sum())
+        published = _published_bytes(layers=15, entry_tokens=16, kv_dtype=torch.int8)
+        _, sizes = layer_major_page_unit_regions([pool])
+        assert layer_major_page_unit_bytes([pool]) == published == int(sizes.sum())
         assert published < pool.entry_bytes
+
+    def test_a_qsa_arena_block_round_trips_through_its_regions(self):
+        """Qwen3.8's QSA arena is a PAGE pool of its own. The padding its
+        `entry_bytes` bills between an int8 plane and its scales is no region."""
+        arena = LayerMajorArena(
+            [
+                EntryField("k", 2, (16, 3), torch.int8),
+                EntryField("k_scale", 2, (16,), torch.float32),
+            ],
+            2,
+            "cpu",
+        )
+        bases, sizes = layer_major_page_unit_regions([arena])
+        published = 2 * 16 * 3 + 2 * 16 * 4  # int8 k rows + fp32 k_scale, two layers
+        assert len(bases) == 4 and int(sizes.sum()) == published < arena.entry_bytes
+        blob = (torch.arange(published) % 251).to(torch.uint8)
+        at = 0
+        for _, tensor in arena.region_tensors():
+            row = tensor[1].view(torch.uint8).reshape(-1)
+            row.copy_(blob[at : at + row.numel()])
+            at += row.numel()
+        views = layer_major_page_unit_views([arena], [1])
+        packed = torch.cat([view.view(torch.uint8).reshape(-1) for view in views])
+        assert torch.equal(packed, blob)
 
     def test_regions_are_the_page_region_contract(self):
         pool = _pool(kv_dtype=torch.int8)
-        bases, sizes = mha_page_unit_regions([pool])
+        bases, sizes = layer_major_page_unit_regions([pool])
         published = [
             (
                 page_region(tensor, semantic_role=role).region.base_addr,
@@ -176,6 +109,19 @@ class TestMhaRegionsMatchThePublishedPages:
             for role, tensor in pool.region_tensors()
         ]
         assert published == list(zip(bases.tolist(), sizes.tolist(), strict=True))
+
+    @pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.int8])
+    def test_region_layout_names_the_published_regions(self, kv_dtype):
+        """The GDN transfer check compares the published regions with this."""
+        pool = _pool(kv_dtype=kv_dtype)
+        published = [
+            (region.base_addr, region.unit_bytes)
+            for region in (
+                page_region(tensor, semantic_role=role).region
+                for role, tensor in pool.region_tensors()
+            )
+        ]
+        assert published == pool.region_layout()
 
     def test_a_scheduler_entry_is_one_unit_even_when_it_holds_many_blocks(self):
         """Kernel blocks are packed into the entry ``page_pool`` charges.
@@ -189,10 +135,14 @@ class TestMhaRegionsMatchThePublishedPages:
             kv_dtype=torch.int8,
         )
         pool.allocate(4, "cpu")
-        regions = mha_page_unit_regions([pool])
+        regions = layer_major_page_unit_regions([pool])
         bases, sizes = regions
-        assert int(sizes.sum()) == mha_published_page_bytes([pool])
-        got = mha_page_unit_bases(regions, [[0, 2], [1, 3]])
+        assert (
+            layer_major_page_unit_bytes([pool])
+            == int(sizes.sum())
+            == _published_bytes(layers=2, entry_tokens=256, kv_dtype=torch.int8)
+        )
+        got = layer_major_page_unit_bases(regions, [[0, 2], [1, 3]])
         want = []
         for image in ([0, 2], [1, 3]):
             for unit in image:
@@ -201,18 +151,21 @@ class TestMhaRegionsMatchThePublishedPages:
                 )
         assert got.shape == (2, len(sizes) * 2)
         assert got.reshape(-1).tolist() == want
-        assert mha_page_unit_stream_sizes(regions, 3).tolist() == sizes.tolist() * 3
+        assert (
+            layer_major_page_unit_stream_sizes(regions, 3).tolist()
+            == sizes.tolist() * 3
+        )
 
     def test_views_follow_the_page_stream_and_drop_the_tail(self):
         pool = _pool(kv_dtype=torch.bfloat16, layers=2, block_size=16)
         regions = list(pool.region_tensors())
         for index, (_, tensor) in enumerate(regions):
             tensor.view(torch.uint8).fill_(index + 1)
-        unit = int(mha_page_unit_regions([pool])[1][0])
+        unit = int(layer_major_page_unit_regions([pool])[1][0])
         # One full region plus three bytes of the next. The rest is padding
         # the packer must not see.
         image = unit + 3
-        views = mha_page_unit_views([pool], [1, 0], image_bytes=image)
+        views = layer_major_page_unit_views([pool], [1, 0], image_bytes=image)
         blob = b"".join(bytes(view.reshape(-1).view(torch.uint8)) for view in views)
         assert len(blob) == image
         assert blob[:unit] == bytes([1]) * unit
@@ -223,12 +176,12 @@ class TestMhaRegionsMatchThePublishedPages:
         to name the same bytes in the same order, tail trim included -- at an
         exact segment boundary, mid-segment, and with no trim at all."""
         pool = _pool(kv_dtype=torch.int8, layers=3, block_size=16)
-        regions = mha_page_unit_regions([pool])
+        regions = layer_major_page_unit_regions([pool])
         unit = int(regions[1].sum())
         first = int(regions[1][0])
         for image in (0, first, first + 5, 2 * unit - 7, 3 * unit):
-            views = mha_page_unit_views([pool], [2, 0, 3], image_bytes=image)
-            ptrs, sizes = mha_page_unit_segments(
+            views = layer_major_page_unit_views([pool], [2, 0, 3], image_bytes=image)
+            ptrs, sizes = layer_major_page_unit_segments(
                 regions, [2, 0, 3], entries=4, image_bytes=image
             )
             want = [
@@ -239,7 +192,7 @@ class TestMhaRegionsMatchThePublishedPages:
     def test_a_unit_past_the_pool_is_refused(self):
         pool = _pool(kv_dtype=torch.bfloat16, layers=1, block_size=16)
         try:
-            mha_page_unit_views([pool], [4])
+            layer_major_page_unit_views([pool], [4])
         except IndexError as exc:
             assert "outside" in str(exc)
         else:

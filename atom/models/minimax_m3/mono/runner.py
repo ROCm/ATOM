@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """One decode step of 1..MAX_TOKENS tokens on the mono kernels (a speculative
 verify's q tokens of a request count as q, see ``token_rows``).
 
@@ -25,7 +26,6 @@ A launch reads the previous layer's (ar, h_mid) while it writes its own, so both
 alternate between two buffers by layer parity.
 """
 
-import functools
 import logging
 
 import torch
@@ -40,6 +40,7 @@ import atom.model_ops.topK as topk_meta
 from atom.distributed.indexer_cp import indexer_cp_enabled
 from atom.model_ops.communication_op import tensor_model_parallel_all_reduce
 from atom.model_ops.minimax_m3.sparse_attn import to_page16_shuffle
+from atom.models.minimax_m3.mono.build_plan import M3Plan
 from atom.models.minimax_m3.mono.config import (
     HEAD_DIM,
     HIDDEN,
@@ -52,28 +53,37 @@ from atom.models.minimax_m3.mono.config import (
     TP,
     IndexHeads,
 )
+from atom.models.minimax_m3.mono.kernels.common import KV_PAGE_BYTES
 from atom.models.minimax_m3.mono.kernels.dense_post import (
     DENSE_POST_ABI,
-    build_dense_post_kernel,
 )
 from atom.models.minimax_m3.mono.kernels.post_attn import (
     K4_ABI,
     TL_POINTS,
-    build_post_attn_kernel,
 )
 from atom.models.minimax_m3.mono.kernels.pre_attn import (
     K1_ABI,
     K1_ARGS,
-    build_pre_attn_kernel,
 )
 from atom.models.minimax_m3.mono.kernels.pre_attn import (
     SCRATCH_BYTES as K1_SCRATCH_BYTES,
 )
-from atom.models.minimax_m3.mono.layout import SCRATCH, diag_region_names, sym_layout
+from atom.models.minimax_m3.mono.kernels.pre_attn import (
+    SCRATCH_XSC as K1_SCRATCH_XSC,
+)
+from atom.models.minimax_m3.mono.layout import (
+    SCRATCH,
+    SCRATCH_ALIGN,
+    SCRATCH_OF,
+    SYM_ALIGN,
+    diag_region_names,
+    sym_layout,
+)
 from atom.models.minimax_m3.mono.layout import SCRATCH_BYTES as K4_SCRATCH_BYTES
 from atom.models.minimax_m3.mono.weights import DenseLayer, SparseMoeLayer
 from atom.mono.plan.execution import BLOCKS
 from atom.mono.runtime.aux_taps import bind_aux_taps
+from atom.mono.runtime.code_objects import COMPILED_CODE
 from atom.mono.runtime.consensus import MonoUnsupported, bind_agreed
 from atom.mono.runtime.debug import (
     DIAG_BYTES,
@@ -83,9 +93,9 @@ from atom.mono.runtime.debug import (
 )
 from atom.mono.runtime.lifecycle import owned_peer_buffer
 from atom.mono.runtime.mailboxes import StepMailboxes
+from atom.mono.runtime.step_kernels import StepKernels
 from atom.mono.runtime.timeline import LayerTimeline
 from atom.mono.runtime.uncached import uncached_bytes
-from atom.mono.runtime.widths import WidthBuilds
 from atom.spec_decode.dspark_proposer import DSparkProposer
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
@@ -93,16 +103,16 @@ from atom.utils.forward_context import get_forward_context
 logger = logging.getLogger("atom")
 
 N_DENSE = 3
-# a width's kernels by kind (``_build_layer_kernels``): the sparse ones' is K4's
-_KERNEL_ABI = {
-    "dense_pre0": K1_ABI,
-    "dense_pre": K1_ABI,
-    "dense_post": DENSE_POST_ABI,
-}
 
 
 def _ptr(t: torch.Tensor) -> int:
     return t.data_ptr()
+
+
+def _opt_ptr(t: torch.Tensor | None) -> int:
+    """An argument the build does not read (``fused_shared``: the MXFP8 shared
+    expert's weights) is 0."""
+    return 0 if t is None else t.data_ptr()
 
 
 def _sparse_metadata(fwd):
@@ -153,32 +163,11 @@ class MonoDecodeRunner:
     def __init__(self, causal_lm, drafter=None, require_aux: bool = False) -> None:
         group = get_tp_group().cpu_group
         bind_agreed(lambda: self._bind(causal_lm, drafter, require_aux), group)
-        self._allocate(group)
-        # per decode batch size (every graph captures its own) a sparse layer
-        # kernel of each kind the layers use (``self.k4[n][lw.index_topk]``) and,
-        # with a mono dense prefix, the dense layers' (``self.k4[n]["dense_pre0"
-        # | "dense_pre" | "dense_post"]``), built and compiled on its first step
-        self.k4 = WidthBuilds(
-            self._build_layer_kernels, self._layer_kernels, group, "MiniMax-M3 mono"
+        sym = sym_layout(self.npes)
+        self.peers, self._finalizer = owned_peer_buffer(
+            self, sym.extent(sym, SYM_ALIGN), group, self.rank, self.npes, self.dev
         )
-
-    def _build_layer_kernels(self, n: int) -> dict:
-        kernels = {
-            index_topk: self._build_k4(n, index_topk=index_topk)
-            for index_topk in {lw.index_topk for lw in self.sparse}
-        }
-        if self.dense_mono:
-            kernels["dense_pre0"] = self._build_dense_pre(n, plain_norm=True)
-            kernels["dense_pre"] = self._build_dense_pre(n)
-            kernels["dense_post"] = self._build_dense_post(n)
-        return kernels
-
-    @staticmethod
-    def _layer_kernels(kernels: dict) -> list:
-        """A width's layer kernels, each with its ABI."""
-        return [
-            (launch, _KERNEL_ABI.get(kind, K4_ABI)) for kind, launch in kernels.items()
-        ]
+        bind_agreed(lambda: self._bind_after_handshake(group), group)
 
     def _bind(self, causal_lm, drafter, require_aux: bool) -> None:
         """This rank's checks and weight views; raises ``MonoUnsupported``."""
@@ -227,17 +216,63 @@ class MonoDecodeRunner:
         experts = layers[N_DENSE].block_sparse_moe.experts
         eps = config.rms_norm_eps
         route_scale = float(layers[N_DENSE].block_sparse_moe.routed_scaling_factor)
-        # the fused shared expert's routing weight is whatever the topK metadata holds
-        # read through the module: the metadata is assigned after this file is imported
-        total_w, total_ids = topk_meta.aiter_topK_meta_data
-        if int(total_ids[0, TOP_K].item()) != N_ROUTED:
-            raise MonoUnsupported("fused shared expert id")
-        shared_weight = float(total_w[0, TOP_K].item())
+        # NVFP4 K/V + index pages (single-buffer): every layer alike, both caches together
+        self.nvfp4 = impl.kv_cache_dtype == "nvfp4"
+        if self.nvfp4 and heads.count > 1:
+            raise MonoUnsupported("indexer context parallelism with NVFP4 caches")
+        kv_data = get_forward_context().kv_cache_data
+        kv = kv_data[f"layer_{self.sparse[0].layer_id}"]
+        pools = [t for t in (kv.k_cache, kv.v_cache) if t is not None]
+        if max(t.numel() * t.element_size() for t in pools) > 1 << 32:
+            raise MonoUnsupported("KV cache over 4 GiB a layer (32-bit buffer offsets)")
+        if any(
+            lw.attn_impl.kv_cache_dtype != impl.kv_cache_dtype for lw in self.sparse
+        ):
+            raise MonoUnsupported("KV cache dtype differs between layers")
+        if self.nvfp4:
+            # the pool's page view is both K and V; the kernels step pages by KV_PAGE_BYTES
+            for lw in self.sparse:
+                pages = kv_data[f"layer_{lw.layer_id}"].k_cache
+                if pages.stride() != (KV_PAGE_BYTES, 1) or pages.dtype != torch.uint8:
+                    raise MonoUnsupported(
+                        f"NVFP4 KV pages {pages.dtype} {tuple(pages.shape)} {pages.stride()}"
+                    )
+        # the checkpoint's MXFP8 1x32 attention linears (native quantization) or the
+        # ptpc-FP8 requantization: every layer alike (the K1 / K4 builds read one kind)
+        self.attn_mxfp8 = self.sparse[0].attn_mxfp8
+        if any(lw.attn_mxfp8 != self.attn_mxfp8 for lw in self.sparse):
+            raise MonoUnsupported("attention linears quantized differently per layer")
+        if self.attn_mxfp8 and self.dense_mono:
+            raise MonoUnsupported("native MXFP8 attention with a mono dense prefix")
+        # the shared expert fused into the routed tables (expert N_ROUTED) or an MXFP8
+        # MLP of its own: every layer alike (the K4 builds read one kind)
+        self.fused_shared = self.sparse[0].fused_shared
+        if any(lw.fused_shared != self.fused_shared for lw in self.sparse):
+            raise MonoUnsupported("shared expert fused in some layers only")
+        logger.info(
+            "MiniMax-M3 mono: attention linears %s, shared expert %s",
+            "native MXFP8 1x32" if self.attn_mxfp8 else "ptpc FP8",
+            "fused (MXFP4, a8w4)" if self.fused_shared else "MXFP8 MLP",
+        )
+        if self.fused_shared:
+            # the fused shared expert's routing weight is whatever the topK metadata
+            # holds, read through the module: the metadata is assigned after this
+            # file is imported
+            total_w, total_ids = topk_meta.aiter_topK_meta_data
+            if int(total_ids[0, TOP_K].item()) != N_ROUTED:
+                raise MonoUnsupported("fused shared expert id")
+            shared_weight = float(total_w[0, TOP_K].item())
+        else:
+            # the unfused shared expert is added to the routed sum as it is
+            shared_weight = 1.0
         self.sm_scale = impl.scale
         if abs(self.sm_scale - HEAD_DIM**-0.5) > 1e-12:
             raise MonoUnsupported(f"softmax scale {self.sm_scale}")
         if impl.topk != TOPK_BLOCKS:
             raise MonoUnsupported(f"indexer top-{impl.topk} blocks")
+        if impl.local_blocks < 1:
+            # the indexer keeps the local blocks a selection always holds
+            raise MonoUnsupported(f"{impl.local_blocks} local blocks")
 
         self.dev = torch.device("cuda", torch.cuda.current_device())
         cus = torch.cuda.get_device_properties(self.dev).multi_processor_count
@@ -251,58 +286,52 @@ class MonoDecodeRunner:
             if tl_prefix
             else None
         )
-        # the s-token layer kernel is ``self._build_k4(s)`` (``WidthBuilds``)
-        self._build_k4 = functools.partial(
-            build_post_attn_kernel,
-            npes,
-            self.sm_scale,
-            eps,
-            route_scale,
-            shared_weight,
-            experts.swiglu_limit,
-            impl.init_blocks,
-            impl.local_blocks,
-            fuse_k1=True,
+        # every step's builds: a sparse layer kernel of each kind the layers
+        # take and, with a mono dense prefix, the dense layers' kernels around
+        # their original attention
+        self.plan = M3Plan(
+            npes=npes,
+            sm_scale=self.sm_scale,
+            eps=eps,
+            route_scale=route_scale,
+            shared_weight=shared_weight,
+            swiglu_limit=experts.swiglu_limit,
+            init_blocks=impl.init_blocks,
+            local_blocks=impl.local_blocks,
+            index_heads=heads,
+            index_topks=tuple(dict.fromkeys(lw.index_topk for lw in self.sparse)),
             timeline=self.timeline is not None,
-            heads=heads,
+            debug=self.debug,
+            nvfp4=self.nvfp4,
+            attn_mxfp8=self.attn_mxfp8,
+            fused_shared=self.fused_shared,
+            dense_swiglu=swiglu.pop() if self.dense_mono else None,
+        )
+        self._allocate()
+
+    def _bind_after_handshake(self, group) -> None:
+        """This rank's step on the peer buffer: its mailboxes, every mailbox
+        pair zeroed at each step's start (forward) -- the scratch this
+        runner's builds use (K1's codes only ``attn_mxfp8``'s, K4's MoE
+        regions only its shared-expert kind's) -- and the step kernels."""
+        k4_scratch = SCRATCH_OF[self.fused_shared]
+        self.mailboxes = StepMailboxes(
+            self.peers,
+            self.scratch1[: K1_SCRATCH_BYTES if self.attn_mxfp8 else K1_SCRATCH_XSC],
+            self.scratch4[: k4_scratch.extent(k4_scratch, SCRATCH_ALIGN)],
             debug=self.debug,
         )
-        # a dense layer's kernels around its original attention
-        if self.dense_mono:
-            self._build_dense_pre = functools.partial(
-                build_pre_attn_kernel,
-                eps,
-                self.sm_scale,
-                impl.init_blocks,
-                impl.local_blocks,
-                dense=True,
-            )
-            self._build_dense_post = functools.partial(
-                build_dense_post_kernel,
-                npes,
-                eps,
-                *swiglu.pop(),
-                debug=self.debug,
-                index_heads=heads.count,
-            )
+        # per decode batch size (every graph captures its own) the plan's
+        # builds, compiled on its first step
+        self.kernels = StepKernels(
+            self.plan.kernels, group, "MiniMax-M3 mono", COMPILED_CODE
+        )
 
-    def _allocate(self, group) -> None:
-        """Scratch, the peer handshake and the activation buffers (every rank)."""
+    def _allocate(self) -> None:
+        """This rank's scratch and activation buffers."""
         dev = self.dev
         self.scratch1 = uncached_bytes(K1_SCRATCH_BYTES, dev)
         self.scratch4 = uncached_bytes(K4_SCRATCH_BYTES, dev)
-        self.peers, self._finalizer = owned_peer_buffer(
-            self,
-            sym_layout(self.npes)["_bytes"],
-            group,
-            self.rank,
-            self.npes,
-            dev,
-        )
-        # every mailbox pair, zeroed at each step's start (forward)
-        self.mailboxes = StepMailboxes(
-            self.peers, self.scratch1, self.scratch4, debug=self.debug
-        )
         bf16 = torch.bfloat16
         # row k = token k of the step; sparse layer i reads ars[i % 2] (the
         # previous layer's output) and writes ars[(i + 1) % 2], likewise h_mids
@@ -334,8 +363,9 @@ class MonoDecodeRunner:
             )
 
     def prepare(self, n: int) -> bool:
-        """Whether every rank holds the n-token kernel (``WidthBuilds``)."""
-        return self.k4.prepare(n)
+        """Whether every rank holds the n-token step's kernels
+        (``StepKernels``)."""
+        return self.kernels.prepare(n)
 
     def close(self) -> None:
         """Free the peer memory now (once no rank can launch another step)."""
@@ -380,13 +410,14 @@ class MonoDecodeRunner:
         returned residual (h_mids[0]). Appends the aux hidden state of the dense
         ones among ``aux_layers``."""
         n = input_ids.numel()
-        kernels = self.k4[n]
+        launchers = self.kernels[n]
+        dense = self.plan.dense_keys(n)
         stream = torch.cuda.current_stream()
         md = fwd.attn_metadata
         ar, res = self.model.get_input_embeddings(input_ids), self.zero_res[:n]
         for d, lw in enumerate(self.dense):
             kv = fwd.kv_cache_data[f"layer_{lw.layer_id}"]
-            pre = kernels["dense_pre0" if d == 0 else "dense_pre"]
+            pre = launchers[dense.pre0 if d == 0 else dense.pre]
             _run_compiled(
                 pre,
                 *K1_ABI.pack(
@@ -410,7 +441,7 @@ class MonoDecodeRunner:
                 aux.append(self.h[:n].clone())
             attn = self.attend_dense(lw, n, fwd, kv)
             _run_compiled(
-                kernels["dense_post"],
+                launchers[dense.post],
                 *DENSE_POST_ABI.pack(
                     {
                         "attn": _ptr(attn), "h_in": _ptr(self.h), "w_o": _ptr(lw.w_o),
@@ -482,9 +513,13 @@ class MonoDecodeRunner:
         block_table, seq_lens = rows
         stream = torch.cuda.current_stream()
         kv = fwd.kv_cache_data[f"layer_{lw.layer_id}"]
-        k16, v16, ks16, vs16 = to_page16_shuffle(
-            kv.k_cache, kv.v_cache, kv.k_scale, kv.v_scale
-        )
+        if self.nvfp4:
+            k16 = v16 = kv.k_cache
+            ks16, vs16 = lw.attn_impl.nvfp4_k_scale, lw.attn_impl.nvfp4_v_scale
+        else:
+            k16, v16, ks16, vs16 = to_page16_shuffle(
+                kv.k_cache, kv.v_cache, kv.k_scale, kv.v_scale
+            )
         args = {
             "h_in": _ptr(self.h), "q": _ptr(self.q), "block_table": _ptr(block_table),
             "seq_lens": _ptr(seq_lens), "k_cache": _ptr(k16), "v_cache": _ptr(v16),
@@ -500,8 +535,11 @@ class MonoDecodeRunner:
             "k1_args": _ptr(self.k1_args[i]), "positions": _ptr(positions),
             "slot_mapping": _ptr(sparse_md.slot_mapping), "res": _ptr(res),
             "batch_ids": _ptr(fwd.attn_metadata.batch_id_per_q_token),
+            "w13s": _opt_ptr(lw.w13s), "s13s": _opt_ptr(lw.s13s),
+            "w2s": _opt_ptr(lw.w2s), "s2s": _opt_ptr(lw.s2s),
         }  # fmt: skip
-        _run_compiled(self.k4[n][lw.index_topk], *K4_ABI.pack(args), stream)
+        launcher = self.kernels[n][self.plan.k4_key(n, lw.index_topk)]
+        _run_compiled(launcher, *K4_ABI.pack(args), stream)
         return self.h_mids[(i + 1) % 2][:n]
 
     def finish_step(self, res: torch.Tensor) -> torch.Tensor:

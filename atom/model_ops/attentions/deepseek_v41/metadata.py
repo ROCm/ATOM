@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Request spans shared by CSA2 paging, compression and Engram staging."""
 
 from collections.abc import Mapping
@@ -85,15 +87,19 @@ class BatchStep:
     # Keep this across begin_forward: only its live views depend on the step.
     prefill_window_staging: torch.Tensor | None = None
     # A bounded-replay forward's `ReplayPlan` (`models.deepseek_v41.
-    # bounded_replay`): the rows its decoder ran on, for what else reads the
-    # decoder's rows after it (the DSpark draft's window). None where the
-    # forward did not replay.
+    # bounded_replay`): the rows its decoder ran on (`decoder_step`). None
+    # where the forward did not replay.
     replay: object | None = None
     # The `ReplayPlan` a replaying prefill's decoder would run, as the backend
     # published it (`DeepseekV41MetadataBuilder._publish_decoder`): one set of
     # addresses for every such step. None where no replay can run.
     decoder: object | None = None
+    # The forward's standalone indexer (`deepseek_v41.mono.indexer.MonoIndexer`)
+    # where it serves this step's selecting layers, set for that forward by the
+    # wrapper that routed the step (`MonoIndexerModel`); None: the native one.
+    indexer: object | None = None
     indptrs: dict[int, tuple] = field(default_factory=dict)
+    tail_plans: dict | None = None
     # A8W4 separates CSA/SWA even when the same step also uses the BF16
     # adapter (for example, an ASM query shape outside its supported range).
     a8w4_indptrs: dict[int, tuple] = field(default_factory=dict)
@@ -180,6 +186,14 @@ class BatchStep:
         return self.positions.numel()
 
     @property
+    def decoder_step(self) -> "BatchStep":
+        """The step the decoder's layers ran this forward: a bounded replay's
+        tail, else this step. Its requests' rows (``[0, scheduled_tokens)``)
+        are the rows those layers' DSpark taps hold, which the draft's window
+        takes after the forward."""
+        return self if self.replay is None else self.replay.tail
+
+    @property
     def scheduled_bs(self):
         return len(self.requests)
 
@@ -205,6 +219,38 @@ class StepPlan(NamedTuple):
 def visible_buffer_name(ratio):
     """One spelling for the buffer the builder declares and this module fills."""
     return f"v41_index_visible_{ratio}"
+
+
+def stage_positions(requests, buffers, cu, lengths, running_tokens, ratios, planners):
+    """Stage what a step's rows owe their positions: the positions, each
+    ratio's visible counts, and the planners' tables laid out over them.
+    Returns ``(starts, planner rows, planner host data)``."""
+    scheduled_bs, scheduled_tokens = len(requests), int(lengths.sum())
+    positions = buffers["positions"]
+    starts = np.asarray([span.position for span in requests], dtype=positions.np.dtype)
+    prefill_positions(
+        np.arange(scheduled_tokens, dtype=positions.np.dtype),
+        starts,
+        cu[: scheduled_bs + 1],
+        lengths,
+        out=positions.np[:scheduled_tokens],
+    )
+    positions.np[scheduled_tokens:running_tokens] = 0
+    for ratio in ratios:
+        # Padding rows hold position 0 and earn that position's count; the
+        # scorer reaches them with no visible columns either way. Written
+        # through the destination, which narrows serving's int64 positions to
+        # the int32 the scorer reads and spares an expression's temporaries.
+        visible = buffers[visible_buffer_name(ratio)].np[:running_tokens]
+        np.add(positions.np[:running_tokens], 1, out=visible)
+        np.floor_divide(visible, ratio, out=visible)
+    # Planners read the rows staged above and publish with them.
+    planned, planned_host = {}, {}
+    for planner in planners:
+        plan = planner(buffers, running_tokens)
+        planned.update(plan.rows)
+        planned_host.update(plan.host)
+    return starts, planned, planned_host
 
 
 def prepare_batch_step(
@@ -297,30 +343,9 @@ def prepare_batch_step(
         )
     else:
         del required["batch_id_per_q_token"]
-    positions = buffers["positions"]
-    starts = np.asarray([span.position for span in requests], dtype=positions.np.dtype)
-    prefill_positions(
-        np.arange(scheduled_tokens, dtype=positions.np.dtype),
-        starts,
-        cu.np[: scheduled_bs + 1],
-        lengths,
-        out=positions.np[:scheduled_tokens],
+    starts, planned, planned_host = stage_positions(
+        requests, buffers, cu.np, lengths, running_tokens, ratios, planners
     )
-    positions.np[scheduled_tokens:running_tokens] = 0
-    for ratio in ratios:
-        # Padding rows hold position 0 and earn that position's count; the
-        # scorer reaches them with no visible columns either way. Written
-        # through the destination, which narrows serving's int64 positions to
-        # the int32 the scorer reads and spares an expression's temporaries.
-        visible = buffers[visible_buffer_name(ratio)].np[:running_tokens]
-        np.add(positions.np[:running_tokens], 1, out=visible)
-        np.floor_divide(visible, ratio, out=visible)
-    # Planners read the rows staged above and publish with them.
-    planned, planned_host = {}, {}
-    for planner in planners:
-        plan = planner(buffers, running_tokens)
-        planned.update(plan.rows)
-        planned_host.update(plan.host)
     required.update(planned)
     if state_slot_out is None:
         # Isolated eager cache callers have no metadata builder. Serving passes

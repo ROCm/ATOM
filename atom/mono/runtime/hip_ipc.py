@@ -91,6 +91,8 @@ class HipRuntime:
         library.hipFree.argtypes = [ctypes.c_void_p]
         library.hipMemset.restype = ctypes.c_int
         library.hipMemset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
+        library.hipDeviceSynchronize.restype = ctypes.c_int
+        library.hipDeviceSynchronize.argtypes = []
         self._configured_library = library
 
     def check(self, error: int, *, operation: str) -> None:
@@ -165,7 +167,8 @@ class HipRuntime:
     def allocate_uncached(
         self, size: int, flags: int = HIP_DEVICE_MALLOC_UNCACHED
     ) -> int:
-        """Allocate and zero uncached device memory, returning its raw pointer.
+        """Allocate and zero uncached device memory, returning its raw pointer
+        once the zeros are in memory.
 
         The size is rounded up to whole 4 KiB pages: ``hipIpcGetMemHandle``
         refuses an uncached allocation under 2 MiB that is not. ``flags``:
@@ -196,6 +199,11 @@ class HipRuntime:
                     ) from exc
                 raise
         self.check(error, operation="hipMemset")
+        # hipMemset may return before the fill lands: a peer that writes into
+        # the buffer once it holds the IPC handle would have that write erased
+        self.check(
+            self.library().hipDeviceSynchronize(), operation="hipDeviceSynchronize"
+        )
         return int(buffer.value)
 
 

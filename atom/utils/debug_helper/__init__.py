@@ -8,6 +8,8 @@ Modules
 - ``compare``    cos_max + slot_split + warmup-vs-prefill picker; CLI:
                  ``python -m atom.utils.debug_helper.compare <subcommand>``.
 - ``ref_patch``  Monkey-patch helpers for instrumenting read-only references.
+- ``state_checksum``  Per-rank checksums of the loaded model / drafter state,
+                 written on demand by ``POST /debug/state_checksum``.
 
 Companion skill: ``.claude/skills/dump-bisect-debug.md`` for the methodology.
 

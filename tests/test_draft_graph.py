@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The draft-pass machine's invariants, with no aiter and no GPU.
 
-These are what the whole padding scheme rests on, so they belong where CI can
-run them. `tests/test_dspark.py` keeps the DSpark-integration half, which needs
-the compiled draft and is therefore skipped on a CPU runner -- if the invariants
-lived only there, nothing would check them at all.
+These are what the whole padding scheme rests on, so they belong in the CPU
+suite, which every change runs. `tests/gpu/test_dspark.py` keeps the
+DSpark-integration half, which needs the compiled draft and so runs in the GPU
+suite only.
 """
 
 import dataclasses
@@ -370,6 +372,25 @@ def test_a_replay_hands_back_a_value_not_the_recordings_own_storage(
     conf.fill_(5.0)
     assert got_ids.tolist() != ids.tolist(), "handed out a window into the recording"
     assert got_conf.tolist() != conf.tolist(), "every output, not just the ids"
+
+
+def test_a_replay_hands_back_an_output_the_forward_owns_without_a_copy(
+    req_graph_recordings,
+):
+    """An output outside the pool -- a buffer the forward owns, as the mono
+    draft head's ids and confidences -- is no storage the pool re-issues: a
+    replay hands it back as the eager pass would, copying only the pool's."""
+    ids = torch.full((4, 3), 9, dtype=torch.int32)
+    conf = torch.zeros(4, 3)
+    req_graph_recordings.owned.append(ids)
+    g = _graph(epilogue=lambda out, running_bs, **rows: out, capture_epilogue=True)
+    req_graph_recordings.add(4, (ids, conf))
+
+    got_ids, got_conf = g.run(
+        4, **g.stage(4, {"row": torch.zeros(4, dtype=torch.int32)})
+    )
+    assert got_ids is ids, "the forward's own buffer, not a copy"
+    assert got_conf is not conf and torch.equal(got_conf, conf), "the pool's, copied"
 
 
 def test_the_eager_path_hands_back_what_it_allocated():

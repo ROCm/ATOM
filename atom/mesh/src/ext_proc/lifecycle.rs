@@ -169,10 +169,12 @@ mod tests {
         lifecycle.bind(RoutingDecision {
             address: "127.0.0.1:80".parse().unwrap(),
             api_key: None,
+            dp_rank: None,
             target: ExecutionTarget::Single {
                 _load: WorkerLoadGuard::new(worker.clone(), None),
                 worker: worker.clone(),
                 policy: Arc::new(crate::policies::RoundRobinPolicy::new()),
+                headers: http::HeaderMap::new(),
             },
         });
         (lifecycle, worker)

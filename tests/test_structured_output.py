@@ -1,64 +1,33 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 import json
 from collections import OrderedDict
 from types import SimpleNamespace as NS
-from typing import ClassVar
 
 import numpy as np
 import pytest
 import torch
+from structured_output_helpers import (
+    ascii_controller,
+    batch,
+    check_buffer_reuse_growth_and_changing_batches,
+    check_packed_mask_preserves_exact_logits_and_unrequested_rows,
+)
 from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
 from atom.structured_output import StructuredOutput, StructuredRequest
 from atom.structured_output import backend_guidance as xgr
 from atom.structured_output.backend_guidance import grammar_tokenizer
-from atom.structured_output.utils import StructuredOutputMask
 
 llg = pytest.importorskip("llguidance")
 
 
 @pytest.fixture
 def controller(monkeypatch):
-    class AsciiTokenizer:
-        eos_token_id = 127
-        bos_token_id = None
-        tokens: ClassVar[list[bytes]] = [bytes([i]) for i in range(128)]
-        special_token_ids: ClassVar[list[int]] = [127]
-
-        def __call__(self, value):
-            return list(value if isinstance(value, bytes) else value.encode())
-
-    info = llg.LLTokenizer(llg.TokenizerWrapper(AsciiTokenizer()))
-    monkeypatch.setattr(xgr, "grammar_tokenizer", lambda *args: info)
-    return StructuredOutput(None, 128, [127])
-
-
-def batch(
-    controller,
-    history=(),
-    *,
-    start=0,
-    initial=True,
-    marker="",
-    schema=None,
-    request_id=11,
-    prefill=0,
-):
-    schema = json.dumps(schema or {"const": {"x": 1}})
-    key = (schema, None, marker)
-    if initial:
-        controller.compile(*key)
-    return NS(
-        structured_requests={
-            0: StructuredRequest(key if initial else None, start, tuple(history))
-        },
-        req_ids=[request_id],
-        is_final_chunk=None,
-        total_seqs_num_prefill=prefill,
-    )
+    return ascii_controller(monkeypatch)
 
 
 def prepare_reference(controller, b, drafts):
@@ -131,6 +100,54 @@ def test_reasoning_end_is_matched_as_text(controller):
     assert not controller.errors
 
 
+@pytest.fixture
+def special_marker_controller(monkeypatch):
+    """A tiktoken vocabulary, which keeps its specials out of text rules; the
+    reasoning end marker `</t>` is one of them, token 126."""
+    info = llg.LLTokenizer.from_tiktoken(
+        encoder={bytes([i]): i for i in range(126)},
+        special_tokens={"</t>": 126, "<eos>": 127},
+        pattern=r"[\s\S]",
+        eos_token=[127],
+        n_vocab=128,
+        slices=[],
+    )
+    monkeypatch.setattr(xgr, "grammar_tokenizer", lambda *args: info)
+    return StructuredOutput(None, 128, [127])
+
+
+def _next_token_mask(controller, history, request_id):
+    logits = torch.zeros(1, 128)
+    b = batch(controller, history, marker="</t>", request_id=request_id)
+    controller.apply(logits, b, None)
+    assert not controller.errors
+    return logits[0]
+
+
+@pytest.mark.parametrize("reasoning", ["abc", ""], ids=["after-text", "first"])
+def test_reasoning_end_that_is_a_special_token_is_matched_as_that_token(
+    special_marker_controller, reasoning
+):
+    closed = [*map(ord, reasoning), 126]
+    mask = _next_token_mask(special_marker_controller, closed, 11)
+    assert torch.isneginf(mask[ord("x")])
+    assert torch.isfinite(mask[ord("{")])
+
+
+def test_reasoning_cannot_spell_out_a_special_token_end_marker(
+    special_marker_controller,
+):
+    """The API reads the reasoning end as text, so the characters of the
+    marker would end it there while the grammar still waits for the token."""
+    mask = _next_token_mask(special_marker_controller, map(ord, "abc</t"), 11)
+    assert torch.isneginf(mask[ord(">")])
+    assert torch.isfinite(mask[ord("x")])
+    assert torch.isfinite(mask[126])
+    # Anything short of the whole marker is ordinary reasoning.
+    mask = _next_token_mask(special_marker_controller, map(ord, "abc</tx"), 12)
+    assert torch.isfinite(mask[ord(">")])
+
+
 def test_reasoning_end_inside_speculative_branch_rolls_back(controller):
     b = batch(controller, map(ord, "abc</t"), marker="</t>")
     md = prepare_reference(controller, b, list(map(ord, ">{")))
@@ -143,6 +160,26 @@ def test_reasoning_end_inside_speculative_branch_rolls_back(controller):
     logits = torch.zeros(1, 128)
     controller.apply(
         logits, batch(controller, start=6, initial=False, marker="</t>"), None
+    )
+    assert torch.isfinite(logits[0, ord("x")])
+    assert torch.isneginf(logits[0, 127])
+
+
+def test_special_token_reasoning_end_inside_speculative_branch_rolls_back(
+    special_marker_controller,
+):
+    controller = special_marker_controller
+    b = batch(controller, map(ord, "abc"), marker="</t>")
+    md = prepare_reference(controller, b, [126, ord("{")])
+    logits = torch.zeros(3, 128)
+    p = controller.apply(logits, b, md)
+    assert torch.isfinite(logits[0, ord("x")])
+    assert torch.isneginf(logits[1, ord("x")])
+    assert torch.isfinite(logits[2, ord('"')])
+    controller.commit(torch.tensor([[ord("x"), -1, -1]]), b, p)
+    logits = torch.zeros(1, 128)
+    controller.apply(
+        logits, batch(controller, start=3, initial=False, marker="</t>"), None
     )
     assert torch.isfinite(logits[0, ord("x")])
     assert torch.isneginf(logits[0, 127])
@@ -188,6 +225,57 @@ def test_partial_prefill_initializes_but_does_not_sample(controller):
     logits = torch.zeros(1, 128)
     controller.apply(logits, batch(controller, initial=False, prefill=1), None)
     assert torch.isfinite(logits[0, ord("{")])
+
+
+@pytest.mark.parametrize("final_prefill", [False, True])
+@pytest.mark.parametrize("draft_count", [0, 2])
+def test_mixed_decode_masks_and_commits_beside_prefill(
+    controller, final_prefill, draft_count
+):
+    prefill = batch(controller, request_id=10, prefill=1)
+    decode = batch(controller, request_id=11)
+    mixed = NS(
+        structured_requests={
+            0: prefill.structured_requests[0],
+            1: decode.structured_requests[0],
+        },
+        req_ids=[10, 11],
+        total_seqs_num_prefill=1,
+        is_final_chunk=[final_prefill, False],
+    )
+    metadata = None
+    if draft_count:
+        snapshots = []
+        controller.draft_copy = NS(
+            start=lambda value: snapshots.append(value.clone()),
+            wait=lambda: snapshots[-1],
+        )
+        metadata = NS(
+            target_logits_indices_np=np.array([1, 2]),
+            bonus_logits_indices_np=np.array([0, 3]),
+            num_draft_tokens_np=np.array([0, 2]),
+            input_ids=torch.tensor([0, 0, ord("{"), ord('"')]),
+        )
+    controller.prepare(mixed, metadata)
+    logits = torch.zeros(2 + draft_count, 128)
+    prefixes = controller.apply(logits, mixed, metadata)
+    assert set(prefixes) == ({0, 1} if final_prefill else {1})
+    assert torch.isneginf(logits[1, ord("x")])
+    assert torch.isfinite(logits[1, ord("{")])
+    assert bool(torch.isneginf(logits[0, ord("x")])) == final_prefill
+    sampled = torch.full((2, draft_count + 1), -1)
+    sampled[:, 0] = ord("{")
+    if draft_count:
+        assert torch.isfinite(logits[2, ord('"')])
+        assert torch.isfinite(logits[3, ord("x")])
+        sampled[1, 1] = ord('"')
+    controller.commit(sampled, mixed, prefixes)
+    assert not controller.errors
+    next_logits = torch.zeros(1, 128)
+    controller.apply(next_logits, batch(controller, initial=False, request_id=11), None)
+    allowed = ord("x") if draft_count else ord('"')
+    assert torch.isfinite(next_logits[0, allowed])
+    assert torch.isneginf(next_logits[0, ord("z")])
 
 
 def test_runtime_uses_exact_preflight_key(controller, monkeypatch):
@@ -309,132 +397,18 @@ def test_long_history_transports_only_new_tokens_and_freezes_snapshot():
     assert StructuredRequest.capture(seq).tokens == ()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU transfer test")
-def test_gpu_snapshot_overlap_reorder_and_replay(controller):
-    first = batch(controller)
-    p = controller.apply(torch.zeros(1, 128, device="cuda"), first, None)
-    controller.commit(torch.tensor([[ord("{")]], device="cuda"), first, p)
-    assert not controller.states[11].pending
-    second = batch(controller, initial=False)
-    md = NS(
-        target_logits_indices_np=np.array([0, 1]),
-        bonus_logits_indices_np=np.array([2]),
-        num_draft_tokens_np=np.array([2]),
-        input_ids=torch.tensor([0, ord('"'), ord("x")], device="cuda"),
-    )
-    controller.prepare(second, md)
-    md.input_ids.fill_(ord("!"))
-    md.target_logits_indices_np.fill(99)
-    logits = torch.zeros(3, 128, device="cuda")
-    p = controller.apply(logits, second, md)
-    assert torch.isfinite(logits[0, ord('"')]) and torch.isfinite(logits[1, ord("x")])
-    controller.commit(
-        torch.tensor([[ord('"'), ord("x"), -1]], device="cuda"), second, p
-    )
-    # Scheduler acknowledges only '{'; replay must roll back the rest.
-    replay = batch(controller, [ord("{")], initial=False, prefill=1)
-    logits = torch.zeros(1, 128, device="cuda")
-    controller.apply(logits, replay, None)
-    assert torch.isfinite(logits[0, ord('"')])
-    controller.release([11])
-    assert not controller.states
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU transfer test")
-def test_cancelled_async_snapshot_does_not_reuse_live_buffer(controller):
-    b = batch(controller)
-    p = controller.apply(torch.zeros(1, 128, device="cuda"), b, None)
-    controller.commit(torch.tensor([[ord("{")]], device="cuda"), b, p)
-    controller.release([11])
-    b = batch(controller, request_id=12, schema={"const": 3})
-    p = controller.apply(torch.zeros(1, 128, device="cuda"), b, None)
-    controller.commit(torch.tensor([[ord("3")]], device="cuda"), b, p)
-    controller._finish_commit()
-    assert set(controller.states) == {12} and not controller.errors
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
-def test_large_row_stride_uses_64_bit_addresses():
-    stride = 2**30 + 17
-    if torch.cuda.mem_get_info()[0] < 6 * 2**30:
-        pytest.skip("requires 6 GiB free GPU memory for a >2**31 element offset")
-    logits = torch.empty_strided(
-        (3, 33), (stride, 1), device="cuda", dtype=torch.float16
-    )
-    logits.fill_(7)
-    buffer = StructuredOutputMask(33)
-    masks = buffer.prepare(2, logits.device)
-    masks.fill_(-1)
-    masks[0, 1] = 0  # mask row 2, token 32, beyond the signed-int32 offset limit
-    masks[1, 0] = 0  # also exercise row zero
-    buffer.apply(logits, [2, 0])
-    actual = logits.cpu()
-    expected = torch.full((3, 33), 7, dtype=torch.float16)
-    expected[2, 32] = -float("inf")
-    expected[0, :32] = -float("inf")
-    assert torch.equal(actual, expected)
-
-
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+# The GPU snapshot / mask transfers, and these mask cases on a device:
+# gpu.test_structured_output.
+@pytest.mark.parametrize("device", ["cpu"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("vocab", [1, 31, 32, 33, 127, 129, 131073])
 def test_packed_mask_preserves_exact_logits_and_unrequested_rows(device, dtype, vocab):
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("requires GPU")
-    torch.manual_seed(19)
-    # Strided vocabulary and batch axes, and reordered speculative target/bonus
-    # rows. High bits of signed int32 words must work as well as low bits.
-    storage = torch.randn(14, vocab * 2, dtype=dtype, device=device)
-    logits = storage[::2, ::2]
-    expected = storage.clone()
-    rows = [5, 0, 3]
-    buffer = StructuredOutputMask(vocab)
-    masks = buffer.prepare(len(rows), logits.device)
-    masks.random_(-(2**31), 2**31 - 1)
-    masks[0].zero_()
-    masks[1].fill_(-1)
-    tokens = torch.arange(vocab)
-    for i, row in enumerate(rows):
-        allowed = ((masks[i, tokens // 32] >> (tokens % 32)) & 1).bool()
-        expected[::2, ::2][row].masked_fill_(~allowed.to(device), -float("inf"))
-    buffer.apply(logits, rows)
-    assert torch.equal(storage, expected)
+    check_packed_mask_preserves_exact_logits_and_unrequested_rows(device, dtype, vocab)
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", ["cpu"])
 def test_buffer_reuse_growth_and_changing_batches(device):
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("requires GPU")
-    buffer = StructuredOutputMask(65)
-    pointers = {}
-    for size in [1, 8, 2, 0, 7, 16, 1]:
-        logits = torch.ones(max(size, 1), 65, device=device)
-        masks = buffer.prepare(size, logits.device)
-        masks.fill_(-1 if size % 2 else 0)
-        pointer = buffer.host_masks.data_ptr()
-        if buffer.capacity in pointers:
-            assert pointer == pointers[buffer.capacity]
-        pointers[buffer.capacity] = pointer
-        buffer.apply(logits, list(range(size)))
-        assert torch.all(logits == (1 if size % 2 or size == 0 else -float("inf")))
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
-def test_async_reuse_across_streams_keeps_each_batch_mask():
-    buffer = StructuredOutputMask(4097)
-    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
-    outputs = []
-    for i in range(40):
-        with torch.cuda.stream(streams[i % 2]):
-            logits = torch.ones(8, 4097, device="cuda")
-            masks = buffer.prepare(8, logits.device)
-            masks.fill_(-1 if i % 2 else 0)
-            buffer.apply(logits, list(range(8)))
-            outputs.append(logits)
-    for stream in streams:
-        stream.synchronize()
-    for i, logits in enumerate(outputs):
-        assert torch.all(logits == (1 if i % 2 else -float("inf")))
+    check_buffer_reuse_growth_and_changing_batches(device)
 
 
 pytest.importorskip("llguidance")

@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Unit tests for the DSpark Hardware-Aware Prefix Scheduler (Phase 2).
 
 Covers the GPU-free scheduling core: survival probabilities, STS apply-side
 calibration (order-preserving), throughput objective, greedy admission, and the
-paper's §3.5 early-stop losslessness counterexample.
+paper's §3.5 early-stop losslessness counterexample. The pinned ell staging
+ring's device cases are tests/gpu/test_dspark_scheduler.py.
 """
 
 import numpy as np
@@ -618,46 +621,6 @@ def test_ell_setter_drops_inflight_copies():
     assert vs._ell_pending == []
 
 
-def test_ell_stage_ring_allocates_on_cpu_under_a_gpu_default_device():
-    """The pinned ell ring must survive a non-CPU default device.
-
-    It is first allocated on the warmup forward, and ModelRunner.__init__ only
-    resets the default device to "cpu" AFTER _maybe_warmup() returns — so an
-    unqualified torch.zeros(..., pin_memory=True) allocates on the GPU and
-    raises "Only dense CPU tensors can be pinned", killing every rank at
-    startup. Reproduces that context exactly.
-    """
-    import pytest
-
-    if not (_torch.cuda.is_available() is True):
-        pytest.skip("needs a real CUDA/HIP device to set as the default")
-
-    class _StubRunnerCfg:
-        max_num_seqs = 8
-
-    class _StubRunner:
-        config = _StubRunnerCfg()
-
-    vs = _fresh_scheduler()
-    vs.runner = _StubRunner()
-
-    previous = _torch.get_default_device()
-    _torch.set_default_device("cuda")
-    try:
-        slot = vs._ell_stage(4)
-    finally:
-        # `None` would leave torch's global device context empty for every
-        # later test that reads the default device.
-        _torch.set_default_device(previous)
-
-    assert slot.device.type == "cpu"
-    assert slot.is_pinned()
-    assert slot.shape == (4,)
-    assert vs._ell_stage_ring.shape == (4, 8)
-    assert vs._ell_stage_idx == 1
-    assert vs._ell_last_slot == 0
-
-
 class _FakeSlotEvent:
     """Stands in for torch.cuda.Event; `query()` is all `_ell_stage` uses.
 
@@ -671,56 +634,6 @@ class _FakeSlotEvent:
 
     def query(self):
         return self.landed
-
-
-def test_ell_stage_never_reuses_a_slot_whose_copy_is_still_in_flight():
-    """Rotation alone does not free a slot.
-
-    The ring has _MAX_ELL_INFLIGHT slots and record_ell caps _ell_pending at the
-    same number, so once the host runs that many steps ahead the index wraps
-    onto a slot whose entry is being evicted -- and evicting the bookkeeping
-    tuple does NOT cancel its DMA. Handing the slot out anyway puts two copies
-    on one pinned buffer and the reader sees torn values: an ell that is neither
-    current nor merely stale, which ragged_verify_len then clamps into a legal
-    range and passes downstream. Only a device trap far away shows for it.
-
-    Guard: a busy slot is skipped for a one-off buffer, and the index parks so
-    the same slot is retried next step rather than being silently burned.
-    """
-    import pytest
-
-    if not (_torch.cuda.is_available() is True):
-        # _ell_stage allocates pinned memory, which needs a real device.
-        pytest.skip("needs a real CUDA/HIP device to pin the ell staging ring")
-
-    class _StubRunnerCfg:
-        max_num_seqs = 8
-
-    class _StubRunner:
-        config = _StubRunnerCfg()
-
-    vs = _fresh_scheduler()
-    vs.runner = _StubRunner()
-
-    # Prime the ring, then mark slot 0's copy as still in flight.
-    vs._ell_stage(4)
-    assert vs._ell_last_slot == 0
-    vs._ell_slot_event[0] = _FakeSlotEvent(landed=False)
-    vs._ell_stage_idx = 0
-
-    buf = vs._ell_stage(4)
-
-    assert vs._ell_last_slot is None, "must not claim a busy ring slot"
-    assert buf.data_ptr() != vs._ell_stage_ring[0].data_ptr()
-    assert vs._ell_stage_idx == 0, "index parks; the slot is retried, not burned"
-    assert buf.device.type == "cpu" and buf.is_pinned()
-
-    # Once it lands, the same slot is handed out again.
-    vs._ell_slot_event[0] = _FakeSlotEvent(landed=True)
-    slot = vs._ell_stage(4)
-    assert vs._ell_last_slot == 0
-    assert slot.data_ptr() == vs._ell_stage_ring[0].data_ptr()
-    assert vs._ell_stage_idx == 1
 
 
 class _FakeCopyEvent(_FakeSlotEvent):
@@ -962,6 +875,7 @@ def _decode_batch(width, num_spec_step):
     return SimpleNamespace(
         has_prefill=False,
         total_tokens_num_prefill=0,
+        total_seqs_num_prefill=0,
         total_seqs_num_decode=1,
         total_tokens_num_decode=width,
         total_tokens_num=width,
@@ -1084,3 +998,32 @@ def test_verify_length_is_independent_of_the_block_being_verified(monkeypatch):
     assert a[verifies_block_n] == dict(zip(req_ids, ell_n_minus_1))
     # positive control: block N's confidence does size a later verification
     assert a[verifies_block_n + 1] != b[verifies_block_n + 1]
+
+
+@pytest.mark.parametrize("prefill_length", [1, 3])
+def test_q_bucket_preserves_prefill_and_uses_decode_rows_bonus_counts(prefill_length):
+    runner = _q_bucket_runner()
+    runner.drafter.verify_scheduler.ell_by_req = {7: 1, 8: 0}
+    batch = _decode_batch(width=4, num_spec_step=3)
+    batch.req_ids = [90, 7, 8]
+    batch.total_seqs_num_prefill = 1
+    batch.total_seqs_num_decode = 2
+    batch.total_tokens_num_prefill = prefill_length
+    batch.total_tokens_num_decode = 8
+    batch.total_tokens_num = prefill_length + 8
+    batch.num_scheduled_tokens = np.array([prefill_length, 4, 4], dtype=np.int32)
+    batch.scheduled_tokens = np.arange(prefill_length + 8, dtype=np.int32)
+    batch.num_bonus = np.array([99, 0, 1])
+    batch.scheduled_spec_decode_tokens = np.arange(9).reshape(3, 3)
+    assert apply_q_bucket(batch, runner.drafter, runner.config.dspark) == 2
+    assert batch.num_scheduled_tokens.tolist() == [prefill_length, 2, 2]
+    assert batch.scheduled_tokens.tolist() == list(range(prefill_length + 2)) + [
+        prefill_length + 4,
+        prefill_length + 5,
+    ]
+    assert (batch.total_tokens_num_prefill, batch.total_tokens_num_decode) == (
+        prefill_length,
+        4,
+    )
+    assert batch.total_tokens_num == prefill_length + 4
+    assert batch.scheduled_spec_decode_tokens.tolist() == [[0], [3], [6]]

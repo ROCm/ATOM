@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """The DP half: request-id routing for collective and ordinary utility calls."""
 
@@ -11,6 +12,7 @@ from contextlib import ExitStack
 
 import pytest
 import zmq
+from wait_helpers import WAIT_S, wait_until
 
 from atom.model_engine.collective_rpc import (
     COLLECTIVE_RPC_CMD,
@@ -38,9 +40,11 @@ def _mgr(engine_count=2, tp=1, cls=CoreManager):
     mgr.label = "test-mgr"
     mgr.control_sockets = [_Socket() for _ in range(engine_count)]
     mgr._rpc_router = RpcResponseRouter()
+    mgr._drain_lock = threading.Lock()
     mgr._weight_sync_lock = threading.RLock()
     mgr._weight_sync_context = threading.local()
     mgr._weight_sync_dispatch_token = object()
+    mgr._dp_sync_lock = threading.Lock()
     mgr._rpc_ranks_per_engine = tp
     mgr._weight_syncs_unavailable = {}
     mgr.sent = []
@@ -79,12 +83,14 @@ def _tp(rank, value=None, error=None):
     return {"tp_rank": rank, "value": value, "error": error}
 
 
-def _answer_after(mgr, delay, dp_rank, body):
-    """Deliver a reply from a thread, the way the output thread really does."""
+def _answer_after(mgr, delay, dp_rank, *bodies):
+    """Deliver *bodies* from a thread, in order, the way a DP rank's one
+    output thread really does."""
 
     def run():
         time.sleep(delay)
-        mgr._route_utility_response(dp_rank, body)
+        for body in bodies:
+            mgr._route_utility_response(dp_rank, body)
 
     t = threading.Thread(target=run, daemon=True)
     t.start()
@@ -165,7 +171,7 @@ def test_a_message_the_output_thread_cannot_decode_does_not_end_it():
                     )
                 )
             )
-            dp_rank, body = replies.get(timeout=5)
+            dp_rank, body = replies.get(timeout=WAIT_S)
         assert (dp_rank, body["result"]) == (0, 1)
         assert thread.is_alive()
     finally:
@@ -173,7 +179,7 @@ def test_a_message_the_output_thread_cannot_decode_does_not_end_it():
             stop.send(b"", zmq.NOBLOCK)
         except zmq.Again:
             pass  # the thread already ended, which the assertions report
-        thread.join(timeout=10)
+        thread.join(timeout=WAIT_S)
         mgr.ctx.destroy(linger=0)
 
 
@@ -214,7 +220,7 @@ def test_it_flattens_dp_major_then_tp_rank():
             )
 
     mgr.broadcast_utility_command = broadcast_and_answer
-    results = mgr.collective_rpc("m", timeout=10)
+    results = mgr.collective_rpc("m", timeout=WAIT_S)
 
     assert [r.value for r in results] == ["dp0tp0", "dp0tp1", "dp1tp0", "dp1tp1"]
     assert [r.tp_rank for r in results] == [0, 1, 0, 1]
@@ -242,15 +248,105 @@ def test_the_broadcast_carries_the_full_request():
     assert kw["request_id"]
 
 
+def _syncing_mgr(engines):
+    """The real `broadcast_utility_command_sync` and `broadcast_utility_command`; what
+    each engine was sent is recorded and ``answer`` replies for it."""
+    mgr = _mgr(engines)
+    del mgr.broadcast_utility_command  # drop _mgr's recording stub
+    mgr.pp_size = 1
+    sent = []
+    mgr.answers = threading.Event()  # set: the engines answer at once
+
+    def answer(dp_rank, body):
+        mgr._route_utility_response(
+            dp_rank, {"cmd": body["cmd"], "request_id": body["request_id"], "result": 1}
+        )
+
+    def send(dp_rank, payload, copy=False):
+        body = pickle.loads(payload)[1]
+        sent.append((dp_rank, body))
+        threading.Thread(
+            target=lambda: (mgr.answers.wait(10), answer(dp_rank, body)), daemon=True
+        ).start()
+
+    mgr._send_control = send
+    return mgr, sent
+
+
+def test_a_dp_sync_command_goes_to_every_engine_with_its_request_id_and_deadline():
+    mgr, sent = _syncing_mgr(3)
+    mgr.answers.set()
+
+    replies = mgr.broadcast_utility_command_sync("recapture", dp_sync=True, timeout=5)
+
+    assert len(replies) == 3 and [rank for rank, _ in sent] == [0, 1, 2]
+    assert len({body["request_id"] for _, body in sent}) == 1
+    assert all(body["dp_sync"] is True and body["deadline"] for _, body in sent)
+
+
+def test_a_dp_sync_command_cannot_be_sent_without_the_round_trip_that_serializes_it():
+    mgr = _mgr(2)
+    del mgr.broadcast_utility_command
+
+    with pytest.raises(ValueError, match="broadcast_utility_command_sync"):
+        mgr.broadcast_utility_command("recapture", dp_sync=True)
+
+
+def test_a_second_dp_sync_command_waits_for_the_first_to_end():
+    mgr, sent = _syncing_mgr(2)
+    results = {}
+
+    def send(name):
+        results[name] = mgr.broadcast_utility_command_sync(
+            "recapture", dp_sync=True, timeout=10
+        )
+
+    first = threading.Thread(target=send, args=("a",))
+    first.start()
+    deadline = time.monotonic() + 5
+    while len(sent) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    second = threading.Thread(target=send, args=("b",))
+    second.start()
+    time.sleep(0.3)
+
+    assert len(sent) == 2, "the second has not been sent: the first holds the lock"
+    mgr.answers.set()
+    first.join(10)
+    second.join(10)
+    assert not first.is_alive() and not second.is_alive()
+    assert len(sent) == 4 and sent[0][1]["request_id"] != sent[2][1]["request_id"]
+    assert sent[1][1]["request_id"] == sent[0][1]["request_id"]
+
+
+def test_a_dp_sync_command_that_timed_out_frees_the_lock_for_the_next():
+    mgr, sent = _syncing_mgr(2)
+
+    with pytest.raises(TimeoutError):
+        mgr.broadcast_utility_command_sync("recapture", dp_sync=True, timeout=0.3)
+    mgr.answers.set()
+    replies = mgr.broadcast_utility_command_sync("recapture", dp_sync=True, timeout=5)
+
+    assert len(replies) == 2 and len(sent) == 4
+
+
+def test_a_plain_utility_command_does_not_take_the_dp_sync_lock():
+    mgr, _ = _syncing_mgr(2)
+    mgr.answers.set()
+
+    with mgr._dp_sync_lock:  # a dp_sync command is in flight
+        replies = mgr.broadcast_utility_command_sync("clear_kv_cache", timeout=5)
+
+    assert len(replies) == 2
+
+
 def test_a_silent_dp_engine_yields_a_placeholder_not_a_short_list():
     """A short list would make the caller attribute results to the wrong rank."""
     mgr = _mgr(2)
-
-    def broadcast_and_answer(cmd, **kw):
-        # Only DP 0 ever answers.
-        _answer_after(mgr, 0.01, 0, _tp_body(kw["request_id"], results=[_tp(0, "ok")]))
-
-    mgr.broadcast_utility_command = broadcast_and_answer
+    # Only DP 0 ever answers, inside the broadcast, so only DP 1 is waited on.
+    mgr.broadcast_utility_command = _answering(
+        mgr, [_tp_body(None, results=[_tp(0, "ok")])], ranks=[0]
+    )
     results = mgr.collective_rpc("m", timeout=0.4)
 
     assert len(results) == 2
@@ -264,22 +360,77 @@ def test_a_silent_dp_engine_fails_every_one_of_its_tp_ranks():
     position after it named the wrong rank -- and under TP>1 nothing said which
     of that engine's ranks had not been reached."""
     mgr = _mgr(2, tp=2)
-
-    def broadcast_and_answer(cmd, **kw):
-        _answer_after(
-            mgr,
-            0.01,
-            0,
-            _tp_body(kw["request_id"], results=[_tp(0, "a"), _tp(1, "b")]),
-        )
-
-    mgr.broadcast_utility_command = broadcast_and_answer
+    # Only DP 0 ever answers, inside the broadcast, so only DP 1 is waited on.
+    mgr.broadcast_utility_command = _answering(
+        mgr, [_tp_body(None, results=[_tp(0, "a"), _tp(1, "b")])], ranks=[0]
+    )
     results = mgr.collective_rpc("m", timeout=0.4)
 
     assert len(results) == 4, "one result per DP x TP rank, answered or not"
     assert [r.tp_rank for r in results] == [0, 1, 0, 1]
     assert [r.ok for r in results] == [True, True, False, False]
     assert all("DP rank 1" in r.error for r in results[2:])
+
+
+def _held_past_the_deadline(broadcast, seconds):
+    """*broadcast*, after which the caller is held *seconds* before it
+    collects, as a busy host can hold it: the replies are already queued."""
+
+    def held(cmd, **kw):
+        broadcast(cmd, **kw)
+        time.sleep(seconds)
+
+    return held
+
+
+def test_a_reply_that_arrived_by_the_deadline_is_taken_after_it():
+    """A reply queued before the deadline answered the call; reporting its DP
+    rank as silent because the caller got to it late was a false failure."""
+    mgr = _mgr(2)
+    answers = [_tp_body(None, results=[_tp(0, v)]) for v in ("a", "b")]
+    mgr.broadcast_utility_command = _held_past_the_deadline(
+        _answering(mgr, answers), 0.3
+    )
+    results = mgr.collective_rpc("m", timeout=0.1)
+
+    assert [r.ok for r in results] == [True, True]
+    assert [r.value for r in results] == ["a", "b"]
+
+
+def test_sync_takes_a_reply_that_arrived_by_the_deadline_after_it():
+    mgr = _mgr(1)
+
+    def broadcast(cmd, **kw):
+        mgr.sent.append((cmd, kw))
+        mgr._route_utility_response(
+            0,
+            {"cmd": "release_memory", "result": "mine", "request_id": kw["request_id"]},
+        )
+
+    mgr.broadcast_utility_command = _held_past_the_deadline(broadcast, 0.3)
+    (reply,) = mgr.broadcast_utility_command_sync("release_memory", timeout=0.1)
+    assert reply["result"] == "mine"
+
+
+def test_a_later_pp_phase_is_not_sent_once_the_deadline_has_passed():
+    """The head answered, but the caller reached its reply past the deadline:
+    sending the later stages a command with no time left to answer would let
+    them act on it while this call reports a timeout."""
+    mgr = _mgr(2)
+    mgr.pp_size = 2
+    phases = []
+
+    def broadcast(cmd, **kw):
+        phases.append(list(kw["_ranks"]))
+        for dp_rank in kw["_ranks"]:
+            mgr._route_utility_response(
+                dp_rank, {"cmd": cmd, "result": True, "request_id": kw["request_id"]}
+            )
+
+    mgr.broadcast_utility_command = _held_past_the_deadline(broadcast, 0.3)
+    with pytest.raises(TimeoutError, match=r"DP rank\(s\) \[1\]"):
+        mgr.broadcast_utility_command_sync("pause_generation", timeout=0.1)
+    assert phases == [[0]], "only the head may have been sent the command"
 
 
 def test_an_engine_level_error_fails_every_tp_rank_of_that_engine():
@@ -291,7 +442,7 @@ def test_an_engine_level_error_fails_every_tp_rank_of_that_engine():
         )
 
     mgr.broadcast_utility_command = broadcast_and_answer
-    results = mgr.collective_rpc("m", timeout=5)
+    results = mgr.collective_rpc("m", timeout=WAIT_S)
 
     assert [r.tp_rank for r in results] == [0, 1]
     assert not any(r.ok for r in results)
@@ -313,7 +464,7 @@ def test_worker_failures_arrive_as_failures_not_exceptions():
         )
 
     mgr.broadcast_utility_command = broadcast_and_answer
-    results = mgr.collective_rpc("m", timeout=5)
+    results = mgr.collective_rpc("m", timeout=WAIT_S)
 
     assert results[0].ok
     assert not results[1].ok
@@ -325,11 +476,16 @@ def test_a_duplicate_dp_reply_is_ignored():
 
     def broadcast_and_answer(cmd, **kw):
         rid = kw["request_id"]
-        _answer_after(mgr, 0.01, 0, _tp_body(rid, results=[_tp(0, "first")]))
-        _answer_after(mgr, 0.02, 0, _tp_body(rid, results=[_tp(0, "second")]))
+        _answer_after(
+            mgr,
+            0.01,
+            0,
+            _tp_body(rid, results=[_tp(0, "first")]),
+            _tp_body(rid, results=[_tp(0, "second")]),
+        )
 
     mgr.broadcast_utility_command = broadcast_and_answer
-    results = mgr.collective_rpc("m", timeout=5)
+    results = mgr.collective_rpc("m", timeout=WAIT_S)
     assert [r.value for r in results] == ["first"]
 
 
@@ -347,27 +503,25 @@ def test_two_overlapping_calls_keep_their_own_replies():
 
     def caller(tag):
         def run():
-            done[tag] = mgr.collective_rpc("m", timeout=5)
+            done[tag] = mgr.collective_rpc("m", timeout=WAIT_S)
 
         return run
 
     t1 = threading.Thread(target=caller("a"), daemon=True)
     t1.start()
-    while not ids:
-        time.sleep(0.01)
+    wait_until(lambda: ids, "the first call's broadcast")
     first_id = ids[0]
 
     t2 = threading.Thread(target=caller("b"), daemon=True)
     t2.start()
-    while len(ids) < 2:
-        time.sleep(0.01)
+    wait_until(lambda: len(ids) == 2, "the second call's broadcast")
     second_id = ids[1]
 
     # Answer in the opposite order to the calls.
     mgr._route_utility_response(0, _tp_body(second_id, results=[_tp(0, "for-b")]))
     mgr._route_utility_response(0, _tp_body(first_id, results=[_tp(0, "for-a")]))
-    t1.join(timeout=10)
-    t2.join(timeout=10)
+    t1.join(timeout=WAIT_S)
+    t2.join(timeout=WAIT_S)
 
     assert done["a"][0].value == "for-a"
     assert done["b"][0].value == "for-b"
@@ -381,19 +535,19 @@ def test_the_id_is_released_so_it_can_be_reused_serially():
 
     mgr.broadcast_utility_command = broadcast_and_answer
     for _ in range(3):
-        assert mgr.collective_rpc("m", timeout=5)[0].value == "v"
+        assert mgr.collective_rpc("m", timeout=WAIT_S)[0].value == "v"
     assert mgr._rpc_router.in_flight() == 0, "a completed call must not leak its slot"
 
 
 def test_results_are_rpcresult_instances():
-    """The public API's return type, which LumenRL reads .ok/.value/.error off."""
+    """RpcResult is the public return contract for .ok/.value/.error."""
     mgr = _mgr(1)
 
     def broadcast_and_answer(cmd, **kw):
         _answer_after(mgr, 0.01, 0, _tp_body(kw["request_id"], results=[_tp(0, "v")]))
 
     mgr.broadcast_utility_command = broadcast_and_answer
-    (result,) = mgr.collective_rpc("m", timeout=5)
+    (result,) = mgr.collective_rpc("m", timeout=WAIT_S)
     assert isinstance(result, RpcResult)
     assert result.ok and result.value == "v"
 
@@ -602,6 +756,15 @@ def test_sync_raises_the_cause_when_an_engine_reports_an_error():
     assert _discarded(mgr) == [0, 1]
 
 
+def test_sync_says_once_what_every_engine_says_alike():
+    mgr = _mgr(2)
+    refused = {"cmd": "update_weights", "error": "RuntimeError: loader rejected"}
+    mgr.broadcast_utility_command = _answering(mgr, [refused, refused])
+    with pytest.raises(RuntimeError, match="2 of 2 engine") as raised:
+        mgr.broadcast_utility_command_sync("update_weights", named_tensors=[])
+    assert str(raised.value).count("loader rejected") == 1
+
+
 def test_a_timeout_cleans_update_scratch_on_every_dp_engine_too():
     mgr = _mgr(2)
     mgr.broadcast_utility_command = _answering(
@@ -716,6 +879,18 @@ def test_a_raw_nonfinal_bucket_requires_an_owned_session():
     assert mgr.sent == []
 
 
+def test_weight_sync_abort_claim_is_once_per_outer_session():
+    mgr = _mgr(1)
+
+    with mgr.weight_sync_session():
+        assert mgr.claim_weight_sync_abort()
+        with mgr.weight_sync_session():
+            assert not mgr.claim_weight_sync_abort()
+
+    with mgr.weight_sync_session():
+        assert mgr.claim_weight_sync_abort()
+
+
 def test_overlapping_weight_sync_sessions_cannot_interleave_their_buckets():
     mgr = _mgr(1)
     mgr.broadcast_utility_command = _answering(
@@ -729,11 +904,11 @@ def test_overlapping_weight_sync_sessions_cannot_interleave_their_buckets():
         with mgr.weight_sync_session():
             mgr.broadcast_utility_command_sync("update_weights_shm", is_last=False)
             first_bucket_done.set()
-            assert finish_first.wait(timeout=10)
+            assert finish_first.wait(timeout=WAIT_S)
             mgr.broadcast_utility_command_sync("update_weights_shm", is_last=True)
 
     def second_sync():
-        assert first_bucket_done.wait(timeout=10)
+        assert first_bucket_done.wait(timeout=WAIT_S)
         mgr.broadcast_utility_command_sync("update_weights", named_tensors=[])
         second_done.set()
 
@@ -741,12 +916,12 @@ def test_overlapping_weight_sync_sessions_cannot_interleave_their_buckets():
     second = threading.Thread(target=second_sync)
     first.start()
     second.start()
-    assert first_bucket_done.wait(timeout=10)
+    assert first_bucket_done.wait(timeout=WAIT_S)
     time.sleep(0.05)
     assert not second_done.is_set(), "the second session entered between A's buckets"
     finish_first.set()
-    first.join(timeout=10)
-    second.join(timeout=10)
+    first.join(timeout=WAIT_S)
+    second.join(timeout=WAIT_S)
     assert not first.is_alive() and not second.is_alive()
 
     assert [cmd for cmd, _ in mgr.sent] == [
@@ -776,7 +951,7 @@ def test_no_argument_lets_an_update_skip_another_sessions_lock():
         intruder.join(timeout=0.2)
         assert intruder.is_alive(), "an update ran between the session's buckets"
         mgr.broadcast_utility_command_sync("update_weights_shm", is_last=True)
-    intruder.join(timeout=10)
+    intruder.join(timeout=WAIT_S)
     assert not intruder.is_alive()
 
     assert [cmd for cmd, _ in mgr.sent] == [

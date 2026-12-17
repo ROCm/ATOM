@@ -2,9 +2,11 @@ import logging
 from dataclasses import dataclass
 from functools import partial
 
+import numpy as np
 import torch
+from torch.profiler import record_function
 
-from atom.config import KVCacheTensor
+from atom.config import KVCacheTensor, kv_cache_torch_dtype
 from atom.model_ops.attentions.pool_layout.pool_rows import PoolRowsMixin
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import SubPoolSpec, page_pool
 
@@ -44,6 +46,18 @@ def draft_owns_kv_pool(config) -> bool:
     from atom.utils.selector import DRAFT_POOL_FAMILIES, attn_family
 
     return attn_family(spec.draft_model_hf_config) in DRAFT_POOL_FAMILIES
+
+
+def draft_owns_paged_kv_pool(config) -> bool:
+    """Whether the draft's own KV adds PAGE regions to the target's blocks.
+
+    `draft_owns_kv_pool`, less a draft whose KV lives in the window ring
+    (`dspark_window_ring`): that one rides the target's state slots and
+    checkpoint images, and publishes no PAGE region of its own.
+    """
+    from atom.spec_decode.dspark_window_ring import dspark_window_ring
+
+    return draft_owns_kv_pool(config) and dspark_window_ring(config) is None
 
 
 @dataclass(frozen=True)
@@ -94,9 +108,7 @@ def draft_kv_dtype(config) -> torch.dtype:
     """The dtype a draft's own pool stores K and V in, the configured KV
     cache dtype: the pool is built in it, and the draft's reader is built for
     it."""
-    from aiter import dtypes
-
-    return dtypes.d_dtypes[config.kv_cache_dtype]
+    return kv_cache_torch_dtype(config.kv_cache_dtype)
 
 
 def draft_kv_builder(model_runner, draft_hf, model):
@@ -104,9 +116,9 @@ def draft_kv_builder(model_runner, draft_hf, model):
 
     A draft is not an attention flavor; it is a model that has one. So the
     flavor comes from the draft's own config through the same selector the
-    target uses, and that backend says whether a draft of its flavor caches
-    into a pool of its own (`selector.DRAFT_POOL_FAMILIES`). Where it does not, the
-    runner never sees a draft builder at all.
+    target uses, and the family table (`selector.DRAFT_POOL_FAMILIES`) says
+    whether a draft of its flavor caches into a pool of its own. Where it does
+    not, the runner never sees a draft builder at all.
 
     Which is why speculative decoding imports no attention anywhere: adding a
     flavor is a table entry and a `make_kv_pool` on that backend.
@@ -122,8 +134,6 @@ def draft_kv_builder(model_runner, draft_hf, model):
             "scale planes and nothing loads a scale into it"
         )
 
-    from aiter import dtypes
-
     from atom.utils.selector import DRAFT_POOL_FAMILIES, attn_family, get_attn_backend
 
     family = attn_family(draft_hf)
@@ -135,6 +145,13 @@ def draft_kv_builder(model_runner, draft_hf, model):
             )
         return None
     backend = get_attn_backend(family)
+
+    if spec is not None:
+        from atom.spec_decode.dspark_window_ring import dspark_window_ring
+
+        ring = dspark_window_ring(model_runner.config)
+        if ring is not None:
+            return DraftRingKvBuilder(model_runner, ring, kv_scale=spec.kv_scale)
 
     if spec is None:
         spec_kwargs, block_size, kv_scale = {}, None, None
@@ -148,15 +165,46 @@ def draft_kv_builder(model_runner, draft_hf, model):
         draft_hf,
         world_size=model_runner.world_size,
         # settled once, by `Config`
-        kv_dtype=dtypes.d_dtypes[model_runner.config.speculative_config.draft_kv_dtype],
+        kv_dtype=kv_cache_torch_dtype(
+            model_runner.config.speculative_config.draft_kv_dtype
+        ),
         **spec_kwargs,
     )
     # A way to build it, not the pool: how many rows it has is the walk's to
     # say, and this runs from the proposer's `__init__` -- `build_drafter`
     # still running, `runner.drafter` not yet set, nothing to walk.
+    from atom.spec_decode.draft_window import draft_window
+
+    window = draft_window(model_runner.config)
+    if window is not None:
+        # A sliding-window draft keeps only its window, as per-request state.
+        from atom.spec_decode.draft_window_state import DraftWindowStateBuilder
+
+        return DraftWindowStateBuilder(
+            model_runner, make_pool, window, block_size=block_size, kv_scale=kv_scale
+        )
     return DraftKvBuilder(
         model_runner, make_pool, block_size=block_size, kv_scale=kv_scale
     )
+
+
+def stage_draft_state_builder(model_runner):
+    """The builder holding the draft's per-request state on this stage, None
+    where the draft keeps none; a PP stage without the draft declares the same
+    state with no pool."""
+    from atom.spec_decode.draft_window import draft_window
+
+    window = draft_window(model_runner.config)
+    if window is None:
+        return None
+    builder = getattr(model_runner, "draft_kv_builder", None)
+    if builder is None:
+        from atom.spec_decode.draft_window_state import DraftWindowStateBuilder
+
+        builder = model_runner.draft_kv_builder = DraftWindowStateBuilder(
+            model_runner, None, window
+        )
+    return builder
 
 
 class DraftKvBuilder(PoolRowsMixin):
@@ -365,4 +413,141 @@ class DraftKvBuilder(PoolRowsMixin):
             # A paged MHA/GQA draft is a per-rank shard. Appending it to an
             # otherwise replicated target must disable whole-object collapse.
             tp_replication_factor=1,
+        )
+
+
+class DraftRingKvBuilder(DraftKvBuilder):
+    """A sliding-window draft whose KV lives in the window ring
+    (`dspark_window_ring`), which the target's builder allocates in its state
+    slots (`runner.dspark_ring_kv`).
+
+    It charges the paged pool nothing and publishes no PAGE region: the ring
+    is sized by slots, and moves with the KDA checkpoint images. What is left
+    is binding each draft layer to its K and V planes, paged at the ring's
+    page for the block read, and the draft's two writes into the ring
+    (`write_context`, `prepare_block`), which `DSparkProposer` binds once at
+    load. The ring's per-step plan is the target builder's
+    (`WindowRingPlanner`, ``attn_metadata_builder.ring_planner``).
+    """
+
+    def __init__(self, model_runner, ring, kv_scale: float = 1.0):
+        super().__init__(model_runner, make_pool=None, kv_scale=kv_scale)
+        self.ring = ring
+
+    @property
+    def kv_pool(self):
+        raise RuntimeError("the DSpark window ring has no paged pool")
+
+    def sub_pool_specs(self) -> list[SubPoolSpec]:
+        return []
+
+    def paged_pool_bytes(self, blocks: int) -> int:
+        return 0
+
+    def allocate_kv_cache_tensors(self, *, blocks: int, buf) -> dict:
+        self.num_blocks = blocks
+        return {}
+
+    def release_kv_pools(self) -> None:
+        pass
+
+    def build_kv_cache_tensor(self, module):
+        if DRAFT_KV_ROWS not in self._module_kinds(module):
+            return None
+        runner = self.model_runner
+        layer = self.pool_rows[DRAFT_KV_ROWS][module]
+        if layer >= self.ring.layers:
+            raise ValueError(
+                f"draft layer row {layer} past the window ring's {self.ring.layers}"
+            )
+        kv = getattr(runner, "dspark_ring_kv", None)
+        if kv is None:
+            raise RuntimeError(
+                "the DSpark window ring is allocated in the target's state slots "
+                "by the Kimi-K3 MLA/GDN builders; "
+                f"{type(runner.attn_metadata_builder).__name__} allocated none"
+            )
+        k_cache, v_cache = self.ring.kv_page_view(kv, layer)
+        check_cache = getattr(module, "check_cache", None)
+        if check_cache is not None:
+            check_cache(k_cache, v_cache)
+        if self._kv_scale_tensor is None:
+            self._kv_scale_tensor = torch.full(
+                (1,), self._kv_scale, dtype=torch.float32, device=k_cache.device
+            )
+        module.k_scale = module.v_scale = self._kv_scale_tensor
+        module.max_model_len = runner.config.max_model_len
+        module.k_cache = k_cache
+        module.v_cache = v_cache
+        return KVCacheTensor(
+            layer_num=module.layer_num,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            k_scale=module.k_scale,
+            v_scale=module.v_scale,
+        )
+
+    def get_kv_transfer_tensors(self):
+        from atom.kv_transfer.disaggregation.types import KVTransferTensors
+
+        return KVTransferTensors()
+
+    def write_context(self, model, taps, positions, kw, forward_context, n) -> None:
+        """`DSparkProposer.compute_draft_kv` under the ring.
+
+        The target's builder staged the plan with the forward: midstep images'
+        rings are copied first, then only each request's last ``R`` rows are
+        projected and written into its live ring, plus each midstep image's own
+        window into the image's slot, and the written ring slots are tagged
+        with their positions. No PCP row split reaches here (PCP is refused).
+        """
+        del kw, n
+        runner = self.model_runner
+        planner = runner.attn_metadata_builder.ring_planner
+        num_rows = positions.shape[0]
+        scheduled_bs = forward_context.context.scheduled_bs
+        plan = planner.take()
+        planner.copy_slots(
+            runner.dspark_ring_kv, runner.dspark_ring_tag, plan["ckpt_pairs"]
+        )
+        ctx = runner.forward_vars["draft_ctx_slots"]
+        rows, extra = plan["rows"], plan["ckpt_toks"]
+        if rows is None and (extra is None or not len(extra)):
+            slots = ctx.gpu[:num_rows]
+        else:
+            idx = np.arange(num_rows, dtype=np.int64) if rows is None else rows
+            host_slots = ctx.np[idx]
+            if extra is not None and len(extra):
+                idx = np.concatenate([idx, extra])
+                host_slots = np.concatenate([host_slots, plan["ckpt_slots"]])
+            if not len(idx):
+                return
+            dev = positions.device
+            idx_d = torch.from_numpy(idx).pin_memory().to(dev, non_blocking=True)
+            slots = torch.from_numpy(host_slots).pin_memory().to(dev, non_blocking=True)
+            taps = [t.index_select(0, idx_d) for t in taps]
+            positions = positions.index_select(0, idx_d)
+        with record_function(f"draft_kv_ring[bs={scheduled_bs} tok={num_rows}]"):
+            model.write_context_kv(taps, positions, slots)
+            store = runner.dspark_ring_tag_store
+            dump = store.shape[0] - 1
+            store.index_copy_(
+                0, torch.where(slots >= 0, slots, dump), positions.to(torch.int32)
+            )
+
+    def prepare_block(
+        self, model, anchor_positions, block_positions, slots, scheduled_bs: int
+    ) -> None:
+        """The block's ring slots and per-row tables
+        (`KimiK3DSparkGQASWA.prepare_ring_block`), outside any recording."""
+        runner = self.model_runner
+        running_bs = anchor_positions.shape[0]
+        model.prepare_ring_block(
+            runner.forward_vars["draft_window_ring_rows"].gpu[:running_bs],
+            anchor_positions,
+            block_positions,
+            slots,
+            scheduled_bs,
+            runner.dspark_ring_tag[0],
+            runner.dspark_ring_tag_store,
         )

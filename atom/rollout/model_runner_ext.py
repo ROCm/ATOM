@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 import inspect
 import logging
@@ -8,16 +9,16 @@ from contextlib import nullcontext
 
 import numpy as np
 import torch
-from aiter import init_dist_env
-from aiter.dist.parallel_state import get_tp_group
-from aiter.dist.utils import get_distributed_init_method
+from aiter.dist.utils import get_distributed_init_method, update_environment_variables
 
+from atom.distributed.pp_comm import init_pp_aware_dist_env
 from atom.model_engine.model_runner import ModelRunner
 from atom.model_engine.scheduler import ScheduledBatch, ScheduledBatchOutput
 from atom.rollout.capabilities import CapabilityProviderMixin
 from atom.rollout.memory_manager import MemoryManagerMixin
 from atom.rollout.rdma_weight_receiver import RDMAWeightReceiverMixin
 from atom.rollout.weight_updater import WeightUpdaterMixin
+from atom.utils import resolve_obj_by_qualname
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -93,18 +94,8 @@ class RLHFModelRunner(
             padded,
         )
 
-    def postprocess(
-        self,
-        batch: ScheduledBatch,
-        logits: torch.Tensor,
-        temperatures: torch.Tensor,
-        top_ks: int | torch.Tensor | None,
-        top_ps: float | torch.Tensor | None,
-        all_greedy: bool,
-        hidden_states: torch.Tensor,
-        needs_independent_noise: bool = False,
-    ) -> ScheduledBatchOutput:
-        """Mask the padding tail of the vocabulary before sampling.
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """The logits with the padding tail of the vocabulary masked.
 
         A checkpoint whose embedding matrix is padded up to a friendlier width
         -- Qwen3 rounds 151665 real tokens up to 151936 -- leaves the tail rows
@@ -114,30 +105,25 @@ class RLHFModelRunner(
         decode. Training frameworks mask them on their side; a rollout engine
         that does not disagrees with the trainer over exactly those positions.
 
-        This covers the decode sampling path, which is every token a colocated
-        rollout generates. Two other places reach a sampler without coming
-        through here, and are NOT covered:
-
-        * ``ModelRunner.prefill_forward`` samples the first token itself, for
-          the disaggregated prefill worker to hand to a decode engine.
-        * ``compute_argmax_token`` is greedy over a TP-SHARDED vocab, reducing
-          each rank's shard to ``(max, global_idx)``. Masking it needs the shard
-          offset, so it belongs with that reduction rather than here; a drafter
-          proposing a tail id is then rejected by the verify step above, but the
-          argmax a verify step compares against comes from the same function.
+        Every sampled and verified id comes from these logits: decode
+        sampling, the first token ``prefill_forward`` samples, and the verify
+        (no verify head picks over the padded shards, ``_bind_verify_head``).
+        A drafter's proposals (``compute_argmax_token``, greedy over a
+        TP-sharded vocab) are not masked; a tail id proposed is rejected by
+        the verify.
         """
+        logits = super().compute_logits(hidden_states)
         if self._true_vocab_size > 0 and logits.shape[-1] > self._true_vocab_size:
             logits[..., self._true_vocab_size :] = float("-inf")
-        return super().postprocess(
-            batch,
-            logits,
-            temperatures,
-            top_ks,
-            top_ps,
-            all_greedy,
-            hidden_states,
-            needs_independent_noise=needs_independent_noise,
-        )
+        return logits
+
+    def _bind_verify_head(self) -> None:
+        """No verify head where the vocabulary tail is masked: a head picks
+        over the padded shards, and its ids stand in for the masked logits."""
+        if self._true_vocab_size > 0:
+            self.verify_head = None
+            return
+        super()._bind_verify_head()
 
     def _setup_device_and_distributed(self, rank: int, config):
         """Override to set up DP-isolated NCCL worlds.
@@ -170,25 +156,26 @@ class RLHFModelRunner(
         )
 
         if "HIP_VISIBLE_DEVICES" not in os.environ:
-            os.environ["HIP_VISIBLE_DEVICES"] = ",".join(
-                str(i) for i in range(num_gpus)
+            # through AITER's own setter, as its get_cuda_visible_devices does
+            update_environment_variables(
+                {"HIP_VISIBLE_DEVICES": ",".join(str(i) for i in range(num_gpus))}
             )
 
         torch.cuda.set_device(self.device)
-        os.environ["MASTER_ADDR"] = config.master_addr
-        os.environ["MASTER_PORT"] = str(config.port)
         distributed_init_method = get_distributed_init_method(
             config.parallel_config.data_parallel_master_ip,
             dp_port,
         )
-        init_dist_env(
-            config.tensor_parallel_size,
-            rankID=rank,
+        init_pp_aware_dist_env(
+            tensor_model_parallel_size=config.tensor_parallel_size,
+            pipeline_model_parallel_size=1,
+            global_rank=rank,
+            world_size=config.tensor_parallel_size,
             backend="nccl",
             distributed_init_method=distributed_init_method,
-            data_parallel_size=1,
-            data_parallel_rank=0,
             local_rank=local_device_rank,
+            data_parallel_size=1,
+            disable_custom_all_reduce=config.disable_custom_all_reduce,
         )
 
         # DP is handled at the EngineCore level (DPEngineCoreProc), not
@@ -197,22 +184,30 @@ class RLHFModelRunner(
         # would fail on the isolated process group.
         config.parallel_config.data_parallel_size = 1
 
-        # aiter's init_dist_env creates a signal tensor on device=rankID
-        # (TP rank). When DP isolation remaps devices, recreate it on
-        # the correct device.
-        if config.tensor_parallel_size > 1:
-            tp_grp = get_tp_group()
-            ca_comm = tp_grp.device_communicator.ca_comm
-            signal = torch.zeros(
-                config.tensor_parallel_size * 64,
-                dtype=torch.int64,
-                device=self.device,
-            )
-            ca_comm.signal = signal
-            ca_comm.register_input_buffer(signal)
-            ca_comm.buffer = ca_comm._pool["input"].tensor
-
     _extract_mode: bool = False
+
+    def _capture_layer_hidden_state(self, layer, output) -> torch.Tensor | None:
+        """The hidden state a hook captures from a layer's ``output``.
+
+        A layer that defines ``aux_hidden_state(output)`` is read through it:
+        the layer knows what its ``forward`` leaves for the next layer to fold
+        in, and a drafter served by ATOM reads the same value. None from it
+        means this call has nothing to record: the model hands the hook the
+        layer's summed output in a later call of the same forward.
+
+        Any other layer is read as ``(hidden_states, residual)``: for a tuple,
+        its first entry plus its second.
+        """
+        if getattr(type(layer), "aux_hidden_state", None) is not None:
+            return layer.aux_hidden_state(output)
+        if isinstance(output, tuple) and len(output) >= 2:
+            hidden_states, residual = output[0], output[1]
+            if isinstance(hidden_states, tuple):
+                hidden_states = hidden_states[0]
+            if residual is not None:
+                hidden_states = hidden_states + residual
+            return hidden_states
+        return output
 
     def _model_forward_accepts_capture_arg(self) -> bool:
         signature = inspect.signature(self.model.forward)
@@ -260,6 +255,7 @@ class RLHFModelRunner(
         return None
 
     def _register_hidden_state_hooks(self) -> bool:
+        self._hooked_layer_ids: set[int] = set()
         if self._model_forward_accepts_capture_arg():
             return False
 
@@ -275,23 +271,20 @@ class RLHFModelRunner(
         self._hidden_state_hook_handles = []
 
         def make_hook(layer_idx: int):
-            def hook(_module, _inputs, output):
+            def hook(module, _inputs, output):
                 if not getattr(self, "_hook_capture_enabled", False):
                     return
                 if layer_idx not in self._aux_layer_ids:
                     return
 
-                if isinstance(output, tuple) and len(output) >= 2:
-                    hidden_states, residual = output[0], output[1]
-                    if isinstance(hidden_states, tuple):
-                        hidden_states = hidden_states[0]
-                    if residual is not None:
-                        hidden_states = hidden_states + residual
-                else:
-                    hidden_states = output
-
+                hidden_states = self._capture_layer_hidden_state(module, output)
+                if hidden_states is None:
+                    return
                 self._hook_captured_hidden_states[layer_idx] = hidden_states.detach()
 
+            # Also reads ``(hidden + residual, None)``: a model may hand the
+            # layer's summed output to a hook marked so a second time.
+            hook.takes_summed_output = True
             return hook
 
         for layer_idx in sorted(self._aux_layer_ids):
@@ -303,8 +296,32 @@ class RLHFModelRunner(
                 continue
             handle = layers[layer_idx].register_forward_hook(make_hook(layer_idx))
             self._hidden_state_hook_handles.append(handle)
+            self._hooked_layer_ids.add(layer_idx)
 
         return bool(self._hidden_state_hook_handles)
+
+    def _build_hidden_state_store(self, mooncake_config: dict):
+        """The store `_store_hidden_states` writes captured hidden states to.
+
+        The caller names it: ``mooncake_config["store_qualname"]`` is the
+        dotted path of a callable that takes the rest of the dict and returns
+        the store. The framework that reads the hidden states back passes its
+        own, so both ends share one implementation of the wire format. The
+        store only needs the ``put(key=, hidden_states=, input_ids=,
+        last_hidden_states=)`` that `_store_hidden_states` calls.
+
+        Args:
+            mooncake_config: The dict passed to `configure_hidden_states`. It
+                is not modified.
+        """
+        config = dict(mooncake_config)
+        qualname = config.pop("store_qualname", None)
+        if qualname is None:
+            raise ValueError(
+                f"{self.label}: mooncake_config has no 'store_qualname', the "
+                "dotted path of the callable that builds the hidden-state store"
+            )
+        return resolve_obj_by_qualname(qualname)(config)
 
     def configure_hidden_states(self, aux_layer_ids, mooncake_config):
         """Enable hidden states extraction for TorchSpec.
@@ -315,8 +332,10 @@ class RLHFModelRunner(
         Args:
             aux_layer_ids: Layer indices whose post-layer residual stream
                 should be captured (e.g. ``[1, 15, 28]``).
-            mooncake_config: Dict with Mooncake connection parameters
-                (``local_hostname``, ``metadata_server``, ``protocol``, etc.).
+            mooncake_config: Dict with ``store_qualname``, which names the
+                store (see `_build_hidden_state_store`), and the connection
+                parameters that store takes (``local_hostname``,
+                ``metadata_server``, ``protocol``, etc.).
         """
         # DeepSeek-V4.1's decoder SWA bounded replay computes only each
         # request's tail rows, and is fixed at launch.
@@ -326,12 +345,8 @@ class RLHFModelRunner(
                 f"{self.label}: hidden-state export reads every prefill row; "
                 "launch with --no-decoder-swa-bounded-replay"
             )
-        from torchspec.config.mooncake_config import MooncakeConfig
-        from torchspec.transfer.mooncake.eagle_store import EagleMooncakeStore
-
         self._aux_layer_ids = set(aux_layer_ids)
-        mc_cfg = MooncakeConfig(**mooncake_config)
-        self._mooncake_store = EagleMooncakeStore(mc_cfg)
+        self._mooncake_store = self._build_hidden_state_store(mooncake_config)
         self._extract_mode = True
         self._captured_hidden_states: dict[int, torch.Tensor] | None = None
         self._captured_last_hidden_states: torch.Tensor | None = None
@@ -349,7 +364,7 @@ class RLHFModelRunner(
         self,
         input_ids: torch.Tensor,
         batch: ScheduledBatch | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         if not self._extract_mode:
             return super().run_model(input_ids, batch)
 
@@ -379,10 +394,9 @@ class RLHFModelRunner(
                     else:
                         hidden_states = result
                         captured = {}
-                logits = self.model.compute_logits(hidden_states)
                 self._captured_hidden_states = captured
                 self._captured_last_hidden_states = hidden_states.detach()
-                return logits, hidden_states
+                return hidden_states
 
         return super().run_model(input_ids, batch)
 
@@ -398,9 +412,26 @@ class RLHFModelRunner(
         return result
 
     def _store_hidden_states(self, batch: ScheduledBatch):
-        """Write captured hidden states to Mooncake store, one entry per request."""
+        """Write captured hidden states to the store, one entry per request.
+
+        Only tensor-parallel rank 0 writes. The residual stream is replicated
+        across the ranks, so the others would put the same bytes under the
+        same keys. Every rank still runs the capture, which keeps the ranks'
+        collectives in step.
+        """
+        if self.rank != 0:
+            return
         captured = self._captured_hidden_states
         last_hs = self._captured_last_hidden_states
+        # A hook may record nothing on its layer's own call. The forward still
+        # has to leave a value for every hooked layer, or the rows written
+        # would be short of that layer's columns.
+        missing = self._hooked_layer_ids - captured.keys()
+        if missing:
+            raise RuntimeError(
+                f"{self.label}: the forward captured no hidden state from "
+                f"layers {sorted(missing)}"
+            )
         if not captured:
             return
 

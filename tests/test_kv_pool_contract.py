@@ -68,10 +68,11 @@ ALL_HOOKS = [
 def test_every_flavor_that_owns_a_pool_is_covered():
     """A count of the implementations, so the per-hook checks below cannot
     quietly stop covering one. The base declaration plus MHA, MLA, Kimi's
-    MLA+GDN, V4, Qwen3.8-Flash-Next's QSA, and the draft's -- GDN-hybrid has
-    none of its own: counting the modules it owns leaves the linear-attention
-    layers out by itself."""
-    assert len(ALL_HOOKS) == 7
+    MLA+GDN, V4, Qwen3.8-Flash-Next's QSA, and the draft's two (its paged pool
+    and the DSpark window ring's, which builds none) -- GDN-hybrid has none of
+    its own: counting the modules it owns leaves the linear-attention layers
+    out by itself."""
+    assert len(ALL_HOOKS) == 8
 
 
 @pytest.mark.parametrize("path, cls, fn", ALL_HOOKS)
@@ -192,6 +193,13 @@ def _classes_defining_the_factory() -> list[tuple[str, ast.ClassDef]]:
     ]
 
 
+@pytest.fixture(autouse=True)
+def _default_backends(monkeypatch):
+    # With ATOM_USE_UNIFIED_ATTN=1 the MHA family selects TritonMHABackend,
+    # which inherits the factory; these checks name the default backends.
+    monkeypatch.setenv("ATOM_USE_UNIFIED_ATTN", "0")
+
+
 def _backend_class_name(family) -> str:
     from atom.utils.selector import get_attn_backend_cls
 
@@ -216,7 +224,8 @@ def test_a_backend_that_can_build_a_draft_pool_is_in_the_table():
         if cls.name != FACTORY_DECLARATION
     }
     listed = {_backend_class_name(f) for f in DRAFT_POOL_FAMILIES}
-    # `get_attn_backend_cls` is asked per family with no plugin and no unified attn
+    # `get_attn_backend_cls` is asked per family with no plugin; unified attn is
+    # pinned off by `_default_backends`
     assert builders == listed, (builders, listed, list(Family))
 
 

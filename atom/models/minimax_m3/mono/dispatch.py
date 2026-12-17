@@ -3,8 +3,11 @@
 """Which MiniMax-M3 forwards take the mono path.
 
 The configuration is checked once; a step is then routed to mono only when it is
-a decode of 1..MAX_TOKENS tokens (a cudagraph's pad rows counted; a speculative
+a decode of 1..MONO_MAX_ROWS tokens (a cudagraph's pad rows counted; a speculative
 verify's q tokens of a request count as q).
+The attention linears may be the checkpoint's native MXFP8 1x32 (no online quantization) or the ptpc-FP8
+requantization: ``weights.SparseMoeLayer`` decides per model, the runner builds the matching K1 / K4
+(``attn_mxfp8``), and a model mixing the two is refused there.
 Every per-step input is TP-uniform: the kernels all-reduce in-kernel, so ranks
 that disagreed would wait on each other forever (a per-rank flag such as
 ``is_dummy_run`` must never gate this).
@@ -33,6 +36,14 @@ from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
 
+# The largest decode step (rows, pad rows included) routed to mono; the kernels
+# serve up to MAX_TOKENS. On MI355X TP4 at ctx 240K the regular per-layer path
+# was measured faster at 16 rows (DSpark k=7 B=2 and plain decode B=16) and on
+# par at 12 rows (DSpark k=3 B=3, one run: mono 0.033 ms ahead); 13-15 rows were
+# not measured, so the crossover is taken between 12 and 16.
+MONO_MAX_ROWS = 12
+assert MONO_MAX_ROWS <= MAX_TOKENS
+
 
 def _uses_dspark(atom_config) -> bool:
     use_dspark = getattr(
@@ -50,11 +61,18 @@ def _dspark_mode_supported(atom_config) -> bool:
 
 def _config_refusal(atom_config) -> str | None:
     """Why this deployment cannot use mono, or None."""
-    checks = common_refusals(atom_config, Dims, SUPPORTED_TP) + [
-        (atom_config.kv_cache_dtype == "fp8", f"kv cache {atom_config.kv_cache_dtype}"),
+    checks = common_refusals(
+        atom_config, Dims, SUPPORTED_TP, refuse_prefill_tbo=False
+    ) + [
+        # fp8 K/V + fp8 index, or NVFP4 K/V + NVFP4 index (single-buffer pages), not mixed
         (
-            (atom_config.index_cache_dtype or atom_config.kv_cache_dtype) == "fp8",
-            "index cache not fp8",
+            atom_config.kv_cache_dtype in ("fp8", "nvfp4"),
+            f"kv cache {atom_config.kv_cache_dtype}",
+        ),
+        (
+            (atom_config.index_cache_dtype or atom_config.kv_cache_dtype)
+            == atom_config.kv_cache_dtype,
+            f"index cache {atom_config.index_cache_dtype} with kv cache {atom_config.kv_cache_dtype}",
         ),
         (
             atom_config.kv_cache_block_size == 128,
@@ -110,12 +128,12 @@ class MonoDecode:
         intermediate_tensors,
         inputs_embeds,
     ) -> bool:
-        if not self._mono.enabled:
+        if input_ids is None or not self._mono.enabled:
             return False
         n = input_ids.numel()  # a cudagraph's pad rows included
         if intermediate_tensors is not None or inputs_embeds is not None:
             return False
-        if not 1 <= n <= MAX_TOKENS:
+        if not 1 <= n <= MONO_MAX_ROWS:
             return False
         # the kernels read every token's position and slot as an int64's low word
         if positions.dtype != torch.int64:
