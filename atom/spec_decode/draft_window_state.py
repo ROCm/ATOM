@@ -48,6 +48,13 @@ class DraftWindowStateBuilder(DraftKvBuilder):
     # Copy checkpoints of this state may span PP stages: a stage holding none
     # of it takes part with no image of its own.
     paged_checkpoints_span_pipeline = True
+    # And may run over a pool other ranks read and fill
+    # (`kv_block_pool.shared_pool_state_refusal`). A block another rank hands
+    # over carries no ring, but no hit resumes without one: the gate keeps a
+    # hit only up to a boundary whose image this rank holds, and the ring holds
+    # trailing positions alone, so a prefill from a fresh slot far enough
+    # before the prompt's end writes all of it (`StateRebuild`).
+    checkpoints_ride_shared_pool = True
 
     def __init__(
         self,

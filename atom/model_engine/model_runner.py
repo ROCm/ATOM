@@ -3010,20 +3010,19 @@ class ModelRunner:
             # counts in its own page, and the transfer protocol addresses
             # ``req.block_ids``, which are the scheduler's.
             transfer_tensors.set_block_count(num_kvcache_blocks)
-        state_transfer = self.state_builder.state_transfer()
-        if (
-            self._kv_pool_memory().shares_blocks
-            and not state_transfer.replays
-            # No per-request state to hand over (MiniMax-M3's paged KV and
-            # index cache): another rank's PAGE block is the whole hit.
-            and state_transfer.kind != "none"
-        ):
-            # Another rank's block carries PAGE only; without bounded replay a
-            # hit would need a STATE checkpoint it lacks.
-            raise NotImplementedError(
-                "a pool shared across ranks needs encoder SWA bounded "
-                "replay (--enable-encoder-swa-bounded-replay)"
-            )
+        from atom.model_engine.kv_block_pool import shared_pool_state_refusal
+
+        # Another rank's block carries PAGE only: a state that is neither
+        # nothing to hand over (MiniMax-M3's paged KV and index cache), nor
+        # replayed, nor a draft window whose every hit is gated on an image
+        # this rank holds would resume over a block without its state.
+        refusal = shared_pool_state_refusal(
+            self._kv_pool_memory(),
+            self.state_builder.state_transfer(),
+            self.state_builder,
+        )
+        if refusal is not None:
+            raise NotImplementedError(refusal)
         if pool.numel():
             # A backend that moves blocks itself has to know where a block's
             # bytes are; the PAGE regions are that, in the scheduler's ids.
@@ -4755,7 +4754,13 @@ class ModelRunner:
         if memory is None or not memory.shares_blocks:
             raise RuntimeError("no resident shared KV pool to report progress for")
         with torch.cuda.device(self.device):
-            stamp = memory.writes_issued()
+            # A part capping its reports at the head's stamps (pipeline
+            # progress fenced) reports this one: every batch before it has
+            # been issued here, the metadata channel being in order.
+            if getattr(memory, "caps_progress", False):
+                stamp = memory.writes_issued(cap=applied_stamp)
+            else:
+                stamp = memory.writes_issued()
         if stamp is None or stamp < applied_stamp:
             raise RuntimeError("KV pool event did not cover the applied metadata")
         # The event is queued; the reporter still waits for it before Commit.
@@ -4763,8 +4768,13 @@ class ModelRunner:
 
     def _record_kv_cache_ready(self, batch: ScheduledBatch) -> None:
         """Publish completed chunk snapshots and the legacy final-ready event."""
-        # Before the early return: decodes write the pool too.
-        self._kv_pool_memory().writes_issued()
+        # Before the early return: decodes write the pool too. Capped at the
+        # head's stamp where the scheduler fences pipeline progress.
+        cap = getattr(batch, "pool_progress_stamp", None)
+        if cap is None:
+            self._kv_pool_memory().writes_issued()
+        else:
+            self._kv_pool_memory().writes_issued(cap=cap)
         if batch.total_seqs_num_prefill <= 0:
             return
         connector = get_kvconnector()

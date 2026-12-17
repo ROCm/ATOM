@@ -73,6 +73,12 @@ class KVBlockPool(ABC):
     #: Latest metadata Apply that needs an owner device event at or after it.
     owner_progress_stamp: int = 0
 
+    #: Whether every pipeline stage must cap the progress it reports at the
+    #: stamp the head flushed with the newest batch it issued
+    #: (`ScheduledBatch.pool_progress_stamp`): raw units another process may
+    #: read or fill are written and read by copies those batches carry.
+    fences_pipeline_progress: bool = False
+
     # ------------------------------- counts -------------------------------- #
     @property
     @abstractmethod
@@ -319,7 +325,7 @@ class KVPoolMemory(ABC):
             num_blocks,
         )
 
-    def writes_issued(self) -> int | None:
+    def writes_issued(self, cap: int | None = None) -> int | None:
         """Every write of one forward into the pool has been issued.
 
         Called by the runner on the thread and stream it issues them on, once
@@ -329,10 +335,41 @@ class KVPoolMemory(ABC):
         (a device event recorded here completes after every earlier write).
         Also called before idle, after the scheduler's final metadata Apply.
         Return the recorded event's progress stamp, or None for a local pool.
+
+        `cap`, passed only where the scheduler's pool fences pipeline progress
+        (`KVBlockPool.fences_pipeline_progress`): the stamp the head flushed
+        with the batch just issued, past which this stage may not report.
         """
 
     def close(self) -> None:
         """Release the buffer."""
+
+
+def shared_pool_state_refusal(
+    memory: KVPoolMemory, transfer: Any, state_builder: Any
+) -> str | None:
+    """Why per-request state moved by `transfer` cannot run over `memory`, a
+    pool other ranks read and fill, or None.
+
+    Another rank's block carries PAGE regions only. A state with nothing to
+    hand over (MiniMax-M3's paged KV and index cache) needs none of it, and a
+    bounded replay rebuilds the state below a hit. A copy-checkpointed state
+    that holds only trailing positions (a DSpark draft window,
+    `checkpoints_ride_shared_pool`) needs no more: every hit resumes at a
+    boundary whose image this rank holds (`BlockManager._gated_hit`) or
+    rebuilds the state from far enough back. Any other state would resume a
+    block another rank handed over without the state behind it.
+    """
+    if not memory.shares_blocks or transfer.replays or transfer.kind == "none":
+        return None
+    if transfer.copies and getattr(
+        state_builder, "checkpoints_ride_shared_pool", False
+    ):
+        return None
+    return (
+        "a pool shared across ranks needs encoder SWA bounded replay "
+        "(--enable-encoder-swa-bounded-replay)"
+    )
 
 
 class LocalPoolMemory(KVPoolMemory):

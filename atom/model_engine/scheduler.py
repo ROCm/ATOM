@@ -231,6 +231,11 @@ class ScheduledBatch:
     # ATOM_DP_STATE_VOTE_PIGGYBACK: the engine core's state-vote flags for
     # this step (`DP_VOTE_FLAGS`), sent with the step's DP metadata gather.
     dp_vote: tuple[int, ...] | None = None
+    # The stamp the pool flushed with at the end of the pass that built this
+    # batch, set only where it fences pipeline progress
+    # (`KVBlockPool.fences_pipeline_progress`): every stage caps the progress
+    # it reports after this batch there (`KVPoolMemory.writes_issued`).
+    pool_progress_stamp: int | None = None
 
     def __init__(
         self,
@@ -654,6 +659,8 @@ class ScheduledBatch:
             "finished_recving_kv_req_ids",
             "remote_kv_block_ids",
             "pp_completion_ack",
+            # The parent step's alone: its runner reports progress after it.
+            "pool_progress_stamp",
             "prefill_gpu_requests",
             "detailed_sqsq",
             "detailed_sqsk",
@@ -2973,7 +2980,14 @@ class Scheduler:
                 self.pd_admission.scheduled(seqs.values())
         # Here for the same reason as the tick: what this pass decided about
         # blocks reaches the pool's backend once, whichever return was taken.
-        self.block_manager.kv.flush()
+        kv = self.block_manager.kv
+        kv.flush()
+        if result is not None and getattr(kv, "fences_pipeline_progress", False):
+            batch = result[0]
+            if batch is not None:
+                # What this pass decided takes effect outside once every stage
+                # has issued this batch (`KVBlockPool.fences_pipeline_progress`).
+                batch.pool_progress_stamp = kv.owner_progress_stamp
         times = self._pass_times
         times.passes += 1
         times.total += time.perf_counter() - started

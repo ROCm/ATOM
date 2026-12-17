@@ -544,10 +544,153 @@ class TestGrants:
         with pytest.raises(NotImplementedError):
             pool.allocate(2)
 
-    def test_raw_units_are_refused(self, l1):
+    def test_raw_units_are_refused_unless_asked_for(self, l1):
         pool = make_pool(l1, "raw", 4)
         with pytest.raises(NotImplementedError):
             pool.reserve_units(1, "owner")
+        assert not pool.fences_pipeline_progress
+
+
+class _GrantAtMost:
+    """A client whose `allocate` grants at most `limit` slots, as MORI's does
+    when the rest stay pinned past its wait: OK, with fewer than `min_count`."""
+
+    def __init__(self, client, limit):
+        self._client, self.limit = client, limit
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    def allocate(self, pool_id, count, min_count):
+        return self._client.allocate(pool_id, min(count, self.limit), 0)
+
+
+def _slot_state(pool, block_id):
+    """The model's state of `block_id` (V vacant, H held, C cached)."""
+    return pool._client.pools[pool.pool_id]["state"][block_id]
+
+
+class TestNullSlot:
+    """Paged state checkpoints reserve block 0 as the null page of zero-padded
+    block tables; with every block in UMBP's part, that part holds slot 0."""
+
+    def test_slot_0_is_held_and_never_handed_out(self, l1):
+        pool = make_pool(l1, "null", 6, null_slot=True, raw_units=True)
+        if isinstance(l1, FakeL1):
+            assert _slot_state(pool, 0) == "H"
+        assert pool.num_usable_blocks == pool.num_free == 5
+        assert pool.num_used == 0
+        taken = []
+        for _ in range(3):
+            taken.append(pool.pop())
+            pool.allocate(taken[-1])
+        taken += pool.reserve_units(2, "image")
+        assert 0 not in taken and sorted(taken) == [1, 2, 3, 4, 5]
+        assert pool.num_free == 0 and not pool.has_free(1)
+        with pytest.raises(AssertionError):
+            pool.pop()
+
+    def test_slot_0_stays_held_through_a_clear(self, l1):
+        pool = make_pool(l1, "null-clear", 3, null_slot=True)
+        cache(pool, [7, 8])
+        pool.clear_index()
+        assert pool.num_free == 2 and pool.num_indexed == 0
+        if isinstance(l1, FakeL1):
+            assert _slot_state(pool, 0) == "H"
+        ids = []
+        for _ in range(2):
+            ids.append(pool.pop())
+            pool.allocate(ids[-1])
+        assert sorted(ids) == [1, 2]
+
+    def test_the_null_page_is_never_published(self, l1):
+        pool = make_pool(l1, "null-publish", 3, null_slot=True)
+        with pytest.raises(AssertionError, match="null page"):
+            pool.publish(0, 11, toks(11))
+
+
+class TestRawUnits:
+    """Raw PAGE units for state checkpoint images: held, never published."""
+
+    def test_units_are_held_unindexed_and_vacant_once_released(self, l1):
+        pool = make_pool(l1, "units", 6, raw_units=True)
+        cache(pool, [7])
+        units = pool.reserve_units(3, ("state-checkpoint", 1))
+        assert len(units) == 3 and len(set(units)) == 3
+        assert pool.num_used == 3 and pool.num_indexed == 1
+        assert all(pool.block(u).hash == -1 for u in units)
+        if isinstance(l1, FakeL1):
+            pool.flush()
+            assert [_slot_state(pool, u) for u in units] == ["H"] * 3
+        pool.release_units(units, ("state-checkpoint", 1))
+        assert pool.num_used == 0 and pool.num_reusable_free == 1
+        if isinstance(l1, FakeL1):
+            pool.flush()
+            assert [_slot_state(pool, u) for u in units] == ["V"] * 3
+
+    def test_ownership_is_checked_and_free_refuses_a_unit(self, l1):
+        pool = make_pool(l1, "owners", 4, raw_units=True)
+        units = pool.reserve_units(2, "a")
+        with pytest.raises(AssertionError, match="belongs to"):
+            pool.release_units(units, "b")
+        with pytest.raises(AssertionError, match="belongs to"):
+            pool.release_units(list(reversed(units)), "a")
+        with pytest.raises(AssertionError, match="release_units"):
+            pool.free(units[0])
+        pool.rekey_units(units, "a", "c")
+        with pytest.raises(AssertionError, match="belongs to"):
+            pool.release_units(units, "a")
+        pool.release_units(units, "c")
+        assert pool.num_used == 0
+
+    def test_a_short_grant_takes_nothing(self, l1):
+        pool = make_pool(l1, "short-units", 6, raw_units=True, grant_batch=1)
+        pool._client = _GrantAtMost(pool._client, 2)
+        assert pool.reserve_units(3, "image") is None
+        # What UMBP granted waits for the next allocation; nothing is held.
+        assert pool.num_used == 0 and pool.num_free == 6
+        assert len(pool._stash) == 2
+        pool._client = pool._client._client
+        units = pool.reserve_units(3, "image")
+        assert len(units) == 3 and pool.num_used == 3
+
+    def test_a_fenced_pool_is_one_with_units_and_several_parts(self, l1):
+        if not isinstance(l1, FakeL1):
+            pytest.skip("the host test server keeps one part")
+        assert make_pool(l1, "pp", 4, raw_units=True, parts=2).fences_pipeline_progress
+        assert not make_pool(l1, "pp-kv", 4, parts=2).fences_pipeline_progress
+        assert not make_pool(l1, "dp", 4, raw_units=True).fences_pipeline_progress
+
+
+class TestReleaseOrder:
+    """What a grant would evict next, for the checkpoint store's LRU."""
+
+    def test_release_times_follow_the_cached_blocks(self, l1):
+        pool = make_pool(l1, "order", 6)
+        assert pool.next_reusable_release() is None
+        pool.stamp_release = True
+        first, second = cache(pool, [1]), cache(pool, [2])
+        older = pool.next_reusable_release()
+        assert older is not None
+        pool.claim(first[0])  # a hit takes the oldest one back
+        newer = pool.next_reusable_release()
+        assert newer is not None and newer >= older
+        pool.free(first[0])
+        assert pool.next_reusable_release() == newer
+        pool.claim(second[0])
+        assert pool.next_reusable_release() >= newer
+        pool.clear_index()
+        assert pool.next_reusable_release() is None
+
+    def test_an_evicted_block_leaves_the_order(self, l1):
+        pool = make_pool(l1, "order-evict", 2, grant_batch=1)
+        pool.stamp_release = True
+        cache(pool, [1, 2])
+        assert pool.next_reusable_release() is not None
+        pool.allocate(pool.pop())
+        pool.allocate(pool.pop())
+        assert pool.num_reusable_free == 0
+        assert pool.next_reusable_release() is None
 
 
 class TestFetch:

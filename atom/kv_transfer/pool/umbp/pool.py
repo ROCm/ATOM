@@ -39,6 +39,23 @@ updates carries a timestamp, the runner records a device event after each
 forward, and when the event completes it tells UMBP that everything stamped up
 to then has landed. UMBP reads or fills a block from outside only after that.
 
+Under pipeline parallelism every stage reports for its own part, and a slot is
+readable or fillable once the slowest part has caught up. The head stamps what
+it decided for the batch it is building, while a downstream stage may still be
+some batches behind it. Raw PAGE units (state checkpoint images, below) are
+written and read by copies those batches carry, so with them the reports are
+capped (`fences_pipeline_progress`): a stage never reports past the stamp the
+head flushed with the newest batch that stage has issued
+(`ScheduledBatch.pool_progress_stamp`, `UmbpPoolMemory.writes_issued`). What
+the head decided in pass P touches units of batches up to P, so it takes effect
+outside only once every stage has issued batch P, however deep the pipeline.
+
+Under paged state checkpoints (a DSpark draft window kept as per-request
+state) the checkpoint images live in raw PAGE units, and at a share ratio of 1
+in UMBP's part: blocks UMBP granted, held and never published as KV
+(`reserve_units`). Block 0 is then the null page a zero-padded block table
+reads, held for good and never granted (`null_slot`).
+
 Built by the `umbp_pool` KV connector (`connector.py`), which reads its settings
 off `kv_transfer_config` (`settings.py`). Needs the `mori_umbp_l1` client
 module and a running UMBP L1 service.
@@ -53,7 +70,7 @@ import logging
 import os
 import threading
 import time
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Hashable, Iterable, Sequence
 from itertools import islice, pairwise
 from typing import Any
@@ -259,6 +276,8 @@ class UmbpL1Pool(KVBlockPool):
         grant_batch: int = 32,
         transport: str = "ipc",
         parts: int = 1,
+        null_slot: bool = False,
+        raw_units: bool = False,
     ):
         self._client = client
         self._fabric = transport == "fabric"
@@ -349,15 +368,44 @@ class UmbpL1Pool(KVBlockPool):
         # The probe and grant time of those asks, on the ask threads.
         self.offthread_probe_seconds = 0.0
         self.offthread_grant_seconds = 0.0
+        # Raw PAGE units (`reserve_units`): block id -> (owner, piece). Only
+        # with `raw_units`, which also caps the stages' progress reports under
+        # PP (`fences_pipeline_progress`, the module doc).
+        self._raw_units = bool(raw_units)
+        self._raw_unit_owner: dict[int, tuple[Hashable, int]] = {}
+        self.fences_pipeline_progress = self._raw_units and parts > 1
+        # Release times of the free blocks whose content is still indexed, in
+        # release order, for the checkpoint store to weigh against its images
+        # (`next_reusable_release`). Kept once the store asks for them
+        # (`stamp_release`), as `BlockPool` keeps them.
+        self.stamp_release = False
+        self._released: OrderedDict[int, float] = OrderedDict()
+        # Block 0 as the null page a zero-padded block table reads, when paged
+        # state checkpoints reserve it and this part has every block (a share
+        # ratio of 1). Held from here on and never granted, so neither a raw
+        # checkpoint image nor any pool's content lands in it; `clear` leaves a
+        # held slot held.
+        self._null_slot = bool(null_slot)
+        if self._null_slot:
+            self._defer(self._op_hold, 0)
+            self.flush()
+            logger.info(
+                "UMBP pool %s: block 0 held as the null page of zero-padded "
+                "block tables (paged state checkpoints)",
+                pool_id,
+            )
 
     # ------------------------------- counts -------------------------------- #
     @property
     def num_usable_blocks(self) -> int:
-        return self.num_blocks  # UMBP's part reserves no block
+        # UMBP's part reserves no block but the null page.
+        return self.num_blocks - self._null_slot
 
     @property
     def num_free(self) -> int:
-        return max(0, self.num_blocks - len(self._used) - self._reserving)
+        return max(
+            0, self.num_blocks - self._null_slot - len(self._used) - self._reserving
+        )
 
     @property
     def num_used(self) -> int:
@@ -384,7 +432,7 @@ class UmbpL1Pool(KVBlockPool):
         return {
             "blocks_evicted": self.blocks_evicted,
             "blocks_retired": self.blocks_retired,
-            "blocks_total": self.num_blocks,
+            "blocks_total": self.num_usable_blocks,
             "blocks_used": self.num_used,
             "blocks_free": self.num_free,
             "blocks_free_reusable": self.num_reusable_free,
@@ -433,6 +481,8 @@ class UmbpL1Pool(KVBlockPool):
             ask.touched.setdefault(block_id, h)
 
     def publish(self, block_id: int, h: int, token_ids: array.array) -> None:
+        if self._null_slot and not block_id:
+            raise AssertionError("the null page (block 0) is never published")
         if self._asks:
             self._note_touch(block_id)
         block = self.blocks[block_id]
@@ -457,6 +507,7 @@ class UmbpL1Pool(KVBlockPool):
             # The older copy stops being reachable; UMBP frees it likewise.
             if prev not in self._used:
                 self._cached_free -= 1
+                self._released.pop(prev, None)
             self.index_version += 1
             if self._on_remap is not None:
                 self._on_remap(h)
@@ -475,6 +526,7 @@ class UmbpL1Pool(KVBlockPool):
                 block.hash = -1
                 block.token_ids = array.array("i")
         self._cached_free = 0
+        self._released.clear()
 
     def _forget(self, block_id: int) -> int:
         """UMBP handed out free block `block_id`: drop what it held.
@@ -491,6 +543,7 @@ class UmbpL1Pool(KVBlockPool):
             self.index_version += 1
             self.blocks_evicted += 1
             self._cached_free -= 1
+            self._released.pop(block_id, None)
             if self._on_evict is not None:
                 self._on_evict(gone)
         block.hash = -1
@@ -580,6 +633,7 @@ class UmbpL1Pool(KVBlockPool):
         self._used.add(block_id)
         if self._indexed(block_id):
             self._cached_free -= 1
+            self._released.pop(block_id, None)
         self._defer(self._op_hold, block_id)
         return block
 
@@ -588,6 +642,10 @@ class UmbpL1Pool(KVBlockPool):
             self.claim(block_id)
 
     def free(self, block_id: int) -> None:
+        if block_id in self._raw_unit_owner:
+            raise AssertionError(
+                f"block {block_id} is a reserved raw unit; use release_units"
+            )
         if self._asks:
             self._note_touch(block_id)
         block = self.blocks[block_id]
@@ -597,19 +655,92 @@ class UmbpL1Pool(KVBlockPool):
         self._used.remove(block_id)
         if self._indexed(block_id):
             self._cached_free += 1
+            if self.stamp_release:
+                self._released.pop(block_id, None)
+                self._released[block_id] = time.monotonic()
         self._defer(self._op_release, block_id)
 
+    def next_reusable_release(self) -> float | None:
+        """Release time of the cached block a grant would evict next, or None.
+
+        UMBP evicts its cached slots least recently released first, and every
+        release it applies is one this view made, in this order, so the front
+        of `_released` is what the next grant past the vacant slots destroys.
+        An approximation where UMBP keeps the last copy of shared content
+        longer (`UMBP_L1_KEEP_COPIES`): there a block other pools also hold may
+        go before an older one only this pool holds.
+        """
+        for block_id, released in self._released.items():
+            if block_id not in self._used and self._indexed(block_id):
+                return released
+        return None
+
     # ------------------------------ raw units ------------------------------ #
+    # A paged state checkpoint's image (`PageUnitCheckpointStore`) lives in
+    # raw PAGE units: blocks UMBP granted and this pool holds, never published
+    # as KV, so no index names them and no other pool reads them. Released,
+    # an unpublished unit is vacant at UMBP again. Only with `raw_units`, which
+    # also turns the pipeline progress fence on.
+
+    def _check_raw_units(self) -> None:
+        if not self._raw_units:
+            raise NotImplementedError(
+                f"UMBP pool {self.pool_id} was built without raw PAGE units"
+            )
+
     def reserve_units(self, count: int, owner: Hashable) -> list[int] | None:
-        raise NotImplementedError("raw PAGE units are not supported by the UMBP pool")
+        """`count` raw units for `owner`, or None when this part cannot give
+        them: fewer free here, or UMBP grants fewer (a slot pinned past its
+        wait), in which case what it granted stays granted for the next
+        allocation and nothing is taken."""
+        self._check_raw_units()
+        if count < 0:
+            raise ValueError(f"unit count must be non-negative, got {count}")
+        if owner is None:
+            raise ValueError("a raw-unit reservation needs an owner")
+        if not self.has_free(count):
+            return None
+        self.prepare(count)
+        if len(self._stash) < count:
+            return None
+        unit_ids: list[int] = []
+        for piece_index in range(count):
+            block_id = self.pop()
+            # Held at UMBP since it granted it; nothing to tell it.
+            self.allocate(block_id)
+            self._raw_unit_owner[block_id] = (owner, piece_index)
+            unit_ids.append(block_id)
+        return unit_ids
+
+    def _check_unit_owner(self, ids: list[int], owner: Hashable, verb: str) -> None:
+        if len(ids) != len(set(ids)):
+            raise ValueError(f"a raw-unit {verb} contains duplicate ids")
+        for piece_index, block_id in enumerate(ids):
+            actual = self._raw_unit_owner.get(block_id)
+            expected = (owner, piece_index)
+            if actual != expected:
+                raise AssertionError(
+                    f"raw unit {block_id} belongs to {actual!r}, not {expected!r}"
+                )
 
     def release_units(self, unit_ids: Iterable[int], owner: Hashable) -> None:
-        raise NotImplementedError("raw PAGE units are not supported by the UMBP pool")
+        """Give a whole reservation back: vacant at UMBP again."""
+        ids = list(unit_ids)
+        self._check_unit_owner(ids, owner, "release")
+        for block_id in ids:
+            del self._raw_unit_owner[block_id]
+            self.free(block_id)
 
     def rekey_units(
         self, unit_ids: Iterable[int], old_owner: Hashable, new_owner: Hashable
     ) -> None:
-        raise NotImplementedError("raw PAGE units are not supported by the UMBP pool")
+        """Hand a reservation to another owner without releasing it."""
+        ids = list(unit_ids)
+        if old_owner is None or new_owner is None:
+            raise ValueError("raw-unit ownership transfer needs both owners")
+        self._check_unit_owner(ids, old_owner, "ownership transfer")
+        for piece_index, block_id in enumerate(ids):
+            self._raw_unit_owner[block_id] = (new_owner, piece_index)
 
     # ------------------------------ resizing ------------------------------- #
     def extend(self, count: int) -> int:
@@ -659,6 +790,8 @@ class UmbpL1Pool(KVBlockPool):
             self._published_hashes[block_id] = h
             index[h] = block_id
             self._cached_free += 1
+            if self.stamp_release:
+                self._released[block_id] = time.monotonic()
         elapsed = time.perf_counter() - started
         self.blocks_fetched += copied
         self.bytes_fetched += copied_bytes
@@ -1274,8 +1407,26 @@ class UmbpPoolMemory(KVPoolMemory):
         self._stopping = threading.Event()
         self._watcher: threading.Thread | None = None
         self._closed = False
+        # The head's flush stamp carried by the newest batch issued here, once
+        # the scheduler fences pipeline progress (`writes_issued`); None until
+        # a batch carries one.
+        self._progress_cap: int | None = None
 
-    def writes_issued(self) -> int | None:
+    @property
+    def caps_progress(self) -> bool:
+        """Whether this part reports progress capped at the head's stamps."""
+        return self._progress_cap is not None
+
+    def writes_issued(self, cap: int | None = None) -> int | None:
+        """See `KVPoolMemory.writes_issued`. `cap`: the stamp the head flushed
+        with the batch just issued (`ScheduledBatch.pool_progress_stamp`).
+        From the first one on, this part never reports past the newest cap it
+        was given: under pipeline parallelism the head stamps the batch it is
+        building while this stage may not have issued the batches before it,
+        whose copies read and write the raw units that stamp releases or
+        publishes (the module doc)."""
+        if cap is not None:
+            self._progress_cap = cap
         if self._closed or self._stopping.is_set():
             if self._native_memory is not None:
                 raise RuntimeError(f"UMBP pool {self.pool_id}: memory is closing")
@@ -1288,6 +1439,8 @@ class UmbpPoolMemory(KVPoolMemory):
         # instant was decided before the event below was recorded, so the
         # event completing proves those writes landed.
         stamp = time.monotonic_ns()
+        if self._progress_cap is not None:
+            stamp = min(stamp, self._progress_cap)
         event = torch.cuda.Event()
         event.record()
         self._issued.append((stamp, event))
@@ -1498,6 +1651,8 @@ def make_umbp_l1_pool(
     *,
     on_evict: Callable[[int], None] | None = None,
     on_remap: Callable[[int], None] | None = None,
+    null_slot: bool = False,
+    raw_units: bool = False,
 ) -> UmbpL1Pool:
     module, client = _connect(settings)
     pool = UmbpL1Pool(
@@ -1509,6 +1664,8 @@ def make_umbp_l1_pool(
         on_remap=on_remap,
         transport=settings.transport,
         parts=_pipeline_parts(config),
+        null_slot=null_slot,
+        raw_units=raw_units,
     )
     pool.shares_content = settings.fetch
     return pool
@@ -1629,6 +1786,34 @@ class UmbpBlockPool(KVBlockPool):
     @property
     def owner_progress_stamp(self) -> int:
         return self.umbp.owner_progress_stamp
+
+    @property
+    def fences_pipeline_progress(self) -> bool:
+        return self.umbp.fences_pipeline_progress
+
+    @property
+    def stamp_release(self) -> bool:
+        return self.private.stamp_release
+
+    @stamp_release.setter
+    def stamp_release(self, on: bool) -> None:
+        # Both parts keep release times once the checkpoint store asks.
+        self.private.stamp_release = on
+        self.umbp.stamp_release = on
+
+    def next_reusable_release(self) -> float | None:
+        """The earlier of the two parts' next cached victims: which part a
+        take spends depends on the placement, and the colder one is the safe
+        side for the checkpoint store's comparison."""
+        times = [
+            t
+            for t in (
+                self.private.next_reusable_release(),
+                self.umbp.next_reusable_release(),
+            )
+            if t is not None
+        ]
+        return min(times) if times else None
 
     # ------------------------------- counts -------------------------------- #
     @property
@@ -1901,18 +2086,38 @@ class UmbpBlockPool(KVBlockPool):
             self.private.free(block_id)
 
     # ------------------------------ raw units ------------------------------ #
-    # PAGE checkpoints stay in the private part; the UMBP part holds only
-    # blocks a prefix hit can reuse.
+    # A reservation lies in one part: the private part first, then UMBP's
+    # (the only one at a share ratio of 1). Ids route back by range.
+    def _parts_for_units(self) -> tuple[Any, ...]:
+        return (self.private, self.umbp)
+
     def reserve_units(self, count: int, owner: Hashable) -> list[int] | None:
-        return self.private.reserve_units(count, owner)
+        for part in self._parts_for_units():
+            if part is self.umbp and not self.umbp._raw_units:
+                continue
+            ids = part.reserve_units(count, owner)
+            if ids is not None:
+                shift = self.offset if part is self.umbp else 0
+                return [block_id + shift for block_id in ids]
+        return None
+
+    def _unit_part(self, ids: list[int]) -> tuple[Any, list[int]]:
+        umbp = [self._is_umbp(block_id) for block_id in ids]
+        if any(umbp) and not all(umbp):
+            raise AssertionError("a raw-unit reservation spans both pool parts")
+        if ids and umbp[0]:
+            return self.umbp, [block_id - self.offset for block_id in ids]
+        return self.private, ids
 
     def release_units(self, unit_ids: Iterable[int], owner: Hashable) -> None:
-        self.private.release_units(unit_ids, owner)
+        part, ids = self._unit_part(list(unit_ids))
+        part.release_units(ids, owner)
 
     def rekey_units(
         self, unit_ids: Iterable[int], old_owner: Hashable, new_owner: Hashable
     ) -> None:
-        self.private.rekey_units(unit_ids, old_owner, new_owner)
+        part, ids = self._unit_part(list(unit_ids))
+        part.rekey_units(ids, old_owner, new_owner)
 
     # ------------------------------ resizing ------------------------------- #
     def extend(self, count: int) -> int:
@@ -1983,11 +2188,6 @@ def make_umbp_block_pool(
             cache_policy,
         )
     offset = split_point(num_blocks, ratio)
-    if reserve_null_block and offset == 0:
-        raise ValueError(
-            "paged state checkpoints reserve block 0, which a share ratio of 1 "
-            "gives to UMBP: use a share ratio below 1 or turn the checkpoints off"
-        )
     pool: UmbpBlockPool | None = None
 
     # A hash leaves the pool only when neither part still holds it: a
@@ -1996,13 +2196,19 @@ def make_umbp_block_pool(
         if on_evict is not None and (pool is None or not pool.holds(h)):
             on_evict(h)
 
+    # Paged state checkpoints reserve block 0 as the null page: the private
+    # part's, or with no private part UMBP's slot 0, which the UMBP part then
+    # holds for good. Their images are raw units, in either part.
     private = BlockPool(
         offset,
         on_evict=evicted,
         cache_policy=cache_policy,
         protected_ratio=protected_ratio,
         on_remap=on_remap,
-        reserve_null_block=reserve_null_block,
+        reserve_null_block=reserve_null_block and offset > 0,
+    )
+    checkpoints = (
+        {"raw_units": True, "null_slot": offset == 0} if reserve_null_block else {}
     )
     umbp = make_umbp_l1_pool(
         config,
@@ -2010,6 +2216,7 @@ def make_umbp_block_pool(
         num_blocks - offset,
         on_evict=evicted,
         on_remap=on_remap,
+        **checkpoints,
     )
     pool = UmbpBlockPool(private, umbp, offset, settings.placement)
     logger.info(

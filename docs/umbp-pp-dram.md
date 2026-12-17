@@ -37,6 +37,38 @@ by a DRAM writer, even if the replacement was later evicted. Publication history
 therefore survives index remapping and is reset on explicit clear or recycling.
 The native read-pin and in-flight-copy protections remain enforced.
 
+## DSpark draft window kept as per-request state
+
+MiniMax-M3.1's DSpark draft may keep its sliding window as one ring per
+request (`--dspark-config '{"draft_window_state": true}'`), copy-checkpointed
+into raw PAGE units (`PageUnitCheckpointStore`). The pool keeps it the way the
+Mooncake Store's state tier does, without a worker half of its own:
+
+- The ring is no PAGE region, so a prefix another pool hands over comes
+  without it. No hit resumes without one: `BlockManager._gated_hit` keeps a hit
+  only up to a boundary whose image this rank holds. The runner accepts the
+  copy state over a pool other ranks read because its builder says so
+  (`checkpoints_ride_shared_pool`, `kv_block_pool.shared_pool_state_refusal`);
+  every other copy state is still refused.
+- At a share ratio of 1 the UMBP part holds its slot 0 for good as the null
+  page of zero-padded block tables (`UmbpL1Pool(null_slot=True)`), and the
+  images live in raw units of that part: blocks UMBP granted, held and never
+  published as KV (`reserve_units`). Below a share ratio of 1 the private part
+  reserves block 0, and a reservation takes the private part first.
+- Under PP a raw unit is written and read by copies the batches carry, while
+  the head stamps what it decided for the batch it is building. The head then
+  stamps each batch with its flush stamp (`ScheduledBatch.pool_progress_stamp`)
+  and every stage caps the progress it reports at the newest stamp it has
+  issued (`UmbpPoolMemory.writes_issued`, `fences_pipeline_progress`): what the
+  head decided in pass P takes effect outside only once every stage has issued
+  batch P, at any pipeline depth.
+- The checkpoint store weighs its images against the cached blocks of both
+  parts (`next_reusable_release`): the UMBP part answers with its least
+  recently released cached block, which is UMBP's eviction order
+  (`UMBP_L1_KEEP_COPIES` aside).
+- Set the window on both sides of a P/D pair: the canonical PAGE schema
+  differs without it, and peers refuse the other.
+
 ## Canonical configuration
 
 Set the following extras on both engines, together with their distinct local
