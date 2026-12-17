@@ -137,20 +137,6 @@ impl Followed {
     }
 }
 
-/// Decodes one payload on its own, from a source whose blocks hold `block_size` tokens, at
-/// least 1: the device tier of the full-attention group 0, as before a hybrid model's
-/// group was followed. With no state of the stream no store names another group: of a
-/// hybrid model whose full-attention group is not group 0, every store and removal is
-/// dropped as `Group`. To follow such a stream, [`open`] its payloads and
-/// [`OpenBatch::judge`] them in order with the stream's [`Followed`].
-pub fn decode(payload: &[u8], block_size: u32) -> Result<DecodedBatch, DecodeError> {
-    let mut group_0 = Followed {
-        block_size,
-        group: Some(0),
-    };
-    Ok(open(payload, &group_0)?.judge(&mut group_0))
-}
-
 /// Opens a payload of the source `followed` is of, whose block size alone is read here.
 pub fn open(payload: &[u8], followed: &Followed) -> Result<OpenBatch, DecodeError> {
     let malformed = |what: &str| DecodeError(what.into());
@@ -262,8 +248,8 @@ fn on_device(fields: &Fields) -> Result<(), DropReason> {
 /// An event of another kind, as of a hybrid model's sliding-window groups, is dropped
 /// here. A store of a full-attention kind and of the source's block size names its group,
 /// the one followed if it is the first kept to ([`Followed::takes`]). An event that names no
-/// kind, as a removal, is of the group followed when its batch is judged: group 0 until a
-/// store has named one.
+/// kind, as a removal, is kept where its `group_idx` (0 when absent) is the group followed
+/// when its batch is judged: group 0 until a store has named one.
 fn group(fields: &Fields, of_size: bool) -> Result<Group, DropReason> {
     let idx = match fields.get("group_idx") {
         None => 0,
