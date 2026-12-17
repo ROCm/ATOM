@@ -515,7 +515,7 @@ def _stub_sglang_modules(monkeypatch):
     def _stub_getattr(attr):
         if attr.startswith("__") and attr.endswith("__"):
             raise AttributeError(attr)
-        return type(attr, (), {})
+        return type(attr, (), {"__post_init__": lambda self: None})
 
     class _SglangStubLoader(importlib.abc.Loader):
         def create_module(self, spec):
