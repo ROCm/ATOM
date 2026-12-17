@@ -286,7 +286,7 @@ def test_rtpllm_prepare_model_loads_extensions_before_config_translation(monkeyp
     _installed(monkeypatch, _point("rtp_ext", lambda: called.append("loaded")))
     monkeypatch.setenv("ATOM_EXTENSIONS", "rtp_ext")
     monkeypatch.setattr(
-        "atom.plugin.config.generate_atom_config",
+        "atom.plugin.config.generate_atom_config_for_plugin_mode",
         lambda *_a, **_kw: (_ for _ in ()).throw(_StopAfterExtensions("stop")),
     )
 
@@ -308,7 +308,7 @@ def test_legacy_prepare_model_scopes_sglang_compile_cache(monkeypatch, tmp_path)
     )
     monkeypatch.setenv("ATOM_EXTENSIONS", "sgl_ext")
     monkeypatch.setattr(
-        "atom.plugin.config.generate_atom_config",
+        "atom.plugin.config.generate_atom_config_for_plugin_mode",
         lambda *_a, **_kw: (_ for _ in ()).throw(_StopAfterExtensions("stop")),
     )
 
@@ -416,8 +416,14 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
     _register_fake_installer(monkeypatch, "FakeVllmArch", fake_installer)
     extensions._loaded["plugin_poc"] = "0.0.0"
 
+    def _stub_getattr(attr):
+        if attr.startswith("__") and attr.endswith("__"):
+            raise AttributeError(attr)
+        return type(attr, (), {})
+
     # Minimal vllm stubs so atom.plugin.vllm.model_wrapper imports on CPU CI.
     fake_vllm = types.ModuleType("vllm")
+    fake_vllm.__path__ = []
     for name in (
         "vllm.config",
         "vllm.distributed",
@@ -434,7 +440,8 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
         "vllm.sequence",
     ):
         mod = types.ModuleType(name)
-        mod.__getattr__ = lambda attr: type(attr, (), {})
+        mod.__path__ = []
+        mod.__getattr__ = _stub_getattr
         monkeypatch.setitem(sys.modules, name, mod)
     monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
 
@@ -471,7 +478,10 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
         atom_config=cfg,
         vllm_config=types.SimpleNamespace(
             speculative_config=types.SimpleNamespace(
-                model="/tmp/draft", draft_model_config=None
+                model="/tmp/draft",
+                draft_model_config=types.SimpleNamespace(
+                    hf_config=cfg.hf_config, model="/tmp/draft"
+                ),
             )
         ),
         model_arch="FakeVllmArch",
@@ -498,6 +508,12 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
 
 def _stub_sglang_modules(monkeypatch):
     """Install minimal sglang module stubs so SGLang model wrappers import on CPU CI."""
+
+    def _stub_getattr(attr):
+        if attr.startswith("__") and attr.endswith("__"):
+            raise AttributeError(attr)
+        return type(attr, (), {})
+
     for name in (
         "sglang",
         "sglang.srt",
@@ -514,7 +530,8 @@ def _stub_sglang_modules(monkeypatch):
         "sglang.srt.utils",
     ):
         mod = types.ModuleType(name)
-        mod.__getattr__ = lambda attr: type(attr, (), {})
+        mod.__path__ = []
+        mod.__getattr__ = _stub_getattr
         monkeypatch.setitem(sys.modules, name, mod)
 
 
@@ -526,6 +543,7 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
     - qwen3_5 runs in-place installers inside plugin_runtime_scope and refuses
       replacement instances loudly at startup."""
     from aiter_stub import atom_under_stubs
+
     from atom.plugin import prepare as plugin_prepare
 
     loads = []
