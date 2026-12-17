@@ -105,8 +105,9 @@ impl PolicyFactory {
     }
 
     /// Create a policy by name (for dynamic loading), a `dp_sticky` with its
-    /// own `affinity` table in the regular scope and the configured
-    /// `--dp-sticky-migrate-gap`.
+    /// own `affinity` table in the regular scope and `migrate_gap`: the main
+    /// policy's `dp_sticky` migrate_gap, None when the main policy is not
+    /// `dp_sticky`.
     pub(crate) fn create_by_name(
         name: &str,
         affinity: &SessionSettings,

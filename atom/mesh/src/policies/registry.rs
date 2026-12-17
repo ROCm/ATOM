@@ -35,8 +35,9 @@ pub struct PolicyRegistry {
     /// including one picked by a worker hint.
     session_affinity: SessionSettings,
 
-    /// The configured `--dp-sticky-migrate-gap`, which a `dp_sticky` picked
-    /// by a worker hint also takes.
+    /// The main policy's `dp_sticky` migrate_gap (`--dp-sticky-migrate-gap`
+    /// under `--policy dp_sticky`; None when the main policy is not
+    /// `dp_sticky`), which a `dp_sticky` picked by a worker hint takes.
     dp_sticky_migrate_gap: Option<usize>,
 
     /// Prefill policy for PD mode (set once at startup, lock-free reads via OnceLock)
