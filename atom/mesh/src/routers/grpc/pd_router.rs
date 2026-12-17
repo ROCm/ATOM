@@ -65,6 +65,22 @@ fn admit_pd_worker(vllm_mooncake: bool, worker: &dyn Worker) -> Result<(), Strin
     }
 }
 
+/// [`admit_pd_worker`] for a worker registered after the router read the
+/// registry. A vLLM Mooncake pair's prefill is refused too: the pairs'
+/// bootstrap data (each prefill's DP ranks and engine ids) is read once, when
+/// the router is built, so the prefills are the ones registered by then.
+fn admit_registered_pd_worker(vllm_mooncake: bool, worker: &dyn Worker) -> Result<(), String> {
+    admit_pd_worker(vllm_mooncake, worker)?;
+    if vllm_mooncake && matches!(worker.worker_type(), WorkerType::Prefill { .. }) {
+        return Err(format!(
+            "{} is a vLLM prefill registered after the router started: vLLM P/D pairs the \
+             prefills registered at startup only (their bootstrap data is read then)",
+            worker.url()
+        ));
+    }
+    Ok(())
+}
+
 impl GrpcPDRouter {
     pub async fn new(ctx: &Arc<AppContext>) -> Result<Self, String> {
         if ctx.reasoning_parser_factory.is_none() {
@@ -101,23 +117,24 @@ impl GrpcPDRouter {
     /// bootstrap `/query`; a gRPC worker has no HTTP server, but the bootstrap
     /// server is the KV connector's own); otherwise ATOM pairs through
     /// `AtomPairs` and SGLang pairs by bootstrap. The workers registered by
-    /// now, and every one registered later, must be ones the mode can pair
-    /// ([`admit_pd_worker`]). The check is installed before the registry is
-    /// read, so a worker registered after that read (registration keeps
-    /// running beside startup) meets it at registration.
+    /// now must be ones the mode can pair ([`admit_pd_worker`]), and so must
+    /// every one registered later ([`admit_registered_pd_worker`], which also
+    /// refuses a later vLLM Mooncake prefill). The check is installed before
+    /// the registry is read, and registration checks and inserts a worker
+    /// under it, so a worker registered beside startup is either read here or
+    /// meets the check at registration.
     async fn pair_mode(ctx: &Arc<AppContext>) -> Result<PairMode, String> {
         let config = &ctx.router_config;
         let vllm_mooncake = config.backend == BackendType::Vllm;
-        ctx.set_worker_admission(Arc::new(move |worker: &dyn Worker| {
-            admit_pd_worker(vllm_mooncake, worker)
-        }));
         let registry = &ctx.worker_registry;
-        let workers = [
+        let admit =
+            Arc::new(move |worker: &dyn Worker| admit_registered_pd_worker(vllm_mooncake, worker));
+        ctx.set_worker_admission(admit);
+        let (prefills, decodes) = (
             registry.get_prefill_workers(),
             registry.get_decode_workers(),
-        ]
-        .concat();
-        for worker in &workers {
+        );
+        for worker in prefills.iter().chain(&decodes) {
             admit_pd_worker(vllm_mooncake, worker.as_ref())?;
         }
         let pairs = if vllm_mooncake {
@@ -125,7 +142,6 @@ impl GrpcPDRouter {
             // is not yet validated with smg-grpc-servicer (0.5.5 ignored the
             // field; 0.15.0 reads it): a follow-up lifts this.
             let can_address_dp_rank = false;
-            let prefills = registry.get_prefill_workers();
             match VllmPdAdapter::build(config, &prefills, &ctx.client, can_address_dp_rank).await? {
                 VllmPdAdapter::Mooncake(adapter) => PairMode::VllmMooncake(adapter),
                 VllmPdAdapter::MoriioRead(_) | VllmPdAdapter::MoriioWrite(_) => {

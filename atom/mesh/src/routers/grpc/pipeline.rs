@@ -6,7 +6,7 @@ use axum::response::Response;
 use http::HeaderMap;
 use tracing::error;
 
-use super::engine::{DispatchContext, Dispatcher, GrpcEngine, PlanLoads};
+use super::engine::{vllm_pd, DispatchContext, Dispatcher, GrpcEngine, PlanLoads};
 use crate::{
     app_context::AppContext,
     core::{
@@ -46,6 +46,9 @@ pub(crate) struct Pipeline {
     planner: Arc<dyn PdPlanner>,
     engine: Arc<dyn Dispatcher>,
     backend_label: &'static str,
+    /// The engine sends vLLM Mooncake pairs: a request with what their legs
+    /// do not carry is refused (`vllm_pd::refuse_chat`, `refuse_generate`).
+    vllm_mooncake_pairs: bool,
 }
 
 impl Pipeline {
@@ -60,6 +63,7 @@ impl Pipeline {
             planner,
             engine,
             backend_label,
+            vllm_mooncake_pairs: false,
         }
     }
 }
@@ -95,6 +99,7 @@ impl Pipeline {
     /// Dispatches through `engine`, which the router built from its config.
     pub(crate) fn with_engine(self, engine: GrpcEngine) -> Self {
         Self {
+            vllm_mooncake_pairs: engine.sends_vllm_mooncake_pairs(),
             engine: Arc::new(engine),
             ..self
         }
@@ -115,6 +120,7 @@ impl Pipeline {
             planner: Arc::new(planner),
             engine: Arc::new(GrpcEngine::new()),
             backend_label,
+            vllm_mooncake_pairs: false,
         }
     }
 
@@ -143,6 +149,11 @@ impl Pipeline {
         let caps = Capabilities::of(&components, model_id.as_deref());
         if let Some(refused) = caps.refuse_chat(&req, sent.as_deref()) {
             return refused;
+        }
+        if self.vllm_mooncake_pairs {
+            if let Some(refused) = vllm_pd::refuse_chat(&req) {
+                return refused;
+            }
         }
         let start = Instant::now();
         let model = req.model.clone();
@@ -201,6 +212,11 @@ impl Pipeline {
         let caps = Capabilities::of(&components, model_id.as_deref());
         if let Some(refused) = caps.refuse_generate(&req) {
             return refused;
+        }
+        if self.vllm_mooncake_pairs {
+            if let Some(refused) = vllm_pd::refuse_generate(&req) {
+                return refused;
+            }
         }
         let start = Instant::now();
         let model_for_metric = model_id

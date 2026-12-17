@@ -599,8 +599,9 @@ impl PrefillTask {
         (failure, None)
     }
 
-    /// Aborts P whatever the pair's policy: D never got the request, so
-    /// nothing will pull P's KV.
+    /// Aborts P, if it still runs, whatever the pair's policy: D never got
+    /// the request, so nothing will pull P's KV. A P that already finished
+    /// keeps its KV blocks until vLLM's Mooncake abort timeout frees them.
     fn abort(mut self) {
         if let Some(task) = self.handle.take() {
             task.abort();
@@ -632,26 +633,45 @@ impl Drop for PrefillTask {
     }
 }
 
+/// A streamed decode's KV wait deadline ([`PushPairPolicy::kv_wait`]):
+/// resolves `limit` after `prefill_done` (P's success) resolved, never if it
+/// does not. One deadline runs from P's success to D's first body bytes: D's
+/// response headers (awaited by the pair's dispatch) and then those bytes
+/// ([`limit_kv_wait`]) must both come by it.
+fn kv_wait_deadline(
+    prefill_done: impl std::future::Future<Output = ()> + Send + 'static,
+    limit: Duration,
+) -> futures_util::future::BoxFuture<'static, ()> {
+    Box::pin(async move {
+        prefill_done.await;
+        tokio::time::sleep(limit).await;
+    })
+}
+
+/// Logs a streamed decode ended at its KV wait deadline, and says why.
+fn kv_wait_timed_out(decode_url: &str, limit: Duration) -> String {
+    warn!(
+        decode = %decode_url,
+        "vLLM decode did not answer within the KV wait timeout after its prefill finished; aborting decode"
+    );
+    format!("decode {decode_url} did not answer within {limit:?} after its prefill finished")
+}
+
 /// `stream`, a streamed decode's body, ended with a 504 error frame when its
-/// first bytes have not come within `limit` of `prefill_done` resolving
-/// ([`PushPairPolicy::kv_wait`]): D's stream is dropped then, which aborts D.
-/// Its later bytes are not limited.
+/// first bytes have not come by `deadline` ([`kv_wait_deadline`]): D's stream
+/// is dropped then, which aborts D. Its later bytes are not limited.
 fn limit_kv_wait<E: Send + 'static>(
     stream: impl futures_util::Stream<Item = Result<bytes::Bytes, E>> + Send + 'static,
-    prefill_done: impl std::future::Future<Output = ()> + Send + 'static,
+    deadline: futures_util::future::BoxFuture<'static, ()>,
     limit: Duration,
     decode_url: String,
 ) -> impl futures_util::Stream<Item = Result<bytes::Bytes, E>> + Send {
     let mut stream = stream.boxed();
     let first = async move {
-        let waited = async {
-            prefill_done.await;
-            tokio::time::sleep(limit).await;
-        };
         let first = tokio::select! {
             biased;
             first = stream.next() => Some(first),
-            () = waited => None,
+            () = deadline => None,
         };
         (first, stream)
     };
@@ -661,14 +681,8 @@ fn limit_kv_wait<E: Send + 'static>(
             .boxed(),
         Some(None) => futures_util::stream::empty().boxed(),
         None => {
-            warn!(
-                decode = %decode_url,
-                "vLLM decode did not answer within the KV wait timeout after its prefill finished; aborting decode"
-            );
             drop(stream);
-            let message = format!(
-                "decode {decode_url} did not answer within {limit:?} after its prefill finished"
-            );
+            let message = kv_wait_timed_out(&decode_url, limit);
             let event = error::sse_error_event(
                 StatusCode::GATEWAY_TIMEOUT,
                 "decode_kv_wait_timeout",
@@ -1490,11 +1504,35 @@ impl PDRouter {
             Ok(())
         };
         let mut prefill_task = PrefillTask::spawn(work, placement.canceled.subscribe(), policy);
-        let decode_result = match prefill_task
-            .race(self.send_worker(decode_post, decode.clone(), headers))
-            .await
-        {
-            Ok(result) => result,
+        // A streamed decode's one KV wait deadline, from P's success to D's
+        // first bytes: D's headers must come by it too. A non-streamed decode
+        // answers only with its whole reply, so it is not limited.
+        let mut kv_wait = policy
+            .kv_wait
+            .filter(|_| context.is_stream)
+            .map(|limit| (kv_wait_deadline(prefill_task.succeeded(), limit), limit));
+        let send = self.send_worker(decode_post, decode.clone(), headers);
+        let answered = async {
+            match kv_wait.as_mut() {
+                None => Ok(send.await),
+                Some((deadline, limit)) => tokio::select! {
+                    biased;
+                    sent = send => Ok(sent),
+                    () = deadline => Err(*limit),
+                },
+            }
+        };
+        let decode_result = match prefill_task.race(answered).await {
+            Ok(Ok(result)) => result,
+            // D's request is dropped, which aborts D; P already finished.
+            Ok(Err(limit)) => {
+                let message = kv_wait_timed_out(decode.url(), limit);
+                return error::create_error(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "decode_kv_wait_timeout",
+                    message,
+                );
+            }
             Err(failure) => return failure.into_response(),
         };
         events::RequestReceivedEvent {}.emit();
@@ -1504,8 +1542,9 @@ impl PDRouter {
             Err(e) => {
                 // A D the router could not connect to never got the request,
                 // so nothing will pull P's KV: releasing P would only hold its
-                // blocks until vLLM's abort timeout. P is aborted then,
-                // whatever the policy; otherwise D may have the request.
+                // blocks until vLLM's abort timeout. A P still running is
+                // aborted then, whatever the policy; otherwise D may have the
+                // request.
                 let unsent = e.is_connect();
                 error!(
                     decode_url = %decode.url(),
@@ -1542,11 +1581,10 @@ impl PDRouter {
             // P keeps draining on its own; its failure still ends D's stream.
             // Execution leases can cancel P through the reservation's signal.
             let stream = res.bytes_stream();
-            let stream = match policy.kv_wait {
-                Some(limit) => {
-                    let prefill_done = prefill_task.succeeded();
+            let stream = match kv_wait {
+                Some((deadline, limit)) => {
                     let decode_url = decode.url().to_string();
-                    limit_kv_wait(stream, prefill_done, limit, decode_url).left_stream()
+                    limit_kv_wait(stream, deadline, limit, decode_url).left_stream()
                 }
                 None => stream.right_stream(),
             };

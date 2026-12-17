@@ -22,7 +22,9 @@ use crate::core::placement::backend::PushPairPolicy;
 use crate::core::placement::PlacementPlan;
 use crate::core::{BasicWorkerBuilder, ConnectionMode, RuntimeType, Worker, WorkerType};
 use crate::policies::RoundRobinPolicy;
+use crate::protocols::chat::ChatCompletionRequest;
 use crate::protocols::common::StringOrArray;
+use crate::protocols::completion::CompletionRequest;
 use crate::protocols::generate::GenerateRequest as GenerateBody;
 use crate::routers::grpc::engine::payload_to_proto::to_vllm_prefill_leg;
 use crate::routers::grpc::engine::vllm_engine::proto::{
@@ -1491,6 +1493,34 @@ async fn single_vllm_stream_complete_carries_the_whole_output() {
     }
 }
 
+/// A single (non-P/D) vLLM worker is not sent a request for several
+/// completions either: its stream is read as one choice.
+#[tokio::test]
+async fn single_vllm_worker_refuses_several_completions_before_dispatch() {
+    let w = spawn_mock(Behavior::Decode {
+        tokens: vec![3],
+        delay_ms: 0,
+        then_hang: false,
+    })
+    .await;
+    let worker = grpc_worker(&w.url, WorkerType::Regular);
+    let plan = PlacementPlan::Single {
+        worker,
+        policy_name: "test",
+        prefill_tokens: 0,
+    };
+    let mut several = payload(true);
+    several.sampling.n = 2;
+    match dispatch(&GrpcEngine::new(), &plan, &mut several).await {
+        Err(EngineError::RequestBuildFailed(message)) => {
+            assert!(message.contains("not n = 2"), "{message}")
+        }
+        Err(other) => panic!("expected a refusal, got {other:?}"),
+        Ok(_) => panic!("several completions were sent"),
+    }
+    assert_eq!(w.request_count(), 0);
+}
+
 // ------------------------------------------------------------ router wiring
 
 /// The gRPC P/D router of model "m" over `workers`, with `backend`, as
@@ -1600,6 +1630,134 @@ async fn non_vllm_worker_under_backend_vllm_is_refused() {
     router.expect("a router of one vLLM prefill");
     let late = context.admit_worker(sglang_decode.as_ref()).unwrap_err();
     assert!(late.contains("routes vLLM P/D (--backend vllm)"), "{late}");
+}
+
+/// Under `--backend vllm`, a prefill registered after the router started is
+/// refused (the pairs' bootstrap data is read at startup only), a later decode
+/// is admitted, and the startup pair keeps serving. A late SGLang prefill,
+/// which pairs by bootstrap per request, is still admitted.
+#[tokio::test]
+async fn vllm_prefill_registered_after_startup_is_refused() {
+    let p = spawn_mock(Behavior::Prefill {
+        delay_ms: 0,
+        finish_reason: "length",
+    })
+    .await;
+    let d = spawn_mock(Behavior::Decode {
+        tokens: vec![5, 6],
+        delay_ms: 0,
+        then_hang: false,
+    })
+    .await;
+    let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+    let workers = [prefill_worker(&p, bport), decode_worker(&d)];
+    let (router, context) = router_over(BackendType::Vllm, &workers).await;
+    let router = router.expect("a vLLM gRPC P/D router");
+
+    let (p2, d2) = (
+        spawn_mock(Behavior::Hang).await,
+        spawn_mock(Behavior::Hang).await,
+    );
+    let bport2 = spawn_bootstrap(&[(0, "eng-p2")]).await;
+    let late = context.admit_worker(prefill_worker(&p2, bport2).as_ref());
+    let late = late.unwrap_err();
+    assert!(
+        late.contains("registered after the router started"),
+        "{late}"
+    );
+    let late_decode = context.admit_worker(decode_worker(&d2).as_ref());
+    late_decode.expect("a vLLM decode registered later");
+
+    let body = json!({"input_ids": [11, 12, 13], "sampling_params": {"max_new_tokens": 8}});
+    let body: GenerateBody = serde_json::from_value(body).unwrap();
+    let response = router.route_generate(None, &body, Some("m")).await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(kv(&d.request(0))["remote_engine_id"], "eng-p");
+
+    let (router, context) = router_over(BackendType::Sglang, &[]).await;
+    router.expect("a router without workers");
+    let sglang_prefill: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:1")
+            .worker_type(WorkerType::Prefill {
+                bootstrap_port: Some(1),
+            })
+            .connection_mode(ConnectionMode::Grpc { port: None })
+            .runtime_type(RuntimeType::Sglang)
+            .model_id("m")
+            .build(),
+    );
+    let sglang = context.admit_worker(sglang_prefill.as_ref());
+    sglang.expect("an SGLang prefill registered later");
+}
+
+/// What neither leg of a vLLM Mooncake pair carries is refused with a 400
+/// before either leg is sent: media and a sampling seed, on `/generate`, chat
+/// and `/v1/completions`, and log probabilities.
+#[tokio::test]
+async fn inputs_the_legs_do_not_carry_are_refused_before_dispatch() {
+    let p = spawn_mock(Behavior::Prefill {
+        delay_ms: 0,
+        finish_reason: "length",
+    })
+    .await;
+    let d = spawn_mock(Behavior::Decode {
+        tokens: vec![5, 6],
+        delay_ms: 0,
+        then_hang: false,
+    })
+    .await;
+    let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+    let workers = [prefill_worker(&p, bport), decode_worker(&d)];
+    let (router, _) = router_over(BackendType::Vllm, &workers).await;
+    let router = router.expect("a vLLM gRPC P/D router");
+    async fn refusal(response: axum::response::Response) -> String {
+        assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16).await;
+        String::from_utf8_lossy(&body.unwrap()).into_owned()
+    }
+
+    let sampling = json!({"max_new_tokens": 8});
+    let seeded = json!({"max_new_tokens": 8, "sampling_seed": 7});
+    let generates = [
+        (
+            json!({"image_data": "https://x/cat.png", "sampling_params": sampling}),
+            "unsupported_media",
+        ),
+        (json!({"sampling_params": seeded}), "unsupported_seed"),
+        (
+            json!({"return_logprob": true, "sampling_params": sampling}),
+            "log probabilities",
+        ),
+    ];
+    for (mut body, expected) in generates {
+        body["input_ids"] = json!([11, 12, 13]);
+        let body: GenerateBody = serde_json::from_value(body).unwrap();
+        let body = refusal(router.route_generate(None, &body, Some("m")).await).await;
+        assert!(body.contains(expected), "{expected}: {body}");
+    }
+    let image = json!({"type": "image_url", "image_url": {"url": "https://x/cat.png"}});
+    let content = json!([{"type": "text", "text": "hi"}, image]);
+    let chats = [
+        (
+            json!({"messages": [{"role": "user", "content": content}]}),
+            "unsupported_media",
+        ),
+        (
+            json!({"messages": [{"role": "user", "content": "hi"}], "seed": 7}),
+            "unsupported_seed",
+        ),
+    ];
+    for (mut chat, expected) in chats {
+        chat["model"] = json!("m");
+        let chat: ChatCompletionRequest = serde_json::from_value(chat).unwrap();
+        let body = refusal(router.route_chat(None, &chat, Some("m")).await).await;
+        assert!(body.contains(expected), "{expected}: {body}");
+    }
+    let completion = json!({"model": "m", "prompt": "hi", "max_tokens": 8, "seed": 7});
+    let completion: CompletionRequest = serde_json::from_value(completion).unwrap();
+    let body = refusal(router.route_completion(None, &completion, Some("m")).await).await;
+    assert!(body.contains("unsupported_seed"), "{body}");
+    assert_eq!((p.request_count(), d.request_count()), (0, 0));
 }
 
 /// A request for several completions (`n` > 1) is refused with a 400 before

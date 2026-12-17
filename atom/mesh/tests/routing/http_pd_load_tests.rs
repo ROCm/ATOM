@@ -1795,6 +1795,65 @@ async fn vllm_kv_wait_limit_ends_a_streamed_decode_that_never_answers() {
     );
 }
 
+/// The KV wait limit is one deadline from P's success to D's first bytes, D's
+/// response headers included: a streamed decode still holding its headers at
+/// the limit gets a 504 before any downstream headers and D is dropped; one
+/// that sends its headers late has only the rest of the limit for its first
+/// bytes.
+#[tokio::test]
+async fn vllm_kv_wait_limit_counts_a_streamed_decode_holding_its_headers() {
+    let limited = PushPairPolicy {
+        kv_wait: Some(Duration::from_millis(100)),
+        ..MOONCAKE_PAIR_POLICY
+    };
+    let (mut p, d) = servers().await;
+    let task = dispatch(DispatchKind::VllmWith(limited), &p, &d, true);
+    p.wait_entered().await;
+    d.wait_entered().await;
+    p.respond(prefill_response());
+    // D holds its headers past the limit.
+    let response = result(task).await;
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8_lossy(&bytes);
+    assert!(body.contains("decode_kv_wait_timeout"), "{body}");
+    d.wait_handler_dropped().await;
+    wait_load(&d.worker, 0).await;
+
+    // D's headers come 350 ms into a 500 ms limit: its first bytes have the
+    // remaining 150 ms, not a fresh 500 ms.
+    let limited = PushPairPolicy {
+        kv_wait: Some(Duration::from_millis(500)),
+        ..MOONCAKE_PAIR_POLICY
+    };
+    let (mut p, mut d) = servers().await;
+    let task = dispatch(DispatchKind::VllmWith(limited), &p, &d, true);
+    p.wait_entered().await;
+    d.wait_entered().await;
+    p.respond(prefill_response());
+    sleep(Duration::from_millis(350)).await;
+    let (response, tx) = stream_response(StatusCode::OK);
+    d.respond(response);
+    let response = result(task).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let answered = Instant::now();
+    let bytes = timeout(Duration::from_secs(5), response.into_body().collect())
+        .await
+        .expect("the KV wait limit never fired")
+        .unwrap()
+        .to_bytes();
+    let waited = answered.elapsed();
+    let body = String::from_utf8_lossy(&bytes);
+    assert!(body.contains("decode_kv_wait_timeout"), "{body}");
+    assert!(
+        waited < Duration::from_millis(400),
+        "the first bytes got a fresh limit after D's headers: {waited:?}"
+    );
+    timeout(Duration::from_secs(5), tx.closed())
+        .await
+        .expect("the decode stream was not dropped");
+}
+
 async fn check_vllm_prefill_failure_before_decode_headers(streaming: bool) {
     let (mut p, d) = servers().await;
     let task = dispatch(DispatchKind::Vllm, &p, &d, streaming);

@@ -359,3 +359,29 @@ impl VllmEngineClient {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_connections, DEFAULT_CONNECTIONS_PER_WORKER};
+
+    /// `ATOMESH_VLLM_GRPC_CONNECTIONS`: unset, empty or outside 1..=64 is the
+    /// default; 1 and 64 are taken, whitespace aside.
+    #[test]
+    fn connections_take_1_to_64_else_the_default() {
+        let default = DEFAULT_CONNECTIONS_PER_WORKER;
+        let cases = [
+            (None, default),
+            (Some(""), default),
+            (Some("1"), 1),
+            (Some(" 3 "), 3),
+            (Some("64"), 64),
+            (Some("0"), default),
+            (Some("65"), default),
+            (Some("-1"), default),
+            (Some("four"), default),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(parse_connections(value), expected, "{value:?}");
+        }
+    }
+}

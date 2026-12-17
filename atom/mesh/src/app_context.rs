@@ -8,7 +8,7 @@ use data_connector::{
     ConversationItemStorage, ConversationStorage, MemoryConversationItemStorage,
     MemoryConversationStorage, MemoryResponseStorage, ResponseStorage,
 };
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockReadGuard};
 use reqwest::Client;
 
 use crate::{
@@ -40,6 +40,17 @@ use crate::{
 /// See [`AppContext::set_worker_admission`].
 pub(crate) type WorkerAdmission = Arc<dyn Fn(&dyn Worker) -> Result<(), String> + Send + Sync>;
 
+/// [`AppContext::worker_admission`].
+pub(crate) struct WorkerAdmissionGuard<'a>(RwLockReadGuard<'a, Option<WorkerAdmission>>);
+
+impl WorkerAdmissionGuard<'_> {
+    /// Whether the router can serve `worker`: any worker before a router set
+    /// its check.
+    pub(crate) fn admit(&self, worker: &dyn Worker) -> Result<(), String> {
+        self.0.as_ref().map_or(Ok(()), |admit| admit(worker))
+    }
+}
+
 /// Error type for AppContext builder
 #[derive(Debug)]
 pub struct AppContextBuildError(&'static str);
@@ -70,7 +81,8 @@ pub struct AppContext {
     pub(crate) model_profiles: Arc<ModelProfiles>,
     /// The router's check of a worker it can serve, set when the router is
     /// built (`GrpcPDRouter::new`, which checks the workers registered by
-    /// then): registration refuses a later worker it rejects.
+    /// then): registration refuses a later worker it rejects. Registration
+    /// holds it while it checks and inserts its workers.
     worker_admission: Arc<RwLock<Option<WorkerAdmission>>>,
     /// `router_config`'s tokenization byte limits.
     pub(crate) tokenize_limits: TokenizeLimits,
@@ -155,17 +167,24 @@ impl AppContext {
     }
 
     /// From now on, registration refuses a worker `admit` rejects, with its
-    /// reason.
+    /// reason. It waits for a registration between its check and its insert
+    /// ([`Self::worker_admission`]): once it returns, a worker registered
+    /// beside it is either in the registry or checked by `admit`.
     pub(crate) fn set_worker_admission(&self, admit: WorkerAdmission) {
         *self.worker_admission.write() = Some(admit);
     }
 
+    /// The check in force ([`Self::set_worker_admission`]), which no router
+    /// can replace until the guard drops: registration checks and inserts its
+    /// workers under it.
+    pub(crate) fn worker_admission(&self) -> WorkerAdmissionGuard<'_> {
+        WorkerAdmissionGuard(self.worker_admission.read())
+    }
+
     /// Whether the router can serve `worker` ([`Self::set_worker_admission`]).
+    #[cfg(test)]
     pub(crate) fn admit_worker(&self, worker: &dyn Worker) -> Result<(), String> {
-        match self.worker_admission.read().as_ref() {
-            Some(admit) => admit(worker),
-            None => Ok(()),
-        }
+        self.worker_admission().admit(worker)
     }
 
     /// `model`'s profile, if its first worker advertised one.

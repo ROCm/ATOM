@@ -316,14 +316,18 @@ starts, over either transport:
   gRPC neither did one that refused it before admitting it (its own
   `InvalidArgument`, e.g. sampling parameters vLLM rejects, or `Unavailable`,
   vLLM's admission control): nothing will pull its prefill's KV, so that
-  prefill is aborted at once, whatever the policy. (A vLLM HTTP server that
+  prefill, if it still runs, is aborted at once, whatever the policy. A prefill
+  that already finished keeps its KV blocks until vLLM's Mooncake abort timeout
+  frees them: a finished request cannot be aborted. (A vLLM HTTP server that
   refuses a decode tells the prefill itself; over gRPC this needs
   smg-grpc-servicer 0.15.0 or later, see below.) A prefill whose decode request
   could not be built, or whose decode gRPC client could not be had, is not
   sent.
 - `ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS` (off by default) fails a streamed
   request whose decode has sent nothing that long after its prefill finished,
-  and aborts decode; a non-streamed decode answers only with its whole reply,
+  and aborts decode: one deadline from the prefill's success to decode's first
+  body bytes, its response headers included (a 504 before any headers, an error
+  event after them). A non-streamed decode answers only with its whole reply,
   so it is not limited.
 - The variables are in `docs/environment_variables.md`.
 
@@ -446,7 +450,9 @@ decode engine fails on a request it never admitted.
 
 - The router reads each prefill's DP ranks and engine ids from its Mooncake
   bootstrap `/query` (host of the worker URL, the given bootstrap port, default
-  8998) at startup, as in HTTP mode, and sends both legs at once: prefill
+  8998) at startup, as in HTTP mode, so the prefills are the ones registered by
+  then: a prefill registered later (`POST /workers`) is refused, while a later
+  decode is taken. It sends both legs at once: prefill
   `{do_remote_decode, transfer_id}`, one token, not streamed, length-capped;
   decode `{do_remote_prefill, remote_bootstrap_addr, remote_engine_id, transfer_id}`.
 - The prefill leg runs in a task of its own that reads its reply as it comes,
@@ -459,8 +465,8 @@ decode engine fails on a request it never admitted.
   stream and 512 MiB connection windows, which size h2's small-DATA-frame
   budget), and each vLLM worker gets `ATOMESH_VLLM_GRPC_CONNECTIONS` (default
   4) connections, used in turn.
-- The policy's KV wait limit counts until decode answers (a vLLM servicer
-  sends its response headers with its first message).
+- The policy's KV wait limit counts from the prefill's success until decode
+  answers (a vLLM servicer sends its response headers with its first message).
 - The environment variables are in `docs/environment_variables.md`.
 - Each prefill DP rank must be its own server (external load balancing):
   addressing a rank through `data_parallel_rank` is not yet validated with
@@ -471,7 +477,12 @@ decode engine fails on a request it never admitted.
   runs one frontend process per server, so at high concurrency one frontend for
   many decode ranks admits requests late; one server per decode rank avoids that.
 - A request for several completions (`n` > 1) is refused with a 400: decode's
-  output is read as one choice.
+  output is read as one choice (so is a single vLLM gRPC worker's, which
+  refuses it too).
+- Neither leg carries media, a sampling seed or a log-probability request: a
+  request with image, video, audio or embedding input (`unsupported_media`), a
+  `seed` or `sampling_seed` (`unsupported_seed`), or logprobs is refused with a
+  400 before either leg is sent.
 - `--backend vllm` is required for vLLM gRPC workers in P/D mode.
 - The vLLM protocol is `proto/smg/vllm_engine.proto` (smg-grpc-client 1.17.0's),
   compiled in-process; SGLang workers keep smg-grpc-client 1.0.0.

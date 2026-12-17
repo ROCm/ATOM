@@ -6,8 +6,9 @@
 //! async `connect()`, so the oracles below replicate the builder logic.
 //! The crate version is pinned in Cargo.toml; on a version bump, this file
 //! is the canary. The vLLM side is generated from `proto/smg/vllm_engine.proto`
-//! (smg-grpc-client 1.17.0's, a superset of 1.0.0's): the oracle leaves the
-//! fields 1.0.0 lacked unset, so the bytes are still 1.0.0's.
+//! (smg-grpc-client 1.17.0's, a superset of 1.0.0's), while its oracle builds
+//! with 1.0.0's own generated schema (`mesh_grpc::vllm_proto`): equal bytes
+//! show the vendored schema still writes what a 1.0.0 peer reads.
 
 use mesh::protocols::chat::ChatCompletionRequest;
 use mesh::protocols::common::StringOrArray;
@@ -226,10 +227,11 @@ mod oracle_sglang {
     }
 }
 
+/// smg-grpc-client 1.0.0's vLLM builder, over 1.0.0's generated schema.
 mod oracle_vllm {
     use mesh::protocols::chat::ChatCompletionRequest;
     use mesh::protocols::common::{ResponseFormat, StringOrArray, ToolChoice, ToolChoiceValue};
-    use mesh::routers::grpc::engine::vllm_engine::proto;
+    use mesh_grpc::vllm_proto as proto;
 
     pub fn build_generate_request_from_chat(
         request_id: String,
@@ -249,8 +251,6 @@ mod oracle_vllm {
             )),
             sampling_params: Some(sampling_params),
             stream: body.stream,
-            // Fields the 1.0.0 builder did not have stay unset on the wire.
-            ..Default::default()
         })
     }
 

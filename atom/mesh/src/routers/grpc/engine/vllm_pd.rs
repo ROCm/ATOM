@@ -34,13 +34,15 @@
 //!   - a decode the router could not connect to, or that refused the
 //!     request before admitting it (`InvalidArgument` or `Unavailable`, the
 //!     worker's own answer), never got the request,
-//!     so nothing will pull P's KV: prefill is aborted whatever the policy. A
-//!     decode client that cannot be had at all fails the pair before
-//!     prefill is sent.
+//!     so nothing will pull P's KV: a prefill still running is aborted
+//!     whatever the policy. One that already finished keeps its KV blocks
+//!     until vLLM's Mooncake abort timeout frees them (a finished request
+//!     cannot be aborted). A decode client that cannot be had at all fails the
+//!     pair before prefill is sent.
 //! - The policy's KV wait limit (`ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS`, off
 //!   by default): a streamed decode that has not answered that long after its
 //!   prefill finished is aborted and the request fails, rather than waiting
-//!   for KV indefinitely. A non-streamed decode answers only with its whole
+//!   for KV indefinitely. The deadline starts at the prefill's success. A non-streamed decode answers only with its whole
 //!   reply, so the limit does not apply to it (it would cut a long
 //!   generation, not a stalled KV transfer).
 
@@ -66,7 +68,10 @@ use crate::core::placement::backend::vllm::{
 };
 use crate::core::placement::backend::{BackendAdapter, RELEASED_PREFILL_DEADLINE};
 use crate::core::{Worker, WorkerLoadGuard};
+use crate::protocols::{chat::ChatCompletionRequest, generate::GenerateRequest};
+use crate::routers::comm::error;
 use crate::routers::prepare::generation_payload::GenerationPayload;
+use crate::routers::prepare::inference::ParsedInference;
 use crate::routers::token_handle::engine_error::EngineError;
 use crate::routers::token_handle::token_chunk::{FinishReason, TokenChunk};
 use crate::routers::token_handle::token_handle::{TokenHandle, TokenSource};
@@ -355,16 +360,64 @@ fn decode_never_admitted(status: &tonic::Status) -> bool {
 }
 
 /// Refuses, as the client's error (400), a request for several completions
-/// (`n` > 1): a pair's decode output is read as one choice, so the others
-/// would be mixed into it or lost. (`best_of` > 1 is refused before, on the
-/// gRPC `/v1/completions` path.)
-fn require_one_completion(payload: &GenerationPayload) -> Result<(), EngineError> {
+/// (`n` > 1) to vLLM over gRPC, a pair or one worker: its output stream is
+/// read as one choice (`ProtoStreamSource` gathers every chunk into the
+/// first `Complete`), so the others would be mixed into it or lost.
+/// (`best_of` > 1 is refused before, on the gRPC `/v1/completions` path.)
+pub(super) fn require_one_completion(payload: &GenerationPayload) -> Result<(), EngineError> {
     match payload.sampling.n {
         n if n > 1 => Err(EngineError::RequestBuildFailed(format!(
-            "vLLM P/D over gRPC serves one completion per request, not n = {n}"
+            "vLLM over gRPC serves one completion per request, not n = {n}"
         ))),
         _ => Ok(()),
     }
+}
+
+/// Refuses, as the client's error (400), a request for log probabilities:
+/// neither leg asks vLLM for them and the reply would carry none.
+fn require_no_logprobs(payload: &GenerationPayload) -> Result<(), EngineError> {
+    let logprob = &payload.logprob;
+    if logprob.return_logprob || logprob.top_logprobs_num > 0 {
+        return Err(EngineError::RequestBuildFailed(
+            "vLLM P/D over gRPC does not return log probabilities".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Why a vLLM Mooncake pair cannot serve the chat `chat`
+/// ([`refuse_unsent_inputs`]).
+pub(crate) fn refuse_chat(chat: &ChatCompletionRequest) -> Option<axum::response::Response> {
+    // OpenAI marks `seed` legacy; clients still send it.
+    #[allow(deprecated)]
+    let seed = chat.seed.is_some() || chat.sampling_seed.is_some();
+    refuse_unsent_inputs(ParsedInference::chat_carries_media(chat), seed)
+}
+
+/// Why a vLLM Mooncake pair cannot serve the `/generate` request `generate`
+/// (`/v1/completions` too, which arrives as one; [`refuse_unsent_inputs`]).
+pub(crate) fn refuse_generate(generate: &GenerateRequest) -> Option<axum::response::Response> {
+    let params = generate.sampling_params.as_ref();
+    let seed = params.and_then(|p| p.sampling_seed).is_some();
+    refuse_unsent_inputs(ParsedInference::generate_carries_media(generate), seed)
+}
+
+/// A request with media or a sampling seed is refused (400) before either leg
+/// is sent: neither leg carries them ([`to_vllm_prefill_leg`],
+/// [`to_vllm_decode_leg`]), so the pair would answer as if they were absent.
+fn refuse_unsent_inputs(media: bool, seed: bool) -> Option<axum::response::Response> {
+    if media {
+        return Some(error::bad_request(
+            "unsupported_media",
+            "vLLM P/D over gRPC sends its workers no image, video, audio or embedding input",
+        ));
+    }
+    seed.then(|| {
+        error::bad_request(
+            "unsupported_seed",
+            "vLLM P/D over gRPC does not forward a sampling seed",
+        )
+    })
 }
 
 /// Send a vLLM Mooncake P/D pair as `adapter`'s pair policy says (see the
@@ -377,6 +430,7 @@ pub(crate) async fn dispatch_vllm_mooncake(
     prefill_load: Option<WorkerLoadGuard>,
 ) -> Result<TokenHandle, EngineError> {
     require_one_completion(payload)?;
+    require_no_logprobs(payload)?;
     let policy = adapter.profile().push;
     let ctx = adapter
         .prepare_pair(prefill.as_ref(), decode.as_ref())
@@ -429,8 +483,9 @@ pub(crate) async fn dispatch_vllm_mooncake(
                 Err(status) => {
                     // A decode that never admitted the request will never pull
                     // P's KV: releasing P would only hold its blocks until
-                    // vLLM's abort timeout. P is aborted then, whatever the
-                    // policy.
+                    // vLLM's abort timeout. A P still running is aborted then,
+                    // whatever the policy; one that already finished keeps its
+                    // blocks until that timeout.
                     let unadmitted = decode_never_admitted(&status);
                     warn!(
                         request_id = %payload.request_id, decode = %decode.url(), %status,

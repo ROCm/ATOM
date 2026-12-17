@@ -6,7 +6,7 @@ pub mod payload_to_proto;
 pub mod proto_stream_wrapper;
 pub mod proto_to_chunk;
 pub mod vllm_engine;
-mod vllm_pd;
+pub(crate) mod vllm_pd;
 pub mod worker_client_cache;
 
 pub(crate) mod pd_stream_merge;
@@ -290,6 +290,12 @@ impl GrpcEngine {
         }
     }
 
+    /// Whether it sends vLLM Mooncake pairs, whose legs carry no media or
+    /// sampling seed (`vllm_pd::refuse_chat`, `vllm_pd::refuse_generate`).
+    pub(crate) fn sends_vllm_mooncake_pairs(&self) -> bool {
+        matches!(self.pairs, PairMode::VllmMooncake(_))
+    }
+
     /// Runs ATOM pairs through `pairs`, SGLang pairs through the dual dispatch.
     #[cfg(test)]
     pub(crate) fn with_atom_pairs(pairs: atom::pair::AtomPairs) -> Self {
@@ -426,6 +432,7 @@ impl GrpcEngine {
                 ProtoGenerateRequest::Sglang(Box::new(payload_to_proto::to_sglang_proto(payload)))
             }
             GrpcClient::Vllm(_) => {
+                vllm_pd::require_one_completion(payload)?;
                 ProtoGenerateRequest::Vllm(Box::new(payload_to_proto::to_vllm_proto(payload)))
             }
             GrpcClient::Atom(atom_client) => {
