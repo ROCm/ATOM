@@ -34,21 +34,22 @@ ARG BASE_IMAGE_ROCM10="ubuntu:24.04"
 #
 # Version policy: always an exact ROCM_SDK_VERSION, from whichever channel
 # ROCM_INDEX_URL names. The stable channel carries GA versions (10.0.0 is the
-# combination sglang validated); the nightly channel carries dated builds.
+# combination sglang validated); the rc channel carries release candidates; the
+# nightly channel carries dated builds.
 #
-# The ROCm 10 line pins a *nightly*, which is unusual and deliberate: the
-# device-memory queue signal work (rocm-systems #12988/#13424/#13507) is absent
-# from 10.2 GA -- verified down to the shipped libamdhip64.so -- so no GA
-# release carries it yet, and without it MI355X decode pays 8-12%. The pin is a
-# nightly at or above 10.3.0a20261115, the first build where the queue-signal
-# default is on (#15318, merged 2026-11-14); earlier builds have the code but
-# default it off.
-#
-# A pinned nightly expires: the channel keeps a rolling ~90 days (measured
-# 2026-11-19: 88 consecutive dated builds, oldest 10.1.0a20260823, nothing
-# older). Refresh the pin before it ages out -- docker/resolve_rocm_versions.py
-# reports the newest date carrying a complete, self-consistent set, which is
-# the date to pin. Drop all of this once the work ships in a GA release.
+# The ROCm 10 line pins a *release candidate*, 10.3.0rc0, which is unusual and
+# deliberate. It needs, and no GA release carries yet:
+#   - the device-memory queue signal work (rocm-systems #12988/#13424/#13507,
+#     default on since #15318): absent from 10.2 GA -- verified down to the
+#     shipped libamdhip64.so -- and without it MI355X decode pays 8-12%;
+#   - rocm-systems #15732: before it, HIP creates a queue on every visible GPU
+#     at init, and TP8 decode on MI355X runs 4-100x slower (nightlies up to
+#     10.3.0a20261120);
+#   - rocm-systems #16927: before it, a pageable H2D hipMemcpyAsync waits for
+#     the whole stream (nightlies up to 10.3.0a20261128).
+# 10.3.0rc0 (rocm-systems 9221159f) carries all three. Unlike a nightly, which
+# the channel drops after ~90 days, the rc channel still serves 10.1.0rc0 and
+# 10.2.0rc0. Move to 10.3 GA once it ships.
 #
 # Python 3.12 (Ubuntu 24.04 default): the wheel channel publishes cp312 for
 # the whole stack; torch 2.11+rocm10.0.0 is the version sglang validated.

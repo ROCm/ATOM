@@ -226,20 +226,21 @@ jobs:
               # It is no longer a line; pass that reference to
               # base_image_override to build on it one-off.
               #
-              # The pin is a nightly, deliberately: the device-memory queue
-              # signal work (rocm-systems #12988/#13424/#13507) is in no GA
-              # release yet -- 10.2 GA does not carry it -- and 10.3.0a20261118
-              # is a build where it is present and on by default. Everything is
-              # an exact version, so the build stays reproducible; refresh the
-              # pin with docker/resolve_rocm_versions.py before the channel's
-              # ~90-day retention ages it out.
+              # The pin is a release candidate, 10.3.0rc0, deliberately: the
+              # device-memory queue signal work (rocm-systems #12988/#13424/
+              # #13507) is in no GA release yet -- 10.2 GA does not carry it --
+              # and rc0 also carries #15732 (no queue on every visible GPU at
+              # init; without it TP8 decode on MI355X runs 4-100x slower) and
+              # #16927 (pageable H2D copies no longer wait for the whole stream).
+              # It is the ROCm build UFB's ATOM image ships. See the ROCm 10
+              # comment in docker/atom_release.dockerfile.
               BASE_IMAGE="rocm10-base"
-              EXTRA_BUILD_ARGS="--build-arg ROCM_INDEX_URL=https://nightly.repo.amd.com/rocm/whl-next/"
-              EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} --build-arg ROCM_SDK_VERSION=10.3.0a20261118"
+              EXTRA_BUILD_ARGS="--build-arg ROCM_INDEX_URL=https://rc.repo.amd.com/rocm/whl-next/"
+              EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} --build-arg ROCM_SDK_VERSION=10.3.0rc0"
               EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} --build-arg ROCM_TORCH_VERSION=2.14.0"
               EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} --build-arg ROCM_TORCHVISION_VERSION=0.29.0"
               EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} --build-arg ROCM_TORCHAUDIO_VERSION=2.11.0.3"
-              # Empty: the nightly triton commit drifts independently of torch,
+              # Empty: the SDK channel's triton commit drifts independently of torch,
               # so torch's own dependency is the only pin that cannot conflict.
               EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} --build-arg ROCM_TRITON_VERSION="
               # rocprofiler-register attaches on torch import and hard-gates the
@@ -254,7 +255,7 @@ jobs:
               # librccl.so.1 and rccl/rccl.h, and the image keeps those.
               EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} --build-arg BUILD_RCCL=0"
               # Triton is pinned to the build AITER is tuned against, not left
-              # to the SDK channel's nightly. AITER's gfx950 FF-A16W16-fused
+              # to the SDK channel's build. AITER's gfx950 FF-A16W16-fused
               # configs overflow LDS and fail with OutOfResources on a Triton
               # they were not tuned for (ROCm/aiter#8266 retunes them for this
               # build). The 1031 release went public on the release-1031 index
