@@ -1870,6 +1870,45 @@ def test_eplb_worker_cpu_group_created_with_timeout(monkeypatch):
             assert isinstance(worker_call["timeout"], timedelta)
             assert timedelta(0) < worker_call["timeout"] <= timedelta(seconds=60)
             assert mgr._eplb_worker_cpu_group is worker_call["group"]
+            assert mgr.monitor._load_cpu_group is mgr._eplb_main_cpu_group
+
+            # Verify ExpertLoadMonitor.all_reduce_counts reduces on the Gloo
+            # CPU group (never touching ep.device_group RCCL).
+            reduced_groups: list[Any] = []
+
+            def _fake_all_reduce(tensor, op=None, group=None):
+                assert tensor.device.type == "cpu"
+                assert tensor.dtype == torch.int64
+                reduced_groups.append(group)
+                tensor.mul_(2)
+
+            monkeypatch.setattr(torch.distributed, "all_reduce", _fake_all_reduce)
+            out = mgr.monitor.all_reduce_counts(
+                torch.tensor([[1, 2, 3, 4]], dtype=torch.int32)
+            )
+            assert reduced_groups == [mgr._eplb_main_cpu_group]
+            assert out.dtype == torch.int64
+            assert out.tolist() == [[2, 4, 6, 8]]
+
+            # Decode steps skip RECORD when neither decode_stats nor a pass
+            # observer (e.g. SwapPolicy) is active, while prefill, decode_stats,
+            # and pass_observer all keep recording enabled.
+            import atom.utils.forward_context as fc_mod
+
+            mgr.monitor.initialize(
+                num_layers=1, num_physical=4, device=torch.device("cpu")
+            )
+            fake_ctx = SimpleNamespace(context=SimpleNamespace(is_prefill=False))
+            monkeypatch.setattr(fc_mod, "get_forward_context", lambda: fake_ctx)
+            assert mgr.monitor.should_record_current_pass() is False
+            fake_ctx.context.is_prefill = True
+            assert mgr.monitor.should_record_current_pass() is True
+            fake_ctx.context.is_prefill = False
+            mgr.monitor.set_pass_observer(lambda *_a, **_kw: None)
+            assert mgr.monitor.should_record_current_pass() is True
+            mgr.monitor.set_pass_observer(None)
+            mgr.monitor.count_all_steps = True
+            assert mgr.monitor.should_record_current_pass() is True
         finally:
             mgr.close()
 

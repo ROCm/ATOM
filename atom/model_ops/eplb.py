@@ -1561,6 +1561,7 @@ class ExpertLoadMonitor:
         self._logged_first_record: bool = False
         self._logged_logical_without_metadata: bool = False
         self._load_group: Any | None = None
+        self._load_cpu_group: Any | None = None
         # ATOM_EPLB_DECODE_STATS: commit every real pass that ran tokens,
         # decode included, not only pure-prefill ones.
         self.count_all_steps: bool = bool(envs.ATOM_EPLB_DECODE_STATS)
@@ -1568,8 +1569,9 @@ class ExpertLoadMonitor:
         # statistics, `set_pass_observer`).
         self._pass_observer = None
 
-    def set_load_group(self, group: Any) -> None:
+    def set_load_group(self, group: Any, *, cpu_group: Any | None = None) -> None:
         self._load_group = group
+        self._load_cpu_group = cpu_group
 
     def set_pass_observer(self, observer) -> None:
         """``observer(counts, prefill_tokens=, decode_tokens=)`` sees each
@@ -1650,9 +1652,31 @@ class ExpertLoadMonitor:
             f"capacity=({self._num_layers}, {self._num_physical})."
         )
 
-    def on_forward_start(self) -> None:
+    def should_record_current_pass(self) -> bool:
+        """Return True iff the current forward pass's expert counts are needed.
+
+        When neither ``ATOM_EPLB_DECODE_STATS`` (``count_all_steps``) nor a
+        ``_pass_observer`` (e.g. ``SwapPolicy``) is active, ``on_forward_end``
+        discards decode counts anyway — so skipping ``RECORD`` on decode
+        avoids 20 per-layer ``tl.histogram`` + ``tl.atomic_add`` kernels per
+        decode step (and bakes ``RECORD=False`` into decode CUDA graphs).
+        """
         if not self.enabled or self._cur_pass_count is None:
+            return False
+        if self.count_all_steps or self._pass_observer is not None:
+            return True
+        with suppress(Exception):
+            from atom.utils.forward_context import get_forward_context
+
+            ctx = get_forward_context().context
+            if ctx is not None and hasattr(ctx, "is_prefill"):
+                return bool(ctx.is_prefill)
+        return True
+
+    def on_forward_start(self) -> None:
+        if not self.should_record_current_pass():
             return
+        assert self._cur_pass_count is not None
         self._cur_pass_count.zero_()
 
     def reset(self) -> None:
@@ -1762,6 +1786,18 @@ class ExpertLoadMonitor:
             # load as int32 for the same reason). The previous path routed the
             # counts through aiter's float custom all-reduce + round, which relied
             # on FP determinism to stay bit-identical across ranks.
+            if self._load_cpu_group is not None:
+                # Non-RCCL EPLB communicators reduce the small [layers, physical]
+                # int64 load table over their eager Gloo CPU group so serving
+                # never touches RCCL or triggers a lazy ncclCommInitRank stall
+                # on the first rebalance gate.
+                global_load_cpu = local.to(device="cpu", dtype=torch.int64)
+                torch.distributed.all_reduce(
+                    global_load_cpu,
+                    op=torch.distributed.ReduceOp.SUM,
+                    group=self._load_cpu_group,
+                )
+                return global_load_cpu.to(device=local.device)
             device_group = getattr(group, "device_group", None)
             if device_group is not None:
                 global_load = local.to(torch.int64)
@@ -2192,6 +2228,7 @@ class EPLBManager:
                 self._eplb_main_cpu_group = torch.distributed.new_group(
                     ranks=ep_global_ranks, backend="gloo"
                 )
+                self.monitor.set_load_group(ep, cpu_group=self._eplb_main_cpu_group)
                 self._migration_group = None
             # If the DP group is exactly the migration group, the DP sync's
             # any_rank_has_prefill already spans it -> reuse it (free). Otherwise
@@ -3091,13 +3128,13 @@ class EPLBManager:
         """
 
         assert self.live_metadata is not None
-        # Verify slot-ownership invariance once per rebalance instead of inside
-        # each per-layer commit_layer() call (which would trigger a D2H
-        # torch.equal sync and drain the main compute stream after every layer).
-        self.live_metadata.assert_expert_map_unchanged(new_meta, layer_ids)
         _rc = self._rebalance_count
         _ep_rank = self.live_metadata.ep_rank
         if self._async_worker is not None and self._communicator is not None:
+            # Verify slot-ownership invariance once per async rebalance instead
+            # of inside each per-layer commit_layer() call (which passes
+            # check_expert_map=False to avoid a D2H torch.equal sync per layer).
+            self.live_metadata.assert_expert_map_unchanged(new_meta, layer_ids)
             logger.info(
                 "EPLB async rebalance #%d ep_rank=%d: rearrange=%.1fms; "
                 "submitting %d layers to %s background worker",
@@ -3738,7 +3775,9 @@ if _EPLB_HAS_TRITON:
             bin_idx = tl.where(in_range, phys, num_physical).to(tl.int32)
             hist = tl.histogram(bin_idx, NUM_BINS)
             bins = tl.arange(0, NUM_BINS)
-            tl.atomic_add(load_ptr + bins, hist, mask=bins < num_physical)
+            tl.atomic_add(
+                load_ptr + bins, hist, mask=(bins < num_physical) & (hist > 0)
+            )
 
 
 def eplb_map_and_record_fused(
@@ -3831,7 +3870,8 @@ def eplb_route_tables(layer: Any, device: torch.device) -> EplbRouteTables | Non
         monitor = get_expert_load_monitor(
             enabled=True, window_size=atom_cfg.eplb_config.load_window_size
         )
-        load = monitor.pass_count_buffer(layer_id, num_physical)
+        if monitor.should_record_current_pass():
+            load = monitor.pass_count_buffer(layer_id, num_physical)
     return EplbRouteTables(
         dispatch=dispatch,
         l2p=l2p,

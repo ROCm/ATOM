@@ -1071,7 +1071,7 @@ def _get_cco_p2p_copy_kernel() -> Any:
     ):
         pid = tl.program_id(0)
         num_pids = tl.num_programs(0)
-        offs = tl.arange(0, BLOCK_ELEMS).to(tl.int64)
+        offs = tl.max_contiguous(tl.arange(0, BLOCK_ELEMS), BLOCK_ELEMS).to(tl.int64)
 
         for op_idx in range(num_ops):
             src_addr = tl.load(src_ptrs_ptr + op_idx).to(tl.int64)
@@ -1089,8 +1089,12 @@ def _get_cco_p2p_copy_kernel() -> Any:
                 while chunk < num_chunks:
                     idx = chunk * BLOCK_ELEMS + offs
                     mask = idx < n_u64
-                    val = tl.load(src_u64 + idx, mask=mask)
-                    tl.store(dst_u64 + idx, val, mask=mask)
+                    val = tl.load(
+                        src_u64 + idx, mask=mask, eviction_policy="evict_first"
+                    )
+                    tl.store(
+                        dst_u64 + idx, val, mask=mask, eviction_policy="evict_first"
+                    )
                     chunk += num_pids
 
                 tail_start = n_u64 << 3
@@ -1103,8 +1107,12 @@ def _get_cco_p2p_copy_kernel() -> Any:
                         tl.pointer_type(tl.uint8), bitcast=True
                     )
                     tmask = offs < tail_bytes
-                    tval = tl.load(src_u8 + offs, mask=tmask)
-                    tl.store(dst_u8 + offs, tval, mask=tmask)
+                    tval = tl.load(
+                        src_u8 + offs, mask=tmask, eviction_policy="evict_first"
+                    )
+                    tl.store(
+                        dst_u8 + offs, tval, mask=tmask, eviction_policy="evict_first"
+                    )
             else:
                 num_chunks = tl.cdiv(nbytes, BLOCK_ELEMS)
                 src_u8 = src_addr.to(tl.pointer_type(tl.uint8), bitcast=True)
@@ -1113,8 +1121,12 @@ def _get_cco_p2p_copy_kernel() -> Any:
                 while chunk < num_chunks:
                     idx = chunk * BLOCK_ELEMS + offs
                     mask = idx < nbytes
-                    val = tl.load(src_u8 + idx, mask=mask)
-                    tl.store(dst_u8 + idx, val, mask=mask)
+                    val = tl.load(
+                        src_u8 + idx, mask=mask, eviction_policy="evict_first"
+                    )
+                    tl.store(
+                        dst_u8 + idx, val, mask=mask, eviction_policy="evict_first"
+                    )
                     chunk += num_pids
 
     _CCO_P2P_KERNEL = _batched_p2p_copy_kernel
