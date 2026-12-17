@@ -258,7 +258,7 @@ def test_the_persistent_block_has_an_off_switch(monkeypatch, m, flag):
         m.dspark.MarkovPersistent, "build", staticmethod(lambda *a: built)
     )
     model = _model(m)
-    model.max_num_seqs = 4
+    model.max_num_seqs, model._dp_size = 4, 1
     monkeypatch.setattr(model, "_sharded_markov_sample", lambda: True)
     model._alloc_markov_block(T, "cpu")
     assert model._mk_persistent is (built if flag else None)
