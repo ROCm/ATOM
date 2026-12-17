@@ -872,3 +872,37 @@ def test_native_transfers_are_submitted_and_polled_on_the_step_thread():
     instance.get_finished()
     assert query and all(query)
     assert threading.active_count() == threads
+
+
+@pytest.mark.parametrize("loading", [False, True])
+def test_a_finished_native_transfer_keeps_its_future_with_the_switch(
+    monkeypatch, loading
+):
+    """ATOM_OFFLOAD_ASYNC_PREFILL_SAVE: the report is the same; the future,
+    which holds the server's imported event, waits for `_drop_held`."""
+    from atom.kv_transfer.offload.mp import worker as mp_worker
+
+    monkeypatch.setattr(mp_worker.envs, "ATOM_OFFLOAD_ASYNC_PREFILL_SAVE", True)
+    monkeypatch.setattr(
+        mp_worker.torch.cuda, "current_stream", lambda: SimpleNamespace(query=bool)
+    )
+    instance = _make_worker()
+    req = request(loading=loading)
+    if loading:
+        req.native_state = replace(
+            req.native_state, kv_only=True, unit_ids=(), destination_slot=None
+        )
+        instance._native_layout = _make_worker(images=False)._native_layout
+        instance._submit_load(req, object())
+    else:
+        instance._submit_save(req, object())
+    instance.future.ready = True
+    output = instance.get_finished()
+    if loading:
+        assert output.finished_loading == {req.load_operation}
+    else:
+        assert (
+            ConnectorCompletion(NATIVE_STATE_MP_STORE_CHANNEL, req.save_operation, True)
+            in output.connector_completions
+        )
+    assert list(instance._held) == [instance.future]

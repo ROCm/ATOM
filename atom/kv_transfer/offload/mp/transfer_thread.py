@@ -100,9 +100,11 @@ class _ProducerFences:
         self._records[slot] += 1
         return event
 
-    def release_retired(self) -> None:
-        """Drop replaced events; pending transfers keep their own references."""
-        self._retired.clear()
+    def release_retired(self) -> list[Any]:
+        """Let go of replaced events and return them, for a caller that keeps
+        them longer; pending transfers keep their own references."""
+        retired, self._retired = self._retired, []
+        return retired
 
 
 class _TransferThread:
