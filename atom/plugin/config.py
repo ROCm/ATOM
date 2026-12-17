@@ -35,10 +35,10 @@ def get_sglang_server_args():
     return get_server_args()
 
 
-# SGLang load formats served by its DefaultModelLoader (model_loader/loader.py),
-# which hands the weights to model.load_weights and so reaches ATOM's loader.
-# The dummy, sharded_state, remote and remote_instance loaders bypass it, and
-# so does a loader class.
+# SGLang load formats served by its DefaultModelLoader (model_loader/loader.py:
+# get_model_loader's last line; load_weights_only calls model.load_weights), which
+# reaches ATOM's loader. The dummy, sharded_state, remote and remote_instance
+# loaders bypass it, and so does a loader class.
 SGLANG_ATOM_LOAD_FORMATS = (
     "auto",
     "pt",
@@ -49,27 +49,53 @@ SGLANG_ATOM_LOAD_FORMATS = (
 )
 
 
-def _sglang_load_format(server_args) -> Any:
+def _sglang_load_format() -> Any:
     """The load format SGLang's loader is chosen from: the in-effect
-    ``runtime_context.get_model().load_format`` (a remote-URL or runai model
-    path resolves it away from the raw ``auto``), else ``server_args``' raw
-    value on an SGLang without ``runtime_context``."""
+    ``runtime_context.get_model().load_format``. SGLang resolves a remote-URL
+    or runai model path (and a gguf or mistral checkpoint) away from the raw
+    ``server_args.load_format``, which stays ``auto``. ``None`` when it cannot
+    be read (an SGLang without ``runtime_context``, or one that has not
+    published its config yet): the raw value is then no evidence of what
+    loads."""
     try:
         from sglang.srt.runtime_context import get_model
 
-        load_format = get_model().load_format
-    except Exception:  # noqa: BLE001 - no runtime_context, or no model bag yet
-        load_format = None
-    return server_args.load_format if load_format is None else load_format
+        return get_model().load_format
+    except (ImportError, ValueError, AttributeError) as exc:
+        # No runtime_context (ImportError), config not published yet (ValueError)
+        # or no load_format leaf (AttributeError).
+        logger.debug("SGLang's in-effect load format is unreadable: %r", exc)
+        return None
 
 
-def _sglang_ple_host_table(load_format: Any, ple_offload_embedding: Any) -> bool:
+def _sglang_ple_host_table(ple_offload_embedding: Any, tp_size: int) -> bool:
     """Whether the Qwen3.8 PLE n-gram table may live on the host under SGLang:
-    the load format runs ATOM's loader (its process_weights_after_loading sets
-    the table's shard bases) and the operator passed --ple-offload-embedding
-    (None: not passed, which SGLang resolves to off on ROCm)."""
-    load_format = str(getattr(load_format, "value", load_format) or "").lower()
-    return load_format in SGLANG_ATOM_LOAD_FORMATS and bool(ple_offload_embedding)
+    the operator passed --ple-offload-embedding (None: not passed, which SGLang
+    resolves to off on ROCm), SGLang runs one tensor-parallel rank (the only
+    size validated) and its in-effect load format runs ATOM's loader (its
+    process_weights_after_loading sets the table's shard bases). A refusal of
+    an operator who asked logs its reason."""
+    if not ple_offload_embedding:
+        return False
+    if tp_size != 1:
+        logger.info(
+            "PLE n-gram table: ple_host_table off (--ple-offload-embedding is "
+            "validated at TP1 only, SGLang runs tp_size=%s)",
+            tp_size,
+        )
+        return False
+    raw = _sglang_load_format()
+    load_format = str(getattr(raw, "value", raw) or "").lower()
+    if load_format not in SGLANG_ATOM_LOAD_FORMATS:
+        logger.info(
+            "PLE n-gram table: ple_host_table off (SGLang's in-effect load "
+            "format is %r: it is unreadable or does not run ATOM's loader; "
+            "supported: %s)",
+            raw,
+            ", ".join(SGLANG_ATOM_LOAD_FORMATS),
+        )
+        return False
+    return True
 
 
 def _get_sglang_tbo_flags(enable_two_batch_overlap: bool) -> tuple[bool, bool]:
@@ -862,8 +888,8 @@ def _generate_atom_config_from_sglang_config(config: Any):
         sglang_dist_init_addr=sglang_dist_init_addr,
         sglang_port_args=sglang_port_args,
         ple_host_table=_sglang_ple_host_table(
-            _sglang_load_format(server_args),
             getattr(server_args, "ple_offload_embedding", None),
+            server_args.tp_size,
         ),
     )
 

@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""`PluginConfig.ple_host_table` under SGLang: the framework runs ATOM's loader
-(a load format that reaches `model.load_weights`) and the operator passed
-`--ple-offload-embedding`. CPU only: the decision is a pure function of the two.
+"""`PluginConfig.ple_host_table` under SGLang: the operator passed
+`--ple-offload-embedding`, SGLang runs one tensor-parallel rank and its in-effect
+load format reaches `model.load_weights` (ATOM's loader). CPU only: the decision
+is a pure function of the two flags and the load format `runtime_context` reads.
 """
 
 import sys
@@ -20,6 +21,18 @@ from atom.plugin.config import (
     _sglang_ple_host_table,
 )
 
+# Written out, not read from the implementation: each is a `LoadFormat` that
+# SGLang's DefaultModelLoader serves (loader.py, tag v0.5.22) and so calls
+# `model.load_weights` with.
+EXPECTED_LOAD_FORMATS = {
+    "auto",
+    "pt",
+    "safetensors",
+    "npcache",
+    "fastsafetensors",
+    "instanttensor",
+}
+
 
 class _LoadFormat(str, Enum):
     """Shaped like SGLang's `LoadFormat`: the string is the member's `.value`."""
@@ -35,25 +48,74 @@ class _LoaderClass:
     """A loader class as `load_format`, which SGLang builds the loader from."""
 
 
+@pytest.fixture
+def runtime_context(monkeypatch):
+    """A stub `sglang.srt.runtime_context` whose `get_model().load_format` is
+    `resolve(load_format)`; `resolve(error)` makes `get_model()` raise."""
+    state = {}
+
+    def get_model():
+        if isinstance(state["model"], Exception):
+            raise state["model"]
+        return state["model"]
+
+    module = types.ModuleType("sglang.srt.runtime_context")
+    module.get_model = get_model
+    for name, mod in (
+        ("sglang", types.ModuleType("sglang")),
+        ("sglang.srt", types.ModuleType("sglang.srt")),
+        ("sglang.srt.runtime_context", module),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    def resolve(load_format):
+        if isinstance(load_format, Exception):
+            state["model"] = load_format
+        else:
+            state["model"] = SimpleNamespace(load_format=load_format)
+
+    return resolve
+
+
 def test_the_field_is_off_by_default():
     assert PluginConfig().ple_host_table is False
 
 
-@pytest.mark.parametrize("load_format", list(SGLANG_ATOM_LOAD_FORMATS))
-def test_a_loader_atom_runs_with_offload_on_asks_for_the_host_table(load_format):
-    assert _sglang_ple_host_table(load_format, True) is True
-    assert _sglang_ple_host_table(load_format.upper(), True) is True
+def test_the_supported_load_formats_are_exactly_the_expected_six():
+    assert len(SGLANG_ATOM_LOAD_FORMATS) == len(EXPECTED_LOAD_FORMATS)
+    assert set(SGLANG_ATOM_LOAD_FORMATS) == EXPECTED_LOAD_FORMATS
+
+
+@pytest.mark.parametrize("load_format", sorted(EXPECTED_LOAD_FORMATS))
+def test_a_loader_atom_runs_with_offload_on_asks_for_the_host_table(
+    runtime_context, load_format
+):
+    runtime_context(load_format)
+    assert _sglang_ple_host_table(True, 1) is True
+    runtime_context(load_format.upper())
+    assert _sglang_ple_host_table(True, 1) is True
 
 
 @pytest.mark.parametrize("load_format", [_LoadFormat.AUTO, _LoadFormat.SAFETENSORS])
-def test_an_enum_load_format_is_read_by_its_value(load_format):
-    assert _sglang_ple_host_table(load_format, True) is True
+def test_an_enum_load_format_is_read_by_its_value(runtime_context, load_format):
+    runtime_context(load_format)
+    assert _sglang_ple_host_table(True, 1) is True
 
 
 @pytest.mark.parametrize("offload", [None, False])
-@pytest.mark.parametrize("load_format", ["auto", _LoadFormat.AUTO])
-def test_a_real_load_without_offload_does_not_ask(load_format, offload):
-    assert _sglang_ple_host_table(load_format, offload) is False
+def test_a_real_load_without_offload_does_not_ask(runtime_context, offload):
+    runtime_context("auto")
+    assert _sglang_ple_host_table(offload, 1) is False
+
+
+@pytest.mark.parametrize("tp_size", [2, 4, 8])
+def test_more_than_one_tp_rank_does_not_ask_and_says_why(
+    runtime_context, caplog, tp_size
+):
+    runtime_context("auto")
+    with caplog.at_level("INFO", logger="atom"):
+        assert _sglang_ple_host_table(True, tp_size) is False
+    assert f"tp_size={tp_size}" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -73,50 +135,34 @@ def test_a_real_load_without_offload_does_not_ask(load_format, offload):
         _LoaderClass,
     ],
 )
-def test_a_load_that_may_skip_load_weights_does_not_ask_with_offload_on(load_format):
-    assert _sglang_ple_host_table(load_format, True) is False
-
-
-@pytest.fixture
-def runtime_context(monkeypatch):
-    """A stub `sglang.srt.runtime_context` whose `get_model()` is `resolve(model)`'s
-    result; `resolve(error)` makes it raise."""
-    state = {}
-
-    def get_model():
-        if isinstance(state["model"], Exception):
-            raise state["model"]
-        return state["model"]
-
-    module = types.ModuleType("sglang.srt.runtime_context")
-    module.get_model = get_model
-    for name, mod in (
-        ("sglang", types.ModuleType("sglang")),
-        ("sglang.srt", types.ModuleType("sglang.srt")),
-        ("sglang.srt.runtime_context", module),
-    ):
-        monkeypatch.setitem(sys.modules, name, mod)
-
-    def resolve(model):
-        state["model"] = model
-
-    return resolve
-
-
-def test_the_resolved_load_format_wins_over_the_raw_one(runtime_context):
-    runtime_context(SimpleNamespace(load_format="remote"))
-    args = SimpleNamespace(load_format="auto")
-    assert _sglang_load_format(args) == "remote"
-
-
-@pytest.mark.parametrize("model", [SimpleNamespace(load_format=None), RuntimeError()])
-def test_the_raw_load_format_is_the_fallback(runtime_context, model):
-    runtime_context(model)
-    assert _sglang_load_format(SimpleNamespace(load_format="auto")) == "auto"
-
-
-def test_an_sglang_without_runtime_context_falls_back_to_the_raw_load_format(
-    monkeypatch,
+def test_a_load_that_may_skip_load_weights_does_not_ask_with_offload_on(
+    runtime_context, caplog, load_format
 ):
+    runtime_context(load_format)
+    with caplog.at_level("INFO", logger="atom"):
+        assert _sglang_ple_host_table(True, 1) is False
+    assert "load format" in caplog.text
+
+
+def test_without_offload_the_load_format_is_not_read(runtime_context):
+    runtime_context(RuntimeError())
+    assert _sglang_ple_host_table(None, 1) is False
+
+
+def test_the_in_effect_load_format_is_the_one_read(runtime_context):
+    runtime_context("remote")
+    assert _sglang_load_format() == "remote"
+
+
+def test_an_unreadable_load_format_keeps_the_table_off(runtime_context, caplog):
+    runtime_context(ValueError("config namespace 'model' not published"))
+    assert _sglang_load_format() is None
+    with caplog.at_level("INFO", logger="atom"):
+        assert _sglang_ple_host_table(True, 1) is False
+    assert "unreadable" in caplog.text
+
+
+def test_an_sglang_without_runtime_context_keeps_the_table_off(monkeypatch):
     monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", None)
-    assert _sglang_load_format(SimpleNamespace(load_format="auto")) == "auto"
+    assert _sglang_load_format() is None
+    assert _sglang_ple_host_table(True, 1) is False
