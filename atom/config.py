@@ -2685,9 +2685,14 @@ class Config:
     # This is a public runner option so callers do not need to patch AITER
     # internals when a platform cannot provide HIP IPC handles.
     disable_custom_all_reduce: bool = False
+    # Serve the RL control routes (pause, refit, resume) on the RLHF runner.
+    enable_rl: bool = False
+    # The version of the loaded weights; a committed update may name another.
+    weight_version: str = "default"
     # The runners take weight syncs and say which they cannot
     # (`get_worker_capabilities`), as RLHFModelRunner does: EngineCore asks
-    # them once, at startup. Set by AsyncLLMEngine.
+    # them once, at startup. Set by AsyncLLMEngine, and by --enable-rl when it
+    # selects RLHFModelRunner.
     weight_sync_runner: bool = False
     # EPLB master switch + sub-config
     eplb_enable: bool = False
@@ -3045,6 +3050,23 @@ class Config:
                 "rank; pass --enable-dp-attention with -tp > 1"
             )
 
+    def _select_runner(self) -> None:
+        """The runner a mode needs, unless the user set ``runner_qualname``.
+
+        RapidServe (intra-GPU prefill/decode disagg) needs its own runner in
+        both the prefill and decode processes; the RL routes update weights in
+        place, which only the RLHF runner can.
+        """
+        if self.runner_qualname != "atom.model_engine.model_runner.ModelRunner":
+            return
+        if self.enable_rapidserve:
+            self.runner_qualname = (
+                "atom.model_engine.model_runner.RapidServeModelRunner"
+            )
+        elif self.enable_rl:
+            self.runner_qualname = "atom.rollout.model_runner_ext.RLHFModelRunner"
+            self.weight_sync_runner = True
+
     def _resolve_dcp_comm_backend(self) -> None:
         """``dcp.comm_backend="auto"``: the mailbox combine where it has been
         validated (gfx950, DCP > 1, no decode TBO, not plugin mode), else
@@ -3161,16 +3183,7 @@ class Config:
                 "forced-acceptance runs."
             )
 
-        # RapidServe (intra-GPU prefill/decode disagg) needs a specialized
-        # runner in both the prefill and decode processes. Select it unless the
-        # user explicitly overrode runner_qualname.
-        if (
-            self.enable_rapidserve
-            and self.runner_qualname == "atom.model_engine.model_runner.ModelRunner"
-        ):
-            self.runner_qualname = (
-                "atom.model_engine.model_runner.RapidServeModelRunner"
-            )
+        self._select_runner()
 
         assert 1 <= self.tensor_parallel_size <= 8
         self._check_multinode_tp()
