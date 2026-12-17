@@ -362,6 +362,12 @@ class StateOffloadIndex:
         self.pending_loads.pop(req_id, None)
 
     # ------------------------------ retention ------------------------------ #
+    def on_restore(self, h: int) -> None:
+        """A request resumed from HBM image `h`. Passed on to the tier's
+        retention policy, if it has one."""
+        if self.retention is not None:
+            self.retention.restored(self, int(h))
+
     def on_release(self, req_id, resumed: int, stored, is_shared) -> None:
         """`req_id`'s blocks are released: `resumed` is the HBM image it
         resumed from (-1 for none), `stored` the images it left in HBM, and

@@ -94,17 +94,17 @@ class SupersededImages:
     successor is fresh in the Store: its store or a load of it landed within
     the index's verified window (touch verdicts are not evidence: an
     unanswered touch reads as present). Until then H stays the fallback, so a
-    resume always has one of the two. An image restored or loaded by more
-    than one request -- HBM restores (`is_shared`) and Store loads counted
-    together -- is a shared prefix and stays; that is checked again when a
+    resume always has one of the two. An image more than one request resumed
+    from -- HBM restores (`restored`) and Store loads (`load_landed`) counted
+    together, as they happen -- is a shared prefix and stays; that is checked again when a
     deferred retirement comes due. An image stored again is live again: its
     unsent removal and any pending retirement of it are dropped.
     """
 
     def __init__(self) -> None:
         self._resumed_from: OrderedDict = OrderedDict()
-        # image -> Store loads that landed for it, toward sharing.
-        self._loads: OrderedDict[int, int] = OrderedDict()
+        # image -> requests that resumed from it (HBM restores + Store loads).
+        self._uses: OrderedDict[int, int] = OrderedDict()
         # superseded image -> (successors any of which retires it, is_shared)
         self._waiting: OrderedDict[int, tuple[set[int], Callable]] = OrderedDict()
         self._by_successor: dict[int, set[int]] = {}
@@ -121,10 +121,11 @@ class SupersededImages:
         # A load that settles after its request was released is never taken.
         while len(self._resumed_from) > _RETENTION_CAP:
             self._resumed_from.popitem(last=False)
-        self._loads[h] = self._loads.pop(h, 0) + 1
-        while len(self._loads) > _RETENTION_CAP:
-            self._loads.popitem(last=False)
+        self._count_use(h)
         self._resident(index, h)
+
+    def restored(self, index, h: int) -> None:
+        self._count_use(h)
 
     def stored(self, index, h: int) -> None:
         # Stored again: live, whatever was planned for it.
@@ -157,9 +158,16 @@ class SupersededImages:
         return removes
 
     # -- internals ---------------------------------------------------------
+    def _count_use(self, h: int) -> None:
+        self._uses[h] = self._uses.pop(h, 0) + 1
+        while len(self._uses) > _RETENTION_CAP:
+            self._uses.popitem(last=False)
+
     def _shared(self, h: int, is_shared) -> bool:
-        """HBM restores and Store loads of `h` together, more than one."""
-        return is_shared(h) or self._loads.get(h, 0) > 1
+        """More than one request resumed from `h`: the HBM restores and
+        Store loads this policy counted, or HBM's own record while it holds
+        the image."""
+        return self._uses.get(h, 0) > 1 or is_shared(h)
 
     def _is_fresh(self, index, h: int) -> bool:
         # Still indexed too: a failed load or a negative touch since the

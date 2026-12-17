@@ -82,7 +82,10 @@ class InlineExecutor:
     def submit(self, fn, *args):
         self.submitted += 1
         future = Future()
-        future.set_result(fn(*args))
+        try:
+            future.set_result(fn(*args))
+        except RuntimeError as exc:  # as a worker thread would
+            future.set_exception(exc)
         return future
 
     def shutdown(self):
@@ -397,6 +400,56 @@ def test_on_a_removal_failure_is_logged_and_ignored(
     assert lookup.orphan_remove_failed == 4
     assert lookup.orphan_removed == 3  # pool 1's went
     assert len(pool0.objects) == 6
+
+
+def test_off_logs_no_orphan_line(monkeypatch, clock, caplog):
+    lookup = _lookup(monkeypatch, on=False)
+    _hole_at_2(lookup)
+    with caplog.at_level(logging.INFO, logger="atom"):
+        for _ in range(3):
+            lookup.lookup(_seq(48))
+            clock.now += scheduler_mod._LOOKUP_STATS_INTERVAL_S
+    assert "[OFFLOAD-LOOKUP-STATS] lookups=" in caplog.text
+    assert "orphan_removed=" not in caplog.text
+
+
+def test_on_leases_and_reports_state_images(monkeypatch, clock):
+    from atom.kv_transfer.offload.mooncake_store import state_tier
+
+    lookup = _lookup(monkeypatch, on=True)
+    _store(lookup, 0, 0, range(6))
+    _store(lookup, 1, 1, range(6))
+    probe = state_tier.StoreImageProbe(NAMESPACE, 2, [0, 1], "layout", 4, CHUNK)
+    lookup.image_probe = probe
+    seq = _seq(48)
+    seq.num_tokens, seq.cache_seed = 48, -1
+    hashes, image_keys = probe.keys(seq)
+    both, one = hashes[0], hashes[1]
+    held = image_keys[:2] + image_keys[2:3]  # `one` lacks holder 1's part
+    lookup._pools[0].client.objects.update(held)
+    assert lookup.lookup(seq, "L") == 6 * CHUNK
+    assert lookup.take_found_images("L") == [both]
+    assert one not in lookup.take_found_images("L")
+    # The probe pass leaves the images out; the lease pass asks every one.
+    client = lookup._pools[0].client
+    assert not set(image_keys) & set(client.asked("probe")[-1])
+    assert client.asked("exists")[-1][-len(image_keys) :] == image_keys
+
+
+def test_on_a_pool_whose_probe_raises_removes_nothing(monkeypatch, clock):
+    lookup = _lookup(monkeypatch, on=True)
+    _hole_at_2(lookup)
+
+    def raise_(asked):
+        raise RuntimeError("master down")
+
+    lookup._pools[1].client.probe = raise_
+    for _ in range(2):
+        lookup.lookup(_seq(48))
+        clock.now += scheduler_mod._COEVICT_HOLE_GRACE_S
+        for pool in lookup._pools:
+            pool.paused_until = 0.0
+    assert all(p.client.asked("remove") == [] for p in lookup._pools)
 
 
 def test_on_counts_are_logged_with_the_lookup_stats(monkeypatch, clock, caplog):

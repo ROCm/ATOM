@@ -2095,9 +2095,15 @@ class BlockManager:
             return True
         if self.paged_state_checkpoints is not None:
             if self.paged_state_checkpoints.begin_restore(hit_hash, seq):
+                self._note_hbm_restore(hit_hash)
                 return True
             return self._request_state_load(seq, hit_hash)
         return self._request_state_load(seq, hit_hash)
+
+    def _note_hbm_restore(self, h: int) -> None:
+        """Tell the state tier index a request resumed from HBM image `h`."""
+        if self.state_offload is not None:
+            self.state_offload.on_restore(h)
 
     def allocate(self, seq: Sequence, num_cached_blocks: int = 0) -> bool:
         """Allocate blocks for `seq`. `num_cached_blocks` is the hit count
@@ -2407,6 +2413,7 @@ class BlockManager:
                 # Queued for the next batch, which gathers the image out of its
                 # PAGE units into the committed slot. What the caller holds is
                 # what it asked for.
+                self._note_hbm_restore(hit_hash)
                 return True
             # HBM does not have it. That used to be an invariant violation and
             # this used to raise -- `can_allocate` had shrunk the hit to a

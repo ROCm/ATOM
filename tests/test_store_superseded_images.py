@@ -115,6 +115,18 @@ def test_an_image_two_requests_loaded_from_the_store_is_shared():
     assert index.could_serve(4) and policy.take_removes() == []
 
 
+def test_an_hbm_restore_and_a_store_load_together_make_an_image_shared():
+    index, policy = _index(verified_for_s=None)
+    index.note_stored(4)
+    index.on_restore(4)  # request A resumes 4 from HBM; HBM then evicts it
+    assert index.request_load("rB", 4)  # request B loads 4 from the Store
+    index.complete_load("rB")
+    # HBM's own record is gone (is_shared answers False): the counts decide.
+    index.on_release("rA", 4, (9,), _shared())
+    index.note_stored(9)
+    assert index.could_serve(4) and policy.take_removes() == []
+
+
 def test_two_predecessors_of_one_successor_are_both_retired():
     index, policy = _index(verified_for_s=None)
     index.note_stored(4)

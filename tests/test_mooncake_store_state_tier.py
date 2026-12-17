@@ -1370,3 +1370,36 @@ def test_a_retired_image_found_by_a_lookup_is_not_adopted(
         assert not index.could_serve(chain[7])
     finally:
         scheduler.close()
+
+
+def test_images_a_lookup_finds_are_no_store_events_for_retention(
+    cluster, k3_worker, monkeypatch
+):
+    monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "1")
+    scheduler = store_k3.MooncakeStoreStateScheduler(
+        _k3_config(offload_min_load_tokens=0)
+    )
+    try:
+        index = _bind_state(scheduler)
+        policy = index.retention
+        worker, _backend, _store = k3_worker(namespace=scheduler._namespace)
+        codec = worker._state_tier.codec
+        seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+        kv = keys.chunk_keys(
+            scheduler._namespace, 0, 1, prompt_chunk_hashes(seq, CHUNK), 0, 5
+        )
+        cluster.objects.setdefault(MASTER, {}).update(dict.fromkeys(kv, b"kv"))
+        chain = chained_block_hashes(seq.token_ids, BLOCK, 0, 8, -1)
+        old, new = chain[5], chain[7]
+        index.note_stored(old)
+        index.on_release("r1", old, (new,), lambda h: False)  # old waits on new
+        # Another server stored both images; this engine's lookup finds them.
+        assert codec.put(old, [0, 1]) and codec.put(new, [2, 3])
+        _completed_match(scheduler, seq)
+        assert index.could_serve(new)  # adopted for voting
+        # Neither finding new nor finding old is a store this engine saw land.
+        assert index.could_serve(old) and policy.take_removes() == []
+        index.note_stored(new)  # new's store lands here
+        assert not index.could_serve(old) and policy.take_removes() == [old]
+    finally:
+        scheduler.close()

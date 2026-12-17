@@ -1471,19 +1471,20 @@ class TestPagedCopyCheckpoint:
         bm.take_state_maintenance_ops()
         bm.complete_previous_state_batch()
 
+        index = StateOffloadIndex(verified_for_s=5.0)
+        policy = index.retention = SupersededImages()
+        index.note_stored(h1)
+        bm.state_offload = index
+
         second = stateful_seq(list(range(48)))
         bm.allocate(second, bm.can_allocate(second))
+        assert policy._uses == {h1: 1}  # the HBM restore was counted
         bm.take_state_maintenance_ops()
         bm.complete_previous_state_batch()
         bm.hash_blocks(second, bm.checkpoint_limit(second) - second.num_cached_tokens)
         h2 = boundary_hash(bm, second)
         bm.take_state_maintenance_ops()
         bm.complete_previous_state_batch()
-
-        index = StateOffloadIndex(verified_for_s=5.0)
-        policy = index.retention = SupersededImages()
-        index.note_stored(h1)
-        bm.state_offload = index
         bm.deallocate(second)
         # h2 is in HBM only: h1 stays the tier's fallback.
         assert index.could_serve(h1) and policy.take_removes() == []
@@ -1587,6 +1588,9 @@ class TestPagedCopyCheckpoint:
             pass
 
         def on_release(self, req_id, resumed, stored, is_shared):
+            pass
+
+        def on_restore(self, h):
             pass
 
         def request_load(self, req_id, h):
@@ -5214,6 +5218,9 @@ class TestPagedAllocateAimsTheStateLegAtTheJointBoundary:
             pass
 
         def on_release(self, req_id, resumed, stored, is_shared):
+            pass
+
+        def on_restore(self, h):
             pass
 
         def request_load(self, req_id, h):
