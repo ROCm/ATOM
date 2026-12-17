@@ -5422,7 +5422,9 @@ class ModelRunner:
         (`compute_draft_kv`) after its replay -- the runner's own condition in
         `forward`, at whole-forward decode graphs -- so the capture warms it.
         Out of the graph its first call at a row count costs ~0.1-0.3 s (served
-        D: every first-seen batch size stalled every DP rank)."""
+        D: every first-seen batch size stalled every DP rank). Not for a drafter
+        whose write needs per-step state the capture does not stage
+        (`draft_kv_warmable`: the K3.1 window ring's write plan)."""
         drafter = getattr(self, "drafter", None)
         pp_group = get_pp_group()
         return (
@@ -5430,6 +5432,7 @@ class ModelRunner:
             and not tr_hybrid
             and getattr(drafter, "_captures_aux", False)
             and not drafter.draft_kv_duplicates_propose
+            and getattr(drafter, "draft_kv_warmable", True)
             and not self.tokenID_processor.is_pd_producer
             and not (pp_group.world_size > 1 and not pp_group.is_last_rank)
         )

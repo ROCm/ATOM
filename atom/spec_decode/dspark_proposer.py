@@ -567,6 +567,14 @@ class DSparkProposer(Drafter):
             self._block_tables = self._window_state_block_tables
 
     @property
+    def draft_kv_warmable(self) -> bool:
+        """Not for the KDA-slot window ring: its context write takes the step's
+        staged write plan (`WindowRingPlanner.take`), which the capture's dummy
+        rows never stage, so a capture-time warm would raise -- and, with a
+        stale plan, write the rings and stamp their tags."""
+        return getattr(self, "_ring_kv", None) is None
+
+    @property
     def draft_tokens_per_seq(self) -> int:
         """The whole block, in one pass -- capped at the rolling window, where
         there is one, so the `[window ++ draft]` KV stays bounded.
