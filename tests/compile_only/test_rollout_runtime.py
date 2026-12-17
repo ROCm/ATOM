@@ -208,6 +208,33 @@ def test_updater_refuses_to_change_converted_scale():
     assert torch.equal(attention.wo_a.weight_scale, torch.ones(_G, 1))
 
 
+def test_a_graph_recaptured_before_a_checkpoint_sync_reads_its_scale():
+    attention = _attention(torch.ones(_G, 1))
+    runner = _Runner(attention)
+    runner._release_weights()
+    runner._resume_weights()
+
+    # Saved before the sync, as recapture does.
+    weight, exponent = attention._wo_a_w_fp8, attention._wo_a_w_scale
+    updated = torch.full((_G * _N, _K), 4.0).to(torch.float8_e4m3fn)
+    attention.wo_a.weight.copy_(updated)
+    attention.wo_a.weight_scale.fill_(2.0)
+    attention.finish_weight_sync()
+
+    expected_weight = updated.view(_G, _N, _K).view(torch.uint8)
+    torch.testing.assert_close(weight.view(torch.uint8), expected_weight)
+    expected = torch.full((_G, 1, 1), 128, dtype=torch.uint8)
+    torch.testing.assert_close(exponent, expected)
+
+
+def test_a_sync_into_a_weight_the_bmm_does_not_read_is_refused():
+    attention = _attention(torch.ones(_G, 1))
+    attention.wo_a.weight.data = torch.empty_like(attention.wo_a.weight.data)
+
+    with pytest.raises(RuntimeError, match="resume_weight_memory"):
+        attention.finish_weight_sync()
+
+
 def test_bf16_resume_bypasses_mxscale():
     attention = _attention(None)
     runner = _Runner(attention)
