@@ -44,6 +44,7 @@ from atom.quant_spec import (
 )
 from atom.utils import envs, get_hf_text_config
 from atom.utils.distributed.utils import stateless_init_torch_distributed_process_group
+from atom.utils.rocprofiler import enable_rocprofiler_for_torch_profiler
 from atom.utils.selector import Family, attn_family, has_mla_indexer
 
 if TYPE_CHECKING:
@@ -3347,6 +3348,7 @@ class Config:
         if not is_plugin_mode():
             if self.torch_profiler_dir is not None:
                 os.makedirs(self.torch_profiler_dir, exist_ok=True)
+                enable_rocprofiler_for_torch_profiler()
             assert self.torch_profiler_dir is None or os.path.isdir(
                 self.torch_profiler_dir
             ), f"torch_profiler_dir {self.torch_profiler_dir} is not a valid directory"
