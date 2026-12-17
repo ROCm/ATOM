@@ -4,6 +4,7 @@
 """gfx942 HIP kernels built with hipcc on first use and launched on torch's stream."""
 
 import ctypes
+import functools
 import hashlib
 import os
 import stat
@@ -98,19 +99,38 @@ def _cache_dir():
     return path
 
 
+# The compile command's arguments every build shares. A code object's digest
+# covers them, the caller's flags, the source's bytes and hipcc's identity: all
+# of the command but the paths it reads and writes.
+_FIXED_ARGS = ("--genco", "--offload-arch=gfx942", "-O3")
+
+
+@functools.cache
+def _hipcc_identity(hipcc):
+    """`hipcc`'s resolved path and its `--version` output, asked once a
+    process: a code object built by another compiler is not this one's."""
+    out = subprocess.run([hipcc, "--version"], check=True, capture_output=True)
+    return "\0".join(
+        (os.path.realpath(hipcc), out.stdout.decode(), out.stderr.decode())
+    )
+
+
 def _code_object(src, flags):
+    hipcc = hipcc_path()
+    args = (*_FIXED_ARGS, *flags)
     with open(src, "rb") as f:
-        digest = hashlib.sha256(f.read() + " ".join(flags).encode()).hexdigest()[:16]
+        key = "\0".join((_hipcc_identity(hipcc), *args)).encode() + b"\0" + f.read()
+    digest = hashlib.sha256(key).hexdigest()[:16]
     cache_dir = _cache_dir()
     name = os.path.splitext(os.path.basename(src))[0]
     co = os.path.join(cache_dir, f"{name}_{digest}.co")
     if not os.path.exists(co):
-        hipcc = hipcc_path()
         fd, tmp = tempfile.mkstemp(suffix=".co", dir=cache_dir)
         os.close(fd)
-        cmd = [hipcc, "--genco", "--offload-arch=gfx942", "-O3", *flags, "-o", tmp, src]
         try:
-            subprocess.run(cmd, check=True, capture_output=True)
+            subprocess.run(
+                [hipcc, *args, "-o", tmp, src], check=True, capture_output=True
+            )
             os.replace(tmp, co)
         except BaseException:
             if os.path.exists(tmp):

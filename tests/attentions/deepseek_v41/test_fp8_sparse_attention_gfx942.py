@@ -161,38 +161,102 @@ def home(hip_gfx942, monkeypatch, tmp_path):
     return tmp_path
 
 
-def test_code_object_built_once_per_source_and_flags(
-    hip_gfx942, monkeypatch, tmp_path, home
-):
-    builds = []
+class FakeHipcc:
+    """`subprocess.run` for hipcc: `--version` answers `version`; a compile is
+    recorded and writes its output file, or fails with `stderr` if it is set."""
 
-    def hipcc(cmd, **kwargs):
-        builds.append(cmd)
+    def __init__(self, version="HIP version 7.0"):
+        self.version = version
+        self.versions = 0
+        self.builds = []
+        self.stderr = None
+
+    def __call__(self, cmd, **kwargs):
+        if cmd[1:] == ["--version"]:
+            self.versions += 1
+            return SimpleNamespace(stdout=self.version.encode(), stderr=b"")
+        self.builds.append(cmd)
+        if self.stderr is not None:
+            raise subprocess.CalledProcessError(1, cmd, stderr=self.stderr)
         with open(cmd[cmd.index("-o") + 1], "wb") as f:
             f.write(b"co")
 
-    src = tmp_path / "k.hip"
-    src.write_text("// v1")
-    monkeypatch.setattr(hip_gfx942.subprocess, "run", hipcc)
+
+@pytest.fixture
+def hipcc(hip_gfx942, monkeypatch, home):
+    hip_gfx942._hipcc_identity.cache_clear()
+    fake = FakeHipcc()
+    monkeypatch.setattr(hip_gfx942.subprocess, "run", fake)
+    yield fake
+    hip_gfx942._hipcc_identity.cache_clear()
+
+
+@pytest.fixture
+def src(tmp_path):
+    path = tmp_path / "k.hip"
+    path.write_text("// v1")
+    return path
+
+
+def test_code_object_built_once_per_source_and_flags(hip_gfx942, hipcc, src, home):
     first = hip_gfx942._code_object(str(src), ())
     assert first.startswith(str(home / ".cache" / "atom" / "hip"))
     assert hip_gfx942._code_object(str(src), ()) == first
-    assert len(builds) == 1
+    assert len(hipcc.builds) == 1
     assert hip_gfx942._code_object(str(src), ("-DX",)) != first
     src.write_text("// v2")
     assert hip_gfx942._code_object(str(src), ()) != first
-    assert len(builds) == 3
+    assert len(hipcc.builds) == 3
 
 
-def test_failed_build_leaves_no_temp_file(hip_gfx942, monkeypatch, tmp_path, home):
-    def hipcc(cmd, **kwargs):
-        raise subprocess.CalledProcessError(1, cmd, stderr=b"boom")
+def test_code_object_is_built_with_the_fixed_arguments_and_flags(
+    hip_gfx942, hipcc, src
+):
+    hip_gfx942._code_object(str(src), ("-DX",))
+    (cmd,) = hipcc.builds
+    assert cmd[0] == hip_gfx942.hipcc_path()
+    assert cmd[1:5] == ["--genco", "--offload-arch=gfx942", "-O3", "-DX"]
+    assert cmd[-1] == str(src)
 
-    src = tmp_path / "k.hip"
-    src.write_text("// v1")
-    monkeypatch.setattr(hip_gfx942.subprocess, "run", hipcc)
+
+def test_code_object_changes_with_a_fixed_argument(hip_gfx942, hipcc, src, monkeypatch):
+    first = hip_gfx942._code_object(str(src), ())
+    monkeypatch.setattr(
+        hip_gfx942, "_FIXED_ARGS", ("--genco", "--offload-arch=gfx90a", "-O3")
+    )
+    assert hip_gfx942._code_object(str(src), ()) != first
+    assert len(hipcc.builds) == 2
+
+
+def test_code_object_changes_with_the_hipcc_version(hip_gfx942, hipcc, src):
+    first = hip_gfx942._code_object(str(src), ())
+    hip_gfx942._hipcc_identity.cache_clear()
+    hipcc.version = "HIP version 7.1"
+    assert hip_gfx942._code_object(str(src), ()) != first
+    assert len(hipcc.builds) == 2
+
+
+def test_code_object_changes_with_the_hipcc_path(
+    hip_gfx942, hipcc, src, monkeypatch, tmp_path
+):
+    first = hip_gfx942._code_object(str(src), ())
+    monkeypatch.setenv("ROCM_PATH", str(tmp_path / "rocm-other"))
+    assert hip_gfx942._code_object(str(src), ()) != first
+    assert len(hipcc.builds) == 2
+
+
+def test_hipcc_version_is_asked_once_a_process(hip_gfx942, hipcc, src):
+    hip_gfx942._code_object(str(src), ())
+    hip_gfx942._code_object(str(src), ("-DX",))
+    hip_gfx942._code_object(str(src), ())
+    assert hipcc.versions == 1
+
+
+def test_failed_build_leaves_no_temp_file(hip_gfx942, hipcc, src):
+    hipcc.stderr = b"boom"
     with pytest.raises(subprocess.CalledProcessError):
         hip_gfx942._code_object(str(src), ())
+    assert len(hipcc.builds) == 1
     assert os.listdir(hip_gfx942._cache_dir()) == []
 
 
