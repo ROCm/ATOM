@@ -11,6 +11,7 @@ from aiter.ops.triton.moe.reduce import reduce_grouped
 
 from atom.model_ops.fused_moe_triton import routing_from_dispatched
 from atom.model_ops.moe import UnquantizedFusedMoEMethod
+from atom.utils.custom_register import direct_register_custom_op
 
 
 class MuseSparkBF16MoEMethod(UnquantizedFusedMoEMethod):
@@ -86,3 +87,64 @@ class MuseSparkBF16MoEMethod(UnquantizedFusedMoEMethod):
             torch.empty_like(output),
             indx_valid=valid.view(-1, 1),
         )
+
+
+def _bf16_slots_ep_fake(
+    x: torch.Tensor,
+    ids: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    expert_map: torch.Tensor,
+) -> torch.Tensor:
+    return x.new_empty((ids.numel(), x.shape[1]))
+
+
+def _bf16_slots_ep(
+    x: torch.Tensor,
+    ids: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    expert_map: torch.Tensor,
+) -> torch.Tensor:
+    """``MuseSparkBF16MoEMethod.apply`` over the top-k ids themselves: one row
+    per token in ``x`` (GEMM1 reads row ``gate // top_k``), unweighted output
+    rows in token-major, slot-minor order, zeros for another rank's experts.
+
+    Gate ``row * top_k + slot`` is the gate the pre-expanded top-1 slots had,
+    so the sort, the tiles and every output row match that path."""
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import _slot_unit_weights
+
+    if ids.numel() == 0:
+        return _bf16_slots_ep_fake(x, ids, w13, w2, expert_map)
+    tokens, topk = ids.shape
+    route, gather, scatter, valid, _ = routing_from_dispatched(
+        _slot_unit_weights(tokens, topk, x.device),
+        ids,
+        expert_map,
+        w13.shape[0],
+        None,
+    )
+    intermediate = moe_gemm_a16w16(
+        x,
+        w13,
+        routing_data=route,
+        gather_indx=gather,
+        apply_swiglu=True,
+        alpha=1.0,
+        limit=None,
+        swiglu_add_residual=False,
+    )
+    output = moe_gemm_a16w16(
+        intermediate, w2, routing_data=route, gammas=route.gate_scal
+    )
+    return reduce_grouped(
+        output.unsqueeze(0),
+        scatter.view(-1, 1),
+        torch.empty_like(output),
+        indx_valid=valid.view(-1, 1),
+    )
+
+
+muse_bf16_slots_ep = direct_register_custom_op(
+    "muse_bf16_slots_ep", _bf16_slots_ep, [], _bf16_slots_ep_fake
+)

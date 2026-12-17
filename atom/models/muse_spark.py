@@ -25,10 +25,12 @@ out in eager torch here (accuracy first, no fusions yet):
 * Logits are an fp32 lm_head times ``output_multiplier``, then a tanh softcap.
 """
 
+import os
 from typing import ClassVar
 
 import torch
 import torch.nn.functional as F
+from aiter import QuantType
 from aiter.dist.communication_op import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
@@ -47,7 +49,7 @@ from atom.model_ops.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
-from atom.model_ops.moe import FusedMoE, UnquantizedFusedMoEMethod
+from atom.model_ops.moe import FusedMoE, Mxfp4MoEMethod, UnquantizedFusedMoEMethod
 from atom.model_ops.utils import atom_parameter
 from atom.models.muse_spark_math import (
     muse_logits,
@@ -55,6 +57,12 @@ from atom.models.muse_spark_math import (
     muse_route,
     post_expert_combine,
     residual_gate_coeffs,
+)
+from atom.models.muse_spark_slots import (
+    has_native_slot_rows_ep,
+    has_native_slots_ep,
+    muse_native_slots_ep,
+    muse_native_slots_ep_combine,
 )
 from atom.models.utils import IntermediateTensors, make_layers, maybe_prefix
 from atom.utils import envs
@@ -335,6 +343,20 @@ class MuseSparkMoE(nn.Module):
             self.experts.quant_method = MuseSparkBF16MoEMethod(
                 self.experts.quant_method.moe
             )
+        method = self.experts.quant_method
+        # Unsupported layouts keep the expanded top-1 FusedMoE path.
+        self.ep_slots = self._ep_slots_kind(method)
+        # MXFP4 EP slots straight into the FlyDSL combine, without the gather.
+        if (
+            self.ep_slots == "mxfp4"
+            and os.environ.get("ATOM_MUSE_FLYDSL", "1") == "1"
+            and has_native_slot_rows_ep()
+        ):
+            self.ep_slots = "mxfp4-rows"
+        if self.ep_slots == "bf16":
+            from atom.models.muse_spark_bf16 import muse_bf16_slots_ep
+
+            self._bf16_slots_ep = muse_bf16_slots_ep
         unsupported = _slot_moe_unsupported(self.experts, atom_config)
         if unsupported:
             raise NotImplementedError(unsupported)
@@ -346,6 +368,45 @@ class MuseSparkMoE(nn.Module):
             prefix=f"{prefix}.post_expert_proj",
         )
 
+    def _ep_slots_kind(self, method) -> str:
+        """Which EP expert call takes the top-k ids directly, or "" for none.
+
+        Plain EP only: experts whole on each rank (expert TP 1), no DP and no
+        all-to-all kernel, the FlyDSL / grouped GEMM paths rather than the
+        Triton MoE."""
+        ex = self.experts
+        if (
+            get_gfx() != "gfx1250"
+            or self.top_k != 8
+            or not ex.use_ep
+            or ex.tp_size != 1
+            or ex.dp_size != 1
+            or ex.expert_map is None
+            or ex.has_bias
+            or getattr(method, "fused_experts", None) is not None
+        ):
+            return ""
+        from atom.models.muse_spark_bf16 import MuseSparkBF16MoEMethod
+
+        if isinstance(method, MuseSparkBF16MoEMethod):
+            return "bf16"
+        if (
+            isinstance(method, Mxfp4MoEMethod)
+            and ex.expert_mask is not None
+            and method.quant_type.value == QuantType.per_1x32.value
+            and not method.intermediate_pad
+            and not method.static_input_scales
+            and not method.fp8_activations
+            and method.is_guinterleave
+            and not getattr(method, "use_triton", False)
+            and not getattr(method, "use_triton_ep", False)
+            and not getattr(method, "use_triton_decode", False)
+            and not getattr(method, "use_flydsl_herd", False)
+            and has_native_slots_ep()
+        ):
+            return "mxfp4"
+        return ""
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         tokens = x.shape[0]
         scores, ids = muse_route(
@@ -356,8 +417,40 @@ class MuseSparkMoE(nn.Module):
             self.route_scale,
         )
         h = self.pre_expert_norm(self.pre_expert_proj(x)).to(x.dtype)
-        slots = h.repeat_interleave(self.top_k, dim=0)
-        y = self.experts(slots, ids.reshape(-1, 1).float())
+        if self.ep_slots == "mxfp4-rows" and h.dtype == torch.bfloat16:
+            ex = self.experts
+            out = muse_native_slots_ep_combine(
+                h,
+                ids.to(torch.int32),
+                scores.float().contiguous(),
+                ex.w13_weight,
+                ex.w2_weight,
+                ex.w13_weight_scale,
+                ex.w2_weight_scale,
+                ex.expert_mask,
+                self.post_expert_norm.effective_weight,
+                self.post_norm_eps,
+            )
+            return self.post_expert_proj(tensor_model_parallel_all_reduce(out))
+        if self.ep_slots.startswith("mxfp4"):
+            ex = self.experts
+            y = muse_native_slots_ep(
+                h,
+                ids.to(torch.int32),
+                ex.w13_weight,
+                ex.w2_weight,
+                ex.w13_weight_scale,
+                ex.w2_weight_scale,
+                ex.expert_mask,
+            )
+        elif self.ep_slots == "bf16":
+            ex = self.experts
+            y = self._bf16_slots_ep(
+                h, ids.to(torch.int32), ex.w13_weight, ex.w2_weight, ex.expert_map
+            )
+        else:
+            slots = h.repeat_interleave(self.top_k, dim=0)
+            y = self.experts(slots, ids.reshape(-1, 1).float())
         # A TP-sharded expert returns a partial sum: complete it before the
         # per-slot norm. Under EP each slot is complete on its owning rank and
         # zero elsewhere, so the sum is reduced after the combine instead.
