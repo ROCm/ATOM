@@ -195,7 +195,9 @@ def test_unsupported_deployment_is_refused(native, overrides, reason):
             {
                 **_DPA,
                 "eplb_enable": True,
-                "eplb_config": SimpleNamespace(num_redundant_experts=8),
+                "eplb_config": SimpleNamespace(
+                    num_redundant_experts=8, include_draft_layers=False
+                ),
             },
             "EPLB with redundant experts",
         ),
