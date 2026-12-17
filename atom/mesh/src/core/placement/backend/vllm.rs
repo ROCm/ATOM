@@ -136,8 +136,8 @@ pub fn decode_kv_transfer_params(ctx: &VllmPairCtx) -> Value {
 
 /// The bootstrap address and the `engine_id` of each DP rank of every vLLM
 /// Mooncake prefill in `prefill_workers`, from each server's bootstrap
-/// `/query`. Only the host of the worker URL is used, so `http://` and
-/// `grpc://` workers work alike.
+/// `/query`, at the host of the worker's instance (`Worker::bootstrap_host`),
+/// so `http://` and `grpc://` workers work alike.
 ///
 /// `can_address_dp_rank`: whether the caller can run a request on a given DP
 /// rank of a multi-rank server (HTTP can). Without it, a prefill that is
@@ -160,12 +160,8 @@ pub async fn fetch_vllm_prefill_info(
 
     for worker in prefill_workers {
         let worker_url = worker.url().to_string();
-        let parsed = url::Url::parse(&worker_url)
-            .map_err(|e| format!("Invalid prefill URL {}: {}", worker_url, e))?;
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| format!("No host in prefill URL {}", worker_url))?
-            .to_string();
+        // The bootstrap server is the API server's, at the instance's host.
+        let host = worker.bootstrap_host();
         let port = worker.bootstrap_port().unwrap_or(8998);
         let bootstrap_addr = format!("http://{}:{}", host, port);
 
