@@ -691,8 +691,9 @@ jobs:
         timeout-minutes: 180
         run: |
           # Built from this line's native image. The push step appends
-          # TAG_SUFFIX, so the ROCm 10 image is sglang-latest-rocm10.3 and
-          # does not replace sglang-latest.
+          # TAG_SUFFIX, which is empty on the stable line, so the stable line
+          # publishes sglang-latest; a one-off base_image_override build gets
+          # a suffix and does not replace it.
           SGLANG_BASE_IMAGE="${CI_IMAGE}"
           echo "Using SGLang+ATOM base image: ${SGLANG_BASE_IMAGE}"
           docker build --network=host -t "${CI_SGLANG_IMAGE}" \
