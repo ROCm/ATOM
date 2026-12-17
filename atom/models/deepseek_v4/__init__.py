@@ -1244,6 +1244,10 @@ class Compressor(nn.Module):
             persistent=False,
         )
 
+    def release_kv_pool_refs(self) -> None:
+        self.kv_cache = self.kv_cache_rope = self.cache_scale = None
+        self.kv_state = self.score_state = None
+
     def project(self, x: torch.Tensor) -> torch.Tensor:
         """`[num_tokens, dim]` -> `[num_tokens, 2 * coff * head_dim]`, the kv and
         score `forward` pools. Single fused BF16 GEMM via tgemm."""
@@ -1669,6 +1673,9 @@ class Indexer(nn.Module):
             weight_scale=self._weights_scale,
         )[: weights.shape[0]]
 
+    def release_kv_pool_refs(self) -> None:
+        self.kv_cache = self.kv_scale = None
+
     @property
     def index_cache(self) -> IndexCache:
         """The keys the builder bound (`kv_cache`, and `kv_scale` under FP4) as
@@ -2009,7 +2016,7 @@ class DeepseekV4Attention(nn.Module):
             # named the same bytes in the wrong layout. Nothing shuffles this
             # weight again -- `quant_type` is set to `No` below, which is also
             # what a weight sync reads -- so tracking is what is wanted here.
-            self._wo_a_w_fp8 = w.data.view(G, N, K)
+            self._wo_a_w_fp8 = self._wo_a_weight_view()
             self._wo_a_w_scale = w_scale
             self._wo_a_mxscale = True
             if self.layer_id == 0:
@@ -2050,6 +2057,27 @@ class DeepseekV4Attention(nn.Module):
         # subsequent LinearBase post-load a no-op for wo_a.
         self.wo_a.quant_type = QuantType.No
         self.wo_a.need_normalize_e4m3fn_to_e4m3fnuz = False
+
+    def _wo_a_weight_view(self) -> torch.Tensor:
+        w = self.wo_a.weight
+        return w.data.view(self.n_local_groups, self.o_lora_rank, int(w.shape[1]))
+
+    def release_kv_pool_refs(self) -> None:
+        self.unified_kv = self.unified_kv_rope = None
+        self.swa_plane = self.swa_plane_rope = None
+
+    def release_weight_memory(self) -> None:
+        """`MemoryManagerMixin`, after sleep discards the parameters: the mxscale
+        BMM's view of wo_a would keep the discarded weight alive, and a graph
+        captured from it would read those bytes instead of the next sync's."""
+        self._wo_a_w_fp8 = None
+
+    def resume_weight_memory(self) -> None:
+        """`MemoryManagerMixin`, after wake reallocates the parameters and before
+        the graphs are recaptured: view the new wo_a, which a sync then writes in
+        place, whether it comes before the recapture or after."""
+        if self._wo_a_mxscale:
+            self._wo_a_w_fp8 = self._wo_a_weight_view()
 
     def _compressors_async(self) -> bool:
         """Whether the compressors run on their side streams this forward: only

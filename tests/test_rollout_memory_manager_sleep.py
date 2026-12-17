@@ -168,6 +168,60 @@ def test_clear_kv_cache_still_zeroes_the_resident_pool():
     assert torch.count_nonzero(pool) == 0
 
 
+def test_clear_kv_cache_without_a_paged_pool_is_a_no_op():
+    """The last sync bucket may arrive before the KV wake."""
+    runner = _Runner(enforce_eager=False, keep_resident=True)
+    del runner.kv_cache
+
+    assert runner.clear_kv_cache() is True
+
+
+def test_private_pools_sleep_and_rebind_without_a_shared_buffer():
+    import weakref
+
+    class Layer(nn.Module):
+        @property
+        def index_cache(self):
+            return self.kv_cache.view(-1)
+
+        def release_kv_pool_refs(self):
+            self.state = None
+
+    class Builder:
+        @property
+        def has_private_kv_pools(self):
+            return hasattr(runner, "pool")
+
+        def reset_cache_after_capture(self):
+            runner.pool.fill_(-1)
+
+        def release_kv_pools(self):
+            del runner.pool
+
+    def allocate(blocks):
+        runner.pool = torch.ones(blocks)
+        runner.model.kv_cache = runner.pool[:3]
+        runner.model.state = runner.pool[3:]
+
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+    del runner.kv_cache
+    runner.model = Layer()
+    runner.attn_metadata_builder = Builder()
+    runner.allocate_kv_cache = allocate
+    allocate(7)
+    old = weakref.ref(runner.pool)
+    runner.clear_kv_cache()
+    assert (runner.model.state == -1).all()
+    runner.release_memory(tags=["kv_cache"])
+    assert old() is None
+    assert runner._graphs_released_for_sleep
+    runner.clear_kv_cache()
+    runner.resume_memory(tags=["kv_cache"])
+    assert runner.pool.numel() == 7
+    assert runner.model.index_cache.data_ptr() == runner.pool.data_ptr()
+    assert runner.model.state.numel() == 4
+
+
 def _as_if_released(runner, keys=(1,)):
     """The state a release leaves, for a test that cannot get there by calling
     one -- `sleep_keeps_memory_resident` declines to release at all.
@@ -305,6 +359,30 @@ def test_resident_sleep_keeps_the_graphs_on_a_kv_only_release():
     assert runner.kv_cache is pool
     assert runner.req_graph.keys() == {1, 2}
     assert runner.captures == 0
+
+
+def test_a_runner_without_a_paged_pool_recaptures_after_the_weights_move():
+    """DeepSeek-V4 has no `kv_cache` (per-request caches): nothing of the KV is
+    released or pending, so the wake recaptures once the weights are back."""
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+    del runner.kv_cache
+    _as_if_released(runner)
+    _report_weights_on_device(runner)
+
+    runner._recapture_cudagraphs_if_needed()
+
+    assert runner.captures == 1
+
+
+def test_a_wake_with_the_kv_still_released_defers_the_recapture():
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+    runner.release_memory()
+    _report_weights_on_device(runner)
+
+    runner._recapture_cudagraphs_if_needed()
+
+    assert runner.captures == 0
+    assert runner._graphs_released_for_sleep is True
 
 
 def test_resident_wake_has_nothing_to_recapture():

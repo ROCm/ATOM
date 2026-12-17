@@ -784,6 +784,30 @@ def test_allocate_per_req_cache_sizes_pd_staging_for_transfer_topology(
     assert allocated["v4_state_pool"].numel() == expected_pool_size * 16
 
 
+@pytest.mark.parametrize("indexer_fp4", [False, True])
+def test_release_private_pools_for_sleep(v4_builder_cls, monkeypatch, indexer_fp4):
+    builder, _, _, widths = _transfer_builder(
+        v4_builder_cls, kv_dtype="bf16", indexer_fp4=indexer_fp4
+    )
+    _prepare_cpu_allocation(builder, widths, monkeypatch)
+    runner = builder.model_runner
+    pools = builder.allocate_per_req_cache({STATE_SLOT_CLASS: 2})
+    for name, value in pools.items():
+        setattr(runner, name, value)
+    builder._page_unit_region_owners = (runner.v4_kv_plane, runner.v4_csa_idx_kv)
+    builder._page_unit_region_cache = object()
+    assert builder.has_private_kv_pools
+
+    builder.release_kv_pools()
+    assert not builder.has_private_kv_pools
+    assert not any(hasattr(runner, name) for name in pools)
+    assert not hasattr(runner, "v4_csa_idx_kv")
+    assert not hasattr(runner, "v4_csa_idx_kv_scale")
+    assert not builder._page_unit_region_owners
+    assert builder._page_unit_region_cache is None
+    builder.release_kv_pools()  # close after sleep
+
+
 @pytest.fixture(scope="module")
 def mooncake_page_writer():
     """Run the production descriptor planner with a byte-copy NIC substitute."""

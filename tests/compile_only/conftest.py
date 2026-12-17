@@ -14,9 +14,18 @@ that needs one belongs in tests/gpu, and only a GPU-less run tells.
 """
 
 import importlib
+import os
 
 import pytest
 import torch
+
+
+@pytest.fixture
+def aiter_quant_arch(monkeypatch):
+    """AITER's Triton quant module queries the driver at import, ignoring ARCH."""
+    from aiter.ops.triton.utils._triton import arch_info
+
+    monkeypatch.setattr(arch_info, "get_arch", lambda: os.environ["ARCH"])
 
 
 @pytest.fixture(scope="session", autouse=True)

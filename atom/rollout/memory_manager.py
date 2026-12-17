@@ -26,10 +26,15 @@ _POOL_VIEW_ATTRS = (
 )
 
 
-# Both of these take the runner rather than being methods on the mixin below,
+# These helpers take the runner rather than being methods on the mixin below,
 # because its methods are called unbound on stand-ins that provide only the
 # attributes they touch -- `tests/test_rollout_memory_manager.py` hands
 # `_release_kv_cache` a `SimpleNamespace`.
+def _private_pool_owner(runner):
+    builder = getattr(runner, "attn_metadata_builder", None)
+    return builder if getattr(builder, "has_private_kv_pools", False) else None
+
+
 def sleep_keeps_memory_resident(runner) -> bool:
     """Whether sleep should leave *runner*'s weights and KV pool allocated.
 
@@ -180,13 +185,18 @@ class MemoryManagerMixin:
         return (m for m in self.model.modules() if hasattr(m, "resume_weight_memory"))
 
     def clear_kv_cache(self) -> bool:
-        kv = self.kv_cache
+        # A builder can own its pools without a shared paged buffer. Its
+        # state may need non-zero initial values, as after graph capture.
+        owner = _private_pool_owner(self)
+        if owner is not None:
+            owner.reset_cache_after_capture()
+        kv = getattr(self, "kv_cache", None)
         if kv is None:
             kv = getattr(self, "_kv_cache_backup", None)
-        if kv is None:
-            return True
-        kv.zero_()
-        torch.cuda.synchronize()
+        if kv is not None:
+            kv.zero_()
+        if kv is not None or owner is not None:
+            torch.cuda.synchronize()
         logger.debug(f"{self.label}: KV cache cleared")
         return True
 
@@ -291,7 +301,10 @@ class MemoryManagerMixin:
             module.resume_weight_memory()
 
     def _release_kv_cache(self) -> None:
-        if not hasattr(self, "kv_cache") or self.kv_cache is None:
+        if (
+            getattr(self, "kv_cache", None) is None
+            and _private_pool_owner(self) is None
+        ):
             return
         if sleep_keeps_memory_resident(self):
             logger.info(
@@ -315,6 +328,10 @@ class MemoryManagerMixin:
         for model_obj in self._get_models_with_kv():
             for module in model_obj.modules():
                 for attr in _POOL_VIEW_ATTRS:
+                    # Derived properties (V4 Indexer.index_cache) read the
+                    # views we are detaching, and have no storage of their own.
+                    if isinstance(getattr(type(module), attr, None), property):
+                        continue
                     if isinstance(getattr(module, attr, None), torch.Tensor):
                         setattr(module, attr, None)
                 # `DeepseekV32IndexerCache` holds its slice in a one-element
@@ -340,8 +357,8 @@ class MemoryManagerMixin:
             if owner is not None:
                 owner.release_kv_pools()
 
-        del self.kv_cache
-        self.kv_cache = None
+        if hasattr(self, "kv_cache"):
+            self.kv_cache = None
         for attr in (
             "mamba_k_cache",
             "mamba_v_cache",
@@ -417,8 +434,11 @@ class MemoryManagerMixin:
             return
         # Only recapture if both weights and KV cache are on GPU
         has_weights_on_gpu = any(p.is_cuda for p in self.model.parameters())
-        has_kv_cache = self.kv_cache is not None
-        if not has_weights_on_gpu or not has_kv_cache:
+        # Pending is what `_release_kv_cache` leaves and a successful
+        # `_resume_kv_cache` clears. The shared paged buffer alone does not
+        # tell us whether builder-owned pools are ready.
+        kv_cache_pending = getattr(self, "_kv_cache_num_blocks", None) is not None
+        if not has_weights_on_gpu or kv_cache_pending:
             return
         logger.info(f"{self.label}: Recapturing CUDA graphs after sleep/wake cycle")
         try:
