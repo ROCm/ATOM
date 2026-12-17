@@ -72,6 +72,7 @@ class NativeStateLMCacheMPConnectorScheduler(LMCacheMPConnectorScheduler):
     _supports_same_step_save = False
 
     _supports_early_block_release = True
+    saves_state_images = False
 
     def __init__(self, config: Any) -> None:
         # The layout is known only after BlockManager builds the native pool.
@@ -83,6 +84,7 @@ class NativeStateLMCacheMPConnectorScheduler(LMCacheMPConnectorScheduler):
         )
         self._do_save = self.kv_role in ("offload", "kv_both", "kv_producer")
         self._do_load = self.kv_role in ("offload", "kv_both", "kv_consumer")
+        self._save_pending_ckpt = envs.ATOM_SCHED_SAVE_PENDING_CKPT
         self._block_manager = None
 
     def bind_block_manager(self, block_manager: Any) -> None:
@@ -102,6 +104,8 @@ class NativeStateLMCacheMPConnectorScheduler(LMCacheMPConnectorScheduler):
         # the same `Config.state_replay_tokens` (`stores_state_images`).
         replay_tokens = int(getattr(self._config, "state_replay_tokens", 0) or 0)
         images = stores_state_images(replay_tokens)
+        # Read by the scheduler's anchor floor (`ATOM_SCHED_ANCHOR_TIER_CHUNK`).
+        self.saves_state_images = images and self._do_save
         super().__init__(
             self._config, checkpoint_spec=coordinator.store.spec, images=images
         )
@@ -415,6 +419,55 @@ class NativeStateLMCacheMPConnectorScheduler(LMCacheMPConnectorScheduler):
                 break
         seq._mp_save_frontier_memo = (frontier, floor, store.generation, found)
         return found
+
+    def _has_pending_save(self, seq: Any) -> bool:
+        """Base answer, plus (`ATOM_SCHED_SAVE_PENDING_CKPT`) a finished request
+        whose save boundary is still landing.
+
+        A request that ends right after the step that files its prompt-end
+        checkpoint (every `max_tokens=1` warm-up request) reaches
+        `request_finished` before that image is READY. `_save_frontier`
+        accepts only a READY image, so the base answer is "nothing to save",
+        the tracker is dropped and the prefix never reaches the tier. With the
+        switch on, a chunk-aligned boundary in (saved, computed] whose image is
+        READY or already being stored counts as a pending save: the request's
+        save stays open, the store lands a batch later and the ordinary save
+        loop emits it (a late save reacquires the prefix by hash). Under
+        deferred output (every aggregated server) the finish is processed a
+        step after the last prefill forward, and that step's drain begins the
+        store, when it forwards anything. An image not begun yet does not
+        count: only a non-empty batch drains it, so after a lone request (or
+        the last of a burst) waiting on it would hold the request until some
+        unrelated step ran. Such a request saves nothing, as with the switch
+        off. Pure: reads only.
+        """
+        if super()._has_pending_save(seq):
+            return True
+        if (
+            not self._save_pending_ckpt
+            or self._page_only
+            or not seq.has_per_req_cache
+            or seq.leave_reason in ("", "aborted")
+        ):
+            return False
+        entry = self._save_tracker.get(str(seq.id))
+        if entry is None or entry[0] is not seq:
+            return False
+        failed = self._save_failures.get(str(seq.id))
+        exhausted = (
+            failed[1]
+            if failed is not None
+            and failed[0] is seq
+            and failed[2] >= _MAX_SAVE_ATTEMPTS
+            else 0
+        )
+        floor = self._save_floor(max(int(entry[1]), exhausted))
+        frontier = self._chunk_floor(self._save_computed_tokens(seq))
+        store = self._checkpoints.store
+        return any(
+            store.contains_or_pending(self._boundary_hash(seq, boundary))
+            for boundary in range(frontier, floor, -self.chunk_size)
+        )
 
     def _save_floor(self, lower: int) -> int:
         """Exclusive lower bound for boundaries worth storing (never 0)."""

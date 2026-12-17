@@ -321,6 +321,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFIX_CACHE_PROTECTED_RATIO": lambda: float(
         os.getenv("ATOM_PREFIX_CACHE_PROTECTED_RATIO", "0.5")
     ),
+    # Floor each prompt-end state checkpoint (the anchor the next turn resumes
+    # from) onto the offload tier's chunk grid, as the joint load does. The
+    # LMCache MP native-state tier stores a boundary only on that grid, so an
+    # off-grid anchor never reaches the CPU tier. Off by default.
+    "ATOM_SCHED_ANCHOR_TIER_CHUNK": lambda: _flag_env(
+        "ATOM_SCHED_ANCHOR_TIER_CHUNK", "0"
+    ),
+    # LMCache MP native-state saves for a request that finishes while its
+    # prompt-end image is still being stored (every max_tokens=1 warm-up
+    # request): keep the save open until the image lands. Off by default.
+    "ATOM_SCHED_SAVE_PENDING_CKPT": lambda: _flag_env(
+        "ATOM_SCHED_SAVE_PENDING_CKPT", "0"
+    ),
     # Queue-aware eviction (off by default): a free cached KV block or a PAGE
     # state checkpoint whose hash is in a waiting request's prompt chain is spent only
     # after every other evictable one, and then from the request furthest back
