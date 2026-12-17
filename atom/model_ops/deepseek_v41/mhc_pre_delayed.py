@@ -113,6 +113,7 @@ def pre_delayed(
     sublayer_output=None,
     post_mix=None,
     combination=None,
+    rows_pack=None,
 ):
     """One sublayer seam: optional post, the delayed pre, the input RMSNorm.
 
@@ -121,7 +122,8 @@ def pre_delayed(
     `hc_fn` is a HIP BF16 hi/lo pack when `w_preshuffle_bf16=True`,
     or the original FP32 weight otherwise (Triton, gfx942's rows seam for
     prefill row counts, see `mhc_rows_gfx942.applies`, or gfx942's ASM seam for
-    other seams with a post, see `use_asm_seam`).
+    other seams with a post, see `use_asm_seam`). `rows_pack` is gfx942's rows
+    seam pack of that weight (`mhc_rows_gfx942.pack`, built at load), or None.
     With `fuse_quant`, `normed_input` is `(bf16, fp8, e8m0_scale)` with
     row-major scales; it needs the HIP backend and `fuse_quant_supported()`.
     """
@@ -142,6 +144,7 @@ def pre_delayed(
         sublayer_output=sublayer_output,
         post_mix=post_mix,
         combination=combination,
+        rows_pack=rows_pack,
     )
     # Keep the guarded op's outputs flat and preserve the no-post input alias
     # outside it. Only the attention-facing wrapper groups the norm outputs.
@@ -203,18 +206,17 @@ def v41_mhc_pre_delayed(
     sublayer_output: torch.Tensor | None = None,
     post_mix: torch.Tensor | None = None,
     combination: torch.Tensor | None = None,
+    rows_pack: torch.Tensor | None = None,
 ) -> list[torch.Tensor]:
     """The seam as one guarded op, so Dynamo treats the launches as opaque."""
     *outer, hc_mult, hidden = residual.shape
     rows = residual.numel() // (hc_mult * hidden)
     with_post = sublayer_output is not None
-    if mhc_rows_gfx942.applies(
-        residual, hc_fn, norm_weight, sublayer_output, w_preshuffle_bf16, fuse_quant
-    ):
+    if mhc_rows_gfx942.applies(rows, rows_pack, residual, sublayer_output):
         new_residual, normed, pre, post, comb = mhc_rows_gfx942.pre_delayed_rows(
             residual,
             pre_mix,
-            hc_fn,
+            rows_pack,
             hc_scale,
             hc_base,
             norm_weight,

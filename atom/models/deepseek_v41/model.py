@@ -11,6 +11,7 @@ from torch import nn
 
 from atom.config import get_current_atom_config
 from atom.model_loader.weight_names import WeightsMapper
+from atom.model_ops.deepseek_v41 import mhc_rows_gfx942
 from atom.model_ops.deepseek_v41.mhc import SinglePassHCState
 from atom.model_ops.deepseek_v41.mhc_pre_delayed import (
     fuse_quant_supported,
@@ -93,6 +94,8 @@ class Block(nn.Module):
                     atom_parameter(torch.empty(shape, dtype=torch.float32)),
                 )
             self.register_buffer(f"hc_{sublayer}_fn_packed", None, persistent=False)
+            # gfx942's rows seam pack of the same weight (`post_load`).
+            self.register_buffer(f"hc_{sublayer}_rows_pack", None, persistent=False)
         # Set with the packs: attention's fused MXFP8 norm output, where the
         # HIP kernel can write row-major scales (`fuse_quant_supported`).
         self.hc_fuse_quant = False
@@ -141,6 +144,34 @@ class Block(nn.Module):
             and self.ffn.takes_mxfp8_input()
         )
 
+    # The rows packs are rewritten where they are, so a captured graph reads
+    # the new weights and a weight cache `load` may run the hook again
+    # (`post_load_refusal`).
+    post_load_in_place = True
+
+    @torch.inference_mode()
+    def post_load(self) -> None:
+        """Build gfx942's rows seam pack of each FP32 fn once its weights are
+        final (`mhc_rows_gfx942.pack`, which also loads the kernels), or
+        rewrite it in place from them; None where that seam does not run or
+        the HIP pack serves the weight."""
+        for sublayer, norm in (("attn", self.attn_norm), ("ffn", self.ffn_norm)):
+            fn = getattr(self, f"hc_{sublayer}_fn")
+            rows_pack = getattr(self, f"hc_{sublayer}_rows_pack")
+            if rows_pack is not None:
+                mhc_rows_gfx942.refresh(rows_pack, fn)
+            elif getattr(self, f"hc_{sublayer}_fn_packed") is None:
+                setattr(
+                    self,
+                    f"hc_{sublayer}_rows_pack",
+                    mhc_rows_gfx942.pack(fn, norm.weight),
+                )
+
+    def after_weight_update(self) -> None:
+        """An in-place weight update (`weight_updater`) wrote fn: rewrite the
+        rows packs from it."""
+        self.post_load()
+
     def attention_forward(self, normed, cache, step, rope):
         """Keep BF16 for auxiliary readers and reuse the optional QKV quant."""
         if isinstance(normed, tuple):
@@ -182,6 +213,7 @@ class Block(nn.Module):
             sublayer_output=state.pending,
             post_mix=state.post_mix,
             combination=state.combination,
+            rows_pack=self.hc_attn_rows_pack,
         )
         return normed, residual, pre, post, comb
 
@@ -203,6 +235,7 @@ class Block(nn.Module):
             sublayer_output=output,
             post_mix=post,
             combination=comb,
+            rows_pack=self.hc_ffn_rows_pack,
         )
         return normed, residual, pre, post, comb
 

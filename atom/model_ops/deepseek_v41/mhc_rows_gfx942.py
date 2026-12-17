@@ -87,8 +87,7 @@ def _kernels(device):
     names = ("mhc_rows_gfx942_post", "mhc_rows_gfx942_nopost", "mhc_gates_rows_gfx942")
     try:
         # the post-mix keeps separate multiplies and adds, as the Triton seam stores it
-        with torch.cuda.device(device):
-            return hip_gfx942.load(_SRC, names, ("-ffp-contract=off",))
+        return hip_gfx942.load(_SRC, names, ("-ffp-contract=off",), device=device)
     except (OSError, subprocess.CalledProcessError, RuntimeError) as e:
         logger.warning(
             "gfx942 mHC rows seam unavailable, keeping the Triton seam: %s", e
@@ -103,52 +102,69 @@ def _arch_ok():
     return get_gfx_runtime() == "gfx942"
 
 
+def _on_gfx942(device):
+    return device.type == "cuda" and _arch_ok()
+
+
 def _hilo(fn):
-    """[64, 4H] bf16: fn's hi rows, lo rows and zero rows. Built on every call,
-    not cached: weight loading and updates write fn in place through `.data`,
-    which changes neither its version nor its address, and a captured graph
-    then rebuilds it from fn's current values on each replay."""
+    """[64, 4H] bf16: fn's hi rows, lo rows and zero rows."""
     hi = fn.to(torch.bfloat16)
     pad = hi.new_zeros(64 - 2 * fn.shape[0], fn.shape[1])
     return torch.cat([hi, (fn - hi.float()).to(torch.bfloat16), pad], 0)
 
 
-def applies(
-    residual, hc_fn, norm_weight, sublayer_output, w_preshuffle_bf16, fuse_quant
-):
-    rows, hc_mult, hidden = residual.view(
-        -1, residual.shape[-2], residual.shape[-1]
-    ).shape
-    # the shape tests first: decode calls stop here without reading the env
-    if rows < _MIN_ROWS or hc_mult != _HC or hidden != _HIDDEN:
-        return False
+def pack(fn, norm_weight):
+    """The rows seam's pack of `fn` (its hi/lo split, `_hilo`), built once at
+    load (`Block.post_load`) with the kernels loaded on fn's device; None where
+    the seam does not run: off (ATOM_DSV41_MHC_ROWS=0 or
+    ATOM_DSV41_MHC_BACKEND=triton), not gfx942, weights other than the ones it
+    was checked at, or a module that cannot be built (logged; the backend
+    decides)."""
     if (
-        not envs.ATOM_DSV41_MHC_ROWS
+        not _on_gfx942(fn.device)
+        or not envs.ATOM_DSV41_MHC_ROWS
         or envs.ATOM_DSV41_MHC_BACKEND == "triton"
-        or w_preshuffle_bf16
-        or fuse_quant
-        or residual.dtype != torch.bfloat16
-        or not residual.is_contiguous()
-        or residual.data_ptr() % 16
-        or hc_fn.dtype != torch.float32
-        or tuple(hc_fn.shape) != (_MIX, _HC * hidden)
-        or not hc_fn.is_contiguous()
+        or fn.dtype != torch.float32
+        or tuple(fn.shape) != (_MIX, _HC * _HIDDEN)
+        or not fn.is_contiguous()
         or norm_weight.dtype not in (torch.bfloat16, torch.float32)
         or not norm_weight.is_contiguous()
         or norm_weight.data_ptr() % 16
+        or _kernels(fn.device.index) is None
+    ):
+        return None
+    return _hilo(fn)
+
+
+def refresh(rows_pack, fn):
+    """Rewrite `rows_pack` from fn's current values, in place: weight loading
+    and updates write fn through `.data`, which changes neither its version
+    nor its address, and a captured graph reads the pack where it is."""
+    rows_pack.copy_(_hilo(fn))
+
+
+def applies(rows, rows_pack, residual, sublayer_output):
+    """Whether a seam call takes the rows seam: a pack (built at load where the
+    seam runs), prefill rows, and inputs laid out as the kernels read them."""
+    if rows_pack is None or rows < _MIN_ROWS:
+        return False
+    if (
+        residual.dtype != torch.bfloat16
+        or not residual.is_contiguous()
+        or residual.data_ptr() % 16
     ):
         return False
     if sublayer_output is not None:
-        flat = sublayer_output.reshape(rows, hidden)
+        flat = sublayer_output.reshape(rows, _HIDDEN)
         if flat.stride(1) != 1 or flat.stride(0) % 8 or flat.data_ptr() % 16:
             return False
-    return _arch_ok() and _kernels(residual.device.index) is not None
+    return True
 
 
 def pre_delayed_rows(
     residual,
     pre_mix,
-    hc_fn,
+    rows_pack,
     hc_scale,
     hc_base,
     norm_weight,
@@ -162,8 +178,9 @@ def pre_delayed_rows(
     post_mix=None,
     combination=None,
 ):
-    """`(new_residual, normed, pre, post, comb)` of the seam; new_residual is
-    `residual` itself when no post is owed. Shapes as the Triton seam's."""
+    """`(new_residual, normed, pre, post, comb)` of the seam, with `rows_pack`
+    (`pack`) for fn; new_residual is `residual` itself when no post is owed.
+    Shapes as the Triton seam's."""
     hip, fns = _kernels(residual.device.index)
     hc_mult, hidden = residual.shape[-2:]
     flat = residual.view(-1, hc_mult, hidden)
@@ -206,12 +223,11 @@ def pre_delayed_rows(
         )
 
     copies = new_residual.view(rows, hc_mult * hidden)
-    hilo = _hilo(hc_fn)
     if rows >= _TRANSPOSED_MIN_ROWS:
-        dots = torch.mm(hilo[: 2 * _MIX], copies.t(), out_dtype=torch.float32)
+        dots = torch.mm(rows_pack[: 2 * _MIX], copies.t(), out_dtype=torch.float32)
         dot_t, dot_i = 1, dots.stride(0)
     else:
-        dots = torch.mm(copies, hilo.t(), out_dtype=torch.float32)
+        dots = torch.mm(copies, rows_pack.t(), out_dtype=torch.float32)
         dot_t, dot_i = dots.stride(0), 1
 
     pre = torch.empty(rows, hc_mult, dtype=torch.float32, device=dev)

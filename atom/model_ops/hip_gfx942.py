@@ -12,22 +12,17 @@ import tempfile
 
 import torch
 
-
-def _loaded_hip_library():
-    # Bind to the libamdhip64 torch mapped: ROCm 10 wheels carry a second copy,
-    # and launches through it on torch's streams fail (hipErrorContextIsDestroyed).
-    with open("/proc/self/maps") as f:
-        for line in f:
-            path = line.split()[-1]
-            if "libamdhip64" in os.path.basename(path):
-                return path
-    return "libamdhip64.so"
+from atom.model_ops.engram.host_memory import _hip_runtime
 
 
 class Hip:
     def __init__(self):
         torch.cuda.current_device()
-        lib = ctypes.CDLL(_loaded_hip_library())
+        # torch's own libamdhip64: a ROCm wheel carries a second copy, and
+        # launches through it on torch's streams fail.
+        lib = _hip_runtime()
+        if lib is None:
+            raise OSError("no HIP runtime loaded in this process")
         lib.hipModuleLoad.restype = ctypes.c_int
         lib.hipModuleLoad.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
         lib.hipModuleGetFunction.restype = ctypes.c_int
@@ -51,7 +46,8 @@ class Hip:
 
     def launch(self, fn, grid, block, args):
         """1-D launch on torch's current stream; `block` must be the kernel's
-        __launch_bounds__ and `grid` sized for it."""
+        __launch_bounds__ and `grid` sized for it. Run it under the device the
+        kernel was loaded on (`load`)."""
         size = ctypes.c_size_t(ctypes.sizeof(args))
         extra = (ctypes.c_void_p * 5)(
             1,
@@ -79,52 +75,80 @@ class Hip:
         )
 
 
+class HipccError(subprocess.CalledProcessError):
+    """hipcc failed; its stderr, which `CalledProcessError` does not print, is
+    in the message."""
+
+    def __str__(self):
+        err = self.stderr
+        if isinstance(err, bytes):
+            err = err.decode(errors="replace")
+        err = (err or "").strip()
+        return f"{super().__str__()}\n{err}" if err else super().__str__()
+
+
+def hipcc_path():
+    return os.path.join(os.environ.get("ROCM_PATH", "/opt/rocm"), "bin", "hipcc")
+
+
 def _cache_dir():
-    """This user's code-object cache under the temp dir, private to them: a
-    directory another account owns, or one others can write to, could hold a
-    code object planted for this process to load, so it is refused (OSError:
-    the caller keeps its other backend)."""
-    path = os.path.join(tempfile.gettempdir(), f"atom_hip_cache_{os.getuid()}")
+    """The code objects' directory under ATOM's cache root (`~/.cache/atom`,
+    as `atom.utils.backends.VLLM_CACHE_ROOT`), created private. A directory
+    that is not ours or that group or others can write is refused: its `.co`
+    files are loaded into the process."""
+    path = os.path.join(os.path.expanduser("~/.cache/atom"), "hip")
     os.makedirs(path, mode=0o700, exist_ok=True)
     st = os.lstat(path)
-    if (
-        not stat.S_ISDIR(st.st_mode)
-        or st.st_uid != os.getuid()
-        or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-    ):
-        raise OSError(f"{path} is not a directory private to this user")
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+        raise PermissionError(f"{path} is not a directory owned by this user")
+    if st.st_mode & 0o022:
+        raise PermissionError(f"{path} is writable by group or others")
     return path
 
 
 def _code_object(src, flags):
+    """The code object of `src` built with `flags`, from the cache when the
+    source and the whole hipcc command are the same."""
+    hipcc = hipcc_path()
+    args = ["--genco", "--offload-arch=gfx942", "-O3", *flags]
     with open(src, "rb") as f:
-        digest = hashlib.sha256(f.read() + " ".join(flags).encode()).hexdigest()[:16]
+        key = f.read() + "\0".join([hipcc, *args]).encode()
+    digest = hashlib.sha256(key).hexdigest()[:16]
     cache_dir = _cache_dir()
     name = os.path.splitext(os.path.basename(src))[0]
     co = os.path.join(cache_dir, f"{name}_{digest}.co")
     if not os.path.exists(co):
-        hipcc = os.path.join(os.environ.get("ROCM_PATH", "/opt/rocm"), "bin", "hipcc")
         fd, tmp = tempfile.mkstemp(suffix=".co", dir=cache_dir)
         os.close(fd)
-        cmd = [hipcc, "--genco", "--offload-arch=gfx942", "-O3", *flags, "-o", tmp, src]
-        subprocess.run(cmd, check=True, capture_output=True)
-        os.replace(tmp, co)
+        try:
+            subprocess.run(
+                [hipcc, *args, "-o", tmp, src], check=True, capture_output=True
+            )
+            os.replace(tmp, co)
+        except subprocess.CalledProcessError as e:
+            raise HipccError(e.returncode, e.cmd, e.output, e.stderr) from None
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
     return co
 
 
-def load(src, names, flags=()):
+def load(src, names, flags=(), device=None):
     """`(hip, {name: function})` for the kernels `names` in HIP source `src`,
-    loaded on the current device: launch them only under that device. Raises
-    OSError, CalledProcessError or RuntimeError when it cannot build or load."""
-    hip = Hip()
-    module = ctypes.c_void_p()
-    hip.check(
-        hip.lib.hipModuleLoad(
-            ctypes.byref(module), _code_object(src, tuple(flags)).encode()
-        ),
-        "hipModuleLoad",
-    )
-    return hip, {n: _function(hip, module, n) for n in names}
+    loaded on CUDA device `device` (default: the current one). Module handles
+    belong to that device: launch them only under it. Raises OSError (also an
+    unsafe cache directory), CalledProcessError (`HipccError`) or RuntimeError
+    when it cannot build or load."""
+    with torch.cuda.device(device):
+        hip = Hip()
+        module = ctypes.c_void_p()
+        hip.check(
+            hip.lib.hipModuleLoad(
+                ctypes.byref(module), _code_object(src, tuple(flags)).encode()
+            ),
+            "hipModuleLoad",
+        )
+        return hip, {n: _function(hip, module, n) for n in names}
 
 
 def _function(hip, module, name):

@@ -158,6 +158,7 @@ def check_front(runner, layer_id, block, state, rope, cache, step, res_out, gate
         block.attn_norm.weight,
         **block.hc_options,
         norm_eps=block.attn_norm.eps,
+        rows_pack=block.hc_attn_rows_pack,
         **fold,
     )
     q_lora, kv_pre = attn.project_qkv(normed)
@@ -323,6 +324,7 @@ def check_post(runner, block, keys, residual, gates, rope, cache, step):
         sublayer_output=out,
         post_mix=post,
         combination=comb,
+        rows_pack=block.hc_ffn_rows_pack,
     )
     g = runner.gates_ffn
     parts = [_key_set_rows(runner, block.attn.spec, keys, cache)]
