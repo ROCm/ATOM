@@ -239,3 +239,36 @@ def test_start_again_switches_every_record_on():
     mgr._start_again()
     assert target.monitor.recording and draft.monitor.recording
     assert draft.monitor.record_flag().tolist() == [1]
+
+
+def test_a_placement_done_first_stops_its_record_while_another_goes_on(
+    monkeypatch,
+):
+    """With ATOM_EPLB_MAX_REBALANCES the target can reach its limit while the
+    draft still skips empty windows: the target's routes stop recording at
+    once, not only when the whole schedule ends."""
+    monkeypatch.setenv("ATOM_EPLB_MAX_REBALANCES", "1")
+    mgr, target, draft = _two_placements()
+    # Gated with an empty window: the draft's gate skips without counting.
+    draft.policy.gated = True
+    draft.meta.ep_size = 2
+    for _ in range(2):
+        _pass(target.monitor, [0, 1])
+        _step(mgr)
+    assert target.rebalance_count == 1 and draft.rebalance_count == 0
+    assert not mgr.rebalancing_stopped
+    assert target.stop_reason is not None and draft.stop_reason is None
+    assert not target.monitor.recording
+    assert target.monitor.record_flag().tolist() == [0]
+    # The draft still places: its routes keep recording.
+    assert draft.monitor.recording
+    # Later points skip the target; the draft finishing stops the schedule.
+    for _ in range(4):
+        _step(mgr)
+    assert target.rebalance_count == 1 and not mgr.rebalancing_stopped
+    _pass(draft.monitor, [0, 1])
+    draft.policy.plan = lambda monitor, ctx: types.SimpleNamespace(layer_ids=[0])
+    for _ in range(5):
+        _step(mgr)
+    assert draft.rebalance_count == 1 and mgr.rebalancing_stopped
+    assert not draft.monitor.recording and not target.monitor.recording

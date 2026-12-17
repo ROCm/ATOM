@@ -2823,6 +2823,15 @@ class EPLBManager:
             for p in self.placements:
                 if not p.done(self.max_rebalances):
                     yield from self._rebalance(placement=p)
+                    # Its last point: stop its record now, not when the
+                    # others (e.g. a draft still skipping empty windows)
+                    # are done too.
+                    if p.stop_reason is None and p.done(self.max_rebalances):
+                        self._stop_placement(
+                            p,
+                            f"ATOM_EPLB_MAX_REBALANCES={self.max_rebalances} "
+                            "reached",
+                        )
             if self._schedule_done():
                 break
             for _ in range(self.rebalance_interval):
