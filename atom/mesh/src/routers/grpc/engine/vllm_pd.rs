@@ -2,7 +2,7 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 // Copyright (c) 2026 ATOM Project Contributors
 //! vLLM Mooncake P/D over gRPC: both legs sent at once, as the HTTP path's
-//! `dispatch_vllm_mooncake_internal` sends them.
+//! `PDRouter::dispatch_vllm_push_internal` sends them.
 //!
 //! - The pair context (engine id, bootstrap address, transfer id) is the HTTP
 //!   path's own: `VllmAdapter::prepare_pair` over the prefill info read from
@@ -187,12 +187,15 @@ struct PrefillTask {
 }
 
 impl PrefillTask {
+    /// A released leg may run for `release_deadline` more
+    /// (`RELEASED_PREFILL_DEADLINE`), then it is aborted.
     fn spawn(
         call: VllmCall,
         worker: String,
         load: Option<WorkerLoadGuard>,
         request_id: String,
         abort_on_release: bool,
+        release_deadline: Duration,
     ) -> Self {
         let (outcome_tx, outcome) = oneshot::channel();
         let (stop, mut stop_rx) = oneshot::channel::<()>();
@@ -205,13 +208,10 @@ impl PrefillTask {
                     // Dropping `run` aborts the leg on the worker.
                     Ok(()) => debug!(%request_id, prefill = %worker, "aborting vLLM prefill"),
                     Err(_) => {
-                        if tokio::time::timeout(RELEASED_PREFILL_DEADLINE, &mut run)
-                            .await
-                            .is_err()
-                        {
+                        if tokio::time::timeout(release_deadline, &mut run).await.is_err() {
                             warn!(
                                 %request_id, prefill = %worker,
-                                "released vLLM prefill did not end within {RELEASED_PREFILL_DEADLINE:?}; aborting it"
+                                "released vLLM prefill did not end within {release_deadline:?}; aborting it"
                             );
                         }
                     }
@@ -432,6 +432,7 @@ pub(crate) async fn dispatch_vllm_mooncake(
         prefill_load,
         payload.request_id.clone(),
         policy.abort_released_prefill,
+        RELEASED_PREFILL_DEADLINE,
     );
     let mut decode_call = VllmCall::new(decode_client, decode_req);
     // Armed once prefill finished, when a KV wait timeout is set.

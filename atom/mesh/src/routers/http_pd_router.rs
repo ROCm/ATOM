@@ -493,10 +493,12 @@ impl PrefillTask {
     /// Spawns `work`, which ends in P's failure or success. An explicit
     /// cancellation of the reservation aborts it; dropping the reservation
     /// does not, since an HTTP prefill may still be draining after decode ends.
+    /// A released P may run for `release_deadline` more ([`RELEASED_PREFILL_DEADLINE`]).
     fn spawn(
         work: impl std::future::Future<Output = Result<(), PrefillError>> + Send + 'static,
         mut canceled: tokio::sync::watch::Receiver<bool>,
         policy: PushPairPolicy,
+        release_deadline: Duration,
     ) -> Self {
         let (failed_tx, failed) = tokio::sync::oneshot::channel();
         let (succeeded_tx, succeeded) = tokio::sync::oneshot::channel();
@@ -528,10 +530,10 @@ impl PrefillTask {
             tokio::select! {
                 biased;
                 _ = &mut canceled => {},
-                done = tokio::time::timeout(RELEASED_PREFILL_DEADLINE, &mut work) => {
+                done = tokio::time::timeout(release_deadline, &mut work) => {
                     if done.is_err() {
                         warn!(
-                            "released prefill did not end within {RELEASED_PREFILL_DEADLINE:?}; aborting it"
+                            "released prefill did not end within {release_deadline:?}; aborting it"
                         );
                     }
                 }
@@ -1511,7 +1513,9 @@ impl PDRouter {
             }
             Ok(())
         };
-        let mut prefill_task = PrefillTask::spawn(work, placement.canceled.subscribe(), policy);
+        let canceled = placement.canceled.subscribe();
+        let mut prefill_task =
+            PrefillTask::spawn(work, canceled, policy, RELEASED_PREFILL_DEADLINE);
         // A streamed decode's one KV wait deadline, from P's success to D's
         // first bytes: D's headers must come by it too. A non-streamed decode
         // answers only with its whole reply, so it is not limited.

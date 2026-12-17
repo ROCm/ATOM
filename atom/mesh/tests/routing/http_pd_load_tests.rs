@@ -1795,6 +1795,34 @@ async fn vllm_kv_wait_limit_ends_a_streamed_decode_that_never_answers() {
     );
 }
 
+/// A released prefill whose worker never answers is dropped once its release
+/// deadline passes (`RELEASED_PREFILL_DEADLINE` in production, a short one
+/// here): its work, and so P's load, ends then.
+#[tokio::test]
+async fn released_vllm_prefill_is_dropped_at_its_deadline() {
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://p:8000")
+            .worker_type(WorkerType::Prefill {
+                bootstrap_port: None,
+            })
+            .build(),
+    );
+    let guard = WorkerLoadGuard::new(worker.clone(), None);
+    let work = async move {
+        let _guard = guard;
+        std::future::pending::<()>().await;
+        Ok(())
+    };
+    let (_cancel, canceled) = tokio::sync::watch::channel(false);
+    let deadline = Duration::from_millis(400);
+    let task = PrefillTask::spawn(work, canceled, MOONCAKE_PAIR_POLICY, deadline);
+    // Released: P keeps running, and keeps its load, until the deadline.
+    drop(task);
+    sleep(Duration::from_millis(150)).await;
+    assert_eq!(worker.load(), 1, "released before the deadline");
+    wait_load(&worker, 0).await;
+}
+
 /// The KV wait limit is one deadline from P's success to D's first bytes, D's
 /// response headers included: a streamed decode still holding its headers at
 /// the limit gets a 504 before any downstream headers and D is dropped; one

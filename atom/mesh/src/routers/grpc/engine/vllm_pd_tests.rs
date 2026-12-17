@@ -1295,6 +1295,7 @@ async fn dropped_prefill_leg_is_aborted_only_when_so_configured() {
             None,
             request_id.clone(),
             abort_on_release,
+            crate::core::placement::backend::RELEASED_PREFILL_DEADLINE,
         );
         wait_until(|| p.request_count() == 1).await;
         drop(leg);
@@ -1304,6 +1305,38 @@ async fn dropped_prefill_leg_is_aborted_only_when_so_configured() {
             "abort_on_release = {abort_on_release}"
         );
     }
+}
+
+/// A released leg whose worker never answers is aborted once its release
+/// deadline passes (`RELEASED_PREFILL_DEADLINE` in production, a short one
+/// here), and P's load ends then.
+#[tokio::test]
+async fn released_prefill_leg_is_aborted_at_its_deadline() {
+    let p = spawn_mock(Behavior::Hang).await;
+    let pw = prefill_worker(&p, 1);
+    let client = VllmEngineClient::connect_with(&p.url, 1).await.unwrap();
+    let req = to_vllm_prefill_leg(&payload(false), &json!({}), None);
+    let request_id = req.request_id.clone();
+    let load = crate::core::WorkerLoadGuard::new(pw.clone(), None);
+    let leg = super::PrefillTask::spawn(
+        super::VllmCall::new(client, req),
+        p.url.clone(),
+        Some(load),
+        request_id.clone(),
+        false,
+        Duration::from_millis(400),
+    );
+    wait_until(|| p.request_count() == 1).await;
+    // Released: it keeps running, and P keeps its load, until the deadline.
+    drop(leg);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        (p.abort_count(), pw.load()),
+        (0, 1),
+        "released before the deadline"
+    );
+    assert!(p.aborted(&request_id).await, "not aborted at the deadline");
+    wait_until(|| pw.load() == 0).await;
 }
 
 /// The prefill reply is read as soon as it comes, while decode still waits
