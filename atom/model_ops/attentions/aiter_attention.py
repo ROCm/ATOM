@@ -218,6 +218,10 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
     # EagleProposer fuses the per-draft-step position bump into
     # prepare_mtp_decode's kernel when this is set (block-paged MHA draft).
     fuse_mtp_decode_position_update = True
+    # MiniMax-M3.1's sharded index cache (`Config.index_cache_shards`); set in
+    # `__init__`, unsharded for a builder made without it.
+    _index_shards = 1
+    _index_shard_rank = 0
 
     def __init__(
         self,
@@ -232,6 +236,11 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         sparse_cfg = getattr(text_config, "sparse_attention_config", None)
         self._has_sparse_attention = bool(sparse_cfg) and _is_minimax_m3_config(
             hf_config
+        )
+        # MiniMax-M3.1's DCP (`Config.index_cache_shards`): the index key cache is
+        # sharded over the TP ranks, a sparse block per owner (`index_shards`).
+        self._index_shards = int(
+            getattr(model_runner.config, "index_cache_shards", 1) or 1
         )
         self._dense_decode_metadata_read = _dense_decode_metadata_read(model_runner)
         if not self._dense_decode_metadata_read:
@@ -328,6 +337,9 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             if self._has_sparse_attention
             else {}
         )
+        self._index_shard_rank = 0
+        if self._index_shards > 1:
+            self._init_index_shards(i32_kwargs)
         self._pa_decode_bf16_asm_enabled = (
             use_pa_decode_bf16_asm() and model_runner.block_size == 256
         )
@@ -365,6 +377,94 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         self.model_runner.forward_vars.update(pa_persistent_metadata)
         if model_runner.config.enable_tbo:
             self._allocate_ubatch_buffers(max_qlen)
+
+    @property
+    def draft_entry_pages(self) -> int:
+        """Pages of this builder one entry of an own-pool draft spans
+        (`DraftKvBuilder.kv_pool`). MiniMax-M3's DSpark draft reads its pool by
+        the scheduler's entries (a page-16 table of ``entry_tokens / 16`` pages an
+        entry, `MiniMaxM3DSpark.prepare_paged_block` / `_block_meta_kernel`), so
+        its entry is the whole block ratio; any other draft's is one page, and a
+        scheduler block of several of them stays refused there."""
+        return self.block_ratio if self._has_sparse_attention else 1
+
+    def _init_index_shards(self, i32_kwargs: dict) -> None:
+        """A sharded index cache's rank and its decode buffers: persistent,
+        because the captured decode reads the pointers baked in at capture and
+        `_shard_index` refills them every step outside the graph."""
+        if not self._has_sparse_attention or self.block_ratio != self._index_shards:
+            # `fold_m3_index_dcp` makes the scheduler block 128 x shards, which
+            # this backend pages at 128: one sub-block a shard.
+            raise ValueError(
+                f"a sharded index cache ({self._index_shards} shards) needs "
+                "MiniMax-M3 sparse attention with one 128-token sub-block a shard "
+                f"per scheduler block, got block ratio {self.block_ratio}"
+            )
+        from atom.distributed.indexer_cp import get_indexer_cp_rank
+
+        self._index_shard_rank = get_indexer_cp_rank()
+        var = self.model_runner.forward_vars
+        var["sparse_attention_index_block_tables"] = torch.empty(
+            (self.max_bs, self.max_num_blocks_per_seq), **i32_kwargs
+        )
+        # Not named "*slot_mapping": `cache_write_targets` takes every forward
+        # var with that suffix as a host-published `CpuGpuBuffer` to blank. This
+        # one is a GPU tensor derived from `slot_mapping` at each metadata build
+        # (the capture's too), so blanking its source blanks it.
+        var["sparse_attention_index_slots"] = torch.empty(
+            self.max_num_batched_tokens, dtype=torch.int64, device=self.device
+        )
+
+    def _shard_index(self, sparse_metadata, sparse_block_tables):
+        """Under a sharded index cache: the decode step's index slots (the
+        writers') and each block's index page (the CP scorer's), into the
+        persistent buffers. Nothing without one."""
+        if getattr(self, "_index_shards", 1) == 1:
+            return sparse_metadata
+        from atom.model_ops.minimax_m3.index_shards import (
+            index_block_table,
+            index_slot_mapping,
+        )
+
+        var = self.model_runner.forward_vars
+        sparse_metadata.index_slot_mapping = index_slot_mapping(
+            sparse_metadata.slot_mapping,
+            self._index_shards,
+            self._index_shard_rank,
+            out=var["sparse_attention_index_slots"],
+        )
+        sparse_metadata.decode.index_block_table = index_block_table(
+            sparse_block_tables,
+            self._index_shards,
+            out=var["sparse_attention_index_block_tables"],
+        )
+        return sparse_metadata
+
+    def _shard_prefill_index(self, sparse_metadata, batch, prefix: str):
+        """Under a sharded index cache: the prefill's index slots (a fresh
+        tensor: an eager step, and two TBO micro-batches' are alive at once) and
+        the plan that gathers the owners' pages of its requests for the TP
+        scorer (`index_shards.IndexGatherPlan`). Nothing without one."""
+        if getattr(self, "_index_shards", 1) == 1:
+            return sparse_metadata
+        from atom.model_ops.minimax_m3.index_shards import (
+            index_slot_mapping,
+            make_index_gather_plan,
+        )
+
+        var = self.model_runner.forward_vars
+        bs = sparse_metadata.num_prefills
+        sparse_metadata.index_slot_mapping = index_slot_mapping(
+            sparse_metadata.slot_mapping, self._index_shards, self._index_shard_rank
+        )
+        sparse_metadata.prefill.index_gather = make_index_gather_plan(
+            var[f"{prefix}block_tables"].np[:bs],
+            np.asarray(batch.context_lens[:bs], dtype=np.int64),
+            self._index_shards,
+            self._index_shard_rank,
+            self.device,
+        )
+        return sparse_metadata
 
     def h2d_group_members(self) -> dict[str, tuple[str, ...]]:
         # Ready together before the CSR kernel, sharing prefill destinations
@@ -525,6 +625,10 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         """
         if not self._has_sparse_attention:
             return None
+        if getattr(self, "_index_shards", 1) > 1:
+            # A sharded index: an entry keeps the index of the one sub-block this
+            # rank owns (`index_shards`), its K/V all of them.
+            entry_tokens //= self._index_shards
 
         config = self.model_runner.config
         text_config = getattr(config.hf_config, "text_config", config.hf_config)
@@ -839,6 +943,12 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
 
         if not self.kv_pools:
             return None
+        # A sharded index cache (M3.1 DCP) publishes the same fields: an entry's
+        # index rows are then the `block_size` rows of the sub-block this rank
+        # owns (`_index_cache_spec`), so its unit is a rank's own shard like the
+        # K/V's. Offload tiers store one shard per rank and load it back into the
+        # same rank (`minimax_m3.config.INDEX_DCP_OFFLOAD`, the only transfers it
+        # runs under); the namespace carries the shard count (`build_page_namespace`).
         index = self._index_cache_spec(self.block_size * self.block_ratio)
         index_rows = self.pool_rows.get(INDEX_ROWS, {})
         pages = []
@@ -1112,6 +1222,9 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 index_scorer=self._index_scorers.get(""),
                 nvfp4_kv=self.model_runner.config.kv_cache_dtype == "nvfp4",
             )
+            self._shard_prefill_index(
+                attn_metadata.sparse_attention_metadata, batch, prefix
+            )
 
     def _refuse_ragged_on_rectangular_layers(
         self, lengths: np.ndarray, max_seqlen_q: int
@@ -1220,6 +1333,10 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
     # shifted on the device (`consumes_device_verdict`, asked once a step before
     # the metadata; read and cleared by `finish_decode`).
     _device_verdict_step = False
+    # The step's MiniMax-M3 indexer mode (`ForwardMode.index_local`), which the
+    # runner sets before the step's metadata and each capture build while the
+    # indexer-CP gate is on; `finish_decode` and the capture build carry it.
+    index_local = False
 
     def consumes_device_verdict(self, batch: ScheduledBatch, max_seqlen_q: int) -> bool:
         """A verify window (``max_seqlen_q`` > 1) on a step the runner allows
@@ -1346,6 +1463,10 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                     if attn_metadata.ubatches is not None
                     else self._index_scorers.get("")
                 ),
+                index_local=self.index_local,
+            )
+            self._shard_index(
+                attn_metadata.sparse_attention_metadata, sparse_block_tables
             )
 
     def finish_ubatch(
@@ -1480,6 +1601,10 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 index_scorer=(
                     None if decode_ubatch_slices else self._index_scorers.get("")
                 ),
+                index_local=self.index_local,
+            )
+            self._shard_index(
+                attn_metadata.sparse_attention_metadata, sparse_block_tables
             )
 
         positions = var["positions"].copy_to_gpu(scheduled_tokens)

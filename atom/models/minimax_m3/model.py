@@ -761,10 +761,11 @@ def _register_deferred_tail_launch() -> None:
         moe_tail_ar.JOIN_FIRST_OK = join == "first"
         moe_tail_ar.ADDEND_POLL = join == "none"
         if join != "ar":
-            # the fused-router path names its top-k ids to the launch (this aiter's
-            # GEMM1 hands no route over): only where a tail behind the shared
+            # the fused-router path names its top-k ids to the launch (an aiter, or a
+            # step, whose GEMM1 hands no route over): only where a tail behind the shared
             # expert's stream can take the held-back GEMM2 at all ('ar': it cannot,
-            # and a GEMM2 held back for nothing would launch behind the join)
+            # and a GEMM2 held back for nothing is only issued later, from the
+            # all-reduce call)
             _moe_ops.set_routed_ids_scope(_tail_route_ids)
         if join != "ar":
             _log_once(
@@ -777,6 +778,20 @@ def _register_deferred_tail_launch() -> None:
                     "decode graphs (no stream join in front of it)"
                 )
                 + f" (ATOM_M3_MOE_TAIL_JOIN={join})",
+            )
+        if join == "none":
+            # Measured: at 16 users one decode step (1 request x 8 rows) sat in the
+            # launch's wait until its bound ran out (257.6 s), in 2 of 2 runs at the
+            # same point of the benchmark; a 1-user run of 48,627 steps had none. The
+            # launch waits inside its kernel for rows that another stream of the same
+            # GPU writes, and nothing orders that writer in front of it. The trigger
+            # is not isolated.
+            logger.warning(
+                "ATOM_M3_MOE_TAIL_JOIN=none is for 1-user experiments only: the MoE "
+                "tail launch waits in its kernel for the shared expert's rows from "
+                "another stream of the same GPU, and at 16 users one decode step "
+                "stalled for the wait's whole bound (257.6 s) in 2 of 2 runs. Use "
+                "the default ('ar') for anything else."
             )
 
 class MiniMaxM3MoE(nn.Module):

@@ -936,6 +936,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # occupancy in the block scorer, winning above ~1M batch*context tokens and
     # losing below. Unset leaves the config field alone.
     "ATOM_M3_INDEXER_CP": lambda: os.getenv("ATOM_M3_INDEXER_CP"),
+    # The indexer-CP gate, as ops overrides for dcp_config: a decode step of at
+    # most LOCAL_MAX_BS requests whose longest context is below MIN_CTX tokens
+    # runs the TP-local indexer on decode graphs recorded for it
+    # (`index_local_step`). Unset leaves the config fields (0: CP on every
+    # step, today's kernels and graphs; 2).
+    "ATOM_M3_INDEXER_CP_MIN_CTX": lambda: _optional_int_env(
+        "ATOM_M3_INDEXER_CP_MIN_CTX", min_value=0
+    ),
+    "ATOM_M3_INDEXER_CP_LOCAL_MAX_BS": lambda: _optional_int_env(
+        "ATOM_M3_INDEXER_CP_LOCAL_MAX_BS", min_value=1
+    ),
+    # Validation only: every gated step, all TP ranks agree on the step's mode
+    # over the CPU group before it launches, and raise instead of hanging.
+    "ATOM_M3_INDEXER_CP_AGREE_CHECK": lambda: _flag_env(
+        "ATOM_M3_INDEXER_CP_AGREE_CHECK"
+    ),
     # MiniMax-M3 sequence-parallel prefill (atom/models/minimax_m3/sp_prefill.py),
     # in ATOM's own engine (not the vLLM / SGLang plugins) under pure TP only (no
     # PP / DP / PCP): from ATOM_M3_SP_MIN_TOKENS tokens (each TBO micro-batch from
@@ -1225,6 +1241,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # "first": the join in front of the one launch (GEMM2 behind it). "none":
     # no join in a recorded decode graph; the launch waits for the addend's
     # rows itself (the data is its own flag), the step's last layer joins.
+    # "none" is for 1-user experiments only: at 16 users one decode step sat
+    # in that wait until its bound ran out (257.6 s) in 2 of 2 runs (none in
+    # a 1-user run); the model logs a warning when it is set.
     "ATOM_M3_MOE_TAIL_JOIN": lambda: (
         os.getenv("ATOM_M3_MOE_TAIL_JOIN", "ar").strip().lower() or "ar"
     ),
@@ -2178,6 +2197,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # once the group has no decode. A release whose forward also decodes (mixed
     # batching) arms no interval, as no mixed forward does: intended.
     "ATOM_PREFILL_INITIAL_RAMP": lambda: _flag_env("ATOM_PREFILL_INITIAL_RAMP"),
+    # --prefill-admit-policy adaptive only (off by default, "1" enables): under a
+    # sustained backlog the throughput rule alone decides the cycle, without the
+    # 40-decision floor; the floor then bounds only the product rule
+    # (`PrefillDelayer._adapt_decide`, the module-level comment of
+    # prefill_delayer.py).
+    "ATOM_PREFILL_ADAPTIVE_BACKLOG_NO_FLOOR": lambda: _flag_env(
+        "ATOM_PREFILL_ADAPTIVE_BACKLOG_NO_FLOOR"
+    ),
     # Order of the waiting queue at prefill admission (`Scheduler._order_waiting`).
     # "fcfs": arrival order. "cached_first": the fewest prompt tokens left to
     # compute (prompt minus the HBM prefix hit or the offload tier's known

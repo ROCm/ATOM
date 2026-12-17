@@ -749,13 +749,14 @@ def test_overload_paced_by_eoq_without_cap():
 # ---- backlog (closed loop, passes at capacity) ----
 
 
-def _backlog(t0_rule=None, fixed=None, ticks=16000, seed=0, fin_us=0.0):
+def _backlog(t0_rule=None, fixed=None, ticks=16000, seed=0, fin_us=0.0, no_floor=False):
     """A closed-loop backlog calibrated to the measured c512 load peak: 300
     requests in the system (waiting + decoding), a pass admits at most 32 and
     stalls the batch ~282 ms, a decoding request finishes w.p. 1/190 a step and
     rejoins the queue, the decode step is 12.4 ms + 35 us a seq (fin_us more
     per completion). fixed: release every `fixed` decisions instead of the
     adaptive rule. t0_rule="mean_step": charge the whole mean step as T0.
+    no_floor: ATOM_PREFILL_ADAPTIVE_BACKLOG_NO_FLOOR (backlog_no_floor).
     Returns (mean decisions between passes, mean decode batch), second half."""
     rng = random.Random(seed)
     clk = _Clock()
@@ -765,6 +766,7 @@ def _backlog(t0_rule=None, fixed=None, ticks=16000, seed=0, fin_us=0.0):
         max_num_batched_tokens=MNBT,
         clock=clk,
         admit_policy="adaptive",
+        backlog_no_floor=no_floor,
     )
     if t0_rule == "mean_step":
         # the rule charging the whole mean step: a slope that never
@@ -917,6 +919,105 @@ def test_sustained_backlog_respects_the_floor(monkeypatch):
             break
     assert n == _DEFAULT_FLOOR, n
     assert d._adapt_last_fire[0] == "backlog"
+
+
+def test_backlog_no_floor_is_off_by_default_and_adaptive_only():
+    assert _adaptive().backlog_no_floor is False
+    d = PrefillDelayer(
+        dp_size=1,
+        cpu_group=None,
+        max_num_batched_tokens=MNBT,
+        prefill_decode_interval=8,
+        backlog_no_floor=True,
+    )
+    # the interval policy has no floor to lift
+    assert d.backlog_no_floor is False
+
+
+def test_backlog_no_floor_env_default_off(monkeypatch):
+    from atom.utils import envs
+
+    monkeypatch.delenv("ATOM_PREFILL_ADAPTIVE_BACKLOG_NO_FLOOR", raising=False)
+    assert envs.ATOM_PREFILL_ADAPTIVE_BACKLOG_NO_FLOOR is False
+    monkeypatch.setenv("ATOM_PREFILL_ADAPTIVE_BACKLOG_NO_FLOOR", "1")
+    assert envs.ATOM_PREFILL_ADAPTIVE_BACKLOG_NO_FLOOR is True
+
+
+def _no_floor_adaptive():
+    return PrefillDelayer(
+        dp_size=1,
+        cpu_group=None,
+        max_num_batched_tokens=MNBT,
+        admit_policy="adaptive",
+        backlog_no_floor=True,
+    )
+
+
+def test_backlog_no_floor_fires_the_throughput_rule_under_the_floor(monkeypatch):
+    # the inputs of test_sustained_backlog_respects_the_floor: W 1000 * T_d
+    # 2 ms against C 100 ms * B 10 fires on the first decision once the floor
+    # no longer holds a sustained backlog
+    monkeypatch.setattr(pd_mod, "_FLOOR_TICKS", _DEFAULT_FLOOR)
+    d = _no_floor_adaptive()
+    red = _zeros(d)
+    at = d._adapt_at
+    red[at : at + 6] = [1000, 1, 100000, 1, 1, 2000]
+    d._adapt_backlog_prev = True
+    assert d._adapt_decide(list(red), 10, 0)
+    assert d._adapt_last_fire[0] == "backlog"
+    assert d._adapt_last_fire[1] == 1
+
+
+def test_backlog_no_floor_keeps_the_throughput_threshold(monkeypatch):
+    # the floor is lifted, not the rule: W 10 * T_d 2 ms against C 100 ms *
+    # B 90 still takes 450 decisions (test_sustained_backlog_uses_the_throughput_rule)
+    monkeypatch.setattr(pd_mod, "_FLOOR_TICKS", _DEFAULT_FLOOR)
+    d = _no_floor_adaptive()
+    red = _zeros(d)
+    at = d._adapt_at
+    red[at : at + 6] = [10, 1000, 100000, 1, 1, 2000]
+    d._adapt_backlog_prev = True
+    n = 0
+    while True:
+        n += 1
+        if d._adapt_decide(list(red), 90, 0):
+            break
+    assert n == 450, n
+
+
+@pytest.mark.parametrize(
+    "backlog_now,backlog_prev", [(1, False), (0, True), (0, False)]
+)
+def test_backlog_no_floor_keeps_the_floor_for_the_product_rule(
+    monkeypatch, backlog_now, backlog_prev
+):
+    # no sustained backlog (one pass's leftover, a cleared backlog, none): the
+    # product rule decides and the floor still holds it. W 1000 * T0 100 ms
+    # against C 100 ms * (B 10 + W 1000) would fire on the second decision.
+    monkeypatch.setattr(pd_mod, "_FLOOR_TICKS", _DEFAULT_FLOOR)
+    d = _no_floor_adaptive()
+    red = _zeros(d)
+    at = d._adapt_at
+    red[at : at + 6] = [1000, 100000, 100000, 1, backlog_now, 2000]
+    d._adapt_backlog_prev = backlog_prev
+    n = 0
+    while True:
+        n += 1
+        if d._adapt_decide(list(red), 10, 0):
+            break
+    assert n == _DEFAULT_FLOOR, n
+    assert d._adapt_last_fire[0] == "adaptive"
+
+
+def test_backlog_no_floor_admits_more_often_than_the_floor(monkeypatch):
+    # the closed-loop backlog plant with the shipped floor: the floor runs it at
+    # the 40 cadence (test_floor_backlog_runs_the_floor_cadence); lifted, the
+    # throughput rule admits more often and the decode batch holds more seqs
+    monkeypatch.setattr(pd_mod, "_FLOOR_TICKS", _DEFAULT_FLOOR)
+    gap_floor, b_floor = _backlog()
+    gap_lift, b_lift = _backlog(no_floor=True)
+    assert gap_lift < 0.9 * gap_floor, (gap_lift, gap_floor)
+    assert b_lift > b_floor, (b_lift, b_floor)
 
 
 def test_fire_restarts_arrivals_and_keeps_the_reduced_backlog():

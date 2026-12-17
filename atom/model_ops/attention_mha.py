@@ -28,6 +28,7 @@ from atom.model_ops.base_attention import (
     window_left,
 )
 from atom.model_ops.minimax_m3.geometry import SPARSE_BLOCK_SIZE
+from atom.model_ops.minimax_m3.index_shards import index_write_slots
 from atom.utils import envs
 from atom.utils.decorators import mark_trace
 from atom.utils.forward_context import ForwardContext, get_forward_context
@@ -1722,8 +1723,6 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             not envs.ATOM_M3_AQ
             or self.indexer_cp_group is None
             or self.num_idx_heads != 4
-            # a sharded index cache (not on this branch) is not the launch's layout
-            or getattr(self, "index_shard", (0, 1))[1] != 1
         ):
             return None
         try:
@@ -1733,6 +1732,11 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         sm = self._sparse_metadata(get_forward_context())
         decode_md = getattr(sm, "decode", None)
         if decode_md is None or getattr(sm, "prefill", None) is not None:
+            return None
+        if getattr(decode_md, "index_block_table", None) is not None:
+            # a sharded index cache (M3.1 DCP, `index_shards`): the launch writes
+            # the index keys at ``slot_mapping`` and scores the K/V block table,
+            # not the rank's own index pages
             return None
         if getattr(sm, "index_local", False):
             # a step that scores its own head only (indexer CP gated by context
@@ -1829,7 +1833,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         )
 
     def _fused_qkv_chain(self, x, x_scale, q, position, k_cache, v_cache, k_scale,
-                         v_scale, slot_mapping):  # fmt: skip
+                         v_scale, slot_mapping, index_slot_mapping):  # fmt: skip
         """The QKV GEMM + norm / RoPE + NVFP4 K/V and index inserts in one aiter
         launch, writing what fused_qknorm_idxrqknorm writes; (q_out, index_q), or
         None where the chain does not take the call."""
@@ -1907,7 +1911,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 _minimax_m3_cos_sin_cache(self.rotary_emb, q),
                 position,
                 slot_mapping,
-                slot_mapping,  # the index keys' slots: the same mapping on this branch
+                # the index keys' slots: ``slot_mapping`` itself here, as a sharded
+                # index cache never takes this launch (`_aq1_decode`)
+                index_slot_mapping,
                 k_cache,
                 v_cache,
                 k_scale,
@@ -1957,7 +1963,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             _minimax_m3_cos_sin_cache(self.rotary_emb, q),
             position,
             slot_mapping,
-            slot_mapping,
+            index_slot_mapping,
             k_cache,
             v_cache,
             k_scale,
@@ -2039,12 +2045,15 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         if sparse_metadata is None:
             sparse_metadata = attn_metadata
         slot_mapping = sparse_metadata.slot_mapping
+        # A sharded index cache (M3.1 DCP) writes only the keys of blocks this
+        # rank owns, at their own slots; else the K/V slots.
+        index_slots = index_write_slots(sparse_metadata)
         x_scale, self._fused_x_scale = self._fused_x_scale, None
         if x_scale is not None:
             # ATOM_M3_FUSED_QKV_CHAIN: `qkv` is the QKV GEMM's MXFP8 input.
             fused = self._fused_qkv_chain(
                 qkv, x_scale, q, position, k_cache, v_cache, k_scale, v_scale,
-                slot_mapping,
+                slot_mapping, index_slots,
             )  # fmt: skip
             if fused is not None:
                 q_out, index_q = fused
@@ -2085,13 +2094,13 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             fused_index_cache = self.index_cache
             fused_index_scale = self.index_scale
             fused_index_cache_dtype = "nvfp4"
-            fused_index_slot_mapping = slot_mapping
+            fused_index_slot_mapping = index_slots
         elif index_fp4:
             fused_index_cache = _step_stage(self.index_stage, num_tokens, page_dim=1)
             fused_index_slot_mapping = self.index_stage_slots[:num_tokens]
         else:
             fused_index_cache = self.index_cache
-            fused_index_slot_mapping = slot_mapping
+            fused_index_slot_mapping = index_slots
 
         if self.kv_nvfp4:
             # The gfx1250 NVFP4 pool, written straight: payload [pages, Hkv, 128,
@@ -2203,7 +2212,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
 
             index_fp4_store(
                 self.index_stage.view(-1, self.index_head_dim),
-                slot_mapping,
+                index_slots,
                 self.index_cache,
                 self.index_scale,
             )
@@ -2272,7 +2281,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             cos_sin_cache,
             position,
             sparse_metadata.slot_mapping,
-            sparse_metadata.slot_mapping,
+            index_write_slots(sparse_metadata),
             kv_pages,
             self.index_cache.view(-1, 128, 72),
             self.nvfp4_k_scale,
@@ -2508,6 +2517,8 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             max_seq_len,
             # index_q_shape already separates CP (T,4,128) from TP (T,1,128),
             # but the arm is what decides the value's meaning; keep it explicit.
+            # A CP layer's TP-local step keys (T,4,128) too, taken before its
+            # head slice: its mode tells it apart ("decode_local").
             self.indexer_cp_group is not None,
         )
 
@@ -2639,9 +2650,27 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 # exactly the head this rank would have projected alone, so the
                 # slice is an identity, not an approximation.
                 index_q = index_q[:, self.indexer_cp_rank : self.indexer_cp_rank + 1]
+            index_cache, index_scale, score_table = (
+                self.index_cache,
+                self.index_scale,
+                None,
+            )
+            if prefill_md.index_gather is not None:
+                # A sharded index cache (M3.1 DCP): the TP scorer reads every block
+                # of its requests, so the owners' pages are gathered first, once a
+                # layer, and the scorer reads them where the plan's table says.
+                from atom.model_ops.minimax_m3.index_shards import gather_index_pages
+
+                index_cache, index_scale = gather_index_pages(
+                    self.index_cache,
+                    self.index_scale,
+                    prefill_md.index_gather,
+                    self.indexer_cp_group.device_group,
+                )
+                score_table = prefill_md.index_gather.table
             selected = minimax_m3_index_topk(
                 index_q,
-                self.index_cache,
+                index_cache,
                 block_tables,
                 cu_seqlens_q,
                 seq_lens,
@@ -2655,8 +2684,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 self.scale,
                 n_valid_column_per_row=sparse_metadata.n_valid_column_per_row,
                 index_scorer=self._index_scorer(sparse_metadata),
-                index_kv_scale=self.index_scale,
+                index_kv_scale=index_scale,
                 score_reserve=self._prefill_score_reserve(),
+                score_block_table=score_table,
                 **self._select_kwargs(),
             )
             topk_idx, sparse_bt, sparse_ctx = self._selection_triple(selected)
@@ -2804,6 +2834,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         max_seq_len,
         max_query_len,
         index_scorer=None,
+        index_block_table=None,
     ):
         """Decode top-k with the context sharded across the indexer-CP group.
 
@@ -2811,6 +2842,11 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         shard's own top-k, exchange, then merge to the global top-k for the one
         head this rank owns. The result is bit-identical to the TP path, so this
         is an exact swap and not an approximation.
+
+        ``index_block_table``: each block's index page where the index cache is
+        sharded (M3.1 DCP: this rank keeps only the blocks it scores, at
+        `index_shards.index_block_table`'s pages); ``block_table`` stays the K/V
+        pages the selection emits.
 
         Only the shard's own top-k crosses the wire, so the payload is
         world*topk keys per token at any context length.
@@ -2834,6 +2870,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         )
 
         global_blocks = block_table.shape[1]
+        score_table = block_table if index_block_table is None else index_block_table
         aq1, self._aq1_scores = getattr(self, "_aq1_scores", None), None
         scores = None
         if aq1 is not None and aq1[:3] == (
@@ -2854,7 +2891,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             scores = indexer_context_scores_fp4(
                 index_q,
                 self.index_cache,
-                block_table,
+                score_table,
                 seq_lens,
                 max_seq_len,
                 max_query_len,
@@ -2865,7 +2902,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             scores = indexer_context_scores(
                 index_q,
                 self.index_cache,
-                block_table,
+                score_table,
                 seq_lens,
                 max_seq_len,
                 self.indexer_cp_rank,
@@ -2986,9 +3023,15 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         decode_md = sparse_metadata.decode
         assert decode_md is not None, "sparse decode metadata missing"
         max_query_len = getattr(decode_md, "max_query_len", 1)
+        # Under indexer CP, the step's mode (`index_local_step`, one for every
+        # rank): a TP-local step scores this rank's own head over every block,
+        # with no candidate exchange.
+        index_local = self.indexer_cp_group is not None and getattr(
+            sparse_metadata, "index_local", False
+        )
 
         topk_key = self._topk_cache_key(
-            "decode",
+            "decode_local" if index_local else "decode",
             index_q,
             decode_md.block_table,
             decode_md.seq_lens,
@@ -3019,6 +3062,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             if index_q is None:
                 raise RuntimeError("MiniMax-M3 index cache miss on a skip-index layer")
             index_q = index_q[:rows]
+            if index_local:
+                # head r of the replicated projection, as prefill reads it
+                index_q = index_q[:, self.indexer_cp_rank : self.indexer_cp_rank + 1]
             if self._fused_verify_topk(index_q, max_query_len):
                 # gfx950, the NVFP4 pool: the attention reads top-k ids only.
                 from atom.model_ops.minimax_m3.nvfp4_kernels.nvfp4 import Nvfp4Cache
@@ -3077,7 +3123,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                     fused_scores = minimax_m3_index_score_decode(*index_args)
                 fused_select = True
                 sparse_bt = sparse_ctx = None
-            elif self.indexer_cp_group is not None:
+            elif self.indexer_cp_group is not None and not index_local:
                 selected = self._cp_index_topk_decode(
                     index_q,
                     decode_md.block_table,
@@ -3085,6 +3131,13 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                     sparse_metadata.max_seq_len,
                     max_query_len,
                     index_scorer=self._index_scorer(sparse_metadata),
+                    index_block_table=decode_md.index_block_table,
+                )
+            elif decode_md.index_block_table is not None:
+                # `Config` keeps indexer CP on under a sharded index; the TP
+                # scorer below would read pages this rank does not hold.
+                raise RuntimeError(
+                    "a sharded MiniMax-M3 index cache is read by the CP scorer only"
                 )
             else:
                 selected = minimax_m3_index_topk_decode(

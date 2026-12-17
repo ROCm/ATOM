@@ -224,6 +224,9 @@ class DraftKvBuilder(PoolRowsMixin):
         # it as a device pointer. Built at the first bind, never in a forward.
         self._kv_scale_tensor = None
         self._kv_pool = None
+        # Target-builder pages one entry of the pool spans: the target builder's
+        # block ratio where the pool rides its block (`kv_pool`), else 1.
+        self._entry_pages = 1
         self.num_blocks = 0  # set in allocate_kv_cache_tensors
 
     @property
@@ -252,11 +255,22 @@ class DraftKvBuilder(PoolRowsMixin):
         if self._kv_pool is None:
             layers = self.row_counts()[DRAFT_KV_ROWS]
             block_size = self._block_size
+            entry = {}
             if block_size is None:
-                block_size = self.model_runner.attn_metadata_builder.block_size
+                target = self.model_runner.attn_metadata_builder
+                block_size = target.block_size
+                # A scheduler block of several target pages that the draft reads
+                # by entry (`draft_entry_pages`: MiniMax-M3's sparse pages under a
+                # larger --block-size or its DCP, its DSpark draft): one entry
+                # spans them all, as the target's pool does, so an entry is still
+                # one scheduler block and its pages are the target's.
+                self._entry_pages = getattr(target, "draft_entry_pages", 1)
+                if self._entry_pages > 1:
+                    entry = {"blocks_per_entry": self._entry_pages}
             self._kv_pool = self._make_pool(
                 layers=layers,
                 target_block_size=block_size,
+                **entry,
             )
         return self._kv_pool
 
@@ -295,12 +309,13 @@ class DraftKvBuilder(PoolRowsMixin):
         # makes this the check that the target's and the scheduler's agree.
         # Raised and not asserted because `python -O` drops what it does not
         # run, and a short pool reads the next request's page rather than fault.
-        if pool.block_size != runner.block_size:
+        if pool.block_size * self._entry_pages != runner.block_size:
             raise ValueError(
-                f"the draft's blocks are {pool.block_size} tokens and the "
-                f"scheduler's {runner.block_size}; a draft is allocated one "
-                "entry per scheduler block and indexed by the target's block "
-                "tables, so all three are one number"
+                f"the draft's blocks are {pool.block_size} tokens "
+                f"({self._entry_pages} an entry) and the scheduler's "
+                f"{runner.block_size}; a draft is allocated one entry per "
+                "scheduler block and indexed by the target's block tables, so "
+                "all three are one number"
             )
         self.num_blocks = blocks
         pool.allocate(blocks, runner.device, buf=buf)

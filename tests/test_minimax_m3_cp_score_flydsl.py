@@ -88,6 +88,10 @@ CASES = [
     (6, [17000, 3000, 1290, 40000, 6400, 100000], 131072, 8, 4, 4, "raw"),
     (8, [20000, 140000, 5, 130, 7000, 99999, 128, 256], 262144, 8, 2, 2, "rand"),
     (3, [70000, 5000, 129], 131072, 8, 4, 1, "rand"),
+    # C8 decode shapes (one or two requests x DSpark K=7), up to the 1M bound
+    (1, [110000], 131072, 8, 4, 4, "rand"),
+    (2, [300000, 8192], 1 << 20, 8, 4, 4, "rand"),
+    (1, [1 << 20], 1 << 20, 8, 4, 4, "rand"),
 ]
 
 
@@ -105,13 +109,13 @@ def test_flydsl_scores_match_triton(case, monkeypatch):
         args = (q, payload, bt, seq, bound, rank, world, mq, D**-0.5)
         monkeypatch.setenv("ATOM_M3_CP_SCORE_FLYDSL", "0")
         assert not envs.ATOM_M3_CP_SCORE_FLYDSL
-        ref = indexer_context_scores(*args, index_scale=scale, fill_dead_slots=False)
+        ref = indexer_context_scores(*args, index_scale=scale)
         monkeypatch.setenv("ATOM_M3_CP_SCORE_FLYDSL", "1")
         got = torch.full_like(ref, float("nan"))
         fly.cp_scores_fp4(
             q, payload, scale, bt, seq, bound, rank, world, mq, D**-0.5, got
         )
-        via = indexer_context_scores(*args, index_scale=scale, fill_dead_slots=False)
+        via = indexer_context_scores(*args, index_scale=scale)
         torch.cuda.synchronize()
         rb = torch.clamp((seq.long() + PAGE - 1) // PAGE, max=bound_blocks)
         live = torch.clamp((rb - rank + world - 1) // world, min=0)
@@ -157,7 +161,6 @@ def test_flydsl_scores_graph_replay(monkeypatch):
             mq,
             D**-0.5,
             index_scale=scale,
-            fill_dead_slots=False,
         )
         monkeypatch.setenv("ATOM_M3_CP_SCORE_FLYDSL", "1")
         torch.cuda.synchronize()
@@ -168,11 +171,14 @@ def test_flydsl_scores_graph_replay(monkeypatch):
         assert torch.equal(ref.view(torch.int32)[m], out.view(torch.int32)[m])
 
 
-@pytest.mark.parametrize("case", [0, 2, 4, 5, 6, 8])
+@pytest.mark.parametrize("case", [0, 2, 4, 5, 6, 8, 12, 13, 14])
 @pytest.mark.parametrize("init,local_keep", [(1, 1), (0, 2)])
-def test_flydsl_cp_selection_matches_tp(case, init, local_keep, monkeypatch):
+@pytest.mark.parametrize("strided", [False, True])
+def test_flydsl_cp_selection_matches_tp(case, init, local_keep, strided, monkeypatch):
     """End to end: FlyDSL shard scores -> shard top-k -> merge of the four
-    shards' keys equals each TP rank's own selection (ids, page table, bounds)."""
+    shards' keys equals each TP rank's own selection (ids, page table, bounds).
+    ``strided``: the TP reference reads the head as the indexer-CP gate's local
+    step does, a view of the four-head query (no copy)."""
     from atom.model_ops.minimax_m3.index_topk import minimax_m3_index_topk_decode
     from atom.model_ops.minimax_m3.indexer_candidate_exchange import (
         local_candidate_keys,
@@ -206,7 +212,6 @@ def test_flydsl_cp_selection_matches_tp(case, init, local_keep, monkeypatch):
                 mq,
                 D**-0.5,
                 index_scale=scale,
-                fill_dead_slots=False,
             ),
             seq,
             16,
@@ -224,7 +229,7 @@ def test_flydsl_cp_selection_matches_tp(case, init, local_keep, monkeypatch):
             torch.stack([k[h] for k in keys]), bt, seq, 16, init, local_keep, mq
         )
         ref = minimax_m3_index_topk_decode(
-            q[:, h : h + 1].contiguous(),
+            q[:, h : h + 1] if strided else q[:, h : h + 1].contiguous(),
             payload,
             bt,
             seq,

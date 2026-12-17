@@ -28,7 +28,7 @@ import torch
 import torch.distributed as dist
 
 from atom.config import get_current_atom_config
-from atom.distributed.group_agreement import group_agree
+from atom.distributed.group_agreement import group_agree, group_max_each
 from atom.mono.runtime.hip_ipc import check_hip_error, load_runtime
 from atom.plugin.prepare import is_plugin_mode
 from atom.utils import envs
@@ -75,6 +75,25 @@ def get_indexer_cp_rank() -> int:
 
 def get_indexer_cp_world_size() -> int:
     return get_indexer_cp_group().world_size
+
+
+def check_index_local_agrees(index_local: bool) -> None:
+    """``ATOM_M3_INDEXER_CP_AGREE_CHECK``: raise on every rank of the group when
+    its ranks did not all take ``index_local`` for this step
+    (`index_local_step`). Called before the step launches anything, so a split
+    fails here instead of leaving a CP rank spinning in the candidate mailbox.
+    One CPU all-reduce of the flag and its negation."""
+    group = get_indexer_cp_group()
+    if group.world_size == 1:
+        return
+    flag = int(index_local)
+    hi, neg_lo = group_max_each((flag, -flag), group.cpu_group)
+    if hi != -neg_lo:
+        raise RuntimeError(
+            "indexer CP gate: the TP ranks disagree on this decode step's indexer "
+            f"mode (rank {group.rank_in_group} took index_local={index_local}); "
+            "its inputs must be the broadcast batch and state every rank holds alike"
+        )
 
 
 # Above this many bytes of all-to-all payload, RCCL's launch overhead is

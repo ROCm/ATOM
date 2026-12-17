@@ -349,9 +349,10 @@ def keep_gemm2(args, kw, tp_gather, tokens: int) -> KeptGemm2 | None:
             _declined("keep_gemm2", f"{tokens} rows")
         return None
     if not (JOIN_FIRST_OK or ADDEND_POLL) and not SHARED_DOWN:
-        # no tail could take it: its addend is the shared expert's, still on a side stream (no registered shared
-        # down, no join mode that serves it), so the fused launch would decline and the held-back GEMM2 would only
-        # launch behind the stream join. An aiter that hands the route over (``tp_gather``) reaches here too.
+        # nobody could take the held-back GEMM2: the tail's addend still needs its stream join, no join mode
+        # lets the launch run with it, and no front registered a shared down. Held back, GEMM2 would only be
+        # issued later, from the all-reduce call (still ahead of that join); it stays where production issues
+        # it (read at call time: the caller sets the modes)
         return None
     from aiter.ops.flydsl.moe_deferred_tail import _defer_scope
 

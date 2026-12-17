@@ -415,6 +415,13 @@ def build_page_namespace(
         # and an FP8 tier's chunk would load into them. Added only when set,
         # so every other server's namespace is unchanged.
         document["sparse_kv_format"] = "nvfp4"
+    index_shards = int(getattr(config, "index_cache_shards", 1) or 1)
+    if index_shards > 1:
+        # MiniMax-M3.1's DCP: a rank's entry holds the index rows of one sub-block
+        # in `index_shards` (`models/minimax_m3/index_shards.py`), where an
+        # unsharded pool of the same block size holds all of them. Added only when
+        # sharded, so every other server's namespace is unchanged.
+        document["index_cache_shards"] = index_shards
     canonical = json.dumps(
         document,
         sort_keys=True,

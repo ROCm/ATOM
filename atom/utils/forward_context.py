@@ -199,6 +199,10 @@ class ForwardMode:
     # A PCP prefill's request groups, one a micro-batch of `ubatch_slices`,
     # each striped and reindexed on its own. None unless a PCP prefill splits.
     pcp_groups: "tuple[PcpBalGroup, ...] | None" = None
+    # The MiniMax-M3 indexer-CP gate's step (`index_local_step`): the sparse
+    # layers run the TP-local indexer and the step replays its request graph's
+    # "index_local" recording. Set once, after `_cut_ubatches`.
+    index_local: bool = False
 
     @property
     def decode_ubatch_slices(self) -> "tuple[UBatchSlice, ...] | None":
