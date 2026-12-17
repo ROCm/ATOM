@@ -10,7 +10,13 @@ buffer; the copy engine bumps the receiver's per-sender mori signal once the
 bytes have landed, and the consumer spins on that counter in another one-wave
 kernel on its compute stream right before it reads the rows. There are no side
 streams or events: the copies run on the copy engines under the compute
-kernels that follow the push.
+kernels that follow the push. Pushes and waits are kernels of their own, so
+the rows are written before a kernel boundary ahead of the copy, and read only
+in kernels after the wait's.
+
+The counters are zeroed at setup: their allocation leaves them uninitialized
+(about one rank in three on MI308X held garbage), which made every wait pass at
+once, or never.
 
 Reduce-scatter: the partial sums are pushed in row chunks, the blocks this rank
 does not own first, and each chunk is reduced as soon as it has landed.
@@ -82,7 +88,11 @@ def _build_kernels(rank: int, world: int):
     from flydsl._mlir.dialects import llvm, scf
     from flydsl.expr import gpu as fgpu
     from flydsl.expr.typing import Int32, Int64
-    from mori.cco.device.flydsl.signals import i32_type, signal_ptr
+    from mori.cco.device.flydsl.signals import (
+        i32_type,
+        signal_ptr,
+        signal_store_u32,
+    )
 
     default_stream = fx.Stream(None)
 
@@ -195,7 +205,29 @@ def _build_kernels(rank: int, world: int):
             grid=(1, 1, 1), block=[_WAVE, 1, 1], stream=stream
         )
 
-    return flyc, fx, push_all_run, push_one_run, wait_all_run
+    # The per-sender counters are not zeroed by their allocation: they can hold
+    # any value, so a wait could pass at once or never. Thread t sets the
+    # 64-bit counter of peer (rank + 1 + t) % world.
+    @flyc.kernel(known_block_size=[_WAVE, 1, 1])
+    def reset_all(dev_comm: Int64, value: Int32):
+        tid = fx.thread_idx.x
+        sdma = cco.DevComm(dev_comm).sdma()
+        if tid < world - 1:
+            peer = (tid + fx.Int32(rank + 1)) % fx.Int32(world)
+            slot = fx.Int64(sdma.signal_slot(peer, 0))
+            signal_store_u32(signal_ptr(slot), value)
+            signal_store_u32(signal_ptr(slot + fx.Int64(4)), 0)
+        fgpu.barrier()
+
+    @flyc.jit
+    def reset_all_run(
+        dev_comm: Int64, value: Int32, stream: fx.Stream = default_stream
+    ):
+        reset_all(dev_comm, value).launch(
+            grid=(1, 1, 1), block=[_WAVE, 1, 1], stream=stream
+        )
+
+    return flyc, fx, push_all_run, push_one_run, wait_all_run, reset_all_run
 
 
 class _MoriSdma:
@@ -219,8 +251,17 @@ class _MoriSdma:
             self._push_all_jit,
             self._push_one_jit,
             self._wait_all_jit,
+            self._reset_all_jit,
         ) = _build_kernels(self.rank, self.world)
         self._compiled = {}
+        self.received = 0
+
+    def reset(self, value: int = 0) -> None:
+        """Zero this rank's counters. Collective use only: before any peer
+        posts a put, and followed by a barrier before the first one. A
+        nonzero `value` is for tests: it leaves the counters as their
+        uninitialized allocation can."""
+        self._launch(self._reset_all_jit, self._dev_comm.ptr, value)
         self.received = 0
 
     def _launch(self, jit_fn, *args) -> None:
@@ -389,6 +430,9 @@ class SdmaCollectives:
             self._sdma = _MoriSdma(comm)
             if self._sdma.queues < 1:
                 self.error = "mori set up no SDMA queue (built without BUILD_CCO_SDMA?)"
+            else:
+                self._sdma.reset()
+                torch.cuda.synchronize(device)
         except Exception as e:  # noqa: BLE001 - mori / FlyDSL setup: agree, fall back
             self.error = f"mori SDMA setup failed: {e}"
         if self.error is not None:

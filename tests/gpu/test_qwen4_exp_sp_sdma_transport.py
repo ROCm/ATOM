@@ -8,7 +8,11 @@ result against a reference: the all-gather bit for bit, the reduce-scatter
 against the fp32 sum. Token counts not divisible by the TP size, several
 chunk / push counts and a slow producer (`torch.cuda._sleep`) cover the
 padding, the chunk offsets and the waits. Like a decoder, the steps
-alternate all-gather and reduce-scatter so both receive slots get reused."""
+alternate all-gather and reduce-scatter so both receive slots get reused.
+
+The signal counters are left holding garbage before setup, as their
+uninitialized allocation can: setup must zero them, or the first waits pass
+before the rows have landed."""
 
 import itertools
 import os
@@ -20,6 +24,8 @@ import torch.multiprocessing as mp
 
 HIDDEN = 2560
 CAPACITY = 16384
+# A counter value a wait would take as long since reached.
+GARBAGE = 0x40000000
 # (tokens, reduce-scatter chunks, all-gather pushes)
 STEPS = [
     (12000, 4, 4),
@@ -40,6 +46,14 @@ def _rank(rank, world, init_file, failures):
     )
     from atom.model_ops.qwen4_exp import sp_sdma
 
+    init = sp_sdma._MoriSdma.__init__
+
+    def init_with_garbage(self, comm):
+        init(self, comm)
+        self.reset(GARBAGE)
+        torch.cuda.synchronize()
+
+    sp_sdma._MoriSdma.__init__ = init_with_garbage
     group = dist.group.WORLD
     col = sp_sdma.get_sdma_collectives(CAPACITY, HIDDEN, torch.bfloat16, group)
     errors = []
