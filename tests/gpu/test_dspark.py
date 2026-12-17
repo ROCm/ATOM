@@ -17,11 +17,12 @@ import numpy as np
 import pytest
 import torch
 
-import atom.model_ops.spec_sampling.dspark_markov_sample as dspark_markov_sample_mod
+import atom.model_ops.spec_sampling.draft.dspark_markov_sample as dspark_markov_sample_mod
 import atom.spec_decode.drafter as mod_drafter
 import atom.utils.forward_context as forward_context_mod
 from atom.config import SpeculativeConfig
 from atom.model_ops import layernorm, linear, swiglu_oai
+from atom.model_ops.spec_sampling.draft.dspark_markov_sample import MarkovWork
 from atom.model_ops.v4_kernels.dspark_fp8_indices import DSparkIndexBuffers
 from atom.models.deepseek_v4_dspark import (
     DSparkConfidenceHead,
@@ -111,19 +112,19 @@ def test_semi_autoregressive_bias_changes_argmax():
 
 def test_the_sampled_block_chains_positions_through_the_shared_head(monkeypatch):
     """`DSparkMarkovHead.sample_block`, the block loop Kimi-K3 samples
-    through: position k draws from x_{k-1} into its own column, at store
+    through: position k samples from x_{k-1} into its own column, at store
     position k, with the noise counter strided by the buffers' max batch."""
-    max_bs, bs, steps, V = 4, 3, 3, 10
-    head = DSparkMarkovHead(vocab_size=V, rank=2)
-    per_row = torch.zeros(max_bs)
+    max_bs, bs, steps, vocab_size = 4, 3, 3, 10
+    head = DSparkMarkovHead(vocab_size=vocab_size, rank=2)
+    per_req = torch.zeros(max_bs)
     sampling = types.SimpleNamespace(
         q_store=(None, None, None),
         q_row_base=torch.zeros(max_bs, dtype=torch.int32),
-        temperatures=per_row,
-        top_k=per_row,
-        top_p=per_row,
+        temperatures=per_req,
+        top_k=per_req,
+        top_p=per_req,
         seed=None,
-        scratch=None,
+        work=(None,) * len(MarkovWork._fields),
     )
     calls = []
     # The op's own parameters, as its fake (which torch requires to match) has
@@ -138,42 +139,46 @@ def test_the_sampled_block_chains_positions_through_the_shared_head(monkeypatch)
         a["out"].copy_(a["prev_ids"] + 1)
 
     monkeypatch.setattr(dspark_markov_sample_mod, "dspark_markov_sample", sample)
-    base_logits = torch.randn(bs, steps, V)
+    base_logits = torch.randn(bs, steps, vocab_size)
     anchors = torch.tensor([0, 3, 5])
     drafts = head.sample_block(base_logits, anchors, sampling)
     assert torch.equal(drafts, anchors[:, None] + torch.arange(1, steps + 1))
-    assert calls == [(bs, k, k * max_bs * V) for k in range(steps)]
+    assert calls == [(bs, k, k * max_bs * vocab_size) for k in range(steps)]
 
 
 def test_a_sharded_sampled_block_keeps_the_whole_vocabs_counters(monkeypatch):
     """With a `VocabShard`, `sample_block` hands each position to the sharded
-    op with the shard's start and group, and strides the noise counter by the
-    whole vocab, not the shard: every rank draws the uniform a (position, row,
-    id) would get from the whole-vocab op."""
+    op with the shard's start and rank, and strides the noise counter by the
+    whole vocab, not the shard: every rank samples with the uniform a
+    (position, token, id) would get from the whole-vocab op."""
     from atom.models.dspark_draft import VocabShard
 
-    max_bs, bs, steps, V, world = 4, 3, 2, 12, 3
-    head = DSparkMarkovHead(vocab_size=V, rank=2)
-    per_row = torch.zeros(max_bs)
+    max_bs, bs, steps, vocab_size, world = 4, 3, 2, 12, 3
+    head = DSparkMarkovHead(vocab_size=vocab_size, rank=2)
+    per_req = torch.zeros(max_bs)
     sampling = types.SimpleNamespace(
         q_store=(None, None, None),
         q_row_base=torch.zeros(max_bs, dtype=torch.int32),
-        temperatures=per_row,
-        top_k=per_row,
-        top_p=per_row,
+        temperatures=per_req,
+        top_k=per_req,
+        top_p=per_req,
         seed=None,
-        scratch=None,
+        work=(None,) * len(MarkovWork._fields),
     )
-    group = types.SimpleNamespace(world_size=world)
-    shard = VocabShard(V // world, group, False)
+    shard = VocabShard(vocab_size // world, 1, world)
     calls = []
 
+    # The sharded op's own parameters, its shard's start and TP rank past the
+    # whole-vocab op's.
+    signature = inspect.signature(dspark_markov_sample_mod.dspark_markov_sample_tp)
+
     def sample_tp(*args):
-        base, prev, *_, out = args[:5]
-        position, noise_offset = args[9], args[14]
-        calls.append((position, noise_offset, args[16:]))
-        assert base.shape == (bs, V // world)
-        out.copy_(prev + 1)
+        # By name, so a reordered signature cannot read the wrong inputs.
+        a = signature.bind(*args).arguments
+        shard_args = tuple(a[n] for n in ("vocab_start", "tp_rank"))
+        calls.append((a["position"], a["noise_offset"], shard_args))
+        assert a["base_logits"].shape == (bs, vocab_size // world)
+        a["out"].copy_(a["prev_ids"] + 1)
 
     def whole(*args, **kwargs):
         raise AssertionError("a sharded block must not take the whole-vocab op")
@@ -182,10 +187,10 @@ def test_a_sharded_sampled_block_keeps_the_whole_vocabs_counters(monkeypatch):
     monkeypatch.setattr(dspark_markov_sample_mod, "dspark_markov_sample", whole)
     anchors = torch.tensor([0, 3, 5])
     drafts = head.sample_block(
-        torch.randn(bs, steps, V // world), anchors, sampling, shard
+        torch.randn(bs, steps, vocab_size // world), anchors, sampling, shard
     )
     assert torch.equal(drafts, anchors[:, None] + torch.arange(1, steps + 1))
-    assert calls == [(k, k * max_bs * V, tuple(shard)) for k in range(steps)]
+    assert calls == [(k, k * max_bs * vocab_size, shard[:2]) for k in range(steps)]
 
 
 def test_speculative_config_detects_dspark():
@@ -767,7 +772,7 @@ def test_lm_head_and_markov_sampler_are_outside_the_compiled_region():
     # module on first call, and tracing that loader reaches
     # shutil.which() -> posix.stat, which Dynamo cannot trace. Same
     # graph-break-then-"VllmBackend can only be called once" failure as the
-    # attention path. The V4 target draws the line in the same place: its LM
+    # attention path. The V4 target puts the boundary in the same place: its LM
     # head lives in compute_logits, outside the decorated model's forward.
     import ast
     import inspect
@@ -1536,10 +1541,10 @@ def test_both_flavors_declare_one_block_pass_bound_to_the_same_halves(monkeypatc
     assert p.block.epilogue == p._block_head
 
 
-def _armed(draws_q):
+def _armed(samples_q):
     """A lossless stand-in: only what `propose` and the declaration read."""
     return types.SimpleNamespace(
-        staging=types.SimpleNamespace(draws_q=draws_q, consume=lambda: None)
+        staging=types.SimpleNamespace(samples_q=samples_q, consume=lambda: None)
     )
 
 
@@ -1567,15 +1572,15 @@ def test_an_armed_drafter_declares_a_greedy_block_beside_the_sampled_one(
     assert p.draft_graphs == (p.block,) and p.block_greedy is None
 
 
-@pytest.mark.parametrize("draws_q", [True, False])
-def test_a_step_that_draws_no_q_replays_the_greedy_block(monkeypatch, draws_q):
+@pytest.mark.parametrize("samples_q", [True, False])
+def test_a_step_that_samples_no_q_replays_the_greedy_block(monkeypatch, samples_q):
     """The pass is picked once per step and carries the anchors, the run and
     the profiler label; only the greedy one asks the head for ``greedy``."""
     import atom.spec_decode.dspark_proposer as mod
 
     seen, labels = {}, []
     p = _proposer_with_graph_bs(monkeypatch)
-    p.lossless = _armed(draws_q)
+    p.lossless = _armed(samples_q)
     p._build_draft_graphs()
     monkeypatch.setattr(
         mod, "record_function", lambda name: labels.append(name) or nullcontext()
@@ -1583,12 +1588,12 @@ def test_a_step_that_draws_no_q_replays_the_greedy_block(monkeypatch, draws_q):
     fc = _stub_forward_context(scheduled_bs=8, target_bs=8)
     _run_propose(p, fc, 8, monkeypatch, seen)
 
-    ran, idle = (p.block, p.block_greedy) if draws_q else (p.block_greedy, p.block)
-    assert p.model.greedy_heads == [not draws_q]
+    ran, idle = (p.block, p.block_greedy) if samples_q else (p.block_greedy, p.block)
+    assert p.model.greedy_heads == [not samples_q]
     assert ran.buffer("anchor_ids", 8).tolist() == [5] * 8
     assert idle.buffer("anchor_ids", 8).tolist() == [0] * 8
     (label,) = [name for name in labels if name.startswith("propose_dspark")]
-    assert (" greedy" in label) is (not draws_q)
+    assert (" greedy" in label) is (not samples_q)
 
 
 def test_the_backbone_gets_the_positions_the_slot_mapping_was_built_from(monkeypatch):
@@ -3182,6 +3187,7 @@ def test_lossless_sampling_arms_on_the_built_gqa_draft(monkeypatch):
         enable_rapidserve=False,
         disagg_is_decode=False,
         enable_mixed_prefill_decode=False,
+        torch_dtype=torch.bfloat16,
     )
     p.speculative_config = types.SimpleNamespace(synthetic_acceptance_rates=None)
     p.device = torch.device("cuda")

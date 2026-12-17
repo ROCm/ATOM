@@ -437,6 +437,16 @@ impl MeshMetrics {
         gauge!(names::MANUAL_POLICY_CACHE_ENTRIES).set(count as f64);
     }
 
+    /// Add a session table's change in bindings to its scope's total.
+    pub fn add_session_affinity_entries(scope: &'static str, delta: f64) {
+        gauge!(names::SESSION_AFFINITY_ENTRIES, "scope" => scope).increment(delta);
+    }
+
+    /// Record bindings a sweep dropped because a session table was full.
+    pub fn record_session_affinity_evictions(scope: &'static str, evicted: usize) {
+        counter!(names::SESSION_AFFINITY_EVICTED_TOTAL, "scope" => scope).increment(evicted as u64);
+    }
+
     /// Record prefix hash policy execution branch for routing decisions.
     #[deprecated(
         note = "Use record_route_branch: mesh_route_branch_total{policy=\"prefix_hash\"} counts the same branches by pool."

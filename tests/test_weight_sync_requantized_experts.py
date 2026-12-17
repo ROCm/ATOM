@@ -453,13 +453,13 @@ def _weights(seed):
     """Whole BF16 experts: gate and up (E, I, H), down (E, H, I)."""
     generator = torch.Generator().manual_seed(seed)
 
-    def draw(*shape):
+    def sample_normal(*shape):
         return torch.randn(*shape, generator=generator).to(torch.bfloat16)
 
     return (
-        draw(EXPERTS, REAL_INTER, REAL_HIDDEN),
-        draw(EXPERTS, REAL_INTER, REAL_HIDDEN),
-        draw(EXPERTS, REAL_HIDDEN, REAL_INTER),
+        sample_normal(EXPERTS, REAL_INTER, REAL_HIDDEN),
+        sample_normal(EXPERTS, REAL_INTER, REAL_HIDDEN),
+        sample_normal(EXPERTS, REAL_HIDDEN, REAL_INTER),
     )
 
 

@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import torch
 
-from atom.sampling_params import RequiredChannel
+from atom.sampling_params import SAMPLER_EPS, RequiredChannel
 from atom.utils import CpuGpuBuffer
 from atom.utils.h2d import PublicationError
 from atom.utils.tbo.ubatching import sync_dp_metadata
@@ -79,8 +79,6 @@ def runner_with_buffers(monkeypatch, pp_size=1, speculative=False, builder_cls=N
 
 @pytest.mark.parametrize("pp_size", [1, 2])
 def test_sampling_optional_members_and_scalar_filters(monkeypatch, pp_size):
-    from atom.model_ops.sampler import SAMPLER_EPS
-
     runner = runner_with_buffers(monkeypatch, pp_size)
     results = []
     cases = (
@@ -811,7 +809,7 @@ def test_mixed_logprobs_score_prefill_and_ragged_decode_rows(monkeypatch, pp_siz
                 [[1] * 4, [2] * 4, [0, 1, 2, 3], [4, 5, 0, 0]], device="cuda"
             )
             values, _, _ = gather_token_logprobs(
-                logits, ids, batch, rows=batch.logprob_rows
+                logits.unsqueeze(1), ids, batch, rows=batch.logprob_rows
             )
             model_rows = torch.tensor(
                 [[0] * 4, [1] * 4, [2, 3, 4, 5], [6, 7, 7, 7]], device="cuda"
