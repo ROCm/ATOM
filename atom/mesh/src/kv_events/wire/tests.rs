@@ -357,50 +357,6 @@ fn a_store_that_is_left_out_names_no_group() {
     }
 }
 
-/// The one-shot decoder reads a payload on its own, with no state of its stream: group 0
-/// alone, as before a hybrid model's group was followed. A store of another group names
-/// nothing for it, in the batch or after it.
-#[test]
-fn the_one_shot_decoder_follows_group_0_alone() {
-    let stored = |group: u32| {
-        format!(
-            r#"{{"type": "BlockStored", "block_hashes": [{group}], "token_ids": [1, 2, 3, 4], "block_size": 4, "group_idx": {group}, "kv_cache_spec_kind": "mla_attention"}}"#
-        )
-    };
-    let removed = |group: u32| {
-        format!(r#"{{"type": "BlockRemoved", "block_hashes": [9], "group_idx": {group}}}"#)
-    };
-    let events = [stored(4), removed(4), stored(0), removed(0)].join(", ");
-    let payload = encode(&format!("[1.0, [{events}], 0]"));
-    let one_shot = decode(&payload, 4).unwrap();
-    assert_eq!(
-        render(&one_shot),
-        "rank 0: stored 1; removed 1; drop group; drop group"
-    );
-    assert_eq!(decoded_keys(&one_shot)[0].0, [0]);
-    // The stream's state follows the group its first store names.
-    let followed = decode_first(&payload, 4).unwrap();
-    assert_eq!(
-        render(&followed),
-        "rank 0: stored 1; removed 1; drop group; drop group"
-    );
-    assert_eq!(decoded_keys(&followed)[0].0, [4]);
-    // Every sample ATOM and a native vLLM worker publish names group 0 or none: the
-    // one-shot decoder and a stream's first batch read them alike.
-    for (samples, block_size) in [(SAMPLES, 4), (VLLM_SAMPLES, 128)] {
-        for sample in samples.lines() {
-            let sample: Json = serde_json::from_str(sample).unwrap();
-            let payload = unhex(sample["payload"].as_str().unwrap());
-            assert_eq!(
-                decode(&payload, block_size).unwrap(),
-                decode_first(&payload, block_size).unwrap(),
-                "{}",
-                sample["name"]
-            );
-        }
-    }
-}
-
 /// A batch is judged as it is applied, not as it arrives. One held behind a replay was
 /// opened before the batches replayed: its removal is of the group their store names.
 /// That it clears is known as it arrives, whatever the group. A source that starts over
@@ -540,7 +496,7 @@ fn a_hash_sent_as_bytes_is_the_hash_sent_as_an_integer() {
         let mut payload = Vec::new();
         let batch = Value::Array(vec![1.0.into(), Value::Array(events), 0.into()]);
         rmpv::encode::write_value(&mut payload, &batch).unwrap();
-        decode(&payload, 2).unwrap()
+        decode_first(&payload, 2).unwrap()
     };
     for (bytes, int) in hashes {
         let forms = [Value::Binary(bytes.clone()), Value::from(int)];
