@@ -56,9 +56,13 @@ to `examples/run.sh`. Use `--atomrl-src` to match the source revision.
 ### Results
 
 On 2026-12-16, DAPO examples 1–7 and 9 were judged on 8 MI355X GPUs with the
-261209b image after its AITER checkout was moved to `9afd8548` the way
-`docker/Dockerfile.release` does it; Triton 3.9.0 and torch 2.10.0 stayed those
-of the image. All eight pass, one run each. ATOM came from the image
+261209b image after its AITER checkout was moved to `9afd8548` with the AITER
+commands of `docker/Dockerfile.release`; Triton 3.9.0 and torch 2.10.0 stayed those
+of the image. The move did not empty the image's `AITER_JIT_DIR`
+(`/opt/atomrl/aiter-jit`), which still held five modules the 261209b image had
+compiled for `b50e5d39` (`module_aiter_core`, `module_gemm_common`,
+`module_quant`, `module_rmsnorm` and `module_rmsnorm_quant`), and these runs
+loaded them. All eight pass, one run each. ATOM came from the image
 (`05d76146e`, no `--atom-src`) and AtomRL from this change (`--atomrl-src`)
 on main with ROCm/ATOM#4523.
 
@@ -76,8 +80,25 @@ on main with ROCm/ATOM#4523.
 With the image's AITER `b50e5d39`, example 9's step-1 `k3_kl` was 0.00234 and
 0.00236 in two runs, above its band; those runs used this change before its
 rebase onto main.
-Example 8 needs two nodes and was not run; neither were the
-fully async, SDDD and quick-start examples. The references come from the 261125
+
+On 2026-12-17, the move was repeated with those five modules and AITER's
+`aiter/jit` kernels removed, so every AITER module was compiled at `9afd8548`
+when first used (image `e07377ff32c4`). With AtomRL from this change, examples
+3 and 4 ran on 8 MI355X GPUs, and example 8 and the fully async vLLM example on
+two nodes of 8 MI355X GPUs connected by RoCE. All four pass, one run each. The
+wall clocks include compiling the AITER modules.
+
+| Example | Verdict | `k3_kl` | Reference | Δ | Wall clock |
+|---|---|---|---|---|---|
+| 3 DAPO Qwen3-8B, FP8 end to end | PASS | 0.00366 | 0.00410 ±35% | −10.8% | 4.3 min |
+| 4 DAPO Qwen3-8B, ATOM FP8 | PASS | 0.00298 | 0.00399 ±50% | −25.4% | 13.4 min |
+| 8 GRPO Qwen3-30B-A3B, two nodes | PASS | 0.000813 | 0.00082 ×/÷3 | −0.8% | 20.9 min |
+| DAPO Qwen3-30B-A3B fully async, vLLM, two nodes | PASS | 0.00167 | 0.00156 ×/÷3 | +7.3% | 15.8 min |
+
+The quick-start example did not reach its second step within its 10-minute
+budget, most of which went to compiling AITER modules, and the GPU unit suite
+did not finish within 22 minutes. The fully async ATOM and SDDD examples were
+not run. The references come from the 261125
 runs with AITER `c813348a`, and example 4's `k3_kl` has moved with the AITER
 revision before (see the notes below).
 
