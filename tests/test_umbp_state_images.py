@@ -25,6 +25,7 @@ from types import SimpleNamespace
 
 import pytest
 from conftest import MockConfig
+from test_scheduler_early_pool_copy import _Delayer, _prefills
 from test_umbp_ask_async import _Jobs
 from test_umbp_l1_pool import UNIT, FakeL1, cache, make_pool, settle, toks
 
@@ -46,7 +47,8 @@ from atom.model_engine.page_unit_checkpoint import (
 )
 from atom.model_engine.per_request_state import StateRebuild
 from atom.model_engine.prefix_hash import chained_block_hashes
-from atom.model_engine.sequence import Sequence
+from atom.model_engine.scheduler import Scheduler
+from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.model_engine.state_offload import (
     POOL_IMAGE_NAMESPACE,
     pool_image_unit_hashes,
@@ -1157,6 +1159,108 @@ def test_a_copy_kept_for_a_request_stays_held_through_its_second_ask(
     assert p.can_allocate(second) == 9
     assert p.allocate(second, 9)
     assert second.id not in pool._landed
+
+
+def test_asking_again_after_the_reask_time_keeps_the_landed_hold(pools, monkeypatch):
+    """ATOM_POOL_COPY_REASK_S asks again for a request whose copy landed and
+    is held for it (ATOM_POOL_COPY_KEEP_LANDED_S). Held blocks are not
+    evicted, so the hold stays until the admission, and the hit resumes on
+    the rebuilt state whatever other requests' grants take meanwhile."""
+    monkeypatch.setenv("ATOM_POOL_COPY_KEEP_LANDED_S", "60")
+    p = _p(state_checkpoint_demand=False)
+    image = _turn(p, TOKENS[:40])[8]
+    _evict_images(p)
+    p.state_images.catalogue.forget(image)  # no image: the rebuild alone
+    _spend_pool(p)
+    seq = _seq(TOKENS[:40] + [8] * 8)
+    _passes(p, [seq])
+    pool = p.kv.umbp
+    kept = list(pool._landed[seq.id][0])
+    assert len(kept) == 8
+    p._shared_prefix_reask_s = 0.001
+    p._shared_prefix_asked_at[seq] -= 1
+    assert p.rearm_shared_prefix(seq)
+    assert not p.shared_prefix_pending(seq)  # nothing left to copy
+    assert pool._landed[seq.id][0] == kept
+    _spend_pool(p)  # other requests' grants take every free block
+    assert p.can_allocate(seq) == 8
+
+
+def test_an_image_held_for_a_request_stays_held_through_a_rearm(pools):
+    """ATOM_POOL_COPY_REASK_S asks again for a request an image was brought
+    back for: the image stays held for its admission, the new ask looking
+    past it, so room made meanwhile does not spend it."""
+    p = _p()
+    chain = _turn(p, TOKENS[:40])
+    _evict_images(p)
+    seq = _seq(TOKENS[:40] + [7] * 8)
+    assert not p.shared_prefix_pending(seq)  # claimed back and held for it
+    store = p.paged_state_checkpoints.store
+    checkpoint = store.lookup(chain[8])
+    assert store.records[checkpoint].pin_count == 1
+    p._shared_prefix_reask_s = 0.001
+    p._shared_prefix_asked_at[seq] -= 1
+    assert p.rearm_shared_prefix(seq)
+    assert not p.shared_prefix_pending(seq)
+    assert store.records[checkpoint].pin_count == 1
+    while (victim := store._next_victim()) >= 0:  # room made meanwhile
+        store._evict(victim)
+    assert store.lookup(chain[8]) == checkpoint
+    assert p.can_allocate(seq) == 9
+
+
+def test_an_ask_again_gets_the_wait_of_the_pass_that_makes_it(pools, monkeypatch):
+    """The copy of a request's ask again for an image gets the pass's wait
+    (`Scheduler._land_copy_in_pass`) as a first ask's copy does: the wait for
+    arriving copies at the top of the pass leaves out a request with no copy
+    of its own in flight. Here ATOM_POOL_COPY_BUDGET is full, so admission's
+    probe asks again, and the request is admitted in that pass."""
+    # A bound the copy lands well within, however loaded the host.
+    monkeypatch.setenv("ATOM_POOL_COPY_INPASS_WAIT_MS", "1000")
+    monkeypatch.setenv("ATOM_POOL_COPY_BUDGET", "0.1")
+    sched = Scheduler(
+        MockConfig(
+            kv_cache_block_size=BLOCK,
+            num_kvcache_blocks=48,
+            enable_prefix_caching=True,
+            pool_entries={"state": 4},
+            state_checkpoint_interval_tokens=-1,
+            state_rebuild=REBUILD,
+            state_checkpoint_demand=False,
+            max_num_seqs=8,
+        ),
+        state_runtime=StateRuntime(
+            transfer=StateTransfer.copy(SPEC.layout_id), checkpoint_spec=SPEC
+        ),
+    )
+    delayer = _Delayer()
+    delayer.allow = True
+    sched.set_prefill_delayer(delayer)
+    p = sched.block_manager
+    image = _turn(p, TOKENS[:40])[8]
+    _evict_images(p)
+    _spend_pool(p)
+    first, second = _left_waiting(p, image)
+    _land_copies(p, [first, second])
+    assert p.shared_copy_backlog([second]) >= p.shared_copy_budget > 0
+    model = p.kv.umbp._client
+    fetch = model.fetch
+
+    def copies_take_a_while(pool_id, keys, dst_slots=(), probe_only=False):
+        if dst_slots:
+            time.sleep(0.005)
+        return fetch(pool_id, keys, dst_slots, probe_only)
+
+    model.fetch = copies_take_a_while
+    sched.add(second)
+    prefills = []
+    deadline = time.monotonic() + 10
+    while second.status == SequenceStatus.WAITING:
+        assert time.monotonic() < deadline, "never admitted"
+        prefills.append(_prefills(sched.schedule()))
+    assert prefills == [1]  # one pass: no pass waiting for nothing first
+    assert second.num_cached_tokens == 36  # on the image it asked again for
+    assert p.state_images.reasks == 1
 
 
 def test_a_request_due_to_ask_again_is_asked_by_the_early_copy_alone(pools):

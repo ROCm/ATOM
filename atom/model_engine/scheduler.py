@@ -5475,13 +5475,17 @@ class Scheduler:
             self._inpass_waited = waited = {i for i in waited if in_flight(i)}
         if not self.waiting or not bm.copies_shared_prefixes:
             return 0
+        # Requests with a copy of their own in flight: one waiting for another
+        # request's image, or due to ask again for it (`shared_prefix_in_flight`)
+        # has nothing here to wait for, and keeps its wait for the copy it
+        # starts later in the pass (`_land_copy_in_pass`).
         return self._wait_in_pass(
             [
                 seq
                 for seq in self._early_copy_window()
                 if seq.status == SequenceStatus.WAITING
                 and seq.id not in waited
-                and bm.shared_prefix_in_flight(seq)
+                and bm.kv.fetch_pending(seq.id)
             ]
         )
 

@@ -186,8 +186,9 @@ class PoolStateImages:
         still cached here whole is claimed back at once and ends the walk, as
         does one another request is bringing in (`waits`); those to its right,
         worth more if they can be had, go into the ask. Returns where the ask
-        of KV ends and the image ask, if any."""
-        self.release_admission(seq.id)  # a new ask lets an earlier hold go
+        of KV ends and the image ask, if any. An image held for `seq` since an
+        earlier ask (ATOM_POOL_COPY_REASK_S) stays held: the walk lies past it,
+        and one it brings takes its place (`_hold`)."""
         self._waits.pop(seq, None)
         self._missed.pop(seq, None)
         candidates, floor = [], max(end, local)
@@ -198,7 +199,7 @@ class PoolStateImages:
             loader = self._loading.get(h)
             if loader is not None and loader != seq.id:
                 if self.pool.fetch_pending(loader):
-                    self._waits[seq] = h
+                    self._waits[seq] = (h, b)
                     floor = max(floor, b)
                     break
                 del self._loading[h]
@@ -221,29 +222,31 @@ class PoolStateImages:
         A wait that ends with the image not in HBM (that request's copy did
         not bring it, or lost it) leaves `seq` to ask for it itself
         (`reask_due`)."""
-        h = self._waits.get(seq)
-        if h is None:
+        waited = self._waits.get(seq)
+        if waited is None:
             return False
+        h, _ = waited
         loader = self._loading.get(h)
         if loader is not None and self.pool.fetch_pending(loader):
             return True
         del self._waits[seq]
         if not self.coordinator.contains(h):
-            self._missed[seq] = h
+            self._missed[seq] = waited
         return False
 
     def reask_due(self, seq) -> bool:
         """Whether `seq` is to ask other pools again, now for an image it
         waited for and did not get (`waits`): once its own copy is over too,
-        and unless it holds an image of its own, which lies past that one (its
-        plan stopped at the wait). A probe; `take_reask` takes it."""
+        and unless an image held for it lies at or past that one's boundary.
+        A probe; `take_reask` takes it."""
         if self.waits(seq) or self.pool.fetch_pending(seq.id):
             return False
-        h = self._missed.get(seq)
-        if h is None:
+        missed = self._missed.get(seq)
+        if missed is None:
             return False
-        if seq.id in self._admission or self.coordinator.contains(h):
-            del self._missed[seq]  # it has an image to resume from
+        h, boundary = missed
+        if self.coordinator.contains(h) or self._held_blocks(seq.id) >= boundary:
+            del self._missed[seq]  # it has an image to resume from there
             return False
         return True
 
@@ -318,9 +321,19 @@ class PoolStateImages:
             self.release_admission(seq_id)
             self._admission[seq_id] = (checkpoint_id, monotonic() + ADMISSION_HOLD_S)
 
+    def _held_blocks(self, seq_id) -> int:
+        """The boundary, in hash blocks, of the image held for `seq_id`;
+        0 for none."""
+        held = self._admission.get(seq_id)
+        if held is None:
+            return 0
+        record = self.coordinator.store.records.get(held[0])
+        return 0 if record is None else record.boundary_blocks
+
     def release_admission(self, seq_id) -> None:
         """Let go of the image held for `seq_id`: it was admitted (its restore
-        holds what it needs), it went, or it asks again."""
+        holds what it needs) or it went. One held for it later takes its place
+        (`_hold`)."""
         held = self._admission.pop(seq_id, None)
         if held is not None:
             self.coordinator.store.release_admission_pin(held[0])

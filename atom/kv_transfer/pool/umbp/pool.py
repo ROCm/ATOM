@@ -1012,8 +1012,7 @@ class UmbpL1Pool(KVBlockPool):
         # A new ask for the owner: what an earlier ask was given is not this
         # one's (`fetch_size`). What an earlier copy kept held for it stays
         # held, with this copy's once it lands (`poll_fetches`), until the
-        # owner's admission, its end or the deadline; a caller that takes the
-        # earlier copy for gone lets it go first (`release_landed`).
+        # owner's admission, its end or the deadline (`release_landed`).
         self._given.pop(owner, None)
         if image is not None and not self._raw_units:
             image = None

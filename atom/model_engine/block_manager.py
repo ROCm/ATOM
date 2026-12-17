@@ -1905,9 +1905,9 @@ class BlockManager:
         self._shared_prefix_units.pop(seq, None)
         self._shared_prefix_earlier.pop(seq, None)
         self._shared_prefix_asking.discard(seq)
-        # The copy made then is presumed gone, and so what a landed one kept
-        # held for it (ATOM_POOL_COPY_KEEP_LANDED_S) goes back to the cache.
-        self.kv.release_landed(seq.id)
+        # What a landed copy kept held for it (ATOM_POOL_COPY_KEEP_LANDED_S)
+        # is still here: held blocks are not evicted. It stays held, with what
+        # this ask copies, until the admission (`allocate`).
         self.shared_prefix_reasks += 1
         logger.info(
             "Request %s: prefix asked for again at admission, %.1f s after the "

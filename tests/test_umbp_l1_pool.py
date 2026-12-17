@@ -1192,9 +1192,10 @@ class TestLandedCopyAdmission:
         rank1.deallocate(second)
         assert rank1.kv.num_used == 0
 
-    def test_asking_again_after_the_reask_time_lets_the_hold_go(
-        self, ranks, seq_factory
-    ):
+    def test_asking_again_after_the_reask_time_keeps_the_hold(self, ranks, seq_factory):
+        # ATOM_POOL_COPY_REASK_S asks again for a request whose copy landed:
+        # held, the copy is still here, so the hold stays until the admission,
+        # whatever other requests' grants take meanwhile.
         rank0, rank1 = ranks
         if not rank1.kv.async_fetch:
             pytest.skip("the pool copies in the foreground")
@@ -1207,12 +1208,17 @@ class TestLandedCopyAdmission:
         assert rank1.shared_prefix_pending(second)
         land(rank1, second)
         assert rank1.kv.num_used == 5
-        # ATOM_POOL_COPY_REASK_S takes the copy for gone: its hold goes too.
         rank1._shared_prefix_reask_s = 0.001
         rank1._shared_prefix_asked_at[second] -= 1
         assert rank1.rearm_shared_prefix(second)
-        assert rank1.kv.num_used == 0 and rank1.kv.num_reusable_free == 5
         assert not rank1.shared_prefix_pending(second)  # nothing left to copy
+        assert rank1.kv.num_used == 5
+        taken = []
+        while rank1.kv.num_free:
+            taken.append(rank1.kv.pop())
+            rank1.kv.allocate(taken[-1])
+        for block_id in taken:
+            rank1.kv.free(block_id)
         assert rank1.can_allocate(second) == 5
 
     def test_deallocating_a_request_never_admitted_lets_the_hold_go(
