@@ -737,6 +737,9 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
                         deepseek_v4_state_checkpoint_copy_funcs
                     )
 
+        # Generic handle passed to extension post-load installers (None outside
+        # models that construct an ATOM metadata builder on the wrapper).
+        self._metadata_builder = None
         # DeepSeek-V4.1 is bridged the same way, with one extra piece: ATOM's
         # own metadata builder owns the fixed-address staging buffers every
         # step writes into, so it is constructed once here (it also loads the
@@ -766,6 +769,7 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
                 vllm_config,
                 self.device_config.device,
             )
+            self._metadata_builder = self._deepseek_v41_builder
             # The proxy layer is how the vLLM-facing metadata builder reaches
             # back: it runs inside `ModelState.prepare_attn`, with no handle on
             # the wrapper, and it has to bind the pool and stage the step from
@@ -1276,7 +1280,7 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         weights: Iterable[tuple[str, torch.Tensor]],
     ) -> set[str]:
         # prevent circular import
-        from atom.model_loader.loader import load_model_in_plugin_mode
+        from atom.plugin.prepare import load_and_install_model_in_plugin_mode
 
         is_mtp_draft_model = self.model_arch in _MTP_DRAFT_MODEL_ARCHES
         draft_hf_config = None
@@ -1306,13 +1310,15 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             if not draft_model_path:
                 raise ValueError(f"{self.model_arch} draft model path is missing.")
 
-        loaded_weights_record = load_model_in_plugin_mode(
-            model=self.model,
-            config=self.atom_config,
+        loaded_weights_record, self.model = load_and_install_model_in_plugin_mode(
+            self.model,
+            self.atom_config,
             prefix="model.",
             spec_decode=is_mtp_draft_model,
             hf_config_override=draft_hf_config,
             model_name_or_path_override=draft_model_path,
+            is_draft=is_mtp_draft_model or self._is_standalone_draft,
+            metadata_builder=self._metadata_builder,
         )
         if self.is_eagle3_draft_model:
             self.has_own_embed_tokens = any(
@@ -1323,14 +1329,6 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             )
             self.model.has_own_embed_tokens = self.has_own_embed_tokens
             self.model.has_own_lm_head = self.has_own_lm_head
-        if not is_mtp_draft_model and not self._is_standalone_draft:
-            from atom.plugin.prepare import apply_extension_model_installer
-
-            self.model = apply_extension_model_installer(
-                self.model,
-                self.atom_config,
-                metadata_builder=getattr(self, "_deepseek_v41_builder", None),
-            )
         return loaded_weights_record
 
     def compute_logits(
@@ -1381,6 +1379,20 @@ class ATOMMoEForCausalLM(ATOMModelBase, VllmModelForTextGeneration): ...
 class ATOMForConditionalGeneration(
     ATOMModelBase, VllmModelForTextGeneration, SupportsMultiModal, SupportsMRoPE
 ):
+    def load_weights(
+        self,
+        weights: Iterable[tuple[str, torch.Tensor]],
+    ) -> set[str]:
+        from atom.plugin.prepare import install_extension_model
+
+        loaded = self.model.load_weights(weights)
+        self.model = install_extension_model(
+            self.model,
+            self.atom_config,
+            metadata_builder=self._metadata_builder,
+        )
+        return loaded
+
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
         """

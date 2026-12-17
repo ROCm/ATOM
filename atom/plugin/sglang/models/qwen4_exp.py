@@ -31,7 +31,7 @@ from sglang.srt.model_executor.forward_batch_info import (
 from sglang.srt.runtime_context import get_parallel
 from torch import nn
 
-from atom.model_loader.loader import WeightsMapper, load_model_in_plugin_mode
+from atom.model_loader.loader import WeightsMapper
 from atom.model_ops.qwen4_exp.sp_sdma import get_sdma_collectives
 from atom.plugin.sglang.attention_backend.attention_gdn import SGLangGDNForwardContext
 from atom.plugin.sglang.qwen4_exp_bridge import (
@@ -388,16 +388,18 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         del weights
-        from atom.plugin.prepare import apply_extension_model_installer
+        from atom.plugin.prepare import load_and_install_model_in_plugin_mode
 
         with plugin_runtime_scope(framework="sglang", atom_config=self.atom_config):
-            loaded = load_model_in_plugin_mode(
-                model=self,
-                config=self.atom_config,
+            loaded, self._atom_lm = load_and_install_model_in_plugin_mode(
+                self,
+                self.atom_config,
+                install_target=self._atom_lm,
                 prefix="",
                 weights_mapper=self.hf_to_sglang_mapper,
             )
-            self.model = apply_extension_model_installer(self.model, self.atom_config)
+            if hasattr(self._atom_lm, "model"):
+                self.model = self._atom_lm.model
         return loaded
 
     @torch.no_grad()

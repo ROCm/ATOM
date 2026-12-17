@@ -14,7 +14,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import LazyValue
 from torch import nn
 
-from atom.model_loader.loader import WeightsMapper, load_model_in_plugin_mode
+from atom.model_loader.loader import WeightsMapper
 from atom.plugin.sglang.runtime import (
     SGLangForwardBatchMetadata,
     SGLangPluginRuntime,
@@ -238,13 +238,19 @@ class KimiK25ForConditionalGeneration(_SglangKimiK25ForConditionalGeneration):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         del weights
+        from atom.plugin.prepare import load_and_install_model_in_plugin_mode
+
         with plugin_runtime_scope(framework="sglang", atom_config=self.atom_config):
-            return load_model_in_plugin_mode(
-                model=self,
-                config=self.atom_config,
-                prefix="",
-                weights_mapper=self.hf_to_atom_mapper,
+            loaded, self.language_model._atom_lm = (
+                load_and_install_model_in_plugin_mode(
+                    self,
+                    self.atom_config,
+                    install_target=self.language_model._atom_lm,
+                    prefix="",
+                    weights_mapper=self.hf_to_atom_mapper,
+                )
             )
+            return loaded
 
 
 EntryClass = [KimiK25ForConditionalGeneration]

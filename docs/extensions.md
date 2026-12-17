@@ -39,17 +39,25 @@ model construction in every serving mode:
   before construction). Nothing else in native serving loads them: the API server's
   processes, the engine core processes and a weight-cache daemon load none.
 - **Plugin mode** (`atom/plugin/`, with no modifications to host framework source):
-  - **vLLM**: `atom/plugin/vllm/register.py::register_model` (runs in EngineCore and
+  - **vLLM**: `atom/plugin/vllm/register.py::register_model` (`vllm.general_plugins`
+    entry point: runs in the API server, model-inspection subprocess, EngineCore, and
     every worker before model build);
   - **SGLang**: `atom/plugin/sglang/register.py::register_plugin` and
     `atom/plugin/sglang/prepare.py::prepare_model`;
   - **RTP-LLM**: `atom/plugin/prepare.py::prepare_model`.
-  - After weights load in vLLM and SGLang plugin mode, `apply_extension_model_installer`
-    runs any `mono_decode_installers[arch]` entry registered or replaced by an extension
+  - After weights load in vLLM, SGLang, and RTP-LLM plugin mode,
+    `atom/plugin/prepare.py::load_and_install_model_in_plugin_mode` /
+    `install_extension_model` runs any `mono_decode_installers[arch]` entry registered
+    or replaced by an extension on the target model object that `forward()` calls
     (no-op when no extension is loaded, or when an architecture still points at ATOM's
-    built-in native installer); an extension that swaps DeepSeek-V4.1's `Attention`
-    class in vLLM plugin mode is responsible for wrapping its custom `forward` with
-    vLLM's breakable-CUDA-graph eager break when active.
+    built-in native installer; draft-model wrappers skip it). Plugin installer
+    contract: `drafter` is always `None` today and `metadata_builder` is `None` outside
+    DeepSeek-V4.1 in vLLM plugin mode. Wrappers whose `forward()` executes directly on
+    an inner decoder stack rather than a replaced top-level model instance (currently
+    SGLang's Qwen3.5 VLM adapter) support in-place installers and refuse at startup if
+    an installer returns a different instance. An extension that swaps DeepSeek-V4.1's
+    `Attention` class in vLLM plugin mode is responsible for wrapping its custom
+    `forward` with vLLM's breakable-CUDA-graph eager break when active.
 
 An extension is controlled from outside ATOM over HTTP, not through a route it adds to
 the server, and must be installed on every node that runs a rank.

@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-import getpass
 import hashlib
 import logging
 import os
-import tempfile
 
 from atom import extensions
 from atom.plugin.sglang.models.kimi_k3_processor import (
@@ -257,10 +255,7 @@ def _install_sglang_compile_hash_patch() -> None:
     ``InductorAdaptor.compute_hash`` so piecewise compilation isolates both
     ``TORCHINDUCTOR_CACHE_DIR`` and ``TRITON_CACHE_DIR`` per extension set and
     compile-cache factors, without modifying SGLang's source."""
-    try:
-        from sglang.srt.compilation.compiler_interface import InductorAdaptor
-    except ImportError:
-        return
+    from sglang.srt.compilation.compiler_interface import InductorAdaptor
 
     if getattr(InductorAdaptor, "_atom_ext_compile_hash_patched", False):
         return
@@ -296,9 +291,9 @@ def _scope_sglang_compile_cache() -> None:
             str(("extensions", ext_key)).encode(), usedforsecurity=False
         ).hexdigest()[:10]
     )
-    base = os.environ.get("TORCHINDUCTOR_CACHE_DIR") or os.path.join(
-        tempfile.gettempdir(), f"torchinductor_{getpass.getuser()}"
-    )
+    from torch._inductor.runtime.cache_dir_utils import default_cache_dir
+
+    base = os.environ.get("TORCHINDUCTOR_CACHE_DIR") or default_cache_dir()
     if os.path.basename(os.path.normpath(base)) == tag:
         return
     os.environ["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(base, tag)

@@ -564,14 +564,12 @@ class _AtomCausalLMBaseForSglang(nn.Module):
             self.model.hot_token_id = None
             return result
 
-        from atom.model_loader.loader import load_model_in_plugin_mode
-        from atom.plugin.prepare import apply_extension_model_installer
+        from atom.plugin.prepare import load_and_install_model_in_plugin_mode
 
         with plugin_runtime_scope(framework="sglang", atom_config=self.atom_config):
-            loaded = load_model_in_plugin_mode(
-                model=self.model, config=self.atom_config, prefix="model."
+            loaded, self.model = load_and_install_model_in_plugin_mode(
+                self.model, self.atom_config, prefix="model."
             )
-            self.model = apply_extension_model_installer(self.model, self.atom_config)
         return loaded
 
 

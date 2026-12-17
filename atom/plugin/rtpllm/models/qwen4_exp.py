@@ -788,6 +788,9 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
                 if param is None:
                     raise RuntimeError(f"Qwen4Exp checkpoint did not load {name}")
                 self.weight.set_global_weight(key, param.detach())
+            from atom.plugin.prepare import install_extension_model
+
+            atom_model = install_extension_model(atom_model, atom_model.atom_config)
         finally:
             torch.set_default_dtype(old_dtype)
             torch.set_default_device(old_device)
