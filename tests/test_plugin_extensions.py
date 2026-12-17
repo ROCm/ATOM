@@ -24,15 +24,26 @@ class _StopAfterExtensions(RuntimeError):
 def clean_extension_state(monkeypatch):
     from atom.plugin import prepare as plugin_prepare
 
+    saved_env = {
+        k: os.environ.get(k)
+        for k in ("ATOM_EXTENSIONS", "TORCHINDUCTOR_CACHE_DIR", "TRITON_CACHE_DIR")
+    }
     monkeypatch.setattr(extensions, "_loaded", {})
     monkeypatch.setattr(extensions, "_factors", {})
     monkeypatch.setattr(extensions, "_keyed", False)
     monkeypatch.setattr(
         plugin_prepare, "_CURRENT_FRAMEWORK", plugin_prepare._CURRENT_FRAMEWORK
     )
-    monkeypatch.delenv("ATOM_EXTENSIONS", raising=False)
-    monkeypatch.delenv("TORCHINDUCTOR_CACHE_DIR", raising=False)
-    monkeypatch.delenv("TRITON_CACHE_DIR", raising=False)
+    for k in saved_env:
+        os.environ.pop(k, None)
+    try:
+        yield
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 def _point(name, fn, version="1.0"):
@@ -104,12 +115,15 @@ def _install_fake_sglang_inductor(monkeypatch):
 # -- vLLM plugin mode ----------------------------------------------------------------
 
 
-def test_vllm_compile_hash_patch_keys_extensions_without_touching_flag_off(monkeypatch):
+def test_vllm_compile_hash_patch_keys_extensions_and_forwards_args(monkeypatch):
     from atom.plugin.vllm import register as vllm_reg
 
+    seen_args = []
+
     class FakeVllmConfig:
-        def compute_hash(self) -> str:
-            return "0123456789"
+        def compute_hash(self, include_version: bool = True) -> str:
+            seen_args.append(include_version)
+            return "0123456789" if include_version else "9876543210"
 
     fake_vllm = types.ModuleType("vllm")
     fake_vllm_config = types.ModuleType("vllm.config")
@@ -119,6 +133,7 @@ def test_vllm_compile_hash_patch_keys_extensions_without_touching_flag_off(monke
 
     cfg = FakeVllmConfig()
     assert cfg.compute_hash() == "0123456789"
+    assert cfg.compute_hash(include_version=False) == "9876543210"
 
     vllm_reg._install_vllm_compile_hash_patch()
     wrapped = FakeVllmConfig.compute_hash
@@ -126,23 +141,37 @@ def test_vllm_compile_hash_patch_keys_extensions_without_touching_flag_off(monke
     assert FakeVllmConfig.compute_hash is wrapped
 
     assert cfg.compute_hash() == "0123456789"
+    assert cfg.compute_hash(include_version=False) == "9876543210"
+    assert cfg.compute_hash(False) == "9876543210"
 
-    extensions._loaded["ext"] = "1.0"
-    h1 = cfg.compute_hash()
-    assert len(h1) == 10 and h1 != "0123456789"
+    _installed(monkeypatch, _point("a", lambda: None), _point("b", lambda: None))
+    monkeypatch.setenv("ATOM_EXTENSIONS", "a,b")
+    extensions.load_extensions()
+    h_ab = cfg.compute_hash()
+    h_ab_nov = cfg.compute_hash(include_version=False)
+    assert len(h_ab) == 10 and h_ab != "0123456789"
+    assert len(h_ab_nov) == 10 and h_ab_nov not in ("9876543210", h_ab)
+    assert seen_args[-1] is False
 
-    extensions._loaded["ext"] = "2.0"
-    h2 = cfg.compute_hash()
-    assert len(h2) == 10 and h2 not in ("0123456789", h1)
+    # Reversed load order produces a distinct cache key and hash.
+    monkeypatch.setattr(extensions, "_loaded", {})
+    monkeypatch.setattr(extensions, "_keyed", False)
+    monkeypatch.setenv("ATOM_EXTENSIONS", "b,a")
+    extensions.load_extensions()
+    h_ba = cfg.compute_hash()
+    assert h_ba != h_ab
 
-    extensions._loaded["ext"] = "1.0"
-    extensions._factors["ext"] = "recipe-a"
-    h3 = cfg.compute_hash()
-    assert len(h3) == 10 and h3 not in ("0123456789", h1, h2)
-
-    extensions._factors["ext"] = "recipe-b"
-    h4 = cfg.compute_hash()
-    assert len(h4) == 10 and h4 not in ("0123456789", h1, h2, h3)
+    # Version and factor changes each produce distinct hashes.
+    monkeypatch.setattr(extensions, "_loaded", {"a": "2.0"})
+    monkeypatch.setattr(extensions, "_keyed", False)
+    h_ver = cfg.compute_hash()
+    monkeypatch.setattr(extensions, "_factors", {"a": "recipe-a"})
+    monkeypatch.setattr(extensions, "_keyed", False)
+    h_fa = cfg.compute_hash()
+    monkeypatch.setattr(extensions, "_factors", {"a": "recipe-b"})
+    monkeypatch.setattr(extensions, "_keyed", False)
+    h_fb = cfg.compute_hash()
+    assert len({h_ab, h_ba, h_ver, h_fa, h_fb}) == 5
 
 
 # -- SGLang plugin mode --------------------------------------------------------------
@@ -500,17 +529,55 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
     assert draft_owner.model is draft_orig and calls == []
 
     # 3. ATOMForConditionalGeneration (shared by kimi_k3, kimi_k25, qwen3_5 VLMs):
-    # delegates weight loading to inner self.model.load_weights and installs onto self.model.
-    vlm_inner = types.SimpleNamespace(load_weights=lambda w: {"vlm.weight"})
-    vlm_owner = types.SimpleNamespace(
-        model=vlm_inner, atom_config=cfg, _metadata_builder=None
+    # real nn.Module replacement remaps loaded weight names by parameter identity so
+    # vLLM's strict `named_parameters() - loaded` check passes without false misses.
+    import torch
+    from torch import nn
+
+    class InnerLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = nn.Parameter(torch.zeros(2))
+            self.uninit = nn.Parameter(torch.zeros(2))
+
+        def load_weights(self, weights):
+            del weights
+            return {"model.embed"}
+
+    class ModuleWrapper(nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.inner = inner
+
+        def forward(self, x):
+            return ("wrapped-module", x)
+
+    _register_fake_installer(
+        monkeypatch,
+        "FakeVllmModuleArch",
+        lambda m, c, d, *, metadata_builder=None: ModuleWrapper(m),
     )
+    mod_cfg = types.SimpleNamespace(
+        hf_config=types.SimpleNamespace(architectures=["FakeVllmModuleArch"]),
+        speculative_config=None,
+    )
+
+    class OuterVLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = InnerLM()
+            self.atom_config = mod_cfg
+            self._metadata_builder = None
+
+    vlm_owner = OuterVLM()
     loaded = mw.ATOMForConditionalGeneration.load_weights(vlm_owner, [])
-    assert loaded == {"vlm.weight"}
-    assert (
-        isinstance(vlm_owner.model, WrappedModel) and vlm_owner.model.inner is vlm_inner
-    )
-    assert vlm_owner.model("img") == ("from-installed", ("img",))
+    assert isinstance(vlm_owner.model, ModuleWrapper)
+    assert vlm_owner.model("img") == ("wrapped-module", "img")
+    # Strict vLLM loader check: loaded parameter remapped to model.inner.embed;
+    # genuinely uninitialized parameter stays absent from loaded.
+    all_names = {n for n, _ in vlm_owner.named_parameters()}
+    assert loaded == {"model.inner.embed"}
+    assert all_names - loaded == {"model.inner.uninit"}
 
 
 def _stub_sglang_modules(monkeypatch):
@@ -585,10 +652,21 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
         k25_mod = load_mod("atom.plugin.sglang.models.kimi_k25")
         q35_mod = load_mod("atom.plugin.sglang.models.qwen3_5")
 
-    # 1. _AtomCausalLMBaseForSglang.load_weights: target replaces self.model.
-    orig_base = types.SimpleNamespace(tag="orig_base")
+    # 1. _AtomCausalLMBaseForSglang.load_weights: target replaces self.model,
+    # refreshes logits_head and atom_tbo_wrapper.
+    orig_base = types.SimpleNamespace(
+        tag="orig_base", lm_head=types.SimpleNamespace(tag="orig_head")
+    )
+    tbo_rebuilt = []
+    monkeypatch.setattr(
+        base_mod,
+        "SGLangPluginUBatchWrapper",
+        lambda m: (tbo_rebuilt.append(m), types.SimpleNamespace(model=m))[1],
+    )
     base_owner = types.SimpleNamespace(
         model=orig_base,
+        logits_head=orig_base.lm_head,
+        atom_tbo_wrapper=types.SimpleNamespace(model=orig_base),
         atom_config=cfg,
         model_arch="FakeSglArch",
         _is_mtp_draft=False,
@@ -597,40 +675,86 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
     assert loaded == {"loaded.weight"}
     assert isinstance(base_owner.model, ReplacedLM)
     assert base_owner.model("tok") == ("installed_lm_called", ("tok",))
+    assert base_owner.atom_tbo_wrapper.model is base_owner.model
+    assert tbo_rebuilt == [base_owner.model]
     assert sglang_seen == [True]
 
-    # 2. Qwen4ExpForConditionalGeneration.load_weights: replaces self._atom_lm
-    # (what forward() calls) and syncs self.model.
+    # 2. Qwen4ExpForConditionalGeneration.load_weights with real nn.Module:
+    # (a) Flag-off keeps _atom_lm as a non-registering __dict__ alias (no duplicate _modules/state_dict).
+    from torch import nn
+
+    class FakeAtomLM(nn.Module):
+        def __init__(self, tag):
+            super().__init__()
+            self.model = nn.Linear(2, 2, bias=False)
+            self.lm_head = nn.Linear(2, 2, bias=False)
+            self.tag = tag
+
+    class FakeQ4Wrapper(nn.Module):
+        def __init__(self, atom_lm, atom_config):
+            super().__init__()
+            self.atom_config = atom_config
+            self.model = atom_lm.model
+            self.lm_head = atom_lm.lm_head
+            self.__dict__["_atom_lm"] = atom_lm
+            self.hf_to_sglang_mapper = None
+
+    monkeypatch.setattr(extensions, "_loaded", {})
+    orig_q4_lm = FakeAtomLM("orig_q4")
+    q4_flag_off = FakeQ4Wrapper(orig_q4_lm, cfg)
+    before_keys = set(q4_flag_off.state_dict().keys())
+    before_mods = set(q4_flag_off._modules.keys())
+    q4_mod.Qwen4ExpForConditionalGeneration.load_weights(q4_flag_off, [])
+    assert "_atom_lm" not in q4_flag_off._modules
+    assert set(q4_flag_off._modules.keys()) == before_mods
+    assert set(q4_flag_off.state_dict().keys()) == before_keys
+
+    # (b) With extension loaded: replaces __dict__["_atom_lm"] (non-registering), syncs model & lm_head.
+    extensions._loaded["plugin_poc"] = "0.0.0"
     sglang_seen.clear()
-    orig_q4_lm = types.SimpleNamespace(model=types.SimpleNamespace(tag="orig_q4"))
-    q4_owner = types.SimpleNamespace(
-        atom_config=cfg,
-        _atom_lm=orig_q4_lm,
-        model=orig_q4_lm.model,
-        hf_to_sglang_mapper=None,
+    new_q4_lm = FakeAtomLM("new_q4")
+    _register_fake_installer(
+        monkeypatch,
+        "FakeSglQ4Mod",
+        lambda m, c, d, *, metadata_builder=None: (
+            sglang_seen.append(plugin_prepare.is_sglang()),
+            new_q4_lm,
+        )[1],
     )
+    q4_cfg = types.SimpleNamespace(
+        hf_config=types.SimpleNamespace(architectures=["FakeSglQ4Mod"])
+    )
+    q4_owner = FakeQ4Wrapper(FakeAtomLM("orig_q4_2"), q4_cfg)
     loaded = q4_mod.Qwen4ExpForConditionalGeneration.load_weights(q4_owner, [])
     assert loaded == {"loaded.weight"}
-    assert isinstance(q4_owner._atom_lm, ReplacedLM)
-    assert q4_owner._atom_lm("tokens") == ("installed_lm_called", ("tokens",))
-    assert q4_owner.model.tag == "replaced_inner_model"
+    assert "_atom_lm" not in q4_owner._modules
+    assert q4_owner._atom_lm is new_q4_lm
+    assert q4_owner.model is new_q4_lm.model
+    assert q4_owner.lm_head is new_q4_lm.lm_head
     assert sglang_seen == [True]
 
-    # 3. KimiK25ForConditionalGeneration.load_weights: replaces language_model._atom_lm.
+    # 3. KimiK25ForConditionalGeneration.load_weights: preserves non-registering alias on language_model.
+    class FakeK25Lang(nn.Module):
+        def __init__(self, atom_lm):
+            super().__init__()
+            self.model = atom_lm.model
+            self.lm_head = atom_lm.lm_head
+            self.__dict__["_atom_lm"] = atom_lm
+
     sglang_seen.clear()
-    orig_k25_lm = types.SimpleNamespace(tag="orig_k25")
+    orig_k25_lm = FakeAtomLM("orig_k25")
+    k25_lang = FakeK25Lang(orig_k25_lm)
     k25_owner = types.SimpleNamespace(
-        atom_config=cfg,
-        language_model=types.SimpleNamespace(_atom_lm=orig_k25_lm),
+        atom_config=q4_cfg,
+        language_model=k25_lang,
         hf_to_atom_mapper=None,
     )
     loaded = k25_mod.KimiK25ForConditionalGeneration.load_weights(k25_owner, [])
     assert loaded == {"loaded.weight"}
-    assert isinstance(k25_owner.language_model._atom_lm, ReplacedLM)
-    assert k25_owner.language_model._atom_lm("k25") == (
-        "installed_lm_called",
-        ("k25",),
-    )
+    assert "_atom_lm" not in k25_lang._modules
+    assert k25_lang._atom_lm is new_q4_lm
+    assert k25_lang.model is new_q4_lm.model
+    assert k25_lang.lm_head is new_q4_lm.lm_head
     assert sglang_seen == [True]
 
     # 4. _Qwen3_5ConditionalGenerationSglangBase._load_weights_in_plugin_mode:

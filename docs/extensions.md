@@ -52,7 +52,11 @@ model construction in every serving mode:
     (no-op when no extension is loaded, or when an architecture still points at ATOM's
     built-in native installer; draft-model wrappers skip it). Plugin installer
     contract: `drafter` is always `None` today and `metadata_builder` is `None` outside
-    DeepSeek-V4.1 in vLLM plugin mode. Wrappers whose `forward()` executes directly on
+    DeepSeek-V4.1 in vLLM plugin mode. In SGLang plugin mode, `load_weights()` runs
+    before SGLang's deferred `postprocess_weights()` (which executes
+    `quant_method.process_weights_after_loading()`), so SGLang extension installers
+    should not cache pre-shuffled quantized weight addresses during `load_weights()`.
+    Wrappers whose `forward()` executes directly on
     an inner decoder stack rather than a replaced top-level model instance (currently
     SGLang's Qwen3.5 VLM adapter) support in-place installers and refuse at startup if
     an installer returns a different instance. An extension that swaps DeepSeek-V4.1's

@@ -390,16 +390,23 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
         del weights
         from atom.plugin.prepare import load_and_install_model_in_plugin_mode
 
+        orig_lm = self._atom_lm
         with plugin_runtime_scope(framework="sglang", atom_config=self.atom_config):
-            loaded, self._atom_lm = load_and_install_model_in_plugin_mode(
+            loaded, installed = load_and_install_model_in_plugin_mode(
                 self,
                 self.atom_config,
-                install_target=self._atom_lm,
+                install_target=orig_lm,
                 prefix="",
                 weights_mapper=self.hf_to_sglang_mapper,
             )
-            if hasattr(self._atom_lm, "model"):
-                self.model = self._atom_lm.model
+            if installed is not orig_lm:
+                # Preserve non-registering alias (see __init__) so state_dict()
+                # never gains duplicate parameter subtrees.
+                self.__dict__["_atom_lm"] = installed
+                if hasattr(installed, "model"):
+                    self.model = installed.model
+                if hasattr(installed, "lm_head"):
+                    self.lm_head = installed.lm_head
         return loaded
 
     @torch.no_grad()

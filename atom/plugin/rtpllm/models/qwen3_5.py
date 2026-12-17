@@ -817,10 +817,10 @@ class ATOMQwen35Moe(BaseModel):
                 load_fused_expert_weights_fn=_load_fused_expert_weights_for_qwen35,
             )
             _assert_norm_weights_loaded(atom_model)
-            _inject_rtp_projection_weights(atom_model)
             from atom.plugin.prepare import install_extension_model
 
             atom_model = install_extension_model(atom_model, atom_config)
+            _inject_rtp_projection_weights(atom_model)
         finally:
             torch.set_default_dtype(old_default_dtype)
             if old_default_device is not None:

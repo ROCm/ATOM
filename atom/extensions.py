@@ -134,14 +134,15 @@ def set_compile_cache_factor(name: str, value: str) -> None:
 
 def compile_cache_key() -> dict | None:
     """What the extensions add to the compile cache key (`Config.compute_hash`):
-    ``{"loaded": {name: version}, "factors": {name: digest}}`` (sorted), or None when
-    there are neither loaded extensions nor factors. Computing it fixes the factors
+    ``{"loaded": {name: version}, "factors": {name: digest}}`` (``loaded`` in
+    load order, ``factors`` sorted), or None when there are neither loaded
+    extensions nor factors. Computing it fixes the factors
     (`set_compile_cache_factor`)."""
     global _keyed
     _keyed = True
     if not _loaded and not _factors:
         return None
     return {
-        "loaded": dict(sorted(_loaded.items())),
+        "loaded": dict(_loaded),
         "factors": dict(sorted(_factors.items())),
     }

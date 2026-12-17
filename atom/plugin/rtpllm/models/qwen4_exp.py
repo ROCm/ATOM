@@ -778,6 +778,9 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
                     orig_to_new_prefix={"model.language_model.": "model."}
                 ),
             )
+            from atom.plugin.prepare import install_extension_model
+
+            atom_model = install_extension_model(atom_model, atom_model.atom_config)
             named = dict(atom_model.named_parameters(remove_duplicate=False))
             required = {
                 W.embedding: "model.embed_tokens.weight",
@@ -788,9 +791,6 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
                 if param is None:
                     raise RuntimeError(f"Qwen4Exp checkpoint did not load {name}")
                 self.weight.set_global_weight(key, param.detach())
-            from atom.plugin.prepare import install_extension_model
-
-            atom_model = install_extension_model(atom_model, atom_model.atom_config)
         finally:
             torch.set_default_dtype(old_dtype)
             torch.set_default_device(old_device)

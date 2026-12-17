@@ -566,10 +566,19 @@ class _AtomCausalLMBaseForSglang(nn.Module):
 
         from atom.plugin.prepare import load_and_install_model_in_plugin_mode
 
+        orig_model = self.model
         with plugin_runtime_scope(framework="sglang", atom_config=self.atom_config):
-            loaded, self.model = load_and_install_model_in_plugin_mode(
-                self.model, self.atom_config, prefix="model."
+            loaded, installed = load_and_install_model_in_plugin_mode(
+                orig_model, self.atom_config, prefix="model."
             )
+            if installed is not orig_model:
+                self.model = installed
+                if hasattr(installed, "lm_head"):
+                    self.logits_head = installed.lm_head
+                elif hasattr(installed, "compute_logits"):
+                    self.logits_head = _ComputeLogitsHeadAdapter(installed)
+                if getattr(self, "atom_tbo_wrapper", None) is not None:
+                    self.atom_tbo_wrapper = SGLangPluginUBatchWrapper(installed)
         return loaded
 
 

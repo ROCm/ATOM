@@ -449,6 +449,8 @@ def _install_vllm_compile_hash_patch() -> None:
     """Fold ``atom.extensions.compile_cache_key()`` into ``VllmConfig.compute_hash``
     without modifying vLLM's source. Installed only when at least one extension
     loaded, so flag-off runs leave ``VllmConfig`` untouched."""
+    from functools import wraps
+
     from vllm.config import VllmConfig
 
     if getattr(VllmConfig, "_atom_ext_compile_hash_patched", False):
@@ -456,8 +458,9 @@ def _install_vllm_compile_hash_patch() -> None:
 
     original_compute_hash = VllmConfig.compute_hash
 
-    def compute_hash_with_extensions(self) -> str:
-        base_hash = original_compute_hash(self)
+    @wraps(original_compute_hash)
+    def compute_hash_with_extensions(self, *args, **kwargs) -> str:
+        base_hash = original_compute_hash(self, *args, **kwargs)
         if (ext_key := extensions.compile_cache_key()) is None:
             return base_hash
         return hashlib.md5(
