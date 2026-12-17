@@ -170,6 +170,7 @@ def make_step(
     slot_order=None,
     cached_until=None,
     metadata_bs=None,
+    floors=None,
 ):
     position = case.context if position is None else position
     offset = 0
@@ -208,6 +209,7 @@ def make_step(
         buffers=buffers,
         state_slot_out=case.slot_ids,
         cached_until=cached_until,
+        floors=floors,
     )
     if case.model.spec.ratio:
         step.selected[0] = case.selection[:, : step.running_tokens]
@@ -990,3 +992,133 @@ def test_vllm_fused_region_matches_native(fused_factory, monkeypatch, stage):
     actual = _forward(case.model, hidden, None, case.cache, step, case.rope, queries)
     assert_output(actual, expected)
     assert torch.equal(window_bytes(case.cache), expected_ring)
+
+
+# Producer-fused window write (`step.prefill_window_fusion`) against the
+# deferred one, on the dual-RMSNorm entry point of fused attention (DPA, FP8 KV,
+# `norm_rope_quant_window`). The fused side runs the same flagged cache with the
+# step flag set; the deferred side clears it and commits through `write_window`.
+def _window_phase(name, context):
+    """`make_step` arguments of one phase; ring_slots is 128."""
+    ring = {
+        "fresh": {"lengths": (3, 5), "position": 0},
+        "resume_zero_floor": {
+            "lengths": (3, 5),
+            "position": context,
+            "cached_until": (context + 2, 0),
+        },
+        "resume_with_floor": {
+            "lengths": (3, 5),
+            "position": context,
+            "floors": (context - 2, 0),
+            "cached_until": (context + 1, 0),
+        },
+        "ring_wrap": {"lengths": (3, 5), "position": context + 126},
+        "long_prefill": {"lengths": (200,), "position": context},
+        "padded_rows": {"lengths": (3,), "position": context, "running_tokens": 8},
+        "permuted_slots": {
+            "lengths": (3, 5),
+            "position": context,
+            "slot_order": (1, 0),
+        },
+    }
+    return ring[name]
+
+
+WINDOW_PHASES = [
+    "fresh",
+    "resume_zero_floor",
+    "resume_with_floor",
+    "ring_wrap",
+    "long_prefill",
+    "padded_rows",
+    "permuted_slots",
+]
+
+
+def _window_step(case, name):
+    args = dict(_window_phase(name, case.context))
+    for key in ("cached_until", "floors"):
+        if key in args:
+            args[key] = np.asarray(args[key], dtype=np.int32)
+    step, _ = make_step(case, **args)
+    return step
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("phase", WINDOW_PHASES)
+@needs_fused
+def test_norm_rope_quant_window_fused_commit_matches_deferred(fused_factory, phase):
+    case = fused_factory(
+        64, max_tokens=256 if phase == "long_prefill" else 32, fuse_norm_prefill=True
+    )
+    model, cache, rope = case.model, case.cache, case.rope
+    step = _window_step(case, phase)
+    live = sum(span.length for span in step.requests)
+    latent = torch.randn(
+        1, step.running_tokens, 256 + 512, device="cuda", dtype=torch.bfloat16
+    )
+    q, kv = latent[..., :256], latent[..., 256:]
+    layer, ring = model.spec.layer_id, cache.geometry.ring_slots
+    batches = step.cu_seqlens_q.numel() - 1
+
+    def run(fused):
+        step.prefill_window_fusion = fused
+        restore_windows(cache, case.initial)
+        qr, qr_scale, source, window = cache.norm_rope_quant_window(
+            layer, model.qk_norm, q, kv, rope, step
+        )
+        if window is not None:
+            cache.write_window(layer, window, step)
+        # What attention reads: each live request's history, then the rows.
+        staged = tuple(
+            torch.cat(
+                [
+                    plane[b * ring : (b + 1) * ring].clone()
+                    for b in range(len(step.requests))
+                ]
+                + [plane[batches * ring : batches * ring + live].clone()]
+            )
+            for plane in source
+        )
+        return qr.clone(), qr_scale.clone(), staged, window, window_bytes(cache)
+
+    deferred = run(False)
+    fused = run(True)
+    assert deferred[3] is not None and fused[3] is None
+    assert torch.equal(fused[0].view(torch.uint8), deferred[0].view(torch.uint8))
+    assert torch.equal(fused[1].view(torch.uint8), deferred[1].view(torch.uint8))
+    assert all(torch.equal(a, b) for a, b in zip(fused[2], deferred[2]))
+    assert torch.equal(fused[4], deferred[4])
+    assert not torch.equal(fused[4], case.initial)
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("phase", [*WINDOW_PHASES, "decode_peer", "idle_rank"])
+@needs_fused
+def test_fused_window_forward_matches_deferred(fused_factory, phase):
+    case = fused_factory(
+        64, max_tokens=256 if phase == "long_prefill" else 32, fuse_norm_prefill=True
+    )
+    if phase == "decode_peer":
+        step, _ = make_step(case, (1, 1), prefill=False)
+    elif phase == "idle_rank":
+        step, _ = make_step(case, (), running_tokens=8)
+    else:
+        step = _window_step(case, phase)
+    hidden = torch.randn(
+        1, step.running_tokens, 256, device="cuda", dtype=torch.bfloat16
+    )
+    outputs, rings = {}, {}
+    for mode in ("deferred", "fused"):
+        step.prefill_window_fusion = mode == "fused" and step.is_prefill
+        restore_windows(case.cache, case.initial)
+        outputs[mode] = case.model(hidden, None, case.cache, step, case.rope)
+        rings[mode] = window_bytes(case.cache)
+    assert torch.equal(rings["fused"], rings["deferred"])
+    if step.requests:
+        assert outputs["deferred"].abs().max() > 0
+        assert_output(outputs["fused"], outputs["deferred"])
+    else:
+        assert torch.equal(rings["fused"], case.initial)
+        assert torch.equal(outputs["fused"], outputs["deferred"])
