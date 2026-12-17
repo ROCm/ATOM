@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 import torch
 from aiter.dist.parallel_state import get_pp_group, graph_capture
 
+from atom.config import pp_aux_relay_resident
 from atom.distributed.group_agreement import group_agree
 from atom.models.registry import records_pp_prefill_token_graphs
 from atom.models.utils import IntermediateTensors
@@ -74,9 +75,10 @@ class PPPrefillTokenGraphs:
         """Give the DSpark aux relay its resident rows (the step's token
         budget) before the model's warmup compiles the forward, where the
         architecture is one these graphs cover: the relay's capture hooks run
-        inside the compiled forward, which freezes their buffer choice."""
+        inside the compiled forward, which freezes their buffer choice (and
+        keys the compile cache: `pp_aux_relay_resident`)."""
         runner = self.runner
-        if records_pp_prefill_token_graphs(runner.config):
+        if pp_aux_relay_resident(runner.config):
             relay.reserve(
                 runner.config.max_num_batched_tokens,
                 runner.device,

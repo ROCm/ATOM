@@ -205,3 +205,26 @@ def test_a_factor_alone_changes_the_hash(no_extension_state):
     base = _hash()
     no_extension_state._factors["ext"] = "recipe-a"
     assert _hash() != base
+
+
+def test_the_pp_aux_relay_buffer_mode_keys_the_compile_cache(monkeypatch):
+    # With PP prefill token graphs on a covered architecture the relay's
+    # traced capture hooks write resident rows (a graph input) instead of
+    # allocating: a flag-off artifact must not be reused with the flag on.
+    covered = SimpleNamespace(architectures=["MiniMaxM3SparseForConditionalGeneration"])
+    pp_eager = {
+        "hf_config": covered,
+        "enforce_eager": True,
+        "pipeline_parallel_size": 2,
+    }
+    monkeypatch.setenv("ATOM_PP_PREFILL_TOKEN_GRAPH", "0")
+    off = _hash(**pp_eager)
+    assert off == _hash(hf_config=covered)  # every other run keeps its key
+    monkeypatch.setenv("ATOM_PP_PREFILL_TOKEN_GRAPH", "1")
+    assert _hash(**pp_eager) != off
+    # Where the relay still allocates, the key does not move.
+    assert _hash(**{**pp_eager, "pipeline_parallel_size": 1}) == _hash(
+        hf_config=covered
+    )
+    other = SimpleNamespace(architectures=["LlamaForCausalLM"])
+    assert _hash(**{**pp_eager, "hf_config": other}) == _hash(hf_config=other)
