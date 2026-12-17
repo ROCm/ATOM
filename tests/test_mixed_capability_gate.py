@@ -433,6 +433,7 @@ def test_mixed_rollout_rejects_hook_export_only_with_recorded_buckets(
     with atom_without_aiter():
         from atom.models.deepseek_v4 import DeepseekV4ForCausalLM
         from atom.rollout.model_runner_ext import RLHFModelRunner
+        from atom.utils import envs
         from atom.utils.region_graph import TokenGraph
 
         model = object.__new__(DeepseekV4ForCausalLM)
@@ -443,6 +444,9 @@ def test_mixed_rollout_rejects_hook_export_only_with_recorded_buckets(
         runner.model = model
         runner.label = "rollout"
         runner.config = SimpleNamespace(enable_mixed_prefill_decode=True)
+        monkeypatch.setattr(envs, "ATOM_TOKEN_GRAPH_SIZES", (256,))
+        monkeypatch.setattr(runner, "warmup_max_tokens", lambda: 256)
+        assert runner._prefill_token_graph_sizes() == [256]
         monkeypatch.setitem(TokenGraph._sizes, "prefill", widths)
         if widths:
             with pytest.raises(ValueError, match="decoder-layer hooks"):
@@ -453,6 +457,7 @@ def test_mixed_rollout_rejects_hook_export_only_with_recorded_buckets(
             store_config = {"store_qualname": "builtins.dict"}
             assert runner.configure_hidden_states([0], store_config) == [0]
             assert runner._extract_mode and runner._use_hook_capture
+            assert runner._prefill_token_graph_sizes() == []
 
 
 def test_config_refusal_survives_python_optimization():

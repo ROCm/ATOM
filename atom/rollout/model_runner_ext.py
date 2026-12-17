@@ -186,6 +186,16 @@ class RLHFModelRunner(
 
     _extract_mode: bool = False
 
+    def _prefill_token_graph_sizes(self) -> list[int]:
+        # Wake can have room for mixed buckets that startup skipped. Decoder
+        # hooks installed in the meantime must still run on every prefill.
+        if (
+            getattr(self, "_use_hook_capture", False)
+            and self.config.enable_mixed_prefill_decode
+        ):
+            return []
+        return super()._prefill_token_graph_sizes()
+
     def _capture_layer_hidden_state(self, layer, output) -> torch.Tensor | None:
         """The hidden state a hook captures from a layer's ``output``.
 
