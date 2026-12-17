@@ -10,7 +10,6 @@ bash .github/scripts/run_unit_tests.sh     # CPU suite: tests/ outside tests/gpu
 bash .github/scripts/run_compile_only_unit_tests.sh  # compile-only suite: tests/compile_only, no GPU visible (needs the AITER stack)
 bash .github/scripts/run_gpu_unit_tests.sh # GPU suite: tests/gpu, one GPU per worker (needs GPUs and the AITER stack)
 bash .github/scripts/run_gpu_unit_tests.sh multi_gpu  # the multi_gpu(n) tests; not run by CI for now
-bash .github/scripts/run_gpu_unit_tests.sh exclusive_host  # the exclusive_host tests (CPU-timing sensitive), alone; CI runs it after the parallel suites
 black . && ruff check .                   # format + lint (CI enforced)
 ```
 

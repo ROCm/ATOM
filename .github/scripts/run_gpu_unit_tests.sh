@@ -8,20 +8,14 @@
 # host without the stack or a GPU fails this suite rather than skipping it
 # (tests/gpu/conftest.py).
 #
-# Usage: run_gpu_unit_tests.sh [multi_gpu | exclusive_host]
-#   (none)     the tests marked neither multi_gpu nor exclusive_host, over one
-#              pytest-xdist worker
+# Usage: run_gpu_unit_tests.sh [multi_gpu]
+#   (none)     the tests not marked multi_gpu, over one pytest-xdist worker
 #              per GPU, each worker started with HIP_VISIBLE_DEVICES set to its
 #              own GPU. Tests are dealt out individually (--dist worksteal): one
 #              file's tests may run on several workers at once. This is what CI
 #              runs (.github/workflows/atom-gpu-unit-test.yaml).
 #   multi_gpu  the tests marked multi_gpu(n), in one process that sees every
 #              GPU. Not run by CI for now: run it by hand on a GPU host.
-#   exclusive_host
-#              the tests marked exclusive_host (and not multi_gpu), in one
-#              process on the first visible GPU: timing that CPU contention
-#              skews. Run it with nothing else on the host; CI runs it after
-#              the parallel suites end.
 #
 # The GPUs used are the caller's visible-device list when it sets one --
 # HIP_VISIBLE_DEVICES, else CUDA_VISIBLE_DEVICES, the order HIP reads them in
@@ -43,15 +37,10 @@ case "${1:-}" in
       -rs \
       --junitxml="${REPORTS}/gpu-unit-report-multi-gpu.xml"
     ;;
-  exclusive_host)
-    exec python -m pytest tests/gpu -m "exclusive_host and not multi_gpu" \
-      -v -rs \
-      --junitxml="${REPORTS}/gpu-unit-report-exclusive-host.xml"
-    ;;
   "")
     ;;
   *)
-    echo "usage: $0 [multi_gpu | exclusive_host]" >&2
+    echo "usage: $0 [multi_gpu]" >&2
     exit 64
     ;;
 esac
@@ -84,7 +73,7 @@ done
 
 # -v: each test's line names its worker ([gwN]), so a failure's predecessors on
 # that worker can be read from the log.
-exec python -m pytest tests/gpu -m "not multi_gpu and not exclusive_host" \
+exec python -m pytest tests/gpu -m "not multi_gpu" \
   "${workers[@]}" --dist worksteal \
   -v -rs \
   --junitxml="${REPORTS}/gpu-unit-report.xml"

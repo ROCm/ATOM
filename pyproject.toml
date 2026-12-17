@@ -130,5 +130,4 @@ pythonpath = ["tests"]
 markers = [
     "multi_gpu(n): needs n GPUs in one process; runs under `run_gpu_unit_tests.sh multi_gpu`; fails where fewer than n GPUs are visible",
     "arch(*names): runs only on a GPU whose gcnArchName starts with one of names (gfx942, gfx950, gfx1250); skipped on any other",
-    "exclusive_host: measures timing that CPU contention skews; runs alone, after the parallel suites, under `run_gpu_unit_tests.sh exclusive_host`",
 ]

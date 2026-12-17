@@ -166,16 +166,6 @@ jobs:
           echo "::endgroup::"
           exit "$status"
 
-      # Timing that CPU contention skews, once nothing else runs: the runner
-      # holds the host to itself, and the step above has ended. Runs even when
-      # that step fails, so a failure there does not hide this one.
-      - name: Run exclusive-host GPU unit tests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 15
-        run: |
-          docker exec -e GPU_UNIT_TEST_REPORT_DIR=/workspace/gpu-unit-reports \
-            "$CONTAINER_NAME" bash -lc "cd /workspace && bash .github/scripts/run_gpu_unit_tests.sh exclusive_host"
-
       - name: Upload JUnit reports
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
