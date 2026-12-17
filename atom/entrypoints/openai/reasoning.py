@@ -162,8 +162,11 @@ class ReasoningFilter:
     that ends first cuts it there, with everything after, and sets
     ``hit_stop``. A generation would have stopped at that one whatever the
     chunking, so the stream and the whole output cut alike. They are not read
-    past ``tool_openers``, where a tool call begins: its markup and arguments
-    are not the answer's text.
+    past the first of ``tool_openers`` in the answer, where the tool parser
+    takes the stream: a call's markup and arguments are not the answer's
+    text. That holds even where the opener is quoted text and no call
+    follows: what comes after it is not read for stops, and the engine no
+    longer has them.
 
     Every marker question goes to :class:`MarkerScanner`, the same reader the
     tool-call side uses. It used to have its own: an `_earliest_marker` whose
