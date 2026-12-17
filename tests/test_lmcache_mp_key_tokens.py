@@ -23,6 +23,26 @@ from atom.kv_transfer.offload.mp.token_shipping import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _reuse_on(monkeypatch):
+    monkeypatch.setenv("OFFLOAD_MP_KEY_TUPLE_REUSE", "1")
+
+
+def test_off_by_default_a_key_is_the_list_and_no_tuple_is_kept(monkeypatch):
+    """Unset, `key_tokens` builds the whole-prefix list as before, and the
+    copy keeps no tuple, so a finished request seeds nothing."""
+    monkeypatch.delenv("OFFLOAD_MP_KEY_TUPLE_REUSE")
+    worker = WorkerTokens()
+    req = SimpleNamespace(
+        req_id=1, token_ids=ShippedTokens(0, 4, array("i", [300, 301, 302, 303]))
+    )
+    worker.resolve(SimpleNamespace(requests=[req], token_drops=()))
+    key = key_tokens(req.token_ids)
+    assert isinstance(key, list) and key == [300, 301, 302, 303]
+    worker.resolve(SimpleNamespace(requests=[], token_drops=(1,)))
+    assert worker._recent == []
+
+
 def _ship(shipper, workers, seq, ends):
     """Ship `seq` to each worker at every end; yield the resolved requests."""
     for end in ends:

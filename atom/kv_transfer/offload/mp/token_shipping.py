@@ -14,10 +14,11 @@ A finished request's copy is dropped through the metadata's `token_drops`,
 which counts as pending work (`has_drops`), so the drop is delivered even when
 no transfer is left.
 
-A transfer's LMCache key holds the whole prefix as a tuple of ints. Each
-worker copy keeps that tuple from its last transfer (`HeldTokens.prefix`) and
-extends it by the new tokens only, so a save of a long prompt converts its new
-tokens, not the whole prompt, on the thread that submits it (`key_tokens`).
+A transfer's LMCache key holds the whole prefix as a tuple of ints. With
+`OFFLOAD_MP_KEY_TUPLE_REUSE`, each worker copy keeps that tuple from its last
+transfer (`HeldTokens.prefix`) and extends it by the new tokens only, so a save
+of a long prompt converts its new tokens, not the whole prompt, on the thread
+that submits it (`key_tokens`).
 """
 
 from __future__ import annotations
@@ -26,6 +27,8 @@ import threading
 from array import array
 from dataclasses import dataclass
 from typing import Any
+
+from atom.utils import envs
 
 
 @dataclass(slots=True)
@@ -242,9 +245,13 @@ def key_tokens(token_ids: Any) -> tuple[int, ...] | list[int]:
     takes `tuple(spec.token_ids)`, which is the same tuple when it already is
     one: for a `TokenPrefix` the copy's cached tuple (`HeldTokens.prefix`),
     else the list `token_list` builds. Equal keys and equal encoded bytes
-    either way (a tuple and a list of the same ints are one msgpack array)."""
+    either way (a tuple and a list of the same ints are one msgpack array).
+    Without `OFFLOAD_MP_KEY_TUPLE_REUSE` always the list, so no copy keeps a
+    tuple (`HeldTokens` then holds no prefix and seeds nothing)."""
     as_tuple = getattr(token_ids, "as_tuple", None)
-    return as_tuple() if callable(as_tuple) else token_list(token_ids)
+    if envs.OFFLOAD_MP_KEY_TUPLE_REUSE and callable(as_tuple):
+        return as_tuple()
+    return token_list(token_ids)
 
 
 __all__ = [

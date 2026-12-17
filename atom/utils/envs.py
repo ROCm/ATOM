@@ -1989,6 +1989,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # lmcache_mp: hold a decoding request's prompt save until it finishes
     # (emitted then as a late save), off the decode steps. For low load (C1).
     "OFFLOAD_MP_DEFER_DECODE_SAVE": lambda: _flag_env("OFFLOAD_MP_DEFER_DECODE_SAVE"),
+    # lmcache_mp worker: keep each request's LMCache key tuple and extend it by
+    # the new tokens, instead of building the whole prefix again for every
+    # transfer. Costs host memory (Python ints). Off by default.
+    "OFFLOAD_MP_KEY_TUPLE_REUSE": lambda: _flag_env("OFFLOAD_MP_KEY_TUPLE_REUSE"),
     # lmcache_mp worker: take the destruction of interprocess events (which
     # waits for the GPU) off the step path a save is submitted on. A worker
     # without a transfer thread reuses producer fences too (unless its adapter

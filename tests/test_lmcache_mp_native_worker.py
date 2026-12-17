@@ -194,8 +194,11 @@ def test_dcp8_transfers_local_pages_with_the_full_native_image(loading):
 
 
 @pytest.mark.parametrize("loading", [False, True])
-def test_a_native_transfer_hands_lmcache_the_cached_key_tuple(worker, loading):
+def test_a_native_transfer_hands_lmcache_the_cached_key_tuple(
+    worker, monkeypatch, loading
+):
     """The native-state spec carries the worker copy's cached tuple too."""
+    monkeypatch.setenv("OFFLOAD_MP_KEY_TUPLE_REUSE", "1")
     import array
 
     from atom.kv_transfer.offload.mp.token_shipping import ShippedTokens, WorkerTokens
