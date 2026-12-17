@@ -239,6 +239,25 @@ def test_unbounded_conditionals_preserve_absence_and_type_semantics(guard):
         ).is_valid(value), value
 
 
+def test_a_schema_nested_past_the_recursion_limit_is_a_400():
+    """A response format, a Responses `text.format` or a strict tool's
+    parameters: each goes through these checks, which recurse per level."""
+    schema: dict = {}
+    for _ in range(1500):  # not json.loads: that overflows on some interpreters
+        schema = {"properties": {"a": schema}}
+    fmt = {"type": "json_schema", "name": "deep", "schema": schema}
+    with pytest.raises(ValueError, match="nested too deep"):
+        schema_from_format(fmt, responses=True)
+    # DeepSeek's `$def` is made `$defs` first, by a walk of its own.
+    from atom.structured_output.validation import strict_tool_schemas
+
+    parameters = {"type": "object", "$def": {}, "properties": {"a": schema}}
+    tool = {"type": "function", "function": {"name": "f", "strict": True}}
+    tool["function"]["parameters"] = parameters
+    with pytest.raises(ValueError, match="f: Unsupported JSON Schema: nested too deep"):
+        strict_tool_schemas([tool])
+
+
 def test_reference_into_literal_cannot_reach_network(monkeypatch):
     import urllib.request
 
@@ -279,6 +298,22 @@ def test_local_reference_destinations_and_cycles():
 def test_escaped_local_pointer_is_checked(ref):
     schema = {"$defs": {"a/b": {"$ref": "https://example.invalid/schema"}}, "$ref": ref}
     with pytest.raises(ValueError, match="Only local"):
+        check_schema_safety(schema)
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"properties": []},
+        {"properties": {"a": {"$defs": [1]}}},
+        {"anyOf": {"type": "object"}},
+        {"items": {"prefixItems": "a"}},
+    ],
+)
+def test_a_keyword_the_walk_reads_in_another_shape_is_the_clients_error(schema):
+    """A map or list keyword holding something else is refused as a schema,
+    at any depth, not a crash in the walk."""
+    with pytest.raises(ValueError, match="Unsupported JSON Schema"):
         check_schema_safety(schema)
 
 

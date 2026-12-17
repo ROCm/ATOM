@@ -2961,3 +2961,16 @@ def test_prepare_refuses_what_the_chat_route_refuses_with_a_400(chat, fields, me
     error = _prepare(chat(engine), structured, **fields).error
     assert error.http_status == 400 and message in error.message
     assert engine.grammars == []
+
+
+def test_a_k3_response_format_is_refused_through_the_mesh(chat, monkeypatch):
+    # The mesh renders the reply text as it is, K3's channel frames included.
+    seen = {}
+
+    async def configure(*args, **kwargs):
+        seen.update(kwargs)
+
+    monkeypatch.setattr(api_server, "_configure_structured_output", configure)
+    structured = pb.StructuredOutput(response_format_json=RESPONSE_FORMAT)
+    _generate(chat(FakeEngine([([5], "eos")])), structured_output=structured)
+    assert "Rust frontend" in seen["framed_refusal"]

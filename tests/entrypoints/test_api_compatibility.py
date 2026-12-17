@@ -1195,3 +1195,20 @@ def test_nonstream_chat_rejects_stream_options_before_generation(server):
     assert response.json()["error"]["message"] == "stream_options requires stream=true"
     assert server.generations == 0
     assert server.templates == []
+
+
+def test_responses_refuses_a_response_format_on_framed_reasoning(server, monkeypatch):
+    # /v1/responses does not give `text.format` to the template, so a K3 request
+    # keeps main's 400 there.
+    seen = {}
+
+    async def configure(*args, **kwargs):
+        seen.update(kwargs)
+        raise ValueError("stub")
+
+    monkeypatch.setattr(api_server, "_configure_structured_output", configure)
+    response = post(
+        "/v1/responses", {"input": "hi", "text": {"format": {"type": "json_object"}}}
+    )
+    assert response.status_code == 400
+    assert "/v1/responses" in seen["framed_refusal"]

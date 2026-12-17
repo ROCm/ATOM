@@ -4,8 +4,9 @@
 """The Lark grammar of one Kimi-K3 assistant message, tool calls held to their schemas.
 
 A K3 message is ``think? response? tools? <|close|>message<|sep|>`` in XTML
-(`encoding_k3.py` in the checkpoint). Reasoning and response text stay free;
-inside the tools section every call must name a declared tool and carry each
+(`encoding_k3.py` in the checkpoint). Reasoning text stays free, and so does
+the response unless a response format holds it to a JSON Schema; inside the
+tools section every call must name a declared tool and carry each
 of its required arguments, so ``<|close|>call`` cannot be sampled before them.
 Typed values are held to their schema (each type of a union, or each type an
 ``enum`` / ``const`` implies, as its own alternative), string ``enum`` /
@@ -31,9 +32,16 @@ so the structure cannot be bypassed through a text rule.
 
 import itertools
 import json
+import math
 import re
+from urllib.parse import unquote
 
-from atom.structured_output.dsml_grammar import _LITERALS, _NAME_MAPS
+from atom.structured_output.dsml_grammar import (
+    _LITERALS,
+    _MIN_GRAMMAR_CHARS,
+    _NAME_MAPS,
+)
+from atom.structured_output.schema import UnsupportedSchema
 
 # The XTML `type` attribute values (`_xtml_type` in encoding_k3.py).
 XTML_TYPES = ("string", "number", "boolean", "null", "array", "object")
@@ -69,6 +77,14 @@ def _attr(value) -> str:
     return str(value).replace("&", "&amp;").replace('"', "&quot;")
 
 
+def _segments(ref: str) -> list[str]:
+    """The path of a local ``#/a/b`` ref: a URI fragment, as it resolves."""
+    return [
+        part.replace("~1", "/").replace("~0", "~")
+        for part in unquote(ref[2:]).split("/")
+    ]
+
+
 def _pointer(ref, root: dict):
     """The target of a local ``$ref`` (``#`` or ``#/a/b``) in ``root``, or None."""
     if ref == "#":
@@ -76,19 +92,66 @@ def _pointer(ref, root: dict):
     if not isinstance(ref, str) or not ref.startswith("#/"):
         return None
     node = root
-    for part in ref[2:].split("/"):
-        part = part.replace("~1", "/").replace("~0", "~")
+    for part in _segments(ref):
         if not isinstance(node, dict) or part not in node:
             return None
         node = node[part]
     return node
 
 
-def _resolve(schema, root: dict):
-    """Follow local ``$ref``s against the parameters schema ``root``."""
+def _check_refs_resolve_from_root(root) -> None:
+    """Refs are followed here from the parameters' root; under a nested
+    ``$id`` they resolve against it instead (as the safety check reads them),
+    reaching another node: refused. In a literal only where a ref points into
+    it: other literals are data, never read as a schema."""
+    pointed: dict = {}  # the local refs' paths, as a trie of segments
+    stack = [root]
+    while stack:  # not recursive: keywords no check reads may nest deep
+        node = stack.pop()
+        if isinstance(node, list):
+            stack.extend(node)
+        elif isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/"):
+                at = pointed
+                for part in _segments(ref):
+                    at = at.setdefault(part, {})
+            stack.extend(node.values())
+    # Each node with the trie under its path: None where no ref reaches below.
+    stack = [(root, pointed, False)]
+    while stack:
+        node, at, rebased = stack.pop()
+        if isinstance(node, list):
+            stack.extend(
+                (item, at.get(str(i)) if at else None, rebased)
+                for i, item in enumerate(node)
+            )
+        elif isinstance(node, dict):
+            rebased = rebased or (node is not root and "$id" in node)
+            ref = node.get("$ref")
+            if rebased and isinstance(ref, str) and ref.startswith("#"):
+                raise UnsupportedSchema(
+                    "Unsupported tool parameters schema: a `$ref` under a nested `$id`"
+                )
+            for key, value in node.items():
+                below = at.get(key) if at else None
+                if key in _NAME_MAPS and isinstance(value, dict):
+                    # Its keys are names, not keywords.
+                    stack.extend(
+                        (v, below.get(name) if below else None, rebased)
+                        for name, v in value.items()
+                    )
+                elif key not in _LITERALS or below is not None:
+                    stack.append((value, below, rebased))
+
+
+def _resolve(schema, root: dict, budget: list[int]):
+    """Follow local ``$ref``s against the parameters schema ``root``, each hop
+    counted on ``budget`` (arguments may share a long chain)."""
     seen = set()
     while isinstance(schema, dict) and isinstance(schema.get("$ref"), str):
         ref = schema["$ref"]
+        _spend(budget, len(ref), kind=1)
         if ref in seen or not isinstance(_pointer(ref, root), dict):
             return {}
         seen.add(ref)
@@ -96,7 +159,36 @@ def _resolve(schema, root: dict):
     return schema
 
 
-def _localize(schema: dict, root: dict) -> dict:
+def _json_chars(value) -> int:
+    """About ``len(json.dumps(value))``, without recursing: a keyword no
+    check reads may nest deeper than json.dumps can follow."""
+    total, stack = 0, [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            total += 2 + 2 * len(node) + sum(len(json.dumps(k)) for k in node)
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            total += 2 + len(node)
+            stack.extend(node)
+        else:
+            total += len(json.dumps(node))
+    return total
+
+
+def _spend(budget: list[int], chars: int, kind: int = 0) -> None:
+    """Take ``chars`` from the tools' grammar budget, refusing past it: kind 0
+    the grammar's text, kind 1 the work on the way, targets copied and refs
+    followed (bounded alike, so a body cannot make the builder work past what
+    its grammar may hold)."""
+    budget[kind] -= chars
+    if budget[kind] < 0:
+        raise UnsupportedSchema(
+            "Unsupported tool parameters schema: it expands to too large a grammar"
+        )
+
+
+def _localize(schema: dict, root: dict, budget: list[int]) -> dict:
     """Make ``schema``'s refs into the parameters' own structure resolve where
     it is compiled on its own, where ``#`` would name the value instead.
 
@@ -104,8 +196,9 @@ def _localize(schema: dict, root: dict) -> dict:
     way) and the ref pointed at the copy; refs into ``$defs`` /
     ``definitions`` already resolve, as those are carried. Unresolvable refs
     are left for the compiler to report. As SGLang's ``_localize_root_refs``.
+    One copy a target, however many refs spell it; each counts on ``budget``.
     """
-    names: dict = {}
+    names: dict = {}  # id(target) -> its name under $defs
     pending = []
     taken = set(schema.get("$defs") or ())
 
@@ -126,23 +219,24 @@ def _localize(schema: dict, root: dict) -> dict:
         if (
             isinstance(ref, str)
             and not ref.startswith(("#/$defs/", "#/definitions/"))
-            and _pointer(ref, root) is not None
+            and (target := _pointer(ref, root)) is not None
         ):
-            if ref not in names:
+            if id(target) not in names:
+                _spend(budget, len(json.dumps(target)), kind=1)
                 i = len(names)
                 while f"root_ref_{i}" in taken:
                     i += 1
-                names[ref] = f"root_ref_{i}"
-                taken.add(names[ref])
-                pending.append(ref)
-            out["$ref"] = f"#/$defs/{names[ref]}"
+                names[id(target)] = f"root_ref_{i}"
+                taken.add(names[id(target)])
+                pending.append(target)
+            out["$ref"] = f"#/$defs/{names[id(target)]}"
         return out
 
     out = rewrite(schema)
     hoisted = {}
     while pending:
-        ref = pending.pop()
-        hoisted[names[ref]] = rewrite(_pointer(ref, root))
+        target = pending.pop()
+        hoisted[names[id(target)]] = rewrite(target)
     if hoisted:
         out["$defs"] = {**(out.get("$defs") or {}), **hoisted}
     return out
@@ -153,7 +247,9 @@ def _is_kind(value, kind: str) -> bool:
     if isinstance(value, bool) or value is None:
         return kind == ("boolean" if isinstance(value, bool) else "null")
     if isinstance(value, (int, float)):
-        return kind == "number" or (kind == "integer" and float(value).is_integer())
+        # Not float(value): a JSON integer past float's range overflows it.
+        whole = isinstance(value, int) or value.is_integer()
+        return kind == "number" or (kind == "integer" and whole)
     return kind == {str: "string", list: "array", dict: "object"}.get(type(value))
 
 
@@ -163,7 +259,7 @@ def _kinds(schema: dict) -> list[str] | None:
     if isinstance(kind, str):
         return [kind]
     if isinstance(kind, list):
-        return [k for k in kind if isinstance(k, str)]
+        return list(dict.fromkeys(k for k in kind if isinstance(k, str)))
     literals = [schema["const"]] if "const" in schema else schema.get("enum")
     if isinstance(literals, list):
         # A number literal covers the integers.
@@ -172,14 +268,56 @@ def _kinds(schema: dict) -> list[str] | None:
     return None
 
 
-def _variant(target: dict, kind: str, root: dict, carried: dict) -> str | None:
+def _reached(schema, root: dict, carried: dict, budget: list[int]) -> dict:
+    """``carried`` (the root's ``$defs`` / ``definitions``) cut to the
+    definitions ``schema``'s refs reach, directly or through other refs (``#``
+    included): a lexeme carries those, not every one. Each node is read once,
+    and counts on the work ``budget`` (arguments may share a large target)."""
+    reached = {container: {} for container in carried}
+    stack, seen = [schema], set()
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, (dict, list)) or id(node) in seen:
+            continue
+        seen.add(id(node))  # a list too: many refs may reach one
+        _spend(budget, len(node) if isinstance(node, list) else 1, kind=1)
+        if isinstance(node, list):
+            stack.extend(node)
+            continue
+        ref = node.get("$ref")
+        anchor = (
+            isinstance(ref, str) and ref.startswith("#") and ref[1:2] not in ("", "/")
+        )
+        if anchor or "$dynamicRef" in node:
+            # It names a definition by its anchor, not its path: carry them all.
+            return dict(carried)
+        if isinstance(ref, str) and ref.startswith("#"):
+            path = _segments(ref) if ref.startswith("#/") else []
+            defs = carried.get(path[0]) if path else None
+            if len(path) > 1 and isinstance(defs, dict) and path[1] in defs:
+                reached[path[0]][path[1]] = defs[path[1]]
+            if (target := _pointer(ref, root)) is not None:
+                stack.append(target)
+        for key, value in node.items():
+            if key in _NAME_MAPS and isinstance(value, dict):
+                stack.extend(value.values())
+            elif key not in _LITERALS:
+                stack.append(value)
+    return reached
+
+
+def _variant(
+    target: dict, kind: str, root: dict, reached, budget: list[int]
+) -> str | None:
     """``type="T"<|sep|>VALUE`` for the values of type ``kind``, or None if
-    the schema admits none of them."""
+    the schema admits none of them. ``reached()`` gives the definitions a
+    JSON value's lexeme carries, read only when one is written."""
     xtml = "number" if kind == "integer" else kind
     if xtml not in XTML_TYPES:
         return None
     literals = [target["const"]] if "const" in target else target.get("enum")
     if isinstance(literals, list):
+        _spend(budget, len(literals), kind=1)  # a shared enum is read again
         literals = [v for v in literals if _is_kind(v, kind)]
         if not literals:
             return None
@@ -191,24 +329,40 @@ def _variant(target: dict, kind: str, root: dict, carried: dict) -> str | None:
         if not words:  # only the empty string
             return head
         return f"{head} ({' | '.join(words)}){'?' if '' in literals else ''}"
-    json_schema = {**target, "type": kind, **carried}
+    json_schema = {**target, "type": kind, **reached()}
     if literals is not None:
         json_schema.pop("const", None)
         json_schema["enum"] = literals
-    return f"{head} %json {json.dumps(_localize(json_schema, root))}"
+    return f"{head} %json {json.dumps(_localize(json_schema, root, budget))}"
 
 
-def _value(schema, root: dict, carried: dict) -> str:
+def _value(schema, root: dict, carried: dict, budget: list[int]) -> str:
     """The rule for ``type="T"<|sep|>VALUE`` of one argument: one alternative
     per type the schema allows. ``root`` is the parameters schema and
     ``carried`` its own ``$defs`` / ``definitions``, so a ``$ref`` inside a
     typed value still resolves where it is compiled on its own."""
-    target = _resolve(schema, root)
+    target = _resolve(schema, root, budget)
+    if isinstance(target, dict) and not isinstance(target.get("enum", []), list):
+        raise UnsupportedSchema(
+            "Unsupported tool parameters schema: `enum` must be an array"
+        )
+    for listed in ("enum", "type"):  # _kinds reads them, again each argument
+        if isinstance(target, dict) and isinstance(target.get(listed), list):
+            _spend(budget, len(target[listed]), kind=1)
     kinds = _kinds(target) if isinstance(target, dict) else None
     if kinds is None:
         types = " | ".join(_lit(t) for t in XTML_TYPES)
         return f"({types}) {_lit(Q)} <|sep|> TEXT?"
-    variants = [v for k in kinds if (v := _variant(target, k, root, carried))]
+    # The definitions a JSON value's lexeme carries: read once, and only if
+    # one is written.
+    cache: list[dict] = []
+
+    def reached() -> dict:
+        if not cache:
+            cache.append(_reached(target, root, carried, budget))
+        return cache[0]
+
+    variants = [v for k in kinds if (v := _variant(target, k, root, reached, budget))]
     if not variants:
         raise ValueError("A tool argument schema admits no value")
     return variants[0] if len(variants) == 1 else f"({' | '.join(variants)})"
@@ -241,19 +395,28 @@ def _key_except(words: list[str]) -> str:
     return walk(trie, True)
 
 
-def _call_rules(index: int, function: dict) -> tuple[str, list[str]]:
+def _call_rules(index: int, function: dict, budget: list[int]) -> tuple[str, list[str]]:
     root = function.get("parameters") or {}
-    params = _resolve(root, root)  # parameters may be a `$ref` themselves
+    _check_refs_resolve_from_root(root)
+    params = _resolve(root, root, budget)  # parameters may be a `$ref` themselves
     if params is not root and set(root) - ROOT_REF_KEYS:
         raise ValueError("Tool parameters combine a $ref with other keywords")
     props = params.get("properties") or {}
     carried = {k: root[k] for k in ("$defs", "definitions") if k in root}
     extra = params.get("additionalProperties", True)
+    if not isinstance(params.get("required") or [], list):
+        raise UnsupportedSchema(
+            "Unsupported tool parameters schema: `required` must be an array"
+        )
     required = list(
         dict.fromkeys(k for k in params.get("required") or () if isinstance(k, str))
     )
     rule = f"call_{index}"
     rules = []
+
+    def spend(text: str) -> None:  # each argument carries the definitions it reaches
+        _spend(budget, len(text))
+        rules.append(text)
 
     # <|open|>argument key="K" type="T"<|sep|>VALUE<|close|>argument<|sep|>
     names = {}
@@ -261,14 +424,16 @@ def _call_rules(index: int, function: dict) -> tuple[str, list[str]]:
         names[key] = f"{rule}_arg_{i}"
         schema = props.get(key, extra if isinstance(extra, dict) else {})
         head = f'argument key="{_attr(key)}" type="'
-        rules.append(
-            f"{names[key]}: <|open|> {_lit(head)} {_value(schema, root, carried)} "
+        spend(
+            f"{names[key]}: <|open|> {_lit(head)} {_value(schema, root, carried, budget)} "
             f"{_close('argument')}"
         )
     optional = [names[k] for k in props if k not in required]
     if extra is not False:  # undeclared keys, never a declared one
-        undeclared = _value(extra if isinstance(extra, dict) else {}, root, carried)
-        rules.append(
+        undeclared = _value(
+            extra if isinstance(extra, dict) else {}, root, carried, budget
+        )
+        spend(
             f"{rule}_arg_extra: <|open|> {_lit('argument key=' + Q)} "
             f"/{_key_except([_attr(k) for k in names])}/ {_lit(Q + ' type=' + Q)} "
             f"{undeclared} {_close('argument')}"
@@ -282,6 +447,13 @@ def _call_rules(index: int, function: dict) -> tuple[str, list[str]]:
             parts += [names[key], any_optional]
         return " ".join(p for p in parts if p)
 
+    # The optional arguments repeat between every two required ones, in every
+    # order: counted before they are written, as they can dwarf the rest.
+    n_orders = (
+        math.factorial(len(required)) if len(required) <= MAX_PERMUTED_REQUIRED else 1
+    )
+    repeated = n_orders * (len(required) + 1) * len(any_optional)
+    _spend(budget, repeated)
     if not required:
         arguments = any_optional
     elif len(required) <= MAX_PERMUTED_REQUIRED:
@@ -291,15 +463,21 @@ def _call_rules(index: int, function: dict) -> tuple[str, list[str]]:
         arguments = ordered(required)
     # <|open|>call tool="NAME" index="N"<|sep|>ARGUMENTS<|close|>call<|sep|>
     head = f'call tool="{_attr(function["name"])}" index="'
-    rules.append(
+    call = (
         f"{rule}: <|open|> {_lit(head)} /[0-9]+/ {_lit(Q)} <|sep|> {arguments} "
         f"{_close('call')}"
     )
+    _spend(budget, len(call) - repeated)
+    rules.append(call)
     return rule, rules
 
 
 def build_tool_call_grammar(
-    functions: list[dict], *, required: bool, starts_in_reasoning: bool
+    functions: list[dict],
+    *,
+    required: bool,
+    starts_in_reasoning: bool,
+    answer: str | None = None,
 ) -> str:
     """Lark (llguidance) grammar for the rest of a K3 assistant message.
 
@@ -307,26 +485,39 @@ def build_tool_call_grammar(
     ``required``: a tools section must be written (``tool_choice`` required or
     a named function). ``starts_in_reasoning``: the prompt opened the think
     channel; otherwise K3's generation prompt opened the response channel.
+    ``answer``: what the response text must be (a response format's ``%json``
+    lexeme), None for free text. Reasoning stays free either way. A message
+    without a call must then answer; the response before a call may be empty,
+    as a reply with calls and no text has no answer to check.
     """
     calls, rules = [], []
+    # As the DSML grammar's: past this, the tools' grammar is refused.
+    budget = [max(_MIN_GRAMMAR_CHARS, 2 * _json_chars(functions))] * 2
     for i, function in enumerate(functions):
-        rule, call_rules = _call_rules(i, function)
+        rule, call_rules = _call_rules(i, function, budget)
         calls.append(rule)
         rules += call_rules
     tools = "tools" if required else "tools?"
-    if starts_in_reasoning:
-        head = [
-            f"start: reasoning? response? {tools} end?",
-            f"reasoning: TEXT? {_close('think')}",
-            f"response: {_open('response')} TEXT? {_close('response')}",
-        ]
+    opened = f"{_open('response')} " if starts_in_reasoning else ""
+    if answer is None:
+        reply, text = f"response? {tools}", "TEXT?"
+    elif not calls:
+        reply, text = "answered", "answer?"
     else:
-        head = [
-            f"start: response? {tools} end?",
-            f"response: TEXT? {_close('response')}",
+        reply = "response? tools" if required else "(answered | response? tools)"
+        text = "answer?"
+    head = [f"start: {'reasoning? ' if starts_in_reasoning else ''}{reply} end?"]
+    if starts_in_reasoning:
+        head.append(f"reasoning: TEXT? {_close('think')}")
+    head.append(f"response: {opened}{text} {_close('response')}")
+    if answer is not None:
+        head += [
+            f"answered: {opened}answer {_close('response')}",
+            f"answer: {answer}",
         ]
+    if calls:
+        head.append(f"tools: {_open('tools')} ({' | '.join(calls)})+ {_close('tools')}")
     head += [
-        f"tools: {_open('tools')} ({' | '.join(calls)})+ {_close('tools')}",
         f"end: {_close('message')}",
         "TEXT: /(.|\\n)+/ & ~/(.|\\n)*("
         + "|".join(re.escape(d) for d in DELIMITERS)

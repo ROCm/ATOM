@@ -80,6 +80,7 @@ from atom.structured_output.validation import (
     configure_request,
     configure_tool_call_grammar,
     declared_tool_names,
+    framed_reasoning,
     schema_from_format,
     strict_tool_schemas,
     structured_response_channel,
@@ -2553,9 +2554,18 @@ async def _configure_structured_output(
     kv_transfer=None,
     multimodal=False,
     custom_stops=False,
+    all_tools=None,
+    framed_refusal=None,
 ):
+    """``framed_refusal``: why this route cannot serve a response format on a
+    framed reasoning channel (Kimi-K3), or None when it can."""
     if schema is None and not strict_schemas:
         return
+    if schema is not None and framed_refusal and framed_reasoning(channel):
+        raise ValueError(
+            "Structured output does not yet support framed reasoning channels "
+            + framed_refusal
+        )
     try:
         await configure_request(
             engine,
@@ -2573,6 +2583,7 @@ async def _configure_structured_output(
             synthetic=synthetic_token_text is not None,
             strict_schemas=strict_schemas,
             custom_stops=custom_stops,
+            all_tools=all_tools,
         )
     except ValueError as exc:
         if schema is not None:
@@ -2594,6 +2605,7 @@ async def configure_chat_structured_output(
     kv_transfer=None,
     multimodal=False,
     custom_stops=False,
+    framed_refusal=None,
 ):
     """A chat's grammar: its response format or strict tools, else its tool calls
     held to `all_tools`, the top-level tools and those its messages declare.
@@ -2608,6 +2620,8 @@ async def configure_chat_structured_output(
         kv_transfer=kv_transfer,
         multimodal=multimodal,
         custom_stops=custom_stops,
+        all_tools=all_tools,
+        framed_refusal=framed_refusal,
     )
     if schema is None and not strict_schemas and tool_call_parser_cls is not None:
         await configure_tool_call_grammar(
@@ -2813,9 +2827,11 @@ async def _chat_completions(
 
         schema = schema_from_format(request.response_format)
         # Strict function tools are a beta feature; /v1 keeps ignoring `strict`.
+        # Decided here once, over every tool the request declares (its
+        # messages' too), for every check downstream.
         strict_schemas = {}
         if beta and request.tool_choice != "none":
-            tools = request.tools or ()
+            tools = request_tools(request)
             if any(tool["function"].get("strict") is True for tool in tools):
                 # Off the event loop: a new tool's meta-schema check takes
                 # milliseconds.
@@ -2823,6 +2839,16 @@ async def _chat_completions(
             else:
                 # Nothing to check but how `strict` is spelled.
                 strict_schemas = strict_tool_schemas(tools)
+            # A strict tool is held where the reply's calls are parsed and the
+            # prompt shows it: among the top-level tools. One a message declares
+            # (a namesake of a top-level tool too) is refused, not held where
+            # no parser reads its calls (DSML) or not held (K3).
+            declared = len(request.tools or ())
+            if any(tool["function"].get("strict") is True for tool in tools[declared:]):
+                raise ValueError(
+                    "strict function tools must be declared in the request's "
+                    "tools, not in a message's"
+                )
         if assistant_prefix is not None and (schema is not None or strict_schemas):
             # The grammar constrains the reply from its first token, and a
             # prefix has already written part of it.
@@ -2992,7 +3018,10 @@ async def _chat_completions(
                 # Also a tool-call grammar: its decode error ends the stream
                 # with an error event, not a truncated success.
                 gen = validate_chat_stream(
-                    gen, schema, strict_schemas, declared_tool_names(request.tools)
+                    gen,
+                    schema,
+                    strict_schemas,
+                    declared_tool_names(request_tools(request)),
                 )
             return StreamingResponse(
                 _client_stream(gen, request_id),
@@ -3122,7 +3151,7 @@ async def _chat_completions(
                     strict_schemas,
                     choice["message"].get("tool_calls"),
                     choice.get("finish_reason"),
-                    declared_tool_names(request.tools),
+                    declared_tool_names(request_tools(request)),
                 )
         _log_request_model("response", request_id, resp)
         # Bypass FastAPI's recursive conversion of the token ID list.
@@ -4052,6 +4081,9 @@ async def responses_create(raw_request: Request):
             tool_choice=request.tool_choice,
             kv_transfer=kv_transfer_params,
             multimodal=multimodal_data is not None,
+            # K3 learns the format from its template's instruction.
+            framed_refusal="on /v1/responses, whose text.format does not reach "
+            "the prompt",
         )
 
         _reasoning = structured_response_channel(_reasoning, schema)
