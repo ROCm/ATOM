@@ -233,11 +233,6 @@ class LMCacheMPConnectorScheduler(KVConnectorSchedulerBase):
     def source_blocks_released(self, seq: Any) -> None:
         self._require_impl().source_blocks_released(seq)
 
-    @property
-    def saves_state_images(self) -> bool:
-        # Explicit: the base class's default would shadow `__getattr__`.
-        return bool(getattr(self.__dict__.get("_impl"), "saves_state_images", False))
-
     def __getattr__(self, name: str) -> Any:
         impl = self.__dict__.get("_impl")
         if impl is None:

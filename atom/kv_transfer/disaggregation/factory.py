@@ -222,7 +222,7 @@ class KVConnectorFactory:
                 topology in `validate_multi_config`.
             chunk_tokens: ``"module:function"`` returning the tier's transfer
                 granularity in tokens from the leaf's ``kv_transfer_config``
-                (`offload_chunk_tokens`).
+                (`offload_tier`).
             lowers_hbm_hit_to_chunk: Admission may reload an unaligned HBM tail
                 from the preceding transfer chunk, rather than recompute it.
             moves_nvfp4_pages: The backend moves NVFP4 KV and index pages: by the
@@ -433,23 +433,6 @@ class KVConnectorFactory:
         return DEFAULT_MIN_LOAD_TOKENS
 
     @classmethod
-    def offload_chunk_tokens(cls, config: Any) -> int:
-        """The configured offload tier's transfer chunk in tokens, from its
-        registered `chunk_tokens` hook and `config` alone (`multi` unwrapped);
-        0 without an offload leaf or a hook. DP routing (`offload_tier`) and
-        the scheduler's anchor floor read the tier's grid here. Any role: a
-        save-only (`kv_producer`) tier saves on the same grid; `offload_tier`
-        checks the loading roles itself."""
-        for name, sub in cls.leaf_connectors(config) or ():
-            hook = cls._chunk_tokens.get(name)
-            if hook and cls.is_offload_backend(name):
-                module, _, attr = hook.partition(":")
-                return getattr(importlib.import_module(module), attr)(
-                    sub.kv_transfer_config
-                )
-        return 0
-
-    @classmethod
     def offload_tier(cls, config: Any) -> OffloadTierProfile:
         """The configured offload tier's `OffloadTierProfile`, from the
         registry and `config` alone (nothing is built)."""
@@ -457,6 +440,7 @@ class KVConnectorFactory:
         if not isinstance(kv_cfg, dict):
             return OffloadTierProfile()
         tier = shared = False
+        chunk_tokens = 1
         lowers_hbm_hit_to_chunk = False
         loading: set[str] = set()
         for name, sub in cls.leaf_connectors(config) or ():
@@ -497,12 +481,18 @@ class KVConnectorFactory:
                 loading.add(name)
                 shared |= cls._shared_tier.get(name, False)
                 lowers_hbm_hit_to_chunk |= cls._lowers_hbm_hit_to_chunk.get(name, False)
+                hook = cls._chunk_tokens.get(name)
+                if hook:
+                    module, _, attr = hook.partition(":")
+                    chunk_tokens = getattr(importlib.import_module(module), attr)(
+                        sub.kv_transfer_config
+                    )
         if not tier:
             return OffloadTierProfile()
         return OffloadTierProfile(
             loads=shared,
             min_load_tokens=config.offload_min_load_tokens,
-            load_chunk_tokens=cls.offload_chunk_tokens(config) or 1,
+            load_chunk_tokens=chunk_tokens,
             lowers_hbm_hit_to_chunk=lowers_hbm_hit_to_chunk,
             loading_tiers=frozenset(loading),
         )

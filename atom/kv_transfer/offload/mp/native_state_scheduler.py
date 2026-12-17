@@ -72,7 +72,6 @@ class NativeStateLMCacheMPConnectorScheduler(LMCacheMPConnectorScheduler):
     _supports_same_step_save = False
 
     _supports_early_block_release = True
-    saves_state_images = False
 
     def __init__(self, config: Any) -> None:
         # The layout is known only after BlockManager builds the native pool.
@@ -104,8 +103,6 @@ class NativeStateLMCacheMPConnectorScheduler(LMCacheMPConnectorScheduler):
         # the same `Config.state_replay_tokens` (`stores_state_images`).
         replay_tokens = int(getattr(self._config, "state_replay_tokens", 0) or 0)
         images = stores_state_images(replay_tokens)
-        # Read by the scheduler's anchor floor (`ATOM_SCHED_ANCHOR_TIER_CHUNK`).
-        self.saves_state_images = images and self._do_save
         super().__init__(
             self._config, checkpoint_spec=coordinator.store.spec, images=images
         )
@@ -130,6 +127,23 @@ class NativeStateLMCacheMPConnectorScheduler(LMCacheMPConnectorScheduler):
             if callable(shutdown):
                 shutdown()
             raise
+        # Saves store a boundary only on the server's chunk grid, so an
+        # off-grid prompt-end anchor never reaches the tier. A PAGE-only tier
+        # keeps no image there: flooring would only cost recompute.
+        if envs.ATOM_SCHED_ANCHOR_TIER_CHUNK and images and self._do_save:
+            if block_manager.align_anchor_to_tier_chunk(self.chunk_size):
+                logger.info(
+                    "prompt-end checkpoints floored to the CPU tier's %d-token "
+                    "chunk (ATOM_SCHED_ANCHOR_TIER_CHUNK)",
+                    self.chunk_size,
+                )
+            else:
+                logger.warning(
+                    "ATOM_SCHED_ANCHOR_TIER_CHUNK: the offload tier's chunk (%d "
+                    "tokens) is not a coarser multiple of the hash block; "
+                    "anchors stay where they are",
+                    self.chunk_size,
+                )
         self._block_manager = block_manager
         self._checkpoints = coordinator
         self._native_saves: dict[SaveOperationId, _NativeSave] = {}
