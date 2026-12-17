@@ -293,7 +293,10 @@ pub struct CliArgs {
     /// dp_sticky in a decode or regular pool: move an established session (inherited
     /// ones too), at its next request, to the least-loaded worker when its worker
     /// carries at least this many in-flight requests more. The move costs the
-    /// session's prefix cache. Must be >= 1; unset never moves a session
+    /// session's prefix cache. Must be >= 1; unset never moves a session. Taken
+    /// by `--policy dp_sticky` (and by a dp_sticky a worker's policy label
+    /// selects under it) and `--decode-policy dp_sticky`; with another main
+    /// policy, a label-selected dp_sticky never moves sessions
     #[arg(long, help_heading = "Routing Policy")]
     pub dp_sticky_migrate_gap: Option<usize>,
 

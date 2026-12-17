@@ -214,7 +214,9 @@ impl LoadBalancingPolicy for LeastPrefillLoadPolicy {
     }
 
     /// The routing text sizes a prompt that comes without tokens; extracting it
-    /// costs a copy of the messages' text, so only this prefill policy asks.
+    /// costs a copy of the messages' text, so only this prefill policy and a
+    /// `dp_sticky` with a migrate gap (which sizes the moved prompt from it)
+    /// ask.
     fn needs_request_text(&self) -> bool {
         true
     }

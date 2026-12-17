@@ -118,8 +118,11 @@ struct StickyAssignment {
     /// Prompt tokens of the session's last request, when a prefill profile
     /// sizes prompts.
     prompt_tokens: Option<usize>,
-    /// Prompt tokens of a decode-gap move, counted when that request is sent
-    /// (`record_dispatch`); a request never sent counts nothing.
+    /// Prompt tokens of a decode-gap move, counted when the session's first
+    /// request on its new worker is sent (`record_dispatch`). Placing the
+    /// session again first (a failure on the new worker, or a failed prefill
+    /// under idx2idx) drops them; otherwise the next request sent there counts
+    /// them.
     moved_tokens: Option<usize>,
 }
 
