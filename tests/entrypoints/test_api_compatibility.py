@@ -1259,3 +1259,156 @@ def test_image_inputs_take_the_template_order_where_it_sorts(monkeypatch, sorts)
     assert all(kw == {**expected, "thinking": True} for kw in seen) and (
         bool(seen) == sorts
     )
+
+
+@pytest.mark.parametrize(
+    "path, body",
+    [
+        ("/v1/messages", {"messages": [{"role": "user", "content": "hi"}]}),
+        ("/v1/responses", {"input": "hi"}),
+    ],
+    ids=["messages", "responses"],
+)
+@pytest.mark.parametrize("stream", [False, True])
+def test_stop_strings_end_the_answer_on_messages_and_responses(
+    server, monkeypatch, path, body, stream
+):
+    """As on chat: a stop in the reasoning stays there, the answer is cut
+    before the first one, the request ends there and the engine is not given
+    the stops."""
+    from atom.entrypoints.openai.reasoning import ReasoningChannel
+    from atom.entrypoints.openai.tool_parser.qwen3_tool_parser import QwenXmlParser
+
+    monkeypatch.setattr(
+        api_server,
+        "reasoning_channel",
+        lambda *a, **k: ReasoningChannel(starts_open=True),
+    )
+    # The stops are checked for special tokens, as on chat.
+    api_server.tokenizer.all_special_ids = []
+    api_server.tokenizer.added_tokens_decoder = {}
+    # These routes run their tool parser with or without tools: the stops end
+    # where it takes the stream.
+    monkeypatch.setattr(api_server, "tool_call_parser_cls", QwenXmlParser)
+    seen = {}
+    output = "say </block>.</think><block>no</block> tail"
+
+    async def generate(_prompt, sampling, _request_id, **kwargs):
+        seen["engine"], seen["reader"] = sampling.stop_strings, kwargs["answer_stops"]
+        yield {
+            "text": output,
+            "finish_reason": "stop_sequence",
+            "num_cached_tokens": 0,
+            "num_tokens_input": 2,
+            "num_tokens_output": 9,
+            "ttft": 0.01,
+            "tpot": 0.01,
+            "latency": 0.02,
+        }
+
+    monkeypatch.setattr(api_server, "generate_async", generate)
+    server.chunks = [
+        {"text": t, "token_ids": [1], "finished": False}
+        for t in ("say </bl", "ock>.</think><block>no</bl", "ock> tail")
+    ] + [{"text": " more", "token_ids": [1], "finished": True, "finish_reason": "eos"}]
+    stop = {"stop_sequences" if "messages" in path else "stop": ["</block>"]}
+    response = post(path, {"model": "renamed-model", **body, **stop, "stream": stream})
+    assert response.status_code == 200, response.text
+
+    if stream:
+        frames = events([response.text])
+        text = "".join(
+            (
+                f.get("delta", {}).get("text", "")
+                if f.get("type") == "content_block_delta"
+                else (
+                    f.get("delta", "")
+                    if f.get("type") == "response.output_text.delta"
+                    else ""
+                )
+            )
+            for f in frames
+        )
+        ending = [
+            f["delta"].get("stop_reason") if "delta" in f else f["response"]["status"]
+            for f in frames
+            if f.get("type") in ("message_delta", "response.completed")
+        ]
+        assert server.cleanups[-1]["aborted"] is True  # ended at the stop
+    else:
+        result = response.json()
+        if "content" in result:
+            text = "".join(b.get("text", "") for b in result["content"])
+            ending = [result["stop_reason"]]
+        else:
+            text = "".join(
+                c["text"]
+                for item in result["output"]
+                if item["type"] == "message"
+                for c in item["content"]
+            )
+            ending = [result["status"]]
+        assert seen["engine"] is None and seen["reader"].stops == ("</block>",)
+        assert "<tool_call>" in seen["reader"].tool_openers
+    assert text == "<block>no"
+    assert ending == (["stop_sequence"] if "messages" in path else ["completed"])
+
+
+@pytest.mark.parametrize(
+    "path, body",
+    [
+        ("/v1/messages", {"messages": [{"role": "user", "content": "hi"}]}),
+        ("/v1/responses", {"input": "hi"}),
+    ],
+    ids=["messages", "responses"],
+)
+def test_a_stop_in_the_last_chunk_ends_with_stop_not_length(
+    server, monkeypatch, path, body
+):
+    """The engine stopped at max_tokens in the chunk that completed the
+    stop: the stop is what the client is told."""
+    from atom.entrypoints.openai.reasoning import ReasoningChannel
+
+    monkeypatch.setattr(
+        api_server,
+        "reasoning_channel",
+        lambda *a, **k: ReasoningChannel(starts_open=True),
+    )
+    # The stops are checked for special tokens, as on chat.
+    api_server.tokenizer.all_special_ids = []
+    api_server.tokenizer.added_tokens_decoder = {}
+    last = {"finished": True, "finish_reason": "max_tokens"}
+    server.chunks = [
+        {"text": "x</think><block>no</bl", "token_ids": [1], "finished": False},
+        {"text": "ock> tail", "token_ids": [1], **last},
+    ]
+    stop = {"stop_sequences" if "messages" in path else "stop": ["</block>"]}
+    response = post(path, {"model": "renamed-model", **body, **stop, "stream": True})
+    frames = events([response.text])
+    ending = [
+        f["delta"].get("stop_reason") if "delta" in f else f["response"]["status"]
+        for f in frames
+        if f.get("type")
+        in ("message_delta", "response.completed", "response.incomplete")
+    ]
+    assert ending == (["stop_sequence"] if "messages" in path else ["completed"])
+
+
+def test_generate_nonstream_hands_the_stops_to_both_engine_calls(monkeypatch):
+    from atom.entrypoints.openai.reasoning import ReasoningChannel
+
+    seen = []
+    monkeypatch.setattr(
+        api_server, "generate_async", lambda *a, **k: seen.append(k["answer_stops"])
+    )
+    monkeypatch.setattr(
+        api_server,
+        "generate_async_multimodal",
+        lambda *a, **k: seen.append(k["answer_stops"]),
+    )
+    channel = ReasoningChannel(stops=("x",))
+    for media in (None, {"pixel_values": None}):
+        api_server._generate_nonstream(
+            [1], media, None, "r", None, answer_stops=channel
+        )
+    assert seen == [channel, channel]

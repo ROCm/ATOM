@@ -2027,18 +2027,25 @@ def _generate_nonstream(
     sampling_params: SamplingParams,
     request_id: str,
     kv_transfer_params: dict[str, Any] | None,
+    answer_stops: ReasoningChannel | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
-    """The engine call for what ``_prepare_engine_input`` returned."""
+    """The engine call for what ``_prepare_engine_input`` returned;
+    `answer_stops` as for `generate_async`."""
     if multimodal_data is None:
         return generate_async(
             engine_input,
             sampling_params,
             request_id,
             kv_transfer_params=kv_transfer_params,
+            answer_stops=answer_stops,
         )
     # No PD handoff: `_prepare_engine_input` refused one with images.
     return generate_async_multimodal(
-        engine_input, multimodal_data, sampling_params, request_id
+        engine_input,
+        multimodal_data,
+        sampling_params,
+        request_id,
+        answer_stops=answer_stops,
     )
 
 
@@ -3775,6 +3782,12 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                     f"template rejected it ({exc})"
                 ) from exc
             raise
+        # Stop sequences end the answer, not the reasoning.
+        channel = stops_on_the_answer(
+            reasoning_channel(starts_in_reasoning, template_kwargs=merged_kwargs),
+            sampling_params,
+            tool_call_parser_cls,  # the parser this route runs, tools or not
+        )
 
         if request.stream:
             # Streaming response
@@ -3801,10 +3814,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                 # while claiming it did not start there. Which dialect closes
                 # it is the model's, resolved at startup -- the filter used to
                 # carry none and closed on any registered dialect's marker.
-                reasoning_filter = reasoning_channel(
-                    starts_in_reasoning,
-                    template_kwargs=merged_kwargs,
-                ).stream()
+                reasoning_filter = channel.stream()
                 tool_parser = ToolCallStreamParser(
                     parser_cls=tool_call_parser_cls,
                     suppress_calls=forbids_tool_calls(request.tool_choice),
@@ -3836,6 +3846,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                 # the client disconnects, GeneratorExit unwinds through the
                 # yields and the finally runs with this still True -> abort.
                 aborted = True
+                cut = False  # ended at a stop sequence before the engine did
 
                 try:
                     while True:
@@ -3858,12 +3869,16 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                         # would feed an unseparated chain of thought straight
                         # into the tool parser.
                         segments = reasoning_filter.process(new_text)
+                        if reasoning_filter.hit_stop and not finished:
+                            finished = cut = True  # the seq is aborted below
                         if finished:
                             segments.extend(
                                 reasoning_filter.flush(
                                     stopped=ended_by_stop(engine_reason)
                                 )
                             )
+                        if reasoning_filter.hit_stop:
+                            engine_reason = "stop_sequence"
 
                         for field, text in segments:
                             if not text:
@@ -3913,7 +3928,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                             # sequence that had already ended, which is the
                             # control-path flood the flag exists to prevent.
                             # `serving_chat` already sets it here.
-                            aborted = False
+                            aborted = cut
                             for _frame in blocks.close():
                                 yield _frame
                             stop_reason = anthropic_stop_reason_with_calls(
@@ -3967,6 +3982,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                 sampling_params,
                 request_id,
                 kv_transfer_params,
+                answer_stops=channel,
             ),
             raw_request,
             request_id,
@@ -3986,10 +4002,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
         # flattened the two into `(reasoning, content)` and lost the
         # interleaving at that line.
         events = read_whole_blocks(
-            reasoning_channel(
-                starts_in_reasoning,
-                template_kwargs=merged_kwargs,
-            ),
+            channel,
             tool_call_parser_cls,
             raw_text,
             anthropic_to_openai_tools(request.tools),
@@ -4221,6 +4234,10 @@ async def responses_create(raw_request: Request):
         )
 
         _reasoning = structured_response_channel(_reasoning, schema)
+        # Stop strings end the answer, not the reasoning.
+        _reasoning = stops_on_the_answer(
+            _reasoning, sampling_params, tool_call_parser_cls
+        )
 
         if request.stream:
             seq_id, stream_collector, input_tokens = await setup_streaming_request(
@@ -4249,6 +4266,7 @@ async def responses_create(raw_request: Request):
                 output_tokens = 0
                 opened = False
                 aborted = True
+                cut = False  # ended at a stop string before the engine did
                 structured_text = []
                 try:
                     while True:
@@ -4260,16 +4278,17 @@ async def responses_create(raw_request: Request):
                         new_text = chunk_data["text"]
                         output_tokens += len(chunk_data.get("token_ids", []))
                         finished = chunk_data.get("finished", False)
+                        reason = chunk_data.get("finish_reason")
 
                         segments = reasoning_filter.process(new_text)
+                        if reasoning_filter.hit_stop and not finished:
+                            finished = cut = True  # the seq is aborted below
                         if finished:
                             segments.extend(
-                                reasoning_filter.flush(
-                                    stopped=ended_by_stop(
-                                        chunk_data.get("finish_reason")
-                                    )
-                                )
+                                reasoning_filter.flush(stopped=ended_by_stop(reason))
                             )
+                        if reasoning_filter.hit_stop:
+                            reason = "stop_sequence"
 
                         for field, text in segments:
                             if not text:
@@ -4307,10 +4326,10 @@ async def responses_create(raw_request: Request):
                             validate_output(
                                 schema,
                                 "".join(structured_text),
-                                chunk_data.get("finish_reason"),
+                                reason,
                                 tool_calls=has_tool_calls,
                             )
-                            aborted = False
+                            aborted = cut
                             cache_read = chunk_data.get("num_cached_tokens", 0)
                             usage = {
                                 "input_tokens": input_tokens,
@@ -4321,7 +4340,7 @@ async def responses_create(raw_request: Request):
                             for _frame in emitter.finish_frames(
                                 usage=usage,
                                 has_tool_calls=has_tool_calls,
-                                finish_reason=chunk_data.get("finish_reason"),
+                                finish_reason=reason,
                             ):
                                 yield _frame
                             break
@@ -4351,6 +4370,7 @@ async def responses_create(raw_request: Request):
                 sampling_params,
                 request_id,
                 kv_transfer_params,
+                answer_stops=_reasoning,
             ),
             raw_request,
             request_id,
