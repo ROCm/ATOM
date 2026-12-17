@@ -244,10 +244,13 @@ def test_token_bucket_checks_free_bytes_at_the_threshold(
         ) is (free < need)
 
 
-def test_prefill_capture_only_warms_and_records_admitted_buckets(
-    monkeypatch, model_runner
+def test_v4_prefill_capture_only_warms_and_records_admitted_buckets(
+    monkeypatch, model_runner, load
 ):
     votes, forwards, widths = [], [], []
+    v4 = load("atom.model_ops.attentions.deepseek_v4_attn")
+    builder = object.__new__(v4.DeepseekV4AttentionMetadataBuilder)
+    monkeypatch.setattr(builder, "build_for_token_graph_capture", lambda rows: (rows,))
 
     def skip(rows, *, prefill):
         votes.append((rows, prefill))
@@ -255,17 +258,15 @@ def test_prefill_capture_only_warms_and_records_admitted_buckets(
 
     runner = SimpleNamespace(
         rank=1,
-        attn_metadata_builder=SimpleNamespace(
-            guard_prefill_token_graphs=True,
-            build_for_token_graph_capture=lambda rows: (rows,),
-        ),
+        attn_metadata_builder=builder,
         _prefill_token_graph_sizes=lambda: [1024, 256],
         _skip_token_bucket=skip,
         running_tokens_per_dp_rank=SimpleNamespace(fill=widths.append),
         _build_capture=lambda build, rows: build(rows),
         _run_capture_prefill=lambda rows, mode: forwards.append((rows, mode)),
     )
-    monkeypatch.setattr(model_runner, "sp_local_len", lambda rows: rows)
+    builder.model_runner = runner
+    monkeypatch.setattr(v4, "sp_local_len", lambda rows: rows)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     model_runner.ModelRunner._record_tr_graphs(runner)
     assert votes == [(1024, True), (256, True)]

@@ -63,6 +63,7 @@ from atom.distributed.pcp_utils import (
     pcp_owned_rows_by_request,
     pcp_pad_len,
 )
+from atom.distributed.ulysses_sp import sp_local_len
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
 from atom.model_engine.page_unit_checkpoint import (
@@ -602,8 +603,11 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         # may join a peer's replay but cannot initiate one.
         return batch.is_mixed
 
-    # Optional mixed graphs use the memory left after KV and FULL capture.
-    guard_prefill_token_graphs = True
+    def can_record_prefill_width(self, running_tokens: int) -> bool:
+        # Check after KV and the preceding buckets have taken their memory.
+        return not self.model_runner._skip_token_bucket(
+            sp_local_len(running_tokens), prefill=True
+        )
 
     @property
     def supports_token_graph(self) -> bool:

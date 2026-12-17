@@ -5573,9 +5573,7 @@ class ModelRunner:
         # buffer, which the first recording sizes (`TokenGraph`).
         sizes = self._prefill_token_graph_sizes()
         for running_tokens in sizes:
-            if builder.guard_prefill_token_graphs and self._skip_token_bucket(
-                sp_local_len(running_tokens), prefill=True
-            ):
+            if not builder.can_record_prefill_width(running_tokens):
                 continue
             # Every rank records this bucket at once and replays it only
             # together, a decoding rank included (`ForwardMode.
