@@ -64,17 +64,20 @@ RUN set -eux; \
     pip install -r "${AITER_DIR}/requirements.txt"; \
     pip install --no-build-isolation --no-deps -e "${AITER_DIR}"
 
-# ATOM and AtomRL from this checkout. accelerate goes in without its
-# dependencies because it would otherwise replace the ROCm build of PyTorch;
-# the comparison at the end fails the build if anything here did that.
+# ATOM and AtomRL from this checkout. Any resolution that reaches torch, as
+# Accelerate's does, would replace the ROCm build of PyTorch, so Ray and
+# OmegaConf are resolved on their own and Accelerate and AtomRL go in without
+# their dependencies; the comparison at the end fails the build if anything
+# here replaced PyTorch.
 RUN set -eux; \
     torch_before="$(python -c 'import torch; print(torch.__version__)')"; \
     pip install --upgrade "setuptools>=77,<80" setuptools-scm; \
     pip install datasets safetensors pyzmq; \
-    pip install --no-deps accelerate; \
+    pip install "ray[default]>=2.9" "omegaconf>=2.3,<2.4"; \
+    pip install --no-deps "accelerate>=1.16,<2"; \
     cd /opt/atomrl/ATOM; \
     pip install --no-build-isolation --no-deps -e .; \
-    LUMEN_BUILD_EXTENSIONS=1 pip install --no-build-isolation -e ./atomrl; \
+    LUMEN_BUILD_EXTENSIONS=1 pip install --no-build-isolation --no-deps -e ./atomrl; \
     torch_after="$(python -c 'import torch; print(torch.__version__)')"; \
     if [ "${torch_before}" != "${torch_after}" ]; then \
       echo "FATAL: PyTorch changed: ${torch_before} -> ${torch_after}" >&2; \
