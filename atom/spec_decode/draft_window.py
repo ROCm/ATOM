@@ -164,9 +164,11 @@ def draft_window(config: Any) -> DraftWindow | None:
     # The late anchor's blocks only where a P/D producer may take it; both
     # sides of a P/D pair carry them, so their ring geometry agrees. A
     # standalone or offload-only server keeps the plain ring.
-    from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
+    from atom.kv_transfer.disaggregation.factory import resolve_pd_backend
 
-    if disaggregated_kv_role(config) is None:
+    # The P/D transport, whatever its role classification (a Mooncake decode
+    # on `kv_both` is a consumer too): both sides of the pair must agree.
+    if resolve_pd_backend(getattr(config, "kv_transfer_config", None)) is None:
         return window
     return replace(window, extra_blocks=LATE_ANCHOR_BLOCKS)
 

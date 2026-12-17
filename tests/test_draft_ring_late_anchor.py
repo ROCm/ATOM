@@ -297,6 +297,55 @@ def test_the_late_anchor_survives_a_release_before_any_further_batch():
     assert bm.paged_state_checkpoints.store.contains(h)
 
 
+def test_a_pd_producer_schedule_carries_the_anchor_copy_in_its_own_batch(
+    monkeypatch,
+):
+    """Through the scheduler: a P/D producer (Mooncake, kv_producer) with a
+    kept ring and a 200-token prompt whose tail (8) fits the late window. The
+    batch `schedule()` returns runs the whole prompt and carries the anchor's
+    store from the request's slot as a post-forward store, none for a later
+    batch (`Scheduler._settle_prefill_chunks` files it before the drain)."""
+    from types import SimpleNamespace
+    from unittest import mock
+
+    from aiter_stub import stubbed_aiter
+
+    from atom.model_engine.scheduler import Scheduler
+
+    with stubbed_aiter():
+        from atom.kv_transfer.disaggregation.mooncake import mooncake_connector
+    monkeypatch.setattr(mooncake_connector, "get_open_port", lambda: 30000)
+    monkeypatch.setattr(mooncake_connector, "get_ip", lambda: "127.0.0.1")
+    config = ckpt_config(
+        kv_cache_block_size=BLOCK,
+        num_kvcache_blocks=600,
+        max_num_batched_tokens=4096,
+        max_model_len=4096,
+        pool_entries={"state": 8},
+        state_checkpoint_interval_tokens=-1,
+        state_checkpoint_demand=False,
+        state_rebuild=StateRebuild(
+            tokens=64, resume_read_tokens=48, late_anchor_tokens=16
+        ),
+        kv_transfer_config=PRODUCER,
+        tensor_parallel_size=1,
+        parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
+    )
+    connector = mooncake_connector.MooncakeConnectorScheduler(config)
+    with mock.patch("atom.utils.forward_context.get_kvconnector", lambda *a: connector):
+        sched = Scheduler(config, state_runtime=PAGED_COPY_RUNTIME)
+    seq = Sequence(list(range(100, 300)), BLOCK, has_per_req_cache=True)
+    seq.kv_transfer_params = {"do_remote_decode": True}
+    sched.add(seq)
+    batch, _ = sched.schedule()
+    assert seq.checkpoint_end_pos == 192
+    assert batch.num_scheduled_tokens == [200]  # no cut at the anchor
+    ops = batch.state_maintenance_ops
+    (op,) = ops.post_forward_stores
+    assert op.src_slot == seq.state_slot
+    assert not ops.checkpoint_stores
+
+
 def test_the_post_forward_copy_runs_after_the_forward_and_its_draft_writes():
     """`ModelRunner.forward` runs the post-forward stores behind the target
     forward and the draft KV writes, before the step's output (each PP stage

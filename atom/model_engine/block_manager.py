@@ -293,9 +293,10 @@ class BlockManager:
         self.late_anchor_tokens = int(
             getattr(self.state_rebuild, "late_anchor_tokens", 0) or 0
         )
-        # A P/D producer keeps a finished request's slot until its handoff, so
-        # a copy filed by its final prefill still runs (`_late_anchor_covers`).
-        self.slot_outlives_prefill = pd_producer_configured(config)
+        # Only a P/D producer takes the late anchor (`_late_anchor_covers`):
+        # the ring carries its extra blocks only on a P/D pair (`draft_window`),
+        # and the anchor cut it saves is a pipeline forward of the prefill.
+        self.takes_late_anchor = pd_producer_configured(config)
         self.enable_prefix_caching = config.enable_prefix_caching
         # Each seq's prompt-block hash chain, as `(cache_seed, chain)`
         # (`_prompt_hashes`). Content hashes only: pool hits and resource fit
@@ -3054,10 +3055,12 @@ class BlockManager:
         interval grid or a demand point, up to and at its end) keeps the cut at
         the anchor: that checkpoint would supersede the late one, and an
         identical resend needs the anchor. And only a P/D producer takes the
-        late anchor: it keeps a finished request's slot until the handoff, so
-        the copy filed by the final prefill runs in the batch after. Elsewhere
-        a request may end with that prefill (`max_tokens` 1, or a first token
-        that stops it) and free the slot before the copy."""
+        late anchor (`takes_late_anchor`): the ring holds the 2 extra blocks
+        that make room for it only on a P/D pair (`draft_window`), where both
+        sides must agree on the geometry, and the cut it saves is a forward of
+        the prefill server's pipeline. Its image is copied right after the
+        forward that runs past it (`file_late_anchor`), so it holds wherever
+        the request ends."""
         prompt_end = seq.num_prompt_tokens
         if not (
             self.late_anchor_tokens
@@ -3067,7 +3070,7 @@ class BlockManager:
             and anchor == seq.checkpoint_end_pos
         ):
             return False
-        if not self.slot_outlives_prefill:
+        if not self.takes_late_anchor:
             return False
         applicable = [c for c in self.state_caches if c.applies(seq)]
         if applicable != [self.paged_state_checkpoints] or (
