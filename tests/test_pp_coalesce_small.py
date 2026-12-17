@@ -129,7 +129,7 @@ def test_only_a_producers_head_coalesces(monkeypatch, rank, producer, coalesces)
         self.label = "pp-stage"
         self.scheduler = SimpleNamespace(
             block_manager=SimpleNamespace(enable_prefix_caching=False),
-            _connector_flag=lambda name: producer and name == "is_producer",
+            pd_prefill_server=producer,
         )
 
     monkeypatch.setitem(

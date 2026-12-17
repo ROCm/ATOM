@@ -1033,6 +1033,8 @@ class Scheduler:
     # A P/D prefill server's admission past a blocked head (`BlockedHeadWalk`);
     # None on every other role.
     blocked_heads: BlockedHeadWalk | None = None
+    # A P/D prefill server (`disaggregated_kv_role` kv_producer).
+    pd_prefill_server: bool = False
 
     def __init__(
         self,
@@ -1165,8 +1167,16 @@ class Scheduler:
         is_pd_producer = kv_config_has_producer(
             getattr(config, "kv_transfer_config", {}) or {}
         )
+        # The P/D transport's role, by connector name (`disaggregated_kv_role`):
+        # an offload tier's kv_producer / kv_consumer is not a P/D role.
+        pd_role = disaggregated_kv_role(config)
+        self.pd_prefill_server = pd_role == "kv_producer"
+        # A P/D decode (consumer) transport, alone or inside a MultiConnector:
+        # its receives may pass a holding prefill delayer
+        # (`_receive_bypasses_delayer`).
+        self._pd_consumer = pd_role == "kv_consumer"
         # Admission past a blocked head: a P/D prefill server only.
-        self.blocked_heads = BlockedHeadWalk() if is_pd_producer else None
+        self.blocked_heads = BlockedHeadWalk() if self.pd_prefill_server else None
         has_spec = config.speculative_config is not None
         self.use_spec = has_spec and not is_pd_producer
         self.mtp_k: int = (
@@ -1266,10 +1276,6 @@ class Scheduler:
         self._schedule_tick: int = 0
 
         self._num_parked_remote_kv: int = 0
-        # A P/D decode (consumer) transport, alone or inside a MultiConnector:
-        # its receives may pass a holding prefill delayer
-        # (`_receive_bypasses_delayer`).
-        self._pd_consumer = disaggregated_kv_role(config) == "kv_consumer"
 
         # Under PP the head keeps several batches in flight, so schedule() must
         # advance chunked-prefill progress itself rather than defer it to
