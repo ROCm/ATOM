@@ -1225,12 +1225,29 @@ def test_the_scheduler_picks_its_pd_admission_parts_from_its_role(build):
     """Built from the config: a P/D decode lets receives pass the delayer and
     keeps FIFO admission; a P/D prefill server walks past blocked heads."""
     consumer, _ = build()
-    assert consumer._pd_consumer and consumer.blocked_heads is None
+    assert consumer._pd_consumer and not consumer.pd_prefill_server
+    assert consumer.blocked_heads is None
     producer, _ = build(
         kv_transfer_config={"kv_connector": "mooncake", "kv_role": "kv_producer"}
     )
-    assert not producer._pd_consumer
+    assert not producer._pd_consumer and producer.pd_prefill_server
     assert isinstance(producer.blocked_heads, BlockedHeadWalk)
+
+
+@pytest.mark.parametrize(
+    "transfer_config, prefill_server",
+    [
+        ({"kv_connector": "mooncake"}, True),  # P/D, default role kv_producer
+        ({"kv_connector": "mooncake", "kv_role": "kv_consumer"}, False),
+        # A save-only Store tier: an offload role, not a P/D prefill server.
+        ({"kv_connector": "mooncake_store", "kv_role": "kv_producer"}, False),
+    ],
+)
+def test_a_pd_prefill_server_is_told_by_its_transport(transfer_config, prefill_server):
+    """`Scheduler.pd_prefill_server` (blocked-head walk, PP coalescing) is
+    the P/D role by connector name, not any kv_producer role."""
+    role = disaggregated_kv_role(SimpleNamespace(kv_transfer_config=transfer_config))
+    assert (role == "kv_producer") is prefill_server
 
 
 def test_a_composite_receive_is_told_from_the_tiers_own_load(seq_factory):
