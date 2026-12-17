@@ -144,6 +144,7 @@ def get_model(config: Config, device: torch.device, load: ModelLoader) -> nn.Mod
         quant_exclude_name_mapping=getattr(
             model_class, "quant_exclude_name_mapping", {}
         ),
+        model_class=model_class,
     )
     return load(config, model_class, device)
 

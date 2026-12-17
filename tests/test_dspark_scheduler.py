@@ -13,8 +13,14 @@ import numpy as np
 import pytest
 import torch
 import torch as _torch
+from conftest import MockConfig
 
+from atom.model_engine.scheduler import Scheduler
 from atom.spec_decode import dspark_verify
+from atom.spec_decode.block_drafter import (
+    DFLASH2_BLOCK_DRAFTER,
+    DSPARK_BLOCK_DRAFTER,
+)
 from atom.spec_decode.dspark_scheduler import (
     apply_q_bucket,
     build_sps_table,
@@ -30,6 +36,46 @@ from atom.spec_decode.dspark_verify import VerifyScheduler
 # ----------------------------------------------------------------------------
 # survival_probabilities
 # ----------------------------------------------------------------------------
+
+
+def test_dflash2_block_profile_owns_scheduler_geometry():
+    profile = DFLASH2_BLOCK_DRAFTER
+
+    assert profile.query_rows(7) == 8
+    assert profile.lookahead(7) == 8
+    assert profile.starts_at_bonus
+    assert not profile.needs_next_token
+    assert profile.text_only
+    assert profile.lossless_flavor == "dflash2"
+
+
+def test_dspark_block_profile_preserves_existing_geometry():
+    profile = DSPARK_BLOCK_DRAFTER
+
+    assert profile.query_rows(7) == 7
+    assert profile.lookahead(7) == 7
+    assert not profile.starts_at_bonus
+    assert not profile.needs_next_token
+    assert not profile.text_only
+    assert profile.lossless_flavor == "dspark"
+
+
+@pytest.mark.parametrize(
+    ("profile", "expected"),
+    [(DFLASH2_BLOCK_DRAFTER, 8), (DSPARK_BLOCK_DRAFTER, 7)],
+)
+def test_scheduler_reads_registered_block_drafter_lookahead(profile, expected):
+    spec = type(
+        "SpecConfig",
+        (),
+        {"num_speculative_tokens": 7, "block_drafter_profile": profile},
+    )()
+
+    scheduler = Scheduler(MockConfig(speculative_config=spec, num_kvcache_blocks=64))
+
+    assert scheduler.draft_lookahead == expected
+    assert scheduler.block_manager.draft_lookahead == expected
+    assert not scheduler.drafter_needs_next_token
 
 
 def test_survival_is_cumprod_and_monotone():

@@ -14,6 +14,7 @@ from atom.model_ops.attentions.deepseek_v41.backend import ENGRAM_ROWS
 from atom.model_ops.attentions.deepseek_v41.metadata import BatchStep
 from atom.model_ops.deepseek_v41.mhc import SinglePassHCState
 from atom.models.deepseek_v41.dspark import DeepseekV41DSpark
+from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
 from atom.spec_decode.drafter import AuxCaptureSpec
 from atom.spec_decode.dspark_proposer import DSparkProposer
 from tests.attentions.deepseek_v41.helpers import (
@@ -272,6 +273,7 @@ def capture_fixture(monkeypatch):
     proposer.speculative_config = SimpleNamespace(
         draft_model_hf_config=SimpleNamespace(dspark_target_layer_ids=(0,)),
         use_dspark=lambda: True,
+        block_drafter_profile=DSPARK_BLOCK_DRAFTER,
     )
     proposer.config = SimpleNamespace(
         hf_config=SimpleNamespace(hidden_size=8),

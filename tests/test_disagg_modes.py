@@ -48,12 +48,11 @@ def test_decode_scheduler_skips_shm_when_name_empty(decode_scheduler_unconstrain
 
 
 def test_decode_handoff_builds_full_mtp_window(seq_factory):
+    from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
+
     class SpecConfig:
         num_speculative_tokens = 3
-
-        @staticmethod
-        def use_dspark():
-            return True
+        block_drafter_profile = DSPARK_BLOCK_DRAFTER
 
     from atom.model_engine.scheduler import DecodeScheduler
 

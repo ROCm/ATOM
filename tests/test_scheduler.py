@@ -3270,7 +3270,7 @@ def _spec_config(mtp_k):
     stream."""
     return SimpleNamespace(
         num_speculative_tokens=mtp_k,
-        use_dspark=lambda: False,
+        block_drafter_profile=None,
     )
 
 
@@ -3522,6 +3522,9 @@ class _DSparkSpecConfig:
 
     def __init__(self, num_speculative_tokens: int):
         self.num_speculative_tokens = num_speculative_tokens
+        from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
+
+        self.block_drafter_profile = DSPARK_BLOCK_DRAFTER
 
     def use_dspark(self) -> bool:
         return True
@@ -3533,6 +3536,7 @@ class _EagleSpecConfig:
     def __init__(self, num_speculative_tokens: int):
         self.num_speculative_tokens = num_speculative_tokens
         self.method = "eagle"
+        self.block_drafter_profile = None
 
     def use_dspark(self) -> bool:
         return False

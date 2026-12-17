@@ -21,6 +21,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from aiter_stub import atom_under_stubs
 
 ATOM_ROOT = str(Path(__file__).resolve().parent.parent)
 
@@ -269,6 +270,70 @@ class TestGenericParser:
         assert result.global_spec.quant_dtype == FP8
         assert result.global_spec.is_dynamic is True
         assert result.global_spec.quant_method == "fbgemm_fp8"
+
+    def test_mxfp8_checkpoint_defers_nvfp4_expert_pattern_to_model(self):
+        result = GenericParser().parse(
+            {
+                "quant_method": "mxfp8",
+                "activation_scheme": "dynamic",
+                "weight_block_size": [1, 32],
+                "group_size": 16,
+                "moe_quant_algo": "NVFP4",
+                "moe_quant_format": "nvfp4-pack-quantized",
+            }
+        )
+
+        assert result.global_spec.quant_type == QuantType.per_1x32
+        assert result.global_spec.quant_dtype == FP8
+        assert result.layer_pattern_specs == []
+        assert result.routed_expert_spec == LayerQuantConfig(
+            quant_type=QuantType.per_1x32,
+            quant_dtype=NVFP4_DTYPE,
+            is_dynamic=True,
+            quant_method="modelopt",
+        )
+
+    def test_actual_minimax_models_drive_routed_expert_remapping(self):
+        with atom_under_stubs() as load:
+            minimax = load("atom.models.minimax_m3.model")
+        models = (
+            minimax.MiniMaxM3SparseForCausalLM,
+            minimax.MiniMaxM3SparseForConditionalGenerationTextOnly,
+        )
+        source = {
+            "quant_method": "mxfp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [1, 32],
+            "moe_quant_algo": "NVFP4",
+            "moe_quant_format": "nvfp4-pack-quantized",
+        }
+        for model_cls in models:
+            qcfg = QuantizationConfig(
+                FakeHFConfig(torch_dtype=BF16, quantization_config=source),
+                online_quant_config={"global_quant_config": "mxfp4"},
+            )
+            qcfg.remap_layer_name(
+                FakeHFConfig(model_type="minimax_m3"),
+                model_class=model_cls,
+            )
+
+            assert model_cls.routed_expert_quant_pattern in dict(
+                qcfg.layer_pattern_specs
+            )
+            for prefix in ("model", "language_model.model"):
+                moe = f"{prefix}.layers.3.block_sparse_moe"
+                assert (
+                    qcfg.get_layer_quant_config(f"{moe}.experts").quant_dtype
+                    == NVFP4_DTYPE
+                )
+                assert (
+                    qcfg.get_layer_quant_config(f"{moe}.shared_experts").quant_dtype
+                    == FP8
+                )
+                assert (
+                    qcfg.get_layer_quant_config(f"{prefix}.layers.3.mlp").quant_dtype
+                    == FP8
+                )
 
 
 # =========================================================================

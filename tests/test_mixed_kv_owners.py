@@ -13,6 +13,7 @@ from test_scheduler import _ConnectorNamespace, _OffloadMixinStub
 
 from atom.model_engine.scheduler import PrefillLimits, ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Sequence, SequenceStatus, SequenceType
+from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
 
 
 class OffloadConnector(_OffloadMixinStub):
@@ -38,7 +39,11 @@ def scheduler(
         "max_num_batched_tokens": 32,
         "max_model_len": 256,
         "speculative_config": (
-            SimpleNamespace(num_speculative_tokens=width - 1, use_dspark=lambda: True)
+            SimpleNamespace(
+                num_speculative_tokens=width - 1,
+                use_dspark=lambda: True,
+                block_drafter_profile=DSPARK_BLOCK_DRAFTER,
+            )
             if width > 1
             else None
         ),

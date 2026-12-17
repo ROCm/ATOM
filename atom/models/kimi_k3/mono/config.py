@@ -219,6 +219,9 @@ def config_refusal(atom_config) -> str | None:
     hf = getattr(atom_config.hf_config, "text_config", atom_config.hf_config)
     linear = getattr(hf, "linear_attn_config", None) or {}
     spec = atom_config.speculative_config
+    profile = None if spec is None else spec.block_drafter_profile
+    block_flavor = getattr(profile, "lossless_flavor", None)
+    supported_block_drafter = spec is None or block_flavor in {"dspark", "dflash2"}
     checks = [(envs.ATOM_MONO_ENABLE, "switched off")]
     # `refuse_tr_hybrid` is left at its default True, which refuses
     # TR_HYBRID. That is NOT what a CLI launch gets: `EngineArgs.cudagraph_mode`
@@ -323,7 +326,12 @@ def config_refusal(atom_config) -> str | None:
         # (`deepseek_v41/mono/config.py`); another method would be admitted
         # here on a path never built or measured for it. Without one, a served
         # step is a plain decode (`plan.step_shape`).
-        (spec is None or spec.method == "dspark", "not DSpark"),
+        # DFlash2 verifies the same uniform k + 1 rows a request, and its
+        # Kimi taps go through the runner's `_write_aux` like DSpark's.
+        (
+            supported_block_drafter,
+            "not DSpark/DFlash2",
+        ),
         (
             spec is None or 0 < spec.num_speculative_tokens + 1 <= MAX_QLEN,
             f"speculative width past the {MAX_QLEN}-token query K1 tiles for",

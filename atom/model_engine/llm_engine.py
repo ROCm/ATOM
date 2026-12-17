@@ -102,7 +102,6 @@ def prepare_config(model, tokenizer=None, **kwargs):
 
 
 class LLMEngine:
-
     def __init__(self, model, tokenizer=None, **kwargs):
         config, self.tokenizer = prepare_config(model, tokenizer, **kwargs)
         self.config = config
@@ -934,6 +933,23 @@ class InputOutputProcessor:
           the scalar ``stream_callback`` for every sibling.
         * ``seq_ids``, when given, are the siblings' ids, one each.
         """
+        # A decode leg whose remote prefill kept media carries no multimodal
+        # payload itself, but it is still a multimodal request.
+        media_on_prefill = (
+            kv_transfer_params is not None
+            and multimodal_data is None
+            and leaves_media_on_prefill(kv_transfer_params)
+        )
+        spec = self.config.speculative_config
+        block_profile = None if spec is None else spec.block_drafter_profile
+        if block_profile is not None and block_profile.text_only:
+            from atom.spec_decode.dflash2_contract import validate_text_only_request
+
+            validate_text_only_request(
+                multimodal_data,
+                media_on_prefill=media_on_prefill,
+            )
+
         sampling_params.validate_logprob_options(
             self.config,
             kv_transfer=kv_transfer_params,
@@ -960,12 +976,6 @@ class InputOutputProcessor:
             self.structured_admission(
                 checked, kv_transfer_params, multimodal_data is not None
             )
-        # A decode leg whose prefill kept the media (`Sequence`'s own test).
-        media_on_prefill = (
-            kv_transfer_params is not None
-            and multimodal_data is None
-            and leaves_media_on_prefill(kv_transfer_params)
-        )
         if media_on_prefill and self.config.enable_rapidserve:
             # RapidServe prefills every request on this GPU, with no media.
             raise ValueError(

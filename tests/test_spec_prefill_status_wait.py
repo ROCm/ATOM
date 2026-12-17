@@ -84,6 +84,7 @@ def _runner(runner_module, monkeypatch, batch, *, builder_defers=False):
     processor.runner = SimpleNamespace(h2d_groups=None)  # no publication registry
     processor.batch_info = SimpleNamespace(np=np.zeros(3, np.int32))
     processor.draft_tokens_per_seq = 0
+    processor.draft_query_rows_per_seq = 0
     processor._stage_input_ids = lambda b, q, group: (
         "ids",
         None if b.has_prefill else carried,
@@ -115,6 +116,7 @@ def _runner(runner_module, monkeypatch, batch, *, builder_defers=False):
         take_spec_status=lambda processor: None,
     )
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner.dcp_verdict_sync = False
     runner.config = SimpleNamespace(
         parallel_config=SimpleNamespace(data_parallel_size=1),
         enable_tbo=False,

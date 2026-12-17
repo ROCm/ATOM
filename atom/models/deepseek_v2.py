@@ -105,10 +105,13 @@ from atom.model_ops.utils import MXFP4_QUANT_BLOCK_SIZE, atom_parameter
 from atom.models.utils import (
     IntermediateTensors,
     PPMissingLayer,
+    default_aux_hidden_state_layers,
     is_neox_rope_style,
     make_empty_intermediate_tensors_factory,
     make_layers,
     maybe_prefix,
+    validate_aux_hidden_state_count,
+    validate_aux_hidden_state_layers,
 )
 from atom.plugin.vllm.attention.layer_sparse_mla import (
     DeepseekV32IndexerCacheDecoratorForPluginMode,
@@ -2681,6 +2684,38 @@ class DeepseekV2DecoderLayer(nn.Module):
 
         return hidden_states, residual
 
+    def aux_hidden_state(self, output) -> torch.Tensor:
+        """Materialize this layer's exact post-FFN residual stream.
+
+        With fused all-reduce + input norm, the MLP deliberately returns a
+        TP-partial tensor for the following layer to reduce. Auxiliary target
+        taps leave that deferred path, so they must perform the one pending
+        reduction before adding the carried residual.
+        """
+        if not isinstance(output, tuple) or len(output) != 2:
+            raise TypeError(
+                "DeepseekV2 target layer must return (mlp_output, residual), "
+                f"got {type(output).__name__}"
+            )
+        mlp_output, residual = output
+        expected = self.hidden_size
+        if (
+            not isinstance(mlp_output, torch.Tensor)
+            or not isinstance(residual, torch.Tensor)
+            or mlp_output.ndim != 2
+            or residual.shape != mlp_output.shape
+            or mlp_output.shape[-1] != expected
+        ):
+            raise TypeError(
+                "DeepseekV2 target layer materialization requires "
+                f"(mlp_output, residual) tensors [T,{expected}], got "
+                f"{getattr(mlp_output, 'shape', None)} and "
+                f"{getattr(residual, 'shape', None)}"
+            )
+        if self.fuse_ar_input_norm:
+            mlp_output = tensor_model_parallel_all_reduce(mlp_output)
+        return residual + mlp_output
+
 
 def use_replicated_vocab_embed(config: PretrainedConfig) -> bool:
     """Whether to hold the full vocab embedding on every TP rank (local lookup,
@@ -2795,6 +2830,12 @@ class DeepseekV2Model(nn.Module):
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        """Select one-based output-layer IDs for speculative target taps."""
+        self.aux_hidden_state_layers = validate_aux_hidden_state_layers(
+            layers, len(self.layers)
+        )
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -2814,13 +2855,13 @@ class DeepseekV2Model(nn.Module):
             residual = intermediate_tensors["residual"]
 
         aux_hidden_states = []
+        aux_layers = self.aux_hidden_state_layers
         for idx in range(self.start_layer, self.end_layer):
             layer = self.layers[idx]
-            if idx in self.aux_hidden_state_layers:
-                aux_hidden_states.append(
-                    hidden_states if residual is None else hidden_states + residual
-                )
-            hidden_states, residual = layer(positions, hidden_states, residual)
+            output = layer(positions, hidden_states, residual)
+            hidden_states, residual = output
+            if idx + 1 in aux_layers:
+                aux_hidden_states.append(layer.aux_hidden_state(output))
 
         if not get_pp_group().is_last_rank:
             return IntermediateTensors(
@@ -2829,7 +2870,8 @@ class DeepseekV2Model(nn.Module):
 
         hidden_states, _ = self.norm(hidden_states, residual)
 
-        if aux_hidden_states:
+        if aux_layers:
+            validate_aux_hidden_state_count(aux_hidden_states, aux_layers)
             return hidden_states, aux_hidden_states
         return hidden_states
 
@@ -3006,7 +3048,7 @@ class DeepseekV2ForCausalLM(nn.Module):
         )
 
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
-        self.model.aux_hidden_state_layers = layers
+        self.model.set_aux_hidden_state_layers(layers)
 
     def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
         """Default Eagle3 aux hidden-state layer ids: early / middle / late
@@ -3014,7 +3056,7 @@ class DeepseekV2ForCausalLM(nn.Module):
         vllm/model_executor/models/deepseek_v2.py).
         """
         num_layers = len(self.model.layers)
-        return (2, num_layers // 2, num_layers - 3)
+        return default_aux_hidden_state_layers(num_layers)
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.model.get_expert_mapping()

@@ -135,7 +135,7 @@ jobs:
             # met here, as atom-test.yaml does, or a JIT-built op module
             # splits pybind11's ABI from module_aiter_core.
             pip install --timeout 60 --retries 10 --upgrade 'pybind11>=3.0.1'
-            pip install -e '.[tracing,grpc,test]'
+            pip install --timeout 60 --retries 10 -e '.[tracing,grpc,test]'
           "
 
       # The image's stack moves with rocm/atom-dev:latest; a failure is read

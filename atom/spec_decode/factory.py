@@ -1,7 +1,7 @@
-from atom.config import Config
+from atom.config import Config, resolve_block_drafter_profile
 from atom.spec_decode.drafter import Drafter
-from atom.spec_decode.dspark_proposer import DSparkProposer
 from atom.spec_decode.eagle_proposer import EagleProposer
+from atom.utils import resolve_obj_by_qualname
 
 
 def build_drafter(config: Config, device, runner) -> Drafter:
@@ -16,6 +16,8 @@ def build_drafter(config: Config, device, runner) -> Drafter:
 
 def drafter_class(config: Config) -> type[Drafter]:
     """The drafter class this config speculates with, on every PP stage."""
-    if config.speculative_config.use_dspark():
-        return DSparkProposer
+    spec = config.speculative_config
+    profile = resolve_block_drafter_profile(spec)
+    if profile is not None:
+        return resolve_obj_by_qualname(profile.proposer_class)
     return EagleProposer

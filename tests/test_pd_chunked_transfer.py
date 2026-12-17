@@ -699,7 +699,9 @@ def test_real_scheduler_pins_from_first_chunk_through_final_handoff(
             pipeline_parallel_size=pp_size,
             speculative_config=(
                 SimpleNamespace(
-                    num_speculative_tokens=draft_tokens, use_dspark=lambda: False
+                    num_speculative_tokens=draft_tokens,
+                    use_dspark=lambda: False,
+                    block_drafter_profile=None,
                 )
                 if draft_tokens
                 else None

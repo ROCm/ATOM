@@ -336,7 +336,7 @@ def test_engine_boundary_checks_structured_requests_before_tokenization(fields):
     from atom.sampling_params import SamplingParams
 
     processor = InputOutputProcessor.__new__(InputOutputProcessor)
-    processor.config = NS()
+    processor.config = NS(speculative_config=None)
     processor.structured_admission = Mock(side_effect=ValueError("admission rejected"))
     with pytest.raises(ValueError, match="admission rejected"):
         processor.preprocess_fanout("prompt", SamplingParams(**fields))
@@ -349,7 +349,7 @@ def test_engine_boundary_rejects_a_grammar_with_a_required_channel(fields):
     from atom.sampling_params import RequiredChannel, SamplingParams
 
     processor = InputOutputProcessor.__new__(InputOutputProcessor)
-    processor.config = NS()
+    processor.config = NS(speculative_config=None)
     processor.structured_admission = Mock()
     channel = RequiredChannel(after=(1,), opening=(2,), opens_at=1, end_ids=(3,))
     with pytest.raises(ValueError, match="both a structured-output grammar"):

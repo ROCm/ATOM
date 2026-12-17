@@ -88,8 +88,9 @@ def _suite(
     runs_for_run_areas: bool,
     reads_workflows: tuple[str, ...] = (),
     ignore: tuple[str, ...],
-    smoke_job: str | None = None,
     old_gate_job: str,
+    ci_tests: tuple[str, ...] = (),
+    smoke_job: str | None = None,
 ) -> Suite:
     own_workflow = (f".github/workflows/{workflow_file}",)
     read_workflows = tuple(f".github/workflows/{w}" for w in reads_workflows)
@@ -105,7 +106,7 @@ def _suite(
         labels=frozenset(labels),
         ignore_globs=ignore,
         include_globs=own_code + own_workflow + (shared if runs_for_run_areas else ()),
-        ci_definition_globs=own_workflow + shared,
+        ci_definition_globs=own_workflow + shared + ci_tests,
         smoke_job=smoke_job,
         old_signal_job="Check Pre Checkin Signal",
         old_gate_job=old_gate_job,

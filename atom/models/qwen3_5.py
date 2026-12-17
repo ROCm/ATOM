@@ -3,6 +3,7 @@ from typing import ClassVar
 
 import numpy as np
 import torch
+from aiter.dist.communication_op import tensor_model_parallel_all_reduce
 from aiter.dist.parallel_state import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
@@ -588,6 +589,13 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 )
             )
 
+    def aux_hidden_state(self, output) -> torch.Tensor:
+        """Materialize this layer's completed post-FFN residual stream."""
+        mlp_output, residual = output
+        if self.fuse_allreduce_norm:
+            mlp_output = tensor_model_parallel_all_reduce(mlp_output)
+        return residual + mlp_output
+
 
 @token_graph
 @support_torch_compile(
@@ -640,6 +648,7 @@ class Qwen3_5Model(Qwen3NextModel):
             eps=config.rms_norm_eps,
             fused_allreduce=fuse_allreduce_norm,
         )
+        self.aux_hidden_state_layers: tuple[int, ...] = ()
 
 
 class Qwen3_5ForCausalLMBase(nn.Module):
@@ -678,6 +687,12 @@ class Qwen3_5ForCausalLMBase(nn.Module):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.model.set_aux_hidden_state_layers(layers)
+
+    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        return self.model.get_eagle3_aux_hidden_state_layers()
 
     def forward(
         self,

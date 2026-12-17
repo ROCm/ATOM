@@ -105,7 +105,7 @@ def _check_unsupported(vllm_config: VllmConfig) -> None:
         unsupported.append("DCP")
     speculative = vllm_config.speculative_config
     method = getattr(speculative, "method", None)
-    if speculative is not None and method != "mtp":
+    if speculative is not None and method not in ("mtp", "dflash"):
         unsupported.append(f"speculative decoding method {method!r}")
     if unsupported:
         raise ValueError(

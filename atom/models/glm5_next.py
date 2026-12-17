@@ -96,8 +96,11 @@ from atom.models.kimi_k3 import (
 from atom.models.utils import (
     IntermediateTensors,
     PPMissingLayer,
+    default_aux_hidden_state_layers,
     make_layers,
     maybe_prefix,
+    validate_aux_hidden_state_count,
+    validate_aux_hidden_state_layers,
 )
 from atom.utils import envs
 from atom.utils.decorators import support_torch_compile
@@ -1058,6 +1061,33 @@ class Glm5NextDecoderLayer(nn.Module):
         x = self.mlp(x)
         return self.hc.post_expand(x, residual, post, comb)
 
+    def aux_hidden_state(self, output: torch.Tensor) -> torch.Tensor:
+        """Contract the completed mHC boundary to its HyperHead representation."""
+        expected = (self.hc.hc_mult, self.config.hidden_size)
+        if (
+            not isinstance(output, torch.Tensor)
+            or output.ndim != 3
+            or tuple(output.shape[-2:]) != expected
+        ):
+            raise TypeError(
+                "GLM-5.3-Flash target layer must return a completed mHC residual "
+                f"[T,{expected[0]},{expected[1]}], got "
+                f"{type(output).__name__} with shape "
+                f"{getattr(output, 'shape', None)}"
+            )
+        if output.dtype is not torch.bfloat16:
+            raise TypeError(
+                "GLM-5.3-Flash target mHC residual must be bfloat16, "
+                f"got {output.dtype}"
+            )
+        parameter = next(self.parameters(), None)
+        if parameter is not None and output.device != parameter.device:
+            raise TypeError(
+                "GLM-5.3-Flash target mHC residual device must match the "
+                f"decoder layer: got {output.device}, expected {parameter.device}"
+            )
+        return output.mean(dim=-2)
+
 
 @token_graph
 @support_torch_compile
@@ -1100,9 +1130,22 @@ class Glm5NextModel(nn.Module):
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
             self.norm = PPMissingLayer()
+        # vLLM's speculative target interface uses one-based output-layer IDs.
+        # Native auxiliary capture remains hook-based and zero-based.
+        self.aux_hidden_state_layers: tuple[int, ...] = ()
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.aux_hidden_state_layers = validate_aux_hidden_state_layers(
+            layers, len(self.layers)
+        )
+
+    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        if self.aux_hidden_state_layers:
+            return self.aux_hidden_state_layers
+        return default_aux_hidden_state_layers(len(self.layers))
 
     def make_empty_intermediate_tensors(
         self,
@@ -1129,7 +1172,7 @@ class Glm5NextModel(nn.Module):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **model_kwargs: dict[str, Any],
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         if get_pp_group().is_first_rank:
             hidden = (
                 inputs_embeds
@@ -1142,15 +1185,26 @@ class Glm5NextModel(nn.Module):
             assert intermediate_tensors is not None
             residual = intermediate_tensors["residual"]
 
-        for layer in islice(self.layers, self.start_layer, self.end_layer):
+        aux_hidden_states: list[torch.Tensor] = []
+        aux_layers = self.aux_hidden_state_layers
+        for idx, layer in enumerate(
+            islice(self.layers, self.start_layer, self.end_layer),
+            self.start_layer,
+        ):
             residual = layer(residual, positions)
+            if idx + 1 in aux_layers:
+                aux_hidden_states.append(layer.aux_hidden_state(residual))
 
         if not get_pp_group().is_last_rank:
             return IntermediateTensors({"residual": residual})
 
         # GLM collapses the streams with an unweighted mean (DeepSeek-V4 uses a
         # learned reduction here; this one has no parameters).
-        return self.norm(residual.mean(dim=-2))
+        hidden_states = self.norm(residual.mean(dim=-2))
+        if aux_layers:
+            validate_aux_hidden_state_count(aux_hidden_states, aux_layers)
+            return hidden_states, aux_hidden_states
+        return hidden_states
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return FusedMoE.make_expert_params_mapping(
@@ -1212,6 +1266,12 @@ class Glm5NextForConditionalGeneration(nn.Module):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.model.set_aux_hidden_state_layers(layers)
+
+    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        return self.model.get_eagle3_aux_hidden_state_layers()
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -1219,7 +1279,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **model_kwargs: dict[str, Any],
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         return self.model(
             input_ids, positions, intermediate_tensors, inputs_embeds, **model_kwargs
         )

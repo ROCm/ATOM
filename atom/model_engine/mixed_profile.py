@@ -166,10 +166,12 @@ def mixed_profile_intermediate_shapes(token_budget, max_seqs, width, max_model_l
 
 
 def _profile_lookahead(runner):
+    from atom.config import resolve_block_drafter_profile
+
     spec = runner.config.speculative_config
     return draft_kv_lookahead(
         _profile_spec_tokens(runner),
-        block_drafter=spec is not None and spec.use_dspark(),
+        profile=resolve_block_drafter_profile(spec),
     )
 
 

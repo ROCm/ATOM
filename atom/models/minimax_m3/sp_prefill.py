@@ -25,6 +25,7 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
+from atom.models.utils import validate_aux_hidden_state_count
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -698,8 +699,6 @@ def forward(model, positions: torch.Tensor, hidden_states: torch.Tensor, sp: Seq
     t = sp.num_tokens
     aux_layers = model.aux_hidden_state_layers
     aux_hidden_states: list[torch.Tensor] = []
-    if model.start_layer in aux_layers:
-        aux_hidden_states.append(hidden_states.clone())
     codes, scales, residual = _input_phase(sp, layers[0], hidden_states)
     state = model.sp_state
     mega_step = _mega_step(state)
@@ -718,7 +717,7 @@ def forward(model, positions: torch.Tensor, hidden_states: torch.Tensor, sp: Seq
         partial = _ffn(sp, layer, inp)
         nxt = layers[idx + 1] if idx + 1 < len(layers) else None
         tap = bool(layer._forward_hooks)
-        eagle = nxt is not None and lid + 1 in aux_layers
+        eagle = lid + 1 in aux_layers
         codes, scales, residual, full = _ffn_out_phase(
             sp, model, partial, residual, nxt, tap or eagle, reduced=mega
         )
@@ -729,6 +728,7 @@ def forward(model, positions: torch.Tensor, hidden_states: torch.Tensor, sp: Seq
             if eagle:
                 aux_hidden_states.append(full)
     hidden = codes[:t]
-    if aux_hidden_states:
+    if aux_layers:
+        validate_aux_hidden_state_count(aux_hidden_states, aux_layers)
         return hidden, aux_hidden_states
     return hidden

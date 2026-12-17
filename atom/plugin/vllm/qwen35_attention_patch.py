@@ -17,7 +17,7 @@ from atom.model_ops.base_attention import BaseAttention
 from atom.plugin.vllm.attention_bridge import (
     unified_attention_with_output_base_for_plugin_mode,
 )
-from atom.plugin.vllm.qwen35_plugin_scope import is_qwen35_35b_a3b_vllm_plugin_model
+from atom.plugin.vllm.qwen35_plugin_scope import use_qwen35_vllm_attention_patch
 
 _QWEN35_ATTENTION_PATCH_APPLIED = False
 
@@ -173,7 +173,7 @@ def apply_qwen35_vllm_attention_patch() -> None:
     def qwen35_attention_new(cls, *args, **kwargs):
         from atom.plugin.prepare import is_vllm
 
-        if is_vllm() and is_qwen35_35b_a3b_vllm_plugin_model():
+        if is_vllm() and use_qwen35_vllm_attention_patch():
             return Qwen35VllmPagedAttention(*args, **kwargs)
         return original_new(cls, *args, **kwargs)
 

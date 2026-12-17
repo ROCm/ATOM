@@ -193,6 +193,7 @@ def _warmup_all_sizes(warmup_draft_graphs, capture_sizes=(4, 2, 1)):
         running_tokens_per_dp_rank=np.zeros(1, dtype=np.int32),
     )
     proposer.draft_graphs = (pass_,)
+    proposer.query_rows_per_seq = 1
     proposer.config = types.SimpleNamespace(
         parallel_config=types.SimpleNamespace(data_parallel_size=1),
         enable_dwdp=False,

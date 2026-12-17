@@ -112,6 +112,7 @@ def _engine_io():
         eos_token_id=EOS,
         stop_token_ids=[END_OF_MSG, 7],
         enable_dp_attention=False,
+        speculative_config=None,
     )
     from atom.config import Config
 

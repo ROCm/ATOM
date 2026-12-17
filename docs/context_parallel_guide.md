@@ -711,13 +711,14 @@ validated configuration.
 
 ## DCP + Speculative Decode (MTP / DSpark)
 
-DCP composes with two drafters: **MTP** (`--method mtp`) on both dense MLA and
-sparse / DSA, and **DSpark** (`--method dspark`) on Kimi-K3. Both verify several draft tokens per
-step, so decode runs with query length `q > 1`. That is where DCP's round-robin
-sharding starts to matter: whenever such a decode is **causal**, its mask has to
-be expressed on **global** token positions rather than the rank-local ones the
-kernel sees. MTP is causal and needs that treatment; DSpark's draft block is
-bidirectional and skips it.
+DCP composes with **MTP** (`--method mtp`) on dense MLA and sparse / DSA,
+**DSpark** (`--method dspark`) on Kimi-K3, and profile-gated **DFlash2**
+(`--method dflash`) on Kimi-K3.1-Pro. All verify several draft tokens per step,
+so decode runs with query length `q > 1`. That is where DCP's round-robin
+sharding starts to matter: whenever such a decode is **causal**, its mask has
+to be expressed on global token positions rather than rank-local ones. MTP is
+causal and needs that treatment; DSpark and DFlash profiles declare their
+block-attention and state-synchronization requirements explicitly.
 
 ### MTP (dense MLA and sparse / DSA)
 

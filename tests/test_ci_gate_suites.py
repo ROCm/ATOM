@@ -81,6 +81,7 @@ ATOM_CORE = ["atom/models/x.py", "atom/model_ops/x.py", "atom/model_engine/x.py"
 NOT_RUN = (
     "tests/**",  # CPU unit tests, run by their own workflows
     "docs/**",
+    "benchmarks/**",
     "tools/**",  # developer tools
     "recipes/**",  # deployment guides
     "atomrl/**",  # its own package and CI
