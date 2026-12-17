@@ -16,19 +16,23 @@
 
 /// What the router knows of a prompt's leading tokens at one worker, by the tier its
 /// engine will take them from. Each tier holds the tokens past those of the tiers before
-/// it, so together they are what the engine will report cached.
+/// it, so together they are what the engine will report cached where every tier counts.
+/// A tier that counts for nothing holds no tokens, whatever the engine will take from
+/// it, and the engine can then report more than the tiers sum to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TieredHit {
     /// The tokens the worker's device cache holds.
     pub device: u32,
-    /// The tokens its engine will load from the store it reads; None when that store was
-    /// asked and did not answer.
+    /// The tokens its engine will load from the store it reads. A store that counts for
+    /// nothing is not asked, and this is `Some(0)` whatever it holds; None when the store
+    /// was asked and did not answer.
     pub stored: Option<u32>,
 }
 
 impl TieredHit {
-    /// What the worker's engine will report cached, every tier's tokens; None when the
-    /// store it reads did not answer.
+    /// Every tier's tokens: what the worker's engine will report cached where every tier
+    /// counts, and less than that by what it takes from a tier that counts for nothing.
+    /// None when the store it reads was asked and did not answer.
     pub(crate) fn cached(&self) -> Option<u32> {
         Some(self.device + self.stored?)
     }
