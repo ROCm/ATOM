@@ -366,14 +366,24 @@ def test_sglang_config_dp_attention_disabled(monkeypatch):
 def test_sglang_config_sets_ple_host_table(monkeypatch, load_format, flag, expected):
     """The host table is asked for by a real load with --ple-offload-embedding."""
     cfg = _run_sglang_config_test(
-        monkeypatch, {"load_format": load_format, "ple_offload_embedding": flag}
+        monkeypatch,
+        {"tp_size": 1, "load_format": load_format, "ple_offload_embedding": flag},
     )
     assert cfg.plugin_config.ple_host_table is expected
 
 
+def test_sglang_config_ple_host_table_is_tp1_only(monkeypatch):
+    """The host table is validated at TP1 only."""
+    cfg = _run_sglang_config_test(
+        monkeypatch,
+        {"tp_size": 2, "load_format": "auto", "ple_offload_embedding": True},
+    )
+    assert cfg.plugin_config.ple_host_table is False
+
+
 def test_sglang_config_ple_offload_embedding_unknown_to_server_args(monkeypatch):
     """A SGLang without the flag leaves the table in HBM."""
-    cfg = _run_sglang_config_test(monkeypatch, {"load_format": "auto"})
+    cfg = _run_sglang_config_test(monkeypatch, {"tp_size": 1, "load_format": "auto"})
     assert cfg.plugin_config.ple_host_table is False
 
 
