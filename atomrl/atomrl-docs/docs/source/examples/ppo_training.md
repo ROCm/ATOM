@@ -37,22 +37,26 @@ cluster:
 ## Running PPO
 
 ```bash
-python examples/run_grpo.py \
+python -m atomrl.trainer.main \
     --config configs/grpo_dense_bf16.yaml \
     algorithm.name=ppo \
     algorithm.ppo.num_ppo_epochs=4 \
-    algorithm.ppo.num_mini_batches=4
+    algorithm.ppo.num_mini_batches=4 \
+    critic.enabled=true \
+    critic.allow_log_prob_values=true
 ```
 
-PPO reuses the same launcher as GRPO — the algorithm is selected via `algorithm.name`.
+`examples/run_grpo.py` accepts only GRPO, so PPO runs through `atomrl.trainer.main`, which selects the algorithm via `algorithm.name`. `critic.enabled=true` builds the critic. The FSDP2 critic has no value head: its values are the model's token log-probs, which it uses only with `critic.allow_log_prob_values=true` and refuses without.
 
 ## PPO with FP8
 
 ```bash
-python examples/run_grpo.py \
+python -m atomrl.trainer.main \
     --config configs/grpo_dense_fp8.yaml \
     algorithm.name=ppo \
-    algorithm.ppo.num_ppo_epochs=4
+    algorithm.ppo.num_ppo_epochs=4 \
+    critic.enabled=true \
+    critic.allow_log_prob_values=true
 ```
 
 ## Key Metrics
@@ -61,7 +65,7 @@ python examples/run_grpo.py \
 |--------|---------------|-----------|
 | `loss_pg` | Decreasing | Policy improving |
 | `loss_vf` | Decreasing | Value function fitting returns |
-| `explained_variance` | > 0.5, trending toward 1.0 | Critic predicting returns well |
+| `explained_variance` | > 0.5, trending toward 1.0, for a critic with a value head | Critic predicting returns well; the FSDP2 critic's log-prob values are not fitted to the returns, so this stays low |
 | `kl` | < 0.1 | Policy not drifting too far from reference |
 
 ## PPO vs GRPO vs DAPO
