@@ -1412,6 +1412,10 @@ def test_dsv4_moe_patch_runs_after_model_construction(monkeypatch, check_sorted_
         rotary_percent=1.0,
         rotary_base=10000,
         use_rope_scaling=False,
+        reset_attention_mask=False,
+        reset_position_ids=False,
+        dsa_indexer_loss_coeff=None,
+        mtp_num_layers=None,
         moe_expert_probs_dtype="fp32",
         moe_router_sorted_topk=True,
     )
