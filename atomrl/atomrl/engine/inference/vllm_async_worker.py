@@ -176,6 +176,10 @@ def _open_fifo_pair(cmd_fifo: str, resp_fifo: str):
         response_file = stack.enter_context(
             open(resp_fifo, "w")  # noqa: SIM115  # ExitStack owns the FIFO handle.
         )
+        # The trainer opens the command FIFO only after it has read "ready", so
+        # "ready" must go out before this side blocks opening the command FIFO.
+        response_file.write(json.dumps({"status": "ready"}) + "\n")
+        response_file.flush()
         command_file = stack.enter_context(
             open(cmd_fifo)  # noqa: SIM115  # ExitStack owns the FIFO handle.
         )
@@ -191,8 +195,6 @@ async def serve(cmd_fifo: str, resp_fifo: str, cfg: dict) -> None:
     fifo_stack, resp_f, cmd_f = await asyncio.to_thread(
         _open_fifo_pair, cmd_fifo, resp_fifo
     )
-    resp_f.write(json.dumps({"status": "ready"}) + "\n")
-    resp_f.flush()
     loop = asyncio.get_running_loop()
 
     while True:
