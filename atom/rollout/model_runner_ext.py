@@ -12,12 +12,13 @@ import torch
 from aiter.dist.utils import get_distributed_init_method, update_environment_variables
 
 from atom.distributed.pp_comm import init_pp_aware_dist_env
+from atom.model_engine.collective_rpc import WeightReloadRefused
 from atom.model_engine.model_runner import ModelRunner
 from atom.model_engine.scheduler import ScheduledBatch, ScheduledBatchOutput
 from atom.model_loader.weight_iterator import safetensors_weights_iterator
 from atom.rollout.capabilities import CapabilityProviderMixin
 from atom.rollout.memory_manager import MemoryManagerMixin
-from atom.rollout.rdma_weight_receiver import RDMAWeightReceiverMixin
+from atom.rollout.rdma_weight_receiver import RDMAWeightReceiverMixin, _receive
 from atom.rollout.weight_updater import WeightUpdaterMixin
 from atom.utils import resolve_obj_by_qualname
 from atom.utils.forward_context import get_forward_context
@@ -139,6 +140,60 @@ class RLHFModelRunner(
         return self.update_weights(
             safetensors_weights_iterator(model_path), require_full=require_full
         )
+
+    def update_weights_from_distributed(
+        self,
+        names: list[str],
+        dtypes: list[str],
+        shapes: list[list[int]],
+        group_name: str,
+        require_full: bool = False,
+        refusal: str | None = None,
+    ) -> int:
+        """Receive each tensor the trainer broadcasts on *group_name*, in the
+        order named, and write them all in one ``update_weights`` call.
+
+        The chunk is received whole before anything is written. *refusal* is
+        the engine's reason to refuse the chunk: its tensors are received all
+        the same, as the trainer is already broadcasting them, then discarded,
+        and the refusal is raised. A broadcast that fails or times out leaves
+        this rank's end of the group, which has to be joined again; nothing
+        was written. *require_full*: see ``_complete_sync``.
+        """
+        weight_group = self._rdma_groups.get(group_name)
+        if weight_group is None:
+            raise WeightReloadRefused(
+                f"no weight-update group {group_name!r}; "
+                f"init_weights_update_group first"
+            )
+        if not len(names) == len(dtypes) == len(shapes):
+            raise WeightReloadRefused(
+                f"names, dtypes and shapes differ in length: "
+                f"{len(names)}, {len(dtypes)}, {len(shapes)}"
+            )
+        torch_dtypes = [getattr(torch, d, None) for d in dtypes]
+        unknown = [
+            d for d, t in zip(dtypes, torch_dtypes) if not isinstance(t, torch.dtype)
+        ]
+        if unknown:
+            raise WeightReloadRefused(f"not torch dtypes: {unknown}")
+
+        received = []
+        for name, dtype, shape in zip(names, torch_dtypes, shapes):
+            tensor = torch.empty(shape, dtype=dtype, device=self.device)
+            try:
+                _receive(tensor, weight_group.group, weight_group.timeout)
+            except Exception as exc:
+                self.destroy_rdma_weight_group(group_name)
+                raise WeightReloadRefused(
+                    f"receiving {name!r} on weight-update group {group_name!r} "
+                    f"failed, and this rank left the group: {exc}"
+                ) from exc
+            if refusal is None:
+                received.append((name, tensor))
+        if refusal is not None:
+            raise WeightReloadRefused(refusal)
+        return self.update_weights(received, require_full=require_full)
 
     def _setup_device_and_distributed(self, rank: int, config):
         """Override to set up DP-isolated NCCL worlds.
