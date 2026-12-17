@@ -21,6 +21,7 @@ import yaml
 from marker_roofline import (
     Op,
     algorithm_order,
+    bench_from_labels,
     classify_kernel,
     fold_split_k,
     gemm_cost,
@@ -1781,6 +1782,24 @@ def main() -> int:
         y_qkn_d - (2.0 * F.attn_M(dec2) * rows_qkn * cfg["head_dim"]),
         (rows_qkn + 1) * row_b * F.attn_M(dec2),
     )
+
+    print("\ndecode labels — tok is the step's tokens, not tokens per sequence")
+    # `decode[bs=64 tok=64 d=64]` describes 64 sequences emitting one token each,
+    # not 64 sequences of 64 tokens. Multiplying bs by tok reads 4096 where there
+    # are 64, and it stayed invisible because every decode trace available while
+    # this was written ran at concurrency 1, where 1 x 1 = 1.
+    for label, want in (
+        ("decode[bs=1 tok=1 d=1]", 1),
+        ("decode[bs=64 tok=64 d=64]", 64),
+        ("decode[bs=128 tok=128 d=128]", 128),
+    ):
+        ev = [{"name": label, "ts": 0.0, "dur": 1.0}]
+        b = bench_from_labels(ev, {"decode": {"steps": 2}}, "decode", 4, 1, False)
+        check(f"{label} -> M={want}", F.attn_M(b), float(want))
+    # Prefill keeps its own reading: there tok IS the whole prompt.
+    ev = [{"name": "prefill[bs=1 tok=7237 ctx=7237]", "ts": 0.0, "dur": 1.0}]
+    bp = bench_from_labels(ev, {"decode": {"steps": 2}}, "prefill", 4, 1, False)
+    check("prefill tok is the prompt", F.attn_M(bp), 7237.0)
 
     print("\nper-operator decomposition — work + issue + stall = measured")
     # Same split as the step table, one level down. The identity is the point: if

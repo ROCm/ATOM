@@ -686,7 +686,17 @@ def step_facts(doc: dict, phase: str, model: dict) -> dict[str, Any] | None:
     n = int(doc.get("sampled_steps") or 0)
     if not st or not n:
         return None
-    busy = float(doc["measured_total_us"]) / n
+    # The step's GPU-busy time, not the sum of its operators'. On a build that
+    # runs decode on several streams those differ by the overlap -- 1.2-1.3x here
+    # -- and only the union is a thing a step is made of. Single-stream runs do
+    # not carry the field and the two coincide.
+    union = doc.get("busy_union_us")
+    busy = float(union if union else doc["measured_total_us"]) / n
+    # Sum over the SAME kernels the union covers -- every kernel in the window,
+    # attributed or not. Dividing the attributed sum by the full union mixes two
+    # populations and reads below 1, which an overlap factor cannot be.
+    whole = doc.get("window_kernel_us") or doc.get("measured_total_us")
+    overlap = (float(whole) / float(union)) if union else 1.0
     tier = float(doc["roofline_tier_us"]) / n
     roof = float(doc["t_roofline_sum_us"]) / n
 
@@ -711,6 +721,14 @@ def step_facts(doc: dict, phase: str, model: dict) -> dict[str, Any] | None:
             continue
         covered += fires * max(float(fl) / fires, lf)
     covered /= n
+    # Launch cost serialises WITHIN a stream, not across them: three streams
+    # issuing at once pay one stream's floor, not three. Where the run reports
+    # its per-stream firing counts, the step's issue floor is the worst stream;
+    # summing every operator's firings overstated it by about 2x on this build.
+    per_stream = doc.get("firings_by_stream") or {}
+    if per_stream:
+        covered = max(covered, max(float(v) for v in per_stream.values()) * lf / n)
+        covered = min(covered, busy)
     issue = max(0.0, covered - roof)
     stall = max(0.0, busy - covered)
     return {
@@ -727,6 +745,7 @@ def step_facts(doc: dict, phase: str, model: dict) -> dict[str, Any] | None:
         "issue_us": issue,  # per-kernel floor not covered by the work itself
         "stall_us": stall,  # measured minus max(work, issue floor)
         "idle_us": max(0.0, float(st["median_us"]) - busy),  # between kernels
+        "overlap": round(overlap, 3),  # sum of operator times / GPU-busy union
         "warmup": bool(st.get("warmup_suspect")),
         "sampled": n,
     }

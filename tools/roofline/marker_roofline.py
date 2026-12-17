@@ -371,7 +371,14 @@ def collect_decode_ops(
         key=lambda e: float(e["ts"]),
     )
     kstarts = [float(e["ts"]) for e in kernels]
-    steps = sorted(
+    # One step, not one record. A build that runs decode on several streams emits
+    # one `decode[...]` annotation PER STREAM, so taking each annotation as a step
+    # counts 20 records as 20 steps when they are really 20/streams of them, and
+    # every per-step number comes out divided by the stream count. Group them the
+    # way phase_steps does -- same 5 ms window, same definition of a step -- and
+    # span each group from its first start to its last end so the window covers
+    # every stream's share of that step.
+    marks = sorted(
         (
             e
             for e in events
@@ -380,6 +387,18 @@ def collect_decode_ops(
         ),
         key=lambda e: float(e["ts"]),
     )
+    steps: list[dict[str, Any]] = []
+    for event in marks:
+        if steps and float(event["ts"]) - steps[-1]["ts"] < 5000:
+            end = max(
+                steps[-1]["ts"] + steps[-1]["dur"],
+                float(event["ts"]) + float(event.get("dur", 0.0)),
+            )
+            steps[-1]["dur"] = end - steps[-1]["ts"]
+        else:
+            steps.append(
+                {"ts": float(event["ts"]), "dur": float(event.get("dur", 0.0))}
+            )
     if not steps or not template:
         return {}
 
@@ -403,61 +422,116 @@ def collect_decode_ops(
         stats["window"] = (lo, hi)
     if stats is not None:
         stats["sampled_steps"] = len(chosen)
-    ref = kernels_of(chosen[0])
+    # Align PER STREAM, not across the step. The capture records one program
+    # order; replay hands that order to several streams, so a step's kernels in
+    # timestamp order are those streams interleaved -- a sequence the template
+    # never had. Diffing the interleaving against the template matches only the
+    # longest common run: 42% of the step's kernel time on a 3-stream build,
+    # against 91% when each stream is aligned on its own. Each stream's kernels
+    # remain a subsequence of the program order, which is what makes this work.
     tnames = [t[2] for t in template]
-    rnames = [str(k["name"]) for k in ref]
-    matcher = difflib.SequenceMatcher(a=tnames, b=rnames, autojunk=False)
-    pos_map: dict[int, int] = {}
-    for t_i, r_i, size in matcher.get_matching_blocks():
-        for d in range(size):
-            pos_map[r_i + d] = t_i + d
+
+    def stream_of(event: dict[str, Any]) -> Any:
+        return (event.get("args") or {}).get("stream")
+
+    def by_stream(seq: list[dict[str, Any]]) -> dict[Any, list[dict[str, Any]]]:
+        out: dict[Any, list[dict[str, Any]]] = {}
+        for event in seq:
+            out.setdefault(stream_of(event), []).append(event)
+        return out
+
+    ref_streams = by_stream(kernels_of(chosen[0]))
+    pos_maps: dict[Any, dict[int, int]] = {}
+    for stream, ref in ref_streams.items():
+        rnames = [str(k["name"]) for k in ref]
+        matcher = difflib.SequenceMatcher(a=tnames, b=rnames, autojunk=False)
+        pos_map: dict[int, int] = {}
+        for t_i, r_i, size in matcher.get_matching_blocks():
+            for d in range(size):
+                pos_map[r_i + d] = t_i + d
+        pos_maps[stream] = pos_map
 
     ops: dict[tuple[str, str, str], Op] = {}
     unmatched_us = 0.0
     for step in chosen:
-        seq = kernels_of(step)
-        for position, event in enumerate(seq):
-            t_i = pos_map.get(position)
-            name = str(event.get("name", ""))
-            if t_i is None or template[t_i][2] != name:
-                unmatched_us += float(event.get("dur", 0.0))
-                continue
-            layer, path, _, shape = template[t_i]
-            label = classify_kernel(name)
-            key = ("decode", path, name)
-            op = ops.get(key)
-            if op is None:
-                op = ops[key] = Op(
-                    phase="decode",
-                    path=path,
-                    kernel=pretty_kernel(name),
-                    kernel_full=name,
-                    kclass=label,
-                    shape=shape if label == "gemm" else {},
-                )
-            dur = float(event.get("dur", 0.0))
-            fam = families.get(layer, "other")
-            op.total_us += dur
-            op.count += 1
-            op.fire_us.append(dur)
-            op.layers.add(layer)
-            op.families.add(fam)
-            op.class_us[label] = op.class_us.get(label, 0.0) + dur
-            op.family_us[fam] = op.family_us.get(fam, 0.0) + dur
-            op.family_count[fam] = op.family_count.get(fam, 0) + 1
-            op.us_by_layer[layer] = op.us_by_layer.get(layer, 0.0) + dur
-            if label == "gemm":
-                op.family_gemm[fam] = op.family_gemm.get(fam, 0.0) + dur
-                if shape.get("M"):
-                    cost = gemm_cost(shape, name)
-                    if cost:
-                        op.flops += cost["flops"]
-                        op.bytes += cost["bytes"]
-                        op.peak_key = cost["peak_key"]
-                        op.m_values.append(int(shape["M"]))
-            ts = float(event["ts"])
-            if layer not in op.ts_by_layer or ts < op.ts_by_layer[layer]:
-                op.ts_by_layer[layer] = ts
+        for stream, seq in by_stream(kernels_of(step)).items():
+            pos_map = pos_maps.get(stream, {})
+            for position, event in enumerate(seq):
+                t_i = pos_map.get(position)
+                name = str(event.get("name", ""))
+                if t_i is None or template[t_i][2] != name:
+                    unmatched_us += float(event.get("dur", 0.0))
+                    continue
+                layer, path, _, shape = template[t_i]
+                label = classify_kernel(name)
+                key = ("decode", path, name)
+                op = ops.get(key)
+                if op is None:
+                    op = ops[key] = Op(
+                        phase="decode",
+                        path=path,
+                        kernel=pretty_kernel(name),
+                        kernel_full=name,
+                        kclass=label,
+                        shape=shape if label == "gemm" else {},
+                    )
+                dur = float(event.get("dur", 0.0))
+                fam = families.get(layer, "other")
+                op.total_us += dur
+                op.count += 1
+                op.fire_us.append(dur)
+                op.layers.add(layer)
+                op.families.add(fam)
+                op.class_us[label] = op.class_us.get(label, 0.0) + dur
+                op.family_us[fam] = op.family_us.get(fam, 0.0) + dur
+                op.family_count[fam] = op.family_count.get(fam, 0) + 1
+                op.us_by_layer[layer] = op.us_by_layer.get(layer, 0.0) + dur
+                if label == "gemm":
+                    op.family_gemm[fam] = op.family_gemm.get(fam, 0.0) + dur
+                    if shape.get("M"):
+                        cost = gemm_cost(shape, name)
+                        if cost:
+                            op.flops += cost["flops"]
+                            op.bytes += cost["bytes"]
+                            op.peak_key = cost["peak_key"]
+                            op.m_values.append(int(shape["M"]))
+                ts = float(event["ts"])
+                if layer not in op.ts_by_layer or ts < op.ts_by_layer[layer]:
+                    op.ts_by_layer[layer] = ts
+    # Two step-level quantities that only this loop can see, because only here are
+    # the kernels still grouped by step and tagged with their stream.
+    #
+    #   union  -- GPU-busy time with overlap counted ONCE. Summing operator
+    #             durations answers "how long did each take"; it does not answer
+    #             "how long was the step", and on a 3-stream build the two differ
+    #             by 1.2-1.3x. The sum stays the row-level number; the union is
+    #             what a step is made of.
+    #   issue  -- firings PER STREAM. Launch cost serialises within a stream and
+    #             not across them, so the step's floor is the worst stream, not
+    #             the total. Summing them overstated it by ~2x here.
+    if stats is not None:
+        spans: list[list[float]] = []
+        fires: dict[Any, int] = {}
+        for step in chosen:
+            for event in kernels_of(step):
+                begin = float(event["ts"])
+                end = begin + float(event.get("dur", 0.0))
+                if spans and begin <= spans[-1][1]:
+                    spans[-1][1] = max(spans[-1][1], end)
+                else:
+                    spans.append([begin, end])
+                key = stream_of(event)
+                fires[key] = fires.get(key, 0) + 1
+        stats["union_us"] = sum(b - a for a, b in spans)
+        stats["firings_by_stream"] = fires
+        # Every kernel in the window, attributed or not. The union covers them
+        # all, so an overlap factor built from the attributed sum alone divides
+        # unlike by unlike and can come out below 1 -- which a ratio of a sum to
+        # its own union never can.
+        stats["window_kernel_us"] = sum(
+            float(e.get("dur", 0.0)) for st in chosen for e in kernels_of(st)
+        )
+
     total = sum(o.total_us for o in ops.values()) + unmatched_us
     if total:
         print(
@@ -1075,6 +1149,18 @@ def bench_from_labels(
             f"derived, NOT measured: prefill ctx={start:.0f} + {n} decode steps, "
             f"so kv sweeps {start:.0f}..{start + n:.0f}; the midpoint {kv:.0f} is used"
         )
+    # `tok` is the step's TOTAL token count, not tokens per sequence. At decode
+    # one sequence emits one token, so the label reads `bs=64 tok=64 d=64` and
+    # multiplying the two counts 4096 tokens where there are 64. It held only
+    # because every decode trace this was built on ran at concurrency 1, where
+    # 1 x 1 = 1 and the error is invisible. Prefill already uses the same
+    # convention -- batch 1, seq_len = the step's tokens -- so decode matches it.
+    #
+    # With dp-attn on the label is already per-rank (c=1024 over dp=8 reads
+    # bs=128), which is what the attention formulas want; `moe_B` multiplies the
+    # dp back in for the gathered side.
+    if phase == "decode" and tok:
+        bs, tok = tok, 1
     return formulas.Bench(
         batch=bs or 1,
         seq_len=tok or 1,
@@ -1719,6 +1805,9 @@ def main() -> None:
         )
     args._n_hash = n_hash
     steps = phase_steps(events)
+    # Declared before the branch: prefill takes the other path and still reaches
+    # the JSON assembly, which reads these.
+    sample_stats: dict[str, Any] = {}
     if args.phase == "decode":
         if not args.capture_trace:
             raise SystemExit(
@@ -1743,7 +1832,6 @@ def main() -> None:
             for path in paths
         ]
         fams = layer_families(synth, n_hash, families)
-        sample_stats: dict[str, Any] = {}
         raw = collect_decode_ops(events, template, fams, stats=sample_stats)
         sampled_steps = int(sample_stats.get("sampled_steps") or 0)
     else:
@@ -2170,7 +2258,10 @@ def main() -> None:
             "source": chip_source,
             "phase": args.phase,
             "concurrency": bench.batch if bench else None,
-            "tokens_per_step": bench.seq_len if bench else None,
+            # The step's tokens, which is `batch` at decode (one token per
+            # sequence) and `seq_len` at prefill (one sequence of many tokens).
+            # Reporting seq_len for both printed 1 for every decode point.
+            "tokens_per_step": (int(bench.batch * bench.seq_len) if bench else None),
             "tp": tp,
             "dp": dp,
             "dp_attn": dpon,
@@ -2206,6 +2297,22 @@ def main() -> None:
         "gemm_priced_us": round(gemm_priced, 1),
         "t_roofline_sum_us": round(t_roofline_sum, 1),
         "sampled_steps": sampled_steps,
+        # GPU-busy with overlap counted once, and the firings each stream issued.
+        # `measured_total_us` above is the SUM of operator durations, which is the
+        # right number per operator and the wrong one for a step: concurrent
+        # kernels each report their own time. Absent on single-stream runs and on
+        # prefill, where the two coincide.
+        "busy_union_us": (
+            round(float(sample_stats["union_us"]), 1)
+            if "union_us" in sample_stats
+            else None
+        ),
+        "firings_by_stream": sample_stats.get("firings_by_stream"),
+        "window_kernel_us": (
+            round(float(sample_stats["window_kernel_us"]), 1)
+            if "window_kernel_us" in sample_stats
+            else None
+        ),
         "latency_floor_us": round(latency_floor, 3),
         # Layer counts as the run actually shows them, next to what the config
         # declares. They do not agree and the disagreement is real: hash layers are
