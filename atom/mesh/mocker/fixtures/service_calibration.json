@@ -1,0 +1,17 @@
+{
+  "about": "A calibration table for tests of the virtual workers' service-time model. Its times are made up: they were not measured on any engine. A table for a replay is measured, without competing requests, on the engine and serving configuration its fingerprint names.",
+  "fingerprint": {
+    "model": "hf-internal-testing/llama-tokenizer",
+    "parallelism": "virtual",
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "block_tokens": 16
+  },
+  "prefill_step_ms": [[256, 4.0], [1024, 12.0], [2048, 20.0]],
+  "per_request_ms": 0.25,
+  "read_prompt_ms": 1.0,
+  "restore_ms_per_token": 0.002,
+  "handoff_ms": 0.0,
+  "decode_first_step_ms": 8.0,
+  "decode_step_ms": 4.0
+}

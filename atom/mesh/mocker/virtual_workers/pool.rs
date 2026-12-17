@@ -6,7 +6,7 @@
 
 use futures_util::future::join_all;
 
-use super::{ConnectionModeFixture, MockCase, VirtualGrpcWorker, VirtualWorker};
+use super::{ConnectionModeFixture, EngineConfig, MockCase, VirtualGrpcWorker, VirtualWorker};
 
 #[derive(Clone, Debug)]
 pub struct VirtualWorkerPoolConfig {
@@ -35,6 +35,8 @@ impl VirtualWorkerPoolConfig {
 pub struct VirtualWorkerSpec {
     pub case: MockCase,
     pub connection_mode: ConnectionModeFixture,
+    /// Serves in cache mode with this engine when set, from the fixture alone otherwise.
+    pub engine: Option<EngineConfig>,
 }
 
 impl VirtualWorkerSpec {
@@ -42,7 +44,13 @@ impl VirtualWorkerSpec {
         Self {
             connection_mode: case.route.connection_mode.clone(),
             case,
+            engine: None,
         }
+    }
+
+    pub fn with_engine(mut self, config: EngineConfig) -> Self {
+        self.engine = Some(config);
+        self
     }
 }
 
@@ -147,11 +155,17 @@ async fn start_worker_instance(
     match spec.connection_mode {
         ConnectionModeFixture::Http => {
             let mut worker = VirtualWorker::new(spec.case);
+            if let Some(config) = spec.engine {
+                worker = worker.with_engine(config);
+            }
             worker.start_on(&host, port).await?;
             Ok(VirtualWorkerInstance::Http(worker))
         }
         ConnectionModeFixture::Grpc => {
             let mut worker = VirtualGrpcWorker::new(spec.case)?;
+            if let Some(config) = spec.engine {
+                worker = worker.with_engine(config);
+            }
             worker.start_on(&host, port).await?;
             Ok(VirtualWorkerInstance::Grpc(worker))
         }
