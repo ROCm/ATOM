@@ -786,10 +786,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("ATOM_TORCH_CAP_HEADROOM_GIB", "0")
     ),
     # The barrier after the KV cache is built waits on the world CPU (gloo)
-    # group behind a device sync, not on the default device group: that
-    # barrier is the default group's only device collective, so RCCL built a
-    # whole communicator for it (about 2-3 GB a rank, outside the KV budget).
-    # Off by default. Pair with AITER_REUSE_IDENTICAL_COMM_GROUPS=1, which
+    # group behind a device sync, not on the default device group. Where that
+    # barrier is the default group's only device collective (no mixed
+    # prefill-decode profile, no PP, TP on one node), RCCL built a whole
+    # communicator for it (about 2-3 GB a rank, outside the KV budget);
+    # elsewhere the default group has one anyway. Off by default. Pair with AITER_REUSE_IDENTICAL_COMM_GROUPS=1, which
     # drops the DCP / EP groups' duplicate communicators when they span the
     # TP group's ranks.
     "ATOM_KV_RECLAIM": lambda: _flag_env("ATOM_KV_RECLAIM"),
