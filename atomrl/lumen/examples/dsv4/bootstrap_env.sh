@@ -74,7 +74,7 @@ _dsv4_prepend_pythonpath() {
     fi
 }
 
-# FP8 QAT uses tile_kernels.quant (TileLang JIT) from the runtime environment.
+# The TileLang package from the runtime environment, put on PYTHONPATH when found.
 _dsv4_resolve_tilelang_dir() {
     if [[ -n "${TILELANG_DIR:-}" && -d "${TILELANG_DIR}/tilelang" ]]; then
         return
@@ -147,8 +147,6 @@ import importlib
 import os
 
 required = ["megatron.core"]
-if os.environ.get("LUMEN_DSV4_LINEAR_FP8", "0") == "1":
-    required.append("tile_kernels")  # QAT-only dependency; MHC uses AIter.
 if os.environ.get("LUMEN_DSV4_NATIVE_FINETUNE", "0") == "1" or os.environ.get("LUMEN_DSV4_PRETRAIN", "0") == "1":
     if os.path.isdir(os.environ.get("MILES_DIR", "/workspace/miles")):
         required.append("miles")
