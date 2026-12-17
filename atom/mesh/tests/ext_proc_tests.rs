@@ -345,6 +345,7 @@ async fn non_streaming_prefill_is_released_by_the_kv_event_or_the_first_response
             max_tree_size: 1 << 20,
         },
         kv_events: true,
+        backend: mesh::config::BackendType::Atom,
         ..Default::default()
     })
     .await;
@@ -386,9 +387,11 @@ async fn non_streaming_prefill_is_released_by_the_kv_event_or_the_first_response
 /// as its first response body comes only after the whole decode: with `--kv-events` off,
 /// on with the worker's rank not followed, or followed with routing tokens other than the
 /// ones the engine stores (`prefix_hash` encodes the prompt without the special tokens; the
-/// engine marks a media prompt's blocks, which the index drops).
+/// engine marks a media prompt's blocks, which the index drops), on a backend other than
+/// ATOM, or for a batch of prompts.
 #[tokio::test]
 async fn non_streaming_prefill_without_a_kv_event_watch_is_not_charged() {
+    use mesh::config::BackendType;
     let agentic = mesh::config::PolicyConfig::Agentic {
         request_token_equivalent: 512,
         eviction_interval_secs: 120,
@@ -403,15 +406,37 @@ async fn non_streaming_prefill_without_a_kv_event_watch_is_not_charged() {
     let text = serde_json::json!({"model": "test-model", "text": "Hello world test token Hello world test token"});
     let media = serde_json::json!({"model": "test-model",
         "input_ids": (1..=8).collect::<Vec<u32>>(), "image_data": "x.png"});
-    for (policy, kv_events, follow, body) in [
-        (agentic.clone(), false, false, input_ids.clone()),
-        (agentic, true, false, input_ids),
-        (prefix_hash.clone(), true, true, text),
-        (prefix_hash, true, true, media),
+    let prompts = serde_json::json!({"model": "test-model",
+        "prompt": ["Hello world test token", "Hello world test token"]});
+    let (atom, vllm) = (BackendType::Atom, BackendType::Vllm);
+    let generate = "/generate";
+    for (policy, kv_events, follow, backend, path, body) in [
+        (
+            agentic.clone(),
+            false,
+            false,
+            atom,
+            generate,
+            input_ids.clone(),
+        ),
+        (agentic.clone(), true, false, atom, generate, input_ids),
+        (
+            prefix_hash.clone(),
+            true,
+            true,
+            atom,
+            generate,
+            text.clone(),
+        ),
+        (prefix_hash, true, true, atom, generate, media),
+        // Only ATOM's encoding is verified; a batch's joined prompts are stored one by one.
+        (agentic.clone(), true, true, vllm, generate, text),
+        (agentic, true, true, atom, "/v1/completions", prompts),
     ] {
         let fixture = Fixture::new(RouterConfig {
             policy,
             kv_events,
+            backend,
             ..Default::default()
         })
         .await;
@@ -428,12 +453,12 @@ async fn non_streaming_prefill_without_a_kv_event_watch_is_not_charged() {
             false => None,
         };
         let mut stream = fixture.open().await;
-        stream.request_headers("/generate").await;
+        stream.request_headers(path).await;
         stream.body(body.to_string().as_bytes(), true).await;
         assert!(matches!(stream.recv().await, Response::RequestHeaders(_)));
         assert!(matches!(stream.recv().await, Response::RequestBody(_)));
         let in_flight = (fixture.worker.prefill_tokens(), fixture.worker.load());
-        assert_eq!(in_flight, (0, 1), "kv_events={kv_events} {body}");
+        assert_eq!(in_flight, (0, 1), "{kv_events} {backend:?} {body}");
         stream.response_headers(false).await;
         stream.response_body(b"{}", true).await;
         fixture.unloaded().await;

@@ -721,6 +721,7 @@ async fn non_streaming_prefill_is_released_by_the_kv_event_or_the_first_byte() {
             max_tree_size: 1 << 20,
         },
         kv_events: true,
+        backend: crate::config::BackendType::Atom,
         disable_retries: true,
         ..Default::default()
     };
@@ -787,10 +788,11 @@ async fn non_streaming_prefill_is_released_by_the_kv_event_or_the_first_byte() {
 /// as its first byte comes only after the whole decode: with `--kv-events` off, on with
 /// the worker's rank not followed, or followed with routing tokens other than the ones the
 /// engine stores (`prefix_hash` encodes the prompt without the special tokens; the engine
-/// marks a media prompt's blocks, which the index drops).
+/// marks a media prompt's blocks, which the index drops), on a backend other than ATOM, or
+/// for a batch of prompts.
 #[tokio::test]
 async fn non_streaming_prefill_without_a_kv_event_watch_is_not_charged() {
-    use crate::kv_events::monitor::tests::followed;
+    use crate::{config::BackendType, kv_events::monitor::tests::followed};
     let agentic = crate::config::PolicyConfig::Agentic {
         request_token_equivalent: 512,
         eviction_interval_secs: 120,
@@ -805,11 +807,32 @@ async fn non_streaming_prefill_without_a_kv_event_watch_is_not_charged() {
     let text = json!({"model": "m", "text": "Hello world test token Hello world test token", "stream": false});
     let media = json!({"model": "m", "input_ids": (1..=8).collect::<Vec<u32>>(),
         "image_data": "x.png", "stream": false});
-    for (policy, kv_events, follow, body) in [
-        (agentic.clone(), false, false, input_ids.clone()),
-        (agentic, true, false, input_ids),
-        (prefix_hash.clone(), true, true, text),
-        (prefix_hash, true, true, media),
+    let prompts = json!({"model": "m", "stream": false,
+        "prompt": ["Hello world test token", "Hello world test token"]});
+    let (atom, vllm) = (BackendType::Atom, BackendType::Vllm);
+    let generate = "/generate";
+    for (policy, kv_events, follow, backend, path, body) in [
+        (
+            agentic.clone(),
+            false,
+            false,
+            atom,
+            generate,
+            input_ids.clone(),
+        ),
+        (agentic.clone(), true, false, atom, generate, input_ids),
+        (
+            prefix_hash.clone(),
+            true,
+            true,
+            atom,
+            generate,
+            text.clone(),
+        ),
+        (prefix_hash, true, true, atom, generate, media),
+        // Only ATOM's encoding is verified; a batch's joined prompts are stored one by one.
+        (agentic.clone(), true, true, vllm, generate, text),
+        (agentic, true, true, atom, "/v1/completions", prompts),
     ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -831,6 +854,7 @@ async fn non_streaming_prefill_without_a_kv_event_watch_is_not_charged() {
         let config = crate::config::RouterConfig {
             policy,
             kv_events,
+            backend,
             disable_retries: true,
             ..Default::default()
         };
@@ -858,7 +882,7 @@ async fn non_streaming_prefill_without_a_kv_event_watch_is_not_charged() {
             false => None,
         };
         let request = InferenceEnvelope::parse(
-            "/generate".parse().unwrap(),
+            path.parse().unwrap(),
             json_headers(),
             Bytes::from(body.to_string()),
             &app,
@@ -874,7 +898,7 @@ async fn non_streaming_prefill_without_a_kv_event_watch_is_not_charged() {
             .unwrap()
             .unwrap();
         let in_flight = (worker.prefill_tokens(), worker.load());
-        assert_eq!(in_flight, (0, 1), "kv_events={kv_events} {body}");
+        assert_eq!(in_flight, (0, 1), "{kv_events} {backend:?} {body}");
         replies.add_permits(1);
         let response = tokio::time::timeout(wait, response).await.unwrap().unwrap();
         assert_eq!(response.status(), http::StatusCode::OK);

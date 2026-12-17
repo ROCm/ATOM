@@ -516,9 +516,10 @@ pub(crate) type RoutingPreparation = (InferenceMetadata, Option<RoutingTokens>);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RoutingTokens {
     pub ids: Vec<u32>,
-    /// The ids the engine stores the prompt's KV blocks under: its `input_ids`, or its
-    /// prompt encoded with the special tokens, and no media (whose blocks the engine
-    /// marks and the KV event index drops).
+    /// The ids an ATOM backend stores the prompt's KV blocks under: a single prompt's
+    /// `input_ids`, or its prompt encoded with the special tokens, and no media (whose
+    /// blocks the engine marks and the KV event index drops). Never set for other
+    /// backends or a batch of prompts.
     pub engine_aligned: bool,
 }
 
@@ -997,7 +998,11 @@ impl IngressRouting {
         add_special_tokens: bool,
     ) -> Result<RoutingTokens, IngressError> {
         ctx.check()?;
-        let engine_aligned = !metadata.carries_media();
+        // Aligned only on ATOM (`front_media_digest`): vLLM's chat encoding is unverified, and
+        // a batch's routing text joins its prompts, which the engine stores one by one (a
+        // chat's `batch_size` is its `n`, one prompt).
+        let batch = metadata.batch_size.is_some() && parsed.chat().is_none();
+        let engine_aligned = self.front_media_digest && !batch && !metadata.carries_media();
         if let Some(ids) = parsed.input_tokens().map_err(IngressError::invalid)? {
             return Ok(RoutingTokens {
                 ids,
