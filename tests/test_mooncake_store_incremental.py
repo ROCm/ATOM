@@ -623,3 +623,150 @@ def test_an_idle_engine_keeps_polling_a_prewrite_until_it_reports(incremental_en
         manager.free_leased_blocks(blocks)
     assert not scheduler.has_pending_work()
     assert manager.kv.num_used == 0
+
+
+# --- the state-tier scheduler: no early block release (T62, INC2) -------------
+
+
+def _engine_finish(scheduler, manager, seq):
+    """`Scheduler.postprocess`'s teardown of a finished request, as written:
+    `request_finished`, then `should_defer_free` decides between a plain free,
+    a partial one with leases, and deferring the whole table."""
+    seq.num_cached_tokens = seq.num_prompt_tokens
+    scheduler.request_finished(seq)
+    if not scheduler.should_defer_free(seq):
+        manager.deallocate(seq)
+        return "freed"
+    protected = scheduler.protected_block_ids(seq)
+    if protected is None:
+        return "deferred"
+    manager.deallocate_partial(seq, protected)
+    scheduler.activate_block_leases(seq, protected)
+    return "partial"
+
+
+@pytest.fixture
+def state_scheduler(incremental_env):
+    from test_mooncake_store_state_tier import _k3_config
+
+    from atom.kv_transfer.offload.mooncake_store import state_tier as store_k3
+
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
+    assert scheduler._early_release is False and scheduler._incremental
+    manager = BlockManager(
+        MockConfig(
+            num_kvcache_blocks=64,
+            kv_cache_block_size=BLOCK,
+            enable_prefix_caching=True,
+        )
+    )
+    scheduler.bind_block_manager(manager)
+    for pool in scheduler._store_lookup._pools:
+        pool.client = FakeClient()
+    scheduler._incr_tail = 1.0
+    yield scheduler, manager
+    scheduler.close()
+
+
+def _report_saved(scheduler, manager, meta):
+    """The worker's terminal without early release (`finished_saving`), then
+    the engine's `_drain_source_safe_releases`."""
+    for request in _saves(meta):
+        scheduler.save_finished(request.save_operation)
+    for blocks in scheduler.take_source_safe_releases():
+        manager.free_leased_blocks(blocks)
+
+
+def test_state_tier_prewrite_gives_back_the_blocks_it_reacquired(state_scheduler):
+    """INC2: the M3.1 state-tier scheduler has no early block release, so the
+    late save's reacquired prefix was never leased, and never freed: every
+    pre-write leaked its blocks until the pool was 'used' with nothing running.
+    """
+    scheduler, manager = state_scheduler
+    seq = _computed(manager, range(32))
+    scheduler.update_state_after_alloc(seq)
+    assert _saves(scheduler.build_connector_meta()) == []  # no write-through
+    assert _engine_finish(scheduler, manager, seq) == "freed"
+    assert manager.kv.num_used == 0
+    assert manager.kv.num_reusable_free == 8
+    meta = scheduler.build_connector_meta()
+    [save] = _saves(meta)
+    assert save.save_spec.skip_leading_tokens == 0
+    assert manager.kv.num_used > 0  # reacquired while the workers read it
+    assert scheduler.has_pending_work()
+    _report_saved(scheduler, manager, meta)
+    # Every piece, until the record is put whole.
+    for _ in range(10):
+        meta = scheduler.build_connector_meta()
+        if not _saves(meta):
+            break
+        _report_saved(scheduler, manager, meta)
+    assert not scheduler._incr_records
+    assert manager.kv.num_used == 0
+    assert manager.kv.num_reusable_free == 8
+    assert not scheduler.has_pending_work()
+
+
+def test_state_tier_prewrite_blocks_come_back_when_its_save_is_abandoned(
+    state_scheduler,
+):
+    scheduler, manager = state_scheduler
+    seq = _computed(manager, range(16))
+    scheduler.update_state_after_alloc(seq)
+    _engine_finish(scheduler, manager, seq)
+    [save] = _saves(scheduler.build_connector_meta())
+    assert manager.kv.num_used > 0
+    scheduler.abandon_save(save.save_operation)
+    for blocks in scheduler.take_source_safe_releases():
+        manager.free_leased_blocks(blocks)
+    assert manager.kv.num_used == 0
+
+
+def test_state_tier_prewrite_that_never_reports_is_reclaimed(state_scheduler):
+    scheduler, manager = state_scheduler
+    seq = _computed(manager, range(16))
+    scheduler.update_state_after_alloc(seq)
+    _engine_finish(scheduler, manager, seq)
+    _saves(scheduler.build_connector_meta())
+    assert manager.kv.num_used > 0 and scheduler.has_pending_work()
+    # Past the abandon window (the workers stopped reading at their deadline).
+    scheduler._incr_tick(time.monotonic() + scheduler.save_abandon_timeout_s() + 1)
+    for blocks in scheduler.take_source_safe_releases():
+        manager.free_leased_blocks(blocks)
+    assert manager.kv.num_used == 0
+    assert not scheduler.has_pending_work()
+    assert scheduler.incremental_stats["claims_reclaimed"] == 1
+
+
+def test_state_tier_c64_like_stream_never_starves_admission(state_scheduler):
+    """A C64-like agentic stream on the state-tier scheduler: sessions finish
+    and come back with a longer prompt on the same prefix, every finished
+    request goes through `request_finished` / `should_defer_free` / the block
+    free as the engine does it, and every pre-write reports. Finished blocks
+    must come back reusable-free and every arrival must be admissible."""
+    scheduler, manager = state_scheduler
+    sessions, turns, grow = 8, 6, 8
+    prompts = {s: list(range(s * 10_000, s * 10_000 + 16)) for s in range(sessions)}
+    for turn in range(turns):
+        for session in range(sessions):
+            tokens = prompts[session] = prompts[session] + [
+                session * 10_000 + 5_000 + turn * grow + i for i in range(grow)
+            ]
+            seq = Sequence(list(tokens), BLOCK, sampling_params=SamplingParams())
+            hit = manager.can_allocate(seq)
+            assert hit >= 0, f"admission starved at turn {turn} session {session}"
+            assert manager.allocate(seq, hit)
+            scheduler.update_state_after_alloc(seq)
+            manager.hash_blocks(seq, len(tokens), start_tokens=0)
+            seq.num_cached_tokens = len(tokens)
+            _report_saved(scheduler, manager, scheduler.build_connector_meta())
+            assert _engine_finish(scheduler, manager, seq) == "freed"
+            _report_saved(scheduler, manager, scheduler.build_connector_meta())
+    for _ in range(50):
+        meta = scheduler.build_connector_meta()
+        if not _saves(meta) and not scheduler._incr_records:
+            break
+        _report_saved(scheduler, manager, meta)
+    assert manager.kv.num_used == 0
+    assert manager.kv.num_reusable_free == manager.kv.num_indexed
+    assert not scheduler.has_pending_work()

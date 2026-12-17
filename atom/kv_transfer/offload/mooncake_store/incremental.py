@@ -22,7 +22,11 @@ Mooncake Store scheduler:
    saves pin their blocks until the workers pack them, so all of them
    together pin at most `_PIN_FRACTION` of the pool: a record goes out in
    pieces of what the cap leaves, the next once the previous left the
-   tracker, and the scan stops promoting at the cap. Leading chunks this scheduler knows are
+   tracker, and the scan stops promoting at the cap. A scheduler without
+   early block release (the state-tier one) leases nothing for a late save,
+   so the blocks it reacquired are kept per save here and given back at its
+   terminal (`finished_saving`, a store terminal, an abandon, or the abandon
+   window: `_incr_settle_claim` / `_incr_reclaim_claim`). Leading chunks this scheduler knows are
    written or being written are skipped. A newer record whose prefix covers
    an older one (same chain digest at the older's last chunk) drops the older.
 3. **Delete on reuse.** Chunks a request reuses from HBM (at admission, up to
@@ -147,6 +151,11 @@ class StoreIncrementalMixin:
         self._incr_loads: dict[str, tuple] = {}
         # sid -> (seq, blocks) of each promoted piece still being put.
         self._incr_pins: dict[str, tuple] = {}
+        # Without early release (the state-tier scheduler): the blocks each
+        # pre-write's late save reacquired, by save, until its terminal; and
+        # the one `_late_save_source` just claimed, for the build that follows.
+        self._incr_claims: dict[SaveOperationId, tuple] = {}
+        self._incr_claim: tuple | None = None
         # Most blocks the pre-writes pinned at once this stats interval.
         self._incr_pinned_peak = 0
         self._incr_next_check = 0.0
@@ -253,10 +262,16 @@ class StoreIncrementalMixin:
     def _build_save_request(
         self, seq, saved, aligned, operation, block_ids, is_last_prefill
     ):
+        # Taken before the build: if it raises or refuses, the base frees them.
+        claim = None
+        if self._incremental:
+            claim, self._incr_claim = self._incr_claim, None
         request = super()._build_save_request(
             seq, saved, aligned, operation, block_ids, is_last_prefill
         )
         if self._incremental and request is not None:
+            if claim is not None and claim[0] is seq and claim[1]:
+                self._incr_claims[operation] = claim
             chunk = int(self.chunk_size)
             hashes = prompt_chunk_hashes(seq, chunk)
             digests = [
@@ -272,6 +287,25 @@ class StoreIncrementalMixin:
         super()._store_finished(operation, succeeded=succeeded)
         if self._incremental:
             self._incr_write_done(operation, succeeded)
+            self._incr_settle_claim(operation)
+
+    def save_finished(self, req_id) -> None:
+        """The save terminal without early block release (`finished_saving`)."""
+        if not self._incremental:
+            return super().save_finished(req_id)
+        sid = str(req_id.req_id if isinstance(req_id, SaveOperationId) else req_id)
+        operation = (
+            req_id
+            if isinstance(req_id, SaveOperationId)
+            else self._save_inflight.get(sid)
+        )
+        super().save_finished(req_id)
+        if operation is not None and self._incr_claims.get(operation) is not None:
+            # This terminal does not say whether the put succeeded: the chunks
+            # become unknown, not STORED (a later put of a held key moves
+            # nothing).
+            self._incr_write_done(operation, False)
+            self._incr_settle_claim(operation)
 
     def abandon_save(self, req_id) -> None:
         sid = str(req_id.req_id if isinstance(req_id, SaveOperationId) else req_id)
@@ -279,6 +313,37 @@ class StoreIncrementalMixin:
         super().abandon_save(req_id)
         if self._incremental and operation is not None:
             self._incr_write_done(operation, False)
+            self._incr_settle_claim(operation)
+
+    def _incr_reclaim_claim(self, operation) -> None:
+        """A pre-write that never reported within the abandon window: its
+        workers stopped reading at their source read deadline, so its blocks
+        and its in-flight slot go back, as `reclaim_stale_leases` does."""
+        claim = self._incr_claims.get(operation)
+        if claim is None:
+            return
+        sid = str(operation.req_id)
+        if self._save_inflight.get(sid) == operation:
+            del self._save_inflight[sid]
+            self._cancel_save_statistics(operation)
+        entry = self._save_tracker.get(sid)
+        if entry is not None and entry[0] is claim[0]:
+            del self._save_tracker[sid]
+            self._forget_save_retries(sid, claim[0])
+        self.incremental_stats["claims_reclaimed"] += 1
+        self._incr_settle_claim(operation)
+
+    def _incr_settle_claim(self, operation) -> None:
+        """Give back the blocks a pre-write reacquired, once its save is no
+        longer in flight (no early release: nothing else ever frees them)."""
+        claim = self._incr_claims.get(operation)
+        if claim is None:
+            return
+        if self._save_inflight.get(str(operation.req_id)) == operation:
+            return  # still in flight (a failure that waits for quiescence)
+        del self._incr_claims[operation]
+        self._pending_source_safe_releases.append(frozenset(claim[1]))
+        self.incremental_stats["claims_released"] += 1
 
     # -- deferred records ----------------------------------------------------
     def _incr_defer(self, sid: str, seq) -> None:
@@ -412,12 +477,16 @@ class StoreIncrementalMixin:
         """Blocks the promoted pieces pin: an estimate until the late save
         claims them, then what its lease still holds."""
         pinned = 0
+        claimed: dict[int, int] = {}
+        for owner, blocks in self._incr_claims.values():
+            claimed[id(owner)] = claimed.get(id(owner), 0) + len(blocks)
         for sid, (seq, estimate) in list(self._incr_pins.items()):
             lease = self._save_lease_blocks.get(id(seq))
+            held = len(lease) if lease else claimed.get(id(seq), 0)
             entry = self._save_tracker.get(sid)
             tracked = entry is not None and entry[0] is seq
-            if lease:
-                pinned += len(lease)
+            if held:
+                pinned += held
             elif tracked and sid not in self._save_inflight:
                 pinned += estimate  # promoted, not emitted yet
             elif not tracked:
@@ -433,6 +502,10 @@ class StoreIncrementalMixin:
 
     def _late_save_source(self, seq, saved, aligned):
         source = super()._late_save_source(seq, saved, aligned)
+        if self._incremental and source is not None and not self._early_release:
+            # Without early release the base leases nothing: the reacquired
+            # blocks are this save's until its terminal (`_incr_settle_claim`).
+            self._incr_claim = (seq, source[2])
         if self._incremental and (source is None or source[0] < aligned):
             # Truncated: past the evicted block the Store would hold chunks no
             # lookup reaches, so the rest of the record goes too.
@@ -565,6 +638,7 @@ class StoreIncrementalMixin:
             for operation, (_digests, at) in list(self._incr_writes.items()):
                 if now - at > timeout:
                     self._incr_write_done(operation, False)
+                    self._incr_reclaim_claim(operation)
         if self._incr_records:
             kv = self._block_manager.kv
             coldest = getattr(kv, "coldest_cached_ids", None)
