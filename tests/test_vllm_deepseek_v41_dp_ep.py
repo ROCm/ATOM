@@ -14,10 +14,16 @@ import pytest
 
 
 def _stub_vllm_modules(monkeypatch):
+    class _StubMeta(type):
+        def __getattr__(cls, attr):
+            if attr.startswith("__") and attr.endswith("__"):
+                raise AttributeError(attr)
+            return attr
+
     def _stub_getattr(attr):
         if attr.startswith("__") and attr.endswith("__"):
             raise AttributeError(attr)
-        return type(attr, (), {})
+        return _StubMeta(attr, (), {})
 
     class _VllmStubLoader(importlib.abc.Loader):
         def create_module(self, spec):
