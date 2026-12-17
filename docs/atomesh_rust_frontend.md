@@ -256,9 +256,10 @@ every endpoint, GSM8K, and a concurrency sweep.
   answer re-enters reasoning; a thinking-off reply over 64 KiB keeps
   `<|close|>response<|sep|>` in its content.
 * `/health` is the router's liveness, not the engine's (P1).
-* A chat's stop strings go to the engine, which matches their ids on the
-  whole output, reasoning included; the OpenAI server's
-  `/v1/chat/completions` matches them on the answer's text and cuts it there.
+* A chat's stop strings end the output where their ids match, in the
+  reasoning too, and stay in the text; the OpenAI server's chat matches them
+  on the answer's text before its first tool call, and cuts them off (a stop
+  holding a special token still goes to the engine).
 
 ## Moving to B
 
