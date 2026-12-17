@@ -14,8 +14,10 @@
 # Recipe matches the native smoke: Qwen3-30B-A3B-Base, 2048 prompt + 4096
 # response, 8 prompts x n=16 (gen 24), lr 1e-6 no warmup, wd 0.1, clip_grad
 # 1.0, clip 0.2/0.28/10, token-mean, overlong buffer 512/1.0, filter_groups
-# acc/10, token-level TIS C=2.0, temperature/top_p/top_k 1.0/1.0/-1, ATOM at
-# 0.30 of each GPU with sleep mode off, 3 steps, seed 10086.
+# acc/10, token-level TIS C=2.0, temperature/top_p/top_k 1.0/1.0/-1, sleep
+# mode off, 3 steps, seed 10086. ATOM runs at 0.40 instead of vLLM's 0.30:
+# ATOM's budget also covers non-torch memory and a safety margin, and 0.30
+# leaves no KV cache next to the 57 GB of TP=1 BF16 weights.
 # Run with ATOMRL_FP32_MOE_ROUTER=0 to keep the router matmul in BF16.
 
 defaults:
@@ -62,7 +64,7 @@ actor_rollout_ref:
     mode: async
     n: 16
     log_prob_micro_batch_size_per_gpu: 1
-    gpu_memory_utilization: 0.30
+    gpu_memory_utilization: 0.40
     free_cache_engine: false
     tensor_model_parallel_size: 1
     dtype: bfloat16

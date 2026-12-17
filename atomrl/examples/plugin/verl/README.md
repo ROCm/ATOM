@@ -30,7 +30,9 @@ On `import verl`, verl discovers the AtomRL entry point and runs
 
 The DAPO smoke uses verl's `dapo` reward manager with a 512-token overlong
 buffer, `filter_groups` on `acc`, and token-level rollout correction (TIS 2.0).
-ATOM stays resident at 0.30 memory utilization; `free_cache_engine` is off.
+ATOM stays resident at 0.40 memory utilization (the native recipe's vLLM uses
+0.30, but ATOM's budget also covers non-torch memory, and 0.30 leaves no KV
+cache next to the TP=1 weights); `free_cache_engine` is off.
 
 ## Run
 

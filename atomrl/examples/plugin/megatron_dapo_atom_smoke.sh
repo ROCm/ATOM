@@ -8,7 +8,7 @@
 #   actor        --custom-megatron-init-path / --custom-model-provider-path
 #                build the AtomRL/Lumen Megatron model
 #   rollout      ATOMRL_PLUGIN_ROLLOUT=atom: the init hook starts one ATOM
-#                engine per trainer GPU (colocated, 0.30 of its memory) and
+#                engine per trainer GPU (colocated, 0.40 of its memory) and
 #                --rollout-function-path generates with it; the host starts no
 #                SGLang/vLLM engine of its own
 #   weight sync  the host's Megatron-to-HF export, then an ATOM reload
@@ -51,7 +51,9 @@ export ATOMRL_PLUGIN_ROLLOUT=atom
 export ATOMRL_PLUGIN_WEIGHT_DIR="${WEIGHT_DIR}"
 export ATOMRL_PLUGIN_ATOM_TP="${ATOMRL_PLUGIN_ATOM_TP:-1}"
 export ATOMRL_PLUGIN_ATOM_MAX_NUM_SEQS="${ATOMRL_PLUGIN_ATOM_MAX_NUM_SEQS:-256}"
-export ATOMRL_PLUGIN_ATOM_GPU_MEMORY_UTILIZATION="${ATOMRL_PLUGIN_ATOM_GPU_MEMORY_UTILIZATION:-0.30}"
+# vLLM's 0.30 in the native recipe leaves ATOM no KV cache: ATOM's budget also
+# covers non-torch memory next to the 57 GB of TP=1 BF16 weights.
+export ATOMRL_PLUGIN_ATOM_GPU_MEMORY_UTILIZATION="${ATOMRL_PLUGIN_ATOM_GPU_MEMORY_UTILIZATION:-0.40}"
 export ATOMRL_PLUGIN_OVERLONG_BUFFER_LEN=512
 export ATOMRL_PLUGIN_OVERLONG_PENALTY=1.0
 export ATOMRL_PLUGIN_MAX_SAMPLING_ROUNDS=10
