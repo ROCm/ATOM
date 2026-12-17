@@ -257,17 +257,22 @@ def test_a_captured_graph_follows_the_record_flag(monkeypatch):
     monkeypatch.setattr(eplb, "_replica_spread", lambda gathered=False: (EP, rank))
     monkeypatch.setattr(forward_context, "pass_scheduled_tokens_gpu", lambda _r: None)
     route = fused_route.FusedRoute(layer, bias, SCALE)
-    route(logits)  # compile outside the capture
+    w_ref, ids_ref = (t.clone() for t in route(logits))  # compile outside
     torch.cuda.synchronize()
     tables.load.zero_()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        route(logits)
+        w, ids = route(logits)
     counts = []
     for value in (1, 0, 1):
         on.fill_(value)
+        w.zero_()
+        ids.fill_(-2)
         graph.replay()
         torch.cuda.synchronize()
         counts.append(int(tables.load.sum()))
+        # The routes do not depend on the flag.
+        assert torch.equal(ids, ids_ref)
+        assert torch.equal(w.view(torch.int32), w_ref.view(torch.int32))
     per_pass = rows * TOP_K
     assert counts == [per_pass, per_pass, 2 * per_pass]
