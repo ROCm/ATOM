@@ -1,5 +1,7 @@
 # SDPA route
 
+> 中文版：[sdpa_route_cn.md](sdpa_route_cn.md)
+
 Which kernels a `F.scaled_dot_product_attention` call runs on under Lumen is set
 either by the `sdpa_route` switch or by the older switches that predate it. A run
 uses one system or the other.
