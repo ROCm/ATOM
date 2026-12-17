@@ -298,7 +298,8 @@ pub async fn create_test_context(config: RouterConfig) -> (Arc<AppContext>, Prep
         worker_registry.clone(),
         policy_registry.clone(),
         client.clone(),
-        config.worker_startup_check_interval_secs,
+        config.backend,
+        config.load_sample_interval_secs(),
     )));
 
     // Create empty OnceLock for worker job queue, workflow engines, and mcp manager
@@ -382,7 +383,8 @@ pub async fn create_test_context_with_parsers(
         worker_registry.clone(),
         policy_registry.clone(),
         client.clone(),
-        config.worker_startup_check_interval_secs,
+        config.backend,
+        config.load_sample_interval_secs(),
     )));
 
     // Create empty OnceLock for worker job queue, workflow engines, and mcp manager

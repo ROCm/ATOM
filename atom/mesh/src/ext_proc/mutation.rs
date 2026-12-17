@@ -40,6 +40,7 @@ impl Mutation {
         endpoint: &str,
         request_id: &str,
         api_key: Option<&str>,
+        dp_rank: Option<&http::HeaderValue>,
         execution_id: Option<&str>,
         path: &str,
     ) -> Result<pb::ProcessingResponse, super::error::ProcessingError> {
@@ -59,6 +60,8 @@ impl Mutation {
                 && !matches!(*name, "host" | "content-type" | "content-encoding" | "x-forwarded-proto" | "te" | "trailer")
                 && *name != Self::DESTINATION
                 && *name != super::executor::PdExecutor::HEADER
+                // Set below when the selected worker is sent its rank there.
+                && !(dp_rank.is_some() && *name == crate::routers::ingress::DP_RANK_HEADER.as_str())
             })
             .map(str::to_owned)
             .collect();
@@ -78,6 +81,14 @@ impl Mutation {
                     headers.remove_headers.push(name.into());
                 }
             }
+        }
+        // A client's rank header is not forwarded; the selected worker's rank replaces
+        // it for a backend that takes the rank in the header.
+        if let Some(rank) = dp_rank {
+            let name = crate::routers::ingress::DP_RANK_HEADER;
+            headers
+                .set_headers
+                .extend(Self::headers([(name.as_str(), rank.as_bytes())]).set_headers);
         }
         // A Trailer declaration must not advertise fields that will be removed.
         if original.contains_key("trailer") {
@@ -252,6 +263,7 @@ mod tests {
                 "127.0.0.1:8080",
                 "correlation",
                 None,
+                None,
                 execution,
                 "/v1/chat/completions",
             )
@@ -277,6 +289,42 @@ mod tests {
                 execution_header.map(|h| h.raw_value.as_slice()),
                 execution.map(str::as_bytes)
             );
+        }
+    }
+
+    #[test]
+    fn a_selected_rank_replaces_the_clients_rank_header() {
+        let name = crate::routers::ingress::DP_RANK_HEADER;
+        let original = http::HeaderMap::from_iter([(name.clone(), "7".parse().unwrap())]);
+        for rank in [None, Some(http::HeaderValue::from(1u64))] {
+            let response = Mutation::request_headers(
+                &original,
+                "127.0.0.1:8080",
+                "correlation",
+                None,
+                rank.as_ref(),
+                None,
+                "/v1/chat/completions",
+            )
+            .unwrap();
+            let Some(pb::processing_response::Response::RequestHeaders(response)) =
+                response.response
+            else {
+                panic!("expected request headers");
+            };
+            let mutation = response.response.unwrap().header_mutation.unwrap();
+            let set = mutation
+                .set_headers
+                .iter()
+                .filter_map(|h| h.header.as_ref())
+                .find(|h| h.key == name.as_str())
+                .map(|h| h.raw_value.as_slice());
+            let removed = mutation.remove_headers.iter().any(|n| n == name.as_str());
+            match rank {
+                // No rank to send: the client's header is dropped like any other.
+                None => assert_eq!((set, removed), (None, true)),
+                Some(_) => assert_eq!((set, removed), (Some(&b"1"[..]), false)),
+            }
         }
     }
 }

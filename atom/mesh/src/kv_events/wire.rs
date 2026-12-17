@@ -1,4 +1,4 @@
-//! ATOM's KV event payloads (ROCm/ATOM#3275), encoded as vLLM encodes its own: a batch
+//! KV event payloads as vLLM encodes them, and ATOM after it (ROCm/ATOM#3275): a batch
 //! is the msgpack array `[ts, events, data_parallel_rank]`, each event a map tagged by
 //! `type`, and fields not read here are ignored. Only the device tier of the
 //! full-attention group 0 is followed, and of the `CPU` tier the blocks removed: those an
@@ -133,7 +133,8 @@ fn on_device(fields: &Fields) -> Result<(), DropReason> {
     }
 }
 
-/// ATOM leaves both fields out for the full-attention group 0.
+/// ATOM leaves both fields out for the full-attention group 0; vLLM names the kind of
+/// its spec, and these are its `FullAttentionSpec` subclasses.
 fn full_attention(fields: &Fields) -> Result<(), DropReason> {
     let group = match fields.get("group_idx") {
         None => 0,
@@ -144,7 +145,7 @@ fn full_attention(fields: &Fields) -> Result<(), DropReason> {
         Some(kind) => Some(kind.as_str().ok_or(DropReason::Decode)?),
     };
     match (group, kind) {
-        (0, None | Some("full_attention")) => Ok(()),
+        (0, None | Some("full_attention" | "mla_attention" | "sink_full_attention")) => Ok(()),
         _ => Err(DropReason::Group),
     }
 }
@@ -159,7 +160,15 @@ fn hashes(fields: &Fields) -> Result<Vec<EngineHash>, DropReason> {
 }
 
 /// ATOM's xxh64 hashes are u64; negative ones, as vLLM's can be, are bit-cast.
+/// vLLM with `VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0` sends a hash as its bytes, whose
+/// integer form is their last 8 bytes, big-endian.
 fn engine_hash(value: &Value) -> Option<EngineHash> {
+    if let Value::Binary(bytes) = value {
+        let low = bytes.rchunks(8).next()?;
+        return Some(EngineHash(
+            low.iter().fold(0, |n, &b| (n << 8) | u64::from(b)),
+        ));
+    }
     let Value::Integer(n) = value else {
         return None;
     };
