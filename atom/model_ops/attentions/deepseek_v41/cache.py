@@ -514,6 +514,7 @@ class PagedAttentionCache:
         finals=None,
         start_histories=None,
         lean=False,
+        replay_layout=None,
     ):
         """`floors`, `cached_until`, `finals`, `start_histories`: per request,
         on the host, `BatchStep`'s `request_*` and `start_histories`; None for
@@ -583,6 +584,8 @@ class PagedAttentionCache:
             np.ones(count, np.bool_) if finals is None else np.asarray(finals)
         )
         step.start_histories = start_histories
+        if replay_layout is not None:
+            step.swa_replay_start, step.swa_cached_until = replay_layout
         self._reserve_prefill_window(step)
         # Per-forward and layer-invariant, so built here rather than by the
         # first layer to want one, exactly as V4 builds its own three. Triton,
@@ -598,7 +601,10 @@ class PagedAttentionCache:
             return step
         self._reserve_indptrs(step.running_tokens)
         # Before the indptrs, which count each row's window from its floor.
-        self.publish_replay_layout(step, count if running_bs is None else running_bs)
+        if replay_layout is None:
+            self.publish_replay_layout(
+                step, count if running_bs is None else running_bs
+            )
         return step
 
     def publish_replay_layout(self, step, running_bs, floors=None):
