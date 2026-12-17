@@ -1990,13 +1990,15 @@ class KimiKDAAttention(nn.Module):
         hd = self.head_dim
         fused_in = self.in_proj(hidden_states, x_scale=hidden_states_scale)
         # No .contiguous() needed: mixed_qkv is a column slice (feature stride 1,
-        # row stride N_fused). Both causal-conv consumers read the token stride
-        # from the tensor itself — causal_conv1d_fn uses x.stride(1) after
-        # transpose (channel-last: stride(0)==1), and causal_conv1d_update only
-        # requires x.stride(1)==1 (feature-contiguous, which the slice preserves).
+        # row stride N_fused). Every causal-conv consumer reads the token stride
+        # from the tensor itself — causal_conv1d_fn and aiter's tile conv (off
+        # main's route) use x.stride(1) after transpose (channel-last:
+        # stride(0)==1), and causal_conv1d_update only requires x.stride(1)==1
+        # (feature-contiguous, which the slice preserves).
         mixed_qkv = fused_in[..., : 3 * lp]
         out_gate = fused_in[..., 3 * lp : 4 * lp]
-        # beta is widened to fp32 inside _run_kda (see the note there): the KDA
+        # beta is widened to fp32 where the recurrence is called (_run_kda on
+        # main's route, _chunk_kda and run_checkpoint_split off it): the KDA
         # delta-rule write strength must stay fp32 for accuracy.
         beta = fused_in[..., 4 * lp : 4 * lp + nlh].unsqueeze(0)
         # f_a feeds a second GEMM (f_b_proj) and is a column slice of the fused
