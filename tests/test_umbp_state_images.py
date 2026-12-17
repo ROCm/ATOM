@@ -19,6 +19,7 @@ On a Python model of the UMBP L1 service with a write-through store.
 
 from __future__ import annotations
 
+import logging
 import time
 from types import SimpleNamespace
 
@@ -297,9 +298,83 @@ class TestImageLeg:
         cache(other, [7001, 7002])
         ask = _Ask([(5, 0xB2, far), (4, 0xC3, far), (2, 0xA1, keys)])
         assert pool.fetch_async("req", [7001, 7002, 7003], toks, image=ask)
+        # 0xB2 and 0xC3 lie past the two blocks other pools hold: not probed,
+        # so not stale, and reported as the copy is on its way: it does not
+        # bring them.
+        assert ask.lost_ == [(0xB2, "unchosen"), (0xC3, "unchosen")]
         _wait(pool, "req")
-        # 0xB2 and 0xC3 lie past the two blocks other pools hold: not probed.
-        assert [h for h, _ in ask.got] == [0xA1] and ask.lost_ == []
+        assert [h for h, _ in ask.got] == [0xA1]
+
+    def test_a_candidate_the_copy_does_not_bring_is_reported_at_once(self):
+        """The pool brings one candidate at most: every other one is
+        reported as the ask is made, so a request waiting for it does not
+        wait for a copy that will not bring it."""
+        model = StoreL1()
+        pool, keys, _ = _spilled(model)
+        more = [2001, 2002, 2003]
+        ids = pool.reserve_units(3, "store")
+        assert pool.spill_units(ids, "store", more)
+        settle(pool)
+        for _ in range(16):
+            pool.allocate(pool.pop())
+        for block_id in range(16):
+            pool.free(block_id)
+        ask = _Ask([(0, 0xA1, keys), (0, 0xB2, more)])
+        assert pool.fetch_async("req", [], lambda i: None, image=ask)
+        assert ask.lost_ == [(0xB2, "unchosen")] and ask.got == []
+        _wait(pool, "req")
+        assert [h for h, _ in ask.got] == [0xA1]
+        # An ask that fails brings none of them.
+        model.fail_probe = True
+        ask = _Ask([(1, 0xB2, more)], owner="again")
+        assert not pool.fetch_async("again", [5001], toks, image=ask)
+        assert ask.lost_ == [(0xB2, "unchosen")] and pool.probe_failures == 1
+
+    @pytest.mark.parametrize(
+        "stop, why",
+        [(1, "untried"), (3, "failed"), ("raise", "untried")],
+        ids=["in_the_kv", "at_the_units", "raised"],
+    )
+    def test_only_a_copy_that_reached_the_units_failed_the_image(self, stop, why):
+        """A copy stops at the first key it cannot bring, and the image's
+        units follow the KV: stopped in the KV (or raising, with no word of
+        where), it never tried them, so the image is `untried`, not `failed`
+        (which takes it out of the catalogue)."""
+        model = StoreL1()
+        pool, keys = self._evicted(model)
+        other = make_pool(model, "other", 16)
+        chain = [5001, 5002, 5003]
+        cache(other, chain)
+        ask = _Ask([(3, 0xA1, keys)])
+        if stop == "raise":
+            model.fail_fetch_into = True
+        else:
+            model.fetch_keeps = stop
+        assert pool.fetch_async("req", chain, toks, image=ask)
+        _wait(pool, "req")
+        assert ask.got == [] and ask.lost_ == [(0xA1, why)]
+        assert pool._raw_unit_owner == {} and pool.image_units_fetched == 0
+        group = model.pools["p"]["group"]
+        assert all((group, _key(k)) in model.stored for k in keys)
+        _held_as_seen(pool)
+
+    def test_the_units_a_copy_brings_are_counted_apart_from_its_kv(self, caplog):
+        model = StoreL1()
+        pool, keys = self._evicted(model)
+        other = make_pool(model, "other", 16)
+        chain = [5001, 5002, 5003]
+        cache(other, chain)
+        ask = _Ask([(3, 0xA1, keys)])
+        assert pool.fetch_async("req", chain, toks, image=ask)
+        # Blocks the copy takes, and of them the image's units.
+        assert pool.fetch_size("req") == 6 and pool.fetch_image_units("req") == 3
+        with caplog.at_level(logging.INFO, logger="atom"):
+            _wait(pool, "req")
+        assert len(ask.got) == 1
+        assert pool.blocks_fetched == 3 and pool.bytes_fetched == 3 * UNIT
+        assert pool.image_units_fetched == 3 and pool.image_bytes_fetched == 3 * UNIT
+        assert pool.eviction_stats()["blocks_fetched"] == 3
+        assert "fetched 3 of 3 blocks and 3 image units from peer pools" in caplog.text
 
     def test_a_short_image_is_dropped_before_any_unit_is_granted(self):
         model = StoreL1()
@@ -397,6 +472,24 @@ class TestImageLegOffThread:
         jobs.run()
         _wait(pool, "req")
         assert [h for h, _ in ask.got] == [0xA1]
+
+    def test_what_the_answer_does_not_bring_is_reported_at_its_commit(self, pool):
+        pool, keys, jobs = pool
+        far = [1201, 1202, 1203]  # never stored anywhere
+        ask = _Ask([(0, 0xA1, keys), (0, 0xC3, far)])
+        assert pool.fetch_async("req", [], lambda i: None, image=ask)
+        # Out: either may come, and at most the larger image's units.
+        assert ask.lost_ == [] and pool.fetch_image_units("req") == 3
+        jobs.run()
+        pool.poll_fetches()
+        assert ask.lost_ == [(0xC3, "unchosen")]
+        assert pool.fetch_size("req") == 3 and pool.fetch_image_units("req") == 3
+        _wait(pool, "req")
+        assert [h for h, _ in ask.got] == [0xA1]
+        # Kept for the copy budget until its request is admitted or gone.
+        assert pool.fetch_size("req") == 3 and pool.fetch_image_units("req") == 3
+        pool.release_landed("req")
+        assert pool.fetch_size("req") == 0 and pool.fetch_image_units("req") == 0
 
     def test_a_unit_taken_here_while_the_grant_was_out_drops_the_image(self, pool):
         pool, keys, jobs = pool
@@ -624,6 +717,75 @@ def _evict_images(bm):
         assert store.ensure_free_units(bm.kv.num_free + 1)
 
 
+def _spend_pool(bm, holding=None):
+    """Spend every free block of `bm`'s pool, so what it cached is in the
+    store alone; but `holding`'s prompt, held by a request meanwhile."""
+    holder = None
+    if holding is not None:
+        holder = Sequence(holding, BLOCK)
+        bm.copies_suppressed = True
+        bm.allocate(holder, bm.can_allocate(holder))
+        bm.copies_suppressed = False
+    taken = []
+    while bm.kv.num_free:
+        taken.append(bm.kv.pop())
+        bm.kv.allocate(taken[-1])
+    for block_id in taken:
+        bm.kv.free(block_id)
+    if holder is not None:
+        bm.deallocate(holder)
+    bm.kv.flush()  # as the pass that freed them ends
+
+
+def _passes(bm, seqs, jobs=None):
+    """Scheduling passes until none of `seqs` is held back for a copy: each
+    commits the asks answered off this thread (`jobs`, ATOM_POOL_ASK_ASYNC),
+    indexes what landed and asks `shared_prefix_pending` for every one, as
+    Phase 2 does."""
+    deadline = time.monotonic() + 10
+    while True:
+        while jobs is not None and jobs.jobs:
+            jobs.run()
+        bm.kv.poll_fetches()
+        pending = [seq for seq in seqs if bm.shared_prefix_pending(seq)]
+        bm.kv.flush()  # as the pass ends
+        if not pending:
+            return
+        assert time.monotonic() < deadline, "a copy never landed"
+        time.sleep(0.001)
+
+
+def _two_images_in_the_store(bm):
+    """One session's prompt-end images at 20 and 36 tokens, spilled and then
+    spent from the pool: in the store alone, the session's KV still here."""
+    short = _turn(bm, TOKENS[:24])[4]
+    long_ = _turn(bm, TOKENS[:40])[8]
+    _evict_images(bm)
+    _spend_pool(bm, holding=TOKENS[:40])
+    images = bm.state_images
+    for h in (short, long_):
+        assert images.catalogue.could_serve(h)
+        assert bm.kv.image_unit_slots(images.unit_hashes(h)) == [None] * 3
+    return short, long_
+
+
+def _first_image_copy_stops_after(bm, image: int, n: int) -> None:
+    """The first copy that carries image `image`'s units lands its first `n`
+    keys only, as one that cannot bring the next stops there."""
+    client = bm.kv.umbp._client
+    fetch = client.fetch
+    units = {_key(k) for k in bm.state_images.unit_hashes(image)}
+    stopped = []
+
+    def fetch_stopping_once(pool_id, keys, dst_slots=(), probe_only=False):
+        if dst_slots and not stopped and units & set(keys):
+            stopped.append(pool_id)
+            keys, dst_slots = list(keys)[:n], list(dst_slots)[:n]
+        return fetch(pool_id, keys, dst_slots, probe_only)
+
+    client.fetch = fetch_stopping_once
+
+
 def test_an_image_leaving_hbm_stays_in_the_pool_and_is_claimed_back(pools):
     p = _p()
     images = p.state_images
@@ -773,6 +935,170 @@ def test_a_second_request_waits_for_the_image_the_first_brings_in(pools):
     assert not p.shared_prefix_pending(second)
     assert p.can_allocate(second) == 9
     del chain
+
+
+@pytest.mark.parametrize("ask_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("behind", [False, True], ids=["alone", "behind_another"])
+def test_a_request_behind_another_ask_gets_the_image_it_gets_alone(
+    pools, monkeypatch, ask_async, behind
+):
+    """Two images of one session, at 20 and 36 tokens, are in the store
+    alone. A request sharing both asks first, and its copy brings the longer
+    one; a request sharing only the shorter one asks in the same tick and
+    resumes on it as it does alone. The first ask does not keep the image it
+    leaves behind (its copy reports it unchosen), and a request that waited
+    for it while that ask was out (ATOM_POOL_ASK_ASYNC) asks for it itself
+    once the answer is in."""
+    if ask_async:
+        monkeypatch.setenv("ATOM_POOL_ASK_ASYNC", "1")
+    # The prompt-end anchors alone, no demand rung beside them.
+    p = _p(state_checkpoint_demand=False)
+    _two_images_in_the_store(p)
+    jobs = _Jobs() if ask_async else None
+    if jobs is not None:
+        p.kv.umbp._ask_executor = jobs
+    first = _seq(TOKENS[:40] + [7] * 8)
+    second = _seq(TOKENS[:24] + [9] * 8)
+    waiting = [first, second] if behind else [second]
+    for seq in waiting:
+        assert p.shared_prefix_pending(seq)
+    if behind and ask_async:
+        assert p.state_images.waits(second)  # for `first`'s answer
+    _passes(p, waiting, jobs)
+    if behind:
+        assert p.can_allocate(first) == 9
+    assert p.can_allocate(second) == 5
+    fates = p.state_checkpoint_fates()
+    assert fates["image_fetches"] == len(waiting)
+    assert fates["image_reasks"] == int(behind and ask_async)
+
+
+@pytest.mark.parametrize("dropped", ["abandoned", "untried"])
+def test_a_request_waiting_for_an_image_another_copy_dropped_asks_itself(
+    pools, monkeypatch, dropped
+):
+    """The copy a request waits for drops the image it chose, which is still
+    in the store: its asker went away while the ask was out (`abandoned`,
+    ATOM_POOL_ASK_ASYNC), or the copy stopped in the KV ahead of the image's
+    units (`untried`). The waiting request asks for the image itself once
+    that copy, and its own, is over."""
+    if dropped == "abandoned":
+        monkeypatch.setenv("ATOM_POOL_ASK_ASYNC", "1")
+    # Room for both requests' first copies.
+    p = _p(num_blocks=48, state_checkpoint_demand=False)
+    image = _turn(p, TOKENS[:40])[8]
+    _evict_images(p)
+    if dropped == "abandoned":
+        _spend_pool(p, holding=TOKENS[:40])
+    else:
+        _spend_pool(p)  # the KV in the store alone too
+        _first_image_copy_stops_after(p, image, 2)
+    jobs = _Jobs()
+    p.kv.umbp._ask_executor = jobs
+    first, second = _seq(TOKENS[:40] + [7] * 8), _seq(TOKENS[:40] + [8] * 8)
+    assert p.shared_prefix_pending(first)
+    assert p.shared_prefix_pending(second)
+    assert p.state_images.waits(second)  # for the image `first` asked for
+    # Its own copy meanwhile: the KV up to that image, if not held here.
+    assert p.shared_copy_blocks(second) == (0 if dropped == "abandoned" else 9)
+    waiting = [first, second]
+    if dropped == "abandoned":
+        p.deallocate(first)  # aborted while its ask is out
+        waiting = [second]
+        # The pass that takes the answer in: no copy, the grant handed back.
+        # (An ask made before that pass ends could be granted those blocks,
+        # changed here meanwhile, and drop its own image leg: `touched`.)
+        jobs.run()
+        p.kv.poll_fetches()
+        p.kv.flush()
+    _passes(p, waiting, jobs)
+    images = p.state_images
+    assert images.catalogue.could_serve(image)
+    assert images.reasks == 1
+    assert p.can_allocate(second) == 9
+    fates = p.state_checkpoint_fates()
+    assert fates["image_fetches"] == 1
+    assert fates["image_fetches_untried"] == int(dropped == "untried")
+    assert fates["image_fetches_failed"] == 0
+    assert fates["state_offload_loads_failed"] == 0
+
+
+def test_a_second_ask_counts_the_first_copy_as_copied(pools):
+    """A request asking again for an image counts what its first copy
+    brought as copied, as the first ask did (`_pool_rebuild`): when the image
+    turns out gone, its hit rebuilds on those blocks as without the second
+    ask."""
+    # Room for both requests' first copies.
+    p = _p(num_blocks=48, state_checkpoint_demand=False)
+    image = _turn(p, TOKENS[:40])[8]
+    _evict_images(p)
+    _spend_pool(p)  # the KV and the image in the store alone
+    _first_image_copy_stops_after(p, image, 2)
+    first, second = _seq(TOKENS[:40] + [7] * 8), _seq(TOKENS[:40] + [8] * 8)
+    assert p.shared_prefix_pending(first)
+    assert p.shared_prefix_pending(second)  # its KV, and `first`'s image
+    assert p.shared_copy_blocks(second) == 9
+    model, pool_id = p.kv.umbp._client, p.kv.umbp.pool_id
+    model.drop(pool_id, _key(p.state_images.unit_hashes(image)[2]))
+    _passes(p, [first, second])
+    fates = p.state_checkpoint_fates()
+    assert fates["image_reasks"] == 1 and fates["image_verify_misses"] == 1
+    # Its own copy brought the nine blocks: rebuilt past the ring's rung.
+    assert p.can_allocate(second) == 8
+
+
+def test_a_copy_stopped_in_its_kv_keeps_the_image_for_the_next_ask(pools):
+    """A copy stops at the first key it cannot bring, and an image's units
+    come after its KV: one that stopped in the KV never tried them. The image
+    stays in the catalogue, counted apart from a failed fetch, and the next
+    request over the prefix brings it."""
+    p = _p(state_checkpoint_demand=False)
+    image = _turn(p, TOKENS[:40])[8]
+    _evict_images(p)
+    _spend_pool(p)  # the KV and the image in the store alone
+    model = p.kv.umbp._client
+    model.fetch_keeps = 2
+    first = _seq(TOKENS[:40] + [7] * 8)
+    assert _admit(p, first) == 2  # rebuilt on what came
+    p.deallocate(first)
+    model.fetch_keeps = None
+    images = p.state_images
+    assert images.catalogue.could_serve(image)
+    group = model.pools[p.kv.umbp.pool_id]["group"]
+    assert all((group, _key(k)) in model.stored for k in images.unit_hashes(image))
+    fates = p.state_checkpoint_fates()
+    assert fates["image_fetches_untried"] == 1 and fates["image_fetches"] == 0
+    assert fates["image_fetches_failed"] == 0
+    assert fates["state_offload_loads_failed"] == 0
+    assert fates["state_offload_loads_attempted"] == 1
+    assert _admit(p, _seq(TOKENS[:40] + [8] * 8)) == 9
+    assert p.state_checkpoint_fates()["image_fetches"] == 1
+
+
+@pytest.mark.parametrize("ask_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("kv_here", [True, False], ids=["kv_here", "kv_copied"])
+def test_an_image_s_units_count_as_no_kv_copied(pools, monkeypatch, ask_async, kv_here):
+    """An image's units ride the prefix's copy, but they are no KV:
+    `pool_copy_blocks_unclaimed` (the KV a copy brought for nothing) and the
+    pool's `blocks_fetched` / `bytes_fetched` leave them out, and the pool
+    counts them on their own; the copy budget still counts the blocks they
+    take."""
+    if ask_async:
+        monkeypatch.setenv("ATOM_POOL_ASK_ASYNC", "1")
+    p = _p(state_checkpoint_demand=False)
+    _turn(p, TOKENS[:40])
+    _evict_images(p)
+    _spend_pool(p, holding=TOKENS[:40] if kv_here else None)
+    pool = p.kv.umbp
+    kv = 0 if kv_here else 9
+    seq = _seq(TOKENS[:40] + [7] * 8)
+    assert p.shared_prefix_pending(seq)
+    _passes(p, [seq])
+    assert p.shared_copy_blocks(seq) == kv + 3
+    assert pool.blocks_fetched == kv and pool.bytes_fetched == kv * UNIT
+    assert pool.image_units_fetched == 3 and pool.image_bytes_fetched == 3 * UNIT
+    assert _admit(p, seq) == 9
+    assert p.checkpoint_funnel()["pool_copy_blocks_unclaimed"] == 0
 
 
 def test_a_held_image_goes_at_deallocation_or_after_its_hold(pools, monkeypatch):

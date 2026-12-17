@@ -27,7 +27,10 @@ machinery: PAGE checkpoints (`PageUnitCheckpointStore`), the state gate,
   into fresh ones. Either way it is adopted as a READY HBM checkpoint and held
   for the request until its admission, and the gate and the restore are
   HBM's. A short, failed or vanished image leaves the catalogue; the request
-  then resumes lower, or on a rebuilt state.
+  then resumes lower, or on a rebuilt state. A copy that stops before an
+  image's units says nothing of the image, which stays. A request that waits
+  for an image another request's copy may bring asks for it itself once that
+  copy is over without it.
 * Only this process finds the images it put there: the keys carry a random
   incarnation, since what an image's bytes mean depends on how this process
   lays its PAGE units out (`state_key_prefixes`' layout id and the stage
@@ -64,8 +67,8 @@ class PoolImageAsk:
     the asked chain's blocks the image's boundary needs. `kv_blocks`: the
     asked chain's blocks worth copying without any of them (to the rebuild
     rung, or to an image already held). `unit_owner`: whose raw units the
-    landed units become. The pool reports each image it brings (`landed`) or
-    not (`lost`).
+    landed units become. The pool reports every candidate once: the image it
+    brings (`landed`), and each one it does not, with why (`lost`).
     """
 
     __slots__ = ("_images", "blocks", "candidates", "kv_blocks", "owner", "seq_id")
@@ -111,6 +114,9 @@ class PoolStateImages:
         self._loading: dict[int, Hashable] = {}
         # Requests waiting for an image another request is bringing in.
         self._waits: WeakKeyDictionary = WeakKeyDictionary()
+        # Requests whose wait ended without that image in HBM: they ask for
+        # it themselves (`asks_again`).
+        self._missed: WeakKeyDictionary = WeakKeyDictionary()
         # request -> (checkpoint id, deadline) of the image held for it.
         self._admission: dict[Hashable, tuple[int, float]] = {}
         self.spills = 0
@@ -120,9 +126,11 @@ class PoolStateImages:
         self.claims = 0
         self.fetches = 0
         self.fetches_failed = 0
+        self.fetches_untried = 0
         self.verify_misses = 0
         self.loads_no_room = 0
         self.pins_expired = 0
+        self.reasks = 0
         coordinator.store.image_sink = self.spill
         coordinator.images = self
         # Raw units the pool's shared part first, where they can stay.
@@ -181,6 +189,7 @@ class PoolStateImages:
         of KV ends and the image ask, if any."""
         self.release_admission(seq.id)  # a new ask lets an earlier hold go
         self._waits.pop(seq, None)
+        self._missed.pop(seq, None)
         candidates, floor = [], max(end, local)
         for b in range(n, rung, -1):
             h = chain[b - 1]
@@ -208,15 +217,33 @@ class PoolStateImages:
         return max(floor, candidates[0][3]), ask
 
     def waits(self, seq) -> bool:
-        """Whether `seq` waits for an image another request is bringing in."""
+        """Whether `seq` waits for an image another request is bringing in.
+        A wait that ends with the image not in HBM (that request's copy did
+        not bring it, or lost it) leaves `seq` to ask for it itself
+        (`asks_again`)."""
         h = self._waits.get(seq)
         if h is None:
             return False
         loader = self._loading.get(h)
         if loader is not None and self.pool.fetch_pending(loader):
             return True
-        self._waits.pop(seq, None)
+        del self._waits[seq]
+        if not self.coordinator.contains(h):
+            self._missed[seq] = h
         return False
+
+    def asks_again(self, seq) -> bool:
+        """Whether `seq` asks other pools again, now for an image it waited
+        for and did not get (`waits`): once its own copy is over too, and
+        unless it holds an image of its own, which lies past that one (its
+        plan stopped at the wait). Once a wait."""
+        if self.waits(seq) or self.pool.fetch_pending(seq.id):
+            return False
+        h = self._missed.pop(seq, None)
+        if h is None or seq.id in self._admission or self.coordinator.contains(h):
+            return False
+        self.reasks += 1
+        return True
 
     # ------------------------------- arrival ------------------------------- #
     def _claim(self, seq_id, h: int, boundary_blocks: int, keys) -> bool:
@@ -251,8 +278,13 @@ class PoolStateImages:
 
     def _lost(self, ask: PoolImageAsk, h: int, why: str) -> None:
         """An image the ask did not bring: `stale` (short where the probe
-        looked) or `failed` (the copy did not land whole) leave the catalogue;
-        `room`, `touched` and `abandoned` say nothing of the image."""
+        looked) or `failed` (the copy reached its units and did not land them
+        all) leave the catalogue; `untried` (the copy ended before its units,
+        stopped in the KV ahead of them or raised) is an attempt with no
+        outcome, as an abandoned load is to the Store's tier; `room`,
+        `touched`, `abandoned` and `unchosen` (another candidate rode the
+        copy, or none did) say nothing of the image. A request waiting for it
+        asks again (`waits`)."""
         if self._loading.get(h) == ask.seq_id:
             del self._loading[h]
         if why == "stale":
@@ -263,6 +295,9 @@ class PoolStateImages:
             self.catalogue.loads_attempted += 1
             self.catalogue.loads_failed += 1
             self.catalogue.forget(h)
+        elif why == "untried":
+            self.fetches_untried += 1
+            self.catalogue.loads_attempted += 1
         elif why == "room":
             self.loads_no_room += 1
 
@@ -299,6 +334,7 @@ class PoolStateImages:
         self.catalogue = StateOffloadIndex()
         self._loading.clear()
         self._waits.clear()
+        self._missed.clear()
 
     def stats(self) -> dict[str, int]:
         """Counters for the `state checkpoints:` line, beside the HBM fates:
@@ -323,8 +359,10 @@ class PoolStateImages:
             image_claims=self.claims,
             image_fetches=self.fetches,
             image_fetches_failed=self.fetches_failed,
+            image_fetches_untried=self.fetches_untried,
             image_verify_misses=self.verify_misses,
             image_loads_no_room=self.loads_no_room,
             image_pins_expired=self.pins_expired,
+            image_reasks=self.reasks,
         )
         return out

@@ -260,6 +260,12 @@ class KVBlockPool(ABC):
         most it may be given."""
         return 0
 
+    def fetch_image_units(self, owner: Hashable) -> int:
+        """Of `fetch_size(owner)`, the blocks given to the units of an image
+        the copy brings along (`fetch_async`'s `image`), which hold no KV;
+        while its ask is still out, the most they may take."""
+        return 0
+
     def ask_pending(self, owner: Hashable) -> bool:
         """Whether `owner`'s ask of other pools is still out
         (ATOM_POOL_ASK_ASYNC): its copy, if any, is not on its way yet."""

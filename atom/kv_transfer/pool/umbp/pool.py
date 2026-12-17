@@ -416,7 +416,8 @@ class UmbpL1Pool(KVBlockPool):
         # out already, so they are not free here until the answer is in.
         self._reserving = 0
         self.asks_abandoned = 0
-        # owner -> blocks its committed ask copied into (`fetch_size`), until
+        # owner -> (blocks its committed ask copied into, of them the units of
+        # the image it brings along) (`fetch_size`, `fetch_image_units`), until
         # `release_landed`.
         self._given: dict = {}
         # The probe and grant time of those asks, on the ask threads.
@@ -443,8 +444,12 @@ class UmbpL1Pool(KVBlockPool):
         self._image_index: dict[int, int] = {}
         self.image_units_spilled = 0
         self.image_units_claimed = 0
-        self.image_units_fetched = 0
         self.image_units_evicted = 0
+        # What copies brought in for images (`fetch_async`'s image leg),
+        # landed whole or not: units, not KV blocks, so not among
+        # `blocks_fetched` and `bytes_fetched`.
+        self.image_units_fetched = 0
+        self.image_bytes_fetched = 0
         # Block 0 as the null page a zero-padded block table reads, when paged
         # state checkpoints reserve it and this part has every block (a share
         # ratio of 1). Held from here on and never granted, so neither a raw
@@ -996,10 +1001,10 @@ class UmbpL1Pool(KVBlockPool):
         KV the leading run reaches and whose missing units some pool or the
         store holds whole (`_choose_image`) rides the copy into fresh units,
         with the units still cached here claimed; the KV copied is then what
-        that image or `image.kv_blocks` asks for, not the whole run. Each
-        candidate found short is reported (`image.lost`), as is the chosen one
-        when there is no room for it; a landed one is handed over as raw units
-        of `image.unit_owner` (`image.landed`).
+        that image or `image.kv_blocks` asks for, not the whole run. Every
+        candidate is reported once: a landed one handed over as raw units of
+        `image.unit_owner` (`image.landed`), any other as lost (`image.lost`),
+        found short, without room, or not chosen (the copy does not bring it).
         """
         self._check_fetch_state()
         if owner in self._fetches or owner in self._asks:
@@ -1020,7 +1025,7 @@ class UmbpL1Pool(KVBlockPool):
         try:
             available = self._probe(keys)
         except RuntimeError as exc:
-            self._unclaim(candidates)
+            self._take_image_leg(image, candidates, None, 0, 0)
             self._note_probe_failure(owner, exc)
             return False
         chosen, stale = self._choose_image(candidates, available)
@@ -1035,7 +1040,7 @@ class UmbpL1Pool(KVBlockPool):
                 units = 0  # no room for the image's units: the KV alone
                 n = self._copy_size(image, None, available, room)[0]
             n = min(n, len(self._stash) - units)
-        leg = self._take_image_leg(image, candidates, chosen, n, units)
+        leg = self._take_image_leg(image, candidates, chosen, n, units, stale)
         if leg is None:
             units = 0
         self._log_ask(owner, len(keys), available, room, n)
@@ -1145,11 +1150,16 @@ class UmbpL1Pool(KVBlockPool):
             return min(max(0, min(image.kv_blocks, available)), room), 0
         return kv, units
 
-    def _take_image_leg(self, image, candidates, chosen, kv_blocks: int, units: int):
+    def _take_image_leg(
+        self, image, candidates, chosen, kv_blocks: int, units: int, reported=()
+    ):
         """The chosen image's leg of a copy of `kv_blocks` KV blocks and
         `units` fresh units, with the pieces claimed for it; None (and the
-        image reported lost) when there is no room for its units. The pieces
-        claimed for the other candidates go back either way."""
+        image reported lost) when there is no room for its units. Every other
+        candidate not reported yet (`reported`, their prefix hashes) is
+        reported unchosen: this copy does not bring it, so a request waiting
+        for it asks for it itself. The pieces claimed for them go back either
+        way."""
         leg = None
         if chosen is not None:
             if units < len(chosen.missing):
@@ -1157,6 +1167,9 @@ class UmbpL1Pool(KVBlockPool):
             else:
                 leg = _ImageLeg(image, chosen, kv_blocks)
                 leg.claimed = dict(chosen.claimed)
+        for candidate in candidates:
+            if candidate is not chosen and candidate.prefix_hash not in reported:
+                image.lost(candidate.prefix_hash, "unchosen")
         self._unclaim(candidates, keep=None if leg is None else chosen)
         return leg
 
@@ -1189,7 +1202,6 @@ class UmbpL1Pool(KVBlockPool):
         for (piece, _), slot in zip(candidate.missing, unit_ids, strict=True):
             self._raw_unit_owner[slot] = (owner, piece)
             pieces[piece] = slot
-        self.image_units_fetched += len(unit_ids)
         leg.ask.landed(candidate.prefix_hash, [pieces[i] for i in range(len(pieces))])
 
     def _note_probe_failure(self, owner: Hashable, exc: Exception) -> None:
@@ -1360,7 +1372,7 @@ class UmbpL1Pool(KVBlockPool):
                 "the local view may have diverged"
             ) from exc
         if probe_error is not None:
-            self._unclaim(ask.candidates)
+            self._take_image_leg(ask.image, ask.candidates, None, 0, 0)
             self._note_probe_failure(owner, probe_error)
             return
         stale = ask.generation != self._clear_generation
@@ -1397,14 +1409,18 @@ class UmbpL1Pool(KVBlockPool):
             self._check_granted(certain, possible, evicted)
         if stale or ask.abandoned:
             dests = []
-        else:
-            self._log_ask(owner, len(ask.keys), available, ask.reserved, len(dests))
         leg = None
         if plan is not None:
             dests, leg = self._commit_image(ask, plan, available, dests)
+        # The units of the image the copy brings, past its KV blocks.
+        units = 0 if leg is None else len(dests) - leg.kv_blocks
+        if not (stale or ask.abandoned):
+            self._log_ask(
+                owner, len(ask.keys), available, ask.reserved, len(dests) - units
+            )
         # Kept for `fetch_size` until its request is admitted or gone
         # (`release_landed`): the copy may land before the budget looks again.
-        self._given[owner] = len(dests)
+        self._given[owner] = (len(dests), units)
         if leg is not None and not dests:
             # Its units were all here and its KV too: nothing to copy.
             self._land_image(leg, [], whole=True)
@@ -1456,23 +1472,27 @@ class UmbpL1Pool(KVBlockPool):
     def _commit_image(
         self, ask: _Ask, plan, available: int, dests: list[int]
     ) -> tuple[list[int], _ImageLeg | None]:
-        """An image ask's answer, on this thread: the short candidates
-        reported, and the chosen one's leg when every destination it needs
+        """An image ask's answer, on this thread: every candidate reported
+        but the chosen one, whose leg it is when every destination it needs
         survived the grant and its pieces cached here are still here.
         Returns the destinations to copy into (the KV blocks, then the
         image's units) and the leg; destinations past them go back."""
         chosen, stale, kv, units = plan
         image = ask.image
+        reported = set(stale)
         for h in stale:
             image.lost(h, "stale")
         if chosen is not None:
+            dropped = None
             if ask.abandoned or ask.generation != self._clear_generation:
-                image.lost(chosen.prefix_hash, "abandoned")
-                chosen = None
+                dropped = "abandoned"
             elif len(dests) < kv + units:
-                image.lost(chosen.prefix_hash, "touched")
+                dropped = "touched"
+            if dropped is not None:
+                image.lost(chosen.prefix_hash, dropped)
+                reported.add(chosen.prefix_hash)
                 chosen = None
-        leg = self._take_image_leg(image, ask.candidates, chosen, kv, units)
+        leg = self._take_image_leg(image, ask.candidates, chosen, kv, units, reported)
         if leg is None:
             # The KV a hit can use with no image of this copy's.
             kv = max(0, min(image.kv_blocks, available))
@@ -1562,7 +1582,19 @@ class UmbpL1Pool(KVBlockPool):
         if ask is not None:
             # Not answered yet: the most its grant may take.
             return ask.reserved
-        return self._given.get(owner, 0)
+        return self._given.get(owner, (0, 0))[0]
+
+    def fetch_image_units(self, owner: Hashable) -> int:
+        entry = self._fetches.get(owner)
+        if entry is not None:
+            leg = entry[8]
+            # The image's units follow the KV blocks of the copy.
+            return 0 if leg is None else len(entry[1]) - leg.kv_blocks
+        ask = self._asks.get(owner)
+        if ask is not None:
+            # Not answered yet: what its grant may take past the KV asked for.
+            return max(0, ask.reserved - len(ask.keys))
+        return self._given.get(owner, (0, 0))[1]
 
     def _check_fetch_state(self) -> None:
         if self._fetch_error is not None:
@@ -1599,6 +1631,7 @@ class UmbpL1Pool(KVBlockPool):
             future, ids, hashes, tokens_of, started, generation, issued, asking, leg = (
                 self._fetches[owner]
             )
+            raised = False
             try:
                 slots, _, copied, copied_bytes, *_ = future.result()
                 if self._fabric and list(slots) != ids[: len(slots)]:
@@ -1620,24 +1653,30 @@ class UmbpL1Pool(KVBlockPool):
                     raise self._fetch_error from exc
                 logger.exception("UMBP pool %s: background fetch failed", self.pool_id)
                 slots, copied, copied_bytes = [], 0, 0
+                raised = True
             del self._fetches[owner]
             # Content from before a clear is not indexed again.
             landed = len(slots) if generation == self._clear_generation else 0
             index = self._hash_to_block_id
             published = 0
             kept: list[int] = []
+            # The image units this copy brought in, which are no KV blocks.
+            units = 0
             if leg is not None:
+                units = min(copied, max(0, len(slots) - leg.kv_blocks))
                 # The image's units follow the KV blocks: whole only if the
                 # copy landed through its last one, and not across a clear.
+                # A copy stops at its first key it cannot bring, so one that
+                # stopped short of the units (or raised, saying nothing of
+                # where) never tried them: no word on the image.
+                if generation != self._clear_generation:
+                    why = "abandoned"
+                elif raised or landed < leg.kv_blocks:
+                    why = "untried"
+                else:
+                    why = "failed"
                 self._land_image(
-                    leg,
-                    ids[leg.kv_blocks :],
-                    whole=landed >= len(ids),
-                    why=(
-                        "failed"
-                        if generation == self._clear_generation
-                        else "abandoned"
-                    ),
+                    leg, ids[leg.kv_blocks :], whole=landed >= len(ids), why=why
                 )
                 ids = ids[: leg.kv_blocks]
             for i, block_id in enumerate(ids):
@@ -1663,8 +1702,12 @@ class UmbpL1Pool(KVBlockPool):
                 # A memoised walk stops at a miss it rereads; make it reread.
                 self.index_version += 1
             elapsed = time.perf_counter() - started
-            self.blocks_fetched += copied
-            self.bytes_fetched += copied_bytes
+            # Every slot holds as many bytes, a KV block or an image's unit.
+            unit_bytes = copied_bytes * units // copied if units else 0
+            self.blocks_fetched += copied - units
+            self.bytes_fetched += copied_bytes - unit_bytes
+            self.image_units_fetched += units
+            self.image_bytes_fetched += unit_bytes
             self.fetch_seconds += elapsed
             # 0: the pass that started the copy also indexed it (it waited).
             # 1: the next pass's top did, a step later. More: the copy was
@@ -1683,12 +1726,13 @@ class UmbpL1Pool(KVBlockPool):
             )
             if copied:
                 logger.info(
-                    "UMBP pool %s: fetched %d of %d blocks from peer pools in the "
-                    "background (%.1f MiB, %.1f ms until indexed), %s, "
+                    "UMBP pool %s: fetched %d of %d blocks%s from peer pools in "
+                    "the background (%.1f MiB, %.1f ms until indexed), %s, "
                     "%.1f ms to ask (%.1f ms for the blocks)",
                     self.pool_id,
-                    copied,
+                    copied - units,
                     len(ids),
+                    f" and {units} image units" if units else "",
                     copied_bytes / (1 << 20),
                     elapsed * 1e3,
                     when,
@@ -2574,6 +2618,9 @@ class UmbpBlockPool(KVBlockPool):
 
     def fetch_size(self, owner: Hashable) -> int:
         return self.umbp.fetch_size(owner)
+
+    def fetch_image_units(self, owner: Hashable) -> int:
+        return self.umbp.fetch_image_units(owner)
 
     def copy_ask_stats(self) -> dict[str, float]:
         return self.umbp.copy_ask_stats()

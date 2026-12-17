@@ -84,8 +84,14 @@ Mooncake Store's state tier does, without a worker half of its own:
   the catalogue, the KV the copy takes stops at the chosen image's boundary,
   and the image's units still cached here are held through the grant. It is
   adopted as a READY HBM checkpoint, held for the request until its admission
-  (`ADMISSION_HOLD_S` at most), and restored as any other. A second request
-  for the same image waits for the first one's copy.
+  (`ADMISSION_HOLD_S` at most), and restored as any other. A copy brings one
+  image at most and lets every other candidate go as it is asked (or, with
+  `ATOM_POOL_ASK_ASYNC`, as its answer comes in). A second request for an
+  image a copy is bringing waits for that copy, and asks for the image itself
+  once the copy is over without it (`image_reasks`). A copy that stops in its
+  KV, before the image's units, says nothing of the image: it stays in the
+  catalogue (`image_fetches_untried`); the pool's `blocks_fetched` count KV
+  blocks only, and an image's units count apart (`image_units_fetched`).
 - What differs from the Store: an image goes into the pool when it leaves HBM,
   not when it is READY; the pool moves whole units (under PP2 a unit spans
   both stages' parts, so an image costs `units_per_checkpoint` blocks of both,
