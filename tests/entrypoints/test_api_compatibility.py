@@ -1196,23 +1196,3 @@ def test_nonstream_chat_rejects_stream_options_before_generation(server):
     assert response.json()["error"]["message"] == "stream_options requires stream=true"
     assert server.generations == 0
     assert server.templates == []
-
-
-def test_generate_nonstream_hands_the_stops_to_both_engine_calls(monkeypatch):
-    from atom.entrypoints.openai.reasoning import ReasoningChannel
-
-    seen = []
-    monkeypatch.setattr(
-        api_server, "generate_async", lambda *a, **k: seen.append(k["answer_stops"])
-    )
-    monkeypatch.setattr(
-        api_server,
-        "generate_async_multimodal",
-        lambda *a, **k: seen.append(k["answer_stops"]),
-    )
-    channel = ReasoningChannel(stops=("x",))
-    for media in (None, {"pixel_values": None}):
-        api_server._generate_nonstream(
-            [1], media, None, "r", None, answer_stops=channel
-        )
-    assert seen == [channel, channel]

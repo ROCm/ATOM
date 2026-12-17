@@ -1988,25 +1988,18 @@ def _generate_nonstream(
     sampling_params: SamplingParams,
     request_id: str,
     kv_transfer_params: dict[str, Any] | None,
-    answer_stops: ReasoningChannel | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
-    """The engine call for what ``_prepare_engine_input`` returned;
-    `answer_stops` as for `generate_async`."""
+    """The engine call for what ``_prepare_engine_input`` returned."""
     if multimodal_data is None:
         return generate_async(
             engine_input,
             sampling_params,
             request_id,
             kv_transfer_params=kv_transfer_params,
-            answer_stops=answer_stops,
         )
     # No PD handoff: `_prepare_engine_input` refused one with images.
     return generate_async_multimodal(
-        engine_input,
-        multimodal_data,
-        sampling_params,
-        request_id,
-        answer_stops=answer_stops,
+        engine_input, multimodal_data, sampling_params, request_id
     )
 
 
