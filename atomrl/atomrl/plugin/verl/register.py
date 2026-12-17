@@ -134,7 +134,9 @@ class ATOMRolloutAdapter:
     ) -> None:
         """Write one scoped safetensors checkpoint and reload ATOM."""
         if self._manager is None:
-            await self._update_replica_servers(weights, wire_format)
+            await self._update_replica_servers(
+                weights, wire_format, kw.get("global_steps")
+            )
             return
         if wire_format != "named_tensors":
             raise NotImplementedError(
@@ -171,7 +173,9 @@ class ATOMRolloutAdapter:
             self._manager.reload_weights_from_path(weight_dir)
             self._manager.wake_all(tags=["kv_cache"])
 
-    async def _update_replica_servers(self, weights: Any, wire_format: str) -> None:
+    async def _update_replica_servers(
+        self, weights: Any, wire_format: str, global_steps: int | None = None
+    ) -> None:
         """Sync weights into the servers ``ATOMRolloutReplica`` launched.
 
         verl calls this on every trainer rank and the stream all-gathers each
@@ -211,6 +215,10 @@ class ATOMRolloutAdapter:
             await asyncio.gather(
                 *[s.reload_weights_from_path.remote(weight_dir) for s in servers]
             )
+            if global_steps is not None:
+                await asyncio.gather(
+                    *[s.set_global_steps.remote(global_steps) for s in servers]
+                )
         finally:
             shutil.rmtree(weight_dir, ignore_errors=True)
 

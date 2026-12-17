@@ -47,6 +47,11 @@ def _make_verl_server_cls():
             super().__init__(*args, **kwargs)
             self._prompt_length = int(prompt_length)
             self._response_length = int(response_length)
+            self.global_steps = None
+
+        async def set_global_steps(self, global_steps: int):
+            """Record the trainer step whose weights this server now holds."""
+            self.global_steps = global_steps
 
         async def launch(self) -> bool:
             await super().launch()
@@ -83,6 +88,7 @@ def _make_verl_server_cls():
                 token_ids=token_ids,
                 log_probs=[float(x) for x in logprobs] if logprobs else None,
                 stop_reason="length" if len(token_ids) >= max_tokens else "completed",
+                extra_fields={"global_steps": self.global_steps},
             )
 
     return _ATOMServerForVerl
