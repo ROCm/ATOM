@@ -1959,12 +1959,12 @@ class EPLBConfig:
     #                       single-node: mori_cco -> mori_io_fabric -> mori_io_rdma;
     #                       multi-node:  mori_io_fabric -> mori_io_rdma
     #   "mori_cco"       -> MoRI CCO symmetric window (DevCommHandle flat LSA VA
-    #                       direct peer copy on copy engine, intra-node)
+    #                       batched Triton peer-pointer P2P copy, intra-node)
     #   "mori_io_fabric" -> MoRIIO BackendType.FABRIC over fabric_alloc
     #                       symmetric VMM buffers (intra-node & cross-node
     #                       Helios scale-up fabric)
-    #   "mori_io_rdma"   -> MoRIIO BackendType.RDMA zero-copy receiver-initiated
-    #                       batch_read (IB/RoCE across nodes)
+    #   "mori_io_rdma"   -> MoRIIO BackendType.RDMA sender-push batch_write over
+    #                       a single pre-registered staging slab (IB/RoCE)
     communicator: str = "rccl"
     # Run expert weight transfers on a background thread/stream (one layer per
     # step) and commit in-place on the main thread. Requires a non-RCCL

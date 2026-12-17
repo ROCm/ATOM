@@ -157,12 +157,13 @@ def test_runtime_rebalance_tells_listeners_each_committed_layer(monkeypatch, epl
         rebalance_min_balancedness=0.8,
         rebalance_balancedness_agg="min",
     )
-    manager.live_metadata = SimpleNamespace(
+    manager.live_metadata = eplb.ExpertLocationMetadata.from_trivial(
+        num_layers=2,
+        num_logical_experts=4,
         num_physical_experts=4,
         ep_size=2,
         ep_rank=0,
-        max_num_replicas=1,
-        physical_to_logical_map=None,
+        device=torch.device("cpu"),
     )
     manager._ep_group = object()
     events = []
@@ -175,7 +176,7 @@ def test_runtime_rebalance_tells_listeners_each_committed_layer(monkeypatch, epl
     eplb.add_eplb_commit_listener(lambda layer_id: events.append(("heard", layer_id)))
     eplb.add_eplb_commit_listener(lambda layer_id: events.append(("also", layer_id)))
 
-    for _ in manager._migrate(object(), [0, 1], rearrange_ms=0.0):
+    for _ in manager._migrate(manager.live_metadata, [0, 1], rearrange_ms=0.0):
         pass
     assert events == [
         ("commit", 0),

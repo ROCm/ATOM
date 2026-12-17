@@ -1551,6 +1551,9 @@ class ModelRunner:
                 )
 
                 close_mega_transports()
+            from atom.model_ops.eplb import close_eplb_manager
+
+            close_eplb_manager()
         finally:
             # 1. Destroy distributed env (NCCL + CustomAllreduce + process groups)
             #    Must happen while ops module is still alive for CustomAllreduce

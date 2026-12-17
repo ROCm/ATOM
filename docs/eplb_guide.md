@@ -30,6 +30,8 @@ JSON dict parsed into `EPLBConfig`, and unknown keys fail at startup.
 | `rebalance_balancedness_agg` | `"min"` | How per-layer balancedness is aggregated for that gate (`min` / `mean`). |
 | `rebalance_layers_per_chunk` | `64` | MoE layers migrated per chunk. |
 | `p2p_batch_chunk_size` | `32` | P2P batch size while migrating expert weights. |
+| `communicator` | `"rccl"` | Weight-migration transport (`rccl`, `symm_mem`, `mori_cco`, `mori_io_fabric`, `mori_io_rdma`). `symm_mem` auto-selects `mori_cco` -> `mori_io_fabric` -> `mori_io_rdma` on a single node, or `mori_io_fabric` -> `mori_io_rdma` across nodes. |
+| `use_async` | `false` | Run weight transfers on a background thread/stream with 2-slot ping-pong pipelining and commit in-place on the main thread (1 layer/step). Requires a non-`rccl` communicator. |
 
 `ATOM_EPLB_MAX_REBALANCES` stops rebalancing after that many rebalances and
 keeps the placement from then on (see

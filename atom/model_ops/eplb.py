@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from functools import wraps
 from typing import Any
@@ -1235,6 +1235,8 @@ def _migrate_single_layer(
         assert w.shape[0] == num_local_physical_experts
         assert b.shape[0] == num_local_physical_experts
 
+    old_list = old_p2l_layer.tolist()
+    new_list = new_p2l_layer.tolist()
     buffer_copy_plan, local_copy_actions, send_actions, recv_actions = (
         _plan_single_layer_migration(
             old_p2l_layer=old_p2l_layer,
@@ -1256,8 +1258,6 @@ def _migrate_single_layer(
                 b[action.dst_slot].copy_(w[action.src_slot])
 
     if communicator is not None:
-        old_list = old_p2l_layer.tolist()
-        new_list = new_p2l_layer.tolist()
         recv_rows_by_rank = (
             _compute_recv_rows_by_rank(
                 old_list, new_list, num_local_physical_experts, world_size
@@ -1970,6 +1970,7 @@ class EPLBManager:
         self._eplb_main_cpu_group: Any | None = None
         self._communicator: EplbCommunicator | None = None
         self._async_worker: AsyncEplbWorker | None = None
+        self._async_announced_layers: list[int] | None = None
         self._ep_rank: int = 0
         self._nnodes: int = 1
         self._rebalance_layers_per_chunk: int = 64
@@ -2207,25 +2208,10 @@ class EPLBManager:
 
         # Pre-allocate staging temp buffers (1 slot for sync; 2-slot ping-pong
         # ring buffer for async to overlap background layer i+1 transfer with
-        # main-thread layer i commit), or adopt the symmetric buffer slots owned
-        # by MoRIIO FABRIC / MoRI CCO so we never double-allocate.
+        # main-thread layer i commit), or adopt the buffer slots owned by
+        # MoRIIO FABRIC / MoRIIO RDMA / MoRI CCO so we never double-allocate.
         num_recv_buffers = 2 if self.use_async else 1
-        if self.communicator_name in ("mori_io_fabric", "symm_mem", "mori_cco"):
-            lazy_recv_slots: list[list[list[torch.Tensor]]] = []
-
-            def _alloc_fallback_recv_slots() -> list[list[torch.Tensor]]:
-                if not lazy_recv_slots:
-                    lazy_recv_slots.append(
-                        [
-                            [
-                                torch.empty_like(w)
-                                for w in self._expert_weights_of_layer[first_id]
-                            ]
-                            for _ in range(num_recv_buffers)
-                        ]
-                    )
-                return lazy_recv_slots[0]
-
+        if self.communicator_name != "rccl":
             self._communicator = create_eplb_communicator(
                 backend=self.communicator_name,
                 cpu_group=self._eplb_worker_cpu_group,
@@ -2233,13 +2219,18 @@ class EPLBManager:
                 world_size=ep_size,
                 expert_weights_of_layer=self._expert_weights_of_layer,
                 num_buffers=num_recv_buffers,
-                recv_buffers_factory=_alloc_fallback_recv_slots,
             )
             assert self._communicator is not None
             if self._communicator.owned_expert_buffers is not None:
                 self._temp_buffer_slots = self._communicator.owned_expert_buffers
             else:
-                self._temp_buffer_slots = _alloc_fallback_recv_slots()
+                self._temp_buffer_slots = [
+                    [
+                        torch.empty_like(w)
+                        for w in self._expert_weights_of_layer[first_id]
+                    ]
+                    for _ in range(num_recv_buffers)
+                ]
             self._reusable_temp_buffers = self._temp_buffer_slots[0]
         else:
             self._temp_buffer_slots = [
@@ -2247,16 +2238,6 @@ class EPLBManager:
                 for _ in range(num_recv_buffers)
             ]
             self._reusable_temp_buffers = self._temp_buffer_slots[0]
-            if self.communicator_name != "rccl":
-                self._communicator = create_eplb_communicator(
-                    backend=self.communicator_name,
-                    cpu_group=self._eplb_worker_cpu_group,
-                    rank=self._ep_rank,
-                    world_size=ep_size,
-                    expert_weights_of_layer=self._expert_weights_of_layer,
-                    num_buffers=num_recv_buffers,
-                    recv_buffers=self._temp_buffer_slots,
-                )
 
         try:
             cfg = get_current_atom_config().eplb_config
@@ -2296,7 +2277,9 @@ class EPLBManager:
         # Start the async worker AFTER synchronous startup fill_redundant finishes.
         if self.use_async and self._communicator is not None:
             self._async_worker = AsyncEplbWorker(
-                device=device, communicator=self._communicator
+                device=device,
+                communicator=self._communicator,
+                worker_cpu_group=self._eplb_worker_cpu_group,
             )
 
     def _adopt(self, placement: dict) -> set:
@@ -2602,11 +2585,53 @@ class EPLBManager:
             _sync_stream(None)
             _cpu_barrier(self._eplb_main_cpu_group)
 
+    def _emit_async_after(self) -> None:
+        """Emit ``after(layers, current_rows, False)`` once for any open async
+        move-listener announcement (normal completion, discard, error, close)."""
+        layer_ids = self._async_announced_layers
+        if layer_ids is None:
+            return
+        self._async_announced_layers = None
+        if self._move_listeners and self.live_metadata is not None:
+            layers = {
+                i: self._moe_layers[i] for i in layer_ids if i in self._moe_layers
+            }
+            p2l = self.live_metadata.physical_to_logical_map
+            rows = {i: p2l[i].tolist() for i in layers}
+            for _, after in self._move_listeners:
+                after(layers, rows, False)
+
     def _drain_async_discard(self) -> None:
-        """Wait for any in-flight async rebalance to finish without applying
-        its remaining staged layers (used before reset/restore_placement)."""
-        if self._async_worker is not None and self._async_worker.in_progress:
-            self._async_worker.drain(self._eplb_main_cpu_group, commit_fn=None)
+        """Cancel and wait for any in-flight async rebalance to finish without
+        applying its remaining staged layers (used before reset/restore)."""
+        if self._async_worker is not None and (
+            self._async_worker.in_progress or self._async_worker.error is not None
+        ):
+            try:
+                self._async_worker.drain(
+                    self._eplb_main_cpu_group, commit_fn=None, cancel=True
+                )
+            finally:
+                self._async_rebalance_stats = None
+                self._emit_async_after()
+
+    def close(self) -> None:
+        """Stop the background async EPLB worker, close the MoRI communicator,
+        and finalize any open move-listener announcements."""
+        worker = self._async_worker
+        self._async_worker = None
+        if worker is not None:
+            with suppress(Exception):
+                worker.close()
+        self._emit_async_after()
+        comm = self._communicator
+        self._communicator = None
+        if comm is not None:
+            with suppress(Exception):
+                comm.close()
+        self._temp_buffer_slots = []
+        self._reusable_temp_buffers = None
+        self._async_rebalance_stats = None
 
     def _initial_metadata(self) -> ExpertLocationMetadata:
         """The placement a checkpoint load leaves the experts in."""
@@ -2708,9 +2733,14 @@ class EPLBManager:
         if self._async_worker is not None and (
             self._async_worker.in_progress or self._async_worker.error is not None
         ):
-            self._async_worker.try_consume_ready(
-                self._eplb_main_cpu_group, self._commit_async_layer
-            )
+            try:
+                self._async_worker.try_consume_ready(
+                    self._eplb_main_cpu_group, self._commit_async_layer
+                )
+            except BaseException:
+                self._async_rebalance_stats = None
+                self._emit_async_after()
+                raise
             if self._async_worker.in_progress:
                 return
 
@@ -2819,16 +2849,26 @@ class EPLBManager:
         if not self.enabled:
             return
         logger.info("EPLB offline rebalance triggered: reason=%s", reason)
+        # Cancel/drain any in-flight async rebalance before submitting a new
+        # offline plan so move listeners and worker state stay consistent.
+        self._drain_async_discard()
         # Update balancedness state even on the force path for observability.
         physical_load = self.monitor.dump_global_physical_load()
         if physical_load is not None:
             self._compute_balancedness_and_update(physical_load)
         for _ in self._execute_rebalance():
             pass  # drain generator synchronously
-        if self._async_worker is not None and self._async_worker.in_progress:
-            self._async_worker.drain(
-                self._eplb_main_cpu_group, self._commit_async_layer
-            )
+        if self._async_worker is not None and (
+            self._async_worker.in_progress or self._async_worker.error is not None
+        ):
+            try:
+                self._async_worker.drain(
+                    self._eplb_main_cpu_group, self._commit_async_layer
+                )
+            except BaseException:
+                self._async_rebalance_stats = None
+                self._emit_async_after()
+                raise
 
     def _entrypoint(self):
         # vllm-style warm start: the first LIVE rebalance fires after a quarter
@@ -3010,12 +3050,8 @@ class EPLBManager:
                     wall_ms,
                 )
                 self._async_rebalance_stats = None
-        if pending.is_last and self._move_listeners:
-            layers = {i: self._moe_layers[i] for i in pending.all_layer_ids}
-            p2l = self.live_metadata.physical_to_logical_map
-            rows = {i: p2l[i].tolist() for i in pending.all_layer_ids}
-            for _, after in self._move_listeners:
-                after(layers, rows, False)
+        if pending.is_last:
+            self._emit_async_after()
 
     def _migrate(
         self,
@@ -3049,12 +3085,16 @@ class EPLBManager:
                 len(layer_ids),
                 self.communicator_name,
             )
+            self._async_announced_layers = list(layer_ids)
             if self._move_listeners:
                 layers = {i: self._moe_layers[i] for i in layer_ids}
                 for before, _ in self._move_listeners:
                     before(layers)
-            # Snapshot old p2l on CPU so main-thread commits of earlier layers
-            # cannot mutate the snapshot while background plans later layers.
+            # Snapshot both old and new p2l on CPU once on the main thread so:
+            #  1) main-thread commits of earlier layers cannot mutate old_p2l
+            #     while the background thread plans later layers; and
+            #  2) the background thread never calls `.tolist()` on a CUDA
+            #     tensor (which would issue a synchronous D2H copy on stream 0).
             old_snapshot = type(
                 "_MetaSnapshot",
                 (),
@@ -3065,6 +3105,16 @@ class EPLBManager:
                         .clone()
                     ),
                     "num_logical_experts": int(self.live_metadata.num_logical_experts),
+                },
+            )()
+            new_snapshot = type(
+                "_MetaSnapshot",
+                (),
+                {
+                    "physical_to_logical_map": (
+                        new_meta.physical_to_logical_map.detach().cpu().clone()
+                    ),
+                    "num_logical_experts": int(new_meta.num_logical_experts),
                 },
             )()
 
@@ -3080,7 +3130,7 @@ class EPLBManager:
             def _transfer_one(
                 layer_id: int,
                 old_m: Any,
-                new_m: Any,
+                _new_m: Any,
                 bg_stream: torch.cuda.Stream | None,
             ) -> BufferCopyPlan:
                 t_tr0 = time.perf_counter()
@@ -3097,7 +3147,7 @@ class EPLBManager:
                 plans = migrate_experts_chunk(
                     layer_ids=[layer_id],
                     old_meta=old_m,
-                    new_meta=new_m,
+                    new_meta=new_snapshot,
                     expert_weights_of_layer=self._expert_weights_of_layer,
                     temp_buffers=slot_buf,
                     ep_group=None,
@@ -3110,12 +3160,17 @@ class EPLBManager:
                 stats["transfer_ms"].append((time.perf_counter() - t_tr0) * 1e3)
                 return plans[layer_id]
 
-            self._async_worker.submit(
-                layer_ids=list(layer_ids),
-                old_meta=old_snapshot,
-                new_meta=new_meta,
-                transfer_fn=_transfer_one,
-            )
+            try:
+                self._async_worker.submit(
+                    layer_ids=list(layer_ids),
+                    old_meta=old_snapshot,
+                    new_meta=new_meta,
+                    transfer_fn=_transfer_one,
+                )
+            except BaseException:
+                self._async_rebalance_stats = None
+                self._emit_async_after()
+                raise
             yield
             return
 
@@ -3291,6 +3346,8 @@ def get_eplb_manager(
         or _MANAGER.communicator_name != str(communicator).lower().strip()
         or _MANAGER.use_async != bool(use_async)
     ):
+        if _MANAGER is not None:
+            _MANAGER.close()
         _MANAGER = EPLBManager(
             enabled=enabled,
             monitor=monitor,
@@ -3318,8 +3375,8 @@ def _get_configured_eplb_manager() -> EPLBManager | None:
         rebalance_min_balancedness=cfg.eplb_config.rebalance_min_balancedness,
         rebalance_balancedness_agg=cfg.eplb_config.rebalance_balancedness_agg,
         placement_policy=cfg.eplb_config.placement_policy,
-        communicator=getattr(cfg.eplb_config, "communicator", "rccl"),
-        use_async=getattr(cfg.eplb_config, "use_async", False),
+        communicator=cfg.eplb_config.communicator,
+        use_async=cfg.eplb_config.use_async,
     )
 
 
@@ -3366,6 +3423,15 @@ def restore_eplb_placement() -> list[str]:
     if _MANAGER is not None and _MANAGER.enabled:
         return _MANAGER.restore_placement()
     return []
+
+
+def close_eplb_manager() -> None:
+    """Close and clear this process's EPLB manager (worker thread + MoRI comm)."""
+    global _MANAGER
+    manager = _MANAGER
+    _MANAGER = None
+    if manager is not None:
+        manager.close()
 
 
 def trigger_eplb_profile_rearrange() -> None:
