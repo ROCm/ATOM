@@ -204,12 +204,8 @@ class RLHFModelRunner(
     _extract_mode: bool = False
 
     def _prefill_token_graph_sizes(self) -> list[int]:
-        # Wake can have room for mixed buckets that startup skipped. Decoder
-        # hooks installed in the meantime must still run on every prefill.
-        if (
-            getattr(self, "_use_hook_capture", False)
-            and self.config.enable_mixed_prefill_decode
-        ):
+        # Replaying prefill graphs captured across a layer bypasses its hooks.
+        if getattr(self, "_use_hook_capture", False):
             return []
         return super()._prefill_token_graph_sizes()
 
@@ -374,12 +370,11 @@ class RLHFModelRunner(
             )
         if (
             self.prefill_token_graphs()
-            and self.config.enable_mixed_prefill_decode
             and not self._model_forward_accepts_capture_arg()
         ):
             raise ValueError(
                 "TorchSpec hidden-state export installs decoder-layer hooks, "
-                "which mixed token graph replay bypasses."
+                "which prefill token graph replay bypasses."
             )
         self._aux_layer_ids = set(aux_layer_ids)
         self._mooncake_store = self._build_hidden_state_store(mooncake_config)

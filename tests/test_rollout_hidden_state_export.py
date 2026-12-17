@@ -98,8 +98,12 @@ def test_configure_hidden_states_keeps_the_store_it_was_named(rollout, monkeypat
     assert layers == [1, 15]
 
 
-@pytest.fixture
-def mixed_v4_runner(load, rollout):
+@pytest.fixture(params=["mixed-v4", "kimi-k3"])
+def hook_runner(request, load, rollout):
+    if request.param == "kimi-k3":
+        runner = _runner(rollout, _k3_model(load))
+        runner.config = types.SimpleNamespace(enable_mixed_prefill_decode=False)
+        return runner
     model_type = load("atom.models.deepseek_v4").DeepseekV4ForCausalLM
     model = object.__new__(model_type)
     torch.nn.Module.__init__(model)
@@ -110,8 +114,8 @@ def mixed_v4_runner(load, rollout):
     return runner
 
 
-def test_recorded_mixed_prefill_refuses_hook_export(load, mixed_v4_runner, monkeypatch):
-    runner = mixed_v4_runner
+def test_recorded_prefill_refuses_hook_export(load, hook_runner, monkeypatch):
+    runner = hook_runner
     region_graph = load("atom.utils.region_graph")
     context = types.SimpleNamespace(context=types.SimpleNamespace(is_prefill=True))
     monkeypatch.setattr(
@@ -135,12 +139,10 @@ def test_recorded_mixed_prefill_refuses_hook_export(load, mixed_v4_runner, monke
     assert not runner.model.model.layers[0]._forward_hooks
 
 
-def test_hook_export_keeps_mixed_prefill_widths_empty_on_wake(
-    mixed_v4_runner, monkeypatch
-):
+def test_hook_export_keeps_prefill_widths_empty_on_wake(hook_runner, monkeypatch):
     from atom.utils import envs
 
-    runner = mixed_v4_runner
+    runner = hook_runner
     monkeypatch.setattr(envs, "ATOM_TOKEN_GRAPH_SIZES", (24, 48))
     monkeypatch.setattr(runner, "warmup_max_tokens", lambda: 48)
     assert runner._prefill_token_graph_sizes() == [48, 24]
@@ -203,6 +205,39 @@ def _layer_stack(layer_type, num_layers):
     model = torch.nn.Module()
     model.layers = torch.nn.ModuleList(layer_type(i) for i in range(num_layers))
     return model
+
+
+def test_v4_export_reconstructs_the_post_ffn_residual(load, export):
+    v4 = load("atom.models.deepseek_v4")
+
+    class TappedBlock(v4.Block):
+        def __init__(self, _idx):
+            torch.nn.Module.__init__(self)
+            self._mhc_post = None  # Use the block's reference post operator on CPU.
+
+        def forward(self, rows):
+            residual = torch.stack((rows, rows + 4), dim=1)
+            post = rows.new_tensor([1, 3]).expand(len(rows), -1)
+            comb = torch.eye(2).expand(len(rows), -1, -1)
+            return v4.HCState(residual, post, comb, rows + 1)
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = _layer_stack(TappedBlock, 1)
+
+        def forward(self, input_ids, positions):
+            rows = input_ids[:, None].float()
+            self.model.layers[0](rows)
+            return rows
+
+    runner, writes = export(Model(), [0])
+    runner.forward(_batch())
+    assert len(writes) == 2
+    for write in writes:
+        rows = write["input_ids"][:, None].float()
+        torch.testing.assert_close(write["hidden_states"], 3 * rows + 4)
+        torch.testing.assert_close(write["last_hidden_states"], rows)
 
 
 def _k3_model(load):

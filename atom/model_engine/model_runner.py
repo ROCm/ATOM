@@ -3930,8 +3930,7 @@ class ModelRunner:
                 positions = torch.nn.functional.pad(positions, (0, running - scheduled))
         assert ids.shape[0] == running and positions.shape[-1] == running
         if running > scheduled:
-            # The builders publish `positions` (and the MRoPE plane) out to
-            # `running_tokens` themselves.
+            # Positions already cover the running width. Clear the unused IDs.
             ids[scheduled:].zero_()
         return ids, positions
 

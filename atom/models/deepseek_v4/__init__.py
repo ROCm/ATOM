@@ -3931,6 +3931,17 @@ class Block(nn.Module):
             res_preshuffle=hc_state.res_preshuffle,
         )
 
+    def aux_hidden_state(self, state: HCState) -> torch.Tensor:
+        """The post-layer residual used for a target-layer tap, one row per token."""
+        residual = self.hc_post(
+            state.x_prev,
+            state.residual,
+            state.post_mix,
+            state.comb_mix,
+            res_preshuffle=state.res_preshuffle,
+        )
+        return residual.mean(dim=1)
+
     def forward(
         self,
         hc_state: HCState,

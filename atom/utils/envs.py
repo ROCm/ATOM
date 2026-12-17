@@ -1015,9 +1015,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         )
         if s.strip()
     ),
-    # Under DP with a drafter, the largest token-bucket TR graph to record: a
-    # decode bucket past it never runs under DP, and recording it only grows
-    # the graph pool.
+    # Largest decode token-graph bucket recorded under DP with a drafter.
     "ATOM_TOKEN_GRAPH_DP_MAX_TOKENS": lambda: int(
         os.getenv("ATOM_TOKEN_GRAPH_DP_MAX_TOKENS", "512")
     ),
