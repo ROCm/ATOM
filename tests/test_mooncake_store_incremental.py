@@ -54,6 +54,8 @@ class FakeClient:
         self.removed: list[list[str]] = []
         self.threads: list[threading.Thread] = []
         self.event = threading.Event()
+        # key -> codes its next removals answer instead of removing it.
+        self.scripted: dict[str, list[int]] = {}
 
     def exists(self, asked):
         return [int(key in self.objects) for key in asked]
@@ -63,9 +65,17 @@ class FakeClient:
     def remove_many(self, keys_, *, force=False):
         assert not force
         self.threads.append(threading.current_thread())
+        codes = []
+        for key in keys_:
+            scripted = self.scripted.get(key)
+            if scripted:
+                codes.append(scripted.pop(0))  # refused: the object stays
+            elif key in self.objects:
+                self.objects.discard(key)
+                codes.append(0)
+            else:
+                codes.append(-704)
         self.removed.append(list(keys_))
-        codes = [0 if key in self.objects else -704 for key in keys_]
-        self.objects.difference_update(keys_)
         self.event.set()
         return codes
 
@@ -770,3 +780,154 @@ def test_state_tier_c64_like_stream_never_starves_admission(state_scheduler):
     assert manager.kv.num_used == 0
     assert manager.kv.num_reusable_free == manager.kv.num_indexed
     assert not scheduler.has_pending_work()
+
+
+# --- refused removals are retried (INC3d: objects_refused > objects_removed) --
+
+
+def _reused(scheduler, manager, tokens=16):
+    """A request whose whole prompt the Store held and HBM serves: its chunks'
+    removal is queued at admission."""
+    seq = _computed(manager, range(tokens))
+    scheduler._hit_save_floors[str(seq.id)] = tokens
+    seq.num_cached_tokens = tokens
+    scheduler.update_state_after_alloc(seq)
+    return seq
+
+
+def _settle(scheduler):
+    """Steps until no removal is queued, in flight or unreported."""
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        scheduler.build_connector_meta()
+        in_flight = any(
+            state == incremental_mod.DELETING and digest not in scheduler._incr_queued
+            for digest, state in scheduler._incr_state.items()
+        )
+        if not (in_flight or scheduler._incr_done or scheduler._incr_queue):
+            return
+        time.sleep(0.005)
+    raise AssertionError("removals did not settle")
+
+
+@pytest.fixture
+def retry_now(incremental_env, monkeypatch):
+    monkeypatch.setattr(incremental_mod, "_RETRY_BASE_S", 0.0)
+
+
+def test_a_removal_refused_for_a_lease_is_retried_until_it_succeeds(retry_now):
+    scheduler, manager, [client] = _scheduler()
+    seq = _reused(scheduler, manager)
+    first, second = _keys(scheduler, seq, 0, 2)
+    client.objects.update((first, second))
+    client.scripted[first] = [-706, -706]  # OBJECT_HAS_LEASE twice
+    _settle(scheduler)
+    assert len(client.removed) == 3
+    assert client.removed[1] == client.removed[2] == [first]
+    assert client.objects == set()
+    stats = scheduler.incremental_stats
+    assert stats["removals_retried"] == 2
+    assert stats["removals_retry_ok"] == 1
+    assert stats["removals_gave_up"] == 0
+    assert not scheduler._incr_state and not scheduler._incr_queue
+
+
+def test_a_refused_removal_of_an_object_evicted_meanwhile_gives_up_quietly(
+    retry_now,
+):
+    scheduler, manager, [client] = _scheduler()
+    seq = _reused(scheduler, manager, tokens=8)
+    [key] = _keys(scheduler, seq, 0, 1)
+    client.objects.add(key)
+    client.scripted[key] = [-706]
+    client.objects.discard(key)  # evicted before the retry: NOT_FOUND
+    _settle(scheduler)
+    for _ in range(5):  # no retry storm
+        scheduler.build_connector_meta()
+    assert len(client.removed) == 2
+    stats = scheduler.incremental_stats
+    assert stats["removals_gone"] == 1
+    assert stats["removals_retried"] == 1
+    assert stats["removals_gave_up"] == 0
+    assert not scheduler._incr_state and not scheduler._incr_queue
+
+
+def test_a_removal_is_retried_at_most_the_limit_and_others_once(retry_now):
+    scheduler, manager, [client] = _scheduler()
+    seq = _reused(scheduler, manager)
+    leased, refused = _keys(scheduler, seq, 0, 2)
+    client.objects.update((leased, refused))
+    client.scripted[leased] = [-706] * 99
+    client.scripted[refused] = [-600]  # INVALID_PARAMS: not transient
+    _settle(scheduler)
+    assert len(client.removed) == 1 + incremental_mod._RETRY_LIMIT
+    assert all(batch == [leased] for batch in client.removed[1:])
+    stats = scheduler.incremental_stats
+    assert stats["removals_gave_up"] == 2
+    assert stats["removals_retried"] == incremental_mod._RETRY_LIMIT
+    assert not scheduler._incr_state and not scheduler._incr_queue
+
+
+def _reported(scheduler):
+    """Wait for the removal worker's report, undrained."""
+    deadline = time.monotonic() + 5
+    while not scheduler._incr_done:
+        assert time.monotonic() < deadline, "no removal report"
+        time.sleep(0.005)
+
+
+def test_the_retry_backs_off(incremental_env, monkeypatch):
+    monkeypatch.setattr(incremental_mod, "_RETRY_BASE_S", 11.0)
+    scheduler, manager, [client] = _scheduler()
+    seq = _reused(scheduler, manager, tokens=8)
+    [key] = _keys(scheduler, seq, 0, 1)
+    client.objects.add(key)
+    client.scripted[key] = [-706] * 99
+    scheduler._incr_issue(time.monotonic())
+    delays = []
+    for attempt in range(incremental_mod._RETRY_LIMIT):
+        _reported(scheduler)
+        scheduler._incr_drain(1000.0)
+        [(due, _order, retry)] = scheduler._incr_queue
+        delays.append(due - 1000.0)
+        assert retry.attempt == attempt + 1
+        scheduler._incr_issue(due)
+    _reported(scheduler)
+    scheduler._incr_drain(2000.0)
+    assert delays == [11.0, 22.0, 44.0, 60.0, 60.0]
+    assert not scheduler._incr_queue
+    assert scheduler.incremental_stats["removals_gave_up"] == 1
+
+
+def test_a_retry_is_dropped_once_the_chunk_is_written_or_kept(
+    incremental_env, monkeypatch
+):
+    """A retry is ours only while the chunk is still DELETING: written again
+    meanwhile, or kept by a pre-write that withdrew the queued retry, it is
+    not removed."""
+    monkeypatch.setattr(incremental_mod, "_RETRY_BASE_S", 60.0)
+    scheduler, manager, [client] = _scheduler()
+    seq = _reused(scheduler, manager)
+    first, second = _keys(scheduler, seq, 0, 2)
+    hashes = prompt_chunk_hashes(seq, CHUNK)
+    client.objects.update((first, second))
+    client.scripted[first] = [-706]
+    client.scripted[second] = [-706]
+    scheduler._incr_issue(time.monotonic())
+    _reported(scheduler)
+    # Chunk 0 is written again while its removal is in flight (as a save
+    # emitted meanwhile would mark it).
+    scheduler._incr_set(chunk_digest(hashes, 0), incremental_mod.WRITING)
+    scheduler._incr_drain(time.monotonic())  # only chunk 1 is retried
+    [(_due, _order, retry)] = scheduler._incr_queue
+    assert retry.digests == [chunk_digest(hashes, 1)]
+    assert scheduler._incr_state[chunk_digest(hashes, 0)] == incremental_mod.WRITING
+    # The request finishes and its prefix turns cold: the pre-write keeps
+    # chunk 1, withdrawing its queued retry.
+    scheduler._incr_tail = 1.0
+    _finish(scheduler, manager, seq)
+    scheduler.build_connector_meta()
+    assert scheduler.incremental_stats["removals_withdrawn"] == 1
+    scheduler._incr_tick(time.monotonic() + 1000)
+    assert len(client.removed) == 1
+    assert scheduler.incremental_stats["removals_retried"] == 1

@@ -38,7 +38,11 @@ Mooncake Store scheduler:
    background worker (`_StoreLookup.remove_chunk_objects`), issued
    `_REMOVE_DELAY_S` after the reuse: the request's own lookup and load gave
    those objects a read lease (10 s by master default), which an unforced
-   remove is refused by. Until it is issued a removal can be withdrawn (an
+   remove is refused by. A chunk refused for a lease or a transient failure
+   (`scheduler._RETRYABLE_REMOVE_CODES`) is asked again after `_RETRY_BASE_S`,
+   doubling up to `_RETRY_MAX_S`, at most `_RETRY_LIMIT` times, while it is
+   still DELETING; OBJECT_NOT_FOUND on a retry (evicted meanwhile) ends it
+   (``removals_gone``). Until it is issued a removal can be withdrawn (an
    admission taken back; a record pre-writing the chunk keeps it instead).
 4. **Ordering.** A per-chunk state map (bounded, oldest forgotten first) owned
    by the scheduler thread: WRITING (a save in flight), STORED, DELETING. A
@@ -53,6 +57,8 @@ base: no state map, no tail scan, no removal worker.
 
 from __future__ import annotations
 
+import functools
+import heapq
 import logging
 import math
 import time
@@ -86,6 +92,11 @@ _CHECK_INTERVAL_S = 0.5
 # default) the request's own lookup or load renewal granted.
 _REMOVE_DELAY_S = 11.0
 _STATS_INTERVAL_S = 60.0
+# A removal refused for a read lease or a transient failure is asked again
+# after _RETRY_BASE_S, doubling up to _RETRY_MAX_S, at most _RETRY_LIMIT times.
+_RETRY_BASE_S = 11.0
+_RETRY_MAX_S = 60.0
+_RETRY_LIMIT = 5
 
 
 @dataclass(eq=False)
@@ -108,6 +119,8 @@ class _Removal:
     # nothing can withdraw it (a finished load, a write that completed).
     owner: Any
     digests: list
+    # Retries before this one (`_RETRY_LIMIT`).
+    attempt: int = 0
 
 
 class StoreIncrementalMixin:
@@ -143,7 +156,10 @@ class StoreIncrementalMixin:
         self._incr_writes: dict[SaveOperationId, tuple[list, float]] = {}
         # digest -> (due, sid, owner) of a delete waiting for a write.
         self._incr_after_write: dict[bytes, tuple] = {}
-        self._incr_queue: deque[_Removal] = deque()
+        # Heap of (due, order, removal): retries are due later than removals
+        # queued after them.
+        self._incr_queue: list = []
+        self._incr_order = 0
         self._incr_queued: dict[bytes, _Removal] = {}
         # (digests, removed, refused), appended by the removal worker.
         self._incr_done: deque = deque()
@@ -540,14 +556,11 @@ class StoreIncrementalMixin:
                 self._incr_set(digest, DELETING)
                 batch.append(digest)
         if batch:
-            removal = _Removal(due=due, sid=sid, owner=owner, digests=batch)
-            self._incr_queue.append(removal)
-            for digest in batch:
-                self._incr_queued[digest] = removal
+            self._incr_push(_Removal(due=due, sid=sid, owner=owner, digests=batch))
 
     def _incr_withdraw(self, sid: str, owner) -> None:
         """Withdraw the removals an admission taken back asked for."""
-        for removal in self._incr_queue:
+        for _due, _order, removal in self._incr_queue:
             if removal.sid != sid or removal.owner is not owner:
                 continue
             for digest in removal.digests:
@@ -583,19 +596,22 @@ class StoreIncrementalMixin:
             for digest in batch:
                 self._incr_set(digest, DELETING)
             if batch:
-                removal = _Removal(due=due, sid=sid, owner=owner, digests=batch)
-                self._incr_queue.append(removal)
-                for digest in batch:
-                    self._incr_queued[digest] = removal
+                self._incr_push(_Removal(due=due, sid=sid, owner=owner, digests=batch))
 
-    def _incr_removed(self, digests, removed: int, refused: int) -> None:
+    def _incr_push(self, removal: _Removal) -> None:
+        self._incr_order += 1
+        heapq.heappush(self._incr_queue, (removal.due, self._incr_order, removal))
+        for digest in removal.digests:
+            self._incr_queued[digest] = removal
+
+    def _incr_removed(self, removal: _Removal, removed, refused, outcomes) -> None:
         """The removal worker's report; only appends, the scheduler drains."""
-        self._incr_done.append((digests, removed, refused))
+        self._incr_done.append((removal, removed, refused, outcomes))
 
     def _incr_issue(self, now: float) -> None:
         queue = self._incr_queue
-        while queue and queue[0].due <= now:
-            removal = queue.popleft()
+        while queue and queue[0][0] <= now:
+            removal = heapq.heappop(queue)[2]
             digests = [
                 d for d in removal.digests if self._incr_queued.get(d) is removal
             ]
@@ -603,7 +619,10 @@ class StoreIncrementalMixin:
                 del self._incr_queued[digest]
             if not digests:
                 continue
-            if self._store_lookup.remove_chunk_objects(digests, self._incr_removed):
+            removal.digests = digests
+            if self._store_lookup.remove_chunk_objects(
+                digests, functools.partial(self._incr_removed, removal)
+            ):
                 self.incremental_stats["removals_issued"] += 1
             else:
                 self.incremental_stats["removals_skipped"] += 1
@@ -611,22 +630,49 @@ class StoreIncrementalMixin:
                     if self._incr_state.get(digest) == DELETING:
                         self._incr_state.pop(digest)
 
-    def _incr_drain(self) -> None:
+    def _incr_drain(self, now: float) -> None:
+        """Settle the worker's reports; retry the chunks a lease or a transient
+        failure kept, with backoff, while the chunk is still ours to delete."""
         done = self._incr_done
+        stats = self.incremental_stats
         while done:
-            digests, removed, refused = done.popleft()
-            self.incremental_stats["objects_removed"] += removed
-            self.incremental_stats["objects_refused"] += refused
-            for digest in digests:
+            removal, removed, refused, outcomes = done.popleft()
+            stats["objects_removed"] += removed
+            stats["objects_refused"] += refused
+            again = []
+            for digest in removal.digests:
                 if (
-                    self._incr_state.get(digest) == DELETING
-                    and digest not in self._incr_queued
+                    self._incr_state.get(digest) != DELETING
+                    or digest in self._incr_queued
                 ):
-                    self._incr_state.pop(digest)
+                    continue  # rewritten, re-promoted or withdrawn meanwhile
+                outcome = outcomes.get(digest, "failed")
+                if outcome == "retry" and removal.attempt < _RETRY_LIMIT:
+                    again.append(digest)
+                    continue
+                self._incr_state.pop(digest)
+                if outcome in ("retry", "failed"):
+                    stats["removals_gave_up"] += 1
+                elif removal.attempt:
+                    stats[
+                        "removals_retry_ok" if outcome == "removed" else "removals_gone"
+                    ] += 1
+            if again:
+                stats["removals_retried"] += len(again)
+                delay = min(_RETRY_MAX_S, _RETRY_BASE_S * 2**removal.attempt)
+                self._incr_push(
+                    _Removal(
+                        due=now + delay,
+                        sid=removal.sid,
+                        owner=removal.owner,
+                        digests=again,
+                        attempt=removal.attempt + 1,
+                    )
+                )
 
     # -- the step ------------------------------------------------------------
     def _incr_tick(self, now: float) -> None:
-        self._incr_drain()
+        self._incr_drain(now)
         self._incr_issue(now)
         if now < self._incr_next_check:
             return

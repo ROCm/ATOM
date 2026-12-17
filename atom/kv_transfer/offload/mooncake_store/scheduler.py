@@ -87,6 +87,17 @@ _COEVICT_HOLES_CAP = 4096
 _COEVICT_QUEUE_LIMIT = 64
 # ATOM_STORE_MODE=incremental: per-request removals queued at once on its worker.
 _INCREMENTAL_QUEUE_LIMIT = 1024
+# Removal refusals worth asking again: a read lease (a lookup's or a load's,
+# 10 s by master default), an object still being written, a master RPC that
+# failed or timed out. Any other refusal is final.
+_RETRYABLE_REMOVE_CODES = frozenset(
+    {
+        store_client.OBJECT_HAS_LEASE,
+        store_client.REPLICA_IS_NOT_READY,
+        store_client.RPC_FAIL,
+        store_client.RPC_TIMEOUT,
+    }
+)
 
 
 def require_monotonic_clock_id() -> str:
@@ -527,10 +538,12 @@ class _StoreLookup(StoreLookupBase):
         chunks ``digests`` name, from every pool; False when the queue is full.
 
         One ``remove_many`` per pool on a background worker, unforced (an
-        object under a read lease stays). A pool that lacks a key answers
-        OBJECT_NOT_FOUND, which is no failure. ``done`` is called on the worker
-        with ``(digests, removed, refused)``: objects some pool removed, and
-        keys a pool refused or every pool failed on.
+        object under a read lease is refused and stays). ``done`` is called on
+        the worker with ``(removed, refused, outcomes)``: the objects some pool
+        removed, the keys a pool refused (any code but OBJECT_NOT_FOUND), and
+        per digest "removed", "gone" (no pool held any of its objects),
+        "retry" (one was refused for a lease or a transient failure:
+        `_RETRYABLE_REMOVE_CODES`) or "failed" (refused otherwise).
         """
         joined = b"".join(digests)
         chunks = range(len(digests))
@@ -547,29 +560,51 @@ class _StoreLookup(StoreLookupBase):
 
     def _remove_everywhere(self, keys: list[str], digests: list[bytes], done) -> None:
         removed = refused = 0
+        # Per key, every answering pool's code; a pool that raised answers
+        # RPC_FAIL for each key (transient: retried).
+        codes_of: list[list[int]] = [[] for _ in keys]
         for pool in self._pools:
             client = pool.client
             if client is None or pool.tainted:
                 continue
             try:
-                codes = client.remove_many(keys, force=False)
+                codes = [int(code) for code in client.remove_many(keys, force=False)]
             except Exception as exc:  # noqa: BLE001  # best effort
                 logger.debug(
-                    "Mooncake Store offload: incremental removal of %d keys from %s "
-                    "raised %r; ignored",
+                    "Mooncake Store offload: incremental removal of %d keys from "
+                    "%s raised %r",
                     len(keys),
                     pool.pool.master,
                     exc,
                 )
-                refused += len(keys)
-                continue
+                codes = [store_client.RPC_FAIL] * len(keys)
+            for answers, code in zip(codes_of, codes):
+                answers.append(code)
             removed += sum(1 for code in codes if code == 0)
             refused += sum(
-                1
-                for code in codes
-                if code != 0 and code != store_client.OBJECT_NOT_FOUND
+                1 for code in codes if code not in (0, store_client.OBJECT_NOT_FOUND)
             )
-        done(digests, removed, refused)
+        # Keys are rank-major over the digests (`_keys_by_rank`).
+        count = len(digests)
+        verdicts: list[set[str]] = [set() for _ in digests]
+        for index, answers in enumerate(codes_of):
+            verdict = verdicts[index % count]
+            for code in answers:
+                if code == 0:
+                    verdict.add("removed")
+                elif code in _RETRYABLE_REMOVE_CODES:
+                    verdict.add("retry")
+                elif code != store_client.OBJECT_NOT_FOUND:
+                    verdict.add("failed")
+        outcomes = {}
+        for digest, verdict in zip(digests, verdicts):
+            for outcome in ("retry", "failed", "removed"):
+                if outcome in verdict:
+                    break
+            else:
+                outcome = "gone"
+            outcomes[digest] = outcome
+        done(removed, refused, outcomes)
 
     def _count_lookup(self, stranded: int) -> None:
         logged_at = self._next_stats_at
