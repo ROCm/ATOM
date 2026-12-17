@@ -666,11 +666,15 @@ class BlockManager:
         stores = restores = ()
         if self.paged_state_checkpoints is not None:
             stores, restores = self.paged_state_checkpoints.take_checkpoint_ops()
+        post_forward = ()
+        if self.paged_state_checkpoints is not None:
+            post_forward = self.paged_state_checkpoints.take_post_forward_ops()
         return StateMaintenanceOps(
             relocations=relocations,
             checkpoint_stores=stores,
             checkpoint_restores=restores,
             block_copies=self.kv.take_block_copies(),
+            post_forward_stores=post_forward,
         )
 
     def state_checkpoint_fates(self) -> dict[str, int]:
@@ -2888,17 +2892,6 @@ class BlockManager:
             cache.checkpoint(seq, end, h, snapshot_step)
         if kept:
             seq.last_checkpoint_pos = pos
-        elif pos > seq.scheduled_checkpoint_pos and (
-            anchor := self._late_anchor(seq, base, pos)
-        ):
-            hbs = self.hash_block_size
-            chain = self._chain_to(seq, [], anchor // hbs)
-            h_anchor = chain[-1] if chain else seq.cache_seed
-            late = self.checkpointers_at(seq, anchor)
-            for cache in late:
-                cache.checkpoint(seq, anchor // hbs, h_anchor, snapshot_step)
-            if late:
-                seq.last_checkpoint_pos = anchor
         # The midstep half of the same moment. Here rather than at each of the
         # three prefill call sites because this is what they have in common:
         # the forward for `[base, base + num_new_tokens)` has completed, which
@@ -2922,19 +2915,30 @@ class BlockManager:
         to `pos`.
         """
         kept = self.checkpointers_at(seq, pos)
-        anchor = 0 if kept else self._late_anchor(seq, seq.num_cached_tokens, pos)
-        if anchor:
-            kept = self.checkpointers_at(seq, anchor)
         if any(c is not self.paged_state_checkpoints for c in kept):
             return False
         seq.scheduled_checkpoint_pos = max(seq.scheduled_checkpoint_pos, pos)
         if kept:
-            at = anchor or pos
-            chain = self._chain_to(seq, [], at // self.hash_block_size)
+            chain = self._chain_to(seq, [], pos // self.hash_block_size)
             h = chain[-1] if chain else seq.cache_seed
             self.paged_state_checkpoints.checkpoint_when_scheduled(seq, h)
-            seq.last_checkpoint_pos = at
+            seq.last_checkpoint_pos = pos
         return True
+
+    def file_late_anchor(self, seq: Sequence, start: int, end: int) -> None:
+        """As a prefill chunk over `[start, end)` is scheduled: file the
+        prompt-end anchor it runs past (`_late_anchor`), copied right after
+        this batch's forward (`checkpoint_after_forward`). Not the next batch
+        and not retire: the chunk may end the request, and on a P/D producer
+        the decode can pull its KV and release the slot before anything else
+        is scheduled."""
+        anchor = self._late_anchor(seq, start, end)
+        if not anchor:
+            return
+        chain = self._chain_to(seq, [], anchor // self.hash_block_size)
+        h = chain[-1] if chain else seq.cache_seed
+        self.paged_state_checkpoints.checkpoint_after_forward(seq, h)
+        seq.last_checkpoint_pos = anchor
 
     def _late_anchor_covers(
         self, seq: Sequence, anchor: int, start: int, end: int

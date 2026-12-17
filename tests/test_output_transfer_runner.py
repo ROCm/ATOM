@@ -654,3 +654,33 @@ def test_a_middle_stage_ipc_send_owns_a_replayed_graphs_outputs(monkeypatch, rep
     for key, tensor in out.tensors.items():
         assert handed.tensors[key].data_ptr() != tensor.data_ptr()
         torch.testing.assert_close(handed.tensors[key], tensor)
+
+
+@pytest.mark.parametrize("delegated", [False, True])
+def test_the_post_forward_stores_go_to_the_state_owner(delegated):
+    """`_run_post_forward_state_stores` hands the batch's post-forward stores
+    to the builder holding the state (a draft's, where it delegates), and
+    does nothing for a batch without any."""
+    copies = []
+    owner = SimpleNamespace(
+        execute_paged_state_copies=lambda stores, restores: copies.append(
+            ("owner", stores, restores)
+        )
+    )
+    builder = SimpleNamespace(
+        state_owner=owner if delegated else None,
+        execute_paged_state_copies=lambda stores, restores: copies.append(
+            ("builder", stores, restores)
+        ),
+    )
+    runner = SimpleNamespace(attn_metadata_builder=builder)
+    run = runner_module.ModelRunner._run_post_forward_state_stores
+    run(runner, SimpleNamespace(state_maintenance_ops=None))
+    run(
+        runner,
+        SimpleNamespace(state_maintenance_ops=SimpleNamespace(post_forward_stores=())),
+    )
+    assert copies == []
+    ops = SimpleNamespace(post_forward_stores=("store",))
+    run(runner, SimpleNamespace(state_maintenance_ops=ops))
+    assert copies == [("owner" if delegated else "builder", ("store",), ())]

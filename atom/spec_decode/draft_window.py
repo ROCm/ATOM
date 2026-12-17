@@ -161,6 +161,13 @@ def draft_window(config: Any) -> DraftWindow | None:
     window = windowed_draft(config)
     if window is None or not config.dspark.draft_window_state:
         return None
+    # The late anchor's blocks only where a P/D producer may take it; both
+    # sides of a P/D pair carry them, so their ring geometry agrees. A
+    # standalone or offload-only server keeps the plain ring.
+    from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
+
+    if disaggregated_kv_role(config) is None:
+        return window
     return replace(window, extra_blocks=LATE_ANCHOR_BLOCKS)
 
 
