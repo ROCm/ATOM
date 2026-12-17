@@ -110,9 +110,24 @@ def mixed_v4_runner(load, rollout):
     return runner
 
 
-def test_recorded_mixed_prefill_refuses_hook_export(mixed_v4_runner, monkeypatch):
+def test_recorded_mixed_prefill_refuses_hook_export(load, mixed_v4_runner, monkeypatch):
     runner = mixed_v4_runner
-    monkeypatch.setattr(runner, "prefill_token_graphs", lambda: True)
+    region_graph = load("atom.utils.region_graph")
+    context = types.SimpleNamespace(context=types.SimpleNamespace(is_prefill=True))
+    monkeypatch.setattr(
+        region_graph.forward_context, "get_forward_context", lambda: context
+    )
+    monkeypatch.setattr(region_graph, "graph_pool", lambda: None)
+    monkeypatch.setattr(region_graph, "drain_nccl_works", lambda: None)
+
+    def record_on_cpu(forward, *args, pool=None):
+        output = forward(*args)
+        return types.SimpleNamespace(replay=output.clone), output
+
+    monkeypatch.setattr(region_graph.TokenGraph, "_record", staticmethod(record_on_cpu))
+    graph = region_graph.TokenGraph()
+    graph.record(torch.clone, (torch.zeros(24, 1),))
+    assert 24 in region_graph.TokenGraph.captured_sizes("prefill")
     with pytest.raises(ValueError, match="decoder-layer hooks"):
         runner.configure_hidden_states([0], {"store_qualname": "builtins.dict"})
     assert not runner._extract_mode
