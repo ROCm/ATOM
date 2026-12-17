@@ -566,19 +566,6 @@ def test_native_token_graph_replays_different_request_counts(
         layer.index_stream = None
         owners.append(layer)
 
-    owners = [owner]
-    for layer_id in range(1, group_size):
-        layer = SimpleNamespace(**vars(owner))
-        layer.spec = SimpleNamespace(**{**vars(owner.spec), "layer_id": layer_id})
-        # Each captured callback must retain its own layer owner. The later
-        # layers share the first layer's selection/CSR, but have separate rings.
-        for name, value in vars(owner).items():
-            if isinstance(value, MethodType):
-                setattr(layer, name, MethodType(value.__func__, layer))
-        layer._fork_select = lambda *a, **k: None
-        layer.index_stream = None
-        owners.append(layer)
-
     preparation_calls = []
     prepare_window = cache.rope_quant_window
 
