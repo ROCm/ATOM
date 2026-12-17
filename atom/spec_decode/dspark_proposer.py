@@ -498,7 +498,9 @@ class DSparkProposer(Drafter):
             # and its `_DSparkInner` is compiled (see deepseek_v4_dspark.py).
             # The backbone's side stream, not one of the draft's own: the two
             # never run at once, so a second handle would buy nothing. A draft
-            # whose layers do not fork simply ignores it.
+            # whose layers do not fork simply ignores it, and so, by default,
+            # does DeepSeek-V4.1's, whose shared expert runs inline
+            # (ATOM_DSPARK_SHARED_EXPERT_INLINE=0 forks on it).
             model = model_class(
                 self.config, alt_stream=getattr(self.runner.model, "alt_stream", None)
             )

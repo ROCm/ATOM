@@ -1032,6 +1032,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSPARK_MARKOV_PERSISTENT": lambda: (
         os.getenv("ATOM_DSPARK_MARKOV_PERSISTENT", "1") == "1"
     ),
+    # DeepSeek-V4.1's DSpark draft runs its MoE layers' shared expert inline on
+    # the routed stream, so the draft graph has no side branch for HIP to bind
+    # to a hardware queue (ATOM#3748). The backbone keeps its streams. "0"
+    # restores the fork on the backbone's handed-down `alt_stream`. Read when
+    # the draft is built.
+    "ATOM_DSPARK_SHARED_EXPERT_INLINE": lambda: _flag_env(
+        "ATOM_DSPARK_SHARED_EXPERT_INLINE", "1"
+    ),
     # Lossless speculative sampling: the DSpark draft samples its block from q
     # and the verify accepts by the probability ratio (u * q < p). Off by
     # default; needs an aiter with ROCm/aiter#6954 under TP; where it arms,
@@ -1398,11 +1406,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_GRAPH_SIDE_STREAMS": lambda: _flag_env(
         "ATOM_GRAPH_SIDE_STREAMS", _graph_side_streams_default()
     ),
-    # DSpark draft: shared expert inline on the routed stream (no graph side branch).
-    "ATOM_DSPARK_SHARED_EXPERT_INLINE": lambda: os.getenv(
-        "ATOM_DSPARK_SHARED_EXPERT_INLINE", "1"
-    )
-    == "1",
     # Dual-stream MoE only when num_tokens <= threshold; 0 disables dual-stream registration.
     "ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD": lambda: int(
         os.getenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "1024")

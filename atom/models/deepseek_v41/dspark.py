@@ -337,7 +337,8 @@ class DeepseekV41DSpark(DSparkDraftModel):
             raise ValueError(f"mtp: {FP4PTPC_RECIPE}")
         # The backbone's, handed down: the two models never run at once, so a
         # stream of its own would buy nothing. Absent when built offline,
-        # which is also where nothing is fast enough to care.
+        # which is also where nothing is fast enough to care. By default it is
+        # ignored (see below): only ATOM_DSPARK_SHARED_EXPERT_INLINE=0 forks on it.
         # ATOM_DSPARK_SHARED_EXPERT_INLINE (default on): the draft's shared
         # expert runs inline on the routed stream instead of a forked side
         # branch. Under graph replay HIP binds that branch to one of
