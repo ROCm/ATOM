@@ -514,6 +514,7 @@ def _make_engine_classes():
                 )
                 if data.get("_padding_micro_batch"):
                     loss = loss * 0.0
+                    metrics = self._zero_summed_metrics(metrics)
                 return loss, metrics
 
             return _wrapped
@@ -555,14 +556,40 @@ def _make_engine_classes():
             return args, kwargs
 
         @staticmethod
-        def _sanitize_metrics(output):
-            """Convert Metric objects to lists of floats for verl compatibility.
+        def _zero_summed_metrics(metrics):
+            """Padding micro-batches repeat real rows; drop their share of summed metrics."""
+            from verl.utils.metric.utils import AggregationType, Metric
 
-            verl's _postprocess_output expects each metric value to be a list
-            (one element per micro-batch) and uses chain.from_iterable to flatten.
+            zeroed = {}
+            for key, value in metrics.items():
+                if isinstance(value, Metric) and value.aggregation == AggregationType.SUM:
+                    value = Metric(
+                        aggregation=value.aggregation, value=[0.0] * len(value.values)
+                    )
+                zeroed[key] = value
+            return zeroed
+
+        @staticmethod
+        def _sanitize_metrics(output):
+            """Shape AtomRL's per-micro-batch metrics the way verl's engines return them.
+
+            verl's loss metrics are ``Metric`` objects: one per key, holding a value
+            per micro-batch, which the worker aggregates across DP with
+            ``Metric.aggregate_dp``. Plain values become lists of lists, which the
+            worker flattens with ``chain.from_iterable``.
             """
             if not isinstance(output, dict):
                 return output
+            from verl.utils.metric.utils import Metric
+
+            metrics = output.get("metrics")
+            if isinstance(metrics, dict):
+                for key, value in list(metrics.items()):
+                    if isinstance(value, list) and value and isinstance(value[0], Metric):
+                        merged = value[0].init_list()
+                        for item in value:
+                            merged.append(item)
+                        metrics[key] = merged
             # Wrap loss values: verl expects list-of-lists for flattening
             loss = output.get("loss")
             if isinstance(loss, list) and loss and not isinstance(loss[0], list):
@@ -580,6 +607,8 @@ def _make_engine_classes():
             metrics = output.get("metrics")
             if isinstance(metrics, dict):
                 for k, v in list(metrics.items()):
+                    if isinstance(v, Metric):
+                        continue
                     if isinstance(v, list):
                         # Ensure list-of-lists and convert Metric objects
                         fixed = []

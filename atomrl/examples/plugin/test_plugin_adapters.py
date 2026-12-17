@@ -1854,6 +1854,67 @@ def test_verl_engine_returns_outputs_in_verl_jagged_layout():
         to_nested({"log_probs": torch.zeros(3, 3)}, torch.tensor([3, 2]))
 
 
+def _fake_verl_metric_module(monkeypatch):
+    import enum
+    import types
+
+    class AggregationType(enum.Enum):
+        MEAN = "mean"
+        SUM = "sum"
+
+    class Metric:
+        def __init__(self, aggregation, value=None):
+            self.aggregation = aggregation
+            self.values = []
+            if value is not None:
+                self.append(value)
+
+        def append(self, value):
+            if isinstance(value, Metric):
+                self.values.extend(value.values)
+            elif isinstance(value, list):
+                self.values.extend(value)
+            else:
+                self.values.append(value)
+
+        def init_list(self):
+            return Metric(self.aggregation)
+
+    module = types.ModuleType("verl.utils.metric.utils")
+    module.AggregationType = AggregationType
+    module.Metric = Metric
+    monkeypatch.setitem(sys.modules, "verl.utils.metric.utils", module)
+    return module
+
+
+def test_verl_engine_keeps_loss_metrics_as_per_micro_batch_metrics(monkeypatch):
+    verl_metric = _fake_verl_metric_module(monkeypatch)
+    Metric, Agg = verl_metric.Metric, verl_metric.AggregationType
+    sanitize = _verl_engine_function("_sanitize_metrics")
+    zero_summed = _verl_engine_function("_zero_summed_metrics")
+
+    padding = zero_summed(
+        {"actor/pg_loss": Metric(Agg.SUM, 0.5), "actor/pg_clipfrac": Metric(Agg.MEAN, 0.2)}
+    )
+    output = sanitize(
+        {
+            "loss": [0.3, 0.0],
+            "metrics": {
+                "actor/pg_loss": [Metric(Agg.SUM, 0.3), padding["actor/pg_loss"]],
+                "actor/pg_clipfrac": [Metric(Agg.MEAN, 0.1), padding["actor/pg_clipfrac"]],
+                "grad_norm": [0.4],
+            },
+        }
+    )
+
+    pg_loss = output["metrics"]["actor/pg_loss"]
+    assert isinstance(pg_loss, Metric) and pg_loss.aggregation is Agg.SUM
+    assert pg_loss.values == [0.3, 0.0]
+    assert output["metrics"]["actor/pg_clipfrac"].values == [0.1, 0.2]
+    assert output["metrics"]["grad_norm"] == [[0.4]]
+    assert output["loss"] == [[0.3], [0.0]]
+
+
 @pytest.mark.parametrize("dynamic", [True, False])
 def test_verl_engine_honors_use_dynamic_bsz(dynamic):
     import torch
