@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-# Copyright (c) 2024-2026 ATOM Project Contributors
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """ModelRunner.exit runs once (`still_running` is cleared first), so a MegaMoE
 close error must not cut the rest of the teardown short: every close is
 attempted, and the error is raised only after the dist env, the CUDA graphs,
@@ -22,9 +22,16 @@ def modules():
         )
 
 
-@pytest.mark.parametrize("failing", ["sp_close", "close_mega_operators"])
+@pytest.mark.parametrize(
+    "sp,failing",
+    [
+        (True, "sp_close"),
+        (True, "close_mega_operators"),
+        (False, "close_mega_operators"),
+    ],
+)
 def test_a_failed_megamoe_close_still_releases_everything(
-    modules, monkeypatch, failing
+    modules, monkeypatch, sp, failing
 ):
     mr, mega_cco = modules.runner, modules.mega_cco
     calls = []
@@ -50,11 +57,12 @@ def test_a_failed_megamoe_close_still_releases_everything(
         req_graph=object(),
         kv_cache=object(),
         model=object(),
-        sp_mega_moe=SimpleNamespace(close=close("sp_close")),
+        sp_mega_moe=SimpleNamespace(close=close("sp_close")) if sp else None,
     )
 
     with pytest.raises(RuntimeError, match="close failed"):
         mr.ModelRunner.exit(runner)
-    assert calls == ["sp_close", "close_mega_operators", "destroy", "empty"]
+    closes = ["sp_close"] if sp else []
+    assert calls == closes + ["close_mega_operators", "destroy", "empty"]
     assert runner.req_graph is None
     assert not hasattr(runner, "kv_cache") and not hasattr(runner, "model")

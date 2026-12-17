@@ -192,7 +192,7 @@ def test_layers_share_one_megamoe_on_the_borrowed_communicator(fresh_state):
     assert _build(fresh_state, situ_beta=beta.clone()) is first
     assert Mega.built == [first]
     assert first.communicator is fresh_state.manager.comm
-    assert fresh_state.manager.sizes == [ARENA_BYTES + mega_cco.CCO_DEVCOMM_BYTES]
+    assert fresh_state.manager.sizes == [ARENA_BYTES + mv2._CCO_DEVCOMM_BYTES]
     assert first.recipe.combine_wires == ("bf16", "fp4")
     assert first._atom_dev_comm is fresh_state.manager.comm.dev_comms[0]
     assert first._atom_per_rank_size == ARENA_BYTES

@@ -34,11 +34,7 @@ from aiter.ops.flydsl.moe_common import GateMode
 
 import atom.model_ops.fused_moe.modular_kernel as mk
 from atom.model_ops.fused_moe.config import FusedMoEQuantConfig
-from atom.model_ops.fused_moe.mega_cco import (
-    CCO_DEVCOMM_BYTES,
-    mega_communicator,
-    register_closer,
-)
+from atom.model_ops.fused_moe.mega_cco import mega_communicator, register_closer
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
@@ -148,6 +144,10 @@ def accepts_local_replica_shared_expert() -> bool:
     (ROCm/aiter#8734), so the shared expert stays a separate MLP there."""
     return _MEGA_STAGE1_FUSED
 
+
+# The one VMM granule a DevComm's resource window takes; init_mega_transport
+# creates one on the communicator it sizes.
+_CCO_DEVCOMM_BYTES = 2 << 20
 
 # Set once every rank has been checked to run the same MegaMoE settings.
 _SETTINGS_AGREED = False
@@ -351,7 +351,7 @@ def init_mega_transport(
     # MegaMoE's arena -- exactly what the constructor allocates -- plus the
     # DevComm created below, asked for in full before the communicator exists.
     per_rank_vmm = (
-        MegaMoEGfx1250.required_vmm_bytes(recipe, geometry) + CCO_DEVCOMM_BYTES
+        MegaMoEGfx1250.required_vmm_bytes(recipe, geometry) + _CCO_DEVCOMM_BYTES
     )
     comm = mega_communicator(
         all2all_manager,

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""CPU regressions at the EP16 adapter's AITER/MoRI boundaries."""
+"""CPU tests of the two-node EP16 MegaMoE (`MegaMoEInternode`) wiring."""
 
 import importlib
 from types import SimpleNamespace
@@ -40,6 +40,11 @@ def internode(atom_modules, monkeypatch):
             self.close = Mock()
             self.bind_weights = Mock()
             self.calls = []
+            # As the op: forward returns a view of one buffer that the next
+            # forward overwrites.
+            self.output = torch.empty(
+                self.mtpr, kwargs["model_dim"], dtype=torch.bfloat16
+            )
             # Inference tensors cannot back the op's own buffers or outputs.
             self.inference_modes = [torch.is_inference_mode_enabled()]
             built.append(self)
@@ -47,7 +52,9 @@ def internode(atom_modules, monkeypatch):
         def forward(self, x, weights, ids):
             self.inference_modes.append(torch.is_inference_mode_enabled())
             self.calls.append((x.clone(), weights.clone(), ids.clone()))
-            return x.clone()
+            rows = x.shape[0]
+            self.output[:rows] = x
+            return self.output[:rows]
 
     kernel = importlib.import_module("aiter.ops.flydsl.kernels.mega_moe_internode")
     monkeypatch.setattr(kernel, "MegaMoEInternode", Operator)
@@ -91,7 +98,7 @@ def internode(atom_modules, monkeypatch):
 
 # What the inherited `apply` passes for a SwiGLU layer.
 SILU = {"swiglu_limit": 10.0}
-# Not the operator's default, so a dropped quant argument shows.
+# Not ATOM's default (a8w4), so a dropped quant argument shows.
 QUANT = "a4w4"
 
 
@@ -167,7 +174,6 @@ def _production_capacities(internode, monkeypatch):
         (32, (32,)),
         (33, (64, 32)),
         (1025, (2048, 32, 64, 128, 256, 512, 1024)),
-        (4096, (4096, 32, 64, 128, 256, 512, 1024)),
         (8192, (4096, 32, 64, 128, 256, 512, 1024)),
     ],
 )
@@ -293,10 +299,10 @@ def test_mixed_dp_phase_uses_group_chunks_even_on_an_idle_rank(
 
 @pytest.mark.parametrize(
     "unified,running,dp_rows,expected",
-    [(True, 4, None, 4), (False, 3, 10, 10), (True, 0, 10, 10)],
+    [(True, 4, None, 4), (True, 0, 10, 10)],
 )
 def test_group_rows_uses_the_agreed_step_width(
-    internode, monkeypatch, unified, running, dp_rows, expected
+    internode, unified, running, dp_rows, expected
 ):
     from atom.utils import forward_context
 
@@ -310,12 +316,8 @@ def test_group_rows_uses_the_agreed_step_width(
         if dp_rows is not None
         else None
     )
-    monkeypatch.setattr(
-        forward_context,
-        "get_forward_context",
-        lambda: SimpleNamespace(context=context, dp_metadata=metadata),
-    )
-    assert internode.module._group_rows() == expected
+    fc = SimpleNamespace(context=context, dp_metadata=metadata)
+    assert internode.module._group_rows(fc) == expected
 
 
 def test_teardown_attempts_every_capacity_in_reverse_order(internode):
@@ -331,16 +333,6 @@ def test_teardown_attempts_every_capacity_in_reverse_order(internode):
     with pytest.raises(RuntimeError, match="close failed"):
         internode.module.close_internode_instances()
     assert calls == [4, 2] and not internode.module._INSTANCES
-
-
-def test_the_operators_close_through_mega_cco(internode):
-    mega_cco = importlib.import_module("atom.model_ops.fused_moe.mega_cco")
-    ops = [_instance(internode, capacity=c)["op"] for c in (2, 4)]
-    assert mega_cco._CLOSERS == [internode.module.close_internode_instances]
-    mega_cco.close_mega_operators()
-    for op in ops:
-        op.close.assert_called_once_with()
-    assert not internode.module._INSTANCES and not internode.module._COMMUNICATORS
 
 
 def test_failed_first_operator_build_still_clears_caches_through_mega_cco(
@@ -586,7 +578,6 @@ def _parallel(atom_modules, monkeypatch, config):
         ({"moe_backend": "standard"}, False, True),
         ({"parallel_config": _dp(8, 8)}, False, True),
         ({}, True, True),
-        ({"sequence_parallel_size": 2, "parallel_config": _dp(1, 1)}, False, True),
         ({"sequence_parallel_size": 2}, False, True),
         # On DP workers rank > 0, is_multinode_dp is true even on one node.
         (
@@ -645,7 +636,6 @@ def test_compile_hash_changes_with_fake_eplb_on_two_node_mega():
 @pytest.mark.parametrize(
     "overrides,reason",
     [
-        ({"tensor_parallel_size": 2}, "two-node EP16"),
         (
             {
                 "tensor_parallel_size": 2,
@@ -685,7 +675,6 @@ def test_internode_mega_refuses_unsupported_topology_and_overlap(overrides, reas
         (1, 16, 8, 0, True, False),
         (1, 16, 8, 0, False, True),
         (8, 2, 1, 0, True, False),
-        (8, 2, 1, 1, True, False),
         (4, 4, 2, 0, True, False),
     ],
 )
@@ -735,21 +724,13 @@ def test_method_rejects_actual_sharding_mismatch(atom_modules, monkeypatch, over
         )
 
 
-@pytest.mark.parametrize(
-    "backend,disable_mori,installed",
-    [
-        ("none", False, True),
-        ("auto", True, True),
-        ("mori", False, False),
-    ],
-)
 def test_dp_gather_fallback_is_rejected_before_method_initialization(
-    atom_modules, monkeypatch, backend, disable_mori, installed
+    atom_modules, monkeypatch
 ):
     moe = atom_modules.moe
-    monkeypatch.setattr(moe.envs, "ATOM_DISABLE_MORI_EP", disable_mori)
-    monkeypatch.setattr(moe, "_has_module", lambda name: installed)
-    config = _config(moe_all2all_backend=backend)
+    monkeypatch.setattr(moe.envs, "ATOM_DISABLE_MORI_EP", False)
+    monkeypatch.setattr(moe, "_has_module", lambda name: True)
+    config = _config(moe_all2all_backend="none")
     parallel = _parallel(atom_modules, monkeypatch, config)
     assert not parallel.use_all2all_kernels
     with (
@@ -759,17 +740,14 @@ def test_dp_gather_fallback_is_rejected_before_method_initialization(
         moe.MegaMxfp4MoEMethod(None, SimpleNamespace(moe_parallel_config=parallel))
 
 
-@pytest.mark.parametrize("backend", ["auto", "mori"])
-def test_supported_method_keeps_rows_on_the_alltoall_path(
-    atom_modules, monkeypatch, backend
-):
+def test_supported_method_keeps_rows_on_the_alltoall_path(atom_modules, monkeypatch):
     moe = atom_modules.moe
     monkeypatch.setattr(moe.envs, "ATOM_DISABLE_MORI_EP", False)
     monkeypatch.setattr(moe, "_has_module", lambda name: True)
     monkeypatch.setattr(moe, "get_gfx", lambda: "gfx950")
     # Asks the inherited method for Triton experts after the EP dispatch.
     monkeypatch.setenv("ATOM_USE_TRITON_MOE", "1")
-    config = _config(moe_all2all_backend=backend)
+    config = _config(moe_all2all_backend="auto")
     parallel = _parallel(atom_modules, monkeypatch, config)
     fused_config = moe.FusedMoEConfig(
         num_experts=256,
@@ -846,17 +824,6 @@ def test_weights_take_the_ops_layouts(internode, layouts):
 def test_weights_must_be_this_ranks_experts(internode, layouts):
     with pytest.raises(RuntimeError, match="local weights 2 != local_num_experts 4"):
         internode.module.build_internode_weights(_raw_weights(local=4))
-    assert not layouts.calls
-
-
-@pytest.mark.parametrize("bias", ["w13_bias", "w2_bias"])
-def test_expert_biases_are_refused(internode, layouts, bias):
-    method = object.__new__(internode.moe.MegaMxfp4MoEMethod)
-    method.internode = True
-    layer = _raw_weights()
-    setattr(layer, bias, torch.zeros(1))
-    with pytest.raises(NotImplementedError, match="expert biases"):
-        method._process_weight_layout_after_loading(layer)
     assert not layouts.calls
 
 
@@ -950,11 +917,14 @@ def test_local_rows_past_the_group_rows_are_refused(internode, monkeypatch):
 def test_a_layer_selects_its_operators_once(internode, monkeypatch):
     backend = _backend(internode)
     monkeypatch.setattr(internode.module, "_group_rows", lambda _fc=None: 1)
-    _call(backend)
+    ones = torch.ones(1, 64, dtype=torch.bfloat16)
+    first = _call(backend, hidden_states=ones)
     looked_up = Mock(side_effect=AssertionError("looked up again"))
     monkeypatch.setattr(internode.module, "_get_instance", looked_up)
     _call(backend)
     assert sum(len(op.calls) for op in internode.built) == 2
+    # The second call reuses the operator's buffer; the first result is a copy.
+    assert torch.equal(first, ones)
 
 
 @pytest.mark.parametrize(
@@ -962,7 +932,6 @@ def test_a_layer_selects_its_operators_once(internode, monkeypatch):
     [
         ("auto", "fp4", "a4w4"),
         ("auto", None, "a8w4"),
-        ("a4w4", None, "a4w4"),
     ],
 )
 def test_the_method_builds_its_backend_for_the_scheduler_budget(

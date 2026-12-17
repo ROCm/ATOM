@@ -2943,10 +2943,6 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
                 build_internode_weights,
             )
 
-            if layer.w13_bias is not None or layer.w2_bias is not None:
-                raise NotImplementedError(
-                    "internode MegaMoE does not support expert biases"
-                )
             build_internode_weights(layer)
             # The raw scales are rebuilt into the op's layouts as well.
             for name in ("w13_weight_scale", "w2_weight_scale"):

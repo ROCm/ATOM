@@ -20,9 +20,6 @@ import torch.distributed as dist
 
 logger = logging.getLogger("atom")
 
-# The one VMM granule a DevComm's resource window takes.
-CCO_DEVCOMM_BYTES = 2 << 20
-
 # The communicators ATOM created for MegaMoE itself (see mega_communicator);
 # close_mega_operators() destroys them.
 _OWN_COMMUNICATORS: list = []

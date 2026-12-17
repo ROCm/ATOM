@@ -959,7 +959,7 @@ class MegaFusedExperts:
         # MegaMoE's GEMMs take no bias (`build_mega_weights` /
         # `build_internode_weights` read no w13_bias / w2_bias), so a biased
         # layer would run with its biases dropped. Refused here, at load,
-        # before any build.
+        # before any operator is built.
         if getattr(layer, "has_bias", False) or any(
             getattr(layer, name, None) is not None for name in ("w13_bias", "w2_bias")
         ):

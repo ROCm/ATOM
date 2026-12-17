@@ -1581,6 +1581,7 @@ def test_mega_route_query_asks_for_the_layers_activation(monkeypatch, atom_modul
     from aiter import ActivationType
 
     moe_ops = atom_modules.moe
+    _mega_topology(monkeypatch, moe_ops, two_node=False)
     queried = _stub_fused_route_query(monkeypatch, True)
     moe = SimpleNamespace(
         ep_size=4,

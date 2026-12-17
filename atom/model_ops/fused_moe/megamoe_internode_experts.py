@@ -121,9 +121,10 @@ def _rank_world():
 
 
 def _communicator(family, capacities, *, model_dim, inter_dim, experts, topk, quant):
-    """The cco communicator all ``capacities`` of one operator family allocate
-    on, sized for all of them before the first is built, as the gfx1250
-    MegaMoE sizes its own. Collective over the EP group."""
+    """The cco communicator the ``capacities`` of one operator family allocate
+    their windows on (above 1024 rows, only the rail windows: AITER puts the
+    node-local window on a communicator the operator owns), sized for all of
+    them before the first is built. Collective over the EP group."""
     comm = _COMMUNICATORS.get(family)
     if comm is not None:
         return comm
@@ -218,7 +219,6 @@ def _get_instance(
             )
             inst = {"op": op}
             _INSTANCES[key] = inst
-            register_closer(close_internode_instances)
         if rank == 0:
             logger.info(
                 "[MEGA-INTERNODE] built capacity=%d ep=%d experts/rank=%d topk=%d",
@@ -244,11 +244,9 @@ def _run_chunk(inst, layer, x, ids, wts, start, n):
         return op.forward(x[start:end].contiguous(), wts[start:end], ids[start:end])
 
 
-def _group_rows(fc=None) -> int:
+def _group_rows(fc) -> int:
     """This pass's row count, agreed across ranks (target verify and draft
     passes each use their own), as the single-node Mega path hints it."""
-    if fc is None:
-        fc = forward_context.get_forward_context()
     rows = _max_tokens_hint(fc, pcp_merge=False)
     if rows is not None:
         return rows
