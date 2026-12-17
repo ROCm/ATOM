@@ -427,6 +427,26 @@ def test_a_ref_into_a_definitions_array_carries_what_it_refers_to():
     assert not feed(matcher([tool(params)]), HEAD + arg("a", '{"v": "x"}', "object"))
 
 
+def test_a_ref_into_a_lone_any_of_branch_still_resolves(grammar_on):
+    """A lone ``anyOf`` branch stands for its schema, but not where a ref
+    points into it: ``#/$defs/L/anyOf/0`` must still name the branch."""
+    params = {
+        "type": "object",
+        "properties": {
+            "a": {
+                "type": "object",
+                "properties": {"v": {"$ref": "#/$defs/L/anyOf/0"}},
+                "required": ["v"],
+            }
+        },
+        "$defs": {"L": {"anyOf": [{"type": "integer"}]}},
+    }
+    good = HEAD + arg("a", '{"v": 3}', "object") + END_CALL
+    assert feed(matcher([tool(params)]), good)
+    assert not feed(matcher([tool(params)]), HEAD + arg("a", '{"v": "x"}', "object"))
+    assert _configure(_params(), COMPILING, tools=[tool(params)])
+
+
 def test_a_dynamic_ref_carries_every_definition():
     """A `$dynamicRef` resolves by its dynamic anchor, not a path."""
     params = {
