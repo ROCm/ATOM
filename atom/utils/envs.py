@@ -91,6 +91,18 @@ def _runs_on_gfx950() -> bool:
         return False
 
 
+@functools.lru_cache(maxsize=1)
+def _runs_on_gfx1250() -> bool:
+    """The GPU this process runs on is MI455X (gfx1250); False where it cannot
+    tell (no aiter, no GPU)."""
+    try:
+        from aiter.jit.utils.chip_info import get_gfx_runtime
+
+        return get_gfx_runtime() == "gfx1250"
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _graph_side_streams_default() -> str:
     # Off where HIP's pool has more than four hardware queues (HIP's default
     # is four) on MI355X: there the fifth queue is the first on the launch

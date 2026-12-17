@@ -17,6 +17,7 @@ def backend_imports():
         yield
 
 
+@pytest.mark.parametrize("arch", ["gfx950", "gfx1250"])
 @pytest.mark.parametrize(
     "dtype,dpa,decoder_replay,exclusion,fusion",
     [
@@ -47,7 +48,7 @@ def backend_imports():
     ],
 )
 def test_prefill_window_fusion_policy(
-    monkeypatch, dtype, dpa, decoder_replay, exclusion, fusion
+    monkeypatch, arch, dtype, dpa, decoder_replay, exclusion, fusion
 ):
     import json
     from pathlib import Path
@@ -88,9 +89,9 @@ def test_prefill_window_fusion_policy(
 
     monkeypatch.setattr(CommonAttentionBuilder, "__init__", initialize_base)
     monkeypatch.setattr(DeepseekV41MetadataBuilder, "_page_bound", lambda *_: 4)
-    monkeypatch.setattr(
-        backend.envs, "_runs_on_gfx950", lambda: exclusion != "other_arch"
-    )
+    gfx = "gfx942" if exclusion == "other_arch" else arch
+    monkeypatch.setattr(backend.envs, "_runs_on_gfx950", lambda: gfx == "gfx950")
+    monkeypatch.setattr(backend.envs, "_runs_on_gfx1250", lambda: gfx == "gfx1250")
     monkeypatch.setattr(
         backend,
         "configured_a8w4_attention",

@@ -208,14 +208,14 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             self.add_step_planner(score_planner)
         # Producer-side SWA window fusion, TP or DP attention, decoder bounded
         # replay on or off. It covers FP8 KV and A8W4 (FP4 KV) attention and was
-        # measured on gfx950 alone; every other configuration keeps the plain
-        # snapshot and deferred commit.
+        # measured on gfx950 and gfx1250; every other configuration keeps the
+        # plain snapshot and deferred commit.
         fp8 = self.geometry.kv_dtype == "fp8"
         self._prefill_window_fusion = (
             model_runner.config.plugin_config is None
             and not model_runner.config.disagg_is_decode
             and not model_runner.config.enable_tbo
-            and envs._runs_on_gfx950()
+            and (envs._runs_on_gfx950() or envs._runs_on_gfx1250())
             and (fp8 or configured_a8w4_attention(model_runner.config, self.device))
         )
         # Prefill TBO microbatches publish their steps into `ub{i}_` copies of
