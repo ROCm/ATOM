@@ -149,6 +149,203 @@ def test_int64_lists_keep_triton(fp8_sparse_attention, monkeypatch):
     assert not fp8_sparse_attention.hip_applies(*_cpu_call(torch.int64))
 
 
+def _planes(rows=8, data_offset=0, scale_offset=0, data_stride=DIM, scale_stride=16):
+    """A `(data, scale)` byte plane pair; `*_offset` bytes into an aligned
+    buffer, `*_stride` the row stride in bytes."""
+    data = torch.zeros(rows * data_stride + 16, dtype=torch.uint8)
+    scale = torch.zeros(rows * scale_stride + 16, dtype=torch.uint8)
+    return (
+        data[data_offset:][: rows * data_stride].view(rows, data_stride)[:, :DIM],
+        scale[scale_offset:][: rows * scale_stride].view(rows, scale_stride)[:, :16],
+    )
+
+
+def _query(tokens=8, heads=16, dim=DIM, dtype=torch.bfloat16):
+    return torch.zeros(tokens, heads, dim, dtype=dtype)
+
+
+@pytest.fixture
+def ready(hip, monkeypatch):
+    """The kernel built, so `applies` decides on the call alone."""
+    monkeypatch.setattr(hip, "_ready", lambda device: True)
+
+
+def _misaligned_query():
+    # 4 bf16 elements (8 bytes) into an aligned buffer.
+    return torch.zeros(8 * 16 * DIM + 8, dtype=torch.bfloat16)[4:][: 8 * 16 * DIM].view(
+        8, 16, DIM
+    )
+
+
+def _strided_query(rows):
+    # A query whose token stride (rows=0) or head stride (rows=1) is odd.
+    width = 16 * DIM + 1 if rows == 0 else DIM + 1
+    if rows == 0:
+        return torch.zeros(8, width, dtype=torch.bfloat16)[:, : 16 * DIM].unflatten(
+            1, (16, DIM)
+        )
+    return torch.zeros(8, 16, width, dtype=torch.bfloat16)[..., :DIM]
+
+
+def test_applies_a_well_formed_call(hip, ready):
+    assert hip.applies(_query(), _planes(), _planes())
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        _query(dim=576),
+        _query(heads=17),
+        _query(dtype=torch.float32),
+        _strided_query(0),
+        _strided_query(1),
+        _misaligned_query(),
+    ],
+    ids=[
+        "dim_576",
+        "17_heads",
+        "float32",
+        "token_stride_odd",
+        "head_stride_odd",
+        "query_offset_8_bytes",
+    ],
+)
+def test_applies_refuses_a_query_the_kernel_cannot_load(hip, ready, query):
+    assert not hip.applies(query, _planes(), _planes())
+
+
+@pytest.mark.parametrize("source", [0, 1], ids=["csa_pool", "swa_kv"])
+@pytest.mark.parametrize(
+    "plane",
+    [
+        {"data_stride": 2 * DIM},
+        {"scale_stride": 32},
+        {"data_offset": 8},
+        {"scale_offset": 8},
+    ],
+    ids=[
+        "data_row_stride",
+        "scale_row_stride",
+        "data_offset_8_bytes",
+        "scale_offset_8_bytes",
+    ],
+)
+def test_applies_refuses_a_plane_the_kernel_cannot_load(hip, ready, source, plane):
+    pool, kv = _planes(), _planes()
+    bad = _planes(**plane)
+    assert not hip.applies(_query(), *((bad, kv) if source == 0 else (pool, bad)))
+
+
+def test_applies_refuses_planes_of_another_width(hip, ready):
+    # Row strides of 512 and 16 bytes, so only the width can refuse them.
+    data, scale = _planes()
+    narrow_data = torch.zeros(8, DIM, dtype=torch.uint8)[:, :256]
+    narrow_scale = torch.zeros(8, 16, dtype=torch.uint8)[:, :8]
+    assert not hip.applies(_query(), (narrow_data, scale), (data, scale))
+    assert not hip.applies(_query(), (data, scale), (data, narrow_scale))
+
+
+class _Launches:
+    """The kernels `sparse_attn_v41_paged_2src_fp8kv` launches, by name."""
+
+    def __init__(self):
+        self.names = []
+
+    def kernel(self, name):
+        return _Launch(self.names, name)
+
+
+class _Launch:
+    def __init__(self, names, name):
+        self.names, self.name = names, name
+
+    def __getitem__(self, grid):
+        return lambda *args, **kwargs: self.names.append(self.name)
+
+
+@pytest.fixture
+def route(fp8_sparse_attention, hip, monkeypatch, device, ready):
+    """`route(tokens, **kwargs)`: "hip" or "triton", whichever kernel
+    `sparse_attn_v41_paged_2src_fp8kv` launches for a split-KV call on the
+    80-CU gfx942, the kernels themselves replaced by recorders."""
+    fsa = fp8_sparse_attention
+    launches = _Launches()
+    monkeypatch.setenv("ATOM_DSV41_FP8_KV_HIP", "1")
+    device("gfx942", 80)
+    monkeypatch.setattr(
+        hip, "split_partials", lambda *args: launches.names.append("hip")
+    )
+    monkeypatch.setattr(fsa, "_mxfp8_2src_kernel", launches.kernel("triton"))
+    monkeypatch.setattr(
+        fsa, "_sparse_attn_v4_split_combine_kernel", launches.kernel("combine")
+    )
+    monkeypatch.setattr(fsa, "_csa_num_splits", lambda *args: 2)
+    monkeypatch.setattr(fsa.triton, "cdiv", lambda a, b: -(-a // b))
+
+    def run(tokens=8, lists=None, **kwargs):
+        # 640 keys a token: room for the HIP kernel's 20 splits.
+        if lists is None:
+            lists = (
+                torch.zeros(tokens * 600, dtype=torch.int32),
+                torch.zeros(tokens + 1, dtype=torch.int32),
+                torch.zeros(tokens * 40, dtype=torch.int32),
+                torch.zeros(tokens + 1, dtype=torch.int32),
+            )
+        prefix, prefix_ptr, extend, extend_ptr = lists
+        launches.names.clear()
+        fsa.sparse_attn_v41_paged_2src_fp8kv(
+            _query(tokens),
+            _planes(),
+            prefix,
+            prefix_ptr,
+            _planes(),
+            extend,
+            extend_ptr,
+            torch.zeros(16),
+            0.1,
+            **kwargs,
+        )
+        return "hip" if "hip" in launches.names else "triton"
+
+    return run
+
+
+def test_split_call_takes_the_hip_kernel(route):
+    assert route() == "hip"
+
+
+def test_fewer_than_six_tokens_keep_triton(route):
+    assert route(tokens=6) == "hip"
+    assert route(tokens=5) == "triton"
+
+
+def test_a_non_contiguous_csr_list_keeps_triton(route):
+    tokens = 8
+    wide = torch.zeros(tokens * 1200, dtype=torch.int32)
+    lists = (
+        wide[::2],
+        torch.zeros(tokens + 1, dtype=torch.int32),
+        torch.zeros(tokens * 40, dtype=torch.int32),
+        torch.zeros(tokens + 1, dtype=torch.int32),
+    )
+    assert not lists[0].is_contiguous()
+    assert route(lists=lists) == "triton"
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"block_k": 16},
+        {"split_block_k": 16},
+        {"num_warps": 4},
+        {"num_splits": 1},
+    ],
+    ids=["block_k", "split_block_k", "num_warps", "one_split"],
+)
+def test_a_tuning_override_keeps_triton(route, override):
+    assert route(**override) == "triton"
+
+
 @pytest.fixture
 def fresh_kernel(hip):
     hip._kernel.cache_clear()

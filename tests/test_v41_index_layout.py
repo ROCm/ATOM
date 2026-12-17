@@ -179,7 +179,13 @@ def test_dsa_rejects_incompatible_explicit_layout(dtype, layout, index_topk, err
 
 
 @pytest.fixture
-def cache_cls():
+def warm_ups():
+    """The devices a cache asked `warm_up_hip` to build the HIP kernel for."""
+    return []
+
+
+@pytest.fixture
+def cache_cls(warm_ups):
     # Load the actual allocation class independently of the module's GPU
     # scorers/writers. All storage and view arithmetic below runs on CPU.
     path = ROOT / "atom/model_ops/attentions/deepseek_v41/cache.py"
@@ -195,7 +201,7 @@ def cache_cls():
         "FP4_MFMA": FP4_MFMA,
         "IndexUnits": IndexUnits,
         # The GPU-only HIP kernel build of an FP8 cache; no device here.
-        "warm_up_hip": lambda device: None,
+        "warm_up_hip": warm_ups.append,
     }
     # The quantized cache uses the production CPU view helper; load it without
     # importing the GPU writers in the same module.
@@ -214,6 +220,14 @@ def cache_cls():
         namespace,
     )
     return namespace["PagedAttentionCache"]
+
+
+@pytest.mark.parametrize(
+    "kv_dtype, builds", [("fp8", True), ("bf16", False), ("fp4", False)]
+)
+def test_only_an_fp8_cache_builds_the_hip_kernel(cache_cls, warm_ups, kv_dtype, builds):
+    cache_cls(_geometry("mfma", kv_dtype=kv_dtype), 2, 1, "cpu")
+    assert warm_ups == (["cpu"] if builds else [])
 
 
 @pytest.mark.parametrize("layout", ["preshuffle", "mfma", "natural"])
