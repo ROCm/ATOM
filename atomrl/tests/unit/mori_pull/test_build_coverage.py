@@ -12,7 +12,11 @@ from atomrl.mori_pull.derive.source_map import (
     CheckpointTensor,
     capture,
 )
-from atomrl.mori_pull.planning.builder import _add_casts, _require_full_coverage
+from atomrl.mori_pull.planning.builder import (
+    _add_casts,
+    _not_synced,
+    _require_full_coverage,
+)
 from atomrl.mori_pull.planning.verify import verify_plan
 from mori.pull.plan.plan import plan_rounds
 
@@ -152,3 +156,28 @@ def test_sources_of_two_dtypes_are_refused():
     assert report["dtype_mismatch"] == ["w"] and not report["casts"]
     with pytest.raises(RuntimeError, match="dtype differs from its trainer source"):
         _require_full_coverage(report, [0])
+
+
+def _params(**valid):
+    from types import SimpleNamespace
+
+    return {n: SimpleNamespace(valid=v) for n, v in valid.items()}
+
+
+def test_computed_and_changed_parameters_are_left_to_the_engine():
+    classes = {"a": "identity", "b": "computed", "c": "changed"}
+    params = _params(a=True, b=False, c=True)
+    assert _not_synced(classes, ["a"], {}, params, [0]) == ["b", "c"]
+
+
+def test_a_copied_parameter_without_a_usable_map_fails_the_build():
+    classes = {"a": "identity", "b": "view"}
+    with pytest.raises(RuntimeError, match="would never be synced"):
+        _not_synced(classes, [], {}, _params(a=False, b=True), [0])
+    with pytest.raises(RuntimeError, match="would never be synced"):
+        _not_synced(classes, ["a"], {}, _params(a=True), [0])  # b missing from map
+
+
+def test_a_view_filled_from_its_source_is_not_lost():
+    classes = {"a": "identity", "v": "view"}
+    assert _not_synced(classes, ["a"], {"v": {}}, _params(a=True), [0]) == []
