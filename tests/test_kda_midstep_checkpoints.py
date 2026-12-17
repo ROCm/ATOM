@@ -611,25 +611,28 @@ def test_public_forward_reaches_the_prefill_and_checkpoint_writer(
 
 
 @pytest.mark.parametrize(
-    "model_type, sparse, ssm_dtype, off",
+    "model_type, sparse, ssm_dtype, pp, off",
     [
-        ("kimi_linear", True, torch.float32, True),
-        ("kimi_linear", True, torch.bfloat16, False),
-        ("kimi_linear", False, torch.float32, False),
-        ("glm5_next_text", True, torch.float32, False),
+        ("kimi_linear", True, torch.float32, 1, True),
+        ("kimi_linear", True, torch.bfloat16, 1, False),
+        ("kimi_linear", True, torch.float32, 8, False),
+        ("kimi_linear", False, torch.float32, 1, False),
+        ("glm5_next_text", True, torch.float32, 1, False),
     ],
-    ids=["kimi-k3.1", "kimi-k3.1-bf16-pool", "kimi-k3", "glm"],
+    ids=["kimi-k3.1", "kimi-k3.1-bf16-pool", "kimi-k3.1-pp", "kimi-k3", "glm"],
 )
 def test_only_kimi_k31_on_an_fp32_pool_leaves_mains_path(
-    model_type, sparse, ssm_dtype, off, k3_modules
+    model_type, sparse, ssm_dtype, pp, off, k3_modules
 ):
     """Kimi-K3 (no DSA indexer) and GLM-5.3-Flash, whose KDA is the same
     layer class, keep main's prefill: the builder never routes their steps to
-    the tile conv or the paged state."""
+    the tile conv or the paged state. Neither does a pipeline stage (the P/D
+    prefill runs PP8 x TP1), where the new routes were never measured."""
     builder = SimpleNamespace(
         model_runner=SimpleNamespace(
             hf_text_config=SimpleNamespace(model_type=model_type),
             has_mla_indexer=sparse,
+            config=SimpleNamespace(pipeline_parallel_size=pp),
         ),
         _state_dtypes=lambda: (torch.bfloat16, ssm_dtype),
     )

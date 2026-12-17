@@ -380,7 +380,30 @@ CASES = {
     "fresh-rungs-end": ([12], [0], [2], [(0, 5, 4, 0, 2), (0, 6, 8, 0, 2)], 12),
     "rows": ([5, 9], [3, 0], [2, 3], [(1, 6, 7, 0, 3), (0, 7, 5, 1, 2)], 14),
     "token-graph-pad": ([9], [5], [2], [(0, 6, 8, 0, 2)], 16),
+    # Both blocks short and resumed: a 5-token row, then a 4-token block of
+    # two rows, each on the token recurrence.
+    "tail-rows": ([9, 4], [5, 3], [2, 3], [(0, 6, 5, 0, 2)], 13),
 }
+
+
+def tail_recurrence(calls):
+    """A stand-in `fused_sigmoid_gating_delta_rule_update` doing `recurrence`'s
+    math: each row starts from `ssm_state_indices_in[row, 0]` and writes its
+    state after token t where `ssm_state_indices[row, t]` is a slot."""
+
+    def run(*, q, k, v, o, initial_state, cu_seqlens, **kw):
+        calls.append(cu_seqlens.tolist())
+        read, write = kw["ssm_state_indices_in"], kw["ssm_state_indices"]
+        bounds = cu_seqlens.tolist()
+        for i in range(len(bounds) - 1):
+            state = initial_state[int(read[i, 0])].clone()
+            for j, t in enumerate(range(bounds[i], bounds[i + 1])):
+                state = 0.5 * state + v[0, t, :, :, None] * k[0, t, :, None, :]
+                o[t] = (state * q[0, t, :, None, :]).sum(-1)
+                if int(write[i, j]) >= 0:
+                    initial_state[int(write[i, j])] = state
+
+    return run
 
 
 @pytest.mark.parametrize("case", CASES)
@@ -388,6 +411,14 @@ def test_the_split_leaves_what_the_heads_leave(case, monkeypatch, k3, cpu_writer
     scheduled, cached, slots, targets, height = CASES[case]
     if case == "fresh-rungs-end":
         targets = targets + [(0, 7, 12, 1, 2)]
+    tail_calls = []
+    if case == "tail-rows":
+        monkeypatch.setattr(k3.split, "TAIL_RECURRENT_MAX", 6)
+        monkeypatch.setattr(
+            k3.split,
+            "fused_sigmoid_gating_delta_rule_update",
+            tail_recurrence(tail_calls),
+        )
     g = torch.Generator().manual_seed(0)
     H, K, D = 1, 2, 4
     q, k, v, gate = (torch.randn(1, height, H, K, generator=g) for _ in range(4))
@@ -433,6 +464,7 @@ def test_the_split_leaves_what_the_heads_leave(case, monkeypatch, k3, cpu_writer
         out = layer._settle_prefill(q, k, v, gate, beta, initial, meta, x, conv, pool)
         left[on] = (out[:, : cu[-1]], pool, conv)
 
+    assert tail_calls == ([[0, 5], [0, 4, 8]] if case == "tail-rows" else [])
     for heads, split in zip(left["0"], left["1"]):
         torch.testing.assert_close(split, heads, rtol=0, atol=0)
     written = sorted({t[1] for t in targets} | set(slots))
