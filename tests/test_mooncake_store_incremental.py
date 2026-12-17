@@ -12,6 +12,8 @@ that record every call and the thread it ran on.
 from __future__ import annotations
 
 import array
+import itertools
+import math
 import threading
 import time
 
@@ -365,8 +367,14 @@ def test_a_block_evicted_before_the_prewrite_truncates_it(incremental_env):
     _finish(scheduler, manager, seq)
     _recycle(manager, range(1000, 1048))
     manager.kv.allocate(table[5])  # chunk 2's last block is overwritten
-    [save] = _saves(scheduler.build_connector_meta())
-    assert save.chunk_hashes == prompt_chunk_hashes(seq, CHUNK)[: 2 * 16]
+    saved: dict = {}
+    meta = scheduler.build_connector_meta()
+    for _ in range(20):
+        if not _saves(meta) and not scheduler._incr_records:
+            break
+        meta = _drain_saves(scheduler, manager, meta, saved)
+    # Put piece by piece (the pin cap is 4 blocks here): what is resident.
+    assert saved[seq.id] == [(0, 16)]
     assert scheduler.get_statistics()["truncated_late_saves"] == 1
 
 
@@ -516,3 +524,82 @@ def test_abandoned_save_releases_its_writing_chunks(incremental_env, monkeypatch
     assert scheduler._incr_writes == {}
     hashes = prompt_chunk_hashes(seq, CHUNK)
     assert chunk_digest(hashes, 0) not in scheduler._incr_state
+
+
+# --- pre-write source pins (T62: the first GPU smoke deadlocked) --------------
+
+
+def _drain_saves(scheduler, manager, meta, saved):
+    """Complete every save of `meta` as the workers and engine would: the store
+    terminal, then the engine frees what became source-safe. Returns the next
+    step's metadata."""
+    for request in _saves(meta):
+        start = request.save_spec.skip_leading_tokens
+        end = len(request.chunk_hashes) // keys.DIGEST_BYTES * CHUNK
+        saved.setdefault(request.req_id, []).append((start, end))
+        scheduler.connector_completion(_store(request.save_operation))
+    for blocks in scheduler.take_source_safe_releases():
+        manager.free_leased_blocks(blocks)
+    return scheduler.build_connector_meta()
+
+
+def test_prewrite_pins_are_bounded_so_admission_is_not_starved(incremental_env):
+    """Records that all turn cold at once must not pin the whole pool.
+
+    The smoke: ~350 records promoted in one burst, each late save claiming its
+    whole resident prefix until its chunks were packed, left the KV pool 99.7%
+    used with nothing running and admission starved. Here six records of 8
+    blocks fill 48 of 64 blocks; a newcomer needing 40 blocks must still be
+    admissible while the pre-writes run, and every record is still put whole.
+    """
+    scheduler, manager, _ = _scheduler(blocks=64)
+    scheduler._incr_tail = 1.0  # every record is cold at once
+    seqs = []
+    for index in range(6):
+        seq = _computed(manager, range(index * 1000, index * 1000 + 32))
+        scheduler.update_state_after_alloc(seq)
+        _finish(scheduler, manager, seq)
+        seqs.append(seq)
+    newcomer = Sequence(
+        list(range(9000, 9160)), BLOCK, sampling_params=SamplingParams()
+    )
+    meta = scheduler.build_connector_meta()
+    saved: dict = {}
+    for _ in range(200):
+        cap = max(
+            CHUNK // BLOCK,
+            math.ceil(
+                manager.kv.num_usable_blocks
+                * getattr(incremental_mod, "_PIN_FRACTION", 0.05)
+            ),
+        )
+        assert manager.kv.num_used <= cap
+        assert manager.can_allocate(newcomer, record=False) >= 0
+        if not _saves(meta) and not scheduler._incr_records:
+            break
+        meta = _drain_saves(scheduler, manager, meta, saved)
+    assert not scheduler._incr_records
+    assert manager.kv.num_used == 0
+    for seq in seqs:
+        ranges = sorted(saved[seq.id])
+        assert ranges[0][0] == 0 and ranges[-1][1] == 32
+        assert all(a[1] == b[0] for a, b in itertools.pairwise(ranges))
+
+
+def test_a_truncated_piece_drops_the_rest_of_its_record(incremental_env):
+    """Past an evicted block the Store would hold chunks no lookup reaches."""
+    scheduler, manager, _ = _scheduler(blocks=64)
+    scheduler._incr_tail = 1.0
+    seq = _computed(manager, range(64))  # 16 blocks, larger than one piece
+    table = list(seq.block_table)
+    scheduler.update_state_after_alloc(seq)
+    _finish(scheduler, manager, seq)
+    manager.kv.allocate(table[3])  # chunk 1's last block is overwritten
+    meta = scheduler.build_connector_meta()
+    saved: dict = {}
+    for _ in range(20):
+        if not _saves(meta) and not scheduler._incr_records:
+            break
+        meta = _drain_saves(scheduler, manager, meta, saved)
+    assert saved[seq.id] == [(0, 8)]
+    assert not scheduler._incr_records

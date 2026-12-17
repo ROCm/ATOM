@@ -18,7 +18,11 @@ Mooncake Store scheduler:
    was evicted already, goes back into the save tracker as a finished,
    released request: the late save reacquires the still-resident prefix by
    hash (`_late_save_source`), and an evicted block truncates it there
-   (``truncated_late_saves``). Leading chunks this scheduler knows are
+   (``truncated_late_saves``) and drops the rest of the record. Those late
+   saves pin their blocks until the workers pack them, so all of them
+   together pin at most `_PIN_FRACTION` of the pool: a record goes out in
+   pieces of what the cap leaves, the next once the previous left the
+   tracker, and the scan stops promoting at the cap. Leading chunks this scheduler knows are
    written or being written are skipped. A newer record whose prefix covers
    an older one (same chain digest at the older's last chunk) drops the older.
 3. **Delete on reuse.** Chunks a request reuses from HBM (at admission, up to
@@ -46,6 +50,7 @@ base: no state map, no tail scan, no removal worker.
 from __future__ import annotations
 
 import logging
+import math
 import time
 from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass
@@ -68,6 +73,9 @@ DELETING = "deleting"
 # chunk is "unknown": a pre-write puts it (the worker's put of an existing key
 # moves nothing) and a delete removes it at once.
 _STATE_CAP = 1 << 18
+# Blocks the pre-writes' late saves may pin at once, as a fraction of the KV
+# pool (at least one chunk): each pins its range until the workers pack it.
+_PIN_FRACTION = 0.05
 # Seconds between two scans of the deferred records against the LRU tail.
 _CHECK_INTERVAL_S = 0.5
 # Seconds from a reuse to its removal: past the read lease (10 s by master
@@ -137,6 +145,8 @@ class StoreIncrementalMixin:
         self._incr_done: deque = deque()
         # sid -> (seq, load operation, hbm tokens, transfer end tokens).
         self._incr_loads: dict[str, tuple] = {}
+        # sid -> (seq, blocks) of each promoted piece still being put.
+        self._incr_pins: dict[str, tuple] = {}
         self._incr_next_check = 0.0
         self._incr_next_stats = time.monotonic() + _STATS_INTERVAL_S
         self.incremental_stats: Counter = Counter()
@@ -338,10 +348,24 @@ class StoreIncrementalMixin:
             for block_id, block_hash in record.samples
         )
 
-    def _incr_promote(self, sid: str, record: _Deferred) -> None:
-        """Put the record back into the save tracker as a finished request."""
+    def _incr_promote(self, sid: str, record: _Deferred, budget: int) -> int:
+        """Put the record's next piece back into the save tracker as a finished
+        request; returns the blocks its late save will pin.
+
+        A piece is at most ``budget`` blocks (at least one chunk): the late save
+        claims every block of its range until the workers pack it, so a record
+        larger than that goes out piece by piece, the next once the previous
+        left the tracker. The record stays until its last piece is promoted.
+        """
         seq = record.seq
         chunk = int(self.chunk_size)
+        per_block = int(self.virtual_block_size)
+        entry = self._save_tracker.get(sid)
+        if entry is not None:
+            if entry[0] is not seq:  # the request id was reused
+                self._incr_drop(sid)
+                self.incremental_stats["prewrite_dropped"] += 1
+            return 0  # its previous piece is still being put
         hashes = prompt_chunk_hashes(seq, chunk)
         state = self._incr_state
         start, end = record.saved // chunk, record.frontier // chunk
@@ -350,7 +374,7 @@ class StoreIncrementalMixin:
             state.get(digest) == DELETING and digest not in self._incr_queued
             for digest in digests
         ):
-            return  # a removal is in flight: put after it, next scan
+            return 0  # a removal is in flight: put after it, next scan
         for digest in digests:
             if digest in self._incr_queued:
                 # Still in the Store: keep it rather than remove and re-put.
@@ -362,17 +386,60 @@ class StoreIncrementalMixin:
             STORED,
         ):
             start += 1
-        self._incr_drop(sid)
         if start >= end:
+            self._incr_drop(sid)
             self.incremental_stats["prewrite_skipped"] += 1
-            return
-        if sid in self._save_tracker:
-            self.incremental_stats["prewrite_dropped"] += 1
-            return
+            return 0
+        piece_chunks = max(1, (budget * per_block) // chunk)
+        stop = min(end, start + piece_chunks)
+        if stop < end:
+            record.saved = stop * chunk
+        else:
+            self._incr_drop(sid)
         seq._offload_finished = True
         seq._offload_released = True
+        # The late save's frontier: this piece's end.
+        seq._offload_finished_cached_tokens = stop * chunk
         self._save_tracker[sid] = [seq, start * chunk]
+        blocks = -(-((stop - start) * chunk) // per_block)
+        self._incr_pins[sid] = (seq, blocks)
         self.incremental_stats["prewrites"] += 1
+        return blocks
+
+    def _incr_pinned_blocks(self) -> int:
+        """Blocks the promoted pieces pin: an estimate until the late save
+        claims them, then what its lease still holds."""
+        pinned = 0
+        for sid, (seq, estimate) in list(self._incr_pins.items()):
+            lease = self._save_lease_blocks.get(id(seq))
+            entry = self._save_tracker.get(sid)
+            tracked = entry is not None and entry[0] is seq
+            if lease:
+                pinned += len(lease)
+            elif tracked and sid not in self._save_inflight:
+                pinned += estimate  # promoted, not emitted yet
+            elif not tracked:
+                del self._incr_pins[sid]
+        return pinned
+
+    def _incr_pin_cap(self) -> int:
+        kv = self._block_manager.kv
+        return max(
+            int(self.chunk_size) // int(self.virtual_block_size),
+            math.ceil(int(kv.num_usable_blocks) * _PIN_FRACTION),
+        )
+
+    def _late_save_source(self, seq, saved, aligned):
+        source = super()._late_save_source(seq, saved, aligned)
+        if self._incremental and (source is None or source[0] < aligned):
+            # Truncated: past the evicted block the Store would hold chunks no
+            # lookup reaches, so the rest of the record goes too.
+            sid = str(seq.id)
+            record = self._incr_records.get(sid)
+            if record is not None and record.seq is seq:
+                self._incr_drop(sid)
+                self.incremental_stats["prewrite_truncated_dropped"] += 1
+        return source
 
     # -- removals ------------------------------------------------------------
     def _incr_set(self, digest: bytes, value: str) -> None:
@@ -391,8 +458,9 @@ class StoreIncrementalMixin:
             digest = chunk_digest(hashes, index)
             current = self._incr_state.get(digest)
             if current == WRITING:
+                if digest not in self._incr_after_write:
+                    self.incremental_stats["removals_after_write"] += 1
                 self._incr_after_write[digest] = (due, sid, owner)
-                self.incremental_stats["removals_after_write"] += 1
             elif current != DELETING:
                 self._incr_set(digest, DELETING)
                 batch.append(digest)
@@ -499,9 +567,16 @@ class StoreIncrementalMixin:
             kv = self._block_manager.kv
             coldest = getattr(kv, "coldest_cached_ids", None)
             tail = coldest(self._incr_tail) if coldest is not None else None
+            # The late saves' pins are bounded (`_PIN_FRACTION`): records
+            # that all turn cold at once must not pin the pool admission needs.
+            cap = self._incr_pin_cap()
+            pinned = self._incr_pinned_blocks()
             for sid, record in list(self._incr_records.items()):
+                if cap - pinned < 1:
+                    self.incremental_stats["prewrite_pin_capped"] += 1
+                    break
                 if self._incr_ready(record, tail):
-                    self._incr_promote(sid, record)
+                    pinned += self._incr_promote(sid, record, cap - pinned)
         if now >= self._incr_next_stats:
             self._incr_next_stats = now + _STATS_INTERVAL_S
             logger.info(
