@@ -113,9 +113,11 @@ Two things in this image are not usable as they stand:
   tree) ahead of the mounted one. `run_docker.sh` puts `/workspace/atomrl`
   first again after the entrypoint. Without that, the run fails with
   `No module named 'atomrl.lumen.models.qwen3_30b_a3b'`.
-- Its pip `megatron` (`megatron-core` 0.18.2) has no
-  `get_batch_on_this_cp_rank` and no `tools/checkpoint/convert.py`. Set
-  `MEGATRON_ROOT` to a ROCm Megatron-LM tree. The runs used the tree baked into
+- The `megatron-core` 0.18.2 wheel provides `get_batch_on_this_cp_rank`
+  in `megatron.core.utils`. Lumen also supports the older
+  `megatron.training.utils` location. The wheel omits `megatron.training`
+  and `tools/checkpoint/convert.py`, so set `MEGATRON_ROOT` to a ROCm
+  Megatron-LM tree. The runs used the tree baked into
   the default image, commit `a1b00d4259e9`, copied out and mounted at
   `/workspace/Megatron-LM`. The checkpoint loaded was the one converted earlier
   in the default image. It was not converted again here.

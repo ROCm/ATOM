@@ -60,7 +60,9 @@ equal priority are selected by backend address order.
 
 DP-aware forwarding writes the selected worker's rank to `data_parallel_rank` in
 the request body for Chat Completions, Completions and Generate, overriding any
-client value. Messages and Responses receive the rank only when the DP worker's
+client value. With `--backend vllm` the rank goes in the `X-data-parallel-rank`
+header instead, the only place native vLLM reads it, and the body is forwarded as
+the client sent it; a client's own `X-data-parallel-rank` is never forwarded. Messages and Responses receive the rank only when the DP worker's
 `mesh.apis` label explicitly lists `/v1/messages` or `/v1/responses`; without the
 label they are forwarded unchanged, so the backend chooses the rank and DP
 placement is only a load-balancing estimate. The backend must consume the field
@@ -432,12 +434,52 @@ port only atomesh can reach (see `docs/environment_variables.md`).
 | `random` | Uniform random selection |
 | `round_robin` | Sequential rotation with atomic counters |
 | `cache_aware` | Prefix-tree matching for cache reuse, with configurable balance thresholds; with `--kv-events`, a request the router can tokenize goes by the blocks each worker's device cache holds, and with `--kv-storage-weight` by what its engine will load from the Mooncake Store it reads, at that weight per token, once one holds more of it than `cache_threshold`. Requests with media, imbalanced load and workers without indexed events stay on the tree |
-| `power_of_two` | Chooses the lighter of two randomly sampled workers |
+| `power_of_two` | Chooses the lighter of two randomly sampled workers, by the load the monitor samples from each worker: `num_tokens` from `/get_load` for SGLang, `/metrics` requests for ATOM, and `/metrics` requests with the KV cache usage as a tie-break for vLLM, per `url@rank`. A worker whose read fails falls back, with its pair, to the router's in-flight request counts. A sampled request count (ATOM, vLLM) is held to at least the router's own in-flight requests on that worker, so between two reads, or while an engine hangs and keeps reporting its last value, a worker cannot read lighter than what this router has outstanding on it; vLLM's KV usage stays the tie-break of a load held up this way, and SGLang's token count is compared as sampled. The bound is this router's alone: with several routers in front of one pool a sample counts every router's requests and the floor only this one's. A sample is not aged either: a worker that drained since its read keeps the higher sample until the next read |
 | `prefix_hash` | Consistent prefix hashing |
 | `agentic` | Prefill and regular pools. Lowest prefill cost: queued prefill tokens, plus the prompt tokens the worker's GPU cache does not hold (from `--kv-events`, or a text tree for requests the index cannot match), plus `--agentic-request-token-equivalent` (512) per in-flight request. See [agentic routing](docs/agentic_cost.md) |
-| `least_load` | PD decode only. Lowest outstanding cost at `url@rank`: the prompt tokens charged to its decode (`mesh_worker_decode_kv_tokens`, from placement until the decode response ends; it uses tokens, so the router tokenizes each request it can), plus `--agentic-request-token-equivalent` (512, shared with `agentic`) per in-flight request. While this request or a healthy candidate's in-flight request has no token count, the choice compares in-flight counts. With prompts far longer than 512 tokens the choice is by tokens alone, which on a DP decode pool leaves the ranks' in-flight request counts apart (ITL +3.1 to 3.6% at AgentX C512 against the engine's own `least_requests` balancer) |
+| `least_load` | PD decode only. Lowest outstanding load at `url@rank`, by `--least-load-order`. `tokens` (default, the engine's `least_tokens`): the prompt tokens charged to its decode (`mesh_worker_decode_kv_tokens`, from placement until the decode response ends; it uses tokens, so the router tokenizes each request it can), plus `--agentic-request-token-equivalent` (512, shared with `agentic`) per in-flight request; with prompts far longer than that weight it evens the ranks' tokens and leaves their request counts apart (ITL +3.1 to 3.6% at AgentX C512 against the engine's own `least_requests` balancer). `requests` (the engine's `least_requests`): in-flight requests first, charged prompt tokens among ranks with equal counts; use it for the DP ranks of one decode engine, which step together, so the rank with the most rows sets every rank's decode step. While this request or a healthy candidate's in-flight request has no token count, the choice compares in-flight counts |
 
 In PD mode, use `--prefill-policy`, `--decode-policy` and `--encode-policy` for per-mode overrides.
+
+`--kv-events` follows each worker's DP ranks at the KV event sources the worker
+reports at `/kv_event_sources`. ATOM and vLLM serve it. Start vLLM with KV events
+on and its stats on (no `--disable-log-stats`): the router reads the block size from
+`vllm:cache_config_info` on `/metrics`. Choose the ports you like (`tcp://*:0` too);
+the router reads them from the server. Keep the wildcard host: vLLM binds only a
+wildcard endpoint and connects out to any other. For example:
+
+```bash
+vllm serve <model> --enable-prefix-caching --kv-events-config \
+  '{"enable_kv_cache_events": true, "publisher": "zmq", "endpoint": "tcp://*:5557", "replay_endpoint": "tcp://*:5567", "topic": "kv"}'
+atomesh launch --backend vllm --policy cache_aware --kv-events --worker-urls http://<host>:8000
+```
+
+The router reaches a source that names a wildcard host (`*`, `0.0.0.0`, `[::]`) at the
+host of the worker's URL, which is right for a rank whose engine runs on its API
+server's node. A rank on another node than its API server (vLLM
+`--data-parallel-size-local` below `--data-parallel-size` with headless engines on the
+other nodes) has to report an address of its own: give such a deployment
+`tcp://*:0` for `endpoint` and `replay_endpoint`, which each engine binds on its node's
+IP (`VLLM_HOST_IP` where vLLM cannot tell it) and reports as bound. With a fixed port
+and a wildcard host the router would look for that rank on the API server's host,
+where nothing publishes its events. The router must reach those addresses and ports.
+
+vLLM sends a block hash as an integer (`VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES`, on by
+default) or, with the variable at `0`, as the hash's bytes. The router reads both: of
+bytes it takes the last 8, big-endian, which is the integer vLLM would have sent.
+
+A server with several DP ranks (vLLM `--data-parallel-size`) needs `--dp-aware` on the
+router, which follows each rank as `url@rank` at its own source: without it the router
+warns to register the worker DP-aware and follows none of its ranks. A request for
+`url@rank` carries the rank in vLLM's `X-data-parallel-rank` header, so the engine
+runs it on the rank the router chose. Where each node of a vLLM deployment runs an API
+server for its own engines (`--data-parallel-size-local` with
+`--data-parallel-start-rank`), register every API server: its workers are the ranks
+its `/metrics` names, such as `url@2` and `url@3` on the second node of four ranks,
+and the header carries the rank's index among them (0 and 1), which is what that API
+server takes. The router asks a worker for its rank count
+where `--backend` says the engine serves it: vLLM's `/metrics`, ATOM's
+`/kv_transfer_info` otherwise.
 
 `prefix_hash` routes on exact request tokens. Messages and Responses have no
 registered token-routing template, so under `prefix_hash` they return
@@ -573,8 +615,8 @@ Structured logging via `tracing`, optional file sink (`--log-dir`), and log leve
 `--route-log-sample-rate` (0 to 1, default 0 = off) logs the routing decisions of
 that fraction of inference requests at info level under target `mesh::route`.
 While it is above 0, a request carrying the `x-mesh-route-trace` header is always
-logged. HTTP routers only: gRPC workers and Envoy external processing do not
-emit these logs.
+logged. The HTTP and gRPC routers emit these logs; Envoy external processing
+does not.
 
 ## Security
 
