@@ -204,7 +204,7 @@ async fn fastokens_models_tokenize_up_to_their_own_limit() {
                         "{route} {model}"
                     );
                 } else {
-                    let tokens = result.unwrap().1.unwrap();
+                    let tokens = result.unwrap().1.unwrap().ids;
                     assert_eq!(
                         tokens,
                         hf.encode(&text, false).unwrap().token_ids(),
@@ -276,7 +276,7 @@ async fn chats_tokenize_with_the_effort_their_model_takes() {
             .await
             .unwrap();
         let tokens = result
-            .map(|(_, tokens)| tokens.unwrap())
+            .map(|(_, tokens)| tokens.unwrap().ids)
             .map_err(|error| error.code);
         let want = want.map(|prompt| hf.encode(prompt, false).unwrap().token_ids().to_vec());
         assert_eq!(tokens, want, "{body}");
@@ -784,11 +784,33 @@ async fn non_streaming_prefill_is_released_by_the_kv_event_or_the_first_byte() {
 }
 
 /// Without a watch to release it at the KV event, a non-streaming request is not charged,
-/// as its first byte comes only after the whole decode: with `--kv-events` off, or on with
-/// the worker's rank not followed.
+/// as its first byte comes only after the whole decode: with `--kv-events` off, on with
+/// the worker's rank not followed, or followed with routing tokens other than the ones the
+/// engine stores (`prefix_hash` encodes the prompt without the special tokens; the engine
+/// marks a media prompt's blocks, which the index drops).
 #[tokio::test]
 async fn non_streaming_prefill_without_a_kv_event_watch_is_not_charged() {
-    for kv_events in [false, true] {
+    use crate::kv_events::monitor::tests::followed;
+    let agentic = crate::config::PolicyConfig::Agentic {
+        request_token_equivalent: 512,
+        eviction_interval_secs: 120,
+        max_tree_size: 1 << 20,
+    };
+    let prefix_hash = crate::config::PolicyConfig::PrefixHash {
+        prefix_token_count: 4,
+        load_factor: 1.25,
+    };
+    let input_ids =
+        json!({"model": "m", "input_ids": (1..=8).collect::<Vec<u32>>(), "stream": false});
+    let text = json!({"model": "m", "text": "Hello world test token Hello world test token", "stream": false});
+    let media = json!({"model": "m", "input_ids": (1..=8).collect::<Vec<u32>>(),
+        "image_data": "x.png", "stream": false});
+    for (policy, kv_events, follow, body) in [
+        (agentic.clone(), false, false, input_ids.clone()),
+        (agentic, true, false, input_ids),
+        (prefix_hash.clone(), true, true, text),
+        (prefix_hash, true, true, media),
+    ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (arrived, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
@@ -807,11 +829,7 @@ async fn non_streaming_prefill_without_a_kv_event_watch_is_not_charged() {
         let server = tokio::spawn(async move { axum::serve(listener, engine).await.unwrap() });
         let pool = PreparePoolRuntime::new(default_pool()).unwrap();
         let config = crate::config::RouterConfig {
-            policy: crate::config::PolicyConfig::Agentic {
-                request_token_equivalent: 512,
-                eviction_interval_secs: 120,
-                max_tree_size: 1 << 20,
-            },
+            policy,
             kv_events,
             disable_retries: true,
             ..Default::default()
@@ -829,8 +847,16 @@ async fn non_streaming_prefill_without_a_kv_event_watch_is_not_charged() {
         let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(&url).model_id("m").build());
         app.worker_registry.register(worker.clone());
         app.policy_registry.on_worker_added("m", None);
-        let body =
-            json!({"model": "m", "input_ids": (1..=8).collect::<Vec<u32>>(), "stream": false});
+        let tokenizer: Arc<dyn crate::tokenizer::traits::Tokenizer> =
+            Arc::new(crate::tokenizer::MockTokenizer::new());
+        app.tokenizer_registry
+            .load("mock-id", "m", "mock", || async { Ok(tokenizer) })
+            .await
+            .unwrap();
+        let _publisher = match follow {
+            true => Some(followed(app.kv_event_monitor.as_ref().unwrap(), &url).await),
+            false => None,
+        };
         let request = InferenceEnvelope::parse(
             "/generate".parse().unwrap(),
             json_headers(),
@@ -848,7 +874,7 @@ async fn non_streaming_prefill_without_a_kv_event_watch_is_not_charged() {
             .unwrap()
             .unwrap();
         let in_flight = (worker.prefill_tokens(), worker.load());
-        assert_eq!(in_flight, (0, 1), "kv_events={kv_events}");
+        assert_eq!(in_flight, (0, 1), "kv_events={kv_events} {body}");
         replies.add_permits(1);
         let response = tokio::time::timeout(wait, response).await.unwrap().unwrap();
         assert_eq!(response.status(), http::StatusCode::OK);

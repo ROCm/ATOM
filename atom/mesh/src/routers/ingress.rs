@@ -327,7 +327,7 @@ impl<S: Send + Sync> FromRequestParts<S> for ResponseId {
 pub(crate) struct PreparedPlacement {
     pub request: InferenceEnvelope,
     pub metadata: InferenceMetadata,
-    pub tokens: Option<Vec<u32>>,
+    pub tokens: Option<RoutingTokens>,
     pub planner: DefaultPlanner,
 }
 
@@ -510,7 +510,31 @@ pub struct InferenceEnvelope {
 }
 
 /// Execution metadata and, when the policy needs them, routing tokens.
-pub(crate) type RoutingPreparation = (InferenceMetadata, Option<Vec<u32>>);
+pub(crate) type RoutingPreparation = (InferenceMetadata, Option<RoutingTokens>);
+
+/// A request's routing tokens, which policies read as `[u32]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RoutingTokens {
+    pub ids: Vec<u32>,
+    /// The ids the engine stores the prompt's KV blocks under: its `input_ids`, or its
+    /// prompt encoded with the special tokens, and no media (whose blocks the engine
+    /// marks and the KV event index drops).
+    pub engine_aligned: bool,
+}
+
+impl RoutingTokens {
+    /// The ids, when a KV event of the prompt's blocks can match them.
+    pub(crate) fn engine_ids(&self) -> Option<&[u32]> {
+        self.engine_aligned.then_some(&self.ids)
+    }
+}
+
+impl std::ops::Deref for RoutingTokens {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        &self.ids
+    }
+}
 impl InferenceEnvelope {
     #[cfg(test)]
     pub async fn parse(
@@ -960,8 +984,9 @@ impl IngressRouting {
     }
 
     /// The request's `input_ids`, or its prompt encoded, with the tokenizer's special tokens
-    /// when `add_special_tokens`. A chat's prompt is templated over its `routed`
-    /// messages, when it has them, after their `front` digest.
+    /// when `add_special_tokens`, as the engine encodes it ([`RoutingTokens::engine_aligned`]).
+    /// A chat's prompt is templated over its `routed` messages, when it has them, after
+    /// their `front` digest.
     pub(crate) fn tokens(
         &self,
         parsed: &ParsedInference,
@@ -970,10 +995,14 @@ impl IngressRouting {
         metadata: &InferenceMetadata,
         ctx: &JobContext,
         add_special_tokens: bool,
-    ) -> Result<Vec<u32>, IngressError> {
+    ) -> Result<RoutingTokens, IngressError> {
         ctx.check()?;
+        let engine_aligned = !metadata.carries_media();
         if let Some(ids) = parsed.input_tokens().map_err(IngressError::invalid)? {
-            return Ok(ids);
+            return Ok(RoutingTokens {
+                ids,
+                engine_aligned,
+            });
         }
         if matches!(
             parsed,
@@ -1026,7 +1055,10 @@ impl IngressRouting {
             .to_vec();
         metrics::histogram!("mesh_prepare_stage_seconds", "stage" => "encode")
             .record(encode_started.elapsed().as_secs_f64());
-        Ok(tokens)
+        Ok(RoutingTokens {
+            ids: tokens,
+            engine_aligned: engine_aligned && add_special_tokens,
+        })
     }
 
     /// The prompt `chat` renders to with `entry`'s tokenizer

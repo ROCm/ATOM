@@ -25,8 +25,13 @@ The selected worker is charged its `uncached_tokens`, released when its P/D
 prefill response completes or at a single-worker response's first chunk: the
 first HTTP frame, the first ext-proc response body message, or the first gRPC
 engine chunk. A non-streaming single-worker request stays charged only where
-the selected rank's KV events (`--kv-events`) are followed and its prompt has a
-full block, released when the rank stores the last one; otherwise it is not
+the selected rank's KV events (`--kv-events`) are followed, the router holds the
+tokens the engine stores the prompt under, and the prompt has a full block,
+released when the rank stores the last one. The router holds them for a prompt
+without media whose tokens are its `input_ids`, the gRPC engine's, or encoded
+with the special tokens, as the policies that want tokens (`agentic`, and
+`cache_aware` with `--kv-events`) encode them; `prefix_hash` alone encodes
+without them. Otherwise it is not
 charged, as its first chunk comes only after decoding, and its prefill weighs
 only through `inflight_requests`. A cancelled or failed request releases it
 when its load guard drops. Under

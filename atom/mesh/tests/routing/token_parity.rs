@@ -216,6 +216,7 @@ async fn tokenize(
             let metadata = parsed.metadata();
             let tokens = routing
                 .tokens(&parsed, &sent, None, &metadata, ctx, true)
+                .map(|tokens| tokens.ids)
                 .map_err(|error| error.message);
             let prompt = match parsed.chat() {
                 Some(chat) => routing.render_chat(&entry, chat, &sent, None),

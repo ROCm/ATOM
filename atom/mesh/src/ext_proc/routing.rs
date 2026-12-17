@@ -12,7 +12,7 @@ use crate::{
     },
     observability::metrics::metrics_labels::WORKER_REGULAR,
     policies::LoadBalancingPolicy,
-    routers::ingress::{dp_ranked, DpRanked, IngressRouting},
+    routers::ingress::{dp_ranked, DpRanked, IngressRouting, RoutingTokens},
 };
 
 use super::{
@@ -203,7 +203,7 @@ impl EndpointRouter {
                 .app
                 .kv_event_monitor
                 .as_ref()
-                .zip(input.tokens.as_deref())
+                .zip(input.tokens.as_ref().and_then(RoutingTokens::engine_ids))
                 .is_some_and(|(monitor, tokens)| {
                     monitor.watch_prefill(worker.url(), tokens, &charge)
                 })

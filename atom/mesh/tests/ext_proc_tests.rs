@@ -311,19 +311,9 @@ async fn publish(publisher: &mut zeromq::PubSocket, seq: u64, events: serde_json
     publisher.send(message).await.unwrap();
 }
 
-#[tokio::test]
-async fn non_streaming_prefill_is_released_by_the_kv_event_or_the_first_response_body() {
+/// A publisher of KV events at rank 0 of the fixture's worker, once the monitor follows it.
+async fn followed(fixture: &Fixture) -> zeromq::PubSocket {
     use zeromq::Socket;
-    let fixture = Fixture::new(RouterConfig {
-        policy: mesh::config::PolicyConfig::Agentic {
-            request_token_equivalent: 512,
-            eviction_interval_secs: 120,
-            max_tree_size: 1 << 20,
-        },
-        kv_events: true,
-        ..Default::default()
-    })
-    .await;
     let mut publisher = zeromq::PubSocket::new();
     let endpoint = publisher.bind("tcp://127.0.0.1:0").await.unwrap();
     let monitor = fixture.app.kv_event_monitor.clone().unwrap();
@@ -343,6 +333,22 @@ async fn non_streaming_prefill_is_released_by_the_kv_event_or_the_first_response
     })
     .await
     .unwrap();
+    publisher
+}
+
+#[tokio::test]
+async fn non_streaming_prefill_is_released_by_the_kv_event_or_the_first_response_body() {
+    let fixture = Fixture::new(RouterConfig {
+        policy: mesh::config::PolicyConfig::Agentic {
+            request_token_equivalent: 512,
+            eviction_interval_secs: 120,
+            max_tree_size: 1 << 20,
+        },
+        kv_events: true,
+        ..Default::default()
+    })
+    .await;
+    let mut publisher = followed(&fixture).await;
     for (prompt, event) in [
         ((1..=8).collect::<Vec<u32>>(), false),
         ((11..=18).collect(), true),
@@ -378,29 +384,56 @@ async fn non_streaming_prefill_is_released_by_the_kv_event_or_the_first_response
 
 /// Without a watch to release it at the KV event, a non-streaming request is not charged,
 /// as its first response body comes only after the whole decode: with `--kv-events` off,
-/// or on with the worker's rank not followed.
+/// on with the worker's rank not followed, or followed with routing tokens other than the
+/// ones the engine stores (`prefix_hash` encodes the prompt without the special tokens; the
+/// engine marks a media prompt's blocks, which the index drops).
 #[tokio::test]
 async fn non_streaming_prefill_without_a_kv_event_watch_is_not_charged() {
-    for kv_events in [false, true] {
+    let agentic = mesh::config::PolicyConfig::Agentic {
+        request_token_equivalent: 512,
+        eviction_interval_secs: 120,
+        max_tree_size: 1 << 20,
+    };
+    let prefix_hash = mesh::config::PolicyConfig::PrefixHash {
+        prefix_token_count: 4,
+        load_factor: 1.25,
+    };
+    let input_ids =
+        serde_json::json!({"model": "test-model", "input_ids": (1..=8).collect::<Vec<u32>>()});
+    let text = serde_json::json!({"model": "test-model", "text": "Hello world test token Hello world test token"});
+    let media = serde_json::json!({"model": "test-model",
+        "input_ids": (1..=8).collect::<Vec<u32>>(), "image_data": "x.png"});
+    for (policy, kv_events, follow, body) in [
+        (agentic.clone(), false, false, input_ids.clone()),
+        (agentic, true, false, input_ids),
+        (prefix_hash.clone(), true, true, text),
+        (prefix_hash, true, true, media),
+    ] {
         let fixture = Fixture::new(RouterConfig {
-            policy: mesh::config::PolicyConfig::Agentic {
-                request_token_equivalent: 512,
-                eviction_interval_secs: 120,
-                max_tree_size: 1 << 20,
-            },
+            policy,
             kv_events,
             ..Default::default()
         })
         .await;
+        let tokenizer: Arc<dyn mesh::tokenizer::traits::Tokenizer> =
+            Arc::new(mesh::tokenizer::MockTokenizer::new());
+        fixture
+            .app
+            .tokenizer_registry
+            .load("mock-id", "test-model", "mock", || async { Ok(tokenizer) })
+            .await
+            .unwrap();
+        let _publisher = match follow {
+            true => Some(followed(&fixture).await),
+            false => None,
+        };
         let mut stream = fixture.open().await;
         stream.request_headers("/generate").await;
-        let body =
-            serde_json::json!({"model": "test-model", "input_ids": (1..=8).collect::<Vec<u32>>()});
         stream.body(body.to_string().as_bytes(), true).await;
         assert!(matches!(stream.recv().await, Response::RequestHeaders(_)));
         assert!(matches!(stream.recv().await, Response::RequestBody(_)));
         let in_flight = (fixture.worker.prefill_tokens(), fixture.worker.load());
-        assert_eq!(in_flight, (0, 1), "kv_events={kv_events}");
+        assert_eq!(in_flight, (0, 1), "kv_events={kv_events} {body}");
         stream.response_headers(false).await;
         stream.response_body(b"{}", true).await;
         fixture.unloaded().await;
