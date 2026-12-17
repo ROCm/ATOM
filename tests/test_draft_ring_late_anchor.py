@@ -123,10 +123,15 @@ def test_an_image_taken_past_the_anchor_reads_like_one_taken_on_it(extra, new_to
 BLOCK = 16
 
 
-def _bm(late, interval=-1):
+# The role the late anchor applies to: a P/D prefill server.
+PRODUCER = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
+
+
+def _bm(late, interval=-1, transfer=PRODUCER):
     rebuild = StateRebuild(tokens=64, resume_read_tokens=48, late_anchor_tokens=late)
     return make_block_manager(
         ckpt_config(
+            kv_transfer_config=transfer,
             kv_cache_block_size=BLOCK,
             num_kvcache_blocks=600,
             max_num_batched_tokens=4096,
@@ -229,14 +234,22 @@ def test_a_checkpoint_inside_the_tail_keeps_the_anchor_cut(monkeypatch):
     assert not _covers(bm, tokens, 192)
 
 
-def test_a_request_ending_with_its_prefill_keeps_the_anchor_cut():
-    """max_tokens 1 frees the slot with the final prefill, before the late copy
-    runs; only a P/D producer, whose slot outlives it, takes the late anchor."""
+@pytest.mark.parametrize(
+    "transfer",
+    [
+        None,  # standalone
+        {"kv_connector": "mooncake", "kv_role": "kv_consumer"},  # P/D decode
+        {"kv_connector": "mooncake_store", "kv_role": "kv_producer"},  # offload only
+    ],
+)
+@pytest.mark.parametrize("max_tokens", [1, 2, 64])
+def test_only_a_pd_producer_takes_the_late_anchor(transfer, max_tokens):
+    """Elsewhere a request may end with its final prefill (max_tokens 1, or a
+    first token that stops it) and free its slot before the late copy runs;
+    a P/D producer keeps the slot until the handoff."""
     tokens = list(range(100, 100 + 200))
-    assert not _covers(_bm(16), tokens, 192, max_tokens=1)
-    bm = _bm(16)
-    bm.slot_outlives_prefill = True
-    assert _covers(bm, tokens, 192, max_tokens=1)
+    assert not _covers(_bm(16, transfer=transfer), tokens, 192, max_tokens=max_tokens)
+    assert _covers(_bm(16), tokens, 192, max_tokens=max_tokens)
 
 
 def test_a_draft_rank_logs_the_ring_geometry(caplog):

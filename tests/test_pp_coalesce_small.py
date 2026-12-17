@@ -14,7 +14,16 @@ with stubbed_aiter():
     from atom.model_engine.pp_engine_core import PPEngineCoreProc
 
 
-def head(monkeypatch, *, producer=True, inflight=4, pending=500, clock=None, pp_size=4):
+def head(
+    monkeypatch,
+    *,
+    producer=True,
+    inflight=4,
+    pending=500,
+    clock=None,
+    pp_size=4,
+    max_batched=8192,
+):
     now = clock if clock is not None else [100.0]
     monkeypatch.setattr(pp_engine_core.time, "monotonic", lambda: now[0])
     core = PPEngineCoreProc.__new__(PPEngineCoreProc)
@@ -23,6 +32,7 @@ def head(monkeypatch, *, producer=True, inflight=4, pending=500, clock=None, pp_
     core._coalesce_since = None
     core._in_flight = [object()] * inflight
     core.scheduler = SimpleNamespace(
+        max_num_batched_tokens=max_batched,
         _waiting_new_token_count=lambda: pending,
         _partial_prefill_remaining_tokens=lambda: 0,
     )
@@ -49,6 +59,14 @@ def test_a_pp8_pipeline_holds_only_with_every_stage_busy(monkeypatch):
 def test_nothing_or_a_full_step_queued_is_not_held(monkeypatch, pending):
     core, _ = head(monkeypatch, pending=pending)
     assert not core._holds_small_launch()
+
+
+def test_a_queue_that_fills_a_smaller_step_budget_is_not_held(monkeypatch):
+    # A 1024-token step budget: 1024 queued fill the next step already.
+    core, _ = head(monkeypatch, pending=1024, max_batched=1024)
+    assert not core._holds_small_launch()
+    core, _ = head(monkeypatch, pending=500, max_batched=1024)
+    assert core._holds_small_launch()
 
 
 def test_a_small_launch_is_held_for_at_most_the_window(monkeypatch):

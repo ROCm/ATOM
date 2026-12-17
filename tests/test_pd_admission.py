@@ -12,6 +12,7 @@ from atom.kv_transfer.disaggregation.pd_admission import (
     PdAdmissionController,
     ReceivePlan,
 )
+from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
 from atom.model_engine.prefill_delayer import PrefillDecision
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
@@ -1186,24 +1187,42 @@ def test_local_prefill_still_waits_for_the_delayer(build, monkeypatch, seq_facto
     assert batch.total_seqs_num_prefill == 1
 
 
-def test_producer_is_unaffected():
-    class Conn:
-        is_producer = True
-        is_offload = False
-
+def _role_scheduler(transfer_config):
+    """A scheduler whose role comes from ``transfer_config`` the way
+    `Scheduler.__init__` reads it (`disaggregated_kv_role`)."""
     sched = Scheduler.__new__(Scheduler)
-    sched.kv_connector = Conn()
-    assert sched._receive_bypasses_delayer() is False
+    sched.kv_connector = object()
+    sched._pd_consumer = (
+        disaggregated_kv_role(SimpleNamespace(kv_transfer_config=transfer_config))
+        == "kv_consumer"
+    )
+    return sched
 
 
-def test_a_consumer_composed_with_an_offload_tier_still_bypasses(seq_factory):
-    class Conn:  # a MultiConnector: P/D consumer + offload tier
-        is_producer = False
-        is_offload = True
+@pytest.mark.parametrize(
+    "transfer_config, bypasses",
+    [
+        ({"kv_connector": "mooncake", "kv_role": "kv_consumer"}, True),
+        ({"kv_connector": "mooncake", "kv_role": "kv_producer"}, False),
+        (  # a MultiConnector: P/D consumer + offload tier
+            {
+                "kv_connector": "multi",
+                "connectors": [
+                    {"kv_connector": "mooncake", "kv_role": "kv_consumer"},
+                    {"kv_connector": "mooncake_store", "kv_role": "kv_both"},
+                ],
+            },
+            True,
+        ),
+        # Offload-only, even in its load-only role: no P/D receives at all.
+        ({"kv_connector": "mooncake_store", "kv_role": "kv_consumer"}, False),
+    ],
+)
+def test_only_a_pd_consumer_lets_receives_bypass(transfer_config, bypasses):
+    assert _role_scheduler(transfer_config)._receive_bypasses_delayer() is bypasses
 
-    sched = Scheduler.__new__(Scheduler)
-    sched.kv_connector = Conn()
-    assert sched._receive_bypasses_delayer() is True
+
+def test_a_composite_receive_is_told_from_the_tiers_own_load(seq_factory):
     receive = seq_factory(
         list(range(8)), kv_transfer_params={"do_remote_prefill": True}
     )
