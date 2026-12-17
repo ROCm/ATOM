@@ -667,6 +667,8 @@ def test_checkpoint_addresses_are_each_units_regions_by_address(
 PD = (
     {"kv_connector": "mooncake", "kv_role": "kv_producer"},
     {"kv_connector": "mooncake", "kv_role": "kv_consumer"},
+    # A Mooncake decode on kv_both is a consumer by Mooncake's own rule.
+    {"kv_connector": "mooncake", "kv_role": "kv_both"},
 )
 
 

@@ -3,6 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Runner wiring only; storage and protocol tests do not require this import."""
 
+import itertools
 import sys
 import weakref
 from types import SimpleNamespace
@@ -662,18 +663,22 @@ def test_the_post_forward_stores_go_to_the_state_owner(delegated):
     to the builder holding the state (a draft's, where it delegates), and
     does nothing for a batch without any."""
     copies = []
-    owner = SimpleNamespace(
-        execute_paged_state_copies=lambda stores, restores: copies.append(
-            ("owner", stores, restores)
+
+    def copier(name):
+        return lambda stores, restores, descriptor_slot: copies.append(
+            (name, stores, restores)
         )
-    )
+
+    owner = SimpleNamespace(execute_paged_state_copies=copier("owner"))
     builder = SimpleNamespace(
         state_owner=owner if delegated else None,
-        execute_paged_state_copies=lambda stores, restores: copies.append(
-            ("builder", stores, restores)
-        ),
+        execute_paged_state_copies=copier("builder"),
     )
-    runner = SimpleNamespace(attn_metadata_builder=builder)
+    runner = SimpleNamespace(attn_metadata_builder=builder, _fv_ring=[{}])
+    runner._post_forward_descriptor_slots = lambda: (
+        runner_module.ModelRunner._post_forward_descriptor_slots(runner)
+    )
+    runner._post_forward_steps = 0
     run = runner_module.ModelRunner._run_post_forward_state_stores
     run(runner, SimpleNamespace(state_maintenance_ops=None))
     run(
@@ -684,3 +689,55 @@ def test_the_post_forward_stores_go_to_the_state_owner(delegated):
     ops = SimpleNamespace(post_forward_stores=("store",))
     run(runner, SimpleNamespace(state_maintenance_ops=ops))
     assert copies == [("owner" if delegated else "builder", ("store",), ())]
+
+
+@pytest.mark.parametrize("ring", [1, 4])
+def test_post_forward_copies_never_stage_through_builds_slot(ring):
+    """Uploaded after the forward, a post-forward copy's descriptor never uses
+    `build()`'s slot 0 (the next step's pre-forward restore would wait out this
+    forward), and consecutive steps rotate through at least two slots."""
+    slots = []
+    owner = SimpleNamespace(
+        execute_paged_state_copies=lambda stores, restores, descriptor_slot: (
+            slots.append(descriptor_slot)
+        )
+    )
+    builder = SimpleNamespace(state_owner=owner)
+    runner = SimpleNamespace(attn_metadata_builder=builder, _fv_ring=[{}] * ring)
+    runner._post_forward_descriptor_slots = lambda: (
+        runner_module.ModelRunner._post_forward_descriptor_slots(runner)
+    )
+    runner._post_forward_steps = 0
+    ops = SimpleNamespace(post_forward_stores=("store",))
+    for _ in range(2 * max(2, ring)):
+        runner_module.ModelRunner._run_post_forward_state_stores(
+            runner, SimpleNamespace(state_maintenance_ops=ops)
+        )
+    assert 0 not in slots
+    assert all(a != b for a, b in itertools.pairwise(slots))
+    assert len(set(slots)) == max(2, ring)
+
+
+def test_a_restore_after_a_post_forward_copy_does_not_wait_for_it():
+    """Descriptor staging: a pending upload on a post-forward slot leaves
+    `build()`'s slot 0 free to hand out without synchronizing that upload's
+    fence (which was recorded after the previous step's forward)."""
+    from atom.model_ops.attentions.pool_layout.paged_state_copy import (
+        DescriptorStaging,
+    )
+
+    staging = DescriptorStaging(4, "cpu")
+    synced = []
+    post = runner_module.POST_FORWARD_DESCRIPTOR_BASE
+    staging.rows(post)
+    host, device, _ = staging._slots[post]
+    staging._slots[post] = (
+        host,
+        device,
+        SimpleNamespace(record=lambda: None, synchronize=lambda: synced.append(post)),
+    )
+    staging.upload(post, 1)  # the post-forward copy, after its forward
+    staging.rows(0)  # the next step's pre-forward restore
+    assert synced == []
+    staging.rows(post)  # only its own slot's next use waits for it
+    assert synced == [post]
