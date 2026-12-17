@@ -150,6 +150,37 @@ def test_dense_band_rows(rows, keys, capacity, band):
     assert got == band and got * keys <= capacity
 
 
+@pytest.mark.parametrize(
+    "rows,keys,capacity,fixed,per_row",
+    [
+        (8192, 131072, 384 << 20, 1 << 20, 32 << 10),  # 3072 rows -> fewer
+        (8192, 1 << 20, 384 << 20, 1 << 20, 64 << 10),
+        (96, 131072, 96 * 131072, 4096, 256),  # a plane of the band: shrinks
+        (20, 1000, 1 << 20, 0, 4),  # small: rows already fit with the room
+    ],
+)
+def test_dense_band_rows_leave_room_for_scratch(rows, keys, capacity, fixed, per_row):
+    """With `scratch`, the band and its scratch (from a 256-byte boundary past
+    the band's logits) fit the plane, in whole tiles, and no larger such band
+    does."""
+
+    def scratch(m):
+        return fixed + m * per_row
+
+    got = dense_band_rows(rows, keys, capacity, scratch)
+    plain = dense_band_rows(rows, keys, capacity)
+    assert 0 < got <= plain
+    assert got * keys * 4 + 255 + scratch(got) <= capacity * 4
+    assert got == plain or got % 32 == 0 or got < 32
+    bigger = got + 32 if got >= 32 else got + 1
+    if bigger <= plain:
+        assert bigger * keys * 4 + 255 + scratch(bigger) > capacity * 4
+
+
+def test_dense_band_rows_zero_when_no_row_fits_with_its_scratch():
+    assert dense_band_rows(8, 1000, 1000, lambda m: 1) == 0
+
+
 def test_dense_band_rows_refuses_a_row_wider_than_the_plane():
     with pytest.raises(ValueError, match="does not fit"):
         dense_band_rows(4, 5000, 4096)

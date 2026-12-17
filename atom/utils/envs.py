@@ -766,12 +766,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSA_PREFILL_DENSE_HIP_CHECK": lambda: _flag_env(
         "ATOM_DSA_PREFILL_DENSE_HIP_CHECK", "0"
     ),
-    # Under ATOM_DSA_PREFILL_DENSE_HIP: the row width from which the top-k is
-    # aiter's sampled selector (one read of the row) rather than the per-row
-    # prefill top-k; aiter measured it ahead from 131072 columns at k=2048.
-    "ATOM_DSA_PREFILL_SAMPLED_MIN_KEYS": lambda: int(
-        os.getenv("ATOM_DSA_PREFILL_SAMPLED_MIN_KEYS", "131072")
-    ),
     # DeepSeek-V4 prefill indexer under plain TP: each TP rank scores and
     # top-ks only every TP-th query row (each against the full key set) and the
     # [rows, topk] results are all-gathered back over TP. The indexer is

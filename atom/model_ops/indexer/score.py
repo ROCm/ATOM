@@ -31,13 +31,21 @@ from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.flydsl import flydsl_fp8_paged_mqa_logits, flydsl_pa_mqa_logits_fp4
 from aiter.ops.topk import top_k_per_row_decode, top_k_per_row_prefill
 
-try:  # aiter's HIP gfx950 prefill logits (#7183) and sampled top-k
+try:  # aiter's HIP gfx950 prefill logits (#7183)
     from aiter.ops.fp8_mqa_logits import fp8_mqa_logits as _hip_fp8_mqa_logits
     from aiter.ops.fp8_mqa_logits import is_supported as _hip_fp8_mqa_supported
-    from aiter.ops.topk import top_k_per_row_prefill_sampled, topk_sampled_supports
 except ImportError:
     _hip_fp8_mqa_logits = _hip_fp8_mqa_supported = None
-    top_k_per_row_prefill_sampled = topk_sampled_supports = None
+try:  # its sampled top-k, and top_k_per_row_prefill's own door to it
+    from aiter.ops.topk import (
+        _SAMPLED_PREFILL_MAX_ROWS,
+        _should_use_sampled_prefill,
+        top_k_per_row_prefill_sampled,
+        topk_sampled_supports,
+        topk_sampled_workspace_size,
+    )
+except ImportError:
+    _should_use_sampled_prefill = None
 from aiter.ops.triton.attention.pa_mqa_logits import deepgemm_fp8_paged_mqa_logits
 from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
 
@@ -336,7 +344,7 @@ def _score_concat_passes(query, weights, cache, rows, topk, stable, out):
 
 def dense_hip_supported(heads, head_dim) -> bool:
     """Whether aiter has the HIP prefill logits for this indexer on this GPU."""
-    if _hip_fp8_mqa_supported is None or top_k_per_row_prefill_sampled is None:
+    if _hip_fp8_mqa_supported is None:
         return False
     try:
         return bool(_hip_fp8_mqa_supported(heads, head_dim))
@@ -344,9 +352,43 @@ def dense_hip_supported(heads, head_dim) -> bool:
         return False
 
 
-@functools.lru_cache(maxsize=256)
 def _sampled_takes(rows, keys, k, device) -> bool:
+    """Whether a dense band's top-k is aiter's sampled one: the door
+    `top_k_per_row_prefill` opens to it (k range, the per-arch width floor,
+    AITER_DISABLE_TOPK_SAMPLED, the shape's support) asked without its row
+    cap, and the support at the band's rows. The cap keeps rows that end far
+    short of their pitch off `sampled`; a causal band's rows end within its
+    row count of the pitch, where `sampled` led on every band measured (402
+    to 6144 rows, 131072 to 1M keys)."""
+    if _should_use_sampled_prefill is None:
+        return False
+    capped = min(rows, _SAMPLED_PREFILL_MAX_ROWS)
+    return _should_use_sampled_prefill(
+        capped, keys, 1, k, False, device
+    ) and _sampled_supports(rows, keys, k, device)
+
+
+@functools.lru_cache(maxsize=256)
+def _sampled_supports(rows, keys, k, device) -> bool:
     return bool(topk_sampled_supports(rows, keys, k, device))
+
+
+@functools.lru_cache(maxsize=256)
+def _sampled_scratch(rows, keys, k) -> int:
+    return int(topk_sampled_workspace_size(rows, keys, k))
+
+
+_zero_starts: dict = {}
+
+
+def _row_starts(rows, device):
+    """`rows` zeros, the dense view's row starts: one buffer per device, only
+    read, grown when a step needs more."""
+    zeros = _zero_starts.get(device)
+    if zeros is None or zeros.numel() < rows:
+        zeros = torch.zeros(max(rows, 8192), dtype=torch.int32, device=device)
+        _zero_starts[device] = zeros
+    return zeros[:rows]
 
 
 def _dense_eligible(query, weights, rows):
@@ -368,20 +410,21 @@ def _dense_eligible(query, weights, rows):
 def _score_concat_passes_dense(query, weights, cache, rows, topk, out) -> bool:
     """`ATOM_DSA_PREFILL_DENSE_HIP`: each request's rows scored into a dense
     `[rows, keys]` view of the plane -- the HIP kernel on long requests, the
-    Triton/Gluon one on short ones -- then a per-row top-k over it (the sampled
-    selector on wide rows). Ids are request-local, as the packed path leaves
-    them. False (nothing done) when the step was not planned dense."""
+    Triton/Gluon one on short ones -- then a per-row top-k over it: aiter's
+    sampled selector where its door takes the band (`_sampled_takes`), its
+    scratch in the plane past the band's logits, else `top_k_per_row_prefill`.
+    Ids are request-local, as the packed path leaves them. False (nothing
+    done) when the step was not planned dense."""
     if not _dense_eligible(query, weights, rows):
         return False
     min_keys = envs.ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS
-    sampled_keys = envs.ATOM_DSA_PREFILL_SAMPLED_MIN_KEYS
     flat = rows.workspace.packed_logits()
     capacity = flat.numel()
+    plane_bytes = flat.view(torch.uint8)
     device = query.device
-    zeros = torch.zeros(
-        max(1, max(r1 - r0 for p in rows.passes for r0, r1, _, _ in p.requests)),
-        dtype=torch.int32,
-        device=device,
+    gpu = device.index or 0
+    zeros = _row_starts(
+        max(r1 - r0 for p in rows.passes for r0, r1, _, _ in p.requests), device
     )
     for p in rows.passes:
         if not p.requests:
@@ -395,6 +438,11 @@ def _score_concat_passes_dense(query, weights, cache, rows, topk, out) -> bool:
                 continue
             kv, kv_scale = k_fp8[c0:c1], k_scale[c0:c1]
             band = dense_band_rows(r1 - r0, n, capacity)
+            sampled = _sampled_takes(band, n, topk, gpu)
+            if sampled:  # room for its scratch in the plane: smaller bands
+                scratch_of = functools.partial(_sampled_scratch, keys=n, k=topk)
+                fit = dense_band_rows(r1 - r0, n, capacity, scratch_of)
+                sampled, band = fit > 0, fit or band
             for a in range(r0, r1, band):
                 b = min(a + band, r1)
                 m = b - a
@@ -422,10 +470,18 @@ def _score_concat_passes_dense(query, weights, cache, rows, topk, out) -> bool:
                         clean_logits=False,
                         out=plane,
                     )
-                if n >= sampled_keys and _sampled_takes(m, n, topk, device.index or 0):
+                scratch = None
+                if sampled and _sampled_takes(m, n, topk, gpu):
+                    at = m * n * 4
+                    at += -(flat.data_ptr() + at) % 256  # aiter's alignment
+                    size = _sampled_scratch(m, n, topk)
+                    if at + size <= plane_bytes.numel():
+                        scratch = plane_bytes[at : at + size]
+                if scratch is not None:
                     top_k_per_row_prefill_sampled(
-                        plane, starts, ends, out[a:b], None, m, n, 1, k=topk
-                    )
+                        plane, starts, ends, out[a:b], None, m, n, 1, k=topk,
+                        workspace=scratch,
+                    )  # fmt: skip
                 else:
                     top_k_per_row_prefill(
                         plane, starts, ends, out[a:b], None, m, n, 1, k=topk

@@ -44,17 +44,37 @@ def band_offsets(visible, capacity, out):
     return tuple(bands)
 
 
-def dense_band_rows(rows, keys, capacity):
+def dense_band_rows(rows, keys, capacity, scratch=None):
     """Rows of a `keys`-wide dense band within a `capacity`-element plane:
-    in whole 32-row tiles of the HIP kernel where more than one fits."""
+    in whole 32-row tiles of the HIP kernel where more than one fits. With
+    `scratch` (the bytes a band of `m` rows also needs, from a 256-byte
+    boundary past its logits) the band leaves that room in the plane; 0 when
+    not even one row fits with it."""
     band = capacity // keys
     if band <= 0:
         raise ValueError(
             f"a {keys}-key request does not fit the {capacity}-element logits plane"
         )
-    if band >= 32:
-        band = band // 32 * 32
-    return min(rows, band)
+    band = top = min(rows, _whole_tiles(band))
+    if scratch is None:
+        return band
+
+    def fits(m):
+        return m * keys * 4 + 255 + scratch(m) <= capacity * 4
+
+    while band and not fits(band):
+        room = max(capacity * 4 - 255 - scratch(band), 0) // (keys * 4)
+        band = _whole_tiles(min(band - 1, room))
+    while band:  # that room counted a larger band's scratch: grow back
+        grown = band + 32 if band >= 32 else band + 1
+        if grown >= top or not fits(grown):
+            break
+        band = grown
+    return band
+
+
+def _whole_tiles(rows):
+    return rows // 32 * 32 if rows >= 32 else rows
 
 
 class ConcatKeyWorkspace:

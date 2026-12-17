@@ -4,18 +4,20 @@
 """Packed FP8 prefill rows, keys gathered in passes: the builder's plan through
 the real kernels against dense scoring of every key."""
 
+import functools
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 from aiter import cp_gather_indexer_k_quant_cache, indexer_k_quant_and_cache
+from aiter.ops import topk as aiter_topk
 
 import atom.model_ops.attentions.aiter_mla as mla
 from atom.model_ops.dcp_ops import dcp_local_index, dcp_owner_rank
 from atom.model_ops.indexer import score
 from atom.model_ops.indexer.rows import IndexCache
-from atom.model_ops.indexer.workspace import ConcatKeyWorkspace
+from atom.model_ops.indexer.workspace import ConcatKeyWorkspace, dense_band_rows
 from atom.model_ops.sparse_indexer_chunk import LogitsWorkspace
 
 BLOCK, HEADS, DIM, FP8 = 64, 32, 128, score.dtypes.fp8
@@ -146,28 +148,27 @@ def test_builder_passes_match_dense(monkeypatch, world, local, mode, stable):
 @pytest.mark.parametrize("local", [False, True])
 @pytest.mark.parametrize("prefix", ["", "ubatch_0_"])
 @pytest.mark.parametrize(
-    "min_keys,sampled_keys,key_capacity",
+    "min_keys,key_capacity",
     [
-        (0, 0, 800),
-        (0, 1 << 30, 800),
-        (600, 600, 800),  # dense step: Triton for the 513-key pass, HIP for 769
-        (600, 600, 1300),  # the same in one pass
-        (1 << 30, 1 << 30, 800),  # no request wide enough: the step stays packed
+        (0, 800),
+        (600, 800),  # dense step: Triton for the 513-key pass, HIP for 769
+        (600, 1300),  # the same in one pass
+        (1 << 30, 800),  # no request wide enough: the step stays packed
     ],
 )
 @pytest.mark.parametrize("topk", [64, 512])
 def test_dense_hip_passes_match_dense(
-    monkeypatch, local, prefix, min_keys, sampled_keys, key_capacity, topk
+    monkeypatch, local, prefix, min_keys, key_capacity, topk
 ):
     """ATOM_DSA_PREFILL_DENSE_HIP: the same two requests as above, in one or two
     passes. A step whose widest request reaches the key threshold scores each
-    request's rows densely -- HIP or Triton logits, sampled or per-row top-k,
-    picked per request by the key thresholds -- and a narrower step packed;
-    both select what dense scoring of every key selects, in request-local ids
-    or the gathered run's."""
+    request's rows densely -- HIP or Triton logits, picked per request by the
+    key threshold, then the per-row top-k (these rows are too narrow for the
+    sampled one; `test_dense_hip_wide_band_sampled_top_k` covers it) -- and a
+    narrower step packed; both select what dense scoring of every key selects,
+    in request-local ids or the gathered run's."""
     monkeypatch.setenv("ATOM_DSA_PREFILL_DENSE_HIP", "1")
     monkeypatch.setenv("ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS", str(min_keys))
-    monkeypatch.setenv("ATOM_DSA_PREFILL_SAMPLED_MIN_KEYS", str(sampled_keys))
     torch.manual_seed(3043)
     count = len(VISIBLE)
     q = torch.randn(count, HEADS, DIM, device="cuda", dtype=torch.float32).to(FP8)
@@ -237,7 +238,6 @@ def test_dense_hip_check_logs_full_recall(monkeypatch, caplog):
     dense selection's recall of it; the dense result is what is returned."""
     for name, value in (("", "1"), ("_MIN_KEYS", "0"), ("_CHECK", "1")):
         monkeypatch.setenv("ATOM_DSA_PREFILL_DENSE_HIP" + name, value)
-    monkeypatch.setenv("ATOM_DSA_PREFILL_SAMPLED_MIN_KEYS", "0")
     torch.manual_seed(7)
     q = torch.randn(7, HEADS, DIM, device="cuda", dtype=torch.float32).to(FP8)
     w = torch.rand(7, HEADS, device="cuda", dtype=torch.float32)
@@ -261,6 +261,110 @@ def test_dense_hip_check_logs_full_recall(monkeypatch, caplog):
     ]
     assert len(line) == 1 and "rows=7" in line[0] and "counts_equal=True" in line[0]
     assert "min=1.000000" in line[0]  # random keys: no near ties at k=64
+
+
+def _one_request_rows(builder, var, table, new, keys):
+    """The builder's rows for one request: its last `new` rows of `keys`."""
+    cu_q, cu_k = np.array([0, new], np.int32), np.array([0, keys], np.int32)
+    var["cu_seqlens_q"], var["cu_seqlens_k"] = (
+        SimpleNamespace(np=cu_q),
+        SimpleNamespace(np=cu_k),
+    )
+    for name in ("index_row_ends", "index_logits_offsets"):
+        var[name] = SimpleNamespace(np=np.zeros(new, np.int32), gpu=None)
+    ends = np.arange(keys - new, keys, dtype=np.int32) + 1
+    counts = {}
+    staged = builder._stage_prefill_index_rows(
+        1, 1, ends, False, True, SimpleNamespace(set_counts=counts.update), ""
+    )
+    for name in counts:
+        var[name].gpu = torch.tensor(var[name].np, device="cuda")
+    meta = SimpleNamespace(
+        has_cached=True,
+        block_tables=table,
+        cu_seqlens_q=torch.tensor(cu_q, device="cuda"),
+        cu_seqlens_k=torch.tensor(cu_k, device="cuda"),
+        cu_seqlen_ks=torch.zeros(new, dtype=torch.int32, device="cuda"),
+    )
+    builder._finish_prefill_index_rows(meta, 1, staged, keys, "", None)
+    return meta.index_rows, torch.tensor(ends, device="cuda")
+
+
+@pytest.mark.skipif(
+    not score.dense_hip_supported(HEADS, DIM)
+    or score._should_use_sampled_prefill is None,
+    reason="HIP fp8_mqa_logits and aiter's sampled top-k (gfx950)",
+)
+@pytest.mark.parametrize("new,keys", [(96, 131072), (1024, 131072), (256, 262144)])
+@pytest.mark.parametrize("disabled", [False, True])
+def test_dense_hip_wide_band_sampled_top_k(monkeypatch, new, keys, disabled):
+    """The default wide path, k=2048: a plane of exactly the request's logits,
+    so the sampled top-k's scratch takes plane room and the bands shrink to
+    whole tiles below it (past aiter's 64-row door cap from 256 rows). Each
+    band's scratch lies in the plane, and the selection is the exact top-k of
+    every key. AITER_DISABLE_TOPK_SAMPLED=1 keeps every band off the sampled
+    kernel."""
+    monkeypatch.setenv("ATOM_DSA_PREFILL_DENSE_HIP", "1")
+    if disabled:
+        monkeypatch.setenv("AITER_DISABLE_TOPK_SAMPLED", "1")
+    else:
+        monkeypatch.delenv("AITER_DISABLE_TOPK_SAMPLED", raising=False)
+    torch.manual_seed(11)
+    topk, blocks = 2048, keys // BLOCK
+    q = torch.randn(new, HEADS, DIM, device="cuda", dtype=torch.float32).to(FP8)
+    w = torch.rand(new, HEADS, device="cuda", dtype=torch.float32)
+    table = torch.randperm(blocks, device="cuda").to(torch.int32).view(1, blocks)
+    cache = torch.zeros(blocks, BLOCK, 144, dtype=torch.uint8, device="cuda")
+    pos = torch.arange(keys, device="cuda")
+    slots = table[0, pos // BLOCK].long() * BLOCK + pos % BLOCK
+    kv = torch.randn(keys, DIM, device="cuda", dtype=torch.bfloat16)
+    indexer_k_quant_and_cache(kv, cache, slots, 128, "ue8m0", preshuffle=True)
+    plane = LogitsWorkspace(new * keys, "cuda")
+    builder, var = _builder(0, 1, "", plane, ConcatKeyWorkspace(keys, DIM, FP8, "cuda"))
+    builder.index_n_heads = HEADS
+    builder.model_runner.config = SimpleNamespace(
+        hf_config=SimpleNamespace(index_head_dim=DIM)
+    )
+    rows, vis = _one_request_rows(builder, var, table, new, keys)
+    assert [p.requests for p in rows.passes] == [((0, new, 0, keys),)]
+    launched = []
+    real = aiter_topk._top_k_per_row_prefill_sampled
+
+    def spy(*a, **kw):
+        launched.append(a)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(aiter_topk, "_top_k_per_row_prefill_sampled", spy)
+    out = torch.full((new, topk), -99, dtype=torch.int32, device="cuda")
+    score.score_topk(
+        q, w, IndexCache(cache, None, BLOCK), rows,
+        topk=topk, stable=False, out=out, request_local=True,
+    )  # fmt: skip
+    if disabled:
+        assert not launched
+    else:
+        scratch_of = functools.partial(score._sampled_scratch, keys=keys, k=topk)
+        band = dense_band_rows(new, keys, new * keys, scratch_of)
+        assert 0 < band < new and (new < 256 or band > 64)
+        bands = [min(band, new - a) for a in range(0, new, band)]
+        assert [a[5] for a in launched] == bands  # rows of each sampled launch
+        base, end = plane._logits.data_ptr(), plane._logits.data_ptr() + new * keys * 4
+        for a in launched:  # the scratch (a[9]) is plane room past the band
+            scratch = a[9]
+            assert scratch is not None and scratch.data_ptr() % 256 == 0
+            assert base + a[5] * keys * 4 <= scratch.data_ptr()
+            assert scratch.data_ptr() + scratch.numel() <= end
+    k = torch.empty(keys, DIM, dtype=FP8, device="cuda")
+    s = torch.empty(keys, 1, dtype=torch.float32, device="cuda")
+    cu = torch.tensor([0, keys], dtype=torch.int32, device="cuda")
+    cp_gather_indexer_k_quant_cache(cache, k, s.view(FP8), table, cu, preshuffle=True)
+    dense = score.fp8_mqa_logits(q, k, s, w, torch.zeros_like(vis), vis)
+    dense = dense.masked_fill(pos[None, :] >= vis[:, None], -float("inf"))
+    want = dense.topk(topk, dim=1).values.sort(1).values
+    have = dense.gather(1, out.clamp_min(0).long())
+    have = have.masked_fill(out < 0, -float("inf")).sort(1).values
+    assert torch.equal((out >= 0).sum(1), vis.clamp_max(topk).long())
+    torch.testing.assert_close(have, want, rtol=1e-5, atol=1e-6)
 
 
 def test_dense_hip_flag_off_plans_packed(monkeypatch):
