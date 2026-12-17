@@ -12,7 +12,10 @@ from atom.kv_transfer.disaggregation.pd_admission import (
     PdAdmissionController,
     ReceivePlan,
 )
-from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
+from atom.kv_transfer.disaggregation.pd_producer import (
+    disaggregated_kv_role,
+    pd_consumer_configured,
+)
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
 from atom.model_engine.blocked_head_walk import BlockedHeadWalk
 from atom.model_engine.prefill_delayer import PrefillDecision
@@ -37,6 +40,7 @@ def build(monkeypatch, mooncake_module, seq_factory):
         prefix=False,
         connector_wrapper=None,
         chunked=False,
+        role="kv_consumer",
         **overrides,
     ):
         config = MockConfig(
@@ -52,7 +56,7 @@ def build(monkeypatch, mooncake_module, seq_factory):
             enable_prefix_caching=prefix,
             kv_transfer_config={
                 "kv_connector": "mooncake",
-                "kv_role": "kv_consumer",
+                "kv_role": role,
                 "enable_chunked_transfer": chunked,
                 # By default, exactly one 8-token request (2 blocks) fits.
                 "pd_admission": (
@@ -1148,15 +1152,19 @@ class HoldingDelayer:
         return PrefillDecision(allow=self.allow, prefillable_ranks=0)
 
 
-def _held_scheduler(build, monkeypatch, *, allow=False):
-    sched, request = build(options={"enabled": False})
+def _held_scheduler(build, monkeypatch, *, allow=False, role="kv_consumer"):
+    sched, request = build(options={"enabled": False}, role=role)
     delayer = HoldingDelayer(allow=allow)
     sched.set_prefill_delayer(delayer)
     return sched, request, delayer
 
 
-def test_held_delayer_still_admits_a_receive_and_its_first_decode(build, monkeypatch):
-    sched, request, delayer = _held_scheduler(build, monkeypatch)
+# A Mooncake decode on kv_both builds itself a consumer.
+@pytest.mark.parametrize("role", ["kv_consumer", "kv_both"])
+def test_held_delayer_still_admits_a_receive_and_its_first_decode(
+    build, monkeypatch, role
+):
+    sched, request, delayer = _held_scheduler(build, monkeypatch, role=role)
     seq = request()
     sched.add(seq)
     batch, _ = sched.schedule()
@@ -1190,12 +1198,11 @@ def test_local_prefill_still_waits_for_the_delayer(build, monkeypatch, seq_facto
 
 def _role_scheduler(transfer_config):
     """A scheduler whose role comes from ``transfer_config`` the way
-    `Scheduler.__init__` reads it (`disaggregated_kv_role`)."""
+    `Scheduler.__init__` reads it (`pd_consumer_configured`)."""
     sched = Scheduler.__new__(Scheduler)
     sched.kv_connector = object()
-    sched._pd_consumer = (
-        disaggregated_kv_role(SimpleNamespace(kv_transfer_config=transfer_config))
-        == "kv_consumer"
+    sched._pd_consumer = pd_consumer_configured(
+        SimpleNamespace(kv_transfer_config=transfer_config)
     )
     return sched
 
@@ -1205,6 +1212,8 @@ def _role_scheduler(transfer_config):
     [
         ({"kv_connector": "mooncake", "kv_role": "kv_consumer"}, True),
         ({"kv_connector": "mooncake", "kv_role": "kv_producer"}, False),
+        ({"kv_connector": "mooncake", "kv_role": "kv_both"}, True),
+        ({"kv_connector": "Mooncake", "kv_role": "kv_consumer"}, True),
         # Offload-only, even in its load-only role: no P/D receives at all.
         ({"kv_connector": "mooncake_store", "kv_role": "kv_consumer"}, False),
     ],

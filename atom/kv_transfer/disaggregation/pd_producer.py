@@ -118,6 +118,17 @@ def pd_producer_configured(config) -> bool:
     )
 
 
+def pd_consumer_configured(config) -> bool:
+    """Whether any configured P/D transport makes this a decode consumer: a
+    role other than ``kv_producer``, ``kv_both`` included, as the transports
+    build themselves (``is_consumer = not is_producer``)."""
+    return any(
+        name in PD_TRANSFER_BACKENDS
+        and leaf.kv_transfer_config.get("kv_role", "kv_producer") != "kv_producer"
+        for name, leaf in (KVConnectorFactory.leaf_connectors(config) or ())
+    )
+
+
 def mooncake_pd_producer_configured(config) -> bool:
     return bool(mooncake_producer_connectors(config))
 

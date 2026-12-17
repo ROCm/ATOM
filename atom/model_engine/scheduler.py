@@ -37,7 +37,10 @@ import numpy as np
 from atom.config import Config
 from atom.kv_transfer.disaggregation import KVConnectorOutput, kv_config_has_producer
 from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
-from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
+from atom.kv_transfer.disaggregation.pd_producer import (
+    disaggregated_kv_role,
+    pd_consumer_configured,
+)
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
 from atom.metrics.scheduler import SchedulerMetrics
 from atom.model_engine.block_manager import (
@@ -1171,10 +1174,10 @@ class Scheduler:
         # an offload tier's kv_producer / kv_consumer is not a P/D role.
         pd_role = disaggregated_kv_role(config)
         self.pd_prefill_server = pd_role == "kv_producer"
-        # A P/D decode (consumer) transport, alone or inside a MultiConnector:
-        # its receives may pass a holding prefill delayer
+        # A P/D decode (consumer) transport, `kv_both` included as the
+        # transports build it: its receives may pass a holding prefill delayer
         # (`_receive_bypasses_delayer`).
-        self._pd_consumer = pd_role == "kv_consumer"
+        self._pd_consumer = pd_consumer_configured(config)
         # Admission past a blocked head: a P/D prefill server only.
         self.blocked_heads = BlockedHeadWalk() if self.pd_prefill_server else None
         has_spec = config.speculative_config is not None
