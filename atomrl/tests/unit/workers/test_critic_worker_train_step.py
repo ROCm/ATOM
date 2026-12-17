@@ -52,10 +52,14 @@ def _batch() -> DataProto:
     )
 
 
+# A "log_probs" output stands in for the values only when the config allows it.
+_ALLOW_LOG_PROBS = {"critic": {"allow_log_prob_values": True}}
+
+
 @pytest.mark.parametrize("output_key", ["values", "log_probs"])
 def test_train_step_uses_model_values_and_response_mask(output_key: str) -> None:
     # "values" is the value head's output; engines without one give "log_probs".
-    worker = CriticWorker(rank=0, world_size=1, config={})
+    worker = CriticWorker(rank=0, world_size=1, config=_ALLOW_LOG_PROBS)
     worker._engine = engine = _TrainEngine(output_key)
     worker._device = torch.device("cpu")
     batch = _batch()
@@ -84,7 +88,7 @@ def test_train_step_uses_model_values_and_response_mask(output_key: str) -> None
 def test_train_step_falls_back_to_shifted_attention_mask(output_key: str) -> None:
     # Without response_mask the [B, S] attention mask is used without its
     # column 0, so that it lines up with the [B, S-1] returns.
-    worker = CriticWorker(rank=0, world_size=1, config={})
+    worker = CriticWorker(rank=0, world_size=1, config=_ALLOW_LOG_PROBS)
     worker._engine = engine = _TrainEngine(output_key)
     worker._device = torch.device("cpu")
     batch = _batch()

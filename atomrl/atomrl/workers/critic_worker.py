@@ -19,7 +19,11 @@ logger = logging.getLogger(__name__)
 
 
 class CriticWorker(BaseWorker):
-    """Computes V(s_t) using an LLM backbone + value head via Engine abstraction."""
+    """Computes V(s_t) with a value model built through the Engine abstraction.
+
+    Without a value model, its values are the model's token log-probs, which
+    ``critic.allow_log_prob_values`` must allow.
+    """
 
     # Set by the first fallback to log-probs, so its warning shows once per process.
     _no_value_head_warned = False
@@ -32,7 +36,7 @@ class CriticWorker(BaseWorker):
         self._device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     def init_model(self) -> None:
-        """Build critic model (LLM + value head) via EngineRegistry."""
+        """Build the critic engine via EngineRegistry, a value model if registered."""
         critic_cfg = get_nested_config(self.config, "critic", default={}) or {}
         policy_cfg = get_nested_config(self.config, "policy", default={}) or {}
 
@@ -70,6 +74,10 @@ class CriticWorker(BaseWorker):
                 model_type="value_model", backend=backend_key
             )
         except (KeyError, AssertionError):
+            # A language model has no value head: its values would be log-probs.
+            self._require_log_prob_values(
+                f"no value_model engine is registered for the {backend_key} backend"
+            )
             engine_cls = EngineRegistry.get_engine_cls(
                 model_type="language_model", backend=backend_key
             )
@@ -85,8 +93,22 @@ class CriticWorker(BaseWorker):
             "CriticWorker: initialized %s engine for value model.", backend_key
         )
 
+    def _require_log_prob_values(self, reason: str) -> None:
+        """Refuse log-probs as values unless ``critic.allow_log_prob_values``."""
+        if get_nested_config(
+            self.config, "critic", "allow_log_prob_values", default=False
+        ):
+            return
+        raise ValueError(
+            f"Critic has no value head ({reason}): its values would be the "
+            "model's token log-probs, which are not a value estimate, so PPO's "
+            "GAE advantages and value loss would not come from a learned value "
+            "function. Set critic.allow_log_prob_values to run with them anyway."
+        )
+
     def _warn_no_value_head(self) -> None:
         """Warn, once per process, that the critic's values are log-probs."""
+        self._require_log_prob_values("its output has no 'values'")
         if CriticWorker._no_value_head_warned:
             return
         CriticWorker._no_value_head_warned = True
@@ -143,8 +165,8 @@ class CriticWorker(BaseWorker):
             values = output["values"]
         else:
             self._warn_no_value_head()
-            # Fallback: if the engine returns logits, take the last hidden state projected to scalar
-            # This handles the case where we're using a language_model engine
+            # A language_model engine has no value head: its token log-probs
+            # stand in for the values.
             values = output.get("model_output", {}).get(
                 "log_probs",
                 torch.zeros(batch["input_ids"].shape[0], batch["input_ids"].shape[1]),

@@ -704,6 +704,7 @@ class RLTrainer:
                     "weight_decay": self.config.critic.weight_decay,
                     "max_grad_norm": self.config.critic.max_grad_norm,
                     "value_clip_ratio": self.config.critic.value_clip_ratio,
+                    "allow_log_prob_values": self.config.critic.allow_log_prob_values,
                 },
                 "policy": {
                     "model_name": self.config.critic.model_name

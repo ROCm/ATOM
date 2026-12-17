@@ -199,10 +199,12 @@ def run_consumers(path, device):
                     dist.get_rank(),
                     dist.get_world_size(),
                     {
+                        # No FSDP2 value model exists: allow the log-probs.
+                        "critic": {"allow_log_prob_values": True},
                         "policy": {
                             "model_name": str(path),
                             "training": {"fsdp_cfg": {"param_offload": offload}},
-                        }
+                        },
                     },
                 )
                 owner.init_model()
