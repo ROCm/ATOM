@@ -572,10 +572,19 @@ def test_canonical_tool_parameters_drops_what_contradicts_itself(schema, canonic
         # A branch beside an assertion is not the whole schema.
         {"type": "string", "anyOf": [{"minLength": 1}]},
         {"anyOf": [{"type": "string"}, {"type": "null"}]},
-        # A lone branch a ref points into stays where the ref finds it.
+        # A lone branch a ref points into stays where the ref finds it,
+        # under a name, a keyword or a list entry.
         {
             "properties": {"v": {"$ref": "#/$defs/L/anyOf/0"}},
             "$defs": {"L": {"anyOf": [{"type": "integer"}]}},
+        },
+        {
+            "properties": {"v": {"$ref": "#/$defs/L/items/anyOf/0"}},
+            "$defs": {"L": {"items": {"anyOf": [{"type": "integer"}]}}},
+        },
+        {
+            "properties": {"v": {"$ref": "#/$defs/L/allOf/0/anyOf/0"}},
+            "$defs": {"L": {"allOf": [{"anyOf": [{"type": "integer"}]}]}},
         },
         # Literals and property names are not schemas.
         {"enum": [{"required": ["x"], "additionalProperties": False}]},

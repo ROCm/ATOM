@@ -235,9 +235,9 @@ leaves without a finite value, by the rule of walle, the validator the Kimi
 Vendor Verifier checks servers against (`TraverseAndCheckRefs` and
 `checkRefTermination` in MoonshotAI/walle `validator.go` at `1c465b9`), and
 never more strictly: even where the parameters have a finite value, such as a
-loop behind an optional property. It applies on every model, because it reads
-only the client's schema: a definition no finite value satisfies is a mistake
-in the schema whichever model serves the tool, and the 400 names where it is. Every `$ref` reached from the root through
+loop behind an optional property. It applies on every model: it reads only the
+client's schema, whichever model serves the tool, and refuses no schema walle
+admits. Every `$ref` reached from the root through
 `properties` (unless `required` is an empty list; not a property named `$defs`
 or `additionalProperties`, which walle skips), `items` and `anyOf` branches
 that can end must name a schema with a finite value, where a `type` besides
