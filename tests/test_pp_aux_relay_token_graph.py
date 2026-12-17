@@ -1,0 +1,184 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""A PP stage's DSpark aux relay under prefill token graphs
+(`ATOM_PP_PREFILL_TOKEN_GRAPH`): a replay runs no capture hook, so a recording
+captures into the relay's reserved buffer and the replayed step sends a copy
+of its rows; the runner reserves it before recording and drops the capture
+the recording left. On a host without a usable AITER, against its stand-ins."""
+
+import contextlib
+import types
+from unittest import mock
+
+import pytest
+import torch
+from aiter_stub import atom_without_aiter
+from torch import nn
+
+HIDDEN = 4
+
+
+@pytest.fixture(scope="module")
+def m():
+    with atom_without_aiter() as load:
+        yield types.SimpleNamespace(
+            relay=load("atom.spec_decode.pp_aux_relay"),
+            drafter=load("atom.spec_decode.drafter"),
+            utils=load("atom.models.utils"),
+            runner=load("atom.model_engine.model_runner"),
+        )
+
+
+class _Target(nn.Module):
+    def __init__(self, m, n_layers, lo, hi):
+        super().__init__()
+        self.layers = nn.ModuleList(
+            nn.Identity() if lo <= i < hi else m.utils.PPMissingLayer()
+            for i in range(n_layers)
+        )
+        self.embed_tokens = nn.Identity()
+
+
+@contextlib.contextmanager
+def _step(m, mode):
+    """A step's forward context: `tr_graph` ``mode``, a target forward."""
+    ctx = types.SimpleNamespace(
+        is_draft=False, ubatch_token_offset=0, ubatch_token_order=None
+    )
+    fc = types.SimpleNamespace(context=ctx, tr_graph=mode)
+    with (
+        mock.patch.object(m.drafter, "get_forward_context", return_value=fc),
+        mock.patch.object(m.relay, "get_forward_context", return_value=fc),
+    ):
+        yield
+
+
+def _middle_stage(m):
+    """Stage 1 of 2 over 8 layers (4..7): tap 2 arrives, tap 6 is its own."""
+    target = _Target(m, 8, 4, 8)
+    spec = m.drafter.AuxCaptureSpec(
+        layer_ids=(2, 6), hidden_size=HIDDEN, extract=lambda out, mod: out
+    )
+    group = types.SimpleNamespace(is_first_rank=False, is_last_rank=False)
+    with mock.patch.object(m.relay, "get_pp_group", return_value=group):
+        relay = m.relay.PPAuxRelay(spec, target)
+        relay.arm(target)
+    return relay, target
+
+
+def _forward(target, rows, value):
+    """The stage's layers on ``rows`` rows of ``value``: the tap hooks fire."""
+    x = torch.full((rows, HIDDEN), float(value))
+    for layer in target.layers:
+        if isinstance(layer, nn.Identity):
+            layer(x)
+
+
+def test_a_recording_captures_into_the_reserved_rows_and_a_replay_sends_a_copy(m):
+    relay, target = _middle_stage(m)
+    relay.reserve(16, "cpu", torch.float32)
+    with _step(m, "record"):
+        _forward(target, 8, 1.0)
+    # The recording baked the reserved buffer, not an allocation of its own.
+    assert relay._send.data_ptr() == relay._resident.data_ptr()
+    relay.discard()
+    assert relay._send is None
+
+    # A replay runs no hook; what its recorded copy writes lands in the rows.
+    relay._resident[:8, HIDDEN:] = 7.0
+    received = torch.full((8, HIDDEN), 2.0)
+    with _step(m, "replay"):
+        sent = relay.pack(received, 8)
+    assert sent.shape == (8, 2 * HIDDEN)
+    torch.testing.assert_close(sent[:, :HIDDEN], received)
+    torch.testing.assert_close(sent[:, HIDDEN:], torch.full((8, HIDDEN), 7.0))
+    # A copy: the next replay writes over the reserved rows while it is sent.
+    assert sent.data_ptr() != relay._resident.data_ptr()
+    relay._resident.fill_(0)
+    torch.testing.assert_close(sent[:, HIDDEN:], torch.full((8, HIDDEN), 7.0))
+
+    # An eager step after it still captures into a send of its own.
+    with _step(m, None):
+        _forward(target, 3, 5.0)
+        sent = relay.pack(torch.ones(3, HIDDEN), 3)
+    assert sent.data_ptr() != relay._resident.data_ptr()
+    torch.testing.assert_close(sent[:, HIDDEN:], torch.full((3, HIDDEN), 5.0))
+
+
+def test_a_step_that_fell_back_to_eager_sends_its_own_capture(m):
+    """The step was marked for replay but its forward ran eagerly: the hooks
+    captured into a send of its own, which is what goes on, not the
+    reserved rows a replay would have written."""
+    relay, target = _middle_stage(m)
+    relay.reserve(16, "cpu", torch.float32)
+    relay._resident.fill_(9.0)
+    with _step(m, None):
+        _forward(target, 4, 3.0)
+    with _step(m, "replay"):
+        sent = relay.pack(torch.ones(4, HIDDEN), 4)
+    assert sent.data_ptr() != relay._resident.data_ptr()
+    torch.testing.assert_close(sent[:, HIDDEN:], torch.full((4, HIDDEN), 3.0))
+
+
+def test_a_replay_or_recording_without_a_reserved_buffer_is_refused(m):
+    relay, target = _middle_stage(m)
+    with _step(m, "replay"), pytest.raises(RuntimeError, match="reserve"):
+        relay.pack(torch.ones(8, HIDDEN), 8)
+    with _step(m, "record"), pytest.raises(RuntimeError, match="reserve"):
+        _forward(target, 8, 1.0)
+
+
+def test_a_stage_with_no_tap_of_its_own_reserves_nothing_and_relays_its_input(m):
+    target = _Target(m, 12, 4, 8)
+    spec = m.drafter.AuxCaptureSpec(
+        layer_ids=(2, 10), hidden_size=HIDDEN, extract=lambda out, mod: out
+    )
+    group = types.SimpleNamespace(is_first_rank=False, is_last_rank=False)
+    with mock.patch.object(m.relay, "get_pp_group", return_value=group):
+        relay = m.relay.PPAuxRelay(spec, target)
+    relay.reserve(16, "cpu", torch.float32)
+    assert relay._resident is None
+    received = torch.arange(8 * HIDDEN, dtype=torch.float32).view(8, HIDDEN)
+    with _step(m, "replay"):
+        torch.testing.assert_close(relay.pack(received, 8), received)
+
+
+def test_the_runner_reserves_the_largest_bucket_and_drops_the_recordings_capture(
+    m, monkeypatch
+):
+    seen = []
+    relay = types.SimpleNamespace(
+        reserve=lambda rows, device, dtype: seen.append(("reserve", rows)),
+        discard=lambda: seen.append("discard"),
+    )
+    runner = types.SimpleNamespace(
+        pp_eager_token_graphs=True,
+        config=types.SimpleNamespace(disagg_is_decode=False, torch_dtype=torch.float32),
+        attn_metadata_builder=types.SimpleNamespace(
+            supports_token_graph=True, reset_cache_after_capture=lambda: None
+        ),
+        pp_aux_relay=relay,
+        warmup_max_tokens=lambda: 1024,
+        device="cpu",
+        _fv_idx=0,
+        _fv_ring=[{}, {}],
+        forward_vars={},
+        _select_forward_vars=lambda idx: None,
+        _record_tr_graphs=lambda buckets: seen.append(("record", tuple(buckets))),
+    )
+    monkeypatch.delenv("ATOM_TOKEN_GRAPH_SIZES", raising=False)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *a: 0)
+    monkeypatch.setattr(m.runner, "graph_capture", contextlib.nullcontext)
+    monkeypatch.setattr(m.runner, "reset_forward_context", lambda: None)
+    monkeypatch.setattr(m.runner, "release_eager_cache", lambda: None)
+    record = m.runner.ModelRunner.record_pp_prefill_token_graphs
+    getattr(record, "__wrapped__", record)(runner)
+    # The largest default bucket under the token limit, before any recording.
+    assert seen[0] == ("reserve", 1024)
+    assert [s for s in seen if s != seen[0]][:2] == [
+        ("record", m.runner.PP_PREFILL_TOKEN_GRAPH_SIZES)
+    ] * 2
+    assert seen[-1] == "discard"

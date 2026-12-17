@@ -225,8 +225,14 @@ class ForwardMode:
         graph_shapes: Container[tuple[int, int]] | None = None,
         tbo_decode: bool = False,
         tbo_decode_graphs: bool = False,
+        eager_prefill_token_graphs: bool = False,
     ) -> "ForwardMode":
         """Run the step's DP collective and settle its shape from the result.
+
+        ``eager_prefill_token_graphs``: under ``enforce_eager`` the runner
+        still recorded prefill token graphs (`ATOM_PP_PREFILL_TOKEN_GRAPH`), so
+        a prefill may pad to one of their buckets; request and decode graphs
+        stay off.
 
         ``tbo_decode``: a decode every rank runs splits into TBO micro-batches
         where its bucket does (`decode_bucket_splits`); it casts no vote.
@@ -360,8 +366,13 @@ class ForwardMode:
             packed_decode=is_block_drafter and not splits_decode,
             max_seqlen_q=max_seqlen_q,
         )
+        prefill_graphable = graphable or (
+            enforce_eager
+            and eager_prefill_token_graphs
+            and not (step_needs_eager or tbo_eager)
+        )
         token_graph = cls._pad_to_token_graph(
-            graphable, sync, running_tokens_per_dp_rank
+            prefill_graphable, sync, running_tokens_per_dp_rank
         )
         if token_graph:
             running_tokens = token_graph
@@ -969,6 +980,11 @@ class ForwardContext:
     # replays a token bucket, None everywhere else -- a module with no
     # recording for its rows then runs as it always did.
     tr_graph: str | None = None
+    # Which of a module's recordings of a bucket this step records or replays,
+    # None where there is one: under PP, the forward_vars ring slot the step
+    # stages into (`ModelRunner.record_pp_prefill_token_graphs`), since a
+    # recording reads its slot's buffers.
+    token_graph_variant: int | None = None
 
     def __post_init__(self):
         if not hasattr(self, "no_compile_layers") or self.no_compile_layers is None:
