@@ -14,6 +14,7 @@ from atom.kv_transfer.disaggregation.pd_admission import (
 )
 from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
+from atom.model_engine.blocked_head_walk import BlockedHeadWalk
 from atom.model_engine.prefill_delayer import PrefillDecision
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import SequenceStatus
@@ -1220,6 +1221,18 @@ def _role_scheduler(transfer_config):
 )
 def test_only_a_pd_consumer_lets_receives_bypass(transfer_config, bypasses):
     assert _role_scheduler(transfer_config)._receive_bypasses_delayer() is bypasses
+
+
+def test_the_scheduler_picks_its_pd_admission_parts_from_its_role(build):
+    """Built from the config: a P/D decode lets receives pass the delayer and
+    keeps FIFO admission; a P/D prefill server walks past blocked heads."""
+    consumer, _ = build()
+    assert consumer._pd_consumer and consumer.blocked_heads is None
+    producer, _ = build(
+        kv_transfer_config={"kv_connector": "mooncake", "kv_role": "kv_producer"}
+    )
+    assert not producer._pd_consumer
+    assert isinstance(producer.blocked_heads, BlockedHeadWalk)
 
 
 def test_a_composite_receive_is_told_from_the_tiers_own_load(seq_factory):

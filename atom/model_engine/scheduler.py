@@ -46,6 +46,7 @@ from atom.model_engine.block_manager import (
     draft_kv_lookahead,
 )
 from atom.model_engine.block_pool import RetainingBlockPool
+from atom.model_engine.blocked_head_walk import BlockedHeadWalk
 from atom.model_engine.capabilities import forward_pulls_peer_weights
 from atom.model_engine.dynamic_chunking import (
     CALIBRATION_SWEEP_RATIO,
@@ -90,12 +91,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("atom")
 
-#: Requests `Scheduler._blocked_head_since` tracks before it drops stale entries.
-_BLOCKED_HEAD_TRACKED = 4096
-#: Seconds a P/D prefill server walks past a head it cannot admit (from the
-#: first pass) before that head blocks the queue again, as without the skip:
-#: requests that fit cannot keep a large one out for good.
-_BLOCKED_HEAD_MAX_S = 5.0
 
 _DYNAMIC_CHUNKING_SUPPLY_WINDOW = 16
 
@@ -1035,6 +1030,9 @@ class Scheduler:
     # (`_settle_deferred_holds`). Needs a decode loop that skips the held
     # seqs and an engine that flushes owed output when idle.
     holds_inflight_budget: bool = True
+    # A P/D prefill server's admission past a blocked head (`BlockedHeadWalk`);
+    # None on every other role.
+    blocked_heads: BlockedHeadWalk | None = None
 
     def __init__(
         self,
@@ -1167,6 +1165,8 @@ class Scheduler:
         is_pd_producer = kv_config_has_producer(
             getattr(config, "kv_transfer_config", {}) or {}
         )
+        # Admission past a blocked head: a P/D prefill server only.
+        self.blocked_heads = BlockedHeadWalk() if is_pd_producer else None
         has_spec = config.speculative_config is not None
         self.use_spec = has_spec and not is_pd_producer
         self.mtp_k: int = (
@@ -1266,9 +1266,6 @@ class Scheduler:
         self._schedule_tick: int = 0
 
         self._num_parked_remote_kv: int = 0
-        # seq id -> monotonic of the first pass Phase 2 walked past it for want
-        # of HBM or step budget (`_walk_past_blocked_head`).
-        self._blocked_head_since: dict[int, float] = {}
         # A P/D decode (consumer) transport, alone or inside a MultiConnector:
         # its receives may pass a holding prefill delayer
         # (`_receive_bypasses_delayer`).
@@ -2147,40 +2144,18 @@ class Scheduler:
         return False
 
     def _blocked_head_skippable(self, seq: Sequence, now: float) -> bool:
-        """Whether a waiting request Phase 2 cannot admit this pass -- its KV
-        does not fit HBM yet, or its chunk does not fit what is left of the
-        step's prefill budget -- may still be walked past, for at most
-        `_BLOCKED_HEAD_MAX_S` from the first pass that did. Only on a P/D
-        prefill server (`_walks_past_blocked_heads`): its queue is fed by a
-        router that already spreads load, and a head short of HBM there waits
-        on decode handoffs, not on its own requests."""
-        if not self._walks_past_blocked_heads():
-            return False
-        since = self._blocked_head_since.get(seq.id, now)
-        return now - since < _BLOCKED_HEAD_MAX_S
-
-    def _walks_past_blocked_heads(self) -> bool:
-        """A P/D prefill server (`is_producer`) walks past a head it cannot
-        admit yet; every other role keeps FIFO admission."""
-        return self._connector_flag("is_producer")
+        """Whether a waiting request Phase 2 cannot admit this pass (short of
+        HBM or of the step's budget) may still be walked past: on a P/D
+        prefill server, within its window (`BlockedHeadWalk`)."""
+        walk = self.blocked_heads
+        return walk is not None and walk.skippable(seq.id, now)
 
     def _walk_past_blocked_head(self, seq: Sequence) -> bool:
-        """Phase 2's answer for a request whose KV does not fit HBM yet, or
-        whose chunk does not fit the rest of the step's budget: True
-        to keep its place among `prefix_waiters` and admit what follows (the
-        lookup bypass bound applies), False to block the queue on it as
-        before. Starts its window on the first pass."""
-        now = time.monotonic()
-        if not self._blocked_head_skippable(seq, now):
-            return False
-        if len(self._blocked_head_since) >= _BLOCKED_HEAD_TRACKED:
-            # A safety net: every exit (admit, park, reject) clears its entry.
-            horizon = now - 2 * _BLOCKED_HEAD_MAX_S
-            self._blocked_head_since = {
-                k: v for k, v in self._blocked_head_since.items() if v >= horizon
-            }
-        self._blocked_head_since.setdefault(seq.id, now)
-        return True
+        """Phase 2's answer for a request it cannot admit this pass: True to
+        keep its place among `prefix_waiters` and admit what follows (the
+        lookup bypass bound applies), False to block the queue on it."""
+        walk = self.blocked_heads
+        return walk is not None and walk.walk_past(seq.id, time.monotonic())
 
     def _prefix_bypass_limit(self) -> int:
         """How many heads whose tier lookup is in flight Phase 2 walks past; the
@@ -3208,8 +3183,10 @@ class Scheduler:
 
         # ---- Phase 1: resume partial prefills from running ----
         # Gated by `delayer_allows` so cross-DP alignment still holds when one
-        # rank is mid-chunked-prefill: a delayer veto skips both Phase 1 and
-        # Phase 2 in lockstep. Inside that, skip the running-queue scan entirely
+        # rank is mid-chunked-prefill: a delayer veto skips Phase 1 and, on a
+        # P/D decode, limits Phase 2 to remote KV receives (allocate and park,
+        # no prefill forward; `_receive_bypasses_delayer`); elsewhere it skips
+        # Phase 2 too, so prefills stay in lockstep. Inside that, skip the running-queue scan entirely
         # when no seq is mid-prefill — the common steady-state decode case —
         # using the counter maintained by postprocess / preempt / finished-removal.
         # Which of them, and in what order, is the prefill order's.
@@ -4281,7 +4258,8 @@ class Scheduler:
         if self.pd_admission is not None:
             self.pd_admission.cancel(seq)
         self._inflight_prefix_wait.pop(seq.id, None)
-        self._blocked_head_since.pop(seq.id, None)
+        if self.blocked_heads is not None:
+            self.blocked_heads.forget(seq.id)
         self._lookup_detach_declined.discard(seq.id)
         has_inflight_load = bool(getattr(seq, "_counted_as_inflight_load", False))
         seq.status = SequenceStatus.FINISHED
@@ -5046,7 +5024,8 @@ class Scheduler:
         self._tick_cost += self._chunk_cost(seq.num_cached_tokens, chunk)
         num_batched_tokens += chunk
         # Admitted: its walked-past window ends.
-        self._blocked_head_since.pop(seq.id, None)
+        if self.blocked_heads is not None:
+            self.blocked_heads.forget(seq.id)
         seq.status = SequenceStatus.RUNNING
         seq.type = SequenceType.PREFILL
         self.running.append(seq)
@@ -5636,7 +5615,8 @@ class Scheduler:
         skipped_waiting_requests.append(seq)
         seq.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
         self._count_inflight_load(seq)
-        self._blocked_head_since.pop(seq.id, None)
+        if self.blocked_heads is not None:
+            self.blocked_heads.forget(seq.id)
 
     def _count_inflight_load(self, seq: Sequence) -> None:
         if not getattr(seq, "_counted_as_inflight_load", False):

@@ -252,6 +252,22 @@ def test_only_a_pd_producer_takes_the_late_anchor(transfer, max_tokens):
     assert _covers(_bm(16), tokens, 192, max_tokens=max_tokens)
 
 
+def test_a_rung_inside_a_margined_tail_keeps_the_anchor(monkeypatch):
+    """ATOM_STATE_CHECKPOINT_END_MARGIN 5, a prompt 3 tokens past a 192-token
+    rung: the anchor (176) sits before the rung, which the late window would
+    otherwise run past. The anchor is still filed, and a resend diverging
+    before the rung resumes from it, as with the cut."""
+    monkeypatch.setenv("ATOM_STATE_CHECKPOINT_END_MARGIN", "5")
+    tokens = list(range(100, 100 + 195))
+    resend = tokens[:186] + list(range(9000, 9040))
+    for late in (0, 32):
+        bm = _bm(late, interval=192)
+        _resumed, anchor, _forwards, stored = _run_turn(bm, tokens)
+        assert anchor == 176 and stored, late
+        resumed, *_ = _run_turn(bm, resend)
+        assert resumed == anchor, late
+
+
 def test_a_draft_rank_logs_the_ring_geometry(caplog):
     """The boot line both sides of a P/D pair are gated on."""
     from types import SimpleNamespace
