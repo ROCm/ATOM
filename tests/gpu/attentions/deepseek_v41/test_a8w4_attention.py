@@ -242,7 +242,6 @@ def test_fused_a8w4_attention_matches_dequantized_attention(
         spec=case.spec,
         attn_sink=case.sink,
         softmax_scale=512**-0.5,
-        _a8w4_on=True,
         heads=64,
         groups=8,
         head_dim=512,
@@ -359,6 +358,7 @@ def test_gfx950_preserves_requested_cache_and_attention(
         spec=case.spec,
         attn_sink=case.sink,
         softmax_scale=512**-0.5,
+        _a8w4_on=True,
     )
     owner._use_a8w4_attention = lambda query, cache: Attention._use_a8w4_attention(
         owner, query, cache
