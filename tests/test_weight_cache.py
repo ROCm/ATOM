@@ -2601,9 +2601,10 @@ def test_a_markov_head_built_ahead_of_its_weights_arms_lossless_sampling(monkeyp
         def supported(w1, w2):
             asked.extend([w1, w2])
 
-        monkeypatch.setattr(lossless, "markov_weights_unsupported", supported)
+        monkeypatch.setattr(lossless, "sampled_weights_unsupported", supported)
         monkeypatch.setattr(lossless, "AITER_TOPK_TOPP_AVAILABLE", True)
         monkeypatch.setattr(lossless, "get_pcp_world_size", lambda: 1)
+        monkeypatch.setattr(lossless, "get_gfx_runtime", lambda: "gfx950")
         meta = [
             torch.empty(8, 4, dtype=torch.bfloat16, device="meta") for _ in range(2)
         ]
@@ -2613,6 +2614,7 @@ def test_a_markov_head_built_ahead_of_its_weights_arms_lossless_sampling(monkeyp
         )
         drafter = SimpleNamespace(
             config=SimpleNamespace(
+                torch_dtype=torch.bfloat16,
                 kv_transfer_config={},
                 enable_rapidserve=False,
                 disagg_is_decode=False,

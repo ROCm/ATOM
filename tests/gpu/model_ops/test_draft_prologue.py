@@ -16,7 +16,7 @@ Both are integer index math or a straight copy, so both are held to
 bit-exactness here rather than the "nearer fp64" standard the quantizing
 fusions get: there is nothing to round.
 
-The seed-2 case in the index sweep draws positions below `ring`, which is what
+The seed-2 case in the index sweep samples positions below `ring`, which is what
 exercises the trap that seam exists to get right: `(position - slot) % ring`
 has a negative dividend on a partly-filled ring, Triton's `%` keeps the
 dividend's sign and torch's does not, and the difference silently points the

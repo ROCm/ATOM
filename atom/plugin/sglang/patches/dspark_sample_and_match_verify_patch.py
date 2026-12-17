@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """DeepSeek-V4.1 DSpark on the ATOM plugin, SGLang 0.5.22: a sampled verify of
 a greedy draft (``SGLANG_DSPARK_USE_GREEDY_DRAFT=1``) accepts by the target's
-own top-p draw, as native ATOM's DSpark verify does.
+own top-p sample, as native ATOM's DSpark verify does.
 
 A DSpark round whose batch holds a sampled request accepts eagerly, outside
 the verify CUDA graph. With a greedy draft SGLang still runs its rejection
 sampler (``dspark_verify.accept_draft_tokens``): a dense one-hot draft
-distribution ``[bs, gamma, V]`` (``zeros`` + ``scatter_``), the top-p target
+distribution ``(bs, gamma, vocab_size)`` (``zeros`` + ``scatter_``), the top-p target
 distribution of every verify row (``softmax`` + a top-p renorm, which on
 this plugin takes ``dspark_topp_verify_probs_patch``'s exact pivot, a
 ``torch.topk`` of 1280 values a row), two ``torch.rand`` and
@@ -14,20 +16,20 @@ this plugin takes ``dspark_topp_verify_probs_patch``'s exact pivot, a
 GPU time a round at one request and 1.6 ms at 32 (profiled).
 
 With a one-hot draft ``q = delta(d)`` the rejection rule accepts ``d`` with
-probability ``p(d)`` and otherwise draws from ``p`` without ``d``,
-renormalised; the bonus position draws from ``p``. Drawing ``t ~ p`` at every
+probability ``p(d)`` and otherwise samples from ``p`` without ``d``,
+renormalised; the bonus position samples from ``p``. Sampling ``t ~ p`` at every
 verify row and accepting while ``t == d`` gives the same joint distribution:
-``P(accept) = p(d)``, and a rejected row's ``t`` is a draw from ``p`` given
+``P(accept) = p(d)``, and a rejected row's ``t`` is a sample from ``p`` given
 ``t != d``. That is native ATOM's verify (``Sampler`` +
 ``rejection_greedy_sample_kernel``), so this patch runs it with native's own
 kernels: ``softmax(logits / T)`` in fp32, aiter's
 ``top_p_sampling_from_probs`` per verify row, then SGLang's greedy accept
-rule (``compute_dflash_correct_drafts_and_bonus``) on the drawn ids instead
+rule (``compute_dflash_correct_drafts_and_bonus``) on the sampled ids instead
 of the argmax. Outputs follow the target's top-p distribution either way
 (aiter's top-p, native's semantics); acceptance follows native's rule
 exactly. The kernel takes its philox seed and offset from each rank's
-default CUDA generator, as SGLang's own ``torch.rand`` draws do
-(``deterministic=True`` fixes its reduction order, not the draw); ranks
+default CUDA generator, as SGLang's own ``torch.rand`` samples do
+(``deterministic=True`` fixes its reduction order, not the sample); ranks
 agree because the accept outcome goes through SGLang's ``build_accept_outs``
 unchanged, whose TP sync makes every rank take rank 0's ``correct_len`` /
 ``bonus``.
@@ -59,7 +61,7 @@ from atom.plugin.sglang.patches.sglang_version_guard import (
 
 logger = logging.getLogger("atom")
 
-_MARK = "_atom_v41_draw_verify"
+_MARK = "_atom_v41_sample_and_match_verify"
 
 # What the replaced function does for a greedy draft: the draft distribution
 # is the one-hot of the drafted ids, an all-greedy batch takes the argmax
@@ -99,11 +101,12 @@ def _upstream_shape_error(dspark_verify, dspark_accept) -> str | None:
     return None
 
 
-def takes_draw_verify(
+def takes_sample_and_match_verify(
     *, candidates, target_logits, draft_block, sampling_info, block_verification
 ) -> bool:
     """Whether this accept is a greedy draft's top-p-only sampled verify the
-    draw rule covers (see the module docstring). Host checks only."""
+    sample-and-match rule covers (see the module docstring). Host checks
+    only."""
     import torch
 
     if sampling_info is None or not draft_block.greedy_draft:
@@ -130,14 +133,14 @@ def takes_draw_verify(
     )
 
 
-def draw_target_tokens(target_logits, temperatures, top_ps, rows_per_req: int):
-    """One top-p draw per verify row, as native ATOM's sampler draws a sampled
-    request's token: ``softmax(logits / T)`` in fp32, then aiter's
+def sample_target_tokens(target_logits, temperatures, top_ps, rows_per_req: int):
+    """One top-p sample per verify row, as native ATOM's sampler samples a
+    sampled request's token: ``softmax(logits / T)`` in fp32, then aiter's
     ``top_p_sampling_from_probs`` with the request's top_p (its
-    ``deterministic`` flag fixes the reduction order; the draw comes from the
+    ``deterministic`` flag fixes the reduction order; the sample comes from the
     default CUDA generator). Returns int64 ids ``[rows]``."""
-    import aiter.ops.sampling  # noqa: F401  (registers torch.ops.aiter.*)
     import torch
+    from aiter.ops.sampling import top_p_sampling_from_probs
 
     temps = torch.repeat_interleave(
         temperatures.reshape(-1).to(torch.float32), rows_per_req
@@ -146,21 +149,20 @@ def draw_target_tokens(target_logits, temperatures, top_ps, rows_per_req: int):
     ps = torch.repeat_interleave(
         top_ps.reshape(-1).to(torch.float32), rows_per_req
     ).contiguous()
-    ids = torch.ops.aiter.top_p_sampling_from_probs(
-        probs, None, ps, 0.0, deterministic=True
-    )
+    ids = top_p_sampling_from_probs(probs, None, ps, 0.0, deterministic=True)
     return ids.to(torch.int64)
 
 
-def draw_accept(
+def sample_and_match_accept(
     *, candidates, target_logits, sampling_info, cutoff_verify_lens, dspark_accept
 ):
-    """``(correct_len, bonus, cap_trim_lens)`` of the draw rule, in SGLang's
-    greedy accept's dtypes and layout (``accept_greedy`` on drawn ids)."""
+    """``(correct_len, bonus, cap_trim_lens)`` of the sample-and-match rule, in
+    SGLang's greedy accept's dtypes and layout (``accept_greedy`` on sampled
+    ids)."""
     import torch
 
     bs, width = int(candidates.shape[0]), int(candidates.shape[1])
-    predict = draw_target_tokens(
+    predict = sample_target_tokens(
         target_logits, sampling_info.temperatures, sampling_info.top_ps, width
     ).view(bs, width)
     correct_len, bonus = dspark_accept.compute_dflash_correct_drafts_and_bonus(
@@ -176,7 +178,7 @@ def draw_accept(
     return correct_len, bonus, cap_trim_lens
 
 
-def make_draw_accept(original, dspark_accept):
+def make_sample_and_match_accept(original, dspark_accept):
     @wraps(original)
     def accept_draft_tokens(
         *,
@@ -191,7 +193,7 @@ def make_draw_accept(original, dspark_accept):
         fused_argmax=False,
         block_verification=False,
     ):
-        if not takes_draw_verify(
+        if not takes_sample_and_match_verify(
             candidates=candidates,
             target_logits=target_logits,
             draft_block=draft_block,
@@ -210,7 +212,7 @@ def make_draw_accept(original, dspark_accept):
                 fused_argmax=fused_argmax,
                 block_verification=block_verification,
             )
-        return draw_accept(
+        return sample_and_match_accept(
             candidates=candidates,
             target_logits=target_logits,
             sampling_info=sampling_info,
@@ -224,8 +226,9 @@ def make_draw_accept(original, dspark_accept):
     return accept_draft_tokens
 
 
-def install_dspark_draw_verify_patch() -> bool:
-    """Install (idempotent). Returns whether the draw rule is active."""
+def install_dspark_sample_and_match_verify_patch() -> bool:
+    """Install (idempotent). Returns whether the sample-and-match rule is
+    active."""
     from sglang.kernels.ops.speculative.dspark import dspark_accept
     from sglang.srt.speculative.dspark_components import dspark_verify
 
@@ -234,17 +237,18 @@ def install_dspark_draw_verify_patch() -> bool:
     reason = _upstream_shape_error(dspark_verify, dspark_accept)
     if reason is not None:
         logger.warning(
-            "ATOM DeepSeek-V4.1 DSpark: draw-rule verify NOT installed; a greedy "
-            "draft's sampled verify keeps SGLang's rejection sampler (%s)",
+            "ATOM DeepSeek-V4.1 DSpark: sample-and-match verify NOT installed; a "
+            "greedy draft's sampled verify keeps SGLang's rejection sampler (%s)",
             reason,
         )
         return False
-    dspark_verify.accept_draft_tokens = make_draw_accept(
+    dspark_verify.accept_draft_tokens = make_sample_and_match_accept(
         dspark_verify.accept_draft_tokens, dspark_accept
     )
     logger.info(
         "ATOM DeepSeek-V4.1 DSpark: a greedy draft's top-p sampled verify accepts "
-        "by the target's own draw, as native ATOM (dspark_verify.accept_draft_tokens; "
+        "by the target's own sample, as native ATOM "
+        "(dspark_verify.accept_draft_tokens; "
         "sglang %s)",
         sglang_version(),
     )
