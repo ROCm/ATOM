@@ -26,9 +26,9 @@ magnitude bits, negated where the sign bit is set). Either way -0 keys as
 
 Who counts a filtered verify's pending floors: a pending slot's floor lies
 below the window of keys the tile statistics counted, and its keys are
-counted again (`floor_bin_counts`) by the chain launch's
-helper CTAs (`renorm.pending_floor_helper_ctas`), beside its request CTAs
-(`chain_grid`).
+counted again (`floor_bin_counts`) by the chain launch's floor units
+(`renorm.pending_floor_helper_ctas`), run by its helper CTAs and by its
+request CTAs past their requests (`chain_grid`).
 
 The verify's regions come from one byte buffer allocated at the largest
 batch, before the KV cache is sized, and carved once there
@@ -263,19 +263,17 @@ def chain_grid(
     the places (a build holding one CTA a CU) -- each request CTA past them
     taking the requests ``request_ctas`` apart; the helpers the places left,
     no more than a phase's units at their smallest (a tile each,
-    `renorm.pending_floor_helper_ctas.tiles_per_unit`).
+    `renorm.pending_floor_helper_ctas.tiles_per_unit`); one of each at
+    least.
 
-    Invariant: ``request_ctas + helpers <= places``, ``request_ctas >= 1``
-    and ``helpers >= 1``: every CTA holds a place at once, so no wait (a
-    request CTA's on its slots' finishers, a helper's on the coarse units,
-    held by helpers already taking) is on a CTA that cannot run. It needs
-    two places: with one, a request CTA would wait on a helper that has
-    none, so fewer is refused."""
+    A choice for speed alone: no CTA of the launch waits on one that is not
+    running (`renorm.pending_floor_helper_ctas`, `pending_floor_queue`), so
+    any grid finishes, whatever else holds the device's places; this one
+    runs every CTA at once where the launch has them all."""
     places = num_compute_units * ctas_per_cu
-    assert places >= 2, (ctas_per_cu, num_compute_units)
-    reserve = min(num_compute_units, places // 2)
-    request_ctas = min(batch_size, places - reserve)
-    return request_ctas, min(places - request_ctas, num_slots * num_tiles)
+    reserve = max(1, min(num_compute_units, places // 2))
+    request_ctas = max(1, min(batch_size, places - reserve))
+    return request_ctas, max(1, min(places - request_ctas, num_slots * num_tiles))
 
 
 #: Byte alignment of every view's start.

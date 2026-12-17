@@ -170,10 +170,10 @@ BASE_TOKEN_SKEW = 32
 #: The key of -inf: NaN, -inf and ids past the vocabulary. Every live key is
 #: above it.
 MASKED_KEY = 0x007F
-#: Vector-memory ops a group's epilogue issues a wave (two key quads, two low
-#: quads, the statistics), one more with the run maxima' word: the next
-#: group's inputs are this many ops back when it starts.
-EPILOGUE_VMEM_OPS = 5
+#: Vector-memory stores a group's epilogue issues a wave (two key quads, two
+#: low quads, the statistics), one more with the run maxima' word: the stores
+#: the wait for the next group's inputs leaves in flight.
+EPILOGUE_VMEM_STORES = 5
 #: The kernel's arguments its entry reads (`kernargs.stage_args`): every one,
 #: so a single scalar wait goes ahead of the first group's copies; the last,
 #: ``run_max_keys``, a build with run maxima alone.
@@ -1244,11 +1244,10 @@ def _epilogue(lane_logits, lane_top, epilogue_context, outputs, fixed: bool):
     ``lane_top`` their `_max_of_lane_values`): its plane words, its run
     maxima' word (`_run_max_word`; none where ``outputs``' ``run_max_keys`` is
     None, at build time) and, the first lane group's lane, its tile's
-    statistics. `EPILOGUE_VMEM_OPS` stores, one more with the run maxima.
-    ``fixed`` (build time): first NaN
-    to -inf and, in the vocabulary's last tile, ids past it to -inf -- the
-    rare path, taken where a lane's max is NaN or the tile ends in the
-    vocabulary."""
+    statistics: `EPILOGUE_VMEM_STORES` stores, one more with the run maxima.
+    ``fixed`` (build time): first NaN to -inf and, in the vocabulary's last
+    tile, ids past it to -inf -- the rare path, taken where a lane's max is
+    NaN or the tile ends in the vocabulary."""
     (
         group,
         token_in_group,
@@ -1763,7 +1762,7 @@ def _build(
                 # past the first trip, the stores of the epilogue issued
                 # behind them, if this wave's tile stored any
                 if tile_live & (fx.Int32(trip) > 0):
-                    vector_memory_landed(EPILOGUE_VMEM_OPS + int(has_run_maxima))
+                    vector_memory_landed(0, EPILOGUE_VMEM_STORES + int(has_run_maxima))
                 else:
                     vector_memory_landed(0)
                 ordered_barrier()
@@ -1790,7 +1789,7 @@ def _build(
                 # landed: only the last group's stores, if this wave's tile
                 # stored any, are issued behind them
                 if tile_live:
-                    vector_memory_landed(EPILOGUE_VMEM_OPS + int(has_run_maxima))
+                    vector_memory_landed(0, EPILOGUE_VMEM_STORES + int(has_run_maxima))
                 else:
                     vector_memory_landed(0)
                 ordered_barrier()

@@ -39,6 +39,11 @@ from atom.mono.device.ops import (
     wave_sum,
 )
 
+# The gfx950 forms' instructions (v_permlane32_swap, the 16x16x32 MFMA, a
+# 16-byte LDS DMA) are gfx950's alone (`target.PERMLANE_SWAP_ARCHS`,
+# `MFMA_16X16X32_BF16_ARCHS`, `LDS_DMA_BYTES`).
+pytestmark = pytest.mark.arch("gfx950")
+
 THREADS = 64
 _STREAM = fx.Stream(None)
 FORMS = ["gfx950", "gfx942"]

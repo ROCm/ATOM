@@ -4,10 +4,11 @@
 """The steps of `q_select_and_sample` around the selection:
 the token's head from its tile statistics (step 1: a wave's head of each
 `BLOCK_IDS`-id block, `block_head`, then the blocks' merged in id
-order, `merge_heads`), a deterministic token's point mass (step 2,
-`store_point_mass`), and, a CTA a token, from the n selected entries the
-weights, top-p, the stored q and the sampling (steps 4 and 5,
-`weigh_cut_store_and_sample`).
+order, `merge_heads`), its cap (`token_cap`: its top-k where
+`sampling_filter.top_k_enabled`), a deterministic token's point mass (step
+2, `store_point_mass`), and, a CTA a token, from the n selected entries the
+weights, top-p (where `sampling_filter.top_p_enabled`), the stored q and
+the sampling (steps 4 and 5, `weigh_cut_store_and_sample`).
 
 Top-p sums fixed-point masses (`MASS_FRAC_BITS` fraction bits, three
 `MASS_LIMB_BITS`-bit parts,
@@ -35,6 +36,7 @@ from atom.model_ops.spec_sampling.draft.top_k_radix_select import (
     lds_add,
 )
 from atom.model_ops.spec_sampling.draft.unit_plan import BLOCK_IDS
+from atom.model_ops.spec_sampling.sampling_filter import top_k_enabled, top_p_enabled
 from atom.model_ops.spec_sampling.sampling_request import exp2_scale
 from atom.mono.device.lane_max import lane_max
 from atom.mono.device.ops import (
@@ -46,6 +48,7 @@ from atom.mono.device.ops import (
     hw_exp2,
     hw_log2,
     i64_words,
+    keep_issued,
     lanes_below,
     permlane_swap,
     popcount,
@@ -350,6 +353,16 @@ def _top_p_floor(key, weight, mine, bound, top_key, lds, lane):
     return floor
 
 
+def token_cap(top_k, token_idx, num_q_candidates):
+    """The most entries the token stores: its top-k where it bounds
+    (`sampling_filter.top_k_enabled`), within the store's
+    ``num_q_candidates``."""
+    top_k_limit = ld_inv_i32(top_k + Int64(token_idx) * 4)
+    return top_k_enabled(top_k_limit).select(
+        fx.min(top_k_limit, num_q_candidates), num_q_candidates
+    )
+
+
 class QRowStores(NamedTuple):
     """Where a token's q row lands: its ids, probs, meta (n, sampled slot) and
     drafted id, each a (buffer resource, first word), stored under cache
@@ -494,7 +507,7 @@ def weigh_cut_store_and_sample(
     weight = mine.select(weight, Float32(0.0))
     top_p_limit = ld_inv_i32(sampling_inputs[2] + Int64(token_idx) * 4).bitcast(Float32)
     floor = Int32(0)
-    if top_p_limit < Float32(1.0):
+    if top_p_enabled(top_p_limit):
         bound = Float64(top_p_limit) * Float64(z) * float(2**MASS_FRAC_BITS)
         floor = _top_p_floor(key, weight, mine, bound, key16(max_logit), lds, lane)
     kept = mine & (key >= floor)
@@ -547,7 +560,7 @@ def _fold(op, values):
 
 
 @traced
-def block_head(stats, word_offset, num_tiles, temperature, lane):
+def block_head(stats, word_offset, num_tiles, temperature, lane, between=None):
     """One wave's head of a block of a token's tile statistics: (its max, the
     lowest id at it, its Z at its own max ``sum_t S_t exp2((m_t - m) *
     scale)``), wave uniform -- ``num_tiles`` of them from word ``word_offset`` of the
@@ -555,7 +568,10 @@ def block_head(stats, word_offset, num_tiles, temperature, lane):
     ``scale`` the token's exp2 scale (`exp2_scale` of its temperature
     ``temperature``, the one its planes took), divided past the block's loads: its
     wait on the temperature behind them. A block without a finite max: Z
-    0."""
+    0. With ``between`` (as `Mailbox.spin`'s): called past the block's loads,
+    before the wait on the temperature, so whatever memory operation it issues
+    is the wave's youngest, waited for behind them; -> (the head, its
+    result)."""
     lanes = wave_of(None)
     tile_maxes, tile_stats, has_tiles = [], [], []
     for k in range_constexpr(head_block_tiles() // lanes):
@@ -571,6 +587,9 @@ def block_head(stats, word_offset, num_tiles, temperature, lane):
         )
         tile_stats.append(tile_stat)
         has_tiles.append(has_tile)
+    if const_expr(between is not None):
+        keep_issued()
+        between_result = between()
     scale = exp2_scale(temperature)
     max_logit = butterfly(_fold(fx.max, tile_maxes), wave_offsets(), _max)
     best_id = Int32(NO_ID)
@@ -590,7 +609,10 @@ def block_head(stats, word_offset, num_tiles, temperature, lane):
     z = butterfly(
         is_finite(max_logit).select(z_part, Float32(0.0)), wave_offsets(), _add
     )
-    return uniform_f32(max_logit), uniform(best_id), uniform_f32(z)
+    head = (uniform_f32(max_logit), uniform(best_id), uniform_f32(z))
+    if const_expr(between is None):
+        return head
+    return head, between_result
 
 
 def merge_heads(

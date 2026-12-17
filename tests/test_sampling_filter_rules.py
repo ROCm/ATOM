@@ -2,15 +2,18 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """`sampling_filter`'s one reading of a request's top-k / top-p, and the
-FlyDSL kernels' reading of it only through `sampling_request`.
+ratio verify's FlyDSL kernels' reading of it only through `sampling_request`.
 
-The tile statistics write a slot's window counts where the request filters
-and the renorm reads them where it filters: one question, so the cells read
-are the cells written. The table holds at the edges, where a reading that
-drifts (a top-k of 0 read as on, a vocab-wide top-k as on) parts the two.
+The tile statistics write a slot's window counts where
+`sampling_filter.writes_window_counts` holds, and the renorm reads them
+where `sampling_filter.reads_window_counts` does, each kernel calling its
+own: every cell read is a cell written, over a grid of temperatures and
+bounds whose edges (a top-k of 0 read as on, a vocab-wide top-k as on) part
+a drifting reading from the other.
 """
 
 import ast
+import itertools
 from pathlib import Path
 
 import numpy as np
@@ -20,15 +23,16 @@ from atom.model_ops.spec_sampling import sampling_filter
 from atom.model_ops.spec_sampling.sampling_filter import (
     TOP_K_DISABLED,
     any_filter_enabled,
+    reads_window_counts,
     top_k_enabled,
     top_p_enabled,
+    writes_window_counts,
 )
 from atom.sampling_params import SAMPLER_EPS
 
 VOCAB_SIZE = 129280
 TOP_KS = (-1, 0, 1, 3000, VOCAB_SIZE - 1, VOCAB_SIZE, VOCAB_SIZE + 1)
 TOP_PS = (0.0, 0.5, 0.9999999, 1.0, 1.5)
-EPS = np.float32(SAMPLER_EPS)
 #: Greedy, the greedy temperature itself (greedy too), and a sampled one.
 TEMPERATURES = (0.0, SAMPLER_EPS, 0.6)
 SPEC_DIR = Path(sampling_filter.__file__).parent
@@ -78,33 +82,37 @@ def _module(name):
     return ast.parse((SPEC_DIR / name).read_text())
 
 
-@pytest.mark.parametrize("top_k", TOP_KS)
-@pytest.mark.parametrize("top_p", TOP_PS)
-@pytest.mark.parametrize("temperature", TEMPERATURES)
-@pytest.mark.parametrize("sound", (False, True))
-def test_the_cells_read_are_the_cells_written(top_k, top_p, temperature, sound):
-    """The stats write a slot's window counts where it is filtered
-    (`is_filtered`: sampled and `any_filter_enabled`); the renorm reads them
-    on a sampled, sound slot where `any_filter_enabled` (`renorm_slot` the
-    request's filters, `_renorm_filtered_slot` the read; a pending slot's
-    finish reads them only where it queued it): every read cell written, at
-    every edge."""
+def test_each_kernel_takes_its_window_counts_condition_from_sampling_filter():
+    """The stats decide a slot's counts by `writes_window_counts` over its
+    request's filters (`request_filter`); the renorm its read by
+    `reads_window_counts` (`renorm_slot` the request's filters,
+    `_renorm_filtered_slot` the read; a pending slot's finish reads them
+    only where it queued it)."""
     stats = _module("verify/softmax_tile_stats_from_logits.py")
     renorm = _module("verify/renorm/top_k_top_p_renorm_from_tile_stats.py")
-    assert {"is_filtered", "request_filter"} <= _assigned_from(
+    assert {"writes_window_counts", "request_filter"} <= _assigned_from(
         stats, "_build_stats", "counted"
     )
-    assert {"any_filter_enabled"} <= _assigned_from(
-        renorm, "_renorm_filtered_slot", "on"
+    assert {"reads_window_counts"} <= _assigned_from(
+        renorm, "_renorm_filtered_slot", "is_read"
     )
     assert {"request_filter"} <= _assigned_from(renorm, "renorm_slot", "top_k")
-    # The kernels' `is_filtered`: the clamped temperature against the greedy
-    # one, both fp32.
-    sampled = max(np.float32(temperature), EPS) > EPS
-    on = any_filter_enabled(*bounds(top_k, top_p), VOCAB_SIZE)
-    written = sampled and on
-    read = sampled and sound and on
-    assert written or not read
+
+
+def test_every_window_count_the_renorm_reads_the_stats_wrote():
+    """Over every temperature (greedy, the greedy one itself, sampled; fp32,
+    as the kernels hold it), bound and soundness: wherever
+    `reads_window_counts` holds, `writes_window_counts` does, and the grid
+    reaches a read."""
+    reads = 0
+    for top_k, top_p, temperature, is_sound in itertools.product(
+        TOP_KS, TOP_PS, TEMPERATURES, (False, True)
+    ):
+        cell = (np.float32(temperature), *bounds(top_k, top_p), VOCAB_SIZE)
+        read = reads_window_counts(cell[0], is_sound, *cell[1:])
+        assert writes_window_counts(*cell) or not read, (top_k, top_p, temperature)
+        reads += bool(read)
+    assert reads
 
 
 def test_an_off_top_k_bounds_nothing():
@@ -123,14 +131,17 @@ def _names(node):
     return {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
 
 
-def test_no_flydsl_kernel_reads_a_raw_filter_or_span():
-    """Only `sampling_request` reads ``cu_num_draft_tokens`` and maps a raw
-    top-k / top-p: a comparison of either to a literal or to the vocab is a
-    second reading."""
+def test_no_kernel_reads_a_raw_span_nor_a_verify_kernel_a_raw_filter():
+    """Only `sampling_request` reads ``cu_num_draft_tokens`` and, for the
+    verify's kernels, maps a raw top-k / top-p: a comparison of either to a
+    literal or to the vocab there is a second reading. The sampled draft's
+    kernels read their per-token top-k / top-p rows themselves
+    (`sampling_filter.top_k_enabled`)."""
     found = []
     for path, tree in _flydsl_modules():
+        is_verify = "verify" in path.relative_to(SPEC_DIR).parts
         for node in ast.walk(tree):
-            if isinstance(node, ast.Compare):
+            if is_verify and isinstance(node, ast.Compare):
                 names = _names(node)
                 literal = any(
                     isinstance(n, ast.Constant) for n in [node.left, *node.comparators]

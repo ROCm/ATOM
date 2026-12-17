@@ -2587,7 +2587,9 @@ class Config:
     # option costs a (num_tokens, vocab_size) float32 allocation per sampler
     # call and changes the RNG stream. The top-k/top-p path already samples
     # per-token noise, so the option is inert there by design; greedy tokens never
-    # sample noise. Native ATOM engine only.
+    # sample noise. The lossless verify (ATOM_SPEC_LOSSLESS_SAMPLING) samples
+    # every request on its own noise stream, keyed by its request id, whether
+    # this is on or off. Native ATOM engine only.
     sampler_independent_noise: bool = False
     # Seconds between engine-status lines. Validated > 0 by EngineStats.
     throughput_log_interval: float = 10.0

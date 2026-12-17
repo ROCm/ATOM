@@ -113,8 +113,13 @@ class DraftQStaging:
     def samples_q(self) -> bool:
         """Whether some row of the staged step names a q destination. False
         for an all-greedy, dummy or align-only step, or one whose every row is
-        mid-prompt: its draft writes no q, so the greedy block drafts the same
-        ids."""
+        mid-prompt: its draft writes no q, and its drafts are verified by
+        exact match or dropped, so the greedy block may draft it instead
+        (`DSparkProposer.block_greedy`). That block also drafts each row's
+        argmax, but of logits its own GEMV sums in another order than the
+        sampled block's, so where two logits nearly tie it may draft another
+        id: that changes which drafts are proposed, not what the step
+        emits."""
         return self._samples_q
 
     def consume(self) -> None:

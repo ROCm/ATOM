@@ -508,13 +508,15 @@ class Mailbox:
         v = self.spin(specs[0][0], specs[0][1], load_all, pending)
         return [(v[2 * k], v[2 * k + 1]) for k in range(len(specs))]
 
-    def poll_each_lane(self, a, index, live):
-        """Up to a wave's lanes' worth of mailboxes in one wait: each lane's pair
-        ``index`` (traced, the lane's own) of region ``a``, one load a lane,
-        re-loaded until every lane where ``live`` holds carries this launch's
-        tag (a ballot, so the wait is the wave's whatever the count); a lane
-        not ``live`` loads its pair, never waited on. Nothing a mailbox stays
-        in scalar registers, as ``poll``'s specs do. -> the lane's word."""
+    def each_lane_poll(self, a, index, live):
+        """Up to a wave's lanes' worth of mailboxes awaited as one, for the
+        caller's own wait: each lane's pair ``index`` (traced, the lane's own)
+        of region ``a``, one load a lane, pending while a lane where ``live``
+        holds lacks this launch's tag (a ballot, so the wait is the wave's
+        whatever the count); a lane not ``live`` loads its pair, never waited
+        on. Nothing a mailbox stays in scalar registers, as ``poll``'s specs
+        do. -> ``(load_all, pending)``, the caller's to spin on: ``load_all()``
+        loads the lane's pair, ``pending(pair)`` says whether to load again."""
         base = self._noted(a, "poll")
         at, cm, tag = _pair_word(a, index), a.cache_modifier, self.tag
 
@@ -528,7 +530,7 @@ class Mailbox:
         def pending(v):
             return ballot((v[1] != tag) & live) != 0
 
-        return self.spin(a, index, load_all, pending)[0]
+        return load_all, pending
 
 
 @traced

@@ -25,23 +25,26 @@ lays a verify's out at (`logits.verify_token_index`):
 - `chain_speculative_sampling_from_renorm`, one CTA a request: the
   verdict, and the request's one sample, by inverse CDF, at the token it
   stops at; only that token's chosen tile is read again. Filtered, its
-  helper CTAs past the requests' count all the keys of the pending tokens
-  (`renorm.pending_floor_helper_ctas`) and finish them from those counts, a
-  request reading a pending token once it is finished.
+  CTAs -- the helper CTAs past the requests', and the request CTAs past
+  their requests -- count all the keys of the pending tokens
+  (`renorm.pending_floor_helper_ctas`) and finish them from those counts; a
+  request with a pending token is verified by whichever CTA closes its
+  last, its own or the finisher's, none waiting (`pending_floor_queue`).
 
 All of them, the chain too, run from a `VerifyPlan` (`launch_replay`):
 recorded on a form's first step, checked on its second, then fired with
 each step's own values (`_step_arg_values`, by `launch_keys.VerifyArg`),
 keyed by all else they read (`_launch_plan_key`). Of the key, only the
-batch's request count and its filters' variant change from step to step
-(with the sync set, two a key): the request count sizes the grids and the
-helpers, so it stays in the key, and a scratch's plans
-(`VerifyScratch.plans`, the verifier's, kept as long as it is) are as many
-as the (request count, filter variant) forms its steps bring. Each form
-costs its two recordings and two checks once; every later step of it is a
-fire. The inputs' layout (contiguity, dtypes) is checked where a step
-records, not on a fire: a fire's key holds the dtypes and strides it was
-recorded with.
+batch's request count, its filters' variant and how many of them bound
+change from step to step (with the sync set, two a key): the request count
+sizes the grids and the helpers, and with the bound count picks the
+statistics' share (`slices_per_tile`), so both stay in the key, and a
+scratch's plans (`VerifyScratch.plans`, the verifier's, kept as long as it
+is) are as many as the (request count, filter variant, bound count) forms
+its steps bring. Each form costs its two recordings and two checks once;
+every later step of it is a fire. The inputs' layout (contiguity, dtypes)
+is checked where a step records, not on a fire: a fire's key holds the
+dtypes and strides it was recorded with.
 
 p is never materialized, and the kernels' work lies in the scratch, carved
 once; the caller hands the outputs. Logits are bf16, fp16 or fp32
@@ -62,8 +65,9 @@ block instead (Sun et al. 2024): the first ``tau`` drafts are kept by the
 block rule, and position ``tau`` is resampled from ``relu(w_tau p_f - q)``.
 
 Compiling every build serving can launch, before it does
-(`warmup_ratio_verify`): the verify runs eagerly and only on a step that
-scores drafts, which no warmup or capture forward is.
+(`warmup_ratio_verify`, the statistics at every share): the verify runs
+eagerly and only on a step that scores drafts, which no warmup or capture
+forward is.
 """
 
 from typing import NamedTuple
@@ -104,8 +108,9 @@ from atom.model_ops.spec_sampling.verify.logits import (
     vocab_shard_stride,
 )
 from atom.model_ops.spec_sampling.verify.pending_floor_queue import (
+    UNFILTERED_LAUNCH,
+    FilteredLaunchCount,
     FloorSync,
-    LaunchParity,
     floor_sync,
     zero_floor_sync,
 )
@@ -118,8 +123,10 @@ from atom.model_ops.spec_sampling.verify.renorm.top_k_top_p_renorm_from_tile_sta
 )
 from atom.model_ops.spec_sampling.verify.softmax_tile_stats_from_logits import (
     TileStats,
+    active_bound_count,
     softmax_tile_stats_from_logits,
     tile_stats_layout,
+    warmup_every_share,
 )
 from atom.mono.device import target
 from atom.mono.runtime import launch_replay
@@ -140,11 +147,11 @@ class VerifyWork(NamedTuple):
 
 class VerifyScratch(NamedTuple):
     """A verifier's scratch: its work regions, carved once, the host's
-    parity of the renorm launch's sync sets, and the verify plans over
-    these regions (`VerifyPlan`, by `_launch_plan_key`)."""
+    count of its filtered launches (each one's sync set and tag), and the
+    verify plans over these regions (`VerifyPlan`, by `_launch_plan_key`)."""
 
     work: VerifyWork
-    parity: LaunchParity
+    filtered_launches: FilteredLaunchCount
     plans: dict
 
 
@@ -167,11 +174,12 @@ class RatioVerifyInputs(NamedTuple):
     #: The Philox step this forward staged, < 2**32: the same on every TP
     #: rank, it keys the accept and the sample uniforms.
     step: int
-    #: (batch_size,) int32: each request's noise stream id
-    #: (`chain_speculative_sampling_from_renorm.NOISE_STREAM_STRIDE`), its
-    #: fan-out sibling index: requests on one stream share a step's
-    #: uniforms, so siblings, alike in all else, sample apart only on streams
-    #: apart.
+    #: (batch_size,) int64, contiguous: each request's noise stream id, the
+    #: request's own id (its `Sequence.id`), unique among the live requests.
+    #: All 64 bits enter its uniforms' Philox counter with the position
+    #: (`chain_speculative_sampling_from_renorm.philox_uniform`), so every
+    #: request of a step samples on uniforms of its own, whatever its place
+    #: in the batch.
     noise_stream_ids: torch.Tensor
     #: (batch_size,) fp32, contiguous, pre-clamped: p is
     #: softmax(target_logits / T).
@@ -179,8 +187,8 @@ class RatioVerifyInputs(NamedTuple):
     #: `Sampler`'s filters for the batch, so the verify targets the same p_f.
     top_ks: int | torch.Tensor | None
     top_ps: float | torch.Tensor | None
-    #: The work regions, allocated and carved once, and the sync parity
-    #: (`ratio_verify_scratch`). The verifier's, not the drafter's:
+    #: The work regions, allocated and carved once, and the filtered
+    #: launches' count (`ratio_verify_scratch`). The verifier's, not the drafter's:
     #: `RejectionSampler` fills it in.
     scratch: VerifyScratch | None = None
     #: Verify each sampled request with q as one block (Sun et al. 2024)
@@ -207,7 +215,7 @@ def _verify_work(
         tile_stats_layout(num_slots * num_tiles),
         renormed_probs(num_slots, num_tiles, num_q_candidates),
         floor_work(num_slots, num_q_candidates, wave_size),
-        floor_sync(wave_size),
+        floor_sync(wave_size, num_slots, num_tiles),
     )
 
 
@@ -223,13 +231,14 @@ def ratio_verify_scratch(
     laid as any of ``vocab_shard_counts`` vocab shards (`logits.LogitShards`):
     its work regions allocated and carved once for the most tiles a token's
     logits cut (a smaller verify uses each region's leading slots, `VerifyWork`,
-    so no step carves), the sync words zeroed, and the sync parity."""
+    so no step carves), the sync words zeroed, and the filtered launches'
+    count."""
     num_tiles = max(num_vocab_tiles(vocab_size, n) for n in vocab_shard_counts)
     num_slots = max_bs * (num_spec_steps + 1)
     spec = _verify_work(num_slots, vocab_size, num_tiles, target.wave_size())
     work = carve_scratch_regions(scratch_buffer(spec, device), spec)
     zero_floor_sync(work.sync)
-    return VerifyScratch(work, LaunchParity(), {})
+    return VerifyScratch(work, FilteredLaunchCount(), {})
 
 
 def supports_logits_dtype(dtype: torch.dtype) -> bool:
@@ -273,12 +282,16 @@ def ratio_verify(
     batch_size = cu_num_draft_tokens.shape[0]
     slots_per_req = num_spec_steps + 1
     filters = request_filters(ratio.top_ks, ratio.top_ps, batch_size)
-    sync_set = ratio.scratch.parity.take() if filters.filtered else 0
+    filtered_launch = (
+        ratio.scratch.filtered_launches.take()
+        if filters.filtered
+        else UNFILTERED_LAUNCH
+    )
     batch = _VerifyBatch(
         output_token_ids, verify_outcome, cu_num_draft_tokens, input_ids, filters, ratio
     )
-    launch = (slots_per_req, sync_set, ratio.block)
-    step_values = _step_arg_values(logits, batch)
+    launch = (slots_per_req, filtered_launch.sync_set, ratio.block)
+    step_values = _step_arg_values(logits, batch, filtered_launch.launch_tag)
     key = _launch_plan_key(logits, batch, launch)
     plans = ratio.scratch.plans
     plan = plans.get(key)
@@ -313,7 +326,7 @@ def _check_inputs(
     )
     assert all(tensor.is_contiguous() for tensor in tensors)
     assert ratio.temperatures.dtype == torch.float32
-    assert ratio.noise_stream_ids.dtype == torch.int32
+    assert ratio.noise_stream_ids.dtype == torch.int64
     work = ratio.scratch.work
     # A token's tiles lie densely, slot-major: the regions hold as many.
     assert work.renorm.survivor_mass.shape[1] >= geometry.num_tiles
@@ -322,13 +335,16 @@ def _check_inputs(
     assert ratio.q_store.ids.shape[1] <= work.renorm.p_at_q_candidates.shape[1]
 
 
-def _step_arg_values(logits: torch.Tensor, batch: _VerifyBatch) -> StepValues:
+def _step_arg_values(
+    logits: torch.Tensor, batch: _VerifyBatch, launch_tag: int
+) -> StepValues:
     """Every argument of the verify's launches its caller's step sets
     (`VerifyArg`): the tensors' addresses (0: an absent one), the logits'
     shard stride (the all2all's receive buffer's peers lie the step's padded
-    tokens apart), the batch's top-k / top-p values and the Philox step; what
-    a `VerifyPlan` takes again each step, the rest of its arguments keyed
-    (`_launch_plan_key`)."""
+    tokens apart), the batch's top-k / top-p values, the Philox step and
+    the launch's tag (``launch_tag``, `pending_floor_queue.FilteredLaunch`);
+    what a `VerifyPlan` takes again each step, the rest of its arguments
+    keyed (`_launch_plan_key`)."""
     top_k_ptr, top_k_val, top_p_ptr, top_p_val = batch.filters.kernel_args
     ratio = batch.ratio
     arg = VerifyArg
@@ -355,19 +371,22 @@ def _step_arg_values(logits: torch.Tensor, batch: _VerifyBatch) -> StepValues:
     step[arg.TOP_K_VAL] = top_k_val
     step[arg.TOP_P_VAL] = top_p_val
     step[arg.STEP] = step_as_int32(ratio.step)
+    step[arg.LAUNCH_TAG] = launch_tag
     return step
 
 
 def _launch_plan_key(logits: torch.Tensor, batch: _VerifyBatch, launch):
     """All the verify's launches read but the step's arguments
-    (`_step_arg_values`): the batch's structure, which filters it has (none
-    of their values), ``launch`` (slots_per_req, sync set, block) and the
-    stream."""
+    (`_step_arg_values`): the batch's structure, which filters it has and how
+    many of them bound (`active_bound_count`, which with the width picks the
+    statistics' share, `slices_per_tile`), ``launch`` (slots_per_req, sync
+    set, block) and the stream. The filters' values are step arguments."""
     return (
         batch.cu_num_draft_tokens.shape[0],
         (logits.dtype, logits.shape[1:], logits.stride(0)),
         batch.input_ids.dtype,
         filter_variant(batch.filters),
+        active_bound_count(batch.filters),
         batch.ratio.q_store.ids.shape[1],
         launch,
         torch.cuda.current_stream(),
@@ -439,15 +458,17 @@ def warmup_ratio_verify(
     block: bool = False,
     vocab_shard_counts: tuple[int, ...] = (1,),
 ) -> None:
-    """Compile every ratio verify variant serving can launch, before it does.
+    """Compile every ratio verify build serving can launch, before it does.
 
     On an empty cache each build would otherwise compile inside the first
     serving step that needs it, seconds per rank, with DP peers waiting in
     the collective. A verify's builds are keyed by its filter variant and
-    its tokens' vocab shards (`logits.LogitShards`), not its batch, so this
-    verifies a dummy batch of one request once per filter variant
-    (`warmup_forms`) and each of ``vocab_shard_counts`` the LM head lays a
-    token's logits in.
+    its tokens' vocab shards (`logits.LogitShards`), and the statistics' by
+    the share a batch's width and bounds pick (`slices_per_tile`); the
+    chain's grid is a launch argument, no build. So this verifies a dummy
+    batch of one request once per filter variant (`warmup_forms`) and each
+    of ``vocab_shard_counts`` the LM head lays a token's logits in, its
+    statistics launched at every share first (`warmup_every_share`).
 
     It touches no state: the uniforms use step 0, the store is its own and
     never read (the q row base is -1), and ``scratch`` holds nothing across a
@@ -482,9 +503,9 @@ def _warmup_batch(
     form: tuple,
 ) -> None:
     """`warmup_ratio_verify`'s verify of ``batch_size`` requests in one
-    filter ``form`` (`warmup_forms`), each token's logits ``num_vocab_shards`` vocab shards laid
-    as the
-    DP-sharded head's all2all lays them
+    filter ``form`` (`warmup_forms`), its statistics launched at every share
+    first (`warmup_every_share`), each token's logits ``num_vocab_shards``
+    vocab shards laid as the DP-sharded head's all2all lays them
     (`ParallelLMHead._dp_sharded_logits`)."""
     device = scratch.work.renorm.row_max.device
     num_tokens = batch_size * num_spec_steps
@@ -504,18 +525,35 @@ def _warmup_batch(
         q_store=store,
         q_row_base=torch.full((batch_size,), -1, dtype=torch.int32, device=device),
         step=0,
-        noise_stream_ids=torch.zeros(batch_size, dtype=torch.int32, device=device),
+        noise_stream_ids=torch.zeros(batch_size, dtype=torch.int64, device=device),
         temperatures=torch.ones(batch_size, dtype=torch.float32, device=device),
         top_ks=top_ks,
         top_ps=top_ps,
         scratch=scratch,
         block=block,
     )
-    ratio_verify(
+    batch = _VerifyBatch(
         torch.empty((batch_size, num_spec_steps + 1), dtype=torch.int32, device=device),
         torch.empty((3, batch_size), dtype=torch.int32, device=device),
         req_ordinals * num_spec_steps,
         torch.zeros(num_tokens + batch_size, dtype=torch.int32, device=device),
+        request_filters(top_ks, top_ps, batch_size),
+        inputs,
+    )
+    slots_per_req = num_spec_steps + 1
+    warmup_every_share(
+        logit_layout(logits, TILE),
+        _step_arg_values(logits, batch, UNFILTERED_LAUNCH.launch_tag),
+        batch.filters,
+        scratch.work.stats,
+        batch_size * slots_per_req,
+        slots_per_req,
+    )
+    ratio_verify(
+        batch.output_token_ids,
+        batch.verify_outcome,
+        batch.cu_num_draft_tokens,
+        batch.input_ids,
         logits,
         inputs,
         num_spec_steps,

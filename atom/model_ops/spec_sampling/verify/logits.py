@@ -60,7 +60,10 @@ from flydsl._mlir.dialects import arith
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Float32, Int32, Int64, T
 
-from atom.model_ops.spec_sampling.sampling_request import request_span
+from atom.model_ops.spec_sampling.sampling_request import (
+    request_span_from_words,
+    request_span_words,
+)
 from atom.model_ops.spec_sampling.verify.layout import (
     BF16,
     F16,
@@ -208,10 +211,11 @@ class LogitsArgs(NamedTuple):
 
 def verify_token_index(slot_in_req, req_idx, start, num_draft_tokens):
     """The token index (and input position) of request req_idx's slot
-    slot_in_req, ``start`` and ``num_draft_tokens`` its `request_span`: where
-    the drafter lays a verify's tokens (`drafter.verify_logits_indices`),
-    each request's drafts and then its bonus token, so req_idx's token
-    slot_in_req is ``start + req_idx + slot_in_req``; a ``slot_in_req`` past
+    slot_in_req, ``start`` and ``num_draft_tokens`` its span
+    (`sampling_request.request_span_from_words`): where the drafter lays a
+    verify's tokens (`drafter.verify_logits_indices`), each request's drafts
+    and then its bonus token, so req_idx's token slot_in_req is
+    ``start + req_idx + slot_in_req``; a ``slot_in_req`` past
     ``num_draft_tokens`` reads the bonus token. Uniform where
     ``slot_in_req`` is, per lane where it is a lane's."""
     return start + req_idx + fx.min(slot_in_req, num_draft_tokens)
@@ -225,7 +229,6 @@ def token_logits_base(logits_args: LogitsArgs, token_index, fmt: LogitFormat):
     )
 
 
-@traced
 def slot_span_and_logits_base(
     slot,
     cu_num_draft_tokens,
@@ -233,14 +236,31 @@ def slot_span_and_logits_base(
     slots_per_req: int,
     fmt: LogitFormat,
 ):
-    """``(span, the token's first logit's address)`` of one slot, span =
-    ``(req_idx, slot_in_req, req_idx's first draft token, its
-    num_draft_tokens)``: the slot is live for ``slot_in_req <=
+    """`slot_span_and_logits_base_from_words` of the slot's request's span
+    words, read here."""
+    span_words = request_span_words(cu_num_draft_tokens, slot // slots_per_req)
+    return slot_span_and_logits_base_from_words(
+        slot, span_words, logits_args, slots_per_req, fmt
+    )
+
+
+@traced
+def slot_span_and_logits_base_from_words(
+    slot,
+    span_words,
+    logits_args: LogitsArgs,
+    slots_per_req: int,
+    fmt: LogitFormat,
+):
+    """``(span, the token's first logit's address)`` of one slot, from its
+    request's `request_span_words` (``span_words``, issued where the caller
+    chose), span = ``(req_idx, slot_in_req, req_idx's first draft token,
+    its num_draft_tokens)``: the slot is live for ``slot_in_req <=
     num_draft_tokens``. Every value is wave uniform, so the token logits'
     buffer resource sits in SGPRs."""
     req_idx = slot // slots_per_req
     slot_in_req = slot - req_idx * slots_per_req
-    start, num_draft_tokens = request_span(cu_num_draft_tokens, req_idx)
+    start, num_draft_tokens = request_span_from_words(span_words, req_idx)
     token_index = verify_token_index(slot_in_req, req_idx, start, num_draft_tokens)
     return (req_idx, slot_in_req, start, num_draft_tokens), token_logits_base(
         logits_args, token_index, fmt

@@ -2,9 +2,10 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """How a filtered renorm launch hands its pending slots on to the chain
-launch's helper CTAs, which count their floors and finish them
+launch's CTAs, which count their floors and finish them
 (`pending_floor_helper_ctas`): one queue in `queue_parts` parts, a count
-each, and each slot's done word.
+each, each slot's done word, each request's count of its slots not yet
+finished, and each coarse unit's claim.
 
 Every slot CTA of a filtered renorm decides its slot; a pending one queues
 itself in part ``slot % parts`` (`queue_if_pending_and_signal`: that part's
@@ -12,22 +13,48 @@ count's next value its position in the part, any order). The parts spread
 the pending CTAs' count atomics over as many words, each on its own line:
 the atomics on one word take their turns one after another, so a word takes
 a part's share of the pending slots, as many parts as a wave has lanes (a
-part's count a lane, `queued_ends`). Part ``k`` is ``queue[k *
+part's count a lane, `queued_part_counts`). Part ``k`` is ``queue[k *
 queue_part_capacity, k * queue_part_capacity + count_k)``
-(`queue_part_capacity`). The chain launch past the renorm reads the counts
-whole (the launch boundary is the renorm's every decision), a helper the
-parts' entries in a row, an entry's part found by one ballot over the
-counts' running sums (`queue_entry`).
+(`queue_part_capacity`). A CTA of the chain launch past the renorm reads the
+counts whole (the launch boundary is the renorm's every decision, so they
+hold for the whole launch, read again alike): whether any slot is queued
+(`any_queued`), and the parts' entries in a row, an entry's part found by
+one ballot over the counts' running sums (`queued_ends`, `queue_entry`).
 
 Each slot CTA also sets its slot's done word
 (`queue_if_pending_and_signal`): `RENORMED` for a slot it finished, 0 for a
-pending one, which the helpers raise by its tiles fine counted, then the one
-finishing the slot to `slot_finished` once its outputs, stored at device
-scope (`store_pending`), have landed (`post_arrival`). A request CTA of the chain reads its slots'
-words with their outputs; a word other than `RENORMED` was pending,
-whatever it reads now, so the outputs read with it may predate its finish:
-the CTA waits for `slot_finished`, then reads them again past its own
-caches (`wait_slots_done`).
+pending one, which the floor units raise by the tiles they fine count, the
+fine run making it whole finishing the slot, its outputs stored at device
+scope (`store_pending`). A request CTA of the chain reads its slots' words
+with their outputs; a word other than `RENORMED` was pending, whatever it
+reads now, so the outputs read with it may predate its finish. No CTA waits for a
+finish: the request CTA adds its pending slots to its request's word of
+`FloorSync.num_unfinished_slots`, each finisher subtracts its slot once its
+outputs have landed, one add each (`add_unfinished_slots`), and the one add
+that brings the word back to zero -- the request CTA's where every finish
+came first, else the last finisher's -- runs the request's chain, its
+caches invalidated first so the finishers' outputs read afresh. Each
+request's adds sum to zero: its word is zero again past the launch,
+whatever the next launch's batch. A finisher leaves its units for its add
+at once (`pending_floor_helper_ctas.run_floor_units`), the chain of a
+request it closes run there, between its units, so no unit waits on a
+chain and no chain on another CTA.
+
+Each coarse unit has a claim word (`FloorSync.coarse_claims`), the one
+record of which CTA counts it: a CTA counting the unit swaps the launch's
+tag in (`queue.claim_unit`, the claims read and compared by `queue`'s
+`load_unit_claims` / `first_unheld`), and only the one whose swap read
+another value adds its counts. A coarse unit is held where it is claimed,
+or where its ticket is taken: a CTA takes a ticket only to run its unit at
+once (`pending_floor_helper_ctas`), so the take count (`load_taken_count`)
+says which ticketed units are running. A fine unit waits for its slot's
+coarse count only once every coarse unit of the slot is held, claiming and
+counting any that is not itself (`wait_for_count_or_unheld`), so a wait is
+only ever on a unit a running CTA holds, and a held unit is never counted
+by another (only one no CTA holds yet is, its later runner then finding it
+claimed). The tag is the host's count of the filtered launches plus one
+(`FilteredLaunchCount`), so no launch zeroes a claim: a word holding an
+earlier launch's tag is unclaimed.
 
 Nothing a slot's floor or finish computes depends on its part or its place
 in it: each reads and writes its slot's own words, so the bits are the same
@@ -35,17 +62,20 @@ in any arrival order.
 
 The counts of one launch are a sync set (`FloorSync`): two sets, a filtered
 launch counting in one while slot 0's CTA zeroes the other, which the next
-filtered launch counts in (the host alternates them, `LaunchParity`), so the
-chain launch past one reads its counts before the next zeroes them (stream
-order), and no CTA of the zeroing launch reads the set it zeroes. A set also
-holds the chain launch's takes: a count a phase of the helpers' units
-(`taken_count_word`), each in a queue part's line beside its count, zeroed
-with them.
+filtered launch counts in (the host alternates them by its count's
+parity, `FilteredLaunchCount`), so the chain launch past one reads its
+counts before the next zeroes them (stream order), and no CTA of the
+zeroing launch reads the set it zeroes. A set also holds the chain launch's
+take count, its CTAs' tickets (`TAKEN_COUNT_WORD`), in the first queue
+part's line beside its count, zeroed with them.
 
-A hand-off read within the launch that wrote it (the helpers' counts) is
-read at device scope, past the per-XCD L2 that may hold an earlier launch's
-line; one read past a launch boundary (the renorm's queue, done words and
-the next launch's zeroed set) is a plain access (`hand_off.HandOffAccess`).
+A hand-off read within the launch that wrote it (the units' counts, the
+claims) is read at device scope, past the per-XCD L2 that may hold an
+earlier launch's line; one read past a launch boundary (the renorm's queue,
+done words and the next launch's zeroed set) is a plain access
+(`hand_off.HandOffAccess`). A finished slot's outputs are the one
+exception: the request's chain reads them as plain loads, past the acquire
+of the add that closed the request.
 """
 
 from typing import NamedTuple
@@ -63,9 +93,9 @@ from atom.model_ops.spec_sampling.hand_off import (
     store_hand_off,
 )
 from atom.model_ops.spec_sampling.verify.layout import Region
-from atom.mono.device.lane_max import lane_min
 from atom.mono.device.ops import (
     ballot,
+    keep_issued,
     ld_dev,
     ld_f32,
     ld_i32,
@@ -79,7 +109,7 @@ from atom.mono.device.ops import (
     wave_prefix_dpp,
 )
 from atom.mono.device.pointers import g_ptr
-from atom.mono.device.queue import word
+from atom.mono.device.queue import first_unheld, load_unit_claims, word
 from atom.mono.device.sync import _spin
 from atom.mono.plan.layout import CACHE_LINE
 
@@ -87,6 +117,11 @@ from atom.mono.plan.layout import CACHE_LINE
 _CACHE_LINE_WORDS = CACHE_LINE // 4
 #: A slot's done word where the renorm launch finished it (module doc).
 RENORMED = -1
+#: The word of a sync set counting the chain launch's tickets (module doc;
+#: `pending_floor_helper_ctas`): the second of the first queue part's line
+#: (`queued_count_word`), zeroed with the counts
+#: (`queue_if_pending_and_signal`).
+TAKEN_COUNT_WORD = 1
 
 
 def queue_parts(wave_size: int) -> int:
@@ -96,54 +131,83 @@ def queue_parts(wave_size: int) -> int:
     return wave_size
 
 
-def slot_finished(num_tiles):
-    """A pending slot's done word once its outputs are written (module doc):
-    past its ``num_tiles`` fine-counted tiles, which its word counts first
-    (`pending_floor_helper_ctas`)."""
-    return num_tiles + 1
+class FilteredLaunch(NamedTuple):
+    """A filtered launch's place in its scratch's count
+    (`FilteredLaunchCount.take`)."""
+
+    #: The sync set it counts in (module doc); the next launch's the other.
+    sync_set: int
+    #: The tag its CTAs claim its coarse units with (`queue.claim_unit`):
+    #: nonzero, and no earlier launch's.
+    launch_tag: int
 
 
-class LaunchParity:
-    """Which of the two sync sets the next filtered launch on a scratch
-    counts in (module doc): the host's one bit, held with the sync sets'
-    scratch by its owner, flipped by each.
+#: An unfiltered launch's stand-in: it reads no sync set and claims nothing.
+UNFILTERED_LAUNCH = FilteredLaunch(0, 0)
 
-    Invariant: the verify runs eagerly, and each filtered launch flips the
-    bit once (`take`, which refuses a graph capture)."""
+
+class FilteredLaunchCount:
+    """The filtered launches on a scratch so far (module doc): the host's
+    count, held with the sync sets' scratch by its owner, moved on by each.
+
+    Invariant: the verify runs eagerly, and each filtered launch takes the
+    count once (`take`, which refuses a graph capture)."""
 
     def __init__(self) -> None:
-        self._next = 0
+        self._count = 0
 
-    def take(self) -> int:
-        """This launch's set; the next launch takes the other. A graph replay
-        would keep the captured set, so a capture is refused."""
+    def take(self) -> FilteredLaunch:
+        """This launch's sync set, the count's parity, and its tag, the count
+        plus one; the next launch takes the next count. A graph replay would
+        keep the captured ones, so a capture is refused."""
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
-                "a filtered renorm launch takes its sync set from the host "
-                "each launch: it cannot be captured into a CUDA graph"
+                "a filtered renorm launch takes its sync set and tag from the "
+                "host each launch: it cannot be captured into a CUDA graph"
             )
-        taken = self._next
-        self._next = 1 - taken
-        return taken
+        count = self._count
+        self._count = count + 1
+        return FilteredLaunch(count & 1, count + 1)
 
 
 class FloorSync(NamedTuple):
-    """The launches' sync sets (module doc): each queue part's count, a set
-    a launch (which one, `LaunchParity`); zero at first (`zero_floor_sync`),
-    then each launch's for the next."""
+    """The launches' sync words (module doc): the sync sets, each queue
+    part's count and the take count, a set a launch (which one,
+    `FilteredLaunchCount`), each zeroed by one launch for the next; each
+    request's slots not yet finished, back at zero past each chain launch;
+    and the coarse units' claims, never zeroed past the first time, a
+    launch's own tag telling its claims apart. All zero at first
+    (`zero_floor_sync`)."""
 
     words: torch.Tensor  # [2, queue_parts * _CACHE_LINE_WORDS] int32
+    #: [num_slots] int32: a request's pending slots its request CTA added
+    #: less those finished (`add_unfinished_slots`), a word a request: a
+    #: verify's requests, at most its slots, take the leading words.
+    num_unfinished_slots: torch.Tensor
+    #: [num_slots * num_tiles] int64: a coarse unit's claim, the tag of the
+    #: launch that last claimed it (`queue.claim_unit`), a word a unit of
+    #: a launch's coarse phase in its order: a slot's units at most its
+    #: tiles.
+    coarse_claims: torch.Tensor
 
 
-def floor_sync(wave_size: int) -> FloorSync:
-    """The sync sets' region on a target of ``wave_size`` lanes."""
+def floor_sync(wave_size: int, num_slots: int, num_tiles: int) -> FloorSync:
+    """The sync words of verifies of up to ``num_slots`` slots of
+    ``num_tiles`` tiles on a target of ``wave_size`` lanes."""
     words = queue_parts(wave_size) * _CACHE_LINE_WORDS
-    return FloorSync(Region((2, words), torch.int32))
+    return FloorSync(
+        Region((2, words), torch.int32),
+        Region((num_slots,), torch.int32),
+        Region((num_slots * num_tiles,), torch.int64),
+    )
 
 
 def zero_floor_sync(sync: FloorSync) -> None:
-    """The sync sets of a new scratch zeroed, once (module doc)."""
+    """The sync words of a new scratch zeroed, once (module doc): no
+    launch's tag is zero, so every coarse unit starts unclaimed."""
     sync.words.zero_()
+    sync.num_unfinished_slots.zero_()
+    sync.coarse_claims.zero_()
 
 
 def queue_part_capacity(num_slots, num_queue_parts):
@@ -164,17 +228,9 @@ def queued_count_word(part):
     return part * _CACHE_LINE_WORDS
 
 
-def taken_count_word(is_fine: bool):
-    """The word of a sync set counting the helpers' takes of a phase's units
-    (coarse, or fine where ``is_fine``; module doc): the second of a queue
-    part's line, each phase on its own, zeroed with the counts
-    (`queue_if_pending_and_signal`)."""
-    return queued_count_word(int(is_fine)) + 1
-
-
 def sync_sets(sync: FloorSync, taken: int) -> tuple[int, int]:
-    """A filtered launch's sync set ``taken`` (`LaunchParity.take`) and the
-    next launch's, as addresses (module doc)."""
+    """A filtered launch's sync set ``taken`` (`FilteredLaunch.sync_set`) and
+    the next launch's, as addresses (module doc)."""
     return sync.words[taken].data_ptr(), sync.words[1 - taken].data_ptr()
 
 
@@ -211,9 +267,9 @@ def store_pending(access: HandOffAccess, v, ptr, i):
         bo.buffer_store(v, rsrc(ptr), i)
 
 
-def _poll(addr):
-    """The i32 at device address ``addr``, a relaxed agent-scope load: never
-    hoisted out of a retry loop."""
+def _load_device_word(addr):
+    """The i32 at device address ``addr``, a relaxed agent-scope load: past
+    this XCD's L2, and never hoisted out of a retry loop."""
     return fx.generic_load(
         word(addr), memory_order=fx.AtomicOrdering.Monotonic, syncscope="agent"
     )
@@ -225,17 +281,6 @@ def compiler_fence_after_wait():
     fence, the loads being device scope (`load_pending_i32`), so no cache
     needs invalidating."""
     fx.memory_fence(ordering=fx.AtomicOrdering.Acquire, syncscope="workgroup")
-
-
-@traced
-def wait_for_count(addr, want, tid):
-    """Every thread past the point where the count at ``addr`` reaches
-    ``want`` (thread 0 polls); the counted CTAs' hand-offs then read by
-    `load_pending_i32` within the launch."""
-    if tid == 0:
-        _spin(lambda: Int32(_poll(addr)), lambda count: count < want)
-    gpu.barrier()
-    compiler_fence_after_wait()
 
 
 @traced
@@ -277,33 +322,106 @@ def was_pending(done_word):
     return done_word != RENORMED
 
 
-def _least_done(addrs, waits, finished):
-    """A lane's least done word over its waited slots, ``finished`` where
-    it waits on none."""
-    least = Int32(finished)
-    for addr, wait in zip(addrs, waits):
-        least = fx.min(least, wait.select(Int32(_poll(addr)), Int32(finished)))
-    return least
+def _request_word(num_unfinished_slots, request):
+    """Request ``request``'s word of `FloorSync.num_unfinished_slots` (at
+    device address ``num_unfinished_slots``)."""
+    return num_unfinished_slots + Int64(request) * 4
+
+
+def _acquire_finishes():
+    """The finishers' device-scope stores read afresh past this point: this
+    CTA's caches invalidated (an agent-scope acquire), so no line an earlier
+    load of the launch brought in is read again (module doc)."""
+    fx.memory_fence(ordering=fx.AtomicOrdering.Acquire, syncscope="agent")
 
 
 @traced
-def wait_slots_done(done, slots, waits, finished, tid):
-    """Every thread past the point where each waited slot's done word
-    reaches ``finished`` (`slot_finished`): ``slots`` and ``waits`` lists
-    over the groups of a wave's lanes
-    (`chain_speculative_sampling_from_renorm.slot_lanes`), each lane of wave
-    0 polling its slot of every group where that group's ``waits`` holds.
-    Its finisher's device-scope stores then read afresh: this CTA's caches
-    invalidated (an agent-scope acquire), so no line an earlier load of the
-    launch brought in is read again (module doc)."""
-    if tid < wave_of(None):
-        addrs = [done + Int64(s) * 4 for s in slots]
-        _spin(
-            lambda: _least_done(addrs, waits, finished),
-            lambda least: lane_min(least) < finished,
+def add_unfinished_slots(num_unfinished_slots, request, num_slots, tid, flag):
+    """``num_slots`` added to request ``request``'s word (thread 0; module
+    doc): a request CTA's pending slots, or -1, a finisher's slot taken off
+    once its outputs have landed (`pending_floor_helper_ctas.run_floor_units`
+    leaves its units with them landed, before this add). -> whether the add
+    brought the word back to zero, in every thread through LDS ``flag``: this
+    CTA then runs the request's chain, past `_acquire_finishes`. The add
+    waits on nothing issued before it: the caller's reads of what no CTA of
+    the launch writes go out first, their round trips beside its own."""
+    if tid == 0:
+        fx.ptr_store(
+            fx.llvm.atomic_add(
+                g_ptr(_request_word(num_unfinished_slots, request)),
+                Int32(num_slots),
+                syncscope="agent",
+            ),
+            flag,
         )
     gpu.barrier()
-    fx.memory_fence(ordering=fx.AtomicOrdering.Acquire, syncscope="agent")
+    closes = uniform(fx.ptr_load(flag)) + num_slots == 0
+    if closes:
+        _acquire_finishes()
+    return closes
+
+
+def load_taken_count(sync):
+    """The launch's take count (`TAKEN_COUNT_WORD` of the sync set at device
+    address ``sync``): the tickets taken so far, every one of them a CTA's
+    running unit (`pending_floor_helper_ctas`). Read at device scope, issued
+    where called."""
+    return Int32(ld_dev(sync, TAKEN_COUNT_WORD))
+
+
+@traced
+def wait_for_count_or_unheld(addr, want, unit_claims, launch_tag, tickets, tid, flag):
+    """A fine unit's wait (module doc): -> the index, among its slot's
+    coarse units, of the first no CTA holds (`queue.first_unheld`), in every
+    thread through LDS ``flag``, for the caller to claim and count; else -1,
+    every thread past
+    the point where the count at ``addr`` reaches ``want`` (thread 0 polls),
+    the counted CTAs' hand-offs then read by `load_pending_i32` within the
+    launch. ``unit_claims``: `queue.load_unit_claims`' ``(coarse_claims,
+    first_unit, num_units, num_tiles)``, the slot's units, at most its
+    tiles; ``tickets``: ``(num_own_units, sync)``, the units past the
+    helpers' own a ticket each and the sync set holding their take count
+    (`load_taken_count`).
+
+    The first wave alone reads and compares the claims, thread 0's first
+    poll issued past them before either is waited on, so a slot whose units
+    are held costs the wait no extra round trip. The take count, a word
+    every other CTA takes tickets from, is read by that wave alone and only
+    where the first unclaimed unit is a ticket's (a helper's own is unheld
+    outright, and past a ticket's unit every unit of the slot is a
+    ticket's): read that late it can only find more units held, each
+    running all the same (`pending_floor_helper_ctas`).
+
+    Every wave's loads issued before the wait have landed when it returns:
+    each wave waits for its own before the barrier (as `signal_arrival`),
+    the first wave's already landed under its waits on the claims and the
+    poll, the others' waiting there on the first wave's round trips anyway.
+    Whatever the caller runs next -- the unit returned, or its own count --
+    inherits no load in flight."""
+    coarse_claims, first_unit, num_units, num_tiles = unit_claims
+    num_own_units, sync = tickets
+    if tid < wave_of(None):
+        claims = load_unit_claims(coarse_claims, first_unit, num_units, num_tiles, tid)
+        keep_issued()
+        count = Int32(0)
+        if tid == 0:
+            count = Int32(_load_device_word(addr))
+        keep_issued()
+        unheld = first_unheld(claims, launch_tag)
+        if (unheld >= 0) & (first_unit + unheld >= num_own_units):
+            unheld = first_unheld(
+                claims, launch_tag, (num_own_units, load_taken_count(sync))
+            )
+        if tid == 0:
+            if (unheld < 0) & (count < want):
+                _spin(lambda: Int32(_load_device_word(addr)), lambda c: c < want)
+            fx.ptr_store(unheld, flag)
+    vector_memory_landed()
+    gpu.barrier()
+    first = uniform(fx.ptr_load(flag))
+    if first < 0:
+        compiler_fence_after_wait()
+    return first
 
 
 @traced
@@ -314,17 +432,14 @@ def queue_if_pending_and_signal(
     part (``queue_layout``: the queue's parts, `queue_parts`, and each
     part's `queue_part_capacity`), the slot's ``done`` word set (0 pending,
     else `RENORMED`); slot 0's also zeroes the next launch's set, its counts
-    and takes. Each is read past the launch boundary alone, so each is a
-    plain store (`ACROSS_LAUNCHES`)."""
+    and its take count. Each is read past the launch boundary alone, so each
+    is a plain store (`ACROSS_LAUNCHES`)."""
     num_queue_parts, entries_per_queue_part = queue_layout
     if slot == 0:
         if tid < num_queue_parts:
             store_pending(ACROSS_LAUNCHES, Int32(0), sync_next, queued_count_word(tid))
-        for is_fine in (False, True):
-            if tid == int(is_fine):
-                store_pending(
-                    ACROSS_LAUNCHES, Int32(0), sync_next, taken_count_word(is_fine)
-                )
+        if tid == 0:
+            store_pending(ACROSS_LAUNCHES, Int32(0), sync_next, TAKEN_COUNT_WORD)
     if tid == 0:
         if pending != 0:
             part = slot % num_queue_parts
@@ -345,14 +460,26 @@ def queue_if_pending_and_signal(
         )
 
 
-def queued_ends(sync, num_queue_parts: int, tid):
+def queued_part_counts(sync, num_queue_parts: int, tid):
     """The parts' counts of the renorm launch past which this one runs, read
-    across the launch boundary, summed in part order: lane ``k`` of a wave
-    holds the entries of parts 0 to ``k``, the lanes past the parts every
-    part's."""
+    across the launch boundary (module doc), issued and not yet used: lane
+    ``k`` of a wave holds part ``k``'s, the lanes past the parts none."""
     lane = tid % wave_of(None)
     count = ld_i32(sync, queued_count_word(fx.min(lane, num_queue_parts - 1)))
-    return wave_prefix_dpp((lane < num_queue_parts).select(count, Int32(0)))
+    return (lane < num_queue_parts).select(count, Int32(0))
+
+
+def any_queued(queued_counts):
+    """Whether the renorm launch queued any slot (``queued_counts``:
+    `queued_part_counts`'), uniform."""
+    return ballot(queued_counts != 0) != 0
+
+
+def queued_ends(queued_counts):
+    """The parts' counts (``queued_counts``: `queued_part_counts`') summed in
+    part order: lane ``k`` of a wave holds the entries of parts 0 to ``k``,
+    the lanes past the parts every part's."""
+    return wave_prefix_dpp(queued_counts)
 
 
 def queue_entry(queued_part_ends, queued_index, entries_per_queue_part):

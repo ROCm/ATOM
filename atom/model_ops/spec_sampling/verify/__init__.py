@@ -9,7 +9,7 @@
 - `renorm`: the second launch, each token's p_f from its tiles, and its
   finish from the floor counts.
 - `floor_bin_counts`: the binned counts of a pending token's floor, run by
-  the chain launch's helper CTAs.
+  the chain launch's CTAs as floor units.
 - `pending_floor_queue`: the renorm launch's queue of pending tokens and its
   sync words.
 - `chain_speculative_sampling_from_renorm`: the last launch, the chain's
@@ -19,5 +19,5 @@
 - `layout`: the verify's sizes, its scratch regions, the chain launch's grid
   and the logit formats, importable without the GPU compiler.
 - `launch_keys`: the launches' build keys, kernel symbols and step
-  arguments, importable without the GPU compiler.
+  arguments.
 """

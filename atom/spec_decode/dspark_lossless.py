@@ -5,9 +5,10 @@
 
 `DSparkLossless.arm` returns None, and the greedy pair stays, unless the flag
 is set, the flavor has a sampled entry point and the engine can run it
-(`lossless_unsupported_reason`). Armed, it owns the draft's q store, work
-buffers and staged inputs, and is the drafter's ``lossless``: the runner binds, stages
-and reads it directly.
+(`lossless_unsupported_reason`). Armed, it owns the draft's q store and staged
+inputs and, once the runner binds the loaded draft (`bind_target`), the
+sampled op's work buffers. It is the drafter's ``lossless``: the runner binds,
+stages and reads it directly.
 """
 
 import logging
@@ -123,12 +124,17 @@ def lossless_unsupported_reason(drafter) -> str | None:
     return None
 
 
-def _sampling_buffer(num_entries: int, device, idle: int | None = None) -> CpuGpuBuffer:
-    """An int32 member of the runner's `sampling` publication, its unpublished
-    entries at ``idle``."""
+def _sampling_buffer(
+    num_entries: int,
+    device,
+    idle: int | None = None,
+    dtype: torch.dtype = torch.int32,
+) -> CpuGpuBuffer:
+    """A ``dtype`` member of the runner's `sampling` publication, its
+    unpublished entries at ``idle``."""
     buf = CpuGpuBuffer(
         num_entries,
-        dtype=torch.int32,
+        dtype=dtype,
         device=device,
         pin_memory=torch.device(device).type != "cpu",
         publication_group="sampling",
@@ -146,10 +152,10 @@ class DSparkLossless:
 
     @classmethod
     def arm(cls, drafter) -> "DSparkLossless | None":
-        """Arm lossless sampling for ``drafter`` (allocate its state; the
-        runner binds the draft model with `bind_target`), or return None and
-        keep the greedy pair. See `ATOM_SPEC_LOSSLESS_SAMPLING`
-        in `docs/model_ops_guide.md`."""
+        """Arm lossless sampling for ``drafter`` (allocate its q store and
+        staged inputs; the runner binds the loaded draft model with
+        `bind_target`), or return None and keep the greedy pair. See
+        `ATOM_SPEC_LOSSLESS_SAMPLING` in `docs/model_ops_guide.md`."""
         if not envs.ATOM_SPEC_LOSSLESS_SAMPLING:
             return None
         if not drafter.model.supports_lossless_draft:
@@ -193,27 +199,14 @@ class DSparkLossless:
                 "mutually exclusive: synthetic acceptance replaces the verify, "
                 "so the probability-ratio rule would never run. Turn one off."
             )
-        lossless = cls(drafter)
-        if drafter.runner.rank == 0:
-            store = lossless.q_store
-            num_draft_tokens, num_q_candidates = store.ids.shape
-            draft_tokens_per_seq = drafter.draft_tokens_per_seq
-            logger.info(
-                "Lossless speculative sampling armed: draft q store %d slots x "
-                "[%d, top %d of %d] (%.1f MiB) + %.1f MiB draft work buffers",
-                num_draft_tokens // draft_tokens_per_seq,
-                draft_tokens_per_seq,
-                num_q_candidates,
-                int(drafter.model.vocab_size),
-                store.nbytes() / 2**20,
-                sum(buffer.nbytes for buffer in lossless.draft_work) / 2**20,
-            )
-        return lossless
+        return cls(drafter)
 
     def __init__(self, drafter):
-        """Allocate the draft's q store, work buffers and staged inputs once,
-        before the KV cache is sized, so the budget and the profiling run see
-        them and no step allocates."""
+        """Allocate the draft's q store and staged inputs once, before the KV
+        cache is sized, so the budget and the profiling run see them and no
+        step allocates. The sampled op's work waits for `bind_target`: which
+        op the block calls depends on the head the draft shares with its
+        target, bound at load."""
         max_bs = drafter.config.max_num_seqs
         draft_tokens_per_seq = drafter.draft_tokens_per_seq
         vocab_size = int(drafter.model.vocab_size)
@@ -224,20 +217,6 @@ class DSparkLossless:
         self.q_store = SparseQStore.allocate(
             q_slots * draft_tokens_per_seq, num_q_candidates_for(vocab_size), device
         )
-        # The draft's own: the verify reads q from the store, not from here.
-        # Its sample peer buffer is collective over the TP group: every rank
-        # arms alike.
-        tp_size = drafter.config.tensor_parallel_size
-        tp = get_tp_group() if tp_size > 1 else None
-        self.draft_work = dspark_markov_sample_work(
-            self,
-            max_bs,
-            vocab_size,
-            device,
-            group=None if tp is None else tp.cpu_group,
-            tp_rank=0 if tp is None else tp.rank_in_group,
-            tp_size=tp_size,
-        )
         # Members of the runner's `sampling` publication, uploaded by the H2D
         # `prepare_sample` issues; its `begin()` waits out the previous upload.
         # The Philox key, the first q row each batch row drafts into, and the
@@ -246,9 +225,11 @@ class DSparkLossless:
         self.seed = _sampling_buffer(1, device)
         self.q_row_base = _sampling_buffer(max_bs, device, idle=-1)
         self.verify_q_row_base = _sampling_buffer(max_bs, device, idle=-1)
-        # Each request's noise lane, its fan-out sibling index, published on a
+        # Each request's noise stream id, its request id, published on a
         # verified step (`stage`).
-        self.verify_noise_stream_ids = _sampling_buffer(max_bs, device)
+        self.verify_noise_stream_ids = _sampling_buffer(
+            max_bs, device, dtype=torch.int64
+        )
         drafter.metadata_buffers.update(
             {
                 "draft_seed": self.seed,
@@ -267,22 +248,58 @@ class DSparkLossless:
             verify_q_row_base=self.verify_q_row_base.np,
         )
 
-    def bind_target(self, forward_vars, model) -> None:
-        """Build the draft's `DraftSampling` around these buffers and the
-        target's own temperatures, top-k and top-p (`ModelRunner.forward_vars`,
-        which `prepare_sample` publishes every row of while this is armed),
-        and bind ``model`` to it. Once, before any warmup or capture, so the
-        recorded block reads them."""
-        sampling = DraftSampling(
+    def bind_target(self, forward_vars, drafter) -> None:
+        """Bind ``drafter``'s loaded model to its `DraftSampling`: the work of
+        the op it samples its block with, allocated here
+        (`DSparkDraftModel.lossless_sample_shard` picks the op), these
+        buffers, and the target's own temperatures, top-k and top-p
+        (`ModelRunner.forward_vars`, which `prepare_sample` publishes every
+        row of while this is armed). Called once, after load (the head the
+        draft shares with its target decides the op) and before any warmup,
+        capture or KV cache sizing, so the recorded block reads them and the
+        budget sees the work."""
+        model = drafter.model
+        vocab_size = int(model.vocab_size)
+        shard = model.lossless_sample_shard()
+        # The draft's own work: the verify reads q from the store, not from it.
+        args = (self, drafter.config.max_num_seqs, vocab_size, drafter.device)
+        if shard is None:
+            work = dspark_markov_sample_work(*args)
+        else:
+            # The sample peer buffer is collective over the TP group: every
+            # rank's draft shares the same sharded head, so every rank
+            # allocates here.
+            work = dspark_markov_sample_work(
+                *args, get_tp_group().cpu_group, shard.tp_rank, shard.tp_size
+            )
+        model.draft_sampling = DraftSampling(
             q_store=self.q_store,
             q_row_base=self.q_row_base.gpu,
             seed=self.seed.gpu,
-            work=self.draft_work,
+            work=work,
             temperatures=forward_vars["temperatures"].gpu,
             top_k=forward_vars["top_ks"].gpu,
             top_p=forward_vars["top_ps"].gpu,
         )
-        model.draft_sampling = sampling
+        if drafter.runner.rank == 0:
+            num_draft_tokens, num_q_candidates = self.q_store.ids.shape
+            draft_tokens_per_seq = drafter.draft_tokens_per_seq
+            logger.info(
+                "Lossless speculative sampling armed: draft q store %d slots x "
+                "[%d, top %d of %d] (%.1f MiB) + %.1f MiB draft work buffers "
+                "(%s)",
+                num_draft_tokens // draft_tokens_per_seq,
+                draft_tokens_per_seq,
+                num_q_candidates,
+                vocab_size,
+                self.q_store.nbytes() / 2**20,
+                sum(buffer.nbytes for buffer in work) / 2**20,
+                (
+                    "whole vocab"
+                    if shard is None
+                    else f"1 of {shard.tp_size} vocab shards"
+                ),
+            )
 
     def stage(
         self,
@@ -294,7 +311,7 @@ class DSparkLossless:
         verifies: bool,
     ) -> None:
         """Stage this step's draft inputs, both q row bases and, on a verified
-        step, each request's noise lane (its fan-out sibling index:
+        step, each request's noise stream id (its request id, `batch.req_ids`:
         `RatioVerifyInputs.noise_stream_ids`) into the host buffers, and claim
         their counts in ``group``, the `sampling` publication. The q policy
         is `DraftQStaging.stage`'s."""
@@ -306,7 +323,7 @@ class DSparkLossless:
         )
         num_noise_streams = None
         if verifies:
-            self.verify_noise_stream_ids.np[:bs] = batch.sibling_indices[:bs]
+            self.verify_noise_stream_ids.np[:bs] = batch.req_ids[:bs]
             num_noise_streams = bs
         group.set_counts(
             {
@@ -320,7 +337,7 @@ class DSparkLossless:
     def verify_inputs(self, bs: int, sampling: VerifySampling) -> RatioVerifyInputs:
         """The probability-ratio verify's inputs for ``bs`` requests: the q
         store, each request's first q row (-1: none), the Philox step and the
-        noise lanes this forward staged, with the batch's temperatures and
+        noise stream ids this forward staged, with the batch's temperatures and
         filters as `Sampler` took them (a uniform filter is a scalar). The
         scratch is the verifier's (`RejectionSampler.arm_ratio`). Only for a
         forward staged with ``verifies``: any other publishes no q rows."""

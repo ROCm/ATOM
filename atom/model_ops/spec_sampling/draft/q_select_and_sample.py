@@ -49,9 +49,22 @@ slots of the token with each entry's low half; steps 4 and 5 run over the n
 staged entries. In one launch (``split``) each unit reads every block's
 head of the token and merges them itself, the units hand each pass's
 histograms over as arrival-count words in the token's own buffer
-(`top_k_radix_select.hist_arrive`), and the unit that stages last (the
-token's counter) samples and zeroes the counter and the words. On one GPU a
-batch whose units one launch cannot hold at once runs a CTA a token: its
+(`top_k_radix_select.hist_arrive`), and the CTA that stages the last unit
+(the token's counter) samples and zeroes the words.
+
+A split CTA runs the units it holds (`queue.claim_unit`, the token's
+claim words, tag `CLAIMED`): its own, claimed past its first block's loads
+(`_heads_out`), unless another CTA claimed it first; then, as a rescue, any
+unit whose words its first pass finds short and no CTA holding
+(`top_k_radix_select.arrived_unit_hists`), claimed and its first pass
+handed over before it waits again. So a CTA waits only on a unit some running CTA holds
+and puts each held unit's pass before its next wait: every wait ends
+whatever the GPU keeps resident, and a CTA whose unit was claimed from
+under it does nothing but finish. Each CTA adds its units and one
+`CTA_FINISH` to the token's counter once (`_finish`); the last to finish
+zeroes the counter and the claims, past every claim and read of them. A
+token not sampled waits on nothing: its CTAs give their claims back. On one
+GPU a batch whose units one launch cannot hold at once runs a CTA a token: its
 selection reads the run maxima and its candidate runs, not the whole plane,
 so a CTA holds any token: past `MAX_BLOCKS` head blocks (its build's
 ``max_head_blocks``, `head_block_limit`) it merges its heads a wave's blocks a trip and reads its
@@ -94,6 +107,7 @@ from atom.model_ops.spec_sampling.draft.q_sample_device import (
     merge_heads,
     step_row_stores,
     store_point_mass,
+    token_cap,
     weigh_cut_store_and_sample,
 )
 from atom.model_ops.spec_sampling.draft.top_k_radix_select import (
@@ -103,6 +117,7 @@ from atom.model_ops.spec_sampling.draft.top_k_radix_select import (
     SPLIT_COPIES,
     PlaneSegments,
     RadixHist,
+    arrived_rescued_hists,
     arrived_unit_hists,
     at_or_above,
     clear_arrival_words,
@@ -120,6 +135,7 @@ from atom.model_ops.spec_sampling.draft.top_k_radix_select import (
     plane_words,
     radix_digit_of_rank,
     select_top_n,
+    unit_counts_out,
     within,
     write_selected_slots,
 )
@@ -139,25 +155,44 @@ from atom.mono.device import target
 from atom.mono.device.ops import (
     launcher,
     lds_bytes,
+    popcount,
     rsrc,
     traced,
     uniform,
     uniform_below,
+    unlikely,
     vector_memory_landed,
     wave_of,
 )
 from atom.mono.device.pointers import ld_inv_i32
-from atom.mono.device.queue import take, word
+from atom.mono.device.queue import claim_unit, word
 from atom.sampling_params import SAMPLER_EPS
 
 #: How far below the token's max, in nats of l / T, a stored id may lie.
 MAX_GAP = 19.0
 #: A split launch's token counters: a word a token, each in its own 128-byte line.
 COUNT_STRIDE = 32
-#: A split token's arrival-count words
-#: (`dspark_markov_sample.QSampleWork.counts`): its counter's
-#: line, then its units' `hist_arrive` words of the two passes.
-ARRIVAL_TOKEN_WORDS = COUNT_STRIDE + 2 * ARRIVAL_PASS_WORDS
+#: A split token counter's high half counts the CTAs finished, its low half
+#: the units staged: a CTA adds its units and one `CTA_FINISH`, once
+#: (`_finish`).
+_CTA_FINISH_SHIFT = 16
+CTA_FINISH = 1 << _CTA_FINISH_SHIFT
+#: The tag a split token's units are claimed with (`queue.claim_unit`): a
+#: constant, the token's last CTA to finish putting the words back to 0.
+CLAIMED = 1
+#: A split token's claims' 32-bit words: an Int64 claim a unit.
+TOKEN_CLAIM_WORDS = 2 * MAX_UNITS
+#: A split token's first claim word: past its counter's line and its units'
+#: `hist_arrive` words of the two passes.
+CLAIMS_WORD = COUNT_STRIDE + 2 * ARRIVAL_PASS_WORDS
+#: A split token's words (`dspark_markov_sample.QSampleWork.counts`): its
+#: counter's line, its units' `hist_arrive` words, its units' claims.
+ARRIVAL_TOKEN_WORDS = CLAIMS_WORD + TOKEN_CLAIM_WORDS
+# The words of a split CTA's LDS ``token_sync``: the token counter before
+# its finish (`_finish`), whether it holds its own unit, the units its first
+# pass found no CTA holding (`arrived_unit_hists`), and a rescue's claim
+# (`_claim_shared`).
+_FINISH_WORD, _OWN_CLAIM_WORD, _RESCUE_UNITS_WORD, _RESCUE_CLAIM_WORD = range(4)
 _CURRENT_STREAM = fx.Stream(None)
 
 
@@ -230,16 +265,62 @@ def stage_out(
 
 
 @traced
-def _arrive(counter, slot, tid):
-    """This unit's device-scope stores done, then its arrival at the token
-    counter ``counter``: the count before it, in every thread (through the LDS
+def _finish(counter, num_units_held, slot, tid):
+    """This CTA's device-scope stores and reads done, then its one add to the
+    token counter ``counter``: its ``num_units_held`` units staged and one
+    `CTA_FINISH` -> the count before it, in every thread (through the LDS
     word ``slot``)."""
     vector_memory_landed()
     gpu.barrier()
     if tid == 0:
-        fx.ptr_store(Int32(take(word(counter))), slot)
+        count_before = fx.llvm.atomic_add(
+            word(counter), num_units_held + CTA_FINISH, syncscope="agent"
+        )
+        fx.ptr_store(Int32(count_before), slot)
     gpu.barrier()
     return uniform(fx.ptr_load(slot))
+
+
+def _is_sampler(count_before, num_units_held, num_units):
+    """Whether the CTA whose `_finish` read ``count_before`` staged the
+    token's last units: it samples the token and zeroes its `hist_arrive`
+    words, every holder past its reads of them."""
+    units_staged = count_before & (CTA_FINISH - 1)
+    return (num_units_held > 0) & (units_staged + num_units_held == num_units)
+
+
+def _is_last_to_finish(count_before, num_units):
+    """Whether the CTA whose `_finish` read ``count_before`` is the token's
+    last to finish: it zeroes the counter and the claims, every CTA past its
+    claim and reads of them, a CTA whose unit was claimed from under it among
+    them."""
+    return (count_before >> _CTA_FINISH_SHIFT) + 1 == num_units
+
+
+@traced
+def _claim_shared(claims, unit, slot, tid):
+    """Unit ``unit`` claimed (`queue.claim_unit`, `CLAIMED`) by thread 0:
+    whether it won, in every thread (through the LDS word ``slot``). A
+    barrier first: every thread past its read of the slot's previous
+    claim."""
+    gpu.barrier()
+    if tid == 0:
+        is_won = claim_unit(claims, unit, CLAIMED) != Int64(CLAIMED)
+        fx.ptr_store(is_won.select(Int32(1), Int32(0)), slot)
+    gpu.barrier()
+    return uniform(fx.ptr_load(slot)) != 0
+
+
+def _release_claim(claims, unit):
+    """Unit ``unit``'s claim word back to 0, read next past the launch
+    boundary (a plain store)."""
+    zero = fx.Vector.from_elements([Int32(0), Int32(0)], fx.Int32)
+    bo.buffer_store(
+        zero,
+        rsrc(claims, TOKEN_CLAIM_WORDS * 4),
+        2 * unit,
+        cache_modifier=ACROSS_LAUNCHES.cache,
+    )
 
 
 def staged_entry(token_staging_rsrc, tid, mine, access: HandOffAccess):
@@ -273,10 +354,13 @@ def token_stats(stats, token_idx, num_local_tiles):
 
 
 @traced
-def wave_head(stats_rsrc, block, num_local_tiles, temperature, lane):
-    """`block_head` of the rank's block ``block`` (wave uniform)."""
+def wave_head(stats_rsrc, block, num_local_tiles, temperature, lane, between=None):
+    """`block_head` of the rank's block ``block`` (wave uniform), ``between``
+    past its loads as `block_head` takes it."""
     first_tile, num_tiles = block_tiles(num_local_tiles, block)
-    return block_head(stats_rsrc, first_tile * STAT_WORDS, num_tiles, temperature, lane)
+    return block_head(
+        stats_rsrc, first_tile * STAT_WORDS, num_tiles, temperature, lane, between
+    )
 
 
 @traced
@@ -301,6 +385,23 @@ def lds_heads(heads):
 
 
 @traced
+def _first_head_out(
+    stats_rsrc, num_local_tiles, num_blocks, temperature, heads, lane, wave, between
+):
+    """`_heads_out`' first block of the wave (block ``wave``), ``between``
+    past its loads (`block_head`): -> its Int64 result, 0 in a wave without
+    a block."""
+    between_result = Int64(0)
+    if wave < num_blocks:
+        head, between_result = wave_head(
+            stats_rsrc, wave, num_local_tiles, temperature, lane, between
+        )
+        if lane == 0:
+            lds_head_out(head, heads, wave)
+    return between_result
+
+
+@traced
 def _heads_out(
     stats_rsrc,
     num_local_tiles,
@@ -310,17 +411,34 @@ def _heads_out(
     lane,
     wave,
     max_head_blocks: int = MAX_BLOCKS,
+    between=None,
 ):
     """Every block's head of the token, of the build's ``max_head_blocks``,
     into LDS ``heads`` (`lds_heads`), wave w blocks w, w + waves, ... (waves
-    the `cta_waves`), for the caller's barrier."""
+    the `cta_waves`), for the caller's barrier. With ``between`` (a callable
+    returning an Int64): called past the loads of each wave's first block
+    (`_first_head_out`); -> its result, else None."""
     waves = cta_waves()
+    between_result = None
     for i in range_constexpr(max_head_blocks // waves):
         block = wave + waves * i
-        if block < num_blocks:
-            head = wave_head(stats_rsrc, block, num_local_tiles, temperature, lane)
-            if lane == 0:
-                lds_head_out(head, heads, block)
+        if const_expr(i == 0 and between is not None):
+            between_result = _first_head_out(
+                stats_rsrc,
+                num_local_tiles,
+                num_blocks,
+                temperature,
+                heads,
+                lane,
+                wave,
+                between,
+            )
+        else:
+            if block < num_blocks:
+                head = wave_head(stats_rsrc, block, num_local_tiles, temperature, lane)
+                if lane == 0:
+                    lds_head_out(head, heads, block)
+    return between_result
 
 
 def hist_copies(lds_layout, most: int, fewest: int, lds_budget: int = 0) -> int:
@@ -388,6 +506,8 @@ def build_stage(
     counts_words = 2 * MAX_UNITS if is_split else 4
 
     lanes, waves = wave_of(None), cta_waves()
+    # a split token's claims given back a lane of wave 0 each
+    assert MAX_UNITS <= lanes, lanes
 
     def lds_layout(copies: int):
         @fx.struct
@@ -402,9 +522,9 @@ def build_stage(
             unit_counts: fx.Array[Int32, counts_words, 16]
             kept: fx.Array[Int32, kept_words, 16]
             heads: fx.Array[Int32, 4 * max_head_blocks, 16]
-            # a split launch's count before its unit's arrival, read by
-            # every thread (`_arrive`)
-            arrival: fx.Array[Int32, 4, 16]
+            # a split CTA's words every thread reads past a barrier, its
+            # token's claims and counter (`_FINISH_WORD` ..)
+            token_sync: fx.Array[Int32, 4, 16]
 
         return LdsLayout
 
@@ -486,10 +606,7 @@ def build_stage(
             num_q_candidates * 8,
         )
 
-        top_k_limit = ld_inv_i32(top_k + Int64(token_idx) * 4)
-        cap = (top_k_limit > 0).select(
-            fx.min(top_k_limit, num_q_candidates), num_q_candidates
-        )
+        cap = token_cap(top_k, token_idx, num_q_candidates)
         # 1. the token's head: every block of the token, a wave a block
         # (`_heads_out`), merged by each CTA itself. A split unit's first
         # pass counts under its wave's block's max (`high_byte_cut`) while
@@ -507,7 +624,24 @@ def build_stage(
             num_token_blocks = (num_local_tiles + (tiles_per_block - 1)) // (
                 tiles_per_block
             )
-        _heads_out(
+        between = None
+        if const_expr(stage == "split"):
+            # the token's counter, its units' arrival-count words and claims
+            counter = counts + Int64(token_idx) * (ARRIVAL_TOKEN_WORDS * 4)
+            claims = counter + CLAIMS_WORD * 4
+
+            def claim_own_unit():
+                # this CTA's unit claimed past a block's loads, before the
+                # token is known sampled (its temperature): its round trip
+                # behind theirs, the claim word given back below where the
+                # token is not sampled
+                own_claim = Int64(CLAIMED)
+                if tid == 0:
+                    own_claim = claim_unit(claims, plane_shard, CLAIMED)
+                return own_claim
+
+            between = claim_own_unit
+        own_claim = _heads_out(
             stats_rsrc,
             num_local_tiles,
             num_token_blocks,
@@ -516,19 +650,32 @@ def build_stage(
             lane,
             wave,
             max_head_blocks,
+            between,
         )
+        if const_expr(stage == "split"):
+            token_sync = lds.token_sync.ptr
+            holds_own_unit = own_claim != Int64(CLAIMED)
+            if tid == 0:
+                fx.ptr_store(
+                    holds_own_unit.select(Int32(1), Int32(0)),
+                    token_sync + _OWN_CLAIM_WORD,
+                )
+                fx.ptr_store(Int32(0), token_sync + _RESCUE_UNITS_WORD)
         # the LDS cleared above before any wave counts into it: past the
         # head's loads, which this barrier waits behind
         gpu.barrier()
         if const_expr(stage == "split"):
-            # the block of the wave's first id
-            block = wave * (lanes * keys_per_thread) // BLOCK_IDS
-            max_logit_bits = lds_heads(lds.heads.ptr)(
-                plane_shard * blocks_per_unit + block
-            )[0]
-            wave_reach = lowest_storable_key(
-                max_logit_bits.bitcast(Float32), temperature
-            )
+
+            def unit_wave_reach(unit):
+                # the reach of the wave's block of unit ``unit`` (the block
+                # of the wave's first id), its first pass's count under it
+                block = wave * (lanes * keys_per_thread) // BLOCK_IDS
+                max_logit_bits = lds_heads(lds.heads.ptr)(
+                    unit * blocks_per_unit + block
+                )[0]
+                return lowest_storable_key(max_logit_bits.bitcast(Float32), temperature)
+
+            wave_reach = unit_wave_reach(plane_shard)
         sampled = (q_base >= 0) & (temperature > Float32(SAMPLER_EPS))
 
         low_plane_context = (low_plane, token_idx, plane_ids, vocab_start)
@@ -593,75 +740,66 @@ def build_stage(
         elif const_expr(stage == "split"):
             # the token's units hand each pass's histograms over as
             # arrival-count words past the token's counter (`hist_arrive`),
-            # each unit waiting on its bins' words themselves; the unit that
-            # stages last (the token's counter) runs steps 4 and 5 (or 2), then
-            # zeroes the counter and the words: every unit is past its reads
-            # of them there
+            # each unit waiting on its bins' words themselves. A CTA runs the
+            # units it holds (module doc): its own where its claim won, and
+            # any its first pass's wait finds no CTA holding. The CTA that
+            # stages the last unit runs steps 4 and 5 (or 2) and zeroes the
+            # words, every holder past its reads of them; the last to finish
+            # zeroes the counter and the claims.
             heads = lds_heads(lds.heads.ptr)
-            select_context = (
-                lane,
-                wave,
-                lds,
-                vocab_start + first + keys_per_thread * tid,
-            )
             if sampled:
-                counter = counts + Int64(token_idx) * (ARRIVAL_TOKEN_WORDS * 4)
                 arrivals = counter + COUNT_STRIDE * 4
                 arrivals_rsrc = rsrc(arrivals, 2 * ARRIVAL_PASS_WORDS * 4)
+                second_pass_arrivals = arrivals + ARRIVAL_PASS_WORDS * 4
                 # each pass counted straight into its own partial
                 # histograms, and the units' histograms summed as they come in
                 parts_high = lds.hist.ptr
                 parts_low = parts_high + pass_part_words(copies)
                 kept = lds.kept.ptr
                 sums = lds.sums.ptr
-                count_parts(words, at_or_above(wave_reach), 1, parts_high, copies, lane)
-                hist_arrive(parts_high, copies, arrivals, plane_shard, tid, PART_STRIDE)
-                # the merge while the units' words are in flight
-                token_head = merge_heads(heads, num_token_blocks, temperature, lane)
-                arrived_unit_hists(arrivals_rsrc, 0, num_units, kept, sums, lane, wave)
-                live = is_finite(token_head[0])
-                num_selected = Int32(0)
-                if live:
-                    reach = lowest_storable_key(token_head[0], temperature)
-                    high_digit, high_need = high_byte_cut(sums, 1, reach, cap, lane)
-                    span_start, span = low_span(high_digit, reach)
-                    count_parts(
-                        words, within(span_start, span), 0, parts_low, copies, lane
-                    )
-                    second_pass_arrivals = arrivals + ARRIVAL_PASS_WORDS * 4
-                    hist_arrive(
-                        parts_low,
-                        copies,
-                        second_pass_arrivals,
-                        plane_shard,
+
+                def unit_keys(unit):
+                    # a held unit's keys on the rescue path, read where its
+                    # pass needs them: one unit's keys held at a time
+                    return plane_words(
+                        key_plane,
+                        token_idx,
+                        plane_ids,
+                        unit * (keys_per_thread * THREADS),
+                        keys_per_thread,
                         tid,
-                        PART_STRIDE,
                     )
-                    second_pass_kept = kept + MAX_UNITS * 256
-                    second_pass_sums = sums + UNIT_HIST_WORDS
-                    arrived_unit_hists(
-                        arrivals_rsrc,
-                        ARRIVAL_PASS_WORDS,
+
+                def hand_over_pass(keys, inside_of, byte, parts, pass_arrivals, unit):
+                    count_parts(keys, inside_of, byte, parts, copies, lane)
+                    hist_arrive(parts, copies, pass_arrivals, unit, tid, PART_STRIDE)
+
+                def publish_unit_counts(digits):
+                    # every unit's keys above the cut and at it, whichever
+                    # unit stages (`unit_counts_out`)
+                    unit_counts_out(
+                        kept_unit_hists(kept, lane),
                         num_units,
-                        second_pass_kept,
-                        second_pass_sums,
+                        digits,
+                        lds.unit_counts.ptr,
                         lane,
                         wave,
                     )
-                    low_got, low_total = radix_digit_of_rank(
-                        second_pass_sums, 1, high_need, lane
+
+                def stage_unit(keys, unit, cut_info, publish_counts):
+                    # ``publish_counts``: `write_selected_slots`' (None: the
+                    # units' counts written ahead)
+                    cut, need, _ = cut_info
+                    unit_first = unit * (keys_per_thread * THREADS)
+                    select_context = (
+                        lane,
+                        wave,
+                        lds,
+                        vocab_start + unit_first + keys_per_thread * tid,
                     )
-                    cut, need, low_digit, num_selected = low_byte_cut(
-                        high_digit, high_need, low_got, low_total, reach, cap
-                    )
-                    split = (
-                        kept_unit_hists(kept, lane),
-                        num_units,
-                        (high_digit, low_digit),
-                        plane_shard,
-                    )
+                    split = (publish_counts, num_units, unit)
                     taken, first_slot, _ = write_selected_slots(
-                        words, cut, need, select_context, split
+                        keys, cut, need, select_context, split
                     )
                     stage_out(
                         lds,
@@ -672,9 +810,167 @@ def build_stage(
                         token_staging_rsrc,
                         WITHIN_LAUNCH,
                     )
-                if _arrive(counter, lds.arrival.ptr, tid) == num_units - 1:
+
+                def select_and_stage(
+                    token_max_logit, hand_over_second_pass, stage_units
+                ):
+                    # past the first pass's wait: the second pass of the
+                    # held units (``hand_over_second_pass``) and its wait, then
+                    # their staging (``stage_units``) -> n
+                    num_selected = Int32(0)
+                    if is_finite(token_max_logit):
+                        reach = lowest_storable_key(token_max_logit, temperature)
+                        high_digit, high_need = high_byte_cut(sums, 1, reach, cap, lane)
+                        span_start, span = low_span(high_digit, reach)
+                        hand_over_second_pass(within(span_start, span))
+                        second_pass_sums = sums + UNIT_HIST_WORDS
+                        arrived_unit_hists(
+                            arrivals_rsrc,
+                            ARRIVAL_PASS_WORDS,
+                            num_units,
+                            kept + MAX_UNITS * 256,
+                            second_pass_sums,
+                            lane,
+                            wave,
+                        )
+                        low_got, low_total = radix_digit_of_rank(
+                            second_pass_sums, 1, high_need, lane
+                        )
+                        cut, need, low_digit, num_selected = low_byte_cut(
+                            high_digit, high_need, low_got, low_total, reach, cap
+                        )
+                        stage_units((cut, need, (high_digit, low_digit)))
+                    return num_selected
+
+                def hand_over_own_second_pass(inside_of):
+                    hand_over_pass(
+                        words,
+                        inside_of,
+                        0,
+                        parts_low,
+                        second_pass_arrivals,
+                        plane_shard,
+                    )
+
+                def stage_own_unit(cut_info):
+                    # the units' counts in the LDS phase of its scans
+                    stage_unit(
+                        words,
+                        plane_shard,
+                        cut_info,
+                        lambda: publish_unit_counts(cut_info[2]),
+                    )
+
+                def rescue_and_select(token_max_logit, rescue_units):
+                    # the cold path: each of ``rescue_units`` claimed and,
+                    # where won, its first pass handed over before any
+                    # further wait;
+                    # then every unit held (its keys read again: none held
+                    # from the entry) through the second pass and the staging
+                    # -> (units held, n)
+                    held_units = Int32(1) << plane_shard
+                    pending = rescue_units
+                    while pending != 0:
+                        unit = Int32(fx.cttz(pending))
+                        pending = pending & (pending - 1)
+                        rescue_claim = token_sync + _RESCUE_CLAIM_WORD
+                        if _claim_shared(claims, unit, rescue_claim, tid):
+                            held_units = held_units | (Int32(1) << unit)
+                            # the partial histograms zero again, past the
+                            # last pass's reads of them (the claim's barrier)
+                            clear_words(parts_high, pass_part_words(copies), tid)
+                            gpu.barrier()
+                            hand_over_pass(
+                                unit_keys(unit),
+                                at_or_above(unit_wave_reach(unit)),
+                                1,
+                                parts_high,
+                                arrivals,
+                                unit,
+                            )
+                    arrived_rescued_hists(
+                        arrivals_rsrc, rescue_units, kept, sums, lane, wave
+                    )
+
+                    def each_held_unit(run_unit):
+                        units = held_units
+                        while units != 0:
+                            unit = Int32(fx.cttz(units))
+                            units = units & (units - 1)
+                            # the previous unit's LDS reads done
+                            gpu.barrier()
+                            run_unit(unit)
+
+                    def hand_over_held_second_pass(inside_of):
+                        def hand_over_unit(unit):
+                            clear_words(parts_low, pass_part_words(copies), tid)
+                            gpu.barrier()
+                            hand_over_pass(
+                                unit_keys(unit),
+                                inside_of,
+                                0,
+                                parts_low,
+                                second_pass_arrivals,
+                                unit,
+                            )
+
+                        each_held_unit(hand_over_unit)
+
+                    def stage_held_units(cut_info):
+                        # the units' counts once, ahead of every held unit's
+                        # staging (`each_held_unit`'s barrier past them)
+                        publish_unit_counts(cut_info[2])
+
+                        def stage_held_unit(unit):
+                            stage_unit(unit_keys(unit), unit, cut_info, None)
+
+                        each_held_unit(stage_held_unit)
+
+                    return popcount(held_units), select_and_stage(
+                        token_max_logit, hand_over_held_second_pass, stage_held_units
+                    )
+
+                num_units_held = Int32(0)
+                num_selected = Int32(0)
+                token_head = (Float32(0.0), Int32(0), Float32(0.0))
+                if uniform(fx.ptr_load(token_sync + _OWN_CLAIM_WORD)) != 0:
+                    num_units_held = Int32(1)
+                    hand_over_pass(
+                        words,
+                        at_or_above(wave_reach),
+                        1,
+                        parts_high,
+                        arrivals,
+                        plane_shard,
+                    )
+                    # the merge while the units' words are in flight
+                    token_head = merge_heads(heads, num_token_blocks, temperature, lane)
+                    rescue_units_word = token_sync + _RESCUE_UNITS_WORD
+                    arrived_unit_hists(
+                        arrivals_rsrc,
+                        0,
+                        num_units,
+                        kept,
+                        sums,
+                        lane,
+                        wave,
+                        (claims, CLAIMED, rescue_units_word),
+                    )
+                    rescue_units = uniform(fx.ptr_load(rescue_units_word))
+                    if unlikely(rescue_units != 0):
+                        num_units_held, num_selected = rescue_and_select(
+                            token_head[0], rescue_units
+                        )
+                    else:
+                        num_selected = select_and_stage(
+                            token_head[0], hand_over_own_second_pass, stage_own_unit
+                        )
+                count_before = _finish(
+                    counter, num_units_held, token_sync + _FINISH_WORD, tid
+                )
+                if _is_sampler(count_before, num_units_held, num_units):
                     token_max_logit, token_argmax, token_z = token_head
-                    if live:
+                    if is_finite(token_max_logit):
                         staged = staged_entry(
                             token_staging_rsrc,
                             tid,
@@ -701,8 +997,11 @@ def build_stage(
                         store_point_mass(
                             token_argmax, q_base, q_row_stores, int64_out, tid
                         )
-                    # past the sampling: nothing of the token waits on these;
-                    # the counter's next reader the next launch
+                    # past the sampling: nothing of the token waits on these
+                    clear_arrival_words(arrivals_rsrc, 2, num_units, lane, wave)
+                if _is_last_to_finish(count_before, num_units):
+                    # the counter's and the claims' next reader the next
+                    # launch
                     if tid == 0:
                         bo.buffer_store(
                             Int32(0),
@@ -710,11 +1009,24 @@ def build_stage(
                             0,
                             cache_modifier=ACROSS_LAUNCHES.cache,
                         )
-                    clear_arrival_words(arrivals_rsrc, 2, num_units, lane, wave)
-            elif plane_shard == 0:
-                # 2. a deterministic token
-                greedy_head = merge_heads(heads, num_token_blocks, temperature, lane)
-                store_point_mass(greedy_head[1], q_base, q_row_stores, int64_out, tid)
+                    # a unit a lane of wave 0 (`MAX_UNITS` within a wave):
+                    # nothing held through the sampling for it
+                    if (wave == 0) & (lane < num_units):
+                        _release_claim(claims, lane)
+            else:
+                # a token not sampled waits on nothing, so no CTA claims
+                # another's unit: each claim won here, given back once its
+                # swap is in
+                if (tid == 0) & holds_own_unit:
+                    _release_claim(claims, plane_shard)
+                if plane_shard == 0:
+                    # 2. a deterministic token
+                    greedy_head = merge_heads(
+                        heads, num_token_blocks, temperature, lane
+                    )
+                    store_point_mass(
+                        greedy_head[1], q_base, q_row_stores, int64_out, tid
+                    )
 
     @launcher(name)
     def launch(

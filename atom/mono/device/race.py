@@ -60,13 +60,14 @@ def _mul_wide(a, factor: int):
     return hi, lo
 
 
-def philox4x32(c0, c1, k0, k1):
-    """Philox4x32-10 of counter (c0, c1, 0, 0) under key (k0, k1), as
-    `triton.language.randint4x` -> its first two words: the lossless
-    sampling kernels' noise (the DSpark draft's race and the ratio verify's
-    uniforms), Triton's own."""
-    c2 = fx.Int32(0)
-    c3 = fx.Int32(0)
+def philox4x32(c0, c1, k0, k1, c2=0, c3=0):
+    """Philox4x32-10 of counter (c0, c1, c2, c3) under key (k0, k1) -> its
+    first two words; at (c0, c1, 0, 0) `triton.language.randint4x`'s, Triton's
+    own. The lossless sampling kernels' noise: the DSpark draft's race at
+    (c0, c1, 0, 0), the ratio verify's uniforms with a request's id in (c2,
+    c3)."""
+    c2 = fx.Int32(c2)
+    c3 = fx.Int32(c3)
     for _ in range_constexpr(10):
         hi_b, lo_b = _mul_wide(c2, PHILOX4X32_M1)
         hi_a, lo_a = _mul_wide(c0, PHILOX4X32_M0)

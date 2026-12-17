@@ -2,13 +2,14 @@
 # Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2025-2026 ATOM Project Contributors
 
-"""Stage 1 of both DSpark Markov ops: the bias GEMV over one (V tile, row
-tile), the tile's (max, lowest id), and the launch geometry.
+"""Stage 1 of the greedy DSpark Markov op (`dspark_markov_argmax`): the bias
+GEMV over one (V tile, row tile), the tile's (max, lowest id), and the launch
+geometry.
 
-The greedy op (`dspark_markov_argmax`) and the sampled one
-(`spec_sampling.draft.dspark_markov_sample`) run the same GEMV on the same tiles and
-differ only in what they keep of it, so the tile, its constants and its
-launch live here, once: retuning the GEMV retunes both.
+The sampled lossless op (`spec_sampling.draft.dspark_markov_sample`) does not
+run it: its GEMV is its own FlyDSL kernel (`markov_logits_and_tile_stats`),
+which sums the same terms in another order, so retuning this GEMV leaves it
+alone, and where two logits nearly tie the two ops may pick different ids.
 """
 
 from typing import NamedTuple
@@ -115,12 +116,12 @@ def markov_logits_tile_of(
     padded vocab lanes; with ``STORE_EMBED`` tile 0 also publishes
     ``W1[prev]`` to ``embed_out`` (the greedy op's confidence head reads it).
 
-    The GEMV both stage-1 kernels run (`dspark_markov_argmax`'s and
-    `dspark_markov_sample`'s); each keeps only its own tail. ``base``
-    holds the tile's columns from 0, W2 is read from vocab id ``vocab_offset``
-    on (a TP rank's shard of the LM head; 0 for the whole vocab). The vocab
-    and row offsets are int64: `[max_bs, T, V]` logits and a whole W2 pass
-    2**31 elements at serving sizes.
+    The GEMV every greedy stage-1 kernel runs (`dspark_markov_argmax`'s
+    `_markov_stage1` and `_markov_step_atomic`); each keeps only its own
+    tail. ``base`` holds the tile's columns from 0, W2 is read from vocab id
+    ``vocab_offset`` on (a TP rank's shard of the LM head; 0 for the whole
+    vocab). The vocab and row offsets are int64: `[max_bs, T, V]` logits and
+    a whole W2 pass 2**31 elements at serving sizes.
     """
     acc = tl.zeros((BLOCK_ROW, BLOCK_V), dtype=tl.float32)
     for k in range(tl.cdiv(rank, BLOCK_K)):

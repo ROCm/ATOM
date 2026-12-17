@@ -31,8 +31,8 @@ from atom.model_ops.spec_sampling.draft.markov_logits_and_tile_stats import (
 from atom.model_ops.spec_sampling.draft.q_select_and_sample import MAX_GAP
 from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
 from atom.model_ops.spec_sampling.verify.chain_speculative_sampling_from_renorm import (
-    ACCEPT_TEST_STREAM,
-    RESIDUAL_SAMPLE_STREAM,
+    ACCEPT_TEST_PURPOSE,
+    RESIDUAL_SAMPLE_PURPOSE,
 )
 from atom.model_ops.spec_sampling.verify.layout import THREADS, TILE
 from atom.model_ops.spec_sampling.verify.ratio_verify import (
@@ -45,8 +45,8 @@ from atom.sampling_params import SAMPLER_EPS
 #: The chain's Philox keys
 #: (`chain_speculative_sampling_from_renorm.philox_uniform`): the step the
 #: low word, the purpose the high.
-ACCEPT_KEY = ACCEPT_TEST_STREAM << 32
-RESIDUAL_KEY = RESIDUAL_SAMPLE_STREAM << 32
+ACCEPT_KEY = ACCEPT_TEST_PURPOSE << 32
+RESIDUAL_KEY = RESIDUAL_SAMPLE_PURPOSE << 32
 
 
 #: `poisoned_work`'s fill of each 16-bit half: as a float word 0x3F803F80,
@@ -365,10 +365,10 @@ def verify_batch(
     token's logits. Logits of ``dtype`` (bf16, fp16 or fp32, as the LM head
     emits them); a ratio scratch sized to the batch unless one is given.
     ``row_base``: each request's first q row (``q_row_base``).
-    Each request samples on a noise lane of its own (``noise_stream_ids``): a
-    step's uniforms are shared by every request on a lane
-    (`chain_speculative_sampling_from_renorm`), so
-    copies of one request sample apart only on lanes apart."""
+    Each request samples on a noise stream of its own (``noise_stream_ids``,
+    its index): a step's uniforms are shared by every request on a stream
+    (`chain_speculative_sampling_from_renorm.philox_uniform`), so copies of
+    one request sample apart only on streams apart."""
     num_tokens = drafts.numel()
     batch_size = num_tokens // num_spec_steps
     vocab_size = logits.shape[1]
@@ -405,7 +405,7 @@ def verify_batch(
             if row_base is None
             else row_base
         ),
-        "noise_stream_ids": torch.arange(batch_size, device=DEV, dtype=torch.int32),
+        "noise_stream_ids": torch.arange(batch_size, device=DEV, dtype=torch.int64),
         "ratio_scratch": (
             ratio_verify_scratch(batch_size, num_spec_steps, vocab_size, DEV)
             if scratch is None
@@ -423,17 +423,19 @@ def verify(
     block=False,
     noise_stream_ids=None,
     num_vocab_shards=1,
+    num_padded_tokens=3,
     **args,
 ):
     """`ratio_verify` on `verify_batch` arguments: the verify of the store
     ``q`` at Philox ``step`` under these filters, by the block rule where
     ``block``; ``q`` None is a store no request reads (every row base -1);
-    ``noise_stream_ids`` None puts every request on lane 0. The logits as the
-    LM head lays them, ``num_vocab_shards`` vocab shards (`all2all_logits`).
-    ``(output_token_ids, verify_outcome)``."""
+    ``noise_stream_ids`` None puts every request on stream 0. The logits as the
+    LM head lays them, ``num_vocab_shards`` vocab shards, the all2all's
+    receive buffer ``num_padded_tokens`` tokens past the step's
+    (`all2all_logits`). ``(output_token_ids, verify_outcome)``."""
     batch_size = args["cu_num_draft_tokens"].shape[0]
     if noise_stream_ids is None:
-        noise_stream_ids = torch.zeros(batch_size, dtype=torch.int32, device=DEV)
+        noise_stream_ids = torch.zeros(batch_size, dtype=torch.int64, device=DEV)
     steps = args["num_spec_steps"]
     q_row_base = args["q_row_base"]
     if q is None:
@@ -441,7 +443,7 @@ def verify(
         q_row_base = torch.full_like(q_row_base, -1)
     out = torch.empty((batch_size, steps + 1), dtype=torch.int32, device=DEV)
     verify_outcome = torch.empty((3, batch_size), dtype=torch.int32, device=DEV)
-    logits = all2all_logits(args["step_logits"], num_vocab_shards)
+    logits = all2all_logits(args["step_logits"], num_vocab_shards, num_padded_tokens)
     ratio_verify(
         out,
         verify_outcome,
@@ -610,17 +612,23 @@ def raw_argmax(logits):
     return torch.where(x.isnan(), float("-inf"), x).argmax(-1)
 
 
-def uniform53(seed: int, offsets: torch.Tensor) -> torch.Tensor:
-    """The verify's fp64 uniform in [0, 1) at Philox ``offsets`` under key
-    ``seed``, written from Triton's ``randint4x`` and not from ATOM's
-    kernels: the counter is the offset's low and high words, the key the
-    seed's; of the first two output words, the first's top 27 bits above the
-    second's top 26, over 2**53. ``offsets`` are non-negative."""
-    offsets = offsets.to(torch.int64)
-    zero = torch.zeros_like(offsets)
+def uniform53(
+    key: int, positions: torch.Tensor, noise_stream_ids: torch.Tensor
+) -> torch.Tensor:
+    """The verify's fp64 uniform in [0, 1) at each of ``positions`` on its
+    request's noise stream (``noise_stream_ids``, int64, broadcast against
+    ``positions``) under Philox ``key``, written from Philox4x32-10 and not
+    from ATOM's kernels: the counter is the position, 0, then the id's low
+    and high words, the key ``key``'s low and high words; of the first two
+    output words, the first's top 27 bits above the second's top 26, over
+    2**53. ``positions`` are non-negative and below 2**32."""
+    positions, ids = torch.broadcast_tensors(
+        positions.to(torch.int64), noise_stream_ids.to(torch.int64)
+    )
+    zero = torch.zeros_like(positions)
     a, b, _, _ = philox(
-        (offsets & _U32, offsets >> 32, zero, zero),
-        (zero + (seed & _U32), zero + (seed >> 32)),
+        (positions, zero, ids & _U32, (ids >> 32) & _U32),
+        (zero + (key & _U32), zero + (key >> 32)),
     )
     return ((a >> 5).double() * 2.0**26 + (b >> 6).double()) / 2.0**53
 
@@ -870,9 +878,10 @@ def ratio_verify_reference(
     A request's positions are its draft tokens, then its bonus token, each
     with its p_f (`filtered_p`). q is the store densified (`_stored_q`), 0
     throughout for a request whose q row base is negative. Uniforms are
-    `uniform53`, keyed by the purpose and the step, counted by the request's
-    noise lane times 65536 plus the position: the accept's at each draft
-    position, the sample's at the position the request stops at.
+    `uniform53`, keyed by the purpose and the step, on the request's noise
+    stream (its ``noise_stream_ids`` entry, 0 where None) at the position:
+    the accept's at each draft position, the sample's at the position the
+    request stops at.
 
     A greedy request accepts draft x iff it is its token's `filtered_p`
     argmax, and emits the argmax of the token it stops at. A sampled one
@@ -898,7 +907,9 @@ def ratio_verify_reference(
     # Compared in fp32, as the verify compares its fp32 temperatures.
     temps = args["temperatures"].float()
     greedy = (temps <= SAMPLER_EPS).tolist()
-    lanes = [0] * batch_size if noise_stream_ids is None else noise_stream_ids.tolist()
+    if noise_stream_ids is None:
+        noise_stream_ids = torch.zeros(batch_size, dtype=torch.int64)
+    noise_stream_ids = noise_stream_ids.cpu()
     q_row_base = args["q_row_base"].tolist()
 
     positions, owner = [], []
@@ -931,13 +942,15 @@ def ratio_verify_reference(
         first += n + 1
         x = drafts[starts[req_idx] : cu[req_idx]]
         argmax = mine.argmax.tolist()
-        base = lanes[req_idx] * 65536
+        noise_stream_id = noise_stream_ids[req_idx]
         weight, near = 1.0, False
         if greedy[req_idx]:
             stop = next((j for j in range(n) if x[j] != argmax[j]), n)
             token = argmax[stop]
         else:
-            coins = uniform53(ACCEPT_KEY | step, torch.arange(n) + base).tolist()
+            coins = uniform53(
+                ACCEPT_KEY | step, torch.arange(n), noise_stream_id
+            ).tolist()
             stop, weight, near = _sampled_request(
                 mine, x, stored, q_row_base[req_idx], coins, block
             )
@@ -945,7 +958,9 @@ def ratio_verify_reference(
             if mine.sound[stop]:
                 q_at = q_row_base[req_idx] + stop
                 has_q = stop < n and q_row_base[req_idx] >= 0
-                u = float(uniform53(RESIDUAL_KEY | step, torch.tensor([base + stop])))
+                u = float(
+                    uniform53(RESIDUAL_KEY | step, torch.tensor(stop), noise_stream_id)
+                )
                 token, sample_near = _sample_reference(
                     mine.p_f[stop],
                     stored.dense[q_at] if has_q else torch.zeros_like(mine.p_f[stop]),
@@ -1026,7 +1041,7 @@ def renormed_rows(logits, temps, top_ks=None, top_ps=None, num_draft_tokens=None
             q_store=store,
             q_row_base=torch.full((batch_size,), -1, dtype=torch.int32, device=DEV),
             step=0,
-            noise_stream_ids=torch.zeros(batch_size, dtype=torch.int32, device=DEV),
+            noise_stream_ids=torch.zeros(batch_size, dtype=torch.int64, device=DEV),
             temperatures=temps,
             top_ks=top_ks,
             top_ps=top_ps,

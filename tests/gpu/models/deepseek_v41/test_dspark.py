@@ -317,6 +317,7 @@ def test_the_sampled_block_feeds_the_confidence_head_its_w1_rows(monkeypatch, sh
         mtp=[SimpleNamespace(markov_head=markov, confidence_head=confidence)],
         draft_sampling="bound",
         _sharded_markov_sample=lambda: sharded,
+        lossless_sample_shard=lambda: cls.lossless_sample_shard(model),
     )
     ids, _ = cls._head_and_sample_q(
         model, torch.zeros(B * T, dim), torch.zeros(B, T, dim), torch.tensor([7, 8])

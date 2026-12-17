@@ -18,8 +18,10 @@ This op keeps ``W2`` bf16, adds the base logits in the GEMM epilogue and
 reduces to ids in registers, so per block position the only large read is
 ``W2`` itself, exactly once.
 
-The sampled lossless draft shares the stage-1 GEMV and its launch
-(`dspark_markov_stage1`); it is `dspark_markov_sample.dspark_markov_sample`.
+The sampled lossless draft (`spec_sampling.draft.dspark_markov_sample`) does
+not share this op's stage-1 GEMV (`dspark_markov_stage1`): its own FlyDSL
+kernel (`markov_logits_and_tile_stats`) sums the same terms in another order,
+so where two logits nearly tie the two ops may pick different ids.
 
 Numerics. The reference does the GEMV as an fp32 matmul over an fp32 copy of
 bf16 data. Here ``tl.dot`` takes the bf16 operands directly into MFMA with an

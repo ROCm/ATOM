@@ -3,15 +3,14 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """The renorm's arguments (`top_k_top_p_renorm_from_tile_stats`) by the part
 of a CTA that reads them, each table read at that part's start
-(`kernargs.stage_args`, `read_stage_args`): none held from the kernel's entry, a slot
-CTA's and a helper's (`pending_floor_helper_ctas`) kept apart. Every name is
-one of the renorm kernel's parameters; the chain launch, whose helpers count
-the pending floors and finish them, reads its own under these names
-(`RENORM_FINISH_ARGS`)."""
+(`kernargs.stage_args`, `kernargs.read_stage_args`): none held from the
+kernel's entry, a slot CTA's and a floor unit's (`pending_floor_helper_ctas`)
+kept apart. Every name is one of the renorm kernel's parameters; the chain
+launch, whose CTAs count the pending floors and finish them, reads its own
+under these names (`RENORM_FINISH_ARGS`)."""
 
 from atom.model_ops.spec_sampling.verify.floor_bin_counts import FilterArgs
 from atom.model_ops.spec_sampling.verify.logits import LogitsArgs
-from atom.mono.device.kernargs import stage_args
 
 #: A slot's token logits (`logits.slot_span_and_logits_base`).
 LOGIT_ARGS = ("cu_num_draft_tokens", *LogitsArgs._fields)
@@ -74,12 +73,13 @@ Q_ARGS = ("q_ids", "q_probs", "p_at_q_candidates_out")
 #: (`pending_floor_queue.queue_if_pending_and_signal`).
 ANNOUNCE_ARGS = ("sync", "sync_next", "queue", "done")
 
-#: A helper's loops' words, read through both loops.
+#: A CTA's floor units' arguments, read at each call of
+#: `pending_floor_helper_ctas.run_floor_units`.
 HELPER_LOOP_ARGS = ("sync", "queue", "coarse_done", "done")
-#: A helper task's token logits (`slot_span_and_logits_base`) and their vocab
-#: shard stride (`tile_read`).
+#: A floor unit's token logits (`slot_span_and_logits_base_from_words`) and
+#: their vocab shard stride (`tile_read`).
 HELPER_LOGITS_ARGS = (*LOGIT_ARGS, "vocab_shard_stride")
-#: A helper's coarse task.
+#: A coarse floor unit's arguments.
 HELPER_COARSE_ARGS = (
     *HELPER_LOGITS_ARGS,
     "row_max_out",
@@ -88,7 +88,7 @@ HELPER_COARSE_ARGS = (
     "coarse_mass",
     "vocab_size",
 )
-#: A helper's fine task.
+#: A fine floor unit's arguments.
 HELPER_FINE_ARGS = (
     *HELPER_COARSE_ARGS,
     "pending_record",
@@ -120,11 +120,3 @@ def logits_args(staged) -> LogitsArgs:
     """The `LogitsArgs` of a staged table (``staged``: its arguments by
     name)."""
     return LogitsArgs(*(staged[n] for n in LogitsArgs._fields))
-
-
-def read_stage_args(kernel, table) -> dict:
-    """``table``'s arguments read here (`kernargs.stage_args`) on a copy of
-    the kernel's context: -> every argument by name."""
-    view = dict(kernel)
-    stage_args(view, table)
-    return view["args"]

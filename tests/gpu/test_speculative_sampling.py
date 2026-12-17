@@ -52,15 +52,16 @@ def sample_ids(probabilities, num_tokens):
     return (torch.rand(num_tokens, device="cuda") >= probabilities[0]).to(torch.int32)
 
 
-def two_token_ratio(q, drafts, num_spec_steps, lanes=None):
+def two_token_ratio(q, drafts, num_spec_steps, noise_stream_ids=None):
     """The ratio verify's inputs for ``q``: one stored row per draft, both
     ids, the drafted one at xslot, in the verify's narrowest store
     (`STORE_NUM_Q_CANDIDATES`, the slots past the two unread); q rows flat,
     request ``req_idx``'s starting at ``req_idx * num_spec_steps``;
-    temperature 1, no filters. Every request its own noise lane: the verify's
-    uniforms are counted by lane and position, never by batch index, so
-    requests sharing a step and a lane share their coins, and only distinct
-    lanes make the batch independent samples of the rule."""
+    temperature 1, no filters. Every request its own noise stream (its index)
+    unless ``noise_stream_ids`` says otherwise: the verify's uniforms are
+    counted by stream and position, never by batch index, so requests
+    sharing a step and a stream share their coins, and only distinct streams
+    make the batch independent samples of the rule."""
     num_tokens = drafts.numel()
     batch_size = num_tokens // num_spec_steps
     store = SparseQStore.allocate(num_tokens, STORE_NUM_Q_CANDIDATES[0], "cuda")
@@ -73,9 +74,9 @@ def two_token_ratio(q, drafts, num_spec_steps, lanes=None):
         * num_spec_steps,
         step=0,
         noise_stream_ids=(
-            torch.arange(batch_size, device="cuda", dtype=torch.int32)
-            if lanes is None
-            else lanes
+            torch.arange(batch_size, device="cuda", dtype=torch.int64)
+            if noise_stream_ids is None
+            else noise_stream_ids
         ),
         temperatures=torch.ones(batch_size, device="cuda"),
         top_ks=None,
@@ -86,7 +87,9 @@ def two_token_ratio(q, drafts, num_spec_steps, lanes=None):
     )
 
 
-def two_token_ratio_accepted(probabilities, q, drafts, num_spec_steps, lanes=None):
+def two_token_ratio_accepted(
+    probabilities, q, drafts, num_spec_steps, noise_stream_ids=None
+):
     """Each request's accepted drafts by `ratio_verify`: requests of
     ``num_spec_steps`` drafts each in `verify_stream`'s layout drafting
     ``drafts`` from ``q``, every step token's logits (bf16, the verify's
@@ -120,7 +123,7 @@ def two_token_ratio_accepted(probabilities, q, drafts, num_spec_steps, lanes=Non
         cu,
         ids,
         logits,
-        two_token_ratio(q, drafts, num_spec_steps, lanes),
+        two_token_ratio(q, drafts, num_spec_steps, noise_stream_ids),
         num_spec_steps,
     )
     return verify_outcome[0]
@@ -349,22 +352,22 @@ def test_ratio_acceptance_accepts_at_least_as_often_as_exact_match(q0):
     assert measured[0] >= measured[1]
 
 
-def test_copies_of_one_request_sample_apart_only_on_lanes_apart():
+def test_copies_of_one_request_sample_apart_only_on_streams_apart():
     """Fan-out siblings of one prompt are copies of one request: alike in
-    drafts, q, p and step. The verify's uniforms are counted by noise lane
-    and position, never by batch index, so copies on one lane take one
-    verdict, and only lanes apart (each sibling its own index,
+    drafts, q, p and step. The verify's uniforms are counted by noise stream
+    and position, never by batch index, so copies on one stream take one
+    verdict, and only streams apart (each sibling its own sequence id,
     `RatioVerifyInputs.noise_stream_ids`) make them independent samples."""
     torch.manual_seed(1789)
     n = 4096
     p = torch.tensor([0.5, 0.5], device="cuda")
     q = torch.tensor([0.9, 0.1], device="cuda")
     drafts = torch.zeros(n, device="cuda", dtype=torch.int32)
-    one_lane = torch.zeros(n, device="cuda", dtype=torch.int32)
-    shared = two_token_ratio_accepted(p, q, drafts, 1, one_lane)
+    one_stream = torch.zeros(n, device="cuda", dtype=torch.int64)
+    shared = two_token_ratio_accepted(p, q, drafts, 1, one_stream)
     assert shared.unique().numel() == 1
     apart = two_token_ratio_accepted(p, q, drafts, 1)
-    # Accepted with probability p(0) / q(0) = 5/9 on each lane.
+    # Accepted with probability p(0) / q(0) = 5/9 on each stream.
     torch.testing.assert_close(
         apart.float().mean(), torch.tensor(5 / 9, device="cuda"), rtol=0, atol=0.03
     )

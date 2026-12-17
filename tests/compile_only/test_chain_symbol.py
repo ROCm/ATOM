@@ -21,7 +21,7 @@ NUM_VOCAB_SHARDS = (1, 2, 4, 8)
 SLOTS_PER_REQ = range(2, 130)
 Q_CANDIDATE_COUNTS = (100, 256, 300, 512, 768, 1000, 1024)
 FORMATS = (BF16, F16, F32)
-#: The helpers' finish a build compiles in, ``(filtered, has_per_req_top_k,
+#: The floor units' finish a build compiles in, ``(filtered, has_per_req_top_k,
 #: has_per_req_top_p, num_index_entry_words)``: none unfiltered, else every
 #: filter and word form.
 FINISHES = ((False, False, False, 0),) + tuple(

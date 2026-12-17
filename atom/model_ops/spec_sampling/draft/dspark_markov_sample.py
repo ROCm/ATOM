@@ -19,15 +19,15 @@ split over units -- C shards of its plane row on one GPU (`shard_bits`: at
 least as many as hold the token's keys, `MAX_KEYS` a thread), a CTA a unit.
 On one GPU a split token is one launch of `q_select_and_sample` (``split``)
 where its units fit one (`fits_one_launch`) and are all resident
-(`resident_ctas`), its units handing each pass's histograms over as
-arrival-count words in the token's own buffer (`QSampleWork.counts`); where
-that launch cannot hold the tokens, a CTA a token (``fused``), which selects
-from the run maxima `markov_logits_and_tile_stats` stores for it
+(`resident_ctas`, for speed alone), its units handing each pass's histograms
+over as arrival-count words in the token's own buffer (`QSampleWork.counts`);
+where that launch cannot hold the tokens, a CTA a token (``fused``), which
+selects from the run maxima `markov_logits_and_tile_stats` stores for it
 (`MarkovWork.run_max_keys`) and the candidate runs' keys alone, any
 vocabulary: past `MAX_BLOCKS` head blocks its heads merged and its run maxima
-read a segment a trip (`_fused_build`). The form is
-taken before the planes' launch (`sample_args`, `_planes_and_sample`),
-which stores the run maxima for a fused sampling alone. Over TP ranks it is
+read a segment a trip (`_fused_build`). The form is taken before the planes'
+launch (`sample_args`, `_planes_and_sample`), which stores the run maxima
+for a fused sampling alone. Over TP ranks it is
 one launch of `markov_sample_across_ranks` (`across_ranks_args`): every rank sends a
 token's owner rank its own n largest keys and head blocks' heads, the owner
 selects and samples the token once and sends every rank its q row, through
@@ -42,8 +42,9 @@ tensors; position and noise offset are static host ints; no data-dependent
 grid. Philox key high word 0; the verify's samples use other words
 (`ratio_verify`).
 
-The work buffers (`dspark_markov_sample_work`) are allocated once at arm time
-for the max batch, max_num_tokens outer: a call of num_tokens tokens uses the
+The work buffers (`dspark_markov_sample_work`) are allocated once, when the
+draft binds (`DSparkLossless.bind_target`), for the max batch and for the one
+op the draft calls, max_num_tokens outer: a call of num_tokens tokens uses the
 leading rows of each, so no call carves or allocates.
 
 `dspark_markov_sample_tp` is the same op over a TP-sharded LM head: each rank
@@ -101,17 +102,21 @@ from atom.mono.runtime.code_objects import compute_units, launcher_ctas_per_cu
 if TYPE_CHECKING:
     from atom.models.dspark_draft import DraftSampling, VocabShard
 
-#: The most token units (tokens x shards) of a ``split`` launch, every one
-#: resident (`resident_ctas`): its tokens' arrival counters
-#: (`QSampleWork.counts`) hold half as many tokens, two units a token at least.
+#: The most token units (tokens x shards) of a ``split`` launch: its tokens'
+#: arrival counters (`QSampleWork.counts`) hold half as many tokens, two
+#: units a token at least.
 MAX_SPLIT_UNITS = 1024
 
 
 def resident_ctas(args, device_index: int) -> int:
     """CTAs of the build of a launch's arguments (`stage_args`,
     `across_ranks_args`) the GPU holds at once
-    (`code_objects.launcher_ctas_per_cu` on every CU). A launch's units wait
-    on each other, so every CTA must be resident."""
+    (`code_objects.launcher_ctas_per_cu` on every CU). A launch's CTAs wait
+    on each other only for work a running CTA holds, a waiting CTA claiming
+    and running any work no CTA holds (`q_select_and_sample`,
+    `markov_sample_across_ranks`): a launch past it finishes too, the late
+    CTAs' work run by the waiting ones, so the forms keep within it for
+    speed alone."""
     launch, *launch_args = args
     ctas_per_cu = launcher_ctas_per_cu(
         launch, (*launch_args, torch.cuda.current_stream())
@@ -248,11 +253,13 @@ class QSampleWork(NamedTuple):
     """A sampling's own buffers, each one format and its readers': the split
     launch's staging rows (``[max_num_tokens, num_q_candidates, 2]`` int32)
     and arrival-count words (``[min(max_num_tokens, MAX_SPLIT_UNITS // 2),
-    ARRIVAL_TOKEN_WORDS]`` int32: a token's counter, then its units'
-    `top_k_radix_select.hist_arrive` words), zero between launches: zero at
-    allocation, and the last unit of each token it samples zeroes the token's
-    own; a token it does not sample writes none of them. Over TP ranks no
-    launch reads either: no staging entries (``[max_num_tokens, 0, 2]``,
+    ARRIVAL_TOKEN_WORDS]`` int32: a token's counter, its units'
+    `top_k_radix_select.hist_arrive` words, then its units' claims), zero
+    between launches: zero at allocation; of a token it samples, the CTA
+    that stages the last unit zeroes the `hist_arrive` words, and the last
+    to finish the counter and the claims; of a token it does not sample,
+    each CTA gives its claim back. Over TP ranks no launch reads either: no
+    staging entries (``[max_num_tokens, 0, 2]``,
     its rows the batch bound `across_ranks_args` lays the peer buffer out
     by) and no arrival-count words. Then the sample peer buffer of
     `markov_sample_across_ranks` (`sample_peer_buffer.SamplePeers`: this
@@ -275,7 +282,7 @@ def sample_layout(
     `across_ranks_args`); on one rank every region empty. The one layout its
     allocation and every launch take."""
     if tp_size == 1:
-        return SamplePeerLayout(0, 0, 0, 0)
+        return SamplePeerLayout(0, 0, 0, 0, 0)
     num_rank_blocks = keys_per_thread(plane_ids) // 8
     return sample_peer_layout(max_num_tokens, num_rank_blocks, tp_size)
 
@@ -311,8 +318,8 @@ def q_sample_work(
 def _split_args(inputs, work, plane_shard_bits):
     """The ``split`` launch's `stage_args` -- its staging and arrival-count
     words ``work``'s -- where its tokens fit one launch: each token's
-    (`fits_one_launch`) and every unit resident (`resident_ctas`); else
-    None."""
+    (`fits_one_launch`) and every unit resident (`resident_ctas`, for
+    speed: past it the units claim each other's work); else None."""
     num_tokens = inputs.out.shape[0]
     num_units = num_tokens << plane_shard_bits
     keys = keys_per_thread(-(-inputs.keys.shape[1] >> plane_shard_bits))
@@ -350,7 +357,7 @@ def across_ranks_args(inputs: QSampleInputs, work: QSampleWork, tp_rank: int):
     stream: the tokens on this ``tp_rank`` of the sample peer buffer's ranks
     (more than one), a rank's plane row of a token one CTA's keys, handing
     off through ``work``'s buffer; its CTAs a token each, at most what the GPU
-    holds at once (`resident_ctas`)."""
+    holds at once (`resident_ctas`, for speed alone)."""
     tp_size = work.sample_peer_bases.numel()
     assert tp_size > 1, tp_size
     num_plane_ids = inputs.keys.shape[1]
@@ -372,6 +379,7 @@ def across_ranks_args(inputs: QSampleInputs, work: QSampleWork, tp_rank: int):
         layout.q_row_flags_offset,
         layout.candidates_offset,
         layout.q_rows_offset,
+        layout.claims_offset,
     )
     held = resident_ctas((*args, num_tokens), inputs.keys.device.index)
     return (*args, min(num_tokens, held))
@@ -440,12 +448,14 @@ def dspark_markov_sample_work(
     tp_rank: int = 0,
     tp_size: int = 1,
 ) -> MarkovWork:
-    """The work buffers of any `dspark_markov_sample` call of up to
-    ``max_num_tokens`` tokens (with ``tp_size`` > 1, any
-    `dspark_markov_sample_tp` call over that many shards, this ``tp_rank`` of
-    ``group``, the TP CPU group), allocated once, the sample peer buffer
-    ``owner``'s; collective over ``group``. One call runs at a time, so a
-    block's positions share them."""
+    """The work buffers of one op's calls of up to ``max_num_tokens`` tokens:
+    at ``tp_size`` 1 (no ``group``) `dspark_markov_sample`'s over the whole
+    vocab; past it `dspark_markov_sample_tp`'s over ``tp_size`` shards, this
+    ``tp_rank`` of ``group``, the TP CPU group, and collective over it. Each
+    op refuses the other's work, so a caller allocates for the op it calls
+    (`DSparkDraftModel.lossless_sample_shard`). Allocated once, the sample
+    peer buffer ``owner``'s. One call runs at a time, so a block's positions
+    share them."""
     vocab_shard_size = -(-vocab_size // tp_size)
     planes = torch.empty(
         2,
@@ -673,8 +683,10 @@ def dspark_markov_sample(
                               data-dependent.
         planes, run_max_keys, stats, staging, counts, sample_bytes,
         sample_peer_bases, sample_launch_counts:
-                              a `dspark_markov_sample_work`'s of one rank, of
-                              at least num_tokens tokens.
+                              a ``tp_size`` 1 `dspark_markov_sample_work`'s,
+                              of at least num_tokens tokens: a TP group's
+                              work is the sharded op's
+                              (`dspark_markov_sample_tp`) and raises here.
 
     Raises rather than falling back: an eager fallback would sample from the
     global RNG, which TP ranks do not share, and the drafts would fork.

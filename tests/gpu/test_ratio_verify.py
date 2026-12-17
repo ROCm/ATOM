@@ -11,7 +11,7 @@ Statistical checks use fixed seeds and tolerances several standard errors
 wide, so they are deterministic on a given platform and fail only on a real
 bias. The properties that hold for every coin are asserted exactly. Most
 tests verify bf16 logits, so a test's p is the softmax of its logits rounded
-to bf16 (`bf16_p`); the fp64 reference, the floor helpers' and the warmup
+to bf16 (`bf16_p`); the fp64 reference, the floor units' and the warmup
 tests run fp16 logits too, the fp64 reference unfiltered fp32 ones, each format its
 own build (`logit_format`).
 """
@@ -61,8 +61,8 @@ from atom.model_ops.spec_sampling.verify import (
 )
 from atom.model_ops.spec_sampling.verify import ratio_verify as ratio_verify_module
 from atom.model_ops.spec_sampling.verify.chain_speculative_sampling_from_renorm import (
-    ACCEPT_TEST_STREAM,
-    RESIDUAL_SAMPLE_STREAM,
+    ACCEPT_TEST_PURPOSE,
+    RESIDUAL_SAMPLE_PURPOSE,
     philox_uniform,
 )
 from atom.model_ops.spec_sampling.verify.layout import (
@@ -87,7 +87,7 @@ from atom.model_ops.spec_sampling.verify.renorm.pending_floor_helper_ctas import
     HELPER_OCCUPANCY,
 )
 from atom.mono.device import target
-from atom.mono.device.ops import i64_of, i64_words, kernel_symbol, ld_i32, rsrc
+from atom.mono.device.ops import i64_words, kernel_symbol, ld_i32, rsrc
 from atom.mono.runtime.code_objects import compute_units
 from atom.sampling_params import SAMPLER_EPS
 
@@ -331,8 +331,8 @@ def test_a_reused_scratch_verifies_exactly_what_a_fresh_one_does(filters):
     """Production reuses one scratch, holding whatever the last step left in
     it; no work region of it, the filter's included, may be read before
     written. The sync words are the launches' hand-off state, carried from
-    one verify to the next by design (`VerifyScratch.parity`), so they are
-    left as the last verify left them."""
+    one verify to the next by design (`VerifyScratch.filtered_launches`),
+    so they are left as the last verify left them."""
     batch_size, num_spec_steps, vocab_size = 48, 5, 3000
     logits, q_rows, drafts = _drafted(batch_size, num_spec_steps, vocab_size, 200, 43)
     temps = torch.ones(batch_size, device=DEV)
@@ -386,6 +386,22 @@ def _record_builds(monkeypatch):
     return keys
 
 
+#: `_record_builds`' name of the statistics' builder.
+_STATS_BUILDER = f"{softmax_tile_stats_from_logits.__name__}._build_stats"
+
+
+def _shares_by_stats_build(signature, asked):
+    """The shares (``slices_per_tile``) each statistics build was asked at,
+    by the rest of its key: ``asked`` `_record_builds`' keys of
+    `_build_stats`, ``signature`` `_build_stats`' signature."""
+    shares = {}
+    for args, kwargs in asked:
+        key = signature.bind(*args, **dict(kwargs)).arguments
+        share = key.pop("slices_per_tile")
+        shares.setdefault(tuple(key.items()), set()).add(share)
+    return shares
+
+
 @pytest.mark.parametrize(
     "block, dtype",
     [
@@ -402,20 +418,38 @@ def test_the_startup_warmup_builds_every_variant_a_serving_verify_launches(
     serving-shaped verify in each filter form `prepare_sample` hands over, at
     other batches (a few requests and the scratch's most, its chain's
     helpers as many as they fit), store contents and row bases and noise
-    lanes, asks no FlyDSL builder, the chain's included, for a key the
-    warmup did not. Logits of each dtype the warmup is told, each its own
-    builds: the 16-bit ones, whose filtered verify the floor counts
-    serve."""
-    max_bs, num_spec_steps, vocab_size = 64, 4, 3000
+    streams, each vocab shard count the LM head lays, asks no FlyDSL builder,
+    the chain's included, for a key the warmup did not. A real vocab's many
+    tiles, so the statistics' share (`slices_per_tile`) is the batch's to
+    pick: the warmup asks every statistics build at every share. Logits of
+    each dtype the warmup is told, each its own builds: the 16-bit ones,
+    whose filtered verify the floor counts serve."""
+    max_bs, num_spec_steps, vocab_size = 64, 4, REAL_VOCAB
+    vocab_shard_counts = (1, 8)
     num_q_candidates = num_q_candidates_for(vocab_size)
-    scratch = ratio_verify_scratch(max_bs, num_spec_steps, vocab_size, DEV)
+    scratch = ratio_verify_scratch(
+        max_bs, num_spec_steps, vocab_size, DEV, vocab_shard_counts
+    )
+    stats_build = inspect.signature(softmax_tile_stats_from_logits._build_stats)
     keys = _record_builds(monkeypatch)
     warmup_ratio_verify(
-        num_spec_steps, vocab_size, num_q_candidates, dtype, scratch, block
+        num_spec_steps,
+        vocab_size,
+        num_q_candidates,
+        dtype,
+        scratch,
+        block,
+        vocab_shard_counts,
     )
     torch.cuda.synchronize()
     warmed = {name: set(asked) for name, asked in keys.items()}
     assert all(warmed.values()), [n for n, asked in warmed.items() if not asked]
+    shares = _shares_by_stats_build(stats_build, warmed[_STATS_BUILDER])
+    assert {dict(key)["geometry"].num_vocab_shards for key in shares} == set(
+        vocab_shard_counts
+    )
+    every_share = set(softmax_tile_stats_from_logits.SLICES_PER_TILE_CHOICES)
+    assert all(asked == every_share for asked in shares.values()), shares
 
     # Sliced out of the per-row buffers, as `prepare_sample` hands them.
     top_ks = torch.randint(1, 300, (max_bs,), device=DEV, dtype=torch.int32)
@@ -426,16 +460,17 @@ def test_the_startup_warmup_builds_every_variant_a_serving_verify_launches(
     batches = (5, max_bs)
     # Every kind of top-k beside every kind of top-p.
     cases = [
-        (batch_size, k, p)
+        (batch_size, k, p, num_vocab_shards)
         for batch_size in batches
         for k in (None, 20, 300, top_ks[:batch_size])
         for p in (None, 0.8, 1.0, top_ps[:batch_size])
+        for num_vocab_shards in vocab_shard_counts
     ]
     drafts = {
         batch_size: _drafted(batch_size, num_spec_steps, vocab_size, 200, 53)[2]
         for batch_size in batches
     }
-    for batch_size, top_ks_form, top_ps_form in cases:
+    for batch_size, top_ks_form, top_ps_form, num_vocab_shards in cases:
         logits = torch.randn(batch_size * num_spec_steps, vocab_size, device=DEV)
         args = verify_batch(
             drafts[batch_size],
@@ -448,7 +483,7 @@ def test_the_startup_warmup_builds_every_variant_a_serving_verify_launches(
             dtype=dtype,
         )
         args["noise_stream_ids"] = torch.arange(
-            batch_size, device=DEV, dtype=torch.int32
+            batch_size, device=DEV, dtype=torch.int64
         )
         verify(
             **args,
@@ -457,10 +492,72 @@ def test_the_startup_warmup_builds_every_variant_a_serving_verify_launches(
             top_ks=top_ks_form,
             top_ps=top_ps_form,
             block=block,
+            num_vocab_shards=num_vocab_shards,
         )
     torch.cuda.synchronize()
     new = {name: asked - warmed[name] for name, asked in keys.items()}
     assert not any(new.values()), f"built while serving: {new}"
+
+
+def test_one_width_bound_once_and_twice_keeps_a_plan_for_each(monkeypatch):
+    """How many filters bound picks the statistics' share as the width does
+    (`slices_per_tile`), so it keys a plan (`_launch_plan_key`): at a width
+    where one bound and two pick different shares on this GPU, steps of one
+    filter variant bound once and twice on one scratch each record and check
+    their own plans, none checked against the other's launches, and verify
+    what a fresh scratch does."""
+    num_spec_steps, vocab_size = 5, REAL_VOCAB
+    slots_per_req = num_spec_steps + 1
+    bounds = {1: (50, None), 2: (50, 0.9)}
+    pick = softmax_tile_stats_from_logits.slices_per_tile
+    asked = []
+
+    def recorded_pick(num_slots, num_tiles, resident, bound_count):
+        asked.append((num_tiles, resident))
+        return pick(num_slots, num_tiles, resident, bound_count)
+
+    monkeypatch.setattr(
+        softmax_tile_stats_from_logits, "slices_per_tile", recorded_pick
+    )
+    # Each share's occupancy on this GPU, from a verify of one request.
+    logits, q_rows, drafts = _drafted(1, num_spec_steps, vocab_size, 200, 71)
+    verify(
+        **verify_batch(drafts, num_spec_steps, logits, torch.ones(1, device=DEV)),
+        q=draft_q(q_rows, drafts),
+        top_ks=50,
+    )
+    num_tiles, resident = asked[0]
+    batch_size = next(
+        (
+            n
+            for n in range(1, 129)
+            if pick(n * slots_per_req, num_tiles, resident, 1)
+            != pick(n * slots_per_req, num_tiles, resident, 2)
+        ),
+        None,
+    )
+    assert batch_size is not None, "no width where one bound and two pick apart"
+
+    logits, q_rows, drafts = _drafted(batch_size, num_spec_steps, vocab_size, 200, 73)
+    temps = torch.ones(batch_size, device=DEV)
+    q = draft_q(q_rows, drafts)
+    scratch = ratio_verify_scratch(batch_size, num_spec_steps, vocab_size, DEV)
+    shared = verify_batch(drafts, num_spec_steps, logits, temps, scratch=scratch)
+    # A filtered form's two sync sets record, then check: each bound's checks
+    # follow the other's recordings.
+    for bound_count in (1, 1, 2, 2, 1, 1, 2, 2):
+        top_ks, top_ps = bounds[bound_count]
+        got = verify(**shared, q=q, step=9, top_ks=top_ks, top_ps=top_ps)
+        fresh = verify(
+            **verify_batch(drafts, num_spec_steps, logits, temps),
+            q=q,
+            step=9,
+            top_ks=top_ks,
+            top_ps=top_ps,
+        )
+        assert torch.equal(got[0], fresh[0]) and torch.equal(got[1], fresh[1])
+    assert len(scratch.plans) == 4
+    assert all(plan.checked for plan in scratch.plans.values())
 
 
 def test_the_same_key_gives_the_same_verdict():
@@ -599,29 +696,35 @@ _UNIFORM_THREADS = 256
 
 @functools.cache
 def _uniform_launch(purpose: int):
-    """A launch writing `philox_uniform(step, purpose, offset)` for each
-    int64 ``offset``, its fp64 bits as two words, a thread an offset."""
+    """A launch writing `philox_uniform(step, purpose, position,
+    noise_stream_id)` for each int32 ``position`` and int64
+    ``noise_stream_id``, its fp64 bits as two words, a thread a pair."""
 
     @flyc.kernel(
         name=kernel_symbol(f"chain_uniform_p{purpose}_gpu"),
         known_block_size=[_UNIFORM_THREADS, 1, 1],
     )
-    def uniforms(offsets: Int64, out: Int64, step: Int32):
+    def uniforms(positions: Int64, noise_stream_ids: Int64, out: Int64, step: Int32):
         i = fx.block_idx.x * _UNIFORM_THREADS + fx.thread_idx.x
-        offset = i64_of(ld_i32(offsets, 2 * i), ld_i32(offsets, 2 * i + 1))
-        lo, hi = i64_words(philox_uniform(step, purpose, offset).bitcast(Int64))
+        noise_stream_id = (
+            ld_i32(noise_stream_ids, 2 * i),
+            ld_i32(noise_stream_ids, 2 * i + 1),
+        )
+        u = philox_uniform(step, purpose, ld_i32(positions, i), noise_stream_id)
+        lo, hi = i64_words(u.bitcast(Int64))
         bo.buffer_store(lo, rsrc(out), 2 * i)
         bo.buffer_store(hi, rsrc(out), 2 * i + 1)
 
     @flyc.jit
     def launch(
-        offsets: Int64,
+        positions: Int64,
+        noise_stream_ids: Int64,
         out: Int64,
         step: Int32,
         ctas: Int32,
         stream: fx.Stream = _STREAM,
     ):
-        uniforms(offsets, out, step).launch(
+        uniforms(positions, noise_stream_ids, out, step).launch(
             grid=(ctas, 1, 1), block=(_UNIFORM_THREADS,), stream=stream
         )
 
@@ -629,25 +732,43 @@ def _uniform_launch(purpose: int):
 
 
 @pytest.mark.parametrize(
-    "step, purpose", [(7, 0), (5, ACCEPT_TEST_STREAM), (9, RESIDUAL_SAMPLE_STREAM)]
+    "step, purpose", [(7, 0), (5, ACCEPT_TEST_PURPOSE), (9, RESIDUAL_SAMPLE_PURPOSE)]
 )
 def test_the_reference_uniforms_are_the_verifys_bit_for_bit(step, purpose):
     """`uniform53` is the chain's compiled uniform
     (`chain_speculative_sampling_from_renorm.philox_uniform`), at the
-    counters it samples at (a noise lane times 65536
-    plus a position) and far past 2**32, under a key with and without a high
-    word (the purpose)."""
+    positions it samples at and far past them, on noise streams whose ids
+    differ in either word (all 64 bits a request's own), under a key with
+    and without a high word (the purpose)."""
     torch.manual_seed(97)
     n = 1 << 16
-    offsets = torch.randint(0, 1 << 40, (n,), dtype=torch.int64, device=DEV)
-    lanes = torch.arange(64, device=DEV)[:, None] * 65536
-    offsets[: 64 * 16] = (lanes + torch.arange(16, device=DEV)).view(-1)
+    positions = torch.randint(0, 1 << 31, (n,), dtype=torch.int32, device=DEV)
+    noise_stream_ids = torch.randint(0, 1 << 62, (n,), dtype=torch.int64, device=DEV)
+    # The first positions of streams apart only in their low word, then only
+    # in their high word.
+    first = torch.arange(16, dtype=torch.int32, device=DEV).repeat(128)
+    positions[: first.numel()] = first
+    stream_ids = torch.arange(64, device=DEV).repeat_interleave(16)
+    noise_stream_ids[: stream_ids.numel()] = stream_ids
+    noise_stream_ids[stream_ids.numel() : 2 * stream_ids.numel()] = stream_ids << 32
     out = torch.empty(n, dtype=torch.float64, device=DEV)
     _uniform_launch(purpose)(
-        offsets.data_ptr(), out.data_ptr(), step, n // _UNIFORM_THREADS
+        positions.data_ptr(),
+        noise_stream_ids.data_ptr(),
+        out.data_ptr(),
+        step,
+        n // _UNIFORM_THREADS,
     )
-    seed = purpose << 32 | step
-    assert torch.equal(out.cpu(), uniform53(seed, offsets.cpu()))
+    key = purpose << 32 | step
+    assert torch.equal(
+        out.cpu(), uniform53(key, positions.cpu(), noise_stream_ids.cpu())
+    )
+    # Stream 1 << 32, apart from stream 0 only in its high word, is a stream
+    # of its own.
+    high = stream_ids.numel() + 16
+    assert noise_stream_ids[0] == 0
+    assert noise_stream_ids[high] == 1 << 32 and positions[high] == 0
+    assert not torch.equal(out[:16], out[high : high + 16])
 
 
 def _groups_held(logits, top_ps, num_spec_steps):
@@ -771,12 +892,13 @@ def test_the_verify_decides_as_the_fp64_reference_on_the_same_coins(
     verdict, save the few whose decision lies within rounding of its
     threshold. Greedy rows, requests without q, an emitted slot that does not
     hold the draft, a draft the store does not hold, stored entries that are
-    not probabilities, noise lanes and, filtered, per-request top-k and top-p
-    cuts are all included. Under the block rule too, which the reference
-    walks with the same uniforms. bf16, fp16 and fp32 logits alike, at every
-    `_REFERENCE_SHAPES` slot count and q store entry count, requests stopping at
-    every depth (`_reach`), and on rows of one tile group and past a wave of
-    tiles (`_REFERENCE_VOCABS`): `_REFERENCE_CELLS`."""
+    not probabilities, 64-bit noise stream ids and, filtered, per-request
+    top-k and top-p cuts are all included. Under the block rule too, which
+    the reference walks with the same uniforms. bf16, fp16 and fp32 logits
+    alike, at every `_REFERENCE_SHAPES` slot count and q store entry count,
+    requests stopping at every depth (`_reach`), and on rows of one tile
+    group and past a wave of tiles (`_REFERENCE_VOCABS`):
+    `_REFERENCE_CELLS`."""
     num_spec_steps, num_q_candidates = _REFERENCE_SHAPES[shape]
     vocab_size, hot = _REFERENCE_VOCABS[vocab_case]
     batch_size = 96
@@ -808,8 +930,8 @@ def test_the_verify_decides_as_the_fp64_reference_on_the_same_coins(
     if hot is not None:
         # The rows `_reach` made one id's: every other row reaches each group.
         assert _groups_held(logits, top_ps, num_spec_steps)[~reached].all()
-    lanes = torch.randint(0, 4, (batch_size,), dtype=torch.int32, device=DEV)
-    for step, noise_stream_ids in ((0, None), (1, None), (2, lanes)):
+    seq_ids = torch.randint(0, 1 << 62, (batch_size,), dtype=torch.int64, device=DEV)
+    for step, noise_stream_ids in ((0, None), (1, None), (2, seq_ids)):
         args["noise_stream_ids"] = noise_stream_ids
         out, verify_outcome = verify(
             **args, q=q, step=step, top_ks=top_ks, top_ps=top_ps, block=block
@@ -873,6 +995,44 @@ def test_the_verify_of_dep8s_vocab_shards_decides_as_the_fp64_reference(
         assert torch.equal(
             verify_outcome[:, decided], ref_verify_outcome[:, decided]
         ), step
+
+
+def test_a_dep8_plan_fires_at_another_padding_as_a_fresh_verify():
+    """The all2all's receive buffer is as long as the step's padded token
+    count, so a token's vocab shards lie a stride apart that changes from
+    step to step under one plan key (`VerifyArg.VOCAB_SHARD_STRIDE`, a step
+    argument): a plan recorded and checked at one padding fires at another
+    and verifies what a fresh scratch does there."""
+    num_spec_steps, batch_size = 5, 16
+    logits, q_rows, drafts = _drafted(batch_size, num_spec_steps, REAL_VOCAB, 40, 79)
+    temps = torch.ones(batch_size, device=DEV)
+    q = draft_q(q_rows, drafts)
+    top_ks = torch.full((batch_size,), 50, dtype=torch.int32, device=DEV)
+    top_ps = torch.full((batch_size,), 0.9, device=DEV)
+    scratch = ratio_verify_scratch(batch_size, num_spec_steps, REAL_VOCAB, DEV, (8,))
+    shared = verify_batch(drafts, num_spec_steps, logits, temps, scratch=scratch)
+
+    def verified(args, num_padded_tokens):
+        return verify(
+            **args,
+            q=q,
+            step=13,
+            top_ks=top_ks,
+            top_ps=top_ps,
+            num_vocab_shards=8,
+            num_padded_tokens=num_padded_tokens,
+        )
+
+    # Each of the filtered form's two sync sets recorded, then checked.
+    for _ in range(4):
+        verified(shared, 3)
+    assert len(scratch.plans) == 2
+    assert all(plan.checked for plan in scratch.plans.values())
+    fresh = verified(verify_batch(drafts, num_spec_steps, logits, temps), 40)
+    for _ in range(2):
+        fired = verified(shared, 40)
+        assert torch.equal(fired[0], fresh[0]) and torch.equal(fired[1], fresh[1])
+    assert len(scratch.plans) == 2
 
 
 def test_the_block_rules_resample_past_a_wave_of_slots_weighs_p_by_w_tau():
@@ -1382,12 +1542,14 @@ def _queued_slots(set_words, queue, num_slots):
 def _renorm_bits(monkeypatch, case, num_helper_ctas=None, fill=0):
     """The verify of ``case``, its chain launch's helper count forced to
     ``num_helper_ctas`` (None: the launch's own, `chain_grid`), every work
-    region but the sync sets filled with the 32-bit word ``fill`` first:
-    each slot's `RenormedProbs` and floor_bin / n_above / mass_above, a
-    [batch_size, slots_per_req, ...] tensor each, whether each slot was
-    queued, the chain's output token ids and each request's accepted count
-    and its draft tokens past it (``verify_outcome``'s first two rows, by
-    request), and the sync set the next launch counts in."""
+    region but the sync sets and the unfinished slots filled with the 32-bit
+    word ``fill`` first, the coarse units' claims (which no launch zeroes)
+    included: each slot's `RenormedProbs` and floor_bin / n_above /
+    mass_above, a (batch_size, slots_per_req, ...) tensor each, whether each
+    slot was queued, the chain's output token ids and each request's
+    accepted count and its draft tokens past it (``verify_outcome``'s first
+    two rows, by request), and the sync set the next launch counts in. Every
+    request's count of unfinished slots is back at zero past the launch."""
     chain = ratio_verify_module.chain_speculative_sampling_from_renorm
 
     def forced(*a, **kw):
@@ -1399,14 +1561,15 @@ def _renorm_bits(monkeypatch, case, num_helper_ctas=None, fill=0):
     args, q, batch_size = case
     scratch = args["ratio_scratch"]
     work = scratch.work
-    for t in (*work.stats, *work.renorm, *work.floor):
+    for t in (*work.stats, *work.renorm, *work.floor, work.sync.coarse_claims):
         t.view(torch.int32).fill_(fill)
     out, verify_outcome = verify(**args, q=q, step=5, top_ps=0.95)
     monkeypatch.undo()
     torch.cuda.synchronize()
+    assert not work.sync.num_unfinished_slots.any()
     # The set the next launch takes; the launch counted in the other. The
     # case's scratch is its own, so taking it here moves no other launch.
-    next_set = scratch.parity.take()
+    next_set = scratch.filtered_launches.take().sync_set
 
     def by_request(t):
         return t.view(batch_size, -1, *t.shape[1:]).clone()
@@ -1453,8 +1616,8 @@ def _floor_case(order, dtype, num_spec_steps=5, vocab_size=8 * 4096):
         bonus=logits[:, num_spec_steps],
         dtype=dtype,
     )
-    # Each request on its own noise lane wherever ``order`` puts it.
-    args["noise_stream_ids"] = order.to(torch.int32)
+    # Each request on its own noise stream wherever ``order`` puts it.
+    args["noise_stream_ids"] = order.to(torch.int64)
     return args, draft_q(q_rows.reshape(-1, vocab_size), drafts), batch_size
 
 
@@ -1469,20 +1632,19 @@ def _floor_case(order, dtype, num_spec_steps=5, vocab_size=8 * 4096):
 def test_a_pending_slots_floor_does_not_depend_on_its_helper_or_queue_position(
     monkeypatch, dtype, num_helper_ctas
 ):
-    """The pending slots' floors are counted by the chain launch's helper
-    CTAs (`pending_floor_helper_ctas`), the one completing a slot's fine
-    count finishing it while its request CTA waits: whichever helper takes a
-    unit, however many helpers there are and in whatever order the slots
-    queue (here, the requests reversed), each slot's renormed p and floor
-    are the same bits, the same slots are queued, the chain's outputs are
-    the same, and the launch leaves the next launch's sync set zero; bf16
-    and fp16 logits. The work regions hold words no launch writes
-    (`_POISONS`) before it: a word read before it is written shows as a
-    difference."""
+    """The pending slots' floors are counted by the chain launch's CTAs
+    (`pending_floor_helper_ctas`), the one completing a slot's fine count
+    finishing it, and whichever CTA closes a request's last pending slot
+    running its chain: whichever CTA counts a unit, however many helpers
+    there are and in whatever order the slots queue (here, the
+    requests reversed), each slot's renormed p and floor are the same bits,
+    the same slots are queued, the chain's outputs are the same, and the
+    launch leaves the next launch's sync set zero; bf16 and fp16 logits. The
+    work regions hold words no launch writes (`_POISONS`) before it: a word
+    read before it is written shows as a difference."""
     order = torch.arange(6, device=DEV)
     want, _ = _renorm_bits(monkeypatch, _floor_case(order, dtype), num_helper_ctas=1)
-    queued = want["queued"]
-    assert queued.sum() > 1
+    assert want["queued"].sum() > 1
     for reverse in (False, True):
         perm = order.flip(0) if reverse else order
         for fill in _POISONS:
@@ -1490,23 +1652,61 @@ def test_a_pending_slots_floor_does_not_depend_on_its_helper_or_queue_position(
                 monkeypatch, _floor_case(perm, dtype), num_helper_ctas, fill
             )
             assert not sync.any()
-            for name, t in want.items():
-                t = t[perm]
-                g = got[name]
-                if name.startswith("floor."):
-                    t, g = t[queued[perm]], g[queued[perm]]
-                elif name in _DRAFT_SLOTS_ONLY:
-                    t, g = t[:, :-1], g[:, :-1]
-                assert torch.equal(g.view(torch.uint8), t.view(torch.uint8)), name
+            _assert_same_renorm_bits(got, want, perm)
+
+
+def test_helpers_past_the_ctas_the_device_holds_end_with_one_helpers_bits(
+    monkeypatch,
+):
+    """A chain launch of more helper CTAs than the device holds at once, over
+    more floor units than it holds: a helper's own units that it has not
+    yet claimed are claimed and counted by the CTAs whose fine units wait
+    on them, so no CTA waits on one that may not be running
+    (`pending_floor_helper_ctas`), and the launch ends, with the bits of a
+    launch of one helper."""
+    places = compute_units(torch.cuda.current_device()) * HELPER_OCCUPANCY
+    order = torch.arange(32, device=DEV)
+    vocab_size = 32 * TILE
+    want, _ = _renorm_bits(
+        monkeypatch,
+        _floor_case(order, torch.bfloat16, vocab_size=vocab_size),
+        num_helper_ctas=1,
+    )
+    # A tile a unit: a phase of more units than the device holds CTAs.
+    assert int(want["queued"].sum()) * (vocab_size // TILE) > places
+    got, sync = _renorm_bits(
+        monkeypatch,
+        _floor_case(order, torch.bfloat16, vocab_size=vocab_size),
+        num_helper_ctas=2 * places + 7,
+    )
+    assert not sync.any()
+    _assert_same_renorm_bits(got, want, order)
+
+
+def _assert_same_renorm_bits(got, want, perm):
+    """``got`` (`_renorm_bits`) is ``want``'s requests in the order ``perm``,
+    bit for bit: the floor fields at the slots ``want`` queued, the
+    `_DRAFT_SLOTS_ONLY` fields at the draft slots, the rest whole."""
+    queued = want["queued"][perm]
+    for name, t in want.items():
+        t = t[perm]
+        g = got[name]
+        if name.startswith("floor."):
+            t, g = t[queued], g[queued]
+        elif name in _DRAFT_SLOTS_ONLY:
+            t, g = t[:, :-1], g[:, :-1]
+        assert torch.equal(g.view(torch.uint8), t.view(torch.uint8)), name
 
 
 def _strided_batch(batch_size, num_spec_steps, vocab_size):
     """``batch_size`` requests of ``num_spec_steps`` drafts whose neighbours a request
     CTA's stride apart differ in every way its LDS carries from one request
-    to the next: a flat bonus row (a pending slot: the CTA waits, reads its
-    slots again and restages its masses) on two requests in three, a flat
-    draft row besides on one in seven, and greedy, cool and plain
-    temperatures in turn. ``(logits, temperatures, q_rows, drafts)``."""
+    to the next: a flat bonus row (a pending slot: the request verified by
+    whichever CTA closes its last pending slot, the request CTA reading its
+    slots again and restaging its masses where it is that CTA) on two
+    requests in three, a flat draft row besides on one in seven, and
+    greedy, cool and plain temperatures in turn.
+    ``(logits, temperatures, q_rows, drafts)``."""
     torch.manual_seed(131)
     r = torch.arange(batch_size, device=DEV)
     logits = torch.randn(batch_size, num_spec_steps + 1, vocab_size, device=DEV) * 2.5
@@ -1541,7 +1741,7 @@ def _verify_requests(logits, temperatures, q_rows, drafts, at):
         temperatures[at],
         bonus=logits[at, num_spec_steps],
     )
-    noise = torch.arange(at.start, at.stop, dtype=torch.int32, device=DEV)
+    noise = torch.arange(at.start, at.stop, dtype=torch.int64, device=DEV)
     out, outcome = verify(
         q=draft_q(q_rows[at].reshape(-1, vocab_size), d),
         step=3,
@@ -1554,10 +1754,11 @@ def _verify_requests(logits, temperatures, q_rows, drafts, at):
 def test_a_batch_past_the_resident_ctas_verifies_each_request_as_alone():
     """A batch of more requests than the device holds CTAs: the chain
     launch's request CTAs each take the requests a stride apart
-    (`layout.chain_grid`), every CTA of it resident, so no request CTA waits
-    on a helper that cannot run. Each request's tokens and accepted count
-    are the bits of its verify in a batch that fits (a request a CTA), the
-    neighbours one CTA serves alike in nothing (`_strided_batch`)."""
+    (`layout.chain_grid`), a request with a pending slot verified by
+    whichever CTA closes its last pending slot. Each request's tokens and
+    accepted count are the bits of its verify in a batch that fits (a
+    request a CTA), the neighbours one CTA serves alike in nothing
+    (`_strided_batch`)."""
     places = compute_units(torch.cuda.current_device()) * HELPER_OCCUPANCY
     batch_size = 2 * places + 37
     num_spec_steps = 3

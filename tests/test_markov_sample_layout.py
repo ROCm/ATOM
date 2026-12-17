@@ -13,6 +13,7 @@ import pytest
 
 from atom.model_ops.spec_sampling.draft.sample_peer_buffer import (
     CACHE_LINE_BYTES,
+    CLAIM_BYTES,
     PAIR_BYTES,
     Q_ROW_WORDS,
     candidate_row_words,
@@ -37,6 +38,7 @@ def test_the_regions_are_disjoint_whole_cache_lines(
     regions = [
         (0, num_owned * tp_size * PAIR_BYTES),
         (layout.q_row_flags_offset, max_num_tokens * PAIR_BYTES),
+        (layout.claims_offset, (max_num_tokens + num_owned) * CLAIM_BYTES),
         (
             layout.candidates_offset,
             num_owned * tp_size * candidate_row_words(num_rank_blocks) * 4,

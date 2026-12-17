@@ -4,22 +4,22 @@
 """What keys a ratio verify launch (`ratio_verify`): the symbol its build
 compiles under, and the arguments its step sets.
 
-The kernel symbols, apart from the kernels so a host without the GPU
-compiler reaches them: every parameter a build compiles in is in its symbol
-(`build_key.kernel_symbol`), a value a step passes at run time is not. A
-field means one parameter across them: ``slots_per_req``, ``num_tiles`` /
-``num_vocab_shards`` / ``vocab_shard_size`` a token's (`LogitShards`),
-``logit_format`` the logits' element format (`LogitFormat`), ``filtered`` /
-``has_per_req_top_k`` / ``has_per_req_top_p``, ``num_q_candidates`` the q
-store's, ``index_entry_words`` the words of an input id, ``slices_per_tile``
-the waves a tile of the tile statistics, ``block_verification`` the chain's
+The kernel symbols, the three kernels' in one place: every parameter a
+build compiles in is in its symbol (`build_key.kernel_symbol`), a value a
+step passes at run time is not. A field means one parameter across them:
+``slots_per_req``, ``num_tiles`` / ``num_vocab_shards`` /
+``vocab_shard_size`` a token's (`LogitShards`), ``logit_format`` the logits'
+element format (`LogitFormat`), ``filtered`` / ``has_per_req_top_k`` /
+``has_per_req_top_p``, ``num_q_candidates`` the q store's,
+``index_entry_words`` the words of an input id, ``slices_per_tile`` the
+waves a tile of the tile statistics, ``block_verification`` the chain's
 block rule.
 
 The step arguments: each launch's `launch_replay.StepArg` names one, and
 `ratio_verify` resolves every one of them once a step (`StepValues`: a
 tensor's address, 0 for an absent one; the logits' vocab shard stride; a
-filter's value; the Philox step), so no kernel's host entry takes a tensor
-for its address alone."""
+filter's value; the Philox step; a filtered launch's tag), so no kernel's
+host entry takes a tensor for its address alone."""
 
 from collections.abc import Mapping
 from enum import StrEnum
@@ -94,7 +94,7 @@ def chain_speculative_sampling_symbol(
     num_index_entry_words: int,
 ) -> str:
     """`chain_speculative_sampling_from_renorm`'s build; filtered, its
-    helpers' floor counts and finish (``filtered`` ..
+    floor units' counts and finish (``filtered`` ..
     ``num_index_entry_words`` the renorm's, `renorm_symbol`; 0
     unfiltered)."""
     return kernel_symbol(
@@ -132,6 +132,7 @@ class VerifyArg(StrEnum):
     Q_ROW_BASE = "q_row_base"
     NOISE_STREAM_IDS = "noise_stream_ids"
     STEP = "step"
+    LAUNCH_TAG = "launch_tag"
 
 
 #: A step's value of every `VerifyArg`.

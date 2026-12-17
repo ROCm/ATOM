@@ -1,7 +1,22 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""A batch's top-k / top-p as the ratio verify's kernels read them.
+"""A batch's top-k / top-p: the one source of the host's rules over them and
+of the predicates the lossless sampling FlyDSL kernels call on them.
+
+On the host, `request_filters` is how a batch hands its filters to the
+kernels (`ratio_verify`), and `top_k_enabled` / `top_p_enabled` say which of
+its bounds are on (`softmax_tile_stats_from_logits.active_bound_count`, in a
+plan's key). In the kernels, `sampling_request.request_filter` reads a
+request's bounds by `top_k_enabled` / `top_p_enabled`. The tile statistics
+(`softmax_tile_stats_from_logits`) write a token's window counts where
+`writes_window_counts` holds, and the renorm
+(`top_k_top_p_renorm_from_tile_stats`) reads them, finding its floor, where
+`reads_window_counts` does, which holds only where `writes_window_counts`
+does. A token's window counts are its slot's rows of `TileStats.counts`, a
+row a tile: the tile's count of each logit key within `WINDOW` below its max.
+These are plain operators over plain values, so the CPU suite checks them
+(`tests/test_sampling_filter_rules.py`).
 
 The ratio verify serves a filtered request `Sampler`'s p_f. aiter's rule: id t
 survives iff fewer than top_k ids score strictly above it and their p sums to
@@ -27,15 +42,17 @@ from typing import NamedTuple
 
 import torch
 
+from atom.sampling_params import SAMPLER_EPS
+
 #: The bound an off top-k reads as: none.
 TOP_K_DISABLED = 2**31 - 1
 
 
 def top_k_enabled(top_k):
     """Does ``top_k`` bound? 0 and below are off, as `SamplingParams` has
-    them. With `top_p_enabled` and `any_filter_enabled` the one reading of a
-    request's filters: plain operators, so the host and every FlyDSL kernel
-    (`sampling_request`) call these same functions."""
+    them. The sampled draft's kernels call it and `top_p_enabled` on a
+    token's own row too (`q_sample_device`: `token_cap`,
+    `weigh_cut_store_and_sample`)."""
     return top_k > 0
 
 
@@ -49,6 +66,30 @@ def any_filter_enabled(top_k, top_p, vocab_size):
     `TOP_K_DISABLED`, an off top-p inf): a top-k below the vocab or a top-p
     below 1."""
     return (top_k < vocab_size) | top_p_enabled(top_p)
+
+
+def writes_window_counts(temperature, top_k, top_p, vocab_size):
+    """Does the tile statistics write a token's window counts
+    (`softmax_tile_stats_from_logits`)? Over its request's ``temperature``
+    and bounds as read (`sampling_request.request_filter`): a sampled token
+    whose request filters; a greedy one is exact match."""
+    return (temperature > SAMPLER_EPS) & any_filter_enabled(top_k, top_p, vocab_size)
+
+
+def reads_window_counts(temperature, is_sound, top_k, top_p, vocab_size):
+    """Does the renorm read a token's window counts
+    (`top_k_top_p_renorm_from_tile_stats`: its floor from them)? A sampled
+    token of a sound softmax (``is_sound``: a finite max and Z, no NaN read)
+    whose request filters. Kept apart from `writes_window_counts`, which
+    must hold wherever this does: the renorm reads only counts the
+    statistics wrote. A pending token (its floor below them) is one of
+    these; its finish reads what the floor units store over them
+    (`floor_bin_counts.store_fine_counts`)."""
+    return (
+        (temperature > SAMPLER_EPS)
+        & is_sound
+        & any_filter_enabled(top_k, top_p, vocab_size)
+    )
 
 
 class RequestFilters(NamedTuple):
@@ -70,7 +111,7 @@ def request_filters(
 ) -> RequestFilters:
     """How a batch filters. ``top_ks``/``top_ps`` are what `Sampler` is
     given: None (no filters), one value for the batch, or one per
-    request, a top-k of -1 meaning none."""
+    request, a top-k of 0 or below meaning none (`top_k_enabled`)."""
     has_per_req_top_k = isinstance(top_ks, torch.Tensor)
     has_per_req_top_p = isinstance(top_ps, torch.Tensor)
     for name, per_req_values in (("top_ks", top_ks), ("top_ps", top_ps)):

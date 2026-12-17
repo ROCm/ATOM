@@ -232,6 +232,13 @@ def test_the_scratch_holds_a_floor_queue_part_a_lane_of_the_targets_wave(
     # A part's count a 128-byte line, two sync sets.
     assert work.sync.words.shape == (2, parts * 32)
     assert work.sync.words.dtype == torch.int32
+    # A request's unfinished slots a word: room for a verify of one slot a
+    # request.
+    assert work.sync.num_unfinished_slots.shape == (num_slots,)
+    assert work.sync.num_unfinished_slots.dtype == torch.int32
+    # A coarse unit's claim a 64-bit tag: room for a unit a tile.
+    assert work.sync.coarse_claims.shape == (num_slots * tiles,)
+    assert work.sync.coarse_claims.dtype == torch.int64
 
 
 def test_a_wave32_target_holds_its_tiles_in_groups_of_32_eight_waves_a_cta():

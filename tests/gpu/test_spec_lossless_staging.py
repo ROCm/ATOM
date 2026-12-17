@@ -52,6 +52,9 @@ class FakeDraftModel:
         )
         self.draft_sampling = None
 
+    def lossless_sample_shard(self):
+        return None
+
 
 def proposer(
     monkeypatch,
@@ -76,7 +79,6 @@ def proposer(
     prop.config = SimpleNamespace(
         max_num_seqs=MAX_BS,
         pipeline_parallel_size=pp,
-        tensor_parallel_size=1,
         **{
             "torch_dtype": torch.bfloat16,
             "kv_transfer_config": {},
@@ -94,7 +96,7 @@ def proposer(
     prop.model = FakeDraftModel() if model is None else model
     prop.lossless = dspark_lossless.DSparkLossless.arm(prop)
     if bind and prop.lossless is not None:
-        prop.lossless.bind_target(target_vars(), prop.model)
+        prop.lossless.bind_target(target_vars(), prop)
     return prop
 
 
@@ -131,7 +133,6 @@ def batch(
     top_ps=None,
     dummy=False,
     final_chunk=None,
-    siblings=None,
 ):
     n = len(req_ids)
     temps = np.ones(n, np.float32) if temperatures is None else temperatures
@@ -140,7 +141,6 @@ def batch(
         temperatures=np.asarray(temps, np.float32),
         top_ks=np.asarray([-1] * n if top_ks is None else top_ks, np.int32),
         top_ps=np.asarray([1.0] * n if top_ps is None else top_ps, np.float32),
-        sibling_indices=np.asarray([0] * n if siblings is None else siblings, np.int32),
         is_dummy_run=dummy,
         is_final_chunk=final_chunk,
     )
@@ -187,7 +187,7 @@ def test_the_draft_reads_the_targets_own_temperatures_and_filters(monkeypatch):
     prop = proposer(monkeypatch, bind=False)
     assert prop.model.draft_sampling is None
     forward_vars = target_vars()
-    prop.lossless.bind_target(forward_vars, prop.model)
+    prop.lossless.bind_target(forward_vars, prop)
     sampling = prop.model.draft_sampling
     assert sampling.temperatures is forward_vars["temperatures"].gpu
     assert sampling.top_k is forward_vars["top_ks"].gpu
@@ -322,11 +322,16 @@ def test_a_sampler_without_aiters_filters_keeps_the_greedy_pair(monkeypatch):
     assert prop.lossless is None and prop.model.draft_sampling is None
 
 
-def test_the_ops_scratch_is_allocated_once_when_armed(monkeypatch):
-    """Next to the q store, before the KV cache is sized: the profiling run
-    sees it and no step allocates."""
-    prop = proposer(monkeypatch)
-    assert sum(t.nbytes for t in prop.lossless.draft_work) > 0
+def test_the_ops_scratch_is_allocated_once_when_bound(monkeypatch):
+    """When the loaded draft binds, before the KV cache is sized: the
+    profiling run sees it and no step allocates. A whole-vocab draft's work
+    is this rank's own (`dspark_markov_sample`'s, one peer base)."""
+    prop = proposer(monkeypatch, bind=False)
+    assert prop.model.draft_sampling is None
+    prop.lossless.bind_target(target_vars(), prop)
+    work = prop.model.draft_sampling.work
+    assert sum(t.nbytes for t in work) > 0
+    assert work.sample_peer_bases.numel() == 1
 
 
 @pytest.mark.parametrize("vocab_shard_counts", [(1,), (1, 8)])
@@ -413,10 +418,10 @@ def test_what_the_verify_does_not_take_keeps_the_greedy_pair(
 
 
 @pytest.mark.parametrize("arch", IMPLEMENTED_ARCHS)
-def test_every_implemented_target_arms(monkeypatch, arch):
-    """Each target the kernels are written for arms
-    (`targets.IMPLEMENTED_ARCHS`): their instructions are picked per target
-    as they trace, not refused here."""
+def test_arming_accepts_every_implemented_target(monkeypatch, arch):
+    """Arming refuses no target the kernels are written for
+    (`targets.IMPLEMENTED_ARCHS`); that each of their builds compiles there
+    is tests/compile_only/test_spec_sampling_builds_on_every_target.py's."""
     prop = proposer(monkeypatch, lossless=False)
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
     monkeypatch.setattr(dspark_lossless, "get_gfx_runtime", lambda: arch)
@@ -448,7 +453,7 @@ def test_every_flavors_propose_claims_its_staging(monkeypatch):
         MonoDSparkProposer, "_propose", lambda self, *args: drafted.append(args)
     )
     args = tuple(range(6))
-    stage(mono, batch(["a"]))
+    stage(mono, batch([1]))
     mono.propose(*args)
     assert drafted == [args]
     # A second propose without a staging of its own never reaches the flavor.
@@ -462,7 +467,7 @@ def test_a_draft_graph_warmup_writes_through_no_row_base(monkeypatch):
     through propose; whatever bases the last served step staged must not
     reach it, or the synthetic batch overwrites live requests' q."""
     prop = proposer(monkeypatch)
-    stage(prop, batch(["a", "b", "c"]))
+    stage(prop, batch([1, 2, 3]))
     assert any(base >= 0 for base in dest(prop)[:3])
     seen = {}
 
@@ -474,7 +479,7 @@ def test_a_draft_graph_warmup_writes_through_no_row_base(monkeypatch):
     prop.warmup_draft_graphs(None)
     assert seen["np"] == [-1] * MAX_BS and seen["gpu"] == [-1] * MAX_BS
     # The slot map is untouched: those requests still own their q rows.
-    assert {"a", "b", "c"} <= set(prop.lossless.staging.slots._slot_of)
+    assert {1, 2, 3} <= set(prop.lossless.staging.slots._slot_of)
 
 
 def test_the_v4_mono_draft_graph_warmup_writes_through_no_row_base(monkeypatch):
@@ -483,7 +488,7 @@ def test_the_v4_mono_draft_graph_warmup_writes_through_no_row_base(monkeypatch):
     from atom.models.deepseek_v4.mono.proposer import MonoDSparkProposer
 
     prop = proposer(monkeypatch)
-    stage(prop, batch(["a", "b", "c"]))
+    stage(prop, batch([1, 2, 3]))
     assert any(base >= 0 for base in dest(prop)[:3])
     mono = MonoDSparkProposer.__new__(MonoDSparkProposer)
     mono._fused_meta = False  # the generic block metadata path
@@ -509,8 +514,8 @@ def test_the_v4_mono_draft_graph_warmup_writes_through_no_row_base(monkeypatch):
 
 def test_the_verify_reads_the_store_and_each_requests_first_q_row(monkeypatch):
     prop = proposer(monkeypatch)
-    stage(prop, batch(["a", "b"]))
-    stage(prop, batch(["b", "a"]))
+    stage(prop, batch([1, 2]))
+    stage(prop, batch([2, 1]))
     temps, top_ks, top_ps = torch.ones(2), 5, torch.tensor([0.9, 0.7])
     sampling = VerifySampling(temps, top_ks, top_ps, False, False, False)
     ratio = prop.lossless.verify_inputs(2, sampling)
@@ -525,27 +530,15 @@ def test_the_verify_reads_the_store_and_each_requests_first_q_row(monkeypatch):
     # The batch's own sampling inputs, as `postprocess` took them.
     assert ratio.temperatures is temps
     assert ratio.top_ks is top_ks and ratio.top_ps is top_ps
-    # Every request's noise lane as staged: none here is a fan-out sibling.
-    lanes = prop.metadata_buffers["draft_verify_noise_stream_ids"]
-    assert ratio.noise_stream_ids.data_ptr() == lanes.gpu.data_ptr()
-    assert lanes.np[:2].tolist() == [0, 0]
+    # Every request's noise stream id as staged, its request id, read where
+    # the H2D lands it (`tests/test_dspark_lossless.py` stages a real batch).
+    noise_stream_ids = prop.metadata_buffers["draft_verify_noise_stream_ids"]
+    assert ratio.noise_stream_ids.data_ptr() == noise_stream_ids.gpu.data_ptr()
+    assert ratio.noise_stream_ids.dtype == torch.int64
+    assert noise_stream_ids.np[:2].tolist() == [2, 1]
     # The scratch is the rejection sampler's.
     assert ratio.scratch is None
     assert min(verify(prop)[:2]) >= 0
-
-
-def test_a_verified_step_publishes_each_requests_sibling_lane(monkeypatch):
-    """Fan-out siblings of one prompt verify on lanes apart: a step's
-    uniforms are shared by every request on a lane
-    (`chain_speculative_sampling_from_renorm`)."""
-    prop = proposer(monkeypatch)
-    counts = stage(prop, batch(["a", "b", "c"], siblings=[0, 1, 2]))
-    lanes = prop.metadata_buffers["draft_verify_noise_stream_ids"]
-    assert counts["draft_verify_noise_stream_ids"] == 3
-    assert lanes.np[:3].tolist() == [0, 1, 2]
-    # A step that verifies nothing publishes no lanes.
-    counts = stage(prop, batch(["a"], siblings=[5]), verifies=False)
-    assert counts["draft_verify_noise_stream_ids"] is None
 
 
 # ---- exclusion with relaxed MTP ----------------------------------------------

@@ -59,10 +59,10 @@ from flydsl.expr.typing import Float32, Int32, Int64, T, as_ir_value
 from atom.model_ops.spec_sampling.sampling_filter import (
     top_k_enabled,
     top_p_enabled,
+    writes_window_counts,
 )
 from atom.model_ops.spec_sampling.sampling_request import (
     exp2_scale,
-    is_filtered,
     request_filter,
 )
 from atom.model_ops.spec_sampling.verify.launch_keys import (
@@ -737,7 +737,7 @@ def _build_stats(
         temp = uniform_f32(ld_f32(temperatures, slot // slots_per_req))
         counted = False
         if const_expr(filtered):
-            counted = is_filtered(
+            counted = writes_window_counts(
                 temp,
                 *request_filter(
                     slot // slots_per_req,
@@ -900,8 +900,9 @@ def slices_per_tile(num_slots: int, num_tiles: int, resident, bound_count: int) 
     `code_objects.launcher_ctas_per_cu`). Sharing a tile over more waves
     shortens each (fewer runs), and adds CTAs, past the ones held at once a
     round more. Asked from the most down, stopping where no smaller share's
-    wave alone could beat the best, so a share is compiled only where it may
-    win. Every share gives a slot tile the same bits (`_tile_results`)."""
+    wave alone could beat the best. Every share gives a slot tile the same
+    bits (`_tile_results`), and the warmup builds them all
+    (`warmup_every_share`)."""
     best = None
     for share in reversed(SLICES_PER_TILE_CHOICES):
         if best is not None and best[0] < wave_cost(share, bound_count):
@@ -912,20 +913,40 @@ def slices_per_tile(num_slots: int, num_tiles: int, resident, bound_count: int) 
     return best[2]
 
 
-def softmax_tile_stats_from_logits(
-    layout: LogitLayout,
-    values: StepValues,
-    filters,
-    slot_tiles: TileStats,
-    num_slots: int,
-    slots_per_req: int,
-) -> None:
-    """Launch the statistics over the batch's ``num_slots`` slots
-    (``slots_per_req`` a request) into ``slot_tiles``; ``layout`` the
-    logits' and ``values`` the step's (`ratio_verify`)."""
+def stats_launcher(layout: LogitLayout, filters, slots_per_req: int, share: int):
+    """The statistics build that a launch at ``share`` slices a tile runs
+    (`slices_per_tile`), over logits laid as ``layout`` for a batch of
+    ``slots_per_req`` slots a request filtered as ``filters``
+    (`RequestFilters`): the one map of a share to its build, the launch's
+    and the warmup's (`warmup_every_share`)."""
+    return _build_stats(
+        slots_per_req,
+        filters.filtered,
+        filters.has_per_req_top_k,
+        filters.has_per_req_top_p,
+        layout.geometry,
+        share,
+        layout.fmt,
+    )
+
+
+def _resident_ctas(layout: LogitLayout, launch, plain: tuple) -> int:
+    """CTAs of ``launch``'s build the GPU holds at once, the build compiled
+    without a launch the first time it is asked
+    (`code_objects.launcher_ctas_per_cu`; ``plain`` its arguments, the
+    stream last)."""
+    return compute_units(layout.device) * launcher_ctas_per_cu(launch, plain)
+
+
+def _stats_args(
+    layout: LogitLayout, values: StepValues, slot_tiles: TileStats, num_slots: int
+) -> tuple:
+    """The statistics launch's arguments over ``num_slots`` slots into
+    ``slot_tiles``, alike at every share; ``layout`` the logits' and
+    ``values`` the step's (`ratio_verify`)."""
     geometry = layout.geometry
     arg = VerifyArg
-    args = (
+    return (
         *step_args(values, arg.LOGITS),
         layout.logits_stride,
         *step_args(
@@ -946,25 +967,54 @@ def softmax_tile_stats_from_logits(
         geometry.num_tiles,
         *step_args(values, arg.VOCAB_SHARD_STRIDE),
     )
+
+
+def softmax_tile_stats_from_logits(
+    layout: LogitLayout,
+    values: StepValues,
+    filters,
+    slot_tiles: TileStats,
+    num_slots: int,
+    slots_per_req: int,
+) -> None:
+    """Launch the statistics over the batch's ``num_slots`` slots
+    (``slots_per_req`` a request) into ``slot_tiles``, at the share its width
+    and bounds pick (`slices_per_tile`); ``layout`` the logits' and
+    ``values`` the step's (`ratio_verify`)."""
+    args = _stats_args(layout, values, slot_tiles, num_slots)
     stream = torch.cuda.current_stream()
     plain = (*launch_replay.plain_values(args), stream)
-    num_compute_units = compute_units(layout.device)
-
-    def build(share: int):
-        return _build_stats(
-            slots_per_req,
-            filters.filtered,
-            filters.has_per_req_top_k,
-            filters.has_per_req_top_p,
-            geometry,
-            share,
-            layout.fmt,
-        )
 
     def resident(share: int) -> int:
-        return num_compute_units * launcher_ctas_per_cu(build(share), plain)
+        launch = stats_launcher(layout, filters, slots_per_req, share)
+        return _resident_ctas(layout, launch, plain)
 
     share = slices_per_tile(
-        num_slots, geometry.num_tiles, resident, active_bound_count(filters)
+        num_slots, layout.geometry.num_tiles, resident, active_bound_count(filters)
     )
-    launch_replay.launch(build(share), *args, stream)
+    launch_replay.launch(
+        stats_launcher(layout, filters, slots_per_req, share), *args, stream
+    )
+
+
+def warmup_every_share(
+    layout: LogitLayout,
+    values: StepValues,
+    filters,
+    slot_tiles: TileStats,
+    num_slots: int,
+    slots_per_req: int,
+) -> None:
+    """The statistics launched once at every share of
+    `SLICES_PER_TILE_CHOICES` (`softmax_tile_stats_from_logits`' arguments),
+    each build's occupancy taken first as `slices_per_tile` asks it: the
+    build a serving batch's width and bounds pick is then compiled and
+    launched already, whichever it is. Every share leaves the same
+    statistics (`_tile_results`)."""
+    args = _stats_args(layout, values, slot_tiles, num_slots)
+    stream = torch.cuda.current_stream()
+    plain = (*launch_replay.plain_values(args), stream)
+    for share in SLICES_PER_TILE_CHOICES:
+        launch = stats_launcher(layout, filters, slots_per_req, share)
+        _resident_ctas(layout, launch, plain)
+        launch_replay.launch(launch, *args, stream)

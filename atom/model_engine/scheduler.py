@@ -460,13 +460,6 @@ class ScheduledBatch:
             [getattr(seq, "needs_independent_noise", False) for seq in seqs.values()],
             dtype=bool,
         )
-        # Each row's index among its fan-out siblings (0 without any): what
-        # keeps a sibling's noise apart from the others' where a sampler
-        # shares one stream across rows.
-        self.sibling_indices = np.asarray(
-            [getattr(seq, "sibling_index", 0) for seq in seqs.values()],
-            dtype=np.int32,
-        )
         # The channel the batch's requests must still open, when any row has
         # one left to open (a request whose channel is open is
         # `UNCONSTRAINED`), and then each row's committed state towards it.
@@ -709,7 +702,6 @@ class ScheduledBatch:
             "top_ks",
             "top_ps",
             "needs_independent_noise",
-            "sibling_indices",
             "required_channel_states",
             "is_first_decode_without_local_prefill",
             "num_cached_tokens",

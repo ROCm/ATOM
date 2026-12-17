@@ -115,7 +115,7 @@ class VerifySampling(NamedTuple):
 
     #: [batch_size] fp32, clamped to `SAMPLER_EPS`.
     temperatures: torch.Tensor
-    #: Each request's top-k (-1: off) and top-p (1.0: off), a uniform one a
+    #: Each request's top-k (<= 0: off) and top-p (1.0: off), a uniform one a
     #: scalar, None where no request filters.
     top_ks: int | torch.Tensor | None
     top_ps: float | torch.Tensor | None
@@ -162,10 +162,12 @@ class RejectionSampler(nn.Module):
         (`embed_head.lm_head_vocab_shard_counts`):
         allocate its scratch before the KV cache is sized, so the budget and
         the profiling run see it and no verify allocates, and compile every
-        variant for ``logits_dtype`` at the store's ``num_q_candidates``
-        (`warmup_ratio_verify`). ``block``: the verifies will take the block
-        rule (`RatioVerifyInputs.block`). No warmup or capture forward
-        verifies, so without this the first sampled verify would compile.
+        build a verify of ``logits_dtype`` at the store's ``num_q_candidates``
+        can launch (`warmup_ratio_verify`: each filter variant and vocab
+        shard count, the statistics at every share). ``block``: the verifies
+        will take the block rule (`RatioVerifyInputs.block`). No warmup or
+        capture forward verifies, so without this the first sampled verify
+        would compile.
         Only a drafter whose logits and vocab the verify takes arms
         (`lossless_unsupported_reason`)."""
         self._ratio_scratch = ratio_verify_scratch(

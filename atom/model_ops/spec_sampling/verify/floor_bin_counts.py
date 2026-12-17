@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """The binned counts of a pending slot's floor: the device functions the
-chain launch's helper CTAs run (`renorm.pending_floor_helper_ctas`), the
+chain launch's floor units run (`renorm.pending_floor_helper_ctas`), the
 fixed-point mass they count in, and the slot's hand-off regions
 (`FloorWork`).
 
@@ -34,7 +34,7 @@ the bin and finishes the slot from its record (`layout.PendingRecord`).
 A count's CTA spreads its LDS bins over `NUM_HIST_COPIES` copies, a lane its copy: a
 flat token's ids crowd a few bins, and lanes adding to one LDS word wait on
 each other. Every sum across a tile's threads or the tiles is of integers,
-or in one fixed order: any helper, any arrival order, the same bits.
+or in one fixed order: any CTA, any arrival order, the same bits.
 
 A probability mass is counted in integer fixed point, a token's
 `layout.mass_frac_bits` fraction bits in an Int64 (`mass_unit`): the unit
@@ -56,7 +56,7 @@ from flydsl.expr.typing import Float32, Int32, Int64
 from atom.model_ops.spec_sampling.hand_off import WITHIN_LAUNCH
 from atom.model_ops.spec_sampling.sampling_request import (
     filter_bounds,
-    request_filter,
+    request_filter_from_words,
     survives,
 )
 from atom.model_ops.spec_sampling.verify.layout import (
@@ -152,7 +152,7 @@ _HIST_COPY_STRIDE = BINS + 1  # a copy's bins, then its junk word
 #: Int64 words, each a run's ids and their mass packed (`coarse_bins`), or
 #: a fine tile's ids (Int32).
 HIST_WORDS = NUM_HIST_COPIES * _HIST_COPY_STRIDE
-#: The most tiles a run (a helper's unit) adds to its bins between two
+#: The most tiles a run (a floor unit) adds to its bins between two
 #: zeroings.
 MAX_RUN_TILES = 8
 # A coarse word's low bits its ids, the bits above them their mass: a
@@ -187,11 +187,11 @@ class FloorWork(NamedTuple):
     """A pending slot's hand-off, a slot each (the renorm writes its record
     and zeroes the coarse bins, the fine count writes floor_bin / n_above /
     mass_above; queue and done are the renorm launch's, `pending_floor_queue`;
-    coarse_done is the helpers', `renorm.pending_floor_helper_ctas`, which
+    coarse_done is the floor units', `renorm.pending_floor_helper_ctas`, which
     raise done too). The slot's max is the renorm's own output
     (`RenormedProbs.row_max`); the coarse count takes its exp2 scale from
-    its request (`sampling_request.request_exp2_scale`), the finish from
-    its record."""
+    its request's temperature (`sampling_request.exp2_scale`), the finish
+    from its record."""
 
     #: [num_slots, `layout.pending_record_words`] int32: the slot's record
     #: (`layout.PendingRecord`).
@@ -204,7 +204,9 @@ class FloorWork(NamedTuple):
     #: [queue_words(num_slots, wave_size)] int32: the pending slots, by part
     queue: torch.Tensor
     coarse_done: torch.Tensor  # [num_slots] int32: tiles coarse counted
-    done: torch.Tensor  # [num_slots] int32: tiles fine counted, then the finish
+    #: [num_slots] int32: `pending_floor_queue.RENORMED` where the renorm
+    #: finished the slot, else its tiles fine counted
+    done: torch.Tensor
 
 
 def floor_work(num_slots: int, num_q_candidates: int, wave_size: int) -> FloorWork:
@@ -263,11 +265,10 @@ def zero_hist(hist, tid, zero):
 
 
 @traced
-def slot_bounds(req_idx, filters: FilterArgs, has_per_req_top_k, has_per_req_top_p):
-    """Request req_idx's ``(top_k, top_p)`` (`request_filter`), uniform."""
-    top_k, top_p = request_filter(
-        req_idx, *filters, has_per_req_top_k, has_per_req_top_p
-    )
+def slot_bounds(filter_words):
+    """A request's ``(top_k, top_p)`` from its `request_filter_words`
+    (`request_filter_from_words`), uniform."""
+    top_k, top_p = request_filter_from_words(filter_words)
     return uniform(top_k), uniform_f32(top_p)
 
 

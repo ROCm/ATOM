@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""A sequence of FlyDSL launches resolved once and fired again with a later
+"""A sequence of FlyDSL launches recorded once and fired again with a later
 step's arguments (`LaunchPlan`).
 
-A host function launches through `launch`, as through aiter's
-``_run_compiled``, each argument a step changes declared where it is
-passed: a `StepArg`, its name and value (a pointer or a scalar alike).
-Under `recording`, each launch also runs as it would and is kept: its
-compiled function (`launch_resolved`), its argument values, and the
-position of each `StepArg` by its name. `LaunchPlan.fire` then puts a later
-step's values in those positions by name and calls the functions in order,
-none of the host functions run again. Nothing is matched by value: a step
+A host function launches through `launch`, which launches through aiter's
+``_run_compiled``, each argument a step changes declared where it is passed:
+a `StepArg`, its name and value (a pointer or a scalar alike). Under
+`recording`, each launch also runs as it would and is kept: its launcher,
+its argument values, and the position of each `StepArg` by its name.
+`LaunchPlan.fire` then puts a later step's values in those positions by name
+and launches each launcher again through ``_run_compiled``, in order, none
+of the host functions run again. Nothing is matched by value: a step
 argument equal to any other argument is still only its own position.
 
 A plan holds every other argument as recorded, so whoever keys plans keys
@@ -28,24 +28,7 @@ import contextlib
 from contextvars import ContextVar
 from typing import NamedTuple
 
-from aiter.ops.flydsl import aot_launch
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-
-
-def launch_resolved(launcher, args):
-    """The function a launch of ``launcher`` with ``args`` calls, which takes
-    ``args`` itself: an AOT-bound launcher's loaded entry, else the
-    compiled function its first launch kept (aiter's ``_run_compiled``
-    keeps it on ``launcher``). ``launcher`` launched once already."""
-    if getattr(launcher, aot_launch._ATTR, None):
-        fn = aot_launch.preload_bound(launcher, args)
-        if fn is not None:
-            return fn
-        launcher = getattr(launcher, aot_launch._ATTR).launcher()
-    fn = getattr(launcher, "_cf", None)
-    if fn is None:
-        raise RuntimeError(f"launch_replay: {launcher} kept no compiled function")
-    return fn
 
 
 class StepArg(NamedTuple):
@@ -62,14 +45,14 @@ def plain_values(args) -> tuple:
 
 
 class _RecordedLaunch:
-    """A recorded launch: its function, the argument list it is called with
-    (each fire writes its step's values into it in place), and the position
-    of each step argument (``(position, name)``)."""
+    """A recorded launch: its launcher, the argument list it is launched
+    with (each fire writes its step's values into it in place), and the
+    position of each step argument (``(position, name)``)."""
 
-    __slots__ = ("args", "fn", "step_positions")
+    __slots__ = ("args", "launcher", "step_positions")
 
-    def __init__(self, fn, args: list, step_positions: tuple):
-        self.fn = fn
+    def __init__(self, launcher, args: list, step_positions: tuple):
+        self.launcher = launcher
         self.args = args
         self.step_positions = step_positions
 
@@ -98,17 +81,17 @@ class LaunchPlan:
             args = launch.args
             for at, name in launch.step_positions:
                 args[at] = step_values[name]
-            launch.fn(*args)
+            _run_compiled(launch.launcher, *args)
 
     def check(self, recorded: "LaunchPlan", step_values) -> None:
         """Raise unless ``recorded`` (the same step, recorded) launches the
-        functions, step arguments and values this plan fires with
+        launchers, step arguments and values this plan fires with
         ``step_values``."""
         if len(recorded.launches) != len(self.launches):
             raise RuntimeError("launch_replay: a plan's launches differ in count")
         for i, (mine, theirs) in enumerate(zip(self.launches, recorded.launches)):
             if (
-                mine.fn is not theirs.fn
+                mine.launcher is not theirs.launcher
                 or mine.step_positions != theirs.step_positions
                 or mine.with_step(step_values) != theirs.args
             ):
@@ -152,6 +135,4 @@ def launch(launcher, *args) -> None:
     step_positions = tuple(
         (at, a.name) for at, a in enumerate(args) if type(a) is StepArg
     )
-    rec.launches.append(
-        _RecordedLaunch(launch_resolved(launcher, plain), list(plain), step_positions)
-    )
+    rec.launches.append(_RecordedLaunch(launcher, list(plain), step_positions))

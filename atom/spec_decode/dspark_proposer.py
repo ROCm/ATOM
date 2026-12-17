@@ -154,9 +154,11 @@ class DSparkProposer(Drafter):
         )
 
     def _arm_lossless_draft(self) -> DSparkLossless | None:
-        """Allocates only; the runner binds the draft model (`bind_target`)
-        before any warmup or capture, since ``block``'s sampler branches on
-        that binding in python and whichever side is bound is recorded."""
+        """Allocates only; the runner binds the loaded draft model
+        (`bind_target`, which allocates the sampled op's work for the head
+        the draft shares) before any warmup or capture, since ``block``'s
+        sampler branches on that binding in python and whichever side is
+        bound is recorded."""
         return DSparkLossless.arm(self)
 
     def _declare_draft_graphs(self):

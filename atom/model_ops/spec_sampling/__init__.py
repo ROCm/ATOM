@@ -17,10 +17,12 @@ probability-ratio verify (`ATOM_SPEC_LOSSLESS_SAMPLING`).
 The modules share private kernels, constants and layout rules (the
 `SCRATCH_ALIGN` boundary, the Philox key words, the -1 row-base sentinel);
 callers import what they use from the modules themselves. It depends on
-the default path, not the reverse: the helpers it shares with the exact-match
-verify and the greedy draft live outside it (`verify_kernels`, `tile_argmax`,
-and the Markov ops' shared stage 1, `dspark_markov_stage1`), and no default
-kernel calls into it. `rejection_sampler` and the DSpark
-proposer import `ratio_verify` / `dspark_lossless` at module scope only to
-dispatch to them when the flag arms them.
+the default path, not the reverse: what it shares with the greedy draft, the
+Markov tables' checks (`dspark_markov_argmax.check_markov_inputs`,
+`markov_weights_unsupported`), lives outside it; none of its kernels runs the
+greedy draft's or the exact-match verify's Triton code (`dspark_markov_stage1`,
+`tile_argmax`, `verify_kernels`), and no default kernel calls into it.
+`rejection_sampler` and the DSpark proposer import `ratio_verify` /
+`dspark_lossless` at module scope only to dispatch to them when the flag arms
+them.
 """

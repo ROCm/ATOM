@@ -977,20 +977,18 @@ class DeepseekV41DSpark(DSparkDraftModel):
     def _head_and_sample_q(self, normed, hc_hidden, anchor_ids):
         """The lossless block: each x_k sampled from, and its q published to,
         the bound `draft_sampling` (`DSparkMarkovHead.sample_block`). Where the
-        greedy block keeps the LM head sharded (`_sharded_markov_sample`), so
-        does this one: the ranks exchange their blocks' heads, histograms and
-        their share of the stored entries inside the sampling's launch rather
-        than the logits, and store and sample what the whole vocab would
-        (`dspark_markov_sample_tp`)."""
+        greedy block keeps the LM head sharded, so does this one
+        (`lossless_sample_shard`): the ranks exchange their blocks' heads,
+        histograms and their share of the stored entries inside the sampling's
+        launch rather than the logits, and store and sample what the whole
+        vocab would (`dspark_markov_sample_tp`)."""
         B, T, _ = hc_hidden.shape
         head, markov = self.head, self.mtp[-1].markov_head
-        shard = None
-        if self._sharded_markov_sample():
-            base_logits = tgemm.mm(normed, head.weight).view(B, T, -1)  # [B,T,V/tp]
-            tp = get_tp_group()
-            shard = VocabShard(head.vocab_start_idx, tp.rank_in_group, tp.world_size)
-        else:
+        shard = self.lossless_sample_shard()
+        if shard is None:
             base_logits = head.get_logits(normed).view(B, T, -1)  # [B, T, V]
+        else:
+            base_logits = tgemm.mm(normed, head.weight).view(B, T, -1)  # [B,T,V/tp]
         out_ids = markov.sample_block(
             base_logits, anchor_ids, self.draft_sampling, shard
         )
@@ -1024,6 +1022,15 @@ class DeepseekV41DSpark(DSparkDraftModel):
             and head.bias is None
             and self._fused_markov()
         )
+
+    def lossless_sample_shard(self) -> VocabShard | None:
+        """This rank's slice of the LM head where the greedy block keeps the
+        head sharded (`_sharded_markov_sample`), which the lossless block then
+        samples; else None: both blocks gather the logits."""
+        if not self._sharded_markov_sample():
+            return None
+        tp = get_tp_group()
+        return VocabShard(self.head.vocab_start_idx, tp.rank_in_group, tp.world_size)
 
     def _dp_markov_sample_pad(self, normed, hc_hidden, anchor_ids) -> "int | None":
         """The GEMM row pad of the DP-vocab-sharded greedy block, or None to

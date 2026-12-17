@@ -7,11 +7,14 @@ A drafter that samples its tokens keeps, for each draft token, the top of the
 distribution q it sampled from, and the verify (`ratio_verify`) tests the
 draft token against that q. The store (`SparseQStore`), per draft token
 q_row = q_row_base[req_idx] + position:
-  ids   [q_row, :n]  vocab ids, strictly ascending (so distinct): the verify
-                     binary-searches them, and a q row out of order would
-                     lose entries there and with them the target law;
-  probs [q_row, :n]  their q, > 0 and summing to 1 in one fixed-order
-                     reduction;
+  ids   [q_row, :n]  vocab ids, strictly ascending (so distinct: each id's q
+                     and p_f counted once): the verify finds q(x) by a scan
+                     for x, which no order changes, but its residual sample
+                     takes the first entry past its target mass as the
+                     lowest id past it (`residual_inverse_cdf_sampling`),
+                     the same entry only in ascending order;
+  probs [q_row, :n]  their q, >= 0 (a kept entry's weight may round to 0)
+                     and summing to 1 in one fixed-order reduction;
   meta  [q_row]      (n, xslot): how many are stored, and the slot of the
                      token the draft emitted. Slots >= n are never read.
 q is 0 for every id not stored. The sampled DSpark draft

@@ -35,20 +35,19 @@ def _served(request_ctas, batch_size):
     ],
 )
 @pytest.mark.parametrize("slots_per_req, num_tiles", [(1, 1), (6, 2), (6, 5), (65, 9)])
-def test_a_chain_launch_of_any_batch_is_resident_at_once_and_serves_each_request_once(
+def test_a_chain_launch_of_any_batch_fits_the_device_and_serves_each_request_once(
     num_compute_units, ctas_per_cu, slots_per_req, num_tiles
 ):
-    """Every wait in the launch is on a CTA of the same launch (a request
-    CTA's on a helper's finish, a helper's on other helpers' coarse units),
-    so it ends only if every CTA holds a place at once: the request CTAs and
-    the helpers never outnumber the device's places, at any batch, from one
-    request to many times the places, whether a CU holds one CTA of the
-    build (gfx942's 64 KiB LDS) or several. Each request is served exactly
-    once, by at least one request CTA beside at least one helper; a batch
-    that fits beside the helpers' reserve (a helper a CU, at most half the
-    places) keeps a request CTA a request; the helpers take at least the
-    reserve (or every tile, if fewer), and none is added past the smallest
-    units' count (a tile each)."""
+    """No CTA of the launch waits on one that is not running, so the grid is
+    a choice for speed alone: the request CTAs and the helpers fill the
+    device's places and no more, at any batch, from one request to many
+    times the places, whether a CU holds one CTA of the build (gfx942's
+    64 KiB LDS) or several. Each request is served exactly once, by at least
+    one request CTA beside at least one helper; a batch that fits beside the
+    helpers' reserve (a helper a CU, at most half the places) keeps a
+    request CTA a request; the helpers take at least the reserve (or every
+    tile, if fewer), and none is added past the smallest units' count (a
+    tile each)."""
     places = num_compute_units * ctas_per_cu
     reserve = min(num_compute_units, places // 2)
     left = places - reserve
@@ -71,8 +70,11 @@ def test_a_chain_launch_of_any_batch_is_resident_at_once_and_serves_each_request
         assert request_ctas == min(batch_size, left)
 
 
-def test_a_device_of_one_place_has_no_place_for_both_kinds():
-    """One place cannot hold a request CTA and a helper both: such a launch
-    is refused rather than launched to wait on a CTA that cannot run."""
-    with pytest.raises(AssertionError):
-        chain_grid(1, 1, 1, 1, 1)
+@pytest.mark.parametrize("batch_size", [1, 5])
+def test_a_device_of_one_place_still_launches_both_kinds(batch_size):
+    """One place cannot hold a request CTA and a helper both, but neither
+    waits on the other running: the launch keeps one of each, the request
+    CTA taking every request."""
+    request_ctas, helpers = chain_grid(batch_size, 2 * batch_size, 3, 1, 1)
+    assert (request_ctas, helpers) == (1, 1)
+    assert _served(request_ctas, batch_size) == [1] * batch_size

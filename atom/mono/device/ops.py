@@ -363,6 +363,15 @@ def pin_v(v):
     )  # fmt: skip
 
 
+def pin_tid(tid, num_threads: int):
+    """``pin_v`` for a thread index below ``num_threads`` (a power of two),
+    masked back into that range: the opaque move hides the index's range from
+    LLVM and the mask returns it, so bounds on the index still fold and the
+    lane math built on it stays unsigned shifts and masks."""
+    assert num_threads & (num_threads - 1) == 0, num_threads
+    return pin_v(tid) & (num_threads - 1)
+
+
 def pin_s(v):
     """``pin_v`` for a wave-uniform Int32: an SGPR LLVM cannot merge with
     another copy (an empty asm tied to its input, no instruction), so the
@@ -790,18 +799,26 @@ def _additive_identity(v):
     return fx.Float64(-0.0) if isinstance(v, fx.Float64) else fx.Int32(0)
 
 
+def block_waves(waves: int | None = None, wave_size: int | None = None) -> int:
+    """The waves a block reduction (`block_excl_scans`,
+    `lane_max.block_folds`) folds over: ``waves``, or where None a mono
+    CTA's (``THREADS`` threads) of ``wave_size``-lane waves, the target's by
+    default."""
+    return THREADS // wave_of(wave_size) if waves is None else waves
+
+
 def block_excl_scan(
-    v, lane, wave, buf, waves: int = WAVES, wave_size: int | None = None
+    v, lane, wave, buf, waves: int | None = None, wave_size: int | None = None
 ):
     """(exclusive prefix of v over the CTA in thread order, CTA total); ``buf``
     needs ``waves`` words of v's type, the CTA's waves (a mono CTA's by
-    default)."""
+    default, `block_waves`)."""
     return block_excl_scans([v], lane, wave, buf, waves, wave_size)[0]
 
 
 @traced
 def block_excl_scans(
-    vs, lane, wave, buf, waves: int = WAVES, wave_size: int | None = None
+    vs, lane, wave, buf, waves: int | None = None, wave_size: int | None = None
 ):
     """`block_excl_scan` of each of ``vs`` at once (Int32 or Float64, a
     wave's prefix by `_wave_incl_prefix`; the exclusive prefix is the
@@ -811,6 +828,7 @@ def block_excl_scans(
     read the words a previous use left there, the second hands the totals
     over. ``buf`` needs ``len(vs) * waves`` words of their type."""
     wave_size = wave_of(wave_size)
+    waves = block_waves(waves, wave_size)
     incl = [_wave_incl_prefix(v, lane, wave_size) for v in vs]
     gpu.barrier()
     if lane == wave_size - 1:
@@ -1147,25 +1165,29 @@ def _read_lane(v, lane):
     )
 
 
-# a lane table's (``lane_table64``) high words from this lane on
-HALF_WAVE = 32
+def lane_table_entries(wave_size: int | None = None) -> int:
+    """The entries a lane table (``lane_table64``) of a wave of ``wave_size``
+    lanes holds, the target's wave by default: half its lanes (32 on a
+    wave64, 16 on a wave32), entry p's low word in lane p and its high word
+    in lane p + `lane_table_entries`."""
+    return wave_of(wave_size) // 2
 
 
 @dataclass(frozen=True)
 class LaneAddr:
     """A wave-uniform 64-bit address in one VGPR (``lane_table64``): entry
-    ``lane``'s low word in that lane, its high word in lane ``lane`` + 32, plus
-    byte ``offset``. ``address()`` reads it where it is used (``rsrc`` takes
-    one), so an address every stage uses holds no SGPRs between its uses, and
-    no load either. ``v_readlane`` reads any lane whatever the exec mask, so
-    an access inside a branch reads the table as well as one outside it, as
-    long as the table is not written over under a partial mask there: a VGPR
-    moved under one (an AGPR spill reloaded, a copy in a divergent block)
-    keeps only its active lanes. The build gate refuses a build addressing
-    scratch (``runtime.build_gate``), whose spill reloads are such writes;
-    where a build wrote the table over under a branch, the access reads its
-    base before the branch (``sync.Addr.read_base``: the mono LM head's
-    fans)."""
+    ``lane``'s low word in that lane, its high word in lane ``lane`` +
+    `lane_table_entries`, plus byte ``offset``. ``address()`` reads it where
+    it is used (``rsrc`` takes one), so an address every stage uses holds no
+    SGPRs between its uses, and no load either. ``v_readlane`` reads any lane
+    whatever the exec mask, so an access inside a branch reads the table as
+    well as one outside it, as long as the table is not written over under a
+    partial mask there: a VGPR moved under one (an AGPR spill reloaded, a copy
+    in a divergent block) keeps only its active lanes. The build gate refuses
+    a build addressing scratch (``runtime.build_gate``), whose spill reloads
+    are such writes; where a build wrote the table over under a branch, the
+    access reads its base before the branch (``sync.Addr.read_base``: the
+    mono LM head's fans)."""
 
     words: object
     lane: object
@@ -1176,7 +1198,7 @@ class LaneAddr:
 
     def address(self):
         lo = _read_lane(self.words, self.lane)
-        hi = _read_lane(self.words, self.lane + HALF_WAVE)
+        hi = _read_lane(self.words, self.lane + lane_table_entries())
         a = (fx.Int64(hi) << 32) | fx.Int64(fx.Uint32(lo))
         if const_expr(isinstance(self.offset, int) and self.offset == 0):
             return a
@@ -1184,15 +1206,18 @@ class LaneAddr:
 
 
 def lane_table64(table, n):
-    """Entries 0 .. n - 1 (n <= 32) of an i64 table in memory in one VGPR, one
-    load a wave at full exec (``pin_v`` keeps it there): entry p's low word in
-    lane p, its high word in lane p + 32 (``LaneAddr``)."""
-    assert n <= HALF_WAVE, f"{n} entries: a lane table holds {HALF_WAVE}"
-    lane = fx.Int32(fx.thread_idx.x) % 64
-    entry = fx.min(lane % HALF_WAVE, n - 1)
+    """Entries 0 .. n - 1 (n <= `lane_table_entries`) of an i64 table in
+    memory in one VGPR of the target's wave, one load a wave at full exec
+    (``pin_v`` keeps it there): entry p's low word in lane p, its high word in
+    lane p + `lane_table_entries` (``LaneAddr``)."""
+    wave_size = wave_of(None)
+    entries = lane_table_entries(wave_size)
+    assert n <= entries, f"{n} entries: a lane table holds {entries}"
+    lane = fx.Int32(fx.thread_idx.x) % wave_size
+    entry = fx.min(lane % entries, n - 1)
     return pin_v(
         bo.buffer_load(
-            rsrc(table), entry * 2 + lane // HALF_WAVE, vec_width=1, dtype=T.i32
+            rsrc(table), entry * 2 + lane // entries, vec_width=1, dtype=T.i32
         )
     )
 

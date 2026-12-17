@@ -518,7 +518,7 @@ def test_an_armed_runner_binds_the_draft_and_arms_the_ratio_verify(
         runner.sampler.keep_ties.assert_not_called()
         runner.rejection_sampler.arm_ratio.assert_not_called()
         return
-    lossless.bind_target.assert_called_once_with(runner.forward_vars, model)
+    lossless.bind_target.assert_called_once_with(runner.forward_vars, runner.drafter)
     runner.sampler.keep_ties.assert_called_once_with(top_ks.gpu)
     runner.rejection_sampler.arm_ratio.assert_called_once_with(
         8, 3, 160, torch.bfloat16, "cpu", block=block, vocab_shard_counts=(1,)

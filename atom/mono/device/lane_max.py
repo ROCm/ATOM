@@ -48,6 +48,7 @@ from flydsl.expr.typing import T, as_ir_value
 from atom.mono.device.ops import (
     SUPPORTED_WAVE_SIZES,
     WAVE64,
+    block_waves,
     dpp_i32,
     i64_of,
     i64_words,
@@ -57,7 +58,6 @@ from atom.mono.device.ops import (
     xred,
     xshfl,
 )
-from atom.mono.plan.execution import WAVES
 
 _ROW_ROR = 0x120  # DPP row_ror:r is _ROW_ROR + r
 _ROTATIONS = (8, 4, 2, 1)
@@ -88,7 +88,7 @@ def _group_width(width, wave_size):
 def _across_rows(v, wave_size):
     for off in _ROW_SWAPS:
         if off < wave_size:
-            v = xred(v, off, fx.max)
+            v = xred(v, off, fx.max, wave_size)
     return v
 
 
@@ -170,14 +170,16 @@ def lane_max_i64(v, width: int | None = None, wave_size: int | None = None):
 
 
 @traced
-def block_folds(wave_values, folds, lane, wave, red, waves: int = WAVES):
+def block_folds(wave_values, folds, lane, wave, red, waves: int | None = None):
     """Each of ``wave_values`` (a wave's, alike in its lanes: a ``lane_max``
     / ``lane_min`` / ``lane_amax``) folded by its op of ``folds`` (``fx.max``
-    / ``fx.min``) over the CTA's ``waves`` waves (a mono CTA's by default),
-    in wave order, into every thread: lane 0 puts its wave's values in
-    ``red`` (``len(wave_values) * waves`` words of their types, value i's
-    from word ``i * waves``), then one barrier. ``red`` must be clear of a
-    previous use's readers: a barrier past them, the caller's."""
+    / ``fx.min``) over the CTA's ``waves`` waves (a mono CTA's of the
+    target's wave by default, ``ops.block_waves``), in wave order, into every
+    thread: lane 0 puts its wave's values in ``red`` (``len(wave_values) *
+    waves`` words of their types, value i's from word ``i * waves``), then one
+    barrier. ``red`` must be clear of a previous use's readers: a barrier past
+    them, the caller's."""
+    waves = block_waves(waves)
     if lane == 0:
         for i in range_constexpr(len(wave_values)):
             fx.ptr_store(wave_values[i], red + (i * waves + wave))
@@ -192,12 +194,15 @@ def block_folds(wave_values, folds, lane, wave, red, waves: int = WAVES):
 
 
 @traced
-def block_amax(v, lane, wave, red, waves: int = WAVES, wave_size: int | None = None):
-    """``lane_amax`` of v over the CTA's ``waves`` waves (a mono CTA's by
-    default, `block_folds`), barriers before and after: ``red`` (``waves``
-    words) free again on return."""
+def block_amax(
+    v, lane, wave, red, waves: int | None = None, wave_size: int | None = None
+):
+    """``lane_amax`` of v over the CTA's ``waves`` waves (a mono CTA's of
+    ``wave_size``-lane waves by default, ``ops.block_waves``; `block_folds`),
+    barriers before and after: ``red`` (``waves`` words) free again on
+    return."""
     wv = lane_amax(v, wave_size=wave_size)
     gpu.barrier()
-    (t,) = block_folds([wv], [fx.max], lane, wave, red, waves)
+    (t,) = block_folds([wv], [fx.max], lane, wave, red, block_waves(waves, wave_size))
     gpu.barrier()
     return t

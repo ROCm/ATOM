@@ -13,7 +13,8 @@ step = launch_replay.StepArg
 
 
 class FakeLauncher:
-    """A JIT launcher after its first launch: its compiled function kept."""
+    """A JIT launcher after its first launch: its compiled function kept,
+    which the fixture's ``_run_compiled`` calls."""
 
     def __init__(self, calls):
         self._cf = lambda *args: calls.append((self, args))
@@ -138,9 +139,31 @@ def test_check_raises_on_another_launch_count(calls):
         first.plan().check(second.plan(), {})
 
 
-def test_a_launcher_without_a_compiled_function_is_an_error():
-    class Unlaunched:
-        pass
+def test_check_raises_on_another_launcher(calls):
+    a, b = FakeLauncher(calls), FakeLauncher(calls)
+    with launch_replay.recording() as first:
+        launch_replay.launch(a, step("target", 1000), 5)
+    with launch_replay.recording() as second:
+        launch_replay.launch(b, step("target", 3000), 5)
 
-    with pytest.raises(RuntimeError, match="no compiled function"):
-        launch_replay.launch_resolved(Unlaunched(), ())
+    with pytest.raises(RuntimeError, match="launch 0 differs"):
+        first.plan().check(second.plan(), {"target": 3000})
+
+
+def test_a_fire_launches_through_run_compiled_alone(monkeypatch):
+    """A fire hands each launcher and its arguments to ``_run_compiled``, as
+    its recording launched them, and reads nothing else of the launcher."""
+    launched = []
+    monkeypatch.setattr(
+        launch_replay,
+        "_run_compiled",
+        lambda exe, *args, specialization_key=None: launched.append((exe, args)),
+    )
+    a = object()
+    with launch_replay.recording() as rec:
+        launch_replay.launch(a, step("target", 1000), 5, "stream")
+    launched.clear()
+
+    rec.plan().fire({"target": 3000})
+
+    assert launched == [(a, (3000, 5, "stream"))]

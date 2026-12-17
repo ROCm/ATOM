@@ -734,8 +734,11 @@ class EngineArgs:
             "and changes the RNG stream, so identical seeds no longer "
             "reproduce the default tokens. The top-k/top-p path already "
             "samples per-token noise, so the option is inert there by design; "
-            "greedy tokens never sample noise. Native ATOM "
-            "engine only (vLLM/SGLang plugin paths are unaffected). "
+            "greedy tokens never sample noise. The lossless verify "
+            "(ATOM_SPEC_LOSSLESS_SAMPLING) samples every request on its own "
+            "noise stream, keyed by its request id, whether this is on or "
+            "off. Native ATOM engine only (vLLM/SGLang plugin paths are "
+            "unaffected). "
             "Use --no-sampler-independent-noise to state the default "
             "explicitly.",
         )

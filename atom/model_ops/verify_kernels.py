@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Triton helpers every verify kernel shares: the draft token a row verifies,
-and the bonus, -1 tail and verdict a request ends with. The exact-match,
-synthetic and relaxed kernels (`rejection_sampler`), the ratio accept
-(`ratio_verify`) and the verify from a head's ids (`_verify_by_ids`:
-`verify_ids._verify_ids_kernel`, the V4.1 hi post-verify) all call them."""
+"""Triton helpers the Triton verify kernels share: the draft token a row
+verifies, and the bonus, -1 tail and verdict a request ends with. The
+exact-match, synthetic and relaxed kernels (`rejection_sampler`) and the
+verify from a head's ids (`_verify_by_ids`: `verify_ids._verify_ids_kernel`,
+the V4.1 hi post-verify) call them; the probability-ratio verify
+(`spec_sampling.verify`, FlyDSL) writes its own."""
 
 import triton
 import triton.language as tl

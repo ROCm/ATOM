@@ -82,3 +82,11 @@ def stage_args(c, table) -> None:
     for n, value in loaded.items():
         args[n] = value + c["own_lo"] * rows[n] if n in rows else value
     c["args"] = args
+
+
+def read_stage_args(kernel, table) -> dict:
+    """``table``'s arguments read here (`stage_args`) on a copy of
+    the kernel's context: -> every argument by name."""
+    view = dict(kernel)
+    stage_args(view, table)
+    return view["args"]

@@ -35,11 +35,13 @@ straight into at most `SPLIT_COPIES` copies (`count_parts`) and sums them as it
 hands them over: no fold.
 
 A token split over units -- its plane's shards, at most `MAX_UNITS` --
-runs the passes a unit a CTA. The units meet inside one launch and hand their histograms over as arrival-count words in a buffer of
-their own, zero between launches (`hist_arrive`, `arrived_unit_hists`: each
-word says itself when it is in, kept in LDS for the counts
-(`kept_unit_hists`) and added into the token's sum as it comes in), the
-token's last unit zeroing them (`clear_arrival_words`). Summed over the units
+runs the passes a unit at a time, on the CTA holding it. The units meet
+inside one launch and hand their histograms over as arrival-count words in
+a buffer of their own, zero between launches (`hist_arrive`,
+`arrived_unit_hists`: each word says itself when it is in, kept in LDS for
+the counts (`kept_unit_hists`) and added into the token's sum as it comes
+in), the CTA that stages the token's last unit zeroing them
+(`clear_arrival_words`). Summed over the units
 by integer adds (any order), the histograms give the token's cut, and each
 unit's counts above and at the cut give its first slot (`unit_first`). Over
 TP ranks no histogram is handed over: the owner rank selects from the
@@ -73,6 +75,7 @@ from atom.mono.device import target
 from atom.mono.device.arrival_count import (
     arrive_add,
     count_of,
+    short_of,
     wait_arrived,
     zero_quad,
 )
@@ -91,6 +94,8 @@ from atom.mono.device.ops import (
     ballot,
     butterfly,
     byte_perm,
+    i64_words,
+    ld_dev,
     pin_s,
     pin_v,
     readlane,
@@ -103,7 +108,7 @@ from atom.mono.device.ops import (
     wave_prefix_dpp,
 )
 from atom.mono.device.pointers import lds_ptr, lds_st_i32
-from atom.mono.device.queue import word
+from atom.mono.device.queue import is_unheld, word
 from atom.mono.device.select import lds4
 from atom.mono.plan.arrival_count import ARRIVAL_UNIT
 
@@ -581,23 +586,19 @@ def write_selected_slots(words, cut, need, selection_context, split=None):
     while fewer than ``need`` equal keys come first -- into LDS slots in id
     order: global ids (the thread's first ``id_first``) in ``lds.ids``, keys
     in ``lds.keys``; the slots are this CTA's, from 0. ``split``: a split
-    token's (``read_bins``, num_units, (high_digit, low_digit), this unit),
-    its units' counts above the cut and at it (`unit_counts_out`) taken in
-    the LDS phase of the CTA's own scans, one barrier for both, and the
-    units before this one its bases; None: the token's only CTA. -> (its
-    count, its first slot in the token, `unit_counts_before` or None). Ends
-    with the barrier."""
+    token's (``publish_counts``, num_units, this unit), its units' counts
+    above the cut and at it in ``lds.unit_counts`` (`unit_counts_out`), the
+    units before this one its bases: ``publish_counts()`` writes them in the
+    LDS phase of the CTA's own scans, one barrier for both; a
+    ``publish_counts`` of None, the caller wrote them ahead (past a
+    barrier). ``split`` None: the token's only CTA. -> (its count, its first
+    slot in the token, `unit_counts_before` or None). Ends with the
+    barrier."""
     lane, wave, lds, id_first = selection_context
     above, ties = counts_above_and_at_cut(words, cut)
     publish = None
     if const_expr(split is not None):
-        read_bins, num_units, cut_info, unit = split
-
-        def publish():
-            unit_counts_out(
-                read_bins, num_units, cut_info, lds.unit_counts.ptr, lane, wave
-            )
-
+        publish, num_units, unit = split
     (above_prefix, above_total), (ties_prefix, ties_total) = _block_excl_scans(
         [above, ties], lane, wave, lds.scan.ptr, publish
     )
@@ -714,33 +715,85 @@ def hist_arrive(hist, copies: int, dst, unit, tid, stride: int = 256):
         arrive_add(word(dst + Int64(unit * 256 + tid) * Int64(4)), count)
 
 
+def _unit_bins(src, pass_offset, unit, lane):
+    """The reader of unit ``unit``'s `hist_arrive` words of the pass from
+    word ``pass_offset`` of the resource ``src``, lane l its `bins_per_lane`
+    bins b l .., read at device scope."""
+    offset = pass_offset + unit * 256 + bins_per_lane() * lane
+
+    def load_bins():
+        device = target.cache_policy(target.CachePolicy.DEVICE)
+        return _buffer_bins(src, offset, cache_modifier=device)
+
+    return load_bins
+
+
+def _keep_unit_hist(arrival_words, kept, sums, unit, lane):
+    """Unit ``unit``'s arrived words' counts into its histogram at LDS
+    ``kept`` (`kept_unit_hists`) and added into the token's at LDS ``sums``
+    (integer adds, any order)."""
+    num_lane_bins = bins_per_lane()
+    counts = [count_of(arrival_words[lane_bin]) for lane_bin in range(num_lane_bins)]
+    fx.ptr_store(
+        fx.Vector.from_elements(counts, Int32),
+        kept + (unit * 256 + num_lane_bins * lane),
+    )
+    for lane_bin in range_constexpr(num_lane_bins):
+        lds_add(sums + (num_lane_bins * lane + lane_bin), counts[lane_bin])
+
+
 @traced
-def arrived_unit_hists(src, pass_offset, num_units, kept, sums, lane, wave):
+def arrived_unit_hists(
+    src, pass_offset, num_units, kept, sums, lane, wave, unit_claims=None
+):
     """The token's ``num_units`` units' `hist_arrive` words of the pass from
     word ``pass_offset`` of the resource ``src`` once each is in, a wave a
-    unit (lane l its `bins_per_lane` bins b l ..), read at device scope: their
-    counts into the unit's histogram at LDS ``kept`` (`kept_unit_hists`) and
-    added into the token's histogram at LDS ``sums`` (zero before; integer
-    adds, any order). Then the barrier."""
+    unit (`_unit_bins`): their counts into the unit's histogram at LDS
+    ``kept`` and added into the token's histogram at LDS ``sums`` (zero
+    before; `_keep_unit_hist`). Then the barrier.
+
+    With ``unit_claims`` (``(claims, launch_tag, rescue_units_word)``: the
+    units' claim words at device address ``claims``, `queue.claim_unit`'s
+    with the tag ``launch_tag``): a unit's wave reads its claim with its
+    words' first read, and where they are short of their arrival and no CTA
+    holds the unit, sets the unit's bit of the LDS word
+    ``rescue_units_word`` (zero before) and keeps nothing: the caller claims
+    it, then waits on it again
+    (`arrived_rescued_hists`). A wave waits only on a unit some running CTA
+    holds."""
     if wave < num_units:
-        num_lane_bins = bins_per_lane()
-        offset = pass_offset + wave * 256 + num_lane_bins * lane
-
-        def load_bins():
-            device = target.cache_policy(target.CachePolicy.DEVICE)
-            return _buffer_bins(src, offset, cache_modifier=device)
-
+        load_bins = _unit_bins(src, pass_offset, wave, lane)
         # Each word has one producer: the unit.
-        arrival_words = wait_arrived(load_bins, (1,) * num_lane_bins)
-        counts = [
-            count_of(arrival_words[lane_bin]) for lane_bin in range(num_lane_bins)
-        ]
-        fx.ptr_store(
-            fx.Vector.from_elements(counts, Int32),
-            kept + (wave * 256 + num_lane_bins * lane),
-        )
-        for lane_bin in range_constexpr(num_lane_bins):
-            lds_add(sums + (num_lane_bins * lane + lane_bin), counts[lane_bin])
+        needs = (1,) * bins_per_lane()
+        if const_expr(unit_claims is None):
+            _keep_unit_hist(wait_arrived(load_bins, needs), kept, sums, wave, lane)
+        else:
+            claims, launch_tag, rescue_units_word = unit_claims
+            arrival_words = load_bins()
+            claim = ld_dev(claims, wave * 2, 2)
+            keeps_unit = Int32(1)
+            if ballot(short_of(arrival_words, needs)) != 0:
+                tag_low, tag_high = i64_words(Int64(launch_tag))
+                if ballot(is_unheld(claim, tag_low, tag_high)) != 0:
+                    keeps_unit = Int32(0)
+                    if lane == 0:
+                        lds_add(rescue_units_word, Int32(1) << wave)
+                else:
+                    arrival_words = wait_arrived(load_bins, needs)
+            if keeps_unit != 0:
+                _keep_unit_hist(arrival_words, kept, sums, wave, lane)
+    gpu.barrier()
+
+
+@traced
+def arrived_rescued_hists(src, rescue_units, kept, sums, lane, wave):
+    """`arrived_unit_hists`' first pass of the units of the mask
+    ``rescue_units`` alone, each held now: the waits it left to the caller.
+    Then the barrier."""
+    if ((rescue_units >> wave) & 1) != 0:
+        load_bins = _unit_bins(src, 0, wave, lane)
+        needs = (1,) * bins_per_lane()
+        _keep_unit_hist(wait_arrived(load_bins, needs), kept, sums, wave, lane)
     gpu.barrier()
 
 
@@ -770,8 +823,8 @@ def _buffer_bins(src, offset, **kwargs):
 def clear_arrival_words(src, passes: int, num_units, lane, wave):
     """The token's ``num_units`` units' `hist_arrive` words of its ``passes``
     passes (resource ``src``, `ARRIVAL_PASS_WORDS` a pass) back to zero
-    (`zero_quad`), a wave a unit, by the token's last unit once every other
-    one is past its reads (`arrived_unit_hists`)."""
+    (`zero_quad`), a wave a unit, by the CTA that stages the token's last
+    unit once every holder is past its reads (`arrived_unit_hists`)."""
     if wave < num_units:
         num_lane_bins = bins_per_lane()
         offset = wave * 256 + num_lane_bins * lane

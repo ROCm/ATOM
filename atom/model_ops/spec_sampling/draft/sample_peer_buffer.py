@@ -13,6 +13,10 @@ it (``launch_counts``). A token t is its owner rank's, ``t % tp_size``, the
   r's candidates of an owned token are in;
 * the q-row flags (pairs, ``[max_num_tokens]``): the owner's q row of the
   token is in;
+* the task claims (Int64, ``[max_num_tokens + owned_tokens]``, `task_claims`
+  words: `queue.claim_unit`, tagged by launch), each read and swapped by
+  the rank's own CTAs alone: a token's candidates, then an owned token's
+  sampling;
 * the candidate rows (``[owned_tokens, tp_size, candidate_row_words]``
   words, pushed by every rank into the owner's buffer): the row's header
   (`candidate_header_words`: the candidates' count, then each of the rank's
@@ -24,18 +28,19 @@ it (``launch_counts``). A token t is its owner rank's, ``t % tp_size``, the
   the probs (as many), the meta (n, sampled slot) and the drafted id.
 
 Plain words, read once their pair carries the launch's tag. One copy of
-each: a rank starts its next launch past its last one's every q row, so
-every owner is past its reads of the candidates the next launch overwrites,
-and an owner pushes the next launch's q rows past that launch's
-candidates of every rank, so every rank is past its reads of the last
-launch's q rows.
+each: a rank starts its next launch past its last one's every q row, each
+pushed by the one CTA that ran the token's sampling past its reads of the
+candidates (an owner CTA that lost the task reads none), so every owner is
+past its reads of the candidates the next launch overwrites, and an owner
+pushes the next launch's q rows past that launch's candidates of every
+rank, so every rank is past its reads of the last launch's q rows.
 
 ``launch_counts`` (``[2]`` int32, ordinary device memory): the launch count,
 then the arrival count of the launch's CTAs; the last CTA to arrive moves
 the count on (`markov_sample_across_ranks`). Every rank runs the same
 launches, so every rank's count is the same: the launch's tag
 (`Mailbox.of_launch`). Zero at allocation, as is the buffer, so no pair
-left there carries a launch's tag.
+or claim left there carries a launch's tag.
 
 On one rank, none: nothing there hands off across ranks
 (`open_sample_peers`)."""
@@ -61,6 +66,8 @@ Q_ROW_WORDS = Q_ROW_OUT_WORD + 2
 HEAD_WORDS = 4
 #: A `Mailbox` pair's bytes.
 PAIR_BYTES = 8
+#: A task claim's bytes (`queue.claim_unit`'s Int64).
+CLAIM_BYTES = 8
 #: Every region starts on a cache line of its own.
 CACHE_LINE_BYTES = 128
 
@@ -87,18 +94,27 @@ def owned_tokens(max_num_tokens: int, tp_size: int) -> int:
     return -(-max_num_tokens // tp_size)
 
 
+def task_claims(max_num_tokens: int, tp_size: int) -> int:
+    """The claim words of a rank's tasks of a batch of up to
+    ``max_num_tokens`` tokens: each token's candidates, then each owned
+    token's sampling."""
+    return max_num_tokens + owned_tokens(max_num_tokens, tp_size)
+
+
 class SamplePeerLayout(NamedTuple):
     """The byte layout of a sample peer buffer (the module's): each region's
     first byte, and ``nbytes`` the whole buffer."""
 
     q_row_flags_offset: int
+    claims_offset: int
     candidates_offset: int
     q_rows_offset: int
     nbytes: int
 
     @property
     def data_byte_offset(self) -> int:
-        """The first byte past the flags: the candidate rows'."""
+        """The first byte past the flags and the task claims: the candidate
+        rows'."""
         return self.candidates_offset
 
 
@@ -110,15 +126,18 @@ def sample_peer_layout(
     the candidate flags from byte 0."""
     num_owned = owned_tokens(max_num_tokens, tp_size)
     q_row_flags_offset = _cache_line_aligned(num_owned * tp_size * PAIR_BYTES)
-    candidates_offset = q_row_flags_offset + _cache_line_aligned(
+    claims_offset = q_row_flags_offset + _cache_line_aligned(
         max_num_tokens * PAIR_BYTES
+    )
+    candidates_offset = claims_offset + _cache_line_aligned(
+        task_claims(max_num_tokens, tp_size) * CLAIM_BYTES
     )
     q_rows_offset = candidates_offset + _cache_line_aligned(
         num_owned * tp_size * candidate_row_words(num_rank_blocks) * 4
     )
     nbytes = q_rows_offset + _cache_line_aligned(max_num_tokens * Q_ROW_WORDS * 4)
     return SamplePeerLayout(
-        q_row_flags_offset, candidates_offset, q_rows_offset, nbytes
+        q_row_flags_offset, claims_offset, candidates_offset, q_rows_offset, nbytes
     )
 
 

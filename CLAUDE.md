@@ -186,10 +186,13 @@ Key entry points:
   packed 16-bit pair arithmetic on an i32 word, `v_pk_*` (`halves`; the ratio
   verify's scan),
   a kernel's code read into L2 at entry (`code_warm`), raw LDS / global
-  pointer loads and stores beside `ops`' buffer loads (`pointers`), a stage's
+  pointer loads and stores beside `ops`' buffer loads (`pointers`), a launch's
+  work queues and its units' claims, a wait running a unit no CTA holds
+  instead of spinning on it (`queue`: `take`, `claim_unit`, `first_unheld`;
+  the lossless sampling kernels'), a stage's
   kernel arguments read at its start off the kernarg segment, by the stage's own
   table, none held from the kernel's entry for it (`kernargs`: `arg_fields`,
-  `stage_args`; the offsets `runtime.abi.kernarg_fields`; V4.1's layer kernel's
+  `stage_args`, `read_stage_args`; the offsets `runtime.abi.kernarg_fields`; V4.1's layer kernel's
   `*_ARGS` tables) and wave / math primitives), a model's
   kernels in `atom/models/<model>/mono/kernels/` and every build key a
   deployment runs in its `build_plan.py` (MiniMax-M3, `M3Plan`; DeepSeek-V4.1 and

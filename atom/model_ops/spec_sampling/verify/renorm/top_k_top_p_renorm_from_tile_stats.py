@@ -29,10 +29,10 @@ A slot's p_f, as `chain_speculative_sampling_from_renorm` reads it:
    pending: it is queued (`pending_floor_queue`) with its record
    (`layout.PendingRecord`: what the slot CTA holds of it, none of it
    waiting on the floor), all its keys are counted by the chain launch's
-   helper CTAs (`pending_floor_helper_ctas`), and the same floor runs down
+   floor units (`pending_floor_helper_ctas`), and the same floor runs down
    the one coarse bin it lies in, past that count's ids above the bin,
-   finishing the slot (`finish_pending_slot`, by a helper once its count is
-   whole: the record, the floor counts and the stored q's ids and
+   finishing the slot (`finish_pending_slot`, by the floor unit that makes
+   its count whole: the record, the floor counts and the stored q's ids and
    probabilities its only reads).
 3. Each tile's survivors' mass, reduced across the lanes by
    `lane_reduce_scatter` a group at a time, then across the waves. A slot
@@ -48,7 +48,7 @@ depend on the rest of the batch.
 
 This file runs past the 800-line guideline on purpose: the slot CTA's
 stages and a pending slot's finish (`finish_pending_slot`, which the chain
-launch's helpers run) share one build, one kernarg table and `_finish`, and
+launch's floor units run) share one build, one kernarg table and `_finish`, and
 splitting them would spread the stages of one kernel over several files.
 """
 
@@ -68,7 +68,7 @@ from atom.model_ops.spec_sampling.hand_off import (
     WITHIN_LAUNCH,
     HandOffAccess,
 )
-from atom.model_ops.spec_sampling.sampling_filter import any_filter_enabled
+from atom.model_ops.spec_sampling.sampling_filter import reads_window_counts
 from atom.model_ops.spec_sampling.sampling_request import (
     exp2_scale,
     filter_bounds,
@@ -144,7 +144,6 @@ from atom.model_ops.spec_sampling.verify.renorm.kernel_args import (
     RENORM_OUTPUT_ARGS,
     SLOT_INPUT_ARGS,
     logits_args,
-    read_stage_args,
 )
 from atom.model_ops.spec_sampling.verify.renorm.q_candidates import (
     QCandidates,
@@ -164,7 +163,7 @@ from atom.model_ops.spec_sampling.verify.softmax_tile_stats_from_logits import (
     TileStats,
 )
 from atom.mono.device.halves import hi_u, lo_u
-from atom.mono.device.kernargs import arg_fields
+from atom.mono.device.kernargs import arg_fields, read_stage_args
 from atom.mono.device.lane_max import lane_max, lane_min
 from atom.mono.device.ops import (
     block_excl_scans,
@@ -176,6 +175,7 @@ from atom.mono.device.ops import (
     launcher,
     ld_f32,
     ld_i32,
+    pin_tid,
     readlane,
     rsrc,
     traced,
@@ -413,7 +413,7 @@ def _load_coarse_bin_key_counts(counts, tid, num_tiles: int, access) -> _SlotKey
 
 
 def _load_floor_counts(f, counts_ptr, slot, num_tiles: int, threads):
-    """A pending slot's floor counts as its helpers left them (``f``
+    """A pending slot's floor counts as its floor units left them (``f``
     `FLOOR_BIN_ARGS` by name), every load issued before any is used: ->
     ``(floor bin, (ids, mass) above it, its key counts
     (`_load_coarse_bin_key_counts`), this lane's tiles' survivors' mass above
@@ -695,7 +695,7 @@ def _store_slot_tile_values(
 def _queue_pending_slot(
     slot, m, record: dict, logits, work, num_q_candidates: int, tid
 ):
-    """A pending slot's hand-off to the chain launch's helpers
+    """A pending slot's hand-off to the chain launch's floor units
     (`pending_floor_helper_ctas`, ``work``: `PENDING_QUEUE_ARGS` by name),
     read past this launch's boundary: its max, its record (``record`` its
     head's words by field, `layout.PendingRecord`; ``logits`` this thread's
@@ -794,7 +794,7 @@ def _renorm_filtered_slot(sm, launch, tiles, span, draft, q, build, ctx):
     slot's x stored alone. -> whether the slot is pending."""
     slot, kernel, slot_args = launch
     tile_max, m, sound, z, share, scale, sampled = tiles
-    slot_in_req, num_draft_tokens, top_k, top_p = span
+    slot_in_req, num_draft_tokens, temp, top_k, top_p = span
     q_loads, token_logits, q_ctx = q
     tid = ctx[0]
     fmt = build.fmt
@@ -807,13 +807,13 @@ def _renorm_filtered_slot(sm, launch, tiles, span, draft, q, build, ctx):
         inv_z_f = Float32(0.0)
         survivor_mass = share
         top = max_key(m, fmt)
-        on = any_filter_enabled(top_k, top_p, vocab_size)
         bounds = filter_bounds(top_k, top_p, z, ctx[-1])
         counts = slot_args["counts_ptr"] + Int64(slot) * (num_tiles * WINDOW * 2)
         # the window counts issued before the q's gather waits on its words,
         # the gather landing under the floor; issued whatever the slot, so no
         # branch's merge holds them
-        is_floored = uniform((sound & on).select(Int32(1), Int32(0))) != 0
+        is_read = reads_window_counts(temp, sound, top_k, top_p, vocab_size)
+        is_floored = uniform(is_read.select(Int32(1), Int32(0))) != 0
         keys = _load_window_key_counts(
             counts, tile_max, top, tid, num_tiles, fmt, is_floored
         )
@@ -873,10 +873,10 @@ def _renorm_filtered_slot(sm, launch, tiles, span, draft, q, build, ctx):
 @traced
 def renorm_slot(sm, slot, kernel, build: RenormBuildParams):
     """One slot's renorm (module doc) from its tile statistics, a pending
-    slot's queued with its record for the chain launch's helpers to finish
+    slot's queued with its record for the chain launch's floor units to finish
     (`finish_pending_slot`); each part's arguments read at its start off the
     kernel's context (``kernel``: `renorm_context`'s,
-    `kernel_args.read_stage_args`); ``sm`` a `renorm_smem` allocated. ->
+    `kernargs.read_stage_args`); ``sm`` a `renorm_smem` allocated. ->
     whether the slot is pending."""
     tid = fx.thread_idx.x
     lane = tid % wave_of(None)
@@ -973,7 +973,7 @@ def renorm_slot(sm, slot, kernel, build: RenormBuildParams):
                 sm,
                 (slot, kernel, slot_args),
                 (tile_max, m, sound, z, share, scale, sampled),
-                (slot_in_req, num_draft_tokens, top_k, top_p),
+                (slot_in_req, num_draft_tokens, temp, top_k, top_p),
                 (x_entry, is_draft),
                 (q_loads, token_logits, q_ctx),
                 build,
@@ -1000,7 +1000,7 @@ def renorm_slot(sm, slot, kernel, build: RenormBuildParams):
 @traced
 def finish_pending_slot(sm, slot, kernel, build: RenormBuildParams):
     """A pending slot's finish once its floor counts are whole, by the chain
-    launch's helper that completes them (`pending_floor_helper_ctas`): its
+    launch's floor unit that completes them (`pending_floor_helper_ctas`): its
     record (`layout.PendingRecord`: what its slot CTA held of it when it
     queued it), its max and its floor counts read in one batch, its stored
     q's ids and probabilities (the q store's inputs) as soon as the record
@@ -1008,7 +1008,9 @@ def finish_pending_slot(sm, slot, kernel, build: RenormBuildParams):
     outputs (`_finish`), as `renorm_slot` stores them where the floor lies
     in the window. ``kernel``: `renorm_context`'s; ``sm`` a `renorm_smem`
     allocated."""
-    tid = fx.thread_idx.x
+    # Pinned: the finish's lane math built here, none hoisted out of the
+    # floor units' loop around it.
+    tid = pin_tid(fx.thread_idx.x, THREADS)
     lane = tid % wave_of(None)
     wave = tid // wave_of(None)
     vocab_size = build.geometry.vocab_size
@@ -1119,7 +1121,7 @@ def renorm_smem(geometry: LogitShards, wave_size: int, q_park_words: int = 0):
 
 def renorm_context(fields, params, named, c: RenormBuildParams) -> dict:
     """A kernel's context for `renorm_slot` and `finish_pending_slot`
-    (`kernel_args.read_stage_args`): the
+    (`kernargs.read_stage_args`): the
     renorm's arguments by name (``named``: each one of the kernel's
     ``params``, by its own name, ``fields`` their places in its segment,
     `kernargs.arg_fields`), those a build ``c`` fixes fixed, so no stage
@@ -1169,7 +1171,7 @@ def renorm_build_params(
 def _build(build: RenormBuildParams):
     """The renorm of every slot, a CTA each; filtered, its pending slots
     queued (`pending_floor_queue`, in `queue_parts` parts) for the chain
-    launch's helpers (`pending_floor_helper_ctas`)."""
+    launch's floor units (`pending_floor_helper_ctas`)."""
     wave_size = wave_of(None)
     parts = queue_parts(wave_size)
     q_park_words = THREADS * build.q_entries_per_thread if build.filtered else 0
@@ -1219,7 +1221,7 @@ def _build(build: RenormBuildParams):
         vocab_shard_stride: Int32,
     ):
         # Every argument by name, before any other local; each stage's read
-        # at its start (`kernel_args.read_stage_args`).
+        # at its start (`kernargs.read_stage_args`).
         got = locals()
         fields = kernarg_fields(python_signature(renorm))
         params = {n: got[n] for n in fields}
@@ -1333,7 +1335,7 @@ def _build(build: RenormBuildParams):
 class RenormRegions(NamedTuple):
     """The regions a renorm launch reads and writes: the tile statistics it
     renorms from, its own outputs, the pending slots' floor work and the
-    launch's sync words (set ``sync_set``, `LaunchParity.take`'s; unread
+    launch's sync words (set ``sync_set``, `FilteredLaunch.sync_set`; unread
     unfiltered)."""
 
     stats: TileStats
@@ -1394,7 +1396,7 @@ def top_k_top_p_renorm_from_tile_stats(
 ) -> None:
     """Renorm the batch's ``num_slots`` slots from their tile statistics
     into ``regions.renorm``; filtered, a pending slot (module doc, item 2)
-    is queued through ``regions.floor`` for the chain launch's helpers
+    is queued through ``regions.floor`` for the chain launch's floor units
     (`pending_floor_helper_ctas`), which find its floor and finish it.
     ``layout`` the logits' and ``values`` the step's (`ratio_verify`)."""
     geometry = layout.geometry

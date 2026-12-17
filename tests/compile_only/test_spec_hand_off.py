@@ -132,13 +132,13 @@ def _referenced(module, function, modules):
 
 
 def test_a_pending_slots_finish_stores_only_as_its_access_says():
-    """Every store a pending slot's finish makes reaches the request CTA that
-    waited on it (`pending_floor_queue.wait_slots_done`): no release past the
-    finish writes back a store at the default policy, so each one goes
-    through `store_pending` at the finish's access. The functions reached
-    from `finish_pending_slot` (through `_finish`), followed by the package's
-    own imports, issue no buffer store of their own; `store_pending` is the
-    one writer, its body not walked."""
+    """Every store a pending slot's finish makes reaches the CTA that closes
+    its request and runs its chain (`pending_floor_queue.add_unfinished_slots`):
+    no release past the finish writes back a store at the default policy, so
+    each one goes through `store_pending` at the finish's access. The
+    functions reached from `finish_pending_slot` (through `_finish`),
+    followed by the package's own imports, issue no buffer store of their
+    own; `store_pending` is the one writer, its body not walked."""
     modules = _spec_modules()
     reached, todo = set(), [(RENORM, "finish_pending_slot")]
     while todo:

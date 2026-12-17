@@ -223,7 +223,7 @@ class Sampler(nn.Module):
         temperatures: torch.Tensor,  # (num_tokens,)
         top_ks: (
             int | torch.Tensor | None
-        ) = None,  # (num_tokens,) int32, -1 means disabled
+        ) = None,  # (num_tokens,) int32, 0 and below mean disabled
         top_ps: (
             float | torch.Tensor | None
         ) = None,  # (num_tokens,) float32, 1.0 means disabled
@@ -241,7 +241,7 @@ class Sampler(nn.Module):
                 vocab_size), a copy where a token's logits are more than one
                 vocab shard
             temperatures: Temperature for each token (num_tokens,), pre-clamped to eps
-            top_ks: Uniform CPU scalar or per-token tensor; -1 means disabled
+            top_ks: Uniform CPU scalar or per-token tensor; 0 and below mean disabled
             top_ps: Uniform CPU scalar or per-token tensor; 1.0 means disabled
             all_greedy: True if all requests use greedy sampling (checked on CPU)
             any_greedy: False if no request uses greedy sampling (checked on
@@ -524,11 +524,9 @@ class Sampler(nn.Module):
         if top_ks is not None:
             indices = torch.arange(vocab_size, device=device).unsqueeze(0)
             if isinstance(top_ks, torch.Tensor):
-                effective_k = torch.where(top_ks == -1, vocab_size, top_ks).unsqueeze(
-                    -1
-                )
+                effective_k = torch.where(top_ks <= 0, vocab_size, top_ks).unsqueeze(-1)
             else:
-                effective_k = vocab_size if top_ks == -1 else top_ks
+                effective_k = vocab_size if top_ks <= 0 else top_ks
             topk_mask = indices < effective_k
         else:
             topk_mask = torch.ones_like(sorted_probs, dtype=torch.bool)

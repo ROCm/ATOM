@@ -51,7 +51,7 @@ class StepInputs:
         why = None
         if (
             batch is not None
-            and (np.asarray(batch.top_ks[: batch.total_seqs_num]) != -1).any()
+            and (np.asarray(batch.top_ks[: batch.total_seqs_num]) > 0).any()
         ):
             why = "top_k"
         md = getattr(forward_context, "attn_metadata", None)
@@ -279,7 +279,7 @@ class StepInputs:
         temps = np.asarray(batch.temperatures[:req], dtype=np.float32)
         top_ps = np.asarray(batch.top_ps[:req], dtype=np.float32)
         top_ks = np.asarray(batch.top_ks[:req])
-        if (top_ks != -1).any():
+        if (top_ks > 0).any():
             raise MonoUnsupported(f"single-launch step: top_k {top_ks.tolist()}")
         rids = list(batch.req_ids[:req])
         self._step_no = getattr(self, "_step_no", 0) + 1

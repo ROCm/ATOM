@@ -87,7 +87,7 @@ class VerifyHead:
         return bool(
             self.samples
             and not greedy.any()
-            and (batch.top_ks[:bs] == -1).all()
+            and (batch.top_ks[:bs] <= 0).all()
             and ((batch.top_ps[:bs] >= 1.0).all() or self.samples_top_p(num_tokens))
             and not (noise is not None and noise.any())
         )

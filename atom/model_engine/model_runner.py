@@ -1976,16 +1976,18 @@ class ModelRunner:
         self.h2d_groups = self._h2d_groups[self._fv_idx]
 
     def _arm_lossless(self, config) -> None:
-        """Wire an armed lossless DSpark draft to this runner, before any warmup
-        or capture: the draft reads the target's own temperatures and filters
-        (`DSparkLossless.bind_target`), `Sampler`'s samples (a prefill's next
-        id) keep top-k ties as the verify's p_f does, and the ratio verify is
-        armed (scratch and compile). Its logits are the LM head's, which keeps
-        the hidden states' dtype, the one the drafter armed for
-        (`lossless_unsupported_reason`)."""
+        """Wire an armed lossless DSpark draft to this runner, after load and
+        before any warmup, capture or KV cache sizing: the draft gets the
+        sampled op's work for the head it shares with the target and reads
+        the target's own temperatures and filters
+        (`DSparkLossless.bind_target`), `Sampler`'s samples (a
+        prefill's next id) keep top-k ties as the verify's p_f does, and the
+        ratio verify is armed (scratch and compile). Its logits are the LM
+        head's, which keeps the hidden states' dtype, the one the drafter
+        armed for (`lossless_unsupported_reason`)."""
         lossless = _draft_lossless(self)
         if lossless is not None:
-            lossless.bind_target(self.forward_vars, self.drafter.model)
+            lossless.bind_target(self.forward_vars, self.drafter)
             self.sampler.keep_ties(self.forward_vars["top_ks"].gpu)
             self.rejection_sampler.arm_ratio(
                 config.max_num_seqs,
@@ -3330,7 +3332,7 @@ class ModelRunner:
 
         # Check on CPU whether filtering is needed to avoid GPU sync in sampler.
         # If no filtering needed, return None to skip GPU copy entirely.
-        needs_topk = (batch.top_ks != -1).any()
+        needs_topk = (batch.top_ks > 0).any()
         needs_topp = (batch.top_ps < 1.0).any()
 
         # Uniform filters are already known on the CPU. Keep them as scalars
