@@ -1812,7 +1812,7 @@ def _verl_engine_function(name):
         if isinstance(node, ast.FunctionDef) and node.name == name
     )
     function.decorator_list = []
-    namespace = {"logger": logging.getLogger("t"), "_packed_forward_warning_emitted": True}
+    namespace = {"logger": logging.getLogger("t")}
     exec(compile(ast.Module(body=[function], type_ignores=[]), "s", "exec"), namespace)
     return namespace[name]
 
@@ -1821,17 +1821,18 @@ def _verl_sanitizer():
     return _verl_engine_function("_sanitize_verl_data")
 
 
-def test_verl_engine_right_pads_jagged_inputs():
+def test_verl_engine_left_pads_jagged_inputs_for_the_packed_forward():
     import torch
 
     ids = torch.nested.nested_tensor(
-        [torch.tensor([5, 6, 7]), torch.tensor([8, 9])], layout=torch.jagged
+        [torch.tensor([5, 6, 7, 4]), torch.tensor([8, 9])], layout=torch.jagged
     )
     plain = _verl_sanitizer()({"input_ids": ids, "use_dynamic_bsz": False})
 
-    assert plain["input_ids"].tolist() == [[5, 6, 7], [8, 9, 0]]
-    assert plain["attention_mask"].tolist() == [[1, 1, 1], [1, 1, 0]]
-    assert plain["position_ids"].tolist() == [[0, 1, 2], [0, 1, 2]]
+    assert plain["input_ids"].tolist() == [[5, 6, 7, 4], [0, 0, 8, 9]]
+    assert plain["attention_mask"].tolist() == [[1, 1, 1, 1], [0, 0, 1, 1]]
+    assert plain["position_ids"].tolist() == [[0, 1, 2, 3], [0, 0, 0, 1]]
+    assert plain["use_packed_forward"] is True
     assert plain["_row_index"].tolist() == [0, 1]
 
 
@@ -1839,13 +1840,16 @@ def test_verl_engine_returns_outputs_in_verl_jagged_layout():
     import torch
 
     to_nested = _verl_engine_function("_padded_to_nested")
-    log_probs = torch.tensor([[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]])
+    # Left-padded [B, S-1] scores for sequences of length 4 and 2 (S=4).
+    log_probs = torch.tensor([[0.1, 0.2, 0.3], [0.0, 0.0, 0.5]])
 
-    nested = to_nested({"log_probs": log_probs, "aux": 1.0}, torch.tensor([3, 2]))
+    nested = to_nested({"log_probs": log_probs, "aux": 1.0}, torch.tensor([4, 2]))
 
     assert nested["aux"] == 1.0
-    assert nested["log_probs"].offsets().tolist() == [0, 3, 5]
-    assert nested["log_probs"].values().tolist() == pytest.approx([0.1, 0.2, 0.3, 0.4, 0.5])
+    assert nested["log_probs"].offsets().tolist() == [0, 4, 6]
+    assert nested["log_probs"].values().tolist() == pytest.approx(
+        [0.1, 0.2, 0.3, 0.0, 0.5, 0.0]
+    )
     with pytest.raises(RuntimeError, match="3 rows"):
         to_nested({"log_probs": torch.zeros(3, 3)}, torch.tensor([3, 2]))
 

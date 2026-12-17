@@ -30,7 +30,6 @@ _megatron_engine_registered = False
 # update_weights writes a shard to disk and drops it once it reaches this size, so
 # peak host memory is about one shard plus the largest single tensor, not the model.
 _WEIGHT_SHARD_MAX_BYTES = 1 << 30
-_packed_forward_warning_emitted = False
 
 
 async def _write_safetensors(weights: Any, weight_dir: str | None) -> bool:
@@ -378,28 +377,25 @@ def _make_engine_classes():
                     plain[k] = v
 
             # verl 0.10 sends no-padding batches: input_ids is a jagged
-            # prompt+response tensor. Right-pad it; causal attention never lets
-            # a real token see the trailing padding.
+            # prompt+response tensor. AtomRL's packed varlen forward, the one
+            # validated against verl, packs left-padded rows and drops the pads.
             input_ids = data["input_ids"] if "input_ids" in data.keys() else None
             if isinstance(input_ids, torch.Tensor) and input_ids.is_nested:
-                lengths = input_ids.offsets().diff()
-                padded = plain["input_ids"]
-                positions = torch.arange(padded.shape[1], device=padded.device)
-                plain["attention_mask"] = (
-                    positions.unsqueeze(0) < lengths.to(padded.device).unsqueeze(1)
-                ).long()
-                plain["position_ids"] = positions.unsqueeze(0).expand(padded.shape[0], -1)
+                lengths = input_ids.offsets().diff().tolist()
+                width = max(lengths)
+                padded = input_ids.values().new_zeros(len(lengths), width)
+                mask = torch.zeros_like(padded)
+                for row, sequence in enumerate(input_ids.unbind()):
+                    padded[row, width - len(sequence) :] = sequence
+                    mask[row, width - len(sequence) :] = 1
+                plain["input_ids"] = padded
+                plain["attention_mask"] = mask
+                plain["position_ids"] = (mask.cumsum(dim=1) - 1).clamp(min=0)
+                plain["use_packed_forward"] = True
+            else:
+                plain["use_packed_forward"] = False
             if isinstance(plain.get("input_ids"), torch.Tensor):
                 plain["_row_index"] = torch.arange(plain["input_ids"].shape[0])
-
-            global _packed_forward_warning_emitted
-            if plain.get("use_packed_forward") and not _packed_forward_warning_emitted:
-                logger.warning(
-                    "atomrl plugin disables verl packed forward because the "
-                    "adapter converts nested inputs to padded dense tensors"
-                )
-                _packed_forward_warning_emitted = True
-            plain["use_packed_forward"] = False
 
             # verl always sends max_token_len_per_gpu and lets use_dynamic_bsz
             # choose; the AtomRL engine prefers a token budget whenever present.
@@ -436,19 +432,6 @@ def _make_engine_classes():
             return plain
 
         @staticmethod
-        def _restore_standard_attention():
-            """Undo AtomRL's varlen attention monkey-patch if installed."""
-            try:
-                from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
-
-                from atomrl.engine.training.packing import _original_attn_fn
-
-                if _original_attn_fn is not None:
-                    ALL_ATTENTION_FUNCTIONS["sdpa"] = _original_attn_fn
-            except (ImportError, AttributeError):
-                pass
-
-        @staticmethod
         def _sequence_lengths(verl_data):
             input_ids = verl_data["input_ids"]
             if input_ids.is_nested:
@@ -457,10 +440,11 @@ def _make_engine_classes():
 
         @staticmethod
         def _padded_to_nested(model_output, lengths):
-            """Turn padded ``[B, S-1]`` per-token outputs into verl's jagged layout.
+            """Turn left-padded ``[B, S-1]`` per-token outputs into verl's jagged layout.
 
-            Position ``t`` of a padded row scores token ``t + 1``; verl's jagged
-            outputs use the same shift with a trailing slot per sequence.
+            A row of length ``L`` holds the scores of its tokens ``1..L-1`` in the
+            last ``L-1`` slots; verl's jagged rows carry the same shift plus one
+            trailing slot.
             """
             import torch
 
@@ -475,8 +459,9 @@ def _make_engine_classes():
                         f"{len(lengths)} verl sequences"
                     )
                 padded = torch.nn.functional.pad(value, (0, 1), value=0.0)
+                width = padded.shape[1]
                 values = torch.cat(
-                    [padded[i, : int(n)] for i, n in enumerate(lengths)], dim=0
+                    [padded[i, width - int(n) :] for i, n in enumerate(lengths)], dim=0
                 )
                 offsets = torch.zeros(len(lengths) + 1, dtype=torch.long)
                 offsets[1:] = torch.as_tensor(lengths).cpu().long().cumsum(0)
@@ -594,7 +579,6 @@ def _make_engine_classes():
 
         def train_batch(self, data, *args, **kwargs):
             plain = self._sanitize_verl_data(data)
-            self._restore_standard_attention()
             args, kwargs = self._with_wrapped_loss(args, kwargs, data)
             output = self._inner.train_batch(plain, *args, **kwargs)
             output = self._sanitize_metrics(output)
@@ -602,7 +586,6 @@ def _make_engine_classes():
 
         def infer_batch(self, data, *args, **kwargs):
             plain = self._sanitize_verl_data(data)
-            self._restore_standard_attention()
             args, kwargs = self._with_wrapped_loss(args, kwargs, data)
             output = self._inner.infer_batch(plain, *args, **kwargs)
             output = self._sanitize_metrics(output)
@@ -610,7 +593,6 @@ def _make_engine_classes():
 
         def forward_backward_batch(self, data, *args, **kwargs):
             plain = self._sanitize_verl_data(data)
-            self._restore_standard_attention()
             args, kwargs = self._with_wrapped_loss(args, kwargs, data)
             output = self._inner.forward_backward_batch(plain, *args, **kwargs)
             output = self._sanitize_metrics(output)
