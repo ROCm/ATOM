@@ -346,6 +346,54 @@ def test_a_pd_producer_schedule_carries_the_anchor_copy_in_its_own_batch(
     assert not ops.checkpoint_stores
 
 
+@pytest.mark.parametrize(
+    "transfer, late, files",
+    [(PRODUCER, 16, True), (None, 16, False), (PRODUCER, 0, False)],
+)
+def test_whether_late_anchors_are_filed_is_decided_at_construction(
+    transfer, late, files
+):
+    """Only a P/D producer with a late window (a kept ring) files them."""
+    bm = make_block_manager(
+        _late_config(late, kv_transfer_config=transfer),
+        state_runtime=PAGED_COPY_RUNTIME,
+    )
+    assert bm.files_late_anchors is files
+
+
+def test_a_server_that_files_no_late_anchor_never_asks(monkeypatch):
+    """The scheduler skips the prefill rows' late-anchor walk outright."""
+    from atom.model_engine.block_manager import BlockManager
+    from atom.model_engine.scheduler import Scheduler
+
+    monkeypatch.setattr(
+        BlockManager,
+        "file_late_anchor",
+        lambda *a: pytest.fail("asked on a server that files no late anchor"),
+    )
+    sched = Scheduler(_late_config(16), state_runtime=PAGED_COPY_RUNTIME)
+    assert not sched.block_manager.files_late_anchors
+    sched.add(Sequence(list(range(100, 300)), BLOCK, has_per_req_cache=True))
+    batch, _ = sched.schedule()
+    assert batch.num_scheduled_tokens == [192]  # the plain prompt-end anchor
+
+
+def _late_config(late, **kw):
+    return ckpt_config(
+        kv_cache_block_size=BLOCK,
+        num_kvcache_blocks=600,
+        max_num_batched_tokens=4096,
+        max_model_len=4096,
+        pool_entries={"state": 8},
+        state_checkpoint_interval_tokens=-1,
+        state_checkpoint_demand=False,
+        state_rebuild=StateRebuild(
+            tokens=64, resume_read_tokens=48, late_anchor_tokens=late
+        ),
+        **kw,
+    )
+
+
 def test_the_post_forward_copy_runs_after_the_forward_and_its_draft_writes():
     """`ModelRunner.forward` runs the post-forward stores behind the target
     forward and the draft KV writes, before the step's output (each PP stage
