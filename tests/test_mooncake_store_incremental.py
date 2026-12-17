@@ -603,3 +603,23 @@ def test_a_truncated_piece_drops_the_rest_of_its_record(incremental_env):
         meta = _drain_saves(scheduler, manager, meta, saved)
     assert saved[seq.id] == [(0, 8)]
     assert not scheduler._incr_records
+
+
+def test_an_idle_engine_keeps_polling_a_prewrite_until_it_reports(incremental_env):
+    """No cycle with a starved engine: a pre-write is emitted by an idle build
+    (no request running) and reported as pending work until its terminal, so
+    the engine keeps polling the workers instead of waiting for a forward."""
+    scheduler, manager, _ = _scheduler()
+    scheduler._incr_tail = 1.0
+    seq = _computed(manager, range(16))
+    scheduler.update_state_after_alloc(seq)
+    _finish(scheduler, manager, seq)
+    assert not scheduler.has_pending_work()  # a record alone is not work
+    [save] = _saves(scheduler.build_connector_meta())  # the idle drain's build
+    assert scheduler.has_pending_work()
+    assert manager.kv.num_used > 0  # its source is pinned until it reports
+    scheduler.connector_completion(_store(save.save_operation))
+    for blocks in scheduler.take_source_safe_releases():
+        manager.free_leased_blocks(blocks)
+    assert not scheduler.has_pending_work()
+    assert manager.kv.num_used == 0
