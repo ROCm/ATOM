@@ -43,8 +43,9 @@ from atom.model_ops.fla_ops.state_checkpoint import write_state_checkpoints
 #: Longest block (per row) that runs on the token recurrence. Measured on
 #: MI355X (Kimi-K3.1, TP8): a FlashKDA call costs 22-24 us whatever the block
 #: length, the token recurrence 10.5 us at 1 token, 21.1 at 8, 33.2 at 16; so
-#: it only wins up to 6-7 tokens. Its fp32 state is also closer to an fp32
-#: reference (tail-block error 4.40e-3 -> 3.36e-3 at 8193 tokens).
+#: the recurrence is the faster up to about 8 tokens, and 6 keeps a margin
+#: below that. Its fp32 state is also closer to an fp32 reference (tail-block
+#: error 4.40e-3 -> 3.36e-3 at 8193 tokens).
 TAIL_RECURRENT_MAX = 6
 #: Keys of the int32 lists `plan_checkpoint_split` adds to the step's transfer.
 _LISTS = (
