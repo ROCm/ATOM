@@ -197,6 +197,11 @@ class _SourceSafeEventPoller:
 class BlockGPUConnector:
     """LMCache GPUConnectorInterface for ATOM's opaque KV-block byte layout."""
 
+    # ATOM_OFFLOAD_PACED_LOAD: a load's staging groups hold at most this many
+    # chunks and each is host-fenced before the next is enqueued
+    # (`run_staged_pipeline(paced=True)`); 0 enqueues the whole load at once.
+    _paced_load_chunks = 0
+
     def __init__(
         self,
         codec: BlockByteCodec,
@@ -295,6 +300,7 @@ class BlockGPUConnector:
         self._release_gpu_staging_after_transfer = (
             envs.OFFLOAD_RELEASE_GPU_STAGING_AFTER_TRANSFER
         )
+        self._paced_load_chunks = int(envs.ATOM_OFFLOAD_PACED_LOAD)
 
     def _default_staging_buffer_chunks(self) -> int:
         """Chunks making up the default staging buffer for this KV geometry.
@@ -626,12 +632,16 @@ class BlockGPUConnector:
     def _iter_transfer_groups(
         self,
         chunks: list[_TransferChunk],
+        max_group_chunks: int | None = None,
     ) -> list[_TransferGroup]:
         groups: list[_TransferGroup] = []
         current: list[_TransferChunk] = []
         current_bytes = 0
+        group_chunks = self._staging_buffer_chunks
+        if max_group_chunks:
+            group_chunks = min(group_chunks, int(max_group_chunks))
         for chunk in chunks:
-            would_exceed_count = len(current) >= self._staging_buffer_chunks
+            would_exceed_count = len(current) >= group_chunks
             would_exceed_bytes = (
                 current_bytes + chunk.nbytes > self._gpu_staging_buffer_bytes
             )
@@ -787,9 +797,13 @@ class BlockGPUConnector:
         ends: list[int] | None,
         *,
         tail_to_head: bool = False,
+        max_group_chunks: int | None = None,
         **kwargs,
     ) -> tuple[_ThreadTransferState, list[_TransferGroup]] | None:
         """Validate inputs and build the chunk/group transfer plan.
+
+        ``max_group_chunks`` caps a group below the staging buffer's chunks
+        (a paced load, `ATOM_OFFLOAD_PACED_LOAD`); None groups by the buffer.
 
         LMCache gives the GPU connector parallel ``MemoryObj``/range lists.
         Sorting the assembled chunk records keeps each object attached to its
@@ -817,7 +831,7 @@ class BlockGPUConnector:
             return None
         if tail_to_head:
             chunks.sort(key=lambda chunk: (chunk.start, chunk.end), reverse=True)
-        return state, self._iter_transfer_groups(chunks)
+        return state, self._iter_transfer_groups(chunks, max_group_chunks)
 
     @contextmanager
     def track_save_source(self, operation: SaveOperationId | None) -> Iterator[None]:
@@ -880,6 +894,7 @@ class BlockGPUConnector:
         stage_b: _PipelineStage,
         stage_b_enqueued: Callable[[_TransferGroup, Any], None] | None = None,
         block_id_owner: Any | None = None,
+        paced: bool = False,
     ) -> None:
         """Drive an event-synced two-stage staging pipeline.
 
@@ -890,7 +905,8 @@ class BlockGPUConnector:
         operation's submitted work. An exception fences both streams; an
         unconfirmed fence permanently
         quarantines that tensor and its prepared block IDs, forcing fresh
-        allocation on the next call.
+        allocation on the next call. ``paced``: each group is host-fenced
+        before the next is enqueued (`run_staged_pipeline`).
         """
         self._assert_fused_chunk_major_available()
 
@@ -913,6 +929,7 @@ class BlockGPUConnector:
             release_buffer=self._release_staging_buffer_if_requested,
             recover_buffer=recover,
             stage_b_enqueued=stage_b_enqueued,
+            paced=paced,
         )
 
     def from_gpu(self, memory_obj: Any, start: int, end: int, **kwargs) -> None:
@@ -982,14 +999,28 @@ class BlockGPUConnector:
         ends: list[int] | None = None,
         **kwargs,
     ) -> None:
-        """Load LMCache MemoryObjs back into ATOM KV blocks via bounded staging."""
+        """Load LMCache MemoryObjs back into ATOM KV blocks via bounded staging.
+
+        Under ATOM_OFFLOAD_PACED_LOAD the groups hold at most that many chunks
+        and each is host-fenced before the next is enqueued, so the device
+        holds at most one group of the load at a time.
+        """
+        paced = self._paced_load_chunks
         with self._capture_transfer_stats() as stats:
-            prepared = self._prepare_transfer(memory_objs, starts, ends, **kwargs)
+            prepared = self._prepare_transfer(
+                memory_objs,
+                starts,
+                ends,
+                max_group_chunks=paced or None,
+                **kwargs,
+            )
             if prepared is None:
                 self._record_empty_transfer(stats)
                 return
             state, groups = prepared
             self._record_transfer_shape(stats, groups)
+            if paced:
+                stats["paced_groups"] = len(groups)
             pack_stage, block_id_owner, prepared_ids_active = (
                 self._prepare_block_id_stage(
                     state, groups, "chunk_major_device_buffer_to_gpu"
@@ -1009,4 +1040,5 @@ class BlockGPUConnector:
                 ),
                 stage_b=pack_stage,
                 block_id_owner=block_id_owner,
+                paced=bool(paced),
             )

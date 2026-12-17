@@ -139,12 +139,23 @@ def run_staged_pipeline(
         Callable[[_StagingBuffer, _PipelineStage, _PipelineStage], bool] | None
     ) = None,
     stage_b_enqueued: Callable[[Any, Any], None] | None = None,
+    paced: bool = False,
 ) -> None:
     """Drive a two-stream staging pipeline with explicit recovery ownership.
 
     ``recover_buffer`` runs after any stage error and returns whether both
     streams were fenced successfully. An unfenced buffer is never released;
     the caller can quarantine it from the recovery callback.
+
+    ``paced`` (a load under ``ATOM_OFFLOAD_PACED_LOAD``): the host waits for
+    each group before it enqueues the next, so the GPU never holds more than
+    one group of this transfer. Unpaced, every group is enqueued at once and
+    the device works through the whole transfer behind the free-event waits:
+    a 300-chunk load puts half a gigabyte of host-to-device copies in front
+    of whatever the forward's stream copies to the device next (M3.1 TP4
+    C128 with a CPU tier, 12-16: decode steps during a load ran p90 +25-30 ms,
+    those outside one ran as without a tier). The host wait replaces the
+    device wait on the free event, which therefore is not issued.
     """
 
     staging_buffer = state.staging_buffer
@@ -158,9 +169,10 @@ def run_staged_pipeline(
     fenced = stage_a.stream is not stage_b.stream
     used_buffer = False
     buffer_safe_to_release = True
+    host_fenced = False
     try:
         for group in groups:
-            if fenced and staging_buffer.free_event_valid:
+            if fenced and staging_buffer.free_event_valid and not paced:
                 stage_a.stream.wait_event(staging_buffer.free_event)
             with state.stream_ctx(stage_a.stream):
                 # ``ensure_buffer`` may allocate device storage. Allocate it on
@@ -182,7 +194,14 @@ def run_staged_pipeline(
                 staging_buffer.free_event_valid = True
             if stage_b_enqueued is not None:
                 stage_b_enqueued(group, stage_b.stream)
-        fence_submitted_work(stage_b.stream)
+            host_fenced = False
+            if paced:
+                # Stage B of this group is the last work enqueued on either
+                # stream, so this also covers stage A and the buffer's reuse.
+                fence_submitted_work(stage_b.stream)
+                host_fenced = True
+        if not host_fenced:
+            fence_submitted_work(stage_b.stream)
     except Exception:
         buffer_safe_to_release = bool(
             recover_buffer is not None

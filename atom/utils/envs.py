@@ -2609,6 +2609,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Experimental: run the staging pack and copy legs on one stream.
     "OFFLOAD_SINGLE_STREAM": lambda: _flag_env("OFFLOAD_SINGLE_STREAM"),
+    # A load's staging groups hold at most this many chunks, and the load
+    # thread waits for each before it enqueues the next, so the device never
+    # holds more than one group of a load. 0 (default) enqueues the whole load
+    # at once (`run_staged_pipeline(paced=...)`).
+    "ATOM_OFFLOAD_PACED_LOAD": lambda: (
+        _optional_int_env("ATOM_OFFLOAD_PACED_LOAD", min_value=0) or 0
+    ),
     # GPU staging buffer size in LMCache chunks, and an upper bound in bytes.
     # Unset derives the size from the KV geometry.
     "OFFLOAD_GPU_STAGING_CHUNKS": lambda: _optional_int_env(
