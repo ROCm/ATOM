@@ -5434,9 +5434,12 @@ class Scheduler:
                 continue
             if budget and backlog >= budget:
                 break
+            # What the ask adds: one asking again for an image keeps its
+            # first copy, which `backlog` counts already.
+            before = bm.shared_copy_blocks(seq) if budget else 0
             if bm.start_shared_prefix_copy(seq):
                 started += 1
-                backlog += bm.shared_copy_blocks(seq) if budget else 0
+                backlog += bm.shared_copy_blocks(seq) - before if budget else 0
                 if started >= self._EARLY_COPY_PER_TICK:
                     break
         return started

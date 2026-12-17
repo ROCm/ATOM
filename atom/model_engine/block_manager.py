@@ -361,6 +361,12 @@ class BlockManager:
         self._shared_prefix_units: WeakKeyDictionary[Sequence, int] = (
             WeakKeyDictionary()
         )
+        # Blocks, and of them image units, the earlier copies of a request
+        # that asked again for an image were given (`_ask_again_for_image`):
+        # waiting for its admission beside the last copy, so counted with it.
+        self._shared_prefix_earlier: WeakKeyDictionary[Sequence, tuple[int, int]] = (
+            WeakKeyDictionary()
+        )
         # Blocks each sequence held here before it asked other pools, for a
         # state its prefill rebuilds (`_pool_rebuild`): what a copy brings in
         # past them is to it what an offload tier's KV leg is to a joint load.
@@ -1756,16 +1762,24 @@ class BlockManager:
             self._refresh_cached_blocks([get(h) for h in chain[:local]])
         end, image = n, None
         if self._pool_rebuilds(seq):
-            self._shared_prefix_local[seq] = local
+            # What was held here before any copy for `seq`: an ask again
+            # (ATOM_POOL_COPY_REASK_S, or `_ask_again_for_image`) finds the
+            # blocks an earlier copy brought among `local`, and those are
+            # copied blocks still (`_pool_rebuild`).
+            first = seq not in self._shared_prefix_local
+            held = min(local, self._shared_prefix_local.get(seq, local))
+            self._shared_prefix_local[seq] = held
             # A copied block carries no state: ask only as far as a hit can
             # resume (`_pool_ask_bounds`), not for blocks the gate would cut
             # off.
-            rung, end = self._pool_ask_bounds(seq, chain, local, n)
+            rung, end = self._pool_ask_bounds(seq, chain, local, n, held)
             if self.state_images is not None:
                 # Past that rung, as far as an image the pool kept for this
                 # state, which a copy may bring along (`PoolStateImages.plan`).
                 end, image = self.state_images.plan(seq, chain, local, n, rung, end)
-            self.pool_ask_capped_blocks += n - max(end, local)
+            if first:
+                # Once a request: an ask again leaves out no other tail.
+                self.pool_ask_capped_blocks += n - max(end, local)
         if local >= end and image is None:
             return
         hashes = chain[local:end]
@@ -1789,17 +1803,19 @@ class BlockManager:
             self.kv.fetch(hashes, tokens_of)
 
     def _pool_ask_bounds(
-        self, seq: Sequence, chain: list[int], local: int, n: int
+        self, seq: Sequence, chain: list[int], local: int, n: int, held: int
     ) -> tuple[int, int]:
         """`(rung, end)` for a request whose state a copied prefix cannot
         bring (`_pool_rebuilds`): the furthest boundary, at most `n`, a hit can
         resume at with what is copied, the rebuild rung (when it lies past the
-        `local` blocks held here) or the rightmost image HBM holds, 0 for
+        `held` blocks held here before any copy for `seq`, as
+        `_pool_rebuild` takes it) or the rightmost image HBM holds, 0 for
         none; and how far into `chain` to ask other pools, that rung but never
-        below `local`. At or below `local`, nothing is asked."""
+        below the `local` blocks held now. At or below `local`, nothing is
+        asked."""
         hbs = self.hash_block_size
         rebuild = min(n, (len(seq) - self.state_rebuild.tokens) // hbs)
-        rung = rebuild if rebuild > local else 0
+        rung = rebuild if rebuild > held else 0
         images = self.paged_state_checkpoints
         for b in range(n, rung, -1):
             if images.contains(chain[b - 1]):
@@ -1842,27 +1858,26 @@ class BlockManager:
     def _ask_again_for_image(self, seq: Sequence) -> bool:
         """Ask other pools for `seq`'s prefix again, its image included, when
         it waited for an image another request's copy was bringing in and
-        that copy is over without it (`PoolStateImages.asks_again`): the copy
+        that copy is over without it (`PoolStateImages.take_reask`): the copy
         took another candidate or none, or lost it. Held back for this copy
         as for the first; ATOM_POOL_COPY_REASK_S would ask only that long
-        after. True when it asked."""
+        after. Only admission and the early copy ask (`shared_prefix_pending`,
+        `start_shared_prefix_copy`). What the first copy brought waits for
+        the admission beside the second: still held for it
+        (ATOM_POOL_COPY_KEEP_LANDED_S), counted with it by the copy budget and
+        `_count_unclaimed_copy` (`_shared_prefix_earlier`), and copied blocks
+        to the rebuild still (`_fetch_shared_prefix`). True when it asked."""
         images = self.state_images
-        if images is None or seq.block_table or not images.asks_again(seq):
+        if images is None or seq.block_table or not images.take_reask(seq):
             return False
-        held = self._shared_prefix_local.get(seq)
-        self._forget_ask(seq)
-        self._fetch_shared_prefix(seq)
-        if held is not None and seq in self._shared_prefix_local:
-            # What the first copy brought is copied still (`_pool_rebuild`).
-            self._shared_prefix_local[seq] = min(held, self._shared_prefix_local[seq])
-        return True
-
-    def _forget_ask(self, seq: Sequence) -> None:
-        """Let `_fetch_shared_prefix` ask for `seq`'s prefix again."""
+        self._shared_prefix_earlier[seq] = (
+            self.shared_copy_blocks(seq),
+            self._shared_prefix_units.get(seq, 0),
+        )
         self._shared_prefix_asked.pop(seq, None)
-        self._shared_prefix_blocks.pop(seq, None)
-        self._shared_prefix_units.pop(seq, None)
         self._shared_prefix_asking.discard(seq)
+        self._fetch_shared_prefix(seq)
+        return True
 
     def rearm_shared_prefix(self, seq: Sequence) -> bool:
         """Let admission ask for `seq`'s prefix again (ATOM_POOL_COPY_REASK_S).
@@ -1885,7 +1900,14 @@ class BlockManager:
         waited = monotonic() - self._shared_prefix_asked_at.get(seq, inf)
         if waited < self._shared_prefix_reask_s:
             return False
-        self._forget_ask(seq)
+        del self._shared_prefix_asked[seq]
+        self._shared_prefix_blocks.pop(seq, None)
+        self._shared_prefix_units.pop(seq, None)
+        self._shared_prefix_earlier.pop(seq, None)
+        self._shared_prefix_asking.discard(seq)
+        # The copy made then is presumed gone, and so what a landed one kept
+        # held for it (ATOM_POOL_COPY_KEEP_LANDED_S) goes back to the cache.
+        self.kv.release_landed(seq.id)
         self.shared_prefix_reasks += 1
         logger.info(
             "Request %s: prefix asked for again at admission, %.1f s after the "
@@ -1928,9 +1950,11 @@ class BlockManager:
     def _note_copy_size(self, seq: Sequence) -> None:
         """What `seq`'s copy was given, or may be while its ask is out
         (`fetch_size`), and of it the units of an image the copy brings
-        along (`fetch_image_units`)."""
-        self._shared_prefix_blocks[seq] = self.kv.fetch_size(seq.id)
-        units = self.kv.fetch_image_units(seq.id)
+        along (`fetch_image_units`); with what earlier copies of an ask again
+        were given (`_shared_prefix_earlier`)."""
+        blocks, units = self._shared_prefix_earlier.get(seq, (0, 0))
+        self._shared_prefix_blocks[seq] = blocks + self.kv.fetch_size(seq.id)
+        units += self.kv.fetch_image_units(seq.id)
         if units:
             self._shared_prefix_units[seq] = units
         else:
@@ -1959,14 +1983,14 @@ class BlockManager:
 
     def shared_prefix_in_flight(self, seq: Sequence) -> bool:
         """Whether a copy of `seq`'s prefix is in flight. A probe: it starts
-        none (`shared_prefix_pending` does) but the second ask of a request
-        whose wait for another request's image ended without it
-        (`_ask_again_for_image`), which `shared_prefix_pending` would make
-        too: a request is not taken for ready between the two copies. None
-        under `copies_suppressed`. Only with `copies_shared_prefixes`."""
-        if not self.copies_suppressed:
-            self._ask_again_for_image(seq)
-        if self.state_images is not None and self.state_images.waits(seq):
+        none (`shared_prefix_pending` and the early copy do). A request whose
+        wait for another request's image ended without it counts as in flight
+        until it asks again (`_ask_again_for_image`): it is never taken for
+        ready between its two copies. Only with `copies_shared_prefixes`."""
+        images = self.state_images
+        if images is not None and (
+            images.waits(seq) or (not seq.block_table and images.reask_due(seq))
+        ):
             return True
         return self.kv.fetch_pending(seq.id)
 

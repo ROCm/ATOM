@@ -115,7 +115,7 @@ class PoolStateImages:
         # Requests waiting for an image another request is bringing in.
         self._waits: WeakKeyDictionary = WeakKeyDictionary()
         # Requests whose wait ended without that image in HBM: they ask for
-        # it themselves (`asks_again`).
+        # it themselves (`reask_due`).
         self._missed: WeakKeyDictionary = WeakKeyDictionary()
         # request -> (checkpoint id, deadline) of the image held for it.
         self._admission: dict[Hashable, tuple[int, float]] = {}
@@ -220,7 +220,7 @@ class PoolStateImages:
         """Whether `seq` waits for an image another request is bringing in.
         A wait that ends with the image not in HBM (that request's copy did
         not bring it, or lost it) leaves `seq` to ask for it itself
-        (`asks_again`)."""
+        (`reask_due`)."""
         h = self._waits.get(seq)
         if h is None:
             return False
@@ -232,16 +232,26 @@ class PoolStateImages:
             self._missed[seq] = h
         return False
 
-    def asks_again(self, seq) -> bool:
-        """Whether `seq` asks other pools again, now for an image it waited
-        for and did not get (`waits`): once its own copy is over too, and
-        unless it holds an image of its own, which lies past that one (its
-        plan stopped at the wait). Once a wait."""
+    def reask_due(self, seq) -> bool:
+        """Whether `seq` is to ask other pools again, now for an image it
+        waited for and did not get (`waits`): once its own copy is over too,
+        and unless it holds an image of its own, which lies past that one (its
+        plan stopped at the wait). A probe; `take_reask` takes it."""
         if self.waits(seq) or self.pool.fetch_pending(seq.id):
             return False
-        h = self._missed.pop(seq, None)
-        if h is None or seq.id in self._admission or self.coordinator.contains(h):
+        h = self._missed.get(seq)
+        if h is None:
             return False
+        if seq.id in self._admission or self.coordinator.contains(h):
+            del self._missed[seq]  # it has an image to resume from
+            return False
+        return True
+
+    def take_reask(self, seq) -> bool:
+        """`reask_due`, taken: the caller asks again. Once a wait."""
+        if not self.reask_due(seq):
+            return False
+        del self._missed[seq]
         self.reasks += 1
         return True
 

@@ -2499,8 +2499,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # A pool the DP ranks share: seconds a copy that landed stays held for the
     # request it was made for, so other requests' grants cannot evict it before
     # that request is admitted (its `allocate` then claims the blocks and the
-    # hold is let go; so does its deallocation, a new ask for it, or the
-    # deadline). 0 (default): landed blocks are released at once.
+    # hold is let go; so does its deallocation, an ask again under
+    # ATOM_POOL_COPY_REASK_S, or the deadline). A copy of a second ask (for an
+    # image another request's copy did not bring) is held with the first.
+    # 0 (default): landed blocks are released at once.
     "ATOM_POOL_COPY_KEEP_LANDED_S": lambda: _finite_float_env(
         "ATOM_POOL_COPY_KEEP_LANDED_S", 0.0, allow_zero=True
     ),

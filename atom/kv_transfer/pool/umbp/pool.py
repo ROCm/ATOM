@@ -1009,9 +1009,12 @@ class UmbpL1Pool(KVBlockPool):
         self._check_fetch_state()
         if owner in self._fetches or owner in self._asks:
             return True
-        # A new ask for the owner: what an earlier copy kept for it goes back to
-        # the cache (the walk that follows still finds what is indexed).
-        self.release_landed(owner)
+        # A new ask for the owner: what an earlier ask was given is not this
+        # one's (`fetch_size`). What an earlier copy kept held for it stays
+        # held, with this copy's once it lands (`poll_fetches`), until the
+        # owner's admission, its end or the deadline; a caller that takes the
+        # earlier copy for gone lets it go first (`release_landed`).
+        self._given.pop(owner, None)
         if image is not None and not self._raw_units:
             image = None
         if not hashes and image is None:
@@ -1692,8 +1695,10 @@ class UmbpL1Pool(KVBlockPool):
                 # Held for `owner` until its admission claims them
                 # (`release_landed`) or the deadline: other requests' grants
                 # cannot evict a prefix that has just been copied in for it.
+                # What an earlier copy kept for it is held on with them.
+                earlier = self._landed.pop(owner, ((), 0.0))[0]
                 self._landed[owner] = (
-                    kept,
+                    [*earlier, *kept],
                     time.monotonic() + self._keep_landed_s,
                 )
             else:

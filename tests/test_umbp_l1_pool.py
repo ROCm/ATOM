@@ -1118,10 +1118,28 @@ class TestLandedCopyEviction:
         assert b.num_used == 0 and b.landed_expired == 1
         assert all(b.lookup(h) != -1 for h in (1, 2, 3))
 
-    def test_a_new_ask_lets_the_kept_copy_go(self, l1, monkeypatch):
+    def test_a_new_ask_keeps_the_kept_copy_held(self, l1, monkeypatch):
+        # An ask again (for an image another request's copy did not bring):
+        # the first copy still waits for the owner's admission. A caller that
+        # takes it for gone (ATOM_POOL_COPY_REASK_S) lets it go first.
         b = self.landed(l1, monkeypatch, keep_s="60")
         assert not b.fetch_async("s", [], lambda i: toks(i))
+        assert b.num_used == 3 and b.num_indexed == 3
+        b.release_landed("s")
         assert b.num_used == 0 and b.num_reusable_free == 3
+
+    def test_a_second_copy_is_held_with_the_first(self, l1, monkeypatch):
+        monkeypatch.setenv("ATOM_POOL_COPY_KEEP_LANDED_S", "60")
+        # Granted a block at a time: the first copy's grant leaves room.
+        a, b = make_pool(l1, "a", 8), make_pool(l1, "b", 8, grant_batch=1)
+        cache(a, [1, 2, 3, 4, 5])
+        assert b.fetch_async("s", [1, 2, 3], lambda i: toks(i + 1))
+        self.wait(b, "s")
+        assert b.fetch_async("s", [4, 5], lambda i: toks(i + 4))
+        self.wait(b, "s")
+        assert b.num_used == 5 and b.num_indexed == 5
+        b.release_landed("s")
+        assert b.num_used == 0 and b.num_reusable_free == 5
 
 
 class TestLandedCopyAdmission:
@@ -1173,6 +1191,29 @@ class TestLandedCopyAdmission:
             assert rank1.kv.block(block_id).ref_count == 1
         rank1.deallocate(second)
         assert rank1.kv.num_used == 0
+
+    def test_asking_again_after_the_reask_time_lets_the_hold_go(
+        self, ranks, seq_factory
+    ):
+        rank0, rank1 = ranks
+        if not rank1.kv.async_fetch:
+            pytest.skip("the pool copies in the foreground")
+        tokens = list(range(20))
+        first = seq_factory(tokens)
+        rank0.allocate(first, 0)
+        rank0.hash_blocks(first, len(tokens))
+        settle(rank0.kv)
+        second = seq_factory(tokens + [100, 101])
+        assert rank1.shared_prefix_pending(second)
+        land(rank1, second)
+        assert rank1.kv.num_used == 5
+        # ATOM_POOL_COPY_REASK_S takes the copy for gone: its hold goes too.
+        rank1._shared_prefix_reask_s = 0.001
+        rank1._shared_prefix_asked_at[second] -= 1
+        assert rank1.rearm_shared_prefix(second)
+        assert rank1.kv.num_used == 0 and rank1.kv.num_reusable_free == 5
+        assert not rank1.shared_prefix_pending(second)  # nothing left to copy
+        assert rank1.can_allocate(second) == 5
 
     def test_deallocating_a_request_never_admitted_lets_the_hold_go(
         self, ranks, seq_factory

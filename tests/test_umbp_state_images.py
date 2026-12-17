@@ -786,6 +786,43 @@ def _first_image_copy_stops_after(bm, image: int, n: int) -> None:
     client.fetch = fetch_stopping_once
 
 
+def _left_waiting(bm, image):
+    """Two requests over the prefix of image `image`, whose KV and units
+    only the store holds: `first` asks for both, and its copy stops in the
+    KV (`_first_image_copy_stops_after`); `second` waits for `first`'s image
+    while its own copy brings the KV. Returns them."""
+    _first_image_copy_stops_after(bm, image, 2)
+    first, second = _seq(TOKENS[:40] + [7] * 8), _seq(TOKENS[:40] + [8] * 8)
+    assert bm.shared_prefix_pending(first)
+    assert bm.shared_prefix_pending(second)
+    assert bm.state_images.waits(second)
+    assert bm.shared_copy_blocks(second) == 9
+    return first, second
+
+
+def _land_copies(bm, seqs):
+    """Index what the copies of `seqs` bring once landed, asking nothing."""
+    deadline = time.monotonic() + 10
+    while any(bm.kv.fetch_pending(seq.id) for seq in seqs):
+        assert time.monotonic() < deadline, "a copy never landed"
+        time.sleep(0.001)
+        bm.kv.poll_fetches()
+
+
+def _count_probes(model) -> list[int]:
+    """The keys of each probe the service answers from now on."""
+    probes = []
+    fetch = model.fetch
+
+    def counting(pool_id, keys, dst_slots=(), probe_only=False):
+        if probe_only:
+            probes.append(len(keys))
+        return fetch(pool_id, keys, dst_slots, probe_only)
+
+    model.fetch = counting
+    return probes
+
+
 def test_an_image_leaving_hbm_stays_in_the_pool_and_is_claimed_back(pools):
     p = _p()
     images = p.state_images
@@ -1027,17 +1064,15 @@ def test_a_second_ask_counts_the_first_copy_as_copied(pools):
     """A request asking again for an image counts what its first copy
     brought as copied, as the first ask did (`_pool_rebuild`): when the image
     turns out gone, its hit rebuilds on those blocks as without the second
-    ask."""
+    ask. Its counters count the request once: the copied blocks admission
+    leaves unclaimed are those of both copies, and the tail its ask leaves
+    out is counted at the first."""
     # Room for both requests' first copies.
     p = _p(num_blocks=48, state_checkpoint_demand=False)
     image = _turn(p, TOKENS[:40])[8]
     _evict_images(p)
     _spend_pool(p)  # the KV and the image in the store alone
-    _first_image_copy_stops_after(p, image, 2)
-    first, second = _seq(TOKENS[:40] + [7] * 8), _seq(TOKENS[:40] + [8] * 8)
-    assert p.shared_prefix_pending(first)
-    assert p.shared_prefix_pending(second)  # its KV, and `first`'s image
-    assert p.shared_copy_blocks(second) == 9
+    first, second = _left_waiting(p, image)
     model, pool_id = p.kv.umbp._client, p.kv.umbp.pool_id
     model.drop(pool_id, _key(p.state_images.unit_hashes(image)[2]))
     _passes(p, [first, second])
@@ -1045,6 +1080,108 @@ def test_a_second_ask_counts_the_first_copy_as_copied(pools):
     assert fates["image_reasks"] == 1 and fates["image_verify_misses"] == 1
     # Its own copy brought the nine blocks: rebuilt past the ring's rung.
     assert p.can_allocate(second) == 8
+    assert p.allocate(second, 8)
+    funnel = p.checkpoint_funnel()
+    # The first copy's nine blocks, eight of them claimed.
+    assert funnel["pool_copy_blocks_unclaimed"] == 1
+    # The turn's, `first`'s and `second`'s capped tails, each once.
+    assert funnel["pool_ask_capped_blocks"] == 3 + 2 + 2
+
+
+def test_an_ask_again_looks_no_lower_than_the_first_did(pools):
+    """What a request's first copy brought is copied blocks to the rebuild
+    (`_pool_rebuild`), so its ask again for an image looks past the same
+    rebuild rung as the first: an older image below that rung, which the hit
+    would never resume from, is neither probed nor copied."""
+    p = _p(num_blocks=48, state_checkpoint_demand=False)
+    short = _turn(p, TOKENS[:24])[4]
+    long_ = _turn(p, TOKENS[:40])[8]
+    _evict_images(p)
+    _spend_pool(p)  # the KV and both images in the store alone
+    first, second = _left_waiting(p, long_)
+    model, pool_id = p.kv.umbp._client, p.kv.umbp.pool_id
+    model.drop(pool_id, _key(p.state_images.unit_hashes(long_)[2]))
+    probes = _count_probes(model)
+    _passes(p, [first, second])
+    fates = p.state_checkpoint_fates()
+    assert fates["image_reasks"] == 1 and fates["image_verify_misses"] == 1
+    assert probes == [3]  # the longer image's units alone
+    assert fates["image_fetches"] == 0
+    assert not p.paged_state_checkpoints.contains(short)
+    assert p.state_images.catalogue.could_serve(short)
+    assert p.can_allocate(second) == 8
+
+
+@pytest.mark.parametrize("reask", [False, True], ids=["asked_once", "asked_again"])
+def test_asking_again_after_the_reask_time_keeps_the_rebuild(pools, reask):
+    """ATOM_POOL_COPY_REASK_S asks again for a request whose copy landed
+    long ago. The blocks that copy brought are copied blocks still, so the
+    hit resumes on the rebuilt state as after the first ask, not from
+    scratch; and the tail the ask leaves out is counted once."""
+    p = _p(state_checkpoint_demand=False)
+    image = _turn(p, TOKENS[:40])[8]
+    _evict_images(p)
+    p.state_images.catalogue.forget(image)  # no image: the rebuild alone
+    _spend_pool(p)
+    seq = _seq(TOKENS[:40] + [8] * 8)
+    _passes(p, [seq])
+    if reask:
+        p._shared_prefix_reask_s = 0.001
+        p._shared_prefix_asked_at[seq] -= 1
+        assert p.rearm_shared_prefix(seq)
+        _passes(p, [seq])
+    assert p.shared_prefix_reasks == int(reask)
+    assert p.can_allocate(seq) == 8
+    assert p.pool_ask_capped_blocks == 3 + 3  # the turn's, the request's
+
+
+def test_a_copy_kept_for_a_request_stays_held_through_its_second_ask(
+    pools, monkeypatch
+):
+    """ATOM_POOL_COPY_KEEP_LANDED_S: what a request's first copy brought
+    stays held for it while it asks again for an image, so other requests'
+    grants cannot take the KV that image's hit needs; the hold goes at its
+    admission."""
+    monkeypatch.setenv("ATOM_POOL_COPY_KEEP_LANDED_S", "60")
+    p = _p(num_blocks=48, state_checkpoint_demand=False)
+    image = _turn(p, TOKENS[:40])[8]
+    _evict_images(p)
+    _spend_pool(p)
+    first, second = _left_waiting(p, image)
+    _passes(p, [first, second])
+    assert p.state_images.reasks == 1
+    pool = p.kv.umbp
+    kept = pool._landed[second.id][0]
+    assert kept and all(block_id in pool._used for block_id in kept)
+    _spend_pool(p)  # other requests' grants take every free block
+    assert p.can_allocate(second) == 9
+    assert p.allocate(second, 9)
+    assert second.id not in pool._landed
+
+
+def test_a_request_due_to_ask_again_is_asked_by_the_early_copy_alone(pools):
+    """A request due to ask again for an image is in flight to every probe
+    (`shared_prefix_in_flight`), which asks nothing: admission and the early
+    copy ask, the latter within ATOM_POOL_COPY_BUDGET. Its first copy waits
+    for its admission all along, so the budget's backlog counts it before
+    the ask again and after."""
+    p = _p(num_blocks=48, state_checkpoint_demand=False)
+    image = _turn(p, TOKENS[:40])[8]
+    _evict_images(p)
+    _spend_pool(p)
+    first, second = _left_waiting(p, image)
+    _land_copies(p, [first, second])
+    pool = p.kv.umbp
+    asks = pool.copy_asks
+    assert p.shared_copy_backlog([second]) == 9
+    assert p.shared_prefix_in_flight(second)  # due to ask again
+    assert pool.copy_asks == asks and p.state_images.reasks == 0
+    assert p.start_shared_prefix_copy(second)
+    assert pool.copy_asks == asks + 1 and p.state_images.reasks == 1
+    assert p.shared_copy_backlog([second]) == 9 + 3  # and the image's units
+    assert p.shared_prefix_in_flight(second)  # that copy
+    _passes(p, [second])
+    assert p.can_allocate(second) == 9
 
 
 def test_a_copy_stopped_in_its_kv_keeps_the_image_for_the_next_ask(pools):
