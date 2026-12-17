@@ -22,6 +22,10 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import make_sharded_tensors_for_checkpoint
 from torch import nn
 
+from atomrl.lumen.models.dsv4.megatron.indexer_training import (
+    attach_indexer_loss,
+    dsv4_indexer_loss,
+)
 from atomrl.lumen.models.dsv4.megatron.layers import (
     LumenColumnParallelLinear,
     LumenDuplicatedLinear,
@@ -33,12 +37,19 @@ from atomrl.lumen.models.dsv4.ops.compressor import DeepSeekV4Compressor
 from atomrl.lumen.ops.dsv4 import (
     all_gather_cp,
     apply_rotary_emb,
-    fp8_simulate_qat,
+    fake_quant_groups,
+    fake_quant_kv_latent,
+    fake_quant_weight_blockwise,
     get_compress_topk_idxs_cp,
     get_freqs_cis_for_cp,
     get_q_positions_for_cp,
     get_window_topk_idxs_cp,
     wrapped_precompute_freqs_cis,
+)
+from atomrl.lumen.ops.dsv4.packed import (
+    dsv4_packed_layout,
+    packed_compress_topk_idxs,
+    packed_window_topk_idxs,
 )
 from atomrl.lumen.ops.dsv4.sparse_mla import get_sparse_attn_fn
 
@@ -85,6 +96,7 @@ class DeepSeekV4Attention(MegatronModule):
         attention_type: str | None = None,
         cp_comm_type: str | None = None,
         pg_collection=None,
+        is_mtp_layer: bool = False,
     ):
         _enable_deepseek_v4_tf32()
         super().__init__(config=config)
@@ -100,7 +112,9 @@ class DeepSeekV4Attention(MegatronModule):
         self.cp_group = pg_collection.cp if hasattr(pg_collection, "cp") else None
         self.cp_size = self.cp_group.size() if self.cp_group else 1
 
-        layer_id = layer_number - 1
+        # MTP layers are numbered from 1 within the MTP block; the checkpoint's per-layer
+        # lists (compress_ratios) put them after the decoder layers.
+        layer_id = layer_number - 1 + (config.num_layers if is_mtp_layer else 0)
         del layer_number
 
         self.layer_id = layer_id
@@ -119,7 +133,12 @@ class DeepSeekV4Attention(MegatronModule):
             config.dsv4_compress_ratios[layer_id] if config.dsv4_compress_ratios else 0
         )
         self.eps = config.layernorm_epsilon
-        self.use_fp8_qat = config.fp8 is not None
+        self.use_fp8_qat = getattr(config, "lumen_dsv4_linear_fp8", False)
+        self.sample_isolation = getattr(config, "dsv4_sample_isolation", False)
+        self.csa_mode = getattr(config, "dsv4_csa_mode", "sparse")
+        self.indexer_loss_coeff = float(
+            getattr(config, "dsa_indexer_loss_coeff", None) or 0.0
+        )
 
         assert self.o_lora_rank == 1024
         assert self.head_dim == 512
@@ -200,6 +219,7 @@ class DeepSeekV4Attention(MegatronModule):
         self.softmax_scale = self.head_dim**-0.5
         self.sequence_parallel = config.sequence_parallel
 
+        self.indexer = None
         if self.compress_ratio:
             self.compressor = DeepSeekV4Compressor(
                 config=config,
@@ -253,6 +273,12 @@ class DeepSeekV4Attention(MegatronModule):
         x = einops.rearrange(hidden_states, "s b d -> b s d")
 
         bsz, seqlen_local, _ = x.size()
+        layout = dsv4_packed_layout(packed_seq_params, x.device)
+        if layout is not None and not self.sample_isolation:
+            raise ValueError(
+                "DSV4 got several packed samples but sample isolation is off (config.dsv4_sample_isolation); "
+                "they would attend to each other"
+            )
         rope_base = (
             self.config.dsv4_compress_rope_theta
             if self.compress_ratio
@@ -266,9 +292,12 @@ class DeepSeekV4Attention(MegatronModule):
             seqlen_local * self.cp_size,
             x.device,
         )
-        freqs_cis = get_freqs_cis_for_cp(
-            freqs_cis, seqlen_local, self.cp_size, self.cp_group
-        )
+        if layout is None:
+            freqs_cis = get_freqs_cis_for_cp(
+                freqs_cis, seqlen_local, self.cp_size, self.cp_group
+            )
+        else:
+            freqs_cis = freqs_cis[layout.positions]
         win = self.window_size
         ratio = self.compress_ratio
         rd = self.rope_head_dim
@@ -283,34 +312,71 @@ class DeepSeekV4Attention(MegatronModule):
         ).to(q.dtype)
         q = q.clone()
         apply_rotary_emb(q[..., -rd:], freqs_cis)
+        if self.use_fp8_qat:
+            # ATOM's FP8-KV attention kernels take an FP8 query too.
+            q = fake_quant_kv_latent(q, rd)
 
         kv_after_wkv = self.wkv(x)[0]
         kv_vanilla = self.kv_norm(kv_after_wkv)
         kv_vanilla = kv_vanilla.clone()
         apply_rotary_emb(kv_vanilla[..., -rd:], freqs_cis)
         if self.use_fp8_qat:
-            kv_vanilla = kv_vanilla.clone()
-            kv_vanilla[..., : self.nope_head_dim] = fp8_simulate_qat(
-                kv_vanilla[..., : self.nope_head_dim], 64
-            )
+            # Only the NoPE channels are rounded, so this commutes with the RoPE above.
+            kv_vanilla = fake_quant_kv_latent(kv_vanilla, rd)
 
         seqlen_global = seqlen_local * self.cp_size
-        q_positions = get_q_positions_for_cp(
-            seqlen_local, cp_size=self.cp_size, cp_group=self.cp_group, device=x.device
-        )
+        if layout is None:
+            q_positions = get_q_positions_for_cp(
+                seqlen_local,
+                cp_size=self.cp_size,
+                cp_group=self.cp_group,
+                device=x.device,
+            )
+            topk_idxs = get_window_topk_idxs_cp(
+                q_positions, window_size=win, cp_size=self.cp_size, bsz=bsz
+            )
+        else:
+            q_positions = layout.positions
+            topk_idxs = packed_window_topk_idxs(layout, win)
 
-        topk_idxs = get_window_topk_idxs_cp(
-            q_positions, window_size=win, cp_size=self.cp_size, bsz=bsz
+        index_scores = None
+        has_rows = bool(ratio) and (layout is None or layout.rows(ratio).num_rows > 0)
+        indexer_kl = (
+            self.indexer is not None
+            and has_rows
+            and self.indexer_loss_coeff > 0
+            and self.training
         )
-
+        indexer_kl = indexer_kl and torch.is_grad_enabled()
         if self.compress_ratio:
             kv_compress_offset = seqlen_global
-            if self.indexer is not None:
-                x_sbd = einops.rearrange(x, "b s d -> s b d")
-                qr_sbd = einops.rearrange(qr, "b s d -> s b d")
-                if isinstance(self.indexer, V4Indexer):
+            x_sbd = einops.rearrange(x, "b s d -> s b d")
+            qr_sbd = einops.rearrange(qr, "b s d -> s b d")
+            if indexer_kl:
+                # The indexer is trained by the KL only, the main model by the LM loss only.
+                indexer_topk_idxs, index_scores = self.indexer(
+                    x_sbd.detach(),
+                    qr_sbd.detach(),
+                    sp_inputs_already_gathered=True,
+                    with_scores=True,
+                    layout=layout,
+                )
+            if self.indexer is None or self.csa_mode != "sparse" or not has_rows:
+                # Every visible compressed row (C128 layers; C4 layers in dense and warmup).
+                if layout is None:
+                    compress_topk_idxs = get_compress_topk_idxs_cp(
+                        q_positions, ratio=ratio, cp_size=self.cp_size, bsz=bsz
+                    )
+                else:
+                    compress_topk_idxs = packed_compress_topk_idxs(
+                        layout, ratio, kv_compress_offset
+                    )
+            else:
+                if indexer_kl:
+                    compress_topk_idxs = indexer_topk_idxs
+                elif isinstance(self.indexer, V4Indexer):
                     compress_topk_idxs = self.indexer(
-                        x_sbd, qr_sbd, sp_inputs_already_gathered=True
+                        x_sbd, qr_sbd, sp_inputs_already_gathered=True, layout=layout
                     )
                 else:
                     if self.sequence_parallel:
@@ -326,16 +392,17 @@ class DeepSeekV4Attention(MegatronModule):
                     compress_topk_idxs = self.indexer(
                         x_sbd, qr_sbd, mask=indexer_mask, packed_seq_params=None
                     )
-                q_first_invalid_group = (q_positions + 1).unsqueeze(1) // ratio
+                if layout is None:
+                    q_first_invalid_group = (q_positions + 1).unsqueeze(1) // ratio
+                    q_first_group = 0
+                else:
+                    q_first_invalid_group = layout.rows(ratio).token_end.unsqueeze(1)
+                    q_first_group = layout.rows(ratio).token_start.unsqueeze(1)
                 topk_idx_mask = (compress_topk_idxs >= q_first_invalid_group) | (
-                    compress_topk_idxs < 0
+                    compress_topk_idxs < q_first_group
                 )
                 compress_topk_idxs = torch.where(
                     topk_idx_mask, -1, compress_topk_idxs + kv_compress_offset
-                )
-            else:
-                compress_topk_idxs = get_compress_topk_idxs_cp(
-                    q_positions, ratio=ratio, cp_size=self.cp_size, bsz=bsz
                 )
             topk_idxs = torch.cat([topk_idxs, compress_topk_idxs], dim=-1)
         topk_idxs = topk_idxs.int()
@@ -343,7 +410,7 @@ class DeepSeekV4Attention(MegatronModule):
         kv_compress = None
         if self.compress_ratio:
             x_sbd = einops.rearrange(x, "b s d -> s b d")
-            kv_compress_sbd = self.compressor(x_sbd)
+            kv_compress_sbd = self.compressor(x_sbd, layout=layout)
             if kv_compress_sbd is not None:
                 kv_compress = einops.rearrange(kv_compress_sbd, "s b d -> b s d")
 
@@ -364,16 +431,51 @@ class DeepSeekV4Attention(MegatronModule):
 
         kv = _allreduce_kv_grad_fp32(kv, self.tp_group)
 
-        o = _sparse_attn_fn(q, kv, attn_sink, topk_idxs, self.softmax_scale)
+        if indexer_kl:
+            o, lse = _sparse_attn_fn(
+                q, kv, attn_sink, topk_idxs, self.softmax_scale, return_lse=True
+            )
+            kl, kl_sum, coverage = dsv4_indexer_loss(
+                q=q,
+                kv_compress=kv_compress,
+                lse=lse,
+                scale=self.softmax_scale,
+                index_scores=index_scores,
+                compress_topk_idxs=compress_topk_idxs,
+                offset=kv_compress_offset,
+                q_positions=q_positions,
+                coverage_topk=(
+                    self.indexer.index_topk if self.csa_mode == "warmup" else None
+                ),
+            )
+        else:
+            o = _sparse_attn_fn(q, kv, attn_sink, topk_idxs, self.softmax_scale)
 
         apply_rotary_emb(o[..., -rd:], freqs_cis, inverse=True)
 
         o = o.view(bsz, seqlen_local, self.n_local_groups, -1)
-        wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
+        if self.use_fp8_qat:
+            # ATOM runs wo_a as an FP8 GEMM, its input quantized per weight block column.
+            o = fake_quant_groups(o)
+        wo_a = self.wo_a.weight
+        if self.use_fp8_qat:
+            wo_a = fake_quant_weight_blockwise(wo_a)
+        wo_a = wo_a.view(self.n_local_groups, self.o_lora_rank, -1)
         o = torch.einsum("bsgd,grd->bsgr", o, wo_a)
         x, _ = self.wo_b(o.flatten(2))
 
         output = einops.rearrange(x, "b s d -> s b d")
+        if indexer_kl:
+            # finalize_model_grads divides by the global token count in per-token mode.
+            per_token = getattr(self.config, "calculate_per_token_loss", False)
+            output = attach_indexer_loss(
+                output,
+                kl,
+                self.indexer_loss_coeff,
+                self.layer_id,
+                coverage,
+                kl_sum=kl_sum if per_token else None,
+            )
 
         if self.sequence_parallel:
             output = scatter_to_sequence_parallel_region(output, group=self.tp_group)
