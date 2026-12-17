@@ -507,10 +507,27 @@ ARG INSTALL_MOONCAKE=1
 # INSTALL_MOONCAKE_STORE=0 configures WITH_STORE=OFF, for a base on which a
 # Store dependency (cachelib) does not build.
 ARG INSTALL_MOONCAKE_STORE=1
-# Upstream Mooncake main after v0.3.14 (kvcache-ai/Mooncake#5151, THP-backed
-# RDMA Store segments); includes the RD-atomic QP depth clamp (#4312).
-ARG MOONCAKE_REPO="https://github.com/kvcache-ai/Mooncake.git"
-ARG MOONCAKE_COMMIT="206d6340a8b578f44519ccef90bdbfe8483d0231"
+# Mooncake with the UALink device relay for the Store: kvcache-ai/Mooncake#6443
+# (Store protocol "hip", DRAM relayed through device memory over all GPUs) merged
+# with #5478 (HipTransport over UALink fabric handles), plus a relay that also
+# carries transfers whose local buffer is device memory, such as the HBM staging
+# pool of ATOM's mooncake_store connector (MC_STORE_DEVICE_RELAY_DEVICE_SOURCE,
+# default on). With mooncake_store.protocol "hip" and MC_STORE_DEVICE_RELAY_SIZE_MB
+# set on the workers and the DRAM owner, a prefill node reads and writes a decode
+# node's DRAM over UALink (same vPOD) instead of the network.
+# The previous pin, upstream main after v0.3.14, is
+# MOONCAKE_REPO=https://github.com/kvcache-ai/Mooncake.git
+# MOONCAKE_COMMIT=206d6340a8b578f44519ccef90bdbfe8483d0231.
+ARG MOONCAKE_REPO="https://github.com/georgelin0825/Mooncake.git"
+ARG MOONCAKE_COMMIT="a24dd2ea4ec609c7525b38a920d4cb6d96e6556a"
+# nanobind for Mooncake's Python bindings. An older nanobind already in the venv
+# (2.10) is found first and fails the build, so this one is installed explicitly.
+ARG MOONCAKE_NANOBIND_VERSION="2.13.*"
+# The relay crosses trays only through HIP fabric handles. Builds for gfx1250
+# (MI455X, UALink) fail when CMake does not find hipMemHandleTypeFabric; other
+# archs only warn. Set MOONCAKE_REQUIRE_HIP_FABRIC=0 to only warn everywhere.
+ARG MOONCAKE_REQUIRE_HIP_FABRIC=auto
+ARG GPU_ARCH
 ARG MOONCAKE_GO_VERSION="1.26.10"
 ARG MOONCAKE_GO_SHA256="ccfe7ae822d2c2f41f4fe7c956199967a4dac22d0ee0d2b2bfdb440aab3b20c5"
 ARG USE_HIP_DMABUF=ON
@@ -593,8 +610,12 @@ RUN if [ "${INSTALL_MOONCAKE}" = "1" ]; then \
                    /opt/rocm/lib64/cmake/hsa-runtime64/hsa-runtime64Config.cmake; do \
             if [ -f "${cfg}" ]; then HSA_PREFIXS="$(dirname "$(dirname "$(dirname "${cfg}")")"):${HSA_PREFIXS}"; fi; \
         done; \
+        "${VENV_PYTHON}" -m pip install --no-cache-dir "nanobind==${MOONCAKE_NANOBIND_VERSION}" \
+          || { echo "ERROR: could not install nanobind ${MOONCAKE_NANOBIND_VERSION}"; exit 1; }; \
+        NANOBIND_DIR="$("${VENV_PYTHON}" -m nanobind --cmake_dir)"; \
         mkdir -p /app/mooncake/build && cd /app/mooncake/build \
         && cmake .. -DUSE_HIP=ON -DUSE_HIP_DMABUF=${USE_HIP_DMABUF} -DUSE_ETCD=ON \
+             -DPython3_EXECUTABLE="${VENV_PYTHON}" -Dnanobind_DIR="${NANOBIND_DIR}" \
              -DENABLE_MULTI_PROTOCOL=ON \
              -DWITH_TE=ON -DWITH_STORE=${MC_WITH_STORE} -DWITH_STORE_RUST=OFF \
              -DBUILD_UNIT_TESTS=OFF -DBUILD_EXAMPLES=OFF \
@@ -606,6 +627,15 @@ RUN if [ "${INSTALL_MOONCAKE}" = "1" ]; then \
              || { echo "ERROR: Mooncake multi-protocol support is required for cross-host RDMA with HIP"; exit 1; }; } \
         && { grep -qx "WITH_STORE:BOOL=${MC_WITH_STORE}" CMakeCache.txt \
              || { echo "ERROR: Mooncake was not configured WITH_STORE=${MC_WITH_STORE}"; exit 1; }; } \
+        && need_fabric=0 \
+        && case "${MOONCAKE_REQUIRE_HIP_FABRIC}:${GPU_ARCH}" in 1:*|auto:*gfx1250*) need_fabric=1 ;; esac \
+        && if grep -q "HIP fabric handle support is enabled" /tmp/mooncake-cmake.log; then \
+             echo "Mooncake HIP fabric handles: enabled (UALink device relay across trays)"; \
+           elif [ "${need_fabric}" = "1" ]; then \
+             echo "ERROR: HIP fabric handles not found; the Store device relay cannot cross trays (GPU_ARCH=${GPU_ARCH})"; exit 1; \
+           else \
+             echo "WARNING: HIP fabric handles not found; the Store device relay stays within one tray"; \
+           fi \
         && if [ "${USE_HIP_DMABUF}" = "ON" ]; then \
              grep -q "HIP dmabuf MR registration enabled" /tmp/mooncake-cmake.log \
                || { echo "ERROR: HIP dma-buf was not enabled (hsa-runtime64 missing?)"; \
