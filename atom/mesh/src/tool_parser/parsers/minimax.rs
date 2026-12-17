@@ -1134,6 +1134,35 @@ mod tests {
         assert_eq!(complete_args(&output, &tools).await, json!({"ids": [1, 2]}));
     }
 
+    /// A `type` array (OpenAI strict mode's optional field) reads a list by its
+    /// `array` member and a leaf by its first type that parses.
+    #[tokio::test]
+    async fn a_type_array_reads_an_optional_list_and_an_optional_integer() {
+        let tools = one_tool(json!({"type": "object", "properties": {
+            "ids": {"type": ["array", "null"], "items": {"type": "integer"}},
+            "count": {"type": ["integer", "null"]}
+        }}));
+        let output = m3(&[
+            "",
+            "<tool_call>",
+            r#"<invoke name="f">"#,
+            "<ids>",
+            "<item>1",
+            "</item>",
+            "<item>2",
+            "</item>",
+            "</ids>",
+            "<count>5",
+            "</count>",
+            "</invoke>",
+            "</tool_call>",
+        ]);
+        assert_eq!(
+            complete_args(&output, &tools).await,
+            json!({"ids": [1, 2], "count": 5})
+        );
+    }
+
     /// A schema without `type` is a list by its `items` and an object by its
     /// `properties`.
     #[tokio::test]
