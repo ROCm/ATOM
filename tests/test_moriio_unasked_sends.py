@@ -21,8 +21,11 @@ the producer, and with every state slot held the producer admits nothing.
 - Either mode: each decode picks its own, so a prefill keeps the wait in
   either; a decode in read mode starts no read past the deadline the handoff
   names, and its done-notify ends the wait.
-- A request the prefill ends without a handoff (an abort after its final
-  forward) is withdrawn from the wait rather than released an hour later.
+- The wait starts at the handoff, which the prefill's scheduler tells its
+  workers with the next metadata, not at the forward: a request ended
+  without a handoff takes none, and a hold between the forward and the
+  handoff neither shortens the decode's read window nor releases the source
+  before it is handed off.
 - A decode rank that runs no further step after an abort still sends the
   release: the idle drain builds and dispatches it.
 - A push asked for in time is served and released as before.
@@ -149,6 +152,14 @@ def reports(conn):
     ]
 
 
+def hand_off(moriio, conn, *transfer_ids):
+    """The scheduler's word that it handed these off, as its next metadata
+    carries it to the worker: the wait starts now."""
+    meta = moriio.MoRIIOConnectorMetadata()
+    meta.handed_off_sends = set(transfer_ids)
+    conn.start_load_kv(meta)
+
+
 def ask(conn, write_path, transfer_id=9, **extra):
     conn._write_requests.put(write_path.push_request(transfer_id=transfer_id, **extra))
     conn._service_write_requests()
@@ -258,7 +269,7 @@ def output(seq_id, tokens):
 class TestUnaskedSends:
     def test_an_ask_in_time_ends_the_wait(self, moriio):
         sends = moriio._UnaskedSends(TIMEOUT_S, DRAIN_S)
-        sends.ready(9, now=0.0)
+        sends.handed_off(9, now=0.0)
         assert sends.ask(9, now=TIMEOUT_S)
         assert sends.expire(now=1e9) == []
         # A second consumer rank asking for the same transfer is not refused.
@@ -266,7 +277,7 @@ class TestUnaskedSends:
 
     def test_a_late_ask_is_refused_and_the_source_held_for_the_drain(self, moriio):
         sends = moriio._UnaskedSends(TIMEOUT_S, DRAIN_S)
-        sends.ready(9, now=0.0)
+        sends.handed_off(9, now=0.0)
         assert not sends.ask(9, now=TIMEOUT_S + 1)
         assert sends.expire(now=TIMEOUT_S + DRAIN_S - 1) == []
         assert sends.expire(now=TIMEOUT_S + DRAIN_S) == [9]
@@ -276,37 +287,46 @@ class TestUnaskedSends:
     def test_waits_expire_oldest_first_and_no_later(self, moriio):
         sends = moriio._UnaskedSends(TIMEOUT_S, DRAIN_S)
         for transfer_id, ready_at in ((1, 0.0), (2, 1.0), (3, 2.0)):
-            sends.ready(transfer_id, now=ready_at)
+            sends.handed_off(transfer_id, now=ready_at)
         assert sends.expire(now=TIMEOUT_S + DRAIN_S + 1.5) == [1, 2]
         assert sends.expire(now=TIMEOUT_S + DRAIN_S + 2) == [3]
 
-    def test_an_ask_before_the_ready_event_starts_no_wait(self, moriio):
-        """A consumer asks once the head rank answered, which can be before
-        this rank recorded its forward (`_source_ready`)."""
+    def test_an_ask_before_the_word_of_the_handoff_starts_no_wait(self, moriio):
+        """A consumer acts on the scheduler's answer, which can beat the
+        metadata that tells the workers of it."""
         sends = moriio._UnaskedSends(TIMEOUT_S, DRAIN_S)
         assert sends.ask(9, now=0.0)
-        sends.ready(9, now=1.0)
+        sends.handed_off(9, now=1.0)
         assert sends.expire(now=1e9) == []
 
     def test_a_release_before_any_ask_refuses_a_later_one(self, moriio):
         sends = moriio._UnaskedSends(TIMEOUT_S, DRAIN_S)
-        sends.ready(9, now=0.0)
+        sends.handed_off(9, now=0.0)
         assert sends.release(9)
         assert not sends.ask(9, now=1.0)
-        # A late ready event, or the timeout, does not release it twice.
-        sends.ready(9, now=2.0)
+        # A late word of the handoff, or the timeout, does not release it twice.
+        sends.handed_off(9, now=2.0)
         assert sends.expire(now=1e9) == []
+
+    def test_a_release_before_the_word_of_the_handoff_starts_no_wait(self, moriio):
+        """A read's done-notify can beat the metadata telling the workers of
+        the handoff it was read from."""
+        sends = moriio._UnaskedSends(TIMEOUT_S, DRAIN_S)
+        assert sends.release(9)
+        sends.handed_off(9, now=1.0)
+        assert sends.expire(now=1e9) == []
+        assert not sends.ask(9, now=2.0)
 
     def test_a_release_after_the_ask_is_the_ordinary_one(self, moriio):
         sends = moriio._UnaskedSends(TIMEOUT_S, DRAIN_S)
-        sends.ready(9, now=0.0)
+        sends.handed_off(9, now=0.0)
         assert sends.ask(9, now=1.0)
         assert not sends.release(9)
 
     def test_what_it_remembers_is_bounded(self, moriio):
         sends = moriio._UnaskedSends(TIMEOUT_S, DRAIN_S, kept=2)
         for transfer_id in (1, 2, 3):
-            sends.ready(transfer_id, now=0.0)
+            sends.handed_off(transfer_id, now=0.0)
             sends.release(transfer_id)
         assert len(sends._released) == 2
         assert not sends.ask(3, now=1.0)
@@ -367,6 +387,7 @@ class TestProducer:
                 conn._unasked_sends = None
             with at(moriio, clock):
                 conn.record_kv_cache_ready([9])
+                hand_off(moriio, conn, 9)
                 clock.now += TIMEOUT_S - 1
                 ask(conn, write_path)
                 conn._service_write_requests()
@@ -388,6 +409,7 @@ class TestProducer:
         conn = producer(moriio, write_path)
         with at(moriio, clock):
             conn.record_kv_cache_ready([9])
+            hand_off(moriio, conn, 9)
             clock.now += TIMEOUT_S + 1
             ask(conn, write_path)
             # Refused before anything is posted; the consumer is told.
@@ -418,6 +440,7 @@ class TestProducer:
         conn = producer(moriio, write_path)
         with at(moriio, clock), caplog.at_level(logging.WARNING, logger="atom"):
             conn.record_kv_cache_ready([9, 10])
+            hand_off(moriio, conn, 9, 10)
             clock.now += TIMEOUT_S + DRAIN_S
             out = conn.get_finished()
             ask(conn, write_path)
@@ -434,6 +457,7 @@ class TestProducer:
         with at(moriio, clock):
             for conn in stages:
                 conn.record_kv_cache_ready([9])
+                hand_off(moriio, conn, 9)
             clock.now += TIMEOUT_S + 1
             for conn in stages:
                 ask(conn, write_path, decode_tp_size=1, decode_tp_rank=0)
@@ -452,7 +476,7 @@ class TestProducer:
     def test_stage_0_releases_only_once_a_later_stage_push_has_drained(
         self, moriio, write_path
     ):
-        """A later stage records its forward after stage 0's, so its own
+        """A later stage hears of the handoff after stage 0, so its own
         timeout ends later: an ask it takes then may still be pushing when
         stage 0's ends. Stage 0 waits the drain on top."""
         clock = Clock()
@@ -461,8 +485,11 @@ class TestProducer:
         stage1._write_blocks = lambda request, engine_id: stage1.statuses
         with at(moriio, clock):
             stage0.record_kv_cache_ready([9])
+            hand_off(moriio, stage0, 9)
+            # The head's metadata reaches a later stage behind its batches.
             clock.now += 2.0
             stage1.record_kv_cache_ready([9])
+            hand_off(moriio, stage1, 9)
             clock.now += TIMEOUT_S - 1
             for conn in (stage0, stage1):
                 ask(conn, write_path, decode_tp_size=1, decode_tp_rank=0)
@@ -490,6 +517,7 @@ class TestProducer:
         conn = producer(moriio, write_path, stage=0)
         with at(moriio, clock):
             conn.record_kv_cache_ready([9])
+            hand_off(moriio, conn, 9)
             conn._record_release(9, 1, 0)
             assert conn.done_sending == {9}
             assert not conn._source_ready(9)
@@ -519,6 +547,7 @@ class TestProducer:
         ]
         with at(moriio, clock):
             conn.record_kv_cache_ready([9, 10])
+            hand_off(moriio, conn, 9, 10)
             listen(moriio, conn, frames)
             assert conn.done_sending == {9, 10}
             conn.done_sending.clear()
@@ -599,7 +628,9 @@ class TestDecodeScheduler:
         seq = self.seq(**remote_params())
         seq.leave_reason = "max_tokens"
         prefill.request_finished(seq)
-        assert not prefill.build_connector_meta().has_work()
+        meta = prefill.build_connector_meta()
+        # Only the word of its handoff, for its own workers.
+        assert not meta.reqs_to_release and meta.handed_off_sends == {7}
 
 
 def decode_rank(write_path, *, tp=(1, 0)):
@@ -685,9 +716,8 @@ def prefill(moriio, monkeypatch):
     return sched
 
 
-def prefilled(sched, prompt=(1, 2, 3, 4)):
-    """A request run through its prefill, finished and handed off: its source
-    is held for the push (and so is the only state slot)."""
+def scheduled(sched, prompt=(1, 2, 3, 4)):
+    """A request whose prefill the scheduler has just scheduled."""
     seq = Sequence(
         list(prompt),
         4,
@@ -696,9 +726,28 @@ def prefilled(sched, prompt=(1, 2, 3, 4)):
     )
     sched.add(seq)
     sched.schedule()
+    return seq
+
+
+def finish(sched, seq):
+    """The step's output reaches the scheduler: the request finishes, and is
+    handed off unless it was aborted."""
     sched.postprocess(list(sched.running), output(seq.id, [10]))
+
+
+def prefilled(sched, rank=None, prompt=(1, 2, 3, 4)):
+    """A request run through its prefill, finished and handed off: its source
+    is held for the push (and so is the only state slot). ``rank``, a producer
+    rank, records the forward and then hears of the handoff from the
+    scheduler's next metadata."""
+    seq = scheduled(sched, prompt)
+    if rank is not None:
+        rank.record_kv_cache_ready([seq.id])
+    finish(sched, seq)
     assert seq.id in sched.deferred_free_blocks
     assert seq.block_table and seq.state_slot >= 0
+    if rank is not None:
+        rank.start_load_kv(sched.kv_connector.build_connector_meta())
     return seq
 
 
@@ -713,11 +762,10 @@ class TestEndToEnd:
         self, moriio, write_path, prefill, monkeypatch, how
     ):
         clock = Clock()
-        seq = prefilled(prefill)
-        assert not admits_another(prefill)
         stage0 = producer(moriio, write_path, stage=0)
         with at(moriio, clock):
-            stage0.record_kv_cache_ready([seq.id])
+            seq = prefilled(prefill, stage0)
+        assert not admits_another(prefill)
 
         # The decode: the request waits for blocks there, then ends.
         monkeypatch.setenv("ATOM_HOST_IP", "10.0.0.2")
@@ -757,10 +805,9 @@ class TestEndToEnd:
         self, moriio, write_path, prefill
     ):
         clock = Clock()
-        seq = prefilled(prefill)
         stage0 = producer(moriio, write_path, stage=0)
         with at(moriio, clock):
-            stage0.record_kv_cache_ready([seq.id])
+            seq = prefilled(prefill, stage0)
             clock.now += TIMEOUT_S + DRAIN_S - 1
             prefill._update_from_kv_xfer_finished(stage0.get_finished())
             assert seq.id in prefill.deferred_free_blocks
@@ -830,6 +877,7 @@ class TestEitherMode:
         conn._unasked_sends = moriio._UnaskedSends.for_producer(drain_s=DRAIN_S)
         with at(moriio, clock):
             conn.record_kv_cache_ready([9])
+            hand_off(moriio, conn, 9)
             clock.now += TIMEOUT_S + 1
             ask(conn, write_path)
             clock.now += DRAIN_S
@@ -849,6 +897,10 @@ class TestEitherMode:
         assert handoff["source_deadline"] == 5000.0 + TIMEOUT_S
         meta = ConnectorMetadata._build_req_meta(7, [5], relayed(handoff))
         assert meta.source_deadline == handoff["source_deadline"]
+        # The workers hear of it with the next metadata, idle or not.
+        assert prefill.has_pending_work()
+        assert prefill.build_connector_meta().handed_off_sends == {7}
+        assert not prefill.has_pending_work()
 
     def test_without_a_timeout_none_is_named_and_reads_go_as_before(
         self, moriio, write_path, monkeypatch
@@ -859,6 +911,7 @@ class TestEitherMode:
         seq = ended_prefill(leave_reason="max_tokens")
         prefill.request_finished(seq)
         assert "source_deadline" not in seq.kv_transfer_params_output
+        assert not prefill.has_pending_work()
         rank = read_rank(write_path)
         with mock.patch.object(moriio, "time", Clock(1e12)):
             rank._issue_read_for_req("d1", read_meta())
@@ -895,8 +948,7 @@ class TestEitherMode:
         p_rank = producer(moriio, write_path)
         p_rank.transfer_mode = "read"
         with at(moriio, clock):
-            seq = prefilled(sched)
-            p_rank.record_kv_cache_ready([seq.id])
+            seq = prefilled(sched, p_rank)
         handoff = relayed(seq.kv_transfer_params_output)
         meta = ConnectorMetadata._build_req_meta("d1", [5], handoff)
         rank = read_rank(write_path)
@@ -913,70 +965,124 @@ class TestEitherMode:
 
 
 # ---------------------------------------------------------------------------
-# A request the prefill ends without a handoff is withdrawn from the wait
+# The wait starts at the handoff, not at the prefill's forward
 # ---------------------------------------------------------------------------
 
 
-class TestWithdrawnSends:
-    def test_an_abort_after_the_final_forward_leaves_no_wait(
+def one_slot_prefill(moriio, monkeypatch):
+    """A prefill without PP: the real scheduler, holding one state slot, at
+    the test's timeout."""
+    monkeypatch.setenv("ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S", str(TIMEOUT_S))
+    monkeypatch.setenv("ATOM_HOST_IP", P_HOST)
+    sched = Scheduler(
+        MockConfig(pool_entries={"state": 1}, pool_entries_per_req={"state": 1})
+    )
+    sched.kv_connector = moriio_scheduler(moriio, "kv_producer")
+    return sched
+
+
+class TestTheWaitStartsAtTheHandoff:
+    def test_a_hold_before_the_handoff_leaves_the_read_window_whole(
+        self, moriio, write_path, monkeypatch
+    ):
+        """The output reaches the scheduler a hold after the forward (a
+        deferred output, a paused engine), longer than the drain. A decode
+        reads until the deadline the handoff names, so the source must stay
+        until a drain past it, not a drain past the wait from the forward."""
+        sched = one_slot_prefill(moriio, monkeypatch)
+        clock = Clock()
+        p_rank = producer(moriio, write_path)
+        with at(moriio, clock):
+            seq = scheduled(sched)
+            p_rank.record_kv_cache_ready([seq.id])
+            clock.now += 2 * DRAIN_S
+            finish(sched, seq)
+            p_rank.start_load_kv(sched.kv_connector.build_connector_meta())
+            deadline = seq.kv_transfer_params_output["source_deadline"]
+            clock.now = deadline - 1
+            assert p_rank.get_finished().finished_sending == set()
+            rank = read_rank(write_path)
+            handoff = relayed(seq.kv_transfer_params_output)
+            rank._issue_read_for_req(
+                "d1", ConnectorMetadata._build_req_meta("d1", [5], handoff)
+            )
+            assert rank.reads == ["d1"]
+            # The read may still be running until a drain past the deadline.
+            clock.now = deadline + DRAIN_S - 0.5
+            assert p_rank.get_finished().finished_sending == set()
+            clock.now = deadline + DRAIN_S
+            out = p_rank.get_finished()
+        assert out.finished_sending == {seq.id}
+        sched._update_from_kv_xfer_finished(out)
+        assert not seq.block_table and admits_another(sched)
+
+    def test_a_hold_past_the_whole_wait_still_hands_the_source_off(
+        self, moriio, write_path, monkeypatch
+    ):
+        """Longer than the wait and the drain together: nothing is released
+        before the handoff (whose report would find no claim, and leave the
+        claim taken after it unreleased), and a push asked for in time after
+        it is served."""
+        sched = one_slot_prefill(moriio, monkeypatch)
+        clock = Clock()
+        p_rank = producer(moriio, write_path)
+        with at(moriio, clock):
+            seq = scheduled(sched)
+            p_rank.record_kv_cache_ready([seq.id])
+            clock.now += TIMEOUT_S + DRAIN_S + 5
+            assert p_rank.get_finished().finished_sending == set()
+            finish(sched, seq)
+            assert seq.id in sched.deferred_free_blocks
+            p_rank.start_load_kv(sched.kv_connector.build_connector_meta())
+            clock.now += 1
+            ask(p_rank, write_path, transfer_id=seq.id)
+            out = p_rank.get_finished()
+        assert p_rank.pushed == [seq.id]
+        assert reports(p_rank) == [{"decode_req_id": "d1", "ok": True}]
+        assert out.finished_sending == {seq.id}
+        sched._update_from_kv_xfer_finished(out)
+        assert not seq.block_table and admits_another(sched)
+
+    def test_an_abort_after_the_final_forward_takes_no_wait(
         self, moriio, write_path, prefill, caplog
     ):
-        """Its workers started the wait when the final chunk's forward ended;
-        the abort takes no send claim and frees the blocks, and every stage
-        learns it with the head's next metadata: nothing is released an hour
-        later, nothing logged, and an ask for it is refused."""
+        """Its forward ran on every stage, but the abort hands nothing off: no
+        claim, its blocks freed, nothing for the workers to wait for, and
+        nothing released or logged an hour later."""
         clock = Clock()
-        seq = Sequence(
-            [1, 2, 3, 4],
-            4,
-            sampling_params=SamplingParams(max_tokens=1),
-            has_per_req_cache=True,
-        )
-        prefill.add(seq)
-        prefill.schedule()
+        seq = scheduled(prefill)
         stages = [producer(moriio, write_path, stage=s) for s in (0, 1)]
         with at(moriio, clock):
             for conn in stages:
                 conn.record_kv_cache_ready([seq.id])
         assert prefill.abort_request(seq.id)
-        prefill.postprocess(list(prefill.running), output(seq.id, [10]))
+        finish(prefill, seq)
         assert seq.leave_reason == "aborted"
         assert seq.kv_transfer_params_output is None
         assert seq.id not in prefill.deferred_free_blocks
-        connector = prefill.kv_connector
-        assert connector.has_pending_work()
-        meta = connector.build_connector_meta()
-        assert meta.has_work() and meta.withdrawn_sends == {seq.id}
-        assert not connector.has_pending_work()
+        assert not prefill.kv_connector.has_pending_work()
         with at(moriio, clock), caplog.at_level(logging.WARNING, logger="atom"):
-            for conn in stages:
-                conn.start_load_kv(meta)
             clock.now += TIMEOUT_S + DRAIN_S + 1
             outs = [conn.get_finished() for conn in stages]
-            ask(stages[0], write_path, seq.id, decode_tp_size=1, decode_tp_rank=0)
         assert [out.finished_sending for out in outs] == [set(), set()]
         assert "not taken by a decode" not in caplog.text
-        assert stages[0].pushed == []
-        assert reports(stages[0]) == [
-            {"decode_req_id": "d1", "ok": False, "pp_rank": 0}
-        ]
 
-    def test_without_a_timeout_nothing_is_withdrawn(self, moriio, monkeypatch):
+    def test_without_a_timeout_no_handoff_is_told(self, moriio, monkeypatch):
         monkeypatch.setenv("ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S", "0")
         monkeypatch.setenv("ATOM_HOST_IP", P_HOST)
         prefill = moriio_scheduler(moriio, "kv_producer")
-        prefill.request_finished(ended_prefill(leave_reason="aborted"))
+        prefill.request_finished(ended_prefill(leave_reason="max_tokens"))
         assert not prefill.has_pending_work()
         assert not prefill.build_connector_meta().has_work()
 
-    def test_a_prefill_with_transfer_slots_hands_them_over_too(
+    def test_a_prefill_with_transfer_slots_tells_its_handoffs_too(
         self, moriio, monkeypatch
     ):
         monkeypatch.setenv("ATOM_HOST_IP", P_HOST)
         prefill = moriio_scheduler(moriio, "kv_producer", slots=8)
-        prefill.request_finished(ended_prefill(leave_reason="aborted"))
+        prefill.request_finished(ended_prefill(leave_reason="max_tokens"))
         meta = prefill.build_connector_meta()
-        assert meta.withdrawn_sends == {7} and not meta.state_stages
+        assert meta.handed_off_sends == {7} and not meta.state_stages
 
 
 # ---------------------------------------------------------------------------

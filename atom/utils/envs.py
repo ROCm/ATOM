@@ -326,7 +326,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # MoRIIO P/D, prefill side, whatever its own mode (each decode picks its
     # mode): how long a finished prefill's KV (and its per-request state slot)
-    # waits for its decode to take it. A later push request is refused, a read
+    # waits for its decode to take it, from the prefill's handoff (its answer)
+    # rather than its forward. A later push request is refused, a read
     # starts no later than the deadline the handoff names, and the prefill
     # releases the source a write timeout plus ATOM_PD_FAILED_WRITE_HOLD_S
     # later. Bounds only the wait for the first ask: under PP, or when one
