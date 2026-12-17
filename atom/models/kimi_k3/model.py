@@ -104,6 +104,15 @@ _MOE_ROW_SHARD_MIN_TOKENS = 4096
 _MOE_ROW_SHARD_TP_SIZE = 8
 
 
+def _kda_route(kda_metadata) -> str:
+    """This step's KDA prefill route: "main" (row conv, gathered state, head
+    re-run), "paged" (tile conv, FlashKDA on the state pool) or "split" (paged,
+    cut at the interior checkpoints). Kimi's own builder sets it once a step
+    (`_KimiMLAGDNCommon.finish_prefill`); any other builder's metadata (the
+    plugins') carries none and keeps main's."""
+    return getattr(kda_metadata, "kda_route", "main")
+
+
 @lru_cache(maxsize=32)
 def _log_fused_kda_route(
     tp_size, max_seqs, num_heads, capacity, one_wave=0, lean_min=0
@@ -1462,7 +1471,7 @@ class KimiKDAAttention(nn.Module):
         self.base_linear_attention = True
         # aiter's public prefill ops, bound once: the KDA recurrence and the
         # token x channel tile conv a step off main's path runs
-        # (`GDNAttentionMetadata.kda_route`).
+        # (`_kda_route`).
         from aiter.ops.triton.gated_delta_net.causal_conv1d_prefill import (
             causal_conv1d_split_qkv_triton_tile_fn,
         )
@@ -1818,7 +1827,7 @@ class KimiKDAAttention(nn.Module):
         tile conv on a step the builder routed off main's path (no state fork),
         else the row kernel."""
         md = kda_metadata
-        if md.kda_route != "main":
+        if _kda_route(md) != "main":
             return self._tile_conv(
                 mixed_qkv.transpose(0, 1),
                 self.conv_weight,
@@ -1879,7 +1888,7 @@ class KimiKDAAttention(nn.Module):
         step's checkpoints; returns ``[1, T, heads, head_dim]``. ``initial`` is
         None off main's path (``kda_route`` paged or split), else the gathered
         initial states."""
-        if kda_metadata.kda_route == "split":
+        if _kda_route(kda_metadata) == "split":
             return run_checkpoint_split(
                 self,
                 q,
@@ -2083,7 +2092,7 @@ class KimiKDAAttention(nn.Module):
             # None off main's path: the kernels read the pool in place.
             initial = (
                 None
-                if kda_metadata.kda_route != "main"
+                if _kda_route(kda_metadata) != "main"
                 else gather_kda_initial_state(
                     ssm_state, state_indices_in, kda_metadata.has_initial_state
                 )
@@ -2423,7 +2432,7 @@ class KimiKDAAttention(nn.Module):
         # None off main's path: the kernels read the pool in place.
         initial = (
             None
-            if kda_metadata.kda_route != "main"
+            if _kda_route(kda_metadata) != "main"
             else gather_kda_initial_state(
                 ssm_state, state_indices_in, kda_metadata.has_initial_state
             )
