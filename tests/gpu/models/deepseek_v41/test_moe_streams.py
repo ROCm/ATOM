@@ -69,7 +69,7 @@ def test_backbone_gives_every_moe_the_one_stream_it_made(
 
 
 def test_draft_forks_on_the_stream_it_is_handed(
-    single_rank, unallocated_moe, build_v41, created_streams
+    single_rank, unallocated_moe, build_v41, created_streams, monkeypatch
 ):
     """The draft forks too, on the backbone's stream rather than one of its own.
 
@@ -82,6 +82,7 @@ def test_draft_forks_on_the_stream_it_is_handed(
     second stream inside the propose graph's capture; the backbone's own decode
     graph already does exactly that, so the capture was never the obstacle.
     """
+    monkeypatch.setattr(envs, "ATOM_DSPARK_SHARED_EXPERT_INLINE", False, raising=False)
     handed = FakeStream()
     instance = build_v41("draft", alt_stream=handed)
 
@@ -90,3 +91,21 @@ def test_draft_forks_on_the_stream_it_is_handed(
     assert instance.mtp
     for block in instance.mtp:
         assert block.ffn.alt_stream is handed
+
+
+def test_draft_shared_expert_inline_by_default(
+    single_rank, unallocated_moe, build_v41, created_streams, monkeypatch
+):
+    """By default (ATOM_DSPARK_SHARED_EXPERT_INLINE) the draft does not fork:
+    its graph has no side branch for HIP to bind to a hardware queue, so no
+    rank runs the shared expert after the routed combine (DEP4 MI355X: the
+    ranks whose branch shared the launch queue reached each draft MoE ~50 us
+    late)."""
+    monkeypatch.setattr(envs, "ATOM_DSPARK_SHARED_EXPERT_INLINE", True, raising=False)
+    instance = build_v41("draft", alt_stream=FakeStream())
+
+    assert created_streams == []
+    assert instance.alt_stream is None
+    assert instance.mtp
+    for block in instance.mtp:
+        assert block.ffn.alt_stream is None
