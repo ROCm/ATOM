@@ -315,20 +315,48 @@ def canonical_tool_parameters(schema):
     ``additionalProperties: false`` and no ``patternProperties``) is dropped; ``enum`` values the
     ``type`` forbids are dropped, and the ``enum`` too if none is left. A
     lone ``anyOf`` branch beside annotations only stands for the schema, so
-    a grammar holds a value to it. Everything else is kept.
+    a grammar holds a value to it, unless a ``$ref`` points into that
+    ``anyOf`` (it would then name nothing). Everything else is kept.
     """
+    pointed = set()  # the paths of the nodes whose anyOf a local $ref enters
+    stack = [schema]
+    while stack:  # not recursive: keywords no check reads may nest deep
+        node = stack.pop()
+        if isinstance(node, list):
+            stack.extend(node)
+        elif isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/"):
+                path = [
+                    part.replace("~1", "/").replace("~0", "~")
+                    for part in unquote(ref[2:]).split("/")
+                ]
+                pointed.update(
+                    tuple(path[:i]) for i, part in enumerate(path) if part == "anyOf"
+                )
+            stack.extend(node.values())
+    return _canonical(schema, (), pointed)
+
+
+def _canonical(schema, path: tuple, pointed: set):
+    """``canonical_tool_parameters`` for the node at ``path``."""
     if not isinstance(schema, dict):
         return schema
     out = dict(schema)
     for key in _MAPS:
         if isinstance(out.get(key), dict):
-            out[key] = {n: canonical_tool_parameters(v) for n, v in out[key].items()}
+            out[key] = {
+                n: _canonical(v, (*path, key, n), pointed) for n, v in out[key].items()
+            }
     for key in _SINGLES:
         if key in out:
-            out[key] = canonical_tool_parameters(out[key])
+            out[key] = _canonical(out[key], (*path, key), pointed)
     for key in _ARRAYS:
         if isinstance(out.get(key), list):
-            out[key] = [canonical_tool_parameters(v) for v in out[key]]
+            out[key] = [
+                _canonical(v, (*path, key, str(i)), pointed)
+                for i, v in enumerate(out[key])
+            ]
     if (
         "required" in out
         and out.get("additionalProperties") is False
@@ -363,6 +391,7 @@ def canonical_tool_parameters(schema):
         and len(branches) == 1
         and isinstance(branches[0], dict)
         and set(out) - _ANNOTATIONS == {"anyOf"}
+        and path not in pointed
     ):
         out = {k: v for k, v in out.items() if k != "anyOf"} | branches[0]
     return out

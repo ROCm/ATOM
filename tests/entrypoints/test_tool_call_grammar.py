@@ -195,6 +195,25 @@ def test_enum_values_the_type_forbids_are_dropped(anyof):
     assert feed(matcher([tool(params)]), HEAD + arg("v", "null", "null") + END_CALL)
 
 
+def test_a_ref_into_a_lone_any_of_branch_still_resolves():
+    # A lone anyOf branch stands for its schema, but not where a ref points
+    # into it: `#/$defs/L/anyOf/0` must still name the branch.
+    params = {
+        "type": "object",
+        "properties": {
+            "a": {
+                "type": "object",
+                "properties": {"v": {"$ref": "#/$defs/L/anyOf/0"}},
+                "required": ["v"],
+            }
+        },
+        "$defs": {"L": {"anyOf": [{"type": "integer"}]}},
+    }
+    good = HEAD + arg("a", '{"v": 3}', "object") + END_CALL
+    assert feed(matcher([tool(params)]), good)
+    assert not feed(matcher([tool(params)]), HEAD + arg("a", '{"v": "x"}', "object"))
+
+
 def test_undeclared_key_rule_cannot_reuse_a_declared_key():
     # SLEEP leaves additionalProperties open; `seconds` must still be a number.
     m = matcher([SLEEP])
