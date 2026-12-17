@@ -1125,7 +1125,7 @@ def test_a_padded_kda_split_writes_the_steps_checkpoints_as_forward_impl_does(
     monkeypatch,
 ):
     """A replayed prefill settles the step's state checkpoints as the eager
-    forward does (`_settle_prefill`): one `write_state_checkpoints` call, from
+    forward does: one `write_state_checkpoints` call, from
     the same final states, into the same slots, from the step's own rows. A
     replay that skipped it would publish checkpoints nothing wrote."""
     model = _kimi_model()
