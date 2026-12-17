@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 import torch.distributed as dist
 
+from atom import process_env
 from atom.diffusion.config import DiffusionConfig
 from atom.diffusion.engine import core_manager
 from atom.model_engine import tp_multinode
@@ -25,6 +26,9 @@ from aiter_stub import stubbed_aiter
 
 with stubbed_aiter():
     import atom.model_engine.async_proc as async_proc_module
+
+# The real reader; the autouse fixture stands a fixed version in for it.
+rocm_major_version = process_env.rocm_major_version
 
 VAR = "HSA_USERPTR_FOR_PAGED_MEM"
 # HIP's threshold for copying pageable host memory by registering its pages.
@@ -39,6 +43,15 @@ def _launcher_env(monkeypatch):
     for name in (VAR, XFER):
         monkeypatch.setenv(name, "")
         monkeypatch.delenv(name)
+    # ROCm 7 unless a test says otherwise, whatever the host has installed.
+    monkeypatch.setattr(process_env, "rocm_major_version", lambda: 7)
+
+
+def _rocm_root(tmp_path, version):
+    info = tmp_path / ".info"
+    info.mkdir()
+    (info / "version").write_text(version)
+    return str(tmp_path)
 
 
 class _Recorder:
@@ -81,6 +94,43 @@ def test_gpu_worker_env_defaults_to_gtt_backed_host_memory():
 def test_gpu_worker_env_keeps_the_launchers_value(monkeypatch):
     monkeypatch.setenv(VAR, "1")
     assert gpu_worker_env() == {VAR: "1", XFER: XFER_NEVER}
+
+
+def test_gpu_worker_env_leaves_host_memory_alone_on_rocm_10(monkeypatch):
+    # ROCm 10's ROCr loads no code object under 0: a worker there keeps
+    # whatever the launcher had, here nothing.
+    monkeypatch.setattr(process_env, "rocm_major_version", lambda: 10)
+    assert gpu_worker_env() == {XFER: XFER_NEVER}
+    with scoped_env(**gpu_worker_env()):
+        assert VAR not in os.environ
+
+
+def test_gpu_worker_env_keeps_the_launchers_value_on_rocm_10(monkeypatch):
+    monkeypatch.setattr(process_env, "rocm_major_version", lambda: 10)
+    monkeypatch.setenv(VAR, "0")
+    assert gpu_worker_env() == {VAR: "0", XFER: XFER_NEVER}
+
+
+def test_gpu_worker_env_defaults_to_gtt_where_the_rocm_version_is_unknown(
+    monkeypatch,
+):
+    monkeypatch.setattr(process_env, "rocm_major_version", lambda: None)
+    assert gpu_worker_env() == {VAR: "0", XFER: XFER_NEVER}
+
+
+@pytest.mark.parametrize(
+    "version, major", [("10.3.0\n", 10), ("7.2.4", 7), ("", None), ("x.y", None)]
+)
+def test_rocm_major_version_reads_the_rocm_roots_info_file(
+    monkeypatch, tmp_path, version, major
+):
+    monkeypatch.setenv("ROCM_PATH", _rocm_root(tmp_path, version))
+    assert rocm_major_version() == major
+
+
+def test_rocm_major_version_is_none_without_the_info_file(monkeypatch, tmp_path):
+    monkeypatch.setenv("ROCM_PATH", str(tmp_path))
+    assert rocm_major_version() is None
 
 
 def test_pageable_copy_env_stages_every_pageable_copy():

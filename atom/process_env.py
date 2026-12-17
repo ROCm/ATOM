@@ -52,6 +52,9 @@ _HOST_MEMORY_ENV = "HSA_USERPTR_FOR_PAGED_MEM"
 # through its staging buffer, read once, as a process opens the GPU
 # (``pageable_copy_env``).
 _PINNED_MIN_XFER_ENV = "GPU_PINNED_MIN_XFER_SIZE"
+# The first ROCm whose ROCr cannot run a kernel under
+# ``HSA_USERPTR_FOR_PAGED_MEM=0`` (``gpu_worker_env``).
+_GTT_HOST_MEMORY_BROKEN_FROM_ROCM = 10
 # 4 TiB: larger than any single copy. vLLM's ROCm platform sets the same value
 # (vllm-project/vllm#56343).
 _PINNED_MIN_XFER_NEVER = str(4 * 1024 * 1024)
@@ -119,6 +122,20 @@ def pageable_copy_env() -> dict[str, str]:
     }
 
 
+def rocm_major_version() -> int | None:
+    """The major version of the ROCm this process runs on, from
+    ``<ROCM_PATH or /opt/rocm>/.info/version`` (``10.3.0``: 10); None where
+    that file is missing or unreadable. ROCm 10's pip SDK points ``ROCM_PATH``
+    at the wheel's ``_rocm_sdk_devel``; ``/opt/rocm`` is its symlink there.
+    Not ``torch.version.hip``: that is HIP's version (7.18 on ROCm 10.3)."""
+    root = os.environ.get("ROCM_PATH") or "/opt/rocm"
+    try:
+        with open(os.path.join(root, ".info", "version")) as f:
+            return int(f.read().strip().split(".", 1)[0])
+    except (OSError, ValueError):
+        return None
+
+
 def gpu_worker_env() -> dict[str, str]:
     """What a GPU worker (a model runner, a diffusion rank) starts with, for
     ``scoped_env`` around its spawn: values its interpreter reads as it
@@ -137,11 +154,25 @@ def gpu_worker_env() -> dict[str, str]:
     ``atom/model_ops/engram/host_memory.py``). Nothing migrates GTT pages.
     The thunk allocates them on one GPU, not on the NUMA node of the GPU that
     reads them, and they count against TTM's limit (half the RAM); a launcher
-    that wants userptr memory sets the variable itself."""
-    return {
-        _HOST_MEMORY_ENV: os.environ.get(_HOST_MEMORY_ENV, "0"),
-        **pageable_copy_env(),
-    }
+    that wants userptr memory sets the variable itself.
+
+    Not on ROCm 10 and later (``rocm_major_version``), where the variable is
+    left as the launcher had it: there ROCr fails to load any code object
+    under ``0`` (``Freezing the executable failed:
+    HSA_STATUS_ERROR_OUT_OF_RESOURCES``, then ``hipErrorNoBinaryForGpu``, or
+    "out of memory" from RCCL's first allocation), seen with ROCm
+    10.3.0a20261118 and 10.3.0rc0 on MI355X under amdgpu 7.2.3. A worker
+    there keeps userptr memory and the compaction stalls above; Engram's DP
+    tables take their memfd copy (``ATOM_ENGRAM_UVA``)."""
+    env = pageable_copy_env()
+    host_memory = os.environ.get(_HOST_MEMORY_ENV)
+    if host_memory is None:
+        major = rocm_major_version()
+        if major is None or major < _GTT_HOST_MEMORY_BROKEN_FROM_ROCM:
+            host_memory = "0"
+    if host_memory is not None:
+        env[_HOST_MEMORY_ENV] = host_memory
+    return env
 
 
 def setup_api_server_metrics() -> None:
