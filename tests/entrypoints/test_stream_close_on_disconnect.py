@@ -18,6 +18,7 @@ is sending its third frame.
 
 import ast
 import asyncio
+import gc
 from pathlib import Path
 
 import anyio
@@ -212,14 +213,22 @@ def test_the_body_is_closed_through_two_http_middlewares():
     )
 
     async def run():
-        await _drive(app)
-        # BaseHTTPMiddleware ends the route's task in its own task group, just
-        # after the response it returned
-        for _ in range(100):
-            if body.closed is not None:
-                break
-            await asyncio.sleep(0.01)
-        return body.closed
+        # No collection while this waits: one would finalize a body the
+        # response left open, and the wait below would then see it closed.
+        collecting = gc.isenabled()
+        gc.disable()
+        try:
+            await _drive(app)
+            # BaseHTTPMiddleware ends the route's task in its own task group,
+            # just after the response it returned
+            for _ in range(100):
+                if body.closed is not None:
+                    break
+                await asyncio.sleep(0.01)
+            return body.closed
+        finally:
+            if collecting:
+                gc.enable()
 
     assert asyncio.run(run()) is True
 
