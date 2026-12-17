@@ -107,7 +107,9 @@ def test_prehashed_lookup_and_save_match_the_token_path(monkeypatch, cache_seed)
     engine = MagicMock(token_database=tdb, kv_events_enabled=False)
     engine.is_frozen.return_value = engine._is_passive.return_value = False
     worker = M3OffloadConnector.__new__(M3OffloadConnector)
-    worker._init_worker_common(SimpleNamespace(kv_transfer_config={}))
+    worker._init_worker_common(
+        SimpleNamespace(kv_transfer_config={}, kv_progress_doorbell_addr=None)
+    )
     worker.chunk_size, worker._engine, worker._early_release = CHUNK, engine, False
     fence = MagicMock()
     worker._do_save_req(req, producer_event=fence)
