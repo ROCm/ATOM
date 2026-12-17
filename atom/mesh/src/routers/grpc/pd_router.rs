@@ -59,19 +59,26 @@ impl GrpcPDRouter {
             ctx.policy_registry.clone(),
             ctx.router_config.grpc_prefill_on_decode_rank(),
         );
+        let decode_policy = (ctx.router_config.mode).get_decode_policy(&ctx.router_config.policy);
         let late_bind = matches!(
-            (ctx.router_config.mode).get_decode_policy(&ctx.router_config.policy),
+            decode_policy,
             PolicyConfig::DpSession {
                 late_bind: true,
                 ..
             }
+        );
+        let group_all = matches!(
+            decode_policy,
+            PolicyConfig::DpSession { cache: Some(cache), .. } if cache.group_all
         );
         let pipeline = {
             let mut pairs = AtomPairs::new(worker_registry.clone(), mapping);
             // Also binds a vLLM Mooncake pair's decode rank late (`vllm_pd`).
             if late_bind {
                 let binder = DecodePolicyBinder(ctx.policy_registry.clone());
-                pairs = pairs.with_late_binder(Arc::new(binder));
+                pairs = pairs
+                    .with_late_binder(Arc::new(binder))
+                    .with_late_group_all(group_all);
             }
             let mut engine = GrpcEngine::with_atom_pairs(pairs);
             if let Some(adapter) = vllm_mooncake {
