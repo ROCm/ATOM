@@ -157,21 +157,24 @@ def test_kda_o_norm_e8m0_takes_gluon_in_decode_else_norm_then_quant(
 ):
     monkeypatch.setenv("ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE", preshuffle)
     calls = []
-    gluon = SimpleNamespace(
-        rmsnorm_gated_e8m0=lambda x, w, g, eps, dtype, col_major: calls.append(
-            ("gluon", col_major)
-        )
-    )
+    x, gate, weight = torch.zeros(2, 3, 128), torch.zeros(2, 3, 128), torch.ones(128)
+
+    def gluon_norm(x_, w, g, eps, dtype, col_major):
+        assert x_ is x and w is weight and g is gate
+        assert eps == 1e-6 and dtype == activations.dtypes.fp8
+        calls.append(("gluon", col_major))
+
+    gluon = SimpleNamespace(rmsnorm_gated_e8m0=gluon_norm)
     monkeypatch.setattr(
         activations, "_onorm_gluon_module", lambda: gluon if gfx1250 else None
     )
     norm = activations.rmsnorm_gated
-    x, gate = torch.zeros(2, 3, 128), torch.zeros(2, 3, 128)
 
     # the unfused fallback: the bf16 norm (prefill's multirow kernel kept), then
     # o_proj's own quant of its [tokens, heads * 128] input
     def bf16_norm(x_, w, g, eps, is_prefill=False):
-        assert x_ is x and g is gate and is_prefill == prefill
+        assert x_ is x and w is weight and g is gate and eps == 1e-6
+        assert is_prefill == prefill
         return torch.zeros(2, 3, 128)
 
     def quant(y, dtype, col_major):
@@ -187,7 +190,7 @@ def test_kda_o_norm_e8m0_takes_gluon_in_decode_else_norm_then_quant(
     )
     norm(
         x,
-        torch.ones(128),
+        weight,
         gate,
         1e-6,
         quant_type=activations.QuantType.per_1x128,
@@ -307,17 +310,21 @@ def test_kda_o_norm_per_token_dispatches_a_foreign_quant_type_by_value(monkeypat
 
 def test_kda_o_norm_e8m0_dispatches_a_foreign_quant_type_by_value(monkeypatch):
     calls = []
-    gluon = SimpleNamespace(
-        rmsnorm_gated_e8m0=lambda x, w, g, eps, dtype, col_major: calls.append("gluon")
-    )
+    x, gate, weight = torch.zeros(2, 3, 128), torch.zeros(2, 3, 128), torch.ones(128)
+
+    def gluon_norm(x_, w, g, eps, dtype, col_major):
+        assert x_ is x and w is weight and g is gate
+        assert eps == 1e-6 and dtype == activations.dtypes.fp8
+        calls.append("gluon")
+
+    gluon = SimpleNamespace(rmsnorm_gated_e8m0=gluon_norm)
     monkeypatch.setattr(activations, "_onorm_gluon_module", lambda: gluon)
     foreign = SimpleNamespace(value=activations.QuantType.per_1x128.value)
     assert foreign != activations.QuantType.per_1x128
-    x = torch.zeros(2, 3, 128)
     activations.rmsnorm_gated(
         x,
-        torch.ones(128),
-        x,
+        weight,
+        gate,
         1e-6,
         quant_type=foreign,
         quant_dtype=activations.dtypes.fp8,
