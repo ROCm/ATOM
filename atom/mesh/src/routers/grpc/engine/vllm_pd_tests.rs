@@ -1691,8 +1691,9 @@ async fn vllm_prefill_registered_after_startup_is_refused() {
 }
 
 /// What neither leg of a vLLM Mooncake pair carries is refused with a 400
-/// before either leg is sent: media and a sampling seed, on `/generate`, chat
-/// and `/v1/completions`, and log probabilities.
+/// before either leg is sent: media and a sampling seed (the route's
+/// `Capabilities`), on `/generate`, chat and `/v1/completions`, and log
+/// probabilities.
 #[tokio::test]
 async fn inputs_the_legs_do_not_carry_are_refused_before_dispatch() {
     let p = spawn_mock(Behavior::Prefill {
@@ -1737,20 +1738,25 @@ async fn inputs_the_legs_do_not_carry_are_refused_before_dispatch() {
     }
     let image = json!({"type": "image_url", "image_url": {"url": "https://x/cat.png"}});
     let content = json!([{"type": "text", "text": "hi"}, image]);
+    let hi = json!([{"role": "user", "content": "hi"}]);
     let chats = [
         (
             json!({"messages": [{"role": "user", "content": content}]}),
             "unsupported_media",
         ),
+        (json!({"messages": hi, "seed": 7}), "unsupported_seed"),
         (
-            json!({"messages": [{"role": "user", "content": "hi"}], "seed": 7}),
+            json!({"messages": hi, "sampling_seed": 7}),
             "unsupported_seed",
         ),
     ];
     for (mut chat, expected) in chats {
         chat["model"] = json!("m");
+        // As ingress routes a chat: with its body as sent, where the route keeps it.
+        let sent = router.sent_chat_body(&serde_json::to_vec(&chat).unwrap(), Some("m"));
         let chat: ChatCompletionRequest = serde_json::from_value(chat).unwrap();
-        let body = refusal(router.route_chat(None, &chat, Some("m")).await).await;
+        let routed = router.route_chat_as_sent(None, &chat, sent.unwrap(), Some("m"));
+        let body = refusal(routed.await).await;
         assert!(body.contains(expected), "{expected}: {body}");
     }
     let completion = json!({"model": "m", "prompt": "hi", "max_tokens": 8, "seed": 7});

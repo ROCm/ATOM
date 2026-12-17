@@ -6,7 +6,7 @@ use axum::response::Response;
 use http::HeaderMap;
 use tracing::error;
 
-use super::engine::{vllm_pd, DispatchContext, Dispatcher, GrpcEngine, PlanLoads};
+use super::engine::{DispatchContext, Dispatcher, GrpcEngine, PlanLoads};
 use crate::{
     app_context::AppContext,
     core::{
@@ -46,9 +46,9 @@ pub(crate) struct Pipeline {
     planner: Arc<dyn PdPlanner>,
     engine: Arc<dyn Dispatcher>,
     backend_label: &'static str,
-    /// The engine sends vLLM Mooncake pairs: a request with what their legs
-    /// do not carry is refused (`vllm_pd::refuse_chat`, `refuse_generate`).
-    vllm_mooncake_pairs: bool,
+    /// What a request may carry on the engine's route, beyond its model's
+    /// workers (`GrpcEngine::route_capabilities`); all by default.
+    route_caps: Capabilities,
 }
 
 impl Pipeline {
@@ -63,7 +63,7 @@ impl Pipeline {
             planner,
             engine,
             backend_label,
-            vllm_mooncake_pairs: false,
+            route_caps: Capabilities::default(),
         }
     }
 }
@@ -96,10 +96,15 @@ impl Pipeline {
         )
     }
 
+    /// What a request may carry on its route, beyond its model's workers.
+    pub(crate) fn route_capabilities(&self) -> &Capabilities {
+        &self.route_caps
+    }
+
     /// Dispatches through `engine`, which the router built from its config.
     pub(crate) fn with_engine(self, engine: GrpcEngine) -> Self {
         Self {
-            vllm_mooncake_pairs: engine.sends_vllm_mooncake_pairs(),
+            route_caps: engine.route_capabilities(),
             engine: Arc::new(engine),
             ..self
         }
@@ -120,7 +125,7 @@ impl Pipeline {
             planner: Arc::new(planner),
             engine: Arc::new(GrpcEngine::new()),
             backend_label,
-            vllm_mooncake_pairs: false,
+            route_caps: Capabilities::default(),
         }
     }
 
@@ -137,7 +142,7 @@ impl Pipeline {
 
     /// `execute_chat`, rendering the prompt with the chat's body as `sent`
     /// where the caller has it (`prepare::prepare_chat_with`). A chat the model's
-    /// workers cannot take is refused (`Capabilities::refuse_chat`).
+    /// workers, or its route, cannot take is refused (`Capabilities::refuse_chat`).
     pub async fn execute_chat_with(
         &self,
         req: Arc<ChatCompletionRequest>,
@@ -150,10 +155,8 @@ impl Pipeline {
         if let Some(refused) = caps.refuse_chat(&req, sent.as_deref()) {
             return refused;
         }
-        if self.vllm_mooncake_pairs {
-            if let Some(refused) = vllm_pd::refuse_chat(&req) {
-                return refused;
-            }
+        if let Some(refused) = self.route_caps.refuse_chat(&req, sent.as_deref()) {
+            return refused;
         }
         let start = Instant::now();
         let model = req.model.clone();
@@ -200,7 +203,7 @@ impl Pipeline {
         response
     }
 
-    /// A `/generate` the model's workers cannot take is refused
+    /// A `/generate` the model's workers, or its route, cannot take is refused
     /// (`Capabilities::refuse_generate`).
     pub async fn execute_generate(
         &self,
@@ -213,10 +216,8 @@ impl Pipeline {
         if let Some(refused) = caps.refuse_generate(&req) {
             return refused;
         }
-        if self.vllm_mooncake_pairs {
-            if let Some(refused) = vllm_pd::refuse_generate(&req) {
-                return refused;
-            }
+        if let Some(refused) = self.route_caps.refuse_generate(&req) {
+            return refused;
         }
         let start = Instant::now();
         let model_for_metric = model_id

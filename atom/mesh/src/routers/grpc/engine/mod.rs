@@ -6,7 +6,7 @@ pub mod payload_to_proto;
 pub mod proto_stream_wrapper;
 pub mod proto_to_chunk;
 pub mod vllm_engine;
-pub(crate) mod vllm_pd;
+mod vllm_pd;
 pub mod worker_client_cache;
 
 pub(crate) mod pd_stream_merge;
@@ -28,6 +28,7 @@ use crate::routers::grpc::engine::proto_stream_wrapper::{
     ProtoGenerateRequest, ProtoResponseVariant, ProtoStream,
 };
 use crate::routers::grpc::engine::worker_client_cache::{get_grpc_client_from_worker, GrpcClient};
+use crate::routers::prepare::capabilities::Capabilities;
 use crate::routers::prepare::generation_payload::{GenerationPayload, PdMetadata};
 use crate::routers::prepare::response_context::ResponseContext;
 use crate::routers::token_handle::engine_error::EngineError;
@@ -290,10 +291,19 @@ impl GrpcEngine {
         }
     }
 
-    /// Whether it sends vLLM Mooncake pairs, whose legs carry no media or
-    /// sampling seed (`vllm_pd::refuse_chat`, `vllm_pd::refuse_generate`).
-    pub(crate) fn sends_vllm_mooncake_pairs(&self) -> bool {
-        matches!(self.pairs, PairMode::VllmMooncake(_))
+    /// What a request routed through it may carry, beyond what its model's
+    /// workers take (`Capabilities::of`): a vLLM Mooncake pair's legs carry no
+    /// media and no sampling seed, so a request with either is refused before
+    /// either leg is sent.
+    pub(crate) fn route_capabilities(&self) -> Capabilities {
+        match self.pairs {
+            PairMode::VllmMooncake(_) => Capabilities {
+                media: false,
+                sampling_seed: false,
+                ..Capabilities::default()
+            },
+            _ => Capabilities::default(),
+        }
     }
 
     /// Runs ATOM pairs through `pairs`, SGLang pairs through the dual dispatch.

@@ -68,10 +68,7 @@ use crate::core::placement::backend::vllm::{
 };
 use crate::core::placement::backend::{BackendAdapter, RELEASED_PREFILL_DEADLINE};
 use crate::core::{Worker, WorkerLoadGuard};
-use crate::protocols::{chat::ChatCompletionRequest, generate::GenerateRequest};
-use crate::routers::comm::error;
 use crate::routers::prepare::generation_payload::GenerationPayload;
-use crate::routers::prepare::inference::ParsedInference;
 use crate::routers::token_handle::engine_error::EngineError;
 use crate::routers::token_handle::token_chunk::{FinishReason, TokenChunk};
 use crate::routers::token_handle::token_handle::{TokenHandle, TokenSource};
@@ -383,41 +380,6 @@ fn require_no_logprobs(payload: &GenerationPayload) -> Result<(), EngineError> {
         ));
     }
     Ok(())
-}
-
-/// Why a vLLM Mooncake pair cannot serve the chat `chat`
-/// ([`refuse_unsent_inputs`]).
-pub(crate) fn refuse_chat(chat: &ChatCompletionRequest) -> Option<axum::response::Response> {
-    // OpenAI marks `seed` legacy; clients still send it.
-    #[allow(deprecated)]
-    let seed = chat.seed.is_some() || chat.sampling_seed.is_some();
-    refuse_unsent_inputs(ParsedInference::chat_carries_media(chat), seed)
-}
-
-/// Why a vLLM Mooncake pair cannot serve the `/generate` request `generate`
-/// (`/v1/completions` too, which arrives as one; [`refuse_unsent_inputs`]).
-pub(crate) fn refuse_generate(generate: &GenerateRequest) -> Option<axum::response::Response> {
-    let params = generate.sampling_params.as_ref();
-    let seed = params.and_then(|p| p.sampling_seed).is_some();
-    refuse_unsent_inputs(ParsedInference::generate_carries_media(generate), seed)
-}
-
-/// A request with media or a sampling seed is refused (400) before either leg
-/// is sent: neither leg carries them ([`to_vllm_prefill_leg`],
-/// [`to_vllm_decode_leg`]), so the pair would answer as if they were absent.
-fn refuse_unsent_inputs(media: bool, seed: bool) -> Option<axum::response::Response> {
-    if media {
-        return Some(error::bad_request(
-            "unsupported_media",
-            "vLLM P/D over gRPC sends its workers no image, video, audio or embedding input",
-        ));
-    }
-    seed.then(|| {
-        error::bad_request(
-            "unsupported_seed",
-            "vLLM P/D over gRPC does not forward a sampling seed",
-        )
-    })
 }
 
 /// Send a vLLM Mooncake P/D pair as `adapter`'s pair policy says (see the

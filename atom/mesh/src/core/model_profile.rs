@@ -55,6 +55,7 @@ const ATOM_GRPC: Capabilities = Capabilities {
     legacy_functions: false,
     responses_api: false,
     completion_logprobs: false,
+    sampling_seed: true,
     structured_output: true,
 };
 
