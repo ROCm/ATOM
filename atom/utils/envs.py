@@ -832,6 +832,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DCP_FP4_INDEX_STAGE_FUSED": lambda: _flag_env(
         "ATOM_DCP_FP4_INDEX_STAGE_FUSED", "0"
     ),
+    # Row-parallel DSA prefill under DCP (atom/model_ops/dsa_row_parallel.py):
+    # a sparse prefill step of at least 4096 new tokens splits its rows across
+    # the DCP group: each rank scores and attends its rows with all the
+    # group's heads over the step's gathered KV (the "kv" transport's, within
+    # ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS), and one all-to-all hands each
+    # rank its heads back. Off by default. Changes numerics against the "q"
+    # transport: one softmax a row, as the "kv" transport.
+    "ATOM_DSA_ROW_PARALLEL_PREFILL": lambda: (
+        os.getenv("ATOM_DSA_ROW_PARALLEL_PREFILL", "0") == "1"
+    ),
     # DCP sparse prefill transport. "q" gathers the group's query heads and
     # merges partials by LSE; "kv" all-gathers the step's KV rows and attends
     # this rank's own heads over the whole top-k, with no merge. "auto" takes
