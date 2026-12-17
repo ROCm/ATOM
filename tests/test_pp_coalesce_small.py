@@ -5,6 +5,7 @@
 pipeline is already busy, and only for a bounded time."""
 
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 from aiter_stub import stubbed_aiter
@@ -113,3 +114,35 @@ def test_a_head_capped_at_the_stage_count_never_holds(monkeypatch, pp_size):
     core.scheduler.schedule = schedule
     with pytest.raises(_Launched):
         core._pp_head_step()
+
+
+@pytest.mark.parametrize(
+    ("rank", "producer", "coalesces"),
+    [(0, True, True), (0, False, False), (1, True, False), (1, False, False)],
+)
+def test_only_a_producers_head_coalesces(monkeypatch, rank, producer, coalesces):
+    """The real constructor decides it: a P/D prefill server's PP head, never a
+    decode or mixed head, never a downstream stage."""
+    monkeypatch.setenv("ATOM_PP_IPC", "0")
+
+    def engine_core_init(self, config, input_address, output_address):
+        self.label = "pp-stage"
+        self.scheduler = SimpleNamespace(
+            block_manager=SimpleNamespace(enable_prefix_caching=False),
+            _connector_flag=lambda name: producer and name == "is_producer",
+        )
+
+    monkeypatch.setitem(
+        PPEngineCoreProc.__init__.__globals__, "PPStageTransport", MagicMock()
+    )
+    monkeypatch.setattr(PPEngineCoreProc.__bases__[0], "__init__", engine_core_init)
+    config = SimpleNamespace(
+        pipeline_parallel_size=2,
+        tensor_parallel_size=1,
+        kv_transfer_config={},
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_rank=rank, pp_meta_addrs=[], pp_token_addr=""
+        ),
+    )
+    core = PPEngineCoreProc(config, "in", "out")
+    assert core._coalesces_small is coalesces

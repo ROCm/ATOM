@@ -527,7 +527,6 @@ class TestSchedule:
         sched._early_load = EarlyLoadState()
         sched._rejected = []
         sched._inflight_prefix_wait = {}
-        sched._blocked_head_since = {}
         sched.deferred_free_blocks = {}
         sched.finished_recving_kv_req_ids = []
         sched.failed_recving_kv_req_ids = []
@@ -660,7 +659,6 @@ class TestSchedule:
         sched.running = deque()
         sched._rejected = []
         sched._inflight_prefix_wait = {}
-        sched._blocked_head_since = {}
         sched.deferred_free_blocks = {}
         sched.finished_recving_kv_req_ids = []
         sched.failed_recving_kv_req_ids = []
