@@ -1199,7 +1199,9 @@ def test_a_padded_kda_split_pads_the_checkpoint_head_paths_rows(monkeypatch):
             n = ckpt["kda_tokens"].numel()
             cut = (t[:, :n] for t in (q, k, v, gate, beta))
             out, last = layer._run_kda(*cut, initial, None, True)
-            return out, last, last
+            # The heads' states, apart from the final ones: what the
+            # checkpoints must be written from.
+            return out, last, last * 3
 
         layer._prefill_kda = prefill_kda
         return layer
@@ -1216,6 +1218,7 @@ def test_a_padded_kda_split_pads_the_checkpoint_head_paths_rows(monkeypatch):
     assert split.shape == (bucket, HIDDEN)
     torch.testing.assert_close(split[:rows], eager, rtol=1e-5, atol=1e-5)
     assert len(writes) == 2
+    # From the heads' states (the stand-in's `last * 3`), as the eager forward.
     torch.testing.assert_close(writes[1], writes[0])
 
 
