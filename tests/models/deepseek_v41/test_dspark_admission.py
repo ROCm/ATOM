@@ -153,7 +153,9 @@ def test_dpa_media_rejected_before_tokenization_and_sequence_creation(
     processor = InputOutputProcessor.__new__(InputOutputProcessor)
     processor.__dict__.update(
         config=SimpleNamespace(
-            hf_config=DeepseekV41TextConfig(), enable_dp_attention=True
+            hf_config=DeepseekV41TextConfig(),
+            enable_dp_attention=True,
+            speculative_config=None,
         ),
         num_speculative_tokens=draft_tokens,
         tokenizer=SimpleNamespace(encode=unexpected_encode),

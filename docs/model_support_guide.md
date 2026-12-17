@@ -129,6 +129,7 @@ ATOM resolves the HuggingFace `architectures` field from a model's `config.json`
 
 - **Architecture:** Reuses `DeepseekV2ForCausalLM` entirely — GLM-5 is structurally similar to DeepSeek V3.2.
 - **Implementation:** Pass-through subclass with no overrides. All MLA, MoE, and fusion behaviors are inherited from `DeepseekV2ForCausalLM`.
+- **DFlash2:** GLM-5.3 supports the profile-gated text-only DFlash2 draft at TP4, PP1, PCP1, DCP1, with EP disabled.
 
 ### GLM4-MoE (`Glm4MoeForCausalLM`)
 
@@ -147,6 +148,11 @@ ATOM resolves the HuggingFace `architectures` field from a model's `config.json`
 - **MoE:** `Qwen3NextSparseMoeBlock` with `FusedMoE`, shared expert fusion support.
 - **Normalization:** Uses `GemmaRMSNorm` (aliased as `Qwen3NextRMSNorm`).
 - **MTP:** Separate draft model in `atom/models/qwen3_next_mtp.py` (`Qwen3NextMTP`).
+- **DFlash2:** GLM-5.3-Flash supports the profile-gated text-only DFlash2 draft at TP4, PP1, PCP1, DCP1, with EP disabled.
+
+### MiniMax-M3.1 (`MiniMaxM3SparseForCausalLM`)
+
+- **DFlash2:** MiniMax-M3.1-Flash supports the profile-gated text-only DFlash2 draft on gfx950 at TP4, PP1, PCP1, DCP1, with EP disabled.
 
 ### Qwen3.5 (`Qwen3_5ForConditionalGeneration` and `Qwen3_5MoeForConditionalGeneration`)
 
@@ -157,6 +163,7 @@ ATOM resolves the HuggingFace `architectures` field from a model's `config.json`
 - **MoE:** `Qwen3_5SparseMoeBlock` with `FusedMoE`, shared expert fusion support.
 - **Normalization:** RMSNorm with optional fused allreduce for MoE models.
 - **MTP:** Separate draft model in `atom/models/qwen3_5_mtp.py` (`Qwen3_5MTP`). The MTP predictor uses only full attention layers (no Gated DeltaNet) for efficiency, supporting both MTP1 and MTP3 variants via `num_speculative_tokens`.
+- **DFlash2:** The text-only Qwen3.8 target/draft pair uses the profile-gated native DFlash2 block drafter with runtime proposal widths accepted by the draft checkpoint. Multimodal/MRoPE requests and unsupported parallel or state-transfer combinations fail during admission.
 
 ### Kimi-K3 (`KimiK3ForConditionalGeneration`)
 
@@ -176,7 +183,8 @@ ATOM resolves the HuggingFace `architectures` field from a model's `config.json`
 - **Architecture:** Reuses the K3 backbone and multimodal wrapper, with a separate NoPE DSA indexer on each of the 24 MLA layers. Queries come from normalized q-lora activations; keys and head weights come from the layer's hidden states.
 - **Configuration:** `flatten_dsa_config` in `atom/config.py` flattens the nested `dsa_config` before selecting attention pools; only its `dsa_layers` own index planes. The initial path uses 32 index heads, 128 dimensions and causal top-k 2048, with no index sharing.
 - **Precision:** Original MXFP4/BF16 model weights, FP8 indexer Q/K and index cache, BF16 MLA KV (FP8 in the validated P/D topology). Other index-cache formats, and any quantization (checkpoint or online) of the fused q_a / kv_a / indexer projection, are rejected.
-- **Scope:** TP8, optionally with DCP. Local prefix caching reuses the KDA state checkpoints. Mono decode (`atom/models/kimi_k3/mono/`, on by default) serves decode steps up to 64 rows -- plain decode or a DSpark verify, with or without ReplaySSM -- and runs the DSA indexer as one mono launch (`atom/mono/dsa_indexer/`): under DCP equal to TP over each rank's own keys; without DCP over the replicated cache (a request's rows owned by one rank, a long one's keys split; validated on GLM-5.2, not yet on K3.1). PCP is rejected (the indexer's projections are fused into q_a), and so are TBO, any speculative method but DSpark under PP, a P/D decode with PP > 1 (any kv_consumer), a PP prefill over MoRIIO, and the released DSpark drafter (`Inferact/Kimi-K3.1-Pro-DSpark`, whose window ring lives in the KDA state slot) under PP, PCP or P/D; the recipe's P/D launch uses the DSpark-preview drafter. P/D needs Mooncake: MoRIIO moves neither the DSA index cache nor a DCP decode's KV shard. P/D over Mooncake from a PP8 x TP1 prefill into a TP8 x DCP8 decode is validated with FP8 MLA KV (MLA and index pages byte-checked per decode rank, long-context retrieval to 72K tokens); any stage at TP <= 2 needs ROCm/aiter#8297 (w1 past 4 GiB). See the recipe for its launch lines. Online quantization of the other layers, other PP or Mooncake topologies, expert parallelism, DP attention, other speculative methods and plugins are untested (not rejected at startup, apart from the refusals above). The shared vision wrapper is registered, but image inference requires separate validation.
+- **Scope:** TP8, optionally with DCP. Local prefix caching reuses the KDA state checkpoints. Mono decode (`atom/models/kimi_k3/mono/`, on by default) serves decode steps up to 64 rows -- plain decode or a DSpark or DFlash2 verify, with or without ReplaySSM -- and runs the DSA indexer as one mono launch (`atom/mono/dsa_indexer/`): under DCP equal to TP over each rank's own keys; without DCP over the replicated cache (a request's rows owned by one rank, a long one's keys split; validated on GLM-5.2, not yet on K3.1). PCP is rejected (the indexer's projections are fused into q_a), and so are TBO, any speculative method but DSpark under PP, a P/D decode with PP > 1 (any kv_consumer), a PP prefill over MoRIIO, and the released DSpark drafter (`Inferact/Kimi-K3.1-Pro-DSpark`, whose window ring lives in the KDA state slot) under PP, PCP or P/D; the recipe's P/D launch uses the DSpark-preview drafter. P/D needs Mooncake: MoRIIO moves neither the DSA index cache nor a DCP decode's KV shard. P/D over Mooncake from a PP8 x TP1 prefill into a TP8 x DCP8 decode is validated with FP8 MLA KV (MLA and index pages byte-checked per decode rank, long-context retrieval to 72K tokens); any stage at TP <= 2 needs ROCm/aiter#8297 (w1 past 4 GiB). See the recipe for its launch lines. Online quantization of the other layers, other PP or Mooncake topologies, expert parallelism, DP attention, other speculative methods and plugins are untested (not rejected at startup, apart from the refusals above). The shared vision wrapper is registered, but image inference requires separate validation.
+- **DFlash2:** The RadixArk Kimi-K3.1 preview draft is admitted for the exact text-only Kimi-K3.1-Pro profile at TP8, including DCP8, with absorbed MLA draft attention and runtime widths up to the profile maximum. Other topologies and multimodal requests fail at admission. See [the DFlash2 recipe](../recipes/Kimi-K3.1-DFlash2.md).
 - **Guide:** [Kimi-K3.1 recipe](../recipes/Kimi-K3.1.md) describes launch settings and validation requirements.
 
 ### DeepSeek-V4.1 (`DeepseekV41ForCausalLM`)

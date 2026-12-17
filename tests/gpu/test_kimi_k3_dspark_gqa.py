@@ -488,7 +488,7 @@ def test_gqa_draft_is_refused_on_a_non_k3_target():
     target = types.SimpleNamespace(
         layers=[types.SimpleNamespace(layer_idx=i) for i in range(16)]
     )
-    with pytest.raises(ValueError, match="Kimi-K3 target only"):
+    with pytest.raises(AttributeError, match="check_aggregate_source"):
         _gqa_spec(target, (6, 11))
 
 

@@ -85,6 +85,33 @@ from atom.utils.forward_context import get_forward_context
 logger = logging.getLogger("atom")
 
 
+def successor_aux_extract(target_layers, layer_ids, *, draft_name: str):
+    """Build Kimi's aggregate extractor from each tapped layer's successor."""
+    successors: dict[int, nn.Module] = {}
+    for layer_id in layer_ids:
+        if layer_id == -1:
+            continue
+        if not 0 <= layer_id < len(target_layers) - 1:
+            raise ValueError(
+                f"{draft_name} aggregate tap on target layer {layer_id}: needs "
+                f"a successor layer in a {len(target_layers)}-layer stack"
+            )
+        layer = target_layers[layer_id]
+        if layer.layer_idx != layer_id:
+            raise ValueError(
+                f"{draft_name} aggregate tap on target layer {layer_id}: the "
+                f"stack's layer {layer_id} has layer_idx {layer.layer_idx}"
+            )
+        successor = target_layers[layer_id + 1]
+        layer.check_aggregate_source(successor)
+        successors[layer_id] = successor
+
+    def extract(output, layer):
+        return layer.aggregate_hidden_state(output, successors[layer.layer_idx])
+
+    return extract
+
+
 def _head_dim(config) -> int:
     return getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
 
@@ -455,47 +482,12 @@ class KimiK3DSparkGQA(DSparkDraftModel):
         contract: the MLA draft (`KimiK3DSpark`) wants the raw prefix, and gets
         it by not implementing this method.
         """
-        # lid -> the layer that scores lid's aggregate. Keyed by the layer's OWN
-        # `layer_idx`, which is what the extract can read back off the module it
-        # is handed: a module int attribute, which Dynamo constant-folds inside
-        # the target's traced region, where an `id()`-keyed lookup would
-        # graph-break.
-        taps: dict[int, nn.Module] = {}
-        for lid in layer_ids:
-            if lid == -1:
-                continue  # the embedding tap: no mixture below the first layer
-            # Anything else that cannot form the aggregate would leave this tap
-            # on the prefix, a feature the checkpoint was not trained on.
-            if not 0 <= lid < len(target_layers) - 1:
-                raise ValueError(
-                    f"DSpark GQA aggregate tap on target layer {lid}: needs a "
-                    f"successor layer in a {len(target_layers)}-layer stack"
-                )
-            # The checkpoint arch is generic (see `hf_config_override`), so the
-            # target is checked here, where its layers are known.
-            if not hasattr(target_layers[lid], "check_aggregate_source"):
-                raise ValueError(
-                    "The Kimi-K3 DSpark GQA draft serves a Kimi-K3 target only; "
-                    f"target layer {lid} is {type(target_layers[lid]).__name__}"
-                )
-            if target_layers[lid].layer_idx != lid:
-                raise ValueError(
-                    f"DSpark GQA aggregate tap on target layer {lid}: the stack's "
-                    f"layer {lid} has layer_idx {target_layers[lid].layer_idx}"
-                )
-            target_layers[lid].check_aggregate_source(target_layers[lid + 1])
-            taps[lid] = target_layers[lid + 1]
-
-        if taps:
-            logger.info(
-                "DSpark GQA aggregate tap armed on target layers %s", sorted(taps)
-            )
-
-        def extract(output, block):
-            # The base hook copies the mix in place into the same fixed capture
-            # buffer the prefix would have filled, so cudagraph capture is
-            # unaffected.
-            return block.aggregate_hidden_state(output, taps[block.layer_idx])
+        extract = successor_aux_extract(
+            target_layers, layer_ids, draft_name="DSpark GQA"
+        )
+        tapped = [layer_id for layer_id in layer_ids if layer_id != -1]
+        if tapped:
+            logger.info("DSpark GQA aggregate tap armed on target layers %s", tapped)
 
         return AuxCaptureSpec(layer_ids, hidden_size, extract)
 

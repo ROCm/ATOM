@@ -6,8 +6,11 @@ from transformers import AutoConfig, PretrainedConfig
 
 from atom import extensions
 from atom.plugin.prepare import _set_framework_backbone
+from atom.plugin.vllm.dflash2_target import register_dflash2_target_interface
 from atom.plugin.vllm.spec_decode_patch import apply_vllm_spec_decode_patch
 from atom.utils import envs
+
+register_dflash2_target_interface()
 
 logger = logging.getLogger("atom")
 
@@ -40,6 +43,7 @@ _VLLM_MODEL_REGISTRY_OVERRIDES: dict[str, str] = {
     "Qwen3NextMTP": ATOM_MOE_CAUSAL_LM_MODEL_WRAPPER,
     "Qwen3_5ForConditionalGeneration": "atom.plugin.vllm.models.qwen3_5:Qwen3_5ForConditionalGeneration",
     "Qwen3_5MoeForConditionalGeneration": "atom.plugin.vllm.models.qwen3_5:Qwen3_5MoeForConditionalGeneration",
+    "DFlash2DraftModel": ("atom.plugin.vllm.models.dflash2:DFlash2Qwen3ForCausalLM"),
     "KimiK25ForConditionalGeneration": "atom.plugin.vllm.models.kimi_k25:KimiK25ForConditionalGeneration",
     "Glm5NextForConditionalGeneration": (
         "atom.plugin.vllm.models.glm5_next:Glm5NextForCausalLMVllm"
@@ -260,9 +264,13 @@ def _install_shared_vllm_patches() -> None:
         apply_vllm_v4_block_reuse_patch,
         apply_vllm_v4_profile_cache_patch,
     )
+    from atom.plugin.vllm.dflash2_input_processor import (
+        apply_vllm_dflash2_input_processor_patch,
+    )
     from atom.plugin.vllm.vllm_runtime import apply_vllm_dummy_run_patch
 
     apply_vllm_v4_block_reuse_patch()
+    apply_vllm_dflash2_input_processor_patch()
     # Unconditionally, not from whoever registers a proxy layer. It was
     # installed from V4's registration, so V4.1 -- which registers its own
     # layer -- never got it, and the flag its bind reads never left a default

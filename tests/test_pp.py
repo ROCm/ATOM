@@ -240,8 +240,12 @@ def test_pp_holds_embedding(
     fake_ps = MagicMock()
     fake_ps.get_pp_group.return_value = grp
     monkeypatch.setitem(sys.modules, "aiter.dist.parallel_state", fake_ps)
+    from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
+
     spec = method and types.SimpleNamespace(
-        method=method, use_dspark=lambda: method == "dspark"
+        method=method,
+        use_dspark=lambda: method == "dspark",
+        block_drafter_profile=(DSPARK_BLOCK_DRAFTER if method == "dspark" else None),
     )
     config = types.SimpleNamespace(
         hf_config=types.SimpleNamespace(architectures=[arch]),

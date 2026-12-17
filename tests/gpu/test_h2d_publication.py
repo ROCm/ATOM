@@ -113,6 +113,7 @@ def test_real_runner_and_prefill_builder_share_reuse_and_publication(pp_size):
     from atom.model_ops.attentions.backends import CommonAttentionBuilder
 
     runner = ModelRunner.__new__(ModelRunner)
+    runner.dcp_verdict_sync = False
     runner.device = torch.device("cuda", 0)
     runner.config = SimpleNamespace(pipeline_parallel_size=pp_size)
     runner.enforce_eager = True
@@ -203,6 +204,7 @@ def test_rapidserve_entries_gate_sources_on_the_selected_stream(prefill):
     from atom.model_engine.model_runner import RapidServeModelRunner
 
     runner = RapidServeModelRunner.__new__(RapidServeModelRunner)
+    runner.dcp_verdict_sync = False
     runner.device = torch.device("cuda", 0)
     runner.config = SimpleNamespace(pipeline_parallel_size=2)
     runner.enforce_eager = True

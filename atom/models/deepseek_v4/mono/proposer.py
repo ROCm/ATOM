@@ -47,7 +47,7 @@ class MonoDSparkProposer(DSparkProposer):
             context.scheduled_bs = bs
             context.running_tokens_are_unified = True
             context.scheduled_tokens = context.running_tokens = (
-                bs * self.draft_tokens_per_seq
+                bs * self.query_rows_per_seq
             )
             # The draft pass's count, as `Drafter._warmup_draft_graphs` points
             # it: not the target's, which would run past these rows.

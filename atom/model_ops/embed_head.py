@@ -18,10 +18,15 @@ from atom.distributed.ulysses_sp import sp_gather_rows, sp_is_enabled
 from atom.model_engine.capabilities import dp_lockstep
 from atom.model_ops.lm_head_argmax import lm_head_argmax_pack, lm_head_sample_pack
 from atom.model_ops.utils import atom_parameter
+from atom.model_ops.vocab_topk import local_topk, merge_gathered_topk
 from atom.plugin import is_plugin_mode
 from atom.utils import envs
 from atom.utils.decorators import mark_trace
 from atom.utils.forward_context import ForwardContext, get_forward_context
+
+# Past this many logits an unsharded head's `topk_select` (two radix passes)
+# outruns `vocab_topk`'s per-tile selection (gfx950).
+_VOCAB_TOPK_TP1_MAX = 1 << 24
 
 
 @triton.jit
@@ -143,7 +148,6 @@ def replicated_embedding(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 
 
 class VocabParallelEmbedding(nn.Module):
-
     def __init__(
         self,
         num_embeddings: int,
@@ -556,6 +560,68 @@ class ParallelLMHead(VocabParallelEmbedding):
         """``x``'s logits over this rank's vocab shard [N, vocab/tp] (into
         ``out`` where given)."""
         return tgemm.mm(x, self.weight, self.bias, out=out)
+
+    def global_topk_candidates(
+        self, x: torch.Tensor, top_k: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Global vocabulary top-k without gathering the full logits.
+
+        Each rank projects only its local vocabulary shard, reduces it to K
+        ``(value, exact global id)`` pairs, and all-gathers those pairs through
+        the same graph-capture-safe custom collective used by
+        :meth:`_best_of_ranks`. The exchanged payload is
+        ``[tp * rows, K, 2]`` rather than ``[rows, vocab]``.
+
+        Returns ``(token_ids int64, logits fp32)``. FP32 preserves the unary
+        scores consumed by DFlash2's sparse-q selector. IDs are bit-cast from
+        int32 into the second fp32 lane for transport, then bit-cast back, so
+        the collective cannot round them.
+        """
+        if top_k <= 0:
+            raise ValueError(f"top_k must be positive, got {top_k}")
+        local_logits = self.local_logits(x)
+        local_width = local_logits.shape[-1]
+        if top_k > local_width:
+            raise ValueError(
+                f"top_k {top_k} exceeds local vocabulary width {local_width}"
+            )
+        pairs = self.tp_size > 1
+        if pairs or (
+            local_logits.is_cuda and local_logits.numel() <= _VOCAB_TOPK_TP1_MAX
+        ):
+            local = local_topk(
+                local_logits, top_k, self.vocab_start_idx, self.num_embeddings, pairs
+            )
+            if not pairs:
+                return local
+            gathered = get_tp_group().all_gather(
+                local, dim=0, use_custom=envs.ATOM_USE_CUSTOM_ALL_GATHER
+            )
+            return merge_gathered_topk(gathered, self.tp_size, top_k)
+        # aiter's topk_select serves k > 1 on float32 only.
+        local_logits = local_logits.float()
+
+        local_ids = torch.arange(
+            self.vocab_start_idx,
+            self.vocab_start_idx + local_width,
+            dtype=torch.int64,
+            device=local_logits.device,
+        )
+        if self.vocab_start_idx + local_width > self.num_embeddings:
+            local_logits = local_logits.masked_fill(
+                local_ids >= self.num_embeddings, -torch.inf
+            )
+
+        local_values, local_indices = topk_select(
+            local_logits,
+            top_k,
+            sorted=True,
+            tie="low",
+            return_value=True,
+        )
+        local_values = local_values.float()
+        candidate_ids = local_indices.to(torch.int64) + self.vocab_start_idx
+        return candidate_ids, local_values
 
     def argmax_of_logits(
         self, logits: torch.Tensor, *, out: torch.Tensor, sampling=None

@@ -69,6 +69,7 @@ def _processor(draft_width):
     return SimpleNamespace(
         batch_info=counts,
         draft_tokens_per_seq=draft_width,
+        draft_query_rows_per_seq=draft_width,
         _stage_input_ids=stage,
         recv_spec_status=Mock(return_value=(None, None)),
     )
