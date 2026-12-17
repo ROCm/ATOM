@@ -67,29 +67,45 @@ def install_language_module_checkpoint_guard():
     ``output_layer.weight`` when LoRA wraps that layer."""
     from megatron.core.models.common.language_module import language_module as _lm_mod
 
+    original = _lm_mod.LanguageModule.sharded_state_dict
+    if getattr(original, "_lumen_checkpoint_guard", False):
+        return
+
     def _patched_sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
+        # Leave regular checkpoints to Megatron. In particular, it marks the
+        # MTP stage's embedding as a replica of the first pipeline stage's.
+        if (
+            not self.post_process
+            or self.share_embeddings_and_output_weights
+            or not hasattr(getattr(self, "output_layer", None), "base_layer")
+        ):
+            return original(self, prefix, sharded_offsets, metadata)
+
+        # A wrapped output layer stores its weight under base_layer instead.
         assert not sharded_offsets, "Unexpected sharded offsets"
         from megatron.core.transformer.module import MegatronModule
 
+        tie_mtp = getattr(self, "mtp_process", False) and not self.pre_process
+        if tie_mtp:
+            metadata = _lm_mod.ensure_metadata_has_dp_cp_group(metadata)
         sharded_state_dict = MegatronModule.sharded_state_dict(
             self, prefix, sharded_offsets, metadata
         )
-        first_stage_word_emb_key = f"{prefix}embedding.word_embeddings.weight"
-        output_layer_weight_key = f"{prefix}output_layer.weight"
-        output_layer_bias_key = f"{prefix}output_layer.bias"
-
-        if self.share_embeddings_and_output_weights:
-            self.tie_embeddings_and_output_weights_state_dict(
-                sharded_state_dict, output_layer_weight_key, first_stage_word_emb_key
+        if tie_mtp:
+            _lm_mod.tie_word_embeddings_state_dict(
+                sharded_state_dict,
+                self.embedding.word_embeddings.weight,
+                f"{prefix}embedding.word_embeddings.weight",
+                tp_group=self.tp_group,
+                dp_cp_group=metadata["dp_cp_group"],
             )
-        elif self.post_process and output_layer_weight_key in sharded_state_dict:
-            sharded_state_dict[output_layer_weight_key].allow_shape_mismatch = True
-
-        if self.post_process and output_layer_bias_key in sharded_state_dict:
-            sharded_state_dict[output_layer_bias_key].allow_shape_mismatch = True
-
+        for name in ("weight", "bias"):
+            key = f"{prefix}output_layer.{name}"
+            if key in sharded_state_dict:
+                sharded_state_dict[key].allow_shape_mismatch = True
         return sharded_state_dict
 
+    _patched_sharded_state_dict._lumen_checkpoint_guard = True
     _lm_mod.LanguageModule.sharded_state_dict = _patched_sharded_state_dict
 
 
