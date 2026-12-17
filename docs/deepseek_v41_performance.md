@@ -93,7 +93,9 @@ AITER's `get_mla_sparse_prefill_v41_backend` decides, through
 `fp8_attention.native_fp8_attention_on`), the cache hands out no MXFP8 query
 and these layers attend with the BF16 query over the same MXFP8 planes
 (`fp8_attention.sparse_attn_v41_paged_2src_bf16`). Split-KV launches and graph
-capture use a Triton kernel that decodes the MXFP8 rows in registers. A
+capture use a Triton kernel that decodes the MXFP8 rows in registers; on the
+80-CU gfx942 (MI308X), split calls of 6 to 80 tokens take a HIP kernel for the
+partials (`ATOM_DSV41_FP8_KV_HIP`), and any other gfx942 keeps Triton. A
 full-width prefill decodes the rows it names once into bounded BF16 scratch
 and runs V4's BF16 sparse attention; past the bound it takes the in-register
 kernel. The SGLang bridge still refuses FP8 KV on such a device. FP8 KV stays

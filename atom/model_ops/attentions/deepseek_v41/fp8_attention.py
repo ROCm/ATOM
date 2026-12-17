@@ -9,9 +9,10 @@ takes only contiguous `(data, scale)` planes.
 
 A device AITER's MXFP8 kernel does not serve (gfx942 today) attends with a
 BF16 query instead, on a Triton kernel that decodes the planes in registers
-(`fp8_sparse_attention`). Full-width prefill launches, where that kernel is
-slower, decode each row the step names once into bounded BF16 scratch for
-V4's BF16 attention, and fall back to the kernel past the bound.
+(`fp8_sparse_attention`); on the 80-CU gfx942, split calls of 6 to 80 tokens
+take a HIP kernel for the partials. Full-width prefill launches, where the
+Triton kernel is slower, decode each row the step names once into bounded BF16
+scratch for V4's BF16 attention, and fall back to the kernel past the bound.
 """
 
 import functools

@@ -3,10 +3,13 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Sparse attention reading MXFP8 CSA and SWA planes directly, BF16 query.
 
-The kernel decodes each selected row in registers with `_read_plane`, and
-runs the arithmetic of V4's BF16 CSA kernels: the same tiles, dot products,
-online softmax, split-KV policy, split combine and sink. No scratch, no host
-reads.
+The Triton kernel decodes each selected row in registers with `_read_plane`,
+and runs the arithmetic of V4's BF16 CSA kernels: the same tiles, dot
+products, online softmax, split-KV policy, split combine and sink. On the
+80-CU gfx942 (`_HIP_CU_COUNT`), split calls of 6 to 80 tokens take the HIP
+kernel (`fp8_sparse_attention_gfx942`, fp8 MFMA dots, its own split count
+`_hip_num_splits`) for the partials instead; the split combine and sink are
+the same. No scratch, no host reads.
 """
 
 from functools import cache
