@@ -1435,20 +1435,20 @@ class Scheduler:
 
     def _receive_bypasses_delayer(self) -> bool:
         """Whether this scheduler admits remote KV receives while the prefill
-        delayer holds prefill: a P/D decode instance, alone or composed with an
-        offload tier (`_is_remote_receive` picks the P/D receives); never an
-        offload-only server, which has none. Admitting a receive allocates
-        and parks; a landed receive goes to its first decode. Neither runs a
-        prefill forward, so the delayer's cross-DP prefill lockstep is
-        untouched."""
+        delayer holds prefill: a P/D decode instance (`_is_remote_receive`
+        picks the receives); never an offload-only server, which has none. A
+        P/D consumer beside an offload tier is refused at config time
+        (`validate_multi_config`). Admitting a receive allocates and parks; a
+        landed receive goes to its first decode. Neither runs a prefill
+        forward, so the delayer's cross-DP prefill lockstep is untouched."""
         return self.kv_connector is not None and self._pd_consumer
 
     @staticmethod
     def _is_remote_receive(seq: Sequence) -> bool:
         """A P/D consumer request whose prompt was prefilled remotely: it
         carries the P/D `do_remote_prefill` key (cleared, not removed, once its
-        receive is queued). An offload tier's own load parks in
-        WAITING_FOR_REMOTE_KVS without that key and is not one."""
+        receive is queued). A request without it (a local prefill fallback)
+        is not one."""
         params = seq.kv_transfer_params or {}
         if "do_remote_prefill" not in params:
             return False
