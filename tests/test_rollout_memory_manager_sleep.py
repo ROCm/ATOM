@@ -457,6 +457,22 @@ def _report_weights_on_device(runner):
     runner.model = SimpleNamespace(parameters=lambda: [SimpleNamespace(is_cuda=True)])
 
 
+def test_wake_recaptures_with_only_a_resident_v4_kv_plane():
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+    _report_weights_on_device(runner)
+    del runner.kv_cache
+    runner._graphs_released_for_sleep = True
+    runner._recapture_cudagraphs_if_needed()
+    assert runner.captures == 0
+    runner.v4_kv_plane = torch.zeros(8)
+    runner._recapture_cudagraphs_if_needed()
+    assert runner.captures == 1
+    runner.kv_cache = None
+    runner._graphs_released_for_sleep = True
+    runner._recapture_cudagraphs_if_needed()
+    assert runner.captures == 1
+
+
 def test_default_wake_recaptures_the_graphs_it_released():
     runner = _Runner(enforce_eager=False, keep_resident=False)
     runner.model.input_scale = nn.Parameter(torch.tensor([0.5]), requires_grad=False)
@@ -512,20 +528,6 @@ def test_a_failed_recapture_sets_the_torch_cap_again(monkeypatch):
     runner._recapture_cudagraphs_if_needed()
 
     assert runner.enforce_eager and applied == [(7, 5)]
-def test_wake_recaptures_with_only_a_resident_v4_kv_plane():
-    runner = _Runner(enforce_eager=False, keep_resident=False)
-    _report_weights_on_device(runner)
-    del runner.kv_cache
-    runner._graphs_released_for_sleep = True
-    runner._recapture_cudagraphs_if_needed()
-    assert runner.captures == 0
-    runner.v4_kv_plane = torch.zeros(8)
-    runner._recapture_cudagraphs_if_needed()
-    assert runner.captures == 1
-    runner.kv_cache = None
-    runner._graphs_released_for_sleep = True
-    runner._recapture_cudagraphs_if_needed()
-    assert runner.captures == 1
 
 
 def test_a_wake_allocates_the_size_it_slept_at_however_little_is_free():
