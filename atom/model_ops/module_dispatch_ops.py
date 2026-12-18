@@ -20,6 +20,7 @@ the methods listed in each op's docstring.
 
 Currently registered:
   - torch.ops.aiter.maybe_dual_stream_forward  — V2/V3.2/V4 MoE (summed)
+  - torch.ops.aiter.maybe_dual_stream_forward_mxfp8 — V4/V4.1 MoE with MXFP8 shared input
   - torch.ops.aiter.maybe_dual_stream_split_forward — K3 MoE (routed/shared unsummed)
   - torch.ops.aiter.indexer_score_topk         — V4 sparse indexer
   - torch.ops.aiter.tp_mega_moe_forward       — TP MegaMoE MoE block
@@ -117,6 +118,49 @@ maybe_dual_stream_forward_op = direct_register_custom_op(
     # functionalization pass into inserting defensive input clones.
     mutates_args=(),
     fake_impl=_maybe_dual_stream_forward_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+def maybe_dual_stream_forward_mxfp8(
+    hidden_states: torch.Tensor,
+    x_fp8: torch.Tensor,
+    x_scale: torch.Tensor,
+    layer_name: str,
+) -> torch.Tensor:
+    """Dual-stream / single-stream MoE dispatch carrying `hidden_states`'s
+    pre-quantized MXFP8 pair (`x_fp8`, `x_scale`) for the shared expert.
+
+    `x_fp8` and `x_scale` cross the custom-op boundary as `uint8` byte views
+    (matching `moe_forward_shared_mxfp8`) so Inductor / stable-ABI bridges do
+    not choke on `float8_e8m0fnu`; raw FP8 / E8M0 tensors are accepted too.
+    """
+    self = get_current_atom_config().compilation_config.static_forward_context[
+        layer_name
+    ]
+    fp8 = x_fp8.view(torch.float8_e4m3fn) if x_fp8.dtype == torch.uint8 else x_fp8
+    scale = (
+        x_scale.view(torch.float8_e8m0fnu) if x_scale.dtype == torch.uint8 else x_scale
+    )
+    if _dual_stream_is_active(self, hidden_states.shape[0]):
+        return self.dual_stream_moe_forward(hidden_states, fp8, scale)
+    return self.single_stream_moe_forward(hidden_states, fp8, scale)
+
+
+def _maybe_dual_stream_forward_mxfp8_fake(
+    hidden_states: torch.Tensor,
+    x_fp8: torch.Tensor,
+    x_scale: torch.Tensor,
+    layer_name: str,
+) -> torch.Tensor:
+    return torch.empty_like(hidden_states)
+
+
+maybe_dual_stream_forward_mxfp8_op = direct_register_custom_op(
+    op_name="maybe_dual_stream_forward_mxfp8",
+    op_func=maybe_dual_stream_forward_mxfp8,
+    mutates_args=(),
+    fake_impl=_maybe_dual_stream_forward_mxfp8_fake,
     tags=(torch.Tag.needs_fixed_stride_order,),
 )
 

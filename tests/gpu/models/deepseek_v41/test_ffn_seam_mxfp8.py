@@ -235,15 +235,15 @@ def _v4_moe(cls=V4MoE, **values):
     return moe
 
 
-def test_only_a_single_stream_layer_takes_the_pair():
+def test_layers_with_mxfp8_shared_expert_take_the_pair():
     reads = SimpleNamespace(reads_mxfp8_input=lambda: True)
     assert _v4_moe(shared_experts=reads).takes_mxfp8_input()
     assert not _v4_moe(shared_experts=None).takes_mxfp8_input()
     assert not _v4_moe(
         shared_experts=SimpleNamespace(reads_mxfp8_input=lambda: False)
     ).takes_mxfp8_input()
-    assert not _v4_moe(shared_experts=reads, _use_dual_stream=True).takes_mxfp8_input()
-    assert not _v4_moe(
+    assert _v4_moe(shared_experts=reads, _use_dual_stream=True).takes_mxfp8_input()
+    assert _v4_moe(
         shared_experts=reads, _use_comm_fused_dispatch=True
     ).takes_mxfp8_input()
 
