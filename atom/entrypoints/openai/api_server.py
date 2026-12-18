@@ -74,7 +74,7 @@ from atom.observability.tracing import TraceMiddleware, set_request_id
 from atom.observability.tracing import initialize as initialize_tracing
 from atom.observability.tracing import shutdown as shutdown_tracing
 from atom.process_env import scoped_env
-from atom.sampling_params import RequiredChannel
+from atom.sampling_params import RequiredChannel, is_greedy
 from atom.structured_output import is_structured
 from atom.structured_output.validation import (
     configure_request,
@@ -738,7 +738,7 @@ def _coerce_n(requested_n: int | None, temperature: float | None) -> int:
     """Return an effective ``n`` for a request.
 
     * ``None``/``<1`` coerce to ``1`` (matches OpenAI default).
-    * ``n > 1`` combined with greedy sampling (``temperature <= 0``) is
+    * ``n > 1`` combined with greedy sampling (``is_greedy``) is
       collapsed to ``1`` because all siblings would produce identical
       outputs — other runtimes (vLLM, TGI) silently do the same, and it
       avoids wasting KV cache on duplicate decodes.
@@ -749,7 +749,7 @@ def _coerce_n(requested_n: int | None, temperature: float | None) -> int:
     except (TypeError, ValueError):
         n = 1
     n = max(n, 1)
-    if n > 1 and (temperature is None or temperature <= 0.0):
+    if n > 1 and (temperature is None or is_greedy(temperature)):
         logger.info(
             "n=%s requested with temperature=%s; collapsing to n=1 because "
             "greedy sampling would produce identical siblings.",

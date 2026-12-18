@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Engram configuration, tokenizer compression and n-gram hashing.
 
 Derived from ROCm/ATOM PR #2185. Table residency and asynchronous staging live
@@ -21,7 +23,7 @@ from atom.utils import envs
 logger = logging.getLogger(__name__)
 
 # Matches the reference: layer seeds are spaced by this prime so two layers
-# never draw the same multiplier sequence.
+# never sample the same multiplier sequence.
 _LAYER_SEED_STRIDE = 10007
 
 

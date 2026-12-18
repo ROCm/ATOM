@@ -60,7 +60,7 @@ def _manager(monitor, interval):
         fired.append(monitor.dump_global_physical_load().clone())
         return types.SimpleNamespace(layer_ids=[0])
 
-    def _migrate(plan):
+    def _migrate(plan, placement=None):
         return
         yield  # pragma: no cover - marks this a generator
 
@@ -115,7 +115,7 @@ def _drain(gen):
 
 def test_empty_window_keeps_last_balancedness():
     mgr, fired = _manager(_monitor(2), interval=4)
-    mgr._last_balancedness = 0.25  # from an earlier loaded window
+    mgr.target.last_balancedness = 0.25  # from an earlier loaded window
     _drain(mgr._rebalance())
     assert fired == [] and mgr.rebalance_count == 0
     assert mgr.last_balancedness == 0.25

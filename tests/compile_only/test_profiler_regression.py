@@ -8,14 +8,44 @@ links, read without a GPU.
 
 When PyTorch kineto is linked against librocprofiler-sdk.so instead of
 libroctracer64.so, every hipGraphLaunch call incurs ~270us of overhead from
-profiler interception hooks. The graph replay occupancy check on a GPU, and
-the backend probe this test shares, are in tests/gpu/test_profiler_regression.py.
+profiler interception hooks, even when the profiler is not collecting, and
+GPU occupancy of graph replay drops from ~97% to ~75%. This checks the
+linkage, which is deterministic; replay timing on a shared CI host is not.
 
 Reference: ROCm/rocm-systems#4401, ROCm/pytorch#2579, ROCm/pytorch#3056
 """
 
+import contextlib
+import os
+import subprocess
+
 import pytest
-from gpu.test_profiler_regression import _get_libtorch_profiler_backend
+
+
+def _get_libtorch_profiler_backend():
+    """Check which profiler backend libtorch_cpu.so links against."""
+    import torch
+
+    libtorch_cpu = os.path.join(
+        os.path.dirname(torch.__file__), "lib", "libtorch_cpu.so"
+    )
+    if not os.path.exists(libtorch_cpu):
+        return "unknown"
+    # No ldd, or ldd hung: the backend stays unknown.
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        result = subprocess.run(
+            ["ldd", libtorch_cpu],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        for line in result.stdout.splitlines():
+            if "libroctracer64" in line:
+                return "roctracer"
+            if "librocprofiler-sdk" in line:
+                return "rocprofiler-sdk"
+    return "unknown"
 
 
 class TestProfilerRegression:

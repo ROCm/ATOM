@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""``VerifyHead.samples_step``: the steps whose rows a verify head's token ids
+"""``VerifyHead.samples_step``: the steps whose tokens a verify head's token ids
 stand for, in place of the logits, the sampler and the rejection sampler.
 
 Pure Python against stand-ins: no Triton kernel runs."""
@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from aiter_stub import atom_without_aiter
 
-ROWS = 12  # the steps' forward rows
+ROWS = 12  # the steps' forward tokens
 
 
 @pytest.fixture(scope="module")
@@ -30,12 +30,12 @@ def exact(monkeypatch, verify_head):
 
 
 def _head(verify_head, samples=False, top_p_rows=0):
-    """A head drawing temperature rows (``samples``), within top-p at up to
-    ``top_p_rows`` forward rows."""
+    """A head sampling temperature tokens (``samples``), within top-p at up to
+    ``top_p_rows`` forward tokens."""
 
     class Head(verify_head.VerifyHead):
-        def draws_top_p(self, rows):
-            return rows <= top_p_rows
+        def samples_top_p(self, num_tokens):
+            return num_tokens <= top_p_rows
 
     head = Head()
     head.samples = samples
@@ -62,8 +62,10 @@ def _batch(temps=(0.0,), **over):
     return SimpleNamespace(**b)
 
 
-def test_a_greedy_verify(exact):
-    assert _head(exact).samples_step(_batch(), _spec(5), ROWS)
+@pytest.mark.parametrize("temp", [0.0, 1e-12])
+def test_a_greedy_verify(exact, temp):
+    """Greedy as `is_greedy` has it: at or below `SAMPLER_EPS`."""
+    assert _head(exact).samples_step(_batch((temp,)), _spec(5), ROWS)
 
 
 @pytest.mark.parametrize(
@@ -97,9 +99,9 @@ def test_every_request_verifies_the_full_span(exact):
     assert not _head(exact).samples_step(two, _spec(5, 3), ROWS)
 
 
-def test_a_sampled_step_its_head_draws(exact):
+def test_a_sampled_step_its_head_samples(exact):
     """Temperature alone on a head that samples; within top-p too where the
-    head draws so at the step's width."""
+    head samples so at the step's width."""
     temps = (0.7, 0.5)
     spec = _spec(5, 5)
     assert _head(exact, samples=True).samples_step(_batch(temps), spec, ROWS)
@@ -108,7 +110,7 @@ def test_a_sampled_step_its_head_draws(exact):
     assert not _head(exact, samples=True).samples_step(top_p, spec, ROWS)
     head = _head(exact, samples=True, top_p_rows=ROWS)
     assert head.samples_step(top_p, spec, ROWS)
-    # a wider step than it draws top-p at: the logits
+    # a wider step than it samples top-p at: the logits
     assert not head.samples_step(top_p, spec, ROWS + 1)
 
 
@@ -117,10 +119,9 @@ def test_a_sampled_step_its_head_draws(exact):
     [
         {"top_ks": np.full(1, 20, dtype=np.int32)},
         {"needs_independent_noise": np.ones(1, dtype=bool)},
-        {"temperatures": np.asarray([1e-12], dtype=np.float32)},
     ],
 )
-def test_a_sampled_step_no_head_draws(exact, over):
+def test_a_sampled_step_no_head_samples(exact, over):
     head = _head(exact, samples=True, top_p_rows=ROWS)
     assert not head.samples_step(_batch((0.7,), **over), _spec(5), ROWS)
 
@@ -138,11 +139,12 @@ def test_the_verify_reads_drafts_at_the_steps_stride(
     another span would read its drafts at the wrong stride."""
     launched = []
     verifiers = SimpleNamespace(
-        rq=6, of=lambda rows: SimpleNamespace(launch=lambda *a: launched.append(a))
+        num_tokens_per_req=6,
+        of=lambda num_tokens: SimpleNamespace(launch=lambda *a: launched.append(a)),
     )
     picks = verify_head.ShardedPicks.__new__(verify_head.ShardedPicks)
     picks.verifiers, picks.input_ids = verifiers, lambda: "ids"
-    picks.row_ids = np.zeros(ROWS)
+    picks.picked_ids = np.zeros(ROWS)
     spec = SimpleNamespace(num_spec_steps=steps)
     monkeypatch.setattr(
         verify_head,

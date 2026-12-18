@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """ATOM DeepSeek-V4 NextN wrapper for SGLang external loading.
 
 SGLang rewrites a DeepSeek-V4 draft runner to the architecture name
@@ -100,7 +103,8 @@ class _DeepseekV4MTPLogitsHeadAdapter(nn.Module):
         return None
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.model.compute_logits(hidden_states)
+        logits = self.model.compute_logits(hidden_states)
+        return logits.reshape(logits.shape[0], -1)
 
 
 class DeepseekV4ForCausalLMNextN(nn.Module):
@@ -161,7 +165,10 @@ class DeepseekV4ForCausalLMNextN(nn.Module):
             set_attn_cls()
             init_aiter_dist(config=self.atom_config)
 
-            self.model = DeepseekV4MTP(config=self.atom_config)
+            from atom.model_ops.fused_moe.config import draft_model_build
+
+            with draft_model_build():
+                self.model = DeepseekV4MTP(config=self.atom_config)
             self.model.atom_config = self.atom_config
             _install_deepseek_v4_mtp_adapters(self.model)
 

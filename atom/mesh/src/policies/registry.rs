@@ -10,13 +10,12 @@ use tracing::{debug, info, warn};
 /// All subsequent workers of the same model use the established policy.
 /// When the last worker of a model is removed, the policy mapping is cleaned up.
 use super::{
-    session_affinity::SessionAffinityScope, AgenticPolicy, CacheAwarePolicy, LoadBalancingPolicy,
-    PolicyFactory,
+    session_affinity::SessionAffinityScope, AgenticPolicy, CacheAwarePolicy, KvTiers,
+    LoadBalancingPolicy, PolicyFactory,
 };
 use crate::{
     config::{PolicyConfig, SessionSettings},
     core::{Worker, WorkerRegistry, WorkerType},
-    kv_index::PrefixMatchProvider,
 };
 
 /// Registry for managing model-to-policy mappings
@@ -44,8 +43,9 @@ pub struct PolicyRegistry {
     /// Encode policy for PD mode (set once at startup, lock-free reads via OnceLock)
     encode_policy: Arc<OnceLock<Arc<dyn LoadBalancingPolicy>>>,
 
-    /// The KV event index, for cache-aware policies (set once at startup)
-    kv_events: Arc<OnceLock<Arc<dyn PrefixMatchProvider>>>,
+    /// The KV event index, the stores the workers read and what each tier counts for, for
+    /// cache-aware policies (set once, when the router's context is built)
+    kv_tiers: Arc<OnceLock<KvTiers>>,
 }
 
 /// Drops `worker_url` from the trees of a policy that keeps them.
@@ -84,32 +84,29 @@ impl PolicyRegistry {
             prefill_policy: Arc::new(OnceLock::new()),
             decode_policy: Arc::new(OnceLock::new()),
             encode_policy: Arc::new(OnceLock::new()),
-            kv_events: Arc::new(OnceLock::new()),
+            kv_tiers: Arc::new(OnceLock::new()),
         }
     }
 
-    /// Lets every cache-aware policy, the ones created later included, place requests by
-    /// the KV event index.
-    pub(crate) fn set_kv_events(&self, provider: Arc<dyn PrefixMatchProvider>) {
-        let _ = self.kv_events.set(provider);
+    /// Hands every policy, the ones created later included, the KV tiers: the KV event
+    /// index, the stores the workers read, and what a token of each tier counts for.
+    /// Whoever creates a policy, the registry or the PD routers, it takes the tiers here,
+    /// so one router has one set of weights; what a policy reads of them is its own
+    /// (`LoadBalancingPolicy::set_kv_tiers`).
+    pub(crate) fn set_kv_tiers(&self, tiers: KvTiers) {
+        let _ = self.kv_tiers.set(tiers);
         for (_, policy) in self.pd_policies() {
-            self.hand_kv_events(policy);
+            self.hand_kv_tiers(policy);
         }
-        self.hand_kv_events(&self.default_policy);
+        self.hand_kv_tiers(&self.default_policy);
         for entry in self.model_policies.iter() {
-            self.hand_kv_events(entry.value());
+            self.hand_kv_tiers(entry.value());
         }
     }
 
-    fn hand_kv_events(&self, policy: &Arc<dyn LoadBalancingPolicy>) {
-        let Some(provider) = self.kv_events.get() else {
-            return;
-        };
-        let policy = policy.as_any();
-        if let Some(cache_aware) = policy.downcast_ref::<CacheAwarePolicy>() {
-            cache_aware.set_kv_events(provider.clone());
-        } else if let Some(agentic) = policy.downcast_ref::<AgenticPolicy>() {
-            agentic.set_kv_events(provider.clone());
+    fn hand_kv_tiers(&self, policy: &Arc<dyn LoadBalancingPolicy>) {
+        if let Some(tiers) = self.kv_tiers.get() {
+            policy.set_kv_tiers(tiers);
         }
     }
 
@@ -141,7 +138,7 @@ impl PolicyRegistry {
 
         // New model - determine policy
         let policy = self.determine_policy_for_model(model_id, policy_hint);
-        self.hand_kv_events(&policy);
+        self.hand_kv_tiers(&policy);
 
         info!(
             "Assigning policy {} to new model {}",
@@ -277,7 +274,7 @@ impl PolicyRegistry {
 
     /// Set the prefill policy for PD mode (lock-free, set once at startup)
     pub fn set_prefill_policy(&self, policy: Arc<dyn LoadBalancingPolicy>) {
-        self.hand_kv_events(&policy);
+        self.hand_kv_tiers(&policy);
         // OnceLock::set returns Err if already set, which we ignore since
         // the policy should only be set once at startup
         let _ = self.prefill_policy.set(policy);
@@ -285,7 +282,7 @@ impl PolicyRegistry {
 
     /// Set the decode policy for PD mode (lock-free, set once at startup)
     pub fn set_decode_policy(&self, policy: Arc<dyn LoadBalancingPolicy>) {
-        self.hand_kv_events(&policy);
+        self.hand_kv_tiers(&policy);
         // OnceLock::set returns Err if already set, which we ignore since
         // the policy should only be set once at startup
         let _ = self.decode_policy.set(policy);
@@ -293,7 +290,7 @@ impl PolicyRegistry {
 
     /// Set the encode policy for PD mode (lock-free, set once at startup)
     pub fn set_encode_policy(&self, policy: Arc<dyn LoadBalancingPolicy>) {
-        self.hand_kv_events(&policy);
+        self.hand_kv_tiers(&policy);
         let _ = self.encode_policy.set(policy);
     }
 
@@ -664,19 +661,27 @@ mod tests {
         );
     }
 
-    use crate::policies::CacheAwareConfig;
+    use crate::{
+        kv_index::PrefixMatchProvider,
+        kv_tiers::{TierWeights, TieredHit},
+        policies::CacheAwareConfig,
+    };
 
     #[derive(Debug)]
     struct NoHits;
 
     impl PrefixMatchProvider for NoHits {
-        fn match_workers(&self, _tokens: &[u32], workers: &[Arc<dyn Worker>]) -> Vec<Option<u32>> {
+        fn tiered_hits(
+            &self,
+            _tokens: &[u32],
+            workers: &[Arc<dyn Worker>],
+        ) -> Vec<Option<TieredHit>> {
             vec![None; workers.len()]
         }
     }
 
     #[tokio::test]
-    async fn kv_events_reach_every_cache_aware_policy() {
+    async fn the_kv_tiers_reach_every_cache_aware_policy() {
         let cache_aware = || {
             let config = CacheAwareConfig {
                 eviction_interval_secs: 0,
@@ -692,7 +697,7 @@ mod tests {
             max_tree_size: 100,
         });
         registry.set_prefill_policy(cache_aware());
-        registry.set_kv_events(Arc::new(NoHits));
+        registry.set_kv_tiers(KvTiers::new(Arc::new(NoHits), None, TierWeights::default()));
         registry.set_decode_policy(cache_aware());
         let model = registry.on_worker_added("m", Some("cache_aware"));
         for policy in [
@@ -708,13 +713,55 @@ mod tests {
             .wants_tokens());
     }
 
+    /// The tiers handed to the registry reach every cache-aware policy with their weights,
+    /// whoever created it and whenever: the default policy, one a worker's `policy` label
+    /// asks for by name, and the PD pools' policies set before and after the tiers.
+    #[tokio::test]
+    async fn the_weights_of_the_kv_tiers_are_those_of_every_cache_aware_policy() {
+        let config = PolicyConfig::CacheAware {
+            cache_threshold: 0.5,
+            balance_abs_threshold: 32,
+            balance_rel_threshold: 1.1,
+            eviction_interval_secs: 0,
+            max_tree_size: 100,
+        };
+        let weights = |policy: Arc<dyn LoadBalancingPolicy>| {
+            let cache_aware = policy.as_any().downcast_ref::<CacheAwarePolicy>();
+            cache_aware.unwrap().tier_weights()
+        };
+        let registry = PolicyRegistry::new(config.clone());
+        let pool = |scope| registry.create_pool_policy(&config, scope);
+        registry.set_prefill_policy(pool(SessionAffinityScope::Prefill));
+        // Before the tiers are set, a policy has none, and no weights.
+        assert_eq!(weights(registry.get_default_policy()), None);
+        let want = TierWeights { stored: 0.25 };
+        registry.set_kv_tiers(KvTiers::new(Arc::new(NoHits), None, want));
+        registry.set_decode_policy(pool(SessionAffinityScope::Decode));
+        for policy in [
+            registry.get_default_policy(),
+            registry.get_prefill_policy(),
+            registry.get_decode_policy(),
+            registry.on_worker_added("m", Some("cache_aware")),
+        ] {
+            assert_eq!(weights(policy), Some(want));
+        }
+    }
+
     /// Every worker holds the whole prompt.
     #[derive(Debug)]
     struct AllHit;
 
     impl PrefixMatchProvider for AllHit {
-        fn match_workers(&self, tokens: &[u32], workers: &[Arc<dyn Worker>]) -> Vec<Option<u32>> {
-            vec![Some(tokens.len() as u32); workers.len()]
+        fn tiered_hits(
+            &self,
+            tokens: &[u32],
+            workers: &[Arc<dyn Worker>],
+        ) -> Vec<Option<TieredHit>> {
+            let all = TieredHit {
+                device: tokens.len() as u32,
+                stored: Some(0),
+            };
+            vec![Some(all); workers.len()]
         }
     }
 
@@ -726,7 +773,7 @@ mod tests {
             max_tree_size: 500,
         });
         registry.set_prefill_policy(Arc::new(AgenticPolicy::default()));
-        registry.set_kv_events(Arc::new(AllHit));
+        registry.set_kv_tiers(KvTiers::new(Arc::new(AllHit), None, TierWeights::default()));
         let model = registry.on_worker_added("m", Some("agentic"));
         let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(
             crate::core::BasicWorkerBuilder::new("http://w:8000").build(),
