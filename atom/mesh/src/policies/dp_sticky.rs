@@ -56,6 +56,7 @@ const DP_STICKY: SessionProfile = SessionProfile {
     result_as_branch: true,
     inherit_parent: true,
     prefill: None,
+    moves_sessions: false,
 };
 
 /// How `dp_sticky` weighs prefill load in a prefill pool, and when it moves an
