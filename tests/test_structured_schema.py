@@ -561,16 +561,16 @@ def test_canonical_tool_parameters_keeps_what_holds_together(schema):
 
 
 def test_canonical_tool_parameters_reads_a_long_ref_once():
-    # Each ref was kept as every prefix of its path: one entering 20,000
-    # anyOfs, in a literal, built 2e8 entries. Read once, of any length, as
+    # Each ref was kept as every prefix of its path: one entering 40,000
+    # anyOfs, in a literal, built 8e8 entries. Read once, of any length, as
     # the grammar's readers follow it, it keeps the branch it points into.
     schema = {
-        "default": {"$ref": "#/" + "/".join(["anyOf", "0"] * 20_000)},
+        "default": {"$ref": "#/" + "/".join(["anyOf", "0"] * 40_000)},
         "anyOf": [{"type": "integer"}],
     }
     start = time.monotonic()
     assert normalization.canonical_tool_parameters(schema) == schema
-    assert time.monotonic() - start < 1
+    assert time.monotonic() - start < 8  # 0.25 s here; read quadratically, ~20 s
 
 
 def test_canonical_tool_parameters_reads_a_percent_encoded_ref():
