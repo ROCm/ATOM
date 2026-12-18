@@ -104,21 +104,60 @@ def test_mono_eplb_refusal_is_cpu_tested(monkeypatch):
     assert config_refusal(config) is None
     assert atom_refusal(config) is None
     config.eplb_enable = True
-    config.eplb_config = SimpleNamespace(num_redundant_experts=0)
+    config.eplb_config = SimpleNamespace(
+        num_redundant_experts=0, include_draft_layers=False
+    )
     assert config_refusal(config) is None
     assert atom_refusal(config) is None
     # ATOM's MoE kernel's constraint alone: the shared premises still hold
     for redundant in (1, 8):
-        config.eplb_config = SimpleNamespace(num_redundant_experts=redundant)
+        config.eplb_config = SimpleNamespace(
+            num_redundant_experts=redundant, include_draft_layers=False
+        )
         assert config_refusal(config) is None
         assert atom_refusal(config) == "EPLB with redundant experts"
     # EPLB on decode load: the mono MoE records no expert load, so neither
     # mono path serves (the steps it served would commit empty load)
-    config.eplb_config = SimpleNamespace(num_redundant_experts=0)
+    config.eplb_config = SimpleNamespace(
+        num_redundant_experts=0, include_draft_layers=False
+    )
     monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", "1")
     assert "ATOM_EPLB_DECODE_STATS" in config_refusal(config)
     config.eplb_enable = False
     assert config_refusal(config) is None
+
+
+def test_mono_refuses_eplb_on_the_draft_layers(monkeypatch):
+    """EPLB on the draft's MoE layers moves the draft's experts between
+    slots; the mono draft MoE routes in load order, so mono is refused while
+    both are on, and admitted when either is off."""
+    monkeypatch.setattr(deployment, "_gfx", lambda: "gfx950")
+    monkeypatch.setattr(deployment, "is_vllm", lambda: False)
+    monkeypatch.setattr(deployment, "is_sglang", lambda: False)
+    monkeypatch.setenv("ATOM_MONO_ENABLE", "1")
+    monkeypatch.setenv("ATOM_DSV41_SIDE_STREAMS", "0")
+    monkeypatch.delenv("ATOM_EPLB_DECODE_STATS", raising=False)
+    fixture = Path(__file__).parents[2] / "models/deepseek_v41/fixtures/config.json"
+    config = runtime_config(
+        hf_config=normalize_hf_config(json.loads(fixture.read_text())),
+        enable_expert_parallel=False,
+        is_multinode_tp=False,
+    )
+    for enable, draft, refused in (
+        (True, True, True),
+        (True, False, False),
+        (False, True, False),
+        (False, False, False),
+    ):
+        config.eplb_enable = enable
+        config.eplb_config = SimpleNamespace(
+            num_redundant_experts=0, include_draft_layers=draft
+        )
+        why = config_refusal(config)
+        if refused:
+            assert why is not None and "include_draft_layers" in why
+        else:
+            assert why is None
 
 
 def test_mono_refuses_megamoe_only_under_weight_updates(monkeypatch):

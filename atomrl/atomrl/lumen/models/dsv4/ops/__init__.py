@@ -15,8 +15,6 @@ _LOCAL_EXPORTS = {
 _CANONICAL_EXPORTS = (
     "all_gather_cp",
     "apply_rotary_emb",
-    "fp8_simulate",
-    "fp8_simulate_qat",
     "get_batched_indexer_bwd",
     "get_batched_indexer_fwd",
     "get_compress_topk_idxs_cp",
@@ -41,8 +39,6 @@ __all__ = [
     "all_gather_cp",
     "apply_rotary_emb",
     "configure_mhc_backend",
-    "fp8_simulate",
-    "fp8_simulate_qat",
     "get_batched_indexer_bwd",
     "get_batched_indexer_fwd",
     "get_compress_topk_idxs_cp",

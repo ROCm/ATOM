@@ -9,6 +9,7 @@ the same object hierarchy and skips the vision tower/projector tensors.
 """
 
 import logging
+import math
 import weakref
 from collections.abc import Callable
 from functools import lru_cache
@@ -103,15 +104,24 @@ _MOE_ROW_SHARD_TP_SIZE = 8
 
 
 @lru_cache(maxsize=32)
-def _log_fused_kda_route(tp_size, max_seqs, num_heads, capacity):
+def _log_fused_kda_route(
+    tp_size, max_seqs, num_heads, capacity, one_wave=0, lean_min=0
+):
     # After pool qualification; deduplicate the same geometry across layers.
     log = logging.getLogger("atom")
     if capacity:
+        # A one-wave class (GLM) has no lean range: its floor lies past the max.
+        lean = (
+            f", then from {lean_min} to {max_seqs} (lean launch)"
+            if lean_min <= max_seqs
+            else ""
+        )
         log.info(
-            "Fused KDA one-wave guard: at most %d padded requests per step and "
-            "%d rows per verify window (tp=%d, local_heads=%d); other steps use "
+            "Fused KDA wave guard: up to %d padded requests per step%s, and %d "
+            "rows per verify window (tp=%d, local_heads=%d); other steps use "
             "the split fallback.",
-            max_seqs,
+            one_wave,
+            lean,
             capacity,
             tp_size,
             num_heads,
@@ -1404,6 +1414,22 @@ def _kda_recurrence(
 
 
 class KimiKDAAttention(nn.Module):
+    # Fused KDA decode/verify takes one wave of programs (one per padded
+    # request x local head) before the split path, and in the setup below two:
+    # past one wave it launches lean (two programs a CU). 43 requests at TP8 (a
+    # third wave) lost to the split path.
+    # The second wave pays only from this many programs a CU: on
+    # MI355X at TP8 (K5, 128K, 3 paired rounds) the decode step was slower
+    # fused-lean than split at 24 and 28 requests (1.13, 1.31 a CU), tied at
+    # 32 (1.5), and faster at 36 and 40 (1.69, 1.88). Between one wave and
+    # this (22-35 requests at TP8), steps keep the split path.
+    fused_kda_lean_from = 1.65
+    # The one setup the second wave was measured in, (local heads, CUs,
+    # ReplaySSM records, verify rows, state pool dtype): TP8 on a 256-CU gfx950
+    # (measured on MI355X), the default record cache and fp32 pool, a K5
+    # drafter. Any other setup keeps one wave; None keeps one everywhere.
+    fused_kda_lean_measured = (12, 256, 16, 6, torch.float32)
+
     @property
     def mamba_type(self) -> str:
         return "kimi_kda"
@@ -1626,8 +1652,12 @@ class KimiKDAAttention(nn.Module):
         ).contiguous()
         self._in_proj_fused = True
 
-    def _init_fused_kda_decode(self) -> None:
-        """Cache device/model constants once after normal or cached-weight loading."""
+    def _init_fused_kda_decode(
+        self, records: int, rows: int, state_dtype: torch.dtype
+    ) -> None:
+        """Cache device/model constants once after normal or cached-weight
+        loading; ``records`` is the ReplaySSM record cache's length, ``rows``
+        a verify window's, ``state_dtype`` the KDA state pool's."""
         supported = (
             get_gfx_runtime() == "gfx950"
             and self.head_dim == 128
@@ -1641,9 +1671,16 @@ class KimiKDAAttention(nn.Module):
         )
         if supported and not plain_fb and self.tp_rank == 0:
             _log_fused_kda_route(self.tp_size, 0, self.num_local_heads, 0)
-        # One program per sequence/head; admit only batches that fit one wave.
+        # One program per sequence/head: padded requests one wave holds.
         num_cus = get_cu_num() if supported and plain_fb else 0
-        self._fused_kda_max_seqs = num_cus // self.num_local_heads
+        self._fused_kda_one_wave = num_cus // self.num_local_heads
+        # Padded requests from which a second wave takes the fused kernel.
+        self._fused_kda_lean_min_seqs = math.ceil(
+            self.fused_kda_lean_from * num_cus / self.num_local_heads
+        )
+        setup = (self.num_local_heads, num_cus, records, rows, state_dtype)
+        waves = 2 if setup == self.fused_kda_lean_measured else 1
+        self._fused_kda_max_seqs = waves * num_cus // self.num_local_heads
         self._fused_kda_pool = None
 
     def _fused_kda_query_capacity(self, cache) -> int:
@@ -1681,6 +1718,8 @@ class KimiKDAAttention(nn.Module):
                 self._fused_kda_max_seqs,
                 self.num_local_heads,
                 capacity,
+                self._fused_kda_one_wave,
+                self._fused_kda_lean_min_seqs,
             )
         # Parent post-load precedes f_b's online quantization. First use sees
         # its final weight; weak references do not retain replaced allocations.
@@ -1818,16 +1857,24 @@ class KimiKDAAttention(nn.Module):
         # Otherwise the plain contiguous copy runs and f_b_proj quantizes (or
         # not) exactly as before.
         f_a_view = fused_in[..., 4 * lp + nlh : 4 * lp + nlh + hd]
-        # One program serves each sequence/head; the one-wave guard is an
+        # One program serves each sequence/head; the wave guard is an
         # admission policy, not a kernel legality constraint. Use the padded
         # request bucket so replay never changes the selected path.
         num_seqs = 0
+        past_one_wave = False
         if kda_metadata.num_prefills == 0 and getattr(kda_metadata, "replayssm", False):
             if self._fused_kda_max_seqs is None:
-                self._init_fused_kda_decode()
+                self._init_fused_kda_decode(
+                    cache.replay_buf_k.shape[2],
+                    kda_metadata.replayssm_max_query_len,
+                    cache.v_cache.dtype,
+                )
             if self._fused_kda_max_seqs > 0:
                 num_seqs = kda_metadata.num_decodes or kda_metadata.num_spec_decodes
-                if num_seqs > self._fused_kda_max_seqs:
+                past_one_wave = num_seqs > self._fused_kda_one_wave
+                if num_seqs > self._fused_kda_max_seqs or (
+                    past_one_wave and num_seqs < self._fused_kda_lean_min_seqs
+                ):
                     num_seqs = 0
         fused = (
             num_seqs > 0
@@ -1978,6 +2025,8 @@ class KimiKDAAttention(nn.Module):
                 o=out,
                 lower_bound=self._kda_gate_lower_bound,
                 fork_slots=kda_metadata.replayssm_fork_slots,
+                # Two programs a CU only pay once one a CU needs a second round.
+                lean=past_one_wave,
             )
         elif kda_metadata.num_decodes > 0:
             # Slice the per-token cache-slot indices once (used for both the

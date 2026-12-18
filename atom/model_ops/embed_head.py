@@ -12,8 +12,10 @@ from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.tuned_gemm import tgemm
 from torch import nn
 
+from atom.config import get_current_atom_config
 from atom.distributed.ulysses_sp import sp_gather_rows, sp_is_enabled
-from atom.model_ops.lm_head_argmax import lm_head_argmax_pack, lm_head_draw_pack
+from atom.model_engine.capabilities import dp_lockstep
+from atom.model_ops.lm_head_argmax import lm_head_argmax_pack, lm_head_sample_pack
 from atom.model_ops.utils import atom_parameter
 from atom.plugin import is_plugin_mode
 from atom.utils import envs
@@ -244,7 +246,7 @@ def dp_shards_vocab(tp_size: int, num_embeddings: int) -> bool:
 
 
 class ParallelLMHead(VocabParallelEmbedding):
-    # the model's logits are this head of its final rows, so a decode verify
+    # the model's logits are this head of its final tokens, so a decode verify
     # may take its argmax ids instead (``verify_head``); a head whose logits
     # are not (more than this projection) says False
     logits_are_head = True
@@ -265,11 +267,26 @@ class ParallelLMHead(VocabParallelEmbedding):
         else:
             self.register_parameter("bias", None)
         # Static, read on every forward (`_can_use_dp_sharded_head`).
-        self.dp_shards_vocab = not is_plugin_mode() and dp_shards_vocab(
-            self.tp_size, self.num_embeddings
+        # A DWDP engine steps alone: no peer would run the vocab exchange.
+        self.dp_shards_vocab = (
+            not is_plugin_mode()
+            and dp_shards_vocab(self.tp_size, self.num_embeddings)
+            and dp_lockstep(get_current_atom_config())
         )
 
     def forward(self, x: torch.Tensor):
+        """``x``'s logits ``(num_tokens, num_vocab_shards,
+        vocab_shard_size)``: each token's vocabulary as ``num_vocab_shards``
+        shards of ``vocab_shard_size`` ids, shard ``s`` ids from
+        ``s * vocab_shard_size`` on, unit stride along the ids. The
+        DP-sharded head's all2all leaves its peers' shards where the exchange
+        received them (``num_vocab_shards`` the DP size,
+        `_dp_sharded_logits`); every other path's token is one shard (a
+        view). A consumer that needs each token's logits contiguous reshapes
+        to ``(num_tokens, vocab_size)``: a view with one shard, a copy past
+        it. Under
+        ``ATOM_DP_LM_HEAD_MODE=argmax`` a decode the DP-sharded head serves
+        is fp32 greedy ids ``(num_tokens,)`` instead."""
         if not is_plugin_mode():
             forward_context: ForwardContext = get_forward_context()
             context = forward_context.context
@@ -288,8 +305,8 @@ class ParallelLMHead(VocabParallelEmbedding):
             if self._can_use_dp_sharded_head(context):
                 return self._dp_sharded_logits(x, envs.ATOM_DP_LM_HEAD_MODE)
             if sp_is_enabled() and not self.num_embeddings % get_pcp_group().world_size:
-                return self._sp_sharded_logits(x)
-        return self.gather_logits(self.local_logits(x))
+                return self._sp_sharded_logits(x).unsqueeze(1)
+        return self.gather_logits(self.local_logits(x)).unsqueeze(1)
 
     def compute_argmax_token(
         self, x: torch.Tensor, *, out: torch.Tensor
@@ -314,8 +331,8 @@ class ParallelLMHead(VocabParallelEmbedding):
         (fp32-packed exactly), and tie-breaking matches the lowest global index
         (``torch.max`` picks the lowest local index, ``argmax`` over ranks the
         lowest rank == lowest vocab range). The DP path (``ATOM_DP_DRAFT_ARGMAX``,
-        via ``_dp_sharded_logits(mode="argmax")``) reshapes the GEMM ([M, V] ->
-        [dp*M, V/dp]), which ``tgemm`` may tile differently, so its logits are not
+        via ``_dp_sharded_logits(mode="argmax")``) reshapes the GEMM ([M, vocab_size] ->
+        [dp*M, vocab_size/dp]), which ``tgemm`` may tile differently, so its logits are not
         bitwise-identical to the replicated ones and a near-tie can flip. The pick
         itself is still exact over whatever logits it is given; only the GEMM's
         rounding differs.
@@ -343,14 +360,16 @@ class ParallelLMHead(VocabParallelEmbedding):
         ``out`` where given)."""
         return tgemm.mm(x, self.weight, self.bias, out=out)
 
-    def argmax_of_logits(self, logits: torch.Tensor, *, out: torch.Tensor, draw=None):
+    def argmax_of_logits(
+        self, logits: torch.Tensor, *, out: torch.Tensor, sampling=None
+    ):
         """``compute_argmax_token`` from this rank's logits [N, vocab/tp] (its
-        vocab shard's, the TP path's) -> ``out``; ``draw``
-        (``verify_ids.HeadDraw``): its drawing rows' draws instead, the same on
-        every rank."""
-        if draw is not None:
-            packed = lm_head_draw_pack(
-                logits, self.vocab_start_idx, draw, self.num_embeddings
+        vocab shard's, the TP path's) -> ``out``; ``sampling``
+        (``verify_ids.HeadTemperatureSampling``): its sampling tokens' samples
+        instead, the same on every rank."""
+        if sampling is not None:
+            packed = lm_head_sample_pack(
+                logits, self.vocab_start_idx, sampling, self.num_embeddings
             )
             return out.copy_(self._best_of_ranks(packed))
         if self.tp_size <= 1:
@@ -391,8 +410,8 @@ class ParallelLMHead(VocabParallelEmbedding):
     ) -> torch.Tensor:
         """``x``'s logits over the ``rank``-th of ``world`` equal vocab slices of
         a replicated head."""
-        vshard = self.num_embeddings // world
-        vocab = slice(rank * vshard, (rank + 1) * vshard)
+        vocab_shard_size = self.num_embeddings // world
+        vocab = slice(rank * vocab_shard_size, (rank + 1) * vocab_shard_size)
         bias = None if self.bias is None else self.bias[vocab]
         return tgemm.mm(x, self.weight[vocab], bias)
 
@@ -412,10 +431,10 @@ class ParallelLMHead(VocabParallelEmbedding):
         pad: int = 0,
         payload: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Every DP rank's rows over this rank's vocab slice: all-gather ``x``
-        ``[rows, dim]`` over ``dp_group`` (every rank the same ``rows``) and
-        project the ``[dp * rows, dim]`` rank-major result onto the slice ->
-        ``[dp * rows, V / dp]``.
+        """Every DP rank's tokens over this rank's vocab slice: all-gather ``x``
+        ``(num_tokens, dim)`` over ``dp_group`` (every rank the same
+        ``num_tokens``) and project the ``(dp * num_tokens, dim)`` rank-major
+        result onto the slice -> ``(dp * num_tokens, vocab_size / dp)``.
 
         ``pad`` zero rows are appended to the GEMM's ``M`` and dropped from its
         output: the pad `dp_vocab_shard_pad.shard_gemm_pad` measured to keep
@@ -428,39 +447,41 @@ class ParallelLMHead(VocabParallelEmbedding):
         """
         world, rank = dp_group.world_size, dp_group.rank_in_group
         use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER
-        rows, dim = x.shape
+        num_tokens, dim = x.shape
         payloads = None
         if payload is None:
-            # [rows, dim] -> [dp * rows, dim] (rank-major concat).
+            # (num_tokens, dim) -> (dp * num_tokens, dim) (rank-major concat).
             gathered = dp_group.all_gather(x.contiguous(), dim=0, use_custom=use_custom)
             if pad:
                 gathered = torch.cat([gathered, gathered.new_zeros(pad, dim)])
         else:
             payload_bytes = payload.contiguous().reshape(-1).view(torch.uint8)
             nbytes = payload_bytes.numel()
-            send = x.new_zeros(rows + 1, dim)
-            send[:rows].copy_(x)
-            send[rows].view(torch.uint8)[:nbytes].copy_(payload_bytes)
+            send = x.new_zeros(num_tokens + 1, dim)
+            send[:num_tokens].copy_(x)
+            send[num_tokens].view(torch.uint8)[:nbytes].copy_(payload_bytes)
             sent = dp_group.all_gather(send, dim=0, use_custom=use_custom)
-            sent = sent.view(world, rows + 1, dim)
+            sent = sent.view(world, num_tokens + 1, dim)
             payloads = (
-                sent[:, rows]
+                sent[:, num_tokens]
                 .contiguous()
                 .view(torch.uint8)[:, :nbytes]
                 .contiguous()
                 .view(payload.dtype)
                 .reshape(world, *payload.shape)
             )
-            gathered = x.new_empty(world * rows + pad, dim)
-            gathered[world * rows :].zero_()
-            gathered[: world * rows].view(world, rows, dim).copy_(sent[:, :rows])
+            gathered = x.new_empty(world * num_tokens + pad, dim)
+            gathered[world * num_tokens :].zero_()
+            gathered[: world * num_tokens].view(world, num_tokens, dim).copy_(
+                sent[:, :num_tokens]
+            )
         logits = self._vocab_shard_logits(gathered, rank, world)
         if pad:
-            logits = logits[: world * rows]
+            logits = logits[: world * num_tokens]
         return logits, payloads
 
     def _sp_sharded_logits(self, x: torch.Tensor) -> torch.Tensor:
-        """Every Ulysses SP rank (TP1) holds the same rows here: project them
+        """Every Ulysses SP rank (TP1) holds the same tokens here: project them
         onto this rank's vocab slice and gather the slices, rather than have
         every rank read the whole LM head."""
         group = get_pcp_group()
@@ -474,7 +495,7 @@ class ParallelLMHead(VocabParallelEmbedding):
     # Precondition (checked by `_can_use_dp_sharded_head`): the model TP group is size 1
     # (pure DP) and the DP group is size > 1. The lm_head weight is currently
     # replicated on every DP rank, so each rank slices out its own vocab shard
-    # `weight[dp_rank*V/dp : (dp_rank+1)*V/dp]` at runtime — no weight-loader
+    # `weight[dp_rank*vocab_size/dp : (dp_rank+1)*vocab_size/dp]` at runtime — no weight-loader
     # change needed for this prototype (the full weight still costs VRAM; a real
     # rollout should shard it at load time).
     # ------------------------------------------------------------------
@@ -506,77 +527,86 @@ class ParallelLMHead(VocabParallelEmbedding):
         return get_forward_context().dp_metadata is not None
 
     def _dp_sharded_logits(self, x: torch.Tensor, mode: str) -> torch.Tensor:
-        """This rank's own rows out of a DP-vocab-sharded lm_head.
+        """This rank's own tokens out of a DP-vocab-sharded lm_head.
 
         Shared front half: pad x to the DP-agreed ``running_tokens``, all-gather
         hidden across DP (fixed-size, identical on all ranks), and project onto
         this rank's vocab slice. ``mode`` then picks the exchange:
 
         - ``"argmax"``: reduce each shard to a packed ``(max, global_id)`` and
-          all-gather only ``[Σrows, 2]``, then pick the winner -> ``[local_rows]``
-          ids, still packed as fp32 (drafting, or the decode head under
-          ``ATOM_DP_LM_HEAD_MODE=argmax``; the caller narrows into its own).
-        - ``"all2all"`` / ``"allgather"``: exchange full-vocab logits ->
-          ``[local_rows, vocab]`` (the decode head).
+          all-gather only ``(dp_size * max_num_tokens, 2)``, then pick the
+          winner -> ``(num_local_tokens,)`` ids, still packed as fp32
+          (drafting, or the decode head under ``ATOM_DP_LM_HEAD_MODE=argmax``;
+          the caller narrows into its own).
+        - ``"all2all"``: send each rank its tokens of this rank's slice ->
+          ``(num_local_tokens, dp_size, vocab_shard_size)``, the receive buffer
+          read in place (a strided view, `forward`'s layout; the decode head).
+        - ``"allgather"``: materialise the full vocab on every rank ->
+          ``(num_local_tokens, 1, vocab_size)`` (the decode head).
         """
         dp_group = get_dp_group()
         dp_size = dp_group.world_size
         dp_rank = dp_group.rank_in_group
-        vshard = self.num_embeddings // dp_size
+        vocab_shard_size = self.num_embeddings // dp_size
         use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER
 
-        local_rows = x.shape[0]
-        max_rows = int(get_forward_context().context.running_tokens)
-        # running_tokens is the padded height, so local_rows <= max_rows always;
-        # a loud tripwire beats a silent DP-wide hang on a size mismatch.
-        assert local_rows <= max_rows, (
-            f"DP sharded head: local_rows={local_rows} > running_tokens={max_rows}; "
+        num_local_tokens = x.shape[0]
+        max_num_tokens = int(get_forward_context().context.running_tokens)
+        # running_tokens is the padded height, so num_local_tokens <=
+        # max_num_tokens always; a loud tripwire beats a silent DP-wide hang on
+        # a size mismatch.
+        assert num_local_tokens <= max_num_tokens, (
+            f"DP sharded head: num_local_tokens={num_local_tokens} > "
+            f"running_tokens={max_num_tokens}; "
             "hidden height exceeds the DP-uniform gather bucket."
         )
-        if local_rows < max_rows:
-            x = torch.cat([x, x.new_zeros(max_rows - local_rows, x.shape[1])], dim=0)
+        if num_local_tokens < max_num_tokens:
+            x = torch.cat(
+                [x, x.new_zeros(max_num_tokens - num_local_tokens, x.shape[1])], dim=0
+            )
 
-        # [dp_size * max_rows, V/dp]
+        # (dp_size * max_num_tokens, vocab_shard_size)
         logits_shard, _ = self._dp_gathered_shard_logits(x, dp_group)
-        start = dp_rank * max_rows
+        start = dp_rank * max_num_tokens
 
         if mode == "argmax":
-            # Reduce each shard to (max, global_id); exchange only [Σrows, 2].
-            packed = lm_head_argmax_pack(logits_shard, dp_rank * vshard)
+            # Reduce each shard to (max, global_id); exchange only
+            # (dp_size * max_num_tokens, 2).
+            packed = lm_head_argmax_pack(logits_shard, dp_rank * vocab_shard_size)
             gathered_packed = dp_group.all_gather(
                 packed, dim=0, use_custom=use_custom
-            ).view(dp_size, dp_size * max_rows, 2)
-            winner = gathered_packed[:, :, 0].argmax(dim=0)  # [Σrows] winning shard
+            ).view(dp_size, dp_size * max_num_tokens, 2)
+            # (dp_size * max_num_tokens,) winning shard
+            winner = gathered_packed[:, :, 0].argmax(dim=0)
             token = gathered_packed[:, :, 1].gather(0, winner.unsqueeze(0)).squeeze(0)
-            return token[start : start + local_rows]  # keep own rows
+            return token[start : start + num_local_tokens]  # keep own tokens
 
         if mode == "all2all":
-            # Send each destination rank only the rows it owns; receive this
-            # rank's rows on every peer's vocab shard.
+            # Send each destination rank only the tokens it owns; receive this
+            # rank's tokens on every peer's vocab shard.
             logits_shard = logits_shard.contiguous()
             recv = torch.empty_like(logits_shard)
             torch.distributed.all_to_all_single(
                 recv.view(-1), logits_shard.view(-1), group=dp_group.device_group
             )
-            # recv is source-major [dp_size, max_rows, vshard]; the sampler wants
-            # the vocab shards along dim 1. That (dp <-> rows) swap is
-            # non-contiguous, so the reshape copies -- slice to the real rows
-            # first so the copy only touches local_rows, not the padded tail.
-            return (
-                recv.view(dp_size, max_rows, vshard)[:, :local_rows, :]
-                .permute(1, 0, 2)
-                .reshape(local_rows, dp_size * vshard)
-            )
+            # recv is source-major (dp_size, max_num_tokens, vocab_shard_size):
+            # peer s's tokens over vocab shard s. Swapping the first two
+            # dimensions is a view, so each token's vocab shards stay where the
+            # exchange received them, the padded tokens past num_local_tokens
+            # never read.
+            return recv.view(dp_size, max_num_tokens, vocab_shard_size)[
+                :, :num_local_tokens
+            ].permute(1, 0, 2)
 
-        # "allgather": materialise the full vocab on every rank, keep own rows.
+        # "allgather": materialise the full vocab on every rank, keep own tokens.
         global_logits = dp_group.all_gather(
             logits_shard, dim=1, use_custom=use_custom
-        )  # [Σrows, V]
-        return global_logits[start : start + local_rows].contiguous()
+        )  # (dp_size * max_num_tokens, vocab_size)
+        return global_logits[start : start + num_local_tokens].unsqueeze(1)
 
     # Draft greedy argmax reuses `_dp_sharded_logits(mode="argmax")`: a draft's
-    # replicated [N, V] GEMM is weight-read bound at the tiny draft M, so sharding
-    # the vocab ([H, V/dp]) and exchanging only the packed [N, 2] argmax pays.
+    # replicated [N, vocab_size] GEMM is weight-read bound at the tiny draft M,
+    # so sharding the vocab ([H, vocab_size/dp]) and exchanging only the packed [N, 2] argmax pays.
     def _can_use_dp_sharded_argmax(self, context) -> bool:
         """Whether a draft step may run the DP-sharded argmax.
 
@@ -607,3 +637,15 @@ class ParallelLMHead(VocabParallelEmbedding):
         return (
             dp_group.world_size > 1 and self.num_embeddings % dp_group.world_size == 0
         )
+
+
+def lm_head_vocab_shard_counts(model) -> tuple[int, ...]:
+    """Every ``num_vocab_shards`` the LM heads of ``model`` lay a token's
+    logits in (`ParallelLMHead.forward`): one, and the DP size where a
+    DP-sharded head's all2all serves a decode."""
+    vocab_shard_counts = {1}
+    if envs.ATOM_DP_LM_HEAD_MODE == "all2all" and any(
+        isinstance(m, ParallelLMHead) and m.dp_shards_vocab for m in model.modules()
+    ):
+        vocab_shard_counts.add(get_dp_group().world_size)
+    return tuple(sorted(vocab_shard_counts))

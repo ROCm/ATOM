@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 # Copyright (c) 2026 ATOM Project Contributors
 
 """Speculative decode (DSpark) inside a mixed prefill+decode batch.
@@ -158,6 +159,7 @@ def test_prepare_model_builds_and_passes_mixed_verify_metadata(monkeypatch):
         parallel_config=SimpleNamespace(data_parallel_size=1),
         enable_tbo=False,
         enable_tbo_decode=False,
+        enable_dwdp=False,
     )
     runner.enforce_eager = True
     runner.capture_sizes_np = np.array([0], dtype=np.int32)
@@ -470,10 +472,7 @@ def test_verify_spans_skip_a_pd_producer_mixed_step():
 
 
 def _index_runner(cap=64):
-    from atom.model_engine.model_runner import ModelRunner
-
-    runner = SimpleNamespace(
-        arange_np=np.arange(cap, dtype=np.int32),
+    return SimpleNamespace(
         forward_vars={
             name: SimpleNamespace(np=np.full(cap, -1, dtype=np.int32))
             for name in (
@@ -483,10 +482,6 @@ def _index_runner(cap=64):
             )
         },
     )
-    runner._get_cumsum_and_arange = types.MethodType(
-        ModelRunner._get_cumsum_and_arange, runner
-    )
-    return runner
 
 
 def test_spec_indices_and_draft_gather_over_the_mixed_layout():
@@ -520,6 +515,40 @@ def test_spec_indices_and_draft_gather_over_the_mixed_layout():
     rows = _mixed_metadata().sampled_token_indices
     drafts = input_ids[rows][1:][torch.from_numpy(target).long()]
     assert drafts.tolist() == [9, 10, 11, 13, 14, 15]
+
+
+def test_verify_logits_indices_are_the_ones_the_verify_kernels_derive():
+    """Request ``req_idx``'s draft j is at ``cu_num_draft_tokens[req_idx - 1]
+    + req_idx + j`` (its bonus at ``j = num_draft_tokens[req_idx]``), the
+    index `logits.verify_token_index` derives with no index read."""
+    from atom.spec_decode.drafter import verify_logits_indices
+
+    num_sampled = np.array([1, 4, 2, 1, 4], dtype=np.int32)
+    indices = verify_logits_indices(num_sampled, np.cumsum(num_sampled), K)
+    derived_target, derived_bonus = [], []
+    start = 0
+    for req_idx, n in enumerate(indices.num_draft_tokens.tolist()):
+        derived_target += [start + req_idx + j for j in range(n)]
+        derived_bonus.append(start + req_idx + n)
+        start += n
+    assert indices.target_logits_indices.tolist() == derived_target
+    assert indices.bonus_logits_indices.tolist() == derived_bonus
+    assert indices.cu_num_draft_tokens.tolist() == np.cumsum(num_sampled - 1).tolist()
+
+
+@pytest.mark.parametrize(
+    "num_sampled, cu",
+    [
+        ([0, 2], [0, 2]),  # a request sampling no token
+        ([2, K + 2], [2, K + 4]),  # more drafts than the drafter makes
+        ([2, 2], [2, 5]),  # tokens not packed in request order
+    ],
+)
+def test_verify_logits_indices_refuses_a_step_off_the_layout(num_sampled, cu):
+    from atom.spec_decode.drafter import verify_logits_indices
+
+    with pytest.raises(AssertionError):
+        verify_logits_indices(np.array(num_sampled), np.array(cu), K)
 
 
 # ── verify outcome: the verdict, re-expressed in token rows ─────────────────
