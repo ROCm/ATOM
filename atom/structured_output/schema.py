@@ -358,8 +358,8 @@ def canonical_tool_parameters(schema):
 def _canonical(schema, at: dict | None, collapse: bool, root: bool = False):
     """``canonical_tool_parameters`` for a node; ``at``, the refs' trie under
     its path, or None where no ref reaches below it; ``collapse``, whether a
-    lone ``anyOf`` may stand for its branch: not at or below a nested ``$id``,
-    which rebases the refs under it."""
+    lone ``anyOf`` may stand for its branch and an ``enum`` be cut: not at or
+    below a nested ``$id``, which rebases the refs under it."""
     if not isinstance(schema, dict):
         return schema
     collapse = collapse and (root or "$id" not in schema)
@@ -398,6 +398,7 @@ def _canonical(schema, at: dict | None, collapse: bool, root: bool = False):
         isinstance(out.get("enum"), list)
         and isinstance(kinds, list)
         and all(k in (*_TYPES, "integer") for k in kinds)
+        and collapse  # below a nested $id the refs' paths are not the root's
         and not (at and "enum" in at)  # a ref into an entry must keep naming it
     ):
         checker = Draft202012Validator.TYPE_CHECKER

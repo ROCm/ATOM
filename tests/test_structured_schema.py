@@ -556,6 +556,16 @@ def test_canonical_tool_parameters_drops_what_contradicts_itself(schema, canonic
             "properties": {"v": {"$ref": "#/$defs/E/enum/1"}},
             "$defs": {"E": {"type": "object", "enum": ["s", {"type": "integer"}, {}]}},
         },
+        # Below a nested $id, a ref into an enum entry is read from that $id.
+        {
+            "properties": {
+                "v": {
+                    "$id": "http://example.com/v",
+                    "properties": {"w": {"$ref": "#/$defs/E/enum/1"}},
+                    "$defs": {"E": {"type": "object", "enum": ["s", {}]}},
+                }
+            },
+        },
         # An index spelled 01 is index 1 to the grammar compiler.
         {
             "properties": {
