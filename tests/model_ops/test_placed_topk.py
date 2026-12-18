@@ -413,6 +413,9 @@ def _experts(fr_modules, monkeypatch, num_redundant):
     }
     for name, value in values.items():
         setattr(layer, name, value)
+    # The experts' pass `forward_impl` calls, as `FusedMoE.__init__` binds it
+    # (where the build sets it at all).
+    layer.expert_pass = layer._run_experts
     context = SimpleNamespace(
         is_dummy_run=False,
         pcp_split=False,
