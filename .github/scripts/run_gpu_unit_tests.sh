@@ -73,11 +73,14 @@ done
 
 # -v: each test's line names its worker ([gwN]), so a failure's predecessors on
 # that worker can be read from the log.
+# The log is also kept: a test's PASSED line in it, written before its worker
+# crashed, is read below (the JUnit report can fold that pass into the crash).
+log="${REPORTS}/gpu-unit-tests.log"
 status=0
 python -m pytest tests/gpu -m "not multi_gpu" \
   "${workers[@]}" --dist worksteal \
   -v -rs \
-  --junitxml="${REPORTS}/gpu-unit-report.xml" || status=$?
+  --junitxml="${REPORTS}/gpu-unit-report.xml" 2>&1 | tee "${log}" || status=$?
 if [ "${status}" -eq 0 ]; then
   exit 0
 fi
@@ -87,10 +90,12 @@ fi
 # a ROCr signal-handler thread reads a freed graph's kernel names, which
 # segfaults the xdist worker under whatever graph test it is running. The
 # test itself is not at fault (upstream fix: ROCm/rocm-systems#6897, #8400;
-# in therock 10.2+, not backported to 7.2). Each test whose worker crashed
-# is run again, alone, in its own process. The suite passes only when every
-# failure was such a crash and every crashed test passes on its rerun; an
-# ordinary failure or error still fails it.
+# in therock 10.2+, not backported to 7.2). A test whose worker crashed after
+# the log shows it PASSED (the crash came in its teardown or later) counts as
+# passed; any other crashed test is run again, alone, in its own process. The
+# suite passes only when every failure was such a crash and every crashed
+# test passed before it or on its rerun; an ordinary failure or error still
+# fails it.
 mapfile -t crashed < <(python - "${REPORTS}/gpu-unit-report.xml" <<'PY'
 import re
 import sys
@@ -119,10 +124,15 @@ if [ "${#crashed[@]}" -eq 0 ]; then
   exit "${status}"
 fi
 
-echo "::warning::${#crashed[@]} GPU unit test(s) crashed their xdist worker (HIP 7.2.4 graph use-after-free); rerunning each alone"
+echo "::warning::${#crashed[@]} GPU unit test(s) crashed their xdist worker (HIP 7.2.4 graph use-after-free)"
 status=0
 index=0
 for nodeid in "${crashed[@]}"; do
+  # The -v line "[gwN] [ xx%] PASSED <nodeid>": the test's call passed.
+  if awk -v id="${nodeid}" '{ sub(/\r$/, "") } NF >= 2 && $(NF-1) == "PASSED" && $NF == id { found = 1 } END { exit !found }' "${log}"; then
+    echo "::warning::crashed after it passed, counted as passed: ${nodeid}"
+    continue
+  fi
   index=$((index + 1))
   echo "::group::rerun ${index}/${#crashed[@]}: ${nodeid}"
   if HIP_VISIBLE_DEVICES="${gpus[0]}" python -m pytest "${nodeid}" -p no:cacheprovider -v -rs \
