@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The single-launch step's runner: per-width builds, the bound pointer tables, one launch a step.
 
 What ``ModelRunner`` asks of it on a served step (``ModelRunner._single_step``):
 - ``run_step(running_bs, forward_context)``: the step metadata (``write_step_meta`` / ``write_draft_step_meta``) and the
   one launch, on the current stream (graph-capturable: every pointer it binds stays put);
 - ``verify_outputs(bs)``: the rejection sampler's ``(output_token_ids [bs, k + 1] int32, -1 past the emitted tokens;
-  verdict [3, bs] int32: accepted drafts, rejected drafts, anchor row)``;
+  verify_outcome [3, bs] int32: accepted drafts, rejected drafts, anchor row)``;
 - ``draft_ids(bs)``: the next step's draft tokens, as ``Drafter.propose`` returns them.
 
 Construction (collective over the TP group, ``LazyRunner``): the kernel modules (``kernels/``: the whole step is
@@ -34,6 +35,7 @@ from atom.models.deepseek_v41.mono.gfx1250.config import (
     NDR,
     NL,
     ROWS_PER_REQ,
+    SCALE_COPY_BUILDS,
     TP,
     admission_refusal,
 )
@@ -166,12 +168,12 @@ class SingleStepRunner(StepInputs, RunnerDebug):
         # preparation operations cost ~0.3 ms of host time and GPU gaps a step otherwise
         self._graphs, self._seen = {}, {}
         self._fast = {}  # rows -> the width's launchers (``_fast_launchers``)
-        # the step is two launches (``prepare``): target .. verification, then the draft; the verdict's copies and the
+        # the step is two launches (``prepare``): target .. verification, then the draft; the verify_outcome's copies and the
         # output D2H wait for the first only (``verify_outputs`` / ``verify_ready``)
         self._ev_verify = torch.cuda.Event()
         # ModelRunner's output D2H waits for it (its ``forward_done_event`` on a served step; marked as this runner's)
         self.verify_ready = torch.cuda.Event()
-        # the stream the verdict's copies run on: ModelRunner's output D2H waits for it, not for the draft launch
+        # the stream the verify_outcome's copies run on: ModelRunner's output D2H waits for it, not for the draft launch
         self.output_stream = self._verify_stream = torch.cuda.Stream()
         self._timer = timeline(self.rank)  # ATOM_MONO_TIMELINE (``debug``)
         self._eng_rows = None
@@ -211,9 +213,16 @@ class SingleStepRunner(StepInputs, RunnerDebug):
         if rows not in self.builds:
             M = self.K["step"]
             kw = {"NL": NL, "ndr": NDR, "trd": rows // 6 * 5}
-            # two launches: target .. verification, then the draft (the host reads the verdict between)
+            # two launches: target .. verification, then the draft (the host reads the verify_outcome between)
             built = [
-                M.build(rows, self.rank, part=pt, sources=SOURCES, **kw)
+                M.build(
+                    rows,
+                    self.rank,
+                    (pt, rows) in SCALE_COPY_BUILDS,
+                    part=pt,
+                    sources=SOURCES,
+                    **kw,
+                )
                 for pt in ("target", "draft")
             ]
             launch = tuple(b[0] for b in built)
@@ -224,7 +233,7 @@ class SingleStepRunner(StepInputs, RunnerDebug):
                 for ln in launch:
                     ln(*self._launch_args(), stream=torch.cuda.current_stream())
             # whether this device runs the built code objects (ISA, wave width, resident CTAs) -- every rank takes the
-            # verdict alike, so none waits at the barrier for one that refused
+            # verify_outcome alike, so none waits at the barrier for one that refused
             why = self._admission(launch, [b[1]["SMEM"] for b in built])
             if not group_agree(why is None, get_tp_group().cpu_group):
                 raise MonoUnsupported(
@@ -339,7 +348,7 @@ class SingleStepRunner(StepInputs, RunnerDebug):
         else:
             self._seen[rows] = key
             first()
-        self._ev_verify.record()  # the verdict is ready here; the draft launch follows on the same stream
+        self._ev_verify.record()  # the verify_outcome is ready here; the draft launch follows on the same stream
         launches[1](*args)
         self._check_timeouts()
         self._qrow = self._qrow_next
@@ -352,14 +361,14 @@ class SingleStepRunner(StepInputs, RunnerDebug):
             )
         # what the production forward opens and closes around its layers (runtime.v41_begin_forward / end_forward): the
         # Engram stage -- its history snapshot, each verify prefix's cursor candidate (the TentativeState staging that
-        # commit_tentative picks from by the verdict's anchors) and the embedding rows' lookup on its side stream
+        # commit_tentative picks from by the verify_outcome's anchors) and the embedding rows' lookup on its side stream
         md = forward_context.attn_metadata
         rows = md.engram_embeddings
         staged = isinstance(rows, EngramStagedRows) and not getattr(
             md, "staged_outside_forward", False
         )
         # the Engram stage (its lookups, the side-stream gather and the join) runs inside the launch's preparation graph
-        # (``launch``): issued op by op here it was ~0.26 ms of host time between the verdict and the next launch
+        # (``launch``): issued op by op here it was ~0.26 ms of host time between the verify_outcome and the next launch
         self._eng_rows = rows if staged else None
         self._t_rec = {} if self._timer is not None else None
         if self._t_rec is not None:
@@ -371,7 +380,7 @@ class SingleStepRunner(StepInputs, RunnerDebug):
             self._timer.step(self._t_rec, input_ids.numel())
 
     def verify_outputs(self, bs: int):
-        """``(output_token_ids [bs, 6] int32, -1 past the emitted tokens; verdict [3, bs] int32: accepted drafts,
+        """``(output_token_ids [bs, 6] int32, -1 past the emitted tokens; verify_outcome [3, bs] int32: accepted drafts,
         rejected drafts, anchor row)`` -- the kernel's verify (tail), copied out of the scratch the next launch
         rewrites: on a side stream right after the first launch, so the host's wait for them (the step's output D2H,
         ``verify_ready``) overlaps the draft launch; the caller's stream waits for the copies.
@@ -385,8 +394,8 @@ class SingleStepRunner(StepInputs, RunnerDebug):
                 .view(8, ROWS_PER_REQ)[:bs]
                 .clone()
             )
-            verdict = (
-                self.scratch["verdict"]
+            verify_outcome = (
+                self.scratch["verify_outcome"]
                 .view(torch.int32)[:24]
                 .view(3, 8)[:, :bs]
                 .clone()
@@ -394,9 +403,9 @@ class SingleStepRunner(StepInputs, RunnerDebug):
             self.verify_ready.record()
             self._guard.start(self.scratch["cyc"].view(torch.int32)[:2])
         out.record_stream(cur)
-        verdict.record_stream(cur)
+        verify_outcome.record_stream(cur)
         cur.wait_event(self.verify_ready)
-        return out, verdict
+        return out, verify_outcome
 
     def draft_ids(self, bs: int):
         """The next step's drafts [bs, 5] (the kernel's Markov block sampling, mids), as ``Drafter.propose`` returns."""

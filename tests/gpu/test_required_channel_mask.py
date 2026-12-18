@@ -10,6 +10,7 @@ import random
 
 import pytest
 import torch
+from sharded_logits import all2all_logits
 from test_required_channel_mask import CH, CH_OPENS_AT_ONE, NEG_INF
 
 from atom.model_ops.required_channel import (
@@ -21,16 +22,27 @@ from atom.model_ops.triton_required_channel import advance_states, constrain_log
 from atom.sampling_params import UNCONSTRAINED, RequiredChannel
 
 
-def _random_step(rng, device, dtype, bs, max_drafts, channel=CH, vocab_size=300):
-    """A verification step with ragged drafts drawn mostly from the channel's
-    own ids, so every state comes up."""
+def _random_step(
+    rng,
+    device,
+    dtype,
+    bs,
+    max_drafts,
+    channel=CH,
+    vocab_size=300,
+    num_vocab_shards=1,
+):
+    """A verification step with ragged drafts sampled mostly from the channel's
+    own ids, so every state comes up; its logits ``num_vocab_shards`` vocab
+    shards a token as the DP-sharded head's all2all lays them."""
     vocab = (2, 3, 10, 11, 12, 20, 21, 5)
     lens = [rng.randint(0, max_drafts) for _ in range(bs)]
     cu = torch.tensor(lens, dtype=torch.int32).cumsum(0).to(torch.int32)
-    input_ids, target_idx, pos = [], [], 0
+    input_ids, target_idx, bonus_idx, pos = [], [], [], 0
     for n in lens:
         span = [rng.choice(vocab) for _ in range(n + 1)]
         target_idx += [pos + j for j in range(n)]
+        bonus_idx.append(pos + n)
         input_ids += span
         pos += n + 1
     input_ids.append(0)
@@ -43,16 +55,17 @@ def _random_step(rng, device, dtype, bs, max_drafts, channel=CH, vocab_size=300)
     def t(x):
         return torch.tensor(x, dtype=torch.int32, device=device)
 
-    target = torch.randn(max(len(target_idx), 1), vocab_size, device=device)
     return {
         "states": t(states),
-        "last_logits": torch.randn(bs, vocab_size, device=device).to(dtype),
+        "logits": all2all_logits(
+            torch.randn(pos, vocab_size, device=device).to(dtype), num_vocab_shards
+        ),
         "carried_from": t(carried_from),
         "carried_states": t(carried),
-        "target_logits": target[: len(target_idx)].to(dtype),
         "cu_num_draft_tokens": cu.to(device),
         "input_ids": t(input_ids),
         "target_logits_indices": t(target_idx),
+        "bonus_logits_indices": t(bonus_idx),
     }
 
 
@@ -61,7 +74,10 @@ def _random_step(rng, device, dtype, bs, max_drafts, channel=CH, vocab_size=300)
 @pytest.mark.parametrize("channel", [CH, CH_OPENS_AT_ONE], ids=["own2", "own1"])
 # One block; nine, the last ragged; twenty, more than a request's programs.
 @pytest.mark.parametrize("vocab_size", [300, 9000, 20000])
-def test_kernels_match_reference(dtype, seed, channel, vocab_size):
+# Contiguous logits; four vocab shards, each one's last block ragged, read
+# where they lie.
+@pytest.mark.parametrize("num_vocab_shards", [1, 4])
+def test_kernels_match_reference(dtype, seed, channel, vocab_size, num_vocab_shards):
     rng = random.Random(seed)
     device_channel = DeviceChannel.of(channel, "cuda")
     for drafts in (False, True):
@@ -73,19 +89,22 @@ def test_kernels_match_reference(dtype, seed, channel, vocab_size):
             max_drafts=4,
             channel=channel,
             vocab_size=vocab_size,
+            num_vocab_shards=num_vocab_shards,
         )
         if not drafts:
-            for k in ("target_logits", "cu_num_draft_tokens", "input_ids"):
+            for k in (
+                "cu_num_draft_tokens",
+                "input_ids",
+                "target_logits_indices",
+                "bonus_logits_indices",
+            ):
                 step[k] = None
-            step["target_logits_indices"] = None
         ref = {k: (v.cpu().clone() if v is not None else None) for k, v in step.items()}
 
         base = constrain_logits(device_channel, **step)
         ref_base = constrain_logits_reference(channel, **ref)
         assert base.cpu().tolist() == ref_base.tolist()
-        assert torch.equal(step["last_logits"].cpu(), ref["last_logits"])
-        if drafts:
-            assert torch.equal(step["target_logits"].cpu(), ref["target_logits"])
+        assert torch.equal(step["logits"].cpu(), ref["logits"])
 
         width = 5
         sampled = torch.tensor(
@@ -116,21 +135,25 @@ K3_VOCAB = 163840
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_kernels_match_reference_on_k3s_vocab_without_a_carry(dtype):
+# Contiguous logits; the DP-sharded head's DP8 all2all, its peers' vocab
+# shards apart.
+@pytest.mark.parametrize("num_vocab_shards", [1, 8])
+def test_kernels_match_reference_on_k3s_vocab_without_a_carry(dtype, num_vocab_shards):
     device_channel = DeviceChannel.of(K3, "cuda")
     states = [UNCONSTRAINED, *range(K3.num_states)]
     forced_end = len(K3.after) + len(K3.opening)
-    logits = torch.randn(len(states), K3_VOCAB, device="cuda").to(dtype)
-    # A forced id the model ruled out: its row's last forced state.
-    logits[states.index(forced_end - 1), K3.opening[-1]] = NEG_INF
-    ref = logits.cpu().clone()
+    contiguous = torch.randn(len(states), K3_VOCAB, device="cuda").to(dtype)
+    # A forced id the model ruled out: its token's last forced state.
+    contiguous[states.index(forced_end - 1), K3.opening[-1]] = NEG_INF
+    logits = all2all_logits(contiguous, num_vocab_shards)
+    ref = contiguous.cpu().clone()
     st = torch.tensor(states, dtype=torch.int32)
 
     base = constrain_logits(device_channel, st.cuda(), logits)
-    ref_base = constrain_logits_reference(K3, st, ref)
+    ref_base = constrain_logits_reference(K3, st, ref.unsqueeze(1))
     assert base.cpu().tolist() == ref_base.tolist() == states
-    assert torch.equal(logits.cpu(), ref)
-    assert torch.isfinite(logits.float()).any(dim=1).all()
+    assert torch.equal(logits.reshape(len(states), -1).cpu(), ref)
+    assert torch.isfinite(logits.float()).flatten(1).any(dim=1).all()
 
     # Each row writes the id its state waits for or is forced to: every state
     # steps on, and the last forced one and the last own-start one open it.

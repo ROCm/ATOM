@@ -50,6 +50,7 @@ from atomrl.engine.training.megatron_base_engine import (
     _ON_POLICY_STATS,
     MegatronBaseEngine,
     _accum_sc,
+    _reported_row_loss,
     check_main_params_match_model,
     force_gloo_dp_zero_gather,
     moe_dispatcher_kwargs,
@@ -2388,7 +2389,9 @@ class MegatronNativeEngine(MegatronBaseEngine):
             for key in _ON_POLICY_STATS:
                 on_policy_sums[key] += agg[key]
         metrics = {
-            "loss": loss_accum / max(1, n_rows),
+            "loss": _reported_row_loss(
+                loss_accum, n_rows, algo_name, bnt, loss_agg_mode
+            ),
             "lr": lr,
             "grad_norm": gn,
         }
