@@ -124,6 +124,22 @@ def lossless_unsupported_reason(drafter) -> str | None:
     return None
 
 
+def _refuse_greedy_fallback_under_forced_acceptance(drafter, reason: str) -> None:
+    """Under forced acceptance the engine admits requests with their own
+    sampling only because the flag promises the sampled draft
+    (`SpeculativeConfig.synthetic_forces_greedy`); a drafter that falls back
+    to the greedy pair would verify those sampled requests by exact match,
+    a step neither forced run measures. Refuse instead of falling back."""
+    if drafter.speculative_config.synthetic_acceptance_rates is None:
+        return
+    raise ValueError(
+        "ATOM_SPEC_LOSSLESS_SAMPLING with --spec-decode-acceptance-length "
+        f"needs the sampled draft, but lossless sampling {reason} Unset "
+        "ATOM_SPEC_LOSSLESS_SAMPLING to force acceptance on the greedy pair "
+        "(requests admitted greedy)."
+    )
+
+
 def _sampling_buffer(
     num_entries: int,
     device,
@@ -160,6 +176,11 @@ class DSparkLossless:
             return None
         if not drafter.model.supports_lossless_draft:
             # Not ported to this flavor yet, which is not an operator error.
+            _refuse_greedy_fallback_under_forced_acceptance(
+                drafter,
+                f"is not available: {type(drafter.model).__name__} has no "
+                "sampled draft.",
+            )
             logger.warning(
                 "ATOM_SPEC_LOSSLESS_SAMPLING is set but %s has no sampled "
                 "draft. Keeping greedy proposal with exact-match acceptance.",
@@ -168,6 +189,7 @@ class DSparkLossless:
             return None
         reason = lossless_unsupported_reason(drafter)
         if reason is not None:
+            _refuse_greedy_fallback_under_forced_acceptance(drafter, reason)
             logger.warning(
                 "ATOM_SPEC_LOSSLESS_SAMPLING %s Falling back to greedy proposal "
                 "with exact-match acceptance.",
