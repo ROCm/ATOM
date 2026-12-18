@@ -306,12 +306,14 @@ lm_head_weight = read_weight(
 )
 embed_weight = read_weight(
     "embed.weight",
-    ("model.embed_tokens.weight", "language_model.model.embed_tokens.weight", "embed_tokens.weight"),
+    ("model.embed_tokens.weight", "language_model.model.embed_tokens.weight",
+     "model.language_model.embed_tokens.weight", "embed_tokens.weight"),
     lambda k: "embed_tokens" in k and k.endswith(".weight"),
 )
 norm_weight = read_weight(
-    "norm.weight", ("model.norm.weight", "language_model.model.norm.weight"),
-    lambda k: k.endswith(".model.norm.weight") and "layer" not in k,
+    "norm.weight",
+    ("model.norm.weight", "language_model.model.norm.weight", "model.language_model.norm.weight"),
+    lambda k: k.endswith("model.norm.weight") and "layer" not in k,
 )
 del weight_map
 if lm_head_weight is None or embed_weight is None:
