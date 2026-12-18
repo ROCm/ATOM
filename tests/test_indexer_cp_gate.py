@@ -170,6 +170,8 @@ def _hash_with(indexer_dcp_only: bool) -> str:
         compilation_config=None,
         parallel_config=None,
         tensor_parallel_size=4,
+        pipeline_parallel_size=1,
+        enforce_eager=False,
         prefill_context_parallel_size=1,
         sequence_parallel_size=1,
         dcp_config=SimpleNamespace(indexer_dcp_only=indexer_dcp_only),
