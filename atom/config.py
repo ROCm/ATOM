@@ -3359,6 +3359,11 @@ class Config:
         if not is_plugin_mode():
             if self.torch_profiler_dir is not None:
                 os.makedirs(self.torch_profiler_dir, exist_ok=True)
+                if os.environ.get("ROCPROFILER_REGISTER_ENABLED") == "0":
+                    logger.warning(
+                        "ROCPROFILER_REGISTER_ENABLED=0: the torch profiler "
+                        "trace will have no GPU kernels; set it to 1 to profile"
+                    )
             assert self.torch_profiler_dir is None or os.path.isdir(
                 self.torch_profiler_dir
             ), f"torch_profiler_dir {self.torch_profiler_dir} is not a valid directory"

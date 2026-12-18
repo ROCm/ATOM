@@ -123,8 +123,6 @@ RUN ln -s ${ROCM_HOME} /opt/rocm
 # device-memory queue signals. Set 1 to profile: at 0 torch.profiler records no
 # GPU kernels.
 ENV ROCPROFILER_REGISTER_ENABLED=0
-# ATOM's workers default it to 0, under which ROCm 10.3 loads no code object.
-ENV HSA_USERPTR_FOR_PAGED_MEM=1
 
 # amdsmi backs numa_utils' optional NUMA detection. Install the SDK's package
 # where it is pip-installable; never PyPI's wheel, which is ABI-incompatible

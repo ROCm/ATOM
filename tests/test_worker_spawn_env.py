@@ -74,13 +74,9 @@ class _Recorder:
 # -- gpu_worker_env -----------------------------------------------------
 
 
-def test_gpu_worker_env_defaults_to_gtt_backed_host_memory():
-    assert gpu_worker_env() == {VAR: "0", XFER: XFER_NEVER}
-
-
-def test_gpu_worker_env_keeps_the_launchers_value(monkeypatch):
-    monkeypatch.setenv(VAR, "1")
-    assert gpu_worker_env() == {VAR: "1", XFER: XFER_NEVER}
+def test_gpu_worker_env_leaves_host_memory_to_rocr():
+    # HSA_USERPTR_FOR_PAGED_MEM=0 loads no code object on ROCm 10.3.
+    assert gpu_worker_env() == {XFER: XFER_NEVER}
 
 
 def test_pageable_copy_env_stages_every_pageable_copy():
@@ -95,20 +91,17 @@ def test_pageable_copy_env_keeps_the_launchers_value(monkeypatch):
     assert gpu_worker_env()[XFER] == "1"
 
 
-def test_gpu_worker_env_scoped_around_a_spawn(monkeypatch):
+def test_gpu_worker_env_scoped_around_a_spawn():
     with scoped_env(**gpu_worker_env()):
-        assert os.environ[VAR] == "0"
-    assert VAR not in os.environ
-    monkeypatch.setenv(VAR, "1")
-    with scoped_env(**gpu_worker_env()):
-        assert os.environ[VAR] == "1"
-    assert os.environ[VAR] == "1"
+        assert os.environ[XFER] == XFER_NEVER
+        assert VAR not in os.environ
+    assert XFER not in os.environ
 
 
 # -- AsyncIOProcManager --------------------------------------------------
 
 
-def test_model_runner_workers_start_with_gtt_backed_host_memory(monkeypatch):
+def test_model_runner_workers_start_with_the_gpu_worker_env(monkeypatch):
     recorder = _Recorder()
     manager_cls = async_proc_module.AsyncIOProcManager
     monkeypatch.setattr(async_proc_module, "get_mp_context", lambda: recorder)
@@ -130,7 +123,7 @@ def test_model_runner_workers_start_with_gtt_backed_host_memory(monkeypatch):
     monkeypatch.setattr(manager_cls, "_reply_addr", lambda self, i, host: f"ipc://{i}")
     manager = manager_cls(None, 2, "pkg.ModelRunner", SimpleNamespace())
     try:
-        assert recorder.at_start == ["0", "0"]
+        assert recorder.at_start == [None, None]
         assert recorder.xfer_at_start == [XFER_NEVER] * 2
         assert VAR not in os.environ
         assert XFER not in os.environ
@@ -142,7 +135,7 @@ def test_model_runner_workers_start_with_gtt_backed_host_memory(monkeypatch):
 # -- tp_multinode, a worker node's TP ranks -------------------------------
 
 
-def test_a_worker_nodes_tp_ranks_start_with_gtt_backed_host_memory(monkeypatch):
+def test_a_worker_nodes_tp_ranks_start_with_the_gpu_worker_env(monkeypatch):
     import atom.config
 
     store = dist.TCPStore("127.0.0.1", 0, is_master=True)
@@ -173,7 +166,7 @@ def test_a_worker_nodes_tp_ranks_start_with_gtt_backed_host_memory(monkeypatch):
     )
     with stubbed_aiter():
         assert tp_multinode.serve_remote_tp_ranks(args) == 0
-    assert recorder.at_start == ["0"] * 4
+    assert recorder.at_start == [None] * 4
     assert recorder.xfer_at_start == [XFER_NEVER] * 4
     assert VAR not in os.environ
     assert XFER not in os.environ
@@ -182,7 +175,7 @@ def test_a_worker_nodes_tp_ranks_start_with_gtt_backed_host_memory(monkeypatch):
 # -- the diffusion workers -------------------------------------------------
 
 
-def test_diffusion_workers_start_with_gtt_backed_host_memory(monkeypatch):
+def test_diffusion_workers_start_with_the_gpu_worker_env(monkeypatch):
     recorder = _Recorder()
     monkeypatch.setattr(core_manager.mp, "get_context", lambda method: recorder)
     config = DiffusionConfig(
@@ -202,7 +195,7 @@ def test_diffusion_workers_start_with_gtt_backed_host_memory(monkeypatch):
         for socket in [*manager._input_sockets, manager._output_socket]:
             socket.close(linger=0)
         manager.ctx.term()
-    assert recorder.at_start == ["0", "0"]
+    assert recorder.at_start == [None, None]
     assert recorder.xfer_at_start == [XFER_NEVER] * 2
     # the worker's log level still reaches it beside the GPU environment
     assert recorder.log_level_at_start == ["DEBUG", "DEBUG"]
