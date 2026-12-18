@@ -72,12 +72,21 @@ class MegaV2:
             act=mega_act(layer),
         )
 
-    def run(self, experts, x, topk_weights, topk_ids, *, num_experts, activation):
+    def run(
+        self,
+        fused_experts,
+        hidden_states,
+        topk_weights,
+        topk_ids,
+        *,
+        num_experts,
+        activation,
+    ):
         from atom.model_ops.fused_moe.flydsl_mega_experts import run_mega_v2
 
         return run_mega_v2(
-            experts,
-            x,
+            fused_experts,
+            hidden_states,
             topk_weights,
             topk_ids,
             num_experts=num_experts,

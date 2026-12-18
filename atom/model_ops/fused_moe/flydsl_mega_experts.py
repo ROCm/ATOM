@@ -8,6 +8,13 @@ former out-of-tree FlyDSL ``kernels.mega_moe.MegaMoE`` binding: the kernel now
 lives inside aiter, so there is no ``ATOM_FLYDSL_KERNELS_PATH`` and no
 ``FUSED_MEGA_*`` env var to set.
 
+``MegaFusedExperts`` and the Mega method run one implementation, picked by
+``mega_impl.mega_impl_for``: MegaMoEV2 (``MegaV2``, whose forward is
+``run_mega_v2`` here) or, on gfx950 two-node EP16, ``MegaInternode`` (AITER
+``MegaMoEInternode``, ``megamoe_internode_experts``). Both keep their operators
+in this module's instance cache (``cached_mega_instance``); the rest of this
+docstring is about MegaMoEV2.
+
 MegaMoEV2 auto-selects its execution config from the runtime token count and
 ``max_tok_per_rank`` (MTPR): MTPR<=255 -> low-latency fixed-slot path,
 MTPR>=256 -> compact path (``FIXED_SLOT_MAX_MTPR``). MTPR must be a positive
@@ -753,17 +760,17 @@ def pop_mega_instances(tag: str) -> list:
     return [_MEGA_CACHE.pop(key) for key in keys]
 
 
-def log_mega_capacity(is_draft: bool, rows: int, capacity: int) -> None:
-    """Log the capacity a step of ``rows`` group rows selects, once per
-    (phase, rows, capacity); rank 0 calls it."""
-    key = (is_draft, rows, capacity)
+def log_mega_capacity(is_draft: bool, num_tokens: int, capacity: int) -> None:
+    """Log the capacity a step of ``num_tokens`` group-agreed tokens selects,
+    once per (phase, num_tokens, capacity); rank 0 calls it."""
+    key = (is_draft, num_tokens, capacity)
     if key in _MEGA_CAPACITY_LOGGED:
         return
     _MEGA_CAPACITY_LOGGED.add(key)
     logger.info(
         "[MEGA-CAPACITY] phase=%s tokens=%d capacity=%d",
         "draft" if is_draft else "target",
-        rows,
+        num_tokens,
         capacity,
     )
 
@@ -954,7 +961,9 @@ def run_mega_moe(
     return out
 
 
-def run_mega_v2(experts, x, topk_weights, topk_ids, *, num_experts, activation):
+def run_mega_v2(
+    fused_experts, hidden_states, topk_weights, topk_ids, *, num_experts, activation
+):
     """``MegaV2.run``: refuse what MegaMoEV2 does not run, fix the layer's
     route at its first call, and run it."""
     from aiter import ActivationType
@@ -964,7 +973,7 @@ def run_mega_v2(experts, x, topk_weights, topk_ids, *, num_experts, activation):
         raise NotImplementedError(
             f"mega runs SiLU or SwiGLU-OAI gating; got activation={activation}"
         )
-    layer = experts._layer
+    layer = fused_experts._layer
     local_weight_experts = int(layer._mega_w1.shape[0])
     if local_weight_experts != layer.local_num_experts:
         raise RuntimeError(
@@ -972,12 +981,12 @@ def run_mega_v2(experts, x, topk_weights, topk_ids, *, num_experts, activation):
             f"weights={local_weight_experts}, "
             f"expected={layer.local_num_experts}"
         )
-    route = experts._route
+    route = fused_experts._route
     if route is None:
-        route = experts._route = mega_route(
+        route = fused_experts._route = mega_route(
             layer,
-            model_dim=experts._model_dim,
-            inter_dim=experts._inter_dim,
+            model_dim=fused_experts._model_dim,
+            inter_dim=fused_experts._inter_dim,
             experts=num_experts,
             # Infer top-k from the routing tensors, same as the standard
             # kernels.
@@ -985,13 +994,13 @@ def run_mega_v2(experts, x, topk_weights, topk_ids, *, num_experts, activation):
             # run_mega_moe selects the small instance using this pass's
             # padded token count; request count alone is insufficient
             # under MTP.
-            mtpr=experts._mtpr,
+            mtpr=fused_experts._mtpr,
             swiglu_limit=mega_swiglu_limit(layer),
             act=mega_act(layer),
             combine_wire=mega_combine_wire(layer),
-            quant=experts._quant,
+            quant=fused_experts._quant,
         )
-    return run_mega_moe(layer, x, topk_weights, topk_ids, route=route)
+    return run_mega_moe(layer, hidden_states, topk_weights, topk_ids, route=route)
 
 
 def mega_v2_m_tile(route, rows_per_rank: int) -> int | None:
@@ -1107,8 +1116,9 @@ class MegaFusedExperts:
         It does not model what a forward may launch otherwise: the DP
         group's padded max rows, a TBO worker's configured capacity, or a
         pcp-merged row count. None for a non-positive row count, before the
-        layer's first forward, or while the instance is not built: the
-        query reads, never builds.
+        layer's first forward, while the instance is not built (the query
+        reads, never builds), or on MegaMoEInternode, which answers no M-tile
+        query.
         """
         del dp_size
         route = self._route

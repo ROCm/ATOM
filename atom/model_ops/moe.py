@@ -2892,9 +2892,10 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         """``allows_concurrent_shared_stream`` of the Mega method on ``layer``,
         also for experts that switch to it when they quantize online, as the
         implementation it runs answers (``mega_impl_for``): MegaMoEV2's fused
-        routes and MegaMoEInternode keep every CTA resident and wait on the
-        peer ranks, so a shared-expert kernel next to them deadlocks the
-        group (``MegaV2.shared_stream_allowed``, ``MegaInternode``)."""
+        routes and MegaMoEInternode's fused launch keep every CTA resident and
+        wait on the peer ranks, so a shared-expert kernel next to them
+        deadlocks the group (``MegaV2.shared_stream_allowed``,
+        ``MegaInternode``)."""
         return mega_impl_for(get_current_atom_config()).shared_stream_allowed(
             moe,
             layer,

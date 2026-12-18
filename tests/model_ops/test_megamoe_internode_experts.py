@@ -137,7 +137,7 @@ def _route(state, layer=None, **overrides):
 
 def _cached(state):
     """The two-node operators in the Mega method's instance cache."""
-    return [k for k in state.flydsl._MEGA_CACHE if k[0] == "internode"]
+    return [k for k in state.flydsl._MEGA_CACHE if k[0] == state.module._CACHE_TAG]
 
 
 def _backend(state, max_tokens=8, layer=None):
@@ -175,6 +175,7 @@ def _production_capacities(internode, monkeypatch):
         (1, (32,)),
         (32, (32,)),
         (33, (64, 32)),
+        (1024, (1024, 32, 64, 128, 256, 512)),
         (1025, (2048, 32, 64, 128, 256, 512, 1024)),
         (8192, (4096, 32, 64, 128, 256, 512, 1024)),
     ],
@@ -184,11 +185,12 @@ def test_token_budget_limits_actual_operator_allocations(
 ):
     _production_capacities(internode, monkeypatch)
     backend = _backend(internode, max_tokens=budget)
-    monkeypatch.setattr(internode.module, "_group_rows", lambda _fc=None: budget)
+    monkeypatch.setattr(internode.module, "_group_num_tokens", lambda _fc=None: budget)
     x = torch.ones(1, 64, dtype=torch.bfloat16)
     result = _call(backend, hidden_states=x)
     assert torch.equal(result, x)
     assert tuple(op.mtpr for op in internode.built) == expected
+    assert {call[1] for call in internode.communicators} == {expected}
     active = [op for op in internode.built if op.calls]
     assert len(active) == 1 and active[0].mtpr == expected[0]
     assert len(active[0].calls) == (budget + expected[0] - 1) // expected[0]
@@ -200,7 +202,9 @@ def test_budgeted_capacities_are_ready_for_padded_and_idle_graph_steps(
     backend = _backend(internode, max_tokens=4)
 
     def run(rows, valid):
-        monkeypatch.setattr(internode.module, "_group_rows", lambda _fc=None: rows)
+        monkeypatch.setattr(
+            internode.module, "_group_num_tokens", lambda _fc=None: rows
+        )
         ids = torch.zeros(rows, 2, dtype=torch.int32)
         ids[valid:] = -1
         return _call(
@@ -310,7 +314,7 @@ def test_group_rows_uses_the_agreed_step_width(
         else None
     )
     fc = SimpleNamespace(context=context, dp_metadata=metadata)
-    assert internode.module._group_rows(fc) == expected
+    assert internode.module._group_num_tokens(fc) == expected
 
 
 def test_teardown_attempts_every_capacity_in_reverse_order(internode):
@@ -365,7 +369,7 @@ def test_failed_first_operator_build_still_clears_caches_through_mega_cco(
     kernel = importlib.import_module("aiter.ops.flydsl.kernels.mega_moe_internode")
     monkeypatch.setattr(kernel, "MegaMoEInternode", FailingOperator)
     backend = _backend(internode, max_tokens=8)
-    monkeypatch.setattr(internode.module, "_group_rows", lambda _fc=None: 1)
+    monkeypatch.setattr(internode.module, "_group_num_tokens", lambda _fc=None: 1)
     with pytest.raises(RuntimeError, match="init boom"):
         _call(backend)
     assert internode.module._COMMUNICATORS and not _cached(internode)
@@ -381,7 +385,7 @@ def test_every_capacity_gets_the_layers_settings_on_one_communicator(
     state = importlib.import_module("aiter.dist.parallel_state")
     monkeypatch.setattr(state, "get_ep_group", lambda: ep)
     monkeypatch.setattr(internode.module, "_rank_world", internode.real_rank_world)
-    monkeypatch.setattr(internode.module, "_group_rows", lambda _fc=None: 1)
+    monkeypatch.setattr(internode.module, "_group_num_tokens", lambda _fc=None: 1)
     layer = _weights()
     backend = _backend(internode, max_tokens=8, layer=layer)
     with torch.inference_mode():
@@ -504,7 +508,7 @@ def test_every_operator_setting_keys_its_own_instance(
     assert other.settings["communicator"] is not first.settings["communicator"]
 
 
-def test_inherited_apply_passes_the_layers_swiglu_limit(internode, monkeypatch):
+def test_the_layers_swiglu_limit_reaches_its_operators(internode, monkeypatch):
     layer = _weights(swiglu_limit=7.0)
     backend = _backend(internode, max_tokens=8, layer=layer)
     method = object.__new__(internode.moe.MegaMxfp4MoEMethod)
@@ -515,7 +519,7 @@ def test_inherited_apply_passes_the_layers_swiglu_limit(internode, monkeypatch):
     method.fp8_activations = method.is_guinterleave = False
     method.quant_type = internode.moe.QuantType.per_1x32
     method.hidden_pad = method.intermediate_pad = 0
-    monkeypatch.setattr(internode.module, "_group_rows", lambda _fc=None: 2)
+    monkeypatch.setattr(internode.module, "_group_num_tokens", lambda _fc=None: 2)
     x = torch.ones(2, 64, dtype=torch.bfloat16)
     result = method.apply(
         layer,
@@ -886,7 +890,7 @@ def test_quantized_rows_and_input_side_router_weights_are_refused(
         "apply_router_weight_on_input": True,
     }
     backend = _backend(internode)
-    monkeypatch.setattr(internode.module, "_group_rows", lambda _fc=None: 1)
+    monkeypatch.setattr(internode.module, "_group_num_tokens", lambda _fc=None: 1)
     with pytest.raises(NotImplementedError, match=match):
         _call(backend, **{refused: overrides[refused]})
     assert not any(op.calls for op in internode.built)
@@ -913,20 +917,20 @@ def test_the_entry_hands_the_layers_activation_to_its_implementation(
 
 def test_local_rows_past_the_group_rows_are_refused(internode, monkeypatch):
     backend = _backend(internode)
-    monkeypatch.setattr(internode.module, "_group_rows", lambda _fc=None: 2)
-    with pytest.raises(RuntimeError, match="local rows 3 > group rows 2"):
+    monkeypatch.setattr(internode.module, "_group_num_tokens", lambda _fc=None: 2)
+    with pytest.raises(RuntimeError, match="local tokens 3 > group tokens 2"):
         _call(backend, rows=3)
     assert not any(op.calls for op in internode.built)
 
 
 def test_a_layer_selects_its_operators_once(internode, monkeypatch):
     backend = _backend(internode)
-    monkeypatch.setattr(internode.module, "_group_rows", lambda _fc=None: 1)
+    monkeypatch.setattr(internode.module, "_group_num_tokens", lambda _fc=None: 1)
     ones = torch.ones(1, 64, dtype=torch.bfloat16)
     first = _call(backend, hidden_states=ones)
     looked_up = Mock(side_effect=AssertionError("looked up again"))
     monkeypatch.setattr(internode.module, "_route", looked_up)
-    monkeypatch.setattr(internode.flydsl, "cached_mega_instance", looked_up)
+    monkeypatch.setattr(internode.module, "cached_mega_instance", looked_up)
     _call(backend)
     assert sum(len(op.calls) for op in internode.built) == 2
     # The second call reuses the operator's buffer; the first result is a copy.
@@ -964,6 +968,10 @@ def test_the_method_builds_its_backend_for_the_scheduler_budget(
     # MegaMoEInternode quantizes the bf16 rows itself.
     assert method.routed_rows_wire is None
     assert not internode.built
+
+    del method.mega_impl  # the class's own: MegaMoEV2
+    method.init_prepare_finalize(layer)
+    assert method.fused_experts._impl is flydsl.MEGA_V2
 
 
 @pytest.mark.parametrize(

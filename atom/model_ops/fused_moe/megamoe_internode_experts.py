@@ -18,7 +18,7 @@ it logs the capacity a unified step selects as MegaMoEV2 does
   4096; the decode capacities in ``_DECODE_MTPRS`` below it serve the steps
   that fit. A step larger than the prefill capacity runs in chunks. Every rank
   must issue the same sequence of collective forwards, so the capacity and the
-  chunk count come from the group-agreed row count (``_group_rows``), never
+  chunk count come from the group-agreed row count (``_group_num_tokens``), never
   from this rank's own; a rank with fewer rows runs empty chunks.
 * Communicators: one cco communicator per operator family, sized for all of
   its capacities (``mega_cco.mega_communicator``).
@@ -56,7 +56,7 @@ _DECODE_MTPRS = (32, 64, 128, 256, 512, 1024)
 # prefill step runs in chunks of this size instead.
 _PREFILL_MTPR = 4096
 # Tags this implementation's keys in the Mega method's instance cache.
-_KEY = "internode"
+_CACHE_TAG = "internode"
 
 # Operator family (the instance key without the capacity) -> the cco
 # communicator all of its capacities allocate on (mega_cco.mega_communicator).
@@ -68,7 +68,7 @@ def close_internode_instances() -> None:
     communicators and the distributed groups are alive (mega_cco's
     close_mega_operators runs this first), attempting every close even when
     one raises."""
-    instances = pop_mega_instances(_KEY)
+    instances = pop_mega_instances(_CACHE_TAG)
     _COMMUNICATORS.clear()
     if instances:
         logger.info("[MEGA-INTERNODE] closing %d cached capacities", len(instances))
@@ -178,7 +178,7 @@ def _route(layer, *, model_dim, inter_dim, experts, topk, quant, max_tokens):
     # SiLU (refuse_unsupported_activation); swiglu_limit is baked into GEMM1 at
     # compile time.
     family = (
-        _KEY,
+        _CACHE_TAG,
         torch.cuda.current_device(),
         rank,
         world,
@@ -240,26 +240,31 @@ def _route(layer, *, model_dim, inter_dim, experts, topk, quant, max_tokens):
     return InternodeRoute(rank, ops[0], tuple(ops[1:]))
 
 
-def _group_rows(fc) -> int:
-    """This pass's row count, agreed across ranks (target verify and draft
-    passes each use their own), as the single-node Mega path hints it."""
+def _group_num_tokens(fc) -> int:
+    """This pass's token count, agreed across ranks (target verify and draft
+    passes each use their own), as MegaMoEV2's route hint has it."""
     rows = _max_tokens_hint(fc, pcp_merge=False)
     if rows is not None:
         return rows
     return int(fc.dp_metadata.max_tokens_across_dp)
 
 
-def _run_chunk(op, layer, x, ids, wts, start, n):
-    """Run rows [start, start+n) of this rank (n may be 0) through one op call."""
+def _run_chunk(op, layer, hidden_states, topk_ids, topk_weights, start, num_tokens):
+    """Run tokens [start, start+num_tokens) of this rank (num_tokens may be 0)
+    through one op call."""
     # Record quantization packs these inputs directly into operator-owned storage.
     # Invalid expert IDs are skipped by the operator regardless of their weights.
     # Slicing also handles an empty local chunk without forwarding stale buffer rows.
-    end = start + n
+    end = start + num_tokens
     op.bind_weights(
         layer._mega_w1, layer._mega_w1_scale, layer._mega_w2, layer._mega_w2_scale
     )
     with torch.inference_mode(False), torch.no_grad():
-        return op.forward(x[start:end].contiguous(), wts[start:end], ids[start:end])
+        return op.forward(
+            hidden_states[start:end].contiguous(),
+            topk_weights[start:end],
+            topk_ids[start:end],
+        )
 
 
 class MegaInternode:
@@ -318,34 +323,47 @@ class MegaInternode:
         and waits on the peer ranks."""
         return False
 
-    def run(self, experts, x, topk_weights, topk_ids, *, num_experts, activation):
+    def run(
+        self,
+        fused_experts,
+        hidden_states,
+        topk_weights,
+        topk_ids,
+        *,
+        num_experts,
+        activation,
+    ):
         del activation  # SiLU, refused otherwise at create_weights
-        layer = experts._layer
-        route = experts._route
+        layer = fused_experts._layer
+        route = fused_experts._route
         if route is None:
-            route = experts._route = _route(
+            route = fused_experts._route = _route(
                 layer,
-                model_dim=experts._model_dim,
-                inter_dim=experts._inter_dim,
+                model_dim=fused_experts._model_dim,
+                inter_dim=fused_experts._inter_dim,
                 experts=num_experts,
                 topk=int(topk_ids.shape[1]),
-                quant=experts._quant,
-                max_tokens=experts._mtpr,
+                quant=fused_experts._quant,
+                max_tokens=fused_experts._mtpr,
             )
-        rows = int(x.shape[0])
-        ids = topk_ids.to(torch.int32).contiguous()
-        wts = topk_weights.to(torch.float32).contiguous()
+        num_tokens = int(hidden_states.shape[0])
+        topk_ids = topk_ids.to(torch.int32).contiguous()
+        topk_weights = topk_weights.to(torch.float32).contiguous()
         fc = forward_context.get_forward_context()
-        group_rows = _group_rows(fc)
-        if rows > group_rows:
+        group_num_tokens = _group_num_tokens(fc)
+        if num_tokens > group_num_tokens:
             raise RuntimeError(
-                f"internode MegaMoE: local rows {rows} > group rows {group_rows}"
+                f"internode MegaMoE: local tokens {num_tokens} > group tokens "
+                f"{group_num_tokens}"
             )
         out = torch.empty(
-            rows, experts._model_dim, dtype=torch.bfloat16, device=x.device
+            num_tokens,
+            fused_experts._model_dim,
+            dtype=torch.bfloat16,
+            device=hidden_states.device,
         )
-        op = next((op for op in route.decode if group_rows <= op.mtpr), None)
-        cap = route.prefill.mtpr if op is None else op.mtpr
+        op = next((op for op in route.decode if group_num_tokens <= op.mtpr), None)
+        capacity = route.prefill.mtpr if op is None else op.mtpr
         context = fc.context
         if (
             route.rank == 0
@@ -353,17 +371,18 @@ class MegaInternode:
             and context.running_tokens_are_unified
             and context.running_tokens > 0
         ):
-            log_mega_capacity(context.is_draft, group_rows, cap)
+            log_mega_capacity(context.is_draft, group_num_tokens, capacity)
+        args = (layer, hidden_states, topk_ids, topk_weights)
         if op is not None:
-            res = _run_chunk(op, layer, x, ids, wts, 0, rows)
-            out.copy_(res[:rows])
+            res = _run_chunk(op, *args, 0, num_tokens)
+            out.copy_(res[:num_tokens])
             return out
-        for c in range((group_rows + cap - 1) // cap):
-            start = c * cap
-            n = max(0, min(rows - start, cap))
-            res = _run_chunk(route.prefill, layer, x, ids, wts, start, n)
-            if n > 0:
-                out[start : start + n].copy_(res[:n])
+        for c in range((group_num_tokens + capacity - 1) // capacity):
+            start = c * capacity
+            num_chunk_tokens = max(0, min(num_tokens - start, capacity))
+            res = _run_chunk(route.prefill, *args, start, num_chunk_tokens)
+            if num_chunk_tokens > 0:
+                out[start : start + num_chunk_tokens].copy_(res[:num_chunk_tokens])
         return out
 
     def m_tile(self, route, rows_per_rank: int) -> None:
