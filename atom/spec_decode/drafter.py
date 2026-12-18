@@ -546,7 +546,9 @@ class Drafter(abc.ABC):
                     running_tokens_are_unified=True,
                     scheduled_tokens_gpu=runner.forward_vars["batch_info"].gpu[2:3],
                 )
-                runner.capture_vote()  # the warmup runs the model's collectives
+                from atom.model_engine import recapture as _recapture_mod
+
+                _recapture_mod.vote(runner)  # the warmup runs the model's collectives
                 pass_.warmup(bs)
                 if end_trace is not None:
                     step = pass_.name.rsplit(".", 1)[-1].lstrip("_")

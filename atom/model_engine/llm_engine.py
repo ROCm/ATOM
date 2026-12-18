@@ -2,7 +2,6 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2024-2025 ATOM Project Contributors
 
-import contextlib
 import itertools
 import logging
 import time
@@ -13,8 +12,9 @@ from typing import Any
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
 from atom.config import Config
+from atom.model_engine import recapture as _recapture_mod
 from atom.model_engine.engine_core_mgr import CoreManager, DisaggCoreManager
-from atom.model_engine.engine_utility import DEFAULT_CAPTURE_TIMEOUT_S, RECAPTURE_CMD
+from atom.model_engine.recapture import DEFAULT_CAPTURE_TIMEOUT_S
 from atom.model_engine.per_request_state import holds_per_request_state
 from atom.model_engine.prefix_block_hashes import TokenPrefixChains
 from atom.model_engine.prefix_hash import hash_block_size_for, ship_prompt_hash_chain
@@ -100,8 +100,7 @@ class LLMEngine:
     def __init__(self, model, tokenizer=None, **kwargs):
         config, self.tokenizer = prepare_config(model, tokenizer, **kwargs)
         self.config = config
-        # Holds the drain scope of a recapture that left the engines wedged: the hold stays.
-        self._wedged_scope = None
+        self._recapture = _recapture_mod.attach_engine(self)
         # Whether this engine's launch uses a weight cache daemon: asked once,
         # before its engines start, whose ranks then map that daemon's weights.
         self._weight_session = (
@@ -302,117 +301,16 @@ class LLMEngine:
     def is_finished(self):
         return not self.io_processor.has_pending_requests()
 
-    def _engine_count(self) -> int:
-        sockets = self.core_mgr.control_sockets
-        return len(sockets) if sockets else self.data_parallel_size
-
-    def graph_faults(self) -> list[str]:
-        """What each engine's last recapture left it with, as it pushed it
-        (`EngineUtilityHandler.graphs_fault`): "failed", "wedged" or "". A
-        recapture that left the hold in place (`_wedged_scope`) holds every engine, and
-        one that is stuck cannot push anything: they all count as wedged."""
-        if self._wedged_scope is not None:
-            return ["wedged"] * self._engine_count()
-        return [
-            s.get("graphs_fault", "")
-            for s in self.core_mgr.latest_metrics.copy().values()
-        ]
-
     def recapture(
         self,
         timeout: float = 300.0,
         capture_timeout: float = DEFAULT_CAPTURE_TIMEOUT_S,
     ) -> dict:
-        """Drain the engines (`CoreManager.drained`), record their CUDA graphs again over
-        the KV pool they hold, and let the requests they held run.
-
-        For when what a graph replays has to be read again with nothing else changed
-        (the runner changed what it calls, the weights were rewritten in place, an
-        operator wants the graphs refreshed), and the retry of a capture that failed. The
-        running requests finish and new ones are held until the capture is done, for at
-        most *timeout* seconds. The prefix index is dropped (the capture may zero the
-        pool). *capture_timeout* bounds the capture itself, apart from the drain's: a rank
-        that has not answered by then is stuck in a collective (its peer failed), and
-        nothing in process can release it.
-
-        Returns ``{"recaptured": bool, "restart_required": bool, "phases": {...seconds},
-        "engines": [{"engine", "status", "graphs", "capture_s", "error",
-        "restart_required"}]}`` (`EngineUtilityHandler._handle_recapture` says what the
-        statuses are). ``recaptured`` is False when an engine's status is not ``"ok"``:
-        every engine serves eagerly together (``atom:cudagraph_degraded_engines``) and the
-        next call records the graphs again, unless ``restart_required``: the capture never
-        ended on a rank or a peer (``"wedged"``, `/health` is unhealthy and the hold is
-        **not** lifted), or no capture can succeed in this process.
-
-        Raises ``RuntimeError`` with the reason (no graph dropped; held waiting
-        requests whose KV was reclaimed before preflight may recompute) when an engine
-        cannot (held already, pipeline parallelism, a P/D instance), a rank is not
-        ready to capture, or a restart is required already, and ``TimeoutError`` when
-        the drain missed its deadline (nothing changed).
-        """
-        if "wedged" in self.graph_faults():
-            raise RuntimeError(
-                "restart required: an earlier recapture left an engine wedged"
-            )
-        started = time.perf_counter()
-        with contextlib.ExitStack() as scope:
-            # Raises (admission reopened) when the running requests do not finish in time,
-            # and when an engine cannot (held, P/D, pipeline parallelism).
-            scope.enter_context(self.core_mgr.drained(timeout))
-            drained = time.perf_counter()
-            # Every DP engine runs it in the same round of its loop: the capture runs the
-            # model's collectives. `capture_timeout` is the command's timeout: each engine
-            # gives its ranks what is left of it (a little less than this wait,
-            # `engine_budget`), so a stuck rank is answered for, not waited out.
-            try:
-                replies = self.core_mgr.broadcast_utility_command_sync(
-                    RECAPTURE_CMD,
-                    timeout=capture_timeout,
-                    dp_sync=True,
-                )
-                engines = [
-                    {"engine": i, **reply["result"]} for i, reply in enumerate(replies)
-                ]
-            except TimeoutError as exc:
-                # An engine that was sent the command never answered, past its own
-                # watchdog: it is stuck, whatever it was doing.
-                engines = [
-                    {
-                        "engine": i,
-                        "status": "wedged",
-                        "graphs": "failed",
-                        "capture_s": time.perf_counter() - drained,
-                        "error": f"not all engines answered: {exc}",
-                        "restart_required": True,
-                    }
-                    for i in range(self._engine_count())
-                ]
-            if any(e["status"] == "wedged" or e["restart_required"] for e in engines):
-                # The engines are stuck inside the capture: leaving the scope would reopen
-                # admission on them. It is not left, and not dropped (that closes the
-                # generator behind it): the hold stays and the process is restarted.
-                self._wedged_scope = scope.pop_all()
-            elif any(e["status"] == "refused" for e in engines):
-                reasons = "; ".join(
-                    sorted(
-                        {
-                            e["error"]
-                            for e in engines
-                            if e["status"] == "refused" and e.get("error")
-                        }
-                    )
-                )
-                raise RuntimeError(reasons or "recapture refused")
-        return {
-            "recaptured": all(e["status"] == "ok" for e in engines),
-            "restart_required": any(e["restart_required"] for e in engines),
-            "phases": {
-                "drain_s": drained - started,
-                "capture_s": max(e["capture_s"] for e in engines),
-                "total_s": time.perf_counter() - started,
-            },
-            "engines": engines,
-        }
+        """Drain the engines (`CoreManager.drained`), record their CUDA graphs
+        again over the KV pool they hold, and let the requests they held run."""
+        return self._recapture.run(
+            self, timeout=timeout, capture_timeout=capture_timeout
+        )
 
     def reset_prefix_cache(self) -> bool:
         """Drop all rank-local KV/prefix-cache state.
@@ -687,7 +585,7 @@ class LLMEngine:
 
         kv_total = summed("kv_blocks_total")
         kv_used = summed("kv_blocks_used")
-        faults = self.graph_faults()
+        faults = _recapture_mod.metrics_graph_faults(self)
 
         mtp_rank_stats = [
             stats.get("mtp", {})

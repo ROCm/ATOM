@@ -43,7 +43,6 @@ class _Engine:
             _external_to_internal={},
             _internal_to_external={},
         )
-        self.graph_faults = list
         self.core_mgr = types.SimpleNamespace(
             add_request=self._add,
             abort_request=self.aborted.append,
