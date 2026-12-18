@@ -79,7 +79,14 @@ def test_the_spec_distill_cases_are_found() -> None:
 
 
 @pytest.mark.parametrize("path", _SPEC_DISTILL_CONFIGS, ids=lambda p: p.name)
-def test_a_shipped_spec_distill_case_passes_the_setup_checks(path) -> None:
+def test_a_shipped_spec_distill_case_passes_the_setup_checks(
+    path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The Kimi K3 configs resolve these through ${oc.env:...}.
+    monkeypatch.setenv("MODEL_PATH", "/models/Kimi-K3")
+    monkeypatch.setenv("DATASET_PATH", "/data/train.jsonl")
+    monkeypatch.setenv("EVAL_FIXED_PATH", "/data/eval_fixed_128.pt")
+    monkeypatch.setenv("NUM_STEPS", "1000")
     check_setup(AtomRLConfig.from_yaml(path), TrainerPath("spec_distill"))
 
 

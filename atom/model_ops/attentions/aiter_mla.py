@@ -615,6 +615,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         )
         self.index_n_heads = hf_config.index_n_heads if self.is_sparse else 0
         self.index_logits_workspace: LogitsWorkspace | None = None
+        self.index_prefill_logits_workspace: LogitsWorkspace | None = None
         self.index_prefill_key_workspace: ConcatKeyWorkspace | None = None
         self._fp4_launches = Fp4LaunchStorages(
             self.device, self.max_num_batched_tokens, self.max_bs
@@ -1032,7 +1033,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         if self.is_sparse:
             sfc = config.compilation_config.static_forward_context
             # One logits plane for every indexer layer, allocated before the memory
-            # profile: decode rows (not DCP's) are cut to it, FP8 prefill rows packed.
+            # profile, the larger of the decode and prefill planes: decode rows
+            # (not DCP's) are cut to it, FP8 prefill rows packed.
             capacity = 0
             if self._publishes_decode_index_rows():
                 capacity = plane_capacity(
@@ -1040,12 +1042,22 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 )
             if self._concat_prefill_scored():
                 capacity = max(capacity, self._alloc_prefill_concat())
-            if capacity:
-                self.index_logits_workspace = LogitsWorkspace(capacity, self.device)
+            # FP4 prefill rows are cut to the whole plane, decode rows to its
+            # first `capacity` elements: their bands, and the mono indexer's
+            # ILOG sized off them, stay a decode plane's.
+            fp4_prefill = self._fp4_prefill_plane_capacity()
+            if max(capacity, fp4_prefill):
+                plane = LogitsWorkspace(max(capacity, fp4_prefill), self.device)
                 logger.info(
                     "Sparse indexer logits workspace: %.2f GiB",
-                    self.index_logits_workspace.nbytes / (1 << 30),
+                    plane.nbytes / (1 << 30),
                 )
+                self.index_logits_workspace = plane
+                if fp4_prefill:
+                    self.index_prefill_logits_workspace = plane
+                    self.index_logits_workspace = LogitsWorkspace.over(
+                        plane.packed_logits()[:capacity]
+                    )
             for module in sfc.values():
                 impl = getattr(module, "impl", None)
                 # The indexer writes all three; an attention impl holds the
@@ -2487,6 +2499,28 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             attn_metadata.has_cached and not self.kv_shuffled
         )
 
+    @functools.cached_property
+    def _has_dense_prefill_layer(self) -> bool:
+        """Whether an MLA layer that forwards under a prefill's metadata is
+        dense, so takes the dense cached-prefix branch even on a sparse step:
+        the target's, or a drafter's that runs as a prefill. A block drafter
+        (DSpark) runs its pass as a decode (`context.is_prefill = False`).
+
+        No MLA layer found answers yes. Scanned once, at the first cached
+        sparse prefill, when the runner's model and drafter are in place."""
+        runner = self.model_runner
+        models = [runner.model]
+        drafter = getattr(runner, "drafter", None)
+        if drafter is not None and not drafter.is_block_drafter:
+            models.append(drafter.model)
+        impls = [
+            module
+            for model in models
+            for module in model.modules()
+            if isinstance(module, MLAAttention)
+        ]
+        return not impls or any(not impl.is_sparse_mla for impl in impls)
+
     def _attach_selection(
         self,
         attn_metadata: AttentionMetaData,
@@ -2762,6 +2796,15 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 self.block_ratio,
                 attn_metadata.max_seqlen_k,
             )
+
+        # Everything below feeds only the dense cached-prefix branch, which a
+        # sparse forward sends no sparse MLA layer down.
+        if (
+            attn_metadata.has_cached
+            and attn_metadata.run_sparse
+            and not self._has_dense_prefill_layer
+        ):
+            return
 
         # Build chunked-context metadata when enabled AND the cached
         # prefix is large enough to risk OOM in the single-pass path.
@@ -3264,6 +3307,22 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         )
         return plane_capacity(rows, int(aligned_spans(config.max_model_len)))
 
+    def _fp4_prefill_plane_capacity(self) -> int:
+        """fp32 elements of the logits plane the FP4 prefill bands against, 0
+        for none: a step's rows (a PCP rank's) at the model length, within the
+        budget.
+        Not a pooled indexer's, which scores its prefill as concat rows, nor
+        DCP's, whose ranks score their share in bands of the budget alone.
+        Sized at the raw model length, not ``aligned_spans`` as the FP8 plane
+        is: a band holds capacity // width rows, so near the full model length
+        a step can at worst take one more band."""
+        if not (
+            self._indexer_fp4 and self.index_kpool == 1 and self.dcp_world_size == 1
+        ):
+            return 0
+        rows = cdiv(self.max_num_batched_tokens, get_pcp_world_size())
+        return plane_capacity(rows, self.model_runner.config.max_model_len)
+
     def _plan_concat_passes(self, bs, row_ends, pcp_split, has_cached, group, prefix):
         """The FP8 prefill's passes over the ``prefix`` set's requests (under PCP
         this rank's rows) and its rows' packed offsets, on the host."""
@@ -3585,7 +3644,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         return fp4_rows(
             ends,
             width,
-            self.index_logits_workspace,
+            self.index_prefill_logits_workspace,
             Fp4MqaRaggedMetadata(cu_seqlens_q, max_seqlen_q, tables),
             heads=self.index_n_heads,
             page_size=self.model_runner.block_size,

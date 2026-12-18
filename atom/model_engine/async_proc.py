@@ -64,7 +64,7 @@ from atom.utils import (
     worker_process_name,
 )
 from atom.utils.gc_utils import maybe_attach_gc_debug_callback, tune_gc
-from atom.utils.numa_utils import numa_bind_to_node
+from atom.utils.numa_utils import cap_worker_threads, numa_bind_to_node
 from atom.utils.zmq_push import PushSender
 
 logger = logging.getLogger("atom")
@@ -181,6 +181,9 @@ class AsyncIOProc:
         # memory locally. A failure warns and leaves the worker unbound
         # (numa_bind_to_node's own handling).
         numa_bind_to_node(local_device_index(args[0], rank), label)
+        config = args[0]
+        # Before the worker's first ATen call (cap_worker_threads' docstring).
+        cap_worker_threads(config)
         self.label = f"AsyncIOProc({label})"
         self.rank = rank
 
@@ -208,7 +211,6 @@ class AsyncIOProc:
         self.all_ranks_barrier = all_ranks_barrier
         self._block_table_decoder = BlockTableDeltaDecoder()
 
-        config = args[0]
         setup_model_runner_process(
             master_addr=config.master_addr,
             master_port=str(config.port),
@@ -544,6 +546,7 @@ class AsyncIOProcManager:
         if envs.ATOM_OFFLOAD_MIDFORWARD_LOAD and not n_remote:
             side_kv_addrs = [get_open_zmq_ipc_path() for _ in side_kv_addrs]
 
+        worker_env = gpu_worker_env(dwdp=args[0].enable_dwdp)
         for i in range(self.local_proc_num):
             label = f"ModelRunner{i}/{proc_num}"
             process = ctx.Process(
@@ -567,7 +570,7 @@ class AsyncIOProcManager:
                     "side_kv_addr": side_kv_addrs[i],
                 },
             )
-            with scoped_env(**gpu_worker_env()):
+            with scoped_env(**worker_env):
                 process.start()
             self.procs.append(process)
 

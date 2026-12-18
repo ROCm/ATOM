@@ -135,6 +135,7 @@ impl ConfigValidator {
         Self::validate_mode(&config.mode)?;
         Self::validate_encode(config)?;
         Self::validate_policy(&config.policy)?;
+        config.session_affinity.validate()?;
         Self::validate_server_settings(config)?;
 
         if let Some(metrics) = &config.metrics {
@@ -1161,6 +1162,7 @@ mod tests {
     fn test_validate_least_load_places_pd_decode_only() {
         let least_load = PolicyConfig::LeastLoad {
             request_token_equivalent: 512,
+            order: Default::default(),
         };
         let regular = RouterConfig::new(
             RoutingMode::Regular {

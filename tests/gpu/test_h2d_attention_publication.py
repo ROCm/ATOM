@@ -56,6 +56,8 @@ def make_runner(
     # rank here, which never splits.
     monkeypatch.setattr(aiter_mla, "tp_indexer_qsplit_world", lambda config, **kw: 1)
     runner = ModelRunner.__new__(ModelRunner)
+    # No MLA layer: a cached sparse prefill keeps the dense prefix metadata.
+    runner.model = torch.nn.Module()
     runner.device = torch.device("cuda", 0)
     runner.max_bs = 4
     runner.max_num_batched_tokens = 64

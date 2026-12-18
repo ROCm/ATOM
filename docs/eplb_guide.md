@@ -30,10 +30,19 @@ JSON dict parsed into `EPLBConfig`, and unknown keys fail at startup.
 | `rebalance_balancedness_agg` | `"min"` | How per-layer balancedness is aggregated for that gate (`min` / `mean`). |
 | `rebalance_layers_per_chunk` | `64` | MoE layers migrated per chunk. |
 | `p2p_batch_chunk_size` | `32` | P2P batch size while migrating expert weights. |
+| `include_draft_layers` | `false` | Also place the drafter's EP MoE layers (DSpark / MTP draft models only): a second placement with its own load window and count, at the target's rebalance points, by the same gate. A draft placement is a permutation of the draft's experts over the slots it was loaded into (`naive` packing, whatever `placement_policy` says): no redundant slots and no routed shared expert in a draft layer (refused at startup, as are no drafter, a drafter without EP MoE layers, and draft layer ids shared with the target's EPLB layers). Turns DeepSeek-V4.1 mono decode off. |
+
+Startup refuses a layer EPLB would place, the target's or the draft's, whose
+MoE method does not place experts (only the MXFP4 method maps routes to the
+placement and records their load; an FP8 or BF16 layer would never be
+balanced).
 
 `ATOM_EPLB_MAX_REBALANCES` stops rebalancing after that many rebalances and
 keeps the placement from then on (see
-[environment variables](environment_variables.md#eplb)).
+[environment variables](environment_variables.md#eplb)). With
+`include_draft_layers`, the draft layers keep their own count against the same
+limit, and rebalancing stops only once both the target and the draft have
+reached it.
 
 ## When it measures and rebalances
 
@@ -58,7 +67,9 @@ keeps the placement from then on (see
   attention with TP=1 per DP rank and EP over the same ranks, and an
   all-to-all MoE backend (MoRI or `--all2all-backend rccl`); start-up refuses
   other layouts. It turns DeepSeek-V4.1 mono decode off (its MoE records no
-  load); `ATOM_EPLB_DECODER_LAYERS=1` makes V4.1 with decoder bounded replay
+  load); `include_draft_layers` turns it off as well, with or without decode
+  load (the mono draft MoE routes to the draft's experts in load order).
+  `ATOM_EPLB_DECODER_LAYERS=1` makes V4.1 with decoder bounded replay
   place its decoder layers too. `swap` still plans only after new prefill
   load, so it does not plan on a decode-only instance. See
   [environment variables](environment_variables.md#eplb).

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Every pointer the step kernel reads, by its table, and who provides it.
 
 The kernel takes four pointer tables (``step``): ``fp`` (FPTRS, the FFN / step buffers, then ATAB, then one
@@ -160,7 +161,7 @@ TPTRS_ROLE = {
     "sids": SCRATCH,  # sampled ids (verify input)
     "dids": STEP,  # this step's draft tokens (verify input: the previous step's Markov output)
     "outtok": SCRATCH,
-    "verdict": SCRATCH,
+    "verify_outcome": SCRATCH,
     "anc": SCRATCH,  # verify outputs -> ``verify_outputs``
     "dh": SCRATCH,
     "dlog": SCRATCH,
@@ -307,7 +308,7 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "prow": T * 8 * 4,
         "sids": T * 4,
         "outtok": T * 4,
-        "verdict": 24 * 4,
+        "verify_outcome": 24 * 4,
         "anc": 8 * 4,
         "dh": T * HF.HID * 2,
         "dlog": T * HF.VR * 4,
