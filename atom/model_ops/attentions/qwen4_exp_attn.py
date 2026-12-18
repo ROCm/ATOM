@@ -141,6 +141,10 @@ class Qwen4ExpPLEMetadata:
     # The step's state checkpoints (`GDNMetadata.ssm_checkpoints`), whose PLE
     # windows the layer writes beside the GDN state; None on a step with none.
     checkpoint_targets: dict | None = None
+    # Optional separate write target for deferred-commit speculative verify so
+    # the persistent committed pool stays fixed-width across PD peers.
+    conv_state_out: torch.Tensor | None = None
+    ngram_state_out: torch.Tensor | None = None
 
 
 def attach_ple_checkpoints(attn_metadata, *, has_ple: bool) -> None:

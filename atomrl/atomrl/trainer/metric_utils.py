@@ -163,6 +163,13 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
                 metrics["critic/vf_explained_var"] = (
                     (1.0 - diff_var / (ret_var + 1e-5)).detach().item()
                 )
+            if batch.meta.get("balanced_data_parallel"):
+                # Moments, from which the trainer pools the ratio across ranks.
+                r = valid_ret_for_var.double()
+                for k, x in (("r", r), ("d", r - valid_val.double())):
+                    metrics[f"critic/_vf_{k}"] = x.sum().item()
+                    metrics[f"critic/_vf_{k}2"] = x.square().sum().item()
+                metrics["critic/_vf_n"] = float(r.numel())
 
     # --- Response length ---
     metrics["response_length/mean"] = response_length.mean().detach().item()
