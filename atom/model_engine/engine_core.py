@@ -312,10 +312,11 @@ class EngineCore:
                     f"seconds, pool: {pool_bytes / (1 << 30):.2f}GB"
                 )
             elif config.enforce_eager:
-                if (
+                token_graphs = (
                     envs.ATOM_PP_PREFILL_TOKEN_GRAPH
                     and config.pipeline_parallel_size > 1
-                ):
+                )
+                if token_graphs:
                     # PP's prefill token graphs (`ModelRunner.
                     # record_pp_prefill_token_graphs`).
                     self.runner_mgr.call_func(
@@ -323,7 +324,11 @@ class EngineCore:
                     )
                 # Eager mode has no graph capture to finish startup priming.
                 self.runner_mgr.call_func("warmup_kv_cache", wait_out=True)
-                torch_reserved_cap.warn_unapplied("eager mode captures no CUDA graphs")
+                torch_reserved_cap.warn_unapplied(
+                    "eager mode never applies it, PP prefill token graphs included"
+                    if token_graphs
+                    else "eager mode captures no CUDA graphs"
+                )
             # Fixed once the model is loaded, so asked once.
             unavailable = (
                 ask_what_runners_cannot_take(self.runner_mgr, self.label)
