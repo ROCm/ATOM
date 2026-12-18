@@ -37,7 +37,9 @@ def _load_encoder_from_dir(model_path: str) -> MessageEncoderAdapter | None:
     the standard Jinja path). Returns ``None`` and warns on ambiguity (multiple
     matches) or load failures. Raises `OSError` where the directory is there
     and cannot be listed: a failed listing is not a model without an encoder,
-    and taking it for one renders every prompt with the Jinja template.
+    and taking it for one renders every prompt with the Jinja template. So
+    does a ``config.json`` that is there and cannot be read, for the generic
+    ``encoding.py``, whose preparation the model type picks.
 
     """
     enc_dir = os.path.join(model_path, "encoding")
@@ -84,7 +86,12 @@ def _load_encoder_from_dir(model_path: str) -> MessageEncoderAdapter | None:
         try:
             with open(os.path.join(model_path, "config.json")) as config_file:
                 model_type = json.load(config_file).get("model_type")
-        except (OSError, ValueError, AttributeError):
+        # No ``config.json``, or one that is not a JSON object: the default
+        # preparation. One that is there and fails to read (an I/O error on a
+        # network mount) is not a model without a type: the server would
+        # prepare every request without the model's own rules, so that
+        # `OSError` is the caller's.
+        except (FileNotFoundError, ValueError, AttributeError):
             logger.debug("No model_type for encoder %s", enc_path, exc_info=True)
 
     logger.info(f"Loaded message encoder from {enc_path}")

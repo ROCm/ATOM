@@ -22,6 +22,7 @@ import errno
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -85,6 +86,26 @@ def listing_fails(directory: str, num_entries_read: int | None):
         yield
 
 
+@contextlib.contextmanager
+def read_fails(path: str):
+    """Opening the file `path` fails with EIO."""
+    builtin_open = open
+
+    def failing_open(file, *args, **kwargs):
+        if isinstance(file, (str, os.PathLike)) and os.fspath(file) == path:
+            raise OSError(errno.EIO, os.strerror(errno.EIO), path)
+        return builtin_open(file, *args, **kwargs)
+
+    with mock.patch("builtins.open", failing_open):
+        yield
+
+
+def write_index(directory: Path, weight_map: dict[str, str]) -> None:
+    (directory / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": weight_map})
+    )
+
+
 READERS = {
     # The generic loader's: a whole load, a load in passes, the weight cache.
     "load": lambda directory: list(
@@ -118,9 +139,7 @@ def test_a_checkpoint_with_an_index_is_not_listed(checkpoint):
     weight_map = {
         f"layers.{number}.weight": shard for number, shard in enumerate(SHARDS)
     }
-    (directory / "model.safetensors.index.json").write_text(
-        json.dumps({"metadata": {}, "weight_map": weight_map})
-    )
+    write_index(directory, weight_map)
     save_file({"layers.0.weight": torch.ones(2)}, directory / "model.safetensors")
     shards = [os.path.join(checkpoint, shard) for shard in SHARDS]
     with listing_fails(checkpoint, None):
@@ -197,6 +216,53 @@ def test_a_probe_does_not_answer_a_listing_that_fails(
     assert raised.value.errno == errno.EIO
 
 
+@pytest.mark.parametrize("probe, answer", PROBES.values(), ids=PROBES.keys())
+def test_a_probe_answers_a_directory_without_a_checkpoint(tmp_path, probe, answer):
+    """A directory that holds neither an index nor a shard (a model's config
+    alone, under ``--load_dummy``) is no checkpoint, and no error."""
+    assert probe(str(tmp_path)) == answer
+
+
+# The two probes that go on from the weight map to the header of a tensor's
+# shard, each with a tensor it looks for, its answer for it, and its answer
+# where there is no checkpoint.
+SHARD_PROBES = {
+    "V4 routed expert dtype": (
+        _v4_routed_expert_dtype,
+        {"layers.0.ffn.experts.0.w1.weight": torch.zeros(2, 2, dtype=torch.uint8)},
+        "fp4",
+        None,
+    ),
+    "V4 wo_a dtype": (
+        _v4_wo_a_is_bf16,
+        {"layers.0.attn.wo_a.weight": torch.zeros(2, 2, dtype=torch.bfloat16)},
+        True,
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "probe, stored, answer, no_checkpoint",
+    SHARD_PROBES.values(),
+    ids=SHARD_PROBES.keys(),
+)
+def test_a_probe_does_not_answer_a_shard_that_fails_to_read(
+    tmp_path, probe, stored, answer, no_checkpoint
+):
+    """With an index the weight map reads no shard, so the header of the
+    tensor's shard is the probe's first read of one: a shard that is absent is
+    no checkpoint, one that fails to read is the caller's error."""
+    write_index(tmp_path, dict.fromkeys(stored, SHARDS[0]))
+    assert probe(str(tmp_path)) == no_checkpoint
+    shard = tmp_path / SHARDS[0]
+    save_file(stored, shard)
+    assert probe(str(tmp_path)) == answer
+    with read_fails(str(shard)), pytest.raises(OSError) as raised:
+        probe(str(tmp_path))
+    assert raised.value.errno == errno.EIO
+
+
 @pytest.mark.parametrize("num_entries_read", [None, 0, 1])
 def test_an_encoder_directory_that_cannot_be_listed_raises(tmp_path, num_entries_read):
     """`<model>/encoding/` holds the model's own message encoder: taking a
@@ -216,6 +282,59 @@ def test_an_encoder_directory_that_cannot_be_listed_raises(tmp_path, num_entries
     ):
         _load_encoder_from_dir(str(tmp_path))
     assert raised.value.errno == errno.EIO
+
+
+def test_an_encoder_config_that_cannot_be_read_raises(tmp_path):
+    """The generic ``encoding/encoding.py`` is prepared for the model type its
+    ``config.json`` names: taking a failed read for a model without one
+    prepares every request by the default rules instead."""
+    from atom.entrypoints.openai.chat_encoders import _load_encoder_from_dir
+
+    encoding = tmp_path / "encoding"
+    encoding.mkdir()
+    (encoding / "encoding.py").write_text(
+        "def encode_messages(messages, **kwargs):\n    return ''\n"
+    )
+    assert _load_encoder_from_dir(str(tmp_path)).name == "encoding"
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"model_type": "deepseek_v41"}))
+    assert _load_encoder_from_dir(str(tmp_path)).name == "encoding_dsv41"
+    with read_fails(str(config)), pytest.raises(OSError) as raised:
+        _load_encoder_from_dir(str(tmp_path))
+    assert raised.value.errno == errno.EIO
+
+
+def _dummy_load(directory: str, weights_iterator=None) -> set[str]:
+    """The parameters a ``--load_dummy`` load of `directory` wrote, read
+    through `weights_iterator` where one is given."""
+    hf_config = SimpleNamespace(num_hidden_layers=1)
+    with atom_without_aiter() as load, contextlib.ExitStack() as patches:
+        loader = load("atom.model_loader.loader")
+        if weights_iterator is not None:
+            patches.enter_context(
+                mock.patch.object(
+                    loader, "safetensors_weights_iterator", weights_iterator
+                )
+            )
+        return loader.load_model(
+            torch.nn.Module(), directory, hf_config, load_dummy="empty"
+        )
+
+
+def test_a_dummy_load_needs_no_shard(tmp_path):
+    """``--load_dummy`` reads no checkpoint: a directory that holds an index
+    and none of the shards it names (a drafter's, fetched without its weights)
+    loads, as it did when the loader listed the directory."""
+    write_index(tmp_path, {"weight": SHARDS[0]})
+    assert _dummy_load(str(tmp_path)) == set()
+
+
+def test_a_dummy_load_does_not_ask_for_the_weights(tmp_path):
+    """Nor are the weights asked for at all: no header is read, and a hub id
+    is not downloaded for a load that keeps none of it."""
+    asked = mock.Mock(return_value=iter(()))
+    assert _dummy_load(str(tmp_path), weights_iterator=asked) == set()
+    asked.assert_not_called()
 
 
 def test_a_hidden_file_is_no_shard(checkpoint):

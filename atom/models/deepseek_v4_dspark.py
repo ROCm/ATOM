@@ -174,14 +174,12 @@ def _count_dspark_stages(model_path, default: int = 0) -> int:
         return default
     try:
         weight_map = _ckpt_weight_map(model_path)
-    except FileNotFoundError:
-        return default  # no checkpoint there
-    except OSError:
-        # There, and it failed to read (an I/O error on a network mount): not
-        # "no stage". The rank it happens to would build `default` stages
-        # beside its peers' N, so the error is the caller's.
-        raise
-    except Exception:  # noqa: BLE001 -- a probe: a malformed checkpoint means "no"
+    # No checkpoint (`FileNotFoundError`); a corrupt index or shard header
+    # (`ValueError`); an index without ``weight_map`` or not an object. A
+    # checkpoint that is there and fails to read (an I/O error on a network
+    # mount) is not "no stage": the rank it happens to would build `default`
+    # stages beside its peers' N, so that `OSError` is the caller's.
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
         return default
     stages = set()
     for name in weight_map:

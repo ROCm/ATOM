@@ -323,8 +323,9 @@ def ckpt_shared_expert_count(model_path: str | None) -> int:
     loading the wrong count.
 
     Used by SpeculativeConfig to synthesize n_shared_experts when the HF
-    config doesn't carry it. Non-local paths or unreadable indexes return 0
-    (leaving the field unset, safer than fabricating one).
+    config doesn't carry it. A non-local path, or a checkpoint that is missing
+    or malformed, returns 0 (leaving the field unset, safer than fabricating
+    one); an I/O error reading it is raised (`_ckpt_tensor_names`).
     """
     import re
 

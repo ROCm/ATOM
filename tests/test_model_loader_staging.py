@@ -320,10 +320,10 @@ def fused_shards(num_layers, num_routed):
 def shards_to_iterator(shards, materialized=None):
     """Turn an ordered list of shards into a `weights_iterator` callable.
 
-    Replaces the directory listing + `safe_open` pair, whose order is
-    filesystem- and lexicographic-dependent; here the read order is exactly
-    the list order. `materialized`, when given, records every name the loader
-    actually asked for -- i.e. everything the `wants` predicate did not reject.
+    Replaces the shard files + `safe_open` pair, which reads the shards by
+    file name; here the read order is exactly the list order. `materialized`,
+    when given, records every name the loader actually asked for -- i.e.
+    everything the `wants` predicate did not reject.
     """
 
     def _iterator(path, disable_mmap, wants=None):
