@@ -8,8 +8,8 @@ provides the pool. The worker side answers `kv_pool_memory` (where the paged
 pool's bytes come from: this process's allocation, with UMBP adopting the part
 it manages); the scheduler side answers `make_block_pool` (the pool that decides
 which block a request gets and what is evicted). Both are the same at every
-share ratio: a ratio of 1 only leaves the private part empty. Every per-step
-transfer hook is a no-op.
+share ratio: a ratio of 1 only leaves the private part empty. In reservation
+mode the scheduler fences blocks before the forward that first uses them.
 
 Enabled through `kv_transfer_config` (`settings.py`), on its own or under
 `multi`, which forwards pool hooks to the one sub-connector providing a pool.
@@ -19,6 +19,7 @@ DeepSeek-V4.1 and MiniMax-M3 expose the PAGE layout this provider needs.
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -160,7 +161,32 @@ class UmbpPoolConnectorScheduler(KVConnectorSchedulerBase):
             protected_ratio=protected_ratio,
             reserve_null_block=reserve_null_block,
         )
+        if os.getenv("ATOM_UMBP_RESERVE") == "1":
+            # Multi passes the original engine config here. self.config only
+            # describes the UMBP child and does not identify the P/D role.
+            from atom.kv_transfer.disaggregation import kv_config_has_producer
+
+            kvc = config.kv_transfer_config
+            if kv_config_has_producer(kvc):
+                if (
+                    self.settings.transport != "fabric"
+                    or self.settings.share_ratio != 1.0
+                    or int(config.pipeline_parallel_size) != 4
+                    or int(getattr(config, "decode_context_parallel_size", 1)) != 1
+                    or sorted(c["kv_connector"] for c in kvc.get("connectors", []))
+                    != ["moriio", "umbp_pool"]
+                ):
+                    raise ValueError(
+                        "ATOM_UMBP_RESERVE needs a PP4 MoRIIO producer with "
+                        "FABRIC UMBP, share_ratio=1 and DCP=1"
+                    )
+                self.pool.umbp.enable_reservations(int(config.kv_cache_block_size))
         return self.pool
+
+    def note_scheduled_tokens(self, scheduled_seqs, num_scheduled_tokens) -> None:
+        """Fence this batch before metadata dispatch and PP cursor advancement."""
+        if self.pool is not None and self.pool.umbp.reservations_enabled:
+            self.pool.umbp.wait_for_batch(scheduled_seqs, num_scheduled_tokens)
 
     def close(self) -> None:
         if self.pool is not None:
