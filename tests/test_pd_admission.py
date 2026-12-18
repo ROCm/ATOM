@@ -12,7 +12,12 @@ from atom.kv_transfer.disaggregation.pd_admission import (
     PdAdmissionController,
     ReceivePlan,
 )
+from atom.kv_transfer.disaggregation.pd_producer import (
+    pd_roles,
+)
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
+from atom.model_engine.blocked_head_walk import BlockedHeadWalk
+from atom.model_engine.prefill_delayer import PrefillDecision
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import SequenceStatus
 
@@ -34,6 +39,7 @@ def build(monkeypatch, mooncake_module, seq_factory):
         prefix=False,
         connector_wrapper=None,
         chunked=False,
+        role="kv_consumer",
         **overrides,
     ):
         config = MockConfig(
@@ -49,7 +55,7 @@ def build(monkeypatch, mooncake_module, seq_factory):
             enable_prefix_caching=prefix,
             kv_transfer_config={
                 "kv_connector": "mooncake",
-                "kv_role": "kv_consumer",
+                "kv_role": role,
                 "enable_chunked_transfer": chunked,
                 # By default, exactly one 8-token request (2 blocks) fits.
                 "pd_admission": (
@@ -1115,3 +1121,177 @@ def test_admission_state_is_exported_from_the_metrics_snapshot(build):
     assert exported() == pending(cancel_draining=1) | {pending_bytes: 2048, **counters}
     sched._update_from_kv_xfer_finished(KVConnectorOutput(failed_recving={str(b.id)}))
     assert exported() == pending() | {pending_bytes: 0, **counters}
+
+
+# --- P/D receives bypass the prefill delayer ---------------------------------
+# While the prefill delayer holds prefill, a P/D decode instance still admits
+# remote KV receives and moves a landed receive to its first decode; a local
+# prefill still waits for the delayer.
+
+
+class HoldingDelayer:
+    """A delayer that vetoes (or allows) prefill every tick."""
+
+    is_local = False
+    max_queue_ms = None
+    ttft_max_ticks = 8
+    rank_prefill_costs = ()
+
+    def __init__(self, allow=False):
+        self.allow = allow
+        self.calls = 0
+
+    def protects_decode(self, running_decode_batch):
+        return False
+
+    def should_allow_prefill(self, **_):
+        self.calls += 1
+        return PrefillDecision(allow=self.allow, prefillable_ranks=0)
+
+
+def _held_scheduler(build, monkeypatch, *, allow=False, role="kv_consumer"):
+    sched, request = build(options={"enabled": False}, role=role)
+    delayer = HoldingDelayer(allow=allow)
+    sched.set_prefill_delayer(delayer)
+    return sched, request, delayer
+
+
+# A Mooncake decode on kv_both builds itself a consumer.
+@pytest.mark.parametrize("role", ["kv_consumer", "kv_both"])
+def test_held_delayer_still_admits_a_receive_and_its_first_decode(
+    build, monkeypatch, role
+):
+    sched, request, delayer = _held_scheduler(build, monkeypatch, role=role)
+    seq = request()
+    sched.add(seq)
+    batch, _ = sched.schedule()
+    assert delayer.calls == 1
+    assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert set(batch.connector_meta_output.reqs_to_recv) == {seq.id}
+
+    sched._update_from_kv_xfer_finished(receive_success(seq))
+    batch, _ = sched.schedule()
+    assert seq.status == SequenceStatus.RUNNING
+    assert seq.id in batch.req_ids
+    assert batch.total_seqs_num_prefill == 0  # a decode, not a prefill
+
+
+def test_local_prefill_still_waits_for_the_delayer(build, monkeypatch, seq_factory):
+    sched, request, delayer = _held_scheduler(build, monkeypatch)
+    local = seq_factory(list(range(8)))  # no remote prefill: prefills here
+    remote = request()
+    sched.extend([local, remote])
+    batch, _ = sched.schedule()
+    assert local.status == SequenceStatus.WAITING and not local.block_table
+    assert remote.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert batch.total_seqs_num_prefill == 0
+    assert sched.waiting[0] is local  # it kept its place in line
+
+    delayer.allow = True
+    batch, _ = sched.schedule()
+    assert local.id in batch.req_ids
+    assert batch.total_seqs_num_prefill == 1
+
+
+def _role_scheduler(transfer_config):
+    """A scheduler whose role comes from ``transfer_config`` the way
+    `Scheduler.__init__` reads it (`pd_roles`)."""
+    sched = Scheduler.__new__(Scheduler)
+    sched.kv_connector = object()
+    sched._pd_consumer = pd_roles(
+        SimpleNamespace(kv_transfer_config=transfer_config)
+    ).consumer
+    return sched
+
+
+@pytest.mark.parametrize(
+    "transfer_config, bypasses",
+    [
+        ({"kv_connector": "mooncake", "kv_role": "kv_consumer"}, True),
+        ({"kv_connector": "mooncake", "kv_role": "kv_producer"}, False),
+        ({"kv_connector": "mooncake", "kv_role": "kv_both"}, True),
+        ({"kv_connector": "Mooncake", "kv_role": "kv_consumer"}, True),
+        # Offload-only, even in its load-only role: no P/D receives at all.
+        ({"kv_connector": "mooncake_store", "kv_role": "kv_consumer"}, False),
+    ],
+)
+def test_only_a_pd_consumer_lets_receives_bypass(transfer_config, bypasses):
+    assert _role_scheduler(transfer_config)._receive_bypasses_delayer() is bypasses
+
+
+def test_the_scheduler_picks_its_pd_admission_parts_from_its_role(build):
+    """Built from the config: a P/D decode lets receives pass the delayer and
+    keeps FIFO admission; a P/D prefill server walks past blocked heads."""
+    consumer, _ = build()
+    assert consumer._pd_consumer and consumer.blocked_heads is None
+    producer, _ = build(
+        kv_transfer_config={"kv_connector": "mooncake", "kv_role": "kv_producer"}
+    )
+    assert not producer._pd_consumer
+    assert isinstance(producer.blocked_heads, BlockedHeadWalk)
+
+
+@pytest.mark.parametrize(
+    "transfer_config, prefill_server",
+    [
+        ({"kv_connector": "mooncake"}, True),  # P/D, default role kv_producer
+        ({"kv_connector": "mooncake", "kv_role": "kv_consumer"}, False),
+        # A save-only Store tier: an offload role, not a P/D prefill server.
+        ({"kv_connector": "mooncake_store", "kv_role": "kv_producer"}, False),
+    ],
+)
+def test_a_pd_prefill_server_is_told_by_its_transport(transfer_config, prefill_server):
+    """A P/D prefill server (blocked-head walk, PP coalescing, the late
+    anchor) is the P/D role by connector name (`pd_roles`), not any
+    kv_producer role."""
+    roles = pd_roles(SimpleNamespace(kv_transfer_config=transfer_config))
+    assert roles.producer is prefill_server
+
+
+def test_a_receive_is_told_by_its_pd_key(seq_factory):
+    receive = seq_factory(
+        list(range(8)), kv_transfer_params={"do_remote_prefill": True}
+    )
+    assert Scheduler._is_remote_receive(receive)
+    receive.kv_transfer_params["do_remote_prefill"] = False  # queued
+    receive.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert Scheduler._is_remote_receive(receive)
+    # A local prefill carries no P/D key.
+    assert not Scheduler._is_remote_receive(seq_factory(list(range(8))))
+
+
+def test_a_pd_consumer_beside_an_offload_tier_is_refused():
+    """The receive bypass never meets an offload tier's loads: config
+    validation refuses that pairing."""
+    from atom.kv_transfer.disaggregation.multi.multi_connector import (
+        validate_multi_config,
+    )
+
+    with pytest.raises(ValueError, match="P/D consumer with an offload tier"):
+        validate_multi_config(
+            {
+                "kv_connector": "multi",
+                "connectors": [
+                    {"kv_connector": "mooncake", "kv_role": "kv_consumer"},
+                    {"kv_connector": "mooncake_store", "kv_role": "kv_both"},
+                ],
+            }
+        )
+
+
+def test_a_remote_request_left_to_prefill_locally_waits(build, monkeypatch):
+    # A remote-prefill request the connector will not load (its receive is
+    # gone) falls back to a local prefill: that waits for the delayer too.
+    sched, request, delayer = _held_scheduler(build, monkeypatch)
+    monkeypatch.setattr(
+        sched, "_query_connector_prefill_match", lambda seq, skip=False: False
+    )
+    seq = request()
+    sched.add(seq)
+    batch, _ = sched.schedule()
+    assert seq.status == SequenceStatus.WAITING and not seq.block_table
+    assert batch.total_seqs_num_prefill == 0
+    assert sched.waiting[0] is seq
+    delayer.allow = True
+    batch, _ = sched.schedule()
+    assert seq.id in batch.req_ids

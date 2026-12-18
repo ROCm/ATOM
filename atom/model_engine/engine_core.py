@@ -13,7 +13,7 @@ from contextlib import ExitStack
 import torch
 import zmq
 
-from atom.config import Config
+from atom.config import Config, pp_prefill_token_graphs_on
 from atom.distributed.group_agreement import group_max_each
 from atom.kv_transfer import progress_doorbell
 from atom.kv_transfer.disaggregation import KVOutputAggregator
@@ -312,9 +312,20 @@ class EngineCore:
                     f"seconds, pool: {pool_bytes / (1 << 30):.2f}GB"
                 )
             elif config.enforce_eager:
+                token_graphs = pp_prefill_token_graphs_on(config)
+                if token_graphs:
+                    # PP's prefill token graphs (`ModelRunner.
+                    # record_pp_prefill_token_graphs`).
+                    self.runner_mgr.call_func(
+                        "record_pp_prefill_token_graphs", wait_out=True
+                    )
                 # Eager mode has no graph capture to finish startup priming.
                 self.runner_mgr.call_func("warmup_kv_cache", wait_out=True)
-                torch_reserved_cap.warn_unapplied("eager mode captures no CUDA graphs")
+                torch_reserved_cap.warn_unapplied(
+                    "eager mode never applies it, PP prefill token graphs included"
+                    if token_graphs
+                    else "eager mode captures no CUDA graphs"
+                )
             # Fixed once the model is loaded, so asked once.
             unavailable = (
                 ask_what_runners_cannot_take(self.runner_mgr, self.label)

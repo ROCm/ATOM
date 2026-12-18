@@ -11,6 +11,7 @@ import numpy as np
 import torch
 from aiter.dist.utils import get_distributed_init_method, update_environment_variables
 
+from atom.config import pp_prefill_token_graphs_on
 from atom.distributed.pp_comm import init_pp_aware_dist_env
 from atom.model_engine.model_runner import ModelRunner
 from atom.model_engine.scheduler import ScheduledBatch, ScheduledBatchOutput
@@ -53,6 +54,13 @@ class RLHFModelRunner(
     def __init__(self, rank: int, config):
         if config.sequence_parallel_size > 1:
             raise ValueError("RLHF rollout does not support Ulysses SP (-sp).")
+        if pp_prefill_token_graphs_on(config):
+            # Sleep / wake release and recapture graphs only without
+            # enforce_eager (`memory_manager`): recordings made under it would
+            # replay freed weight addresses after a wake-up.
+            raise ValueError(
+                "RLHF rollout does not support ATOM_PP_PREFILL_TOKEN_GRAPH."
+            )
         # 0 -- the default -- means "this checkpoint's vocabulary is not
         # padded", which is the right answer for almost every model and costs
         # one comparison per step.

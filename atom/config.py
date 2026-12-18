@@ -4566,6 +4566,12 @@ class Config:
         # between runs would otherwise show up only as a cold compile, with no
         # error; logged at debug so two runs can be diffed.
         logger.debug("Compile cache HF architecture factor: %s", architecture_factor)
+        # The DSpark PP aux relay's capture hooks run inside the compiled
+        # forward; with PP prefill token graphs they write resident rows, a
+        # graph input, where they otherwise allocate. Appended only then, so
+        # every other run keeps its key.
+        if pp_aux_relay_resident(self):
+            factors.append(("pp_aux_relay", "resident"))
         # Loaded extensions and the factors they supply (`atom.extensions`); nothing
         # is appended without either, so a run without extensions keeps its key.
         from atom import extensions
@@ -4577,6 +4583,30 @@ class Config:
             str(factors).encode(), usedforsecurity=False
         ).hexdigest()[:10]
         return hash_str
+
+
+def pp_prefill_token_graphs_on(config) -> bool:
+    """Whether `config` records PP prefill token graphs
+    (`ATOM_PP_PREFILL_TOKEN_GRAPH`, `atom.model_engine.pp_prefill_token_graphs`):
+    pipeline parallel under --enforce-eager with the flag on. The one place
+    this is decided: the engine core, the runner, the RLHF rollout refusal and
+    the compile-cache key all ask it."""
+    return bool(
+        config.enforce_eager
+        and envs.ATOM_PP_PREFILL_TOKEN_GRAPH
+        and config.pipeline_parallel_size > 1
+    )
+
+
+def pp_aux_relay_resident(config) -> bool:
+    """Whether a DSpark PP aux relay captures into resident rows
+    (`PPPrefillTokenGraphs.reserve_relay`): PP prefill token graphs, on an
+    architecture they cover."""
+    from atom.models.registry import records_pp_prefill_token_graphs
+
+    return pp_prefill_token_graphs_on(config) and records_pp_prefill_token_graphs(
+        config
+    )
 
 
 def local_device_index(config: Config, rank: int) -> int:

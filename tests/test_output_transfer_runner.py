@@ -3,6 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Runner wiring only; storage and protocol tests do not require this import."""
 
+import itertools
 import sys
 import weakref
 from types import SimpleNamespace
@@ -581,6 +582,7 @@ def test_a_middle_stage_waits_for_the_relayed_aux_where_it_packs_it(monkeypatch,
         _pp_ipc_receiver=lambda: rx,
         _pp_ipc_sender=lambda: SimpleNamespace(send=lambda *sent: seen.append(sent)),
         pp_aux_relay=None,
+        pp_token_graphs=None,
     )
     if relay:
         runner.pp_aux_relay = SimpleNamespace(
@@ -590,3 +592,200 @@ def test_a_middle_stage_waits_for_the_relayed_aux_where_it_packs_it(monkeypatch,
     assert runner_module.ModelRunner.run_model(runner, torch.zeros(4)) is None
     aux = ["wait aux", ("pack", "aux in", 4)] if relay else []
     assert seen == ["received", *aux, (out, "aux out" if relay else None)]
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_a_middle_stage_ipc_send_owns_a_replayed_graphs_outputs(monkeypatch, replay):
+    """`run_model` on a middle stage over the IPC boundary with PP prefill token
+    graphs: the step binds its ring slot's recording, and a replayed step's
+    tensors handed to the sender share no storage with the forward's outputs
+    (the next replay writes over the graph pool); an eager step's are the
+    forward's own."""
+    seen = []
+    mode = SimpleNamespace(
+        assert_shape_contract=lambda *args: None,
+        sync=SimpleNamespace(prefill_across_dp=[True]),
+        use_cudagraph=False,
+        running_tokens=4,
+        scheduled_tokens=4,
+        pcp_groups=None,
+    )
+    context = SimpleNamespace(
+        scheduled_bs=1, running_bs=1, is_prefill=True, positions=None, forward_mode=mode
+    )
+    forward = SimpleNamespace(
+        context=context,
+        attn_metadata=None,
+        ubatch_slices=None,
+        tr_graph="replay" if replay else None,
+        token_graph_variant=None,
+    )
+    monkeypatch.setattr(runner_module, "get_forward_context", lambda: forward)
+    tg_module = runner_module.pp_prefill_token_graphs
+    monkeypatch.setattr(tg_module, "get_forward_context", lambda: forward)
+    monkeypatch.setattr(runner_module, "build_run_label", lambda **kwargs: "prefill")
+    stage = SimpleNamespace(world_size=4, is_first_rank=False, is_last_rank=False)
+    monkeypatch.setattr(runner_module, "get_pp_group", lambda: stage)
+    out = tg_module.IntermediateTensors(
+        {"hidden_states": torch.randn(4, 8), "residual": torch.randn(4, 8)}
+    )
+    rx = SimpleNamespace(recv=lambda: ("received", None), finish_aux=lambda: None)
+    runner = SimpleNamespace(
+        config=SimpleNamespace(prefill_context_parallel_size=1),
+        sp_mega_moe=None,
+        _detailed_label_suffix=lambda batch: "",
+        _setup_pp_shared_indexer=lambda: None,
+        _dynamic_chunking=mock.Mock(),
+        model=lambda *args, **kw: out,
+        _pp_ipc=True,
+        _pp_ipc_rx=rx,
+        _pp_ipc_receiver=lambda: rx,
+        _pp_ipc_sender=lambda: SimpleNamespace(send=lambda *sent: seen.append(sent)),
+        pp_aux_relay=None,
+        pp_token_graphs=object(),
+        _fv_idx=1,
+    )
+    assert runner_module.ModelRunner.run_model(runner, torch.zeros(4)) is None
+    assert forward.token_graph_variant == 1
+    ((handed, aux),) = seen
+    assert aux is None
+    if not replay:
+        assert handed is out
+        return
+    for key, tensor in out.tensors.items():
+        assert handed.tensors[key].data_ptr() != tensor.data_ptr()
+        torch.testing.assert_close(handed.tensors[key], tensor)
+
+
+@pytest.mark.parametrize("delegated", [False, True])
+def test_the_post_forward_stores_go_to_the_state_owner(delegated):
+    """`_run_post_forward_state_stores` hands the batch's post-forward stores
+    to the builder holding the state (a draft's, where it delegates), and
+    does nothing for a batch without any."""
+    copies = []
+
+    def copier(name):
+        return lambda stores, restores, descriptor_slot: copies.append(
+            (name, stores, restores)
+        )
+
+    owner = SimpleNamespace(execute_paged_state_copies=copier("owner"))
+    builder = SimpleNamespace(
+        state_owner=owner if delegated else None,
+        execute_paged_state_copies=copier("builder"),
+    )
+    runner = SimpleNamespace(attn_metadata_builder=builder, _fv_ring=[{}])
+    runner.state_builder = runner_module.ModelRunner.state_builder.fget(runner)
+    runner._post_forward_descriptor_slots = lambda: (
+        runner_module.ModelRunner._post_forward_descriptor_slots(runner)
+    )
+    runner._post_forward_steps = 0
+    run = runner_module.ModelRunner._run_post_forward_state_stores
+    run(runner, SimpleNamespace(state_maintenance_ops=None))
+    run(
+        runner,
+        SimpleNamespace(state_maintenance_ops=SimpleNamespace(post_forward_stores=())),
+    )
+    assert copies == []
+    ops = SimpleNamespace(post_forward_stores=("store",))
+    run(runner, SimpleNamespace(state_maintenance_ops=ops))
+    assert copies == [("owner" if delegated else "builder", ("store",), ())]
+
+
+@pytest.mark.parametrize("ring", [1, 4])
+def test_post_forward_copies_never_stage_through_builds_slot(ring):
+    """Uploaded after the forward, a post-forward copy's descriptor never uses
+    `build()`'s slot 0 (the next step's pre-forward restore would wait out this
+    forward), and consecutive steps rotate through at least two slots."""
+    slots = []
+    owner = SimpleNamespace(
+        execute_paged_state_copies=lambda stores, restores, descriptor_slot: (
+            slots.append(descriptor_slot)
+        )
+    )
+    builder = SimpleNamespace(state_owner=owner)
+    runner = SimpleNamespace(attn_metadata_builder=builder, _fv_ring=[{}] * ring)
+    runner.state_builder = runner_module.ModelRunner.state_builder.fget(runner)
+    runner._post_forward_descriptor_slots = lambda: (
+        runner_module.ModelRunner._post_forward_descriptor_slots(runner)
+    )
+    runner._post_forward_steps = 0
+    ops = SimpleNamespace(post_forward_stores=("store",))
+    for _ in range(2 * max(2, ring)):
+        runner_module.ModelRunner._run_post_forward_state_stores(
+            runner, SimpleNamespace(state_maintenance_ops=ops)
+        )
+    assert 0 not in slots
+    assert all(a != b for a, b in itertools.pairwise(slots))
+    assert len(set(slots)) == max(2, ring)
+
+
+@pytest.mark.parametrize(
+    "page, late, reserves",
+    [
+        (True, 16, True),  # PAGE checkpoints and a late window: a P/D producer
+        (False, 16, False),  # no PAGE checkpoints
+        (True, 0, False),  # no late window: every other role (`state_rebuild`)
+        (True, None, False),  # no rebuilt state at all
+    ],
+)
+@pytest.mark.parametrize("ring", [1, 4])
+def test_the_post_forward_descriptors_are_reserved_where_late_anchors_are_filed(
+    page, late, reserves, ring
+):
+    """`_reserve_post_forward_descriptors` (at KV allocation) pins exactly the
+    slots the post-forward stores rotate through on a server that can file a
+    late anchor (a late window, which only a P/D producer's `state_rebuild`
+    sets), and none elsewhere: a slot reserved late would allocate, and
+    synchronize, inside a serving step."""
+    from atom.model_engine.per_request_state import StateRebuild
+
+    reserved = []
+    runner = SimpleNamespace(
+        state_runtime=SimpleNamespace(checkpoint_spec=object() if page else None),
+        config=SimpleNamespace(
+            state_rebuild=(
+                None
+                if late is None
+                else StateRebuild(
+                    tokens=64, resume_read_tokens=48, late_anchor_tokens=late
+                )
+            ),
+        ),
+        state_builder=SimpleNamespace(
+            reserve_checkpoint_descriptors=lambda slots: reserved.append(list(slots))
+        ),
+        _fv_ring=[{}] * ring,
+    )
+    runner._post_forward_descriptor_slots = lambda: (
+        runner_module.ModelRunner._post_forward_descriptor_slots(runner)
+    )
+    runner_module.ModelRunner._reserve_post_forward_descriptors(runner)
+    want = runner_module.ModelRunner._post_forward_descriptor_slots(runner)
+    assert reserved == ([want] if reserves else [])
+    assert len(want) == max(2, ring)
+
+
+def test_a_restore_after_a_post_forward_copy_does_not_wait_for_it():
+    """Descriptor staging: a pending upload on a post-forward slot leaves
+    `build()`'s slot 0 free to hand out without synchronizing that upload's
+    fence (which was recorded after the previous step's forward)."""
+    from atom.model_ops.attentions.pool_layout.paged_state_copy import (
+        DescriptorStaging,
+    )
+
+    staging = DescriptorStaging(4, "cpu")
+    synced = []
+    post = runner_module.POST_FORWARD_DESCRIPTOR_BASE
+    staging.rows(post)
+    host, device, _ = staging._slots[post]
+    staging._slots[post] = (
+        host,
+        device,
+        SimpleNamespace(record=lambda: None, synchronize=lambda: synced.append(post)),
+    )
+    staging.upload(post, 1)  # the post-forward copy, after its forward
+    staging.rows(0)  # the next step's pre-forward restore
+    assert synced == []
+    staging.rows(post)  # only its own slot's next use waits for it
+    assert synced == [post]

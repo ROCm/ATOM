@@ -270,6 +270,16 @@ class BlockManager:
         self.min_final_prefill_rows = getattr(config, "min_final_prefill_rows", 0)
         self.state_replay_tokens = getattr(config, "state_replay_tokens", 0)
         self.state_rebuild: StateRebuild | None = config.state_rebuild
+        # How far past the prompt-end anchor a forward may run and still file
+        # it (`StateRebuild.late_anchor_tokens`, `_late_anchor`): set only on a
+        # P/D producer (`draft_window.state_rebuild`); 0: the prefill is cut
+        # onto the anchor.
+        self.late_anchor_tokens = (
+            0 if self.state_rebuild is None else self.state_rebuild.late_anchor_tokens
+        )
+        # Whether `file_late_anchor` can ever file anything: the scheduler
+        # skips its per-row call otherwise.
+        self.files_late_anchors = self.late_anchor_tokens > 0
         self.enable_prefix_caching = config.enable_prefix_caching
         # Each seq's prompt-block hash chain, as `(cache_seed, chain)`
         # (`_prompt_hashes`). Content hashes only: pool hits and resource fit
@@ -656,11 +666,15 @@ class BlockManager:
         stores = restores = ()
         if self.paged_state_checkpoints is not None:
             stores, restores = self.paged_state_checkpoints.take_checkpoint_ops()
+        post_forward = ()
+        if self.paged_state_checkpoints is not None:
+            post_forward = self.paged_state_checkpoints.take_post_forward_ops()
         return StateMaintenanceOps(
             relocations=relocations,
             checkpoint_stores=stores,
             checkpoint_restores=restores,
             block_copies=self.kv.take_block_copies(),
+            post_forward_stores=post_forward,
         )
 
     def state_checkpoint_fates(self) -> dict[str, int]:
@@ -2911,6 +2925,74 @@ class BlockManager:
             seq.last_checkpoint_pos = pos
         return True
 
+    def file_late_anchor(self, seq: Sequence, start: int, end: int) -> None:
+        """As a prefill chunk over `[start, end)` is scheduled: file the
+        prompt-end anchor it runs past (`_late_anchor`), copied right after
+        this batch's forward (`checkpoint_after_forward`). Not the next batch
+        and not retire: the chunk may end the request, and on a P/D producer
+        the decode can pull its KV and release the slot before anything else
+        is scheduled."""
+        anchor = self._late_anchor(seq, start, end)
+        if not anchor:
+            return
+        chain = self._chain_to(seq, [], anchor // self.hash_block_size)
+        h = chain[-1] if chain else seq.cache_seed
+        self.paged_state_checkpoints.checkpoint_after_forward(seq, h)
+        seq.last_checkpoint_pos = anchor
+
+    def _late_anchor_covers(
+        self, seq: Sequence, anchor: int, start: int, end: int
+    ) -> bool:
+        """Whether a forward over `[start, end)` can file the prompt-end
+        anchor `anchor` it ran past (`LATE_ANCHOR_BLOCKS`): the
+        only class that applies is the PAGE copy class, whose image of the slot
+        still holds every row a resume from `anchor` reads, within
+        `late_anchor_tokens` (`DraftWindow.late_anchor_tokens`).
+
+        Decided per prompt, not per chunk: the whole tail past the anchor must
+        fit the bound. Without the cut at the anchor, the forward that runs
+        past it may end anywhere up to the prompt's end (its chunk follows
+        the step budget), and the image is copied right after that forward,
+        so the rows it wrote past the anchor must not have overwritten the
+        ones a resume reads. The forward must also start at or before the
+        anchor, so the slot holds the rows below it.
+        A prompt with a checkpoint of its own anywhere past the anchor (the
+        interval grid or a demand point, up to and at its end) keeps the cut at
+        the anchor: that checkpoint would supersede the late one, and an
+        identical resend needs the anchor. And only a P/D producer takes the
+        late anchor (`late_anchor_tokens` is 0 elsewhere,
+        `draft_window.state_rebuild`): the ring holds the 2 extra blocks that
+        make room for it only on a P/D pair (`draft_window`), where both sides
+        must agree on the geometry, and the cut it saves is a forward of the
+        prefill server's pipeline. Its image is copied right after the
+        forward that runs past it (`file_late_anchor`), so it holds wherever
+        the request ends."""
+        prompt_end = seq.num_prompt_tokens
+        if not (
+            self.late_anchor_tokens
+            and anchor
+            and start <= anchor < end <= prompt_end
+            and prompt_end - anchor <= self.late_anchor_tokens
+            and anchor == seq.checkpoint_end_pos
+        ):
+            return False
+        applicable = [c for c in self.state_caches if c.applies(seq)]
+        if applicable != [self.paged_state_checkpoints] or (
+            self.paged_state_checkpoints.readable_midstep
+        ):
+            return False
+        hbs = self.hash_block_size
+        tail = range((anchor // hbs + 1) * hbs, prompt_end, hbs)
+        return not any(self.checkpointers_at(seq, pos) for pos in (*tail, prompt_end))
+
+    def _late_anchor(self, seq: Sequence, start: int, pos: int) -> int:
+        """The prompt-end anchor a forward over `[start, pos)` files, or 0:
+        one it ran past within `late_anchor_tokens` and has not filed yet."""
+        anchor = seq.checkpoint_end_pos
+        if anchor <= seq.last_checkpoint_pos:
+            return 0
+        return anchor if self._late_anchor_covers(seq, anchor, start, pos) else 0
+
     def hash_decode_blocks(
         self,
         seq: Sequence,
@@ -3530,6 +3612,7 @@ class BlockManager:
         error, no warning, and a hit rate that quietly collapses. Their
         `state_floor` too: a cut may land on it, never below.
         """
+        forward_start = start
         start = max(start, self.state_floor(seq) - 1)
         applicable = [c for c in self.state_caches if c.applies(seq)]
         if all(c.readable_midstep for c in applicable):
@@ -3550,6 +3633,10 @@ class BlockManager:
         # on the same terms — see `_record_checkpoint_end`, which applies the
         # `successor_room` test that makes it keepable.
         anchor = seq.checkpoint_end_pos
+        if self._late_anchor_covers(seq, anchor, forward_start, end):
+            # Filed from this forward's end (`_late_anchor`): no cut, so the
+            # prompt's tail runs in the same forward.
+            anchor = 0
         # The earliest candidate strictly inside the chunk. Taking the latest
         # instead is what a single-position ladder could afford and this one
         # cannot: with the anchor at 36 and a rung at 32, `max` cuts at 36 and

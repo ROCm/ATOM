@@ -37,6 +37,7 @@ import numpy as np
 from atom.config import Config
 from atom.kv_transfer.disaggregation import KVConnectorOutput, kv_config_has_producer
 from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
+from atom.kv_transfer.disaggregation.pd_producer import pd_roles
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
 from atom.metrics.scheduler import SchedulerMetrics
 from atom.model_engine.block_manager import (
@@ -45,6 +46,7 @@ from atom.model_engine.block_manager import (
     draft_kv_lookahead,
 )
 from atom.model_engine.block_pool import RetainingBlockPool
+from atom.model_engine.blocked_head_walk import BlockedHeadWalk
 from atom.model_engine.capabilities import forward_pulls_peer_weights
 from atom.model_engine.dynamic_chunking import (
     CALIBRATION_SWEEP_RATIO,
@@ -88,6 +90,7 @@ if TYPE_CHECKING:
     from atom.model_engine.prefill_delayer import PrefillDelayer
 
 logger = logging.getLogger("atom")
+
 
 _DYNAMIC_CHUNKING_SUPPLY_WINDOW = 16
 
@@ -1027,6 +1030,9 @@ class Scheduler:
     # (`_settle_deferred_holds`). Needs a decode loop that skips the held
     # seqs and an engine that flushes owed output when idle.
     holds_inflight_budget: bool = True
+    # A P/D prefill server's admission past a blocked head (`BlockedHeadWalk`);
+    # None on every other role.
+    blocked_heads: BlockedHeadWalk | None = None
 
     def __init__(
         self,
@@ -1159,6 +1165,13 @@ class Scheduler:
         is_pd_producer = kv_config_has_producer(
             getattr(config, "kv_transfer_config", {}) or {}
         )
+        # The P/D transport roles (`pd_roles`; an offload tier's kv_producer /
+        # kv_consumer is not one). A decode (consumer) lets its receives pass a
+        # holding prefill delayer (`_receive_bypasses_delayer`); a prefill
+        # server (producer) walks past a blocked head.
+        roles = pd_roles(config)
+        self._pd_consumer = roles.consumer
+        self.blocked_heads = BlockedHeadWalk() if roles.producer else None
         has_spec = config.speculative_config is not None
         self.use_spec = has_spec and not is_pd_producer
         self.mtp_k: int = (
@@ -1415,6 +1428,29 @@ class Scheduler:
             and not self.prefill_delayer.is_local
         )
 
+    def _receive_bypasses_delayer(self) -> bool:
+        """Whether this scheduler admits remote KV receives while the prefill
+        delayer holds prefill: a P/D decode instance (`_is_remote_receive`
+        picks the receives); never an offload-only server, which has none. A
+        P/D consumer beside an offload tier is refused at config time
+        (`validate_multi_config`). Admitting a receive allocates and parks; a
+        landed receive goes to its first decode. Neither runs a prefill
+        forward, so the delayer's cross-DP prefill lockstep is untouched."""
+        return self.kv_connector is not None and self._pd_consumer
+
+    @staticmethod
+    def _is_remote_receive(seq: Sequence) -> bool:
+        """A P/D consumer request whose prompt was prefilled remotely: it
+        carries the P/D `do_remote_prefill` key (cleared, not removed, once its
+        receive is queued). A request without it (a local prefill fallback)
+        is not one."""
+        params = seq.kv_transfer_params or {}
+        if "do_remote_prefill" not in params:
+            return False
+        return bool(params["do_remote_prefill"]) or (
+            seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+        )
+
     def set_prefill_delayer(self, delayer: PrefillDelayer | None) -> None:
         self.prefill_delayer = delayer
         self._local_prefill_coalescing = delayer is not None and delayer.is_local
@@ -1590,7 +1626,21 @@ class Scheduler:
         # A chunk counts the rows its forward computes, not the reused prefix.
         slots = self.max_num_seqs - len(self.running)
         parked = self._num_parked_remote_kv
-        for seq in self._waiting_prefills():
+        # A P/D prefill server's Phase 2 walks past a head it cannot admit
+        # (short of HBM or of the budget, `BlockedHeadWalk`), and from then on
+        # every further waiting entry it pops spends the lookup bypass bound,
+        # admittable or not, except an early load still loading; so does this
+        # probe, or it would count what admission cannot reach.
+        now = time.monotonic()
+        walked = False
+        bypass_left = self._prefix_bypass_limit()
+        for seq in self.waiting:
+            if walked and self._spends_bypass(seq):
+                if bypass_left == 0:
+                    break
+                bypass_left -= 1
+            if not self._is_admittable_prefill(seq):
+                continue
             tier_waiter = self._tier_waiter_resume(seq)
             offload_resume = tier_waiter is not None
             if tier_waiter is not None:
@@ -1601,7 +1651,13 @@ class Scheduler:
                 # The exact probe's answer; the walk is memoised across ticks.
                 cached_blocks = self.block_manager.can_allocate_memoized(seq)
                 if cached_blocks < 0:
-                    break  # Phase 2 also stops at the first allocation refusal.
+                    # Phase 2 stops at the first allocation refusal too, except
+                    # on a P/D prefill server, which walks past it
+                    # (`BlockedHeadWalk`).
+                    if self._blocked_head_skippable(seq, now):
+                        walked = True
+                        continue
+                    break
                 if slots <= parked:
                     # A connector query can pin remote KV, so leave it to
                     # admission. Do not count uncertain remote-slot fit as
@@ -1631,8 +1687,16 @@ class Scheduler:
             )
             if chunk is None or (atomic and chunk < remaining):
                 # What the batch budget has left cannot take this request.
+                if self._blocked_head_skippable(seq, now):
+                    walked = True
+                    continue
                 return prefillable, pending, fresh, True
             if self._waits_below_resume(seq, cached, chunk, resume):
+                # Phase 2 walks it on a P/D prefill server, as a budget
+                # refusal above.
+                if self._blocked_head_skippable(seq, now):
+                    walked = True
+                    continue
                 break
             chunk = self._preview_prefill_chunk(seq, cached, resume, chunk)
             prefillable = True
@@ -2045,7 +2109,14 @@ class Scheduler:
         # request, which then ran alone after a vacuous FIRE.
         examined = 0
         lookup_skips = self._prefix_bypass_limit()
+        # Past a walked blocked head, every further entry spends the bound
+        # as in Phase 2 (`_spends_bypass`).
+        walked = False
         for seq in self.waiting:
+            if walked and self._spends_bypass(seq):
+                lookup_skips -= 1
+                if lookup_skips < 0:
+                    break
             if examined >= 4:
                 break
             if self._held_back(seq):
@@ -2069,17 +2140,21 @@ class Scheduler:
                 # Phase 2 parks it among the prefix waiters until its prefix
                 # lands from another rank's pool. Asking starts that copy, as
                 # a walk below would, so the probe reports what Phase 2 does.
-                lookup_skips -= 1
-                if lookup_skips < 0:
-                    break
+                # Past a walk it was charged above already.
+                if not walked:
+                    lookup_skips -= 1
+                    if lookup_skips < 0:
+                        break
                 continue
             if self._head_waits_on_tier_lookup(seq):
                 # Phase 2 skips it until its lookup answers (`prefix_waiters`),
                 # so reporting it prefillable would make the delayer count a
-                # rank that then runs a dummy prefill.
-                lookup_skips -= 1
-                if lookup_skips < 0:
-                    break
+                # rank that then runs a dummy prefill. Past a walk it was
+                # charged above already.
+                if not walked:
+                    lookup_skips -= 1
+                    if lookup_skips < 0:
+                        break
                 continue
             examined += 1
             num_new_tokens = seq.num_tokens - seq.num_cached_tokens
@@ -2096,8 +2171,38 @@ class Scheduler:
             # KV-pressured requests definitely cannot prefill. A fit probe, not
             # an admission: it records nothing, and runs every tick, so the
             # walk is memoised across ticks.
-            return self.block_manager.can_allocate_memoized(seq) >= 0
+            if self.block_manager.can_allocate_memoized(seq) >= 0:
+                return True
+            if not self._blocked_head_skippable(seq, time.monotonic()):
+                return False
+            # Phase 2 walks past it (`_walk_past_blocked_head`), so this probe
+            # does, and like a lookup wait it does not count as examined; what
+            # follows spends the bound (above).
+            examined -= 1
+            walked = True
         return False
+
+    def _spends_bypass(self, seq: Sequence) -> bool:
+        """Whether Phase 2 spends the lookup bypass bound on reaching `seq`
+        once a head waits among `prefix_waiters` (a lookup waiter, or a
+        blocked head walked past): every waiting entry, admittable or not,
+        except an early load still loading. The probes charge by the same
+        rule (`_can_admit_head_prefill`, `_probe_local_prefill_work`)."""
+        return not (seq.id in self._early_load.entries and self._still_loading(seq))
+
+    def _blocked_head_skippable(self, seq: Sequence, now: float) -> bool:
+        """Whether a waiting request Phase 2 cannot admit this pass (short of
+        HBM or of the step's budget) may still be walked past: on a P/D
+        prefill server, within its window (`BlockedHeadWalk`)."""
+        walk = self.blocked_heads
+        return walk is not None and walk.skippable(seq.id, now)
+
+    def _walk_past_blocked_head(self, seq: Sequence) -> bool:
+        """Phase 2's answer for a request it cannot admit this pass: True to
+        keep its place among `prefix_waiters` and admit what follows (the
+        lookup bypass bound applies), False to block the queue on it."""
+        walk = self.blocked_heads
+        return walk is not None and walk.walk_past(seq.id, time.monotonic())
 
     def _prefix_bypass_limit(self) -> int:
         """How many heads whose tier lookup is in flight Phase 2 walks past; the
@@ -3101,6 +3206,10 @@ class Scheduler:
             prefill_cost = 0.0
         self._arrived_requests = 0
         delayer_allows = decision.allow
+        # Held by the delayer, a P/D decode instance still admits remote KV
+        # receives and their first decodes (`_receive_bypasses_delayer`); a
+        # local prefill waits as before.
+        receives_only = not delayer_allows and self._receive_bypasses_delayer()
 
         yield_decode = self._should_yield_decode_to_group_prefill(decision)
 
@@ -3118,8 +3227,10 @@ class Scheduler:
 
         # ---- Phase 1: resume partial prefills from running ----
         # Gated by `delayer_allows` so cross-DP alignment still holds when one
-        # rank is mid-chunked-prefill: a delayer veto skips both Phase 1 and
-        # Phase 2 in lockstep. Inside that, skip the running-queue scan entirely
+        # rank is mid-chunked-prefill: a delayer veto skips Phase 1 and, on a
+        # P/D decode, limits Phase 2 to remote KV receives (allocate and park,
+        # no prefill forward; `_receive_bypasses_delayer`); elsewhere it skips
+        # Phase 2 too, so prefills stay in lockstep. Inside that, skip the running-queue scan entirely
         # when no seq is mid-prefill — the common steady-state decode case —
         # using the counter maintained by postprocess / preempt / finished-removal.
         # Which of them, and in what order, is the prefill order's.
@@ -3146,7 +3257,7 @@ class Scheduler:
         # but bound nothing: they are not waiting on a lookup).
         early_waiting = 0
         while (
-            delayer_allows
+            (delayer_allows or receives_only)
             and (self.delay_factor <= 0 or self._passed_delay(time.time()))
             and self.waiting
             and heads_left > 0
@@ -3154,17 +3265,16 @@ class Scheduler:
             and num_batched_tokens < prefill_budget
             and self._tick_cost < self._tick_cost_limit
         ):
-            if len(prefix_waiters) > early_waiting:
-                # A lookup waiter is parked, so each further head spends the
-                # bypass budget -- except an early load in flight, which is
-                # walked past for free, as `_can_admit_head_prefill` does.
-                head = self.waiting[0]
-                if not (
-                    head.id in self._early_load.entries and self._still_loading(head)
-                ):
-                    if prefix_bypass_left == 0:
-                        break
-                    prefix_bypass_left -= 1
+            # A lookup waiter or a walked-past head is parked, so each further
+            # head spends the bypass budget -- except an early load in flight,
+            # which is walked past for free (`_spends_bypass`, which the
+            # probes charge by too).
+            if len(prefix_waiters) > early_waiting and self._spends_bypass(
+                self.waiting[0]
+            ):
+                if prefix_bypass_left == 0:
+                    break
+                prefix_bypass_left -= 1
             seq = self.waiting.popleft()
             heads_left -= 1
 
@@ -3210,6 +3320,12 @@ class Scheduler:
                 )
                 continue
 
+            if receives_only and not self._is_remote_receive(seq):
+                # A local prefill: it keeps its place until the delayer allows.
+                prefix_waiters.append(seq)
+                early_waiting += 1
+                continue
+
             if len(self.running) >= self.max_num_seqs:
                 self.waiting.appendleft(seq)
                 break
@@ -3232,7 +3348,11 @@ class Scheduler:
             if callable(admission_ready) and not admission_ready(seq):
                 # D may reserve a later request first. Unready P requests own no
                 # source blocks and must not block those that already have D space.
-                skipped_waiting_requests.append(seq)
+                # Walked past, but back at its place in arrival order, not at
+                # the tail; it is not counted against the bypass bound here (a
+                # later head still spends one while it waits).
+                prefix_waiters.append(seq)
+                early_waiting += 1
                 continue
 
             remote_ready_for_decode = self._resolve_waiting_remote_kv(
@@ -3267,6 +3387,12 @@ class Scheduler:
 
             if remote_ready_for_decode:
                 self._schedule_first_decode_after_remote_kv(seq)
+                continue
+
+            if receives_only and not needs_remote_load:
+                # A failed receive's recompute is a local prefill.
+                prefix_waiters.append(seq)
+                early_waiting += 1
                 continue
 
             # Without a load, every way on from here prefills locally: no
@@ -3339,6 +3465,9 @@ class Scheduler:
                 if chunk is None or self._waits_below_resume(
                     seq, start, chunk, seq.num_cached_tokens
                 ):
+                    if self._walk_past_blocked_head(seq):
+                        prefix_waiters.append(seq)
+                        continue
                     self.waiting.appendleft(seq)
                     break
                 self._resume_prefill(seq, start, hit=replayed)
@@ -3386,6 +3515,9 @@ class Scheduler:
             hbm_probe = self._reprobe_after_tier_answer(seq, hbm_probe, probed_tier_kv)
             num_cached_blocks = hbm_probe.num_cached_blocks
             if num_cached_blocks < 0:
+                if self._walk_past_blocked_head(seq):
+                    prefix_waiters.append(seq)
+                    continue
                 self.waiting.appendleft(seq)
                 break
             if (
@@ -3459,6 +3591,11 @@ class Scheduler:
                 or (atomic_prefill and chunk < num_new_tokens)
                 or self._waits_below_resume(seq, start, chunk, resume)
             ):
+                if self._walk_past_blocked_head(seq):
+                    # The rest of this step's budget may fit a smaller
+                    # request behind it; it keeps its place for the next.
+                    prefix_waiters.append(seq)
+                    continue
                 self.waiting.appendleft(seq)
                 break
             # Before the allocation commits the probe's joint boundary: a
@@ -4161,6 +4298,8 @@ class Scheduler:
         if self.pd_admission is not None:
             self.pd_admission.cancel(seq)
         self._inflight_prefix_wait.pop(seq.id, None)
+        if self.blocked_heads is not None:
+            self.blocked_heads.forget(seq.id)
         self._lookup_detach_declined.discard(seq.id)
         has_inflight_load = bool(getattr(seq, "_counted_as_inflight_load", False))
         seq.status = SequenceStatus.FINISHED
@@ -4923,6 +5062,9 @@ class Scheduler:
         self._note_dp_reuse(seq)
         self._tick_cost += self._chunk_cost(seq.num_cached_tokens, chunk)
         num_batched_tokens += chunk
+        # Admitted: its walked-past window ends.
+        if self.blocked_heads is not None:
+            self.blocked_heads.forget(seq.id)
         seq.status = SequenceStatus.RUNNING
         seq.type = SequenceType.PREFILL
         self.running.append(seq)
@@ -5509,6 +5651,8 @@ class Scheduler:
         skipped_waiting_requests.append(seq)
         seq.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
         self._count_inflight_load(seq)
+        if self.blocked_heads is not None:
+            self.blocked_heads.forget(seq.id)
 
     def _count_inflight_load(self, seq: Sequence) -> None:
         if not getattr(seq, "_counted_as_inflight_load", False):
@@ -5807,6 +5951,16 @@ class Scheduler:
             (num_cached_tokens[i] + int(num_scheduled_tokens[i])) >= seq.num_tokens
             for i, seq in enumerate(prefill_seqs)
         ]
+        # A late prompt-end anchor this chunk runs past is copied right after
+        # its own forward (`BlockManager.file_late_anchor`), in this batch.
+        # Decided once: only where the block manager takes late anchors.
+        for i, seq in enumerate(
+            prefill_seqs if self.block_manager.files_late_anchors else ()
+        ):
+            start = num_cached_tokens[i]
+            self.block_manager.file_late_anchor(
+                seq, start, start + int(num_scheduled_tokens[i])
+            )
 
         next_token_ids = None
         if self.drafter_needs_next_token:

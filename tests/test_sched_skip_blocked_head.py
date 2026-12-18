@@ -1,0 +1,413 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""On a P/D prefill server, a waiting request whose KV does not fit HBM yet,
+or whose chunk does not fit the rest of the step's budget, keeps its place at
+the head while requests behind it that fit are admitted."""
+
+import pytest
+from conftest import MockConfig
+
+from atom.model_engine import blocked_head_walk
+from atom.model_engine import scheduler as scheduler_mod
+from atom.model_engine.blocked_head_walk import BlockedHeadWalk
+from atom.model_engine.scheduler import Scheduler
+from atom.model_engine.sequence import Sequence, SequenceStatus
+
+
+def _seq(n):
+    return Sequence(list(range(3, 3 + n)), 4)
+
+
+def _producer(monkeypatch, sched, on):
+    """`on`: the role that walks past (a P/D prefill server), which holds the
+    walk `Scheduler.__init__` builds for it."""
+    monkeypatch.setattr(sched, "blocked_heads", BlockedHeadWalk() if on else None)
+
+
+def _setup(monkeypatch, on, max_s=10.0):
+    monkeypatch.setattr(blocked_head_walk, "MAX_S", max_s)
+    # 10 blocks of 4 tokens; a running 32-token prompt holds 8 of them, so a
+    # 16-token prompt does not fit now and a 4-token one does.
+    sched = Scheduler(MockConfig(num_kvcache_blocks=10))
+    _producer(monkeypatch, sched, on)
+    sched.add(_seq(32))
+    assert sched.schedule() is not None
+    big, small = _seq(16), _seq(4)
+    sched.add(big)
+    sched.add(small)
+    return sched, big, small
+
+
+def _scheduled_ids(sched):
+    """The waiting requests this pass admitted (the running one decodes)."""
+    waiting = {s.id for s in sched.waiting}
+    out = sched.schedule()
+    if out is None:
+        return set()
+    _batch, seqs = out
+    return set(seqs) & waiting
+
+
+def test_another_role_the_head_blocks_the_queue(monkeypatch):
+    sched, big, small = _setup(monkeypatch, on=False)
+    assert _scheduled_ids(sched) == set()
+    assert [s.id for s in sched.waiting] == [big.id, small.id]
+
+
+def test_on_a_request_behind_an_hbm_short_head_is_admitted(monkeypatch):
+    sched, big, small = _setup(monkeypatch, on=True)
+    assert _scheduled_ids(sched) == {small.id}
+    # The short one keeps its place at the head.
+    assert sched.waiting[0].id == big.id
+    assert big.id in sched.blocked_heads
+
+
+def test_past_its_window_the_short_request_blocks_again(monkeypatch):
+    sched, big, small = _setup(monkeypatch, on=True, max_s=5.0)
+    # Walked past since t=100; at t=200 it is 100 s past a 5 s window.
+    assert sched.blocked_heads.walk_past(big.id, 100.0)
+    monkeypatch.setattr(scheduler_mod.time, "monotonic", lambda: 200.0)
+    assert _scheduled_ids(sched) == set()
+    assert [s.id for s in sched.waiting] == [big.id, small.id]
+
+
+def test_a_zero_window_walks_past_nothing(monkeypatch):
+    sched, big, small = _setup(monkeypatch, on=True, max_s=0.0)
+    assert _scheduled_ids(sched) == set()
+    assert [s.id for s in sched.waiting] == [big.id, small.id]
+
+
+def test_a_rejected_head_leaves_the_tracked_map(monkeypatch):
+    sched, big, _small = _setup(monkeypatch, on=True)
+    assert _scheduled_ids(sched)
+    assert big.id in sched.blocked_heads
+    sched.waiting.remove(big)
+    sched._finish_rejected_waiting(big)
+    assert big.id not in sched.blocked_heads
+
+
+def test_the_tracked_map_drops_stale_entries(monkeypatch):
+    monkeypatch.setattr(blocked_head_walk, "TRACKED", 2)
+    walk = BlockedHeadWalk()
+    assert walk.walk_past(-1, 0.0) and walk.walk_past(-2, 0.0)
+    assert walk.walk_past(7, 1000.0)
+    assert 7 in walk and -1 not in walk and -2 not in walk
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_the_prefillable_probe_reaches_as_far_as_admission(monkeypatch, on):
+    sched, _big, _small = _setup(monkeypatch, on=on)
+    assert sched._can_admit_head_prefill() == on
+
+
+def test_the_probe_reaches_a_fitting_request_past_four_blocked_heads(monkeypatch):
+    """Walked-past heads are not counted as examined: four HBM-short heads
+    ahead of one that fits still report a prefillable rank, as Phase 2
+    admits it."""
+    sched, _big, small = _setup(monkeypatch, on=True)
+    sched.waiting.remove(small)
+    for _ in range(3):
+        sched.add(_seq(16))
+    sched.add(small)
+    assert sched._can_admit_head_prefill()
+    assert _scheduled_ids(sched) == {small.id}
+
+
+def _budget_setup(monkeypatch, on):
+    """A 20-token prompt, then a 24-token one that must prefill whole (atomic),
+    then an 8-token one, under a 32-token step budget: after the first the
+    atomic one does not fit what is left (defer `prefill_budget`), the
+    8-token one does."""
+    sched = Scheduler(MockConfig(num_kvcache_blocks=64, max_num_batched_tokens=32))
+    _producer(monkeypatch, sched, on)
+    first, big, small = _seq(20), _seq(24), _seq(8)
+    monkeypatch.setattr(sched, "_requires_atomic_prefill", lambda seq: seq is big)
+    for seq in (first, big, small):
+        sched.add(seq)
+    return sched, first, big, small
+
+
+def test_another_role_a_head_over_the_budget_blocks_the_queue(monkeypatch):
+    sched, first, big, small = _budget_setup(monkeypatch, on=False)
+    assert _scheduled_ids(sched) == {first.id}
+    assert [s.id for s in sched.waiting] == [big.id, small.id]
+
+
+def test_on_a_request_behind_a_head_over_the_budget_is_admitted(monkeypatch):
+    sched, first, big, small = _budget_setup(monkeypatch, on=True)
+    assert _scheduled_ids(sched) == {first.id, small.id}
+    assert [s.id for s in sched.waiting] == [big.id]
+    assert big.id in sched.blocked_heads
+
+
+def test_admission_ends_the_walked_past_window(monkeypatch):
+    sched, _first, big, _small = _budget_setup(monkeypatch, on=True)
+    _scheduled_ids(sched)
+    assert big.id in sched.blocked_heads
+    # The next step's budget fits it whole: admitted, its window ends.
+    assert big.id in _scheduled_ids(sched)
+    assert big.id not in sched.blocked_heads
+
+
+# ── an offload tier beside the P/D transport: a load parks, then lands ──────
+
+
+def _offload_producer(monkeypatch, max_s=10.0):
+    """A P/D prefill server with an offload tier: every prompt's lookup hits
+    its first block and parks for the load; `land` reports the load done, as
+    the worker's output would. A 40-token step budget, chunked prefill off: a
+    chunk that does not fit the rest of the step waits whole."""
+    from test_scheduler import _OffloadMixinStub
+
+    from atom.kv_transfer.disaggregation import KVConnectorOutput
+
+    monkeypatch.setattr(blocked_head_walk, "MAX_S", max_s)
+    sched = Scheduler(
+        MockConfig(
+            max_num_seqs=8,
+            max_num_batched_tokens=40,
+            num_kvcache_blocks=32,
+            kv_cache_block_size=16,
+            enable_chunked_prefill=False,
+        )
+    )
+    _producer(monkeypatch, sched, True)
+
+    class _Tier(_OffloadMixinStub):
+        _do_load = False
+
+        def get_num_new_matched_tokens(self, seq):
+            return (16, True) if seq.num_tokens > 16 else (0, False)
+
+        def should_park_for_load_after_alloc(self, seq):
+            return seq.num_tokens > 16
+
+        def build_connector_meta(self):
+            return None
+
+        def update_state_after_alloc(self, seq): ...
+
+    sched.kv_connector = _Tier()
+
+    def land(*seqs):
+        for seq in seqs:
+            seq.offload_loaded_tokens = 16
+        sched._update_from_kv_xfer_finished(
+            KVConnectorOutput(finished_loading={seq.id for seq in seqs})
+        )
+
+    return sched, land
+
+
+def _prompt(first, n):
+    return Sequence(list(range(first, first + n)), 16)
+
+
+def _admitted(sched):
+    out = sched.schedule()
+    return [] if out is None else list(out[0].req_ids)
+
+
+def _two_parked(sched):
+    """Two 40-token prompts, each admitted and parked for its 16-token load in
+    a step of its own: back, each has a 24-token chunk, and the second's does
+    not fit what the first leaves of a step (16)."""
+    first, second = _prompt(100, 40), _prompt(200, 40)
+    for seq in (first, second):
+        sched.add(seq)
+        assert _admitted(sched) == []
+        assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    return first, second
+
+
+def test_a_resumed_request_whose_chunk_does_not_fit_is_walked_past(monkeypatch):
+    """Back from its tier load, a request whose next chunk does not fit what is
+    left of the step keeps its place, and a smaller request behind it is
+    admitted in the same step."""
+    sched, land = _offload_producer(monkeypatch)
+    first, second = _two_parked(sched)
+    land(first, second)
+    small = _prompt(500, 8)
+    sched.add(small)
+    assert _admitted(sched) == [first.id, small.id]
+    assert second in sched.waiting and second.id in sched.blocked_heads
+
+
+def test_a_request_parked_for_its_load_starts_a_fresh_window(monkeypatch):
+    """A request walked past and then parked for its load leaves the walk; back
+    after longer than the window, it is walked past again instead of blocking."""
+    now = [100.0]
+    monkeypatch.setattr(scheduler_mod.time, "monotonic", lambda: now[0])
+    sched, land = _offload_producer(monkeypatch, max_s=5.0)
+    first, second = _prompt(100, 40), _prompt(200, 40)
+    sched.add(first)
+    assert _admitted(sched) == []
+    assert sched.blocked_heads.walk_past(second.id, now[0])  # walked past at t=100
+    sched.add(second)
+    assert _admitted(sched) == []  # admitted and parked
+    assert second.id not in sched.blocked_heads
+    now[0] = 200.0  # well past the first walk's 5 s window
+    land(first, second)
+    small = _prompt(500, 8)
+    sched.add(small)
+    assert _admitted(sched) == [first.id, small.id]
+    assert second in sched.waiting
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_the_local_probe_walks_past_a_blocked_head_as_admission_does(monkeypatch, on):
+    """The local coalescer's probe (`_probe_local_prefill_work`) counts the
+    request behind an HBM-short head on a P/D prefill server, as Phase 2 admits
+    it; elsewhere it stops at that head, as Phase 2 does."""
+    from atom.model_engine.scheduler import PrefillLimits
+
+    sched, _big, small = _setup(monkeypatch, on=on)
+    prefillable, pending, fresh, _ = sched._probe_local_prefill_work(
+        PrefillLimits(sched.max_num_batched_tokens)
+    )
+    assert (prefillable, pending, fresh) == ((True, 4, 1) if on else (False, 0, 0))
+    assert _scheduled_ids(sched) == ({small.id} if on else set())
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_the_local_probe_walks_past_a_head_over_the_budget(monkeypatch, on):
+    """The same for a head the step's budget cannot take whole: the probe
+    counts the 8-token request behind it on a P/D prefill server."""
+    from atom.model_engine.scheduler import PrefillLimits
+
+    sched, _first, _big, _small = _budget_setup(monkeypatch, on=on)
+    prefillable, pending, fresh, _ = sched._probe_local_prefill_work(
+        PrefillLimits(sched.max_num_batched_tokens)
+    )
+    assert prefillable and (pending, fresh) == ((28, 2) if on else (20, 1))
+
+
+def test_the_local_probe_reaches_as_far_as_admission_past_a_blocked_head(
+    monkeypatch,
+):
+    """Past a walked-past head every further head spends the lookup bypass
+    bound (16), in Phase 2 and in the probe alike. Under a 64-token budget: a
+    20-token prompt, a 50-token one that must prefill whole and no longer
+    fits, then forty one-token requests, of which admission takes 16; the
+    probe counts the same."""
+    from atom.model_engine.scheduler import PrefillLimits
+
+    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    sched = Scheduler(
+        MockConfig(num_kvcache_blocks=200, max_num_seqs=64, max_num_batched_tokens=64)
+    )
+    _producer(monkeypatch, sched, True)
+    first, big = _seq(20), _seq(50)
+    small = [_seq(1) for _ in range(40)]
+    monkeypatch.setattr(sched, "_requires_atomic_prefill", lambda seq: seq is big)
+    for seq in (first, big, *small):
+        sched.add(seq)
+    prefillable, pending, fresh, _ = sched._probe_local_prefill_work(
+        PrefillLimits(sched.max_num_batched_tokens)
+    )
+    admitted = _scheduled_ids(sched)
+    assert first.id in admitted and big.id not in admitted and len(admitted) == 17
+    assert prefillable and (pending, fresh) == (20 + 16, 17)
+
+
+def test_entries_admission_cannot_take_still_spend_the_bound_past_a_walk(
+    monkeypatch,
+):
+    """Phase 2 spends the bound on every entry it pops past a walked head, a
+    parked load in flight included; the probe charges the same entries, so 16
+    of them between the walked head and the fitting requests leave the probe,
+    like admission, with nothing behind them."""
+    from atom.model_engine.scheduler import PrefillLimits
+    from atom.model_engine.sequence import SequenceStatus
+
+    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    sched = Scheduler(
+        MockConfig(num_kvcache_blocks=200, max_num_seqs=64, max_num_batched_tokens=64)
+    )
+    _producer(monkeypatch, sched, True)
+    first, big = _seq(20), _seq(50)
+    loading = [_seq(8) for _ in range(16)]
+    small = [_seq(1) for _ in range(20)]
+    monkeypatch.setattr(sched, "_requires_atomic_prefill", lambda seq: seq is big)
+    for seq in (first, big):
+        sched.add(seq)
+    for seq in loading:  # parked for a load still in flight
+        seq.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+        sched.waiting.append(seq)
+    for seq in small:
+        sched.add(seq)
+    prefillable, pending, fresh, _ = sched._probe_local_prefill_work(
+        PrefillLimits(sched.max_num_batched_tokens)
+    )
+    assert prefillable and (pending, fresh) == (20, 1)
+    assert _scheduled_ids(sched) == {first.id}
+
+
+def test_the_head_probe_spends_the_bound_past_a_walk_as_admission_does(
+    monkeypatch,
+):
+    """`_can_admit_head_prefill` charges the bound by Phase 2's rule
+    (`_spends_bypass`) once it walked past a blocked head: with a bound of 3
+    (`max_num_seqs` 3), three parked loads in flight between an HBM-short head
+    and a fitting request spend it, so admission takes nothing and the probe
+    reports no prefill."""
+    from atom.model_engine.sequence import SequenceStatus
+
+    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    sched = Scheduler(MockConfig(num_kvcache_blocks=10, max_num_seqs=3))
+    _producer(monkeypatch, sched, True)
+    sched.add(_seq(32))  # holds 8 of the 10 blocks
+    assert sched.schedule() is not None
+    big, small = _seq(16), _seq(4)
+    sched.add(big)
+    for _ in range(3):  # parked for a load still in flight
+        seq = _seq(4)
+        seq.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+        sched.waiting.append(seq)
+    sched.add(small)
+    assert sched._prefix_bypass_limit() == 3
+    assert not sched._can_admit_head_prefill()
+    assert _scheduled_ids(sched) == set()
+
+
+def test_a_lookup_waiter_past_a_walk_is_charged_once(monkeypatch):
+    """Past a walked blocked head each lookup waiter spends one of the bound
+    (16), as in Phase 2, not two: eight of them and then a fitting request
+    leave the probe reporting that request."""
+    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    sched = Scheduler(MockConfig(num_kvcache_blocks=10, max_num_seqs=64))
+    _producer(monkeypatch, sched, True)
+    sched.add(_seq(32))  # holds 8 of the 10 blocks
+    assert sched.schedule() is not None
+    big, small = _seq(16), _seq(4)
+    waiters = [_seq(4) for _ in range(8)]
+    for seq in (big, *waiters, small):
+        sched.add(seq)
+    ids = {seq.id for seq in waiters}
+    monkeypatch.setattr(sched, "_head_waits_on_tier_lookup", lambda seq: seq.id in ids)
+    assert sched._prefix_bypass_limit() == 16
+    assert sched._can_admit_head_prefill()
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_the_local_probe_walks_a_head_waiting_below_its_resume(monkeypatch, on):
+    """A head whose chunk would end at or below its resume point
+    (`_waits_below_resume`, a replay's backed-off start against what is left
+    of the step) is walked on a P/D prefill server by admission and the probe
+    alike: the request behind it is counted and admitted."""
+    from atom.model_engine.scheduler import PrefillLimits
+
+    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    sched = Scheduler(MockConfig(num_kvcache_blocks=64, max_num_batched_tokens=32))
+    _producer(monkeypatch, sched, on)
+    head, small = _seq(12), _seq(8)
+    for seq in (head, small):
+        sched.add(seq)
+    monkeypatch.setattr(sched, "_waits_below_resume", lambda seq, *a: seq is head)
+    prefillable, pending, fresh, _ = sched._probe_local_prefill_work(
+        PrefillLimits(sched.max_num_batched_tokens)
+    )
+    assert (prefillable, pending, fresh) == ((True, 8, 1) if on else (False, 0, 0))
+    assert _scheduled_ids(sched) == ({small.id} if on else set())
