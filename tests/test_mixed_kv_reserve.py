@@ -534,6 +534,10 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
     runner._recapture = RunnerRecapture()
     runner.enforce_eager = False
+    # Simulate a prior failed recapture: a successful capture_cudagraph (e.g.
+    # rollout wake) must clear graphs_failed and restore graphs_off = False.
+    runner._recapture.graphs_failed = "prior oom"
+    runner.graphs_off = True
     runner.device, runner.rank = "cpu", 0
     runner.rank_name = "rank_0"
     runner.state_checksum = Mock()
@@ -628,6 +632,7 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
     runner.capture_profiler = nullcontext()
 
     runner.capture_cudagraph()
+    assert runner._recapture.graphs_failed is None and runner.graphs_off is False
     runner.warmup_kv_cache.assert_called_once_with()
     # The torch cap, lifted while capturing, then set: the profiled peak, less
     # the primed cache capture left free.

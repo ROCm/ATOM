@@ -128,6 +128,11 @@ class RunnerRecapture:
     def check_can_recapture(self, runner) -> None:
         """Preflight device responsiveness, lifecycle residency, and VRAM
         headroom before dropping graphs."""
+        if not envs.ATOM_ENABLE_RECAPTURE:
+            raise RuntimeError(
+                "ATOM_ENABLE_RECAPTURE is off on worker; restart with "
+                "ATOM_ENABLE_RECAPTURE=1 to enable recapture"
+            )
         if self.owns_shared_kv_pool and runner.kv_cache is None:
             raise RuntimeError("KV cache is not bound (e.g. engine is sleeping)")
         if runner.h2d_owner._state in ("active", "failed"):
@@ -199,6 +204,11 @@ class RunnerRecapture:
                 try:
                     if blocked:
                         raise RuntimeError(blocked)
+                    if runner.h2d_owner._state in ("active", "failed"):
+                        raise RuntimeError(
+                            f"H2D publication owner is in {runner.h2d_owner._state} "
+                            "state; restart required"
+                        )
                     if graphs:
                         if eager:
                             raise RuntimeError(

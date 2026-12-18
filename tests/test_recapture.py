@@ -1365,6 +1365,7 @@ def test_a_rank_says_why_it_cannot_capture_before_anything_is_dropped(
         h2d_owner=SimpleNamespace(_state="sealed"),
         attn_metadata_builder=SimpleNamespace(recapture_block_reason=lambda: None),
     )
+    monkeypatch.setenv("ATOM_ENABLE_RECAPTURE", "1")
     # The old pool (4) goes back first: 2 free + 4 covers the 5 a new one may take.
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (2 * gib, 100 * gib))
     state.check_can_recapture(runner)
@@ -1634,6 +1635,7 @@ def test_blank_cache_write_targets_failure_seals_h2d_owner(model_runner, monkeyp
 def test_live_v4_mono_session_refuses_recapture_before_dropping_graphs(
     model_runner, monkeypatch
 ):
+    monkeypatch.setenv("ATOM_ENABLE_RECAPTURE", "1")
     gib = 1 << 30
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (80 * gib, 100 * gib))
     runner = _runner(model_runner, monkeypatch)
@@ -1950,15 +1952,17 @@ def test_post_drop_broken_agreement_and_dwdp_refusal_and_preflight_poisoned_h2d(
     assert report["status"] == "wedged"
     assert len(agree_calls) == 2, "must not call group_agree again after it breaks"
 
-    # 2. Poisoned H2D owner ("failed" and "active") at preflight reports wedged, not refused.
+    # 2. Poisoned H2D owner ("failed" and "active") at preflight reports wedged,
+    # even on an enforce_eager runner (must not bypass via all-eager shortcut).
     for poisoned_state in ("failed", "active"):
-        runner_h2d = _runner(model_runner, monkeypatch)
-        runner_h2d.h2d_owner = SimpleNamespace(_state=poisoned_state)
-        runner_h2d._recapture.check_can_recapture = types.MethodType(
-            recapture_mod.RunnerRecapture.check_can_recapture, runner_h2d._recapture
-        )
-        rep_h2d = model_runner.ModelRunner.recapture_graphs(runner_h2d)
-        assert rep_h2d["status"] == "wedged", poisoned_state
+        for eager in (False, True):
+            runner_h2d = _runner(model_runner, monkeypatch, enforce_eager=eager)
+            runner_h2d.h2d_owner = SimpleNamespace(_state=poisoned_state)
+            runner_h2d._recapture.check_can_recapture = types.MethodType(
+                recapture_mod.RunnerRecapture.check_can_recapture, runner_h2d._recapture
+            )
+            rep_h2d = model_runner.ModelRunner.recapture_graphs(runner_h2d)
+            assert rep_h2d["status"] == "wedged", (poisoned_state, eager)
 
     # 3. DWDP deployment refuses recapture before draining.
     monkeypatch.setenv("ATOM_ENABLE_RECAPTURE", "1")
@@ -2074,6 +2078,7 @@ def test_unlisted_exceptions_vote_reset_and_do_not_crash_utility_or_preflight(
 def test_pool_resident_not_double_counted_after_failed_recapture_and_wake_restores_graphs(
     model_runner, monkeypatch
 ):
+    monkeypatch.setenv("ATOM_ENABLE_RECAPTURE", "1")
     gib = 1 << 30
     runner = _runner(model_runner, monkeypatch)
     runner._recapture.graph_pool_bytes = 4 * gib
@@ -2113,8 +2118,15 @@ def test_voter_agreement_broken_prevents_revote_on_subsequent_error(monkeypatch)
     monkeypatch.setattr(
         recapture_mod, "group_agree", lambda ok, g: (calls.append(ok), True)[1]
     )
+    monkeypatch.setattr(
+        recapture_mod,
+        "group_max_each",
+        lambda vals, g: (_ for _ in ()).throw(RuntimeError("gloo down")),
+    )
     voter = recapture_mod.CaptureVoter("world")
-    voter.agreement_broken = True
+    with pytest.raises(recapture_mod._AgreementBroken):
+        voter._max_each((0,))
+    assert voter.agreement_broken is True
     with pytest.raises(RuntimeError, match="local"), voter.failure_told():
         raise RuntimeError("local")
     assert calls == [], "must not re-vote once agreement_broken is set"
