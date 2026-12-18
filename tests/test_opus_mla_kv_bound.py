@@ -2,10 +2,12 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """What the MLA builder decides about the opus flat-row decode (``ATOM_OPUS_MLA``):
-the 4 GiB bound it checks against holds for the pool sizing later builds and
-reaches the gate, a cache format the kernel cannot read builds nothing, a
-TBO-split bucket or a cache ``check_kv`` refuses keeps ``mla_decode_fwd``, and
-``finish_decode`` and graph capture publish the plan the layer runs.
+the switch off builds nothing, the gate sees the query width and cache layout
+the layer has, the 4 GiB bound it checks against holds for the pool sizing
+later builds and reaches the gate, a cache format the kernel cannot read builds
+nothing, a TBO-split bucket or a cache ``check_kv`` refuses keeps
+``mla_decode_fwd``, and ``finish_decode`` and graph capture publish the plan
+the layer runs.
 
 Runs against the AITER stand-ins, so the CPU job runs it too.
 """
@@ -166,26 +168,80 @@ def test_an_nvfp4_mla_cache_builds_no_decoder(monkeypatch, load, caplog):
     assert "nvfp4 MLA KV cache" in caplog.text
 
 
+def _gate_builder(**fields):
+    return SimpleNamespace(
+        **{
+            "dtype_kv": FP8,
+            "block_size": 1,
+            "is_sparse": False,
+            "kv_shuffled": False,
+            "dcp_world_size": 1,
+            "persistent_num_heads": 16,
+            "num_attention_heads": 16,
+            "max_bs": 64,
+            "device": "cpu",
+            "model_runner": SimpleNamespace(config=SimpleNamespace(mla_kv_format=None)),
+            "_kv_layer_bytes_bound": lambda: 5 << 30,
+            **fields,
+        }
+    )
+
+
+def _asked(monkeypatch, aiter_mla):
+    asked = []
+    monkeypatch.setattr(aiter_mla.opus_mla, "build", lambda **kw: asked.append(kw))
+    return asked
+
+
 def test_the_gate_checks_the_bound(monkeypatch, load):
     aiter_mla = load("atom.model_ops.attentions.aiter_mla")
-    asked = {}
-    monkeypatch.setattr(aiter_mla.opus_mla, "build", lambda **kw: asked.update(kw))
+    asked = _asked(monkeypatch, aiter_mla)
     monkeypatch.setenv("ATOM_OPUS_MLA", "1")
-    builder = SimpleNamespace(
-        dtype_kv=FP8,
-        block_size=1,
-        is_sparse=False,
-        kv_shuffled=False,
-        dcp_world_size=1,
-        persistent_num_heads=16,
-        num_attention_heads=16,
-        max_bs=64,
-        device="cpu",
-        model_runner=SimpleNamespace(config=SimpleNamespace(mla_kv_format=None)),
-        _kv_layer_bytes_bound=lambda: 5 << 30,
-    )
+    aiter_mla.AiterMLAMetadataBuilder._build_opus_mla(_gate_builder(), 6)
+    assert asked[0]["kv_bytes"] == 5 << 30
+
+
+@pytest.mark.parametrize("switch", [None, "0"])
+def test_the_switch_off_builds_no_decoder(monkeypatch, load, switch):
+    aiter_mla = load("atom.model_ops.attentions.aiter_mla")
+    asked = _asked(monkeypatch, aiter_mla)
+    if switch is None:
+        monkeypatch.delenv("ATOM_OPUS_MLA", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_OPUS_MLA", switch)
+    assert aiter_mla.AiterMLAMetadataBuilder._build_opus_mla(_gate_builder(), 6) is None
+    assert asked == []
+
+
+@pytest.mark.parametrize(
+    "dcp, persistent_heads, gathered",
+    [(1, 16, True), (8, 128, True), (8, 16, False)],
+    ids=["dcp1", "dcp8-gathered", "dcp8-own-heads"],
+)
+def test_the_gate_sees_the_query_width(
+    monkeypatch, load, dcp, persistent_heads, gathered
+):
+    """Under DCP a target layer's query reaches the kernel at the group's
+    gathered heads only where ``persistent_num_heads`` is that wide."""
+    aiter_mla = load("atom.model_ops.attentions.aiter_mla")
+    asked = _asked(monkeypatch, aiter_mla)
+    monkeypatch.setenv("ATOM_OPUS_MLA", "1")
+    builder = _gate_builder(dcp_world_size=dcp, persistent_num_heads=persistent_heads)
     aiter_mla.AiterMLAMetadataBuilder._build_opus_mla(builder, 6)
-    assert asked["kv_bytes"] == 5 << 30
+    assert asked[0]["dcp_gathered"] is gathered
+    assert asked[0]["num_heads"] == persistent_heads
+    assert asked[0]["cp_world_size"] == dcp
+
+
+def test_the_gate_sees_the_cache_layout(monkeypatch, load):
+    aiter_mla = load("atom.model_ops.attentions.aiter_mla")
+    asked = _asked(monkeypatch, aiter_mla)
+    monkeypatch.setenv("ATOM_OPUS_MLA", "1")
+    monkeypatch.setenv("ATOM_USE_TRITON_MLA", "1")
+    builder = _gate_builder(block_size=64, is_sparse=True, kv_shuffled=True)
+    aiter_mla.AiterMLAMetadataBuilder._build_opus_mla(builder, 6)
+    got = {k: asked[0][k] for k in ("page_size", "sparse", "kv_shuffled", "triton")}
+    assert got == {"page_size": 64, "sparse": True, "kv_shuffled": True, "triton": True}
 
 
 class _Opus:

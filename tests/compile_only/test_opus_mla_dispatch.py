@@ -6,9 +6,8 @@ ATOM hands aiter's decoder.
 
 A recording decoder stands in for ``OpusMlaFlatDecode``, so no kernel runs and
 no GPU is needed. The layer's decode call is in
-tests/gpu/model_ops/test_opus_mla_layer.py (``attention_mla`` needs a visible
-GPU to import), and the builder's real ``prepare_decode`` /
-``build_for_cudagraph_capture`` and the kernel in
+tests/model_ops/test_opus_mla_layer.py, and the builder's real
+``prepare_decode`` / ``build_for_cudagraph_capture`` and the kernel in
 tests/gpu/model_ops/test_opus_mla_gpu.py.
 """
 
@@ -271,7 +270,7 @@ def test_decode_passes_the_decoder_its_arguments(fake_decoder):
 
 
 # ---- the step's metadata (the layer's decode call is
-# tests/gpu/model_ops/test_opus_mla_layer.py)
+# tests/model_ops/test_opus_mla_layer.py)
 
 HEADS, RANK, ROPE, Q_LEN, BS = 16, 512, 64, 4, 3
 
