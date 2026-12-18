@@ -1145,6 +1145,15 @@ class PagedStateCheckpointCoordinator:
         self.checkpoints_kept = 0
         self.checkpoints_dropped = 0
         self.checkpoints_orphaned = 0
+        # A request freed with a boundary still pending (it finished in the
+        # forward that reached it: a prompt-end anchor on a one-token
+        # request): its committed slot, held for the drain that stores the
+        # boundary (`retain_pending`), then handed back once that batch is
+        # issued. Pending boundaries a free still drops are counted.
+        self._retained: dict[int, tuple[int, object]] = {}
+        self._retained_issued: list[tuple[int, object]] = []
+        self.anchors_retained = 0
+        self.pending_forgotten = 0
         # Per live request, by `id(seq)` like `_pending`: the image it resumed
         # from (`begin_restore`) and the boundaries it stored
         # (`take_checkpoint_ops`, `publish_midstep`). Taken by
@@ -1366,7 +1375,29 @@ class PagedStateCheckpointCoordinator:
         for filed in (self._pending, self._staged):
             for key in [k for k in filed if k[0] == seq_id]:
                 del filed[key]
+                self.pending_forgotten += 1
         self.store.cancel_queued_restore(seq.state_slot)
+
+    def retain_pending(self, seq: Sequence, release) -> bool:
+        """Keep the boundaries `seq` has pending past its free: True if it has
+        any, and then its committed slot is this coordinator's until the drain
+        that stores them has been issued (`release(slot)` then).
+
+        For a request freed by the step that finished it -- a one-token prefill
+        whose last forward reached its prompt-end anchor: the anchor is
+        stored by the next drain, and the next turn resumes from it. The slot
+        holds that state, written by a forward that has run; nothing else
+        writes it before the copy, since only this coordinator holds it."""
+        seq_id = id(seq)
+        slot = seq.state_slot
+        if slot < 0 or not any(
+            key[0] == seq_id for filed in (self._pending, self._staged) for key in filed
+        ):
+            return False
+        self.store.cancel_queued_restore(slot)
+        self._retained[seq_id] = (slot, release)
+        self.anchors_retained += 1
+        return True
 
     def restore_queued_for(self, dst_slot: int) -> bool:
         """Whether a queued restore will write `dst_slot` on the next batch.
@@ -1418,7 +1449,8 @@ class PagedStateCheckpointCoordinator:
             # boundary per seq: this slot holds the state as of that boundary
             # (of its verify `step`, for a decode one) and no other. See
             # `_supersede`.
-            src_slot = seq.state_slot
+            retained = self._retained.get(id(seq))
+            src_slot = retained[0] if retained is not None else seq.state_slot
             if src_slot < 0:
                 continue
             if self.store.contains_or_pending(h):
@@ -1452,6 +1484,12 @@ class PagedStateCheckpointCoordinator:
                 self._max_ops_per_batch - len(self._store_ops) - len(restores)
             )
         self._pending, self._staged = self._staged, {}
+        if self._retained:
+            # A retained slot whose boundaries were all drained: handed back
+            # once the batch carrying their copies has been issued.
+            waiting = {key[0] for key in self._pending}
+            for seq_id in [s for s in self._retained if s not in waiting]:
+                self._retained_issued.append(self._retained.pop(seq_id))
         stores, self._store_ops = self._store_ops, []
         return tuple(stores), restores
 
@@ -1461,6 +1499,9 @@ class PagedStateCheckpointCoordinator:
         issued, self._scratch_issued = self._scratch_issued, []
         for slot in issued:
             self._scratch.release(slot)
+        retained, self._retained_issued = self._retained_issued, []
+        for slot, release in retained:
+            release(slot)
 
     def has_available_units(
         self, count: int, protected_hash: int | None = None
@@ -1636,6 +1677,9 @@ class PagedStateCheckpointCoordinator:
             "offload_pins_reclaimed": self.store.offload_pins_reclaimed,
             "checkpoints_orphaned": self.checkpoints_orphaned,
             "checkpoints_demoted": self.checkpoints_demoted,
+            # Boundaries a free kept for the next drain, and ones it dropped.
+            "anchors_retained": self.anchors_retained,
+            "pending_forgotten": self.pending_forgotten,
         }
         # `getattr`, not a direct call: `attach_offload` accepts anything that
         # answers `hashes`, and the tests attach a double that does not carry

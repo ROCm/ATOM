@@ -220,3 +220,66 @@ def test_a_draft_rank_logs_the_ring_geometry(caplog):
         "draft window ring: window 4096 read_page 16 lookahead 14 block 128 "
         "ring_blocks 35 extra_blocks 2 late_anchor_tokens 370"
     ) in caplog.text
+
+
+# --- a one-token request freed by the step that finished it -------------------
+
+
+def _finish_and_free_at_once(bm, tokens):
+    """A prefill that finishes in its last forward (max_tokens 1) and is freed
+    by that step, before the next drain: what the engine does when nothing
+    defers the free (no pending offload save -- incremental Store mode, or no
+    offload at all). Returns (resumed, anchor)."""
+    from atom.model_engine.sequence import SequenceStatus
+
+    seq = Sequence(tokens, BLOCK, has_per_req_cache=True)
+    assert bm.allocate(seq, bm.can_allocate(seq))
+    resumed, anchor = seq.num_cached_tokens, seq.checkpoint_end_pos
+    while seq.num_cached_tokens < seq.num_prompt_tokens:
+        start = seq.num_cached_tokens
+        target = bm.checkpoint_cut(seq, start, seq.num_prompt_tokens)
+        chunk = (target or seq.num_prompt_tokens) - start
+        bm.take_state_maintenance_ops()
+        seq.num_forwards += 1
+        bm.hash_blocks(seq, chunk, start_tokens=start)
+        seq.num_cached_tokens = start + chunk
+        if seq.num_cached_tokens < seq.num_prompt_tokens:
+            bm.take_state_maintenance_ops()
+            bm.complete_previous_state_batch()
+    seq.status = SequenceStatus.FINISHED
+    bm.deallocate(seq)  # the finishing step frees it
+    bm.take_state_maintenance_ops()  # the next batch's drain
+    bm.complete_previous_state_batch()
+    return resumed, anchor
+
+
+def test_a_request_freed_as_it_finishes_keeps_its_late_anchor():
+    """The CAP2P collapse: a one-token prefill reaching its prompt-end anchor
+    in its last forward (the late anchor) files the image as pending; freed
+    at once, the free used to drop it (`forget_pending`), so the next turn
+    found its KV in HBM but no state image to resume from and went to the
+    Store. Only a deferred free (FULL's pending save) used to keep it."""
+    bm = _bm(16)
+    checkpoints = bm.paged_state_checkpoints
+    free_slots = bm.state.num_free()
+    first = list(range(100, 100 + 200))  # anchor at 192, tail 8: no cut
+    _resumed, anchor = _finish_and_free_at_once(bm, first)
+    assert anchor == 192
+    assert checkpoints.checkpoints_kept == 1
+    assert checkpoints.anchors_retained == 1 and checkpoints.pending_forgotten == 0
+    assert bm.state.num_free() == free_slots  # the held slot went back
+    resumed, _ = _finish_and_free_at_once(bm, first + list(range(5000, 5040)))
+    assert resumed == anchor  # the next turn resumes in HBM, at the anchor
+
+
+def test_a_preempted_request_does_not_hold_its_slot():
+    bm = _bm(16)
+    seq = Sequence(list(range(100, 300)), BLOCK, has_per_req_cache=True)
+    assert bm.allocate(seq, bm.can_allocate(seq))
+    bm.take_state_maintenance_ops()
+    seq.num_forwards += 1
+    bm.hash_blocks(seq, 200, start_tokens=0)
+    seq.num_cached_tokens = 200
+    bm.deallocate(seq)  # preempted, not finished: it comes back as `seq`
+    checkpoints = bm.paged_state_checkpoints
+    assert checkpoints.anchors_retained == 0 and checkpoints.pending_forgotten == 1

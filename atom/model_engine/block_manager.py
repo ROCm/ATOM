@@ -4183,9 +4183,24 @@ class BlockManager:
         seq.last_checkpoint_pos = 0
         seq.scheduled_checkpoint_pos = 0
         # An uncommitted checkpoint describes state in a slot that is about to
-        # go back on the free list, so the intent dies with it.
+        # go back on the free list, so the intent dies with it -- unless the
+        # slot can stay out of it until the next drain stores the boundary: a
+        # request freed by the step that finished it (a one-token prefill
+        # whose last forward reached its anchor) leaves its anchor that way;
+        # deferring the free (a pending offload save) used to be the only way.
+        retained = False
         if self.paged_state_checkpoints is not None:
-            self.paged_state_checkpoints.forget_pending(seq)
+            # Finished only: a preempted seq comes back as the same object,
+            # and its next boundaries must not be read from this slot.
+            retained = (
+                seq.is_finished
+                and seq.has_per_req_cache
+                and bool(seq.state_slots)
+                and seq.offload_joint.load_hash == -1
+                and self.paged_state_checkpoints.retain_pending(seq, self.state.release)
+            )
+            if not retained:
+                self.paged_state_checkpoints.forget_pending(seq)
             resumed, stored = self.paged_state_checkpoints.rerank_checkpoints(seq)
             self._drop_superseded_tier_image(seq, resumed, stored)
         # A midstep reservation is the same intent one step earlier: a slot
@@ -4228,6 +4243,10 @@ class BlockManager:
                 # (in flight): the entry is already gone and the orphan-slot path
                 # above holds the slot until `settle_state_load`.
                 self._state_loads = [e for e in self._state_loads if e[0] != seq.id]
+                self.state.release_many(seq.state_slots[1:])
+            elif retained:
+                # The committed slot is the checkpoint coordinator's until the
+                # drain storing its boundary has been issued.
                 self.state.release_many(seq.state_slots[1:])
             else:
                 self.state.release_many(seq.state_slots)
