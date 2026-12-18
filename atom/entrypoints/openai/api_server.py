@@ -2302,12 +2302,13 @@ async def setup_streaming_request_fanout(
             _validate_sequence_context_length(seq, sampling_params)
         # debug for the same reason as its single-sequence counterpart:
         # per-request logging on the event loop stalls it under load.
-        logger.debug(
-            "API: Created fan-out request_id=%s, n=%s, seq_ids=%s",
-            request_id,
-            n,
-            [seq.id for seq in seqs],
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "API: Created fan-out request_id=%s, n=%s, seq_ids=%s",
+                request_id,
+                n,
+                [seq.id for seq in seqs],
+            )
         await _submit_engine_requests(seqs)
     except BaseException:  # a cancel too: no stream reader will clean up
         cleanup_request(request_id)
