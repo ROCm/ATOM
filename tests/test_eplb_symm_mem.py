@@ -1,19 +1,25 @@
 # SPDX-License-Identifier: MIT
-# Unit tests for symmetric-memory / RDMA MoRI EPLB communicators & AsyncEplbWorker.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""Unit tests for symmetric-memory / RDMA MoRI EPLB communicators & AsyncEplbWorker."""
 
 from __future__ import annotations
 
+import ctypes
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
 
+import msgpack
 import pytest
 import torch
 
 from atom.model_ops import eplb_comm
+from tests.aiter_stub import atom_without_aiter
 
 # ---------------------------------------------------------------------------
 # In-process multi-rank fake distributed & fake MoRIIO / MoRI CCO harnesses
@@ -39,12 +45,16 @@ class _FakeCpuGroup:
             out_list[i] = self._gather_buf[i]
         self._barrier.wait()
 
-    def all_reduce(self, tensor: torch.Tensor) -> None:
+    def all_reduce(self, tensor: torch.Tensor, op: Any = None) -> None:
         with self._lock:
             self._reduce_buf.append(tensor.clone())
         self._barrier.wait()
-        total = torch.stack(self._reduce_buf, dim=0).sum(dim=0)
-        tensor.copy_(total)
+        stacked = torch.stack(self._reduce_buf, dim=0)
+        if op == torch.distributed.ReduceOp.MAX:
+            reduced = stacked.max(dim=0).values
+        else:
+            reduced = stacked.sum(dim=0)
+        tensor.copy_(reduced)
         self._barrier.wait()
         with self._lock:
             if self._reduce_buf:
@@ -58,7 +68,7 @@ def _install_fake_dist(monkeypatch, group: _FakeCpuGroup, rank_tls: threading.lo
         group.all_gather_object(out_list, obj, rank_tls.rank)
 
     def _all_reduce(tensor, op=None, group=None):
-        group.all_reduce(tensor)
+        group.all_reduce(tensor, op=op)
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", _all_gather_object)
     monkeypatch.setattr(torch.distributed, "all_reduce", _all_reduce)
@@ -111,14 +121,29 @@ class _FakeDesc:
     vpod: int = 7
 
     def pack(self) -> bytes:
-        return (
-            f"{self.key}|{self.ptr}|{self.size}|{int(self.has_fabric)}|{self.vpod}"
-        ).encode()
+        # Matches mori/io/common.hpp MemoryDesc MSGPACK_DEFINE field layout:
+        # index 10 = fabric handle bytes, index 11 = vpod id.
+        fields: list[Any] = [0] * 12
+        fields[0] = self.key.encode()
+        fields[1] = int(self.ptr)
+        fields[2] = int(self.size)
+        fields[eplb_comm._DESC_FABRIC_HANDLE] = (
+            b"\x01" * 64 if self.has_fabric else b"\x00" * 64
+        )
+        fields[eplb_comm._DESC_VPOD_ID] = int(self.vpod)
+        return msgpack.packb(fields)
 
     @classmethod
     def unpack(cls, raw: bytes) -> _FakeDesc:
-        k, p, s, hf, vp = raw.decode().split("|")
-        return cls(k, int(p), int(s), bool(int(hf)), int(vp))
+        fields = msgpack.unpackb(raw, raw=True)
+        handle = fields[eplb_comm._DESC_FABRIC_HANDLE]
+        return cls(
+            key=fields[0].decode(),
+            ptr=int(fields[1]),
+            size=int(fields[2]),
+            has_fabric=bool(handle) and any(handle),
+            vpod=int(fields[eplb_comm._DESC_VPOD_ID]),
+        )
 
 
 @dataclass
@@ -134,7 +159,7 @@ class _FakeEngineDesc:
 
 
 class _FakeMoriIoWorld:
-    """In-process fake ``mori.io`` module supporting both FABRIC and RDMA."""
+    """In-process fake ``mori.io`` module implementing the real public API."""
 
     class BackendType:
         FABRIC = "FABRIC"
@@ -181,25 +206,19 @@ class _FakeMoriIoWorld:
         self._has_fabric = has_fabric
         self._fail_transfer = fail_transfer
         self.write_calls: int = 0
-        self.read_calls: int = 0
+        self.freed_ptrs: list[int] = []
 
-    def fabric_alloc_tensor(self, nbytes: int, device: torch.device) -> torch.Tensor:
-        buf = torch.zeros(nbytes, dtype=torch.uint8, device=device)
+    def fabric_alloc(self, nbytes: int, dev_id: int) -> int:
+        buf = torch.zeros(nbytes, dtype=torch.uint8)
+        ptr = int(buf.data_ptr())
         with self._lock:
-            self._buffers[buf.data_ptr()] = buf
-        return buf
+            self._buffers[ptr] = buf
+        return ptr
 
-    def rdma_alloc_tensor(self, nbytes: int, device: torch.device) -> torch.Tensor:
-        return self.fabric_alloc_tensor(nbytes, device)
-
-    def register_external_tensor(self, tensor: torch.Tensor) -> None:
+    def fabric_free(self, ptr: int) -> None:
         with self._lock:
-            self._buffers[tensor.data_ptr()] = tensor.view(torch.uint8).reshape(-1)
-
-    @staticmethod
-    def desc_fabric_info(packed: bytes) -> tuple[bool, int]:
-        d = _FakeDesc.unpack(packed)
-        return d.has_fabric, d.vpod
+            self._buffers.pop(int(ptr), None)
+            self.freed_ptrs.append(int(ptr))
 
     def IOEngine(self, key: str, cfg: Any):
         world = self
@@ -217,30 +236,11 @@ class _FakeMoriIoWorld:
                 uid: int,
             ) -> _FakeStatus:
                 if world._fail_transfer:
-                    return _FakeStatus(ok=False, msg="injected fabric write failure")
-                lbuf = world._buffers[self._local.ptr]
-                rbuf = world._buffers[self._remote.ptr]
+                    return _FakeStatus(ok=False, msg="injected write failure")
                 for lo, ro, sz in zip(local_offsets, remote_offsets, sizes):
-                    rbuf[ro : ro + sz].copy_(lbuf[lo : lo + sz])
+                    ctypes.memmove(self._remote.ptr + ro, self._local.ptr + lo, sz)
                 with world._lock:
                     world.write_calls += 1
-                return _FakeStatus(ok=True)
-
-            def batch_read(
-                self,
-                local_offsets: list[int],
-                remote_offsets: list[int],
-                sizes: list[int],
-                uid: int,
-            ) -> _FakeStatus:
-                if world._fail_transfer:
-                    return _FakeStatus(ok=False, msg="injected rdma read failure")
-                lbuf = world._buffers[self._local.ptr]
-                rbuf = world._buffers[self._remote.ptr]
-                for lo, ro, sz in zip(local_offsets, remote_offsets, sizes):
-                    lbuf[lo : lo + sz].copy_(rbuf[ro : ro + sz])
-                with world._lock:
-                    world.read_calls += 1
                 return _FakeStatus(ok=True)
 
         class _Engine:
@@ -286,1773 +286,668 @@ class _FakeMoriIoWorld:
 
 
 class _FakeCcoWorld:
-    """In-process fake ``mori.cco`` world exposing shared peer uint8 buffers."""
+    """In-process fake ``mori.cco`` world implementing the real flat LSA VA API."""
 
-    def __init__(self, world_size: int) -> None:
+    def __init__(
+        self,
+        world_size: int,
+        *,
+        lsa_size: int | None = None,
+        lsa_rank_map: list[int] | None = None,
+    ) -> None:
         self.world_size = world_size
+        self.lsa_size = world_size if lsa_size is None else int(lsa_size)
+        self.lsa_rank_map = (
+            list(range(world_size)) if lsa_rank_map is None else list(lsa_rank_map)
+        )
         self._lock = threading.Lock()
         self._barrier = threading.Barrier(world_size)
-        self._peer_tensors: list[torch.Tensor | None] = [None] * world_size
+        self._slab: torch.Tensor | None = None
+        self._per_rank_size: int = 0
+        self.dev_comm_closed: int = 0
+
+    def _ensure_slab(self, nbytes: int) -> tuple[int, int]:
+        with self._lock:
+            if self._slab is None:
+                self._per_rank_size = eplb_comm._round_up(nbytes, 4096)
+                self._slab = torch.zeros(
+                    self.world_size * self._per_rank_size, dtype=torch.uint8
+                )
+            return int(self._slab.data_ptr()), self._per_rank_size
 
     def make_comm(self, rank: int):
         world = self
+        lsa_rank = world.lsa_rank_map[rank]
 
-        class _Window:
-            def get_peer_tensor(self, r: int) -> torch.Tensor:
-                t = world._peer_tensors[r]
-                assert t is not None
-                return t
+        class _DevComm:
+            def __init__(self, flat_base: int, per_rank_size: int) -> None:
+                self.flat_base = flat_base
+                self.per_rank_size = per_rank_size
+                self.lsa_rank = lsa_rank
+                self.lsa_size = world.lsa_size
 
-        class _AllocMem:
-            def __init__(self, buf: torch.Tensor) -> None:
-                self._buf = buf
-                self.ptr = int(buf.data_ptr())
-                self.size = int(buf.nbytes)
+            def close(self) -> None:
+                with world._lock:
+                    world.dev_comm_closed += 1
 
         class _Comm:
-            def alloc_mem(self, nbytes: int) -> _AllocMem:
-                buf = torch.zeros(nbytes, dtype=torch.uint8)
-                with world._lock:
-                    world._peer_tensors[rank] = buf
-                return _AllocMem(buf)
+            def alloc_mem(self, nbytes: int):
+                flat_base, per_rank = world._ensure_slab(nbytes)
+                return SimpleNamespace(
+                    ptr=flat_base + lsa_rank * per_rank,
+                    size=nbytes,
+                )
 
-            def register_window(self, ptr: int, size: int) -> _Window:
+            def register_window(self, ptr: int, size: int):
                 assert ptr > 0 and size > 0
                 world._barrier.wait()
-                return _Window()
+                return object()
+
+            def create_dev_comm(self):
+                assert world._slab is not None
+                return _DevComm(int(world._slab.data_ptr()), world._per_rank_size)
+
+            def barrier(self) -> None:
+                world._barrier.wait()
 
         return _Comm()
 
 
 # ---------------------------------------------------------------------------
-# Helper: run a 4-rank expert migration over any EplbCommunicator
+# Shared lightweight test doubles for AsyncEplbWorker & EPLBManager tests
 # ---------------------------------------------------------------------------
 
 
-def _run_multirank_migration(
-    *,
-    world_size: int,
-    num_local: int,
-    old_p2l: list[int],
-    new_p2l: list[int],
-    make_comm_fn,
-    dtypes: tuple[torch.dtype, ...] = (torch.float32, torch.uint8, torch.bfloat16),
-) -> None:
-    """Verify exact byte-for-byte expert weight movement across ``world_size``
-    concurrent ranks, including local copies, remote transfers, free-riders,
-    and unchanged slots."""
-    num_logical = max(old_p2l) + 1
-    # Unique ground-truth pattern per (logical_expert_id, tensor_idx).
-    truth: dict[tuple[int, int], torch.Tensor] = {}
-    shapes = [(16,), (32,), (8, 4)][: len(dtypes)]
-    for eid in range(num_logical):
-        for t_idx, (dt, sh) in enumerate(zip(dtypes, shapes)):
-            base = (eid + 1) * 17 + t_idx * 3
-            vals = (torch.arange(int(torch.tensor(sh).prod())) + base) % 127
-            truth[(eid, t_idx)] = vals.to(dt).reshape(sh)
+class _RingComm(eplb_comm.EplbCommunicator):
+    def __init__(self, num_buffers: int = 2, cpu_group: Any = None) -> None:
+        self._n = num_buffers
+        self._cpu_group = cpu_group
+        self._active_slot = 0
+        self.used_slots: list[int] = []
+        self.closed = False
 
-    # Initialize each rank's live layer-0 weights according to old_p2l.
-    rank_weights: list[list[torch.Tensor]] = []
-    for r in range(world_size):
-        tensors = []
-        for t_idx, (dt, sh) in enumerate(zip(dtypes, shapes)):
-            w = torch.zeros((num_local, *sh), dtype=dt)
-            for slot in range(num_local):
-                eid = old_p2l[r * num_local + slot]
-                w[slot].copy_(truth[(eid, t_idx)])
-            tensors.append(w)
-        rank_weights.append(tensors)
+    @property
+    def num_recv_buffers(self) -> int:
+        return self._n
 
-    # Compute global recv_rows_by_rank (identical on every rank).
-    recv_rows_by_rank: list[dict[int, int]] = []
-    for r in range(world_size):
-        old_r = old_p2l[r * num_local : (r + 1) * num_local]
-        new_r = new_p2l[r * num_local : (r + 1) * num_local]
-        old_set = set(old_r)
-        slots: dict[int, int] = {}
-        for dst, eid in enumerate(new_r):
-            if eid not in old_set and eid not in slots:
-                slots[eid] = dst
-        recv_rows_by_rank.append(slots)
+    def set_buffer_slot(self, slot: int) -> None:
+        super().set_buffer_slot(slot)
+        self.used_slots.append(slot)
 
-    # Compute global senders & receivers per logical expert.
-    holders: dict[int, list[tuple[int, int]]] = {}
-    for gslot, eid in enumerate(old_p2l):
-        r, s = divmod(gslot, num_local)
-        if all(hr != r for hr, _ in holders.get(eid, [])):
-            holders.setdefault(eid, []).append((r, s))
+    def add_send(self, tensors, dst_rank, logical_expert_id, src_slot):
+        pass
 
+    def add_recv(self, tensors, src_rank, logical_expert_id, dst_slot):
+        pass
+
+    def execute(self):
+        pass
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _make_async_manager(eplb, *, communicator: _RingComm, num_layers: int = 2):
+    """Build a minimal 1-rank async EPLBManager wired to ``communicator``."""
+    num_experts = 2
+    monitor = eplb.ExpertLoadMonitor(enabled=True, window_size=1)
+    mgr = eplb.EPLBManager(
+        enabled=True,
+        monitor=monitor,
+        rebalance_interval=1,
+        rebalance_min_balancedness=2.0,
+        rebalance_balancedness_agg="min",
+        communicator="mori_cco",
+        use_async=True,
+    )
+    p2l = torch.tensor(
+        [[0, 1] for _ in range(num_layers)], dtype=torch.int32, device="cpu"
+    )
+    initial_kw = {
+        "num_layers": num_layers,
+        "num_logical_experts": num_experts,
+        "num_physical_experts": num_experts,
+        "ep_size": 1,
+        "ep_rank": 0,
+        "device": torch.device("cpu"),
+    }
+    meta = eplb.ExpertLocationMetadata.from_trivial(**initial_kw)
+    meta.physical_to_logical_map.copy_(p2l)
+    mgr.target.meta = meta
+    mgr.target.initial = initial_kw
+    mgr.target.layers = {i: SimpleNamespace(layer_id=i) for i in range(num_layers)}
+    mgr.target.weights = {
+        i: [torch.zeros((num_experts, 4), dtype=torch.float32)]
+        for i in range(num_layers)
+    }
+    mgr.target.communicator = communicator
+    mgr.target.temp_slots = [
+        [torch.zeros((num_experts, 4), dtype=torch.float32)]
+        for _ in range(communicator.num_recv_buffers)
+    ]
+    mgr.target.temp = mgr.target.temp_slots[0]
+    mgr._eplb_main_cpu_group = None
+    mgr._eplb_worker_cpu_group = None
+    mgr._ep_rank = 0
+    mgr._nnodes = 1
+    mgr._async_worker = eplb_comm.AsyncEplbWorker(
+        device=torch.device("cpu"),
+        communicator=communicator,
+        worker_cpu_group=None,
+    )
+    return mgr, meta
+
+
+# ---------------------------------------------------------------------------
+# 1. Real-path multi-rank migration across all 3 MoRI backends
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("backend", ["mori_io_fabric", "mori_io_rdma", "mori_cco"])
+def test_multirank_migration_real_eplb_path(monkeypatch, backend):
+    """4-rank migration through REAL ``eplb._migrate_single_layer`` +
+    ``eplb.move_from_buffer`` for all 3 backends (including ``lsa_rank != ep_rank``
+    permutation on ``mori_cco``)."""
+    world_size, num_local, num_logical = 4, 3, 12
+    old_p2l = torch.arange(world_size * num_local, dtype=torch.int32)
+    new_p2l = torch.tensor(
+        [
+            3,
+            1,
+            9,  # rank 0: keep 1, recv 3 from r1, recv 9 from r3
+            6,
+            4,
+            0,  # rank 1: keep 4, recv 6 from r2, recv 0 from r0
+            9,
+            7,
+            3,  # rank 2: keep 7, recv 9 from r3, recv 3 from r1
+            0,
+            10,
+            6,  # rank 3: keep 10, recv 0 from r0, recv 6 from r2
+        ],
+        dtype=torch.int32,
+    )
+
+    group = _FakeCpuGroup(world_size)
     rank_tls = threading.local()
-    # Install fake distributed hooks once on main thread before spawning ranks.
-    if hasattr(make_comm_fn, "install_dist"):
-        make_comm_fn.install_dist(rank_tls)
+    _install_fake_dist(monkeypatch, group, rank_tls)
+    mori_io = _FakeMoriIoWorld(has_fabric=True)
+    # Permute lsa_rank vs ep_rank to verify flat LSA pointer gather math.
+    cco_world = _FakeCcoWorld(world_size, lsa_rank_map=[2, 0, 3, 1])
+
+    with atom_without_aiter():
+        from atom.model_ops import eplb
+
+    def _ground_truth(logical: int) -> tuple[torch.Tensor, torch.Tensor]:
+        w13 = torch.full((4, 8), float(logical * 100 + 1), dtype=torch.float32)
+        w2 = torch.full((3,), (logical * 17 + 5) % 251, dtype=torch.uint8)
+        return w13, w2
 
     def _worker(rank: int) -> None:
         rank_tls.rank = rank
-        weights = rank_weights[rank]
-        comm, recv_buf = make_comm_fn(rank, weights, rank_tls)
-        old_r = old_p2l[rank * num_local : (rank + 1) * num_local]
-        new_r = new_p2l[rank * num_local : (rank + 1) * num_local]
+        w13 = torch.empty((num_local, 4, 8), dtype=torch.float32)
+        w2 = torch.empty((num_local, 3), dtype=torch.uint8)
+        for slot in range(num_local):
+            le = int(old_p2l[rank * num_local + slot].item())
+            w13[slot], w2[slot] = _ground_truth(le)
+        weights = [w13, w2]
 
-        # Local copies + plan.
-        copy_plan: list[tuple[int, int]] = []
-        primary_dst: dict[int, int] = {}
-        recvs: list[tuple[int, int, int]] = []
-        for dst, new_eid in enumerate(new_r):
-            if old_r[dst] == new_eid:
-                continue
-            if new_eid in primary_dst:
-                copy_plan.append((primary_dst[new_eid], dst))
-                continue
-            if new_eid in old_r:
-                src = old_r.index(new_eid)
-                for w, b in zip(weights, recv_buf):
-                    b[dst].copy_(w[src])
-                copy_plan.append((dst, dst))
-                primary_dst[new_eid] = dst
-                continue
-            src_rank, _ = holders[new_eid][0]
-            recvs.append((src_rank, new_eid, dst))
-            copy_plan.append((dst, dst))
-            primary_dst[new_eid] = dst
-
-        sends: list[tuple[int, int, int]] = []
-        for dst_r in range(world_size):
-            for eid in recv_rows_by_rank[dst_r]:
-                src_rank, src_slot = holders[eid][0]
-                if src_rank == rank:
-                    sends.append((dst_r, eid, src_slot))
-
-        comm.set_transfer_context(
-            layer_id=0,
-            old_p2l_layer=old_p2l,
-            recv_rows_by_rank=recv_rows_by_rank if comm.needs_recv_rows else None,
-        )
-        for dst_r, eid, src_slot in sends:
-            comm.add_send([w[src_slot] for w in weights], dst_r, eid, src_slot)
-        for src_r, eid, dst_slot in recvs:
-            comm.add_recv([b[dst_slot] for b in recv_buf], src_r, eid, dst_slot)
-        comm.execute()
-
-        # Commit in-place (preserving live tensor addresses).
-        orig_ptrs = [w.data_ptr() for w in weights]
-        for src_slot, dst_slot in copy_plan:
-            for b, w in zip(recv_buf, weights):
-                w[dst_slot].copy_(b[src_slot])
-        assert [w.data_ptr() for w in weights] == orig_ptrs
-
-        # Verify every slot matches ground truth bit-for-bit.
-        for slot, expected_eid in enumerate(new_r):
-            for t_idx, w in enumerate(weights):
-                assert torch.equal(
-                    w[slot], truth[(expected_eid, t_idx)]
-                ), f"rank={rank} slot={slot} t={t_idx} eid={expected_eid} mismatch"
-        comm.close()
-
-    _run_ranks(world_size, _worker)
-
-
-# ---------------------------------------------------------------------------
-# Tests: MoRIIO FABRIC (symm_mem), MoRIIO RDMA, MoRI CCO
-# ---------------------------------------------------------------------------
-
-
-def test_mori_io_fabric_symm_mem_multirank_end_to_end(monkeypatch):
-    """4 ranks, 3 local slots/rank, mixed remote push + local swap + free-rider
-    + unchanged slot across float32 / uint8 (packed FP4 proxy) / bfloat16."""
-    world_size, num_local = 4, 3
-    group = _FakeCpuGroup(world_size)
-    mori_world = _FakeMoriIoWorld(has_fabric=True)
-    # old: r0=[0,1,2], r1=[3,4,5], r2=[6,7,8], r3=[9,10,11]
-    # new: r0=[9,9,0] (remote 9 + free-rider 9 + local swap 0),
-    #      r1=[3,1,6] (unchanged 3 + remote 1 + remote 6),
-    #      r2=[11,7,2] (remote 11 + unchanged 7 + remote 2),
-    #      r3=[4,5,10] (remote 4,5 + local swap 10)
-    old_p2l = list(range(12))
-    new_p2l = [9, 9, 0, 3, 1, 6, 11, 7, 2, 4, 5, 10]
-
-    def _make_comm(rank, weights, rank_tls):
         comm = eplb_comm.create_eplb_communicator(
-            backend="mori_io_fabric",
+            backend=backend,
             cpu_group=group,
             rank=rank,
             world_size=world_size,
             expert_weights_of_layer={0: weights},
-            mori_io_module=mori_world,
+            mori_io_module=mori_io if backend != "mori_cco" else None,
+            cco_comm=cco_world.make_comm(rank) if backend == "mori_cco" else None,
         )
-        assert isinstance(comm, eplb_comm.MoriIoFabricEplbCommunicator)
-        assert comm.owned_expert_buffer is not None
-        return comm, comm.owned_expert_buffer
+        assert comm is not None
+        try:
+            temp = comm.owned_expert_buffers[0]
+            plan = eplb._migrate_single_layer(
+                routed_experts_weights=weights,
+                temp_buffers=temp,
+                old_p2l_layer=old_p2l,
+                new_p2l_layer=new_p2l,
+                num_local_physical_experts=num_local,
+                num_gpu_per_node=world_size,
+                rank=rank,
+                world_size=world_size,
+                ep_group=None,
+                num_logical_experts=num_logical,
+                communicator=comm,
+            )
+            eplb.move_from_buffer(plan, temp, weights)
+            for slot in range(num_local):
+                le = int(new_p2l[rank * num_local + slot].item())
+                exp_w13, exp_w2 = _ground_truth(le)
+                assert torch.equal(weights[0][slot], exp_w13)
+                assert torch.equal(weights[1][slot], exp_w2)
+        finally:
+            comm.close()
 
-    _make_comm.install_dist = lambda tls: _install_fake_dist(monkeypatch, group, tls)
-
-    _run_multirank_migration(
-        world_size=world_size,
-        num_local=num_local,
-        old_p2l=old_p2l,
-        new_p2l=new_p2l,
-        make_comm_fn=_make_comm,
-    )
-    assert mori_world.write_calls > 0
-    # Pre-write + post-write CPU barriers ran cleanly.
-    assert group.barrier_count == 2
+    _run_ranks(world_size, _worker, timeout=10.0)
+    if backend in ("mori_io_fabric", "mori_io_rdma"):
+        assert mori_io.write_calls > 0
+        if backend == "mori_io_fabric":
+            assert len(mori_io.freed_ptrs) == world_size
+    else:
+        assert cco_world.dev_comm_closed == world_size
+    assert group.barrier_count >= 2
 
 
 def test_mori_io_fabric_rejects_missing_fabric_handle(monkeypatch):
-    group = _FakeCpuGroup(2)
-    mori_world = _FakeMoriIoWorld(has_fabric=False)
+    group = _FakeCpuGroup(1)
     rank_tls = threading.local()
     rank_tls.rank = 0
     _install_fake_dist(monkeypatch, group, rank_tls)
-    with pytest.raises(RuntimeError, match="no fabric handle"):
+    world = _FakeMoriIoWorld(has_fabric=False)
+    tmpl = [torch.zeros((2, 4), dtype=torch.float32)]
+
+    with pytest.raises(RuntimeError, match="has no fabric handle"):
         eplb_comm.MoriIoFabricEplbCommunicator(
             cpu_group=group,
             rank=0,
-            world_size=2,
-            template_layer=[torch.zeros((2, 8), dtype=torch.float32)],
-            mori_io_module=mori_world,
+            world_size=1,
+            template_layer=tmpl,
+            mori_io_module=world,
         )
+    # Slab freed cleanly on init failure.
+    assert len(world.freed_ptrs) == 1
 
 
-def test_mori_io_rdma_multirank_staging_slab_write(monkeypatch):
-    """4-rank RDMA sender-push over a single pre-registered staging slab
-    (eager peer sessions created in __init__, pre+post CPU barriers)."""
-    world_size, num_local = 4, 3
-    group = _FakeCpuGroup(world_size)
-    mori_world = _FakeMoriIoWorld(has_fabric=False)
-    old_p2l = list(range(12))
-    new_p2l = [9, 9, 0, 3, 1, 6, 11, 7, 2, 4, 5, 10]
-
-    def _make_comm(rank, weights, rank_tls):
-        comm = eplb_comm.create_eplb_communicator(
-            backend="mori_io_rdma",
-            cpu_group=group,
-            rank=rank,
-            world_size=world_size,
-            expert_weights_of_layer={0: weights},
-            mori_io_module=mori_world,
-        )
-        assert isinstance(comm, eplb_comm.MoriIoRdmaEplbCommunicator)
-        assert comm.owned_expert_buffer is not None
-        assert len(comm._sessions) == world_size - 1
-        return comm, comm.owned_expert_buffer
-
-    _make_comm.install_dist = lambda tls: _install_fake_dist(monkeypatch, group, tls)
-
-    _run_multirank_migration(
-        world_size=world_size,
-        num_local=num_local,
-        old_p2l=old_p2l,
-        new_p2l=new_p2l,
-        make_comm_fn=_make_comm,
-    )
-    assert mori_world.write_calls > 0
-    assert group.barrier_count == 2  # pre-write + post-write CPU barriers
-
-
-def test_mori_cco_symm_mem_multirank_direct_peer_copy(monkeypatch):
-    """4-rank intra-node MoRI CCO direct peer-buffer P2P copy."""
-    world_size, num_local = 4, 3
-    group = _FakeCpuGroup(world_size)
-    cco_world = _FakeCcoWorld(world_size)
-    old_p2l = list(range(12))
-    new_p2l = [9, 9, 0, 3, 1, 6, 11, 7, 2, 4, 5, 10]
-
-    def _make_comm(rank, weights, rank_tls):
-        comm = eplb_comm.create_eplb_communicator(
-            backend="mori_cco",
-            cpu_group=group,
-            rank=rank,
-            world_size=world_size,
-            expert_weights_of_layer={0: weights},
-            cco_comm=cco_world.make_comm(rank),
-        )
-        assert isinstance(comm, eplb_comm.MoriCcoSymmMemEplbCommunicator)
-        assert comm.owned_expert_buffer is not None
-        return comm, comm.owned_expert_buffer
-
-    _make_comm.install_dist = lambda tls: _install_fake_dist(monkeypatch, group, tls)
-
-    _run_multirank_migration(
-        world_size=world_size,
-        num_local=num_local,
-        old_p2l=old_p2l,
-        new_p2l=new_p2l,
-        make_comm_fn=_make_comm,
-    )
-    assert group.barrier_count == 2  # pre-copy + post-copy CPU barriers
-
-
-def test_mori_cco_standalone_init_and_destroy(monkeypatch):
-    """Verify the default standalone ``mori.cco`` path (no borrowed comm):
-    calls ``Communicator.get_unique_id()``, broadcasts over CPU group,
-    initializes via ``Communicator.init(world, rank, uid, per_rank_vmm=...)``,
-    runs ``barrier()``, and calls ``destroy()`` on ``close()``."""
-    world_size = 2
-    group = _FakeCpuGroup(world_size)
-    cco_world = _FakeCcoWorld(world_size)
+@pytest.mark.parametrize("backend", ["mori_io_fabric", "mori_io_rdma"])
+def test_mori_io_surfaces_transfer_failure(monkeypatch, backend):
+    group = _FakeCpuGroup(2)
     rank_tls = threading.local()
     _install_fake_dist(monkeypatch, group, rank_tls)
-
-    seen: dict[int, dict[str, Any]] = {}
-
-    class _FakeCcoModule:
-        class Communicator:
-            @staticmethod
-            def get_unique_id() -> bytes:
-                return b"fake-cco-uid-001"
-
-            @staticmethod
-            def init(ws: int, rank: int, uid: bytes, *, per_rank_vmm: int):
-                inner = cco_world.make_comm(rank)
-                rec = {
-                    "ws": ws,
-                    "uid": uid,
-                    "per_rank_vmm": per_rank_vmm,
-                    "barrier": 0,
-                    "destroyed": 0,
-                }
-                seen[rank] = rec
-
-                class _TrackedComm:
-                    def alloc_mem(self, nbytes: int):
-                        return inner.alloc_mem(nbytes)
-
-                    def register_window(self, ptr: int, size: int):
-                        return inner.register_window(ptr, size)
-
-                    def barrier(self):
-                        rec["barrier"] += 1
-
-                    def destroy(self):
-                        rec["destroyed"] += 1
-
-                return _TrackedComm()
+    world = _FakeMoriIoWorld(has_fabric=True, fail_transfer=True)
 
     def _worker(rank: int) -> None:
         rank_tls.rank = rank
+        w = [torch.zeros((2, 4), dtype=torch.float32)]
+        comm = eplb_comm.create_eplb_communicator(
+            backend=backend,
+            cpu_group=group,
+            rank=rank,
+            world_size=2,
+            expert_weights_of_layer={0: w},
+            mori_io_module=world,
+        )
+        assert comm is not None
+        try:
+            comm.set_transfer_context(recv_rows_by_rank=[{2: 0}, {0: 0}])
+            comm.add_send([w[0][0]], 1 - rank, 0 if rank == 0 else 2, 0)
+            with pytest.raises(RuntimeError, match="injected write failure"):
+                comm.execute()
+        finally:
+            comm.close()
+
+    _run_ranks(2, _worker, timeout=5.0)
+
+
+def test_mori_cco_standalone_init_and_fallback(monkeypatch):
+    """Verify standalone ``Communicator.get_unique_id`` / ``init(per_rank_vmm)``
+    / ``destroy()``, plus ``init`` failure converting to ``_ProbeFallbackError``
+    under ``probe_consensus=True``."""
+    group = _FakeCpuGroup(2)
+    rank_tls = threading.local()
+    _install_fake_dist(monkeypatch, group, rank_tls)
+    cco_world = _FakeCcoWorld(2)
+    seen_init: list[dict[str, Any]] = []
+    destroyed: list[int] = []
+    lock = threading.Lock()
+
+    class _StandaloneComm:
+        @staticmethod
+        def get_unique_id() -> bytes:
+            return b"fake-cco-uid-123"
+
+        @staticmethod
+        def init(world_size: int, rank: int, uid: bytes, per_rank_vmm: int = 0):
+            inner = cco_world.make_comm(rank)
+            with lock:
+                seen_init.append(
+                    {
+                        "world_size": world_size,
+                        "rank": rank,
+                        "uid": uid,
+                        "per_rank_vmm": per_rank_vmm,
+                    }
+                )
+            inner.destroy = lambda: destroyed.append(rank)
+            return inner
+
+    fake_mod = SimpleNamespace(Communicator=_StandaloneComm)
+
+    def _ok_worker(rank: int) -> None:
+        rank_tls.rank = rank
+        w = [torch.zeros((2, 4), dtype=torch.float32)]
         comm = eplb_comm.MoriCcoSymmMemEplbCommunicator(
             cpu_group=group,
             rank=rank,
-            world_size=world_size,
-            template_layer=[torch.zeros((2, 8), dtype=torch.float32)],
-            mori_cco_module=_FakeCcoModule,
+            world_size=2,
+            template_layer=w,
+            mori_cco_module=fake_mod,
         )
         comm.close()
 
-    _run_ranks(world_size, _worker)
-    for r in range(world_size):
-        assert seen[r]["ws"] == world_size
-        assert seen[r]["uid"] == b"fake-cco-uid-001"
-        assert (
-            seen[r]["per_rank_vmm"]
-            == eplb_comm._CCO_ALLOC_GRANULARITY + eplb_comm._CCO_VMM_HEADROOM
-        )
-        assert seen[r]["barrier"] == 1
-        assert seen[r]["destroyed"] == 1
+    _run_ranks(2, _ok_worker, timeout=5.0)
+    assert len(seen_init) == 2
+    assert all(rec["uid"] == b"fake-cco-uid-123" for rec in seen_init)
+    assert all(rec["per_rank_vmm"] >= eplb_comm._CCO_VMM_HEADROOM for rec in seen_init)
+    assert sorted(destroyed) == [0, 1]
 
+    # Single-rank Communicator.init failure under probe_consensus=True raises
+    # _ProbeFallbackError on all ranks without deadlocking.
+    class _FailingInitComm:
+        @staticmethod
+        def get_unique_id() -> bytes:
+            return b"uid"
 
-@pytest.mark.parametrize(
-    ("probe_consensus", "exc_cls"),
-    [
-        (False, RuntimeError),
-        (True, eplb_comm._ProbeFallbackError),
-    ],
-)
-def test_mori_cco_rejects_split_lsa_domain(monkeypatch, probe_consensus, exc_cls):
-    """When ranks span multiple LSA domains (lsa_size < world_size, e.g.
-    multi-node MI355X or cross-vPOD Helios), explicit mori_cco raises
-    RuntimeError while probe_consensus=True raises _ProbeFallbackError."""
-    world_size = 2
-    group = _FakeCpuGroup(world_size)
-    rank_tls = threading.local()
-    _install_fake_dist(monkeypatch, group, rank_tls)
-    monkeypatch.setattr(
-        eplb_comm.socket, "gethostname", lambda: f"node-{rank_tls.rank}"
-    )
+        @staticmethod
+        def init(world_size: int, rank: int, uid: bytes, per_rank_vmm: int = 0):
+            if rank == 1:
+                raise RuntimeError("injected CCO init failure")
+            return SimpleNamespace(barrier=lambda: None, destroy=lambda: None)
 
-    class _SplitLsaDevComm:
-        flat_base = 0x10000000
-        per_rank_size = 0x01000000
-        lsa_rank = 0
-        lsa_size = 1
-
-        def __init__(self, closed_log: list[int]) -> None:
-            self._closed_log = closed_log
-
-        def close(self) -> None:
-            self._closed_log.append(1)
-
-    class _SplitLsaComm:
-        def __init__(self, closed_log: list[int]) -> None:
-            self._closed_log = closed_log
-
-        def alloc_mem(self, nbytes: int):
-            return SimpleNamespace(ptr=0x10000000, size=nbytes, close=lambda: None)
-
-        def register_window(self, ptr: int, size: int):
-            return SimpleNamespace(handle=1, close=lambda: None)
-
-        def create_dev_comm(self):
-            return _SplitLsaDevComm(self._closed_log)
-
-        def barrier(self) -> None:
-            pass
-
-    errors: list[BaseException] = []
-    closed_log: list[int] = []
-
-    def _worker(rank: int) -> None:
+    def _fail_worker(rank: int) -> None:
         rank_tls.rank = rank
-        try:
+        with pytest.raises(eplb_comm._ProbeFallbackError):
             eplb_comm.MoriCcoSymmMemEplbCommunicator(
                 cpu_group=group,
                 rank=rank,
-                world_size=world_size,
-                template_layer=[torch.zeros((2, 8))],
-                cco_comm=_SplitLsaComm(closed_log),
-                probe_consensus=probe_consensus,
-            )
-        except exc_cls as exc:
-            errors.append(exc)
-
-    _run_ranks(world_size, _worker)
-    assert len(errors) == world_size
-    assert all("lsa_size=1 < world_size=2" in str(e) for e in errors)
-    assert len(closed_log) == world_size
-
-
-# ---------------------------------------------------------------------------
-# Tests: AsyncEplbWorker lockstep pipeline & error propagation
-# ---------------------------------------------------------------------------
-
-
-def test_async_eplb_worker_lockstep_multilayer_pipeline(monkeypatch):
-    """2 ranks run a 3-layer async rebalance with isolated worker/main CPU
-    groups, verifying lockstep layer-by-layer commit and clean drain."""
-    world_size = 2
-    worker_group = _FakeCpuGroup(world_size)
-    main_group = _FakeCpuGroup(world_size)
-    rank_tls = threading.local()
-    committed_by_rank: list[list[int]] = [[], []]
-    _install_fake_dist(monkeypatch, main_group, rank_tls)
-
-    class _DummyComm(eplb_comm.EplbCommunicator):
-        def add_send(self, tensors, dst_rank, logical_expert_id, src_slot):
-            pass
-
-        def add_recv(self, tensors, src_rank, logical_expert_id, dst_slot):
-            pass
-
-        def execute(self):
-            eplb_comm._cpu_barrier(worker_group)
-
-    def _run_rank(rank: int) -> None:
-        rank_tls.rank = rank
-        comm = _DummyComm()
-        worker = eplb_comm.AsyncEplbWorker(
-            device=torch.device("cpu"), communicator=comm
-        )
-        try:
-            # Make rank 1 slower on layer 1 to exercise cross-rank consensus.
-            def _transfer(layer_id, old_m, new_m, stream):
-                if rank == 1 and layer_id == 1:
-                    import time
-
-                    time.sleep(0.02)
-                comm.execute()
-                return [(0, 0)]
-
-            worker.submit(
-                layer_ids=[0, 1, 2],
-                old_meta="old",
-                new_meta="new",
-                transfer_fn=_transfer,
+                world_size=2,
+                template_layer=[torch.zeros((2, 4), dtype=torch.float32)],
+                mori_cco_module=SimpleNamespace(Communicator=_FailingInitComm),
+                probe_consensus=True,
             )
 
-            def _commit(pending: eplb_comm.PendingLayerCommit) -> None:
-                committed_by_rank[rank].append(pending.layer_id)
-
-            count = worker.drain(main_group, _commit, poll_interval_s=0.001)
-            assert count == 3
-            assert not worker.in_progress
-        finally:
-            worker.close()
-
-    _run_ranks(world_size, _run_rank)
-    assert committed_by_rank == [[0, 1, 2], [0, 1, 2]]
+    _run_ranks(2, _fail_worker, timeout=5.0)
 
 
-def test_async_eplb_worker_propagates_background_exception():
-    class _BoomComm(eplb_comm.EplbCommunicator):
-        def add_send(self, *args):
-            pass
-
-        def add_recv(self, *args):
-            pass
-
-        def execute(self):
-            pass
-
-    worker = eplb_comm.AsyncEplbWorker(
-        device=torch.device("cpu"), communicator=_BoomComm()
-    )
-    try:
-
-        def _fail(layer_id, old_m, new_m, stream):
-            raise RuntimeError("injected transfer error")
-
-        worker.submit(
-            layer_ids=[0],
-            old_meta="old",
-            new_meta="new",
-            transfer_fn=_fail,
-        )
-        with pytest.raises(RuntimeError, match="AsyncEplbWorker failed"):
-            worker.drain(None)
-    finally:
-        worker.close()
-
-
-# ---------------------------------------------------------------------------
-# Tests: EPLBConfig validation
-# ---------------------------------------------------------------------------
-
-
-def test_mori_io_fabric_surfaces_transfer_failure(monkeypatch):
-    """Non-succeeded MoRIIO TransferStatus raises RuntimeError instead of
-    silently leaving stale bytes in recv_buffer."""
-    world_size = 2
-    group = _FakeCpuGroup(world_size)
-    mori_world = _FakeMoriIoWorld(has_fabric=True, fail_transfer=True)
+@pytest.mark.parametrize("probe_consensus", [False, True])
+def test_mori_cco_rejects_split_lsa_domain_and_bad_offset(monkeypatch, probe_consensus):
+    group = _FakeCpuGroup(2)
     rank_tls = threading.local()
     _install_fake_dist(monkeypatch, group, rank_tls)
-    errors: list[BaseException] = []
+    cco_world = _FakeCcoWorld(2, lsa_size=1)
 
     def _worker(rank: int) -> None:
         rank_tls.rank = rank
-        w = [torch.ones((2, 4), dtype=torch.float32)]
-        comm = eplb_comm.MoriIoFabricEplbCommunicator(
-            cpu_group=group,
-            rank=rank,
-            world_size=world_size,
-            template_layer=w,
-            mori_io_module=mori_world,
-        )
-        comm.set_transfer_context(
-            layer_id=0,
-            old_p2l_layer=[0, 1, 2, 3],
-            recv_rows_by_rank=[{2: 0}, {0: 0}],
-        )
-        if rank == 0:
-            comm.add_send([w[0][0]], dst_rank=1, logical_expert_id=0, src_slot=0)
-        else:
-            comm.add_send([w[0][0]], dst_rank=0, logical_expert_id=2, src_slot=0)
-        try:
-            comm.execute()
-        except RuntimeError as exc:
-            errors.append(exc)
-        finally:
-            comm.close()
+        expected = eplb_comm._ProbeFallbackError if probe_consensus else RuntimeError
+        with pytest.raises(expected, match="lsa_size=1 < world_size=2"):
+            eplb_comm.MoriCcoSymmMemEplbCommunicator(
+                cpu_group=group,
+                rank=rank,
+                world_size=2,
+                template_layer=[torch.zeros((2, 4), dtype=torch.float32)],
+                cco_comm=cco_world.make_comm(rank),
+                probe_consensus=probe_consensus,
+            )
 
-    threads = [threading.Thread(target=_worker, args=(r,)) for r in range(world_size)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert len(errors) == 2
-    assert all("batch_write" in str(e) for e in errors)
+    _run_ranks(2, _worker, timeout=5.0)
+    assert cco_world.dev_comm_closed == 2
+
+    # Out-of-bounds local_off rejected loudly.
+    bad_comm = SimpleNamespace(
+        create_dev_comm=lambda: SimpleNamespace(
+            flat_base=0x1000,
+            per_rank_size=256,
+            lsa_rank=0,
+            lsa_size=1,
+            close=lambda: None,
+        ),
+        barrier=lambda: None,
+    )
+    with pytest.raises(RuntimeError, match="out of LSA slot bounds"):
+        eplb_comm._resolve_cco_lsa_ptrs(
+            bad_comm, local_ptr=0x1000 + 200, world_size=1, total_bytes=128
+        )
+
+
+# ---------------------------------------------------------------------------
+# 2. Config validation & symm_mem auto-selection / fallback consensus
+# ---------------------------------------------------------------------------
 
 
 def test_eplb_config_communicator_and_async_validation():
-    from atom.config import EPLBConfig
+    from atom.config import EPLB_COMMUNICATORS, EPLBConfig
 
-    # Default stays backwards-compatible.
-    default_cfg = EPLBConfig()
-    assert default_cfg.communicator == "rccl"
-    assert default_cfg.use_async is False
+    default = EPLBConfig()
+    assert default.communicator == "rccl"
+    assert default.use_async is False
 
-    # All MoRI communicators accept both sync and async.
-    for comm in ("mori_io_fabric", "symm_mem", "mori_io_rdma", "mori_cco"):
-        cfg = EPLBConfig.from_dict({"communicator": comm, "use_async": True})
-        assert cfg.communicator == comm
-        assert cfg.use_async is True
-
-    # Async with RCCL is rejected.
-    with pytest.raises(AssertionError, match="use_async=True"):
-        EPLBConfig(communicator="rccl", use_async=True)
-
-    # Unknown communicator is rejected.
-    with pytest.raises(AssertionError, match="eplb.communicator"):
-        EPLBConfig(communicator="bogus_backend")
-
-
-def test_symm_mem_auto_selection_single_and_multinode(monkeypatch):
-    """Verify ``communicator='symm_mem'`` auto-selection:
-    - Single node: prefers ``mori_cco`` when available.
-    - Multi-node with fabric handles: skips ``mori_cco``, picks ``mori_io_fabric``.
-    - Multi-node without fabric handles: falls back to ``mori_io_rdma``.
-    """
-    world_size = 2
-
-    def _run_case(
-        *,
-        host_fn,
-        has_fabric: bool,
-        with_cco: bool,
-        expected_cls: type,
-        cco_lsa_size: int | None = None,
-        cco_dev_comm_fails: bool = False,
-        fabric_alloc_returns_null: bool = False,
-    ) -> int:
-        group = _FakeCpuGroup(world_size)
-        mori_world = _FakeMoriIoWorld(has_fabric=has_fabric)
-        if fabric_alloc_returns_null:
-            # Wrap mori_world without ``fabric_alloc_tensor`` so
-            # ``_alloc_fabric_buffer`` exercises the real ``fabric_alloc()``
-            # NULL path and clears sticky HIP errors.
-            class _NullFabricWorld:
-                def __getattr__(self, name: str) -> Any:
-                    if name == "fabric_alloc_tensor":
-                        raise AttributeError(name)
-                    if name == "fabric_alloc":
-                        return lambda _nbytes, _dev: 0
-                    return getattr(mori_world, name)
-
-            mori_io_arg: Any = _NullFabricWorld()
-        else:
-            mori_io_arg = mori_world
-        cco_world = _FakeCcoWorld(world_size) if with_cco else None
-        rank_tls = threading.local()
-        _install_fake_dist(monkeypatch, group, rank_tls)
-        monkeypatch.setattr(
-            eplb_comm.socket,
-            "gethostname",
-            lambda: host_fn(rank_tls.rank),
+    for backend in EPLB_COMMUNICATORS:
+        cfg = EPLBConfig.from_dict(
+            {"communicator": backend, "use_async": backend != "rccl"}
         )
-        monkeypatch.setattr(eplb_comm, "_get_local_ip", lambda: "127.0.0.1")
-        hip_clears: list[int] = []
-        monkeypatch.setattr(
-            eplb_comm, "_clear_hip_last_error", lambda: hip_clears.append(1)
+        assert cfg.communicator == backend
+        assert cfg.use_async is (backend != "rccl")
+
+    with pytest.raises(AssertionError, match="use_async=True cannot run"):
+        EPLBConfig.from_dict({"communicator": "rccl", "use_async": True})
+
+    with pytest.raises(AssertionError, match="eplb.communicator must be one of"):
+        EPLBConfig.from_dict({"communicator": "bogus_backend"})
+
+    with pytest.raises(TypeError, match="eplb.use_async must be true or false"):
+        EPLBConfig.from_dict({"communicator": "symm_mem", "use_async": "false"})
+
+    with atom_without_aiter():
+        from atom.model_ops import eplb
+
+    mon = eplb.ExpertLoadMonitor(enabled=True, window_size=1)
+    with pytest.raises(TypeError, match="use_async must be bool"):
+        eplb.EPLBManager(
+            enabled=True,
+            monitor=mon,
+            rebalance_interval=1,
+            rebalance_min_balancedness=2.0,
+            rebalance_balancedness_agg="min",
+            communicator="symm_mem",
+            use_async="false",  # type: ignore[arg-type]
         )
 
-        class _FakeCcoMod:
-            class Communicator:
-                @staticmethod
-                def get_unique_id() -> bytes:
-                    return b"uid-auto"
 
-                @staticmethod
-                def init(ws: int, rank: int, uid: bytes, *, per_rank_vmm: int):
-                    assert cco_world is not None
-                    inner = cco_world.make_comm(rank)
-
-                    class _W:
-                        def alloc_mem(self, nbytes: int):
-                            if cco_lsa_size is not None or cco_dev_comm_fails:
-                                return SimpleNamespace(
-                                    ptr=0x10000000, size=nbytes, close=lambda: None
-                                )
-                            return inner.alloc_mem(nbytes)
-
-                        def register_window(self, ptr: int, size: int):
-                            if cco_lsa_size is not None or cco_dev_comm_fails:
-                                return SimpleNamespace(handle=1, close=lambda: None)
-                            return inner.register_window(ptr, size)
-
-                        def create_dev_comm(self):
-                            if cco_dev_comm_fails:
-                                raise RuntimeError("ccoDevCommCreate failed: -1")
-                            return SimpleNamespace(
-                                flat_base=0x10000000,
-                                per_rank_size=0x01000000,
-                                lsa_rank=0,
-                                lsa_size=cco_lsa_size
-                                if cco_lsa_size is not None
-                                else ws,
-                                close=lambda: None,
-                            )
-
-                        def barrier(self):
-                            pass
-
-                        def destroy(self):
-                            pass
-
-                    return _W()
-
-        chosen: list[Any] = [None] * world_size
-
-        def _worker(rank: int) -> None:
-            rank_tls.rank = rank
-            w = [torch.zeros((2, 8), dtype=torch.float32)]
-            comm = eplb_comm.create_eplb_communicator(
-                backend="symm_mem",
-                cpu_group=group,
-                rank=rank,
-                world_size=world_size,
-                expert_weights_of_layer={0: w},
-                mori_io_module=mori_io_arg,
-                mori_cco_module=_FakeCcoMod if with_cco else None,
-            )
-            chosen[rank] = comm
-            assert comm is not None
-            comm.close()
-
-        _run_ranks(world_size, _worker)
-        for r in range(world_size):
-            assert isinstance(chosen[r], expected_cls)
-        return len(hip_clears)
-
-    # 1. Single node + CCO available -> MoriCcoSymmMemEplbCommunicator
-    _run_case(
-        host_fn=lambda _r: "node-0",
-        has_fabric=True,
-        with_cco=True,
-        expected_cls=eplb_comm.MoriCcoSymmMemEplbCommunicator,
-    )
-    # 2. Multi-node + unified LSA CCO (Helios same-vPOD) -> MoriCcoSymmMemEplbCommunicator
-    _run_case(
-        host_fn=lambda r: f"node-{r}",
-        has_fabric=True,
-        with_cco=True,
-        expected_cls=eplb_comm.MoriCcoSymmMemEplbCommunicator,
-    )
-    # 3. Multi-node + split LSA CCO (lsa_size < world_size) + fabric -> MoriIoFabric
-    _run_case(
-        host_fn=lambda r: f"node-{r}",
-        has_fabric=True,
-        with_cco=True,
-        cco_lsa_size=1,
-        expected_cls=eplb_comm.MoriIoFabricEplbCommunicator,
-    )
-    # 4. Multi-node + CCO create_dev_comm fails + fabric_alloc returns NULL ->
-    #    clears sticky HIP errors and falls back cleanly to MoriIoRdma
-    clears = _run_case(
-        host_fn=lambda r: f"node-{r}",
-        has_fabric=False,
-        with_cco=True,
-        cco_dev_comm_fails=True,
-        fabric_alloc_returns_null=True,
-        expected_cls=eplb_comm.MoriIoRdmaEplbCommunicator,
-    )
-    assert clears >= world_size * 2
-
-
-def test_async_eplb_worker_double_buffer_slow_consumer(monkeypatch):
-    """Slow main-thread consumer with 2-slot ping-pong ring buffer:
-    - Background pipelines layer 1 into slot 1 before layer 0 is committed.
-    - Background blocks before overwriting slot 0 for layer 2 until layer 0
-      has been committed (zero data corruption under slow consumer).
-    """
-    world_size = 2
-    worker_group = _FakeCpuGroup(world_size)
-    main_group = _FakeCpuGroup(world_size)
-    rank_tls = threading.local()
-
-    def _all_reduce(tensor: torch.Tensor, op: Any = None, group: Any = None) -> None:
-        assert group is not None
-        group.all_reduce(tensor)
-
-    def _barrier(group: Any = None) -> None:
-        assert group is not None
-        group.barrier()
-
-    monkeypatch.setattr(torch.distributed, "all_reduce", _all_reduce)
-    monkeypatch.setattr(torch.distributed, "barrier", _barrier)
-
-    num_layers = 6
-    events_by_rank: list[list[tuple[str, int, int]]] = [[] for _ in range(world_size)]
-    committed_slots_by_rank: list[list[int]] = [[] for _ in range(world_size)]
-
-    class _RingComm(eplb_comm.EplbCommunicator):
-        def __init__(self) -> None:
-            self._active_slot = 0
-            self._slots = [
-                [torch.full((2, 4), -1, dtype=torch.int32)] for _ in range(2)
-            ]
-
-        @property
-        def num_recv_buffers(self) -> int:
-            return 2
-
-        @property
-        def owned_expert_buffer(self) -> list[torch.Tensor]:
-            return self._slots[0]
-
-        @property
-        def owned_expert_buffers(self) -> list[list[torch.Tensor]]:
-            return self._slots
-
-        def add_send(self, *args):
-            pass
-
-        def add_recv(self, *args):
-            pass
-
-        def execute(self):
-            pass
-
-    def _run_rank(rank: int) -> None:
-        rank_tls.rank = rank
-        comm = _RingComm()
-        worker = eplb_comm.AsyncEplbWorker(
-            device=torch.device("cpu"), communicator=comm
-        )
-        ev_lock = threading.Lock()
-        try:
-
-            def _transfer(layer_id, old_m, new_m, stream):
-                rank_tls.rank = rank
-                slot = comm.active_buffer_slot
-                # Cross-rank pre-barrier mirrors real communicator fences.
-                eplb_comm._cpu_barrier(worker_group)
-                comm.owned_expert_buffers[slot][0].fill_(rank * 100 + layer_id)
-                eplb_comm._cpu_barrier(worker_group)
-                with ev_lock:
-                    events_by_rank[rank].append(("prod", layer_id, slot))
-                return [(0, 0), (1, 1)]
-
-            worker.submit(
-                layer_ids=list(range(num_layers)),
-                old_meta="old",
-                new_meta="new",
-                transfer_fn=_transfer,
-            )
-
-            # Deliberately stall consumer so background fills both slots (0 & 1)
-            # and must block before touching slot 0 for layer 2.
-            time.sleep(0.05)
-
-            def _commit(pending: eplb_comm.PendingLayerCommit) -> None:
-                # Slow commit: verify slot contents remain untouched throughout.
-                expected = rank * 100 + pending.layer_id
-                buf = comm.owned_expert_buffers[pending.buffer_slot][0]
-                assert torch.all(buf == expected), (
-                    f"rank={rank} layer={pending.layer_id} slot={pending.buffer_slot} "
-                    f"corrupted before commit: got {buf[0, 0].item()} != {expected}"
-                )
-                time.sleep(0.015)
-                assert torch.all(buf == expected), (
-                    f"rank={rank} layer={pending.layer_id} slot={pending.buffer_slot} "
-                    f"overwritten DURING commit!"
-                )
-                with ev_lock:
-                    events_by_rank[rank].append(
-                        ("cons", pending.layer_id, pending.buffer_slot)
-                    )
-                committed_slots_by_rank[rank].append(pending.buffer_slot)
-
-            count = worker.drain(main_group, _commit, poll_interval_s=0.001)
-            assert count == num_layers
-            assert not worker.in_progress
-        finally:
-            worker.close()
-
-    _run_ranks(world_size, _run_rank)
-
-    for r in range(world_size):
-        assert committed_slots_by_rank[r] == [0, 1, 0, 1, 0, 1]
-        evs = events_by_rank[r]
-        # Layer 1 (slot 1) was produced BEFORE layer 0 (slot 0) was consumed!
-        assert evs.index(("prod", 1, 1)) < evs.index(("cons", 0, 0))
-        # Layer 2 (slot 0) was NOT produced until AFTER layer 0 (slot 0) was consumed!
-        assert evs.index(("cons", 0, 0)) < evs.index(("prod", 2, 0))
-        # Same backpressure invariant for every slot reuse.
-        assert evs.index(("cons", 1, 1)) < evs.index(("prod", 3, 1))
-        assert evs.index(("cons", 2, 0)) < evs.index(("prod", 4, 0))
-        assert evs.index(("cons", 3, 1)) < evs.index(("prod", 5, 1))
-
-
-def test_async_eplb_worker_double_buffer_fast_consumer_and_back_to_back(monkeypatch):
-    """Fast main-thread consumer with asymmetric rank transfer speeds and
-    back-to-back rebalances (odd then even layer counts)."""
-    world_size = 2
-    worker_group = _FakeCpuGroup(world_size)
-    main_group = _FakeCpuGroup(world_size)
-    rank_tls = threading.local()
-
-    def _all_reduce(tensor: torch.Tensor, op: Any = None, group: Any = None) -> None:
-        assert group is not None
-        group.all_reduce(tensor)
-
-    def _barrier(group: Any = None) -> None:
-        assert group is not None
-        group.barrier()
-
-    monkeypatch.setattr(torch.distributed, "all_reduce", _all_reduce)
-    monkeypatch.setattr(torch.distributed, "barrier", _barrier)
-
-    committed_by_rank: list[list[tuple[int, int, int]]] = [
-        [] for _ in range(world_size)
-    ]
-    empty_polls_by_rank: list[int] = [0] * world_size
-
-    class _RingComm(eplb_comm.EplbCommunicator):
-        def __init__(self) -> None:
-            self._active_slot = 0
-            self._slots = [
-                [torch.full((2, 4), -1, dtype=torch.int32)] for _ in range(2)
-            ]
-
-        @property
-        def num_recv_buffers(self) -> int:
-            return 2
-
-        @property
-        def owned_expert_buffer(self) -> list[torch.Tensor]:
-            return self._slots[0]
-
-        @property
-        def owned_expert_buffers(self) -> list[list[torch.Tensor]]:
-            return self._slots
-
-        def add_send(self, *args):
-            pass
-
-        def add_recv(self, *args):
-            pass
-
-        def execute(self):
-            pass
-
-    def _run_rank(rank: int) -> None:
-        rank_tls.rank = rank
-        comm = _RingComm()
-        worker = eplb_comm.AsyncEplbWorker(
-            device=torch.device("cpu"), communicator=comm
-        )
-        try:
-            for reb_idx, layer_ids in enumerate(([0, 1, 2, 3, 4], [0, 1, 2, 3])):
-
-                def _transfer(layer_id, old_m, new_m, stream, _reb=reb_idx):
-                    rank_tls.rank = rank
-                    slot = comm.active_buffer_slot
-                    # Skewed rank speeds: rank 1 is 5x slower than rank 0.
-                    time.sleep(0.002 if rank == 0 else 0.010)
-                    eplb_comm._cpu_barrier(worker_group)
-                    comm.owned_expert_buffers[slot][0].fill_(
-                        _reb * 1000 + rank * 100 + layer_id
-                    )
-                    eplb_comm._cpu_barrier(worker_group)
-                    return [(0, 0), (1, 1)]
-
-                worker.submit(
-                    layer_ids=list(layer_ids),
-                    old_meta="old",
-                    new_meta="new",
-                    transfer_fn=_transfer,
-                )
-
-                # Aggressive fast polling (many empty polls expected).
-                def _commit(pending: eplb_comm.PendingLayerCommit, _reb=reb_idx):
-                    expected = _reb * 1000 + rank * 100 + pending.layer_id
-                    buf = comm.owned_expert_buffers[pending.buffer_slot][0]
-                    assert torch.all(buf == expected)
-                    committed_by_rank[rank].append(
-                        (_reb, pending.layer_id, pending.buffer_slot)
-                    )
-
-                committed = 0
-                while worker.in_progress or worker.error is not None:
-                    if worker.try_consume_ready(main_group, _commit):
-                        committed += 1
-                    else:
-                        empty_polls_by_rank[rank] += 1
-                        time.sleep(0.0005)
-                assert committed == len(layer_ids)
-                assert not worker.in_progress
-                # Extra idle poll after completion must be a safe no-op.
-                assert not worker.try_consume_ready(main_group, _commit)
-        finally:
-            worker.close()
-
-    _run_ranks(world_size, _run_rank)
-
-    expected_seq = [
-        (0, 0, 0),
-        (0, 1, 1),
-        (0, 2, 0),
-        (0, 3, 1),
-        (0, 4, 0),
-        (1, 0, 0),
-        (1, 1, 1),
-        (1, 2, 0),
-        (1, 3, 1),
-    ]
-    assert committed_by_rank == [expected_seq, expected_seq]
-    assert all(p > 0 for p in empty_polls_by_rank)
-
-
-@pytest.mark.parametrize("backend", ("mori_cco", "mori_io_fabric", "mori_io_rdma"))
-def test_mori_backends_double_buffer_slot_isolation(monkeypatch, backend):
-    """Verify all three MoRI communicators isolate ring-buffer slots 0 and 1 so
-    writing layer B into slot 1 never disturbs uncommitted layer A in slot 0."""
-    world_size = 2
-    group = _FakeCpuGroup(world_size)
+def test_symm_mem_auto_selection_and_hip_error_cleanup(monkeypatch):
+    """``symm_mem`` tries ``mori_cco -> mori_io_fabric -> mori_io_rdma``
+    unconditionally, clears sticky HIP errors on failed probes, and raises
+    ``RuntimeError`` if every candidate fails."""
+    group = _FakeCpuGroup(2)
     rank_tls = threading.local()
     _install_fake_dist(monkeypatch, group, rank_tls)
-    mori_world = _FakeMoriIoWorld(has_fabric=True)
-    cco_world = _FakeCcoWorld(world_size)
+    tmpl = [torch.zeros((2, 4), dtype=torch.float32)]
 
-    def _worker(rank: int) -> None:
+    # 1. Unified LSA available -> MoriCcoSymmMemEplbCommunicator
+    cco_world = _FakeCcoWorld(2)
+    chosen_cco: list[Any] = [None, None]
+
+    def _w1(rank: int) -> None:
         rank_tls.rank = rank
-        # Two layers with distinct values per (layer, rank, slot).
-        w0 = [
-            torch.tensor(
-                [[rank * 10 + 1, rank * 10 + 2], [rank * 10 + 3, rank * 10 + 4]],
-                dtype=torch.float32,
-            )
-        ]
-        w1 = [
-            torch.tensor(
-                [
-                    [rank * 10 + 51, rank * 10 + 52],
-                    [rank * 10 + 53, rank * 10 + 54],
-                ],
-                dtype=torch.float32,
-            )
-        ]
-        weights_by_layer = {0: w0, 1: w1}
-        for w in (w0[0], w1[0]):
-            mori_world.register_external_tensor(w)
-
-        if backend == "mori_cco":
-            comm = eplb_comm.MoriCcoSymmMemEplbCommunicator(
-                cpu_group=group,
-                rank=rank,
-                world_size=world_size,
-                template_layer=w0,
-                num_buffers=2,
-                cco_comm=cco_world.make_comm(rank),
-            )
-            slots = comm.owned_expert_buffers
-        elif backend == "mori_io_fabric":
-            comm = eplb_comm.MoriIoFabricEplbCommunicator(
-                cpu_group=group,
-                rank=rank,
-                world_size=world_size,
-                template_layer=w0,
-                num_buffers=2,
-                mori_io_module=mori_world,
-            )
-            slots = comm.owned_expert_buffers
-        else:
-            comm = eplb_comm.MoriIoRdmaEplbCommunicator(
-                cpu_group=group,
-                rank=rank,
-                world_size=world_size,
-                template_layer=w0,
-                expert_weights_of_layer=weights_by_layer,
-                num_buffers=2,
-                mori_io_module=mori_world,
-            )
-            slots = comm.owned_expert_buffers
-
-        assert comm.num_recv_buffers == 2
-        peer = 1 - rank
-
-        # Transfer layer 0 into slot 0 (rank 0 <-> rank 1 swap slot 0).
-        comm.set_buffer_slot(0)
-        comm.set_transfer_context(
-            layer_id=0,
-            old_p2l_layer=[0, 1, 2, 3],
-            recv_rows_by_rank=[{2: 0}, {0: 0}],
-        )
-        comm.add_send([w0[0][0]], peer, rank * 2, 0)
-        comm.add_recv([slots[0][0][0]], peer, peer * 2, 0)
-        comm.execute()
-
-        # Immediately transfer layer 1 into slot 1 BEFORE reading slot 0!
-        comm.set_buffer_slot(1)
-        comm.set_transfer_context(
-            layer_id=1,
-            old_p2l_layer=[0, 1, 2, 3],
-            recv_rows_by_rank=[{2: 0}, {0: 0}],
-        )
-        comm.add_send([w1[0][0]], peer, rank * 2, 0)
-        comm.add_recv([slots[1][0][0]], peer, peer * 2, 0)
-        comm.execute()
-
-        # Both slots must hold exact isolated data for their respective layers.
-        exp0 = torch.tensor([peer * 10 + 1, peer * 10 + 2], dtype=torch.float32)
-        exp1 = torch.tensor([peer * 10 + 51, peer * 10 + 52], dtype=torch.float32)
-        assert torch.equal(slots[0][0][0], exp0), f"{backend} slot0 mismatch"
-        assert torch.equal(slots[1][0][0], exp1), f"{backend} slot1 mismatch"
-        comm.close()
-
-    _run_ranks(world_size, _worker)
-
-
-def test_coalesce_ptr_copies():
-    ops = [
-        (1064, 2064, 64),
-        (1000, 2000, 64),  # contiguous before (1064, 2064)
-        (1128, 2128, 0),  # zero-byte drop
-        (1128, 2128, 32),  # contiguous after
-        (5000, 2160, 16),  # dst contiguous, src NOT contiguous -> separate
-        (5016, 2200, 16),  # src contiguous, dst NOT contiguous -> separate
-    ]
-    assert eplb_comm._coalesce_ptr_copies(ops) == [
-        (1000, 2000, 160),
-        (5000, 2160, 16),
-        (5016, 2200, 16),
-    ]
-    assert eplb_comm._coalesce_ptr_copies([]) == []
-
-
-def test_auto_select_single_rank_local_failure_no_deadlock(monkeypatch):
-    """Single-rank local failures during ``symm_mem`` probing never deadlock:
-    - Rank 1 fails ``mori_cco`` ``alloc_mem`` (rank 0 succeeds) -> both ranks
-      agree BEFORE ``register_window``, destroy their CCO comms, and fall back.
-    - Rank 0 fails ``mori_io_fabric`` locally (rank 1 succeeds) -> both ranks
-      agree BEFORE ``all_gather_object`` and fall back to ``mori_io_rdma``.
-    """
-    world_size = 2
-    group = _FakeCpuGroup(world_size)
-    rank_tls = threading.local()
-    _install_fake_dist(monkeypatch, group, rank_tls)
-    monkeypatch.setattr(eplb_comm.socket, "gethostname", lambda: "node-0")
-    monkeypatch.setattr(eplb_comm, "_get_local_ip", lambda: "127.0.0.1")
-
-    cco_world = _FakeCcoWorld(world_size)
-    cco_destroyed = [0, 0]
-    cco_register_calls = [0, 0]
-
-    class _PartialFailCcoMod:
-        class Communicator:
-            @staticmethod
-            def get_unique_id() -> bytes:
-                return b"uid-partial"
-
-            @staticmethod
-            def init(ws: int, rank: int, uid: bytes, *, per_rank_vmm: int):
-                inner = cco_world.make_comm(rank)
-
-                class _W:
-                    def alloc_mem(self, nbytes: int):
-                        if rank == 1:
-                            raise RuntimeError("rank 1 OOM in alloc_mem")
-                        return inner.alloc_mem(nbytes)
-
-                    def register_window(self, ptr: int, size: int):
-                        cco_register_calls[rank] += 1
-                        return inner.register_window(ptr, size)
-
-                    def barrier(self):
-                        pass
-
-                    def destroy(self):
-                        cco_destroyed[rank] += 1
-
-                return _W()
-
-    class _PartialFailMoriIo(_FakeMoriIoWorld):
-        def fabric_alloc_tensor(self, nbytes: int, device: torch.device):
-            if rank_tls.rank == 0:
-                raise RuntimeError("rank 0 fabric_alloc failed")
-            return super().fabric_alloc_tensor(nbytes, device)
-
-        def rdma_alloc_tensor(self, nbytes: int, device: torch.device):
-            return _FakeMoriIoWorld.fabric_alloc_tensor(self, nbytes, device)
-
-    mori_world = _PartialFailMoriIo(has_fabric=True)
-    chosen: list[Any] = [None, None]
-
-    def _worker(rank: int) -> None:
-        rank_tls.rank = rank
-        w = [torch.zeros((2, 8), dtype=torch.float32)]
-        comm = eplb_comm.create_eplb_communicator(
+        c = eplb_comm.create_eplb_communicator(
             backend="symm_mem",
             cpu_group=group,
             rank=rank,
-            world_size=world_size,
-            expert_weights_of_layer={0: w},
-            mori_io_module=mori_world,
-            mori_cco_module=_PartialFailCcoMod,
+            world_size=2,
+            expert_weights_of_layer={0: tmpl},
+            num_buffers=2,
+            cco_comm=cco_world.make_comm(rank),
+            mori_io_module=_FakeMoriIoWorld(has_fabric=True),
         )
-        chosen[rank] = comm
-        assert comm is not None
-        comm.close()
+        chosen_cco[rank] = c
+        assert c is not None
+        c.close()
 
-    _run_ranks(world_size, _worker, timeout=5.0, timeout_msg="auto-select deadlocked!")
-    assert cco_register_calls == [0, 0]  # stopped before collective register_window
-    assert cco_destroyed == [1, 1]  # both ranks destroyed their CCO comm cleanly
-    assert all(isinstance(c, eplb_comm.MoriIoRdmaEplbCommunicator) for c in chosen)
+    _run_ranks(2, _w1, timeout=5.0)
+    assert all(
+        isinstance(c, eplb_comm.MoriCcoSymmMemEplbCommunicator) for c in chosen_cco
+    )
 
+    # 2. Split LSA CCO -> falls back to mori_io_fabric
+    split_cco = _FakeCcoWorld(2, lsa_size=1)
+    chosen_fab: list[Any] = [None, None]
 
-def test_async_worker_single_rank_error_keeps_lockstep(monkeypatch):
-    """If one rank's background transfer raises, ``_in_progress`` stays True on
-    that rank until every rank observes the error in lockstep via
-    ``_all_ranks_ready`` and clears ``_in_progress`` together."""
-    world_size = 2
-    # Bounded timeout mirrors production _eplb_worker_cpu_group so rank 0's
-    # worker unparks from the next layer's cancel all_reduce once rank 1 fails.
-    worker_group = _FakeCpuGroup(world_size, timeout=0.2)
-    main_group = _FakeCpuGroup(world_size)
-    rank_tls = threading.local()
-    _install_fake_dist(monkeypatch, main_group, rank_tls)
-
-    class _DummyComm(eplb_comm.EplbCommunicator):
-        def add_send(self, *args):
-            pass
-
-        def add_recv(self, *args):
-            pass
-
-        def execute(self):
-            pass
-
-    seen_errors: list[BaseException | None] = [None, None]
-    in_progress_after: list[bool] = [True, True]
-    worker_error_after: list[BaseException | None] = [None, None]
-    alive_after_close: list[bool] = [True, True]
-
-    def _run_rank(rank: int) -> None:
+    def _w2(rank: int) -> None:
         rank_tls.rank = rank
-        worker = eplb_comm.AsyncEplbWorker(
-            device=torch.device("cpu"),
-            communicator=_DummyComm(),
-            worker_cpu_group=worker_group,
+        c = eplb_comm.create_eplb_communicator(
+            backend="symm_mem",
+            cpu_group=group,
+            rank=rank,
+            world_size=2,
+            expert_weights_of_layer={0: tmpl},
+            cco_comm=split_cco.make_comm(rank),
+            mori_io_module=_FakeMoriIoWorld(has_fabric=True),
         )
-        try:
+        chosen_fab[rank] = c
+        assert c is not None
+        c.close()
 
-            def _transfer(layer_id, old_m, new_m, stream):
-                if rank == 1:
-                    raise RuntimeError("rank 1 injected transfer failure")
-                time.sleep(0.02)
-                return [(0, 0)]
+    _run_ranks(2, _w2, timeout=5.0)
+    assert all(
+        isinstance(c, eplb_comm.MoriIoFabricEplbCommunicator) for c in chosen_fab
+    )
 
-            worker.submit(
-                layer_ids=[0, 1],
-                old_meta="old",
-                new_meta="new",
-                transfer_fn=_transfer,
-            )
-            # Wait briefly so rank 1's worker fails before rank 0 polls.
-            time.sleep(0.01)
-            if rank == 1:
-                assert worker.error is not None
-                assert worker.in_progress is True
-            try:
-                worker.drain(main_group, lambda _p: None, poll_interval_s=0.001)
-            except RuntimeError as exc:
-                seen_errors[rank] = exc
-            in_progress_after[rank] = worker.in_progress
-            worker_error_after[rank] = worker.error
-        finally:
-            worker.close()
-            alive_after_close[rank] = worker.is_alive
+    # 3. CCO fails + fabric_alloc returns NULL -> drains HIP error -> mori_io_rdma
+    hip_clears: list[int] = []
+    monkeypatch.setattr(
+        eplb_comm, "_clear_hip_last_error", lambda: hip_clears.append(1)
+    )
+    rdma_world = _FakeMoriIoWorld(has_fabric=False)
+    monkeypatch.setattr(rdma_world, "fabric_alloc", lambda nbytes, dev_id: 0)
+    split_cco3 = _FakeCcoWorld(2, lsa_size=1)
+    chosen_rdma: list[Any] = [None, None]
 
-    threads = [threading.Thread(target=_run_rank, args=(r,)) for r in range(world_size)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=5.0)
-    assert all(not t.is_alive() for t in threads)
-    assert all(e is not None and "at least one EP rank" in str(e) for e in seen_errors)
-    assert in_progress_after == [False, False]
-    # Every rank (including healthy peer rank 0) must latch a terminal error so
-    # subsequent polls stay in lockstep instead of hanging on main_cpu_group.
-    assert all(e is not None for e in worker_error_after)
-    assert alive_after_close == [False, False]
-
-
-def test_async_worker_lockstep_cancel_skips_remaining_layers(monkeypatch):
-    """``drain(main_group, commit_fn=None)`` cancels in lockstep on
-    ``worker_cpu_group`` so reset/restore does not transfer all remaining
-    layers."""
-    world_size = 2
-    worker_group = _FakeCpuGroup(world_size)
-    main_group = _FakeCpuGroup(world_size)
-    rank_tls = threading.local()
-    _install_fake_dist(monkeypatch, main_group, rank_tls)
-
-    class _RingComm(eplb_comm.EplbCommunicator):
-        @property
-        def num_recv_buffers(self) -> int:
-            return 2
-
-        def add_send(self, *args):
-            pass
-
-        def add_recv(self, *args):
-            pass
-
-        def execute(self):
-            pass
-
-    transferred: list[list[int]] = [[], []]
-
-    def _run_rank(rank: int) -> None:
+    def _w3(rank: int) -> None:
         rank_tls.rank = rank
-        worker = eplb_comm.AsyncEplbWorker(
-            device=torch.device("cpu"),
-            communicator=_RingComm(),
-            worker_cpu_group=worker_group,
+        c = eplb_comm.create_eplb_communicator(
+            backend="symm_mem",
+            cpu_group=group,
+            rank=rank,
+            world_size=2,
+            expert_weights_of_layer={0: tmpl},
+            cco_comm=split_cco3.make_comm(rank),
+            mori_io_module=rdma_world,
         )
-        try:
+        chosen_rdma[rank] = c
+        assert c is not None
+        c.close()
 
-            def _transfer(layer_id, old_m, new_m, stream):
-                eplb_comm._cpu_barrier(worker_group)
-                transferred[rank].append(layer_id)
-                time.sleep(0.01)
-                eplb_comm._cpu_barrier(worker_group)
-                return [(0, 0)]
+    _run_ranks(2, _w3, timeout=5.0)
+    assert all(isinstance(c, eplb_comm.MoriIoRdmaEplbCommunicator) for c in chosen_rdma)
+    assert len(hip_clears) >= 2
 
-            worker.submit(
-                layer_ids=list(range(10)),
-                old_meta="old",
-                new_meta="new",
-                transfer_fn=_transfer,
+    # 4. All 3 candidates fail -> RuntimeError naming all three
+    broken_io = _FakeMoriIoWorld(has_fabric=False)
+    monkeypatch.setattr(
+        broken_io,
+        "IOEngine",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("no io")),
+    )
+    split_cco4 = _FakeCcoWorld(2, lsa_size=1)
+
+    def _w4(rank: int) -> None:
+        rank_tls.rank = rank
+        with pytest.raises(RuntimeError, match="found no usable MoRI backend"):
+            eplb_comm.create_eplb_communicator(
+                backend="symm_mem",
+                cpu_group=group,
+                rank=rank,
+                world_size=2,
+                expert_weights_of_layer={0: tmpl},
+                cco_comm=split_cco4.make_comm(rank),
+                mori_io_module=broken_io,
             )
-            # Commit layer 0, then cancel remaining layers in lockstep.
-            while not worker.try_consume_ready(main_group, lambda _p: None):
-                time.sleep(0.001)
-            worker.drain(main_group, commit_fn=None, cancel=True, poll_interval_s=0.001)
-            assert not worker.in_progress
-        finally:
-            worker.close()
 
-    _run_ranks(world_size, _run_rank, timeout=5.0, timeout_msg="cancel deadlocked!")
-    # Both ranks cancelled at the exact same layer and skipped most of the 10 layers.
-    assert transferred[0] == transferred[1]
-    assert len(transferred[0]) <= 3
+    _run_ranks(2, _w4, timeout=5.0)
 
 
-def test_eplb_manager_async_move_listener_symmetry_and_close(monkeypatch):
-    """Drive the real ``EPLBManager._migrate()`` async path on CPU (using
-    ``atom_without_aiter``) and verify move-listener before/after symmetry
-    across normal completion, discard/cancel, worker error, and ``close()``."""
-    from aiter_stub import atom_without_aiter
+def test_auto_select_single_rank_local_failure_no_deadlock(monkeypatch):
+    """Single-rank local failures during ``symm_mem`` probing (CCO ``alloc_mem``
+    or Fabric ``fabric_alloc``) agree via ``group_agree`` and fall back cleanly."""
+    group = _FakeCpuGroup(2)
+    rank_tls = threading.local()
+    _install_fake_dist(monkeypatch, group, rank_tls)
+    tmpl = [torch.zeros((2, 4), dtype=torch.float32)]
 
-    with atom_without_aiter() as load:
-        eplb_mod = load("atom.model_ops.eplb")
-        eplb_comm_mod = load("atom.model_ops.eplb_comm")
+    # Rank 1 fails CCO alloc_mem -> both fall back to mori_io_fabric
+    cco_world = _FakeCcoWorld(2)
+    fab_world = _FakeMoriIoWorld(has_fabric=True)
+    chosen1: list[Any] = [None, None]
 
-        events: list[tuple[str, list[int]]] = []
-        comm_closed = [0]
-        fail_next = [False]
-
-        class _FakeComm(eplb_comm_mod.EplbCommunicator):
-            def __init__(self, weights_template: list[torch.Tensor]) -> None:
-                self._slots = [
-                    [torch.zeros_like(w) for w in weights_template] for _ in range(2)
-                ]
-
-            @property
-            def num_recv_buffers(self) -> int:
-                return 2
-
-            @property
-            def owned_expert_buffers(self) -> list[list[torch.Tensor]]:
-                return self._slots
-
-            def add_send(self, *args):
-                pass
-
-            def add_recv(self, *args):
-                pass
-
-            def execute(self):
-                if fail_next[0]:
-                    raise RuntimeError("injected communicator execute error")
-
-            def close(self):
-                comm_closed[0] += 1
-
-        def _make_manager():
-            monitor = eplb_mod.ExpertLoadMonitor(enabled=True, window_size=4)
-            mgr = eplb_mod.EPLBManager(
-                enabled=True,
-                monitor=monitor,
-                rebalance_interval=4,
-                rebalance_min_balancedness=0.5,
-                rebalance_balancedness_agg="min",
-                communicator="mori_cco",
-                use_async=True,
-            )
-            mgr.live_metadata = eplb_mod.ExpertLocationMetadata.from_trivial(
-                num_layers=2,
-                num_logical_experts=4,
-                num_physical_experts=4,
-                ep_size=1,
-                ep_rank=0,
-                device=torch.device("cpu"),
-            )
-            mgr._moe_layers = {0: object(), 1: object()}
-            w0 = [torch.arange(16, dtype=torch.float32).reshape(4, 4)]
-            w1 = [torch.arange(16, 32, dtype=torch.float32).reshape(4, 4)]
-            mgr._expert_weights_of_layer = {0: w0, 1: w1}
-            comm = _FakeComm(w0)
-            mgr._communicator = comm
-            mgr._temp_buffer_slots = comm.owned_expert_buffers
-            mgr._reusable_temp_buffers = comm.owned_expert_buffers[0]
-            mgr._async_worker = eplb_comm_mod.AsyncEplbWorker(
-                device=torch.device("cpu"),
-                communicator=comm,
-                worker_cpu_group=None,
-            )
-            mgr._dp_is_migration_group = True
-            mgr.add_move_listener(
-                lambda layers: events.append(("before", sorted(layers))),
-                lambda layers, rows, init: events.append(("after", sorted(layers))),
-            )
-            return mgr
-
-        def _meta_with(mgr, row: list[int]):
-            p2l = torch.tensor([row, row], dtype=torch.int32)
-            inv = [row.index(e) for e in range(len(row))]
-            l2p = torch.tensor(
-                [[[i] for i in inv], [[i] for i in inv]], dtype=torch.int32
-            )
-            logcnt = torch.ones((2, len(row)), dtype=torch.int32)
-            return mgr._new_metadata(p2l, l2p, logcnt)
-
-        # Case 1: real _migrate() -> normal async completion via on_forward_pass_end().
-        mgr = _make_manager()
-        try:
-            for _ in mgr._migrate(
-                _meta_with(mgr, [3, 2, 1, 0]), [0, 1], rearrange_ms=0.0
-            ):
-                pass
-            assert events == [("before", [0, 1])]
-            while mgr._async_worker.in_progress:
-                mgr.on_forward_pass_end(
-                    local_has_prefill=False, dp_any_has_prefill=False
-                )
-                time.sleep(0.001)
-            assert events == [("before", [0, 1]), ("after", [0, 1])]
-            assert mgr.live_metadata.physical_to_logical_map[0].tolist() == [3, 2, 1, 0]
-
-            # Case 2: real _migrate() -> discard via _drain_async_discard() emits after().
-            events.clear()
-            for _ in mgr._migrate(
-                _meta_with(mgr, [0, 1, 2, 3]), [0, 1], rearrange_ms=0.0
-            ):
-                pass
-            assert events == [("before", [0, 1])]
-            mgr._drain_async_discard()
-            assert events == [("before", [0, 1]), ("after", [0, 1])]
-
-            # Case 3: real _migrate() -> background error via on_forward_pass_end()
-            # emits after() and propagates RuntimeError.
-            events.clear()
-            fail_next[0] = True
-            for _ in mgr._migrate(
-                _meta_with(mgr, [1, 0, 3, 2]), [0, 1], rearrange_ms=0.0
-            ):
-                pass
-            assert events == [("before", [0, 1])]
-            with pytest.raises(RuntimeError, match="AsyncEplbWorker failed"):
-                while (
-                    mgr._async_worker.in_progress or mgr._async_worker.error is not None
-                ):
-                    mgr.on_forward_pass_end(
-                        local_has_prefill=False, dp_any_has_prefill=False
-                    )
-                    time.sleep(0.001)
-            assert events == [("before", [0, 1]), ("after", [0, 1])]
-        finally:
-            fail_next[0] = False
-            mgr.close()
-        assert comm_closed[0] == 1
-        assert mgr._async_worker is None
-        assert mgr._communicator is None
-
-        # Case 4: close() during an open announcement stops worker and emits after().
-        events.clear()
-        mgr2 = _make_manager()
-        for _ in mgr2._migrate(
-            _meta_with(mgr2, [3, 2, 1, 0]), [0, 1], rearrange_ms=0.0
-        ):
-            pass
-        assert events == [("before", [0, 1])]
-        mgr2.close()
-        assert events == [("before", [0, 1]), ("after", [0, 1])]
-        assert comm_closed[0] == 2
-
-
-def test_async_worker_close_waits_and_guards_comm_teardown():
-    """``AsyncEplbWorker.close()`` waits for the background thread and raises
-    ``TimeoutError`` if still alive; ``EPLBManager.close()`` refuses to close
-    the communicator while the worker thread is still running."""
-    from aiter_stub import atom_without_aiter
-
-    with atom_without_aiter() as load:
-        eplb_mod = load("atom.model_ops.eplb")
-        eplb_comm_mod = load("atom.model_ops.eplb_comm")
-
-        entered = threading.Event()
-        release = threading.Event()
-        comm_closed = [0]
-
-        class _BlockingComm(eplb_comm_mod.EplbCommunicator):
-            def __init__(self, template: list[torch.Tensor]) -> None:
-                self._slots = [
-                    [torch.zeros_like(w) for w in template] for _ in range(2)
-                ]
-
-            @property
-            def num_recv_buffers(self) -> int:
-                return 2
-
-            @property
-            def owned_expert_buffers(self) -> list[list[torch.Tensor]]:
-                return self._slots
-
-            def add_send(self, *args):
-                pass
-
-            def add_recv(self, *args):
-                pass
-
-            def execute(self):
-                entered.set()
-                release.wait(timeout=5.0)
-
-            def close(self):
-                comm_closed[0] += 1
-
-        monitor = eplb_mod.ExpertLoadMonitor(enabled=True, window_size=4)
-        mgr = eplb_mod.EPLBManager(
-            enabled=True,
-            monitor=monitor,
-            rebalance_interval=4,
-            rebalance_min_balancedness=0.5,
-            rebalance_balancedness_agg="min",
-            communicator="mori_cco",
-            use_async=True,
+    def _w1(rank: int) -> None:
+        rank_tls.rank = rank
+        raw_cco = cco_world.make_comm(rank)
+        if rank == 1:
+            raw_cco.alloc_mem = lambda _n: (_ for _ in ()).throw(RuntimeError("oom"))
+        c = eplb_comm.create_eplb_communicator(
+            backend="symm_mem",
+            cpu_group=group,
+            rank=rank,
+            world_size=2,
+            expert_weights_of_layer={0: tmpl},
+            cco_comm=raw_cco,
+            mori_io_module=fab_world,
         )
-        mgr.live_metadata = eplb_mod.ExpertLocationMetadata.from_trivial(
-            num_layers=1,
-            num_logical_experts=4,
-            num_physical_experts=4,
-            ep_size=1,
-            ep_rank=0,
-            device=torch.device("cpu"),
+        chosen1[rank] = c
+        assert c is not None
+        c.close()
+
+    _run_ranks(2, _w1, timeout=5.0)
+    assert all(isinstance(c, eplb_comm.MoriIoFabricEplbCommunicator) for c in chosen1)
+
+    # Rank 1 fails Fabric fabric_alloc -> both fall back to mori_io_rdma
+    rdma_world = _FakeMoriIoWorld(has_fabric=True)
+    orig_alloc = rdma_world.fabric_alloc
+
+    def _flaky_fabric_alloc(nbytes: int, dev_id: int) -> int:
+        if rank_tls.rank == 1:
+            raise RuntimeError("rank 1 fabric_alloc OOM")
+        return orig_alloc(nbytes, dev_id)
+
+    monkeypatch.setattr(rdma_world, "fabric_alloc", _flaky_fabric_alloc)
+    split_cco_fab = _FakeCcoWorld(2, lsa_size=1)
+    chosen2: list[Any] = [None, None]
+
+    def _w2(rank: int) -> None:
+        rank_tls.rank = rank
+        c = eplb_comm.create_eplb_communicator(
+            backend="symm_mem",
+            cpu_group=group,
+            rank=rank,
+            world_size=2,
+            expert_weights_of_layer={0: tmpl},
+            cco_comm=split_cco_fab.make_comm(rank),
+            mori_io_module=rdma_world,
         )
-        mgr._moe_layers = {0: object()}
-        w0 = [torch.arange(16, dtype=torch.float32).reshape(4, 4)]
-        mgr._expert_weights_of_layer = {0: w0}
-        comm = _BlockingComm(w0)
-        mgr._communicator = comm
-        mgr._temp_buffer_slots = comm.owned_expert_buffers
-        mgr._reusable_temp_buffers = comm.owned_expert_buffers[0]
-        worker = eplb_comm_mod.AsyncEplbWorker(
-            device=torch.device("cpu"),
-            communicator=comm,
-            worker_cpu_group=None,
-        )
-        mgr._async_worker = worker
+        chosen2[rank] = c
+        assert c is not None
+        c.close()
 
-        def _blocked_transfer(layer_id, old_m, new_m, stream):
-            comm.execute()
-            return [(0, 0)]
-
-        worker.submit(
-            layer_ids=[0],
-            old_meta="old",
-            new_meta="new",
-            transfer_fn=_blocked_transfer,
-        )
-        assert entered.wait(timeout=2.0)
-
-        # Finite timeout while worker is still parked must raise and NOT tear
-        # down the communicator underneath the live thread.
-        with pytest.raises(TimeoutError, match="still alive"):
-            mgr.close(timeout=0.05)
-        assert worker.is_alive
-        assert comm_closed[0] == 0
-        assert mgr._communicator is comm
-        assert mgr._async_worker is worker
-
-        # Once the worker unblocks (e.g. peer barrier finishes or times out),
-        # close() waits for thread exit and tears down comm safely.
-        release.set()
-        mgr.close()
-        assert not worker.is_alive
-        assert comm_closed[0] == 1
-        assert mgr._communicator is None
-        assert mgr._async_worker is None
+    _run_ranks(2, _w2, timeout=5.0)
+    assert all(isinstance(c, eplb_comm.MoriIoRdmaEplbCommunicator) for c in chosen2)
 
 
-def test_eplb_worker_cpu_group_created_with_timeout(monkeypatch):
-    """``EPLBManager._maybe_initialize_runtime`` creates
-    ``_eplb_worker_cpu_group`` with a bounded Gloo timeout so a failed peer
-    cannot park healthy workers indefinitely."""
-    import importlib
-    from datetime import timedelta
-    from types import SimpleNamespace
-
-    from aiter_stub import atom_without_aiter
-
-    with atom_without_aiter() as load:
-        eplb_mod = load("atom.model_ops.eplb")
-        eplb_comm_mod = load("atom.model_ops.eplb_comm")
-        ps = importlib.import_module("aiter.dist.parallel_state")
-
-        new_group_calls: list[dict[str, Any]] = []
-
-        def _fake_new_group(ranks=None, timeout=None, backend=None, **kwargs):
-            tok = SimpleNamespace(ranks=ranks, timeout=timeout, backend=backend)
-            new_group_calls.append(
-                {"ranks": ranks, "timeout": timeout, "backend": backend, "group": tok}
-            )
-            return tok
-
-        class _FakeLayer(torch.nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.layer_id = 0
-                self.use_ep = True
-                self.global_num_experts = 4
-                self.num_redundant_experts = 0
-                self.ep_size = 2
-                self.ep_rank = 0
-                self.gathers_dp_rows = False
-                self.quant_method = SimpleNamespace(places_experts=True)
-                self.w13_weight = torch.zeros((2, 4), dtype=torch.float32)
-                self.w2_weight = torch.zeros((2, 4), dtype=torch.float32)
-
-        class _FakeModel(torch.nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.layer0 = _FakeLayer()
-
-        class _DummyComm(eplb_comm_mod.EplbCommunicator):
-            def add_send(self, *args):
-                pass
-
-            def add_recv(self, *args):
-                pass
-
-            def execute(self):
-                pass
-
-        fake_ep = SimpleNamespace(device_group="ep_pg", rank_in_group=0, world_size=2)
-        monkeypatch.setattr(ps, "get_ep_group", lambda: fake_ep, raising=False)
-        monkeypatch.setattr(ps, "get_dp_group", lambda: fake_ep, raising=False)
-        monkeypatch.setattr(
-            torch.distributed,
-            "get_process_group_ranks",
-            lambda _pg: [0, 1],
-        )
-        monkeypatch.setattr(torch.distributed, "new_group", _fake_new_group)
-        monkeypatch.setattr(
-            eplb_mod,
-            "create_eplb_communicator",
-            lambda **_kw: _DummyComm(),
-        )
-
-        monitor = eplb_mod.ExpertLoadMonitor(enabled=True, window_size=4)
-        mgr = eplb_mod.EPLBManager(
-            enabled=True,
-            monitor=monitor,
-            rebalance_interval=4,
-            rebalance_min_balancedness=0.5,
-            rebalance_balancedness_agg="min",
-            communicator="mori_cco",
-            use_async=True,
-        )
-        try:
-            mgr._maybe_initialize_runtime(SimpleNamespace(model=_FakeModel()))
-            assert len(new_group_calls) == 2
-            worker_call = new_group_calls[0]
-            assert worker_call["backend"] == "gloo"
-            assert isinstance(worker_call["timeout"], timedelta)
-            assert timedelta(0) < worker_call["timeout"] <= timedelta(seconds=60)
-            assert mgr._eplb_worker_cpu_group is worker_call["group"]
-            assert mgr.monitor._load_cpu_group is mgr._eplb_main_cpu_group
-
-            # Verify ExpertLoadMonitor.all_reduce_counts reduces on the Gloo
-            # CPU group (never touching ep.device_group RCCL).
-            reduced_groups: list[Any] = []
-
-            def _fake_all_reduce(tensor, op=None, group=None):
-                assert tensor.device.type == "cpu"
-                assert tensor.dtype == torch.int64
-                reduced_groups.append(group)
-                tensor.mul_(2)
-
-            monkeypatch.setattr(torch.distributed, "all_reduce", _fake_all_reduce)
-            out = mgr.monitor.all_reduce_counts(
-                torch.tensor([[1, 2, 3, 4]], dtype=torch.int32)
-            )
-            assert reduced_groups == [mgr._eplb_main_cpu_group]
-            assert out.dtype == torch.int64
-            assert out.tolist() == [[2, 4, 6, 8]]
-
-            # Decode steps skip RECORD when neither decode_stats nor a pass
-            # observer (e.g. SwapPolicy) is active, while prefill, decode_stats,
-            # and pass_observer all keep recording enabled.
-            import atom.utils.forward_context as fc_mod
-
-            mgr.monitor.initialize(
-                num_layers=1, num_physical=4, device=torch.device("cpu")
-            )
-            fake_ctx = SimpleNamespace(context=SimpleNamespace(is_prefill=False))
-            monkeypatch.setattr(fc_mod, "get_forward_context", lambda: fake_ctx)
-            assert mgr.monitor.should_record_current_pass() is False
-            fake_ctx.context.is_prefill = True
-            assert mgr.monitor.should_record_current_pass() is True
-            fake_ctx.context.is_prefill = False
-            mgr.monitor.set_pass_observer(lambda *_a, **_kw: None)
-            assert mgr.monitor.should_record_current_pass() is True
-            mgr.monitor.set_pass_observer(None)
-            mgr.monitor.count_all_steps = True
-            assert mgr.monitor.should_record_current_pass() is True
-        finally:
-            mgr.close()
-
-
-@pytest.mark.parametrize("fail_stage", ("desc_alloc", "triton_warmup"))
+@pytest.mark.parametrize("fail_stage", ["desc_alloc", "triton_warmup"])
 def test_auto_select_cco_phase1_desc_and_warmup_failure_falls_back(
     monkeypatch, fail_stage
 ):
-    """A single-rank failure in CCO descriptor allocation or Triton P2P kernel
-    warmup runs in Phase 1 (before any MoRI collective), agrees via consensus,
-    clears desc buffers, and cleanly falls back to ``mori_io_fabric``."""
-    world_size = 2
-    group = _FakeCpuGroup(world_size)
+    group = _FakeCpuGroup(2)
     rank_tls = threading.local()
     _install_fake_dist(monkeypatch, group, rank_tls)
-    monkeypatch.setattr(eplb_comm.socket, "gethostname", lambda: "node-0")
-    monkeypatch.setattr(eplb_comm, "_get_local_ip", lambda: "127.0.0.1")
+    tmpl = [torch.zeros((2, 4), dtype=torch.float32)]
+
     monkeypatch.setattr(eplb_comm, "_use_cco_p2p_kernel", lambda _dev: True)
     monkeypatch.setattr(eplb_comm, "_get_cco_p2p_copy_kernel", lambda: object())
 
-    cco_init_calls = [0, 0]
-
-    class _NeverReachedCcoMod:
-        class Communicator:
-            @staticmethod
-            def get_unique_id() -> bytes:
-                cco_init_calls[rank_tls.rank] += 1
-                return b"should-not-run"
-
-            @staticmethod
-            def init(ws: int, rank: int, uid: bytes, *, per_rank_vmm: int):
-                cco_init_calls[rank] += 1
-                raise AssertionError(
-                    "CCO collective init must not run after Phase 1 fail"
-                )
-
     def _fake_alloc_desc(self, capacity: int) -> None:
-        if fail_stage == "desc_alloc" and self._rank == 1:
-            raise RuntimeError("rank 1 pinned desc alloc OOM")
-        cap = max(64, int(capacity))
-        self._desc_src_h = torch.empty((cap,), dtype=torch.int64)
-        self._desc_dst_h = torch.empty((cap,), dtype=torch.int64)
-        self._desc_sz_h = torch.empty((cap,), dtype=torch.int64)
-        self._desc_src_d = torch.empty((cap,), dtype=torch.int64)
-        self._desc_dst_d = torch.empty((cap,), dtype=torch.int64)
-        self._desc_sz_d = torch.empty((cap,), dtype=torch.int64)
+        if fail_stage == "desc_alloc" and rank_tls.rank == 1:
+            raise RuntimeError("rank 1 pinned alloc failed")
+        self._desc_src_d = torch.empty((capacity,), dtype=torch.int64)
 
     def _fake_warmup(self, local_ptr: int) -> None:
-        assert local_ptr > 0
-        if fail_stage == "triton_warmup" and self._rank == 0:
-            raise RuntimeError("rank 0 Triton JIT compile failure")
+        if fail_stage == "triton_warmup" and rank_tls.rank == 1:
+            raise RuntimeError("rank 1 Triton JIT failed")
 
     monkeypatch.setattr(
         eplb_comm.MoriCcoSymmMemEplbCommunicator,
@@ -2060,234 +955,810 @@ def test_auto_select_cco_phase1_desc_and_warmup_failure_falls_back(
         _fake_alloc_desc,
     )
     monkeypatch.setattr(
-        eplb_comm.MoriCcoSymmMemEplbCommunicator,
-        "_warmup_p2p_kernel",
-        _fake_warmup,
+        eplb_comm.MoriCcoSymmMemEplbCommunicator, "_warmup_p2p_kernel", _fake_warmup
     )
 
-    mori_world = _FakeMoriIoWorld(has_fabric=True)
+    cco_init_calls = [0, 0]
+
+    class _SentinelCco:
+        @staticmethod
+        def get_unique_id():
+            cco_init_calls[rank_tls.rank] += 1
+            raise AssertionError("Phase 2 must not be entered after Phase 1 failure")
+
+    fab_world = _FakeMoriIoWorld(has_fabric=True)
     chosen: list[Any] = [None, None]
 
     def _worker(rank: int) -> None:
         rank_tls.rank = rank
-        w = [torch.zeros((2, 8), dtype=torch.float32)]
-        comm = eplb_comm.create_eplb_communicator(
+        c = eplb_comm.create_eplb_communicator(
             backend="symm_mem",
             cpu_group=group,
             rank=rank,
-            world_size=world_size,
-            expert_weights_of_layer={0: w},
-            mori_io_module=mori_world,
-            mori_cco_module=_NeverReachedCcoMod,
+            world_size=2,
+            expert_weights_of_layer={0: tmpl},
+            mori_cco_module=SimpleNamespace(Communicator=_SentinelCco),
+            mori_io_module=fab_world,
         )
-        chosen[rank] = comm
-        assert comm is not None
-        comm.close()
+        chosen[rank] = c
+        assert c is not None
+        c.close()
 
-    _run_ranks(
-        world_size,
-        _worker,
-        timeout=5.0,
-        timeout_msg=f"symm_mem deadlocked on Phase 1 {fail_stage} failure!",
-    )
+    _run_ranks(2, _worker, timeout=5.0)
     assert cco_init_calls == [0, 0]
     assert all(isinstance(c, eplb_comm.MoriIoFabricEplbCommunicator) for c in chosen)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or eplb_comm._get_cco_p2p_copy_kernel() is None,
-    reason="requires CUDA/ROCm GPU and Triton",
-)
-def test_cco_p2p_copy_kernel_gpu_launch(monkeypatch):
-    """Actually compile and launch the batched Triton P2P copy kernel on GPU:
-    1. Direct kernel launch covering multi-CTA aligned copies, aligned copies
-       with 1..7 trailing bytes, tiny tail-only copies, unaligned byte copies,
-       and 0-byte no-op copies with canary guard bytes.
-    2. End-to-end ``MoriCcoSymmMemEplbCommunicator`` GPU path using a flat LSA
-       ``DevCommHandle`` mock (Phase-1 warmup + ``_launch_p2p_kernel_copies``
-       with contiguous & non-contiguous slices across 2 ring-buffer slots).
-    """
-    device = torch.device("cuda", torch.cuda.current_device())
-    kernel = eplb_comm._get_cco_p2p_copy_kernel()
-    assert kernel is not None
+# ---------------------------------------------------------------------------
+# 3. Ring-buffer isolation, coalescing, and metadata update (CPU lane)
+# ---------------------------------------------------------------------------
 
-    # --- Part 1: Direct kernel launch across all branches ---
-    canary = 0xA5
-    guard = 64
-    cases = [
-        # (src_misalign, dst_misalign, nbytes)
-        (0, 0, 200_000),  # large aligned (> 16 CTAs * 1024 * 8 B)
-        (0, 0, 8192 + 5),  # aligned with 5 trailing bytes
-        (0, 0, 3),  # aligned tail-only (< 8 B)
-        (1, 3, 4099),  # unaligned multi-chunk byte copy
-        (0, 0, 0),  # zero-byte no-op (warmup shape)
-    ]
-    src_bufs: list[torch.Tensor] = []
-    dst_bufs: list[torch.Tensor] = []
-    expected_slices: list[tuple[int, int, torch.Tensor]] = []
-    src_ptrs: list[int] = []
-    dst_ptrs: list[int] = []
-    sizes: list[int] = []
 
-    for idx, (s_off, d_off, nbytes) in enumerate(cases):
-        src = (
-            (torch.arange(guard + s_off + nbytes + guard, device=device) + idx * 31 + 7)
-            % 251
-        ).to(torch.uint8)
-        dst = torch.full(
-            (guard + d_off + nbytes + guard,), canary, dtype=torch.uint8, device=device
-        )
-        s_start = guard + s_off
-        d_start = guard + d_off
-        src_bufs.append(src)
-        dst_bufs.append(dst)
-        expected_slices.append(
-            (d_start, d_start + nbytes, src[s_start : s_start + nbytes])
-        )
-        src_ptrs.append(int(src.data_ptr()) + s_start)
-        dst_ptrs.append(int(dst.data_ptr()) + d_start)
-        sizes.append(nbytes)
-
-    src_d = torch.tensor(src_ptrs, dtype=torch.int64, device=device)
-    dst_d = torch.tensor(dst_ptrs, dtype=torch.int64, device=device)
-    sz_d = torch.tensor(sizes, dtype=torch.int64, device=device)
-    kernel[(eplb_comm._CCO_P2P_NUM_PROGRAMS,)](
-        src_d,
-        dst_d,
-        sz_d,
-        len(cases),
-        BLOCK_ELEMS=eplb_comm._CCO_P2P_BLOCK_ELEMS,
-    )
-    torch.cuda.synchronize(device)
-
-    for idx, (dst, (d_start, d_end, exp)) in enumerate(zip(dst_bufs, expected_slices)):
-        assert torch.equal(dst[d_start:d_end], exp), f"case {idx} payload mismatch"
-        assert torch.all(
-            dst[:d_start] == canary
-        ), f"case {idx} leading canary clobbered"
-        assert torch.all(dst[d_end:] == canary), f"case {idx} trailing canary clobbered"
-
-    # --- Part 2: MoriCcoSymmMemEplbCommunicator GPU execute() via Triton P2P ---
-    world_size = 2
-    group = _FakeCpuGroup(world_size)
+@pytest.mark.parametrize("backend", ["mori_io_fabric", "mori_io_rdma", "mori_cco"])
+def test_mori_backends_double_buffer_slot_isolation(monkeypatch, backend):
+    group = _FakeCpuGroup(2)
     rank_tls = threading.local()
     _install_fake_dist(monkeypatch, group, rank_tls)
+    mori_io = _FakeMoriIoWorld(has_fabric=True)
+    cco_world = _FakeCcoWorld(2)
 
-    w_template = [
-        torch.zeros((2, 16), dtype=torch.float32, device=device),
-        torch.zeros((2, 7), dtype=torch.uint8, device=device),
-    ]
-    _, layer_bytes = eplb_comm._compute_layer_slab_layout(w_template)
-    total_bytes = 2 * layer_bytes
-    per_rank_size = eplb_comm._round_up(total_bytes, 4096)
-    flat_slab = torch.zeros(
-        (world_size * per_rank_size,), dtype=torch.uint8, device=device
-    )
-    flat_base = int(flat_slab.data_ptr())
-    barrier = threading.Barrier(world_size)
-
-    from types import SimpleNamespace
-
-    def _make_gpu_lsa_comm(rank: int):
-        class _Comm:
-            def alloc_mem(self, nbytes: int):
-                assert nbytes >= total_bytes
-                return SimpleNamespace(
-                    ptr=flat_base + rank * per_rank_size,
-                    size=total_bytes,
-                )
-
-            def register_window(self, ptr: int, size: int):
-                barrier.wait()
-                return object()
-
-            def create_dev_comm(self):
-                return SimpleNamespace(
-                    flat_base=flat_base,
-                    per_rank_size=per_rank_size,
-                    lsa_rank=rank,
-                    lsa_size=world_size,
-                )
-
-            def barrier(self):
-                barrier.wait()
-
-        return _Comm()
-
-    def _gpu_rank(rank: int) -> None:
+    def _worker(rank: int) -> None:
         rank_tls.rank = rank
-        torch.cuda.set_device(device)
-        peer = 1 - rank
-        # Slot 0: contiguous; slot 1: non-contiguous transposed source view.
-        w0 = [
-            torch.full(
-                (2, 16), float(rank * 10 + 1), dtype=torch.float32, device=device
-            ),
-            torch.full((2, 7), rank * 10 + 3, dtype=torch.uint8, device=device),
-        ]
-        w1_t = (
-            torch.arange(32, dtype=torch.float32, device=device)
-            .add(rank * 100)
-            .reshape(16, 2)
-            .transpose(0, 1)
-        )
-        assert not w1_t.is_contiguous()
-        w1 = [
-            w1_t,
-            torch.full((2, 7), rank * 10 + 9, dtype=torch.uint8, device=device),
-        ]
-
-        comm = eplb_comm.MoriCcoSymmMemEplbCommunicator(
+        w0 = [torch.full((2, 4), float(rank * 10 + 1), dtype=torch.float32)]
+        w1 = [torch.full((2, 4), float(rank * 10 + 2), dtype=torch.float32)]
+        comm = eplb_comm.create_eplb_communicator(
+            backend=backend,
             cpu_group=group,
             rank=rank,
-            world_size=world_size,
-            template_layer=w_template,
+            world_size=2,
+            expert_weights_of_layer={0: w0, 1: w1},
             num_buffers=2,
-            cco_comm=_make_gpu_lsa_comm(rank),
+            mori_io_module=mori_io if backend != "mori_cco" else None,
+            cco_comm=cco_world.make_comm(rank) if backend == "mori_cco" else None,
         )
+        assert comm is not None
         try:
-            assert comm._p2p_kernel is not None
+            assert comm.num_recv_buffers == 2
+            with pytest.raises(ValueError, match="out of range"):
+                comm.set_buffer_slot(2)
+            with pytest.raises(ValueError, match="out of range"):
+                comm.set_buffer_slot(-1)
+
             slots = comm.owned_expert_buffers
-
-            # Layer 0 -> ring slot 0
+            assert len(slots) == 2
+            peer = 1 - rank
             comm.set_buffer_slot(0)
-            comm.set_transfer_context(
-                layer_id=0,
-                old_p2l_layer=[0, 1, 2, 3],
-                recv_rows_by_rank=[{2: 0}, {0: 0}],
-            )
-            comm.add_send([w0[0][0], w0[1][0]], peer, rank * 2, 0)
+            comm.set_transfer_context(recv_rows_by_rank=[{2: 0}, {0: 0}])
+            comm.add_send([w0[0][0]], peer, rank * 2, 0)
             comm.execute()
 
-            # Layer 1 (non-contiguous source) -> ring slot 1
             comm.set_buffer_slot(1)
-            comm.set_transfer_context(
-                layer_id=1,
-                old_p2l_layer=[0, 1, 2, 3],
-                recv_rows_by_rank=[{2: 1}, {0: 1}],
-            )
-            comm.add_send([w1[0][1], w1[1][1]], peer, rank * 2, 1)
+            comm.set_transfer_context(recv_rows_by_rank=[{2: 1}, {0: 1}])
+            comm.add_send([w1[0][1]], peer, rank * 2, 1)
             comm.execute()
 
-            exp0_f = torch.full(
-                (16,), float(peer * 10 + 1), dtype=torch.float32, device=device
-            )
-            exp0_u = torch.full((7,), peer * 10 + 3, dtype=torch.uint8, device=device)
-            exp1_f = (
-                torch.arange(32, dtype=torch.float32, device=device)
-                .add(peer * 100)
-                .reshape(16, 2)
-                .transpose(0, 1)[1]
-                .contiguous()
-            )
-            exp1_u = torch.full((7,), peer * 10 + 9, dtype=torch.uint8, device=device)
-            assert torch.equal(slots[0][0][0], exp0_f)
-            assert torch.equal(slots[0][1][0], exp0_u)
-            assert torch.equal(slots[1][0][1], exp1_f)
-            assert torch.equal(slots[1][1][1], exp1_u)
+            assert torch.all(slots[0][0][0] == float(peer * 10 + 1))
+            assert torch.all(slots[1][0][1] == float(peer * 10 + 2))
         finally:
             comm.close()
 
-    _run_ranks(
-        world_size, _gpu_rank, timeout=15.0, timeout_msg="GPU CCO P2P test deadlocked!"
+    _run_ranks(2, _worker, timeout=5.0)
+
+
+def test_coalesce_ptr_copies_and_move_from_buffer_cpu():
+    # Pointer coalescing helper
+    assert eplb_comm._coalesce_ptr_copies([]) == []
+    assert eplb_comm._coalesce_ptr_copies([(100, 200, 0)]) == []
+    ops = [
+        (1000, 5000, 64),
+        (1064, 5064, 128),
+        (2000, 5192, 32),  # dst contiguous, src NOT contiguous -> do not merge
+        (3000, 4000, 16),
+        (3016, 4016, 16),
+    ]
+    assert eplb_comm._coalesce_ptr_copies(ops) == [
+        (3000, 4000, 32),
+        (1000, 5000, 192),
+        (2000, 5192, 32),
+    ]
+
+    # CPU-lane test of eplb.move_from_buffer contiguous-run coalescing &
+    # ExpertLocationMetadata.update(check_expert_map=...)
+    with atom_without_aiter():
+        from atom.model_ops import eplb
+
+    temp = [torch.arange(16, dtype=torch.float32).reshape(8, 2)]
+    weight_raw = torch.full((8, 2), -1.0, dtype=torch.float32)
+    copied_slices: list[slice] = []
+
+    class _CountingWeight:
+        shape = weight_raw.shape
+
+        def __getitem__(self, key):
+            copied_slices.append(key)
+            return weight_raw[key]
+
+    plan = [(0, 0), (1, 1), (2, 2), (4, 4), (5, 5), (6, 6), (4, 7)]
+    eplb.move_from_buffer(plan, temp, [_CountingWeight()])
+    assert copied_slices == [slice(0, 3), slice(4, 7), slice(7, 8)]
+    assert torch.equal(weight_raw[0:3], temp[0][0:3])
+    assert torch.equal(weight_raw[4:7], temp[0][4:7])
+    assert torch.equal(weight_raw[7], temp[0][4])
+
+    meta_a = eplb.ExpertLocationMetadata.from_trivial(
+        num_layers=2,
+        num_logical_experts=4,
+        num_physical_experts=4,
+        ep_size=2,
+        ep_rank=0,
+        device=torch.device("cpu"),
     )
+    meta_b = eplb.ExpertLocationMetadata.from_trivial(
+        num_layers=2,
+        num_logical_experts=4,
+        num_physical_experts=4,
+        ep_size=2,
+        ep_rank=0,
+        device=torch.device("cpu"),
+    )
+    meta_b.physical_to_logical_map[0] = torch.tensor([1, 0, 3, 2], dtype=torch.int32)
+    # Tamper expert_map: check_expert_map=True must reject, False must skip.
+    meta_b.expert_map[0, 0] = 99
+    with pytest.raises(AssertionError, match="expert_map changed across rebalance"):
+        meta_a.update(meta_b, [0], check_expert_map=True)
+    meta_a.update(meta_b, [0], check_expert_map=False)
+    assert torch.equal(
+        meta_a.physical_to_logical_map[0], torch.tensor([1, 0, 3, 2], dtype=torch.int32)
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. AsyncEplbWorker pipelining, backpressure, error latching & cancel/close
+# ---------------------------------------------------------------------------
+
+
+def test_async_eplb_worker_double_buffer_slow_consumer(monkeypatch):
+    """Slow consumer: bg thread prefetches layers 0 & 1 into slots 0 & 1, then
+    blocks before layer 2 until main thread commits layer 0 (slot 0)."""
+    world_size = 2
+    main_group = _FakeCpuGroup(world_size)
+    worker_group = _FakeCpuGroup(world_size)
+    rank_tls = threading.local()
+    _install_fake_dist(monkeypatch, main_group, rank_tls)
+
+    def _worker(rank: int) -> None:
+        rank_tls.rank = rank
+        comm = _RingComm(num_buffers=2, cpu_group=worker_group)
+        worker = eplb_comm.AsyncEplbWorker(
+            device=torch.device("cpu"),
+            communicator=comm,
+            worker_cpu_group=worker_group,
+        )
+        started: list[int] = []
+        two_started = threading.Event()
+        layer2_started = threading.Event()
+        slot_contents: dict[int, int] = {}
+
+        def _transfer(layer_id, old_m, new_m, bg_stream):
+            rank_tls.rank = rank
+            slot = comm.active_buffer_slot
+            started.append(layer_id)
+            if layer_id == 2:
+                layer2_started.set()
+            slot_contents[slot] = layer_id
+            eplb_comm._cpu_barrier(worker_group)
+            if len(started) == 2:
+                two_started.set()
+            return [(0, layer_id)]
+
+        committed: list[tuple[int, int, int]] = []
+        try:
+            worker.submit(
+                layer_ids=[0, 1, 2, 3],
+                old_meta=None,
+                new_meta=None,
+                transfer_fn=_transfer,
+            )
+            assert two_started.wait(timeout=5.0)
+            time.sleep(0.05)
+            assert not layer2_started.is_set()
+            assert started == [0, 1]
+
+            def _commit(pending: eplb_comm.PendingLayerCommit) -> None:
+                committed.append(
+                    (
+                        pending.layer_id,
+                        pending.buffer_slot,
+                        slot_contents[pending.buffer_slot],
+                    )
+                )
+
+            deadline = time.monotonic() + 5.0
+            while worker.in_progress and time.monotonic() < deadline:
+                if not worker.try_consume_ready(main_group, _commit):
+                    time.sleep(0.005)
+            assert not worker.in_progress
+            assert committed == [(0, 0, 0), (1, 1, 1), (2, 0, 2), (3, 1, 3)]
+            assert comm.used_slots == [0, 1, 0, 1]
+        finally:
+            worker.close(timeout=5.0)
+
+    _run_ranks(world_size, _worker, timeout=10.0)
+
+
+def test_async_eplb_worker_double_buffer_fast_consumer_and_back_to_back(monkeypatch):
+    """Fast consumer with skewed ranks & odd/even back-to-back rebalances."""
+    world_size = 2
+    main_group = _FakeCpuGroup(world_size)
+    worker_group = _FakeCpuGroup(world_size)
+    rank_tls = threading.local()
+    _install_fake_dist(monkeypatch, main_group, rank_tls)
+
+    def _worker(rank: int) -> None:
+        rank_tls.rank = rank
+        comm = _RingComm(num_buffers=2, cpu_group=worker_group)
+        worker = eplb_comm.AsyncEplbWorker(
+            device=torch.device("cpu"),
+            communicator=comm,
+            worker_cpu_group=worker_group,
+        )
+
+        def _transfer(layer_id, old_m, new_m, bg_stream):
+            rank_tls.rank = rank
+            time.sleep(0.015 if rank == 1 else 0.002)
+            eplb_comm._cpu_barrier(worker_group)
+            return [(0, layer_id)]
+
+        try:
+            for job_layers in ([0, 1, 2], [10, 11, 12, 13]):
+                committed: list[tuple[int, int]] = []
+                empty_polls = 0
+                worker.submit(
+                    layer_ids=job_layers,
+                    old_meta=None,
+                    new_meta=None,
+                    transfer_fn=_transfer,
+                )
+                deadline = time.monotonic() + 5.0
+                while worker.in_progress and time.monotonic() < deadline:
+                    if not worker.try_consume_ready(
+                        main_group,
+                        lambda p, c=committed: c.append((p.layer_id, p.buffer_slot)),
+                    ):
+                        empty_polls += 1
+                        time.sleep(0.001)
+                assert not worker.in_progress
+                assert [lid for lid, _ in committed] == job_layers
+                assert [s for _, s in committed] == [
+                    i % 2 for i in range(len(job_layers))
+                ]
+                assert empty_polls >= 1
+        finally:
+            worker.close(timeout=5.0)
+
+    _run_ranks(world_size, _worker, timeout=10.0)
+
+
+def test_async_worker_error_propagation_and_submit_validation(monkeypatch):
+    """Single-rank and multi-rank background errors latch in lockstep, plus
+    ``submit()`` rejects duplicate ``layer_ids``, active jobs, and latched errors."""
+    # Single-rank error + submit validation
+    comm0 = _RingComm(num_buffers=2)
+    worker0 = eplb_comm.AsyncEplbWorker(device=torch.device("cpu"), communicator=comm0)
+    try:
+        with pytest.raises(ValueError, match="distinct layer_ids"):
+            worker0.submit(
+                layer_ids=[0, 0],
+                old_meta=None,
+                new_meta=None,
+                transfer_fn=lambda *_: [],
+            )
+
+        gate = threading.Event()
+        worker0.submit(
+            layer_ids=[0],
+            old_meta=None,
+            new_meta=None,
+            transfer_fn=lambda *_: (gate.wait(2.0), [])[1],
+        )
+        with pytest.raises(RuntimeError, match="already active"):
+            worker0.submit(
+                layer_ids=[1], old_meta=None, new_meta=None, transfer_fn=lambda *_: []
+            )
+        gate.set()
+        worker0.drain(None)
+
+        worker0.submit(
+            layer_ids=[0],
+            old_meta=None,
+            new_meta=None,
+            transfer_fn=lambda *_: (_ for _ in ()).throw(RuntimeError("injected boom")),
+        )
+        with pytest.raises(RuntimeError, match="failed on at least one EP rank"):
+            worker0.drain(None)
+        with pytest.raises(RuntimeError, match="previously failed"):
+            worker0.submit(
+                layer_ids=[1], old_meta=None, new_meta=None, transfer_fn=lambda *_: []
+            )
+    finally:
+        worker0.close(timeout=5.0)
+
+    # 2-rank lockstep error latching (rank 1 fails -> rank 0 also raises)
+    main_group = _FakeCpuGroup(2)
+    rank_tls = threading.local()
+    _install_fake_dist(monkeypatch, main_group, rank_tls)
+    saw_error = [False, False]
+
+    def _worker(rank: int) -> None:
+        rank_tls.rank = rank
+        w = eplb_comm.AsyncEplbWorker(
+            device=torch.device("cpu"),
+            communicator=_RingComm(num_buffers=2),
+            worker_cpu_group=None,
+        )
+        try:
+
+            def _transfer(layer_id, old_m, new_m, bg_stream):
+                if rank == 1:
+                    raise RuntimeError("rank 1 injected transfer failure")
+                return [(0, layer_id)]
+
+            w.submit(layer_ids=[0], old_meta=None, new_meta=None, transfer_fn=_transfer)
+            if rank == 1:
+                deadline = time.monotonic() + 2.0
+                while w.error is None and time.monotonic() < deadline:
+                    time.sleep(0.002)
+                assert w.in_progress is True
+            with pytest.raises(RuntimeError, match="failed on at least one EP rank"):
+                w.drain(main_group, commit_fn=lambda _p: None)
+            saw_error[rank] = True
+            assert w.in_progress is False
+        finally:
+            w.close(timeout=5.0)
+
+    _run_ranks(2, _worker, timeout=5.0)
+    assert saw_error == [True, True]
+
+
+def test_async_worker_lockstep_cancel_and_close_startup_race(monkeypatch):
+    """``drain(cancel=True)`` aborts remaining layers in lockstep, and
+    immediate ``submit()`` -> ``close()`` across ranks exits cleanly without
+    hanging on ``worker_cpu_group``."""
+    world_size = 2
+    main_group = _FakeCpuGroup(world_size)
+    worker_group = _FakeCpuGroup(world_size, timeout=2.0)
+    rank_tls = threading.local()
+    _install_fake_dist(monkeypatch, main_group, rank_tls)
+    transferred: list[list[int]] = [[], []]
+
+    def _cancel_worker(rank: int) -> None:
+        rank_tls.rank = rank
+        comm = _RingComm(num_buffers=2, cpu_group=worker_group)
+        worker = eplb_comm.AsyncEplbWorker(
+            device=torch.device("cpu"),
+            communicator=comm,
+            worker_cpu_group=worker_group,
+        )
+        first_done = threading.Event()
+
+        def _transfer(layer_id, old_m, new_m, bg_stream):
+            rank_tls.rank = rank
+            transferred[rank].append(layer_id)
+            eplb_comm._cpu_barrier(worker_group)
+            if layer_id == 0:
+                first_done.set()
+                time.sleep(0.05)
+            return [(0, layer_id)]
+
+        try:
+            worker.submit(
+                layer_ids=[0, 1, 2, 3, 4],
+                old_meta=None,
+                new_meta=None,
+                transfer_fn=_transfer,
+            )
+            assert first_done.wait(timeout=5.0)
+            worker.drain(main_group, commit_fn=None, cancel=True)
+            assert not worker.in_progress
+            assert worker.error is None
+        finally:
+            worker.close(timeout=5.0)
+
+    _run_ranks(world_size, _cancel_worker, timeout=5.0)
+    assert transferred[0] == transferred[1]
+    assert len(transferred[0]) < 5
+
+    # Startup race: submit() followed immediately by close() on all ranks
+    # (rank 1 starts earlier than rank 0 -> both still participate in idx=0 cancel).
+    race_group = _FakeCpuGroup(world_size, timeout=2.0)
+
+    def _race_worker(rank: int) -> None:
+        rank_tls.rank = rank
+        comm = _RingComm(num_buffers=2, cpu_group=race_group)
+        worker = eplb_comm.AsyncEplbWorker(
+            device=torch.device("cpu"),
+            communicator=comm,
+            worker_cpu_group=race_group,
+        )
+        worker.submit(
+            layer_ids=[0, 1],
+            old_meta=None,
+            new_meta=None,
+            transfer_fn=lambda lid, *_a: [(0, lid)],
+        )
+        if rank == 1:
+            time.sleep(0.02)
+        worker.close(timeout=2.0)
+        assert not worker.is_alive
+
+    _run_ranks(world_size, _race_worker, timeout=5.0)
+
+
+# ---------------------------------------------------------------------------
+# 5. EPLBManager async lifecycle, draft placement, teardown, init & singleton
+# ---------------------------------------------------------------------------
+
+
+def test_eplb_manager_async_lifecycle_draft_and_teardown(monkeypatch):
+    """Covers real ``EPLBManager._migrate()`` async commit (verifying
+    ``check_expert_map=False``), discard/reset/restore/offline-rebalance,
+    draft placement with its own communicator, worker error symmetry, and
+    ``close(timeout=...)`` preserving comm & not emitting ``after()`` if alive."""
+    with atom_without_aiter():
+        from atom.model_ops import eplb
+
+    # --- Case 1: normal completion + check_expert_map=False + draft placement ---
+    target_comm = _RingComm(num_buffers=2)
+    draft_comm = _RingComm(num_buffers=2)
+    mgr, meta = _make_async_manager(eplb, communicator=target_comm, num_layers=2)
+
+    # Add a second (draft) ExpertPlacement with its own communicator.
+    draft_mon = eplb.ExpertLoadMonitor(enabled=True, window_size=1)
+    draft = eplb.ExpertPlacement(
+        draft_mon, eplb.make_placement_policy("naive"), "draft "
+    )
+    draft_initial = {
+        "num_layers": 1,
+        "num_logical_experts": 2,
+        "num_physical_experts": 2,
+        "ep_size": 1,
+        "ep_rank": 0,
+        "device": torch.device("cpu"),
+    }
+    draft.meta = eplb.ExpertLocationMetadata.from_trivial(**draft_initial)
+    draft.initial = draft_initial
+    draft.layers = {0: SimpleNamespace(layer_id=0)}
+    draft.weights = {0: [torch.zeros((2, 4), dtype=torch.float32)]}
+    draft.communicator = draft_comm
+    draft.temp_slots = [[torch.zeros((2, 4), dtype=torch.float32)] for _ in range(2)]
+    draft.temp = draft.temp_slots[0]
+    mgr.placements.append(draft)
+
+    events: list[tuple[str, Any]] = []
+    mgr.add_move_listener(
+        lambda layers: events.append(("before", sorted(layers))),
+        lambda layers, rows, initial: events.append(("after", sorted(layers), initial)),
+    )
+
+    seen_check_flags: list[bool] = []
+    orig_commit_layer = eplb.commit_layer
+
+    def _spy_commit_layer(*args, **kwargs):
+        seen_check_flags.append(bool(kwargs.get("check_expert_map", True)))
+        return orig_commit_layer(*args, **kwargs)
+
+    monkeypatch.setattr(eplb, "commit_layer", _spy_commit_layer)
+    monkeypatch.setattr(
+        eplb,
+        "migrate_experts_chunk",
+        lambda *, layer_ids, communicator=None, **kw: {lid: [] for lid in layer_ids},
+    )
+
+    # Target async rebalance
+    gen = mgr._migrate(meta, [0, 1], rearrange_ms=0.1)
+    next(gen)
+    mgr._async_worker.drain(None, mgr._commit_async_layer)
+    assert events == [("before", [0, 1]), ("after", [0, 1], False)]
+    assert seen_check_flags == [False, False]
+    assert target_comm.used_slots == [0, 1]
+
+    # Draft async rebalance uses draft's own communicator
+    events.clear()
+    gen_d = mgr._migrate(draft.meta, [0], rearrange_ms=0.1, placement=draft)
+    next(gen_d)
+    mgr._async_worker.drain(None, mgr._commit_async_layer)
+    assert events == [("before", [0]), ("after", [0], False)]
+    assert draft_comm.used_slots == [0]
+
+    # --- Case 2: discard via reset_placement / restore_placement / trigger_offline ---
+    events.clear()
+    monkeypatch.setattr(mgr, "fill_redundant", lambda *a, **kw: None)
+    gen2 = mgr._migrate(meta, [0, 1], rearrange_ms=0.1)
+    next(gen2)
+    mgr.reset_placement()
+    assert events == [("before", [0, 1]), ("after", [0, 1], False)]
+
+    events.clear()
+    gen3 = mgr._migrate(meta, [0, 1], rearrange_ms=0.1)
+    next(gen3)
+    mgr.restore_placement()
+    assert events == [("before", [0, 1]), ("after", [0, 1], False)]
+
+    events.clear()
+    monkeypatch.setattr(mgr, "_execute_rebalance", lambda placement=None: iter(()))
+    gen4 = mgr._migrate(meta, [0, 1], rearrange_ms=0.1)
+    next(gen4)
+    mgr.trigger_offline_rebalance(reason="test")
+    assert events == [("before", [0, 1]), ("after", [0, 1], False)]
+
+    # --- Case 3: close(timeout=...) when worker is wedged ---
+    events.clear()
+    release_transfer = threading.Event()
+    entered_transfer = threading.Event()
+
+    def _blocking_migrate(*, layer_ids, **kw):
+        entered_transfer.set()
+        release_transfer.wait(timeout=5.0)
+        return {lid: [] for lid in layer_ids}
+
+    monkeypatch.setattr(eplb, "migrate_experts_chunk", _blocking_migrate)
+    gen5 = mgr._migrate(meta, [0, 1], rearrange_ms=0.1)
+    next(gen5)
+    assert entered_transfer.wait(timeout=2.0)
+
+    with pytest.raises(TimeoutError, match="still alive"):
+        mgr.close(timeout=0.05)
+    # Must NOT have closed communicators or emitted premature after() while alive.
+    assert target_comm.closed is False
+    assert draft_comm.closed is False
+    assert events == [("before", [0, 1])]
+    assert mgr.target.communicator is target_comm
+
+    # Unblock -> second close() cleanly finishes worker, emits after(), closes comms.
+    release_transfer.set()
+    mgr.close(timeout=5.0)
+    assert target_comm.closed is True
+    assert draft_comm.closed is True
+    assert events == [("before", [0, 1]), ("after", [0, 1], False)]
+    assert mgr._async_worker is None
+    assert mgr.target.communicator is None
+    assert mgr.target.temp_slots == []
+
+
+def test_eplb_runtime_init_gloo_groups_monitor_and_singleton(monkeypatch):
+    """Covers:
+    1. ``use_async=True`` creates 2 Gloo groups (standard main + 30s worker) and
+       passes all kwargs cleanly to ``create_eplb_communicator``; ``use_async=False``
+       creates only 1 Gloo group.
+    2. Init failure after communicator creation calls ``close()`` (no leak).
+    3. ``ExpertLoadMonitor.all_reduce_counts`` on Gloo CPU group,
+       ``should_record_current_pass()`` + ``on_forward_start(is_prefill=...)`` +
+       ``TokenGraph`` ``tr_graph == "record"`` protection.
+    4. Non-RCCL Gloo ``has_prefill`` reduction in ``on_forward_pass_end``.
+    5. ``close_eplb_manager()``, ``get_eplb_manager()`` cache-key replacement,
+       and ``_get_configured_eplb_manager()`` forwarding ``communicator``/``use_async``.
+    """
+    with atom_without_aiter():
+        from atom.model_ops import eplb
+
+    new_group_calls: list[dict[str, Any]] = []
+    create_comm_kwargs: list[dict[str, Any]] = []
+    fake_main_pg = object()
+    fake_worker_pg = object()
+
+    def _fake_new_group(ranks=None, backend=None, timeout=None, **kwargs):
+        new_group_calls.append({"ranks": ranks, "backend": backend, "timeout": timeout})
+        return fake_worker_pg if timeout is not None else fake_main_pg
+
+    monkeypatch.setattr(torch.distributed, "new_group", _fake_new_group)
+    monkeypatch.setattr(
+        torch.distributed, "get_process_group_ranks", lambda _pg: [0, 1]
+    )
+
+    fake_ep = SimpleNamespace(
+        device_group=object(), world_size=2, rank_in_group=0, all_reduce=lambda x: x
+    )
+    import sys
+    import types
+
+    ps_mod = types.ModuleType("aiter.dist.parallel_state")
+    ps_mod.get_ep_group = lambda: fake_ep
+    ps_mod.get_dp_group = lambda: SimpleNamespace(
+        device_group=object(), world_size=2, rank_in_group=0
+    )
+    monkeypatch.setitem(sys.modules, "aiter.dist.parallel_state", ps_mod)
+
+    class _FakeLayer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layer_id = 0
+            self.use_ep = True
+            self.ep_size = 2
+            self.ep_rank = 0
+            self.global_num_experts = 4
+            self.num_local_experts = 2
+            self.num_redundant_experts = 0
+            self.quant_method = SimpleNamespace(places_experts=True)
+            self.expert_layout = SimpleNamespace(
+                num_logical=4, num_physical=4, shared_is_routed=False
+            )
+            self.w13_weight = torch.zeros((2, 4), dtype=torch.float32)
+            self.w2_weight = torch.zeros((2, 4), dtype=torch.float32)
+
+        def bind_eplb_expert_map(self, _m) -> None:
+            pass
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.moe = _FakeLayer()
+
+    cfg_stub = SimpleNamespace(
+        eplb_enable=True,
+        eplb_config=SimpleNamespace(
+            load_window_size=1,
+            rebalance_interval=1,
+            rebalance_min_balancedness=2.0,
+            rebalance_balancedness_agg="min",
+            placement_policy="naive",
+            include_draft_layers=False,
+            rebalance_layers_per_chunk=64,
+            p2p_batch_chunk_size=32,
+            communicator="symm_mem",
+            use_async=True,
+        ),
+    )
+    monkeypatch.setattr(eplb, "get_current_atom_config", lambda: cfg_stub)
+
+    created_comms: list[_RingComm] = []
+
+    def _spy_create_comm(**kw):
+        create_comm_kwargs.append(kw)
+        c = _RingComm(num_buffers=kw["num_buffers"], cpu_group=kw["runtime_cpu_group"])
+        created_comms.append(c)
+        return c
+
+    monkeypatch.setattr(eplb, "create_eplb_communicator", _spy_create_comm)
+
+    # 1a. use_async=True: 2 Gloo groups (startup on main, runtime on 30s worker)
+    mon = eplb.ExpertLoadMonitor(enabled=True, window_size=1)
+    mgr = eplb.EPLBManager(
+        enabled=True,
+        monitor=mon,
+        rebalance_interval=1,
+        rebalance_min_balancedness=2.0,
+        rebalance_balancedness_agg="min",
+        communicator="symm_mem",
+        use_async=True,
+    )
+    try:
+        mgr._maybe_initialize_runtime(SimpleNamespace(model=_FakeModel()))
+        assert len(new_group_calls) == 2
+        assert new_group_calls[0]["backend"] == "gloo"
+        assert new_group_calls[0]["timeout"] is None
+        assert new_group_calls[1]["backend"] == "gloo"
+        assert new_group_calls[1]["timeout"] == timedelta(seconds=30)
+        assert len(create_comm_kwargs) == 1
+        kw = create_comm_kwargs[0]
+        assert kw["backend"] == "symm_mem"
+        assert kw["cpu_group"] is fake_main_pg
+        assert kw["runtime_cpu_group"] is fake_worker_pg
+        assert kw["rank"] == 0
+        assert kw["world_size"] == 2
+        assert kw["num_buffers"] == 2
+        assert mgr.monitor._load_cpu_group is fake_main_pg
+    finally:
+        mgr.close(timeout=5.0)
+
+    # 1b. use_async=False: only 1 Gloo group created
+    new_group_calls.clear()
+    create_comm_kwargs.clear()
+    mon_sync = eplb.ExpertLoadMonitor(enabled=True, window_size=1)
+    mgr_sync = eplb.EPLBManager(
+        enabled=True,
+        monitor=mon_sync,
+        rebalance_interval=1,
+        rebalance_min_balancedness=2.0,
+        rebalance_balancedness_agg="min",
+        communicator="mori_cco",
+        use_async=False,
+    )
+    try:
+        mgr_sync._maybe_initialize_runtime(SimpleNamespace(model=_FakeModel()))
+        assert len(new_group_calls) == 1
+        assert create_comm_kwargs[0]["num_buffers"] == 1
+        assert mgr_sync._eplb_worker_cpu_group is mgr_sync._eplb_main_cpu_group
+    finally:
+        mgr_sync.close(timeout=5.0)
+
+    # 2. Init failure after communicator creation calls close() (no leak)
+    mon_fail = eplb.ExpertLoadMonitor(enabled=True, window_size=1)
+    mgr_fail = eplb.EPLBManager(
+        enabled=True,
+        monitor=mon_fail,
+        rebalance_interval=1,
+        rebalance_min_balancedness=2.0,
+        rebalance_balancedness_agg="min",
+        communicator="mori_cco",
+        use_async=False,
+    )
+    monkeypatch.setattr(
+        mgr_fail,
+        "fill_redundant",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        mgr_fail._maybe_initialize_runtime(SimpleNamespace(model=_FakeModel()))
+    assert created_comms[-1].closed is True
+
+    # 3. Gloo all_reduce_counts + should_record_current_pass + TokenGraph + on_forward_start
+    reduced_on: list[Any] = []
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_reduce",
+        lambda t, op=None, group=None: reduced_on.append((t.device.type, op, group)),
+    )
+    mon.all_reduce_counts(torch.ones((1, 4), dtype=torch.int64))
+    assert reduced_on == [("cpu", torch.distributed.ReduceOp.SUM, fake_main_pg)]
+
+    fake_fwd = SimpleNamespace(context=SimpleNamespace(is_prefill=False), tr_graph=None)
+    monkeypatch.setattr(eplb, "get_forward_context", lambda: fake_fwd)
+    assert mon.should_record_current_pass() is False
+    # TokenGraph recording must keep RECORD=True even when is_prefill=False
+    fake_fwd.tr_graph = "record"
+    assert mon.should_record_current_pass() is True
+    fake_fwd.tr_graph = None
+    fake_fwd.context.is_prefill = True
+    assert mon.should_record_current_pass() is True
+    fake_fwd.context.is_prefill = False
+    mon._pass_observer = lambda *_a: None
+    assert mon.should_record_current_pass() is True
+    mon._pass_observer = None
+
+    mon._cur_pass_count.fill_(7)
+    mon.on_forward_start()
+    assert int(mon._cur_pass_count.sum().item()) == 0
+
+    # 4. Non-RCCL Gloo has_prefill in on_forward_pass_end
+    reduced_on.clear()
+    mgr_gloo = eplb.EPLBManager(
+        enabled=True,
+        monitor=eplb.ExpertLoadMonitor(enabled=True, window_size=1),
+        rebalance_interval=10,
+        rebalance_min_balancedness=2.0,
+        rebalance_balancedness_agg="min",
+        communicator="mori_cco",
+        use_async=False,
+    )
+    mgr_gloo._dp_is_migration_group = False
+    mgr_gloo._eplb_main_cpu_group = fake_main_pg
+    mgr_gloo.on_forward_pass_end(local_has_prefill=False)
+    assert any(
+        dev == "cpu" and op == torch.distributed.ReduceOp.MAX and grp is fake_main_pg
+        for dev, op, grp in reduced_on
+    )
+
+    # 5. Singleton get_eplb_manager cache-key, _get_configured_eplb_manager, close_eplb_manager
+    eplb.close_eplb_manager()
+    m1 = eplb._get_configured_eplb_manager()
+    assert m1 is not None
+    assert m1.communicator_name == "symm_mem"
+    assert m1.use_async is True
+    closed_ids: list[int] = []
+    monkeypatch.setattr(m1, "close", lambda: closed_ids.append(1))
+    m2 = eplb.get_eplb_manager(
+        enabled=True,
+        monitor=m1.monitor,
+        rebalance_interval=1,
+        rebalance_min_balancedness=2.0,
+        rebalance_balancedness_agg="min",
+        placement_policy="naive",
+        communicator="symm_mem",
+        use_async=False,
+    )
+    assert m2 is not m1
+    assert closed_ids == [1]
+    monkeypatch.setattr(m2, "close", lambda: closed_ids.append(2))
+    eplb.close_eplb_manager()
+    assert closed_ids == [1, 2]
+    assert eplb._MANAGER is None

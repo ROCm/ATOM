@@ -1972,7 +1972,7 @@ class EPLBConfig:
     communicator: str = "rccl"
     # Run expert weight transfers on a background thread/stream (one layer per
     # step) and commit in-place on the main thread. Requires a non-RCCL
-    # communicator (mori_io_fabric / symm_mem / mori_io_rdma / mori_cco).
+    # communicator ('symm_mem', 'mori_cco', 'mori_io_fabric', or 'mori_io_rdma').
     use_async: bool = False
 
     def __post_init__(self):
@@ -2020,11 +2020,14 @@ class EPLBConfig:
             f"eplb.communicator must be one of {EPLB_COMMUNICATORS}, "
             f"got {self.communicator!r}"
         )
-        self.use_async = bool(self.use_async)
+        if not isinstance(self.use_async, bool):
+            raise TypeError(
+                "eplb.use_async must be true or false, got " f"{self.use_async!r}"
+            )
         assert not (self.use_async and self.communicator == "rccl"), (
             "eplb.use_async=True cannot run with communicator='rccl' "
             "(background RCCL P2P collides with forward collectives / HIP graphs); "
-            "use 'mori_io_fabric' ('symm_mem'), 'mori_io_rdma', or 'mori_cco'."
+            "use 'symm_mem', 'mori_cco', 'mori_io_fabric', or 'mori_io_rdma'."
         )
 
     @classmethod

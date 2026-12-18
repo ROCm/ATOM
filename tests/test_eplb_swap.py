@@ -213,7 +213,7 @@ def test_counts_fold_through_the_old_placement_before_a_chunk_commits(monkeypatc
             live_meta.physical_to_logical_map[layer].copy_(new[layer])
 
     monkeypatch.setattr(eplb, "migrate_and_commit_chunk", _commit)
-    _drain(mgr._migrate(mgr.live_metadata, [0], rearrange_ms=0.0))
+    _drain(mgr._migrate(None, [0], rearrange_ms=0.0))
     # Layer 0's counts were folded through the identity map it had before.
     assert mgr.policy.prefill[0].tolist() == [1, 2, 3, 4]
     assert not mgr.policy.phys_prefill[0].any()
@@ -1131,7 +1131,7 @@ def test_a_pass_run_between_a_chunk_yield_and_its_commit_folds_through_the_old_m
             live_meta.physical_to_logical_map[layer].copy_(new[layer])
 
     monkeypatch.setattr(eplb, "migrate_and_commit_chunk", _commit)
-    gen = mgr._migrate(mgr.live_metadata, [0, 1], rearrange_ms=0.0)
+    gen = mgr._migrate(None, [0, 1], rearrange_ms=0.0)
     next(gen)  # before chunk 0: a forward pass runs on the old placement
     _pass(monitor, [[1, 2, 3, 4], [0, 0, 0, 0]], prefill=5)
     next(gen)  # chunk 0 committed; before chunk 1 another pass runs

@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
 """Symmetric-memory and RDMA EPLB communicators backed by MoRIIO / MoRI CCO,
 plus the background async transfer worker.
 
-Design notes (aligned with vLLM's ``SymmMemEplbCommunicator`` and
-``NixlEplbCommunicator``, adapted for ROCm / MI355X / MI455X):
+Design notes (adapted for ROCm / MI355X / MI455X):
 
 - **No RCCL in migration**: None of the MoRI backends touch RCCL or create an
   extra RCCL process group, avoiding HIP-graph HW-queue stalls and forward
@@ -14,26 +13,28 @@ Design notes (aligned with vLLM's ``SymmMemEplbCommunicator`` and
 - **CPU barriers only**: All cross-rank fences run on a dedicated Gloo CPU
   process group (after synchronizing the worker's own stream). Never use GPU
   spin barriers, which can deadlock cooperative MegaMoE kernels.
-- **Two isolated CPU groups in async mode**: The background worker's transfer
-  barriers run on ``worker_cpu_group``; the main thread's lockstep commit
-  consensus runs on ``main_cpu_group`` so the two threads never interleave
-  Gloo collectives on the same communicator.
+- **Two isolated CPU groups in async mode**: Startup probing/setup, load
+  reduction, and main-thread lockstep commit consensus run on
+  ``main_cpu_group`` (standard/multinode timeout); the background worker's
+  runtime transfer barriers run on ``worker_cpu_group`` (bounded timeout) so
+  the two threads never interleave Gloo collectives on the same communicator.
 
 Supported backends:
   - ``symm_mem``: automatic MoRI symmetric-memory selector — tries
-    ``mori_cco`` first (lowest latency, 1x layer buffer, zero send staging;
-    works both intra-node and across nodes inside one unified LSA / Helios
-    UALoE fabric domain), falling back cleanly when ``lsa_size < world_size``
-    to ``mori_io_fabric`` (Helios UALoE scale-up fabric) then
-    ``mori_io_rdma`` (IB/RoCE).
+    ``mori_cco`` first (lowest latency, zero send staging; 1x/2x layer buffer
+    plus 256 MiB VMM headroom in sync/async modes; works both intra-node and
+    across nodes inside one unified LSA / Helios UALoE fabric domain), falling
+    back cleanly when ``lsa_size < world_size`` to ``mori_io_fabric`` (Helios
+    UALoE scale-up fabric) then ``mori_io_rdma`` (IB/RoCE).
   - ``mori_cco``: MoRI CCO symmetric window (``alloc_mem`` +
     ``register_window`` + ``DevCommHandle`` flat LSA VA) direct peer GPU
     pointer P2P copy via a batched persistent Triton kernel (intra-node XGMI
-    or unified scale-up fabric where ``lsa_size == world_size``, avoiding HIP
+    or unified scale-up fabric where ``lsa_size >= world_size``, avoiding HIP
     memcpy on peer CCO windows).
   - ``mori_io_fabric``: MoRIIO ``BackendType.FABRIC`` over
     ``mori.io.fabric_alloc`` VMM buffers (intra-node XGMI & cross-node Helios
-    UALoE scale-up fabric). Sender-push via ``session.batch_write``.
+    UALoE scale-up fabric). Sender-push via ``session.batch_write`` over a
+    ``(num_buffers + 1) * layer_bytes`` slab.
   - ``mori_io_rdma``: MoRIIO ``BackendType.RDMA`` sender-push via
     ``session.batch_write`` over a single pre-registered staging slab
     (``(num_buffers + 1) * layer_bytes``, allocated once at startup before KV
@@ -44,8 +45,10 @@ Supported backends:
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import functools
 import logging
-import socket
+import os
 import threading
 import time
 import uuid
@@ -56,7 +59,11 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+import msgpack
 import torch
+
+from atom.distributed.group_agreement import group_agree, group_max, group_max_each
+from atom.utils.network import get_ip
 
 logger = logging.getLogger("atom")
 
@@ -73,6 +80,7 @@ _CCO_VMM_HEADROOM = 256 << 20
 _CCO_P2P_NUM_PROGRAMS = 16
 _CCO_P2P_BLOCK_ELEMS = 1024
 # MemoryDesc msgpack field indices (mori/io/common.hpp MSGPACK_DEFINE).
+# Temporary until mori.io exposes public fabric-handle / vpod accessors.
 _DESC_FABRIC_HANDLE = 10
 _DESC_VPOD_ID = 11
 
@@ -118,38 +126,64 @@ def _slice_layer_views(
     return views
 
 
+def _mapped_libraries(prefix: str) -> list[str]:
+    paths: list[str] = []
+    try:
+        with open("/proc/self/maps", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) < 6:
+                    continue
+                path = parts[5]
+                if os.path.basename(path).startswith(prefix) and path not in paths:
+                    paths.append(path)
+    except OSError:
+        pass
+    return paths
+
+
+@functools.cache
+def _hip_get_last_error() -> Any | None:
+    """Resolve ``hipGetLastError`` from the HIP runtime PyTorch already loaded
+    (a ROCm wheel bundles ``torch/lib/libamdhip64.so.*``), or None."""
+    if not torch.version.hip:
+        return None
+    candidates = _mapped_libraries("libamdhip64.so")
+    torch_lib = os.path.join(os.path.dirname(torch.__file__), "lib")
+    with contextlib.suppress(OSError):
+        candidates += sorted(
+            os.path.join(torch_lib, name)
+            for name in os.listdir(torch_lib)
+            if name.startswith("libamdhip64.so")
+        )
+    candidates.append("libamdhip64.so")
+    for path in candidates:
+        try:
+            hip = ctypes.CDLL(path)
+            return hip.hipGetLastError
+        except (OSError, AttributeError):
+            continue
+    return None
+
+
 def _clear_hip_last_error() -> None:
     """Drain any sticky HIP error left behind by a failed native C++ call.
 
     ``mori.io.fabric_alloc`` on non-fabric GPUs (e.g. MI355X / ``gfx950``)
-    internally fails ``hipMemCreate(..., hipMemHandleTypeFabric)`` with
-    ``hipErrorNotSupported`` and returns NULL without clearing the thread's
-    HIP error state. Without draining ``hipGetLastError()``, the very next
-    PyTorch CUDA/HIP call during ``mori_io_rdma`` fallback raises that stale
-    ``hipErrorNotSupported``.
+    and failed ``ccoDevCommCreate`` calls leave a sticky HIP error on the
+    calling thread; draining ``hipGetLastError()`` prevents that stale error
+    from crashing the next PyTorch HIP call during ``mori_io_rdma`` fallback.
     """
-    with contextlib.suppress(Exception):
-        import ctypes
-
-        ctypes.CDLL("libamdhip64.so").hipGetLastError()
+    fn = _hip_get_last_error()
+    if fn is not None:
+        fn()
 
 
 def _desc_fabric_info(packed_desc: bytes) -> tuple[bool, int]:
     """Return ``(has_fabric_handle, vpod_id)`` from a packed MoRIIO MemoryDesc."""
-    import msgpack
-
     fields = msgpack.unpackb(packed_desc, raw=True)
     handle = fields[_DESC_FABRIC_HANDLE]
     return bool(handle) and any(handle), int(fields[_DESC_VPOD_ID])
-
-
-def _get_local_ip() -> str:
-    try:
-        from atom.utils.network import get_ip
-
-        return str(get_ip())
-    except (ImportError, OSError, RuntimeError):
-        return socket.gethostbyname(socket.gethostname())
 
 
 def _sync_stream(stream: torch.cuda.Stream | None) -> None:
@@ -160,12 +194,7 @@ def _sync_stream(stream: torch.cuda.Stream | None) -> None:
 
 
 def _cpu_barrier(cpu_group: Any) -> None:
-    """Host-only collective barrier over a Gloo CPU process group.
-
-    Uses ``all_reduce`` on a 1-element CPU int32 tensor (matches vLLM's
-    ``SymmMemEplbCommunicator._barrier`` and ``NixlEplbCommunicator``): works
-    on every Gloo subgroup without touching GPU streams or RCCL.
-    """
+    """Host-only collective barrier over a Gloo CPU process group."""
     if cpu_group is None:
         return
     flag = torch.zeros(1, dtype=torch.int32, device="cpu")
@@ -178,14 +207,31 @@ def _stream_ctx(stream: torch.cuda.Stream | None):
     return contextlib.nullcontext()
 
 
+def _validate_uniform_layers(
+    template_layer: Sequence[torch.Tensor],
+    expert_weights_of_layer: dict[int, list[torch.Tensor]] | None,
+) -> None:
+    """Verify every layer's expert weight tensors match ``template_layer``."""
+    if not expert_weights_of_layer:
+        return
+    expected = [(tuple(t.shape), t.dtype, t.nbytes) for t in template_layer]
+    for layer_id, layer_tensors in expert_weights_of_layer.items():
+        actual = [(tuple(t.shape), t.dtype, t.nbytes) for t in layer_tensors]
+        if actual != expected:
+            raise ValueError(
+                f"EPLB MoRI communicator requires uniform per-layer tensor "
+                f"layouts; layer {layer_id} has {actual}, expected {expected}"
+            )
+
+
 class _ProbeFallbackError(RuntimeError):
     """Raised when every rank agrees in lockstep that a candidate backend is
     unavailable during ``symm_mem`` auto-selection."""
 
 
 class _ExternalPtrOwner:
-    """Exposes a raw device pointer to PyTorch via ``__cuda_array_interface__``
-    and optionally invokes ``free_fn(ptr)`` when garbage-collected."""
+    """Exposes a raw device or host pointer to PyTorch without copying and
+    optionally invokes ``free_fn(ptr)`` on release / GC."""
 
     def __init__(
         self,
@@ -193,12 +239,13 @@ class _ExternalPtrOwner:
         nbytes: int,
         free_fn: Callable[[int], None] | None = None,
     ) -> None:
-        self._ptr = int(ptr)
+        self.ptr = int(ptr)
+        self.nbytes = int(nbytes)
         self._free_fn = free_fn
         self.__cuda_array_interface__ = {
-            "shape": (int(nbytes),),
+            "shape": (self.nbytes,),
             "typestr": "|u1",
-            "data": (int(ptr), False),
+            "data": (self.ptr, False),
             "version": 3,
             "strides": None,
         }
@@ -206,12 +253,30 @@ class _ExternalPtrOwner:
     def release(self) -> None:
         fn = self._free_fn
         self._free_fn = None
-        if fn is not None and self._ptr:
+        if fn is not None and self.ptr:
             with contextlib.suppress(Exception):
-                fn(self._ptr)
+                fn(self.ptr)
 
     def __del__(self) -> None:
         self.release()
+
+
+def _wrap_external_ptr(
+    owner: _ExternalPtrOwner, device: torch.device, label: str
+) -> torch.Tensor:
+    """Alias ``owner``'s raw pointer as a flat 1-D ``uint8`` tensor on
+    ``device``, raising ``RuntimeError`` if PyTorch copies instead of aliasing."""
+    if device.type == "cuda":
+        flat = torch.as_tensor(owner, device=device)
+    else:
+        buf = (ctypes.c_uint8 * owner.nbytes).from_address(owner.ptr)
+        flat = torch.frombuffer(buf, dtype=torch.uint8)
+    if flat.data_ptr() != owner.ptr:
+        raise RuntimeError(
+            f"Wrapping {label} copied instead of aliasing "
+            f"({flat.data_ptr():#x} != {owner.ptr:#x})"
+        )
+    return flat
 
 
 # ---------------------------------------------------------------------------
@@ -222,6 +287,15 @@ class _ExternalPtrOwner:
 class EplbCommunicator(ABC):
     """Abstract transport for EPLB expert weight migration."""
 
+    _active_slot: int = 0
+    _stream: torch.cuda.Stream | None = None
+    _cpu_group: Any = None
+
+    @property
+    def cpu_group(self) -> Any:
+        """Runtime Gloo CPU process group used for transfer barriers."""
+        return self._cpu_group
+
     @property
     def needs_recv_rows(self) -> bool:
         """Whether ``set_transfer_context`` requires every rank's ``recv_rows``
@@ -229,17 +303,10 @@ class EplbCommunicator(ABC):
         return False
 
     @property
-    def owned_expert_buffer(self) -> list[torch.Tensor] | None:
-        """Backend-allocated symmetric receive buffer (slot 0), or ``None`` to
-        use the manager's standard ``_reusable_temp_buffers``."""
-        return None
-
-    @property
     def owned_expert_buffers(self) -> list[list[torch.Tensor]] | None:
         """All backend-allocated receive buffer slots (for multi-buffer async
         pipelining), or ``None`` if buffers are managed externally."""
-        buf0 = self.owned_expert_buffer
-        return [buf0] if buf0 is not None else None
+        return None
 
     @property
     def num_recv_buffers(self) -> int:
@@ -250,7 +317,7 @@ class EplbCommunicator(ABC):
     @property
     def active_buffer_slot(self) -> int:
         """Currently selected receive buffer slot for the next ``execute()``."""
-        return int(getattr(self, "_active_slot", 0))
+        return self._active_slot
 
     def set_buffer_slot(self, slot: int) -> None:
         """Select which receive buffer slot ``execute()`` writes into."""
@@ -265,10 +332,7 @@ class EplbCommunicator(ABC):
     def set_transfer_context(
         self,
         *,
-        layer_id: int,
-        old_p2l_layer: Sequence[int],
         recv_rows_by_rank: Sequence[dict[int, int]] | None = None,
-        src_slots_by_rank: Sequence[dict[int, int]] | None = None,
     ) -> None:
         """Provide per-layer global placement context before add_send/add_recv."""
 
@@ -306,47 +370,45 @@ class EplbCommunicator(ABC):
 
 
 # ---------------------------------------------------------------------------
-# Backend 1: MoRIIO FABRIC (``mori_io_fabric`` / ``symm_mem``)
+# Shared MoRIIO Staging-Slab Base (FABRIC and RDMA)
 # ---------------------------------------------------------------------------
 
 
-class MoriIoFabricEplbCommunicator(EplbCommunicator):
-    """Symmetric-memory sender-push EPLB over MoRIIO ``BackendType.FABRIC``.
+class _MoriIoSlabCommunicator(EplbCommunicator):
+    """Shared sender-push MoRIIO communicator over one ``(num_buffers + 1) *
+    layer_bytes`` slab: ``[recv_0 | ... | recv_{N-1} | send_staging]``.
 
-    Allocates one fabric-exportable VMM slab of
-    ``(num_buffers + 1) * layer_bytes`` per rank via ``mori.io.fabric_alloc``:
-      - Slots ``0 .. num_buffers - 1``: receive ring buffer
-        (``owned_expert_buffers``), written by remote peers via
-        ``session.batch_write`` and consumed by ``move_from_buffer`` on the
-        main stream.
-      - Trailing slot (``[num_buffers * layer_bytes, (num_buffers + 1) * layer_bytes)``):
-        local send staging so live PyTorch model weights never need to be
-        allocated inside fabric memory.
-
-    Works both intra-node (XGMI) and cross-node inside an AMD Helios UALoE
-    vPOD, with zero RCCL usage and CPU-only Gloo barriers.
+    Subclasses specialize only slab allocation, backend creation, and optional
+    descriptor validation (``MoriIoFabricEplbCommunicator`` and
+    ``MoriIoRdmaEplbCommunicator``).
     """
+
+    _BACKEND_TAG: str = ""
 
     def __init__(
         self,
         *,
         cpu_group: Any,
+        runtime_cpu_group: Any = None,
         rank: int,
         world_size: int,
         template_layer: Sequence[torch.Tensor],
+        expert_weights_of_layer: dict[int, list[torch.Tensor]] | None = None,
         num_buffers: int = 1,
-        fabric_num_streams: int = 16,
-        fabric_num_events: int = 16,
         local_ip: str | None = None,
         mori_io_module: Any = None,
         probe_consensus: bool = False,
     ) -> None:
         if not template_layer:
-            raise ValueError("MoriIoFabricEplbCommunicator requires non-empty layer")
+            raise ValueError(f"{type(self).__name__} requires non-empty layer")
         if int(num_buffers) < 1:
             raise ValueError(f"num_buffers must be >= 1, got {num_buffers}")
+        _validate_uniform_layers(template_layer, expert_weights_of_layer)
 
-        self._cpu_group = cpu_group
+        self._init_cpu_group = cpu_group
+        self._cpu_group = (
+            runtime_cpu_group if runtime_cpu_group is not None else cpu_group
+        )
         self._rank = int(rank)
         self._world_size = int(world_size)
         self._num_buffers = int(num_buffers)
@@ -355,7 +417,6 @@ class MoriIoFabricEplbCommunicator(EplbCommunicator):
         self._owner: _ExternalPtrOwner | None = None
         self._flat_u8: torch.Tensor | None = None
         self._recv_buffers: list[list[torch.Tensor]] = []
-        self._recv_buffer: list[torch.Tensor] = []
         self._send_staging: list[torch.Tensor] = []
         self._local_desc: Any = None
         self._engine: Any = None
@@ -371,21 +432,20 @@ class MoriIoFabricEplbCommunicator(EplbCommunicator):
 
         self._offsets, self._layer_bytes = _compute_layer_slab_layout(template_layer)
         self._tensor_row_bytes = [t.nbytes // int(t.shape[0]) for t in template_layer]
-        self._num_local_experts = int(template_layer[0].shape[0])
         self._send_base_offset = self._num_buffers * self._layer_bytes
         self._total_bytes = (self._num_buffers + 1) * self._layer_bytes
 
-        # Phase 1 (purely local, no collectives): import, fabric_alloc,
-        # IOEngine + BackendType.FABRIC, register_memory, verify fabric handle.
+        # Phase 1 (purely local, no collectives): import, allocate slab,
+        # create IOEngine + backend, register_memory, validate local desc.
         local_exc: BaseException | None = None
         local_desc_packed: bytes | None = None
-        local_vpod = -1
+        local_info: Any = None
         try:
             if mori_io_module is None:
                 import mori.io as mori_io_module
             self._mori_io = mori_io_module
 
-            self._owner, self._flat_u8 = self._alloc_fabric_buffer(
+            self._owner, self._flat_u8 = self._alloc_slab(
                 self._total_bytes, device, self._device_id
             )
             self._recv_buffers = [
@@ -397,7 +457,6 @@ class MoriIoFabricEplbCommunicator(EplbCommunicator):
                 )
                 for s in range(self._num_buffers)
             ]
-            self._recv_buffer = self._recv_buffers[0]
             self._send_staging = _slice_layer_views(
                 self._flat_u8,
                 template_layer,
@@ -405,20 +464,16 @@ class MoriIoFabricEplbCommunicator(EplbCommunicator):
                 base_offset=self._send_base_offset,
             )
 
-            ip = local_ip or _get_local_ip()
-            engine_key = f"atom-eplb-fabric:{ip}:r{self._rank}:{uuid.uuid4().hex[:8]}"
+            ip = local_ip or str(get_ip())
+            engine_key = (
+                f"atom-eplb-{self._BACKEND_TAG.lower()}:{ip}:r{self._rank}:"
+                f"{uuid.uuid4().hex[:8]}"
+            )
             self._engine = self._mori_io.IOEngine(
                 engine_key,
                 self._mori_io.IOEngineConfig(host=str(ip), port=0),
             )
-            with warnings.catch_warnings():
-                warnings.simplefilter("error", RuntimeWarning)
-                self._engine.create_backend(
-                    self._mori_io.BackendType.FABRIC,
-                    self._mori_io.FabricBackendConfig(
-                        int(fabric_num_streams), int(fabric_num_events)
-                    ),
-                )
+            self._create_backend()
 
             self._local_desc = self._engine.register_memory(
                 self._flat_u8.data_ptr(),
@@ -427,24 +482,18 @@ class MoriIoFabricEplbCommunicator(EplbCommunicator):
                 self._mori_io.MemoryLocationType.GPU,
             )
             if self._local_desc is None:
-                raise RuntimeError("MoRIIO FABRIC register_memory returned None")
-            local_desc_packed = self._local_desc.pack()
-            has_handle, local_vpod = self._check_fabric_desc(local_desc_packed)
-            if not has_handle:
                 raise RuntimeError(
-                    f"MoRIIO FABRIC buffer at {self._flat_u8.data_ptr():#x} "
-                    f"({self._total_bytes} B) has no fabric handle; device "
-                    f"{self._device_id} cannot export fabric memory"
+                    f"MoRIIO {self._BACKEND_TAG} register_memory returned None"
                 )
+            local_desc_packed = self._local_desc.pack()
+            local_info = self._validate_local_desc(local_desc_packed)
         except Exception as exc:
             if not probe_consensus:
                 self.close()
                 raise
             local_exc = exc
 
-        if probe_consensus and not _probe_all_ranks_ok(
-            self._cpu_group, local_exc is None
-        ):
+        if probe_consensus and not group_agree(local_exc is None, self._init_cpu_group):
             self.close()
             reason = (
                 f"{type(local_exc).__name__}: {local_exc}"
@@ -454,373 +503,12 @@ class MoriIoFabricEplbCommunicator(EplbCommunicator):
             raise _ProbeFallbackError(reason) from local_exc
 
         # Phase 2 (collective, entered only when every rank passed Phase 1):
-        # exchange descriptors and build peer sessions.
+        # exchange descriptors and build all peer sessions eagerly.
         assert local_desc_packed is not None
         local_meta = (self._engine.get_engine_desc().pack(), local_desc_packed)
         gathered: list[Any] = [None] * self._world_size
-        torch.distributed.all_gather_object(gathered, local_meta, group=self._cpu_group)
-
-        sess_exc: BaseException | None = None
-        try:
-            for peer in range(self._world_size):
-                if peer == self._rank:
-                    continue
-                peer_engine_packed, peer_desc_packed = gathered[peer]
-                peer_has_handle, peer_vpod = self._check_fabric_desc(peer_desc_packed)
-                if not peer_has_handle:
-                    raise RuntimeError(
-                        f"MoRIIO FABRIC peer rank {peer} buffer has no fabric handle"
-                    )
-                peer_engine_desc = self._mori_io.EngineDesc.unpack(peer_engine_packed)
-                self._engine.register_remote_engine(peer_engine_desc)
-                peer_mem_desc = self._mori_io.MemoryDesc.unpack(peer_desc_packed)
-                session = self._engine.create_session(self._local_desc, peer_mem_desc)
-                if session is None:
-                    raise RuntimeError(
-                        f"MoRIIO FABRIC failed to create session rank {self._rank} "
-                        f"(vPOD {local_vpod}) -> rank {peer} (vPOD {peer_vpod})"
-                    )
-                self._sessions[peer] = session
-        except Exception as exc:
-            if not probe_consensus:
-                self.close()
-                raise
-            sess_exc = exc
-
-        if probe_consensus and not _probe_all_ranks_ok(
-            self._cpu_group, sess_exc is None
-        ):
-            self.close()
-            reason = (
-                f"{type(sess_exc).__name__}: {sess_exc}"
-                if sess_exc is not None
-                else "peer session setup failed on peer rank"
-            )
-            raise _ProbeFallbackError(reason) from sess_exc
-
-        self._recv_rows_by_rank: Sequence[dict[int, int]] = []
-        # (src_tensors, dst_rank, dst_slot, src_slot)
-        self._sends: list[tuple[list[torch.Tensor], int, int, int]] = []
-        logger.info(
-            "Initialized EPLB communicator: MoriIoFabricEplbCommunicator "
-            "(rank=%d/%d, layer=%.1f MiB, total_fabric=%.1f MiB, vpod=%d)",
-            self._rank,
-            self._world_size,
-            self._layer_bytes / (1 << 20),
-            self._total_bytes / (1 << 20),
-            local_vpod,
-        )
-
-    def _alloc_fabric_buffer(
-        self, nbytes: int, device: torch.device, device_id: int
-    ) -> tuple[_ExternalPtrOwner | None, torch.Tensor]:
-        if hasattr(self._mori_io, "fabric_alloc_tensor"):
-            # Test hook / convenience wrapper when running without CUDA.
-            return None, self._mori_io.fabric_alloc_tensor(nbytes, device)
-        with (
-            torch.cuda.device(device_id)
-            if device.type == "cuda"
-            else contextlib.nullcontext()
-        ):
-            try:
-                ptr = self._mori_io.fabric_alloc(nbytes, device_id)
-            except Exception:
-                _clear_hip_last_error()
-                raise
-            if not ptr:
-                _clear_hip_last_error()
-                raise RuntimeError(
-                    f"mori.io.fabric_alloc({nbytes}, dev={device_id}) returned NULL"
-                )
-            free_fn = getattr(self._mori_io, "fabric_free", None)
-            owner = _ExternalPtrOwner(ptr, nbytes, free_fn=free_fn)
-            flat = torch.as_tensor(owner, device=device)
-            flat.zero_()
-            return owner, flat
-
-    def _check_fabric_desc(self, packed_desc: bytes) -> tuple[bool, int]:
-        if hasattr(self._mori_io, "desc_fabric_info"):
-            return self._mori_io.desc_fabric_info(packed_desc)
-        return _desc_fabric_info(packed_desc)
-
-    @property
-    def needs_recv_rows(self) -> bool:
-        return True
-
-    @property
-    def owned_expert_buffer(self) -> list[torch.Tensor]:
-        return self._recv_buffers[0]
-
-    @property
-    def owned_expert_buffers(self) -> list[list[torch.Tensor]]:
-        return self._recv_buffers
-
-    @property
-    def num_recv_buffers(self) -> int:
-        return self._num_buffers
-
-    def set_transfer_context(
-        self,
-        *,
-        layer_id: int,
-        old_p2l_layer: Sequence[int],
-        recv_rows_by_rank: Sequence[dict[int, int]] | None = None,
-        src_slots_by_rank: Sequence[dict[int, int]] | None = None,
-    ) -> None:
-        assert (
-            recv_rows_by_rank is not None
-        ), "MoriIoFabricEplbCommunicator requires recv_rows_by_rank"
-        self._recv_rows_by_rank = recv_rows_by_rank
-
-    def add_send(
-        self,
-        tensors: list[torch.Tensor],
-        dst_rank: int,
-        logical_expert_id: int,
-        src_slot: int,
-    ) -> None:
-        dst_slot = self._recv_rows_by_rank[dst_rank][logical_expert_id]
-        self._sends.append((tensors, dst_rank, dst_slot, src_slot))
-
-    def add_recv(
-        self,
-        tensors: list[torch.Tensor],
-        src_rank: int,
-        logical_expert_id: int,
-        dst_slot: int,
-    ) -> None:
-        # No-op: sender pushes into our fabric recv_buffer in execute().
-        pass
-
-    def execute(self) -> None:
-        sends = self._sends
-        self._sends = []
-
-        # 1. Stage each unique outgoing local expert row into the send staging slot.
-        staged_slots: set[int] = set()
-        if sends:
-            with _stream_ctx(self._stream):
-                for src_tensors, _dst_rank, _dst_slot, src_slot in sends:
-                    if src_slot in staged_slots:
-                        continue
-                    staged_slots.add(src_slot)
-                    for src_t, stg_t in zip(src_tensors, self._send_staging):
-                        _as_flat_u8(stg_t[src_slot]).copy_(
-                            _as_flat_u8(src_t), non_blocking=True
-                        )
-
-        # 2. Pre-write barrier: local send staging is visible AND every peer's
-        #    active recv slot has been drained by the previous commit_layer.
-        _sync_stream(self._stream)
-        _cpu_barrier(self._cpu_group)
-
-        # 3. Group writes per dst_rank and issue one batch_write per peer.
-        recv_base = self._active_slot * self._layer_bytes
-        per_peer: dict[int, tuple[list[int], list[int], list[int]]] = {}
-        for _src_tensors, dst_rank, dst_slot, src_slot in sends:
-            l_offs, r_offs, sizes = per_peer.setdefault(dst_rank, ([], [], []))
-            for t_idx, (t_off, row_bytes) in enumerate(
-                zip(self._offsets, self._tensor_row_bytes)
-            ):
-                local_off = self._send_base_offset + t_off + src_slot * row_bytes
-                remote_off = recv_base + t_off + dst_slot * row_bytes
-                l_offs.append(local_off)
-                r_offs.append(remote_off)
-                sizes.append(row_bytes)
-
-        statuses: list[tuple[int, Any]] = []
-        for dst_rank, (l_offs, r_offs, sizes) in per_peer.items():
-            uid = self._engine.allocate_transfer_uid()
-            status = self._sessions[dst_rank].batch_write(l_offs, r_offs, sizes, uid)
-            statuses.append((dst_rank, status))
-
-        for dst_rank, status in statuses:
-            status.Wait()
-            if not status.Succeeded():
-                raise RuntimeError(
-                    f"MoRIIO FABRIC EPLB batch_write rank {self._rank} -> "
-                    f"{dst_rank} failed: code={status.Code()} msg={status.Message()}"
-                )
-
-        # 4. Post-write barrier: every incoming push has landed in recv_buffer.
-        _cpu_barrier(self._cpu_group)
-
-    def close(self) -> None:
-        self._sessions.clear()
-        self._local_desc = None
-        self._engine = None
-        self._recv_buffers = []
-        self._recv_buffer = []
-        self._send_staging = []
-        self._flat_u8 = None
-        owner = self._owner
-        self._owner = None
-        if owner is not None:
-            owner.release()
-
-
-# ---------------------------------------------------------------------------
-# Backend 2: MoRIIO RDMA (``mori_io_rdma``, pre-registered staging slab)
-# ---------------------------------------------------------------------------
-
-
-class MoriIoRdmaEplbCommunicator(EplbCommunicator):
-    """Sender-push RDMA EPLB over MoRIIO ``BackendType.RDMA`` using a single
-    pre-registered staging slab allocated once at startup (before KV cache
-    sizing).
-
-    Design notes:
-      - Allocates one contiguous GPU staging buffer of
-        ``(num_buffers + 1) * layer_bytes`` per rank:
-        ``[recv_0 | ... | recv_{N-1} | send_staging]`` and registers ONLY this
-        slab with the NIC once in ``__init__``. This avoids registering every
-        MoE layer's live weights with the NIC (preventing KFD pinned-memory
-        double-accounting OOM / HIP 209 mid-serving; ROCm/mori#721).
-      - Creates all ``world_size - 1`` peer RDMA sessions eagerly in
-        ``__init__`` so QP setup and memory pinning happen at startup rather
-        than on the first rebalance.
-      - Uses ``PollCqMode.POLLING`` (matching ``moriio_connector.py`` — upstream
-        ``mori``'s ``PollCqMode.EVENT`` loop still busy-spins on
-        ``epoll_wait(..., 0)`` and hangs on Pensando ``ionic`` CQ completion
-        channels under concurrent ``batch_write``) with
-        ``num_worker_threads=1`` to bound background RDMA threads.
-    """
-
-    def __init__(
-        self,
-        *,
-        cpu_group: Any,
-        rank: int,
-        world_size: int,
-        template_layer: Sequence[torch.Tensor] | None = None,
-        expert_weights_of_layer: dict[int, list[torch.Tensor]] | None = None,
-        num_buffers: int = 1,
-        qp_per_transfer: int = 4,
-        num_worker_threads: int = 1,
-        local_ip: str | None = None,
-        mori_io_module: Any = None,
-        probe_consensus: bool = False,
-    ) -> None:
-        if template_layer is None and expert_weights_of_layer:
-            template_layer = expert_weights_of_layer[min(expert_weights_of_layer)]
-        if not template_layer:
-            raise ValueError("MoriIoRdmaEplbCommunicator requires non-empty weights")
-        if int(num_buffers) < 1:
-            raise ValueError(f"num_buffers must be >= 1, got {num_buffers}")
-
-        self._cpu_group = cpu_group
-        self._rank = int(rank)
-        self._world_size = int(world_size)
-        self._num_buffers = int(num_buffers)
-        self._active_slot = 0
-        self._stream: torch.cuda.Stream | None = None
-        self._flat_u8: torch.Tensor | None = None
-        self._recv_buffers: list[list[torch.Tensor]] = []
-        self._recv_buffer: list[torch.Tensor] = []
-        self._send_staging: list[torch.Tensor] = []
-        self._local_desc: Any = None
-        self._engine: Any = None
-        self._sessions: dict[int, Any] = {}
-
-        device = template_layer[0].device
-        self._device = device
-        self._device_id = (
-            int(device.index)
-            if device.index is not None
-            else (torch.cuda.current_device() if device.type == "cuda" else 0)
-        )
-
-        self._offsets, self._layer_bytes = _compute_layer_slab_layout(template_layer)
-        self._tensor_row_bytes = [t.nbytes // int(t.shape[0]) for t in template_layer]
-        self._num_local_experts = int(template_layer[0].shape[0])
-        self._send_base_offset = self._num_buffers * self._layer_bytes
-        self._total_bytes = (self._num_buffers + 1) * self._layer_bytes
-
-        # Phase 1 (purely local, no collectives): import, allocate staging slab,
-        # create IOEngine + BackendType.RDMA, register_memory.
-        local_exc: BaseException | None = None
-        local_desc_packed: bytes | None = None
-        try:
-            if mori_io_module is None:
-                import mori.io as mori_io_module
-            self._mori_io = mori_io_module
-
-            if hasattr(self._mori_io, "rdma_alloc_tensor"):
-                self._flat_u8 = self._mori_io.rdma_alloc_tensor(
-                    self._total_bytes, device
-                )
-            else:
-                self._flat_u8 = torch.zeros(
-                    self._total_bytes, dtype=torch.uint8, device=device
-                )
-            self._recv_buffers = [
-                _slice_layer_views(
-                    self._flat_u8,
-                    template_layer,
-                    self._offsets,
-                    base_offset=s * self._layer_bytes,
-                )
-                for s in range(self._num_buffers)
-            ]
-            self._recv_buffer = self._recv_buffers[0]
-            self._send_staging = _slice_layer_views(
-                self._flat_u8,
-                template_layer,
-                self._offsets,
-                base_offset=self._send_base_offset,
-            )
-
-            ip = local_ip or _get_local_ip()
-            engine_key = f"atom-eplb-rdma:{ip}:r{self._rank}:{uuid.uuid4().hex[:8]}"
-            self._engine = self._mori_io.IOEngine(
-                engine_key,
-                self._mori_io.IOEngineConfig(host=str(ip), port=0),
-            )
-            poll_mode = self._mori_io.PollCqMode.POLLING
-            rdma_cfg = self._mori_io.RdmaBackendConfig(
-                int(qp_per_transfer),
-                -1,
-                int(num_worker_threads),
-                poll_mode,
-                False,
-            )
-            self._engine.create_backend(self._mori_io.BackendType.RDMA, rdma_cfg)
-
-            self._local_desc = self._engine.register_memory(
-                self._flat_u8.data_ptr(),
-                self._total_bytes,
-                self._device_id,
-                self._mori_io.MemoryLocationType.GPU,
-            )
-            if self._local_desc is None:
-                raise RuntimeError(
-                    "MoRIIO RDMA register_memory(staging_slab) returned None"
-                )
-            local_desc_packed = self._local_desc.pack()
-        except Exception as exc:
-            if not probe_consensus:
-                self.close()
-                raise
-            local_exc = exc
-
-        if probe_consensus and not _probe_all_ranks_ok(
-            self._cpu_group, local_exc is None
-        ):
-            self.close()
-            reason = (
-                f"{type(local_exc).__name__}: {local_exc}"
-                if local_exc is not None
-                else "failed on peer rank"
-            )
-            raise _ProbeFallbackError(reason) from local_exc
-
-        # Phase 2 (collective, entered only when every rank passed Phase 1):
-        # exchange descriptors and eagerly create all peer RDMA sessions.
-        assert local_desc_packed is not None
-        local_payload = (self._engine.get_engine_desc().pack(), local_desc_packed)
-        gathered: list[Any] = [None] * self._world_size
         torch.distributed.all_gather_object(
-            gathered, local_payload, group=self._cpu_group
+            gathered, local_meta, group=self._init_cpu_group
         )
 
         sess_exc: BaseException | None = None
@@ -829,6 +517,7 @@ class MoriIoRdmaEplbCommunicator(EplbCommunicator):
                 if peer == self._rank:
                     continue
                 peer_engine_packed, peer_desc_packed = gathered[peer]
+                peer_info = self._validate_peer_desc(peer, peer_desc_packed)
                 self._engine.register_remote_engine(
                     self._mori_io.EngineDesc.unpack(peer_engine_packed)
                 )
@@ -836,8 +525,8 @@ class MoriIoRdmaEplbCommunicator(EplbCommunicator):
                 session = self._engine.create_session(self._local_desc, peer_mem_desc)
                 if session is None:
                     raise RuntimeError(
-                        f"MoRIIO RDMA failed to create session rank {self._rank} -> "
-                        f"rank {peer}"
+                        f"MoRIIO {self._BACKEND_TAG} failed to create session "
+                        f"rank {self._rank} ({local_info}) -> rank {peer} ({peer_info})"
                     )
                 self._sessions[peer] = session
         except Exception as exc:
@@ -846,9 +535,7 @@ class MoriIoRdmaEplbCommunicator(EplbCommunicator):
                 raise
             sess_exc = exc
 
-        if probe_consensus and not _probe_all_ranks_ok(
-            self._cpu_group, sess_exc is None
-        ):
+        if probe_consensus and not group_agree(sess_exc is None, self._init_cpu_group):
             self.close()
             reason = (
                 f"{type(sess_exc).__name__}: {sess_exc}"
@@ -861,22 +548,34 @@ class MoriIoRdmaEplbCommunicator(EplbCommunicator):
         # (src_tensors, dst_rank, dst_slot, src_slot)
         self._sends: list[tuple[list[torch.Tensor], int, int, int]] = []
         logger.info(
-            "Initialized EPLB communicator: MoriIoRdmaEplbCommunicator "
-            "(rank=%d/%d, layer=%.1f MiB, total_rdma_slab=%.1f MiB, slots=%d)",
+            "Initialized EPLB communicator: %s "
+            "(rank=%d/%d, layer=%.1f MiB, total_slab=%.1f MiB, slots=%d, info=%s)",
+            type(self).__name__,
             self._rank,
             self._world_size,
             self._layer_bytes / (1 << 20),
             self._total_bytes / (1 << 20),
             self._num_buffers,
+            local_info,
         )
+
+    @abstractmethod
+    def _alloc_slab(
+        self, nbytes: int, device: torch.device, device_id: int
+    ) -> tuple[_ExternalPtrOwner | None, torch.Tensor]: ...
+
+    @abstractmethod
+    def _create_backend(self) -> None: ...
+
+    def _validate_local_desc(self, packed_desc: bytes) -> Any:
+        return "ok"
+
+    def _validate_peer_desc(self, peer: int, packed_desc: bytes) -> Any:
+        return "ok"
 
     @property
     def needs_recv_rows(self) -> bool:
         return True
-
-    @property
-    def owned_expert_buffer(self) -> list[torch.Tensor]:
-        return self._recv_buffers[0]
 
     @property
     def owned_expert_buffers(self) -> list[list[torch.Tensor]]:
@@ -889,14 +588,11 @@ class MoriIoRdmaEplbCommunicator(EplbCommunicator):
     def set_transfer_context(
         self,
         *,
-        layer_id: int,
-        old_p2l_layer: Sequence[int],
         recv_rows_by_rank: Sequence[dict[int, int]] | None = None,
-        src_slots_by_rank: Sequence[dict[int, int]] | None = None,
     ) -> None:
         assert (
             recv_rows_by_rank is not None
-        ), "MoriIoRdmaEplbCommunicator requires recv_rows_by_rank"
+        ), f"{type(self).__name__} requires recv_rows_by_rank"
         self._recv_rows_by_rank = recv_rows_by_rank
 
     def add_send(
@@ -916,14 +612,14 @@ class MoriIoRdmaEplbCommunicator(EplbCommunicator):
         logical_expert_id: int,
         dst_slot: int,
     ) -> None:
-        # No-op: sender pushes into our registered RDMA recv_buffer in execute().
+        # No-op: sender pushes into our registered recv_buffer in execute().
         pass
 
     def execute(self) -> None:
         sends = self._sends
         self._sends = []
 
-        # 1. Stage each unique outgoing local expert row into the RDMA send slab.
+        # 1. Stage each unique outgoing local expert row into the send slab.
         staged_slots: set[int] = set()
         if sends:
             with _stream_ctx(self._stream):
@@ -963,11 +659,12 @@ class MoriIoRdmaEplbCommunicator(EplbCommunicator):
             status.Wait()
             if not status.Succeeded():
                 raise RuntimeError(
-                    f"MoRIIO RDMA EPLB batch_write rank {self._rank} -> "
-                    f"{dst_rank} failed: code={status.Code()} msg={status.Message()}"
+                    f"MoRIIO {self._BACKEND_TAG} EPLB batch_write rank "
+                    f"{self._rank} -> {dst_rank} failed: "
+                    f"code={status.Code()} msg={status.Message()}"
                 )
 
-        # 4. Post-write barrier: every incoming RDMA write has landed.
+        # 4. Post-write barrier: every incoming push has landed in recv_buffer.
         _cpu_barrier(self._cpu_group)
 
     def close(self) -> None:
@@ -975,142 +672,289 @@ class MoriIoRdmaEplbCommunicator(EplbCommunicator):
         self._local_desc = None
         self._engine = None
         self._recv_buffers = []
-        self._recv_buffer = []
         self._send_staging = []
         self._flat_u8 = None
+        owner = self._owner
+        self._owner = None
+        if owner is not None:
+            owner.release()
 
 
 # ---------------------------------------------------------------------------
-# Backend 3: MoRI CCO Symmetric Window (``mori_cco``, intra-node direct P2P)
+# Backend 1: MoRIIO FABRIC (``mori_io_fabric``)
+# ---------------------------------------------------------------------------
+
+
+class MoriIoFabricEplbCommunicator(_MoriIoSlabCommunicator):
+    """Symmetric-memory sender-push EPLB over MoRIIO ``BackendType.FABRIC``.
+
+    Allocates one fabric-exportable VMM slab of
+    ``(num_buffers + 1) * layer_bytes`` per rank via ``mori.io.fabric_alloc``.
+    Works both intra-node (XGMI) and cross-node inside an AMD Helios UALoE
+    vPOD, with zero RCCL usage and CPU-only Gloo barriers.
+    """
+
+    _BACKEND_TAG = "FABRIC"
+
+    def __init__(
+        self,
+        *,
+        cpu_group: Any,
+        runtime_cpu_group: Any = None,
+        rank: int,
+        world_size: int,
+        template_layer: Sequence[torch.Tensor],
+        expert_weights_of_layer: dict[int, list[torch.Tensor]] | None = None,
+        num_buffers: int = 1,
+        fabric_num_streams: int = 16,
+        fabric_num_events: int = 16,
+        local_ip: str | None = None,
+        mori_io_module: Any = None,
+        probe_consensus: bool = False,
+    ) -> None:
+        self._fabric_num_streams = int(fabric_num_streams)
+        self._fabric_num_events = int(fabric_num_events)
+        super().__init__(
+            cpu_group=cpu_group,
+            runtime_cpu_group=runtime_cpu_group,
+            rank=rank,
+            world_size=world_size,
+            template_layer=template_layer,
+            expert_weights_of_layer=expert_weights_of_layer,
+            num_buffers=num_buffers,
+            local_ip=local_ip,
+            mori_io_module=mori_io_module,
+            probe_consensus=probe_consensus,
+        )
+
+    def _alloc_slab(
+        self, nbytes: int, device: torch.device, device_id: int
+    ) -> tuple[_ExternalPtrOwner, torch.Tensor]:
+        with (
+            torch.cuda.device(device_id)
+            if device.type == "cuda"
+            else contextlib.nullcontext()
+        ):
+            try:
+                ptr = self._mori_io.fabric_alloc(nbytes, device_id)
+            except Exception:
+                _clear_hip_last_error()
+                raise
+            if not ptr:
+                _clear_hip_last_error()
+                raise RuntimeError(
+                    f"mori.io.fabric_alloc({nbytes}, dev={device_id}) returned NULL"
+                )
+            owner = _ExternalPtrOwner(ptr, nbytes, free_fn=self._mori_io.fabric_free)
+            try:
+                flat = _wrap_external_ptr(owner, device, "fabric_alloc buffer")
+                flat.zero_()
+            except BaseException:
+                owner.release()
+                raise
+            return owner, flat
+
+    def _create_backend(self) -> None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            self._engine.create_backend(
+                self._mori_io.BackendType.FABRIC,
+                self._mori_io.FabricBackendConfig(
+                    self._fabric_num_streams, self._fabric_num_events
+                ),
+            )
+
+    def _validate_local_desc(self, packed_desc: bytes) -> str:
+        has_handle, local_vpod = _desc_fabric_info(packed_desc)
+        if not has_handle:
+            assert self._flat_u8 is not None
+            raise RuntimeError(
+                f"MoRIIO FABRIC buffer at {self._flat_u8.data_ptr():#x} "
+                f"({self._total_bytes} B) has no fabric handle; device "
+                f"{self._device_id} cannot export fabric memory"
+            )
+        return f"vpod={local_vpod}"
+
+    def _validate_peer_desc(self, peer: int, packed_desc: bytes) -> str:
+        peer_has_handle, peer_vpod = _desc_fabric_info(packed_desc)
+        if not peer_has_handle:
+            raise RuntimeError(
+                f"MoRIIO FABRIC peer rank {peer} buffer has no fabric handle"
+            )
+        return f"vpod={peer_vpod}"
+
+
+# ---------------------------------------------------------------------------
+# Backend 2: MoRIIO RDMA (``mori_io_rdma``, pre-registered staging slab)
+# ---------------------------------------------------------------------------
+
+
+class MoriIoRdmaEplbCommunicator(_MoriIoSlabCommunicator):
+    """Sender-push RDMA EPLB over MoRIIO ``BackendType.RDMA`` using a single
+    pre-registered staging slab allocated once at startup (before KV cache
+    sizing).
+
+    Design notes:
+      - Registers only this ``(num_buffers + 1) * layer_bytes`` slab with the
+        NIC once in ``__init__`` (avoiding per-layer live-weight NIC pinning
+        and mid-serving KFD pinned-memory accounting issues). Note: slabs
+        exceeding the NIC's single-MR limit (~2 GiB on Pensando AINIC, e.g.
+        very small EP with large models) are not chunked here.
+      - Creates all ``world_size - 1`` peer RDMA sessions eagerly in
+        ``__init__`` so QP setup and memory pinning happen at startup.
+      - Uses ``PollCqMode.POLLING`` (matching ``moriio_connector.py`` —
+        upstream ``PollCqMode.EVENT`` hangs on Pensando ``ionic`` CQ channels
+        under concurrent ``batch_write``) with ``num_worker_threads=1``.
+    """
+
+    _BACKEND_TAG = "RDMA"
+
+    def __init__(
+        self,
+        *,
+        cpu_group: Any,
+        runtime_cpu_group: Any = None,
+        rank: int,
+        world_size: int,
+        template_layer: Sequence[torch.Tensor] | None = None,
+        expert_weights_of_layer: dict[int, list[torch.Tensor]] | None = None,
+        num_buffers: int = 1,
+        qp_per_transfer: int = 4,
+        num_worker_threads: int = 1,
+        local_ip: str | None = None,
+        mori_io_module: Any = None,
+        probe_consensus: bool = False,
+    ) -> None:
+        if template_layer is None and expert_weights_of_layer:
+            template_layer = expert_weights_of_layer[min(expert_weights_of_layer)]
+        if not template_layer:
+            raise ValueError("MoriIoRdmaEplbCommunicator requires non-empty weights")
+        self._qp_per_transfer = int(qp_per_transfer)
+        self._num_worker_threads = int(num_worker_threads)
+        super().__init__(
+            cpu_group=cpu_group,
+            runtime_cpu_group=runtime_cpu_group,
+            rank=rank,
+            world_size=world_size,
+            template_layer=template_layer,
+            expert_weights_of_layer=expert_weights_of_layer,
+            num_buffers=num_buffers,
+            local_ip=local_ip,
+            mori_io_module=mori_io_module,
+            probe_consensus=probe_consensus,
+        )
+
+    def _alloc_slab(
+        self, nbytes: int, device: torch.device, device_id: int
+    ) -> tuple[None, torch.Tensor]:
+        return None, torch.zeros(nbytes, dtype=torch.uint8, device=device)
+
+    def _create_backend(self) -> None:
+        poll_mode = self._mori_io.PollCqMode.POLLING
+        rdma_cfg = self._mori_io.RdmaBackendConfig(
+            self._qp_per_transfer,
+            -1,
+            self._num_worker_threads,
+            poll_mode,
+            False,
+        )
+        self._engine.create_backend(self._mori_io.BackendType.RDMA, rdma_cfg)
+
+
+# ---------------------------------------------------------------------------
+# Backend 3: MoRI CCO Symmetric Window (``mori_cco``, unified LSA direct P2P)
 # ---------------------------------------------------------------------------
 
 
 def _resolve_cco_lsa_ptrs(
     cco_comm: Any,
-    window: Any,
     local_ptr: int,
     world_size: int,
-    device: torch.device,
     *,
     cpu_group: Any = None,
     expected_rank: int | None = None,
     total_bytes: int = 0,
     probe_consensus: bool = False,
 ) -> tuple[list[int], Any]:
-    """Resolve every peer rank's direct P2P base pointer for a MoRI CCO window.
+    """Resolve every peer rank's direct P2P base pointer for a MoRI CCO window
+    via ``cco_comm.create_dev_comm()`` flat LSA VA geometry
+    (``flat_base + peer_lsa_rank * per_rank_size + peer_local_offset``).
 
-    Returns ``(peer_ptrs, dev_comm_handle)`` where ``dev_comm_handle`` (if
-    created) must stay alive for the lifetime of the communicator.
-
-    Resolution order:
-      1. ``window.lsa_ptr(rank, 0)`` if exposed directly by the wheel.
-      2. ``cco_comm.create_dev_comm()`` flat LSA VA geometry
-         (``flat_base + peer_lsa_rank * per_rank_size + peer_local_offset``),
-         the standard host-side API in ``mori.cco.Communicator``.
-      3. 1-wave FlyDSL fallback querying ``mori.cco.device.flydsl.Window``.
+    Returns ``(peer_ptrs, dev_comm_handle)`` where ``dev_comm_handle`` must
+    stay alive for the lifetime of the communicator.
     """
-    if hasattr(window, "lsa_ptr"):
-        return [int(window.lsa_ptr(r, 0)) for r in range(world_size)], None
-
-    if hasattr(cco_comm, "create_dev_comm"):
-        dev_comm = None
-        dev_exc: BaseException | None = None
-        try:
-            dev_comm = cco_comm.create_dev_comm()
-        except Exception as exc:
-            _clear_hip_last_error()
-            if not probe_consensus:
-                raise
-            dev_exc = exc
-
-        if probe_consensus and not _probe_all_ranks_ok(
-            cpu_group, dev_exc is None and dev_comm is not None
-        ):
-            if dev_comm is not None and hasattr(dev_comm, "close"):
-                with contextlib.suppress(Exception):
-                    dev_comm.close()
-            reason = (
-                f"{type(dev_exc).__name__}: {dev_exc}"
-                if dev_exc is not None
-                else "create_dev_comm failed on peer rank"
-            )
-            raise _ProbeFallbackError(reason) from dev_exc
-
-        assert dev_comm is not None
-        try:
-            if hasattr(cco_comm, "barrier"):
-                cco_comm.barrier()
-            flat_base = int(dev_comm.flat_base)
-            per_rank_size = int(dev_comm.per_rank_size)
-            lsa_rank = int(dev_comm.lsa_rank)
-            lsa_size = int(dev_comm.lsa_size)
-            lsa_ok = lsa_size >= world_size
-            if probe_consensus:
-                if not _probe_all_ranks_ok(cpu_group, lsa_ok):
-                    raise _ProbeFallbackError(
-                        f"mori.cco lsa_size={lsa_size} < world_size={world_size}; "
-                        "EP ranks do not share one LSA P2P/fabric domain"
-                    )
-            elif not lsa_ok:
-                raise RuntimeError(
-                    f"mori.cco lsa_size={lsa_size} < world_size={world_size}; "
-                    "all EP ranks must share one LSA P2P/fabric domain"
-                )
-            local_off = int(local_ptr) - (flat_base + lsa_rank * per_rank_size)
-            if local_off < 0 or (local_off + int(total_bytes)) > per_rank_size:
-                raise RuntimeError(
-                    f"mori.cco local_ptr={local_ptr:#x} out of LSA slot bounds "
-                    f"(flat_base={flat_base:#x}, lsa_rank={lsa_rank}, "
-                    f"per_rank_size={per_rank_size}, local_off={local_off}, "
-                    f"total_bytes={total_bytes})"
-                )
-            if cpu_group is not None and world_size > 1:
-                gathered: list[Any] = [None] * world_size
-                torch.distributed.all_gather_object(
-                    gathered, (lsa_rank, local_off), group=cpu_group
-                )
-                peer_ptrs = [
-                    flat_base + int(peer_lsa_rank) * per_rank_size + int(peer_off)
-                    for peer_lsa_rank, peer_off in gathered
-                ]
-            else:
-                if expected_rank is not None and lsa_rank != expected_rank:
-                    raise RuntimeError(
-                        f"mori.cco lsa_rank={lsa_rank} != expected rank={expected_rank}"
-                    )
-                peer_ptrs = [
-                    flat_base + r * per_rank_size + local_off
-                    for r in range(world_size)
-                ]
-        except BaseException:
-            if hasattr(dev_comm, "close"):
-                with contextlib.suppress(Exception):
-                    dev_comm.close()
+    dev_comm = None
+    dev_exc: BaseException | None = None
+    try:
+        dev_comm = cco_comm.create_dev_comm()
+    except Exception as exc:
+        _clear_hip_last_error()
+        if not probe_consensus:
             raise
-        return peer_ptrs, dev_comm
+        dev_exc = exc
 
-    import flydsl.compiler as flyc
-    import flydsl.expr as fx
-    import mori.cco.device.flydsl as cco_dev
-    from aiter.ops.flydsl.kernels.tensor_shim import ptr_buf_tensor
+    if probe_consensus and not group_agree(
+        dev_exc is None and dev_comm is not None, cpu_group
+    ):
+        if dev_comm is not None:
+            with contextlib.suppress(Exception):
+                dev_comm.close()
+        reason = (
+            f"{type(dev_exc).__name__}: {dev_exc}"
+            if dev_exc is not None
+            else "create_dev_comm failed on peer rank"
+        )
+        raise _ProbeFallbackError(reason) from dev_exc
 
-    addr_out = torch.empty((world_size,), dtype=torch.int64, device=device)
-
-    @flyc.kernel(name=f"eplb_cco_lsa_table_n{world_size}", known_block_size=[64, 1, 1])
-    def _kernel(handle: fx.Int64, out_ptr: fx.Int64):
-        tid = fx.Int32(fx.thread_idx.x)
-        if tid < fx.Int32(world_size):
-            out = ptr_buf_tensor(out_ptr, fx.Int64)
-            out[tid] = fx.Int64(cco_dev.Window(handle).lsa_ptr(tid, 0))
-
-    @flyc.jit
-    def _launch(handle: fx.Int64, out_ptr: fx.Int64):
-        _kernel(handle, out_ptr).launch(grid=(1, 1, 1), block=(64, 1, 1))
-
-    handle_val = int(getattr(window, "handle", window))
-    _launch(fx.Int64(handle_val), fx.Int64(addr_out.data_ptr()))
-    torch.cuda.synchronize(device)
-    return [int(x) for x in addr_out.cpu().tolist()], None
+    assert dev_comm is not None
+    try:
+        cco_comm.barrier()
+        flat_base = int(dev_comm.flat_base)
+        per_rank_size = int(dev_comm.per_rank_size)
+        lsa_rank = int(dev_comm.lsa_rank)
+        lsa_size = int(dev_comm.lsa_size)
+        lsa_ok = lsa_size >= world_size
+        if probe_consensus:
+            if not group_agree(lsa_ok, cpu_group):
+                raise _ProbeFallbackError(
+                    f"mori.cco lsa_size={lsa_size} < world_size={world_size}; "
+                    "EP ranks do not share one LSA P2P/fabric domain"
+                )
+        elif not lsa_ok:
+            raise RuntimeError(
+                f"mori.cco lsa_size={lsa_size} < world_size={world_size}; "
+                "all EP ranks must share one LSA P2P/fabric domain"
+            )
+        local_off = int(local_ptr) - (flat_base + lsa_rank * per_rank_size)
+        if local_off < 0 or (local_off + int(total_bytes)) > per_rank_size:
+            raise RuntimeError(
+                f"mori.cco local_ptr={local_ptr:#x} out of LSA slot bounds "
+                f"(flat_base={flat_base:#x}, lsa_rank={lsa_rank}, "
+                f"per_rank_size={per_rank_size}, local_off={local_off}, "
+                f"total_bytes={total_bytes})"
+            )
+        if cpu_group is not None and world_size > 1:
+            gathered: list[Any] = [None] * world_size
+            torch.distributed.all_gather_object(
+                gathered, (lsa_rank, local_off), group=cpu_group
+            )
+            peer_ptrs = [
+                flat_base + int(peer_lsa_rank) * per_rank_size + int(peer_off)
+                for peer_lsa_rank, peer_off in gathered
+            ]
+        else:
+            if expected_rank is not None and lsa_rank != expected_rank:
+                raise RuntimeError(
+                    f"mori.cco lsa_rank={lsa_rank} != expected rank={expected_rank}"
+                )
+            peer_ptrs = [
+                flat_base + r * per_rank_size + local_off for r in range(world_size)
+            ]
+    except BaseException:
+        with contextlib.suppress(Exception):
+            dev_comm.close()
+        raise
+    return peer_ptrs, dev_comm
 
 
 _CCO_P2P_KERNEL: Any = None
@@ -1227,15 +1071,17 @@ def _coalesce_ptr_copies(
 
 
 class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
-    """Direct peer-pointer symmetric-memory EPLB over ``mori.cco`` (intra-node).
+    """Direct peer-pointer symmetric-memory EPLB over ``mori.cco`` (unified LSA
+    domain, intra-node XGMI or cross-node scale-up fabric).
 
-    1:1 port of vLLM's ``SymmMemEplbCommunicator`` adapted for ROCm / CCO:
-      - Allocates one symmetric receive buffer via ``cco_comm.alloc_mem`` +
-        ``cco_comm.register_window`` and maps every peer's direct P2P LSA
-        address into typed ``_peer_buffers[dst_rank]`` tensor views.
+    Design:
+      - Allocates one symmetric receive ring buffer (``num_buffers * layer_bytes``)
+        via ``cco_comm.alloc_mem`` + ``cco_comm.register_window``, resolves
+        every peer's flat LSA VA via ``cco_comm.create_dev_comm()``, and wraps
+        ONLY the local receive window into typed PyTorch tensor views on CUDA.
       - Senders write directly from live PyTorch weights into peers' symmetric
-        receive buffers via a single batched persistent Triton kernel targeting
-        peer LSA pointers (zero send staging copy, zero RCCL, zero HIP
+        receive windows via a single batched persistent Triton kernel targeting
+        raw int64 peer LSA VAs (zero send staging copy, zero RCCL, zero HIP
         memcpy onto peer CCO windows, bounded CU footprint).
       - Uses CPU-only Gloo barriers so cooperative MegaMoE kernels never
         deadlock.
@@ -1245,9 +1091,11 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
         self,
         *,
         cpu_group: Any,
+        runtime_cpu_group: Any = None,
         rank: int,
         world_size: int,
         template_layer: Sequence[torch.Tensor],
+        expert_weights_of_layer: dict[int, list[torch.Tensor]] | None = None,
         num_buffers: int = 1,
         cco_comm: Any = None,
         mori_cco_module: Any = None,
@@ -1257,8 +1105,12 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
             raise ValueError("MoriCcoSymmMemEplbCommunicator requires non-empty layer")
         if int(num_buffers) < 1:
             raise ValueError(f"num_buffers must be >= 1, got {num_buffers}")
+        _validate_uniform_layers(template_layer, expert_weights_of_layer)
 
-        self._cpu_group = cpu_group
+        self._init_cpu_group = cpu_group
+        self._cpu_group = (
+            runtime_cpu_group if runtime_cpu_group is not None else cpu_group
+        )
         self._rank = int(rank)
         self._world_size = int(world_size)
         self._num_buffers = int(num_buffers)
@@ -1274,9 +1126,7 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
         self._peer_owners: list[_ExternalPtrOwner] = []
         self._peer_base_ptrs: list[int] = []
         self._peer_buffers_by_slot: list[list[list[torch.Tensor]]] = []
-        self._peer_buffers: list[list[torch.Tensor]] = []
         self._recv_buffers: list[list[torch.Tensor]] = []
-        self._recv_buffer: list[torch.Tensor] = []
         self._desc_src_h: torch.Tensor | None = None
         self._desc_dst_h: torch.Tensor | None = None
         self._desc_sz_h: torch.Tensor | None = None
@@ -1294,9 +1144,8 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
         # Phase 1 (purely local, no collectives): verify mori.cco importable
         # and, on CUDA, pre-allocate descriptor buffers + warm up the batched
         # Triton P2P copy kernel BEFORE any rank enters Gloo or MoRI
-        # collectives. A single-rank failure (import, pinned-memory alloc, or
-        # Triton JIT) therefore falls back via consensus instead of aborting
-        # symm_mem after collective window registration.
+        # collectives. A single-rank failure therefore falls back via consensus
+        # instead of aborting symm_mem after collective window registration.
         local_exc: BaseException | None = None
         try:
             if cco_comm is None and mori_cco_module is None:
@@ -1304,15 +1153,19 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
             if _use_cco_p2p_kernel(device):
                 with dev_ctx:
                     kernel = _get_cco_p2p_copy_kernel()
-                    if kernel is not None:
-                        self._p2p_kernel = kernel
-                        num_local = int(template_layer[0].shape[0])
-                        init_cap = max(
-                            64, num_local * self._world_size * len(template_layer)
+                    if kernel is None:
+                        raise RuntimeError(
+                            "MoriCcoSymmMemEplbCommunicator requires Triton on "
+                            "CUDA for direct peer-VA P2P copies"
                         )
-                        self._alloc_desc_buffers(init_cap)
-                        assert self._desc_src_d is not None
-                        self._warmup_p2p_kernel(int(self._desc_src_d.data_ptr()))
+                    self._p2p_kernel = kernel
+                    num_local = int(template_layer[0].shape[0])
+                    init_cap = max(
+                        64, num_local * self._world_size * len(template_layer)
+                    )
+                    self._alloc_desc_buffers(init_cap)
+                    assert self._desc_src_d is not None
+                    self._warmup_p2p_kernel(int(self._desc_src_d.data_ptr()))
         except Exception as exc:
             self._clear_desc_buffers()
             self._p2p_kernel = None
@@ -1320,9 +1173,7 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
                 raise
             local_exc = exc
 
-        if probe_consensus and not _probe_all_ranks_ok(
-            self._cpu_group, local_exc is None
-        ):
+        if probe_consensus and not group_agree(local_exc is None, self._init_cpu_group):
             self._clear_desc_buffers()
             self._p2p_kernel = None
             reason = (
@@ -1332,13 +1183,11 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
             )
             raise _ProbeFallbackError(reason) from local_exc
 
-        # Note: Do not gate on same hostname here — on Helios (gfx1250), a
-        # unified scale-up UALoE fabric spans multiple trays inside one vPOD
-        # with ``dev_comm.lsa_size == world_size``. Multi-node clusters without
-        # cross-node LSA (e.g. MI355X or cross-vPOD Helios) report
-        # ``lsa_size < world_size`` in ``_resolve_cco_lsa_ptrs`` and fall back
-        # cleanly via ``_ProbeFallbackError`` under ``probe_consensus=True``.
-
+        # Do not gate on same hostname: on Helios (gfx1250), one unified
+        # scale-up UALoE fabric spans multiple trays inside a vPOD with
+        # ``dev_comm.lsa_size == world_size``. Clusters without unified LSA
+        # report ``lsa_size < world_size`` in ``_resolve_cco_lsa_ptrs`` and
+        # fall back via ``_ProbeFallbackError`` under ``probe_consensus=True``.
         self._offsets, self._layer_bytes = _compute_layer_slab_layout(template_layer)
         self._tensor_row_bytes = [t.nbytes // int(t.shape[0]) for t in template_layer]
         self._total_bytes = self._num_buffers * self._layer_bytes
@@ -1360,8 +1209,8 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
                             self.close()
                             raise
                         uid_exc = exc
-                if probe_consensus and not _probe_all_ranks_ok(
-                    self._cpu_group, uid_exc is None
+                if probe_consensus and not group_agree(
+                    uid_exc is None, self._init_cpu_group
                 ):
                     self.close()
                     reason = (
@@ -1373,22 +1222,38 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
 
                 uids: list[Any] = [None] * self._world_size
                 torch.distributed.all_gather_object(
-                    uids, local_uid, group=self._cpu_group
+                    uids, local_uid, group=self._init_cpu_group
                 )
                 uid = uids[0]
-                cco_comm = comm_cls.init(
-                    self._world_size,
-                    self._rank,
-                    uid,
-                    per_rank_vmm=self._per_rank_vmm,
-                )
-                self._cco_comm = cco_comm
-                self._owns_comm = True
+
+                init_exc: BaseException | None = None
                 try:
+                    cco_comm = comm_cls.init(
+                        self._world_size,
+                        self._rank,
+                        uid,
+                        per_rank_vmm=self._per_rank_vmm,
+                    )
+                    self._cco_comm = cco_comm
+                    self._owns_comm = True
                     cco_comm.barrier()
-                except BaseException:
+                except Exception as exc:
+                    _clear_hip_last_error()
+                    if not probe_consensus:
+                        self.close()
+                        raise
+                    init_exc = exc
+
+                if probe_consensus and not group_agree(
+                    init_exc is None, self._init_cpu_group
+                ):
                     self.close()
-                    raise
+                    reason = (
+                        f"{type(init_exc).__name__}: {init_exc}"
+                        if init_exc is not None
+                        else "mori.cco.Communicator.init failed on peer rank"
+                    )
+                    raise _ProbeFallbackError(reason) from init_exc
             else:
                 self._cco_comm = cco_comm
                 self._owns_comm = False
@@ -1407,8 +1272,9 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
                     raise
                 alloc_exc = exc
 
-            if probe_consensus and not _probe_all_ranks_ok(
-                self._cpu_group, alloc_exc is None and self._local_raw is not None
+            if probe_consensus and not group_agree(
+                alloc_exc is None and self._local_raw is not None,
+                self._init_cpu_group,
             ):
                 self.close()
                 reason = (
@@ -1418,34 +1284,71 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
                 )
                 raise _ProbeFallbackError(reason) from alloc_exc
 
-            # Collective window registration + DevComm creation: a rank-local
-            # failure here would leave peers waiting inside MoRI's collective,
-            # so treat failures from here onward as fatal (no fallback), while
-            # still cleaning up local handles before propagating.
+            # Collective window registration + DevComm LSA pointer resolution:
+            # under probe_consensus=True, create_dev_comm failure or
+            # lsa_size < world_size raises _ProbeFallbackError after consensus
+            # and releases all local handles cleanly via self.close().
             try:
-                local_ptr = (
-                    int(self._local_raw.ptr)
-                    if hasattr(self._local_raw, "ptr")
-                    else int(self._local_raw.data_ptr())
-                )
-                local_size = int(getattr(self._local_raw, "size", self._alloc_bytes))
+                local_ptr = int(self._local_raw.ptr)
+                local_size = int(self._local_raw.size)
                 self._window = self._cco_comm.register_window(local_ptr, local_size)
                 self._dev_comm = None
-
-                # Mock windows (CPU/unit-test fakes) expose get_peer_tensor and
-                # do not use the Triton peer-pointer kernel.
-                use_mock_tensors = hasattr(self._window, "get_peer_tensor")
-                if use_mock_tensors:
-                    self._p2p_kernel = None
-                    self._clear_desc_buffers()
                 self._peer_owners = []
                 self._peer_base_ptrs = []
                 self._peer_buffers_by_slot = []
 
-                if use_mock_tensors:
-                    peer_flats = [
-                        self._window.get_peer_tensor(r) for r in range(self._world_size)
-                    ]
+                peer_ptrs, self._dev_comm = _resolve_cco_lsa_ptrs(
+                    self._cco_comm,
+                    local_ptr,
+                    self._world_size,
+                    cpu_group=self._init_cpu_group,
+                    expected_rank=self._rank,
+                    total_bytes=self._total_bytes,
+                    probe_consensus=probe_consensus,
+                )
+                for r, ptr in enumerate(peer_ptrs):
+                    if not ptr:
+                        raise RuntimeError(
+                            f"mori.cco peer LSA pointer for rank {r} is NULL "
+                            f"on rank {self._rank}"
+                        )
+                self._peer_base_ptrs = peer_ptrs
+
+                # On CUDA, wrap ONLY our local window allocation as PyTorch
+                # views for ``owned_expert_buffers``; remote peer pointers stay
+                # raw int64 VAs for the Triton P2P kernel.
+                local_owner = _ExternalPtrOwner(
+                    peer_ptrs[self._rank], self._total_bytes, free_fn=None
+                )
+                self._peer_owners.append(local_owner)
+                local_flat = _wrap_external_ptr(local_owner, device, "local CCO window")
+                self._recv_buffers = [
+                    _slice_layer_views(
+                        local_flat,
+                        template_layer,
+                        self._offsets,
+                        base_offset=s * self._layer_bytes,
+                    )
+                    for s in range(self._num_buffers)
+                ]
+
+                if self._p2p_kernel is None:
+                    # Non-CUDA host execution (CPU unit tests): alias peer host
+                    # LSA buffers directly so execute() copies into peers' slabs.
+                    peer_flats: list[torch.Tensor] = []
+                    for r, ptr in enumerate(peer_ptrs):
+                        if r == self._rank:
+                            peer_flats.append(local_flat)
+                        else:
+                            owner = _ExternalPtrOwner(
+                                ptr, self._total_bytes, free_fn=None
+                            )
+                            self._peer_owners.append(owner)
+                            peer_flats.append(
+                                _wrap_external_ptr(
+                                    owner, device, f"peer {r} CCO window"
+                                )
+                            )
                     self._peer_buffers_by_slot = [
                         [
                             _slice_layer_views(
@@ -1458,93 +1361,7 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
                         ]
                         for s in range(self._num_buffers)
                     ]
-                    self._peer_buffers = self._peer_buffers_by_slot[0]
-                    self._recv_buffers = [
-                        self._peer_buffers_by_slot[s][self._rank]
-                        for s in range(self._num_buffers)
-                    ]
-                else:
-                    peer_ptrs, self._dev_comm = _resolve_cco_lsa_ptrs(
-                        self._cco_comm,
-                        self._window,
-                        local_ptr,
-                        self._world_size,
-                        device,
-                        cpu_group=self._cpu_group,
-                        expected_rank=self._rank,
-                        total_bytes=self._total_bytes,
-                        probe_consensus=probe_consensus,
-                    )
-                    for r, ptr in enumerate(peer_ptrs):
-                        if not ptr:
-                            raise RuntimeError(
-                                f"mori.cco peer LSA pointer for rank {r} is NULL "
-                                f"on rank {self._rank}"
-                            )
-                    self._peer_base_ptrs = peer_ptrs
 
-                    # Always wrap ONLY our local window allocation as PyTorch
-                    # views for ``owned_expert_buffers``. Remote peer pointers
-                    # stay raw int64 VAs when using the Triton P2P kernel so
-                    # PyTorch never calls ``hipPointerGetAttributes`` or
-                    # implicit peer copies on remote VMM pointers during
-                    # ``torch.as_tensor``.
-                    local_owner = _ExternalPtrOwner(
-                        peer_ptrs[self._rank], self._total_bytes, free_fn=None
-                    )
-                    self._peer_owners.append(local_owner)
-                    local_flat = torch.as_tensor(local_owner, device=device)
-                    if local_flat.data_ptr() != peer_ptrs[self._rank]:
-                        raise RuntimeError(
-                            "torch.as_tensor copied local CCO window instead of "
-                            f"aliasing ({local_flat.data_ptr():#x} != "
-                            f"{peer_ptrs[self._rank]:#x})"
-                        )
-                    self._recv_buffers = [
-                        _slice_layer_views(
-                            local_flat,
-                            template_layer,
-                            self._offsets,
-                            base_offset=s * self._layer_bytes,
-                        )
-                        for s in range(self._num_buffers)
-                    ]
-
-                    if self._p2p_kernel is None:
-                        peer_flats = []
-                        for r, ptr in enumerate(peer_ptrs):
-                            if r == self._rank:
-                                peer_flats.append(local_flat)
-                            else:
-                                owner = _ExternalPtrOwner(
-                                    ptr, self._total_bytes, free_fn=None
-                                )
-                                self._peer_owners.append(owner)
-                                t_flat = torch.as_tensor(owner, device=device)
-                                if t_flat.data_ptr() != ptr:
-                                    raise RuntimeError(
-                                        f"torch.as_tensor copied peer {r} CCO window "
-                                        f"instead of aliasing ({t_flat.data_ptr():#x} "
-                                        f"!= {ptr:#x})"
-                                    )
-                                peer_flats.append(t_flat)
-                        self._peer_buffers_by_slot = [
-                            [
-                                _slice_layer_views(
-                                    peer_flats[r],
-                                    template_layer,
-                                    self._offsets,
-                                    base_offset=s * self._layer_bytes,
-                                )
-                                for r in range(self._world_size)
-                            ]
-                            for s in range(self._num_buffers)
-                        ]
-                        self._peer_buffers = self._peer_buffers_by_slot[0]
-                    else:
-                        self._peer_buffers = []
-
-                self._recv_buffer = self._recv_buffers[0]
                 self._recv_rows_by_rank: Sequence[dict[int, int]] = []
                 # (src_tensors, dst_rank, dst_slot)
                 self._sends: list[tuple[list[torch.Tensor], int, int]] = []
@@ -1631,11 +1448,16 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
             for src_t, t_off, row_bytes in zip(
                 src_tensors, self._offsets, self._tensor_row_bytes
             ):
+                if src_t.nbytes != row_bytes:
+                    raise ValueError(
+                        f"CCO P2P send tensor size mismatch: got {src_t.nbytes} B, "
+                        f"expected {row_bytes} B"
+                    )
                 if not src_t.is_contiguous():
                     src_t = src_t.contiguous()
                     keepalive.append(src_t)
                 dst_ptr = peer_base + t_off + dst_slot * row_bytes
-                raw_ops.append((src_t.data_ptr(), dst_ptr, src_t.nbytes))
+                raw_ops.append((src_t.data_ptr(), dst_ptr, row_bytes))
 
         ops = _coalesce_ptr_copies(raw_ops)
         if not ops:
@@ -1645,11 +1467,10 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
         assert self._desc_src_h is not None and self._desc_src_d is not None
         assert self._desc_dst_h is not None and self._desc_dst_d is not None
         assert self._desc_sz_h is not None and self._desc_sz_d is not None
-        if num_ops > self._desc_src_h.shape[0]:
-            self._alloc_desc_buffers(num_ops)
-            assert self._desc_src_h is not None and self._desc_src_d is not None
-            assert self._desc_dst_h is not None and self._desc_dst_d is not None
-            assert self._desc_sz_h is not None and self._desc_sz_d is not None
+        assert num_ops <= self._desc_src_h.shape[0], (
+            f"CCO P2P descriptor count {num_ops} exceeds pre-allocated "
+            f"capacity {self._desc_src_h.shape[0]}"
+        )
 
         src_row = self._desc_src_h
         dst_row = self._desc_dst_h
@@ -1676,10 +1497,6 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
         return True
 
     @property
-    def owned_expert_buffer(self) -> list[torch.Tensor]:
-        return self._recv_buffers[0]
-
-    @property
     def owned_expert_buffers(self) -> list[list[torch.Tensor]]:
         return self._recv_buffers
 
@@ -1690,10 +1507,7 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
     def set_transfer_context(
         self,
         *,
-        layer_id: int,
-        old_p2l_layer: Sequence[int],
         recv_rows_by_rank: Sequence[dict[int, int]] | None = None,
-        src_slots_by_rank: Sequence[dict[int, int]] | None = None,
     ) -> None:
         assert (
             recv_rows_by_rank is not None
@@ -1749,18 +1563,17 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
 
     def close(self) -> None:
         self._peer_buffers_by_slot.clear()
-        self._peer_buffers.clear()
         self._recv_buffers.clear()
-        self._recv_buffer = []
         self._peer_owners.clear()
         self._peer_base_ptrs.clear()
         self._clear_desc_buffers()
-        for attr in ("_dev_comm", "_window", "_local_raw"):
-            res = getattr(self, attr, None)
-            setattr(self, attr, None)
-            if res is not None and hasattr(res, "close"):
-                with contextlib.suppress(Exception):
-                    res.close()
+        dev_comm = self._dev_comm
+        self._dev_comm = None
+        if dev_comm is not None:
+            with contextlib.suppress(Exception):
+                dev_comm.close()
+        self._window = None
+        self._local_raw = None
         if self._owns_comm and self._cco_comm is not None:
             comm = self._cco_comm
             self._cco_comm = None
@@ -1773,19 +1586,10 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
 # ---------------------------------------------------------------------------
 
 
-def _probe_all_ranks_ok(cpu_group: Any, local_ok: bool) -> bool:
-    """Return True iff every rank in ``cpu_group`` reports ``local_ok=True``."""
-    err = int(not local_ok)
-    if cpu_group is None:
-        return err == 0
-    flag = torch.tensor([err], dtype=torch.int32, device="cpu")
-    torch.distributed.all_reduce(flag, group=cpu_group)
-    return int(flag[0].item()) == 0
-
-
 def _auto_select_symm_mem_communicator(
     *,
     cpu_group: Any,
+    runtime_cpu_group: Any = None,
     rank: int,
     world_size: int,
     expert_weights_of_layer: dict[int, list[torch.Tensor]],
@@ -1799,15 +1603,11 @@ def _auto_select_symm_mem_communicator(
       ``mori_cco`` -> ``mori_io_fabric`` -> ``mori_io_rdma``
 
     ``mori_cco`` works both intra-node and across nodes inside a unified
-    scale-up LSA / Helios UALoE fabric domain (``lsa_size == world_size``),
+    scale-up LSA / Helios UALoE fabric domain (``lsa_size >= world_size``),
     and falls back cleanly via ``_ProbeFallbackError`` when ranks span
     multiple LSA domains (e.g. multi-node MI355X or cross-vPOD Helios).
     """
-    hosts: list[Any] = [None] * int(world_size)
-    torch.distributed.all_gather_object(hosts, socket.gethostname(), group=cpu_group)
-    is_single_node = len(set(hosts)) == 1
     candidates = ("mori_cco", "mori_io_fabric", "mori_io_rdma")
-
     first_layer = expert_weights_of_layer[min(expert_weights_of_layer)]
     errors: list[str] = []
     for cand in candidates:
@@ -1815,9 +1615,11 @@ def _auto_select_symm_mem_communicator(
             if cand == "mori_cco":
                 comm: EplbCommunicator = MoriCcoSymmMemEplbCommunicator(
                     cpu_group=cpu_group,
+                    runtime_cpu_group=runtime_cpu_group,
                     rank=rank,
                     world_size=world_size,
                     template_layer=first_layer,
+                    expert_weights_of_layer=expert_weights_of_layer,
                     num_buffers=num_buffers,
                     cco_comm=cco_comm,
                     mori_cco_module=mori_cco_module,
@@ -1826,9 +1628,11 @@ def _auto_select_symm_mem_communicator(
             elif cand == "mori_io_fabric":
                 comm = MoriIoFabricEplbCommunicator(
                     cpu_group=cpu_group,
+                    runtime_cpu_group=runtime_cpu_group,
                     rank=rank,
                     world_size=world_size,
                     template_layer=first_layer,
+                    expert_weights_of_layer=expert_weights_of_layer,
                     num_buffers=num_buffers,
                     mori_io_module=mori_io_module,
                     probe_consensus=True,
@@ -1836,6 +1640,7 @@ def _auto_select_symm_mem_communicator(
             else:
                 comm = MoriIoRdmaEplbCommunicator(
                     cpu_group=cpu_group,
+                    runtime_cpu_group=runtime_cpu_group,
                     rank=rank,
                     world_size=world_size,
                     template_layer=first_layer,
@@ -1848,17 +1653,16 @@ def _auto_select_symm_mem_communicator(
             reason = str(exc) or "unavailable"
             errors.append(f"{cand}: {reason}")
             logger.warning(
-                "EPLB communicator='symm_mem' probe %s unavailable (%s); trying next fallback",
+                "EPLB communicator='symm_mem' probe %s unavailable (%s); "
+                "trying next fallback",
                 cand,
                 reason,
             )
             continue
 
         logger.info(
-            "EPLB communicator='symm_mem' auto-selected %s "
-            "(single_node=%s, slots=%d, rank=%d/%d)",
+            "EPLB communicator='symm_mem' auto-selected %s " "(slots=%d, rank=%d/%d)",
             cand,
-            is_single_node,
             comm.num_recv_buffers,
             rank,
             world_size,
@@ -1866,8 +1670,8 @@ def _auto_select_symm_mem_communicator(
         return comm
 
     raise RuntimeError(
-        f"EPLB communicator='symm_mem' found no usable MoRI backend "
-        f"(single_node={is_single_node}): " + "; ".join(errors)
+        "EPLB communicator='symm_mem' found no usable MoRI backend: "
+        + "; ".join(errors)
     )
 
 
@@ -1875,6 +1679,7 @@ def create_eplb_communicator(
     *,
     backend: str,
     cpu_group: Any,
+    runtime_cpu_group: Any = None,
     rank: int,
     world_size: int,
     expert_weights_of_layer: dict[int, list[torch.Tensor]],
@@ -1896,6 +1701,7 @@ def create_eplb_communicator(
     if name == "symm_mem":
         return _auto_select_symm_mem_communicator(
             cpu_group=cpu_group,
+            runtime_cpu_group=runtime_cpu_group,
             rank=rank,
             world_size=world_size,
             expert_weights_of_layer=expert_weights_of_layer,
@@ -1907,15 +1713,18 @@ def create_eplb_communicator(
     if name == "mori_io_fabric":
         return MoriIoFabricEplbCommunicator(
             cpu_group=cpu_group,
+            runtime_cpu_group=runtime_cpu_group,
             rank=rank,
             world_size=world_size,
             template_layer=first_layer,
+            expert_weights_of_layer=expert_weights_of_layer,
             num_buffers=num_buffers,
             mori_io_module=mori_io_module,
         )
     if name == "mori_io_rdma":
         return MoriIoRdmaEplbCommunicator(
             cpu_group=cpu_group,
+            runtime_cpu_group=runtime_cpu_group,
             rank=rank,
             world_size=world_size,
             template_layer=first_layer,
@@ -1926,9 +1735,11 @@ def create_eplb_communicator(
     if name == "mori_cco":
         return MoriCcoSymmMemEplbCommunicator(
             cpu_group=cpu_group,
+            runtime_cpu_group=runtime_cpu_group,
             rank=rank,
             world_size=world_size,
             template_layer=first_layer,
+            expert_weights_of_layer=expert_weights_of_layer,
             num_buffers=num_buffers,
             cco_comm=cco_comm,
             mori_cco_module=mori_cco_module,
@@ -1952,6 +1763,8 @@ class CpuGpuEvent:
         )
 
     def record(self, stream: torch.cuda.Stream | None = None) -> None:
+        if self._cpu_ev.is_set():
+            return
         if self._cuda_ev is not None:
             if stream is not None:
                 self._cuda_ev.record(stream)
@@ -1977,9 +1790,7 @@ class PendingLayerCommit:
     copy_plan: list[tuple[int, int]]
     new_meta: Any
     consumed_event: CpuGpuEvent
-    is_first: bool
     is_last: bool
-    all_layer_ids: list[int]
     buffer_slot: int = 0
     cancelled: bool = False
 
@@ -2013,7 +1824,7 @@ class AsyncEplbWorker:
              the FIFO ``pending_queue``.
       3. On each forward pass end, main thread calls
          ``try_consume_ready(main_cpu_group, commit_fn)``:
-           - One tiny 2-int32 CPU ``all_reduce`` on ``main_cpu_group`` ensures
+           - One tiny 2-int64 CPU ``all_reduce`` on ``main_cpu_group`` ensures
              every EP rank commits the exact same FIFO head layer on the exact
              same step.
            - ``commit_fn(pending)`` copies locally from
@@ -2034,9 +1845,7 @@ class AsyncEplbWorker:
         self._use_cuda = device.type == "cuda" and torch.cuda.is_available()
         self._communicator = communicator
         self._worker_cpu_group = (
-            worker_cpu_group
-            if worker_cpu_group is not None
-            else getattr(communicator, "_cpu_group", None)
+            worker_cpu_group if worker_cpu_group is not None else communicator.cpu_group
         )
         self._num_buffers = max(1, int(communicator.num_recv_buffers))
 
@@ -2118,15 +1927,16 @@ class AsyncEplbWorker:
             bg_stream = torch.cuda.Stream(device=self._device)
         self._communicator.set_stream(bg_stream)
 
-        while not self._stop_requested:
+        while True:
             self._job_ready.wait()
-            if self._stop_requested:
-                break
             with self._lock:
                 job = self._current_job
                 self._current_job = None
                 self._job_ready.clear()
+                stopping = self._stop_requested
             if job is None:
+                if stopping:
+                    break
                 continue
             try:
                 job_comm = (
@@ -2155,23 +1965,14 @@ class AsyncEplbWorker:
                         with self._lock:
                             if self._slot_consumed[slot] is prev_consumed:
                                 self._slot_consumed[slot] = None
-                    # Lockstep cancel/stop check across all EP ranks: when
-                    # drain(cancel=True) or close() runs, all ranks agree to
-                    # abort at the exact same next layer instead of leaving a
-                    # peer parked in worker_cpu_group barriers.
+                    # Lockstep cancel/stop check across all EP ranks: every
+                    # rank that submitted the job enters idx=0 and agrees to
+                    # abort at the exact same layer instead of stranding peers
+                    # in worker_cpu_group barriers.
                     local_cancel = self._cancel_requested or self._stop_requested
-                    if self._worker_cpu_group is not None:
-                        cflag = torch.tensor(
-                            [int(local_cancel)],
-                            dtype=torch.int32,
-                            device="cpu",
-                        )
-                        torch.distributed.all_reduce(
-                            cflag, group=self._worker_cpu_group
-                        )
-                        cancelled = int(cflag[0].item()) > 0
-                    else:
-                        cancelled = local_cancel
+                    cancelled = bool(
+                        group_max(int(local_cancel), self._worker_cpu_group)
+                    )
                     if cancelled or self._stop_requested:
                         if not self._stop_requested:
                             consumed = CpuGpuEvent(use_cuda=self._use_cuda)
@@ -2180,9 +1981,7 @@ class AsyncEplbWorker:
                                 copy_plan=[],
                                 new_meta=job.new_meta,
                                 consumed_event=consumed,
-                                is_first=(idx == 0),
                                 is_last=True,
-                                all_layer_ids=job.layer_ids,
                                 buffer_slot=0,
                                 cancelled=True,
                             )
@@ -2203,9 +2002,7 @@ class AsyncEplbWorker:
                         copy_plan=copy_plan,
                         new_meta=job.new_meta,
                         consumed_event=consumed,
-                        is_first=(idx == 0),
                         is_last=(idx == total - 1),
-                        all_layer_ids=job.layer_ids,
                         buffer_slot=slot,
                     )
                     with self._lock:
@@ -2220,18 +2017,15 @@ class AsyncEplbWorker:
                 self._error = exc
                 logger.exception("AsyncEplbWorker failed")
                 return
+            if self._stop_requested:
+                break
 
     def _all_ranks_ready(self, main_cpu_group: Any) -> bool:
         has_err = int(self._error is not None)
         with self._lock:
             not_ready = int(len(self._pending_queue) == 0)
-        if main_cpu_group is not None:
-            flags = torch.tensor([has_err, not_ready], dtype=torch.int32, device="cpu")
-            torch.distributed.all_reduce(flags, group=main_cpu_group)
-            num_err, num_not_ready = int(flags[0].item()), int(flags[1].item())
-        else:
-            num_err, num_not_ready = has_err, not_ready
-        if num_err:
+        any_err, any_not_ready = group_max_each((has_err, not_ready), main_cpu_group)
+        if any_err:
             with self._lock:
                 if self._error is None:
                     self._error = RuntimeError(
@@ -2241,7 +2035,7 @@ class AsyncEplbWorker:
             raise RuntimeError(
                 "AsyncEplbWorker failed on at least one EP rank"
             ) from self._error
-        return num_not_ready == 0
+        return any_not_ready == 0
 
     def try_consume_ready(
         self,
@@ -2308,10 +2102,11 @@ class AsyncEplbWorker:
             queued = list(self._pending_queue)
             self._pending_queue.clear()
             slot_events = [ev for ev in self._slot_consumed if ev is not None]
-        for pending in queued:
-            pending.consumed_event.record()
-        for ev in slot_events:
-            ev.record()
+        seen: list[CpuGpuEvent] = []
+        for ev in [*(p.consumed_event for p in queued), *slot_events]:
+            if not any(ev is prev for prev in seen):
+                seen.append(ev)
+                ev.record()
         self._job_ready.set()
         if self._thread.is_alive():
             self._thread.join(timeout=timeout)
