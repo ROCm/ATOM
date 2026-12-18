@@ -13,8 +13,8 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fmt,
     sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
+        atomic::{AtomicBool, Ordering},
+        Arc, Weak,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -22,7 +22,7 @@ use std::{
 use bytes::Bytes;
 use dashmap::DashMap;
 use futures::StreamExt;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use tokio::{
     runtime::{Handle, Runtime},
@@ -42,7 +42,8 @@ use super::{
 use crate::{
     core::Worker,
     kv_index::{
-        match_groups, match_lanes, Copies, Holder, Lane, Partition, Predictor, PrefixMatchProvider,
+        match_backed, match_groups, match_lanes, Backing, BackingIndex, Copies, Feed, Holder, Lane,
+        Partition, Predictor, PrefixMatchProvider,
     },
     kv_tiers::{TierWeights, TieredHit},
     observability::metrics::schema::names,
@@ -74,8 +75,12 @@ pub struct KvEventMonitor {
     /// while its partition has no lane left.
     predictors: DashMap<String, Option<Predictor>>,
     partitions: DashMap<(String, &'static str, u32), Arc<Partition>>,
-    /// The subscriptions of ranks in a share group; below two, no rank copies from another.
-    shared_ranks: AtomicUsize,
+    /// The share groups of the followed ranks, by partition and group.
+    groups: DashMap<(PartitionKey, ShareGroup), Arc<Group>>,
+    /// The stores under the pools of the share groups, by model and block size, a lane
+    /// each, and each group's while a rank of it is followed.
+    store_indexes: DashMap<(String, u32), Arc<BackingIndex>>,
+    stores: DashMap<(String, u32, ShareGroup), Weak<Backing>>,
     threads: Handle,
     runtime: Option<Runtime>,
 }
@@ -97,40 +102,142 @@ impl Drop for KvEventMonitor {
     }
 }
 
+type PartitionKey = (String, &'static str, u32);
+
+/// One share group in one partition, kept as its ranks are followed and let go.
+#[derive(Default)]
+struct Group {
+    /// The ranks the others copy from. Replaced whole when one joins or leaves, so a walk
+    /// reads one set of them.
+    donors: RwLock<Arc<Donors>>,
+}
+
+/// The ranks of a share group the others copy from: their lanes, by bit, and the holders
+/// of those lanes. Whoever keeps this keeps the lanes theirs: a lane goes to another rank
+/// only once its holder is dropped.
+#[derive(Default)]
+struct Donors {
+    lanes: u64,
+    holders: Vec<Arc<Holder>>,
+}
+
+/// A rank the others of its share group copy from, while its stream is connected: it
+/// shares all its blocks, and has a lane.
+struct Donor {
+    group: Arc<Group>,
+    holder: Arc<Holder>,
+    /// Set once the rank is no longer followed, under the group's lock: its stream's task
+    /// may still be reporting a connection.
+    left: AtomicBool,
+}
+
+impl Donor {
+    /// Counts the rank among those its group copies from while its stream is connected,
+    /// and not while it is lost: its lane is then what its pool held when it was.
+    fn set(&self, connected: bool) {
+        self.replace(connected, false);
+    }
+
+    /// Takes the rank out of its group for good.
+    fn leave(&self) {
+        self.replace(false, true);
+    }
+
+    fn replace(&self, donates: bool, leaves: bool) {
+        let bit = self.holder.lane().1.bit();
+        let mut donors = self.group.donors.write();
+        if leaves {
+            self.left.store(true, Ordering::Relaxed);
+        }
+        let donates = donates && !self.left.load(Ordering::Relaxed);
+        let others = donors.holders.iter();
+        let mut holders: Vec<_> = others
+            .filter(|h| h.lane().1.bit() != bit)
+            .cloned()
+            .collect();
+        if donates {
+            holders.push(self.holder.clone());
+        }
+        let lanes = holders.iter().fold(0, |lanes, h| lanes | h.lane().1.bit());
+        *donors = Arc::new(Donors { lanes, holders });
+    }
+}
+
+/// What holds the lanes a walk reads for a rank of a share group: the group's donors,
+/// which it copies from, and the holder of the rank's own lane.
+type Kept = (Arc<Donors>, Arc<Holder>);
+
+/// A rank's place in its share group.
+struct Member {
+    group: Arc<Group>,
+    /// The rank as the others of its group copy from it: none where it keeps some of its
+    /// blocks private, as its events do not say which, or has no lane.
+    donor: Option<Arc<Donor>>,
+    /// Whether the rank copies in what the other pools of its group hold, and loads what
+    /// the store under them holds.
+    fetches: bool,
+    /// The store under the group's pools, if its UMBP server keeps one.
+    store: Option<Arc<Backing>>,
+}
+
+impl Drop for Member {
+    fn drop(&mut self) {
+        if let Some(donor) = &self.donor {
+            donor.leave();
+        }
+    }
+}
+
 struct Subscription {
     status: Arc<Mutex<SourceStatus>>,
     partition: Arc<Partition>,
+    /// The rank's place in the share group of its device pool, if it is in one. Dropped
+    /// before the holder, so that the group lets go of the lane before it is free.
+    member: Option<Member>,
     /// The rank's lane, when its partition had one left. The task holds it too, and the
     /// lane is freed once both let go of it.
     holder: Option<Arc<Holder>>,
     task: JoinHandle<()>,
-    /// The share group of the rank's device pool, if it is in one. Shared, so that a walk
-    /// that reads the groups copies none of their names.
-    share: Option<Arc<ShareGroup>>,
-    /// Whether the rank keeps some of its blocks private: its events do not say which, so
-    /// its group is not counted to hold any of them.
-    shares_part: bool,
-    /// Whether the rank copies in what the other pools of its group hold.
-    fetches: bool,
 }
 
 impl Subscription {
+    /// The holder of the rank's lane while its stream is followed.
+    fn followed(&self) -> Option<&Arc<Holder>> {
+        // A stream that could not start tells nothing of the rank's cache.
+        self.holder.as_ref().filter(|_| !self.task.is_finished())
+    }
+
     /// The rank's lane while its stream is followed, and whether its events are exact.
     fn events(&self) -> Option<(Lane, bool)> {
-        // A stream that could not start tells nothing of the rank's cache.
-        let holder = self.holder.as_ref().filter(|_| !self.task.is_finished())?;
+        let holder = self.followed()?;
         Some((holder.lane(), self.status.lock().trust == Trust::Exact))
     }
 
-    /// The rank's share group and the holder of its lane, while its stream is followed,
-    /// and whether the other ranks of its group copy from it: it shares all its blocks,
-    /// and its stream is connected, so that its lane is what its pool holds now and not
-    /// what it held when the connection was lost.
-    fn shared(&self) -> Option<(&Arc<ShareGroup>, Arc<Holder>, bool)> {
-        let share = self.share.as_ref()?;
-        let holder = self.holder.as_ref().filter(|_| !self.task.is_finished())?;
-        let donates = !self.shares_part && self.status.lock().connected;
-        Some((share, holder.clone(), donates))
+    /// What the rank's engine copies in from its share group, when its device cache holds
+    /// `device` tokens of a prompt, while its stream is followed: its partition, its own
+    /// lane and those of the other ranks the group copies from, by bit. With it, what
+    /// holds those lanes, to be kept until the walk is done, so that none can go to
+    /// another rank under the walk. None for a rank that copies nothing in, or has no
+    /// rank to copy from.
+    fn copies_from(&self, device: u32) -> Option<(Copies, Kept)> {
+        let member = self.member.as_ref().filter(|member| member.fetches)?;
+        let holder = self.followed()?;
+        let (partition, own) = holder.lane();
+        let donors = member.group.donors.read().clone();
+        let copies = Copies {
+            partition,
+            peers: donors.lanes & !own.bit(),
+            own: own.bit(),
+            device,
+        };
+        (copies.peers != 0).then(|| (copies, (donors, holder.clone())))
+    }
+
+    /// The store under the pools of the rank's share group, while the rank loads from it
+    /// and its stream is followed.
+    fn loads_from(&self) -> Option<Arc<Backing>> {
+        let member = self.member.as_ref().filter(|member| member.fetches)?;
+        self.followed().and(member.store.clone())
     }
 }
 
@@ -174,6 +281,13 @@ pub struct SourceStatus {
     pub dropped_batches: u64,
     /// The rank's blocks in the router's index; null when its partition had no lane left.
     pub indexed_blocks: Option<u64>,
+    /// Blocks the rank's engine asked its share group for and got from no pool of it nor
+    /// from the store under them, as its stream carried them: those the store dropped, and
+    /// those no rank ever stored, as the first new block of a prompt.
+    pub missed_blocks: u64,
+    /// The blocks the router counts in that store, as of the rank's last batch; null
+    /// without one.
+    pub store_blocks: Option<u64>,
 }
 
 impl KvEventMonitor {
@@ -187,7 +301,9 @@ impl KvEventMonitor {
             subscriptions: DashMap::new(),
             predictors: DashMap::new(),
             partitions: DashMap::new(),
-            shared_ranks: AtomicUsize::new(0),
+            groups: DashMap::new(),
+            store_indexes: DashMap::new(),
+            stores: DashMap::new(),
             threads: runtime.handle().clone(),
             runtime: Some(runtime),
         })
@@ -212,10 +328,40 @@ impl KvEventMonitor {
             ..Default::default()
         }));
         let partition = self.partition(model_id, pool, source.block_size);
-        let share = source.share_group().map(Arc::new);
-        let shares_part = source.shares_part();
-        let fetches = source.fetches();
-        let holder = partition.hold(status.clone()).map(Arc::new);
+        let shares_all = !source.shares_part();
+        let share = source.share_group();
+        let store = (share.as_ref())
+            .and_then(|_| source.store_group())
+            .and_then(|server| self.store(model_id, source.block_size, &server));
+        let holder = partition
+            .hold(status.clone())
+            .map(|holder| match store.clone() {
+                Some(store) => holder.backed_by(Feed {
+                    store,
+                    stores: shares_all,
+                }),
+                None => holder,
+            })
+            .map(Arc::new);
+        let member = share.map(|share| {
+            let key = (model_id.to_string(), pool, source.block_size);
+            let group = self.groups.entry((key, share)).or_default().clone();
+            // The others copy from it once its stream is connected.
+            let donor = (holder.clone().filter(|_| shares_all)).map(|holder| {
+                Arc::new(Donor {
+                    group: group.clone(),
+                    holder,
+                    left: AtomicBool::new(false),
+                })
+            });
+            Member {
+                group,
+                donor,
+                fetches: source.fetches(),
+                store,
+            }
+        });
+        let donor = (member.as_ref()).and_then(|member| member.donor.clone());
         match &holder {
             Some(_) => status.lock().indexed_blocks = Some(0),
             None => warn!(
@@ -225,26 +371,21 @@ impl KvEventMonitor {
                 "Not indexing the rank's KV events: the 64 lanes of its model and pool are taken"
             ),
         }
-        let task = self
-            .threads
-            .spawn(follow(source, dp_rank, status.clone(), holder.clone()));
-        // Counted before it is in the map, so that its detach cannot uncount it first.
-        if share.is_some() {
-            self.shared_ranks.fetch_add(1, Ordering::Relaxed);
-        }
+        let task = self.threads.spawn(follow(
+            source,
+            dp_rank,
+            status.clone(),
+            holder.clone(),
+            donor,
+        ));
         let subscription = Subscription {
             status,
             partition,
             holder,
             task,
-            share,
-            shares_part,
-            fetches,
+            member,
         };
-        let earlier = self.subscriptions.insert(worker.into(), subscription);
-        if earlier.is_some_and(|earlier| earlier.share.is_some()) {
-            self.shared_ranks.fetch_sub(1, Ordering::Relaxed);
-        }
+        self.subscriptions.insert(worker.into(), subscription);
         self.register(worker);
     }
 
@@ -256,10 +397,33 @@ impl KvEventMonitor {
     /// Stops following `worker`'s stream, if any, and predicting its cache.
     pub fn detach(&self, worker: &str) {
         self.predictors.remove(worker);
-        let removed = self.subscriptions.remove(worker);
-        if removed.is_some_and(|(_, subscription)| subscription.share.is_some()) {
-            self.shared_ranks.fetch_sub(1, Ordering::Relaxed);
+        self.subscriptions.remove(worker);
+    }
+
+    /// The store under the pools of a share group of a model's ranks on one UMBP server,
+    /// `group` (`KvEventSource::store_group`), with the other groups' on the index of the
+    /// model and block size; None, warned of, once all its 64 lanes are taken.
+    fn store(&self, model_id: &str, block_size: u32, group: &ShareGroup) -> Option<Arc<Backing>> {
+        let key = (model_id.to_string(), block_size, group.clone());
+        // Under the entry's lock, so that ranks attached at once make one store.
+        let mut entry = self.stores.entry(key).or_default();
+        if let Some(store) = entry.upgrade() {
+            return Some(store);
         }
+        let stores = (self.store_indexes)
+            .entry((model_id.to_string(), block_size))
+            .or_insert_with(|| BackingIndex::new(block_size))
+            .clone();
+        let store = stores.hold();
+        match &store {
+            Some(store) => *entry = Arc::downgrade(store),
+            None => warn!(
+                model_id,
+                ?group,
+                "Not counting the store under a share group's pools: 64 are counted"
+            ),
+        }
+        store
     }
 
     fn partition(&self, model_id: &str, pool: &'static str, block_size: u32) -> Arc<Partition> {
@@ -314,22 +478,26 @@ impl PrefixMatchProvider for KvEventMonitor {
         weights: &TierWeights,
     ) -> Vec<Option<TieredHit>> {
         let device = self.match_workers(tokens, workers);
-        // Share groups that count for nothing are left out of the walk.
-        let held = if weights.shared > 0.0 {
-            self.shared_tokens(tokens, workers, &device)
-        } else {
-            None
-        };
-        let held = held.as_deref().unwrap_or(&device);
-        let hit = |(device, held): (&Option<u32>, &Option<u32>)| {
-            let (device, held) = ((*device)?, (*held)?);
-            Some(TieredHit {
-                device,
-                shared: held.saturating_sub(device),
-                stored: Some(0),
-            })
-        };
-        device.iter().zip(held).map(hit).collect()
+        let mut hits: Vec<_> = (device.iter())
+            .map(|device| device.map(TieredHit::on_device_alone))
+            .collect();
+        // A tier that counts for nothing holds no tokens, and is left out of the walk. The
+        // share groups are walked for the stores under their pools as well: a store's run
+        // starts where the copies from the group end, whatever those count for, so that a
+        // block a pool of the group holds is never scored as the store's.
+        let (shared, dram) = (weights.shared > 0.0, weights.dram > 0.0);
+        if shared || dram {
+            self.count_shared(tokens, workers, &mut hits);
+        }
+        if dram {
+            self.count_backed(tokens, workers, &mut hits);
+            if !shared {
+                for hit in hits.iter_mut().flatten() {
+                    hit.shared = 0;
+                }
+            }
+        }
+        hits
     }
 
     fn on_routed(&self, tokens: &[u32], worker: &dyn Worker) {
@@ -367,68 +535,71 @@ impl PrefixMatchProvider for KvEventMonitor {
     }
 }
 
-/// A followed rank of a share group, as a walk of the groups keeps it: its worker, its
-/// group, the holder of its lane, whether the other ranks of the group copy from it, and
-/// whether it copies in.
-type SharedRank = (String, Arc<ShareGroup>, Arc<Holder>, bool, bool);
-
 impl KvEventMonitor {
-    /// The tokens of `tokens` each worker's device cache will hold, in the order of
-    /// `workers`, when it holds what `device` says: that, or more where its engine copies
-    /// the prefix in from the pools of the other ranks of its share group, as the engine
-    /// does it: one probe, from the first block its device misses, of the blocks the other
-    /// pools hold in a row. None where no worker's can, and `device` stands.
+    /// Sets in `hits` the tokens of `tokens` each worker's engine will copy in from the
+    /// pools of the other ranks of its share group, in the order of `workers`, as the
+    /// engine does it: one probe, from the first block its device misses, of the blocks
+    /// the other pools hold in a row.
     ///
     /// Not bounded here: the room the rank's pool has for the copies. The engine copies no
     /// more blocks than its pool has free, which its report does not say.
-    fn shared_tokens(
+    fn count_shared(
         &self,
         tokens: &[u32],
         workers: &[Arc<dyn Worker>],
-        device: &[Option<u32>],
-    ) -> Option<Vec<Option<u32>>> {
-        if self.shared_ranks.load(Ordering::Relaxed) < 2 {
-            return None;
-        }
-        // Each rank's holder is kept until the walk is done: the lane of a rank detached
-        // meanwhile stays its own, and its id cannot go to a rank of another group while
-        // the walk reads it.
-        let ranks: Vec<SharedRank> = (self.subscriptions)
-            .iter()
-            .filter_map(|s| {
-                let (share, holder, donates) = s.shared()?;
-                Some((s.key().clone(), share.clone(), holder, donates, s.fetches))
+        hits: &mut [Option<TieredHit>],
+    ) {
+        // The workers whose rank copies in from another rank of its group, each with its
+        // partition, its own lane and those it copies from, and what holds those lanes.
+        let (asked, groups): (Vec<usize>, Vec<_>) = (workers.iter().enumerate())
+            .filter_map(|(i, worker)| {
+                let device = hits[i]?.device;
+                let subscription = self.subscriptions.get(worker.url())?;
+                Some((i, subscription.copies_from(device)?))
             })
-            .collect();
-        // The workers whose rank copies in, each with what its own device cache holds and
-        // the lanes of the ranks it copies from: those of its group, in its partition,
-        // that the group copies from.
-        let (mut asked, mut copies) = (Vec::new(), Vec::new());
-        for (i, worker) in workers.iter().enumerate() {
-            let rank = ranks.iter().find(|(url, ..)| url == worker.url());
-            let (Some(device), Some((_, share, holder, _, true))) = (device[i], rank) else {
-                continue;
-            };
-            let own = holder.lane();
-            let peers: Vec<Lane> = (ranks.iter())
-                .filter(|(_, group, _, donates, _)| *donates && group == share)
-                .map(|(_, _, peer, ..)| peer.lane())
-                .filter(|(partition, id)| Arc::ptr_eq(partition, &own.0) && *id != own.1)
-                .collect();
-            if !peers.is_empty() {
-                asked.push(i);
-                copies.push(Copies { peers, own, device });
+            .unzip();
+        if asked.is_empty() {
+            return;
+        }
+        // What holds the lanes is kept to the end of the walk.
+        let (copies, _kept): (Vec<Copies>, Vec<Kept>) = groups.into_iter().unzip();
+        let held = match_groups(tokens, &copies);
+        for (i, held) in asked.into_iter().zip(held) {
+            if let Some(hit) = &mut hits[i] {
+                hit.shared = held.saturating_sub(hit.device);
             }
         }
+    }
+
+    /// Sets in `hits` the tokens of `tokens` each worker's engine will load from the store
+    /// under the pools of its share group, in the order of `workers`: the blocks the store
+    /// is counted to hold in a row past what `hits` has on the worker's device, its copies
+    /// from the group among them, so `count_shared` comes first.
+    ///
+    /// The engine's one probe takes a block from a pool of its group or from the store
+    /// alike. Counted here as the pools' run and then the store's, that is the same run
+    /// while the store is counted to hold what the ranks of the group stored.
+    fn count_backed(
+        &self,
+        tokens: &[u32],
+        workers: &[Arc<dyn Worker>],
+        hits: &mut [Option<TieredHit>],
+    ) {
+        let (asked, stores): (Vec<usize>, Vec<_>) = (workers.iter().enumerate())
+            .filter_map(|(i, worker)| {
+                let held = hits[i]?.on_device();
+                let subscription = self.subscriptions.get(worker.url())?;
+                Some((i, (subscription.loads_from()?, held)))
+            })
+            .unzip();
         if asked.is_empty() {
-            return None;
+            return;
         }
-        let held = match_groups(tokens, &copies);
-        let mut shared = device.to_vec();
-        for (i, held) in asked.into_iter().zip(held) {
-            shared[i] = shared[i].map(|own| own.max(held));
+        for (i, dram) in asked.into_iter().zip(match_backed(tokens, &stores)) {
+            if let Some(hit) = &mut hits[i] {
+                hit.dram = dram;
+            }
         }
-        Some(shared)
     }
 }
 
@@ -460,6 +631,7 @@ async fn follow(
     dp_rank: u32,
     status: Arc<Mutex<SourceStatus>>,
     holder: Option<Arc<Holder>>,
+    donor: Option<Arc<Donor>>,
 ) {
     let mut options = SocketOptions::default();
     options.no_connect_timeout();
@@ -475,13 +647,24 @@ async fn follow(
         return;
     }
     status.lock().connected = true;
+    if let Some(donor) = &donor {
+        donor.set(true);
+    }
     let replay = source.replay_endpoint.as_deref();
+    // With a store under the pools of its share group, the rank's engine reports the blocks
+    // it found gone from that store as removed from `CPU`.
+    let followed = Followed::new(source.block_size);
+    let followed = match source.store_group() {
+        Some(_) => followed.with_store(),
+        None => followed,
+    };
     let mut rank = Rank {
         dp_rank,
-        followed: Followed::new(source.block_size),
+        followed,
         status,
         admission: RankState::of_stream(source.first_batch_holds_events),
         holder,
+        donor,
     };
     let mut recv_failed = false;
     loop {
@@ -528,6 +711,18 @@ struct Rank {
     status: Arc<Mutex<SourceStatus>>,
     admission: RankState,
     holder: Option<Arc<Holder>>,
+    /// The rank as the others of its share group copy from it, while it is connected.
+    donor: Option<Arc<Donor>>,
+}
+
+/// The stream's task ends, stopped with the subscription or by a panic: the rank's pool is
+/// no longer followed, so the others of its share group stop copying from it.
+impl Drop for Rank {
+    fn drop(&mut self) {
+        if let Some(donor) = &self.donor {
+            donor.set(false);
+        }
+    }
 }
 
 impl Rank {
@@ -538,6 +733,9 @@ impl Rank {
             SocketEvent::Disconnected(_) => false,
             _ => return false,
         };
+        if let Some(donor) = &self.donor {
+            donor.set(connected);
+        }
         let mut status = self.status.lock();
         status.connected = connected;
         if !connected {
@@ -587,8 +785,18 @@ impl Rank {
             status.kv_cache_group = self.followed.group();
             record(&mut status, self.admission.trust(), seq, &batch, reset);
         }
+        // Seq 0 is an engine's first batch: it started, so its device cache is empty, while
+        // the store under the pools of its share group is its server's and keeps what the
+        // group wrote. The holder is cleared as for lost batches, which tells that store
+        // nothing, and the startup clear, which an ATOM publisher's seq 0 is, is left out. A
+        // clear after the batch's first event, as a vLLM publisher's seq 0 can hold, and one
+        // later in the stream are the rank's own, and tell it.
+        let (reset, mut events) = (reset || seq == 0, batch.events);
+        if seq == 0 && events.first() == Some(&KvEvent::Cleared) {
+            events.remove(0);
+        }
         if let Some(holder) = &self.holder {
-            holder.write(reset, batch.events).await;
+            holder.write(reset, events).await;
         }
         None
     }
@@ -739,6 +947,7 @@ fn record(status: &mut SourceStatus, trust: Trust, seq: u64, batch: &DecodedBatc
         match event {
             KvEvent::Stored { blocks, .. } => status.stored_blocks += blocks.len() as u64,
             KvEvent::Removed { hashes } => status.removed_blocks += hashes.len() as u64,
+            KvEvent::Missed { hashes } => status.missed_blocks += hashes.len() as u64,
             KvEvent::Cleared => status.clears += 1,
         }
     }
@@ -857,6 +1066,21 @@ mod tests {
         panic!("timed out at {:?}", status(monitor));
     }
 
+    /// Waits until the stream of `worker`, one of several followed, is as `done` says.
+    async fn followed(
+        monitor: &KvEventMonitor,
+        worker: &str,
+        done: impl Fn(&SourceStatus) -> bool,
+    ) {
+        for _ in 0..500 {
+            if done(&monitor.subscriptions.get(worker).unwrap().status.lock()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out following {worker}");
+    }
+
     /// Waits for the writer, which applies a batch after the batch is counted, to leave the
     /// rank with `blocks` indexed, the first `hit` tokens of 1..=10 among them.
     async fn indexed(monitor: &KvEventMonitor, blocks: u64, hit: u32) {
@@ -935,6 +1159,10 @@ mod tests {
         for worker in workers {
             let subscription = monitor.subscriptions.get(worker).unwrap();
             subscription.status.lock().connected = connected;
+            let member = subscription.member.as_ref();
+            if let Some(donor) = member.and_then(|member| member.donor.as_ref()) {
+                donor.set(connected);
+            }
         }
     }
 
@@ -951,6 +1179,7 @@ mod tests {
             status: Arc::new(Mutex::new(status)),
             admission: RankState::default(),
             holder: None,
+            donor: None,
         }
     }
 
@@ -1104,9 +1333,11 @@ mod tests {
     #[tokio::test]
     async fn a_rank_joined_at_seq_1_has_seq_0_replayed_where_the_engine_keeps_it() {
         let (first, second) = (payload("[]", 1), payload("[]", 1));
-        let vllm = || Rank {
-            admission: RankState::of_stream(true),
-            ..rank()
+        // Built and then changed: `Rank` drops its donor, so no field moves out of one.
+        let vllm = || {
+            let mut vllm = rank();
+            vllm.admission = RankState::of_stream(true);
+            vllm
         };
         let endpoint = free_endpoint();
         let mut router = RouterSocket::new();
@@ -1390,6 +1621,12 @@ mod tests {
         assert_eq!(monitor.match_workers(&prompt, &workers), removed);
     }
 
+    /// The followed ranks that are in a share group.
+    fn grouped(monitor: &KvEventMonitor) -> usize {
+        let subscriptions = monitor.subscriptions.iter();
+        subscriptions.filter(|s| s.member.is_some()).count()
+    }
+
     /// Where a share group's tokens count, a rank's engine copies in what the other
     /// followed ranks of its group hold, block by block; not what ranks of another group,
     /// or of none, hold. Where they count for nothing, the groups are left out.
@@ -1404,6 +1641,7 @@ mod tests {
                 transport: "ipc".into(),
                 share_ratio: 1.0,
                 fetch: true,
+                store: String::new(),
             })
         };
         let pools = [
@@ -1428,7 +1666,7 @@ mod tests {
         }
         // Following a rank again replaces its subscription.
         monitor.attach(&urls[0], "model", "regular", 0, source(pool("unix:///a")));
-        assert_eq!(monitor.shared_ranks.load(Ordering::Relaxed), 3);
+        assert_eq!(grouped(&monitor), 3);
         connect(&monitor, &urls, true);
         let prompt: Vec<u32> = (1..=13).collect();
         let stored = |blocks: usize| KvEvent::Stored {
@@ -1463,6 +1701,7 @@ mod tests {
             Some(TieredHit {
                 device,
                 shared,
+                dram: 0,
                 stored: Some(0),
             })
         };
@@ -1473,7 +1712,7 @@ mod tests {
         assert_eq!(hits(0.9), copied);
         // Without another followed rank in its group, no rank copies anything in.
         monitor.detach(&urls[1]);
-        assert_eq!(monitor.shared_ranks.load(Ordering::Relaxed), 2);
+        assert_eq!(grouped(&monitor), 2);
         assert_eq!(hits(0.9), [hit(8, 0), None, hit(12, 0), hit(12, 0)]);
     }
 
@@ -1492,6 +1731,7 @@ mod tests {
                 transport: "ipc".into(),
                 share_ratio: 1.0,
                 fetch: true,
+                store: String::new(),
             })
         };
         // Its engine never binds, so only the test writes the rank's lane.
@@ -1512,7 +1752,7 @@ mod tests {
         monitor.attach(&urls[0], "model", "prefill", 0, source(None));
         monitor.attach(&urls[1], "model", "prefill", 1, source(pool()));
         monitor.attach(&urls[2], "model", "decode", 0, source(pool()));
-        assert_eq!(monitor.shared_ranks.load(Ordering::Relaxed), 2);
+        assert_eq!(grouped(&monitor), 2);
         connect(&monitor, &urls, true);
         let lane = |url: &String| {
             let subscription = monitor.subscriptions.get(url).unwrap();
@@ -1552,6 +1792,7 @@ mod tests {
             Some(TieredHit {
                 device,
                 shared: 0,
+                dram: 0,
                 stored: Some(0),
             })
         };
@@ -1585,6 +1826,7 @@ mod tests {
                     transport: "ipc".into(),
                     share_ratio: 1.0,
                     fetch: true,
+                    store: String::new(),
                 }),
                 ..Default::default()
             };
@@ -1639,6 +1881,7 @@ mod tests {
             Some(TieredHit {
                 device,
                 shared,
+                dram: 0,
                 stored: Some(0),
             })
         };
@@ -1650,9 +1893,9 @@ mod tests {
     }
 
     /// A rank whose stream cannot start takes no part in its share group: nothing of its
-    /// cache is followed, so no block of the group is counted as copied in by it. Routed the
-    /// prompt's first block, beside a peer that holds all three, it is matched by that block
-    /// alone.
+    /// cache is followed, so no block of the group is counted as copied in by it, nor as
+    /// loaded from the store under the group's pools. Routed the prompt's first block, beside
+    /// a peer that holds all three, it is matched by that block alone.
     #[tokio::test]
     async fn a_rank_whose_stream_cannot_start_copies_nothing_in_from_its_group() {
         let monitor = KvEventMonitor::start().unwrap();
@@ -1674,14 +1917,18 @@ mod tests {
                     transport: "ipc".into(),
                     share_ratio: 1.0,
                     fetch: true,
+                    store: "dram".into(),
                 }),
                 ..Default::default()
             };
             monitor.attach(url, "model", "regular", rank as u32, source);
         }
         connect(&monitor, &urls[1..], true);
-        let group = |url: &String| monitor.subscriptions.get(url).unwrap().share.clone();
-        assert!(group(&urls[0]).is_some() && group(&urls[0]) == group(&urls[1]));
+        let group = |url: &String| {
+            let subscription = monitor.subscriptions.get(url).unwrap();
+            subscription.member.as_ref().unwrap().group.clone()
+        };
+        assert!(Arc::ptr_eq(&group(&urls[0]), &group(&urls[1])));
         // Rank 0's task ends on the error; the rank stays subscribed.
         let ended = || {
             let subscription = monitor.subscriptions.get(&urls[0]).unwrap();
@@ -1698,7 +1945,8 @@ mod tests {
         let workers: Vec<Arc<dyn Worker>> = (urls.iter())
             .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
             .collect();
-        // Rank 0 was routed the prompt's first block; rank 1 holds its three blocks.
+        // Rank 0 was routed the prompt's first block; rank 1 holds its three blocks, and so
+        // does the store under the group's pools.
         monitor.on_routed(&prompt[..5], workers[0].as_ref());
         let blocks = (0..3).map(|b| StoredBlock {
             hash: EngineHash(b as u64 + 1),
@@ -1721,11 +1969,19 @@ mod tests {
             Some(TieredHit {
                 device,
                 shared: 0,
+                dram: 0,
                 stored: Some(0),
             })
         };
         // Rank 0 is not counted to copy in the two blocks rank 1 holds past its own.
         let hits = monitor.tiered_hits(&prompt, &workers, &counted);
+        assert_eq!(hits, [hit(4), hit(12)]);
+        // Nor to load them from the store.
+        let loaded = TierWeights {
+            dram: 0.5,
+            ..Default::default()
+        };
+        let hits = monitor.tiered_hits(&prompt, &workers, &loaded);
         assert_eq!(hits, [hit(4), hit(12)]);
     }
 
@@ -1753,6 +2009,7 @@ mod tests {
                     transport: "ipc".into(),
                     share_ratio: 1.0,
                     fetch: true,
+                    store: String::new(),
                 }),
                 ..Default::default()
             };
@@ -1803,6 +2060,7 @@ mod tests {
             Some(TieredHit {
                 device,
                 shared,
+                dram: 0,
                 stored: Some(0),
             })
         };
@@ -1826,6 +2084,7 @@ mod tests {
                 transport: "ipc".into(),
                 share_ratio,
                 fetch,
+                store: String::new(),
             })
         };
         // Rank 0 keeps half its blocks private, rank 1 does not copy in, rank 2 does both.
@@ -1844,8 +2103,21 @@ mod tests {
             };
             monitor.attach(url, "model", "regular", rank as u32, source);
         }
-        assert_eq!(monitor.shared_ranks.load(Ordering::Relaxed), 3);
+        assert_eq!(grouped(&monitor), 3);
         connect(&monitor, &urls, true);
+        // A walk for rank 0 is handed what holds every lane it reads: the group's donors
+        // those it copies from, and its own holder its own, which is not among them as
+        // the rank keeps blocks private.
+        let subscription = monitor.subscriptions.get(&urls[0]).unwrap();
+        let (copies, (donors, own)) = subscription.copies_from(0).unwrap();
+        drop(subscription);
+        let held = (donors.holders.iter()).fold(0, |lanes, holder| lanes | holder.lane().1.bit());
+        assert_eq!((held, donors.lanes & copies.own), (copies.peers, 0));
+        assert_eq!(
+            (own.lane().1.bit(), copies.peers.count_ones()),
+            (copies.own, 2)
+        );
+        drop((copies, donors, own));
         let prompt: Vec<u32> = (1..=13).collect();
         let stored = |blocks: usize| KvEvent::Stored {
             parent: None,
@@ -1869,6 +2141,7 @@ mod tests {
         matched(&monitor, &prompt, &workers, &device).await;
         let counted = TierWeights {
             shared: 0.9,
+            dram: 0.0,
             stored: 0.0,
         };
         let hits = monitor.tiered_hits(&prompt, &workers, &counted);
@@ -1876,6 +2149,7 @@ mod tests {
             Some(TieredHit {
                 device,
                 shared,
+                dram: 0,
                 stored: Some(0),
             })
         };
@@ -1902,6 +2176,433 @@ mod tests {
         assert_eq!(hits, [hit(12, 0), hit(8, 0), hit(12, 0)]);
     }
 
+    /// With a store under the pools of a share group, a rank's engine loads from it what no
+    /// pool it copies from holds: every block a rank of the group stored, on whichever
+    /// pool of workers that rank is, until an engine misses it there or the group clears.
+    #[tokio::test]
+    async fn a_rank_loads_what_the_store_under_its_share_group_holds() {
+        let monitor = KvEventMonitor::start().unwrap();
+        let pool = |share_ratio, fetch, store: &str| {
+            Some(KvPoolReport {
+                backend: "umbp_pool".into(),
+                address: format!("unix:///{}", if store.is_empty() { "b" } else { "a" }),
+                group: "atom-5f0e3c9a2b7d41e6".into(),
+                transport: "ipc".into(),
+                share_ratio,
+                fetch,
+                store: store.into(),
+            })
+        };
+        // Two prefill ranks and a decode rank on one server with a store; a prefill rank
+        // that keeps half its blocks private, one that copies nothing in, and one whose
+        // server keeps no store.
+        let ranks = [
+            ("prefill", pool(1.0, true, "dram")),
+            ("prefill", pool(1.0, true, "dram")),
+            ("decode", pool(1.0, true, "dram")),
+            ("prefill", pool(0.5, true, "dram")),
+            ("prefill", pool(1.0, false, "dram")),
+            ("prefill", pool(1.0, true, "")),
+        ];
+        let urls: Vec<String> = (0..ranks.len())
+            .map(|rank| format!("http://127.0.0.1:8000@{rank}"))
+            .collect();
+        for (rank, (url, (workers, kv_pool))) in urls.iter().zip(ranks).enumerate() {
+            // Its engine never binds, so only the test writes the rank's lane.
+            let source = KvEventSource {
+                endpoint: "tcp://127.0.0.1:1".into(),
+                topic: "kv".into(),
+                block_size: 4,
+                kv_pool,
+                ..Default::default()
+            };
+            monitor.attach(url, "model", workers, rank as u32, source);
+        }
+        connect(&monitor, &urls, true);
+        let prompt: Vec<u32> = (1..=17).collect();
+        let hashes = |blocks: std::ops::Range<u64>| -> Vec<EngineHash> {
+            blocks.map(|b| EngineHash(b + 1)).collect()
+        };
+        let stored = |blocks: usize| KvEvent::Stored {
+            parent: None,
+            blocks: (0..blocks)
+                .map(|b| StoredBlock {
+                    hash: EngineHash(b as u64 + 1),
+                    tokens: prompt[b * 4..(b + 1) * 4].into(),
+                })
+                .collect(),
+        };
+        let write = |rank: usize, event: KvEvent| {
+            let subscription = monitor.subscriptions.get(&urls[rank]).unwrap();
+            let holder = subscription.holder.clone().unwrap();
+            async move { holder.write(false, vec![event]).await }
+        };
+        let workers: Vec<Arc<dyn Worker>> = (urls.iter())
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .collect();
+        // Each rank's (device, shared, dram), once the writers have applied the batches.
+        let tiers = |shared: f64, dram: f64| {
+            let weights = TierWeights {
+                shared,
+                dram,
+                stored: 0.0,
+            };
+            let hits = monitor.tiered_hits(&prompt, &workers, &weights);
+            let tiers = |hit: Option<TieredHit>| hit.map(|hit| (hit.device, hit.shared, hit.dram));
+            hits.into_iter().map(tiers).collect::<Vec<_>>()
+        };
+        let settled = |shared: f64, dram: f64, want: [(u32, u32, u32); 6]| {
+            let tiers = &tiers;
+            async move {
+                let want: Vec<_> = want.into_iter().map(Some).collect();
+                for _ in 0..500 {
+                    if tiers(shared, dram) == want {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                assert_eq!(tiers(shared, dram), want);
+            }
+        };
+        // The decode rank stores four blocks, rank 0 the first, the rank that keeps blocks
+        // private the first two, and the one without a store the first three.
+        for (rank, blocks) in [(2, 4), (0, 1), (3, 2), (5, 3)] {
+            write(rank, stored(blocks)).await;
+        }
+        // Each rank that loads from the store takes from it the blocks past its own and
+        // past those it copies in from the pools of its group in its partition: rank 1
+        // copies the block rank 0 holds, which counts for nothing here and is not the
+        // store's, and the store adds the three after it. The rank that copies nothing in
+        // and the one without a store take none.
+        let loaded = [
+            (4, 0, 12),
+            (0, 0, 12),
+            (16, 0, 0),
+            (8, 0, 8),
+            (0, 0, 0),
+            (12, 0, 0),
+        ];
+        settled(0.0, 0.5, loaded).await;
+        // Counted too, the copy is in rank 1's hit, and the store adds the same three.
+        let copied = [
+            (4, 0, 12),
+            (0, 4, 12),
+            (16, 0, 0),
+            (8, 0, 8),
+            (0, 0, 0),
+            (12, 0, 0),
+        ];
+        settled(0.9, 0.5, copied).await;
+        // Where the store counts for nothing, it is left out of the walk.
+        assert!(tiers(0.9, 0.0).into_iter().all(|hit| hit.unwrap().2 == 0));
+        // A block a pool evicts stays in the store: the decode rank drops its last two.
+        write(
+            2,
+            KvEvent::Removed {
+                hashes: hashes(2..4),
+            },
+        )
+        .await;
+        let evicted = [
+            (4, 0, 12),
+            (0, 0, 12),
+            (8, 0, 8),
+            (8, 0, 8),
+            (0, 0, 0),
+            (12, 0, 0),
+        ];
+        settled(0.0, 0.5, evicted).await;
+        // An engine that finds the third block gone from the store says so: the chain
+        // ends before it, for every rank of the group.
+        write(
+            1,
+            KvEvent::Missed {
+                hashes: hashes(2..3),
+            },
+        )
+        .await;
+        let missed = [
+            (4, 0, 4),
+            (0, 0, 4),
+            (8, 0, 0),
+            (8, 0, 0),
+            (0, 0, 0),
+            (12, 0, 0),
+        ];
+        settled(0.0, 0.5, missed).await;
+        let status = |rank: usize| {
+            monitor
+                .subscriptions
+                .get(&urls[rank])
+                .unwrap()
+                .status
+                .lock()
+                .clone()
+        };
+        assert_eq!(status(1).store_blocks, Some(3));
+        assert_eq!(status(5).store_blocks, None);
+        // The blocks of the rank that keeps some private never reached the store: with the
+        // third block stored again by it alone, the store still misses it.
+        write(3, stored(3)).await;
+        let private = [
+            (4, 0, 4),
+            (0, 0, 4),
+            (8, 0, 0),
+            (12, 0, 4),
+            (0, 0, 0),
+            (12, 0, 0),
+        ];
+        settled(0.0, 0.5, private).await;
+        // A rank that computes the block again stores it again.
+        write(0, stored(3)).await;
+        let again = [
+            (12, 0, 4),
+            (0, 0, 4),
+            (8, 0, 8),
+            (12, 0, 4),
+            (0, 0, 0),
+            (12, 0, 0),
+        ];
+        settled(0.0, 0.5, again).await;
+        // Rank 1 now copies three blocks from rank 0: counted, they are in its hit, and the
+        // store adds the one after them either way.
+        let mut with_copies = again;
+        with_copies[1] = (0, 12, 4);
+        settled(0.9, 0.5, with_copies).await;
+        // A rank that clears its pool starts the group's store over.
+        write(2, KvEvent::Cleared).await;
+        let cleared = [
+            (12, 0, 0),
+            (0, 0, 0),
+            (0, 0, 0),
+            (12, 0, 0),
+            (0, 0, 0),
+            (12, 0, 0),
+        ];
+        settled(0.0, 0.5, cleared).await;
+        // The store is counted while a rank of the group is followed.
+        let counted = || {
+            monitor
+                .stores
+                .iter()
+                .filter(|s| s.upgrade().is_some())
+                .count()
+        };
+        assert_eq!((monitor.stores.len(), counted()), (1, 1));
+        for url in &urls[..4] {
+            monitor.detach(url);
+        }
+        assert_eq!(counted(), 1);
+        monitor.detach(&urls[4]);
+        for _ in 0..500 {
+            if counted() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(counted(), 0);
+    }
+
+    /// Of seq 0 only the clear it opens with is the engine's startup clear, which clearing
+    /// the holder stands in for. A vLLM publisher's seq 0 holds events, and a clear among
+    /// them is the rank's own: the block stored before it is gone, the one after it held.
+    #[tokio::test]
+    async fn a_clear_within_seq_0_clears_what_the_batch_stored_before_it() {
+        let endpoint = free_endpoint();
+        let mut publisher = bind(&endpoint).await;
+        let monitor = KvEventMonitor::start().unwrap();
+        let source = KvEventSource {
+            endpoint,
+            topic: "kv".into(),
+            block_size: 4,
+            first_batch_holds_events: true,
+            ..Default::default()
+        };
+        monitor.attach(WORKER, "model", "regular", 1, source);
+        let first = r#"[{"type": "BlockStored", "block_hashes": [11], "token_ids": [1, 2, 3, 4], "block_size": 4, "medium": "GPU"},
+            {"type": "AllBlocksCleared"},
+            {"type": "BlockStored", "block_hashes": [12], "token_ids": [5, 6, 7, 8], "block_size": 4, "medium": "GPU"}]"#;
+        let first = payload(first, 1);
+        // Sent until the subscription has arrived, the later copies duplicates.
+        for _ in 0..500 {
+            send(&mut publisher, "kv", 0, first.clone()).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if status(&monitor).batches > 0 {
+                break;
+            }
+        }
+        // The second store's block alone is held: a prompt that starts with the first
+        // store's matches nothing.
+        indexed(&monitor, 1, 0).await;
+        let status = status(&monitor);
+        assert_eq!((status.stored_blocks, status.clears), (2, 1));
+        assert_eq!((status.trust, status.resets), (Trust::Exact, 0));
+    }
+
+    /// A block removed from `CPU` is read of a rank with a store under the pools of its
+    /// share group, as the block its engine found gone from that store: the store no longer
+    /// counts it, and the rank's device still holds it. Of a rank without a store it is
+    /// another tier's (`a_rank_stream_is_followed_from_attach_to_detach`).
+    #[tokio::test]
+    async fn a_block_removed_from_cpu_is_gone_from_the_store_of_a_rank_that_has_one() {
+        let endpoint = free_endpoint();
+        let mut publisher = bind(&endpoint).await;
+        let monitor = KvEventMonitor::start().unwrap();
+        let source = KvEventSource {
+            endpoint,
+            topic: "kv".into(),
+            block_size: 4,
+            kv_pool: Some(KvPoolReport {
+                backend: "umbp_pool".into(),
+                address: "unix:///a".into(),
+                group: "atom-5f0e3c9a2b7d41e6".into(),
+                transport: "ipc".into(),
+                share_ratio: 1.0,
+                fetch: true,
+                store: "dram".into(),
+            }),
+            ..Default::default()
+        };
+        monitor.attach(WORKER, "model", "regular", 1, source);
+        clear_until(&mut publisher, &monitor, |s| s.batches > 0).await;
+        // The rank stores two blocks: they are on its device and in the group's store.
+        let stored = r#"[{"type": "BlockStored", "block_hashes": [11, 12], "token_ids": [1, 2, 3, 4, 5, 6, 7, 8], "block_size": 4, "medium": "GPU"}]"#;
+        publish(&mut publisher, "kv", 1, stored, 1).await;
+        status_once(&monitor, |s| s.store_blocks == Some(2)).await;
+        let missed = r#"[{"type": "BlockRemoved", "block_hashes": [12], "medium": "CPU"}]"#;
+        publish(&mut publisher, "kv", 2, missed, 1).await;
+        let status = status_once(&monitor, |s| s.store_blocks == Some(1)).await;
+        assert_eq!((status.missed_blocks, status.removed_blocks), (1, 0));
+        assert_eq!(status.dropped_events, BTreeMap::new());
+        assert_eq!(status.indexed_blocks, Some(2));
+    }
+
+    /// An engine's start empties its own device cache and tells the store under the pools
+    /// of its share group nothing, as the server keeps what the group's ranks wrote: its
+    /// stream's seq 0, the startup clear, live or replayed to a router that joined late. A
+    /// clear later in the stream is the rank's own, and starts the group's store over.
+    #[tokio::test]
+    async fn an_engines_start_keeps_the_store_under_its_share_group() {
+        const OTHER: &str = "http://127.0.0.1:8000@0";
+        let (endpoint, replay_endpoint) = (free_endpoint(), free_endpoint());
+        let mut router = RouterSocket::new();
+        router.bind(&replay_endpoint).await.unwrap();
+        let mut publisher = bind(&endpoint).await;
+        let monitor = KvEventMonitor::start().unwrap();
+        let pool = KvPoolReport {
+            backend: "umbp_pool".into(),
+            address: "unix:///a".into(),
+            group: "atom-5f0e3c9a2b7d41e6".into(),
+            transport: "ipc".into(),
+            share_ratio: 1.0,
+            fetch: true,
+            store: "dram".into(),
+        };
+        // The other rank of the group never binds, so only the test writes its lane.
+        let other = KvEventSource {
+            endpoint: "tcp://127.0.0.1:1".into(),
+            topic: "kv".into(),
+            block_size: 4,
+            kv_pool: Some(pool.clone()),
+            ..Default::default()
+        };
+        monitor.attach(OTHER, "model", "regular", 0, other);
+        let source = KvEventSource {
+            endpoint,
+            topic: "kv".into(),
+            block_size: 4,
+            replay_endpoint: Some(replay_endpoint),
+            kv_pool: Some(pool),
+            ..Default::default()
+        };
+        monitor.attach(WORKER, "model", "regular", 1, source);
+        let prompt: Vec<u32> = (1..=13).collect();
+        let workers: Vec<Arc<dyn Worker>> = [OTHER, WORKER]
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .to_vec();
+        // Each rank's (device, dram), and the blocks counted in the store, once the writers
+        // have applied the batches.
+        let state = || {
+            let weights = TierWeights {
+                dram: 0.5,
+                ..Default::default()
+            };
+            let hits = monitor.tiered_hits(&prompt, &workers, &weights);
+            let tiers = |hit: Option<TieredHit>| hit.map(|hit| (hit.device, hit.dram)).unwrap();
+            let followed = monitor.subscriptions.get(WORKER).unwrap();
+            let counted = followed.status.lock().store_blocks;
+            (tiers(hits[0]), tiers(hits[1]), counted)
+        };
+        let settled = |want: ((u32, u32), (u32, u32), Option<u64>)| {
+            let state = &state;
+            async move {
+                for _ in 0..500 {
+                    if state() == want {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                assert_eq!(state(), want);
+            }
+        };
+        let batches = || {
+            monitor
+                .subscriptions
+                .get(WORKER)
+                .unwrap()
+                .status
+                .lock()
+                .batches
+        };
+        // The other rank stores the prompt's three blocks: they are in the group's store.
+        let stored = KvEvent::Stored {
+            parent: None,
+            blocks: (0..3)
+                .map(|b| StoredBlock {
+                    hash: EngineHash(11 + b as u64),
+                    tokens: prompt[b * 4..(b + 1) * 4].into(),
+                })
+                .collect(),
+        };
+        let other = monitor.subscriptions.get(OTHER).unwrap().holder.clone();
+        let other = other.unwrap();
+        other.write(false, vec![stored.clone()]).await;
+
+        // The engine's start, live: the store keeps the three blocks, which the rank loads.
+        for _ in 0..500 {
+            publish(&mut publisher, "kv", 0, CLEAR, 1).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if batches() > 0 {
+                break;
+            }
+        }
+        // Lets a clear still in flight arrive.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        settled(((12, 0), (0, 12), Some(3))).await;
+        let first = r#"[{"type": "BlockStored", "block_hashes": [11], "token_ids": [1, 2, 3, 4], "block_size": 4, "medium": "GPU"}]"#;
+        publish(&mut publisher, "kv", 1, first, 1).await;
+        settled(((12, 0), (4, 8), Some(3))).await;
+        publish(&mut publisher, "kv", 2, "[]", 1).await;
+        publish(&mut publisher, "kv", 3, "[]", 1).await;
+        followed(&monitor, WORKER, |s| s.last_seq == Some(3)).await;
+
+        // The engine restarts, and its new stream reaches the router at seq 2: the start is
+        // replayed from seq 0, and the store still keeps the three blocks.
+        let (start, again) = (payload(CLEAR, 1), payload(first, 1));
+        let live = payload("[]", 1);
+        send(&mut publisher, "kv", 2, live.clone()).await;
+        replay(&mut router, 0, &[(0, start), (1, again), (2, live)]).await;
+        followed(&monitor, WORKER, |s| {
+            s.replays == 1 && s.last_seq == Some(2)
+        })
+        .await;
+        settled(((12, 0), (4, 8), Some(3))).await;
+
+        // A clear later in the stream is the rank's own: the group's store starts over.
+        publish(&mut publisher, "kv", 3, CLEAR, 1).await;
+        settled(((12, 0), (0, 0), Some(0))).await;
+    }
+
     /// `cache_aware` sends a prompt to the rank that can reuse it. Of two ranks of one
     /// group, the donor holds the whole prompt; the other, which does not copy in, would
     /// compute it, and is never chosen, however loaded the donor. Once it copies in, both
@@ -1925,6 +2626,7 @@ mod tests {
                 transport: "ipc".into(),
                 share_ratio: 1.0,
                 fetch,
+                store: String::new(),
             }),
             ..Default::default()
         };
@@ -1979,6 +2681,59 @@ mod tests {
         connect(&monitor, &urls, true);
         let (selected, decision) = policy.select_with_decision(&workers, &info).await;
         assert_eq!((selected, decision.branch), (Some(1), "kv_shared"));
+    }
+
+    /// The others of a share group copy from a rank while its stream is connected, as the
+    /// stream's own task tells its group: a lost connection takes the rank out of the
+    /// group's donors and the next one puts it back, the end of the task takes it out,
+    /// and a rank that is no longer followed stays out whatever its task still reports.
+    #[tokio::test]
+    async fn a_rank_is_copied_from_while_its_stream_is_connected() {
+        let partition = Partition::start(4, PREDICTION_TTL, &Handle::current());
+        let group = Arc::new(Group::default());
+        let followed = || {
+            let mut rank = rank();
+            let holder = Arc::new(partition.hold(rank.status.clone()).unwrap());
+            rank.donor = Some(Arc::new(Donor {
+                group: group.clone(),
+                holder,
+                left: AtomicBool::new(false),
+            }));
+            rank
+        };
+        let lane = |rank: &Rank| rank.donor.as_ref().unwrap().holder.lane().1.bit();
+        let donors = || {
+            let donors = group.donors.read().clone();
+            assert_eq!(donors.lanes.count_ones() as usize, donors.holders.len());
+            donors.lanes
+        };
+        let connected = || {
+            let endpoint = "tcp://127.0.0.1:5557".parse().unwrap();
+            SocketEvent::Connected(endpoint, PeerIdentity::new())
+        };
+        let lost = || SocketEvent::Disconnected(PeerIdentity::new());
+
+        let (first, second) = (followed(), followed());
+        let (a, b) = (lane(&first), lane(&second));
+        assert_ne!(a, b);
+        // Not before a rank's stream is connected.
+        assert_eq!(donors(), 0);
+        assert!(!first.lost_connection(connected()));
+        assert!(!second.lost_connection(connected()));
+        assert_eq!(donors(), a | b);
+        // A lost connection: the rank's lane is what its pool held then.
+        assert!(first.lost_connection(lost()));
+        assert_eq!(donors(), b);
+        assert!(!first.lost_connection(connected()));
+        assert_eq!(donors(), a | b);
+        // The task of the second ends.
+        drop(second);
+        assert_eq!(donors(), a);
+        // The first is no longer followed, and its task reports a connection after that.
+        first.donor.as_ref().unwrap().leave();
+        assert_eq!(donors(), 0);
+        assert!(!first.lost_connection(connected()));
+        assert_eq!(donors(), 0);
     }
 
     /// A worker is predicted from its registration to its detach: in the partition of its

@@ -40,6 +40,7 @@ fn render(batch: &DecodedBatch) -> String {
             format!("stored {}{child}", blocks.len())
         }
         KvEvent::Removed { hashes } => format!("removed {}", hashes.len()),
+        KvEvent::Missed { hashes } => format!("missed {}", hashes.len()),
         KvEvent::Cleared => "cleared".into(),
     });
     let dropped = batch
@@ -69,7 +70,9 @@ fn decoded_keys(batch: &DecodedBatch) -> Keys {
                 .flat_map(|block| block.tokens.iter().map(|&token| token.into()))
                 .collect(),
         ),
-        KvEvent::Removed { hashes } => (hashes.iter().map(|hash| hash.0).collect(), None, vec![]),
+        KvEvent::Removed { hashes } | KvEvent::Missed { hashes } => {
+            (hashes.iter().map(|hash| hash.0).collect(), None, vec![])
+        }
         KvEvent::Cleared => Default::default(),
     };
     batch.events.iter().map(keys).collect()
@@ -448,6 +451,24 @@ fn only_the_device_tier_of_the_full_attention_group_is_followed() {
             hashes: vec![EngineHash(u64::MAX)]
         }]
     );
+    // Of the `CPU` tier, a removed block alone is followed, of a source with a store under
+    // the pools of its share group: one its engine found gone from that store. Another
+    // group's, or another tier's, is not. Of a source without such a store `CPU` is a tier
+    // of its engine's own, as a vLLM engine's host memory, and nothing of it is followed.
+    let removals = r#"[1.0, [{"type": "BlockRemoved", "block_hashes": [7, 8], "medium": "CPU"},
+        {"type": "BlockRemoved", "block_hashes": [7], "medium": "CPU", "group_idx": 1},
+        {"type": "BlockRemoved", "block_hashes": [7], "medium": "DISK"}]]"#;
+    let mut with_store = Followed::new(4).with_store();
+    let missed = judged(&encode(removals), &mut with_store).unwrap();
+    assert_eq!(render(&missed), "rank -: missed 2; drop group; drop tier");
+    assert_eq!(
+        missed.events,
+        vec![KvEvent::Missed {
+            hashes: vec![EngineHash(7), EngineHash(8)]
+        }]
+    );
+    let host = decode_json(removals, 4).unwrap();
+    assert_eq!(render(&host), "rank -: drop tier; drop tier; drop tier");
     let cleared =
         r#"[1.0, [{"type": "AllBlocksCleared", "medium": "CPU"}, {"type": "AllBlocksCleared"}]]"#;
     assert_eq!(

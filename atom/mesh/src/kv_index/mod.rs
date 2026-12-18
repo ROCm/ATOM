@@ -7,6 +7,7 @@
 //! index concurrently (`index`). Keys chain hashes of the blocks' tokens (`hash`), so the
 //! engines' own block hashes are only translated, never compared.
 
+mod backing;
 mod hash;
 mod index;
 mod partition;
@@ -15,7 +16,10 @@ mod tests;
 
 use std::{fmt::Debug, sync::Arc};
 
-pub(crate) use partition::{match_groups, match_lanes, Copies, Holder, Lane, Partition, Predictor};
+pub(crate) use backing::{match_backed, Backing, BackingIndex};
+pub(crate) use partition::{
+    match_groups, match_lanes, Copies, Feed, Holder, Lane, Partition, Predictor,
+};
 
 use crate::{
     core::Worker,
@@ -29,6 +33,13 @@ struct PrefixHash(u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct HolderId(u8);
 
+impl HolderId {
+    /// The lane's bit in the masks of its index.
+    pub(crate) fn bit(self) -> u64 {
+        1 << self.0
+    }
+}
+
 /// What policies read of the index.
 pub(crate) trait PrefixMatchProvider: Send + Sync + Debug {
     /// What the index knows of the leading tokens of `tokens` at each worker, in the order
@@ -39,9 +50,13 @@ pub(crate) trait PrefixMatchProvider: Send + Sync + Debug {
     /// gains once its engine has copied in from the pools of the other ranks of its share
     /// group, as the engine does it: the blocks they hold in a row past its own, and the
     /// blocks of its own that follow them; 0 where none can, and where `weights` counts
-    /// the tier for nothing, as the groups are then left out of the walk. `stored` is not
-    /// the index's to tell, and `Some(0)`. The walk read-locks the shards of the
-    /// partitions it reads.
+    /// the tier for nothing. `dram` is what its engine will then load from the store under
+    /// the pools of its share group: the blocks that store holds in a row past those
+    /// copies, whatever the copies count for, and 0 where `weights` counts the store for
+    /// nothing. A tier that counts for nothing is left out of the walk, but the groups are
+    /// walked where the stores count, for where a store's run starts. `stored` is not the
+    /// index's to tell, and `Some(0)`.
+    /// The walk read-locks the shards of the partitions it reads.
     fn tiered_hits(
         &self,
         tokens: &[u32],

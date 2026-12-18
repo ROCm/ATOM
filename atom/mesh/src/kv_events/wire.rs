@@ -2,8 +2,10 @@
 //! is the msgpack array `[ts, events, data_parallel_rank]`, each event a map tagged by
 //! `type`, and fields not read here are ignored. Only the device tier of the
 //! full-attention group is followed: group 0, or the group a hybrid model's stores name
-//! (DeepSeek-V4.1's on vLLM is its fifth). Any other event shape, such as the arrays ATOM
-//! sent before #3275, is dropped as `Decode`.
+//! (DeepSeek-V4.1's on vLLM is its fifth). Of the `CPU` tier the blocks removed are read
+//! where a store is under the pools of the source's share group: those its engine found
+//! gone from that store. Any other event shape, such as the arrays ATOM sent before
+//! #3275, is dropped as `Decode`.
 //!
 //! A payload is decoded in two steps. [`open`] reads it as it arrives, every event with
 //! the group it is of. [`OpenBatch::judge`] keeps the events of the group followed, and is
@@ -99,6 +101,10 @@ pub struct DecodeError(String);
 pub struct Followed {
     block_size: u32,
     group: Option<u32>,
+    /// A store is under the pools of the source's share group: a block removed from `CPU`
+    /// is one its engine found gone from that store. Of any other source `CPU` is a tier
+    /// of the engine's own, as a vLLM engine's host memory, and not followed.
+    store: bool,
 }
 
 impl Followed {
@@ -107,6 +113,15 @@ impl Followed {
         Self {
             block_size,
             group: None,
+            store: false,
+        }
+    }
+
+    /// Of a source with a store under the pools of its share group.
+    pub fn with_store(self) -> Self {
+        Self {
+            store: true,
+            ..self
         }
     }
 
@@ -137,7 +152,8 @@ impl Followed {
     }
 }
 
-/// Opens a payload of the source `followed` is of, whose block size alone is read here.
+/// Opens a payload of the source `followed` is of: its block size, and whether it has a
+/// store, are read here.
 pub fn open(payload: &[u8], followed: &Followed) -> Result<OpenBatch, DecodeError> {
     let malformed = |what: &str| DecodeError(what.into());
     let batch = rmpv::decode::read_value(&mut &*payload).map_err(|e| DecodeError(e.to_string()))?;
@@ -159,7 +175,7 @@ pub fn open(payload: &[u8], followed: &Followed) -> Result<OpenBatch, DecodeErro
     };
     let events = events
         .iter()
-        .map(|event| open_event(event, followed.block_size))
+        .map(|event| open_event(event, followed.block_size, followed.store))
         .collect();
     Ok(OpenBatch {
         ts,
@@ -168,13 +184,19 @@ pub fn open(payload: &[u8], followed: &Followed) -> Result<OpenBatch, DecodeErro
     })
 }
 
-fn open_event(event: &Value, block_size: u32) -> Result<Opened, DropReason> {
+fn open_event(event: &Value, block_size: u32, store: bool) -> Result<Opened, DropReason> {
     let Value::Map(fields) = event else {
         return Err(DropReason::Decode);
     };
     let fields = Fields(fields);
     let kind = fields.get("type").and_then(Value::as_str);
+    // Of the `CPU` tier a removed block alone is read, of a source with a store under the
+    // pools of its share group.
+    let in_store = store
+        && kind == Some("BlockRemoved")
+        && fields.get("medium").and_then(Value::as_str) == Some("CPU");
     match kind {
+        Some("BlockRemoved") if in_store => {}
         Some("BlockStored" | "BlockRemoved" | "AllBlocksCleared") => on_device(&fields)?,
         _ => return Err(DropReason::Decode),
     }
@@ -186,7 +208,10 @@ fn open_event(event: &Value, block_size: u32) -> Result<Opened, DropReason> {
             (Some(group), stored(&fields, size, block_size))
         }
         _ => {
-            let removed = hashes(&fields).map(|hashes| KvEvent::Removed { hashes });
+            let removed = hashes(&fields).map(|hashes| match in_store {
+                true => KvEvent::Missed { hashes },
+                false => KvEvent::Removed { hashes },
+            });
             (Some(group(&fields, false)?), removed)
         }
     };

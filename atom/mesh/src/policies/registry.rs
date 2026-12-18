@@ -737,6 +737,7 @@ mod tests {
         assert_eq!(weights(registry.get_default_policy()), None);
         let want = TierWeights {
             shared: 0.5,
+            dram: 0.0,
             stored: 0.25,
         };
         registry.set_kv_tiers(KvTiers::new(Arc::new(NoHits), None, want));
@@ -765,6 +766,7 @@ mod tests {
             let all = TieredHit {
                 device: tokens.len() as u32,
                 shared: 0,
+                dram: 0,
                 stored: Some(0),
             };
             vec![Some(all); workers.len()]
