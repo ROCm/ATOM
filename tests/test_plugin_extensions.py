@@ -104,8 +104,11 @@ def _install_fake_sglang_inductor(monkeypatch):
                 os.environ["TRITON_CACHE_DIR"] = os.path.join(cache_dir, "triton")
 
     fake_sglang = types.ModuleType("sglang")
+    fake_sglang.__path__ = []
     fake_srt = types.ModuleType("sglang.srt")
+    fake_srt.__path__ = []
     fake_comp = types.ModuleType("sglang.srt.compilation")
+    fake_comp.__path__ = []
     fake_iface = types.ModuleType("sglang.srt.compilation.compiler_interface")
     fake_iface.InductorAdaptor = FakeInductorAdaptor
     monkeypatch.setitem(sys.modules, "sglang", fake_sglang)
@@ -353,6 +356,7 @@ def test_sglang_prepare_model_scopes_compile_cache(monkeypatch, tmp_path):
     """Exercise atom.plugin.sglang.prepare.prepare_model directly (not only legacy prepare)."""
     from aiter_stub import atom_under_stubs
 
+    _stub_sglang_modules(monkeypatch)
     _install_fake_sglang_inductor(monkeypatch)
     base = str(tmp_path / "inductor")
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", base)
@@ -939,6 +943,10 @@ def test_rtpllm_target_wrapper_installs_before_weight_injection_and_refuses_repl
     def _stub_getattr(attr):
         if attr.startswith("__") and attr.endswith("__"):
             raise AttributeError(attr)
+        if attr.startswith("register_"):
+            return lambda *a, **kw: (
+                a[0] if len(a) == 1 and callable(a[0]) else (lambda fn: fn)
+            )
         return type(attr, (), {})
 
     class _RtpStubLoader(importlib.abc.Loader):
