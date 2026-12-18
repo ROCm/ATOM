@@ -10,13 +10,6 @@ from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeome
 from atom.model_ops.attentions.token_layout.batch_ids import build_query_layout
 
 
-def metadata_builder(cls):
-    """A test builder before runner setup, with window fusion disabled."""
-    builder = cls.__new__(cls)
-    builder._prefill_window_fusion = False
-    return builder
-
-
 def geometry(config, block=32):
     """A PAGE of 32 because the index plane is FP8.
 

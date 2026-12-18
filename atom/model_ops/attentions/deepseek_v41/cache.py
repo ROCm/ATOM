@@ -67,27 +67,6 @@ def cut_slab(allocate, sizes, align=1):
     return slab, tuple(slab[start : start + size] for start, size in zip(starts, sizes))
 
 
-def _deferred_norm_prefill_window(cache, layer, step, options):
-    source, window = cache._fp8_prefill_window(layer, step)
-    options["values"], options["scales"] = window
-    return source, window
-
-
-def _committing_norm_prefill_window(cache, layer, step, options):
-    if not step.prefill_window_fusion:
-        return _deferred_norm_prefill_window(cache, layer, step, options)
-    source, current = prefill_window_views(
-        step, cache.geometry.head_dim, cache.geometry.ring_slots
-    )
-    options.update(
-        values=current[0].view(FP8_DTYPE),
-        scales=current[1],
-        ring=cache._window_ring(layer, step),
-        prefill_history=source,
-    )
-    return source, None
-
-
 class PagedAttentionCache:
     def _allocate_backing(self, size, device):
         """BF16's flat arena, or a frontend-owned slab for source buffers.
@@ -229,18 +208,9 @@ class PagedAttentionCache:
         workspace=None,
         prefill_window_staging=None,
         allocate_backing=None,
-        fuse_norm_prefill=False,
     ):
         if pages < 1 or slots < 1:
             raise ValueError("A paged cache needs positive PAGE and STATE capacities")
-        # Choose the prefill destination once. Keep no bound-method reference
-        # to this cache: warmup caches own temporary device allocations.
-        self._fuse_norm_prefill = fuse_norm_prefill
-        self._norm_prefill_window = (
-            _committing_norm_prefill_window
-            if fuse_norm_prefill
-            else _deferred_norm_prefill_window
-        )
         self._allocate_external = allocate_backing
         # The one allocation `allocate_backing` returned, whichever layout.
         self.arena = None
@@ -611,24 +581,16 @@ class PagedAttentionCache:
         step.swa_replay_start = step.swa_cached_until = zeros
         if floors is not None:
             step.swa_replay_start = floors
-        elif (
-            self._fuse_norm_prefill
-            and not step.decode
-            and (step.request_floors.any() or step.request_cached_until.any())
-        ):
-            # The fused window producer indexes by the padded query row.
-            # Only live requests have host boundaries, including on resume.
+        elif step.request_floors.any() and not step.decode:
+            # One row per batch row, padding included, so every cache and
+            # both window producers read the same shape. A resume whose floors
+            # are all zero keeps the zeros, as on main, fused or not.
             count = len(step.request_floors)
             bounds = np.zeros((2, running_bs), dtype=np.int32)
             bounds[0, :count] = step.request_floors
             bounds[1, :count] = step.request_cached_until
             step.swa_replay_start, step.swa_cached_until = upload_numpy(
                 bounds, step.positions.device
-            )
-        elif step.request_floors.any() and not step.decode:
-            step.swa_replay_start, step.swa_cached_until = upload_numpy(
-                np.stack((step.request_floors, step.request_cached_until)),
-                step.positions.device,
             )
 
     def _replay_start_zeros(self, running_bs):
@@ -1133,12 +1095,6 @@ class PagedAttentionCache:
             self.geometry.window(layer, self.num_pages),
         )
 
-    def _fp8_prefill_window(self, layer, step):
-        source, (values, scales) = prefill_window(
-            self.ring_view(layer), step, self.geometry.ring_slots
-        )
-        return source, (values.view(FP8_DTYPE), scales.view(torch.float8_e8m0fnu))
-
     def _window_prefill(self, layer, kv, step, *, quantized_attn):
         """Attention source and deferred ring rows, preserving KV's leading dims."""
         dim = self.geometry.head_dim
@@ -1146,8 +1102,9 @@ class PagedAttentionCache:
         if not self.window_fp8:
             return source, source
         if quantized_attn:
-            source, (values, scales) = self._fp8_prefill_window(layer, step)
-            return source, (values.view_as(kv), scales.view(*kv.shape[:-1], dim // 32))
+            source, current = prefill_window(
+                self.ring_view(layer), step, self.geometry.ring_slots
+            )
         else:
             current = split_source(
                 torch.empty(
@@ -1207,7 +1164,6 @@ class PagedAttentionCache:
         quantized_attn = self.kv_fp8 or a8w4
         if quantized_attn and window_fp8 and step.prefill_window_fusion:
             source, current = prefill_window_views(step, dim, self.geometry.ring_slots)
-            assert step.swa_cached_until.numel() >= step.cu_seqlens_q.numel() - 1
             rope_quant_window(
                 *seam,
                 rope_dim=rope.rope_dim,
@@ -1263,9 +1219,27 @@ class PagedAttentionCache:
                 *seam, ring=self._window_ring(layer, step), **options
             )
             kv_out, window_kv = None, None
+        elif step.prefill_window_fusion:
+            # As in `rope_quant_window`: the producer snapshots the history and
+            # commits the rows, so attention reads staging and nothing is owed.
+            kv_out, current = prefill_window_views(step, dim, self.geometry.ring_slots)
+            window_kv = None
+            qr, qr_scale = norm_rope_quant_window(
+                *seam,
+                values=current[0].view(FP8_DTYPE),
+                scales=current[1],
+                ring=self._window_ring(layer, step),
+                prefill_history=kv_out,
+                **options,
+            )
         else:
-            kv_out, window_kv = self._norm_prefill_window(self, layer, step, options)
-            qr, qr_scale = norm_rope_quant_window(*seam, **options)
+            kv_out, window_kv = self._window_prefill(
+                layer, seam[1], step, quantized_attn=True
+            )
+            values, scales = window_kv
+            qr, qr_scale = norm_rope_quant_window(
+                *seam, values=values, scales=scales, **options
+            )
         lead = q.shape[:-1]
         return qr.view(*lead, -1), qr_scale.view(*lead, -1), kv_out, window_kv
 

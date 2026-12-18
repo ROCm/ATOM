@@ -110,11 +110,23 @@ class DeepseekV41Backend(AttentionBackend):
         return DeepseekV41MetadataBuilder
 
 
+# Where the fused SWA window producer was measured (`_prefill_window_fusion`).
+_WINDOW_FUSION_ARCHES = ("gfx950", "gfx1250")
+
+
+def _gfx_runtime():
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    return get_gfx_runtime()
+
+
 class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
     tbo_comm_stream_priority = -1
     # the step staged before the previous verify's status, until it is taken
     # (`take_spec_status`)
     _unsettled: _Unsettled | None = None
+    # Set by `__init__`; off for a builder that skips it.
+    _prefill_window_fusion = False
 
     # Reuse V4's publisher and staging contract, including fixed addresses and
     # running_bs padding. Only pool-slot -> physical-row geometry differs.
@@ -206,16 +218,17 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 self.max_num_batched_tokens,
             )
             self.add_step_planner(score_planner)
-        # Producer-side SWA window fusion, TP or DP attention, decoder bounded
-        # replay on or off. It covers FP8 KV and A8W4 (FP4 KV) attention and was
-        # measured on gfx950 and gfx1250; every other configuration keeps the
-        # plain snapshot and deferred commit.
+        # Producer-side SWA window fusion for FP8 KV and A8W4 (FP4 KV) prefill,
+        # TP or DP attention, decoder bounded replay on or off, on the arches it
+        # was measured on. Plugins publish their own steps, and TBO and
+        # disaggregated decode were not measured: those keep the plain snapshot
+        # and the deferred commit.
         fp8 = self.geometry.kv_dtype == "fp8"
         self._prefill_window_fusion = (
             model_runner.config.plugin_config is None
             and not model_runner.config.disagg_is_decode
             and not model_runner.config.enable_tbo
-            and (envs._runs_on_gfx950() or envs._runs_on_gfx1250())
+            and _gfx_runtime() in _WINDOW_FUSION_ARCHES
             and (fp8 or configured_a8w4_attention(model_runner.config, self.device))
         )
         # Prefill TBO microbatches publish their steps into `ub{i}_` copies of
@@ -495,7 +508,6 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             max_tokens=self.max_num_batched_tokens,
             workspace=self.score_workspace,
             prefill_window_staging=self._prefill_window_staging,
-            fuse_norm_prefill=self._prefill_window_fusion,
             allocate_backing=memory.allocate if memory.single_allocation else None,
         )
         self.copies = StateCopies(
@@ -721,8 +733,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             if batch.is_dummy_run or not batch.replaying
             else self._replay_layout(batch.replaying, spans)
         )
-        # Fabricated requests get private scratch. It fuses like serving does,
-        # so the warm-up and chunk-fit forwards compile and time the fused kernels.
+        # Fabricated requests get private scratch.
         cache = (
             PagedAttentionCache(
                 self.geometry,
@@ -732,7 +743,6 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 max_tokens=running_tokens,
                 workspace=self.score_workspace,
                 prefill_window_staging=self._prefill_window_staging,
-                fuse_norm_prefill=self._prefill_window_fusion,
             )
             if batch.is_dummy_run
             else self.cache
@@ -872,9 +882,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             publication_group=group,
             query_prefix_ready=True,
         )
-        step.prefill_window_fusion = (
-            self._prefill_window_fusion and is_prefill and not tentative
-        )
+        step.prefill_window_fusion = self._prefill_window_fusion and is_prefill
         step.request_resumes = resumes
         ubatch_slices = ubatch_slices or ()
         ubatch_groups = tuple(

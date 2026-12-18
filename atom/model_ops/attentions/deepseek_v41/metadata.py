@@ -88,7 +88,7 @@ class BatchStep:
     prefill_window_staging: torch.Tensor | None = None
     # Prefill snapshots the SWA history and commits the new ring rows in the
     # RoPE producer, so attention reads staging and no write follows it. Only
-    # the step `_prepare` builds sets it. A bounded-replay tail, whose layers
+    # `_prepare_step` sets it. A bounded-replay tail, whose layers
     # record inside a request graph, is built apart and keeps the deferred commit.
     prefill_window_fusion: bool = False
     # A bounded-replay forward's `ReplayPlan` (`models.deepseek_v41.

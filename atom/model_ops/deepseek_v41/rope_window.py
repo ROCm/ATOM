@@ -354,6 +354,88 @@ def _rope_window_kernel(
     query_scales,
     pool,
     pool_scale,
+    batches,
+    cu,
+    slots,
+    ring_start,
+    kv_stride,
+    tokens,
+    HEADS: tl.constexpr,
+    D: tl.constexpr,
+    ROPE: tl.constexpr,
+    RING_SLOTS: tl.constexpr,
+    SLOT_ROWS: tl.constexpr,
+    RING_STRIDE: tl.constexpr,
+    RUN_ROWS: tl.constexpr,
+    EMIT_QAT: tl.constexpr,
+    EMIT_PACKED: tl.constexpr,
+    EMIT_QUERY_FP8: tl.constexpr,
+    WRITE_RING: tl.constexpr,
+    PLANAR_RING: tl.constexpr,
+    HEAD_BLOCK: tl.constexpr,
+    FP8_HEADS: tl.constexpr,
+    QUERY_PROGRAMS: tl.constexpr,
+):
+    """`_rope_window_snapshot_kernel` without a prefill history: main's
+    arguments, so an unfused launch binds nothing it does not use."""
+    _rope_window_snapshot_kernel(
+        query,
+        kv,
+        cos,
+        sin,
+        positions,
+        qat,
+        values,
+        scales,
+        values_stride,
+        scales_stride,
+        query_values,
+        query_scales,
+        pool,
+        pool_scale,
+        None,
+        None,
+        None,
+        batches,
+        cu,
+        slots,
+        ring_start,
+        kv_stride,
+        tokens,
+        HEADS,
+        D,
+        ROPE,
+        RING_SLOTS,
+        SLOT_ROWS,
+        RING_STRIDE,
+        RUN_ROWS,
+        EMIT_QAT,
+        EMIT_PACKED,
+        EMIT_QUERY_FP8,
+        WRITE_RING,
+        PLANAR_RING,
+        HEAD_BLOCK,
+        FP8_HEADS,
+        QUERY_PROGRAMS,
+    )
+
+
+@triton.jit
+def _rope_window_snapshot_kernel(
+    query,
+    kv,
+    cos,
+    sin,
+    positions,
+    qat,
+    values,
+    scales,
+    values_stride,
+    scales_stride,
+    query_values,
+    query_scales,
+    pool,
+    pool_scale,
     staged,
     staged_scale,
     cached,
@@ -589,7 +671,12 @@ def rope_quant_window(
     )
     fp8_heads = 1 if query_fp8 is None else _fp8_heads(tokens, heads, query.device)
     query_programs = 1 if head_block else heads // fp8_heads
-    _rope_window_kernel[(tokens * (query_programs + kv_half),)](
+    kernel, history = (
+        (_rope_window_kernel, ())
+        if prefill_history is None
+        else (_rope_window_snapshot_kernel, (*prefill_history, step.swa_cached_until))
+    )
+    kernel[(tokens * (query_programs + kv_half),)](
         query,
         kv if kv_half else query,
         cos,
@@ -604,8 +691,7 @@ def rope_quant_window(
         None if query_scales is None else query_scales.view(torch.uint8),
         pool,
         pool_scale,
-        *(prefill_history if prefill_history is not None else (None, None)),
-        step.swa_cached_until if prefill_history is not None else None,
+        *history,
         None if step is None else step.batch_ids,
         None if step is None else step.cu_seqlens_q,
         None if step is None else step.slots,
@@ -721,6 +807,92 @@ def _snapshot_commit_prefill_row(
 
 @triton.jit
 def _norm_rope_window_kernel(
+    q,
+    kv,
+    q_weight,
+    kv_weight,
+    q_values,
+    q_scales,
+    cos,
+    sin,
+    positions,
+    values,
+    scales,
+    values_stride,
+    scales_stride,
+    pool,
+    pool_scale,
+    batches,
+    cu,
+    slots,
+    ring_start,
+    q_stride,
+    kv_stride,
+    eps_q,
+    eps_kv,
+    KQ: tl.constexpr,
+    BLOCK_KQ: tl.constexpr,
+    SPLIT_Q: tl.constexpr,
+    Q_AMAX_FLOOR: tl.constexpr,
+    D: tl.constexpr,
+    ROPE: tl.constexpr,
+    RING_SLOTS: tl.constexpr,
+    SLOT_ROWS: tl.constexpr,
+    RING_STRIDE: tl.constexpr,
+    RUN_ROWS: tl.constexpr,
+    EMIT_PACKED: tl.constexpr,
+    WRITE_RING: tl.constexpr,
+    PLANAR_RING: tl.constexpr,
+    LANES: tl.constexpr,
+):
+    """`_norm_rope_window_snapshot_kernel` without a prefill history, as
+    `_rope_window_kernel` is for its body."""
+    _norm_rope_window_snapshot_kernel(
+        q,
+        kv,
+        q_weight,
+        kv_weight,
+        q_values,
+        q_scales,
+        cos,
+        sin,
+        positions,
+        values,
+        scales,
+        values_stride,
+        scales_stride,
+        pool,
+        pool_scale,
+        None,
+        None,
+        None,
+        batches,
+        cu,
+        slots,
+        ring_start,
+        q_stride,
+        kv_stride,
+        eps_q,
+        eps_kv,
+        KQ,
+        BLOCK_KQ,
+        SPLIT_Q,
+        Q_AMAX_FLOOR,
+        D,
+        ROPE,
+        RING_SLOTS,
+        SLOT_ROWS,
+        RING_STRIDE,
+        RUN_ROWS,
+        EMIT_PACKED,
+        WRITE_RING,
+        PLANAR_RING,
+        LANES,
+    )
+
+
+@triton.jit
+def _norm_rope_window_snapshot_kernel(
     q,
     kv,
     q_weight,
@@ -931,6 +1103,8 @@ def norm_rope_quant_window(
     Returns Q's `(e4m3, e8m0)` pair, as `DualRMSNormMXFP8` does; the KV row
     goes to `values`/`scales` (an FP8 attention's extend rows) or `ring`
     (`(pool, step, window)`, a decode's store), and is not returned.
+    With `prefill_history`, as in `rope_quant_window`, the KV lane snapshots
+    the old ring into staging and commits the prefill's rows to `ring`.
     """
     tokens, q_dim = q.shape
     dim = kv.shape[-1]
@@ -963,7 +1137,15 @@ def norm_rope_quant_window(
     if split_q:
         block_kq //= 2
     lanes = 2 if tokens < lanes_below else 1
-    _norm_rope_window_kernel[(tokens, lanes)](
+    kernel, history = (
+        (_norm_rope_window_kernel, ())
+        if prefill_history is None
+        else (
+            _norm_rope_window_snapshot_kernel,
+            (*prefill_history, step.swa_cached_until),
+        )
+    )
+    kernel[(tokens, lanes)](
         q,
         kv,
         q_norm.weight,
@@ -979,8 +1161,7 @@ def norm_rope_quant_window(
         0 if scales is None else scales.stride(-2),
         pool,
         pool_scale,
-        *(prefill_history if prefill_history is not None else (None, None)),
-        step.swa_cached_until if prefill_history is not None else None,
+        *history,
         None if step is None else step.batch_ids,
         None if step is None else step.cu_seqlens_q,
         None if step is None else step.slots,

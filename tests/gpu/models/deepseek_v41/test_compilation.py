@@ -366,14 +366,13 @@ def test_idle_prefill_runs_padding_ffn_without_attention_or_cache_writes(monkeyp
     from tests.attentions.deepseek_v41.helpers import (
         attach_uncompiled_backbone,
         metadata_buffers,
-        metadata_builder,
         stage_query_layout,
     )
 
     geo = V41PoolGeometry(
         1, ((0, 2),), 32, 4, 512, 32, layer_ratios=(2,), index_block_rows=8
     )
-    builder = metadata_builder(DeepseekV41MetadataBuilder)
+    builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
     builder.geometry, builder.device, builder.block_size = geo, "cuda", 32
     builder.cache = PagedAttentionCache(geo, 4, 2, "cuda", max_tokens=8)
     builder.model_runner = SimpleNamespace(
