@@ -108,6 +108,7 @@ def server(monkeypatch):
 
     class Reasoning:
         held_text = ""
+        hit_stop = False
 
         def stream(self):
             return self

@@ -10,7 +10,6 @@ fixed addresses (`EngramStep`): a replay reads its own step.
 """
 
 import logging
-import os
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -26,17 +25,14 @@ from atom.model_ops.engram.device.uva import UvaGather
 from atom.utils import envs
 
 logger = logging.getLogger(__name__)
-# the caching allocator's settings, either spelling (HIP reads both)
-ALLOC_CONF_ENVS = ("PYTORCH_HIP_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF")
 
 
 def _expandable_segments() -> bool:
     """Whether the caching allocator maps expandable segments: memory no IPC
-    handle exports."""
-    return any(
-        "expandable_segments:True" in os.environ.get(name, "")
-        for name in ALLOC_CONF_ENVS
-    )
+    handle exports (`process_env.expandable_segments`)."""
+    from atom.process_env import expandable_segments
+
+    return expandable_segments()
 
 
 @dataclass(frozen=True)
