@@ -1982,7 +1982,36 @@ def test_unlisted_exceptions_vote_reset_and_do_not_crash_utility_or_preflight(
         pass
 
     # (a) Capture raises _Unlisted on rank 0: peer gets 'no' vote and both degrade to 'failed'.
-    world = _World(2)
+    lock = threading.Lock()
+    round_state = threading.local()
+    agree_rounds: dict[int, tuple[list[bool], threading.Barrier]] = {}
+    max_rounds: dict[int, tuple[list[tuple[int, ...]], threading.Barrier]] = {}
+
+    def sync_agree(ok, group):
+        step = getattr(round_state, "a", 0)
+        round_state.a = step + 1
+        with lock:
+            if step not in agree_rounds:
+                agree_rounds[step] = ([], threading.Barrier(2, timeout=5.0))
+            votes, bar = agree_rounds[step]
+            votes.append(bool(ok))
+        bar.wait()
+        return all(votes)
+
+    def sync_max_each(values, group):
+        step = getattr(round_state, "m", 0)
+        round_state.m = step + 1
+        with lock:
+            if step not in max_rounds:
+                max_rounds[step] = ([], threading.Barrier(2, timeout=5.0))
+            rows, bar = max_rounds[step]
+            rows.append(tuple(values))
+        bar.wait()
+        return tuple(max(col) for col in zip(*rows))
+
+    world = SimpleNamespace(
+        group="world", group_agree=sync_agree, group_max_each=sync_max_each
+    )
     r0 = _runner(model_runner, monkeypatch, world=world)
     r1 = _runner(model_runner, monkeypatch, world=world)
 
