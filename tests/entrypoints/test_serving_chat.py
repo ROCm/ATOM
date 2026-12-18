@@ -943,3 +943,54 @@ class TestFanoutSeedsImplicitReasoning:
             assert (
                 "reasoning" in inspect.signature(fn).parameters
             ), f"{fn.__name__} cannot be told the prompt opened reasoning"
+
+
+class TestFixedSamplingParams:
+    """ATOM_FIXED_SAMPLING_PARAMS: the Kimi API's sampling contract, the
+    KVV `parameters` suite's matrix (the same in both thinking modes)."""
+
+    @staticmethod
+    def _check(monkeypatch, flag, **fields):
+        from atom.entrypoints.openai.protocol import ChatCompletionRequest
+        from atom.entrypoints.openai.serving_chat import validate_chat_request
+
+        monkeypatch.setenv("ATOM_FIXED_SAMPLING_PARAMS", flag)
+        user = [{"role": "user", "content": "Say 'OK' and nothing else."}]
+        validate_chat_request(ChatCompletionRequest(messages=user, **fields))
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {},
+            {"temperature": 0.6},
+            {"temperature": 0.0},
+            {"temperature": 1.0},
+            {"top_p": 0.95},
+            {"presence_penalty": 0},
+            {"frequency_penalty": 0},
+            {"n": 1},
+            # An explicit null is a field left out: the route serves it.
+            {"n": None},
+            {"presence_penalty": None},
+        ],
+    )
+    def test_the_contract_is_accepted(self, monkeypatch, fields):
+        self._check(monkeypatch, "1", **fields)
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {"temperature": 1.1},
+            {"temperature": 2.0},
+            {"temperature": -0.1},
+            {"top_p": 0.8},
+            {"presence_penalty": 0.5},
+            {"frequency_penalty": 0.5},
+            {"n": 2},
+        ],
+    )
+    def test_anything_else_is_refused_only_with_the_flag(self, monkeypatch, fields):
+        (name,) = fields
+        with pytest.raises(ValueError, match=f"{name} must be"):
+            self._check(monkeypatch, "1", **fields)
+        self._check(monkeypatch, "0", **fields)
