@@ -84,8 +84,8 @@ RUN echo "========== [OOT 2/7] Verify base packages (atom/aiter/mori) ==========
         google-auth google-cloud-storage azure-identity azure-storage-blob && \
     "${VENV_PYTHON}" -m pip install -r requirements/rocm.txt
 
-# The pip SDK ships the amdsmi package matched to its libamd_smi.so, without
-# packaging metadata; PyPI's amdsmi wheel is ABI-incompatible with it.
+# Restore the base image's SDK amdsmi in case vLLM's requirements replaced it
+# with PyPI's, which is ABI-incompatible with the SDK's libamd_smi.so.
 RUN echo "========== [OOT 5/7] Install amd-smi ==========" && \
     PURELIB=$("${VENV_PYTHON}" -c 'import sysconfig; print(sysconfig.get_path("purelib"))') && \
     rm -rf "${PURELIB}/amdsmi" && \
