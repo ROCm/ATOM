@@ -31,8 +31,10 @@ use crate::core::placement::backend::BackendAdapter;
 use crate::core::placement::PlacementPlan;
 use crate::core::{Worker, WorkerLoadGuard, WorkerRegistry};
 use crate::observability::events::{Event, RequestPDSentEvent};
+use crate::observability::metrics::metrics_labels;
+use crate::observability::route_trace;
 use crate::routers::grpc::engine::worker_client_cache::{get_grpc_client_from_worker, GrpcClient};
-use crate::routers::grpc::engine::DispatchContext;
+use crate::routers::grpc::engine::{DispatchContext, Reconciling};
 use crate::routers::prepare::generation_payload::GenerationPayload;
 use crate::routers::token_handle::engine_error::EngineError;
 use crate::routers::token_handle::token_chunk::TokenChunk;
@@ -179,11 +181,15 @@ impl AtomPairs {
             .inspect_err(|e| {
                 error!(prefill = prefill.url(), decode = decode.url(), error = %e, "ATOM P/D failed")
             })?;
-        Ok(TokenHandle::new(DecodeStream {
+        let answer = DecodeStream {
             stream: opened.stream,
             prefill_end: opened.prefill_end,
             _load: decode_load,
-        }))
+        };
+        // The pair's answer is D's, and the cached tokens it reports are what P reused
+        // of the prompt, as over HTTP.
+        let pool = metrics_labels::WORKER_PREFILL;
+        Ok(TokenHandle::new(Reconciling::of(pool, answer)))
     }
 
     async fn run(
@@ -235,47 +241,82 @@ impl AtomPairs {
             )?;
             return Ok(Opened::after_prefill(stream));
         }
+        // D's leg in one piece: its API process prepares its structured output while P
+        // prefills (over the Session a round trip of its own, which the decode's submit
+        // would otherwise wait for after P's answer, on the way to the first token), then
+        // it waits for P's handoff and starts with it. Until then the leg states its role
+        // in the pair, which is what that preparation depends on.
+        decode_request.kv_transfer_params_json = Some(plan.decode_kv_before_handoff().to_string());
+        let (handoff, handed_off) = oneshot::channel::<String>();
+        let decode_leg = async {
+            let prepared = calls.prepare(&decode_client, decode_request).await;
+            let mut prepared = prepared.map_err(decode_error)?;
+            let kv = handed_off
+                .await
+                .map_err(|_| internal("the pair ended before its prefill handed off"))?;
+            let request = prepared.request_mut();
+            request.kv_transfer_params_json = Some(kv);
+            let streamed = request.stream;
+            // D's request goes out, P's handoff in it: a decode prepared and never sent,
+            // its prefill having failed, is not counted.
+            route_trace::record_dispatch(metrics_labels::WORKER_DECODE, decode);
+            open_stream(prepared.start(decode, &decode_client), streamed).await
+        };
+        tokio::pin!(decode_leg);
         // P answers its handoff: at once when it took the early handoff asked of it,
-        // else with its Complete, when the prefill has ended.
-        let (kv, prefill_end) =
-            match start_prefill(calls, prefill, &prefill_client, prefill_request).await? {
-                PrefillAnswer::Early(kv, rest) => {
-                    (kv, Some(PrefillEnd::follow(rest, prefill_load)))
-                }
-                PrefillAnswer::Done(complete) => {
-                    // P has completed; D's stream must not keep P loaded.
-                    drop(prefill_load);
-                    (complete.kv_transfer_params_json, None)
-                }
-            };
+        // else with its Complete, when the prefill has ended. Either leg failing ends
+        // the pair at once and drops, and so cancels, the other, as in the chunked pair
+        // above; where both have ended, P's answer is read first. Before the handoff
+        // D's leg can only end in an error.
+        let answer = tokio::select! {
+            biased;
+            answer = start_prefill(calls, prefill, &prefill_client, prefill_request) => answer?,
+            Err(error) = &mut decode_leg => return Err(error),
+        };
+        let (kv, mut prefill_end) = match answer {
+            PrefillAnswer::Early(kv, rest) => (kv, Some(PrefillEnd::follow(rest, prefill_load))),
+            PrefillAnswer::Done(complete) => {
+                // P has completed; D's stream must not keep P loaded.
+                drop(prefill_load);
+                (complete.kv_transfer_params_json, None)
+            }
+        };
+        // A prefill that handed nothing off ends the pair now, D's leg unawaited.
         let kv =
             kv.ok_or_else(|| bad_gateway("Prefill response missing kv_transfer_params".into()))?;
         let mut kv: Value = serde_json::from_str(&kv)
             .map_err(|e| bad_gateway(format!("Prefill kv_transfer_params parse error: {e}")))?;
         adapter.enrich_decode_kv(&mut kv, &ctx).map_err(internal)?;
-        decode_request.kv_transfer_params_json = Some(kv.to_string());
-        let Some(mut prefill_end) = prefill_end else {
-            let stream = open_decode(calls, decode, &decode_client, decode_request).await?;
-            return Ok(Opened::after_prefill(stream));
-        };
-        // D receives while P still prefills. P failing first ends the pair with P's
-        // error; leaving here drops `prefill_end`, which hangs up on P.
-        let opening = open_decode(calls, decode, &decode_client, decode_request);
-        tokio::pin!(opening);
-        let stream = loop {
-            tokio::select! {
-                opened = &mut opening => break opened?,
-                failed = prefill_end.failed() => {
-                    if let Some(error) = failed {
-                        return Err(error);
-                    }
-                }
-            }
-        };
+        let _ = handoff.send(kv.to_string());
+        // After an early handoff D prepares, starts and receives while P still prefills.
+        let stream = while_prefilling(prefill_end.as_mut(), decode_leg).await?;
         Ok(Opened {
             stream,
-            prefill_end: Some(prefill_end),
+            prefill_end,
         })
+    }
+}
+
+/// `work` beside a prefill that answered early and still runs (`end`): P failing first
+/// ends it with P's error. `run()`, returning that error, drops the `PrefillEnd`, which
+/// hangs up on P.
+async fn while_prefilling<T>(
+    end: Option<&mut PrefillEnd>,
+    work: impl Future<Output = Result<T, EngineError>>,
+) -> Result<T, EngineError> {
+    let Some(end) = end else {
+        return work.await;
+    };
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            done = &mut work => return done,
+            failed = end.failed() => {
+                if let Some(error) = failed {
+                    return Err(error);
+                }
+            }
+        }
     }
 }
 
@@ -294,7 +335,8 @@ fn base_url(worker: &Arc<dyn Worker>) -> String {
     worker.base_url().trim_end_matches('/').to_string()
 }
 
-async fn atom_client(worker: &Arc<dyn Worker>) -> Option<AtomClient> {
+/// `worker`'s own client to its ATOM instance, connected on first use.
+pub(crate) async fn atom_client(worker: &Arc<dyn Worker>) -> Option<AtomClient> {
     match get_grpc_client_from_worker(worker).await {
         Ok(GrpcClient::Atom(client)) => Some(client),
         _ => None,
@@ -420,6 +462,9 @@ async fn start_prefill(
     client: &AtomClient,
     request: GenerateRequest,
 ) -> Result<PrefillAnswer, EngineError> {
+    // P's request goes out, to the rank the mapping gave it: counted, and logged for a
+    // sampled request, as the HTTP P/D router does before it sends.
+    route_trace::record_dispatch(metrics_labels::WORKER_PREFILL, prefill);
     let mut stream = calls
         .start(prefill, client, request)
         .await
@@ -478,15 +523,29 @@ async fn open_decode(
     request: GenerateRequest,
 ) -> Result<AtomStream, EngineError> {
     let streamed = request.stream;
-    let opened = match calls.start(decode, client, request).await {
+    // D's request goes out: a decode never sent, its prefill having failed, is not counted.
+    route_trace::record_dispatch(metrics_labels::WORKER_DECODE, decode);
+    open_stream(calls.start(decode, client, request), streamed).await
+}
+
+/// D's stream from `starting`, its call's start.
+async fn open_stream(
+    starting: impl Future<Output = Result<super::Responses, EngineError>>,
+    streamed: bool,
+) -> Result<AtomStream, EngineError> {
+    let opened = match starting.await {
         Ok(responses) => AtomStream::start(responses, streamed).await,
         Err(e) => Err(e),
     };
-    opened.map_err(|e| match e {
+    opened.map_err(decode_error)
+}
+
+fn decode_error(e: EngineError) -> EngineError {
+    match e {
         EngineError::Transport(s) => bad_gateway(format!("Decode server error: {s}")),
         EngineError::DecodeIncomplete => bad_gateway("Decode stream ended unanswered".into()),
         e => e,
-    })
+    }
 }
 
 fn no_client(worker: &Arc<dyn Worker>) -> EngineError {

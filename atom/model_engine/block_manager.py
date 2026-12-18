@@ -238,6 +238,7 @@ class BlockManager:
         *,
         state_runtime: StateRuntime = DEFAULT_STATE_RUNTIME,
         kv_connector: Any = None,
+        retain_waiting_prefix: bool = False,
     ):
         self._min_load_tokens = config.offload_min_load_tokens
         # Asked whether a P/D receive brings a request's state whole.
@@ -314,6 +315,8 @@ class BlockManager:
             on_remap=self._note_index_change,
             reserve_null_block=state_runtime.checkpoint_spec is not None,
             kv_connector=kv_connector,
+            # Decided by the scheduler (`Scheduler.__init__`).
+            retain_waiting_prefix=retain_waiting_prefix,
         )
         # Sequences whose prompt chain a content-sharing pool was already asked
         # for (`_fetch_shared_prefix`), by the seed it was asked under.
@@ -991,6 +994,18 @@ class BlockManager:
             cached = (seed, self._adopt_shipped_chain(seq))
             self._prompt_hash_chains[seq] = cached
         return cached[1]
+
+    def full_prompt_chain(self, seq: Sequence) -> list[int]:
+        """`seq`'s prompt-block hash chain over every full prompt block: the
+        chain admission walks (`_prompt_hashes`), completed where no walk has
+        reached yet. Hashed once per block either way."""
+        chain = self._prompt_hashes(seq)
+        n = full_prompt_blocks(seq, self.hash_block_size)
+        if len(chain) < n:
+            h = chain[-1] if chain else seq.cache_seed
+            for i in range(len(chain), n):
+                h = self._block_hash(seq, chain, i, h)
+        return chain
 
     def _adopt_shipped_chain(self, seq: Sequence) -> list[int]:
         """The frontend's chain for `seq` (consumed), or `[]` to hash here.

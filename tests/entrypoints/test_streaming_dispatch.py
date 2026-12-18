@@ -1,9 +1,13 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 import asyncio
 import logging
 
 import pytest
 from prometheus_client import CollectorRegistry, Histogram, generate_latest
 from prometheus_client.parser import text_string_to_metric_families
+from wait_helpers import WAIT_S
 
 from atom.entrypoints.openai import streaming_dispatch
 from atom.entrypoints.openai.metrics_setup import create_metrics_exporter
@@ -815,7 +819,7 @@ def test_concurrent_output_threads_preserve_stream_contents_and_termination():
                 *(asyncio.to_thread(produce, rank) for rank in range(4)),
                 *(consume(i) for i in range(len(collectors))),
             ),
-            timeout=5,
+            timeout=WAIT_S,
         )
 
     asyncio.run(scenario())

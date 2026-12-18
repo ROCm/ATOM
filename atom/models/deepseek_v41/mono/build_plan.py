@@ -19,11 +19,9 @@ from dataclasses import dataclass, replace
 
 from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
 from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
-from atom.model_ops.sampler import SAMPLER_EPS
-from atom.model_ops.verify_ids import DRAW_SEED
+from atom.model_ops.verify_ids import HEAD_SAMPLING_SEED
 from atom.models.deepseek_v41.config import AttentionMode, build_attention_topology
 from atom.models.deepseek_v41.mono import attention_plan as aplan
-from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.compress_launch import (
     compress_norms,
     config_compress_norms,
@@ -57,11 +55,13 @@ from atom.models.deepseek_v41.mono.kernels.peer_layout import (
 )
 from atom.models.deepseek_v41.mono.numa_plan import numa_table
 from atom.models.deepseek_v41.pool_geometry import build_v41_pool_geometry
+from atom.mono.dsa_indexer import plan as ip
 from atom.mono.lm_head import kernel as lk
 from atom.mono.lm_head.serves import SERVED_TPS
 from atom.mono.plan.layout import NUMA_PAGE
 from atom.mono.plan.shard import own_count
 from atom.mono.runtime.debug import DIAG_BYTES
+from atom.sampling_params import SAMPLER_EPS
 
 # token parallel from this many rows (and a multiple of the TP size), by TP
 # size: the sublayers' all-reduces become reduce-scatters, the per-token stages
@@ -997,20 +997,23 @@ def _target_side_keys(plan: StepPlan, deploy: Deploy, config) -> StepPlan:
     )
 
 
-def _lm_head_keys(plan: StepPlan, config, rq: int) -> tuple:
+def _lm_head_keys(plan: StepPlan, config, num_tokens_per_req: int) -> tuple:
     """The final norm and LM head's build at each width of whole verify
-    requests of ``rq`` rows it takes (``kernel.verify_build``), over this
-    TP size's vocab shard of ``config``'s head; none at a TP size or a head
-    shape it is not built for (``serves.SERVED_TPS``,
-    ``kernel.shape_refusal``)."""
-    vocab, hidden = config.vocab_size // plan.tp, config.hidden_size
-    if plan.tp not in SERVED_TPS or lk.shape_refusal(vocab, hidden, plan.tp):
+    requests of ``num_tokens_per_req`` tokens it takes
+    (``kernel.verify_build``), over this TP size's vocab shard of
+    ``config``'s head; none at a TP size or a head shape it is not built for
+    (``serves.SERVED_TPS``, ``kernel.shape_refusal``)."""
+    vocab_shard_size, hidden = config.vocab_size // plan.tp, config.hidden_size
+    if plan.tp not in SERVED_TPS or lk.shape_refusal(vocab_shard_size, hidden, plan.tp):
         return ()
-    rows = lk.launch_rows(plan.max_rows, plan.tp, vocab)
+    max_num_tokens = lk.max_num_tokens_per_launch(
+        plan.max_rows, plan.tp, vocab_shard_size
+    )
     builds = (
         lk.verify_build(
-            s, vocab, hidden, plan.tp, rows, config.rms_norm_eps, rq,
-            SAMPLER_EPS, DRAW_SEED,
+            s, vocab_shard_size, hidden, plan.tp, max_num_tokens,
+            config.rms_norm_eps, num_tokens_per_req, SAMPLER_EPS,
+            HEAD_SAMPLING_SEED,
         )
         for s in range(1, plan.max_rows + 1)
     )  # fmt: skip
