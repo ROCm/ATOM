@@ -5,10 +5,10 @@
 """A worker thread's own OpenMP team.
 
 torch gives every thread that runs an ATen op an OpenMP team of the process's
-intra-op size -- torch's own default, which follows the machine's core count,
-unless ``OMP_NUM_THREADS`` or ``torch.set_num_threads`` says otherwise -- on
-that thread's first parallel op: any CPU op over more than ATen's grain size
-(32768 elements) forks it. A
+intra-op size -- torch's own default, which follows the machine's core count
+and the CPUs the process may run on, unless ``OMP_NUM_THREADS`` or
+``torch.set_num_threads`` says otherwise -- on that thread's first parallel
+op: any CPU op over more than ATen's grain size (32768 elements) forks it. A
 helper thread that only moves bytes or hashes tokens gains nothing from a
 team, and pays for one: its idle workers busy-wait between parallel regions
 (GNU libgomp's default spin, LLVM's ``KMP_BLOCKTIME``), one core each, in
