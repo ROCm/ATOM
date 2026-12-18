@@ -1229,6 +1229,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self.tp1 = False
         self.tp1_defer = False
         self.tp1_ffn_name = ""
+        # The linears tp1 runs (qkv, o_proj, gate_up, down); a tuple, not submodules.
+        self.tp1_linears: tuple[nn.Module, ...] = ()
 
         # A TP MegaMoE layer before this one all-reduced its output already.
         self.input_reduced = _tp_mega_layer(config, layer_num - 1)
@@ -1263,6 +1265,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         linears = (attn.qkv_proj, attn.o_proj, mlp.gate_up_proj, mlp.down_proj)
         if not all(tp1_prefill.linear_supported(linear) for linear in linears):
             return
+        self.tp1_linears = linears
         from atom.config import get_current_atom_config
 
         context = get_current_atom_config().compilation_config.static_forward_context
@@ -1271,6 +1274,24 @@ class MiniMaxM3DecoderLayer(nn.Module):
             raise ValueError(f"Duplicate layer: {self.tp1_ffn_name}")
         context[self.tp1_ffn_name] = ffn
         self.tp1 = True
+
+    def process_weights_after_loading(self) -> None:
+        """A tp1 layer's linears keep a copy of their weight scales in aiter's
+        ``shuffle_scale`` layout (``weight_scale_w4``, N x K/32 bytes each), which
+        the 8-wave GEMM loads straight into VGPRs (tp1_prefill.psc_layout). The
+        loader processes a parent before its children, so each linear still
+        holds the row-major scales its own processing then shuffles."""
+        if not self.tp1:
+            return
+        from aiter.ops.shuffle import shuffle_scale
+
+        for linear in self.tp1_linears:
+            # A buffer, so the weight cache exports it with the linear.
+            linear.register_buffer(
+                "weight_scale_w4",
+                shuffle_scale(linear.weight_scale.data).view(-1),
+                persistent=False,
+            )
 
     def _forward_tp1(
         self,
@@ -1285,11 +1306,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
         attn = self.self_attn
         qkv_proj, o_proj = attn.qkv_proj, attn.o_proj
         norm = self.input_layernorm
+        qkv_w = (qkv_proj.weight, qkv_proj.weight_scale, qkv_proj.weight_scale_w4)
         if residual is None:
             residual = hidden_states
-            qkv = tp1_prefill.linear_bf16(
-                norm(hidden_states), qkv_proj.weight, qkv_proj.weight_scale
-            )
+            qkv = tp1_prefill.linear_bf16(norm(hidden_states), *qkv_w)
         else:
             routed, shared = (
                 hidden_states
@@ -1297,20 +1317,30 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 else (hidden_states, None)
             )
             residual, xq, xs = tp1_prefill.norm_mxfp8(
-                routed, shared, residual, norm.weight, norm.variance_epsilon
+                routed,
+                shared,
+                residual,
+                norm.weight,
+                norm.variance_epsilon,
+                qkv_proj.weight.shape[0],
             )
-            qkv = tp1_prefill.linear_q(xq, xs, qkv_proj.weight, qkv_proj.weight_scale)
+            qkv = tp1_prefill.linear_q(xq, xs, *qkv_w)
         aux_hidden_state = residual.clone() if capture_aux else None
         attn_out = tp1_prefill.linear_bf16(
             attn.attend(positions, qkv).view(-1, attn.q_size),
             o_proj.weight,
             o_proj.weight_scale,
+            o_proj.weight_scale_w4,
         )
         norm = self.post_attention_layernorm
         if self.is_moe_layer:
             moe = self.block_sparse_moe
             normed, residual, q8, s8 = tp1_prefill.norm_moe_input(
-                attn_out, residual, norm.weight, norm.variance_epsilon
+                attn_out,
+                residual,
+                norm.weight,
+                norm.variance_epsilon,
+                moe.shared_experts.gate_up_proj.weight.shape[0],
             )
             out = tp1_prefill.moe_ffn(
                 normed, q8, s8, moe.gate(normed), self.tp1_ffn_name
@@ -1319,7 +1349,12 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 out = tp1_prefill.materialize(*out)
         else:
             residual, q8, s8 = tp1_prefill.norm_mxfp8(
-                attn_out, None, residual, norm.weight, norm.variance_epsilon
+                attn_out,
+                None,
+                residual,
+                norm.weight,
+                norm.variance_epsilon,
+                self.mlp.gate_up_proj.weight.shape[0],
             )
             out = tp1_prefill.mlp(q8, s8, self.tp1_ffn_name)
         if aux_hidden_state is not None:
