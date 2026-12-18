@@ -122,10 +122,115 @@ def test_a_url_is_at_most_8192_characters():
         images.check_chat_images([_user(_image(longest + "a"))])
 
 
-@pytest.mark.parametrize("role", ["system", "assistant", "tool"])
-def test_images_belong_to_user_messages(role):
-    with pytest.raises(ValueError, match="user messages only"):
+@pytest.mark.parametrize("role", ["system", "assistant"])
+def test_images_belong_to_user_messages_and_tool_results(role):
+    with pytest.raises(ValueError, match="user messages and tool results only"):
         images.check_chat_images([ChatMessage(role=role, content=[_image(PNG)])])
+    result = ChatMessage(role="tool", tool_call_id="c1", content=[_image(PNG)])
+    (checked,) = images.check_chat_images([result])
+    assert checked.content == [_image(PNG)]
+
+
+def test_imaged_tool_results_take_the_order_the_template_renders():
+    """Images bind in message order; K3's and DeepSeek-V4.1's templates sort
+    a turn's results into call order, which would swap two results' images.
+    The results that carry images are put in the order the template renders
+    them, read from a render; a turn with one has nothing to move."""
+    calls = [{"id": i, "type": "function", "function": {"name": "f"}} for i in "abc"]
+    turn = ChatMessage(role="assistant", content="", tool_calls=calls[:2])
+    later = ChatMessage(role="assistant", content="", tool_calls=calls[2:])
+    renders = []
+
+    def result(call, *parts):
+        return ChatMessage(role="tool", tool_call_id=call, content=[*parts, QUESTION])
+
+    def sorting(messages):  # renders a turn's results by call id
+        renders.append(len(messages))
+        tools = sorted(
+            (m for m in messages if m.role == "tool"),
+            key=lambda m: str(m.model_extra["tool_call_id"]),
+        )
+        return "".join(m.content for m in tools if isinstance(m.content, str))
+
+    def order(*messages, render=sorting):
+        ordered = images.tool_images_in_render_order(list(messages), render)
+        return [(m.model_extra or {}).get("tool_call_id", m.role) for m in ordered]
+
+    swapped = [turn, result("b", _image(PNG)), result("a", _image(PNG))]
+    assert order(*swapped) == ["assistant", "a", "b"]
+    # Tool results move among their own places; other messages stay put.
+    note = ChatMessage(role="system", content="s")
+    assert order(turn, result("b", _image(PNG)), note, result("a", _image(PNG))) == [
+        "assistant",
+        "a",
+        "system",
+        "b",
+    ]
+    # One imaged result a turn: no render at all.
+    renders.clear()
+    assert order(turn, result("b", _image(PNG)), later, result("c", _image(PNG))) == [
+        "assistant",
+        "b",
+        "assistant",
+        "c",
+    ]
+    assert renders == []
+
+    def failing(_messages):
+        raise ValueError("the request's own render reports it")
+
+    def dropping(_messages):
+        return ""
+
+    def merging(messages):  # a turn's user messages first, then its results
+        users = [m for m in messages[1:] if m.role == "user"]
+        return (
+            sorting(messages[:1] + users)
+            + "".join(m.content for m in users if isinstance(m.content, str))
+            + sorting([m for m in messages if m.role == "tool"])
+        )
+
+    shown = ChatMessage(role="user", content=[_image(PNG), QUESTION])
+    assert order(
+        turn, result("b", _image(PNG)), shown, result("a"), render=merging
+    ) == ["assistant", "a", "user", "b"]
+    # Its mirror binds right as sent: nothing moves, and nothing is refused.
+    assert order(
+        turn, result("b"), shown, result("a", _image(PNG)), render=merging
+    ) == ["assistant", "b", "user", "a"]
+
+    # A render that fails is the request's error; one showing no imaged message
+    # leaves it as sent, the placeholder count refusing it where it is bound.
+    with pytest.raises(ValueError, match="own render reports it"):
+        order(*swapped, render=failing)
+    assert order(*swapped, render=dropping) == ["assistant", "b", "a"]
+
+    def hiding(messages):  # leaves out a result for a call the turn did not make
+        return sorting(
+            [
+                m
+                for m in messages
+                if m.role != "tool" or m.model_extra["tool_call_id"] in "abc"
+            ]
+        )
+
+    # A text-only result the template does not show binds nothing: the others
+    # still take its order.
+    stray = ChatMessage(role="tool", tool_call_id="x", content="no image")
+    assert order(*swapped, stray, render=hiding) == ["assistant", "a", "b", "x"]
+    assert order(*swapped[:2], stray, swapped[2], render=hiding) == [
+        "assistant",
+        "a",
+        "x",
+        "b",
+    ]
+
+    def reversing(messages):  # an order no move of the results can match
+        tools = [m for m in messages if m.role == "tool"][::-1]
+        return "".join(m.content for m in tools if isinstance(m.content, str))
+
+    with pytest.raises(ValueError, match="another order than they were sent"):
+        order(*swapped, render=reversing)
 
 
 def test_a_request_carries_at_most_600_images():

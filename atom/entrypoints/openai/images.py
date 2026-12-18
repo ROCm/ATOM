@@ -13,10 +13,12 @@ import functools
 import http.client
 import io
 import ipaddress
+import re
 import socket
 import threading
 import time
 import urllib.request
+import uuid
 from base64 import b64decode
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -43,27 +45,22 @@ NO_FILES_API = "file references are not supported: this server has no Files API"
 _IMAGE_PARTS = frozenset({"image_url", "image", "file"})
 
 
-def check_chat_images(
-    messages: Sequence[Any], *, tool_results: bool = False
-) -> list[Any]:
+def check_chat_images(messages: Sequence[Any]) -> list[Any]:
     """``messages`` with each image part in its ``image_url`` form, checked
     before anything is fetched.
 
     A ``file`` part carries an image as base64 ``file_data``; the
     processor-style ``{"type": "image", "image": source}`` part is a source
     like any other, so it cannot name a server path either. Images belong to
-    ``user`` messages, and with ``tool_results`` to ``tool`` messages too: the
-    Responses and Messages contracts take them there, chat's does not.
+    ``user`` messages and to ``tool`` results, on every endpoint.
     """
-    roles = ("user", "tool") if tool_results else ("user",)
-    where = "user messages and tool results" if tool_results else "user messages"
     checked, count = [], 0
     for message in messages:
         content = message.content
         if isinstance(content, list) and any(map(_is_image, content)):
-            if message.role not in roles:
+            if message.role not in ("user", "tool"):
                 raise ValueError(
-                    f"images are allowed in {where} only, "
+                    "images are allowed in user messages and tool results only, "
                     f"not in {message.role} messages"
                 )
             content = [_image_url_part(p) if _is_image(p) else p for p in content]
@@ -73,6 +70,77 @@ def check_chat_images(
     if count > MAX_IMAGES:
         raise ValueError(f"a request may carry at most {MAX_IMAGES} images")
     return checked
+
+
+def tool_images_in_render_order(
+    messages: list[Any], render: Callable[[list], str]
+) -> list[Any]:
+    """``messages`` with the tool results moved among their own places into
+    the order ``render``, a chat template that sorts a turn's results into
+    call order (``template_sorts_tool_results``), shows them in, so the
+    images, bound in message order, meet their own results. Read from a
+    render with each tool result's content, and each imaged message's, a
+    marker. A move is kept only if the moved messages render the very same
+    text; images the template still places in another order than sent are
+    refused, not bound to the wrong messages.
+
+    Renders only when a turn (what follows one call-making assistant message)
+    holds an imaged tool result and another imaged message.
+    """
+
+    def imaged(m: Any) -> bool:
+        return isinstance(m.content, list) and any(map(_is_image, m.content))
+
+    turns, with_tool, turn = [], set(), -1
+    for m in messages:
+        if m.role == "assistant" and (m.model_extra or {}).get("tool_calls"):
+            turn = m
+        elif imaged(m):
+            turns.append(id(turn))
+            if m.role == "tool":
+                with_tool.add(id(turn))
+    if not any(turns.count(t) > 1 for t in with_tool):
+        return messages
+    at = [i for i, m in enumerate(messages) if m.role == "tool" or imaged(m)]
+    nonce = uuid.uuid4().hex  # cannot be in the request's own text
+
+    def marked(ms: list[Any], who: list[int]) -> str:
+        copy = list(ms)
+        for i, j in zip(at, who):
+            copy[i] = ms[i].model_copy(update={"content": f"<{nonce} {j}>"})
+        return render(copy)
+
+    text = marked(messages, list(range(len(at))))
+    places = [-1] * len(at)
+    for found in re.finditer(f"<{nonce} ([0-9]+)>", text):  # one pass, not one a marker
+        j = int(found[1])
+        if places[j] < 0:
+            places[j] = found.start()
+    # An imaged message the template does not show leaves a placeholder count
+    # the builders refuse; a text-only one it does not show binds nothing.
+    if any(p < 0 and imaged(messages[i]) for p, i in zip(places, at)):
+        return messages
+    sent = [k for k, i in enumerate(at) if imaged(messages[i])]
+    if sent == sorted(sent, key=places.__getitem__):
+        return messages  # bound as sent, each image already meets its message
+    shown = [k for k, p in enumerate(places) if p >= 0]
+    tools = [k for k in shown if messages[at[k]].role == "tool"]
+    who = list(range(len(at)))
+    for k, j in zip(tools, sorted(tools, key=places.__getitem__)):
+        who[k] = j
+    out = list(messages)
+    for i, j in zip(at, who):
+        out[i] = messages[at[j]]
+    if who != list(range(len(at))) and marked(out, who) != text:
+        out, who = messages, list(range(len(at)))
+    bound = [j for i, j in zip(at, who) if imaged(out[i])]
+    if bound != sorted(bound, key=places.__getitem__):
+        raise ValueError(
+            "this model's chat template places these images in another order "
+            "than they were sent; send each turn's tool results in the order "
+            "of its calls, and images in user messages after them"
+        )
+    return out
 
 
 def load_chat_images(messages: list[dict]) -> list[dict]:

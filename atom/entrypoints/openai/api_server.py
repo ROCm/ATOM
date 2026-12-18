@@ -107,10 +107,11 @@ from .chat_encoders import (
     render_probe_prompt,
     resolve_reasoning_toggle,
     template_needs_tool_call_argument_strings,
+    template_sorts_tool_results,
     template_takes_mid_system,
 )
 from .fim import FimFormat, resolve_fim_format
-from .images import check_chat_images, load_chat_images
+from .images import check_chat_images, load_chat_images, tool_images_in_render_order
 from .logprobs import LogprobCollector, TokenBytes, special_token_ids
 from .metrics_setup import create_metrics_exporter
 from .prefix_completion import continue_prompt, take_assistant_prefix
@@ -270,6 +271,9 @@ reasoning_toggle: tuple[str, Any, Any] | None = None
 # Whether the chat template takes a system message inside the conversation
 # (`template_takes_mid_system`); resolved at startup.
 mid_system_supported: bool = True
+# Whether the chat template sorts a turn's tool results into call order
+# (`template_sorts_tool_results`); resolved at startup.
+tool_results_sorted: bool = False
 processor: Any | None = None
 model_name: str = ""
 default_chat_template_kwargs: dict[str, Any] = {}
@@ -937,6 +941,27 @@ def _prepare_multimodal_inputs(
     chat_template_kwargs: dict[str, Any],
     tools: Any = None,
 ) -> tuple[list[int], dict[str, Any]]:
+    if tool_results_sorted:
+        # The template moves tool results; the images are bound in order.
+        messages = tool_images_in_render_order(
+            messages,
+            partial(
+                apply_chat_template,
+                tokenizer,
+                custom_message_encoder,
+                **{
+                    # A client's kwarg named as a positional one would make the
+                    # call itself fail: the template does not read those.
+                    **{
+                        k: v
+                        for k, v in chat_template_kwargs.items()
+                        if k not in ("tokenizer", "custom_encoder", "messages")
+                    },
+                    "tools": tools,
+                    "preserve_tool_call_arguments": preserve_tool_call_arguments,
+                },
+            ),
+        )
     # The images arrive decoded: the processor's media loader reads any
     # source it is given, server paths included.
     conversation, media = parse_chat_messages(
@@ -3634,9 +3659,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
         # Apply chat template
         from .protocol import ChatMessage
 
-        messages = check_chat_images(
-            [ChatMessage(**m) for m in openai_messages], tool_results=True
-        )
+        messages = check_chat_images([ChatMessage(**m) for m in openai_messages])
 
         merged_kwargs = dict(default_chat_template_kwargs)
         # The request's `thinking` was dropped on the floor here, so the model
@@ -4085,9 +4108,7 @@ async def responses_create(raw_request: Request):
         validate_history_tool_calls(openai_messages)
         from .protocol import ChatMessage
 
-        messages = check_chat_images(
-            [ChatMessage(**m) for m in openai_messages], tool_results=True
-        )
+        messages = check_chat_images([ChatMessage(**m) for m in openai_messages])
 
         merged_kwargs = dict(default_chat_template_kwargs)
         if isinstance(request.tool_choice, str):
@@ -4935,7 +4956,7 @@ def _setup_reasoning_and_tools(args) -> None:
     global tool_call_parser_cls, required_tool_channel
     global preserve_tool_call_arguments
     global model_starts_in_reasoning, reasoning_toggle, reasoning_dialect
-    global mid_system_supported
+    global mid_system_supported, tool_results_sorted
     _template_source = chat_template_source(tokenizer, custom_message_encoder)
     _plain_probe = render_probe_prompt(tokenizer, custom_message_encoder, tools=False)
     reasoning_dialect, _dialect_stated = resolve_dialect(
@@ -4989,6 +5010,17 @@ def _setup_reasoning_and_tools(args) -> None:
             "passing them as sent."
         )
     preserve_tool_call_arguments = keeps or needs_strings
+    # Arguments as the server will send them, so the probe renders a real turn.
+    tool_results_sorted = template_sorts_tool_results(
+        tokenizer,
+        custom_message_encoder,
+        argument_strings=preserve_tool_call_arguments,
+    )
+    if tool_results_sorted:
+        logger.info(
+            "The chat template sorts tool results into call order; imaged "
+            "results are put in its render order before their images bind."
+        )
     required_tool_channel = required_call_channel(tool_call_parser_cls, tokenizer)
 
 
