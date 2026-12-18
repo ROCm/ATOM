@@ -1722,9 +1722,12 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         heads on FP4 keys; else None. ``local``: a step that scores its own head
         only (the indexer CP gated by context length), which the launch's local
         mode takes (ATOM_M3_AQ_LOCAL), for up to the extension's LOCAL_MAX_REQS
-        requests (2 with plugin_poc#422; one without aq_local_rows_supported)."""
+        requests (2 with plugin_poc#422; one without aq_local_rows_supported).
+        ATOM_M3_AQ_LOCAL_REQS (N > 0): a local step of at most N requests takes
+        the local launch on its own (ATOM_M3_AQ off: the CP steps keep production)."""
+        local_reqs = envs.ATOM_M3_AQ_LOCAL_REQS
         if (
-            not envs.ATOM_M3_AQ
+            not (envs.ATOM_M3_AQ or local_reqs > 0)
             or self.indexer_cp_group is None
             or self.num_idx_heads != 4
         ):
@@ -1743,11 +1746,18 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             # not the rank's own index pages
             return None
         local = bool(getattr(sm, "index_local", False))
-        if local and not envs.ATOM_M3_AQ_LOCAL:
+        if local and not (envs.ATOM_M3_AQ_LOCAL or local_reqs > 0):
             # a step that scores its own head only (indexer CP gated by context
             # length), the local launch switched off: production's chain runs
             return None
+        if not local and not envs.ATOM_M3_AQ:
+            # an indexer-CP step: the AQ's CP modes only under ATOM_M3_AQ
+            # (ATOM_M3_AQ_LOCAL_REQS switches the local steps alone)
+            return None
         seq_lens, block_table = decode_md.seq_lens, decode_md.block_table
+        if local and local_reqs > 0 and seq_lens.numel() > local_reqs:
+            # more requests than ATOM_M3_AQ_LOCAL_REQS: production's chain runs
+            return None
         max_query_len = getattr(decode_md, "max_query_len", 1)
         # the requests and rows the launch takes: a local step asks the extension's
         # local check where it has one (several requests: aq_local_rows_supported),

@@ -1242,6 +1242,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # K = 7, only); "1" turns it on, else production's chain and local top-k
     # serve those steps.
     "ATOM_M3_AQ_LOCAL": lambda: _flag_env("ATOM_M3_AQ_LOCAL", "0"),
+    # The local AQ on its own: a TP-local decode step (`index_local`, the gate of
+    # ATOM_M3_INDEXER_CP_MIN_CTX) of at most this many requests runs the
+    # extension's local launch (QKV chain + this rank's own index head over every
+    # block + the top-16, one launch), whatever ATOM_M3_AQ / ATOM_M3_AQ_LOCAL
+    # say; the indexer-CP steps keep ATOM_M3_AQ's setting. 3-4 requests need the
+    # extension's 32-row local launch (LOCAL_MAX_REQS 4). 0 (default): unchanged.
+    "ATOM_M3_AQ_LOCAL_REQS": lambda: _int_env("ATOM_M3_AQ_LOCAL_REQS", 0),
     # Diagnostic: each eager local-AQ call also runs production's local top-k
     # on the same inputs and logs how the two selections differ. Default off.
     "ATOM_M3_AQ_LOCAL_CHECK": lambda: _flag_env("ATOM_M3_AQ_LOCAL_CHECK"),
