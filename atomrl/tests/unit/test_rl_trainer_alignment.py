@@ -1001,6 +1001,8 @@ def test_native_override_is_not_ignored_by_other_trainers(trainer, field):
     )
     if field == "ddp_bucket_size":
         cfg.policy.training.megatron_cfg.overlap_grad_reduce = True
+    if field == "mask_nonfinite_rollout_logprobs":
+        cfg.policy.generation.vllm_cfg.calculate_log_probs = True
     with pytest.raises(ValueError, match=field):
         check_setup(cfg, TrainerPath(trainer))
     check_setup(cfg, TrainerPath("rl", megatron_native=True, rollout="ray_http"))
@@ -1067,11 +1069,32 @@ def test_rollout_log_prob_masking_is_refused_with_score_centering():
     cfg.policy.training_backend = "megatron_native"
     cfg.controller.ray.enabled = True
     cfg.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs = True
+    cfg.policy.generation.vllm_cfg.calculate_log_probs = True
     path = TrainerPath("rl", megatron_native=True, rollout="ray_http")
     check_setup(cfg, path)
     cfg.algorithm.score_centering = ScoreCenteringConfig(enabled=True)
     with pytest.raises(ValueError, match="score_centering.enabled=false"):
         check_setup(cfg, path)
+
+
+def test_rollout_log_prob_masking_is_refused_without_rollout_log_probs():
+    """Only the ray_http rollout with calculate_log_probs returns rollout
+    log-probs; without them the option alone would mask nothing."""
+    from atomrl.core.config import AtomRLConfig
+    from atomrl.trainer.option_paths import TrainerPath, check_setup
+
+    cfg = AtomRLConfig()
+    cfg.policy.training_backend = "megatron_native"
+    cfg.controller.ray.enabled = True
+    cfg.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs = True
+    path = TrainerPath("rl", megatron_native=True, rollout="ray_http")
+    with pytest.raises(ValueError, match="calculate_log_probs=true"):
+        check_setup(cfg, path)
+    cfg.policy.generation.vllm_cfg.calculate_log_probs = True
+    check_setup(cfg, path)
+    fifo = TrainerPath("rl", megatron_native=True, rollout="fifo")
+    with pytest.raises(ValueError, match="transport=ray_http"):
+        check_setup(cfg, fifo)
 
 
 def test_cpu_reference_requires_in_actor_placement():

@@ -279,6 +279,7 @@ class MegatronConfig:
     skip_nonfinite_grad: bool = False
     # megatron_native: drop response tokens whose rollout log-prob is not finite
     # from the loss, the in-loss importance weights and token_mult_prob_error.
+    # Needs the ray_http rollout with policy.generation.vllm_cfg.calculate_log_probs.
     mask_nonfinite_rollout_logprobs: bool = False
     # megatron_native only. Elements per bucket when gradient reduction overlaps.
     ddp_bucket_size: int | None = None

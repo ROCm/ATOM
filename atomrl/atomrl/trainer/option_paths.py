@@ -106,6 +106,15 @@ OPTIONS: dict[str, Option] = {
         "algorithm.score_centering.enabled=false: the mask drops a token but keeps "
         "its sampler head, which score centering still reads",
     ),
+    "policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs without rollout log-probs": Option(
+        lambda cfg: cfg.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs,
+        lambda cfg, path: path.rollout == "ray_http"
+        and cfg.policy.generation.vllm_cfg.calculate_log_probs,
+        "the rollout log-probs, which only the Ray rollout with "
+        "transport=ray_http returns, and only with "
+        "policy.generation.vllm_cfg.calculate_log_probs=true; without them the "
+        "option would mask nothing",
+    ),
     "policy.training.megatron_cfg.ddp_bucket_size without overlap_grad_reduce": Option(
         lambda cfg: bool(cfg.policy.training.megatron_cfg.ddp_bucket_size)
         and not cfg.policy.training.megatron_cfg.overlap_grad_reduce,
