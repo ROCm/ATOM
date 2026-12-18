@@ -12,6 +12,7 @@ import triton
 import triton.language as tl
 
 from .op import zero_pad_output
+from .utils import is_validated_amd_wave32
 
 
 @triton.heuristics(
@@ -52,6 +53,9 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     V: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
+    stride_q_token,
+    stride_k_token,
+    stride_v_token,
     stride_a_token,
     stride_b_token,
     stride_init_state_token: tl.constexpr,
@@ -66,6 +70,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     IS_SPEC_DECODING: tl.constexpr,
     IS_KDA: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
+    IS_STRIDED_QKV: tl.constexpr = False,
 ):
     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
@@ -88,9 +93,14 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     o_k = i_k * BK + tl.arange(0, BK)
     o_v = i_v * BV + tl.arange(0, BV)
 
-    p_q = q + (bos * H + i_h) * K + o_k
-    p_k = k + (bos * H + i_h) * K + o_k
-    p_v = v + (bos * HV + i_hv) * V + o_v
+    if IS_STRIDED_QKV:
+        p_q = q + bos * stride_q_token + i_h * K + o_k
+        p_k = k + bos * stride_k_token + i_h * K + o_k
+        p_v = v + bos * stride_v_token + i_hv * V + o_v
+    else:
+        p_q = q + (bos * H + i_h) * K + o_k
+        p_k = k + (bos * H + i_h) * K + o_k
+        p_v = v + (bos * HV + i_hv) * V + o_v
 
     p_A_log = A_log + i_hv
     if not IS_KDA:
@@ -188,10 +198,15 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
             tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
 
         # Update pointers for next timestep
-        p_q += H * K
-        p_k += H * K
+        if IS_STRIDED_QKV:
+            p_q += stride_q_token
+            p_k += stride_k_token
+            p_v += stride_v_token
+        else:
+            p_q += H * K
+            p_k += H * K
+            p_v += HV * V
         p_o += HV * V
-        p_v += HV * V
         p_b += stride_b_token
         p_a += stride_a_token
 
@@ -237,12 +252,22 @@ def fused_sigmoid_gating_delta_rule_update(
     # State-bandwidth bound: a 2-byte state wants twice the V per block to keep
     # the same bytes in flight (HV=12, K=V=128, N=64: 18.2 -> 16.1 us, while
     # fp32 goes 24.6 -> 25.2).
-    bv_cap = 64 if initial_state.element_size() <= 2 else 32
+    is_wave32 = is_validated_amd_wave32()
+    if is_wave32 and initial_state.element_size() <= 2:
+        # Measured on gfx1201 (B=16, HV=32, K=V=128, BF16 state): BV=16, nw=4,
+        # ns=1 cuts VGPR 136 -> 72 (0B scratch) and speeds up E2E 1.90x.
+        bv_cap = 16
+        num_stages = 1
+        num_warps = 4
+        extra_gdr_kwargs: dict = {}
+    else:
+        bv_cap = 64 if initial_state.element_size() <= 2 else 32
+        num_stages = 1 if is_wave32 else 3
+        num_warps = 4
+        extra_gdr_kwargs = {"waves_per_eu": 2} if is_wave32 else {}
     BK, BV = triton.next_power_of_2(K), min(triton.next_power_of_2(V), bv_cap)
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
     assert NK == 1, "NK > 1 is not supported yet"
-    num_stages = 3
-    num_warps = 4
 
     if cu_seqlens is not None and q.shape[0] != 1:
         raise ValueError(
@@ -285,6 +310,46 @@ def fused_sigmoid_gating_delta_rule_update(
             and ssm_state_indices_in.stride() == ssm_state_indices.stride()
         ), "ssm_state_indices_in must match ssm_state_indices in shape and stride"
 
+    # On validated RDNA4 Wave32 (gfx1201), allow zero-copy strided q/k/v views
+    # (e.g. torch.split from mixed_qkv). CDNA and other archs preserve exact
+    # upstream .contiguous() + compile-time constant H*K / HV*V addressing
+    # (IS_STRIDED_QKV=False) for zero CDNA runtime or codegen impact.
+    if is_wave32:
+        if (
+            q.stride(-1) != 1
+            or q.stride(-2) != K
+            or (T > 1 and B > 1 and q.stride(0) != T * q.stride(1))
+        ):
+            q = q.contiguous()
+        if (
+            k.stride(-1) != 1
+            or k.stride(-2) != K
+            or (T > 1 and B > 1 and k.stride(0) != T * k.stride(1))
+        ):
+            k = k.contiguous()
+        if (
+            v.stride(-1) != 1
+            or v.stride(-2) != V
+            or (T > 1 and B > 1 and v.stride(0) != T * v.stride(1))
+        ):
+            v = v.contiguous()
+        stride_q_token = q.stride(0) if T == 1 else q.stride(1)
+        stride_k_token = k.stride(0) if T == 1 else k.stride(1)
+        stride_v_token = v.stride(0) if T == 1 else v.stride(1)
+        is_strided_qkv = not (
+            stride_q_token == H * K
+            and stride_k_token == H * K
+            and stride_v_token == HV * V
+        )
+    else:
+        q = q.contiguous()
+        k = k.contiguous()
+        v = v.contiguous()
+        stride_q_token = H * K
+        stride_k_token = H * K
+        stride_v_token = HV * V
+        is_strided_qkv = False
+
     grid = (NK, NV, N * HV)
     fused_sigmoid_gating_delta_rule_update_kernel[grid](
         A_log=A_log,
@@ -294,9 +359,9 @@ def fused_sigmoid_gating_delta_rule_update(
         beta=beta,
         threshold=threshold,
         lower_bound=lower_bound,
-        q=q.contiguous(),
-        k=k.contiguous(),
-        v=v.contiguous(),
+        q=q,
+        k=k,
+        v=v,
         o=o,
         h0=initial_state,
         ht=final_state,
@@ -314,6 +379,9 @@ def fused_sigmoid_gating_delta_rule_update(
         V=V,
         BK=BK,
         BV=BV,
+        stride_q_token=stride_q_token,
+        stride_k_token=stride_k_token,
+        stride_v_token=stride_v_token,
         # Per-token stride of `a`: GDN gate is [B, T, HV] (T stride = stride(-2));
         # KDA gate is per-K-channel [B, T, HV, K], so the token stride is stride(-3).
         stride_a_token=a.stride(-3) if is_kda else a.stride(-2),
@@ -325,8 +393,10 @@ def fused_sigmoid_gating_delta_rule_update(
         INPLACE_FINAL_STATE=inplace_final_state,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         IS_KDA=is_kda,
+        IS_STRIDED_QKV=is_strided_qkv,
         num_warps=num_warps,
         num_stages=num_stages,
+        **extra_gdr_kwargs,
     )
     o = o.squeeze(0)
     return o, final_state

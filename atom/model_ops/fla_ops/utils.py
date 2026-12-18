@@ -158,6 +158,40 @@ is_tma_supported = (is_nvidia and torch.cuda.get_device_capability(0)[0] >= 9) a
     or hasattr(triton.language, "make_tensor_descriptor")
 )
 
+# Validated AMD RDNA4 Wave32 architectures for FLA/GDN Wave32 launch configs.
+# Checked via a single SSOT helper that short-circuits on get_gfx_runtime()
+# (pure rocminfo, no HIP context init) BEFORE querying torch.cuda so CDNA
+# multi-GPU workers remain 100% fork-safe at module import time.
+_VALIDATED_AMD_WAVE32_ARCHS = frozenset({"gfx1201"})
+_IS_VALIDATED_AMD_WAVE32: bool | None = None
+
+
+def is_validated_amd_wave32() -> bool:
+    """Return True iff the active GPU is a validated AMD RDNA4 Wave32 device."""
+    global _IS_VALIDATED_AMD_WAVE32
+    if _IS_VALIDATED_AMD_WAVE32 is None:
+        import subprocess
+
+        try:
+            if not is_amd:
+                _IS_VALIDATED_AMD_WAVE32 = False
+            else:
+                from aiter.jit.utils.chip_info import get_gfx_runtime
+
+                if (
+                    get_gfx_runtime() not in _VALIDATED_AMD_WAVE32_ARCHS
+                    or not torch.cuda.is_available()
+                ):
+                    _IS_VALIDATED_AMD_WAVE32 = False
+                else:
+                    dev = torch.cuda.current_device()
+                    _IS_VALIDATED_AMD_WAVE32 = (
+                        torch.cuda.get_device_properties(dev).warp_size == 32
+                    )
+        except (ImportError, OSError, RuntimeError, subprocess.SubprocessError):
+            _IS_VALIDATED_AMD_WAVE32 = False
+    return _IS_VALIDATED_AMD_WAVE32
+
 
 def get_all_max_shared_mem():
     try:

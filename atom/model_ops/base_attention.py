@@ -201,6 +201,50 @@ _FLYDSL_PA_ARCHS = ("gfx942", "gfx950", "gfx1250")
 _TRITON_SHUFFLE_PA_ARCHS = frozenset({"gfx1201"})
 
 
+def triton_shuffle_pa_supports_decode(
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    q_scale: torch.Tensor | None = None,
+    alibi_slopes: torch.Tensor | None = None,
+) -> bool:
+    """Return True iff the validated Wave32 Triton 5D-SHUFFLE decode kernel applies."""
+    if pa_decode_gluon_supports_arch():
+        return False
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    if get_gfx_runtime() not in _TRITON_SHUFFLE_PA_ARCHS:
+        return False
+    if not (
+        k_cache.is_cuda
+        and v_cache.is_cuda
+        and k_cache.dim() == 5
+        and v_cache.dim() == 5
+        and k_cache.dtype == v_cache.dtype
+        and q_scale is None
+        and alibi_slopes is None
+    ):
+        return False
+    num_blocks, num_kv_heads, k_d_groups, block_size, x_size = k_cache.shape
+    head_dim = k_d_groups * x_size
+    if (
+        x_size <= 0
+        or head_dim <= 0
+        or (head_dim & (head_dim - 1)) != 0
+        or block_size < 16
+        or (block_size & (block_size - 1)) != 0
+        or block_size % x_size != 0
+    ):
+        return False
+    expected_v_shape = (
+        num_blocks,
+        num_kv_heads,
+        block_size // x_size,
+        head_dim,
+        x_size,
+    )
+    return tuple(v_cache.shape) == expected_v_shape
+
+
 def _non_gluon_pa_decode_log_target(
     k_cache: torch.Tensor, v_cache: torch.Tensor
 ) -> str:

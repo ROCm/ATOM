@@ -392,3 +392,196 @@ def test_gfx1250_flydsl_path_runs_through_real_flydsl_decode_seqs(
     else:
         assert pa_calls[0]["k_scale"] is None
         assert pa_calls[0]["v_scale"] is None
+
+
+def test_triton_shuffle_pa_supports_decode_four_arch_and_guards(monkeypatch):
+    k_cpu = torch.empty((2, 4, 32, 16, 8), dtype=torch.bfloat16)
+    v_cpu = torch.empty((2, 4, 2, 256, 8), dtype=torch.bfloat16)
+    monkeypatch.setattr(ba, "pa_decode_gluon_supports_arch", lambda: False)
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx1201")
+    assert ba.triton_shuffle_pa_supports_decode(k_cpu, v_cpu) is False
+
+    class _FakeCuda5D:
+        is_cuda = True
+
+        def __init__(self, shape, dtype=torch.bfloat16):
+            self.shape = shape
+            self.dtype = dtype
+
+        def dim(self):
+            return len(self.shape)
+
+    k_gpu = _FakeCuda5D((2, 4, 32, 16, 8))
+    v_gpu = _FakeCuda5D((2, 4, 2, 256, 8))
+    for arch, gluon, expect in [
+        ("gfx942", True, False),
+        ("gfx950", True, False),
+        ("gfx1250", False, False),
+        ("gfx1201", False, True),
+        ("gfx1100", False, False),
+    ]:
+        monkeypatch.setattr(ba, "pa_decode_gluon_supports_arch", lambda g=gluon: g)
+        monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda a=arch: a)
+        assert ba.triton_shuffle_pa_supports_decode(k_gpu, v_gpu) is expect
+
+    monkeypatch.setattr(ba, "pa_decode_gluon_supports_arch", lambda: False)
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx1201")
+    # Non-power-of-two head_dim (D=192)
+    assert (
+        ba.triton_shuffle_pa_supports_decode(
+            _FakeCuda5D((2, 4, 24, 16, 8)), _FakeCuda5D((2, 4, 2, 192, 8))
+        )
+        is False
+    )
+    # block_size < 16 (BS=8) must fall back rather than raise inside kernel
+    assert (
+        ba.triton_shuffle_pa_supports_decode(
+            _FakeCuda5D((2, 4, 32, 8, 8)), _FakeCuda5D((2, 4, 1, 256, 8))
+        )
+        is False
+    )
+    # block_size not divisible by x_size (BS=16, x=32)
+    assert (
+        ba.triton_shuffle_pa_supports_decode(
+            _FakeCuda5D((2, 4, 8, 16, 32)), _FakeCuda5D((2, 4, 1, 256, 32))
+        )
+        is False
+    )
+    # Mismatched num_blocks or num_kv_heads
+    assert (
+        ba.triton_shuffle_pa_supports_decode(
+            _FakeCuda5D((2, 4, 32, 16, 8)), _FakeCuda5D((3, 4, 2, 256, 8))
+        )
+        is False
+    )
+    assert (
+        ba.triton_shuffle_pa_supports_decode(
+            _FakeCuda5D((2, 4, 32, 16, 8)), _FakeCuda5D((2, 2, 2, 256, 8))
+        )
+        is False
+    )
+    # Mismatched dtype, q_scale, or alibi_slopes
+    assert (
+        ba.triton_shuffle_pa_supports_decode(
+            k_gpu, _FakeCuda5D((2, 4, 2, 256, 8), dtype=torch.float16)
+        )
+        is False
+    )
+    assert (
+        ba.triton_shuffle_pa_supports_decode(k_gpu, v_gpu, q_scale=torch.ones(1))
+        is False
+    )
+    assert (
+        ba.triton_shuffle_pa_supports_decode(k_gpu, v_gpu, alibi_slopes=torch.ones(4))
+        is False
+    )
+
+
+@pytest.mark.parametrize("kv_dtype", ["auto", "fp8"])
+def test_vllm_plugin_gfx1201_routes_to_triton_pa_and_matches_ref(monkeypatch, kv_dtype):
+    """Verify gfx1201 plugin routing matches unified_attention (BF16) and FP32 SDPA (FP8)."""
+    from aiter.ops.triton.unified_attention import unified_attention
+
+    monkeypatch.setattr(ba, "pa_decode_gluon_supports_arch", lambda: False)
+    monkeypatch.setattr(layer_mha, "pa_decode_gluon_supports_arch", lambda: False)
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx1201")
+
+    inst = object.__new__(layer_mha.AttentionForVllmMHA)
+    inst.layer_num = 0
+    inst.sliding_window = -1
+    inst.kv_cache_dtype = kv_dtype
+    inst.alibi_slopes = None
+    inst.sinks = None
+    inst.scale = 256**-0.5
+    inst.kv_scale = torch.tensor(1.0, device="cuda", dtype=torch.float32)
+
+    torch.manual_seed(7)
+    B, H, Hkv, D, BS, NB = 2, 16, 4, 256, 16, 8
+    q = torch.randn((B, H, D), device="cuda", dtype=torch.bfloat16) * 0.5
+    out = torch.empty_like(q)
+    seq_lens = torch.full((B,), 32, device="cuda", dtype=torch.int32)
+    bt = torch.arange(B * 2, device="cuda", dtype=torch.int32).view(B, 2)
+    qsl = torch.arange(B + 1, device="cuda", dtype=torch.int32)
+    dmeta = SimpleNamespace(max_query_len=1, max_seq_len=32, query_start_loc=qsl)
+    ameta = SimpleNamespace(seq_lens=seq_lens, block_table=bt, decode_metadata=dmeta)
+
+    if kv_dtype == "fp8":
+        kc = (
+            torch.randn((NB, Hkv, D // 16, BS, 16), device="cuda", dtype=torch.bfloat16)
+            * 0.5
+        ).to(aiter.dtypes.fp8)
+        vc = (
+            torch.randn((NB, Hkv, BS // 16, D, 16), device="cuda", dtype=torch.bfloat16)
+            * 0.5
+        ).to(aiter.dtypes.fp8)
+        ks = torch.full((NB, Hkv, BS), 0.1, device="cuda", dtype=torch.float32)
+        vs = torch.full((NB, Hkv, BS), 0.1, device="cuda", dtype=torch.float32)
+    else:
+        kc = (
+            torch.randn((NB, Hkv, D // 8, BS, 8), device="cuda", dtype=torch.bfloat16)
+            * 0.5
+        )
+        vc = (
+            torch.randn((NB, Hkv, BS // 8, D, 8), device="cuda", dtype=torch.bfloat16)
+            * 0.5
+        )
+        ks = vs = None
+
+    called = []
+    orig_triton = layer_mha.AttentionForVllmMHA.paged_attention_triton
+
+    def _spy(self, *args, **kwargs):
+        called.append(True)
+        return orig_triton(self, *args, **kwargs)
+
+    monkeypatch.setattr(layer_mha.AttentionForVllmMHA, "paged_attention_triton", _spy)
+    res = layer_mha.AttentionForVllmMHA.paged_attention_unified(
+        inst, q, kc, vc, ks, vs, B, out, ameta, ps=True
+    )
+    assert called == [True]
+
+    if kv_dtype == "auto":
+        ref_ua = torch.empty_like(q)
+        unified_attention(
+            q=q,
+            k=kc,
+            v=vc,
+            out=ref_ua,
+            cu_seqlens_q=qsl,
+            seqused_k=seq_lens,
+            max_seqlen_q=1,
+            max_seqlen_k=32,
+            softmax_scale=inst.scale,
+            causal=True,
+            alibi_slopes=None,
+            window_size=(-1, -1),
+            block_table=bt,
+            softcap=0,
+            q_descale=None,
+            k_descale=None,
+            v_descale=None,
+            sinks=None,
+            shuffled_kv_cache=True,
+        )
+        torch.testing.assert_close(res, ref_ua, atol=2e-2, rtol=1e-2)
+    else:
+        # Independent FP32 SDPA reference with per-token FP8 dequantization
+        k_u = kc.permute(0, 1, 3, 2, 4).reshape(NB, Hkv, BS, D).float() * ks.unsqueeze(
+            -1
+        )
+        v_u = vc.permute(0, 1, 2, 4, 3).reshape(NB, Hkv, BS, D).float() * vs.unsqueeze(
+            -1
+        )
+        gqa = H // Hkv
+        ref = torch.empty_like(q, dtype=torch.float32)
+        for b in range(B):
+            blks = bt[b].long()
+            kb = k_u[blks].transpose(0, 1).reshape(Hkv, -1, D)
+            vb = v_u[blks].transpose(0, 1).reshape(Hkv, -1, D)
+            for h in range(H):
+                kh = kb[h // gqa]
+                vh = vb[h // gqa]
+                scores = (q[b, h].float() @ kh.T) * inst.scale
+                probs = torch.softmax(scores, dim=-1)
+                ref[b, h] = probs @ vh
+        torch.testing.assert_close(res, ref.to(q.dtype), atol=3e-2, rtol=2e-2)
