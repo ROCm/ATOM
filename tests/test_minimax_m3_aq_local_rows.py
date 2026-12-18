@@ -17,6 +17,8 @@ at most 16 rows), its ``flydsl_aq1`` records what it was given.
 - A 2-request local step is taken where the extension has ``aq_local_rows_supported``:
   ``max_query_len`` is a request's rows (8), the outputs are sized by the step's rows.
 - An extension without it keeps the one-request check: the 2-request step declines.
+- A CP step keeps the one-request check even where the extension has it: a 2-request
+  CP step declines.
 - A decode-metadata width other than the step's rows a request declines.
 A declined step runs production's chain (recorded by the chain stand-in)."""
 
@@ -286,6 +288,14 @@ def test_extension_without_rows_check_keeps_one_request(hook):
     impl, _ = _impl(batch=1, local=True)
     _step(impl, QL)
     assert len(ext.launched) == 1 and ext.launched[0][1]["local"] is True
+
+
+def test_two_request_cp_step_keeps_one_request_check(hook):
+    ext, chain = hook()
+    impl, _ = _impl(batch=2, local=False)
+    _step(impl, 2 * QL)
+    assert ext.launched == [] and chain.launched == [(2 * QL, NQ * HD)]
+    assert ext.asked_local == []
 
 
 @pytest.mark.parametrize("batch, width", [(1, 1), (1, 7), (1, 16), (2, 4), (2, 16)])
