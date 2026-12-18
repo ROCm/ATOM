@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 # from flash_attn import flash_attn_with_kvcache
 import functools
@@ -360,6 +361,13 @@ _FLYDSL_PLAN_SCAN_LDS_BYTES = 512
 _FLYDSL_PLAN_SCRATCH: dict[tuple, tuple] = {}
 
 
+def _lds_bytes() -> int:
+    """LDS a block may use on the current GPU."""
+    return triton.runtime.driver.active.utils.get_device_properties(
+        torch.cuda.current_device()
+    )["max_shared_mem"]
+
+
 @functools.lru_cache(maxsize=1)
 def _flydsl_plan_max_batch() -> int:
     """Most sequences one FlyDSL plan takes on this GPU.
@@ -373,10 +381,7 @@ def _flydsl_plan_max_batch() -> int:
 
     if get_gfx_runtime() != "gfx1250":
         return _FLYDSL_PLAN_MAX_BATCH
-    lds = torch.cuda.get_device_properties(
-        torch.cuda.current_device()
-    ).shared_memory_per_block
-    by_lds = (lds - _FLYDSL_PLAN_SCAN_LDS_BYTES) // 16 * 16 // 4
+    by_lds = (_lds_bytes() - _FLYDSL_PLAN_SCAN_LDS_BYTES) // 16 * 16 // 4
     return max(_FLYDSL_PLAN_MAX_BATCH, by_lds)
 
 

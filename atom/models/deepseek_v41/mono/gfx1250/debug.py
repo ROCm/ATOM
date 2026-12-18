@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Debug aids of the single-launch step, off unless their switch is set (the same switches as the other mono backends).
 
 - ``ATOM_MONO_CHECK=1`` (eager): the production forward serves every step and the launch runs beside it on the same
@@ -120,23 +121,32 @@ class RunnerDebug:
     """``SingleStepRunner``'s ATOM_MONO_CHECK comparisons (it inherits them): the launch ran on this step's inputs,
     the production forward served it."""
 
-    def check_head(self, rows, hidden) -> None:
+    def check_head(self, num_tokens, hidden) -> None:
         """The kernel's head input (xh: the target layers, the final collapse and norm) against the production's
-        ``norm(hidden)``, and what the head makes of both."""
+        ``norm(hidden)``, and what the head makes of both (``num_tokens`` tokens' logits).
+        """
         torch.cuda.synchronize()
-        got = self.scratch["xh"].view(torch.bfloat16).view(-1, H)[:rows].float()
-        ref = self.base.norm(hidden.reshape(-1, H)[:rows]).float()
-        lg = self.base.head.get_logits(got.to(torch.bfloat16)).float()
-        lr = self.base.head.get_logits(ref.to(torch.bfloat16)).float()
+        got = self.scratch["xh"].view(torch.bfloat16).view(-1, H)[:num_tokens].float()
+        ref = self.base.norm(hidden.reshape(-1, H)[:num_tokens]).float()
+        lg = (
+            self.base.head.get_logits(got.to(torch.bfloat16))
+            .reshape(num_tokens, -1)
+            .float()
+        )
+        lr = (
+            self.base.head.get_logits(ref.to(torch.bfloat16))
+            .reshape(num_tokens, -1)
+            .float()
+        )
         if self.rank != 0:
             return
         top5 = sum(
             len(set(a.tolist()) & set(b.tolist()))
             for a, b in zip(torch.topk(lg, 5).indices, torch.topk(lr, 5).indices)
-        ) / (5 * rows)
+        ) / (5 * num_tokens)
         logger.warning(
-            "V4.1 single-launch check (%d rows): xh relL2 %.3e; logits relL2 %.3e, top-1 agree %.4f, top-5 overlap %.4f",
-            rows,
+            "V4.1 single-launch check (%d tokens): xh relL2 %.3e; logits relL2 %.3e, top-1 agree %.4f, top-5 overlap %.4f",
+            num_tokens,
             _rel(got, ref),
             _rel(lg, lr),
             float((lg.argmax(-1) == lr.argmax(-1)).float().mean()),
@@ -224,7 +234,7 @@ class RunnerDebug:
             .view(8, ROWS_PER_REQ)[:req]
             .cpu()
         )
-        acc = self.scratch["verdict"].view(torch.int32)[:req].cpu()
+        acc = self.scratch["verify_outcome"].view(torch.int32)[:req].cpu()
         mids = self.scratch["mids"].view(torch.int32)[: 8 * 5].view(8, 5)[:req].cpu()
         self._prev_drafts = {
             sl: (int(out[q, int(acc[q])]), mids[q].tolist())

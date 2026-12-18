@@ -189,4 +189,4 @@ than the public unit suite. They install each host stack in an isolated
 4. **Frozen signatures** — hook function signatures are dictated by the host
    framework and must not change.
 
-For the full design rationale, see [docs/plugin-integration.md](../docs/plugin-integration.md).
+For the full design rationale, see [docs/plugin-integration.md](../../docs/plugin-integration.md).
