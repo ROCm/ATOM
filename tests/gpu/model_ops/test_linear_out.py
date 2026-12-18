@@ -38,6 +38,8 @@ def test_an_unquantised_linear_writes_its_result_into_out(monkeypatch, rows):
     assert (out.float() - ref.float()).abs().max().item() <= 4 * spread
 
 
+# aiter's gemm_a8w8_bpreshuffle_out runs on these only.
+@pytest.mark.arch("gfx942", "gfx950")
 def test_a_per_token_fp8_linear_writes_a_row_range_of_out(monkeypatch):
     """The per-token FP8 preshuffle GEMM (`supports_rows_out`) writes a row
     range of a larger buffer in place, as sequence parallelism's input
