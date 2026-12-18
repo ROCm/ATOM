@@ -110,9 +110,9 @@ Defaults are the CLI defaults.
 | | `relocate` | That ratio is at or below the threshold: the least-loaded worker, ties broken at random. Workers outside the candidates keep their matches in the tree. | ratio |
 | | `imbalanced` | The max minus min load exceeds `--balance-abs-threshold` (64) and the max exceeds `--balance-rel-threshold` (1.5) times the min: the least-loaded worker, without a tree lookup. | |
 | | `no_tree` | No tree for the model and pool: a random healthy worker. | |
-| | `kv_affinity` | With `--kv-events`: the worker whose device cache holds the largest share of the prompt, above the threshold, then the least loaded. | ratio |
-| | `kv_shared` | The same, where that worker's share counts what its engine will copy in from the device pools of its share group, at `--kv-share-weight` per token (0 by default, so the branch appears only once the flag is set). | ratio |
-| | `kv_dram` | The same, where that worker's share also counts what its engine will load from the DRAM store under the pools of its share group, at `--kv-dram-weight` per token (0 by default). | ratio |
+| | `kv_affinity` | With `--kv-events`: the worker with the largest match rate over the KV tiers (its device cache, and its store at `--kv-storage-weight` per token), above the threshold, then the least loaded, at equal load one at random. | ratio |
+| | `kv_shared` | The same, where that worker's match rate counts what its engine will copy in from the device pools of its share group, at `--kv-share-weight` per token (0 by default, so the branch appears only once the flag is set). | ratio |
+| | `kv_dram` | The same, where that worker's match rate also counts what its engine will load from the DRAM store under the pools of its share group, at `--kv-dram-weight` per token (0 by default). | ratio |
 | `prefix_hash` | `ring_hit` | The hash ring owner of the first `--prefix-token-count` (256) tokens, when its load is at most `--prefix-hash-load-factor` (1.25) times the average load including this request. | |
 | | `load_balance_walk` | The owner is over that bound: the least-loaded worker within it, or the owner if none is. | |
 | | `fallback_least_load` | No ring, or the owner is not healthy: the least-loaded worker. | |
