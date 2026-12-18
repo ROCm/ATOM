@@ -432,3 +432,91 @@ def test_a_send_to_a_worker_that_stopped_reading_is_dropped(caplog):
         hub._output_sockets[0] = real
     finally:
         hub.close()
+
+
+def test_pd_early_handoff_across_four_frontend_workers():
+    """Under --api-server-count > 1, RemoteCoreManager propagates
+    reports_dp_rank=True, returns pd_routed_dp_rank synchronously for P/D
+    requests, and fans EarlyAnswerSender notifications out through a single
+    hub EarlyAnswerListener to the exact worker owning each request."""
+    from atom.kv_transfer.disaggregation.mooncake.early_answer import (
+        EarlyAnswerListener,
+        EarlyAnswerSender,
+    )
+    from atom.utils import get_open_zmq_ipc_path
+
+    class _DPRoutingCoreManager(_FakeCoreManager):
+        reports_dp_rank = True
+
+        def add_request(self, seqs):
+            if self.reject:
+                raise ValueError("rejected at hub")
+            for seq in seqs:
+                seq.pd_routed_dp_rank = int(seq.id) % 4
+                self.added.append(seq.id)
+
+    ipc_addr = get_open_zmq_ipc_path()
+    listener = EarlyAnswerListener(ipc_addr)
+    sender = EarlyAnswerSender(ipc_addr)
+    core = _DPRoutingCoreManager()
+    hub = fw.FrontendHub(core, num_workers=4, early_answers=lambda: listener)
+    core.hub = hub
+    hub.start()
+    workers = [fw.RemoteCoreManager(hub.connection_info(i)) for i in range(4)]
+    try:
+        assert fw.RemoteCoreManager.reports_dp_rank is False
+        assert all(w.reports_dp_rank is True for w in workers)
+
+        fired: dict[str, int] = {}
+        seqs = []
+        for idx, w in enumerate(workers):
+            tid = f"xfer-worker-{idx}"
+            w.early_answers().expect(tid, lambda i=idx, t=tid: fired.__setitem__(t, i))
+            seq = _Seq(fw.worker_seq_id_base(idx) + idx + 1)
+            seq.kv_transfer_params = {"do_remote_decode": True, "transfer_id": tid}
+            w.add_request([seq])
+            assert seq.pd_routed_dp_rank == int(seq.id) % 4
+            seqs.append((tid, idx))
+
+        # Scheduler connector fires answers in reverse worker order over real ZMQ IPC
+        for tid, _idx in reversed(seqs):
+            sender.send(tid)
+
+        wait_until(
+            lambda: len(fired) == 4,
+            "all 4 frontend workers to receive their own early-scheduled notice",
+        )
+        assert fired == {f"xfer-worker-{i}": i for i in range(4)}
+
+        # Verify forget() cleans up both worker and hub listener state
+        workers[2].early_answers().expect(
+            "xfer-cancelled", lambda: fired.__setitem__("cancel", 2)
+        )
+        s_cancel = _Seq(fw.worker_seq_id_base(2) + 99)
+        s_cancel.kv_transfer_params = {
+            "do_remote_decode": True,
+            "transfer_id": "xfer-cancelled",
+        }
+        workers[2].add_request([s_cancel])
+        workers[2].early_answers().forget("xfer-cancelled")
+        wait_until(
+            lambda: "xfer-cancelled" not in listener._waiting,
+            "hub listener to drop forgotten transfer_id",
+        )
+
+        # Verify hub error propagates synchronously on P/D add_request
+        core.reject = True
+        s_bad = _Seq(fw.worker_seq_id_base(0) + 77)
+        s_bad.kv_transfer_params = {
+            "do_remote_decode": True,
+            "transfer_id": "xfer-bad",
+        }
+        with pytest.raises(ValueError, match="rejected at hub"):
+            workers[0].add_request([s_bad])
+    finally:
+        for w in workers:
+            w.close()
+        hub.close()
+        listener._socket.close(linger=0)
+        if sender._socket is not None:
+            sender._socket.close(linger=0)
