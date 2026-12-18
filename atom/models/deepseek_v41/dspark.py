@@ -994,6 +994,8 @@ class DeepseekV41DSpark(DSparkDraftModel):
         out_ids = markov.sample_block(
             base_logits, anchor_ids, self.draft_sampling, shard
         )
+        if not getattr(self, "reads_confidence", True):
+            return out_ids, None
         # The confidence head reads W1[x_{k-1}], which the greedy op hands over
         # and the sampled one does not.
         prev_ids = torch.cat([anchor_ids[:, None], out_ids[:, :-1]], dim=1)
@@ -1106,12 +1108,14 @@ class DeepseekV41DSpark(DSparkDraftModel):
         B, T, _ = hc_hidden.shape
         head, last = self.head, self.mtp[-1]
         base_logits = tgemm.mm(normed, head.weight).view(B, T, -1)  # [B, T, V/tp]
+        keep = getattr(self, "reads_confidence", True)
         out_ids, markov_embeds = _markov_pick_block(
             last.markov_head,
             base_logits,
             anchor_ids,
             head.vocab_start_idx,
             get_tp_group(),
+            keep_embeds=keep,
         )
-        confidence = last.confidence_head(hc_hidden, markov_embeds)
+        confidence = last.confidence_head(hc_hidden, markov_embeds) if keep else None
         return out_ids, confidence

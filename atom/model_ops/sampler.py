@@ -11,7 +11,105 @@ from aiter.ops.triton.softmax import softmax
 from aiter.ops.triton.topk import topk
 from torch import nn
 
+from atom.model_ops.v4_kernels.fused_sampler_gfx1250 import (
+    can_use_fused_v41_sampler,
+    zero_mat_online_softmax_sample_v129280,
+)
 from atom.sampling_params import SAMPLER_EPS, is_greedy
+from atom.utils import envs
+
+try:
+    import triton
+    import triton.language as tl
+
+    _TRITON_AVAILABLE = True
+except ImportError:
+    _TRITON_AVAILABLE = False
+
+if _TRITON_AVAILABLE:
+
+    @triton.jit
+    def _fused_temp_softmax_fp32_kernel(
+        logits_ptr,
+        temp_ptr,
+        probs_ptr,
+        stride_l,
+        stride_p,
+        V,
+        BLOCK_V: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        t = tl.load(temp_ptr + row)
+        inv_t = 1.0 / t
+        m = -float("inf")
+        d = 0.0
+        for start in range(0, V, BLOCK_V):
+            cols = start + tl.arange(0, BLOCK_V)
+            mask = cols < V
+            x = (
+                tl.load(
+                    logits_ptr + row * stride_l + cols,
+                    mask=mask,
+                    other=-float("inf"),
+                ).to(tl.float32)
+                * inv_t
+            )
+            m_new = tl.maximum(m, tl.max(x, axis=0))
+            d = d * tl.exp(m - m_new) + tl.sum(
+                tl.where(mask, tl.exp(x - m_new), 0.0), axis=0
+            )
+            m = m_new
+        inv_d = 1.0 / d
+        for start in range(0, V, BLOCK_V):
+            cols = start + tl.arange(0, BLOCK_V)
+            mask = cols < V
+            x = (
+                tl.load(
+                    logits_ptr + row * stride_l + cols,
+                    mask=mask,
+                    other=-float("inf"),
+                ).to(tl.float32)
+                * inv_t
+            )
+            p = tl.exp(x - m) * inv_d
+            tl.store(probs_ptr + row * stride_p + cols, p, mask=mask)
+
+
+def _can_use_fused_temp_softmax(
+    logits: torch.Tensor, temperatures: torch.Tensor
+) -> bool:
+    return (
+        _TRITON_AVAILABLE
+        and envs.ATOM_FUSED_TEMP_SOFTMAX
+        and logits.is_cuda
+        and logits.dim() == 2
+        and logits.stride(1) == 1
+        and logits.dtype == torch.bfloat16
+        and temperatures.is_cuda
+        and temperatures.dim() == 1
+        and temperatures.shape[0] == logits.shape[0]
+        and temperatures.is_contiguous()
+    )
+
+
+def _fused_temp_softmax_fp32(
+    logits: torch.Tensor, temperatures: torch.Tensor
+) -> torch.Tensor:
+    probs = torch.empty(logits.shape, dtype=torch.float32, device=logits.device)
+    if logits.shape[0] == 0:
+        return probs
+    _fused_temp_softmax_fp32_kernel[(logits.shape[0],)](
+        logits,
+        temperatures,
+        probs,
+        logits.stride(0),
+        probs.stride(0),
+        logits.shape[1],
+        BLOCK_V=16384,
+        num_warps=16,
+        num_stages=2,
+    )
+    return probs
 
 # Try to import aiter top-k/top-p sampling ops
 try:
@@ -385,10 +483,33 @@ class Sampler(nn.Module):
         """
         # Per-token by construction; the resolved flag is not needed here.
         del needs_independent_noise
-        # Apply temperature scaling
-        # Temperatures are pre-clamped to eps in model_runner.prepare_sample()
-        scaled_logits = logits / temperatures.unsqueeze(-1)
-        probs = scaled_logits.softmax(dim=-1, dtype=torch.float32).contiguous()
+
+        # Fastpath (gfx1250, V=129280): 1-pass zero-materialization HIP sampler
+        # fusing /T + online-softmax + Top-K/Top-P + greedy tie-breaking.
+        if can_use_fused_v41_sampler(
+            logits,
+            temperatures,
+            top_ks,
+            top_ps,
+            keep_top_k_ties=self.keep_top_k_ties,
+        ):
+            sampled = zero_mat_online_softmax_sample_v129280(
+                logits,
+                temperatures,
+                top_ks,
+                top_ps,
+                greedy_eps=self.eps,
+            )
+            if sampled is not None:
+                return sampled
+
+        # Apply temperature scaling + FP32 softmax.
+        # Temperatures are pre-clamped to eps in model_runner.prepare_sample().
+        if _can_use_fused_temp_softmax(logits, temperatures):
+            probs = _fused_temp_softmax_fp32(logits, temperatures.to(torch.float32))
+        else:
+            scaled_logits = logits / temperatures.unsqueeze(-1)
+            probs = scaled_logits.softmax(dim=-1, dtype=torch.float32).contiguous()
 
         # model_runner.prepare_sample passes None if filtering not needed for that type
         has_topk = top_ks is not None
