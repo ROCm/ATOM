@@ -1,39 +1,22 @@
-# rocm10-base: the ROCm 10 stage below. A rocm/pytorch image builds on its apt
-# ROCm instead (pass the Triton and BUILD_RCCL args for it).
-ARG BASE_IMAGE="rocm10-base"
 ARG GPU_ARCH="gfx942;gfx950"
-# LMCache wheel image (FROM scratch, one wheel at /), pinned by digest. See the
-# LMCache section of atom_image.
-ARG LMCACHE_WHEEL_IMAGE="rocm/atom-dev:lmcache-v0.5.6.dev139-gf22dec28-rocm-torch210@sha256:deee808c0b7c461459acffc3fafd45c7bc994e886874c18e92a09d3e95ebf98c"
 ARG BASE_IMAGE_ROCM10="ubuntu:24.04"
 
 # ====================================================================
 # ATOM image: multi-stage parallel build
 #
 # BuildKit runs independent builder stages in parallel:
-#   base ──┬── build_rccl  ──┐
-#          └── build_aiter ──┴── atom_image (merge builders + install MORI/ATOM)
+#   rocm10-base ── base ── build_aiter ── atom_image (install MORI/ATOM)
 #
-# Triton is NOT built from source: the base stage provides it (the pinned AMD
-# wheel on the rocm/pytorch line, the SDK wheel on rocm10), and both AITER
-# installs keep it via AITER_USE_SYSTEM_TRITON=1. The previous build_triton
-# stage that compiled ROCm/triton release/internal/3.5.x has been removed.
+# Triton is NOT built from source: the base stage pins an AMD wheel, and both
+# AITER installs keep it via AITER_USE_SYSTEM_TRITON=1.
 # ====================================================================
 
 # --------------------------------------------------------------------
 # Stage -1: ROCm 10 base (pip SDK assembly on plain Ubuntu).
 #
-# Assemble the ROCm 10 stack from AMD's wheel channel instead of a
-# rocm/pytorch apt image (the TheRock distribution model: ROCm ships as pip
-# wheels, installed into site-packages rather than /opt/rocm). Ported from
-# sglang's docker/rocm.Dockerfile rocm1000-base stage.
-#
-# Pinned to 10.3.0rc0: no GA release yet carries HIP's device-memory queue
-# signals (8-12% of MI355X decode), the TP8 queue fix (rocm-systems #15732) and
-# the H2D wait fix (#16927). Move to 10.3 GA once it ships.
-#
-# Python 3.12 (Ubuntu 24.04 default): the wheel channel publishes cp312 for
-# the whole stack.
+# ROCm comes as pip wheels in site-packages (ported from sglang's rocm1000-base).
+# Pinned to 10.3.0rc0: no GA yet has HIP's device-memory queue signals, the TP8
+# queue fix (rocm-systems #15732) and the H2D wait fix (#16927).
 # --------------------------------------------------------------------
 FROM ${BASE_IMAGE_ROCM10} AS rocm10-base
 
@@ -41,14 +24,10 @@ FROM ${BASE_IMAGE_ROCM10} AS rocm10-base
 # stage too; every device payload below is derived from it.
 ARG GPU_ARCH
 
-# ROCM_TRITON_VERSION rather than TRITON_VERSION to leave room for a
-# stage-local TRITON_VERSION without a --build-arg landing on both.
 ARG ROCM_SDK_VERSION="10.3.0rc0"
 ARG ROCM_TORCH_VERSION="2.14.0"
 ARG ROCM_TORCHVISION_VERSION="0.29.0"
 ARG ROCM_TORCHAUDIO_VERSION="2.11.0.3"
-# Empty: torch's own triton requirement, which cannot conflict with it.
-ARG ROCM_TRITON_VERSION=""
 ARG ROCM_INDEX_URL="https://rc.repo.amd.com/rocm/whl-next/"
 # ENV (not just ARG) so downstream stages (base, atom_image, ...) can pass it
 # as --extra-index-url when resolving packages whose only home is the AMD
@@ -87,18 +66,6 @@ RUN set -eux; \
             "amd-torch-device-${arch}==${ROCM_TORCH_VERSION}+rocm${ROCM_SDK_VERSION}" \
             "amd-torchvision-device-${arch}==${ROCM_TORCHVISION_VERSION}+rocm${ROCM_SDK_VERSION}"; \
     done; \
-    # Triton pin is conditional: torch's own metadata pins an exact triton
-    # (e.g. torch 2.12.0+rocm10.1.0a20260907 depends on
-    # triton==3.8.0+git4cff872c.rocm10.1.0a20260907), and a mismatched explicit
-    # pin makes pip die with ResolutionImpossible. On the nightly channel the
-    # triton commit drifts independently of torch, so an empty
-    # ROCM_TRITON_VERSION means "let torch's dependency decide" — the only
-    # source of truth that cannot conflict.
-    if [ -n "${ROCM_TRITON_VERSION}" ]; then \
-        TRITON_SPEC="triton==${ROCM_TRITON_VERSION}.rocm${ROCM_SDK_VERSION}"; \
-    else \
-        TRITON_SPEC="triton"; \
-    fi; \
     python3 -m pip install --no-cache-dir \
         --index-url ${ROCM_INDEX_URL} \
         "rocm-sdk-core==${ROCM_SDK_VERSION}" \
@@ -107,7 +74,7 @@ RUN set -eux; \
         "torch==${ROCM_TORCH_VERSION}+rocm${ROCM_SDK_VERSION}" \
         "torchvision==${ROCM_TORCHVISION_VERSION}+rocm${ROCM_SDK_VERSION}" \
         "torchaudio==${ROCM_TORCHAUDIO_VERSION}+rocm${ROCM_SDK_VERSION}" \
-        "${TRITON_SPEC}"; \
+        triton; \
     for arch in $(printf '%s' "${GPU_ARCH}" | tr ';' ' '); do \
         python3 -m pip show "rocm-sdk-device-${arch}" >/dev/null; \
         python3 -m pip show "amd-torch-device-${arch}" >/dev/null; \
@@ -135,10 +102,7 @@ RUN set -eux; \
 
 ENV ROCM_HOME=$VIRTUAL_ENV/lib/python3.12/site-packages/_rocm_sdk_devel
 ENV ROCM_PATH=$ROCM_HOME
-# 10.3.0rc0 moves hipCUB / rocPRIM / libhipcxx under include/hipccl (with
-# include/hipcub a symlink into it); hipCUB then looks for <cuda/std/...> and
-# fails "libhipcxx could not be found" unless include/hipccl is searched too.
-# A missing directory here is harmless on SDKs without that layout.
+# 10.3 keeps hipCUB / rocPRIM / libhipcxx under include/hipccl.
 ENV CPATH=$ROCM_HOME/include:$ROCM_HOME/include/hipccl
 ENV LIBRARY_PATH=$ROCM_HOME/lib
 ENV LD_LIBRARY_PATH=$ROCM_HOME/lib
@@ -150,46 +114,25 @@ RUN echo 'export PATH=$ROCM_HOME/llvm/bin:$ROCM_HOME/bin:$PATH' >> /etc/bash.bas
 RUN mkdir -p /usr/lib64 && ln -sf /lib/x86_64-linux-gnu/libc.so /usr/lib64/libc.so
 
 # ROCm lives in site-packages here, but AITER shells out to
-# /opt/rocm/llvm/bin/amdgpu-arch at runtime to pick DEFAULT_GPU_ARCH, RCCL's
-# install.sh and Mooncake's cmake both expect /opt/rocm, and the amdsmi pip
+# /opt/rocm/llvm/bin/amdgpu-arch at runtime to pick DEFAULT_GPU_ARCH,
+# Mooncake's cmake expects /opt/rocm, and the amdsmi pip
 # install below refers to /opt/rocm/share/amd_smi.
 RUN ln -s ${ROCM_HOME} /opt/rocm
 
-# An attached profiler tool turns off HIP's device-memory queue signals, and
-# rocprofiler-register attaches one on import of torch (10.3.0rc0: queue
-# signals 0 by default, 1 with this). At 0 a torch profiler trace has no GPU
-# kernels: set ROCPROFILER_REGISTER_ENABLED=1 to profile. Never set it empty
-# (hipErrorInvalidDevice).
+# rocprofiler-register attaches a tool on torch import, which turns off HIP's
+# device-memory queue signals. Set 1 to profile: at 0 torch.profiler records no
+# GPU kernels.
 ENV ROCPROFILER_REGISTER_ENABLED=0
-# ATOM spawns GPU workers with HSA_USERPTR_FOR_PAGED_MEM=0 unless it is set;
-# under 0, ROCm 10.3's ROCr loads no code object
-# (HSA_STATUS_ERROR_OUT_OF_RESOURCES on MI355X).
+# ATOM's workers default it to 0, under which ROCm 10.3 loads no code object.
 ENV HSA_USERPTR_FOR_PAGED_MEM=1
 
-# amdsmi: the pip SDK (unlike the rocm/pytorch apt images) does not preinstall
-# the AMD SMI python package; ATOM's numa_utils imports it. The SDK's
-# share/amd_smi dir carries a pip-installable package on the stable channel,
-# but the 10.1 nightly SDK dropped it (no setup.py/pyproject.toml), and the
-# PyPI amdsmi wheel (7.0.2) is ABI-incompatible with the 10.1 nightly SDK's
-# libamd_smi.so (undefined symbol amdsmi_set_gpu_clk_range). amdsmi only backs
-# numa_utils' NUMA topology detection — an optional path — so a failed import
-# is a warning, never a build failure. The stable line still installs and
-# imports it cleanly.
-# Do NOT fall back to the PyPI amdsmi wheel when the SDK package is absent:
-# PyPI amdsmi 7.0.2 is ABI-incompatible with the 10.1 nightly SDK's
-# libamd_smi.so (undefined symbol amdsmi_set_gpu_clk_range), and once
-# installed it poisons every import that touches amdsmi — including torch's
-# own import chain (the base tripwire died on it). Absent SDK package = no
-# amdsmi; numa_utils' amdsmi path degrades gracefully at runtime.
+# amdsmi backs numa_utils' optional NUMA detection. Install the SDK's package
+# where it is pip-installable; never PyPI's wheel, which is ABI-incompatible
+# with the SDK's libamd_smi.so and breaks every import that touches amdsmi.
 RUN if [ -f /opt/rocm/share/amd_smi/setup.py ] || [ -f /opt/rocm/share/amd_smi/pyproject.toml ]; then \
         cd /opt/rocm/share/amd_smi && python3 -m pip install --no-cache-dir .; \
     else \
-        echo "WARNING: SDK share/amd_smi not pip-installable on this SDK; skipping amdsmi (numa_utils amdsmi path will be unavailable)"; \
-    fi; \
-    if python3 -c "import amdsmi" 2>/dev/null; then \
-        echo "amdsmi ok"; \
-    else \
-        echo "amdsmi absent on this SDK (expected on 10.1 nightly)"; \
+        echo "WARNING: SDK share/amd_smi is not pip-installable; skipping amdsmi"; \
     fi
 
 # Keep pip from resolving the ROCm torch stack away to PyPI CUDA builds in any
@@ -206,16 +149,11 @@ RUN mkdir -p /etc/atom/constraints && \
 # --------------------------------------------------------------------
 # Stage 0: Common base (apt + pip foundations, shared by all builders)
 # --------------------------------------------------------------------
-FROM ${BASE_IMAGE} AS base
+FROM rocm10-base AS base
 
 ARG GPU_ARCH
-ARG BASE_IMAGE
 ENV GPU_ARCH_LIST=$GPU_ARCH
 ENV PYTORCH_ROCM_ARCH=$GPU_ARCH
-# Stamp the chosen base so later stages can branch on "is this the rocm10
-# flavor" without guessing from torch/HIP versions (10.0 and 10.1 both
-# report torch 2.11+ in some combinations).
-ENV ATOM_BASE_IMAGE=${BASE_IMAGE}
 
 # Use the legacy HSA IPC mode. The new mode keeps GPU memory pinned after
 # hipFree when a rank dies, so a crashed vLLM/LMCache worker leaves its VRAM
@@ -241,11 +179,7 @@ RUN pip install --upgrade pip "pybind11==3.0.4" && \
         libpci-dev cmake libdw1 locales && \
     rm -rf /var/lib/apt/lists/*
 
-# Newer rocm/pytorch images install ROCm libraries through Python wheels
-# instead of /opt/rocm. Register those directories so dpkg-shlibdeps can
-# resolve RCCL's dependencies while retaining compatibility with /opt/rocm.
-# Covers both the rocm10-base layout (SDK under /opt/venv, /opt/rocm symlink)
-# and any future rocm/pytorch image that moves to the same wheel layout.
+# Register the SDK's library directories with the dynamic linker.
 RUN ROCM_SDK_LIB_DIRS="$(python -c \
         'import glob, os; print("\n".join(sorted({os.path.dirname(p) for p in glob.glob("/opt/venv/lib/python*/site-packages/_rocm_sdk*/lib/*.so*")})))')" && \
     if [ -n "${ROCM_SDK_LIB_DIRS}" ]; then \
@@ -254,47 +188,24 @@ RUN ROCM_SDK_LIB_DIRS="$(python -c \
         ldconfig; \
     fi
 
-# ROCm 10 flavor: the pip SDK's rocm_smi cmake config requires
-# `pkg-config libdrm` (rocm_smi.h -> kfd_ioctl.h -> libdrm/drm.h), and the
-# SDK vendors the libdrm headers under lib/rocm_sysdeps/include without a
-# .pc file, so pkg-config cannot see them. Install Ubuntu's libdrm-dev +
-# pkg-config so RCCL's find_package(rocm_smi) resolves; without it the
-# config sets rocm_smi_FOUND=FALSE and RCCL's cmake dies at the
-# rocm_smi.h file(READ) fallback.
-RUN if [ "${ATOM_BASE_IMAGE}" = "rocm10-base" ]; then \
-        apt-get update && \
-        apt-get install -y --no-install-recommends pkg-config libdrm-dev && \
-        rm -rf /var/lib/apt/lists/* && \
-        pkg-config --exists libdrm && \
-        echo "libdrm for rocm_smi cmake: $(pkg-config --modversion libdrm)"; \
+# The pip SDK's rocm_smi cmake config requires `pkg-config libdrm`, and the SDK
+# vendors the libdrm headers without a .pc file.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends pkg-config libdrm-dev && \
+    rm -rf /var/lib/apt/lists/* && \
+    pkg-config --exists libdrm
+
+# Fail here if an earlier step let a PyPI CUDA torch or NVIDIA runtime
+# packages into the venv.
+RUN python -m pip check && \
+    python -c "import torch; assert torch.version.hip is not None, torch.__version__" && \
+    if pip list --format=freeze 2>/dev/null | grep -Eq '^nvidia-.*-cu[0-9]+'; then \
+        echo "ERROR: NVIDIA CUDA runtime packages leaked into the image"; \
+        exit 1; \
     fi
 
-# ROCm 10 torch stack tripwire: fail the build right here if any earlier step
-# let a PyPI CUDA torch replace the +rocm10.x stack, or if the venv carries
-# NVIDIA runtime packages. Only the rocm10 flavor asserts (the rocm/pytorch
-# apt images ship their own, differently-versioned, stacks).
-RUN if [ "${ATOM_BASE_IMAGE}" = "rocm10-base" ]; then \
-        python -m pip check && \
-        python -c "import torch; assert torch.version.hip is not None, torch.__version__; print('rocm10 base torch:', torch.__version__, 'hip:', torch.version.hip)" && \
-        if pip list --format=freeze 2>/dev/null | grep -Eq '^nvidia-.*-cu[0-9]+'; then \
-            echo "ERROR: NVIDIA CUDA runtime packages leaked into the ROCm 10 image"; \
-            exit 1; \
-        fi; \
-    fi
-
-# Pin Triton to a build AITER has been tuned against, here in the shared base so
-# every downstream stage (the aiter build included) links the same one. Empty
-# TRITON_PIN_VERSION keeps whatever is already installed.
-#
-# Which build matters, not just the version number. AITER's kernel configs are
-# tuned per Triton build, closely enough that a tile fitting in LDS under one
-# build overflows it under another: ROCm/aiter#8266 reports gfx950
-# FF-A16W16-fused tiles needing 168864 B against a 163840 B limit. So take a
-# build AITER exercises in its own CI rather than whichever one the SDK channel
-# ships.
-#
-# Every subdir of release-1031 carries the same git24d5394c build; a
-# rocm/pytorch 7.2 base takes rocm-7.2.0.
+# Pin the Triton build AITER's kernel configs are tuned against (a tile that
+# fits LDS under one build can overflow it under another, ROCm/aiter#8266).
 ARG TRITON_INDEX_URL="https://pypi.amd.com/triton/release-1031/rocm-10.3.0/simple/"
 ARG TRITON_PIN_VERSION="3.9.0+amd.rocm10.3.0.git24d5394c"
 ARG TRITON_KERNELS_PIN_VERSION="1.0.0+amd.rocm10.3.0.git24d5394c"
@@ -306,84 +217,10 @@ RUN if [ -n "${TRITON_PIN_VERSION}" ]; then \
         python -c "import importlib.metadata as m; print('triton pinned ->', m.version('triton'))"; \
     fi
 
-# ROCm 7.2.4 runtime backport used by vllm-project/vllm#55099.
-# Drop this stage once the official base image includes ordering-edge signals.
-FROM base AS build_rocm_runtime
-ARG ROCM_SYSTEMS_REPO="https://github.com/ROCm/rocm-systems.git"
-ARG ROCM_RUNTIME_COMMIT="b539bf7eebfd99ad0a69668caa1f4037034d501f"
 
-RUN mkdir -p /staging/lib && \
-    if ! grep -Eq '^7\.2\.4([+-]|$)' /opt/rocm/.info/version; then \
-        echo "Keeping the stock runtime for this non-7.2.4 base image"; exit 0; \
-    fi && \
-    apt-get update && \
-    apt-get install -y --no-install-recommends \
-        git cmake ninja-build g++ pkg-config \
-        libelf-dev libdrm-dev libnuma-dev libdw-dev xxd && \
-    pip install --no-cache-dir CppHeaderParser==2.7.4 ply==3.11 && \
-    git init -q /src && cd /src && \
-    git remote add origin "${ROCM_SYSTEMS_REPO}" && \
-    git config remote.origin.promisor true && \
-    git config remote.origin.partialclonefilter blob:none && \
-    git sparse-checkout init --cone && \
-    git sparse-checkout set projects/rocr-runtime projects/clr projects/hip shared cmake && \
-    git fetch --filter=blob:none --depth 1 origin "${ROCM_RUNTIME_COMMIT}" && \
-    git checkout -q FETCH_HEAD && \
-    mkdir -p /opt/rocm-cmake-shim && \
-    printf 'if(NOT TARGET clang)\n  add_executable(clang IMPORTED GLOBAL)\n  set_target_properties(clang PROPERTIES IMPORTED_LOCATION "/opt/rocm/llvm/bin/clang")\nendif()\nset(Clang_PACKAGE_VERSION "rocm-image-shim")\n' > /opt/rocm-cmake-shim/ClangConfig.cmake && \
-    printf 'if(NOT TARGET llvm-objcopy)\n  add_executable(llvm-objcopy IMPORTED GLOBAL)\n  set_target_properties(llvm-objcopy PROPERTIES IMPORTED_LOCATION "/opt/rocm/llvm/bin/llvm-objcopy")\nendif()\nset(LLVM_FOUND TRUE)\nset(LLVM_PACKAGE_VERSION "rocm-image-shim")\n' > /opt/rocm-cmake-shim/LLVMConfig.cmake && \
-    cmake -S /src/projects/rocr-runtime -B /src/build-rocr -G Ninja \
-        -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/opt/rocm \
-        -DCMAKE_INSTALL_PREFIX=/opt/rocm \
-        -DClang_DIR=/opt/rocm-cmake-shim -DLLVM_DIR=/opt/rocm-cmake-shim && \
-    cmake --build /src/build-rocr --parallel ${MAX_JOBS:-$(nproc)} && \
-    cmake --install /src/build-rocr && \
-    cmake --install /src/build-rocr --prefix /rocr-install --strip && \
-    cmake -S /src/projects/clr -B /src/build-clr -G Ninja \
-        -DCMAKE_BUILD_TYPE=Release -DCLR_BUILD_HIP=ON -DCLR_BUILD_OCL=OFF \
-        -DHIP_COMMON_DIR=/src/projects/hip -DROCM_PATH=/opt/rocm \
-        -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_INSTALL_PREFIX=/opt/rocm \
-        -DLLVM_DIR=/opt/rocm-cmake-shim -DHIP_LLVM_ROOT=/opt/rocm/llvm && \
-    cmake --build /src/build-clr --parallel ${MAX_JOBS:-$(nproc)} && \
-    cmake --install /src/build-clr --prefix /clr-install --strip && \
-    cp -P /rocr-install/lib/libhsa-runtime64.so* /staging/lib/ && \
-    cp -P /clr-install/lib/libamdhip64.so* /staging/lib/ && \
-    mkdir -p /staging/.info && \
-    git rev-parse HEAD > /staging/.info/atom-rocm-runtime-commit && \
-    # Record the sonames this commit actually produced. The install step must
-    # not assume .so.1/.so.7: if a future ROCM_RUNTIME_COMMIT bumps a major the
-    # cp above succeeds under the new name while a hardcoded readlink resolves
-    # to the still-present stock symlink, and the fixup then hard-links stock
-    # onto stock and reports success.
-    ( cd /staging/lib && ls -1 libhsa-runtime64.so.* libamdhip64.so.* \
-        | grep -E '\.so\.[0-9]+$' ) > /staging/.info/atom-rocm-runtime-sonames && \
-    test -s /staging/.info/atom-rocm-runtime-sonames
 
 # --------------------------------------------------------------------
-# Stage 1: RCCL — parallel
-# --------------------------------------------------------------------
-FROM base AS build_rccl
-ARG RCCL_REPO="https://github.com/ROCm/rccl.git"
-ARG RCCL_BRANCH="29e1567b95e28823b0beb1a988adc587bfab5b4f"
-# 0 keeps the base image's RCCL: the ROCm 10 SDK ships librccl, and the pinned
-# commit's hipMemFabricHandle_st shim collides with the type HIP 10.3 defines.
-ARG BUILD_RCCL=0
-
-RUN echo "========== [Parallel] Building RCCL (BUILD_RCCL=${BUILD_RCCL}) ==========" && \
-    mkdir -p /rccl-pkgs && \
-    if [ "${BUILD_RCCL}" = "1" ]; then \
-        pip install cmake && \
-        git clone "$RCCL_REPO" /app/rccl && \
-        cd /app/rccl && \
-        git checkout "$RCCL_BRANCH" && \
-        ./install.sh -p --amdgpu_targets=$GPU_ARCH_LIST && \
-        cp /app/rccl/build/release/*.deb /rccl-pkgs/; \
-    else \
-        echo "BUILD_RCCL=0 -- keeping the base image's own RCCL"; \
-    fi
-
-# --------------------------------------------------------------------
-# Stage 2: Aiter — parallel
+# Stage 1: Aiter
 # --------------------------------------------------------------------
 FROM base AS build_aiter
 ARG AITER_REPO="https://github.com/ROCm/aiter.git"
@@ -421,11 +258,8 @@ RUN cd /app/aiter-test/aiter/jit && \
         echo "aiter/jit/build after cleanup: $(du -sh build | cut -f1)"; \
     fi
 
-# The LMCache wheel, published by .github/workflows/lmcache-rocm-wheel.yaml.
-FROM ${LMCACHE_WHEEL_IMAGE} AS lmcache_wheel
-
 # --------------------------------------------------------------------
-# Stage 3: Final merge — collect all build artifacts + install MORI/ATOM
+# Stage 2: Final merge — collect all build artifacts + install MORI/ATOM
 # --------------------------------------------------------------------
 FROM base AS atom_image
 ARG ATOM_REPO="https://github.com/ROCm/ATOM.git"
@@ -435,35 +269,20 @@ ARG PIP_NO_CACHE_DIR=1
 # pip packages (lm-eval is lightweight, install directly)
 RUN pip install lm-eval[api]
 
-# MORI: install the prebuilt nightly wheel directly (no source build needed).
-# The `amd-mori-nightly` PyPI package provides the `mori` Python module.
-# See: https://pypi.org/project/amd-mori-nightly/
-# On the rocm10 flavor the pip SDK vendors NUMA and libdrm under
-# _rocm_sdk_devel/lib/rocm_sysdeps, which is on none of the search paths the
-# MORI import path needs (rocm_smi.h reaches for <libdrm/drm.h>, mori_application
-# links -ldrm/-ldrm_amdgpu). Register it via ldconfig like sglang does for its
-# rocm1000 MORI build; every soname in there is librocm_sysdeps_*-prefixed, so
-# it shadows nothing system-wide.
+# MORI nightly wheel. It needs the SDK's vendored libdrm/NUMA (rocm_sysdeps) on
+# the search paths; their sonames are librocm_sysdeps_*-prefixed, so ldconfig
+# shadows nothing.
 RUN echo "========== [ATOM] Installing MORI nightly ==========" && \
-    if [ "${ATOM_BASE_IMAGE}" = "rocm10-base" ]; then \
-        ROCM_SYSDEPS="${ROCM_HOME:-/opt/rocm}/lib/rocm_sysdeps"; \
-        if [ -d "${ROCM_SYSDEPS}" ]; then \
-            echo "${ROCM_SYSDEPS}/lib" > /etc/ld.so.conf.d/rocm-sysdeps.conf; \
-            export CPATH="${ROCM_SYSDEPS}/include${CPATH:+:${CPATH}}"; \
-            export LIBRARY_PATH="${ROCM_SYSDEPS}/lib${LIBRARY_PATH:+:${LIBRARY_PATH}}"; \
-            ldconfig; \
-            echo "registered rocm_sysdeps: ${ROCM_SYSDEPS}"; \
-        fi; \
-    fi && \
+    ROCM_SYSDEPS="${ROCM_HOME}/lib/rocm_sysdeps" && \
+    echo "${ROCM_SYSDEPS}/lib" > /etc/ld.so.conf.d/rocm-sysdeps.conf && \
+    export CPATH="${ROCM_SYSDEPS}/include:${CPATH}" && \
+    export LIBRARY_PATH="${ROCM_SYSDEPS}/lib:${LIBRARY_PATH}" && \
+    ldconfig && \
     pip install --pre amd-mori-nightly && \
     python -c "import mori; print(f'mori: {mori.__file__}')" && \
     pip show amd-mori-nightly
 
 # ========== Mooncake TransferEngine ==========
-# Mooncake and Rust apt operations MUST run before the RCCL dpkg -i --force-all
-# step below, because that step overwrites the Ubuntu-repo rccl with a custom
-# ROCm build whose version string doesn't match rocm-hip's declared dependency,
-# leaving dpkg in a broken state that blocks all subsequent apt-get install calls.
 ARG INSTALL_MOONCAKE=1
 # Mooncake Store (WITH_STORE=ON) on top of the TransferEngine: the
 # `mooncake.store` client of the mooncake_store offload connector
@@ -618,21 +437,6 @@ RUN echo "========== Install Rust toolchain ==========" \
 
 ENV PATH="/root/.cargo/bin:${PATH}"
 
-# RCCL: install .deb from build stage
-# WARNING: dpkg -i --force-all overwrites Ubuntu-repo rccl with the ROCm custom
-# build, breaking rocm-hip's version dep in dpkg metadata. All apt-get install
-# operations (Mooncake, Rust, etc.) MUST be completed before this step.
-# Bind-mounted rather than COPY'd so the .deb files never land in a layer.
-RUN --mount=type=bind,from=build_rccl,source=/rccl-pkgs,target=/tmp/rccl \
-    if ls /tmp/rccl/*.deb >/dev/null 2>&1; then \
-        DEBIAN_FRONTEND=noninteractive dpkg -i --force-all /tmp/rccl/*.deb; \
-    else \
-        echo "no RCCL .deb staged (BUILD_RCCL=0) -- keeping the base image's RCCL"; \
-    fi
-
-# Triton comes from the base stage (pinned AMD wheel on rocm/pytorch, SDK wheel
-# on rocm10); no separate build/copy step is needed here.
-
 # Aiter: copy compiled source tree + re-register editable install
 # (pip install -e creates egg-link automatically, no need to COPY them)
 # AITER_USE_SYSTEM_TRITON=1 as in build_aiter: without it AITER's setup.py runs
@@ -643,19 +447,14 @@ RUN cd /app/aiter-test && \
     AITER_USE_SYSTEM_TRITON=1 pip install -e . --no-build-isolation && \
     pip show amd-aiter
 
-# Reproduces, on the rocm10 flavor, the packages install_triton.sh used to leave
-# behind (triton_kernels and its pytest), without its Triton reinstall.
+# Reproduces the packages install_triton.sh used to leave behind
+# (triton_kernels and its pytest), without its Triton reinstall.
 ARG ROCM10_TRITON_KERNELS_INDEX_URL="https://pypi.amd.com/triton/release_0914/rocm-7.2.0/simple/"
 ARG ROCM10_TRITON_KERNELS_SPEC="triton-kernels==1.0.0"
-RUN if [ "${ATOM_BASE_IMAGE}" = "rocm10-base" ]; then \
-        echo "========== [ATOM] Install ${ROCM10_TRITON_KERNELS_SPEC} (index ${ROCM10_TRITON_KERNELS_INDEX_URL}) =========="; \
-        python3 -m pip install --extra-index-url "${ROCM10_TRITON_KERNELS_INDEX_URL}" "${ROCM10_TRITON_KERNELS_SPEC}" && \
-        python3 -c "import triton_kernels; from importlib.metadata import version; \
+RUN python3 -m pip install --extra-index-url "${ROCM10_TRITON_KERNELS_INDEX_URL}" "${ROCM10_TRITON_KERNELS_SPEC}" && \
+    python3 -c "import triton_kernels; from importlib.metadata import version; \
 assert 'rocm10' in version('triton'), version('triton'); \
-print('triton', version('triton'), '| triton_kernels', version('triton_kernels'), '| pytest', version('pytest'))"; \
-    else \
-        echo "========== Skipped triton-kernels restore (not rocm10-base) =========="; \
-    fi
+print('triton', version('triton'), '| triton_kernels', version('triton_kernels'), '| pytest', version('pytest'))"
 
 # RTL (rocm-trace-lite): lightweight GPU kernel profiler (~250KB, no build deps)
 RUN pip install rocm-trace-lite && \
@@ -703,74 +502,10 @@ RUN echo "========== Install atomesh binary ==========" && \
     ln -sf /app/ATOM/atom/mesh/target/release/atomesh /usr/local/bin/atomesh && \
     atomesh --version
 
-# ========== LMCache (ROCm 7.2.4 / torch 2.10) for KV offload ==========
-# Install a wheel built for the image's exact PyTorch ABI. Keep --no-deps so
-# pip cannot replace the preinstalled ROCm torch stack. The wheel comes from
-# LMCACHE_WHEEL_IMAGE, a FROM scratch image holding only the wheel, which
-# .github/workflows/lmcache-rocm-wheel.yaml pushes to Docker Hub; the same
-# workflow opens the PR that moves the pin. The expected lmcache.__version__
-# follows from the wheel name; the ABI suffix and wheel tag are the workflow's
-# ROCM_TORCH210_LOCAL_VERSION and EXPECTED_WHEEL_TAG, and change only with the
-# image's torch.
-ARG LMCACHE_WHEEL_SHA256=68c0f6870c82497b4a1fef5c365960119bedfe66715a410457ae45eb6164cc03
-# Docker builds do not expose a GPU, so LMCache's torch.cuda.is_available()
-# backend predicate is overridden only in the validation process below.
-# Two install paths, because the published wheel targets one ABI: its filename
-# pins rocm7.2.4 / torch 2.10, which is what the apt base image ships but not
-# the pip SDK's (torch 2.14 on the ROCm 10 line), and the
-# validation below asserts that exact version string. LMCache publishes no
-# ROCm 10 wheel today -- every rocm asset on their releases, up to v0.5.5rc7,
-# is built for ROCm 7.2 -- so the ROCm 10 line keeps building the HIP cuda_ops
-# from source, which is how the images validated on gfx950 were built. ROCM_HOME
-# is set only by the rocm10-base stage and inherited through the image, so it
-# tells the two apart. Collapse this back to one path once a matching wheel
-# exists.
-# At least v0.5.0: earlier releases pin -std=c++17, and torch 2.14's ATen
-# headers need C++20 (requires-clauses in TensorBase.h); from v0.5.0 the ROCm
-# build inherits torch's c++20. v0.5.6 matches the wheel path's 0.5.6.dev139.
+# ========== LMCache for KV offload ==========
+# Built from source: no ROCm 10 wheel. Needs >= v0.5.0 for C++20 (torch 2.14).
 ARG LMCACHE_TAG=v0.5.6
-RUN --mount=type=bind,from=lmcache_wheel,target=/tmp/lmcache-wheel \
-    if [ -z "${ROCM_HOME}" ]; then \
-      echo "========== [ATOM] Install LMCache ROCm torch 2.10 wheel ==========" && \
-          set -- /tmp/lmcache-wheel/*.whl && \
-          { [ "$#" -eq 1 ] && [ -f "$1" ] || { echo "Expected one wheel in LMCACHE_WHEEL_IMAGE, found: $*"; exit 1; }; } && \
-          lmcache_wheel="$1" && \
-          lmcache_version="$(basename "${lmcache_wheel}" | sed -nE \
-              's/^lmcache-([^-]+\.rocm7\.2\.4\.torch2\.10\.git3d3aa833\.cxx11abi1)-cp312-cp312-manylinux_2_39_x86_64\.whl$/\1/p')" && \
-          { [ -n "${lmcache_version}" ] || { echo "Unexpected LMCache wheel ${lmcache_wheel}"; exit 1; }; } && \
-          echo "${LMCACHE_WHEEL_SHA256}  ${lmcache_wheel}" | sha256sum -c - && \
-          "${VENV_PYTHON}" -m pip install \
-              prometheus_client==0.25.0 aiofile==3.11.1 aiofiles caio==0.9.25 \
-              blake3 redis sortedcontainers pyzmq cupy-rocm-7-0 \
-              cachetools cryptography numba openai py-cpuinfo \
-              opentelemetry-api==1.40.0 opentelemetry-sdk==1.40.0 \
-              opentelemetry-exporter-otlp==1.40.0 \
-              opentelemetry-exporter-prometheus==0.61b0 \
-              "grpcio>=1.78.0" "protobuf>=6.31.1,<7" && \
-          "${VENV_PYTHON}" -m pip install --no-deps "${lmcache_wheel}" && \
-          "${VENV_PYTHON}" -c "import torch; torch.cuda.is_available = lambda: True; import lmcache, lmcache.cuda_ops, lmcache.lmcache_native; \
-      from lmcache.v1.cache_engine import LMCacheEngineBuilder; \
-      from lmcache.v1.memory_management import MemoryFormat; \
-      from lmcache.v1.lookup_client.factory import LookupClientFactory; \
-      from lmcache.v1.config import LMCacheEngineConfig; \
-      from lmcache.v1.metadata import LMCacheMetadata; \
-      from lmcache.integration.atom import AtomMPSchedulerAdapter, AtomMPTransferSpec, AtomMPWorkerAdapter; \
-      from lmcache.utils import EngineType; \
-      from lmcache.v1.multiprocess.futures import DeviceMessagingFuture; \
-      from lmcache.v1.multiprocess.group_view import EngineGroupInfo; \
-      assert 'rocm' in torch.__version__, torch.__version__; \
-      assert lmcache.__version__ == '${lmcache_version}', lmcache.__version__; \
-      assert lmcache.cuda_ops.__file__.endswith('.so'), lmcache.cuda_ops.__file__; \
-      assert lmcache.lmcache_native.__file__.endswith('.so'), lmcache.lmcache_native.__file__; \
-      assert hasattr(lmcache.cuda_ops, 'execute_object_group_transfer'), 'cuda_ops extension is incomplete'; \
-      assert EngineType.ATOM.value == 'atom'; \
-      assert DeviceMessagingFuture.__module__ == 'lmcache.v1.multiprocess.futures'; \
-      assert AtomMPTransferSpec.__module__ == 'lmcache.integration.atom.multi_process_adapter'; \
-      assert AtomMPSchedulerAdapter.__module__ == 'lmcache.integration.atom.multi_process_adapter'; \
-      assert AtomMPWorkerAdapter.__module__ == 'lmcache.integration.atom.multi_process_adapter'; \
-      print('OK: lmcache', lmcache.__version__, 'HIP cuda_ops; torch', torch.__version__)" ; \
-    else \
-      echo "========== [ATOM] LMCache HIP cuda_ops (${LMCACHE_TAG}, arch=${PYTORCH_ROCM_ARCH}) ==========" && \
+RUN echo "========== [ATOM] LMCache HIP cuda_ops (${LMCACHE_TAG}, arch=${PYTORCH_ROCM_ARCH}) ==========" && \
           git clone https://github.com/LMCache/LMCache.git /opt/LMCache && \
           cd /opt/LMCache && git checkout ${LMCACHE_TAG} && \
           "${VENV_PYTHON}" -m pip install -r requirements/build.txt && \
@@ -783,9 +518,6 @@ RUN --mount=type=bind,from=lmcache_wheel,target=/tmp/lmcache-wheel \
           # common.txt pins prometheus_client<=0.24.1, downgrading ATOM's required
           # >=0.25; restore ATOM's pin (lmcache only uses it for optional metrics).
           "${VENV_PYTHON}" -m pip install "prometheus_client==0.25.0" && \
-          # Import rather than glob a path: an editable install is free to keep
-          # the .so outside the source tree, and __file__ is the check that
-          # matters -- a python fallback would not end in .so.
           "${VENV_PYTHON}" -c "import torch; \
       torch.cuda.is_available = lambda: True; \
       import lmcache, lmcache.cuda_ops; \
@@ -797,8 +529,7 @@ RUN --mount=type=bind,from=lmcache_wheel,target=/tmp/lmcache-wheel \
       assert 'rocm' in torch.__version__, torch.__version__; \
       assert lmcache.cuda_ops.__file__.endswith('.so'), lmcache.cuda_ops.__file__; \
       assert hasattr(lmcache.cuda_ops, 'execute_object_group_transfer'), 'cuda_ops extension is incomplete'; \
-      print('OK: lmcache', lmcache.__version__, 'HIP cuda_ops; torch', torch.__version__)" ; \
-    fi
+      print('OK: lmcache', lmcache.__version__, 'HIP cuda_ops; torch', torch.__version__)"
 
 # ========== AgentX harness (agentic benchmark client) ==========
 # agentx-harness is the client InferenceX benchmarks with: every one of its
@@ -823,58 +554,23 @@ RUN if [ "${INSTALL_AGENTX_HARNESS}" = "1" ]; then \
         echo "========== Skipped agentx-harness (INSTALL_AGENTX_HARNESS=0) =========="; \
     fi
 
-# ========== Final ROCm 10 stack validation ==========
-# Last line of defense, after every component install has had its chance to
-# perturb the stack: the torch trio must still be the +rocm10.x builds, Triton
-# must still be the SDK's, no NVIDIA CUDA runtime package may be present, and
-# pip check must be clean (modulo one known cosmetic conflict). A failure here
-# means some component's requirements silently replaced the ROCm stack — the
-# exact failure mode PIP_CONSTRAINT exists to prevent, so treat it as a broken
-# image, not a warning.
-RUN if [ "${ATOM_BASE_IMAGE}" = "rocm10-base" ]; then \
-        echo "========== [ATOM] Final ROCm 10 stack validation =========="; \
-        # pip check, minus the one known conflict that cannot be satisfied
-        # by ANY version: atom wants prometheus_client>=0.25, lmcache 0.4.5
-        # caps <=0.24.1. The ROCm 7 nightly image ships the same conflict
-        # silently (it has no pip check at all); 0.25 works at runtime for
-        # both. Filter exactly that line, fail on anything else.
-        if ! python -m pip check -q 2>/dev/null; then \
-            # pip check failed: allow only the known unsatisfiable\
-            # prometheus_client pin, fail on anything else.\
-            if python -m pip check 2>&1 | grep -v "prometheus.client" | grep -q "."; then \
-                echo "pip check reported unexpected conflicts:"; \
-                python -m pip check 2>&1 | grep -v "prometheus.client"; \
-                exit 1; \
-            fi; \
-            echo "pip check: only the known prometheus_client pin (atom>=0.25 / lmcache<=0.24.1)"; \
-        else \
-            echo "pip check clean"; \
-        fi; \
-        python -c "import torch, triton, torchvision, torchaudio; from importlib.metadata import version; \
-assert torch.version.hip is not None, torch.__version__; \
+# ========== Final stack validation ==========
+# pip check ignores one known conflict: atom wants prometheus_client>=0.25,
+# lmcache caps it.
+RUN if python -m pip check 2>&1 | grep -v -e "prometheus.client" -e "^No broken requirements" | grep -q "."; then \
+        python -m pip check; exit 1; \
+    fi && \
+    python -c "import torch, torchvision, torchaudio; from importlib.metadata import version; \
 assert '+rocm10' in torch.__version__, torch.__version__; \
 assert 'rocm10' in version('triton'), version('triton'); \
-print('final stack: torch', torch.__version__, '| triton', version('triton'), \
-      '| torchvision', torchvision.__version__, '| torchaudio', torchaudio.__version__)" && \
-        if pip list --format=freeze 2>/dev/null | grep -Eq '^nvidia-.*-cu[0-9]+'; then \
-            echo "ERROR: NVIDIA CUDA runtime packages leaked into the final image"; \
-            exit 1; \
-        fi && \
-        # aiter is deliberately absent: its import runs chip detection
-        # (rocminfo) and there is no GPU during a docker build, so the import
-        # dies on CalledProcessError — an environment limit, not a stack
-        # problem. aiter imports fine at runtime (the golden test covers it).
-        # amdsmi is likewise optional: on the 10.1 nightly SDK neither the
-        # SDK's share/amd_smi nor the ABI-incompatible PyPI wheel can import
-        # (see the rocm10-base amdsmi step); numa_utils degrades gracefully.
-        python -c "import mori, atom; \
-print('component imports ok: mori, atom (aiter needs a GPU: runtime-only; amdsmi optional)')"; \
-    fi
+print('final stack: torch', torch.__version__, '| triton', version('triton'))" && \
+    if pip list --format=freeze 2>/dev/null | grep -Eq '^nvidia-.*-cu[0-9]+'; then \
+        echo "ERROR: NVIDIA CUDA runtime packages leaked into the final image"; \
+        exit 1; \
+    fi && \
+    python -c "import mori, atom"
 
-# Guarantee the pinned Triton survived every install above: re-pin if
-# something pulled a different one, then assert the exact version or fail the
-# build -- the image must never silently ship a Triton the prebuilt kernels
-# were not compiled against.
+# Re-pin Triton if a later install replaced it, then assert the exact build.
 ARG TRITON_INDEX_URL="https://pypi.amd.com/triton/release-1031/rocm-10.3.0/simple/"
 ARG TRITON_PIN_VERSION="3.9.0+amd.rocm10.3.0.git24d5394c"
 ARG TRITON_KERNELS_PIN_VERSION="1.0.0+amd.rocm10.3.0.git24d5394c"
@@ -887,42 +583,5 @@ RUN if [ -n "${TRITON_PIN_VERSION}" ]; then \
         fi; \
         "${VENV_PYTHON}" -c "import importlib.metadata as m; v=m.version('triton'); assert v == '${TRITON_PIN_VERSION}', 'Triton dist is '+v+', expected ${TRITON_PIN_VERSION}'; print('[atom_image] final triton', v)"; \
     fi
-
-# Install the paired runtime after dependency installation. Preserve old image
-# tags for rollback; changing ROCM_RUNTIME_COMMIT selects a different backport.
-COPY --from=build_rocm_runtime /staging/ /opt/rocm/
-# Hard links rather than symlinks: ldconfig rewrites SONAME symlinks but cannot
-# re-point an inode, so absolute-path loads of the old versioned filenames have
-# to land on the new inode. This is upstream vLLM's replacement method.
-RUN set -eux; \
-    if ! grep -Eq '^7\.2\.4([+-]|$)' /opt/rocm/.info/version; then exit 0; fi; \
-    # The builder ran for this flavor, so its outputs have to be here. Failing
-    # closed is the point: publishing an image that silently carries the stock
-    # runtime is the failure this stage exists to prevent.
-    test -s /opt/rocm/.info/atom-rocm-runtime-commit; \
-    test -s /opt/rocm/.info/atom-rocm-runtime-sonames; \
-    cd /opt/rocm/lib; \
-    while read -r soname; do \
-        [ -n "$soname" ] || continue; \
-        # readlink -f exits 0 and prints the would-be path for a DANGLING link.
-        # Without this guard a COPY that did not deliver the target makes the
-        # touch below CREATE a 0-byte file, which the loop then hard-links over
-        # the real runtime. set -eux cannot see any of that.
-        if [ -L "$soname" ]; then [ -e "$soname" ]; fi; \
-        ours="$(readlink -f "$soname")"; \
-        [ -s "$ours" ]; \
-        # touch forces the overlayfs copy-up that lets the layer tar record the
-        # hard links below as aliases instead of as separate copies.
-        touch "$ours"; \
-        for f in "$soname".*; do \
-            [ -f "$f" ] && [ ! -L "$f" ] || continue; \
-            [ "$f" -ef "$ours" ] || ln -f "$ours" "$f"; \
-        done; \
-    done < /opt/rocm/.info/atom-rocm-runtime-sonames; \
-    ldconfig; \
-    # Prove the swap landed. Until this exists every failure path above ends in
-    # a successfully published image carrying the stock runtime.
-    hsa="$(grep -m1 '^libhsa-runtime64\.so\.' /opt/rocm/.info/atom-rocm-runtime-sonames)"; \
-    nm -D "/opt/rocm/lib/$hsa" | grep -q hsa_amd_signal_create_v2
 
 CMD ["/bin/bash"]

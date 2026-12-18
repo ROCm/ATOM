@@ -203,33 +203,15 @@ jobs:
         id: version
         run: |
           set -ex
-          # Two names come out of this step and they are deliberately different:
-          #
-          #   wheel_version  the PEP 440 version baked into the wheel, carrying
-          #                  a +rocm<ver> local segment (torch does the same:
-          #                  2.11.0+rocm10.0.0).
-          #   release_tag    the git tag / GitHub Release the wheel is attached
-          #                  to, with the local segment stripped.
-          #
-          # The ROCm version is read from the build container rather than
-          # guessed from the image name, which is why this step runs after the
-          # container is up.
-          ROCM_VER=$(docker exec "atom_build_rocm10" bash -c 'cat /opt/rocm/.info/version 2>/dev/null' | tr -d '[:space:]')
+          # wheel_version carries a +rocm<major.minor> local segment; release_tag
+          # strips it. The ROCm version is rocm-sdk-core's (torch.version.hip
+          # is HIP's own, 7.18 on ROCm 10.3).
+          ROCM_VER=$(docker exec "atom_build_rocm10" bash -c \
+            'python3 -c "import importlib.metadata as m, re; print(re.match(r\"\d+\.\d+\.\d+\", m.version(\"rocm-sdk-core\")).group())"' | tr -d '[:space:]')
           if [ -z "${ROCM_VER}" ]; then
-            # ROCm 10's pip SDK names its version in rocm-sdk-core
-            # (10.3.0rc0 -> 10.3.0). Not torch.version.hip: that is HIP's
-            # own version, 7.18 on ROCm 10.3.
-            ROCM_VER=$(docker exec "atom_build_rocm10" bash -c \
-              'python3 -c "import importlib.metadata as m, re; print(re.match(r\"\d+\.\d+\.\d+\", m.version(\"rocm-sdk-core\")).group())" 2>/dev/null' | tr -d '[:space:]')
-          fi
-          if [ -z "${ROCM_VER}" ]; then
-            echo "ERROR: could not read a ROCm version from ${BUILD_IMAGE}; refusing to build an unlabelled wheel"
+            echo "ERROR: could not read a ROCm version from ${BUILD_IMAGE}"
             exit 1
           fi
-          # Published wheels already spell this as major.minor -- v0.1.5 shipped
-          # atom-0.1.5+rocm7.0, +rocm7.1 and +rocm7.2 -- so keep two components
-          # rather than the SDK's full 7.2.4, or the same line would appear
-          # under two different names across releases.
           ROCM_VER_FULL="${ROCM_VER}"
           ROCM_VER="$(echo "${ROCM_VER}" | cut -d. -f1,2)"
           echo "Build image ROCm version: ${ROCM_VER_FULL} (wheel segment: rocm${ROCM_VER})"

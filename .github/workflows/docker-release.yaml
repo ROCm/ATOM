@@ -5,9 +5,6 @@ on:
     - cron: '48 13 * * *'  # Every day at 21:48 Beijing Time (UTC+8)
   workflow_dispatch:
     inputs:
-      base_image_override:
-        description: "Build one literal base image instead of the live line, e.g. rocm/pytorch:latest or rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0. Publishes under a suffix read from the image."
-        default: ""
       atom_repo:
         description: "ATOM repo"
         default: "https://github.com/ROCm/ATOM.git"
@@ -20,12 +17,6 @@ on:
       aiter_commit:
         description: "Aiter commit"
         default: "HEAD"
-      rccl_repo:
-        description: "RCCL repo"
-        default: "https://github.com/ROCm/rccl.git"
-      rccl_branch:
-        description: "RCCL branch"
-        default: "29e1567b95e28823b0beb1a988adc587bfab5b4f"
       sglang_repo:
         description: "SGLang repo"
         default: "https://github.com/sgl-project/sglang.git"
@@ -73,32 +64,10 @@ on:
         type: boolean
         default: false
 
-# The live line: it owns the unsuffixed tags (latest, nightly_<ts>, vllm-latest,
-# sglang-latest). base_image_override builds a one-off under a suffix instead.
-env:
-  LINE_STABLE: rocm10
-
 jobs:
-  docker-release:
-    name: Nightly Docker Release
-    runs-on: ${{ inputs.runner || 'linux-atom-mi35x-1' }}
-    # Past the sum of the step limits below (build 300, test 60, vLLM 180,
-    # SGLang 180): GitHub's 360-minute job default would cancel an uncached run
-    # after the native tags are pushed and before the plugin layers.
-    timeout-minutes: 780
-
-    env:
-      ATOM_REPO: "https://github.com/ROCm/ATOM.git"
-      ATOM_COMMIT: "HEAD"
-      AITER_REPO: "https://github.com/ROCm/aiter.git"
-      AITER_COMMIT: "HEAD"
-      RCCL_REPO: "https://github.com/ROCm/rccl.git"
-      RCCL_BRANCH: "29e1567b95e28823b0beb1a988adc587bfab5b4f"
-      GPU_ARCH: "gfx942;gfx950"
-      SGLANG_REPO: "https://github.com/sgl-project/sglang.git"
-      SGLANG_REF: "v0.5.22"
-      SGLANG_VERSION: "0.5.22"
-
+  # On a GitHub-hosted runner, so an unauthorized dispatch takes no GPU runner.
+  authorize:
+    runs-on: ubuntu-latest
     steps:
       - name: Authorize manual run
         if: ${{ github.event_name == 'workflow_dispatch' }}
@@ -112,6 +81,25 @@ jobs:
             echo "::error::A manual run of ${GITHUB_WORKFLOW} needs the maintain or admin role; ${ACTOR} has neither. Ask a maintainer to trigger it."
             exit 1
           fi
+
+  docker-release:
+    needs: authorize
+    name: Nightly Docker Release
+    runs-on: ${{ inputs.runner || 'linux-atom-mi35x-1' }}
+    # The step limits below add up past GitHub's 360-minute default.
+    timeout-minutes: 780
+
+    env:
+      ATOM_REPO: "https://github.com/ROCm/ATOM.git"
+      ATOM_COMMIT: "HEAD"
+      AITER_REPO: "https://github.com/ROCm/aiter.git"
+      AITER_COMMIT: "HEAD"
+      GPU_ARCH: "gfx942;gfx950"
+      SGLANG_REPO: "https://github.com/sgl-project/sglang.git"
+      SGLANG_REF: "v0.5.22"
+      SGLANG_VERSION: "0.5.22"
+
+    steps:
       - name: Set HF_TOKEN
         run: echo "HF_TOKEN=${HF_TOKEN:-${{ secrets.AMD_HF_TOKEN }}}" >> $GITHUB_ENV
 
@@ -147,8 +135,6 @@ jobs:
           echo "ATOM_COMMIT: ${{ inputs.atom_commit || env.ATOM_COMMIT }}"
           echo "AITER_REPO: ${{ inputs.aiter_repo || env.AITER_REPO }}"
           echo "AITER_COMMIT: ${{ inputs.aiter_commit || env.AITER_COMMIT }}"
-          echo "RCCL_REPO: ${{ inputs.rccl_repo || env.RCCL_REPO }}"
-          echo "RCCL_BRANCH: ${{ inputs.rccl_branch || env.RCCL_BRANCH }}"
           echo "OOT_TAG_SUFFIX: ${{ inputs.oot_tag_suffix || '' }}"
           echo "SGLANG_TAG_SUFFIX: ${{ inputs.sglang_tag_suffix || '' }}"
           echo "CUSTOM_TAG: ${{ inputs.custom_tag || '' }}"
@@ -156,20 +142,10 @@ jobs:
           echo "SGLANG_REF: ${{ inputs.sglang_ref || env.SGLANG_REF }}"
           echo "SGLANG_VERSION: ${{ inputs.sglang_version || env.SGLANG_VERSION }}"
           echo "SGLANG_TAG_SUFFIX: ${{ inputs.sglang_tag_suffix || '' }}"
-          echo "BASE_IMAGE_OVERRIDE: ${{ inputs.base_image_override || '' }}"
 
-      - name: Resolve flavor
+      - name: Name the CI images
         run: |
-          set -euo pipefail
-          FLAVOR="${{ inputs.base_image_override || env.LINE_STABLE }}"
-          if [ "${FLAVOR}" = "${LINE_STABLE}" ]; then
-            BASE_IMAGE="rocm10-base"  # a stage of atom_release.dockerfile
-          else
-            BASE_IMAGE="${FLAVOR}"
-          fi
           {
-            echo "FLAVOR=${FLAVOR}"
-            echo "BASE_IMAGE=${BASE_IMAGE}"
             echo "CI_IMAGE=atom_release:ci-${{ github.run_id }}"
             echo "CI_OOT_IMAGE=atom_oot_release:ci-${{ github.run_id }}"
             echo "CI_SGLANG_IMAGE=atom_sglang_release:ci-${{ github.run_id }}"
@@ -177,10 +153,7 @@ jobs:
           } >> "${GITHUB_ENV}"
 
       - name: Build Docker image
-        # The ROCm 10 line assembles the SDK from wheels (~4 GB) and builds
-        # AITER from source for both arches (114 min alone, uncached). Only a
-        # cold build needs this: every version is pinned, so a daily run
-        # rebuilds just the atom_image stage that CACHEBUST invalidates.
+        # An uncached build (SDK wheels, AITER for both arches) takes ~3 h.
         timeout-minutes: 300
         run: |
           ATOM_COMMIT="${{ inputs.atom_commit || env.ATOM_COMMIT }}"
@@ -190,16 +163,12 @@ jobs:
             ATOM_CHECKOUT="${ATOM_COMMIT}"
           fi
           echo "ATOM checkout ref: ${ATOM_CHECKOUT} (branch: ${{ github.ref_name }})"
-          echo "Building flavor ${FLAVOR} on BASE_IMAGE ${BASE_IMAGE}"
           DOCKER_BUILDKIT=1 docker build --pull --network=host -t "${CI_IMAGE}" \
-          --build-arg BASE_IMAGE="${BASE_IMAGE}" \
           --build-arg GPU_ARCH="${{ env.GPU_ARCH }}" \
           --build-arg ATOM_REPO="${{ inputs.atom_repo || env.ATOM_REPO }}" \
           --build-arg ATOM_COMMIT="${ATOM_CHECKOUT}" \
           --build-arg AITER_REPO="${{ inputs.aiter_repo || env.AITER_REPO }}" \
           --build-arg AITER_COMMIT="${{ inputs.aiter_commit || env.AITER_COMMIT }}" \
-          --build-arg RCCL_REPO="${{ inputs.rccl_repo || env.RCCL_REPO }}" \
-          --build-arg RCCL_BRANCH="${{ inputs.rccl_branch || env.RCCL_BRANCH }}" \
           --build-arg CACHEBUST=$(date +%s) \
           -f docker/atom_release.dockerfile .
           docker inspect "${CI_IMAGE}"
@@ -213,7 +182,7 @@ jobs:
           set -euo pipefail
           read_in_image() { docker run --rm --entrypoint="" "${CI_IMAGE}" bash -lc "$1" | tr -d '[:space:]'; }
 
-          ROCM_VER=$(read_in_image 'cat /opt/rocm/.info/version 2>/dev/null || python3 -c "import torch; print(torch.version.hip or \"\")"')
+          ROCM_VER=$(read_in_image 'python3 -c "from importlib.metadata import version; print(version(\"rocm-sdk-core\"))"')
           if [ -z "${ROCM_VER}" ]; then
             echo "ERROR: could not read a ROCm version out of the image; refusing to publish an unlabelled tag"
             exit 1
@@ -231,20 +200,6 @@ jobs:
           # (a branch, usually), which is not what "revision" means.
           ATOM_SHA=$(read_in_image 'git -C /app/ATOM rev-parse HEAD 2>/dev/null || true')
 
-          # Two components in the tag, three in the label. The tag is a name
-          # people pull by and scripts pin to, and ATOM already spells the
-          # line that way -- v0.1.5 shipped wheels as +rocm7.0, +rocm7.1,
-          # +rocm7.2. A patch bump (10.0.0 -> 10.0.1) must not rename a
-          # rolling tag out from under everyone, so the exact version lives in
-          # the label, where precision costs nothing.
-          if [ "${FLAVOR}" = "${LINE_STABLE}" ]; then
-            TAG_SUFFIX=""
-            echo "Stable line (${FLAVOR}): publishing unsuffixed tags"
-          else
-            TAG_SUFFIX="-rocm$(echo "${ROCM_VER}" | cut -d. -f1,2)"
-            echo "${FLAVOR} carries ROCm ${ROCM_VER}; tag suffix ${TAG_SUFFIX}"
-          fi
-          echo "TAG_SUFFIX=${TAG_SUFFIX}" >> "${GITHUB_ENV}"
 
           # Stamp the stack onto the image. A tag cannot carry this much and
           # stay pullable, and the only label the image had was ubuntu's
@@ -257,7 +212,6 @@ jobs:
             --label "org.opencontainers.image.revision=${ATOM_SHA}" \
             --label "org.opencontainers.image.source=https://github.com/ROCm/ATOM" \
             --label "org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --label "com.amd.atom.line=${FLAVOR}" \
             --label "com.amd.rocm.version=${ROCM_VER}" \
             --label "com.amd.torch.version=${TORCH_VER}" \
             --label "com.amd.triton.version=${TRITON_VER}" \
@@ -376,35 +330,15 @@ jobs:
           # honoured, a wrong path fails every build instead -- check the file
           # is there and say so plainly, rather than reporting a missing
           # golden file as a mismatch.
-          # One golden file per line. Greedy decoding is not portable across
-          # ROCm generations: on the same machine and the same weights, ROCm 7
-          # and ROCm 10 answered four of the six prompts differently -- not
-          # wrongly, just differently, because different kernels change the
-          # arithmetic enough to flip an argmax, after which the texts
-          # diverge. A single golden file therefore cannot gate two lines; the
-          # stable line keeps the existing name, each other line gets its own.
-          GOLDEN=".github/workflows/golden_outputs/Meta-Llama-3-8B-Instruct${TAG_SUFFIX}_golden_output.txt"
-          # Skipped until a baseline exists. This comparison has never once
-          # run -- the path was wrong from the start and `|| true` hid it --
-          # so nothing in the tree is known to be current: the file there
-          # holds 4 prompts while simple_inference sends 6, and ROCm 7 and
-          # ROCm 10 answer four of those six differently, so one file cannot
-          # serve both lines anyway. Diffing against it would print a
-          # guaranteed mismatch every night and mean nothing.
-          #
-          # The model still runs above, and its output is printed: that is a
-          # real check that the image can serve. Only the comparison waits.
-          #
-          # To turn it on: generate a baseline per line on CI hardware,
-          # commit them, and set GOLDEN_IS_AUTHORITATIVE=1. One deliberate
-          # step, taken when the baselines are real.
-          GOLDEN=".github/workflows/golden_outputs/Meta-Llama-3-8B-Instruct${TAG_SUFFIX}_golden_output.txt"
+          # Skipped until a baseline from the ROCm 10 image is committed: the
+          # file there predates it. Set GOLDEN_IS_AUTHORITATIVE=1 then.
+          GOLDEN=".github/workflows/golden_outputs/Meta-Llama-3-8B-Instruct_golden_output.txt"
           if [ "${GOLDEN_IS_AUTHORITATIVE:-0}" != "1" ]; then
-            echo "Golden comparison skipped: no current baseline for any line (see this step's comment)."
-            echo "To enable: write ${GOLDEN} from a known-good run of this line, then set GOLDEN_IS_AUTHORITATIVE=1."
+            echo "Golden comparison skipped: no ROCm 10 baseline yet."
+            echo "To enable: write ${GOLDEN} from a known-good run, then set GOLDEN_IS_AUTHORITATIVE=1."
           elif [ ! -f "${GOLDEN}" ]; then
-            echo "No golden output for this line: ${GOLDEN}"
-            echo "Generate it on CI hardware from a known-good run of this line:"
+            echo "No golden output: ${GOLDEN}"
+            echo "Generate it on CI hardware from a known-good run:"
             echo "  docker exec <container> python3 -m atom.examples.simple_inference \\"
             echo "    --model meta-llama/Meta-Llama-3-8B-Instruct --temperature 0 \\"
             echo "    | grep -E '^Prompt: |^Completion:' > ${GOLDEN}"
@@ -434,15 +368,11 @@ jobs:
           DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
           DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
         run: |
-          # Record every tag this job creates, so Clean Up can remove exactly
-          # those. The old cleanup removed by glob (nightly_*, latest*), which
-          # with two lines in one run means one job deleting the other's
-          # images -- possibly between its docker tag and its push.
+          # Record every tag this job creates for Clean Up.
           tag_image() {
             docker tag "$1" "$2"
             echo "$2" >> "${RUNNER_TEMP}/pushed_tags.txt"
           }
-          FLAVOR_SUFFIX="${TAG_SUFFIX}"
           CUSTOM_TAG="${{ inputs.custom_tag || '' }}"
           if [ -n "${CUSTOM_TAG}" ]; then
             if [[ ! "${CUSTOM_TAG}" =~ ^[A-Za-z0-9_.-]+$ ]]; then
@@ -455,7 +385,7 @@ jobs:
           else
             BRANCH="${{ github.ref_name }}"
             DEFAULT_BRANCH="${{ github.event.repository.default_branch }}"
-            TAG=nightly_$(date +%Y%m%d%H%M)${FLAVOR_SUFFIX}
+            TAG=nightly_$(date +%Y%m%d%H%M)
             if [ "${BRANCH}" != "${DEFAULT_BRANCH}" ]; then
               SAFE_BRANCH=$(echo "${BRANCH}" | sed 's/[^A-Za-z0-9._-]/-/g')
               TAG="${TAG}-${SAFE_BRANCH}"
@@ -463,16 +393,9 @@ jobs:
               .github/scripts/docker_push_retry.sh rocm/atom-dev:${TAG}
               echo "Branch '${BRANCH}'; tag: rocm/atom-dev:${TAG}. Skipping latest update."
             else
-              if [ -n "${FLAVOR_SUFFIX}" ]; then
-                tag_image "${CI_IMAGE}" rocm/atom-dev:${TAG}
-                tag_image "${CI_IMAGE}" rocm/atom-dev:latest${FLAVOR_SUFFIX}
-                .github/scripts/docker_push_retry.sh rocm/atom-dev:${TAG} rocm/atom-dev:latest${FLAVOR_SUFFIX}
-                echo "${FLAVOR}: tags rocm/atom-dev:${TAG} and rocm/atom-dev:latest${FLAVOR_SUFFIX}. Leaving latest to ${LINE_STABLE}."
-              else
-                tag_image "${CI_IMAGE}" rocm/atom-dev:latest
-                tag_image "${CI_IMAGE}" rocm/atom-dev:${TAG}
-                .github/scripts/docker_push_retry.sh rocm/atom-dev:latest rocm/atom-dev:${TAG}
-              fi
+              tag_image "${CI_IMAGE}" rocm/atom-dev:latest
+              tag_image "${CI_IMAGE}" rocm/atom-dev:${TAG}
+              .github/scripts/docker_push_retry.sh rocm/atom-dev:latest rocm/atom-dev:${TAG}
             fi
           fi
 
@@ -482,12 +405,6 @@ jobs:
         continue-on-error: true
         timeout-minutes: 180
         run: |
-          # The vLLM layer belongs to the stable line only. A second line must
-          # not build it, and must not publish over vllm-latest.
-          if [ "${FLAVOR}" != "${LINE_STABLE}" ]; then
-            echo "${FLAVOR} is not the stable line: skipping the OOT vLLM layer (owned by ${LINE_STABLE})."
-            exit 0
-          fi
           OOT_BASE_IMAGE="${CI_IMAGE}"
           echo "Using OOT base image: ${OOT_BASE_IMAGE}"
           docker build --network=host -t "${CI_OOT_IMAGE}" \
@@ -519,14 +436,7 @@ jobs:
           DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
         run: |
           set -euo pipefail
-          if [ "${FLAVOR}" != "${LINE_STABLE}" ]; then
-            echo "${FLAVOR} is not the stable line: skipping the OOT vLLM push layer (owned by ${LINE_STABLE})."
-            exit 0
-          fi
-          # Record every tag this job creates, so Clean Up can remove exactly
-          # those. The old cleanup removed by glob (nightly_*, latest*), which
-          # with two lines in one run means one job deleting the other's
-          # images -- possibly between its docker tag and its push.
+          # Record every tag this job creates for Clean Up.
           tag_image() {
             docker tag "$1" "$2"
             echo "$2" >> "${RUNNER_TEMP}/pushed_tags.txt"
@@ -555,10 +465,6 @@ jobs:
         if: ${{ success() && steps.gates.outputs.sglang == 'true' }}
         timeout-minutes: 180
         run: |
-          # Built from this line's native image. The push step appends
-          # TAG_SUFFIX, which is empty on the stable line, so the stable line
-          # publishes sglang-latest; a one-off base_image_override build gets
-          # a suffix and does not replace it.
           SGLANG_BASE_IMAGE="${CI_IMAGE}"
           echo "Using SGLang+ATOM base image: ${SGLANG_BASE_IMAGE}"
           docker build --network=host -t "${CI_SGLANG_IMAGE}" \
@@ -585,18 +491,15 @@ jobs:
           DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
         run: |
           set -euo pipefail
-          # Record every tag this job creates, so Clean Up can remove exactly
-          # those. The old cleanup removed by glob (nightly_*, latest*), which
-          # with two lines in one run means one job deleting the other's
-          # images -- possibly between its docker tag and its push.
+          # Record every tag this job creates for Clean Up.
           tag_image() {
             docker tag "$1" "$2"
             echo "$2" >> "${RUNNER_TEMP}/pushed_tags.txt"
           }
           SGLANG_VER="${{ inputs.sglang_version || env.SGLANG_VERSION }}"
           SGLANG_TAG_SUFFIX="${{ inputs.sglang_tag_suffix || '' }}"
-          SGLANG_TAG="sglang-v${SGLANG_VER}-nightly_$(date +%Y%m%d)${TAG_SUFFIX}"
-          SGLANG_LATEST_TAG="sglang-latest${TAG_SUFFIX}"
+          SGLANG_TAG="sglang-v${SGLANG_VER}-nightly_$(date +%Y%m%d)"
+          SGLANG_LATEST_TAG="sglang-latest"
           if [ -n "${SGLANG_TAG_SUFFIX}" ]; then
             if [[ ! "${SGLANG_TAG_SUFFIX}" =~ ^[A-Za-z0-9_.-]+$ ]]; then
               echo "Invalid sglang_tag_suffix '${SGLANG_TAG_SUFFIX}'. Allowed characters: letters, numbers, '.', '_' and '-'."
