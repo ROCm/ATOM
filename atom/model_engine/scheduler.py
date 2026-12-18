@@ -1645,7 +1645,10 @@ class Scheduler:
                 # The exact probe's answer; the walk is memoised across ticks.
                 cached_blocks = self.block_manager.can_allocate_memoized(seq)
                 if cached_blocks < 0:
-                    break  # Phase 2 also stops at the first allocation refusal.
+                    # Phase 2 stops at the first allocation refusal too, except
+                    # on a P/D prefill server, which walks past it
+                    # (`BlockedHeadWalk`).
+                    break
                 if slots <= parked:
                     # A connector query can pin remote KV, so leave it to
                     # admission. Do not count uncertain remote-slot fit as
