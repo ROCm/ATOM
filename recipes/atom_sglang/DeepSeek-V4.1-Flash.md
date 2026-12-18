@@ -170,7 +170,7 @@ After SGLang's own graph capture, ATOM records prefill token graphs for the targ
 buckets (`ATOM_TOKEN_GRAPH_SIZES` up to the chunk size; 256 to 3072 tokens by default). A prefill step pads to the
 smallest bucket that holds it and replays the recording; a larger step runs eagerly. A radix hit step pads on the rows
 ATOM runs (its new rows plus 128 replay rows per hit). Without decode CUDA graphs no prefill token graphs are recorded
-(one log line says so). With DSpark they are recorded only under decoder SWA bounded replay (the default). SGLang
+(one log line says so). With DSpark they are recorded only under decoder SWA bounded replay (the default).
 To run without decode graphs, replace `--cuda-graph-backend-decode full` with `disabled`; do not add the deprecated
 `--disable-cuda-graph` flag.
 

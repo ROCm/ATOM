@@ -3,14 +3,14 @@
 
 """CPU contract of DeepSeek-V4.1 on the SGLang plugin path.
 
-SGLang 0.5.22 renames V4.1 to ``DeepseekV4ForCausalLM`` and keeps
+Since SGLang 0.5.22, V4.1 is ``DeepseekV4ForCausalLM`` and keeps
 ``model_type=deepseek_v41``, so detection and adapter routing have to key on
 the model type. Each ``ForwardBatch`` is translated into ATOM's
 scheduled-batch protocol (block tables read off ``req_to_token`` at
 256-token pages, STATE slot == ``req_pool_idx``), and SGLang's KV pool is
 replaced by a proxy whose bytes are ATOM's CSA2 arena and whose size is priced
 from the V4.1 geometry. All of it runs here on CPU against a real
-``V41PoolGeometry`` and SGLang 0.5.22's own classes; the module skips without
+``V41PoolGeometry`` and SGLang 0.5.23's own classes; the module skips without
 SGLang (the bridge imports it). No checkpoint is read.
 """
 

@@ -226,6 +226,10 @@ def make_sample_and_match_accept(original, dspark_accept):
                 block_verification=block_verification,
                 rejection_noise=rejection_noise,
             )
+        # Sample-and-match draws from the default CUDA generator
+        # (``draw_target_tokens``), same as native ATOM. SGLang's
+        # ``rejection_noise`` is only for the dense rejection-sampler path,
+        # so it is intentionally not forwarded here.
         return sample_and_match_accept(
             candidates=candidates,
             target_logits=target_logits,
