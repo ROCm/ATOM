@@ -30,7 +30,7 @@ from aiter.ops.flydsl.grouped_moe_gfx1250 import (
 )
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.flydsl.moe_front_gfx1250 import (
-    flydsl_moe_router_topk as _flydsl_moe_router_topk,
+    flydsl_moe_router_topk as _aiter_moe_router_topk,
 )
 from aiter.ops.flydsl.moe_front_gfx1250 import (
     router_group_counts_shape as _router_group_counts_shape,
@@ -58,6 +58,7 @@ from atom.distributed.pcp_utils import (
 )
 from atom.distributed.ulysses_sp import sp_is_enabled
 from atom.model_loader.weight_utils import set_weight_attrs
+from atom.model_ops import ext_kernels
 from atom.model_ops.base_config import QuantizeMethodBase
 from atom.model_ops.eplb import (
     eplb_append_shared_map_and_record_fused,
@@ -361,6 +362,31 @@ def _take_router_norm(hidden_states: torch.Tensor) -> RouterNorm | None:
         return None
     _ROUTER_NORM_TLS.value = None
     return norm
+
+
+@cache
+def _ext_router_topk():
+    """With ATOM_M3_EXT_ROUTER=1, the extension's fused router GEMM + top-k
+    (`minimax_m3.gfx1250.moe_router`): aiter's `flydsl_moe_router_topk`
+    arguments and bytes; it serves the calls it takes and hands the rest to
+    aiter's. None when off or when no extension provides one."""
+    if not envs.ATOM_M3_EXT_ROUTER:
+        return None
+    try:
+        router = ext_kernels.load("minimax_m3.gfx1250.moe_router")
+    except ImportError as e:
+        logger.warning("ATOM_M3_EXT_ROUTER=1, no extension router (%s): aiter's", e)
+        return None
+    logger.info(
+        "FusedMoE: the fused router launch is the extension's (%s)", router.__name__
+    )
+    return router.flydsl_moe_router_topk
+
+
+def _flydsl_moe_router_topk(*args, **kwargs):
+    """aiter's fused router GEMM + top-k (`flydsl_moe_router_topk`), or the
+    extension's where ATOM_M3_EXT_ROUTER asks for it (`_ext_router_topk`)."""
+    return (_ext_router_topk() or _aiter_moe_router_topk)(*args, **kwargs)
 
 
 @cache

@@ -1985,9 +1985,7 @@ class MiniMaxM3MoE(nn.Module):
                     .to(torch.int32)
                 )
                 if fused:
-                    from aiter.ops.flydsl.moe_front_gfx1250 import (
-                        flydsl_moe_router_topk as _flydsl_moe_router_topk,
-                    )
+                    from atom.model_ops.moe import _flydsl_moe_router_topk
 
                     w, ids = _flydsl_moe_router_topk(
                         x,

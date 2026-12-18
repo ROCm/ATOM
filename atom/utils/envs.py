@@ -1242,6 +1242,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Diagnostic: each eager local-AQ call also runs production's local top-k
     # on the same inputs and logs how the two selections differ. Default off.
     "ATOM_M3_AQ_LOCAL_CHECK": lambda: _flag_env("ATOM_M3_AQ_LOCAL_CHECK"),
+    # MiniMax-M3 gfx1250: the fused router GEMM + top-k (aiter
+    # `flydsl_moe_router_topk`) from an extension (`ext_kernels` name
+    # `minimax_m3.gfx1250.moe_router`, e.g. m31f_mi455's LDS-staged router for
+    # 8..32-row decode batches): aiter's arguments and bytes; it serves the
+    # calls it takes and hands the rest to aiter's. Default off; "1" with no
+    # extension providing it keeps aiter's launch. Read at the first launch.
+    "ATOM_M3_EXT_ROUTER": lambda: _flag_env("ATOM_M3_EXT_ROUTER", "0"),
     # MiniMax-M3 gfx1250 TP4 decode: the routed GEMM2, its deferred tail and the
     # all-reduce that takes it as one launch (`mono/gfx1250/moe_tail_ar`), where
     # this aiter's GEMM2 builder serves it. Default on; "0" keeps production's
