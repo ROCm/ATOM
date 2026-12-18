@@ -1692,6 +1692,11 @@ class Scheduler:
                     continue
                 return prefillable, pending, fresh, True
             if self._waits_below_resume(seq, cached, chunk, resume):
+                # Phase 2 walks it on a P/D prefill server, as a budget
+                # refusal above.
+                if self._blocked_head_skippable(seq, now):
+                    walked = True
+                    continue
                 break
             chunk = self._preview_prefill_chunk(seq, cached, resume, chunk)
             prefillable = True
