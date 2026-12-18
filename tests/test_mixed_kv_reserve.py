@@ -634,6 +634,7 @@ def test_engine_startup_runs_cache_hook_without_graphs(monkeypatch, eager):
             enforce_eager=eager,
             disagg_is_decode=False,
             weight_sync_runner=True,
+            torch_profiler_dir=None,
         )
 
         def call(name, *args, **kwargs):

@@ -378,8 +378,11 @@ def test_engine_initializes_tracing_before_ready(monkeypatch):
 
     failure_callbacks = []
 
-    def runner_manager(*args, local_proc_num, on_worker_failure, kv_progress_event):
+    def runner_manager(
+        *args, local_proc_num, on_worker_failure, kv_progress_event, torch_profiler
+    ):
         assert kv_progress_event is not None
+        assert torch_profiler is False  # MockConfig: no torch_profiler_dir
         failure_callbacks.append(on_worker_failure)
         return SimpleNamespace(call_func=call)
 
