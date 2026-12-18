@@ -214,10 +214,8 @@ def _keep_atom_full_attn_for_native_qwen4_exp() -> None:
     Native ATOM still owns QSA compute and allocates CUDA-graph buffers in
     ATOMAttnBackendForSgl.out_graph. Skip the upstream swap.
     """
-    try:
-        from sglang.srt.layers.attention.qsa import config as qsa_config
-    except Exception:  # noqa: BLE001 - 0.5.17 has no qsa.config
-        return
+    from sglang.srt.layers.attention.qsa import config as qsa_config
+
     original = getattr(qsa_config, "is_qwen_qsa", None)
     if original is None or getattr(qsa_config, "_atom_keep_full_attn", False):
         return

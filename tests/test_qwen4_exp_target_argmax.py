@@ -310,10 +310,8 @@ def test_private_body_cannot_write_module_globals(tmp_path, monkeypatch, body):
     assert namespace["state"] is state
 
 
-@pytest.mark.parametrize("missing", ["_is_hip", "_patched", "_hooks", "eagle_sample"])
-def test_registration_with_missing_upstream_attributes(
-    external_caller, monkeypatch, missing
-):
+@pytest.mark.parametrize("missing", ["_patched", "_hooks"])
+def test_registration_with_missing_hook_state(external_caller, monkeypatch, missing):
     original, _ = external_caller
 
     def unexpected(*args, **kwargs):
@@ -321,7 +319,7 @@ def test_registration_with_missing_upstream_attributes(
 
     registry = SimpleNamespace(_hooks={}, _patched=set(), register=unexpected)
     eagle_utils = SimpleNamespace(eagle_sample=original, _is_hip=True)
-    delattr(registry if missing in ("_patched", "_hooks") else eagle_utils, missing)
+    delattr(registry, missing)
     monkeypatch.setitem(
         sys.modules,
         "sglang.srt.plugins.hook_registry",
@@ -334,6 +332,27 @@ def test_registration_with_missing_upstream_attributes(
     )
     monkeypatch.setattr(patch, "_registered", False)
     patch.register_qwen4_exp_target_argmax()
+
+
+@pytest.mark.parametrize("missing", ["_is_hip", "eagle_sample"])
+def test_registration_requires_eagle_utils_names(external_caller, monkeypatch, missing):
+    original, _ = external_caller
+    eagle_utils = SimpleNamespace(eagle_sample=original, _is_hip=True)
+    delattr(eagle_utils, missing)
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.plugins.hook_registry",
+        SimpleNamespace(
+            HookRegistry=SimpleNamespace(_hooks={}, _patched=set()),
+            HookType=SimpleNamespace(AROUND=object()),
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.speculative", SimpleNamespace(eagle_utils=eagle_utils)
+    )
+    monkeypatch.setattr(patch, "_registered", False)
+    with pytest.raises(AttributeError):
+        patch.register_qwen4_exp_target_argmax()
 
 
 def test_supported_sglang_eagle_body_matches_pin():

@@ -45,32 +45,24 @@ def minimax_m3_num_idx_heads(config: Any, tp_size: int) -> int:
     """TP-local index heads -- the selector has one row per (index head, token).
 
     M3 ties the index head count to the KV head count, so this is the KV heads
-    this rank holds. An sglang carrying the dp-attention split answers the
-    world size exactly, since attention's differs from the model's there;
-    without that module the caller's is the answer.
+    this rank holds. Attention TP can differ from model TP under dp-attention;
+    ``get_attn_tensor_model_parallel_world_size`` is that count.
 
-    `tp_size` is the caller's rather than a literal 1, because a wrong count
-    here is not an error anywhere downstream: the row bounds come out the wrong
-    length, aiter's predicate declines them, and the Triton selector serves at
-    full correctness -- so nothing would ever report the fast path was lost.
+    `tp_size` is the caller's model TP. The selector uses the attention-group
+    size: a wrong count is not an error anywhere downstream (the row bounds
+    come out the wrong length, aiter's predicate declines them, and the Triton
+    selector serves at full correctness), so the attention-group size is read
+    here rather than trusted from the caller.
     """
     heads = int(getattr(_text_config(config), "num_key_value_heads", 1))
-    try:
-        from sglang.srt.distributed.parallel_state import (
-            get_attn_tensor_model_parallel_world_size as get_attention_tp_size,
-        )
-    except ImportError:  # an sglang without the dp-attention split
-        try:
-            from sglang.srt.layers.dp_attention import get_attention_tp_size
-        except ImportError:
-            pass
-        else:
-            tp_size = get_attention_tp_size()
-    else:
-        # Only the import is guarded. This runs inside a forward, where the
-        # attention group is up -- unlike `_local_kv_heads`, which answers the
-        # same question while the memory pools are still being sized.
-        tp_size = get_attention_tp_size()
+    from sglang.srt.distributed.parallel_state import (
+        get_attn_tensor_model_parallel_world_size,
+    )
+
+    # This runs inside a forward, where the attention group is up -- unlike
+    # `_local_kv_heads`, which answers the same question while the memory
+    # pools are still being sized.
+    tp_size = get_attn_tensor_model_parallel_world_size()
     return max(1, heads // max(1, int(tp_size)))
 
 
@@ -339,17 +331,8 @@ def install_minimax_m3_pool_patch() -> None:
     Also attach ``get_kv_scale_buffer``, which upstream still omits.
     """
 
-    try:
-        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
-        from sglang.srt.mem_cache.memory_pool import MiniMaxSparseKVPool
-    except ImportError:
-        import logging
-
-        logging.getLogger(__name__).warning(
-            "MiniMaxSparseKVPool is unavailable in this SGLang build; "
-            "ATOM MiniMax-M3 SGLang pool shim is not installed"
-        )
-        return
+    from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+    from sglang.srt.mem_cache.memory_pool import MiniMaxSparseKVPool
 
     if not hasattr(MiniMaxSparseKVPool, "get_kv_scale_buffer"):
         MiniMaxSparseKVPool.get_kv_scale_buffer = _minimax_sparse_kv_scale_buffer

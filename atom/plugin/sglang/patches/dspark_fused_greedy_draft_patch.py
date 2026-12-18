@@ -70,9 +70,7 @@ _BLOCK_NEEDLES = (
 
 
 def _upstream_shape_error(sampler_cls, block_fn=None) -> str | None:
-    if "_markov_block" not in vars(sampler_cls) and not hasattr(
-        sampler_cls, "_markov_block"
-    ):
+    if not hasattr(sampler_cls, "_markov_block"):
         return "DsparkDraftSampler defines no _markov_block"
     missing = missing_source_needles(
         sampler_cls.__init__, [f"self.{name} =" for name in _SAMPLER_ATTRS]

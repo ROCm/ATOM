@@ -152,15 +152,10 @@ def _install_piecewise_prefill_resolver(backend_cls, piecewise_backend_cls) -> N
     see the piecewise constructor as well.
     """
 
-    try:
-        from sglang.srt.model_executor.runner_backend import utils as backend_utils
-    except ImportError as exc:
-        logger.info("SGLang piecewise prefill resolver patch skipped: %s", exc)
-        return
-    original_resolve = getattr(backend_utils, "resolve_prefill_backend", None)
-    if original_resolve is None or getattr(
-        original_resolve, "_atom_compile_only", False
-    ):
+    from sglang.srt.model_executor.runner_backend import utils as backend_utils
+
+    original_resolve = backend_utils.resolve_prefill_backend
+    if getattr(original_resolve, "_atom_compile_only", False):
         return
 
     def resolve_prefill_backend(cuda_graph_runner):
@@ -186,22 +181,15 @@ def apply_prefill_compile_only_patch() -> bool:
     if not envs.ATOM_SGLANG_PREFILL_COMPILE_ONLY:
         return False
 
-    try:
-        from sglang.srt.compilation.backend import SGLangBackend
-        from sglang.srt.model_executor.cuda_graph_config import Backend
-        from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
-            PrefillCudaGraphRunner,
-        )
-        from sglang.srt.model_executor.runner.shape_key import ShapeKey
-        from sglang.srt.model_executor.runner_backend.tc_piecewise_cuda_graph_backend import (
-            TcPiecewiseCudaGraphBackend,
-        )
-    except ImportError:
-        logger.exception(
-            "ATOM prefill compile-only mode requires a compatible SGLang "
-            "tc_piecewise backend"
-        )
-        return False
+    from sglang.srt.compilation.backend import SGLangBackend
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+    from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+        PrefillCudaGraphRunner,
+    )
+    from sglang.srt.model_executor.runner.shape_key import ShapeKey
+    from sglang.srt.model_executor.runner_backend.tc_piecewise_cuda_graph_backend import (
+        TcPiecewiseCudaGraphBackend,
+    )
 
     _install_piecewise_prefill_resolver(Backend, TcPiecewiseCudaGraphBackend)
 

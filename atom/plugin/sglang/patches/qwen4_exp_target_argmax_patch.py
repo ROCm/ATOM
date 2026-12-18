@@ -138,18 +138,13 @@ def register_qwen4_exp_target_argmax():
     global _registered
     if _registered:
         return
-    try:
-        from sglang.srt.plugins.hook_registry import HookRegistry, HookType
-        from sglang.srt.speculative import eagle_utils
-    except ImportError:
-        logger.warning(
-            "Qwen4Exp target argmax: SGLang hooks unavailable; using upstream"
-        )
-        return
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+    from sglang.srt.speculative import eagle_utils
+
     _registered = True
-    if not getattr(eagle_utils, "_is_hip", False):
+    if not eagle_utils._is_hip:
         return
-    original = getattr(eagle_utils, "eagle_sample", None)
+    original = eagle_utils.eagle_sample
     patched = getattr(HookRegistry, "_patched", None)
     hooks = getattr(HookRegistry, "_hooks", None)
     if patched is None or hooks is None:

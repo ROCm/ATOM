@@ -11,7 +11,6 @@ kv_b_proj post-load processing.
 
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -70,9 +69,6 @@ from sglang.srt.utils import bind_or_assign, get_bool_env_var
 
 if TYPE_CHECKING:
     from atom.models.deepseek_v2 import DeepseekV2MLAAttention
-
-
-logger = logging.getLogger(__name__)
 
 
 def _get_sglang_token_to_kv_pool_from_backend(caller: str) -> Any:
