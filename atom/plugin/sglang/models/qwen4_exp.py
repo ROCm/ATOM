@@ -404,6 +404,7 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
             if extensions.loaded_extensions():
                 self.model = orig_lm.model
                 self.lm_head = orig_lm.lm_head
+                self.visual = getattr(orig_lm, "visual", None)
         return loaded
 
     @torch.no_grad()

@@ -24,10 +24,6 @@ class _StopAfterExtensions(RuntimeError):
 def clean_extension_state(monkeypatch):
     from atom.plugin import prepare as plugin_prepare
 
-    saved_env = {
-        k: os.environ.get(k)
-        for k in ("ATOM_EXTENSIONS", "TORCHINDUCTOR_CACHE_DIR", "TRITON_CACHE_DIR")
-    }
     monkeypatch.setattr(extensions, "_loaded", {})
     monkeypatch.setattr(extensions, "_factors", {})
     monkeypatch.setattr(extensions, "_keyed", False)
@@ -39,16 +35,8 @@ def clean_extension_state(monkeypatch):
     monkeypatch.setattr(
         plugin_prepare, "_CURRENT_FRAMEWORK", plugin_prepare._CURRENT_FRAMEWORK
     )
-    for k in saved_env:
-        os.environ.pop(k, None)
-    try:
-        yield
-    finally:
-        for k, v in saved_env.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+    for name in ("ATOM_EXTENSIONS", "TORCHINDUCTOR_CACHE_DIR", "TRITON_CACHE_DIR"):
+        monkeypatch.delenv(name, raising=False)
 
 
 def _point(name, fn, version="1.0"):
@@ -182,9 +170,14 @@ def test_vllm_compile_hash_patch_keys_extensions_and_forwards_args(monkeypatch):
     h_ba = cfg.compute_hash()
     assert h_ba != h_ab
 
-    # Version and factor changes each produce distinct hashes.
-    monkeypatch.setattr(extensions, "_loaded", {"a": "2.0"})
+    # Pure version bump (same extension set & order) produces a distinct hash.
+    monkeypatch.setattr(extensions, "_loaded", {})
     monkeypatch.setattr(extensions, "_keyed", False)
+    _installed(
+        monkeypatch, _point("a", lambda: None, version="2.0"), _point("b", lambda: None)
+    )
+    monkeypatch.setenv("ATOM_EXTENSIONS", "a,b")
+    extensions.load_extensions()
     h_ver = cfg.compute_hash()
     monkeypatch.setattr(extensions, "_factors", {"a": "recipe-a"})
     monkeypatch.setattr(extensions, "_keyed", False)
@@ -671,6 +664,52 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
     }
     assert all_names - loaded == {"model.inner.uninit"}
 
+    # 3b. In-place child wrapping (returns same top-level model) also remaps
+    # moved parameters accurately without marking uninitialized ones as loaded.
+    class ProjWrapper(nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.inner = inner
+
+    def inplace_child_wrap(m, c, d, *, metadata_builder=None):
+        m.proj = ProjWrapper(m.proj)
+        return m
+
+    _register_fake_installer(monkeypatch, "FakeVllmInPlaceChild", inplace_child_wrap)
+    inplace_cfg = types.SimpleNamespace(
+        hf_config=types.SimpleNamespace(architectures=["FakeVllmInPlaceChild"]),
+        speculative_config=None,
+    )
+
+    class ChildLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(2, 2, bias=False)
+            self.uninit = nn.Parameter(torch.zeros(2))
+
+        def load_weights(self, weights):
+            del weights
+            return {"model.proj.weight"}
+
+    class OuterChildVLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = ChildLM()
+            self.atom_config = inplace_cfg
+            self._metadata_builder = None
+
+    child_owner = OuterChildVLM()
+    child_owner._load_and_install_model = types.MethodType(
+        mw.ATOMModelBase._load_and_install_model, child_owner
+    )
+    orig_child_lm = child_owner.model
+    loaded_child = mw.ATOMForConditionalGeneration.load_weights(child_owner, [])
+    assert child_owner.model is orig_child_lm
+    assert loaded_child == {"model.proj.inner.weight"}
+    assert {n for n, _ in child_owner.named_parameters()} - loaded_child == {
+        "model.uninit"
+    }
+
     # 4. V4.1 proxy reads through single handle `proxy.atom_v41_owner.model` so
     # proxy staging and forward always see the installed replacement model.
     proxy = types.SimpleNamespace(atom_v41_owner=vlm_owner)
@@ -762,7 +801,17 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
         "SGLangPluginUBatchWrapper",
         lambda m: (tbo_rebuilt.append(m), types.SimpleNamespace(model=m))[1],
     )
+    rebuilt_processors = []
+    monkeypatch.setattr(
+        base_mod,
+        "LogitsProcessor",
+        lambda config, skip_all_gather=False: (
+            rebuilt_processors.append(skip_all_gather),
+            types.SimpleNamespace(skip_all_gather=skip_all_gather),
+        )[1],
+    )
     base_owner = types.SimpleNamespace(
+        config=types.SimpleNamespace(),
         model=orig_base,
         logits_head=orig_base.lm_head,
         logits_processor=types.SimpleNamespace(skip_all_gather=True),
@@ -771,8 +820,11 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
         model_arch="FakeSglArch",
         _is_mtp_draft=False,
     )
-    base_owner._bind_logits_head = types.MethodType(
-        base_mod._AtomCausalLMBaseForSglang._bind_logits_head, base_owner
+    base_owner._resolve_logits_head = types.MethodType(
+        base_mod._AtomCausalLMBaseForSglang._resolve_logits_head, base_owner
+    )
+    base_owner._rebind_logits_head = types.MethodType(
+        base_mod._AtomCausalLMBaseForSglang._rebind_logits_head, base_owner
     )
     loaded = base_mod._AtomCausalLMBaseForSglang.load_weights(base_owner, [])
     assert loaded == {"loaded.weight"}
@@ -780,6 +832,7 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
     assert base_owner.model("tok") == ("installed_lm_called", ("tok",))
     assert base_owner.logits_head is base_owner.model.lm_head
     assert base_owner.logits_processor.skip_all_gather is False
+    assert rebuilt_processors == [False]
     assert base_owner.atom_tbo_wrapper.model is base_owner.model
     assert tbo_rebuilt == [base_owner.model]
     assert sglang_seen == [True]
@@ -992,6 +1045,7 @@ def test_rtpllm_target_wrapper_installs_before_weight_injection_and_refuses_repl
     fake_atom_model = types.SimpleNamespace(atom_config=rtp_cfg, installed=False)
 
     saved_modules = set(sys.modules)
+    prev_device = torch.get_default_device()
     try:
         with atom_under_stubs() as load_mod:
             glm5_mod = load_mod("atom.plugin.rtpllm.models.glm5")
@@ -1048,7 +1102,9 @@ def test_rtpllm_target_wrapper_installs_before_weight_injection_and_refuses_repl
             with pytest.raises(RuntimeError, match="cannot replace its model instance"):
                 glm5_cls._create_python_model(owner)
     finally:
-        torch.set_default_device(None)
+        torch.set_default_device(
+            None if prev_device == torch.device("cpu") else prev_device
+        )
         for name in list(sys.modules):
             if name not in saved_modules and name.startswith("atom.mono"):
                 sys.modules.pop(name, None)

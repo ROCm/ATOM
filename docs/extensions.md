@@ -75,7 +75,8 @@ be traced) and the *factors* they supplied via `set_compile_cache_factor`:
   only when non-empty, so a run without extensions keeps its hash.
 - **vLLM plugin mode**: when at least one extension loads, `atom/plugin/vllm/register.py`
   wraps `VllmConfig.compute_hash` to fold `("extensions", compile_cache_key())` into its
-  10-character digest (flag-off leaves `VllmConfig` untouched).
+  10-character digest (flag-off leaves `VllmConfig` untouched; an explicitly supplied
+  `compilation_config.cache_dir` bypasses vLLM's own `compute_hash()`).
 - **SGLang plugin mode**: when at least one extension loads,
   `atom/plugin/sglang/register.py` both scopes `TORCHINDUCTOR_CACHE_DIR` with a
   deterministic `ext_<10-hex>` subdirectory and wraps `InductorAdaptor.compute_hash` to

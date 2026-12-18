@@ -133,8 +133,16 @@ class _AtomCausalLMBaseForSglang(nn.Module):
         if hasattr(self.model, "end_layer"):
             self.end_layer = self.model.end_layer
 
-        self.logits_processor = LogitsProcessor(config, skip_all_gather=False)
-        self._bind_logits_head(self.model)
+        self.logits_head, handles_all_gather = self._resolve_logits_head(self.model)
+        # Under SGLang dp-attention, ATOM runtime interprets non-MoE modules
+        # like lm_head with tp=1 semantics, so plugin logits must not perform
+        # an extra TP all-gather after local lm_head matmul.
+        self.logits_processor = LogitsProcessor(
+            config,
+            skip_all_gather=bool(
+                self.atom_config.enable_dp_attention or handles_all_gather
+            ),
+        )
         self.load_lm_head_from_target = getattr(
             self.model, "load_lm_head_from_target", False
         )
@@ -167,29 +175,27 @@ class _AtomCausalLMBaseForSglang(nn.Module):
                     self.model_arch,
                 )
 
-    def _bind_logits_head(self, model: nn.Module) -> None:
+    def _resolve_logits_head(self, model: nn.Module) -> tuple[Any, bool]:
         if self.model_arch == "LlamaForCausalLMEagle3" and hasattr(
             model, "compute_logits"
         ):
-            self.logits_head = _ComputeLogitsHeadAdapter(model)
-            handles_all_gather = True
-        elif hasattr(model, "lm_head"):
-            self.logits_head = model.lm_head
-            handles_all_gather = False
-        elif hasattr(model, "compute_logits"):
-            self.logits_head = _ComputeLogitsHeadAdapter(model)
-            handles_all_gather = True
-        else:
-            raise AttributeError(
-                f"ATOM model {type(model).__name__} must define lm_head "
-                "or compute_logits for SGLang logits processing"
-            )
-        # Under SGLang dp-attention, ATOM runtime interprets non-MoE modules
-        # like lm_head with tp=1 semantics, so plugin logits must not perform
-        # an extra TP all-gather after local lm_head matmul.
-        self.logits_processor.skip_all_gather = bool(
-            self.atom_config.enable_dp_attention or handles_all_gather
+            return _ComputeLogitsHeadAdapter(model), True
+        if hasattr(model, "lm_head"):
+            return model.lm_head, False
+        if hasattr(model, "compute_logits"):
+            return _ComputeLogitsHeadAdapter(model), True
+        raise AttributeError(
+            f"ATOM model {type(model).__name__} must define lm_head "
+            "or compute_logits for SGLang logits processing"
         )
+
+    def _rebind_logits_head(self, model: nn.Module) -> None:
+        self.logits_head, handles_all_gather = self._resolve_logits_head(model)
+        new_skip = bool(self.atom_config.enable_dp_attention or handles_all_gather)
+        if self.logits_processor.skip_all_gather != new_skip:
+            self.logits_processor = LogitsProcessor(
+                self.config, skip_all_gather=new_skip
+            )
 
     def _log_tbo_fallback_once(self, reason: str) -> None:
         if reason in self._tbo_fallback_reasons_logged:
@@ -577,7 +583,7 @@ class _AtomCausalLMBaseForSglang(nn.Module):
                     self.model = installed
                     if self.atom_tbo_wrapper is not None:
                         self.atom_tbo_wrapper = SGLangPluginUBatchWrapper(installed)
-                self._bind_logits_head(self.model)
+                self._rebind_logits_head(self.model)
         return loaded
 
 

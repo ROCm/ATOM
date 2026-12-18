@@ -713,8 +713,8 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             )
             # The metadata builder reaches the model only through the proxy,
             # and has to bind before the first forward under Model Runner V2.
-            proxy._atom_v4_bind = functools.partial(
-                bind_deepseek_v4_proxy_cache_views,
+            # Read `self.model` dynamically so post-load model replacement stays consistent.
+            proxy._atom_v4_bind = lambda: bind_deepseek_v4_proxy_cache_views(
                 self.model,
                 vllm_config,
                 self._deepseek_v4_proxy_layer_name,
@@ -1064,7 +1064,7 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         self.supports_eagle3 = True
         self.has_own_lm_head = False
         self.has_own_embed_tokens = False
-        self.set_aux_hidden_state_layers = model.set_aux_hidden_state_layers
+        self.set_aux_hidden_state_layers = self._set_aux_hidden_state_layers
         self.get_eagle3_default_aux_hidden_state_layers = (
             self._resolve_eagle3_aux_hidden_state_layers
         )
@@ -1075,6 +1075,9 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             from atom.plugin.vllm.v41_speculative import attach_v41_target_lm_head
 
             attach_v41_target_lm_head(self, model)
+
+    def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.model.set_aux_hidden_state_layers(layers)
 
     def _resolve_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
         # Following ATOM server mode, perfer the draft's configured IDs that
@@ -1294,17 +1297,18 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         if is_draft or resolve_extension_model_installer(self.atom_config) is None:
             return loaded
         # Snapshot AFTER load_fn() so parameters rebound during loading (e.g.
-        # online quantization replacing weights/scales) are tracked accurately.
-        orig_param_ids = _snapshot_param_ids(orig_model, prefix="model.")
+        # online quantization replacing weights/scales) are tracked accurately,
+        # holding strong parameter references so object identities stay unique.
+        orig_params = _snapshot_params(orig_model, prefix="model.")
         installed_model = install_extension_model(
             orig_model,
             self.atom_config,
             metadata_builder=self._metadata_builder,
         )
+        loaded = _remap_loaded_weight_names(
+            loaded, orig_params, installed_model, prefix="model."
+        )
         if installed_model is not orig_model:
-            loaded = _remap_loaded_weight_names(
-                loaded, orig_param_ids, installed_model, prefix="model."
-            )
             self.model = installed_model
         return loaded
 
@@ -1410,31 +1414,34 @@ class ATOMForCausalLM(ATOMModelBase, VllmModelForTextGeneration): ...
 class ATOMMoEForCausalLM(ATOMModelBase, VllmModelForTextGeneration): ...
 
 
-def _snapshot_param_ids(model: object, *, prefix: str = "model.") -> dict[str, int]:
-    """Snapshot ``prefixed_name -> id(param)`` before an extension installer runs,
-    so parameter movement into a replacement hierarchy preserves exact loaded tracking.
+def _snapshot_params(
+    model: object, *, prefix: str = "model."
+) -> dict[str, nn.Parameter]:
+    """Snapshot ``prefixed_name -> param`` before an extension installer runs,
+    retaining strong parameter references so object identity remains unique if
+    an installer replaces or wraps submodules.
     """
     if not isinstance(model, nn.Module):
         return {}
-    return {f"{prefix}{name}": id(param) for name, param in model.named_parameters()}
+    return {f"{prefix}{name}": param for name, param in model.named_parameters()}
 
 
 def _remap_loaded_weight_names(
     loaded_weights: set[str],
-    orig_param_ids: dict[str, int],
+    orig_params: dict[str, nn.Parameter],
     installed_model: object,
     *,
     prefix: str = "model.",
 ) -> set[str]:
-    """Translate ``loaded_weights`` names by parameter identity when an extension
-    installer wraps/replaces ``self.model`` with a different ``nn.Module`` hierarchy,
-    so vLLM's strict post-load parameter check tracks the exact loaded tensors."""
-    if not orig_param_ids or not isinstance(installed_model, nn.Module):
+    """Translate ``loaded_weights`` names by parameter identity after an
+    extension installer runs (whether top-level replacement or in-place child
+    wrapping), so vLLM's strict post-load check tracks exact loaded tensors."""
+    if not orig_params or not isinstance(installed_model, nn.Module):
         return loaded_weights
     loaded_param_ids = {
-        pid for name, pid in orig_param_ids.items() if name in loaded_weights
+        id(param) for name, param in orig_params.items() if name in loaded_weights
     }
-    remapped = {name for name in loaded_weights if name not in orig_param_ids}
+    remapped = {name for name in loaded_weights if name not in orig_params}
     for name, param in installed_model.named_parameters():
         if id(param) in loaded_param_ids:
             remapped.add(f"{prefix}{name}")
