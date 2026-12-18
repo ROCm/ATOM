@@ -915,6 +915,44 @@ def test_the_entry_hands_the_layers_activation_to_its_implementation(
         )
 
 
+def test_the_entry_hands_its_rows_to_megamoev2(atom_modules, monkeypatch):
+    flydsl = importlib.import_module("atom.model_ops.fused_moe.flydsl_mega_experts")
+    route, seen = object(), {}
+    monkeypatch.setattr(flydsl, "mega_route", lambda *_a, **_k: route)
+
+    def run(layer, hidden_states, topk_weights, topk_ids, *, route):
+        seen.update(
+            layer=layer,
+            hidden_states=hidden_states,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            route=route,
+        )
+        return "out"
+
+    monkeypatch.setattr(flydsl, "run_mega_moe", run)
+    layer = SimpleNamespace(_mega_w1=torch.empty(4, 1), local_num_experts=4)
+    backend = flydsl.MegaFusedExperts(layer, model_dim=16, inter_dim=8, mtpr=256)
+    hidden_states = torch.zeros(2, 16, dtype=torch.bfloat16)
+    topk_weights = torch.ones(2, 4)
+    topk_ids = torch.zeros(2, 4, dtype=torch.int32)
+    out = backend(
+        hidden_states=hidden_states,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        global_num_experts=128,
+    )
+    assert out == "out"
+    expected = {
+        "layer": layer,
+        "hidden_states": hidden_states,
+        "topk_weights": topk_weights,
+        "topk_ids": topk_ids,
+        "route": route,
+    }
+    assert all(seen[name] is value for name, value in expected.items())
+
+
 def test_local_rows_past_the_group_rows_are_refused(internode, monkeypatch):
     backend = _backend(internode)
     monkeypatch.setattr(internode.module, "_group_num_tokens", lambda _fc=None: 2)
