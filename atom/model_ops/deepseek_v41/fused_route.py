@@ -413,10 +413,6 @@ class PlacedTopk:
 
         layout = layer.expert_layout
         checks = (
-            # EPLB may place the layer (FusedMoE's `eplb_may_place`: EPLB on
-            # with EP, and the layer built with EPLB or a drafter's under
-            # include_draft_layers): elsewhere `eplb_route_tables` is None.
-            ("EPLB may place", lambda: bool(layer.eplb_may_place)),
             # `Mxfp4MoEMethod.place_experts`: the EPLB map and record, then
             # `to_dispatch_space`, the identity without a dispatch remap.
             ("mxfp4 method", lambda: isinstance(layer.quant_method, Mxfp4MoEMethod)),
@@ -522,6 +518,25 @@ class PlacedTopk:
             return None
         topk_gating_placed(*args, **kwargs)
         return weights, ids
+
+
+def eplb_may_place(layer, enable_eplb: bool, draft: bool = False) -> bool:
+    """Whether EPLB can place `layer`, decided when the model is built: EPLB on
+    with EP, and a target layer built with EPLB (`enable_eplb`; V4.1's
+    unplaced decoder layers are not), or a drafter's layer where
+    include_draft_layers places the drafter (`EPLBManager._draft_placement`;
+    built without redundant slots, `draft_eplb_slots`, so `enable_eplb` does
+    not say it). Elsewhere `eplb_route_tables` is always None, so a route
+    that only runs on placed layers (`PlacedTopk`) is not installed."""
+    from atom.config import get_current_atom_config
+
+    config = get_current_atom_config()
+    if not (layer.use_ep and getattr(config, "eplb_enable", False)):
+        return False
+    if draft:
+        eplb_config = getattr(config, "eplb_config", None)
+        return bool(getattr(eplb_config, "include_draft_layers", False))
+    return bool(enable_eplb)
 
 
 def first_route(*routes):

@@ -96,7 +96,6 @@ def _routing(moe, **overrides):
         "top_k": 6,
         "num_fused_shared_experts": 0,
         "layer_id": 5,
-        "eplb_may_place": True,
     }
     fields.update(overrides)
     return fields
@@ -152,7 +151,6 @@ def test_the_draft_shape_is_taken(fr_modules, fake_aiter):
         ({"balance_router_logits": object()}, "no balance logits"),
         ({"apply_router_weight_on_input": True}, "no router weight on input"),
         ({"quant_method": object()}, "mxfp4 method"),
-        ({"eplb_may_place": False}, "EPLB may place"),
     ],
 )
 def test_refuses(fr_modules, fake_aiter, overrides, reason):
@@ -390,10 +388,18 @@ def _experts(fr_modules, monkeypatch, num_redundant):
     return layer, method
 
 
-def _v41_moe(fr_modules, monkeypatch, experts):
+def _v41_moe(fr_modules, monkeypatch, experts, may_place=True, **kwargs):
     """`atom.models.deepseek_v41.moe.MoE`'s own constructor, over a V4 one
-    that only builds the fields it reads (the gate's bias, the experts)."""
+    that only builds the fields it reads (the gate's bias, the experts);
+    `may_place` is what `eplb_may_place` answers (recorded in `eplb_asked`)."""
     v41 = fr_modules.v41
+    asked = []
+
+    def may(layer, enable_eplb, draft=False):
+        asked.append((layer, enable_eplb, draft))
+        return may_place
+
+    monkeypatch.setattr(v41, "eplb_may_place", may)
 
     def v4_init(self, layer_id, args, prefix="", alt_stream=None, *, enable_eplb=True):
         torch.nn.Module.__init__(self)
@@ -421,7 +427,9 @@ def _v41_moe(fr_modules, monkeypatch, experts):
         "get_forward_context",
         lambda: SimpleNamespace(attn_metadata=SimpleNamespace(image_mask=None)),
     )
-    return v41.MoE(SimpleNamespace(fp4ptpc=False), 3, quant_config=None)
+    moe = v41.MoE(SimpleNamespace(fp4ptpc=False), 3, quant_config=None, **kwargs)
+    moe.eplb_asked = asked
+    return moe
 
 
 @pytest.mark.parametrize(
@@ -493,8 +501,10 @@ def test_v41_moe_without_eplb_gets_no_placed_topk(
     monkeypatch.setattr(module, "_HAS_TRITON", True)
     monkeypatch.setattr(module, "_is_gfx9", lambda: True)
     experts, method = _experts(fr_modules, monkeypatch, num_redundant)
-    experts.eplb_may_place = False
-    _v41_moe(fr_modules, monkeypatch, experts)
+    v41_moe = _v41_moe(
+        fr_modules, monkeypatch, experts, may_place=False, enable_eplb=False
+    )
+    assert v41_moe.eplb_asked == [(experts, False, False)]
     if num_redundant:
         assert experts.fused_route is None
     else:
@@ -504,3 +514,56 @@ def test_v41_moe_without_eplb_gets_no_placed_topk(
 
     assert fake_aiter.asked == [] and fake_aiter.calls == []
     method.select_experts.assert_called_once()
+
+
+@pytest.mark.parametrize("draft", [False, True], ids=["target", "draft"])
+def test_v41_moe_asks_eplb_may_place_with_its_build(
+    fr_modules, fake_aiter, monkeypatch, draft
+):
+    """The V4.1 MoE asks once, at build, with its `enable_eplb` and whether
+    it is a drafter's layer."""
+    experts, _ = _experts(fr_modules, monkeypatch, 8)
+    v41_moe = _v41_moe(
+        fr_modules, monkeypatch, experts, enable_eplb=not draft, eplb_draft=draft
+    )
+    assert v41_moe.eplb_asked == [(experts, not draft, draft)]
+    assert isinstance(experts.fused_route, fr_modules.module.PlacedTopk)
+
+
+@pytest.mark.parametrize(
+    "use_ep, eplb_enable, enable_eplb, draft, include_draft, may_place",
+    [
+        (True, False, True, False, False, False),
+        (False, True, True, False, False, False),
+        (True, True, True, False, False, True),
+        # An unplaced target decoder layer, with or without draft placement.
+        (True, True, False, False, False, False),
+        (True, True, False, False, True, False),
+        # A drafter's layer (built without redundant slots): placed only
+        # under include_draft_layers.
+        (True, True, False, True, True, True),
+        (True, True, False, True, False, False),
+        (True, True, True, True, False, False),
+        (True, False, False, True, True, False),
+    ],
+)
+def test_eplb_may_place(
+    fr_modules,
+    monkeypatch,
+    use_ep,
+    eplb_enable,
+    enable_eplb,
+    draft,
+    include_draft,
+    may_place,
+):
+    config = SimpleNamespace(
+        eplb_enable=eplb_enable,
+        eplb_config=SimpleNamespace(include_draft_layers=include_draft),
+    )
+    monkeypatch.setattr(
+        sys.modules["atom.config"], "get_current_atom_config", lambda: config
+    )
+    layer = SimpleNamespace(use_ep=use_ep)
+    got = fr_modules.module.eplb_may_place(layer, enable_eplb, draft)
+    assert got is may_place

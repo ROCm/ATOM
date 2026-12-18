@@ -35,6 +35,7 @@ from aiter.jit.utils.torch_guard import torch_compile_guard
 from atom.model_ops.deepseek_v41.fused_route import (
     FusedRoute,
     PlacedTopk,
+    eplb_may_place,
     first_route,
 )
 from atom.model_ops.deepseek_v41.router import (
@@ -74,6 +75,7 @@ class MoE(V4MoE):
         quant_config,
         alt_stream: torch.cuda.Stream | None = None,
         enable_eplb: bool = True,
+        eplb_draft: bool = False,
     ):
         args = DeepseekV4Args.from_hf_config(config)
         args.quant_config = quant_config
@@ -101,9 +103,14 @@ class MoE(V4MoE):
             self.gate.e_score_correction_bias,
             self.routed_scaling_factor,
         )
+        # `eplb_draft`: a drafter's layer (`DraftBlock`).
+        placed = (
+            PlacedTopk.for_layer(*route, applies=_text_only_step)
+            if eplb_may_place(self.experts, enable_eplb, eplb_draft)
+            else None
+        )
         self.experts.fused_route = first_route(
-            FusedRoute.for_layer(*route, applies=_text_only_step),
-            PlacedTopk.for_layer(*route, applies=_text_only_step),
+            FusedRoute.for_layer(*route, applies=_text_only_step), placed
         )
 
     def _topk(self, hidden_states, gating_output, topk, renormalize):
