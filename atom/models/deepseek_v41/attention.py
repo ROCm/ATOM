@@ -4,11 +4,11 @@
 """CSA2 model projections; cache storage and sparse kernels have separate owners."""
 
 import logging
+from functools import cache
 
 import torch
 from aiter import QuantType
 from aiter.dist.parallel_state import get_tp_group
-from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.batched_gemm_op_a8w8 import batched_gemm_a8w8_mxscale_bpreshuffle
 
 try:
@@ -72,6 +72,20 @@ from .config import AttentionMode
 from .layers import converted_linear_config, native_quant_config
 
 logger = logging.getLogger("atom")
+
+
+@cache
+def _decode_query_window_backend():
+    """Load the optional FlyDSL operator once after the hardware gate."""
+    try:
+        from atom.model_ops.deepseek_v41.decode_query_window import decode_query_window
+    except ImportError as exc:
+        module = exc.name or ""
+        if module != "flydsl" and not module.startswith(("flydsl.", "aiter.")):
+            raise
+        logger.warning("DeepSeek-V4.1 decode query/window fusion is disabled: %s", exc)
+        return None
+    return decode_query_window
 
 
 def _live_step():
@@ -556,21 +570,14 @@ class Attention(nn.Module):
             and self.head_dim == 512
             and config.q_lora_rank == 1280
             and self.wq_b.quant_type.value == QuantType.per_Token.value
-            and get_gfx_runtime() == "gfx942"
+            and torch.cuda.is_available()
         ):
             return None
         device = torch.cuda.get_device_properties(torch.cuda.current_device())
-        if device.multi_processor_count != 80:
+        arch = getattr(device, "gcnArchName", "").split(":", 1)[0]
+        if arch != "gfx942" or device.multi_processor_count != 80:
             return None
-        try:
-            from atom.model_ops.deepseek_v41.decode_query_window import (
-                decode_query_window,
-            )
-        except ImportError:
-            # The regular path supports installations without FlyDSL or
-            # without AITER's stream helper.
-            return None
-        return decode_query_window
+        return _decode_query_window_backend()
 
     def _try_decode_query_window(
         self, q, kv, cache, step, rope
