@@ -214,10 +214,8 @@ def _keep_atom_full_attn_for_native_qwen4_exp() -> None:
     Native ATOM still owns QSA compute and allocates CUDA-graph buffers in
     ATOMAttnBackendForSgl.out_graph. Skip the upstream swap.
     """
-    try:
-        from sglang.srt.layers.attention.qsa import config as qsa_config
-    except Exception:  # noqa: BLE001 - 0.5.17 has no qsa.config
-        return
+    from sglang.srt.layers.attention.qsa import config as qsa_config
+
     original = getattr(qsa_config, "is_qwen_qsa", None)
     if original is None or getattr(qsa_config, "_atom_keep_full_attn", False):
         return
@@ -284,9 +282,9 @@ def register_plugin() -> None:
     # 0.5.20 recognizes Flash. This call only installs MTP draft-arch and
     # HC hidden-width adapters that upstream still does not provide.
     apply_qwen4_exp_recognition_patch()
-    # HIP topk=1 Triton tree/verify and the gfx950 BF16 hipBLASLt bypass.
-    # Plugin-only; keeps Ling's Flash MTP adapter off atom/model_ops and
-    # eagle3_llama.
+    # gfx950 BF16 hipBLASLt bypass only (the HIP topk=1 tree/verify divert
+    # is gone on 0.5.23). Plugin-only; keeps Ling's Flash MTP adapter off
+    # atom/model_ops and eagle3_llama.
     apply_qwen4_exp_rocm_patch()
     from atom.plugin.sglang.patches.qwen4_exp_target_argmax_patch import (
         register_qwen4_exp_target_argmax,
