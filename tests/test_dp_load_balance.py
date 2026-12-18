@@ -1667,6 +1667,41 @@ def test_a_rebuild_is_credited_only_past_the_ranks_own_hbm_hit(held, credit):
     assert router.place(_chain_seq(9, 8448), 1, 2).credit == credit
 
 
+def test_a_moved_request_goes_to_the_idle_rank_credited_the_most():
+    """Rebuilt state, checkpointing off: idle rank 1 holds the whole prefix
+    and resumes nothing, cold rank 2 loads 8192 and rebuilds past it."""
+    mgr = _make_spread_mgr(n_ranks=3, tier=_store_tier())
+    mgr._record_ready_payload({"prefix_resume": _resume(0, tail=128)})
+    # The last rank to prefill the prefix (rank 0) owns it.
+    for seq_id, rank in ((1, 1), (2, 0)):
+        seq = _chain_seq(seq_id, 8192)
+        placed = mgr._prefix_router.place(seq, rank, 3)
+        mgr._charge_seq_load_locked(seq, rank, credit=placed.credit)
+        mgr._mark_seq_prefill_complete(seq_id)
+    mgr._rank_tokens = [100_000, 0, 0]
+    seq = _chain_seq(3, 8448)
+    assert _route(mgr, [seq]) == [2]
+    assert mgr._seq_load[seq.id][2] == 256
+
+
+def test_a_replayed_load_on_a_rank_holding_part_of_the_prefix_starts_at_its_hit():
+    """Off the chunk grid, on a tier that keeps the HBM hit (LMCache MP): the
+    load runs from the 4224-token hit's next chunk, 4352, to 8192 (3840), and
+    the prefill starts the replay below its end, 8192 - 128."""
+    from atom.kv_transfer.offload.tier import OffloadTierProfile
+
+    tier = OffloadTierProfile(True, 512, load_chunk_tokens=256).with_prefix_resume(
+        _resume(0, needs=False, replay=128)
+    )
+    router = _make_spread_mgr(n_ranks=2, tier=tier)._prefix_router
+    for seq_id, rank, tokens in ((1, 0, 8192), (2, 1, 4224)):
+        seq = _chain_seq(seq_id, tokens)
+        router.charge(seq.id, router.place(seq, rank, 2).credit)
+        router.prefill_complete(seq.id)
+    route = router.place(_chain_seq(3, 8448), 1, 2)
+    assert (route.credit, route.moved_tokens) == (8064, 3840)
+
+
 def test_ranks_reporting_different_prefix_resumes_refuse_to_start():
     mgr = _make_spread_mgr(n_ranks=2, tier=_store_tier())
     mgr._record_ready_payload({"prefix_resume": _resume(8192)})
