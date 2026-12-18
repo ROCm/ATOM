@@ -2347,6 +2347,14 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     def keeps_request_state(self) -> bool:
         return self.kv_format is not None
 
+    def _kv_format_ready(self) -> bool:
+        """The KV format stages a decode only once the pool built its cache.
+        A dummy decode before KV sizing (the DP decode warmup) has no cache
+        and no layer bound to the format, so its attention is the dummy one
+        and reads no tail row or CSR. After sizing, a dummy decode stages the
+        scratch tail row like a live one: a replayed graph reads it."""
+        return self.kv_format is not None and self.kv_format.cache is not None
+
     def release_requests(self, request_ids) -> None:
         if self.kv_format is not None:
             self.kv_format.release_requests(request_ids)
@@ -3855,7 +3863,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             counts["index_mtp_row_ends"] = running_tokens
         if self.dcp_world_size > 1:
             counts["g_kv_indptr"] = running_bs + 1
-        if self.kv_format is not None:
+        if self._kv_format_ready():
             reqs = () if batch.is_dummy_run else batch.req_ids[:scheduled_bs]
             var["nvfp4_tail_slots"].np[:running_bs] = self.kv_format.decode_rows(
                 reqs, running_bs
@@ -3876,7 +3884,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             **ctx,
         )
         attn_metadata.dtype_q = self.dtype_q
-        if self.kv_format is not None:
+        if self._kv_format_ready():
             self.kv_format.stage_decode(
                 attn_metadata, var["nvfp4_tail_slots"].gpu[:running_bs]
             )
@@ -3931,7 +3939,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             self.block_ratio,
             attn_metadata.max_seqlen_k,
         )
-        if self.kv_format is not None:
+        if self._kv_format_ready():
             self.kv_format.finish_decode(attn_metadata, running_bs)
 
         is_sparse_mtp = self.is_sparse and max_seqlen_q > 1

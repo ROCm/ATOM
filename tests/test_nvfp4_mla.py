@@ -487,7 +487,10 @@ def test_stage_prefill_plans_the_step_through_the_format(monkeypatch):
     assert seen == [(metadata, [7, 8], [0, 0], [3, 5], [[1], [2]])]
 
 
-def test_finish_decode_builds_the_step_csr_through_the_format(monkeypatch):
+@pytest.mark.parametrize("built", [True, False])
+def test_finish_decode_builds_the_step_csr_through_the_format(monkeypatch, built):
+    """Once the pool built the cache; before it (the DP decode warmup) the
+    decode goes on to its MLA plan without the format."""
     builder = _builder()
     monkeypatch.setattr(
         _parent_method("finish_decode"), "finish_decode", lambda self, *args: None
@@ -495,18 +498,25 @@ def test_finish_decode_builds_the_step_csr_through_the_format(monkeypatch):
     monkeypatch.setattr(aiter_mla, "kv_indices_generate_triton", lambda *args: None)
     builder._attach_selection = lambda attn_metadata: None
     builder.block_ratio = 1
+    builder.is_sparse, builder.dcp_world_size = False, 1
 
     def finish(attn_metadata, running_bs):
-        raise _Reached(running_bs)
+        raise _Reached("format", running_bs)
 
-    builder.kv_format = SimpleNamespace(finish_decode=finish)
+    def plan(*args, **kwargs):
+        raise _Reached("plan")
+
+    builder.set_mla_persistent_worker_buffers = plan
+    builder.kv_format = SimpleNamespace(
+        finish_decode=finish, cache=object() if built else None
+    )
     metadata = SimpleNamespace(
         block_tables=None, kv_indices=None, kv_indptr=None, max_seqlen_k=1
     )
     batch = SimpleNamespace(total_seqs_num_decode=2, total_tokens_num_decode=2)
     with pytest.raises(_Reached) as reached:
         builder.finish_decode(batch, metadata, 4, 4, 1)
-    assert reached.value.args == (4,)
+    assert reached.value.args == (("format", 4) if built else ("plan",))
 
 
 def test_a_neox_rope_decode_hands_the_rotated_copies_to_the_prep(monkeypatch):
@@ -636,9 +646,9 @@ def _staging_builder(bs=4):
     return builder, var, builder.kv_format
 
 
-@pytest.mark.parametrize("dummy", [False, True])
-def test_a_decode_stages_each_rows_tail_row_with_the_decode_metadata(dummy):
-    builder, var, fmt = _staging_builder()
+def _stage_decode(builder, var, dummy):
+    """Three decoding requests padded to four rows; returns the metadata and
+    the per-buffer counts the step published."""
     var["cu_seqlens_q"].np[:] = [0, 1, 2, 3, 3]
     lens = np.array([17, 20, 23], dtype=np.int32)
     batch = SimpleNamespace(
@@ -659,12 +669,40 @@ def test_a_decode_stages_each_rows_tail_row_with_the_decode_metadata(dummy):
         set_count=lambda *a: None,
         after_publish=lambda callback: None,
     )
-    builder.stage_decode(batch, 4, 4, 1, group)
+    metadata, _ = builder.stage_decode(batch, 4, 4, 1, group)
+    return metadata, counts
+
+
+@pytest.mark.parametrize("dummy", [False, True])
+def test_a_decode_stages_each_rows_tail_row_with_the_decode_metadata(dummy):
+    builder, var, fmt = _staging_builder()
+    _, counts = _stage_decode(builder, var, dummy)
     rows = [fmt.PAD] * 4 if dummy else [40, 41, 42, fmt.PAD]
     assert var["nvfp4_tail_slots"].np.tolist() == rows
     assert counts["nvfp4_tail_slots"] == 4
     [(name, tail)] = fmt.calls
     assert name == "stage_decode"
+    assert tail.data_ptr() == var["nvfp4_tail_slots"].gpu.data_ptr()
+
+
+@pytest.mark.parametrize("built", [False, True])
+def test_a_dummy_decode_stages_tail_rows_once_the_pool_built_the_cache(built):
+    """The DP decode warmup runs a dummy decode before KV sizing, when the
+    format has no cache and no layer is bound to it: nothing is staged, and
+    the attention is the dummy one. After sizing, the same dummy decode (an
+    idle DP rank) stages the scratch row for every row."""
+    builder, var, _ = _staging_builder()
+    kv_format = builder.kv_format = Nvfp4MlaFormat(4, 2, 576, 5, "cpu")
+    if built:
+        kv_format.build_cache(2, 8, 576, None, None, "cpu")
+    metadata, counts = _stage_decode(builder, var, dummy=True)
+    if not built:
+        assert "nvfp4_tail_slots" not in counts
+        assert metadata.kv_format_step is None
+        return
+    assert var["nvfp4_tail_slots"].np.tolist() == [kv_format.cache.pad_row] * 4
+    assert counts["nvfp4_tail_slots"] == 4
+    tail = metadata.kv_format_step.tail_rows
     assert tail.data_ptr() == var["nvfp4_tail_slots"].gpu.data_ptr()
 
 
