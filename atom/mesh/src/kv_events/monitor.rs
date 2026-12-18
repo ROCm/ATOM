@@ -362,6 +362,11 @@ impl PrefixMatchProvider for KvEventMonitor {
     }
 }
 
+/// A followed rank of a share group, as a walk of the groups keeps it: its worker, its
+/// group, the holder of its lane, whether the other ranks of the group copy from it, and
+/// whether it copies in.
+type SharedRank = (String, Arc<ShareGroup>, Arc<Holder>, bool, bool);
+
 impl KvEventMonitor {
     /// The tokens of `tokens` each worker's device cache will hold, in the order of
     /// `workers`, when it holds what `device` says: that, or more where its engine copies
@@ -383,7 +388,7 @@ impl KvEventMonitor {
         // Each rank's holder is kept until the walk is done: the lane of a rank detached
         // meanwhile stays its own, and its id cannot go to a rank of another group while
         // the walk reads it.
-        let ranks: Vec<(String, Arc<ShareGroup>, Arc<Holder>, bool, bool)> = (self.subscriptions)
+        let ranks: Vec<SharedRank> = (self.subscriptions)
             .iter()
             .filter_map(|s| {
                 let (share, holder, donates) = s.shared()?;
