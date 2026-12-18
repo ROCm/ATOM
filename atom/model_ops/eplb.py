@@ -3619,9 +3619,6 @@ class EplbRouteTables:
     # set_recording`): part of the record, set whenever `load` is (the
     # monitor allocates both at once), None only with it.
     record_on: torch.Tensor | None
-    # The monitor's `recording` when the tables were read (host side, for a
-    # caller's choice of kernel; the kernels themselves read `record_on`).
-    recording: bool = True
 
 
 def eplb_places(layer: Any) -> bool:
@@ -3629,6 +3626,27 @@ def eplb_places(layer: Any) -> bool:
     builds nothing, for a route to ask before its other per-step checks and
     read `eplb_route_tables` only for a call it takes."""
     return layer in _PLACED_LAYERS
+
+
+def eplb_records(layer: Any) -> bool:
+    """Whether a route of `layer` records its load this step: its placement
+    has a record buffer for it and the monitor is recording. Host state, read
+    without building the tables, so a route can decline a wide step it would
+    record before it builds them."""
+    placement = _PLACED_LAYERS.get(layer)
+    return (
+        placement is not None
+        and placement.monitor.recording
+        and _record_buffer(placement, layer.layer_id) is not None
+    )
+
+
+def _record_buffer(placement: ExpertPlacement, layer_id: int) -> torch.Tensor | None:
+    """The load row a route of `layer_id` records into (the placement window's
+    `pass_count_buffer`), or None: no record."""
+    return placement.monitor.pass_count_buffer(
+        layer_id, int(placement.meta.num_physical_experts)
+    )
 
 
 def eplb_route_tables(layer: Any, device: torch.device) -> EplbRouteTables | None:
@@ -3664,9 +3682,8 @@ def _route_tables(
     # per-step host branch; the device flag `record_on` turns the record off
     # at run time once the placement is frozen (`set_recording`).
     monitor = placement.monitor
-    load = monitor.pass_count_buffer(layer_id, num_physical)
+    load = _record_buffer(placement, layer_id)
     record_on = monitor.record_flag() if load is not None else None
-    recording = load is not None and monitor.recording
     return EplbRouteTables(
         dispatch=dispatch,
         l2p=l2p,
@@ -3677,7 +3694,6 @@ def _route_tables(
         num_physical=num_physical,
         num_replicas=int(l2p.shape[-1]),
         record_on=record_on,
-        recording=recording,
     )
 
 

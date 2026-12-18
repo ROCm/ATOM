@@ -37,7 +37,12 @@ from collections.abc import Callable
 import torch
 from aiter.ops.topk import topk_gating_placed, topk_gating_placed_supported
 
-from atom.model_ops.eplb import _replica_spread, eplb_places, eplb_route_tables
+from atom.model_ops.eplb import (
+    _replica_spread,
+    eplb_places,
+    eplb_records,
+    eplb_route_tables,
+)
 from atom.utils.forward_context import pass_scheduled_tokens_gpu
 
 try:
@@ -472,17 +477,18 @@ class PlacedTopk:
         supported = self._supported.get(key)
         if supported is False:
             return None
+        # An eager step past the record cap while EPLB records keeps the
+        # separate launches; decided on host state, before any table is built.
+        if (
+            rows > PLACED_RECORD_MAX_ROWS
+            and not _capturing()
+            and eplb_records(self.layer)
+        ):
+            return None
         # Only a call that may go to aiter builds the tables: a step declined
         # above routes through `_eplb_route`, which builds them itself.
         device = router_logits.device
         tables = eplb_route_tables(self.layer, device)
-        if (
-            tables.load is not None
-            and tables.recording
-            and rows > PLACED_RECORD_MAX_ROWS
-            and not _capturing()
-        ):
-            return None
         logits = router_logits.contiguous()
         ids = torch.empty((rows, self.top_k), dtype=torch.int32, device=device)
         weights = torch.empty((rows, self.top_k), dtype=torch.float32, device=device)

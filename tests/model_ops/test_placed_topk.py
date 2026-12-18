@@ -199,6 +199,13 @@ def _serve(fr_modules, monkeypatch, tables, dp=(4, 2)):
     for a step."""
     module = fr_modules.module
     monkeypatch.setattr(module, "eplb_places", lambda layer: tables is not None)
+    monkeypatch.setattr(
+        module,
+        "eplb_records",
+        lambda layer: tables is not None
+        and tables.record_on is not None
+        and bool(tables.record_on.item()),
+    )
     monkeypatch.setattr(module, "eplb_route_tables", lambda layer, device: tables)
     monkeypatch.setattr(module, "_replica_spread", _spread(dp))
     nvr = torch.tensor([3], dtype=torch.int32)
@@ -311,9 +318,10 @@ def test_aiter_is_asked_once_a_layout(fr_modules, fake_aiter, monkeypatch):
 
 
 def test_declined_steps_build_no_tables(fr_modules, fake_aiter, monkeypatch):
-    """A step it declines before aiter -- past PLACED_MAX_ROWS, or aiter's
-    verdict cached False (another arch) -- never builds the layer's tables:
-    the separate launches it leaves the step to build them themselves."""
+    """A step it declines before aiter -- past PLACED_MAX_ROWS, past
+    PLACED_RECORD_MAX_ROWS while EPLB records, or aiter's verdict cached False
+    (another arch) -- never builds the layer's tables: the separate launches it
+    leaves the step to build them themselves."""
     module = fr_modules.module
     tables = _tables(fr_modules.eplb)
     route, _ = _route(fr_modules, monkeypatch, tables)
@@ -325,6 +333,7 @@ def test_declined_steps_build_no_tables(fr_modules, fake_aiter, monkeypatch):
 
     monkeypatch.setattr(module, "eplb_route_tables", route_tables)
     assert route(_logits(module.PLACED_MAX_ROWS + 1)) is None
+    assert route(_logits(module.PLACED_RECORD_MAX_ROWS + 1)) is None
     assert built == [] and fake_aiter.asked == []
     # aiter refuses: the first call builds them to ask it, no later one does.
     fake_aiter.ok = False

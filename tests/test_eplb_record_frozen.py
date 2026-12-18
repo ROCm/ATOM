@@ -123,11 +123,13 @@ def test_route_tables_carry_the_flag(monkeypatch):
     assert tables.load is not None
     # The fixed-address flag itself, so captured graphs follow set_recording.
     assert tables.record_on is m.record_flag()
-    assert tables.recording
+    assert eplb.eplb_records(layer)
     m.set_recording(False)
     assert tables.record_on.tolist() == [0]
-    # The host snapshot is the state when the tables were read.
-    assert not eplb.eplb_route_tables(layer, torch.device("cpu")).recording
+    # The host state a route reads before it builds the tables.
+    assert not eplb.eplb_records(layer)
+    m.set_recording(True)
+    assert eplb.eplb_records(layer)
 
 
 def test_route_tables_read_their_own_placements_flag(monkeypatch):

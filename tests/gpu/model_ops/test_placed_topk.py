@@ -70,7 +70,6 @@ def _tables(experts, redundant, replicas, rank, record, flag):
             if record
             else None
         ),
-        recording=bool(record and flag),
     )
 
 
@@ -203,6 +202,7 @@ def test_routes_match_the_separate_launches(
     tables = _tables(experts, redundant, 2, rank, record, flag)
     dp = (EP, rank)
     monkeypatch.setattr(fused_route, "eplb_places", lambda _layer: True)
+    monkeypatch.setattr(fused_route, "eplb_records", lambda _layer: record and flag)
     monkeypatch.setattr(fused_route, "eplb_route_tables", lambda *_: tables)
     monkeypatch.setattr(fused_route, "_replica_spread", _spread(dp))
     monkeypatch.setattr(
@@ -211,7 +211,7 @@ def test_routes_match_the_separate_launches(
 
     w_ref, id_ref, load_ref = _reference(logits, bias, num_valid, tables, top_k, dp)
     out = fused_route.PlacedTopk(_layer(experts, top_k), bias, SCALE)(logits)
-    if tables.recording and rows > fused_route.PLACED_RECORD_MAX_ROWS:
+    if record and flag and rows > fused_route.PLACED_RECORD_MAX_ROWS:
         assert out is None  # the separate launches record a wide step
         return
     assert out is not None
@@ -232,6 +232,7 @@ def test_a_captured_graph_follows_the_record_flag(monkeypatch):
     rows, experts, top_k = fused_route.PLACED_RECORD_MAX_ROWS, 384, 6
     tables = _tables(experts, 8, 2, 1, True, True)
     monkeypatch.setattr(fused_route, "eplb_places", lambda _layer: True)
+    monkeypatch.setattr(fused_route, "eplb_records", lambda _layer: True)
     monkeypatch.setattr(fused_route, "eplb_route_tables", lambda *_: tables)
     monkeypatch.setattr(fused_route, "_replica_spread", _spread((EP, 1)))
     monkeypatch.setattr(fused_route, "pass_scheduled_tokens_gpu", lambda _r: None)
@@ -261,6 +262,7 @@ def test_a_captured_graph_follows_the_record_flag(monkeypatch):
 def test_wider_steps_keep_the_separate_launches(monkeypatch):
     tables = _tables(384, 8, 2, 0, True, True)
     monkeypatch.setattr(fused_route, "eplb_places", lambda _layer: True)
+    monkeypatch.setattr(fused_route, "eplb_records", lambda _layer: True)
     monkeypatch.setattr(fused_route, "eplb_route_tables", lambda *_: tables)
     route = fused_route.PlacedTopk(
         _layer(384, 6), torch.zeros(384, device="cuda"), SCALE
