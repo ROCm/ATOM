@@ -177,7 +177,7 @@ def test_a_rank_that_fails_alone_ends_its_process(failure):
     if failure.endswith("its output unwritable"):
         return  # the report went nowhere; the process still had to end
     # The failure is in the log, with the rank that had it.
-    assert "AsyncIOProc(rank): failed on this rank alone" in output
+    assert "AsyncIOProc(rank): failed, exiting without teardown" in output
     assert "Input/output error" in output
 
 
@@ -192,4 +192,4 @@ def test_a_rank_told_to_exit_is_not_one_that_failed_alone(failure):
     assert ("close failed" if failure == "exit call" else "Input/output error") in (
         output
     )
-    assert "failed on this rank alone" not in output
+    assert "exiting without teardown" not in output

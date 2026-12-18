@@ -272,7 +272,7 @@ class AsyncIOProc:
         # from the flush, and that must not put the process back on the exit
         # this method is here to avoid.
         try:
-            logger.exception(f"{self.label}: failed on this rank alone, exiting.")
+            logger.exception(f"{self.label}: failed, exiting without teardown.")
             logging.shutdown()
             sys.stdout.flush()
             sys.stderr.flush()
