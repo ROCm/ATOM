@@ -160,6 +160,7 @@ def test_prepare_model_builds_and_passes_mixed_verify_metadata(monkeypatch):
         parallel_config=SimpleNamespace(data_parallel_size=1),
         enable_tbo=False,
         enable_tbo_decode=False,
+        enable_dwdp=False,
     )
     runner.enforce_eager = True
     runner.graphs_off = True

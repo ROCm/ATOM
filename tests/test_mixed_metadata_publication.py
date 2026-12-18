@@ -138,6 +138,7 @@ def test_prepare_model_publishes_decode_local_query_spans(monkeypatch, spec):
         parallel_config=SimpleNamespace(data_parallel_size=1),
         enable_tbo=False,
         enable_tbo_decode=False,
+        enable_dwdp=False,
     )
     runner._dspark_apply_q_bucket = lambda batch: None
     runner._local_tbo_eligibility = lambda batch: False

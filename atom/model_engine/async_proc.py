@@ -546,6 +546,7 @@ class AsyncIOProcManager:
         if envs.ATOM_OFFLOAD_MIDFORWARD_LOAD and not n_remote:
             side_kv_addrs = [get_open_zmq_ipc_path() for _ in side_kv_addrs]
 
+        worker_env = gpu_worker_env(dwdp=args[0].enable_dwdp)
         for i in range(self.local_proc_num):
             label = f"ModelRunner{i}/{proc_num}"
             process = ctx.Process(
@@ -569,7 +570,7 @@ class AsyncIOProcManager:
                     "side_kv_addr": side_kv_addrs[i],
                 },
             )
-            with scoped_env(**gpu_worker_env()):
+            with scoped_env(**worker_env):
                 process.start()
             self.procs.append(process)
 
