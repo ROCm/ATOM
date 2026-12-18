@@ -717,6 +717,31 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
     # run the real AtomDeepseekV41ProxyMetadataBuilder._build_and_attach after
     # _load_and_install_model replaces vlm_owner.model, and assert it stages the
     # installed replacement model rather than the pre-install model.
+    def _vllm_stub_getattr(attr):
+        if attr.startswith("__") and attr.endswith("__"):
+            raise AttributeError(attr)
+        return type(attr, (), {})
+
+    class _VllmStubLoader(importlib.abc.Loader):
+        def create_module(self, spec):
+            mod = types.ModuleType(spec.name)
+            mod.__path__ = []
+            mod.__getattr__ = _vllm_stub_getattr
+            monkeypatch.setitem(sys.modules, spec.name, mod)
+            return mod
+
+        def exec_module(self, module):
+            pass
+
+    class _VllmStubFinder(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname, path, target=None):
+            if fullname == "vllm" or fullname.startswith("vllm."):
+                return importlib.machinery.ModuleSpec(
+                    fullname, _VllmStubLoader(), is_package=True
+                )
+            return None
+
+    monkeypatch.setattr(sys, "meta_path", [_VllmStubFinder(), *sys.meta_path])
     v41_bridge = load_mod("atom.plugin.vllm.deepseek_v41_bridge")
     staged_models = []
     bound_models = []
@@ -1240,7 +1265,7 @@ def test_rtpllm_target_wrapper_installs_before_weight_injection_and_refuses_repl
         atom_config=rtp_cfg,
         installed=False,
         to=lambda dev: fake_atom_model,
-        named_parameters=lambda remove_duplicate=False: [
+        named_parameters=lambda **_kw: [
             ("model.embed_tokens.weight", fake_emb),
             ("lm_head.weight", fake_lm_head),
             ("model.norm.weight", fake_norm),
