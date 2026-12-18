@@ -6,7 +6,8 @@
 - its kernel's per-step arithmetic (kernels/index_plan.py, moe_plan.py) and counter / LDS layout (layout.py), run on
   Python ints through a plain-integer stand-in for FlyDSL's traced Int32 (no FlyDSL, no aiter needed).
 The gfx950 mono dispatch routing to it (needs aiter) and its step kernel traced through FlyDSL are checked in
-tests/gpu/test_deepseek_v41_gfx1250.py; the served deployment (`atom_config`) and the gate stand-down both modules'
+tests/gpu/test_deepseek_v41_gfx1250.py, its per-step sampling columns (written through Triton) in
+tests/compile_only/test_deepseek_v41_gfx1250.py; the served deployment (`atom_config`) and the gate stand-down both modules'
 `cpu` fixtures apply are in tests/deepseek_v41_gfx1250_deployment.py.
 """
 
@@ -97,7 +98,10 @@ def gate_props(cus=256, arch="gfx1250:sramecc+:xnack-", warp=32):
     )
 
 
-def fake_elf(isa="gfx1250", wave=32, symbol="step_kernel"):
+SCRATCH_KEYS = b".private_segment_fixed_size\x00.vgpr_spill_count\x00"  # no scratch, no VGPR spilled
+
+
+def fake_elf(isa="gfx1250", wave=32, symbol="step_kernel", scratch=0, vgpr_spill=0):
     """The metadata bytes a code object carries that the gate reads (msgpack str / fixint values after their keys)."""
     target = f"amdgcn-amd-amdhsa--{isa}:sramecc+:xnack-".encode()
     sym = f"{symbol}.kd".encode()
@@ -108,6 +112,10 @@ def fake_elf(isa="gfx1250", wave=32, symbol="step_kernel"):
         + target
         + b".wavefront_size"
         + bytes([wave])
+        + b".private_segment_fixed_size"
+        + bytes([scratch])
+        + b".vgpr_spill_count"
+        + bytes([vgpr_spill])
         + b".symbol"
         + bytes([0xD9, len(sym)])
         + sym
@@ -132,7 +140,8 @@ def test_a_code_object_names_its_isa_and_wave():
     assert gate_query.entry_symbol(fake_elf(symbol="k")) == "k"
 
 
-UNSAID = b"\x7fELF.symbol\xa1k"  # a code object whose metadata names no ISA / wave: judged by occupancy alone
+# a code object whose metadata names no ISA / wave: judged by its scratch and occupancy alone
+UNSAID = b"\x7fELF" + SCRATCH_KEYS + b".symbol\xa1k"
 
 
 @pytest.mark.parametrize(
@@ -172,6 +181,21 @@ UNSAID = b"\x7fELF.symbol\xa1k"  # a code object whose metadata names no ISA / w
         (gate_props(), fake_elf(wave=64), 1, ()),
         (gate_props(), UNSAID, 1, None),
         (gate_props(cus=192), UNSAID, 1, ()),
+        # the mono build gate: spilled VGPRs addressing scratch refuse the build, before the device is asked
+        (
+            gate_props(),
+            fake_elf(scratch=92, vgpr_spill=37),
+            1,
+            ("mono build gate", "step_kernel needs 92 B of scratch"),
+        ),
+        (
+            gate_props(cus=192),
+            fake_elf(scratch=8, vgpr_spill=1),
+            1,
+            ("mono build gate",),
+        ),
+        # a private segment no instruction addresses (no VGPR spilled) is not scratch
+        (gate_props(), fake_elf(scratch=8), 1, None),
     ],
 )
 def test_admission(props, elf, per_cu, why):
@@ -546,8 +570,11 @@ IP, MP, LY = load("index_plan"), load("moe_plan"), load("layout")
 
 # --- index_plan ---------------------------------------------------------------------------------------------------
 KINDS = {"sel": (IP.KSEL, IP.SEG // IP.KSEL), "blk": (IP.KBLK, IP.SEG // IP.KBLK)}
-EDGES = [0, 1, 7, 8, 9, IP.TOPK - 1, IP.TOPK, IP.TOPK + 1, IP.SEG - 1, IP.SEG, IP.SEG + 1, 2 * IP.SEG,
-         16384, 16385, 26624, 65535, 65536, 131072, 1 << 20]  # fmt: skip
+SMALL_EDGES = [0, 1, 7, 8, 9]
+TOPK_EDGES = [IP.TOPK - 1, IP.TOPK, IP.TOPK + 1]
+SEG_EDGES = [IP.SEG - 1, IP.SEG, IP.SEG + 1, 2 * IP.SEG]
+WIDE_EDGES = [16384, 16385, 26624, 65535, 65536, 131072, 1 << 20]
+EDGES = SMALL_EDGES + TOPK_EDGES + SEG_EDGES + WIDE_EDGES
 
 
 def bounds():

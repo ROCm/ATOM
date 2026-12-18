@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """
 PrefillDelayer — local TP or cross-DP prefill coalescing for ATOM.
 
@@ -267,7 +270,7 @@ def _ema(avg: float, sample: float) -> float:
 # (the aftermath decays; a step at or below the mean, or no shorter than the
 # previous one, is back to plain decoding). Steps in a pass's aftermath stay
 # out of the decode mean. A pass sample weighs as the decisions of the cycle
-# it ends: the cycle a decision falls in is drawn by length, so this is the
+# it ends: the cycle a decision falls in is sampled by length, so this is the
 # expected cost of the pass a decision is waiting for, and a burst of
 # back-to-back passes (warm-up flood, a load spike) does not outweigh the
 # cycles that follow it by its count of passes.

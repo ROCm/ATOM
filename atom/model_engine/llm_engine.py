@@ -21,7 +21,7 @@ from atom.model_engine.sequence import Sequence, leaves_media_on_prefill
 from atom.model_engine.supersede import SUPERSEDE_STATS
 from atom.model_loader.weight_cache import session as weight_session
 from atom.multimodal.registry import get_mrope_input_positions
-from atom.sampling_params import RequiredChannel, SamplingParams
+from atom.sampling_params import RequiredChannel, SamplingParams, is_greedy
 from atom.structured_output import is_structured
 from atom.structured_output.validation import (
     WorkerGrammarPreflight,
@@ -732,9 +732,10 @@ class LLMEngine:
 
 def serves_greedy_ids(params: SamplingParams) -> bool:
     """Whether a request can take `ATOM_DP_LM_HEAD_MODE=argmax`'s greedy ids:
-    temperature 0, no logprobs, no structured output or required channel."""
+    greedy (`is_greedy`), no logprobs, no structured output or required
+    channel."""
     return (
-        params.temperature == 0
+        is_greedy(params.temperature)
         and not params.logprobs
         and not is_structured(params)
         and params.required_channel is None

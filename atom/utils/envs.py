@@ -626,7 +626,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Activation x weight format of the MegaMoE (--moe-backend mega) routed
     # experts: auto (the checkpoint's declared expert activation quant: a4w4
     # for MXFP4 activations, else a8w4), a8w4 (MXFP8 activations)
-    # or a4w4 (MXFP4 activations). The MXFP4 expert weights and their MegaMoE
+    # or a4w4 (MXFP4 activations). An explicit a8w4 / a4w4 applies to the
+    # target model's layers only: a speculative draft's (MTP / DSpark) MoE
+    # layers keep the auto format. The MXFP4 expert weights and their MegaMoE
     # layout are the same for every value.
     "ATOM_MEGA_MOE_QUANT": lambda: os.getenv("ATOM_MEGA_MOE_QUANT", "auto")
     .strip()
@@ -984,16 +986,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSV41_A8W4_ATTN": lambda: os.getenv("ATOM_DSV41_A8W4_ATTN", "auto")
     .strip()
     .lower(),
+    # Fold KV RoPE and quantization into the dual norm for fused A8W4.
+    "ATOM_DSV41_A8W4_NORM_ROPE": lambda: _flag_env("ATOM_DSV41_A8W4_NORM_ROPE", "1"),
     # DeepSeek-V4.1 mono decode's high-interactivity (hi) monokernels (the
     # `mono/hi` package, imported only with this on): on the decode steps it
     # serves, every decoder layer, the verify head, the DSpark draft and the
     # round's glue run the hi programs (atom/models/deepseek_v41/mono/hi_*.py).
-    # "auto" (default): on for the deployment they serve (MI355X, TP2 / TP4 /
-    # TP8, BF16 KV, DSpark, ...: `mono/hi_gate.py`; at TP8 ATOM's own path
-    # starts on gfx950 through the shared expert's in-place K pad, 288 -> 320,
-    # until ROCm/aiter#7967), any other keeps ATOM's mono path; "1": on, or an
-    # error naming why not; "0": off.
-    "ATOM_DSV41_MONO_HI": lambda: os.getenv("ATOM_DSV41_MONO_HI", "auto"),
+    # "0" (default): off, ATOM's mono path; "1": on, for the deployment they
+    # serve (MI355X, TP2 / TP4 / TP8, BF16 KV, DSpark, ...: `mono/hi_gate.py`;
+    # at TP8 ATOM's own path starts on gfx950 through the shared expert's
+    # in-place K pad, 288 -> 320, until ROCm/aiter#7967), any other an error
+    # naming why not.
+    "ATOM_DSV41_MONO_HI": lambda: os.getenv("ATOM_DSV41_MONO_HI", "0"),
     # The standalone FP4 indexer on ordinary gfx950 V4.1 decode: on by default
     # for TP2/4/8 and attention DP2/4/8 (DP selections stay local to each
     # attention rank); an installed HI and its per-step fallback keep their
@@ -1089,7 +1093,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # since the two paths are not bit-identical by construction. Read once when
     # the Markov head is built, so it must be set before the server starts.
     # Once ATOM_SPEC_LOSSLESS_SAMPLING arms, Kimi-K3 honours this only on steps
-    # that replay the greedy block (no row draws q).
+    # that replay the greedy block (no row samples q).
     # Under TP, "0" also turns off the sharded greedy block of both
     # DeepSeek-V4.1 and MiniMax-M3.1 (`_sharded_markov_sample` requires
     # `markov.fused_sample`): their greedy blocks all-gather the logits

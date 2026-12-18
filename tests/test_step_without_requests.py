@@ -144,7 +144,7 @@ def test_prefill_head_projects_the_scheduled_requests_last_tokens(
 
     rows = head(hidden)
 
-    assert rows.squeeze(-1).tolist() == expected
+    assert rows[:, 0, 0].tolist() == expected
 
 
 @pytest.mark.parametrize("all_greedy", [True, False])

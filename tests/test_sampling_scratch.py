@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: MIT
-"""`sampling_scratch`: named per-call views carved from one buffer allocated once."""
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""`layout.carve_scratch_regions`: named per-call views carved from one
+buffer allocated once."""
 
 from typing import NamedTuple
 
 import pytest
 import torch
 
-from atom.model_ops.spec_sampling.sampling_scratch import (
+from atom.model_ops.spec_sampling.verify.layout import (
     SCRATCH_ALIGN,
     Region,
-    carve,
+    carve_scratch_regions,
     scratch_buffer,
 )
 
@@ -24,9 +27,9 @@ class Spec(NamedTuple):
     inner: Inner
 
 
-def spec(rows=2):
+def spec(num_tokens=2):
     return Spec(
-        Region((rows, 3), torch.float32),
+        Region((num_tokens, 3), torch.float32),
         Region((4,), torch.int32),
         Inner(Region((5,), torch.float32)),
     )
@@ -34,7 +37,7 @@ def spec(rows=2):
 
 def test_views_come_back_named_in_field_order_with_their_shapes_and_dtypes():
     scratch = scratch_buffer(spec(), "cpu")
-    views = carve(scratch, spec())
+    views = carve_scratch_regions(scratch, spec())
     assert isinstance(views, Spec) and isinstance(views.inner, Inner)
     assert views.a.shape == (2, 3) and views.a.dtype is torch.float32
     assert views.b.shape == (4,) and views.b.dtype is torch.int32
@@ -46,12 +49,10 @@ def test_views_come_back_named_in_field_order_with_their_shapes_and_dtypes():
     assert all(v.is_contiguous() for v in (views.a, views.b, views.inner.c))
 
 
-@pytest.mark.parametrize("rows", range(1, 9))
-def test_every_view_is_aligned_whatever_the_batch(rows):
-    # Triton specializes on each pointer's 16-byte alignment: views whose
-    # alignment moved with the batch would compile a kernel per pattern.
+@pytest.mark.parametrize("num_tokens", range(1, 9))
+def test_every_view_is_aligned_whatever_the_batch(num_tokens):
     scratch = scratch_buffer(spec(8), "cpu")
-    views = carve(scratch, spec(rows))
+    views = carve_scratch_regions(scratch, spec(num_tokens))
     for view in (views.a, views.b, views.inner.c):
         assert (view.data_ptr() - scratch.data_ptr()) % SCRATCH_ALIGN == 0
 
@@ -59,4 +60,4 @@ def test_every_view_is_aligned_whatever_the_batch(rows):
 def test_a_batch_larger_than_the_scratch_is_refused():
     scratch = scratch_buffer(spec(2), "cpu")
     with pytest.raises(ValueError, match="cannot hold"):
-        carve(scratch, spec(200))
+        carve_scratch_regions(scratch, spec(200))

@@ -48,6 +48,7 @@ from atomrl.engine.training.bridges.gpt import (
     megatron_to_hf,
 )
 from atomrl.engine.training.megatron_base_engine import (
+    _reported_row_loss,
     _response_mask_is_token_indexed,
     check_main_params_match_model,
     force_gloo_dp_zero_gather,
@@ -2467,10 +2468,8 @@ class MegatronEngine(BaseEngine):
 
         torch.cuda.empty_cache()
         metrics: dict[str, float] = {
-            "loss": (
-                loss_accum
-                if algo_name == AlgorithmName.GRPO.value
-                else loss_accum / max(1, n_rows)
+            "loss": _reported_row_loss(
+                loss_accum, n_rows, algo_name, bnt, loss_agg_mode
             ),
         }
         if ppo_kl_tok > 0:
@@ -2733,10 +2732,8 @@ class MegatronEngine(BaseEngine):
 
         torch.cuda.synchronize()
         metrics: dict[str, float] = {
-            "loss": (
-                loss_accum
-                if algo_name == AlgorithmName.GRPO.value
-                else loss_accum / max(1, n_rows)
+            "loss": _reported_row_loss(
+                loss_accum, n_rows, algo_name, bnt, loss_agg_mode
             ),
         }
         if r3_routes is not None:
@@ -2969,10 +2966,8 @@ class MegatronEngine(BaseEngine):
         grad_norm = self._optimizer_step()
         lr = self._sched_step()
         metrics = {
-            "loss": (
-                loss_accum[0]
-                if algo_name == AlgorithmName.GRPO.value
-                else loss_accum[0] / max(1, n_rows[0])
+            "loss": _reported_row_loss(
+                loss_accum[0], n_rows[0], algo_name, bnt, loss_agg_mode
             ),
             "lr": lr,
             "grad_norm": grad_norm,
