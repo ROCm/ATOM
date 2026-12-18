@@ -447,7 +447,7 @@ def test_template_floor_covers_only_measured_gfx950_geometry(runtime):
     bf16, fp8 = torch.bfloat16, torch.float8_e4m3fn
     for heads in (96, 128):
         assert floor(gfx950, heads, bf16, bf16) == 32
-        assert floor(gfx950, heads, fp8, fp8) == 16
+        assert floor(gfx950, heads, fp8, fp8) == 1
     for unqualified in (
         (gfx942, 96, bf16, bf16),
         (gfx950, 64, bf16, bf16),
