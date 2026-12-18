@@ -5701,7 +5701,8 @@ class RLTrainer:
         rollout_log_probs: torch.Tensor,
         response_mask: torch.Tensor,
     ) -> dict[str, float]:
-        """NeMo-RL's ``token_mult_prob_error``: mean of exp(|logp_train - logp_rollout|).
+        """NeMo-RL's ``token_mult_prob_error``: mean of exp(|logp_train - logp_rollout|),
+        and the largest |logp_train - logp_rollout|, which no mean shows.
 
         Same frame and width handling as ``_mismatch_by_response_position``.
         The rollout is read as reported, exact zeros included, as NeMo-RL does:
@@ -5719,10 +5720,10 @@ class RLTrainer:
         delta = (
             rollout_log_probs[..., :width].float() - old_log_probs[..., :width].float()
         )
+        gap = delta[mask].abs()
         return {
-            "rollout_corr/token_mult_prob_error": float(
-                torch.exp(delta[mask].abs()).mean()
-            )
+            "rollout_corr/token_mult_prob_error": float(torch.exp(gap).mean()),
+            "rollout_corr/max_abs_diff": float(gap.max()),
         }
 
     @staticmethod

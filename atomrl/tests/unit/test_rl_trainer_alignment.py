@@ -575,6 +575,16 @@ def test_token_mult_prob_error_reads_an_in_mask_zero_as_reported() -> None:
     assert got["rollout_corr/token_mult_prob_error"] == pytest.approx(want)
 
 
+def test_the_largest_token_gap_ignores_masked_positions() -> None:
+    rollout_logp = torch.tensor([[0.0, -0.5, -1.0, -2.0, 0.0]])
+    response_mask = torch.tensor([[0, 1, 1, 1, 0]])
+    padded_old_logp = torch.tensor([[9.0, -0.4, -1.3, -2.0, 9.0, 9.0]])
+
+    got = RLTrainer._token_mult_prob_error(padded_old_logp, rollout_logp, response_mask)
+
+    assert got["rollout_corr/max_abs_diff"] == pytest.approx(0.3)
+
+
 def test_ipc_sync_refuses_fp8_quantize_on_the_safetensors_fallback() -> None:
     """The fallback exports BF16 through disk and cannot honour fp8_quantize.
 
