@@ -1893,9 +1893,9 @@ mod tests {
     }
 
     /// A rank whose stream cannot start takes no part in its share group: nothing of its
-    /// cache is followed, so no block of the group is counted as copied in by it. Routed the
-    /// prompt's first block, beside a peer that holds all three, it is matched by that block
-    /// alone.
+    /// cache is followed, so no block of the group is counted as copied in by it, nor as
+    /// loaded from the store under the group's pools. Routed the prompt's first block, beside
+    /// a peer that holds all three, it is matched by that block alone.
     #[tokio::test]
     async fn a_rank_whose_stream_cannot_start_copies_nothing_in_from_its_group() {
         let monitor = KvEventMonitor::start().unwrap();
@@ -1917,7 +1917,7 @@ mod tests {
                     transport: "ipc".into(),
                     share_ratio: 1.0,
                     fetch: true,
-                    store: String::new(),
+                    store: "dram".into(),
                 }),
                 ..Default::default()
             };
@@ -1945,7 +1945,8 @@ mod tests {
         let workers: Vec<Arc<dyn Worker>> = (urls.iter())
             .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
             .collect();
-        // Rank 0 was routed the prompt's first block; rank 1 holds its three blocks.
+        // Rank 0 was routed the prompt's first block; rank 1 holds its three blocks, and so
+        // does the store under the group's pools.
         monitor.on_routed(&prompt[..5], workers[0].as_ref());
         let blocks = (0..3).map(|b| StoredBlock {
             hash: EngineHash(b as u64 + 1),
@@ -1974,6 +1975,13 @@ mod tests {
         };
         // Rank 0 is not counted to copy in the two blocks rank 1 holds past its own.
         let hits = monitor.tiered_hits(&prompt, &workers, &counted);
+        assert_eq!(hits, [hit(4), hit(12)]);
+        // Nor to load them from the store.
+        let loaded = TierWeights {
+            dram: 0.5,
+            ..Default::default()
+        };
+        let hits = monitor.tiered_hits(&prompt, &workers, &loaded);
         assert_eq!(hits, [hit(4), hit(12)]);
     }
 
