@@ -40,3 +40,33 @@ def test_a_failed_megamoe_close_still_releases_everything(monkeypatch):
     assert calls == ["sp_close", "close_mega_transports", "destroy", "empty"]
     assert runner.req_graph is None
     assert not hasattr(runner, "kv_cache") and not hasattr(runner, "model")
+
+
+def test_a_failed_ep_load_dump_close_still_releases_everything(monkeypatch, caplog):
+    calls = []
+
+    def close_dump():
+        raise OSError("disk full")
+
+    monkeypatch.setenv("ATOM_MORI_V2", "0")
+    connector = SimpleNamespace(close=lambda: calls.append("connector"))
+    monkeypatch.setattr(mr, "get_kvconnector", lambda: connector)
+    monkeypatch.setattr(mr, "destroy_dist_env", lambda: calls.append("destroy"))
+    monkeypatch.setattr(mr.torch.cuda, "empty_cache", lambda: calls.append("empty"))
+    runner = SimpleNamespace(
+        still_running=True,
+        ep_load_dump=SimpleNamespace(close=close_dump),
+        vision_embeddings={},
+        structured_compile_executor=None,
+        req_graph=object(),
+        kv_cache=object(),
+        model=object(),
+    )
+
+    mr.ModelRunner.exit(runner)
+
+    assert calls == ["connector", "destroy", "empty"]
+    assert "Failed to close EP load dump" in caplog.text
+    assert "disk full" in caplog.text
+    assert runner.req_graph is None
+    assert not hasattr(runner, "kv_cache") and not hasattr(runner, "model")

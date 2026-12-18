@@ -359,7 +359,10 @@ fields. A missing layer marker fails the join.
 This diagnostic targets the standard model runner and FusedMoE with
 one ordered visit per layer, including Muse Spark's preselected routes.
 DP dispatch, pipeline parallelism, PCP merge and dynamic EPLB are outside
-its scope. Enabling it adds one counting kernel per routed layer, one
+its scope. The runner rejects RapidServe, prefill or decode TBO, installed
+mono-decode wrappers (including whole-layer decode), and StepOverride
+(including gfx1250 whole-step decode) when the dump is enabled.
+Enabling it adds one counting kernel per routed layer, one
 asynchronous copy per target forward and a bounded background file writer.
 A slow disk can stall the runner when both buffers are busy. Use an
 uninstrumented run for baseline performance.

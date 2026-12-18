@@ -6277,8 +6277,9 @@ class FusedMoE(torch.nn.Module):
             topk_weights, topk_ids = self.quant_method.place_experts(
                 self, topk_weights, topk_ids, gathered
             )
-        if self.ep_load is not None and not self.ep_load_external_top_k:
-            self.ep_load(topk_ids)
+        ep_load = getattr(self, "ep_load", None)
+        if ep_load is not None and not self.ep_load_external_top_k:
+            ep_load(topk_ids)
         # Only Mxfp4MoEMethod takes a shared output (combine_accepts_shared).
         shared_kwargs = (
             {}
