@@ -1693,3 +1693,22 @@ def test_parent_first_stops_at_a_known_stored_ancestor_and_at_its_bound(
     hub.step()
     saves = _saves(p0.build_connector_meta())
     assert [s.save_spec.skip_leading_tokens // CHUNK for s in saves] == [5]
+
+
+def test_a_write_never_reported_times_out_as_unreported_and_shows_its_age():
+    """Diagnostics for v18k's writes_timed_out: a granted write whose writer
+    never reports it is told apart from one awaiting the Store's
+    confirmation, and the member's stats line shows its oldest grant."""
+    store = FakeStore()
+    hub = Hub(["p0"], store)
+    p0, m0 = _member(hub, "p0", tail=1.0)
+    _finish(p0, m0, list(range(16)))
+    p0.build_connector_meta()
+    hub.step()  # grant WRITE
+    p0.build_connector_meta()  # emitted; its terminal never comes
+    assert p0._coord_oldest_grant_s(p0._coord_heard_at + 5.0) >= 5.0
+    hub.now += coord_mod._WRITE_DEADLINE_S + 1
+    hub.step()
+    assert hub.core.stats["writes_timed_out"] == 2
+    assert hub.core.stats["writes_timed_out_unreported"] == 2
+    assert hub.core.stats["writes_timed_out_verifying"] == 0

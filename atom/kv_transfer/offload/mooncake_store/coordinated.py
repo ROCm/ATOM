@@ -150,6 +150,10 @@ class CoordinatedStoreMixin:
         self._coord_release: list = []
         self._coord_to_write: dict[bytes, bool] = {}
         self._coord_writing: set = set()
+        # Granted writes not yet terminated, since their grant: the oldest
+        # one's age is on the stats line (the coordinator gives a write
+        # `coordinator._WRITE_DEADLINE_S`).
+        self._coord_granted_at: dict[bytes, float] = {}
         self._coord_reads: dict[str, tuple] = {}
         self.coordinator_stats: Counter = Counter()
         if self._block_manager is not None:
@@ -282,6 +286,7 @@ class CoordinatedStoreMixin:
                         # a pin here would be outside the cap.
                         self._coord_asked.pop(digest, None)
                         self._coord_to_write[digest] = True
+                        self._coord_granted_at.setdefault(digest, now)
                         self.coordinator_stats["grants_write"] += 1
                         if digest not in self._coord_pins:
                             self.coordinator_stats["grants_write_unpinned"] += 1
@@ -404,6 +409,7 @@ class CoordinatedStoreMixin:
                 self.coordinator_stats["unreachable"] += 1
         self._coord_cold.discard(digest)
         self._coord_asked.pop(digest, None)
+        self._coord_granted_at.pop(digest, None)
         self._coord_to_write.pop(digest, None)
         self._coord_writing.discard(digest)
         blocks = self._coord_pins.pop(digest, None)
@@ -585,6 +591,12 @@ class CoordinatedStoreMixin:
                 self._coord_writing.add(digest)
             self.coordinator_stats["writes"] += 1
 
+    def _coord_oldest_grant_s(self, now: float) -> float:
+        """Age of the oldest granted write not yet terminated (-1: none)."""
+        if not self._coord_granted_at:
+            return -1.0
+        return now - min(self._coord_granted_at.values())
+
     def _coord_in_use(self, digest: bytes) -> bool:
         """Every block of held chunk `digest` is in the index and in use."""
         held = self._coord_held.get(digest)
@@ -625,6 +637,7 @@ class CoordinatedStoreMixin:
             if digest not in self._coord_writing:
                 continue
             self._coord_writing.discard(digest)
+            self._coord_granted_at.pop(digest, None)
             self._coord_event("wrote", digest, succeeded)
             if succeeded:
                 self._coord_known_stored(digest)

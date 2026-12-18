@@ -1300,13 +1300,14 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
             if self._coord:
                 logger.info(
                     "[STORE-COORD-MEMBER] held=%d cold=%d pins=%d to_write=%d "
-                    "writing=%d known_stored=%d %s",
+                    "writing=%d known_stored=%d oldest_grant_s=%.0f %s",
                     len(self._coord_held),
                     len(self._coord_cold),
                     len(self._coord_pins),
                     len(self._coord_to_write),
                     len(self._coord_writing),
                     len(self._coord_stored),
+                    self._coord_oldest_grant_s(time.monotonic()),
                     " ".join(
                         f"{k}={v}" for k, v in sorted(self.coordinator_stats.items())
                     ),

@@ -404,6 +404,15 @@ class CoordinatorCore:
             chunk = self.chunks[digest]
             if chunk.store == WRITING and now > chunk.write_deadline:
                 self.stats["writes_timed_out"] += 1
+                # Reported written but not yet confirmed by the Store, or
+                # never reported by the writer at all.
+                self.stats[
+                    (
+                        "writes_timed_out_verifying"
+                        if chunk.verify
+                        else "writes_timed_out_unreported"
+                    )
+                ] += 1
                 self._write_failed(digest, chunk, now)
                 dirty.add(digest)
         for digest in dirty:
