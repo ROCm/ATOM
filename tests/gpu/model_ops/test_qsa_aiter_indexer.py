@@ -596,8 +596,6 @@ def test_prefill_layout_reuse_refreshes_request_addresses(device):
     second, slots1 = build([4, 0, 1], table + 2048)
     for md, slots, request in ((first, slots0, 2), (second, slots1, 4)):
         assert md.member_rows.tolist() == [0, 5, 9]
-        assert md.group_sequences.tolist() == [0, 2, 2]
-        assert md.group_ends.tolist() == [3, 19, 23]
         torch.testing.assert_close(md.write_locs, (slots[[3, 8, 12]] // 4).int())
         assert md.state_slots.tolist() == [0, 1, 2, 3, request * 8 + 4, *range(8)]
     assert first.member_rows.data_ptr() == second.member_rows.data_ptr()
@@ -610,7 +608,7 @@ def test_prefill_layout_reuse_refreshes_request_addresses(device):
         )
     assert ai._prefill_group_layout.cache_info().currsize <= 8
     assert first.member_rows.tolist() == [0, 5, 9]
-    assert first.group_ends.tolist() == [3, 19, 23]
+    torch.testing.assert_close(first.write_locs, (slots0[[3, 8, 12]] // 4).int())
 
 
 def test_prefill_layout_upload_is_private_to_its_stream(device):

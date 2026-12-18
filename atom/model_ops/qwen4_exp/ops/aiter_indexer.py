@@ -109,12 +109,9 @@ class PrefillMetadata:
     state_slots: torch.Tensor
     write_locs: torch.Tensor
     member_rows: torch.Tensor
-    group_sequences: torch.Tensor
-    group_ends: torch.Tensor
     token_slot_table: torch.Tensor
     seq_lens: tuple[int, ...]
     extend_lens: tuple[int, ...]
-    logical_positions: torch.Tensor
 
     def for_tokens(self, rows):
         if rows < sum(self.extend_lens):
@@ -133,15 +130,13 @@ def _prefill_group_layout(queries, prefixes, device, stream):
     first = (np.arange(groups, dtype=np.int64) - (counts.cumsum() - counts)[owner]) * 4
     # Views into one upload; no device scatter or request-owned addresses.
     host = torch.empty(
-        len(query) + 3 * groups, dtype=torch.int64, device="cpu", pin_memory=True
+        len(query) + groups, dtype=torch.int64, device="cpu", pin_memory=True
     )
     packed = host.numpy()
     packed[: len(query)] = query + prefix
-    packed[len(query) : len(query) + groups] = (query.cumsum() - query)[owner] + first
-    packed[len(query) + groups : len(query) + 2 * groups] = owner
-    packed[len(query) + 2 * groups :] = prefix[owner] + first + 3
+    packed[len(query) :] = (query.cumsum() - query)[owner] + first
     uploaded = host.to(device, non_blocking=True)
-    return uploaded.split((len(query), groups, groups, groups))
+    return uploaded.split((len(query), groups))
 
 
 def prefill_metadata(qsa, req_pool_indices, req_to_token, queries, prefixes):
@@ -155,7 +150,7 @@ def prefill_metadata(qsa, req_pool_indices, req_to_token, queries, prefixes):
     lengths = tuple(q + p for q, p in zip(queries, prefixes))
     rows = sum(queries)
     device = qsa.slot_mapping.device
-    seq_lens, members, sequences, ends = _prefill_group_layout(
+    seq_lens, members = _prefill_group_layout(
         queries, prefixes, device, torch.cuda.current_stream(device).cuda_stream
     )
     logical = qsa.logical_positions[:rows].contiguous()
@@ -179,12 +174,9 @@ def prefill_metadata(qsa, req_pool_indices, req_to_token, queries, prefixes):
         state_slots,
         writes,
         members,
-        sequences,
-        ends,
         table,
         lengths,
         queries,
-        logical,
     )
 
 
@@ -316,15 +308,12 @@ def decode_metadata(qsa, req_pool_indices, *, verify, out=None):
 def _prefill(
     qk: torch.Tensor,
     positions: torch.Tensor,
-    logical_positions: torch.Tensor,
     state_slots: torch.Tensor,
     key_state: torch.Tensor,
     rope_state: torch.Tensor,
     compressed: torch.Tensor,
     write_locs: torch.Tensor,
     member_rows: torch.Tensor,
-    group_sequences: torch.Tensor,
-    group_ends: torch.Tensor,
     token_slot_table: torch.Tensor,
     cos_sin_cache: torch.Tensor,
     axis_map: torch.Tensor,
@@ -346,15 +335,12 @@ def _prefill(
         qk,
         heads=4,
         positions=positions,
-        logical_positions=logical_positions,
         state_slots=state_slots,
         key_state=key_state,
         rope_state=rope_state,
         compressed=compressed,
         write_locs=write_locs,
         member_rows=member_rows,
-        group_sequences=group_sequences,
-        group_ends=group_ends,
         rope_matrix=rope_matrix,
         token_slot_table=token_slot_table,
         cos_sin_cache=cos_sin_cache,
@@ -464,10 +450,7 @@ def select(indexer, state, metadata, hidden, positions, rows=None, *, out=None):
     positions = positions[..., :live_rows].to(torch.int64)
     if positions.ndim == 2 and positions.shape[0] == 1:
         positions = positions[0]
-    common = (
-        qk,
-        positions,
-        metadata.logical_positions,
+    state_args = (
         metadata.state_slots,
         state.key,
         state.rope,
@@ -497,11 +480,11 @@ def select(indexer, state, metadata, hidden, positions, rows=None, *, out=None):
         # The custom op writes the caller's tensor and returns no alias. This
         # lets Dynamo/functionalization track the output mutation explicitly.
         prefill_op(
-            *common,
+            qk,
+            positions,
+            *state_args,
             metadata.write_locs,
             metadata.member_rows,
-            metadata.group_sequences,
-            metadata.group_ends,
             metadata.token_slot_table,
             *norm,
             list(metadata.seq_lens),
@@ -516,7 +499,10 @@ def select(indexer, state, metadata, hidden, positions, rows=None, *, out=None):
         if rows is not None:
             raise ValueError("AITER QSA only shards query rows during prefill")
         result = decode_op(
-            *common,
+            qk,
+            positions,
+            metadata.logical_positions,
+            *state_args,
             metadata.write_locs,
             metadata.group_locs,
             metadata.page_table,
