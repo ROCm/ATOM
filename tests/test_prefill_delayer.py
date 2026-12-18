@@ -176,6 +176,161 @@ class TestFillTarget:
         assert call(d, pending_tokens=11469) is True  # ceil(0.7*16384)
 
 
+class TestMinNewTokens:
+    def test_holds_below_threshold_without_stall_release(self):
+        # stall_ticks=3 would release a flat queue; the threshold does not.
+        d = make_delayer(min_new_tokens=4096, ttft_max_ticks=1000)
+        skip_first(d)
+        for _ in range(20):
+            assert call(d, pending_tokens=1000) is False
+        assert d._stat_fire_stall == 0
+
+    def test_fires_at_threshold_below_target_fill(self):
+        # 4096 < target_fill 0.7 * 16384: the absolute count is the goal.
+        d = make_delayer(min_new_tokens=4096)
+        skip_first(d)
+        assert call(d, pending_tokens=4095) is False
+        assert call(d, pending_tokens=4096) is True
+        assert d._stat_fire_min_tokens == 1 and d._stat_fire_fill == 0
+
+    def test_threshold_capped_at_step_budget(self):
+        # pending is capped at the step's budget, so a larger threshold would
+        # otherwise be unreachable.
+        d = make_delayer(min_new_tokens=8192)
+        skip_first(d)
+        assert call(d, pending_tokens=2048, prefill_budget=2048) is True
+
+    def test_must_fire_bounds_still_apply(self):
+        d = make_delayer(min_new_tokens=4096, ttft_max_ticks=5)
+        skip_first(d)
+        assert call(d, pending_tokens=100, running_decode_batch=0) is True
+        assert call(d, pending_tokens=100, kv_usage=0.95) is True
+        fired = [call(d, pending_tokens=100) for _ in range(6)]
+        assert fired[-1] is True and d._stat_fire_ttft == 1
+
+    def test_decode_interval_still_precedes(self):
+        d = make_delayer(min_new_tokens=1, prefill_decode_interval=2)
+        skip_first(d)
+        d.notify_prefill_executed(100)
+        assert call(d, pending_tokens=100) is False
+        assert call(d, pending_tokens=100) is False
+        assert call(d, pending_tokens=100) is True
+
+    def test_budget_stopped_rank_counts_as_full(self):
+        # The next request does not fit what is left of the step: the step
+        # cannot grow, so waiting for the threshold only delays it.
+        d = make_delayer(min_new_tokens=8192)
+        skip_first(d)
+        stopped = PrefillProbe(True, 5000, 1, True)
+        assert call(d, pending_tokens=5000, probe=lambda: stopped) is True
+        assert d._stat_fire_min_tokens == 1
+
+    def test_slot_limited_rank_counts_as_full(self):
+        # The counted request took the last free seq slot: nothing else can
+        # join this step.
+        d = make_delayer(min_new_tokens=7372)
+        skip_first(d)
+        found = PrefillProbe(True, 3000, 1, False)
+        assert call(d, pending_tokens=3000, free_slots=1, probe=lambda: found)
+        held = make_delayer(min_new_tokens=7372)
+        skip_first(held)
+        assert not call(held, pending_tokens=3000, free_slots=2, probe=lambda: found)
+
+    def test_nothing_counted_is_not_full(self):
+        # An atomic head larger than the budget: the probe stops on the budget
+        # with nothing counted, so admission could take nothing.
+        d = make_delayer(min_new_tokens=4096)
+        skip_first(d)
+        empty = PrefillProbe(True, 0, 0, True)
+        assert call(d, pending_tokens=0, probe=lambda: empty) is False
+
+    def test_no_probe_inside_the_decode_interval(self):
+        d = make_delayer(min_new_tokens=8192, prefill_decode_interval=2)
+        skip_first(d)
+        d.notify_prefill_executed(100)
+
+        def probe():
+            raise AssertionError("probed inside the decode interval")
+
+        assert call(d, pending_tokens=0, probe=probe) is False
+        assert call(d, pending_tokens=0, probe=probe) is False
+
+    def test_uncounted_work_still_releases_on_stall(self):
+        # Prefillable but nothing counted (e.g. slots kept for remote-KV
+        # loads): the stall release still applies.
+        d = make_delayer(min_new_tokens=4096, stall_ticks=3, ttft_max_ticks=1000)
+        skip_first(d)
+        fired = [call(d, pending_tokens=0) for _ in range(4)]
+        assert fired == [False, False, False, True]
+        assert d._stat_fire_stall == 1
+
+    def test_arms_the_initial_ramp(self):
+        assert make_delayer(min_new_tokens=4096, prefill_ramp=True).prefill_ramp
+
+    def test_dp_alignment_stall_holds_below_threshold(self):
+        # DP=2, an idle peer that cannot align in time: the alignment gate's
+        # stall exit would release 500 tokens; the threshold holds them until
+        # a must-fire bound (TTFT here).
+        d = make_delayer(
+            dp_size=2, min_new_tokens=4096, stall_ticks=2, ttft_max_ticks=20
+        )
+        reduce = _add_rank({10: 1})  # peer: unreachable, no prefill
+        skip_first(d)
+        fired = [call(d, pending_tokens=500, reduce=reduce) for _ in range(25)]
+        assert d._stat_fire_stall == 0
+        assert d._stat_fire_ttft == 1 and fired.index(True) >= 19
+
+    def test_dp_alignment_stall_still_releases_uncounted_work(self):
+        d = make_delayer(dp_size=2, min_new_tokens=4096, stall_ticks=2)
+        reduce = _add_rank({10: 1})
+        skip_first(d)
+        fired = [call(d, pending_tokens=0, reduce=reduce) for _ in range(4)]
+        assert True in fired and d._stat_fire_stall == 1
+
+    def test_dp_rank_without_local_decode_reports_a_full_step(self):
+        # DP=2: this rank decodes nothing but its peer does; its counted
+        # request took its last free slot, so its step cannot grow.
+        d = make_delayer(dp_size=2, min_new_tokens=4096)
+        reduce = _add_rank({0: 1, 1: 100, 2: 8})  # peer: prefillable, decoding
+        skip_first(d)
+        found = PrefillProbe(True, 100, 1, False)
+        assert call(
+            d,
+            pending_tokens=100,
+            running_decode_batch=0,
+            free_slots=1,
+            probe=lambda: found,
+            reduce=reduce,
+        )
+        assert d._stat_fire_min_tokens == 1
+
+    def test_one_probe_per_tick_with_the_ramp(self):
+        # DP=2, ramp armed and MIN_NEW_TOKENS below threshold: both read the
+        # probe this tick, which runs once.
+        d = make_delayer(dp_size=2, min_new_tokens=4096, prefill_ramp=True)
+        reduce = _add_rank({0: 1, 1: 100, 2: 8, 13: 0})
+        skip_first(d)
+        calls = []
+
+        def probe():
+            calls.append(1)
+            return PrefillProbe(True, 100, 1, False)
+
+        call(d, pending_tokens=100, free_slots=4, probe=probe, reduce=reduce)
+        assert len(calls) == 1
+
+    def test_off_by_default(self):
+        assert make_delayer().min_new_tokens == 0
+
+    def test_ignored_by_adaptive_policy(self):
+        d = make_delayer(min_new_tokens=4096, admit_policy="adaptive")
+        assert d.min_new_tokens == 0
+
+    def test_negative_rejected(self):
+        with pytest.raises(ValueError):
+            make_delayer(min_new_tokens=-1)
+
+
 class TestMustFireBounds:
     def test_no_decode_fires(self):
         d = make_delayer()
@@ -1071,6 +1226,50 @@ def test_engine_core_passes_the_ramp_env_to_the_delayer(monkeypatch, raw, armed)
     )
     EngineCore._init_prefill_delayer(engine, config)
     assert delayers[0].prefill_ramp is armed
+
+
+def _engine_config(dp=1, pp=1, policy="interval"):
+    return SimpleNamespace(
+        enable_rapidserve=False,
+        parallel_config=SimpleNamespace(data_parallel_size=dp),
+        pipeline_parallel_size=pp,
+        max_num_batched_tokens=MAX_BATCHED,
+        prefill_admit_policy=policy,
+    )
+
+
+@pytest.mark.parametrize(
+    "raw, dp, wanted", [("4096", 1, True), ("0", 1, False), ("4096", 2, False)]
+)
+def test_min_new_tokens_alone_enables_the_local_delayer(monkeypatch, raw, dp, wanted):
+    monkeypatch.setenv("ATOM_PREFILL_DECODE_INTERVAL", "0")
+    monkeypatch.setenv("ATOM_PREFILL_DELAYER_MIN_NEW_TOKENS", raw)
+    assert EngineCore._local_prefill_delayer_wanted(_engine_config(dp=dp)) is wanted
+
+
+def test_engine_core_passes_min_new_tokens_to_the_delayer(monkeypatch):
+    monkeypatch.setenv("ATOM_ENABLE_PREFILL_DELAYER", "1")
+    monkeypatch.setenv("ATOM_PREFILL_DELAYER_MIN_NEW_TOKENS", "4096")
+    delayers = []
+    engine = SimpleNamespace(
+        scheduler=SimpleNamespace(
+            cost_balance=False, set_prefill_delayer=delayers.append
+        )
+    )
+    EngineCore._init_prefill_delayer(engine, _engine_config())
+    assert delayers[0].min_new_tokens == 4096
+
+
+def test_negative_min_new_tokens_rejected_on_tp(monkeypatch):
+    monkeypatch.setenv("ATOM_ENABLE_PREFILL_DELAYER", "1")
+    monkeypatch.setenv("ATOM_PREFILL_DECODE_INTERVAL", "0")
+    monkeypatch.setenv("ATOM_PREFILL_DELAYER_MIN_NEW_TOKENS", "-1")
+    assert EngineCore._local_prefill_delayer_wanted(_engine_config())
+    engine = SimpleNamespace(
+        scheduler=SimpleNamespace(cost_balance=False, set_prefill_delayer=None)
+    )
+    with pytest.raises(ValueError):
+        EngineCore._init_prefill_delayer(engine, _engine_config())
 
 
 if __name__ == "__main__":
