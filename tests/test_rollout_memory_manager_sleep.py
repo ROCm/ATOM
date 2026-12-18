@@ -458,10 +458,13 @@ def _report_weights_on_device(runner):
 
 
 @pytest.mark.parametrize("backend", ["v4", "v41"])
-def test_wake_recaptures_with_only_a_resident_native_cache(backend):
+@pytest.mark.parametrize("cache_state", ["resident", "unallocated", "generic_released"])
+def test_wake_recaptures_with_only_a_resident_native_cache(
+    backend, cache_state, monkeypatch
+):
     runner = _Runner(enforce_eager=False, keep_resident=False)
-    _report_weights_on_device(runner)
     del runner.kv_cache
+    ready = cache_state != "unallocated"
     with atom_without_aiter() as load:
         if backend == "v4":
             cls = load(
@@ -469,26 +472,27 @@ def test_wake_recaptures_with_only_a_resident_native_cache(backend):
             ).DeepseekV4AttentionMetadataBuilder
             owner = object.__new__(cls)
             owner.model_runner = runner
+            if ready:
+                runner.v4_kv_plane = torch.zeros(8)
         else:
             cls = load(
                 "atom.model_ops.attentions.deepseek_v41.backend"
             ).DeepseekV41MetadataBuilder
             owner = object.__new__(cls)
-            owner.cache = None
+            owner.cache = object() if ready else None
     runner.attn_metadata_builder = owner
-    runner._graphs_released_for_sleep = True
-    runner._recapture_cudagraphs_if_needed()
-    assert runner.captures == 0
-    if backend == "v4":
-        runner.v4_kv_plane = torch.zeros(8)
-    else:
-        owner.cache = object()
-    runner._recapture_cudagraphs_if_needed()
-    assert runner.captures == 1
-    runner.kv_cache = None
-    runner._graphs_released_for_sleep = True
-    runner._recapture_cudagraphs_if_needed()
-    assert runner.captures == 1
+    if cache_state == "generic_released":
+        runner.kv_cache = None
+
+    # Only the device predicate is simulated. Release drops the real parameter
+    # and graph store, and resume allocates its placeholder and decides on capture.
+    monkeypatch.setattr(nn.Parameter, "is_cuda", property(lambda p: p.numel() > 0))
+    assert runner.release_memory(["weights"])["weights_discarded"]
+    assert not list(runner.req_graph.keys())
+    assert runner.model.weight.numel() == 0
+    runner.resume_memory(["weights"])
+    assert runner.model.weight.numel() > 0
+    assert runner.captures == int(cache_state == "resident")
 
 
 def test_clear_resident_v4_cache_restores_index_and_state():
@@ -539,8 +543,14 @@ def test_clear_v41_cache_matches_fresh_allocation(kv_dtype):
     expected = [t.clone() for t in cache.allocations]
     for t in cache.allocations:
         t.fill_(5)
+    cache._prepared_requests = [17]
+    cache._probe_claim = object()
+    cache.pending = object()
     runner.kv_cache.fill_(7)
     runner.clear_kv_cache()
+    assert cache._prepared_requests is None
+    assert cache._probe_claim is None
+    assert cache.pending is None
     assert not runner.kv_cache.count_nonzero()
     for kept, fresh in zip(cache.allocations, expected, strict=True):
         assert torch.equal(kept, fresh)
