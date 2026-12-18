@@ -249,31 +249,85 @@ impl PrefixIndex {
             .iter()
             .fold(0, |lanes, &holder| lanes | lane(holder));
         let mut depth = [prefix.len() as u32; 64];
+        self.walk(prefix, |i, held| {
+            let mut gone = open & !held;
+            open &= !gone;
+            while gone != 0 {
+                depth[gone.trailing_zeros() as usize] = i;
+                gone &= gone - 1;
+            }
+            open != 0
+        });
+        holders
+            .iter()
+            .map(|holder| depth[holder.0 as usize])
+            .collect()
+    }
+
+    /// How far into `prefix` an engine gets that holds its first `from` blocks itself and
+    /// copies in from the pools of `peers`, for each `(peers, own, from)` of `groups`, in
+    /// their order: the blocks from `from` on that any lane of `peers` holds, up to the
+    /// first that none does, which is where the engine's one probe of its group ends, and
+    /// then those its `own` lane holds after them, which its walk finds on its device. A
+    /// block of `peers` past a gap is not reached. One walk, from the earliest `from`,
+    /// which stops when no group is left.
+    pub(super) fn find_shared(
+        &self,
+        prefix: &[PrefixHash],
+        groups: &[(u64, u64, u32)],
+    ) -> Vec<u32> {
+        let blocks = prefix.len() as u32;
+        let mut end: Vec<u32> = groups.iter().map(|g| blocks.max(g.2)).collect();
+        // (group, whether its probe of the peers has ended)
+        let mut open: Vec<(usize, bool)> = (0..groups.len())
+            .filter(|&g| groups[g].2 < blocks)
+            .map(|g| (g, false))
+            .collect();
+        let Some(first) = open.iter().map(|&(g, _)| groups[g].2).min() else {
+            return end;
+        };
+        self.walk(&prefix[first as usize..], |i, held| {
+            let at = first + i;
+            open.retain_mut(|(g, probed)| {
+                let (peers, own, from) = groups[*g];
+                if at < from {
+                    return true;
+                }
+                if !*probed && held & peers != 0 {
+                    return true;
+                }
+                *probed = true;
+                let holds = held & own != 0;
+                if !holds {
+                    end[*g] = at;
+                }
+                holds
+            });
+            !open.is_empty()
+        });
+        end
+    }
+
+    /// Walks `prefix` from its first block: `step` takes each block's position and the
+    /// lanes that hold it, and says whether to go on to the next. Inlined into each caller,
+    /// so the routing walk keeps its bitmask step.
+    #[inline(always)]
+    fn walk(&self, prefix: &[PrefixHash], mut step: impl FnMut(u32, u64) -> bool) {
         let mut walk = Walk::new(self);
         for &hash in prefix.iter().take(PREFETCH) {
             walk.prefetch(hash);
         }
         for (i, &hash) in prefix.iter().enumerate() {
-            if open == 0 {
-                break;
-            }
             if i % YIELD_BLOCKS == 0 {
                 walk.yield_to_writer();
             }
             if let Some(&ahead) = prefix.get(i + PREFETCH) {
                 walk.prefetch(ahead);
             }
-            let mut gone = open & !walk.get(hash);
-            open &= !gone;
-            while gone != 0 {
-                depth[gone.trailing_zeros() as usize] = i as u32;
-                gone &= gone - 1;
+            if !step(i as u32, walk.get(hash)) {
+                break;
             }
         }
-        holders
-            .iter()
-            .map(|holder| depth[holder.0 as usize])
-            .collect()
     }
 
     /// Prefixes, blocks held over all lanes, and slot bytes.

@@ -5,13 +5,17 @@
 //! Admitted batches go to the writer of the rank's index partition, which has a thread of
 //! its own. What each stream carried is what `/kv_events/sources` shows. A registered
 //! worker without exact events is also predicted to hold the prompts routed to it. Of each
-//! worker the index tells the policies what its device cache holds. What a lower tier
-//! counts for, and the stores the workers read, are the policies'.
+//! worker the index tells the policies what its device cache holds and what its engine
+//! will copy in from the pools of its share group. What either counts for, and the stores
+//! the workers read, are the policies'.
 
 use std::{
     collections::{BTreeMap, VecDeque},
     fmt,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -32,13 +36,15 @@ use zeromq::{
 use super::{
     model::{DropReason, KvEvent},
     rank_state::{Admit, RankState, Trust},
-    source::KvEventSource,
+    source::{KvEventSource, ShareGroup},
     wire::{self, DecodedBatch, Followed, OpenBatch},
 };
 use crate::{
     core::Worker,
-    kv_index::{match_lanes, Holder, Lane, Partition, Predictor, PrefixMatchProvider},
-    kv_tiers::TieredHit,
+    kv_index::{
+        match_groups, match_lanes, Copies, Holder, Lane, Partition, Predictor, PrefixMatchProvider,
+    },
+    kv_tiers::{TierWeights, TieredHit},
     observability::metrics::schema::names,
 };
 
@@ -68,6 +74,8 @@ pub struct KvEventMonitor {
     /// while its partition has no lane left.
     predictors: DashMap<String, Option<Predictor>>,
     partitions: DashMap<(String, &'static str, u32), Arc<Partition>>,
+    /// The subscriptions of ranks in a share group; below two, no rank copies from another.
+    shared_ranks: AtomicUsize,
     threads: Handle,
     runtime: Option<Runtime>,
 }
@@ -96,6 +104,14 @@ struct Subscription {
     /// lane is freed once both let go of it.
     holder: Option<Arc<Holder>>,
     task: JoinHandle<()>,
+    /// The share group of the rank's device pool, if it is in one. Shared, so that a walk
+    /// that reads the groups copies none of their names.
+    share: Option<Arc<ShareGroup>>,
+    /// Whether the rank keeps some of its blocks private: its events do not say which, so
+    /// its group is not counted to hold any of them.
+    shares_part: bool,
+    /// Whether the rank copies in what the other pools of its group hold.
+    fetches: bool,
 }
 
 impl Subscription {
@@ -104,6 +120,17 @@ impl Subscription {
         // A stream that could not start tells nothing of the rank's cache.
         let holder = self.holder.as_ref().filter(|_| !self.task.is_finished())?;
         Some((holder.lane(), self.status.lock().trust == Trust::Exact))
+    }
+
+    /// The rank's share group and the holder of its lane, while its stream is followed,
+    /// and whether the other ranks of its group copy from it: it shares all its blocks,
+    /// and its stream is connected, so that its lane is what its pool holds now and not
+    /// what it held when the connection was lost.
+    fn shared(&self) -> Option<(&Arc<ShareGroup>, Arc<Holder>, bool)> {
+        let share = self.share.as_ref()?;
+        let holder = self.holder.as_ref().filter(|_| !self.task.is_finished())?;
+        let donates = !self.shares_part && self.status.lock().connected;
+        Some((share, holder.clone(), donates))
     }
 }
 
@@ -160,6 +187,7 @@ impl KvEventMonitor {
             subscriptions: DashMap::new(),
             predictors: DashMap::new(),
             partitions: DashMap::new(),
+            shared_ranks: AtomicUsize::new(0),
             threads: runtime.handle().clone(),
             runtime: Some(runtime),
         })
@@ -184,6 +212,9 @@ impl KvEventMonitor {
             ..Default::default()
         }));
         let partition = self.partition(model_id, pool, source.block_size);
+        let share = source.share_group().map(Arc::new);
+        let shares_part = source.shares_part();
+        let fetches = source.fetches();
         let holder = partition.hold(status.clone()).map(Arc::new);
         match &holder {
             Some(_) => status.lock().indexed_blocks = Some(0),
@@ -197,13 +228,23 @@ impl KvEventMonitor {
         let task = self
             .threads
             .spawn(follow(source, dp_rank, status.clone(), holder.clone()));
+        // Counted before it is in the map, so that its detach cannot uncount it first.
+        if share.is_some() {
+            self.shared_ranks.fetch_add(1, Ordering::Relaxed);
+        }
         let subscription = Subscription {
             status,
             partition,
             holder,
             task,
+            share,
+            shares_part,
+            fetches,
         };
-        self.subscriptions.insert(worker.into(), subscription);
+        let earlier = self.subscriptions.insert(worker.into(), subscription);
+        if earlier.is_some_and(|earlier| earlier.share.is_some()) {
+            self.shared_ranks.fetch_sub(1, Ordering::Relaxed);
+        }
         self.register(worker);
     }
 
@@ -215,7 +256,10 @@ impl KvEventMonitor {
     /// Stops following `worker`'s stream, if any, and predicting its cache.
     pub fn detach(&self, worker: &str) {
         self.predictors.remove(worker);
-        self.subscriptions.remove(worker);
+        let removed = self.subscriptions.remove(worker);
+        if removed.is_some_and(|(_, subscription)| subscription.share.is_some()) {
+            self.shared_ranks.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     fn partition(&self, model_id: &str, pool: &'static str, block_size: u32) -> Arc<Partition> {
@@ -263,13 +307,29 @@ impl KvEventMonitor {
 }
 
 impl PrefixMatchProvider for KvEventMonitor {
-    fn tiered_hits(&self, tokens: &[u32], workers: &[Arc<dyn Worker>]) -> Vec<Option<TieredHit>> {
-        let on_device = |device: u32| TieredHit {
-            device,
-            stored: Some(0),
-        };
+    fn tiered_hits(
+        &self,
+        tokens: &[u32],
+        workers: &[Arc<dyn Worker>],
+        weights: &TierWeights,
+    ) -> Vec<Option<TieredHit>> {
         let device = self.match_workers(tokens, workers);
-        device.into_iter().map(|hit| hit.map(on_device)).collect()
+        // Share groups that count for nothing are left out of the walk.
+        let held = if weights.shared > 0.0 {
+            self.shared_tokens(tokens, workers, &device)
+        } else {
+            None
+        };
+        let held = held.as_deref().unwrap_or(&device);
+        let hit = |(device, held): (&Option<u32>, &Option<u32>)| {
+            let (device, held) = ((*device)?, (*held)?);
+            Some(TieredHit {
+                device,
+                shared: held.saturating_sub(device),
+                stored: Some(0),
+            })
+        };
+        device.iter().zip(held).map(hit).collect()
     }
 
     fn on_routed(&self, tokens: &[u32], worker: &dyn Worker) {
@@ -304,6 +364,71 @@ impl PrefixMatchProvider for KvEventMonitor {
         if let Some(predictor) = entry.as_ref() {
             predict(predictor, tokens, worker);
         }
+    }
+}
+
+/// A followed rank of a share group, as a walk of the groups keeps it: its worker, its
+/// group, the holder of its lane, whether the other ranks of the group copy from it, and
+/// whether it copies in.
+type SharedRank = (String, Arc<ShareGroup>, Arc<Holder>, bool, bool);
+
+impl KvEventMonitor {
+    /// The tokens of `tokens` each worker's device cache will hold, in the order of
+    /// `workers`, when it holds what `device` says: that, or more where its engine copies
+    /// the prefix in from the pools of the other ranks of its share group, as the engine
+    /// does it: one probe, from the first block its device misses, of the blocks the other
+    /// pools hold in a row. None where no worker's can, and `device` stands.
+    ///
+    /// Not bounded here: the room the rank's pool has for the copies. The engine copies no
+    /// more blocks than its pool has free, which its report does not say.
+    fn shared_tokens(
+        &self,
+        tokens: &[u32],
+        workers: &[Arc<dyn Worker>],
+        device: &[Option<u32>],
+    ) -> Option<Vec<Option<u32>>> {
+        if self.shared_ranks.load(Ordering::Relaxed) < 2 {
+            return None;
+        }
+        // Each rank's holder is kept until the walk is done: the lane of a rank detached
+        // meanwhile stays its own, and its id cannot go to a rank of another group while
+        // the walk reads it.
+        let ranks: Vec<SharedRank> = (self.subscriptions)
+            .iter()
+            .filter_map(|s| {
+                let (share, holder, donates) = s.shared()?;
+                Some((s.key().clone(), share.clone(), holder, donates, s.fetches))
+            })
+            .collect();
+        // The workers whose rank copies in, each with what its own device cache holds and
+        // the lanes of the ranks it copies from: those of its group, in its partition,
+        // that the group copies from.
+        let (mut asked, mut copies) = (Vec::new(), Vec::new());
+        for (i, worker) in workers.iter().enumerate() {
+            let rank = ranks.iter().find(|(url, ..)| url == worker.url());
+            let (Some(device), Some((_, share, holder, _, true))) = (device[i], rank) else {
+                continue;
+            };
+            let own = holder.lane();
+            let peers: Vec<Lane> = (ranks.iter())
+                .filter(|(_, group, _, donates, _)| *donates && group == share)
+                .map(|(_, _, peer, ..)| peer.lane())
+                .filter(|(partition, id)| Arc::ptr_eq(partition, &own.0) && *id != own.1)
+                .collect();
+            if !peers.is_empty() {
+                asked.push(i);
+                copies.push(Copies { peers, own, device });
+            }
+        }
+        if asked.is_empty() {
+            return None;
+        }
+        let held = match_groups(tokens, &copies);
+        let mut shared = device.to_vec();
+        for (i, held) in asked.into_iter().zip(held) {
+            shared[i] = shared[i].map(|own| own.max(held));
+        }
+        Some(shared)
     }
 }
 
@@ -627,7 +752,14 @@ mod tests {
     use zeromq::{util::PeerIdentity, PubSocket, RouterSocket};
 
     use super::*;
-    use crate::{core::BasicWorkerBuilder, kv_events::wire::tests::encode};
+    use crate::{
+        core::BasicWorkerBuilder,
+        kv_events::{
+            model::{EngineHash, StoredBlock},
+            source::KvPoolReport,
+            wire::tests::encode,
+        },
+    };
 
     const WORKER: &str = "http://127.0.0.1:8000@1";
     const CLEAR: &str = r#"[{"type": "AllBlocksCleared"}]"#;
@@ -764,18 +896,19 @@ mod tests {
         format!("tcp://{}", listener.local_addr().unwrap())
     }
 
-    /// What the policies are told of `prompt` at `workers`: each one's device tier, and
-    /// nothing in a store, which is not the index's to tell.
+    /// What the policies are told of `prompt` at `workers` where no lower tier counts:
+    /// each one's device tier, nothing copied in from a share group, and nothing in a
+    /// store, which is not the index's to tell.
     fn told(
         monitor: &KvEventMonitor,
         prompt: &[u32],
         workers: &[Arc<dyn Worker>],
     ) -> Vec<Option<u32>> {
         let device = |hit: TieredHit| {
-            assert_eq!(hit.stored, Some(0));
+            assert_eq!((hit.shared, hit.stored), (0, Some(0)));
             hit.device
         };
-        let hits = monitor.tiered_hits(prompt, workers);
+        let hits = monitor.tiered_hits(prompt, workers, &TierWeights::default());
         hits.into_iter().map(|hit| hit.map(device)).collect()
     }
 
@@ -794,6 +927,15 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(told(monitor, prompt, workers), hits);
+    }
+
+    /// Marks the streams of `workers` connected, as a publisher that bound would have:
+    /// the ranks of a share group copy from a rank only while its stream is.
+    fn connect(monitor: &KvEventMonitor, workers: &[String], connected: bool) {
+        for worker in workers {
+            let subscription = monitor.subscriptions.get(worker).unwrap();
+            subscription.status.lock().connected = connected;
+        }
     }
 
     /// Rank 1 of a connected worker, its batches counted but not indexed.
@@ -1246,6 +1388,597 @@ mod tests {
         monitor.detach(UNFOLLOWED);
         let removed = [Some(36), Some(0), None];
         assert_eq!(monitor.match_workers(&prompt, &workers), removed);
+    }
+
+    /// Where a share group's tokens count, a rank's engine copies in what the other
+    /// followed ranks of its group hold, block by block; not what ranks of another group,
+    /// or of none, hold. Where they count for nothing, the groups are left out.
+    #[tokio::test]
+    async fn a_rank_holds_what_its_share_group_holds() {
+        let monitor = KvEventMonitor::start().unwrap();
+        let pool = |address: &str| {
+            Some(KvPoolReport {
+                backend: "umbp_pool".into(),
+                address: address.into(),
+                group: "atom-5f0e3c9a2b7d41e6".into(),
+                transport: "ipc".into(),
+                share_ratio: 1.0,
+                fetch: true,
+            })
+        };
+        let pools = [
+            pool("unix:///a"),
+            pool("unix:///a"),
+            pool("unix:///b"),
+            None,
+        ];
+        let urls: Vec<String> = (0..4)
+            .map(|rank| format!("http://127.0.0.1:8000@{rank}"))
+            .collect();
+        // Its engine never binds, so only the test writes the rank's lane.
+        let source = |kv_pool| KvEventSource {
+            endpoint: "tcp://127.0.0.1:1".into(),
+            topic: "kv".into(),
+            block_size: 4,
+            kv_pool,
+            ..Default::default()
+        };
+        for (rank, (url, kv_pool)) in urls.iter().zip(pools).enumerate() {
+            monitor.attach(url, "model", "regular", rank as u32, source(kv_pool));
+        }
+        // Following a rank again replaces its subscription.
+        monitor.attach(&urls[0], "model", "regular", 0, source(pool("unix:///a")));
+        assert_eq!(monitor.shared_ranks.load(Ordering::Relaxed), 3);
+        connect(&monitor, &urls, true);
+        let prompt: Vec<u32> = (1..=13).collect();
+        let stored = |blocks: usize| KvEvent::Stored {
+            parent: None,
+            blocks: (0..blocks)
+                .map(|b| StoredBlock {
+                    hash: EngineHash(b as u64 + 1),
+                    tokens: prompt[b * 4..(b + 1) * 4].into(),
+                })
+                .collect(),
+        };
+        for (rank, blocks) in [(0, 2), (2, 3), (3, 3)] {
+            let subscription = monitor.subscriptions.get(&urls[rank]).unwrap();
+            let holder = subscription.holder.clone().unwrap();
+            drop(subscription);
+            holder.write(false, vec![stored(blocks)]).await;
+        }
+        let workers: Vec<Arc<dyn Worker>> = (urls.iter())
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .collect();
+        let device = [Some(8), Some(0), Some(12), Some(12)];
+        matched(&monitor, &prompt, &workers, &device).await;
+        // Each rank's hit where a token copied in counts `shared`.
+        let hits = |shared: f64| {
+            let weights = TierWeights {
+                shared,
+                ..Default::default()
+            };
+            monitor.tiered_hits(&prompt, &workers, &weights)
+        };
+        let hit = |device, shared| {
+            Some(TieredHit {
+                device,
+                shared,
+                stored: Some(0),
+            })
+        };
+        let own = [hit(8, 0), hit(0, 0), hit(12, 0), hit(12, 0)];
+        assert_eq!(hits(0.0), own);
+        // Rank 1 copies in the 8 tokens rank 0 holds.
+        let copied = [hit(8, 0), hit(0, 8), hit(12, 0), hit(12, 0)];
+        assert_eq!(hits(0.9), copied);
+        // Without another followed rank in its group, no rank copies anything in.
+        monitor.detach(&urls[1]);
+        assert_eq!(monitor.shared_ranks.load(Ordering::Relaxed), 2);
+        assert_eq!(hits(0.9), [hit(8, 0), None, hit(12, 0), hit(12, 0)]);
+    }
+
+    /// A rank copies in from the ranks of its group in its own partition, and from no other:
+    /// a prefill and a decode rank on one UMBP server are one group in two partitions. The
+    /// decode rank's lane has the id that a prefill rank of no group has among the prefill
+    /// ranks, and what that rank holds is not counted as the group's.
+    #[tokio::test]
+    async fn a_rank_copies_nothing_in_from_its_group_in_another_partition() {
+        let monitor = KvEventMonitor::start().unwrap();
+        let pool = || {
+            Some(KvPoolReport {
+                backend: "umbp_pool".into(),
+                address: "unix:///a".into(),
+                group: "atom-5f0e3c9a2b7d41e6".into(),
+                transport: "ipc".into(),
+                share_ratio: 1.0,
+                fetch: true,
+            })
+        };
+        // Its engine never binds, so only the test writes the rank's lane.
+        let source = |kv_pool| KvEventSource {
+            endpoint: "tcp://127.0.0.1:1".into(),
+            topic: "kv".into(),
+            block_size: 4,
+            kv_pool,
+            ..Default::default()
+        };
+        // A prefill rank of no group, then the two ranks of the group: prefill and decode.
+        let urls = [
+            "http://127.0.0.1:8000@0",
+            "http://127.0.0.1:8000@1",
+            "http://127.0.0.1:8001@0",
+        ]
+        .map(String::from);
+        monitor.attach(&urls[0], "model", "prefill", 0, source(None));
+        monitor.attach(&urls[1], "model", "prefill", 1, source(pool()));
+        monitor.attach(&urls[2], "model", "decode", 0, source(pool()));
+        assert_eq!(monitor.shared_ranks.load(Ordering::Relaxed), 2);
+        connect(&monitor, &urls, true);
+        let lane = |url: &String| {
+            let subscription = monitor.subscriptions.get(url).unwrap();
+            subscription.holder.as_ref().unwrap().lane()
+        };
+        let (lone, copier, donor) = (lane(&urls[0]), lane(&urls[1]), lane(&urls[2]));
+        assert!(Arc::ptr_eq(&lone.0, &copier.0) && !Arc::ptr_eq(&lone.0, &donor.0));
+        assert_eq!(donor.1, lone.1);
+        assert_ne!(donor.1, copier.1);
+        // The lone rank and the decode rank each hold the prompt's three blocks.
+        let prompt: Vec<u32> = (1..=13).collect();
+        let stored = || KvEvent::Stored {
+            parent: None,
+            blocks: (0..3)
+                .map(|b| StoredBlock {
+                    hash: EngineHash(b as u64 + 1),
+                    tokens: prompt[b * 4..(b + 1) * 4].into(),
+                })
+                .collect(),
+        };
+        for rank in [0, 2] {
+            let subscription = monitor.subscriptions.get(&urls[rank]).unwrap();
+            let holder = subscription.holder.clone().unwrap();
+            drop(subscription);
+            holder.write(false, vec![stored()]).await;
+        }
+        let workers: Vec<Arc<dyn Worker>> = (urls.iter())
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .collect();
+        let device = [Some(12), Some(0), Some(12)];
+        matched(&monitor, &prompt, &workers, &device).await;
+        let counted = TierWeights {
+            shared: 0.9,
+            ..Default::default()
+        };
+        let hit = |device| {
+            Some(TieredHit {
+                device,
+                shared: 0,
+                stored: Some(0),
+            })
+        };
+        // The prefill rank of the group copies nothing in: its group's other rank is not
+        // in its partition, and the lone rank, whose lane has that rank's id, is not in
+        // its group.
+        let hits = monitor.tiered_hits(&prompt, &workers, &counted);
+        assert_eq!(hits, [hit(12), hit(0), hit(12)]);
+    }
+
+    /// A rank is not one of the ranks it copies from: its own lane is left out of its peers',
+    /// so the one probe of its group ends where no other pool holds a block. A rank that
+    /// holds the prompt's second block, beside a peer that holds the first and the third,
+    /// copies the first and then finds its own second; the third is past the probe's end.
+    #[tokio::test]
+    async fn a_rank_is_not_counted_among_the_ranks_it_copies_from() {
+        let monitor = KvEventMonitor::start().unwrap();
+        let urls: Vec<String> = (0..2)
+            .map(|rank| format!("http://127.0.0.1:8000@{rank}"))
+            .collect();
+        for (rank, url) in urls.iter().enumerate() {
+            // Its engine never binds, so only the test writes the rank's lane.
+            let source = KvEventSource {
+                endpoint: "tcp://127.0.0.1:1".into(),
+                topic: "kv".into(),
+                block_size: 4,
+                kv_pool: Some(KvPoolReport {
+                    backend: "umbp_pool".into(),
+                    address: "unix:///a".into(),
+                    group: "atom-5f0e3c9a2b7d41e6".into(),
+                    transport: "ipc".into(),
+                    share_ratio: 1.0,
+                    fetch: true,
+                }),
+                ..Default::default()
+            };
+            monitor.attach(url, "model", "regular", rank as u32, source);
+        }
+        connect(&monitor, &urls, true);
+        let prompt: Vec<u32> = (1..=13).collect();
+        // The first `blocks` blocks of the prompt's chain, then the block at `gone` removed.
+        let held = |blocks: usize, gone: u64| {
+            let stored = KvEvent::Stored {
+                parent: None,
+                blocks: (0..blocks)
+                    .map(|b| StoredBlock {
+                        hash: EngineHash(b as u64 + 1),
+                        tokens: prompt[b * 4..(b + 1) * 4].into(),
+                    })
+                    .collect(),
+            };
+            let removed = KvEvent::Removed {
+                hashes: vec![EngineHash(gone + 1)],
+            };
+            vec![stored, removed]
+        };
+        // Rank 0 holds the first and the third block, rank 1 the second.
+        for (rank, events) in [(0, held(3, 1)), (1, held(2, 0))] {
+            let subscription = monitor.subscriptions.get(&urls[rank]).unwrap();
+            let holder = subscription.holder.clone().unwrap();
+            drop(subscription);
+            holder.write(false, events).await;
+        }
+        // The writer counts a rank's blocks once it has applied the rank's batch.
+        let indexed = || -> Vec<Option<u64>> {
+            let sources = monitor.sources();
+            sources.iter().map(|source| source.indexed_blocks).collect()
+        };
+        for _ in 0..500 {
+            if indexed() == [Some(2), Some(1)] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(indexed(), [Some(2), Some(1)]);
+        let workers: Vec<Arc<dyn Worker>> = (urls.iter())
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .collect();
+        matched(&monitor, &prompt, &workers, &[Some(4), Some(0)]).await;
+        let counted = TierWeights {
+            shared: 0.9,
+            ..Default::default()
+        };
+        let hit = |device, shared| {
+            Some(TieredHit {
+                device,
+                shared,
+                stored: Some(0),
+            })
+        };
+        // Rank 1 copies the first block from rank 0 and finds its own second after it; its
+        // probe ended there, so rank 0's third is not reached. Rank 0 copies rank 1's
+        // second and finds its own third.
+        let hits = monitor.tiered_hits(&prompt, &workers, &counted);
+        assert_eq!(hits, [hit(4, 8), hit(0, 8)]);
+    }
+
+    /// A rank whose stream cannot start takes no part in its share group: nothing of its
+    /// cache is followed, so no block of the group is counted as copied in by it. Routed the
+    /// prompt's first block, beside a peer that holds all three, it is matched by that block
+    /// alone.
+    #[tokio::test]
+    async fn a_rank_whose_stream_cannot_start_copies_nothing_in_from_its_group() {
+        let monitor = KvEventMonitor::start().unwrap();
+        let urls: Vec<String> = (0..2)
+            .map(|rank| format!("http://127.0.0.1:8000@{rank}"))
+            .collect();
+        // Rank 0's stream cannot start: its endpoint, on the node of rank 1's, names no
+        // port. Rank 1's engine never binds, so only the test writes its lane.
+        let endpoints = ["tcp://127.0.0.1:none", "tcp://127.0.0.1:1"];
+        for (rank, (url, endpoint)) in urls.iter().zip(endpoints).enumerate() {
+            let source = KvEventSource {
+                endpoint: endpoint.into(),
+                topic: "kv".into(),
+                block_size: 4,
+                kv_pool: Some(KvPoolReport {
+                    backend: "umbp_pool".into(),
+                    address: "unix:///a".into(),
+                    group: "atom-5f0e3c9a2b7d41e6".into(),
+                    transport: "ipc".into(),
+                    share_ratio: 1.0,
+                    fetch: true,
+                }),
+                ..Default::default()
+            };
+            monitor.attach(url, "model", "regular", rank as u32, source);
+        }
+        connect(&monitor, &urls[1..], true);
+        let group = |url: &String| monitor.subscriptions.get(url).unwrap().share.clone();
+        assert!(group(&urls[0]).is_some() && group(&urls[0]) == group(&urls[1]));
+        // Rank 0's task ends on the error; the rank stays subscribed.
+        let ended = || {
+            let subscription = monitor.subscriptions.get(&urls[0]).unwrap();
+            subscription.task.is_finished()
+        };
+        for _ in 0..500 {
+            if ended() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ended() && status(&monitor).error.is_some());
+        let prompt: Vec<u32> = (1..=13).collect();
+        let workers: Vec<Arc<dyn Worker>> = (urls.iter())
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .collect();
+        // Rank 0 was routed the prompt's first block; rank 1 holds its three blocks.
+        monitor.on_routed(&prompt[..5], workers[0].as_ref());
+        let blocks = (0..3).map(|b| StoredBlock {
+            hash: EngineHash(b as u64 + 1),
+            tokens: prompt[b * 4..(b + 1) * 4].into(),
+        });
+        let stored = KvEvent::Stored {
+            parent: None,
+            blocks: blocks.collect(),
+        };
+        let subscription = monitor.subscriptions.get(&urls[1]).unwrap();
+        let holder = subscription.holder.clone().unwrap();
+        drop(subscription);
+        holder.write(false, vec![stored]).await;
+        matched(&monitor, &prompt, &workers, &[Some(4), Some(12)]).await;
+        let counted = TierWeights {
+            shared: 0.9,
+            ..Default::default()
+        };
+        let hit = |device| {
+            Some(TieredHit {
+                device,
+                shared: 0,
+                stored: Some(0),
+            })
+        };
+        // Rank 0 is not counted to copy in the two blocks rank 1 holds past its own.
+        let hits = monitor.tiered_hits(&prompt, &workers, &counted);
+        assert_eq!(hits, [hit(4), hit(12)]);
+    }
+
+    /// A rank with no rank to copy from copies nothing in: its group is not walked for it, so
+    /// no block of its own lane past what it is matched by is counted as copied in. Of two
+    /// ranks of a group, rank 1's stream is not connected. Rank 0 holds the prompt's first
+    /// and third block and was routed its first two: it is matched by two blocks, and its
+    /// third is no copy. Rank 1 copies in rank 0's first.
+    #[tokio::test]
+    async fn a_rank_with_no_rank_to_copy_from_copies_nothing_in() {
+        let monitor = KvEventMonitor::start().unwrap();
+        let urls: Vec<String> = (0..2)
+            .map(|rank| format!("http://127.0.0.1:8000@{rank}"))
+            .collect();
+        for (rank, url) in urls.iter().enumerate() {
+            // Its engine never binds, so only the test writes the rank's lane.
+            let source = KvEventSource {
+                endpoint: "tcp://127.0.0.1:1".into(),
+                topic: "kv".into(),
+                block_size: 4,
+                kv_pool: Some(KvPoolReport {
+                    backend: "umbp_pool".into(),
+                    address: "unix:///a".into(),
+                    group: "atom-5f0e3c9a2b7d41e6".into(),
+                    transport: "ipc".into(),
+                    share_ratio: 1.0,
+                    fetch: true,
+                }),
+                ..Default::default()
+            };
+            monitor.attach(url, "model", "regular", rank as u32, source);
+        }
+        // Rank 1's stream is not connected, so rank 0 has no rank to copy from.
+        connect(&monitor, &urls[..1], true);
+        let prompt: Vec<u32> = (1..=13).collect();
+        // Rank 0 holds the prompt's first and third block: the second is removed.
+        let blocks = (0..3).map(|b| StoredBlock {
+            hash: EngineHash(b as u64 + 1),
+            tokens: prompt[b * 4..(b + 1) * 4].into(),
+        });
+        let stored = KvEvent::Stored {
+            parent: None,
+            blocks: blocks.collect(),
+        };
+        let removed = KvEvent::Removed {
+            hashes: vec![EngineHash(2)],
+        };
+        let subscription = monitor.subscriptions.get(&urls[0]).unwrap();
+        let holder = subscription.holder.clone().unwrap();
+        drop(subscription);
+        holder.write(false, vec![stored, removed]).await;
+        // The writer counts a rank's blocks once it has applied the rank's batch.
+        let indexed = || -> Vec<Option<u64>> {
+            let sources = monitor.sources();
+            sources.iter().map(|source| source.indexed_blocks).collect()
+        };
+        for _ in 0..500 {
+            if indexed() == [Some(2), Some(0)] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(indexed(), [Some(2), Some(0)]);
+        let workers: Vec<Arc<dyn Worker>> = (urls.iter())
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .collect();
+        // Rank 0's events are partial, so the two blocks routed to it raise its match.
+        monitor.on_routed(&prompt[..9], workers[0].as_ref());
+        matched(&monitor, &prompt, &workers, &[Some(8), Some(0)]).await;
+        let counted = TierWeights {
+            shared: 0.9,
+            ..Default::default()
+        };
+        let hit = |device, shared| {
+            Some(TieredHit {
+                device,
+                shared,
+                stored: Some(0),
+            })
+        };
+        // Rank 0's third block, right after the two it is matched by, is its own and no
+        // copy. Rank 1 copies rank 0's first block, where its probe ends.
+        let hits = monitor.tiered_hits(&prompt, &workers, &counted);
+        assert_eq!(hits, [hit(8, 0), hit(0, 4)]);
+    }
+
+    /// A rank that keeps some of its blocks private adds none to what its group holds, as
+    /// its events do not say which it shares, and copies in what the others hold. A rank
+    /// that does not copy in is copied from all the same.
+    #[tokio::test]
+    async fn a_group_counts_the_ranks_that_share_all_and_serves_those_that_copy_in() {
+        let monitor = KvEventMonitor::start().unwrap();
+        let pool = |share_ratio, fetch| {
+            Some(KvPoolReport {
+                backend: "umbp_pool".into(),
+                address: "unix:///a".into(),
+                group: "atom-5f0e3c9a2b7d41e6".into(),
+                transport: "ipc".into(),
+                share_ratio,
+                fetch,
+            })
+        };
+        // Rank 0 keeps half its blocks private, rank 1 does not copy in, rank 2 does both.
+        let pools = [pool(0.5, true), pool(1.0, false), pool(1.0, true)];
+        let urls: Vec<String> = (0..3)
+            .map(|rank| format!("http://127.0.0.1:8000@{rank}"))
+            .collect();
+        for (rank, (url, kv_pool)) in urls.iter().zip(pools).enumerate() {
+            // Its engine never binds, so only the test writes the rank's lane.
+            let source = KvEventSource {
+                endpoint: "tcp://127.0.0.1:1".into(),
+                topic: "kv".into(),
+                block_size: 4,
+                kv_pool,
+                ..Default::default()
+            };
+            monitor.attach(url, "model", "regular", rank as u32, source);
+        }
+        assert_eq!(monitor.shared_ranks.load(Ordering::Relaxed), 3);
+        connect(&monitor, &urls, true);
+        let prompt: Vec<u32> = (1..=13).collect();
+        let stored = |blocks: usize| KvEvent::Stored {
+            parent: None,
+            blocks: (0..blocks)
+                .map(|b| StoredBlock {
+                    hash: EngineHash(b as u64 + 1),
+                    tokens: prompt[b * 4..(b + 1) * 4].into(),
+                })
+                .collect(),
+        };
+        for (rank, blocks) in [(0, 3), (1, 2), (2, 1)] {
+            let subscription = monitor.subscriptions.get(&urls[rank]).unwrap();
+            let holder = subscription.holder.clone().unwrap();
+            drop(subscription);
+            holder.write(false, vec![stored(blocks)]).await;
+        }
+        let workers: Vec<Arc<dyn Worker>> = (urls.iter())
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .collect();
+        let device = [Some(12), Some(8), Some(4)];
+        matched(&monitor, &prompt, &workers, &device).await;
+        let counted = TierWeights {
+            shared: 0.9,
+            stored: 0.0,
+        };
+        let hits = monitor.tiered_hits(&prompt, &workers, &counted);
+        let hit = |device, shared| {
+            Some(TieredHit {
+                device,
+                shared,
+                stored: Some(0),
+            })
+        };
+        // Rank 2 copies in 4 more tokens, up to the 8 rank 1 holds, not the 12 of rank 0;
+        // rank 1 copies nothing in; rank 0 holds more than its group does.
+        assert_eq!(hits, [hit(12, 0), hit(8, 0), hit(4, 4)]);
+        // A rank whose stream is lost is not copied from: its lane is what its pool held
+        // then. Rank 2 copies from rank 1 again once the stream is back.
+        connect(&monitor, &urls[1..2], false);
+        let hits = monitor.tiered_hits(&prompt, &workers, &counted);
+        assert_eq!(hits, [hit(12, 0), hit(8, 0), hit(4, 0)]);
+        connect(&monitor, &urls[1..2], true);
+        let hits = monitor.tiered_hits(&prompt, &workers, &counted);
+        assert_eq!(hits, [hit(12, 0), hit(8, 0), hit(4, 4)]);
+        // Rank 2 now holds all three blocks, and so does the group; rank 1, which does not
+        // copy in, stays at the 8 tokens it holds.
+        let subscription = monitor.subscriptions.get(&urls[2]).unwrap();
+        let holder = subscription.holder.clone().unwrap();
+        drop(subscription);
+        holder.write(false, vec![stored(3)]).await;
+        let device = [Some(12), Some(8), Some(12)];
+        matched(&monitor, &prompt, &workers, &device).await;
+        let hits = monitor.tiered_hits(&prompt, &workers, &counted);
+        assert_eq!(hits, [hit(12, 0), hit(8, 0), hit(12, 0)]);
+    }
+
+    /// `cache_aware` sends a prompt to the rank that can reuse it. Of two ranks of one
+    /// group, the donor holds the whole prompt; the other, which does not copy in, would
+    /// compute it, and is never chosen, however loaded the donor. Once it copies in, both
+    /// can reuse the prompt, and the less loaded takes it.
+    #[tokio::test]
+    async fn cache_aware_places_a_prompt_on_the_rank_that_can_reuse_it() {
+        use crate::policies::{
+            CacheAwareConfig, CacheAwarePolicy, KvTiers, LoadBalancingPolicy, SelectWorkerInfo,
+        };
+
+        let monitor = Arc::new(KvEventMonitor::start().unwrap());
+        let source = |fetch| KvEventSource {
+            // Its engine never binds, so only the test writes the rank's lane.
+            endpoint: "tcp://127.0.0.1:1".into(),
+            topic: "kv".into(),
+            block_size: 4,
+            kv_pool: Some(KvPoolReport {
+                backend: "umbp_pool".into(),
+                address: "unix:///a".into(),
+                group: "atom-5f0e3c9a2b7d41e6".into(),
+                transport: "ipc".into(),
+                share_ratio: 1.0,
+                fetch,
+            }),
+            ..Default::default()
+        };
+        let urls: Vec<String> = (0..2)
+            .map(|rank| format!("http://127.0.0.1:8000@{rank}"))
+            .collect();
+        monitor.attach(&urls[0], "model", "regular", 0, source(true));
+        monitor.attach(&urls[1], "model", "regular", 1, source(false));
+        connect(&monitor, &urls, true);
+        let prompt: Vec<u32> = (1..=13).collect();
+        let blocks = (0..3).map(|b| StoredBlock {
+            hash: EngineHash(b as u64 + 1),
+            tokens: prompt[b * 4..(b + 1) * 4].into(),
+        });
+        let stored = KvEvent::Stored {
+            parent: None,
+            blocks: blocks.collect(),
+        };
+        let donor = monitor.subscriptions.get(&urls[0]).unwrap();
+        let holder = donor.holder.clone().unwrap();
+        drop(donor);
+        holder.write(false, vec![stored]).await;
+        let workers: Vec<Arc<dyn Worker>> = (urls.iter())
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .collect();
+        matched(&monitor, &prompt, &workers, &[Some(12), Some(0)]).await;
+
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        });
+        let weights = TierWeights {
+            shared: 1.0,
+            ..Default::default()
+        };
+        policy.set_kv_tiers(&KvTiers::new(monitor.clone(), None, weights));
+        let info = SelectWorkerInfo {
+            tokens: Some(&prompt),
+            ..Default::default()
+        };
+        // The donor carries load, and the other rank none: only the donor reuses it.
+        for _ in 0..4 {
+            workers[0].increment_load();
+        }
+        for _ in 0..20 {
+            let (selected, decision) = policy.select_with_decision(&workers, &info).await;
+            assert_eq!((selected, decision.branch), (Some(0), "kv_affinity"));
+        }
+        // The other rank copies in from now on: it would hold the prompt too, and is the
+        // less loaded of the two.
+        monitor.attach(&urls[1], "model", "regular", 1, source(true));
+        connect(&monitor, &urls, true);
+        let (selected, decision) = policy.select_with_decision(&workers, &info).await;
+        assert_eq!((selected, decision.branch), (Some(1), "kv_shared"));
     }
 
     /// A worker is predicted from its registration to its detach: in the partition of its
