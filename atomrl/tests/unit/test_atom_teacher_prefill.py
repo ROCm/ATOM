@@ -55,6 +55,8 @@ def _read_worker_weights(path, model_type):
             "8",
         ],
         check=True,
+        stderr=subprocess.PIPE,
+        text=True,
     )
     head = torch.load(output / "lm_head_weight.pt", weights_only=True)
     embed = torch.load(output / "embed_weight.pt", weights_only=True)
@@ -82,10 +84,12 @@ def test_native_v4_teacher_weights(tmp_path, indexed):
         "layers.0.attn_norm.weight": torch.zeros(2),
     }
     if indexed:
+        shards = tmp_path / "shards"
+        shards.mkdir()
         save_file(decoys, tmp_path / "part1.safetensors")
-        save_file(wanted, tmp_path / "part2.safetensors")
+        save_file(wanted, shards / "part2.safetensors")
         weight_map = {k: "part1.safetensors" for k in decoys}
-        weight_map.update({k: "part2.safetensors" for k in wanted})
+        weight_map.update({k: "shards/part2.safetensors" for k in wanted})
         (tmp_path / "model.safetensors.index.json").write_text(
             json.dumps({"weight_map": weight_map})
         )
@@ -113,6 +117,59 @@ def test_teacher_weights_preserve_wrapped_hf_names_and_optional_norm(tmp_path):
     torch.testing.assert_close(actual, head)
     torch.testing.assert_close(embeddings, embed)
     assert norm is None
+
+
+@pytest.mark.parametrize("decoy_first", [True, False])
+@pytest.mark.parametrize("model_type", ["qwen3", "deepseek_v4"])
+def test_teacher_weight_selection_is_independent_of_index_order(
+    tmp_path, model_type, decoy_first
+):
+    from safetensors.torch import save_file
+
+    head = torch.full((3, 2), 1.0)
+    embed = torch.full((3, 2), 2.0)
+    norm = torch.full((2,), 3.0)
+    target = {
+        "language_model.lm_head.weight": head,
+        "model.embed_tokens.weight": embed,
+        "model.norm.weight": norm,
+    }
+    if model_type == "deepseek_v4":
+        # Only the head is native; the other two weights need the HF fallback.
+        target["head.weight"] = head
+        target["language_model.lm_head.weight"] = torch.zeros_like(head)
+    decoys = {
+        "mtp.0.lm_head.weight": torch.zeros_like(head),
+        "mtp.0.embed_tokens.weight": torch.zeros_like(embed),
+        "mtp.0.model.norm.weight": torch.zeros_like(norm),
+    }
+    save_file(target, tmp_path / "first.safetensors")
+    save_file(decoys, tmp_path / "last.safetensors")
+    targets = dict.fromkeys(target, "first.safetensors")
+    others = dict.fromkeys(decoys, "last.safetensors")
+    weight_map = others | targets if decoy_first else targets | others
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": weight_map})
+    )
+    actual_weights = _read_worker_weights(tmp_path, model_type)
+    for actual, expected in zip(actual_weights, (head, embed, norm)):
+        torch.testing.assert_close(actual, expected)
+
+
+def test_teacher_refuses_ambiguous_nonstandard_heads(tmp_path):
+    from safetensors.torch import save_file
+
+    save_file(
+        {
+            "first.lm_head.weight": torch.ones(3, 2),
+            "second.lm_head.weight": torch.zeros(3, 2),
+            "model.embed_tokens.weight": torch.ones(3, 2),
+        },
+        tmp_path / "model.safetensors",
+    )
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        _read_worker_weights(tmp_path, "qwen3")
+    assert "Ambiguous teacher weight lm_head.weight" in exc.value.stderr
 
 
 _SINGLE_STEP = {
