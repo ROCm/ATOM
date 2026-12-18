@@ -233,6 +233,12 @@ def _is_e8m0_blockscale(
     )
 
 
+def _quant_is(quant_type: QuantType, *expected: QuantType) -> bool:
+    """Whether ``quant_type`` is one of ``expected``, by value: plugin-mode
+    QuantType members do not compare equal under ``==``."""
+    return quant_type.value in {t.value for t in expected}
+
+
 class SituAndMul(nn.Module):
     def __init__(
         self,
@@ -346,7 +352,7 @@ class KimiMLP(nn.Module):
             quant_config, f"{prefix}.down_proj"
         )
         self._fuse_act_quant = (
-            down_type == QuantType.per_Token and down_dtype == dtypes.fp8
+            _quant_is(down_type, QuantType.per_Token) and down_dtype == dtypes.fp8
         )
         self.act_fn = SituAndMul(
             beta=getattr(config, "activation_situ_beta", None) or 1.0,
@@ -1137,9 +1143,8 @@ class KimiFullAttention(nn.Module):
         # when o_proj runs FP8 in a scheme the fused kernel emits: per-token
         # (ptpc_fp8) or per-1x128 block (FP32 or E8M0 scales).
         o_type, o_dtype = effective_layer_quant(quant_config, f"{prefix}.o_proj")
-        self.fuse_sigmoid_mul_quant = o_dtype == dtypes.fp8 and o_type in (
-            QuantType.per_Token,
-            QuantType.per_1x128,
+        self.fuse_sigmoid_mul_quant = o_dtype == dtypes.fp8 and _quant_is(
+            o_type, QuantType.per_Token, QuantType.per_1x128
         )
         self.o_proj_e8m0_scale = _is_e8m0_blockscale(quant_config, o_type)
         # .value, like qknorm_quant_type_value above: comparing the pybind11
@@ -1527,9 +1532,8 @@ class KimiKDAAttention(nn.Module):
         # one 128-wide group; otherwise o_proj quantizes itself.
         o_type, o_dtype = effective_layer_quant(quant_config, f"{prefix}.o_proj")
         o_e8m0 = _is_e8m0_blockscale(quant_config, o_type) and self.head_dim == 128
-        # By value: plugin-mode QuantType members do not compare equal under `==`.
         o_norm_fuses_quant = o_dtype == dtypes.fp8 and (
-            o_type.value == QuantType.per_Token.value or o_e8m0
+            _quant_is(o_type, QuantType.per_Token) or o_e8m0
         )
         self.o_norm = KimiRMSNormGated(
             self.head_dim,
@@ -1564,7 +1568,7 @@ class KimiKDAAttention(nn.Module):
         # scheme this stays False and the plain .contiguous() path runs.
         f_b_type, f_b_dtype = effective_layer_quant(quant_config, f"{prefix}.f_b_proj")
         self.fuse_f_a_quant = (
-            f_b_type == QuantType.per_Token and f_b_dtype == dtypes.fp8
+            _quant_is(f_b_type, QuantType.per_Token) and f_b_dtype == dtypes.fp8
         )
         self._fused_kda_max_seqs = None
         self._fused_kda_pool = None

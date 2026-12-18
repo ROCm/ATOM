@@ -20,6 +20,7 @@ with atom_under_stubs() as load:
     gate_quant = load("atom.model_ops.triton_fused_sigmoid_mul_quant")
     quantization = load("atom.model_ops.blockscale_kernels.quantization")
     activations = load("atom.model_ops.kimi_k3.activations")
+    kimi = load("atom.models.kimi_k3.model")
 
 
 def _method(cls_name, name):
@@ -260,18 +261,8 @@ def test_kda_o_norm_fuses_for_an_e8m0_o_proj_with_128_wide_heads():
         and getattr(n.comparators[0], "value", None) == 128
         for n in ast.walk(o_e8m0)
     )
-    # the norm fuses for it, beside per-token FP8 compared by value (plugin mode)
+    # the norm fuses for it, beside per-token FP8 (by value: _quant_is)
     fuses = assigned["o_norm_fuses_quant"]
-    assert any(
-        isinstance(n, ast.Compare)
-        and isinstance(n.left, ast.Attribute)
-        and n.left.attr == "value"
-        and getattr(n.left.value, "id", None) == "o_type"
-        and isinstance(n.comparators[0], ast.Attribute)
-        and n.comparators[0].attr == "value"
-        and getattr(n.comparators[0].value, "attr", None) == "per_Token"
-        for n in ast.walk(fuses)
-    )
     assert any(
         isinstance(n, ast.BoolOp)
         and isinstance(n.op, ast.Or)
@@ -347,3 +338,50 @@ def test_kda_o_norm_e8m0_takes_zero_tokens(monkeypatch):
         e8m0_scale=True,
     )
     assert tuple(q.shape) == (0, 3 * 128) and tuple(s.shape) == (0, 3)
+
+
+# plugin mode: an effective_layer_quant member of another aiter import matches
+# only by value, so each producer's fusion gate tests the type through _quant_is
+@pytest.mark.parametrize(
+    "cls, method, target",
+    [
+        ("KimiFullAttention", "__init__", "fuse_sigmoid_mul_quant"),
+        ("KimiMLP", "__init__", "_fuse_act_quant"),
+        ("KimiKDAAttention", "__init__", "fuse_f_a_quant"),
+        ("KimiKDAAttention", "__init__", "o_norm_fuses_quant"),
+    ],
+)
+def test_producer_fusion_gates_compare_quant_type_by_value(cls, method, target):
+    fn = _method(cls, method)
+    (gate,) = [
+        n.value
+        for n in ast.walk(fn)
+        if isinstance(n, ast.Assign)
+        and any(
+            _is_self_attr(t, target) or getattr(t, "id", None) == target
+            for t in n.targets
+        )
+    ]
+    assert _calls(gate, "_quant_is")
+    # no QuantType member compared with == / in
+    assert not any(
+        isinstance(n, ast.Compare)
+        and any(
+            getattr(getattr(c, "value", None), "id", None) == "QuantType"
+            or any(
+                getattr(getattr(e, "value", None), "id", None) == "QuantType"
+                for e in getattr(c, "elts", [])
+            )
+            for c in n.comparators
+        )
+        for n in ast.walk(gate)
+    )
+
+
+def test_quant_is_matches_by_value():
+    QuantType = kimi.QuantType
+    foreign = types.SimpleNamespace(value=QuantType.per_Token.value)
+    assert foreign != QuantType.per_Token
+    assert kimi._quant_is(foreign, QuantType.per_Token)
+    assert kimi._quant_is(foreign, QuantType.per_1x128, QuantType.per_Token)
+    assert not kimi._quant_is(foreign, QuantType.per_1x128)
