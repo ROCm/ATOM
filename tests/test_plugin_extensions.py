@@ -871,6 +871,7 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
     monkeypatch.setitem(
         sys.modules, "atom.plugin.vllm.deepseek_v4_state_checkpoint", v4_ckpt_mod
     )
+    monkeypatch.setattr(mw, "remember_page_geometry", lambda cfg: None)
     monkeypatch.setattr(
         mw, "generate_atom_config_for_plugin_mode", lambda cfg: v4_atom_cfg
     )
@@ -896,6 +897,10 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
         ),
         speculative_config=None,
         cache_config=types.SimpleNamespace(),
+        device_config=types.SimpleNamespace(device=torch.device("cpu")),
+        parallel_config=types.SimpleNamespace(),
+        quant_config=None,
+        compilation_config=types.SimpleNamespace(static_forward_context={}),
     )
     v4_wrapper = mw.ATOMModelBase(vllm_config=v4_vllm_cfg)
     assert v4_wrapper.model is v4_orig_model
@@ -1289,6 +1294,7 @@ def test_rtpllm_target_wrapper_installs_before_weight_injection_and_refuses_repl
         atom_config=rtp_cfg,
         installed=False,
         to=lambda dev: fake_atom_model,
+        modules=lambda: [],
         parameters=lambda: iter([fake_emb]),
         named_parameters=lambda **_kw: [
             ("model.embed_tokens.weight", fake_emb),
