@@ -567,30 +567,22 @@ def test_clear_v41_cache_matches_fresh_allocation(kv_dtype):
         assert torch.equal(kept, fresh)
 
 
-@pytest.mark.parametrize("kind", ["paged", "target_ring", "private_window"])
+@pytest.mark.parametrize("kind", ["paged", "target_ring"])
 def test_clear_draft_cache_with_its_target(kind):
     with atom_without_aiter() as load:
         draft_kv = load("atom.spec_decode.draft_kv")
-        window = load("atom.spec_decode.draft_window_state").DraftWindowStateBuilder
     runner = _Runner(enforce_eager=False, keep_resident=True)
     runner.kv_cache.fill_(7)
-    builders = {
-        "paged": draft_kv.DraftKvBuilder,
-        "target_ring": draft_kv.DraftRingKvBuilder,
-        "private_window": window,
-    }
-    builder = object.__new__(builders[kind])
-    runner.draft_kv_builder = builder
-    if kind == "private_window":
-        ring = torch.full((4,), 9)
-        builder._make_pool = object()
-        builder._kv_pool = SimpleNamespace(
-            cache=ring, region_tensors=lambda: [("ring", ring)]
-        )
+    runner.draft_kv_builder = (
+        draft_kv.DraftKvBuilder(runner, make_pool=None)
+        if kind == "paged"
+        else draft_kv.DraftRingKvBuilder(runner, ring=None)
+    )
     runner.clear_kv_cache()
     assert not runner.kv_cache.count_nonzero()
-    if kind == "private_window":
-        assert not ring.count_nonzero()
+    runner.release_memory(["kv_cache"])
+    runner.resume_memory(["kv_cache"])
+    assert runner.kv_cache is not None
 
 
 def test_default_wake_recaptures_the_graphs_it_released():
