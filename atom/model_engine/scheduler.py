@@ -4538,17 +4538,18 @@ class Scheduler:
                 # so counting only `len(drafts)` would leave that EOS behind as
                 # real context. T0 is excluded: it is a real generated token.
                 seq.num_placeholder_tokens = self.mtp_k
-        logger.debug(
-            "[PD-TRANSITION] seq %s: num_tokens=%d, "
-            "num_prompt=%d, blocks=%d, first_token=%s, "
-            "last_5_tids=%s",
-            seq.id,
-            seq.num_tokens,
-            seq.num_prompt_tokens,
-            len(seq.block_table),
-            first_token_id,
-            seq.token_ids[-5:],
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "[PD-TRANSITION] seq %s: num_tokens=%d, "
+                "num_prompt=%d, blocks=%d, first_token=%s, "
+                "last_5_tids=%s",
+                seq.id,
+                seq.num_tokens,
+                seq.num_prompt_tokens,
+                len(seq.block_table),
+                first_token_id,
+                seq.token_ids[-5:],
+            )
         self.running.append(seq)
 
     def install_chunk_latency_model(self, predictor: ChunkSizePredictor) -> bool:
@@ -6319,7 +6320,7 @@ class Scheduler:
             if self.mtp_k > 0 and draft_token_ids is not None:
                 seq.spec_token_ids = draft_token_ids[idx]
 
-            if seq.num_completion_tokens <= 3 and seq.kv_transfer_params:
+            if debug and seq.num_completion_tokens <= 3 and seq.kv_transfer_params:
                 logger.debug(
                     "[PD-DECODE] seq %s: comp_tokens=%d, "
                     "new_token=%s, num_tokens=%d, blocks=%d",
@@ -6489,7 +6490,7 @@ class Scheduler:
                     num_cached_tokens=getattr(seq, "prefix_cache_hit_tokens", 0),
                 )
 
-                if request_output.kv_transfer_params_output is not None:
+                if debug and request_output.kv_transfer_params_output is not None:
                     logger.debug("KV transfer output present in stream output.")
 
                 stream_outputs.append((seq.id, request_output))
