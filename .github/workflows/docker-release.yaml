@@ -209,38 +209,8 @@ jobs:
 
           case "${FLAVOR}" in
             rocm10)
-              # rocm10-base is a stage inside atom_release.dockerfile, not an
-              # image to pull: the ROCm 10 stack is assembled from an AMD wheel
-              # channel on plain ubuntu:24.04. Pinned to a release candidate,
-              # 10.3.0rc0, deliberately: why is the version-policy comment in
-              # docker/atom_release.dockerfile. For a one-off ROCm 7 build pass
-              # rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0
-              # to base_image_override.
+              # A stage of atom_release.dockerfile; its defaults are the pins.
               BASE_IMAGE="rocm10-base"
-              EXTRA_BUILD_ARGS="--build-arg ROCM_INDEX_URL=https://rc.repo.amd.com/rocm/whl-next/"
-              EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} --build-arg ROCM_SDK_VERSION=10.3.0rc0"
-              EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} --build-arg ROCM_TORCH_VERSION=2.14.0"
-              EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} --build-arg ROCM_TORCHVISION_VERSION=0.29.0"
-              EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} --build-arg ROCM_TORCHAUDIO_VERSION=2.11.0.3"
-              # Empty: the SDK channel's triton commit drifts independently of torch,
-              # so torch's own dependency is the only pin that cannot conflict.
-              EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} --build-arg ROCM_TRITON_VERSION="
-              # rocprofiler-register attaches on torch import and hard-gates the
-              # device-memory queue signals off, so the image turns it off to
-              # actually carry that fix (profiling turns it back on; see the
-              # dockerfile's note).
-              EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} --build-arg ROCPROFILER_REGISTER_ENABLED=0"
-              # The pinned RCCL commit carries its own hipMemFabricHandle_st
-              # shim, written when HIP had none. ROCm 10.3 defines the type
-              # itself (hip_runtime_api.h:852), so the source build dies on a
-              # redefinition. Nothing is lost by skipping it: the pip SDK ships
-              # librccl.so.1 and rccl/rccl.h, and the image keeps those.
-              EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} --build-arg BUILD_RCCL=0"
-              # Triton: the build AITER is tuned against, not the SDK channel's
-              # (see the Triton pin in docker/atom_release.dockerfile).
-              EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} --build-arg TRITON_INDEX_URL=https://pypi.amd.com/triton/release-1031/rocm-10.3.0/simple/"
-              EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} --build-arg TRITON_PIN_VERSION=3.9.0+amd.rocm10.3.0.git24d5394c"
-              EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} --build-arg TRITON_KERNELS_PIN_VERSION=1.0.0+amd.rocm10.3.0.git24d5394c"
               ;;
             */*|*:*)
               # A literal image reference, for a one-off build on something

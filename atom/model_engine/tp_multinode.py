@@ -209,8 +209,6 @@ def serve_remote_tp_ranks(engine_args) -> int:
 
     ctx = get_mp_context()
     procs = []
-    # Once for every rank: torch_profiler_env warns as it is read.
-    worker_env = gpu_worker_env(torch_profiler=config.torch_profiler_dir is not None)
     for rank in ranks:
         label = f"ModelRunner{rank}/{proc_num}"
         proc = ctx.Process(
@@ -232,7 +230,7 @@ def serve_remote_tp_ranks(engine_args) -> int:
                 "is_remote": True,
             },
         )
-        with scoped_env(**worker_env):
+        with scoped_env(**gpu_worker_env()):
             proc.start()
         procs.append(proc)
     logger.info("TP ranks %d-%d started for the engine at %s", start, ranks[-1], ip)

@@ -29,7 +29,6 @@ write is AITER's, not ATOM's, which is why the rule's scan does not list it.
 
 from __future__ import annotations
 
-import importlib.metadata
 import logging
 import os
 from collections.abc import Iterator, Mapping
@@ -53,13 +52,6 @@ _HOST_MEMORY_ENV = "HSA_USERPTR_FOR_PAGED_MEM"
 # through its staging buffer, read once, as a process opens the GPU
 # (``pageable_copy_env``).
 _PINNED_MIN_XFER_ENV = "GPU_PINNED_MIN_XFER_SIZE"
-# rocprofiler-register's switch, read as a process imports torch. The ROCm 10
-# image sets it to 0 (docker/atom_release.dockerfile): an attached profiler
-# tool turns off HIP's device-memory queue signals.
-_ROCPROFILER_REGISTER_ENV = "ROCPROFILER_REGISTER_ENABLED"
-# The first ROCm whose ROCr cannot run a kernel under
-# ``HSA_USERPTR_FOR_PAGED_MEM=0`` (``gpu_worker_env``).
-_GTT_HOST_MEMORY_BROKEN_FROM_ROCM = 10
 # 4 TiB: larger than any single copy. vLLM's ROCm platform sets the same value
 # (vllm-project/vllm#56343).
 _PINNED_MIN_XFER_NEVER = str(4 * 1024 * 1024)
@@ -127,54 +119,12 @@ def pageable_copy_env() -> dict[str, str]:
     }
 
 
-def rocm_major_version() -> int | None:
-    """The major version of the ROCm this process runs on (``10.3.0``: 10);
-    None where neither source below names one.
-
-    First the pip SDK installed with this interpreter (``rocm-sdk-core``,
-    ``10.3.0rc0``): where one is, HIP loads from it whatever
-    ``/opt/rocm`` holds. Else ``<ROCM_PATH or /opt/rocm>/.info/version``, an
-    apt install's (ROCm 10's pip SDK image also links ``/opt/rocm`` to the
-    wheel's ``_rocm_sdk_devel``). Not ``torch.version.hip``: that is HIP's
-    version, 7.18 on ROCm 10.3."""
-    try:
-        return int(importlib.metadata.version("rocm-sdk-core").split(".", 1)[0])
-    except (importlib.metadata.PackageNotFoundError, ValueError):
-        pass
-    root = os.environ.get("ROCM_PATH") or "/opt/rocm"
-    try:
-        with open(os.path.join(root, ".info", "version")) as f:
-            return int(f.read().strip().split(".", 1)[0])
-    except (OSError, ValueError):
-        return None
-
-
-def torch_profiler_env() -> dict[str, str]:
-    """What a GPU worker of a torch profiler run (``--torch-profiler-dir``)
-    adds to ``gpu_worker_env``: ``ROCPROFILER_REGISTER_ENABLED=1`` where the
-    launcher set it to ``0``, else nothing. At ``0`` kineto has no
-    rocprofiler to record GPU activity through, and the trace carries no GPU
-    kernels, without an error. Back at ``1`` HIP's device-memory queue
-    signals are off for the run, so its launch timings are not a production
-    run's; the warning says so."""
-    if os.environ.get(_ROCPROFILER_REGISTER_ENV) != "0":
-        return {}
-    logger.warning(
-        "torch profiler run: GPU workers start with %s=1 (the launcher's is 0) "
-        "so the trace records GPU kernels; HIP's device-memory queue signals "
-        "are off for them, so launch timings are slower than a production run's",
-        _ROCPROFILER_REGISTER_ENV,
-    )
-    return {_ROCPROFILER_REGISTER_ENV: "1"}
-
-
-def gpu_worker_env(*, torch_profiler: bool = False) -> dict[str, str]:
+def gpu_worker_env() -> dict[str, str]:
     """What a GPU worker (a model runner, a diffusion rank) starts with, for
     ``scoped_env`` around its spawn: values its interpreter reads as it
     starts -- AITER opens the GPU on import, before the worker's own setup
     (``setup_model_runner_process``, ``setup_diffusion_worker_process``):
-    ``pageable_copy_env``, the host memory backing below and, for a torch
-    profiler run, ``torch_profiler_env``.
+    ``pageable_copy_env`` and the host memory backing below.
 
     ``HSA_USERPTR_FOR_PAGED_MEM=0`` unless the launcher set it: ROCr's thunk
     then backs the host memory a GPU maps (``hipHostMalloc``: torch's pinned
@@ -187,30 +137,11 @@ def gpu_worker_env(*, torch_profiler: bool = False) -> dict[str, str]:
     ``atom/model_ops/engram/host_memory.py``). Nothing migrates GTT pages.
     The thunk allocates them on one GPU, not on the NUMA node of the GPU that
     reads them, and they count against TTM's limit (half the RAM); a launcher
-    that wants userptr memory sets the variable itself.
-
-    Only on a ROCm older than 10 (``rocm_major_version``); on 10 and later,
-    or where the version is unknown, the variable is left as the launcher had
-    it: there ROCr fails to load any code object
-    under ``0`` (``Freezing the executable failed:
-    HSA_STATUS_ERROR_OUT_OF_RESOURCES``, then ``hipErrorNoBinaryForGpu``, or
-    "out of memory" from RCCL's first allocation), seen with ROCm
-    10.3.0a20261118 and 10.3.0rc0 on MI355X under amdgpu 7.2.3. A worker
-    there keeps userptr memory and the compaction stalls above; Engram's DP
-    tables take their memfd copy (``ATOM_ENGRAM_UVA``)."""
-    env = pageable_copy_env()
-    host_memory = os.environ.get(_HOST_MEMORY_ENV)
-    if host_memory is None:
-        major = rocm_major_version()
-        # Unknown counts as 10: there 0 stops every kernel loading, below 10
-        # its absence costs only the compaction stalls.
-        if major is not None and major < _GTT_HOST_MEMORY_BROKEN_FROM_ROCM:
-            host_memory = "0"
-    if host_memory is not None:
-        env[_HOST_MEMORY_ENV] = host_memory
-    if torch_profiler:
-        env.update(torch_profiler_env())
-    return env
+    that wants userptr memory sets the variable itself."""
+    return {
+        _HOST_MEMORY_ENV: os.environ.get(_HOST_MEMORY_ENV, "0"),
+        **pageable_copy_env(),
+    }
 
 
 def setup_api_server_metrics() -> None:

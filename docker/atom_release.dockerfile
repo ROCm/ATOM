@@ -1,14 +1,10 @@
-# Keep the release reproducible on the ROCm 7.2.4 / PyTorch 2.10 stack.
-# The digest prevents this historical tag from being moved underneath us.
-ARG BASE_IMAGE="rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0@sha256:4449f856653602317e4101a76fce599c7fcd58ccec2e539951fce5f73083179e"
+# rocm10-base: the ROCm 10 stage below. A rocm/pytorch image builds on its apt
+# ROCm instead (pass the Triton and BUILD_RCCL args for it).
+ARG BASE_IMAGE="rocm10-base"
 ARG GPU_ARCH="gfx942;gfx950"
 # LMCache wheel image (FROM scratch, one wheel at /), pinned by digest. See the
 # LMCache section of atom_image.
 ARG LMCACHE_WHEEL_IMAGE="rocm/atom-dev:lmcache-v0.5.6.dev139-gf22dec28-rocm-torch210@sha256:deee808c0b7c461459acffc3fafd45c7bc994e886874c18e92a09d3e95ebf98c"
-# ROCm 10 flavor: pass --build-arg BASE_IMAGE=rocm10-base to build the whole
-# image on the pip-installed ROCm 10 SDK below instead of the rocm/pytorch
-# apt image. All ROCm 10 component versions are ARGs, so moving the pin only
-# changes build-args (see ROCM_INDEX_URL / ROCM_SDK_VERSION).
 ARG BASE_IMAGE_ROCM10="ubuntu:24.04"
 
 # ====================================================================
@@ -27,32 +23,17 @@ ARG BASE_IMAGE_ROCM10="ubuntu:24.04"
 # --------------------------------------------------------------------
 # Stage -1: ROCm 10 base (pip SDK assembly on plain Ubuntu).
 #
-# Assemble the ROCm 10 stack from AMD's stable wheel channel instead of a
+# Assemble the ROCm 10 stack from AMD's wheel channel instead of a
 # rocm/pytorch apt image (the TheRock distribution model: ROCm ships as pip
 # wheels, installed into site-packages rather than /opt/rocm). Ported from
 # sglang's docker/rocm.Dockerfile rocm1000-base stage.
 #
-# Version policy: always an exact ROCM_SDK_VERSION, from whichever channel
-# ROCM_INDEX_URL names. The stable channel carries GA versions (10.0.0 is the
-# combination sglang validated); the rc channel carries release candidates; the
-# nightly channel carries dated builds.
-#
-# The ROCm 10 line pins a *release candidate*, 10.3.0rc0, which is unusual and
-# deliberate. It needs, and no GA release carries yet:
-#   - the device-memory queue signal work (rocm-systems #12988/#13424/#13507,
-#     default on since #15318): absent from 10.2 GA -- verified down to the
-#     shipped libamdhip64.so -- and without it MI355X decode pays 8-12%;
-#   - rocm-systems #15732: before it, HIP creates a queue on every visible GPU
-#     at init, and TP8 decode on MI355X runs 4-100x slower (nightlies up to
-#     10.3.0a20261120);
-#   - rocm-systems #16927: before it, a pageable H2D hipMemcpyAsync waits for
-#     the whole stream (nightlies up to 10.3.0a20261128).
-# 10.3.0rc0 (rocm-systems 9221159f) carries all three. Unlike a nightly, which
-# the channel drops after ~90 days, the rc channel still serves 10.1.0rc0 and
-# 10.2.0rc0. Move to 10.3 GA once it ships.
+# Pinned to 10.3.0rc0: no GA release yet carries HIP's device-memory queue
+# signals (8-12% of MI355X decode), the TP8 queue fix (rocm-systems #15732) and
+# the H2D wait fix (#16927). Move to 10.3 GA once it ships.
 #
 # Python 3.12 (Ubuntu 24.04 default): the wheel channel publishes cp312 for
-# the whole stack; torch 2.11+rocm10.0.0 is the version sglang validated.
+# the whole stack.
 # --------------------------------------------------------------------
 FROM ${BASE_IMAGE_ROCM10} AS rocm10-base
 
@@ -62,21 +43,17 @@ ARG GPU_ARCH
 
 # ROCM_TRITON_VERSION rather than TRITON_VERSION to leave room for a
 # stage-local TRITON_VERSION without a --build-arg landing on both.
-ARG ROCM_SDK_VERSION="10.0.0"
-ARG ROCM_TORCH_VERSION="2.11.0"
-ARG ROCM_TORCHVISION_VERSION="0.26.0"
-ARG ROCM_TORCHAUDIO_VERSION="2.11.0"
-ARG ROCM_TRITON_VERSION="3.8.0+git4cff872c"
-ARG ROCM_INDEX_URL="https://stable.repo.amd.com/rocm/whl-next/"
+ARG ROCM_SDK_VERSION="10.3.0rc0"
+ARG ROCM_TORCH_VERSION="2.14.0"
+ARG ROCM_TORCHVISION_VERSION="0.29.0"
+ARG ROCM_TORCHAUDIO_VERSION="2.11.0.3"
+# Empty: torch's own triton requirement, which cannot conflict with it.
+ARG ROCM_TRITON_VERSION=""
+ARG ROCM_INDEX_URL="https://rc.repo.amd.com/rocm/whl-next/"
 # ENV (not just ARG) so downstream stages (base, atom_image, ...) can pass it
 # as --extra-index-url when resolving packages whose only home is the AMD
 # channel (e.g. torch's Requires-Dist: triton==<local rocm version>).
 ENV ROCM_INDEX_URL=${ROCM_INDEX_URL}
-# Every ROCm component above is an ARG, so moving the pin is a set of
-# --build-arg values -- an index URL, exact versions -- and not a new stage.
-# The torch trio is pinned separately from the SDK: a channel can publish
-# several torch lines against one SDK, so the SDK version alone does not
-# determine them.
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
@@ -178,22 +155,16 @@ RUN mkdir -p /usr/lib64 && ln -sf /lib/x86_64-linux-gnu/libc.so /usr/lib64/libc.
 # install below refers to /opt/rocm/share/amd_smi.
 RUN ln -s ${ROCM_HOME} /opt/rocm
 
-# Device-memory queue signals are gated on no profiler tool being attached: the
-# host writes those signals through the BAR, and a tool's host atomics on them
-# are not atomic over PCIe. rocprofiler-register attaches on import of torch, so
-# a torch stack silently loses the optimisation even where DEBUG_CLR_DEV_SIGNALS
-# defaults on -- measured on 10.3.0rc0: queue signals 0 (profiler tool: 1) by
-# default, 1 once this is 0. docker-release.yaml passes 0 so the image carries
-# the fix. Anything that needs rocprof/kineto sets 1 at runtime: an
-# ATOM server with --torch-profiler-dir does it for its own workers
-# (atom/process_env.py torch_profiler_env); under the vLLM / SGLang plugins the
-# host starts the workers, so a profiling user sets it there. At 0 a torch
-# profiler trace silently carries no GPU kernels.
-#
-# "1" and unset behave identically. Never pass an empty value: an empty
-# ROCPROFILER_REGISTER_ENABLED makes device init fail with hipErrorInvalidDevice.
-ARG ROCPROFILER_REGISTER_ENABLED="1"
-ENV ROCPROFILER_REGISTER_ENABLED=${ROCPROFILER_REGISTER_ENABLED}
+# An attached profiler tool turns off HIP's device-memory queue signals, and
+# rocprofiler-register attaches one on import of torch (10.3.0rc0: queue
+# signals 0 by default, 1 with this). At 0 a torch profiler trace has no GPU
+# kernels: set ROCPROFILER_REGISTER_ENABLED=1 to profile. Never set it empty
+# (hipErrorInvalidDevice).
+ENV ROCPROFILER_REGISTER_ENABLED=0
+# ATOM spawns GPU workers with HSA_USERPTR_FOR_PAGED_MEM=0 unless it is set;
+# under 0, ROCm 10.3's ROCr loads no code object
+# (HSA_STATUS_ERROR_OUT_OF_RESOURCES on MI355X).
+ENV HSA_USERPTR_FOR_PAGED_MEM=1
 
 # amdsmi: the pip SDK (unlike the rocm/pytorch apt images) does not preinstall
 # the AMD SMI python package; ATOM's numa_utils imports it. The SDK's
@@ -322,13 +293,11 @@ RUN if [ "${ATOM_BASE_IMAGE}" = "rocm10-base" ]; then \
 # build AITER exercises in its own CI rather than whichever one the SDK channel
 # ships.
 #
-# The index subdir follows the base's ROCm: rocm-7.2.0 for a rocm/pytorch base,
-# rocm-10.3.0 for the ROCm 10 line (docker-release.yaml passes it). Every subdir
-# of release-1031 carries the same git24d5394c build; rocm-10.3.0 is where
-# AITER's own install_triton.sh resolves on the ROCm 10 line.
-ARG TRITON_INDEX_URL="https://pypi.amd.com/triton/release-1031/rocm-7.2.0/simple/"
-ARG TRITON_PIN_VERSION="3.9.0+amd.rocm7.2.0.git24d5394c"
-ARG TRITON_KERNELS_PIN_VERSION="1.0.0+amd.rocm7.2.0.git24d5394c"
+# Every subdir of release-1031 carries the same git24d5394c build; a
+# rocm/pytorch 7.2 base takes rocm-7.2.0.
+ARG TRITON_INDEX_URL="https://pypi.amd.com/triton/release-1031/rocm-10.3.0/simple/"
+ARG TRITON_PIN_VERSION="3.9.0+amd.rocm10.3.0.git24d5394c"
+ARG TRITON_KERNELS_PIN_VERSION="1.0.0+amd.rocm10.3.0.git24d5394c"
 RUN if [ -n "${TRITON_PIN_VERSION}" ]; then \
         echo "========== [base] Pin Triton ${TRITON_PIN_VERSION} (index ${TRITON_INDEX_URL}) =========="; \
         pip install --index-url "${TRITON_INDEX_URL}" --force-reinstall --no-deps \
@@ -396,16 +365,9 @@ RUN mkdir -p /staging/lib && \
 FROM base AS build_rccl
 ARG RCCL_REPO="https://github.com/ROCm/rccl.git"
 ARG RCCL_BRANCH="29e1567b95e28823b0beb1a988adc587bfab5b4f"
-# BUILD_RCCL=0 skips the source build and keeps whatever RCCL the base image
-# already provides. Required on the ROCm 10.1 nightly line for two reasons:
-#   1. the ROCm SDK wheels already ship a matching librccl (2.30.7, built
-#      against the same ROCm, with gfx942 + gfx950), so rebuilding is redundant;
-#   2. ROCm/rccl no longer builds at all -- RCCL development moved into the
-#      ROCm/rocm-systems monorepo (projects/rccl), and the standalone
-#      ROCm/rccl mirror is missing commits, so its develop tip references
-#      ncclComm::forcePatEnable and rcclUseAinic without declaring them.
-# The default stays 1 so every existing line keeps building RCCL from source.
-ARG BUILD_RCCL=1
+# 0 keeps the base image's RCCL: the ROCm 10 SDK ships librccl, and the pinned
+# commit's hipMemFabricHandle_st shim collides with the type HIP 10.3 defines.
+ARG BUILD_RCCL=0
 
 RUN echo "========== [Parallel] Building RCCL (BUILD_RCCL=${BUILD_RCCL}) ==========" && \
     mkdir -p /rccl-pkgs && \
@@ -948,9 +910,9 @@ print('component imports ok: mori, atom (aiter needs a GPU: runtime-only; amdsmi
 # something pulled a different one, then assert the exact version or fail the
 # build -- the image must never silently ship a Triton the prebuilt kernels
 # were not compiled against.
-ARG TRITON_INDEX_URL="https://pypi.amd.com/triton/release-1031/rocm-7.2.0/simple/"
-ARG TRITON_PIN_VERSION="3.9.0+amd.rocm7.2.0.git24d5394c"
-ARG TRITON_KERNELS_PIN_VERSION="1.0.0+amd.rocm7.2.0.git24d5394c"
+ARG TRITON_INDEX_URL="https://pypi.amd.com/triton/release-1031/rocm-10.3.0/simple/"
+ARG TRITON_PIN_VERSION="3.9.0+amd.rocm10.3.0.git24d5394c"
+ARG TRITON_KERNELS_PIN_VERSION="1.0.0+amd.rocm10.3.0.git24d5394c"
 RUN if [ -n "${TRITON_PIN_VERSION}" ]; then \
         cur="$("${VENV_PYTHON}" -c 'import importlib.metadata as m; print(m.version("triton"))' 2>/dev/null || echo none)"; \
         if [ "${cur}" != "${TRITON_PIN_VERSION}" ]; then \

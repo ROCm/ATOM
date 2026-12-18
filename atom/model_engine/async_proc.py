@@ -453,8 +453,6 @@ class AsyncIOProcManager:
         proc_num: Number of worker processes (= TP world size).
         runner: Fully qualified class name of the model runner.
         *args: Additional arguments forwarded to the runner constructor.
-        torch_profiler: Whether the workers record torch profiler traces
-            (``process_env.torch_profiler_env``).
     """
 
     # The TP ranks on other nodes (tp_multinode.RemoteRanks), if any.
@@ -488,7 +486,6 @@ class AsyncIOProcManager:
         local_proc_num: int | None = None,
         on_worker_failure=None,
         kv_progress_event: threading.Event | None = None,
-        torch_profiler: bool = False,
     ):
         self.parent_finalizer = finalizer
         self.on_worker_failure = on_worker_failure
@@ -549,8 +546,6 @@ class AsyncIOProcManager:
         if envs.ATOM_OFFLOAD_MIDFORWARD_LOAD and not n_remote:
             side_kv_addrs = [get_open_zmq_ipc_path() for _ in side_kv_addrs]
 
-        # Once for every worker: torch_profiler_env warns as it is read.
-        worker_env = gpu_worker_env(torch_profiler=torch_profiler)
         for i in range(self.local_proc_num):
             label = f"ModelRunner{i}/{proc_num}"
             process = ctx.Process(
@@ -574,7 +569,7 @@ class AsyncIOProcManager:
                     "side_kv_addr": side_kv_addrs[i],
                 },
             )
-            with scoped_env(**worker_env):
+            with scoped_env(**gpu_worker_env()):
                 process.start()
             self.procs.append(process)
 

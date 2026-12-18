@@ -22,15 +22,19 @@ Reference: ROCm/rocm-systems#4401, ROCm/pytorch#2579, ROCm/pytorch#3056
 """
 
 import contextlib
+import importlib.metadata
 import os
 import subprocess
 
 import pytest
 
-from atom.process_env import rocm_major_version
 
-# The first ROCm whose torch links rocprofiler-sdk without #4401's overhead.
-_ROCPROFILER_SDK_FINE_FROM_ROCM = 10
+def _on_rocm_10_or_later():
+    # The pip SDK's version: torch.version.hip is HIP's own (7.18 on 10.3).
+    try:
+        return int(importlib.metadata.version("rocm-sdk-core").split(".")[0]) >= 10
+    except importlib.metadata.PackageNotFoundError:
+        return False
 
 
 def _get_libtorch_profiler_backend():
@@ -64,15 +68,10 @@ class TestProfilerRegression:
 
     def test_kineto_backend_has_no_graph_launch_overhead(self):
         """Below ROCm 10, PyTorch kineto links roctracer, not rocprofiler-sdk;
-        on ROCm 10 and later, either (``rocm_major_version``: torch.version.hip
-        is HIP's own version, 7.18 on ROCm 10.3)."""
+        on ROCm 10 and later, either."""
         backend = _get_libtorch_profiler_backend()
-        major = rocm_major_version()
-        if major is not None and major >= _ROCPROFILER_SDK_FINE_FROM_ROCM:
-            assert backend in (
-                "rocprofiler-sdk",
-                "roctracer",
-            ), f"Unexpected profiler backend on ROCm {major}: {backend}"
+        if _on_rocm_10_or_later():
+            assert backend in ("rocprofiler-sdk", "roctracer"), backend
             return
         if backend == "rocprofiler-sdk":
             pytest.fail(

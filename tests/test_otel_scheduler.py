@@ -349,8 +349,7 @@ def test_real_engine_dispatch_keeps_tracing_when_metrics_returns_early(
     }
 
 
-@pytest.mark.parametrize("torch_profiler_dir", [None, "/tmp/prof"])
-def test_engine_initializes_tracing_before_ready(monkeypatch, torch_profiler_dir):
+def test_engine_initializes_tracing_before_ready(monkeypatch):
     from aiter_stub import stubbed_aiter
 
     with stubbed_aiter():
@@ -379,11 +378,8 @@ def test_engine_initializes_tracing_before_ready(monkeypatch, torch_profiler_dir
 
     failure_callbacks = []
 
-    def runner_manager(
-        *args, local_proc_num, on_worker_failure, kv_progress_event, torch_profiler
-    ):
+    def runner_manager(*args, local_proc_num, on_worker_failure, kv_progress_event):
         assert kv_progress_event is not None
-        assert torch_profiler is (torch_profiler_dir is not None)
         failure_callbacks.append(on_worker_failure)
         return SimpleNamespace(call_func=call)
 
@@ -406,7 +402,6 @@ def test_engine_initializes_tracing_before_ready(monkeypatch, torch_profiler_dir
         disagg_is_decode=False,
         pipeline_parallel_size=1,
         kv_transfer_config=None,
-        torch_profiler_dir=torch_profiler_dir,
     )
     core = cls(config, "unused", "unused")
     assert failure_callbacks == [core._send_engine_dead]

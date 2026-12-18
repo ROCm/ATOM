@@ -253,7 +253,6 @@ class EngineCore:
                 local_proc_num=config.tp_size_local if config.is_multinode_tp else None,
                 on_worker_failure=self._send_engine_dead,
                 kv_progress_event=self._wake_event,
-                torch_profiler=config.torch_profiler_dir is not None,
             )
             self._post_model_load_hook()
             block_info = self.runner_mgr.call_func("get_num_blocks", wait_out=True)

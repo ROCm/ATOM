@@ -106,9 +106,6 @@ class MockConfig:
             "scheduler_delay_factor": 0.0,
             "prefill_admit_policy": "interval",
             "speculative_config": None,
-            # `Config`'s default: no torch profiler run (EngineCore reads it as
-            # it starts the workers, `process_env.gpu_worker_env`).
-            "torch_profiler_dir": None,
             # What `Config.__post_init__` declares for a state no prefill rebuilds.
             "state_rebuild": None,
             # What `Config` resolves: the env override, else the global default.
