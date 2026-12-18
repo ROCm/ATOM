@@ -336,28 +336,28 @@ def canonical_tool_parameters(schema):
     refs below it (their paths are not the root's). Everything else is kept.
     """
     pointed: dict = {}  # the local refs' paths, as a trie of segments
-    rebased = False
     stack = [schema]
     while stack:  # not recursive: keywords no check reads may nest deep
         node = stack.pop()
         if isinstance(node, list):
             stack.extend(node)
         elif isinstance(node, dict):
-            rebased = rebased or (node is not schema and "$id" in node)
             # Every local ref, of any length or spelling, as the grammar follows it.
             at = pointed
             for part in local_ref_path(node.get("$ref")) or ():
                 at = at.setdefault(part, {})
             stack.extend(node.values())
-    return _canonical(schema, pointed, collapse=not rebased)
+    return _canonical(schema, pointed, collapse=True, root=True)
 
 
-def _canonical(schema, at: dict | None, collapse: bool = True):
+def _canonical(schema, at: dict | None, collapse: bool, root: bool = False):
     """``canonical_tool_parameters`` for a node; ``at``, the refs' trie under
     its path, or None where no ref reaches below it; ``collapse``, whether a
-    lone ``anyOf`` may stand for its branch."""
+    lone ``anyOf`` may stand for its branch: not at or below a nested ``$id``,
+    which rebases the refs under it."""
     if not isinstance(schema, dict):
         return schema
+    collapse = collapse and (root or "$id" not in schema)
     out = dict(schema)
     for key in _MAPS:
         if isinstance(out.get(key), dict):
