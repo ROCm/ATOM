@@ -83,19 +83,14 @@ def _pointer(ref, root: dict):
         return root
     if not isinstance(ref, str) or not ref.startswith("#/"):
         return None
-    node = root
-    for part in ref_segments(ref):
-        if not isinstance(node, dict) or part not in node:
-            return None
-        node = node[part]
-    return node
+    return _node_at(ref_segments(ref), root)
 
 
 def _node_at(path: list[str], root):
     """The node ``path`` names from ``root``, across arrays too, or None."""
     node = root
     for part in path:
-        if isinstance(node, list) and part.isdigit() and int(part) < len(node):
+        if isinstance(node, list) and part.isdecimal() and int(part) < len(node):
             node = node[int(part)]
         elif isinstance(node, dict) and part in node:
             node = node[part]

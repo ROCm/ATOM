@@ -401,6 +401,29 @@ def test_a_ref_into_a_definitions_array_carries_what_it_refers_to():
     assert not feed(matcher([tool(params)]), HEAD + arg("a", '{"v": "x"}', "object"))
 
 
+def test_refs_into_the_parameters_cross_arrays():
+    """`#/properties/b/anyOf/0` names a node inside an array of the
+    parameters: an argument that is that ref, and one that holds it, are both
+    held to the branch."""
+    params = {
+        "type": "object",
+        "properties": {
+            "b": {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+            "c": {"$ref": "#/properties/b/anyOf/0"},
+            "a": {
+                "type": "object",
+                "properties": {"v": {"$ref": "#/properties/b/anyOf/0"}},
+                "required": ["v"],
+            },
+        },
+    }
+    assert feed(matcher([tool(params)]), HEAD + arg("c", "3", "number") + END_CALL)
+    assert not feed(matcher([tool(params)]), HEAD + arg("c", "x"))
+    good = HEAD + arg("a", '{"v": 3}', "object") + END_CALL
+    assert feed(matcher([tool(params)]), good)
+    assert not feed(matcher([tool(params)]), HEAD + arg("a", '{"v": "x"}', "object"))
+
+
 @pytest.mark.parametrize(
     "target, x",
     [
