@@ -27,7 +27,7 @@ All points use:
 
 | Point | plugin_poc recipe | What it serves | `ATOM_MONO_ENABLE` |
 |---|---|---|---|
-| C1 | `recipes/glm53/tp8-c1` | GLM mono decode for every MoE layer and the MTP draft layer (block-FP8 attention read as stored; ATOM's own GLM mono refuses this checkpoint), plus AITER's adaptive top-k for the DSA indexer decode | `1` |
+| C1 | `recipes/glm53/tp8-c1` | GLM mono decode for every MoE layer and the MTP draft layer (block-FP8 attention read as stored), plus AITER's adaptive top-k for the DSA indexer decode | `1` |
 | C2 | `recipes/glm53/tp8-c2` | the same as C1 for one or two requests per step | `1` |
 | C24 | `recipes/glm53/tp8-c24` | the adaptive top-k only; mono is off because it does not serve decode context parallel | `0` |
 
@@ -42,7 +42,7 @@ points, restart the server.
 | Hardware | 8x MI355X (`gfx950`) |
 | Docker image | `rocm/atom-dev:nightly_202612070634` |
 | Image digest | `sha256:5035759e31cc664274c45dc85a82d1e4dc31bfe26331dff250a0e7532d2ac999` |
-| ATOM | `main`, served from a checkout on `PYTHONPATH` |
+| ATOM | `main` at `68f3f4992e5c6730ef60810e8d956428ce23297c` (the commit every result below was measured on), served from a checkout on `PYTHONPATH` |
 | AITER | the image's (it already carries `aiter.plugin`) |
 | plugin_poc | `f58ed8c0745be1161f385a3f70388cc968578ff2` |
 | Model | `amd/GLM-5.3-Quark-MXFP4-AttnFP8` |
@@ -63,6 +63,7 @@ export ATOM_DIR=/workspace/ATOM
 export PLUGIN_DIR=/workspace/plugin_poc
 
 git clone https://github.com/ROCm/ATOM.git "${ATOM_DIR}"
+git -C "${ATOM_DIR}" checkout 68f3f4992e5c6730ef60810e8d956428ce23297c
 git clone https://github.com/aifw-kernel-poc/plugin_poc.git "${PLUGIN_DIR}"
 git -C "${PLUGIN_DIR}" checkout f58ed8c0745be1161f385a3f70388cc968578ff2
 
