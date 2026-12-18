@@ -758,12 +758,12 @@ def top_p_clear_of_groups(logits, temps, target, clear):
     return nearest.gather(1, miss.argmin(-1, keepdim=True)).squeeze(1)
 
 
-def _inverse_cdf(mass, order, u):
+def _inverse_cdf(mass, order, u, atol=0.0):
     """``(id, near)``: the id of ``order`` at which the running sum of
     ``mass`` in that order first exceeds ``u`` times the whole (past the end,
     the last id with mass), and whether that target lies within `_CUM_RTOL`
-    of a running sum it was compared against, so the verify's fp32 masses
-    may sample the next id."""
+    of a running sum it was compared against, or within ``atol`` of it, so
+    the verify's fp32 masses may sample the next id."""
     m = mass[order]
     cum = m.cumsum(0)
     target = u * float(cum[-1])
@@ -774,7 +774,9 @@ def _inverse_cdf(mass, order, u):
         at = int(torch.nonzero(m > 0)[-1])
     above = float(cum[at])
     below = float(cum[at - 1]) if at > 0 else 0.0
-    near = target - below <= _CUM_RTOL * below or above - target <= (_CUM_RTOL * above)
+    near = target - below <= max(_CUM_RTOL * below, atol) or above - target <= max(
+        _CUM_RTOL * above, atol
+    )
     return int(order[at]), near
 
 
@@ -794,7 +796,13 @@ def _sample_reference(p_row, q_row, stored_ids, weight, u):
         order = torch.cat((stored_ids, order[rest]))
     if not residual.sum() > 0:
         residual, order = p_row, torch.arange(vocab_size, device=p_row.device)
-    return _inverse_cdf(residual.cpu(), order.cpu(), u)
+        weight = 1.0
+    # The verify takes the residual off the stored ids as w (1 - p_f on
+    # them) and each tile's as its mass less its stored ids' (fp32), so its
+    # running sums carry an absolute error of a sum of at most 1 at w: where
+    # nearly all of p_f is on the stored ids and w is small (a forced stop
+    # deep in a block), that is no longer small against the residual.
+    return _inverse_cdf(residual.cpu(), order.cpu(), u, _MASS_ATOL * weight)
 
 
 #: How near its stopping probability h a block-rule coin may fall and still
