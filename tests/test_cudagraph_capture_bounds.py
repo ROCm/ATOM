@@ -326,7 +326,8 @@ def test_a_decode_instance_records_no_prefill_graphs(
     runner._record_prefill_req_graphs = lambda: events.append("request")
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty"))
     runner._record_prefill_graphs()
-    # Either way the eager cache is released, as main does on every instance.
+    # Either way the eager cache is released; main skipped that on a RapidServe
+    # decode instance.
     assert events == (["token", "request"] if records else []) + ["empty"]
 
 

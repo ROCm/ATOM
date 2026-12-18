@@ -337,6 +337,37 @@ def test_one_test_decides_a_regions_live_rows(
     assert live_prefill_rows(context, rows) == live
 
 
+def test_an_eager_indexer_call_runs_in_the_ops_own_frame(monkeypatch, step):
+    """An eager call pays no frame the op did not have on main: the body runs
+    in `sparse_attn_indexer`'s own frame, the recording's break only past one
+    `tr_graph` test."""
+    import sys
+
+    with atom_without_aiter() as load:
+        ix = load("atom.model_ops.indexer.indexer_forward")
+    metadata = _replay(step, 5, token_graph=False)
+    metadata.run_sparse = False
+    owner = SimpleNamespace(_indexer_fp4=False, use_nope_cache_fusion=True)
+    config = SimpleNamespace(
+        kv_cache_block_size=4,
+        dcp_config=SimpleNamespace(interleave_size=1),
+        compilation_config=SimpleNamespace(static_forward_context={"l": owner}),
+    )
+    monkeypatch.setattr(ix, "get_current_atom_config", lambda: config)
+    monkeypatch.setattr(ix, "get_dcp_world_size", lambda: 1)
+    monkeypatch.setattr(ix, "pcp_is_enabled", lambda: False)
+    callers = []
+
+    def write(q, k, weights, cache, slots, *norm):
+        callers.append(sys._getframe(1).f_code.co_name)
+        return q, weights
+
+    monkeypatch.setattr(ix, "indexer_nope_quant_and_cache", write)
+    step.tr_graph = None
+    ix.sparse_attn_indexer(**_indexer_args())
+    assert callers == ["sparse_attn_indexer"]
+
+
 @pytest.mark.parametrize(
     "prefill, recorder, broken",
     [
@@ -366,8 +397,8 @@ def test_the_indexer_breaks_a_prefill_recording_alone(
     )
     step.attn_metadata = SimpleNamespace(slot_mapping=None)
     assert ix.sparse_attn_indexer(**_indexer_args()) is None
-    # The region runs the body, not the op: no way back into the break.
-    assert breaks == (["_sparse_attn_indexer_body"] if broken else [])
+    # The region runs the op with `breaks=False`: no way back into the break.
+    assert breaks == (["sparse_attn_indexer"] if broken else [])
 
 
 def test_the_capture_step_is_a_request_less_dummy_prefill_of_the_bucket():
@@ -1167,6 +1198,60 @@ def test_a_padded_kda_split_writes_the_steps_checkpoints_as_forward_impl_does(
     assert kw == eager_kw
     for got, want in zip(args, eager_args):
         assert got is want or torch.equal(got, want)
+
+
+def test_a_padded_kda_split_pads_the_checkpoint_head_paths_rows(monkeypatch):
+    """The checkpoint-head path (`_prefill_kda`, a step with `kda_tokens`)
+    returns the step's rows and then its heads', which may be fewer than the
+    bucket's (here, with no heads, the step's alone): a replay pads them back
+    to the bucket's, its real rows the eager forward's, and writes the same
+    checkpoints."""
+    model = _kimi_model()
+    rows, bucket = 5, 8
+    torch.manual_seed(4)
+    hidden = torch.randn(bucket, HIDDEN)
+    metadata = _kda_metadata()
+    metadata.ssm_conv_state_len = 3
+    metadata.ssm_checkpoints = {
+        "kda_tokens": torch.arange(rows),
+        "rows": torch.tensor([0]),
+        "slots": torch.tensor([3]),
+        "offs": torch.tensor([3]),
+        "is_end": torch.tensor([True]),
+        "runtime": None,
+        "h_rows": torch.tensor([0]),
+    }
+    writes = []
+    monkeypatch.setattr(
+        model, "write_state_checkpoints", lambda h, *a, **kw: writes.append(h.clone())
+    )
+
+    def head_path(layer):
+        def prefill_kda(q, k, v, gate, beta, initial, ckpt):
+            n = ckpt["kda_tokens"].numel()
+            cut = (t[:, :n] for t in (q, k, v, gate, beta))
+            out, last = layer._run_kda(*cut, initial, None, True)
+            # The heads' states, apart from the final ones: what the
+            # checkpoints must be written from.
+            return out, last, last * 3
+
+        layer._prefill_kda = prefill_kda
+        return layer
+
+    calls = []
+    layer = head_path(_kda_layer(model, calls))
+    _kda_step(monkeypatch, model, layer, metadata, calls)
+    eager = layer._forward_impl(hidden[:rows].clone(), None)
+    layer = head_path(_kda_layer(model, calls))
+    _kda_step(monkeypatch, model, layer, metadata, calls)
+    hidden[rows:] = float("nan")
+    split = layer._forward_prefill_split(hidden, None)
+
+    assert split.shape == (bucket, HIDDEN)
+    torch.testing.assert_close(split[:rows], eager, rtol=1e-5, atol=1e-5)
+    assert len(writes) == 2
+    # From the heads' states (the stand-in's `last * 3`), as the eager forward.
+    torch.testing.assert_close(writes[1], writes[0])
 
 
 def test_the_kda_recordings_dummy_step_touches_no_state(monkeypatch):

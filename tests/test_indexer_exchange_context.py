@@ -160,7 +160,7 @@ def test_only_eligible_prefill_dispatches_the_exchange(
     fn = next(
         n
         for n in tree.body
-        if isinstance(n, ast.FunctionDef) and n.name == "_sparse_attn_indexer_body"
+        if isinstance(n, ast.FunctionDef) and n.name == "sparse_attn_indexer"
     )
     start = next(
         i
@@ -241,7 +241,7 @@ def test_only_eligible_prefill_dispatches_the_exchange(
     exec(  # noqa: S102 - production dispatch tail
         compile(module, str(PATH), "exec"), ns
     )
-    ns["_sparse_attn_indexer_body"](ns["topk_indices"])
+    ns["sparse_attn_indexer"](ns["topk_indices"])
     assert calls == (
         ["guard", "exchange"]
         if eligible
