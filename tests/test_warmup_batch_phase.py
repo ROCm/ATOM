@@ -33,6 +33,8 @@ def test_warmup_batch_is_a_prefill(
         max_num_batched_tokens=warmup_tokens,
         enable_dp_attention=True,
         speculative_config=None,
+        enable_dwdp=False,
+        parallel_config=SimpleNamespace(data_parallel_size=2),
     )
     runner.block_size = 16
     runner.label = "test"
@@ -94,6 +96,8 @@ def test_dp_decode_warmup_independent_of_mixed(
             if width > 1
             else None
         ),
+        enable_dwdp=False,
+        parallel_config=SimpleNamespace(data_parallel_size=dp_size),
     )
     runner.block_size, runner.label = 16, "test"
     seen, events = [], []
@@ -155,6 +159,8 @@ def test_every_stage_warms_up_on_the_rows_the_last_stage_does(
             enable_dp_attention=False,
             prefill_context_parallel_size=1,
             speculative_config=SimpleNamespace(use_dspark=lambda: True),
+            enable_dwdp=False,
+            parallel_config=SimpleNamespace(data_parallel_size=1),
         )
         if drafter is not None:
             runner.drafter = drafter
@@ -189,6 +195,8 @@ def test_a_block_drafter_warms_up_on_no_more_sequences_than_a_step_holds(
         enable_dp_attention=False,
         prefill_context_parallel_size=1,
         speculative_config=SimpleNamespace(use_dspark=lambda: True),
+        enable_dwdp=False,
+        parallel_config=SimpleNamespace(data_parallel_size=1),
     )
     runner.drafter = SimpleNamespace(is_block_drafter=True)
     runner.block_size, runner.label = 16, "stage"
@@ -352,3 +360,50 @@ def test_gdn_decode_before_state_allocation(
         assert metadata.qsa_metadata is None
         assert metadata.ple_metadata is None
         assert not extensions
+
+
+def test_warmup_agrees_on_a_mega_moe_timeout_after_the_dummy_forward(
+    runner_module, monkeypatch
+):
+    # The startup dummy forward is MegaMoE's first big-M launch: a wait it
+    # timed out on is agreed and reset right after it, not at the first request.
+    runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner.config = SimpleNamespace(
+        max_model_len=4096,
+        max_num_seqs=8,
+        max_num_batched_tokens=4096,
+        enable_dp_attention=False,
+        speculative_config=None,
+        enable_dwdp=False,
+        parallel_config=SimpleNamespace(data_parallel_size=1),
+    )
+    runner.block_size = 16
+    runner.label = "test"
+    runner.tokenID_processor = SimpleNamespace(clean=lambda: None)
+    runner.warmup_max_tokens = lambda: 4096
+    order = []
+    runner.forward = lambda batch: order.append("forward")
+    runner.sp_mega_moe = SimpleNamespace(
+        after_warmup=lambda *stage: order.append(("after_warmup", stage))
+    )
+    monkeypatch.setattr(
+        runner_module, "get_dp_group", lambda: SimpleNamespace(world_size=1)
+    )
+    monkeypatch.setattr(runner_module.torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        runner_module.torch.cuda, "reset_peak_memory_stats", lambda: None
+    )
+
+    runner.warmup_model()
+
+    assert order == ["forward", ("after_warmup", ())]
+
+
+def test_capture_agrees_on_a_mega_moe_timeout_after_its_warmup_runs(runner_module):
+    # Capture's warmup runs call the model outside before_step; a MegaMoE wait
+    # they timed out on is agreed and reset once capture is done.
+    import inspect
+
+    src = inspect.getsource(runner_module.ModelRunner.capture_cudagraph)
+    tail = src[src.index("_record_prefill_graphs") :]
+    assert 'after_warmup("CUDA-graph capture warmups")' in tail

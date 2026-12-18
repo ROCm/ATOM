@@ -74,7 +74,7 @@ def fptr(fp, name):
     return hx.sload64(fp + i64(FPTRS.index(name) * 8))
 
 
-def tp_epoch_begin(recv, fp, rank):
+def tp_epoch_begin(recv, fp, rank, wv):
     """(this step's receive bases, its epoch). Step e uses half e & 1 of every rank's receive buffer; this rank zeroes its
     own other half (the next step's) now: a peer writes there only in step e + 1, which it reaches after this rank's step-e
     pushes (issued after these stores drained at the first handoff), and every step-e word for this rank lands before this
@@ -82,7 +82,7 @@ def tp_epoch_begin(recv, fp, rank):
     ep = hx.gload(fptr(fp, "tpep"), fx.Int32)
     half = i64(ep & 1) * RECV_HALF
     other = recv[rank] + i64((ep + 1) & 1) * RECV_HALF
-    t = hx.opaque_v(fx.thread_idx.x)
+    t = hx.thread_id(wv)
     b = hx.opaque_s(fx.block_idx.x)
     zv = fx.Vector.from_elements([fx.Int32(0)] * 4, fx.Int32)
     n16 = RECV_HALF // 16
@@ -93,9 +93,9 @@ def tp_epoch_begin(recv, fp, rank):
 
 
 @ASTRewriter.transform
-def tp_epoch_end(fp, ep):
+def tp_epoch_end(fp, ep, wv):
     """The next step's epoch (CTA 0 thread 0, after the last handoff: every CTA read this step's at its start)."""
-    t = hx.opaque_v(fx.thread_idx.x)
+    t = hx.thread_id(wv)
     b = hx.opaque_s(fx.block_idx.x)
     if (b == 0) & (t == 0):
         hx.gstore(fptr(fp, "tpep"), ep + 1)
@@ -128,11 +128,11 @@ def cwith(c, **kw):
     return c.with_(**kw) if isinstance(c, LazyC) else dict(c, **kw)
 
 
-def entry_front(fp, sm, b, row, ne, topk):
+def entry_front(fp, sm, b, wv, row, ne, topk):
     """A segment entry's attention front (front CTAs): the block state (dR / dy / dpre / dpost / dcomb) through the
     attention front of layer-table row `row` (its a* weights) -> axn / x8 / xs / the gates; R kept in LDS (first)."""
     nof = fx.Int32(0) != fx.Int32(0)
-    tq = hx.opaque_v(fx.thread_idx.x)
+    tq = hx.thread_id(wv)
     cu = dict(t=tq, b=b, w=tq // 32, l=tq % 32, sm=sm + FRONT_LDS_OFF, rms_eps=D.RMS_EPS, hc_eps=1e-6, norm_eps=D.RMS_EPS,
               R=fptr(fp, "dR"), y=fptr(fp, "dy"), pre=fptr(fp, "dpre"), post=fptr(fp, "dpost"), comb=fptr(fp, "dcomb"),
               fnh=ltab(fp, row, "afnh")(), fnl=ltab(fp, row, "afnl")(), hsc=ltab(fp, row, "ahsc")(),
@@ -194,16 +194,18 @@ def iprefetch(kb):
         llvm.inline_asm(None, [], f"s_prefetch_inst_pc_rel {off}, null, 31", "", has_side_effects=True)
 
 
-def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sources=""):
+def build(TR, rank, scale_copy, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sources=""):
     """The step kernel for TR target rows (TR // 6 requests) and trd draft rows (5 a request); NL target layers (NL < 40
     and ndr 0: a bring-up / shadow build of the first layers only). part: "all" (one launch), or the step as two launches
     on one stream: "target" (entry, target layers, head, sampling, verification) then "draft" (draft context, metadata,
-    draft layers, draft head, Markov) -- the host reads the verdict after the first while the second runs.
+    draft layers, draft head, Markov) -- the host reads the verify_outcome after the first while the second runs.
+    scale_copy: the WMMA scale operands through the identity DPP copy (``hx.scale_copy``), in the kernel's name.
     sources: the kernel sources' digest (the runner's atom.mono.plan.build_key.source_digest of this directory). Every
     parameter is in `keyed`, which the kernel and the launcher reference: all of them reach FlyDSL's JIT cache key (an edit to a helper
     the cache walk does not reach still rebuilds)."""
     assert part in ("all", "target", "draft")
-    keyed = (("TR", TR), ("rank", rank), ("NL", NL), ("ndr", ndr), ("trd", trd), ("part", part), ("sources", sources))
+    keyed = (("TR", TR), ("rank", rank), ("NL", NL), ("ndr", ndr), ("trd", trd), ("part", part), ("sources", sources),
+             ("scale_copy", scale_copy))
     L = smem_layout(TR)
     TPG = TR * 10 // 3
     stx = hx.stx_dev
@@ -212,12 +214,18 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
     TRD = TR if trd is None else trd
     LD = smem_layout(TRD)
 
-    @flyc.kernel(known_block_size=[THREADS, 1, 1])
+    RUNS_TARGET = part == "target" or (part == "all" and NDR > 0)   # the launch runs tail.target / tail.draft
+    RUNS_DRAFT = NDR > 0 and part != "target"
+
+    @flyc.kernel(known_block_size=[THREADS, 1, 1], name="step_scale_copy" if scale_copy else "step")
     def body(recv0: Int64, recv1: Int64, recv2: Int64, recv3: Int64, cnt: Int64, st: Int64, scale: fx.Float32, fp: Int64,
              tp: Int64):
         recv = [recv0, recv1, recv2, recv3]
+        wv = hx.wave_of(fx.thread_idx.x)   # the thread index's one read: every stage's from wv (hx.thread_id)
         hx.timeout_counter(fptr(fp, "cyc"))   # (poll-timeout counter: hx.note_timeout; this trace's only)
-        recv, tep = tp_epoch_begin(recv, fp, rank)
+        hx.scale_copy(scale_copy)
+        tailp = ST.entry_ptrs(tp, _ctxtab(fp, NDR), RUNS_TARGET, RUNS_DRAFT)
+        recv, tep = tp_epoch_begin(recv, fp, rank, wv)
         for si in range_constexpr(len(SEGS)):   # layer segments, each its own loop and body (kind 1: target, 4: draft)
             seg_lo, seg_hi, seg_kind = SEGS[si]
             DRS = (seg_kind & 4) != 0
@@ -226,7 +234,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
                 # the target entry: SinglePassHCState.from_embeddings (R = 4 copies of the token's embedding, pre = (1, 0, 0, 0),
                 # y = 0, post = 0, comb = I: stage_block_state with W = 1), then layer 0's attention front (its a*: layer-table
                 # row TENTRY_ROW): x8 / xs / the attention gates, R kept in LDS (layer 0's FFN front: first = 0)
-                t = hx.opaque_v(fx.thread_idx.x)
+                t = hx.thread_id(wv)
                 b = hx.opaque_s(fx.block_idx.x)
                 sm = hx.lds_base()
                 TCNT = cnt + i64((NL + NDR) * LCB)
@@ -235,27 +243,27 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
                                           comb=fptr(fp, "dcomb")), TR, 1)
                 handoff(TCNT + i64(LY.TARGET_STATE), t, False)
                 if b < FS.FRONT_CTAS:
-                    entry_front(fp, sm, b, TENTRY_ROW, FS.NE, FS.TOPK)
+                    entry_front(fp, sm, b, wv, TENTRY_ROW, FS.NE, FS.TOPK)
                 handoff(TCNT + i64(LY.TARGET_FRONT), t, False)
             TRx = TRD if DRS else TR
             Lx = LD if DRS else L
             DSUF = "_d" if DRS else ""
             RNE, RTOPK = (DRAFT_NE, DRAFT_TOPK) if DRS else (FS.NE, FS.TOPK)   # the segment's router shape
             if fx.const_expr(DRS):
-                t = hx.opaque_v(fx.thread_idx.x)
+                t = hx.thread_id(wv)
                 b = hx.opaque_s(fx.block_idx.x)
                 sm = hx.lds_base()
                 TCNT = cnt + i64((NL + NDR) * LCB)
                 if fx.const_expr(part == "all"):
                     if t == 0:
                         hx.gstore(st + i64(b) * (32 * 8) + i64(25 * 8), hx.clock())
-                    ST.target(tp, t, b, sm, st, TCNT, recv, rank, head_d=4, ctx=fptr(fp, "ctxtab"), T=TR)
+                    ST.target(tp, wv, b, sm, st, TCNT, recv, rank, tailp, head_d=4, T=TR)
                 # the draft context KV (main_proj .. ring) from the target loop's taps
-                # (the draft context KV runs inside the target sampling's exchanges: ST.target(ctx=...))
+                # (the draft context KV runs inside the target sampling's exchanges: tail.entry_ptrs' ctx)
                 # the draft entry: the draft block's metadata from this step's verify, its block state, then draft stage 0's
                 # attention front (layer-table row NL + NDR)
                 if b == 0:
-                    CX.draft_meta(dict(t=t, verdict=ST.tptr(tp, "verdict"), rpos=fptr(fp, "rpos"), dgeom=fptr(fp, "dgeom"),
+                    CX.draft_meta(dict(t=t, verify_outcome=ST.tptr(tp, "verify_outcome"), rpos=fptr(fp, "rpos"), dgeom=fptr(fp, "dgeom"),
                                        kvw=fptr(fp, "kvw"),
                                        kmeta_d=fptr(fp, "kmeta_d"), kvw_d=fptr(fp, "kvw_d"), rpos_d=fptr(fp, "rpos_d")),
                                   TRD // DSPARK_W, DSPARK_W)
@@ -264,11 +272,11 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
                                           comb=fptr(fp, "dcomb")), TRD // DSPARK_W, DSPARK_W)
                 handoff(TCNT + i64(LY.DRAFT_STATE), t, False)
                 if b < FS.FRONT_CTAS:
-                    entry_front(fp, sm, b, NL + NDR, DRAFT_NE, DRAFT_TOPK)
+                    entry_front(fp, sm, b, wv, NL + NDR, DRAFT_NE, DRAFT_TOPK)
                 handoff(TCNT + i64(LY.DRAFT_FRONT), t, False)
             for Ly in range(seg_lo, seg_hi):
                 kind = seg_kind
-                t = hx.opaque_v(fx.thread_idx.x)
+                t = hx.thread_id(wv)
                 b = hx.opaque_s(fx.block_idx.x)
                 w = t // 32
                 l = t % 32
@@ -391,7 +399,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
                         def fsel(n0, n1):
                             ix = isf.select(fx.Int32(FPTRS.index(n0) * 8), fx.Int32(FPTRS.index(n1) * 8))
                             return hx.sload64(fp + i64(ix))
-                        tq = hx.opaque_v(fx.thread_idx.x)
+                        tq = hx.thread_id(wv)
                         cu = dict(t=tq, b=b, w=tq // 32, l=tq % 32, sm=sm + FRONT_LDS_OFF, rms_eps=D.RMS_EPS, hc_eps=1e-6, norm_eps=D.RMS_EPS,
                                   R=fsel("R", "Rout"), y=fsel("y1", "y2"), pre=fsel("pre", "npre"), post=fsel("post", "npost"),
                                   comb=fsel("comb", "ncomb"), fnh=fsel("fnh", "afnh"), fnl=fsel("fnl", "afnl"),
@@ -426,7 +434,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
                         # the FFN front's idle CTAs: the shared expert's UG, K split over SHE_CTAS CTAs a unit, once every front
                         # CTA's x8 is out (the front leaves most CTAs idle)
                         if (hf == 0) & (b >= FS.FRONT_CTAS) & (b < FS.FRONT_CTAS + ((TRx + MS.MAXTOK - 1) // MS.MAXTOK) * MS.NUG * MS.SHE_CTAS):
-                            tq3 = hx.opaque_v(fx.thread_idx.x)
+                            tq3 = hx.thread_id(wv)
                             if tq3 == 0:
                                 hx.wait_count(lambda: lc + i64(LY.X8_PUB), FS.FRONT_CTAS, 6)
                             gpu.barrier()
@@ -438,7 +446,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
                         iprefetch(16)   # the routed MoE
                         handoff(lc + i64(LY.FRONT), t, True)
                         mfx8, mfxs, mwts, mout, mid8, midc = [fptr(fp, k) for k in ("fx8", "fxs", "wts", "mout", "mid8", "midc")]
-                        tq2 = hx.opaque_v(fx.thread_idx.x)
+                        tq2 = hx.thread_id(wv)
                         cm = LazyC({'shplane': (lambda Ly=Ly: ltab(fp, Ly, 'shplane')())},   # (re-read at its uses: not live across the layer)
                                    t=tq2, b=b, w=tq2 // 32, l=tq2 % 32, sm=sm + FRONT_LDS_OFF, NP=TRx * RTOPK, topk=RTOPK, nexp_max=96,
                                    w13=ltab(fp, Ly, "mw13")(), s13=ltab(fp, Ly, "ms13")(), w2=ltab(fp, Ly, "mw2")(), s2=ltab(fp, Ly, "ms2")(), x8=mfx8, xs=mfxs, ids=fptr(fp, 'ids'), wts=mwts, out=mout,
@@ -447,34 +455,35 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
                         gpu.barrier()
                         handoff(lc + i64(LY.MOE_DONE), t, True)
                         # TP2 payload = the MoE output rows, result -> y2 (the attention front's y)
-                        MS.moe_combine(dict(t=hx.opaque_v(fx.thread_idx.x), b=b, out=fptr(fp, "mout"), topk=RTOPK), TRx, sm)
+                        MS.moe_combine(dict(t=hx.thread_id(wv), b=b, out=fptr(fp, "mout"), topk=RTOPK), TRx, sm)
                         tp_allreduce(cwith(c, tpout=fptr(fp, "tp2out"), ytgt=fptr(fp, "y2")), par * 2 + 1, 2 * Ly + 2)
                         gpub(lc + i64(LY.TP2_GROUPS), b, t)
                 handoff(lc + i64(LY.LAYER_END), t, True)
                 if fx.const_expr((kind & 1) != 0):   # the target body: the draft context taps (read before the next front rewrites aRout)
                     if (ltab(fp, Ly, "lflags")() & fx.Int64(16)) != fx.Int64(0):
                         tap0 = NL - 4
-                        CX.stage_tap1(dict(t=hx.opaque_v(fx.thread_idx.x), b=b, aux8=fptr(fp, "aux8"), auxs=fptr(fp, "auxs")),
+                        CX.stage_tap1(dict(t=hx.thread_id(wv), b=b, aux8=fptr(fp, "aux8"), auxs=fptr(fp, "auxs")),
                                       TRx, Ly - tap0, fptr(fp, "aRout"))
                 stamp(18)
         if fx.const_expr(part == "target"):   # the step's first launch ends with the head, sampling and verification
-            t = hx.opaque_v(fx.thread_idx.x)
             b = hx.opaque_s(fx.block_idx.x)
             sm = hx.lds_base()
-            if t == 0:
+            if hx.thread_id(wv) == 0:
                 hx.gstore(st + i64(b) * (32 * 8) + i64(25 * 8), hx.clock())
-            ST.target(tp, t, b, sm, st, cnt + i64((NL + NDR) * LCB), recv, rank, head_d=4,
-                     ctx=_ctxtab(fp, NDR), T=TR)
+            ST.target(tp, wv, b, sm, st, cnt + i64((NL + NDR) * LCB), recv, rank, tailp, head_d=4, T=TR)
         if fx.const_expr(NDR > 0 and part != "target"):
-            t = hx.opaque_v(fx.thread_idx.x)
             b = hx.opaque_s(fx.block_idx.x)
             sm = hx.lds_base()
-            if t == 0:
+            if hx.thread_id(wv) == 0:
                 hx.gstore(st + i64(b) * (32 * 8) + i64(26 * 8), hx.clock())
-            ST.draft(tp, t, b, sm, st, cnt + i64((NL + NDR) * LCB), recv, rank, head_d=4)
-        tp_epoch_end(fp, tep)
+            ST.draft(tp, wv, b, sm, st, cnt + i64((NL + NDR) * LCB), recv, rank, tailp, head_d=4)
+        tp_epoch_end(fp, tep, wv)
         hx.timeout_counter(None)
+        hx.scale_copy(None)
         _ = keyed
+
+    # the launch's dynamic LDS bytes (what ``config.admission_refusal`` asks the runtime to fit CTAs with)
+    SMEM = max(L["LDS"], ST.HEAD_LDS if ndr else 0, FRONT_LDS_OFF + max(FS.FRONT_LDS, MS.MOE_LDS), RKOFF + FS.RK_BYTES)
 
     @flyc.jit
     def launch(recv0: Int64, recv1: Int64, recv2: Int64, recv3: Int64, cnt: Int64, st: Int64, scale: fx.Float32, fp: Int64,
@@ -483,6 +492,6 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
         attention softmax scale; fp: the pointer table (FPTRS, ATAB, layer rows); tp: the step tail's table."""
         _ = keyed
         body(recv0, recv1, recv2, recv3, cnt, st, scale, fp, tp).launch(
-            grid=(CTAS,), block=(THREADS,), smem=max(L["LDS"], ST.HEAD_LDS if ndr else 0, FRONT_LDS_OFF + max(FS.FRONT_LDS, MS.MOE_LDS), RKOFF + FS.RK_BYTES), cluster=(CL, 1, 1), stream=stream)
+            grid=(CTAS,), block=(THREADS,), smem=SMEM, cluster=(CL, 1, 1), stream=stream)
 
-    return launch, dict(L, TPG=TPG)
+    return launch, dict(L, TPG=TPG, SMEM=SMEM)

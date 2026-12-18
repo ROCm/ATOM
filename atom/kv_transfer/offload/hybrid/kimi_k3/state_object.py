@@ -19,6 +19,8 @@ from typing import Any
 
 import torch
 
+from atom.kv_transfer.offload.metadata import opaque_record_format, opaque_record_shape
+
 logger = logging.getLogger("atom")
 
 
@@ -63,8 +65,9 @@ def _local_cpu_lru(storage_manager):
 class StateByteCodec:
     """Pack/unpack one entry's state and move it through `storage_manager`.
 
-    An opaque flat uint8 blob: the x-packed / strided / multi-plane state
-    layouts cannot be expressed in LMCache's token-major model at all.
+    One opaque ``EC_TD`` record of shape ``(1, nbytes)`` whose bytes are read
+    flat: the x-packed / strided / multi-plane state layouts cannot be
+    expressed in LMCache's token-major model at all.
 
     The two directions read different things by design: a store gathers the
     checkpoint's PAGE units (`page_unit_views`, where #2045 keeps the image), a
@@ -119,6 +122,9 @@ class StateByteCodec:
             self.entry_bytes / (1 << 20),
         )
 
+    def close(self) -> None:
+        """Nothing to release: the CPU pool is the storage manager's."""
+
     def bind_storage_manager(self, storage_manager) -> None:
         self._local_cpu = _local_cpu_lru(storage_manager)
         self._storage = storage_manager
@@ -157,7 +163,8 @@ class StateByteCodec:
             torch.uint8,
         )
 
-    def put(self, h: int, unit_ids, on_source_released=None) -> bool:
+    def put(self, h: int, unit_ids, on_source_released=None, deadline=None) -> bool:
+        # Its connector sets no `deadline` (`_state_transfer_deadline`).
         # Bound state independently of KV while retaining the shared allocator.
         # Only stores serialize; a load holds its MemoryObj reference while
         # unpacking, so removing its cache entry cannot free live bytes.
@@ -277,12 +284,7 @@ class StateByteCodec:
         # and shrinking the CPU pool one entry per failure. `get` guards its own
         # reference with `finally` for the same reason.
         try:
-            segments = getattr(self._backend, "page_unit_segments", None)
-            if callable(segments):
-                ptrs, sizes = segments(unit_ids)
-                self._staged.pack_segments(ptrs, sizes, obj)
-            else:
-                self._staged.pack(self._backend.page_unit_views(unit_ids), obj)
+            self._staged.pack_units(self._backend, unit_ids, obj)
             # Source first: `pack` has synchronized the stream that reads the
             # units, so nothing on the device touches them from here.
             if on_source_released is not None:
@@ -293,7 +295,7 @@ class StateByteCodec:
             raise
         return True
 
-    def get(self, h: int, slot) -> bool:
+    def get(self, h: int, slot, deadline=None) -> bool:
         """Load one image back into `slot`. False on a miss.
 
         `slot` is whatever the bound backend addresses an entry by, and is
@@ -358,17 +360,13 @@ class StateByteCodec:
         return None
 
     def _allocate(self, nbytes: int) -> Any:
-        from lmcache.v1.memory_management import MemoryFormat
-
-        # `fmt` is inert (shape/dtype force a flat blob); passed only because
-        # `MixedMemoryAllocator.allocate` rejects anything outside its tensor
-        # formats. `busy_loop=False` because this is a *store*: LMCache warns
+        # `busy_loop=False` because this is a *store*: LMCache warns
         # busy_loop "should only be used for retrieve" (concurrent stores
         # deadlock), yet defaults it True -- under which a full pool spins
         # forever instead of returning the None this caller handles.
         return self._storage.allocate(
-            torch.Size([nbytes]),
+            opaque_record_shape(nbytes),
             torch.uint8,
-            fmt=MemoryFormat.KV_2LTD,
+            fmt=opaque_record_format(),
             busy_loop=False,
         )

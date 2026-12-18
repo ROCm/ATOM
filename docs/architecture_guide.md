@@ -136,8 +136,8 @@ is specific to one model, and a model that uses neither runs exactly as before.
   (`VerifyHead.samples_step`: nothing reads the logits but each row's pick --
   no logprobs, structured output or required channel, exact or forced
   acceptance -- every request verifies the full draft span, and the rows are
-  all greedy or all sampled the ways the head draws, `samples` /
-  `draws_top_p(rows)`: the mono LM head draws a row within its top-p in the
+  all greedy or all sampled the ways the head samples, `samples` /
+  `samples_top_p(rows)`: the mono LM head samples a row within its top-p in the
   launch, `atom/mono/lm_head/top_p*.py`) and
   no lossless drafter verifies a sampled step by the probability ratio;
   otherwise, or where it gives None, the logits (`ModelRunner.compute_logits`,
@@ -171,7 +171,7 @@ its cache, Engram staging (`EngramStep.served_by_round`), the DSpark proposer
 and the model's forward all read it, so they agree on every step.
 
 DeepSeek-V4.1's high-interactivity monokernels (`atom/models/deepseek_v41/mono/hi_*.py`,
-`round/`, the FlyDSL runtime in `hi/`; `ATOM_DSV41_MONO_HI`, on by default where
+`round/`, the FlyDSL runtime in `hi/`; on only with `ATOM_DSV41_MONO_HI=1`, where
 `hi_gate` says they serve: MI355X at TP2, TP4 or TP8) use all three: `hi_dispatch` wraps the model
 (`HiDecodeModel`, whose verify head, `HiVerifyHead`, takes the in-graph head and
 post-verify's outputs, `round/post_verify.py`), and `round.HiRound` is its decode round
@@ -222,7 +222,12 @@ ATOM uses a multi-process design with ZMQ sockets for inter-process communicatio
 | Input | `ROUTER` (CoreManager) / `DEALER` (EngineCore) | CoreManager → EngineCore | Send requests and control commands |
 | Control | `ROUTER` (CoreManager) / `DEALER` (EngineCore) | CoreManager → EngineCore | Serialized utility and collective-RPC commands |
 | Output | `PUSH` (EngineCore) / `PULL` (CoreManager) | EngineCore → CoreManager | Return finished sequences and stream outputs |
+| Worker forward output | `PUSH` (TP rank 0) / `PULL` (AsyncIOProcManager) | ModelRunner → AsyncIOProcManager | Rank 0's forward results |
+| Worker KV output | one `PUSH` / `PULL` pair per TP rank | ModelRunner → AsyncIOProcManager | Each rank's KV completion answer |
 | Worker RPC output | one `PUSH` / `PULL` pair per TP rank | ModelRunner → AsyncIOProcManager | One correlated collective-RPC reply per worker |
+| KV progress doorbell | one `PULL` per engine, one `PUSH` per worker | offload load pool → EngineCore | Only on an engine that runs step hooks (`EngineCore.runs_step_hooks`; not the P/D or PP cores) where `progress_doorbell.enabled` (`ATOM_OFFLOAD_LOAD_EVENT_WAIT` and an offload tier that loads early): bound before its workers start and stopped by its `exit` (`progress_doorbell.serve`); a worker connects only to the address it is handed (`progress_doorbell.connect`) |
+
+A worker sends on its three output channels from its main thread (`PushSender`, no lock): a handoff to a sender thread waits for the GIL the main thread holds, measured at up to a switch interval (5 ms) on rank 0's forward results.
 
 **Process hierarchy:**
 
@@ -232,7 +237,7 @@ ATOM uses a multi-process design with ZMQ sockets for inter-process communicatio
 
 **Data-parallel variant** (`DPEngineCoreProc`):
 
-When `data_parallel_size > 1`, each EngineCore process is a `DPEngineCoreProc` that synchronizes with other DP ranks via `torch.distributed.all_reduce` on a Gloo process group. The `busy_loop()` override ensures all DP ranks stay in lockstep: a rank with no request runs a step with none (`dummy_execution()`) in the group's phase, to keep NCCL collectives synchronized.
+When `data_parallel_size > 1` (and not `--enable-dwdp`, whose engines each step on their own as a plain `EngineCore`), each EngineCore process is a `DPEngineCoreProc` that synchronizes with other DP ranks via `torch.distributed.all_reduce` on a Gloo process group. The `busy_loop()` override ensures all DP ranks stay in lockstep: a rank with no request runs a step with none (`dummy_execution()`) in the group's phase, to keep NCCL collectives synchronized.
 
 ### Collective worker RPC
 
@@ -261,9 +266,24 @@ memory release/resume, its profiler, KV allocation, graph capture, dummy
 forwards -- has EngineCore state around it that a direct call would bypass.
 Pipeline-parallel and prefill/decode-disaggregated engines are also rejected
 because their engine processes are not one-to-one DP ranks.
-RPC targets must not perform cross-DP collectives: each EngineCore dequeues
-control work independently, so another DP engine may already be waiting in the
-busy loop's state all-reduce.
+RPC targets (`collective_rpc`) must not perform cross-DP collectives: each EngineCore dequeues
+control work independently, so another DP engine may already be waiting in the busy loop's state
+all-reduce. A command that has to (one that runs the model's collectives across the DP engines, such
+as a CUDA graph recapture) is a utility command sent with `dp_sync=True`
+(`CoreManager.broadcast_utility_command_sync(cmd, ..., dp_sync=True)`; not for weight updates or KV
+changes). `CoreManager` sends one `dp_sync` command at a time (the next waits on a lock until the
+previous one is answered or has timed out), so two callers' commands cannot reach two engines in
+opposite orders and each engine needs one slot. A DP engine holds the command in its slot (`hold_group_command`), and the
+busy loop's DP vote carries it: the same all-reduce as the other flags carries
+``(ready_id, -ready_id, expired)``, where ``ready_id`` is the id derived from the command's
+`request_id` (the same on every engine) if this rank holds it and is in `busy_loop`, or ``0`` if it
+lacks the command or is inside `hold_round`. When ``head > 0`` and ``head == -neg_head``, every rank
+is ready with the same command: all of them run it in that round through `dispatch_command`, held or
+not (`_sync_dp_state` returns it with the other flags), then re-vote on the next round. The deadline
+is decided by the reduced vote (never applied locally by one rank's clock alone), so a command that
+is past it before every engine had it fails on all of them and runs on none; a late copy of any of
+the last 64 expired commands is not held and is answered with the same error on arrival, so the caller
+hears from every engine that nothing ran. An engine without a DP group just runs the command.
 
 Direct, SHM, IPC and RDMA (``AsyncLLMEngine.receive_weights_rdma``) weight
 updates are fenced sessions. The first bucket stops serving; CoreManager clears

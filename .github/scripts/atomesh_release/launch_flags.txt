@@ -1,0 +1,19 @@
+# The `atomesh launch` flags recipes are written against (the DeepSeek-V4.1
+# vLLM P/D recipe's, for one). A wheel whose `atomesh launch --help` lacks one
+# of them is not published: smoke.sh reads this list. `--prefill` is not here
+# because it is read before clap and so not in the help; pd_smoke.py passes it.
+--pd-disaggregation
+--backend
+--decode
+--prefill-policy
+--decode-policy
+--dp-sticky-rebalance-factor
+--dp-sticky-rebalance-slack
+--disable-circuit-breaker
+--request-timeout-secs
+--health-check-timeout-secs
+--queue-size
+--worker-startup-timeout-secs
+--prometheus-host
+--prometheus-port
+--model-path

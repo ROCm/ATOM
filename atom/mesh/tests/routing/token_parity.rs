@@ -204,7 +204,6 @@ async fn tokenize(
             Some(MODEL.to_string()),
             app,
             body.as_deref(),
-            true,
         )
         .map(|(payload, _)| payload.token_ids)
         .map_err(|response| response.status().to_string())

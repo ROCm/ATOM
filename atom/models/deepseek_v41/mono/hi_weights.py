@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The hi programs' weights from the tensors ATOM loaded (no second read of the checkpoint).
 
 ``block_tensors``: a target layer's or a DSpark draft stage's tensors on this TP rank, in the checkpoint's form and
@@ -20,7 +21,7 @@ at load by byte permutations only, undone or followed here:
   order, which is the hi runtime's unit order (``gemv.pack_weight``), so the packs are ATOM's bytes, read in place;
   the E8M0 codes in aiter's ``shuffle_scale`` order, read in place too (``expert_packs``).
 
-The CPU check holds these packs to the checkpoint's, byte for byte (``tests/test_deepseek_v41_mono_hi_weights.py``).
+``tests/compile_only/test_deepseek_v41_mono_hi_weights.py`` holds these packs to the checkpoint's, byte for byte.
 """
 
 from __future__ import annotations
@@ -268,8 +269,12 @@ def expert_packs(
     return out
 
 
-# packed key -> (the ATOM block's parameter or buffer, its rows): the plain bf16 / f32 tensors the hi runtime packs
-# as ATOM keeps them (``layer_impl.pack``: the checkpoint's tensors, converted to the dtype ATOM holds them in)
+# packed key -> (the ATOM block's parameter, its rows): the plain bf16 / f32 tensors the hi runtime packs as ATOM
+# keeps them (``layer_impl.pack``: the checkpoint's tensors, converted to the dtype ATOM holds them in). Parameters
+# only: a buffer ATOM derives at load (``EngramOp.gate_weight``, the Engram gate's ``q_weight * k_weight``) is ATOM's
+# copy (re-derived after an update by ``weight_refresh.refresh_model_copies``, not by the hi install), so ``eng.gw``
+# keeps the hi runtime's own product (``layer_impl.pack``: the same bits; a derived buffer the install registers and
+# rebuilds, ``hi_runner``)
 PLAIN = {
     "router.w": ("ffn.gate.weight", None),
     "router.bias": ("ffn.gate.e_score_correction_bias", None),
@@ -284,11 +289,13 @@ PLAIN = {
     "q_norm.g": ("attn.q_norm.weight", None),
     "kv_norm.g": ("attn.kv_norm.weight", None),
     "attn.sink": ("attn.attn_sink", None),
-    "eng.gw": ("engram.gate_weight", None),
     "idx.wproj": ("attn.indexer.weights_proj.weight", None),
     # the compressor's wkv and (ratio 2) wgate: ATOM's fused wkv_gate, wkv rows first
     "comp.wkv": ("attn.compressor.wkv_gate.weight", (0, 512)),
     "comp.wgate": ("attn.compressor.wkv_gate.weight", (512, 1024)),
+    # the compressor's norm and the indexer's k_norm (``Compressor.pack``)
+    "comp.norm": ("attn.compressor.norm.weight", None),
+    "comp.knorm": ("attn.indexer.k_norm.weight", None),
 }
 
 
@@ -296,7 +303,7 @@ def alias_plain(block, packed: dict) -> int:
     """``packed``'s plain tensors (``PLAIN``) replaced by ``block``'s (a target layer or a draft stage of ATOM's model)
     where those hold the same bytes (contiguous, the same dtype and size); the others keep their packs. -> the number
     aliased."""
-    tensors = {**dict(block.named_parameters()), **dict(block.named_buffers())}
+    tensors = dict(block.named_parameters())
     n = 0
     for key, (name, rows) in PLAIN.items():
         ours, theirs = packed.get(key), tensors.get(name)

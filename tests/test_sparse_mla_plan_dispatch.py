@@ -12,6 +12,15 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
+# The production tuple's order (sparse_mla_head_groups); WORK is aiter's argument order.
+PERSISTENT_WORK_BUFFERS = (
+    "work_meta_data",
+    "work_indptr",
+    "work_info_set",
+    "reduce_indptr",
+    "reduce_final_map",
+    "reduce_partial_map",
+)
 WORK = (
     "work_meta_data",
     "work_info_set",
@@ -71,7 +80,7 @@ def production(monkeypatch):
     namespace = {
         "torch": torch,
         "AttentionMetaData": SimpleNamespace,
-        "PERSISTENT_WORK_BUFFERS": WORK,
+        "PERSISTENT_WORK_BUFFERS": PERSISTENT_WORK_BUFFERS,
         "envs": SimpleNamespace(ATOM_MLA_PAGE_SIZE=1),
         "NONPS_MAX_Q_ROWS": 32768,
         "_dcp_sparse_prefill_width_warned": False,
@@ -461,7 +470,7 @@ def test_work_plan_preserves_transport_granularity(
         "sparse_prefill_kv_granularity": granularity,
         "AttentionMetaData": SimpleNamespace,
         "torch": torch,
-        "PERSISTENT_WORK_BUFFERS": WORK,
+        "PERSISTENT_WORK_BUFFERS": PERSISTENT_WORK_BUFFERS,
         "_MLA_SPLIT_BUDGET_AUTO": -1,
         "get_mla_metadata_v1": lambda *a, **k: plans.append(k["kv_granularity"]),
     }

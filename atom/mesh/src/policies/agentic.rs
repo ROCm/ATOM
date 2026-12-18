@@ -10,13 +10,10 @@ use dashmap::DashMap;
 use rand::{seq::IteratorRandom, Rng};
 
 use super::{
-    get_healthy_worker_indices, normalize_model_key, tree::Tree, utils::PeriodicTask,
-    LoadBalancingPolicy, RouteDecision, SelectWorkerInfo, NO_HEALTHY_WORKERS,
+    get_healthy_worker_indices, normalize_model_key, tiers::KvTiers, tree::Tree,
+    utils::PeriodicTask, LoadBalancingPolicy, RouteDecision, SelectWorkerInfo, NO_HEALTHY_WORKERS,
 };
-use crate::{core::Worker, kv_index::PrefixMatchProvider};
-
-/// Text bytes standing in for one token when a request's tokens are unknown.
-const TEXT_BYTES_PER_TOKEN: usize = 4;
+use crate::{core::Worker, kv_index::PrefixMatchProvider, kv_tiers::TieredHit};
 
 /// The agentic cost's weight:
 ///
@@ -36,7 +33,7 @@ pub struct AgenticCost {
 impl Default for AgenticCost {
     fn default() -> Self {
         Self {
-            request_token_equivalent: 512,
+            request_token_equivalent: super::DEFAULT_REQUEST_TOKEN_EQUIVALENT,
         }
     }
 }
@@ -56,6 +53,18 @@ pub struct Candidate {
     pub inflight_requests: usize,
 }
 
+impl Candidate {
+    /// `worker`'s in-flight prefill tokens and requests, at `worker_index`.
+    pub fn of(worker_index: usize, worker: &dyn Worker, cached_tokens: Option<usize>) -> Self {
+        Self {
+            worker_index,
+            cached_tokens,
+            inflight_prefill_tokens: worker.prefill_tokens(),
+            inflight_requests: worker.load(),
+        }
+    }
+}
+
 /// A candidate's cost and the prefill charge to report on placement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Selection {
@@ -67,15 +76,21 @@ pub struct Selection {
 }
 
 impl AgenticCost {
+    /// The cost's in-flight term: `inflight_prefill_tokens +
+    /// request_token_equivalent * inflight_requests`. `dp_sticky` places
+    /// prefill sessions by it too.
+    pub fn inflight_load(&self, candidate: &Candidate) -> u128 {
+        candidate.inflight_prefill_tokens as u128
+            + u128::from(self.request_token_equivalent) * candidate.inflight_requests as u128
+    }
+
     /// Score one candidate.
     pub fn score(&self, prompt_tokens: usize, candidate: &Candidate) -> Selection {
         let uncached_tokens = prompt_tokens.saturating_sub(candidate.cached_tokens.unwrap_or(0));
         Selection {
             worker_index: candidate.worker_index,
             uncached_tokens,
-            cost: candidate.inflight_prefill_tokens as u128
-                + uncached_tokens as u128
-                + u128::from(self.request_token_equivalent) * candidate.inflight_requests as u128,
+            cost: self.inflight_load(candidate) + uncached_tokens as u128,
         }
     }
 
@@ -173,11 +188,6 @@ impl AgenticPolicy {
         }
     }
 
-    /// Credits cache hits from the KV event index from now on.
-    pub(crate) fn set_kv_events(&self, provider: Arc<dyn PrefixMatchProvider>) {
-        let _ = self.kv_events.set(provider);
-    }
-
     /// Forgets a removed worker's text in every tree.
     pub(crate) fn remove_worker_by_url(&self, url: &str) {
         for tree in self.trees.iter() {
@@ -205,7 +215,7 @@ impl Default for AgenticPolicy {
 
 /// Tokens estimated for the first `bytes` bytes of a request's text.
 fn estimated_tokens(bytes: usize) -> usize {
-    bytes.div_ceil(TEXT_BYTES_PER_TOKEN)
+    bytes.div_ceil(super::TEXT_BYTES_PER_TOKEN)
 }
 
 /// Each worker's hit in `tree`: the healthy candidate holding the longest text match
@@ -258,7 +268,12 @@ impl LoadBalancingPolicy for AgenticPolicy {
         let provider = self.kv_events.get();
         let index_hits = matchable
             .zip(provider)
-            .map(|(tokens, provider)| provider.match_workers(tokens, workers))
+            .map(|(tokens, provider)| {
+                // The policy counts what a worker's device cache holds, and no lower tier.
+                let hits = provider.tiered_hits(tokens, workers);
+                let device = |hit: Option<TieredHit>| hit.map(|hit| hit.device);
+                hits.into_iter().map(device).collect::<Vec<Option<u32>>>()
+            })
             .filter(|hits| healthy.iter().any(|&idx| hits[idx].is_some()));
         let tree = text.map(|_| self.tree(workers[healthy[0]].as_ref()));
         let (source, hits) = match (index_hits, text.zip(tree.as_deref())) {
@@ -277,11 +292,12 @@ impl LoadBalancingPolicy for AgenticPolicy {
 
         let candidates: Vec<Candidate> = healthy
             .iter()
-            .map(|&idx| Candidate {
-                worker_index: idx,
-                cached_tokens: hits[idx].map(|cached| cached.min(prompt_tokens)),
-                inflight_prefill_tokens: workers[idx].prefill_tokens(),
-                inflight_requests: workers[idx].load(),
+            .map(|&idx| {
+                Candidate::of(
+                    idx,
+                    workers[idx].as_ref(),
+                    hits[idx].map(|cached| cached.min(prompt_tokens)),
+                )
             })
             .collect();
         let Some(selection) = self.cost.select_worker(prompt_tokens, &candidates) else {
@@ -337,6 +353,12 @@ impl LoadBalancingPolicy for AgenticPolicy {
         true
     }
 
+    /// Credits cache hits from the KV event index from now on: of the tiers the policy
+    /// keeps the index alone.
+    fn set_kv_tiers(&self, tiers: &KvTiers) {
+        let _ = self.kv_events.set(tiers.index());
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -347,7 +369,7 @@ mod tests {
     use rand::{rngs::StdRng, SeedableRng};
 
     use super::*;
-    use crate::core::BasicWorkerBuilder;
+    use crate::{core::BasicWorkerBuilder, kv_tiers::TierWeights};
 
     fn candidate(index: usize, cached: Option<usize>, queued: usize, requests: usize) -> Candidate {
         Candidate {
@@ -470,12 +492,17 @@ mod tests {
     }
 
     impl PrefixMatchProvider for Index {
-        fn match_workers(&self, _tokens: &[u32], workers: &[Arc<dyn Worker>]) -> Vec<Option<u32>> {
+        fn tiered_hits(
+            &self,
+            _tokens: &[u32],
+            workers: &[Arc<dyn Worker>],
+        ) -> Vec<Option<TieredHit>> {
             let hit = |w: &Arc<dyn Worker>| self.hits.iter().find(|(url, _)| *url == w.url());
-            workers
-                .iter()
-                .map(|w| hit(w).map(|&(_, hit)| hit))
-                .collect()
+            let on_device = |&(_, device): &(&str, u32)| TieredHit {
+                device,
+                stored: Some(0),
+            };
+            workers.iter().map(|w| hit(w).map(on_device)).collect()
         }
 
         fn on_routed(&self, tokens: &[u32], worker: &dyn Worker) {
@@ -502,7 +529,7 @@ mod tests {
         };
         let policy = AgenticPolicy::new(config);
         if let Some(index) = index {
-            policy.set_kv_events(index.clone());
+            policy.set_kv_tiers(&KvTiers::new(index.clone(), None, TierWeights::default()));
         }
         policy
     }

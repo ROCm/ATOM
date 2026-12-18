@@ -3,8 +3,9 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 """MiniMax-M3 index top-k: which selector (aiter's or the fused Triton one) a
-row is dispatched to -- plain Python, so it runs in the CPU lane against the
-aiter/triton stand-ins (tests/test_minimax_m3_index_topk.py needs triton)."""
+row is dispatched to -- plain Python, so it runs in the CPU suite against the
+aiter/triton stand-ins (tests/compile_only/test_minimax_m3_index_topk.py and
+tests/gpu/test_minimax_m3_index_topk.py need triton)."""
 
 import pytest
 from aiter_stub import atom_without_aiter

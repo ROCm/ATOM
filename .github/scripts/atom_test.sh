@@ -70,6 +70,24 @@ if [ "$TYPE" == "launch" ]; then
   fi
 
   ATOM_SERVER_LOG="${ATOM_SERVER_LOG:-/tmp/atom_server.log}"
+  # Set by the workflow for output_length_check cases; the accuracy step's
+  # collect_diagnostics.sh reads the same directory from the repo root.
+  if [ -n "${ATOM_DIAG_DIR:-}" ]; then
+    [[ "$ATOM_DIAG_DIR" = /* ]] || ATOM_DIAG_DIR="$PWD/$ATOM_DIAG_DIR"
+    mkdir -p "$ATOM_DIAG_DIR"
+    export ATOM_DIAG_DIR
+    echo "ATOM_DIAG_DIR=$ATOM_DIAG_DIR"
+    # The checkpoint on disk, hashed while the server loads it, so a bad run
+    # shows whether the file itself differs from the hub. Detached: the
+    # accuracy step (a separate docker exec) waits on the .done marker.
+    if [ -d "$MODEL_PATH" ]; then
+      rm -f "$ATOM_DIAG_DIR/verify_model_files.done"
+      setsid nohup bash -c 'python3 .github/scripts/verify_model_files.py \
+          --model-dir "$1" --repo-id "${1#/models/}" --out "$2" --workers 8; \
+          touch "$2/verify_model_files.done"' _ "$MODEL_PATH" "$ATOM_DIAG_DIR" \
+        > "$ATOM_DIAG_DIR/verify_model_files.log" 2>&1 < /dev/null &
+    fi
+  fi
   SERVER_PORT_ARGS=("--server-port" "$ATOM_SERVER_PORT")
   print_device_mapping_debug
   echo ""
@@ -83,9 +101,10 @@ if [ "$TYPE" == "launch" ]; then
   fi
   PYTHONUNBUFFERED=1 $RTL_CMD python -m atom.entrypoints.openai_server --model "$MODEL_PATH" "${SERVER_PORT_ARGS[@]}" $PROFILER_ARGS "${EXTRA_ARGS[@]}" > "$ATOM_SERVER_LOG" 2>&1 &
   atom_server_pid=$!
-  tail -f "$ATOM_SERVER_LOG" &
+  # The tail ends with this script (--pid), however it exits: no EXIT trap,
+  # which every child this shell forks would inherit until it execs.
+  tail -f --pid=$$ "$ATOM_SERVER_LOG" &
   _tail_launch_pid=$!
-  trap 'kill $_tail_launch_pid 2>/dev/null || true' EXIT
 
   echo ""
   echo "========== Waiting for ATOM server to start =========="
@@ -112,6 +131,13 @@ if [ "$TYPE" == "launch" ]; then
       echo "ATOM server did not start after $((max_retries * retry_interval)) seconds."
       kill $atom_server_pid
       exit 1
+  fi
+
+  # Checksum the weights as loaded, before any request runs, so post_eval can
+  # tell a bad load (pre_eval already off) from a write during the run.
+  if [ -n "${ATOM_DIAG_DIR:-}" ]; then
+    bash .github/scripts/collect_diagnostics.sh "$ATOM_SERVER_PORT" \
+      accuracy_test_results/diag pre_eval || true
   fi
 
   # Phase 2: Warmup - send a real completion request to ensure model is fully ready
@@ -231,6 +257,11 @@ PY
     set +m
   else
     echo "Using default lm-eval command."
+    # output_length_check cases keep every response (copied to the diag artifact).
+    LOG_SAMPLES_ARGS=()
+    if [ "${OUTPUT_LENGTH_CHECK:-0}" = "1" ]; then
+      LOG_SAMPLES_ARGS=("--log_samples")
+    fi
     set -m
     (
       lm_eval --model local-completions \
@@ -238,6 +269,7 @@ PY
               --tasks gsm8k \
               --num_fewshot 3 \
               --output_path "${OUTPUT_PATH}" \
+              ${LOG_SAMPLES_ARGS[@]+"${LOG_SAMPLES_ARGS[@]}"} \
               2>&1 | tee "$ATOM_CLIENT_LOG"
     ) &
     CLIENT_PID=$!
@@ -370,6 +402,34 @@ with open(result_file, "w", encoding="utf-8") as f:
 PY
   fi
 
+  # Catalog cases with output_length_check: the server is still up; flag a run
+  # whose every request ran to the generation limit (no stop ever emitted).
+  # Reads /metrics only; reporting only, pass/fail is unchanged.
+  # Then the host fingerprint and every rank's state checksums, kept for every
+  # run of such a case so a bad run has good ones of the same commit to diff.
+  if [ "${OUTPUT_LENGTH_CHECK:-0}" = "1" ]; then
+    python3 .github/scripts/output_length_health.py \
+      --result-file "${RESULT_FILENAME}" \
+      --port "$ATOM_SERVER_PORT" || true
+    # lm_eval's per-request responses (--log_samples), into the diag artifact.
+    mkdir -p accuracy_test_results/diag
+    find "${OUTPUT_PATH}" -name 'samples_*.jsonl' \
+      -exec cp -f {} accuracy_test_results/diag/ \; || true
+    bash .github/scripts/collect_diagnostics.sh "$ATOM_SERVER_PORT" \
+      accuracy_test_results/diag post_eval || true
+    # The on-disk checkpoint hash started at launch: wait for it (30 min max).
+    vlog=accuracy_test_results/diag/verify_model_files.log
+    if [ -f "$vlog" ]; then
+      for ((i = 0; i < 180; i++)); do
+        [ -f accuracy_test_results/diag/verify_model_files.done ] && break
+        sleep 10
+      done
+      [ -f accuracy_test_results/diag/verify_model_files.done ] \
+        || echo "verify_model_files: still hashing after 30 min; not waiting"
+      cat "$vlog" || true
+    fi
+  fi
+
   echo "Accuracy test results saved to ${RESULT_FILENAME}"
 fi
 
@@ -437,122 +497,46 @@ if [ "$TYPE" == "benchmark" ]; then
   ATOM_BUNDLE_WORK="${ATOM_BUNDLE_WORK:-$PWD/benchmark-evidence/${RESULT_FILENAME}}"
   mkdir -p "$ATOM_BUNDLE_WORK"
   AGENTIC_OUT_DIR="$ATOM_BUNDLE_WORK/aiperf"
-  PROFILE_ARG=""
-  if [ "${ENABLE_TORCH_PROFILER:-0}" == "1" ]; then
-    PROFILE_ARG="--profile"
-    echo "Profiling enabled via --profile flag"
-  fi
+  bundle_kind=random
+  bundle_records=(--records "$ATOM_BUNDLE_WORK/requests.jsonl")
   if [ "$BENCH_KIND" == "aiperf_agentic" ]; then
     # Replays AgentX session traces instead of the random ISL/OSL sweep.
     # `agentic_prepare` sets AGENTIC_OUT_DIR and BENCH_MAX_MIN.
     # shellcheck source=aiperf_agentic.sh
     source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/aiperf_agentic.sh"
     agentic_prepare
+    export AGENTX_VENV
+    # The harness identity the bundle's configuration records.
+    harness_identity=()
+    mapfile -t harness_identity < <(PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" "${AGENTX_VENV}/bin/python" -c \
+      'from atom.benchmarks.results.metadata import installed_package; h=installed_package("agentx-harness"); print(h["version"] or ""); print(h["sha"] or "")')
+    export ATOM_HARNESS_VERSION="${harness_identity[0]:-}"
+    export ATOM_HARNESS_SHA="${harness_identity[1]:-}"
+    bundle_kind=agentic
+    bundle_records=(--record-format aiperf --records "$AGENTIC_OUT_DIR/profile_export.jsonl" --raw-dir "$AGENTIC_OUT_DIR")
   else
     BENCH_MAX_MIN=${ATOM_BENCHMARK_MAX_MINUTES:-120}
-    # Build the benchmark command as an array so the printed command is exactly
-    # what runs (no echo/cmd drift). $PROFILE_ARG and $BENCH_EXTRA_ARGS stay
-    # unquoted so they word-split into 0+ args, matching the previous behavior.
-    BENCH_CMD=(
-      python -m atom.benchmarks.benchmark_serving
-      --model="$MODEL_PATH" --backend=vllm --base-url="http://localhost:${ATOM_SERVER_PORT}"
-      --dataset-name=random
-      --random-input-len="$ISL" --random-output-len="$OSL" --random-range-ratio="$RANDOM_RANGE_RATIO"
-      --max-concurrency="$CONC"
-      --num-prompts="${NUM_PROMPTS_OVERRIDE:-$(( CONC * 10 ))}"
-      --trust-remote-code
-      --num-warmups="$(( CONC * 2 ))"
-      --request-rate=inf --ignore-eos
-      --save-result --percentile-metrics="ttft,tpot,itl,e2el"
-      --result-dir=. --result-filename="${RESULT_FILENAME}.json"
-      $PROFILE_ARG ${BENCH_EXTRA_ARGS:-}
-    )
-    echo "Benchmark command:"
-    printf '%q ' "${BENCH_CMD[@]}"
-    echo
   fi
-  source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/benchmark_bundle.sh"
-  start_benchmark_bundle
-  # Background the benchmark + tee pipeline in its own process group so
-  # wait_infer_drain.sh can supervise the engine in the foreground and
-  # SIGTERM the whole group on hang/fault. Same pattern as the accuracy
-  # block — see comments there.
-  set -m
-  (
-    trap - EXIT
-    set +e
-    if [ "$BENCH_KIND" == "aiperf_agentic" ]; then
-      run_aiperf_agentic "http://localhost:${ATOM_SERVER_PORT}" "$CONC" \
-        "$AGENTIC_OUT_DIR" "http://localhost:${ATOM_SERVER_PORT}/metrics"
-    else
-      "${BENCH_CMD[@]}"
-    fi 2>&1 | tee "$ATOM_CLIENT_LOG"
-    client_rc=$?
-    # Scrapes keep the access log busy. Stop them before waiting for a quiet
-    # server; otherwise the collector itself prevents drain detection.
-    kill -TERM "$ATOM_BUNDLE_COLLECTOR_PID" 2>/dev/null || true
-    exit "$client_rc"
-  ) &
-  CLIENT_PID=$!
-  set +m
-
-  echo "========== Supervising benchmark with wait_infer_drain.sh =========="
-  # Drain budget: BENCH_KIND picks the default -- 120 min for the random sweep,
-  # and for the agentic replay `agentic_prepare` derives it from the trace
-  # duration (must stay below the workflow step's `timeout-minutes`).
-  # Per-model overrides from models.json: ATOM_BENCHMARK_MAX_MINUTES raises the
-  # budget for long random cases (e.g. 8k/1k high concurrency);
-  # ATOM_BENCHMARK_STUCK_POLLS widens the stuck window (default 18 x POLL_SEC
-  # = 3 min) -- see the accuracy block above for the rationale.
-  benchmark_stuck_polls=${ATOM_BENCHMARK_STUCK_POLLS:-18}
-  set +e
-  bash scripts/wait_infer_drain.sh \
-    ${ATOM_SERVER_PORT} "$BENCH_MAX_MIN" 10 \
-    "$ATOM_CLIENT_LOG" "$benchmark_stuck_polls"
-  DRAIN_RC=$?
-  set -e
-  if [ "$DRAIN_RC" -ne 0 ]; then
-    echo "wait_infer_drain.sh exit=$DRAIN_RC — killing benchmark pgid $CLIENT_PID"
-    stop_benchmark_client
-    exit "$DRAIN_RC"
-  fi
-  wait "$CLIENT_PID"
-  unset CLIENT_PID
-
-  if [ "$BENCH_KIND" == "aiperf_agentic" ]; then
-    # AIPerf's own export carries the metrics; this converts it into the same
-    # dashboard shape `benchmark_serving` emits, so the summarizer needs no
-    # special case. ISL/OSL below are labels for the random sweep and have no
-    # meaning for a trace replay.
-    write_aiperf_dashboard_json \
-      "${AGENTIC_OUT_DIR}/profile_export_aiperf.json" \
-      "${RESULT_FILENAME}.json" "$CONC"
-  fi
-
-  # Inject ISL/OSL into result JSON for summary table
-  if [ "$BENCH_KIND" != "aiperf_agentic" ] && [ -f "${RESULT_FILENAME}.json" ]; then
-    RESULT_PATH="${RESULT_FILENAME}.json" python3 - <<'PY'
-import json
-import os
-import re
-
-result_path = os.environ["RESULT_PATH"]
-with open(result_path, encoding="utf-8") as f:
-    d = json.load(f)
-
-d["random_input_len"] = int(os.environ["ISL"])
-d["random_output_len"] = int(os.environ["OSL"])
-d["benchmark_backend"] = "ATOM"
-
-server_args = os.environ.get("SERVER_ARGS", "")
-tp_match = re.search(r"(?:^|\s)-tp\s+(\d+)", server_args)
-d["tensor_parallel_size"] = int(tp_match.group(1)) if tp_match else 1
-dp_match = re.search(r"(?:--data-parallel-size|(?:^|\s)-dp)\s+(\d+)", server_args)
-d["data_parallel_size"] = int(dp_match.group(1)) if dp_match else 1
-d["enable_dp_attention"] = "--enable-dp-attention" in server_args
-
-with open(result_path, "w", encoding="utf-8") as f:
-    json.dump(d, f, indent=2)
-PY
-  fi
+  bundle_flags=()
+  [[ "${ATOM_BUNDLE_REQUIRE_FULL:-0}" == 1 ]] && bundle_flags+=(--require-full)
+  # The replay wrapper's bounded stop_profile request flushes traces on a stop.
+  [[ "${ENABLE_TORCH_PROFILER:-0}" == 1 ]] && bundle_flags+=(--stop-grace 135)
+  # The phase (benchmark_phase.sh) runs in another process: what it reads.
+  export MODEL_PATH ATOM_SERVER_PORT ATOM_CLIENT_LOG RESULT_FILENAME BENCH_KIND \
+    ATOM_BUNDLE_WORK AGENTIC_OUT_DIR BENCH_MAX_MIN
+  # One process owns the cell's bundle: it runs the phase (client, drain
+  # supervision, result post-processing) and packages whatever way the phase
+  # ends; this shell neither traps nor packages.
+  python3 -m atom.benchmarks.results run \
+    --kind "$bundle_kind" --model "$MODEL_PATH" --concurrency "$CONC" \
+    --work "$ATOM_BUNDLE_WORK" \
+    --output "${ATOM_BUNDLE_OUTPUT:-$PWD/benchmark-bundles/${RESULT_FILENAME}}" \
+    --server-url "http://localhost:${ATOM_SERVER_PORT}/metrics" \
+    --launch /tmp/atom-benchmark-launch.json \
+    "${bundle_records[@]}" \
+    --client-log "$ATOM_CLIENT_LOG" \
+    --server-log "${ATOM_SERVER_LOG:-/tmp/atom_server.log}" \
+    --harness-summary "${RESULT_FILENAME}.json" \
+    "${bundle_flags[@]}" \
+    -- bash "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/benchmark_phase.sh"
 fi

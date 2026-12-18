@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The single-launch step's runner: per-width builds, the bound pointer tables, one launch a step.
 
 What ``ModelRunner`` asks of it on a served step (``ModelRunner._single_step``):
 - ``run_step(running_bs, forward_context)``: the step metadata (``write_step_meta`` / ``write_draft_step_meta``) and the
   one launch, on the current stream (graph-capturable: every pointer it binds stays put);
 - ``verify_outputs(bs)``: the rejection sampler's ``(output_token_ids [bs, k + 1] int32, -1 past the emitted tokens;
-  verdict [3, bs] int32: accepted drafts, rejected drafts, anchor row)``;
+  verify_outcome [3, bs] int32: accepted drafts, rejected drafts, anchor row)``;
 - ``draft_ids(bs)``: the next step's draft tokens, as ``Drafter.propose`` returns them.
 
 Construction (collective over the TP group, ``LazyRunner``): the kernel modules (``kernels/``: the whole step is
@@ -27,18 +28,25 @@ from aiter.dist.parallel_state import (
     get_tp_group,
 )
 
+from atom.distributed.group_agreement import group_agree
 from atom.model_ops.engram.device.staging import EngramStagedRows
 from atom.models.deepseek_v41.mono.gfx1250 import buffers
 from atom.models.deepseek_v41.mono.gfx1250.config import (
     NDR,
     NL,
     ROWS_PER_REQ,
+    SCALE_COPY_BUILDS,
     TP,
+    admission_refusal,
 )
 from atom.models.deepseek_v41.mono.gfx1250.debug import RunnerDebug, timeline
+from atom.models.deepseek_v41.mono.gfx1250.device_query import entry_symbol
 from atom.models.deepseek_v41.mono.gfx1250.inputs import StepInputs
+from atom.models.deepseek_v41.mono.gfx1250.kernels.dims import CL, CTAS, THREADS
+from atom.models.deepseek_v41.mono.gfx1250.poll_watch import OutputGuard, PollWatch
 from atom.models.deepseek_v41.mono.gfx1250.tables import StepTables
 from atom.mono.plan.build_key import source_digest
+from atom.mono.runtime.code_objects import launcher_code_objects
 from atom.mono.runtime.compile import compile_only
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.mono.runtime.peer_memory import SymmetricPeerBuffer
@@ -160,19 +168,33 @@ class SingleStepRunner(StepInputs, RunnerDebug):
         # preparation operations cost ~0.3 ms of host time and GPU gaps a step otherwise
         self._graphs, self._seen = {}, {}
         self._fast = {}  # rows -> the width's launchers (``_fast_launchers``)
-        # the step is two launches (``prepare``): target .. verification, then the draft; the verdict's copies and the
+        # the step is two launches (``prepare``): target .. verification, then the draft; the verify_outcome's copies and the
         # output D2H wait for the first only (``verify_outputs`` / ``verify_ready``)
         self._ev_verify = torch.cuda.Event()
         # ModelRunner's output D2H waits for it (its ``forward_done_event`` on a served step; marked as this runner's)
         self.verify_ready = torch.cuda.Event()
-        # the stream the verdict's copies run on: ModelRunner's output D2H waits for it, not for the draft launch
+        # the stream the verify_outcome's copies run on: ModelRunner's output D2H waits for it, not for the draft launch
         self.output_stream = self._verify_stream = torch.cuda.Stream()
         self._timer = timeline(self.rank)  # ATOM_MONO_TIMELINE (``debug``)
         self._eng_rows = None
         # the poll-timeout counter's copy, read a launch late (``_check_timeouts``)
-        self._to_buf = torch.empty(2, dtype=torch.int32, pin_memory=True)
-        self._to_event = torch.cuda.Event()
-        self._to_pending, self._to_seen = False, 0
+        self._poll_watch = PollWatch(
+            self.rank,
+            torch.empty(2, dtype=torch.int32, pin_memory=True),
+            torch.cuda.Event(),
+        )
+        # the step's reading, queued behind its target launch (``verify_outputs``) and settled where ``ModelRunner`` hands
+        # its ids out (``settle_outputs``)
+        self._guard = OutputGuard(
+            self.rank,
+            [
+                (
+                    torch.empty(2, dtype=torch.int32, pin_memory=True),
+                    torch.cuda.Event(),
+                )
+                for _ in range(4)
+            ],
+        )
         # every width built now (each a compile or a disk-cache load, then a TP barrier: ``prepare``), not on its first
         # step: a width first met mid-serve stalled every request for its JIT (~18 s cold)
         t0 = time.perf_counter()
@@ -191,20 +213,45 @@ class SingleStepRunner(StepInputs, RunnerDebug):
         if rows not in self.builds:
             M = self.K["step"]
             kw = {"NL": NL, "ndr": NDR, "trd": rows // 6 * 5}
-            # two launches: target .. verification, then the draft (the host reads the verdict between)
-            launch = tuple(
-                M.build(rows, self.rank, part=pt, sources=SOURCES, **kw)[0]
+            # two launches: target .. verification, then the draft (the host reads the verify_outcome between)
+            built = [
+                M.build(
+                    rows,
+                    self.rank,
+                    (pt, rows) in SCALE_COPY_BUILDS,
+                    part=pt,
+                    sources=SOURCES,
+                    **kw,
+                )
                 for pt in ("target", "draft")
-            )
+            ]
+            launch = tuple(b[0] for b in built)
             # compile (JIT or disk cache) before the first launch of this width, then wait for every rank: the step
             # kernel's cross-rank polls give up after 2 s, and ranks compiling a width seconds apart made that first
             # launch time out and compute on stale / zero peer data (KV / index / compressor state stays wrong after)
             with compile_only():
                 for ln in launch:
                     ln(*self._launch_args(), stream=torch.cuda.current_stream())
+            # whether this device runs the built code objects (ISA, wave width, resident CTAs) -- every rank takes the
+            # verify_outcome alike, so none waits at the barrier for one that refused
+            why = self._admission(launch, [b[1]["SMEM"] for b in built])
+            if not group_agree(why is None, get_tp_group().cpu_group):
+                raise MonoUnsupported(
+                    why or "single-launch step: another rank's device cannot run it"
+                )
             torch.distributed.barrier(group=get_tp_group().cpu_group)
             self.builds[rows] = launch
         return True
+
+    def _admission(self, launch, smem) -> str | None:
+        """``config.admission_refusal`` of this width's compiled launchers on this rank's device."""
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        binaries = [
+            (elf, entry_symbol(elf), CTAS, THREADS, sm, CL)
+            for ln, sm in zip(launch, smem)
+            for elf in launcher_code_objects(ln)
+        ]
+        return admission_refusal(binaries, props)
 
     def _fast_launchers(self, rows):
         """The width's launchers: each @flyc.jit launcher's first call goes through flyc.compile (which launches it)
@@ -238,27 +285,16 @@ class SingleStepRunner(StepInputs, RunnerDebug):
             T_.tp.data_ptr(),
         )
 
+    def settle_outputs(self, deferred: bool) -> None:
+        """``ModelRunner`` is about to hand ids out (``StepOverrideModel.settle_outputs``): raises ``StepTimeout`` when
+        the step they belong to timed out a poll."""
+        self._guard.handed_out(deferred)
+
     def _check_timeouts(self) -> None:
-        """The kernel's poll-timeout counter (hx.note_timeout: scratch cyc int32 [0] count, [1] last site), read a
-        launch late without a sync; any timeout means that step computed on stale peer data.
-        """
-        if self._to_pending and self._to_event.query():
-            n, site = self._to_buf.tolist()
-            if n != self._to_seen:
-                logger.error(
-                    "V4.1 single-launch step: %d cross-rank poll timeouts so far (rank %d, last site %d)",
-                    n,
-                    self.rank,
-                    site,
-                )
-                self._to_seen = n
-            self._to_pending = False
-        if not self._to_pending:
-            self._to_buf.copy_(
-                self.scratch["cyc"].view(torch.int32)[:2], non_blocking=True
-            )
-            self._to_event.record()
-            self._to_pending = True
+        """The kernel's poll-timeout counter (hx.note_timeout), read a launch late without a sync; any timeout means
+        that step computed on stale peer data, so this raises ``StepTimeout`` (``poll_watch``) rather than let the serve
+        go on from a state that is already wrong."""
+        self._poll_watch.check(self.scratch["cyc"].view(torch.int32)[:2])
 
     def _layer_ids(self):
         ids = getattr(self, "_layer_ids_c", None)
@@ -312,7 +348,7 @@ class SingleStepRunner(StepInputs, RunnerDebug):
         else:
             self._seen[rows] = key
             first()
-        self._ev_verify.record()  # the verdict is ready here; the draft launch follows on the same stream
+        self._ev_verify.record()  # the verify_outcome is ready here; the draft launch follows on the same stream
         launches[1](*args)
         self._check_timeouts()
         self._qrow = self._qrow_next
@@ -325,14 +361,14 @@ class SingleStepRunner(StepInputs, RunnerDebug):
             )
         # what the production forward opens and closes around its layers (runtime.v41_begin_forward / end_forward): the
         # Engram stage -- its history snapshot, each verify prefix's cursor candidate (the TentativeState staging that
-        # commit_tentative picks from by the verdict's anchors) and the embedding rows' lookup on its side stream
+        # commit_tentative picks from by the verify_outcome's anchors) and the embedding rows' lookup on its side stream
         md = forward_context.attn_metadata
         rows = md.engram_embeddings
         staged = isinstance(rows, EngramStagedRows) and not getattr(
             md, "staged_outside_forward", False
         )
         # the Engram stage (its lookups, the side-stream gather and the join) runs inside the launch's preparation graph
-        # (``launch``): issued op by op here it was ~0.26 ms of host time between the verdict and the next launch
+        # (``launch``): issued op by op here it was ~0.26 ms of host time between the verify_outcome and the next launch
         self._eng_rows = rows if staged else None
         self._t_rec = {} if self._timer is not None else None
         if self._t_rec is not None:
@@ -344,7 +380,7 @@ class SingleStepRunner(StepInputs, RunnerDebug):
             self._timer.step(self._t_rec, input_ids.numel())
 
     def verify_outputs(self, bs: int):
-        """``(output_token_ids [bs, 6] int32, -1 past the emitted tokens; verdict [3, bs] int32: accepted drafts,
+        """``(output_token_ids [bs, 6] int32, -1 past the emitted tokens; verify_outcome [3, bs] int32: accepted drafts,
         rejected drafts, anchor row)`` -- the kernel's verify (tail), copied out of the scratch the next launch
         rewrites: on a side stream right after the first launch, so the host's wait for them (the step's output D2H,
         ``verify_ready``) overlaps the draft launch; the caller's stream waits for the copies.
@@ -358,17 +394,18 @@ class SingleStepRunner(StepInputs, RunnerDebug):
                 .view(8, ROWS_PER_REQ)[:bs]
                 .clone()
             )
-            verdict = (
-                self.scratch["verdict"]
+            verify_outcome = (
+                self.scratch["verify_outcome"]
                 .view(torch.int32)[:24]
                 .view(3, 8)[:, :bs]
                 .clone()
             )
             self.verify_ready.record()
+            self._guard.start(self.scratch["cyc"].view(torch.int32)[:2])
         out.record_stream(cur)
-        verdict.record_stream(cur)
+        verify_outcome.record_stream(cur)
         cur.wait_event(self.verify_ready)
-        return out, verdict
+        return out, verify_outcome
 
     def draft_ids(self, bs: int):
         """The next step's drafts [bs, 5] (the kernel's Markov block sampling, mids), as ``Drafter.propose`` returns."""

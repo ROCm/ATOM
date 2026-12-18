@@ -22,6 +22,8 @@ Currently registered:
   - torch.ops.aiter.maybe_dual_stream_forward  — V2/V3.2/V4 MoE (summed)
   - torch.ops.aiter.maybe_dual_stream_split_forward — K3 MoE (routed/shared unsummed)
   - torch.ops.aiter.indexer_score_topk         — V4 sparse indexer
+  - torch.ops.aiter.tp_mega_moe_forward       — TP MegaMoE MoE block
+  - torch.ops.aiter.tp_mega_next_norm         — the input norm after that block
 
 and, taking no `layer_name`, the TBO-aware TP collectives that
 `communication_op` routes pure TP + TBO through:
@@ -239,6 +241,92 @@ direct_register_custom_op(
     mutates_args=(),
     fake_impl=_indexer_score_topk_fake,
     tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+# TP MegaMoE (`--moe-backend mega` on pure TP): keeps AITER's runtime and its
+# host checks out of the compiled graph. Caller contract (looked up by
+# `layer_name`): `tp_mega_forward(hidden_states) -> Tensor` (all-reduced).
+
+
+def tp_mega_moe_forward(hidden_states: torch.Tensor, layer_name: str) -> torch.Tensor:
+    context = get_current_atom_config().compilation_config.static_forward_context
+    block = context.get(layer_name)
+    if block is None:
+        raise RuntimeError(
+            f"tp_mega_moe_forward: no MoE block registered as {layer_name!r} in "
+            f"static_forward_context ({len(context)} entries); a TP MegaMoE "
+            "MiniMaxM3MoE registers itself there under its prefix when built"
+        )
+    return block.tp_mega_forward(hidden_states)
+
+
+tp_mega_moe_forward_op = direct_register_custom_op(
+    op_name="tp_mega_moe_forward",
+    op_func=tp_mega_moe_forward,
+    mutates_args=(),
+    fake_impl=lambda hidden_states, layer_name: torch.empty_like(hidden_states),
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+# The input norm of the layer after a TP MegaMoE block that may hand over a
+# TP-partial output (its decode-size steps, `MiniMaxM3MoE.tp_small_rows`):
+# whether this step's rows are all-reduced is known only here, at run time,
+# with the real row count (the row count is symbolic in compiled code).
+#
+# Caller contract (the MoE block looked up by `layer_name`):
+#   `tp_mega_next_norm(hidden_states, residual) -> (normed, residual)`
+#   `tp_mega_next_norm_mxfp8(hidden_states, residual) -> (codes, scales, residual)`
+#   (the MXFP8 input norm: E4M3 codes, row-major group-32 E8M0 scales)
+
+
+def _tp_mega_block(layer_name: str):
+    context = get_current_atom_config().compilation_config.static_forward_context
+    block = context.get(layer_name)
+    if block is None:
+        raise RuntimeError(
+            f"tp_mega_next_norm: no MoE block registered as {layer_name!r} in "
+            f"static_forward_context ({len(context)} entries)"
+        )
+    return block
+
+
+def tp_mega_next_norm(
+    hidden_states: torch.Tensor, residual: torch.Tensor, layer_name: str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return _tp_mega_block(layer_name).tp_mega_next_norm(hidden_states, residual)
+
+
+def tp_mega_next_norm_mxfp8(
+    hidden_states: torch.Tensor, residual: torch.Tensor, layer_name: str
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    block = _tp_mega_block(layer_name)
+    return block.tp_mega_next_norm(hidden_states, residual, mxfp8=True)
+
+
+tp_mega_next_norm_op = direct_register_custom_op(
+    op_name="tp_mega_next_norm",
+    op_func=tp_mega_next_norm,
+    mutates_args=(),
+    fake_impl=lambda hidden_states, residual, layer_name: (
+        torch.empty_like(hidden_states),
+        torch.empty_like(residual),
+    ),
+)
+
+tp_mega_next_norm_mxfp8_op = direct_register_custom_op(
+    op_name="tp_mega_next_norm_mxfp8",
+    op_func=tp_mega_next_norm_mxfp8,
+    mutates_args=(),
+    fake_impl=lambda hidden_states, residual, layer_name: (
+        torch.empty_like(hidden_states, dtype=torch.float8_e4m3fn),
+        hidden_states.new_empty(
+            (hidden_states.shape[0], hidden_states.shape[1] // 32),
+            dtype=torch.float8_e8m0fnu,
+        ),
+        torch.empty_like(residual),
+    ),
 )
 
 

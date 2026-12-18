@@ -32,6 +32,9 @@ from atom.model_loader.weight_names import extract_expert_target_and_id
 # Unquantized storage dtypes: between two of these a copy is a precision change,
 # not a format conversion.
 _PLAIN_FLOAT_DTYPES = frozenset({torch.float32, torch.bfloat16, torch.float16})
+# Where a load leaves a parameter's (runtime name, checkpoint name), for its
+# messages: no part of the weights.
+LOAD_NAMES_ATTR = "_atom_load_names"
 
 logger = logging.getLogger("atom")
 
@@ -307,7 +310,7 @@ class WeightDispatcher:
         # by arithmetic. Carry both names on the parameter instead. Each
         # parameter is dispatched by a single task, so this is safe to write
         # here and read from the worker.
-        param._atom_load_names = (param_name, orig_ckpt_name)
+        setattr(param, LOAD_NAMES_ATTR, (param_name, orig_ckpt_name))
         return param
 
     def _note_precision_change(

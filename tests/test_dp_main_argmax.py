@@ -4,7 +4,7 @@
 """CPU checks for the DP greedy argmax head, with external kernels stubbed.
 
 The real head exchange runs without AITER or a GPU. The
-exchange's pack boundary uses a CPU reference; test_lm_head_argmax.py covers
+exchange's pack boundary uses a CPU reference; tests/gpu/test_lm_head_argmax.py covers
 the actual Triton kernel separately. Startup and request admission are in
 test_dp_main_argmax_init.py, the sampler bypass in
 test_token_constraint_wiring.py.
@@ -27,14 +27,14 @@ def _modules():
         yield
 
 
-DP, VSHARD = 4, 129280 // 4
+DP, VOCAB_SHARD_SIZE = 4, 129280 // 4
 
 
 # ---------------------------------------------------------------- bitwise ---
-def _rows_with_ties(n_rows, seed=0):
+def _logits_with_ties(num_tokens, seed=0):
     g = torch.Generator().manual_seed(seed)
-    v = DP * VSHARD
-    rows = (torch.randint(-4, 4, (n_rows, v), generator=g).float() * 0.5).to(
+    v = DP * VOCAB_SHARD_SIZE
+    logits = (torch.randint(-4, 4, (num_tokens, v), generator=g).float() * 0.5).to(
         torch.bfloat16
     )
     special = [
@@ -42,26 +42,28 @@ def _rows_with_ties(n_rows, seed=0):
         torch.full((v,), -float("inf")),  # all -inf -> id 0
     ]
     r = torch.full((v,), -3.0)
-    r[[VSHARD + 7, 3 * VSHARD + 1, 2 * VSHARD - 1]] = 9.0  # tie across shards
+    r[[VOCAB_SHARD_SIZE + 7, 3 * VOCAB_SHARD_SIZE + 1, 2 * VOCAB_SHARD_SIZE - 1]] = (
+        9.0  # tie across shards
+    )
     special.append(r)
     r = torch.full((v,), -1.0)
-    r[[5, VSHARD + 2]] = -0.0
-    r[[3, 2 * VSHARD]] = 0.0  # signed-zero tie -> id 3
+    r[[5, VOCAB_SHARD_SIZE + 2]] = -0.0
+    r[[3, 2 * VOCAB_SHARD_SIZE]] = 0.0  # signed-zero tie -> id 3
     special.append(r)
     r = torch.full((v,), -2.0)
     r[v - 1] = 4.0  # last id
     special.append(r)
     r = torch.full((v,), -float("inf"))
-    r[2 * VSHARD + 11] = -7.0
+    r[2 * VOCAB_SHARD_SIZE + 11] = -7.0
     special.append(r)
     for i, s in enumerate(special):
-        if i < n_rows:
-            rows[i] = s.to(torch.bfloat16)
-    return rows
+        if i < num_tokens:
+            logits[i] = s.to(torch.bfloat16)
+    return logits
 
 
-def _lowest_max_id(rows):
-    f = rows.float()
+def _lowest_max_id(logits):
+    f = logits.float()
     hit = f == f.max(dim=1, keepdim=True).values
     return torch.where(hit, torch.arange(f.shape[1]), f.shape[1]).min(dim=1).values
 
@@ -72,16 +74,20 @@ def _cpu_pack(logits, vocab_start):
     return torch.stack((values, (indices + vocab_start).float()), dim=1)
 
 
-@pytest.mark.parametrize("local_rows", [3, 2])
-def test_dp_argmax_matches_lowest_id_of_full_row(monkeypatch, local_rows):
+@pytest.mark.parametrize("num_local_tokens", [3, 2])
+def test_dp_argmax_matches_lowest_id_of_full_vocab(monkeypatch, num_local_tokens):
     """The real exchange chooses the lowest global max id across vocab shards,
     including padding, cross-shard ties, signed zero and all-negative-infinity
-    rows. Only the external GEMM and pack kernels are replaced."""
-    max_rows = 3
-    full = _rows_with_ties(DP * max_rows)  # the Σrows x V logits every path sees
+    tokens. Only the external GEMM and pack kernels are replaced."""
+    max_num_tokens = 3
+    # the (DP * max_num_tokens, vocab_size) logits every path sees
+    full = _logits_with_ties(DP * max_num_tokens)
     ref = _lowest_max_id(full)
-    shards = [full[:, r * VSHARD : (r + 1) * VSHARD].contiguous() for r in range(DP)]
-    packs = [_cpu_pack(shards[r], r * VSHARD) for r in range(DP)]
+    shards = [
+        full[:, r * VOCAB_SHARD_SIZE : (r + 1) * VOCAB_SHARD_SIZE].contiguous()
+        for r in range(DP)
+    ]
+    packs = [_cpu_pack(shards[r], r * VOCAB_SHARD_SIZE) for r in range(DP)]
 
     monkeypatch.setattr(
         eh, "envs", types.SimpleNamespace(ATOM_USE_CUSTOM_ALL_GATHER=False)
@@ -102,19 +108,22 @@ def test_dp_argmax_matches_lowest_id_of_full_row(monkeypatch, local_rows):
             world_size=DP, rank_in_group=rank, all_gather=gather
         )
         monkeypatch.setattr(eh, "get_dp_group", lambda _g=group: _g)
-        ctx = types.SimpleNamespace(running_tokens=max_rows)
+        ctx = types.SimpleNamespace(running_tokens=max_num_tokens)
         monkeypatch.setattr(
             eh, "get_forward_context", lambda _c=ctx: types.SimpleNamespace(context=_c)
         )
         head = eh.ParallelLMHead.__new__(eh.ParallelLMHead)
         torch.nn.Module.__init__(head)
-        head.tp_size, head.num_embeddings = 1, DP * VSHARD
-        head.weight = torch.nn.Parameter(torch.empty(DP * VSHARD, 4), False)
+        head.tp_size, head.num_embeddings = 1, DP * VOCAB_SHARD_SIZE
+        head.weight = torch.nn.Parameter(torch.empty(DP * VOCAB_SHARD_SIZE, 4), False)
         head.bias = None
-        got = head._dp_sharded_logits(torch.zeros(local_rows, 4), "argmax")
-        assert got.dtype == torch.float32 and got.shape == (local_rows,)
-        start = rank * max_rows
-        assert got.to(torch.int32).tolist() == ref[start : start + local_rows].tolist()
+        got = head._dp_sharded_logits(torch.zeros(num_local_tokens, 4), "argmax")
+        assert got.dtype == torch.float32 and got.shape == (num_local_tokens,)
+        start = rank * max_num_tokens
+        assert (
+            got.to(torch.int32).tolist()
+            == ref[start : start + num_local_tokens].tolist()
+        )
 
 
 # ----------------------------------------------------------- head choice ---
@@ -163,7 +172,7 @@ def test_forward_takes_the_modes_exchange(monkeypatch, mode, ctx, dp_meta, expec
     )
     head = eh.ParallelLMHead.__new__(eh.ParallelLMHead)
     torch.nn.Module.__init__(head)
-    head.tp_size, head.num_embeddings = 1, DP * VSHARD
+    head.tp_size, head.num_embeddings = 1, DP * VOCAB_SHARD_SIZE
     head.weight, head.bias = None, None
     head.dp_shards_vocab = eh.dp_shards_vocab(head.tp_size, head.num_embeddings)
     calls = []
@@ -179,4 +188,5 @@ def test_forward_takes_the_modes_exchange(monkeypatch, mode, ctx, dp_meta, expec
     if expect == "argmax":
         assert out is ids
     elif expect is None:
-        assert out is replicated
+        # One vocab shard a token, a view of the GEMM's output.
+        assert out.shape == (2, 1, 8) and out.data_ptr() == replicated.data_ptr()

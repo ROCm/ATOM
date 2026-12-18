@@ -20,7 +20,9 @@ use tracing::warn;
 use crate::{
     app_context::AppContext,
     core::{
+        backend_profile::{RankCarrier, VLLM_DP_RANK_HEADER},
         placement::{
+            backend::atom::EC_TRANSFER_PARAMS,
             planner::DefaultPlanner,
             registry_adapters::{PolicyRegistryAdapter, WorkerRegistryAdapter},
         },
@@ -377,6 +379,64 @@ impl DpRankBody {
     }
 }
 
+/// How a request to `worker` on `route` names the worker's DP rank.
+#[derive(Debug, PartialEq)]
+pub(crate) enum DpRanked {
+    /// It names none: the raw body is forwarded unchanged.
+    Unranked,
+    /// The body with the worker's `data_parallel_rank`, in place of the raw one.
+    Body(Bytes),
+    /// The raw body, unchanged, under [`DP_RANK_HEADER`] with this value.
+    Header(http::HeaderValue),
+}
+
+/// The header of [`DpRanked::Header`].
+pub(crate) const DP_RANK_HEADER: http::HeaderName =
+    http::HeaderName::from_static(VLLM_DP_RANK_HEADER);
+
+/// The rank of a DP-aware `worker`, if a request on `route` names it.
+fn forwarded_dp_rank(worker: &dyn Worker, route: &str) -> Option<usize> {
+    worker.dp_rank().filter(|_| {
+        worker.is_dp_aware()
+            && EndpointSpec::find(route).is_some_and(|endpoint| endpoint.forwards_dp_rank(worker))
+    })
+}
+
+/// The rank `worker` is sent on `route` as the backend's rank header, when the
+/// backend takes it there. The header carries the rank as the worker's instance counts
+/// it ([`Worker::dp_local_rank`]): vLLM's API server takes an index into the engines it
+/// manages, which on a later node of a deployment with an API server per node is not
+/// the engine's rank.
+pub(crate) fn dp_rank_header(
+    carrier: RankCarrier,
+    worker: &dyn Worker,
+    route: &str,
+) -> Option<http::HeaderValue> {
+    (carrier == RankCarrier::Header)
+        .then(|| forwarded_dp_rank(worker, route))
+        .flatten()
+        .and_then(|_| worker.dp_local_rank())
+        .map(|rank| http::HeaderValue::from(rank as u64))
+}
+
+/// What `worker` receives for its DP rank, as its backend takes it: in the body
+/// ([`dp_ranked_body`]) or in a header beside the raw body.
+pub(crate) fn dp_ranked(
+    carrier: RankCarrier,
+    worker: &dyn Worker,
+    route: &str,
+    prepared: Option<&DpRankBody>,
+    raw: &[u8],
+) -> Result<DpRanked, IngressError> {
+    match carrier {
+        RankCarrier::Header => {
+            Ok(dp_rank_header(carrier, worker, route).map_or(DpRanked::Unranked, DpRanked::Header))
+        }
+        RankCarrier::Body => Ok(dp_ranked_body(worker, route, prepared, raw)?
+            .map_or(DpRanked::Unranked, DpRanked::Body)),
+    }
+}
+
 /// The body `worker` receives with its `data_parallel_rank`, or `None` when the
 /// raw body is forwarded unchanged.
 pub(crate) fn dp_ranked_body(
@@ -385,10 +445,7 @@ pub(crate) fn dp_ranked_body(
     prepared: Option<&DpRankBody>,
     raw: &[u8],
 ) -> Result<Option<Bytes>, IngressError> {
-    let Some(rank) = worker.dp_rank().filter(|_| {
-        worker.is_dp_aware()
-            && EndpointSpec::find(route).is_some_and(|endpoint| endpoint.forwards_dp_rank(worker))
-    }) else {
+    let Some(rank) = forwarded_dp_rank(worker, route) else {
         return Ok(None);
     };
     match prepared {
@@ -425,6 +482,14 @@ pub(crate) async fn read_body(body: axum::body::Body, limit: usize) -> Result<By
             }
         }
     })
+}
+
+/// Removes a client's `ec_transfer_params` from a PD body where it enters the
+/// router: only an encode worker's output may reach prefill.
+pub(crate) fn drop_client_encode_output(body: &mut serde_json::Value) {
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove(EC_TRANSFER_PARAMS);
+    }
 }
 
 pub struct InferenceEnvelope {
@@ -476,11 +541,10 @@ impl InferenceEnvelope {
             // Build the PD forwarding body during the first CPU job. Serializing
             // the typed routing view would discard backend-specific fields.
             let pd_body = if pd {
-                Some(
-                    serde_json::from_slice(&body).map_err(|error: serde_json::Error| {
-                        IngressError::invalid(error.to_string())
-                    })?,
-                )
+                let mut pd_body = serde_json::from_slice(&body)
+                    .map_err(|error: serde_json::Error| IngressError::invalid(error.to_string()))?;
+                drop_client_encode_output(&mut pd_body);
+                Some(pd_body)
             } else {
                 None
             };
@@ -661,6 +725,8 @@ pub struct IngressRouting {
     /// ([`RoutingChat::front`]); vLLM and SGLang get only the in-place digests.
     front_media_digest: bool,
     prefill_on_decode_rank: bool,
+    /// Where the backend takes a DP rank: no ranked body is prepared for a header.
+    rank_carrier: RankCarrier,
 }
 
 impl IngressRouting {
@@ -674,6 +740,7 @@ impl IngressRouting {
             tokenize_limits: app.tokenize_limits,
             front_media_digest: app.router_config.backend == crate::config::BackendType::Atom,
             prefill_on_decode_rank: app.router_config.prefill_on_decode_rank(),
+            rank_carrier: app.backend_profile.rank,
         }
     }
 
@@ -801,7 +868,7 @@ impl IngressRouting {
         metadata: &InferenceMetadata,
         raw: &[u8],
     ) -> Option<DpRankBody> {
-        if self.pd {
+        if self.pd || self.rank_carrier != RankCarrier::Body {
             return None;
         }
         let endpoint = EndpointSpec::find(metadata.route)?;
@@ -816,12 +883,16 @@ impl IngressRouting {
             .flatten()
     }
 
-    /// A planner restricted to `candidates`.
+    /// A planner over `candidates`, plus in PD mode the encode workers, which
+    /// serve a request's encode step and never the request itself.
     pub(crate) fn planner(
         &self,
-        candidates: Vec<Arc<dyn Worker>>,
+        mut candidates: Vec<Arc<dyn Worker>>,
         policies: Arc<PolicyRegistryAdapter>,
     ) -> DefaultPlanner {
+        if self.pd {
+            candidates.extend(self.worker_registry.get_encode_workers());
+        }
         DefaultPlanner::new(
             Arc::new(WorkerRegistryAdapter::with_candidates(
                 self.worker_registry.clone(),
@@ -848,7 +919,13 @@ impl IngressRouting {
         workers.retain(|w| matches!(w.connection_mode(), ConnectionMode::Http));
         let configured = !workers.is_empty();
         workers.retain(|w| {
-            endpoint.supports(w.as_ref()) && matches!(w.worker_type(), WorkerType::Regular) != pd
+            let in_topology = match w.worker_type() {
+                WorkerType::Regular => !pd,
+                WorkerType::Prefill { .. } | WorkerType::Decode => pd,
+                // Encode workers serve only the encode step, never a request
+                WorkerType::Encode => false,
+            };
+            in_topology && endpoint.supports(w.as_ref())
         });
         if configured && workers.is_empty() {
             return Err(IngressError::new(

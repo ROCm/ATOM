@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """MiniMax-M3.1 DSpark semi-autoregressive block drafter for ATOM.
 
@@ -53,6 +54,7 @@ Checkpoint layout (``<draft>/dspark``, MXFP8 [1, 32] linears, BF16 rest):
 The draft ships no embedding or LM head; both are the target's.
 """
 
+import logging
 from typing import TYPE_CHECKING, ClassVar
 
 import torch
@@ -75,9 +77,13 @@ from atom.model_ops.dspark_markov_argmax import (
     markov_block_packed,
     markov_weights_unsupported,
 )
+from atom.model_ops.dspark_markov_persistent import MarkovPersistent
 from atom.model_ops.gemma_rmsnorm_mxfp8 import gemma_rmsnorm_mxfp8
-from atom.model_ops.layernorm import GemmaRMSNorm
-from atom.model_ops.linear import QKVParallelLinear, ReplicatedLinear, RowParallelLinear
+from atom.model_ops.layernorm import (
+    GemmaRMSNorm,
+    fused_allreduce_gemma_rms_norm_mxfp8_served,
+)
+from atom.model_ops.linear import QKVParallelLinear, RowParallelLinear
 from atom.model_ops.minimax_m3.sparse_attn import (
     ASM_PAGE_SIZE,
     PAGES_PER_SPARSE_BLOCK,
@@ -85,7 +91,9 @@ from atom.model_ops.minimax_m3.sparse_attn import (
     to_page16_shuffle,
 )
 from atom.model_ops.triton_fused_qkv_norm_rope_cache import (
+    multi_layer_kv_write,
     triton_fused_norm_rope_cache,
+    triton_multi_layer_kv_norm_rope_cache,
 )
 from atom.models.dspark_draft import (
     AllocationCap,
@@ -93,7 +101,7 @@ from atom.models.dspark_draft import (
     DSparkDraftModel,
     DSparkGQADecoderLayer,
     KVCacheBinding,
-    concat_row_shards,
+    concat_linears,
     draft_quant_config,
     linear_out,
     mxfp8_input_config,
@@ -102,6 +110,8 @@ from atom.models.minimax_m3.model import MiniMaxM3MLP
 from atom.spec_decode.dspark_proposer import stage_anchor_row
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
+
+logger = logging.getLogger("atom")
 
 if TYPE_CHECKING:
     from atom.config import Config
@@ -516,6 +526,20 @@ class M3DSparkAttention(nn.Module):
         return out.view(rows, -1)
 
 
+def agree_draft_fold(layers) -> bool:
+    """Whether the draft's layers fold their TP all-reduces into their norms
+    (`M3DSparkDecoderLayer.fused_ar`), and so its final norm folds the last
+    one. Only all of them or none: a layer's input norm folds the previous
+    layer's down_proj sum. Where they disagree (layers quantized differently),
+    every folding layer is unfolded back to the linears' own all-reduces."""
+    fold = bool(layers) and all(layer.fused_ar for layer in layers)
+    if not fold:
+        for layer in layers:
+            if layer.fused_ar:
+                layer.unfold_all_reduce()
+    return fold
+
+
 class M3DSparkDecoderLayer(DSparkGQADecoderLayer):
     """One draft layer: pre-norm attention + pre-norm dense SwiGLU-OAI MLP."""
 
@@ -526,6 +550,8 @@ class M3DSparkDecoderLayer(DSparkGQADecoderLayer):
         quant_config: QuantizationConfig,
         layer_num: int,
         prefix: str = "",
+        *,
+        first: bool,
     ) -> None:
         super().__init__()
         self.self_attn = M3DSparkAttention(
@@ -547,18 +573,48 @@ class M3DSparkDecoderLayer(DSparkGQADecoderLayer):
         # feeds (qkv_proj, gate_up_proj) instead of bf16 + a quantize pass.
         attn_in = mxfp8_input_config(self.self_attn.qkv_proj)
         mlp_in = mxfp8_input_config(self.mlp.gate_up_proj)
+        # Under TP, where aiter's AR + Gemma RMSNorm + MXFP8 serves both linears,
+        # o_proj and down_proj leave their sums partial and the next norm folds
+        # the all-reduce in (the first layer's input norm has none to fold: its
+        # input is the replicated block embedding; the last layer's down_proj is
+        # folded into the draft's final norm, `MiniMaxM3DSpark`).
+        self.fused_ar = (
+            get_tensor_model_parallel_world_size() > 1
+            # a TBO split step routes the TP all-reduce through its own op
+            and not getattr(atom_config, "enable_tbo", False)
+            and attn_in is not None
+            and mlp_in is not None
+            and fused_allreduce_gemma_rms_norm_mxfp8_served(self.self_attn.qkv_proj)
+            and fused_allreduce_gemma_rms_norm_mxfp8_served(self.mlp.gate_up_proj)
+        )
+        if self.fused_ar:
+            # From here on `self_attn` and `mlp` return TP-partial sums: only
+            # this layer's norms (and the draft's final norm) reduce them.
+            self.self_attn.o_proj.reduce_results = False
+            self.mlp.down_proj.reduce_results = False
         self.input_layernorm = GemmaRMSNorm(
             config.hidden_size,
             eps=config.rms_norm_eps,
             quant_config=attn_in,
             mxfp8_out=attn_in is not None,
+            fused_allreduce=self.fused_ar and not first,
         )
         self.post_attention_layernorm = GemmaRMSNorm(
             config.hidden_size,
             eps=config.rms_norm_eps,
             quant_config=mlp_in,
             mxfp8_out=mlp_in is not None,
+            fused_allreduce=self.fused_ar,
         )
+
+    def unfold_all_reduce(self) -> None:
+        """Back to the linears' own TP all-reduces and plain MXFP8 norms (see
+        `agree_draft_fold`)."""
+        self.fused_ar = False
+        self.self_attn.o_proj.reduce_results = True
+        self.mlp.down_proj.reduce_results = True
+        self.input_layernorm.fused_allreduce = False
+        self.post_attention_layernorm.fused_allreduce = False
 
 
 class MiniMaxM3DSpark(DSparkDraftModel):
@@ -605,14 +661,11 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         self.hidden_size = config.hidden_size
         self.vocab_size = int(config.vocab_size)
 
-        # Replicated: the aux hidden states arrive replicated, and the
-        # checkpoint keeps this projection BF16 (an ignored layer).
-        self.fc = ReplicatedLinear(
-            self.hidden_size * len(config.dspark_target_layer_ids),
-            self.hidden_size,
-            bias=False,
-            quant_config=None,
-            prefix="fc",
+        # The checkpoint keeps this projection BF16 (an ignored layer). Its
+        # 5 x hidden input makes it the draft's largest weight, so under TP
+        # each rank holds its output columns (`build_context_fc`).
+        self.fc = self.build_context_fc(
+            self.hidden_size * len(config.dspark_target_layer_ids), self.hidden_size
         )
         self.hidden_norm = GemmaRMSNorm(self.hidden_size, eps=config.rms_norm_eps)
         self.layers = nn.ModuleList(
@@ -623,11 +676,18 @@ class MiniMaxM3DSpark(DSparkDraftModel):
                     quant_config,
                     layer_offset + i,
                     prefix=f"layers.{i}",
+                    first=i == 0,
                 )
                 for i in range(config.num_hidden_layers)
             ]
         )
-        self.final_norm = GemmaRMSNorm(self.hidden_size, eps=config.rms_norm_eps)
+        # The last layer's down_proj sum arrives partial where the layers fold
+        # their all-reduces into the norms (`M3DSparkDecoderLayer.fused_ar`).
+        self.final_norm = GemmaRMSNorm(
+            self.hidden_size,
+            eps=config.rms_norm_eps,
+            fused_allreduce=agree_draft_fold(self.layers),
+        )
         # KV heads a rank holds: 4 at TP1, 2 at TP2, one at TP >= the KV head count.
         self.kv_heads_per_rank = self.layers[0].self_attn.num_kv_heads
         self.init_block_fields(config)
@@ -652,6 +712,11 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         self._bt16 = None
         # `_context_kv_weight`, built on first use (after the weights load)
         self._ctx_kv = None
+        # `_fused_ctx_rope`'s (layer 0's k_cache, one-launch write or None),
+        # built on the first eager call after the pool binds. It holds a copy
+        # of the k_norm weights: like `_ctx_kv`, an in-place weight reload
+        # after it is not seen
+        self._ctx_rope = None
         # `build_block_metadata`'s buffers and launch widths: keyed by T (the
         # window is fixed), allocated on its first call.
         self._meta_key = None
@@ -660,10 +725,13 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         # The sharded Markov block's per-position packed bests, allocated with
         # the block rows (`markov_block_packed`)
         self._mk_packed = None
+        # the whole block in one launch (`_alloc_markov_block`, which keeps
+        # one per block length), or None
+        self._mk_persistent = None
 
     def _context_kv_weight(self):
         """The K/V rows of every context layer's qkv_proj as one MXFP8 weight
-        ``[layers * 2 * kv, hidden]`` (`concat_row_shards`): one GEMM gives
+        ``[layers * 2 * kv, hidden]`` (`concat_linears`): one GEMM gives
         every layer's context K/V, the q rows each layer's projection would
         compute and drop are not read. The bytes are the layers' own, copied
         (``make_row_view`` slices whole tiles; a shuffled native 1x32 view
@@ -688,7 +756,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
                 except ValueError:  # offsets not 32-row aligned at this TP size
                     views = None
                 if views is not None:
-                    fused = concat_row_shards(views)
+                    fused = concat_linears(views)
             self._ctx_kv = fused or ()
         return self._ctx_kv or None
 
@@ -714,28 +782,87 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             return super().write_context_kv(
                 taps, positions, slot_mapping, pcp_num_tokens
             )
-        weight, scale, group_rows, _ = kv_weight
-        norm = self.hidden_norm
-        xq, xs, _ = gemma_rmsnorm_mxfp8(
-            linear_out(self.fc(self.concat_taps(taps))),
-            norm.weight,
-            norm.variance_epsilon,
+        self._write_context_tail(
+            self.context_fc_out(taps), kv_weight, positions, slot_mapping
         )
+
+    def _write_context_tail(self, full, kv_weight, positions, slot_mapping) -> None:
+        """Past the fc: the normed context quantized once, one K/V GEMM for
+        every layer, then every layer's k_norm / RoPE / cache write."""
+        weight, scale, native_a8_group_rows, _ = kv_weight
+        norm = self.hidden_norm
+        xq, xs, _ = gemma_rmsnorm_mxfp8(full, norm.weight, norm.variance_epsilon)
         kv = native_quant_linear(
             xq,
             weight,
             scale,
             x_scale=xs,
-            weight_group_rows=group_rows,
+            weight_group_rows=native_a8_group_rows,
             weight_preshuffled=weight.is_shuffled,
         )
-        for i, layer in enumerate(self.context_layers):
-            attn = layer.self_attn
+        attns = [layer.self_attn for layer in self.context_layers]
+        if self._fused_ctx_rope(kv, positions, slot_mapping, attns):
+            return
+        for i, attn in enumerate(attns):
             k = kv[:, (2 * i) * attn.kv_size : (2 * i + 1) * attn.kv_size]
             v = kv[:, (2 * i + 1) * attn.kv_size : (2 * i + 2) * attn.kv_size]
             attn._norm_rope_write(
                 k, k, v, 0, positions, slot_mapping, attn._bound_cache()
             )
+
+    def release_kv_pool_refs(self) -> None:
+        """Drop the one-launch plan: it holds views of the KV pool, which a
+        sleep must free (`MemoryManagerMixin._release_kv_cache`). The first
+        context write after wake rebuilds it on the new pool."""
+        self._ctx_rope = None
+
+    def _fused_ctx_rope(self, kv, positions, slot_mapping, attns) -> bool:
+        """`triton_multi_layer_kv_norm_rope_cache` where every context layer
+        has the same RoPE, norm eps and head layout (they are built alike) and
+        their caches are one pool's, evenly spaced; False where the per-layer
+        writes serve. The launch is decided once per bound pool."""
+        key = attns[0].kv.k_cache
+        if self._ctx_rope is None or self._ctx_rope[0] is not key:
+            if torch.cuda.is_current_stream_capturing():
+                # built only eagerly: a recording would put it in its private pool
+                return False
+            self._ctx_rope = (key, self._build_ctx_rope(attns))
+        plan = self._ctx_rope[1]
+        if plan is None:
+            return False
+        triton_multi_layer_kv_norm_rope_cache(kv, positions, slot_mapping, plan)
+        return True
+
+    @staticmethod
+    def _build_ctx_rope(attns):
+        a0, r0 = attns[0], attns[0].rotary_emb
+        # both writers normalise K with the q_norm eps
+        alike = all(
+            a.num_kv_heads == a0.num_kv_heads
+            and a.head_dim == a0.head_dim
+            and a.kv_cache_dtype == a0.kv_cache_dtype
+            and a.q_norm.variance_epsilon == a0.q_norm.variance_epsilon
+            and a.rotary_emb.rotary_dim == r0.rotary_dim
+            and torch.equal(a.rotary_emb.cos_cache, r0.cos_cache)
+            and torch.equal(a.rotary_emb.sin_cache, r0.sin_cache)
+            for a in attns
+        )
+        plan = None
+        if alike:
+            plan = multi_layer_kv_write(
+                [a._bound_cache() for a in attns],
+                torch.stack([a.k_norm.weight.data for a in attns]),
+                r0.cos_cache.squeeze(-2).squeeze(-2),
+                r0.sin_cache.squeeze(-2).squeeze(-2),
+                r0.rotary_dim,
+                a0.q_norm.variance_epsilon,
+                a0.kv_cache_dtype,
+            )
+        logger.info(
+            "MiniMax-M3 DSpark context K/V cache write: %s",
+            "one launch for all layers" if plan else "per layer",
+        )
+        return plan
 
     # ---- drafting entry points (called by the proposer) --------------------
 
@@ -764,10 +891,23 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         self._start16 = torch.zeros(rows, dtype=torch.int64, device=device)
         self._ctx_eff = torch.zeros(max_bs, dtype=torch.int32, device=device)
         self._kv_heads = torch.arange(H, dtype=torch.int32, device=device)
-        self._alloc_markov_packed(T, device)
+        self._alloc_markov_block(T, device)
 
-    def _alloc_markov_packed(self, num_draft: int, device) -> None:
+    def _alloc_markov_block(self, num_draft: int, device) -> None:
         self._mk_packed = markov_block_packed(num_draft, self.max_num_seqs, device)
+        # Collective (the slot buffers' IPC exchange): every rank allocates the
+        # block buffers at the same point, eagerly. Built once per block length
+        # and kept: a captured graph holds its buffers.
+        by_t = self.__dict__.setdefault("_mk_persistent_by_t", {})
+        if (
+            envs.ATOM_DSPARK_MARKOV_PERSISTENT
+            and num_draft not in by_t
+            # the LM head is the target's, bound after the draft is built
+            and getattr(self, "lm_head", None) is not None
+            and self._sharded_markov_sample()
+        ):
+            by_t[num_draft] = MarkovPersistent.build(num_draft, get_tp_group(), device)
+        self._mk_persistent = by_t.get(num_draft)
 
     def prepare_paged_block(
         self,
@@ -964,7 +1104,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         # Sized with the block buffers ahead of graph capture; a forward that
         # runs before them (the profile pass) sizes it on first use.
         if self._mk_packed is None:
-            self._alloc_markov_packed(num_draft, base_logits.device)
+            self._alloc_markov_block(num_draft, base_logits.device)
         out_ids = anchor_ids.new_empty(bs, num_draft)
         dspark_markov_block_argmax_tp(
             base_logits,
@@ -976,6 +1116,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             get_tp_group(),
             self._mk_packed,
             use_custom=envs.ATOM_USE_CUSTOM_ALL_GATHER,
+            persistent=getattr(self, "_mk_persistent", None),
         )
         return out_ids, None
 

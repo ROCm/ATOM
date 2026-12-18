@@ -13,12 +13,14 @@ from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
 from atom.config import Config
 from atom.model_engine.engine_core_mgr import CoreManager, DisaggCoreManager
+from atom.model_engine.per_request_state import holds_per_request_state
 from atom.model_engine.prefix_block_hashes import TokenPrefixChains
 from atom.model_engine.prefix_hash import hash_block_size_for, ship_prompt_hash_chain
 from atom.model_engine.segment_tokenizer import PrefixEncoding, SegmentTokenizer
 from atom.model_engine.sequence import Sequence, leaves_media_on_prefill
+from atom.model_loader.weight_cache import session as weight_session
 from atom.multimodal.registry import get_mrope_input_positions
-from atom.sampling_params import RequiredChannel, SamplingParams
+from atom.sampling_params import RequiredChannel, SamplingParams, is_greedy
 from atom.structured_output import is_structured
 from atom.structured_output.validation import (
     WorkerGrammarPreflight,
@@ -63,6 +65,10 @@ def prepare_config(model, tokenizer=None, **kwargs):
     # multi-node topology back to a single local rank.
     if "parallel_config" not in config_kwargs:
         config.parallel_config.data_parallel_size = data_parallel_size
+        if config.enable_dwdp:
+            # `ParallelConfig` resolved the local size from the default DP of
+            # 1; DWDP runs every engine on this node.
+            config.parallel_config.data_parallel_size_local = data_parallel_size
         if data_parallel_master_port is not None:
             config.parallel_config.data_parallel_master_port = data_parallel_master_port
     # Config validated SP before the legacy DP kwargs above landed.
@@ -71,6 +77,9 @@ def prepare_config(model, tokenizer=None, **kwargs):
         and config.parallel_config.data_parallel_size != 1
     ):
         raise ValueError("Ulysses SP currently requires data_parallel_size=1")
+    # After the legacy DP kwargs: DWDP's checks read the final DP topology.
+    if config.enable_dwdp:
+        config._init_dwdp()
     # PCP and DP-attention together are unverified. The refusal's original
     # cause, a DP all-gather of the hash-routing input ids sized for the
     # un-split token count, is gone: the MoE now routes before its DP
@@ -96,6 +105,27 @@ class LLMEngine:
     def __init__(self, model, tokenizer=None, **kwargs):
         config, self.tokenizer = prepare_config(model, tokenizer, **kwargs)
         self.config = config
+        # Whether this engine's launch uses a weight cache daemon: asked once,
+        # before its engines start, whose ranks then map that daemon's weights.
+        self._weight_session = (
+            envs.ATOM_PRELOAD == "server"
+            and weight_session.open_session(config, model, kwargs)
+        )
+        if envs.ATOM_PRELOAD == "daemon":
+            logger.warning(
+                "ATOM_PRELOAD=daemon starts a weight cache daemon only from the "
+                "API server: this engine runs as without it"
+            )
+        try:
+            self._start(config, kwargs)
+        except BaseException:
+            # No engine came of it: what it started is closed, and its session
+            # is not left for the next one of this process to find taken.
+            self.close()
+            raise
+
+    def _start(self, config, kwargs) -> None:
+        """The rest of `__init__`, once the weight cache session is asked."""
         self.data_parallel_size = config.parallel_config.data_parallel_size
         self.io_processor = InputOutputProcessor(
             config, self.tokenizer, config.kv_cache_block_size
@@ -104,6 +134,12 @@ class LLMEngine:
             self.core_mgr = DisaggCoreManager(config)
         else:
             self.core_mgr = CoreManager(config)
+        if self._weight_session:
+            # The daemon's `stop`, `load` and `restore` reach the engines from
+            # here on, unless the session is no longer this engine's.
+            self._weight_session = weight_session.serve_notices(
+                self.core_mgr.broadcast_utility_command_sync
+            )
         self._structured_preflight = WorkerGrammarPreflight(
             self, self.tokenizer, config
         )
@@ -128,6 +164,10 @@ class LLMEngine:
 
     def close(self):
         """Shut down engine and release all GPU resources."""
+        if self._weight_session:
+            # Its daemon counts this launch among its servers no more.
+            weight_session.close_session()
+            self._weight_session = False  # a later engine's is not this one's
         if getattr(self, "_structured_preflight", None) is not None:
             self._structured_preflight.close()
         if hasattr(self, "core_mgr"):
@@ -464,6 +504,7 @@ class LLMEngine:
                 "joint_boundaries",
                 "state_hbm",
                 "state_tier",
+                "state_rebuilt",
             )
         }
         # `reusable`, not `full`: a request's trailing block is never a reuse
@@ -694,9 +735,10 @@ class LLMEngine:
 
 def serves_greedy_ids(params: SamplingParams) -> bool:
     """Whether a request can take `ATOM_DP_LM_HEAD_MODE=argmax`'s greedy ids:
-    temperature 0, no logprobs, no structured output or required channel."""
+    greedy (`is_greedy`), no logprobs, no structured output or required
+    channel."""
     return (
-        params.temperature == 0
+        is_greedy(params.temperature)
         and not params.logprobs
         and not is_structured(params)
         and params.required_channel is None
@@ -738,7 +780,7 @@ class InputOutputProcessor:
             self.num_speculative_tokens = (
                 self.config.speculative_config.num_speculative_tokens
             )
-        if self.config.hf_config.model_type in self._per_req_cache_model_types():
+        if holds_per_request_state(self.config):
             self.has_per_req_cache = True
         # `BlockManager.hash_block_size`, for shipping the prompt hash chain;
         # 0 = no prefix cache. The engine rehashes on a mismatch.
@@ -753,29 +795,6 @@ class InputOutputProcessor:
                 self.prefix_hash_block_size,
                 self._reuse_block_hashes,
             )
-
-    @staticmethod
-    def _per_req_cache_model_types() -> frozenset[str]:
-        """Single source of truth for which model_types use per-req cache.
-
-        Read by Sequence-construction (here) AND by ModelRunner's startup
-        sanity check, which asserts that any model whose attention builder
-        declares a per-request state sub-pool has its model_type
-        registered here. Adding a new stateful-attention model means
-        adding its model_type to this set.
-        """
-        return frozenset(
-            {
-                "qwen3_next",
-                "qwen3_5_text",
-                "qwen3_5_moe_text",
-                "kimi_linear",
-                "glm5_next_text",
-                "deepseek_v4",
-                "deepseek_v41_text",
-                "qwen4_exp_text",
-            }
-        )
 
     def preprocess(
         self,
@@ -997,9 +1016,10 @@ class InputOutputProcessor:
             )
         # forced acceptance (``--spec-decode-acceptance-length``) decides each
         # draft by its configured rates: every row is a greedy pick, whatever
-        # the request's sampling
+        # the request's sampling, unless the draft samples
+        # (`SpeculativeConfig.synthetic_forces_greedy`)
         spec = getattr(self.config, "speculative_config", None)
-        if spec is not None and spec.synthetic_acceptance_rates is not None:
+        if spec is not None and spec.synthetic_forces_greedy():
             sampling_params = replace(
                 sampling_params, temperature=0.0, top_k=-1, top_p=1.0
             )

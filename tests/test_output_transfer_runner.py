@@ -3,6 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Runner wiring only; storage and protocol tests do not require this import."""
 
+import sys
 import weakref
 from types import SimpleNamespace
 from unittest import mock
@@ -98,11 +99,12 @@ def test_postprocess_submits_prefill_or_final_broadcast_counts(
         tokenID_processor=processor,
         sampler=mock.Mock(return_value=sampled[:, 0]),
         rejection_sampler=SimpleNamespace(
-            forward=mock.Mock(return_value=(sampled, verdict)),
+            verify=mock.Mock(return_value=(sampled, verdict)),
         ),
         drafter=SimpleNamespace(lossless=None),
         forward_done_event=mock.Mock(),
         _served=None,
+        _settle_outputs=None,
         structured_output=None,
         _pp_last_async_out=False,
     )
@@ -146,12 +148,13 @@ class _Reached(Exception):
 @pytest.mark.parametrize("all_greedy", [False, True])
 @pytest.mark.parametrize("verified", [False, True])
 @pytest.mark.parametrize("armed", [False, True])
-def test_a_filtered_batch_reaches_one_law_for_every_draw(
+def test_a_filtered_batch_reaches_one_law_for_every_sample(
     monkeypatch, verified, armed, all_greedy
 ):
-    """The ratio verify gets the drafter's q and the batch's own `top_ks`/`top_ps`; the
-    bonus and an unarmed exact-match draw stay `Sampler`'s, one law per
-    process. An all-greedy verify asks for neither."""
+    """Armed and sampled, the ratio verify gets the drafter's inputs for the
+    batch's own temperatures and `top_ks`/`top_ps` and samples the bonus itself;
+    otherwise the bonus and an exact-match sample are `Sampler`'s, one law per
+    process. An all-greedy verify samples no target."""
     bs = 2
     temperatures, top_ks, top_ps = torch.ones(bs), torch.tensor([5, 0]), 0.9
     spec = (
@@ -159,6 +162,8 @@ def test_a_filtered_batch_reaches_one_law_for_every_draw(
             bonus_logits_indices=torch.tensor([1, 3]),
             target_logits_indices=torch.tensor([0, 2]),
             cu_num_draft_tokens=torch.tensor([1, 2]),
+            num_spec_steps=1,
+            input_ids=torch.zeros(4, dtype=torch.int64),
         )
         if verified
         else None
@@ -168,18 +173,22 @@ def test_a_filtered_batch_reaches_one_law_for_every_draw(
         "get_forward_context",
         lambda: SimpleNamespace(spec_decode_metadata=spec),
     )
+    rejection_module = sys.modules[runner_module.RejectionSampler.__module__]
     monkeypatch.setattr(
-        runner_module, "get_tp_group", lambda: SimpleNamespace(world_size=1)
+        rejection_module, "get_tp_group", lambda: SimpleNamespace(world_size=1)
     )
-    ratio = object() if armed else None
-    lossless = SimpleNamespace(verify_inputs=mock.Mock(return_value=ratio))
-    drafter = SimpleNamespace(lossless=lossless)
+    ratio_verify = mock.Mock(side_effect=_Reached)
+    monkeypatch.setattr(rejection_module, "ratio_verify", ratio_verify)
+    lossless = SimpleNamespace(verify_inputs=mock.Mock()) if armed else None
+    rejection = runner_module.RejectionSampler()
+    rejection.forward = mock.Mock(side_effect=_Reached)
     runner = SimpleNamespace(
         tokenID_processor=SimpleNamespace(zero_spec_counts=torch.zeros(8)),
         sampler=mock.Mock(side_effect=None if verified else _Reached),
-        rejection_sampler=SimpleNamespace(forward=mock.Mock(side_effect=_Reached)),
-        drafter=drafter,
+        rejection_sampler=rejection,
+        drafter=SimpleNamespace(lossless=lossless),
         _served=None,
+        _settle_outputs=None,
         structured_output=None,
     )
     runner.sampler.sample_verification_tokens = mock.Mock(
@@ -206,22 +215,25 @@ def test_a_filtered_batch_reaches_one_law_for_every_draw(
             runner_module.LmHeadOutput(None, torch.zeros(4, 8)),
             hidden_states=None,
         )
-    runner.sampler.assert_called_once()
     if not verified:
+        runner.sampler.assert_called_once()
         return
-    if all_greedy:
-        lossless.verify_inputs.assert_not_called()
-        assert runner.rejection_sampler.forward.call_args.kwargs["ratio"] is None
+    by_ratio = armed and not all_greedy
+    assert ratio_verify.called is by_ratio
+    assert rejection.forward.called is not by_ratio
+    if by_ratio:
+        passed_bs, sampling = lossless.verify_inputs.call_args.args
+        assert passed_bs == bs and sampling.temperatures is temperatures
+        assert sampling.top_ks is top_ks and sampling.top_ps is top_ps
+        assert not runner.sampler.called
         assert not runner.sampler.sample_verification_tokens.called
         return
-    passed_bs, passed_temps, passed_ks, passed_ps = (
-        lossless.verify_inputs.call_args.args
-    )
-    assert passed_bs == bs and passed_temps is temperatures
-    assert passed_ks is top_ks and passed_ps is top_ps
-    assert runner.rejection_sampler.forward.call_args.kwargs["ratio"] is ratio
-    # Unarmed, the exact-match draw is the flag-off law, as the bonus is.
-    assert runner.sampler.sample_verification_tokens.called is not armed
+    if armed:
+        lossless.verify_inputs.assert_not_called()
+    # Off the ratio verify, the bonus and the exact-match sample are the
+    # flag-off law.
+    runner.sampler.assert_called_once()
+    assert runner.sampler.sample_verification_tokens.called is not all_greedy
 
 
 @pytest.mark.parametrize(
@@ -232,11 +244,11 @@ def test_a_filtered_batch_reaches_one_law_for_every_draw(
         ([4, 4], [1.0, 1.0]),
         ([4], [0.9]),
     ],
-    ids=["uniform-p", "per-row-p", "no-p", "bs1"],
+    ids=["uniform-p", "per-request-p", "no-p", "bs1"],
 )
 def test_a_uniform_k_reaches_the_sampler_as_a_scalar(ks, ps):
     """As on the default path, whatever top-p sits beside it: keeping top-k
-    ties is `Sampler`'s rule alone (`Sampler._per_row_k`)."""
+    ties is `Sampler`'s rule alone (`Sampler._per_token_k`)."""
     import numpy as np
 
     bs = len(ks)
@@ -266,8 +278,8 @@ def test_a_uniform_k_reaches_the_sampler_as_a_scalar(ks, ps):
 @pytest.mark.parametrize(
     "ks, ps", [([-1, -1], [1.0, 1.0]), ([4, 4], [0.9, 0.9]), ([4, -1], [1.0, 0.7])]
 )
-def test_a_lossless_draft_gets_every_rows_filters_published(ks, ps):
-    """The draft samples within each row's own filters, read from the target's
+def test_a_lossless_draft_gets_every_requests_filters_published(ks, ps):
+    """The draft samples within each request's own filters, read from the target's
     buffers, so they are published whatever the batch holds: off and uniform
     filters included. `Sampler` and the verify still get the batch's scalars
     where it is uniform, so a uniform filter keeps its own variant."""
@@ -366,7 +378,10 @@ def test_the_draft_q_lookup_is_gated_like_its_consumer(temps, prefill, verifies)
 def test_output_capacity_follows_server_limit_and_warmup_floor(max_num_seqs):
     runner = SimpleNamespace(
         config=SimpleNamespace(
-            pipeline_parallel_size=1, kv_transfer_config={}, max_num_seqs=max_num_seqs
+            pipeline_parallel_size=1,
+            kv_transfer_config={},
+            max_num_seqs=max_num_seqs,
+            enable_dwdp=False,
         ),
         attn_family=SimpleNamespace(has_recurrent_state=False),
         device="cuda",
@@ -498,6 +513,7 @@ def test_an_armed_runner_binds_the_draft_and_arms_the_ratio_verify(
         sampler=SimpleNamespace(keep_ties=mock.Mock()),
         rejection_sampler=SimpleNamespace(arm_ratio=mock.Mock()),
         device="cpu",
+        model=torch.nn.Module(),
     )
     config = SimpleNamespace(max_num_seqs=8, torch_dtype=torch.bfloat16)
     runner_module.ModelRunner._arm_lossless(runner, config)
@@ -505,10 +521,10 @@ def test_an_armed_runner_binds_the_draft_and_arms_the_ratio_verify(
         runner.sampler.keep_ties.assert_not_called()
         runner.rejection_sampler.arm_ratio.assert_not_called()
         return
-    lossless.bind_target.assert_called_once_with(runner.forward_vars, model)
+    lossless.bind_target.assert_called_once_with(runner.forward_vars, runner.drafter)
     runner.sampler.keep_ties.assert_called_once_with(top_ks.gpu)
     runner.rejection_sampler.arm_ratio.assert_called_once_with(
-        8, 3, 160, torch.bfloat16, "cpu", block=block
+        8, 3, 160, torch.bfloat16, "cpu", block=block, vocab_shard_counts=(1,)
     )
 
 

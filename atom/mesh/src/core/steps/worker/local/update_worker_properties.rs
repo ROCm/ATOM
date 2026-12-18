@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use tracing::{debug, info};
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
-use crate::core::model_rendering::RENDERING_LABELS;
+use crate::core::model_profile::PROFILE_LABELS;
 use crate::core::{
     steps::workflow_data::WorkerUpdateWorkflowData, BasicWorkerBuilder, HealthConfig, Worker,
 };
@@ -42,10 +42,10 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             workers_to_update.len()
         );
 
-        // A worker's rendering labels are fixed while it is registered (`ModelRendering`).
+        // A worker's profile labels are fixed while it is registered (`ModelProfile`).
         for worker in workers_to_update.iter() {
             let labels = &worker.metadata().labels;
-            let changed = RENDERING_LABELS.iter().find(|label| {
+            let changed = PROFILE_LABELS.iter().find(|label| {
                 let new_value = request.labels.as_ref().and_then(|new| new.get(**label));
                 new_value.is_some_and(|value| labels.get(**label) != Some(value))
             });
@@ -114,10 +114,12 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                 // For DP-aware workers, extract DP info and rebuild
                 let dp_rank = worker.dp_rank().unwrap_or(0);
                 let dp_size = worker.dp_size().unwrap_or(1);
+                let first_rank = dp_rank - worker.dp_local_rank().unwrap_or(dp_rank);
                 let base_url = worker.base_url().to_string();
 
                 let mut builder =
                     crate::core::DPAwareWorkerBuilder::new(base_url, dp_rank, dp_size)
+                        .first_rank(first_rank)
                         .worker_type(worker.worker_type().clone())
                         .connection_mode(worker.connection_mode().clone())
                         .runtime_type(worker.metadata().runtime_type.clone())

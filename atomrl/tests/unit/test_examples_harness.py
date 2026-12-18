@@ -14,6 +14,7 @@ import json
 import re
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from examples.harness import checks, cli, report
@@ -27,7 +28,7 @@ from examples.harness.manifest import (
     load,
 )
 from examples.harness.runner import Options, Outcome, Runner
-from examples.harness.site import Host, Rdma, Site, _split_rc, load_site
+from examples.harness.site import Host, Rdma, Result, Site, _split_rc, load_site
 
 CATALOG = load()
 RELEASE_TABLE = {"1", "2", "3", "4", "5", "6", "7", "9"}
@@ -282,6 +283,70 @@ def test_image_references_follow_cli_then_site() -> None:
     assert Runner(CATALOG, site, Options(), None).image("release").ref == "site:tag"
     opts = Options(images={"release": "cli:tag"})
     assert Runner(CATALOG, site, opts, None).image("release").ref == "cli:tag"
+
+
+def test_a_container_without_the_sites_extra_volumes_is_not_reused() -> None:
+    # A container from a site without the host's libionic, restarted for one
+    # with it, leaves RCCL without the NICs the site names.
+    site = _site()
+    lib = "/usr/lib/x86_64-linux-gnu/libionic.so"
+    site.images = {
+        "release": {
+            "run_args": [
+                "--rm",
+                "-v",
+                f"{lib}.1.1:{lib}.1.0:ro",
+                "--volume=/host/lib:/lib/extra",
+                "-v",
+                "cache:/root/.cache",
+                "-v",
+                "/scratch",
+            ]
+        }
+    }
+    runner = Runner(CATALOG, site, Options(), None)
+    mounts = runner.expected_mounts(runner.image("release"))
+    assert mounts[f"{lib}.1.0"] == f"{lib}.1.1"
+    assert mounts["/lib/extra"] == "/host/lib"
+    # inspect reports a named or anonymous volume under docker's own directory
+    assert "/root/.cache" not in mounts and "/scratch" not in mounts
+
+
+def test_a_single_host_example_that_names_the_sites_rdma_needs_it() -> None:
+    # B1-1N formatted {rdma.interface} on one host with needs: [], so on a site
+    # without an rdma section the run raised AttributeError before it launched;
+    # a declared need skips it with a reason.
+    for ex in CATALOG.examples:
+        if ex.nodes > 1:
+            continue
+        variants = [v for v in (ex.smoke, ex.full) if v is not None]
+        text = " ".join(
+            [*ex.env.values(), *(e for v in variants for e in v.env.values())]
+            + [o for v in variants for o in v.overrides]
+        )
+        if "{rdma." in text:
+            assert "rdma" in ex.needs, ex.id
+
+
+def test_only_a_running_container_of_the_image_blocks_a_run() -> None:
+    # A stopped container, such as another site's that its last run stopped,
+    # holds no GPU memory; `docker ps -a` listed it and refused the run.
+    class _Stop(Exception):
+        pass
+
+    def run(cmd, timeout=None):
+        if " image inspect " in f" {cmd} ":
+            return Result(0, "sha256:0")
+        if " ps " in f" {cmd} ":
+            return Result(0, "other-site-container" if " -a " in f" {cmd} " else "")
+        raise _Stop
+
+    site = _site()
+    site.images = {"release": "img:tag"}
+    runner = Runner(CATALOG, site, Options(), None)
+    host = SimpleNamespace(name="h0", run=run)
+    with pytest.raises(_Stop):
+        runner.prepare_host(host, runner.image("release"), CATALOG.get("1"))
 
 
 @pytest.mark.parametrize(

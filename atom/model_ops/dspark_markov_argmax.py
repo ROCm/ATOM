@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2025-2026 ATOM Project Contributors
 
 """Fused DSpark Markov block-sampling step: low-rank bias GEMV + argmax.
 
@@ -17,8 +18,10 @@ This op keeps ``W2`` bf16, adds the base logits in the GEMM epilogue and
 reduces to ids in registers, so per block position the only large read is
 ``W2`` itself, exactly once.
 
-The sampled lossless draft shares the stage-1 GEMV and its launch
-(`dspark_markov_stage1`); it is `dspark_markov_sample.dspark_markov_sample`.
+The sampled lossless draft (`spec_sampling.draft.dspark_markov_sample`) does
+not share this op's stage-1 GEMV (`dspark_markov_stage1`): its own FlyDSL
+kernel (`markov_logits_and_tile_stats`) sums the same terms in another order,
+so where two logits nearly tie the two ops may pick different ids.
 
 Numerics. The reference does the GEMV as an fp32 matmul over an fp32 copy of
 bf16 data. Here ``tl.dot`` takes the bf16 operands directly into MFMA with an
@@ -291,8 +294,9 @@ def _torch_dspark_markov_argmax(
 def markov_weights_unsupported(
     markov_w1: torch.Tensor, markov_w2: torch.Tensor
 ) -> str | None:
-    """Why the fused Markov kernels cannot run these weights, or None. The one
-    check both ops, and lossless sampling's arming, ask."""
+    """Why the fused Markov kernels cannot run these weights, or None. The
+    check both ops ask; the sampled op and lossless sampling's arming ask it
+    through `dspark_markov_sample.sampled_weights_unsupported`."""
     if not markov_w1.is_cuda:
         return "the markov head is not on a GPU"
     # tl.dot wants one dtype for both operands, and bf16/fp16 are the only ones
@@ -743,6 +747,7 @@ def dspark_markov_block_argmax_tp(
     tp_group,
     packed: torch.Tensor,
     use_custom: bool = True,
+    persistent=None,
 ) -> None:
     """The greedy Markov block over a TP-sharded vocab: ``out[:, k]`` is
     `dspark_markov_argmax_tp` of position ``k`` chained from ``anchor_ids``,
@@ -762,6 +767,9 @@ def dspark_markov_block_argmax_tp(
         out:         [B, T] int32 or int64, where the ids land.
         packed:      `markov_block_packed(T, max_rows)`, kept across blocks;
                      only the atomic fold reads it.
+        persistent:  a `dspark_markov_persistent.MarkovPersistent` of the
+                     group, or None: where it fits the block, the whole block
+                     is its one launch per rank (the same ids).
 
     No ``W1[prev]`` rows come back: a confidence head needs the per-position
     `dspark_markov_argmax_tp` with ``embed_out``, which is why DeepSeek-V4.1's
@@ -769,6 +777,9 @@ def dspark_markov_block_argmax_tp(
     """
     num_rows, num_draft, _ = base_logits.shape
     if num_rows == 0:
+        return
+    if persistent is not None and persistent.fits(base_logits, markov_w2):
+        persistent.run(base_logits, anchor_ids, markov_w1, markov_w2, out, vocab_start)
         return
     if markov_atomic_fits(num_rows):
         _markov_block_atomic(

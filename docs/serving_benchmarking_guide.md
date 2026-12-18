@@ -47,6 +47,10 @@ clients (curl, OpenAI SDK, lm-eval) work without modification.
 | `POST` | `/start_profile` | Start torch profiler on the engine |
 | `POST` | `/stop_profile` | Stop torch profiler and flush traces |
 | `POST` | `/offload/lookups` | Turn an `lmcache_mp` tier's lookups for new requests on or off (`{"enabled": bool}`) |
+| `POST` | `/model_weight/load` | Write another checkpoint of the model into the weights a weight cache daemon holds (`{"model_path": ...}`; see [Weight cache](weight_cache.md)) |
+| `POST` | `/model_weight/stop` | Stop the servers that have those weights until a `load` or a `restore` |
+| `POST` | `/model_weight/restore` | Give those weights back as their load left them |
+| `GET`  | `/model_weight/status` | What the weight cache daemon holds |
 
 ### Request models
 
@@ -915,7 +919,7 @@ Eagle-style speculative decoding framework.
   drafts with Triton kernels and accepts each request's prefix up to the first
   rejection; appends a bonus token if all drafts are accepted. By default a
   draft is accepted iff it equals the target's own token: its argmax for a
-  greedy request, its temperature/top-k/top-p draw otherwise. With
+  greedy request, its temperature/top-k/top-p sample otherwise. With
   `ATOM_SPEC_LOSSLESS_SAMPLING=1`, sampled DSpark drafts are verified by the
   probability ratio instead (`u * q(x) < p(x)`). See `RejectionSampler` in
   [`model_ops_guide.md`](model_ops_guide.md) for every rule.

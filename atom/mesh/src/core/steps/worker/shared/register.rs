@@ -58,7 +58,7 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
         // Update Layer 3 worker pool size metrics per unique type/connection/model
         for (worker_type, connection_mode, model_id) in unique_configs {
             // Get labels before moving values into get_workers_filtered
-            let worker_type_label = worker_type.as_metric_label();
+            let worker_type_label = worker_type.as_str();
             let connection_mode_label = connection_mode.as_metric_label();
 
             let pool_size = app_context
@@ -96,16 +96,16 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
     }
 }
 
-/// Registers one instance's `workers` once their model admits each one's rendering, under
-/// the renderings' lock: of two workers starting together, one sets it and the other is
+/// Registers one instance's `workers` once their model admits each one's profile, under
+/// the profiles' lock: of two workers starting together, one sets it and the other is
 /// compared.
 fn register_workers(
     app_context: &AppContext,
     workers: &[Arc<dyn Worker>],
 ) -> Result<Vec<WorkerId>, String> {
-    let mut renderings = app_context.model_renderings.lock();
+    let mut profiles = app_context.model_profiles.lock();
     for worker in workers {
-        renderings.admit(app_context, worker.as_ref())?;
+        profiles.admit(app_context, worker.as_ref())?;
     }
     let register = |worker: &Arc<dyn Worker>| {
         let worker_id = app_context.worker_registry.register(Arc::clone(worker));
