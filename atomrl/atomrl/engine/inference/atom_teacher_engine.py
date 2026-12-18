@@ -280,19 +280,40 @@ else:
             for name in reader.keys():
                 weight_map.setdefault(name, shard.name)
 
-def read_weight(native_name, matches):
-    if hf_text.model_type == "deepseek_v4" and native_name in weight_map:
-        name = native_name
-    else:
-        name = next((key for key in weight_map if matches(key)), None)
+def read_weight(native_name, hf_names, matches):
+    names = hf_names
+    if hf_text.model_type == "deepseek_v4":
+        names = (native_name, *names)
+    name = next((key for key in names if key in weight_map), None)
     if name is None:
-        return None
+        # Keep nonstandard wrappers when the legacy match identifies one
+        # tensor. An index's JSON order cannot disambiguate competing heads.
+        candidates = [
+            key for key in weight_map if matches(key) and "mtp" not in key.split(".")
+        ]
+        if not candidates:
+            return None
+        if len(candidates) > 1:
+            raise ValueError(f"Ambiguous teacher weight {hf_names[0]}: {sorted(candidates)}")
+        name = candidates[0]
     with safe_open(root / weight_map[name], framework="pt", device="cpu") as reader:
         return reader.get_tensor(name)
 
-lm_head_weight = read_weight("head.weight", lambda k: "lm_head" in k and "weight" in k)
-embed_weight = read_weight("embed.weight", lambda k: "embed_tokens" in k and "weight" in k)
-norm_weight = read_weight("norm.weight", lambda k: "model.norm.weight" in k and "layer" not in k)
+lm_head_weight = read_weight(
+    "head.weight",
+    ("lm_head.weight", "language_model.lm_head.weight", "model.lm_head.weight"),
+    lambda k: "lm_head" in k and k.endswith(".weight"),
+)
+embed_weight = read_weight(
+    "embed.weight",
+    ("model.embed_tokens.weight", "language_model.model.embed_tokens.weight", "embed_tokens.weight"),
+    lambda k: "embed_tokens" in k and k.endswith(".weight"),
+)
+norm_weight = read_weight(
+    "norm.weight", ("model.norm.weight", "language_model.model.norm.weight"),
+    lambda k: k.endswith(".model.norm.weight") and "layer" not in k,
+)
+del weight_map
 if lm_head_weight is None or embed_weight is None:
     raise RuntimeError(
         f"Could not find lm_head/embed_tokens weights in {model_path}."
