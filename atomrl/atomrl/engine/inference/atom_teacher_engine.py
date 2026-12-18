@@ -212,7 +212,7 @@ TEACHER_REPLY_TIMEOUT_SECONDS = (
 # ---------------------------------------------------------------------------
 
 _TEACHER_WORKER_SCRIPT = textwrap.dedent("""\
-import gc, json, os, sys, logging, time, socket, glob
+import gc, json, os, sys, logging, time, socket
 
 # ---- Ensure atomrl is importable (for ATOM's fallback imports) ----
 for _p in ["/root/atomrl", os.getcwd()]:
@@ -266,30 +266,36 @@ num_layers = hf_text.num_hidden_layers
 hidden_dim = hf_text.hidden_size
 norm_eps = getattr(hf_text, "rms_norm_eps", 1e-6)
 
-from safetensors.torch import load_file as st_load
-st_files = sorted(glob.glob(os.path.join(model_path, "*.safetensors")))
+from pathlib import Path
+from safetensors import safe_open
 
-lm_head_weight = embed_weight = norm_weight = None
+root = Path(model_path)
+index = root / "model.safetensors.index.json"
+if index.is_file():
+    weight_map = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
+else:
+    weight_map = {}
+    for shard in sorted(root.glob("*.safetensors")):
+        with safe_open(shard, framework="pt", device="cpu") as reader:
+            for name in reader.keys():
+                weight_map.setdefault(name, shard.name)
 
-for sf in st_files:
-    tensors = st_load(sf, device="cpu")
-    for name, tensor in tensors.items():
-        if "lm_head" in name and "weight" in name and lm_head_weight is None:
-            lm_head_weight = tensor
-        if "embed_tokens" in name and "weight" in name and embed_weight is None:
-            embed_weight = tensor
-        if norm_weight is None and "norm.weight" in name and "layer" not in name:
-            if any(p in name for p in ["model.norm.weight",
-                                        "language_model.model.norm.weight"]):
-                norm_weight = tensor
-    del tensors
-    if all(w is not None for w in [lm_head_weight, embed_weight, norm_weight]):
-        break
+def read_weight(native_name, matches):
+    if hf_text.model_type == "deepseek_v4" and native_name in weight_map:
+        name = native_name
+    else:
+        name = next((key for key in weight_map if matches(key)), None)
+    if name is None:
+        return None
+    with safe_open(root / weight_map[name], framework="pt", device="cpu") as reader:
+        return reader.get_tensor(name)
 
+lm_head_weight = read_weight("head.weight", lambda k: "lm_head" in k and "weight" in k)
+embed_weight = read_weight("embed.weight", lambda k: "embed_tokens" in k and "weight" in k)
+norm_weight = read_weight("norm.weight", lambda k: "model.norm.weight" in k and "layer" not in k)
 if lm_head_weight is None or embed_weight is None:
     raise RuntimeError(
-        f"Could not find lm_head/embed_tokens weights in {model_path}. "
-        f"Searched {len(st_files)} safetensors files."
+        f"Could not find lm_head/embed_tokens weights in {model_path}."
     )
 
 torch.save(lm_head_weight, os.path.join(hidden_dir, "lm_head_weight.pt"))
