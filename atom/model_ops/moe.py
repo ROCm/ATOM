@@ -4018,6 +4018,9 @@ class FusedMoE(torch.nn.Module):
         eplb_enabled = (
             enable_eplb and self.use_ep and getattr(atom_config, "eplb_enable", False)
         )
+        # Whether EPLB may place this layer: a route that only runs on placed
+        # layers (V4.1's `PlacedTopk`) is installed only where it is.
+        self.eplb_enabled = bool(eplb_enabled)
         num_redundant_experts = (
             int(getattr(atom_config.eplb_config, "num_redundant_experts", 0))
             if eplb_enabled

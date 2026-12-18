@@ -404,6 +404,10 @@ class PlacedTopk:
 
         layout = layer.expert_layout
         checks = (
+            # EPLB may place the layer (FusedMoE's `eplb_enabled`: EPLB on,
+            # EP, and the layer built with EPLB -- V4.1's unplaced decoder
+            # layers are not): elsewhere `eplb_route_tables` is always None.
+            ("EPLB enabled", lambda: bool(layer.eplb_enabled)),
             # `Mxfp4MoEMethod.place_experts`: the EPLB map and record, then
             # `to_dispatch_space`, the identity without a dispatch remap.
             ("mxfp4 method", lambda: isinstance(layer.quant_method, Mxfp4MoEMethod)),

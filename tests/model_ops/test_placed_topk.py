@@ -96,6 +96,7 @@ def _routing(moe, **overrides):
         "top_k": 6,
         "num_fused_shared_experts": 0,
         "layer_id": 5,
+        "eplb_enabled": True,
     }
     fields.update(overrides)
     return fields
@@ -151,6 +152,7 @@ def test_the_draft_shape_is_taken(fr_modules, fake_aiter):
         ({"balance_router_logits": object()}, "no balance logits"),
         ({"apply_router_weight_on_input": True}, "no router weight on input"),
         ({"quant_method": object()}, "mxfp4 method"),
+        ({"eplb_enabled": False}, "EPLB enabled"),
     ],
 )
 def test_refuses(fr_modules, fake_aiter, overrides, reason):
@@ -467,3 +469,29 @@ def test_v41_moe_off_gfx950_keeps_the_usual_path(fr_modules, fake_aiter, monkeyp
     assert fake_aiter.asked == [] and fake_aiter.calls == []
     method.select_experts.assert_called_once()
     method.place_experts.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "num_redundant", [8, 0], ids=["redundant_experts", "past_fused_route_rows"]
+)
+def test_v41_moe_without_eplb_gets_no_placed_topk(
+    fr_modules, fake_aiter, monkeypatch, num_redundant
+):
+    """A layer EPLB never places (EPLB off, or a V4.1 decoder layer built
+    without it) gets no PlacedTopk: its steps past FusedRoute never ask
+    aiter or the placement tables, and select as before."""
+    module = fr_modules.module
+    monkeypatch.setattr(module, "_HAS_TRITON", True)
+    monkeypatch.setattr(module, "_is_gfx9", lambda: True)
+    experts, method = _experts(fr_modules, monkeypatch, num_redundant)
+    experts.eplb_enabled = False
+    _v41_moe(fr_modules, monkeypatch, experts)
+    if num_redundant:
+        assert experts.fused_route is None
+    else:
+        assert isinstance(experts.fused_route, module.FusedRoute)
+
+    experts.forward_impl(torch.randn(ROWS, 8), _logits(ROWS))
+
+    assert fake_aiter.asked == [] and fake_aiter.calls == []
+    method.select_experts.assert_called_once()

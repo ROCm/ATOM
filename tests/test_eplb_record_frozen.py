@@ -127,6 +127,51 @@ def test_route_tables_read_their_own_placements_flag(monkeypatch):
     assert eplb.eplb_route_tables(_Layer(layer_id=0), cpu) is None
 
 
+class _RouteKernel:
+    """`_eplb_route_kernel` stand-in: keeps each launch's arguments."""
+
+    def __init__(self):
+        self.launches = []
+
+    def __getitem__(self, grid):
+        return lambda *args, **kwargs: self.launches.append((args, kwargs))
+
+
+@pytest.mark.parametrize("num_shared", [0, 1], ids=["routed", "shared_appended"])
+def test_route_launch_gates_its_record_on_the_placements_flag(monkeypatch, num_shared):
+    """`_eplb_route` (every EPLB layer `place_experts` routes) hands the
+    kernel the placement's own fixed-address flag and compiles the gated
+    record, so a captured launch stops counting when the placement freezes."""
+    m = _monitor()
+    layer = _Layer(layer_id=0)
+    monkeypatch.setattr(eplb, "_PLACED_LAYERS", {layer: _placement(m)})
+    kernel = _RouteKernel()
+    monkeypatch.setattr(eplb, "_EPLB_HAS_TRITON", True)
+    monkeypatch.setattr(eplb, "_eplb_route_kernel", kernel, raising=False)
+
+    def route():
+        ids = torch.zeros(3, 1, dtype=torch.int32)
+        if num_shared:
+            weights = torch.ones(3, 1)
+            eplb.eplb_append_shared_map_and_record_fused(
+                layer, weights, ids, num_shared, 2, 1.0
+            )
+        else:
+            eplb.eplb_map_and_record_fused(layer, ids)
+        args, kwargs = kernel.launches[-1]
+        # The record flag is the launch's last positional argument.
+        return args[-1], kwargs
+
+    flag, kwargs = route()
+    assert flag is m.record_flag()
+    assert kwargs["RECORD"] and kwargs["RECORD_GATED"]
+    m.set_recording(False)
+    flag, kwargs = route()
+    # Same tensor, now off: the device reads it, nothing on the host changes.
+    assert flag is m.record_flag() and flag.tolist() == [0]
+    assert kwargs["RECORD"] and kwargs["RECORD_GATED"]
+
+
 def _manager(monitor):
     mgr = eplb.EPLBManager(
         enabled=True,
