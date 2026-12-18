@@ -2043,7 +2043,7 @@ def test_unlisted_exceptions_vote_reset_and_do_not_crash_utility_or_preflight(
     assert r1.graphs_off is True and r1.capped == [r1.primed_cache_bytes]
 
     # (b) Preflight raises _Unlisted: rank still reaches _agree and returns 'refused' (not wedged).
-    r_pre = _runner(model_runner, monkeypatch)
+    r_pre = _runner(model_runner, monkeypatch, world=_World())
     r_pre._recapture.check_can_recapture = lambda _r: (_ for _ in ()).throw(
         _Unlisted("preflight custom error")
     )
