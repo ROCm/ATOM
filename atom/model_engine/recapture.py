@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-# Copyright (c) 2026 ATOM Project Contributors
-"""In-place CUDA graph recapture state and orchestration.
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-Owns the per-runner, per-utility-handler, and per-engine recapture state so
-shared engine classes (`ModelRunner`, `EngineUtilityHandler`, `LLMEngine`)
-carry at most one recapture attribute set in `__init__` and no class-level
-defaults shaped for test stand-ins.
+"""In-place CUDA graph recapture state and world-agreement orchestration.
+
+Owns the recapture state for `ModelRunner`, `EngineUtilityHandler`, and
+`LLMEngine` so shared engine classes carry a single recapture attribute with no
+class-level defaults and zero per-step overhead when `ATOM_ENABLE_RECAPTURE` is
+off.
 """
 
 from __future__ import annotations
@@ -15,35 +15,19 @@ import contextlib
 import logging
 import time
 import uuid
-import weakref
-from typing import Any
 
 import numpy as np
 import torch
 
-from atom.distributed.group_agreement import group_agree, group_max_each
 from atom.model_engine.collective_rpc import RpcPayload, RpcResult
 from atom.utils import envs
+from atom.utils.distributed.collective import group_agree, group_max_each
 from atom.utils.forward_context import reset_forward_context
 
 logger = logging.getLogger("atom")
 
 RECAPTURE_CMD = "recapture"
 DEFAULT_CAPTURE_TIMEOUT_S = 120.0
-
-
-_RECAPTURE_ERRORS = (
-    RuntimeError,
-    ValueError,
-    OSError,
-    LookupError,
-    AttributeError,
-    TypeError,
-    AssertionError,
-    ArithmeticError,
-    MemoryError,
-    BufferError,
-)
 
 
 class _AgreementBroken(RuntimeError):
@@ -56,21 +40,21 @@ class CaptureVoter:
 
     def __init__(self, group=None) -> None:
         self.group = group
-        self.failure: Exception | None = None
+        self.failure: BaseException | None = None
         self.verdict: RuntimeError | None = None
         self.agreement_broken: bool = False
 
     def _agree(self, ok: bool) -> bool:
         try:
             return group_agree(ok, self.group)
-        except _RECAPTURE_ERRORS as exc:
+        except BaseException as exc:
             self.agreement_broken = True
             raise _AgreementBroken(f"agreement collective failed: {exc!r}") from exc
 
     def _max_each(self, values: tuple[int, ...]) -> tuple[int, ...]:
         try:
             return group_max_each(values, self.group)
-        except _RECAPTURE_ERRORS as exc:
+        except BaseException as exc:
             self.agreement_broken = True
             raise _AgreementBroken(f"agreement collective failed: {exc!r}") from exc
 
@@ -89,16 +73,15 @@ class CaptureVoter:
 
     @contextlib.contextmanager
     def failure_told(self):
-        """Cast an exception leaving the block as this rank's 'no' at the vote
+        """Cast any exception leaving the block as this rank's 'no' at the vote
         its peers call next, once (not re-voting our own verdict or after a
         broken agreement collective)."""
         try:
             yield
-        except _RECAPTURE_ERRORS as exc:
+        except BaseException as exc:
             if (
                 self.group is not None
                 and not self.agreement_broken
-                and not isinstance(exc, _AgreementBroken)
                 and exc is not self.verdict
                 and exc is not self.failure
             ):
@@ -126,6 +109,14 @@ class RunnerRecapture:
 
             set_custom_all_reduce_recapture()
             self.ca_configured = True
+
+    def mark_capture_succeeded(self, runner, pool_bytes: int) -> None:
+        """Record a completed CUDA-graph capture (boot, recapture, or rollout
+        wake) so subsequent steps use the new graphs."""
+        self.graph_pool_bytes = pool_bytes
+        self.pool_resident = True
+        self.graphs_failed = None
+        runner.graphs_off = runner.enforce_eager
 
     def agree_skip_bucket(self, skip: bool) -> bool:
         """Agree across the recapture world (including TP) whether to skip a
@@ -184,12 +175,11 @@ class RunnerRecapture:
         World ranks vote on preflight (``"refused"`` drops nothing) and at every
         collective checkpoint in `capture_cudagraph`; any failure degrades all
         ranks to eager (``"failed"``) so a later call can retry unless cleanup
-        leaves a terminal fault (e.g. a failed H2D publication owner or a failed
-        agreement collective).
+        leaves a terminal fault (e.g. a poisoned H2D publication owner or a
+        failed agreement collective).
         """
         started = time.perf_counter()
         from aiter.dist.parallel_state import get_world_group
-
         from atom.rollout.memory_manager import release_cudagraphs
 
         marker = getattr(runner, "_graphs_released_for_sleep", False)
@@ -214,7 +204,10 @@ class RunnerRecapture:
                                 "some ranks run eager and others have graphs"
                             )
                         self.check_can_recapture(runner)
-                except (RuntimeError, ValueError, OSError) as exc:
+                except Exception as exc:
+                    logger.exception(
+                        f"[{runner.rank_name}] recapture preflight refused"
+                    )
                     voter.failure = exc
                 if not voter._agree(voter.failure is None):
                     preflight_refused = True
@@ -236,15 +229,12 @@ class RunnerRecapture:
                     runner.graphs_off = runner.enforce_eager
                     voter.vote()
                     runner.capture_cudagraph(profile=False)
-            except _RECAPTURE_ERRORS as exc:
-                if dropped:
-                    logger.exception(
-                        f"[{runner.rank_name}] recapture of the CUDA graphs failed"
-                    )
-                error_text = repr(exc)
-                agreement_broken = voter.agreement_broken or isinstance(
-                    exc, _AgreementBroken
+            except Exception as exc:
+                logger.exception(
+                    f"[{runner.rank_name}] recapture of the CUDA graphs failed"
                 )
+                error_text = repr(exc)
+                agreement_broken = voter.agreement_broken
             finally:
                 # Release captured exception tracebacks and their local tensor
                 # frames before reclaiming GPU memory and reapplying the cap.
@@ -284,6 +274,9 @@ class UtilityRecapture:
     def __init__(self) -> None:
         self.fault: tuple[str, str] | None = None
 
+    def fault_name(self) -> str:
+        return "" if self.fault is None else self.fault[0]
+
     def handle(self, handler, args: dict, remaining_timeout_fn) -> tuple[dict, bool]:
         capture_timeout = remaining_timeout_fn(args, DEFAULT_CAPTURE_TIMEOUT_S)
         if args.get("dp_sync") and handler.engine.dp_group is not None:
@@ -308,7 +301,8 @@ class UtilityRecapture:
         else:
             try:
                 handler.scheduler.release_held_kv()
-            except (RuntimeError, ValueError, AssertionError, KeyError) as exc:
+            except Exception as exc:
+                logger.exception(f"{handler.label}: release_held_kv failed")
                 blocked = str(exc) or repr(exc)
         payload = RpcPayload(
             request_id=f"{RECAPTURE_CMD}-{uuid.uuid4().hex}", args=(blocked,)
@@ -317,7 +311,8 @@ class UtilityRecapture:
             replies = handler.runner_mgr.utility_rpc(
                 "recapture_graphs", payload, timeout=capture_timeout
             )
-        except (OSError, RuntimeError, TimeoutError) as exc:
+        except Exception as exc:
+            logger.exception(f"{handler.label}: recapture utility_rpc failed")
             replies = [
                 RpcResult(payload.request_id, 0, error=repr(exc), unanswered=True)
             ]
@@ -417,149 +412,29 @@ class EngineRecapture:
                     timeout=capture_timeout,
                     dp_sync=True,
                 )
-                engines = [
-                    {"engine": i, **reply["result"]} for i, reply in enumerate(replies)
-                ]
-            except TimeoutError as exc:
-                engines = [
-                    {
-                        "engine": i,
-                        "status": "wedged",
-                        "graphs": "failed",
-                        "capture_s": time.perf_counter() - drained,
-                        "error": f"not all engines answered: {exc}",
-                        "restart_required": True,
-                    }
-                    for i in range(self._engine_count(engine))
-                ]
-            if any(e["status"] == "wedged" or e["restart_required"] for e in engines):
+            except TimeoutError:
                 self.wedged_scope = scope.pop_all()
-            elif any(e["status"] == "refused" for e in engines):
-                reasons = "; ".join(
-                    sorted(
-                        {
-                            e["error"]
-                            for e in engines
-                            if e["status"] == "refused" and e.get("error")
-                        }
-                    )
+                raise
+            engines = [
+                {"engine": idx, **reply["result"]} for idx, reply in enumerate(replies)
+            ]
+            statuses = {e["status"] for e in engines}
+            restart_required = any(e["restart_required"] for e in engines)
+            if restart_required:
+                self.wedged_scope = scope.pop_all()
+            if statuses == {"refused"}:
+                reasons = sorted({e["error"] for e in engines if e["error"]})
+                raise RuntimeError(
+                    "; ".join(reasons) or "an engine refused to recapture"
                 )
-                raise RuntimeError(reasons or "recapture refused")
+        done = time.perf_counter()
         return {
             "recaptured": all(e["status"] == "ok" for e in engines),
-            "restart_required": any(e["restart_required"] for e in engines),
+            "restart_required": restart_required,
             "phases": {
                 "drain_s": drained - started,
-                "capture_s": max(e["capture_s"] for e in engines),
-                "total_s": time.perf_counter() - started,
+                "capture_s": done - drained,
+                "total_s": done - started,
             },
             "engines": engines,
         }
-
-
-# Weakly-keyed registries populated by real __init__ calls so stand-in objects
-# (SimpleNamespace or object.__new__ in unrelated unit tests) never need
-# recapture fields or class-level defaults on shared classes.
-_RUNNER_RECAPTURE: weakref.WeakKeyDictionary[Any, RunnerRecapture] = (
-    weakref.WeakKeyDictionary()
-)
-_UTILITY_RECAPTURE: weakref.WeakKeyDictionary[Any, UtilityRecapture] = (
-    weakref.WeakKeyDictionary()
-)
-_ENGINE_RECAPTURE: weakref.WeakKeyDictionary[Any, EngineRecapture] = (
-    weakref.WeakKeyDictionary()
-)
-
-
-def attach_runner(runner) -> RunnerRecapture:
-    state = RunnerRecapture()
-    if type(runner).__weakrefoffset__:
-        _RUNNER_RECAPTURE[runner] = state
-    return state
-
-
-def attach_utility(handler) -> UtilityRecapture:
-    state = UtilityRecapture()
-    if type(handler).__weakrefoffset__:
-        _UTILITY_RECAPTURE[handler] = state
-    return state
-
-
-def attach_engine(engine) -> EngineRecapture:
-    state = EngineRecapture()
-    if type(engine).__weakrefoffset__:
-        _ENGINE_RECAPTURE[engine] = state
-    return state
-
-
-def runner_state(runner) -> RunnerRecapture | None:
-    if type(runner).__weakrefoffset__:
-        return _RUNNER_RECAPTURE.get(runner)
-    return None
-
-
-def vote(runner) -> None:
-    state = runner_state(runner)
-    if state is not None:
-        state.voter.vote()
-
-
-def failure_told(runner):
-    state = runner_state(runner)
-    return state.voter.failure_told() if state is not None else contextlib.nullcontext()
-
-
-def agree_skip_bucket(runner, skip: bool) -> bool:
-    state = runner_state(runner)
-    return state.agree_skip_bucket(skip) if state is not None else skip
-
-
-def configure_custom_all_reduce(runner) -> None:
-    state = runner_state(runner)
-    if state is not None:
-        state.configure_custom_all_reduce()
-
-
-def record_graph_pool_bytes(runner, pool_bytes: int) -> None:
-    state = runner_state(runner)
-    if state is not None:
-        state.graph_pool_bytes = pool_bytes
-        state.pool_resident = True
-
-
-def mark_shared_kv_pool(runner) -> None:
-    state = runner_state(runner)
-    if state is not None:
-        state.owns_shared_kv_pool = True
-
-
-def graphs_failed(runner) -> str | None:
-    state = runner_state(runner)
-    return None if state is None else state.graphs_failed
-
-
-def utility_fault_name(handler) -> str:
-    if type(handler).__weakrefoffset__:
-        state = _UTILITY_RECAPTURE.get(handler)
-        if state is not None and state.fault is not None:
-            return state.fault[0]
-    return ""
-
-
-def engine_graph_faults(engine) -> list[str]:
-    if type(engine).__weakrefoffset__:
-        state = _ENGINE_RECAPTURE.get(engine)
-        if state is not None:
-            return state.faults(engine)
-    return []
-
-
-def metrics_graph_faults(engine) -> list[str]:
-    if type(engine).__weakrefoffset__:
-        state = _ENGINE_RECAPTURE.get(engine)
-        if state is not None:
-            return state.faults(engine)
-    return [
-        s.get("graphs_fault", "")
-        for s in engine.core_mgr.latest_metrics.copy().values()
-    ]

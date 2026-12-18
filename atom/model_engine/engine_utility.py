@@ -11,7 +11,6 @@ from typing import ClassVar
 
 import numpy as np
 
-from atom.model_engine import recapture as _recapture_mod
 from atom.model_engine.capabilities import (
     RDMA_WEIGHT_RECEIVE_FEATURE,
     WEIGHT_RELOAD_FEATURE,
@@ -26,7 +25,7 @@ from atom.model_engine.collective_rpc import (
     RpcPayload,
     checked_timeout,
 )
-from atom.model_engine.recapture import RECAPTURE_CMD
+from atom.model_engine.recapture import RECAPTURE_CMD, UtilityRecapture
 from atom.model_engine.sequence import BlockTable, SequenceStatus
 from atom.utils import envs
 
@@ -258,7 +257,7 @@ class EngineUtilityHandler:
         self.scheduler = scheduler
         # Set by process_queue to the engine whose queue it drains.
         self.engine = None
-        self._recapture = _recapture_mod.attach_utility(self)
+        self._recapture = UtilityRecapture()
         self._weight_sync_in_progress = False
         # Why the current sync can no longer complete. Its later updates and
         # its FINISH are refused while this is set.
@@ -1426,7 +1425,7 @@ class EngineUtilityHandler:
                 "mtp": mtp,
                 "cache": cache,
                 "offload": offload,
-                "graphs_fault": _recapture_mod.utility_fault_name(self),
+                "graphs_fault": self._recapture.fault_name(),
             }
             if kv_pool is not None:
                 reusable = kv_pool.num_reusable_free

@@ -258,12 +258,14 @@ def _aggregate(*snapshots):
     from types import SimpleNamespace
 
     from atom.model_engine.llm_engine import LLMEngine
+    from atom.model_engine.recapture import EngineRecapture
 
     engine = SimpleNamespace(
+        _recapture=EngineRecapture(),
         core_mgr=SimpleNamespace(
             latest_metrics=dict(enumerate(snapshots)),
             get_dp_router_statistics=dict,
-        )
+        ),
     )
     return LLMEngine.get_metrics_statistics(engine)
 

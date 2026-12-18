@@ -64,10 +64,7 @@ from atom.kv_transfer.disaggregation.mooncake.endpoint import (
 from atom.model_engine.arg_utils import EngineArgs
 from atom.model_engine.llm_engine import load_tokenizer
 from atom.model_engine.per_request_state import STATE_MODEL_TYPES
-from atom.model_engine.recapture import (
-    DEFAULT_CAPTURE_TIMEOUT_S,
-    engine_graph_faults,
-)
+from atom.model_engine.recapture import DEFAULT_CAPTURE_TIMEOUT_S
 from atom.model_engine.request import RequestOutput, server_abort
 from atom.model_engine.segment_tokenizer import PrefixEncoding
 from atom.model_engine.sequence import leaves_media_on_prefill, new_token_ids
@@ -4380,7 +4377,7 @@ def health_problem() -> str | None:
         return None
     if engine is None or not engine.core_mgr.is_healthy():
         return "Engine workers unavailable"
-    if "wedged" in engine_graph_faults(engine):
+    if "wedged" in engine._recapture.faults(engine):
         return "Engines wedged by a recapture, restart required"
     if (lost := weight_session.lost()) is not None:
         return lost

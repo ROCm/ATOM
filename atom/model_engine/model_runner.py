@@ -66,7 +66,7 @@ from atom.kv_transfer.disaggregation import (
 )
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
-from atom.model_engine import recapture as _recapture_mod
+from atom.model_engine.recapture import RunnerRecapture
 from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
@@ -1025,7 +1025,7 @@ class ModelRunner:
     @enforce_eager.setter
     def enforce_eager(self, value: bool) -> None:
         self._enforce_eager = value
-        self.graphs_off = value or _recapture_mod.graphs_failed(self) is not None
+        self.graphs_off = value
 
     def __init__(self, rank: int, config: Config):
         # This process was spawned: it loads the extensions (ATOM_EXTENSIONS) itself.
@@ -1048,7 +1048,7 @@ class ModelRunner:
         hf_config = config.hf_config
         self.block_size = config.kv_cache_block_size
         self.kv_cache_dtype = config.kv_cache_dtype
-        self._recapture = _recapture_mod.attach_runner(self)
+        self._recapture = RunnerRecapture()
         self.kv_cache = None
         self.enforce_eager = config.enforce_eager
         # world_size: the logical TP width, i.e. how many shards each weight is
@@ -2942,7 +2942,7 @@ class ModelRunner:
         pool = self._back_paged_pools(num_kvcache_blocks)
         if pool.numel():
             self.kv_cache = pool
-            _recapture_mod.mark_shared_kv_pool(self)
+            self._recapture.owns_shared_kv_pool = True
 
         self._allocate_per_req_state()
 
@@ -5010,7 +5010,7 @@ class ModelRunner:
 
     def capture_vote(self) -> None:
         """Cast this rank's recapture vote before a collective (no-op on boot)."""
-        _recapture_mod.vote(self)
+        self._recapture.voter.vote()
 
     def recapture_graphs(self, blocked: str | None = None) -> dict:
         """Drop and re-record CUDA graphs over resident weights and KV pool."""
@@ -5106,12 +5106,12 @@ class ModelRunner:
         if dp_size > 1:
             slope *= float(dp_size) ** 0.6
         free = torch.cuda.mem_get_info()[0]
-        _recapture_mod.vote(self)
+        self._recapture.voter.vote()
         for group in (get_dp_group(), get_pcp_group()):
             if group.world_size > 1:
                 free = group_min(free, group.cpu_group)
         need = slope * running_tokens * 1.25 + (4 << 30)
-        skip = _recapture_mod.agree_skip_bucket(self, (free >> 30) < (int(need) >> 30))
+        skip = self._recapture.agree_skip_bucket((free >> 30) < (int(need) >> 30))
         if skip:
             if self.rank == 0:
                 logger.info(
@@ -5125,7 +5125,7 @@ class ModelRunner:
 
     @torch.inference_mode()
     def capture_cudagraph(self, profile: bool = True):
-        _recapture_mod.configure_custom_all_reduce(self)
+        self._recapture.configure_custom_all_reduce()
         from atom.model_ops.dcp_ops import reset_dcp_mailbox_launches
 
         reset_dcp_mailbox_launches()
@@ -5343,7 +5343,7 @@ class ModelRunner:
                 graph_capture(),
                 # Right inside `graph_capture()`: what raises from here on (the profiler
                 # starting or writing its traces included) is told before that is left.
-                _recapture_mod.failure_told(self),
+                self._recapture.voter.failure_told(),
                 self.capture_profiler as prof,
             ):
                 for max_q_len in q_buckets:
@@ -5567,7 +5567,7 @@ class ModelRunner:
 
         # The verdict: every rank has its graphs, or (told at this vote) none keeps them.
         self.capture_vote()
-        _recapture_mod.record_graph_pool_bytes(self, _pool_bytes)
+        self._recapture.mark_capture_succeeded(self, _pool_bytes)
         return time.time() - start_time, self.capture_sizes, _pool_bytes
 
     def _cap_torch_allocator(self, primed_cache: int = 0) -> float | None:
