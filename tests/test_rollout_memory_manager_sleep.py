@@ -540,7 +540,9 @@ def test_clear_v41_cache_matches_fresh_allocation(kv_dtype):
         ).DeepseekV41MetadataBuilder
     runner = _Runner(enforce_eager=False, keep_resident=True)
     builder = runner.attn_metadata_builder = object.__new__(cls)
-    geometry = V41PoolGeometry(1, ((0, 2),), 128, 128, 512, 128, kv_dtype=kv_dtype)
+    geometry = V41PoolGeometry(
+        1, ((0, 2),), 128, 128, 512, 128, kv_dtype=kv_dtype, speculative_tokens=1
+    )
     cache = builder.cache = cache_cls(geometry, 2, 1, "cpu")
     expected = [t.clone() for t in cache.allocations]
     step = cache.begin_step(
