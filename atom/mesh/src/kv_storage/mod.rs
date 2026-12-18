@@ -10,7 +10,7 @@
 //! the store is asked for what they stored (`check`). With `--kv-storage-weight`, what a
 //! worker's engine will load from the store it reads, looked up on the request path
 //! (`lookup`), counts in `cache_aware`'s match rate and estimate and in `agentic`'s cost:
-//! the policies ask the KV event index, and it `StorageSources::cached_tokens`.
+//! the policies ask `StorageSources::cached_tokens` for it (`policies::KvTiers`).
 //! `GET /kv_storage/sources` shows every source.
 
 mod check;

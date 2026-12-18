@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 import argparse
 import json
@@ -724,17 +725,20 @@ class EngineArgs:
             "--sampler-independent-noise",
             action=argparse.BooleanOptionalAction,
             default=False,
-            help="Draw fresh per-row exponential noise for unfiltered "
-            "temperature sampling instead of broadcasting one row across the "
+            help="Sample fresh per-token exponential noise for unfiltered "
+            "temperature sampling instead of broadcasting one noise row across the "
             "batch, so ordinary n=1 stochastic requests are sampled "
             "independently, not only fan-out siblings (n>1) and speculative "
             "verification. Off by default; enabling it allocates a "
             "(num_tokens, vocab_size) float32 noise tensor per sampler call "
             "and changes the RNG stream, so identical seeds no longer "
             "reproduce the default tokens. The top-k/top-p path already "
-            "draws per-row noise, so the option is inert there by design; "
-            "greedy rows never draw noise. Native ATOM "
-            "engine only (vLLM/SGLang plugin paths are unaffected). "
+            "samples per-token noise, so the option is inert there by design; "
+            "greedy tokens never sample noise. The lossless verify "
+            "(ATOM_SPEC_LOSSLESS_SAMPLING) samples every request on its own "
+            "noise stream, keyed by its request id, whether this is on or "
+            "off. Native ATOM engine only (vLLM/SGLang plugin paths are "
+            "unaffected). "
             "Use --no-sampler-independent-noise to state the default "
             "explicitly.",
         )
@@ -1012,6 +1016,10 @@ class EngineArgs:
                 "dp_size == ep_size; swaps experts across ranks on prefill and "
                 "decode load since the start, frozen for good once none "
                 "gains).\n"
+                '  - "include_draft_layers": bool (default false), also '
+                "place the drafter's MoE layers (DSpark / MTP) on their own "
+                "load, by the same schedule: a permutation of the draft's "
+                "experts over its slots, no redundant ones.\n"
                 "Example:\n"
                 """  '{"num_redundant_experts": 8, "placement_policy": """
                 """"biased"}'"""
