@@ -164,8 +164,8 @@ def check_schema_terminates(schema, budget=None):
     is an empty list; not a property named ``$defs`` or
     ``additionalProperties``), ``items`` and ``anyOf`` branches (those that can end, or all when
     none can) must name a schema with a finite instance. Only a ``$ref`` cycle can fail this: a ``type``
-    besides object and array ends a schema first, as does a ``const`` or
-    ``enum``, an object needs its
+    besides object and array ends a schema first, a ``const`` or ``enum``
+    ends one whose ``$ref`` and ``anyOf`` end, an object needs its
     required, declared properties, an array with a positive ``minItems`` its
     ``items``, and of ``anyOf`` branches one must end; any other value is
     finite. Other contradictions (``minLength`` above
