@@ -61,7 +61,7 @@ from atom.kv_transfer.disaggregation.mooncake.endpoint import (
     DEFAULT_HANDSHAKE_PORT,
     producer_endpoint,
 )
-from atom.model_engine.arg_utils import EngineArgs
+from atom.model_engine.arg_utils import EngineArgs, refuse_server_routed_experts
 from atom.model_engine.llm_engine import load_tokenizer
 from atom.model_engine.per_request_state import STATE_MODEL_TYPES
 from atom.model_engine.request import RequestOutput
@@ -4714,6 +4714,7 @@ def main():
         parser.error("--api-server-count must be at least 1")
     if args.grpc_port is not None and args.api_server_count > 1:
         parser.error("--grpc-port needs --api-server-count 1")
+    refuse_server_routed_experts(parser, args)
     if envs.ATOM_PRELOAD == "daemon":
         # A weight cache daemon serves weights, not requests.
         from atom.model_loader.weight_cache.daemon import run_daemon

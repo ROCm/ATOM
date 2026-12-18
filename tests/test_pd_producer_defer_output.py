@@ -45,6 +45,7 @@ from atom.model_engine.scheduler import (
     is_deferred_pd_producer,
 )
 from atom.model_engine.sequence import SequenceStatus
+from atom.model_ops.fused_moe.routed_experts_capturer import RoutedExpertsPatch
 from atom.sampling_params import SamplingParams
 from atom.utils.selector import Family
 
@@ -859,6 +860,7 @@ def processor(runner_mod, monkeypatch):
     proc._output_request_capacity = 4
     proc.num_spec_tokens = 0
     proc.is_deferred_out = True
+    proc.return_routed_experts = False
     proc.clean()
     return proc
 
@@ -874,7 +876,7 @@ def _batch(req_ids):
 def test_take_prev_output_hands_back_the_previous_steps_ids(processor):
     a = _batch([10, 11])
     ids = _FakeGpuTensor(torch.tensor([5, 6], dtype=torch.int32))
-    assert processor.prepare_sampled_ids(a, ids, mock.Mock()) == ({}, None)
+    assert processor.prepare_sampled_ids(a, ids, mock.Mock()) == ({}, None, None)
     assert processor.take_prev_output() is not None
 
 
@@ -884,20 +886,20 @@ def test_take_prev_output_then_the_next_step_owes_nothing(processor):
         a, _FakeGpuTensor(torch.tensor([5, 6], dtype=torch.int32)), mock.Mock()
     )
     taken = processor.take_prev_output()
-    token_ids, logprobs, rejected, bonus, drafts = taken
+    token_ids, logprobs, routes, rejected, bonus, drafts = taken
     assert token_ids == {10: (5,), 11: (6,)}
-    assert logprobs is None and drafts is None
+    assert logprobs is None and routes is None and drafts is None
     assert rejected.tolist() == [0, 0] and bonus.tolist() == [0, 0]
     assert processor.token_ids_cpu == []
     # Nothing is owed twice.
     assert processor.take_prev_output() is None
     # The next sampling step hands back nothing for `a` (already taken).
     b = _batch([12])
-    got, _ = processor.prepare_sampled_ids(
+    got, _, _ = processor.prepare_sampled_ids(
         b, _FakeGpuTensor(torch.tensor([7], dtype=torch.int32)), mock.Mock()
     )
     assert got == {}
-    got, _ = processor.prepare_sampled_ids(
+    got, _, _ = processor.prepare_sampled_ids(
         _batch([13]),
         _FakeGpuTensor(torch.tensor([8], dtype=torch.int32)),
         mock.Mock(),
@@ -948,7 +950,7 @@ def test_take_prev_output_takes_the_status_queued_with_the_ids(processor):
         _batch([10]), _FakeGpuTensor(torch.tensor([5], dtype=torch.int32)), mock.Mock()
     )
     processor.spec_status_queue.send(torch.tensor([[1], [0]], dtype=torch.int32))
-    _, _, rejected, bonus, _ = processor.take_prev_output()
+    _, _, _, rejected, bonus, _ = processor.take_prev_output()
     assert rejected.tolist() == [0] and bonus.tolist() == [1]
     # Read, not taken: the next output step maps it onto its carried rows.
     rejected, bonus = processor.recv_spec_status()
@@ -970,11 +972,48 @@ def test_take_prev_output_takes_the_drafts_queued_with_the_ids(processor):
     assert processor.recv_draft_token_ids().size == 0  # nothing left queued
 
 
+def _routes(req_id, start, rows):
+    return RoutedExpertsPatch(
+        req_ids=np.array([req_id]),
+        starts=np.array([start]),
+        offsets=np.array([0, len(rows)]),
+        rows=torch.tensor(rows, dtype=torch.int16),
+    )
+
+
+def test_take_prev_output_takes_the_routes_queued_with_the_ids(processor):
+    """With routed-expert replay each output step queues its routes with its
+    ids: a take hands them back with the ids, so the next output step does not
+    hand out `prev_batch`'s routes as its own."""
+    processor.return_routed_experts = True
+    processor.clean()
+    processor.prepare_sampled_ids(
+        _batch([10]),
+        _FakeGpuTensor(torch.tensor([5], dtype=torch.int32)),
+        mock.Mock(),
+        gpu_routed_experts=_routes(10, 3, [[[1, 2]]]),
+    )
+    _, _, routes, *_ = processor.take_prev_output()
+    assert routes.req_ids.tolist() == [10] and routes.starts.tolist() == [3]
+    assert np.asarray(routes.rows).tolist() == [[[1, 2]]]
+    processor.prepare_sampled_ids(
+        _batch([11]),
+        _FakeGpuTensor(torch.tensor([6], dtype=torch.int32)),
+        mock.Mock(),
+        gpu_routed_experts=_routes(11, 0, [[[3, 4]]]),
+    )
+    _, _, routes = processor.prepare_sampled_ids(
+        _batch([12]), _FakeGpuTensor(torch.tensor([7], dtype=torch.int32)), mock.Mock()
+    )
+    assert routes.req_ids.tolist() == [11]
+
+
 def _middle_chunk_runner(runner_mod, processor, monkeypatch):
     """A runner whose `forward` reaches the pure-middle-chunk return: the
     model, the KV hooks and the forward context stood in for."""
     runner = object.__new__(runner_mod.ModelRunner)
     runner.tokenID_processor = processor
+    runner._return_routed_experts = False
     runner._settle_outputs = None
     runner.spec_status_deferred = False
     for name in (
@@ -1042,6 +1081,7 @@ def test_take_prev_output_is_off_when_undeferred(processor):
 def test_flush_deferred_output_is_empty_when_nothing_is_owed(runner_mod, processor):
     runner = object.__new__(runner_mod.ModelRunner)
     runner.tokenID_processor = processor
+    runner._return_routed_experts = False
     runner._settle_outputs = None
     out = runner.flush_deferred_output()
     assert out.req_ids == [] and out.token_ids == []
@@ -1059,6 +1099,7 @@ def test_a_flush_settles_the_ids_it_hands_out(runner_mod, processor):
     the hand-out. Nothing owed, nothing handed out, nothing settled."""
     runner = object.__new__(runner_mod.ModelRunner)
     runner.tokenID_processor = processor
+    runner._return_routed_experts = False
     settled = []
     runner._settle_outputs = settled.append
     assert runner.flush_deferred_output().req_ids == []
@@ -1073,6 +1114,7 @@ def test_a_flush_settles_the_ids_it_hands_out(runner_mod, processor):
 def test_a_timed_out_step_s_ids_do_not_leave_through_a_flush(runner_mod, processor):
     runner = object.__new__(runner_mod.ModelRunner)
     runner.tokenID_processor = processor
+    runner._return_routed_experts = False
 
     def settle(deferred):
         raise RuntimeError("stale step")

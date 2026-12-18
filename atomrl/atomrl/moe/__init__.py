@@ -17,17 +17,18 @@ from atomrl.moe.moe_utils import (
 )
 from atomrl.moe.r3_manager import R3Manager
 from atomrl.moe.r3_scope import (
-    SUPPORTED_R3_GENERATION_BACKEND,
+    SUPPORTED_R3_GENERATION_BACKENDS,
     SUPPORTED_R3_REPLAY_MODE,
     assert_supported_r3,
     r3_fields_from_config,
+    r3_requested,
 )
 from atomrl.moe.router_precision import enable_fp32_moe_router, fp32_router_enabled
 from atomrl.moe.router_recorder import RouterRecorder
 from atomrl.moe.router_replayer import RouterReplayer
 
 __all__ = [
-    "SUPPORTED_R3_GENERATION_BACKEND",
+    "SUPPORTED_R3_GENERATION_BACKENDS",
     "SUPPORTED_R3_REPLAY_MODE",
     "ExpertParallelManager",
     "R3Manager",
@@ -43,4 +44,5 @@ __all__ = [
     "megatron_record_router_logits",
     "megatron_replay_router_logits",
     "r3_fields_from_config",
+    "r3_requested",
 ]

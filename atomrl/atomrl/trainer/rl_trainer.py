@@ -630,6 +630,14 @@ class RLTrainer:
             or os.environ.get("ATOMRL_USE_RAY_CONTROLLER", "0") == "1"
             or bool(getattr(config.cluster, "ray_address", None))
         )
+        if self._r3_requested:
+            from atomrl.moe.r3_scope import assert_r3_rollout_returns_routes
+
+            # `_rollout_kind` is the one decision of which rollout this run uses.
+            assert_r3_rollout_returns_routes(
+                generation_backend=self._gen_backend,
+                rollout_kind=self._rollout_kind,
+            )
         self._critic_worker: Any = None
         self._kl_ctrl: Any = None
         self._ray_cluster: RayCluster | None = None
@@ -1041,11 +1049,6 @@ class RLTrainer:
             engine_kwargs["moe_backend"] = str(vcfg.moe_backend)
         if str(vcfg.linear_backend) not in ("auto", ""):
             engine_kwargs["linear_backend"] = str(vcfg.linear_backend)
-        if bool(getattr(self.config.moe.r3, "enabled", False)):
-            # Patched vLLM/MILES captures [seq_len-1, num_layers, top_k]
-            # expert ids on the rollout engine. Fail-fast validation happens
-            # when assembling each response below.
-            engine_kwargs["enable_return_routed_experts"] = True
         if vcfg.max_model_len:
             engine_kwargs["max_model_len"] = int(vcfg.max_model_len)
         if vcfg.kv_cache_dtype and vcfg.kv_cache_dtype != "auto":
@@ -1059,12 +1062,16 @@ class RLTrainer:
             quant_cfg = vllm_quantization_config(engine_kwargs["quantization"])
             if quant_cfg is not None:
                 engine_kwargs["quantization_config"] = quant_cfg
-        if self._r3_rollout_replay:
-            # makes the engine attach the selected expert ids to every completion
-            engine_kwargs["enable_return_routed_experts"] = True
         from atomrl.algorithms.score_centering import vllm_engine_kwargs
 
         engine_kwargs.update(vllm_engine_kwargs(self.config.algorithm.score_centering))
+        if self._r3_requested:
+            # Patched vLLM/MILES (``enabled``) or the engine's own
+            # ``rollout_replay`` attaches the selected expert ids
+            # ([seq_len-1, num_layers, top_k]) to every completion. Fail-fast
+            # validation happens when assembling each response below. Set
+            # after the extras above, which must not turn it back off.
+            engine_kwargs["enable_return_routed_experts"] = True
 
         colocation_wg = getattr(self, "_rollout_wg", None) or self._actor_wg
         if colocation_wg is not self._actor_wg:
@@ -1180,10 +1187,15 @@ class RLTrainer:
             engine_kwargs["max_model_len"] = int(max_model_len)
         if quant_cfg:
             engine_kwargs["online_quant_config"] = quant_cfg
-
         extra = getattr(atom_cfg, "engine_kwargs", {}) or {}
         if extra:
             engine_kwargs.update(dict(extra))
+        if self._r3_requested:
+            # ATOM returns the expert ids it selected for every completion
+            # ([seq_len-1, num_layers, top_k]); ATOMRayServer forwards them and
+            # _assemble_ray_rollout packs them as ``rollout_routing``. Set
+            # after the extras above, which must not turn it back off.
+            engine_kwargs["enable_return_routed_experts"] = True
 
         colocation_wg = getattr(self, "_rollout_wg", None) or self._actor_wg
         if colocation_wg is not self._actor_wg:
@@ -1229,11 +1241,12 @@ class RLTrainer:
         )
 
     @property
-    def _r3_rollout_replay(self) -> bool:
-        """Whether to carry rollout expert selections into the training forward."""
-        moe = getattr(self.config, "moe", None)
-        r3 = getattr(moe, "r3", None) if moe is not None else None
-        return bool(getattr(r3, "rollout_replay", False))
+    def _r3_requested(self) -> bool:
+        """Whether the rollout's expert selections are carried into the training
+        forward (``moe.r3.enabled`` or ``moe.r3.rollout_replay``)."""
+        from atomrl.moe.r3_scope import r3_requested
+
+        return r3_requested(self.config.moe.r3)
 
     @property
     def _r3_print_train_rollout_mismatch(self) -> bool:
@@ -1371,9 +1384,7 @@ class RLTrainer:
         # Megatron MILES R3 uses ``enabled`` while the FSDP replay path uses
         # ``rollout_replay``. Both consume the same per-completion expert ids,
         # so retain the ragged payload for either mode.
-        want_r3 = bool(
-            getattr(self.config.moe.r3, "enabled", False) or self._r3_rollout_replay
-        )
+        want_r3 = self._r3_requested
         # Score centering: the sampler head rides as a per-row ragged payload
         # (so DAPO filtering / slicing reindex it with the rows) and is
         # densified to [B, S-1, k] when the training batch is built.
@@ -1416,9 +1427,10 @@ class RLTrainer:
                 raw_routes = res.get("routed_experts")
                 if raw_routes is None:
                     raise RuntimeError(
-                        "moe.r3.enabled=true but vLLM returned no routed_experts. "
-                        "The rollout image must include the MILES vLLM patch and "
-                        "enable_return_routed_experts support."
+                        "R3 is on but the rollout engine returned no routed_experts. "
+                        "vLLM needs the MILES patch and enable_return_routed_experts; "
+                        "ATOM needs enable_return_routed_experts (set automatically "
+                        "by the Ray ATOM rollout)."
                     )
                 routes = torch.as_tensor(raw_routes)
                 expected = len(p_ids) + len(g_ids) - 1
@@ -6557,7 +6569,7 @@ class RLTrainer:
             raise ValueError(
                 "controller.ray.fully_async needs the Ray vLLM or ATOM rollout."
             )
-        if self._r3_rollout_replay or getattr(self.config.moe.r3, "enabled", False):
+        if self._r3_requested:
             raise ValueError(
                 "controller.ray.fully_async does not carry R3 rollout routing across "
                 "a weight sync yet; turn off moe.r3."

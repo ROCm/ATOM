@@ -29,7 +29,10 @@ from atom.models.minimax_m3.mono.config import (
     Dims,
 )
 from atom.models.minimax_m3.mono.runner import MonoDecodeRunner
-from atom.mono.runtime.deployment import common_refusals, first_refusal
+from atom.mono.runtime.deployment import (
+    common_refusals,
+    first_refusal,
+)
 from atom.mono.runtime.route import LazyRunner
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context

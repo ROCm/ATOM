@@ -40,7 +40,10 @@ from atomrl.insight.api.stages import (
     STAGE_UPDATE_ACTOR,
     STAGE_UPDATE_WEIGHTS,
 )
-from atomrl.moe.r3_scope import assert_supported_r3, r3_fields_from_config
+from atomrl.moe.r3_scope import (
+    assert_supported_r3,
+    r3_fields_from_config,
+)
 from atomrl.utils.checkpoint import (
     checkpoint_rank_phases,
     create_checkpoint_control_group,

@@ -28,6 +28,7 @@ def atom_config(**overrides):
         "prefill_context_parallel_size": 1,
         "is_multinode_tp": False,
         "enable_tbo": False,
+        "enable_return_routed_experts": False,
         "enable_tbo_decode": False,
         "compilation_config": NS(level=0),
         "kv_cache_dtype": "bf16",
