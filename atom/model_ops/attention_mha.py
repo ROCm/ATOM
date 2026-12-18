@@ -1721,7 +1721,8 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         one request with ``num_tokens`` query rows, the CP indexer with four index
         heads on FP4 keys; else None. ``local``: a step that scores its own head
         only (the indexer CP gated by context length), which the launch's local
-        mode takes (ATOM_M3_AQ_LOCAL)."""
+        mode takes (ATOM_M3_AQ_LOCAL), for up to the extension's LOCAL_MAX_REQS
+        requests (2 with plugin_poc#422; one without aq_local_rows_supported)."""
         if (
             not envs.ATOM_M3_AQ
             or self.indexer_cp_group is None
@@ -1987,8 +1988,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             if exchange is None:
                 aq1 = None
         if aq1 is not None:
-            # One request's decode step under the indexer CP: the chain and this
-            # rank's index scores in one launch (aiter flydsl_aq1, the same bytes);
+            # A decode step under the indexer CP (one request; a local step up to the
+            # extension's LOCAL_MAX_REQS requests): the chain and this rank's index
+            # scores in one launch (aiter flydsl_aq1, the same bytes);
             # _cp_index_topk_decode takes the scores instead of launching the scorer.
             flydsl_aq1 = ext_kernels.load("minimax_m3.gfx1250.aq").flydsl_aq1
 
