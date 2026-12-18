@@ -2018,12 +2018,7 @@ class TestNoGluonFlyDSLRouting:
         from atom.model_ops import base_attention as ba
 
         monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx1250")
-        monkeypatch.setattr(ba.torch.cuda, "current_device", lambda: 0)
-        monkeypatch.setattr(
-            ba.torch.cuda,
-            "get_device_properties",
-            lambda d: SimpleNamespace(shared_memory_per_block=327680),
-        )
+        monkeypatch.setattr(ba, "_lds_bytes", lambda: 327680)
         ba._flydsl_plan_max_batch.cache_clear()
         try:
             assert ba._flydsl_plan_max_batch() == 81792

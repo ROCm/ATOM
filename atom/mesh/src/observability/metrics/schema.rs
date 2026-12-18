@@ -548,13 +548,13 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
     MetricSpec {
         name: names::SELECTED_DP_RANK_TOTAL,
         kind: MetricKind::Counter,
-        help: "Dispatched requests after rank mapping by pool, worker (base URL), dp_rank (HTTP routers)",
+        help: "Dispatched requests after rank mapping by pool, worker (base URL), dp_rank (HTTP and gRPC routers)",
         status: MetricStatus::Active,
     },
     MetricSpec {
         name: names::ROUTE_CACHE_TOKENS_TOTAL,
         kind: MetricKind::Counter,
-        help: "Tokens of routed requests whose response reported cached tokens by pool (regular/prefill), kind (prompt/cached) (HTTP routers)",
+        help: "Tokens of routed requests whose response reported cached tokens by pool (regular/prefill), kind (prompt/cached) (HTTP routers; gRPC routers: an ATOM worker's answer)",
         status: MetricStatus::Active,
     },
     MetricSpec {

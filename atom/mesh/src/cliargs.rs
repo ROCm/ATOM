@@ -3,8 +3,8 @@ use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use crate::{
     config::{
         AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigError, ConfigResult,
-        EncodeConfig, HealthCheckConfig, MetricsConfig, PolicyConfig, RetryConfig, RouterConfig,
-        RoutingMode, SessionAffinityConfig, SessionAffinityMode, SessionAffinityPool,
+        EncodeConfig, HealthCheckConfig, LeastLoadOrder, MetricsConfig, PolicyConfig, RetryConfig,
+        RouterConfig, RoutingMode, SessionAffinityConfig, SessionAffinityMode, SessionAffinityPool,
         SessionParentMode, TokenizerCacheConfig, DEFAULT_SESSION_AFFINITY_MAX_ENTRIES,
         DEFAULT_SESSION_AFFINITY_TTL_SECS, DEFAULT_SESSION_ID_HEADERS,
     },
@@ -265,8 +265,8 @@ pub struct CliArgs {
     #[arg(long, default_value_t = 1.25, help_heading = "Routing Policy")]
     pub prefix_hash_load_factor: f64,
 
-    /// Tokens the agentic, dp_sticky (prefill) and least_load policies charge per
-    /// in-flight request; keep it equal to the engine's ATOM_DP_LB_REQ_EQUIV
+    /// Tokens the agentic, dp_sticky (prefill) and least_load (`tokens` order) policies
+    /// charge per in-flight request; keep it equal to the engine's ATOM_DP_LB_REQ_EQUIV
     #[arg(long, default_value_t = crate::policies::DEFAULT_REQUEST_TOKEN_EQUIVALENT, help_heading = "Routing Policy")]
     pub agentic_request_token_equivalent: u64,
 
@@ -283,6 +283,13 @@ pub struct CliArgs {
     /// --dp-sticky-rebalance-factor before the session moves
     #[arg(long, default_value_t = 0, help_heading = "Routing Policy")]
     pub dp_sticky_rebalance_slack: u64,
+
+    /// What least_load compares first: `tokens` (the prompt tokens charged to a
+    /// worker's decode plus the request-equivalent per in-flight request, the
+    /// engine's least_tokens) or `requests` (in-flight requests, then those tokens,
+    /// the engine's least_requests: the DP ranks of one decode engine step together)
+    #[arg(long, default_value_t = LeastLoadOrder::Tokens, help_heading = "Routing Policy")]
+    pub least_load_order: LeastLoadOrder,
 
     /// Enable data parallelism aware scheduling
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
@@ -303,8 +310,8 @@ pub struct CliArgs {
     )]
     pub dp_aware_pools: Vec<String>,
 
-    /// Follow the KV cache events each worker reports at /kv_event_sources (ATOM; an
-    /// ATOM gRPC worker reports them in GetServerInfo),
+    /// Follow the KV cache events each worker reports at /kv_event_sources (ATOM, vLLM;
+    /// an ATOM gRPC worker reports them in GetServerInfo),
     /// replaying missed batches from engines that keep them
     /// (ATOM_KV_EVENTS_REPLAY_ENDPOINT); /kv_events/sources shows every subscription
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
@@ -454,7 +461,7 @@ pub struct CliArgs {
 
     /// Fraction of inference requests (0 to 1) that log their routing decisions
     /// at info level under target mesh::route; above 0, the x-mesh-route-trace
-    /// request header logs a single request regardless. HTTP routers only
+    /// request header logs a single request regardless. HTTP and gRPC routers
     #[arg(long, default_value_t = 0.0, value_parser = parse_fraction, help_heading = "Logging")]
     pub route_log_sample_rate: f64,
 
@@ -715,6 +722,7 @@ impl CliArgs {
             },
             "least_load" => PolicyConfig::LeastLoad {
                 request_token_equivalent: self.agentic_request_token_equivalent,
+                order: self.least_load_order,
             },
             _ => PolicyConfig::RoundRobin,
         }
@@ -1155,6 +1163,60 @@ mod tests {
         }
     }
 
+    /// The weight on the command line is the `TierWeights` each cache-aware policy of the
+    /// `AppContext` built from it routes by: the default policy, one a worker's `policy`
+    /// label asks for by name, and one a PD router creates for a pool. Leaving it out of
+    /// the `RouterConfig`, or of the tiers the context hands its policies, fails it at
+    /// the default.
+    #[tokio::test]
+    async fn cli_kv_weights_fill_the_tier_weights_of_every_cache_aware_policy() {
+        use crate::{
+            app_context::AppContext,
+            core::prepare_pool::PreparePoolRuntime,
+            policies::{CacheAwarePolicy, LoadBalancingPolicy, SessionAffinityScope, TierWeights},
+        };
+
+        let flags = "atomesh --kv-events --kv-storage-weight 0.25";
+        let args = CliArgs::try_parse_from(flags.split_whitespace()).unwrap();
+        let config = args.to_router_config(Vec::new()).unwrap();
+        let runtime = PreparePoolRuntime::new(config.resolved_prepare_pool().unwrap()).unwrap();
+        let context = AppContext::from_config(config.clone(), 5, runtime.handle())
+            .await
+            .unwrap();
+        let registry = &context.policy_registry;
+        let prefill = registry.create_pool_policy(&config.policy, SessionAffinityScope::Prefill);
+        registry.set_prefill_policy(prefill);
+        let policies: [std::sync::Arc<dyn LoadBalancingPolicy>; 3] = [
+            registry.get_default_policy(),
+            registry.on_worker_added("m", Some("cache_aware")),
+            registry.get_prefill_policy(),
+        ];
+        for policy in policies {
+            let cache_aware = policy.as_any().downcast_ref::<CacheAwarePolicy>().unwrap();
+            let want = TierWeights { stored: 0.25 };
+            assert_eq!(cache_aware.tier_weights(), Some(want));
+        }
+    }
+
+    /// The weight no flag sets is `TierWeights::default()`, however the config is made.
+    #[test]
+    fn kv_tier_weights_default_alike_on_the_command_line_and_in_the_config() {
+        use crate::policies::TierWeights;
+
+        let parsed = CliArgs::try_parse_from(["atomesh"]).unwrap();
+        let mut saved = serde_json::to_value(RouterConfig::default()).unwrap();
+        let weight = saved.as_object_mut().unwrap().remove("kv_storage_weight");
+        assert!(weight.is_some());
+        for config in [
+            parsed.to_router_config(Vec::new()).unwrap(),
+            CliArgs::default().to_router_config(Vec::new()).unwrap(),
+            RouterConfig::default(),
+            serde_json::from_value(saved).unwrap(),
+        ] {
+            assert_eq!(config.kv_tier_weights(), TierWeights::default());
+        }
+    }
+
     #[test]
     fn atom_grpc_session_reaches_the_router_config() {
         let session = |args: &[&str]| {
@@ -1457,6 +1519,39 @@ mod tests {
         let parsed = args.parse_policy(args.prefill_policy.as_deref().unwrap());
         assert_eq!(format!("{parsed:?}"), format!("{expected:?}"));
     }
+
+    #[test]
+    fn cli_gives_least_load_its_order() {
+        let flags = "atomesh --pd-disaggregation --decode-policy least_load";
+        let args = Cli::try_parse_from(flags.split_whitespace())
+            .expect("least_load is a decode policy")
+            .router_args;
+        let parsed = args.parse_policy(args.decode_policy.as_deref().unwrap());
+        assert!(matches!(
+            parsed,
+            PolicyConfig::LeastLoad {
+                order: LeastLoadOrder::Tokens,
+                ..
+            }
+        ));
+
+        let flags = format!("{flags} --least-load-order requests");
+        let args = Cli::try_parse_from(flags.split_whitespace())
+            .expect("requests is an order")
+            .router_args;
+        let parsed = args.parse_policy(args.decode_policy.as_deref().unwrap());
+        assert!(matches!(
+            parsed,
+            PolicyConfig::LeastLoad {
+                order: LeastLoadOrder::Requests,
+                ..
+            }
+        ));
+
+        let flags =
+            "atomesh --pd-disaggregation --decode-policy least_load --least-load-order rows";
+        assert!(Cli::try_parse_from(flags.split_whitespace()).is_err());
+    }
 }
 
 impl Default for CliArgs {
@@ -1480,6 +1575,7 @@ impl Default for CliArgs {
             agentic_request_token_equivalent: crate::policies::DEFAULT_REQUEST_TOKEN_EQUIVALENT,
             dp_sticky_rebalance_factor: None,
             dp_sticky_rebalance_slack: 0,
+            least_load_order: LeastLoadOrder::Tokens,
             dp_aware: false,
             dp_aware_pools: Vec::new(),
             kv_events: false,

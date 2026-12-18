@@ -43,6 +43,7 @@ def _builder(*, speculative_tokens=2, max_tokens=12):
         engram_head_dim=4,
         parallel_config=SimpleNamespace(data_parallel_size=1),
         compilation_config=SimpleNamespace(static_forward_context={}),
+        enable_dwdp=False,
     )
     builder.engram = None
     return builder

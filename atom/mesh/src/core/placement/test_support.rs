@@ -10,7 +10,8 @@ use super::traits::{PolicySource, WorkerSource};
 use super::types::RequestDescriptor;
 use crate::core::{BasicWorkerBuilder, ConnectionMode, HashRing, RuntimeType, Worker, WorkerType};
 use crate::policies::{
-    LoadBalancingPolicy, RoundRobinPolicy, RouteDecision, SelectWorkerInfo, NO_HEALTHY_WORKERS,
+    LoadBalancingPolicy, RoundRobinPolicy, RouteDecision, SampledLoads, SelectWorkerInfo,
+    NO_HEALTHY_WORKERS,
 };
 
 #[derive(Debug, Clone)]
@@ -221,7 +222,7 @@ impl LoadBalancingPolicy for RecordingPolicy {
         self.inner.on_request_complete(worker_url, success);
     }
 
-    fn update_loads(&self, loads: &HashMap<String, isize>) {
+    fn update_loads(&self, loads: &SampledLoads) {
         self.inner.update_loads(loads);
     }
 
@@ -521,8 +522,9 @@ mod fixture_smoke_tests {
                 assert!(success);
                 self.0.fetch_add(1, Ordering::SeqCst);
             }
-            fn update_loads(&self, loads: &HashMap<String, isize>) {
-                assert_eq!(loads["worker"], 2);
+            fn update_loads(&self, loads: &SampledLoads) {
+                assert_eq!(loads.loads["worker"], 2);
+                assert_eq!(loads.request_unit, Some(1000));
                 self.0.fetch_add(2, Ordering::SeqCst);
             }
             fn reset(&self) {
@@ -537,7 +539,10 @@ mod fixture_smoke_tests {
         assert!(wrapped.needs_tokens());
         assert!(wrapped.needs_request_text());
         wrapped.on_request_complete("worker", true);
-        wrapped.update_loads(&HashMap::from([("worker".into(), 2)]));
+        wrapped.update_loads(&SampledLoads::new(
+            HashMap::from([("worker".into(), 2)]),
+            Some(1000),
+        ));
         wrapped.reset();
         assert_eq!(delegate.0.load(Ordering::SeqCst), 7);
     }

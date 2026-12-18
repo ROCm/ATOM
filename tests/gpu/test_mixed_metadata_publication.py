@@ -40,6 +40,7 @@ def _runner(monkeypatch, slots):
         max_num_seqs=8,
         max_model_len=512,
         hf_config=SimpleNamespace(num_attention_heads=8),
+        enable_dwdp=False,
     )
     runner.pool_plan = SimpleNamespace(entries={STATE_SLOT_CLASS: 64})
     runner.attn_family = SimpleNamespace(has_recurrent_state=False)

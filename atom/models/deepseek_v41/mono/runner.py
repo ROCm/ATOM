@@ -206,7 +206,7 @@ class V41MonoDecodeRunner:
     ) -> None:  # fmt: skip
         # the deployment's plan (``target_plan``); the forward's output buffer;
         # the step's staged (temperatures, top-p, input ids) the mono LM head
-        # draws by and verifies the drafts of (ModelRunner's staging buffers:
+        # samples by and verifies the drafts of (ModelRunner's staging buffers:
         # a replayed step's as an eager one's), None where the owner verifies
         # otherwise (no head bound); whether the owner routes the draft's
         # context write here (``write_context``; else no launch bound for it)
@@ -491,7 +491,7 @@ class V41MonoDecodeRunner:
         return None
 
     def _id_verifiers(self, dev):
-        """The head's verifies on its ids (``head_launch``), its draws by the
+        """The head's verifies on its ids (``head_launch``), its samples by the
         step's staged sampling; None without a drafter or staged verify
         inputs (their owner verifies otherwise)."""
         spec = get_current_atom_config().speculative_config
@@ -1039,15 +1039,15 @@ class V41MonoDecodeRunner:
         )
 
     def sample_token_ids(self, hidden: torch.Tensor):
-        """The verify of a step of ``hidden``'s rows (``forward``'s, eager or
+        """The verify of a step of ``hidden``'s tokens (``forward``'s, eager or
         replayed), the final norm and LM head in one launch
         (``MonoLmHead.launch``) of that width's build: (output ids, spec
         status); None where the width has no head launch."""
-        rows = hidden.shape[0]
-        key = self.plan.lm_head_key(rows)
+        num_tokens = hidden.shape[0]
+        key = self.plan.lm_head_key(num_tokens)
         if key is None or not hidden.is_contiguous():
             return None
-        return self.lm_head.launch(self.kernels[rows][key], hidden)
+        return self.lm_head.launch(self.kernels[num_tokens][key], hidden)
 
     def _gather_rows(self, hidden, rows):
         """A token-parallel step's every row from its owner: the collapsed

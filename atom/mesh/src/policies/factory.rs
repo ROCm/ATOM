@@ -86,7 +86,11 @@ impl PolicyFactory {
             })),
             PolicyConfig::LeastLoad {
                 request_token_equivalent,
-            } => Arc::new(LeastLoadPolicy::new(*request_token_equivalent)),
+                order,
+            } => Arc::new(LeastLoadPolicy::with_order(
+                *request_token_equivalent,
+                *order,
+            )),
         };
         // Soft mode moves a session only under cache_aware, which balances load.
         let moves_sessions = matches!(config, PolicyConfig::CacheAware { .. });
@@ -286,6 +290,7 @@ mod tests {
                 "least_load",
                 PolicyConfig::LeastLoad {
                     request_token_equivalent: 512,
+                    order: Default::default(),
                 },
             ),
         ];
