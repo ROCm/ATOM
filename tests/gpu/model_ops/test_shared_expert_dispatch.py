@@ -94,6 +94,7 @@ def test_select_experts_keeps_shared_out_of_router_and_eplb(monkeypatch):
 
     def fake_select_experts(**kwargs):
         captured["num_fused_shared_experts"] = kwargs["num_fused_shared_experts"]
+        captured["fold_routed_scale"] = kwargs["fold_routed_scale"]
         return routed_weights, routed_ids
 
     def fake_map_and_record(received_layer, received_ids, gathered):
@@ -122,6 +123,8 @@ def test_select_experts_keeps_shared_out_of_router_and_eplb(monkeypatch):
     weights, ids = Mxfp4MoEMethod.place_experts(method, layer, weights, ids)
 
     assert captured["num_fused_shared_experts"] == 0
+    # The shared column comes later, but the routed scale is still folded.
+    assert captured["fold_routed_scale"] is True
     # Rows no gather moved: the replica spread mixes in this rank.
     assert captured["eplb_mapped"] is False
     assert ids.tolist() == [[0, 5, 9]]
@@ -142,6 +145,7 @@ def test_eplb_appends_unscaled_shared_weight(monkeypatch):
 
     def fake_select_experts(**kwargs):
         captured["scale"] = kwargs["routed_scaling_factor"]
+        captured["fold_routed_scale"] = kwargs["fold_routed_scale"]
         # The second row is a pad row: routed to -1 throughout.
         return (
             torch.tensor([[1.5, 0.5], [0.0, 0.0]]),
@@ -167,6 +171,8 @@ def test_eplb_appends_unscaled_shared_weight(monkeypatch):
     assert weights.tolist() == [[1.5, 0.5, 1.0], [0.0, 0.0, 0.0]]
     assert ids.tolist() == [[0, 4, 8], [-1, -1, -1]]
     assert captured["scale"] == 2.0
+    # Passing the factor is not enough: the route must also be told to fold it.
+    assert captured["fold_routed_scale"] is True
 
 
 def _parallel_config(
