@@ -1067,6 +1067,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rebalancing_measures_against_usable_workers_only() {
+        let policy = rebalancing(2.0, 1000);
+        let ranks = prefill_ranks(3);
+        let session = headers("s");
+        assert_eq!(route(&policy, &ranks, "prefill", "s").await, 0);
+        // Rank 0: 1001 tokens and 3 requests = 2537. Rank 1: 2 requests = 1024,
+        // so the bound is 2 * 1024 + 1000 = 3048 and the session stays.
+        let _a = prefilling(&ranks[0], 1000);
+        let _b = prefilling(&ranks[0], 0);
+        let _c = prefilling(&ranks[0], 1);
+        let _d = prefilling(&ranks[1], 0);
+        let _e = prefilling(&ranks[1], 0);
+        assert_eq!(prefill_load(ranks[0].as_ref(), 512), 2537);
+        // Idle but unhealthy rank 2 does not count: counted, its 0 would make
+        // the bound 1000 and move the session.
+        ranks[2].set_healthy(false);
+        assert_eq!(place(&policy, &ranks, &session, "").await.1, "hit");
+    }
+
+    #[tokio::test]
     async fn rebalancing_measures_against_the_workers_it_may_move_to() {
         let policy = rebalancing(2.0, 0);
         let ranks = prefill_ranks(3);
