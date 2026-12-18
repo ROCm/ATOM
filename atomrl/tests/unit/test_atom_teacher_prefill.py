@@ -172,6 +172,26 @@ def test_teacher_refuses_ambiguous_nonstandard_heads(tmp_path):
     assert "Ambiguous teacher weight lm_head.weight" in exc.value.stderr
 
 
+def test_teacher_loads_unique_wrapped_weights_among_mtp_weights(tmp_path):
+    from safetensors.torch import save_file
+
+    head = torch.ones(3, 2)
+    embed = torch.full((3, 2), 2.0)
+    norm = torch.full((2,), 3.0)
+    target = {
+        "wrapper.lm_head.weight": head,
+        "wrapper.embed_tokens.weight": embed,
+        "wrapper.model.norm.weight": norm,
+    }
+    tensors = {
+        f"mtp.0.{name}": torch.zeros_like(value) for name, value in target.items()
+    }
+    save_file({**tensors, **target}, tmp_path / "model.safetensors")
+    actual_weights = _read_worker_weights(tmp_path, "qwen3")
+    for actual, expected in zip(actual_weights, (head, embed, norm)):
+        torch.testing.assert_close(actual, expected)
+
+
 _SINGLE_STEP = {
     "max_num_batched_tokens": 8192,
     "enable_chunked_prefill": False,
