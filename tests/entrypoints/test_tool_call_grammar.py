@@ -498,6 +498,28 @@ def test_a_ref_into_a_literal_carries_what_its_target_refers_to(target, x):
     assert not feed(matcher([tool(params)]), HEAD + arg("a", '{"v": "x"}', "object"))
 
 
+def test_a_ref_into_a_definition_carries_what_its_other_branches_name():
+    """`#/$defs/L/anyOf/0` carries `L` but not `M`, which only `L`'s other
+    branch names: the compiler follows refs from the target alone."""
+    params = {
+        "type": "object",
+        "properties": {
+            "a": {
+                "type": "object",
+                "properties": {"v": {"$ref": "#/$defs/L/anyOf/0"}},
+                "required": ["v"],
+            }
+        },
+        "$defs": {
+            "L": {"anyOf": [{"type": "integer"}, {"$ref": "#/$defs/M"}]},
+            "M": {"type": "string"},
+        },
+    }
+    good = HEAD + arg("a", '{"v": 3}', "object") + END_CALL
+    assert feed(matcher([tool(params)]), good)
+    assert not feed(matcher([tool(params)]), HEAD + arg("a", '{"v": "x"}', "object"))
+
+
 def test_a_dynamic_ref_carries_every_definition():
     """A `$dynamicRef` resolves by its dynamic anchor, not a path."""
     params = {
