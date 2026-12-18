@@ -717,27 +717,7 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
     # run the real AtomDeepseekV41ProxyMetadataBuilder._build_and_attach after
     # _load_and_install_model replaces vlm_owner.model, and assert it stages the
     # installed replacement model rather than the pre-install model.
-    import ast
-    from pathlib import Path
-
-    bridge_path = (
-        Path(__file__).resolve().parents[1]
-        / "atom"
-        / "plugin"
-        / "vllm"
-        / "deepseek_v41_bridge.py"
-    )
-    bridge_cls = next(
-        node
-        for node in ast.parse(bridge_path.read_text()).body
-        if isinstance(node, ast.ClassDef)
-        and node.name == "AtomDeepseekV41ProxyMetadataBuilder"
-    )
-    bridge_method = next(
-        node
-        for node in bridge_cls.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_build_and_attach"
-    )
+    v41_bridge = load_mod("atom.plugin.vllm.deepseek_v41_bridge")
     staged_models = []
     bound_models = []
     proxy = types.SimpleNamespace(
@@ -747,30 +727,31 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
     )
     v41_cfg = types.SimpleNamespace(
         compilation_config=types.SimpleNamespace(
-            static_forward_context={"proxy": proxy}
+            static_forward_context={
+                v41_bridge.ATOM_DEEPSEEK_V41_PROXY_LAYER_NAME: proxy
+            }
         )
     )
-    bridge_scope = {
-        "ATOM_DEEPSEEK_V41_PROXY_LAYER_NAME": "proxy",
-        "snapshot_v41_batch": lambda _, page_group=None: object(),
-        "bind_deepseek_v41_proxy_cache": lambda m, *_a: (
-            bound_models.append(m),
-            True,
-        )[1],
-        "_v41_store_last_steps_decode_keeps": lambda *_: None,
-        "_v41_stage_outside_forward": lambda m, *_a, **_kw: (
-            staged_models.append(m),
-            object(),
-        )[1],
-        "_v41_state_checkpoints_around_forward": lambda *_: None,
-    }
-    exec(
-        compile(
-            ast.Module(body=[bridge_method], type_ignores=[]), str(bridge_path), "exec"
-        ),
-        bridge_scope,
+    monkeypatch.setattr(
+        v41_bridge, "snapshot_v41_batch", lambda _, page_group=None: object()
     )
-    bridge_scope["_build_and_attach"](
+    monkeypatch.setattr(
+        v41_bridge,
+        "bind_deepseek_v41_proxy_cache",
+        lambda m, *_a: (bound_models.append(m), True)[1],
+    )
+    monkeypatch.setattr(
+        v41_bridge, "_v41_store_last_steps_decode_keeps", lambda *_: None
+    )
+    monkeypatch.setattr(
+        v41_bridge,
+        "_v41_stage_outside_forward",
+        lambda _builder, m, *_a, **_kw: (staged_models.append(m), object())[1],
+    )
+    monkeypatch.setattr(
+        v41_bridge, "_v41_state_checkpoints_around_forward", lambda *_: None
+    )
+    v41_bridge.AtomDeepseekV41ProxyMetadataBuilder._build_and_attach(
         types.SimpleNamespace(vllm_config=v41_cfg),
         types.SimpleNamespace(),
         capturing=False,
@@ -1200,7 +1181,11 @@ def test_rtpllm_target_wrapper_installs_before_weight_injection_and_refuses_repl
         if attr in ("_model_factory", "_hf_architecture_2_ft"):
             return {}
         if attr == "W":
-            return types.SimpleNamespace(embedding="emb", lm_head="lm_head")
+            return types.SimpleNamespace(
+                embedding="emb",
+                lm_head="lm_head",
+                final_ln_gamma="final_ln_gamma",
+            )
         if attr.startswith("register_"):
             return lambda *a, **kw: (
                 a[0] if len(a) == 1 and callable(a[0]) else (lambda fn: fn)
@@ -1247,8 +1232,10 @@ def test_rtpllm_target_wrapper_installs_before_weight_injection_and_refuses_repl
     rtp_cfg = types.SimpleNamespace(
         hf_config=types.SimpleNamespace(architectures=[arch_inplace])
     )
-    fake_emb = torch.nn.Parameter(torch.zeros(2))
-    fake_lm_head = torch.nn.Parameter(torch.zeros(2))
+    fake_emb = torch.nn.Parameter(torch.ones(2))
+    fake_lm_head = torch.nn.Parameter(torch.ones(2))
+    fake_norm = torch.nn.Parameter(torch.ones(2))
+    fake_layer_norm = torch.nn.Parameter(torch.ones(2))
     fake_atom_model = types.SimpleNamespace(
         atom_config=rtp_cfg,
         installed=False,
@@ -1256,6 +1243,8 @@ def test_rtpllm_target_wrapper_installs_before_weight_injection_and_refuses_repl
         named_parameters=lambda remove_duplicate=False: [
             ("model.embed_tokens.weight", fake_emb),
             ("lm_head.weight", fake_lm_head),
+            ("model.norm.weight", fake_norm),
+            ("model.layers.0.input_layernorm.weight", fake_layer_norm),
         ],
     )
 
@@ -1279,20 +1268,24 @@ def test_rtpllm_target_wrapper_installs_before_weight_injection_and_refuses_repl
                 lambda **kw: types.SimpleNamespace(atom_model=kw["atom_model"]),
             )
             if target == "qwen3_5":
-                monkeypatch.setattr(
-                    mod,
-                    "_assert_norm_weights_loaded",
-                    lambda m: events.append(("norm", m)),
-                )
-                monkeypatch.setattr(
-                    mod,
-                    "_inject_rtp_projection_weights",
-                    lambda m: events.append(("inject", m.installed)),
+                monkeypatch.setattr(mod, "apply_qwen3_next_rtpllm_patch", lambda: None)
+                attn_mod = types.ModuleType("atom.plugin.rtpllm.attention_backend")
+                attn_mod.apply_attention_gdn_rtpllm_patch = lambda: None
+                attn_mod.apply_attention_mha_rtpllm_patch = lambda: None
+                monkeypatch.setitem(
+                    sys.modules, "atom.plugin.rtpllm.attention_backend", attn_mod
                 )
             elif target == "qwen4_exp":
-                monkeypatch.setattr(mod, "install_rtp_topk_compat", lambda: None)
+                topk_mod = types.ModuleType("atom.plugin.rtpllm.utils.topk_compat")
+                topk_mod.install_rtp_topk_compat = lambda: None
+                monkeypatch.setitem(
+                    sys.modules, "atom.plugin.rtpllm.utils.topk_compat", topk_mod
+                )
                 monkeypatch.setattr(
-                    mod, "WeightsMapper", lambda **kw: types.SimpleNamespace(**kw)
+                    sys.modules["atom.model_loader.loader"],
+                    "WeightsMapper",
+                    lambda **kw: types.SimpleNamespace(**kw),
+                    raising=False,
                 )
 
             weight_obj = types.SimpleNamespace(
@@ -1332,12 +1325,16 @@ def test_rtpllm_target_wrapper_installs_before_weight_injection_and_refuses_repl
             assert (
                 rt.atom_model is fake_atom_model and fake_atom_model.installed is True
             )
-            if target in ("glm5", "qwen3_5"):
+            if target == "glm5":
                 assert events == [
                     ("norm", fake_atom_model),
                     ("install", fake_atom_model),
                     ("inject", True),
                 ]
+            elif target == "qwen3_5":
+                assert events[0] == ("install", fake_atom_model)
+                assert all(e[0] == "global" and e[2] is True for e in events[1:])
+                assert len(events) >= 3
             else:
                 assert events == [
                     ("install", fake_atom_model),
