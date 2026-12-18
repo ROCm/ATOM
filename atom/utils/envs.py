@@ -712,6 +712,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STATE_CHECKPOINT_DEMAND": lambda: (
         os.getenv("ATOM_STATE_CHECKPOINT_DEMAND", "1") == "1"
     ),
+    # Mooncake Store state tier: retire the state image a request resumed from
+    # once the newer image it left is fresh in the Store, and have every holder
+    # remove it (non-force). An image more than one of this engine's requests
+    # resumed from (HBM restores plus Store loads) is a shared prefix and
+    # stays. For a namespace one engine owns: off with more than one DP rank;
+    # servers of one model and layout on one Store master share it undetected.
+    # Off by default.
+    "ATOM_STORE_STATE_DROP_SUPERSEDED": lambda: (
+        os.getenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "0") == "1"
+    ),
     # Tokens kept between the prompt-end state checkpoint and the prompt end,
     # at least; the backend's own successor room still applies when it is
     # larger. A chat template rewrites the tail of an assistant turn when the
@@ -1860,6 +1870,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Opt-in (default off). Mooncake Store only: renew a load's lease keys on
     # the bounded renewal executor instead of blocking the scheduler thread.
     "ATOM_STORE_ASYNC_RENEW": lambda: _flag_env("ATOM_STORE_ASYNC_RENEW"),
+    # Opt-in (default off). Mooncake Store only: lookups lease no chunk past
+    # the hit, and remove the rank objects past a hit some rank truncated.
+    # Needs the batch_probe_key and batch_remove bindings.
+    "ATOM_STORE_COEVICT_ORPHANS": lambda: _flag_env("ATOM_STORE_COEVICT_ORPHANS"),
     # Running-plus-queued save bound. None means unset: the connector then
     # derives max(2, 2 * OFFLOAD_COPY_WORKERS) and the scheduler's state tier
     # uses 2. A kv_connector_extra_config "max_pending_saves" takes precedence.
