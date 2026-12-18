@@ -802,12 +802,17 @@ tray's GPUs that PP2 leaves out stay idle, their HBM included.
   pool as the relay's device source (`DEVICE_SOURCE`), and `STRICT`, under
   which a transfer to another host's DRAM goes through the relay or fails
   with `UNAVAILABLE_IN_CURRENT_MODE` (-1011); it refuses either switch off.
-- **Master.** `MC_MASTER_STRICT_PREFERRED_SEGMENTS=1`: the first named segment
-  that is mounted and has room takes the key; one not mounted (an owner not up
+- **Master.** `--strict_preferred_segments` (or
+  `MC_MASTER_STRICT_PREFERRED_SEGMENTS=1` in the master's environment): the
+  first named segment that is mounted and has room takes the key; one not mounted (an owner not up
   yet, restarted or gone) is passed over; a key no named segment fits fails
   rather than land elsewhere. First fit, with no migration between tiers.
 - **Order.** Start the owners before prefill traffic: a client keeps what it
   learned of a peer for 30 s.
+- **Copy workers.** With a local segment, the worker's own replicas are GPU
+  copies inside the process (Mooncake's LOCAL_MEMCPY). Mooncake runs one copy
+  worker unless `MC_STORE_MEMCPY_WORKERS` is set, which keeps copy tasks in
+  submission order; 2 lets a save's put and a load's get copy at once.
 - **Mooncake build.** The tiers need ordered strict placement, the strict
   relay, device segments and tiered batches on top of the device relay this
   image builds (see the PR that added this section for the commit). Without

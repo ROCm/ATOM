@@ -137,15 +137,6 @@ def _prepare_relay_environment(
             os.environ[name] = value
 
 
-def _prepare_local_copy_environment() -> None:
-    """With a local segment the worker's own replicas are GPU copies inside
-    the process (Mooncake's LOCAL_MEMCPY): a second copy thread lets a save's
-    put and a load's get run at once instead of queueing behind each other.
-    Read when the client is made; a value the operator set wins."""
-    if not os.environ.get("MC_STORE_MEMCPY_WORKERS", "").strip():
-        os.environ["MC_STORE_MEMCPY_WORKERS"] = "2"
-
-
 def _relay_staging_bytes(cfg: Any) -> int:
     """HBM the device relay stages in on this worker's GPU: the operator's
     ``MC_STORE_DEVICE_RELAY_SIZE_MB`` where set, since it wins in
@@ -238,8 +229,6 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
     ) -> store_client.MooncakeStoreClient:
         nic, store_pool = endpoint
         cfg = self._store_cfg
-        if cfg.local_segment_bytes > 0:
-            _prepare_local_copy_environment()
         if cfg.relay_mib > 0:
             _prepare_relay_environment(
                 cfg.relay_mib, cfg.relay_slot_mib, self._gpu_index
