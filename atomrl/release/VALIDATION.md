@@ -163,9 +163,10 @@ touch, and from run to run. Its band in the catalog is 0.92 ±36% (0.589 to
 1.251). On the same image with the same AtomRL and ATOM replaced through
 `--atom-src`, example 7 passed in every run with the ATOM of the 261209b image
 (`05d76146e`, 0.657) and with main's ATOM at `e8f2357d2`, `69cdc3e1`,
-`dc4ab7ae`, `cb2ebb33`, `b7065c48`, `ef1818e2` and `3381c7e0`. It failed in
-its one run with main's ATOM at `9b009e92` (0.567), as in both runs with the
-image's own ATOM above (0.569 and 0.551). On image `746db4f70e99`, whose ATOM
+`dc4ab7ae`, `cb2ebb33`, `b7065c48`, `ef1818e2`, `3381c7e0`, `10fb33f8d` and
+`ba306b728`. With main's ATOM at `9b009e92` it failed in its first run (0.567)
+and passed in the next two; with the image's own ATOM, `cb55b491`, it failed
+in both runs above (0.569 and 0.551). On image `746db4f70e99`, whose ATOM
 is `05d76146e`, it passed twice (0.693 and 0.682). Revisions near the band's
 floor were run again on 2026-12-18, interleaved:
 
@@ -175,14 +176,19 @@ floor were run again on 2026-12-18, interleaved:
 | `b7065c48` | 2 | 0.636, 0.833 | 2 PASS |
 | `ef1818e2` (ROCm/ATOM#4457) | 5 | 0.618, 0.614, 0.634, 0.682, 0.648 | 5 PASS |
 | `3381c7e0` (ROCm/ATOM#4201) | 4 | 0.595, 0.670, 0.683, 0.600 | 4 PASS |
-| `9b009e92` | 1 | 0.567 | 1 FAIL |
+| `10fb33f8d` | 2 | 0.613, 0.666 | 2 PASS |
+| `ba306b728` | 2 | 0.641, 0.637 | 2 PASS |
+| `9b009e92` | 3 | 0.567, 0.681, 0.676 | 1 FAIL, 2 PASS |
 
 `e8f2357d2`, `69cdc3e1` and `dc4ab7ae` ran once each (0.753, 0.768 and 0.844).
 The revisions with ROCm/ATOM#4457 and ROCm/ATOM#4201 pass in every run, two
-runs at `3381c7e0` within 0.011 of the floor, so the first revision that fails
-comes after `3381c7e0` and has not been found. Between `3381c7e0` and
-`9b009e92`, main changed `atom/` in `10fb33f8d`, `ba306b728` and `9b009e926`.
-`k3_kl` stayed inside its band in every run.
+runs at `3381c7e0` within 0.011 of the floor, and so do `10fb33f8d` and
+`ba306b728`, the two changes to `atom/` between `3381c7e0` and `9b009e92`. No revision up to
+`9b009e92` fails in every run: across these runs the step-1 entropy spans 0.567
+to 0.844, and a run near the floor can fall on either side of it. Only the
+image's ATOM, `cb55b491`, failed both of its runs; main changed `atom/` in 17
+commits between `9b009e92` and `cb55b491`, and the drop has not been tied to
+any single change. `k3_kl` stayed inside its band in every run.
 
 On 2026-12-17, the Kimi K3 SDDD example's Dockerfile, which runs the release
 AITER step with its own pin `c813348a`, was built without GPUs. Its default base,
