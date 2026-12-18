@@ -7,6 +7,7 @@ pages) and cache store on the GPU. The ring's arithmetic is in
 tests/test_dspark_window_ring.py."""
 
 import aiter
+import dspark_ring_reference as ring_ref
 import pytest
 import torch
 from test_dspark_window_ring import _ring_mod, _window
@@ -68,7 +69,8 @@ def test_ring_read_matches_the_window_mask(kv_dtype, T):
     q[..., 0] += 4
     k_ring = torch.randn(n_slots, R, hkv, d, device=dev, dtype=torch.bfloat16) * 3
     v_ring = torch.randn_like(k_ring) * 3
-    tags = torch.full((n_slots, R), -1, dtype=torch.int32, device=dev)
+    store = torch.full((n_slots * R + 1,), -1, dtype=torch.int32, device=dev)
+    tags = store[: n_slots * R].view(n_slots, R)
     for b, (a, s) in enumerate(zip(anchors, slots)):
         k_seq[b][..., 0] -= 4
         hot = list(range(a + 1, a + 1 + T))
@@ -103,9 +105,12 @@ def test_ring_read_matches_the_window_mask(kv_dtype, T):
     row_slots = torch.tensor(slots + [4], dtype=torch.int32, device=dev)
     anchors_t = torch.tensor(anchors + [0], device=dev)
     positions = anchors_t.view(-1, 1) + 1 + torch.arange(T, device=dev).view(1, T)
-    avail = m.ring_window_avail(tags, row_slots, anchors_t, W)
+    avail = ring_ref.ring_window_avail(tags, row_slots, anchors_t, W)
     assert avail.tolist()[:bs] == [0, anchors[1] + 2 - W, 9002 - W, 4500]
-    read.prepare_ring(row_slots, positions, avail, bs, ring.pages)
+    bslots = torch.empty(bs + 1, T, dtype=torch.int64, device=dev)
+    read.prepare_ring(row_slots, anchors_t, positions, bslots, bs, tags, store)
+    want = torch.tensor(slots, device=dev).view(-1, 1) * R + positions[:bs] % R
+    assert torch.equal(bslots[:bs], want) and (bslots[bs] == -1).all()
     k_pages = k_ring.view(n_slots * ring.pages, E, hkv, d)
     v_pages = v_ring.view(n_slots * ring.pages, E, hkv, d)
     one = torch.ones(1, dtype=torch.float32, device=dev)

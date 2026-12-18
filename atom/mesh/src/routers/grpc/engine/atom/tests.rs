@@ -1532,6 +1532,43 @@ mod pairs {
     }
 
     #[tokio::test]
+    async fn a_chunked_pair_counts_both_legs_and_reconciles_its_answer() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        // Chunked, both legs go out at once: D's is not the relay's leg.
+        let p_done = reporting(prefill_done(json!({})), 100, 7);
+        let p_info = prefill_info(4, Some(template()));
+        let (_, p_url) = instance(vec![vec![p_done]], false, p_info).await;
+        let d_script = vec![vec![reporting(complete(&[21], "eos"), 100, 40)]];
+        let (d, d_url) = instance(d_script, false, None).await;
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let response = finish(start(router(&[pw, dw]).await, false)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(kv(&first(&d))["chunked_transfer"], json!(true));
+
+        let sample = |name: &str, labels: &str, value: u64| format!("{name}{{{labels}}} {value}");
+        let rank =
+            |pool: &str, url: &str| format!(r#"pool="{pool}",worker="{url}",dp_rank="none""#);
+        let lines = [
+            sample("mesh_selected_dp_rank_total", &rank("prefill", &p_url), 1),
+            sample("mesh_selected_dp_rank_total", &rank("decode", &d_url), 1),
+            sample(
+                "mesh_route_cache_tokens_total",
+                r#"pool="prefill",kind="prompt""#,
+                100,
+            ),
+            sample(
+                "mesh_route_cache_tokens_total",
+                r#"pool="prefill",kind="cached""#,
+                40,
+            ),
+        ];
+        assert_samples(&handle.render(), &lines);
+    }
+
+    #[tokio::test]
     async fn a_pair_s_estimate_reaches_the_count_its_answer_reports_through_the_pipeline() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();

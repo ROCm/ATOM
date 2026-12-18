@@ -44,7 +44,6 @@ from atom.models.deepseek_v41.mono.weight_refresh import (
     refresh_model_copies,
     refresh_pending_noise_rows,
 )
-from atom.mono.runtime.consensus import MonoUnsupported
 from atom.mono.runtime.deployment import _takes_weight_updates, dp_attention_ranks
 from atom.mono.runtime.route import LazyRunner
 from atom.utils.forward_context import get_forward_context, pass_scheduled_tokens_gpu
@@ -61,17 +60,17 @@ def step_supported(rows: int, plan, embeds: bool = False) -> bool:
 
 class MonoVerifyHead(VerifyHead):
     """The mono LM head launch as the verify head (``atom.mono.lm_head``)
-    on a step the mono kernels serve (``serves_step(rows)``), by
-    ``runner()``'s launch: temperature and top-p rows drawn in it, every row's id
-    picked over every rank's vocab shard alike on every rank."""
+    on a step the mono kernels serve (``serves_step(num_tokens)``), by
+    ``runner()``'s launch: temperature and top-p tokens sampled in it, every
+    token's id picked over every rank's vocab shard alike on every rank."""
 
     samples = ids_agree = True
 
     def __init__(self, serves_step, runner) -> None:
         self.serves_step, self.runner = serves_step, runner
 
-    def draws_top_p(self, rows: int) -> bool:
-        return self.serves_step(rows)
+    def samples_top_p(self, num_tokens: int) -> bool:
+        return self.serves_step(num_tokens)
 
     def sample_token_ids(self, hidden: torch.Tensor):
         if not self.serves_step(hidden.shape[0]):
@@ -426,25 +425,16 @@ def install_mono_decode(
         strict=_takes_weight_updates(atom_config),
         models=(model, None if drafter is None else drafter.model),
     )
-    # The decoder layers on the high-interactivity monokernels where they serve
-    # this deployment (``hi_gate``: ATOM_DSV41_MONO_HI, "auto" by default); any
-    # other takes ATOM's mono decode below, unchanged.
-    # A mismatch only the loaded model shows (``MonoUnsupported``, agreed over
-    # the TP group before anything is built: ``install_hi``) falls back as the
-    # gate's refusals do, on every rank.
+    # The decoder layers on the high-interactivity monokernels only when asked
+    # for (``hi_gate``: ATOM_DSV41_MONO_HI=1, off by default); a deployment or
+    # a loaded model they do not serve (``MonoUnsupported``, agreed over the TP
+    # group before anything is built: ``install_hi``) is then an error.
     if hi_gate.decide(atom_config, drafter, metadata_builder, dp_ranks):
         from atom.models.deepseek_v41.mono.hi_dispatch import install_hi
 
-        try:
-            return install_hi(
-                model, atom_config, drafter, metadata_builder, plan, drafted, derived
-            )
-        except MonoUnsupported as why:
-            if hi_gate.mode() == "1":
-                raise
-            hi_gate.log_once(logging.INFO, "V4.1 mono hi off: %s", why)
-            # nothing of the hook's is bound: neither its entries nor its audit
-            derived = DerivedWeights(strict=derived.strict, models=derived.models)
+        return install_hi(
+            model, atom_config, drafter, metadata_builder, plan, drafted, derived
+        )
     why = atom_refusal(atom_config)
     if why is not None:
         logger.info("V4.1 mono decode off: %s", why)

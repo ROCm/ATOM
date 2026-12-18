@@ -2,17 +2,18 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """The mono LM head launch (``kernel``) as a verify head's picks: a step of
-whole verify requests (``rq`` rows each) gets each row's id over every rank in
-one launch -- its greedy id, or with temperature T its draw of
-softmax(logits / T), within its top-p where top_p < 1
-(``verify_ids.HeadDraw``) -- and the verify on them
+whole verify requests (``num_tokens_per_req`` tokens each) gets each token's
+id over every rank in one launch -- its greedy id, or with temperature T its
+sample of softmax(logits / T), within its top-p where top_p < 1
+(``verify_ids.HeadTemperatureSampling``) -- and the verify on them
 (``verify_head.ShardedPicks``).
 
 ``MonoLmHead`` is the launch over a vocab-parallel bf16 head's weights and,
 optionally, a final RMSNorm before it; a model's mono decode binds it with its
 own steps (DeepSeek-V4.1's ``MonoVerifyHead``). ``bind_verify_head`` binds it
-for a drafted model whose logits are its ``ParallelLMHead`` of the final rows
-(``ModelRunner._bind_verify_head``), ATOM's Triton head the fallback on the
+for a drafted model whose logits are its ``ParallelLMHead`` of the final
+hidden states (``ModelRunner._bind_verify_head``), ATOM's Triton head the
+fallback on the
 steps it does not serve.
 """
 
@@ -39,22 +40,23 @@ logger = logging.getLogger("atom")
 
 
 class MonoLmHead(ShardedPicks):
-    """The launch over this rank's head shard ``weight`` [vocab / tp, hidden]
-    (bf16, contiguous) of a TP group of ``tp``, after the final RMSNorm
-    ``norm`` ((weight, eps); None: the rows come normed), for steps of up to
-    ``max_rows`` rows: its buffers, a width's build key (``key``), and (``open_peers``)
-    its own peer buffer. ``verifiers`` / ``input_ids``: ``ShardedPicks``'.
+    """The launch over this rank's head shard ``weight`` [vocab_size /
+    tp_size, hidden] (bf16, contiguous) of a TP group of ``tp_size``, after
+    the final RMSNorm ``norm`` ((weight, eps); None: the tokens come normed),
+    for steps of up to ``max_num_tokens`` tokens: its buffers, a step's build
+    key (``key``), and (``open_peers``) its own peer buffer. ``verifiers`` /
+    ``input_ids``: ``ShardedPicks``'.
 
     ``bind`` is local (no collective): the caller agrees with the other
     ranks that every one bound it, then opens the peers on every rank."""
 
     @staticmethod
-    def refusal(weight: torch.Tensor, bias, norm, tp: int) -> str | None:
+    def refusal(weight: torch.Tensor, bias, norm, tp_size: int) -> str | None:
         """Why the launch does not serve this head (``bias``: the head's,
         which the launch does not add), None where it does: the deployment's
         (``serves.deployment_refusal``), then the head's shapes."""
-        vocab, hidden = weight.shape
-        why = deployment_refusal(tp)
+        vocab_shard_size, hidden = weight.shape
+        why = deployment_refusal(tp_size)
         if why is not None:
             return why
         if bias is not None:
@@ -63,131 +65,173 @@ class MonoLmHead(ShardedPicks):
             return f"head weight {weight.dtype}, contiguous {weight.is_contiguous()}"
         if norm is not None and norm[0].dtype != torch.bfloat16:
             return f"final norm weight {norm[0].dtype}"
-        return lk.shape_refusal(vocab, hidden, tp)
+        return lk.shape_refusal(vocab_shard_size, hidden, tp_size)
 
     @classmethod
     def bind(
-        cls, weight, bias, norm, tp: int, max_rows: int, verifiers: IdVerifiers,
+        cls,
+        weight,
+        bias,
+        norm,
+        tp_size: int,
+        max_num_tokens: int,
+        verifiers: IdVerifiers,
         input_ids,
-    ) -> MonoLmHead | None:  # fmt: skip
+    ) -> MonoLmHead | None:
         """The launch bound, None where it does not serve this head
         (``refusal``, logged)."""
-        refusal = cls.refusal(weight, bias, norm, tp)
+        refusal = cls.refusal(weight, bias, norm, tp_size)
         if refusal is not None:
             logger.info("mono LM head not bound: %s", refusal)
             return None
-        return cls(weight, norm, tp, max_rows, verifiers, input_ids)
+        return cls(weight, norm, tp_size, max_num_tokens, verifiers, input_ids)
 
-    def __init__(self, weight, norm, tp, max_rows, verifiers, input_ids) -> None:
-        self.vocab, self.hidden = weight.shape
-        self.tp, self.weight, self.norm = tp, weight, norm
-        self.max_rows = lk.launch_rows(max_rows, tp, self.vocab)
+    def __init__(
+        self, weight, norm, tp_size, max_num_tokens, verifiers, input_ids
+    ) -> None:
+        self.vocab_shard_size, self.hidden = weight.shape
+        self.tp_size, self.weight, self.norm = tp_size, weight, norm
+        self.max_num_tokens = lk.max_num_tokens_per_launch(
+            max_num_tokens, tp_size, self.vocab_shard_size
+        )
         dev = weight.device
-        super().__init__(verifiers, input_ids, self.max_rows, dev)
-        # the normed rows the launch writes and reads back (``norm``)
+        super().__init__(verifiers, input_ids, self.max_num_tokens, dev)
+        # the normed tokens the launch writes and reads back (``norm``)
         self.x = (
             None
             if norm is None
-            else torch.empty(self.max_rows, self.hidden, dtype=weight.dtype, device=dev)
+            else torch.empty(
+                self.max_num_tokens, self.hidden, dtype=weight.dtype, device=dev
+            )
         )
         self.peers = None
-        # rows -> the width's build or None (``key``)
+        # num_tokens -> the step's build or None (``key``)
         self._keys: dict[int, lk.LmHeadBuild | None] = {}
 
     def open_peers(self, group, rank: int) -> None:
-        """Its own peer buffer, zeroed once (``kernel``: a launch's
-        hand-offs carry its own tag). Collective over ``group``: every rank
-        that bound the launch, and only those."""
+        """Its own peer buffer, zeroed once, every rank past its zeroing
+        before any rank can launch (``kernel``: a launch's hand-offs carry
+        its own tag). Collective over ``group``: every rank that bound the
+        launch, and only those."""
         nbytes = lk.peer_bytes(
-            self.max_rows, lk.task_count(self.vocab), self.tp, draws=True
+            self.max_num_tokens,
+            lk.task_count(self.vocab_shard_size),
+            self.tp_size,
+            samples=True,
         )
         self.peers, self._finalizer = owned_peer_buffer(
-            self, nbytes, group, rank, self.tp, self.weight.device
+            self, nbytes, group, rank, self.tp_size, self.weight.device
         )
         self.peers.bytes.zero_()
+        torch.cuda.synchronize(self.weight.device)
+        if self.tp_size > 1:
+            torch.distributed.barrier(group=group)
 
-    def key(self, rows: int) -> lk.LmHeadBuild | None:
-        """An S-row step's build, None where the launch does not pick its ids
-        (``picks``) or does not take the step (``kernel.verify_build``, alike
-        on every rank). A width's is made once: everything it reads is fixed
-        once the head is bound."""
-        if rows not in self._keys:
-            self._keys[rows] = self._make_key(rows)
-        return self._keys[rows]
+    def key(self, num_tokens: int) -> lk.LmHeadBuild | None:
+        """The build of a step of ``num_tokens`` tokens, None where the launch
+        does not pick its ids (``picks``) or does not take the step
+        (``kernel.verify_build``, alike on every rank). A step's is made once:
+        everything it reads is fixed once the head is bound."""
+        if num_tokens not in self._keys:
+            self._keys[num_tokens] = self._make_key(num_tokens)
+        return self._keys[num_tokens]
 
-    def _make_key(self, rows: int) -> lk.LmHeadBuild | None:
-        if not self.picks(rows):
+    def _make_key(self, num_tokens: int) -> lk.LmHeadBuild | None:
+        if not self.picks(num_tokens):
             return None
-        draw = self.verifiers.draw()
+        sampling = self.verifiers.temperature_sampling()
+        norm_eps = None if self.norm is None else self.norm[1]
         return lk.verify_build(
-            rows, self.vocab, self.hidden, self.tp, self.max_rows,
-            None if self.norm is None else self.norm[1],
-            draw.rq, draw.greedy_t, draw.seed,
-        )  # fmt: skip
+            num_tokens,
+            self.vocab_shard_size,
+            self.hidden,
+            self.tp_size,
+            self.max_num_tokens,
+            norm_eps,
+            sampling.num_tokens_per_req,
+            sampling.greedy_eps,
+            sampling.seed,
+        )
 
     def launch(self, launcher, hidden: torch.Tensor) -> VerifyOutput:
-        """``hidden`` [rows, hidden] (the step's final rows, contiguous) ->
-        the rows' ids picked in the launch and the verify on them
-        (``verify``), whose launch also advances the launch count the next
-        launch's tag comes from: the two always run together. A top-p row's
-        logits go to a buffer of the launch's own (``kernel.logit_put``),
-        from the allocator: the logits this step's head would have made."""
-        rows = hidden.shape[0]
-        draw = self.verifiers.draw()
+        """``hidden`` [num_tokens, hidden] (the step's final hidden states,
+        contiguous) -> the tokens' ids picked in the launch and the verify on
+        them (``verify``), whose launch also advances the launch count the
+        next launch's tag comes from: the two always run together. A top-p
+        token's logits go to a buffer of the launch's own
+        (``kernel.logit_put``), from the allocator: the logits this step's
+        head would have made."""
+        num_tokens = hidden.shape[0]
+        sampling = self.verifiers.temperature_sampling()
         peers = self.peers.kernel_args()
-        lg = torch.empty(rows, self.vocab, dtype=torch.bfloat16, device=hidden.device)
+        lg = torch.empty(
+            num_tokens,
+            self.vocab_shard_size,
+            dtype=torch.bfloat16,
+            device=hidden.device,
+        )
         p = torch.Tensor.data_ptr
         args = {
             "hidden": p(hidden),
             "norm_w": 0 if self.norm is None else p(self.norm[0]),
             "x": 0 if self.x is None else p(self.x),
-            "w": p(self.weight), "ids": p(self.row_ids),
-            "temps": p(draw.temperatures), "top_ps": p(draw.top_ps), "lg": p(lg),
-            "tag": p(draw.tag),
-            "sym": peers["sym"], "peers": peers["peers"], "rank": peers["rank"],
+            "w": p(self.weight),
+            "ids": p(self.picked_ids),
+            "temps": p(sampling.temperatures),
+            "top_ps": p(sampling.top_ps),
+            "lg": p(lg),
+            "tag": p(sampling.tag),
+            "sym": peers["sym"],
+            "peers": peers["peers"],
+            "rank": peers["rank"],
             "tl": 0,
-        }  # fmt: skip
+        }
         _run_compiled(launcher, *lk.ABI.pack(args), torch.cuda.current_stream())
-        return self.verify(rows)
+        return self.verify(num_tokens)
 
 
 class MonoArgmaxVerifyHead(VerifyHead):
     """A drafted model's verify head over its ``ParallelLMHead``: the mono
     launch (``MonoLmHead``) on a decode step it serves, ATOM's Triton head
-    (``fallback``, no top-p) on any other; both pick every row's id over
-    every rank's vocab shard alike on every rank. A width's launch is built
+    (``fallback``, no top-p) on any other; both pick every token's id over
+    every rank's vocab shard alike on every rank. A step's launch is built
     on its first step and held to the mono build gate by every rank of
-    ``group`` together (``StepKernels``): a width any rank refuses takes the
-    fallback on every rank."""
+    ``group`` together (``StepKernels``): a ``num_tokens`` any rank refuses
+    takes the fallback on every rank."""
 
     samples = ids_agree = True
 
     def __init__(self, head: MonoLmHead, fallback: ArgmaxVerifyHead, group) -> None:
         self.head, self.fallback = head, fallback
         self.kernels = StepKernels(
-            lambda rows: [head.key(rows)], group, "mono LM head", COMPILED_CODE
+            lambda num_tokens: [head.key(num_tokens)],
+            group,
+            "mono LM head",
+            COMPILED_CODE,
         )
 
-    def serves(self, rows: int) -> bool:
-        """Whether an S-row step takes the launch: every rank holds its build
-        (collective on the width's first step)."""
-        return self.head.key(rows) is not None and self.kernels.prepare(rows)
+    def serves(self, num_tokens: int) -> bool:
+        """Whether a step of ``num_tokens`` tokens takes the launch: every
+        rank holds its build (collective on that step's first launch)."""
+        return self.head.key(num_tokens) is not None and self.kernels.prepare(
+            num_tokens
+        )
 
-    def draws_top_p(self, rows: int) -> bool:
-        return self.serves(rows)
+    def samples_top_p(self, num_tokens: int) -> bool:
+        return self.serves(num_tokens)
 
     def sample_token_ids(self, hidden: torch.Tensor):
         context = get_forward_context().context
         if context is None or context.is_prefill:
             return None
-        rows = hidden.shape[0]
-        if not self.serves(rows):
+        num_tokens = hidden.shape[0]
+        if not self.serves(num_tokens):
             return self.fallback.sample_token_ids(hidden)
-        launcher = self.kernels[rows][self.head.key(rows)]
+        launcher = self.kernels[num_tokens][self.head.key(num_tokens)]
         return self.head.launch(launcher, hidden.contiguous())
 
 
-def bind_verify_head(fallback: ArgmaxVerifyHead, max_rows: int) -> VerifyHead:
+def bind_verify_head(fallback: ArgmaxVerifyHead, max_num_tokens: int) -> VerifyHead:
     """``fallback``'s head (ATOM's Triton picks on a ``ParallelLMHead``) with
     the mono launch in front where every TP rank binds it, else
     ``fallback``. Collective over the TP group: every rank reaches it, and
@@ -197,23 +241,28 @@ def bind_verify_head(fallback: ArgmaxVerifyHead, max_rows: int) -> VerifyHead:
     bound = []
     # Past the measured crossover of this shard's shape the launch loses to
     # ATOM's picks (`serves.measured_max_rows`); wider steps take `fallback`.
-    rq = fallback.verifiers.rq
-    cap = measured_max_rows(tp.world_size, *lm_head.weight.shape, rq)
+    num_tokens_per_req = fallback.verifiers.num_tokens_per_req
+    cap = measured_max_rows(tp.world_size, *lm_head.weight.shape, num_tokens_per_req)
     if cap is not None:
-        if cap < rq:  # serves no step: whole requests only
+        if cap < num_tokens_per_req:  # serves no step: whole requests only
             logger.info(
-                "mono LM head not bound: cap %d rows is below one request (%d rows)",
+                "mono LM head not bound: cap %d tokens is below one request (%d tokens)",
                 cap,
-                rq,
+                num_tokens_per_req,
             )
             return fallback
-        max_rows = min(max_rows, cap)
+        max_num_tokens = min(max_num_tokens, cap)
 
     def bind() -> None:
         head = MonoLmHead.bind(
-            lm_head.weight, lm_head.bias, None, tp.world_size, max_rows,
-            fallback.verifiers, fallback.input_ids,
-        )  # fmt: skip
+            lm_head.weight,
+            lm_head.bias,
+            None,
+            tp.world_size,
+            max_num_tokens,
+            fallback.verifiers,
+            fallback.input_ids,
+        )
         if head is None:
             raise MonoUnsupported("the launch does not serve this head")
         bound.append(head)
@@ -226,7 +275,7 @@ def bind_verify_head(fallback: ArgmaxVerifyHead, max_rows: int) -> VerifyHead:
         logger.info("mono LM head not bound: %s", why)
         return fallback
     logger.info(
-        "mono LM head bound: up to %d rows a step, ATOM's picks past them",
-        head.max_rows,
+        "mono LM head bound: up to %d tokens a step, ATOM's picks past them",
+        head.max_num_tokens,
     )
     return MonoArgmaxVerifyHead(head, fallback, tp.cpu_group)

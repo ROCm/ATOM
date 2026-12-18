@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # ruff: noqa
 # fmt: off
 """The 4-rank top-p sampling of the step tail (vocab-sharded logits, one GPU a rank), and the helpers sample / markov
@@ -7,7 +8,7 @@ share. The per-column passes are runtime loops re-reading the logits (L2), not u
 once a step: cold instruction fetch of unrolled code is slow in the persistent kernel).
 Every pass: per-CTA record -> in-rank device handoff -> rank-row record (5 CTAs, fixed order) -> tagged 16-byte pushes to the
 3 peers (row scalar from CTA 0, histogram units split over the row's 5 CTAs) -> poll -> combine in rank order (identical
-bits on every rank). Noise and ids use the global vocab index rank * V + j, so every rank draws the same winner.
+bits on every rank). Noise and ids use the global vocab index rank * V + j, so every rank samples the same winner.
 
 Temperature + top-p sampling without the full logits:
 
@@ -33,6 +34,7 @@ from flydsl.compiler.ast_rewriter import ASTRewriter
 from atom.models.deepseek_v41.mono.gfx1250.kernels import device as hx
 from atom.models.deepseek_v41.mono.gfx1250.kernels import dims as D
 from atom.models.deepseek_v41.mono.gfx1250.kernels.device import _v, gptr, lptr
+from atom.mono.device.race import exp_var
 
 ROWS, CPR, NB = D.T_MAX, 5, 256
 R = 16.0
@@ -76,6 +78,18 @@ def hash32(row, idx, seed):
     h = h * c32(0x846CA68B)
     h = h ^ lshr(h, 16)
     return h
+
+
+def gumbel_noise(word):
+    """-ln(-ln U) of the word's top 24 bits, -ln U = ln(2) E with E = -log2 U the race's (`exp_var`: U = (k + 1/2) 2^-24
+    in (0, 1) exactly; an f32 U rounds to 1 at the top k, a noise of +inf that takes the argmax)."""
+    return F32(-LN2) * log2f(F32(LN2) * exp_var(word))
+
+
+def accept_uniform_from_word(word):
+    """The word's top 24 bits k as k 2^-24: exact, in [0, 1), the uniform of an acceptance test u < p (p = 0 never
+    passes, p = 1 always does)."""
+    return F32(lshr(word, 8)) * F32(2.0**-24)
 
 
 def skey(f):
@@ -226,7 +240,6 @@ def _greedy_th(greedy, th):
 
 @ASTRewriter.transform
 def sample_once(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, invT, topp, seed, recv, rank, tag0, sp=None):
-    t = hx.opaque_v(t)
     b = hx.opaque_s(b)
     row = b // CPR
     c = b % CPR
@@ -333,9 +346,7 @@ def sample_once(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, invT, topp, s
     for k in range(PT):
         z = zload(base, c0, CH, V, t, k, invT)
         j = c0 + t + k * 256
-        u = (F32(lshr(hash32(row, j + rank * V, seed), 8)) + F32(0.5)) * F32(1.0 / 16777216.0)
-        g = F32(-LN2) * log2f(F32(-LN2) * log2f(u))
-        g = _greedy_noise(greedy, g)
+        g = _greedy_noise(greedy, gumbel_noise(hash32(row, j + rank * V, seed)))
         pk = fx.Int64(skey(z + g)) * fx.Int64(1 << 32) + (fx.Int64(c32(0xFFFFFFFF) - (j + rank * V)) & fx.Int64(0xFFFFFFFF))
         best = (z >= th).select(fx.max(best, pk), best)
     latomic_max64(sm + 2048, best)
@@ -361,11 +372,12 @@ def build(V, rank, rep=1):
     def samp(lg: Int64, rec0: Int64, rec1: Int64, rec2: Int64, rec3: Int64, ids: Int64, cnt: Int64,
              recv0: Int64, recv1: Int64, recv2: Int64, recv3: Int64,
              invT: fx.Float32, topp: fx.Float32, seed: fx.Int32, tagbase: fx.Int32):
-        t = fx.thread_idx.x
+        wv = hx.wave_of(fx.thread_idx.x)
         b = fx.block_idx.x
         sm = hx.lds_base()
         recv = [recv0, recv1, recv2, recv3]
         for r in range(rep):
+            t = hx.thread_id(wv)
             sample_once(lg, rec0, rec1, rec2, rec3, ids, cnt + i64(r) * 64, t, b, sm, V, invT, topp, seed, recv, rank,
                         tagbase + r * 4)
 

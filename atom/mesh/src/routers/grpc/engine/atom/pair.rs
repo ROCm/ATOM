@@ -252,10 +252,46 @@ impl AtomPairs {
             )?;
             return Ok(Opened::after_prefill(stream));
         }
+        // D's leg in one piece: its API process prepares its structured output while P
+        // prefills (over the Session a round trip of its own, which the decode's submit
+        // would otherwise wait for after P's answer, on the way to the first token), then
+        // it waits for P's handoff and starts with it. Until then the leg states its role
+        // in the pair, which is what that preparation depends on.
+        decode_request.kv_transfer_params_json = Some(plan.decode_kv_before_handoff().to_string());
+        let (handoff, handed_off) = oneshot::channel::<String>();
+        let decode_leg = async {
+            // The preparation is D's call: its failure is D's.
+            let prepared = calls.prepare(&decode_client, decode_request).await;
+            let mut prepared = prepared
+                .map_err(decode_error)
+                .inspect_err(|e| request.failed(decode, e))?;
+            let kv = handed_off
+                .await
+                .map_err(|_| internal("the pair ended before its prefill handed off"))?;
+            let leg = prepared.request_mut();
+            leg.kv_transfer_params_json = Some(kv);
+            let streamed = leg.stream;
+            // D's request goes out, P's handoff in it: a decode prepared and never sent,
+            // its prefill having failed, is neither counted nor told to its policy.
+            request.sending(decode);
+            // D's first answer is read here: a failure up to it is D's.
+            open_stream(prepared.start(decode, &decode_client), streamed)
+                .await
+                .inspect_err(|e| request.failed(decode, e))
+        };
+        tokio::pin!(decode_leg);
         // P answers its handoff: at once when it took the early handoff asked of it,
-        // else with its Complete, when the prefill has ended.
-        let answer = start_prefill(calls, prefill, &prefill_client, prefill_request, request);
-        let (kv, prefill_end) = match answer.await.inspect_err(prefill_failed)? {
+        // else with its Complete, when the prefill has ended. Either leg failing ends
+        // the pair at once and drops, and so cancels, the other, as in the chunked pair
+        // above; where both have ended, P's answer is read first. Before the handoff
+        // D's leg can only end in an error.
+        let starting = start_prefill(calls, prefill, &prefill_client, prefill_request, request);
+        let answer = tokio::select! {
+            biased;
+            answer = starting => answer.inspect_err(prefill_failed)?,
+            Err(error) = &mut decode_leg => return Err(error),
+        };
+        let (kv, mut prefill_end) = match answer {
             PrefillAnswer::Early(kv, rest) => (kv, Some(PrefillEnd::follow(rest, prefill_load))),
             PrefillAnswer::Done(complete) => {
                 // P has completed; D's stream must not keep P loaded.
@@ -263,35 +299,20 @@ impl AtomPairs {
                 (complete.kv_transfer_params_json, None)
             }
         };
+        // A prefill that handed nothing off ends the pair now, D's leg unawaited.
         let kv =
             kv.ok_or_else(|| bad_gateway("Prefill response missing kv_transfer_params".into()))?;
         let mut kv: Value = serde_json::from_str(&kv)
             .map_err(|e| bad_gateway(format!("Prefill kv_transfer_params parse error: {e}")))?;
         adapter.enrich_decode_kv(&mut kv, &ctx).map_err(internal)?;
-        decode_request.kv_transfer_params_json = Some(kv.to_string());
-        let Some(mut prefill_end) = prefill_end else {
-            let opened = open_decode(calls, decode, &decode_client, decode_request, request);
-            return Ok(Opened::after_prefill(opened.await?));
-        };
-        // D receives while P still prefills. P failing first ends the pair with P's
-        // error, which its policy is told as a failure before its handoff is; leaving
-        // here drops `prefill_end`, which hangs up on P.
-        let opening = open_decode(calls, decode, &decode_client, decode_request, request);
-        tokio::pin!(opening);
-        let stream = loop {
-            tokio::select! {
-                opened = &mut opening => break opened?,
-                failed = prefill_end.failed() => {
-                    if let Some(error) = failed {
-                        prefill_failed(&error);
-                        return Err(error);
-                    }
-                }
-            }
-        };
+        let _ = handoff.send(kv.to_string());
+        // After an early handoff D prepares, starts and receives while P still prefills.
+        // P failing first ends the pair with P's error, which its policy is told as a
+        // failure before its handoff is.
+        let stream = while_prefilling(prefill_end.as_mut(), decode_leg, prefill_failed).await?;
         Ok(Opened {
             stream,
-            prefill_end: Some(prefill_end),
+            prefill_end,
         })
     }
 
@@ -311,6 +332,31 @@ impl AtomPairs {
             && prefill.dp_rank() == decode.dp_rank();
         if follows_decode {
             ctx.failed(decode, error);
+        }
+    }
+}
+
+/// `work` beside a prefill that answered early and still runs (`end`): P failing first
+/// ends it with P's error, which `prefill_failed` is told. `run()`, returning that
+/// error, drops the `PrefillEnd`, which hangs up on P.
+async fn while_prefilling<T>(
+    end: Option<&mut PrefillEnd>,
+    work: impl Future<Output = Result<T, EngineError>>,
+    prefill_failed: impl Fn(&EngineError),
+) -> Result<T, EngineError> {
+    let Some(end) = end else {
+        return work.await;
+    };
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            done = &mut work => return done,
+            failed = end.failed() => {
+                if let Some(error) = failed {
+                    prefill_failed(&error);
+                    return Err(error);
+                }
+            }
         }
     }
 }
@@ -524,18 +570,30 @@ async fn open_decode(
     // D's request goes out: a decode never sent, its prefill having failed, is neither
     // counted nor told to its policy.
     ctx.sending(decode);
-    let opened = match calls.start(decode, client, request).await {
+    // D's first answer is read here: a failure up to it is D's.
+    open_stream(calls.start(decode, client, request), streamed)
+        .await
+        .inspect_err(|e| ctx.failed(decode, e))
+}
+
+/// D's stream from `starting`, its call's start.
+async fn open_stream(
+    starting: impl Future<Output = Result<super::Responses, EngineError>>,
+    streamed: bool,
+) -> Result<AtomStream, EngineError> {
+    let opened = match starting.await {
         Ok(responses) => AtomStream::start(responses, streamed).await,
         Err(e) => Err(e),
     };
-    // D's first answer is read here: a failure up to it is D's.
-    opened
-        .map_err(|e| match e {
-            EngineError::Transport(s) => bad_gateway(format!("Decode server error: {s}")),
-            EngineError::DecodeIncomplete => bad_gateway("Decode stream ended unanswered".into()),
-            e => e,
-        })
-        .inspect_err(|e| ctx.failed(decode, e))
+    opened.map_err(decode_error)
+}
+
+fn decode_error(e: EngineError) -> EngineError {
+    match e {
+        EngineError::Transport(s) => bad_gateway(format!("Decode server error: {s}")),
+        EngineError::DecodeIncomplete => bad_gateway("Decode stream ended unanswered".into()),
+        e => e,
+    }
 }
 
 fn no_client(worker: &Arc<dyn Worker>) -> EngineError {

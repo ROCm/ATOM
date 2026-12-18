@@ -438,7 +438,7 @@ def _brute_force_state(ch, tokens):
 
 @pytest.mark.parametrize("seed", range(6))
 def test_step_is_the_definition(seed):
-    """`step` against the brute-force definition, over random outputs drawn
+    """`step` against the brute-force definition, over random outputs sampled
     mostly from the two patterns' ids, for K3 and for single-id openings."""
     rng = random.Random(seed)
     for ch in (
