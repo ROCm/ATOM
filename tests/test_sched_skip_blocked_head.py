@@ -310,3 +310,36 @@ def test_the_local_probe_reaches_as_far_as_admission_past_a_blocked_head(
     admitted = _scheduled_ids(sched)
     assert first.id in admitted and big.id not in admitted and len(admitted) == 17
     assert prefillable and (pending, fresh) == (20 + 16, 17)
+
+
+def test_entries_admission_cannot_take_still_spend_the_bound_past_a_walk(
+    monkeypatch,
+):
+    """Phase 2 spends the bound on every entry it pops past a walked head, a
+    parked load in flight included; the probe charges the same entries, so 16
+    of them between the walked head and the fitting requests leave the probe,
+    like admission, with nothing behind them."""
+    from atom.model_engine.scheduler import PrefillLimits
+    from atom.model_engine.sequence import SequenceStatus
+
+    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    sched = Scheduler(
+        MockConfig(num_kvcache_blocks=200, max_num_seqs=64, max_num_batched_tokens=64)
+    )
+    _producer(monkeypatch, sched, True)
+    first, big = _seq(20), _seq(50)
+    loading = [_seq(8) for _ in range(16)]
+    small = [_seq(1) for _ in range(20)]
+    monkeypatch.setattr(sched, "_requires_atomic_prefill", lambda seq: seq is big)
+    for seq in (first, big):
+        sched.add(seq)
+    for seq in loading:  # parked for a load still in flight
+        seq.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+        sched.waiting.append(seq)
+    for seq in small:
+        sched.add(seq)
+    prefillable, pending, fresh, _ = sched._probe_local_prefill_work(
+        PrefillLimits(sched.max_num_batched_tokens)
+    )
+    assert prefillable and (pending, fresh) == (20, 1)
+    assert _scheduled_ids(sched) == {first.id}
