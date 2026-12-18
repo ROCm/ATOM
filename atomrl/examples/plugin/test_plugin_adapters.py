@@ -2138,14 +2138,17 @@ def _verl_engine_function(name):
     source = (PROJECT_ROOT / "atomrl" / "plugin" / "verl" / "register.py").read_text(
         encoding="utf-8"
     )
-    function = next(
-        node
+    functions = {
+        node.name: node
         for node in ast.walk(ast.parse(source))
-        if isinstance(node, ast.FunctionDef) and node.name == name
-    )
-    function.decorator_list = []
-    namespace = {"logger": logging.getLogger("t")}
-    code = compile(ast.Module(body=[function], type_ignores=[]), "s", "exec")
+        if isinstance(node, ast.FunctionDef)
+        and node.name in (name, "_left_aligned_mask")
+    }
+    for function in functions.values():
+        function.decorator_list = []
+    namespace = {"logger": logging.getLogger("t"), "Any": object}
+    body = list(functions.values())
+    code = compile(ast.Module(body=body, type_ignores=[]), "s", "exec")
     exec(code, namespace)  # noqa: S102 -- the module imports verl at load time
     return namespace[name]
 

@@ -77,6 +77,19 @@ async def _write_safetensors(weights: Any, weight_dir: str | None) -> bool:
     return seen
 
 
+def _left_aligned_mask(lengths: Any, width: int | None = None) -> Any:
+    """``[B, width]`` mask of each row's last ``lengths[b]`` slots.
+
+    Row-major order visits the kept slots row by row, so a jagged ``values``
+    buffer maps onto ``padded[mask]`` one to one.
+    """
+    import torch
+
+    width = int(lengths.max()) if width is None else width
+    columns = torch.arange(width, device=lengths.device)
+    return columns >= (width - lengths)[:, None]
+
+
 SHARED_WEIGHT_DIR_ENV = "ATOMRL_SHARED_WEIGHT_DIR"
 _DEFAULT_STAGING_ROOT = "/dev/shm/atomrl-verl-weights"
 
@@ -211,7 +224,6 @@ class ATOMRolloutAdapter:
         reloads every replica, which must share its filesystem.
         """
         import asyncio
-        import shutil
         import tempfile
 
         import ray
@@ -241,10 +253,13 @@ class ATOMRolloutAdapter:
             raise
         self._weight_version += 1
         os.makedirs(root, exist_ok=True)
-        weight_dir = tempfile.mkdtemp(
-            prefix=f"weight_v{self._weight_version:06d}-", dir=root
-        )
-        try:
+        # The directory outlives every reload: gather waits for all of them,
+        # failed or not, before the context removes it.
+        with tempfile.TemporaryDirectory(
+            prefix=f"weight_v{self._weight_version:06d}-",
+            dir=root,
+            ignore_cleanup_errors=True,
+        ) as weight_dir:
             if not await _write_safetensors(weights, weight_dir):
                 logger.warning("ATOMRolloutAdapter.update_weights: empty weight stream")
                 return
@@ -252,15 +267,13 @@ class ATOMRolloutAdapter:
                 *[s.reload_weights_from_path.remote(weight_dir) for s in servers],
                 return_exceptions=True,
             )
-            errors = [r for r in results if isinstance(r, BaseException)]
-            if errors:
-                raise errors[0]
-            if global_steps is not None:
-                await asyncio.gather(
-                    *[s.set_global_steps.remote(global_steps) for s in servers]
-                )
-        finally:
-            shutil.rmtree(weight_dir, ignore_errors=True)
+        errors = [r for r in results if isinstance(r, BaseException)]
+        if errors:
+            raise errors[0]
+        if global_steps is not None:
+            await asyncio.gather(
+                *[s.set_global_steps.remote(global_steps) for s in servers]
+            )
 
     async def release(self) -> None:
         if self._manager is not None:
@@ -423,13 +436,11 @@ def _make_engine_classes():
             keys = data.keys()  # TensorDict rejects `in` on itself
             input_ids = data["input_ids"] if "input_ids" in keys else None
             if isinstance(input_ids, torch.Tensor) and input_ids.is_nested:
-                lengths = input_ids.offsets().diff().tolist()
-                width = max(lengths)
-                padded = input_ids.values().new_zeros(len(lengths), width)
-                mask = torch.zeros_like(padded)
-                for row, sequence in enumerate(input_ids.unbind()):
-                    padded[row, width - len(sequence) :] = sequence
-                    mask[row, width - len(sequence) :] = 1
+                tokens = input_ids.values()
+                keep = _left_aligned_mask(input_ids.offsets().diff())
+                padded = tokens.new_zeros(keep.shape)
+                padded[keep] = tokens
+                mask = keep.to(tokens.dtype)
                 plain["input_ids"] = padded
                 plain["attention_mask"] = mask
                 plain["position_ids"] = (mask.cumsum(dim=1) - 1).clamp(min=0)
@@ -501,12 +512,10 @@ def _make_engine_classes():
                         f"{len(lengths)} verl sequences"
                     )
                 padded = torch.nn.functional.pad(value, (0, 1), value=0.0)
-                width = padded.shape[1]
-                values = torch.cat(
-                    [padded[i, width - int(n) :] for i, n in enumerate(lengths)], dim=0
-                )
+                row_lengths = torch.as_tensor(lengths, device=padded.device).long()
+                values = padded[_left_aligned_mask(row_lengths, padded.shape[1])]
                 offsets = torch.zeros(len(lengths) + 1, dtype=torch.long)
-                offsets[1:] = torch.as_tensor(lengths).cpu().long().cumsum(0)
+                offsets[1:] = row_lengths.cpu().cumsum(0)
                 nested[key] = torch.nested.nested_tensor_from_jagged(
                     values, offsets.to(values.device)
                 )

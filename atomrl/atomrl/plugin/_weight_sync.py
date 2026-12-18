@@ -65,6 +65,20 @@ def _wait_for_reload() -> None:
         dist.destroy_process_group(group)
 
 
+def _reload_and_remove(version_dir: str | Path) -> None:
+    """Reload ATOM from a complete export, hold every rank, then drop the export.
+
+    Rank zero deletes the directory only after the barrier, so no rank removes
+    files ATOM may still be reading; ATOM holds the weights on the GPU by then.
+    """
+    import torch.distributed as dist
+
+    _atom_service.reload_on_rank_zero(str(version_dir))
+    _wait_for_reload()
+    if dist.get_rank() == 0:
+        shutil.rmtree(version_dir, ignore_errors=True)
+
+
 def _install_disk_update(framework: str) -> None:
     actor_module = importlib.import_module(f"{framework}.backends.megatron_utils.actor")
     actor_cls = actor_module.MegatronTrainRayActor
@@ -72,8 +86,6 @@ def _install_disk_update(framework: str) -> None:
         return
 
     def update_weights(self) -> None:
-        import torch.distributed as dist
-
         args = self.args
         if args.debug_train_only or args.debug_rollout_only:
             return
@@ -94,14 +106,11 @@ def _install_disk_update(framework: str) -> None:
             actor_module.reload_process_groups()
         with _memory_saver_scope(actor_module, args):
             self.weight_updater.update_weights()
-        version_dir = Path(args.update_weight_disk_dir) / (
-            f"weight_v{self.weight_updater.weight_version:06d}"
+        # The host never deletes a version.
+        _reload_and_remove(
+            Path(args.update_weight_disk_dir)
+            / f"weight_v{self.weight_updater.weight_version:06d}"
         )
-        _atom_service.reload_on_rank_zero(str(version_dir))
-        _wait_for_reload()
-        # The host never deletes a version; ATOM holds it on the GPU now.
-        if dist.get_rank() == 0:
-            shutil.rmtree(version_dir, ignore_errors=True)
         if args.offload_train:
             actor_module.destroy_process_groups()
 
@@ -156,10 +165,7 @@ def _install_miles_export() -> None:
         with _memory_saver_scope(actor_module, args):
             self.export_hf(rollout_id if rollout_id is not None else version, path)
         dist.barrier()
-        _atom_service.reload_on_rank_zero(path)
-        _wait_for_reload()
-        if dist.get_rank() == 0:
-            shutil.rmtree(path, ignore_errors=True)
+        _reload_and_remove(path)
         if temporary_groups:
             actor_module.destroy_process_groups()
         return WeightUpdateOutput(
