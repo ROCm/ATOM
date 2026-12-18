@@ -1628,17 +1628,21 @@ class Scheduler:
         parked = self._num_parked_remote_kv
         # A P/D prefill server's Phase 2 walks past a head it cannot admit
         # (short of HBM or of the budget, `BlockedHeadWalk`), and from then on
-        # every further head it reaches spends the lookup bypass bound (an
-        # early load in flight is not reached: `_waiting_prefills` skips it);
-        # so does this probe, or it would count what admission cannot reach.
+        # every further waiting entry it pops spends the lookup bypass bound,
+        # admittable or not, except an early load still loading; so does this
+        # probe, or it would count what admission cannot reach.
         now = time.monotonic()
         walked = False
         bypass_left = self._prefix_bypass_limit()
-        for seq in self._waiting_prefills():
-            if walked:
+        for seq in self.waiting:
+            if walked and not (
+                seq.id in self._early_load.entries and self._still_loading(seq)
+            ):
                 if bypass_left == 0:
                     break
                 bypass_left -= 1
+            if not self._is_admittable_prefill(seq):
+                continue
             tier_waiter = self._tier_waiter_resume(seq)
             offload_resume = tier_waiter is not None
             if tier_waiter is not None:
