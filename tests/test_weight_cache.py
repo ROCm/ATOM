@@ -2480,6 +2480,7 @@ def _launch_config(**settings):
             data_parallel_size=1, data_parallel_size_local=1, data_parallel_rank=0
         ),
         is_multinode_tp=False,
+        enable_dwdp=False,
     )
     vars(config).update(settings)
     return config
@@ -2500,6 +2501,12 @@ def test_a_launch_the_cache_does_not_serve_loads_from_disk(launch, monkeypatch):
         "pipeline parallelism",
         "sequence parallelism",
     ]
+
+
+def test_a_dwdp_launch_loads_from_disk():
+    """DWDP exports its expert slices to its peers over CUDA IPC; torch does
+    not export a slice mapped from a daemon's memory."""
+    assert preload.unsupported(_launch_config(enable_dwdp=True)) == ["--enable-dwdp"]
 
 
 def test_every_rank_finds_the_same_launch_unsupported():

@@ -44,6 +44,9 @@ logger = logging.getLogger("atom")
 DIFFUSION_ATTENTION_BACKEND_ENV = "ATOM_DIFFUSION_ATTN_BACKEND"
 # prometheus_client's multiprocess storage, read when it is imported.
 _METRICS_DIR_ENV = "PROMETHEUS_MULTIPROC_DIR"
+# Whether ROCr takes the driver's recommended SDMA engine for a GPU-to-GPU
+# copy, read once, as a process opens the GPU (``gpu_worker_env``).
+_SDMA_ENGINE_ENV = "HSA_ENABLE_SDMA_RECOMMENDED_ENG"
 # The size, in MiB, from which HIP copies between pageable host memory and a
 # GPU (either direction) by registering the caller's own pages rather than
 # through its staging buffer, read once, as a process opens the GPU
@@ -52,6 +55,23 @@ _PINNED_MIN_XFER_ENV = "GPU_PINNED_MIN_XFER_SIZE"
 # 4 TiB: larger than any single copy. vLLM's ROCm platform sets the same value
 # (vllm-project/vllm#56343).
 _PINNED_MIN_XFER_NEVER = str(4 * 1024 * 1024)
+# The caching allocator's settings, under every name torch reads them by.
+ALLOC_CONF_ENVS = (
+    "PYTORCH_ALLOC_CONF",
+    "PYTORCH_HIP_ALLOC_CONF",
+    "PYTORCH_CUDA_ALLOC_CONF",
+)
+
+
+def expandable_segments() -> bool:
+    """Whether the caching allocator maps expandable segments: memory no CUDA
+    IPC handle exports. Spaces around a key or value are tolerated."""
+    for name in ALLOC_CONF_ENVS:
+        for option in os.environ.get(name, "").split(","):
+            key, _, value = option.partition(":")
+            if key.strip() == "expandable_segments" and value.strip().lower() == "true":
+                return True
+    return False
 
 
 def _apply(values: Mapping[str, str | None]) -> None:
@@ -116,12 +136,22 @@ def pageable_copy_env() -> dict[str, str]:
     }
 
 
-def gpu_worker_env() -> dict[str, str]:
+def gpu_worker_env(*, dwdp: bool = False) -> dict[str, str]:
     """What a GPU worker (a model runner, a diffusion rank) starts with, for
     ``scoped_env`` around its spawn: values its interpreter reads as it
     starts -- AITER opens the GPU on import, before the worker's own setup
-    (``setup_model_runner_process``, ``setup_diffusion_worker_process``)."""
-    return pageable_copy_env()
+    (``setup_model_runner_process``, ``setup_diffusion_worker_process``):
+    ``pageable_copy_env``, and under DWDP the SDMA engine choice below.
+
+    Under DWDP (``dwdp``), ``HSA_ENABLE_SDMA_RECOMMENDED_ENG=0`` unless the
+    launcher set it: with the driver's per-pair recommended engine, a GPU
+    pulling experts from several peers can put two of the pulls on one SDMA
+    engine; ROCr's own round-robin spreads them. Only GPU-to-GPU copies are
+    affected."""
+    env = pageable_copy_env()
+    if dwdp:
+        env[_SDMA_ENGINE_ENV] = os.environ.get(_SDMA_ENGINE_ENV, "0")
+    return env
 
 
 def setup_api_server_metrics() -> None:
