@@ -24,8 +24,8 @@ from typing import Any
 
 
 def overlong_penalty(response_length: int, max_response_len: int) -> float:
-    buffer_len = int(os.environ.get("ATOMRL_PLUGIN_OVERLONG_BUFFER_LEN", 512))
-    factor = float(os.environ.get("ATOMRL_PLUGIN_OVERLONG_PENALTY", 1.0))
+    buffer_len = int(os.environ.get("ATOMRL_PLUGIN_OVERLONG_BUFFER_LEN", "512"))
+    factor = float(os.environ.get("ATOMRL_PLUGIN_OVERLONG_PENALTY", "1.0"))
     if not 0 < buffer_len <= max_response_len:
         raise ValueError(
             f"overlong buffer {buffer_len} must be in (0, {max_response_len}]"

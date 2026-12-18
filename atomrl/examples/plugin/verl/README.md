@@ -14,9 +14,11 @@ On `import verl`, verl discovers the AtomRL entry point and runs
   named `ATOMRayServer` on its workers' GPUs and answers verl's agent loop with
   `TokenOutput` (token ids, log-probs, stop reason).
 - **`atom` rollout adapter** for the workers. verl's naive checkpoint engine
-  streams weights on every rank; rank 0 writes them once as safetensors under
-  `$ATOMRL_SHARED_WEIGHT_DIR`, every ATOM server reloads, and the directory is
-  removed. Other ranks only drain the stream.
+  streams weights on every rank; rank 0 writes them once as safetensors into a
+  fresh directory under `$ATOMRL_SHARED_WEIGHT_DIR`, every ATOM server reloads,
+  and the directory is removed once every reload settles. Other ranks only
+  drain the stream. Servers off rank 0's node need `ATOMRL_SHARED_WEIGHT_DIR`
+  on shared storage.
 - vLLM rollout uses verl's native support (`rollout.name: vllm`).
 
 ## Configs

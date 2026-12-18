@@ -112,12 +112,3 @@ def custom_megatron_before_log_prob_hook(
 ) -> None:
     """Reset Lumen FP8 state before log-prob computation."""
     _megatron_hooks.reset_fp8_state(args, model)
-
-
-def custom_update_weight_post_write(
-    args: Any,
-    version_dir: str,
-    rollout_engines: list,
-) -> None:
-    """Reload ATOM after the host writes an HF checkpoint."""
-    _megatron_hooks.update_weight_post_write(args, version_dir, rollout_engines)

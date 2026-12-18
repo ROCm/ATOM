@@ -77,6 +77,26 @@ async def _write_safetensors(weights: Any, weight_dir: str | None) -> bool:
     return seen
 
 
+SHARED_WEIGHT_DIR_ENV = "ATOMRL_SHARED_WEIGHT_DIR"
+_DEFAULT_STAGING_ROOT = "/dev/shm/atomrl-verl-weights"
+
+
+def _staging_root(
+    replica_node_ids: Any, writer_node_id: str | None, default: str | None
+) -> str | None:
+    """Checkpoint staging root every replica can read from the writer's node."""
+    shared = os.environ.get(SHARED_WEIGHT_DIR_ENV)
+    if shared:
+        return shared
+    nodes = set(replica_node_ids or ())
+    if len(nodes) > 1 or (writer_node_id and nodes and writer_node_id not in nodes):
+        raise RuntimeError(
+            "ATOM replicas are not all on the checkpoint writer's node; set "
+            f"{SHARED_WEIGHT_DIR_ENV} to storage mounted at the same path on every node"
+        )
+    return default
+
+
 def _replica_servers() -> list[Any]:
     """Handles of the named servers launched by ``ATOMRolloutReplica``."""
     import ray
@@ -143,21 +163,11 @@ class ATOMRolloutAdapter:
 
         import tempfile
 
-        replica_node_ids = set(getattr(self._manager, "replica_node_ids", ()) or ())
-        driver_node_id = getattr(self._manager, "driver_node_id", None)
-        remote_replica = bool(
-            driver_node_id
-            and replica_node_ids
-            and driver_node_id not in replica_node_ids
+        staging_root = _staging_root(
+            getattr(self._manager, "replica_node_ids", ()),
+            getattr(self._manager, "driver_node_id", None),
+            default=None,
         )
-        staging_root = os.environ.get("ATOMRL_SHARED_WEIGHT_DIR")
-        if (len(replica_node_ids) > 1 or remote_replica) and not staging_root:
-            raise RuntimeError(
-                "ATOM replicas are not all on the checkpoint writer's node; "
-                "set ATOMRL_SHARED_WEIGHT_DIR "
-                "to storage mounted at the same path on every node"
-            )
-
         self._weight_version += 1
         with tempfile.TemporaryDirectory(
             prefix=f"atomrl-verl-v{self._weight_version:06d}-",
@@ -181,7 +191,9 @@ class ATOMRolloutAdapter:
         """
         import asyncio
         import shutil
+        import tempfile
 
+        import ray
         import torch.distributed as dist
 
         if wire_format != "named_tensors":
@@ -200,18 +212,32 @@ class ATOMRolloutAdapter:
                 "ATOM rollout servers not found; launch verl with "
                 "actor_rollout_ref.rollout.name=atom"
             )
+        try:
+            root = _staging_root(
+                await asyncio.gather(*[s.node_id.remote() for s in servers]),
+                ray.get_runtime_context().get_node_id(),
+                default=_DEFAULT_STAGING_ROOT,
+            )
+        except RuntimeError:
+            # The stream all-gathers every tensor; peers block until rank 0 drains it.
+            await _write_safetensors(weights, None)
+            raise
         self._weight_version += 1
-        root = os.environ.get("ATOMRL_SHARED_WEIGHT_DIR", "/dev/shm/atomrl-verl-weights")
-        weight_dir = os.path.join(root, f"weight_v{self._weight_version:06d}")
-        shutil.rmtree(weight_dir, ignore_errors=True)
-        os.makedirs(weight_dir)
+        os.makedirs(root, exist_ok=True)
+        weight_dir = tempfile.mkdtemp(
+            prefix=f"weight_v{self._weight_version:06d}-", dir=root
+        )
         try:
             if not await _write_safetensors(weights, weight_dir):
                 logger.warning("ATOMRolloutAdapter.update_weights: empty weight stream")
                 return
-            await asyncio.gather(
-                *[s.reload_weights_from_path.remote(weight_dir) for s in servers]
+            results = await asyncio.gather(
+                *[s.reload_weights_from_path.remote(weight_dir) for s in servers],
+                return_exceptions=True,
             )
+            errors = [r for r in results if isinstance(r, BaseException)]
+            if errors:
+                raise errors[0]
             if global_steps is not None:
                 await asyncio.gather(
                     *[s.set_global_steps.remote(global_steps) for s in servers]
@@ -377,7 +403,8 @@ def _make_engine_classes():
             # verl 0.10 sends no-padding batches: input_ids is a jagged
             # prompt+response tensor. AtomRL's packed varlen forward, the one
             # validated against verl, packs left-padded rows and drops the pads.
-            input_ids = data["input_ids"] if "input_ids" in data.keys() else None
+            keys = data.keys()  # TensorDict rejects `in` on itself
+            input_ids = data["input_ids"] if "input_ids" in keys else None
             if isinstance(input_ids, torch.Tensor) and input_ids.is_nested:
                 lengths = input_ids.offsets().diff().tolist()
                 width = max(lengths)
@@ -496,9 +523,7 @@ def _make_engine_classes():
                 nested = self._padded_to_nested(
                     model_output, self._sequence_lengths(verl_batch)
                 )
-                device = next(
-                    v.device for v in nested.values() if hasattr(v, "device")
-                )
+                device = next(v.device for v in nested.values() if hasattr(v, "device"))
                 loss, metrics = loss_function(
                     model_output=nested, data=verl_batch.to(device), **kwargs
                 )
@@ -517,7 +542,10 @@ def _make_engine_classes():
             from tensordict import TensorDict
             from verl.utils import tensordict_utils as tu
 
-            if not isinstance(data, TensorDict) or "loss_mask" not in data.keys():
+            if not isinstance(data, TensorDict):
+                return
+            keys = data.keys()  # TensorDict rejects `in` on itself
+            if "loss_mask" not in keys:
                 return
             loss_mask = data["loss_mask"]
             if loss_mask.is_nested:
@@ -552,7 +580,10 @@ def _make_engine_classes():
 
             zeroed = {}
             for key, value in metrics.items():
-                if isinstance(value, Metric) and value.aggregation == AggregationType.SUM:
+                if (
+                    isinstance(value, Metric)
+                    and value.aggregation == AggregationType.SUM
+                ):
                     value = Metric(
                         aggregation=value.aggregation, value=[0.0] * len(value.values)
                     )
@@ -575,7 +606,11 @@ def _make_engine_classes():
             metrics = output.get("metrics")
             if isinstance(metrics, dict):
                 for key, value in list(metrics.items()):
-                    if isinstance(value, list) and value and isinstance(value[0], Metric):
+                    if (
+                        isinstance(value, list)
+                        and value
+                        and isinstance(value[0], Metric)
+                    ):
                         merged = value[0].init_list()
                         for item in value:
                             merged.append(item)

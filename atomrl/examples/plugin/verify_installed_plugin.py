@@ -75,7 +75,6 @@ def verify_cli_framework(framework: str) -> None:
         "data_source",
         "evaluation",
     ]
-    assert callable(hooks.custom_update_weight_post_write)
     assert callable(reward_module.batched_async_rm)
     assert callable(lifecycle.setup_atom_manager)
     assert callable(lifecycle.teardown_atom_manager)

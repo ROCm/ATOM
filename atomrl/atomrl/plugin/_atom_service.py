@@ -168,6 +168,12 @@ class ServiceManager:
 
 _service_manager: ServiceManager | None = None
 _owned_service: Any = None
+_trainer_node_ids: frozenset[str] = frozenset()
+
+
+def trainer_spans_nodes() -> bool:
+    """Whether the ATOM replicas, colocated with the trainer, span several nodes."""
+    return len(_trainer_node_ids) > 1
 
 
 def service_manager() -> ServiceManager:
@@ -207,8 +213,14 @@ def local_colocation_info(rank: int) -> dict[str, Any]:
         )
         local_rank = int(os.environ.get("LOCAL_RANK", "0"))
         devices = [d for d in visible.split(",") if d]
-        gpu_ids = [devices[local_rank] if local_rank < len(devices) else str(local_rank)]
-    return {"rank": int(rank), "node_id": str(context.get_node_id()), "gpu_ids": gpu_ids}
+        gpu_ids = [
+            devices[local_rank] if local_rank < len(devices) else str(local_rank)
+        ]
+    return {
+        "rank": int(rank),
+        "node_id": str(context.get_node_id()),
+        "gpu_ids": gpu_ids,
+    }
 
 
 def start_from_trainer(
@@ -227,11 +239,12 @@ def start_from_trainer(
     import ray
     import torch.distributed as dist
 
-    global _owned_service
+    global _owned_service, _trainer_node_ids
 
     rank = dist.get_rank()
     infos: list[Any] = [None] * dist.get_world_size()
     dist.all_gather_object(infos, local_colocation_info(rank))
+    _trainer_node_ids = frozenset(info["node_id"] for info in infos)
     if rank == 0:
         service = _get_or_create_service()
         # Ray reclaims a non-detached actor, named or not, once its creator

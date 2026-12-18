@@ -52,9 +52,14 @@ only routes the result into ATOM through `reload_weights_from_path()`:
 
 | Host | Export | Reload |
 |---|---|---|
-| verl | naive checkpoint engine streams named tensors on every rank; rank 0 writes 1 GiB safetensors shards | every named ATOM server reloads the staging directory |
-| vime, slime | patched `MegatronTrainRayActor.update_weights` runs the host's HF disk export into `$ATOMRL_PLUGIN_WEIGHT_DIR/weight_vNNNNNN` | rank 0 reloads the ATOM service, all ranks barrier, rank 0 deletes the version |
-| miles | patched `update_weights` calls `export_hf` into `/dev/shm` | rank 0 reloads the ATOM service, all ranks barrier, rank 0 deletes the version |
+| verl | naive checkpoint engine streams named tensors on every rank; rank 0 writes 1 GiB safetensors shards into a fresh directory under `$ATOMRL_SHARED_WEIGHT_DIR` | every named ATOM server reloads it; the directory is removed once every reload settles |
+| vime, slime | patched `MegatronTrainRayActor.update_weights` runs the host's HF disk export into `--update-weight-disk-dir/weight_vNNNNNN` | rank 0 reloads the ATOM service, all ranks barrier, rank 0 deletes the version |
+| miles | patched `update_weights` calls `export_hf` into a fresh directory under `$ATOMRL_PLUGIN_WEIGHT_DIR` | rank 0 reloads the ATOM service, all ranks barrier, rank 0 deletes the version |
+
+When ATOM servers sit on a node other than the writer's, verl requires
+`ATOMRL_SHARED_WEIGHT_DIR` and miles requires `ATOMRL_PLUGIN_WEIGHT_DIR`, each
+set to storage mounted at the same path on every node; without it the update
+fails instead of reloading from a node-local `/dev/shm`.
 
 Delta formats (vime/miles `disk-delta`, miles `export_dir`) are rejected
 because they never produce a complete checkpoint.
@@ -198,7 +203,10 @@ must be a top-level function in its module.
 | `--custom-megatron-init-path` | `atomrl.plugin.vime.hooks.custom_megatron_init` | `(args: Namespace) -> None` |
 | `--custom-model-provider-path` | `atomrl.plugin.vime.hooks.custom_model_provider` | `(pre_process: bool, post_process: bool, vp_stage: int \| None = None) -> GPTModel` |
 | `--rollout-function-path` | `atomrl.plugin.vime.hooks.generate_rollout` | `(args, rollout_id: int, data_source, evaluation: bool = False) -> RolloutFnTrainOutput \| RolloutFnEvalOutput` |
-| `--custom-update-weight-post-write-path` | `atomrl.plugin.vime.hooks.custom_update_weight_post_write` | `(args, version_dir: str, rollout_engines: list) -> None` |
+
+Weight sync is not a hook. The plugin patches the train actor's
+`update_weights`, so `--custom-update-weight-post-write-path` remains the
+host's publish hook and ATOM reloads whether or not it is set.
 
 ### Hook sequencing
 

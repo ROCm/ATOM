@@ -17,6 +17,7 @@ import importlib
 import logging
 import os
 import shutil
+import tempfile
 from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
@@ -56,7 +57,7 @@ def _wait_for_reload() -> None:
     """
     import torch.distributed as dist
 
-    timeout = timedelta(seconds=float(os.environ.get(RELOAD_TIMEOUT_ENV, 7200)))
+    timeout = timedelta(seconds=float(os.environ.get(RELOAD_TIMEOUT_ENV, "7200")))
     group = dist.new_group(backend="gloo", timeout=timeout)
     try:
         dist.barrier(group=group)
@@ -81,19 +82,26 @@ def _install_disk_update(framework: str) -> None:
                 "ATOM rollout reloads HF checkpoints; launch with "
                 "--update-weight-transport disk --update-weight-disk-dir <dir>"
             )
+        if (
+            getattr(args, "update_weight_transfer_mode", None) == "disk-delta"
+            or getattr(args, "update_weight_mode", None) == "delta"
+        ):
+            raise RuntimeError(
+                "ATOM rollout reloads complete Hugging Face checkpoints and does not "
+                "support disk-delta weight updates; use full disk weight updates"
+            )
         if args.offload_train:
             actor_module.reload_process_groups()
         with _memory_saver_scope(actor_module, args):
             self.weight_updater.update_weights()
-        if not getattr(args, "custom_update_weight_post_write_path", None):
-            version_dir = Path(args.update_weight_disk_dir) / (
-                f"weight_v{self.weight_updater.weight_version:06d}"
-            )
-            _atom_service.reload_on_rank_zero(str(version_dir))
-            _wait_for_reload()
-            # The host never deletes a version; ATOM holds it on the GPU now.
-            if dist.get_rank() == 0:
-                shutil.rmtree(version_dir, ignore_errors=True)
+        version_dir = Path(args.update_weight_disk_dir) / (
+            f"weight_v{self.weight_updater.weight_version:06d}"
+        )
+        _atom_service.reload_on_rank_zero(str(version_dir))
+        _wait_for_reload()
+        # The host never deletes a version; ATOM holds it on the GPU now.
+        if dist.get_rank() == 0:
+            shutil.rmtree(version_dir, ignore_errors=True)
         if args.offload_train:
             actor_module.destroy_process_groups()
 
@@ -126,17 +134,25 @@ def _install_miles_export() -> None:
                 "miles engine-weights export is not supported with ATOM rollout; "
                 "drop the engine-weights save interval"
             )
+        root = os.environ.get(WEIGHT_DIR_ENV)
+        if root is None and _atom_service.trainer_spans_nodes():
+            raise RuntimeError(
+                "ATOM replicas span several nodes; set "
+                f"{WEIGHT_DIR_ENV} to storage mounted at the same path on every node"
+            )
         version = getattr(self, "_atomrl_weight_version", 0) + 1
         self._atomrl_weight_version = version
-        root = os.environ.get(WEIGHT_DIR_ENV, _DEFAULT_WEIGHT_DIR)
-        path = os.path.join(root, f"weight_v{version:06d}")
 
         temporary_groups = args.offload_train and self._asleep
         if temporary_groups:
             actor_module.reload_process_groups()
+        paths: list[str | None] = [None]
         if dist.get_rank() == 0:
-            shutil.rmtree(path, ignore_errors=True)
-        dist.barrier()
+            root = root or _DEFAULT_WEIGHT_DIR
+            os.makedirs(root, exist_ok=True)
+            paths[0] = tempfile.mkdtemp(prefix=f"weight_v{version:06d}-", dir=root)
+        dist.broadcast_object_list(paths, src=0)
+        path = paths[0]
         with _memory_saver_scope(actor_module, args):
             self.export_hf(rollout_id if rollout_id is not None else version, path)
         dist.barrier()

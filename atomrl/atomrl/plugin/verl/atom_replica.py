@@ -51,6 +51,9 @@ def _make_verl_server_cls():
             """Record the trainer step whose weights this server now holds."""
             self.global_steps = global_steps
 
+        async def node_id(self) -> str:
+            return ray.get_runtime_context().get_node_id()
+
         async def launch(self) -> bool:
             await super().launch()
             self._pump = AtomGroupPump(self.engine)
@@ -71,7 +74,9 @@ def _make_verl_server_cls():
                     1,
                     min(
                         self._response_length,
-                        self._prompt_length + self._response_length - len(actual_prompt),
+                        self._prompt_length
+                        + self._response_length
+                        - len(actual_prompt),
                     ),
                 )
             max_tokens = int(params.get("max_tokens", params.get("max_new_tokens")))
@@ -104,9 +109,9 @@ class ATOMRolloutReplica(RolloutReplica):
                 w.__ray_call__.remote(
                     lambda self: (
                         ray.get_runtime_context().get_node_id(),
-                        ray.get_runtime_context().get_accelerator_ids()[
-                            resource_name
-                        ][0],
+                        ray.get_runtime_context().get_accelerator_ids()[resource_name][
+                            0
+                        ],
                     )
                 )
                 for w in self.workers

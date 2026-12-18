@@ -48,7 +48,7 @@ def _start_atom_rollout(args: Any, framework: str) -> None:
     _atom_service.start_from_trainer(
         model_path,
         default_engine_kwargs(args, framework),
-        max_concurrency=int(os.environ.get("ATOMRL_PLUGIN_ATOM_MAX_CONCURRENCY", 64)),
+        max_concurrency=int(os.environ.get("ATOMRL_PLUGIN_ATOM_MAX_CONCURRENCY", "64")),
         base_seed=getattr(args, "seed", None),
     )
 
@@ -192,26 +192,6 @@ def reset_fp8_state(args: Any, model: Any) -> None:
     chunks = model if isinstance(model, (list, tuple)) else [model]
     for chunk in chunks:
         _fp8_manager.reset_fp8_state(chunk)
-
-
-def update_weight_post_write(
-    args: Any,
-    version_dir: str,
-    rollout_engines: list,
-) -> None:
-    """Reload a full checkpoint, rejecting delta checkpoints."""
-    if (
-        getattr(args, "update_weight_transfer_mode", None) == "disk-delta"
-        or getattr(args, "update_weight_mode", None) == "delta"
-    ):
-        raise RuntimeError(
-            "ATOM rollout reloads complete Hugging Face checkpoints and does not "
-            "support disk-delta weight updates; use full disk weight updates"
-        )
-    if getattr(args, "_atomrl_atom_manager", None) is None and _atom_service.atom_rollout_enabled():
-        _atom_service.reload_on_rank_zero(version_dir)
-        return
-    _reload_full_checkpoint(args, version_dir)
 
 
 def _reload_full_checkpoint(args: Any, checkpoint_dir: str) -> None:

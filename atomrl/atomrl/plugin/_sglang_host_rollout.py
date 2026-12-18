@@ -338,7 +338,7 @@ def generate_rollout(
     filter_path = getattr(args, "dynamic_sampling_filter_path", None)
     filter_fn = _load_function(framework, filter_path) if filter_path else None
     request_size = int(getattr(args, "over_sampling_batch_size", None) or batch_size)
-    max_rounds = int(os.environ.get("ATOMRL_PLUGIN_MAX_SAMPLING_ROUNDS", 10))
+    max_rounds = int(os.environ.get("ATOMRL_PLUGIN_MAX_SAMPLING_ROUNDS", "10"))
 
     def generate_groups(sample_groups: list[list[Any]]) -> list[list[Any]]:
         plans = []
