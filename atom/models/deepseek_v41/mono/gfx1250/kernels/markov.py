@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # ruff: noqa
 # fmt: off
 """Markov draft-block sampling with the recipe's probabilistic drafting (ATOM dspark_prob_sample.prob_markov_sample): a T > 0
@@ -29,7 +30,7 @@ from flydsl.compiler.ast_rewriter import ASTRewriter
 from atom.models.deepseek_v41.mono.gfx1250.kernels import device as hx
 from atom.models.deepseek_v41.mono.gfx1250.kernels import dims as D
 from atom.models.deepseek_v41.mono.gfx1250.kernels.device import _v, gptr
-from atom.models.deepseek_v41.mono.gfx1250.kernels.sample_common import I64MIN, c32, handoff, latomic_max64, skey, poll_unit, hash32, lshr, LN2, log2f
+from atom.models.deepseek_v41.mono.gfx1250.kernels.sample_common import I64MIN, c32, handoff, latomic_max64, skey, poll_unit, hash32, gumbel_noise
 
 SEED_D = 0x68E31DA4
 SPW = 8
@@ -60,7 +61,6 @@ def roff(k, src, req):
 
 @ASTRewriter.transform
 def markov_once(base, anchors, w1, w2s, ids_out, emb_out, best, cnt, recv, rank, tag0, t, b, sm, sp=None, qlog=None, qids=None):
-    t = hx.opaque_v(t)
     b = hx.opaque_s(b)
     w = t // 32
     l = t % 32
@@ -110,8 +110,7 @@ def markov_once(base, anchors, w1, w2s, ids_out, emb_out, best, cnt, recv, rank,
                 bp = I64MIN()
                 for i in range_constexpr(8):
                     gj = tile * 16 + (l // 16) * 8 + i + rank * VR
-                    u = (F32(lshr(hash32(rq * TB + k, gj, sd), 8)) + F32(0.5)) * F32(1.0 / 16777216.0)
-                    g = F32(-LN2) * log2f(F32(-LN2) * log2f(u))
+                    g = gumbel_noise(hash32(rq * TB + k, gj, sd))
                     bp = fx.max(bp, fx.Int64(skey(zs[i] * itd + g)) * fx.Int64(1 << 32) + (fx.Int64(c32(0xFFFFFFFF) - gj) & fx.Int64(0xFFFFFFFF)))
                 bl = gq.select(bl, bp)
         if fx.const_expr(qlog is not None):   # q's pre-temperature logits, 8 consecutive columns a lane
@@ -161,11 +160,12 @@ def build(rank, rep=1):
     @flyc.kernel(known_block_size=[256, 1, 1])
     def mk(base: Int64, anchors: Int64, w1: Int64, w2s: Int64, ids_out: Int64, emb_out: Int64, best: Int64, cnt: Int64,
            recv0: Int64, recv1: Int64, recv2: Int64, recv3: Int64, sp: Int64, qlog: Int64, tagbase: fx.Int32):
-        t = fx.thread_idx.x
+        wv = hx.wave_of(fx.thread_idx.x)
         b = fx.block_idx.x
         sm = hx.lds_base()
         recv = [recv0, recv1, recv2, recv3]
         for r in range(rep):
+            t = hx.thread_id(wv)
             markov_once(base, anchors, w1, w2s, ids_out, emb_out, best + i64(r) * (TB * NREQ * 8), cnt + i64(r) * 128,
                         recv, rank, tagbase + r * 8, t, b, sm, sp, qlog)
 
