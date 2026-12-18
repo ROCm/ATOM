@@ -380,10 +380,13 @@ def compute_rollout_correction_weights(
     rollout_is_threshold: str | float = 2.0,
     rollout_is_batch_normalize: bool = False,
     rollout_is_seq_reduction: str = "sum",
+    *,
+    collect_ess_moments: bool = False,
 ) -> tuple[Tensor, dict[str, float]]:
     """Compute truncated importance sampling weights.
 
-    Returns (is_weights [B, T], metrics).
+    Returns (is_weights [B, T], metrics). Distributed callers can request
+    additive ESS moments before local normalization instead of a local ratio.
     """
     threshold_upper, threshold_lower = _parse_rollout_is_threshold(rollout_is_threshold)
     is_weights, raw_weights = rollout_is_weights(
@@ -454,7 +457,11 @@ def compute_rollout_correction_weights(
     mean = total / mask_count
     metrics["rollout_is_mean"] = mean
     metrics["rollout_is_std"] = max(0.0, squares / mask_count - mean**2) ** 0.5
-    if squares > 0:
+    if collect_ess_moments:
+        metrics["_ess_count"] = mask_count
+        metrics["_ess_sum"] = total
+        metrics["_ess_sum_sq"] = squares
+    elif squares > 0:
         metrics["rollout_is_eff_sample_size"] = min(
             1.0, total**2 / (mask_count * squares)
         )
@@ -462,6 +469,8 @@ def compute_rollout_correction_weights(
     # Sequence-level metrics
     if is_weights.dim() > 1:
         seq_mean_w = _masked_mean(weights, response_mask, axis=-1)[valid_rows]
+        if collect_ess_moments:
+            metrics["_seq_sum_sq"] = seq_mean_w.square().sum().item()
         metrics["rollout_is_seq_mean"] = seq_mean_w.mean().item()
         metrics["rollout_is_seq_std"] = (
             seq_mean_w.std().item() if seq_mean_w.numel() > 1 else 0.0
@@ -589,6 +598,8 @@ def compute_rollout_correction_and_rejection_mask(
     rollout_rs: str | None = None,
     rollout_rs_threshold: str | float | None = None,
     rollout_is_seq_reduction: str = "sum",
+    *,
+    collect_ess_moments: bool = False,
 ) -> tuple[Tensor | None, Tensor, dict[str, float]]:
     """Unified interface: IS weights + rejection mask + off-policy metrics.
 
@@ -606,6 +617,7 @@ def compute_rollout_correction_and_rejection_mask(
             rollout_is_threshold=rollout_is_threshold,
             rollout_is_batch_normalize=rollout_is_batch_normalize,
             rollout_is_seq_reduction=rollout_is_seq_reduction,
+            collect_ess_moments=collect_ess_moments,
         )
         metrics.update(is_m)
 
@@ -625,6 +637,13 @@ def compute_rollout_correction_and_rejection_mask(
 
     op_m = compute_offpolicy_metrics(old_log_prob, rollout_log_prob, response_mask)
     metrics.update(op_m)
+    if collect_ess_moments:
+        # Population before rejection. Empty rows contribute to neither mean.
+        metrics["_tokens"] = response_mask.sum(dtype=torch.float64).item()
+        metrics["_rows"] = response_mask.bool().any(-1).sum().item()
+        metrics["_ratio_count"] = metrics[
+            "_rows" if rollout_is == "sequence" else "_tokens"
+        ]
 
     prefixed: dict[str, float] = {}
     for k, v in metrics.items():
@@ -740,6 +759,8 @@ def _clean_batch_logprobs(
 def compute_rollout_correction_and_add_to_batch(
     batch: DataProto,
     config: Any,
+    *,
+    collect_ess_moments: bool = False,
 ) -> tuple[DataProto, dict[str, float]]:
     """Compute IS weights + rejection and update batch in-place.
 
@@ -754,17 +775,41 @@ def compute_rollout_correction_and_add_to_batch(
 
     old_w, roll_w, mask_w, mask_key = _clean_batch_logprobs(batch)
 
+    shared_norm = rcfg.rollout_is_batch_normalize and batch.meta.get(
+        "balanced_data_parallel", False
+    )
     is_weights, modified_mask, metrics = compute_rollout_correction_and_rejection_mask(
         old_log_prob=old_w,
         rollout_log_prob=roll_w,
         response_mask=mask_w,
         rollout_is=r_is,
         rollout_is_threshold=r_is_th,
-        rollout_is_batch_normalize=rcfg.rollout_is_batch_normalize,
+        rollout_is_batch_normalize=rcfg.rollout_is_batch_normalize and not shared_norm,
         rollout_rs=r_rs,
         rollout_rs_threshold=r_rs_th,
         rollout_is_seq_reduction=getattr(rcfg, "rollout_is_seq_reduction", "sum"),
+        collect_ess_moments=collect_ess_moments,
     )
+
+    if shared_norm and is_weights is not None:
+        # Normalize once over the pre-rejection population. Even an empty
+        # local shard must participate, so do this outside the local fast path.
+        samples, valid = is_weights.double(), mask_w.bool()
+        if r_is == "sequence":
+            samples = _masked_mean(samples, mask_w, axis=-1)
+            valid = valid.any(-1)
+        stats = torch.stack(
+            (samples.masked_fill(~valid, 0).sum(), valid.sum().double())
+        )
+        torch.distributed.all_reduce(stats)
+        total, count = stats.tolist()
+        if count:
+            factor = total / count
+            if factor > 1e-8:
+                is_weights = is_weights / factor
+            metrics["rollout_corr/rollout_is_batch_norm_factor"] = (
+                factor if factor > 1e-8 else 1.0
+            )
 
     # The width alignment above may have narrowed the mask; splice the result
     # back rather than reshaping the batch, since the columns past the common

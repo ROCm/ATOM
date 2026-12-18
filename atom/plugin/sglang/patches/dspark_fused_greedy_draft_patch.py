@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """DeepSeek-V4.1 DSpark on the ATOM plugin, SGLang 0.5.22: a greedy draft
 (``SGLANG_DSPARK_USE_GREEDY_DRAFT=1``) folded into the draft CUDA graph runs
 ATOM's sharded fused Markov argmax instead of SGLang's Markov chain.
@@ -60,7 +62,7 @@ _SAMPLER_ATTRS = (
 # anchor is each request's first query row, the chain goes through
 # ``draft_markov_block`` and lands in ``self.out``; a greedy chain syncs each
 # step's ids over the DSpark draft TP-sync site, keeps no step logits and
-# draws no noise (it returns before advancing the noise offset).
+# samples no noise (it returns before advancing the noise offset).
 _CALL_NEEDLES = (
     "input_ids.view(bs, self.query_token_num)[:, 0]",
     "draft_markov_block(",
