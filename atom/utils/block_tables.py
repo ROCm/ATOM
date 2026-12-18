@@ -49,6 +49,8 @@ class BlockTableState:
         self.published = None
         self.page_limit = None
         self.checked = None
+        self._pending_plain_pub = None
+        self._commit_plain_cb = self._commit_plain_published
 
     def _acquire(self):
         self.buffer.acquire_write()
@@ -194,6 +196,12 @@ class BlockTableState:
         )
         return dirty, key
 
+    def _commit_plain_published(self):
+        pub = self._pending_plain_pub
+        if pub is not None:
+            self.published = pub
+            self._pending_plain_pub = None
+
     def stage(self, count, group):
         """Count a changed table into ``group``, whose owner publishes it.
 
@@ -203,8 +211,8 @@ class BlockTableState:
         dirty, key = self._dirty(count)
         group.set_count(self.buffer, count if dirty else None)
         if dirty:
-            gpu = self.buffer.gpu
-            group.after_publish(lambda: setattr(self, "published", (gpu, key)))
+            self._pending_plain_pub = (self.buffer.gpu, key)
+            group.after_publish(self._commit_plain_cb)
         return self.buffer.gpu[:count]
 
     def publish(self, count):
@@ -275,6 +283,8 @@ class TrackedBlockTableState(BlockTableState):
         self.busy_steps = 0
         self.small_stages = 0
         self.planned_group = None  # the group holding this table's pending plan
+        self._pending_tracked_pub = None
+        self._commit_tracked_cb = self._commit_tracked_published
 
     def _counting_copy_changes(self, rows, changes, columns, bulk_clear):
         """`BlockTableState._copy_changes`, counting the rows written."""
@@ -486,37 +496,47 @@ class TrackedBlockTableState(BlockTableState):
                     plan = RowPlan(rows, width * self.cpu.itemsize)
             if dirty:
                 self._sending(gpu, count, bounds)
-
-            def published():
-                self.planned_group = None
-                if self.stages != stage:
-                    # Staged or published again after this stage, which
-                    # superseded it: the rows stay unknown (`_sending`) and are
-                    # sent again.
-                    return
-                if self.revision != key[0]:
-                    if plan is not None or not dirty:
-                        # The rows and width sent were fixed at stage time (a
-                        # plan, or none found): rows changed since are
-                        # missing or cut short on the destination, which no
-                        # later step would notice.
-                        raise PublicationError(
-                            "block table prepared again between a stage that "
-                            "fixed its rows and its group's publish"
-                        )
-                    # A whole-prefix upload reads the host at publish time: the
-                    # rows stay unknown (`_sending`) and are sent again.
-                    # `prepare` already widened their destination bound.
-                    return
-                self._published_rows(gpu, count, bounds)
-                self.published = (gpu, key)
-
-            group.after_publish(published)
+            self._pending_tracked_pub = (
+                stage,
+                key,
+                plan is not None or not dirty,
+                gpu,
+                count,
+                bounds,
+            )
+            group.after_publish(self._commit_tracked_cb)
         group.set_count(self.buffer, count if dirty else None)
         if plan is not None or self.planned_group is group:
             group.set_row_plan(self.buffer, plan)
         self.planned_group = group if plan is not None else None
         return self.buffer.gpu[:count]
+
+    def _commit_tracked_published(self):
+        self.planned_group = None
+        pending = self._pending_tracked_pub
+        if pending is None:
+            return
+        stage, key, fixed_rows, gpu, count, bounds = pending
+        if self.stages != stage:
+            # Staged or published again after this stage, which superseded it:
+            # the rows stay unknown (`_sending`) and are sent again.
+            return
+        self._pending_tracked_pub = None
+        if self.revision != key[0]:
+            if fixed_rows:
+                # The rows and width sent were fixed at stage time (a plan, or
+                # none found): rows changed since are missing or cut short on
+                # the destination, which no later step would notice.
+                raise PublicationError(
+                    "block table prepared again between a stage that "
+                    "fixed its rows and its group's publish"
+                )
+            # A whole-prefix upload reads the host at publish time: the rows
+            # stay unknown (`_sending`) and are sent again. `prepare` already
+            # widened their destination bound.
+            return
+        self._published_rows(gpu, count, bounds)
+        self.published = (gpu, key)
 
 
 def block_table_state(buffer):

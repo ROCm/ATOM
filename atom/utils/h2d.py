@@ -256,7 +256,7 @@ class PublicationOwner:
             binding._writable = True
         for group in self._groups:
             group._header_busy = False
-            group._after_publish = []
+            group._after_publish.clear()
         self._state = "active"
 
     def check_sealed(self):
@@ -561,6 +561,11 @@ class PublicationGroup:
         only what its producers count, then run the `after_publish` callbacks."""
         for i in range(len(self.counts)):
             self.counts[i] = None
-        callbacks, self._after_publish = self._after_publish, []
-        for callback in callbacks:
-            callback()
+        cbs = self._after_publish
+        n = len(cbs)
+        if n:
+            try:
+                for i in range(n):
+                    cbs[i]()
+            finally:
+                del cbs[:n]
