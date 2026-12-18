@@ -1380,6 +1380,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # and once the group drains every rank still runs up to N-1 dummy rounds
     # before the next sync.
     "ATOM_DP_SYNC_INTERVAL": _dp_sync_interval_env,
+    # Backend for per-step DP metadata/state collectives (`sync_dp_metadata`,
+    # `DPEngineCoreProc._sync_dp_state`, `PrefillDelayer.should_allow_prefill`):
+    # "auto" (default) or "shm"/"hier" uses lock-free `/dev/shm` on single-node
+    # DP and 2-level hierarchical consensus (intra-node `/dev/shm` + inter-node
+    # leader TCP_NODELAY mesh) on multi-node DP, with automatic fallback to
+    # "gloo" if initialization fails; "gloo" forces PyTorch Gloo CPU collectives.
+    "ATOM_DP_SYNC_BACKEND": lambda: os.getenv("ATOM_DP_SYNC_BACKEND", "auto").lower(),
+    # Debug: every N shm DP metadata syncs also run a gloo all_gather and raise
+    # on any mismatch (0 = off).
+    "ATOM_DP_SYNC_VERIFY": lambda: int(os.getenv("ATOM_DP_SYNC_VERIFY", "0")),
     # Pure-DP LM head strategy (only active when the model TP group is size 1 and
     # the DP group is size > 1, i.e. pure DP attention on decode; every other
     # case — TP>1, DP off, prefill, ragged/draft rows — falls back to the

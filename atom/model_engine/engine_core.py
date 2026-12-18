@@ -1643,34 +1643,68 @@ class DPEngineCoreProc(EngineCore):
         dp_id = slot[0] if slot else 0
         ready_id = dp_id if (slot is not None and ready) else 0
         try:
-            state_tensor = torch.tensor(
-                [
-                    int(local_has_unfinished),
-                    int(local_shutdown),
-                    int(local_held),
-                    int(local_hidden),
-                    int(local_decoding),
-                    ready_id,
-                    -ready_id,
-                    dp_id if slot and time.time() >= slot[2]["deadline"] else 0,
-                ],
-                dtype=torch.int64,
-                device="cpu",
+            from atom.distributed.shm_dp_sync import (
+                is_real_process_group,
+                try_get_shm_dp_channel,
             )
-            torch.distributed.all_reduce(
-                state_tensor, op=torch.distributed.ReduceOp.MAX, group=self.dp_group
-            )
-            # One decode for the flags and the dp_sync command.
-            (
-                unfinished,
-                shutdown,
-                held,
-                hidden,
-                decoding,
-                head,
-                neg_head,
-                expired,
-            ) = state_tensor.tolist()
+
+            exp_val = dp_id if slot and time.time() >= slot[2]["deadline"] else 0
+            chan = None
+            if (
+                getattr(envs, "ATOM_DP_SYNC_BACKEND", "auto")
+                in ("auto", "shm", "hier")
+                and is_real_process_group(self.dp_group)
+            ):
+                chan = try_get_shm_dp_channel("engine_state", self.dp_group)
+
+            if chan is not None:
+                in_np = chan._reduce_in
+                in_np[0] = int(local_has_unfinished)
+                in_np[1] = int(local_shutdown)
+                in_np[2] = int(local_held)
+                in_np[3] = int(local_hidden)
+                in_np[4] = int(local_decoding)
+                in_np[5] = ready_id
+                in_np[6] = -ready_id
+                in_np[7] = exp_val
+                red = chan.all_reduce_max_i64(in_np, 8)
+                unfinished = int(red[0])
+                shutdown = int(red[1])
+                held = int(red[2])
+                hidden = int(red[3])
+                decoding = int(red[4])
+                head = int(red[5])
+                neg_head = int(red[6])
+                expired = int(red[7])
+            else:
+                state_tensor = torch.tensor(
+                    [
+                        int(local_has_unfinished),
+                        int(local_shutdown),
+                        int(local_held),
+                        int(local_hidden),
+                        int(local_decoding),
+                        ready_id,
+                        -ready_id,
+                        exp_val,
+                    ],
+                    dtype=torch.int64,
+                    device="cpu",
+                )
+                torch.distributed.all_reduce(
+                    state_tensor, op=torch.distributed.ReduceOp.MAX, group=self.dp_group
+                )
+                # One decode for the flags and the dp_sync command.
+                (
+                    unfinished,
+                    shutdown,
+                    held,
+                    hidden,
+                    decoding,
+                    head,
+                    neg_head,
+                    expired,
+                ) = state_tensor.tolist()
             self._dp_group_hidden_work = hidden == 1
             self.dp_group_decoding = decoding == 1
             due = False
