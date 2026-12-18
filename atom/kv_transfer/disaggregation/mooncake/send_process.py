@@ -49,6 +49,7 @@ STATE_KEYS = (
     "_per_block_bytes_list", "_block_region_roles", "_block_head_major_runs",
     "_block_unit_specs", "_block_region_consumer_indices", "_fp4_index_layout",
     "_kv_staging_reserve", "_num_send_workers", "_cuda_device", "_transfers_state",
+    "_unpulled_source_timeout_s",
     "_has_slot_regions", "_slot_region_consumer_indices", "_slot_region_tp_segments",
     "_slot_region_tp_replicated",
 )  # fmt: skip
@@ -453,11 +454,11 @@ def _connector_class():
                             plan,
                         )
 
-        def _execute_transfer(self, request_data: dict) -> None:
+        def _execute_transfer(self, request_data: dict) -> bool | None:
             transfer = self._transfer
             transfer.deadline = request_data.get("_deadline")
             try:
-                super()._execute_transfer(request_data)
+                return super()._execute_transfer(request_data)
             finally:
                 vars(transfer).clear()
 

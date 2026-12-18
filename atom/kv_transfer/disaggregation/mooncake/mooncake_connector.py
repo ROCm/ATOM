@@ -11,6 +11,7 @@ KV cache data from producer (prefill) to consumer (decode) nodes.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import heapq
 import logging
@@ -164,6 +165,22 @@ KV_CACHE_READY_EVENT_TTL_S = 600.0
 # Requests whose ready event aged out are remembered up to this many, oldest
 # dropped first, so a late transfer still finds that its prefill is complete.
 KV_CACHE_READY_EXPIRED_MAX = 1 << 16
+# A finished prefill's source that no consumer asked for this long is given
+# back (`unpulled_source_timeout_s` in the producer's kv_transfer_config; 0
+# keeps it until a consumer comes). The chunked path's counterpart is
+# `chunked_admission_timeout_s`: how long P waits for D's write request there.
+PD_UNPULLED_SOURCE_TIMEOUT_S = 300.0
+# A source given back without a completed send is remembered this long, and up
+# to this many of them (oldest dropped first), so a write request that still
+# comes for one is refused at once. Forgotten, that request fails as well, after
+# waiting PREFILL_LOOKUP_TIMEOUT in a send worker for a save that is gone. Not
+# for longer: a legacy transfer id is the producer's sequence id, which a
+# front-end worker, a gRPC Session window or the API process of a server with
+# --grpc-port issues again after 2^24 newer requests, and the request that
+# gets it is to be served. The time is the router's default request timeout,
+# past which the router has given the request up.
+PD_RETIRED_SOURCE_TTL_S = 1800.0
+PD_RETIRED_SOURCES_MAX = 1 << 16
 # How often the consumer's write-request thread polls the compute-stream events
 # its queued write requests wait for (`_wait_write_fences`).
 WRITE_FENCE_POLL_S = 0.0002
@@ -227,6 +244,25 @@ def _mc_transfer_timeout_s() -> float:
         return 30.0
     match = re.match(r"\s*[+-]?\d+", raw)
     return float(max(5, int(match.group()) if match else 0))
+
+
+def unpulled_source_timeout_s(kv_transfer_config) -> float:
+    """A producer's validated ``unpulled_source_timeout_s``: the seconds a
+    finished prefill's source waits for a consumer, 0 for as long as it takes."""
+    value = kv_transfer_config.get(
+        "unpulled_source_timeout_s", PD_UNPULLED_SOURCE_TIMEOUT_S
+    )
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
+        raise ValueError(
+            "P/D producer unpulled_source_timeout_s must be a finite number of "
+            f"seconds, 0 or more, got {value!r}"
+        )
+    return float(value)
 
 
 def _write_window_s() -> float:
@@ -1346,6 +1382,25 @@ class _RdmaBatch:
         return True
 
 
+class _SourceLife:
+    """A producer rank's saved prefills between their save and a completed send
+    (TP-TP legacy sends; read and written under ``_completed_prefills_lock``)."""
+
+    def __init__(self) -> None:
+        # When each saved prefill with no write request of its own was cached,
+        # or last written from (time.monotonic()).
+        self.unpulled_since: dict[ReqId, float] = {}
+        # Write requests received and not yet ended, per transfer: a source
+        # with one is never given back.
+        self.writers: dict[TransferId, int] = {}
+        # Transfers one of whose writes failed while others still ran.
+        self.failed: set[TransferId] = set()
+        # When each source given back without a completed send was, oldest
+        # first: a write request for one is refused, until it is forgotten
+        # (`_forget_old_retired_sources`) or its id is saved again.
+        self.retired: dict[TransferId, float] = {}
+
+
 class _SendTransfer(threading.local):
     """Per send-worker thread: whether its current transfer posted an RDMA
     write. The class default (True: it may have) is what a read outside a
@@ -1368,6 +1423,11 @@ class MooncakeConnector(KVConnectorBase):
     # ``__init__`` aborted before the matched-rail block; both must fall back to
     # the single shared ``transfer_engine`` instead of raising AttributeError.
     _rail_pool: RailEnginePool | None = None
+    # Likewise for the producer's unpulled-source timeout (`__init__` reads the
+    # configured one; the send process copies it) and for what it runs on:
+    # an instance built without `_init_transfer_state` gives no source back.
+    _unpulled_source_timeout_s: float = PD_UNPULLED_SOURCE_TIMEOUT_S
+    _source_life: _SourceLife | None = None
 
     def __init__(self, config: Config) -> None:
         self.tp_rank = get_tp_group().rank_in_group
@@ -1503,6 +1563,9 @@ class MooncakeConnector(KVConnectorBase):
         )
         if self.is_producer:
             self._send_executor = self._make_send_executor()
+            self._unpulled_source_timeout_s = unpulled_source_timeout_s(
+                kv_transfer_config
+            )
         else:
             # Consumer: write requests queue here and one daemon worker posts
             # them, in issue order, once the GPU work queued ahead of each
@@ -1607,6 +1670,9 @@ class MooncakeConnector(KVConnectorBase):
         self._admission_results: set[ConnectorCompletion] = set()
         self._transfer_refcount: dict[ReqId, int] = {}
         self._transfer_refcount_lock = threading.Lock()
+        # Saved prefills between their save and a completed send
+        # (`_retire_unpulled_sources`).
+        self._source_life = _SourceLife()
 
         # --- Consumer: pending receive tracking ---
         self._pending_recv: set[ReqId] = set()
@@ -2279,7 +2345,190 @@ class MooncakeConnector(KVConnectorBase):
         """Keep saved prefills' blocks for the write listener to look up."""
         with self._completed_prefills_cv:
             self._completed_prefills.update(entries)
+            life = self._source_life
+            if life is not None:
+                now = time.monotonic()
+                for transfer_id in entries:
+                    # A save under the id of a source given back is a later
+                    # request's: sequence ids come round again.
+                    life.retired.pop(transfer_id, None)
+                    # A write request already waiting for it stops the clock.
+                    if transfer_id not in life.writers:
+                        life.unpulled_since[transfer_id] = now
             self._completed_prefills_cv.notify_all()
+
+    # -----------------------------------------------------------------
+    # Producer: a saved prefill no send completes for
+    # -----------------------------------------------------------------
+    #
+    # The scheduler frees a finished request's source once this rank reports
+    # the transfer in `done_sending`, which a legacy (non-chunked) TP-TP send
+    # did only after every consumer's write succeeded. A decode leg that is
+    # gone -- cancelled before decode asked, or failed by a write -- sent no
+    # such report, and the request kept its pages and state slot for good.
+    # Such a source is given back here instead: once no write request for it
+    # is queued or running, either at once (a write failed: decode aborts that
+    # request) or after `unpulled_source_timeout_s` with no consumer at all.
+    # A write request that still comes for it is refused before any read, for
+    # as long as the source is remembered (`PD_RETIRED_SOURCE_TTL_S`); after
+    # that it finds no saved prefill and fails in its transfer, which reads no
+    # page either. A save under the id of a source given back is a later
+    # request's (sequence ids come round again) and ends the refusal, so that
+    # request is served.
+    #
+    # One case stays as it was. A write request is matched to a saved prefill
+    # by its transfer id alone, so one of an id's earlier owner that reaches a
+    # later request's save under that id (it arrives after the save, or up to
+    # PREFILL_LOOKUP_TIMEOUT before it) is taken for the later request's. Where
+    # the block counts agree it is written that request's pages, as before.
+    # Where they differ it fails the count check, as before, and that failed
+    # write now gives the later request's source back: that request's own write
+    # request is refused if it comes afterwards. It takes a decode leg that
+    # still asks once its id was issued again: after 2^24 newer requests on its
+    # id window, or after a restart of the prefill process, whose ids start
+    # again.
+
+    def _submit_legacy_write(self, request_data: dict) -> None:
+        """Queue a legacy write request on the send pool, or refuse one whose
+        source was given back."""
+        life = self._source_life
+        if life is None:
+            self._send_executor.submit(self._execute_transfer, request_data)
+            return
+        # A PP stage keeps no saved prefill, so nothing of its is given back
+        # (stage 0 frees on the consumer's releases, `_record_release`).
+        transfer_id = request_data.get("transfer_id", request_data["request_id"])
+        try:
+            hash(transfer_id)
+        except TypeError:
+            # An id no saved prefill can have: the request fails in its
+            # transfer, as it did before, and not in this listener, which
+            # every transfer needs.
+            self._send_executor.submit(self._execute_transfer, request_data)
+            return
+        with self._completed_prefills_lock:
+            self._forget_old_retired_sources(time.monotonic())
+            refused = transfer_id in life.retired
+            if not refused:
+                life.writers[transfer_id] = life.writers.get(transfer_id, 0) + 1
+                life.unpulled_since.pop(transfer_id, None)
+        if refused:
+            logger.error(
+                "[PRODUCER] write request for req %s refused: the source of "
+                "transfer_id=%s was given back",
+                request_data["request_id"],
+                transfer_id,
+            )
+            # It started no write, so D need not hold its pages.
+            self._send_executor.submit(
+                self._notify_transfer_result,
+                request_data,
+                success=False,
+                started_writes=False,
+            )
+            return
+        try:
+            future = self._send_executor.submit(self._execute_transfer, request_data)
+        except BaseException:
+            # Not queued (the pool is shut down): only the count is undone.
+            with self._completed_prefills_lock:
+                left = life.writers.pop(transfer_id, 1) - 1
+                if left > 0:
+                    life.writers[transfer_id] = left
+            raise
+        future.add_done_callback(
+            functools.partial(self._legacy_write_ended, transfer_id)
+        )
+
+    def _legacy_write_ended(self, transfer_id: TransferId, future) -> None:
+        """A write request of ``transfer_id`` left the send pool."""
+        wrote = (
+            not future.cancelled()
+            and future.exception() is None
+            and future.result() is True
+        )
+        life = self._source_life
+        with self._completed_prefills_lock:
+            left = life.writers.pop(transfer_id, 1) - 1
+            if not wrote:
+                life.failed.add(transfer_id)
+            if left > 0:
+                life.writers[transfer_id] = left
+                return
+            failed = transfer_id in life.failed
+            life.failed.discard(transfer_id)
+            if transfer_id not in self._completed_prefills:
+                return  # Every consumer was served, or nothing was saved.
+            if not failed:
+                # More consumers of this rank are still to ask.
+                life.unpulled_since[transfer_id] = time.monotonic()
+                return
+            self._retire_source(transfer_id)
+        self._report_retired_sources([transfer_id], "a write of it failed")
+
+    def _retire_unpulled_sources(self) -> None:
+        """Give back the saved prefills no consumer asked for in time."""
+        life = self._source_life
+        timeout = self._unpulled_source_timeout_s
+        if life is None or timeout <= 0:
+            return
+        now = time.monotonic()
+        with self._completed_prefills_lock:
+            expired = [
+                transfer_id
+                for transfer_id, since in life.unpulled_since.items()
+                if now - since >= timeout and transfer_id not in life.writers
+            ]
+            for transfer_id in expired:
+                self._retire_source(transfer_id)
+        self._report_retired_sources(
+            expired, f"no consumer asked for it within {timeout:.0f}s"
+        )
+
+    def _retire_source(self, transfer_id: TransferId) -> None:
+        """Refuse later write requests for ``transfer_id``; caller holds
+        ``_completed_prefills_lock`` and saw no write request of it in flight."""
+        life = self._source_life
+        life.unpulled_since.pop(transfer_id, None)
+        now = time.monotonic()
+        life.retired.pop(transfer_id, None)  # Re-inserted as the newest.
+        life.retired[transfer_id] = now
+        self._forget_old_retired_sources(now)
+
+    def _forget_old_retired_sources(self, now: float) -> None:
+        """Drop the sources given back ``PD_RETIRED_SOURCE_TTL_S`` ago or
+        earlier, and the oldest beyond ``PD_RETIRED_SOURCES_MAX``; caller holds
+        ``_completed_prefills_lock``."""
+        retired = self._source_life.retired
+        while retired:
+            oldest = next(iter(retired))
+            if (
+                len(retired) <= PD_RETIRED_SOURCES_MAX
+                and now - retired[oldest] < PD_RETIRED_SOURCE_TTL_S
+            ):
+                break
+            del retired[oldest]
+
+    def _report_retired_sources(self, transfer_ids: list, why: str) -> None:
+        """Tell the scheduler these sources are free, as a completed send does."""
+        if not transfer_ids:
+            return
+        with self._transfer_refcount_lock:
+            for transfer_id in transfer_ids:
+                self._transfer_refcount.pop(transfer_id, None)
+        with self._completion_lock:
+            for transfer_id in transfer_ids:
+                self._mark_done_sending(transfer_id)
+        for transfer_id in transfer_ids:
+            self._drop_completed_prefill(transfer_id)
+        logger.warning(
+            "[PRODUCER] gave back the source of %d finished prefill(s) without a "
+            "completed send (%s): %s%s",
+            len(transfer_ids),
+            why,
+            transfer_ids[:16],
+            "" if len(transfer_ids) <= 16 else " ...",
+        )
 
     def start_load_kv(self, metadata: ConnectorMetadata) -> None:
         """Initiate KV transfers for pending requests.
@@ -2884,6 +3133,7 @@ class MooncakeConnector(KVConnectorBase):
             # Also when prefill goes idle and records no new batch.
             with self._completed_prefills_lock:
                 self._drop_stale_kv_ready_events(time.monotonic())
+            self._retire_unpulled_sources()
         self._dispatch_ready_chunked_requests()
         with self._completed_prefills_lock:
             source_completions = self._admission_results
@@ -2982,6 +3232,8 @@ class MooncakeConnector(KVConnectorBase):
                     # Expire queued lookups without depending on scheduler polling
                     # or another incoming message to wake this listener.
                     self._dispatch_ready_chunked_requests()
+                    # Likewise the saved prefills no consumer comes for.
+                    self._retire_unpulled_sources()
                     if not sock.poll(timeout=1000):
                         continue
                     parts = sock.recv_multipart()
@@ -3031,9 +3283,7 @@ class MooncakeConnector(KVConnectorBase):
                                 )
                             self._dispatch_ready_chunked_requests()
                         else:
-                            self._send_executor.submit(
-                                self._execute_transfer, request_data
-                            )
+                            self._submit_legacy_write(request_data)
 
                     elif msg_type == MSG_LANDING_CREDIT:
                         try:
@@ -3118,8 +3368,9 @@ class MooncakeConnector(KVConnectorBase):
     # Producer: execute RDMA write
     # -----------------------------------------------------------------
 
-    def _execute_transfer(self, request_data: dict) -> None:
-        """Compute offsets and perform RDMA write for a single request."""
+    def _execute_transfer(self, request_data: dict) -> bool | None:
+        """Compute offsets and perform RDMA write for a single request; True
+        once the consumer was told its write is done."""
         self._send_transfer.posted = False
         try:
             req_id = request_data["request_id"]
@@ -3337,6 +3588,7 @@ class MooncakeConnector(KVConnectorBase):
                         consumers_per_rank,
                         transfer_id,
                     )
+            return True
         except Exception:
             logger.exception(
                 "[PRODUCER] transfer FAILED for req %s (transfer_id=%s); "
