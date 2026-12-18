@@ -225,20 +225,81 @@ def test_a_sequence_gap_resyncs_from_a_snapshot():
 # --- held -------------------------------------------------------------------------
 
 
-def test_blocks_without_draft_rows_are_not_held_nor_what_is_above():
-    hub = Hub(["p0"], FakeStore())
+def _counted(scheduler):
+    return {d for d, held in scheduler._coord_held.items() if held.counted}
+
+
+def test_without_draft_rows_a_chunk_is_not_held_but_is_written_back():
+    """Chunk 1 (and so what is above it) lacks draft rows: it never counts
+    toward a delete, but all of the request's chunks still go back to the
+    Store when they turn cold -- the suffix it computed has a write path."""
+    store = FakeStore()
+    hub = Hub(["p0"], store)
+    from atom.spec_decode.draft_window_geometry import DraftReadWindow
+
     p0, m0 = _member(hub, "p0")
-    p0._draft_window = object()
+    p0._draft_window = DraftReadWindow(window=8, read_page=4)
     seq = _computed(m0, list(range(32)))
     m0.kv.block(seq.block_table[3]).draft_rows_missing = True  # chunk 1
     p0.update_state_after_alloc(seq)
     seq.num_cached_tokens = 32
     p0.request_finished(seq)
     m0.deallocate(seq)
-    assert set(p0._coord_held) == set(_digests(seq, 0, 1))
+    assert set(p0._coord_held) == set(_digests(seq, 0, 4))
+    assert _counted(p0) == set(_digests(seq, 0, 1))
+    p0.build_connector_meta()
+    hub.step()
+    for digest in _digests(seq, 1, 4):
+        chunk = hub.core.chunks[digest]
+        assert chunk.holders == set() and chunk.tracked == {"p0"}
+    p0._incr_tail = 1.0
+    p0.build_connector_meta()  # all four cold, pinned
+    hub.step()
+    meta = p0.build_connector_meta()
+    [save] = _saves(meta)
+    assert save.save_spec.skip_leading_tokens == 0
+    _complete(p0, m0, meta)
+    p0.build_connector_meta()
+    hub.step()
+    for digest in _digests(seq, 0, 4):
+        assert hub.core.chunks[digest].store == coord_mod.STORED
+    assert p0._coord_pins == {}
 
 
-def test_an_evicted_chunk_takes_its_descendants():
+def test_a_duplicate_block_of_a_shared_prefix_is_held_and_written():
+    """Two requests computed the same prefix at once: the index keeps the
+    first one's blocks; the second still holds (and writes back) it all."""
+    from atom.model_engine.sequence import Sequence
+    from atom.sampling_params import SamplingParams
+
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0")
+    tokens = list(range(32))
+    first = Sequence(list(tokens), BLOCK, sampling_params=SamplingParams())
+    second = Sequence(list(tokens), BLOCK, sampling_params=SamplingParams())
+    for seq in (first, second):
+        assert m0.allocate(seq, m0.can_allocate(seq))
+    for seq in (first, second):
+        m0.hash_blocks(seq, len(tokens), start_tokens=0)
+    canonical = m0.kv.lookup(m0.kv.block(second.block_table[0]).hash)
+    # One of them holds duplicates the index does not point at.
+    duplicate, other = (
+        (first, second) if canonical == second.block_table[0] else (second, first)
+    )
+    assert duplicate.block_table[0] != canonical
+    p0.update_state_after_alloc(duplicate)
+    duplicate.num_cached_tokens = 32
+    p0.request_finished(duplicate)
+    m0.deallocate(duplicate)
+    assert _counted(p0) == set(_digests(duplicate, 0, 4))
+    p0._incr_tail = 1.0
+    other.num_cached_tokens = 32
+    m0.deallocate(other)
+    p0.build_connector_meta()
+    assert set(p0._coord_pins) == set(_digests(duplicate, 0, 4))
+
+
+def test_an_evicted_chunk_stops_holding_its_descendants_not_their_write_back():
     hub = Hub(["p0"], FakeStore())
     p0, m0 = _member(hub, "p0")
     seq = _computed(m0, list(range(32)))
@@ -248,10 +309,50 @@ def test_an_evicted_chunk_takes_its_descendants():
     p0.request_finished(seq)
     m0.deallocate(seq)
     assert len(p0._coord_held) == 4
+    p0._coord_events.clear()
     m0.kv.allocate(table[2])  # chunk 1's first block is overwritten
-    assert set(p0._coord_held) == set(_digests(seq, 0, 1))
-    evicted = [e[1] for e in p0._coord_events if e[0] == "evict"]
-    assert sorted(evicted) == sorted(_digests(seq, 1, 4))
+    assert set(p0._coord_held) == set(_digests(seq, 0, 1) + _digests(seq, 2, 4))
+    assert _counted(p0) == set(_digests(seq, 0, 1))
+    assert [e for e in p0._coord_events if e[0] == "evict"] == [
+        ("evict", _digests(seq, 1, 2)[0])
+    ]
+    tracked = [e[1] for e in p0._coord_events if e[0] == "track"]
+    assert sorted(tracked) == sorted(_digests(seq, 2, 4))
+    hub.step()
+    p0.build_connector_meta()
+    hub.step()
+    assert hub.core.chunks[_digests(seq, 2, 3)[0]].holders == set()
+
+
+def test_an_eviction_leaves_a_pinned_descendant_writing():
+    """A parent evicted while a descendant's granted write runs: the pin and
+    the write stay; the write is confirmed and only then the pin is freed."""
+    store = FakeStore()
+    hub = Hub(["p0"], store)
+    p0, m0 = _member(hub, "p0")
+    seq = _computed(m0, list(range(32)))
+    table = list(seq.block_table)
+    p0.update_state_after_alloc(seq)
+    seq.num_cached_tokens = 32
+    p0.request_finished(seq)
+    m0.deallocate(seq)
+    [top] = _digests(seq, 3, 4)
+    p0._incr_tail = 0.1  # one block: the coldest, chunk 3's last
+    p0.build_connector_meta()
+    assert set(p0._coord_pins) == {top}
+    p0._incr_tail = 0.0
+    hub.step()
+    meta = p0.build_connector_meta()
+    assert len(_saves(meta)) == 1
+    assert top in p0._coord_writing
+    m0.kv.allocate(table[2])  # chunk 1 evicted under the write
+    assert top in p0._coord_pins and top in p0._coord_writing
+    _complete(p0, m0, meta)
+    assert p0._coord_pins == {}
+    p0.build_connector_meta()
+    hub.step()
+    assert hub.core.chunks[top].store == coord_mod.STORED
+    assert hub.core.stats["writes_confirmed"] == 1
 
 
 # --- write-back before loss -----------------------------------------------------------
@@ -377,17 +478,203 @@ def test_a_reader_excludes_the_delete_of_what_it_reads():
 # --- no waiting, fallback, optional ----------------------------------------------------
 
 
+def _age(scheduler, seconds):
+    scheduler._coord_heard_at -= seconds
+    asked = getattr(scheduler, "_coord_asked", {})
+    for digest in asked:
+        asked[digest] -= seconds
+
+
 def test_a_missing_grant_never_blocks_and_falls_back_to_writing(monkeypatch):
     hub = Hub(["p0"], FakeStore())
     p0, m0 = _member(hub, "p0", tail=1.0)
     _finish(p0, m0, list(range(16)))
     p0.build_connector_meta()  # pinned; the coordinator is not stepped
     assert _saves(p0.build_connector_meta()) == []
-    p0._coord_heard_at -= 1000  # silent for long
+    _age(p0, 1000)  # silent for long
     meta = p0.build_connector_meta()
     assert len(_saves(meta)) == 1
     _complete(p0, m0, meta)
     assert p0._coord_pins == {}
+
+
+def test_a_need_snap_alone_does_not_count_as_heard():
+    """A coordinator that only ever asks for snapshots (restarting, or never
+    taking them) never grants: the fallback still writes the pinned chunk."""
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", tail=1.0)
+    _finish(p0, m0, list(range(16)))
+    p0.build_connector_meta()  # pinned
+    _age(p0, 1000)
+    hub.outbox["p0"].append({"t": "need_snap", "gen": hub.core.generation})
+    meta = p0.build_connector_meta()
+    assert len(_saves(meta)) == 1
+
+
+def test_a_restarted_coordinator_resyncs_its_members():
+    """A new coordinator knows no incarnation: it asks for HELLO, the member
+    introduces itself, and its snapshot is taken -- no snapshot loop."""
+    store = FakeStore()
+    hub = Hub(["p0"], store)
+    p0, m0 = _member(hub, "p0")
+    seq = _finish(p0, m0, list(range(16)))
+    _cycle(hub, (p0, m0))
+    assert hub.core.members["p0"].synced
+    hub.core = CoordinatorCore(["p0"], now=hub.now, generation="restart", fence_s=0)
+    hub.inbox.clear()
+    _finish(p0, m0, list(range(24)))  # an event the new one cannot place
+    _cycle(hub, (p0, m0), rounds=6)
+    assert hub.core.members["p0"].synced
+    assert hub.core.members["p0"].held >= set(_digests(seq, 0, 2))
+    assert p0.coordinator_stats["snapshots"] <= 3
+
+
+def test_a_dropped_hello_is_sent_again():
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0")
+    hub.core.members["p0"].incarnation = None  # as if its HELLO was lost
+    hub.core.members["p0"].synced = False
+    _finish(p0, m0, list(range(16)))
+    _cycle(hub, (p0, m0), rounds=5)
+    assert hub.core.members["p0"].synced
+
+
+# --- one member per server; pins; transport -----------------------------------------
+
+
+def test_only_the_pp_head_stage_joins_the_coordinator(monkeypatch):
+    from types import SimpleNamespace
+
+    from test_mooncake_store_offload import _config
+
+    from atom.kv_transfer.offload.mooncake_store.scheduler import (
+        MooncakeStoreOffloadScheduler,
+    )
+
+    clients = []
+
+    class Client:
+        lost = False
+
+        def __init__(self, endpoint, member):
+            clients.append(member)
+
+        def send(self, message):
+            return True
+
+        def poll(self):
+            return []
+
+    monkeypatch.setattr(coord_mod, "CoordinatorClient", Client)
+    monkeypatch.setenv("ATOM_STORE_COORDINATOR", "tcp://127.0.0.1:1")
+    monkeypatch.setenv("ATOM_STORE_COORDINATOR_MEMBER", "p0")
+    stages = []
+    for rank in (0, 1):
+        parallel = SimpleNamespace(pipeline_parallel_rank=rank, data_parallel_size=1)
+        stages.append(
+            MooncakeStoreOffloadScheduler(_config(pp=2, parallel_config=parallel))
+        )
+    assert [s._coord for s in stages] == [True, False]
+    assert clients == ["p0"]  # one connection per member
+
+
+def test_a_chunk_known_stored_goes_cold_unpinned():
+    """p1 adds a chunk the coordinator knows is in the Store: going cold, it
+    is reported but not pinned."""
+    store = FakeStore()
+    hub = Hub(["p0", "p1"], store)
+    p0, m0 = _member(hub, "p0", tail=1.0)
+    p1, m1 = _member(hub, "p1")
+    tokens = list(range(16))
+    seq = _finish(p0, m0, tokens)
+    p0.build_connector_meta()
+    hub.step()
+    meta = p0.build_connector_meta()
+    _complete(p0, m0, meta)
+    p0.build_connector_meta()
+    hub.step()
+    assert hub.core.chunks[_digests(seq, 0, 1)[0]].store == coord_mod.STORED
+    _finish(p1, m1, tokens)
+    p1.build_connector_meta()
+    hub.step()  # STORED notice
+    p1._incr_tail = 1.0
+    p1.build_connector_meta()
+    assert p1._coord_pins == {} and m1.kv.num_used == 0
+    assert p1._coord_cold == set(_digests(seq, 0, 2))
+
+
+def test_at_the_cap_the_coldest_chunks_are_pinned_first():
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0")
+    hot = _computed(m0, list(range(16)))
+    cold = _computed(m0, list(range(100, 116)))  # higher block ids
+    for seq in (hot, cold):
+        p0.update_state_after_alloc(seq)
+        seq.num_cached_tokens = 16
+        p0.request_finished(seq)
+    m0.deallocate(cold)  # freed first: coldest
+    m0.deallocate(hot)
+    p0._incr_pin_cap = lambda: 2  # one chunk
+    p0._incr_tail = 1.0
+    p0.build_connector_meta()
+    # The coldest free block is `cold`'s last one: its last chunk.
+    assert set(p0._coord_pins) == set(_digests(cold, 1, 2))
+
+
+def test_a_skip_frees_the_pin_to_the_cold_end():
+    store = FakeStore()
+    hub = Hub(["p0"], store)
+    p0, m0 = _member(hub, "p0", tail=1.0)
+    seq = _finish(p0, m0, list(range(16)))
+    store.present.update(_digests(seq, 0, 2))
+    p0.build_connector_meta()  # cold: pinned
+    pinned = {b for blocks in p0._coord_pins.values() for b in blocks}
+    other = _computed(m0, list(range(200, 208)))
+    m0.deallocate(other)  # freed after the pin: hotter
+    hub.step()  # SKIP: the Store holds it
+    p0.build_connector_meta()
+    assert p0._coord_pins == {}
+    assert set(list(m0.kv._cached)[: len(pinned)]) == pinned
+
+
+def test_the_transport_never_unpickles(tmp_path):
+    """A pickle on the socket is dropped, never loaded."""
+    import pickle
+    import threading
+    import time
+
+    import zmq
+
+    marker = tmp_path / "ran"
+
+    class Payload:
+        def __reduce__(self):
+            return (marker.write_text, ("x",))
+
+    core = CoordinatorCore(["p0"], now=time.monotonic(), fence_s=0.0)
+    server = coord_mod.CoordinatorServer("tcp://127.0.0.1:*", core, FakeStore())
+    endpoint = server._socket.getsockopt_string(server._zmq.LAST_ENDPOINT)
+    thread = threading.Thread(target=server.run, kwargs={"poll_ms": 5}, daemon=True)
+    thread.start()
+    raw = zmq.Context.instance().socket(zmq.DEALER)
+    raw.setsockopt(zmq.LINGER, 0)
+    raw.connect(endpoint)
+    client = coord_mod.CoordinatorClient(endpoint, "p0")
+    try:
+        raw.send(pickle.dumps(Payload()))
+        client.send({"t": "hello", "m": "p0", "inc": 1, "layout": None})
+        deadline = time.monotonic() + 5
+        replies = []
+        while not replies and time.monotonic() < deadline:
+            replies = client.poll()
+            time.sleep(0.01)
+        assert replies and replies[0]["t"] == "need_snap"  # still serving
+    finally:
+        server.stop()
+        client.close()
+        raw.close(0)
+    assert not marker.exists()
+    assert coord_mod._decode(pickle.dumps(Payload())) is None
 
 
 def test_incremental_without_a_coordinator_is_unchanged(monkeypatch):

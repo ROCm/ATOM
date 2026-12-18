@@ -163,11 +163,11 @@ def test_coldest_cached_ids_is_the_eviction_order_head():
         pool.publish(block_id, 100 + block_id, array.array("i", [block_id]))
     for block_id in (3, 1, 4, 0, 5):
         pool.free(block_id)
-    assert pool.coldest_cached_ids(0.4) == {3, 1}
-    assert pool.coldest_cached_ids(1.0) == {3, 1, 4, 0, 5}
-    assert pool.coldest_cached_ids(0.0) == set()
+    assert list(pool.coldest_cached_ids(0.4)) == [3, 1]
+    assert list(pool.coldest_cached_ids(1.0)) == [3, 1, 4, 0, 5]
+    assert not pool.coldest_cached_ids(0.0)
     pool.claim(3)  # a hit takes it off the free list: skipped
-    assert pool.coldest_cached_ids(0.4) == {1, 4}
+    assert list(pool.coldest_cached_ids(0.4)) == [1, 4]
 
 
 # --- no write-through ----------------------------------------------------------

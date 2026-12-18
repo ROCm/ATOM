@@ -203,24 +203,37 @@ class BlockPool(KVBlockPool):
                     return released
         return None
 
-    def coldest_cached_ids(self, fraction: float) -> set[int]:
-        """The coldest `fraction` of the free blocks still reachable by hash.
+    def coldest_cached_ids(self, fraction: float) -> dict[int, None]:
+        """The coldest `fraction` of the free blocks still reachable by hash,
+        coldest first (a dict: ordered, and a set to test against).
 
         In `_take_free` order (cached, then protected), so these are what the
         allocations past the vacant blocks evict first. Stale entries are
         skipped; they count toward the size the fraction is taken of.
         """
         want = math.ceil((len(self._cached) + len(self._protected)) * fraction)
-        tail: set[int] = set()
+        tail: dict[int, None] = {}
         if want <= 0:
             return tail
         for container in (self._cached, self._protected):
             for block_id in container:
                 if block_id in self._free and self.blocks[block_id].hash != -1:
-                    tail.add(block_id)
+                    tail[block_id] = None
                     if len(tail) >= want:
                         return tail
         return tail
+
+    def free_cold(self, block_id: int) -> None:
+        """`free`, to the cold end of its LRU rather than the hot one: for a
+        block taken from the tail only to be read (and now stored elsewhere),
+        whose release is not a use."""
+        self.free(block_id)
+        if block_id not in self._free:
+            return
+        for container in (self._cached, self._protected):
+            if block_id in container:
+                container.move_to_end(block_id, last=False)
+                return
 
     def eviction_stats(self) -> dict[str, int]:
         """Content this pool destroyed, and the headroom it has left.

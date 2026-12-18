@@ -11,28 +11,36 @@ the per-server policy of `incremental.StoreIncrementalMixin`: no removal on
 reuse or after a load, no deferred-record pre-write. Instead:
 
 * **Holdings.** When a request finishes, every full prompt chunk whose blocks
-  are resident, indexed, reachable from chunk 0 (its parent chunk held) and
-  have their draft rows is held: ADD. A block leaving the HBM index (the pool's
-  eviction hook, `clear_index`) evicts every chunk it belongs to and, since
-  their prefix is no longer reachable, every descendant: EVICT.
-* **Cold.** The tail scan marks a held chunk COLD when one of its blocks is in
-  the coldest `ATOM_STORE_INCREMENTAL_TAIL_PCT` of the free LRU -- and only
-  once its blocks are pinned (claimed), inside the pre-write pin cap, so it
-  cannot be evicted before it is written back. COLD is never withdrawn; it
-  ends with the chunk's eviction.
+  are all in the HBM index (under any block id) is tracked for write-back.
+  It is also *held* -- it counts toward a delete -- when it is reachable from
+  chunk 0 (its parent held) and its blocks have their draft rows: ADD; a
+  tracked chunk that is not held is TRACK. A block leaving the HBM index (the
+  pool's eviction hook, `clear_index`) evicts every chunk it belongs to:
+  EVICT; their descendants are no longer reachable, so they stop being held
+  (TRACK) but keep their write-back, pins and writes.
+* **Cold.** The tail scan, coldest block first, marks a tracked chunk COLD
+  when one of its blocks is in the coldest `ATOM_STORE_INCREMENTAL_TAIL_PCT`
+  of the free LRU. A chunk not known to be in the Store is pinned (claimed)
+  first, inside the pre-write pin cap, so it cannot be evicted before it is
+  written back; one known stored (SKIP or WROTE) is reported unpinned. COLD
+  is never withdrawn; it ends with the chunk's eviction.
 * **Writes** only on the coordinator's grant: SKIP (the Store holds it) frees
   the pin; WRITE puts it with the late-save path, and the pin is freed only
   after the store terminal confirmed it (WROTE). A failed write keeps the pin;
-  the coordinator grants it again.
+  the coordinator grants it again. A freed pin goes back to the cold end of
+  the LRU, where it was.
 * **Reads.** The run a held Store hit will load is READ until the hit is
   released (load reported, request finished, no load); the coordinator never
   deletes a chunk being read.
-* **Sync.** Events are batched per step with a sequence number; on the
-  coordinator's request (a gap, a new incarnation, a new coordinator) the
-  server sends a snapshot of what it holds, reports cold and reads.
-* **Fallback.** With no message from the coordinator for `_FALLBACK_S`, pinned
-  cold chunks are written without a grant (the Store is never shrunk then:
-  only the coordinator removes).
+* **Sync.** Events are batched per step with a sequence number. A new
+  coordinator generation, or a coordinator that does not know this
+  incarnation (NEED_HELLO), gets a HELLO; its NEED_SNAP gets a snapshot of
+  what the server tracks, holds, reports cold, reads and writes.
+* **Fallback.** A pin no grant answered for `_FALLBACK_S`, with no grant or
+  SYNCED from the coordinator for as long, is written without a grant (the
+  Store is never shrunk then: only the coordinator removes).
+* **One member per server**: only the PP head stage's scheduler (the one
+  that schedules and owns the block pool in use) joins.
 
 Nothing here waits: sends are non-blocking, grants are polled each step.
 """
@@ -42,7 +50,7 @@ from __future__ import annotations
 import logging
 import os
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 
 from atom.kv_transfer.offload.kv_store.keys import chunk_digest
@@ -54,6 +62,8 @@ logger = logging.getLogger("atom")
 # Seconds without any coordinator message after which pinned cold chunks are
 # written without a grant.
 _FALLBACK_S = 10.0
+# Most chunks remembered as stored.
+_STORED_CAP = 1 << 18
 
 
 @dataclass(eq=False)
@@ -62,6 +72,8 @@ class _Held:
     index: int
     hashes: tuple
     parent: bytes | None
+    # Counts toward a delete (ADD); else only tracked for write-back (TRACK).
+    counted: bool = True
 
 
 class CoordinatedStoreMixin:
@@ -80,6 +92,18 @@ class CoordinatedStoreMixin:
                 "ATOM_STORE_COORDINATOR needs ATOM_STORE_COORDINATOR_MEMBER, this "
                 "server's member id"
             )
+        config = getattr(self, "_config", None)
+        parallel = getattr(config, "parallel_config", None)
+        if int(getattr(parallel, "data_parallel_size", 1) or 1) > 1:
+            raise ValueError(
+                "ATOM_STORE_COORDINATOR: one member id per server; a data-parallel "
+                "server has a block pool per rank"
+            )
+        if int(getattr(parallel, "pipeline_parallel_rank", 0) or 0) != 0:
+            # Every PP stage builds a scheduler; only the head schedules and
+            # owns the block pool the prefix cache uses. One member, one
+            # connection: a stage's own client would take over the head's.
+            return
         from atom.kv_transfer.offload.mooncake_store.coordinator import (
             CoordinatorClient,
         )
@@ -96,12 +120,23 @@ class CoordinatedStoreMixin:
         self._coord_seq = 0
         self._coord_events: list = []
         self._coord_generation = None
+        # Last grant or SYNCED; and whether a HELLO awaits its NEED_SNAP (the
+        # events until then are covered by the snapshot), since when.
         self._coord_heard_at = time.monotonic()
+        self._coord_hello_at: float | None = None
         self._coord_held: dict[bytes, _Held] = {}
         self._coord_by_block: dict[int, set] = {}
         self._coord_children: dict[bytes, set] = {}
         self._coord_cold: set = set()
         self._coord_pins: dict[bytes, tuple] = {}
+        # Pinned chunks awaiting a grant (or a regrant), since when.
+        self._coord_asked: dict[bytes, float] = {}
+        # Chunks known to be in the Store (SKIP, WROTE ok, the coordinator's
+        # STORED notice), most recent last: cold, they are not pinned.
+        self._coord_stored: OrderedDict[bytes, None] = OrderedDict()
+        # Pins of evicted chunks, freed at the next step (not from inside the
+        # pool's eviction callback).
+        self._coord_release: list = []
         self._coord_to_write: dict[bytes, bool] = {}
         self._coord_writing: set = set()
         self._coord_reads: dict[str, tuple] = {}
@@ -146,23 +181,28 @@ class CoordinatedStoreMixin:
         if not self._coord_client.send(message):
             self.coordinator_stats["send_dropped"] += 1
 
-    def _coord_hello(self) -> None:
+    def _coord_hello(self, now: float | None = None) -> None:
         layout = {
             "namespace": getattr(self, "_namespace", None),
             "chunk": int(self.chunk_size),
         }
+        self._coord_events = []  # the snapshot that follows covers them
+        self._coord_hello_at = time.monotonic() if now is None else now
         self._coord_send({"t": "hello", "layout": layout})
 
     def _coord_snapshot(self) -> None:
         self._coord_events = []
+        self._coord_hello_at = None
         reads = [
             d for _seq, digests, _key in self._coord_reads.values() for d in digests
         ]
+        held = self._coord_held
         self._coord_send(
             {
                 "t": "snap",
                 "seq": self._coord_seq,
-                "held": list(self._coord_held),
+                "held": [d for d, h in held.items() if h.counted],
+                "tracked": [d for d, h in held.items() if not h.counted],
                 "cold": [d for d in self._coord_cold if d in self._coord_held],
                 "reads": reads,
                 "writing": [d for d in self._coord_writing if d in self._coord_held],
@@ -175,6 +215,9 @@ class CoordinatedStoreMixin:
         self._coord_events.append(event)
 
     def _coord_flush(self) -> None:
+        if self._coord_hello_at is not None:
+            self._coord_events = []  # unsynced: the coming snapshot covers them
+            return
         if not self._coord_events:
             return
         events, self._coord_events = self._coord_events, []
@@ -183,23 +226,44 @@ class CoordinatedStoreMixin:
 
     def _coord_receive(self, now: float) -> None:
         for message in self._coord_client.poll():
-            self._coord_heard_at = now
             generation = message.get("gen")
             kind = message.get("t")
             if generation is not None and generation != self._coord_generation:
                 new = self._coord_generation is not None
                 self._coord_generation = generation
-                if new and kind != "need_snap":
-                    self._coord_hello()  # a new coordinator: resync
-            if kind == "need_snap":
+                if new:
+                    # A new coordinator: introduce this incarnation first; the
+                    # HELLO's NEED_SNAP asks for the snapshot.
+                    self.coordinator_stats["new_coordinator"] += 1
+                    self._coord_hello(now)
+                    if kind in ("need_snap", "need_hello"):
+                        continue
+            if kind == "need_hello":
+                self._coord_hello(now)
+            elif kind == "need_snap":
                 self._coord_snapshot()
+            elif kind == "synced":
+                self._coord_heard_at = now
             elif kind == "grant":
+                self._coord_heard_at = now
+                for digest in message.get("stored", ()):
+                    self._coord_known_stored(bytes(digest))
+                for digest in message.get("absent", ()):
+                    self._coord_stored.pop(bytes(digest), None)
                 for digest in message.get("skip", ()):
+                    digest = bytes(digest)
                     self._coord_to_write.pop(digest, None)
+                    self._coord_known_stored(digest)
                     self._coord_unpin(digest)
                     self.coordinator_stats["grants_skip"] += 1
                 for digest in message.get("write", ()):
+                    digest = bytes(digest)
+                    self._coord_stored.pop(digest, None)
+                    if digest not in self._coord_pins and digest in self._coord_held:
+                        # Cold unpinned as stored, gone from the Store since.
+                        self._coord_pin(digest)
                     if digest in self._coord_pins:
+                        self._coord_asked.pop(digest, None)
                         self._coord_to_write[digest] = True
                         self.coordinator_stats["grants_write"] += 1
             elif kind == "reject":
@@ -210,7 +274,9 @@ class CoordinatedStoreMixin:
 
     # -- holdings ----------------------------------------------------------------
     def _coord_add_prefix(self, seq) -> None:
-        """Hold every reachable, complete chunk of a finished request."""
+        """Track every complete chunk of a finished request whose blocks are
+        all indexed; hold (count) those reachable from chunk 0 with their draft
+        rows."""
         manager = self._block_manager
         if manager is None:
             return
@@ -221,33 +287,49 @@ class CoordinatedStoreMixin:
         hashes = prompt_chunk_hashes(seq, chunk)
         kv = manager.kv
         parent = None
+        counted = True
         for index in range(frontier // chunk):
             blocks = table[index * per_chunk : (index + 1) * per_chunk]
             if len(blocks) < per_chunk:
                 return
-            block_hashes = []
+            block_hashes, indexed = [], []
             for block_id in blocks:
+                # A request that computed or loaded a prefix another one
+                # published first holds a duplicate: the index keeps the other
+                # block, under the same hash. Either serves the chunk.
                 block_hash = kv.block(int(block_id)).hash
-                if block_hash == -1 or kv.lookup(block_hash) != int(block_id):
-                    return
+                canonical = kv.lookup(block_hash) if block_hash != -1 else -1
+                if canonical < 0:
+                    return  # not in the index: nothing to hold or write back
                 block_hashes.append(block_hash)
-            if self._draft_window is not None and self._draft_rows_missing_in(
-                table, index
+                indexed.append(canonical)
+            if (
+                counted
+                and self._draft_window is not None
+                and any(manager.draft_rows_missing(int(b)) for b in indexed)
             ):
-                return  # without its draft rows it is not held, nor above it
+                # Without its draft rows it is not a hit, nor what is above;
+                # all of it is still written back.
+                counted = False
             digest = chunk_digest(hashes, index)
             held = self._coord_held.get(digest)
             if held is not None:
                 held.seq = seq  # the freshest source for a write-back
+                if held.parent is None and parent is not None:
+                    held.parent = parent
+                    self._coord_children.setdefault(parent, set()).add(digest)
+                if held.counted != counted:
+                    held.counted = counted
+                    self._coord_event("add" if counted else "track", digest)
             else:
                 self._coord_held[digest] = _Held(
-                    seq, index, tuple(block_hashes), parent
+                    seq, index, tuple(block_hashes), parent, counted
                 )
                 for block_hash in block_hashes:
                     self._coord_by_block.setdefault(block_hash, set()).add(digest)
                 if parent is not None:
                     self._coord_children.setdefault(parent, set()).add(digest)
-                self._coord_event("add", digest)
+                self._coord_event("add" if counted else "track", digest)
             parent = digest
 
     def _coord_block_gone(self, block_hash: int) -> None:
@@ -255,32 +337,49 @@ class CoordinatedStoreMixin:
             self._coord_evict(digest)
 
     def _coord_evict(self, digest: bytes) -> None:
-        """Evict `digest` and every chunk above it (no longer reachable)."""
-        stack = [digest]
+        """Evict `digest`. What is above it is no longer reachable: no longer
+        held, but still tracked -- its pins and writes go on."""
+        held = self._coord_held.pop(digest, None)
+        if held is None:
+            return
+        for block_hash in held.hashes:
+            owners = self._coord_by_block.get(block_hash)
+            if owners is not None:
+                owners.discard(digest)
+                if not owners:
+                    del self._coord_by_block[block_hash]
+        if held.parent is not None:
+            siblings = self._coord_children.get(held.parent)
+            if siblings is not None:
+                siblings.discard(digest)
+        stack = list(self._coord_children.pop(digest, ()))
+        for current in stack:
+            child = self._coord_held.get(current)
+            if child is not None:
+                child.parent = None
         while stack:
             current = stack.pop()
-            held = self._coord_held.pop(current, None)
-            if held is None:
-                continue
-            for block_hash in held.hashes:
-                owners = self._coord_by_block.get(block_hash)
-                if owners is not None:
-                    owners.discard(current)
-                    if not owners:
-                        del self._coord_by_block[block_hash]
-            if held.parent is not None:
-                siblings = self._coord_children.get(held.parent)
-                if siblings is not None:
-                    siblings.discard(current)
-            stack.extend(self._coord_children.pop(current, ()))
-            self._coord_cold.discard(current)
-            self._coord_to_write.pop(current, None)
-            self._coord_unpin(current)
-            self._coord_event("evict", current)
-            self.coordinator_stats["evicted"] += 1
+            child = self._coord_held.get(current)
+            if child is not None and child.counted:
+                # Above an uncounted chunk nothing is counted: stop there.
+                child.counted = False
+                self._coord_event("track", current)
+                stack.extend(self._coord_children.get(current, ()))
+                self.coordinator_stats["unreachable"] += 1
+        self._coord_cold.discard(digest)
+        self._coord_asked.pop(digest, None)
+        self._coord_to_write.pop(digest, None)
+        self._coord_writing.discard(digest)
+        blocks = self._coord_pins.pop(digest, None)
+        if blocks:
+            # From inside the pool's eviction: freed at the next step.
+            self._coord_release.extend(blocks)
+        self._coord_event("evict", digest)
+        self.coordinator_stats["evicted"] += 1
 
     # -- cold, pins, writes ------------------------------------------------------
-    def _coord_scan_cold(self, tail) -> None:
+    def _coord_scan_cold(self, tail, now: float) -> None:
+        """`tail`: the coldest free blocks, coldest first."""
         if tail is None:
             return
         kv = self._block_manager.kv
@@ -290,13 +389,15 @@ class CoordinatedStoreMixin:
             for digest in list(self._coord_by_block.get(kv.block(block_id).hash, ())):
                 if digest in self._coord_cold or digest not in self._coord_held:
                     continue
-                if pinned >= cap:
-                    self.coordinator_stats["cold_unpinned"] += 1
-                    return
-                blocks = self._coord_pin(digest)
-                if blocks is None:
-                    continue
-                pinned += blocks
+                if digest not in self._coord_stored:
+                    if pinned >= cap:
+                        self.coordinator_stats["cold_unpinned"] += 1
+                        continue  # asked again next scan; stored ones go on
+                    blocks = self._coord_pin(digest)
+                    if blocks is None:
+                        continue
+                    pinned += blocks
+                    self._coord_asked[digest] = now
                 self._coord_cold.add(digest)
                 self._coord_event("cold", digest)
 
@@ -318,21 +419,45 @@ class CoordinatedStoreMixin:
         return len(claimed)
 
     def _coord_unpin(self, digest: bytes) -> None:
+        """Free a pin back to the cold end of the LRU: the chunk was cold when
+        pinned and is in the Store now; freed to the hot end it would stay
+        resident a second LRU lifetime."""
+        self._coord_asked.pop(digest, None)
         blocks = self._coord_pins.pop(digest, None)
-        if blocks:
+        if not blocks:
+            return
+        kv = self._block_manager.kv
+        free_cold = getattr(kv, "free_cold", None)
+        if free_cold is None:
             self._block_manager.free_leased_blocks(blocks)
+            return
+        # The last block ends coldest: a chunk is evicted from its end.
+        for block_id in blocks:
+            free_cold(block_id)
+
+    def _coord_known_stored(self, digest: bytes) -> None:
+        stored = self._coord_stored
+        stored[digest] = None
+        stored.move_to_end(digest)
+        while len(stored) > _STORED_CAP:
+            stored.popitem(last=False)
 
     def _coord_pinned_blocks(self) -> int:
-        return sum(len(blocks) for blocks in self._coord_pins.values())
+        return len(self._coord_release) + sum(
+            len(blocks) for blocks in self._coord_pins.values()
+        )
 
     def _coord_emit_writes(self, now: float) -> None:
         """Put the granted chunks, one late save per run of a request's
         contiguous chunks, at most one per request at a time."""
         if now - self._coord_heard_at > _FALLBACK_S:
-            # The coordinator is gone: write what is pinned, unasked.
-            for digest in self._coord_pins:
-                if digest not in self._coord_writing:
+            # No answer for a pin, from a coordinator silent as long: write
+            # it, unasked.
+            for digest, since in list(self._coord_asked.items()):
+                if now - since > _FALLBACK_S and digest not in self._coord_writing:
+                    del self._coord_asked[digest]
                     self._coord_to_write.setdefault(digest, False)
+                    self.coordinator_stats["fallback_writes"] += 1
         if not self._coord_to_write:
             return
         runs: dict[int, list] = {}
@@ -363,7 +488,9 @@ class CoordinatedStoreMixin:
                 self._coord_writing.add(digest)
             self.coordinator_stats["writes"] += 1
 
-    def _coord_write_done(self, digests, succeeded: bool | None) -> None:
+    def _coord_write_done(
+        self, digests, succeeded: bool | None, now: float | None = None
+    ) -> None:
         """A late save's store terminal: tell the coordinator; free the pins
         of what is confirmed in the Store, keep the rest for the next grant.
 
@@ -376,9 +503,13 @@ class CoordinatedStoreMixin:
             self._coord_writing.discard(digest)
             self._coord_event("wrote", digest, succeeded)
             if succeeded:
+                self._coord_known_stored(digest)
                 self._coord_unpin(digest)
                 self.coordinator_stats["written"] += 1
-            elif succeeded is None:
+                continue
+            if digest in self._coord_pins:  # awaits the coordinator again
+                self._coord_asked[digest] = time.monotonic() if now is None else now
+            if succeeded is None:
                 self.coordinator_stats["written_unverified"] += 1
             else:
                 self.coordinator_stats["write_failed"] += 1
@@ -405,12 +536,21 @@ class CoordinatedStoreMixin:
 
     # -- the step ------------------------------------------------------------------
     def _coord_tick(self, now: float, tail) -> None:
+        if self._coord_release:
+            released, self._coord_release = self._coord_release, []
+            self._block_manager.free_leased_blocks(released)
         self._coord_receive(now)
-        self._coord_scan_cold(tail)
+        self._coord_scan_cold(tail, now)
         self._coord_emit_writes(now)
         if getattr(self._coord_client, "lost", False):
+            # A dropped message: introduce again, then the snapshot.
             self._coord_client.lost = False
-            self._coord_snapshot()
+            self._coord_hello(now)
+        elif (
+            self._coord_hello_at is not None
+            and now - self._coord_hello_at > _FALLBACK_S
+        ):
+            self._coord_hello(now)  # its answer never came
         self._coord_flush()
 
 

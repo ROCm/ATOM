@@ -18,8 +18,10 @@ Rules (coord_design.md section 6, with the review gates):
   it sends a snapshot.
 * **Held.** A member holds a chunk when every block of it is resident and
   indexed, reachable by its contiguous prefix walk from chunk 0, and has its
-  draft rows. The member reports ADD / EVICT (an eviction also evicts every
-  descendant); the coordinator only counts.
+  draft rows. The member reports ADD / EVICT; a chunk it only tracks for
+  write-back (indexed, but not reachable or without draft rows) is TRACK: it
+  may go COLD and be written, but never counts toward a delete. The
+  coordinator only counts.
 * **Delete** a chunk only when every member is synced and holds it, no member
   reported it COLD, no member reads it (READ / UNREAD around a Store load), and
   no write or delete of it is in flight -- after a non-leasing probe found it,
@@ -42,19 +44,21 @@ Rules (coord_design.md section 6, with the review gates):
 messages and Store results and returns actions (send, probe, remove), so it
 runs on a fake clock in tests. `CoordinatorServer` runs it over ZMQ with the
 Store calls on a worker; `CoordinatorClient` is a member's non-blocking end.
+Messages are msgpack (`msgspec`): data only, nothing a peer sends is run.
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
-import pickle
 import queue
 import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
+
+import msgspec
 
 logger = logging.getLogger("atom")
 
@@ -78,6 +82,9 @@ _STATS_INTERVAL_S = 60.0
 @dataclass
 class _Chunk:
     holders: set = field(default_factory=set)
+    # Members that track it for write-back only: they may report it COLD and
+    # write it, but never count toward its delete.
+    tracked: set = field(default_factory=set)
     cold: set = field(default_factory=set)
     readers: Counter = field(default_factory=Counter)
     store: str = UNKNOWN
@@ -122,6 +129,10 @@ class CoordinatorCore:
         self._requests = 0
         self._pending: dict[int, tuple[str, list]] = {}
         self._outbox: list = []
+        # Per member: chunks it added that the Store is known to hold, and
+        # chunks just deleted -- so a member does not pin a stored chunk going
+        # cold, and pins again one deleted since.
+        self._notices: dict[str, dict] = {}
         self.stats: Counter = Counter()
 
     # -- messages -------------------------------------------------------------
@@ -135,9 +146,10 @@ class CoordinatorCore:
         if kind == "hello":
             return self._hello(member, state, message)
         if message.get("inc") != state.incarnation:
-            # A message of an incarnation not (or no longer) introduced.
+            # A message of an incarnation not (or no longer) introduced: a
+            # snapshot of it would be refused the same way, so ask for HELLO.
             self.stats["stale_messages"] += 1
-            return [self._need_snapshot(member)]
+            return [("send", member, {"t": "need_hello", "gen": self.generation})]
         if kind == "snap":
             return self._snapshot(member, state, message, now)
         if kind == "ev":
@@ -174,6 +186,7 @@ class CoordinatorCore:
             chunk = self.chunks.get(digest)
             if chunk is not None:
                 chunk.holders.discard(member)
+                chunk.tracked.discard(member)
                 chunk.cold.discard(member)
                 self._dirty.add(digest)
         state.held = set()
@@ -189,14 +202,16 @@ class CoordinatorCore:
         self._unsync(member, state)
         for digest in message.get("held", ()):
             self._add(member, state, digest)
+        for digest in message.get("tracked", ()):
+            self._add(member, state, digest, counted=False)
         for digest in message.get("cold", ()):
             self._cold(member, digest, now)
         for digest in message.get("reads", ()):
             self._chunk(digest).readers[member] += 1
         for digest in message.get("writing", ()):
             # A write the member still runs, granted before the resync.
-            chunk = self._chunk(digest)
-            if member in chunk.holders and chunk.store not in (WRITING, DELETING):
+            chunk = self._chunk(bytes(digest))
+            if self._tracks(member, chunk) and chunk.store not in (WRITING, DELETING):
                 chunk.waiting.discard(member)
                 chunk.store, chunk.writer = WRITING, member
                 chunk.write_deadline = now + _WRITE_DEADLINE_S
@@ -209,11 +224,14 @@ class CoordinatorCore:
         kind, digest = event[0], bytes(event[1])
         if kind == "add":
             self._add(member, state, digest)
+        elif kind == "track":
+            self._add(member, state, digest, counted=False)
         elif kind == "evict":
             state.held.discard(digest)
             chunk = self.chunks.get(digest)
             if chunk is not None:
                 chunk.holders.discard(member)
+                chunk.tracked.discard(member)
                 chunk.cold.discard(member)  # COLD lasts until the holder goes
                 chunk.waiting.discard(member)
                 if chunk.writer == member:
@@ -239,7 +257,8 @@ class CoordinatorCore:
                 # Store is asked (`tick`); the writer keeps its pin meanwhile.
                 chunk.verify = True
             elif event[2]:
-                chunk.store, chunk.writer = STORED, None
+                chunk.writer = None
+                self._now_stored(digest, chunk)
                 self.stats["writes_confirmed"] += 1
                 # The others waiting for this chunk keep nothing to write.
                 skipped = sorted(chunk.waiting)
@@ -258,13 +277,34 @@ class CoordinatorCore:
         self._dirty.add(digest)
         return chunk
 
-    def _add(self, member: str, state: _Member, digest: bytes) -> None:
-        state.held.add(bytes(digest))
-        self._chunk(bytes(digest)).holders.add(member)
+    def _add(
+        self, member: str, state: _Member, digest: bytes, counted: bool = True
+    ) -> None:
+        digest = bytes(digest)
+        state.held.add(digest)
+        chunk = self._chunk(digest)
+        (chunk.holders if counted else chunk.tracked).add(member)
+        (chunk.tracked if counted else chunk.holders).discard(member)
+        if chunk.store == STORED:
+            self._notice(member, "stored", digest)
+
+    def _notice(self, member: str, kind: str, digest: bytes) -> None:
+        self._notices.setdefault(member, {}).setdefault(kind, []).append(digest)
+
+    def _now_stored(self, digest: bytes, chunk: _Chunk) -> None:
+        """Found or put in the Store: its other trackers learn it before it
+        goes cold with them (a cold one is answered by its grant)."""
+        chunk.store = STORED
+        for member in (chunk.holders | chunk.tracked) - chunk.cold:
+            self._notice(member, "stored", digest)
+
+    @staticmethod
+    def _tracks(member: str, chunk: _Chunk) -> bool:
+        return member in chunk.holders or member in chunk.tracked
 
     def _cold(self, member: str, digest: bytes, now: float) -> None:
         chunk = self._chunk(bytes(digest))
-        if member not in chunk.holders:
+        if not self._tracks(member, chunk):
             return
         chunk.cold.add(member)
         if chunk.writer != member:
@@ -273,7 +313,7 @@ class CoordinatorCore:
     def _write_failed(self, digest: bytes, chunk: _Chunk, now: float) -> None:
         writer, chunk.writer = chunk.writer, None
         chunk.store = ABSENT
-        if writer is not None and writer in chunk.cold and writer in chunk.holders:
+        if writer is not None and writer in chunk.cold and self._tracks(writer, chunk):
             chunk.waiting.add(writer)  # it still holds its pin: ask again
         chunk.grant_after = now + _REGRANT_BACKOFF_S
         self._dirty.add(digest)
@@ -289,6 +329,11 @@ class CoordinatorCore:
     # -- the step -------------------------------------------------------------
     def tick(self, now: float) -> list:
         actions, self._outbox = self._outbox, []
+        notices, self._notices = self._notices, {}
+        for member, kinds in notices.items():
+            message = self._grant()
+            message.update(kinds)
+            actions.append(("send", member, message))
         to_probe_grant, to_probe_delete, to_verify = [], [], []
         dirty, self._dirty = self._dirty, set()
         for digest in list(self.chunks):
@@ -317,6 +362,7 @@ class CoordinatorCore:
                 self._dirty.add(digest)
             elif (
                 not chunk.holders
+                and not chunk.tracked
                 and not chunk.readers
                 and not chunk.waiting
                 and chunk.writer is None
@@ -370,7 +416,8 @@ class CoordinatorCore:
                     continue
                 if found:
                     # Confirmed: the writer and the members waiting unpin.
-                    writer, chunk.writer, chunk.store = chunk.writer, None, STORED
+                    writer, chunk.writer = chunk.writer, None
+                    self._now_stored(digest, chunk)
                     for member in sorted(chunk.waiting | ({writer} - {None})):
                         actions.append(("send", member, self._grant(skip=[digest])))
                     chunk.waiting.clear()
@@ -384,7 +431,7 @@ class CoordinatorCore:
                     self._dirty.add(digest)
                     continue
                 if found:
-                    chunk.store = STORED
+                    self._now_stored(digest, chunk)
                     for member in sorted(chunk.waiting):
                         actions.append(("send", member, self._grant(skip=[digest])))
                     self.stats["grants_skip"] += len(chunk.waiting)
@@ -423,6 +470,8 @@ class CoordinatorCore:
                 chunk.store = ABSENT
                 chunk.remove_attempts = 0
                 self.stats["deletes"] += outcome == "removed"
+                for member in self.members:
+                    self._notice(member, "absent", digest)
             else:
                 # Refused (a reader's lease) or failed: still there.
                 chunk.store = STORED
@@ -438,6 +487,20 @@ class CoordinatorCore:
 
 
 # -- transport ------------------------------------------------------------------
+
+
+def _encode(message: dict) -> bytes:
+    return msgspec.msgpack.encode(message)
+
+
+def _decode(payload: bytes) -> dict | None:
+    """A message, or None for anything that is not a msgpack map."""
+    try:
+        message = msgspec.msgpack.decode(payload)
+    except msgspec.DecodeError:
+        logger.warning("store coordinator: a malformed message was dropped")
+        return None
+    return message if isinstance(message, dict) else None
 
 
 class CoordinatorClient:
@@ -459,7 +522,7 @@ class CoordinatorClient:
 
     def send(self, message: dict) -> bool:
         try:
-            self._socket.send(pickle.dumps(message), flags=self._zmq.NOBLOCK)
+            self._socket.send(_encode(message), flags=self._zmq.NOBLOCK)
             return True
         except self._zmq.Again:
             self.lost = True
@@ -469,9 +532,12 @@ class CoordinatorClient:
         out = []
         while True:
             try:
-                out.append(pickle.loads(self._socket.recv(flags=self._zmq.NOBLOCK)))
+                payload = self._socket.recv(flags=self._zmq.NOBLOCK)
             except self._zmq.Again:
                 return out
+            message = _decode(payload)
+            if message is not None:
+                out.append(message)
 
     def close(self) -> None:
         self._socket.close(0)
@@ -511,7 +577,7 @@ class CoordinatorServer:
         for action in actions:
             if action[0] == "send":
                 _kind, member, message = action
-                self._socket.send_multipart([member.encode(), pickle.dumps(message)])
+                self._socket.send_multipart([member.encode(), _encode(message)])
             else:
                 self._work.put(action)
 
@@ -523,14 +589,22 @@ class CoordinatorServer:
             if poller.poll(poll_ms):
                 while True:
                     try:
-                        _ident, payload = self._socket.recv_multipart(
-                            flags=self._zmq.NOBLOCK
-                        )
+                        frames = self._socket.recv_multipart(flags=self._zmq.NOBLOCK)
                     except self._zmq.Again:
                         break
-                    self._apply(
-                        self.core.on_message(pickle.loads(payload), time.monotonic())
-                    )
+                    message = _decode(frames[-1]) if len(frames) == 2 else None
+                    if message is None:
+                        self.core.stats["malformed_messages"] += 1
+                        continue
+                    try:
+                        actions = self.core.on_message(message, time.monotonic())
+                    except Exception:  # a message of the wrong shape
+                        logger.warning(
+                            "store coordinator: a message was refused", exc_info=True
+                        )
+                        self.core.stats["malformed_messages"] += 1
+                        continue
+                    self._apply(actions)
             now = time.monotonic()
             while True:
                 try:
