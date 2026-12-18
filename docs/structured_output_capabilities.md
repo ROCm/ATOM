@@ -132,9 +132,13 @@ starts inside an inline reasoning block, it remains unconstrained until its
 configured end marker, also inside speculative prefixes: a marker that is one
 special token of the vocabulary ends reasoning as that token, and the reasoning
 may not spell it out as text; a marker that is text is recognized across
-alternative tokenizations. Otherwise JSON is constrained immediately. Framed/multiple-
-transition reasoning dialects such as Kimi-K3 are rejected before worker admission
-until their complete channel framing is supported. Target logits are masked before sampling. For speculative
+alternative tokenizations. Otherwise JSON is constrained immediately. On a
+framed reasoning dialect (Kimi-K3) the request's grammar is the tool parser's
+grammar of the whole message: reasoning stays free and the JSON must fill the
+response channel. A framed dialect whose parser declares no such grammar,
+`/v1/responses` (whose `text.format` does not reach the prompt) and the gRPC
+route behind the Rust frontend (which renders the reply with its frames) are
+rejected before worker admission. Target logits are masked before sampling. For speculative
 decoding each verification row uses the grammar state after its proposed draft
 prefix; rejected drafts never advance the committed state. The implementation
 bridges deferred output delivery with persistent request state and incremental
@@ -165,8 +169,11 @@ With a DSML parser, normal function tools can accompany Chat `response_format`
 or Responses `text.format`. The grammar admits the parser's canonical function
 envelope or a schema-conforming answer. Required/named choices select the tool
 branch; `tool_choice="none"` selects JSON text. Function-only turns have no
-response text to validate; subsequent text answers remain constrained. Other
-tool parser formats, pipeline parallelism, P/D handoff,
+response text to validate; subsequent text answers remain constrained. With the
+Kimi-K3 parser the same holds inside its channels: the response before calls
+may be empty, a reply without calls must be the JSON, and calls follow the K3
+tool-call grammar (which may admit an argument its schema forbids); strict
+function tools are rejected there on `/beta` (below). Other tool parser formats, pipeline parallelism, P/D handoff,
 multimodal input, custom stop strings, and `ignore_eos` remain unsupported with
 constraints. Synthetic forced acceptance is also rejected. No image
 implementation is included.
@@ -223,11 +230,13 @@ remain separate tasks.
 
 On `/beta/chat/completions`, a function with `"strict": true` has its
 arguments constrained by its `parameters` schema, with or without
-`response_format`. `/v1/chat/completions` keeps ignoring `strict`.
+`response_format`. It must be a top-level tool, where the reply's calls are
+parsed and the prompt shows it: one a message declares (Kimi-K3's dynamic
+tools) is refused with HTTP 400. `/v1/chat/completions` keeps ignoring `strict`.
 
 Strict tools are constrained decoding, so a request with them is refused with
-HTTP 400 wherever `response_format` is (see above): with a tool parser other
-than DSML, pipeline parallelism, P/D handoff, images, custom stop strings,
+HTTP 400 with any tool parser other than DSML (Kimi-K3's included), and
+wherever `response_format` is (see above): pipeline parallelism, P/D handoff, images, custom stop strings,
 `ignore_eos`, relaxed MTP, or logprobs under speculative decoding. Without
 `response_format`, the error starts with `strict function tools:`, so the
 client can tell which part of its request asked for the grammar.

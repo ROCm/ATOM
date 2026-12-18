@@ -32,6 +32,8 @@ _SINGLES = (
 
 
 _ARRAYS = ("allOf", "anyOf", "oneOf", "prefixItems")
+# Read as text: by this walk, and by resolving a reference ($id and anchors).
+_STRINGS = ("$schema", "$id", "$anchor", "$dynamicAnchor", "pattern")
 
 
 def _no_retrieval(uri):
@@ -58,8 +60,26 @@ def _regex(pattern):
         ) from exc
 
 
+def _check_shapes(value):
+    """The keywords this walk, and resolving a reference, read by name, in the
+    shape they are read in: another is the client's error (a 400), not a crash.
+    Wherever the walk goes: a literal a reference points at is checked too."""
+    if not isinstance(value, dict):
+        return
+    for keys, kind, name in (
+        (_MAPS, dict, "an object"),
+        (_ARRAYS, list, "an array"),
+        (_STRINGS, str, "a string"),
+    ):
+        for key in keys:
+            if key in value and not isinstance(value[key], kind):
+                # ValueError, not TypeError: the client's schema, a 400.
+                raise ValueError(f"Unsupported JSON Schema: `{key}` must be {name}")
+
+
 def check_schema_safety(schema):
     """Visit schema positions AND local reference destinations, including literals."""
+    _check_shapes(schema)
     resolver = OFFLINE_REGISTRY.resolver_with_root(DRAFT202012.create_resource(schema))
     seen = set()
 
@@ -67,6 +87,7 @@ def check_schema_safety(schema):
         if not isinstance(value, dict) or id(value) in seen:
             return
         seen.add(id(value))
+        _check_shapes(value)
         dialect = value.get("$schema")
         if (
             dialect
@@ -98,6 +119,7 @@ def check_schema_safety(schema):
             children.extend(value.get(key, []))
         for child in children:
             if isinstance(child, (dict, bool)):
+                _check_shapes(child)  # its $id is read on making it a resource
                 visit(child, current.in_subresource(DRAFT202012.create_resource(child)))
 
     visit(schema, resolver)
@@ -221,6 +243,10 @@ _ANNOTATIONS = {"title", "description", "default", "examples", "$comment"}
 _MISSING = object()
 
 
+class UnsupportedSchema(ValueError):
+    """The client's schema, in a shape a grammar builder cannot read: a 400."""
+
+
 class SchemaExpansionLimit(ValueError):
     """An exhausted budget is terminal, not an unsupported-predicate fallback."""
 
@@ -260,7 +286,10 @@ def _finite(schema, budget):
     elif (
         schema.get("type") == "integer" and "minimum" in schema and "maximum" in schema
     ):
-        lo, hi = math.ceil(schema["minimum"]), math.floor(schema["maximum"])
+        lo, hi = schema["minimum"], schema["maximum"]
+        if any(isinstance(x, float) and not math.isfinite(x) for x in (lo, hi)):
+            return None  # JSON's 1e400 reads as inf: no finite domain
+        lo, hi = math.ceil(lo), math.floor(hi)
         if hi - lo >= _LIMIT:
             return None
         values = range(lo, hi + 1)

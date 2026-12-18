@@ -1150,6 +1150,30 @@ def test_strict_tools_are_a_beta_feature(structured, handler, tool_choice, stric
     assert structured.validated == (
         [(expected, frozenset({"weather"}))] if strict else []
     )
+    if strict:  # calls may name a tool a message declares beside the strict one
+        other = {"type": "function", "function": {"name": "other", "parameters": {}}}
+        _chat(handler, [{**USER, "tools": [other]}], tools=[STRICT_TOOL])
+        assert structured.validated[-1] == (expected, frozenset({"weather", "other"}))
+    # A strict tool only a message declares (Kimi-K3's dynamic tools) is read
+    # too, and refused: the reply's calls are parsed among the top-level tools.
+    structured.configured.clear()
+    declaring = [{**USER, "tools": [STRICT_TOOL]}]
+    if strict:
+        with pytest.raises(HTTPException) as exc:
+            _chat(handler, declaring, tool_choice=tool_choice)
+        assert exc.value.status_code == 400
+        assert "not in a message" in str(exc.value.detail)
+        # A strict namesake of a top-level tool that is not strict, likewise.
+        plain = {
+            **STRICT_TOOL,
+            "function": {**STRICT_TOOL["function"], "strict": False},
+        }
+        with pytest.raises(HTTPException) as exc:
+            _chat(handler, declaring, tools=[plain], tool_choice=tool_choice)
+        assert exc.value.status_code == 400
+    else:
+        _chat(handler, declaring, tool_choice=tool_choice)
+        assert structured.configured == [{}]
 
 
 PATTERN_PARAMETERS = {
@@ -1252,6 +1276,20 @@ def test_a_streamed_strict_reply_is_validated_and_read_literally(
         frozenset({"weather"}),
     )
     assert seen["reasoning"].literal_answer
+    # Calls may name a tool a message declares beside the strict top-level one.
+    other = {"type": "function", "function": {"name": "other", "parameters": {}}}
+    request = BetaChatCompletionRequest(
+        model="m",
+        messages=[{**USER, "tools": [other]}],
+        tools=[STRICT_TOOL],
+        stream=True,
+    )
+    asyncio.run(api_server.beta_chat_completions(request, None))
+    assert seen["validated"] == (
+        None,
+        {"weather": STRICT_PARAMETERS},
+        frozenset({"weather", "other"}),
+    )
 
 
 def test_strict_tools_alone_reach_the_grammar_setup(monkeypatch):
