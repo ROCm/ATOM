@@ -19,9 +19,9 @@ import uuid
 import numpy as np
 import torch
 
+from atom.distributed.group_agreement import group_agree, group_max_each
 from atom.model_engine.collective_rpc import RpcPayload, RpcResult
 from atom.utils import envs
-from atom.utils.distributed.collective import group_agree, group_max_each
 from atom.utils.forward_context import reset_forward_context
 
 logger = logging.getLogger("atom")
@@ -180,6 +180,7 @@ class RunnerRecapture:
         """
         started = time.perf_counter()
         from aiter.dist.parallel_state import get_world_group
+
         from atom.rollout.memory_manager import release_cudagraphs
 
         marker = getattr(runner, "_graphs_released_for_sleep", False)

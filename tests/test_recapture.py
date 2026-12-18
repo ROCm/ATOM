@@ -2088,7 +2088,6 @@ def test_voter_agreement_broken_prevents_revote_on_subsequent_error(monkeypatch)
     )
     voter = recapture_mod.CaptureVoter("world")
     voter.agreement_broken = True
-    with pytest.raises(RuntimeError, match="local"):
-        with voter.failure_told():
-            raise RuntimeError("local")
+    with pytest.raises(RuntimeError, match="local"), voter.failure_told():
+        raise RuntimeError("local")
     assert calls == [], "must not re-vote once agreement_broken is set"
