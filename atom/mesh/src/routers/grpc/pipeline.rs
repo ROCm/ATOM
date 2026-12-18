@@ -156,7 +156,7 @@ impl Pipeline {
             bool_to_static_str(streaming),
         );
 
-        let (mut payload, resp_ctx) = match prepare::prepare_chat_with(
+        let (mut payload, mut resp_ctx) = match prepare::prepare_chat_with(
             req,
             headers,
             model_id,
@@ -166,6 +166,7 @@ impl Pipeline {
             Ok(t) => t,
             Err(e) => return self.record_chat_err(&model, start, e),
         };
+        read_after_sent_prompt_ids(&mut resp_ctx);
         let stream = match self.dispatch(&mut payload, &resp_ctx).await {
             Ok(dispatched) => dispatched,
             Err(e) => return self.record_chat_err(&model, start, e),
@@ -334,6 +335,22 @@ impl Pipeline {
         resp
     }
 }
+
+/// Prompt ids a token bridge request was sent run in place of its render, so the
+/// reply's channel is the one they open, as on the OpenAI server
+/// (`prompt_tokens_start_in_reasoning`), not the render's: among the markers
+/// the render's opener is read from, the model's profile's.
+#[cfg(feature = "python")]
+fn read_after_sent_prompt_ids(ctx: &mut ResponseContext) {
+    if let Some(ids) = crate::routers::atom_bridge::sent_prompt_token_ids() {
+        let markers = &ctx.dialect.reasoning.open_markers;
+        ctx.prompt_opener = prepare::chat_render::prompt_ids_opener(&ids, &*ctx.tokenizer, markers);
+    }
+}
+
+/// No token bridge in a build without the `python` feature, and so no sent ids.
+#[cfg(not(feature = "python"))]
+fn read_after_sent_prompt_ids(_ctx: &mut ResponseContext) {}
 
 fn placement_err_to_response_log(err: PlacementError, model_id: Option<&str>) -> Response {
     error!(

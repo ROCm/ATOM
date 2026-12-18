@@ -23,10 +23,21 @@ pub mod atom_bridge;
 /// nothing can construct.
 #[cfg(not(feature = "python"))]
 pub mod atom_bridge {
+    use axum::response::Response;
+
     pub struct AtomBridgeRuntime {
         pub served_model_name: String,
-        #[allow(dead_code)]
         never: std::convert::Infallible,
+    }
+
+    /// The bridge's `/kv_transfer_info`, which the server routes to a runtime: never here.
+    pub(crate) async fn kv_transfer_info(runtime: &AtomBridgeRuntime) -> Response {
+        match runtime.never {}
+    }
+
+    /// The bridge's `/server_info`: as `kv_transfer_info`.
+    pub(crate) async fn server_info(runtime: &AtomBridgeRuntime) -> Response {
+        match runtime.never {}
     }
 }
 pub mod atom_worker;

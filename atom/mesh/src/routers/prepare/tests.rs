@@ -1298,33 +1298,39 @@ mod h_prepare_chat_generate {
     #[test]
     fn test_only_a_dialect_listing_openers_reads_the_prompts_opener() {
         // The test template renders `user: <content>`, so this prompt ends
-        // on `<think>`.
-        let opened = || {
+        // on `marker`.
+        let opened = |marker: &str| {
             Arc::new(ChatCompletionRequest {
                 model: "m".to_string(),
                 messages: vec![ChatMessage::User {
-                    content: MessageContent::Text("hi <think>".to_string()),
+                    content: MessageContent::Text(format!("hi {marker}")),
                     name: None,
                 }],
                 ..Default::default()
             })
         };
         let components = test_mocks::app_context_with_hf_tokenizer("m");
-        let (_, grpc) = prepare_chat(opened(), None, Some("m".into()), components.as_ref())
-            .expect("HF tokenizer must succeed");
+        let prepared = |marker: &str| {
+            prepare_chat(opened(marker), None, Some("m".into()), components.as_ref())
+                .expect("HF tokenizer must succeed")
+                .1
+        };
         assert_eq!(
-            grpc.prompt_opener, None,
+            prepared("<think>").prompt_opener,
+            None,
             "gRPC routing keeps its parsers' start"
         );
-        // The ATOM bridge's profile lists `<think>`.
+        // The ATOM bridge's profile lists the markers ATOM hands it, each read.
+        let markers = ["<|open|>think<|sep|>", "<mm:think>", "<think>"];
         let bridge = ModelProfile {
             template: Some("the router's".into()),
-            ..ModelProfile::bridge(&components, Vec::new())
+            ..ModelProfile::bridge(&components, Vec::new(), markers.map(String::from).to_vec())
         };
         components.model_profiles.insert("m", bridge);
-        let (_, bridge) = prepare_chat(opened(), None, Some("m".into()), components.as_ref())
-            .expect("HF tokenizer must succeed");
-        assert_eq!(bridge.prompt_opener.as_deref(), Some("<think>"));
+        for marker in markers {
+            assert_eq!(prepared(marker).prompt_opener.as_deref(), Some(marker));
+        }
+        assert_eq!(prepared("<other:think>").prompt_opener, None);
     }
 
     #[test]
