@@ -97,6 +97,21 @@ def _log_no_row_kernel(hidden_size: int, hc_count: int) -> None:
     )
 
 
+@functools.cache
+def _log_aiter_hc(on: bool, hidden_size: int, hc_count: int, hc_lowrank: int) -> None:
+    logger.info(
+        "Hyper-connection of %d x %d, low rank %d: aiter gated-residual mix %s",
+        hc_count,
+        hidden_size,
+        hc_lowrank,
+        (
+            f"up to {envs.ATOM_QWEN4_EXP_AITER_HC_ROWS} rows"
+            if on
+            else "off (needs 80-CU gfx942, this geometry and pack_gr_decode_weights)"
+        ),
+    )
+
+
 class Qwen4ExpGroupedRMSNorm(nn.Module):
     """Per-HC-stream Gemma norm, with checkpoint-native full-width weights."""
 
@@ -138,6 +153,8 @@ class Qwen4ExpHyperConnection(nn.Module):
         rows = envs.ATOM_QWEN4_EXP_AITER_HC_ROWS
         fits = rows and _aiter_gr_fits(hidden_size, hc_count, hc_lowrank)
         self.aiter_rows_max = rows if fits else 0
+        if rows:
+            _log_aiter_hc(bool(fits), hidden_size, hc_count, hc_lowrank)
         self.aiter_weights = None
         self.hc_norm = Qwen4ExpGroupedRMSNorm(
             self.hc_dim, group_size=hidden_size, eps=eps

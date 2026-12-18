@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Qwen4Exp's fused hyper-connection mix through aiter's FlyDSL gated-residual
 op on MI308X: which batches take it, and that it matches norm + GEMMs."""
 
@@ -50,6 +52,34 @@ def _hc(monkeypatch, module, rows, has_block_inject):
 def _rel(a, b):
     a, b = a.float(), b.float()
     return ((a - b).norm() / b.norm()).item()
+
+
+@pytest.mark.parametrize(
+    "gfx, cus, hc, hidden, lowrank, has_op, fits",
+    [
+        ("gfx942", 80, HC, HIDDEN, LOWRANK, True, True),
+        ("gfx942", 304, HC, HIDDEN, LOWRANK, True, False),
+        ("gfx950", 80, HC, HIDDEN, LOWRANK, True, False),
+        ("gfx942", 80, 3, HIDDEN, LOWRANK, True, False),
+        ("gfx942", 80, HC, HIDDEN + 256, LOWRANK, True, False),
+        ("gfx942", 80, HC, HIDDEN, 16, True, False),
+        ("gfx942", 80, HC, HIDDEN, 544, True, False),
+        ("gfx942", 80, HC, HIDDEN, LOWRANK, False, False),
+    ],
+)
+def test_aiter_op_only_on_the_mi308x_geometry(
+    monkeypatch, gfx, cus, hc, hidden, lowrank, has_op, fits
+):
+    module = gpu_stack_import("atom.model_ops.qwen4_exp.hyperconnection")
+    chip_info = gpu_stack_import("aiter.jit.utils.chip_info")
+    monkeypatch.setattr(chip_info, "get_gfx", lambda: gfx)
+    monkeypatch.setattr(chip_info, "get_cu_num", lambda: cus)
+    monkeypatch.setattr(module, "_aiter_gr", lambda: object() if has_op else None)
+    module._aiter_gr_fits.cache_clear()
+    try:
+        assert module._aiter_gr_fits(hidden, hc, lowrank) is fits
+    finally:
+        module._aiter_gr_fits.cache_clear()
 
 
 @pytest.mark.parametrize("m", [1, 3, 8, ROWS, ROWS + 1])
