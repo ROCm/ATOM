@@ -1360,6 +1360,93 @@ mod tests {
         assert_eq!(hits, [hit(12), hit(0), hit(12)]);
     }
 
+    /// A rank is not one of the ranks it copies from: its own lane is left out of its peers',
+    /// so the one probe of its group ends where no other pool holds a block. A rank that
+    /// holds the prompt's second block, beside a peer that holds the first and the third,
+    /// copies the first and then finds its own second; the third is past the probe's end.
+    #[tokio::test]
+    async fn a_rank_is_not_counted_among_the_ranks_it_copies_from() {
+        let monitor = KvEventMonitor::start().unwrap();
+        let urls: Vec<String> = (0..2)
+            .map(|rank| format!("http://127.0.0.1:8000@{rank}"))
+            .collect();
+        for (rank, url) in urls.iter().enumerate() {
+            // Its engine never binds, so only the test writes the rank's lane.
+            let source = KvEventSource {
+                endpoint: "tcp://127.0.0.1:1".into(),
+                topic: "kv".into(),
+                block_size: 4,
+                kv_pool: Some(KvPoolReport {
+                    backend: "umbp_pool".into(),
+                    address: "unix:///a".into(),
+                    group: "atom-5f0e3c9a2b7d41e6".into(),
+                    transport: "ipc".into(),
+                    share_ratio: 1.0,
+                    fetch: true,
+                }),
+                ..Default::default()
+            };
+            monitor.attach(url, "model", "regular", rank as u32, source);
+        }
+        connect(&monitor, &urls, true);
+        let prompt: Vec<u32> = (1..=13).collect();
+        // The first `blocks` blocks of the prompt's chain, then the block at `gone` removed.
+        let held = |blocks: usize, gone: u64| {
+            let stored = KvEvent::Stored {
+                parent: None,
+                blocks: (0..blocks)
+                    .map(|b| StoredBlock {
+                        hash: EngineHash(b as u64 + 1),
+                        tokens: prompt[b * 4..(b + 1) * 4].into(),
+                    })
+                    .collect(),
+            };
+            let removed = KvEvent::Removed {
+                hashes: vec![EngineHash(gone + 1)],
+            };
+            vec![stored, removed]
+        };
+        // Rank 0 holds the first and the third block, rank 1 the second.
+        for (rank, events) in [(0, held(3, 1)), (1, held(2, 0))] {
+            let subscription = monitor.subscriptions.get(&urls[rank]).unwrap();
+            let holder = subscription.holder.clone().unwrap();
+            drop(subscription);
+            holder.write(false, events).await;
+        }
+        // The writer counts a rank's blocks once it has applied the rank's batch.
+        let indexed = || -> Vec<Option<u64>> {
+            let sources = monitor.sources();
+            sources.iter().map(|source| source.indexed_blocks).collect()
+        };
+        for _ in 0..500 {
+            if indexed() == [Some(2), Some(1)] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(indexed(), [Some(2), Some(1)]);
+        let workers: Vec<Arc<dyn Worker>> = (urls.iter())
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .collect();
+        matched(&monitor, &prompt, &workers, &[Some(4), Some(0)]).await;
+        let counted = TierWeights {
+            shared: 0.9,
+            ..Default::default()
+        };
+        let hit = |device, shared| {
+            Some(TieredHit {
+                device,
+                shared,
+                stored: Some(0),
+            })
+        };
+        // Rank 1 copies the first block from rank 0 and finds its own second after it; its
+        // probe ended there, so rank 0's third is not reached. Rank 0 copies rank 1's
+        // second and finds its own third.
+        let hits = monitor.tiered_hits(&prompt, &workers, &counted);
+        assert_eq!(hits, [hit(4, 8), hit(0, 8)]);
+    }
+
     /// A rank that keeps some of its blocks private adds none to what its group holds, as
     /// its events do not say which it shares, and copies in what the others hold. A rank
     /// that does not copy in is copied from all the same.
