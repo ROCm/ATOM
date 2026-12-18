@@ -237,28 +237,24 @@ reasoning; allow for long outputs at C1.
 
 AgentX, 3,600 s per point, MI355X TP8, plugin_poc `f58ed8c0`, forced AL 2.94.
 P90 interactivity and E2E-normalized interactivity are in tok/s/user (higher is
-better). The ATOM trees are main of 2026-12-15 to 2026-12-17:
-
-- C1, C2: ATOM `b8ec29044` (main at `f3f064817` plus the FP4 prefill indexer
-  changes)
-- C24: ATOM main `038724462`
+better). Every number is ATOM main `68f3f4992e` (2026-12-17), set up as in
+sections 1-3; each row is one hour on one node.
 
 | Concurrency | Configuration | P90 interactivity | E2E-norm | SGLang on MI355X (InferenceX public), P90 | ATOM vs SGLang |
 |---|---|---:|---:|---:|---:|
-| C1 | TP8, mono, MTP3 | 390.90 | 216.30 | 385.4 | +1.4% |
-| C2 | TP8, mono, MTP3 | 311.67 | 172.50 | 306.2 | +1.8% |
-| C24 | TP8 + DCP8, MTP3 | 73.05 | 58.14 | 40.6 | +79.9% |
+| C1 | TP8, mono, MTP3 | 391.96 | 176.55 | 385.4 | +1.7% |
+| C2 | TP8, mono, MTP3 | 309.87 | 174.26 | 306.2 | +1.2% |
+| C24 | TP8 + DCP8, MTP3 | 73.76 | 58.93 | 40.6 | +81.7% |
 
-- C2: a 900 s run on the same tree gave 326.01.
-- C24: one hour on the tree above; 21 one-hour runs of the same configuration
-  on an older ATOM tree ranged from 71.8 to 75.6.
+- C24: five one-hour runs of main (`038724462` to `68f3f4992e`) on four nodes
+  ranged from 73.05 to 74.48.
 - The SGLang column is the public InferenceX number for GLM-5.3 on MI355X; it
   was not re-measured here.
 
-Accuracy (GSM8K, C1 configuration, real MTP3 verification, first 400
+Accuracy (GSM8K, C1 configuration, real MTP3 verification, all 1,319
 questions, 5-shot chat completions):
 
 | Filter | Value |
 |---|---:|
-| strict-match | 0.9900 |
-| flexible-extract | 0.9900 |
+| strict-match | 0.9742 |
+| flexible-extract | 0.9742 |
