@@ -1012,6 +1012,8 @@ class ModelRunner:
     _relocate_stream: "torch.cuda.Stream | None" = None
 
     def __init__(self, rank: int, config: Config):
+        # This process was spawned: it loads the extensions (ATOM_EXTENSIONS) itself.
+        extensions.load_extensions()
         ep_load_dump_dir = envs.ATOM_EP_LOAD_DUMP_DIR
         if ep_load_dump_dir:
             if getattr(self.forward, "__func__", None) is not ModelRunner.forward:
@@ -1021,8 +1023,6 @@ class ModelRunner:
                 )
             if config.enable_tbo or config.enable_tbo_decode:
                 raise ValueError("ATOM_EP_LOAD_DUMP_DIR does not support TBO")
-        # This process was spawned: it loads the extensions (ATOM_EXTENSIONS) itself.
-        extensions.load_extensions()
         self.config = config
         self.structured_output = None
         self.structured_compile_executor = None
