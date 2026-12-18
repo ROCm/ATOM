@@ -1545,12 +1545,12 @@ def _store_tier():
     return KVConnectorFactory.offload_tier(config)
 
 
-def _resume(interval, *, needs=True, rebuilds=False, backoff=128, grid=256):
+def _resume(interval, *, needs=True, tail=0, backoff=128, grid=256):
     """An engine's `PrefixResume`: by default a state resumed only from a
     checkpoint (Kimi-K3's KDA), 128-token hash blocks, anchors on a 256 grid."""
     from atom.kv_transfer.offload.tier import PrefixResume
 
-    return PrefixResume(needs, interval, rebuilds, backoff, grid)
+    return PrefixResume(needs, interval, tail, backoff, grid)
 
 
 def _moved_charge(tier, resume, history, extended):
@@ -1572,9 +1572,12 @@ def _moved_charge(tier, resume, history, extended):
 @pytest.mark.parametrize(
     "resume,queued",
     [
-        # No state, or one rebuilt without a checkpoint: the whole hit loads.
+        # No state: the whole hit loads.
         (_resume(0, needs=False), 256),
-        (_resume(0, rebuilds=True), 256),
+        # Rebuilt on a fresh slot `tail` tokens before the prompt's end, floored
+        # to the chunk (`_rebuild_boundary`): 8448 - 128 -> 8192, - 512 -> 7936.
+        (_resume(0, tail=128), 256),
+        (_resume(0, tail=512), 512),
         # Checkpointing off: the connector refuses the KV-only load, and the
         # destination prefills everything.
         (_resume(0), 8448),
@@ -1609,12 +1612,19 @@ def test_an_lmcache_mp_hit_is_credited_only_at_a_stored_state_image(resume, queu
     assert _moved_charge(tier, resume, 16384, 16640) == queued
 
 
-@pytest.mark.parametrize(
-    "resume,credit", [(_resume(0, needs=False), 8192), (_resume(0), 0)]
-)
+_LOCAL_CREDIT_CASES = [
+    (_resume(0, needs=False), 8192),
+    # Checkpointing off: `_gated_hit` finds no checkpoint even in HBM, and a
+    # rebuild applies only past the HBM hit (`_rebuild_boundary`).
+    (_resume(0), 0),
+    (_resume(0, tail=128), 0),
+    # On: the producer's prompt-end anchor, as for a tier hit.
+    (_resume(8192), 7936),
+]
+
+
+@pytest.mark.parametrize("resume,credit", _LOCAL_CREDIT_CASES)
 def test_a_local_hit_is_credited_only_where_its_state_resumes(resume, credit):
-    """With checkpointing off a stateful request resumes nothing even from its
-    owner's HBM (`_gated_hit` finds no checkpoint)."""
     mgr = _make_spread_mgr(n_ranks=2, tier=_store_tier())
     mgr._record_ready_payload({"prefix_resume": resume})
     (owner,) = _route(mgr, [_chain_seq(1, 8192)])
@@ -1624,8 +1634,32 @@ def test_a_local_hit_is_credited_only_where_its_state_resumes(resume, credit):
     assert _est(mgr, seq) == credit
 
 
+def test_ranks_reporting_different_prefix_resumes_refuse_to_start():
+    mgr = _make_spread_mgr(n_ranks=2, tier=_store_tier())
+    mgr._record_ready_payload({"prefix_resume": _resume(8192)})
+    with pytest.raises(ValueError, match="DP ranks disagree"):
+        mgr._record_ready_payload({"prefix_resume": _resume(-1)})
+
+
+def test_share_cache_keeps_the_owner_edge_its_local_credit_was_resumed_at():
+    """The engine reports the anchor it resumed at as the reuse: a local
+    credit above it would read as a stale edge and drop the owner's holder."""
+    from atom.model_engine.dp_routing.share_cache import ShareCacheRouter
+
+    router = ShareCacheRouter(
+        _store_tier().with_prefix_resume(_resume(8192)), backlog_req_equiv=0
+    )
+    first = _chain_seq(1, 8192)
+    router.charge(first.id, router.place(first, 0, 2).credit)
+    router.prefill_complete(first.id)
+    seq = _chain_seq(2, 8448)
+    assert router.place(seq, 0, 2).credit == 7936
+    assert not router.note_reuse(seq.id, 7936)
+
+
 @pytest.mark.parametrize(
-    "resume,credit", [(_resume(0, needs=False), 8192), (_resume(0), 0)]
+    "resume,credit",
+    [(_resume(0, needs=False), 8192), (_resume(0), 0), (_resume(8192), 7936)],
 )
 def test_share_cache_credits_only_a_restorable_state(resume, credit):
     from atom.model_engine.dp_routing.share_cache import ShareCacheRouter

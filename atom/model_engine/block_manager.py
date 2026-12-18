@@ -7,7 +7,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from itertools import islice
-from math import inf, isinf
+from math import gcd, inf, isinf
 from time import monotonic
 from typing import Any
 from weakref import WeakKeyDictionary
@@ -881,20 +881,27 @@ class BlockManager:
             )
         )
         # The room `_record_checkpoint_end` and `checkpoint_limit` leave behind a
-        # checkpoint; `inf` means no class can keep one at all.
-        room = min((c.successor_room for c in self.state_caches), default=inf)
+        # checkpoint. A resume needs every class's, so the widest room bounds
+        # the anchor; `inf`: some class keeps none at all.
+        room = max((c.successor_room for c in self.state_caches), default=inf)
         interval = self.state_checkpoint_interval_tokens
         if isinf(room):
             interval, room = 0, 0
         room = max(room, self.min_final_prefill_rows, self.state_checkpoint_end_margin)
+        backoff = max(hbs, -(-int(room) // hbs) * hbs)
+        if self.plans_midstep:
+            # A readable forward files the anchor at its own grid position at
+            # or below it (`midstep_positions`).
+            backoff += self.midstep_grid - gcd(self.midstep_grid, hbs)
         chunk = self._joint_chunk_tokens
+        rebuild_tail = 0
+        if self.state_rebuild is not None and self.state_offload is not None:
+            rebuild_tail = self.state_rebuild.tokens
         return PrefixResume(
             needs_checkpoint=bool(needs_checkpoint),
             checkpoint_interval=interval,
-            rebuilds_on_load=(
-                self.state_rebuild is not None and self.state_offload is not None
-            ),
-            anchor_backoff_tokens=max(hbs, -(-int(room) // hbs) * hbs),
+            rebuild_tail_tokens=rebuild_tail if chunk > 0 else 0,
+            anchor_backoff_tokens=backoff,
             anchor_grid_tokens=chunk if chunk > hbs and chunk % hbs == 0 else hbs,
         )
 

@@ -28,6 +28,7 @@ from atom.config import Config
 from atom.distributed.kv_events import offset_endpoint
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
+from atom.kv_transfer.offload.tier import PrefixResume
 from atom.model_engine.capabilities import (
     WEIGHT_RELOAD_FEATURE,
     pcp_group_size_of,
@@ -338,6 +339,8 @@ class CoreManager:
     _bp_depth = 0
     # No prefix router, and so no backlog ledger, unless __init__ builds one.
     _prefix_router = None
+    # The engines' `PrefixResume` (READY), once one has reported.
+    _prefix_resume = None
     # What `_get_dp_policy` builds its session policy with; chosen at startup
     # (`dp_routing/prefix_owner.py`).
     _session_policy = SessionPolicy
@@ -867,9 +870,19 @@ class CoreManager:
         else:
             self.max_pool_tokens = min(self.max_pool_tokens, reported)
 
-    def _narrow_prefix_credit(self, resume) -> None:
+    def _narrow_prefix_credit(self, resume: PrefixResume) -> None:
         """Credit only the prefix a resume can restore the state at
-        (`OffloadTierProfile.with_prefix_resume`)."""
+        (`OffloadTierProfile.with_prefix_resume`). Every rank must report the
+        same: one profile serves them all."""
+        if self._prefix_resume is not None:
+            if resume != self._prefix_resume:
+                raise ValueError(
+                    "DP ranks disagree on what resuming a cached prefix needs "
+                    f"({self._prefix_resume} vs {resume}); shared-prefix DP "
+                    "routing needs one configuration on every rank"
+                )
+            return
+        self._prefix_resume = resume
         router = self._prefix_router
         before = router.tier
         router.tier = before.with_prefix_resume(resume)
@@ -878,7 +891,9 @@ class CoreManager:
                 "Shared-prefix DP routing credits no cached prefix: the "
                 "model's per-request state is resumed only from a checkpoint, "
                 "and state checkpointing is off "
-                "(--state-checkpoint-interval-tokens resolves to 0)"
+                "(--state-checkpoint-interval-tokens resolves to 0). Placement "
+                "still keeps a request on its prefix's rank, for no reuse: use "
+                "--dp-load-balance least_tokens, or turn checkpointing on"
             )
         elif before.restores_state and not router.tier.restores_state:
             logger.warning(

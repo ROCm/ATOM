@@ -5690,6 +5690,24 @@ class TestPrefixResume:
         # No state tier hosted: anchors stay on the hash-block grid.
         assert paged.prefix_resume.anchor_grid_tokens == BLOCK
 
+    def test_anchor_backoff_covers_a_midstep_snap(self):
+        """A readable forward on a 4-block grid files the anchor up to three
+        blocks lower (`snap_midstep_position`)."""
+        readable = StateRuntime(
+            transfer=StateTransfer.copy(
+                PAGED_COPY_SPEC.layout_id,
+                readable_midstep=True,
+                midstep_grid=4 * BLOCK,
+                midstep_min_offset=3,
+            ),
+            checkpoint_spec=PAGED_COPY_SPEC,
+        )
+        bm = make_block_manager(
+            paged_copy_config(state_checkpoint_interval_tokens=8),
+            state_runtime=readable,
+        )
+        assert bm.prefix_resume.anchor_backoff_tokens == 4 * BLOCK
+
     @pytest.mark.parametrize(
         "runtime,pool_entries,needs",
         [
@@ -5707,3 +5725,108 @@ class TestPrefixResume:
             ckpt_config(pool_entries=pool_entries), state_runtime=runtime
         )
         assert bm.prefix_resume.needs_checkpoint is needs
+
+
+class TestRouterCreditContract:
+    """DP routing's credit, from `prefix_resume` alone, against what the same
+    BlockManager resumes a continuation at: never above it. Guards the two
+    halves (`OffloadTierProfile.with_prefix_resume`, `_record_checkpoint_end`)
+    from drifting apart. Block 16, a 64-token chunk."""
+
+    BLOCK = 16
+    CHUNK = 64
+
+    @pytest.fixture(autouse=True)
+    def _env(self, monkeypatch):
+        monkeypatch.delenv("ATOM_STATE_CHECKPOINT_DEMAND", raising=False)
+        self._monkeypatch = monkeypatch
+        self._next_token = iter(range(1000, 10**7))
+
+    def _fresh(self, n):
+        return [next(self._next_token) for _ in range(n)]
+
+    def _bm(self, runtime, *, margin=0, interval=-1, grid=False, pool=None):
+        self._monkeypatch.setenv("ATOM_STATE_CHECKPOINT_END_MARGIN", str(margin))
+        bm = make_block_manager(
+            ckpt_config(
+                kv_cache_block_size=self.BLOCK,
+                num_kvcache_blocks=600,
+                max_num_batched_tokens=4096,
+                max_model_len=4096,
+                pool_entries={"state": 8} if pool is None else pool,
+                state_checkpoint_interval_tokens=interval,
+                state_checkpoint_demand=False,
+            ),
+            state_runtime=runtime,
+        )
+        if grid:
+            # As in `_grid_bm`: anchors floored to a state tier's chunk.
+            bm._joint_chunk_tokens = self.CHUNK
+        return bm
+
+    def _run(self, bm, tokens, stateful):
+        """Admit, prefill on the checkpoint cuts, finish; the tokens resumed."""
+        seq = Sequence(tokens, self.BLOCK, has_per_req_cache=stateful)
+        hit = bm.can_allocate(seq)
+        assert hit >= 0
+        assert bm.allocate(seq, hit)
+        resumed = seq.num_cached_tokens
+        while seq.num_cached_tokens < seq.num_prompt_tokens:
+            start = seq.num_cached_tokens
+            target = bm.checkpoint_cut(seq, start, seq.num_prompt_tokens)
+            chunk = (target or seq.num_prompt_tokens) - start
+            bm.hash_blocks(seq, chunk, start_tokens=start)
+            seq.num_cached_tokens = start + chunk
+            bm.take_state_maintenance_ops()
+            bm.complete_previous_state_batch()
+        bm.deallocate(seq)
+        return resumed
+
+    def _credits(self, bm, prompt):
+        """(local, tier) credit for resending `prompt` and continuing it."""
+        from atom.kv_transfer.offload.tier import OffloadTierProfile
+
+        profile = OffloadTierProfile(True, 0, self.CHUNK, True).with_prefix_resume(
+            bm.prefix_resume
+        )
+        hit = len(prompt) // self.BLOCK * self.BLOCK
+        return (
+            profile.resumable_local(hit),
+            profile.loadable_tokens(0, hit, len(prompt) + 80),
+        )
+
+    @pytest.mark.parametrize("length", range(64, 64 + 2 * 64 + 1, 7))
+    @pytest.mark.parametrize("margin", [0, 5, 20])
+    @pytest.mark.parametrize("interval,grid", [(-1, False), (-1, True), (32, True)])
+    def test_a_continuation_is_credited_no_more_than_it_resumes(
+        self, length, margin, interval, grid
+    ):
+        bm = self._bm(PAGED_COPY_RUNTIME, margin=margin, interval=interval, grid=grid)
+        prompt = self._fresh(length)
+        self._run(bm, prompt, True)
+        resumed = self._run(bm, prompt + self._fresh(80), True)
+        local, tier = self._credits(bm, prompt)
+        assert max(local, tier) <= resumed, (local, tier, resumed)
+
+    @pytest.mark.parametrize("length", range(64, 64 + 2 * 64 + 1, 7))
+    def test_a_stateless_continuation_is_credited_its_whole_hit(self, length):
+        bm = self._bm(DEFAULT_STATE_RUNTIME, pool={})
+        prompt = self._fresh(length)
+        self._run(bm, prompt, False)
+        resumed = self._run(bm, prompt + self._fresh(80), False)
+        local, tier = self._credits(bm, prompt)
+        assert local == resumed == len(prompt) // self.BLOCK * self.BLOCK
+        assert tier <= resumed
+
+    def test_known_gap_a_fork_point_hit_is_over_credited(self):
+        """KNOWN GAP, not a contract: two prompts sharing a 101-token head
+        part inside its seventh block, so the router's hit, 96, is no prompt's
+        end and has no anchor. With no interval and no demand rung nothing
+        below it is checkpointed either: the second resumes at 0, credited 80.
+        Fixing it needs the index to know where a prompt ended."""
+        bm = self._bm(PAGED_COPY_RUNTIME)
+        shared = self._fresh(6 * self.BLOCK + 5)
+        self._run(bm, shared + self._fresh(40), True)
+        resumed = self._run(bm, shared + self._fresh(40), True)
+        local, _tier = self._credits(bm, shared)
+        assert (local, resumed) == (5 * self.BLOCK, 0)
