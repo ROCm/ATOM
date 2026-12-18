@@ -184,11 +184,11 @@ floor were run again on 2026-12-18, interleaved:
 The revisions with ROCm/ATOM#4457 and ROCm/ATOM#4201 pass in every run, two
 runs at `3381c7e0` within 0.011 of the floor, and so do `10fb33f8d` and
 `ba306b728`, the two changes to `atom/` between `3381c7e0` and `9b009e92`. No revision up to
-`9b009e92` fails in every run: across these runs the step-1 entropy spans 0.567
-to 0.844, and a run near the floor can fall on either side of it. Only the
-image's ATOM, `cb55b491`, failed both of its runs; main changed `atom/` in 17
-commits between `9b009e92` and `cb55b491`, and the drop has not been tied to
-any single change. `k3_kl` stayed inside its band in every run.
+`9b009e92` fails in every run; `9b009e92` failed once in three runs. The
+image's ATOM, `cb55b491`, which main reached 17 `atom/` commits after
+`9b009e92`, failed both of its runs and passed in none, which these runs do not
+explain. Run-to-run spread near the floor might account for it; that is not
+confirmed. `k3_kl` stayed inside its band in every run.
 
 On 2026-12-17, the Kimi K3 SDDD example's Dockerfile, which runs the release
 AITER step with its own pin `c813348a`, was built without GPUs. Its default base,
