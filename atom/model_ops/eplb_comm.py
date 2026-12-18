@@ -80,7 +80,7 @@ _CCO_VMM_HEADROOM = 256 << 20
 _CCO_P2P_NUM_PROGRAMS = 16
 _CCO_P2P_BLOCK_ELEMS = 1024
 # MemoryDesc msgpack field indices (mori/io/common.hpp MSGPACK_DEFINE).
-# Temporary until mori.io exposes public fabric-handle / vpod accessors.
+# mori.io.MemoryDesc does not currently expose Python getters for these fields.
 _DESC_FABRIC_HANDLE = 10
 _DESC_VPOD_ID = 11
 
@@ -650,22 +650,41 @@ class _MoriIoSlabCommunicator(EplbCommunicator):
                 sizes.append(row_bytes)
 
         statuses: list[tuple[int, Any]] = []
-        for dst_rank, (l_offs, r_offs, sizes) in per_peer.items():
-            uid = self._engine.allocate_transfer_uid()
-            status = self._sessions[dst_rank].batch_write(l_offs, r_offs, sizes, uid)
-            statuses.append((dst_rank, status))
+        local_err: BaseException | None = None
+        try:
+            for dst_rank, (l_offs, r_offs, sizes) in per_peer.items():
+                uid = self._engine.allocate_transfer_uid()
+                status = self._sessions[dst_rank].batch_write(
+                    l_offs, r_offs, sizes, uid
+                )
+                statuses.append((dst_rank, status))
+        except (RuntimeError, OSError, ValueError) as exc:
+            local_err = exc
 
         for dst_rank, status in statuses:
-            status.Wait()
-            if not status.Succeeded():
-                raise RuntimeError(
-                    f"MoRIIO {self._BACKEND_TAG} EPLB batch_write rank "
-                    f"{self._rank} -> {dst_rank} failed: "
-                    f"code={status.Code()} msg={status.Message()}"
-                )
+            try:
+                status.Wait()
+                if not status.Succeeded() and local_err is None:
+                    local_err = RuntimeError(
+                        f"MoRIIO {self._BACKEND_TAG} EPLB batch_write rank "
+                        f"{self._rank} -> {dst_rank} failed: "
+                        f"code={status.Code()} msg={status.Message()}"
+                    )
+            except (RuntimeError, OSError, ValueError) as exc:
+                if local_err is None:
+                    local_err = exc
 
-        # 4. Post-write barrier: every incoming push has landed in recv_buffer.
-        _cpu_barrier(self._cpu_group)
+        # 4. Lockstep post-write barrier + error consensus: every incoming push
+        #    has landed in recv_buffer, and a single-rank failure fails every
+        #    peer immediately instead of stranding them until Gloo timeout.
+        any_failed = group_max(int(local_err is not None), self._cpu_group)
+        if local_err is not None:
+            raise local_err
+        if any_failed:
+            raise RuntimeError(
+                f"MoRIIO {self._BACKEND_TAG} EPLB transfer failed on a peer rank "
+                f"(rank={self._rank})"
+            )
 
     def close(self) -> None:
         self._sessions.clear()
@@ -1539,6 +1558,7 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
         self._sends = []
         slot = self._active_slot
         keepalive: list[torch.Tensor] = []
+        local_err: BaseException | None = None
         with _stream_ctx(self._stream):
             # 1. Every peer's active receive buffer slot is free to overwrite.
             with torch.profiler.record_function("eplb.cco.pre_barrier"):
@@ -1546,20 +1566,32 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
                 _cpu_barrier(self._cpu_group)
             # 2. Direct P2P writes into peers' symmetric LSA windows.
             with torch.profiler.record_function("eplb.cco.p2p_copy"):
-                if self._p2p_kernel is not None:
-                    keepalive = self._launch_p2p_kernel_copies(sends, slot)
-                else:
-                    peer_buffers = self._peer_buffers_by_slot[slot]
-                    for src_tensors, dst_rank, dst_slot in sends:
-                        for src_t, peer_t in zip(src_tensors, peer_buffers[dst_rank]):
-                            _as_flat_u8(peer_t[dst_slot]).copy_(
-                                _as_flat_u8(src_t), non_blocking=True
-                            )
-            # 3. Every push has landed in its receiver's buffer.
+                try:
+                    if self._p2p_kernel is not None:
+                        keepalive = self._launch_p2p_kernel_copies(sends, slot)
+                    else:
+                        peer_buffers = self._peer_buffers_by_slot[slot]
+                        for src_tensors, dst_rank, dst_slot in sends:
+                            for src_t, peer_t in zip(
+                                src_tensors, peer_buffers[dst_rank]
+                            ):
+                                _as_flat_u8(peer_t[dst_slot]).copy_(
+                                    _as_flat_u8(src_t), non_blocking=True
+                                )
+                    _sync_stream(self._stream)
+                except (RuntimeError, OSError, ValueError) as exc:
+                    local_err = exc
+                finally:
+                    keepalive.clear()
+            # 3. Lockstep post-write barrier + error consensus.
             with torch.profiler.record_function("eplb.cco.post_barrier"):
-                _sync_stream(self._stream)
-                keepalive.clear()
-                _cpu_barrier(self._cpu_group)
+                any_failed = group_max(int(local_err is not None), self._cpu_group)
+        if local_err is not None:
+            raise local_err
+        if any_failed:
+            raise RuntimeError(
+                f"MoRI CCO EPLB transfer failed on a peer rank (rank={self._rank})"
+            )
 
     def close(self) -> None:
         self._peer_buffers_by_slot.clear()

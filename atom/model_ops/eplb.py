@@ -1558,6 +1558,10 @@ class ExpertLoadMonitor:
         # ATOM_EPLB_DECODE_STATS: commit every real pass that ran tokens,
         # decode included, not only pure-prefill ones.
         self.count_all_steps: bool = bool(envs.ATOM_EPLB_DECODE_STATS)
+        # Set when TR_HYBRID token graphs are active so capture_cudagraph()'s
+        # decode warmup pass compiles the same RECORD=True kernel that the
+        # immediately following tr_graph=="record" pass captures.
+        self.tr_hybrid_capture: bool = False
         # Called with each real pass's counts (a placement policy's own
         # statistics, `set_pass_observer`).
         self._pass_observer = None
@@ -1657,9 +1661,12 @@ class ExpertLoadMonitor:
         ``_pass_observer`` (e.g. ``SwapPolicy``) is active, ``on_forward_end``
         discards decode counts anyway — so skipping ``RECORD`` on non-shared
         decode forwards avoids per-layer ``tl.histogram`` + ``tl.atomic_add``
-        work. During ``TokenGraph`` recording (``tr_graph == "record"``),
-        recording stays enabled because ``@token_graph(per_phase=False)``
-        models reuse the same captured token bucket for both decode and prefill.
+        work. During ``TokenGraph`` recording (``tr_graph == "record"``) and
+        its preceding ``TR_HYBRID`` warmup pass (``tr_hybrid_capture`` with
+        ``in_hipgraph`` and ``is_dummy_run``), recording stays enabled so
+        ``@token_graph(per_phase=False)`` buckets capture ``RECORD=True`` and
+        compile that specialization during warmup rather than inside
+        ``hipStreamBeginCapture``.
         """
         if not self.enabled or self._cur_pass_count is None:
             return False
@@ -1669,9 +1676,9 @@ class ExpertLoadMonitor:
         if fwd_ctx.tr_graph == "record":
             return True
         ctx = fwd_ctx.context
-        if ctx is None:
+        if ctx is None or ctx.is_prefill:
             return True
-        return bool(ctx.is_prefill)
+        return bool(self.tr_hybrid_capture and fwd_ctx.in_hipgraph and ctx.is_dummy_run)
 
     def on_forward_start(self) -> None:
         if not self.enabled or self._cur_pass_count is None:
@@ -2340,6 +2347,7 @@ class EPLBManager:
         self._check_decode_stats_layers(layers)
         monitor = ExpertLoadMonitor(enabled=True, window_size=self.monitor.window_size)
         monitor.count_all_steps = self.monitor.count_all_steps
+        monitor.tr_hybrid_capture = self.monitor.tr_hybrid_capture
         monitor.set_load_group(ep, cpu_group=self._eplb_main_cpu_group)
         draft = ExpertPlacement(monitor, RebalancePolicy(_placement_naive), "draft ")
         self._place(draft, layers)
@@ -3741,6 +3749,13 @@ def _get_configured_eplb_manager() -> EPLBManager | None:
         return None
     monitor = get_expert_load_monitor(
         enabled=True, window_size=cfg.eplb_config.load_window_size
+    )
+    comp_cfg = getattr(cfg, "compilation_config", None)
+    cg_mode = getattr(comp_cfg, "cudagraph_mode", None)
+    monitor.tr_hybrid_capture = bool(
+        not getattr(cfg, "enforce_eager", False)
+        and cg_mode is not None
+        and cg_mode.uses_tr_hybrid()
     )
     return get_eplb_manager(
         enabled=True,

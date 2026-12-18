@@ -738,6 +738,7 @@ def test_eplb_config_communicator_and_async_validation():
         from atom.model_ops import eplb
 
     mon = eplb.ExpertLoadMonitor(enabled=True, window_size=1)
+    bad_use_async: Any = "false"
     with pytest.raises(TypeError, match="use_async must be bool"):
         eplb.EPLBManager(
             enabled=True,
@@ -746,7 +747,7 @@ def test_eplb_config_communicator_and_async_validation():
             rebalance_min_balancedness=2.0,
             rebalance_balancedness_agg="min",
             communicator="symm_mem",
-            use_async="false",  # type: ignore[arg-type]
+            use_async=bad_use_async,
         )
 
 
@@ -1532,8 +1533,8 @@ def test_eplb_runtime_init_gloo_groups_monitor_and_singleton(monkeypatch):
        creates only 1 Gloo group.
     2. Init failure after communicator creation calls ``close()`` (no leak).
     3. ``ExpertLoadMonitor.all_reduce_counts`` on Gloo CPU group,
-       ``should_record_current_pass()`` + ``on_forward_start(is_prefill=...)`` +
-       ``TokenGraph`` ``tr_graph == "record"`` protection.
+       ``should_record_current_pass()`` + ``on_forward_start()`` +
+       ``TokenGraph`` ``tr_graph == "record"`` / ``TR_HYBRID`` warmup protection.
     4. Non-RCCL Gloo ``has_prefill`` reduction in ``on_forward_pass_end``.
     5. ``close_eplb_manager()``, ``get_eplb_manager()`` cache-key replacement,
        and ``_get_configured_eplb_manager()`` forwarding ``communicator``/``use_async``.
@@ -1701,15 +1702,40 @@ def test_eplb_runtime_init_gloo_groups_monitor_and_singleton(monkeypatch):
     mon.all_reduce_counts(torch.ones((1, 4), dtype=torch.int64))
     assert reduced_on == [("cpu", torch.distributed.ReduceOp.SUM, fake_main_pg)]
 
-    fake_fwd = SimpleNamespace(context=SimpleNamespace(is_prefill=False), tr_graph=None)
+    fake_fwd = SimpleNamespace(
+        context=SimpleNamespace(is_prefill=False, is_dummy_run=False),
+        tr_graph=None,
+        in_hipgraph=False,
+    )
     monkeypatch.setattr(eplb, "get_forward_context", lambda: fake_fwd)
     assert mon.should_record_current_pass() is False
-    # TokenGraph recording must keep RECORD=True even when is_prefill=False
+    assert eplb._route_tables(mgr.target, 0, torch.device("cpu")).load is None
+    # FULL cudagraph capture keeps RECORD=False on both warmup and capture
+    fake_fwd.in_hipgraph = True
+    fake_fwd.context.is_dummy_run = True
+    assert mon.should_record_current_pass() is False
+    assert eplb._route_tables(mgr.target, 0, torch.device("cpu")).load is None
+    # TR_HYBRID warmup and tr_graph=="record" capture both keep RECORD=True
+    mon.tr_hybrid_capture = True
+    assert mon.should_record_current_pass() is True
+    assert eplb._route_tables(mgr.target, 0, torch.device("cpu")).load is not None
+    fake_fwd.tr_graph = "record"
+    assert mon.should_record_current_pass() is True
+    assert eplb._route_tables(mgr.target, 0, torch.device("cpu")).load is not None
+    # Eager decode under TR_HYBRID still skips RECORD
+    fake_fwd.tr_graph = None
+    fake_fwd.in_hipgraph = False
+    fake_fwd.context.is_dummy_run = False
+    assert mon.should_record_current_pass() is False
+    assert eplb._route_tables(mgr.target, 0, torch.device("cpu")).load is None
+    mon.tr_hybrid_capture = False
+    # Explicit tr_graph=="record" keeps RECORD=True even if tr_hybrid_capture is False
     fake_fwd.tr_graph = "record"
     assert mon.should_record_current_pass() is True
     fake_fwd.tr_graph = None
     fake_fwd.context.is_prefill = True
     assert mon.should_record_current_pass() is True
+    assert eplb._route_tables(mgr.target, 0, torch.device("cpu")).load is not None
     fake_fwd.context.is_prefill = False
     mon._pass_observer = lambda *_a: None
     assert mon.should_record_current_pass() is True
@@ -1718,6 +1744,47 @@ def test_eplb_runtime_init_gloo_groups_monitor_and_singleton(monkeypatch):
     mon._cur_pass_count.fill_(7)
     mon.on_forward_start()
     assert int(mon._cur_pass_count.sum().item()) == 0
+
+    # 3b. _maybe_initialize_runtime with include_draft_layers=True + non-RCCL + Gloo barrier
+    new_group_calls.clear()
+    create_comm_kwargs.clear()
+    cfg_stub.eplb_config.include_draft_layers = True
+    draft_layer = _FakeLayer()
+    draft_layer.layer_id = 1
+
+    class _FakeDraftModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.moe = draft_layer
+
+    mon_draft = eplb.ExpertLoadMonitor(enabled=True, window_size=1)
+    mon_draft.tr_hybrid_capture = True
+    mgr_draft = eplb.EPLBManager(
+        enabled=True,
+        monitor=mon_draft,
+        rebalance_interval=1,
+        rebalance_min_balancedness=2.0,
+        rebalance_balancedness_agg="min",
+        communicator="symm_mem",
+        use_async=True,
+    )
+    reduced_on.clear()
+    try:
+        mgr_draft._maybe_initialize_runtime(
+            SimpleNamespace(
+                model=_FakeModel(), drafter=SimpleNamespace(model=_FakeDraftModel())
+            )
+        )
+        assert len(mgr_draft.placements) == 2
+        draft_p = mgr_draft.placements[1]
+        assert draft_p.monitor.tr_hybrid_capture is True
+        assert draft_p.communicator is not None
+        assert len(create_comm_kwargs) == 2
+        mgr_draft._migration_barrier()
+        assert any(dev == "cpu" and grp is fake_main_pg for dev, _op, grp in reduced_on)
+    finally:
+        cfg_stub.eplb_config.include_draft_layers = False
+        mgr_draft.close(timeout=5.0)
 
     # 4. Non-RCCL Gloo has_prefill in on_forward_pass_end
     reduced_on.clear()
@@ -1739,11 +1806,23 @@ def test_eplb_runtime_init_gloo_groups_monitor_and_singleton(monkeypatch):
     )
 
     # 5. Singleton get_eplb_manager cache-key, _get_configured_eplb_manager, close_eplb_manager
+    from atom.config import CUDAGraphMode
+
+    cfg_stub.enforce_eager = False
+    cfg_stub.compilation_config = SimpleNamespace(
+        cudagraph_mode=CUDAGraphMode.TR_HYBRID
+    )
     eplb.close_eplb_manager()
     m1 = eplb._get_configured_eplb_manager()
     assert m1 is not None
     assert m1.communicator_name == "symm_mem"
     assert m1.use_async is True
+    assert m1.monitor.tr_hybrid_capture is True
+    cfg_stub.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
+    assert eplb._get_configured_eplb_manager().monitor.tr_hybrid_capture is False
+    cfg_stub.compilation_config.cudagraph_mode = CUDAGraphMode.TR_HYBRID
+    cfg_stub.enforce_eager = True
+    assert eplb._get_configured_eplb_manager().monitor.tr_hybrid_capture is False
     closed_ids: list[int] = []
     monkeypatch.setattr(m1, "close", lambda: closed_ids.append(1))
     m2 = eplb.get_eplb_manager(
@@ -1762,3 +1841,221 @@ def test_eplb_runtime_init_gloo_groups_monitor_and_singleton(monkeypatch):
     eplb.close_eplb_manager()
     assert closed_ids == [1, 2]
     assert eplb._MANAGER is None
+
+
+def test_execute_single_rank_failure_lockstep_and_uniform_layout(monkeypatch):
+    """Single-rank transfer failure in MoRIIO or MoRI CCO ``execute()`` fails
+    every peer rank in lockstep instead of stranding peers in the post-barrier,
+    and ``_validate_uniform_layers`` rejects non-uniform layer shapes/dtypes."""
+    t_a = torch.zeros((2, 4), dtype=torch.float32)
+    t_b = torch.zeros((2, 4), dtype=torch.float16)
+    t_c = torch.zeros((2, 8), dtype=torch.float32)
+    eplb_comm._validate_uniform_layers([t_a], {0: [t_a], 1: [t_a.clone()]})
+    with pytest.raises(ValueError, match="uniform per-layer tensor layouts"):
+        eplb_comm._validate_uniform_layers([t_a], {0: [t_a], 1: [t_a, t_a]})
+    with pytest.raises(ValueError, match="uniform per-layer tensor layouts"):
+        eplb_comm._validate_uniform_layers([t_a], {0: [t_a], 1: [t_b]})
+    with pytest.raises(ValueError, match="uniform per-layer tensor layouts"):
+        eplb_comm._validate_uniform_layers([t_a], {0: [t_a], 1: [t_c]})
+
+    # MoRIIO: rank 0's batch_write fails while rank 1 has sends == []
+    world = _FakeMoriIoWorld()
+    group = _FakeCpuGroup(2)
+    rank_tls = threading.local()
+    _install_fake_dist(monkeypatch, group, rank_tls)
+    monkeypatch.setattr(eplb_comm, "get_ip", lambda: "127.0.0.1")
+
+    errors: dict[int, BaseException | None] = {}
+
+    def _moriio_worker(r: int) -> None:
+        rank_tls.rank = r
+        w = {0: [torch.full((2, 4), float(r), dtype=torch.float32)]}
+        comm = eplb_comm.MoriIoRdmaEplbCommunicator(
+            expert_weights_of_layer=w,
+            cpu_group=group,
+            rank=r,
+            world_size=2,
+            num_buffers=1,
+            mori_io_module=world,
+        )
+        try:
+            comm.set_transfer_context(recv_rows_by_rank=[{}, {0: 0}])
+            if r == 0:
+                sess = comm._sessions[1]
+                sess.batch_write = lambda *_a: _FakeStatus(ok=False, msg="nic-err")
+                comm.add_send(
+                    [w[0][0][0]],
+                    dst_rank=1,
+                    logical_expert_id=0,
+                    src_slot=0,
+                )
+            try:
+                comm.execute()
+                errors[r] = None
+            except RuntimeError as exc:
+                errors[r] = exc
+        finally:
+            comm.close()
+
+    _run_ranks(2, _moriio_worker, timeout=5.0, timeout_msg="MoRIIO post-barrier hung!")
+    assert isinstance(errors[0], RuntimeError) and "nic-err" in str(errors[0])
+    assert isinstance(errors[1], RuntimeError) and "peer rank" in str(errors[1])
+
+    # MoRI CCO: rank 0 raises inside P2P copy while rank 1 has sends == []
+    cco_world = _FakeCcoWorld(2)
+    cco_group = _FakeCpuGroup(2)
+    _install_fake_dist(monkeypatch, cco_group, rank_tls)
+    cco_errors: dict[int, BaseException | None] = {}
+
+    def _cco_worker(r: int) -> None:
+        rank_tls.rank = r
+        w = {0: [torch.full((2, 4), float(r), dtype=torch.float32)]}
+        comm = eplb_comm.MoriCcoSymmMemEplbCommunicator(
+            template_layer=w[0],
+            expert_weights_of_layer=w,
+            cpu_group=cco_group,
+            rank=r,
+            world_size=2,
+            num_buffers=1,
+            cco_comm=cco_world.make_comm(r),
+        )
+        try:
+            comm.set_transfer_context(recv_rows_by_rank=[{}, {0: 0}])
+            if r == 0:
+                comm._peer_buffers_by_slot[0][1] = [
+                    torch.zeros((2, 1), dtype=torch.float32)
+                ]
+                comm.add_send(
+                    [w[0][0][0]],
+                    dst_rank=1,
+                    logical_expert_id=0,
+                    src_slot=0,
+                )
+            try:
+                comm.execute()
+                cco_errors[r] = None
+            except RuntimeError as exc:
+                cco_errors[r] = exc
+        finally:
+            comm.close()
+
+    _run_ranks(2, _cco_worker, timeout=5.0, timeout_msg="MoRI CCO post-barrier hung!")
+    assert cco_errors[0] is not None
+    assert isinstance(cco_errors[1], RuntimeError) and "peer rank" in str(cco_errors[1])
+
+
+def test_on_forward_pass_end_async_polling_and_error_cleanup(monkeypatch):
+    """``EPLBManager.on_forward_pass_end()`` polls ``_async_worker``, returns
+    early while in progress, commits layers across steps, and calls
+    ``_emit_async_after()`` on worker error."""
+    with atom_without_aiter():
+        from atom.model_ops import eplb
+
+    mon = eplb.ExpertLoadMonitor(enabled=True, window_size=1)
+    mgr = eplb.EPLBManager(
+        enabled=True,
+        monitor=mon,
+        rebalance_interval=1,
+        rebalance_min_balancedness=2.0,
+        rebalance_balancedness_agg="min",
+        communicator="mori_cco",
+        use_async=True,
+    )
+    mgr._eplb_main_cpu_group = object()
+
+    after_events: list[tuple[dict, dict, bool]] = []
+    mgr.add_move_listener(
+        lambda _b: None, lambda b, a, c: after_events.append((b, a, c))
+    )
+
+    commits: list[int] = []
+    monkeypatch.setattr(mgr, "_commit_async_layer", lambda item: commits.append(item))
+
+    class _StubWorker:
+        def __init__(self) -> None:
+            self.in_progress = True
+            self.error: BaseException | None = None
+            self.step = 0
+
+        def try_consume_ready(self, cpu_group, commit_fn) -> bool:
+            assert cpu_group is mgr._eplb_main_cpu_group
+            if self.error is not None:
+                err = self.error
+                self.error = None
+                self.in_progress = False
+                raise err
+            self.step += 1
+            commit_fn(self.step)
+            if self.step >= 2:
+                self.in_progress = False
+            return True
+
+    worker = _StubWorker()
+    mgr._async_worker = worker
+    gmax_calls: list[int] = []
+    monkeypatch.setattr(eplb, "group_max", lambda v, _g: (gmax_calls.append(v) or v))
+
+    # Step 1: still in_progress -> returns early without running has_prefill reduction
+    mgr.on_forward_pass_end(local_has_prefill=True)
+    assert commits == [1]
+    assert gmax_calls == []
+
+    # Step 2: finishes commit (in_progress becomes False) -> proceeds to has_prefill
+    mgr.on_forward_pass_end(local_has_prefill=False)
+    assert commits == [1, 2]
+    assert gmax_calls == [0]
+
+    # Step 3: worker raises -> cleans stats and emits async after-listener
+    mgr.target.meta = SimpleNamespace(
+        physical_to_logical_map=torch.tensor([[0, 1]], dtype=torch.int32)
+    )
+    mgr.target.layers = {0: "layer0"}
+    mgr._async_active_placement = mgr.target
+    mgr._async_announced_layers = [0]
+    mgr._async_rebalance_stats = {"t0": 0.0}
+    worker.in_progress = False
+    worker.error = RuntimeError("worker-boom")
+    with pytest.raises(RuntimeError, match="worker-boom"):
+        mgr.on_forward_pass_end(local_has_prefill=False)
+    assert mgr._async_rebalance_stats is None
+    assert mgr._async_active_placement is None
+    assert after_events == [({0: "layer0"}, {0: [0, 1]}, False)]
+
+
+def test_model_runner_exit_closes_eplb_before_destroy_dist_env(monkeypatch):
+    """``ModelRunner.exit()`` invokes ``close_eplb_manager()`` before
+    ``destroy_dist_env()``, including when an earlier transport close raises."""
+    with atom_without_aiter():
+        from atom.model_engine import model_runner as mr_mod
+
+    order: list[str] = []
+    monkeypatch.setattr(mr_mod, "get_kvconnector", lambda: None)
+    monkeypatch.setattr(
+        mr_mod, "close_eplb_manager", lambda: order.append("close_eplb")
+    )
+    monkeypatch.setattr(
+        mr_mod, "destroy_dist_env", lambda: order.append("destroy_dist")
+    )
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: order.append("empty_cache"))
+    monkeypatch.setattr(mr_mod.envs, "ATOM_MORI_V2", False)
+
+    # Normal teardown order
+    runner = object.__new__(mr_mod.ModelRunner)
+    runner.still_running = True
+    runner.vision_embeddings = {}
+    runner.structured_compile_executor = None
+    assert runner.exit() is True
+    assert order == ["close_eplb", "destroy_dist", "empty_cache"]
+
+    # Error in sp_mega_moe.close() still runs close_eplb_manager() before destroy_dist_env()
+    order.clear()
+    runner2 = object.__new__(mr_mod.ModelRunner)
+    runner2.still_running = True
+    runner2.vision_embeddings = {}
+    runner2.structured_compile_executor = None
+    runner2.sp_mega_moe = SimpleNamespace(
+        close=lambda: (_ for _ in ()).throw(RuntimeError("sp-close-fail"))
+    )
+    with pytest.raises(RuntimeError, match="sp-close-fail"):
+        runner2.exit()
+    assert order == ["close_eplb", "destroy_dist", "empty_cache"]
