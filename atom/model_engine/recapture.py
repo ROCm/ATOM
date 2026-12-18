@@ -413,29 +413,41 @@ class EngineRecapture:
                     timeout=capture_timeout,
                     dp_sync=True,
                 )
-            except TimeoutError:
+                engines = [
+                    {"engine": i, **reply["result"]} for i, reply in enumerate(replies)
+                ]
+            except TimeoutError as exc:
+                engines = [
+                    {
+                        "engine": i,
+                        "status": "wedged",
+                        "graphs": "failed",
+                        "capture_s": time.perf_counter() - drained,
+                        "error": f"not all engines answered: {exc}",
+                        "restart_required": True,
+                    }
+                    for i in range(self._engine_count(engine))
+                ]
+            if any(e["status"] == "wedged" or e["restart_required"] for e in engines):
                 self.wedged_scope = scope.pop_all()
-                raise
-            engines = [
-                {"engine": idx, **reply["result"]} for idx, reply in enumerate(replies)
-            ]
-            statuses = {e["status"] for e in engines}
-            restart_required = any(e["restart_required"] for e in engines)
-            if restart_required:
-                self.wedged_scope = scope.pop_all()
-            if statuses == {"refused"}:
-                reasons = sorted({e["error"] for e in engines if e["error"]})
-                raise RuntimeError(
-                    "; ".join(reasons) or "an engine refused to recapture"
+            elif any(e["status"] == "refused" for e in engines):
+                reasons = "; ".join(
+                    sorted(
+                        {
+                            e["error"]
+                            for e in engines
+                            if e["status"] == "refused" and e.get("error")
+                        }
+                    )
                 )
-        done = time.perf_counter()
+                raise RuntimeError(reasons or "recapture refused")
         return {
             "recaptured": all(e["status"] == "ok" for e in engines),
-            "restart_required": restart_required,
+            "restart_required": any(e["restart_required"] for e in engines),
             "phases": {
                 "drain_s": drained - started,
-                "capture_s": done - drained,
-                "total_s": done - started,
+                "capture_s": max(e["capture_s"] for e in engines),
+                "total_s": time.perf_counter() - started,
             },
             "engines": engines,
         }
