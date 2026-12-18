@@ -777,7 +777,7 @@ def test_local_context_lens_refuses_a_multi_token_step_with_nothing_published():
 
 
 @pytest.mark.parametrize("world", [2, 8])
-def test_merge_launches_the_fused_kernel_count(world, request):
+def test_merge_launches_the_fused_kernel_count(world):
     """The merge must stay at 2 device kernels (select, pack).
 
     The sequence it replaced was ~16, and every correctness assertion above would
@@ -788,13 +788,6 @@ def test_merge_launches_the_fused_kernel_count(world, request):
     op at rows=128. Each pack block now recomputes the prefix it needs in
     parallel, so a regression back to a separate scan kernel trips this.
     """
-    from gpu_profiler_env import profiler_records_gpu_events, rerun_with_gpu_events
-
-    if not profiler_records_gpu_events():
-        # No kernel event to count here: count them in a child.
-        rerun_with_gpu_events(request)
-        return
-
     rows, k_loc, topk = 8, 256, 256
     gathered = torch.randn(rows, world * k_loc, device=DEV)
     local_idx = torch.stack(

@@ -228,9 +228,6 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
 
   build:
-    # The called workflow checks the wheel set is complete before it creates
-    # the release, so there is nothing to verify afterwards here: a release
-    # carrying only some of its flavors can no longer come into being.
     name: Build and publish the wheels
     needs: prepare
     if: ${{ needs.prepare.outputs.should_run == 'true' }}
@@ -246,4 +243,3 @@ jobs:
       # The scheduled release is the one caller that does want to publish.
       release_type: release
       commit: ${{ needs.prepare.outputs.release_tag }}
-      flavors: both

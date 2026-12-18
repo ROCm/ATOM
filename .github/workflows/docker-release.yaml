@@ -73,67 +73,19 @@ on:
         type: boolean
         default: false
 
-# The one live line, defined once for the whole workflow. It owns the unsuffixed
-# tags (latest, nightly_<ts>, vllm-latest, sglang-latest) because it is the
-# stable line; nothing else is built unless base_image_override names an image.
-# Named for the major only: the suffix/name agreement check below only fires on
-# a name carrying a minor (rocm[0-9]*.[0-9]*), and a stable line has no suffix.
+# The live line: it owns the unsuffixed tags (latest, nightly_<ts>, vllm-latest,
+# sglang-latest). base_image_override builds a one-off under a suffix instead.
 env:
   LINE_STABLE: rocm10
 
 jobs:
-  # Which lines this run builds. A separate job because `strategy.matrix` is
-  # evaluated before any step runs, so the list has to arrive as a `needs`
-  # output rather than be computed inside the build job.
-  plan:
-    name: Resolve which lines to build
-    runs-on: ubuntu-latest
-    outputs:
-      lines: ${{ steps.lines.outputs.lines }}
-    steps:
-      - name: Authorize manual run
-        if: ${{ github.event_name == 'workflow_dispatch' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ACTOR: ${{ github.triggering_actor }}
-        run: |
-          allowed="$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${ACTOR}/permission" \
-            --jq '.user.permissions.admin or .user.permissions.maintain')"
-          if [ "${allowed}" != "true" ]; then
-            echo "::error::A manual run of ${GITHUB_WORKFLOW} needs the maintain or admin role; ${ACTOR} has neither. Ask a maintainer to trigger it."
-            exit 1
-          fi
-      - name: Resolve lines
-        id: lines
-        run: |
-          set -euo pipefail
-          OVERRIDE="${{ inputs.base_image_override || '' }}"
-          if [ -n "${OVERRIDE}" ]; then
-            # A one-off build on a literal image reference, nothing else.
-            printf 'lines=["%s"]\n' "${OVERRIDE}" >> "${GITHUB_OUTPUT}"
-            echo "Lines: ${OVERRIDE} (base_image_override)"
-            exit 0
-          fi
-
-          # One live line, so there is nothing to select: a scheduled run and a
-          # manual run build the same thing. only_release_oot and
-          # only_release_sglang no longer pick a line, they only decide which
-          # layers that line publishes.
-          printf 'lines=["%s"]\n' "${LINE_STABLE}" >> "${GITHUB_OUTPUT}"
-          echo "Lines: ${LINE_STABLE}"
-
   docker-release:
     name: Nightly Docker Release
-    needs: plan
     runs-on: ${{ inputs.runner || 'linux-atom-mi35x-1' }}
     # Past the sum of the step limits below (build 300, test 60, vLLM 180,
     # SGLang 180): GitHub's 360-minute job default would cancel an uncached run
     # after the native tags are pushed and before the plugin layers.
     timeout-minutes: 780
-    strategy:
-      fail-fast: false
-      matrix:
-        base_image: ${{ fromJSON(needs.plan.outputs.lines) }}
 
     env:
       ATOM_REPO: "https://github.com/ROCm/ATOM.git"
@@ -148,6 +100,18 @@ jobs:
       SGLANG_VERSION: "0.5.22"
 
     steps:
+      - name: Authorize manual run
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.triggering_actor }}
+        run: |
+          allowed="$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${ACTOR}/permission" \
+            --jq '.user.permissions.admin or .user.permissions.maintain')"
+          if [ "${allowed}" != "true" ]; then
+            echo "::error::A manual run of ${GITHUB_WORKFLOW} needs the maintain or admin role; ${ACTOR} has neither. Ask a maintainer to trigger it."
+            exit 1
+          fi
       - name: Set HF_TOKEN
         run: echo "HF_TOKEN=${HF_TOKEN:-${{ secrets.AMD_HF_TOKEN }}}" >> $GITHUB_ENV
 
@@ -192,56 +156,24 @@ jobs:
           echo "SGLANG_REF: ${{ inputs.sglang_ref || env.SGLANG_REF }}"
           echo "SGLANG_VERSION: ${{ inputs.sglang_version || env.SGLANG_VERSION }}"
           echo "SGLANG_TAG_SUFFIX: ${{ inputs.sglang_tag_suffix || '' }}"
-          echo "BASE_IMAGE_FLAVOR: ${{ matrix.base_image }}"
+          echo "BASE_IMAGE_OVERRIDE: ${{ inputs.base_image_override || '' }}"
 
-      # One place that turns a line name into everything the rest of the job
-      # needs: which base image to build on, which extra build-args that line
-      # wants, and whether it publishes at all. Before this, each of those
-      # lived as its own `if [ "${{ matrix.base_image }}" = "rocm10" ]` inside
-      # a push step -- which is how the vLLM push came to have none, and
-      # published ROCm 10 images over the ROCm 7 `vllm-latest` tag.
       - name: Resolve flavor
-        id: flavor
         run: |
           set -euo pipefail
-          FLAVOR="${{ matrix.base_image }}"
-          EXTRA_BUILD_ARGS=""
-
-          case "${FLAVOR}" in
-            rocm10)
-              # A stage of atom_release.dockerfile; its defaults are the pins.
-              BASE_IMAGE="rocm10-base"
-              ;;
-            */*|*:*)
-              # A literal image reference, for a one-off build on something
-              # that has no line name.
-              BASE_IMAGE="${FLAVOR}"
-              ;;
-            *)
-              echo "Unknown base_image flavor '${FLAVOR}'."
-              exit 1
-              ;;
-          esac
-
-          # Two lines now build in the same run, and a self-hosted runner
-          # shares its docker daemon with every other runner on that host. A
-          # single `atom_release:ci` tag and a single `atom_release_ci`
-          # container would then be two jobs writing the same two names: the
-          # second build retags the image out from under the first, and either
-          # Clean Up removes the other's container mid-test. Name both per
-          # line. SAFE_FLAVOR because base_image_override carries "/" and ":".
-          SAFE_FLAVOR=$(printf '%s' "${FLAVOR}" | sed 's/[^A-Za-z0-9._-]/-/g')
-          echo "flavor=${FLAVOR} base_image=${BASE_IMAGE} image=atom_release:ci-${SAFE_FLAVOR}"
+          FLAVOR="${{ inputs.base_image_override || env.LINE_STABLE }}"
+          if [ "${FLAVOR}" = "${LINE_STABLE}" ]; then
+            BASE_IMAGE="rocm10-base"  # a stage of atom_release.dockerfile
+          else
+            BASE_IMAGE="${FLAVOR}"
+          fi
           {
             echo "FLAVOR=${FLAVOR}"
             echo "BASE_IMAGE=${BASE_IMAGE}"
-            echo "CI_IMAGE=atom_release:ci-${SAFE_FLAVOR}"
-            echo "CI_OOT_IMAGE=atom_oot_release:ci-${SAFE_FLAVOR}"
-            echo "CI_SGLANG_IMAGE=atom_sglang_release:ci-${SAFE_FLAVOR}"
-            echo "CI_CONTAINER=atom_release_ci_${SAFE_FLAVOR}"
-            echo "EXTRA_BUILD_ARGS<<EOF_ARGS"
-            echo "${EXTRA_BUILD_ARGS}"
-            echo "EOF_ARGS"
+            echo "CI_IMAGE=atom_release:ci-${{ github.run_id }}"
+            echo "CI_OOT_IMAGE=atom_oot_release:ci-${{ github.run_id }}"
+            echo "CI_SGLANG_IMAGE=atom_sglang_release:ci-${{ github.run_id }}"
+            echo "CI_CONTAINER=atom_release_ci_${{ github.run_id }}"
           } >> "${GITHUB_ENV}"
 
       - name: Build Docker image
@@ -268,7 +200,6 @@ jobs:
           --build-arg AITER_COMMIT="${{ inputs.aiter_commit || env.AITER_COMMIT }}" \
           --build-arg RCCL_REPO="${{ inputs.rccl_repo || env.RCCL_REPO }}" \
           --build-arg RCCL_BRANCH="${{ inputs.rccl_branch || env.RCCL_BRANCH }}" \
-          ${EXTRA_BUILD_ARGS} \
           --build-arg CACHEBUST=$(date +%s) \
           -f docker/atom_release.dockerfile .
           docker inspect "${CI_IMAGE}"
@@ -311,19 +242,7 @@ jobs:
             echo "Stable line (${FLAVOR}): publishing unsuffixed tags"
           else
             TAG_SUFFIX="-rocm$(echo "${ROCM_VER}" | cut -d. -f1,2)"
-            echo "Line ${FLAVOR} carries ROCm ${ROCM_VER}; tag suffix ${TAG_SUFFIX}"
-            # A line named for a ROCm version has to carry that version. If
-            # someone changes ROCM_SDK_VERSION without renaming the line, the
-            # derived tag would quietly stop matching the name everything else
-            # is written in. Fail instead.
-            case "${FLAVOR}" in
-              rocm[0-9]*.[0-9]*)
-                if [ "${FLAVOR}" != "${TAG_SUFFIX#-}" ]; then
-                  echo "Line is called ${FLAVOR} but the image carries ROCm ${ROCM_VER} (${TAG_SUFFIX#-})."
-                  exit 1
-                fi
-                ;;
-            esac
+            echo "${FLAVOR} carries ROCm ${ROCM_VER}; tag suffix ${TAG_SUFFIX}"
           fi
           echo "TAG_SUFFIX=${TAG_SUFFIX}" >> "${GITHUB_ENV}"
 

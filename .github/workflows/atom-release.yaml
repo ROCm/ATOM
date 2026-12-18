@@ -29,13 +29,7 @@ name: ATOM Release Package
 # and the ROCm line the wheel was built against lands in the PEP 440 local
 # segment, the way torch spells it (2.11.0+rocm10.0.0):
 #
-#   atom-0.1.7+rocm10.0.0-cp312-cp312-linux_x86_64.whl
-#   atom-0.1.7+rocm7.2.4-cp312-cp312-linux_x86_64.whl
-#
-# Both hang off the single v0.1.7 tag: the flavor that runs first creates the
-# Release, the next one uploads into it. pip keeps them apart by filename, and
-# a plain `pip install atom==0.1.7` still resolves, because a local segment
-# never changes which release a version belongs to.
+#   atom-0.1.7+rocm10.3-cp312-cp312-linux_x86_64.whl
 
 on:
   # Cadence lives in a separate automation workflow, the way aiter splits
@@ -58,10 +52,6 @@ on:
         type: string
         required: false
         default: ''
-      flavors:
-        type: string
-        required: false
-        default: 'both'
       build_image:
         type: string
         required: false
@@ -93,14 +83,8 @@ on:
         description: 'Commit/tag/ref to build (leave empty to use current commit)'
         required: false
         default: ''
-      flavors:
-        description: 'Which ROCm line to release (one line is live)'
-        type: choice
-        default: 'rocm10'
-        options:
-          - rocm10
       build_image:
-        description: 'Override the build image (leave empty to use the flavor default)'
+        description: 'Override the build image (leave empty for rocm/atom-dev:latest)'
         required: false
         default: ''
       add_date_stamp:
@@ -156,32 +140,16 @@ jobs:
           fi
 
   build-and-release:
-    name: Build wheel (${{ matrix.flavor }}) and publish to GitHub Releases
+    name: Build wheel and publish to GitHub Releases
     needs: [authorize]
     runs-on: ${{ inputs.runner || 'linux-atom-mi35x-1' }}
 
-    # One dispatch releases every line. The flavors are built one at a time so
-    # that the first to finish creates the GitHub Release and the rest upload
-    # into it; they also share a runner, so there is nothing to gain from
-    # racing them. fail-fast is off because a break in one ROCm line says
-    # nothing about the other -- that independence is the point of running
-    # both.
     outputs:
       release_tag: ${{ steps.version.outputs.release_tag }}
       build_sha: ${{ steps.builtref.outputs.sha }}
 
-    strategy:
-      max-parallel: 1
-      fail-fast: false
-      matrix:
-        # One live line; a matrix still, because every step below is written
-        # against matrix.flavor.
-        flavor: ['rocm10']
-
     env:
       BUILD_REF: ${{ inputs.commit || github.ref }}
-      # Bare latest: docker-release publishes the stable (ROCm 10) line
-      # unsuffixed.
       BUILD_IMAGE: ${{ inputs.build_image || 'rocm/atom-dev:latest' }}
       ADD_DATE_STAMP: ${{ inputs.add_date_stamp || false }}
       DRAFT: ${{ inputs.draft || false }}
@@ -206,7 +174,7 @@ jobs:
       - name: Run the build container
         run: |
           set -ex
-          echo "Starting container: atom_build_${{ matrix.flavor }}"
+          echo "Starting container: atom_build_rocm10"
           # The build needs a GPU only if the rust mesh build's torch linkage
           # check touches one; pass devices when the runner has them.
           GPU_FLAGS=""
@@ -223,7 +191,7 @@ jobs:
             --entrypoint="" \
             -v "${{ github.workspace }}:/workspace" \
             -w /workspace \
-            --name "atom_build_${{ matrix.flavor }}" \
+            --name "atom_build_rocm10" \
             "${BUILD_IMAGE}" \
             sleep infinity
 
@@ -238,25 +206,20 @@ jobs:
           # Two names come out of this step and they are deliberately different:
           #
           #   wheel_version  the PEP 440 version baked into the wheel, carrying
-          #                  a +rocm<ver> local segment so the ROCm 7 and
-          #                  ROCm 10 builds of one commit are distinguishable
-          #                  files (torch does the same: 2.11.0+rocm10.0.0).
+          #                  a +rocm<ver> local segment (torch does the same:
+          #                  2.11.0+rocm10.0.0).
           #   release_tag    the git tag / GitHub Release the wheel is attached
-          #                  to, with the local segment stripped. One tag holds
-          #                  every flavor built from that commit — the release
-          #                  step falls back to uploading into an existing
-          #                  release, so whichever flavor runs second just adds
-          #                  its asset.
+          #                  to, with the local segment stripped.
           #
           # The ROCm version is read from the build container rather than
           # guessed from the image name, which is why this step runs after the
           # container is up.
-          ROCM_VER=$(docker exec "atom_build_${{ matrix.flavor }}" bash -c 'cat /opt/rocm/.info/version 2>/dev/null' | tr -d '[:space:]')
+          ROCM_VER=$(docker exec "atom_build_rocm10" bash -c 'cat /opt/rocm/.info/version 2>/dev/null' | tr -d '[:space:]')
           if [ -z "${ROCM_VER}" ]; then
             # ROCm 10's pip SDK names its version in rocm-sdk-core
             # (10.3.0rc0 -> 10.3.0). Not torch.version.hip: that is HIP's
             # own version, 7.18 on ROCm 10.3.
-            ROCM_VER=$(docker exec "atom_build_${{ matrix.flavor }}" bash -c \
+            ROCM_VER=$(docker exec "atom_build_rocm10" bash -c \
               'python3 -c "import importlib.metadata as m, re; print(re.match(r\"\d+\.\d+\.\d+\", m.version(\"rocm-sdk-core\")).group())" 2>/dev/null' | tr -d '[:space:]')
           fi
           if [ -z "${ROCM_VER}" ]; then
@@ -270,13 +233,6 @@ jobs:
           ROCM_VER_FULL="${ROCM_VER}"
           ROCM_VER="$(echo "${ROCM_VER}" | cut -d. -f1,2)"
           echo "Build image ROCm version: ${ROCM_VER_FULL} (wheel segment: rocm${ROCM_VER})"
-          # The one live line is ROCm 10. Refuse another before the build: a
-          # release dispatched while :latest is still a ROCm 7 image would
-          # otherwise build its wheel and fail only at publish.
-          case "${ROCM_VER}" in
-            10.*) ;;
-            *) echo "ERROR: ${BUILD_IMAGE} carries ROCm ${ROCM_VER_FULL}; the ${{ matrix.flavor }} line needs ROCm 10"; exit 1 ;;
-          esac
           echo "rocm_ver_full=${ROCM_VER_FULL}" >> "$GITHUB_OUTPUT"
 
           DATE_STAMP=""
@@ -340,7 +296,7 @@ jobs:
             -e SETUPTOOLS_SCM_PRETEND_VERSION="${WHEEL_VERSION}" \
             -e ATOM_MESH_BUILD=1 \
             -w /workspace \
-            "atom_build_${{ matrix.flavor }}" \
+            "atom_build_rocm10" \
             bash -c "git config --global --add safe.directory /workspace && python3 -m pip wheel . --no-deps -w dist && ls -lh dist/"
           # The build above runs as root in the container, so dist/ and the
           # wheel in it belong to root once it returns -- while the steps
@@ -353,7 +309,7 @@ jobs:
           # behind, and checkout's clean does not remove root-owned files).
           docker exec \
             -w /workspace \
-            "atom_build_${{ matrix.flavor }}" \
+            "atom_build_rocm10" \
             chown -R "$(id -u):$(id -g)" /workspace/dist
 
       - name: Validate wheel
@@ -367,7 +323,7 @@ jobs:
             || { echo "ERROR: wheel does not carry libmesh.so / _version.py"; exit 1; }
           docker exec \
             -w /workspace \
-            "atom_build_${{ matrix.flavor }}" \
+            "atom_build_rocm10" \
             bash -c "
               set -e
               python3 -m pip install --force-reinstall --no-deps dist/atom-*.whl
@@ -392,15 +348,15 @@ jobs:
           {
             echo "  - \`$(basename "$(ls dist/atom-*.whl)")\`"
             echo "    ROCm ${ROCM_VER_FULL}, image ${BUILD_IMAGE}"
-            docker exec "atom_build_${{ matrix.flavor }}" bash -c \
+            docker exec "atom_build_rocm10" bash -c \
               'python3 -c "import torch,sys;print(f\"    torch {torch.__version__}\")" 2>/dev/null' || true
-          } > "dist/provenance-${{ matrix.flavor }}.txt"
-          cat "dist/provenance-${{ matrix.flavor }}.txt"
+          } > "dist/provenance-rocm10.txt"
+          cat "dist/provenance-rocm10.txt"
 
       - name: Upload wheel as workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: atom-whl-${{ matrix.flavor }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: atom-whl-rocm10-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             dist/*.whl
             dist/provenance-*.txt
@@ -421,10 +377,10 @@ jobs:
       - name: Cleanup container
         if: always()
         run: |
-          docker rm -f "atom_build_${{ matrix.flavor }}" || true
+          docker rm -f "atom_build_rocm10" || true
 
   publish:
-    name: Publish the release once every flavor is in
+    name: Publish the release
     needs: build-and-release
     # Nothing is published unless it was asked for. A build that only wanted
     # to know whether the wheels still build ends after the job above.
@@ -437,7 +393,6 @@ jobs:
       GH_REPO: ${{ github.repository }}
       RELEASE_TAG: ${{ needs.build-and-release.outputs.release_tag }}
       BUILD_SHA: ${{ needs.build-and-release.outputs.build_sha }}
-      FLAVORS: ${{ inputs.flavors || 'rocm10' }}
       DRAFT: ${{ inputs.draft || false }}
 
     steps:
@@ -449,7 +404,7 @@ jobs:
           ref: ${{ needs.build-and-release.outputs.build_sha }}
           fetch-depth: 0
 
-      - name: Download every flavor's wheel
+      - name: Download the wheel
         uses: actions/download-artifact@v4
         with:
           pattern: atom-whl-*-${{ github.run_id }}-${{ github.run_attempt }}
@@ -459,11 +414,7 @@ jobs:
       - name: Check the set is complete
         run: |
           set -euo pipefail
-          # release_tag comes off a matrix job, so what lands here is whichever
-          # flavor finished last. Every flavor derives it from the same commit
-          # with the local segment stripped, so they agree by construction --
-          # but nothing enforces that, and an empty value would otherwise
-          # create a release named "v". Check rather than trust.
+          # An empty value would otherwise create a release named "v".
           if [ -z "${RELEASE_TAG}" ]; then
             echo "No release tag came back from the build jobs."
             exit 1
@@ -473,40 +424,12 @@ jobs:
             *) echo "Unexpected release tag '${RELEASE_TAG}'; expected vX.Y.Z."; exit 1 ;;
           esac
           echo "Release tag: ${RELEASE_TAG}"
-          # Publishing is deliberately a separate job: a release that carries
-          # only some of its flavors looks finished from the outside, and
-          # whoever pulls the missing one silently gets another line's wheel.
-          # Uploading as each flavor finished would put exactly that
-          # half-release in front of users for as long as the rest takes.
-          # One live line: 'both' (still passed by atom-release-automation.yaml)
-          # and an empty value mean that line.
-          case "${FLAVORS}" in
-            rocm10|both|'') expected=1; want="rocm10" ;;
-            *) echo "Unexpected flavors value: ${FLAVORS}"; exit 1 ;;
-          esac
-
           found=$(find release-wheels -type f -name '*.whl' | wc -l | tr -d ' ')
           find release-wheels -type f -name '*.whl' -printf '%f\n' | sort
-          if [ "${found}" -ne "${expected}" ]; then
-            echo "Expected exactly ${expected} wheel(s) for flavors='${FLAVORS}', found ${found}."
+          if [ "${found}" -ne 1 ]; then
+            echo "Expected exactly one wheel, found ${found}."
             exit 1
           fi
-          for flavor in ${want}; do
-            # The ROCm line is not always right after the "+": a build off a
-            # commit that is not a tag puts the sha first, so the local segment
-            # reads +g2462800c.rocm7.2 rather than +rocm7.2. Anchor on either
-            # separator instead of the "+" alone, or every dispatch that is not
-            # a release build fails this check with "found 0".
-            # The flavor can be a whole version segment (rocm10.0, ending at
-            # the "-" before the python tag) or a prefix of one (rocm7, which
-            # the wheel spells rocm7.2), so accept either boundary after it.
-            n=$(find release-wheels -type f -name "*[+.]${flavor}[-.]*.whl" | wc -l | tr -d ' ')
-            if [ "${n}" -ne 1 ]; then
-              echo "Expected one ${flavor} wheel, found ${n}."
-              exit 1
-            fi
-          done
-          echo "Wheel set complete: ${found} wheel(s), one per flavor."
 
       - name: Create the release and upload every wheel at once
         run: |

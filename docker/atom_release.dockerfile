@@ -405,41 +405,6 @@ RUN echo "========== [Parallel] Building Aiter ==========" && \
     MAX_JOBS=$MAX_JOBS PREBUILD_KERNELS=$PREBUILD_KERNELS \
     GPU_ARCHS=$GPU_ARCH_LIST python3 setup.py develop
 
-# torch 2.11 (the ROCm 10 stack) Dynamo may pass a base torch.Stream where
-# older torch passed torch.cuda.Stream; AITER's ctypes bridge then reads
-# .cuda_stream off a stream that does not carry it. Backport the torch.Stream
-# branch from ROCm/aiter#4817 until AITER_COMMIT contains it upstream.
-# The guard is inside the python (a no-op on non-rocm10 flavors) because a
-# Dockerfile heredoc cannot sit inside a shell if/then block.
-RUN python3 - <<'PY'
-import os
-from pathlib import Path
-
-if os.environ.get("ATOM_BASE_IMAGE") != "rocm10-base":
-    print("not the rocm10 flavor; skipping torch.Stream patch")
-else:
-    p = Path("/app/aiter-test/csrc/cpp_itfs/torch_utils.py")
-    s = p.read_text()
-    old = """        elif isinstance(arg, torch.cuda.Stream):
-            c_args.append(ctypes.cast(arg.cuda_stream, ctypes.c_void_p))
-"""
-    new = """        elif isinstance(arg, torch.Stream):
-            handle = getattr(arg, "cuda_stream", None)
-            if handle is None:
-                handle = torch.cuda.Stream(
-                    stream_id=arg.stream_id,
-                    device_index=arg.device_index,
-                    device_type=arg.device_type,
-                ).cuda_stream
-            c_args.append(ctypes.cast(handle, ctypes.c_void_p))
-"""
-    if old in s:
-        p.write_text(s.replace(old, new))
-        print("patched torch_utils.py for torch 2.11 torch.Stream")
-    else:
-        print("torch_utils.py already carries the torch.Stream branch (upstream fix landed)")
-PY
-
 # The prebuild leaves a ninja build directory, aiter/jit/build/<md>/build, for
 # every module: object files, build.ninja, and a second copy of the linked
 # module (aiter.jit.core copies build/<md>/build/<md>.so to aiter/jit/<md>.so).
