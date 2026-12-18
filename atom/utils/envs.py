@@ -298,7 +298,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # other role, holding each handoff request's T0 in flight instead of
     # decoding it (`defers_output`, `Scheduler._inflight_token_block`).
     # Default 0 = such a producer runs undeferred. Paged producers always
-    # defer; PP never does.
+    # defer; PP and --enable-dwdp never do (ignored there).
     "ATOM_PD_PRODUCER_DEFER_OUTPUT": lambda: _flag_env(
         "ATOM_PD_PRODUCER_DEFER_OUTPUT", "0"
     ),
@@ -395,6 +395,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "ATOM_DP_PREFIX_IDLE_TOKENS", min_value=1
     )
     or 32768,
+    # --enable-dwdp: after mapping the peers' expert slices, stage every layer
+    # once and check each block against its owner's, the shared tail too (byte
+    # sums), before serving.
+    "ATOM_DWDP_VERIFY": lambda: os.getenv("ATOM_DWDP_VERIFY", "0") == "1",
+    # --enable-dwdp: time the compute stream's waits on the expert copies and
+    # log them every 50 forwards (two events per MoE layer run).
+    "ATOM_DWDP_STATS": lambda: os.getenv("ATOM_DWDP_STATS", "0") == "1",
+    # --enable-dwdp without a P/D kv_producer role: aggregated serving, where
+    # every decode step pulls every peer's experts. Off: DWDP is for prefill.
+    "ATOM_DWDP_AGGREGATED": lambda: os.getenv("ATOM_DWDP_AGGREGATED", "0") == "1",
     # Place a new agent session on the lightest DP rank, then keep every later
     # request on that immutable cache owner. Existing sessions never spill;
     # child correlation ids are independently load-placed rather than

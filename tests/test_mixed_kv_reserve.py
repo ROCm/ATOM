@@ -857,6 +857,7 @@ def test_pure_decode_profile_preserves_full_k_through_postprocess(
         parallel_config=SimpleNamespace(data_parallel_size=2),
         enable_tbo=False,
         enable_tbo_decode=False,
+        enable_dwdp=False,
     )
     runner.block_size = 64
     runner.pool_plan = SimpleNamespace(entries_per_req={STATE_SLOT_CLASS: 2})
@@ -1482,6 +1483,7 @@ def _budgeted_runner(
         is_multinode_tp=False,
         enable_rapidserve=False,
         kv_transfer_config=kv_transfer_config,
+        enable_dwdp=False,
     )
     runner.drafter = SimpleNamespace(uses_confidence_schedule=True, mtp_k=7)
     runner._tr_hybrid_active = lambda: False
