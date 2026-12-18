@@ -36,10 +36,18 @@ _RECAPTURE_ERRORS = (
     RuntimeError,
     ValueError,
     OSError,
-    KeyError,
-    AssertionError,
+    LookupError,
+    AttributeError,
     TypeError,
+    AssertionError,
+    ArithmeticError,
+    MemoryError,
+    BufferError,
 )
+
+
+class _AgreementBroken(RuntimeError):
+    """Raised when the agreement collective itself fails (transport broken)."""
 
 
 class CaptureVoter:
@@ -50,13 +58,28 @@ class CaptureVoter:
         self.group = group
         self.failure: Exception | None = None
         self.verdict: RuntimeError | None = None
+        self.agreement_broken: bool = False
+
+    def _agree(self, ok: bool) -> bool:
+        try:
+            return group_agree(ok, self.group)
+        except _RECAPTURE_ERRORS as exc:
+            self.agreement_broken = True
+            raise _AgreementBroken(f"agreement collective failed: {exc!r}") from exc
+
+    def _max_each(self, values: tuple[int, ...]) -> tuple[int, ...]:
+        try:
+            return group_max_each(values, self.group)
+        except _RECAPTURE_ERRORS as exc:
+            self.agreement_broken = True
+            raise _AgreementBroken(f"agreement collective failed: {exc!r}") from exc
 
     def vote(self) -> None:
         """Cast this rank's vote before a collective; raises on every rank
         when any rank failed."""
         if self.group is None:
             return
-        if not group_agree(self.failure is None, self.group):
+        if not self._agree(self.failure is None):
             self.verdict = RuntimeError(
                 f"a peer rank failed during the capture: {self.failure!r}"
                 if self.failure is not None
@@ -67,17 +90,20 @@ class CaptureVoter:
     @contextlib.contextmanager
     def failure_told(self):
         """Cast an exception leaving the block as this rank's 'no' at the vote
-        its peers call next, once (not re-voting our own verdict)."""
+        its peers call next, once (not re-voting our own verdict or after a
+        broken agreement collective)."""
         try:
             yield
         except _RECAPTURE_ERRORS as exc:
             if (
                 self.group is not None
+                and not self.agreement_broken
+                and not isinstance(exc, _AgreementBroken)
                 and exc is not self.verdict
                 and exc is not self.failure
             ):
                 self.failure = exc
-                group_agree(False, self.group)
+                self._agree(False)
             raise
 
 
@@ -89,6 +115,7 @@ class RunnerRecapture:
         self.ca_configured: bool = False
         self.owns_shared_kv_pool: bool = False
         self.graph_pool_bytes: int = 0
+        self.pool_resident: bool = False
         self.graphs_failed: str | None = None
 
     def configure_custom_all_reduce(self) -> None:
@@ -105,20 +132,22 @@ class RunnerRecapture:
         TR_HYBRID token bucket so TP ranks never diverge in capture votes."""
         if self.voter.group is None:
             return skip
-        return bool(group_max_each((int(skip),), self.voter.group)[0])
+        return bool(self.voter._max_each((int(skip),))[0])
 
     def check_can_recapture(self, runner) -> None:
         """Preflight device responsiveness, lifecycle residency, and VRAM
         headroom before dropping graphs."""
         if self.owns_shared_kv_pool and runner.kv_cache is None:
             raise RuntimeError("KV cache is not bound (e.g. engine is sleeping)")
-        if runner.h2d_owner._state == "failed":
+        if runner.h2d_owner._state in ("active", "failed"):
             raise RuntimeError(
-                "H2D publication owner is in failed state; restart required"
+                f"H2D publication owner is in {runner.h2d_owner._state} state; "
+                "restart required"
             )
         free = torch.cuda.mem_get_info()[0]
         needed = self.graph_pool_bytes * 5 // 4
-        if free + self.graph_pool_bytes < needed:
+        reclaimable = self.graph_pool_bytes if self.pool_resident else 0
+        if free + reclaimable < needed:
             raise RuntimeError(
                 f"{free / (1 << 30):.2f} GiB free, and the last graph pool took "
                 f"{self.graph_pool_bytes / (1 << 30):.2f} GiB (about "
@@ -128,17 +157,18 @@ class RunnerRecapture:
         if reason is not None:
             raise RuntimeError(reason)
 
-    def reset_failed_capture(self, runner, error: Exception) -> None:
+    def reset_failed_capture(self, runner, error_text: str) -> None:
         """Degrade to eager, clear partial capture state, and re-apply the
         torch reserved-memory cap after a failed recapture."""
         from atom.model_ops.dcp_ops import reset_dcp_mailbox_launches
         from atom.rollout.memory_manager import release_cudagraphs
 
-        self.graphs_failed = repr(error)
+        self.graphs_failed = error_text
         runner.graphs_off = True
         if runner.sp_mega_moe is not None:
             runner.sp_mega_moe.after_warmup("a failed CUDA-graph capture")
         release_cudagraphs(runner)
+        self.pool_resident = False
         reset_dcp_mailbox_launches()
         runner.req_graph = None
         runner.capture_sizes.sort()
@@ -165,15 +195,15 @@ class RunnerRecapture:
         marker = getattr(runner, "_graphs_released_for_sleep", False)
         world = get_world_group()
         voter = CaptureVoter(world.cpu_group if world.world_size > 1 else None)
-        error = None
+        error_text: str | None = None
         dropped = False
         preflight_refused = False
+        agreement_broken = False
         self.voter = voter
         try:
             try:
-                eager, graphs = group_max_each(
-                    (int(runner.enforce_eager), int(not runner.enforce_eager)),
-                    voter.group,
+                eager, graphs = voter._max_each(
+                    (int(runner.enforce_eager), int(not runner.enforce_eager))
                 )
                 try:
                     if blocked:
@@ -186,7 +216,7 @@ class RunnerRecapture:
                         self.check_can_recapture(runner)
                 except (RuntimeError, ValueError, OSError) as exc:
                     voter.failure = exc
-                if not group_agree(voter.failure is None, voter.group):
+                if not voter._agree(voter.failure is None):
                     preflight_refused = True
                     raise voter.failure or RuntimeError("a peer rank cannot capture")
                 if not graphs:
@@ -200,6 +230,7 @@ class RunnerRecapture:
                 with voter.failure_told():
                     torch.cuda.synchronize()
                     release_cudagraphs(runner)
+                    self.pool_resident = False
                     torch.cuda.empty_cache()
                     self.graphs_failed = None
                     runner.graphs_off = runner.enforce_eager
@@ -210,17 +241,28 @@ class RunnerRecapture:
                     logger.exception(
                         f"[{runner.rank_name}] recapture of the CUDA graphs failed"
                     )
-                error = exc
+                error_text = repr(exc)
+                agreement_broken = voter.agreement_broken or isinstance(
+                    exc, _AgreementBroken
+                )
             finally:
+                # Release captured exception tracebacks and their local tensor
+                # frames before reclaiming GPU memory and reapplying the cap.
+                voter.failure = None
+                voter.verdict = None
                 self.voter = CaptureVoter(None)
-            if dropped and error is not None:
-                self.reset_failed_capture(runner, error)
+            if dropped and error_text is not None:
+                self.reset_failed_capture(runner, error_text)
         finally:
             runner._graphs_released_for_sleep = marker
-        h2d_failed = dropped and runner.h2d_owner._state == "failed"
-        if h2d_failed or (error is not None and not dropped and not preflight_refused):
+        h2d_poisoned = runner.h2d_owner._state in ("active", "failed")
+        if (
+            h2d_poisoned
+            or agreement_broken
+            or (error_text is not None and not dropped and not preflight_refused)
+        ):
             status = "wedged"
-        elif error is None:
+        elif error_text is None:
             status = "ok"
         elif dropped:
             status = "failed"
@@ -232,7 +274,7 @@ class RunnerRecapture:
                 "captured" if status == "ok" else "failed" if dropped else "unchanged"
             ),
             "capture_s": time.perf_counter() - started,
-            "error": None if error is None else repr(error),
+            "error": error_text,
         }
 
 
@@ -359,6 +401,8 @@ class EngineRecapture:
                 "ATOM_ENABLE_RECAPTURE is off; set ATOM_ENABLE_RECAPTURE=1 before "
                 "startup to enable in-place CUDA graph recapture"
             )
+        if engine.config.enable_dwdp:
+            raise RuntimeError("recapture is not supported under DWDP")
         if "wedged" in self.faults(engine):
             raise RuntimeError(
                 "restart required: an earlier recapture left an engine wedged"
@@ -480,6 +524,7 @@ def record_graph_pool_bytes(runner, pool_bytes: int) -> None:
     state = runner_state(runner)
     if state is not None:
         state.graph_pool_bytes = pool_bytes
+        state.pool_resident = True
 
 
 def mark_shared_kv_pool(runner) -> None:

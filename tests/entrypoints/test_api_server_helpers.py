@@ -1387,9 +1387,7 @@ def test_health_is_unavailable_once_a_frontend_worker_dies(monkeypatch):
     monkeypatch.setattr(
         api_server,
         "engine",
-        SimpleNamespace(
-            core_mgr=SimpleNamespace(is_healthy=lambda: True), graph_faults=list
-        ),
+        SimpleNamespace(core_mgr=SimpleNamespace(is_healthy=lambda: True)),
     )
     dead = []
     monkeypatch.setattr(
@@ -1408,9 +1406,7 @@ def test_health_is_unavailable_once_the_weights_are_lost(monkeypatch):
     monkeypatch.setattr(
         api_server,
         "engine",
-        SimpleNamespace(
-            core_mgr=SimpleNamespace(is_healthy=lambda: True), graph_faults=list
-        ),
+        SimpleNamespace(core_mgr=SimpleNamespace(is_healthy=lambda: True)),
     )
     lost = []
     session = api_server.weight_session

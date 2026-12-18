@@ -463,7 +463,6 @@ def _runner(
     if world is not None:
         monkeypatch.setattr(recapture_mod, "group_agree", world.group_agree)
         monkeypatch.setattr(recapture_mod, "group_max_each", world.group_max_each)
-        monkeypatch.setattr(recapture_mod, "group_agree", world.group_agree)
     runner = _FakeRunner(
         rank_name="r0",
         enforce_eager=enforce_eager,
@@ -1200,6 +1199,7 @@ def _ok(i, **extra):
 def _llm(mgr):
     engine = LLMEngine.__new__(LLMEngine)
     engine.core_mgr = mgr
+    engine.config = SimpleNamespace(enable_dwdp=False)
     engine._recapture = recapture_mod.attach_engine(engine)
     engine.data_parallel_size = 2
     return engine
@@ -1360,6 +1360,7 @@ def test_a_rank_says_why_it_cannot_capture_before_anything_is_dropped(
 
     state = recapture_mod.RunnerRecapture()
     state.graph_pool_bytes = 4 * gib
+    state.pool_resident = True
     state.owns_shared_kv_pool = True
     runner = SimpleNamespace(
         kv_cache=object(),
@@ -1832,6 +1833,7 @@ def test_dp_attention_engine_count_covers_all_engines_in_graph_faults_and_timeou
 
     engine = LLMEngine.__new__(LLMEngine)
     engine.tokenizer = None
+    engine.config = SimpleNamespace(enable_dwdp=False)
     engine._weight_session = False
     engine._recapture = recapture_mod.attach_engine(engine)
     engine._start(config, {})
@@ -1925,3 +1927,44 @@ def test_tr_hybrid_skip_token_bucket_agrees_across_tp_ranks_during_recapture(
         assert not t.is_alive()
 
     assert skipped == [True, True], "both TP ranks must skip when either rank is short"
+
+
+def test_post_drop_broken_agreement_and_dwdp_refusal_and_preflight_poisoned_h2d(
+    model_runner, monkeypatch
+):
+    # 1. Broken agreement collective after drop must report wedged and never re-vote.
+    agree_calls = []
+
+    def failing_agree(ok, group):
+        agree_calls.append(ok)
+        if len(agree_calls) == 2:
+            raise RuntimeError("gloo transport broken")
+        return True
+
+    world = SimpleNamespace(
+        group="world",
+        group_agree=failing_agree,
+        group_max_each=lambda vals, g: tuple(vals),
+    )
+    runner = _runner(model_runner, monkeypatch, world=world)
+    report = model_runner.ModelRunner.recapture_graphs(runner)
+    assert report["status"] == "wedged"
+    assert len(agree_calls) == 2, "must not call group_agree again after it breaks"
+
+    # 2. Poisoned H2D owner at preflight reports wedged (restart required), not refused.
+    runner_h2d = _runner(model_runner, monkeypatch)
+    runner_h2d.h2d_owner = SimpleNamespace(_state="failed")
+    runner_h2d._recapture.check_can_recapture = types.MethodType(
+        recapture_mod.RunnerRecapture.check_can_recapture, runner_h2d._recapture
+    )
+    rep_h2d = model_runner.ModelRunner.recapture_graphs(runner_h2d)
+    assert rep_h2d["status"] == "wedged"
+
+    # 3. DWDP deployment refuses recapture before draining.
+    monkeypatch.setenv("ATOM_ENABLE_RECAPTURE", "1")
+    mgr = _Mgr()
+    eng = _llm(mgr)
+    eng.config = SimpleNamespace(enable_dwdp=True)
+    with pytest.raises(RuntimeError, match="DWDP"):
+        eng.recapture()
+    assert mgr.log == []
