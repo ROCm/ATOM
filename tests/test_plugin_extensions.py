@@ -945,7 +945,7 @@ def test_rtpllm_target_wrapper_installs_before_weight_injection_and_refuses_repl
     def _stub_getattr(attr):
         if attr.startswith("__") and attr.endswith("__"):
             raise AttributeError(attr)
-        if attr == "_model_factory":
+        if attr in ("_model_factory", "_hf_architecture_2_ft"):
             return {}
         if attr.startswith("register_"):
             return lambda *a, **kw: (
