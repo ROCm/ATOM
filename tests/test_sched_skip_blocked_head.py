@@ -389,3 +389,25 @@ def test_a_lookup_waiter_past_a_walk_is_charged_once(monkeypatch):
     monkeypatch.setattr(sched, "_head_waits_on_tier_lookup", lambda seq: seq.id in ids)
     assert sched._prefix_bypass_limit() == 16
     assert sched._can_admit_head_prefill()
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_the_local_probe_walks_a_head_waiting_below_its_resume(monkeypatch, on):
+    """A head whose chunk would end at or below its resume point
+    (`_waits_below_resume`, a replay's backed-off start against what is left
+    of the step) is walked on a P/D prefill server by admission and the probe
+    alike: the request behind it is counted and admitted."""
+    from atom.model_engine.scheduler import PrefillLimits
+
+    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    sched = Scheduler(MockConfig(num_kvcache_blocks=64, max_num_batched_tokens=32))
+    _producer(monkeypatch, sched, on)
+    head, small = _seq(12), _seq(8)
+    for seq in (head, small):
+        sched.add(seq)
+    monkeypatch.setattr(sched, "_waits_below_resume", lambda seq, *a: seq is head)
+    prefillable, pending, fresh, _ = sched._probe_local_prefill_work(
+        PrefillLimits(sched.max_num_batched_tokens)
+    )
+    assert (prefillable, pending, fresh) == ((True, 8, 1) if on else (False, 0, 0))
+    assert _scheduled_ids(sched) == ({small.id} if on else set())
