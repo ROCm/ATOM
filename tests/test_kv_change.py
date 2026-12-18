@@ -43,6 +43,7 @@ from atom.model_engine.scheduler import (
     Scheduler,
 )
 from atom.model_engine.sequence import Sequence
+from atom.rollout.async_engine import AsyncLLMEngine
 from atom.sampling_params import SamplingParams
 
 
@@ -483,6 +484,120 @@ def _wired(schedulers, runners=None):
 
 def _update(mgr):
     mgr.broadcast_utility_command_sync("update_weights", named_tensors=[], timeout=5)
+
+
+def test_kv_sleep_holds_reprefill_until_kv_wakes():
+    sched, seqs = _running(1)
+    mgr, (engine,) = _wired([sched])
+    send = mgr.broadcast_utility_command_sync
+    send("release_memory", tags=["kv_cache"])
+    assert engine._is_engine_held() and list(sched.waiting) == seqs
+    assert not engine._weight_sync_fenced
+
+    send("pause_generation")
+    send("resume_generation")
+    send("resume_memory", tags=["weights"])
+    _update(mgr)
+    assert engine._is_engine_held()
+
+    send("resume_memory", tags=["kv_cache"])
+    assert not engine._is_engine_held()
+    batch, active = sched.schedule()
+    assert batch.total_seqs_num_prefill == 1 and list(active.values()) == seqs
+
+
+def test_kv_wake_does_not_resume_weights_a_fence_or_a_pause():
+    mgr, (engine,) = _wired([_running(0)[0]])
+    send = mgr.broadcast_utility_command_sync
+    send("release_memory")  # both
+    send("resume_memory", tags=["kv_cache"])
+    assert engine._is_rl_weights_offloaded and engine._weight_sync_fenced
+    send("pause_generation")
+    send("resume_memory")
+    assert engine._weight_sync_fenced
+    _update(mgr)
+    assert engine._is_engine_held()
+    send("resume_generation")
+    assert not engine._is_engine_held()
+
+
+def test_partial_kv_release_and_failed_wake_hold_until_every_rank_resumes(monkeypatch):
+    runner = _Runners(ranks=2)
+    mgr, (engine,) = _wired([_running(1)[0]], [runner])
+    send = mgr.broadcast_utility_command_sync
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            runner,
+            "utility_rpc",
+            lambda method, payload, timeout: [
+                RpcResult(payload.request_id, 0, value=True),
+                RpcResult(payload.request_id, 1, error="failed"),
+            ],
+        )
+        for cmd in ("release_memory", "resume_memory"):
+            with pytest.raises(RuntimeError, match="TP rank 1"):
+                send(cmd, tags=["kv_cache"])
+            assert engine._is_engine_held()
+    send("resume_memory")
+    assert not engine._is_engine_held()
+
+
+@pytest.mark.parametrize(
+    "eager, resident", [(False, False), (True, True), (False, True)]
+)
+def test_connector_refuses_only_a_release_that_would_move_kv(eager, resident):
+    sched, seqs = _running(1)
+    sched.config.kv_transfer_config = {"kv_connector": "lmcache_mp"}
+    sched.config.enforce_eager = eager
+    sched.config.sleep_keeps_memory_resident = resident
+    runner = _Runners()
+    rollout = AsyncLLMEngine.__new__(AsyncLLMEngine)
+    rollout.core_mgr, (engine,) = _wired([sched], [runner])
+    if eager or not resident:
+        with pytest.raises(RuntimeError, match="KV connector"):
+            rollout.sleep(level=2)
+        assert not runner.calls  # No earlier clear, nor a later weight release.
+        assert list(sched.running) == seqs and not engine._is_engine_held()
+    else:
+        rollout.sleep(level=1)
+        assert [cmd for cmd, _ in runner.calls] == ["release_memory"]
+        assert engine._is_engine_held()
+
+
+@pytest.mark.parametrize("resident", [False, True])
+def test_a_sleep_that_would_discard_unreloadable_weights_releases_nothing(resident):
+    """Resumed, discarded weights are allocated, not written, and only a sync
+    that rewrites every parameter lets the engine serve again."""
+    reason = "1 parameter(s) are held in a format a full-precision write cannot produce"
+    sched, seqs = _running(1)
+    sched.config.enforce_eager = not resident
+    sched.config.sleep_keeps_memory_resident = resident
+    runner = _Runners({"weight_reload": reason})
+    rollout = AsyncLLMEngine.__new__(AsyncLLMEngine)
+    rollout.config = sched.config
+    rollout.core_mgr, (engine,) = _wired([sched], [runner])
+    rollout.core_mgr._record_ready_payload(
+        {"weight_syncs_unavailable": runner.unavailable}
+    )
+    if resident:
+        rollout.sleep(level=2)
+        assert [cmd for cmd, _ in runner.calls] == ["release_memory"] * 2
+        return
+
+    with pytest.raises(RuntimeError, match="before releasing anything"):
+        rollout.sleep(level=2)
+    # Sent straight to the engines, each refuses before preempting.
+    for tags in (["weights"], None):
+        with pytest.raises(RuntimeError, match="cannot reload"):
+            rollout.core_mgr.broadcast_utility_command_sync(
+                "release_memory", **({} if tags is None else {"tags": tags})
+            )
+    assert not runner.calls
+    assert list(sched.running) == seqs and not engine._is_engine_held()
+    assert not engine._weight_sync_fenced
+
+    rollout.sleep(level=1)
+    assert [cmd for cmd, _ in runner.calls] == ["release_memory"]
 
 
 def test_a_refused_update_fences_no_engine(monkeypatch):

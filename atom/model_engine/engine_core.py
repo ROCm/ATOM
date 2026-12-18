@@ -184,6 +184,9 @@ class EngineCore:
     # The reason every request ends with as soon as it comes, once the weights
     # the engine maps are gone for good (`abort_requests`); None: none does.
     _ends_new: str | None = None
+    # Sleep can release and resume each resource separately.
+    _is_rl_weights_offloaded = False
+    _is_rl_kv_offloaded = False
 
     def __init__(self, config: Config, input_address: str, output_address: str):
         self.label = "Engine Core"
@@ -203,9 +206,6 @@ class EngineCore:
         self.utility_queue = queue.Queue()
         self._has_pending_utility = (
             False  # Flag to avoid checking empty queue every loop
-        )
-        self._is_rl_weights_offloaded = (
-            False  # True when weights are offloaded for RL training
         )
         # Separate from memory residency: an update in progress, or one that
         # failed after an in-place write, must not serve.
@@ -564,11 +564,12 @@ class EngineCore:
                 engine.exit()
 
     def _is_engine_held(self) -> bool:
-        """Whether this tick runs no forward: the weights are offloaded, a
+        """Whether this tick runs no forward: weights or KV are offloaded, a
         weight sync is fenced, or generation is paused. A loop that finds it
         held sleeps for ``HELD_POLL_S`` before it looks again."""
         return (
             self._is_rl_weights_offloaded
+            or self._is_rl_kv_offloaded
             or self._weight_sync_fenced
             or self._generation_paused
         )
@@ -578,10 +579,11 @@ class EngineCore:
 
         Starts no new transfer, except that with ``ATOM_STORE_ASYNC_RENEW`` the
         metadata build may dispatch the GET of a load parked on its lease
-        renewal. Runs nothing while the weights (and so the KV pool) may be
-        released.
+        renewal. Runs nothing while weights or the KV pool may be released.
         """
-        if not self._is_rl_weights_offloaded and self.has_pending_kv_work():
+        if self._is_rl_weights_offloaded or self._is_rl_kv_offloaded:
+            return
+        if self.has_pending_kv_work():
             self._advance_idle_kv_transfer(dispatch_new=False)
 
     def pause_generation(self, deadline: float) -> None:
@@ -1451,11 +1453,7 @@ class DPEngineCoreProc(EngineCore):
                 shutdown = shutdown or self.pull_and_process_input_queue()
                 if self._report_backlog:
                     self._report_prefill_backlog(time.monotonic())
-                local_held = (
-                    self._is_rl_weights_offloaded
-                    or self._weight_sync_fenced
-                    or self._generation_paused
-                )
+                local_held = self._is_engine_held()
                 idle_when_blocked = self._idle_when_blocked and not draining
                 # MAX-reduced: one held rank holds every rank of the group, so
                 # their forwards stay paired.

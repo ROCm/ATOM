@@ -82,6 +82,7 @@ def test_release_kv_cache_drops_runner_and_module_tail_references(monkeypatch):
     owner = _CacheOwner()
     runner = SimpleNamespace(
         kv_cache=torch.empty(1),
+        attn_metadata_builder=SimpleNamespace(release_kv_pools=lambda: None),
         kv_scale=torch.empty(1),
         index_cache=torch.empty(1),
         mamba_k_cache=torch.empty(1),
@@ -115,6 +116,7 @@ def test_release_kv_cache_drops_every_view_of_the_one_pool(monkeypatch):
     owner = outer.attn
     runner = SimpleNamespace(
         kv_cache=torch.empty(1),
+        attn_metadata_builder=SimpleNamespace(release_kv_pools=lambda: None),
         config=SimpleNamespace(num_kvcache_blocks=7),
         model=nn.Sequential(outer),
         label="test",
@@ -142,6 +144,7 @@ def test_release_kv_cache_leaves_the_indexer_rebindable(monkeypatch):
     indexer = owner.indexer.k_cache
     runner = SimpleNamespace(
         kv_cache=torch.empty(1),
+        attn_metadata_builder=SimpleNamespace(release_kv_pools=lambda: None),
         config=SimpleNamespace(num_kvcache_blocks=7),
         model=nn.Sequential(owner),
         label="test",

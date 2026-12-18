@@ -522,11 +522,7 @@ def _unsupported_config(config):
 
 
 def _model_layers(model):
-    """The FusedMoE layers, by the slot each one has for the backend.
-
-    Not `isinstance(module, FusedMoE)`: that name is the plugin-mode lazy
-    wrapper, a subclass the built layers are not instances of.
-    """
+    """Find layers by their backend slot rather than their class."""
     return [module for module in model.modules() if hasattr(module, "sp_mega_moe")]
 
 
