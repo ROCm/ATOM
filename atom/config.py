@@ -936,7 +936,12 @@ def _load_hf_config(model: str, trust_remote_code: bool) -> PretrainedConfig:
     if model_type == "deepseek_v41":
         from atom.models.deepseek_v41.config import normalize_hf_config
 
-        return normalize_hf_config(config_dict)
+        v41_config = normalize_hf_config(config_dict)
+        if v41_config.fp4ptpc:
+            from atom.models.deepseek_v41.weights import draft_linears_converted
+
+            v41_config.fp4ptpc_draft = draft_linears_converted(model)
+        return v41_config
     if config_dict.get("speculators_model_type") == "dspark":
         return flatten_speculators_dspark_config(config_dict)
 

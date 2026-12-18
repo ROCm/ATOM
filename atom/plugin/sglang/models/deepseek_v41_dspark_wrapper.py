@@ -282,6 +282,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         SGLang's iterator is not read."""
         del weights
         from atom.model_loader.loader import load_model
+        from atom.models.deepseek_v41.config import draft_load_config
 
         target = self.target_atom_config
         speculative = target.speculative_config
@@ -289,7 +290,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             loaded = load_model(
                 self.model,
                 target.model,
-                speculative.draft_model_hf_config,
+                draft_load_config(speculative.draft_model_hf_config),
                 target.load_dummy,
                 True,
             )

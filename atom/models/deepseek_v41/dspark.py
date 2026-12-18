@@ -67,11 +67,12 @@ from atom.utils import envs
 from .attention import Attention
 from .config import FP4PTPC_RECIPE, build_attention_topology
 from .layers import (
+    converted_linear_config,
     converted_linear_spec,
-    native_quant_config,
     routed_experts_are_ptpc,
 )
 from .model import Block, DeepseekV41ForCausalLM
+from .weights import resolve_fp4ptpc_draft
 
 logger = logging.getLogger("atom")
 
@@ -234,7 +235,7 @@ class DraftBlock(Block):
             self.main_proj = ReplicatedLinear(
                 config.hidden_size * len(config.dspark_target_layer_ids),
                 config.hidden_size,
-                quant_config=native_quant_config(),
+                quant_config=converted_linear_config(config),
             )
             self.main_norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         if stage == config.num_nextn_predict_layers - 1:
@@ -318,9 +319,16 @@ class DeepseekV41DSpark(DSparkDraftModel):
         draft = copy(args)
         draft.n_routed_experts = args.dspark_n_routed_experts
         draft.num_experts_per_tok = args.dspark_num_experts_per_tok
-        # An FP4PTPC checkpoint converts only the backbone's linears; the
-        # draft's stay native.
-        draft.fp4ptpc = False
+        # The published FP4PTPC conversion converts only the backbone's linears
+        # and keeps the draft's native; a checkpoint that converted them too says
+        # so (`fp4ptpc_draft`, `weights.draft_linears_converted`), asked again
+        # here if the config was read before the weights were downloaded (None).
+        fp4ptpc_draft = getattr(args, "fp4ptpc_draft", False)
+        if fp4ptpc_draft is None:
+            fp4ptpc_draft = resolve_fp4ptpc_draft(args, config.model)
+        draft.fp4ptpc = bool(fp4ptpc_draft)
+        if draft.fp4ptpc:
+            logger.info("V4.1 DSpark: draft linears are per-channel FP8")
         # Same rules as the backbone.
         self.moe_quant_config = make_v4_quant_config(
             draft,
@@ -381,12 +389,20 @@ class DeepseekV41DSpark(DSparkDraftModel):
         return name if name.startswith("mtp.") else None
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
-        """Same mapping as the backbone, over the draft's smaller expert set."""
+        """Same mapping as the backbone, over the draft's smaller expert set.
+
+        A shared expert the draft fuses (a per-channel one, `fp4ptpc_draft`)
+        takes the slot after its routed experts, as the backbone's does: the
+        loader renames its tensors there, and a mapping that stops short leaves
+        the slot unloaded."""
+        shared = (
+            0 if self.disable_fused_shared_loading else self.config.n_shared_experts
+        )
         return FusedMoE.make_expert_params_mapping(
             ckpt_gate_proj_name="w1",
             ckpt_down_proj_name="w2",
             ckpt_up_proj_name="w3",
-            num_experts=self.config.dspark_n_routed_experts,
+            num_experts=self.config.dspark_n_routed_experts + shared,
         )
 
     def share_with_target(self, target_base, loaded=None):
@@ -545,7 +561,8 @@ class DeepseekV41DSpark(DSparkDraftModel):
         GEMM) takes the joined taps unquantized.
         """
         main_proj = self.mtp[0].main_proj
-        if main_proj.runs_bf16:
+        # A per-channel `main_proj` quantizes its own input per token.
+        if main_proj.runs_bf16 or main_proj.native_a8_group_rows is None:
             return main_proj(self.concat_taps(taps).unsqueeze(0))
         x, x_scale = quantize_fp8_taps(taps)
         return main_proj(x.unsqueeze(0), x_scale=x_scale.unsqueeze(0))

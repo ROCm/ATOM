@@ -835,12 +835,14 @@ class Drafter(abc.ABC):
         #   MTP / V4 DSpark weights inside the target ckpt, shared embed/lm_head
         # so they are decided separately (here and in attach_to_target) rather
         # than by one method probe.
+        from atom.models.deepseek_v41.config import draft_load_config
+
         spec = self.speculative_config
         standalone_ckpt = spec.standalone_checkpoint()
         return load_model(
             self.model,
             spec.model if standalone_ckpt else self.config.model,
-            spec.draft_model_hf_config,
+            draft_load_config(spec.draft_model_hf_config),
             self.config.load_dummy,
             not standalone_ckpt,
         )
