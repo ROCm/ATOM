@@ -55,6 +55,7 @@ def _engine(scheduler):
     engine._weight_sync_fenced = False
     engine._rl_weights_inconsistent = False
     engine._generation_paused = False
+    engine.dp_group = None
     engine.has_pending_kv_work = lambda: False
     return engine
 
@@ -461,12 +462,16 @@ def _runner(
         _capture_voter=model_runner._CaptureVoter(None),
         _graph_pool_bytes=0,
         kv_cache=object(),
+        h2d_owner=SimpleNamespace(_state="sealed"),
         sp_mega_moe=None,
         req_graph=_Buckets(1, 2),
         # what a failed capture is cleaned up with
         capture_sizes=[1],
         capture_sizes_np=np.asarray([1, 2], dtype=np.int32),
-        attn_metadata_builder=SimpleNamespace(reset_cache_after_capture=lambda: None),
+        attn_metadata_builder=SimpleNamespace(
+            reset_cache_after_capture=lambda: None,
+            recapture_block_reason=lambda: None,
+        ),
         fail=fail,
         not_ready=not_ready,
         captures=0,
@@ -1320,7 +1325,10 @@ def test_a_rank_says_why_it_cannot_capture_before_anything_is_dropped(
     gib = 1 << 30
 
     runner = SimpleNamespace(
-        _graph_pool_bytes=4 * gib, kv_cache=object(), attn_metadata_builder=None
+        _graph_pool_bytes=4 * gib,
+        kv_cache=object(),
+        h2d_owner=SimpleNamespace(_state="sealed"),
+        attn_metadata_builder=SimpleNamespace(recapture_block_reason=lambda: None),
     )
     check = model_runner.ModelRunner._check_can_recapture
     # The old pool (4) goes back first: 2 free + 4 covers the 5 a new one may take.
@@ -1592,10 +1600,16 @@ def test_live_v4_mono_session_refuses_recapture_before_dropping_graphs(
     runner._check_can_recapture = types.MethodType(
         model_runner.ModelRunner._check_can_recapture, runner
     )
-    mono = SimpleNamespace(live_started=True)
-    runner.attn_metadata_builder = SimpleNamespace(
-        _mono_session=mono, reset_cache_after_capture=lambda: None
+    from atom.models.deepseek_v4.mono.metadata import MonoMetadataBuilder
+
+    native_builder = SimpleNamespace(
+        reset_cache_after_capture=lambda: None,
+        recapture_block_reason=lambda: None,
     )
+    mono_builder = MonoMetadataBuilder(native_builder)
+    mono = SimpleNamespace(live_started=True)
+    mono_builder._mono_session = mono
+    runner.attn_metadata_builder = mono_builder
 
     report = model_runner.ModelRunner.recapture_graphs(runner)
 

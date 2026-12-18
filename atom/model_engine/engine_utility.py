@@ -1089,7 +1089,7 @@ class EngineUtilityHandler:
         # The command's own budget, as for every other command: its sender waits a
         # little longer (`engine_budget`), so the answer below reaches it.
         capture_timeout = _remaining_timeout(args, DEFAULT_CAPTURE_TIMEOUT_S)
-        if args.get("dp_sync") and getattr(self.engine, "dp_group", None) is not None:
+        if args.get("dp_sync") and self.engine.dp_group is not None:
             # Every DP engine already committed to run this round in `_sync_dp_state`:
             # a 0 ms clock skew on one engine must not make `utility_rpc` skip
             # dispatching to its ranks while a peer engine dispatches and wedges.
@@ -1099,11 +1099,9 @@ class EngineUtilityHandler:
         blocked = None
         if self.graphs_fault is not None and self.graphs_fault[0] != "failed":
             blocked = f"restart required: {self.graphs_fault[1]}"
-        elif getattr(self.scheduler, "running", None):
+        elif self.scheduler.running:
             blocked = "engine is not drained (requests are still running)"
-        elif getattr(self.engine, "dp_group", None) is not None and not args.get(
-            "dp_sync"
-        ):
+        elif self.engine.dp_group is not None and not args.get("dp_sync"):
             blocked = "DP recapture requires dp_sync=True"
         else:
             try:

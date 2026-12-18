@@ -1078,6 +1078,7 @@ class ModelRunner:
         # Failed recapture reason (None when graphs are valid); keeps `enforce_eager`
         # untouched so the runner serves eagerly and the next recapture can retry.
         self.graphs_failed = None
+        self.kv_cache = None
         self.enforce_eager = config.enforce_eager
         # True once `set_custom_all_reduce_recapture()` has switched this rank's
         # custom all-reduce communicators to the copy-in capture path.
@@ -5082,10 +5083,9 @@ class ModelRunner:
     def _check_can_recapture(self) -> None:
         """Preflight device responsiveness, lifecycle residency, and VRAM headroom
         before dropping graphs."""
-        if getattr(self, "kv_cache", None) is None:
+        if self.kv_cache is None:
             raise RuntimeError("KV cache is not bound (e.g. engine is sleeping)")
-        h2d = getattr(self, "h2d_owner", None)
-        if h2d is not None and h2d._state == "failed":
+        if self.h2d_owner._state == "failed":
             raise RuntimeError(
                 "H2D publication owner is in failed state; restart required"
             )
@@ -5097,12 +5097,9 @@ class ModelRunner:
                 f"{self._graph_pool_bytes / (1 << 30):.2f} GiB (about "
                 f"{needed / (1 << 30):.2f} GiB needed)"
             )
-        mono = getattr(self.attn_metadata_builder, "_mono_session", None)
-        if mono is not None:
-            raise RuntimeError(
-                "V4 Mono session owns private draft graph state; recapture is not "
-                "supported while V4 Mono is active"
-            )
+        reason = self.attn_metadata_builder.recapture_block_reason()
+        if reason is not None:
+            raise RuntimeError(reason)
 
     def _reset_failed_capture(self, error: Exception) -> None:
         """Degrade to eager and clear partial capture state after a failed recapture."""
@@ -5191,8 +5188,7 @@ class ModelRunner:
                 self._reset_failed_capture(error)
         finally:
             self._graphs_released_for_sleep = marker
-        h2d = getattr(self, "h2d_owner", None)
-        h2d_failed = dropped and h2d is not None and h2d._state == "failed"
+        h2d_failed = dropped and self.h2d_owner._state == "failed"
         status = (
             "wedged"
             if h2d_failed
