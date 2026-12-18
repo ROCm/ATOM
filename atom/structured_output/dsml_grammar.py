@@ -357,11 +357,13 @@ def ref_segments(ref: str) -> list[str]:
 
 def node_at(path: list[str], root: Any) -> Any:
     """The node ``path`` (`ref_segments`) names from ``root``, across arrays
-    too, as `referencing` and the grammar compiler resolve it, or None."""
+    too, or None. An index is read as llguidance reads it (an optional `+`,
+    then ASCII digits, leading zeros allowed): what both it and `referencing`
+    read, read alike; `-1` or `1_0`, which only `referencing` reads, names
+    nothing here."""
     node = root
     for part in path:
-        # RFC 6901: an array index has no leading zero (`01` names nothing).
-        index = part.isdecimal() and (part == "0" or part[0] != "0")
+        index = re.fullmatch(r"\+?[0-9]+", part) is not None
         if isinstance(node, list) and index and int(part) < len(node):
             node = node[int(part)]
         elif isinstance(node, dict) and part in node:
