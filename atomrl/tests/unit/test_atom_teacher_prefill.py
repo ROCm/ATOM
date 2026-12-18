@@ -7,8 +7,11 @@ from __future__ import annotations
 import dataclasses
 import importlib
 import inspect
+import json
 import re
 import socket
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -24,6 +27,93 @@ from atomrl.engine.inference.atom_teacher_engine import (
 )
 from atomrl.transfer.eagle_mooncake_store import build_teacher_store
 from atomrl.transfer.mooncake_config import MooncakeConfig
+
+
+def _read_worker_weights(path, model_type):
+    # Run the worker's actual checkpoint prelude in its own interpreter; the
+    # engine and transport are unnecessary to exercise the exported files.
+    script, marker, _ = _TEACHER_WORKER_SCRIPT.partition("# ---- Create AsyncLLMEngine")
+    assert marker
+    stub_config = (
+        "from transformers import AutoConfig\n"
+        "from types import SimpleNamespace\n"
+        "AutoConfig.from_pretrained = lambda *args, **kwargs: "
+        f"SimpleNamespace(model_type={model_type!r}, num_hidden_layers=2, hidden_size=2)\n"
+    )
+    output = path / "weights"
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            stub_config + script,
+            "-",
+            "-",
+            str(path),
+            "1",
+            str(output),
+            "1",
+            "8",
+        ],
+        check=True,
+    )
+    head = torch.load(output / "lm_head_weight.pt", weights_only=True)
+    embed = torch.load(output / "embed_weight.pt", weights_only=True)
+    norm_file = output / "norm_weight.pt"
+    norm = (
+        torch.load(norm_file, weights_only=True)["weight"]
+        if norm_file.exists()
+        else None
+    )
+    return head, embed, norm
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_native_v4_teacher_weights(tmp_path, indexed):
+    from safetensors.torch import save_file
+
+    wanted = {
+        "head.weight": torch.full((3, 2), 1.0),
+        "embed.weight": torch.full((3, 2), 2.0),
+        "norm.weight": torch.full((2,), 3.0),
+    }
+    decoys = {
+        "mtp.0.lm_head.weight": torch.zeros(3, 2),
+        "mtp.0.embed_tokens.weight": torch.zeros(3, 2),
+        "layers.0.attn_norm.weight": torch.zeros(2),
+    }
+    if indexed:
+        save_file(decoys, tmp_path / "part1.safetensors")
+        save_file(wanted, tmp_path / "part2.safetensors")
+        weight_map = {k: "part1.safetensors" for k in decoys}
+        weight_map.update({k: "part2.safetensors" for k in wanted})
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": weight_map})
+        )
+    else:
+        save_file({**decoys, **wanted}, tmp_path / "model.safetensors")
+    head, embed, norm = _read_worker_weights(tmp_path, "deepseek_v4")
+    for actual, expected in zip((head, embed, norm), wanted.values()):
+        torch.testing.assert_close(actual, expected)
+
+
+def test_teacher_weights_preserve_wrapped_hf_names_and_optional_norm(tmp_path):
+    from safetensors.torch import save_file
+
+    head = torch.ones(3, 2)
+    embed = torch.full((3, 2), 2.0)
+    save_file(
+        {
+            "language_model.lm_head.weight": head,
+            "language_model.model.embed_tokens.weight": embed,
+            "norm.weight": torch.zeros(2),
+        },
+        tmp_path / "model.safetensors",
+    )
+    actual, embeddings, norm = _read_worker_weights(tmp_path, "qwen3")
+    torch.testing.assert_close(actual, head)
+    torch.testing.assert_close(embeddings, embed)
+    assert norm is None
+
 
 _SINGLE_STEP = {
     "max_num_batched_tokens": 8192,
