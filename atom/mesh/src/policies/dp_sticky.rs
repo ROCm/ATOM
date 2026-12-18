@@ -1446,7 +1446,8 @@ mod tests {
             route_with(&policy, &ranks, &headers("child-2")).await,
             (Some(0), "hit")
         );
-        // A session without a parent still goes to the rank with the fewest sessions.
+        // A session without a parent is placed: fewest in-flight requests, then
+        // fewest sessions; nothing is in flight here.
         new_session("other-4", 1).await;
     }
 
@@ -1465,7 +1466,8 @@ mod tests {
             (Some(0), "inherit")
         );
         // Rank 0 now holds 2, rank 1 still none: 2 > 0 + 1, so the next subagent is
-        // placed as new, on the rank with the fewest sessions.
+        // placed as new: fewest in-flight requests, then fewest sessions; nothing
+        // is in flight here.
         assert_eq!(
             route_with(&policy, &ranks, &child_headers("child-2", "parent")).await,
             (Some(1), "new")
@@ -1478,7 +1480,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn new_session_with_unknown_parent_uses_fewest_sessions() {
+    async fn new_session_with_unknown_parent_falls_back_to_placement() {
         let policy = SessionAffinityPolicy::dp_sticky();
         let ranks = dp_workers();
 
@@ -1537,7 +1539,8 @@ mod tests {
             route_with(&policy, &ranks, &headers("other")).await,
             (Some(0), "new")
         );
-        // Expired: reassigned by session count (rank 1 holds fewer session bindings), not to the parent.
+        // Expired: placed again (fewest in-flight requests, then fewest sessions;
+        // nothing is in flight here, and rank 1 holds fewer bindings), not to the parent.
         expire(&policy, "session");
         assert_eq!(
             route_with(&policy, &ranks, &child_headers("session", "parent")).await,
@@ -1561,7 +1564,8 @@ mod tests {
             route_with(&policy, &workers, &headers("session")).await,
             (Some(1), "new")
         );
-        // Rebound: reassigned by session count (c holds none), not to the parent's worker a.
+        // Rebound: placed again (fewest in-flight requests, then fewest sessions;
+        // nothing is in flight here, and c holds none), not to the parent's worker a.
         workers[1].set_healthy(false);
         assert_eq!(
             route_with(&policy, &workers, &child_headers("session", "parent")).await,
@@ -1570,7 +1574,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unavailable_parent_worker_falls_back_to_fewest_sessions() {
+    async fn unavailable_parent_worker_falls_back_to_placement() {
         let policy = SessionAffinityPolicy::dp_sticky();
         let ranks = dp_workers();
 
@@ -1586,7 +1590,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn expired_parent_falls_back_to_fewest_sessions() {
+    async fn expired_parent_falls_back_to_placement() {
         let policy = SessionAffinityPolicy::dp_sticky();
         let ranks = dp_workers();
 
@@ -1610,7 +1614,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parent_with_a_failed_request_falls_back_to_fewest_sessions() {
+    async fn parent_with_a_failed_request_falls_back_to_placement() {
         let policy = SessionAffinityPolicy::dp_sticky();
         let ranks = dp_workers();
 

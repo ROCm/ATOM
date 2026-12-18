@@ -165,7 +165,7 @@ the least-loaded worker (`no_session`). Its branches:
   and no request of the session has failed since it was last placed;
 - `new`: first request of the session. In a prefill pool it goes to the worker
   with the least prefill load, ties broken by the fewest session bindings; in a
-  decode or regular pool to the worker with the fewest in-flight requests,
+  regular, decode or encode pool to the worker with the fewest in-flight requests,
   ties broken by the fewest bindings. An idle binding still counts until the
   next sweep drops it. A worker's prefill load is the prompt tokens charged to it whose
   prefill has not finished (`mesh_worker_prefill_tokens`) plus

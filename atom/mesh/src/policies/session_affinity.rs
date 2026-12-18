@@ -666,15 +666,7 @@ impl SessionAffinityPolicy {
         if let Some(decode) = self.profile.decode {
             // Inherited sessions too: a parent's fan-out lands its subagents on
             // one worker, which is where decode load piles up.
-            let candidates: Vec<usize> =
-                excluding(workers, avoid).unwrap_or_else(|| (0..workers.len()).collect());
-            let Some(least) = candidates
-                .into_iter()
-                .map(|candidate| &workers[candidate])
-                .filter(|worker| worker.is_available())
-                .map(|worker| worker.load())
-                .min()
-            else {
+            let Some(least) = least_movable_load(workers, avoid, |worker| worker.load()) else {
                 return false;
             };
             // A difference, not `least + gap`: a huge gap cannot overflow.
@@ -689,21 +681,12 @@ impl SessionAffinityPolicy {
         if self.table.is_inherited(key) {
             return false;
         }
-        let load = |worker: &Arc<dyn Worker>| {
-            prefill_load(worker.as_ref(), prefill.request_token_equivalent)
-        };
-        let candidates: Vec<usize> =
-            excluding(workers, avoid).unwrap_or_else(|| (0..workers.len()).collect());
-        let Some(least) = candidates
-            .into_iter()
-            .map(|candidate| &workers[candidate])
-            .filter(|worker| worker.is_available())
-            .map(load)
-            .min()
-        else {
+        let load = |worker: &dyn Worker| prefill_load(worker, prefill.request_token_equivalent);
+        let Some(least) = least_movable_load(workers, avoid, load) else {
             return false;
         };
-        load(&workers[index]) as f64 > least as f64 * factor + prefill.rebalance_slack as f64
+        load(workers[index].as_ref()) as f64
+            > least as f64 * factor + prefill.rebalance_slack as f64
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -761,6 +744,24 @@ impl SessionAffinityPolicy {
 }
 
 /// The indexes of `workers` not in `avoid`, if one of them is available.
+/// The least load among the workers a move may pick: the usable workers
+/// outside `avoid`, or every usable worker when none outside it is. None when
+/// no worker is usable.
+fn least_movable_load<L: Ord>(
+    workers: &[Arc<dyn Worker>],
+    avoid: &[WorkerIdentity],
+    load: impl Fn(&dyn Worker) -> L,
+) -> Option<L> {
+    let candidates: Vec<usize> =
+        excluding(workers, avoid).unwrap_or_else(|| (0..workers.len()).collect());
+    candidates
+        .into_iter()
+        .map(|candidate| workers[candidate].as_ref())
+        .filter(|worker| worker.is_available())
+        .map(load)
+        .min()
+}
+
 fn excluding(workers: &[Arc<dyn Worker>], avoid: &[WorkerIdentity]) -> Option<Vec<usize>> {
     if avoid.is_empty() {
         return None;
