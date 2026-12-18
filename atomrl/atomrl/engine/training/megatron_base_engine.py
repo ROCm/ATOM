@@ -42,6 +42,25 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("ATOMRL_LOGGING_LEVEL", "INFO"))
 
 
+def _reported_row_loss(
+    total: float,
+    rows: int,
+    algorithm: str,
+    batch_num_tokens: int | None,
+    loss_agg_mode: str,
+) -> float:
+    """Sum contributions with a batch denominator, average local row objectives."""
+    if algorithm in (AlgorithmName.GRPO.value, AlgorithmName.DAPO.value) and (
+        batch_num_tokens is not None
+        or (
+            algorithm == AlgorithmName.GRPO.value
+            and loss_agg_mode.startswith("seq-mean-")
+        )
+    ):
+        return reduce_reported_loss(total)
+    return total / max(1, rows)
+
+
 def _response_mask_is_token_indexed(tensors: dict[str, torch.Tensor]) -> bool:
     """Whether response_mask uses token columns [S], rather than log-prob columns [S-1]."""
     response_mask = tensors.get("response_mask")
@@ -1063,10 +1082,11 @@ class MegatronBaseEngine(BaseEngine):
         grad_norm = self._optimizer_step()
         lr = self._sched_step()
         metrics = {
-            # ``loss_accum`` is the sum over rows, each already globally
-            # normalized by agg_loss. See reduce_reported_loss for why this must
-            # not be divided by the row count.
-            "loss": reduce_reported_loss(loss_accum),
+            # Sum rows normalized by the batch's tokens, average rows normalized
+            # on their own, as the pipeline paths report.
+            "loss": _reported_row_loss(
+                loss_accum, n_rows, algo_name, bnt, loss_agg_mode
+            ),
             "lr": lr,
             "grad_norm": grad_norm,
         }

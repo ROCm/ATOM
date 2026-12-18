@@ -135,9 +135,9 @@ def _postprocess_runner(ids, grammar):
     runner._served = None
     runner._settle_outputs = None
     # the head: the hidden states are the logits
-    runner.model = SimpleNamespace(compute_logits=lambda hidden: hidden)
+    runner.model = SimpleNamespace(compute_logits=lambda hidden: hidden.unsqueeze(1))
     runner.structured_output = grammar
-    runner.sampler = lambda logits, *a, **k: logits.argmax(-1)
+    runner.sampler = lambda logits, *a, **k: logits.flatten(1).argmax(-1)
     runner.forward_done_event = SimpleNamespace(record=lambda stream=None: None)
 
     def prepare_sampled_ids(batch, sampled, event, payload, **kwargs):
@@ -180,7 +180,11 @@ def test_the_argmax_heads_ids_skip_the_sampler(monkeypatch, ids_head):
     runner.sampler = mod.GreedyIdsOrSample(sampler)
     prepare = mock.Mock(return_value=({10: (3,), 11: (1,)}, None))
     runner.tokenID_processor.prepare_sampled_ids = prepare
-    head = torch.tensor([3.0, 1.0, 2.0]) if ids_head else torch.eye(4)[[3, 1, 2]]
+    head = (
+        torch.tensor([3.0, 1.0, 2.0])
+        if ids_head
+        else torch.eye(4)[[3, 1, 2]].unsqueeze(1)
+    )
     fc = SimpleNamespace(spec_decode_metadata=None)
     monkeypatch.setattr(mod, "get_forward_context", lambda: fc)
     out = runner.postprocess(
@@ -229,9 +233,9 @@ def _rapid_runner(monkeypatch, logits):
     )
     runner.run_model = lambda ids, batch: logits
     # the head: the hidden states are the logits
-    runner.model = SimpleNamespace(compute_logits=lambda hidden: hidden)
+    runner.model = SimpleNamespace(compute_logits=lambda hidden: hidden.unsqueeze(1))
     runner.sampler = lambda lg, temperatures, top_ks, top_ps, greedy, any_greedy=True: (
-        lg.argmax(-1)
+        lg.flatten(1).argmax(-1)
     )
     monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
     monkeypatch.setattr(mod, "reset_forward_context", lambda: None)
@@ -244,7 +248,7 @@ def _rapid_batch(**rule):
 
 def test_rapidserve_prefill_applies_the_channel_before_sampling(monkeypatch):
     def forbid_top(runner, batch, logits):
-        logits[:, 3] = -float("inf")
+        logits[..., 3] = -float("inf")
 
     monkeypatch.setattr(mod, "apply_required_channel", forbid_top)
     logits = torch.tensor([[0.0, 1.0, 2.0, 9.0], [9.0, 1.0, 2.0, 3.0]])
@@ -265,7 +269,7 @@ def test_grammar_apply_requires_the_logits_vocabulary():
     runner = SimpleNamespace(structured_output=SimpleNamespace(vocab_size=7))
     with pytest.raises(ValueError, match="do not match the prepared"):
         boundary.TokenConstraints.apply(
-            runner, _batch(**GRAMMAR), torch.zeros(2, 8), None
+            runner, _batch(**GRAMMAR), torch.zeros(2, 4, 2), None
         )
 
 

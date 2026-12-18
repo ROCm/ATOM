@@ -1173,7 +1173,8 @@ class PagedAttentionCache:
 
     def norm_rope_quant_window(self, layer, qk_norm, q, kv, rope, step, *, q_out=None):
         """`qk_norm` and `rope_quant_window`'s KV half in one launch, for an
-        attention that rotates the query itself; FP8 pool only.
+        attention that rotates the query itself. The SWA window must be FP8,
+        including when the CSA pool uses packed NVFP4.
 
         Returns `(qr, qr_scale)` as `qk_norm` does, then the KV pair
         `rope_quant_window(layer, None, ...)` returns: a decode stores its row,

@@ -12,6 +12,7 @@ from contextlib import ExitStack
 
 import pytest
 import zmq
+from wait_helpers import WAIT_S, wait_until
 
 from atom.model_engine.collective_rpc import (
     COLLECTIVE_RPC_CMD,
@@ -82,12 +83,14 @@ def _tp(rank, value=None, error=None):
     return {"tp_rank": rank, "value": value, "error": error}
 
 
-def _answer_after(mgr, delay, dp_rank, body):
-    """Deliver a reply from a thread, the way the output thread really does."""
+def _answer_after(mgr, delay, dp_rank, *bodies):
+    """Deliver *bodies* from a thread, in order, the way a DP rank's one
+    output thread really does."""
 
     def run():
         time.sleep(delay)
-        mgr._route_utility_response(dp_rank, body)
+        for body in bodies:
+            mgr._route_utility_response(dp_rank, body)
 
     t = threading.Thread(target=run, daemon=True)
     t.start()
@@ -168,7 +171,7 @@ def test_a_message_the_output_thread_cannot_decode_does_not_end_it():
                     )
                 )
             )
-            dp_rank, body = replies.get(timeout=5)
+            dp_rank, body = replies.get(timeout=WAIT_S)
         assert (dp_rank, body["result"]) == (0, 1)
         assert thread.is_alive()
     finally:
@@ -176,7 +179,7 @@ def test_a_message_the_output_thread_cannot_decode_does_not_end_it():
             stop.send(b"", zmq.NOBLOCK)
         except zmq.Again:
             pass  # the thread already ended, which the assertions report
-        thread.join(timeout=10)
+        thread.join(timeout=WAIT_S)
         mgr.ctx.destroy(linger=0)
 
 
@@ -217,7 +220,7 @@ def test_it_flattens_dp_major_then_tp_rank():
             )
 
     mgr.broadcast_utility_command = broadcast_and_answer
-    results = mgr.collective_rpc("m", timeout=10)
+    results = mgr.collective_rpc("m", timeout=WAIT_S)
 
     assert [r.value for r in results] == ["dp0tp0", "dp0tp1", "dp1tp0", "dp1tp1"]
     assert [r.tp_rank for r in results] == [0, 1, 0, 1]
@@ -439,7 +442,7 @@ def test_an_engine_level_error_fails_every_tp_rank_of_that_engine():
         )
 
     mgr.broadcast_utility_command = broadcast_and_answer
-    results = mgr.collective_rpc("m", timeout=5)
+    results = mgr.collective_rpc("m", timeout=WAIT_S)
 
     assert [r.tp_rank for r in results] == [0, 1]
     assert not any(r.ok for r in results)
@@ -461,7 +464,7 @@ def test_worker_failures_arrive_as_failures_not_exceptions():
         )
 
     mgr.broadcast_utility_command = broadcast_and_answer
-    results = mgr.collective_rpc("m", timeout=5)
+    results = mgr.collective_rpc("m", timeout=WAIT_S)
 
     assert results[0].ok
     assert not results[1].ok
@@ -473,11 +476,16 @@ def test_a_duplicate_dp_reply_is_ignored():
 
     def broadcast_and_answer(cmd, **kw):
         rid = kw["request_id"]
-        _answer_after(mgr, 0.01, 0, _tp_body(rid, results=[_tp(0, "first")]))
-        _answer_after(mgr, 0.02, 0, _tp_body(rid, results=[_tp(0, "second")]))
+        _answer_after(
+            mgr,
+            0.01,
+            0,
+            _tp_body(rid, results=[_tp(0, "first")]),
+            _tp_body(rid, results=[_tp(0, "second")]),
+        )
 
     mgr.broadcast_utility_command = broadcast_and_answer
-    results = mgr.collective_rpc("m", timeout=5)
+    results = mgr.collective_rpc("m", timeout=WAIT_S)
     assert [r.value for r in results] == ["first"]
 
 
@@ -495,27 +503,25 @@ def test_two_overlapping_calls_keep_their_own_replies():
 
     def caller(tag):
         def run():
-            done[tag] = mgr.collective_rpc("m", timeout=5)
+            done[tag] = mgr.collective_rpc("m", timeout=WAIT_S)
 
         return run
 
     t1 = threading.Thread(target=caller("a"), daemon=True)
     t1.start()
-    while not ids:
-        time.sleep(0.01)
+    wait_until(lambda: ids, "the first call's broadcast")
     first_id = ids[0]
 
     t2 = threading.Thread(target=caller("b"), daemon=True)
     t2.start()
-    while len(ids) < 2:
-        time.sleep(0.01)
+    wait_until(lambda: len(ids) == 2, "the second call's broadcast")
     second_id = ids[1]
 
     # Answer in the opposite order to the calls.
     mgr._route_utility_response(0, _tp_body(second_id, results=[_tp(0, "for-b")]))
     mgr._route_utility_response(0, _tp_body(first_id, results=[_tp(0, "for-a")]))
-    t1.join(timeout=10)
-    t2.join(timeout=10)
+    t1.join(timeout=WAIT_S)
+    t2.join(timeout=WAIT_S)
 
     assert done["a"][0].value == "for-a"
     assert done["b"][0].value == "for-b"
@@ -529,7 +535,7 @@ def test_the_id_is_released_so_it_can_be_reused_serially():
 
     mgr.broadcast_utility_command = broadcast_and_answer
     for _ in range(3):
-        assert mgr.collective_rpc("m", timeout=5)[0].value == "v"
+        assert mgr.collective_rpc("m", timeout=WAIT_S)[0].value == "v"
     assert mgr._rpc_router.in_flight() == 0, "a completed call must not leak its slot"
 
 
@@ -541,7 +547,7 @@ def test_results_are_rpcresult_instances():
         _answer_after(mgr, 0.01, 0, _tp_body(kw["request_id"], results=[_tp(0, "v")]))
 
     mgr.broadcast_utility_command = broadcast_and_answer
-    (result,) = mgr.collective_rpc("m", timeout=5)
+    (result,) = mgr.collective_rpc("m", timeout=WAIT_S)
     assert isinstance(result, RpcResult)
     assert result.ok and result.value == "v"
 
@@ -898,11 +904,11 @@ def test_overlapping_weight_sync_sessions_cannot_interleave_their_buckets():
         with mgr.weight_sync_session():
             mgr.broadcast_utility_command_sync("update_weights_shm", is_last=False)
             first_bucket_done.set()
-            assert finish_first.wait(timeout=10)
+            assert finish_first.wait(timeout=WAIT_S)
             mgr.broadcast_utility_command_sync("update_weights_shm", is_last=True)
 
     def second_sync():
-        assert first_bucket_done.wait(timeout=10)
+        assert first_bucket_done.wait(timeout=WAIT_S)
         mgr.broadcast_utility_command_sync("update_weights", named_tensors=[])
         second_done.set()
 
@@ -910,12 +916,12 @@ def test_overlapping_weight_sync_sessions_cannot_interleave_their_buckets():
     second = threading.Thread(target=second_sync)
     first.start()
     second.start()
-    assert first_bucket_done.wait(timeout=10)
+    assert first_bucket_done.wait(timeout=WAIT_S)
     time.sleep(0.05)
     assert not second_done.is_set(), "the second session entered between A's buckets"
     finish_first.set()
-    first.join(timeout=10)
-    second.join(timeout=10)
+    first.join(timeout=WAIT_S)
+    second.join(timeout=WAIT_S)
     assert not first.is_alive() and not second.is_alive()
 
     assert [cmd for cmd, _ in mgr.sent] == [
@@ -945,7 +951,7 @@ def test_no_argument_lets_an_update_skip_another_sessions_lock():
         intruder.join(timeout=0.2)
         assert intruder.is_alive(), "an update ran between the session's buckets"
         mgr.broadcast_utility_command_sync("update_weights_shm", is_last=True)
-    intruder.join(timeout=10)
+    intruder.join(timeout=WAIT_S)
     assert not intruder.is_alive()
 
     assert [cmd for cmd, _ in mgr.sent] == [

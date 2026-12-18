@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """Sampling-boundary invariants, independent of a model."""
 
@@ -32,7 +33,7 @@ def test_masks_precede_sampling_and_commit_uses_final_ids(
 
     def grammar_mask(logits, batch, metadata):
         events.append("grammar")
-        logits[:, 7] = -float("inf")
+        logits[..., 7] = -float("inf")
         return prefixes
 
     grammar.apply.side_effect = grammar_mask
@@ -50,17 +51,17 @@ def test_masks_precede_sampling_and_commit_uses_final_ids(
         if speculative
         else None
     )
-    logits = torch.arange(32, dtype=torch.float32).view(4, 8)
+    # (num_tokens, 1, vocab_size): one vocab shard a token, as
+    # `ParallelLMHead.forward` lays them.
+    logits = torch.arange(32, dtype=torch.float32).view(4, 1, 8)
     raw = logits.clone()
     channel_state = (object(), torch.tensor([-1, 0]))
 
-    def channel_mask(runner, batch, bonus, metadata, target):
+    def channel_mask(runner, batch, masked, md):
         events.append("channel")
-        assert torch.isneginf(bonus[:, 7]).all()
-        bonus[:, 6] = -float("inf")
-        if target is not None:
-            assert torch.isneginf(target[:, 7]).all()
-            target[:, 6] = -float("inf")
+        assert masked is logits and md is metadata
+        assert torch.isneginf(masked[..., 7]).all()
+        masked[..., 6] = -float("inf")
         return channel_state
 
     monkeypatch.setattr(boundary, "apply_required_channel", channel_mask)
@@ -73,13 +74,10 @@ def test_masks_precede_sampling_and_commit_uses_final_ids(
     )
     step = boundary.TokenConstraints.apply(runner, batch, logits, metadata)
     assert events == ["grammar", "channel"]
-    if speculative:
-        # Channel constraints must not change the source used by verification logprobs.
-        torch.testing.assert_close(logits[:, 6], raw[:, 6])
-        assert torch.isneginf(step.target[:, 6:]).all()
-    else:
-        assert step.logits.shape == (2, 8)
-        torch.testing.assert_close(logits[2:, 6], raw[2:, 6])
+    # Both backends mask the step's logits in place, in the layout every
+    # sampling path reads; logprobs copy them first (`has_constraints`).
+    assert torch.isneginf(logits[..., 6:]).all()
+    torch.testing.assert_close(logits[..., :6], raw[..., :6])
     final_ids = torch.tensor([[1, 2], [3, -1]])
     result = step.commit(final_ids, batch, deferred)
     assert result is states if deferred else result is None
@@ -123,7 +121,10 @@ def test_channel_backend_keeps_gpu_carry_and_draft_metadata(monkeypatch, carry):
         required_channel=channel, structured_requests=None, total_seqs_num=2
     )
     metadata = SimpleNamespace(
-        cu_num_draft_tokens=object(), input_ids=object(), target_logits_indices=object()
+        cu_num_draft_tokens=object(),
+        input_ids=object(),
+        target_logits_indices=object(),
+        bonus_logits_indices=object(),
     )
     kernel = Mock(return_value=object())
     monkeypatch.setitem(
@@ -131,8 +132,8 @@ def test_channel_backend_keeps_gpu_carry_and_draft_metadata(monkeypatch, carry):
         "atom.model_ops.triton_required_channel",
         SimpleNamespace(constrain_logits=kernel),
     )
-    bonus, target = object(), object()
-    result = boundary.apply_required_channel(runner, batch, bonus, metadata, target)
+    logits = object()
+    result = boundary.apply_required_channel(runner, batch, logits, metadata)
     assert result == (device_channel, kernel.return_value)
     kwargs = kernel.call_args.kwargs
     assert kwargs["carried_states"] is (previous if carry else None)
@@ -143,4 +144,5 @@ def test_channel_backend_keeps_gpu_carry_and_draft_metadata(monkeypatch, carry):
     assert kwargs["input_ids"] is metadata.input_ids
     assert kwargs["cu_num_draft_tokens"] is metadata.cu_num_draft_tokens
     assert kwargs["target_logits_indices"] is metadata.target_logits_indices
-    assert kwargs["target_logits"] is target
+    assert kwargs["bonus_logits_indices"] is metadata.bonus_logits_indices
+    assert kernel.call_args.args[2] is logits
