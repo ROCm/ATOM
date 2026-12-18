@@ -8,6 +8,7 @@ import ast
 import asyncio
 import datetime
 import importlib
+import importlib.util
 import logging
 import sys
 import threading
@@ -1097,8 +1098,64 @@ def test_rollout_sleeps_when_generation_raises(monkeypatch):
     assert manager.slept
 
 
+def _verl_register(monkeypatch):
+    """Import the verl plugin, which registers into verl on import.
+
+    Without verl installed, this directory's ``verl`` example folder resolves as
+    a namespace package; stand in verl's registries for that case.
+    """
+    spec = importlib.util.find_spec("verl")
+    if spec is None or spec.origin is None:
+
+        class BaseEngine:
+            def forward_backward_batch(self, *args, **kwargs):
+                raise NotImplementedError
+
+        class EngineRegistry:
+            @staticmethod
+            def register(**kwargs):
+                return lambda cls: cls
+
+        class RolloutReplicaRegistry:
+            _registry: ClassVar[dict] = {}
+
+            @classmethod
+            def register(cls, name, loader):
+                cls._registry[name] = loader
+
+        modules = {
+            "verl": {},
+            "verl.workers": {},
+            "verl.workers.rollout": {},
+            "verl.workers.rollout.base": {"_ROLLOUT_REGISTRY": {}},
+            "verl.workers.rollout.replica": {
+                "RolloutReplicaRegistry": RolloutReplicaRegistry
+            },
+            "verl.workers.engine": {},
+            "verl.workers.engine.base": {
+                "BaseEngine": BaseEngine,
+                "EngineRegistry": EngineRegistry,
+            },
+        }
+        for name, attributes in modules.items():
+            module = types.ModuleType(name)
+            module.__path__ = []
+            module.__dict__.update(attributes)
+            monkeypatch.setitem(sys.modules, name, module)
+    return importlib.import_module("atomrl.plugin.verl.register")
+
+
+def test_verl_register_raises_when_verl_internals_are_missing(monkeypatch):
+    register = _verl_register(monkeypatch)
+    monkeypatch.setattr(register, "_rollout_registered", False)
+    monkeypatch.setitem(sys.modules, "verl.workers.rollout.base", None)
+
+    with pytest.raises(ImportError, match="verl.workers.rollout.base"):
+        register.register()
+
+
 def test_verl_weight_sync_uses_scoped_checkpoint(monkeypatch):
-    register = importlib.import_module("atomrl.plugin.verl.register")
+    register = _verl_register(monkeypatch)
     adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
     adapter._manager = _FakeManager()
     adapter._weight_version = 0
@@ -1133,8 +1190,8 @@ def test_verl_weight_sync_uses_scoped_checkpoint(monkeypatch):
     assert written_paths and not written_paths[0].parent.exists()
 
 
-def test_verl_weight_sync_rejects_delta_flush_wire_format():
-    register = importlib.import_module("atomrl.plugin.verl.register")
+def test_verl_weight_sync_rejects_delta_flush_wire_format(monkeypatch):
+    register = _verl_register(monkeypatch)
     adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
     adapter._manager = _FakeManager()
     adapter._weight_version = 0
@@ -1149,7 +1206,7 @@ def test_verl_weight_sync_rejects_delta_flush_wire_format():
 
 
 def test_verl_weight_sync_writes_bounded_shards_while_consuming(monkeypatch):
-    register = importlib.import_module("atomrl.plugin.verl.register")
+    register = _verl_register(monkeypatch)
     adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
     adapter._manager = _FakeManager()
     adapter._weight_version = 0
@@ -1183,7 +1240,7 @@ def test_verl_weight_sync_writes_bounded_shards_while_consuming(monkeypatch):
 
 
 def test_verl_weight_sync_accepts_async_named_tensor_stream(monkeypatch):
-    register = importlib.import_module("atomrl.plugin.verl.register")
+    register = _verl_register(monkeypatch)
     adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
     adapter._manager = _FakeManager()
     adapter._weight_version = 0
@@ -1212,7 +1269,7 @@ def test_verl_weight_sync_accepts_async_named_tensor_stream(monkeypatch):
 
 
 def test_verl_weight_sync_keeps_checkpoint_until_slow_reload_finishes(monkeypatch):
-    register = importlib.import_module("atomrl.plugin.verl.register")
+    register = _verl_register(monkeypatch)
     entered = threading.Event()
     release = threading.Event()
     observed_paths = []
@@ -1256,7 +1313,7 @@ def test_verl_weight_sync_keeps_checkpoint_until_slow_reload_finishes(monkeypatc
 
 
 def test_verl_multinode_weight_sync_requires_shared_staging(monkeypatch):
-    register = importlib.import_module("atomrl.plugin.verl.register")
+    register = _verl_register(monkeypatch)
     adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
     adapter._manager = _FakeManager()
     adapter._manager.replica_node_ids = {"node-a", "node-b"}
@@ -1268,7 +1325,7 @@ def test_verl_multinode_weight_sync_requires_shared_staging(monkeypatch):
 
 
 def test_verl_remote_replica_weight_sync_requires_shared_staging(monkeypatch):
-    register = importlib.import_module("atomrl.plugin.verl.register")
+    register = _verl_register(monkeypatch)
     adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
     adapter._manager = _FakeManager()
     adapter._manager.driver_node_id = "node-a"
@@ -1281,7 +1338,7 @@ def test_verl_remote_replica_weight_sync_requires_shared_staging(monkeypatch):
 
 
 def test_verl_multinode_weight_sync_uses_shared_staging(monkeypatch, tmp_path):
-    register = importlib.import_module("atomrl.plugin.verl.register")
+    register = _verl_register(monkeypatch)
     adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
     adapter._manager = _FakeManager()
     adapter._manager.replica_node_ids = {"node-a", "node-b"}
@@ -1360,7 +1417,7 @@ def _fake_safetensors(monkeypatch, written):
 def test_verl_replica_weight_sync_writes_once_and_reloads_every_server(
     monkeypatch, tmp_path
 ):
-    register = importlib.import_module("atomrl.plugin.verl.register")
+    register = _verl_register(monkeypatch)
     written = []
     _fake_safetensors(monkeypatch, written)
     reloaded = []

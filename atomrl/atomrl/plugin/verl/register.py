@@ -109,12 +109,9 @@ class ATOMRolloutAdapter:
     """
 
     def __init__(self, config: Any, model_config: Any, device_mesh: Any, **kw: Any):
-        try:
-            from verl.workers.rollout.base import BaseRollout
+        from verl.workers.rollout.base import BaseRollout
 
-            BaseRollout.__init__(self, config, model_config, device_mesh)
-        except ImportError:
-            pass
+        BaseRollout.__init__(self, config, model_config, device_mesh)
         self._manager = None
         self._weight_version = 0
 
@@ -239,10 +236,7 @@ class ATOMRolloutAdapter:
 
 
 def _make_engine_classes():
-    """Lazily create engine adapter classes that inherit from verl's BaseEngine.
-
-    Deferred to avoid importing verl at module-level (it may not be installed).
-    """
+    """Create engine adapter classes that inherit from verl's BaseEngine."""
     from verl.workers.engine.base import BaseEngine as VerlBaseEngine
 
     # Collect all methods from BaseEngine that raise NotImplementedError
@@ -255,12 +249,8 @@ def _make_engine_classes():
     ):
         if _name.startswith("_"):
             continue
-        try:
-            src = _inspect.getsource(_method)
-            if "raise NotImplementedError" in src:
-                _delegate_methods.append(_name)
-        except (OSError, TypeError):
-            pass
+        if "raise NotImplementedError" in _inspect.getsource(_method):
+            _delegate_methods.append(_name)
 
     class _AtomRLFSDP2Engine(VerlBaseEngine):
         """Delegates to ``atomrl.engine.training.fsdp_engine.FSDP2EngineWithLMHead``."""
@@ -736,75 +726,54 @@ def register() -> None:
     global _megatron_engine_registered
 
     if not _rollout_registered:
-        try:
-            from verl.workers.rollout.base import _ROLLOUT_REGISTRY
+        from verl.workers.rollout.base import _ROLLOUT_REGISTRY
 
-            _ROLLOUT_REGISTRY[("atom", "async")] = (
-                "atomrl.plugin.verl.register.ATOMRolloutAdapter"
-            )
-            _rollout_registered = True
-            logger.info("atomrl: registered ATOM rollout in verl._ROLLOUT_REGISTRY")
-        except ImportError:
-            logger.warning(
-                "atomrl: verl.workers.rollout.base not importable; "
-                "skipped rollout registration"
-            )
+        _ROLLOUT_REGISTRY[("atom", "async")] = (
+            "atomrl.plugin.verl.register.ATOMRolloutAdapter"
+        )
+        _rollout_registered = True
+        logger.info("atomrl: registered ATOM rollout in verl._ROLLOUT_REGISTRY")
 
     # Also register in RolloutReplicaRegistry (verl's rollout server launcher)
     if not _replica_registered:
-        try:
-            from verl.workers.rollout.replica import RolloutReplicaRegistry
+        from verl.workers.rollout.replica import RolloutReplicaRegistry
 
-            def _load_atom():
-                from atomrl.plugin.verl.atom_replica import ATOMRolloutReplica
+        def _load_atom():
+            from atomrl.plugin.verl.atom_replica import ATOMRolloutReplica
 
-                return ATOMRolloutReplica
+            return ATOMRolloutReplica
 
-            if "atom" not in RolloutReplicaRegistry._registry:
-                RolloutReplicaRegistry.register("atom", _load_atom)
-                logger.info(
-                    "atomrl: registered ATOM in RolloutReplicaRegistry"
-                )
-            _replica_registered = True
-        except (ImportError, KeyError, RuntimeError, ValueError) as e:
-            logger.warning("atomrl: replica registration failed: %s", e)
+        if "atom" not in RolloutReplicaRegistry._registry:
+            RolloutReplicaRegistry.register("atom", _load_atom)
+            logger.info("atomrl: registered ATOM in RolloutReplicaRegistry")
+        _replica_registered = True
 
     if _fsdp_engines_registered and _megatron_engine_registered:
         return
 
-    try:
-        from verl.workers.engine.base import EngineRegistry as VerlEngineRegistry
+    from verl.workers.engine.base import EngineRegistry as VerlEngineRegistry
 
-        FSDP2Cls, MegatronCls = _make_engine_classes()
-    except (AttributeError, ImportError, TypeError) as e:
-        logger.warning("atomrl: engine adapter initialization failed: %s", e)
-        return
+    FSDP2Cls, MegatronCls = _make_engine_classes()
 
     if not _fsdp_engines_registered:
-        try:
-            VerlEngineRegistry.register(
-                model_type="language_model",
-                backend=["atomrl_fsdp", "atomrl_fsdp2"],
-                device=["cuda"],
-            )(FSDP2Cls)
-            _fsdp_engines_registered = True
-            logger.info(
-                "atomrl: registered atomrl_fsdp/atomrl_fsdp2 in verl EngineRegistry"
-            )
-        except (ImportError, KeyError, RuntimeError, ValueError) as e:
-            logger.warning("atomrl: FSDP engine registration failed: %s", e)
+        VerlEngineRegistry.register(
+            model_type="language_model",
+            backend=["atomrl_fsdp", "atomrl_fsdp2"],
+            device=["cuda"],
+        )(FSDP2Cls)
+        _fsdp_engines_registered = True
+        logger.info(
+            "atomrl: registered atomrl_fsdp/atomrl_fsdp2 in verl EngineRegistry"
+        )
 
     if not _megatron_engine_registered:
-        try:
-            VerlEngineRegistry.register(
-                model_type="language_model",
-                backend="atomrl_megatron",
-                device=["cuda"],
-            )(MegatronCls)
-            _megatron_engine_registered = True
-            logger.info("atomrl: registered atomrl_megatron in verl EngineRegistry")
-        except (ImportError, KeyError, RuntimeError, ValueError) as e:
-            logger.warning("atomrl: Megatron engine registration failed: %s", e)
+        VerlEngineRegistry.register(
+            model_type="language_model",
+            backend="atomrl_megatron",
+            device=["cuda"],
+        )(MegatronCls)
+        _megatron_engine_registered = True
+        logger.info("atomrl: registered atomrl_megatron in verl EngineRegistry")
 
 
 # Auto-register when this module is imported (verl's plugin loader calls

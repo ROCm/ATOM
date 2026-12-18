@@ -30,10 +30,8 @@ SERVER_NAMESPACE = "atomrl"
 
 
 def _resource_name() -> str:
-    try:
-        from verl.utils.device import get_resource_name
-    except ImportError:
-        from verl.utils.distributed.device import get_resource_name
+    from verl.utils.device import get_resource_name
+
     return get_resource_name()
 
 
