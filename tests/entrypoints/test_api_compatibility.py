@@ -1196,3 +1196,66 @@ def test_nonstream_chat_rejects_stream_options_before_generation(server):
     assert response.json()["error"]["message"] == "stream_options requires stream=true"
     assert server.generations == 0
     assert server.templates == []
+
+
+def test_responses_refuses_a_response_format_on_framed_reasoning(server, monkeypatch):
+    # /v1/responses does not give `text.format` to the template, so a K3 request
+    # keeps main's 400 there.
+    seen = {}
+
+    async def configure(*args, **kwargs):
+        seen.update(kwargs)
+        raise ValueError("stub")
+
+    monkeypatch.setattr(api_server, "_configure_structured_output", configure)
+    response = post(
+        "/v1/responses", {"input": "hi", "text": {"format": {"type": "json_object"}}}
+    )
+    assert response.status_code == 400
+    assert "/v1/responses" in seen["framed_refusal"]
+
+
+@pytest.mark.parametrize("sorts", [True, False])
+def test_image_inputs_take_the_template_order_where_it_sorts(monkeypatch, sorts):
+    """Every route binds images in `_prepare_multimodal_inputs`, off the
+    event loop: there the template's order is applied, where it sorts."""
+    from atom.entrypoints.openai.protocol import ChatMessage
+
+    calls = [{"id": i, "type": "function", "function": {"name": "f"}} for i in "ab"]
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,x"}}
+
+    def result(call):
+        return ChatMessage(role="tool", tool_call_id=call, content=[image])
+
+    seen = []
+
+    def sorting(_tokenizer, _encoder, messages, **kwargs):
+        seen.append(kwargs)  # rendered as the request is
+        tools = sorted(
+            (m for m in messages if m.role == "tool"),
+            key=lambda m: m.model_extra["tool_call_id"],
+        )
+        return "".join(m.content for m in tools)
+
+    bound = []
+
+    def load(messages, **_kwargs):  # #4527 passes keep_alpha
+        bound.extend(m.get("tool_call_id") for m in messages if m["role"] == "tool")
+        raise RuntimeError("bound")
+
+    monkeypatch.setattr(api_server, "tool_results_sorted", sorts)
+    monkeypatch.setattr(api_server, "preserve_tool_call_arguments", True)
+    monkeypatch.setattr(api_server, "apply_chat_template", sorting)
+    monkeypatch.setattr(api_server, "load_chat_images", load)
+    turn = ChatMessage(role="assistant", content="", tool_calls=calls)
+    with pytest.raises(RuntimeError, match="bound"):
+        # A kwarg named as `apply_chat_template`'s own arguments is not passed on.
+        kwargs = {"thinking": True, "tokenizer": "x", "custom_encoder": "y"}
+        api_server._prepare_multimodal_inputs(
+            [turn, result("b"), result("a")], kwargs, ["tools"]
+        )
+    assert bound == (["a", "b"] if sorts else ["b", "a"])
+    expected = {"tools": ["tools"], "preserve_tool_call_arguments": True}
+    assert all(kw == {**expected, "thinking": True} for kw in seen) and (
+        bool(seen) == sorts
+    )
