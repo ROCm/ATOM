@@ -136,6 +136,7 @@ def _updater(model):
         world_size = 1
         config = atom_config_double()
         attn_family = Family.MHA
+        attn_metadata_builder = SimpleNamespace(kv_release_refusal=None)
 
         def clear_kv_cache(self):
             pass

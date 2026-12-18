@@ -5,7 +5,9 @@ import logging
 import os
 
 import torch
+import torch.distributed as dist
 
+from atom.distributed.group_agreement import group_agree
 from atom.utils.forward_context import set_kv_cache_data
 from atom.utils.graph_holders import release_registered_graphs
 
@@ -26,10 +28,6 @@ _POOL_VIEW_ATTRS = (
 )
 
 
-# Both of these take the runner rather than being methods on the mixin below,
-# because its methods are called unbound on stand-ins that provide only the
-# attributes they touch -- `tests/test_rollout_memory_manager.py` hands
-# `_release_kv_cache` a `SimpleNamespace`.
 def sleep_keeps_memory_resident(runner) -> bool:
     """Whether sleep should leave *runner*'s weights and KV pool allocated.
 
@@ -49,6 +47,16 @@ def sleep_keeps_memory_resident(runner) -> bool:
     return bool(
         getattr(getattr(runner, "config", None), "sleep_keeps_memory_resident", False)
     )
+
+
+def _world_cpu_group():
+    """The CPU group of every rank `allocate_kv_cache`'s barrier spans; None
+    for a single rank."""
+    if not (dist.is_initialized() and dist.get_world_size() > 1):
+        return None
+    from aiter.dist.parallel_state import get_world_group
+
+    return get_world_group().cpu_group
 
 
 def release_cudagraphs(runner) -> None:
@@ -152,14 +160,15 @@ class MemoryManagerMixin:
     Host class must provide:
       - self.model (nn.Module)
       - self.device (torch.device)
-      - self.config (Config) — with num_kvcache_blocks and
-        sleep_keeps_memory_resident
-      - self.kv_cache — KV cache tensor
+      - self.config (Config) — with num_kvcache_blocks, kv_transfer_config
+        and sleep_keeps_memory_resident
+      - self.attn_metadata_builder — owns any private pools in addition to
+        the optional shared paged tensor (self.kv_cache)
       - self.enforce_eager (bool)
       - self.label (str)
       - self.tokenID_processor — tokenIDProcessor instance
       - self.req_graph — the decode `ReqGraph` (CUDA graph state)
-      - self.allocate_kv_cache(num_blocks) — method
+      - self.allocate_kv_cache(num_blocks, barrier=True) — method
       - self.capture_cudagraph() — method
       - self.get_num_blocks() — method
 
@@ -180,13 +189,19 @@ class MemoryManagerMixin:
         return (m for m in self.model.modules() if hasattr(m, "resume_weight_memory"))
 
     def clear_kv_cache(self) -> bool:
-        kv = self.kv_cache
+        # A builder can own its pools without a shared paged buffer. Its
+        # state may need non-zero initial values, as after graph capture.
+        builder = self.attn_metadata_builder
+        private = builder.has_private_kv_pools
+        if private:
+            builder.clear_private_kv_pools()
+        kv = getattr(self, "kv_cache", None)
         if kv is None:
             kv = getattr(self, "_kv_cache_backup", None)
-        if kv is None:
-            return True
-        kv.zero_()
-        torch.cuda.synchronize()
+        if kv is not None:
+            kv.zero_()
+        if kv is not None or private:
+            torch.cuda.synchronize()
         logger.debug(f"{self.label}: KV cache cleared")
         return True
 
@@ -195,6 +210,18 @@ class MemoryManagerMixin:
         discarded, which no resume brings back."""
         if tags is None:
             tags = ["weights", "kv_cache"]
+
+        # Registrations (including transfer callbacks) outlive the forward
+        # registry. Refuse before discarding even the weights on a joint release.
+        if (
+            "kv_cache" in tags
+            and self.config.kv_transfer_config
+            and not sleep_keeps_memory_resident(self)
+        ):
+            raise RuntimeError(
+                "Cannot release KV memory with a KV connector registered; "
+                "use sleep_keeps_memory_resident with CUDA graphs"
+            )
 
         # Synchronize ALL GPU streams before releasing memory to prevent
         # use-after-free: the tokenIDProcessor.async_copy_stream may have
@@ -291,13 +318,16 @@ class MemoryManagerMixin:
             module.resume_weight_memory()
 
     def _release_kv_cache(self) -> None:
-        if not hasattr(self, "kv_cache") or self.kv_cache is None:
+        if (
+            getattr(self, "kv_cache", None) is None
+            and not self.attn_metadata_builder.has_private_kv_pools
+        ):
             return
         if sleep_keeps_memory_resident(self):
+            self.clear_kv_cache()
             logger.info(
                 f"{self.label}: sleep keeps the KV pool resident "
-                f"(Config.sleep_keeps_memory_resident); clear_kv_cache() still "
-                f"zeroes it"
+                f"(Config.sleep_keeps_memory_resident); contents cleared"
             )
             return
         # The graphs captured the base of the pool this is about to free.
@@ -315,6 +345,10 @@ class MemoryManagerMixin:
         for model_obj in self._get_models_with_kv():
             for module in model_obj.modules():
                 for attr in _POOL_VIEW_ATTRS:
+                    # Derived properties (V4 Indexer.index_cache) read the
+                    # views we are detaching, and have no storage of their own.
+                    if isinstance(getattr(type(module), attr, None), property):
+                        continue
                     if isinstance(getattr(module, attr, None), torch.Tensor):
                         setattr(module, attr, None)
                 # `DeepseekV32IndexerCache` holds its slice in a one-element
@@ -333,15 +367,12 @@ class MemoryManagerMixin:
 
         # A builder's pools hold views of the same buffer, so dropping only the
         # runner's reference frees nothing.
-        for owner in (
-            getattr(self, "attn_metadata_builder", None),
-            getattr(self, "draft_kv_builder", None),
-        ):
-            if owner is not None:
-                owner.release_kv_pools()
+        self.attn_metadata_builder.release_kv_pools()
+        if hasattr(self, "draft_kv_builder"):
+            self.draft_kv_builder.release_kv_pools()
 
-        del self.kv_cache
-        self.kv_cache = None
+        if hasattr(self, "kv_cache"):
+            self.kv_cache = None
         for attr in (
             "mamba_k_cache",
             "mamba_v_cache",
@@ -362,9 +393,9 @@ class MemoryManagerMixin:
     def _resume_kv_cache(self) -> None:
         # The matching half of the release guard: the pool was never freed, so
         # there is nothing to re-allocate and rebind.
-        if (
-            sleep_keeps_memory_resident(self)
-            and getattr(self, "kv_cache", None) is not None
+        if sleep_keeps_memory_resident(self) and (
+            getattr(self, "kv_cache", None) is not None
+            or self.attn_metadata_builder.has_private_kv_pools
         ):
             return
 
@@ -385,10 +416,24 @@ class MemoryManagerMixin:
             f"{self.label}: re-allocating {saved_blocks} KV blocks "
             f"({free / (1 << 30):.2f}GB free of {total / (1 << 30):.2f}GB)"
         )
-        # After the allocation, which can now OOM: clearing it first would lose
-        # the only record of the size, and the next wake would then take the
-        # guard above and report success with no pool.
-        self.allocate_kv_cache(saved_blocks)
+        # The ranks agree in place of the allocation's barrier, which a rank
+        # that raised would never reach. Its own error propagates after the vote.
+        allocated = False
+        try:
+            self.allocate_kv_cache(saved_blocks, barrier=False)
+            allocated = True
+        finally:
+            agreed = group_agree(allocated, _world_cpu_group())
+            if not agreed:
+                # Free what was built, so a retry needs room for one pool. The
+                # release records the size again: clearing it would make the
+                # next wake take the guard above and report success with no pool.
+                self._release_kv_cache()
+        if not agreed:
+            raise RuntimeError(
+                f"{self.label}: KV wake failed on another rank; "
+                f"this rank's pool was released"
+            )
         self._kv_cache_num_blocks = None
         logger.info(
             f"{self.label}: KV cache re-allocated and bound ({saved_blocks} blocks)"
@@ -417,8 +462,11 @@ class MemoryManagerMixin:
             return
         # Only recapture if both weights and KV cache are on GPU
         has_weights_on_gpu = any(p.is_cuda for p in self.model.parameters())
-        has_kv_cache = self.kv_cache is not None
-        if not has_weights_on_gpu or not has_kv_cache:
+        # Pending is what `_release_kv_cache` leaves and a successful
+        # `_resume_kv_cache` clears. The shared paged buffer alone does not
+        # tell us whether builder-owned pools are ready.
+        kv_cache_pending = getattr(self, "_kv_cache_num_blocks", None) is not None
+        if not has_weights_on_gpu or kv_cache_pending:
             return
         logger.info(f"{self.label}: Recapturing CUDA graphs after sleep/wake cycle")
         try:

@@ -2573,6 +2573,11 @@ class CoreManager:
             finally:
                 self._drain_lock.release()
 
+    def weight_reload_refusal(self) -> str | None:
+        """Why some engine's runners cannot reload the weights, as they said at
+        startup; None if every engine can or none was asked."""
+        return self._weight_syncs_unavailable.get(WEIGHT_RELOAD_FEATURE)
+
     def _refuse_what_an_engine_cannot_take(self, cmd: str, in_session: bool) -> None:
         """Refuse a reload some engine's runners cannot take, before any
         engine runs it: each engine refuses only what its own cannot, so under
@@ -2581,7 +2586,7 @@ class CoreManager:
         Not a weight stream: its trainer is already broadcasting, so each
         engine takes it in and refuses it there.
         """
-        reason = self._weight_syncs_unavailable.get(WEIGHT_RELOAD_FEATURE)
+        reason = self.weight_reload_refusal()
         if cmd == RECEIVE_WEIGHTS_RDMA_CMD or reason is None:
             return
         if in_session:
