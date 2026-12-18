@@ -363,9 +363,12 @@ def node_at(path: list[str], root: Any) -> Any:
     nothing here."""
     node = root
     for part in path:
+        digits = part.lstrip("+").lstrip("0") or "0"  # no int(): it caps digits
         index = re.fullmatch(r"\+?[0-9]+", part) is not None
-        if isinstance(node, list) and index and int(part) < len(node):
-            node = node[int(part)]
+        if isinstance(node, list) and index and len(digits) <= len(str(len(node))):
+            if int(digits) >= len(node):
+                return None
+            node = node[int(digits)]
         elif isinstance(node, dict) and part in node:
             node = node[part]
         else:
