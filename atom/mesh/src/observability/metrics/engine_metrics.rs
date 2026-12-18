@@ -320,7 +320,8 @@ impl<'a> Sample<'a> {
         if !is_metric_name(name) {
             return None;
         }
-        let (labels, rest) = match rest.strip_prefix('{') {
+        // Blanks may stand between the name and the label block.
+        let (labels, rest) = match rest.trim_start().strip_prefix('{') {
             Some(block) => labels(block)?,
             None => (Vec::new(), rest),
         };
@@ -370,7 +371,7 @@ impl<'a> Sample<'a> {
 /// The labels of a block, from behind its `{`, each by its name and its value as
 /// written between the quotes, and what follows the block's `}`. Blanks around a name,
 /// a `=` and a `,` are taken, and a `,` after the last label, as the text format
-/// allows. None for a block that is not one.
+/// allows them and the blanks before the block. None for a block that is not one.
 fn labels(block: &str) -> Option<(Vec<(&str, &str)>, &str)> {
     let is_name_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let mut labels = Vec::new();
@@ -542,6 +543,43 @@ vllm:num_requests_running{engine="0",model_name="m"} 7.0
         let error = scrape(vec![worker(&down)]).await.unwrap_err();
         assert_eq!(error, "All backend requests failed");
         assert_eq!(scrape(vec![]).await.unwrap_err(), "No available workers");
+    }
+
+    /// An instance is asked with the API key of its workers: one that answers no request
+    /// without its key is read for the ranks registered with it, and left out where its
+    /// worker has none.
+    #[tokio::test]
+    async fn an_instance_is_asked_with_the_api_key_of_its_workers() {
+        // An instance that answers 401 to a request without `key` as its bearer token.
+        let keyed = |key: &'static str| async move {
+            let answer = move |headers: http::HeaderMap| async move {
+                let authorization = headers.get(http::header::AUTHORIZATION);
+                let bearer = format!("Bearer {key}");
+                match authorization.is_some_and(|value| value.as_bytes() == bearer.as_bytes()) {
+                    true => (StatusCode::OK, ONE_ENGINE),
+                    false => (StatusCode::UNAUTHORIZED, "no key"),
+                }
+            };
+            let app = Router::new().route("/metrics", get(answer));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            base_url
+        };
+        let (with_key, without_key) = (keyed("key-a").await, keyed("key-b").await);
+        let rank = |rank| DPAwareWorkerBuilder::new(&with_key, rank, 2).api_key("key-a");
+        let workers: Vec<Arc<dyn Worker>> = vec![
+            Arc::new(rank(0).build()),
+            Arc::new(rank(1).build()),
+            Arc::new(BasicWorkerBuilder::new(&without_key).build()),
+        ];
+        let text = scrape(workers).await.unwrap();
+        let want = format!(
+            "# HELP vllm:num_requests_running Number of requests in model execution batches.\n\
+             # TYPE vllm:num_requests_running gauge\n\
+             vllm:num_requests_running{{engine=\"0\",model_name=\"m\",worker_addr=\"{with_key}\"}} 7.0\n"
+        );
+        assert_eq!(text, want);
     }
 
     /// An instance that does not answer within a request's time, 5 s, is left out

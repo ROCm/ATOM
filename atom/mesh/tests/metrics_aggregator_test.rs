@@ -282,7 +282,7 @@ fn a_histogram_and_a_summary_keep_their_series_in_one_family() {
 /// What costs a strict parser the whole body costs the merged text nothing: a
 /// histogram with a negative sum, as vLLM has written after requests ended in an
 /// error, a type the parser does not know, a sample given twice, and a blank inside a
-/// label block, which is written without.
+/// label block or before it, which is written without.
 #[test]
 fn a_body_a_strict_parser_rejects_is_merged() {
     let histogram = "# TYPE vllm:request_queue_time_seconds histogram\n\
@@ -292,10 +292,11 @@ fn a_body_a_strict_parser_rejects_is_merged() {
     let untyped = "# TYPE up untyped\nup 1\n";
     let twice = "down{engine=\"0\"} 1\ndown{engine=\"0\"} 2\n";
     let blank = "idle{engine=\"0\", model_name=\"m\" } 1\n";
-    for body in [histogram, untyped, twice, blank] {
+    let spaced = "spaced {engine=\"0\"} 1\n";
+    for body in [histogram, untyped, twice, blank, spaced] {
         assert!(parse_prometheus(&body.replace(':', "_")).is_err(), "{body}");
     }
-    let body = [histogram, untyped, twice, blank].concat();
+    let body = [histogram, untyped, twice, blank, spaced].concat();
     let expected = "# TYPE vllm:request_queue_time_seconds histogram\n\
                     vllm:request_queue_time_seconds_sum{engine=\"0\",source=\"w1\"} -54196558.86587797\n\
                     vllm:request_queue_time_seconds_bucket{engine=\"0\",le=\"+Inf\",source=\"w1\"} 6783.0\n\
@@ -304,7 +305,8 @@ fn a_body_a_strict_parser_rejects_is_merged() {
                     up{source=\"w1\"} 1\n\
                     down{engine=\"0\",source=\"w1\"} 1\n\
                     down{engine=\"0\",source=\"w1\"} 2\n\
-                    idle{engine=\"0\",model_name=\"m\",source=\"w1\"} 1\n";
+                    idle{engine=\"0\",model_name=\"m\",source=\"w1\"} 1\n\
+                    spaced{engine=\"0\",source=\"w1\"} 1\n";
     assert_eq!(aggregate_metrics(vec![pack("w1", &body)]), expected);
 }
 
