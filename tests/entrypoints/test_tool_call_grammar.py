@@ -401,6 +401,32 @@ def test_a_ref_into_a_definitions_array_carries_what_it_refers_to():
     assert not feed(matcher([tool(params)]), HEAD + arg("a", '{"v": "x"}', "object"))
 
 
+@pytest.mark.parametrize(
+    "target, x",
+    [
+        ("#/$defs/X/default", {"default": {"$ref": "#/$defs/Y"}}),
+        ("#/$defs/X/enum/0", {"enum": [{"$ref": "#/$defs/Y"}]}),
+    ],
+)
+def test_a_ref_into_a_literal_carries_what_its_target_refers_to(target, x):
+    """A ref may name a node inside a definition's literal or array; read as
+    a schema, that node's own refs are carried with it."""
+    params = {
+        "type": "object",
+        "properties": {
+            "a": {
+                "type": "object",
+                "properties": {"v": {"$ref": target}},
+                "required": ["v"],
+            }
+        },
+        "$defs": {"X": x, "Y": {"type": "integer"}},
+    }
+    good = HEAD + arg("a", '{"v": 3}', "object") + END_CALL
+    assert feed(matcher([tool(params)]), good)
+    assert not feed(matcher([tool(params)]), HEAD + arg("a", '{"v": "x"}', "object"))
+
+
 def test_a_dynamic_ref_carries_every_definition():
     """A `$dynamicRef` resolves by its dynamic anchor, not a path."""
     params = {
