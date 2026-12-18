@@ -9,6 +9,4 @@
 - `topology`: whether prefix routing is active for a configuration.
 - `prefix_spread`: the prefix index and placement rule behind
   `--dp-load-balance prefix_spread`.
-- `prefix_credit`: how much of a cached prefix is credited, once the engines'
-  READY says what a resume restores (`PrefixResume`).
 """
