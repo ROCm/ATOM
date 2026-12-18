@@ -221,8 +221,22 @@ def test_forward_context_publishes_unified_flag_and_single_dp_collective(
         input_ids = torch.zeros(peer_tokens[0], dtype=torch.long)
         positions = torch.zeros(peer_tokens[0], dtype=torch.long)
 
+        prepared = types.SimpleNamespace(
+            metadata=metadata,
+            positions=positions,
+            running_bs=len(peer_tokens),
+            dummy=False,
+        )
+        monkeypatch.setattr(
+            bridge, "_v41_prepared_for_this_step", lambda _layer: prepared
+        )
+
         with bridge.atom_deepseek_v41_forward_context(
-            builder, atom_config, vllm_config, input_ids, positions
+            atom_config=atom_config,
+            builder=builder,
+            input_ids=input_ids,
+            positions=positions,
+            vllm_config=vllm_config,
         ):
             pass
 
