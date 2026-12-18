@@ -177,6 +177,9 @@ class EngineArgs:
     state_checkpoint_interval_tokens: int = 8192
     state_checkpoint_demand: bool = True
     enable_decoder_swa_bounded_replay: bool = True
+    muse_swa_hybrid_kv: bool = True
+    swa_window_checkpoint: bool = True
+    swa_tail_from_image: bool = True
     enable_encoder_swa_bounded_replay: bool = True
     enable_chunked_prefill: bool = True
     enable_log_stats: bool = True
@@ -668,6 +671,40 @@ class EngineArgs:
                 "rung costs the prompt that keeps it an extra prefill chunk, "
                 "and on measured traces the interval ladder is ~30x the writes "
                 "for reuse the other two placements already reach."
+            ),
+        )
+        parser.add_argument(
+            "--muse-swa-hybrid-kv",
+            dest="muse_swa_hybrid_kv",
+            action=argparse.BooleanOptionalAction,
+            default=True,
+            help=(
+                "Muse Spark: keep only the window of the sliding-window layers' KV in HBM (a small second pool) while the "
+                "full-attention layers keep every position; ~2.6x the resident history for the same HBM. On by default where it "
+                "applies (fp8 KV, no KV connector, no mixed batches); --no-muse-swa-hybrid-kv turns it off. No effect on other models."
+            ),
+        )
+        parser.add_argument(
+            "--swa-window-checkpoint",
+            dest="swa_window_checkpoint",
+            action=argparse.BooleanOptionalAction,
+            default=True,
+            help=(
+                "Muse Spark with the hybrid KV layout: keep the windows a finished request leaves for its conversation's next turn as "
+                "checkpoints in the paged pool, where they share one LRU with the prefix cache's blocks (no quota, no reserved share) and are filed only "
+                "where the prompt they let the next turn skip is worth the units, instead of as retained tails the SWA pool is sized for "
+                "(the unified pool). On by default; --no-swa-window-checkpoint keeps the tails."
+            ),
+        )
+        parser.add_argument(
+            "--swa-tail-from-image",
+            dest="swa_tail_from_image",
+            action=argparse.BooleanOptionalAction,
+            default=True,
+            help=(
+                "Muse Spark with --swa-window-checkpoint and the Mooncake Store offload: save the SWA tail the Store keeps beside a prompt's KV chunks out of the "
+                "window's image in the paged pool (leased until the workers have read it), not out of window pages the SWA pool keeps pinned for the save; the "
+                "SWA pool then reserves nothing for those holds. On by default with the checkpoint; --no-swa-tail-from-image keeps the held windows."
             ),
         )
         parser.add_argument(
