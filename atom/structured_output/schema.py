@@ -336,9 +336,10 @@ def canonical_tool_parameters(schema):
     ``additionalProperties: false`` and no ``patternProperties``) is dropped; ``enum`` values the
     ``type`` forbids are dropped, and the ``enum`` too if none is left. A
     lone ``anyOf`` branch beside annotations only stands for the schema, so
-    a grammar holds a value to it, unless a ``$ref`` points into that
-    ``anyOf`` (it would then name nothing), or a nested ``$id`` rebases the
-    refs below it (their paths are not the root's). Everything else is kept.
+    a grammar holds a value to it. Neither cut is made where a ``$ref``
+    points into that ``enum`` or ``anyOf`` (it would then name another entry,
+    or nothing), or below a nested ``$id``, which rebases the refs under it
+    (their paths are not the root's). Everything else is kept.
     """
     pointed: dict = {}  # the local refs' paths, as a trie of segments
     stack = [schema]
