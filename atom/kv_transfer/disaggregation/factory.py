@@ -64,6 +64,14 @@ def pd_transfer_config(kv_transfer_config: dict | None) -> dict | None:
     return cfg if name in PD_TRANSFER_BACKENDS else None
 
 
+def is_pd_consumer(kv_transfer_config: dict | None) -> bool:
+    """A P/D decode instance: its P/D connector, `multi`'s sub-connector
+    included, is a `kv_consumer`. A load-only offload node, also
+    `kv_consumer`, has no P/D connector and is not one."""
+    pd = pd_transfer_config(kv_transfer_config)
+    return pd is not None and pd.get("kv_role") == "kv_consumer"
+
+
 def requested_state_transfer_slots(connector: dict) -> int:
     """A connector entry's validated ``state_transfer_slots``, 0 when unset."""
     slots = connector.get("state_transfer_slots", 0)

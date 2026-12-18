@@ -95,7 +95,12 @@ from atom.model_ops.indexer.workspace import (
     concat_passes,
     dcp_gather_index,
 )
-from atom.model_ops.sparse_indexer_chunk import LogitsWorkspace, plane_capacity
+from atom.model_ops.sparse_indexer_chunk import (
+    LogitsWorkspace,
+    plane_capacity,
+    tp_indexer_qsplit_world,
+    warm_qsplit_gather,
+)
 from atom.model_ops.sparse_indexer_fp4 import (
     fp4_index_scale_rows,
     sparse_indexer_fp4_enabled,
@@ -620,6 +625,15 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
 
         self.dcp_world_size = get_dcp_world_size()
         self.dcp_rank = get_dcp_rank()
+        # A collective on the TP group when the run splits: every TP rank
+        # builds this builder.
+        self._index_prefill_tp_world = self._prefill_indexer_tp_world(config)
+        if self._index_prefill_tp_world > 1:
+            from aiter.dist.parallel_state import get_tp_group
+
+            warm_qsplit_gather(
+                get_tp_group(), self._index_prefill_tp_world, self.device
+            )
         # dcp=1 rule: whole BF16 rows, else ordinary split granularity.
         self._sparse_prefill_local_kv_granularity = sparse_prefill_kv_granularity(
             self.dtype_q, self.dtype_kv, self.index_topk_out, self.block_size
@@ -3296,7 +3310,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     def _fp4_prefill_plane_capacity(self) -> int:
         """fp32 elements of the logits plane the FP4 prefill bands against, 0
         for none: a step's rows (a PCP rank's) at the model length, within the
-        budget.
+        budget; under the TP split (`_index_prefill_tp_world`) a TP rank's
+        share of them, the most `_prefill_fp4_row_split` hands one rank.
         Not a pooled indexer's, which scores its prefill as concat rows, nor
         DCP's, whose ranks score their share in bands of the budget alone.
         Sized at the raw model length, not ``aligned_spans`` as the FP8 plane
@@ -3306,7 +3321,10 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             self._indexer_fp4 and self.index_kpool == 1 and self.dcp_world_size == 1
         ):
             return 0
-        rows = cdiv(self.max_num_batched_tokens, get_pcp_world_size())
+        rows = cdiv(
+            cdiv(self.max_num_batched_tokens, get_pcp_world_size()),
+            self._index_prefill_tp_world,
+        )
         return plane_capacity(rows, self.model_runner.config.max_model_len)
 
     def _plan_concat_passes(self, bs, row_ends, pcp_split, has_cached, group, prefix):
@@ -3561,7 +3579,54 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             attn_metadata,
             cu_seqlens_q,
             attn_metadata.max_seqlen_q,
-            split,
+            self._prefill_fp4_row_split(rows, split),
+        )
+
+    def _prefill_indexer_tp_world(self, config) -> int:
+        """TP width the FP4 prefill indexer splits its rows over, 1 for none
+        (`tp_indexer_qsplit_world`). Only rows scored off the step's own block
+        tables take it -- FP4, no index pool, no DCP (which splits its rows
+        over DCP instead) -- since every TP rank then holds the same rows and
+        the whole replicated index cache. Each row is scored and selected on
+        its own, as unsplit, so the split has no switch. A P/D decode instance
+        keeps its rare recompute prefills whole and skips the startup
+        gather."""
+        if not (
+            self._indexer_fp4 and self.index_kpool == 1 and self.dcp_world_size == 1
+        ):
+            return 1
+        return tp_indexer_qsplit_world(
+            config,
+            dcp=self.dcp_world_size,
+            enabled=True,
+            # `fp4_rows` bands this rank's rows on every layout.
+            gfx1250_opus=False,
+        )
+
+    def _prefill_fp4_row_split(self, rows: int, dcp_split: RowSplit) -> RowSplit:
+        """This rank's share of an FP4 prefill's `rows` index rows: a
+        contiguous 1/TP of them under the TP split, else `dcp_split` (1/DCP
+        under DCP, all without). Contiguous shares gather back in place, row i
+        at row i (`score._gather_split`), so the selection keeps the unsplit
+        layout the slot conversion reads. Every TP rank stages the same
+        scheduled batch, so all agree on `rows` and on whether to split.
+
+        Contiguous, not striped as V4's (`RowSplit.striped`): a row's cost is
+        the keys it sees, its request's cached context plus its position, so
+        the last rank's share costs the most. With a cached context the gap is
+        small (a 16K chunk on 105K cached keys: the last rank's rows see ~120K
+        keys, the mean ~113K); only a prompt's first chunk, the cheapest to
+        score, leaves the last rank about twice the mean. A striped split
+        gathers rank-major and would need its own slot conversion."""
+        if self._index_prefill_tp_world <= 1:
+            return dcp_split
+        from aiter.dist.parallel_state import get_tp_group
+
+        return RowSplit.of(
+            rows,
+            get_tp_group().rank_in_group,
+            self._index_prefill_tp_world,
+            group="tp",
         )
 
     def _prefill_fp4_rows(
