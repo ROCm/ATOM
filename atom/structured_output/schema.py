@@ -350,7 +350,7 @@ def canonical_tool_parameters(schema):
             # Every local ref, of any length or spelling, as the grammar follows it.
             at = pointed
             for part in local_ref_path(node.get("$ref")) or ():
-                at = at.setdefault(part, {})
+                at = at.setdefault(_index_key(part), {})
             stack.extend(node.values())
     return _canonical(schema, pointed, collapse=True, root=True)
 
@@ -423,8 +423,15 @@ def _canonical(schema, at: dict | None, collapse: bool, root: bool = False):
 def _trie_at(at: dict | None, *keys: str) -> dict | None:
     """The refs' trie ``keys`` below ``at``, or None where no ref reaches."""
     for key in keys:
-        at = at.get(key) if at else None
+        at = at.get(_index_key(key)) if at else None
     return at or None
+
+
+def _index_key(part: str) -> str:
+    """A ref segment as the trie keys it: an index spelled `01` or `+1` is
+    index 1, as the grammar compiler reads it (a key so spelled shares its
+    entry, which only keeps a collapse from happening)."""
+    return str(int(part)) if re.fullmatch(r"\+?[0-9]+", part) else part
 
 
 def _pattern(validator, pattern, instance, schema):
