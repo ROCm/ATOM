@@ -377,7 +377,7 @@ def test_sglang_prepare_model_scopes_compile_cache(monkeypatch, tmp_path):
 
 
 def test_legacy_prepare_model_scopes_sglang_compile_cache(monkeypatch, tmp_path):
-    from atom.plugin import prepare as plugin_prepare
+    from aiter_stub import atom_under_stubs
 
     _install_fake_sglang_inductor(monkeypatch)
     base = str(tmp_path / "inductor")
@@ -387,13 +387,15 @@ def test_legacy_prepare_model_scopes_sglang_compile_cache(monkeypatch, tmp_path)
         _point("sgl_ext", lambda: extensions.set_compile_cache_factor("sgl_ext", "r1")),
     )
     monkeypatch.setenv("ATOM_EXTENSIONS", "sgl_ext")
-    monkeypatch.setattr(
-        "atom.plugin.config.generate_atom_config_for_plugin_mode",
-        lambda *_a, **_kw: (_ for _ in ()).throw(_StopAfterExtensions("stop")),
-    )
 
-    with pytest.raises(_StopAfterExtensions):
-        plugin_prepare.prepare_model(config=object(), engine="sglang")
+    with atom_under_stubs() as load_mod:
+        plugin_prepare = load_mod("atom.plugin.prepare")
+        monkeypatch.setattr(
+            "atom.plugin.config.generate_atom_config_for_plugin_mode",
+            lambda *_a, **_kw: (_ for _ in ()).throw(_StopAfterExtensions("stop")),
+        )
+        with pytest.raises(_StopAfterExtensions):
+            plugin_prepare.prepare_model(config=object(), engine="sglang")
     scoped = os.environ["TORCHINDUCTOR_CACHE_DIR"]
     assert os.path.dirname(scoped) == base
     assert os.path.basename(scoped).startswith("ext_")
@@ -648,6 +650,7 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
             self._metadata_builder = None
 
     vlm_owner = OuterVLM()
+    orig_vlm = vlm_owner.model
     vlm_owner._load_and_install_model = types.MethodType(
         mw.ATOMModelBase._load_and_install_model, vlm_owner
     )
@@ -710,10 +713,166 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
         "model.uninit"
     }
 
-    # 4. V4.1 proxy reads through single handle `proxy.atom_v41_owner.model` so
-    # proxy staging and forward always see the installed replacement model.
-    proxy = types.SimpleNamespace(atom_v41_owner=vlm_owner)
-    assert proxy.atom_v41_owner.model is vlm_owner.model
+    # 4. V4.1 proxy reads through single handle `proxy.atom_v41_owner.model`:
+    # run the real AtomDeepseekV41ProxyMetadataBuilder._build_and_attach after
+    # _load_and_install_model replaces vlm_owner.model, and assert it stages the
+    # installed replacement model rather than the pre-install model.
+    import ast
+    from pathlib import Path
+
+    bridge_path = (
+        Path(__file__).resolve().parents[1]
+        / "atom"
+        / "plugin"
+        / "vllm"
+        / "deepseek_v41_bridge.py"
+    )
+    bridge_cls = next(
+        node
+        for node in ast.parse(bridge_path.read_text()).body
+        if isinstance(node, ast.ClassDef)
+        and node.name == "AtomDeepseekV41ProxyMetadataBuilder"
+    )
+    bridge_method = next(
+        node
+        for node in bridge_cls.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_build_and_attach"
+    )
+    staged_models = []
+    bound_models = []
+    proxy = types.SimpleNamespace(
+        atom_v41_owner=vlm_owner,
+        _atom_v41_builder=object(),
+        _atom_v4_profiling_kv_cache=False,
+    )
+    v41_cfg = types.SimpleNamespace(
+        compilation_config=types.SimpleNamespace(
+            static_forward_context={"proxy": proxy}
+        )
+    )
+    bridge_scope = {
+        "ATOM_DEEPSEEK_V41_PROXY_LAYER_NAME": "proxy",
+        "snapshot_v41_batch": lambda _, page_group=None: object(),
+        "bind_deepseek_v41_proxy_cache": lambda m, *_a: (
+            bound_models.append(m),
+            True,
+        )[1],
+        "_v41_store_last_steps_decode_keeps": lambda *_: None,
+        "_v41_stage_outside_forward": lambda m, *_a, **_kw: (
+            staged_models.append(m),
+            object(),
+        )[1],
+        "_v41_state_checkpoints_around_forward": lambda *_: None,
+    }
+    exec(
+        compile(
+            ast.Module(body=[bridge_method], type_ignores=[]), str(bridge_path), "exec"
+        ),
+        bridge_scope,
+    )
+    bridge_scope["_build_and_attach"](
+        types.SimpleNamespace(vllm_config=v41_cfg),
+        types.SimpleNamespace(),
+        capturing=False,
+    )
+    assert bound_models == [vlm_owner.model]
+    assert staged_models == [vlm_owner.model]
+    assert staged_models[0] is not orig_vlm
+
+    # 5. EAGLE3 target re-runs _enable_eagle3_target_interface when an installer
+    # replaces self.model so set_aux_hidden_state_layers binds to the installed model.
+    class EagleModel(nn.Module):
+        def __init__(self, tag):
+            super().__init__()
+            self.tag = tag
+            self.w = nn.Parameter(torch.zeros(2))
+
+        def set_aux_hidden_state_layers(self, layers):
+            return (self.tag, layers)
+
+        def get_eagle3_aux_hidden_state_layers(self):
+            return (1, 2)
+
+    orig_eagle = EagleModel("orig")
+    installed_eagle = EagleModel("installed")
+    _register_fake_installer(
+        monkeypatch,
+        "FakeVllmEagleArch",
+        lambda m, c, d, *, metadata_builder=None: installed_eagle,
+    )
+    eagle_cfg = types.SimpleNamespace(
+        hf_config=types.SimpleNamespace(architectures=["FakeVllmEagleArch"])
+    )
+    eagle_owner = types.SimpleNamespace(
+        model=orig_eagle,
+        atom_config=eagle_cfg,
+        _metadata_builder=None,
+        model_arch="FakeVllmEagleArch",
+        supports_eagle3=True,
+        is_dspark=False,
+        set_aux_hidden_state_layers=orig_eagle.set_aux_hidden_state_layers,
+    )
+    eagle_owner._enable_eagle3_target_interface = types.MethodType(
+        mw.ATOMModelBase._enable_eagle3_target_interface, eagle_owner
+    )
+    eagle_owner._resolve_eagle3_aux_hidden_state_layers = lambda: (1, 2)
+    mw.ATOMModelBase._load_and_install_model(eagle_owner, lambda: {"model.w"})
+    assert eagle_owner.model is installed_eagle
+    assert eagle_owner.set_aux_hidden_state_layers.__self__ is installed_eagle
+
+    # 6. DeepSeek-V4 proxy._atom_v4_bind reads self.model dynamically so
+    # post-load model replacement binds the installed model, not the pre-install one.
+    bound_v4_models = []
+    v4_proxy = types.SimpleNamespace()
+    v4_orig_model = nn.Linear(2, 2, bias=False)
+    v4_orig_model.atom_config = types.SimpleNamespace(
+        hf_config=types.SimpleNamespace(architectures=["DeepseekV4ForCausalLM"]),
+        quant_config=None,
+    )
+    v4_installed_model = nn.Linear(2, 2, bias=False)
+    _register_fake_installer(
+        monkeypatch,
+        "DeepseekV4ForCausalLM",
+        lambda m, c, d, *, metadata_builder=None: v4_installed_model,
+    )
+    v4_bridge_mod = types.ModuleType("atom.plugin.vllm.deepseek_v4_bridge")
+    v4_bridge_mod.ATOM_DEEPSEEK_V4_PROXY_LAYER_NAME = "v4_proxy"
+    v4_bridge_mod.check_deepseek_v4_model_runner = lambda *a, **kw: None
+    v4_bridge_mod.deepseek_v4_draft_proxy_layer_name = lambda *a, **kw: "v4_draft"
+    v4_bridge_mod.register_deepseek_v4_proxy_layer = lambda *a, **kw: v4_proxy
+    v4_bridge_mod.bind_deepseek_v4_proxy_cache_views = (
+        lambda model, cfg, name: bound_v4_models.append((model, name))
+    )
+    monkeypatch.setitem(
+        sys.modules, "atom.plugin.vllm.deepseek_v4_bridge", v4_bridge_mod
+    )
+    v4_ckpt_mod = types.ModuleType("atom.plugin.vllm.deepseek_v4_state_checkpoint")
+    v4_ckpt_mod.deepseek_v4_state_checkpoints_on = lambda *a, **kw: False
+    v4_ckpt_mod.deepseek_v4_state_checkpoint_copy_funcs = lambda *a, **kw: None
+    v4_ckpt_mod.register_deepseek_v4_state_checkpoint_layers = lambda *a, **kw: None
+    monkeypatch.setitem(
+        sys.modules, "atom.plugin.vllm.deepseek_v4_state_checkpoint", v4_ckpt_mod
+    )
+    monkeypatch.setattr(mw, "prepare_model", lambda config, engine: v4_orig_model)
+    monkeypatch.setattr(mw, "get_pp_group", lambda: None)
+    monkeypatch.setattr(mw, "get_tp_group", lambda: None)
+    monkeypatch.setattr(
+        mw.ATOMModelBase, "_register_indexer_caches_with_vllm", lambda self: None
+    )
+    v4_vllm_cfg = types.SimpleNamespace(
+        model_config=types.SimpleNamespace(
+            hf_config=types.SimpleNamespace(architectures=["DeepseekV4ForCausalLM"]),
+            multimodal_config=None,
+        ),
+        speculative_config=None,
+        cache_config=types.SimpleNamespace(),
+    )
+    v4_wrapper = mw.ATOMModelBase(vllm_config=v4_vllm_cfg)
+    assert v4_wrapper.model is v4_orig_model
+    v4_wrapper._load_and_install_model(lambda: {"model.weight"})
+    assert v4_wrapper.model is v4_installed_model
+    v4_proxy._atom_v4_bind()
+    assert bound_v4_models == [(v4_installed_model, "v4_proxy")]
 
 
 def _stub_sglang_modules(monkeypatch):
@@ -838,6 +997,32 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
     assert tbo_rebuilt == [base_owner.model]
     assert sglang_seen == [True]
 
+    # 1b. When the installed model keeps the same head kind (skip_all_gather
+    # unchanged), LogitsProcessor is NOT rebuilt.
+    rebuilt_processors.clear()
+    same_kind_proc = base_owner.logits_processor
+    same_kind_owner = types.SimpleNamespace(
+        config=types.SimpleNamespace(),
+        model=orig_base,
+        logits_head=orig_base.lm_head,
+        logits_processor=same_kind_proc,
+        _logits_skip_all_gather=False,
+        atom_tbo_wrapper=None,
+        atom_config=cfg,
+        model_arch="FakeSglArch",
+        _is_mtp_draft=False,
+    )
+    same_kind_owner._resolve_logits_head = types.MethodType(
+        base_mod._AtomCausalLMBaseForSglang._resolve_logits_head, same_kind_owner
+    )
+    same_kind_owner._rebind_logits_head = types.MethodType(
+        base_mod._AtomCausalLMBaseForSglang._rebind_logits_head, same_kind_owner
+    )
+    base_mod._AtomCausalLMBaseForSglang.load_weights(same_kind_owner, [])
+    assert rebuilt_processors == []
+    assert same_kind_owner.logits_processor is same_kind_proc
+    assert same_kind_owner.logits_head is same_kind_owner.model.lm_head
+
     # 2. Qwen4ExpForConditionalGeneration.load_weights with real nn.Module:
     # (a) Flag-off keeps _atom_lm as a non-registering __dict__ alias (no duplicate _modules/state_dict).
     from torch import nn
@@ -847,6 +1032,7 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
             super().__init__()
             self.model = nn.Linear(2, 2, bias=False)
             self.lm_head = nn.Linear(2, 2, bias=False)
+            self.visual = nn.Linear(2, 2, bias=False)
             self.tag = tag
             self.__dict__["language_model"] = self
 
@@ -856,12 +1042,16 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
             self.atom_config = atom_config
             self.model = atom_lm.model
             self.lm_head = atom_lm.lm_head
+            self.visual = atom_lm.visual
             self.__dict__["_atom_lm"] = atom_lm
             self.hf_to_sglang_mapper = None
 
     monkeypatch.setattr(extensions, "_loaded", {})
     orig_q4_lm = FakeAtomLM("orig_q4")
     q4_flag_off = FakeQ4Wrapper(orig_q4_lm, cfg)
+    q4_flag_off._mirror_atom_lm = types.MethodType(
+        q4_mod.Qwen4ExpForConditionalGeneration._mirror_atom_lm, q4_flag_off
+    )
     before_keys = set(q4_flag_off.state_dict().keys())
     before_mods = set(q4_flag_off._modules.keys())
     q4_mod.Qwen4ExpForConditionalGeneration.load_weights(q4_flag_off, [])
@@ -870,15 +1060,17 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
     assert set(q4_flag_off.state_dict().keys()) == before_keys
 
     # (b) With extension loaded: in-place installer runs inside plugin_runtime_scope
-    # keeping _atom_lm as a non-registering alias and syncing model & lm_head;
+    # keeping _atom_lm as a non-registering alias and syncing model, lm_head, and visual;
     # returning a different instance refuses loudly at startup (allow_replace=False).
     extensions._loaded["plugin_poc"] = "0.0.0"
     sglang_seen.clear()
     new_head = nn.Linear(2, 2, bias=False)
+    new_visual = nn.Linear(2, 2, bias=False)
 
     def inplace_q4_installer(m, c, d, *, metadata_builder=None):
         sglang_seen.append(plugin_prepare.is_sglang())
         m.lm_head = new_head
+        m.visual = new_visual
         return m
 
     _register_fake_installer(monkeypatch, "FakeSglQ4InPlace", inplace_q4_installer)
@@ -887,11 +1079,15 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
     )
     q4_orig = FakeAtomLM("orig_q4_2")
     q4_owner = FakeQ4Wrapper(q4_orig, q4_inplace_cfg)
+    q4_owner._mirror_atom_lm = types.MethodType(
+        q4_mod.Qwen4ExpForConditionalGeneration._mirror_atom_lm, q4_owner
+    )
     loaded = q4_mod.Qwen4ExpForConditionalGeneration.load_weights(q4_owner, [])
     assert loaded == {"loaded.weight"}
     assert "_atom_lm" not in q4_owner._modules
     assert q4_owner._atom_lm is q4_orig
     assert q4_owner.lm_head is new_head
+    assert q4_owner.visual is new_visual
     assert sglang_seen == [True]
 
     new_q4_lm = FakeAtomLM("new_q4")
@@ -988,11 +1184,12 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
         )
 
 
+@pytest.mark.parametrize("target", ["glm5", "qwen3_5", "qwen4_exp"])
 def test_rtpllm_target_wrapper_installs_before_weight_injection_and_refuses_replacement(
-    monkeypatch,
+    monkeypatch, target
 ):
-    """Exercise real RTP-LLM glm5._create_python_model (rtp_llm stubbed):
-    - in-place installer runs BEFORE _inject_rtp_projection_weights;
+    """Exercise real RTP-LLM _create_python_model for glm5, qwen3_5, and qwen4_exp:
+    - in-place installer runs BEFORE projection/global weight publication;
     - replacement instance refuses loudly at startup (allow_replace=False)."""
     import torch
     from aiter_stub import atom_under_stubs
@@ -1002,6 +1199,8 @@ def test_rtpllm_target_wrapper_installs_before_weight_injection_and_refuses_repl
             raise AttributeError(attr)
         if attr in ("_model_factory", "_hf_architecture_2_ft"):
             return {}
+        if attr == "W":
+            return types.SimpleNamespace(embedding="emb", lm_head="lm_head")
         if attr.startswith("register_"):
             return lambda *a, **kw: (
                 a[0] if len(a) == 1 and callable(a[0]) else (lambda fn: fn)
@@ -1033,75 +1232,125 @@ def test_rtpllm_target_wrapper_installs_before_weight_injection_and_refuses_repl
     extensions._loaded["plugin_poc"] = "0.0.0"
 
     events = []
+    arch_inplace = f"FakeRtp_{target}_InPlace"
+    arch_replace = f"FakeRtp_{target}_Replace"
 
     def inplace_rtp(m, c, d, *, metadata_builder=None):
         events.append(("install", m))
         m.installed = True
         return m
 
-    _register_fake_installer(monkeypatch, "FakeRtpGlm", inplace_rtp)
-    rtp_cfg = types.SimpleNamespace(
-        hf_config=types.SimpleNamespace(architectures=["FakeRtpGlm"])
+    _register_fake_installer(monkeypatch, arch_inplace, inplace_rtp)
+    _register_fake_installer(
+        monkeypatch, arch_replace, lambda m, c, d, *, metadata_builder=None: object()
     )
-    fake_atom_model = types.SimpleNamespace(atom_config=rtp_cfg, installed=False)
+    rtp_cfg = types.SimpleNamespace(
+        hf_config=types.SimpleNamespace(architectures=[arch_inplace])
+    )
+    fake_emb = torch.nn.Parameter(torch.zeros(2))
+    fake_lm_head = torch.nn.Parameter(torch.zeros(2))
+    fake_atom_model = types.SimpleNamespace(
+        atom_config=rtp_cfg,
+        installed=False,
+        to=lambda dev: fake_atom_model,
+        named_parameters=lambda remove_duplicate=False: [
+            ("model.embed_tokens.weight", fake_emb),
+            ("lm_head.weight", fake_lm_head),
+        ],
+    )
 
     saved_modules = set(sys.modules)
     prev_device = torch.get_default_device()
     try:
         with atom_under_stubs() as load_mod:
-            glm5_mod = load_mod("atom.plugin.rtpllm.models.glm5")
+            mod = load_mod(f"atom.plugin.rtpllm.models.{target}")
             monkeypatch.setattr(
                 "atom.plugin.prepare.prepare_model",
                 lambda config, engine: fake_atom_model,
             )
+            rt_name = {
+                "glm5": "_ATOMGlm5MoeRuntime",
+                "qwen3_5": "_ATOMQwen35MoeRuntime",
+                "qwen4_exp": "_ATOMQwen4ExpRuntime",
+            }[target]
             monkeypatch.setattr(
-                glm5_mod,
-                "_ATOMGlm5MoeRuntime",
+                mod,
+                rt_name,
                 lambda **kw: types.SimpleNamespace(atom_model=kw["atom_model"]),
+            )
+            if target == "qwen3_5":
+                monkeypatch.setattr(
+                    mod,
+                    "_assert_norm_weights_loaded",
+                    lambda m: events.append(("norm", m)),
+                )
+                monkeypatch.setattr(
+                    mod,
+                    "_inject_rtp_projection_weights",
+                    lambda m: events.append(("inject", m.installed)),
+                )
+            elif target == "qwen4_exp":
+                monkeypatch.setattr(mod, "install_rtp_topk_compat", lambda: None)
+                monkeypatch.setattr(
+                    mod, "WeightsMapper", lambda **kw: types.SimpleNamespace(**kw)
+                )
+
+            weight_obj = types.SimpleNamespace(
+                set_global_weight=lambda k, p: events.append(
+                    ("global", k, fake_atom_model.installed)
+                )
             )
             owner = types.SimpleNamespace(
                 _is_external_plugin_mode=lambda: True,
                 device="cpu",
-                model_config=types.SimpleNamespace(compute_dtype=torch.float32),
+                model_config=types.SimpleNamespace(
+                    compute_dtype=torch.float32,
+                    data_type=torch.float32,
+                    atom_qwen4_exp_mtp_target=False,
+                    atom_qwen4_exp_prefix_cache_enabled=False,
+                ),
                 parallelism_config=None,
-                weight=None,
+                weight=weight_obj,
                 max_generate_batch_size=1,
                 fmha_config=None,
                 hw_kernel_config=None,
                 device_resource_config=None,
                 _make_glm5_hf_mapper=lambda: None,
+                _make_qwen35_hf_mapper=lambda: None,
+                _mark_standalone_shared_experts=lambda m: None,
                 _assert_norm_weights_loaded=lambda m: events.append(("norm", m)),
                 _inject_rtp_projection_weights=lambda m: events.append(
                     ("inject", m.installed)
                 ),
             )
-            # Find the class that defines _create_python_model in glm5_mod.
-            glm5_cls = next(
+            target_cls = next(
                 v
-                for v in vars(glm5_mod).values()
+                for v in vars(mod).values()
                 if isinstance(v, type) and "_create_python_model" in v.__dict__
             )
-            rt = glm5_cls._create_python_model(owner)
+            rt = target_cls._create_python_model(owner)
             assert (
                 rt.atom_model is fake_atom_model and fake_atom_model.installed is True
             )
-            assert events == [
-                ("norm", fake_atom_model),
-                ("install", fake_atom_model),
-                ("inject", True),
-            ]
+            if target in ("glm5", "qwen3_5"):
+                assert events == [
+                    ("norm", fake_atom_model),
+                    ("install", fake_atom_model),
+                    ("inject", True),
+                ]
+            else:
+                assert events == [
+                    ("install", fake_atom_model),
+                    ("global", "emb", True),
+                    ("global", "lm_head", True),
+                ]
 
             # Replacement instance refuses loudly at startup.
-            _register_fake_installer(
-                monkeypatch,
-                "FakeRtpGlmReplace",
-                lambda m, c, d, *, metadata_builder=None: object(),
-            )
             fake_atom_model.atom_config = types.SimpleNamespace(
-                hf_config=types.SimpleNamespace(architectures=["FakeRtpGlmReplace"])
+                hf_config=types.SimpleNamespace(architectures=[arch_replace])
             )
             with pytest.raises(RuntimeError, match="cannot replace its model instance"):
-                glm5_cls._create_python_model(owner)
+                target_cls._create_python_model(owner)
     finally:
         torch.set_default_device(
             None if prev_device == torch.device("cpu") else prev_device

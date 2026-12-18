@@ -261,8 +261,7 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
         self.config = atom_lm.config
         self.atom_config = atom_lm.atom_config
         self.quant_config = quant_config or atom_lm.atom_config.quant_config
-        self.model = atom_lm.model
-        self.lm_head = atom_lm.lm_head
+        self._mirror_atom_lm(atom_lm)
         # Opt-in: the sequence-parallel reduce-scatter / all-gathers over SDMA.
         # Set up here, before SGLang sizes the KV cache (collective over TP).
         if (
@@ -277,9 +276,6 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
                 get_tp_group().cpu_group,
             )
         self.make_empty_intermediate_tensors = atom_lm.make_empty_intermediate_tensors
-        # Register Native vision so ``visual.*`` parameters exist after the
-        # plugin mapper rewrites ``model.visual.`` → ``visual.``.
-        self.visual = getattr(atom_lm, "visual", None)
         self.skip_weight_prefixes = _skip_visual_prefixes(
             list(getattr(atom_lm, "skip_weight_prefixes", ["mtp."])),
             self.visual is not None,
@@ -386,6 +382,13 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
         )
         return embeds
 
+    def _mirror_atom_lm(self, atom_lm: nn.Module) -> None:
+        # Register Native submodules (including vision so ``visual.*``
+        # parameters exist after ``model.visual.`` → ``visual.`` remapping).
+        self.model = atom_lm.model
+        self.lm_head = atom_lm.lm_head
+        self.visual = getattr(atom_lm, "visual", None)
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         del weights
         from atom import extensions
@@ -402,9 +405,7 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
                 weights_mapper=self.hf_to_sglang_mapper,
             )
             if extensions.loaded_extensions():
-                self.model = orig_lm.model
-                self.lm_head = orig_lm.lm_head
-                self.visual = getattr(orig_lm, "visual", None)
+                self._mirror_atom_lm(orig_lm)
         return loaded
 
     @torch.no_grad()
