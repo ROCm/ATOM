@@ -771,6 +771,14 @@ def test_native_initialization_and_grad_lifetime(
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(native, "load_hf_safetensors", lambda path: {})
     monkeypatch.setattr(native, "_allow_rocm_te_recipes", lambda: None)
+    # Where Megatron and TE are installed, an earlier test may have imported
+    # them, and the FP8 recipe check would then read this fake config.
+    core(".fp8_utils", get_fp8_recipe=lambda config: None)
+    monkeypatch.setitem(
+        sys.modules,
+        "transformer_engine.pytorch.quantization",
+        SimpleNamespace(check_recipe_support=lambda recipe: None),
+    )
     if custom_family:
         spec = replace(
             model_specs.QWEN3_DENSE,
