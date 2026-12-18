@@ -249,6 +249,7 @@ class RLHFModelRunner(
     def _find_decoder_layers_for_capture(self):
         candidates = (
             ("model.layers", self.model, ("model", "layers")),
+            ("model.model.layers", self.model, ("model", "model", "layers")),
             (
                 "language_model.model.layers",
                 self.model,
@@ -376,6 +377,11 @@ class RLHFModelRunner(
                 "launch with --no-decoder-swa-bounded-replay"
             )
         if not self._model_forward_accepts_capture_arg():
+            if self.config.enable_tbo:
+                raise ValueError(
+                    "TorchSpec decoder-layer hooks require enable_tbo=False "
+                    "to capture all tokens in a single forward."
+                )
             if self.config.prefill_context_parallel_size > 1:
                 raise ValueError(
                     "TorchSpec decoder-layer hooks require "

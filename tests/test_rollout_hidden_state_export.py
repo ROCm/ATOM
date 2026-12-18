@@ -50,7 +50,9 @@ def _runner(rollout, model=None, rank=0):
     runner.model = torch.nn.Module() if model is None else model
     runner.device = torch.device("cpu")
     runner.gpu_forward_metrics = None
-    runner.config = types.SimpleNamespace(prefill_context_parallel_size=1)
+    runner.config = types.SimpleNamespace(
+        prefill_context_parallel_size=1, enable_tbo=False
+    )
     return runner
 
 
@@ -171,6 +173,16 @@ def test_hook_export_rejects_pcp_before_installing_hooks(hook_runner):
     assert not runner.model.model.layers[0]._forward_hooks
 
 
+def test_hook_export_rejects_tbo_before_installing_hooks(hook_runner):
+    runner = hook_runner
+    runner.config.enable_tbo = True
+    with pytest.raises(ValueError, match="enable_tbo=False"):
+        runner.configure_hidden_states([0], {"store_qualname": "builtins.dict"})
+    assert not runner._extract_mode
+    assert not hasattr(runner, "_mooncake_store")
+    assert not runner.model.model.layers[0]._forward_hooks
+
+
 @pytest.fixture
 def export(rollout, monkeypatch):
     """Run the real hooks and the write path on the CPU.
@@ -266,8 +278,9 @@ def test_hook_export_bypasses_warm_bytecode_only_for_extraction(load, export):
     assert model(ids, ids).shape == (3, 1)
 
 
+@pytest.mark.parametrize("mono_decode", [False, True])
 def test_v4_export_returns_native_stack_and_stores_one_pre_norm_row_per_id(
-    load, export
+    load, export, mono_decode
 ):
     v4 = load("atom.models.deepseek_v4")
 
@@ -292,7 +305,18 @@ def test_v4_export_returns_native_stack_and_stores_one_pre_norm_row_per_id(
             rows = self.model.layers[0](input_ids[:, None].float())
             return torch.stack((rows, rows + 7), dim=1)
 
-    runner, writes = export(Model(), [0])
+    model = Model()
+    if mono_decode:
+        wrapper = load("atom.models.deepseek_v4.mono.dispatch").MonoDecodeModel
+        session = types.SimpleNamespace(
+            builder=types.SimpleNamespace(prepare_mono=lambda: None),
+            adapter=None,
+            engine=types.SimpleNamespace(
+                _capture_selected=None, abort_step=lambda: None
+            ),
+        )
+        model = wrapper(model, session)
+    runner, writes = export(model, [0])
     native = runner.forward(_batch())
     assert native.shape == (5, 2, 1)
     for write in writes:
