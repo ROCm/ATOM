@@ -91,6 +91,19 @@ def _pointer(ref, root: dict):
     return node
 
 
+def _node_at(path: list[str], root):
+    """The node ``path`` names from ``root``, across arrays too, or None."""
+    node = root
+    for part in path:
+        if isinstance(node, list) and part.isdigit() and int(part) < len(node):
+            node = node[int(part)]
+        elif isinstance(node, dict) and part in node:
+            node = node[part]
+        else:
+            return None
+    return node
+
+
 def _check_refs_resolve_from_root(root) -> None:
     """Refs are followed here from the parameters' root; under a nested
     ``$id`` they resolve against it instead (as the safety check reads them),
@@ -288,11 +301,10 @@ def _reached(schema, root: dict, carried: dict, budget: list[int]) -> dict:
             defs = carried.get(path[0]) if path else None
             if len(path) > 1 and isinstance(defs, dict) and path[1] in defs:
                 reached[path[0]][path[1]] = defs[path[1]]
-                # All of it, as DSML reads one: a path into it may cross an
-                # array (`#/$defs/L/anyOf/0`), which `_pointer` does not follow.
-                stack.append(defs[path[1]])
-            elif (target := _pointer(ref, root)) is not None:
-                stack.append(target)
+                stack.append(defs[path[1]])  # all of it, as DSML reads one
+            # And the target itself, read as the schema the ref makes it, even
+            # inside a literal (`#/$defs/X/default`) or across an array.
+            stack.append(_node_at(path, root))
         for key, value in node.items():
             if key in _NAME_MAPS and isinstance(value, dict):
                 stack.extend(value.values())
