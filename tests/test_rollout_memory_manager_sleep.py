@@ -29,6 +29,7 @@ import torch
 from conftest import atom_config_double
 from torch import nn
 
+from atom.process_env import ALLOC_CONF_ENVS
 from atom.rollout import memory_manager
 from atom.rollout.memory_manager import (
     MemoryManagerMixin,
@@ -550,8 +551,30 @@ def test_releasing_under_expandable_segments_names_the_way_out(monkeypatch, capl
     assert "expandable_segments" in caplog.text
 
 
+@pytest.mark.parametrize("name", ALLOC_CONF_ENVS)
+def test_the_warning_reads_every_allocator_config_name(monkeypatch, caplog, name):
+    """torch reads the allocator settings under three names; ROCm's is the HIP
+    one. Each turns expandable segments on, and an explicit False does not."""
+    for other in ALLOC_CONF_ENVS:
+        monkeypatch.delenv(other, raising=False)
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+
+    monkeypatch.setenv(name, "expandable_segments:True")
+    with caplog.at_level("WARNING", logger="atom"):
+        runner.release_memory(tags=["kv_cache"])
+    assert "expandable_segments" in caplog.text
+
+    caplog.clear()
+    monkeypatch.setenv(name, "expandable_segments:False")
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+    with caplog.at_level("WARNING", logger="atom"):
+        runner.release_memory(tags=["kv_cache"])
+    assert "expandable_segments" not in caplog.text
+
+
 def test_no_warning_when_the_allocator_is_not_configured_that_way(monkeypatch, caplog):
-    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    for name in ALLOC_CONF_ENVS:
+        monkeypatch.delenv(name, raising=False)
     runner = _Runner(enforce_eager=False, keep_resident=False)
 
     with caplog.at_level("WARNING", logger="atom"):
