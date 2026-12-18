@@ -2,7 +2,8 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 // Copyright (c) 2026 ATOM Project Contributors
 //! gRPC workers through the local worker registration workflow and its tokenizer job:
-//! an ATOM worker's detection, labels, chat template and DP ranks; vLLM's.
+//! an ATOM worker's detection, labels, chat template, DP ranks and KV event sources;
+//! vLLM's.
 
 use std::{
     sync::{Arc, Mutex},
@@ -17,7 +18,7 @@ use tonic::{
 };
 use wfaas::WorkflowId;
 
-use super::{create_local_worker_workflow_data, get_dp_info};
+use super::{create_local_worker_workflow_data, follow_kv_events::read_sources, get_dp_info};
 use crate::{
     app_context::AppContext,
     atom_engine::grpc::{
@@ -29,8 +30,8 @@ use crate::{
     },
     config::RouterConfig,
     core::{
-        placement::PlacementPlan, steps::WorkflowEngines, worker::RuntimeType, JobQueue,
-        JobQueueConfig,
+        backend_profile::DpSizeSource, placement::PlacementPlan, steps::WorkflowEngines,
+        worker::RuntimeType, JobQueue, JobQueueConfig,
     },
     protocols::{
         chat::ChatCompletionRequest, generate::GenerateRequest as GenerateBody,
@@ -57,6 +58,8 @@ struct FakeAtom {
     ranks: Mutex<Vec<Option<i32>>>,
     /// HealthCheck answers unhealthy.
     unhealthy: bool,
+    /// GetServerInfo's `kv_event_sources_json`: the body of ATOM's /kv_event_sources.
+    kv_event_sources: String,
 }
 
 #[tonic::async_trait]
@@ -96,6 +99,7 @@ impl AtomEngine for FakeAtom {
             json!({ "model_id": self.info.served_model_name, "dp_size": self.dp_size });
         Ok(Response::new(GetServerInfoResponse {
             server_info_json: server_info.to_string(),
+            kv_event_sources_json: self.kv_event_sources.clone(),
             ..Default::default()
         }))
     }
@@ -301,6 +305,58 @@ async fn an_atom_worker_registers_as_atom_with_its_model_info_labels() {
 }
 
 #[tokio::test]
+async fn an_atom_workers_parsers_come_from_its_model_info_unless_configured() {
+    // ATOM's own names, which atomesh maps to its parsers.
+    let info = GetModelInfoResponse {
+        tool_call_format: Some("qwen".into()),
+        reasoning_end_marker: Some("</think>".into()),
+        ..model_info("atom-parsers", "", "{}")
+    };
+    let labelled = serve_atom(info.clone()).await;
+    let configured = serve_atom(info).await;
+    let unformatted = serve_atom(model_info("atom-no-format", "", "{}")).await;
+    let ctx = context();
+    register(&ctx, json!({ "url": labelled })).await.unwrap();
+    register(&ctx, json!({ "url": configured, "tool_parser": "kimik2" }))
+        .await
+        .unwrap();
+    register(&ctx, json!({ "url": unformatted })).await.unwrap();
+
+    let think = Some("atom_markers:</think>");
+    let worker = ctx.worker_registry.get_by_url(&labelled).unwrap();
+    assert_eq!(worker.tool_parser(), Some("qwen_xml"));
+    assert_eq!(worker.reasoning_parser(), think);
+    let worker = ctx.worker_registry.get_by_url(&configured).unwrap();
+    assert_eq!(worker.tool_parser(), Some("kimik2"));
+    assert_eq!(worker.reasoning_parser(), think);
+    // No format: ATOM parses no tool calls, nor does atomesh by the model name.
+    let worker = ctx.worker_registry.get_by_url(&unformatted).unwrap();
+    assert_eq!(worker.tool_parser(), Some("passthrough"));
+}
+
+#[test]
+fn atom_format_names_map_to_atomeshs_parsers() {
+    use crate::routers::grpc::engine::atom::{reasoning_parser, tool_call_parser};
+    for (format, parser) in [
+        ("dsml_v41", Some("dsml_v41")),
+        ("kimi", Some("kimik2")),
+        ("qwen", Some("qwen_xml")),
+        ("minimax", Some("minimax")),
+        ("glm", None), // atomesh's model-name mapping tells GLM's dialects apart
+    ] {
+        assert_eq!(tool_call_parser(format), parser, "{format}");
+    }
+    let think = reasoning_parser("</think>");
+    assert_eq!(think.as_deref(), Some("atom_markers:</think>"));
+    let k3 = reasoning_parser("<|close|>think<|sep|>");
+    assert_eq!(k3.as_deref(), Some("kimi_k3"));
+    // A closer atomesh names no parser for is read from the marker itself, not by the
+    // model name, whose MiniMax-M2 parser never sees M3.1's `</mm:think>`.
+    let m3 = reasoning_parser("</mm:think>");
+    assert_eq!(m3.as_deref(), Some("atom_markers:</mm:think>"));
+}
+
+#[tokio::test]
 async fn an_atom_model_without_a_chat_template_answers_chats_with_501() {
     let info = GetModelInfoResponse {
         chat_template: None,
@@ -391,7 +447,7 @@ async fn the_tokenizer_job_renders_with_the_label_template_without_a_flag() {
 /// Runs the worker removal workflow on `url`, as a RemoveWorker job does.
 async fn remove(ctx: &Arc<AppContext>, url: &str) {
     let engine = &ctx.workflow_engines.get().unwrap().worker_removal;
-    let data = super::create_worker_removal_workflow_data(url.into(), false, ctx.clone());
+    let data = super::create_worker_removal_workflow_data(url.into(), ctx.clone());
     let id = engine
         .start_workflow(WorkflowId::new("worker_removal"), data)
         .await
@@ -655,6 +711,7 @@ async fn a_vllm_pair_s_prefill_load_ends_at_p_s_complete() {
         prefill_policy: "rr",
         decode_policy: "rr",
         prefill_tokens: 7,
+        decode_tokens: None,
     };
     let body: GenerateBody = serde_json::from_value(json!({ "input_ids": [7, 8, 9] })).unwrap();
     let mut payload = build_generate_payload("r".into(), &body, None, vec![7, 8, 9]);
@@ -691,13 +748,17 @@ async fn an_atom_worker_reporting_dp_size_4_registers_four_ranks_each_sending_it
         ..Default::default()
     });
     let url = serve(Server::builder().add_service(AtomEngineServer::from_arc(fake.clone()))).await;
-    let info = get_dp_info(&url, None, Some(10)).await.unwrap();
-    assert_eq!((info.dp_size, info.model_id.as_str()), (4, "atom-dp"));
-
-    let ctx = context();
-    register(&ctx, json!({ "url": url, "dp_aware": true }))
+    let info = get_dp_info(&url, None, Some(10), DpSizeSource::AtomKvTransferInfo)
         .await
         .unwrap();
+    assert_eq!((info.dp_size, info.model_id.as_str()), (4, "atom-dp"));
+
+    // The router's own setting decides whether a worker is registered as its DP ranks.
+    let ctx = context_with(RouterConfig {
+        dp_aware: true,
+        ..Default::default()
+    });
+    register(&ctx, json!({ "url": url })).await.unwrap();
     assert_eq!(ctx.worker_registry.get_all().len(), 4);
     let body: GenerateBody = serde_json::from_value(json!({ "input_ids": [7, 8, 9] })).unwrap();
     let tokenizer = MockTokenizer::new();
@@ -732,4 +793,131 @@ async fn an_atom_worker_reporting_dp_size_4_registers_four_ranks_each_sending_it
         *fake.ranks.lock().unwrap(),
         [Some(0), Some(1), Some(2), Some(3)]
     );
+}
+
+/// A router context that follows KV events (`--kv-events`).
+fn kv_events_context() -> Arc<AppContext> {
+    context_with(RouterConfig {
+        kv_events: true,
+        ..Default::default()
+    })
+}
+
+/// An ATOM instance of `dp_size` ranks whose GetServerInfo carries `sources`.
+async fn serve_atom_with_sources(name: &str, dp_size: usize, sources: &str) -> String {
+    let fake = FakeAtom {
+        info: model_info(name, "", "{}"),
+        dp_size,
+        kv_event_sources: sources.into(),
+        ..Default::default()
+    };
+    serve(Server::builder().add_service(AtomEngineServer::new(fake))).await
+}
+
+/// The streams `ctx` follows: each one's worker, DP rank, endpoint and replay endpoint.
+fn followed(ctx: &Arc<AppContext>) -> Vec<(String, u32, String, Option<String>)> {
+    let monitor = ctx.kv_event_monitor.as_ref().unwrap();
+    let stream = |s: crate::kv_events::SourceStatus| {
+        let source = s.source;
+        (s.worker, s.dp_rank, source.endpoint, source.replay_endpoint)
+    };
+    monitor.sources().into_iter().map(stream).collect()
+}
+
+#[tokio::test]
+async fn an_atom_grpc_worker_s_kv_events_are_followed_where_its_server_info_names_them() {
+    // With the Mooncake Store the rank offloads to, as ATOM reports one.
+    let store = json!({
+        "backend": "mooncake_store", "masters": ["127.0.0.1:26051"],
+        "namespace": "atomkv1-5f0e3c9a2b7d41e6a8c3f1d2", "chunk_tokens": 256, "world": 2,
+        "min_load_tokens": 8192, "chain_check": "368bbb8bdb74a66c980c2a9762fef7fa",
+    });
+    let sources = json!({"0": {
+        "endpoint": "tcp://*:5557", "topic": "kv", "block_size": 16,
+        "replay_endpoint": "tcp://0.0.0.0:5600", "offload": store,
+    }});
+    let url = serve_atom_with_sources("atom-kv", 1, &sources.to_string()).await;
+    let ctx = kv_events_context();
+    register(&ctx, json!({ "url": url })).await.unwrap();
+    let readers = || async {
+        let stores = ctx.kv_storage.as_ref().unwrap().status().await;
+        let readers = stores.into_iter().flat_map(|store| store.source.readers);
+        readers.collect::<Vec<_>>()
+    };
+
+    // Its one rank's stream, a wildcard host read as the worker's own.
+    let stream = (
+        url.clone(),
+        0,
+        "tcp://127.0.0.1:5557".to_string(),
+        Some("tcp://127.0.0.1:5600".to_string()),
+    );
+    assert_eq!(followed(&ctx), [stream]);
+    // And the store it reports is read for it.
+    assert_eq!(readers().await, std::slice::from_ref(&url));
+
+    remove(&ctx, &url).await;
+    assert!(followed(&ctx).is_empty());
+    assert!(readers().await.is_empty());
+}
+
+#[tokio::test]
+async fn each_rank_of_a_dp_aware_atom_grpc_worker_follows_its_own_stream() {
+    let sources = json!({
+        "0": {"endpoint": "tcp://*:5557", "block_size": 16},
+        "1": {"endpoint": "tcp://*:5558", "block_size": 16},
+    });
+    let url = serve_atom_with_sources("atom-kv-dp", 2, &sources.to_string()).await;
+    // The router's own setting registers the worker as its DP ranks.
+    let ctx = context_with(RouterConfig {
+        kv_events: true,
+        dp_aware: true,
+        ..Default::default()
+    });
+    register(&ctx, json!({ "url": url })).await.unwrap();
+
+    let stream = |rank: u32| {
+        let endpoint = format!("tcp://127.0.0.1:{}", 5557 + rank);
+        (format!("{url}@{rank}"), rank, endpoint, None)
+    };
+    assert_eq!(followed(&ctx), [stream(0), stream(1)]);
+}
+
+#[tokio::test]
+async fn an_atom_grpc_worker_that_names_no_kv_event_source_registers_and_follows_none() {
+    // KV events off at the engine, and a server that fills no sources in.
+    for (name, sources) in [("atom-kv-off", "{}"), ("atom-kv-unset", "")] {
+        let url = serve_atom_with_sources(name, 1, sources).await;
+        let ctx = kv_events_context();
+        register(&ctx, json!({ "url": url })).await.unwrap();
+        assert!(ctx.worker_registry.get_by_url(&url).is_some(), "{name}");
+        assert!(followed(&ctx).is_empty(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn an_atom_grpc_worker_whose_kv_event_sources_do_not_read_still_registers() {
+    let url = serve_atom_with_sources("atom-kv-bad", 1, r#"{"rank0": {}}"#).await;
+    let ctx = kv_events_context();
+    register(&ctx, json!({ "url": url })).await.unwrap();
+    let worker = ctx.worker_registry.get_by_url(&url).unwrap();
+    assert!(followed(&ctx).is_empty());
+    // Its sources were asked for, and the answer did not read.
+    assert!(matches!(read_sources(&ctx, &worker).await, Some(Err(_))));
+}
+
+#[tokio::test]
+async fn a_vllm_grpc_worker_registers_and_is_not_followed() {
+    // vLLM's gRPC service reports no KV event sources to the router.
+    let service = vllm::vllm_engine_server::VllmEngineServer::new(FakeVllm::default());
+    let url = serve(Server::builder().add_service(service)).await;
+    let ctx = kv_events_context();
+    register(&ctx, json!({ "url": url })).await.unwrap();
+
+    let worker = ctx.worker_registry.get_by_url(&url).unwrap();
+    assert_eq!(worker.metadata().runtime_type, RuntimeType::Vllm);
+    assert!(followed(&ctx).is_empty());
+    // And its sources are not asked for. Asked as ATOM's are, the read fails and the step
+    // retries it for seconds, after which the worker registers all the same.
+    assert!(read_sources(&ctx, &worker).await.is_none());
 }

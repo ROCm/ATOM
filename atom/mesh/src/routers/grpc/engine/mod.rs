@@ -19,6 +19,7 @@ use http::HeaderMap;
 
 use crate::core::placement::PlacementPlan;
 use crate::core::{Worker, WorkerLoadGuard};
+use crate::observability::route_trace;
 use crate::routers::grpc::engine::proto_stream_wrapper::{
     ProtoGenerateRequest, ProtoResponseVariant, ProtoStream,
 };
@@ -74,10 +75,11 @@ impl PlanLoads {
                 prefill,
                 decode,
                 prefill_tokens,
+                decode_tokens,
                 ..
             } => Self::Pair {
                 prefill: load(prefill).with_prefill_tokens(*prefill_tokens),
-                decode: load(decode),
+                decode: load(decode).with_decode_tokens(*decode_tokens),
             },
         }
     }
@@ -183,6 +185,47 @@ impl TokenSource for HoldingLoads {
     }
 }
 
+/// The answer to a prompt an ATOM worker computed: the cached tokens its Complete reports
+/// are recorded once against the hit ratio the routing expected where the prompt ran,
+/// as the HTTP routers reconcile a response's usage. Made of ATOM's answers alone, where
+/// each is built: a single worker's in `dispatch_one`, a pair's in `AtomPairs::dispatch`.
+pub(crate) struct Reconciling<S> {
+    answer: S,
+    /// The pool that computed the prompt and the routing's estimate, until recorded.
+    pending: Option<(&'static str, Option<f64>)>,
+}
+
+impl<S> Reconciling<S> {
+    /// `answer`, to a prompt `pool` computed. Made once the request has gone out, while
+    /// the attempt's estimate can be read (`route_trace::estimate`).
+    pub(crate) fn of(pool: &'static str, answer: S) -> Self {
+        let pending = Some((pool, route_trace::estimate()));
+        Self { answer, pending }
+    }
+}
+
+impl<S: TokenSource> Stream for Reconciling<S> {
+    type Item = Result<TokenChunk, EngineError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let item = Pin::new(&mut self.answer).poll_next(cx);
+        if let Poll::Ready(Some(Ok(TokenChunk::Complete { usage, meta, .. }))) = &item {
+            // Once: a request sampling n above 1 completes once a sibling, for one prompt.
+            if let Some((pool, estimate)) = self.pending.take() {
+                let (prompt, cached) = (usage.prompt_tokens.into(), meta.cached_tokens.into());
+                route_trace::reconcile(pool, estimate, prompt, cached);
+            }
+        }
+        item
+    }
+}
+
+impl<S: TokenSource> TokenSource for Reconciling<S> {
+    fn mark_completed(&mut self) {
+        self.answer.mark_completed();
+    }
+}
+
 #[async_trait]
 pub(crate) trait Dispatcher: Send + Sync {
     /// Runs `placement`, its `loads` reserved, releasing each as its part ends.
@@ -212,6 +255,8 @@ impl Dispatcher for GrpcEngine {
 pub struct GrpcEngine {
     /// Runs ATOM pairs; without it, an ATOM pair fails.
     atom_pairs: Option<Arc<atom::pair::AtomPairs>>,
+    /// How each ATOM request is sent, alone or as a pair's leg.
+    atom_calls: atom::AtomCalls,
 }
 
 impl GrpcEngine {
@@ -223,7 +268,25 @@ impl GrpcEngine {
     pub(crate) fn with_atom_pairs(pairs: atom::pair::AtomPairs) -> Self {
         Self {
             atom_pairs: Some(Arc::new(pairs)),
+            ..Self::default()
         }
+    }
+
+    /// With `workers`, an ATOM request goes over its instance's Session rather than a
+    /// Generate call of its own, but one sampling `n` above 1; a Session is released once
+    /// none of its instance's workers is in `workers`.
+    pub(crate) fn with_atom_session(
+        self,
+        workers: Option<Arc<crate::core::WorkerRegistry>>,
+    ) -> Self {
+        let atom_calls = match workers {
+            Some(workers) => {
+                let sessions = atom::session::AtomSessions::releasing_removed(workers);
+                atom::AtomCalls::Session(Arc::new(sessions))
+            }
+            None => atom::AtomCalls::Generate,
+        };
+        Self { atom_calls, ..self }
     }
 
     pub(crate) async fn dispatch(
@@ -243,7 +306,9 @@ impl GrpcEngine {
                     decode: d,
                 },
             ) => {
-                return pairs.dispatch(prefill, decode, [p, d], payload, ctx).await;
+                return pairs
+                    .dispatch(&self.atom_calls, prefill, decode, [p, d], payload, ctx)
+                    .await;
             }
             (_, _, loads) => loads,
         };
@@ -315,6 +380,10 @@ impl GrpcEngine {
         let mut client = get_grpc_client_from_worker(worker)
             .await
             .map_err(|_| EngineError::ConnectionAcquireFailed(worker.url().to_string()))?;
+        // The request about to go to this worker: counted, and logged for a sampled
+        // request, as the HTTP routers do before they send. One refused before it is
+        // built, or whose worker has no client, is not sent and not counted.
+        let sending = || route_trace::record_dispatch(worker.worker_type().as_str(), worker);
 
         let proto_request = match &client {
             GrpcClient::Sglang(_) => {
@@ -325,11 +394,17 @@ impl GrpcEngine {
             }
             GrpcClient::Atom(atom_client) => {
                 let request = atom::request::generate_request(payload, worker.as_ref(), ctx)?;
-                let stream = atom::stream::AtomStream::open(atom_client, request).await?;
-                return Ok(TokenHandle::new(stream));
+                let streamed = request.stream;
+                sending();
+                let responses = self.atom_calls.start(worker, atom_client, request).await?;
+                let stream = atom::stream::AtomStream::start(responses, streamed).await?;
+                // This worker computed the prompt: an ATOM pair's legs go through `AtomPairs`.
+                let pool = worker.worker_type().as_str();
+                return Ok(TokenHandle::new(Reconciling::of(pool, stream)));
             }
         };
 
+        sending();
         let stream = client
             .generate(proto_request)
             .await

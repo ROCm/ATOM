@@ -14,7 +14,9 @@ except ModuleNotFoundError:
         getrusage=lambda _: SimpleNamespace(ru_maxrss=0),
     )
 
-from atomrl.trainer.callbacks import WandbCallback
+import torch
+from atomrl.trainer.callbacks import CheckpointCallback, WandbCallback
+from atomrl.utils.checkpoint import CheckpointManager
 
 
 def test_wandb_callback_uses_global_step_as_x_axis(monkeypatch) -> None:
@@ -60,3 +62,65 @@ def test_wandb_callback_commits_each_explicit_step() -> None:
         step=1,
         commit=True,
     )
+
+
+def _checkpointed_trainer(**extra) -> SimpleNamespace:
+    return SimpleNamespace(
+        _rank=0,
+        _is_distributed=False,
+        _actor_model=None,
+        _draft_model=torch.nn.Linear(2, 2),
+        _optimizer=None,
+        config=SimpleNamespace(algorithm=SimpleNamespace(name="spec_distill")),
+        **extra,
+    )
+
+
+def _saved_state(checkpoint_dir) -> dict:
+    return CheckpointManager.load(checkpoint_dir / "checkpoint_1.pt")["state_dict"]
+
+
+def test_checkpoint_writes_the_trainers_extra_state(tmp_path) -> None:
+    trainer = _checkpointed_trainer(
+        checkpoint_extra_state=lambda: {"rng_state": {"marker": 1}}
+    )
+
+    CheckpointCallback(str(tmp_path), save_interval=1).on_step_end(trainer, 0, {})
+
+    assert _saved_state(tmp_path)["rng_state"] == {"marker": 1}
+
+
+def test_checkpoint_without_extra_state_hook_is_unchanged(tmp_path) -> None:
+    trainer = _checkpointed_trainer()
+
+    CheckpointCallback(str(tmp_path), save_interval=1).on_step_end(trainer, 0, {})
+
+    assert set(_saved_state(tmp_path)) == {
+        "step",
+        "metrics",
+        "algo",
+        "model_state_dict",
+    }
+
+
+def test_save_now_writes_the_given_step_off_the_interval(tmp_path) -> None:
+    trainer = _checkpointed_trainer()
+
+    CheckpointCallback(str(tmp_path), save_interval=500).save_now(trainer, 7, {})
+
+    payload = CheckpointManager.load(tmp_path / "checkpoint_7.pt")
+    assert payload["step"] == 7
+    assert payload["state_dict"]["step"] == 7
+
+
+def test_on_step_end_still_saves_only_on_the_interval(tmp_path) -> None:
+    trainer = _checkpointed_trainer()
+    callback = CheckpointCallback(str(tmp_path), save_interval=2)
+
+    for step in range(5):
+        callback.on_step_end(trainer, step, {})
+
+    assert sorted(path.name for path in tmp_path.glob("checkpoint_*.pt")) == [
+        "checkpoint_2.pt",
+        "checkpoint_4.pt",
+    ]

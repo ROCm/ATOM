@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The single-launch step's routing wrapper.
 
 The step kernel does the whole decode step -- target forward, LM head, sampling, verify, the draft's context KV, its
@@ -54,7 +55,7 @@ class SingleStepModel(CheckModel, StepOverrideModel, nn.Module):
             self._wrap_drafter(drafter)
 
     def _wrap_drafter(self, drafter) -> None:
-        """On a served step the kernel already wrote the draft context KV and drew the next drafts."""
+        """On a served step the kernel already wrote the draft context KV and sampled the next drafts."""
         compute_draft_kv, propose = drafter.compute_draft_kv, drafter.propose
 
         def served_compute_draft_kv(*args, **kwargs):
@@ -69,7 +70,7 @@ class SingleStepModel(CheckModel, StepOverrideModel, nn.Module):
             drafts = propose(*args, **kwargs)
             runner = self._single.runner
             if drafts is not None and runner is not None and batch is not None:
-                # a decode batch the production drafter drew for: its requests' kept q no longer match (a prefill
+                # a decode batch the production drafter sampled for: its requests' kept q no longer match (a prefill
                 # batch's requests have none)
                 runner.forget_drafts(batch.req_ids[: batch.total_seqs_num])
             return drafts
@@ -118,6 +119,11 @@ class SingleStepModel(CheckModel, StepOverrideModel, nn.Module):
             return None
         runner = self._single.runner
         return runner if runner.precheck(batch, fc) else None
+
+    def settle_outputs(self, deferred: bool) -> None:
+        runner = self._single.runner
+        if runner is not None:
+            runner.settle_outputs(deferred)
 
     @property
     def single_runner(self):

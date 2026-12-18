@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # ruff: noqa
 # fmt: off
 """The vocab-sharded LM head of one TP rank.
@@ -46,9 +47,6 @@ def head_once_r(x, wb, out, t, l, w, sm, b, D, TW, NPH):
     CK, XS, SUB, BUF = geom(TW, NPH)
     NS = HID // TW // 32            # k-steps of a wave
     SPP = CK // 32                  # k-steps a phase
-    t = hx.opaque_v(t)   # addresses recomputed each pass, not hoisted out of the repetition loop (VGPR blow-up)
-    l = hx.opaque_v(l)
-    w = hx.opaque_v(w)
     b = hx.opaque_s(b)
     kq = w % TW
     grp = w // TW

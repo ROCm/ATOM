@@ -8,6 +8,9 @@ This mirrors the native Ray vLLM rollout path, but hosts ATOM's
 ``AsyncLLMEngine`` in each colocated Ray actor. The public RPC surface matches
 ``VLLMRayServer`` closely enough for ``VLLMHttpEngine`` to route token-in
 generation and for the trainer to reuse the existing ZMQ CUDA-IPC weight sync.
+
+``AtomTeacherRayActor`` is the other ATOM Ray actor: a disaggregated
+speculative-distillation teacher, which only publishes hidden states.
 """
 
 from __future__ import annotations
@@ -19,14 +22,38 @@ import os
 import socket
 import sys
 import time
+from collections import deque
 from multiprocessing import shared_memory
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 import torch
 import zmq
 
+from atomrl.controller.graceful_exit import stop_actors
+from atomrl.engine.inference.engine_stats_poll import EngineStatsPollMixin
+from atomrl.insight.api.engine import (
+    BOUNDARIES,
+    BOUNDARY_PAUSE,
+    BOUNDARY_RESUME,
+    BOUNDARY_WEIGHTS_LOADED,
+)
+from atomrl.insight.api.launch import (
+    NULL_LAUNCH_HOOK,
+    LaunchHook,
+    WorkerSpec,
+    apply_patch,
+)
+from atomrl.utils.process_info import process_info
+
 logger = logging.getLogger(__name__)
+
+# How often ATOM's engine cores push the snapshot get_metrics_statistics()
+# reads, so how much older than its read time a snapshot may be.
+_METRICS_RESOLUTION_S = float(os.environ.get("ATOM_METRICS_UPDATE_INTERVAL_S", "1.0"))
+# Boundary snapshots kept for Insight's next poll.
+_MAX_BOUNDARY_SNAPSHOTS = 64
 # A Ray actor configures no logging at all, so records fall through to
 # `logging.lastResort`, which drops anything below WARNING. Everything
 # this module says at INFO -- including the KV pool each engine actually
@@ -47,6 +74,11 @@ if not logger.handlers and not logging.getLogger().handlers:
 
 class ATOMRayServer:
     """Ray actor hosting one ATOM AsyncLLMEngine on a colocated GPU."""
+
+    # Insight: which engine process the counters belong to, and the boundary
+    # snapshots kept once a collector first asks for statistics.
+    _insight_instance: str | None = None
+    _insight_boundaries: deque | None = None
 
     def __init__(
         self,
@@ -77,6 +109,7 @@ class ATOMRayServer:
         kwargs.setdefault("port", self._get_free_port())
         self._pin_cudagraph_mode(kwargs)
         self.engine = AsyncLLMEngine(**kwargs)
+        self._insight_instance = uuid4().hex[:12]
         logger.info(
             "ATOMRayServer[%d]: AsyncLLMEngine ready (master=%s:%s online_quant=%s).",
             self.replica_rank,
@@ -158,6 +191,65 @@ class ATOMRayServer:
 
     def ready(self) -> bool:
         return self.engine is not None
+
+    def get_process_info(
+        self, attempt_dir: str | None = None, attempt_token: str | None = None
+    ) -> dict[str, Any]:
+        """This server's process, host and GPU identity, for Insight's manifest."""
+        return {
+            "replica": self.replica_rank,
+            **process_info(attempt_dir, attempt_token),
+        }
+
+    def wall_time_ns(self) -> int:
+        """This process's wall clock, for Insight's cross-host clock calibration."""
+        return time.time_ns()
+
+    def _insight_snapshot(self, boundary: str | None = None) -> dict[str, Any]:
+        stats: dict[str, Any] = {}
+        if self.engine is not None:
+            try:
+                stats = self.engine.get_metrics_statistics() or {}
+            except Exception:
+                logger.debug(
+                    "ATOM[%d]: statistics unavailable", self.replica_rank, exc_info=True
+                )
+        reported = bool(stats.get("enabled"))
+
+        def value(key: str) -> Any:
+            return stats.get(key) if reported else None
+
+        return {
+            "replica": self.replica_rank,
+            "instance": self._insight_instance,
+            "read_wall_ns": time.time_ns(),
+            "resolution_s": _METRICS_RESOLUTION_S,
+            "boundary": boundary,
+            "generation_tokens": value("generation_tokens"),
+            "prompt_tokens": value("prompt_tokens"),
+            "finished_requests": value("requests_finished"),
+            "preemptions": value("preemptions"),
+            "requests_running": value("requests_running"),
+            "requests_waiting": value("requests_waiting"),
+            "kv_cache_usage": value("kv_cache_usage_ratio"),
+        }
+
+    def _insight_boundary(self, boundary: str) -> None:
+        if self._insight_boundaries is not None:
+            self._insight_boundaries.append(self._insight_snapshot(boundary))
+
+    def engine_stats(self) -> dict[str, Any]:
+        """Insight's snapshot, with the boundary snapshots taken since the last call.
+
+        Boundary snapshots are kept only after the first call, so an engine
+        nobody collects from does no extra work.
+        """
+        if self._insight_boundaries is None:
+            self._insight_boundaries = deque(maxlen=_MAX_BOUNDARY_SNAPSHOTS)
+        snapshot = self._insight_snapshot()
+        snapshot[BOUNDARIES] = list(self._insight_boundaries)
+        self._insight_boundaries.clear()
+        return snapshot
 
     def _build_sampling_params(self, params: dict[str, Any], prompt_length: int):
         from atom.sampling_params import SamplingParams
@@ -470,11 +562,15 @@ class ATOMRayServer:
             raise RuntimeError(
                 "ATOMRayServer.launch() must be called before weight sync."
             )
-        with self.engine.weight_sync_session():
+        # AsyncLLMEngine.weight_sync_session wraps the core manager's session;
+        # the ATOM in the release image has only the core manager's.
+        session = getattr(self.engine, "weight_sync_session", None)
+        with (session or self.engine.core_mgr.weight_sync_session)():
             if use_shm:
                 self._update_weights_from_shm_sync(version)
             else:
                 self._update_weights_from_ipc_sync(version)
+        self._insight_boundary(BOUNDARY_WEIGHTS_LOADED)
         return True
 
     def _get_zmq_handle(self) -> str:
@@ -731,6 +827,7 @@ class ATOMRayServer:
         await asyncio.get_event_loop().run_in_executor(
             None, lambda: self.engine.pause_generation(mode=mode)
         )
+        self._insight_boundary(BOUNDARY_PAUSE)
         return True
 
     async def resume_generation(self) -> bool:
@@ -739,6 +836,7 @@ class ATOMRayServer:
         await asyncio.get_event_loop().run_in_executor(
             None, self.engine.resume_generation
         )
+        self._insight_boundary(BOUNDARY_RESUME)
         return True
 
     async def collective_rpc(
@@ -876,12 +974,14 @@ class ATOMRayServer:
         timeout = float(os.environ.get("ATOMRL_RDMA_RECV_TIMEOUT_S", "1800"))
         # A weight sync: the engine fences serving around it and drops the
         # KV the old weights computed.
-        return await asyncio.get_event_loop().run_in_executor(
+        result = await asyncio.get_event_loop().run_in_executor(
             None,
             lambda: self.engine.receive_weights_rdma(
                 group_name, int(version), timeout=timeout
             ),
         )
+        self._insight_boundary(BOUNDARY_WEIGHTS_LOADED)
+        return result
 
     async def destroy_rdma_weight_group(self, group_name: str) -> bool:
         if self.engine is None:
@@ -981,10 +1081,25 @@ class ATOMRayServer:
         logger.info(
             "ATOMRayServer[%d]: reloaded weights from %s", self.replica_rank, weight_dir
         )
+        self._insight_boundary(BOUNDARY_WEIGHTS_LOADED)
         return True
 
 
-class ATOMReplicaManager:
+def _alignment_startup_dir() -> str:
+    """Directory whose ``sitecustomize`` installs the train-inference alignment hooks."""
+    engine_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    startup_dir = os.path.join(engine_dir, "alignment", "startup")
+    # A directory on PYTHONPATH without sitecustomize.py is a silent no-op: the
+    # rollout would run unpatched while ATOMRL_CONSISTENT=1 claims otherwise.
+    if not os.path.isfile(os.path.join(startup_dir, "sitecustomize.py")):
+        raise FileNotFoundError(
+            f"{startup_dir}/sitecustomize.py is missing; the atomrl install does not "
+            "ship the rollout startup hook (package-data engine/alignment/startup/*.py)"
+        )
+    return startup_dir
+
+
+class ATOMReplicaManager(EngineStatsPollMixin):
     """Driver-side controller for colocated ATOM rollout actors."""
 
     def __init__(
@@ -995,6 +1110,7 @@ class ATOMReplicaManager:
         *,
         max_concurrency: int = 64,
         base_seed: int | None = None,
+        launch_hook: LaunchHook = NULL_LAUNCH_HOOK,
     ) -> None:
         self.actor_wg = actor_wg
         self.model_name = model_name
@@ -1003,6 +1119,8 @@ class ATOMReplicaManager:
         self.base_seed = base_seed
         self.num_replicas = actor_wg.num_workers
         self.servers: list = []
+        self.launch_hook = launch_hook
+        self._graceful_exit_s: list[float] = []
         self.driver_node_id: str | None = None
         self.replica_node_ids: set[str] = set()
         # Retained rather than recomputed in create(): the RDMA rank striding
@@ -1070,12 +1188,31 @@ class ATOMReplicaManager:
             }
             if dynamo_required:
                 env_vars["TORCHDYNAMO_DISABLE"] = "0"
+            # The startup hooks install at interpreter start, in the Ray actor and
+            # in each EngineCore it spawns, before ATOM imports the modules they
+            # patch: FP8 MoE weight sync always, alignment for ATOMRL_CONSISTENT=1.
+            startup_dir = _alignment_startup_dir()
+            existing = os.environ.get("PYTHONPATH", "")
+            env_vars["PYTHONPATH"] = (
+                startup_dir + os.pathsep + existing if existing else startup_dir
+            )
             for key in (
+                "ATOMRL_CONSISTENT",
+                "ATOMRL_BI_ROUTER_GEMM",
                 "ATOMRL_ATOM_CHECK_ALIGNMENT",
+                "ATOMRL_ALIGN_STATIC_DECODE",
+                "ATOMRL_ALIGN_POOL_SLOTS",
+                "ATOMRL_ALIGN_SPLIT_KEYS",
+                "ATOMRL_ALIGN_GEMM",
+                "ATOMRL_ALIGN_QK_NORM",
                 "ATOM_ISOLATE_TORCH_COMPILE_CACHE",
                 "ATOM_LOG_LEVEL",
                 "ATOM_USE_TORCH_RMSNORM",
                 "ATOM_FORCE_ATTN_TRITON",
+                "ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE",
+                "ATOM_USE_TRITON_GEMM",
+                "AITER_CONFIG_GEMM_BF16",
+                "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE",
                 "VERL_ATOM_AGENT_LOG",
                 "VERL_MEMORY_AGENT_LOG",
             ):
@@ -1100,6 +1237,16 @@ class ATOMReplicaManager:
                     engine_kwargs.get("runner_qualname", "default"),
                 )
 
+            patch = self.launch_hook.prepare_worker(
+                WorkerSpec(
+                    role="rollout",
+                    rank=r,
+                    engine="atom",
+                    spawns_children=True,
+                    env=dict(env_vars),
+                )
+            )
+            self._graceful_exit_s.append(patch.graceful_exit_s)
             server = remote_cls.options(
                 num_gpus=0,
                 num_cpus=1,
@@ -1108,7 +1255,7 @@ class ATOMReplicaManager:
                 scheduling_strategy=NodeAffinitySchedulingStrategy(
                     node_id=node_id, soft=False
                 ),
-                runtime_env={"env_vars": env_vars},
+                runtime_env=apply_patch({"env_vars": env_vars}, patch),
             ).remote(
                 model_name=self.model_name,
                 engine_kwargs=engine_kwargs,
@@ -1444,9 +1591,156 @@ class ATOMReplicaManager:
         # Actor teardown can surface backend exceptions through Ray wrappers.
         except Exception:  # noqa: BLE001,S110 -- best-effort cleanup boundary
             pass
-        for s in self.servers:
-            try:
-                ray.kill(s)
-            except Exception:  # noqa: BLE001,S110 -- best-effort cleanup boundary
-                pass
+        stop_actors(self.servers, self._graceful_exit_s)
         self.servers = []
+        self._graceful_exit_s = []
+
+
+# The Ray namespace the launcher creates the teacher actors in and the draft
+# trainer looks them up in.
+TEACHER_RAY_NAMESPACE = "atomrl-sddd"
+
+
+def _object_to_dict(value: Any) -> dict[str, Any]:
+    if value is None:
+        return {}
+    if isinstance(value, dict):
+        result = dict(value)
+    else:
+        result = {
+            key: getattr(value, key)
+            for key in dir(value)
+            if not key.startswith("_") and not callable(getattr(value, key))
+        }
+    extra = result.pop("extra_args", None)
+    if isinstance(extra, dict):
+        result.update(extra)
+    return result
+
+
+def _assigned_gpu_ids() -> list[int]:
+    """GPUs Ray gave this actor; empty when not running as a Ray worker."""
+    import ray
+
+    # Asking an unconnected process for its GPUs makes Ray start a local
+    # cluster as a side effect, so only ask once Ray is already up.
+    if not ray.is_initialized():
+        return []
+    return [int(gpu) for gpu in ray.get_gpu_ids()]
+
+
+class AtomTeacherRayActor:
+    """Own one TP ATOM engine and publish hidden states to Mooncake.
+
+    The actor deliberately returns only tokens, masks, and Mooncake keys.  It
+    never returns hidden-state tensors through Ray's object store.
+    """
+
+    def __init__(
+        self,
+        config_path: str,
+        overrides: list[str],
+        replica_index: int,
+    ) -> None:
+        from atomrl.core.config import AtomRLConfig
+        from atomrl.engine.inference.atom_teacher_engine import AtomTeacherEngine
+
+        self.config = AtomRLConfig.from_yaml(config_path, overrides=overrides)
+        self.replica_index = replica_index
+        teacher_cfg = self.config.algorithm.teacher
+        spec_cfg = self.config.algorithm.spec_distill
+
+        if teacher_cfg.inference_backend != "atom":
+            raise ValueError("AtomTeacherRayActor requires inference_backend=atom")
+        if teacher_cfg.transport != "mooncake":
+            raise ValueError("AtomTeacherRayActor requires Mooncake transport")
+        if not self.config.mooncake.master_server_address:
+            raise ValueError(
+                "Mooncake master_server_address must be set before actor startup"
+            )
+
+        gpu_ids = _assigned_gpu_ids() or list(range(teacher_cfg.tensor_parallel_size))
+        if len(gpu_ids) != teacher_cfg.tensor_parallel_size:
+            raise RuntimeError(
+                f"replica {replica_index} received {len(gpu_ids)} GPUs, "
+                f"expected TP={teacher_cfg.tensor_parallel_size}: {gpu_ids}"
+            )
+
+        atom_config = _object_to_dict(teacher_cfg.atom)
+
+        self._engine = AtomTeacherEngine(
+            model_name=teacher_cfg.model_name or self.config.policy.model_name,
+            tensor_parallel_size=teacher_cfg.tensor_parallel_size,
+            gpu_ids=gpu_ids,
+            mooncake_config=self.config.mooncake,
+            transport="mooncake",
+            quantization=teacher_cfg.quantization,
+            atom_config=atom_config,
+            max_batch_size=max(1, int(self.config.policy.train_global_batch_size)),
+            max_seq_len=int(self.config.policy.max_total_sequence_length),
+            local_device=torch.device("cpu"),
+            aux_layer_ids=list(spec_cfg.aux_hidden_state_layer_ids or []),
+            key_prefix=f"atom_ray_t{replica_index}",
+            consume_hidden_states=False,
+            strict_engine_config=True,
+            worker_mooncake_from_config=True,
+        )
+        self._engine.start()
+
+    def process_prefill_batch(
+        self,
+        batch_id: int,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        loss_mask: torch.Tensor,
+    ) -> dict[str, Any]:
+        """Extract teacher states for a response already stored in the dataset."""
+        if (
+            input_ids.shape != attention_mask.shape
+            or input_ids.shape != loss_mask.shape
+        ):
+            raise ValueError(
+                "input_ids, attention_mask, and loss_mask must have identical shapes"
+            )
+        manifest = self._engine.extract_hidden_state_manifest(
+            input_ids.contiguous(),
+            attention_mask.contiguous(),
+        )
+        manifest.update(
+            {
+                "batch_id": int(batch_id),
+                "input_ids": input_ids,
+                "attention_mask": attention_mask,
+                "loss_mask": loss_mask,
+                "replica_index": self.replica_index,
+            }
+        )
+        return manifest
+
+    def export_static_weights(self, output_path: str) -> str:
+        """Write one shared copy for the draft ranks; avoid Ray tensor transfer."""
+        path = Path(output_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(f"{path.suffix}.tmp-{os.getpid()}")
+        norm_weight, norm_eps = self._engine.get_norm_weight()
+        torch.save(
+            {
+                "lm_head_weight": self._engine.get_lm_head_weight(),
+                "embed_weight": self._engine.get_embed_weight(),
+                "norm_weight": norm_weight,
+                "norm_eps": norm_eps,
+            },
+            tmp,
+        )
+        os.replace(tmp, path)
+        return str(path)
+
+    def identity(self) -> dict[str, Any]:
+        return {
+            "replica_index": self.replica_index,
+            "hostname": socket.gethostname(),
+            "gpu_ids": list(self._engine._gpu_ids),
+        }
+
+    def shutdown(self) -> None:
+        self._engine.shutdown()

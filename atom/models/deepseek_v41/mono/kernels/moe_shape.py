@@ -17,6 +17,7 @@ from atom.models.deepseek_v41.mono.kernels.attn_post import NORM0
 from atom.models.deepseek_v41.mono.kernels.attn_pre import ROWS, TILE, token_tiles
 from atom.models.deepseek_v41.mono.kernels.dims import SORT_NETS, TOPK, UG_PART, Dims
 from atom.models.deepseek_v41.mono.kernels.peer_layout import PeerKey
+from atom.mono.plan.build_key import parallel_tag
 from atom.mono.plan.execution import BLOCKS, WAVES
 
 EXPERTS = 384  # the target's routed experts (a build's: ``MoeBuild``)
@@ -57,6 +58,15 @@ class MoeBuild:
     # token parallel: the router and route on a rank's own rows (ready with
     # its own norm, not the gather), the routes pushed to every rank's RT
     own_routes: bool = False
+
+    @property
+    def parallel(self) -> dict:
+        """``parallel_tag`` of what this build's code is for: under DP
+        attention (TP 1 attention) the MoE's EP or its TP over the DP ranks,
+        else the attention's TP over the MoE's ranks."""
+        if self.dp_attention:
+            return parallel_tag(1, self.ep, self.tp)
+        return parallel_tag(self.tp, self.ep)
 
     @property
     def peer(self) -> PeerKey:

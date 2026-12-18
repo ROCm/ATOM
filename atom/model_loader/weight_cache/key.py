@@ -48,6 +48,9 @@ _CONFIG_FIELDS = (
     # How many expert slots a rank holds, and whether its servers move them.
     "eplb_enable",
     "eplb_config.num_redundant_experts",
+    # Whether its servers move the drafter's experts too: a drafter they
+    # moved is held moved, which a launch not placing it would misread.
+    "eplb_config.include_draft_layers",
 )
 # The environment variables that do, under the same rule.
 _ENV_VARS = (

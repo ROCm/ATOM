@@ -234,6 +234,10 @@ impl IngressError {
                 "no_decode_workers",
                 format!("No available decode workers for model: {}", model),
             ),
+            PlacementError::NoEncodeWorkers => (
+                "no_encode_workers",
+                format!("No available encode workers for model: {}", model),
+            ),
             PlacementError::PolicyReturnedNone => (
                 "policy_returned_none",
                 format!(

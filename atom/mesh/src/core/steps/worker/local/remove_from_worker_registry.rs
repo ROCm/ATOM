@@ -35,7 +35,7 @@ impl StepExecutor<WorkerRemovalWorkflowData> for RemoveFromWorkerRegistryStep {
 
         // Under admission's lock, so a model forgotten here has no worker registering, and
         // the workers read here are the ones removed.
-        let mut renderings = app_context.model_renderings.lock();
+        let mut profiles = app_context.model_profiles.lock();
         // Collect unique worker configurations before removal for pool size updates
         let unique_configs: HashSet<_> = worker_urls
             .iter()
@@ -61,9 +61,9 @@ impl StepExecutor<WorkerRemovalWorkflowData> for RemoveFromWorkerRegistryStep {
             }
         }
         for (_, _, model) in &unique_configs {
-            renderings.forget(app_context, model);
+            profiles.forget(app_context, model);
         }
-        drop(renderings);
+        drop(profiles);
 
         // Log if some workers were already removed (e.g., by another process)
         if removed_count != worker_urls.len() {
@@ -79,7 +79,7 @@ impl StepExecutor<WorkerRemovalWorkflowData> for RemoveFromWorkerRegistryStep {
         // Update Layer 3 worker pool size metrics for unique configurations
         for (worker_type, connection_mode, model_id) in unique_configs {
             // Get labels before moving values into get_workers_filtered
-            let worker_type_label = worker_type.as_metric_label();
+            let worker_type_label = worker_type.as_str();
             let connection_mode_label = connection_mode.as_metric_label();
 
             let pool_size = app_context

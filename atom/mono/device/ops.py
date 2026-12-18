@@ -38,21 +38,38 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import T, as_ir_value
 
+from atom.mono.device import target
 from atom.mono.plan.build_key import kernel_symbol  # noqa: F401
 from atom.mono.plan.execution import THREADS, WAVES
 from atom.mono.polling import SPIN_PAUSE_ASM
 
-# gfx95x cache policy bits (LLVM CPol): SC0 = 1, SC1 = 16. SC1 alone is device
-# scope (past the per-XCD caches); SC0 | SC1 is system scope (peers over XGMI).
-CM_DEV = 16
+# The gfx940 family's cache-policy words (`target.GFX940_SC1` and the rest),
+# for the kernels that build for that family alone; a kernel built for gfx12
+# too asks `target.cache_policy`. CM_NT: a weight a layer reads once streams
+# past the caches it would only evict the step's reused data from.
+CM_DEV = target.GFX940_SC1
+CM_SYS = target.GFX940_SC0 | target.GFX940_SC1
+CM_NT = target.GFX940_NT
+
+# The wave sizes the cross-lane primitives are written for (their
+# ``wave_size``): gfx9's 64 lanes (DPP row_bcast, v_permlane{16,32}_swap) and
+# gfx12's 32 (no row_bcast or v_permlane32_swap; v_permlanex16 across the two
+# rows). DPP within a 16-lane row and v_permlane16_swap are on both.
+WAVE64 = 64
+WAVE32 = 32
+SUPPORTED_WAVE_SIZES = (WAVE64, WAVE32)
 
 
-CM_SYS = 17
+def wave_of(wave_size: int | None) -> int:
+    """``wave_size``, or where None (every primitive's default) the wave of
+    the target being traced for (``target.wave_size``)."""
+    return target.wave_size() if wave_size is None else wave_size
 
 
-# NT = 2: nontemporal. A weight a layer reads once streams past the caches it
-# would only evict the step's reused data from
-CM_NT = 2
+# v_permlanex16's lane selects: lane i of a row reads lane i of the other row
+_PERMLANEX16_SAME_LANE = (0x76543210, 0xFEDCBA98)
+# ... every lane of a row reads lane 15 of the other row
+_PERMLANEX16_LANE_15 = (0xFFFFFFFF, 0xFFFFFFFF)
 
 
 def launcher(symbol):
@@ -110,7 +127,14 @@ def lds_dma(r, byte, lds, size, aux=0, offset=0, base=0):
     vmcnt of the wave's own count (``ring_publish``; aiter's mega_moe) where
     the copies are issued under a branch, whose count the marks lose; that
     count holds in issue order, which ``close_dma_group`` fixes. A GEMV
-    streaming its token rows this way is ``ring_gemv.ring_gemv``."""
+    streaming its token rows this way is ``ring_gemv.ring_gemv``.
+
+    A target without a DMA of ``size`` bytes (``target.has_lds_dma``)
+    copies through registers instead (``_lds_copy``), landed when it
+    returns: every wait and barrier above then holds as it is."""
+    if not target.has_lds_dma(size):
+        _lds_copy(r, byte, lds, size, aux, offset, base)
+        return
     rocdl.raw_ptr_buffer_load_async_lds(
         r,
         fx.to_llvm_ptr(lds),
@@ -122,6 +146,30 @@ def lds_dma(r, byte, lds, size, aux=0, offset=0, base=0):
     )
 
 
+def _lds_copy(r, byte, lds, size, aux, offset, base):
+    """``lds_dma``'s copy through registers: the lane's ``size`` bytes (a
+    multiple of 4) at byte ``base`` + ``byte`` + ``offset`` of ``r`` by a
+    buffer load (``base`` its SGPR offset: the range check and the zeros
+    past it are the DMA's), stored at ``lds`` + lane ``size`` + ``offset``
+    and waited for (lgkmcnt, gfx12's dscnt, ordered as a barrier is): landed
+    on return."""
+    assert size % 4 == 0, size
+    words = size // 4
+    v = rocdl.raw_ptr_buffer_load(
+        T.i32 if words == 1 else T.vec(words, T.i32),
+        r,
+        as_ir_value(fx.Int32(byte) + offset),
+        as_ir_value(fx.Int32(base)),
+        aux=aux,
+    )
+    at = fx.Int32(fx.ptrtoint(lds)) + fx.Int32(gpu.lane_id()) * size + offset
+    llvm.store(
+        v, llvm.inttoptr(ir.Type.parse("!llvm.ptr<3>"), as_ir_value(at)), alignment=4
+    )
+    landed = "s_wait_dscnt 0" if target.has_split_counters() else "s_waitcnt lgkmcnt(0)"
+    llvm.inline_asm(None, [], landed, "~{memory}", has_side_effects=True)
+
+
 def close_dma_group():
     """End a group of this wave's async LDS copies (``lds_dma``, a
     ``global_load_async_lds``): the scheduler moves no instruction across, so
@@ -131,22 +179,35 @@ def close_dma_group():
     rocdl.sched_barrier(0)
 
 
-def ring_copies_landed(pending=0):
+def vector_memory_landed(loads_after=0, stores_after=0):
+    """Every vector-memory op of this wave landed but the last
+    ``loads_after`` loads and ``stores_after`` stores it issued: gfx9 counts
+    both in one in-order vmcnt, ``vmcnt(loads_after + stores_after)``; a
+    target counting them apart (`target.has_split_counters`) waits on each
+    its own."""
+    if target.has_split_counters():
+        rocdl.s_wait_loadcnt(loads_after)
+        rocdl.s_wait_storecnt(stores_after)
+        return
+    rocdl.s_waitcnt(vmcnt=loads_after + stores_after)
+
+
+def ring_copies_landed(loads_after=0):
     """A copying wave's copies landed: every vector-memory op of this wave
-    but its last ``pending`` (its copies of the stages the readers take next;
-    those still in flight are later stages' copies or loads past them), the
-    groups closed first so the count holds in issue order. The barrier is the
-    caller's -- one after a per-wave branch of these, not one a branch (an
-    ``ordered_barrier`` is opaque: LLVM merges no copies of it)."""
+    but its last ``loads_after`` loads (its copies of the stages the readers
+    take next, or loads past them), the groups closed first so the count
+    holds in issue order. The barrier is the caller's -- one after a per-wave
+    branch of these, not one a branch (an ``ordered_barrier`` is opaque: LLVM
+    merges no copies of it)."""
     close_dma_group()
-    rocdl.s_waitcnt(vmcnt=pending)
+    vector_memory_landed(loads_after)
 
 
-def ring_publish(pending=0):
+def ring_publish(loads_after=0):
     """A copying wave's side of an LDS ring barrier: its copies landed
     (``ring_copies_landed``), then the barrier (``ordered_barrier``). Unlike
-    ``gpu.barrier`` it leaves the ``pending`` loads in flight."""
-    ring_copies_landed(pending)
+    ``gpu.barrier`` it leaves the last ``loads_after`` loads in flight."""
+    ring_copies_landed(loads_after)
     ordered_barrier()
 
 
@@ -155,8 +216,17 @@ def ordered_barrier():
     compiler: an inline asm with a memory clobber, so no load or store moves
     across it (``rocdl.s_barrier`` alone is memory-free to LLVM's IR passes).
     The wave's own accesses still in flight stay so: a caller that publishes
-    or releases waits for them first."""
-    llvm.inline_asm(None, [], "s_barrier", "~{memory}", has_side_effects=True)
+    or releases waits for them first. gfx12's barrier is a signal and a wait
+    (`target.has_split_counters`). Convergent, as the intrinsic is: no pass
+    copies it into divergent branches, where a wave holding both kinds of lane
+    would run it twice."""
+    if target.has_split_counters():
+        barrier = "s_barrier_signal -1\n\ts_barrier_wait -1"
+    else:
+        barrier = "s_barrier"
+    llvm.inline_asm(
+        None, [], barrier, "~{memory}", has_side_effects=True, convergent=True
+    )
 
 
 def ring_release():
@@ -169,10 +239,18 @@ def ring_release():
     ordered_barrier()
 
 
-def permlane_swap(off, x, y):
+def permlane_swap(off, x, y, wave_size: int | None = None):
     """v_permlane{32,16}_swap on registers (x, y): off 32 trades x's upper-half
     lanes with y's lower-half lanes; off 16 trades x's odd 16-lane rows with y's
-    even rows (each within its half). -> (x', y')."""
+    even rows (each within its half). -> (x', y'). Like ``xshfl``, the one
+    check every cross-row offset passes: within the wave, so a wave32 has no
+    32 (no v_permlane32_swap). A target without the swap
+    (``target.has_permlane_swap``) moves the same lanes by shuffles
+    (``_swap_by_shuffles``)."""
+    wave_size = wave_of(wave_size)
+    assert off in (16, 32) and off < wave_size, (off, wave_size)
+    if not target.has_permlane_swap(off):
+        return _swap_by_shuffles(off, x, y, wave_size)
     swap = rocdl.permlane32_swap if off == 32 else rocdl.permlane16_swap
     pr = swap(
         llvm.StructType.get_literal([T.i32, T.i32]),
@@ -182,6 +260,31 @@ def permlane_swap(off, x, y):
         False,
     )
     return tuple(fx.Int32(llvm.extractvalue(T.i32, pr, [j])) for j in range(2))
+
+
+def _swap_by_shuffles(off, x, y, wave_size):
+    """``permlane_swap``'s (x', y') by one shuffle to the lane ^ ``off``
+    partner (``xshfl``): a lane with the offset's bit clear keeps x and takes
+    the partner's x as y', one with it set takes the partner's y as x' and
+    keeps y, so each lane sends the one value its partner takes (x from a
+    lane with the bit set, y from one without)."""
+    x, y = fx.Int32(x), fx.Int32(y)
+    upper = (fx.Int32(gpu.lane_id()) & off) != 0
+    got = fx.Int32(xshfl(fx.Int32(upper.select(x, y)), off, wave_size))
+    return fx.Int32(upper.select(got, x)), fx.Int32(upper.select(y, got))
+
+
+def _signed_i32(word: int) -> int:
+    return word - (1 << 32) if word >= 1 << 31 else word
+
+
+def permlanex16(x, selects):
+    """v_permlanex16 (gfx10+) of an Int32: lane i of a 16-lane row reads lane
+    ``selects``' nibble i of the other row of its pair (the low word nibbles
+    0..7, the high 8..15)."""
+    x = as_ir_value(fx.Int32(x))
+    lo, hi = (as_ir_value(fx.Int32(_signed_i32(s))) for s in selects)
+    return fx.Int32(rocdl.permlanex16(T.i32, x, x, lo, hi, False, False))
 
 
 def lane_gather(v, src_lane):
@@ -260,6 +363,15 @@ def pin_v(v):
     )  # fmt: skip
 
 
+def pin_tid(tid, num_threads: int):
+    """``pin_v`` for a thread index below ``num_threads`` (a power of two),
+    masked back into that range: the opaque move hides the index's range from
+    LLVM and the mask returns it, so bounds on the index still fold and the
+    lane math built on it stays unsigned shifts and masks."""
+    assert num_threads & (num_threads - 1) == 0, num_threads
+    return pin_v(tid) & (num_threads - 1)
+
+
 def pin_s(v):
     """``pin_v`` for a wave-uniform Int32: an SGPR LLVM cannot merge with
     another copy (an empty asm tied to its input, no instruction), so the
@@ -271,6 +383,14 @@ def pin_s(v):
             has_side_effects=True,
         )
     )  # fmt: skip
+
+
+def keep_issued():
+    """The memory operations traced before here stay issued before here: an
+    empty asm with a memory clobber, so LLVM sinks no load into a branch
+    past it that reads the load (where its wait would follow every load
+    that branch issued first)."""
+    llvm.inline_asm(None, [], "", "~{memory}", has_side_effects=True)
 
 
 def pin_s64(v):
@@ -327,6 +447,12 @@ def own_kernarg_s32(v):
 
 
 def uniform(v):
+    """``v`` as a scalar (``v_readfirstlane``): lane 0's, so only for a ``v``
+    every lane holds alike, which a branch on the copy then takes as one. A
+    word read from LDS is alike only where every lane reads the one address
+    past its write and a barrier: one lane writing it, then the CTA's
+    barrier (`queue.take_shared`); read before, lane 0's value stands for
+    lanes that may hold another."""
     return fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(v).ir_value()))
 
 
@@ -362,6 +488,21 @@ def hw_log2(x):
     return _hw_f32("llvm.amdgcn.log.f32", x)
 
 
+def hw_fract(x):
+    """v_fract_f32: ``x - floor(x)``, exact for a finite ``x``."""
+    return _hw_f32("llvm.amdgcn.fract.f32", x)
+
+
+def trunc_u32(x):
+    """An fp32 truncated toward zero to a u32 (Int32 bits), saturated: below
+    0 and NaN give 0 (``v_cvt_u32_f32``)."""
+    return fx.Int32(
+        llvm.call_intrinsic(
+            T.i32, "llvm.fptoui.sat.i32.f32", [fx.Float32(x).ir_value()], [], []
+        )
+    )
+
+
 def rms_rstd(total, n: int, eps: float):
     """aiter's RMSNorm rstd (``rmsnorm2d_fwd``'s HIP kernel, built with
     -ffast-math) of a row whose squares sum to ``total`` over ``n`` columns:
@@ -389,16 +530,22 @@ def div_rn(x, d, r):
     return fx.Float32(fmath.fma(fx.Float32(fmath.fma(-q, d, x)), r, q))
 
 
-def xshfl(v, off):
-    """Value of lane ``lane ^ off``: offsets 32 / 16 via v_permlane*_swap, in-row
-    offsets via DPP (VALU latency, not LDS); 8 is one row_ror:8, which within a
-    16-lane row is lane ^ 8 exactly. A lane whose partner is inactive keeps its
-    own v (every in-row move's old operand is v). Powers of two only: any other
-    offset would take the lane ^ 1 path."""
-    assert off in (1, 2, 4, 8, 16, 32), off
-    if off >= 16:
-        return v.shuffle_xor(off, 64)
+def xshfl(v, off, wave_size: int | None = None):
+    """Value of lane ``lane ^ off`` within a wave of ``wave_size`` lanes:
+    offsets past a row by ``shuffle_xor`` on a wave64, by one v_permlanex16 on
+    a wave32; in-row offsets via DPP (VALU latency, not LDS), the same moves
+    on both; 8 is one row_ror:8, which within a 16-lane row is lane ^ 8
+    exactly. A lane whose partner is inactive keeps its own v (every in-row
+    move's old operand is v). Powers of two only: any other offset would take
+    the lane ^ 1 path."""
+    wave_size = wave_of(wave_size)
+    assert off in (1, 2, 4, 8, 16, 32) and off < wave_size, (off, wave_size)
     is_f = isinstance(v, fx.Float32)
+    if off >= 16 and wave_size == WAVE32:
+        y = permlanex16(v.bitcast(fx.Int32) if is_f else v, _PERMLANEX16_SAME_LANE)
+        return y.bitcast(fx.Float32) if is_f else type(v)(y)
+    if off >= 16:
+        return v.shuffle_xor(off, wave_size)
     x = v.bitcast(fx.Int32) if is_f else fx.Int32(v)
     if off == 8:
         y = fx.Int32(update_dpp_i32(x, x, 0x128, 0xF, 0xF, False))
@@ -412,13 +559,13 @@ def xshfl(v, off):
     return y.bitcast(fx.Float32) if is_f else y
 
 
-def xred(v, off, op):
+def xred(v, off, op, wave_size: int | None = None):
     """op(v, lane ^ off) for a symmetric op; 32 / 16 take both halves of one swap."""
     if off < 16:
-        return op(v, xshfl(v, off))
+        return op(v, xshfl(v, off, wave_size))
     is_f = isinstance(v, fx.Float32)
     x = v.bitcast(fx.Int32) if is_f else fx.Int32(v)
-    a, b = permlane_swap(off, x, x)
+    a, b = permlane_swap(off, x, x, wave_size)
     if is_f:
         return op(a.bitcast(fx.Float32), b.bitcast(fx.Float32))
     return op(type(v)(a), type(v)(b))
@@ -428,22 +575,22 @@ def _add(a, b):
     return a + b
 
 
-def butterfly(v, offsets, op=_add):
+def butterfly(v, offsets, op=_add, wave_size: int | None = None):
     """Butterfly reduction over the given xor offsets, in the given order.
 
     The order is the numerical contract: the aiter per-head norm reduces 32
     lanes with offsets 16, 8, 4, 2, 1, and matching it keeps rstd bit-exact."""
     for off in offsets:
-        v = xred(v, off, op)
+        v = xred(v, off, op, wave_size)
     return v
 
 
-def butterflies(vs, offsets, op=_add):
+def butterflies(vs, offsets, op=_add, wave_size: int | None = None):
     """``butterfly`` of each of ``vs``, an offset of all of them before the next:
     independent reductions issued side by side, so their cross-lane latencies
     overlap instead of adding up. Each value's order is ``butterfly``'s."""
     for off in offsets:
-        vs = [xred(v, off, op) for v in vs]
+        vs = [xred(v, off, op, wave_size) for v in vs]
     return vs
 
 
@@ -451,62 +598,95 @@ def _scatter_offsets(n, offsets):
     """The offsets ``lane_reduce_scatter`` halves over: the first log2(n)."""
     k = n.bit_length() - 1
     assert n == 1 << k and k <= len(offsets), (n, offsets)
-    assert all(off <= 16 for off in offsets[:k]), offsets
     return offsets[:k]
 
 
-def lane_reduce_scatter(vs, offsets, lane):
-    """``butterflies(vs, offsets)`` (a power-of-two count of f32 sums over the
-    lanes the offsets span) when a lane needs one of the sums: over the first
-    log2(len(vs)) offsets a lane keeps half of what it carries -- the values
-    its offset bit selects -- adding the partner's same value, then reduces
-    the one left. -> (the sum, its index in ``vs``). Each sum adds the same
-    pairs in the same order as ``butterflies``: the same bits."""
-    scat = _scatter_offsets(len(vs), offsets)
+def _halve(lo, hi, bit, off, wave_size):
+    """One value of a halving: the half the offset bit selects plus the
+    partner's same half. Its shuffle beside its add, so a halving holds a
+    value's partner only up to that add."""
+    if off >= 16:
+        # v_permlane{16,32}_swap(x, y): the lanes with the offset's bit clear
+        # get (their x, the partner's x), those with it set (the partner's y,
+        # their y): the low half's sum where it is clear, the high half's
+        # where it is set -- low + high both
+        a, b = permlane_swap(off, lo.bitcast(fx.Int32), hi.bitcast(fx.Int32), wave_size)
+        return a.bitcast(fx.Float32) + b.bitcast(fx.Float32)
+    keep = fx.Float32(bit.select(hi, lo))
+    send = fx.Float32(bit.select(lo, hi))
+    return keep + xshfl(send, off, wave_size)
+
+
+def _unhalve(x, bit, off, wave_size):
+    """A value's two of an undone halving: (low half's, high half's)."""
+    if off >= 16:
+        # x = y: the lanes with the offset's bit clear get (their own, the
+        # partner's), those with it set (the partner's, their own)
+        a, b = permlane_swap(off, x.bitcast(fx.Int32), x.bitcast(fx.Int32), wave_size)
+        return a.bitcast(fx.Float32), b.bitcast(fx.Float32)
+    o = xshfl(x, off, wave_size)
+    return fx.Float32(bit.select(o, x)), fx.Float32(bit.select(x, o))
+
+
+def lane_reduce_scatter(leaf, n, offsets, lane, wave_size: int | None = None):
+    """``butterflies([leaf(i) for i in range(n)], offsets)`` (n a power of two,
+    f32 sums over the lanes the offsets span) when a lane needs one of the
+    sums: over the first log2(n) offsets a lane keeps half of what it
+    carries -- the values its offset bit selects -- adding the partner's
+    same value, then reduces the one left. -> (the sum, its index i). Each
+    sum adds the same pairs in the same order as ``butterflies``: the same
+    bits. The halvings are traced depth first and ``leaf(i)`` where its
+    first halving takes it, so a lane holds a value a halving level, not n
+    of them. Every offset is within ``wave_size`` (``xshfl`` /
+    ``permlane_swap``)."""
+    sums, row = lane_reduce_scatters(lambda i: (leaf(i),), n, offsets, lane, wave_size)
+    return sums[0], row
+
+
+def lane_reduce_scatters(leaves, n, offsets, lane, wave_size: int | None = None):
+    """`lane_reduce_scatter` of several sets of n values at once, ``leaves(i)``
+    the i-th value of each: one halving tree, each halving the sets' values
+    side by side, so a leaf's values are taken where they are made, together.
+    -> (the sums, a set each, their index i)."""
+    scat = _scatter_offsets(n, offsets)
+    bits = [(lane & off) != 0 for off in scat]
+
+    def values(level, i):
+        """Values i after ``level`` halvings, a set each."""
+        if level == 0:
+            return leaves(i)
+        h = n >> level
+        lo, hi = values(level - 1, i), values(level - 1, i + h)
+        bit, off = bits[level - 1], scat[level - 1]
+        return tuple(_halve(a, b, bit, off, wave_size) for a, b in zip(lo, hi))
+
+    vs = values(len(scat), 0)
     row = fx.Int32(0)
-    for off in scat:
-        h = len(vs) // 2
-        bit = (lane & off) != 0
-        if off == 16:
-            # v_permlane16_swap(x, y): the even row gets (its x, the odd row's
-            # x), the odd row (the even row's y, its y): the low half's sum on
-            # the even row, the high half's on the odd -- low + high both
-            pairs = [permlane_swap(16, vs[i].bitcast(fx.Int32), vs[i + h].bitcast(fx.Int32))
-                     for i in range(h)]  # fmt: skip
-            vs = [a.bitcast(fx.Float32) + b.bitcast(fx.Float32) for a, b in pairs]
-        else:
-            keep = [bit.select(vs[i + h], vs[i]) for i in range(h)]
-            send = [bit.select(vs[i], vs[i + h]) for i in range(h)]
-            vs = [fx.Float32(k) + xshfl(fx.Float32(s), off) for k, s in zip(keep, send)]
-        row = row + bit.select(fx.Int32(h), fx.Int32(0))
-    (v,) = vs
-    return butterfly(v, offsets[len(scat) :]), row
+    for level, bit in enumerate(bits, 1):
+        row = row + bit.select(fx.Int32(n >> level), fx.Int32(0))
+    return butterflies(list(vs), offsets[len(scat) :], wave_size=wave_size), row
 
 
-def lane_all_gather(v, n, offsets, lane):
+def lane_all_gather(v, n, offsets, lane, wave_size: int | None = None):
     """Every lane all n sums of ``lane_reduce_scatter(.., offsets, ..)`` from its own
     one (v), in ``vs``' order: the halving undone, the last offset first."""
     vs = [v]
     for off in reversed(_scatter_offsets(n, offsets)):
-        if off == 16:
-            # x = y: the even row gets (its own, the odd row's), the odd row
-            # (the even row's, its own) -- (low half's, high half's) both
-            pairs = [permlane_swap(16, x.bitcast(fx.Int32), x.bitcast(fx.Int32))
-                     for x in vs]  # fmt: skip
-            vs = [a.bitcast(fx.Float32) for a, _ in pairs] + [
-                b.bitcast(fx.Float32) for _, b in pairs
-            ]
-        else:
-            bit = (lane & off) != 0
-            other = [xshfl(x, off) for x in vs]
-            vs = [fx.Float32(bit.select(o, x)) for x, o in zip(vs, other)] + [
-                fx.Float32(bit.select(x, o)) for x, o in zip(vs, other)
-            ]
+        bit = (lane & off) != 0
+        pairs = [_unhalve(x, bit, off, wave_size) for x in vs]
+        vs = [lo for lo, _ in pairs] + [hi for _, hi in pairs]
     return vs
 
 
-def wave_sum(v):
-    return butterfly(v, (32, 16, 8, 4, 2, 1))
+def wave_offsets(wave_size: int | None = None) -> tuple[int, ...]:
+    """The xor offsets spanning a wave, widest first: a whole-wave butterfly's."""
+    wave_size = wave_of(wave_size)
+    assert wave_size in SUPPORTED_WAVE_SIZES, wave_size
+    return tuple(1 << b for b in reversed(range(wave_size.bit_length() - 1)))
+
+
+def wave_sum(v, wave_size: int | None = None):
+    return butterfly(v, wave_offsets(wave_size), wave_size=wave_size)
 
 
 def traced(fn):
@@ -527,58 +707,146 @@ def row_shr(v, lane, k):
     return fx.Float32((lane % 16 >= k).select(moved, fx.Float32(0.0)))
 
 
-def _xpartner(v, off, lane):
+def _xpartner(v, off, lane, wave_size: int | None = None):
     """Lane ``lane ^ off``'s v: DPP within a row, v_permlane*_swap across rows
     (``xshfl`` takes ``shuffle_xor`` there)."""
     if off < 16:
-        return xshfl(v, off)
-    a, b = permlane_swap(off, v, v)
+        return xshfl(v, off, wave_size)
+    a, b = permlane_swap(off, v, v, wave_size)
     return ((lane & off) != 0).select(a, b)
 
 
-def wave_prefix_dpp(v, op=_add):
+# DPP controls (row_mask) of ``wave_prefix_dpp``: the row shifts 1, 2, 4, 8
+# within every row, then on a wave64 the row broadcasts 15 (into rows 1, 3)
+# and 31 (into rows 2, 3)
+_ROW_SHR_STEPS = ((0x111, 0xF), (0x112, 0xF), (0x114, 0xF), (0x118, 0xF))
+_ROW_BCAST_STEPS = ((0x142, 0xA), (0x143, 0xC))
+_QUAD_PERM_SAME_LANE = 0xE4
+
+
+def _moved_words(v, move):
+    """``move`` (a lane move of an Int32) applied to each 32-bit word of a
+    Float64 ``v``: its two words by the same move, joined again."""
+    lo, hi = i64_words(v.bitcast(fx.Int64))
+    return i64_of(move(lo), move(hi)).bitcast(fx.Float64)
+
+
+def wave_prefix_dpp(v, op=_add, wave_size: int | None = None):
     """Inclusive prefix ``op`` (sum by default; ``fx.max`` of values >= 0) of an
-    Int32 or Float32 over the wave's 64 lanes in lane order: DPP row shifts
-    within 16-lane rows, then the row broadcasts 15 and 31 (gfx9; six DPP steps,
-    no exchange and select a step as ``wave_incl_scan``). A lane shifted in from
-    outside its row reads 0 (+0.0)."""
+    Int32, Float32 or Float64 over the wave's lanes in lane order: DPP row
+    shifts within 16-lane rows, then the rows joined -- a wave64 by the row
+    broadcasts 15 and 31 (gfx9; six DPP steps, no exchange and select a step as
+    ``wave_incl_scan``), a wave32 by lane 15 through a v_permlanex16 and a DPP
+    move into row 1 alone (gfx12 has no row broadcast). A Float64's two words
+    take each move alike. A lane shifted in from outside its row reads 0
+    (+0.0)."""
+    wave_size = wave_of(wave_size)
+    assert wave_size in SUPPORTED_WAVE_SIZES, wave_size
+    is_f64 = isinstance(v, fx.Float64)
     is_f = isinstance(v, fx.Float32)
-    v = v if is_f else fx.Int32(v)
-    for ctrl, rows in ((0x111, 0xF), (0x112, 0xF), (0x114, 0xF), (0x118, 0xF),
-                       (0x142, 0xA), (0x143, 0xC)):  # fmt: skip
+    v = v if is_f or is_f64 else fx.Int32(v)
+
+    def step(v, bits_of_moved):
+        if is_f64:
+            return op(v, _moved_words(v, bits_of_moved))
         bits = v.bitcast(fx.Int32) if is_f else v
-        moved = fx.Int32(update_dpp_i32(fx.Int32(0), bits, ctrl, rows, 0xF, False))
-        v = op(v, moved.bitcast(fx.Float32) if is_f else moved)
-    return v
+        moved = bits_of_moved(bits)
+        return op(v, moved.bitcast(fx.Float32) if is_f else moved)
+
+    def dpp_move(ctrl, rows):
+        return lambda bits: fx.Int32(
+            update_dpp_i32(fx.Int32(0), bits, ctrl, rows, 0xF, False)
+        )
+
+    for ctrl, rows in _ROW_SHR_STEPS:
+        v = step(v, dpp_move(ctrl, rows))
+    if wave_size == WAVE64:
+        for ctrl, rows in _ROW_BCAST_STEPS:
+            v = step(v, dpp_move(ctrl, rows))
+        return v
+    row_1 = dpp_move(_QUAD_PERM_SAME_LANE, 0x2)
+    return step(v, lambda bits: row_1(permlanex16(bits, _PERMLANEX16_LANE_15)))
 
 
-def wave_incl_scan(v, lane, lanes=64):
+def wave_incl_scan(v, lane, lanes: int | None = None, wave_size: int | None = None):
     """Inclusive prefix sum of an Int32 in lane order, within each run of
     ``lanes`` (a power of two) lanes: the whole wave by default."""
+    wave_size = wave_of(wave_size)
+    lanes = wave_size if lanes is None else lanes
+    assert lanes <= wave_size, (lanes, wave_size)
     blk = v
-    for off in (1, 2, 4, 8, 16, 32)[: (lanes - 1).bit_length()]:
-        o = _xpartner(blk, off, lane)
+    for off in (1 << b for b in range((lanes - 1).bit_length())):
+        o = _xpartner(blk, off, lane, wave_size)
         v = v + ((lane & off) != 0).select(o, 0)
         blk = blk + o
     return v
 
 
-@traced
-def block_excl_scan(v, lane, wave, buf):
+def _wave_incl_prefix(v, lane, wave_size: int):
+    """The whole wave's inclusive prefix sum of ``v``: an Int32's by
+    `wave_incl_scan`, a Float64's by `wave_prefix_dpp` (DPP moves of both
+    words: no per-step lane select whose masks a loop around the scan
+    would hoist and keep live)."""
+    if isinstance(v, fx.Float64):
+        return wave_prefix_dpp(v, wave_size=wave_size)
+    return wave_incl_scan(v, lane, wave_size=wave_size)
+
+
+def _additive_identity(v):
+    """The 0 a sum of ``v``'s type starts from: -0.0 for a Float64 (x + -0.0
+    is x for every x, +0.0 included, so an add of it folds away), else an
+    Int32 0."""
+    return fx.Float64(-0.0) if isinstance(v, fx.Float64) else fx.Int32(0)
+
+
+def block_waves(waves: int | None = None, wave_size: int | None = None) -> int:
+    """The waves a block reduction (`block_excl_scans`,
+    `lane_max.block_folds`) folds over: ``waves``, or where None a mono
+    CTA's (``THREADS`` threads) of ``wave_size``-lane waves, the target's by
+    default."""
+    return THREADS // wave_of(wave_size) if waves is None else waves
+
+
+def block_excl_scan(
+    v, lane, wave, buf, waves: int | None = None, wave_size: int | None = None
+):
     """(exclusive prefix of v over the CTA in thread order, CTA total); ``buf``
-    needs WAVES words."""
-    incl = wave_incl_scan(v, lane)
+    needs ``waves`` words of v's type, the CTA's waves (a mono CTA's by
+    default, `block_waves`)."""
+    return block_excl_scans([v], lane, wave, buf, waves, wave_size)[0]
+
+
+@traced
+def block_excl_scans(
+    vs, lane, wave, buf, waves: int | None = None, wave_size: int | None = None
+):
+    """`block_excl_scan` of each of ``vs`` at once (Int32 or Float64, a
+    wave's prefix by `_wave_incl_prefix`; the exclusive prefix is the
+    inclusive one less the thread's own, exact for Float64 sums that are,
+    e.g. on a fixed grid, else within their rounding), one pair of barriers
+    for all: the first keeps a wave's total off ``buf`` until every wave has
+    read the words a previous use left there, the second hands the totals
+    over. ``buf`` needs ``len(vs) * waves`` words of their type."""
+    wave_size = wave_of(wave_size)
+    waves = block_waves(waves, wave_size)
+    incl = [_wave_incl_prefix(v, lane, wave_size) for v in vs]
     gpu.barrier()
-    if lane == 63:
-        fx.ptr_store(incl, buf + wave)
+    if lane == wave_size - 1:
+        for i in range_constexpr(len(vs)):
+            fx.ptr_store(incl[i], buf + (i * waves + wave))
     gpu.barrier()
-    off = fx.Int32(0)
-    tot = fx.Int32(0)
-    for w in range_constexpr(WAVES):
-        cnt = fx.ptr_load(buf + w)
-        off = off + (w < wave).select(cnt, 0)
-        tot = tot + cnt
-    return incl - v + off, tot
+    scans = []
+    for i in range_constexpr(len(vs)):
+        # a wave's total masked out as +0.0, an inline constant (-0.0's high
+        # word would take a register); only the start is the identity
+        off = tot = _additive_identity(vs[i])
+        zero = fx.Float64(0.0) if isinstance(vs[i], fx.Float64) else fx.Int32(0)
+        for w in range_constexpr(waves):
+            cnt = fx.ptr_load(buf + (i * waves + w))
+            off = off + (w < wave).select(cnt, zero)
+            tot = tot + cnt
+        scans.append((incl[i] - vs[i] + off, tot))
+    return scans
 
 
 def global_load(addr, words=1, nt=False):
@@ -608,7 +876,8 @@ def ld_f32(ptr, i, dtype=None):
 def st_dev(v, ptr, i):
     """Word ``i`` of a buffer stored at device scope: past the per-XCD L2, so
     another CTA reads it after the flag that follows."""
-    bo.buffer_store(v, rsrc(ptr), i, cache_modifier=CM_DEV)
+    device = target.cache_policy(target.CachePolicy.DEVICE)
+    bo.buffer_store(v, rsrc(ptr), i, cache_modifier=device)
 
 
 def row_live(batch_ids, k):
@@ -621,8 +890,9 @@ def row_live(batch_ids, k):
 def ld_dev(ptr, i, words=1):
     """``words`` i32 (1, 2 or 4) of a buffer from word ``i``, at device scope
     (past the per-XCD L2)."""
+    device = target.cache_policy(target.CachePolicy.DEVICE)
     return bo.buffer_load(
-        rsrc(ptr), i, vec_width=words, dtype=T.i32, cache_modifier=CM_DEV
+        rsrc(ptr), i, vec_width=words, dtype=T.i32, cache_modifier=device
     )
 
 
@@ -672,8 +942,141 @@ def rows_to_lds(tid, src, rows, row_words, dst, dst_row):
     )  # fmt: skip
 
 
+@dataclass(frozen=True)
+class Mma16:
+    """A 16-bit operand type's 16x16 tile-product instructions: the 16x16x32
+    MFMA and WMMA and the targets with each, and the 16x16x16 ones a target
+    without them runs a K step on in two halves, whose operand element
+    ``half_elem`` is (bf16's take its bit patterns as i16)."""
+
+    has_mfma_k32: object
+    mfma_k32: object
+    mfma_k16: object
+    has_wmma_k32: object
+    wmma_k32: object
+    wmma_k16: object
+    half_elem: object
+
+
+BF16_MMA = Mma16(
+    target.has_mfma_16x16x32_bf16,
+    rocdl.mfma_f32_16x16x32_bf16,
+    rocdl.mfma_f32_16x16x16bf16_1k,
+    target.has_wmma_16x16x32_bf16,
+    rocdl.wmma_f32_16x16x32_bf16_,
+    rocdl.wmma_f32_16x16x16_bf16_,
+    fx.Int16,
+)
+F16_MMA = Mma16(
+    target.has_mfma_16x16x32_f16,
+    rocdl.mfma_f32_16x16x32_f16,
+    rocdl.mfma_f32_16x16x16f16,
+    target.has_wmma_16x16x32_f16,
+    rocdl.wmma_f32_16x16x32_f16_,
+    rocdl.wmma_f32_16x16x16_f16_,
+    fx.Float16,
+)
+
+
+def _mfma16(kind: Mma16, a, b, c):
+    """``c`` plus one 16x16x32 MFMA of ``a`` and ``b`` (8 16-bit values a
+    lane) of ``kind``: its 16x16x32 instruction where the target has it, else
+    its two K halves -- each lane's first and last 4 of its 8, on both sides
+    -- by two 16x16x16 ones: the same products, summed in another order."""
+    if kind.has_mfma_k32():
+        return fx.Vector(kind.mfma_k32(T.vec(4, T.f32), [a, b, c]))
+    for half in range(2):
+        c = fx.Vector(
+            kind.mfma_k16(
+                T.vec(4, T.f32),
+                [_half(a, half, 2, kind), _half(b, half, 2, kind), c],
+            )
+        )
+    return c
+
+
 def mfma_bf16(a, b, c):
-    return fx.Vector(rocdl.mfma_f32_16x16x32_bf16(T.vec(4, T.f32), [a, b, c]))
+    """`_mfma16` of bf16 operands."""
+    return _mfma16(BF16_MMA, a, b, c)
+
+
+def mfma_f16(a, b, c):
+    """`_mfma16` of fp16 operands."""
+    return _mfma16(F16_MMA, a, b, c)
+
+
+def _half(v, half: int, words: int, kind: Mma16):
+    """Half ``half`` of a lane's 16-bit operand of ``2 * words`` i32 words,
+    as ``kind``'s 16x16x16 instruction takes it: its ``words`` words as
+    ``kind.half_elem``."""
+    w = fx.Vector(v).bitcast(fx.Int32)
+    part = [w[words * half + i] for i in range(words)]
+    return fx.Vector.from_elements(part, fx.Int32).bitcast(kind.half_elem)
+
+
+@dataclass(frozen=True)
+class MmaLayout:
+    """The lanes of `_mma16`'s 16x16 tile product on a wave of ``wave``
+    lanes, in lane groups of 16 (``l // 16``): lane l holds A's row and B's
+    column ``l % 16``, of each K step's 32 columns the `k_lane` from
+    ``k_lane * (l // 16)`` (A and B alike), and C's column ``l % 16``, its
+    rows ``c_rows * (l // 16)`` .. + `c_rows` - 1."""
+
+    wave: int
+
+    @property
+    def groups(self) -> int:
+        return self.wave // 16
+
+    @property
+    def k_lane(self) -> int:
+        """K columns a lane holds of a step: 8 on a wave64, 16 on a wave32."""
+        return 32 // self.groups
+
+    @property
+    def c_rows(self) -> int:
+        """C rows a lane holds: 4 on a wave64, 8 on a wave32."""
+        return 16 // self.groups
+
+
+def mma_layout(wave_size: int | None = None) -> MmaLayout:
+    return MmaLayout(wave_of(wave_size))
+
+
+def _mma16(kind: Mma16, a, b, c, wave_size: int | None):
+    """``c`` plus one K step (32 columns) of a 16x16 tile product of
+    ``kind``'s operands, the lanes as `MmaLayout` lays them (``a`` / ``b``
+    `k_lane` values a lane, ``c`` `c_rows` fp32): `_mfma16` on a wave64; on a
+    wave32 the 16x16x32 WMMA where the target has it, else the lane's two
+    halves of its 16 columns by two 16x16x16 ones (the same products, summed
+    in another order)."""
+    if wave_of(wave_size) == WAVE64:
+        return _mfma16(kind, a, b, c)
+    acc_t = T.vec(8, T.f32)
+    if kind.has_wmma_k32():
+        return fx.Vector(
+            kind.wmma_k32(acc_t, as_ir_value(a), as_ir_value(b), as_ir_value(c))
+        )
+    for half in range(2):
+        c = fx.Vector(
+            kind.wmma_k16(
+                acc_t,
+                as_ir_value(_half(a, half, 4, kind)),
+                as_ir_value(_half(b, half, 4, kind)),
+                as_ir_value(c),
+            )
+        )
+    return c
+
+
+def mma_bf16(a, b, c, wave_size: int | None = None):
+    """`_mma16` of bf16 operands."""
+    return _mma16(BF16_MMA, a, b, c, wave_size)
+
+
+def mma_f16(a, b, c, wave_size: int | None = None):
+    """`_mma16` of fp16 operands."""
+    return _mma16(F16_MMA, a, b, c, wave_size)
 
 
 def row_sum(red, r, t, waves=None):
@@ -692,15 +1095,33 @@ def head_sum(terms):
     (relu term, weight) of head 16 h + 4 (lane // 16) + e; k = 4 h + e, pairs
     (0,2)(1,3)(4,6)(5,7) as fma(w_a r_a, w_b r_b), (s0 + s2) + (s1 + s3), then
     the lane groups xor 32, then xor 16."""
+    v = head_part(terms)
+    for off in (32, 16):
+        v = xred(v, off, lambda x, y: x + y)
+    return v
+
+
+def head_part(terms):
+    """``head_sum``'s lane's share, before the lane groups' reduction."""
     rw = [terms[k // 4, k % 4] for k in range(8)]
     firsts = [
         fx.Float32(fmath.fma(rw[a][0], rw[a][1], rw[b][0] * rw[b][1]))
         for a, b in ((0, 2), (1, 3), (4, 6), (5, 7))
     ]
-    v = (firsts[0] + firsts[2]) + (firsts[1] + firsts[3])
-    for off in (32, 16):
-        v = xred(v, off, lambda x, y: x + y)
-    return v
+    return (firsts[0] + firsts[2]) + (firsts[1] + firsts[3])
+
+
+def head_sums4(parts):
+    """``head_sum`` of four ``head_part`` values at once: lane group g (lane //
+    16) ends with part g's sum -- each the same additions, operands in the same
+    order, as its own ``head_sum`` -- off three swaps, not eight."""
+    x = [p.bitcast(fx.Int32) for p in parts]
+    a, c = permlane_swap(32, x[0], x[2])
+    b, d = permlane_swap(32, x[1], x[3])
+    s = a.bitcast(fx.Float32) + c.bitcast(fx.Float32)
+    t = b.bitcast(fx.Float32) + d.bitcast(fx.Float32)
+    u, w = permlane_swap(16, s.bitcast(fx.Int32), t.bitcast(fx.Int32))
+    return u.bitcast(fx.Float32) + w.bitcast(fx.Float32)
 
 
 def mfma_fp8(a, b, c):
@@ -744,25 +1165,29 @@ def _read_lane(v, lane):
     )
 
 
-# a lane table's (``lane_table64``) high words from this lane on
-HALF_WAVE = 32
+def lane_table_entries(wave_size: int | None = None) -> int:
+    """The entries a lane table (``lane_table64``) of a wave of ``wave_size``
+    lanes holds, the target's wave by default: half its lanes (32 on a
+    wave64, 16 on a wave32), entry p's low word in lane p and its high word
+    in lane p + `lane_table_entries`."""
+    return wave_of(wave_size) // 2
 
 
 @dataclass(frozen=True)
 class LaneAddr:
     """A wave-uniform 64-bit address in one VGPR (``lane_table64``): entry
-    ``lane``'s low word in that lane, its high word in lane ``lane`` + 32, plus
-    byte ``offset``. ``address()`` reads it where it is used (``rsrc`` takes
-    one), so an address every stage uses holds no SGPRs between its uses, and
-    no load either. ``v_readlane`` reads any lane whatever the exec mask, so
-    an access inside a branch reads the table as well as one outside it, as
-    long as the table is not written over under a partial mask there: a VGPR
-    moved under one (an AGPR spill reloaded, a copy in a divergent block)
-    keeps only its active lanes. The build gate refuses a build addressing
-    scratch (``runtime.build_gate``), whose spill reloads are such writes;
-    where a build wrote the table over under a branch, the access reads its
-    base before the branch (``sync.Addr.read_base``: the mono LM head's
-    fans)."""
+    ``lane``'s low word in that lane, its high word in lane ``lane`` +
+    `lane_table_entries`, plus byte ``offset``. ``address()`` reads it where
+    it is used (``rsrc`` takes one), so an address every stage uses holds no
+    SGPRs between its uses, and no load either. ``v_readlane`` reads any lane
+    whatever the exec mask, so an access inside a branch reads the table as
+    well as one outside it, as long as the table is not written over under a
+    partial mask there: a VGPR moved under one (an AGPR spill reloaded, a copy
+    in a divergent block) keeps only its active lanes. The build gate refuses
+    a build addressing scratch (``runtime.build_gate``), whose spill reloads
+    are such writes; where a build wrote the table over under a branch, the
+    access reads its base before the branch (``sync.Addr.read_base``: the
+    mono LM head's fans)."""
 
     words: object
     lane: object
@@ -773,7 +1198,7 @@ class LaneAddr:
 
     def address(self):
         lo = _read_lane(self.words, self.lane)
-        hi = _read_lane(self.words, self.lane + HALF_WAVE)
+        hi = _read_lane(self.words, self.lane + lane_table_entries())
         a = (fx.Int64(hi) << 32) | fx.Int64(fx.Uint32(lo))
         if const_expr(isinstance(self.offset, int) and self.offset == 0):
             return a
@@ -781,15 +1206,18 @@ class LaneAddr:
 
 
 def lane_table64(table, n):
-    """Entries 0 .. n - 1 (n <= 32) of an i64 table in memory in one VGPR, one
-    load a wave at full exec (``pin_v`` keeps it there): entry p's low word in
-    lane p, its high word in lane p + 32 (``LaneAddr``)."""
-    assert n <= HALF_WAVE, f"{n} entries: a lane table holds {HALF_WAVE}"
-    lane = fx.Int32(fx.thread_idx.x) % 64
-    entry = fx.min(lane % HALF_WAVE, n - 1)
+    """Entries 0 .. n - 1 (n <= `lane_table_entries`) of an i64 table in
+    memory in one VGPR of the target's wave, one load a wave at full exec
+    (``pin_v`` keeps it there): entry p's low word in lane p, its high word in
+    lane p + `lane_table_entries` (``LaneAddr``)."""
+    wave_size = wave_of(None)
+    entries = lane_table_entries(wave_size)
+    assert n <= entries, f"{n} entries: a lane table holds {entries}"
+    lane = fx.Int32(fx.thread_idx.x) % wave_size
+    entry = fx.min(lane % entries, n - 1)
     return pin_v(
         bo.buffer_load(
-            rsrc(table), entry * 2 + lane // HALF_WAVE, vec_width=1, dtype=T.i32
+            rsrc(table), entry * 2 + lane // entries, vec_width=1, dtype=T.i32
         )
     )
 
@@ -829,10 +1257,11 @@ def bf16_words(vals):
 
 
 def i64_of(lo, hi):
-    """The Int64 of words (lo, hi)."""
-    return fx.Vector.from_elements([fx.Int32(lo), fx.Int32(hi)], fx.Int32).bitcast(
-        fx.Int64
-    )[0]
+    """The Int64 of words (lo, hi), joined as scalars (zero-extend, shift,
+    or). A ``<2 x i32>`` bitcast would lead LLVM's SLP vectorizer to pair two
+    such joins' word chains into vector ops, each pair live until its last
+    lane is used (`floor_bin_counts.mass_unit`'s two keys)."""
+    return (fx.Uint32(hi).to(fx.Int64) << 32) | fx.Uint32(lo).to(fx.Int64)
 
 
 def i64_words(v):

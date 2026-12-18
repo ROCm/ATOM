@@ -24,7 +24,9 @@ import contextvars
 import json
 import logging
 import os
+import re
 import sys
+import threading
 import time
 import uuid
 from asyncio import AbstractEventLoop
@@ -72,7 +74,7 @@ from atom.observability.tracing import TraceMiddleware, set_request_id
 from atom.observability.tracing import initialize as initialize_tracing
 from atom.observability.tracing import shutdown as shutdown_tracing
 from atom.process_env import scoped_env
-from atom.sampling_params import RequiredChannel
+from atom.sampling_params import RequiredChannel, is_greedy
 from atom.structured_output import is_structured
 from atom.structured_output.validation import (
     configure_request,
@@ -675,7 +677,7 @@ def _coerce_n(requested_n: int | None, temperature: float | None) -> int:
     """Return an effective ``n`` for a request.
 
     * ``None``/``<1`` coerce to ``1`` (matches OpenAI default).
-    * ``n > 1`` combined with greedy sampling (``temperature <= 0``) is
+    * ``n > 1`` combined with greedy sampling (``is_greedy``) is
       collapsed to ``1`` because all siblings would produce identical
       outputs — other runtimes (vLLM, TGI) silently do the same, and it
       avoids wasting KV cache on duplicate decodes.
@@ -686,7 +688,7 @@ def _coerce_n(requested_n: int | None, temperature: float | None) -> int:
     except (TypeError, ValueError):
         n = 1
     n = max(n, 1)
-    if n > 1 and (temperature is None or temperature <= 0.0):
+    if n > 1 and (temperature is None or is_greedy(temperature)):
         logger.info(
             "n=%s requested with temperature=%s; collapsing to n=1 because "
             "greedy sampling would produce identical siblings.",
@@ -1070,6 +1072,7 @@ EARLY_HANDOFF_DONE_KEY = "atom_pd_prefill_done"
 EARLY_HANDOFF_VERSION = 1
 _early_handoff_endpoint_cache: list[dict[str, Any] | None] = []
 _early_answer_listener: list[EarlyAnswerListener] = []
+_early_answer_listener_lock = threading.Lock()
 # The token-queue item `_early_answers` posts when P schedules the request.
 _EARLY_SCHEDULED = "pd_early_scheduled"
 
@@ -1124,12 +1127,14 @@ def _early_answers() -> EarlyAnswerListener:
     """Where P's scheduler connectors say an early request was scheduled;
     bound on first use (an early request implies `_early_handoff_endpoint`)."""
     if not _early_answer_listener:
-        sub = _mooncake_connector(engine.config, "kv_producer")
-        _early_answer_listener.append(
-            EarlyAnswerListener(
-                early_answer_address(sub.get("handshake_port", DEFAULT_HANDSHAKE_PORT))
-            )
-        )
+        # The HTTP routes' loop and the gRPC server's thread both get here: bound once.
+        with _early_answer_listener_lock:
+            if not _early_answer_listener:
+                sub = _mooncake_connector(engine.config, "kv_producer")
+                port = sub.get("handshake_port", DEFAULT_HANDSHAKE_PORT)
+                _early_answer_listener.append(
+                    EarlyAnswerListener(early_answer_address(port))
+                )
     return _early_answer_listener[0]
 
 
@@ -4312,6 +4317,52 @@ async def get_cache_stats():
         ) from e
 
 
+_STATE_CHECKSUM_TAG = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _reply_rank_name(value) -> str | None:
+    """The runner's rank_name (``dp1_tp3`` under DP) from its summary."""
+    return value.get("rank_name") if isinstance(value, dict) else None
+
+
+@_engine_route("/debug/state_checksum", methods=["POST"])
+async def post_state_checksum(tag: str = "manual", timeout: float = 300.0):
+    """Checksum every rank's model and drafter state into ATOM_DIAG_DIR.
+
+    Off (404) unless ATOM_DIAG_DIR is set. Each runner writes
+    ``checksum_<tag>_<rank_name>.tsv`` between steps and answers its summary;
+    a deployment collective_rpc cannot reach every runner of (pipeline
+    stages, a P/D pair) answers 501 with the reason.
+    """
+    if not envs.ATOM_DIAG_DIR:
+        raise HTTPException(status_code=404, detail="ATOM_DIAG_DIR is not set")
+    if not _STATE_CHECKSUM_TAG.fullmatch(tag):
+        raise HTTPException(
+            status_code=422, detail="tag must match [A-Za-z0-9_-]{1,64}"
+        )
+    if engine is None:
+        raise HTTPException(status_code=503, detail="Engine is not initialized")
+    try:
+        results = await asyncio.to_thread(
+            engine.core_mgr.collective_rpc,
+            "state_checksum",
+            kwargs={"tag": tag},
+            timeout=timeout,
+        )
+    except NotImplementedError as e:
+        raise HTTPException(status_code=501, detail=str(e)) from e
+    return [
+        {
+            "rank_name": _reply_rank_name(r.value),
+            "tp_rank": r.tp_rank,
+            "ok": r.ok,
+            "value": r.value,
+            "error": r.error,
+        }
+        for r in results
+    ]
+
+
 @app.get("/debug/gc_census")
 async def get_gc_census(top: int = 30, types_per_owner: int = 2):
     """Break the collector's scan set down by type, for this process.
@@ -4366,8 +4417,7 @@ async def kv_transfer_info():
 
 
 def kv_transfer_info_body() -> dict:
-    """/kv_transfer_info's body, which gRPC's GetServerInfo carries without
-    `early_handoff` (`EARLY_HANDOFF`: not served over gRPC)."""
+    """/kv_transfer_info's body, which gRPC's GetServerInfo carries as well."""
     cfg = engine.config
     kv_cfg = cfg.kv_transfer_config or {}
     kv_role, handshake_port = _resolve_kv_transfer_role(kv_cfg)

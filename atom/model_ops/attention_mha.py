@@ -24,6 +24,7 @@ from atom.model_ops.base_attention import (
     reject_per_token_scales_on_unified,
     run_pa_decode,
     run_pa_fwd_asm,
+    window_left,
 )
 from atom.model_ops.minimax_m3.geometry import SPARSE_BLOCK_SIZE
 from atom.utils import envs
@@ -692,9 +693,8 @@ class PagedAttentionImpl(nn.Module):
         else:
             o = torch.empty_like(q)
 
-        sliding_window = (
-            (self.sliding_window - 1, 0) if self.sliding_window > 0 else (-1, -1)
-        )
+        left = window_left(self.sliding_window)
+        sliding_window = (left, 0) if left >= 0 else (-1, -1)
         unified_attention(
             q,
             k_cache,
@@ -994,9 +994,8 @@ class PagedAttentionImpl(nn.Module):
             )
             return o if o.dtype == output_dtype else o.to(output_dtype)
 
-        sliding_window = (
-            (self.sliding_window, 0, 0) if self.sliding_window > 0 else (-1, -1, 0)
-        )
+        left = window_left(self.sliding_window)
+        sliding_window = (left, 0, 0) if left >= 0 else (-1, -1, 0)
         o = aiter.flash_attn_varlen_func(
             q,
             k,
@@ -1038,9 +1037,8 @@ class PagedAttentionImpl(nn.Module):
         else:
             o = torch.empty_like(q)
 
-        sliding_window = (
-            (self.sliding_window - 1, 0) if self.sliding_window > 0 else (-1, -1)
-        )
+        left = window_left(self.sliding_window)
+        sliding_window = (left, 0) if left >= 0 else (-1, -1)
 
         # `block_tables` is always populated by TritonMHAMetadataBuilder.
         # For pure prefill (no cached tokens) it is, by default, the fake table
@@ -1079,6 +1077,11 @@ class PagedAttentionImpl(nn.Module):
         # at 0 -- hence is_prefill False, which is the branch this method is
         # reached from. Every is_prefill batch sets the two counts equal.
         n_seqs = fwd_ctx.context.scheduled_bs
+        if n_seqs == 0:
+            # An idle DP rank's dummy step: no sequence to attend over. With
+            # zero sequences, aiter's gfx1250 split-rebalance reduce reads
+            # seq_lens[-1].
+            return o.zero_()
         unified_attention(
             q,
             k_for_attn,
