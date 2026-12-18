@@ -1618,8 +1618,9 @@ class SpeculativeConfig:
         do: the draft samples from it and the probability-ratio verify runs in
         full, only its accept decision following the configured rates
         (`chain_speculative_sampling_from_renorm`'s ``synthetic_rates``). A
-        flavor that cannot arm the sampled draft (`DSparkLossless.arm`) then
-        verifies sampled requests by the exact-match forced kernel.
+        drafter that cannot arm the sampled draft refuses to start under
+        forced acceptance (`DSparkLossless.arm`; a P/D producer, which verifies
+        nothing, still starts): unset the flag to force the greedy pair.
         """
         if self.synthetic_acceptance_rates is None:
             return False

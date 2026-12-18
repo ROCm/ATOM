@@ -220,9 +220,12 @@ constant of the chain, which `warmup_ratio_verify` compiles at startup
 throughput point that replays a probabilistic-draft golden AL: its connector
 treats an ATOM DSpark run as a probabilistic draft only with the flag, and
 injects the golden AL through `--spec-decode-acceptance-length`. Where the flag
-is set but the flavor does not arm the sampled draft (`DSparkLossless.arm`
-warns why), requests keep their sampling and are verified by the exact-match
-forced kernel.
+is set but the drafter cannot arm the sampled draft (a draft without one, PP,
+PCP, a GPU or filter ops the kernels lack; `DSparkLossless.arm` says why), the
+engine refuses to start under forced acceptance rather than verify the sampled
+requests by exact match; unset `ATOM_SPEC_LOSSLESS_SAMPLING` to force
+acceptance on the greedy pair (requests admitted greedy). A P/D producer, which
+verifies nothing, starts as before.
 
 The accept/reject sample has to be bit-identical on every TP rank. `sampled_tokens`
 is broadcast from rank 0 while `num_bonus_tokens` stays local, so a per-rank

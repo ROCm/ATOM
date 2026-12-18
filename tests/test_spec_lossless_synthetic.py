@@ -80,12 +80,13 @@ def speculative_config(k, length=None, method="dspark"):
     )
 
 
-def arm(load, monkeypatch, spec, k):
-    """`DSparkLossless.arm` on a DSpark drafter of ``k`` draft tokens:
+def arm(load, monkeypatch, spec, k, pcp=1, producer=False):
+    """`DSparkLossless.arm` on a DSpark drafter of ``k`` draft tokens, under
+    PCP ``pcp``, a P/D producer (RapidServe prefill) where ``producer``:
     ``(module, armed state or None)``."""
     lossless = load("atom.spec_decode.dspark_lossless")
     # CPU stand-ins for the checks that ask the GPU build.
-    monkeypatch.setattr(lossless, "get_pcp_world_size", lambda: 1)
+    monkeypatch.setattr(lossless, "get_pcp_world_size", lambda: pcp)
     monkeypatch.setattr(lossless, "sampled_weights_unsupported", lambda w1, w2: None)
     monkeypatch.setattr(lossless, "AITER_TOPK_TOPP_AVAILABLE", True)
     monkeypatch.setattr(lossless, "get_gfx_runtime", lambda: "gfx950")
@@ -96,7 +97,7 @@ def arm(load, monkeypatch, spec, k):
             tensor_parallel_size=1,
             pipeline_parallel_size=1,
             kv_transfer_config={},
-            enable_rapidserve=False,
+            enable_rapidserve=producer,
             disagg_is_decode=False,
             enable_mixed_prefill_decode=False,
         ),
@@ -170,6 +171,37 @@ def test_a_draft_that_cannot_sample_refuses_forced_acceptance(
     else:
         _, armed = arm(load, monkeypatch, spec, k)
         assert armed is None
+
+
+@pytest.mark.parametrize("forced", [False, True], ids=["real-AL", "forced-AL"])
+def test_a_configuration_that_cannot_arm_refuses_forced_acceptance(
+    load, monkeypatch, forced
+):
+    """A sampled draft under a configuration it cannot arm in (PCP > 1):
+    the greedy-pair fallback with a real AL, a startup refusal under forced
+    acceptance."""
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
+    k = 3
+    spec = speculative_config(k, GOLDEN_AL[k] if forced else None)
+    if forced:
+        with pytest.raises(ValueError, match="needs the sampled draft"):
+            arm(load, monkeypatch, spec, k, pcp=2)
+    else:
+        _, armed = arm(load, monkeypatch, spec, k, pcp=2)
+        assert armed is None
+
+
+@pytest.mark.parametrize("forced", [False, True], ids=["real-AL", "forced-AL"])
+def test_a_producer_keeps_the_greedy_pair_under_forced_acceptance(
+    load, monkeypatch, forced
+):
+    """A P/D producer drafts for handoff and verifies nothing: it starts on
+    the greedy pair with or without forced acceptance."""
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
+    k = 3
+    spec = speculative_config(k, GOLDEN_AL[k] if forced else None)
+    _, armed = arm(load, monkeypatch, spec, k, producer=True)
+    assert armed is None
 
 
 # ---- request admission ----------------------------------------------------------

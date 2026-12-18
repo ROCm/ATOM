@@ -95,9 +95,7 @@ def lossless_unsupported_reason(drafter) -> str | None:
     if unsupported is not None:
         # Checked once here so the sampled op never has to fail mid-serve.
         return f"cannot run the fused sampled draft ({unsupported})."
-    if kv_config_has_producer(config.kv_transfer_config) or (
-        config.enable_rapidserve and not config.disagg_is_decode
-    ):
+    if _verifies_nothing(config):
         # A P/D producer drafts only for handoff and never verifies; the
         # consumer has no q for a handed-off request.
         return (
@@ -124,6 +122,13 @@ def lossless_unsupported_reason(drafter) -> str | None:
     return None
 
 
+def _verifies_nothing(config) -> bool:
+    """A P/D producer (prefill) engine, which drafts only for handoff."""
+    return kv_config_has_producer(config.kv_transfer_config) or (
+        config.enable_rapidserve and not config.disagg_is_decode
+    )
+
+
 def _refuse_greedy_fallback_under_forced_acceptance(drafter, reason: str) -> None:
     """Under forced acceptance the engine admits requests with their own
     sampling only because the flag promises the sampled draft
@@ -131,6 +136,9 @@ def _refuse_greedy_fallback_under_forced_acceptance(drafter, reason: str) -> Non
     to the greedy pair would verify those sampled requests by exact match,
     a step neither forced run measures. Refuse instead of falling back."""
     if drafter.speculative_config.synthetic_acceptance_rates is None:
+        return
+    if _verifies_nothing(drafter.config):
+        # A P/D producer drafts for handoff only: no verify to misjudge.
         return
     raise ValueError(
         "ATOM_SPEC_LOSSLESS_SAMPLING with --spec-decode-acceptance-length "
