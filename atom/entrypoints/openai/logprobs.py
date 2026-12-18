@@ -172,9 +172,9 @@ class _LogprobStore:
 
 def special_token_ids(tokenizer) -> frozenset[int]:
     """The ids decoding with `skip_special_tokens` leaves out of the text."""
-    return frozenset(getattr(tokenizer, "all_special_ids", ())) | {
+    return frozenset(tokenizer.all_special_ids) | {
         token_id
-        for token_id, token in getattr(tokenizer, "added_tokens_decoder", {}).items()
+        for token_id, token in tokenizer.added_tokens_decoder.items()
         if token.special
     }
 

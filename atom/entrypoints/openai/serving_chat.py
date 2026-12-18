@@ -88,7 +88,7 @@ def normalize_chat_tools(tools: Any) -> Any:
     return normalized
 
 
-def _tool_parser_for_request(parser_cls, tools):
+def tool_parser_for_request(parser_cls, tools):
     """Return the parser this request actually needs.
 
     A no-tools request cannot produce a dispatchable tool call. Disable parsers
@@ -533,7 +533,7 @@ async def stream_chat_response(
     reasoning_filter = reasoning.stream()
     tool_parser = ToolCallStreamParser(
         tools=tools,
-        parser_cls=_tool_parser_for_request(tool_parser_cls, tools),
+        parser_cls=tool_parser_for_request(tool_parser_cls, tools),
         suppress_calls=forbids_tool_calls(tool_choice),
     )
     has_tool_calls = False
@@ -692,7 +692,7 @@ def _build_chat_choice(
     content, tool_calls = parse_tool_calls(
         content_with_tools,
         tools,
-        parser_cls=_tool_parser_for_request(tool_parser_cls, tools),
+        parser_cls=tool_parser_for_request(tool_parser_cls, tools),
         suppress_calls=forbids_tool_calls(tool_choice),
     )
 
@@ -895,7 +895,7 @@ async def stream_chat_response_fanout(
     tool_parsers = [
         ToolCallStreamParser(
             tools=tools,
-            parser_cls=_tool_parser_for_request(tool_parser_cls, tools),
+            parser_cls=tool_parser_for_request(tool_parser_cls, tools),
             suppress_calls=forbids_tool_calls(tool_choice),
         )
         for _ in range(n)
