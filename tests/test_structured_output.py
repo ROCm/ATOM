@@ -48,7 +48,7 @@ def test_valid_output_uses_only_acknowledged_deltas(controller):
             initial=i == 0,
         )
         logits = torch.zeros(1, 128)
-        p = controller.apply(logits, b, None)
+        p = controller.apply(logits.unsqueeze(1), b, None)
         assert torch.isfinite(logits[0, token])
         state = controller.states[11]
         identity = identity or state.matcher
@@ -61,12 +61,12 @@ def test_valid_output_uses_only_acknowledged_deltas(controller):
 
 def test_unrelated_batch_preserves_matcher_and_pending_tokens(controller):
     b = batch(controller)
-    p = controller.apply(torch.zeros(1, 128), b, None)
+    p = controller.apply(torch.zeros(1, 1, 128), b, None)
     controller.commit(torch.tensor([[ord("{")]]), b, p)
     state = controller.states[11]
     assert controller.apply(object(), NS(structured_requests={}), object()) == {}
     logits = torch.zeros(1, 128)
-    controller.apply(logits, batch(controller, initial=False), None)
+    controller.apply(logits.unsqueeze(1), batch(controller, initial=False), None)
     assert controller.states[11] is state
     assert torch.isfinite(logits[0, ord('"')])
 
@@ -82,11 +82,11 @@ def test_speculative_masks_roll_back_without_copying(controller, draft, monkeypa
         raising=False,
     )
     logits = torch.zeros(3, 128)
-    p = controller.apply(logits, b, md)
+    p = controller.apply(logits.unsqueeze(1), b, md)
     assert torch.isneginf(logits[0, ord("x")])
     controller.commit(torch.tensor([[ord("{"), -1, -1]]), b, p)
     logits = torch.zeros(1, 128)
-    controller.apply(logits, batch(controller, initial=False), None)
+    controller.apply(logits.unsqueeze(1), batch(controller, initial=False), None)
     assert torch.isfinite(logits[0, ord('"')])
     assert not controller.errors
 
@@ -94,7 +94,7 @@ def test_speculative_masks_roll_back_without_copying(controller, draft, monkeypa
 def test_reasoning_end_is_matched_as_text(controller):
     b = batch(controller, map(ord, "abc</t>"), marker="</t>")
     logits = torch.zeros(1, 128)
-    controller.apply(logits, b, None)
+    controller.apply(logits.unsqueeze(1), b, None)
     assert torch.isneginf(logits[0, ord("x")])
     assert torch.isfinite(logits[0, ord("{")])
     assert not controller.errors
@@ -119,7 +119,7 @@ def special_marker_controller(monkeypatch):
 def _next_token_mask(controller, history, request_id):
     logits = torch.zeros(1, 128)
     b = batch(controller, history, marker="</t>", request_id=request_id)
-    controller.apply(logits, b, None)
+    controller.apply(logits.unsqueeze(1), b, None)
     assert not controller.errors
     return logits[0]
 
@@ -152,14 +152,16 @@ def test_reasoning_end_inside_speculative_branch_rolls_back(controller):
     b = batch(controller, map(ord, "abc</t"), marker="</t>")
     md = prepare_reference(controller, b, list(map(ord, ">{")))
     logits = torch.zeros(3, 128)
-    p = controller.apply(logits, b, md)
+    p = controller.apply(logits.unsqueeze(1), b, md)
     assert torch.isfinite(logits[0, ord("x")])
     assert torch.isneginf(logits[1, ord("x")])
     assert torch.isfinite(logits[2, ord('"')])
     controller.commit(torch.tensor([[ord("x"), -1, -1]]), b, p)
     logits = torch.zeros(1, 128)
     controller.apply(
-        logits, batch(controller, start=6, initial=False, marker="</t>"), None
+        logits.unsqueeze(1),
+        batch(controller, start=6, initial=False, marker="</t>"),
+        None,
     )
     assert torch.isfinite(logits[0, ord("x")])
     assert torch.isneginf(logits[0, 127])
@@ -172,14 +174,16 @@ def test_special_token_reasoning_end_inside_speculative_branch_rolls_back(
     b = batch(controller, map(ord, "abc"), marker="</t>")
     md = prepare_reference(controller, b, [126, ord("{")])
     logits = torch.zeros(3, 128)
-    p = controller.apply(logits, b, md)
+    p = controller.apply(logits.unsqueeze(1), b, md)
     assert torch.isfinite(logits[0, ord("x")])
     assert torch.isneginf(logits[1, ord("x")])
     assert torch.isfinite(logits[2, ord('"')])
     controller.commit(torch.tensor([[ord("x"), -1, -1]]), b, p)
     logits = torch.zeros(1, 128)
     controller.apply(
-        logits, batch(controller, start=3, initial=False, marker="</t>"), None
+        logits.unsqueeze(1),
+        batch(controller, start=3, initial=False, marker="</t>"),
+        None,
     )
     assert torch.isfinite(logits[0, ord("x")])
     assert torch.isneginf(logits[0, 127])
@@ -187,10 +191,12 @@ def test_special_token_reasoning_end_inside_speculative_branch_rolls_back(
 
 def test_replay_discards_only_unacknowledged_output(controller):
     b = batch(controller)
-    p = controller.apply(torch.zeros(1, 128), b, None)
+    p = controller.apply(torch.zeros(1, 1, 128), b, None)
     controller.commit(torch.tensor([[ord("{")]]), b, p)
     logits = torch.zeros(1, 128)
-    controller.apply(logits, batch(controller, initial=False, prefill=1), None)
+    controller.apply(
+        logits.unsqueeze(1), batch(controller, initial=False, prefill=1), None
+    )
     assert torch.isfinite(logits[0, ord("{")])
     assert not controller.states[11].pending
 
@@ -208,7 +214,7 @@ def test_bad_request_does_not_fail_neighbor(controller):
         total_seqs_num_prefill=0,
     )
     logits = torch.zeros(2, 128)
-    p = controller.apply(logits, b, None)
+    p = controller.apply(logits.unsqueeze(1), b, None)
     assert set(controller.errors) == {11}
     assert list(p) == [1]
     assert torch.isfinite(logits[0, 127])
@@ -221,9 +227,11 @@ def test_bad_request_does_not_fail_neighbor(controller):
 def test_partial_prefill_initializes_but_does_not_sample(controller):
     b = batch(controller, prefill=1)
     b.is_final_chunk = [False]
-    assert controller.apply(torch.zeros(1, 128), b, None) == {}
+    assert controller.apply(torch.zeros(1, 1, 128), b, None) == {}
     logits = torch.zeros(1, 128)
-    controller.apply(logits, batch(controller, initial=False, prefill=1), None)
+    controller.apply(
+        logits.unsqueeze(1), batch(controller, initial=False, prefill=1), None
+    )
     assert torch.isfinite(logits[0, ord("{")])
 
 
@@ -258,7 +266,7 @@ def test_mixed_decode_masks_and_commits_beside_prefill(
         )
     controller.prepare(mixed, metadata)
     logits = torch.zeros(2 + draft_count, 128)
-    prefixes = controller.apply(logits, mixed, metadata)
+    prefixes = controller.apply(logits.unsqueeze(1), mixed, metadata)
     assert set(prefixes) == ({0, 1} if final_prefill else {1})
     assert torch.isneginf(logits[1, ord("x")])
     assert torch.isfinite(logits[1, ord("{")])
@@ -272,7 +280,9 @@ def test_mixed_decode_masks_and_commits_beside_prefill(
     controller.commit(sampled, mixed, prefixes)
     assert not controller.errors
     next_logits = torch.zeros(1, 128)
-    controller.apply(next_logits, batch(controller, initial=False, request_id=11), None)
+    controller.apply(
+        next_logits.unsqueeze(1), batch(controller, initial=False, request_id=11), None
+    )
     allowed = ord("x") if draft_count else ord('"')
     assert torch.isfinite(next_logits[0, allowed])
     assert torch.isneginf(next_logits[0, ord("z")])
@@ -285,7 +295,7 @@ def test_runtime_uses_exact_preflight_key(controller, monkeypatch):
         "compile_json_schema",
         lambda *args: pytest.fail("compiled during forward"),
     )
-    controller.apply(torch.zeros(1, 128), b, None)
+    controller.apply(torch.zeros(1, 1, 128), b, None)
     assert not controller.errors
 
 
@@ -468,7 +478,7 @@ def test_visible_added_tokens_agree_between_masks_and_commits(tokenizer, specula
             controller.draft_plan = {0: (list(range(len(selected))), 0, len(drafts))}
             controller.draft_copy = NS(wait=lambda drafts=drafts: torch.tensor(drafts))
         logits = torch.zeros(len(selected), len(tokenizer))
-        prefixes = controller.apply(logits, batch, metadata)
+        prefixes = controller.apply(logits.unsqueeze(1), batch, metadata)
         for row, token in enumerate(selected):
             assert torch.isfinite(logits[row, token])
         controller.commit(torch.tensor([selected]), batch, prefixes)
@@ -507,7 +517,7 @@ def test_reasoning_closer_accepts_different_tokenizations(tokenizer, split_marke
         total_seqs_num_prefill=0,
     )
     logits = torch.zeros(1, len(tokenizer))
-    controller.apply(logits, b, None)
+    controller.apply(logits.unsqueeze(1), b, None)
     assert not controller.errors
     assert torch.isfinite(logits[0, tokenizer.eos_token_id])
 
@@ -533,7 +543,7 @@ def test_admitted_matcher_survives_compilation_cache_eviction(controller):
         total_seqs_num_prefill=0,
     )
     logits = torch.zeros(1, 128)
-    assert controller.apply(logits, b, None)
+    assert controller.apply(logits.unsqueeze(1), b, None)
     assert controller.states[11] is state
     assert torch.isfinite(logits[0, ord("{")])
     controller.release([11])
