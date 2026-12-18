@@ -62,6 +62,7 @@ from atom.kv_transfer.disaggregation import (
 )
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
+from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
@@ -164,6 +165,7 @@ from atom.utils import (
     get_hf_text_config,
     init_exit_handler,
     resolve_obj_by_qualname,
+    torch_reserved_cap,
     worker_process_name,
 )
 from atom.utils.distributed.utils import kv_blocks_differ_across_ranks
@@ -1083,11 +1085,14 @@ class ModelRunner:
         # Every DP rank's running tokens, settled in place each step
         # (`ForwardMode.decide`).
         self.running_tokens_per_dp_rank = np.zeros(
-            self.config.parallel_config.data_parallel_size, dtype=np.int32
+            forward_dp_size(self.config), dtype=np.int32
         )
         # Decode request buckets `capture_cudagraph` records; None until it
         # has (and whenever it never does).
         self.req_graph: ReqGraph | None = None
+        # The activation peak `get_num_blocks` profiled, for the torch cap;
+        # 0: none profiled (a RapidServe decode runner returns before it).
+        self.profiled_activation_bytes = 0
         # Whether it recorded every bucket that splits (`decode_bucket_splits`)
         # as a TBO graph, so a decode the DP group splits replays
         # (`ForwardMode.decide`).
@@ -1240,6 +1245,13 @@ class ModelRunner:
             self.attn_metadata_builder.build_mixed_prefill_banks()
         self.forward_done_event = torch.cuda.Event()
         initialize_eplb_runtime(self)
+        if config.enable_dwdp:
+            from atom.model_ops.fused_moe.dwdp import init_dwdp_runtime
+
+            # Once the target and drafter are built (it binds the target's MoE
+            # layers, refuses a drafter's); before warmup's memory profile, so
+            # the KV budget counts the staging.
+            init_dwdp_runtime(self)
         # Weights as loaded and processed, before warmup or cudagraph capture
         # run any kernel: the reference every later point is compared with.
         # Written by every rank itself, so pipeline stages are covered too.
@@ -1704,11 +1716,15 @@ class ModelRunner:
         """
         return bool(TokenGraph.captured_sizes("prefill"))
 
+    def _warmup_dp_size(self) -> int:
+        """Engines that step together; a DWDP engine profiles alone."""
+        return get_dp_group().world_size if dp_lockstep(self.config) else 1
+
     def warmup_max_tokens(self) -> int:
         """Tokens one warmup forward carries: the activation peak KV sizing allows."""
         max_tokens = self.config.max_num_batched_tokens
         if not self.config.enable_dp_attention:
-            max_tokens //= get_dp_group().world_size
+            max_tokens //= self._warmup_dp_size()
         pcp_size = self.config.prefill_context_parallel_size
         if pcp_size > 1:
             max_tokens = max(1, max_tokens // pcp_size)
@@ -1719,7 +1735,7 @@ class ModelRunner:
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
         max_model_len = self.config.max_model_len
-        dp_size = get_dp_group().world_size
+        dp_size = self._warmup_dp_size()
         warmup_max_tokens = self.warmup_max_tokens()
 
         num_seqs = min(warmup_max_tokens // max_model_len, self.config.max_num_seqs)
@@ -2526,6 +2542,9 @@ class ModelRunner:
                 mixed_non_torch,
                 (total - free) - torch.cuda.memory_reserved(),
             )
+        # The activation high-water alone: what a torch cap must leave room for
+        # (`torch_reserved_cap`, ATOM_TORCH_CAP_HEADROOM_GIB).
+        self.profiled_activation_bytes = max(peak_torch - current, 0)
         # A weight cache daemon's weights count here, as a disk load's would;
         # what it holds beside them is left out (the headroom holds it).
         non_torch = max(non_torch - daemon_load_extra(), 0)
@@ -3443,7 +3462,7 @@ class ModelRunner:
         # because DSpark under DP needs the reduced query length BEFORE
         # prepare_input_ids sizes the buffer, and because one call site is the
         # only way the step is guaranteed a single cross-DP collective.
-        dp_size = self.config.parallel_config.data_parallel_size
+        dp_size = forward_dp_size(self.config)
         forward_mode = ForwardMode.decide(
             batch=batch,
             dp_size=dp_size,
@@ -5084,6 +5103,12 @@ class ModelRunner:
         # all-to-all. No-op unless the flag is on.
         from atom.distributed.indexer_cp import warmup_exchange
 
+        # A recapture (rollout wake) must not run under the previous cap:
+        # inside a capture the allocator cannot free its cache and retry.
+        torch_reserved_cap.lift()
+        # Set by this capture's priming; a capture failing before it must not
+        # leave the last one's for the cap (a failed recapture sets it).
+        self.primed_cache_bytes = 0
         full_q_len = self.drafter.mtp_k + 1 if hasattr(self, "drafter") else 1
         warmup_exchange(self.device, self.config.max_num_seqs * full_q_len)
         sp_mega_moe = getattr(self, "sp_mega_moe", None)
@@ -5470,8 +5495,25 @@ class ModelRunner:
                 f"{(usage_ratio - self.config.gpu_memory_utilization):.1%}. "
                 f"Consider reducing gpu_memory_utilization."
             )
+        # Capture retains the primed cache; what it did not keep live stays
+        # free for the activation peak the cap must leave room for.
+        primed_cache = (
+            max(self.primed_cache_bytes - _alloc_bytes, 0) if cache_primed else 0
+        )
+        self._cap_torch_allocator(primed_cache)
 
         return time.time() - start_time, self.capture_sizes, _pool_bytes
+
+    def _cap_torch_allocator(self, primed_cache: int = 0) -> float | None:
+        """`ATOM_TORCH_CAP_HEADROOM_GIB` once the graphs are captured: the cap
+        must leave torch room for the activation peak `get_num_blocks`
+        profiled (none profiled: 0, no cap), less the primed eager cache torch
+        already holds for it."""
+        return torch_reserved_cap.apply(
+            envs.ATOM_TORCH_CAP_HEADROOM_GIB,
+            room=self.profiled_activation_bytes,
+            cached=primed_cache,
+        )
 
     def warmup_kv_cache(self) -> bool:
         """Prime allocator cache after KV binding; False is a completed no-op.
