@@ -459,3 +459,15 @@ def test_a_session_follows_a_prefix_only_for_what_its_state_resumes(
     else:
         assert rank == 1 - owner
         assert _counters(mgr) == {**NOTHING, "refused_threshold": 1}
+
+
+@pytest.mark.parametrize("owner_tokens,names_switch", [(0, False), (16384, True)])
+def test_the_checkpointing_off_warning_names_the_prefix_owner_switch_only_when_set(
+    monkeypatch, caplog, owner_tokens, names_switch
+):
+    mgr = _mgr(monkeypatch, owner_tokens=owner_tokens)
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        mgr._record_ready_payload({"prefix_resume": _resume(0)})
+    (message,) = [record.getMessage() for record in caplog.records]
+    assert message.startswith("Session affinity credits no session history")
+    assert (SWITCH in message) is names_switch

@@ -1686,8 +1686,8 @@ def test_a_manager_without_a_prefix_router_records_the_prefix_resume():
     assert mgr._prefix_router is None
     for _rank in range(2):
         mgr._record_ready_payload({"prefix_resume": _resume(0)})
-    assert mgr._prefix_resume == _resume(0)
-    assert mgr._resume_profile.resumable_local(8192) == 0
+    assert mgr._prefix_credit.resume == _resume(0)
+    assert mgr._resumable_local(8192) == 0
 
 
 def test_share_cache_keeps_the_owner_edge_its_local_credit_was_resumed_at():

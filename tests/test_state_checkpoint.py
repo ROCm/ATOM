@@ -5787,6 +5787,22 @@ class TestRouterCreditContract:
 
     def _bm(self, runtime, *, margin=0, interval=-1, grid=None, pool=None):
         self._monkeypatch.setenv("ATOM_STATE_CHECKPOINT_END_MARGIN", str(margin))
+        tier = {}
+        if grid == "joint":
+            # A Store state tier hosted through the config (Kimi-K3's layout):
+            # anchors floored to its chunk for the joint load.
+            tier = {
+                "hf_config": SimpleNamespace(
+                    model_type="kimi_linear", num_hidden_layers=4
+                ),
+                "kv_transfer_config": {
+                    "kv_connector": "mooncake_store",
+                    "kv_role": "offload",
+                    "kv_connector_extra_config": {
+                        "mooncake_store.chunk_tokens": self.CHUNK
+                    },
+                },
+            }
         bm = make_block_manager(
             ckpt_config(
                 kv_cache_block_size=self.BLOCK,
@@ -5796,12 +5812,12 @@ class TestRouterCreditContract:
                 pool_entries={"state": 8} if pool is None else pool,
                 state_checkpoint_interval_tokens=interval,
                 state_checkpoint_demand=False,
+                **tier,
             ),
             state_runtime=runtime,
         )
         if grid == "joint":
-            # As in `_grid_bm`: anchors floored to a state tier's chunk.
-            bm._joint_chunk_tokens = self.CHUNK
+            assert bm.state_offload is not None
         elif grid == "tier":
             # As an LMCache MP native-state scheduler sets it when it binds
             # (`ATOM_SCHED_ANCHOR_TIER_CHUNK`).

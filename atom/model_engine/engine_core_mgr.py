@@ -50,6 +50,7 @@ from atom.model_engine.dp_routing.policies import (
     SessionPolicy,
     ShareCachePolicy,
 )
+from atom.model_engine.dp_routing.prefix_credit import PrefixCredit
 from atom.model_engine.dp_routing.prefix_owner import session_policy
 from atom.model_engine.dp_routing.prefix_spread import PrefixSpreadRouter
 from atom.model_engine.dp_routing.route import (
@@ -339,11 +340,9 @@ class CoreManager:
     _bp_depth = 0
     # No prefix router, and so no backlog ledger, unless __init__ builds one.
     _prefix_router = None
-    # The engines' `PrefixResume` (READY), once one has reported, and a
-    # tier-less profile narrowed by it: what bounds a cached prefix's credit
-    # outside the prefix router (`OffloadTierProfile.resumable_local`).
-    _prefix_resume = None
-    _resume_profile = OffloadTierProfile()
+    # What a cached prefix is credited by, narrowed by the engines' READY
+    # (`_narrow_prefix_credit`); immutable, replaced rather than changed.
+    _prefix_credit = PrefixCredit()
     # What `_get_dp_policy` builds its session policy with; chosen at startup
     # (`dp_routing/prefix_owner.py`).
     _session_policy = SessionPolicy
@@ -876,66 +875,28 @@ class CoreManager:
             self.max_pool_tokens = min(self.max_pool_tokens, reported)
 
     def _narrow_prefix_credit(self, resume: PrefixResume) -> None:
-        """Credit only the prefix a resume can restore the state at
-        (`OffloadTierProfile.with_prefix_resume`), whichever policy places:
-        the prefix router's tier, and `_resume_profile`, which session
-        affinity credits a session's history through. Every rank must report
-        the same: one profile serves them all."""
-        if self._prefix_resume is not None:
-            if resume != self._prefix_resume:
+        """Hand the engines' `PrefixResume` to DP routing
+        (`PrefixCredit.narrowed`), once: every rank must report the same."""
+        reported = self._prefix_credit.resume
+        if reported is not None:
+            if resume != reported:
                 raise ValueError(
                     "DP ranks disagree on what resuming a cached prefix needs "
-                    f"({self._prefix_resume} vs {resume}); DP routing needs "
-                    "one configuration on every rank"
+                    f"({reported} vs {resume}); DP routing needs one "
+                    "configuration on every rank"
                 )
             return
-        self._prefix_resume = resume
-        self._resume_profile = self._resume_profile.with_prefix_resume(resume)
-        router = self._prefix_router
-        if router is None:
-            if (
-                self._dp_session_affinity_enabled
-                and not self._resume_profile.credits_local
-            ):
-                logger.warning(
-                    "Session affinity credits no session history, and "
-                    "ATOM_DP_SESSION_PREFIX_OWNER_TOKENS moves no new session: "
-                    "the model's per-request state is resumed only from a "
-                    "checkpoint, and state checkpointing is off "
-                    "(--state-checkpoint-interval-tokens resolves to 0)"
-                )
-            return
-        before = router.tier
-        router.tier = tier = before.with_prefix_resume(resume)
-        if tier.rebuild_tail_tokens:
-            if before.credits_local and not tier.credits_local:
-                logger.warning(
-                    "Shared-prefix DP routing credits no prefix a rank holds "
-                    "itself: state checkpointing is off "
-                    "(--state-checkpoint-interval-tokens resolves to 0). A tier "
-                    "load is still credited up to where the state is rebuilt "
-                    "on the load"
-                )
-        elif before.credits_local and not tier.credits_local:
-            logger.warning(
-                "Shared-prefix DP routing credits no cached prefix: the "
-                "model's per-request state is resumed only from a checkpoint, "
-                "and state checkpointing is off "
-                "(--state-checkpoint-interval-tokens resolves to 0). Placement "
-                "still keeps a request on its prefix's rank, for no reuse: use "
-                "--dp-load-balance least_tokens, or turn checkpointing on"
-            )
-        elif before.restores_state and not tier.restores_state:
-            logger.warning(
-                "Shared-prefix DP routing credits no offload tier load: the "
-                "tier keeps state images on its chunk grid only, and no "
-                "checkpoint interval places one there"
-            )
+        self._prefix_credit = self._prefix_credit.narrowed(
+            resume,
+            self._prefix_router,
+            session_affinity=self._dp_session_affinity_enabled,
+            prefix_owner=self._session_policy is not SessionPolicy,
+        )
 
     def _resumable_local(self, tokens: int) -> int:
-        """The part of a session's `tokens` of history its rank can resume at.
-        Read per placement, so a policy built before READY sees its narrowing."""
-        return self._resume_profile.resumable_local(tokens)
+        """`PrefixCredit.resumable_local`, read per placement so a session
+        policy built before READY sees the narrowing."""
+        return self._prefix_credit.resumable_local(tokens)
 
     def _wait_for_all_ready_signals(self):
         """Wait for READY signals from all DP ranks in parallel (no timeout)."""
