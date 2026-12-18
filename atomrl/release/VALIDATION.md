@@ -158,28 +158,29 @@ below the catalog's band of 0.59–1.25; its `k3_kl` is inside its band.
 | 7, second run | FAIL, entropy 0.551 | 0.00154 | 0.00161 ±50% | −4.2% | 7.9 min |
 
 Example 7's entropy moves with the ATOM sources, which this change does not
-touch, and from run to run. On the same image with the same AtomRL and ATOM
-replaced through `--atom-src`, example 7 passed with the ATOM of the 261209b
-image (`05d76146e`, entropy 0.657) and with main's ATOM at `e8f2357d2`,
-`69cdc3e1`, `dc4ab7ae`, `cb2ebb33`, `b7065c48`, `ef1818e2` and `3381c7e0`, and
-failed only with main's ATOM at `9b009e92` (0.567), besides the image's own ATOM
-above. On image `746db4f70e99`, whose ATOM is `05d76146e`, it passed twice
-(0.693 and 0.682). Revisions near the band's floor were run again on
-2026-12-18, interleaved:
+touch, and from run to run. Its band in the catalog is 0.92 ±36% (0.589 to
+1.251). On the same image with the same AtomRL and ATOM replaced through
+`--atom-src`, example 7 passed in every run with the ATOM of the 261209b image
+(`05d76146e`, 0.657) and with main's ATOM at `e8f2357d2`, `69cdc3e1`,
+`dc4ab7ae`, `cb2ebb33`, `b7065c48`, `ef1818e2` and `3381c7e0`. It failed in
+its one run with main's ATOM at `9b009e92` (0.567), as in both runs with the
+image's own ATOM above (0.569 and 0.551). On image `746db4f70e99`, whose ATOM
+is `05d76146e`, it passed twice (0.693 and 0.682). Revisions near the band's
+floor were run again on 2026-12-18, interleaved:
 
-| ATOM | Step-1 entropy, every run | Verdict |
-|---|---|---|
-| `cb2ebb33` | 0.679, 0.664, 0.835, 0.647 | PASS |
-| `b7065c48` | 0.636, 0.833 | PASS |
-| `ef1818e2` | 0.618, 0.614, 0.634, 0.682, 0.648 | PASS |
-| `3381c7e0` | 0.595, 0.670, 0.683, 0.600 | PASS |
-| `9b009e92` | 0.567 | FAIL |
+| ATOM | Runs | Step-1 entropy | Verdict |
+|---|---|---|---|
+| `cb2ebb33` | 4 | 0.679, 0.664, 0.835, 0.647 | 4 PASS |
+| `b7065c48` | 2 | 0.636, 0.833 | 2 PASS |
+| `ef1818e2` (ROCm/ATOM#4457) | 5 | 0.618, 0.614, 0.634, 0.682, 0.648 | 5 PASS |
+| `3381c7e0` (ROCm/ATOM#4201) | 4 | 0.595, 0.670, 0.683, 0.600 | 4 PASS |
+| `9b009e92` | 1 | 0.567 | 1 FAIL |
 
 `e8f2357d2`, `69cdc3e1` and `dc4ab7ae` ran once each (0.753, 0.768 and 0.844).
-Every run at or before `3381c7e0` is inside the band, two of them within 0.011
-of its floor, so the drop below it comes after `3381c7e0`; between it and
-`9b009e92` main changed `atom/` in `10fb33f8d`, `ba306b728` and `9b009e926`,
-which were not run apart.
+The revisions with ROCm/ATOM#4457 and ROCm/ATOM#4201 pass in every run, two
+runs at `3381c7e0` within 0.011 of the floor, so the first revision that fails
+comes after `3381c7e0` and has not been found. Between `3381c7e0` and
+`9b009e92`, main changed `atom/` in `10fb33f8d`, `ba306b728` and `9b009e926`.
 `k3_kl` stayed inside its band in every run.
 
 On 2026-12-17, the Kimi K3 SDDD example's Dockerfile, which runs the release
