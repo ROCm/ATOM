@@ -951,7 +951,7 @@ def test_vllm_reclaims_released_colocated_gradients_before_create(
     trainer.config.policy.training_backend = backend
     trainer.config.policy.training.megatron_cfg.release_grads_between_updates = release
     trainer._actor_wg = SimpleNamespace(
-        execute_all_sync=lambda op: events.append(op) or [{}]
+        execute_all_sync=lambda op, **k: events.append(op) or [{}]
     )
     trainer._rollout_wg = object() if separate else None
 

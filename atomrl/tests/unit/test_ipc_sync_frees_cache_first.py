@@ -51,11 +51,13 @@ def test_actor_cache_is_freed_before_receivers_start(monkeypatch) -> None:
     t.config = SimpleNamespace(
         weight_sync=SimpleNamespace(backend="auto", resolve_fp8_quantize=lambda: False),
         policy=SimpleNamespace(
+            training_backend="fsdp2",
+            training=SimpleNamespace(megatron_cfg=SimpleNamespace()),
             generation=SimpleNamespace(
                 vllm_cfg=SimpleNamespace(
                     update_weights_bucket_megabytes=512, use_shm=False
                 )
-            )
+            ),
         ),
     )
     t._ray_rollout_mgr = SimpleNamespace(servers=[_Server(), _Server()], num_replicas=2)
@@ -75,33 +77,48 @@ def test_actor_cache_is_freed_before_receivers_start(monkeypatch) -> None:
 
 _EXPORT = ["export_state_dict_safetensors"]
 _RELOAD = ["wake:weights", "reload", "wake:kv_cache"]
+_FREE = "free_cached_memory"
+_ALL = "free_cached_memory+caches"
 _WAKE_CASES = [
-    ("ipc", False, ["free_cached_memory", "wake:weights", "recv"]),
-    ("rdma", False, ["free_cached_memory", "wake:weights", "recv"]),
-    ("rdma", True, ["wake:weights", "recv"]),
-    ("shared_folder", False, _EXPORT + ["free_cached_memory"] + _RELOAD),
-    ("shared_folder", True, _EXPORT + _RELOAD),
-    ("fallback", False, _EXPORT + ["free_cached_memory"] + _RELOAD),
-    ("fallback", True, _EXPORT + ["wake:weights", "reload_http", "wake:kv_cache"]),
-    ("to_atom", False, ["get_state_dict", "free_cached_memory", "set_weight_path"]),
-    ("to_atom", True, ["get_state_dict", "set_weight_path"]),
+    ("ipc", False, True, [_ALL, "wake:weights", "recv"]),
+    ("ipc", False, False, [_FREE, "wake:weights", "recv"]),
+    ("rdma", False, True, [_ALL, "wake:weights", "recv"]),
+    ("rdma", False, False, ["wake:weights", "recv"]),
+    ("rdma", True, True, ["wake:weights", "recv"]),
+    ("shared_folder", False, True, _EXPORT + [_ALL] + _RELOAD),
+    ("shared_folder", False, False, _EXPORT + _RELOAD),
+    ("shared_folder", True, True, _EXPORT + _RELOAD),
+    ("fallback", False, True, _EXPORT + [_ALL] + _RELOAD),
+    ("fallback", False, False, _EXPORT + _RELOAD),
+    (
+        "fallback",
+        True,
+        True,
+        _EXPORT + ["wake:weights", "reload_http", "wake:kv_cache"],
+    ),
+    ("to_atom", False, True, ["get_state_dict", _ALL, "set_weight_path"]),
+    ("to_atom", False, False, ["get_state_dict", "set_weight_path"]),
+    ("to_atom", True, True, ["get_state_dict", "set_weight_path"]),
 ]
 
 
 @pytest.mark.parametrize(
-    ("path", "separated", "expected"),
+    ("path", "separated", "release", "expected"),
     _WAKE_CASES,
-    ids=[f"{p}-{'separated' if s else 'colocated'}" for p, s, _ in _WAKE_CASES],
+    ids=[
+        f"{p}-{'separated' if s else 'colocated'}-{'release' if r else 'default'}"
+        for p, s, r, _ in _WAKE_CASES
+    ],
 )
 def test_every_sync_releases_actor_memory_once_before_a_colocated_rollout_wakes(
-    monkeypatch, tmp_path, path, separated, expected
+    monkeypatch, tmp_path, path, separated, release, expected
 ) -> None:
-    """Only the CUDA IPC branch used to run free_cached_memory, so the RDMA,
-    shared-folder and safetensors-fallback syncs and the ATOM engine's reload
-    woke a rollout on the actors' GPUs over their cache, rotary tables and FP8
-    weight copies. Each path now releases once, just before the rollout wakes
-    or takes the weights; a rollout on its own workers wakes into its own
-    memory, so nothing is released for it."""
+    """With release_grads_between_updates (megatron_native), each sync path
+    releases the actors' cache, rotary tables and FP8 weight copies once, just
+    before a rollout on their GPUs wakes or takes the weights; a rollout on its
+    own workers wakes into its own memory, so nothing is released for it.
+    Without the option only the CUDA IPC sync empties the allocator cache, as
+    before, and nothing drops the engines' runtime caches."""
     from atomrl.core.config import AtomRLConfig
 
     events: list[str] = []
@@ -141,7 +158,7 @@ def test_every_sync_releases_actor_memory_once_before_a_colocated_rollout_wakes(
         num_workers = 2
 
         def execute_all_sync(self, name, *a, **k):
-            events.append(name)
+            events.append(name + ("+caches" if k.get("release_runtime_caches") else ""))
             if name == "export_state_dict_safetensors":
                 return [{"num_params": 1, "total_bytes": 4, "weight_url": "http://a"}]
             if name == "get_state_dict":
@@ -156,6 +173,8 @@ def test_every_sync_releases_actor_memory_once_before_a_colocated_rollout_wakes(
             raise _Stop
 
     cfg = AtomRLConfig()
+    cfg.policy.training_backend = "megatron_native"
+    cfg.policy.training.megatron_cfg.release_grads_between_updates = release
     cfg.weight_sync.backend = path if path in ("rdma", "shared_folder") else "auto"
     cfg.weight_sync.shared_folder = str(tmp_path / "shared")
     monkeypatch.setenv("ATOMRL_WEIGHT_SYNC_DIR", str(tmp_path / "shm"))

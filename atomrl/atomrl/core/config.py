@@ -270,7 +270,9 @@ class MegatronConfig:
     # (controller.ray.ref_in_actor), swapped in for each reference forward.
     reference_weights_on_cpu: bool = False
     # megatron_native only. Release DDP gradients for colocated rollout,
-    # then restore and zero them before the next update.
+    # then restore and zero them before the next update. Before the rollout is
+    # set up and before each weight sync to it, also empty the actors' allocator
+    # cache and drop their rotary tables and FP8 weight copies.
     release_grads_between_updates: bool = False
     # megatron_native: skip an update whose gradient is not finite on some rank
     # (BF16 has no loss scaler, so Megatron would apply it), holding the LR schedule.

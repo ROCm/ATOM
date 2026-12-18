@@ -901,6 +901,11 @@ def test_actor_releases_engine_caches_before_allocator_cleanup(monkeypatch):
     for cls in (FSDP2Engine, MegatronEngine, MegatronBaseEngine):
         calls.clear()
         worker._engine = object.__new__(cls)
-        worker.free_cached_memory()
+        worker.free_cached_memory(release_runtime_caches=True)
         expected = [] if cls is FSDP2Engine else ["rope"]
         assert calls == [*expected, "gc", "empty"]
+        # Without release_grads_between_updates the trainer does not ask for
+        # the engine's caches, and they stay.
+        calls.clear()
+        worker.free_cached_memory()
+        assert calls == ["gc", "empty"]

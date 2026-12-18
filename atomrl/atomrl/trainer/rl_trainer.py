@@ -1071,13 +1071,10 @@ class RLTrainer:
             logger.info(
                 "vLLM replicas will be placed on rollout workers (separation mode)."
             )
-        elif (
-            self._megatron_native
-            and self.config.policy.training.megatron_cfg.release_grads_between_updates
-        ):
+        elif self._releases_memory_for_rollout:
             # DDP released its storage, but the actor allocator can still hold
             # those blocks when the colocated replica sizes its KV cache.
-            self._release_actor_cached_memory()
+            self._release_actor_cached_memory(release_runtime_caches=True)
         mgr = VLLMReplicaManager(
             colocation_wg,
             model_name,
@@ -1115,9 +1112,12 @@ class RLTrainer:
             weight_backend,
         )
 
-    def _release_actor_cached_memory(self) -> None:
+    def _release_actor_cached_memory(
+        self, release_runtime_caches: bool = False
+    ) -> None:
         """Drop the actors' cached-but-unused device memory before a colocated
-        rollout engine wakes.
+        rollout engine wakes; with ``release_runtime_caches``, also the engines'
+        rotary tables and FP8 weight copies (``free_cached_memory``).
 
         Both engines wake into what the driver reports free. ATOM subtracts
         everything occupied on the device (``non_torch``) from
@@ -1130,7 +1130,9 @@ class RLTrainer:
         """
         if self._actor_wg is None:
             return
-        stats = self._actor_wg.execute_all_sync("free_cached_memory")
+        stats = self._actor_wg.execute_all_sync(
+            "free_cached_memory", release_runtime_caches=release_runtime_caches
+        )
         freed_gb = sum(
             (s.get("reserved_before_bytes", 0.0) - s.get("reserved_after_bytes", 0.0))
             for s in stats
@@ -1141,14 +1143,27 @@ class RLTrainer:
             len(stats),
         )
 
+    @property
+    def _releases_memory_for_rollout(self) -> bool:
+        """``release_grads_between_updates`` (megatron_native) also hands a
+        colocated rollout the actors' allocator cache, rotary tables and FP8
+        weight copies, before it is set up and before every weight sync."""
+        meg = self.config.policy.training.megatron_cfg
+        return bool(self._megatron_native and meg.release_grads_between_updates)
+
     def _release_actor_memory_for_colocated_rollout(self) -> None:
-        """Release the actors' device memory before a weight sync wakes or
-        reloads a rollout on their GPUs. Each sync path calls this once, right
-        before that point, so the cache, rotary tables and FP8 weight copies do
-        not sit under a KV cache sized with the gradients released. A rollout on
-        its own workers wakes into its own memory, so nothing is released."""
-        if getattr(self, "_rollout_wg", None) is None:
-            self._release_actor_cached_memory()
+        """With ``release_grads_between_updates``, release the actors' device
+        memory before a weight sync wakes or reloads a rollout on their GPUs.
+        Each sync path calls this once, right before that point, so the cache,
+        rotary tables and FP8 weight copies do not sit under a KV cache sized
+        with the gradients released. A rollout on its own workers wakes into its
+        own memory, so nothing is released for it. Without the option the sync
+        paths release nothing here; the CUDA IPC sync still empties the
+        allocator cache itself (``_sync_weights_ipc``)."""
+        if getattr(self, "_rollout_wg", None) is None and (
+            self._releases_memory_for_rollout
+        ):
+            self._release_actor_cached_memory(release_runtime_caches=True)
 
     def _setup_ray_atom_rollout(
         self, model_name: str, vcfg: Any, atom_cfg: Any
@@ -1739,7 +1754,11 @@ class RLTrainer:
         # 0) return the actors' training-peak allocator cache first: the receivers
         # allocate their reload buffers as soon as they start, in their own
         # processes, and cannot reclaim it (204 of 206 GB on MI300X otherwise).
-        self._release_actor_memory_for_colocated_rollout()
+        # The engines' runtime caches go too with release_grads_between_updates.
+        self._actor_wg.execute_all_sync(
+            "free_cached_memory",
+            release_runtime_caches=self._releases_memory_for_rollout,
+        )
         # 1) wake weight memory before loading (only when sleep is in use).
         if sleeping:
             rollout_engine.wake(tags=["weights"])
