@@ -473,6 +473,7 @@ def test_a_failed_store_load_removes_nothing(incremental_env):
     scheduler._min_load_tokens = 0
     seq = Sequence(list(range(48)), BLOCK, sampling_params=SamplingParams())
     sid = str(seq.id)
+    client.objects.update(_keys(scheduler, seq, 0, 5))
     scheduler._answer_from_tier_hit(seq, sid, 40)
     assert manager.allocate(seq, manager.can_allocate(seq))
     scheduler.update_state_after_alloc(seq)
@@ -1213,9 +1214,15 @@ def test_a_slow_master_does_not_hold_the_dispatch_of_loads(incremental_env):
         scheduler._looked_up_at[sid] = 0.0
     client.delay = client.slow
     scheduler._incr_next_keepalive = float("inf")  # isolate the pre-load path
+    # The admission lease (`_incr_admit_lease`) of the first is slow: the
+    # others are not leased on this thread, they go with the pre-load batch.
+    admitted = time.monotonic()
     for seq in seqs:
         assert manager.allocate(seq, manager.can_allocate(seq))
         scheduler.update_state_after_alloc(seq)
+    assert time.monotonic() - admitted < 1.5
+    assert scheduler.incremental_stats["admit_leases"] == 1
+    assert scheduler.incremental_stats["admit_lease_deferred"] == 3
     asked_before = len(client.asked)
     started = time.monotonic()
     meta = scheduler.build_connector_meta()
@@ -1227,10 +1234,10 @@ def test_a_slow_master_does_not_hold_the_dispatch_of_loads(incremental_env):
         time.sleep(0.01)
     scheduler.build_connector_meta()
     assert len(client.asked) == asked_before + 1  # one batch for all four
-    assert client.asked[-1] == 4 * 5
+    assert client.asked[-1] == 3 * 5
     stats = scheduler.incremental_stats
     assert stats["loads_dispatched"] == 4
-    assert stats["preload_renew_rpcs"] == 1 and stats["preload_renew_keys"] == 20
+    assert stats["preload_renew_rpcs"] == 1 and stats["preload_renew_keys"] == 15
     assert scheduler._incr_window["preload_renew_n"] == 1
     assert scheduler._incr_window["preload_renew_ms_max"] >= 900
 
@@ -1419,3 +1426,78 @@ def test_coevict_is_forced_off_in_incremental_only(monkeypatch, mode):
     monkeypatch.setenv("ATOM_STORE_COEVICT_ORPHANS", "1")
     scheduler = MooncakeStoreOffloadScheduler(_config())
     assert scheduler._store_lookup._coevict is (mode == "full")
+
+
+# --- a far waiter's run is leased again before its load (v18jb -704) --------
+
+
+def _master_evicts_unleased(store, keys_):
+    """The master under pressure: every one of `keys_` without a live lease goes."""
+    with store.lock:
+        now = store.clock.now
+        for key in keys_:
+            if store.lease_until.get(key, 0.0) <= now:
+                store.objects.discard(key)
+
+
+def test_a_far_waiters_run_is_leased_before_dispatch_and_cut_at_a_loss(
+    fake_clock, monkeypatch
+):
+    """A waiter past the keepalive's near set holds no lease while it waits.
+    (a) The master evicts its tail meanwhile: the admission leases what is
+    left on the scheduler thread and the load reads that prefix (before: the
+    whole run, and the get failed OBJECT_NOT_FOUND). (b) What it leased
+    survives an eviction between the dispatch and the get."""
+    store = LeaseStore(fake_clock)
+    (p0, m0), _ = _pair(store, monkeypatch=monkeypatch)
+    p0._incr_near = 0
+    seq = _waiting_hit(p0, store, list(range(48)))
+    _run_until(fake_clock, 1030.0, p0)
+    assert p0.incremental_stats["keepalive_skipped_far"] > 0
+    _master_evicts_unleased(store, _keys(p0, seq, 3, 5))
+    assert manager_admits(m0, seq)
+    p0.update_state_after_alloc(seq)
+    _master_evicts_unleased(store, _keys(p0, seq, 0, 5))  # (b)
+    [load] = [r for r in p0.build_connector_meta().requests if r.load_spec]
+    spec = load.load_spec
+    first, last = spec.hbm_cached_tokens // CHUNK, spec.lmcache_cached_tokens // CHUNK
+    assert store.get(_keys(p0, seq, first, last)) == 0
+    assert (first, last) == (0, 3)
+    assert p0.incremental_stats["admit_leases"] == 1
+    assert p0.incremental_stats["run_shortened_at_dispatch"] == 1
+
+
+def test_a_young_hold_is_not_leased_again_at_admission(fake_clock, monkeypatch):
+    """A hold leased under `_RENEW_AGE_S` ago (a near waiter, a fresh lookup)
+    costs the admission no RPC."""
+    store = LeaseStore(fake_clock)
+    (p0, m0), _ = _pair(store, monkeypatch=monkeypatch)
+    seq = _waiting_hit(p0, store, list(range(48)))
+    calls = []
+    monkeypatch.setattr(
+        p0._store_lookup, "lease_run", lambda *a: calls.append(a) or None
+    )
+    assert manager_admits(m0, seq)
+    p0.update_state_after_alloc(seq)
+    assert calls == []
+
+
+def test_admission_leases_are_bounded_per_step(fake_clock, monkeypatch):
+    store = LeaseStore(fake_clock)
+    (p0, m0), _ = _pair(store, monkeypatch=monkeypatch)
+    p0._incr_near = 0
+    limit = incremental_mod._ADMIT_LEASES_PER_STEP
+    seqs = [
+        _waiting_hit(p0, store, list(range(i * 1000, i * 1000 + 48)))
+        for i in range(limit + 1)
+    ]
+    fake_clock.now += 30.0
+    for seq in seqs:
+        assert manager_admits(m0, seq)
+        p0.update_state_after_alloc(seq)
+    assert p0.incremental_stats["admit_leases"] == limit
+    assert p0.incremental_stats["admit_lease_deferred"] == 1
+
+
+def manager_admits(manager, seq) -> bool:
+    return bool(manager.allocate(seq, manager.can_allocate(seq)))

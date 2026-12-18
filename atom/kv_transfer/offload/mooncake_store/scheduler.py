@@ -845,6 +845,37 @@ class _StoreLookup(StoreLookupBase):
         answers = [a for a in self._exists_on(pools, keys) if a is not None]
         return sum(1 for codes in zip(*answers) if 1 in codes)
 
+    def lease_run(self, seq: Any, first: int, last: int) -> int | None:
+        """Lease every rank's chunks ``[first, last)`` of ``seq`` (and the
+        draft objects of those in the draft read window) now, on this thread,
+        and return the chunk at which the run every rank holds from ``first``
+        ends. None when no pool answered, or keys none answered end the run.
+        """
+        hashes = prompt_chunk_hashes(seq, self._chunk_tokens)
+        last = min(int(last), len(hashes) // DIGEST_BYTES)
+        first = int(first)
+        if first >= last:
+            return first
+        chunks = last - first
+        keys = self._rank_keys(hashes, first, last)
+        window = self._draft_range(seq, last)
+        draft = range(max(first, window.start), window.stop)
+        merged = self._ask(keys + self._draft_keys(hashes, draft))
+        if merged is None:
+            return None
+        world = self._world
+        draft_codes = merged[world * chunks :]
+        for index in range(first, last):
+            codes = [merged[rank * chunks + index - first] for rank in range(world)]
+            if index in draft:
+                codes += draft_codes[index - draft.start :: len(draft)]
+            code = self._code(codes)
+            if code == UNKNOWN:
+                return None
+            if code != PRESENT:
+                return index
+        return last
+
     # The two below serve only the asynchronous renewal (ATOM_STORE_ASYNC_RENEW).
     def renew_key_snapshot(self, seq: Any, start: int, end: int) -> tuple[str, ...]:
         """Snapshot keys on the scheduler thread before background renewal."""

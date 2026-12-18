@@ -131,6 +131,13 @@ _HOLD_MAX_S = 600.0
 _RENEW_AGE_S = 5.0
 # Waiters the keepalive covers when the config names no max_num_seqs.
 _NEAR_DEFAULT = 48
+# Admissions a step leases on the scheduler thread (`_incr_admit_lease`); the
+# rest renew off it with the step's pre-load batch. One such lease slower than
+# _ADMIT_LEASE_SLOW_S stops them for _ADMIT_LEASE_BACKOFF_S: a slow master
+# holds the scheduler once, not every step.
+_ADMIT_LEASES_PER_STEP = 4
+_ADMIT_LEASE_SLOW_S = 0.1
+_ADMIT_LEASE_BACKOFF_S = 10.0
 
 
 def _arrival(seq) -> int:
@@ -249,6 +256,8 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         # Loads a step dispatched whose keys are renewed off this thread.
         self._incr_preload: list = []
         self._incr_preload_done: deque = deque()
+        self._incr_admit_leases = 0
+        self._incr_admit_backoff_until = 0.0
         # Per stats interval: loads dispatched, renewal latencies.
         self._incr_window: Counter = Counter()
         self._incr_next_stats = time.monotonic() + _STATS_INTERVAL_S
@@ -282,6 +291,7 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
             self._incr_tick(time.monotonic())
         meta = super().build_connector_meta()
         self._incr_flush_preload()
+        self._incr_admit_leases = 0
         return meta
 
     def bind_block_manager(self, block_manager) -> None:
@@ -347,6 +357,8 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
             ):
                 spec.transfer_end_tokens = spec.lmcache_cached_tokens
             self._store_lookup.hold_hit(sid, seq, int(spec.lmcache_cached_tokens))
+        if spec is not None:
+            self._incr_admit_lease(seq, sid, spec, hbm)
         super().update_state_after_alloc(seq)
         if not self._is_tracked(sid, seq):
             return
@@ -373,6 +385,69 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         if reused and self._incr_removals:
             self._incr_remove(sid, seq, seq, reused)
             self._lower_save_floor(sid, seq, reused[0] * chunk)
+
+    def _incr_admit_lease(self, seq, sid: str, spec, hbm: int) -> None:
+        """Lease the run an admitted request will load, on this thread, when
+        its hold's keys were leased `_RENEW_AGE_S` ago or earlier, and cut the
+        load at the first chunk the Store no longer holds.
+
+        A waiter past the keepalive's `_incr_near` holds no lease, so the
+        master may evict its chunks before it is admitted; renewed only after
+        the dispatch (`_incr_flush_preload`), the load's all-or-nothing get
+        then fails and the whole prompt is prefilled. Leasing here, before the
+        dispatch, protects what is left, and the load reads that prefix. A
+        load with a state joint (hybrid) keeps its end: the image it loads
+        belongs to that end. At most `_ADMIT_LEASES_PER_STEP` a step, one RPC
+        per pool each, none while backing off from a slow one; the rest renew
+        off this thread as before.
+        """
+        chunk = int(self.chunk_size)
+        end = int(
+            spec.lmcache_cached_tokens
+            if spec.transfer_end_tokens is None
+            else spec.transfer_end_tokens
+        )
+        start = int(self._incr_floor.get(sid, hbm))
+        if end - start < chunk:
+            return
+        backend = self._store_lookup
+        now = time.monotonic()
+        for held_sid, held_seq, _hit, _at, leased_at in backend.held_snapshot():
+            if held_sid == sid and held_seq is seq:
+                if now - leased_at < _RENEW_AGE_S:
+                    return
+                break
+        if (
+            self._incr_admit_leases >= _ADMIT_LEASES_PER_STEP
+            or now < self._incr_admit_backoff_until
+        ):
+            self.incremental_stats["admit_lease_deferred"] += 1
+            return
+        self._incr_admit_leases += 1
+        started = time.perf_counter()
+        run = backend.lease_run(seq, start // chunk, end // chunk)
+        took = time.perf_counter() - started
+        self._incr_time("admit_lease", took * 1000)
+        if took > _ADMIT_LEASE_SLOW_S:
+            self._incr_admit_backoff_until = now + took + _ADMIT_LEASE_BACKOFF_S
+        self.incremental_stats["admit_leases"] += 1
+        if run is None:
+            return
+        backend.mark_leased([sid], now)
+        if run * chunk >= end:
+            return
+        joint = getattr(seq, "offload_joint", None)
+        if joint is not None and (
+            getattr(joint, "load_hash", -1) != -1
+            or getattr(joint, "boundary_tokens", 0)
+        ):
+            self.incremental_stats["admit_lease_lost_joint"] += 1
+            return
+        self.incremental_stats["run_shortened_at_dispatch"] += 1
+        spec.lmcache_cached_tokens = max(start, run * chunk)
+        if spec.transfer_end_tokens is not None:
+            spec.transfer_end_tokens = spec.lmcache_cached_tokens
+        backend.hold_hit(sid, seq, int(spec.lmcache_cached_tokens))
 
     def _answer_from_tier_hit(self, seq, sid: str, hit: int) -> tuple[int, bool]:
         if not self._incremental:
@@ -1226,7 +1301,7 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
                 f"{kind}=n:{window[kind + '_n']}"
                 f"/mean_ms:{window[kind + '_ms_sum'] / max(1, window[kind + '_n']):.1f}"
                 f"/max_ms:{window[kind + '_ms_max']:.1f}"
-                for kind in ("keepalive", "preload_renew")
+                for kind in ("keepalive", "preload_renew", "admit_lease")
             )
             logger.info(
                 "[OFFLOAD-INCREMENTAL] interval=%.0fs loads_dispatched=%d %s "
