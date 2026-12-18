@@ -718,9 +718,31 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
     assert set(q4_flag_off._modules.keys()) == before_mods
     assert set(q4_flag_off.state_dict().keys()) == before_keys
 
-    # (b) With extension loaded: replaces __dict__["_atom_lm"] (non-registering), syncs model & lm_head.
+    # (b) With extension loaded: in-place installer runs inside plugin_runtime_scope
+    # keeping _atom_lm as a non-registering alias and syncing model & lm_head;
+    # returning a different instance refuses loudly at startup (allow_replace=False).
     extensions._loaded["plugin_poc"] = "0.0.0"
     sglang_seen.clear()
+    new_head = nn.Linear(2, 2, bias=False)
+
+    def inplace_q4_installer(m, c, d, *, metadata_builder=None):
+        sglang_seen.append(plugin_prepare.is_sglang())
+        m.lm_head = new_head
+        return m
+
+    _register_fake_installer(monkeypatch, "FakeSglQ4InPlace", inplace_q4_installer)
+    q4_inplace_cfg = types.SimpleNamespace(
+        hf_config=types.SimpleNamespace(architectures=["FakeSglQ4InPlace"])
+    )
+    q4_orig = FakeAtomLM("orig_q4_2")
+    q4_owner = FakeQ4Wrapper(q4_orig, q4_inplace_cfg)
+    loaded = q4_mod.Qwen4ExpForConditionalGeneration.load_weights(q4_owner, [])
+    assert loaded == {"loaded.weight"}
+    assert "_atom_lm" not in q4_owner._modules
+    assert q4_owner._atom_lm is q4_orig
+    assert q4_owner.lm_head is new_head
+    assert sglang_seen == [True]
+
     new_q4_lm = FakeAtomLM("new_q4")
     _register_fake_installer(
         monkeypatch,
@@ -733,14 +755,9 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
     q4_cfg = types.SimpleNamespace(
         hf_config=types.SimpleNamespace(architectures=["FakeSglQ4Mod"])
     )
-    q4_owner = FakeQ4Wrapper(FakeAtomLM("orig_q4_2"), q4_cfg)
-    loaded = q4_mod.Qwen4ExpForConditionalGeneration.load_weights(q4_owner, [])
-    assert loaded == {"loaded.weight"}
-    assert "_atom_lm" not in q4_owner._modules
-    assert q4_owner._atom_lm is new_q4_lm
-    assert q4_owner.model is new_q4_lm.model
-    assert q4_owner.lm_head is new_q4_lm.lm_head
-    assert sglang_seen == [True]
+    q4_replace_owner = FakeQ4Wrapper(FakeAtomLM("orig_q4_3"), q4_cfg)
+    with pytest.raises(RuntimeError, match="cannot replace its model instance"):
+        q4_mod.Qwen4ExpForConditionalGeneration.load_weights(q4_replace_owner, [])
 
     # 3. KimiK25ForConditionalGeneration.load_weights: preserves non-registering alias on language_model.
     class FakeK25Lang(nn.Module):

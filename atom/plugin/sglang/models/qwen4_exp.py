@@ -393,20 +393,17 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
 
         orig_lm = self._atom_lm
         with plugin_runtime_scope(framework="sglang", atom_config=self.atom_config):
-            loaded, installed = load_and_install_model_in_plugin_mode(
+            loaded, _ = load_and_install_model_in_plugin_mode(
                 self,
                 self.atom_config,
                 install_target=orig_lm,
+                allow_replace=False,
                 prefix="",
                 weights_mapper=self.hf_to_sglang_mapper,
             )
-            if installed is not orig_lm:
-                # Preserve non-registering alias (see __init__) so state_dict()
-                # never gains duplicate parameter subtrees.
-                self.__dict__["_atom_lm"] = installed
-            if installed is not orig_lm or extensions.loaded_extensions():
-                self.model = installed.model
-                self.lm_head = installed.lm_head
+            if extensions.loaded_extensions():
+                self.model = orig_lm.model
+                self.lm_head = orig_lm.lm_head
         return loaded
 
     @torch.no_grad()

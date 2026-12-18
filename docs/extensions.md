@@ -57,9 +57,9 @@ model construction in every serving mode:
     `quant_method.process_weights_after_loading()`), so SGLang extension installers
     should not cache pre-shuffled quantized weight addresses during `load_weights()`.
     Wrappers whose `forward()` or projection publication binds fixed inner-module
-    names rather than a replaced top-level model instance (SGLang's Qwen3.5 VLM
-    adapter and RTP-LLM target wrappers) support in-place installers and refuse at
-    startup if an installer returns a different instance. An extension that swaps DeepSeek-V4.1's
+    names rather than a replaced top-level model instance (SGLang's Qwen3.5 and
+    Qwen4Exp VLM adapters and RTP-LLM target wrappers) support in-place installers
+    and refuse at startup if an installer returns a different instance. An extension that swaps DeepSeek-V4.1's
     `Attention` class in vLLM plugin mode is responsible for wrapping its custom
     `forward` with vLLM's breakable-CUDA-graph eager break when active.
 
