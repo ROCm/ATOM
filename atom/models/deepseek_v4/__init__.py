@@ -4372,18 +4372,20 @@ class DeepseekV4ForCausalLM(nn.Module):
                     h = h[:n_global]
         return h
 
-    def compute_logits(
-        self,
-        hidden_states: torch.Tensor,  # [num_tokens, hc, dim]  pre-hc_head residual
-    ) -> torch.Tensor:  # [bs, vocab]
-        # Reduce the final unshuffled residual, normalize, then project logits.
-        x = self.model.head.hc_head(
+    def export_last_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Reduce the mHC streams to the per-token vector before final RMSNorm."""
+        return self.model.head.hc_head(
             hidden_states,
             self.model.hc_head_fn,
             self.model.hc_head_scale,
             self.model.hc_head_base,
         )
-        x = self.model.norm(x)
+
+    def compute_logits(
+        self,
+        hidden_states: torch.Tensor,  # [num_tokens, hc, dim]  pre-hc_head residual
+    ) -> torch.Tensor:  # [bs, vocab]
+        x = self.model.norm(self.export_last_hidden_states(hidden_states))
         return self.model.head.get_logits(x)
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:

@@ -50,6 +50,7 @@ def _runner(rollout, model=None, rank=0):
     runner.model = torch.nn.Module() if model is None else model
     runner.device = torch.device("cpu")
     runner.gpu_forward_metrics = None
+    runner.config = types.SimpleNamespace(prefill_context_parallel_size=1)
     return runner
 
 
@@ -102,7 +103,7 @@ def test_configure_hidden_states_keeps_the_store_it_was_named(rollout, monkeypat
 def hook_runner(request, load, rollout):
     if request.param == "kimi-k3":
         runner = _runner(rollout, _k3_model(load))
-        runner.config = types.SimpleNamespace(enable_mixed_prefill_decode=False)
+        runner.config.enable_mixed_prefill_decode = False
         return runner
     model_type = load("atom.models.deepseek_v4").DeepseekV4ForCausalLM
     model = object.__new__(model_type)
@@ -110,7 +111,7 @@ def hook_runner(request, load, rollout):
     model.model = torch.nn.Module()
     model.model.layers = torch.nn.ModuleList([torch.nn.Identity()])
     runner = _runner(rollout, model)
-    runner.config = types.SimpleNamespace(enable_mixed_prefill_decode=True)
+    runner.config.enable_mixed_prefill_decode = True
     return runner
 
 
@@ -160,6 +161,16 @@ def _batch():
     )
 
 
+def test_hook_export_rejects_pcp_before_installing_hooks(hook_runner):
+    runner = hook_runner
+    runner.config.prefill_context_parallel_size = 2
+    with pytest.raises(ValueError, match="prefill_context_parallel_size=1"):
+        runner.configure_hidden_states([0], {"store_qualname": "builtins.dict"})
+    assert not runner._extract_mode
+    assert not hasattr(runner, "_mooncake_store")
+    assert not runner.model.model.layers[0]._forward_hooks
+
+
 @pytest.fixture
 def export(rollout, monkeypatch):
     """Run the real hooks and the write path on the CPU.
@@ -205,6 +216,110 @@ def _layer_stack(layer_type, num_layers):
     model = torch.nn.Module()
     model.layers = torch.nn.ModuleList(layer_type(i) for i in range(num_layers))
     return model
+
+
+def test_hook_export_bypasses_warm_bytecode_only_for_extraction(load, export):
+    decorators = load("atom.utils.decorators")
+
+    @decorators.support_torch_compile(dynamic_arg_dims={"rows": 0})
+    class Backbone(torch.nn.Module):
+        def forward(self, rows):
+            return self.layers[0](rows)
+
+    # Drive the real level 3 dispatch with the code of an already-inlined layer.
+    def warm_forward(self, rows):
+        return rows.relu()
+
+    backbone = object.__new__(Backbone)
+    torch.nn.Module.__init__(backbone)
+    backbone.layers = torch.nn.ModuleList([torch.nn.ReLU()])
+    backbone.do_not_compile = False
+    backbone.use_custom_dispatcher = True
+    backbone.original_code_object = Backbone.forward.__code__
+    backbone.compiled_codes = [warm_forward.__code__]
+
+    class Model(torch.nn.Module):
+        def forward(self, input_ids, positions):
+            return self.model(input_ids[:, None].float())
+
+    model = Model()
+    model.model = backbone
+    ids = torch.arange(3)
+    assert model(ids, ids).shape == (3, 1)
+    runner, writes = export(model, [0])
+    runner.forward(_batch())
+    for write in writes:
+        torch.testing.assert_close(
+            write["hidden_states"], write["input_ids"][:, None].float()
+        )
+    assert not backbone.do_not_compile
+    assert not runner._hook_capture_enabled
+
+    def fail(_module, _inputs):
+        raise RuntimeError("injected layer failure")
+
+    backbone.layers[0].register_forward_pre_hook(fail)
+    with pytest.raises(RuntimeError, match="injected layer failure"):
+        runner.forward(_batch())
+    assert not backbone.do_not_compile
+    assert not runner._hook_capture_enabled
+    assert model(ids, ids).shape == (3, 1)
+
+
+def test_v4_export_returns_native_stack_and_stores_one_pre_norm_row_per_id(
+    load, export
+):
+    v4 = load("atom.models.deepseek_v4")
+
+    class Head(torch.nn.Module):
+        def hc_head(self, stack, fn, scale, base):
+            assert (fn, scale, base) == (1, 2, 3)
+            return stack[:, 0] + 2 * stack[:, 1]
+
+    class Model(v4.DeepseekV4ForCausalLM):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.model = torch.nn.Module()
+            self.model.layers = torch.nn.ModuleList([torch.nn.Identity()])
+            self.model.head = Head()
+            self.model.hc_head_fn, self.model.hc_head_scale, self.model.hc_head_base = (
+                1,
+                2,
+                3,
+            )
+
+        def forward(self, input_ids, positions):
+            rows = self.model.layers[0](input_ids[:, None].float())
+            return torch.stack((rows, rows + 7), dim=1)
+
+    runner, writes = export(Model(), [0])
+    native = runner.forward(_batch())
+    assert native.shape == (5, 2, 1)
+    for write in writes:
+        rows = write["input_ids"][:, None].float()
+        torch.testing.assert_close(write["hidden_states"], rows)
+        torch.testing.assert_close(write["last_hidden_states"], rows * 3 + 14)
+
+
+def test_v4_layer_tap_forwards_shuffled_layout_to_native_post(load):
+    v4 = load("atom.models.deepseek_v4")
+    block = object.__new__(v4.Block)
+    torch.nn.Module.__init__(block)
+    residual = torch.arange(24.0).reshape(3, 2, 4)
+
+    def post(out, x, res, weights, comb, *, res_preshuffle=False):
+        assert res_preshuffle
+        out.copy_(res)
+
+    block._mhc_post = post
+    state = v4.HCState(
+        residual,
+        torch.ones(3, 2),
+        torch.eye(2).expand(3, -1, -1),
+        residual[:, 0],
+        res_preshuffle=True,
+    )
+    torch.testing.assert_close(block.aux_hidden_state(state), residual.mean(dim=1))
 
 
 def test_v4_export_reconstructs_the_post_ffn_residual(load, export):

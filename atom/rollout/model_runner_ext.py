@@ -19,6 +19,7 @@ from atom.rollout.memory_manager import MemoryManagerMixin
 from atom.rollout.rdma_weight_receiver import RDMAWeightReceiverMixin
 from atom.rollout.weight_updater import WeightUpdaterMixin
 from atom.utils import resolve_obj_by_qualname
+from atom.utils.decorators import TorchCompileWrapperWithCustomDispatcher
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -232,8 +233,14 @@ class RLHFModelRunner(
             return hidden_states
         return output
 
+    @property
+    def _hidden_state_model(self):
+        # Level 1 wraps the entire model with torch.compile. Inspect the native
+        # signature and run its Python forward when collecting hidden states.
+        return getattr(self.model, "_orig_mod", self.model)
+
     def _model_forward_accepts_capture_arg(self) -> bool:
-        signature = inspect.signature(self.model.forward)
+        signature = inspect.signature(self._hidden_state_model.forward)
         for param in signature.parameters.values():
             if param.kind == inspect.Parameter.VAR_KEYWORD:
                 return True
@@ -266,7 +273,7 @@ class RLHFModelRunner(
 
     def _find_model_attr(self, name):
         """`name` on the model or a module it wraps (`.model`), or None."""
-        module = self.model
+        module = self._hidden_state_model
         for _ in range(8):
             found = getattr(type(module), name, None)
             if found is not None:
@@ -368,14 +375,17 @@ class RLHFModelRunner(
                 f"{self.label}: hidden-state export reads every prefill row; "
                 "launch with --no-decoder-swa-bounded-replay"
             )
-        if (
-            self.prefill_token_graphs()
-            and not self._model_forward_accepts_capture_arg()
-        ):
-            raise ValueError(
-                "TorchSpec hidden-state export installs decoder-layer hooks, "
-                "which prefill token graph replay bypasses."
-            )
+        if not self._model_forward_accepts_capture_arg():
+            if self.config.prefill_context_parallel_size > 1:
+                raise ValueError(
+                    "TorchSpec decoder-layer hooks require "
+                    "prefill_context_parallel_size=1 to export every token row."
+                )
+            if self.prefill_token_graphs():
+                raise ValueError(
+                    "TorchSpec hidden-state export installs decoder-layer hooks, "
+                    "which prefill token graph replay bypasses."
+                )
         self._aux_layer_ids = set(aux_layer_ids)
         self._mooncake_store = self._build_hidden_state_store(mooncake_config)
         self._extract_mode = True
@@ -384,6 +394,16 @@ class RLHFModelRunner(
         self._hook_capture_enabled = False
         self._hook_captured_hidden_states: dict[int, torch.Tensor] = {}
         self._use_hook_capture = self._register_hidden_state_hooks()
+        self._hook_backbones = (
+            tuple(
+                module
+                for module in self._hidden_state_model.modules()
+                if isinstance(module, TorchCompileWrapperWithCustomDispatcher)
+            )
+            if self._use_hook_capture
+            else ()
+        )
+        self._export_last_hidden = self._find_model_attr("export_last_hidden_states")
         logger.info(
             f"{self.label}: hidden states extraction enabled, "
             f"aux_layers={sorted(self._aux_layer_ids)}, "
@@ -408,14 +428,21 @@ class RLHFModelRunner(
                 positions = context.positions
                 if getattr(self, "_use_hook_capture", False):
                     self._hook_captured_hidden_states = {}
+                    # Warmed level 3 bytecode predates the Python layer hooks.
+                    # Use native forwards just for the prefill being exported.
+                    compiled = [m for m in self._hook_backbones if not m.do_not_compile]
                     self._hook_capture_enabled = True
                     try:
-                        hidden_states = self.model(input_ids, positions)
+                        for module in compiled:
+                            module.do_not_compile = True
+                        hidden_states = self._hidden_state_model(input_ids, positions)
                     finally:
                         self._hook_capture_enabled = False
+                        for module in compiled:
+                            module.do_not_compile = False
                     captured = self._hook_captured_hidden_states
                 else:
-                    result = self.model(
+                    result = self._hidden_state_model(
                         input_ids,
                         positions,
                         capture_hidden_state_layers=self._aux_layer_ids,
@@ -426,7 +453,12 @@ class RLHFModelRunner(
                         hidden_states = result
                         captured = {}
                 self._captured_hidden_states = captured
-                self._captured_last_hidden_states = hidden_states.detach()
+                last_hidden = (
+                    self._export_last_hidden(hidden_states)
+                    if self._export_last_hidden is not None
+                    else hidden_states
+                )
+                self._captured_last_hidden_states = last_hidden.detach()
                 return hidden_states
 
         return super().run_model(input_ids, batch)
