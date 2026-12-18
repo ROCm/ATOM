@@ -446,10 +446,21 @@ class TestBlockManagerHooks:
         assert (rest.block_hashes, rest.parent_block_hash) == (hashes[2:], hashes[1])
         assert (rest.token_offset, _token_ids(rest)) == (8, tokens[8:])
 
-    @pytest.mark.parametrize("collision", [None, 1, 34, 49])
-    def test_loaded_prefix_across_hash_batches(self, seq_factory, collision):
+    @pytest.mark.parametrize(
+        "collision, hashed",
+        [
+            (None, [(1, 2), (2, 34), (34, 66), (66, 70)]),
+            (1, [(1, 2)]),
+            (34, [(1, 2), (2, 34), (34, 66)]),
+            (49, [(1, 2), (2, 34), (34, 66)]),
+        ],
+    )
+    def test_loaded_prefix_across_hash_batches(
+        self, seq_factory, monkeypatch, collision, hashed
+    ):
         # Block 0 is cached. Load block 1, then two batches of 32 and a tail.
-        # A collision must stop publication even if later hashes are ready.
+        # A collision must stop publication even if later hashes are ready,
+        # and no batch past the one holding it is hashed.
         bm = _bm_with_events(num_kvcache_blocks=96)
         tokens = list(range(70 * 4 + 3))
         seed = 2**64 - 1
@@ -465,9 +476,18 @@ class TestBlockManagerHooks:
             bm.allocate(other)
             bm.kv.publish(other.block_table[0], hashes[collision], other.token_ids)
         bm.take_events()
+        calls = []
+        hash_run = bm._hash_run
+
+        def spy(s, start, end, parent, known=()):
+            calls.append((start, end))
+            return hash_run(s, start, end, parent, known)
+
+        monkeypatch.setattr(bm, "_hash_run", spy)
 
         stop = collision if collision is not None else len(hashes)
         assert bm.publish_loaded_prefix(seq, 4, len(tokens)) == (stop - 1) * 4
+        assert calls == hashed
         assert [bm.kv.block(b).hash for b in seq.block_table[:stop]] == hashes[:stop]
         assert all(bm.kv.block(b).hash == -1 for b in seq.block_table[stop:])
         assert list(seq.token_ids) == tokens
