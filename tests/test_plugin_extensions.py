@@ -1053,5 +1053,5 @@ def test_rtpllm_target_wrapper_installs_before_weight_injection_and_refuses_repl
                 glm5_cls._create_python_model(owner)
     finally:
         for name in list(sys.modules):
-            if name not in saved_modules:
+            if name not in saved_modules and name.startswith("atom.mono"):
                 sys.modules.pop(name, None)
