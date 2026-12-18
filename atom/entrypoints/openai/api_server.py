@@ -62,6 +62,10 @@ from atom.kv_transfer.disaggregation.mooncake.endpoint import (
     producer_endpoint,
 )
 from atom.model_engine.arg_utils import EngineArgs
+from atom.model_engine.engine_utility import (
+    PAUSE_GENERATION_CMD,
+    RESUME_GENERATION_CMD,
+)
 from atom.model_engine.llm_engine import load_tokenizer
 from atom.model_engine.per_request_state import STATE_MODEL_TYPES
 from atom.model_engine.request import RequestOutput
@@ -4603,6 +4607,85 @@ async def set_offload_lookups(raw_request: Request):
     return {"status": "success", "enabled": enabled, "ranks": ranks}
 
 
+# RL control routes (--enable-rl): each path, the utility command it sends, and
+# the body fields it passes on, under SGLang's names.
+_RL_ROUTES = {
+    "/pause_generation": (PAUSE_GENERATION_CMD, ("mode",)),
+    "/continue_generation": (RESUME_GENERATION_CMD, ()),
+    "/flush_cache": ("clear_kv_cache", ()),
+    "/update_weights_from_disk": (
+        "update_weights_from_disk",
+        ("model_path", "weight_version", "flush_cache"),
+    ),
+}
+
+
+def register_rl_routes(args) -> None:
+    """Serve ``_RL_ROUTES`` and ``/model_info`` when the server runs with
+    ``--enable-rl``."""
+    if not args.enable_rl:
+        return
+    for path, (cmd, fields) in _RL_ROUTES.items():
+        _engine_route(path, methods=["POST"], name=cmd)(_rl_route(cmd, fields))
+    _engine_route("/model_info", name="model_info")(_rl_model_info)
+
+
+async def _rl_model_info() -> JSONResponse:
+    """The served model and the version of its weights, as SGLang answers.
+
+    Every DP engine commits an update in the same FINISH, so DP rank 0's
+    version is every engine's once the update has returned.
+    """
+    replies = await asyncio.to_thread(
+        engine.core_mgr.broadcast_utility_command_sync, "get_weight_version"
+    )
+    return JSONResponse(
+        {
+            "model_path": _get_engine_config().model,
+            "weight_version": replies[0]["result"],
+        }
+    )
+
+
+async def _rl_body(request: Request) -> dict | JSONResponse:
+    """The request's JSON object, or the 400 that answers it."""
+    raw = await request.body()
+    try:
+        body = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError as exc:
+        return _rl_reply(False, f"body is not JSON: {exc}")
+    if not isinstance(body, dict):
+        return _rl_reply(False, "body must be a JSON object")
+    return body
+
+
+def _rl_route(cmd: str, fields: tuple[str, ...]):
+    async def route(request: Request) -> JSONResponse:
+        body = await _rl_body(request)
+        if isinstance(body, JSONResponse):
+            return body
+        if cmd == "update_weights_from_disk" and not body.get("model_path"):
+            return _rl_reply(False, "model_path is required")
+        kwargs = {name: body[name] for name in fields if name in body}
+        try:
+            await asyncio.to_thread(
+                engine.core_mgr.broadcast_utility_command_sync, cmd, **kwargs
+            )
+        except Exception as exc:  # noqa: BLE001 - answered as the route's 400
+            logger.error("%s failed: %s", cmd, exc)
+            return _rl_reply(False, str(exc))
+        return _rl_reply(True, f"{cmd} succeeded")
+
+    return route
+
+
+def _rl_reply(success: bool, message: str) -> JSONResponse:
+    return JSONResponse(
+        {"success": success, "message": message},
+        status_code=200 if success else 400,
+    )
+
+
 # ============================================================================
 # Main Entry Point
 # ============================================================================
@@ -4720,6 +4803,7 @@ def main():
 
         run_daemon(EngineArgs.from_cli_args(args))
         return
+    register_rl_routes(args)
 
     _setup_frontend(args)
     if args.grpc_port is not None:
@@ -5054,6 +5138,7 @@ def _frontend_worker_main(args, config, info, parent_pid) -> None:
     watch_parent(parent_pid)
     _frontend_hub_uds = info["admin_uds"]
     _frontend_stats = (info["stats"], info["index"])
+    register_rl_routes(args)
     _setup_frontend(args)
     _setup_reasoning_and_tools(args)
     engine = FrontendEngine(config, tokenizer, info)

@@ -41,6 +41,7 @@ WEIGHT_UPDATE_UTILITY_CMDS = frozenset(
         "update_weights",
         "update_weights_shm",
         "update_weights_ipc",
+        "update_weights_from_disk",
         RECEIVE_WEIGHTS_RDMA_CMD,
     }
 )
@@ -219,6 +220,7 @@ class EngineUtilityHandler:
         "update_weights": "_handle_update_weights",
         "update_weights_shm": "_handle_update_weights_shm",
         "update_weights_ipc": "_handle_update_weights_ipc",
+        "update_weights_from_disk": "_handle_update_weights_from_disk",
         RECEIVE_WEIGHTS_RDMA_CMD: "_handle_receive_weights_rdma",
         DISCARD_WEIGHT_SYNC_CMD: "_handle_discard_failed_weight_sync",
         FINISH_WEIGHT_SYNC_CMD: "_handle_finish_weight_sync",
@@ -240,6 +242,7 @@ class EngineUtilityHandler:
         RESUME_GENERATION_CMD: "_handle_resume_generation",
         WEIGHTS_STOPPED_CMD: "_handle_weights_stopped",
         WEIGHTS_IN_USE_CMD: "_handle_weights_in_use",
+        "get_weight_version": "_handle_get_weight_version",
     }
 
     def __init__(
@@ -265,6 +268,9 @@ class EngineUtilityHandler:
         # Request id of the complete update this engine applied, the only one
         # a FINISH may commit.
         self._awaiting_finish: str | None = None
+        # The weight version that complete update named, if any; the FINISH
+        # that commits it makes it the scheduler's.
+        self._awaiting_weight_version: str | None = None
         # What the runners cannot take, by feature, with why, as they said at
         # startup (ask_what_runners_cannot_take); empty if they were not
         # asked, and then they refuse before writing themselves.
@@ -410,6 +416,7 @@ class EngineUtilityHandler:
                 )
             elif completes_weight_sync(cmd, args):
                 self._awaiting_finish = args.get("request_id")
+                self._awaiting_weight_version = args.get("weight_version")
                 if cmd == RECEIVE_WEIGHTS_RDMA_CMD:
                     self._awaiting_finish_stream = (
                         args.get("group_name"),
@@ -445,6 +452,8 @@ class EngineUtilityHandler:
                 self._weight_sync_in_progress = False
                 self._weight_sync_failure = None
                 self._awaiting_finish = None
+                if self._awaiting_weight_version is not None:
+                    self.scheduler.weight_version = self._awaiting_weight_version
                 if self._awaiting_finish_stream is not None:
                     group, version = self._awaiting_finish_stream
                     self._committed_stream_versions[group] = version
@@ -957,6 +966,17 @@ class EngineUtilityHandler:
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
 
+    def _handle_update_weights_from_disk(self, args: dict) -> dict:
+        """Load the safetensors checkpoint at ``model_path`` on every TP rank."""
+        reply = self._update_on_every_rank(
+            "update_weights_from_disk",
+            "update_weights_from_disk",
+            args,
+            args.get("model_path"),
+        )
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        return reply
+
     def _handle_receive_weights_rdma(self, args: dict) -> dict:
         """Take one weight stream over the RDMA group the runners joined.
 
@@ -1205,6 +1225,15 @@ class EngineUtilityHandler:
             )
         if "error" not in reply:
             self.engine.resume_generation()
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        return reply
+
+    def _handle_get_weight_version(self, args: dict) -> dict:
+        """The version of the weights this engine serves."""
+        reply = {
+            "cmd": "get_weight_version",
+            "result": self.scheduler.weight_version,
+        }
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
 
