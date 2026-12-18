@@ -193,7 +193,8 @@ def _warmup_all_sizes(warmup_draft_graphs, capture_sizes=(4, 2, 1)):
     )
     proposer.draft_graphs = (pass_,)
     proposer.config = types.SimpleNamespace(
-        parallel_config=types.SimpleNamespace(data_parallel_size=1)
+        parallel_config=types.SimpleNamespace(data_parallel_size=1),
+        enable_dwdp=False,
     )
 
     def build_context(bs):

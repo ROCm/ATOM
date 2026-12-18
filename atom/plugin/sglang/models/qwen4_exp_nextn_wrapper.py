@@ -108,7 +108,10 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
         with plugin_runtime_scope(framework="sglang", atom_config=self.atom_config):
             register_ops_to_sglang(atom_config=self.atom_config)
             init_aiter_dist(config=self.atom_config)
-            self.model = Qwen4ExpMTP(self.atom_config)
+            from atom.model_ops.fused_moe.config import draft_model_build
+
+            with draft_model_build():
+                self.model = Qwen4ExpMTP(self.atom_config)
             self.model.atom_config = self.atom_config
 
         self.lm_head = self.model.lm_head

@@ -140,7 +140,7 @@ def test_the_verify_head_is_the_hooks_in_graph_verify(D, monkeypatch):
     head = D.HiVerifyHead(hook)
     metadata, rows = head.sample_token_ids(torch.zeros(6, 4))
     assert metadata is D.get_forward_context().attn_metadata and rows == 6
-    assert head.samples and head.draws_top_p(6) and not head.ids_agree
+    assert head.samples and head.samples_top_p(6) and not head.ids_agree
 
 
 def test_a_served_forward_takes_atoms_embedding_rows(D, monkeypatch):

@@ -105,6 +105,7 @@ class MockConfig:
             "long_prefill_token_threshold": 0,
             "decode_context_parallel_size": 1,
             "pipeline_parallel_size": 1,
+            "enable_dwdp": False,
             "kv_transfer_config": {},
             "state_transfer_slots": 0,
             "max_model_len": 64,

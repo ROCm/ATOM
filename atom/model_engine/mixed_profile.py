@@ -360,7 +360,9 @@ def warmup_mixed_cache(runner) -> bool:
     blocks primed here. Capture retains these blocks for subsequent requests.
     Synthetic writes are cleared in place; no temporary KV pool is allocated.
     Return whether cache priming completed, so skipped runs use normal capture.
+    `runner.primed_cache_bytes`: what priming left cached, free (0 when skipped).
     """
+    runner.primed_cache_bytes = 0
     if not _can_prime_mixed_cache(runner):
         return False
     pages = runner.pool_plan.paged_entries
@@ -393,6 +395,8 @@ def warmup_mixed_cache(runner) -> bool:
     cuda.empty_cache()
     cuda.reset_peak_memory_stats()
     before = cuda.memory_stats()
+    # Holes in segments that hold weights or KV, which empty_cache keeps.
+    free_before = cuda.memory_reserved() - cuda.memory_allocated()
     logger.info(
         "Post-KV cache warmup start: blocks=%d allocated=%.4f GiB "
         "reserved=%.4f GiB free=%.4f GiB retries=%d",
@@ -434,6 +438,10 @@ def warmup_mixed_cache(runner) -> bool:
             cuda.synchronize()
             runner.gpu_forward_metrics = metrics
     after = cuda.memory_stats()
+    # The torch cap (ATOM_TORCH_CAP_HEADROOM_GIB) counts this toward the peak.
+    runner.primed_cache_bytes = max(
+        cuda.memory_reserved() - cuda.memory_allocated() - free_before, 0
+    )
     logger.info(
         "Post-KV cache warmup complete: blocks=%d allocated=%.4f GiB "
         "reserved=%.4f GiB free=%.4f GiB retries_delta=%d ooms_delta=%d; "
