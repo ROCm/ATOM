@@ -20,6 +20,8 @@ class PrefixResume:
     `needs_checkpoint`: a resume needs a state checkpoint at its boundary
     (`_gated_hit`). False with no per-request state, or one a bounded replay
     rebuilds (`StateTransfer.replay`, `state_replay_tokens`).
+    `replay_backoff_tokens`: how far below a hit such a replay starts
+    (`replay_start`): a hash block, or `state_replay_tokens`; 0 for none.
     `checkpoint_interval`: the snapped `state_checkpoint_interval_tokens`; 0
     also when some state class can keep no checkpoint at all.
     `rebuild_tail_tokens`: a joint tier load can instead rebuild the state on
@@ -28,7 +30,8 @@ class PrefixResume:
     `anchor_backoff_tokens`: the furthest a prompt-end anchor
     (`_record_checkpoint_end`) sits below its prompt's last full hash block,
     before its grid floor.
-    `anchor_grid_tokens`: the grid anchors are floored to.
+    `anchor_grid_tokens`: the grid anchors reaching one step of it are
+    floored to; one below stays on the hash block (`hash_block_tokens`).
     """
 
     needs_checkpoint: bool
@@ -36,6 +39,8 @@ class PrefixResume:
     rebuild_tail_tokens: int
     anchor_backoff_tokens: int
     anchor_grid_tokens: int
+    hash_block_tokens: int
+    replay_backoff_tokens: int
 
 
 @dataclass(frozen=True)
@@ -52,11 +57,14 @@ class OffloadTierProfile:
     connector loads rather than recomputes.
 
     `limits_state`: the fields below bound a credit, because a resume needs a
-    state checkpoint. `credits_local` / `restores_state`: a resume from a
-    rank's own HBM hit / from a tier hit at a checkpoint is possible at all.
-    `local_*` and `state_*`: such a hit is credited at most `hit - backoff`
-    floored to the grid. `rebuild_tail_tokens`: a tier hit may instead be
-    credited up to that far before the prompt's end.
+    state checkpoint or replays below its hit. `replay_backoff_tokens`: the
+    replay, taken off a local or loaded hit. `credits_local` /
+    `restores_state`: a resume from a rank's own HBM hit / from a tier hit at
+    a checkpoint is possible at all. `local_*` and `state_*`: such a hit is
+    credited at most `hit - backoff` floored to the grid (a local one only
+    once it reaches a grid step, else to `local_floor_tokens`).
+    `rebuild_tail_tokens`: a tier hit may instead be credited up to that far
+    before the prompt's end, where that lies past the rank's own HBM hit.
 
     KNOWN GAP: the bounds assume the hit ends where its producer's prompt
     ended. A hit that ends where two prompts diverge (a shared system prompt
@@ -77,6 +85,8 @@ class OffloadTierProfile:
     credits_local: bool = True
     local_backoff_tokens: int = 0
     local_grid_tokens: int = 1
+    local_floor_tokens: int = 1
+    replay_backoff_tokens: int = 0
     restores_state: bool = True
     state_backoff_tokens: int = 0
     state_grid_tokens: int = 1
@@ -84,6 +94,9 @@ class OffloadTierProfile:
 
     def with_prefix_resume(self, resume: PrefixResume) -> "OffloadTierProfile":
         """This profile under the engines' `PrefixResume`, applied once.
+
+        A replayed state needs no checkpoint, but the prefill starts its replay
+        below the hit: that much is taken off every hit.
 
         Checkpointing off: no checkpoint to resume at, locally or from the
         tier; only a rebuild on a tier load remains.
@@ -99,7 +112,13 @@ class OffloadTierProfile:
         at least as high, or nothing without an interval on that grid.
         """
         if not resume.needs_checkpoint:
-            return self
+            if not resume.replay_backoff_tokens:
+                return self
+            return replace(
+                self,
+                limits_state=True,
+                replay_backoff_tokens=resume.replay_backoff_tokens,
+            )
         fields = {
             "limits_state": True,
             "rebuild_tail_tokens": resume.rebuild_tail_tokens,
@@ -110,6 +129,7 @@ class OffloadTierProfile:
         fields.update(
             local_backoff_tokens=resume.anchor_backoff_tokens,
             local_grid_tokens=resume.anchor_grid_tokens,
+            local_floor_tokens=resume.hash_block_tokens,
             state_backoff_tokens=resume.anchor_backoff_tokens,
         )
         grid = resume.anchor_grid_tokens
@@ -123,28 +143,42 @@ class OffloadTierProfile:
         """The part of a rank's `local` HBM hit a resume can restore."""
         if not self.limits_state:
             return local
+        if self.replay_backoff_tokens:
+            return max(0, local - self.replay_backoff_tokens)
         if not self.credits_local:
             return 0
-        return chunk_floor(local - self.local_backoff_tokens, self.local_grid_tokens)
+        resumable = local - self.local_backoff_tokens
+        # `_record_checkpoint_end` floors an anchor to the grid only once it
+        # reaches a step; one below keeps its HBM reuse.
+        if resumable >= self.local_grid_tokens:
+            return chunk_floor(resumable, self.local_grid_tokens)
+        return chunk_floor(resumable, self.local_floor_tokens)
 
     def loadable_tokens(
-        self, local: int, hit: int, num_prompt: int | None = None
+        self,
+        local: int,
+        hit: int,
+        num_prompt: int | None = None,
+        resident: int = 0,
     ) -> int:
         """Tokens a rank with `local` cached tokens loads from a tier hit of
         `hit` tokens: what the offload scheduler will load (`load_math`), so the
         router charges the rest as prefill. 0 when the load is under the
-        minimum, or when the hit cannot restore the request's state."""
+        minimum, or when the hit cannot restore the request's state.
+        `resident`: the rank's HBM hit before `resumable_local`."""
         if not self.loads:
             return 0
         chunk = self.load_chunk_tokens
         if self.lowers_hbm_hit_to_chunk:
             local = chunk_floor(local, chunk)
         loadable = loadable_hit(hit, num_prompt, chunk)
-        if self.limits_state:
-            loadable = min(loadable, self._resumable_load(hit, num_prompt))
+        if self.replay_backoff_tokens:
+            loadable -= self.replay_backoff_tokens
+        elif self.limits_state:
+            loadable = min(loadable, self._resumable_load(hit, num_prompt, resident))
         return tier_load_tokens(local, loadable, chunk, self.min_load_tokens)
 
-    def _resumable_load(self, hit: int, num_prompt: int | None) -> int:
+    def _resumable_load(self, hit: int, num_prompt: int | None, resident: int) -> int:
         """How far a tier load can resume the state (`with_prefix_resume`)."""
         resumable = 0
         if self.restores_state:
@@ -152,7 +186,13 @@ class OffloadTierProfile:
                 hit - self.state_backoff_tokens, self.state_grid_tokens
             )
         if self.rebuild_tail_tokens and num_prompt is not None:
-            resumable = max(resumable, num_prompt - self.rebuild_tail_tokens)
+            # `_rebuild_boundary`: within the tier's hit, and only past the
+            # rank's HBM hit.
+            rebuilt = chunk_floor(
+                min(hit, num_prompt - self.rebuild_tail_tokens), self.load_chunk_tokens
+            )
+            if rebuilt > resident:
+                resumable = max(resumable, rebuilt)
         return chunk_floor(resumable, self.load_chunk_tokens)
 
     def credited_tokens(self, local: int, loaded: int) -> int:

@@ -430,12 +430,15 @@ class PrefixSpreadRouter:
         self._record(seq.prompt_hash_chain, rank, seq.id, 0)
 
     def _credit(self, seq, rank, hits, owner, path, in_tier=None):
-        local = self.tier.resumable_local(hits.get(rank, 0))
+        held = hits.get(rank, 0)
+        local = self.tier.resumable_local(held)
         if rank == owner or not self.tier.loads:
             return local, 0
         if in_tier is None:
             in_tier = self._tier_hit(path)
-        loaded = self.tier.loadable_tokens(local, in_tier, seq.num_prompt_tokens)
+        loaded = self.tier.loadable_tokens(
+            local, in_tier, seq.num_prompt_tokens, resident=held
+        )
         return self.tier.credited_tokens(local, loaded), loaded
 
     def _independent_hit(self, seq, rank, credit, path, in_tier=None):
@@ -448,14 +451,15 @@ class PrefixSpreadRouter:
         confirmed_path = self._continuous_local_path(
             path, (rank,), include_pending=False
         )
-        local = self.tier.resumable_local(
-            confirmed_path[-1][1] if confirmed_path else 0
-        )
+        held = confirmed_path[-1][1] if confirmed_path else 0
+        local = self.tier.resumable_local(held)
         if not self.tier.loads:
             return min(credit, local)
         if in_tier is None:
             in_tier = self._tier_hit(path)
-        loaded = self.tier.loadable_tokens(local, in_tier, seq.num_prompt_tokens)
+        loaded = self.tier.loadable_tokens(
+            local, in_tier, seq.num_prompt_tokens, resident=held
+        )
         return min(credit, self.tier.credited_tokens(local, loaded))
 
     def _idle_target(

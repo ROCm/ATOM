@@ -1545,12 +1545,12 @@ def _store_tier():
     return KVConnectorFactory.offload_tier(config)
 
 
-def _resume(interval, *, needs=True, tail=0, backoff=128, grid=256):
+def _resume(interval, *, needs=True, tail=0, backoff=128, grid=256, replay=0):
     """An engine's `PrefixResume`: by default a state resumed only from a
     checkpoint (Kimi-K3's KDA), 128-token hash blocks, anchors on a 256 grid."""
     from atom.kv_transfer.offload.tier import PrefixResume
 
-    return PrefixResume(needs, interval, tail, backoff, grid)
+    return PrefixResume(needs, interval, tail, backoff, grid, 128, replay)
 
 
 def _moved_charge(tier, resume, history, extended):
@@ -1574,6 +1574,8 @@ def _moved_charge(tier, resume, history, extended):
     [
         # No state: the whole hit loads.
         (_resume(0, needs=False), 256),
+        # A replayed state: the load, less the replay below it (`replay_start`).
+        (_resume(0, needs=False, replay=128), 384),
         # Rebuilt on a fresh slot `tail` tokens before the prompt's end, floored
         # to the chunk (`_rebuild_boundary`): 8448 - 128 -> 8192, - 512 -> 7936.
         (_resume(0, tail=128), 256),
@@ -1621,6 +1623,7 @@ def test_an_lmcache_mp_hit_is_credited_only_at_a_stored_state_image(resume, queu
 
 _LOCAL_CREDIT_CASES = [
     (_resume(0, needs=False), 8192),
+    (_resume(0, needs=False, replay=128), 8064),
     # Checkpointing off: `_gated_hit` finds no checkpoint even in HBM, and a
     # rebuild applies only past the HBM hit (`_rebuild_boundary`).
     (_resume(0), 0),
@@ -1639,6 +1642,21 @@ def test_a_local_hit_is_credited_only_where_its_state_resumes(resume, credit):
     seq = _chain_seq(2, 8448)
     assert _route(mgr, [seq]) == [owner]
     assert _est(mgr, seq) == credit
+
+
+@pytest.mark.parametrize("held,credit", [(0, 8192), (8192, 0)])
+def test_a_rebuild_is_credited_only_past_the_ranks_own_hbm_hit(held, credit):
+    """`_rebuild_boundary` rebuilds only past the HBM hit. With checkpointing
+    off a rank already holding the boundary (8448 - 128 floored to 8192)
+    resumes nothing, so it is credited no rebuilt load."""
+    tier = _store_tier().with_prefix_resume(_resume(0, tail=128))
+    router = _make_spread_mgr(n_ranks=2, tier=tier)._prefix_router
+    # The last rank to prefill the prefix (rank 0) owns it.
+    for seq_id, rank in enumerate([1, 0] if held else [0], 1):
+        seq = _chain_seq(seq_id, 8192)
+        router.charge(seq.id, router.place(seq, rank, 2).credit)
+        router.prefill_complete(seq.id)
+    assert router.place(_chain_seq(9, 8448), 1, 2).credit == credit
 
 
 def test_ranks_reporting_different_prefix_resumes_refuse_to_start():

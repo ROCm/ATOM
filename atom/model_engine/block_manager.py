@@ -875,15 +875,21 @@ class BlockManager:
         an anchor. Sent in READY: the router's process builds no BlockManager.
         """
         hbs = self.hash_block_size
+        stateful = self.enable_prefix_caching and self.num_state_slots > 0
         needs_checkpoint = (
-            self.enable_prefix_caching
-            and self.num_state_slots > 0
+            stateful
             and not self.state_replay_tokens
             and (
                 self.paged_state_checkpoints is not None
                 or not self.state.transfer.replays
             )
         )
+        # Where `replay_start` begins a replayed state's prefill below a hit.
+        replay_backoff = 0
+        if stateful and self.state.transfer.replays:
+            replay_backoff = hbs
+        elif stateful and self.state_replay_tokens:
+            replay_backoff = self.state_replay_tokens
         # The room `_record_checkpoint_end` and `checkpoint_limit` leave behind a
         # checkpoint. A resume needs every class's, so the widest room bounds
         # the anchor; `inf`: some class keeps none at all.
@@ -909,6 +915,8 @@ class BlockManager:
             rebuild_tail_tokens=rebuild_tail if self._joint_chunk_tokens > 0 else 0,
             anchor_backoff_tokens=backoff,
             anchor_grid_tokens=grid if grid > hbs and grid % hbs == 0 else hbs,
+            hash_block_tokens=hbs,
+            replay_backoff_tokens=replay_backoff,
         )
 
     @property

@@ -5785,7 +5785,7 @@ class TestRouterCreditContract:
     def _fresh(self, n):
         return [next(self._next_token) for _ in range(n)]
 
-    def _bm(self, runtime, *, margin=0, interval=-1, grid=None, pool=None):
+    def _bm(self, runtime, *, margin=0, interval=-1, grid=None, pool=None, **fields):
         self._monkeypatch.setenv("ATOM_STATE_CHECKPOINT_END_MARGIN", str(margin))
         tier = {}
         if grid == "joint":
@@ -5813,6 +5813,7 @@ class TestRouterCreditContract:
                 state_checkpoint_interval_tokens=interval,
                 state_checkpoint_demand=False,
                 **tier,
+                **fields,
             ),
             state_runtime=runtime,
         )
@@ -5825,12 +5826,14 @@ class TestRouterCreditContract:
         return bm
 
     def _run(self, bm, tokens, stateful):
-        """Admit, prefill on the checkpoint cuts, finish; the tokens resumed."""
+        """Admit, prefill on the checkpoint cuts, finish; where the prefill
+        starts (`replay_start` of the resumed hit)."""
         seq = Sequence(tokens, self.BLOCK, has_per_req_cache=stateful)
         hit = bm.can_allocate(seq)
         assert hit >= 0
         assert bm.allocate(seq, hit)
-        resumed = seq.num_cached_tokens
+        start = seq.num_cached_tokens
+        resumed = bm.replay_start(seq, start, hit=start > 0)
         while seq.num_cached_tokens < seq.num_prompt_tokens:
             start = seq.num_cached_tokens
             target = bm.checkpoint_cut(seq, start, seq.num_prompt_tokens)
@@ -5842,18 +5845,18 @@ class TestRouterCreditContract:
         bm.deallocate(seq)
         return resumed
 
-    def _credits(self, bm, prompt):
-        """(local, tier) credit for resending `prompt` and continuing it."""
+    def _credits(self, bm, prompt, resident=0):
+        """(local, tier) credit for resending `prompt` and continuing it, the
+        tier's on a rank holding `resident` tokens of it."""
         from atom.kv_transfer.offload.tier import OffloadTierProfile
 
         profile = OffloadTierProfile(True, 0, self.CHUNK, True).with_prefix_resume(
             bm.prefix_resume
         )
         hit = len(prompt) // self.BLOCK * self.BLOCK
-        return (
-            profile.resumable_local(hit),
-            profile.loadable_tokens(0, hit, len(prompt) + 80),
-        )
+        held = profile.resumable_local(resident)
+        loaded = profile.loadable_tokens(held, hit, len(prompt) + 80, resident=resident)
+        return profile.resumable_local(hit), profile.credited_tokens(held, loaded)
 
     @pytest.mark.parametrize("length", range(64, 64 + 2 * 64 + 1, 7))
     @pytest.mark.parametrize("margin", [0, 5, 20])
@@ -5880,6 +5883,62 @@ class TestRouterCreditContract:
         local, tier = self._credits(bm, prompt)
         assert local == resumed == len(prompt) // self.BLOCK * self.BLOCK
         assert tier <= resumed
+
+    @pytest.mark.parametrize(
+        "blocks,margin",
+        [(b, 0) for b in (2, 3, 4)]
+        + [(b, 5) for b in (2, 3, 4)]
+        + [(b, 20) for b in (2, 3, 4, 5)],
+    )
+    @pytest.mark.parametrize("grid", ["joint", "tier"])
+    def test_a_continuation_under_one_chunk_is_credited_its_anchor(
+        self, blocks, margin, grid
+    ):
+        """A producer prompt shorter than one chunk plus the back-off anchors
+        below the chunk, which `_record_checkpoint_end` leaves off the grid:
+        the local credit reaches it exactly."""
+        bm = self._bm(PAGED_COPY_RUNTIME, margin=margin, grid=grid)
+        prompt = self._fresh(blocks * self.BLOCK)
+        assert len(prompt) < self.CHUNK + bm.prefix_resume.anchor_backoff_tokens
+        self._run(bm, prompt, True)
+        resumed = self._run(bm, prompt + self._fresh(80), True)
+        local, _tier = self._credits(bm, prompt)
+        assert local == resumed, (local, resumed)
+
+    @pytest.mark.parametrize("length", range(64, 64 + 2 * 64 + 1, 7))
+    @pytest.mark.parametrize("replay", ["transfer", "bounded"])
+    def test_a_replayed_continuation_is_credited_up_to_its_replay(self, length, replay):
+        """DeepSeek-V4.1's replay transfer starts a hash block below the hit,
+        DeepSeek-V4's bounded replay `state_replay_tokens` below it (or at a
+        checkpoint above that)."""
+        if replay == "transfer":
+            bm = self._bm(StateRuntime(transfer=StateTransfer.replay()))
+        else:
+            bm = self._bm(PAGED_COPY_RUNTIME, state_replay_tokens=2 * self.BLOCK)
+        prompt = self._fresh(length)
+        self._run(bm, prompt, True)
+        resumed = self._run(bm, prompt + self._fresh(80), True)
+        local, tier = self._credits(bm, prompt)
+        assert max(local, tier) <= resumed, (local, tier, resumed)
+        if replay == "transfer":
+            assert local == resumed
+
+    def test_a_rebuild_is_credited_nothing_on_a_rank_already_holding_it(self):
+        """A rebuilt state (a draft window) with checkpointing off: a rank whose
+        HBM holds the producer's prompt resumes nothing (`_rebuild_boundary`
+        rebuilds only past it), and is credited nothing."""
+        bm = self._bm(
+            PAGED_COPY_RUNTIME,
+            interval=0,
+            grid="joint",
+            state_rebuild=StateRebuild(tokens=self.BLOCK, resume_read_tokens=4),
+        )
+        assert bm.prefix_resume.rebuild_tail_tokens == self.BLOCK
+        prompt = self._fresh(4 * self.CHUNK)
+        self._run(bm, prompt, True)
+        resumed = self._run(bm, prompt + self._fresh(80), True)
+        local, tier = self._credits(bm, prompt, resident=len(prompt))
+        assert (local, tier, resumed) == (0, 0, 0)
 
     def test_known_gap_a_fork_point_hit_is_over_credited(self):
         """KNOWN GAP, not a contract: two prompts sharing a 101-token head
