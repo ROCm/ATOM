@@ -225,6 +225,7 @@ class ForwardMode:
         graph_shapes: Container[tuple[int, int]] | None = None,
         tbo_decode: bool = False,
         tbo_decode_graphs: bool = False,
+        prefill_graph_eligible: bool = True,
     ) -> "ForwardMode":
         """Run the step's DP collective and settle its shape from the result.
 
@@ -256,6 +257,7 @@ class ForwardMode:
             scheduled_tokens=scheduled_tokens,
             scheduled_bs=scheduled_bs,
             is_prefill=is_prefill,
+            prefill_graph_eligible=prefill_graph_eligible,
             tbo_on=tbo_on,
             running_tokens_per_dp_rank=running_tokens_per_dp_rank,
             needs_eager=step_needs_eager,
@@ -386,10 +388,10 @@ class ForwardMode:
 
     @staticmethod
     def _pad_to_token_graph(graphable, sync, running_tokens_per_dp_rank) -> int:
-        """On a step some rank prefills, raise every rank's running tokens in
-        ``running_tokens_per_dp_rank`` to the prefill bucket holding the
-        group's largest (`TokenGraph.bucket`) and return that bucket, 0 for
-        none.
+        """Pad all ranks to the smallest recorded prefill bucket that fits
+        the group's largest rank. Return the bucket width, or zero if the
+        step cannot use graphs, no rank can start prefill replay, or no
+        recorded bucket fits.
 
         One bucket for every rank, a decoding one and an idle rank's dummy step
         included: a recording's collectives are sized by its bucket and hold
@@ -400,7 +402,7 @@ class ForwardMode:
         still runs the decode it scheduled.
         """
         running = running_tokens_per_dp_rank
-        if not graphable or not any(sync.prefill_across_dp):
+        if not graphable or not sync.any_rank_can_start_prefill_graph:
             return 0
         group = region_graph.TokenGraph.bucket(int(running.max()), "prefill")
         if group is None:

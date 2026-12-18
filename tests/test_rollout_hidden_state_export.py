@@ -98,6 +98,57 @@ def test_configure_hidden_states_keeps_the_store_it_was_named(rollout, monkeypat
     assert layers == [1, 15]
 
 
+@pytest.fixture
+def mixed_v4_runner(load, rollout):
+    model_type = load("atom.models.deepseek_v4").DeepseekV4ForCausalLM
+    model = object.__new__(model_type)
+    torch.nn.Module.__init__(model)
+    model.model = torch.nn.Module()
+    model.model.layers = torch.nn.ModuleList([torch.nn.Identity()])
+    runner = _runner(rollout, model)
+    runner.config = types.SimpleNamespace(enable_mixed_prefill_decode=True)
+    return runner
+
+
+def test_recorded_mixed_prefill_refuses_hook_export(load, mixed_v4_runner, monkeypatch):
+    runner = mixed_v4_runner
+    region_graph = load("atom.utils.region_graph")
+    context = types.SimpleNamespace(context=types.SimpleNamespace(is_prefill=True))
+    monkeypatch.setattr(
+        region_graph.forward_context, "get_forward_context", lambda: context
+    )
+    monkeypatch.setattr(region_graph, "graph_pool", lambda: None)
+    monkeypatch.setattr(region_graph, "drain_nccl_works", lambda: None)
+
+    def record_on_cpu(forward, *args, pool=None):
+        output = forward(*args)
+        return types.SimpleNamespace(replay=output.clone), output
+
+    monkeypatch.setattr(region_graph.TokenGraph, "_record", staticmethod(record_on_cpu))
+    graph = region_graph.TokenGraph()
+    graph.record(torch.clone, (torch.zeros(24, 1),))
+    assert 24 in region_graph.TokenGraph.captured_sizes("prefill")
+    with pytest.raises(ValueError, match="decoder-layer hooks"):
+        runner.configure_hidden_states([0], {"store_qualname": "builtins.dict"})
+    assert not runner._extract_mode
+    assert not hasattr(runner, "_mooncake_store")
+    assert not runner.model.model.layers[0]._forward_hooks
+
+
+def test_hook_export_keeps_mixed_prefill_widths_empty_on_wake(
+    mixed_v4_runner, monkeypatch
+):
+    from atom.utils import envs
+
+    runner = mixed_v4_runner
+    monkeypatch.setattr(envs, "ATOM_TOKEN_GRAPH_SIZES", (24, 48))
+    monkeypatch.setattr(runner, "warmup_max_tokens", lambda: 48)
+    assert runner._prefill_token_graph_sizes() == [48, 24]
+    runner.configure_hidden_states([0], {"store_qualname": "builtins.dict"})
+    assert runner._use_hook_capture
+    assert runner._prefill_token_graph_sizes() == []
+
+
 def _batch():
     return types.SimpleNamespace(
         scheduled_tokens=np.array([5, 6, 8, 10, 12]),

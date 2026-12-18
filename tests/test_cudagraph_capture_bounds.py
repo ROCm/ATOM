@@ -169,21 +169,131 @@ def test_sp_token_graphs_are_bucketed_by_step_rows(monkeypatch, load, model_runn
     model.model.__dict__["_token_graph"].release_graphs()
 
 
-def test_memory_guard_skips_a_bucket_any_pcp_rank_cannot_fit(monkeypatch, model_runner):
-    # A rank with ample free memory must still skip the bucket a peer skips,
-    # or the peers' captured collectives pair mismatched buckets.
-    groups = {"get_dp_group": 1, "get_pcp_group": 4}
-    for name, size in groups.items():
-        group = SimpleNamespace(world_size=size, cpu_group=name)
-        monkeypatch.setattr(model_runner, name, lambda group=group: group)
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (40 << 30, 80 << 30))
-    reduced = []
+@pytest.mark.parametrize("axis", ["tp", "dp", "pcp"])
+def test_token_buckets_match_on_peers_with_different_free_memory(
+    monkeypatch, model_runner, axis
+):
+    free_bytes = [40 << 30, (15 << 30) // 2]
+    for name in ("tp", "dp", "pcp"):
+        size = len(free_bytes) if name == axis else 1
+        group = SimpleNamespace(
+            world_size=size, ranks=list(range(size)), cpu_group=name
+        )
+        monkeypatch.setattr(
+            model_runner, f"get_{name}_group", lambda group=group: group
+        )
+    runner = SimpleNamespace(
+        rank=0,
+        config=SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                data_parallel_size=2 if axis == "dp" else 1
+            ),
+            hf_config=SimpleNamespace(hidden_size=6144),
+        ),
+    )
+    reductions = []
 
-    def all_reduce(free, op, group):
-        reduced.append(group)
-        free.fill_(5 << 30)
+    def group_min(free, group):
+        reductions.append(group)
+        return min(free, free_bytes[1 - runner.rank])
 
-    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    monkeypatch.setattr(model_runner, "group_min", group_min)
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", lambda: (free_bytes[runner.rank], 80 << 30)
+    )
+    kept = []
+    for rank in range(2):
+        runner.rank = rank
+        kept.append(
+            [
+                size
+                for size in (1024, 512, 256)
+                if model_runner.ModelRunner.token_bucket_fits_memory(runner, size)
+            ]
+        )
+
+    assert kept == [[512, 256], [512, 256]]
+    assert reductions == [axis] * 6
+
+
+def test_token_bucket_checks_free_bytes_at_the_threshold(model_runner, monkeypatch):
+    group = SimpleNamespace(ranks=[0])
+    for name in ("tp", "dp", "pcp"):
+        monkeypatch.setattr(model_runner, f"get_{name}_group", lambda: group)
+    runner = SimpleNamespace(
+        rank=0,
+        config=SimpleNamespace(
+            parallel_config=SimpleNamespace(data_parallel_size=1),
+            hf_config=SimpleNamespace(hidden_size=4096),
+        ),
+    )
+    rows = 256
+    need = 600 * 4096 * rows * 5 // 4 + (4 << 30)
+    for free in (need - 1, need):
+        monkeypatch.setattr(
+            torch.cuda, "mem_get_info", lambda available=free: (available, 80 << 30)
+        )
+        assert model_runner.ModelRunner.token_bucket_fits_memory(runner, rows) is (
+            free >= need
+        )
+
+
+def test_v4_prefill_capture_only_warms_and_records_admitted_buckets(
+    monkeypatch, model_runner, load
+):
+    votes, forwards, widths = [], [], []
+    v4 = load("atom.model_ops.attentions.deepseek_v4_attn")
+    builder = object.__new__(v4.DeepseekV4AttentionMetadataBuilder)
+    monkeypatch.setattr(builder, "build_for_token_graph_capture", lambda rows: (rows,))
+
+    def fits(rows):
+        votes.append(rows)
+        return rows <= 256
+
+    runner = SimpleNamespace(
+        rank=1,
+        attn_metadata_builder=builder,
+        _prefill_token_graph_sizes=lambda: [1024, 256],
+        token_bucket_fits_memory=fits,
+        running_tokens_per_dp_rank=SimpleNamespace(fill=widths.append),
+        _build_capture=lambda build, rows: build(rows),
+        _run_capture_prefill=lambda rows, mode: forwards.append((rows, mode)),
+    )
+    builder.model_runner = runner
+    monkeypatch.setattr(v4, "sp_local_len", lambda rows: rows)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    model_runner.ModelRunner._record_tr_graphs(runner)
+    assert votes == [1024, 256]
+    assert widths == [256]
+    assert forwards == [(256, None), (256, "record")]
+
+
+def test_speculative_dp_cap_applies_to_decode_only(monkeypatch, model_runner, load):
+    v4 = load("atom.model_ops.attentions.deepseek_v4_attn")
+    runner = object.__new__(model_runner.ModelRunner)
+    runner.config = SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_size=2)
+    )
+    runner.drafter = object()
+    runner.rank = 1
+    monkeypatch.setattr(model_runner.envs, "ATOM_TOKEN_GRAPH_DP_MAX_TOKENS", 256)
+    monkeypatch.setattr(runner, "token_bucket_fits_memory", lambda rows: rows <= 1024)
+    monkeypatch.setattr(v4, "sp_local_len", lambda rows: rows)
+    builder = object.__new__(v4.DeepseekV4AttentionMetadataBuilder)
+    builder.model_runner = runner
+    assert not runner._skip_token_bucket(256)
+    assert runner._skip_token_bucket(512)
+    assert builder.can_record_prefill_width(512)
+    assert not builder.can_record_prefill_width(2048)
+
+
+def test_simulated_tp_on_one_gpu_uses_local_memory(monkeypatch, model_runner):
+    for name in ("tp", "dp", "pcp"):
+        group = SimpleNamespace(world_size=8 if name == "tp" else 1, ranks=[0])
+        monkeypatch.setattr(
+            model_runner, f"get_{name}_group", lambda group=group: group
+        )
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (7 << 30, 80 << 30))
     runner = SimpleNamespace(
         rank=0,
         config=SimpleNamespace(
@@ -191,5 +301,6 @@ def test_memory_guard_skips_a_bucket_any_pcp_rank_cannot_fit(monkeypatch, model_
             hf_config=SimpleNamespace(hidden_size=6144),
         ),
     )
-    assert model_runner.ModelRunner._skip_token_bucket(runner, 1024)
-    assert reduced == ["get_pcp_group"]
+    fits = model_runner.ModelRunner.token_bucket_fits_memory
+    assert not fits(runner, 1024)
+    assert fits(runner, 512)

@@ -1438,6 +1438,7 @@ def _budgeted_runner(
     keeps_request_state,
     kv_transfer_config=None,
     state_transfer_slots=0,
+    record_mixed=False,
 ):
     """A runner whose `get_num_blocks` profiles a mixed step on CPU stand-ins;
     returns it and the `profile_mixed_memory` mock."""
@@ -1475,6 +1476,10 @@ def _budgeted_runner(
     runner.config = SimpleNamespace(
         hf_config=SimpleNamespace(head_dim=128),
         enable_mixed_prefill_decode=True,
+        disagg_is_decode=False,
+        compilation_config=SimpleNamespace(cudagraph_capture_sizes=[1, 2, 4]),
+        parallel_config=SimpleNamespace(data_parallel_size=1),
+        max_num_batched_tokens=64,
         enforce_eager=False,
         max_num_seqs=4,
         max_model_len=64,
@@ -1487,6 +1492,8 @@ def _budgeted_runner(
     )
     runner.drafter = SimpleNamespace(uses_confidence_schedule=True, mtp_k=7)
     runner._tr_hybrid_active = lambda: False
+    runner._token_graph_bytes_per_token = lambda: gib // 2
+    runner._prefill_token_graph_sizes = lambda: [4, 2]
     runner._dspark_capture_q_buckets = lambda q: [1, 2, 4, 8]
     runner._sub_pool_specs = lambda: [page_pool(gib)] + (
         [state_pool(STATE_SLOT_CLASS, 512, entries_per_req=1)] if paged_state else []
@@ -1494,6 +1501,7 @@ def _budgeted_runner(
     runner.attn_metadata_builder = SimpleNamespace(
         state_owner=None,
         state_transfer_slots=lambda: state_transfer_slots,
+        supports_token_graph=record_mixed,
         state_transfer=lambda: (
             StateTransfer.copy("test-layout")
             if paged_state
@@ -1528,9 +1536,11 @@ def _budgeted_runner(
 @pytest.mark.parametrize("keeps_request_state", [False, True])
 @pytest.mark.parametrize("paged_state", [False, True])
 @pytest.mark.parametrize("daemon_extra_gib", [0, 3])
+@pytest.mark.parametrize("record_mixed", [False, True])
 def test_mixed_profile_is_not_charged_to_graph_pools(
     monkeypatch,
     caplog,
+    record_mixed,
     paged_state,
     daemon_extra_gib,
     keeps_request_state,
@@ -1542,14 +1552,35 @@ def test_mixed_profile_is_not_charged_to_graph_pools(
         paged_state=paged_state,
         daemon_extra_gib=daemon_extra_gib,
         keeps_request_state=keeps_request_state,
+        record_mixed=record_mixed,
     )
     with caplog.at_level("INFO", logger="atom"):
         result = runner.get_num_blocks()
     # 180 GiB budget - 112 live - 2 non-torch - 1.6 graphs - 4 safety.
-    assert result["num_kvcache_blocks"] == 60
     assert result["keeps_request_state"] is keeps_request_state
+    # Optional recordings use only the headroom left after KV allocation.
+    assert result["num_kvcache_blocks"] == 60
     assert profile.call_count == 1
     assert sum("Memory budget:" in r.message for r in caplog.records) == 1
+
+
+@pytest.mark.parametrize("widths", [[], [2, 1], [8], [64]])
+def test_optional_graph_sizes_preserve_kv_near_the_state_floor(
+    monkeypatch, runner_module, widths
+):
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=True,
+        daemon_extra_gib=0,
+        keeps_request_state=True,
+        record_mixed=bool(widths),
+    )
+    # Leave room for the mandatory request slots, the null page and one
+    # usable PAGE entry. A graph reservation here could prevent serving.
+    runner.config.gpu_memory_utilization = 0.61
+    runner._prefill_token_graph_sizes = lambda: widths
+    assert runner.get_num_blocks()["num_kvcache_blocks"] == 2
 
 
 def test_get_num_blocks_checks_the_connector_reserve_on_the_agreed_free(

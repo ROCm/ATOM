@@ -3480,6 +3480,10 @@ class ModelRunner:
             graph_shapes=self._producer_graph_shapes(),
             tbo_decode=self.config.enable_tbo_decode,
             tbo_decode_graphs=self.tbo_decode_graphs,
+            prefill_graph_eligible=(
+                batch.has_prefill
+                and self.attn_metadata_builder.can_start_prefill_graph(batch)
+            ),
         )
         forward_mode = self._cut_ubatches(forward_mode, batch)
         # The step's DP sync, identical on every rank, for readers after the
@@ -3714,7 +3718,9 @@ class ModelRunner:
                 self._pp_index_topk,
             )
 
-    def _padded_inputs(self, forward_mode: ForwardMode):
+    def _padded_inputs(
+        self, forward_mode: ForwardMode, positions: torch.Tensor | None = None
+    ):
         """The step's ids and positions at the height it runs, whatever its
         phase: metadata and collectives already use `running_tokens`, so the
         model's activations take that height too, with legal ids/positions
@@ -3722,11 +3728,19 @@ class ModelRunner:
         scheduled = forward_mode.scheduled_tokens
         running = forward_mode.running_tokens
         ids = self.forward_vars["input_ids"].gpu[:running]
-        positions = (
-            self._mrope_positions_view(running)
-            if self.use_mrope
-            else self.forward_vars["positions"].gpu[:running]
-        )
+        if positions is None or positions.shape[-1] != running:
+            bank = (
+                self._mrope_positions_view(running)
+                if self.use_mrope
+                else self.forward_vars["positions"].gpu[:running]
+            )
+            if positions is None or positions.is_set_to(bank[..., :scheduled]):
+                positions = bank
+            else:
+                # The builder supplied a separate position tensor. The
+                # drafter keeps its live view while the target gets padding.
+                assert positions.shape[-1] == scheduled
+                positions = torch.nn.functional.pad(positions, (0, running - scheduled))
         assert ids.shape[0] == running and positions.shape[-1] == running
         if running > scheduled:
             # The builders publish `positions` (and the MRoPE plane) out to
@@ -3815,7 +3829,7 @@ class ModelRunner:
             # still replay a token graph (`ForwardMode.token_graph`).
             with record_function(label):
                 if forward_mode.running_tokens > forward_mode.scheduled_tokens:
-                    input_ids, positions = self._padded_inputs(forward_mode)
+                    input_ids, positions = self._padded_inputs(forward_mode, positions)
                 # The multimodal runtime owns request leases and span scatter.
                 # Only the first PP stage embeds tokens; later stages receive
                 # hidden states.
@@ -4996,10 +5010,12 @@ class ModelRunner:
         whole-forward graph, which the runner then does not build."""
         if self.enforce_eager:
             return False
-        # Driven by --cudagraph-mode (default FULL -> manual capture, unchanged).
-        # TR_HYBRID / FULL_AND_TR_HYBRID -> token graphs.
         mode = getattr(self.config.compilation_config, "cudagraph_mode", None)
-        return mode is not None and mode.uses_tr_hybrid()
+        return (
+            mode is not None
+            and mode.uses_tr_hybrid()
+            and self.attn_metadata_builder.supports_decode_token_graph
+        )
 
     def _dspark_capture_q_buckets(self, full_q: int) -> list[int]:
         """DSpark query-length buckets to capture graphs for (paper Phase 2).
@@ -5042,22 +5058,7 @@ class ModelRunner:
         return per_token
 
     def _skip_token_bucket(self, running_tokens: int) -> bool:
-        """Whether to skip recording a token bucket of ``running_tokens`` rows.
-
-        Two guards, both DP-safe (the decision must be identical on every rank,
-        else the ranks' capture loops record different buckets and a recorded
-        collective couples mismatched running_tokens -> "batch_id_per_q_token
-        len < T"):
-
-        1. DP+spec hard cap: big bs*q buckets never run under DP but bloat the
-           pool and don't overlap comm, so cap at ATOM_TOKEN_GRAPH_DP_MAX_TOKENS.
-        2. Memory guard: skip a bucket whose estimated capture footprint won't
-           fit in free GPU memory (adapts to GPU size / config, no hardcoded
-           cap). DP amplifies the retained per-token footprint (MoE all_gather
-           ~dp_size x tokens); scale the slope by dp**0.6 to match
-           _estimate_cudagraph_overhead. Free is min-reduced across the DP and
-           PCP groups so all ranks skip the same set.
-        """
+        """A speculative decode can also decline wide buckets under DP."""
         dp_size = self.config.parallel_config.data_parallel_size
         if dp_size > 1 and hasattr(self, "drafter"):
             dp_cap = envs.ATOM_TOKEN_GRAPH_DP_MAX_TOKENS
@@ -5070,20 +5071,25 @@ class ModelRunner:
                         dp_cap,
                     )
                 return True
+        return not self.token_bucket_fits_memory(running_tokens)
 
+    def token_bucket_fits_memory(self, running_tokens: int) -> bool:
+        """Whether every TP, DP and PCP peer has room for this recording."""
         # Memory guard slope: capture footprint grows ~linearly with hidden size.
         # Empirically ~600 bytes/token per hidden-dim (0.004GB/token measured at
         # hidden=7168 -> 0.004*2**30/7168 = 599B, rounded).
         _GUARD_BYTES_PER_TOKEN_PER_DIM = 600
         slope = _GUARD_BYTES_PER_TOKEN_PER_DIM * self.config.hf_config.hidden_size
+        dp_size = self.config.parallel_config.data_parallel_size
         if dp_size > 1:
             slope *= float(dp_size) ** 0.6
         free = torch.cuda.mem_get_info()[0]
-        for group in (get_dp_group(), get_pcp_group()):
-            if group.world_size > 1:
+        for group in (get_tp_group(), get_dp_group(), get_pcp_group()):
+            # Simulated TP changes world_size but keeps the physical ranks.
+            if len(group.ranks) > 1:
                 free = group_min(free, group.cpu_group)
         need = slope * running_tokens * 1.25 + (4 << 30)
-        if (free >> 30) < (int(need) >> 30):
+        if free < need:
             if self.rank == 0:
                 logger.info(
                     "TR_HYBRID skip running_tokens=%d: free=%.1fGB < need=%.1fGB",
@@ -5091,8 +5097,8 @@ class ModelRunner:
                     free / 1e9,
                     need / 1e9,
                 )
-            return True
-        return False
+            return False
+        return True
 
     @torch.inference_mode()
     def capture_cudagraph(self):
@@ -5537,18 +5543,25 @@ class ModelRunner:
         # graphs' pool; nothing holds them now.
         release_eager_cache()
 
-    def _record_tr_graphs(self) -> None:
-        """Record the model's token graphs (`atom/utils/region_graph.py`) at
-        each prefill bucket of `ATOM_TOKEN_GRAPH_SIZES`, on the builder's
-        synthetic prompt: one warmup forward, then one recording forward."""
-        builder = self.attn_metadata_builder
+    def _prefill_token_graph_sizes(self) -> list[int]:
         limit = self.warmup_max_tokens()
-        # Largest first: each module's buckets share one pool and one input
-        # buffer, which the first recording sizes (`TokenGraph`).
-        sizes = sorted(
+        return sorted(
             {n for n in envs.ATOM_TOKEN_GRAPH_SIZES if 0 < n <= limit}, reverse=True
         )
+
+    def _record_tr_graphs(self) -> None:
+        """Record prefill token graphs at candidate widths the builder admits.
+
+        Each admitted width gets one warmup forward and one recording forward
+        on the builder's synthetic prompt.
+        """
+        builder = self.attn_metadata_builder
+        # Largest first: each module's buckets share one pool and one input
+        # buffer, which the first recording sizes (`TokenGraph`).
+        sizes = self._prefill_token_graph_sizes()
         for running_tokens in sizes:
+            if not builder.can_record_prefill_width(running_tokens):
+                continue
             # Every rank records this bucket at once and replays it only
             # together, a decoding rank included (`ForwardMode.
             # _pad_to_token_graph`), so the recording's collectives -- the
