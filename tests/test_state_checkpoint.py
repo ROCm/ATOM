@@ -5709,6 +5709,16 @@ class TestPrefixResume:
         assert bm.prefix_resume.rebuild_tail_tokens == 12
         assert bm.prefix_resume.anchor_grid_tokens == 2 * BLOCK
 
+    def test_a_bounded_replay_needs_no_checkpoint(self):
+        """DeepSeek-V4's bounded replay keeps PAGE checkpoints, yet a hit
+        without one replays rather than recomputes (`_replay_hit`)."""
+        bm = make_block_manager(
+            paged_copy_config(state_replay_tokens=4 * BLOCK),
+            state_runtime=PAGED_COPY_RUNTIME,
+        )
+        assert bm.paged_state_checkpoints is not None
+        assert not bm.prefix_resume.needs_checkpoint
+
     def test_anchor_backoff_covers_a_midstep_snap(self):
         """A readable forward on a 4-block grid files the anchor up to three
         blocks lower (`snap_midstep_position`)."""

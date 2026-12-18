@@ -434,19 +434,28 @@ def test_a_returning_session_is_credited_only_what_its_state_resumes(
 
 
 @pytest.mark.parametrize(
-    "resume,charged",
+    "resume,gained",
     [
-        (_resume(0, needs=False), 70_000 - 65_536),
-        (_resume(0), 70_000),
-        (_resume(8192), 70_000 - 65_280),
+        (_resume(0, needs=False), 65_536),
+        # The anchor of the 65536-token prefix: 65408 floored to 256.
+        (_resume(8192), 65_280),
+        # Checkpointing off: the owner's prefix restores nothing, so the
+        # session stays on the lightest rank, the prefix refused as too small.
+        (_resume(0), 0),
     ],
 )
-def test_a_session_following_a_prefix_is_credited_only_what_its_state_resumes(
-    monkeypatch, resume, charged
+def test_a_session_follows_a_prefix_only_for_what_its_state_resumes(
+    monkeypatch, resume, gained
 ):
     mgr = _mgr(monkeypatch)
     mgr._record_ready_payload({"prefix_resume": resume})
     _, owner = _first_session(mgr)
     mgr._rank_tokens[owner] = 20_000
-    assert _route(mgr, _Seq(2, 70_000, session="child")) == owner
-    assert mgr._seq_load[2][2] == charged
+    rank = _route(mgr, _Seq(2, 70_000, session="child"))
+    assert mgr._seq_load[2][2] == 70_000 - gained
+    if gained:
+        assert rank == owner
+        assert _counters(mgr) == {**NOTHING, "follows": 1, "gained_tokens": gained}
+    else:
+        assert rank == 1 - owner
+        assert _counters(mgr) == {**NOTHING, "refused_threshold": 1}

@@ -903,8 +903,17 @@ class CoreManager:
                 )
             return
         before = router.tier
-        router.tier = before.with_prefix_resume(resume)
-        if before.credits_local and not router.tier.credits_local:
+        router.tier = tier = before.with_prefix_resume(resume)
+        if tier.rebuild_tail_tokens:
+            if before.credits_local and not tier.credits_local:
+                logger.warning(
+                    "Shared-prefix DP routing credits no prefix a rank holds "
+                    "itself: state checkpointing is off "
+                    "(--state-checkpoint-interval-tokens resolves to 0). A tier "
+                    "load is still credited up to where the state is rebuilt "
+                    "on the load"
+                )
+        elif before.credits_local and not tier.credits_local:
             logger.warning(
                 "Shared-prefix DP routing credits no cached prefix: the "
                 "model's per-request state is resumed only from a checkpoint, "
@@ -913,7 +922,7 @@ class CoreManager:
                 "still keeps a request on its prefix's rank, for no reuse: use "
                 "--dp-load-balance least_tokens, or turn checkpointing on"
             )
-        elif before.restores_state and not router.tier.restores_state:
+        elif before.restores_state and not tier.restores_state:
             logger.warning(
                 "Shared-prefix DP routing credits no offload tier load: the "
                 "tier keeps state images on its chunk grid only, and no "

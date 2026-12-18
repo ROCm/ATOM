@@ -40,7 +40,8 @@ class PrefixOwnerSessionPolicy(SessionPolicy):
 
     A new session goes to the rank holding the longest completed prefix of its
     prompt instead of to the lightest rank when that rank holds at least
-    `owner_tokens` more of it than the lightest one, and has at most
+    `owner_tokens` more of it than the lightest one, counting of each rank's
+    prefix only what a resume restores (`resumable_local`), and has at most
     `owner_extra_reqs` more requests in flight than the least loaded rank.
 
     `counters`: the new sessions placed, how many of them followed a prefix
@@ -110,12 +111,15 @@ class PrefixOwnerSessionPolicy(SessionPolicy):
         counters = self.counters
         counters["new_sessions"] += 1
         lightest = route.rank
-        hits = self.index.confirmed_hits(seq, self.rank_count)
-        if hits:
+        held = self.index.confirmed_hits(seq, self.rank_count)
+        if held:
+            # Weighed by what a resume restores of each rank's prefix, the
+            # credit below; ties on it go to the longer prefix.
+            hits = {r: self.resumable_local(tokens) for r, tokens in held.items()}
             reqs = self.load_reqs()
-            rank = max(hits, key=lambda r: (hits[r], -reqs[r], -r))
+            rank = max(hits, key=lambda r: (hits[r], held[r], -reqs[r], -r))
             gained = hits[rank] - hits.get(lightest, 0)
-            if rank != lightest and gained > 0:
+            if rank != lightest and held[rank] > held.get(lightest, 0):
                 if gained < self.owner_tokens:
                     counters["refused_threshold"] += 1
                 elif reqs[rank] - min(reqs[: self.rank_count]) > self.owner_extra_reqs:
@@ -124,9 +128,7 @@ class PrefixOwnerSessionPolicy(SessionPolicy):
                     counters["follows"] += 1
                     counters["gained_tokens"] += gained
                     self.owners[seq.dp_session_id] = rank
-                    route = Route(
-                        rank, route.decision, self.resumable_local(hits[rank])
-                    )
+                    route = Route(rank, route.decision, hits[rank])
         return route
 
     def _log(self) -> None:

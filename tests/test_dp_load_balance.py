@@ -1601,6 +1601,10 @@ def test_a_store_hit_is_credited_only_up_to_a_restorable_state(resume, queued):
         # anchor is never stored, the 8192 rung below the hit is.
         (_resume(8192, backoff=128, grid=128), 16640 - 8192),
         (_resume(-1, backoff=128, grid=128), 16640),
+        # Rungs every 8064 = 15 * 512 + 384 tokens are off the chunk grid too:
+        # nothing is stored. (Credited on the rung grid instead, the hit would
+        # load floor(16256 / 8064) * 8064 = 16128 -> 15872 tokens, queuing 768.)
+        (_resume(8064, backoff=128, grid=128), 16640),
         # Hash block as large as the chunk: every anchor is on the grid.
         (_resume(8192, backoff=512, grid=512), 16640 - 15872),
     ],
@@ -1639,6 +1643,37 @@ def test_ranks_reporting_different_prefix_resumes_refuse_to_start():
     mgr._record_ready_payload({"prefix_resume": _resume(8192)})
     with pytest.raises(ValueError, match="DP ranks disagree"):
         mgr._record_ready_payload({"prefix_resume": _resume(-1)})
+
+
+@pytest.mark.parametrize(
+    "tier_chunk,resume,warned",
+    [
+        (None, _resume(0), "least_tokens"),
+        (None, _resume(0, tail=128), "rebuilt on the load"),
+        (512, _resume(-1, backoff=128, grid=128), "chunk grid only"),
+        (512, _resume(-1, tail=128, backoff=128, grid=128), None),
+    ],
+)
+def test_startup_warnings_keep_the_credit_a_rebuilt_state_still_gets(
+    caplog, tier_chunk, resume, warned
+):
+    """A state rebuilt on a tier load is still credited that load: no warning
+    says otherwise, or advises a policy that would drop it."""
+    from atom.kv_transfer.offload.tier import OffloadTierProfile
+
+    tier = (
+        _store_tier()
+        if tier_chunk is None
+        else OffloadTierProfile(True, 512, load_chunk_tokens=tier_chunk)
+    )
+    mgr = _make_spread_mgr(n_ranks=2, tier=tier)
+    with caplog.at_level("WARNING", logger="atom"):
+        mgr._record_ready_payload({"prefix_resume": resume})
+    messages = [record.getMessage() for record in caplog.records]
+    if warned is None:
+        assert not messages
+    else:
+        assert len(messages) == 1 and warned in messages[0], messages
 
 
 def test_a_manager_without_a_prefix_router_records_the_prefix_resume():
