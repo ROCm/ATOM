@@ -82,6 +82,9 @@ def test_native_v4_teacher_weights(tmp_path, indexed):
         "mtp.0.lm_head.weight": torch.zeros(3, 2),
         "mtp.0.embed_tokens.weight": torch.zeros(3, 2),
         "layers.0.attn_norm.weight": torch.zeros(2),
+        "lm_head.weight": torch.zeros(3, 2),
+        "model.embed_tokens.weight": torch.zeros(3, 2),
+        "model.norm.weight": torch.zeros(2),
     }
     if indexed:
         shards = tmp_path / "shards"
@@ -197,7 +200,35 @@ def test_teacher_loads_unique_wrapped_weights_among_mtp_weights(tmp_path):
         torch.testing.assert_close(actual, expected)
 
 
-def test_teacher_reads_qwen35_text_backbone_weights(tmp_path):
+@pytest.mark.parametrize(
+    ("model_type", "head_key", "embed_key", "norm_key"),
+    [
+        pytest.param(
+            "qwen3_5_text",
+            "lm_head.weight",
+            "model.language_model.embed_tokens.weight",
+            "model.language_model.norm.weight",
+            id="qwen35-text",
+        ),
+        pytest.param(
+            "qwen3",
+            "language_model.lm_head.weight",
+            "language_model.model.embed_tokens.weight",
+            "language_model.model.norm.weight",
+            id="wrapped-hf",
+        ),
+        pytest.param(
+            "qwen3",
+            "model.lm_head.weight",
+            "embed_tokens.weight",
+            "model.norm.weight",
+            id="bare-embedding",
+        ),
+    ],
+)
+def test_teacher_prefers_hf_weights_over_auxiliary(
+    tmp_path, model_type, head_key, embed_key, norm_key
+):
     from safetensors.torch import save_file
 
     head = torch.ones(3, 2)
@@ -205,15 +236,16 @@ def test_teacher_reads_qwen35_text_backbone_weights(tmp_path):
     norm = torch.full((2,), 3.0)
     save_file(
         {
-            "lm_head.weight": head,
-            "model.language_model.embed_tokens.weight": embed,
-            "model.language_model.norm.weight": norm,
+            head_key: head,
+            embed_key: embed,
+            norm_key: norm,
+            "auxiliary.lm_head.weight": torch.zeros_like(head),
             "auxiliary.embed_tokens.weight": torch.zeros_like(embed),
             "auxiliary.model.norm.weight": torch.zeros_like(norm),
         },
         tmp_path / "model.safetensors",
     )
-    actual_weights = _read_worker_weights(tmp_path, "qwen3_5_text")
+    actual_weights = _read_worker_weights(tmp_path, model_type)
     for actual, expected in zip(actual_weights, (head, embed, norm)):
         torch.testing.assert_close(actual, expected)
 
