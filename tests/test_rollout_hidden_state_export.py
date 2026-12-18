@@ -278,9 +278,9 @@ def test_hook_export_bypasses_warm_bytecode_only_for_extraction(load, export):
     assert model(ids, ids).shape == (3, 1)
 
 
-@pytest.mark.parametrize("mono_decode", [False, True])
+@pytest.mark.parametrize("wrapper_kind", ["native", "mono", "level1"])
 def test_v4_export_returns_native_stack_and_stores_one_pre_norm_row_per_id(
-    load, export, mono_decode
+    load, export, wrapper_kind
 ):
     v4 = load("atom.models.deepseek_v4")
 
@@ -306,7 +306,7 @@ def test_v4_export_returns_native_stack_and_stores_one_pre_norm_row_per_id(
             return torch.stack((rows, rows + 7), dim=1)
 
     model = Model()
-    if mono_decode:
+    if wrapper_kind == "mono":
         wrapper = load("atom.models.deepseek_v4.mono.dispatch").MonoDecodeModel
         session = types.SimpleNamespace(
             builder=types.SimpleNamespace(prepare_mono=lambda: None),
@@ -316,6 +316,8 @@ def test_v4_export_returns_native_stack_and_stores_one_pre_norm_row_per_id(
             ),
         )
         model = wrapper(model, session)
+    elif wrapper_kind == "level1":
+        model = torch.compile(model, backend="eager")
     runner, writes = export(model, [0])
     native = runner.forward(_batch())
     assert native.shape == (5, 2, 1)

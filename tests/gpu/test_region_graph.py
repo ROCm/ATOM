@@ -423,9 +423,17 @@ def test_mixed_rollout_export_across_graph_release_and_recapture(context, monkey
     torch.nn.Module.__init__(model)
     model.model = torch.nn.Module()
     model.model.layers = torch.nn.ModuleList([unit])
+    model.model.head = SimpleNamespace(
+        hc_head=lambda stack, fn, scale, base: stack[:, 1]
+    )
+    model.model.hc_head_fn = model.model.hc_head_scale = model.model.hc_head_base = None
     runner = object.__new__(RLHFModelRunner)
     runner.model = model
-    runner.config = SimpleNamespace(enable_mixed_prefill_decode=True)
+    runner.config = SimpleNamespace(
+        enable_mixed_prefill_decode=True,
+        prefill_context_parallel_size=1,
+        enable_tbo=False,
+    )
     runner.label = "rollout"
     runner.rank = 0
     runner.device = torch.device("cuda")
@@ -460,7 +468,12 @@ def test_mixed_rollout_export_across_graph_release_and_recapture(context, monkey
     tokens = torch.arange(24)
     inputs = tokens.to("cuda").float().unsqueeze(1).expand(-1, 64)
     expected = unit(inputs)
-    monkeypatch.setattr(model, "forward", lambda input_ids, positions: unit(input_ids))
+
+    def forward(input_ids, positions):
+        rows = unit(input_ids)
+        return torch.stack((rows, rows + 1), dim=1)
+
+    monkeypatch.setattr(model, "forward", forward)
     monkeypatch.setattr(
         ModelRunner, "forward", lambda self, batch: self.run_model(inputs, batch)
     )
@@ -475,9 +488,12 @@ def test_mixed_rollout_export_across_graph_release_and_recapture(context, monkey
     runner.forward(batch)
     prefill, decode = runner._mooncake_store.records
     assert [prefill["key"], decode["key"]] == batch.external_request_ids
-    for field in ("hidden_states", "last_hidden_states"):
-        torch.testing.assert_close(prefill[field], expected[:23])
-        torch.testing.assert_close(decode[field], expected[23:])
+    for field, rows in (
+        ("hidden_states", expected),
+        ("last_hidden_states", expected + 1),
+    ):
+        torch.testing.assert_close(prefill[field], rows[:23])
+        torch.testing.assert_close(decode[field], rows[23:])
     torch.testing.assert_close(prefill["input_ids"], tokens[:23].to("cuda"))
     torch.testing.assert_close(decode["input_ids"], tokens[23:].to("cuda"))
 
