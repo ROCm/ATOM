@@ -266,8 +266,9 @@ walle's reading of it: an undeclared `required` name is not required where
 `additionalProperties: false` forbids it (and no `patternProperties` might
 allow it), and `enum` values that the `type` forbids are dropped (the `enum`
 too, if none is left). A lone `anyOf` branch beside annotations only is read
-as the schema itself, so the grammar holds a value to it, unless a `$ref`
-points into that `anyOf`, or a nested `$id` rebases the refs below it.
+as the schema itself, so the grammar holds a value to it. Neither the `enum`
+cut nor the `anyOf` collapse is made where a `$ref` points into that `enum`
+or `anyOf`, or below a nested `$id`, which rebases the refs under it.
 
 ## Strict function tools (beta)
 

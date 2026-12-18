@@ -358,9 +358,10 @@ def canonical_tool_parameters(schema):
     ``additionalProperties: false`` and no ``patternProperties``) is dropped; ``enum`` values the
     ``type`` forbids are dropped, and the ``enum`` too if none is left. A
     lone ``anyOf`` branch beside annotations only stands for the schema, so
-    a grammar holds a value to it, unless a ``$ref`` points into that
-    ``anyOf`` (it would then name nothing), or a nested ``$id`` rebases the
-    refs below it (their paths are not the root's). Everything else is kept.
+    a grammar holds a value to it. Neither cut is made where a ``$ref``
+    points into that ``enum`` or ``anyOf`` (it would then name another entry,
+    or nothing), or below a nested ``$id``, which rebases the refs under it
+    (their paths are not the root's). Everything else is kept.
     """
     pointed: dict = {}  # the local refs' paths, as a trie of segments
     stack = [schema]
@@ -380,8 +381,8 @@ def canonical_tool_parameters(schema):
 def _canonical(schema, at: dict | None, collapse: bool, root: bool = False):
     """``canonical_tool_parameters`` for a node; ``at``, the refs' trie under
     its path, or None where no ref reaches below it; ``collapse``, whether a
-    lone ``anyOf`` may stand for its branch: not at or below a nested ``$id``,
-    which rebases the refs under it."""
+    lone ``anyOf`` may stand for its branch and an ``enum`` be cut: not at or
+    below a nested ``$id``, which rebases the refs under it."""
     if not isinstance(schema, dict):
         return schema
     collapse = collapse and (root or "$id" not in schema)
@@ -420,6 +421,7 @@ def _canonical(schema, at: dict | None, collapse: bool, root: bool = False):
         isinstance(out.get("enum"), list)
         and isinstance(kinds, list)
         and all(k in (*_TYPES, "integer") for k in kinds)
+        and collapse  # below a nested $id the refs' paths are not the root's
         and not (at and "enum" in at)  # a ref into an entry must keep naming it
     ):
         checker = Draft202012Validator.TYPE_CHECKER
