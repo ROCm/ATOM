@@ -763,7 +763,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the process (see atom/model_ops/sparse_indexer_chunk.py).
     # It also sizes the logits workspace (counted in the KV budget) to the larger
     # of the decode and prefill planes (packed FP8 prefill rows, or with an FP4
-    # index cache at DCP 1 a step's rows at max_model_len); a lower budget adds
+    # index cache at DCP 1 a step's rows at max_model_len, a TP rank's share of
+    # them under the TP row split); a lower budget adds
     # launches.
     "ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB": lambda: int(
         os.getenv("ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB", "2048")
