@@ -29,9 +29,9 @@ stream's head (`_w2_head_steps`) in flight while they land, its W1 rows, then
 the rest of the stream; its MFMAs wait for the copies and follow the rest as
 it lands.
 
-On gfx1250 (`ASYNC_LDS_ARCHS`) ``ops.lds_dma`` has no buffer DMA and copies
-through registers, each copy landed before the next: the group's copies are
-``global_load_async_to_lds`` there (`_async_copy`, landed at
+On gfx1250 (`target.has_async_lds_load`) ``ops.lds_dma`` has no buffer DMA
+and copies through registers, each copy landed before the next: the group's
+copies are ``global_load_async_to_lds`` there (`_async_copy`, landed at
 ``s_wait_asynccnt``), those of a token past the batch or of ids past the
 vocabulary still through registers (their zeros). A pipelined build there
 stages its planes and statistics in LDS (`_staged`): a group's epilogue
@@ -97,10 +97,9 @@ import torch
 import triton
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-from flydsl._mlir import ir
 from flydsl._mlir.dialects import arith, llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
-from flydsl.expr.typing import Float32, Int32, Int64, T, as_ir_value
+from flydsl.expr.typing import Float32, Int32, Int64, T
 
 from atom.model_ops.spec_sampling.draft.kernel_symbols import (
     ROW_LAYOUTS,
@@ -136,7 +135,15 @@ from atom.mono.device.ops import (
     wave_of,
     xshfl,
 )
-from atom.mono.device.pointers import g_ld_words, raw, scalar_load
+from atom.mono.device.pointers import (
+    g_ld_words,
+    g_ptr,
+    ld128,
+    lds_ptr,
+    raw,
+    scalar_load,
+    st128,
+)
 from atom.mono.runtime.abi import kernarg_fields, python_signature
 from atom.mono.runtime.code_objects import compute_units
 
@@ -212,49 +219,26 @@ NEG_INF = float("-inf")
 _CURRENT_STREAM = fx.Stream(None)
 
 
-#: The targets whose group copies are gfx1250's ``global_load_async_to_lds``
-#: (ASYNCcnt): ``ops.lds_dma`` has no buffer DMA there and copies through
-#: registers, landed on return -- every copy a round trip, the group's
-#: copies one after another.
-ASYNC_LDS_ARCHS = frozenset({"gfx1250"})
-_ASYNC_LDS_INTRINSICS = {
-    4: "llvm.amdgcn.global.load.async.to.lds.b32",
-    8: "llvm.amdgcn.global.load.async.to.lds.b64",
-    16: "llvm.amdgcn.global.load.async.to.lds.b128",
-}
-
-
-def _async_lds() -> bool:
-    """Whether the target's copies are async loads to LDS (`ASYNC_LDS_ARCHS`)."""
-    return target.arch() in ASYNC_LDS_ARCHS
-
-
 def _async_copy(address, lds, size: int, offset: int = 0):
-    """``lds_dma``'s copy as gfx1250's async load to LDS: the lane's ``size``
-    bytes at its own 64-bit global ``address`` + ``offset`` into ``lds`` +
-    lane ``size`` + ``offset``, unchecked (the caller's source is in bounds),
-    landed at ``s_wait_asynccnt`` (`_copies_landed`)."""
-    lds_at = fx.Int32(fx.ptrtoint(lds)) + fx.Int32(gpu.lane_id()) * size + offset
-    llvm.call_intrinsic(
-        None,
-        _ASYNC_LDS_INTRINSICS[size],
-        [
-            llvm.IntToPtrOp(
-                ir.Type.parse("!llvm.ptr<1>"), as_ir_value(Int64(address) + offset)
-            ).result,
-            llvm.IntToPtrOp(ir.Type.parse("!llvm.ptr<3>"), as_ir_value(lds_at)).result,
-            as_ir_value(Int32(0)),
-            as_ir_value(Int32(0)),
-        ],
-        [],
-        [],
-    )
+    """``lds_dma``'s copy as the target's async load to LDS
+    (`target.has_async_lds_load`; ``lds_dma`` copies through registers
+    there, landed on return): the lane's ``size`` bytes at its own 64-bit
+    global ``address`` into ``lds`` + lane ``size``, ``offset`` (bytes, the
+    instruction's own) moving both, unchecked (the caller's source is in
+    bounds), landed at ``s_wait_asynccnt`` (`_copies_landed`)."""
+    load = {
+        4: rocdl.global_load_async_to_lds_b32,
+        8: rocdl.global_load_async_to_lds_b64,
+        16: rocdl.global_load_async_to_lds_b128,
+    }[size]
+    lds_at = fx.Int32(fx.ptrtoint(lds)) + fx.Int32(gpu.lane_id()) * size
+    load(g_ptr(address), lds_ptr(lds_at), offset)
 
 
 def _copies_landed():
     """This wave's async copies (`_async_copy`) landed, where the target
     has them."""
-    if const_expr(_async_lds()):
+    if const_expr(target.has_async_lds_load()):
         rocdl.s_wait_asynccnt(0)
 
 
@@ -270,7 +254,7 @@ def _staged(markov_rank: int, num_waves: int) -> bool:
     (`flush`) -- in place of each wave's 32-byte pieces of 16 rows, partial
     lines the memory merges slowly. A pipelined build (its trips' barrier
     publishes the rows) on a target with async copies."""
-    return _async_lds() and _is_pipelined(markov_rank, num_waves)
+    return target.has_async_lds_load() and _is_pipelined(markov_rank, num_waves)
 
 
 def _stage_row_words(num_waves: int) -> int:
@@ -290,28 +274,6 @@ def _stage_words(num_waves: int) -> int:
     rows each."""
     return GROUP_TOKENS * (
         2 * _stage_row_words(num_waves) + _stage_stat_row_words(num_waves)
-    )
-
-
-def _lds_quad_store(lds, word, quad):
-    """``quad`` (4 words) at word ``word`` of the LDS words ``lds``."""
-    at = fx.Int32(fx.ptrtoint(lds)) + fx.Int32(word) * 4
-    llvm.store(
-        as_ir_value(quad),
-        llvm.IntToPtrOp(ir.Type.parse("!llvm.ptr<3>"), as_ir_value(at)).result,
-        alignment=16,
-    )
-
-
-def _lds_quad_load(lds, word):
-    """The 4 words at word ``word`` of the LDS words ``lds``."""
-    at = fx.Int32(fx.ptrtoint(lds)) + fx.Int32(word) * 4
-    return fx.Vector(
-        llvm.load(
-            T.vec(4, T.i32),
-            llvm.IntToPtrOp(ir.Type.parse("!llvm.ptr<3>"), as_ir_value(at)).result,
-            alignment=16,
-        )
     )
 
 
@@ -665,7 +627,7 @@ def _copy_prev_ids(
             group, num_tokens, num_waves * (lane % tokens_per_wave), wave
         )
         byte = _prev_id_words(token_idx, prev_ids_stride, int64_prev_ids) * 4
-        if const_expr(_async_lds()):
+        if const_expr(target.has_async_lds_load()):
             # the token clamped into the batch: in bounds
             _async_copy(prev_ids + Int64(byte), destination, 4)
         else:
@@ -724,7 +686,7 @@ def _copy_w1(
     )
     # gfx1250's async copies (`_async_copy`) where a row's copies end at its
     # end: no copy past the table, so no resource need bound them
-    async_rows = whole and _async_lds()
+    async_rows = whole and target.has_async_lds_load()
     if const_expr(not tables.tables_int64_base and not async_rows):
         w1_rsrc = (
             rsrc(w1)
@@ -831,7 +793,7 @@ def _copy_token_base_logits(
     )
     destination_slot = base_buffer + slot * _base_token_words(num_waves, logits)
     pieces = max(piece // lane_copy_bytes, 1)
-    if const_expr(_async_lds()):
+    if const_expr(target.has_async_lds_load()):
         # async where the token is in the batch and the CTA's ids in the
         # vocabulary (the copy's every byte in bounds); else through
         # registers, its range check the zeros
@@ -892,7 +854,7 @@ def _copy_inputs(
             sources, group, base_buffer, j, lane, wave, num_waves, logits
         )
     temperature_token_idx = _group_token(group, num_tokens, lane)
-    if const_expr(_async_lds()):
+    if const_expr(target.has_async_lds_load()):
         # the token clamped into the batch: in bounds
         _async_copy(
             temperatures + Int64(temperature_token_idx * 4), temperature_buffer, 4
@@ -1405,10 +1367,10 @@ def _epilogue(
     statistics: `EPILOGUE_VMEM_STORES` stores, one more with the run maxima.
     ``fixed`` (build time): first NaN to -inf and, in the vocabulary's last
     tile, ids past it to -inf -- the rare path, taken where a lane's max is
-    NaN or the tile ends in the vocabulary. ``staging`` (the group's stage,
-    the wave and the CTA's waves; `_staged`): the plane quads and the
-    statistics land in the stage's rows instead, stored by the kernel's
-    ``flush``."""
+    NaN or the tile ends in the vocabulary. ``staging`` (the group's stage's
+    LDS byte address, the wave and the CTA's waves; `_staged`): the plane
+    quads and the statistics land in the stage's rows instead, stored by the
+    kernel's ``flush``."""
     (
         group,
         token_in_group,
@@ -1439,12 +1401,6 @@ def _epilogue(
         lane_logits, lane_top, lane_tile_ids, tile_first_global_id, scale
     )
     keys, lows = _plane_words(lane_logits)
-    # a plane's words of the group's tokens, one resource: past them the
-    # hardware drops the stores
-    num_plane_words = tokens_in_group * plane_words_per_token
-    word_offset = (
-        token_in_group * plane_words_per_token + (tile_first_id + 8 * (lane // 16)) // 2
-    )
     run = tile_ids() // 4
     if const_expr(staging is not None):
         # the group's stage (`_staged`): the token's row of each plane, the
@@ -1458,21 +1414,24 @@ def _epilogue(
         for plane_idx, half in enumerate((keys, lows)):
             for j in range_constexpr(2):
                 quad = fx.Vector.from_elements(half[4 * j : 4 * j + 4], fx.Int32)
-                _lds_quad_store(
-                    stage,
-                    plane_idx * GROUP_TOKENS * row_words + row_word + run * j,
-                    quad,
-                )
-    for plane, half in (
-        () if staging is not None else ((keys_out, keys), (lows_out, lows))
-    ):
-        plane_rsrc = rsrc(
-            plane + Int64(first_token) * Int64(plane_words_per_token) * 4,
-            num_plane_words * 4,
+                word = plane_idx * GROUP_TOKENS * row_words + row_word + run * j
+                st128(stage + 4 * word, quad)
+    else:
+        # a plane's words of the group's tokens, one resource: past them the
+        # hardware drops the stores
+        num_plane_words = tokens_in_group * plane_words_per_token
+        word_offset = (
+            token_in_group * plane_words_per_token
+            + (tile_first_id + 8 * (lane // 16)) // 2
         )
-        for j in range_constexpr(2):
-            quad = fx.Vector.from_elements(half[4 * j : 4 * j + 4], fx.Int32)
-            _store(quad, plane_rsrc, num_plane_words, word_offset + run * j, live)
+        for plane, half in ((keys_out, keys), (lows_out, lows)):
+            plane_rsrc = rsrc(
+                plane + Int64(first_token) * Int64(plane_words_per_token) * 4,
+                num_plane_words * 4,
+            )
+            for j in range_constexpr(2):
+                quad = fx.Vector.from_elements(half[4 * j : 4 * j + 4], fx.Int32)
+                _store(quad, plane_rsrc, num_plane_words, word_offset + run * j, live)
     if const_expr(run_max_keys is not None):
         run_max, run_max_index = _run_max_word(keys, lane)
         # two run maxima a word: a token's plane_ids / RUN_IDS / 2 words
@@ -1494,22 +1453,21 @@ def _epilogue(
     stat = fx.Vector.from_elements(
         [top.bitcast(Int32), total.bitcast(Int32), best, Int32(0)], fx.Int32
     )
-    num_stats_words = tokens_in_group * num_tiles * STAT_WORDS
-    stats_rsrc = rsrc(
-        stats + Int64(first_token) * Int64(num_tiles * STAT_WORDS) * 4,
-        num_stats_words * 4,
-    )
     if const_expr(staging is not None):
         # both lane groups hold the token's statistics: each writes them
         # (one value a word), to its token's row of the stage's statistics
-        _lds_quad_store(
-            stage,
+        word = (
             2 * GROUP_TOKENS * row_words
             + row * _stage_stat_row_words(num_waves)
-            + wave * STAT_WORDS,
-            stat,
+            + wave * STAT_WORDS
         )
+        st128(stage + 4 * word, stat)
     else:
+        num_stats_words = tokens_in_group * num_tiles * STAT_WORDS
+        stats_rsrc = rsrc(
+            stats + Int64(first_token) * Int64(num_tiles * STAT_WORDS) * 4,
+            num_stats_words * 4,
+        )
         lead = live & (lane < 16)
         _store(
             stat,
@@ -1890,8 +1848,10 @@ def _build(
         staged = _staged(markov_rank, num_waves)
 
         def stage_of(group):
-            """Group ``group``'s stage (`_staged`): one of two."""
-            return lds.stage.ptr + (group % 2) * _stage_words(num_waves)
+            """Group ``group``'s stage (`_staged`), one of two: its LDS byte
+            address."""
+            stage_bytes = 4 * _stage_words(num_waves)
+            return fx.Int32(fx.ptrtoint(lds.stage.ptr)) + (group % 2) * stage_bytes
 
         def staging_of(group):
             """`_epilogue`'s staging of group ``group``: its stage, where the
@@ -1926,10 +1886,8 @@ def _build(
                 )
                 for k in range_constexpr(GROUP_TOKENS // num_waves // rows_a_store):
                     token = num_waves * (rows_a_store * k + lane // row_quads) + wave
-                    words = _lds_quad_load(
-                        stage,
-                        (plane_idx * GROUP_TOKENS + token) * row_words + 4 * quad,
-                    )
+                    word = (plane_idx * GROUP_TOKENS + token) * row_words + 4 * quad
+                    words = ld128(stage + 4 * word)
                     _store(
                         words,
                         plane_rsrc,
@@ -1943,13 +1901,13 @@ def _build(
             stat_token = num_waves * (lane // num_waves) + wave
             cta_tile = lane % num_waves
             first_tile = fx.block_idx.x * num_waves
-            stat = _lds_quad_load(
-                stage,
+            word = (
                 2 * GROUP_TOKENS * row_words
                 + fx.min(stat_token, GROUP_TOKENS - 1)
                 * _stage_stat_row_words(num_waves)
-                + cta_tile * STAT_WORDS,
+                + cta_tile * STAT_WORDS
             )
+            stat = ld128(stage + 4 * word)
             num_stats_words = tokens_in_group * num_tiles * STAT_WORDS
             stats_rsrc = rsrc(
                 stats + Int64(first_token) * Int64(num_tiles * STAT_WORDS) * 4,
@@ -1967,7 +1925,10 @@ def _build(
 
         def stage_landed():
             """This wave's stage stores landed, ahead of the barrier that
-            publishes them, where the build stages its planes."""
+            publishes them, where the build stages its planes. An inline asm
+            with a memory clobber, as ``ops._lds_copy``'s wait:
+            ``rocdl.s_wait_dscnt`` is memory-free to LLVM's IR passes, which
+            could move the stores past it."""
             if const_expr(staged):
                 llvm.inline_asm(
                     None, [], "s_wait_dscnt 0", "~{memory}", has_side_effects=True
@@ -2043,7 +2004,7 @@ def _build(
                 # group ``next_group``'s copies and the ids after them landed:
                 # past the first trip, the stores of the epilogue issued
                 # behind them, if this wave's tile stored any
-                if const_expr(_async_lds()):
+                if const_expr(target.has_async_lds_load()):
                     # the copies count apart from the stores: the epilogues'
                     # stores stay in flight, no trip waits for them
                     _copies_landed()
@@ -2092,7 +2053,7 @@ def _build(
                 # group ``group``'s copies and group ``group + 1``'s ids
                 # landed: only the last group's stores, if this wave's tile
                 # stored any, are issued behind them
-                if const_expr(_async_lds()):
+                if const_expr(target.has_async_lds_load()):
                     _copies_landed()
                 elif tile_live:
                     vector_memory_landed(0, EPILOGUE_VMEM_STORES + int(has_run_maxima))

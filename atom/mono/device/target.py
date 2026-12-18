@@ -65,6 +65,10 @@ LDS_DMA_BYTES = {
     "gfx942": (1, 2, 4),
     "gfx950": (1, 2, 4, 12, 16),
 }
+#: The targets with async loads to LDS from a lane's own global address
+#: (``global_load_async_to_lds_b32/b64/b128``, counted by ASYNCcnt): gfx1250,
+#: which has no LDS DMA.
+ASYNC_LDS_LOAD_ARCHS = frozenset({"gfx1250"})
 
 
 class CachePolicy(enum.Enum):
@@ -164,6 +168,11 @@ def has_split_counters() -> bool:
 def has_lds_dma(size: int) -> bool:
     """Whether the target has an LDS DMA of ``size`` bytes a lane."""
     return size in LDS_DMA_BYTES.get(arch(), ())
+
+
+def has_async_lds_load() -> bool:
+    """Whether the target has async loads to LDS (`ASYNC_LDS_LOAD_ARCHS`)."""
+    return arch() in ASYNC_LDS_LOAD_ARCHS
 
 
 def cta_lds_bytes() -> int:
