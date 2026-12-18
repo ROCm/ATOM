@@ -202,6 +202,7 @@ def test_routes_match_the_separate_launches(
     )
     tables = _tables(experts, redundant, 2, rank, record, flag)
     dp = (EP, rank)
+    monkeypatch.setattr(fused_route, "eplb_places", lambda _layer: True)
     monkeypatch.setattr(fused_route, "eplb_route_tables", lambda *_: tables)
     monkeypatch.setattr(fused_route, "_replica_spread", _spread(dp))
     monkeypatch.setattr(
@@ -230,6 +231,7 @@ def test_a_captured_graph_follows_the_record_flag(monkeypatch):
     stay the same."""
     rows, experts, top_k = fused_route.PLACED_RECORD_MAX_ROWS, 384, 6
     tables = _tables(experts, 8, 2, 1, True, True)
+    monkeypatch.setattr(fused_route, "eplb_places", lambda _layer: True)
     monkeypatch.setattr(fused_route, "eplb_route_tables", lambda *_: tables)
     monkeypatch.setattr(fused_route, "_replica_spread", _spread((EP, 1)))
     monkeypatch.setattr(fused_route, "pass_scheduled_tokens_gpu", lambda _r: None)
@@ -258,6 +260,7 @@ def test_a_captured_graph_follows_the_record_flag(monkeypatch):
 
 def test_wider_steps_keep_the_separate_launches(monkeypatch):
     tables = _tables(384, 8, 2, 0, True, True)
+    monkeypatch.setattr(fused_route, "eplb_places", lambda _layer: True)
     monkeypatch.setattr(fused_route, "eplb_route_tables", lambda *_: tables)
     route = fused_route.PlacedTopk(
         _layer(384, 6), torch.zeros(384, device="cuda"), SCALE

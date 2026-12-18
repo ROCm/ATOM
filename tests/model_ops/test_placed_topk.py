@@ -194,9 +194,11 @@ def test_owner_without_a_bias_keeps_the_usual_path(fr_modules, fake_aiter):
 
 
 def _serve(fr_modules, monkeypatch, tables, dp=(4, 2)):
-    """EPLB's tables and replica spread, and the pass's real-row count, as
-    `PlacedTopk` reads them for a step."""
+    """EPLB's map and tables (`tables` None: a layer it does not place) and
+    replica spread, and the pass's real-row count, as `PlacedTopk` reads them
+    for a step."""
     module = fr_modules.module
+    monkeypatch.setattr(module, "eplb_places", lambda layer: tables is not None)
     monkeypatch.setattr(module, "eplb_route_tables", lambda layer, device: tables)
     monkeypatch.setattr(module, "_replica_spread", _spread(dp))
     nvr = torch.tensor([3], dtype=torch.int32)
@@ -306,6 +308,42 @@ def test_aiter_is_asked_once_a_layout(fr_modules, fake_aiter, monkeypatch):
         assert route(fp32) is not None
     assert len(fake_aiter.asked) == 3 and len(fake_aiter.calls) == 9
     assert fake_aiter.asked[-1][0][2].dtype == torch.float32
+
+
+def test_declined_steps_build_no_tables(fr_modules, fake_aiter, monkeypatch):
+    """A step it declines before aiter -- past PLACED_MAX_ROWS, or aiter's
+    verdict cached False (another arch) -- never builds the layer's tables:
+    the separate launches it leaves the step to build them themselves."""
+    module = fr_modules.module
+    tables = _tables(fr_modules.eplb)
+    route, _ = _route(fr_modules, monkeypatch, tables)
+    built = []
+
+    def route_tables(layer, device):
+        built.append(layer)
+        return tables
+
+    monkeypatch.setattr(module, "eplb_route_tables", route_tables)
+    assert route(_logits(module.PLACED_MAX_ROWS + 1)) is None
+    assert built == [] and fake_aiter.asked == []
+    # aiter refuses: the first call builds them to ask it, no later one does.
+    fake_aiter.ok = False
+    for _ in range(3):
+        assert route(_logits(4)) is None
+    assert len(built) == 1 and len(fake_aiter.asked) == 1
+
+
+def test_aiter_gets_contiguous_logits(fr_modules, fake_aiter, monkeypatch):
+    """The verdict's key leaves the logits' layout out because aiter is only
+    handed contiguous logits: a column-strided view is copied first."""
+    route, _ = _route(fr_modules, monkeypatch, _tables(fr_modules.eplb))
+    strided = torch.randn(384, 4).to(torch.bfloat16).as_subclass(_OnGpu).t()
+    assert not strided.is_contiguous()
+    assert route(strided) is not None
+    ((asked, _),) = fake_aiter.asked
+    ((args, _),) = fake_aiter.calls
+    assert args[2].is_contiguous() and asked[2] is args[2]
+    assert torch.equal(args[2], strided)
 
 
 def test_first_route(fr_modules):
@@ -568,7 +606,7 @@ def test_v41_moe_without_eplb_gets_no_placed_topk(
 def test_v41_moe_a_layer_eplb_does_not_place(fr_modules, fake_aiter, monkeypatch):
     """EPLB on, but EPLB's own map does not place this layer (a V4.1 decoder
     layer past `eplb_layer_end`, a drafter's without include_draft_layers):
-    `eplb_route_tables` is None and the step selects and places as before,
+    `eplb_places` is False and the step selects and places as before,
     without asking aiter."""
     experts, method = _experts(fr_modules, monkeypatch, 8)
     _v41_moe(fr_modules, monkeypatch, experts)

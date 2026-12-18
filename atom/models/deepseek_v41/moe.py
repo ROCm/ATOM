@@ -99,7 +99,7 @@ class MoE(V4MoE):
             self.routed_scaling_factor,
         )
         # Where its routing is the one taken, with EPLB on and EP. Which layers
-        # EPLB places is EPLB's own map (`eplb_route_tables`), asked per step.
+        # EPLB places is EPLB's own map (`eplb_places`), asked per step.
         placed = PlacedTopk.for_layer(*route, applies=_text_only_step)
         if placed is not None:
             config = get_current_atom_config()

@@ -37,7 +37,7 @@ from collections.abc import Callable
 import torch
 from aiter.ops.topk import topk_gating_placed, topk_gating_placed_supported
 
-from atom.model_ops.eplb import _replica_spread, eplb_route_tables
+from atom.model_ops.eplb import _replica_spread, eplb_places, eplb_route_tables
 from atom.utils.forward_context import pass_scheduled_tokens_gpu
 
 try:
@@ -376,12 +376,12 @@ class PlacedTopk:
     selection bias, renormalized top-k, no shared expert in the routed call and
     nothing to widen (`to_dispatch_space` the identity). `__call__` returns
     None for a step it does not take: EPLB does not place the layer
-    (`eplb_route_tables`, asked first), the rows are not taken (none, past the
+    (`eplb_places`, asked first), the rows are not taken (none, past the
     caps above), aiter's `topk_gating_placed_supported` refuses the call (on
     another GPU, say), or the owner's routing is not plain this step.
 
     aiter's query is metadata only and the same for every step of a layout, so
-    it is asked once, at the first call with tables, and its verdict kept, keyed
+    it is asked once, at the first call it may take, and its verdict kept, keyed
     by what varies between steps: the logits' dtype and whether the pass has a
     real-row count (`num_valid_rows`). The rows up to `PLACED_MAX_ROWS` do not
     change it, and the tables and the record flag are fixed-address."""
@@ -455,11 +455,9 @@ class PlacedTopk:
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """`(weights, ids)` on the physical experts, or None for a step it does
         not take."""
-        device = router_logits.device
-        # EPLB's own map of the layers it places decides: one lookup on a
-        # layer it does not place.
-        tables = eplb_route_tables(self.layer, device)
-        if tables is None:
+        # EPLB's own map of the layers it places decides first: a membership
+        # test, no tables built for a layer it does not place.
+        if not eplb_places(self.layer):
             return None
         rows = router_logits.shape[0] if router_logits.dim() == 2 else 0
         if (
@@ -469,17 +467,21 @@ class PlacedTopk:
             or (self.applies is not None and not self.applies())
         ):
             return None
+        num_valid = pass_scheduled_tokens_gpu(rows)
+        key = (router_logits.dtype, num_valid is not None)
+        supported = self._supported.get(key)
+        if supported is False:
+            return None
+        # Only a call that may go to aiter builds the tables: a step declined
+        # above routes through `_eplb_route`, which builds them itself.
+        device = router_logits.device
+        tables = eplb_route_tables(self.layer, device)
         if (
             tables.load is not None
             and tables.recording
             and rows > PLACED_RECORD_MAX_ROWS
             and not _capturing()
         ):
-            return None
-        num_valid = pass_scheduled_tokens_gpu(rows)
-        key = (router_logits.dtype, num_valid is not None)
-        supported = self._supported.get(key)
-        if supported is False:
             return None
         logits = router_logits.contiguous()
         ids = torch.empty((rows, self.top_k), dtype=torch.int32, device=device)

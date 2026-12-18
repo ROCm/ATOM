@@ -3624,6 +3624,13 @@ class EplbRouteTables:
     recording: bool = True
 
 
+def eplb_places(layer: Any) -> bool:
+    """Whether EPLB places `layer` (`_PLACED_LAYERS`): a membership test that
+    builds nothing, for a route to ask before its other per-step checks and
+    read `eplb_route_tables` only for a call it takes."""
+    return layer in _PLACED_LAYERS
+
+
 def eplb_route_tables(layer: Any, device: torch.device) -> EplbRouteTables | None:
     """The tables `layer`'s routes are placed and recorded with: those of
     the placement EPLB places it by (`_PLACED_LAYERS`), or None where it
