@@ -382,7 +382,7 @@ class LLMEngine:
                         "status": "wedged",
                         "graphs": "failed",
                         "capture_s": time.perf_counter() - drained,
-                        "error": f"no engine answered: {exc}",
+                        "error": f"not all engines answered: {exc}",
                         "restart_required": True,
                     }
                     for i in range(self._engine_count())

@@ -233,7 +233,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Optional standalone OpenTelemetry tracing (read once per process).
     "ATOM_ENABLE_OTEL_TRACE": lambda: os.getenv("ATOM_ENABLE_OTEL_TRACE", "0").lower()
     in {"1", "true"},
-    # Opt-in gate for HTTP POST /recapture (404 when off; in-process LLMEngine.recapture() unaffected).
+    # Opt-in gate for in-place CUDA graph recapture: exposes HTTP POST /recapture
+    # (404 when off) and switches custom all-reduce to copy-in before first capture.
     "ATOM_ENABLE_RECAPTURE": lambda: os.getenv("ATOM_ENABLE_RECAPTURE", "0").lower()
     in {"1", "true"},
     "ATOM_TRACE_VERSION": lambda: os.getenv("ATOM_TRACE_VERSION", "unknown"),

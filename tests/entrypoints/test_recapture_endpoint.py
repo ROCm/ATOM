@@ -66,6 +66,16 @@ def test_recapture_route_is_404_when_disabled_by_default(monkeypatch):
     assert fake.calls == []
 
 
+def test_enabled_recapture_rejects_invalid_utf8_and_non_finite_json_with_422(server):
+    client, fake = server
+    for content in (b"\xff\xfe", b'{"timeout": NaN}', b'{"timeout": Infinity}'):
+        reply = client.post(
+            "/recapture", content=content, headers={"Content-Type": "application/json"}
+        )
+        assert reply.status_code == 422
+    assert fake.calls == []
+
+
 def test_the_defaults_drain_for_five_minutes_and_the_report_is_the_reply(server):
     client, fake = server
 

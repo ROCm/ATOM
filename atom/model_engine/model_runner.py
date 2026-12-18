@@ -1041,6 +1041,8 @@ class ModelRunner:
     _relocate_stream: "torch.cuda.Stream | None" = None
     # Recapture state defaults (class-level so __new__ stand-ins inherit boot no-op).
     _capture_voter: _CaptureVoter = _CaptureVoter(None)
+    _ca_recapture_configured: bool = False
+    _owns_shared_kv_pool: bool = False
     _enforce_eager: bool = False
     graphs_failed: str | None = None
     graphs_off: bool = False
@@ -1079,6 +1081,7 @@ class ModelRunner:
         # untouched so the runner serves eagerly and the next recapture can retry.
         self.graphs_failed = None
         self.kv_cache = None
+        self._owns_shared_kv_pool = False
         self.enforce_eager = config.enforce_eager
         # True once `set_custom_all_reduce_recapture()` has switched this rank's
         # custom all-reduce communicators to the copy-in capture path.
@@ -2975,6 +2978,7 @@ class ModelRunner:
         pool = self._back_paged_pools(num_kvcache_blocks)
         if pool.numel():
             self.kv_cache = pool
+            self._owns_shared_kv_pool = True
 
         self._allocate_per_req_state()
 
@@ -5083,7 +5087,7 @@ class ModelRunner:
     def _check_can_recapture(self) -> None:
         """Preflight device responsiveness, lifecycle residency, and VRAM headroom
         before dropping graphs."""
-        if self.kv_cache is None:
+        if self._owns_shared_kv_pool and self.kv_cache is None:
             raise RuntimeError("KV cache is not bound (e.g. engine is sleeping)")
         if self.h2d_owner._state == "failed":
             raise RuntimeError(
@@ -5103,6 +5107,7 @@ class ModelRunner:
 
     def _reset_failed_capture(self, error: Exception) -> None:
         """Degrade to eager and clear partial capture state after a failed recapture."""
+        from atom.model_ops.dcp_ops import reset_dcp_mailbox_launches
         from atom.rollout.memory_manager import release_cudagraphs
 
         self.graphs_failed = repr(error)
@@ -5110,6 +5115,7 @@ class ModelRunner:
         if self.sp_mega_moe is not None:
             self.sp_mega_moe.after_warmup("a failed CUDA-graph capture")
         release_cudagraphs(self)
+        reset_dcp_mailbox_launches()
         self.req_graph = None
         self.capture_sizes.sort()
         self.capture_sizes_np = np.asarray([0], dtype=np.int32)
@@ -5123,7 +5129,8 @@ class ModelRunner:
         World ranks vote on preflight (``"refused"`` drops nothing) and at every
         collective checkpoint in `capture_cudagraph`; any failure degrades all
         ranks to eager (``"failed"``) so a later call can retry unless cleanup
-        leaves a terminal fault (e.g. a failed H2D publication owner).
+        leaves a terminal fault (e.g. a failed H2D publication owner or a failed
+        agreement collective).
         """
         started = time.perf_counter()
         from atom.rollout.memory_manager import release_cudagraphs
@@ -5133,6 +5140,7 @@ class ModelRunner:
         voter = _CaptureVoter(world.cpu_group if world.world_size > 1 else None)
         error = None
         dropped = False
+        preflight_refused = False
         self._capture_voter = voter
         try:
             try:
@@ -5140,6 +5148,20 @@ class ModelRunner:
                     (int(self.enforce_eager), int(not self.enforce_eager)),
                     voter.group,
                 )
+                try:
+                    if blocked:
+                        raise RuntimeError(blocked)
+                    if graphs:
+                        if eager:
+                            raise RuntimeError(
+                                "some ranks run eager and others have graphs"
+                            )
+                        self._check_can_recapture()
+                except Exception as exc:  # noqa: BLE001 - told to the other ranks
+                    voter.failure = exc
+                if not group_agree(voter.failure is None, voter.group):
+                    preflight_refused = True
+                    raise voter.failure or RuntimeError("a peer rank cannot capture")
                 if not graphs:
                     return {
                         "status": "ok",
@@ -5147,18 +5169,6 @@ class ModelRunner:
                         "capture_s": 0.0,
                         "error": None,
                     }
-                try:
-                    if eager:
-                        raise RuntimeError(
-                            "some ranks run eager and others have graphs"
-                        )
-                    if blocked:
-                        raise RuntimeError(blocked)
-                    self._check_can_recapture()
-                except Exception as exc:  # noqa: BLE001 - told to the other ranks
-                    voter.failure = exc
-                if not group_agree(voter.failure is None, voter.group):
-                    raise voter.failure or RuntimeError("a peer rank cannot capture")
                 dropped = True
                 with voter.failure_told():
                     torch.cuda.synchronize()
@@ -5189,11 +5199,14 @@ class ModelRunner:
         finally:
             self._graphs_released_for_sleep = marker
         h2d_failed = dropped and self.h2d_owner._state == "failed"
-        status = (
-            "wedged"
-            if h2d_failed
-            else "ok" if error is None else "failed" if dropped else "refused"
-        )
+        if h2d_failed or (error is not None and not dropped and not preflight_refused):
+            status = "wedged"
+        elif error is None:
+            status = "ok"
+        elif dropped:
+            status = "failed"
+        else:
+            status = "refused"
         return {
             "status": status,
             "graphs": (
@@ -5322,6 +5335,9 @@ class ModelRunner:
         if envs.ATOM_ENABLE_RECAPTURE and not self._ca_recapture_configured:
             set_custom_all_reduce_recapture()
             self._ca_recapture_configured = True
+        from atom.model_ops.dcp_ops import reset_dcp_mailbox_launches
+
+        reset_dcp_mailbox_launches()
         # M3 indexer-only CP puts an all-to-all in the captured decode path, and
         # NCCL sets up peer connections on a group's FIRST collective -- doing
         # that inside a capture hangs. warmup_model() does not cover it: its

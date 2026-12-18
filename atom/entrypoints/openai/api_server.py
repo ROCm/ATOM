@@ -4593,14 +4593,24 @@ async def recapture(raw_request: Request):
         raise HTTPException(status_code=404, detail="ATOM_ENABLE_RECAPTURE is off")
     body = await raw_request.body()
     if body.strip():
+
+        def _reject_non_finite(token: str):
+            raise ValueError(f"non-finite JSON number {token!r} is not allowed")
+
         try:
-            payload = json.loads(body)
-        except json.JSONDecodeError as e:
+            payload = json.loads(
+                body.decode("utf-8"), parse_constant=_reject_non_finite
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as e:
             raise HTTPException(status_code=422, detail=f"invalid JSON: {e}") from e
         try:
             request = RecaptureRequest.model_validate(payload)
         except ValidationError as e:
-            raise HTTPException(status_code=422, detail=e.errors()) from e
+            detail = [
+                {"loc": list(err["loc"]), "msg": err["msg"], "type": err["type"]}
+                for err in e.errors()
+            ]
+            raise HTTPException(status_code=422, detail=detail) from e
     else:
         request = RecaptureRequest()
     try:

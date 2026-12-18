@@ -333,6 +333,7 @@ def test_direct_recapture_without_drain_or_dp_sync_refuses_before_dropping():
     reply2 = _recapture(eng, runners2)
     assert reply2["result"]["status"] == "refused"
     assert "dp_sync=True" in reply2["result"]["error"]
+    assert runners2.asked == [], "unsynced DP must refuse locally before any runner RPC"
 
 
 def test_the_kv_held_waiting_requests_own_is_given_back_before_the_ranks_capture():
@@ -462,6 +463,7 @@ def _runner(
         _capture_voter=model_runner._CaptureVoter(None),
         _graph_pool_bytes=0,
         kv_cache=object(),
+        _owns_shared_kv_pool=True,
         h2d_owner=SimpleNamespace(_state="sealed"),
         sp_mega_moe=None,
         req_graph=_Buckets(1, 2),
@@ -1327,6 +1329,7 @@ def test_a_rank_says_why_it_cannot_capture_before_anything_is_dropped(
     runner = SimpleNamespace(
         _graph_pool_bytes=4 * gib,
         kv_cache=object(),
+        _owns_shared_kv_pool=True,
         h2d_owner=SimpleNamespace(_state="sealed"),
         attn_metadata_builder=SimpleNamespace(recapture_block_reason=lambda: None),
     )
@@ -1338,9 +1341,14 @@ def test_a_rank_says_why_it_cannot_capture_before_anything_is_dropped(
     with pytest.raises(RuntimeError, match="0.50 GiB free"):
         check(runner)
 
-    # KV-only sleep (kv_cache=None) and poisoned H2D owner both refuse before dropping.
+    # Builder-owned KV pools (e.g. DeepSeek-V4.1) keep runner.kv_cache=None when resident.
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (80 * gib, 100 * gib))
+    runner._owns_shared_kv_pool = False
     runner.kv_cache = None
+    check(runner)
+
+    # Shared-pool KV-only sleep (kv_cache=None) and poisoned H2D owner both refuse.
+    runner._owns_shared_kv_pool = True
     with pytest.raises(RuntimeError, match="KV cache is not bound"):
         check(runner)
     runner.kv_cache = object()

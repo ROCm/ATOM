@@ -1094,6 +1094,21 @@ class EngineUtilityHandler:
             # a 0 ms clock skew on one engine must not make `utility_rpc` skip
             # dispatching to its ranks while a peer engine dispatches and wedges.
             capture_timeout = max(capture_timeout, 1.0)
+        # Unsynchronized DP dispatch must refuse locally before any runner RPC so
+        # one DP engine never enters a world collective alone without its peers.
+        if self.engine.dp_group is not None and not args.get("dp_sync"):
+            reply = {
+                "cmd": RECAPTURE_CMD,
+                "result": {
+                    "status": "refused",
+                    "graphs": "unchanged",
+                    "capture_s": 0.0,
+                    "error": "DP recapture requires dp_sync=True",
+                    "restart_required": False,
+                },
+            }
+            self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+            return reply
         # What keeps this engine from capturing is told to its ranks, not answered here:
         # every rank of every engine takes part in the vote that refuses, or its peers wait.
         blocked = None
@@ -1101,8 +1116,6 @@ class EngineUtilityHandler:
             blocked = f"restart required: {self.graphs_fault[1]}"
         elif self.scheduler.running:
             blocked = "engine is not drained (requests are still running)"
-        elif self.engine.dp_group is not None and not args.get("dp_sync"):
-            blocked = "DP recapture requires dp_sync=True"
         else:
             try:
                 # The capture may rewrite the pool: nothing may be left that reads it.
@@ -1161,8 +1174,10 @@ class EngineUtilityHandler:
             return reply
         # The capture ran the model over the KV pool and an attention builder may have
         # zeroed it (`reset_cache_after_capture`): what the prefix index says is cached
-        # is not there any more.
-        self._forget_cached_prefixes()
+        # is not there any more (all-eager no-op ran no capture).
+        graphs = values[0]["graphs"] if status == "ok" else "failed"
+        if graphs != "eager":
+            self._forget_cached_prefixes()
         self.graphs_fault = None if status == "ok" else (status, error)
         logger.info(
             f"{self.label}: recapture {status}" + (f": {error}" if error else "")
@@ -1171,7 +1186,7 @@ class EngineUtilityHandler:
             "cmd": RECAPTURE_CMD,
             "result": {
                 "status": status,
-                "graphs": values[0]["graphs"] if status == "ok" else "failed",
+                "graphs": graphs,
                 "capture_s": max((v["capture_s"] for v in values), default=0.0),
                 "error": error,
                 "restart_required": status == "wedged",
