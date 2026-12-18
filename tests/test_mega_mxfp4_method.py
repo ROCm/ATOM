@@ -361,6 +361,7 @@ def _mega_method(monkeypatch, layer, a_quant_dtype=None):
     monkeypatch.setattr(moe_mod.Mxfp4MoEMethod, "apply", inherited_apply)
 
     method = object.__new__(moe_mod.MegaMxfp4MoEMethod)
+    method.mega_impl = mega_module.MEGA_V2
     method.moe = SimpleNamespace(max_num_tokens=512, a_quant_dtype=a_quant_dtype)
     method.fused_experts = None
     method.hidden_size = 16

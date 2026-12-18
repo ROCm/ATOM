@@ -11,6 +11,7 @@ from conftest import atom_config_double
 import atom.model_ops.eplb as eplb_module
 import atom.model_ops.moe as moe_module
 import atom.model_ops.topK as topK_module
+from atom.model_ops.fused_moe import mori_prepare_finalize as mori_module
 from atom.model_ops.fused_moe import shared_expert_dispatch as dispatch_module
 from atom.model_ops.fused_moe.expert_layout import MoEExpertLayout
 from atom.model_ops.moe import FusedMoE, FusedMoEParallelConfig, Mxfp4MoEMethod
@@ -311,14 +312,13 @@ def test_online_quant_shared_expert_fusion(monkeypatch, shared, routed, online, 
 
 
 def test_ptpc_shared_expert_stays_unfused_under_dp_expert_parallel(monkeypatch):
-    monkeypatch.setattr(
-        topK_module,
-        "get_current_atom_config",
-        lambda: atom_config_double(
-            parallel_config=SimpleNamespace(data_parallel_size=8),
-            enable_expert_parallel=True,
-        ),
+    config = atom_config_double(
+        parallel_config=SimpleNamespace(data_parallel_size=8),
+        enable_expert_parallel=True,
     )
+    # MoRI's dispatch hook answers by the topology too.
+    for module in (topK_module, mori_module):
+        monkeypatch.setattr(module, "get_current_atom_config", lambda: config)
     assert not is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
         _QuantConfig(_PTPC, _MXFP4, _PTPC),
         shared_expert_prefix="model.layers.3.mlp.shared_experts",

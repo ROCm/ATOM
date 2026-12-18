@@ -26,6 +26,7 @@ def modules():
             linear=load("atom.model_ops.linear"),
             moe=load("atom.model_ops.moe"),
             mega=load("atom.model_ops.fused_moe.flydsl_mega_experts"),
+            internode=load("atom.model_ops.fused_moe.megamoe_internode_experts"),
             deepseek_v4=load("atom.models.deepseek_v4"),
         )
 
@@ -111,8 +112,10 @@ def _layer(modules, **overrides):
     fused_moe = modules.moe.FusedMoE.__mro__[1]
     layer = object.__new__(fused_moe)
     torch.nn.Module.__init__(layer)
+    method = object.__new__(modules.moe.MegaMxfp4MoEMethod)
+    method.mega_impl = modules.mega.MEGA_V2
     values = {
-        "quant_method": object.__new__(modules.moe.MegaMxfp4MoEMethod),
+        "quant_method": method,
         "_comm_fused_moe": None,
         "reduce_results": False,
         "moe_parallel_config": SimpleNamespace(pcp_merge=False, dp_logical_ratio=1),
@@ -176,6 +179,7 @@ _REFUSED = {
     "dual stream": {"attach": {"use_dual_stream": True}},
     "no shared expert": {"no_expert": True},
     "standard method": {"standard_method": True},
+    "internode method": {"internode_method": True},
     "comm-fused": {"layer": {"_comm_fused_moe": object()}},
     "reduce_results": {"layer": {"reduce_results": True}},
     "pcp merge": {
@@ -197,6 +201,10 @@ def test_other_layers_keep_their_shared_expert(modules, env, case):
     overrides = dict(case.get("layer", {}))
     if case.get("standard_method"):
         overrides["quant_method"] = object.__new__(modules.moe.Mxfp4MoEMethod)
+    if case.get("internode_method"):
+        method = object.__new__(modules.moe.MegaMxfp4MoEMethod)
+        method.mega_impl = modules.internode.MEGA_INTERNODE
+        overrides["quant_method"] = method
     layer = _layer(modules, **overrides)
     env.sp = case.get("sp", False)
     expert = None if case.get("no_expert") else _Expert(modules)

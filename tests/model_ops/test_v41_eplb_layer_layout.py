@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import atom_config_double
 
 
 @pytest.mark.parametrize("rank", range(8))
@@ -69,6 +70,9 @@ def test_unplaced_layer_allocates_no_redundant_weights(
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
     monkeypatch.setattr(moe, "get_current_atom_config", lambda: config)
+    # MoRI's dispatch hook answers by the topology: a single-node launch.
+    mori = importlib.import_module("atom.model_ops.fused_moe.mori_prepare_finalize")
+    monkeypatch.setattr(mori, "get_current_atom_config", atom_config_double)
     expected = (
         pytest.raises(NotImplementedError, match="aiter#8734")
         if refused

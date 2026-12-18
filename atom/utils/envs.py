@@ -1444,7 +1444,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (MoRI v2 DP + EP, stage 1 not fused) without EPLB, where the shared MLP
     # stays separate: that dispatch gives wrong output for LOCAL_REPLICA rows
     # (ROCm/aiter#8734). Under a global EPLB the switch is not read, and a
-    # layer EPLB does not place is refused on that dispatch.
+    # layer EPLB does not place is refused on that dispatch. Also ignored on
+    # gfx950 two-node EP16 internode MegaMoE (MegaMoEInternode takes no shared
+    # expert, so each layer keeps its own).
     "ATOM_FUSE_SHARED_EXPERT": lambda: (
         os.getenv("ATOM_FUSE_SHARED_EXPERT", "1").lower() == "1"
     ),

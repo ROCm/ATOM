@@ -653,6 +653,7 @@ def test_kept_routed_experts_off_the_table_are_refused():
 
 
 def test_only_mega_reads_routed_experts_outside_the_parameters():
+    from atom.model_ops.fused_moe.flydsl_mega_experts import MEGA_V2
     from atom.model_ops.moe import MegaMxfp4MoEMethod, Mxfp4MoEMethod
 
     names = ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
@@ -660,7 +661,9 @@ def test_only_mega_reads_routed_experts_outside_the_parameters():
     layer = SimpleNamespace(**{n: object() for n in names + mega})
     # the other MXFP4 paths read the parameters, as before
     assert Mxfp4MoEMethod.routed_expert_copies(None, layer) == {}
-    copies = MegaMxfp4MoEMethod.routed_expert_copies(None, layer)
+    method = MegaMxfp4MoEMethod.__new__(MegaMxfp4MoEMethod)
+    method.mega_impl = MEGA_V2
+    copies = method.routed_expert_copies(layer)
     assert copies == {n: getattr(layer, m) for n, m in zip(names, mega)}
 
 
