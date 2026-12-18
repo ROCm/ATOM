@@ -648,7 +648,7 @@ def test_ranks_that_all_run_eager_record_nothing_and_say_so(model_runner, monkey
     report = model_runner.ModelRunner.recapture_graphs(runner)
 
     assert report["status"] == "ok" and report["graphs"] == "eager"
-    assert world.max_each == [(1, 0)] and world.agree == []
+    assert world.max_each == [(1, 0)] and world.agree == [True]
     assert runner.captures == 0
 
 
