@@ -459,4 +459,73 @@ mod tests {
             assert_eq!(wrapped.scope_label(), label);
         }
     }
+
+    /// Whether a session's second turn through `policy` left its first turn's
+    /// worker, and the second turn's branch. The first turn goes to worker 0,
+    /// as worker 1 is busier; the second comes with the first's worker over
+    /// cache_aware's balance thresholds.
+    async fn overloaded_second_turn(policy: &Arc<dyn LoadBalancingPolicy>) -> (bool, &'static str) {
+        let workers: Vec<Arc<dyn crate::core::Worker>> = ["http://w1:8000", "http://w2:8000"]
+            .into_iter()
+            .map(|url| {
+                Arc::new(crate::core::BasicWorkerBuilder::new(url).build())
+                    as Arc<dyn crate::core::Worker>
+            })
+            .collect();
+        policy.init_workers(&workers);
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-session-id", "session-1".parse().unwrap());
+        let info = crate::policies::SelectWorkerInfo {
+            request_text: Some("a session prompt"),
+            headers: Some(&headers),
+            ..Default::default()
+        };
+        workers[1].increment_load();
+        let first = policy.select_worker(&workers, &info).await.unwrap();
+        for _ in 0..50 {
+            workers[first].increment_load();
+        }
+        let (second, decision) = policy.select_with_decision(&workers, &info).await;
+        (second != Some(first), decision.branch)
+    }
+
+    /// Soft mode moves an overloaded session only under cache_aware, built from
+    /// config or by name; any other policy keeps the binding. Both factory
+    /// paths wrap a policy in the listed regular pool.
+    #[tokio::test]
+    async fn soft_mode_moves_sessions_only_under_cache_aware_from_either_factory_path() {
+        let soft = SessionAffinityConfig {
+            mode: crate::config::SessionAffinityMode::Soft,
+            pools: vec![SessionAffinityPool::Regular],
+            ..SessionAffinityConfig::default()
+        }
+        .settings();
+        let cache_aware = PolicyConfig::CacheAware {
+            cache_threshold: 0.5,
+            balance_abs_threshold: 32,
+            balance_rel_threshold: 1.1,
+            eviction_interval_secs: 0,
+            max_tree_size: 1000,
+        };
+        let from_config = |config: &PolicyConfig| {
+            PolicyFactory::create_from_config(config, &soft, SessionAffinityScope::Regular)
+        };
+        let by_name = |name: &str| PolicyFactory::create_by_name(name, &soft).unwrap();
+        for (path, policy, expected) in [
+            ("config", from_config(&cache_aware), (true, "imbalanced")),
+            ("name", by_name("cache_aware"), (true, "imbalanced")),
+            (
+                "config",
+                from_config(&PolicyConfig::RoundRobin),
+                (false, "hit"),
+            ),
+            ("name", by_name("round_robin"), (false, "hit")),
+        ] {
+            let name = policy.name();
+            let wrapped = policy.as_any().downcast_ref::<SessionAffinityPolicy>();
+            assert!(wrapped.is_some(), "{name} by {path}");
+            let moved = overloaded_second_turn(&policy).await;
+            assert_eq!(moved, expected, "{name} by {path}");
+        }
+    }
 }

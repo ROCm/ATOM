@@ -350,13 +350,16 @@ pub struct CliArgs {
 
     /// Pools whose policy also gets the session table: `regular`, `prefill`, `decode`,
     /// comma-separated. `dp_sticky` always pins sessions. Empty by default, so other
-    /// policies route as without session affinity.
+    /// policies route as without session affinity. A listed pool the routing mode does
+    /// not start is ignored, with a warning at start-up.
     #[arg(long, default_value = "", help_heading = "Routing Policy")]
     pub session_affinity_pools: String,
 
     /// `hard` keeps the bound worker. `soft` lets `cache_aware` move a session whose
     /// worker is over `--balance-abs-threshold` and `--balance-rel-threshold` against
-    /// the least-loaded worker; other policies keep the binding.
+    /// the least-loaded worker, only in a pool `--session-affinity-pools` lists; other
+    /// policies keep the binding. Soft with no listed pool running `cache_aware` acts
+    /// as hard, and the router warns at start-up.
     #[arg(
         long,
         default_value = "hard",

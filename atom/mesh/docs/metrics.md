@@ -181,7 +181,10 @@ router logs a warning at startup when the session settings were changed.
   `inherit`, `rebind`, `expired`, `rebalance`) or a request without a session
   its whole prompt, in tokens or its routing text at 4 bytes a token, and a
   `hit` only what its prompt grew by since the session's previous request (a
-  prompt that shrank is charged whole). The PD routers charge these tokens to
+  prompt that shrank is charged whole). Another policy in a listed prefill
+  pool keeps its own charge on a placement (`agentic`: the tokens the worker
+  does not hold; the others: the whole prompt) and is charged on a `hit` the
+  same growth. The PD routers charge these tokens to
   the prefill worker and release them when the prefill leg ends;
 - `inherit` (`dp_sticky` only): first request of a session whose `x-dynamo-parent-session-id`
   header names another session that is pinned, not idle for too long, has no
@@ -209,9 +212,13 @@ router logs a warning at startup when the session settings were changed.
   was never sent. HTTP, PD and ext_proc routing report failures; gRPC does not.
   For HTTP and PD routing a body that breaks after a successful status is not a
   failure; ext_proc also reports an upstream reset or timeout after the response
-  started. With `--session-affinity-mode soft`, `cache_aware` also rebinds a
-  session whose worker is over `--balance-abs-threshold` and
-  `--balance-rel-threshold` against the least-loaded worker;
+  started. With `--session-affinity-mode soft`, `cache_aware` in a pool
+  `--session-affinity-pools` lists also rebinds a session whose worker is over
+  `--balance-abs-threshold` and `--balance-rel-threshold` against the
+  least-loaded worker. Soft mode does nothing for any other policy, nor for a
+  `cache_aware` whose pool is not listed; the router warns at startup when no
+  listed pool runs `cache_aware`, and when a listed pool is not one the routing
+  mode starts;
 - `expired`: the session was idle for more than `--session-affinity-ttl-secs`
   (120 minutes) and is placed again, still away from the workers it failed on
   since its last hit;
@@ -377,7 +384,7 @@ Session worker changes per session request:
 ```promql
 sum by (pool, reason) (rate(mesh_session_worker_change_total[5m]))
   / ignoring (reason) group_left
-    sum by (pool) (rate(mesh_route_branch_total{policy="dp_sticky",branch=~"hit|new|inherit|rebind|expired|rebalance"}[5m]))
+    sum by (pool) (label_replace(rate(mesh_session_affinity_total[5m]), "pool", "$1", "scope", "(.*)"))
 ```
 
 Engine-reported cache hit rate, and the router's estimate bias:

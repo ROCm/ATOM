@@ -537,18 +537,25 @@ impl std::fmt::Debug for SessionAffinityPolicy {
 
 impl SessionAffinityPolicy {
     /// The session table around another routing policy, reporting its name and
-    /// branches. Soft mode moves a session only when `moves_sessions`.
+    /// branches. Soft mode moves a session only when `moves_sessions`. In the
+    /// prefill scope a hit is charged its prompt's growth, as `dp_sticky`'s is,
+    /// and a session is never rebalanced.
     pub(crate) fn around_scoped(
         settings: SessionSettings,
         inner: Arc<dyn LoadBalancingPolicy>,
         scope: SessionAffinityScope,
         moves_sessions: bool,
     ) -> Self {
+        let prefill = (scope == SessionAffinityScope::Prefill).then_some(PrefillProfile {
+            request_token_equivalent: super::DEFAULT_REQUEST_TOKEN_EQUIVALENT,
+            rebalance_factor: None,
+            rebalance_slack: 0,
+        });
         let profile = SessionProfile {
             name: inner.name(),
             result_as_branch: false,
             inherit_parent: false,
-            prefill: None,
+            prefill,
             moves_sessions,
         };
         Self::new(settings, inner, scope, profile)
@@ -1678,6 +1685,44 @@ mod tests {
             let (_, decision) = policy.select_with_decision(&workers, &info).await;
             assert_eq!(decision.branch, AFFINITY_HIT, "{mode:?}");
             assert_eq!(routed.0.load(Ordering::Relaxed), placed + 1, "{mode:?}");
+        }
+    }
+
+    /// A pinned turn of a wrapped `agentic` in the prefill pool is charged the
+    /// prompt's growth since the session's last turn, as `dp_sticky`'s is, not
+    /// the whole prompt; the placement keeps agentic's own charge.
+    #[tokio::test]
+    async fn a_pinned_prefill_turn_of_a_wrapped_policy_is_charged_its_prompt_growth() {
+        let policy = crate::policies::PolicyFactory::create_from_config(
+            &crate::config::PolicyConfig::Agentic {
+                request_token_equivalent: 512,
+                eviction_interval_secs: 0,
+                max_tree_size: 1000,
+            },
+            &SessionAffinityConfig {
+                pools: vec![SessionAffinityPool::Prefill],
+                ..SessionAffinityConfig::default()
+            }
+            .settings(),
+            SessionAffinityScope::Prefill,
+        );
+        let workers = workers();
+        let headers = header_map(&[("x-session-id", "session-1")]);
+        let prompt: Vec<u32> = (0..60_000).collect();
+        for (tokens, branch, charge) in [
+            (&prompt[..59_000], "unmatched", 59_000),
+            (&prompt[..], AFFINITY_HIT, 1_000),
+        ] {
+            let info = SelectWorkerInfo {
+                headers: Some(&headers),
+                tokens: Some(tokens),
+                ..Default::default()
+            };
+            let (_, decision) = policy.select_with_decision(&workers, &info).await;
+            assert_eq!(
+                (decision.branch, decision.prefill_tokens),
+                (branch, Some(charge))
+            );
         }
     }
 
