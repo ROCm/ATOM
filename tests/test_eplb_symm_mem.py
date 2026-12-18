@@ -2018,7 +2018,7 @@ def test_execute_single_rank_failure_lockstep_and_uniform_layout(monkeypatch):
         try:
             comm.set_transfer_context(recv_rows_by_rank=[{}, {0: 0}])
             if r == 0:
-                sess = comm._sessions[1]
+                sess = comm._sessions[(1, 0, 0)]
                 sess.batch_write = lambda *_a: _FakeStatus(ok=False, msg="nic-err")
                 comm.add_send(
                     [w[0][0][0]],
@@ -2196,3 +2196,127 @@ def test_model_runner_exit_closes_eplb_before_destroy_dist_env(monkeypatch):
     with pytest.raises(RuntimeError, match="sp-close-fail"):
         runner2.exit()
     assert order == ["close_eplb", "destroy_dist", "empty_cache"]
+
+
+def test_mori_io_rdma_chunked_mr_and_shared_engine(monkeypatch):
+    """Verify two production RDMA requirements:
+    1. Slabs larger than ``max_mr_bytes`` are automatically chunked into
+       ``<= max_mr_bytes`` memory regions and transfers straddling MR
+       boundaries copy bit-for-bit across all ranks.
+    2. Target + draft ``MoriIoRdmaEplbCommunicator`` instances on the same rank
+       share one refcounted ``IOEngine`` (1 polling thread per rank, not 2)
+       and clean up the shared entry when both close.
+    """
+    world_size = 4
+    num_local = 2
+    row_width = 8  # 32 bytes/row; max_mr_bytes=24 forces multi-MR + boundary straddling
+    world = _FakeMoriIoWorld(has_fabric=False)
+    engine_creates: list[str] = []
+    reg_sizes: list[int] = []
+    orig_io_engine = world.IOEngine
+
+    def _spy_io_engine(key: str, cfg: Any):
+        engine_creates.append(key)
+        eng = orig_io_engine(key, cfg)
+        orig_reg = eng.register_memory
+
+        def _spy_reg(ptr: int, size: int, dev_id: int, loc: Any):
+            reg_sizes.append(size)
+            return orig_reg(ptr, size, dev_id, loc)
+
+        eng.register_memory = _spy_reg
+        return eng
+
+    monkeypatch.setattr(world, "IOEngine", _spy_io_engine)
+
+    with atom_without_aiter():
+        from atom.model_ops import eplb
+
+    group = _FakeCpuGroup(world_size)
+    rank_tls = threading.local()
+    _install_fake_dist(monkeypatch, group, rank_tls)
+    monkeypatch.setattr(eplb_comm, "get_ip", lambda: "127.0.0.1")
+
+    old_p2l = torch.arange(world_size * num_local, dtype=torch.int32)
+    new_p2l = torch.roll(old_p2l, shifts=3, dims=0)
+
+    def _make_weights(rank: int, base: float) -> list[torch.Tensor]:
+        w0 = torch.stack(
+            [
+                torch.arange(row_width, dtype=torch.float32)
+                + base
+                + (rank * 10 + s) * 100
+                for s in range(num_local)
+            ]
+        )
+        w1 = (w0 * 2.0).to(torch.float16)
+        return [w0, w1]
+
+    expected_by_le = {}
+    for r in range(world_size):
+        ws = _make_weights(r, 1.0)
+        for s in range(num_local):
+            le = int(old_p2l[r * num_local + s].item())
+            expected_by_le[le] = [ws[0][s].clone(), ws[1][s].clone()]
+
+    same_engine_flags: dict[int, bool] = {}
+
+    def _worker(rank: int) -> None:
+        rank_tls.rank = rank
+        w_target = _make_weights(rank, 1.0)
+        w_draft = _make_weights(rank, 5000.0)
+        c_target = eplb_comm.MoriIoRdmaEplbCommunicator(
+            expert_weights_of_layer={0: w_target},
+            cpu_group=group,
+            rank=rank,
+            world_size=world_size,
+            num_buffers=2,
+            mori_io_module=world,
+            max_mr_bytes=48,
+        )
+        c_draft = eplb_comm.MoriIoRdmaEplbCommunicator(
+            expert_weights_of_layer={0: w_draft},
+            cpu_group=group,
+            rank=rank,
+            world_size=world_size,
+            num_buffers=1,
+            mori_io_module=world,
+            max_mr_bytes=48,
+        )
+        try:
+            same_engine_flags[rank] = c_target._engine is c_draft._engine
+            assert not c_target._unified_mr
+            assert len(c_target._send_descs) > 1
+            assert len(c_target._recv_descs) > 2
+            # Exercise slot 1 on chunked multi-MR communicator through real eplb path
+            c_target.set_buffer_slot(1)
+            plan = eplb._migrate_single_layer(
+                routed_experts_weights=w_target,
+                temp_buffers=c_target.owned_expert_buffers[1],
+                old_p2l_layer=old_p2l,
+                new_p2l_layer=new_p2l,
+                num_local_physical_experts=num_local,
+                num_gpu_per_node=world_size,
+                rank=rank,
+                world_size=world_size,
+                ep_group=None,
+                num_logical_experts=world_size * num_local,
+                communicator=c_target,
+            )
+            eplb.move_from_buffer(plan, c_target.owned_expert_buffers[1], w_target)
+            for s in range(num_local):
+                le = int(new_p2l[rank * num_local + s].item())
+                assert torch.equal(w_target[0][s], expected_by_le[le][0])
+                assert torch.equal(w_target[1][s], expected_by_le[le][1])
+        finally:
+            c_draft.close()
+            c_target.close()
+
+    _run_ranks(world_size, _worker, timeout=10.0)
+    # Exactly 1 IOEngine created per rank (shared across target + draft)
+    assert len(engine_creates) == world_size
+    assert all(same_engine_flags.values())
+    # Every single registered MR respected max_mr_bytes=48
+    assert reg_sizes and all(sz <= 48 for sz in reg_sizes)
+    # Shared engine pool cleaned up once all communicators closed
+    assert not eplb_comm._SHARED_RDMA_ENGINES

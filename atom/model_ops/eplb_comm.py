@@ -56,7 +56,7 @@ import warnings
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import msgspec
@@ -79,6 +79,11 @@ _CCO_VMM_HEADROOM = 256 << 20
 # copies barely contend with concurrent forward / MegaMoE compute kernels).
 _CCO_P2P_NUM_PROGRAMS = 16
 _CCO_P2P_BLOCK_ELEMS = 1024
+# Maximum single RDMA Memory Region size (1 GiB). Pensando AINIC / ionic
+# enforces an ~2 GiB ibv_reg_mr single-MR limit (matching moriio_engine.py);
+# chunking slabs into <= 1 GiB MRs supports arbitrary layer sizes and EP counts
+# (e.g. DeepSeek EP4/EP8 async slabs of 2.5–5.0 GiB).
+_RDMA_MAX_MR_BYTES = 1 << 30
 # MemoryDesc msgpack field indices (mori/io/common.hpp MSGPACK_DEFINE).
 # mori.io.MemoryDesc does not currently expose Python getters for these fields.
 _DESC_FABRIC_HANDLE = 10
@@ -404,6 +409,97 @@ class EplbCommunicator(ABC):
 # ---------------------------------------------------------------------------
 
 
+def _build_mr_spans(
+    layer_bytes: int,
+    num_buffers: int,
+    max_mr_bytes: int | None,
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]], bool]:
+    """Return ``(send_spans, recv_spans, unified)`` as ``(offset, length)``
+    slices covering the ``(num_buffers + 1) * layer_bytes`` slab.
+
+    When ``max_mr_bytes`` is None or the entire slab fits in one MR, a single
+    unified MR covers both send and receive regions (1 MR, 1 session/peer).
+    Otherwise each receive slot and the send staging slot are sliced into
+    contiguous regions of at most ``max_mr_bytes`` bytes.
+    """
+    total_bytes = (num_buffers + 1) * layer_bytes
+    if max_mr_bytes is None or total_bytes <= max_mr_bytes:
+        single = [(0, total_bytes)]
+        return single, single, True
+
+    if max_mr_bytes < 1:
+        raise ValueError(f"max_mr_bytes must be >= 1, got {max_mr_bytes}")
+
+    def _slice_range(start: int, end: int) -> list[tuple[int, int]]:
+        spans: list[tuple[int, int]] = []
+        pos = start
+        while pos < end:
+            chunk = min(max_mr_bytes, end - pos)
+            spans.append((pos, chunk))
+            pos += chunk
+        return spans
+
+    recv_spans: list[tuple[int, int]] = []
+    for slot in range(num_buffers):
+        recv_spans.extend(_slice_range(slot * layer_bytes, (slot + 1) * layer_bytes))
+    send_spans = _slice_range(num_buffers * layer_bytes, total_bytes)
+    return send_spans, recv_spans, False
+
+
+def _find_span_index(spans: Sequence[tuple[int, int]], offset: int) -> int:
+    for idx, (start, length) in enumerate(spans):
+        if start <= offset < start + length:
+            return idx
+    raise IndexError(f"Offset {offset} outside registered MR spans {spans}")
+
+
+def _split_into_mr_ops(
+    local_off: int,
+    remote_off: int,
+    nbytes: int,
+    send_spans: Sequence[tuple[int, int]],
+    recv_spans: Sequence[tuple[int, int]],
+) -> list[tuple[int, int, int, int, int]]:
+    """Split one logical ``(local_off, remote_off, nbytes)`` write across
+    registered ``(send_span_idx, recv_span_idx, local_rel_off, remote_rel_off, seg_bytes)``
+    segments so every ``batch_write`` op stays inside one MR pair."""
+    if nbytes <= 0:
+        return []
+    s_idx = _find_span_index(send_spans, local_off)
+    r_idx = _find_span_index(recv_spans, remote_off)
+    cur_l = local_off
+    cur_r = remote_off
+    rem = nbytes
+    ops: list[tuple[int, int, int, int, int]] = []
+    while rem > 0:
+        s_start, s_len = send_spans[s_idx]
+        r_start, r_len = recv_spans[r_idx]
+        s_rel = cur_l - s_start
+        r_rel = cur_r - r_start
+        seg = min(rem, s_len - s_rel, r_len - r_rel)
+        ops.append((s_idx, r_idx, s_rel, r_rel, seg))
+        cur_l += seg
+        cur_r += seg
+        rem -= seg
+        if cur_l >= s_start + s_len:
+            s_idx += 1
+        if cur_r >= r_start + r_len:
+            r_idx += 1
+    return ops
+
+
+@dataclass
+class _SharedRdmaEngineHolder:
+    mori_io: Any
+    engine: Any
+    refcount: int = 0
+    registered_peers: set[bytes] = field(default_factory=set)
+
+
+_SHARED_RDMA_LOCK = threading.Lock()
+_SHARED_RDMA_ENGINES: dict[tuple[int, int, str, int, int], _SharedRdmaEngineHolder] = {}
+
+
 class _MoriIoSlabCommunicator(EplbCommunicator):
     """Shared sender-push MoRIIO communicator over one ``(num_buffers + 1) *
     layer_bytes`` slab: ``[recv_0 | ... | recv_{N-1} | send_staging]``.
@@ -414,6 +510,7 @@ class _MoriIoSlabCommunicator(EplbCommunicator):
     """
 
     _BACKEND_TAG: str = ""
+    _MAX_MR_BYTES: int | None = None
 
     def __init__(
         self,
@@ -428,6 +525,7 @@ class _MoriIoSlabCommunicator(EplbCommunicator):
         local_ip: str | None = None,
         mori_io_module: Any = None,
         probe_consensus: bool = False,
+        max_mr_bytes: int | None = None,
     ) -> None:
         if not template_layer:
             raise ValueError(f"{type(self).__name__} requires non-empty layer")
@@ -448,9 +546,11 @@ class _MoriIoSlabCommunicator(EplbCommunicator):
         self._flat_u8: torch.Tensor | None = None
         self._recv_buffers: list[list[torch.Tensor]] = []
         self._send_staging: list[torch.Tensor] = []
-        self._local_desc: Any = None
+        self._send_descs: list[Any] = []
+        self._recv_descs: list[Any] = []
         self._engine: Any = None
-        self._sessions: dict[int, Any] = {}
+        self._registered_peers: set[bytes] = set()
+        self._sessions: dict[tuple[int, int, int], Any] = {}
 
         device = template_layer[0].device
         self._device = device
@@ -464,11 +564,17 @@ class _MoriIoSlabCommunicator(EplbCommunicator):
         self._tensor_row_bytes = [t.nbytes // int(t.shape[0]) for t in template_layer]
         self._send_base_offset = self._num_buffers * self._layer_bytes
         self._total_bytes = (self._num_buffers + 1) * self._layer_bytes
+        effective_max_mr = (
+            self._MAX_MR_BYTES if max_mr_bytes is None else int(max_mr_bytes)
+        )
+        self._send_spans, self._recv_spans, self._unified_mr = _build_mr_spans(
+            self._layer_bytes, self._num_buffers, effective_max_mr
+        )
 
         # Phase 1 (purely local, no collectives): import, allocate slab,
-        # create IOEngine + backend, register_memory, validate local desc.
+        # acquire/create IOEngine + backend, register_memory, validate local descs.
         local_exc: BaseException | None = None
-        local_desc_packed: bytes | None = None
+        local_recv_packed: list[bytes] = []
         local_info: Any = None
         try:
             if mori_io_module is None:
@@ -495,28 +601,54 @@ class _MoriIoSlabCommunicator(EplbCommunicator):
             )
 
             ip = local_ip or str(get_ip())
-            engine_key = (
-                f"atom-eplb-{self._BACKEND_TAG.lower()}:{ip}:r{self._rank}:"
-                f"{uuid.uuid4().hex[:8]}"
-            )
-            self._engine = self._mori_io.IOEngine(
-                engine_key,
-                self._mori_io.IOEngineConfig(host=str(ip), port=0),
-            )
-            self._create_backend()
+            self._engine, self._registered_peers = self._acquire_engine(str(ip))
 
-            self._local_desc = self._engine.register_memory(
-                self._flat_u8.data_ptr(),
-                self._total_bytes,
-                self._device_id,
-                self._mori_io.MemoryLocationType.GPU,
-            )
-            if self._local_desc is None:
-                raise RuntimeError(
-                    f"MoRIIO {self._BACKEND_TAG} register_memory returned None"
+            base_ptr = int(self._flat_u8.data_ptr())
+            if self._unified_mr:
+                desc = self._engine.register_memory(
+                    base_ptr,
+                    self._total_bytes,
+                    self._device_id,
+                    self._mori_io.MemoryLocationType.GPU,
                 )
-            local_desc_packed = self._local_desc.pack()
-            local_info = self._validate_local_desc(local_desc_packed)
+                if desc is None:
+                    raise RuntimeError(
+                        f"MoRIIO {self._BACKEND_TAG} register_memory returned None"
+                    )
+                self._send_descs = [desc]
+                self._recv_descs = [desc]
+            else:
+                self._recv_descs = []
+                for start, length in self._recv_spans:
+                    desc = self._engine.register_memory(
+                        base_ptr + start,
+                        length,
+                        self._device_id,
+                        self._mori_io.MemoryLocationType.GPU,
+                    )
+                    if desc is None:
+                        raise RuntimeError(
+                            f"MoRIIO {self._BACKEND_TAG} register_memory "
+                            f"(recv offset={start}, size={length}) returned None"
+                        )
+                    self._recv_descs.append(desc)
+                self._send_descs = []
+                for start, length in self._send_spans:
+                    desc = self._engine.register_memory(
+                        base_ptr + start,
+                        length,
+                        self._device_id,
+                        self._mori_io.MemoryLocationType.GPU,
+                    )
+                    if desc is None:
+                        raise RuntimeError(
+                            f"MoRIIO {self._BACKEND_TAG} register_memory "
+                            f"(send offset={start}, size={length}) returned None"
+                        )
+                    self._send_descs.append(desc)
+
+            local_recv_packed = [d.pack() for d in self._recv_descs]
+            local_info = self._validate_local_desc(local_recv_packed[0])
         except Exception as exc:
             if not probe_consensus:
                 self.close()
@@ -534,8 +666,8 @@ class _MoriIoSlabCommunicator(EplbCommunicator):
 
         # Phase 2 (collective, entered only when every rank passed Phase 1):
         # exchange descriptors and build all peer sessions eagerly.
-        assert local_desc_packed is not None
-        local_meta = (self._engine.get_engine_desc().pack(), local_desc_packed)
+        assert local_recv_packed
+        local_meta = (self._engine.get_engine_desc().pack(), local_recv_packed)
         gathered: list[Any] = [None] * self._world_size
         torch.distributed.all_gather_object(
             gathered, local_meta, group=self._init_cpu_group
@@ -546,19 +678,26 @@ class _MoriIoSlabCommunicator(EplbCommunicator):
             for peer in range(self._world_size):
                 if peer == self._rank:
                     continue
-                peer_engine_packed, peer_desc_packed = gathered[peer]
-                peer_info = self._validate_peer_desc(peer, peer_desc_packed)
-                self._engine.register_remote_engine(
-                    self._mori_io.EngineDesc.unpack(peer_engine_packed)
-                )
-                peer_mem_desc = self._mori_io.MemoryDesc.unpack(peer_desc_packed)
-                session = self._engine.create_session(self._local_desc, peer_mem_desc)
-                if session is None:
-                    raise RuntimeError(
-                        f"MoRIIO {self._BACKEND_TAG} failed to create session "
-                        f"rank {self._rank} ({local_info}) -> rank {peer} ({peer_info})"
+                peer_engine_packed, peer_descs_packed = gathered[peer]
+                peer_info = self._validate_peer_desc(peer, peer_descs_packed[0])
+                if peer_engine_packed not in self._registered_peers:
+                    self._engine.register_remote_engine(
+                        self._mori_io.EngineDesc.unpack(peer_engine_packed)
                     )
-                self._sessions[peer] = session
+                    self._registered_peers.add(peer_engine_packed)
+                peer_mem_descs = [
+                    self._mori_io.MemoryDesc.unpack(p) for p in peer_descs_packed
+                ]
+                for s_idx, s_desc in enumerate(self._send_descs):
+                    for r_idx, r_desc in enumerate(peer_mem_descs):
+                        session = self._engine.create_session(s_desc, r_desc)
+                        if session is None:
+                            raise RuntimeError(
+                                f"MoRIIO {self._BACKEND_TAG} failed to create session "
+                                f"rank {self._rank} ({local_info}) -> rank {peer} "
+                                f"({peer_info}, mr={s_idx}->{r_idx})"
+                            )
+                        self._sessions[(peer, s_idx, r_idx)] = session
         except Exception as exc:
             if not probe_consensus:
                 self.close()
@@ -577,17 +716,38 @@ class _MoriIoSlabCommunicator(EplbCommunicator):
         self._recv_rows_by_rank: Sequence[dict[int, int]] = []
         # (src_tensors, dst_rank, dst_slot, src_slot)
         self._sends: list[tuple[list[torch.Tensor], int, int, int]] = []
+        num_mrs = (
+            1 if self._unified_mr else len(self._send_descs) + len(self._recv_descs)
+        )
         logger.info(
             "Initialized EPLB communicator: %s "
-            "(rank=%d/%d, layer=%.1f MiB, total_slab=%.1f MiB, slots=%d, info=%s)",
+            "(rank=%d/%d, layer=%.1f MiB, total_slab=%.1f MiB, slots=%d, mrs=%d, info=%s)",
             type(self).__name__,
             self._rank,
             self._world_size,
             self._layer_bytes / (1 << 20),
             self._total_bytes / (1 << 20),
             self._num_buffers,
+            num_mrs,
             local_info,
         )
+
+    def _acquire_engine(self, ip: str) -> tuple[Any, set[bytes]]:
+        engine_key = (
+            f"atom-eplb-{self._BACKEND_TAG.lower()}:{ip}:r{self._rank}:"
+            f"{uuid.uuid4().hex[:8]}"
+        )
+        engine = self._mori_io.IOEngine(
+            engine_key,
+            self._mori_io.IOEngineConfig(host=ip, port=0),
+        )
+        self._engine = engine
+        self._create_backend()
+        return engine, set()
+
+    def _release_engine(self) -> None:
+        self._engine = None
+        self._registered_peers = set()
 
     @abstractmethod
     def _alloc_slab(
@@ -677,24 +837,48 @@ class _MoriIoSlabCommunicator(EplbCommunicator):
                 f"(rank={self._rank})"
             )
 
-        # 3. Group writes per dst_rank and issue one batch_write per peer.
+        # 3. Group writes per (dst_rank, send_mr, recv_mr) session and issue
+        #    one batch_write per active session.
         recv_base = self._active_slot * self._layer_bytes
-        per_peer: dict[int, tuple[list[int], list[int], list[int]]] = {}
+        per_session: dict[
+            tuple[int, int, int], tuple[list[int], list[int], list[int]]
+        ] = {}
         statuses: list[tuple[int, Any]] = []
         local_err: BaseException | None = None
         try:
             for _src_tensors, dst_rank, dst_slot, src_slot in sends:
-                l_offs, r_offs, sizes = per_peer.setdefault(dst_rank, ([], [], []))
                 for t_off, row_bytes in zip(self._offsets, self._tensor_row_bytes):
                     local_off = self._send_base_offset + t_off + src_slot * row_bytes
                     remote_off = recv_base + t_off + dst_slot * row_bytes
-                    l_offs.append(local_off)
-                    r_offs.append(remote_off)
-                    sizes.append(row_bytes)
+                    if self._unified_mr:
+                        l_offs, r_offs, sizes = per_session.setdefault(
+                            (dst_rank, 0, 0), ([], [], [])
+                        )
+                        l_offs.append(local_off)
+                        r_offs.append(remote_off)
+                        sizes.append(row_bytes)
+                    else:
+                        for s_idx, r_idx, s_rel, r_rel, seg in _split_into_mr_ops(
+                            local_off,
+                            remote_off,
+                            row_bytes,
+                            self._send_spans,
+                            self._recv_spans,
+                        ):
+                            l_offs, r_offs, sizes = per_session.setdefault(
+                                (dst_rank, s_idx, r_idx), ([], [], [])
+                            )
+                            l_offs.append(s_rel)
+                            r_offs.append(r_rel)
+                            sizes.append(seg)
 
-            for dst_rank, (l_offs, r_offs, sizes) in per_peer.items():
+            for (dst_rank, s_idx, r_idx), (
+                l_offs,
+                r_offs,
+                sizes,
+            ) in per_session.items():
                 uid = self._engine.allocate_transfer_uid()
-                status = self._sessions[dst_rank].batch_write(
+                status = self._sessions[(dst_rank, s_idx, r_idx)].batch_write(
                     l_offs, r_offs, sizes, uid
                 )
                 statuses.append((dst_rank, status))
@@ -728,8 +912,9 @@ class _MoriIoSlabCommunicator(EplbCommunicator):
 
     def close(self) -> None:
         self._sessions.clear()
-        self._local_desc = None
-        self._engine = None
+        self._send_descs = []
+        self._recv_descs = []
+        self._release_engine()
         self._recv_buffers = []
         self._send_staging = []
         self._flat_u8 = None
@@ -849,24 +1034,30 @@ class MoriIoFabricEplbCommunicator(_MoriIoSlabCommunicator):
 
 
 class MoriIoRdmaEplbCommunicator(_MoriIoSlabCommunicator):
-    """Sender-push RDMA EPLB over MoRIIO ``BackendType.RDMA`` using a single
+    """Sender-push RDMA EPLB over MoRIIO ``BackendType.RDMA`` using a
     pre-registered staging slab allocated once at startup (before KV cache
     sizing).
 
     Design notes:
       - Registers only this ``(num_buffers + 1) * layer_bytes`` slab with the
         NIC once in ``__init__`` (avoiding per-layer live-weight NIC pinning
-        and mid-serving KFD pinned-memory accounting issues). Note: slabs
-        exceeding the NIC's single-MR limit (~2 GiB on Pensando AINIC, e.g.
-        very small EP with large models) are not chunked here.
-      - Creates all ``world_size - 1`` peer RDMA sessions eagerly in
-        ``__init__`` so QP setup and memory pinning happen at startup.
+        and mid-serving KFD pinned-memory accounting issues). When the slab
+        exceeds ``_RDMA_MAX_MR_BYTES`` (1 GiB), receive slots and send staging
+        are automatically chunked into ``<= 1 GiB`` MRs to stay under Pensando
+        AINIC's ``~2 GiB`` ``ibv_reg_mr`` single-MR limit (matching
+        ``moriio_engine.py``).
+      - Shares one refcounted RDMA ``IOEngine`` per rank across target and
+        draft placements (so ``include_draft_layers=True`` pins 1 polling
+        thread per rank instead of 2).
+      - Creates all peer RDMA sessions eagerly in ``__init__`` so QP setup and
+        memory pinning happen at startup.
       - Uses ``PollCqMode.POLLING`` (matching ``moriio_connector.py`` —
         upstream ``PollCqMode.EVENT`` hangs on Pensando ``ionic`` CQ channels
         under concurrent ``batch_write``) with ``num_worker_threads=1``.
     """
 
     _BACKEND_TAG = "RDMA"
+    _MAX_MR_BYTES = _RDMA_MAX_MR_BYTES
 
     def __init__(
         self,
@@ -883,6 +1074,7 @@ class MoriIoRdmaEplbCommunicator(_MoriIoSlabCommunicator):
         local_ip: str | None = None,
         mori_io_module: Any = None,
         probe_consensus: bool = False,
+        max_mr_bytes: int | None = None,
     ) -> None:
         if template_layer is None and expert_weights_of_layer:
             template_layer = expert_weights_of_layer[min(expert_weights_of_layer)]
@@ -890,6 +1082,7 @@ class MoriIoRdmaEplbCommunicator(_MoriIoSlabCommunicator):
             raise ValueError("MoriIoRdmaEplbCommunicator requires non-empty weights")
         self._qp_per_transfer = int(qp_per_transfer)
         self._num_worker_threads = int(num_worker_threads)
+        self._shared_engine_key: tuple[int, int, str, int, int] | None = None
         super().__init__(
             cpu_group=cpu_group,
             runtime_cpu_group=runtime_cpu_group,
@@ -901,7 +1094,47 @@ class MoriIoRdmaEplbCommunicator(_MoriIoSlabCommunicator):
             local_ip=local_ip,
             mori_io_module=mori_io_module,
             probe_consensus=probe_consensus,
+            max_mr_bytes=max_mr_bytes,
         )
+
+    def _acquire_engine(self, ip: str) -> tuple[Any, set[bytes]]:
+        key = (
+            self._rank,
+            self._device_id,
+            ip,
+            self._qp_per_transfer,
+            self._num_worker_threads,
+        )
+        with _SHARED_RDMA_LOCK:
+            holder = _SHARED_RDMA_ENGINES.get(key)
+            if holder is not None and holder.mori_io is self._mori_io:
+                holder.refcount += 1
+                self._shared_engine_key = key
+                return holder.engine, holder.registered_peers
+        engine, reg_peers = super()._acquire_engine(ip)
+        with _SHARED_RDMA_LOCK:
+            holder = _SHARED_RDMA_ENGINES.get(key)
+            if holder is None:
+                _SHARED_RDMA_ENGINES[key] = _SharedRdmaEngineHolder(
+                    mori_io=self._mori_io,
+                    engine=engine,
+                    refcount=1,
+                    registered_peers=reg_peers,
+                )
+                self._shared_engine_key = key
+        return engine, reg_peers
+
+    def _release_engine(self) -> None:
+        key = self._shared_engine_key
+        self._shared_engine_key = None
+        if key is not None:
+            with _SHARED_RDMA_LOCK:
+                holder = _SHARED_RDMA_ENGINES.get(key)
+                if holder is not None:
+                    holder.refcount -= 1
+                    if holder.refcount <= 0:
+                        _SHARED_RDMA_ENGINES.pop(key, None)
+        super()._release_engine()
 
     def _alloc_slab(
         self, nbytes: int, device: torch.device, device_id: int
