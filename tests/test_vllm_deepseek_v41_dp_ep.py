@@ -225,6 +225,7 @@ def test_forward_context_publishes_unified_flag_and_single_dp_collective(
             metadata=metadata,
             positions=positions,
             running_bs=len(peer_tokens),
+            running_tokens=peer_tokens[0],
             dummy=False,
         )
         monkeypatch.setattr(
