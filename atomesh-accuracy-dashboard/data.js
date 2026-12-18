@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797581914827,
+  "lastUpdate": 1797591737961,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -7518,6 +7518,48 @@ window.BENCHMARK_DATA = {
             "value": 0.8961,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50245254771 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612171501 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1713 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "103567126+valarLip@users.noreply.github.com",
+            "name": "Lingpeng Jin",
+            "username": "valarLip"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8b7f27b620a3509d0b350a7e606fbe9fb16e0a4f",
+          "message": "ci: queue same-head PR events and re-runs instead of cancelling (#4625)\n\n## What\n\nIn the five gated workflows (ATOM Test, ATOM SGLang Test, ATOM vLLM\nTest,\nATOMesh Accuracy Validation, ATOMesh Benchmark),\n`concurrency.cancel-in-progress`\nis now true for a `pull_request` run only on its first attempt and only\nwhen\nthe event moves the head (`synchronize`) or closes or reopens the PR\n(`closed`,\n`reopened`). These now queue behind the run in progress instead of\ncancelling\nit:\n\n- any other PR event in the PR's group (the gate-opening label,\n`ready_for_review`), which is for the same head as the run in progress;\n- any re-run, which replays an event whose head already has runs.\n\nReview runs still never cancel. Push, schedule and manual runs are\nunchanged.\nConcurrency groups are unchanged, so no-op label runs and non-approval\nreview\nruns still get their own groups.\n\n`tests/test_heavy_ci_gate.py` gets one test that evaluates\n`cancel-in-progress` for every gated workflow, PR action and attempt.\nThe\nexpression helper in `tests/atomesh_workflow_helpers.py` learns\n`github.run_attempt` (default `\"1\"`, so existing callers are unchanged).\n\n## Why\n\nApproved PRs with all checks green stayed `BLOCKED`, e.g. #4403, #4365\nand\n#4323 on 12-17. The sequence on #4403 (head `dbd13baeb5`):\n\n1. 05:01Z an approval starts ATOM Test run\n   [49980277568](https://github.com/ROCm/ATOM/actions/runs/49980277568)\n   (`pull_request_review`, PR group, `cancel-in-progress: false`), which\n   starts the accuracy jobs.\n2. 05:18Z the author adds `ci:atom`. Run\n   [49982558018](https://github.com/ROCm/ATOM/actions/runs/49982558018)\n   (`pull_request` / `labeled`) joins the same group with\n   `cancel-in-progress: true` and cancels the approval run.\n3. The approval run's `ATOM Test Gate` has `if: always()`, so it still\nruns, sees\n   its needs cancelled, and ends in\n\n[failure](https://github.com/ROCm/ATOM/actions/runs/49980277568/job/154066859698).\n4. The label run passes at 07:26Z\n\n([gate](https://github.com/ROCm/ATOM/actions/runs/49982558018/job/154125891793)),\nbut the PR stays `BLOCKED`. It became mergeable only when the cancelled\napproval run was re-run at 14:56Z, which re-ran all ten accuracy jobs.\nNo\nreview, push or label changed in between. #4365 and #4323 went through\nthe\n   same steps in the same minutes.\n\nA re-run triggers this too. On #4180 (12-07), re-running the PR's\nearlier\n`pull_request` run\n([47780534416](https://github.com/ROCm/ATOM/actions/runs/47780534416),\nattempt\n2) cancelled the approval run that had started 13 s before\n([47781489978](https://github.com/ROCm/ATOM/actions/runs/47781489978)).\nA\nre-run evaluates `cancel-in-progress` with the replayed event.\n\nWhich of several check runs with one required name GitHub counts:\n\n- Documented: \"required status checks only evaluate the latest check\nsuite\nfor each workflow. If the check run is attached to an older workflow\nrun,\nand the same workflow has a newer run on the commit, the check run\ndoesn't\n  count toward the requirement\"\n([Troubleshooting required status\nchecks](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks)).\n  Successful conclusions are `success`, `skipped` and `neutral`.\n- Observed on this repository: \"latest\" is per workflow *and triggering\nevent*. #4403 stayed blocked although the newest ATOM Test suite on its\nhead\npassed. The failing suite was the newest `pull_request_review` suite\nthere.\nIn the other direction, #4574 and #4180 merged with the ruleset\nreporting\n`required_status_checks: pass` while their heads carried older cancelled\n  `pull_request` suites with a failed gate, each followed by a newer\n  `pull_request` suite. Over the last month (116 merges with a recorded\nruleset evaluation), no merge that passed the ruleset contradicts\n\"newest\n  suite per (workflow, event)\".\n\nSo a run cancelled by a run of another event leaves a failed gate that\nkeeps\ncounting as long as it is the newest run of its own event on that head.\nOnly an\napproval run (`pull_request_review`) can be cancelled that way, by a\n`pull_request` run for the same head: a gate-opening label,\n`ready_for_review`, or a re-run. A first-attempt `synchronize` moves the\nhead,\nso the gate of the run it cancels lands on a commit that is no longer\nthe PR's.\n\nAlternatives considered:\n\n- `if: ${{ !cancelled() }}` on the gates: in a cancelled run, a job\nwhose\ncondition is false ends `cancelled`, not `skipped`. The approval run\nabove\nshows this: its `Update accuracy dashboard` job (condition false off\n`main`)\nended `cancelled`, while the same job ends `skipped` in runs that are\nnot\ncancelled. `cancelled` does not satisfy a required check, so the PR\nwould\n  stay blocked.\n- A gate that reports success or neutral when a newer run superseded it\nwould\nsatisfy the required context while the newer run's gate does not exist\nyet. A\ngate job's check run only appears when its needs finish, so the PR could\nmerge before the newer run's heavy CI ends. That lets a failure through.\n- `concurrency.queue: max` cannot be combined with `cancel-in-progress:\ntrue`,\nand it is not needed: a pending run that a newer one replaces is\ncancelled\n  before any job starts, so it publishes no gate check.\n\n## Effect and cost\n\n- An approval run is never cancelled by another run for the same head,\nso its\n  gate reports what its heavy CI did.\n- A gate-opening label or a re-run started while a run is in progress\nnow waits\nfor that run instead of restarting heavy CI. To restart a running heavy\nrun,\n  cancel it, then re-run.\n- Approval, then a gate-opening label on the same head, now runs heavy\nCI\ntwice in sequence (the label run's `ci-gate` still starts heavy CI for a\ngate-opening label), unless the PR merges first (closing cancels the\nqueued\nrun). The PR is mergeable once the approval run passes. Before this\nchange,\nthe approval run's partial work was thrown away, and in practice its GPU\njobs\nwere re-run by hand to unblock the PR. Avoiding the second run needs a\nchange\n  in `check_heavy_ci_gate.sh` and is left out of this PR.\n\n## How verified\n\n- The new test\n`test_only_a_new_head_or_closing_cancels_a_running_pr_run`\n  fails on `main` (`labeled` cancels in all five workflows) and on the\n  label-only version of this change (a `synchronize` re-run cancels). It\n  passes here.\n- `pytest tests/test_heavy_ci_gate.py`: 141 passed.\n`tests/test_atomesh_ci_workflows.py`, `tests/test_atomesh_moriio.py` and\n`tests/test_atomesh_spur_dispatch.py` (the other users of the expression\n  helper): 97 passed.\n- `actionlint` 1.7.7 (the version the Actionlint workflow pins, run the\nsame\n  way, `-shellcheck \"\" -pyflakes \"\"`): no findings.\n\n## Test plan\n\n- [ ] CI: Actionlint and non-GPU unit tests green on this PR\n- [ ] After merge, on a test PR: approve, then add `ci:atom` while the\napproval\nrun is running. The label run waits (pending) instead of cancelling, and\nthe PR becomes mergeable when the approval run's `ATOM Test Gate`\npasses.\n- [ ] Re-run an earlier PR run while an approval run is running: the\nre-run\n      queues and the approval run continues.\n- [ ] Push a new commit while a run is in progress: the run for the old\nhead is\n      still cancelled.\n- [ ] Close a PR with heavy CI running: the run is still cancelled.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+          "timestamp": "2026-12-18T17:41:43+08:00",
+          "tree_id": "db10e0bf96d2c85dc2cd571ceb55a48780e5416f",
+          "url": "https://github.com/ROCm/ATOM/commit/8b7f27b620a3509d0b350a7e606fbe9fb16e0a4f"
+        },
+        "date": 1797591737130,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9462,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50268649658 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612180811 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9416 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.9014,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50268649658 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612180811 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1653 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.8999,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50268649658 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612180811 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1888 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
