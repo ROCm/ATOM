@@ -546,8 +546,8 @@ def routing_folds_routed_scale(layer) -> bool:
     layer fuses its shared expert into the routed table, whether routing
     appends the shared column itself (LEGACY_AITER) or the all2all dispatch
     appends it later (LOCAL_REPLICA / EPLB_ROUTED). The one place that decides
-    it: `_select_logical` passes it to the route and MiniMax-M3's combine skips
-    its own scaling on it."""
+    it: `_select_logical` passes it to the route, and MiniMax-M3's block reads
+    it once at construction to skip its own scaling in `combine`."""
     return layer.num_fused_shared_experts > 0
 
 
