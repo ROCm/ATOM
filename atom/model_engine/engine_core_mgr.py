@@ -469,8 +469,10 @@ class CoreManager:
         self._dp_session_owners: dict[str, int] = {}
         # Last prompt length observed for each sticky session.  A later turn on
         # the same owner normally reuses the old prompt, so only its positive
-        # growth is new prefill debt.  Keeping this small scalar per session
-        # avoids charging the complete cached conversation on every turn.
+        # growth is new prefill debt -- plus, for a state resumed only at a
+        # checkpoint, what a resume cannot restore of it (`_resumable_local`).
+        # Keeping this small scalar per session avoids charging the complete
+        # cached conversation on every turn.
         self._dp_session_prompt_tokens: dict[str, int] = {}
         self._dp_route_counters = {
             "affinity_new_total": 0,
@@ -896,9 +898,10 @@ class CoreManager:
                 and not self._resume_profile.credits_local
             ):
                 logger.warning(
-                    "Session affinity credits no session history: the model's "
-                    "per-request state is resumed only from a checkpoint, and "
-                    "state checkpointing is off "
+                    "Session affinity credits no session history, and "
+                    "ATOM_DP_SESSION_PREFIX_OWNER_TOKENS moves no new session: "
+                    "the model's per-request state is resumed only from a "
+                    "checkpoint, and state checkpointing is off "
                     "(--state-checkpoint-interval-tokens resolves to 0)"
                 )
             return

@@ -5709,6 +5709,17 @@ class TestPrefixResume:
         assert bm.prefix_resume.rebuild_tail_tokens == 12
         assert bm.prefix_resume.anchor_grid_tokens == 2 * BLOCK
 
+    def test_reports_the_tier_chunk_an_lmcache_mp_scheduler_floors_anchors_to(self):
+        """`align_anchor_to_tier_chunk`, as the native-state scheduler calls it
+        when it binds (`ATOM_SCHED_ANCHOR_TIER_CHUNK`), before READY."""
+        bm = make_block_manager(
+            paged_copy_config(state_checkpoint_interval_tokens=8),
+            state_runtime=PAGED_COPY_RUNTIME,
+        )
+        assert bm.prefix_resume.anchor_grid_tokens == BLOCK
+        assert bm.align_anchor_to_tier_chunk(2 * BLOCK)
+        assert bm.prefix_resume.anchor_grid_tokens == 2 * BLOCK
+
     def test_a_bounded_replay_needs_no_checkpoint(self):
         """DeepSeek-V4's bounded replay keeps PAGE checkpoints, yet a hit
         without one replays rather than recomputes (`_replay_hit`)."""
@@ -5774,7 +5785,7 @@ class TestRouterCreditContract:
     def _fresh(self, n):
         return [next(self._next_token) for _ in range(n)]
 
-    def _bm(self, runtime, *, margin=0, interval=-1, grid=False, pool=None):
+    def _bm(self, runtime, *, margin=0, interval=-1, grid=None, pool=None):
         self._monkeypatch.setenv("ATOM_STATE_CHECKPOINT_END_MARGIN", str(margin))
         bm = make_block_manager(
             ckpt_config(
@@ -5788,9 +5799,13 @@ class TestRouterCreditContract:
             ),
             state_runtime=runtime,
         )
-        if grid:
+        if grid == "joint":
             # As in `_grid_bm`: anchors floored to a state tier's chunk.
             bm._joint_chunk_tokens = self.CHUNK
+        elif grid == "tier":
+            # As an LMCache MP native-state scheduler sets it when it binds
+            # (`ATOM_SCHED_ANCHOR_TIER_CHUNK`).
+            assert bm.align_anchor_to_tier_chunk(self.CHUNK)
         return bm
 
     def _run(self, bm, tokens, stateful):
@@ -5826,7 +5841,10 @@ class TestRouterCreditContract:
 
     @pytest.mark.parametrize("length", range(64, 64 + 2 * 64 + 1, 7))
     @pytest.mark.parametrize("margin", [0, 5, 20])
-    @pytest.mark.parametrize("interval,grid", [(-1, False), (-1, True), (32, True)])
+    @pytest.mark.parametrize(
+        "interval,grid",
+        [(-1, None), (-1, "joint"), (32, "joint"), (-1, "tier"), (32, "tier")],
+    )
     def test_a_continuation_is_credited_no_more_than_it_resumes(
         self, length, margin, interval, grid
     ):

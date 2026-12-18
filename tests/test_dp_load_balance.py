@@ -1607,6 +1607,9 @@ def test_a_store_hit_is_credited_only_up_to_a_restorable_state(resume, queued):
         (_resume(8064, backoff=128, grid=128), 16640),
         # Hash block as large as the chunk: every anchor is on the grid.
         (_resume(8192, backoff=512, grid=512), 16640 - 15872),
+        # Anchors floored to the chunk (`ATOM_SCHED_ANCHOR_TIER_CHUNK`): stored,
+        # even with no interval, at 16384 - 128 floored to 512.
+        (_resume(-1, backoff=128, grid=512), 16640 - 15872),
     ],
 )
 def test_an_lmcache_mp_hit_is_credited_only_at_a_stored_state_image(resume, queued):

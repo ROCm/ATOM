@@ -897,16 +897,18 @@ class BlockManager:
             # A readable forward files the anchor at its own grid position at
             # or below it (`midstep_positions`).
             backoff += self.midstep_grid - gcd(self.midstep_grid, hbs)
-        chunk = self._joint_chunk_tokens
         rebuild_tail = 0
         if self.state_rebuild is not None and self.state_offload is not None:
             rebuild_tail = self.state_rebuild.tokens
+        # The floor `_record_checkpoint_end` applies: the joint load's chunk,
+        # or the one an LMCache MP scheduler set when it bound.
+        grid = self._anchor_grid_tokens()
         return PrefixResume(
             needs_checkpoint=bool(needs_checkpoint),
             checkpoint_interval=interval,
-            rebuild_tail_tokens=rebuild_tail if chunk > 0 else 0,
+            rebuild_tail_tokens=rebuild_tail if self._joint_chunk_tokens > 0 else 0,
             anchor_backoff_tokens=backoff,
-            anchor_grid_tokens=chunk if chunk > hbs and chunk % hbs == 0 else hbs,
+            anchor_grid_tokens=grid if grid > hbs and grid % hbs == 0 else hbs,
         )
 
     @property
