@@ -90,7 +90,10 @@ Key entry points:
   `top_p_candidates`, sorted by the wave bitonic networks of
   `atom/mono/device/bitonic.py`; past them hi's two-level scan, `top_p_scan`;
   the slices both read, `top_p_logits`); forced
-  acceptance admits every request greedy (`LLMEngine`); an attention builder may
+  acceptance admits every request greedy where the draft is greedy
+  (`LLMEngine`, `SpeculativeConfig.synthetic_forces_greedy`; a lossless
+  DSpark draft keeps each request's sampling and the whole ratio verify, only
+  its accept decision forced); an attention builder may
   say a step consumes the previous verdict on the device
   (`AttentionMetadataBuilder.consumes_device_verdict`: the runner then takes
   the speculative status after the target's launch) or stages the step before

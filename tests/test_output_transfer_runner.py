@@ -378,7 +378,10 @@ def test_the_draft_q_lookup_is_gated_like_its_consumer(temps, prefill, verifies)
 def test_output_capacity_follows_server_limit_and_warmup_floor(max_num_seqs):
     runner = SimpleNamespace(
         config=SimpleNamespace(
-            pipeline_parallel_size=1, kv_transfer_config={}, max_num_seqs=max_num_seqs
+            pipeline_parallel_size=1,
+            kv_transfer_config={},
+            max_num_seqs=max_num_seqs,
+            enable_dwdp=False,
         ),
         attn_family=SimpleNamespace(has_recurrent_state=False),
         device="cuda",

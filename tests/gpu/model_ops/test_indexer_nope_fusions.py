@@ -327,6 +327,7 @@ def test_shared_nope_dispatch_writes_real_fp8_pool_bytes(monkeypatch):
         compilation_config=SimpleNamespace(
             static_forward_context={"test.indexer": indexer}
         ),
+        enable_dwdp=False,
     )
     monkeypatch.setattr(config_module, "_current_atom_config", cfg)
     monkeypatch.setattr(indexer_forward, "get_dcp_world_size", lambda: 1)
