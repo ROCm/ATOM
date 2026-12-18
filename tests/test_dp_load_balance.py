@@ -2756,6 +2756,23 @@ def test_a_session_on_its_owner_is_credited_the_history_it_reuses(
     assert mgr._rank_tokens[owner] - queued == charged
 
 
+@pytest.mark.parametrize("rewritten, charged", [(False, 1000 - 896), (True, 1000)])
+def test_a_session_pinned_to_its_owner_is_credited_the_history_it_reuses(
+    rewritten, charged
+):
+    """An explicit rank that is the session's owner reuses its history the
+    same way as an owner hit."""
+    mgr = _make_mgr(4, session_affinity=True)
+    first = _chain_seq("s-0", 2000, session="s")
+    first.data_parallel_rank = 1
+    assert _route(mgr, [first]) == [1]
+    queued = mgr._rank_tokens[1]
+    later = _chain_seq("s-1", 1000, first_block=10**6 if rewritten else 0, session="s")
+    later.data_parallel_rank = 1
+    assert _route(mgr, [later]) == [1]
+    assert mgr._rank_tokens[1] - queued == charged
+
+
 def test_session_chains_stay_within_their_budget(monkeypatch):
     """The sessions' kept chains are bounded; the oldest session's goes
     first, and a session without one is credited as if it had no chain."""

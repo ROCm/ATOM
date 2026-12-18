@@ -465,10 +465,10 @@ class CoreManager:
         # (umbp_pool, mooncake_store): the history follows the session, so a
         # session may move off a crowded owner (`SessionPolicy`).
         self._dp_session_owners: dict[str, int] = {}
-        # Last prompt length observed for each sticky session.  A later turn on
-        # the same owner normally reuses the old prompt, so only its positive
-        # growth is new prefill debt.  Keeping this small scalar per session
-        # avoids charging the complete cached conversation on every turn.
+        # Last prompt length observed for each sticky session. A later turn is
+        # credited the part of it the new prompt still starts with
+        # (`SessionPolicy._history`), so only new or changed tokens are prefill
+        # debt, not the complete cached conversation on every turn.
         self._dp_session_prompt_tokens: dict[str, int] = {}
         self._dp_route_counters = {
             "affinity_new_total": 0,

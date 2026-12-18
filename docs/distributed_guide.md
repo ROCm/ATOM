@@ -356,15 +356,17 @@ and that sets `session_migrate_margin` (`umbp_pool`, or `mooncake_store` as
 `mooncake_store.session_migrate_margin`, see the offload README's settings
 table): the session's history follows it, so a session may move off a crowded
 owner to the emptiest rank. Child correlation IDs are independent sessions and do
-not inherit the parent's rank. For an established session that stays on its
-owner, load accounting charges only positive prompt-length growth rather than
-repeatedly charging the complete cached conversation. A moved session is charged
-on its new rank its prompt less an estimate of what that rank need not
-prefill: the prefix the rank already holds where the router knows it (its
-prefix index, with `ATOM_DP_SESSION_PREFIX_OWNER_TOKENS`), and the part of
-the old prompt the new one still starts with (compared by prompt hash chain;
-without chains, a prompt shorter than the last one counts as rewritten and is
-credited none). With `umbp_pool` all of that history is credited, a routing
+not inherit the parent's rank. A later turn is credited the part of the old
+prompt the new one still starts with, compared by prompt hash chain (the last
+chain of the most recent sessions is kept): when it only grows the old prompt,
+that is the old prompt, so only the growth is charged; a compacted or
+rewritten prompt is charged what no longer matches; without chains, a prompt
+shorter than the last one counts as rewritten and is credited none. On the
+owner, with or without a margin and whatever the connector, that credit is
+all. A moved session is charged on its new rank its prompt less an estimate
+of what that rank need not prefill: the prefix the rank already holds where
+the router knows it (its prefix index, with
+`ATOM_DP_SESSION_PREFIX_OWNER_TOKENS`), and that matching history. With `umbp_pool` all of that history is credited, a routing
 estimate: only blocks that reached the shared part of the pool can be copied,
 and blocks still in the old owner's private part are recomputed. With
 `mooncake_store` it is credited as the Store tier loads it: whole chunks past

@@ -205,6 +205,9 @@ class SessionPolicy(LoadPolicy):
             if owner is not None and owner != explicit_rank:
                 self.prompts.pop(session, None)
                 self._keep_chain(session, None)
+            elif owner is not None:
+                prompt = int(getattr(seq, "num_prompt_tokens", 0) or 0)
+                credit = self._history(session, seq, prompt)
             owner = explicit_rank
             decision = "explicit_total"
         elif owner is None or not 0 <= owner < self.rank_count:
