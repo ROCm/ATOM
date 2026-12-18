@@ -16,6 +16,7 @@ from atom.model_ops.attentions.deepseek_v41.fp8_attention import (
 )
 from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
 from atom.model_ops.blockscale import quantize_fp8
+from atom.model_ops.deepseek_v41 import rope_window
 from atom.model_ops.deepseek_v41.rotary import RotaryEmbedding
 from atom.model_ops.linear import LinearBase
 from atom.models.deepseek_v41.attention import Attention
@@ -971,9 +972,17 @@ def _window_step(case, name):
 
 
 @torch.inference_mode()
+@pytest.mark.parametrize("lanes", [1, 2])
 @pytest.mark.parametrize("phase", WINDOW_PHASES)
 @needs_fused
-def test_norm_rope_quant_window_fused_commit_matches_deferred(fused_factory, phase):
+def test_norm_rope_quant_window_fused_commit_matches_deferred(
+    fused_factory, monkeypatch, phase, lanes
+):
+    if lanes == 2:
+        # gfx1250's launch, here on any arch: below 8192 tokens a second lane
+        # carries the KV row, and with it the fused commit.
+        gfx1250 = rope_window._NORM_LAUNCH_BY_ARCH["gfx1250"]
+        monkeypatch.setattr(rope_window, "_arch_norm_launch", lambda: gfx1250)
     case = fused_factory(
         64, max_tokens=256 if phase == "long_prefill" else 32, fuse_norm_prefill=True
     )
