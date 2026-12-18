@@ -1236,9 +1236,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # length: `index_local`) in that launch's local mode, where the extension's
     # launch has one: this rank's own index head over every block and the
     # selection in the launch, no candidate exchange. It engages only with
-    # ATOM_M3_AQ and the gate on. Default off (the launch needs a gate of at
-    # most 262144 tokens; measured on MiniMax-M3.1-Flash TP4, DSpark K = 7, only);
-    # "1" turns it on, else production's chain and local top-k serve those steps.
+    # ATOM_M3_AQ, ATOM_M3_CP_SCORE_FLYDSL and the gate on; two requests need the
+    # extension at plugin_poc c189face or later. Default off (the launch needs a
+    # gate of at most 262144 tokens; measured on MiniMax-M3.1-Flash TP4, DSpark
+    # K = 7, only); "1" turns it on, else production's chain and local top-k
+    # serve those steps.
     "ATOM_M3_AQ_LOCAL": lambda: _flag_env("ATOM_M3_AQ_LOCAL", "0"),
     # Diagnostic: each eager local-AQ call also runs production's local top-k
     # on the same inputs and logs how the two selections differ. Default off.

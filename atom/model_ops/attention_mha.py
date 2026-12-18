@@ -1990,8 +1990,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         if aq1 is not None:
             # A decode step under the indexer CP (one request; a local step up to the
             # extension's LOCAL_MAX_REQS requests): the chain and this rank's index
-            # scores in one launch (aiter flydsl_aq1, the same bytes);
-            # _cp_index_topk_decode takes the scores instead of launching the scorer.
+            # scores in one launch (the extension's flydsl_aq1, the same bytes); a CP
+            # step's scores or exchange selection go to _cp_index_topk_decode, a local
+            # step's selection to _sparse_decode.
             flydsl_aq1 = ext_kernels.load("minimax_m3.gfx1250.aq").flydsl_aq1
 
             decode_md, max_seq_len, aq_local = aq1
