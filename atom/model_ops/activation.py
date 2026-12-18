@@ -60,8 +60,9 @@ def mxfp4_act_mul_quant_fuse(
 @torch.compiler.assume_constant_result
 def silu_and_mul_mxfp8_available() -> bool:
     """Whether AITER's ``silu_and_mul_mxfp8`` (``module_activation``) runs
-    here: its MXFP8 output is built for gfx950 alone (AITER refuses other
-    archs), and older AITER lacks the op; the unfused path runs otherwise.
+    here: its MXFP8 output is built for gfx950 and gfx1250 (AITER refuses other
+    archs), and older AITER lacks the op or gfx1250 support; the unfused path
+    runs otherwise.
 
     A constant to Dynamo: the arch probe behind it is not traceable (an older
     AITER's ``get_gfx_runtime`` stats files), and the answer does not change."""
@@ -73,7 +74,26 @@ def _silu_and_mul_mxfp8_available() -> bool:
     import aiter
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    return get_gfx_runtime() == "gfx950" and hasattr(aiter, "silu_and_mul_mxfp8")
+    arch = get_gfx_runtime()
+    if arch not in ("gfx950", "gfx1250", "gfx1250-strict") or not hasattr(
+        aiter, "silu_and_mul_mxfp8"
+    ):
+        return False
+    if arch == "gfx950":
+        return True
+    # Older AITER exposes silu_and_mul_mxfp8 on gfx1250 but rejects it at the
+    # host arch check before the zero-token early return; probe once so we fall
+    # back cleanly to the unfused path instead of crashing on older builds.
+    if not torch.cuda.is_available():
+        return False
+    try:
+        empty_in = torch.empty((0, 64), dtype=torch.bfloat16, device="cuda")
+        empty_out = torch.empty((0, 32), dtype=dtypes.fp8, device="cuda")
+        empty_scale = torch.empty((0, 1), dtype=torch.uint8, device="cuda")
+        aiter.silu_and_mul_mxfp8(empty_out, empty_in, empty_scale, 0.0)
+        return True
+    except (RuntimeError, AttributeError):
+        return False
 
 
 def silu_and_mul_mxfp8_fuse_fake(
