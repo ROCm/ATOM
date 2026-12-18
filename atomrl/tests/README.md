@@ -35,8 +35,9 @@ repository root.
   `lumen/examples/README.md`; the 2026-12-09 run used image ID `15ce2240f09e`,
   AITER `e62e1a7e3`, no TE):
   - The full `tests/lumen/` tree: the release image has no `torchao` and no
-    ROCm Megatron-LM source (`megatron.training`,
-    `get_batch_on_this_cp_rank`), so it cannot be collected there. In the
+    ROCm Megatron-LM training package (`megatron.training`). Core 0.18.2
+    provides `get_batch_on_this_cp_rank` in `megatron.core.utils`, but the
+    full suite still needs the training package. In the
     examples image add `/workspace/megatron_lm` to `PYTHONPATH`, e.g.
     `PYTHONPATH=/workspace/ATOM/atomrl:/workspace/ATOM:/workspace/megatron_lm`;
     without it collection fails with `No module named 'megatron.training'`.
@@ -179,7 +180,7 @@ root cause is not known.
 | `integration/test_lumen_attn_e2e.py` | `no model at /dev/shm/atomrl_weight_sync` | no local Qwen3 checkpoint; set `MODEL_PATH` |
 | `integration/test_single_gpu_grpo.py` | `LocalEntryNotFoundError` for `Qwen/Qwen3-0.6B` | no HF cache and offline mode; allow download or pre-cache |
 | `lumen/ops/test_sdma.py::TestSdmaVsNcclGolden::test_allreduce_vs_nccl[1048576]` | SDMA spawn timed out after 120 s (once, in the full `tests/lumen` run) | not reproduced: passes alone, in the whole-file run, and after replaying the preceding multi-process files in one session. Root cause not found. On timeout the helper now dumps each worker's stack to stderr before killing them |
-| `tests/lumen` collection on the release image | `No module named 'torchao'`, `get_batch_on_this_cp_rank` missing | the release image lacks them; run `tests/lumen` on the examples image |
+| `tests/lumen` collection on the release image | `No module named 'torchao'`, `No module named 'megatron.training'` | the release image lacks them; run `tests/lumen` on the examples image |
 
 Results on the current tree (2026-12-09, 8×MI355X, `Qwen3-8B` snapshot as
 `MODEL_PATH`, JIT cache seeded as above):

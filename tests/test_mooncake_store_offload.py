@@ -52,6 +52,7 @@ from kv_store_test_support import save_req as _save_req
 from kv_store_test_support import seq as _seq
 from kv_store_test_support import source_safe as _safe
 from kv_store_test_support import stored as _store
+from wait_helpers import WAIT_S, wait_until
 
 from atom.distributed.pp_transport import PPStageTransport
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
@@ -1169,7 +1170,7 @@ def test_pool_acquire_waits_for_a_release(cluster):
     time.sleep(0.05)
     assert got == []
     pool.release(held[:1])
-    waiter.join(timeout=5)
+    waiter.join(timeout=WAIT_S)
     assert got == held[:1]
     with pytest.raises(RuntimeError, match="not held"):
         pool.release(held[:1] + held[:1])
@@ -1256,7 +1257,7 @@ def test_quarantine_retires_slots_and_wakes_waiters(cluster):
     waiter.start()
     time.sleep(0.05)
     pool.quarantine(held[:1], reason="test")
-    waiter.join(timeout=5)
+    waiter.join(timeout=WAIT_S)
     assert outcome and "1 usable slots of 2 (1 quarantined)" in str(outcome[0])
     assert (pool.usable("save"), pool.quarantined("save")) == (1, 1)
     assert pool.window("save", 1) == 1
@@ -1493,7 +1494,7 @@ def _wait_store_answer(lookup, sid):
         # The scheduler never performs this wait. These tests inspect backend
         # answers/backoff after the actual daemon has completed its fake RPC.
         try:
-            future.result(timeout=5)
+            future.result(timeout=WAIT_S)
         except Exception as error:  # noqa: BLE001
             assert future.done(), f"Store test RPC did not finish: {error}"
 
@@ -2130,10 +2131,13 @@ def test_async_renewal_runs_on_the_real_renewal_executor(
             assert str(seq.id) in client._renewals
             # One build, of the load's own range; parked retries do not rebuild.
             assert built == [(seq, 16, 40)]
-        deadline = time.monotonic() + 5
-        while not (requests := scheduler.build_connector_meta().requests):
-            assert time.monotonic() < deadline
-            time.sleep(0.001)
+        requests = []
+
+        def built_its_request():
+            requests[:] = scheduler.build_connector_meta().requests
+            return requests
+
+        wait_until(built_its_request, "the renewed load's request")
         [request] = requests
         assert request.load_operation == LoadOperationId(seq.id, 0)
         assert not client._renewals
@@ -2392,10 +2396,7 @@ def test_a_fresh_hit_is_loaded_in_the_same_build_with_async_renewal(
 def _await_store_lookup(offload, seq):
     """Establish an actual asynchronous answer before testing load/forward work."""
     offload.offer_lookups([seq])
-    deadline = time.monotonic() + 5.0
-    while not offload.lookup_ready(seq) and time.monotonic() < deadline:
-        time.sleep(0.005)
-    assert offload.lookup_ready(seq), "the real Store lookup did not answer"
+    wait_until(lambda: offload.lookup_ready(seq), "the real Store lookup's answer")
     assert offload._lookup_client.answered(str(seq.id))
 
 
@@ -3252,9 +3253,7 @@ def test_a_marker_the_store_refuses_is_placed_again_until_it_lands(
     assert load.load_operation in worker.get_finished().failed_loading
     # It keeps trying until the Store takes the marker.
     del store.session_codes[keys.STORE_TAINT_KEY]
-    deadline = time.monotonic() + 30
-    while not worker._taint_marker.placed and time.monotonic() < deadline:
-        time.sleep(0.01)
+    wait_until(lambda: worker._taint_marker.placed, "the taint marker placed")
     assert keys.STORE_TAINT_KEY in cluster.objects[MASTER]
     assert worker._taint_marker.placed
 

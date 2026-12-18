@@ -7,6 +7,7 @@ import copy
 import hashlib
 import logging
 import multiprocessing
+import multiprocessing.connection
 import multiprocessing.shared_memory
 import os
 import pickle
@@ -27,7 +28,11 @@ from atom.config import Config
 from atom.distributed.kv_events import offset_endpoint
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
-from atom.model_engine.capabilities import WEIGHT_RELOAD_FEATURE, pcp_group_size_of
+from atom.model_engine.capabilities import (
+    WEIGHT_RELOAD_FEATURE,
+    pcp_group_size_of,
+    peers_share_memory,
+)
 from atom.model_engine.collective_rpc import (
     COLLECTIVE_RPC_CMD,
     DISCARD_WEIGHT_SYNC_CMD,
@@ -381,6 +386,7 @@ class CoreManager:
         self.label = label
         self._closed = False  # Track whether already closed
         self._engine_failed = Event()
+        self._stop_all_on_rank_death = peers_share_memory(config)
         self.local_engine_count = local_engine_count
         self.global_engine_count = (
             local_engine_count if global_engine_count is None else global_engine_count
@@ -822,6 +828,7 @@ class CoreManager:
                     )
                     output_thread.start()
                     self.output_threads.append(output_thread)
+                self._start_rank_death_watch()
 
             finally:
                 # A worker node reaches this `finally` via its normal early
@@ -940,11 +947,10 @@ class CoreManager:
                         )
                         continue
                     if request_type == EngineCoreRequestType.SHUTDOWN:
-                        self._engine_failed.set()
                         logger.debug(
                             f"{self.label} (DP {dp_rank}): output thread receive SHUTDOWN request"
                         )
-                        self._shutdown_engine_core_rank(dp_rank)
+                        self._on_engine_rank_dead(dp_rank)
                         break
                     elif request_type == EngineCoreRequestType.STREAM:
                         stream_outputs = data  # List of (seq_id, RequestOutput) tuples
@@ -2787,6 +2793,44 @@ class CoreManager:
                 logger.debug(
                     f"{self.label}: Error sending shutdown to DP rank {dp_rank}: {e}"
                 )
+
+    def _on_engine_rank_dead(self, dp_rank: int) -> None:
+        """Mark the manager unhealthy, then stop the dead rank -- or, where the
+        engines read each other's memory (`peers_share_memory`), every rank."""
+        self._engine_failed.set()
+        if not self._stop_all_on_rank_death:
+            self._shutdown_engine_core_rank(dp_rank)
+            return
+        logger.error(
+            f"{self.label}: DP rank {dp_rank} died; stopping every engine, as "
+            f"each reads the others' memory"
+        )
+        for rank in range(len(self.input_sockets)):
+            self._shutdown_engine_core_rank(rank)
+
+    def _start_rank_death_watch(self) -> None:
+        """Where one death stops every engine, also catch an EngineCore that
+        dies without sending SHUTDOWN (e.g. SIGKILL) by waiting on the
+        processes themselves."""
+        if not self._stop_all_on_rank_death:
+            return
+        sentinels = {
+            proc.sentinel: rank
+            for rank, proc in enumerate(self.engine_core_processes)
+            if proc is not None
+        }
+        if not sentinels:
+            return
+
+        def watch():
+            try:
+                ready = multiprocessing.connection.wait(list(sentinels))
+            except (OSError, ValueError):  # handles closed by close()
+                return
+            if not self._closed:
+                self._on_engine_rank_dead(sentinels[ready[0]])
+
+        Thread(target=watch, name=f"{self.label}-rank-death", daemon=True).start()
 
     def get_output(self) -> list[Sequence]:
         seqs = self.outputs_queue.get()

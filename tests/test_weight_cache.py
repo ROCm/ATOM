@@ -5,7 +5,7 @@
 export/import (CPU tensors stand in for device ones); a launch's session, a
 rank's decisions and the daemon's socket, with threads or fakes for its rank
 processes; stop / load / restore, the write of a checkpoint into held weights
-and the EPLB placement."""
+and the EPLB placement. What needs device memory: `gpu.test_weight_cache`."""
 
 import contextlib
 import dataclasses
@@ -32,8 +32,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
-from conftest import atom_config_double, gpu_stack_import
+from conftest import atom_config_double
 from torch import nn
+from wait_helpers import WAIT_S, wait_until
 
 import atom.model_loader.weight_cache.__main__ as cli
 from atom.config import Config, ParallelConfig
@@ -70,6 +71,12 @@ def _laid_out(monkeypatch, daemon, launch) -> None:
 # drafter: its Config, as far as a `load` reads it.
 _NO_DRAFTER = SimpleNamespace(speculative_config=None)
 _HELD = SimpleNamespace(config=_NO_DRAFTER)
+
+
+def _spec(standalone=False, **more):
+    """A launch's drafter as far as the cache asks: inside the model's
+    checkpoint, or a checkpoint of its own."""
+    return SimpleNamespace(standalone_checkpoint=lambda: standalone, **more)
 
 
 # --------------------------------------------------------------------------
@@ -1105,78 +1112,6 @@ def test_params_on_meta_keeps_the_constructor_object():
     assert m.p.is_meta and m.p is m.held and m.p.loader == "set after registration"
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-def test_zero_byte_cuda_buffer_is_rebuilt_locally():
-    class M(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.register_buffer("e", torch.zeros(0, 5, device="cuda"))
-
-    daemon = M()
-    before = export.snapshot(daemon)
-    daemon.e = torch.zeros(0, 5, device="cuda")  # loading replaced it
-    exp = export.build_export(daemon, before, export.snapshot(daemon))
-    exp["storages"] = export.share_storages(exp.pop("views"))
-    assert exp["plan"][""]["buffers"]["e"].get("empty")  # no allocation to share
-    client = M()
-    export.apply_export(client, exp, torch.device("cuda"))
-    assert client.e.shape == (0, 5) and client.e.is_cuda
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-def test_compact_moves_weights_out_of_segments_with_gaps():
-    daemon = gpu_stack_import("atom.model_loader.weight_cache.daemon")
-
-    torch.cuda.empty_cache()
-    torch.empty(
-        100 << 20, dtype=torch.uint8, device="cuda"
-    )  # freed; its segment stays cached
-    kept = torch.arange(30 << 18, dtype=torch.float32, device="cuda")  # lands in it
-    small = torch.ones(1000, device="cuda")
-    views = {
-        i: torch.empty(0, dtype=torch.uint8, device="cuda").set_(
-            t.untyped_storage(), 0, (t.untyped_storage().nbytes(),), (1,)
-        )
-        for i, t in enumerate((kept, small))
-    }
-    expected = {k: v.cpu() for k, v in views.items()}
-    pool = daemon._compact(views, "test")
-    assert all(torch.equal(views[k].cpu(), expected[k]) for k in views)
-    assert kept.untyped_storage().nbytes() == 0  # moved out of the 70 MiB gap
-    assert small.untyped_storage().nbytes() > 0  # no gap worth moving it for
-    del views, pool
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-def test_daemon_leaves_out_what_attaching_replaces():
-    """A drafter whose attach_to_target swaps its embedding for the target's:
-    the daemon holds no copy of the drafter's own."""
-    daemon = gpu_stack_import("atom.model_loader.weight_cache.daemon")
-
-    class Draft(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.embed = nn.Embedding(64, 32, device="cuda")
-            self.w = nn.Parameter(torch.zeros(32, device="cuda"), requires_grad=False)
-
-    class Drafter:
-        def __init__(self):
-            self.model = Draft()
-
-        def attach_to_target(self, target, loaded):
-            del self.model.embed
-            self.model.embed = target.embed
-
-    d, target = Drafter(), Draft()
-    before = export.snapshot(d.model)
-    d.model.w.fill_(1.0)  # its load
-    exp = export.build_export(d.model, before, export.snapshot(d.model))
-    load = SimpleNamespace(drafter=d, model=d.model, loaded=set(), export=exp)
-    assert daemon._leave_out_shared(load, target) == []
-    assert set(exp["plan"]) == {""}
-    assert list(exp["views"]) == [d.model.w.untyped_storage().data_ptr()]
-
-
 # --------------------------------------------------------------------------
 # ATOM_PRELOAD daemon management
 # --------------------------------------------------------------------------
@@ -1191,13 +1126,6 @@ def cache_dir(monkeypatch):
     monkeypatch.delenv("ATOM_PRELOAD")
     yield d
     shutil.rmtree(d.parent, ignore_errors=True)
-
-
-def _wait_for(cond, timeout=60.0):
-    deadline = time.monotonic() + timeout
-    while not cond():
-        assert time.monotonic() < deadline, "timed out"
-        time.sleep(0.1)
 
 
 def test_process_helpers():
@@ -1314,7 +1242,7 @@ def test_a_spawned_daemon_is_detached(cache_dir, tmp_path):
         _saved_launch(cache_dir, tmp_path, code, WC_OUT=str(out))
     )
     try:
-        _wait_for(lambda: out.exists() and out.read_text())
+        wait_until(lambda: out.exists() and out.read_text(), "the daemon's output")
         assert out.read_text() == "1"  # in the environment the launch recorded
         assert preload._pid_running(first["pid"])
         assert os.getpid() not in preload._ancestors(
@@ -1382,10 +1310,14 @@ def test_status_and_shutdown_of_a_daemon_launch(cache_dir, tmp_path, capsys):
     )
     sock = transport.daemon_socket(main.pid)
     try:
-        _wait_for(
-            lambda: transport.daemon_alive(path)
-            and (transport.daemon_state(path) or {}).get("pid")
+        # The state file, not the lock: each `daemon_alive` probe takes the lock
+        # shared for a moment, and probed without pause it keeps the runner's
+        # non-blocking exclusive take from ever landing.
+        wait_until(
+            lambda: (transport.daemon_state(path) or {}).get("pid"),
+            "the runner's lock in the daemon's state",
         )
+        assert transport.daemon_alive(path)
         st = transport.daemon_state(path)
         assert (
             st["daemon_pid"] == main.pid
@@ -1405,7 +1337,7 @@ def test_status_and_shutdown_of_a_daemon_launch(cache_dir, tmp_path, capsys):
         assert f"stopped daemon pid {main.pid}" in capsys.readouterr().out
         # Returns once the runner has exited, not when it let go of the lock.
         assert not transport.daemon_alive(path) and not preload._pid_running(st["pid"])
-        assert main.wait(10) == 0
+        assert main.wait(WAIT_S) == 0
         assert cli.main(["status"]) == 0
         assert "no weight cache daemon running" in capsys.readouterr().out
     finally:
@@ -1476,7 +1408,16 @@ def daemons(cache_dir, monkeypatch):
         return started[-1]
 
     yield start
+    # The test's end: a launch whose connection closes now leaves nothing to
+    # load again, or that load would run on (and log) into the next test.
+    for d in started:
+        d.server.stopping = True
     session.close_session()
+    # One the test's own last close started finishes while its ranks still serve.
+    wait_until(
+        lambda: not any(t.name == "weight-cache-settle" for t in threading.enumerate()),
+        "the daemons' loads again",
+    )
     for d in started:
         d.close()
 
@@ -1492,13 +1433,14 @@ def test_idle_timeout_counts_connected_servers(one_gpu_daemon):
     d.server.watch_idle(1, idle.set, all_serving)
     # The clock starts once every rank of the daemon serves.
     assert not idle.wait(1.6)
-    all_serving.set()
+    # Connected before the clock starts, so no wait for the connection counts.
     conn, payload = d.get()
     assert payload["key"] == 1
+    all_serving.set()
     assert not idle.wait(1.6)  # a connected server keeps the daemon
     assert transport._ping(d.path)["clients"] == 1
     conn.close()
-    assert idle.wait(3)
+    assert idle.wait(WAIT_S)
     assert transport._ping(d.path)["clients"] == 0
     # Stopping now: a server that arrives late is turned away.
     late, reply = d.get()
@@ -1514,7 +1456,7 @@ def test_every_gpu_of_a_daemon_is_served_on_its_one_socket(daemons):
     conn_b, payload_b = d.get(b)
     assert (payload_a["key"], payload_b["key"]) == ("a", "b")
     conn_b.close()
-    _wait_for(lambda: transport._ping(b)["clients"] == 0, 5)
+    wait_until(lambda: transport._ping(b)["clients"] == 0, "gpu_b's client gone")
     assert transport._ping(a)["clients"] == 1  # counted by GPU
     conn_a.close()
     # A GPU another daemon holds, and a server that speaks other messages.
@@ -1590,13 +1532,13 @@ def test_write_into_shared_weights_is_caught_after_the_writer_left(one_gpu_daemo
     weights[5] = 7  # the connected server writes into the shared weights
     conn.close()
     holder = d.holders["gpu_t"]
-    _wait_for(lambda: holder.poisoned, timeout=10)  # checked once it left
+    wait_until(lambda: holder.poisoned, "the holder poisoned")  # checked once it left
     assert transport._ping(d.path)["poisoned"] == 1
     conn, payload = d.get()
     assert "changed since export" in payload["error"]
     conn.close()
     # Refused, so no server is counted as using it.
-    _wait_for(lambda: transport._ping(d.path)["clients"] == 0, 5)
+    wait_until(lambda: transport._ping(d.path)["clients"] == 0, "no client left")
     assert holder.clients == 0
 
 
@@ -1620,10 +1562,10 @@ def test_a_daemon_about_to_be_stopped_takes_no_server(one_gpu_daemon):
     second, why = preload._hold_unused(d.path, "1_1.0", wait_s=0.2)
     assert why is None
     hold.close()
-    _wait_for(lambda: d.server.holds == 1, 5)
+    wait_until(lambda: d.server.holds == 1, "one hold")
     assert d.server.held_by is not None  # while one of them holds it
     second.close()  # let go without stopping it: it serves again
-    _wait_for(lambda: d.server.held_by is None, 5)
+    wait_until(lambda: d.server.held_by is None, "the hold released")
     conn, payload = d.get()
     assert payload["key"] == 1
     conn.close()
@@ -1645,7 +1587,7 @@ def test_a_hold_whose_holder_went_before_the_reply_is_let_go(
     send(holder, {"cmd": "hold", "v": transport.PROTOCOL, "by": "1_1.0"})
     assert holder.recv(16) == b""  # the daemon gave the request up
     holder.close()
-    _wait_for(lambda: d.server.held_by is None, 5)
+    wait_until(lambda: d.server.held_by is None, "the hold released")
     conn, payload = d.get()  # so it serves, and can be held again
     assert payload["key"] == 1
     conn.close()
@@ -1787,7 +1729,7 @@ def test_a_daemons_main_process_serves_what_its_ranks_hold(daemon_launch, monkey
     ran = threading.Thread(target=launch.run, daemon=True)
     ran.start()
     try:
-        _wait_for(lambda: made and made[0].serving == set(gpus), 10)
+        wait_until(lambda: made and made[0].serving == set(gpus), "every GPU served")
         server = made[0]
         keys = [{"rank": rank} for rank in (0, 1, 0, 1)]
         assert (server.ranks, server.moves, server.model) == (4, True, "m")
@@ -1806,7 +1748,7 @@ def test_a_daemons_main_process_serves_what_its_ranks_hold(daemon_launch, monkey
         assert restored[:2] == (server, gpus)
     finally:
         launch.procs[0].exitcode = 0  # one rank goes: the daemon stops
-        ran.join(10)
+        ran.join(WAIT_S)
     assert not ran.is_alive() and server.stopping
     assert not os.path.exists(launch.socket)
 
@@ -1827,11 +1769,14 @@ def test_a_daemon_lays_a_load_out_from_the_config_it_started_with(
             engine_core_mgr, "layout_engines", lambda c: laid.append(c) or layout(c)
         )
         launch.daemon._launch(held, "/b")
-    (other,) = laid
-    # What the daemon started with is laid out on a copy, and stays for the
-    # next load; a drafter's path is left as it is (a load writes no drafter).
-    assert (other.model, other.speculative_config.model) == ("/b", "/a")
-    assert config.model == "/a" and other is not config
+        config.speculative_config.model = "/d"
+        launch.daemon._launch(held, "/b")
+    same, apart = laid
+    # A drafter given no path of its own is named where the model is; one given
+    # a path keeps it. What the daemon started with stays, for the next load.
+    assert (same.model, same.speculative_config.model) == ("/b", "/b")
+    assert (apart.model, apart.speculative_config.model) == ("/b", "/d")
+    assert config.model == "/a" and same is not config
 
 
 def test_a_recorded_launchs_engine_arguments_are_given_as_a_copy():
@@ -1941,6 +1886,65 @@ def test_a_daemon_rank_gives_its_holder_what_it_loaded(monkeypatch):
     assert (conn, label) == ("conn", "TP0")
 
 
+def test_a_daemon_rank_follows_eplb_moves_of_its_drafter(monkeypatch, cache_dir):
+    # include_draft_layers: a server tells the drafter's moves at DRAFT_PLACE.
+    # The holder must know those places, or it refuses the next hand-out.
+    weights = {1: torch.zeros(64, dtype=torch.uint8)}
+    drafts = {2: torch.zeros(64, dtype=torch.uint8)}
+    layer = {"params": {"w": {"storage": 1}}, "buffers": {}, "attrs": {}}
+    draft_layer = {"params": {"w": {"storage": 2}}, "buffers": {}, "attrs": {}}
+    served = []
+
+    def get_model(config, device, load):
+        load.key = {"rank": 0}
+        export = {"unshippable": [], "plan": {"layers.0": layer}, "views": weights}
+        process = {"changes": [], "views": {}}
+        load.rec = SimpleNamespace(export=export, process=process, built={}, model=None)
+        load.rec.loaded = {"layers.0.w"}
+        draft_export = {
+            "unshippable": [],
+            "plan": {"layers.0": draft_layer},
+            "views": drafts,
+        }
+        load.draft = SimpleNamespace(
+            export=draft_export,
+            process={"changes": [], "views": {}},
+            built={},
+            loaded={"layers.0.w"},
+        )
+
+    with atom_without_aiter() as load:
+        daemon = load("atom.model_loader.weight_cache.daemon")
+        for name, fake in (
+            ("get_model", get_model),
+            ("worker_process_name", lambda config, rank: "TP0"),
+            ("_release_other_memory", lambda views, device, label: None),
+            ("share_storages", lambda views: dict.fromkeys(views)),
+            ("_leave_out_shared", lambda d, target: []),
+            ("_Holder", lambda *args: served.append(args)),
+            ("_own_device_memory", lambda device: 0),
+        ):
+            monkeypatch.setattr(daemon, name, fake)
+        lock = SimpleNamespace(set_state=lambda state, **info: None)
+        daemon._load_and_serve(
+            SimpleNamespace(), 0, torch.device("cpu"), "conn", lock, 0.0, {}
+        )
+        at = f"{daemon.DRAFT_PLACE}.layers.0"
+    ((_, payload, views, _, _, places),) = served
+    assert payload["draft"] is not None and set(views) == {1, 2}
+    # The drafter's storages, at its place as a server names it.
+    assert places == {"layers.0": {1}, at: {2}}
+    # A server moves the drafter's experts and says so: the next hand-out
+    # finds them as it left them, not changed by nobody.
+    holder, _ = _holder(views, places)
+    holder._connected(+1)
+    holder._moves({"moving": {43: at}})
+    views[2][:4] = 7
+    holder._moves({"moved": {43: at}})
+    assert holder._check() == [] and not holder._unknown
+    holder.lock.release()
+
+
 def test_dp_attention_gives_every_tp_rank_an_engine_config_of_its_own():
     # What a daemon lays its ranks out with (run_daemon), as CoreManager does.
     engine_config = engine_core_mgr.engine_config
@@ -2007,16 +2011,30 @@ def _config(session=_SESSION):
     (``session``; None: no daemon)."""
     ctx = {"other": 1}
     return atom_config_double(
+        model="/c",
+        # A drafter inside the model's checkpoint.
+        speculative_config=_spec(model="/c"),
         compilation_config=SimpleNamespace(static_forward_context=ctx),
         parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
         weight_cache_session=session and dict(session),
     )
 
 
-def _from_cache(client, config=None):
+def _from_cache(client, config=None, model_class=None):
     return client.load_from_cache(
-        config or _config(), _Model, torch.device("cpu"), rank=0
+        config or _config(), model_class or _Model, torch.device("cpu"), rank=0
     )
+
+
+class _MoEModel(_Model):
+    """A model with an MoE layer EPLB places, known by its id."""
+
+    moe_layer = 3
+
+    def __init__(self, config):
+        super().__init__(config)
+        self.moe = nn.Module()
+        self.moe.layer_id = self.moe_layer
 
 
 class _Conn:
@@ -2083,6 +2101,7 @@ def loop(client, monkeypatch):
     for name, value in (
         ("_draft", None),
         ("_load_extra", 0),
+        ("_disk_drafter", None),
         ("_daemon", None),
     ):
         monkeypatch.setattr(client, name, value)
@@ -2090,12 +2109,14 @@ def loop(client, monkeypatch):
 
 
 def test_a_rank_maps_the_weights_of_the_launchs_daemon(loop, client):
-    # Its Config says where the launch before left a layer's experts.
-    model = _from_cache(client, _config({**_SESSION, "placement": {3: [1, 0]}}))
+    # Its Config says where the launch before left a layer's experts (layer
+    # 43 is no layer of the model: its drafter's, say).
+    config = _config({**_SESSION, "placement": {3: [1, 0], 43: [0, 1]}})
+    model = _from_cache(client, config, _MoEModel)
     assert isinstance(model, _Model) and loop.stopped == 0
     # EPLB is told before its runtime starts: to tell the daemon, on the
     # connection the model came over, where it moves the experts of the model
-    # as loaded; and the placement to start from.
+    # as loaded; and the placement its layers start from.
     (moving, moved), start = loop.eplb
     experts = moving.__self__
     assert moved.__self__ is experts and experts._sock is loop.conns[-1]
@@ -2121,13 +2142,39 @@ class _Drafter:
         self.attached = (target, loaded)
 
 
+class _MoEDraftModel(_MoEModel):
+    moe_layer = 43
+
+
+class _MoEDrafter(_Drafter):
+    def __init__(self, config):
+        self.model = _MoEDraftModel(config)
+
+
 def test_drafter_comes_from_the_daemon_the_model_came_from(loop, client, monkeypatch):
-    monkeypatch.setattr(client, "construct_drafter", lambda c, d, r: _Drafter(c))
+    monkeypatch.setattr(client, "construct_drafter", lambda c, d, r: _MoEDrafter(c))
     cpu = torch.device("cpu")
-    config = _config()
-    target = _from_cache(client, config)
+    config = _config({**_SESSION, "placement": {3: [1, 0], 43: [0, 1]}})
+    target = _from_cache(client, config, _MoEModel)
+    # Until the drafter is mapped from the daemon, only the model's layers
+    # start where the daemon has them.
+    assert loop.eplb[1] == {3: [1, 0]}
     drafter = client.load_drafter_from_cache(config, cpu, None, target, rank=0)
     assert drafter.attached == (target, {"mtp.0.w"})
+    # The one the daemon holds: a `load` writes it too.
+    assert client.disk_drafter_refusal() is None
+    # EPLB's draft moves (include_draft_layers) are told to the daemon at the
+    # drafter's place, and its draft layers start where the daemon has them.
+    moving, _ = loop.eplb[0]
+    sent = []
+    monkeypatch.setattr(client, "_send", lambda sock, said: sent.append(said))
+    moving({43: drafter.model})
+    assert sent == [{"moving": {43: client.DRAFT_PLACE}}]
+    assert loop.eplb[2:] == [{3: [1, 0], 43: [0, 1]}]
+    # A module the daemon does not hold (a drafter read from disk) is not told.
+    sent.clear()
+    moving({44: torch.nn.Linear(1, 1)})
+    assert sent == []
     # Taken once: a later drafter has nothing to map (a disk load follows).
     assert client.load_drafter_from_cache(config, cpu, None, target, rank=0) is None
     # One built differently loads from disk, after unregistering its meta build.
@@ -2169,14 +2216,14 @@ def test_a_rank_asks_the_daemon_for_its_gpus_weights(daemons, client):
     sock, payload, reasons = client._probe(me, found, {"rank": 0})
     assert reasons == [] and payload == {"key": {"rank": 0}}
     gpu = os.path.basename(d.path)
-    _wait_for(lambda: d.server.clients[gpu] == 1, 5)
+    wait_until(lambda: d.server.clients[gpu] == 1, "one client of the GPU")
     assert d.server.users == {"1_1.0": 1}
     sock.close()
-    _wait_for(lambda: not d.server._users(), 5)
+    wait_until(lambda: not d.server._users(), "the daemon without users")
     # Weights loaded for another shard: why, and no connection is kept.
     sock, payload, reasons = client._probe(me, found, {"rank": 1})
     assert sock is None and "rank: daemon=0 client=1" in reasons
-    _wait_for(lambda: not d.server._users(), 5)
+    wait_until(lambda: not d.server._users(), "the daemon without users")
 
 
 def test_a_rank_takes_only_the_daemon_the_launch_found(client, monkeypatch, tmp_path):
@@ -2363,6 +2410,25 @@ def test_drafter_state_that_cannot_be_applied_loads_from_disk(
     monkeypatch.setattr(client, "apply_process", broken)
     cpu = torch.device("cpu")
     assert client.load_drafter_from_cache(config, cpu, None, target, rank=0) is None
+    # A drafter from the model's checkpoint, in this process's memory: a
+    # `load` of another checkpoint would leave it, so its runner takes none.
+    assert "loaded from disk here" in client.disk_drafter_refusal()
+
+
+def test_a_standalone_drafter_loaded_from_disk_says_nothing_itself(
+    loop, client, monkeypatch
+):
+    monkeypatch.setattr(client, "construct_drafter", lambda c, d, r: _Drafter(c))
+    config = _config()
+    config.speculative_config = _spec(True, model="/d")  # --draft-model
+    target = _from_cache(client, config)
+    loop.built = {"mtp.0": "another layer"}  # the daemon's cannot be used here
+    del config.compilation_config.static_forward_context["layers.0"]
+    cpu = torch.device("cpu")
+    assert client.load_drafter_from_cache(config, cpu, None, target, rank=0) is None
+    # A checkpoint of its own: no write of the model's changes what it is of,
+    # and its launch takes no other checkpoint (the daemon refuses that).
+    assert client.disk_drafter_refusal() is None
 
 
 def test_ranks_agree_before_the_drafters_moe_setup(loop, client, monkeypatch):
@@ -2414,6 +2480,7 @@ def _launch_config(**settings):
             data_parallel_size=1, data_parallel_size_local=1, data_parallel_rank=0
         ),
         is_multinode_tp=False,
+        enable_dwdp=False,
     )
     vars(config).update(settings)
     return config
@@ -2434,6 +2501,12 @@ def test_a_launch_the_cache_does_not_serve_loads_from_disk(launch, monkeypatch):
         "pipeline parallelism",
         "sequence parallelism",
     ]
+
+
+def test_a_dwdp_launch_loads_from_disk():
+    """DWDP exports its expert slices to its peers over CUDA IPC; torch does
+    not export a slice mapped from a daemon's memory."""
+    assert preload.unsupported(_launch_config(enable_dwdp=True)) == ["--enable-dwdp"]
 
 
 def test_every_rank_finds_the_same_launch_unsupported():
@@ -2535,9 +2608,10 @@ def test_a_markov_head_built_ahead_of_its_weights_arms_lossless_sampling(monkeyp
         def supported(w1, w2):
             asked.extend([w1, w2])
 
-        monkeypatch.setattr(lossless, "markov_weights_unsupported", supported)
+        monkeypatch.setattr(lossless, "sampled_weights_unsupported", supported)
         monkeypatch.setattr(lossless, "AITER_TOPK_TOPP_AVAILABLE", True)
         monkeypatch.setattr(lossless, "get_pcp_world_size", lambda: 1)
+        monkeypatch.setattr(lossless, "get_gfx_runtime", lambda: "gfx950")
         meta = [
             torch.empty(8, 4, dtype=torch.bfloat16, device="meta") for _ in range(2)
         ]
@@ -2547,6 +2621,7 @@ def test_a_markov_head_built_ahead_of_its_weights_arms_lossless_sampling(monkeyp
         )
         drafter = SimpleNamespace(
             config=SimpleNamespace(
+                torch_dtype=torch.bfloat16,
                 kv_transfer_config={},
                 enable_rapidserve=False,
                 disagg_is_decode=False,
@@ -2814,7 +2889,7 @@ def test_a_launchs_main_process_stays_connected_to_its_daemon(daemons, monkeypat
     assert session._attach(d.socket, ranks, "1_1.0") == []
     assert d.server.users == {"1_1.0": 1}  # in use, before any rank maps
     session._control.close()
-    _wait_for(lambda: not d.server._users(), 5)
+    wait_until(lambda: not d.server._users(), "the daemon without users")
     # Another checkpoint: why, and no connection is kept.
     other = [ranks[0], ranks[1]._replace(key={"rank": 7})]
     assert session._attach(d.socket, other, "1_1.0") == ["rank: daemon=1 client=7"]
@@ -2919,7 +2994,9 @@ def test_stop_and_load_reach_the_servers_that_have_the_weights(daemons, monkeypa
     # Once the daemon has heard that the servers serve: until then it
     # only says they are still starting.
     refusals = lambda: d.server.cannot_stop(rewrite=True)
-    _wait_for(lambda: any("mono kernels" in why for why in refusals()), 5)
+    wait_until(
+        lambda: any("mono kernels" in why for why in refusals()), "a mono refusal"
+    )
     assert "mono kernels" in refusals()[0]
     assert d.server.stop() == [] and told[-1] == ("stop", False)
     # A stop ends the requests the servers have, and says why: the
@@ -2937,7 +3014,9 @@ def test_stop_and_load_reach_the_servers_that_have_the_weights(daemons, monkeypa
     conn, reply = d.get()
     assert reply["key"] == "a"
     conn.close()
-    _wait_for(lambda: not d.server.cannot_stop(), 5)  # the daemon has seen it go
+    wait_until(
+        lambda: not d.server.cannot_stop(), "every launch able to stop"
+    )  # the daemon has seen it go
     # `load` is the daemon's to do; why it did not goes to whoever asked.
     refused = lambda model, only=None, said=None: [f"no room for {model}"]
     d.server.load = refused
@@ -3028,7 +3107,7 @@ def test_a_stop_one_launch_refuses_leaves_every_server_serving(daemons):
     one, told_one = _served_launch(d, "A", lambda event: None)
     two, told_two = _served_launch(d, "B", busy)
     try:
-        _wait_for(lambda: not d.server.cannot_stop(), 5)
+        wait_until(lambda: not d.server.cannot_stop(), "every launch able to stop")
         # The one that stopped for it is told to go on: none is left stopped.
         conn, reply = d.ask(cmd="stop")
         conn.close()
@@ -3098,7 +3177,7 @@ def test_a_launch_that_does_not_answer_a_stop_in_time_refuses_it(daemons):
     one, told_one = _served_launch(d, "A", lambda event: None)
     two, _ = _served_launch(d, "B", late)
     try:
-        _wait_for(lambda: not d.server.cannot_stop(), 5)
+        wait_until(lambda: not d.server.cannot_stop(), "every launch able to stop")
         (its,) = [x for x in d.server.launches.values() if x["launch"] == "B"]
         its["replies"] = Unanswered()
         (why,) = d.server.stop()
@@ -3107,7 +3186,7 @@ def test_a_launch_that_does_not_answer_a_stop_in_time_refuses_it(daemons):
         assert told_one == ["stop", "use"] and not d.server.stopped
         # What it answers later is no answer to the next thing it is told.
         given_up.set()
-        _wait_for(lambda: its["replies"].qsize() == 2, 5)
+        wait_until(lambda: its["replies"].qsize() == 2, "its two late answers")
         assert d.server.stop() == [] and d.server.stopped
     finally:
         given_up.set()
@@ -3127,15 +3206,15 @@ def test_a_launch_whose_main_goes_while_it_is_told_to_stop_is_not_stopped(daemon
 
     mains.append(_served_launch(d, "A", goes)[0])
     rank, _ = d.ask(cmd="get", gpu=gpu, launch="A")
-    _wait_for(lambda: not d.server.cannot_stop(), 5)
+    wait_until(lambda: not d.server.cannot_stop(), "every launch able to stop")
     (why,) = d.server.stop()
     assert "its ranks have not" in why and "cannot be told" in why
     assert not d.server.stopped
     rank.close()
-    _wait_for(lambda: not d.server._users(), 5)
+    wait_until(lambda: not d.server._users(), "the daemon without users")
     # With no rank of it left, nothing of it runs on the weights.
     mains.append(_served_launch(d, "B", goes)[0])
-    _wait_for(lambda: not d.server.cannot_stop(), 5)
+    wait_until(lambda: not d.server.cannot_stop(), "every launch able to stop")
     assert d.server.stop() == [] and d.server.stopped
 
 
@@ -3153,7 +3232,7 @@ def test_a_launch_whose_main_goes_at_a_use_or_an_undo_fails_neither(daemons, tol
     mains.append(_served_launch(d, "A", goes)[0])
     rank, _ = d.ask(cmd="get", gpu=os.path.basename(d.path), launch="A")
     try:
-        _wait_for(lambda: not d.server.cannot_stop(), 5)
+        wait_until(lambda: not d.server.cannot_stop(), "every launch able to stop")
         if told == "use":  # as at the end of a load that is done
             assert d.server.stop() == []
             assert d.server.resume(changed=True) == [] and not d.server.stopped
@@ -3169,7 +3248,7 @@ def test_a_stop_refused_while_the_weights_are_stopped_leaves_them_stopped(daemon
     answer = lambda event: "busy" * bool(busy and event["event"] == "stop")
     main, told = _served_launch(d, "A", answer)
     try:
-        _wait_for(lambda: not d.server.cannot_stop(), 5)
+        wait_until(lambda: not d.server.cannot_stop(), "every launch able to stop")
         assert d.server.stop() == [] and d.server.stopped
         busy.append(1)
         (why,) = d.server.stop()
@@ -3196,7 +3275,7 @@ def test_a_server_that_could_not_go_on_with_other_weights_is_told_again(
 
     assert session._attach(d.socket, [rank], "1_1.0") == []
     session.serve_notices(_engines(lambda rewrite, why: None, use))
-    _wait_for(lambda: not d.server.cannot_stop(), 5)
+    wait_until(lambda: not d.server.cannot_stop(), "every launch able to stop")
     assert d.server.stop() == []
     assert "kept the old ones" in d.server.resume(changed=True)[0]
     # Not stopped for others, and `status` says one server is.
@@ -3209,7 +3288,7 @@ def test_a_server_that_could_not_go_on_with_other_weights_is_told_again(
     broken.append(True)
     assert d.server.resume(changed=True) and d.server.unfollowed
     session.close_session()
-    _wait_for(lambda: not d.server.unfollowed, 5)
+    wait_until(lambda: not d.server.unfollowed, "nothing unfollowed")
 
 
 def test_a_launch_asks_its_own_daemon_until_its_engines_close(daemons, monkeypatch):
@@ -3229,14 +3308,14 @@ def test_a_launch_asks_its_own_daemon_until_its_engines_close(daemons, monkeypat
         _opened(monkeypatch, {"socket": d.socket, "paths": [d.path]})
         assert session._attach(d.socket, [rank], "1_1.0") == []
         session.serve_notices(tell)
-        _wait_for(lambda: not d.server.cannot_stop(), 5)
+        wait_until(lambda: not d.server.cannot_stop(), "every launch able to stop")
         # Another daemon holds its GPU by now: that one is not this launch's.
         session._session["paths"] = [other.path]
 
     serve()
     # Its engines closed: the daemon counts it among its servers no more.
     session.close_session()
-    _wait_for(lambda: not d.server.launches, 5)
+    wait_until(lambda: not d.server.launches, "the daemon without launches")
     assert session._control is None and session.weights_status() is None
     serve()
     assert session.change_weights("stop", None, {}) == []
@@ -3248,7 +3327,7 @@ def test_a_launch_asks_its_own_daemon_until_its_engines_close(daemons, monkeypat
     d.close()
     for conn in list(d.server.launches):
         conn.shutdown(socket.SHUT_RDWR)
-    _wait_for(lambda: ended, 5)
+    wait_until(lambda: ended, "the launch to end")
     assert "restart it" in errors[0] and len(errors) == 1
     # No resume will come: its requests end, those that come later too, and
     # /health says why.
@@ -3282,7 +3361,7 @@ def test_a_daemon_that_goes_during_a_restore_leaves_the_launch_as_it_was(
 
     assert session._attach(d.socket, [rank], "1_1.0") == []
     session.serve_notices(_engines(stop, use))
-    _wait_for(lambda: not d.server.cannot_stop(), 5)
+    wait_until(lambda: not d.server.cannot_stop(), "every launch able to stop")
     if case == "stopped before":  # as a load that failed once it wrote leaves it
         assert d.server.stop() == []
     # A restore holds the engines and has them undo: it has written nothing.
@@ -3297,11 +3376,11 @@ def test_a_daemon_that_goes_during_a_restore_leaves_the_launch_as_it_was(
     if case != "only held":
         # A stop may have had the weights written, or the engines cannot use
         # them again: closed for good.
-        _wait_for(lambda: ended, 5)
+        wait_until(lambda: ended, "the launch to end")
         assert ended == [session._ENDED_BY_LOSS] and session.lost()
         assert used == [False] * (case == "cannot go on")
         return
-    _wait_for(lambda: any("serves on" in w for w in warned), 5)
+    wait_until(lambda: any("serves on" in w for w in warned), "a serves-on warning")
     # In use until then, and as it was: used again, the server is not lost.
     assert used == [False] and not session._stopped and session.lost() is None
 
@@ -3332,7 +3411,7 @@ def test_a_launch_that_started_its_daemon_attaches_once_its_engines_serve(
     assert session.serve_notices(_engines(stop, use))
     assert session._control is not None and told == [("stop", True), ("use", False)]
     assert d.server.users == {"1_1.0": 1}
-    _wait_for(lambda: not d.server.cannot_stop(), 5)
+    wait_until(lambda: not d.server.cannot_stop(), "every launch able to stop")
     assert session.change_weights("stop", None, {}) == [] and d.server.stopped
     # A daemon that does not take it then (here: it holds another shard):
     # said, with why; the launch has none to change, and its engines are
@@ -3382,7 +3461,9 @@ def test_a_launch_whose_daemon_holds_its_gpus_no_more_has_no_daemons_weights(
     # None to ask about: not a daemon that does not answer.
     assert session._control is None and session.weights_status() is None
     assert "ATOM_PRELOAD" in session.change_weights("load", "/b", {})[0]
-    _wait_for(lambda: not d.server.launches, 5)  # nor one of its servers
+    wait_until(
+        lambda: not d.server.launches, "the daemon without launches"
+    )  # nor one of its servers
 
 
 def test_a_daemon_that_goes_before_it_answers_is_a_failure(cache_dir, monkeypatch):
@@ -3905,8 +3986,8 @@ def test_a_server_learns_what_its_daemon_holds_beside_the_weights(loop, client):
 
 # --------------------------------------------------------------------------
 # Where modules' post_load hooks run (run_post_load_hooks): in the serving
-# process after a checkpoint load or a cache hit, never inside the daemon's
-# load, whose process changes are exported to every client.
+# process after a checkpoint load, a cache hit or a daemon's write, never
+# inside the daemon's load, whose process changes are exported to every client.
 # --------------------------------------------------------------------------
 
 
@@ -3947,6 +4028,83 @@ def test_the_daemons_load_runs_no_post_load_hook(monkeypatch, tmp_path):
         model = loader(_checkpoint_config(tmp_path), _Hooked, torch.device("cpu"))
     assert model is built[0]
     assert model.post_loads == 0
+
+
+@pytest.mark.parametrize("fails", ["build", "load"])
+def test_a_drafter_the_daemon_cannot_build_or_load_goes_uncached(
+    monkeypatch, tmp_path, caplog, fails
+):
+    config = _checkpoint_config(tmp_path)
+    config.speculative_config = object()
+
+    def broken(*args):
+        raise RuntimeError(f"no mtp weights ({args[-1]})")
+
+    steps = {"build": lambda c, d, target, rank: "it", "load": lambda c, drafter: None}
+    steps[fails] = broken
+    with atom_without_aiter() as load:
+        daemon = load("atom.model_loader.weight_cache.daemon")
+        monkeypatch.setattr(daemon, "compute_key", lambda config, rank: {})
+        monkeypatch.setattr(daemon, "build_model", lambda c, cls, d: _Hooked())
+        monkeypatch.setattr(daemon, "worker_process_name", lambda c, rank: "TP0")
+        monkeypatch.setattr(daemon, "_build_draft", steps["build"])
+        monkeypatch.setattr(daemon, "_load_draft", steps["load"])
+        loader = daemon._DaemonLoad(0)
+        model = loader(config, _Hooked, torch.device("cpu"))
+    # The model is held all the same; the servers load that drafter from disk.
+    assert model is loader.rec.model and loader.draft is None
+    assert "TP0: the drafter is not cached" in caplog.text
+    # Its build is given the rank, its load the drafter built.
+    assert f"no mtp weights ({0 if fails == 'build' else 'it'})" in caplog.text
+
+
+def test_a_daemon_holds_the_drafter_it_loaded_for_its_model(monkeypatch, tmp_path):
+    config = _checkpoint_config(tmp_path)
+    config.speculative_config = object()
+    built = []
+
+    def build(config, device, target, rank):
+        built.append((target, rank))
+        return "its drafter"
+
+    def loaded(config, drafter):
+        return "load of", drafter
+
+    with atom_without_aiter() as load:
+        daemon = load("atom.model_loader.weight_cache.daemon")
+        monkeypatch.setattr(daemon, "compute_key", lambda config, rank: {})
+        monkeypatch.setattr(daemon, "build_model", lambda c, cls, d: _Hooked())
+        monkeypatch.setattr(daemon, "_build_draft", build)
+        monkeypatch.setattr(daemon, "_load_draft", loaded)
+        loader = daemon._DaemonLoad(3)
+        model = loader(config, _Hooked, torch.device("cpu"))
+    # What its servers map and a `load` writes: the record of that load, of
+    # the drafter built on this rank for the model this load built.
+    assert loader.draft == ("load of", "its drafter")
+    assert built == [(model, 3)]
+
+
+def test_a_drafter_is_built_for_its_target_and_loaded_as_built(monkeypatch, tmp_path):
+    seen = []
+    build = lambda config, device, runner: seen.append((device, runner)) or "it"
+    rope = SimpleNamespace(rope_parameters={"mrope_section": [1]})
+    with atom_without_aiter() as load:
+        daemon = load("atom.model_loader.weight_cache.daemon")
+        monkeypatch.setattr(daemon, "construct_drafter", build)
+        monkeypatch.setattr(daemon, "get_hf_text_config", lambda hf: rope)
+        config = _checkpoint_config(tmp_path)
+        config.tensor_parallel_size, config.kv_transfer_config = 4, None
+        assert daemon._build_draft(config, "cpu", "target", 2) == "it"
+        # A built drafter's load: the one built, not another.
+        drafter = SimpleNamespace(model=_Hooked(), load_weights=lambda: {"w"})
+        rec = daemon._load_draft(config, drafter)
+    # What building a drafter reads from its runner, as ModelRunner sets it.
+    ((device, runner),) = seen
+    assert device == "cpu" and runner.config is config
+    assert (runner.model, runner.rank, runner.world_size) == ("target", 2, 4)
+    assert runner.use_mrope and not runner.tokenID_processor.is_pd_producer
+    assert rec.model is drafter.model and rec.drafter is drafter
+    assert rec.loaded == {"w"} and rec.model.post_loads == 0
 
 
 def test_a_checkpoint_load_runs_post_load_hooks_once(monkeypatch, tmp_path):
@@ -4004,12 +4162,29 @@ def test_what_eplb_makes_of_the_expert_slots_is_in_the_key(tmp_path, monkeypatch
     # A rank holds that many slots more.
     none, two = (
         _key(
-            tmp_path, monkeypatch, eplb_config=SimpleNamespace(num_redundant_experts=n)
+            tmp_path,
+            monkeypatch,
+            eplb_config=SimpleNamespace(
+                num_redundant_experts=n, include_draft_layers=False
+            ),
         )
         for n in (0, 2)
     )
     name = "options.eplb_config.num_redundant_experts"
     assert key._diff_key(none, two) == [f"{name}: daemon=0 client=2"]
+    # Its servers move the drafter's experts too: a drafter held moved.
+    off, on = (
+        _key(
+            tmp_path,
+            monkeypatch,
+            eplb_config=SimpleNamespace(
+                num_redundant_experts=0, include_draft_layers=flag
+            ),
+        )
+        for flag in (False, True)
+    )
+    name = "options.eplb_config.include_draft_layers"
+    assert key._diff_key(off, on) == [f"{name}: daemon=False client=True"]
 
 
 def _two_gpu_daemon(daemons, name):
@@ -4060,17 +4235,19 @@ def test_experts_a_launch_moved_stay_where_it_left_them(daemons):
         other.close()
     for rank in ranks:
         _moved(rank, 3, [1, 0, 1])
-    _wait_for(lambda: len(d.server.placed.get(3, (None, ()))[1]) == 2, 5)
+    wait_until(
+        lambda: len(d.server.placed.get(3, (None, ()))[1]) == 2, "layer 3 placed twice"
+    )
     # Its main process has gone, its ranks not yet: one that comes now is
     # told to ask again.
     main.close()
-    _wait_for(lambda: not d.server.launches, 5)
+    wait_until(lambda: not d.server.launches, "the daemon without launches")
     early, reply = d.ask(cmd="attach", launch="B", keys={a: {}, b: {}})
     assert reply["leaving"] and "moves the daemon's weights" in reply["error"]
     early.close()
     for rank in ranks:
         rank.close()
-    _wait_for(lambda: not d.server._users(), 5)
+    wait_until(lambda: not d.server._users(), "the daemon without users")
     # Nothing is loaded again: the next launch starts from that placement.
     theirs, reply = d.ask(cmd="attach", launch="B", keys={a: {}, b: {}})
     assert reply == {"fits": True, "placement": {3: [1, 0, 1]}} and loads == []
@@ -4083,7 +4260,7 @@ def test_layers_a_launch_was_moving_when_it_died_are_loaded_again(daemons):
 
     def load(model, only=None):
         loads.append((model, only))
-        done.wait(5)
+        done.wait(WAIT_S)
         d.server.settled({"layers.4.mlp", "layers.5.mlp"})  # as `_load` does
         return []
 
@@ -4101,13 +4278,13 @@ def test_layers_a_launch_was_moving_when_it_died_are_loaded_again(daemons):
         on_b.close()
         # Those two layers on both GPUs, and a launch that comes meanwhile
         # waits for it.
-        _wait_for(lambda: loads, 5)
+        wait_until(lambda: loads, "a load")
         assert loads == [(None, {a: {2, 3}, b: {12, 13}})]
         late, reply = d.ask(cmd="attach", launch="B", keys={a: {}, b: {}})
         assert reply["changing"] and "loaded or restored" in reply["error"]
         late.close()
         done.set()
-        _wait_for(lambda: not d.server._changing.locked(), 5)
+        wait_until(lambda: not d.server._changing.locked(), "the change done")
         # They are where a load leaves them; layer 3 where the launch left it.
         theirs, reply = d.ask(cmd="attach", launch="B", keys={a: {}, b: {}})
         assert reply == {"fits": True, "placement": {3: [1, 0, 1]}}
@@ -4134,7 +4311,7 @@ def test_a_layer_its_ranks_left_at_different_placements_is_loaded_again(daemons)
     _moved(on_b, 4, [0, 1, 0])
     on_a.close()
     on_b.close()
-    _wait_for(lambda: loads and not d.server._changing.locked(), 5)
+    wait_until(lambda: loads and not d.server._changing.locked(), "a load done")
     # It is neither rank's placement to hand on: loaded again on both GPUs.
     assert loads == [(None, {a: {2}, b: {12}})]
     theirs, reply = d.ask(cmd="attach", launch="B", keys={a: {}, b: {}})
@@ -4152,12 +4329,12 @@ def test_layers_loaded_again_under_a_stop_leave_the_weights_stopped(daemons):
     d.server.load = load
     on_a, on_b = _ranks(d, "A")
     transport._send(on_a, {"moving": {4: "layers.4.mlp"}})
-    _wait_for(lambda: d.server.moving.get(a), 5)
+    wait_until(lambda: d.server.moving.get(a), "a layer moving on GPU a")
     d.server.stopped = True  # a `stop`, before the launch went
     on_a.close()
     on_b.close()
     settled = lambda: not (d.server._unsettled() or d.server._changing.locked())
-    _wait_for(lambda: not d.server._users() and settled(), 5)
+    wait_until(lambda: not d.server._users() and settled(), "no users, all settled")
     assert d.server.stopped  # nobody asked for them to be used
 
 
@@ -4172,7 +4349,7 @@ def test_layers_that_could_not_be_loaded_again_stay_marked(daemons, monkeypatch)
     _moved(on_a, 4, [0, 0, 1])
     on_a.close()
     on_b.close()
-    _wait_for(lambda: errors, 5)
+    wait_until(lambda: errors, "an error")
     assert "its checkpoint is gone" in errors[0]
     assert d.server._unsettled() and not d.server._changing.locked()
     # No launch takes them as a load leaves them: it is told why, and not
@@ -4220,10 +4397,10 @@ def test_layers_are_not_loaded_again_from_files_that_changed_since(
     # A launch dies as one of its ranks moves a layer's experts.
     on_a, on_b = _ranks(d, "A")
     transport._send(on_a, {"moving": {5: "layers.5.mlp"}})
-    _wait_for(lambda: d.server.moving.get(a), 5)
+    wait_until(lambda: d.server.moving.get(a), "a layer moving on GPU a")
     on_a.close()
     on_b.close()
-    _wait_for(lambda: errors, 5)
+    wait_until(lambda: errors, "an error")
     # That layer from these files beside the others' old values would be
     # served under the new files' key: nothing is written.
     assert "changed on disk" in errors[0] and not wrote
@@ -4242,10 +4419,10 @@ def test_torn_layers_no_load_wrote_again_keep_the_weights_closed(daemons):
     # daemon cannot load them again then, and nothing does later.
     conn, _ = d.ask(cmd="get", gpu=a, launch="A")
     transport._send(conn, {"moving": {4: "layers.4.mlp"}})
-    _wait_for(lambda: d.server._unsettled(), 5)
+    wait_until(lambda: d.server._unsettled(), "an unsettled layer")
     assert d.server._changing.acquire(blocking=False)
     conn.close()
-    _wait_for(lambda: not d.server._users(), 5)
+    wait_until(lambda: not d.server._users(), "the daemon without users")
     with d.server._lock:  # it has seen the launch go
         d.server._changing.release()
     conn, reply = d.ask(cmd="attach", launch="B", keys={a: {}, b: {}})
@@ -4257,7 +4434,7 @@ def test_torn_layers_no_load_wrote_again_keep_the_weights_closed(daemons):
     d.server.settled(None)
     rank, _ = d.ask(cmd="get", gpu=b, launch="C")
     transport._send(rank, {"moving": {5: "layers.5.mlp"}})
-    _wait_for(lambda: d.server._unsettled(), 5)
+    wait_until(lambda: d.server._unsettled(), "an unsettled layer")
     mine, reply = d.ask(cmd="attach", launch="C", keys={a: {}, b: {}})
     assert reply["fits"]
     d.server.stopping = True  # the test's end: nothing to load again
@@ -4291,9 +4468,9 @@ def test_a_rank_names_the_experts_it_moves_by_their_place_in_the_loaded_model(
         held = client._Experts(conn, model, {"3": [1, 0]})
         assert held.placement == {3: [1, 0]}  # by layer, as EPLB numbers them
         held.moving({4: model.layers[4].mlp})
-        _wait_for(lambda: holder.moving == {4: {2}}, 5)
+        wait_until(lambda: holder.moving == {4: {2}}, "layer 2 moving to 4")
         held.moved({4: model.layers[4].mlp}, {4: [0, 0, 1]})
-        _wait_for(lambda: holder.moved == {2}, 5)
+        wait_until(lambda: holder.moved == {2}, "layer 2 moved")
         assert d.server.placed[4][0] == "layers.4.mlp" and not errors
         # Written, the device waited for, before the daemon hears they moved.
         assert order == ["moving", "device", "moved"]
@@ -4306,7 +4483,7 @@ def test_a_rank_names_the_experts_it_moves_by_their_place_in_the_loaded_model(
             client._Experts(conn, wrapped, {}).moving({5: model.layers[5].mlp})
         # Both are in by the time a later one is.
         held.moving({3: model.layers[3].mlp})
-        _wait_for(lambda: 3 in holder.moving, 5)
+        wait_until(lambda: 3 in holder.moving, "a move to 3")
         assert 5 in holder.moving and len(errors) == 1
         assert "'model.layers.5.mlp'" in errors[0]
     finally:
@@ -4340,7 +4517,7 @@ def test_what_a_load_wrote_is_where_a_load_leaves_it(daemons, monkeypatch, tmp_p
         """Where the next launch is told the experts are."""
         conn, reply = d.ask(cmd="attach", launch="B", keys=dict(d.server.keys))
         conn.close()
-        _wait_for(lambda: not d.server._users(), 5)
+        wait_until(lambda: not d.server._users(), "the daemon without users")
         return reply["placement"]
 
     # A launch left the experts of two layers elsewhere, and died as one
@@ -4357,12 +4534,12 @@ def test_what_a_load_wrote_is_where_a_load_leaves_it(daemons, monkeypatch, tmp_p
     settled = lambda: not (
         d.server._users() or d.server._unsettled() or d.server._changing.locked()
     )
-    _wait_for(settled, 5)
+    wait_until(settled, "every layer settled")
     assert not d.holders["gpu_a"].moving
     conn, reply = d.get()
     assert "error" not in reply
     conn.close()
-    _wait_for(lambda: not d.server._users(), 5)
+    wait_until(lambda: not d.server._users(), "the daemon without users")
     assert placement() == {3: [1, 0, 1], 4: [0, 0, 1]}
     # Layer 4's storages are written again: it is where a load leaves it.
     assert load(None, {a: {2}, b: {12}}, {}) == []
@@ -4516,7 +4693,7 @@ def test_a_restore_that_cannot_undo_leaves_stopped_weights_unfit_too(
     cannot_undo = lambda event: "no EP group" * (event["event"] == "undo")
     main, told = _served_launch(d, "A", cannot_undo)
     try:
-        _wait_for(lambda: not d.server.cannot_stop(), 5)
+        wait_until(lambda: not d.server.cannot_stop(), "every launch able to stop")
         (its,) = d.server.launches.values()
         its["rewrite"] = "mono kernels keep copies"  # it takes no other weights
         conn, reply = d.ask(cmd="stop")
@@ -4528,7 +4705,7 @@ def test_a_restore_that_cannot_undo_leaves_stopped_weights_unfit_too(
         # failure (the route's 500), and no server's to get.
         assert "stay stopped until a load" in reply["why"][1]
         assert reply["failed"] and reply["stopped"]
-        _wait_for(lambda: holder.poisoned, 5)
+        wait_until(lambda: holder.poisoned, "the holder poisoned")
         # A load of the checkpoint held is no "nothing to write" then: the
         # servers do not go on with what the undo left.
         conn, reply = d.ask(cmd="load", model="/c")
@@ -4602,13 +4779,13 @@ def test_a_load_is_refused_before_a_write_process_starts(monkeypatch, tmp_path):
     (why,) = daemon._load(None, str(tmp_path), server, ["g0"], [], [])
     assert "cannot be laid out for it" in why and "no config.json" in why
 
-    # Another checkpoint, by its key, for a launch with a drafter; the one
-    # held, asked by another path, is no other one.
-    held = SimpleNamespace(config=SimpleNamespace(speculative_config=object()))
+    # Another checkpoint for a launch whose drafter is a checkpoint of its own;
+    # the one held, asked by another path, is no other one.
+    held = SimpleNamespace(config=SimpleNamespace(speculative_config=_spec(True)))
     keys = [{"checkpoint": "c"}]
     server._ask = lambda gpu, what: False  # nothing of it is poisoned
     server.stopped = server.unfollowed = False
-    for found, said in (("d", "has a drafter"), ("c", None)):
+    for found, said in (("d", "a drafter from a checkpoint of its own"), ("c", None)):
         laid = (None, [(0, None)], [{"checkpoint": found}])
         _laid_out(monkeypatch, daemon, lambda args, model, laid=laid: laid)
         why = daemon._load(held, str(tmp_path), server, ["g0"], keys, [])
@@ -4653,7 +4830,7 @@ def write_process(monkeypatch, tmp_path):
     plan, held = _held_plan(served)
     for tensor in held.values():
         tensor.fill_(5.0)
-    w = SimpleNamespace(held=held, models=[], passes=[], free=1 << 40)
+    w = SimpleNamespace(held=held, models=[], passes=[], free=1 << 40, allocated=0)
     w.model_class, w.daemon = _Stack, daemon
     w.payload = {
         "structure": key.exported_structure(key.structure(_Stack()), {"plan": plan}),
@@ -4686,6 +4863,20 @@ def write_process(monkeypatch, tmp_path):
     def get_model(config, device, load):
         w.models.append(load(config, w.model_class, device))
 
+    def maker(export, device):
+        # As the real one: only the storages of the export it is given.
+        own = {
+            meta["storage"]
+            for part in export["plan"].values()
+            for meta in (*part["params"].values(), *part["buffers"].values())
+        }
+
+        def make(meta):
+            assert meta["storage"] in own, "a storage of another export"
+            return held[meta["storage"]]
+
+        return make, 0
+
     for name, fake in (
         ("enable_orphan_reaping", lambda: None),
         ("set_process_title", lambda title: None),
@@ -4697,7 +4888,7 @@ def write_process(monkeypatch, tmp_path):
         ("_init_env", lambda config, rank: torch.device("cpu")),
         ("get_model", get_model),
         ("compute_key", lambda config, rank: {"checkpoint": config.model}),
-        ("_maker", lambda export, device: (lambda meta: held[meta["storage"]], 0)),
+        ("_maker", maker),
         ("_GROUP_BYTES", 1),
     ):
         monkeypatch.setattr(daemon, name, fake)
@@ -4708,6 +4899,7 @@ def write_process(monkeypatch, tmp_path):
     for name in ("reset_peak_memory_stats", "synchronize"):
         monkeypatch.setattr(torch.cuda, name, lambda *a: None)
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda *a: 0)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda *a: w.allocated)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (w.free, 1 << 40))
 
     def run(only=None, chosen=None):
@@ -4747,28 +4939,256 @@ def test_a_write_process_loads_a_checkpoint_where_its_rank_holds_the_model(
     assert w.daemon.loader.MOE_PREPARE_FINALIZE is False
 
 
-def _held_drafter(w) -> set:
+def _draft_model(value, bias=2) -> nn.Module:
+    """A drafter's model as a load leaves it, every value ``value``."""
+    model = nn.Linear(2, 2)
+    model.bias = nn.Parameter(torch.empty(bias))
+    for p in model.parameters():
+        p.data.fill_(value)
+    return model
+
+
+def _held_drafter(w, monkeypatch) -> set:
     """Give the write process's daemon rank a drafter it holds (every value
-    5), in a storage of its own beside the model's."""
-    w.held[100] = torch.full((2,), 5.0)
-    w.payload["draft"] = {"export": {"storages": {100: None}}}
-    w.config.speculative_config = object()
-    return {100}
+    5), from the model's checkpoint, in storages of its own: their keys.
+    ``w.draft``: what is built here and what its load leaves (every value 7)."""
+    plan, held = _held_plan(_draft_model(5.0))
+    for meta in plan[""]["params"].values():
+        w.held[100 + meta["storage"]] = held[meta["storage"]]
+        meta["storage"] += 100
+    storages = dict.fromkeys(k for k in w.held if k >= 100)
+    export = {"plan": plan, "storages": storages}
+    w.payload["draft"] = {
+        "export": export,
+        "process": {"storages": {}, "host": {}, "changes": []},
+        "structure": key.exported_structure(key.structure(_draft_model(5.0)), export),
+        "loaded": ["weight", "bias"],
+    }
+    w.config.speculative_config = _spec()
+    w.draft = SimpleNamespace(
+        model=_draft_model(0.0),
+        loads=lambda: _draft_model(7.0),
+        bytes=0,
+        loaded={"weight", "bias"},
+        changes=[],
+        unshippable=[],
+        built=[],
+    )
+
+    def build(config, device, target, rank):
+        w.draft.built.append(target)
+        w.allocated += w.draft.bytes
+        return w.draft
+
+    def load(config, drafter):
+        return SimpleNamespace(
+            model=drafter.loads(),
+            loaded=drafter.loaded,
+            export={"unshippable": drafter.unshippable},
+            process={"changes": drafter.changes},
+        )
+
+    monkeypatch.setattr(w.daemon, "_build_draft", build)
+    monkeypatch.setattr(w.daemon, "_load_draft", load)
+    return set(storages)
 
 
-def test_a_write_process_writes_no_drafter(write_process):
+def test_a_write_process_writes_the_drafter_the_daemon_holds(
+    write_process, monkeypatch
+):
     w = write_process
-    # A launch with a drafter the daemon does not hold: a group of the model
-    # alone is written.
-    w.config.speculative_config = object()
+    draft = _held_drafter(w, monkeypatch)
+    # The whole checkpoint: its drafter with it, once the model is written.
+    assert w.run() == [(None, None), (None, ({"checkpoint": w.config.model}, None))]
+    assert all(t.eq(7).all() for t in w.held.values())
+    # Built once, for the model this process builds.
+    assert w.draft.built == w.models
+    # A restore that found only the drafter's storages changed writes those.
+    for tensor in w.held.values():
+        tensor.fill_(5.0)
+    ready, wrote = w.run(only=set(draft), chosen=["<drafter>"])
+    assert ready == (None, ["<drafter>"])
+    assert wrote == (None, ({"checkpoint": w.config.model}, draft))
+    assert {k for k, t in w.held.items() if t.eq(7).all()} == draft
+    # One rank's drafter differs: every rank writes its own, with its groups.
+    for k in draft:
+        w.held[k].fill_(5.0)
+    _, wrote = w.run(only={4}, chosen=["layers.1", "<drafter>"])
+    assert wrote == (None, ({"checkpoint": w.config.model}, {4, 5} | draft))
+    # Asked for a group of the model alone, the drafter stays as it is held.
+    for k in draft:
+        w.held[k].fill_(5.0)
     wrote = (None, ({"checkpoint": w.config.model}, {4, 5}))
     assert w.run(only={4}, chosen=["layers.1"]) == [(None, ["layers.1"]), wrote]
-    # With one it holds too, which is left as it is held.
-    draft = _held_drafter(w)
+    assert all(w.held[k].eq(5).all() for k in draft)
+
+
+def test_a_write_process_says_what_its_drafter_took(write_process, monkeypatch, caplog):
+    w = write_process
+    _held_drafter(w, monkeypatch)
+    w.draft.bytes = 1 << 30
+    # What it says it wrote and its peak count the drafter, and what it asked
+    # free counts the drafter it had built by then.
+    real, peaks = w.daemon.refill, iter([1 << 30, 2 << 30])
+    monkeypatch.setattr(
+        w.daemon,
+        "refill",
+        lambda model, plan, make: real(model, plan, make)
+        + (3 << 30) * isinstance(model, nn.Linear),
+    )
+    monkeypatch.setattr(
+        torch.cuda, "max_memory_allocated", lambda *a: next(peaks, 2 << 30)
+    )
+    with caplog.at_level("INFO", logger="atom"):
+        assert w.run()[1][0] is None
+    assert "TP0: wrote 3.00 GiB into the weights the daemon holds" in caplog.text
+    assert "with at most 2.00 GiB of its own (4.00 GiB free asked)" in caplog.text
+
+
+def test_a_write_process_writes_no_drafter_the_daemon_does_not_hold(write_process):
+    w = write_process
+    # The servers loaded theirs from disk; one that a load would leave says
+    # so itself (`client.disk_drafter_refusal`). The model is written whole.
+    w.config.speculative_config = _spec()
+    assert w.run() == [(None, None), (None, ({"checkpoint": w.config.model}, None))]
+    assert all(t.eq(7).all() for t in w.held.values())
+
+
+def test_a_write_process_writes_no_drafter_that_is_a_checkpoint_of_its_own(
+    write_process, monkeypatch
+):
+    w = write_process
+    # Whether the daemon holds it or not, a group of the model alone is
+    # written, and the drafter is neither built nor touched.
+    wrote = (None, ({"checkpoint": w.config.model}, {4, 5}))
+    w.config.speculative_config = _spec(True)
     assert w.run(only={4}, chosen=["layers.1"]) == [(None, ["layers.1"]), wrote]
-    # A restore that found the drafter's storage changed is refused.
-    ((refusal, wrote),) = w.run(only={4} | draft)
-    assert "has a drafter" in refusal and wrote is None
+    draft = _held_drafter(w, monkeypatch)
+    w.config.speculative_config = _spec(True)
+    assert w.run(only={4}, chosen=["layers.1"]) == [(None, ["layers.1"]), wrote]
+    assert not w.draft.built and all(w.held[k].eq(5).all() for k in draft)
+    # A write that would have to write it is refused before any server stops:
+    # the whole checkpoint, a restore that found its storages changed.
+    for only in (None, {4} | draft):
+        ((refusal, wrote),) = w.run(only=only)
+        assert "a checkpoint of its own, whose weights a load" in refusal
+        assert wrote is None and not w.draft.built
+
+
+@pytest.mark.parametrize(
+    "change, why",
+    [
+        (lambda d: setattr(d, "loaded", {"weight"}), "bias: not written"),
+        (lambda d: d.changes.append(("global", "atom.x", "SET")), "other globals"),
+        (lambda d: d.unshippable.append("a host tensor"), "a host tensor"),
+    ],
+)
+def test_a_drafter_whose_load_leaves_other_state_fails_the_write(
+    write_process, monkeypatch, change, why
+):
+    w = write_process
+    draft = _held_drafter(w, monkeypatch)
+    change(w.draft)
+    ready, (failure, wrote) = w.run()
+    assert ready == (None, None) and wrote is None
+    assert "loading its drafter leaves other state" in failure and why in failure
+    # Nothing of it was written: the model is the new checkpoint's by then.
+    assert all(w.held[k].eq(5).all() for k in draft)
+    assert all(t.eq(7).all() for k, t in w.held.items() if k not in draft)
+
+
+def test_a_drafter_that_cannot_be_built_is_refused_before_any_server_stops(
+    write_process, monkeypatch
+):
+    w = write_process
+    draft = _held_drafter(w, monkeypatch)
+
+    def refuses(config, device, target, rank):
+        raise ValueError("a calibration of another checkpoint")
+
+    # What constructing it refuses is said before the write process is ready:
+    # no server stops. Also for a write of some groups: another rank's may differ.
+    build = w.daemon._build_draft
+    monkeypatch.setattr(w.daemon, "_build_draft", refuses)
+    for only in (None, {4}, set(draft)):
+        ((refusal, wrote),) = w.run(only=only)
+        assert "its drafter cannot be built" in refusal and wrote is None
+        assert "a calibration of another checkpoint" in refusal
+    # So is one that builds otherwise than the one held (the loading code
+    # changed since the daemon's load): the write could not fill it.
+    monkeypatch.setattr(w.daemon, "_build_draft", build)
+    w.draft.model = _draft_model(0.0, bias=3)
+    for only in (None, {4}, set(draft)):
+        ((refusal, wrote),) = w.run(only=only)
+        assert "it builds another drafter than the one held" in refusal
+        assert "bias" in refusal and wrote is None
+    assert not w.passes and all(t.eq(5).all() for t in w.held.values())
+
+
+def test_a_drafter_that_cannot_be_loaded_fails_the_write(write_process, monkeypatch):
+    w = write_process
+    draft = _held_drafter(w, monkeypatch)
+
+    def broken():
+        raise RuntimeError("no mtp weights")
+
+    w.draft.loads = broken
+    ready, (failure, wrote) = w.run()
+    assert ready == (None, None) and wrote is None
+    assert "its drafter could not be loaded" in failure and "no mtp weights" in failure
+    assert all(w.held[k].eq(5).all() for k in draft)
+
+
+def test_a_drafter_write_that_fails_is_put_back_by_a_restore(
+    write_process, monkeypatch, tmp_path
+):
+    w = write_process
+    draft = _held_drafter(w, monkeypatch)
+    # Its load leaves another bias than the one built and held.
+    w.draft.loads = lambda: _draft_model(7.0, bias=3)
+    ready, (failure, wrote) = w.run()
+    assert ready == (None, None) and wrote is None and "bias" in failure
+    # Neither checkpoint's now: the model and the drafter's weight are written.
+    changed = {k for k, t in w.held.items() if t.eq(7).all()}
+    assert changed & draft and changed - draft and draft - changed
+    # The restore: what those storages lie in, from the checkpoint held.
+    w.config.model = _checkpoint(tmp_path / "held", 5.0)
+    w.draft.loads = lambda: _draft_model(5.0)
+    groups = ["", "layers.0", "layers.1", "layers.2", "<drafter>"]
+    ready, (failure, wrote) = w.run(only=changed, chosen=groups)
+    assert ready == (None, groups) and failure is None
+    assert wrote[1] == set(w.held) and all(t.eq(5).all() for t in w.held.values())
+
+
+def test_a_drafter_that_a_write_could_not_follow_is_refused_before_any_server_stops(
+    write_process, monkeypatch
+):
+    w = write_process
+    draft = _held_drafter(w, monkeypatch)
+    # Its load creates tensors outside its model: a write of it leaves them.
+    process = w.payload["draft"]["process"]
+    process["storages"] = {200: None}
+    for only in (None, {200}, {4} | draft):
+        ((refusal, wrote),) = w.run(only=only)
+        assert "its drafter creates tensors outside" in refusal and wrote is None
+    # A group of the model alone is written all the same.
+    assert w.run(only={4}, chosen=["layers.1"])[1][0] is None
+    # On the host too.
+    process["storages"], process["host"] = {}, {"h": None}
+    ((refusal, wrote),) = w.run()
+    assert "its drafter creates tensors outside" in refusal and wrote is None
+    # Too little memory for it: it loads whole beside the one held, so as much
+    # as building it took must still be free, and 2 GiB.
+    process["host"] = {}
+    w.free, w.draft.bytes = 3 << 30, 2 << 30
+    ((refusal, wrote),) = w.run()
+    assert "5.00 GiB free" in refusal and "takes about 6.00 GiB" in refusal
+    assert wrote is None
+    # A smaller one fits, and so does this model without one.
+    w.draft.bytes = 1 << 30
+    assert w.run()[1][0] is None
+    w.payload["draft"], w.config.speculative_config = None, None
+    assert w.run()[1][0] is None
 
 
 def test_a_write_process_writes_only_the_groups_it_is_told(write_process):
@@ -4846,8 +5266,11 @@ def _split_object(w):
             lambda w: w.payload["process"].update(storages={1: None}),
             "outside the model",
         ),
-        (lambda w: setattr(w.config, "speculative_config", object()), "a drafter"),
-        (_held_drafter, "has a drafter, whose weights a load does not write"),
+        (
+            # One the daemon does not hold either: the whole checkpoint.
+            lambda w: setattr(w.config, "speculative_config", _spec(True)),
+            "its drafter is a checkpoint of its own",
+        ),
         (lambda w: setattr(w, "free", 0), "GiB free on its GPU"),
         (_missing_shard, "is incomplete"),
         (lambda w: os.remove(w.config.model + "/model.safetensors"), "no weights"),
@@ -4869,6 +5292,26 @@ def test_a_write_that_leaves_other_state_than_the_held_fails(write_process):
     ready, (failure, wrote) = w.run()
     assert ready == (None, None) and wrote is None
     assert "other globals" in failure
+
+
+def test_what_a_write_holds_the_models_load_to(write_process, monkeypatch):
+    w = write_process
+    # A write of some groups is not held to the globals the whole load
+    # changed: some groups' loads leave only some of them.
+    w.payload["process"]["changes"] = [("global", "atom.test", "SET_BY_LOAD")]
+    wrote = (None, ({"checkpoint": w.config.model}, {4, 5}))
+    assert w.run(only={4}, chosen=["layers.1"]) == [(None, ["layers.1"]), wrote]
+    # What the load leaves that the daemon cannot hold fails it, and so does
+    # a parameter still on meta.
+    w.payload["process"]["changes"] = []
+    left = {"unshippable": ["a host tensor"], "changes": []}
+    monkeypatch.setattr(w.daemon, "process_export", lambda states: left)
+    ready, (failure, wrote) = w.run()
+    assert ready == (None, None) and wrote is None and "a host tensor" in failure
+    left["unshippable"] = []
+    monkeypatch.setattr(w.daemon, "_leftover_meta", lambda model: ["layers.0.w"])
+    ready, (failure, wrote) = w.run()
+    assert ready == (None, None) and wrote is None and "layers.0.w" in failure
 
 
 def test_a_server_that_takes_no_other_weights_is_refused_before_any_is_written(
@@ -4913,7 +5356,7 @@ def test_a_server_that_takes_no_other_weights_is_refused_before_any_is_written(
         )
     # Said at its start too, not only to whoever asks for a load later.
     assert f"will refuse a load of other weights: {tier}" in caplog.text
-    _wait_for(lambda: not d.server.cannot_stop(), 5)
+    wait_until(lambda: not d.server.cannot_stop(), "every launch able to stop")
     del told[:]
     # The checkpoint held, with every server serving it: nothing to tell.
     assert session.change_weights("load", "/c", {}) == [] and not told
@@ -4943,7 +5386,7 @@ def test_a_server_that_takes_no_other_weights_is_refused_before_any_is_written(
     undo_fails.append(1)
     why = session.change_weights("restore", None, said)
     assert said["failed"] and d.server.stopped
-    _wait_for(lambda: d.holders["gpu_a"].poisoned, 5)
+    wait_until(lambda: d.holders["gpu_a"].poisoned, "gpu_a's holder poisoned")
     why = session.change_weights("load", "/c", {})
     assert "cannot take others" in why[0] and tier in why[1]
     assert d.server.stopped and told[-1] == ("stop", session._ENDED_BY_STOP)
@@ -5053,7 +5496,9 @@ def test_a_load_writes_with_the_servers_stopped_and_they_go_on_with_it(
             raise RuntimeError("no room on its GPU")
         told.append(("ready", payload["key"]))
         chosen = ready(None if only is None else ["layers.1"])
-        _wait_for(lambda: holder.poisoned, 5)  # nobody gets them from here on
+        wait_until(
+            lambda: holder.poisoned, "the holder poisoned"
+        )  # nobody gets them from here on
         told.append(("go", chosen, d.server.stopped))
         for k in sorted(views if only is None else only, reverse=True):
             if "write" in fails and k == 1:
@@ -5066,14 +5511,17 @@ def test_a_load_writes_with_the_servers_stopped_and_they_go_on_with_it(
     key_of = lambda model: {"checkpoint": os.path.basename(model)}
     launch = lambda args, model: (None, [(0, key_of(model))], [key_of(model)])
     _laid_out(monkeypatch, daemon, launch)
+    # A launch with a drafter inside the model's checkpoint: laid out and
+    # written as any other.
+    drafted = SimpleNamespace(config=SimpleNamespace(speculative_config=_spec()))
     d.server.load = lambda model, only=None, said=None: daemon._load(
-        _HELD, model, d.server, [gpu], keys, loaders, only, said
+        drafted, model, d.server, [gpu], keys, loaders, only, said
     )
     d.server.restore = lambda said: daemon._restore(d.server, [gpu], said)
     ended, said = ("stop", session._ENDED_BY_LOAD), {}
     assert session._attach(d.socket, [rank], "1_1.0") == []
     session.serve_notices(_engines(stop, use))
-    _wait_for(lambda: not d.server.cannot_stop(), 5)
+    wait_until(lambda: not d.server.cannot_stop(), "every launch able to stop")
     del told[:]
     # A write process that exits before it reads what it is sent: said,
     # with nothing left waiting for it, and the servers serve on.
@@ -5188,7 +5636,7 @@ def test_a_launch_waits_for_the_launch_before_it_to_go(daemons, monkeypatch):
     # Restarted at once: its main process has gone, its rank goes once the
     # new launch has been told to ask again.
     main.close()
-    _wait_for(lambda: not d.server.launches, 5)
+    wait_until(lambda: not d.server.launches, "the daemon without launches")
     told = _once_told(monkeypatch, "leaving", its_rank.close)
     assert session._attach(d.socket, [rank], "2_2.0") == [] and told
     assert session._placement == {3: [1, 0]}  # where its ranks start from
