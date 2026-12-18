@@ -39,10 +39,11 @@ pub enum KvEvent {
 pub enum DropReason {
     /// Not an event of a documented type and shape.
     Decode,
-    /// Another tier than the device's (`GPU`): only a block removed from `CPU`, the store
-    /// under a share group's pools, is followed of them.
+    /// Another tier than the device's (`GPU`). Of them only a block removed from `CPU` is
+    /// followed, where a store is under the pools of the source's share group.
     Tier,
-    /// Another KV cache group than the full-attention group 0.
+    /// Another KV cache group than the full-attention one followed: group 0, or the one a
+    /// hybrid model's stores name.
     Group,
     /// LoRA or media-seeded blocks, which a prompt's tokens alone cannot hash to.
     Namespace,

@@ -34,6 +34,11 @@ pub struct KvEventSource {
     /// The shared device pool the rank's blocks live in, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_pool: Option<KvPoolReport>,
+    /// The stream's seq 0 holds events, as a vLLM publisher's first batch does; ATOM's is
+    /// its publisher's startup `AllBlocksCleared`. From the backend the router is started
+    /// for (`--backend`): the engine does not report it.
+    #[serde(skip)]
+    pub first_batch_holds_events: bool,
 }
 
 /// The device pool of a rank whose engine shares it, as ATOM reports its `umbp_pool`
@@ -187,6 +192,11 @@ pub async fn fetch(
     if profile.block_size == BlockSizeSource::VllmMetrics && !sources.is_empty() {
         let block_size = vllm_block_size(client, base_url, api_key).await?;
         sources.values_mut().for_each(|s| s.block_size = block_size);
+    }
+    if profile.first_kv_batch_holds_events {
+        sources
+            .values_mut()
+            .for_each(|s| s.first_batch_holds_events = true);
     }
     parse(sources, base_url).map_err(|e| format!("{url}: {e}"))
 }
@@ -394,6 +404,8 @@ mod tests {
             replay_endpoint: replay.map(Into::into),
             offload: None,
             kv_pool: None,
+            // A vLLM publisher's first batch holds events; ATOM's is its startup clear.
+            first_batch_holds_events: true,
         };
         assert_eq!(
             found[&0],
@@ -409,6 +421,16 @@ mod tests {
         assert!(fetch(&client, &no_metrics, None, BackendType::Vllm.into())
             .await
             .is_err());
+        // An ATOM worker's sources carry their block size, and their seq 0 is a startup clear.
+        let atom = json!({"0": {"endpoint": "tcp://*:5557", "topic": "kv", "block_size": 16}});
+        let atom = serve(atom, None).await;
+        let atom = fetch(&client, &atom, None, BackendType::Atom.into())
+            .await
+            .unwrap();
+        assert_eq!(
+            (atom[&0].block_size, atom[&0].first_batch_holds_events),
+            (16, false)
+        );
         // KV events off: nothing to follow, and no block size to read.
         let off = serve(json!({}), None).await;
         let off = fetch(&client, &off, None, BackendType::Vllm.into())
