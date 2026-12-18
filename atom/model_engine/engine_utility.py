@@ -11,6 +11,7 @@ from typing import ClassVar
 
 import numpy as np
 
+from atom.model_engine import recapture as _recapture_mod
 from atom.model_engine.capabilities import (
     RDMA_WEIGHT_RECEIVE_FEATURE,
     WEIGHT_RELOAD_FEATURE,
@@ -23,17 +24,13 @@ from atom.model_engine.collective_rpc import (
     INIT_RDMA_WEIGHT_GROUP_CMD,
     RECEIVE_WEIGHTS_RDMA_CMD,
     RpcPayload,
-    RpcResult,
     checked_timeout,
 )
+from atom.model_engine.recapture import RECAPTURE_CMD
 from atom.model_engine.sequence import BlockTable, SequenceStatus
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
-
-
-from atom.model_engine import recapture as _recapture_mod
-from atom.model_engine.recapture import DEFAULT_CAPTURE_TIMEOUT_S, RECAPTURE_CMD
 
 # Commands whose senders never wait, so their handlers answer nothing and a
 # synchronous caller could only wait out its timeout on them.

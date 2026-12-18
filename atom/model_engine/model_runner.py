@@ -26,7 +26,6 @@ from aiter.dist.parallel_state import (
     get_dp_group,
     get_pp_group,
     get_tp_group,
-    get_world_group,
     graph_capture,
 )
 from torch.profiler import record_function
@@ -36,7 +35,6 @@ from atom.config import Config, set_current_atom_config
 from atom.distributed.group_agreement import (
     agree_kv_budget,
     group_agree,
-    group_max_each,
     group_min,
 )
 from atom.distributed.pcp_utils import (
