@@ -373,7 +373,9 @@ def test_sglang_prepare_model_scopes_compile_cache(monkeypatch, tmp_path):
             lambda *_a, **_kw: (_ for _ in ()).throw(_StopAfterExtensions("stop")),
         )
         with pytest.raises(_StopAfterExtensions):
-            sgl_prep.prepare_model(config=object())
+            sgl_prep.prepare_model(
+                config=types.SimpleNamespace(architectures=["Qwen3ForCausalLM"])
+            )
 
     scoped = os.environ["TORCHINDUCTOR_CACHE_DIR"]
     assert os.path.dirname(scoped) == base
@@ -943,6 +945,8 @@ def test_rtpllm_target_wrapper_installs_before_weight_injection_and_refuses_repl
     def _stub_getattr(attr):
         if attr.startswith("__") and attr.endswith("__"):
             raise AttributeError(attr)
+        if attr == "_model_factory":
+            return {}
         if attr.startswith("register_"):
             return lambda *a, **kw: (
                 a[0] if len(a) == 1 and callable(a[0]) else (lambda fn: fn)
@@ -986,56 +990,67 @@ def test_rtpllm_target_wrapper_installs_before_weight_injection_and_refuses_repl
     )
     fake_atom_model = types.SimpleNamespace(atom_config=rtp_cfg, installed=False)
 
-    with atom_under_stubs() as load_mod:
-        glm5_mod = load_mod("atom.plugin.rtpllm.models.glm5")
-        import atom
+    saved_modules = set(sys.modules)
+    try:
+        with atom_under_stubs() as load_mod:
+            glm5_mod = load_mod("atom.plugin.rtpllm.models.glm5")
+            import atom
 
-        monkeypatch.setattr(
-            atom, "prepare_model", lambda config, engine: fake_atom_model, raising=False
-        )
-        monkeypatch.setattr(
-            glm5_mod,
-            "_ATOMGlm5MoeRuntime",
-            lambda **kw: types.SimpleNamespace(atom_model=kw["atom_model"]),
-        )
-        owner = types.SimpleNamespace(
-            _is_external_plugin_mode=lambda: True,
-            device="cpu",
-            model_config=types.SimpleNamespace(compute_dtype=torch.float32),
-            parallelism_config=None,
-            weight=None,
-            max_generate_batch_size=1,
-            fmha_config=None,
-            hw_kernel_config=None,
-            device_resource_config=None,
-            _make_glm5_hf_mapper=lambda: None,
-            _assert_norm_weights_loaded=lambda m: events.append(("norm", m)),
-            _inject_rtp_projection_weights=lambda m: events.append(
-                ("inject", m.installed)
-            ),
-        )
-        # Find the class that defines _create_python_model in glm5_mod.
-        glm5_cls = next(
-            v
-            for v in vars(glm5_mod).values()
-            if isinstance(v, type) and "_create_python_model" in v.__dict__
-        )
-        rt = glm5_cls._create_python_model(owner)
-        assert rt.atom_model is fake_atom_model and fake_atom_model.installed is True
-        assert events == [
-            ("norm", fake_atom_model),
-            ("install", fake_atom_model),
-            ("inject", True),
-        ]
+            monkeypatch.setattr(
+                atom,
+                "prepare_model",
+                lambda config, engine: fake_atom_model,
+                raising=False,
+            )
+            monkeypatch.setattr(
+                glm5_mod,
+                "_ATOMGlm5MoeRuntime",
+                lambda **kw: types.SimpleNamespace(atom_model=kw["atom_model"]),
+            )
+            owner = types.SimpleNamespace(
+                _is_external_plugin_mode=lambda: True,
+                device="cpu",
+                model_config=types.SimpleNamespace(compute_dtype=torch.float32),
+                parallelism_config=None,
+                weight=None,
+                max_generate_batch_size=1,
+                fmha_config=None,
+                hw_kernel_config=None,
+                device_resource_config=None,
+                _make_glm5_hf_mapper=lambda: None,
+                _assert_norm_weights_loaded=lambda m: events.append(("norm", m)),
+                _inject_rtp_projection_weights=lambda m: events.append(
+                    ("inject", m.installed)
+                ),
+            )
+            # Find the class that defines _create_python_model in glm5_mod.
+            glm5_cls = next(
+                v
+                for v in vars(glm5_mod).values()
+                if isinstance(v, type) and "_create_python_model" in v.__dict__
+            )
+            rt = glm5_cls._create_python_model(owner)
+            assert (
+                rt.atom_model is fake_atom_model and fake_atom_model.installed is True
+            )
+            assert events == [
+                ("norm", fake_atom_model),
+                ("install", fake_atom_model),
+                ("inject", True),
+            ]
 
-        # Replacement instance refuses loudly at startup.
-        _register_fake_installer(
-            monkeypatch,
-            "FakeRtpGlmReplace",
-            lambda m, c, d, *, metadata_builder=None: object(),
-        )
-        fake_atom_model.atom_config = types.SimpleNamespace(
-            hf_config=types.SimpleNamespace(architectures=["FakeRtpGlmReplace"])
-        )
-        with pytest.raises(RuntimeError, match="cannot replace its model instance"):
-            glm5_cls._create_python_model(owner)
+            # Replacement instance refuses loudly at startup.
+            _register_fake_installer(
+                monkeypatch,
+                "FakeRtpGlmReplace",
+                lambda m, c, d, *, metadata_builder=None: object(),
+            )
+            fake_atom_model.atom_config = types.SimpleNamespace(
+                hf_config=types.SimpleNamespace(architectures=["FakeRtpGlmReplace"])
+            )
+            with pytest.raises(RuntimeError, match="cannot replace its model instance"):
+                glm5_cls._create_python_model(owner)
+    finally:
+        for name in list(sys.modules):
+            if name not in saved_modules:
+                sys.modules.pop(name, None)
