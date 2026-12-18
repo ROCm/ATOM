@@ -85,6 +85,7 @@ def _stub_loader(monkeypatch, recorded_loads):
         return {"loaded.weight"}
 
     loader_mod.WeightsMapper = _FakeWeightsMapper
+    loader_mod.load_model = lambda *args, **kwargs: None
     loader_mod.load_model_in_plugin_mode = fake_load
     monkeypatch.setitem(sys.modules, "atom.model_loader.loader", loader_mod)
 
