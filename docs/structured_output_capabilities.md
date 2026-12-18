@@ -257,7 +257,7 @@ walle's reading of it: an undeclared `required` name is not required where
 allow it), and `enum` values that the `type` forbids are dropped (the `enum`
 too, if none is left). A lone `anyOf` branch beside annotations only is read
 as the schema itself, so the grammar holds a value to it, unless a `$ref`
-points into that `anyOf`.
+points into that `anyOf`, or a nested `$id` rebases the refs below it.
 
 ## Strict function tools (beta)
 

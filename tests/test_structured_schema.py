@@ -551,6 +551,16 @@ def test_canonical_tool_parameters_drops_what_contradicts_itself(schema, canonic
             "properties": {"v": {"$ref": "#/$defs/L/allOf/0/anyOf/0"}},
             "$defs": {"L": {"allOf": [{"anyOf": [{"type": "integer"}]}]}},
         },
+        # Under a nested $id a ref resolves against it, not the root.
+        {
+            "properties": {
+                "v": {
+                    "$id": "http://example.com/v",
+                    "properties": {"w": {"$ref": "#/$defs/L/anyOf/0"}},
+                    "$defs": {"L": {"anyOf": [{"type": "integer"}]}},
+                }
+            },
+        },
         # Literals and property names are not schemas.
         {"enum": [{"required": ["x"], "additionalProperties": False}]},
         {"properties": {"enum": {"type": "string"}, "required": {"type": "integer"}}},

@@ -332,41 +332,47 @@ def canonical_tool_parameters(schema):
     ``type`` forbids are dropped, and the ``enum`` too if none is left. A
     lone ``anyOf`` branch beside annotations only stands for the schema, so
     a grammar holds a value to it, unless a ``$ref`` points into that
-    ``anyOf`` (it would then name nothing). Everything else is kept.
+    ``anyOf`` (it would then name nothing), or a nested ``$id`` rebases the
+    refs below it (their paths are not the root's). Everything else is kept.
     """
     pointed: dict = {}  # the local refs' paths, as a trie of segments
+    rebased = False
     stack = [schema]
     while stack:  # not recursive: keywords no check reads may nest deep
         node = stack.pop()
         if isinstance(node, list):
             stack.extend(node)
         elif isinstance(node, dict):
+            rebased = rebased or (node is not schema and "$id" in node)
             # Every local ref, of any length or spelling, as the grammar follows it.
             at = pointed
             for part in local_ref_path(node.get("$ref")) or ():
                 at = at.setdefault(part, {})
             stack.extend(node.values())
-    return _canonical(schema, pointed)
+    return _canonical(schema, pointed, collapse=not rebased)
 
 
-def _canonical(schema, at: dict | None):
+def _canonical(schema, at: dict | None, collapse: bool = True):
     """``canonical_tool_parameters`` for a node; ``at``, the refs' trie under
-    its path, or None where no ref reaches below it."""
+    its path, or None where no ref reaches below it; ``collapse``, whether a
+    lone ``anyOf`` may stand for its branch."""
     if not isinstance(schema, dict):
         return schema
     out = dict(schema)
     for key in _MAPS:
         if isinstance(out.get(key), dict):
             out[key] = {
-                n: _canonical(v, _trie_at(at, key, n)) for n, v in out[key].items()
+                n: _canonical(v, _trie_at(at, key, n), collapse)
+                for n, v in out[key].items()
             }
     for key in _SINGLES:
         if key in out:
-            out[key] = _canonical(out[key], _trie_at(at, key))
+            out[key] = _canonical(out[key], _trie_at(at, key), collapse)
     for key in _ARRAYS:
         if isinstance(out.get(key), list):
             out[key] = [
-                _canonical(v, _trie_at(at, key, str(i))) for i, v in enumerate(out[key])
+                _canonical(v, _trie_at(at, key, str(i)), collapse)
+                for i, v in enumerate(out[key])
             ]
     if (
         "required" in out
@@ -402,6 +408,7 @@ def _canonical(schema, at: dict | None):
         and len(branches) == 1
         and isinstance(branches[0], dict)
         and set(out) - _ANNOTATIONS == {"anyOf"}
+        and collapse
         and not (at and "anyOf" in at)
     ):
         out = {k: v for k, v in out.items() if k != "anyOf"} | branches[0]
