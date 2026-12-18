@@ -176,6 +176,7 @@ from atom.utils import (
     get_hf_text_config,
     init_exit_handler,
     resolve_obj_by_qualname,
+    torch_reserved_cap,
     worker_process_name,
 )
 from atom.utils.distributed.utils import kv_blocks_differ_across_ranks
@@ -1174,6 +1175,9 @@ class ModelRunner:
         # Decode request buckets `capture_cudagraph` records; None until it
         # has (and whenever it never does).
         self.req_graph: ReqGraph | None = None
+        # The activation peak `get_num_blocks` profiled, for the torch cap;
+        # 0: none profiled (a RapidServe decode runner returns before it).
+        self.profiled_activation_bytes = 0
         # Whether it recorded every bucket that splits (`decode_bucket_splits`)
         # as a TBO graph, so a decode the DP group splits replays
         # (`ForwardMode.decide`).
@@ -2621,6 +2625,9 @@ class ModelRunner:
                 mixed_non_torch,
                 (total - free) - torch.cuda.memory_reserved(),
             )
+        # The activation high-water alone: what a torch cap must leave room for
+        # (`torch_reserved_cap`, ATOM_TORCH_CAP_HEADROOM_GIB).
+        self.profiled_activation_bytes = max(peak_torch - current, 0)
         # A weight cache daemon's weights count here, as a disk load's would;
         # what it holds beside them is left out (the headroom holds it).
         non_torch = max(non_torch - daemon_load_extra(), 0)
@@ -5340,6 +5347,12 @@ class ModelRunner:
         # all-to-all. No-op unless the flag is on.
         from atom.distributed.indexer_cp import warmup_exchange
 
+        # A recapture (rollout wake) must not run under the previous cap:
+        # inside a capture the allocator cannot free its cache and retry.
+        torch_reserved_cap.lift()
+        # Set by this capture's priming; a capture failing before it must not
+        # leave the last one's for the cap (a failed recapture sets it).
+        self.primed_cache_bytes = 0
         full_q_len = self.drafter.mtp_k + 1 if hasattr(self, "drafter") else 1
         warmup_exchange(self.device, self.config.max_num_seqs * full_q_len)
         sp_mega_moe = getattr(self, "sp_mega_moe", None)
@@ -5726,8 +5739,25 @@ class ModelRunner:
                 f"{(usage_ratio - self.config.gpu_memory_utilization):.1%}. "
                 f"Consider reducing gpu_memory_utilization."
             )
+        # Capture retains the primed cache; what it did not keep live stays
+        # free for the activation peak the cap must leave room for.
+        primed_cache = (
+            max(self.primed_cache_bytes - _alloc_bytes, 0) if cache_primed else 0
+        )
+        self._cap_torch_allocator(primed_cache)
 
         return time.time() - start_time, self.capture_sizes, _pool_bytes
+
+    def _cap_torch_allocator(self, primed_cache: int = 0) -> float | None:
+        """`ATOM_TORCH_CAP_HEADROOM_GIB` once the graphs are captured: the cap
+        must leave torch room for the activation peak `get_num_blocks`
+        profiled (none profiled: 0, no cap), less the primed eager cache torch
+        already holds for it."""
+        return torch_reserved_cap.apply(
+            envs.ATOM_TORCH_CAP_HEADROOM_GIB,
+            room=self.profiled_activation_bytes,
+            cached=primed_cache,
+        )
 
     def warmup_kv_cache(self) -> bool:
         """Prime allocator cache after KV binding; False is a completed no-op.

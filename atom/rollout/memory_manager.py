@@ -165,6 +165,8 @@ class MemoryManagerMixin:
       - self._routed_experts_capturer — routed-expert replay state
       - self.allocate_kv_cache(num_blocks) — method
       - self.capture_cudagraph() — method
+      - self._cap_torch_allocator(primed_cache) — method, and
+        self.primed_cache_bytes (the torch cap a failed recapture sets again)
       - self.get_num_blocks() — method
 
     and calls ``_init_memory_manager()`` before any release.
@@ -438,6 +440,10 @@ class MemoryManagerMixin:
             logger.info(f"{self.label}: CUDA graph recapture completed")
         except Exception:
             logger.exception(f"{self.label}: CUDA graph recapture failed")
+            # The capture lifted the torch cap (ATOM_TORCH_CAP_HEADROOM_GIB);
+            # eager serving must not run without it. Its primed cache, if any,
+            # counts toward the peak (`apply` bounds it by what is still free).
+            self._cap_torch_allocator(self.primed_cache_bytes)
             # Fall back to eager mode rather than crashing
             self.enforce_eager = True
             self.req_graph = None
