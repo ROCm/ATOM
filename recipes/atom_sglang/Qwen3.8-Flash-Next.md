@@ -93,7 +93,6 @@ export SGLANG_PLUGINS=atom_sglang
 export SGLANG_EXTERNAL_MODEL_PACKAGE=atom.plugin.sglang.models
 export SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE=atom.plugin.sglang.models
 export SGLANG_USE_AITER=1
-export ATOM_QSA_FLYDSL_ATTN=1
 export MOONCAKE_PROTOCOL=tcp
 export MC_FORCE_TCP=1
 export OMP_NUM_THREADS=4
@@ -305,6 +304,10 @@ gated behind environment variables:
   and intermediate width 320; other calls use their normal FusedMoE path.
 * QSA indexer scoring: matrix cores for prefill, CUDA cores for decode-sized
   batches.
+* QSA eager prefill: FlyDSL is selected automatically when aiter reports usable
+  kernel widths and the model/indexer geometry is supported. Unsupported devices
+  or aiter builds take native attention. The retired `ATOM_QSA_FLYDSL_ATTN`
+  setting is ignored and emits a startup warning when present.
 
 The MTP drafter's single layer keeps separate HC `mix`/`combine` operations.
 For the MI308X pure TP2/TP4 configuration above, its BF16 shared expert is

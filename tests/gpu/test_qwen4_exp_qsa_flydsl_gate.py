@@ -1,8 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""The QSA FlyDSL prefill on the real kernels (GPU). The host-side decisions
-are covered on CPU in `tests/model_ops/test_qsa_flydsl_prefill_host.py`."""
+"""The QSA FlyDSL prefill on the real kernels (GPU).
+
+Real-kernel cases use the gfx942 collection marker and fail if the eligible
+host has no FlyDSL widths. The mocked-kernel layout case runs on any GPU.
+The host-side decisions are covered on CPU in
+`tests/model_ops/test_qsa_flydsl_prefill_host.py`.
+"""
 
 from types import SimpleNamespace
 
@@ -75,7 +80,6 @@ def test_mixed_prefix_batch_reads_full_contexts_through_the_slot_table(monkeypat
     rows = torch.arange(pages * block, device=device, dtype=torch.bfloat16)
     k_cache = rows.view(pages, block, 1, 1).expand(-1, -1, 1, 256).contiguous()
     calls = []
-    monkeypatch.setenv("ATOM_QSA_FLYDSL_ATTN", "1")
     # Any GPU: the kernel is replaced, only the layout is checked.
     monkeypatch.setattr(
         qsa_attention, "qsa_sparse_prefill_widths", lambda: (1027, 2051, 3075, 4099)
@@ -125,7 +129,7 @@ def test_mixed_prefix_batch_reads_full_contexts_through_the_slot_table(monkeypat
     ids=["7", "300", "512", "prefix-200+300", "mixed-3-requests", "1000-unpadded"],
 )
 @pytest.mark.arch("gfx942")  # aiter's FlyDSL QSA prefill
-def test_short_context_matches_native_kernel(monkeypatch, prefixes, extends):
+def test_short_context_matches_native_kernel(prefixes, extends):
     """Short contexts shrink the selection (its width follows max_seq_len, not
     the budget), so it is padded with -1 to the next FlyDSL width, past the
     budget's own layout. Every row still lists all its complete blocks, then
@@ -138,7 +142,6 @@ def test_short_context_matches_native_kernel(monkeypatch, prefixes, extends):
     from atom.plugin.sglang.qwen4_exp_bridge import _flydsl_prefill_layout
 
     assert qsa_attention.qsa_sparse_prefill_widths(), "no FlyDSL QSA prefill here"
-    monkeypatch.setenv("ATOM_QSA_FLYDSL_ATTN", "1")
 
     device, block, ratio, budget, heads, dim = "cuda", 64, 4, 2048, 6, 256
     gen = torch.Generator(device=device).manual_seed(0)
@@ -235,7 +238,7 @@ def test_short_context_matches_native_kernel(monkeypatch, prefixes, extends):
     ids=["8192-hit-6080", "second-chunk", "mixed-unaligned", "short", "no-prefix"],
 )
 @pytest.mark.arch("gfx942")  # aiter's FlyDSL QSA prefill
-def test_in_place_reads_match_gathered_rows_bit_for_bit(monkeypatch, prefixes, extends):
+def test_in_place_reads_match_gathered_rows_bit_for_bit(prefixes, extends):
     """The real kernel on the slot table (pool read in place, selection written
     into the kernel-width buffer, two layers sharing one layout) gives the same
     bits as the kernel on every context row gathered and a padded copy of the
@@ -244,7 +247,6 @@ def test_in_place_reads_match_gathered_rows_bit_for_bit(monkeypatch, prefixes, e
     from atom.plugin.sglang.qwen4_exp_bridge import _flydsl_prefill_layout
 
     assert qsa_attention.qsa_sparse_prefill_widths(), "no FlyDSL QSA prefill here"
-    monkeypatch.setenv("ATOM_QSA_FLYDSL_ATTN", "1")
 
     device, block, ratio, budget, heads, dim, pages = "cuda", 64, 4, 2048, 12, 256, 512
     gen = torch.Generator(device=device).manual_seed(0)
