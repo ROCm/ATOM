@@ -612,6 +612,37 @@ def test_extend_skips_flydsl_metadata_when_prefill_disabled(monkeypatch):
     assert metadata.flydsl_prefill_metadata is None
 
 
+def test_prefill_front_schedule_needs_the_flag_host_lengths_and_eager(monkeypatch):
+    """The front's schedule comes from the scheduler's lengths, once per eager batch."""
+    builds = []
+
+    def _build(query_start_loc, lengths):
+        builds.append(lengths)
+        return None if lengths is None else ("front", lengths)
+
+    monkeypatch.setattr(
+        "atom.model_ops.fla_ops.gdn_prefill_front.build_front_metadata", _build
+    )
+    loc = torch.tensor([0, 8, 20], dtype=torch.int32)
+    forward_batch = SimpleNamespace(extend_seq_lens_cpu=[8, 12])
+    monkeypatch.delenv("ATOM_ENABLE_GDN_PREFILL_FRONT", raising=False)
+    assert attention_gdn._prefill_front_metadata(loc, forward_batch) is None
+    assert builds == []
+    monkeypatch.setenv("ATOM_ENABLE_GDN_PREFILL_FRONT", "1")
+    assert attention_gdn._prefill_front_metadata(loc, forward_batch) == (
+        "front",
+        (8, 12),
+    )
+    # Without the scheduler's lengths there is no device-to-host fallback.
+    assert attention_gdn._prefill_front_metadata(loc, SimpleNamespace()) is None
+    assert builds == [(8, 12), None]
+    # Nothing is built on a capturing stream.
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    capturing = SimpleNamespace(is_cuda=True, shape=loc.shape)
+    assert attention_gdn._prefill_front_metadata(capturing, forward_batch) is None
+    assert builds == [(8, 12), None]
+
+
 def test_ensure_flydsl_policy_binds_qwen4_impls_once(monkeypatch):
     from atom.model_ops.fla_ops.gdn_flydsl import GDNFlyDSLPolicy
 
