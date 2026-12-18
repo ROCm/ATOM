@@ -46,14 +46,21 @@ def test_reused_template_is_bit_identical(dtype_name, monkeypatch):
         more = get_mla_metadata_info_v1(
             64, query_length, HEADS, dtype, dtype, is_sparse=True, fast_mode=True
         )
-        sizes = more if sizes is None else [
-            (
-                tuple(map(max, shape, other)) if isinstance(shape, tuple)
-                else max(shape, other),
-                dt,
-            )
-            for (shape, dt), (other, _) in zip(sizes, more, strict=True)
-        ]  # fmt: skip
+        sizes = (
+            more
+            if sizes is None
+            else [
+                (
+                    (
+                        tuple(map(max, shape, other))
+                        if isinstance(shape, tuple)
+                        else max(shape, other)
+                    ),
+                    dt,
+                )
+                for (shape, dt), (other, _) in zip(sizes, more, strict=True)
+            ]
+        )
     ns = {
         "Builder": aiter_mla.AiterMLAMetadataBuilder,
         "Attention": attention_mla.MLAAttention,
