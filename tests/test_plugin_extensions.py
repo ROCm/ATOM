@@ -871,7 +871,11 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
     monkeypatch.setitem(
         sys.modules, "atom.plugin.vllm.deepseek_v4_state_checkpoint", v4_ckpt_mod
     )
-    monkeypatch.setattr(mw, "remember_page_geometry", lambda cfg: None)
+    offload_mod = types.ModuleType("atom.plugin.vllm.kv_transfer.offload_config")
+    offload_mod.remember_page_geometry = lambda cfg: None
+    monkeypatch.setitem(
+        sys.modules, "atom.plugin.vllm.kv_transfer.offload_config", offload_mod
+    )
     monkeypatch.setattr(
         mw, "generate_atom_config_for_plugin_mode", lambda cfg: v4_atom_cfg
     )
@@ -1294,7 +1298,7 @@ def test_rtpllm_target_wrapper_installs_before_weight_injection_and_refuses_repl
         atom_config=rtp_cfg,
         installed=False,
         to=lambda dev: fake_atom_model,
-        modules=lambda: [],
+        modules=list,
         parameters=lambda: iter([fake_emb]),
         named_parameters=lambda **_kw: [
             ("model.embed_tokens.weight", fake_emb),
@@ -1375,7 +1379,9 @@ def test_rtpllm_target_wrapper_installs_before_weight_injection_and_refuses_repl
             target_cls = next(
                 v
                 for v in vars(mod).values()
-                if isinstance(v, type) and "_create_python_model" in v.__dict__
+                if isinstance(v, type)
+                and v.__module__ == mod.__name__
+                and "_create_python_model" in v.__dict__
             )
             rt = target_cls._create_python_model(owner)
             assert (
