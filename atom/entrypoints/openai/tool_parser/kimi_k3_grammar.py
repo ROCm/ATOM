@@ -39,6 +39,8 @@ from atom.structured_output.dsml_grammar import (
     _LITERALS,
     _MIN_GRAMMAR_CHARS,
     _NAME_MAPS,
+    node_at,
+    reached_defs,
     ref_segments,
 )
 from atom.structured_output.schema import UnsupportedSchema
@@ -83,20 +85,7 @@ def _pointer(ref, root: dict):
         return root
     if not isinstance(ref, str) or not ref.startswith("#/"):
         return None
-    return _node_at(ref_segments(ref), root)
-
-
-def _node_at(path: list[str], root):
-    """The node ``path`` names from ``root``, across arrays too, or None."""
-    node = root
-    for part in path:
-        if isinstance(node, list) and part.isdecimal() and int(part) < len(node):
-            node = node[int(part)]
-        elif isinstance(node, dict) and part in node:
-            node = node[part]
-        else:
-            return None
-    return node
+    return node_at(ref_segments(ref), root)
 
 
 def _check_refs_resolve_from_root(root) -> None:
@@ -273,39 +262,7 @@ def _reached(schema, root: dict, carried: dict, budget: list[int]) -> dict:
     definitions ``schema``'s refs reach, directly or through other refs (``#``
     included): a lexeme carries those, not every one. Each node is read once,
     and counts on the work ``budget`` (arguments may share a large target)."""
-    reached = {container: {} for container in carried}
-    stack, seen = [schema], set()
-    while stack:
-        node = stack.pop()
-        if not isinstance(node, (dict, list)) or id(node) in seen:
-            continue
-        seen.add(id(node))  # a list too: many refs may reach one
-        _spend(budget, len(node) if isinstance(node, list) else 1, kind=1)
-        if isinstance(node, list):
-            stack.extend(node)
-            continue
-        ref = node.get("$ref")
-        anchor = (
-            isinstance(ref, str) and ref.startswith("#") and ref[1:2] not in ("", "/")
-        )
-        if anchor or "$dynamicRef" in node:
-            # It names a definition by its anchor, not its path: carry them all.
-            return dict(carried)
-        if isinstance(ref, str) and ref.startswith("#"):
-            path = ref_segments(ref) if ref.startswith("#/") else []
-            defs = carried.get(path[0]) if path else None
-            if len(path) > 1 and isinstance(defs, dict) and path[1] in defs:
-                reached[path[0]][path[1]] = defs[path[1]]
-                stack.append(defs[path[1]])  # all of it, as DSML reads one
-            # And the target itself, read as the schema the ref makes it, even
-            # inside a literal (`#/$defs/X/default`) or across an array.
-            stack.append(_node_at(path, root))
-        for key, value in node.items():
-            if key in _NAME_MAPS and isinstance(value, dict):
-                stack.extend(value.values())
-            elif key not in _LITERALS:
-                stack.append(value)
-    return reached
+    return reached_defs(schema, root, carried, lambda n: _spend(budget, n, kind=1))
 
 
 def _variant(

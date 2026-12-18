@@ -1030,6 +1030,18 @@ def test_a_call_cannot_open_in_a_free_body_after_any_whitespace(controller):
     assert not accepts(controller, compiled, nested)
 
 
+@pytest.mark.parametrize("target", ["#/$defs/X/default", "#/$defs/X/enum/0"])
+def test_a_ref_into_a_literal_carries_what_its_target_refers_to(controller, target):
+    """DSML's lexeme reads a ref's target as the schema it makes it, as K3's
+    does: the `#/$defs/Y` the target holds is carried, and the call compiles."""
+    x = {"default": {"$ref": "#/$defs/Y"}, "enum": [{"$ref": "#/$defs/Y"}]}
+    parameters = _strict_object(
+        {"a": {"$ref": target}},
+        **{"$defs": {"X": x, "Y": {"type": "integer"}}},
+    )
+    assert controller.compile(None, _strict_spec(parameters))
+
+
 def test_parameters_taking_one_enum_share_its_rule():
     """An enum behind a reference is one rule, not a copy per parameter."""
     from atom.structured_output.dsml_grammar import dsml_grammar
