@@ -4,6 +4,7 @@
 """The `umbp_pool` connector provides the KV pool; the engine asks connectors
 for it before falling back to its own (atom/kv_transfer/pool)."""
 
+import logging
 import types
 
 import pytest
@@ -82,11 +83,20 @@ class TestRegistry:
         )
         assert sharing == {"loads": True, "session_migrate_margin": 0.1}
 
-    def test_no_fetching_means_no_loads_and_no_moves(self):
-        sharing = KVConnectorFactory.pool_sharing(
-            config_with(transfer(fetch=False, session_migrate_margin=0.1))
-        )
+    def test_no_fetching_means_no_loads_and_no_moves(self, caplog):
+        from atom.kv_transfer.pool.umbp import connector
+
+        connector._warn_unused_margin.cache_clear()
+        with caplog.at_level(logging.WARNING, logger="atom"):
+            sharing = KVConnectorFactory.pool_sharing(
+                config_with(transfer(fetch=False, session_migrate_margin=0.1))
+            )
         assert sharing == {"loads": False, "session_migrate_margin": None}
+        # The margin set is ignored, and says so.
+        assert any(
+            "session_migrate_margin is ignored" in r.getMessage()
+            for r in caplog.records
+        )
 
     def test_found_inside_multi(self):
         cfg = {
@@ -97,6 +107,36 @@ class TestRegistry:
             ],
         }
         assert KVConnectorFactory.pool_sharing(config_with(cfg))["loads"]
+
+    def test_a_store_without_a_margin_leaves_routing_to_the_pool(self):
+        """A Store's hook answers None with no margin; the pool beside it in
+        a multi still sets the margin, and routing knows it came from the pool
+        (credited the whole history as a routing estimate, not a Store load)."""
+        store = {
+            "kv_connector": "mooncake_store",
+            "kv_role": "offload",
+            "mooncake_store.master": "10.0.0.1:50051",
+            "mooncake_store.metadata": "http://10.0.0.1:8080/metadata",
+            "mooncake_store.local_hostname": "10.0.0.2",
+        }
+        pool = transfer(session_migrate_margin=0.1)
+        config = config_with({"kv_connector": "multi", "connectors": [store, pool]})
+        assert KVConnectorFactory.pool_sharing(config) == {
+            "loads": True,
+            "session_migrate_margin": 0.1,
+        }
+        assert KVConnectorFactory.pool_sharing_source(config) == "umbp_pool"
+        # The margin may sit on the Store instead: the pool's own answer
+        # (no margin) does not compete with it.
+        moving_store = {**store, "mooncake_store.session_migrate_margin": 0.2}
+        config = config_with(
+            {"kv_connector": "multi", "connectors": [transfer(), moving_store]}
+        )
+        assert KVConnectorFactory.pool_sharing(config)["session_migrate_margin"] == 0.2
+        assert KVConnectorFactory.pool_sharing_source(config) == "mooncake_store"
+        both = {"kv_connector": "multi", "connectors": [moving_store, pool]}
+        with pytest.raises(ValueError, match="both set session_migrate_margin"):
+            KVConnectorFactory.pool_sharing(config_with(both))
 
     def test_no_share_provides_and_shares_no_pool(self):
         config = config_with(transfer(share_ratio=0))

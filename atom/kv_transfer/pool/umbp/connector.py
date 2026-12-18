@@ -19,6 +19,7 @@ sub-connector that provides a pool, for a model that composes them later.
 
 from __future__ import annotations
 
+import functools
 import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
@@ -70,12 +71,22 @@ def pool_sharing(kv_transfer_config) -> dict[str, Any]:
     and sessions move off a crowded rank when a margin is set. From the
     settings alone; nothing is built and mori is not imported."""
     settings = UmbpPoolSettings.from_transfer_config(kv_transfer_config)
+    if settings.session_migrate_margin is not None and not settings.fetch:
+        _warn_unused_margin()
     return {
         "loads": settings.fetch,
         "session_migrate_margin": (
             settings.session_migrate_margin if settings.fetch else None
         ),
     }
+
+
+@functools.cache
+def _warn_unused_margin() -> None:
+    logger.warning(
+        "umbp_pool session_migrate_margin is ignored with fetch off: a moved "
+        "session could not copy its history"
+    )
 
 
 class UmbpPoolConnector(KVConnectorBase):

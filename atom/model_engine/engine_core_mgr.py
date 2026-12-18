@@ -48,6 +48,7 @@ from atom.model_engine.dp_routing.policies import (
     PrefixPolicy,
     SessionPolicy,
     ShareCachePolicy,
+    with_move_credit,
 )
 from atom.model_engine.dp_routing.prefix_owner import session_policy
 from atom.model_engine.dp_routing.prefix_spread import PrefixSpreadRouter
@@ -457,9 +458,12 @@ class CoreManager:
         self._dp_lb_req_equiv = envs.ATOM_DP_LB_REQ_EQUIV
         self._dp_session_affinity_enabled = envs.ATOM_DP_SESSION_AFFINITY
         # Session id -> rank whose local prefix cache owns the session. Owners
-        # are immutable for the lifetime of the process: moving one turn to a
-        # light rank discards the dominant optimization in agentic workloads,
-        # namely reuse of the accumulated conversation prefix.
+        # are kept for the lifetime of the process: moving one turn to a light
+        # rank discards the dominant optimization in agentic workloads, namely
+        # reuse of the accumulated conversation prefix. The exception is a KV
+        # connector whose ranks share a pool and set `session_migrate_margin`
+        # (umbp_pool, mooncake_store): the history follows the session, so a
+        # session may move off a crowded owner (`SessionPolicy`).
         self._dp_session_owners: dict[str, int] = {}
         # Last prompt length observed for each sticky session.  A later turn on
         # the same owner normally reuses the old prompt, so only its positive
@@ -469,9 +473,10 @@ class CoreManager:
         self._dp_route_counters = {
             "affinity_new_total": 0,
             "affinity_owner_hit_total": 0,
-            # Kept as an explicit invariant/metric: strict affinity must leave
-            # this at zero. It makes an accidental reintroduction of spill
-            # visible in benchmark artifacts.
+            # Kept as an explicit invariant/metric: strict affinity (no
+            # connector `session_migrate_margin`) must leave this at zero. It
+            # makes an accidental reintroduction of spill visible in benchmark
+            # artifacts.
             "affinity_spill_total": 0,
             "affinity_parent_ignored_total": 0,
             "explicit_total": 0,
@@ -486,16 +491,20 @@ class CoreManager:
         # lockstep step time the request adds). Created only when
         # this manager actually routes between eligible DP ranks.
         self._prefix_router = self._build_prefix_router(config)
-        self._session_policy = session_policy(
-            config,
-            session_affinity=self._dp_session_affinity_enabled,
-            routable_engines=self._routable_engine_count,
-            load_reqs=lambda: self._rank_reqs,
-            label=label,
-        )
         sharing = KVConnectorFactory.pool_sharing(config)
         self._session_migrate_margin = (
             sharing.get("session_migrate_margin") if sharing else None
+        )
+        self._session_policy = with_move_credit(
+            session_policy(
+                config,
+                session_affinity=self._dp_session_affinity_enabled,
+                routable_engines=self._routable_engine_count,
+                load_reqs=lambda: self._rank_reqs,
+                label=label,
+            ),
+            config,
+            self._session_migrate_margin,
         )
         # The ledger holds each rank's reported prefill backlog and the charges
         # it does not cover yet (`EngineCoreRequestType.PREFILL_BACKLOG`).

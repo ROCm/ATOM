@@ -113,7 +113,8 @@ def ship_prompt_hash_chain(seq, hash_block_size: int, *, block_hashes=None) -> N
 def take_shipped_chains(seqs) -> list | None:
     """`seqs`' shipped chains, detached for the ADD frame that carries them
     beside the seqs (a pickled `Sequence` drops its chain); None if none has
-    one. The frontend keeps no copy."""
+    one. The seqs keep none; session affinity's `SessionPolicy` may still
+    hold a session's last chain (bounded by its `CHAIN_BUDGET`)."""
     chains = [getattr(seq, "prompt_hash_chain", None) for seq in seqs]
     if not any(chains):
         return None
