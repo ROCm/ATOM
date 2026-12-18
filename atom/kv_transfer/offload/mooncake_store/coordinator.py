@@ -29,7 +29,10 @@ Rules (coord_design.md section 6, with the review gates):
   refused for a lease is retried later. Hysteresis: all of that must have held
   without a break for ``delete_hold_s`` (``--delete-hold-s``, 120 s), and no
   delete within ``rewrite_quiet_s`` (``--rewrite-quiet-s``, 600 s) of a
-  rewrite a delete of the chunk cost.
+  rewrite a delete of the chunk cost. And only under Store pressure: no master
+  reports its occupancy here, so pressure is the Store's own evictions as the
+  coordinator sees them (a chunk known stored found gone), at least
+  ``--pressure-evictions`` (64) in ``--pressure-window-s`` (120 s).
 * **Write back before loss.** A member reports COLD when a held chunk enters
   its LRU tail; it pins the chunk's blocks then. COLD stays until that member
   evicts the chunk (or resyncs), so a chunk written back is not deleted again
@@ -61,7 +64,7 @@ import logging
 import queue
 import threading
 import time
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -92,6 +95,13 @@ _HISTORY_CAP = 1 << 18
 # its last delete cost (v18k: 110,857 deletes, 110,588 of them rewritten).
 _DELETE_HOLD_S = 120.0
 _REWRITE_QUIET_S = 600.0
+# Deletes only under Store pressure: no master reports its occupancy to us, so
+# the signal is the Store's own evictions as this coordinator sees them -- a
+# chunk it knew stored found gone (a rewrite grant, a delete probe). At least
+# _PRESSURE_EVICTIONS of them in the last _PRESSURE_WINDOW_S: under pressure.
+# 0 evictions: always (deletes as before).
+_PRESSURE_EVICTIONS = 64
+_PRESSURE_WINDOW_S = 120.0
 
 
 @dataclass
@@ -173,6 +183,8 @@ class CoordinatorCore:
         fence_s: float = _FENCE_S,
         delete_hold_s: float = _DELETE_HOLD_S,
         rewrite_quiet_s: float = _REWRITE_QUIET_S,
+        pressure_evictions: int = _PRESSURE_EVICTIONS,
+        pressure_window_s: float = _PRESSURE_WINDOW_S,
     ) -> None:
         self.members = {str(m): _Member() for m in members}
         if not self.members:
@@ -201,6 +213,11 @@ class CoordinatorCore:
         self.rewrite_quiet_s = float(rewrite_quiet_s)
         # Digests rewritten after a delete, and when (`_REWRITE_QUIET_S`).
         self._rewritten: OrderedDict[bytes, float] = OrderedDict()
+        self.pressure_evictions = int(pressure_evictions)
+        self.pressure_window_s = float(pressure_window_s)
+        # When the Store's evictions were seen, oldest first (within the window).
+        self._evictions_seen: deque[float] = deque()
+        self._pressured = False
         self.stats: Counter = Counter()
 
     # -- messages -------------------------------------------------------------
@@ -423,6 +440,7 @@ class CoordinatorCore:
             actions.append(("send", member, message))
         if self.layout is None:
             return actions  # no Store calls without the key layout
+        self.under_pressure(now)  # its onset weighs every chunk again
         to_probe_grant, to_probe_delete, to_verify = [], [], []
         dirty, self._dirty = self._dirty, set()
         for digest in list(self.chunks):
@@ -494,6 +512,9 @@ class CoordinatorCore:
             return "no"
         if not chunk.deletable_since:
             chunk.deletable_since = now
+        if not self.under_pressure(now):
+            # Weighed again when pressure starts (`under_pressure`).
+            return "no"
         if now < self.fence_until or now < chunk.remove_after:
             return "later"
         if now - chunk.deletable_since < self.delete_hold_s:
@@ -502,6 +523,28 @@ class CoordinatorCore:
         if rewritten is not None and now - rewritten < self.rewrite_quiet_s:
             return "later"
         return "yes"
+
+    def _store_evicted(self, digest: bytes, now: float) -> None:
+        self._was_stored.pop(digest, None)
+        self._evictions_seen.append(now)
+
+    def under_pressure(self, now: float) -> bool:
+        """Whether the Store is short of space: it evicted at least
+        `pressure_evictions` chunks we knew stored in the last
+        `pressure_window_s` (always, with 0). Turning on, every chunk is
+        weighed for a delete again."""
+        if self.pressure_evictions <= 0:
+            return True
+        seen = self._evictions_seen
+        while seen and seen[0] < now - self.pressure_window_s:
+            seen.popleft()
+        pressured = len(seen) >= self.pressure_evictions
+        if pressured != self._pressured:
+            self._pressured = pressured
+            self.stats["pressure_on" if pressured else "pressure_off"] += 1
+            if pressured:
+                self._dirty.update(self.chunks)
+        return pressured
 
     def set_deletes(self, enabled: bool) -> None:
         if enabled and not self.deletes_enabled:
@@ -564,11 +607,14 @@ class CoordinatorCore:
                     elif digest in self._was_stored:
                         # Found or put before, absent now: the Store evicted it.
                         self.stats["rewrites_after_store_eviction"] += 1
+                        self._store_evicted(digest, now)
             else:  # delete
                 if self._deletable(chunk, now, digest) != "yes":
                     self._dirty.add(digest)
                     continue
                 if found is False:
+                    if digest in self._was_stored:
+                        self._store_evicted(digest, now)
                     chunk.store = ABSENT
                     self._dirty.add(digest)
                 elif found:
@@ -882,6 +928,14 @@ def main(argv=None) -> None:
         help="no delete within this long of a rewrite a delete cost (0: off)",
     )
     parser.add_argument(
+        "--pressure-evictions",
+        type=int,
+        default=_PRESSURE_EVICTIONS,
+        help="delete only after the Store evicted this many chunks known "
+        "stored within --pressure-window-s (0: delete without pressure)",
+    )
+    parser.add_argument("--pressure-window-s", type=float, default=_PRESSURE_WINDOW_S)
+    parser.add_argument(
         "--control-file",
         default=None,
         help="switch file read while running (coord_deletes=0|1); default "
@@ -900,6 +954,8 @@ def main(argv=None) -> None:
         fence_s=args.fence_s,
         delete_hold_s=args.delete_hold_s,
         rewrite_quiet_s=args.rewrite_quiet_s,
+        pressure_evictions=args.pressure_evictions,
+        pressure_window_s=args.pressure_window_s,
     )
     core.set_deletes(switches.coord_deletes)
     CoordinatorServer(args.bind, core, store_factory=factory, switches=switches).run()

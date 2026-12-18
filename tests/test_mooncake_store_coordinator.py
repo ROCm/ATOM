@@ -67,7 +67,12 @@ class Hub:
         self.now = now
         self.store = store
         self.core = CoordinatorCore(
-            members, now=now, fence_s=0.0, delete_hold_s=0.0, rewrite_quiet_s=0.0
+            members,
+            now=now,
+            fence_s=0.0,
+            delete_hold_s=0.0,
+            rewrite_quiet_s=0.0,
+            pressure_evictions=0,
         )
         self.inbox: list = []
         self.outbox: dict = {m: [] for m in members}
@@ -1784,7 +1789,7 @@ def test_delete_hysteresis_cuts_delete_rewrite_cycles(held_s):
     digest = b"\x07" * 16
 
     def cycles(**kwargs):
-        driver = _CoreDriver(FakeStore(), **kwargs)
+        driver = _CoreDriver(FakeStore(), pressure_evictions=0, **kwargs)
         driver.store.present.add(digest)
         _churn(driver, digest, rounds=9, held_s=held_s, period_s=400.0)
         stats = driver.core.stats
@@ -1794,3 +1799,37 @@ def test_delete_hysteresis_cuts_delete_rewrite_cycles(held_s):
     after = cycles()
     assert before == (9, 9)
     assert after == ((0, 0) if held_s < coord_mod._DELETE_HOLD_S else (5, 5))
+
+
+def test_deletes_wait_for_store_pressure():
+    """Default on: a chunk both servers hold hot is not deleted while the
+    Store has room. Once the Store has evicted 64 chunks we knew stored
+    within 120 s (each found gone when a member reports it cold), it is,
+    after the 120 s hold; the pressure ends when the evictions stop."""
+    store = FakeStore()
+    driver = _CoreDriver(store)
+    hot = b"\x01" * 16
+    store.present.add(hot)
+    for member in ("p0", "p1"):
+        driver.ev(member, ("add", hot))
+    driver.run_until(600.0)
+    assert driver.core.stats["deletes"] == 0
+    assert hot in store.present  # room: kept
+    # The Store fills: 64 chunks p1 put are evicted, then p1 reports them cold.
+    others = [bytes([2, i]) * 8 for i in range(64)]
+    for digest in others:
+        driver.ev("p1", ("add", digest), ("cold", digest))
+    driver.run_until(610.0)  # granted, written, confirmed: known stored
+    assert driver.core.stats["writes_confirmed"] == 64
+    for digest in others:
+        driver.ev("p1", ("evict", digest))
+        driver.ev("p1", ("add", digest), ("cold", digest))
+    store.present.difference_update(others)
+    driver.run_until(620.0)
+    assert driver.core.stats["rewrites_after_store_eviction"] == 64
+    assert driver.core.under_pressure(driver.now)
+    driver.run_until(625.0)
+    assert driver.core.stats["deletes"] == 1 and hot not in store.present
+    driver.run_until(800.0)
+    assert not driver.core.under_pressure(driver.now)
+    assert driver.core.stats["pressure_on"] == 1
