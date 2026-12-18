@@ -682,6 +682,30 @@ def test_a_nonfinite_gradient_skips_the_update_and_holds_the_schedule() -> None:
     assert engine._nonfinite_updates_skipped == 2
 
 
+def test_the_finite_check_reads_the_buffers_a_chunk_at_a_time(monkeypatch) -> None:
+    # A whole-buffer torch.isfinite adds temporaries the size of the buffer
+    # right before the optimizer step; the check must hold one chunk's.
+    import atomrl.engine.training.megatron_base_engine as base
+
+    monkeypatch.setattr(base, "_FINITE_CHECK_CHUNK", 4)
+    masked, isfinite = [], torch.isfinite
+    monkeypatch.setattr(
+        base.torch, "isfinite", lambda t: masked.append(t.numel()) or isfinite(t)
+    )
+    grad = torch.zeros(10)
+    engine, _, _ = _stepping_engine(True, grad)
+    engine._ddp.expert_parallel_buffers = [SimpleNamespace(grad_data=torch.zeros(3))]
+    assert engine._grads_finite()
+    assert masked == [4, 4, 2, 3]
+    for i in (0, 9):  # a non-finite element in the first and in the last chunk
+        grad.zero_()
+        grad[i] = float("inf") if i else float("nan")
+        assert not engine._grads_finite()
+    grad.zero_()
+    engine._ddp.expert_parallel_buffers[0].grad_data[2] = float("nan")
+    assert not engine._grads_finite()
+
+
 def test_a_skipped_update_is_not_reported_as_a_failed_step(monkeypatch, caplog):
     monkeypatch.setitem(
         sys.modules,

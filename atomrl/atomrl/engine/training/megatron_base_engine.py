@@ -147,6 +147,12 @@ def _accum_sc(acc: dict[str, float], sc_stats: dict[str, float]) -> None:
 _ROW_STAT_NAMES = ("tmpe", "ent", "ris", "refkl", "unrep", "unreplp")
 _ON_POLICY_STATS = tuple(f"{n}_{p}" for n in _ROW_STAT_NAMES for p in ("sum", "tok"))
 
+# Gradient-buffer elements _grads_finite checks at a time. torch.isfinite's
+# temporaries grow with its input: over a whole 16 GiB FP32 buffer they took
+# 28 GiB on top of it right before the optimizer step (ROCm PyTorch 2.10); a
+# chunk of 2^26 elements takes 448 MiB, however large the buffers are.
+_FINITE_CHECK_CHUNK = 1 << 26
+
 
 def on_policy_metrics(sums: dict[str, float]) -> dict[str, float]:
     out = {}
@@ -1346,11 +1352,20 @@ class MegatronBaseEngine(BaseEngine):
 
     def _grads_finite(self) -> bool:
         """Whether every rank's gradients are finite: the DDP gradient buffers
-        after the reduce, before the optimizer copies them into its main grads."""
+        after the reduce, before the optimizer copies them into its main grads.
+
+        The buffers are checked ``_FINITE_CHECK_CHUNK`` elements at a time with
+        the flag kept on the device, so the check holds one chunk's temporaries
+        at most and syncs with the host once, after the all-reduce."""
         grads = self._grad_buffer_tensors()
-        bad = any(not bool(torch.isfinite(g).all()) for g in grads)
         dev = grads[0].device if grads else torch.device("cpu")
-        flag = torch.tensor(float(bad), device=dev)
+        bad = torch.zeros((), dtype=torch.bool, device=dev)
+        for g in grads:
+            flat = g.view(-1)
+            for start in range(0, flat.numel(), _FINITE_CHECK_CHUNK):
+                chunk = flat[start : start + _FINITE_CHECK_CHUNK]
+                bad |= ~torch.isfinite(chunk).all()
+        flag = bad.to(torch.float32)
         if dist.is_available() and dist.is_initialized():
             dist.all_reduce(flag, op=dist.ReduceOp.MAX)
         return not bool(flag)
