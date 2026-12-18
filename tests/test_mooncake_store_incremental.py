@@ -260,6 +260,10 @@ def test_full_mode_adds_no_thread_state_tail_scan_or_removal(monkeypatch):
             {"ATOM_STORE_MODE": "incremental", "ATOM_STORE_INCREMENTAL_TAIL_PCT": "51"},
             "ATOM_STORE_INCREMENTAL_TAIL_PCT needs 1-50",
         ),
+        (
+            {"ATOM_STORE_MODE": "incremental", "ATOM_STORE_INCR_PIN_PCT": "60"},
+            "ATOM_STORE_INCR_PIN_PCT needs 1-50",
+        ),
     ],
 )
 def test_bad_settings_are_refused_at_init(monkeypatch, env, match):
@@ -1533,3 +1537,9 @@ def test_keepalive_covers_every_waiter_that_fits_its_chunk_bound(
     assert p0.incremental_stats["keepalive_skipped_far"] == 50
     assert p0.incremental_stats["keepalive_unprotected_chunks"] == 250
     assert p0._incr_protected == (10, 250)
+
+
+def test_the_pin_cap_follows_its_setting(incremental_env, monkeypatch):
+    monkeypatch.setenv("ATOM_STORE_INCR_PIN_PCT", "20")
+    scheduler, manager, _ = _scheduler(blocks=100)
+    assert scheduler._incr_pin_cap() == math.ceil(manager.kv.num_usable_blocks * 0.2)

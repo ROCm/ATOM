@@ -1901,6 +1901,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STORE_INCR_DIAG": lambda: _flag_env("ATOM_STORE_INCR_DIAG", "0"),
     # ATOM_STORE_MODE=incremental: chunks the lease keepalive holds leased at
     # once (loads in flight, then waiters by arrival while they fit).
+    # ATOM_STORE_MODE=incremental: percent (1-50) of the KV pool the
+    # write-backs may pin at once.
+    "ATOM_STORE_INCR_PIN_PCT": lambda: _finite_float_env(
+        "ATOM_STORE_INCR_PIN_PCT", 5.0, allow_zero=False
+    ),
     "ATOM_STORE_INCR_KEEPALIVE_CHUNKS": lambda: _nonnegative_int_env(
         "ATOM_STORE_INCR_KEEPALIVE_CHUNKS", 16384
     ),

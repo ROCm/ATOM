@@ -110,6 +110,7 @@ DELETING = "deleting"
 _STATE_CAP = 1 << 18
 # Blocks the pre-writes' late saves may pin at once, as a fraction of the KV
 # pool (at least one chunk): each pins its range until the workers pack it.
+# ATOM_STORE_INCR_PIN_PCT sets it; this is its default.
 _PIN_FRACTION = 0.05
 # Seconds between two scans of the deferred records against the LRU tail.
 _CHECK_INTERVAL_S = 0.5
@@ -192,6 +193,10 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
                 f"ATOM_STORE_INCREMENTAL_TAIL_PCT needs 1-50, got {tail_pct:g}"
             )
         self._incr_tail = tail_pct / 100.0
+        pin_pct = float(envs.ATOM_STORE_INCR_PIN_PCT)
+        if not 1.0 <= pin_pct <= 50.0:
+            raise ValueError(f"ATOM_STORE_INCR_PIN_PCT needs 1-50, got {pin_pct:g}")
+        self._incr_pin_fraction = pin_pct / 100.0
         # ATOM_STORE_INCREMENTAL_REMOVALS=0: nothing is removed from the Store;
         # everything else stays incremental.
         self._incr_removals = bool(envs.ATOM_STORE_INCREMENTAL_REMOVALS)
@@ -899,7 +904,10 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         kv = self._block_manager.kv
         return max(
             int(self.chunk_size) // int(self.virtual_block_size),
-            math.ceil(int(kv.num_usable_blocks) * _PIN_FRACTION),
+            math.ceil(
+                int(kv.num_usable_blocks)
+                * getattr(self, "_incr_pin_fraction", _PIN_FRACTION)
+            ),
         )
 
     def _late_save_source(self, seq, saved, aligned):
