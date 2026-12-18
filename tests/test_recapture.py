@@ -1956,7 +1956,9 @@ def test_post_drop_broken_agreement_and_dwdp_refusal_and_preflight_poisoned_h2d(
     # even on an enforce_eager runner (must not bypass via all-eager shortcut).
     for poisoned_state in ("failed", "active"):
         for eager in (False, True):
-            runner_h2d = _runner(model_runner, monkeypatch, enforce_eager=eager)
+            runner_h2d = _runner(
+                model_runner, monkeypatch, enforce_eager=eager, world=_World()
+            )
             runner_h2d.h2d_owner = SimpleNamespace(_state=poisoned_state)
             runner_h2d._recapture.check_can_recapture = types.MethodType(
                 recapture_mod.RunnerRecapture.check_can_recapture, runner_h2d._recapture
