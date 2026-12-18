@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """Reading checkpoint tensors off disk.
 
-Split out of `loader.py`, which imports AITER at module level: the unit test
-gate has no AITER build, and the shard-skipping logic here is worth covering
+Split out of `loader.py`, which imports AITER at module level: the CPU unit
+suite has no AITER build, and the shard-skipping logic here is worth covering
 against real files.
 """
 

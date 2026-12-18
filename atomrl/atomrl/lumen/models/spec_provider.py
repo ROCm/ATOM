@@ -8,11 +8,23 @@ Every ``BackendSpecProvider`` method returns a Lumen module class.
 Plug this into ``get_gpt_layer_with_transformer_engine_spec`` or compose
 your own ``ModuleSpec`` tree to get Lumen-accelerated attention, norms,
 and (optionally FP8) linear layers.
+
+``grouped_mlp_modules`` follows whichever protocol the installed Megatron-Core
+speaks: Core r0.17+ (which has ``GroupedMLPSubmodules``) takes an
+``ExpertsBuilder`` (a ``functools.partial``) and rejects a tuple, while older
+releases unpack a ``(cls, submodules)`` tuple.
 """
+
+from functools import partial
 
 from megatron.core.models.backends import BackendSpecProvider
 from megatron.core.transformer.mlp import MLPSubmodules
 from megatron.core.transformer.moe.experts import SequentialMLP
+
+try:
+    from megatron.core.transformer.moe.experts import GroupedMLPSubmodules
+except ImportError:
+    GroupedMLPSubmodules = None
 
 from atomrl.lumen.modules.attention_megatron import LumenDotProductAttention
 from atomrl.lumen.modules.grouped_linear import (
@@ -65,7 +77,7 @@ class LumenSpecProvider(BackendSpecProvider):
     def column_parallel_layer_norm_linear(self):
         return LumenLayerNormLinear
 
-    def layer_norm(self, rms_norm=False, for_qk=False):
+    def layer_norm(self, rms_norm=False, for_qk=False, has_residual=False, **kwargs):
         return _LumenNorm
 
     def core_attention(self):
@@ -73,8 +85,42 @@ class LumenSpecProvider(BackendSpecProvider):
 
     def grouped_mlp_modules(
         self,
-        moe_use_grouped_gemm=False,
-        moe_use_legacy_grouped_gemm=False,
+        moe_use_grouped_gemm: bool = False,
+        moe_use_legacy_grouped_gemm: bool = False,
+        **kwargs,
+    ):
+        """Return the expert module in the installed Megatron-Core's protocol."""
+        if GroupedMLPSubmodules is None:
+            return self._grouped_mlp_modules_tuple(
+                moe_use_grouped_gemm, moe_use_legacy_grouped_gemm
+            )
+        act = self.activation_func()
+        if moe_use_grouped_gemm:
+            try:
+                from megatron.core.transformer.moe.experts import TEGroupedMLP
+
+                return partial(
+                    TEGroupedMLP,
+                    submodules=GroupedMLPSubmodules(
+                        linear_fc1=LumenColumnParallelGroupedLinear,
+                        linear_fc2=LumenRowParallelGroupedLinear,
+                        activation_func=act,
+                    ),
+                )
+            except ImportError:
+                pass
+
+        return partial(
+            SequentialMLP,
+            submodules=MLPSubmodules(
+                linear_fc1=LumenColumnParallelLinear,
+                linear_fc2=LumenRowParallelLinear,
+                activation_func=act,
+            ),
+        )
+
+    def _grouped_mlp_modules_tuple(
+        self, moe_use_grouped_gemm: bool, moe_use_legacy_grouped_gemm: bool
     ) -> tuple[type, MLPSubmodules | None]:
         try:
             from megatron.core.transformer.moe.experts import TEGroupedMLP

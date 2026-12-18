@@ -6,9 +6,29 @@ ATOM is a lightweight LLM inference engine built on AITER GPU kernels for the AM
 
 ```bash
 pip install -e .                          # editable install
-python -m pytest tests/                   # all tests (no GPU needed — mocks AITER and torch.cuda)
+bash .github/scripts/run_unit_tests.sh     # CPU suite: tests/ outside tests/gpu, tests/compile_only, tests/plugin and test_openai_server.py (no GPU, no AITER)
+bash .github/scripts/run_compile_only_unit_tests.sh  # compile-only suite: tests/compile_only, no GPU visible (needs the AITER stack)
+bash .github/scripts/run_gpu_unit_tests.sh # GPU suite: tests/gpu, one GPU per worker (needs GPUs and the AITER stack)
+bash .github/scripts/run_gpu_unit_tests.sh multi_gpu  # the multi_gpu(n) tests; not run by CI for now
 black . && ruff check .                   # format + lint (CI enforced)
 ```
+
+A unit test lives in exactly one suite: one that needs a GPU goes under
+`tests/gpu/`; one that needs the GPU stack (AITER, Triton, FlyDSL, MoRI) but
+no GPU -- a kernel built and checked, none launched -- under
+`tests/compile_only/`; both mirror `tests/`, and everything else stays in
+`tests/`. Outside all three: `tests/plugin/` (the SGLang / vLLM / RTP-LLM
+plugin tests) and `tests/entrypoints/test_openai_server.py` (a live server),
+which no CI job runs (`run_unit_tests.sh` says why). On the hosts each suite
+is for -- the CPU suite on one without the GPU stack, the compile-only suite
+with the stack and no GPU visible, the GPU suite with a GPU and the stack --
+none skips a test for a missing GPU or GPU stack: a GPU test in the CPU suite
+fails there, `tests/compile_only/conftest.py` fails its suite where the stack
+is missing or a GPU is visible, and `tests/gpu/conftest.py` fails the GPU
+suite on a host without a GPU or the stack. (A CPU-suite test run on a host
+with AITER is in none of these: there `aiter_stub.atom_without_aiter` skips
+rather than mix the real AITER with its stand-ins.) A test that needs several
+GPUs in one process is marked `multi_gpu(n)`.
 
 ## Running
 
@@ -50,7 +70,9 @@ Key entry points:
   runs after it, eagerly, on the forward's stream (`ModelRunner.run_lm_head` ->
   `LmHeadOutput`, handed to `postprocess`): a verify head's token ids where they
   stand for the step, else `ModelRunner.compute_logits` (a lossless drafter's
-  sampled step and a masked rollout vocabulary take the logits). The verify head
+  sampled step, `RejectionSampler.verifies_by_ratio`, the one answer
+  `RejectionSampler.verify` dispatches on, and a masked rollout vocabulary
+  take the logits). The verify head
   (`atom/model_ops/verify_head.py` `VerifyHead`, bound by
   `ModelRunner._bind_verify_head`: the model's own `verify_head`, else for a
   drafted model whose `ParallelLMHead.logits_are_head` the shared mono LM head
@@ -58,11 +80,11 @@ Key entry points:
   `sample_token_ids(hidden)` a verify's output ids and
   spec status (`verify_ids.VerifyOutput`), `samples_step(batch, spec, rows)`
   whether they stand for the step of `rows` forward rows (`samples`,
-  `draws_top_p(rows)`: the rows it draws), `ids_agree` whether every TP rank's
+  `samples_top_p(rows)`: the rows it samples), `ids_agree` whether every TP rank's
   are alike. The verify from a head's ids, exact match
   or forced acceptance: `atom/model_ops/verify_ids.py` (`IdVerifiers`); a
   vocab-sharded head's picks (`ShardedPicks`, ATOM's and the V4.1 mono LM
-  head's): a temperature row's id a Gumbel-max draw (`verify_ids.HeadDraw`; the
+  head's): a temperature row's id a Gumbel-max sample (`verify_ids.HeadTemperatureSampling`; the
   mono head's by `atom/mono/device/race.py`), within its top-p in the mono head
   (`atom/mono/lm_head/top_p.py`: the set within each rank's K largest,
   `top_p_candidates`, sorted by the wave bitonic networks of
@@ -114,7 +136,11 @@ Key entry points:
   the model plan's `kernels(step)` -> the build keys, each built, compiled and
   gated on every rank on the step's first `prepare`, then a read-only
   `StepLaunchers` the forward looks each key up in; `kernels(step)` raising
-  anything but `MonoUnsupported` raises on every rank), the routing wrapper's
+  anything but `MonoUnsupported` raises on every rank; a step taken instead
+  from an `aot_preload.AotPreloader` where one holds its keys: built from the
+  model's install by CPU child processes into aiter's FlyDSL AOT cache and
+  gated there, the model supplying its `AotKernels` -- cache name, sources,
+  entry key, builder, ABI, as V4.1's `indexer_aot`), the routing wrapper's
   lazy runner (`route`), debug wait reports, kernel argument tables, compile-only
   builds and their traced hand-offs (`compile.trace` / `compile.check_traced`),
   the refusals every model shares (`deployment`), a built kernel's code
@@ -122,9 +148,16 @@ Key entry points:
   FlyDSL: the ELF objects of a launcher's last compile, read for their
   metadata -- names, resources, scratch -- and the gate's verdict on them;
   `COMPILED_CODE`, the `CompiledCode` every runner hands its `StepKernels`;
+  a launch's residency, `compute_units` / `launcher_ctas_per_cu` (HIP's
+  occupancy of the compiled launch, `compiled_ctas_per_cu`: the device's own
+  allocation rules, no model of them; needs the GPU);
   `compile` and `build_gate` read ELF bytes alone and import without FlyDSL;
   no disassembly in `atom/mono/`, the hi programs keep their own,
-  `deepseek_v41/mono/hi/runtime/kernel.py`), and the mono build gate every
+  `deepseek_v41/mono/hi/runtime/kernel.py`), a sequence of FlyDSL launches
+  recorded once and fired with a later step's arguments, each declared a
+  `StepArg` where it is passed (`launch_replay`; the lossless sampling
+  kernels' launches -- `atom/model_ops` reads `atom/mono/{device,plan,runtime}`
+  as any FlyDSL kernel does), and the mono build gate every
   step's build passes before it runs (`build_gate.elf_refusal`, on the
   metadata of that one compile's code objects: no scratch, a private segment
   counting only with VGPRs spilled, `compile.scratch_bytes`; the fixed
@@ -150,17 +183,23 @@ Key entry points:
   steps in flight, a row's MFMAs one burst, the scorer's rows / key format /
   page table / combine / logit sink its `WalkModel` (`key_walk`; V4.1's FP4
   scorer), the lane / wave max reductions every model shares (`lane_max`),
+  packed 16-bit pair arithmetic on an i32 word, `v_pk_*` (`halves`; the ratio
+  verify's scan),
   a kernel's code read into L2 at entry (`code_warm`), raw LDS / global
-  pointer loads and stores beside `ops`' buffer loads (`pointers`), a stage's
+  pointer loads and stores beside `ops`' buffer loads (`pointers`), a launch's
+  work queues and its units' claims, a wait running a unit no CTA holds
+  instead of spinning on it (`queue`: `take`, `claim_unit`, `first_unheld`;
+  the lossless sampling kernels'), a stage's
   kernel arguments read at its start off the kernarg segment, by the stage's own
   table, none held from the kernel's entry for it (`kernargs`: `arg_fields`,
-  `stage_args`; the offsets `runtime.abi.kernarg_fields`; V4.1's layer kernel's
+  `stage_args`, `read_stage_args`; the offsets `runtime.abi.kernarg_fields`; V4.1's layer kernel's
   `*_ARGS` tables) and wave / math primitives), a model's
   kernels in `atom/models/<model>/mono/kernels/` and every build key a
   deployment runs in its `build_plan.py` (MiniMax-M3, `M3Plan`; DeepSeek-V4.1 and
   Kimi-K3, both wrapped after load through
   `models.registry.mono_decode_installers`; V4.1's per-step cell decisions live in
-  `deepseek_v41/mono/{index,attention,moe}_plan.py`, each called by both the
+  `atom/mono/dsa_indexer/plan.py` (the indexer's, shared with the standalone
+  indexer) and `deepseek_v41/mono/{attention,moe}_plan.py`, each called by both the
   kernel and its CPU I3 test; its dual-copy regions in `numa_plan.py`; every
   build key a runner deploys in `build_plan.py` (`StepPlan`, made from the
   loaded model or from the HF config, so a harness builds the runner's keys;
@@ -196,8 +235,8 @@ Key entry points:
   shared mono LM head over V4.1's norm and head). The shared mono LM head
   (`atom/mono/lm_head/`): a vocab-parallel bf16 head's picks in one launch
   (`kernel`: an optional final RMSNorm, the shard's dot (`dot`), each row's
-  greedy id or temperature draw over every TP rank (`argmax`), a top-p row's
-  draw within its top-p (`top_p`: `top_p_candidates`, else `top_p_scan`)), its hand-offs
+  greedy id or temperature sample over every TP rank (`argmax`), a top-p row's
+  sample within its top-p (`top_p`: `top_p_candidates`, else `top_p_scan`)), its hand-offs
   tagged with the verify launch count so nothing zeroes its own peer buffer
   between launches; `head` binds it as V4.1's head and, for any drafted model
   whose head is a `ParallelLMHead` (`ModelRunner._bind_verify_head`,
@@ -222,7 +261,13 @@ Key entry points:
   through the selected KV slots; any model with the V3.2-style `Indexer`, keyed and
   named by the layer's `IndexerShape`, `plan.unsupported` the shapes it is not
   written for); the bf16 GEMV it shares with K1 / K2 is
-  `atom/mono/device/gemv.py`. GLM-5.2's single `kernels/kernel.py` covers the
+  `atom/mono/device/gemv.py`. The same package holds DeepSeek-V4.1's indexer
+  (q projection, FP4 MFMA scoring, Top-512; a long request's keys split over the
+  TP ranks): one standalone launch a selecting layer on the decode steps its
+  whole-layer kernels do not take (`ATOM_DSV41_MONO_INDEXER`, on by default for
+  the FP4 MFMA index cache: TP2/4/8 up to 384 rows, DP attention 2/4/8 up to 192
+  a rank; host side `deepseek_v41/mono/indexer*.py`), and the plan and query
+  pieces V4.1's whole-layer kernels score with. GLM-5.2's single `kernels/kernel.py` covers the
   whole layer, `kernels/op.py` is its host wrapper, and `kernels/geometry.py` /
   `kernels/geometry_config.py` hold its launch geometry and its own `LayerConfig`.
   What is NOT GLM-5.2's sits in `atom/mono/`: the storage vocabulary and host-side
@@ -248,7 +293,7 @@ Key entry points:
   atom.models.<model>.mono.contract`; GLM-5.2's `contract.py` is the
   per-step input check only, and Kimi-K3 ships neither it nor a `check.py`
   yet). DeepSeek-V4.1 also has the high-interactivity monokernels
-  (`ATOM_DSV41_MONO_HI`, on by default where `deepseek_v41/mono/hi_gate.py`
+  (on only with `ATOM_DSV41_MONO_HI=1`, where `deepseek_v41/mono/hi_gate.py`
   says they serve: MI355X, TP2, TP4 or TP8, DSpark; at TP8 the shared expert's K
   is padded in place, 288 -> 320, until ROCm/aiter#7967): one persistent FlyDSL launch a layer
   (the runtime in `deepseek_v41/mono/hi/`), the host hook in `hi_runner.py` /
@@ -276,6 +321,7 @@ Key entry points:
 - **On any server/GPU error, run `/debug-guide` first** — do not blindly retry
 - **Fix-then-sweep**: after fixing a bug, immediately grep for the same pattern across the codebase and fix all occurrences in one pass
 - **Name-matches-function**: variable, function, and file names must accurately describe what they do. When behavior changes, rename immediately — stale names mislead future readers
+- **Names follow the repo's vocabulary**: dimensions, parameters, attributes, constants and kernel symbol / build-key fields use the full nouns the repo already uses — `num_tokens`, `vocab_size`, `head_dim`, `batch_size`, `hidden_size`, `tp_size` / `tp_rank`, `shard_size`, `num_embeddings_per_partition`, `num_tokens_per_req`, `wave_size`; a count is `num_<things>`, a per-unit count `<things>_per_<unit>`, a bool `has_<thing>` / `is_<state>`. No single-letter or coined names for anything passed between functions or stored (`rows` / `S` / `W` / `B`, `shard_width`, `k_rows`, `cus`, `g1`, `mb`); shape comments read `(num_tokens, vocab_size)`, not `[rows, S, W]`. A new name needs a precedent in the repo (`grep` it); one with none is the maintainers' call. Short names are fine only for loop indices and register-level hardware terms inside a kernel (`lane`, `wave`, `tile`). Renaming a kernel symbol field must leave the ISA unchanged (compare the `.text` hashes)
 
 ## Key Development Patterns
 

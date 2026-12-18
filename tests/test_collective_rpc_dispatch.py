@@ -95,6 +95,9 @@ class _Engine:
     def prepare_kv_change(self, *, weights, deadline):
         pass
 
+    def hold_group_command(self, cmd, args):
+        return False
+
 
 def _handler(**kw):
     mgr = _RunnerMgr(**kw)

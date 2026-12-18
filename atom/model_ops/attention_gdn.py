@@ -5,6 +5,7 @@ import torch
 import triton
 import triton.language as tl
 from aiter.dist.parallel_state import get_tp_group
+from aiter.ops.triton.utils.fast_launch import fast_launch
 from einops import rearrange
 from torch import nn
 
@@ -15,6 +16,7 @@ from atom.model_ops.fla_ops import (
 )
 from atom.model_ops.fla_ops.replayssm import replayssm_gated_delta_rule
 from atom.model_ops.mamba_ops.causal_conv1d import (
+    _gdn_gate,
     causal_conv1d_fn,
     causal_conv1d_update,
 )
@@ -48,20 +50,21 @@ def fused_gdn_gating_kernel(
     blk_a = tl.load(a + i_b * stride_a_batch + head_off, mask=mask)
     blk_b = tl.load(b + i_b * stride_b_batch + head_off, mask=mask)
     blk_bias = tl.load(dt_bias + head_off, mask=mask)
-    # If the model is loaded in fp16, without the .float() here, A might be -inf
-    x = blk_a.to(tl.float32) + blk_bias.to(tl.float32)
-    softplus_x = tl.where(
-        beta * x <= threshold, (1 / beta) * tl.log(1 + tl.exp(beta * x)), x
+    _gdn_gate(
+        g,
+        beta_output,
+        out_off,
+        mask,
+        blk_a,
+        blk_b,
+        blk_A_log,
+        blk_bias,
+        beta,
+        threshold,
     )
-    blk_g = -tl.exp(blk_A_log.to(tl.float32)) * softplus_x
-    tl.store(g + out_off, blk_g.to(g.dtype.element_ty), mask=mask)
-    # compute beta_output = sigmoid(b)
-    blk_beta_output = tl.sigmoid(blk_b.to(tl.float32))
-    tl.store(
-        beta_output + out_off,
-        blk_beta_output.to(beta_output.dtype.element_ty),
-        mask=mask,
-    )
+
+
+_fused_gdn_gating = fast_launch(fused_gdn_gating_kernel, by_specialization=True)
 
 
 def fused_gdn_gating(
@@ -83,7 +86,7 @@ def fused_gdn_gating(
     grid = (batch, seq_len, triton.cdiv(num_heads, 8))
     g = torch.empty(1, batch, num_heads, dtype=torch.float32, device=a.device)
     beta_output = torch.empty(1, batch, num_heads, dtype=b.dtype, device=b.device)
-    fused_gdn_gating_kernel[grid](
+    _fused_gdn_gating[grid](
         g,
         beta_output,
         A_log,

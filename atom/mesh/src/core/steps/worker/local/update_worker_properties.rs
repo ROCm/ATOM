@@ -114,10 +114,12 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                 // For DP-aware workers, extract DP info and rebuild
                 let dp_rank = worker.dp_rank().unwrap_or(0);
                 let dp_size = worker.dp_size().unwrap_or(1);
+                let first_rank = dp_rank - worker.dp_local_rank().unwrap_or(dp_rank);
                 let base_url = worker.base_url().to_string();
 
                 let mut builder =
                     crate::core::DPAwareWorkerBuilder::new(base_url, dp_rank, dp_size)
+                        .first_rank(first_rank)
                         .worker_type(worker.worker_type().clone())
                         .connection_mode(worker.connection_mode().clone())
                         .runtime_type(worker.metadata().runtime_type.clone())
