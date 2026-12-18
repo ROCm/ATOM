@@ -515,9 +515,11 @@ fn open_error(
     }
 }
 
-/// Distinguishes how a proto `Error` response on this stream is labelled:
-/// single-mode worker errors flatten to `Transport`; the PD merger needs
-/// `Prefill` / `DecodeError` so the spec's typed-error contract holds.
+/// Labels a call's failure by whose it is: a server's status where the call does not
+/// open or, for one worker, ends before its first answer (`call_error`), and a proto
+/// `Error` on its stream (`classify_proto_error`). One worker's is `Transport`, or
+/// `Http` where its `Error` names a client error; the PD merger needs `Prefill` /
+/// `DecodeError` so the spec's typed-error contract holds.
 #[derive(Copy, Clone)]
 pub(crate) enum ProtoErrorRole {
     Worker,

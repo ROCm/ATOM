@@ -5,13 +5,18 @@ use std::fmt;
 #[derive(Debug)]
 pub enum EngineError {
     Transport(tonic::Status),
-    /// Prefill stream yielded a proto `Error` (PD mode, `WaitingPrefill`).
+    /// A vLLM or SGLang pair's prefill failed: its call did not open for the worker's
+    /// reason, or its stream yielded a proto `Error` (PD mode, `WaitingPrefill`).
     Prefill(String),
-    /// Decode stream yielded a proto `Error` while we were already streaming.
+    /// A vLLM or SGLang pair's decode failed: its call did not open for the worker's
+    /// reason, or its stream yielded a proto `Error` while we were already streaming.
+    /// Also a request the token bridge's engine gave up on.
     DecodeError(String),
     /// Prefill stream closed without `Complete` or `Error`.
     PrefillEarlyClose,
-    /// Decode stream closed without `Complete` or `Error`.
+    /// The stream a request's tokens come on closed without `Complete` or `Error`: a
+    /// pair's decode stream, an ATOM worker's or the token bridge's. Also one vLLM or
+    /// SGLang worker's call that ended with no answer at all.
     DecodeIncomplete,
     ConnectionAcquireFailed(String),
     RequestBuildFailed(String),
