@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -48,6 +49,16 @@ class SessionPolicy(LoadPolicy):
     more requests than the mean while that one runs at least as many fewer.
     Under DP-attention every rank waits for the busiest one's step, and the
     move costs only the copy of its history from the old rank's pool.
+
+    With `rank_load` -- given on a P/D decode consumer, where a moved turn costs
+    only the producer's push of its prompt -- a session moves to the rank with
+    the least decode load when its owner's exceeds that by more than
+    `move_margin` request-equivalents, at most once per `move_cooldown` seconds
+    a session. `rank_load` is in-flight requests plus their context in request
+    units (`CoreManager._rank_decode_loads`, --dp-decode-ctx-tokens-per-request).
+    To fit that ratio for a deployment: regress each decode step's time on the
+    busiest rank's in-flight requests and context tokens; tokens per request =
+    the request coefficient over the token coefficient.
     """
 
     stateful = True
@@ -62,6 +73,10 @@ class SessionPolicy(LoadPolicy):
         parent_ignored: Callable[[], None],
         rank_reqs: Callable[[], list[int]] | None = None,
         margin: float = 0.1,
+        rank_load: Callable[[], list[float]] | None = None,
+        move_margin: float = 1.0,
+        move_cooldown: float = 60.0,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         super().__init__(lightest)
         self.select_session = select_session
@@ -71,6 +86,11 @@ class SessionPolicy(LoadPolicy):
         self.parent_ignored = parent_ignored
         self.rank_reqs = rank_reqs
         self.margin = margin
+        self.rank_load = rank_load
+        self.move_margin = move_margin
+        self.move_cooldown = move_cooldown
+        self.clock = clock
+        self.moved_at: dict = {}  # session -> time of its last decode-load move
 
     def _relieve(self, owner: int) -> int | None:
         """The rank a session on crowded `owner` moves to, or None."""
@@ -82,6 +102,18 @@ class SessionPolicy(LoadPolicy):
         target = min(range(len(reqs)), key=lambda r: (reqs[r], r))
         if reqs[target] > mean - slack:
             return None
+        return target
+
+    def _move(self, owner: int, session: str) -> int | None:
+        """The rank a session on `owner` moves to by decode load, or None."""
+        loads = self.rank_load()[: self.rank_count]
+        target = min(range(len(loads)), key=lambda r: (loads[r], r))
+        if target == owner or loads[owner] - loads[target] <= self.move_margin:
+            return None
+        now = self.clock()
+        if now - self.moved_at.get(session, float("-inf")) < self.move_cooldown:
+            return None
+        self.moved_at[session] = now
         return target
 
     def select(self, seq: Any, explicit_rank: int | None) -> Route:
@@ -101,7 +133,12 @@ class SessionPolicy(LoadPolicy):
                 self.parent_ignored()
         else:
             decision = "affinity_owner_hit_total"
-            target = None if self.rank_reqs is None else self._relieve(owner)
+            if self.rank_reqs is not None:
+                target = self._relieve(owner)
+            elif self.rank_load is not None:
+                target = self._move(owner, session)
+            else:
+                target = None
             if target is not None:
                 owner = target
                 decision = "affinity_spill_total"
@@ -117,6 +154,7 @@ class SessionPolicy(LoadPolicy):
     def reset(self) -> None:
         self.owners.clear()
         self.prompts.clear()
+        self.moved_at.clear()
 
 
 class PrefixPolicy(LoadPolicy):
