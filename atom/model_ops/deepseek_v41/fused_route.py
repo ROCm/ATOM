@@ -359,9 +359,11 @@ class FusedRoute:
 # when it is launched. A launch captured into a CUDA graph takes the one launch
 # up to PLACED_MAX_ROWS whatever that state: graphs are captured at engine
 # start, while EPLB still learns (V4.1 captures FULL graphs, every decode
-# bucket), and replayed for the server's life, nearly all of it frozen, where
-# the one launch is the cheaper (1024 rows: 3.22 against 7.04); while learning
-# such a graph pays at most ~0.5 us a layer (1024 rows: 7.53 against 7.04).
+# bucket), and replayed for the server's life. Once EPLB freezes (its policy
+# stops, or ATOM_EPLB_MAX_REBALANCES > 0 is reached) the one launch is the
+# cheaper (1024 rows: 3.22 against 7.04). While EPLB learns, which with the
+# default ATOM_EPLB_MAX_REBALANCES=0 can be the server's whole life, such a
+# graph pays at most ~0.5 us a layer (1024 rows: 7.53 against 7.04).
 # Both paths read the record flag on device and write the same ids, weights
 # and counts, so the caps move only time.
 PLACED_MAX_ROWS = 1024
