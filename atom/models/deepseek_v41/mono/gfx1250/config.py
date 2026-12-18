@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The one deployment the single-launch step is written for, and why a deployment cannot run it.
 
 TP4, DSpark with a block of 5 (a verify of 6 rows a request), BF16 KV cache, FP8 index cache, up to 8 requests (48
@@ -10,6 +11,7 @@ import os
 
 from atom.models.deepseek_v41.mono.gfx1250 import device_query as _query
 from atom.models.deepseek_v41.mono.gfx1250.kernels import dims as _dims
+from atom.mono.runtime.build_gate import elf_refusal
 from atom.mono.runtime.deployment import common_refusals, first_refusal
 
 TP = 4
@@ -19,6 +21,12 @@ ROWS_PER_REQ = SPEC_TOKENS + 1  # a request's verify rows: the anchor and its 5 
 MAX_REQUESTS = 8
 MAX_ROWS = MAX_REQUESTS * ROWS_PER_REQ
 NL, NDR = 40, 3  # target layers, draft stages
+# the step builds (part, rows) whose WMMA scale operands take the identity DPP copy (step.build's scale_copy): the ones
+# that spill without it
+SCALE_COPY_BUILDS = frozenset(
+    [("target", rows) for rows in range(18, MAX_ROWS + 1, 6)]
+    + [("draft", rows) for rows in (42, 48)]
+)
 
 
 def device_refusal() -> str | None:
@@ -42,13 +50,18 @@ def device_refusal() -> str | None:
 def admission_refusal(
     binaries, props, blocks_per_cu=_query.blocks_per_cu
 ) -> str | None:
-    """Why the device cannot run the step's built code objects, or None. The step is ``CTAS`` persistent CTAs that wait
-    for each other (``device.handoff``, a device-wide counter): a device that cannot keep all of them resident makes
-    every handoff run out its poll (``POLL_TICKS``) and the results are wrong, so such a device takes the production
-    path instead. ``binaries``: ``(elf, symbol, grid, threads, dyn_smem, cluster)`` for each kernel; ``props`` the
-    device's. Asked of the code object and the runtime: the code object's ISA against the device's, its wave width
-    against the device's, and the CTAs of the loaded kernel the device keeps resident (HIP occupancy a CU, whole
-    clusters of CUs)."""
+    """Why the step's built code objects may not run on the device, or None. First the mono build gate every mono build
+    passes (``build_gate.elf_refusal``: a code object that addresses scratch -- spilled VGPRs -- is refused, the rule
+    the gfx950 kernels are held to). Then the device: the step is ``CTAS`` persistent CTAs that wait for each other
+    (``device.handoff``, a device-wide counter): a device that cannot keep all of them resident makes every handoff run
+    out its poll (``POLL_TICKS``) and the results are wrong, so such a device takes the production path instead.
+    ``binaries``: ``(elf, symbol, grid, threads, dyn_smem, cluster)`` for each kernel; ``props`` the device's. Asked of
+    the code object and the runtime: the code object's ISA against the device's, its wave width against the device's,
+    and the CTAs of the loaded kernel the device keeps resident (HIP occupancy a CU, whole clusters of CUs).
+    """
+    gate = elf_refusal([b[0] for b in binaries])
+    if gate:
+        return f"mono build gate: {gate}"
     device_isa = str(props.gcnArchName).split(":")[0]
     for elf, symbol, grid, threads, dyn_smem, cluster in binaries:
         isa, wave = _query.code_object_target(elf)

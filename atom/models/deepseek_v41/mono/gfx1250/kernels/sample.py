@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # ruff: noqa
 # fmt: off
 """Top-p sampling with the recipe's T > 0 verification (ATOM dspark_prob_sample: PROB_DRAFT + BLOCK_VERIFY) fused in.
@@ -11,7 +12,7 @@ sp [48][8] (16 + 16 B a row): invT f32, topp f32, seed i32, greedy i32 | invTd f
 drafts kept by the kernel's prob drafter last step), qsrc i32 (its row in that step's qlog), seed_acc i32.
 qlog [8][5][VR] f32: this rank's pre-temperature draft logits of the previous step (markov_prob writes them).
 dids [8][5] i32 drafts being verified. prow [48][8] (32 B a row) scratch. Outputs: outtok [8][6],
-verdict [3][8], anc [8] (written by CTA 0 after the last handoff).
+verify_outcome [3][8], anc [8] (written by CTA 0 after the last handoff).
 
 Passes (sample_common's P0..P4, then):
  P0  + q row (k < 5, hasq): online (mq, zq) of d * invTd, dx = d(x_k) * invTd if x_k is in the CTA's columns
@@ -20,12 +21,12 @@ Passes (sample_common's P0..P4, then):
  P4  + second exchange unit (Zn, zx): px = (zx >= th) exp(zx - M) / Zn; row (px, qx) -> prow; handoff
  P5  over the row's columns (k < 5, T > 0): P_k = min-clamped product of p/q over rows < k of the request (prow);
      rm_k = sum max(P_k p - q, 0); residual Gumbel-max candidate log(max(P_k p - q, 0)) + g (no q: p without x_k), with p's
-     own draw as the fallback; per-CTA records -> handoff -> rank-row -> exchange -> prow; handoff
- D   (CTA 0, thread per request): greedy -> argmax match; else block test tau = max{k + 1 : u_k <= h_k},
+     own sample as the fallback; per-CTA records -> handoff -> rank-row -> exchange -> prow; handoff
+ D   (CTA 0, thread per request): greedy -> argmax match; else block test tau = max{k + 1 : u_k < h_k},
      h_k = rm_{k+1} / (rm_{k+1} + 1 - P_{k+1}), h_4 = P_5 (no q: sequential u_k < p(x_k)); token at tau = the residual
      winner of row tau, or the bonus row's sample when tau = 5.
 Noise: hash32 counters (as sample_common): u_k = hash32(r, 0x40000000, seed_acc), residual g = Gumbel(hash32(r, gid, seed_acc ^
-0x2545F491)). The reference draws the same in distribution (Philox there); a host model reproduces them with these hashes."""
+0x2545F491)). The reference samples the same in distribution (Philox there); a host model reproduces them with these hashes."""
 from __future__ import annotations
 
 
@@ -38,7 +39,8 @@ from flydsl.compiler.ast_rewriter import ASTRewriter
 from atom.models.deepseek_v41.mono.gfx1250.kernels import device as hx
 from atom.models.deepseek_v41.mono.gfx1250.kernels import dims as D
 from atom.models.deepseek_v41.mono.gfx1250.kernels import sample_common as S4
-from atom.models.deepseek_v41.mono.gfx1250.kernels.sample_common import (ROWS, CPR, NB, R, F32, I32, LN2, c32, i64, expf, log2f, lshr, I64MIN, hash32, skey,
+from atom.models.deepseek_v41.mono.gfx1250.kernels.sample_common import (ROWS, CPR, NB, R, F32, I32, LN2, c32, i64, expf, log2f, I64MIN, hash32, skey,
+                          gumbel_noise, accept_uniform_from_word,
                           latomic_max64, handoff, suffix_scan, crossing, UNITS, HB, roff, zload, poll_unit, xchg_hist)
 
 NREQ, ND = D.MAX_REQ, D.DSPARK_W
@@ -53,12 +55,12 @@ def ln(x):
     return F32(LN2) * log2f(x)
 
 
-def unif(row, idx, seed):
-    return (F32(lshr(hash32(row, idx, seed), 8)) + F32(0.5)) * F32(1.0 / 16777216.0)
+def accept_unif(row, idx, seed):
+    return accept_uniform_from_word(hash32(row, idx, seed))
 
 
 def gumbel(row, idx, seed):
-    return F32(-LN2) * log2f(F32(-LN2) * log2f(unif(row, idx, seed)))
+    return gumbel_noise(hash32(row, idx, seed))
 
 
 def pkey(score, gid):
@@ -110,8 +112,7 @@ def _lw(sm, src, q, kind=F32):
 
 @ASTRewriter.transform
 def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank, tag0, sp, qlog, dids, prow, outtok,
-                  verdict, anc, qids=None, ctxp=None):
-    t = hx.opaque_v(t)
+                  verify_outcome, anc, qids=None, ctxp=None):
     b = hx.opaque_s(b)
     row = b // CPR
     c = b % CPR
@@ -291,9 +292,7 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
     for kk in range(PT):
         z = hx.lload(sm + ZOFF + (kk * 256 + t) * 4, F32)
         j = c0 + t + kk * 256
-        u = (F32(lshr(hash32(row, j + rank * V, seed), 8)) + F32(0.5)) * F32(1.0 / 16777216.0)
-        g = F32(-LN2) * log2f(F32(-LN2) * log2f(u))
-        g = greedy.select(F32(0.0), g)
+        g = greedy.select(F32(0.0), gumbel(row, j + rank * V, seed))
         pk = fx.Int64(skey(z + g)) * fx.Int64(1 << 32) + (fx.Int64(c32(0xFFFFFFFF) - (j + rank * V)) & fx.Int64(0xFFFFFFFF))
         best = (z >= th).select(fx.max(best, pk), best)
         zn = zn + (z >= th).select(expf(z - M), F32(0.0))
@@ -407,7 +406,7 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
             BP = fx.max(BP, (fx.Int64(_lw(sm, o, 4, I32)) << 32) | (fx.Int64(_lw(sm, o, 3, I32)) & fx.Int64(0xFFFFFFFF)))
         if act & (c == 0) & (t == 0):
             hx.gstore(prow + i64(row) * 32 + i64(8), RM)
-            tok = (BR > I64MIN()).select(kid(BR), kid(BP))   # all-zero residual -> p's own draw
+            tok = (BR > I64MIN()).select(kid(BR), kid(BP))   # all-zero residual -> p's own sample
             hx.gstore(prow + i64(row) * 32 + i64(12), tok)
         handoff(cnt + i64(24), t, NCT)
     # D: per request on CTA 0 (every rank identically)
@@ -448,13 +447,13 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
                 rmn = hx.gload(prow + i64(r0 + p + 1) * 32 + i64(8), F32)
                 den = rmn + F32(1.0) - Pn
                 h = (den > F32(0.0)).select(rmn / den, F32(1.0))
-            uk = unif(r0 + p, I32(U_IDX), sacc)
-            tau = (uk <= h).select(I32(p + 1), tau)
+            uk = accept_unif(r0 + p, I32(U_IDX), sacc)
+            tau = (uk < h).select(I32(p + 1), tau)
         # T > 0 without q: sequential one-hot rule
         fo = I32(ND)
         for p in range_constexpr(ND - 1, -1, -1):
             pxp = hx.gload(prow + i64(r0 + p) * 32, F32)
-            uk = unif(r0 + p, I32(U_IDX), sacc)
+            uk = accept_unif(r0 + p, I32(U_IDX), sacc)
             fo = (uk < pxp).select(fo, I32(p))
         f = gq.select(fg, hq.select(tau, fo))
         # the token at f: greedy -> the target id; T > 0 -> the residual winner of row f, or the bonus sample at f = ND
@@ -472,9 +471,9 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
         for p in range_constexpr(ND):
             hx.gstore(outtok + i64(rr * (ND + 1) + p) * 4, (I32(p) < f).select(xs[p], (I32(p) == f).select(tf, I32(-1))))
         hx.gstore(outtok + i64(rr * (ND + 1) + ND) * 4, (f == ND).select(tf, I32(-1)))
-        hx.gstore(verdict + i64(rr) * 4, f)
-        hx.gstore(verdict + i64(NREQ + rr) * 4, I32(ND) - f)
-        hx.gstore(verdict + i64(2 * NREQ + rr) * 4, r0 + f)
+        hx.gstore(verify_outcome + i64(rr) * 4, f)
+        hx.gstore(verify_outcome + i64(NREQ + rr) * 4, I32(ND) - f)
+        hx.gstore(verify_outcome + i64(2 * NREQ + rr) * 4, r0 + f)
         hx.gstore(anc + i64(rr) * 4, tf)
 
 
@@ -482,20 +481,21 @@ def build(V, rank, rep=1):
     @flyc.kernel(known_block_size=[256, 1, 1])
     def samp(lg: Int64, rec0: Int64, rec1: Int64, rec2: Int64, rec3: Int64, ids: Int64, cnt: Int64,
              recv0: Int64, recv1: Int64, recv2: Int64, recv3: Int64, sp: Int64, qlog: Int64, dids: Int64, prow: Int64,
-             outtok: Int64, verdict: Int64, anc: Int64, tagbase: fx.Int32):
-        t = fx.thread_idx.x
+             outtok: Int64, verify_outcome: Int64, anc: Int64, tagbase: fx.Int32):
+        wv = hx.wave_of(fx.thread_idx.x)
         b = fx.block_idx.x
         sm = hx.lds_base()
         recv = [recv0, recv1, recv2, recv3]
         for r in range(rep):
+            t = hx.thread_id(wv)
             sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt + i64(r) * 64, t, b, sm, V, recv, rank, tagbase + r * 8,
-                          sp, qlog, dids, prow, outtok, verdict, anc)
+                          sp, qlog, dids, prow, outtok, verify_outcome, anc)
 
     @flyc.jit
     def launch(lg: Int64, rec0: Int64, rec1: Int64, rec2: Int64, rec3: Int64, ids: Int64, cnt: Int64,
                recv0: Int64, recv1: Int64, recv2: Int64, recv3: Int64, sp: Int64, qlog: Int64, dids: Int64, prow: Int64,
-               outtok: Int64, verdict: Int64, anc: Int64, tagbase: fx.Int32, stream: fx.Stream = fx.Stream(None)):
-        samp(lg, rec0, rec1, rec2, rec3, ids, cnt, recv0, recv1, recv2, recv3, sp, qlog, dids, prow, outtok, verdict, anc,
+               outtok: Int64, verify_outcome: Int64, anc: Int64, tagbase: fx.Int32, stream: fx.Stream = fx.Stream(None)):
+        samp(lg, rec0, rec1, rec2, rec3, ids, cnt, recv0, recv1, recv2, recv3, sp, qlog, dids, prow, outtok, verify_outcome, anc,
              tagbase).launch(grid=(256,), block=(256,), smem=ZOFF + 2 * ((((V + CPR - 1) // CPR) + 255) // 256) * 1024, stream=stream)
 
     return launch

@@ -20,6 +20,7 @@ mod random;
 mod registry;
 mod round_robin;
 mod session_affinity;
+mod tiers;
 pub mod tree;
 pub(crate) mod utils;
 pub use agentic::{AgenticConfig, AgenticCost, AgenticPolicy};
@@ -34,8 +35,12 @@ pub use registry::PolicyRegistry;
 pub use round_robin::RoundRobinPolicy;
 pub use session_affinity::SessionAffinityPolicy;
 pub(crate) use session_affinity::SessionAffinityScope;
+#[cfg(test)]
+pub(crate) use tiers::testing as store_testing;
+pub use tiers::KvTiers;
 pub use tree::PrefixMatchResult;
 
+pub use crate::kv_tiers::TierWeights;
 /// Tokens one in-flight request counts as in a worker's load, for the policies
 /// that weigh load in tokens (`agentic`, `dp_sticky` prefill). Equal to the
 /// engine's default `ATOM_DP_LB_REQ_EQUIV`.
@@ -173,6 +178,20 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     /// This is useful for policies that maintain state (e.g., round-robin counters).
     fn reset(&self) {
         // Default: no-op for stateless policies
+    }
+
+    /// Hands the policy the KV tiers of its router: the KV event index, the stores the
+    /// workers read and what a token of each tier counts for. A policy that places by the
+    /// tiers keeps what it reads of them, and one that wraps another policy hands them on
+    /// to it.
+    ///
+    /// The registry calls this when the router's context is built, for a policy it takes
+    /// after that, and again each time it gives a policy it already holds to a new model.
+    /// So it can be called more than once on the same policy, always with the router's one
+    /// set of tiers, and the first call stands: `cache_aware` and `agentic` keep what
+    /// they took from it and ignore the later ones.
+    fn set_kv_tiers(&self, _tiers: &KvTiers) {
+        // Default: no-op for policies that do not place by the KV tiers
     }
 
     /// Get as Any for downcasting

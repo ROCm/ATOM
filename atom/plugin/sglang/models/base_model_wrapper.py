@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """ATOM model wrappers for SGLang external model loading.
 
 Registers model architecture classes via SGLANG_EXTERNAL_MODEL_PACKAGE,
@@ -61,7 +64,8 @@ class _ComputeLogitsHeadAdapter(nn.Module):
         return None
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.model.compute_logits(hidden_states)
+        logits = self.model.compute_logits(hidden_states)
+        return logits.reshape(logits.shape[0], -1)
 
 
 class _AtomCausalLMBaseForSglang(nn.Module):

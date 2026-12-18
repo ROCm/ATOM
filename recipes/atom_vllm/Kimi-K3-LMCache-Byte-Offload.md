@@ -381,7 +381,7 @@ inflated the late window on both arms.
 
 Four of these are load-bearing and none is cosmetic:
 
-* `--random-seed` fixes the replay, so both arms draw the same trajectories.
+* `--random-seed` fixes the replay, so both arms sample the same trajectories.
   Pass it explicitly; a default would let the arms diverge silently.
 * `--use-server-token-count` makes every hit rate below a ratio of two
   server-side counters rather than of a client-side estimate, so the
